@@ -7,6 +7,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
@@ -107,6 +108,22 @@ const (
 	NATXDPAttachChain    = "chain"
 )
 
+const (
+	// EnvNATSRv6SourceFilter selects the datapath's SRv6 source filter mode:
+	// off, audit or enforce. Optional, defaulting to off, which leaves the
+	// datapath's behaviour unchanged. audit counts every decision without
+	// dropping; enforce drops encapsulated tenant packets whose outer source
+	// fails the check.
+	EnvNATSRv6SourceFilter = "GALACTIC_NAT_SRV6_SOURCE_FILTER"
+)
+
+// SRv6 source filter modes accepted by EnvNATSRv6SourceFilter.
+const (
+	NATSRv6SourceFilterOff     = "off"
+	NATSRv6SourceFilterAudit   = "audit"
+	NATSRv6SourceFilterEnforce = "enforce"
+)
+
 // --- NATConfig ---------------------------------------------------------
 
 // NATConfig resolves galactic-nat configuration with three-tier precedence:
@@ -142,6 +159,10 @@ type NATConfig struct {
 
 	// ProcSysPath is EnvNATProcSysPath.
 	ProcSysPath string
+
+	// SRv6SourceFilter is the source filter mode, one of the
+	// NATSRv6SourceFilter* values, normalised to lower case.
+	SRv6SourceFilter string
 }
 
 // NewNATConfig creates a config resolver reading the GALACTIC_NAT
@@ -160,6 +181,7 @@ func NewNATConfig() *NATConfig {
 	v.SetDefault("datapath_enabled", true)
 	v.SetDefault("echo_responder", false)
 	v.SetDefault("proc_sys_path", DefaultProcSysPath)
+	v.SetDefault("srv6_source_filter", NATSRv6SourceFilterOff)
 
 	cfg := &NATConfig{
 		v:      v,
@@ -201,6 +223,7 @@ func (c *NATConfig) readFields() {
 	c.NodeName = c.v.GetString(KeyNodeName)
 	c.MetricsPort = c.v.GetInt(KeyMetricsPort)
 	c.GRPCHealthPort = c.v.GetInt(KeyGRPCHealthPort)
+	c.SRv6SourceFilter = strings.ToLower(strings.TrimSpace(c.v.GetString("srv6_source_filter")))
 	c.UplinkInterfaces = splitCommaList(c.v.GetString("uplink_interfaces"))
 	c.XDPAttach = c.v.GetString("xdp_attach")
 	c.XDPAttachDeprecated = c.XDPAttach == NATXDPAttachChain
@@ -216,6 +239,13 @@ func (c *NATConfig) readFields() {
 func (c *NATConfig) Validate() error {
 	if c.NodeName == "" {
 		return fmt.Errorf("node name is required (use --node-name flag or %s env var)", EnvNATNodeName)
+	}
+	switch c.SRv6SourceFilter {
+	case NATSRv6SourceFilterOff, NATSRv6SourceFilterAudit, NATSRv6SourceFilterEnforce:
+	default:
+		return fmt.Errorf("SRv6 source filter mode %q must be %s, %s or %s (%s env var)",
+			c.SRv6SourceFilter, NATSRv6SourceFilterOff, NATSRv6SourceFilterAudit,
+			NATSRv6SourceFilterEnforce, EnvNATSRv6SourceFilter)
 	}
 	if c.MetricsPort < 1 || c.MetricsPort > 65535 {
 		return errors.New("metrics port must be between 1 and 65535")
