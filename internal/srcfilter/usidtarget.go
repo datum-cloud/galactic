@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"net/netip"
 
+	"github.com/gaissmai/bart"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
 	"go.datum.net/galactic/internal/plumbing/ebpf/srcfiltermap"
+	"go.datum.net/galactic/internal/plumbing/nldump"
+	"go.datum.net/galactic/internal/plumbing/srv6"
 )
 
 // USIDTarget adapts the uSID datapath's source filter maps to Target.
@@ -103,8 +106,40 @@ func fromMapMode(m srcfiltermap.Mode) (Mode, error) {
 	}
 }
 
-// MainTableRoutes lists every IPv6 route in the host's main routing table.
-func MainTableRoutes() ([]netlink.Route, error) {
-	return netlink.RouteListFiltered(netlink.FAMILY_V6,
+// FabricRoutes reads both tables consulted by the host's routing policy.
+func FabricRoutes() ([]netlink.Route, error) {
+	main, err := nldump.RouteListFiltered(netlink.FAMILY_V6,
 		&netlink.Route{Table: unix.RT_TABLE_MAIN}, netlink.RT_FILTER_TABLE)
+	if err != nil {
+		return nil, fmt.Errorf("list main-table routes: %w", err)
+	}
+	plain, err := nldump.RouteListFiltered(netlink.FAMILY_V6,
+		&netlink.Route{Table: int(srv6.PlainRouteTable), Protocol: srv6.PlainRouteProtocol},
+		netlink.RT_FILTER_TABLE|netlink.RT_FILTER_PROTOCOL)
+	if err != nil {
+		return nil, fmt.Errorf("list plain routes: %w", err)
+	}
+	return withUnshadowedPlainRoutes(main, plain), nil
+}
+
+// A specific main-table route takes precedence over the plain-route table.
+// A partially shadowed fallback cannot grant its interface for the whole prefix.
+func withUnshadowedPlainRoutes(main, plain []netlink.Route) []netlink.Route {
+	var specific bart.Lite
+	for _, r := range main {
+		if r.Dst == nil {
+			continue
+		}
+		bits, width := r.Dst.Mask.Size()
+		addr, ok := netip.AddrFromSlice(r.Dst.IP)
+		if ok && width == 128 && bits > 0 && r.Type != unix.RTN_THROW {
+			specific.Insert(netip.PrefixFrom(addr, bits).Masked())
+		}
+	}
+	for _, r := range plain {
+		if p, ok := routePrefix(&r); ok && !specific.OverlapsPrefix(p) {
+			main = append(main, r)
+		}
+	}
+	return main
 }
