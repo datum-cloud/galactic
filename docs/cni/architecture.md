@@ -211,6 +211,38 @@ is set in the entry's mask.
 | `src_filter_stats`        | Per-CPU array (8) | Checked, allowed, denied by prefix, denied by interface, bypassed before first sync  |
 | `src_filter_denied`       | LRU hash (1024)   | Denied source /64s with count, last interface, last reason and time, for triage      |
 
+#### Control plane
+
+`galactic-cni run` (the DaemonSet's long-running `credential-refresh`
+container) owns the allow-list through `internal/srcfilter`. It is started only
+when `GALACTIC_CNI_SRV6_SOURCE_FILTER` is `audit` or `enforce`; with `off`, or
+an invalid configuration, the container writes mode `off` and starts nothing.
+
+- **Inputs.** Every main-table IPv6 route of any protocol that forwards: peer
+  locators arrive from FRR as BGP routes, egress shard SIDs as boot-protocol
+  routes. A route counts only if it lies inside a configured SR domain prefix,
+  is at least a /64 (so an aggregate never allows unassigned node IDs), and is
+  not inside this node's own locator from its `BGPRouter`.
+- **Interface binding.** An entry's mask is the union of the slots of every
+  hop's link, a bond master or a VLAN on a bond counting as the bond's slaves.
+  Uplinks are what `attach.ResolveInterfaces` returns, each keeping its slot
+  for as long as it exists (at most 32). Loose binding, or a hop whose link is
+  unknown, accepts the entry on any interface. Static extra sources always do.
+- **Apply.** Uplink slots first, then new and changed entries, then removals,
+  then the config with `populated` set and the generation bumped. `populated`
+  is set only after a pass with no error, and the configured mode is written
+  as soon as the reconciler starts.
+- **Failure.** A pass that cannot read routes, links, uplinks or the node's
+  locator, or that finds no fabric route at all, changes nothing, so the last
+  allow-list stays in force. The outcome is reported on the
+  `srv6-source-filter` gRPC health service, which no probe checks.
+- **Triggers.** Startup, every debounced re-evaluation of the attach watch loop
+  (`Watcher.Reevaluated`), and a 60 s resync that keeps running if the watch
+  loop dies. The resync also logs the most-denied sources at debug level.
+- **Reuse.** The reconciler writes through the `srcfilter.Target` interface;
+  `USIDTarget` adapts `srcfiltermap`. `SlotAssigner` lets a datapath that owns
+  its own uplink slots (`KeepSlots`) reuse it unchanged.
+
 ---
 
 ## Data flow
