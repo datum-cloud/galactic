@@ -114,13 +114,11 @@ const (
 // backend selection never needs a single "owning" node the way Full-NAT's
 // SNAT-source model did.
 //
-// Backends are not listed. BackendSelector picks the VPCAttachments that
-// serve the service, so the backend set follows attachments as they are
-// created, deleted or moved to another node, and galactic-router on each
-// node generates the ServiceVIPBinding its backends need from the same
-// selection. A service in the gateway namespace can instead name an
-// EdgeListener with EdgeListenerRef, whose listener attachments are then its
-// backends.
+// BackendSelector and optional BackendAddresses select VPCAttachments in the
+// service's observed VPC. Address-only selection does not require a label.
+// galactic-router generates ServiceVIPBindings from the same selection.
+// A service in the gateway namespace can instead name an EdgeListener with
+// EdgeListenerRef to use its listener attachments.
 //
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
@@ -148,7 +146,8 @@ type NetworkService struct {
 // +kubebuilder:validation:XValidation:rule="!(self.protocol in ['esp', 'gre', 'icmp']) || !has(self.port)",message="port must not be set for esp, gre and icmp, which have no ports"
 // +kubebuilder:validation:XValidation:rule="!(self.protocol in ['esp', 'gre', 'icmp']) || !has(self.backendPort)",message="backendPort must not be set for esp, gre and icmp, which have no ports"
 // +kubebuilder:validation:XValidation:rule="self.protocol != 'udp' || !has(self.healthCheck) || has(self.healthCheck.port)",message="healthCheck.port is required for udp: a health check probes a TCP port"
-// +kubebuilder:validation:XValidation:rule="has(self.backendSelector) != has(self.edgeListenerRef)",message="exactly one of backendSelector and edgeListenerRef is required"
+// +kubebuilder:validation:XValidation:rule="(has(self.backendSelector) || has(self.backendAddresses)) != has(self.edgeListenerRef)",message="choose attachment backends or an edgeListenerRef"
+// +kubebuilder:validation:XValidation:rule="!has(self.backendSelector) || has(self.backendAddresses) || (has(self.backendSelector) && ((has(self.backendSelector.matchLabels) && size(self.backendSelector.matchLabels) > 0) || (has(self.backendSelector.matchExpressions) && size(self.backendSelector.matchExpressions) > 0)))",message="backendSelector must not be empty without backendAddresses"
 type NetworkServiceSpec struct {
 	// VPCRef is the opaque identifier of the target VPC this service applies
 	// to, a VPC's status.vpc. In a gateway namespace, the platform API that
@@ -238,12 +237,20 @@ type NetworkServiceSpec struct {
 	// BackendPort, for both VIPs: its node translates the IPv4 VIP's flows to
 	// and from IPv6, and its IPv4 addresses are never backends. An attachment
 	// with no status.node, or no IPv6 address, is not a backend until it has
-	// both. An empty selector is rejected rather than read as "every
-	// attachment in the VPC". Exactly one of BackendSelector and
-	// EdgeListenerRef is required.
+	// both. An empty selector is accepted only with BackendAddresses and then
+	// matches all attachments in this service's observed VPC.
 	// +optional
-	// +kubebuilder:validation:XValidation:rule="(has(self.matchLabels) && size(self.matchLabels) > 0) || (has(self.matchExpressions) && size(self.matchExpressions) > 0)",message="backendSelector must not be empty"
 	BackendSelector metav1.LabelSelector `json:"backendSelector,omitzero"`
+
+	// BackendAddresses restricts selected attachments to these IPv6 backend
+	// addresses. When set without a selector, it matches attachments by address
+	// only, still requiring status.vpc to equal VPCRef. An explicit empty list
+	// withdraws all backends and their bindings without broadening selection.
+	// +optional
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:XValidation:rule="self.all(a, isIP(a) && ip(a).family() == 6)",message="backendAddresses must contain IPv6 addresses"
+	// +listType=set
+	BackendAddresses *[]string `json:"backendAddresses,omitempty"`
 
 	// EdgeListenerRef names the EdgeListener, in the service's namespace,
 	// whose listener attachments are the service's backends, in place of
