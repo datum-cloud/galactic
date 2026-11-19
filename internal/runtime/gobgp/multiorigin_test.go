@@ -157,7 +157,7 @@ func TestVRFRoutes_ForgetTableForgetsOriginators(t *testing.T) {
 	v := newVRFRoutes(nil)
 
 	v.install(tenantRoute, "rd-a", tenantSID)
-	v.forgetTable(tenantRoute.tableID)
+	v.forgetTable("", tenantRoute.tableID)
 	v.install(tenantRoute, "rd-b", other)
 	if err := v.withdraw(tenantRoute, "rd-b"); err != nil {
 		t.Fatalf("withdraw: %v", err)
