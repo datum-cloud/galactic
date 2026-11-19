@@ -75,25 +75,25 @@ func TestUnregisterIfSID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := tbl.UnregisterIfSID(1, a, other); err != nil {
+	if err := tbl.UnregisterIfSID(1, a, other, PassThroughEdge); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok, _ := tbl.LookupRow(1, a); !ok {
 		t.Error("entry toward another SID removed")
 	}
-	if err := tbl.UnregisterIfSID(1, a, sid); err != nil {
+	if err := tbl.UnregisterIfSID(1, a, sid, PassThroughEdge); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok, _ := tbl.LookupRow(1, a); ok {
 		t.Error("entry toward the SID kept")
 	}
-	if err := tbl.UnregisterIfSID(1, b, nil); err != nil {
+	if err := tbl.UnregisterIfSID(1, b, nil, PassThroughEdge); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok, _ := tbl.LookupRow(1, b); ok {
 		t.Error("entry kept by a removal for any SID")
 	}
-	if err := tbl.UnregisterIfSID(1, pt, nil); err != nil {
+	if err := tbl.UnregisterIfSID(1, pt, nil, PassThroughEdge); err != nil {
 		t.Fatal(err)
 	}
 	if row, ok, _ := tbl.LookupRow(1, pt); !ok || !row.PassThrough {

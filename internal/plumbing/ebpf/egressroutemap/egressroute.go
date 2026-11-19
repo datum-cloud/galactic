@@ -615,31 +615,6 @@ func (t *EgressRouteTable) LookupRow(tableID uint32, prefix *net.IPNet) (Row, bo
 	return row, true, nil
 }
 
-// UnregisterIfSID removes the entry of its own that (tableID, prefix) has
-// when it encapsulates toward sid, or toward any SID when sid is nil. A
-// pass-through or sentinel entry is always kept. The entry is read just
-// before it is deleted, as the map offers no compare-and-delete.
-func (t *EgressRouteTable) UnregisterIfSID(tableID uint32, prefix *net.IPNet, sid net.IP) error {
-	key, err := buildKey(tableID, prefix)
-	if err != nil {
-		return fmt.Errorf("egressroutemap: egress_route_table: unregister: %w", err)
-	}
-	var value prog.UsidEgressRouteValue
-	switch err := t.table.Lookup(key, &value); {
-	case errors.Is(err, ebpf.ErrKeyNotExist):
-		return nil
-	case err != nil:
-		return fmt.Errorf("egressroutemap: egress_route_table: unregister table=%d prefix=%s: %w", tableID, prefix, err)
-	case value.LinkIfindex == 0 || isGroupSentinel(value):
-		return nil
-	case sid != nil && !net.IP(value.Sid[:]).Equal(sid):
-		return nil
-	}
-	// The lookup is longest-prefix, so the entry read may be a shorter one
-	// covering prefix; deleting the exact key then finds nothing.
-	return t.Unregister(tableID, prefix)
-}
-
 // Prefixes returns every prefix egress_route_table holds an entry of its own
 // for, in CIDR string form, keyed by Linux VRF table ID. It walks the whole
 // map once. Unlike Lookup it never answers for one prefix with a shorter one.
@@ -707,18 +682,21 @@ func (t *EgressRouteTable) Unregister(tableID uint32, prefix *net.IPNet) error {
 }
 
 // UnregisterIfSID removes the entry for (tableID, prefix) only while it
-// encapsulates toward sid, alone or as one path of its ECMP group, and keeps a
-// pass-through entry owner owns. It reads the entry just before deleting it,
-// as the map offers no compare-and-delete.
+// encapsulates toward sid, alone or as one path of its ECMP group, or toward
+// any SID when sid is nil. It keeps a shard group sentinel, a pass-through
+// entry owner owns, and every pass-through entry when sid is nil. It reads the
+// entry just before deleting it, as the map offers no compare-and-delete.
 func (t *EgressRouteTable) UnregisterIfSID(tableID uint32, prefix *net.IPNet, sid net.IP,
 	owner PassThroughOwner) error {
 	key, err := buildKey(tableID, prefix)
 	if err != nil {
 		return fmt.Errorf("egressroutemap: egress_route_table: unregister: %w", err)
 	}
-	rawSID, err := sidTo16(sid)
-	if err != nil {
-		return fmt.Errorf("egressroutemap: egress_route_table: unregister: %w", err)
+	var rawSID [16]byte
+	if sid != nil {
+		if rawSID, err = sidTo16(sid); err != nil {
+			return fmt.Errorf("egressroutemap: egress_route_table: unregister: %w", err)
+		}
 	}
 	var value prog.UsidEgressRouteValue
 	switch err := t.table.Lookup(key, &value); {
@@ -726,15 +704,19 @@ func (t *EgressRouteTable) UnregisterIfSID(tableID uint32, prefix *net.IPNet, si
 		return nil
 	case err != nil:
 		return fmt.Errorf("egressroutemap: egress_route_table: unregister table=%d prefix=%s: %w", tableID, prefix, err)
+	case isGroupSentinel(value):
+		return nil
+	case value.LinkIfindex == 0 && (sid == nil || PassThroughOwner(value.Sid[0]) == owner):
+		return nil
 	case isECMPSentinel(value):
-		if !t.ecmpGroupHasSID(key, rawSID) {
+		if sid != nil && !t.ecmpGroupHasSID(key, rawSID) {
 			return nil
 		}
-	case value.Sid != rawSID:
-		return nil
-	case value.LinkIfindex == 0 && PassThroughOwner(value.Sid[0]) == owner:
+	case sid != nil && value.Sid != rawSID:
 		return nil
 	}
+	// The lookup is longest-prefix, so the entry read may be a shorter one
+	// covering prefix; deleting the exact key then finds nothing.
 	return t.Unregister(tableID, prefix)
 }
 

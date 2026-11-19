@@ -154,7 +154,7 @@ func (k *Kernel) Remove(table uint32, prefix netip.Prefix, sid netip.Addr) error
 	if sid.IsValid() {
 		want = net.IP(sid.AsSlice())
 	}
-	return t.UnregisterIfSID(table, ipNet(prefix), want)
+	return t.UnregisterIfSID(table, ipNet(prefix), want, egressroutemap.PassThroughEdge)
 }
 
 // NextHop implements Datapath.
