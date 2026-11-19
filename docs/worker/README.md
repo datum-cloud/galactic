@@ -46,6 +46,15 @@ handback that returns its scopes ([operations](operations.md)).
 | [Qualification plan](qualification.md) | Platform, handoffs, workload, comparison method and limits                                |
 | [Operations](operations.md)            | Install, diagnostics, flow tracing, drain, handback, uninstall and rollback               |
 
+### Preconditions for the gateway's Local handoff
+
+A gateway hands backends on its own node to their TAPs only with
+`GALACTIC_GATEWAY_WORKER_SOCKET` set, `GALACTIC_GATEWAY_XDP_ATTACH=dispatch`, and
+`GALACTIC_GATEWAY_BACKEND_HEALTH=true` on every gateway in its namespace (D48).
+Backend health is what takes a backend whose handoff is not ready out of every
+gateway's Maglev table (D45). Without it, that backend's flows through its own
+node's gateway are dropped while other gateways keep selecting it.
+
 ## Decision log
 
 "Accepted" means the epic coordinator approved the decision. "Proposed" means
@@ -97,7 +106,8 @@ PR. "Confirmed" means the product owner approved the decision on the date given.
 | D41 | Local backends route over the routed link; Fabric backends use the sidecar's in-pod encapsulation, whose `egress_route_table` rows stay in its private table range                                                                                                                                                               | Accepted             | [Contract](contract.md#envoy-and-the-galactic-vrf-sidecar)             |
 | D42 | A claim serves one pod: replacement is serialized by `ClaimHeldByAnotherPod` on one attachment per proxy, node and VPC that NSO re-points at the new pod, and the galactic-vrf Component rolls out with `maxSurge: 0` and `maxUnavailable: 1`                                                                                    | Accepted             | [Contract](contract.md#envoy-and-the-galactic-vrf-sidecar)             |
 | D43 | A gateway's `local.tap` reply leaves through `usid_egress`'s VIP branch to `public_uplink_table`, with no default pass-through and no Local branch in `usid_egress`                                                                                                                                                              | Accepted             | [Contract](contract.md#the-local-module)                               |
-| D44 | A gateway withdraws a VIP family from BGP on its node only while its public path does not cover that family; it reports a covering aggregate and never suppresses it                                                                                                                                                             | Accepted             | [Gateway](../gateway/architecture.md#health-and-failures)              |
+| D44 | A gateway withdraws a VIP family from BGP on its node only while its public path does not cover that family. It reports a covering BGPAdvertisement aggregate (`AggregateStillAttracts`) and never suppresses it; an aggregate originated in FRR config is invisible to it                                                       | Accepted             | [Gateway](../gateway/architecture.md#health-and-failures)              |
 | D45 | The gateway drops a Local backend that is not ready and lists it in `status.localBackends`; galactic-router publishes it `Unhealthy` with reason `LocalHandoffNotReady`                                                                                                                                                          | Accepted             | [Backend health](../gateway/backend-health.md#local-handoff-not-ready) |
 | D46 | A backend resolves from the Bound ServiceVIPBinding galactic-router writes; `local_rx` checks the gateway's GLM2 SID against this node's locator and the TAP's VRF                                                                                                                                                               | Accepted             | [Contract](contract.md#trusted-sources)                                |
 | D47 | Combined placement: gateway edge nodes also host TAP guests pinned to them. No gateway runs on a compute worker, so its backends are reached over Fabric                                                                                                                                                                         | Accepted             | [Gateway](../gateway/architecture.md#local-handoff)                    |
+| D48 | The Local handoff for gateway backends requires `GALACTIC_GATEWAY_BACKEND_HEALTH` on every gateway in the namespace; without it a backend that is not ready is only dropped, never taken out of selection                                                                                                                        | Accepted             | [Backend health](../gateway/backend-health.md#local-handoff-not-ready) |
