@@ -180,8 +180,9 @@ created for the claim's handoff, by role, name and ifindex
 (not while tentative). The pod routes its Local destinations to that address.
 
 The withdrawal scope names what stops: one destination, one claim, every claim
-of a caller, or a whole VPC on the node. Operators read it to judge the reach
-of a withdrawal ([#1441](https://github.com/datum-cloud/galactic/issues/1441)).
+of a caller, or a whole VPC on the node. Operators read it, with every claim's
+conditions and destinations, through `galactic-worker inspect`
+([operations](operations.md#read-the-diagnostics)).
 
 ### Resolution
 
@@ -556,7 +557,10 @@ qualified for detecting a dead service agent (D5).
 D8 and D9 were confirmed on 2026-11-18.
 
 - **Transport (D8).** gRPC over a unix socket at
-  `/run/galactic-worker/worker.sock`, mode `0660`, owned by a dedicated group.
+  `/run/galactic-worker/worker.sock`, mode `0660`, owned by a dedicated group
+  (GID 65441 in `config/galactic-worker`, Worker's own group there; with
+  `--socket-group` Worker changes the socket's group instead, which needs
+  `CAP_CHOWN`).
   No TCP listener serves the mutating API.
 - **Client identity (D8).** Each call carries a projected ServiceAccount token
   with audience `galactic-worker`, bound to the calling pod, as
@@ -567,8 +571,8 @@ D8 and D9 were confirmed on 2026-11-18.
   pod through the pod UID in `/proc/<pid>/cgroup`, so Worker runs in the host
   PID namespace and reads the host's `/proc`; in any other PID namespace the
   kernel reports PID 0 for a peer in another pod (D21).
-  [#1441](https://github.com/datum-cloud/galactic/issues/1441) packages
-  `hostPID` and the `/proc` mount.
+  `config/galactic-worker` runs Worker with `hostPID`, so its `/proc` is the
+  host's.
 - **Allowlist (D8, D22).** A static YAML file, passed with `--allowlist`, maps
   each ServiceAccount to the capabilities it may use. A ServiceAccount it does
   not list may use none.
