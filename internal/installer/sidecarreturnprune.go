@@ -26,6 +26,7 @@ import (
 	"go.datum.net/galactic/internal/plumbing/intf"
 	"go.datum.net/galactic/internal/plumbing/nldump"
 	"go.datum.net/galactic/internal/plumbing/vrf"
+	"go.datum.net/galactic/internal/sidecarreturn"
 )
 
 // Leftovers of the retired host-side return path of the ingress sidecar.
@@ -33,7 +34,7 @@ import (
 // galactic-worker now gives the sidecar its return path. Earlier installers
 // built one themselves, per advertised gateway address, from:
 //
-//   - a routing table sidecarReturnTableBase+VRFID holding a /128 device route
+//   - a routing table sidecarreturn.TableBase+VRFID holding a /128 device route
 //     for the gateway address out the host side of the sidecar pod's primary
 //     interface;
 //   - a PERMANENT neighbor for that address on the same interface;
@@ -47,17 +48,14 @@ import (
 // longer needs it, as part of the installer reconciliation.
 
 const (
-	// sidecarReturnTableBase and sidecarReturnTableMax bound the host routing
-	// table IDs the retired return path allocated, one per Argument. Host
-	// tenant VRF tables stop at vrf.HostTableIDMax, below the range, and
-	// sidecar VRF tables live in pod namespaces.
+	// sidecarReturnTableMax bounds, with sidecarreturn.TableBase, the host
+	// routing table IDs the retired return path allocated, one per Argument.
 	//
 	// Nothing in the kernel reserves the range, so other software on the node
 	// may put a VRF or routes here too. The prune therefore never treats a
 	// route in it as a leftover by its table alone; see
 	// retiredSidecarReturnRoute.
-	sidecarReturnTableBase = 0xF000
-	sidecarReturnTableMax  = sidecarReturnTableBase + uformat.ArgumentMax
+	sidecarReturnTableMax = sidecarreturn.TableBase + uformat.ArgumentMax
 
 	// sidecarReturnRouteProtocol marked every return route the retired path
 	// installed from v0.12.0. One above srv6.PlainRouteProtocol.
@@ -104,12 +102,12 @@ func pruneRetiredSidecarReturn(
 	var leftover []netlink.Route
 	for _, r := range routes {
 		switch {
-		case r.Table >= sidecarReturnTableBase && r.Table <= sidecarReturnTableMax:
+		case r.Table >= sidecarreturn.TableBase && r.Table <= sidecarReturnTableMax:
 			if retiredSidecarReturnRoute(r, vrfTables) &&
-				!keep.arguments[uint16(r.Table-sidecarReturnTableBase)] { //nolint:gosec // reserved range is bounded
+				!keep.arguments[uint16(r.Table-sidecarreturn.TableBase)] { //nolint:gosec // reserved range is bounded
 				leftover = append(leftover, r)
 			}
-		case r.Protocol == sidecarReturnProtocol && !keep.routes[compatibilityRouteKey(r)]:
+		case r.Protocol == sidecarreturn.RouteProtocol && !keep.routes[compatibilityRouteKey(r)]:
 			leftover = append(leftover, r)
 		}
 	}
@@ -177,15 +175,15 @@ var vrfBoundTablesFn = func() (map[uint32]bool, error) {
 // The table range alone does not decide it: the kernel's own local and
 // connected routes, and any route another agent writes, can sit in it. A route
 // in the range counts when it carries sidecarReturnRouteProtocol or
-// sidecarReturnProtocol, or when it
-// has the exact shape releases before v0.12.0 installed with no protocol,
-// which the kernel reports as proto boot: an IPv6 /128 unicast route out one
-// device, with no gateway, in a table no VRF is bound to.
+// sidecarreturn.RouteProtocol, or when it has the exact shape releases before
+// v0.12.0 installed with no protocol, which the kernel reports as proto boot:
+// an IPv6 /128 unicast route out one device, with no gateway, in a table no
+// VRF is bound to.
 func retiredSidecarReturnRoute(r netlink.Route, vrfTables map[uint32]bool) bool {
-	if r.Dst == nil || r.Table < sidecarReturnTableBase || r.Table > sidecarReturnTableMax {
+	if r.Dst == nil || r.Table < sidecarreturn.TableBase || r.Table > sidecarReturnTableMax {
 		return false
 	}
-	if r.Protocol == sidecarReturnRouteProtocol || r.Protocol == sidecarReturnProtocol {
+	if r.Protocol == sidecarReturnRouteProtocol || r.Protocol == sidecarreturn.RouteProtocol {
 		return true
 	}
 	if r.Protocol != unix.RTPROT_BOOT || r.Type != unix.RTN_UNICAST {
@@ -198,21 +196,6 @@ func retiredSidecarReturnRoute(r netlink.Route, vrfTables map[uint32]bool) bool 
 		return false
 	}
 	return !vrfTables[uint32(r.Table)] //nolint:gosec // a kernel table ID, checked in range
-}
-
-// isRetiredSidecarReturnRow reports whether a vrf_table row with this key and
-// value is one the retired return path wrote: under a Block other than the
-// ingress sidecar's, pointing at that Argument's table in the retired range,
-// with EgressKindVeth. CNI and galactic-worker point a VPC's row at its host
-// VRF table, which is never in that range.
-func isRetiredSidecarReturnRow(block uint64, argument uint16, tableID, egressKind uint32) bool {
-	if block == uformat.BlockIngressSidecar {
-		return false
-	}
-	if argument < uformat.ArgumentMin || argument > uformat.ArgumentMax {
-		return false
-	}
-	return tableID == sidecarReturnTableBase+uint32(argument) && egressKind == usidmap.EgressKindVeth
 }
 
 // pruneRetiredSidecarReturnVRFRows repairs every retired vrf_table row whose
@@ -240,7 +223,7 @@ func pruneRetiredSidecarReturnVRFRows(
 	}
 	var errs []error
 	for _, row := range rows {
-		if keep[row.Argument] || !isRetiredSidecarReturnRow(row.Block, row.Argument, row.VRFTableID, row.EgressKind) {
+		if keep[row.Argument] || !sidecarreturn.LegacyRow(row) {
 			continue
 		}
 		vpc, ok := vpcOf(row.Argument)
@@ -252,7 +235,7 @@ func pruneRetiredSidecarReturnVRFRows(
 		err := vpcfence.Write(ctx, vpc, func() error {
 			cur, present, err := registry.VRF.Get(row.Block, row.Argument)
 			if err != nil || !present ||
-				!isRetiredSidecarReturnRow(cur.Block, cur.Argument, cur.VRFTableID, cur.EgressKind) {
+				!sidecarreturn.LegacyRow(cur) {
 				return err
 			}
 			// The retired path overwrote the VPC's canonical row, the one CNI

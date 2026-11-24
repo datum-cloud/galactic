@@ -10,12 +10,14 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
+
+	"go.datum.net/galactic/internal/sidecarreturn"
 )
 
 func TestRetiredSidecarReturnRoute(t *testing.T) {
 	host := &net.IPNet{IP: net.ParseIP("fd00::1"), Mask: net.CIDRMask(128, 128)}
 	wide := &net.IPNet{IP: net.ParseIP("fd00::"), Mask: net.CIDRMask(64, 128)}
-	table := sidecarReturnTableBase + 7
+	table := sidecarreturn.TableBase + 7
 	legacy := netlink.Route{
 		Dst: host, LinkIndex: 4, Table: table,
 		Protocol: unix.RTPROT_BOOT, Type: unix.RTN_UNICAST,
@@ -40,7 +42,7 @@ func TestRetiredSidecarReturnRoute(t *testing.T) {
 			r.Protocol = sidecarReturnRouteProtocol
 		}), vrfTables: map[uint32]bool{uint32(table): true}, want: true},
 		{name: "below the range", route: with(func(r *netlink.Route) {
-			r.Table = sidecarReturnTableBase - 1
+			r.Table = sidecarreturn.TableBase - 1
 		})},
 		{name: "above the range", route: with(func(r *netlink.Route) {
 			r.Table = sidecarReturnTableMax + 1
