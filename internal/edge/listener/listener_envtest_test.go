@@ -124,6 +124,8 @@ func TestListenerBackends(t *testing.T) {
 	programmed := galacticv1alpha1.EdgeListenerProgrammed
 	vpc, svc := f.acceptedListener("public")
 	f.expectCondition("public", programmed, metav1.ConditionFalse, galacticv1alpha1.EdgeListenerReasonNoBackends)
+	// A backend serves only once its address can be published.
+	f.vrf(vpc, nodeA, "router-a", 5)
 
 	a := f.newBackend("a", svc, vpc, nodeA, 1)
 	f.expectCondition("public", programmed, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonBackendsReady)

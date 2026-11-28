@@ -32,9 +32,18 @@ type backend struct {
 	// local is whether the attachment is on a node that advertises the
 	// listener's addresses.
 	local bool
+	// adv is the advertisement of its /128, nil while its gVPC's VRF on its
+	// node names no router or export route target.
+	adv *bgpv1alpha1.BGPAdvertisement
 	// serving is whether it receives new flows: the listener is accepted,
-	// and it is eligible and not local.
+	// it is eligible and not local, and its /128 can be published.
 	serving bool
+}
+
+// unpublished reports whether b would serve but for its /128, which cannot be
+// published yet.
+func (b *backend) unpublished(accepted bool) bool {
+	return accepted && b.eligible && !b.local && !b.serving
 }
 
 // status is the backend as the listener's status reports it.
@@ -103,7 +112,13 @@ func (r *Reconciler) backends(ctx context.Context, l *galacticv1alpha1.EdgeListe
 			next = deadline
 		}
 		b.local = gateways[att.Status.NodeName]
-		b.serving = b.eligible && !b.local && vpc != "" && att.Status.VPC == vpc
+		if b.eligible && !b.local && vpc != "" && att.Status.VPC == vpc {
+			adv, err := r.desiredAdvertisement(ctx, l, att)
+			if err != nil {
+				return nil, time.Time{}, err
+			}
+			b.adv, b.serving = adv, adv != nil
+		}
 		out = append(out, b)
 	}
 	return out, next, nil

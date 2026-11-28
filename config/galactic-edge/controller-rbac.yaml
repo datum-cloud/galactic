@@ -130,8 +130,8 @@ subjects:
     name: galactic-controller
     namespace: galactic-system
 ---
-# Route publication: one BGPAdvertisement per accepted route, written only
-# where the cell's BGP objects live.
+# Publication: one BGPAdvertisement per accepted route and per serving
+# listener attachment, written only where the cell's BGP objects live.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

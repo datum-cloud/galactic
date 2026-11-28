@@ -127,6 +127,51 @@ func EdgeAdvertisementName(routeUID string) string {
 	return "edge-" + routeUID
 }
 
+// Labels and annotations of the BGPAdvertisement galactic-controller
+// publishes for the /128 of one serving Galactic Edge listener attachment
+// (EdgeListenerAdvertisementName). It carries no LabelEdgeRoute, so
+// galactic-router advertises it as it does any other advertisement, with no
+// forwarding gate, and router GC, finding no netns annotation on it, never
+// reclaims it: galactic-controller withdraws it.
+const (
+	// LabelEdgeListener is the listener's metadata.uid. Its presence marks
+	// the advertisement as a listener attachment's.
+	LabelEdgeListener = "galactic.datumapis.com/edge-listener"
+	// LabelEdgeListenerAttachment is the attachment's metadata.uid.
+	LabelEdgeListenerAttachment = "galactic.datumapis.com/edge-listener-attachment"
+	// LabelEdgeListenerKey is EdgeListenerKey of the listener's namespace
+	// and name, which selects every advertisement of a listener by name,
+	// whichever object of that name it was published for.
+	LabelEdgeListenerKey = "galactic.datumapis.com/edge-listener-key"
+	// LabelEdgeListenerVPC is the base62 identifier of the gVPC the
+	// advertisement is published in.
+	LabelEdgeListenerVPC = "galactic.datumapis.com/edge-listener-vpc"
+	// AnnotationEdgeListener is the listener's namespace and name.
+	AnnotationEdgeListener = "galactic.datumapis.com/edge-listener"
+	// AnnotationEdgeListenerAttachment is the attachment's namespace and
+	// name.
+	AnnotationEdgeListenerAttachment = "galactic.datumapis.com/edge-listener-attachment"
+)
+
+// edgeListenerKeyLen is how many hex characters of a SHA-256 EdgeListenerKey
+// keeps.
+const edgeListenerKeyLen = 32
+
+// EdgeListenerKey returns the value of LabelEdgeListenerKey for the listener
+// namespace/name: a hash, since a listener's name may be longer than a label
+// value. A reader checks AnnotationEdgeListener as well.
+func EdgeListenerKey(namespace, name string) string {
+	sum := sha256.Sum256([]byte(namespace + "/" + name))
+	return hex.EncodeToString(sum[:])[:edgeListenerKeyLen]
+}
+
+// EdgeListenerAdvertisementName returns the name of the BGPAdvertisement of
+// the /128 of the listener attachment with metadata.uid attachmentUID. An
+// attachment serves at most one listener, so it has at most one.
+func EdgeListenerAdvertisementName(attachmentUID string) string {
+	return "edge-listener-" + attachmentUID
+}
+
 // containerIDLen is how many characters of a container ID appear in an
 // annotation key. Kubernetes limits the name part of an annotation key to 63
 // bytes, and the longest prefix here is 22 bytes, leaving 41 for the suffix.

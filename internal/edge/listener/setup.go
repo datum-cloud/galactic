@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -26,6 +27,7 @@ import (
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/crdnames"
 	edgeroute "go.datum.net/galactic/internal/edge/route"
 )
 
@@ -95,11 +97,11 @@ func (r *IngressReconciler) setup(mgr ctrl.Manager) error {
 		}
 		return []reconcile.Request{{NamespacedName: client.ObjectKey{Name: p}}}
 	})
-	// A NetworkService naming an ingress gVPC's identifier holds it from
-	// being reclaimed, so its events reach the gVPC's provider.
-	byNetworkService := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
-		s, ok := o.(*bgpv1alpha1.NetworkService)
-		if !ok || s.Spec.VPCRef == "" {
+	// A NetworkService naming an ingress gVPC's identifier, or a listener
+	// /128 published in it, holds it from being reclaimed, so its events
+	// reach the gVPC's provider.
+	byIdentifier := func(ctx context.Context, id string) []reconcile.Request {
+		if id == "" {
 			return nil
 		}
 		var vpcs cloudv1alpha1.VPCList
@@ -110,11 +112,21 @@ func (r *IngressReconciler) setup(mgr ctrl.Manager) error {
 		}
 		var out []reconcile.Request
 		for i := range vpcs.Items {
-			if p := vpcs.Items[i].Annotations[AnnotationIngressProvider]; p != "" && vpcs.Items[i].Status.VPC == s.Spec.VPCRef {
+			if p := vpcs.Items[i].Annotations[AnnotationIngressProvider]; p != "" && vpcs.Items[i].Status.VPC == id {
 				out = append(out, reconcile.Request{NamespacedName: client.ObjectKey{Name: p}})
 			}
 		}
 		return out
+	}
+	byNetworkService := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
+		s, ok := o.(*bgpv1alpha1.NetworkService)
+		if !ok {
+			return nil
+		}
+		return byIdentifier(ctx, s.Spec.VPCRef)
+	})
+	byAdvertisement := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
+		return byIdentifier(ctx, o.GetLabels()[crdnames.LabelEdgeListenerVPC])
 	})
 	// An EdgeService in the gateway namespace holds its provider's ingress
 	// gVPC from being reclaimed.
@@ -131,6 +143,7 @@ func (r *IngressReconciler) setup(mgr ctrl.Manager) error {
 		Watches(&cloudv1alpha1.VPC{}, toProvider).
 		Watches(&galacticv1alpha1.EdgeService{}, byServiceProvider).
 		Watches(&bgpv1alpha1.NetworkService{}, byNetworkService).
+		Watches(&bgpv1alpha1.BGPAdvertisement{}, byAdvertisement).
 		Complete(r)
 }
 
@@ -279,5 +292,20 @@ func (r *Reconciler) setup(mgr ctrl.Manager) error {
 		Watches(&coordinationv1.Lease{}, byInstance, builder.WithPredicates(edgeroute.InstanceLeases, leaseHolding)).
 		// A gateway node cannot deliver to a backend on itself.
 		Watches(&bgpv1alpha1.NetworkGateway{}, all, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		// An advertisement's listener, from its annotation, withdraws it
+		// once it may no longer publish it.
+		Watches(&bgpv1alpha1.BGPAdvertisement{}, handler.EnqueueRequestsFromMapFunc(
+			func(_ context.Context, o client.Object) []reconcile.Request {
+				if _, ok := o.GetLabels()[crdnames.LabelEdgeListener]; !ok {
+					return nil
+				}
+				ns, n, ok := strings.Cut(o.GetAnnotations()[crdnames.AnnotationEdgeListener], "/")
+				if !ok {
+					return nil
+				}
+				return []reconcile.Request{{NamespacedName: client.ObjectKey{Namespace: ns, Name: n}}}
+			})).
+		// A VPC's VRF on a node is what a backend there is published into.
+		Watches(&bgpv1alpha1.BGPVRFInstance{}, all, builder.WithPredicates(specOrDeletion)).
 		Complete(r)
 }

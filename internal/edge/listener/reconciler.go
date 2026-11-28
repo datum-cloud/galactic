@@ -25,7 +25,8 @@ import (
 // waits for has just passed.
 const deadlineRetry = time.Second
 
-// Reconciler admits EdgeListeners and reports their backends.
+// Reconciler admits EdgeListeners, reports their backends and publishes the
+// /128 of each serving backend.
 //
 // A listener is Accepted when its provider may hold a listener, its
 // EdgeService grants the provider SocketAccess and PublicListener on the
@@ -34,14 +35,17 @@ const deadlineRetry = time.Second
 // attachments made against its EdgeService; one serves while the listener
 // is accepted and the attachment is programmed, ready, holding its
 // instance's lease and not past its drain deadline, unless its node runs a
-// gateway, which cannot deliver to its own node.
+// gateway, which cannot deliver to its own node. Each serving backend's
+// address is advertised into the gVPC's VRF on its node, and withdrawn once
+// it stops serving or its listener is gone.
 type Reconciler struct {
 	// Client reads listeners, attachments, instances, leases, services and
 	// gateways from the cache, and writes status.
 	Client client.Client
-	// APIReader reads providers and EdgeServices uncached.
+	// APIReader reads providers, EdgeServices and advertisements uncached.
 	APIReader client.Reader
-	// Namespace is the gateway namespace, where NetworkGateways live.
+	// Namespace is the gateway namespace, where NetworkGateways and the
+	// cell's BGP objects live.
 	Namespace string
 	// VPCs finds each provider's ingress gVPC.
 	VPCs IngressVPCs
@@ -77,8 +81,11 @@ type decision struct {
 // Reconcile implements reconcile.Reconciler for EdgeListeners.
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var l galacticv1alpha1.EdgeListener
-	if err := r.Client.Get(ctx, req.NamespacedName, &l); err != nil {
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+	switch err := r.Client.Get(ctx, req.NamespacedName, &l); {
+	case apierrors.IsNotFound(err):
+		return ctrl.Result{}, r.withdrawGone(ctx, req.NamespacedName)
+	case err != nil:
+		return ctrl.Result{}, err
 	}
 	if !l.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
@@ -86,6 +93,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	now := r.now()
 	d, err := r.decide(ctx, &l, now)
 	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.publish(ctx, &l, d.backends); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := r.setStatus(ctx, &l, d); err != nil {
@@ -146,13 +156,15 @@ func (r *Reconciler) decide(ctx context.Context, l *galacticv1alpha1.EdgeListene
 
 // programmed is l's Programmed condition from its backends.
 func programmed(l *galacticv1alpha1.EdgeListener, accepted bool, backends []backend) metav1.Condition {
-	serving, local := 0, 0
+	serving, local, unpublished := 0, 0, 0
 	for i := range backends {
 		switch b := &backends[i]; {
 		case b.serving:
 			serving++
 		case accepted && b.eligible && b.local:
 			local++
+		case b.unpublished(accepted):
+			unpublished++
 		}
 	}
 	c := metav1.Condition{Type: galacticv1alpha1.EdgeListenerProgrammed, Status: metav1.ConditionFalse,
@@ -164,12 +176,18 @@ func programmed(l *galacticv1alpha1.EdgeListener, accepted bool, backends []back
 		if local > 0 {
 			c.Message += fmt.Sprintf("; %d on gateway nodes are excluded", local)
 		}
+		if unpublished > 0 {
+			c.Message += fmt.Sprintf("; %d await a VRF to publish into", unpublished)
+		}
 	case !accepted:
 		c.Message = "the listener is not accepted"
 	case local > 0:
 		c.Reason = galacticv1alpha1.EdgeListenerReasonLocalBackendsExcluded
 		c.Message = fmt.Sprintf("every eligible listener attachment, %d, is on a gateway node, which cannot "+
 			"deliver to its own node", local)
+	case unpublished > 0:
+		c.Message = fmt.Sprintf("every eligible listener attachment, %d, awaits its gVPC's BGPVRFInstance on its "+
+			"node naming a router and an export route target, so its address cannot be published", unpublished)
 	default:
 		c.Message = "no listener attachment is programmed, ready and holding its instance's lease"
 	}

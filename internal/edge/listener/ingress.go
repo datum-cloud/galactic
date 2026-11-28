@@ -25,6 +25,7 @@ import (
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/cloud/identifier"
+	"go.datum.net/galactic/internal/crdnames"
 	"go.datum.net/galactic/internal/edge/admission"
 )
 
@@ -310,8 +311,9 @@ func (r *IngressReconciler) reclaim(ctx context.Context, vpc *cloudv1alpha1.VPC,
 }
 
 // holder returns what still uses vpc, or "" when nothing does: an
-// EdgeService in its namespace that grants it, or a NetworkService, in any
-// namespace, whose vpcRef is its fabric identifier.
+// EdgeService in its namespace that grants it, a NetworkService, in any
+// namespace, whose vpcRef is its fabric identifier, or a listener /128
+// advertisement published in it.
 func (r *IngressReconciler) holder(ctx context.Context, vpc *cloudv1alpha1.VPC) (string, error) {
 	var services galacticv1alpha1.EdgeServiceList
 	if err := r.APIReader.List(ctx, &services, client.InNamespace(vpc.Namespace)); err != nil {
@@ -333,6 +335,14 @@ func (r *IngressReconciler) holder(ctx context.Context, vpc *cloudv1alpha1.VPC) 
 		if netsvcs.Items[i].Spec.VPCRef == vpc.Status.VPC {
 			return "NetworkService " + netsvcs.Items[i].Namespace + "/" + netsvcs.Items[i].Name, nil
 		}
+	}
+	var advs bgpv1alpha1.BGPAdvertisementList
+	if err := r.APIReader.List(ctx, &advs, client.InNamespace(r.Namespace),
+		client.MatchingLabels{crdnames.LabelEdgeListenerVPC: vpc.Status.VPC}); err != nil {
+		return "", fmt.Errorf("list listener advertisements: %w", err)
+	}
+	if len(advs.Items) > 0 {
+		return "BGPAdvertisement " + advs.Items[0].Namespace + "/" + advs.Items[0].Name, nil
 	}
 	return "", nil
 }
