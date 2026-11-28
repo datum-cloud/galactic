@@ -310,6 +310,17 @@ func ReadLease(ctx context.Context, reader client.Reader, inst *galacticv1alpha1
 	return r, true, nil
 }
 
+// HoldsLease reports whether inst holds its lease, as read from reader: the
+// Lease is bound to inst, as ReadLease requires, names a holder and is not
+// released. It does not check the lease's epoch or renewal time.
+func HoldsLease(ctx context.Context, reader client.Reader, inst *galacticv1alpha1.EdgeInstance) (bool, error) {
+	l, found, err := ReadLease(ctx, reader, inst)
+	if err != nil {
+		return false, err
+	}
+	return found && l.Holder != "" && !l.Released, nil
+}
+
 // bound reports whether l is inst's lease: owned by inst, labeled with
 // inst's provider and annotated with inst's pod.
 func bound(l *coordinationv1.Lease, inst *galacticv1alpha1.EdgeInstance) bool {

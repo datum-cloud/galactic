@@ -5,11 +5,16 @@
 package provider
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/claim"
@@ -54,5 +59,50 @@ func TestInstanceName(t *testing.T) {
 	}
 	if inst := NewInstance("ns", "p", "pod", uid, "node", "boot"); inst.Name != InstanceName(uid) {
 		t.Errorf("NewInstance named %q, want %q", inst.Name, InstanceName(uid))
+	}
+}
+
+// TestHoldsLease: an instance holds its lease only while its bound Lease
+// names a holder and is not released.
+func TestHoldsLease(t *testing.T) {
+	scheme := runtime.NewScheme()
+	utilruntime.Must(coordinationv1.AddToScheme(scheme))
+	inst := NewInstance("ns", "p", "pod", "pod-uid", "node", "boot")
+	inst.UID = "inst-uid"
+	lease := func(holder string, released bool, owner types.UID) *coordinationv1.Lease {
+		r := claim.Record{Key: inst.Name, Holder: holder, Epoch: 1, Released: released}
+		annotations := protocolAnnotations(r)
+		annotations[galacticv1alpha1.EdgeLeasePodUIDAnnotation] = inst.Spec.PodUID
+		return &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: inst.Namespace, Name: inst.Name,
+				Labels:          map[string]string{galacticv1alpha1.EdgeLeaseProviderLabel: "p"},
+				Annotations:     annotations,
+				OwnerReferences: []metav1.OwnerReference{{Kind: "EdgeInstance", Name: inst.Name, UID: owner}},
+			},
+			Spec: InstanceStore{}.spec(r, 1),
+		}
+	}
+	for _, tt := range []struct {
+		name  string
+		lease *coordinationv1.Lease
+		want  bool
+	}{
+		{"NoLease", nil, false},
+		{"Held", lease("proc", false, inst.UID), true},
+		{"Released", lease("proc", true, inst.UID), false},
+		{"NoHolder", lease("", false, inst.UID), false},
+		{"NotBound", lease("proc", false, "other"), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			b := fake.NewClientBuilder().WithScheme(scheme)
+			if tt.lease != nil {
+				b = b.WithObjects(tt.lease)
+			}
+			got, err := HoldsLease(context.Background(), b.Build(), inst)
+			if err != nil || got != tt.want {
+				t.Errorf("HoldsLease = %v, %v; want %v", got, err, tt.want)
+			}
+		})
 	}
 }

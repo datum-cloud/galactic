@@ -1,0 +1,145 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package listener
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/provider"
+)
+
+// maxBackends is the most backends a listener's status lists.
+const maxBackends = 1024
+
+// backend is one listener attachment and what core decided for it.
+type backend struct {
+	att *galacticv1alpha1.EdgeAttachment
+	// eligible is whether the attachment may receive new flows wherever it
+	// is: programmed, ready, holding its lease and not drained.
+	eligible bool
+	// local is whether the attachment is on a node that advertises the
+	// listener's addresses.
+	local bool
+	// serving is whether it receives new flows: the listener is accepted,
+	// and it is eligible and not local.
+	serving bool
+}
+
+// status is the backend as the listener's status reports it.
+func (b *backend) status() galacticv1alpha1.EdgeListenerBackend {
+	return galacticv1alpha1.EdgeListenerBackend{
+		Attachment: b.att.Namespace + "/" + b.att.Name, Node: b.att.Status.NodeName,
+		Address: b.att.Status.Address, Serving: b.serving,
+	}
+}
+
+// attachmentEligible reports whether att may receive new flows at now as far
+// as its own status says: it is not being deleted; Allocated, Programmed and
+// Ready are True; its node, gVPC, address and host link are set; and either
+// it is Admitted, or it is Draining with a drain deadline after now. It also
+// returns that drain deadline, zero when att is not draining.
+func attachmentEligible(att *galacticv1alpha1.EdgeAttachment, now time.Time) (bool, time.Time) {
+	c, s := att.Status.Conditions, &att.Status
+	switch {
+	case !att.DeletionTimestamp.IsZero(),
+		!meta.IsStatusConditionTrue(c, galacticv1alpha1.EdgeAttachmentAllocated),
+		!meta.IsStatusConditionTrue(c, galacticv1alpha1.EdgeAttachmentProgrammed),
+		!meta.IsStatusConditionTrue(c, galacticv1alpha1.EdgeAttachmentReady),
+		s.NodeName == "", s.VPC == "", s.Address == "", s.HostLink == "":
+		return false, time.Time{}
+	case meta.IsStatusConditionTrue(c, galacticv1alpha1.EdgeAttachmentDraining):
+		if s.DrainDeadline == nil || !now.Before(s.DrainDeadline.Time) {
+			return false, time.Time{}
+		}
+		return true, s.DrainDeadline.Time
+	}
+	return meta.IsStatusConditionTrue(c, galacticv1alpha1.EdgeAttachmentAdmitted), time.Time{}
+}
+
+// backends reads the attachments made against svc, the listener's
+// EdgeService, and decides each one. vpc is the ingress gVPC's fabric
+// identifier when the listener is accepted, and "" otherwise; gateways are
+// the nodes that advertise the listener's addresses. It also returns the
+// earliest drain deadline of an eligible backend, zero for none.
+func (r *Reconciler) backends(ctx context.Context, l *galacticv1alpha1.EdgeListener,
+	svc *galacticv1alpha1.EdgeService, vpc string, gateways map[string]bool, now time.Time,
+) ([]backend, time.Time, error) {
+	if svc == nil {
+		return nil, time.Time{}, nil
+	}
+	var list galacticv1alpha1.EdgeAttachmentList
+	if err := r.Client.List(ctx, &list, client.MatchingFields{indexServiceUID: string(svc.UID)}); err != nil {
+		return nil, time.Time{}, fmt.Errorf("list attachments of EdgeService %s/%s: %w", svc.Namespace, svc.Name, err)
+	}
+	slices.SortFunc(list.Items, func(a, b galacticv1alpha1.EdgeAttachment) int {
+		return strings.Compare(a.Namespace+"/"+a.Name, b.Namespace+"/"+b.Name)
+	})
+	var next time.Time
+	out := make([]backend, 0, len(list.Items))
+	for i := range list.Items {
+		att := &list.Items[i]
+		b := backend{att: att}
+		eligible, deadline := attachmentEligible(att, now)
+		if eligible && att.Spec.ProviderRef == l.Spec.ProviderRef {
+			held, err := r.instanceHolds(ctx, att)
+			if err != nil {
+				return nil, time.Time{}, err
+			}
+			b.eligible = held
+		}
+		if b.eligible && !deadline.IsZero() && (next.IsZero() || deadline.Before(next)) {
+			next = deadline
+		}
+		b.local = gateways[att.Status.NodeName]
+		b.serving = b.eligible && !b.local && vpc != "" && att.Status.VPC == vpc
+		out = append(out, b)
+	}
+	return out, next, nil
+}
+
+// instanceHolds reports whether att's instance is its pod's, on its node,
+// and holds its lease. Both are read from the cache: the manager caches only
+// Leases carrying the instance lease label, which every lease bound to an
+// instance carries, so a Lease the cache lacks is one HoldsLease refuses
+// anyway.
+func (r *Reconciler) instanceHolds(ctx context.Context, att *galacticv1alpha1.EdgeAttachment) (bool, error) {
+	var inst galacticv1alpha1.EdgeInstance
+	key := client.ObjectKey{Namespace: att.Namespace, Name: att.Spec.InstanceRef.Name}
+	switch err := r.Client.Get(ctx, key, &inst); {
+	case apierrors.IsNotFound(err):
+		return false, nil
+	case err != nil:
+		return false, err
+	case inst.Spec.PodUID != att.Spec.PodUID || inst.Spec.NodeName != att.Status.NodeName:
+		return false, nil
+	}
+	return provider.HoldsLease(ctx, r.Client, &inst)
+}
+
+// gatewayNodes is the set of nodes a NetworkGateway in the gateway namespace
+// targets: every one of them advertises every accepted service's addresses.
+func (r *Reconciler) gatewayNodes(ctx context.Context) (map[string]bool, error) {
+	var list bgpv1alpha1.NetworkGatewayList
+	if err := r.Client.List(ctx, &list, client.InNamespace(r.Namespace)); err != nil {
+		return nil, fmt.Errorf("list NetworkGateways in %s: %w", r.Namespace, err)
+	}
+	out := make(map[string]bool, len(list.Items))
+	for i := range list.Items {
+		if ref := list.Items[i].Spec.TargetRef; (ref.Kind == "" || ref.Kind == "Node") && ref.Name != "" {
+			out[ref.Name] = true
+		}
+	}
+	return out, nil
+}

@@ -77,6 +77,7 @@ type options struct {
 	edgeMaxSkew        time.Duration
 	edgeIngressIDs     []string
 	edgeIngressPrefix  string
+	edgeVIPPrefixes    []string
 }
 
 func main() {
@@ -118,9 +119,10 @@ func newRootCommand() *cobra.Command {
 	f.StringVar(&o.platformProject, "platform-project", "", "Fabric role: platform project for IPAM")
 	f.StringVar(&o.ipamKubeconfig, "ipam-kubeconfig", "", "Fabric role: IPAM cluster kubeconfig")
 	f.StringVar(&o.hubKubeconfig, "hub-kubeconfig", "", "Fabric role: federation hub kubeconfig")
-	f.BoolVar(&o.edge, "edge", false, "Cell role: admit, allocate and drain Galactic Edge attachments, and "+
-		"accept and revoke their route claims (requires the edge CRDs and config/galactic-edge applied first; "+
-		"a deleted attachment is held until galactic-edge on its node reports it released, or the node is removed)")
+	f.BoolVar(&o.edge, "edge", false, "Cell role: admit, allocate and drain Galactic Edge attachments, "+
+		"accept and revoke their route claims, and serve public listeners (requires the edge CRDs and "+
+		"config/galactic-edge applied first; a deleted attachment is held until galactic-edge on its node "+
+		"reports it released, or the node is removed)")
 	f.DurationVar(&o.edgeMaxSkew, "edge-max-skew", 2*time.Second,
 		"Cell role: maximum wall-clock error of any node; an EdgeService stops admitting this long before its "+
 			"validUntil. It must equal galactic-edge's --max-skew")
@@ -130,6 +132,9 @@ func newRootCommand() *cobra.Command {
 	f.StringVar(&o.edgeIngressPrefix, "edge-ingress-prefix", "",
 		"Cell role with --edge: IPv6 unique local prefix, /64 or shorter, from which each ingress gVPC takes a /64; "+
 			"required with --edge-ingress-identity")
+	f.StringSliceVar(&o.edgeVIPPrefixes, "edge-listener-vip-prefixes", nil,
+		"Cell role with --edge: comma-separated IPv6 and IPv4 prefixes of the cell's gateway VIPs; an EdgeListener "+
+			"address outside them is refused with AddressOutsidePool, as is every address when none are given")
 	logOpts.BindFlags(cmd.PersistentFlags())
 	return cmd
 }
@@ -233,9 +238,13 @@ func setupListeners(mgr ctrl.Manager, o *options) error {
 	if len(identities) > 0 && !prefix.IsValid() {
 		return errors.New("--edge-ingress-prefix is required with --edge-ingress-identity")
 	}
+	vips, err := edgelistener.ParseVIPPrefixes(o.edgeVIPPrefixes)
+	if err != nil {
+		return fmt.Errorf("--edge-listener-vip-prefixes: %w", err)
+	}
 	if err := edgelistener.Setup(mgr, edgelistener.Config{
-		Namespace: galactic.SystemNamespace, Identities: identities, IngressPrefix: prefix,
-		Events: mgr.GetEventRecorder("galactic-controller"),
+		Namespace: galactic.SystemNamespace, Identities: identities, IngressPrefix: prefix, VIPPrefixes: vips,
+		MaxSkew: o.edgeMaxSkew, Events: mgr.GetEventRecorder("galactic-controller"),
 	}); err != nil {
 		return fmt.Errorf("set up edge listeners: %w", err)
 	}

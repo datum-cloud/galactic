@@ -130,3 +130,25 @@ func carve(parent netip.Prefix, provider string, taken func(netip.Prefix) bool) 
 	}
 	return netip.Prefix{}, errPrefixExhausted
 }
+
+// ParseVIPPrefixes parses the cell's gateway VIP prefixes, of either family,
+// and masks each. It returns an error for an entry that is not a prefix or
+// is an IPv4-mapped IPv6 prefix.
+func ParseVIPPrefixes(entries []string) ([]netip.Prefix, error) {
+	out := make([]netip.Prefix, 0, len(entries))
+	for _, e := range entries {
+		e = strings.TrimSpace(e)
+		if e == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(e)
+		if err != nil {
+			return nil, fmt.Errorf("listener VIP prefix %q: %w", e, err)
+		}
+		if p.Addr().Is4In6() {
+			return nil, fmt.Errorf("listener VIP prefix %s is IPv4-mapped; write an IPv4 prefix in dotted form", p)
+		}
+		out = append(out, p.Masked())
+	}
+	return out, nil
+}
