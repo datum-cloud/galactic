@@ -65,18 +65,18 @@ func TestListenerPublication(t *testing.T) {
 	f := startAPI(t)
 	ctx := context.Background()
 	programmed := galacticv1alpha1.EdgeListenerProgrammed
-	vpc, svc := f.acceptedListener("public")
+	vpc, svc := f.acceptedListener()
 	a := f.newBackend("a", svc, vpc, nodeA, 1)
 	eventually(t, "the backend to be listed", func() bool { _, ok := f.serving()[a.att.Name]; return ok })
-	f.expectCondition("public", programmed, metav1.ConditionFalse, galacticv1alpha1.EdgeListenerReasonNoBackends)
+	f.expectCondition(publicListener, programmed, metav1.ConditionFalse, galacticv1alpha1.EdgeListenerReasonNoBackends)
 	never(t, "served or published a backend whose VRF is missing", func() bool {
 		return f.serving()[a.att.Name] || f.advertisement(a) != nil
 	})
 	f.vrf(vpc, nodeA, "router-a", 5)
 	f.expectPublished(a, true)
-	f.expectCondition("public", programmed, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonBackendsReady)
+	f.expectCondition(publicListener, programmed, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonBackendsReady)
 
-	l := f.listener("public")
+	l := f.listener(publicListener)
 	adv := f.advertisement(a)
 	s := adv.Spec
 	if s.RouterRef.Name != "router-a" || s.VRFID == nil || *s.VRFID != 5 || s.Function == nil ||
@@ -89,9 +89,9 @@ func TestListenerPublication(t *testing.T) {
 	if _, gated := adv.Labels[crdnames.LabelEdgeRoute]; gated ||
 		adv.Labels[crdnames.LabelEdgeListener] != string(l.UID) ||
 		adv.Labels[crdnames.LabelEdgeListenerAttachment] != string(a.att.UID) ||
-		adv.Labels[crdnames.LabelEdgeListenerKey] != crdnames.EdgeListenerKey(gatewayNS, "public") ||
+		adv.Labels[crdnames.LabelEdgeListenerKey] != crdnames.EdgeListenerKey(gatewayNS, publicListener) ||
 		adv.Labels[crdnames.LabelEdgeListenerVPC] != vpc.Status.VPC ||
-		adv.Annotations[crdnames.AnnotationEdgeListener] != gatewayNS+"/public" ||
+		adv.Annotations[crdnames.AnnotationEdgeListener] != gatewayNS+"/"+publicListener ||
 		adv.Annotations[crdnames.AnnotationEdgeListenerAttachment] != providerNS+"/"+a.att.Name {
 		t.Errorf("advertisement labels %v, annotations %v", adv.Labels, adv.Annotations)
 	}
@@ -136,7 +136,7 @@ func TestListenerPublication(t *testing.T) {
 	})
 
 	// Deleting the listener withdraws every /128.
-	if err := f.admin.Delete(ctx, f.listener("public")); err != nil {
+	if err := f.admin.Delete(ctx, f.listener(publicListener)); err != nil {
 		t.Fatal(err)
 	}
 	f.expectPublished(b, false)
@@ -148,7 +148,7 @@ func TestIngressVPCHeldByAdvertisement(t *testing.T) {
 	f := startAPI(t)
 	ctx := context.Background()
 	f.start(f.config())
-	vpc := f.readyVPC(providerName)
+	vpc := f.readyVPC()
 	function := bgpv1alpha1.SRv6FunctionEndDT46
 	adv := &bgpv1alpha1.BGPAdvertisement{
 		ObjectMeta: metav1.ObjectMeta{Name: "edge-listener-held", Namespace: gatewayNS,

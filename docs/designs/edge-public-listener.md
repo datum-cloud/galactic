@@ -1,6 +1,6 @@
 # Galactic Edge public listener
 
-Status: proposed, with its open decisions settled. The Phase 0 lab proof is done (see [Phase 0 results](#phase-0-results)), and Phase 1, the API, is implemented: `EdgeListener`, the `PublicListener` capability and `NetworkService.spec.edgeListenerRef` exist, but nothing serves a listener yet. It extends the [Galactic Edge Foundation](galactic-edge.md) and reuses the [XDP/DSR gateway](../gateway/architecture.md). The [provider contract](../edge/provider-contract.md) remains the reference for behavior that exists today.
+Status: proposed, with its open decisions settled. The Phase 0 lab proof is done (see [Phase 0 results](#phase-0-results)), and Phase 1, the API, is implemented: `EdgeListener`, the `PublicListener` capability and `NetworkService.spec.edgeListenerRef` exist. Phase 2, core, is implemented: the ingress gVPC, listener admission and status, `/128` publication and the `NetworkService` writer. Gateways do not resolve listener backends yet (Phase 4), so nothing serves a listener. It extends the [Galactic Edge Foundation](galactic-edge.md) and reuses the [XDP/DSR gateway](../gateway/architecture.md). The [provider contract](../edge/provider-contract.md) remains the reference for behavior that exists today.
 
 This design follows the [Datum enhancement template](https://github.com/datum-cloud/enhancements/blob/main/enhancements/template/README.md).
 
@@ -163,7 +163,7 @@ Draft PR #845 ("Allow NLB backends by address within a VPC") also changes this r
 
 ### Ingress gVPC
 
-Core creates one gVPC per provider holding `PublicListener`, named `edge-ingress-<provider>`, in the gateway namespace, with a `/64` from a platform ULA prefix that the operator configures. The gVPC is never exported to tenants and carries no egress policy. Its canonical host VRF exists only on nodes with a listener attachment, using the same mechanism that serves edge attachments on nodes without a local workload.
+Core creates one gVPC per provider holding `PublicListener`, named `edge-ingress-<provider>`, in the gateway namespace, with a `/64` from a platform ULA prefix that the operator configures. The operator also assigns each provider's fabric VPC identity (`galactic-controller --edge-ingress-identity`); a provider without one gets no gVPC, and its listeners are refused with `CapabilityNotGranted`. The gVPC is never exported to tenants and carries no egress policy. Its canonical host VRF exists only on nodes with a listener attachment, using the same mechanism that serves edge attachments on nodes without a local workload.
 
 ### Control path
 
@@ -288,6 +288,7 @@ Each listener has up to 16 ports and two addresses, and each port is one `Networ
 - 2026-11-27: proposed, after a staging test reached MASQUE only through a hand-made `NodePort`.
 - 2026-11-28: open decisions settled in [#1506](https://github.com/datum-cloud/galactic/issues/1506), and listener addresses scoped to one cell.
 - 2026-11-28: Phase 0 proved remote delivery and the reply path, and showed local delivery failing ([#1507](https://github.com/datum-cloud/galactic/issues/1507)).
+- 2026-11-28: Phase 2 core controllers implemented ([#1509](https://github.com/datum-cloud/galactic/issues/1509)).
 
 ## Drawbacks
 

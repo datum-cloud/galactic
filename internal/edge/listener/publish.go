@@ -23,9 +23,11 @@ import (
 
 // publish keeps one BGPAdvertisement of the /128 of each of l's serving
 // backends, in the gVPC's VRF on the backend's node, so the gateways can
-// resolve the backend's uSID, and withdraws every other advertisement of l.
-// A backend serves only once its advertisement can be built (see backends).
-func (r *Reconciler) publish(ctx context.Context, l *galacticv1alpha1.EdgeListener, backends []backend) error {
+// resolve the backend's uSID, and, unless hold is set, withdraws every other
+// advertisement of l. A backend serves only once its advertisement can be
+// built (see backends).
+func (r *Reconciler) publish(ctx context.Context, l *galacticv1alpha1.EdgeListener, backends []backend,
+	hold bool) error {
 	keep := map[string]bool{}
 	for i := range backends {
 		b := &backends[i]
@@ -36,6 +38,9 @@ func (r *Reconciler) publish(ctx context.Context, l *galacticv1alpha1.EdgeListen
 			return err
 		}
 		keep[b.adv.Name] = true
+	}
+	if hold {
+		return nil
 	}
 	return r.withdrawIf(ctx, client.ObjectKeyFromObject(l), func(adv *bgpv1alpha1.BGPAdvertisement) bool {
 		return !keep[adv.Name]
@@ -136,16 +141,42 @@ func subset(want, have map[string]string) bool {
 
 // withdrawGone withdraws the advertisements of the listener named key, which
 // was found gone, except those of a listener recreated under its name since:
-// that listener's own pass decides them.
-func (r *Reconciler) withdrawGone(ctx context.Context, key client.ObjectKey) error {
+// that listener's own pass decides them. A listener removed without its
+// finalizer still has NetworkServices, which the garbage collector deletes
+// through its owner references and the gateways hold until they have
+// withdrawn its addresses; an advertisement is kept while a NetworkService
+// of the listener object it was published for exists, and withdrawGone then
+// reports held.
+func (r *Reconciler) withdrawGone(ctx context.Context, key client.ObjectKey) (bool, error) {
 	var l galacticv1alpha1.EdgeListener
 	err := r.APIReader.Get(ctx, key, &l)
 	if err != nil && !apierrors.IsNotFound(err) {
-		return err
+		return false, err
 	}
-	return r.withdrawIf(ctx, key, func(adv *bgpv1alpha1.BGPAdvertisement) bool {
-		return err != nil || adv.Labels[crdnames.LabelEdgeListener] != string(l.UID)
+	gone := err != nil
+	held := false
+	services := map[string]bool{}
+	werr := r.withdrawIf(ctx, key, func(adv *bgpv1alpha1.BGPAdvertisement) bool {
+		uid := adv.Labels[crdnames.LabelEdgeListener]
+		if !gone && uid == string(l.UID) {
+			return false
+		}
+		has, seen := services[uid]
+		if !seen {
+			var list bgpv1alpha1.NetworkServiceList
+			if err := r.APIReader.List(ctx, &list, client.InNamespace(key.Namespace),
+				client.MatchingLabels{crdnames.LabelEdgeListener: uid}); err != nil {
+				log.FromContext(ctx).Error(err, "list NetworkServices of a gone listener; keeping its advertisement")
+				has = true
+			} else {
+				has = len(list.Items) > 0
+			}
+			services[uid] = has
+		}
+		held = held || has
+		return !has
 	})
+	return held, werr
 }
 
 // listenerAdvertisements reads the advertisements of the listener named key,
@@ -189,4 +220,11 @@ func (r *Reconciler) withdrawIf(ctx context.Context, key client.ObjectKey,
 		}
 	}
 	return nil
+}
+
+// advertisements reports whether any advertisement annotated with the
+// listener named key exists.
+func (r *Reconciler) advertisements(ctx context.Context, key client.ObjectKey) (bool, error) {
+	list, err := r.listenerAdvertisements(ctx, key)
+	return len(list) > 0, err
 }

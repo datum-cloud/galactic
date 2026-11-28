@@ -27,6 +27,9 @@ import (
 )
 
 const (
+	// publicListener is the name of the listener most tests make.
+	publicListener = "public"
+
 	nodeA       = "edge-1"
 	nodeB       = "edge-2"
 	ingressSvc  = "ingress"
@@ -44,12 +47,12 @@ func (f *fixture) listenerConfig() Config {
 	return cfg
 }
 
-// readyVPC waits for provider's ingress gVPC to have its identifier.
-func (f *fixture) readyVPC(name string) *cloudv1alpha1.VPC {
+// readyVPC waits for providerName's ingress gVPC to have its identifier.
+func (f *fixture) readyVPC() *cloudv1alpha1.VPC {
 	f.t.Helper()
 	var vpc *cloudv1alpha1.VPC
-	eventually(f.t, "ingress gVPC "+IngressVPCName(name), func() bool {
-		vpc = f.ingressVPC(name)
+	eventually(f.t, "ingress gVPC "+IngressVPCName(providerName), func() bool {
+		vpc = f.ingressVPC(providerName)
 		return vpc != nil && vpc.Status.VPC != ""
 	})
 	return vpc
@@ -130,12 +133,12 @@ func (f *fixture) expectCondition(name, typ string, status metav1.ConditionStatu
 	f.t.Fatalf("listener %s %s: got %q, want %s %s", name, typ, last, status, reason)
 }
 
-// serving reports each backend of the listener "public" by attachment name
+// serving reports each backend of the listener publicListener by attachment name
 // and whether it is serving.
 func (f *fixture) serving() map[string]bool {
 	f.t.Helper()
 	out := map[string]bool{}
-	for _, b := range f.listener("public").Status.Backends {
+	for _, b := range f.listener(publicListener).Status.Backends {
 		_, n, _ := strings.Cut(b.Attachment, "/")
 		out[n] = b.Serving
 	}
@@ -271,16 +274,16 @@ func (f *fixture) gateway(node string) {
 	})
 }
 
-// acceptedListener starts the controllers and creates an accepted listener
-// named name against an ingress service, returning the ingress gVPC and the
-// service.
-func (f *fixture) acceptedListener(name string) (*cloudv1alpha1.VPC, *galacticv1alpha1.EdgeService) {
+// acceptedListener starts the controllers and creates the accepted listener
+// publicListener against an ingress service, returning the ingress gVPC and
+// the service.
+func (f *fixture) acceptedListener() (*cloudv1alpha1.VPC, *galacticv1alpha1.EdgeService) {
 	f.t.Helper()
 	f.start(f.listenerConfig())
-	vpc := f.readyVPC(providerName)
+	vpc := f.readyVPC()
 	svc := f.newService(ingressSvc, vpc, []string{SocketAccess, PublicListener}, nil)
-	f.newListener(name, ingressSvc, vip6, vip4)
-	f.expectCondition(name, galacticv1alpha1.EdgeListenerAccepted, metav1.ConditionTrue,
+	f.newListener(publicListener, ingressSvc, vip6, vip4)
+	f.expectCondition(publicListener, galacticv1alpha1.EdgeListenerAccepted, metav1.ConditionTrue,
 		galacticv1alpha1.EdgeListenerReasonAccepted)
 	return vpc, svc
 }

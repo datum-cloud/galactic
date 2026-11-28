@@ -77,7 +77,7 @@ func Setup(mgr ctrl.Manager, cfg Config) error {
 	listeners := &Reconciler{
 		Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Namespace: cfg.Namespace,
 		VPCs:        VPCLookup{Reader: mgr.GetAPIReader(), Namespace: cfg.Namespace},
-		VIPPrefixes: cfg.VIPPrefixes, MaxSkew: cfg.MaxSkew, Now: cfg.Now,
+		VIPPrefixes: cfg.VIPPrefixes, MaxSkew: cfg.MaxSkew, Now: cfg.Now, Events: cfg.Events,
 	}
 	if err := listeners.setup(mgr); err != nil {
 		return fmt.Errorf("set up EdgeListener reconciler: %w", err)
@@ -262,7 +262,17 @@ func (r *Reconciler) setup(mgr ctrl.Manager) error {
 		// Another listener's addresses, ports, age and acceptance decide
 		// this one's claims, and so does every NetworkService's.
 		Watches(&galacticv1alpha1.EdgeListener{}, all, builder.WithPredicates(contention)).
-		Watches(&bgpv1alpha1.NetworkService{}, all, builder.WithPredicates(specOrDeletion)).
+		Watches(&bgpv1alpha1.NetworkService{}, handler.EnqueueRequestsFromMapFunc(
+			func(ctx context.Context, o client.Object) []reconcile.Request {
+				out := where(ctx, func(*galacticv1alpha1.EdgeListener) bool { return true })
+				// A listener removed without its finalizer withdraws its
+				// /128s only once its services are gone.
+				if s, ok := o.(*bgpv1alpha1.NetworkService); ok && s.Spec.EdgeListenerRef != nil {
+					out = append(out, reconcile.Request{NamespacedName: client.ObjectKey{
+						Namespace: s.Namespace, Name: s.Spec.EdgeListenerRef.Name}})
+				}
+				return out
+			}), builder.WithPredicates(specOrDeletion)).
 		Watches(&galacticv1alpha1.EdgeProvider{}, handler.EnqueueRequestsFromMapFunc(
 			func(ctx context.Context, o client.Object) []reconcile.Request {
 				return byProvider(ctx, o.GetName())

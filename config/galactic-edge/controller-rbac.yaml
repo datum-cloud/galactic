@@ -159,10 +159,11 @@ subjects:
 # Public listeners, all in the gateway namespace: one ingress gVPC per
 # provider holding PublicListener, created with its fabric identifier in
 # status and deleted once its provider may no longer hold a listener and no
-# EdgeService references it, and each EdgeListener's status. Kubernetes RBAC
-# cannot scope a create by name, so the Role covers every VPC in the
-# namespace, though core writes only those labelled
-# galactic.datumapis.com/edge-ingress.
+# EdgeService references it; each EdgeListener's status and finalizer; and
+# the listener's NetworkServices. Kubernetes RBAC cannot scope a create by
+# name, so the Role covers every VPC and NetworkService in the namespace,
+# though core writes only the VPCs labelled galactic.datumapis.com/edge-ingress
+# and the NetworkServices an EdgeListener controls.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -178,6 +179,19 @@ rules:
   - apiGroups: [galactic.datumapis.com]
     resources: [edgelisteners/status]
     verbs: [get, update, patch]
+  # The finalizer that holds a deleted listener until its NetworkServices
+  # and /128 advertisements are gone, and the owner references that make
+  # each NetworkService the listener's.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgelisteners]
+    verbs: [update, patch]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgelisteners/finalizers]
+    verbs: [update]
+  # One NetworkService per port of each accepted listener.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [networkservices]
+    verbs: [create, update, patch, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

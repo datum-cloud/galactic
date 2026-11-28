@@ -8,14 +8,18 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
@@ -25,8 +29,13 @@ import (
 // waits for has just passed.
 const deadlineRetry = time.Second
 
-// Reconciler admits EdgeListeners, reports their backends and publishes the
-// /128 of each serving backend.
+// teardownRecheck bounds how long a listener waits, with no event, to see
+// that its NetworkServices or advertisements are gone.
+const teardownRecheck = 5 * time.Second
+
+// Reconciler admits EdgeListeners, reports their backends, publishes the
+// /128 of each serving backend and writes each accepted listener's
+// NetworkServices.
 //
 // A listener is Accepted when its provider may hold a listener, its
 // EdgeService grants the provider SocketAccess and PublicListener on the
@@ -37,12 +46,16 @@ const deadlineRetry = time.Second
 // instance's lease and not past its drain deadline, unless its node runs a
 // gateway, which cannot deliver to its own node. Each serving backend's
 // address is advertised into the gVPC's VRF on its node, and withdrawn once
-// it stops serving or its listener is gone.
+// it stops serving or its listener is gone. An accepted listener has one
+// NetworkService per port in the gateway namespace; a listener refused or
+// deleted loses them, and its /128s only once they are gone.
 type Reconciler struct {
 	// Client reads listeners, attachments, instances, leases, services and
-	// gateways from the cache, and writes status.
+	// gateways from the cache, and writes status, finalizers,
+	// NetworkServices and advertisements.
 	Client client.Client
-	// APIReader reads providers, EdgeServices and advertisements uncached.
+	// APIReader reads providers, EdgeServices, advertisements and the
+	// listener's own NetworkServices uncached.
 	APIReader client.Reader
 	// Namespace is the gateway namespace, where NetworkGateways and the
 	// cell's BGP objects live.
@@ -57,7 +70,14 @@ type Reconciler struct {
 	MaxSkew time.Duration
 	// Now is the wall clock. Nil means time.Now.
 	Now func() time.Time
+	// Events records listeners whose NetworkService names are held by
+	// another object; nil records none.
+	Events events.EventRecorder
 }
+
+// ReasonServiceNameTaken is the reason of the Event core records on a
+// listener a NetworkService of whose names another object holds.
+const ReasonServiceNameTaken = "NetworkServiceNameTaken"
 
 func (r *Reconciler) now() time.Time {
 	if r.Now != nil {
@@ -83,25 +103,93 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	var l galacticv1alpha1.EdgeListener
 	switch err := r.Client.Get(ctx, req.NamespacedName, &l); {
 	case apierrors.IsNotFound(err):
-		return ctrl.Result{}, r.withdrawGone(ctx, req.NamespacedName)
+		held, err := r.withdrawGone(ctx, req.NamespacedName)
+		if held {
+			return ctrl.Result{RequeueAfter: teardownRecheck}, err
+		}
+		return ctrl.Result{}, err
 	case err != nil:
 		return ctrl.Result{}, err
 	}
 	if !l.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, nil
+		return r.finalize(ctx, &l)
+	}
+	if !controllerutil.ContainsFinalizer(&l, Finalizer) {
+		before := l.DeepCopy()
+		controllerutil.AddFinalizer(&l, Finalizer)
+		if err := r.Client.Patch(ctx, &l,
+			client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			return ctrl.Result{}, fmt.Errorf("add EdgeListener %s finalizer: %w", req.NamespacedName, err)
+		}
 	}
 	now := r.now()
 	d, err := r.decide(ctx, &l, now)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.publish(ctx, &l, d.backends); err != nil {
+	var want []*bgpv1alpha1.NetworkService
+	if d.grant != nil {
+		want = desiredServices(&l, d.grant.vpc.Status.VPC)
+	}
+	leaving, taken, err := r.syncServices(ctx, &l, want)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if len(taken) > 0 {
+		msg := fmt.Sprintf("NetworkServices %s in %s exist and are not this listener's, so their ports are not "+
+			"served", strings.Join(taken, ", "), l.Namespace)
+		d.programmed.Message += "; " + msg
+		if r.Events != nil {
+			r.Events.Eventf(&l, nil, corev1.EventTypeWarning, ReasonServiceNameTaken, "WriteNetworkService", "%s", msg)
+		}
+	}
+	// A listener no longer accepted keeps its backends' /128s until the
+	// gateways have let its services go, and so withdrawn its addresses.
+	if err := r.publish(ctx, &l, d.backends, d.grant == nil && leaving > 0); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := r.setStatus(ctx, &l, d); err != nil {
 		return ctrl.Result{}, err
 	}
-	return requeue(d.next, now), nil
+	res := requeue(d.next, now)
+	if leaving > 0 && (res.RequeueAfter == 0 || res.RequeueAfter > teardownRecheck) {
+		res.RequeueAfter = teardownRecheck
+	}
+	return res, nil
+}
+
+// finalize tears a deleted listener down in order: it deletes its
+// NetworkServices and waits until they are gone, which the gateways allow
+// only once they have withdrawn its addresses; then it withdraws its
+// backends' /128s; then it removes its finalizer.
+func (r *Reconciler) finalize(ctx context.Context, l *galacticv1alpha1.EdgeListener) (ctrl.Result, error) {
+	if !controllerutil.ContainsFinalizer(l, Finalizer) {
+		return ctrl.Result{}, nil
+	}
+	leaving, _, err := r.syncServices(ctx, l, nil)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if leaving > 0 {
+		return ctrl.Result{RequeueAfter: teardownRecheck}, nil
+	}
+	key := client.ObjectKeyFromObject(l)
+	if err := r.withdrawIf(ctx, key, func(*bgpv1alpha1.BGPAdvertisement) bool { return true }); err != nil {
+		return ctrl.Result{}, err
+	}
+	switch left, err := r.advertisements(ctx, key); {
+	case err != nil:
+		return ctrl.Result{}, err
+	case left:
+		return ctrl.Result{RequeueAfter: teardownRecheck}, nil
+	}
+	before := l.DeepCopy()
+	controllerutil.RemoveFinalizer(l, Finalizer)
+	if err := r.Client.Patch(ctx, l,
+		client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); client.IgnoreNotFound(err) != nil {
+		return ctrl.Result{}, fmt.Errorf("remove EdgeListener %s finalizer: %w", key, err)
+	}
+	return ctrl.Result{}, nil
 }
 
 // decide admits l and decides its backends.

@@ -29,7 +29,7 @@ func TestListenerAdmission(t *testing.T) {
 	f.newProvider("unapproved", PublicListener)
 	f.setApproved("unapproved", false)
 	f.start(f.listenerConfig())
-	vpc := f.readyVPC(providerName)
+	vpc := f.readyVPC()
 	accepted, programmed := galacticv1alpha1.EdgeListenerAccepted, galacticv1alpha1.EdgeListenerProgrammed
 	expectRefused := func(name, reason string) {
 		t.Helper()
@@ -78,12 +78,12 @@ func TestListenerAdmission(t *testing.T) {
 	tenant.Spec.VPCRef = "tenantvpc"
 	tenant.Spec.BackendSelector = webSelector
 	f.create(&tenant)
-	f.newListener("public", ingressSvc, vip6, vip4)
-	expectRefused("public", galacticv1alpha1.EdgeListenerReasonAddressClaimed)
+	f.newListener(publicListener, ingressSvc, vip6, vip4)
+	expectRefused(publicListener, galacticv1alpha1.EdgeListenerReasonAddressClaimed)
 	if err := f.admin.Delete(ctx, &tenant); err != nil {
 		t.Fatal(err)
 	}
-	f.expectCondition("public", accepted, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonAccepted)
+	f.expectCondition(publicListener, accepted, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonAccepted)
 
 	// A service created after the listener does not evict it.
 	nextSecond()
@@ -92,7 +92,7 @@ func TestListenerAdmission(t *testing.T) {
 	late.Spec.BackendSelector = webSelector
 	f.create(&late)
 	never(t, "a newer NetworkService evicted an accepted listener", func() bool {
-		c := meta.FindStatusCondition(f.listener("public").Status.Conditions, accepted)
+		c := meta.FindStatusCondition(f.listener(publicListener).Status.Conditions, accepted)
 		return c == nil || c.Status != metav1.ConditionTrue
 	})
 	if err := f.admin.Delete(ctx, &late); err != nil {
@@ -107,8 +107,8 @@ func TestListenerAdmission(t *testing.T) {
 	expectRefused("newer", galacticv1alpha1.EdgeListenerReasonAddressClaimed)
 	f.newListener("same-service", ingressSvc, "2001:db8:100::99")
 	expectRefused("same-service", notGranted)
-	f.expectCondition("public", accepted, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonAccepted)
-	if err := f.admin.Delete(ctx, f.listener("public")); err != nil {
+	f.expectCondition(publicListener, accepted, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonAccepted)
+	if err := f.admin.Delete(ctx, f.listener(publicListener)); err != nil {
 		t.Fatal(err)
 	}
 	f.expectCondition("newer", accepted, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonAccepted)
@@ -122,14 +122,14 @@ func TestListenerAdmission(t *testing.T) {
 func TestListenerBackends(t *testing.T) {
 	f := startAPI(t)
 	programmed := galacticv1alpha1.EdgeListenerProgrammed
-	vpc, svc := f.acceptedListener("public")
-	f.expectCondition("public", programmed, metav1.ConditionFalse, galacticv1alpha1.EdgeListenerReasonNoBackends)
+	vpc, svc := f.acceptedListener()
+	f.expectCondition(publicListener, programmed, metav1.ConditionFalse, galacticv1alpha1.EdgeListenerReasonNoBackends)
 	// A backend serves only once its address can be published.
 	f.vrf(vpc, nodeA, "router-a", 5)
 
 	a := f.newBackend("a", svc, vpc, nodeA, 1)
-	f.expectCondition("public", programmed, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonBackendsReady)
-	l := f.listener("public")
+	f.expectCondition(publicListener, programmed, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonBackendsReady)
+	l := f.listener(publicListener)
 	if len(l.Status.Backends) != 1 {
 		t.Fatalf("backends = %+v, want one", l.Status.Backends)
 	}
@@ -140,12 +140,12 @@ func TestListenerBackends(t *testing.T) {
 
 	// The provider clears Ready.
 	f.setReady(a, metav1.ConditionFalse)
-	f.expectCondition("public", programmed, metav1.ConditionFalse, galacticv1alpha1.EdgeListenerReasonNoBackends)
+	f.expectCondition(publicListener, programmed, metav1.ConditionFalse, galacticv1alpha1.EdgeListenerReasonNoBackends)
 	if f.serving()[a.att.Name] {
 		t.Error("a backend that is not Ready is serving")
 	}
 	f.setReady(a, metav1.ConditionTrue)
-	f.expectCondition("public", programmed, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonBackendsReady)
+	f.expectCondition(publicListener, programmed, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonBackendsReady)
 
 	// A backend on a gateway node is excluded.
 	f.gateway(nodeB)
@@ -155,22 +155,22 @@ func TestListenerBackends(t *testing.T) {
 		return ok && !s
 	})
 	f.setReady(a, metav1.ConditionFalse)
-	f.expectCondition("public", programmed, metav1.ConditionFalse,
+	f.expectCondition(publicListener, programmed, metav1.ConditionFalse,
 		galacticv1alpha1.EdgeListenerReasonLocalBackendsExcluded)
 	f.setReady(a, metav1.ConditionTrue)
-	f.expectCondition("public", programmed, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonBackendsReady)
+	f.expectCondition(publicListener, programmed, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonBackendsReady)
 
 	// A draining backend serves until its drain deadline.
 	f.startDrain(a, time.Now().Add(6*time.Second).Truncate(time.Second))
 	never(t, "stopped serving before the drain deadline", func() bool { return !f.serving()[a.att.Name] })
-	f.expectCondition("public", programmed, metav1.ConditionFalse,
+	f.expectCondition(publicListener, programmed, metav1.ConditionFalse,
 		galacticv1alpha1.EdgeListenerReasonLocalBackendsExcluded)
 
 	// A released lease stops a backend at once.
 	c := f.newBackend("c", svc, vpc, nodeA, 3)
-	f.expectCondition("public", programmed, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonBackendsReady)
+	f.expectCondition(publicListener, programmed, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonBackendsReady)
 	f.releaseLease(c)
-	f.expectCondition("public", programmed, metav1.ConditionFalse,
+	f.expectCondition(publicListener, programmed, metav1.ConditionFalse,
 		galacticv1alpha1.EdgeListenerReasonLocalBackendsExcluded)
 	if f.serving()[c.att.Name] {
 		t.Error("a backend whose lease is released is serving")
