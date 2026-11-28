@@ -1,6 +1,6 @@
 # Galactic Edge public listener
 
-Status: proposed, with its open decisions settled. The Phase 0 lab proof is done (see [Phase 0 results](#phase-0-results)), and Phase 1, the API, is implemented: `EdgeListener`, the `PublicListener` capability and `NetworkService.spec.edgeListenerRef` exist, but nothing serves a listener yet. It extends the [Galactic Edge Foundation](galactic-edge.md) and reuses the [XDP/DSR gateway](../gateway/architecture.md). The [provider contract](../edge/provider-contract.md) remains the reference for behavior that exists today.
+Status: proposed, with its open decisions settled. The Phase 0 lab proof is done (see [Phase 0 results](#phase-0-results)), and Phase 1, the API, is implemented: `EdgeListener`, the `PublicListener` capability and `NetworkService.spec.edgeListenerRef` exist, but nothing serves a listener yet. Phase 3's unmatched-egress drop is implemented. It extends the [Galactic Edge Foundation](galactic-edge.md) and reuses the [XDP/DSR gateway](../gateway/architecture.md). The [provider contract](../edge/provider-contract.md) remains the reference for behavior that exists today.
 
 This design follows the [Datum enhancement template](https://github.com/datum-cloud/enhancements/blob/main/enhancements/template/README.md).
 
@@ -212,6 +212,8 @@ Every listener service also carries a gateway health check, as a second signal b
 
 Listener attachments use the `PublicService` traffic policy path in both directions, like tenant VIP backends. The ingress VRF has no default route. A packet from a listener attachment that does not match a VIP translation row is dropped and counted under a new reason, `ListenerUnmatchedEgress`.
 
+The node agent marks a listener attachment's host link in `edge_listener_link_table` when the attachment's `EdgeService` grants `PublicListener`, and clears the mark when the grant goes or the link is removed. `usid_egress` drops anything a marked link sends that misses the VIP translation rows, after its link-local and Neighbor Discovery exits, and counts it as `galactic_usid_drops_total{reason="listener_unmatched_egress"}`. The drop does not depend on the ingress VRF's routes. A datapath that predates the map leaves a listener attachment unprogrammed rather than unconfined.
+
 ### Implementation phases
 
 | Phase | Work | Gate |
@@ -219,7 +221,7 @@ Listener attachments use the `PublicService` traffic policy path in both directi
 | 0 | On the containerlab gvpc lab, hand-wire a `SocketAccess` attachment as a DSR backend: `/128` advertisement and binding, relying on the existing host link registration. Confirm the VIP reply translation on the edge host link, and qualify local and remote delivery. | Bidirectional UDP and TCP to a pod VRF socket through a gateway VIP, for both families, when the backend is not on the receiving gateway's node; local delivery's outcome recorded. Done, see [Phase 0 results](#phase-0-results). |
 | 1 | API: capability enums, `EdgeListener`, `NetworkService.spec.edgeListenerRef` and its rule against `backendSelector` | API review and CRD validation tests |
 | 2 | Core: ingress gVPC, listener admission and status, `/128` publication, `NetworkService` writer | envtest coverage of every status reason |
-| 3 | Node agent and datapath: unmatched-egress drop. Phase 0 found no gap in VIP reply translation on edge host links. | Lab packet tests, including negative egress |
+| 3 | Node agent and datapath: unmatched-egress drop. Phase 0 found no gap in VIP reply translation on edge host links. | Lab packet tests, including negative egress. Done in [#1510](https://github.com/datum-cloud/galactic/issues/1510). |
 | 4 | Gateway: backend resolution from listener backends, eligibility, local-delivery exclusion | Lab failover: drain, lease expiry, API outage, gateway loss |
 | 5 | MASQUE: listener attachment, sockets bound to the pod VRF, public `--authority`. Remove the Service overlay in deployment. | An independent client passes HTTP/3 and HTTP/2 through the VIP, IPv6 and IPv4 |
 
@@ -264,7 +266,7 @@ Roll out to the staging labs first, with the existing overlay left in place on a
 - `EdgeListener` conditions `Accepted` and `Programmed`, and per-backend `serving`.
 - The gateway's existing per-rule packet, drop and advertisement metrics, labelled with the listener name.
 - `galactic_edge_foundation_failures_total` for listener attachment failures.
-- A counter for `ListenerUnmatchedEgress`.
+- `galactic_usid_drops_total{reason="listener_unmatched_egress"}` for `ListenerUnmatchedEgress`.
 
 ### Dependencies
 
@@ -288,6 +290,7 @@ Each listener has up to 16 ports and two addresses, and each port is one `Networ
 - 2026-11-27: proposed, after a staging test reached MASQUE only through a hand-made `NodePort`.
 - 2026-11-28: open decisions settled in [#1506](https://github.com/datum-cloud/galactic/issues/1506), and listener addresses scoped to one cell.
 - 2026-11-28: Phase 0 proved remote delivery and the reply path, and showed local delivery failing ([#1507](https://github.com/datum-cloud/galactic/issues/1507)).
+- 2026-11-28: Phase 3 added the unmatched-egress drop on listener host links ([#1510](https://github.com/datum-cloud/galactic/issues/1510)).
 
 ## Drawbacks
 

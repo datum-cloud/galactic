@@ -32,17 +32,20 @@ import (
 // PinDir.
 type PinnedDatapath struct{ PinDir string }
 
-// Register implements Datapath: the link's gate row first, so the link
-// carries only its own address from the moment usid_egress and tp_deliver
-// are attached to it, then its traffic policy row and programs
-// (attachreg.RegisterHostLink).
-func (d PinnedDatapath) Register(vrfTable, ifindex uint32, ifname string, addr netip.Addr) error {
+// Register implements Datapath: the link's gate row and listener mark first,
+// so the link carries only its own address, and a listener's only VIP
+// replies, from the moment usid_egress and tp_deliver are attached to it,
+// then its traffic policy row and programs (attachreg.RegisterHostLink).
+func (d PinnedDatapath) Register(vrfTable, ifindex uint32, ifname string, addr netip.Addr, listener bool) error {
 	gates, err := forwardgatemap.OpenPinned(d.PinDir)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = gates.Close() }()
 	if err := gates.SetLink(ifindex, addr); err != nil {
+		return err
+	}
+	if err := gates.SetListener(ifindex, listener); err != nil {
 		return err
 	}
 	return attachreg.RegisterHostLink(d.PinDir, vrfTable, ifindex, ifname, addr)
@@ -174,6 +177,9 @@ func (a *Agent) SetupWithManager(mgr ctrl.Manager) error {
 	if err := ctrl.NewControllerManagedBy(mgr).
 		Named("edge-agent").
 		Watches(&galacticv1alpha1.EdgeAttachment{}, toPass).
+		// A service gaining or losing PublicListener changes which links are
+		// listener links.
+		Watches(&galacticv1alpha1.EdgeService{}, toPass).
 		WatchesRawSource(source.Channel(start, toPass)).
 		WatchesRawSource(source.Channel(gated, toPass)).
 		Complete(reconcile.Func(func(ctx context.Context, _ reconcile.Request) (reconcile.Result, error) {

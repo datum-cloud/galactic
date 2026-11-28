@@ -18,6 +18,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/diag"
@@ -137,6 +138,55 @@ func TestAttachDetach(t *testing.T) {
 	}
 	f.expectLocal(vpcA)
 	f.expectLocal(vpcB, addr+"/128")
+}
+
+// TestListenerLinks: an attachment against an EdgeService that grants
+// PublicListener registers its host link as a listener's, any other as not,
+// and the mark follows the service's grant from one pass to the next.
+func TestListenerLinks(t *testing.T) {
+	const socketAccess = "SocketAccess"
+	f := newFixture(t)
+	ctx := context.Background()
+	svc := &galacticv1alpha1.EdgeService{
+		ObjectMeta: metav1.ObjectMeta{Name: "listener", Namespace: edgeNS, UID: "33333333-0000-0000-0000-000000000001"},
+		Spec: galacticv1alpha1.EdgeServiceSpec{
+			Capabilities: []string{socketAccess, capabilityPublicListener},
+		},
+	}
+	if err := f.client.Create(ctx, svc); err != nil {
+		t.Fatal(err)
+	}
+	a := f.agent()
+	f.pod(pod1UID)
+	f.attach("a", attA, pod1UID, vpcA, addr, false)
+	f.attach("b", attB, pod1UID, vpcB, addr, false)
+	att := f.get("a")
+	att.Spec.ServiceRef = galacticv1alpha1.EdgeServiceReference{Namespace: edgeNS, Name: svc.Name, UID: string(svc.UID)}
+	if err := f.client.Update(ctx, att); err != nil {
+		t.Fatal(err)
+	}
+	f.reconcile(a)
+	f.programmed("a")
+	f.programmed("b")
+	linkA, linkB := uint32(f.hostLink("a").Attrs().Index), uint32(f.hostLink("b").Attrs().Index)
+	if !f.dp.listener(linkA) {
+		t.Error("a's host link is not registered as a listener's")
+	}
+	if f.dp.listener(linkB) {
+		t.Error("b's host link is registered as a listener's")
+	}
+
+	if err := f.client.Get(ctx, client.ObjectKeyFromObject(svc), svc); err != nil {
+		t.Fatal(err)
+	}
+	svc.Spec.Capabilities = []string{socketAccess}
+	if err := f.client.Update(ctx, svc); err != nil {
+		t.Fatal(err)
+	}
+	f.reconcile(a)
+	if f.dp.listener(linkA) {
+		t.Error("a's host link is still a listener's after its service stopped granting PublicListener")
+	}
 }
 
 // TestNewLinkClearsStaleRows: a link the agent creates is registered with no

@@ -130,8 +130,8 @@ func inNS(path string, fn func() error) error {
 	return fnErr
 }
 
-func (d nsDatapath) Register(vrfTable, ifindex uint32, ifname string, addr netip.Addr) error {
-	return inNS(d.host, func() error { return d.PinnedDatapath.Register(vrfTable, ifindex, ifname, addr) })
+func (d nsDatapath) Register(vrfTable, ifindex uint32, ifname string, addr netip.Addr, listener bool) error {
+	return inNS(d.host, func() error { return d.PinnedDatapath.Register(vrfTable, ifindex, ifname, addr, listener) })
 }
 
 func (d nsDatapath) Unregister(ifindex uint32) error {
