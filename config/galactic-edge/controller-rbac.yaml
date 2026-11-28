@@ -150,3 +150,36 @@ subjects:
   - kind: ServiceAccount
     name: galactic-controller
     namespace: galactic-system
+---
+# Public listeners: one ingress gVPC per provider holding PublicListener,
+# created in the gateway namespace with its fabric identifier in status,
+# and deleted once its provider may no longer hold a listener and no
+# EdgeService references it. Kubernetes RBAC cannot scope a create by name,
+# so the Role covers every VPC in the gateway namespace, though core writes
+# only those labelled galactic.datumapis.com/edge-ingress.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: galactic-controller-edge-listener
+  namespace: galactic-system
+rules:
+  - apiGroups: [galactic.datumapis.com]
+    resources: [vpcs]
+    verbs: [create, update, patch, delete]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [vpcs/status]
+    verbs: [get, update, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: galactic-controller-edge-listener
+  namespace: galactic-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: galactic-controller-edge-listener
+subjects:
+  - kind: ServiceAccount
+    name: galactic-controller
+    namespace: galactic-system

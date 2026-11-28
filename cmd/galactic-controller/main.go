@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -42,6 +43,7 @@ import (
 	"go.datum.net/galactic/internal/edge/admission"
 	edgeattachment "go.datum.net/galactic/internal/edge/attachment"
 	edgediag "go.datum.net/galactic/internal/edge/diag"
+	edgelistener "go.datum.net/galactic/internal/edge/listener"
 	edgeroute "go.datum.net/galactic/internal/edge/route"
 	"go.datum.net/galactic/internal/edge/timing"
 	"go.datum.net/galactic/internal/logging"
@@ -73,6 +75,8 @@ type options struct {
 	hubKubeconfig      string
 	edge               bool
 	edgeMaxSkew        time.Duration
+	edgeIngressIDs     []string
+	edgeIngressPrefix  string
 }
 
 func main() {
@@ -120,6 +124,12 @@ func newRootCommand() *cobra.Command {
 	f.DurationVar(&o.edgeMaxSkew, "edge-max-skew", 2*time.Second,
 		"Cell role: maximum wall-clock error of any node; an EdgeService stops admitting this long before its "+
 			"validUntil. It must equal galactic-edge's --max-skew")
+	f.StringSliceVar(&o.edgeIngressIDs, "edge-ingress-identity", nil,
+		"Cell role with --edge: <provider>=<identity> giving a provider's ingress gVPC its decimal fabric VPC "+
+			"identity; repeat it or separate entries with commas. A provider without one gets no ingress gVPC")
+	f.StringVar(&o.edgeIngressPrefix, "edge-ingress-prefix", "",
+		"Cell role with --edge: IPv6 unique local prefix, /64 or shorter, from which each ingress gVPC takes a /64; "+
+			"required with --edge-ingress-identity")
 	logOpts.BindFlags(cmd.PersistentFlags())
 	return cmd
 }
@@ -195,6 +205,9 @@ func run(parent context.Context, o *options) error {
 		if err := edgeroute.Setup(mgr, params, timing.BootClock, galactic.SystemNamespace, rec); err != nil {
 			return fmt.Errorf("set up edge routes: %w", err)
 		}
+		if err := setupListeners(mgr, o); err != nil {
+			return err
+		}
 	}
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		return err
@@ -204,6 +217,29 @@ func run(parent context.Context, o *options) error {
 	}
 	slog.Info("starting galactic-controller", "role", o.role, "version", metadata.Version)
 	return mgr.Start(ctx)
+}
+
+// setupListeners parses the public listener flags and registers the
+// listener controllers.
+func setupListeners(mgr ctrl.Manager, o *options) error {
+	identities, err := edgelistener.ParseIdentities(o.edgeIngressIDs)
+	if err != nil {
+		return fmt.Errorf("--edge-ingress-identity: %w", err)
+	}
+	prefix, err := edgelistener.ParseIngressPrefix(o.edgeIngressPrefix)
+	if err != nil {
+		return fmt.Errorf("--edge-ingress-prefix: %w", err)
+	}
+	if len(identities) > 0 && !prefix.IsValid() {
+		return errors.New("--edge-ingress-prefix is required with --edge-ingress-identity")
+	}
+	if err := edgelistener.Setup(mgr, edgelistener.Config{
+		Namespace: galactic.SystemNamespace, Identities: identities, IngressPrefix: prefix,
+		Events: mgr.GetEventRecorder("galactic-controller"),
+	}); err != nil {
+		return fmt.Errorf("set up edge listeners: %w", err)
+	}
+	return nil
 }
 
 // SetupCloud registers the Galactic data-plane status controller and the
