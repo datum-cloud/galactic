@@ -7,15 +7,18 @@ package listener
 import (
 	"context"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
@@ -281,4 +284,82 @@ func TestIngressIdentityInUse(t *testing.T) {
 	eventually(t, "the released identity to be recorded", func() bool {
 		return ready(f.ingressVPC(providerName), want, metav1.ConditionTrue, ReasonIdentityAssigned)
 	})
+}
+
+// TestIngressReclaimRace checks that reclaim deletes only the ingress gVPC
+// it inspected: a gVPC another controller adopts between the read and the
+// delete is left alone, and one changed in any other way is decided again
+// rather than deleted.
+func TestIngressReclaimRace(t *testing.T) {
+	f := startAPI(t)
+	ctx := context.Background()
+	base, err := client.NewWithWatch(f.cfg, client.Options{Scheme: f.scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name string
+		// change rewrites the VPC between reclaim's read and its delete.
+		change func(*cloudv1alpha1.VPC)
+		// kept is whether the gVPC must survive and reclaim return nil.
+		kept bool
+	}{
+		{"Adopted", func(v *cloudv1alpha1.VPC) {
+			v.OwnerReferences = []metav1.OwnerReference{{APIVersion: "networking.example.com/v1",
+				Kind: "NetworkContext", Name: v.Name, UID: "00000000-0000-0000-0000-000000000002",
+				Controller: ptr.To(true)}}
+		}, true},
+		{"Relabelled", func(v *cloudv1alpha1.VPC) { v.Labels["example.com/touched"] = "true" }, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			vpc := &cloudv1alpha1.VPC{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: gatewayNS, Name: "race-" + strings.ToLower(tt.name),
+					Labels:      map[string]string{LabelIngress: LabelIngressValue},
+					Annotations: map[string]string{AnnotationIngressProvider: providerName},
+				},
+				Spec: cloudv1alpha1.VPCSpec{Networks: []cloudv1alpha1.Network{"fd00:e1:0:9::/64"}},
+			}
+			f.create(vpc)
+			inspected := vpc.DeepCopy()
+			once := false
+			c := interceptor.NewClient(base, interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if !once {
+						once = true
+						var cur cloudv1alpha1.VPC
+						f.get(client.ObjectKeyFromObject(obj), &cur)
+						tt.change(&cur)
+						if err := f.admin.Update(ctx, &cur); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			})
+			r := &IngressReconciler{Client: c, APIReader: f.admin, Namespace: gatewayNS}
+			err := r.reclaim(ctx, inspected, providerName, "test")
+			var cur cloudv1alpha1.VPC
+			exists := f.get(client.ObjectKeyFromObject(vpc), &cur)
+			if !exists || !cur.DeletionTimestamp.IsZero() {
+				t.Fatalf("reclaim deleted a gVPC changed after it was inspected")
+			}
+			if tt.kept {
+				if err != nil {
+					t.Errorf("reclaim of an adopted gVPC = %v, want nil", err)
+				}
+				return
+			}
+			if !apierrors.IsConflict(err) {
+				t.Errorf("reclaim of a changed gVPC = %v, want a conflict", err)
+			}
+			// The next pass, on the version it reads, reclaims it.
+			if err := r.reclaim(ctx, &cur, providerName, "test"); err != nil {
+				t.Fatal(err)
+			}
+			if f.get(client.ObjectKeyFromObject(vpc), &cur) && cur.DeletionTimestamp.IsZero() {
+				t.Error("the next pass did not reclaim the gVPC")
+			}
+		})
+	}
 }
