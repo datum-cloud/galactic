@@ -17,6 +17,7 @@ import (
 
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/crdnames"
 	"go.datum.net/galactic/internal/edge/admission"
 )
 
@@ -110,7 +111,10 @@ func TestClaimedBy(t *testing.T) {
 		s.Spec.EdgeListenerRef = &bgpv1alpha1.NetworkServiceEdgeListenerReference{Name: listener}
 		return s
 	}
-	ranged := netService("tenant", "range", vip6, udp, 0)
+	gw := func(name, vip string, protocol bgpv1alpha1.NetworkServiceProtocol, port int32) bgpv1alpha1.NetworkService {
+		return netService(gatewayNS, name, vip, protocol, port)
+	}
+	ranged := gw("range", vip6, udp, 0)
 	ranged.Spec.PortRange = &bgpv1alpha1.PortRange{Start: 400, End: 500}
 	deleting := listenerAt("old-deleting", 10, vip6)
 	deleting.DeletionTimestamp = &metav1.Time{Time: time.Unix(200, 0)}
@@ -127,8 +131,16 @@ func TestClaimedBy(t *testing.T) {
 		svc.CreationTimestamp = metav1.Unix(sec, 0)
 		return svc
 	}
-	newer := at(netService("tenant", "newer", vip6, udp, 443), 101)
-	sameAge := at(netService("tenant", "same", vip6, udp, 443), 100)
+	newer := at(gw("newer", vip6, udp, 443), 101)
+	sameAge := at(gw("same", vip6, udp, 443), 100)
+	refusedBy := func(typ, reason string) bgpv1alpha1.NetworkService {
+		svc := gw("refused-"+strings.ToLower(reason), vip6, udp, 443)
+		svc.Status.Conditions = []metav1.Condition{{Type: typ, Status: metav1.ConditionFalse, Reason: reason}}
+		return svc
+	}
+	noNodes := gw("no-nodes", vip6, udp, 443)
+	noNodes.Status.Conditions = []metav1.Condition{{Type: bgpv1alpha1.ConditionTypeAccepted,
+		Status: metav1.ConditionFalse, Reason: "NoGatewayNodes"}}
 	newerRefused := listenerAt("late", 300, vip6)
 	newerRefused.Status.Conditions = []metav1.Condition{{Type: galacticv1alpha1.EdgeListenerAccepted,
 		Status: metav1.ConditionFalse, Reason: galacticv1alpha1.EdgeListenerReasonAddressClaimed}}
@@ -142,20 +154,26 @@ func TestClaimedBy(t *testing.T) {
 		want      string
 	}{
 		{"Nothing", nil, nil, ""},
-		{"OtherPort", nil, []bgpv1alpha1.NetworkService{netService("tenant", "a", vip6, udp, 8443)}, ""},
-		{"OtherProtocol", nil, []bgpv1alpha1.NetworkService{netService("tenant", "a", vip6, "sctp", 443)}, ""},
-		{"OtherAddress", nil, []bgpv1alpha1.NetworkService{netService("tenant", "a", "2001:db8:100::11", udp, 443)},
-			""},
-		{"TenantService", nil, []bgpv1alpha1.NetworkService{netService("tenant", "a", vip4, tcp, 443)},
-			"NetworkService tenant/a"},
-		{"PortRange", nil, []bgpv1alpha1.NetworkService{ranged}, "NetworkService tenant/range"},
-		{"LeastName", nil, []bgpv1alpha1.NetworkService{netService("tenant", "b", vip6, udp, 443),
-			netService("tenant", "a", vip4, udp, 443)}, "NetworkService tenant/a"},
+		{"OtherPort", nil, []bgpv1alpha1.NetworkService{gw("a", vip6, udp, 8443)}, ""},
+		{"OtherProtocol", nil, []bgpv1alpha1.NetworkService{gw("a", vip6, "sctp", 443)}, ""},
+		{"OtherAddress", nil, []bgpv1alpha1.NetworkService{gw("a", "2001:db8:100::11", udp, 443)}, ""},
+		{"GatewayService", nil, []bgpv1alpha1.NetworkService{gw("a", vip4, tcp, 443)},
+			"NetworkService " + gatewayNS + "/a"},
+		{"PortRange", nil, []bgpv1alpha1.NetworkService{ranged}, "NetworkService " + gatewayNS + "/range"},
+		{"LeastName", nil, []bgpv1alpha1.NetworkService{gw("b", vip6, udp, 443), gw("a", vip4, udp, 443)},
+			"NetworkService " + gatewayNS + "/a"},
+		{"ProjectService", nil, []bgpv1alpha1.NetworkService{netService("tenant", "a", vip4, tcp, 443)}, ""},
+		{"VIPClaimedOnNode", nil, []bgpv1alpha1.NetworkService{refusedBy("node-a/Programmed", "VIPClaimed")}, ""},
+		{"VIPOutsidePool", nil, []bgpv1alpha1.NetworkService{
+			refusedBy(bgpv1alpha1.ConditionTypeAccepted, "VIPOutsidePool")}, ""},
+		{"OwnershipDenied", nil, []bgpv1alpha1.NetworkService{
+			refusedBy(bgpv1alpha1.ConditionTypeAccepted, bgpv1alpha1.AcceptedReasonOwnershipDenied)}, ""},
+		{"NoGatewayNodesStillClaims", nil, []bgpv1alpha1.NetworkService{noNodes},
+			"NetworkService " + gatewayNS + "/no-nodes"},
 		{"OwnService", []galacticv1alpha1.EdgeListener{self},
 			[]bgpv1alpha1.NetworkService{withRef(netService(gatewayNS, "self-udp-443", vip6, udp, 443), "self")}, ""},
 		{"OwnServiceElsewhere", []galacticv1alpha1.EdgeListener{self},
-			[]bgpv1alpha1.NetworkService{withRef(netService("tenant", "x", vip6, udp, 443), "self")},
-			"NetworkService tenant/x"},
+			[]bgpv1alpha1.NetworkService{withRef(netService("tenant", "x", vip6, udp, 443), "self")}, ""},
 		{"NewerListener", []galacticv1alpha1.EdgeListener{self, listenerAt("newer", 200, vip6)}, nil, ""},
 		{"NewerListenersService", []galacticv1alpha1.EdgeListener{self, listenerAt("newer", 200, vip6)},
 			[]bgpv1alpha1.NetworkService{withRef(netService(gatewayNS, "newer-udp-443", vip6, udp, 443), "newer")}, ""},
@@ -165,7 +183,7 @@ func TestClaimedBy(t *testing.T) {
 			"EdgeListener " + gatewayNS + "/peer"},
 		{"SameAgeGreaterName", []galacticv1alpha1.EdgeListener{self, listenerAt("then", 100, vip6)}, nil, ""},
 		{"NewerService", nil, []bgpv1alpha1.NetworkService{newer}, ""},
-		{"SameAgeService", nil, []bgpv1alpha1.NetworkService{sameAge}, "NetworkService tenant/same"},
+		{"SameAgeService", nil, []bgpv1alpha1.NetworkService{sameAge}, "NetworkService " + gatewayNS + "/same"},
 		{"NewerRefusedListenersService", []galacticv1alpha1.EdgeListener{self, newerRefused},
 			[]bgpv1alpha1.NetworkService{withRef(netService(gatewayNS, "late-udp-443", vip6, udp, 443), "late")}, ""},
 		{"OlderListenersServiceAfterSelf", []galacticv1alpha1.EdgeListener{self, listenerAt("older", 50, vip4)},
@@ -292,6 +310,31 @@ func TestProgrammed(t *testing.T) {
 			c := programmed(&l, tt.accepted, tt.backends)
 			if c.Status != tt.status || c.Reason != tt.reason {
 				t.Errorf("programmed = %s %s, want %s %s", c.Status, c.Reason, tt.status, tt.reason)
+			}
+		})
+	}
+}
+
+// TestListenersAdvertisement: only an advertisement carrying the listener
+// label and the listener's key is the listener's to update.
+func TestListenersAdvertisement(t *testing.T) {
+	l := listenerAt(publicListener, 1, vip6)
+	key := crdnames.EdgeListenerKey(gatewayNS, publicListener)
+	for _, tt := range []struct {
+		name   string
+		labels map[string]string
+		want   bool
+	}{
+		{"Unlabelled", nil, false},
+		{"KeyOnly", map[string]string{crdnames.LabelEdgeListenerKey: key}, false},
+		{"OtherListener", map[string]string{crdnames.LabelEdgeListener: "uid",
+			crdnames.LabelEdgeListenerKey: crdnames.EdgeListenerKey(gatewayNS, "other")}, false},
+		{"Ours", map[string]string{crdnames.LabelEdgeListener: "uid", crdnames.LabelEdgeListenerKey: key}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			adv := &bgpv1alpha1.BGPAdvertisement{ObjectMeta: metav1.ObjectMeta{Labels: tt.labels}}
+			if got := listenersAdvertisement(adv, &l); got != tt.want {
+				t.Errorf("listenersAdvertisement = %v, want %v", got, tt.want)
 			}
 		})
 	}

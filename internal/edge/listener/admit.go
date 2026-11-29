@@ -20,6 +20,7 @@ import (
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/attachment"
 )
 
 // refusal is why core does not accept a listener: an Accepted reason and a
@@ -100,6 +101,9 @@ func (r *Reconciler) checkGrant(ctx context.Context, l *galacticv1alpha1.EdgeLis
 		return nil, refuse(notGranted, "EdgeService %s/%s grants provider %q, not %q", ref.Namespace, ref.Name,
 			svc.Spec.ProviderRef.Name, l.Spec.ProviderRef.Name), nil
 	}
+	if why := serviceNotAdmitted(svc); why != "" {
+		return nil, refuse(notGranted, "EdgeService %s/%s %s", ref.Namespace, ref.Name, why), nil
+	}
 	for _, c := range []string{SocketAccess, PublicListener} {
 		if !slices.Contains(svc.Spec.Capabilities, c) {
 			return nil, refuse(notGranted, "EdgeService %s/%s does not grant %s", ref.Namespace, ref.Name, c), nil
@@ -142,6 +146,20 @@ func contends(l *galacticv1alpha1.EdgeListener) bool {
 		(c == nil || c.Status != metav1.ConditionFalse || c.ObservedGeneration != l.Generation)
 }
 
+// serviceNotAdmitted returns why svc's own Admitted condition does not admit
+// it, or "" when it does: the condition is True and describes svc's current
+// generation.
+func serviceNotAdmitted(svc *galacticv1alpha1.EdgeService) string {
+	c := meta.FindStatusCondition(svc.Status.Conditions, attachment.ConditionServiceAdmitted)
+	switch {
+	case c == nil || c.ObservedGeneration != svc.Generation:
+		return fmt.Sprintf("has no Admitted condition for generation %d yet", svc.Generation)
+	case c.Status != metav1.ConditionTrue:
+		return fmt.Sprintf("is not admitted: %s: %s", c.Reason, c.Message)
+	}
+	return ""
+}
+
 // older reports whether listener a was created before b, breaking a tie by
 // name.
 func older(a, b *galacticv1alpha1.EdgeListener) bool {
@@ -151,12 +169,32 @@ func older(a, b *galacticv1alpha1.EdgeListener) bool {
 	return a.Name < b.Name
 }
 
+// gatewayRefusals are the reasons the gateway gives on a NetworkService's
+// Accepted condition, or on a node's Programmed condition, when it refuses
+// to serve the service's addresses (internal/controller servicescope.go).
+var gatewayRefusals = []string{"VIPClaimed", "VIPOutsidePool", "ProjectServicesOff",
+	bgpv1alpha1.AcceptedReasonOwnershipDenied}
+
+// gatewayRefused reports whether the gateway refuses to serve s: any of its
+// conditions is False with one of gatewayRefusals.
+func gatewayRefused(s *bgpv1alpha1.NetworkService) bool {
+	return slices.ContainsFunc(s.Status.Conditions, func(c metav1.Condition) bool {
+		return c.Status == metav1.ConditionFalse && slices.Contains(gatewayRefusals, c.Reason)
+	})
+}
+
 // serviceClaims reports whether NetworkService s, which serves no listener
-// in l's namespace that still exists, claims its addresses against l: it was
-// created no later than l, so a service created after an accepted listener
-// never evicts it.
+// in l's namespace that still exists, claims its addresses against l, as
+// the gateway decides between the two (tenantVIPConflicts in
+// internal/controller/servicescope.go): s is in l's namespace, the gateway
+// namespace, since a project-namespace service always loses to a gateway
+// one; the gateway has not refused it; and it was created no later than l,
+// so a service created after an accepted listener never evicts it. The
+// gateway itself does not choose between two gateway-namespace services
+// without an address group, and serves both; core refuses the newer
+// listener instead.
 func serviceClaims(s *bgpv1alpha1.NetworkService, l *galacticv1alpha1.EdgeListener) bool {
-	return !l.CreationTimestamp.Before(&s.CreationTimestamp)
+	return s.Namespace == l.Namespace && !gatewayRefused(s) && !l.CreationTimestamp.Before(&s.CreationTimestamp)
 }
 
 // outsidePool returns the first of addresses that no prefix of pool
@@ -232,8 +270,9 @@ func servicePorts(s *bgpv1alpha1.NetworkService) []vipPort {
 //     status, so it claims while it lingers being torn down. One naming a
 //     younger listener never claims: that listener's own pass refuses
 //     itself and withdraws its services.
-//   - Any other NetworkService, in any namespace, claims when it was created
-//     no later than l (see serviceClaims). Those naming l never claim.
+//   - Any other NetworkService claims as serviceClaims says: only in the
+//     gateway namespace, only while the gateway serves it, and only when it
+//     was created no later than l. Those naming l never claim.
 //   - An older listener in l's namespace that contends claims its ports.
 //
 // Of several claims, the one with the least name is returned.

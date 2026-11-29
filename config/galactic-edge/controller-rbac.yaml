@@ -178,7 +178,7 @@ rules:
     verbs: [get, update, patch]
   - apiGroups: [galactic.datumapis.com]
     resources: [edgelisteners/status]
-    verbs: [get, update, patch]
+    verbs: [patch]
   # The finalizer that holds a deleted listener until its NetworkServices
   # and /128 advertisements are gone, and the owner references that make
   # each NetworkService the listener's.

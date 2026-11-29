@@ -14,6 +14,8 @@ import (
 
 	coordinationv1 "k8s.io/api/coordination/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -28,6 +30,7 @@ import (
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/crdnames"
+	"go.datum.net/galactic/internal/edge/provider"
 	edgeroute "go.datum.net/galactic/internal/edge/route"
 )
 
@@ -52,6 +55,8 @@ type Config struct {
 	// MaxSkew is the cell's maximum wall-clock error, galactic-controller's
 	// --edge-max-skew.
 	MaxSkew time.Duration
+	// LeaseDuration is Reconciler.LeaseDuration.
+	LeaseDuration time.Duration
 	// Events records why a provider has no ingress gVPC; nil records none.
 	Events events.EventRecorder
 	// PrefixRetry is IngressReconciler.PrefixRetry.
@@ -60,12 +65,42 @@ type Config struct {
 	Now func() time.Time
 }
 
+// ListenerAPIServed reports whether mapper, the API server's discovery,
+// serves the EdgeListener kind. It is false, with no error, when the kind is
+// not installed.
+func ListenerAPIServed(mapper apimeta.RESTMapper) (bool, error) {
+	gk := schema.GroupKind{Group: galacticv1alpha1.GroupVersion.Group, Kind: "EdgeListener"}
+	_, err := mapper.RESTMapping(gk, galacticv1alpha1.GroupVersion.Version)
+	switch {
+	case err == nil:
+		return true, nil
+	case apimeta.IsNoMatchError(err):
+		return false, nil
+	}
+	return false, fmt.Errorf("discover %s: %w", gk, err)
+}
+
 // Setup registers the ingress gVPC reconciler and the listener reconciler
 // with mgr. They run on the leader only. The manager's cache must hold only
 // instance leases (see edgeroute.LeaseCache).
+//
+// When the API server does not serve EdgeListener, Setup registers neither
+// and logs why, so a controller rolled out before the bundle's CRDs and RBAC
+// runs everything else rather than failing its cache sync. The ingress gVPC
+// reconciler is skipped too: its gVPCs serve only listeners, and the Role
+// that grants its VPC writes ships in the same bundle as the CRD.
 func Setup(mgr ctrl.Manager, cfg Config) error {
 	if len(cfg.Identities) > 0 && !cfg.IngressPrefix.IsValid() {
 		return errors.New("an ingress prefix is required with ingress identities")
+	}
+	served, err := ListenerAPIServed(mgr.GetRESTMapper())
+	if err != nil {
+		return err
+	}
+	if !served {
+		log.Log.WithName("edge-listener").Info("the API server does not serve EdgeListener; public listener " +
+			"controllers are not started. Apply the bundle's CRDs and config/galactic-edge, then restart")
+		return nil
 	}
 	ingress := &IngressReconciler{
 		Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Namespace: cfg.Namespace,
@@ -77,7 +112,8 @@ func Setup(mgr ctrl.Manager, cfg Config) error {
 	listeners := &Reconciler{
 		Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Namespace: cfg.Namespace,
 		VPCs:        VPCLookup{Reader: mgr.GetAPIReader(), Namespace: cfg.Namespace},
-		VIPPrefixes: cfg.VIPPrefixes, MaxSkew: cfg.MaxSkew, Now: cfg.Now, Events: cfg.Events,
+		VIPPrefixes: cfg.VIPPrefixes, MaxSkew: cfg.MaxSkew, Now: cfg.Now, LeaseDuration: cfg.LeaseDuration,
+		Events: cfg.Events,
 	}
 	if err := listeners.setup(mgr); err != nil {
 		return fmt.Errorf("set up EdgeListener reconciler: %w", err)
@@ -179,23 +215,36 @@ func inNamespace(namespace string) predicate.Predicate {
 }
 
 // leaseHolding admits creates, deletes, and updates of a Lease that change
-// what HoldsLease reads: its holder, epoch, released annotation, or what
-// binds it to its instance. A renewal changes none of them.
-var leaseHolding = predicate.Funcs{
-	UpdateFunc: func(e event.UpdateEvent) bool {
+// whether it is held: its holder, epoch, released annotation, or what binds
+// it to its instance, or a renewal of a lease that had expired by the wall
+// clock at now. Other renewals only move a lease's expiry later, and the
+// listener is decided again at the expiry it last saw.
+func (r *Reconciler) leaseHolding() predicate.Funcs {
+	return predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
 		o, ok1 := e.ObjectOld.(*coordinationv1.Lease)
 		n, ok2 := e.ObjectNew.(*coordinationv1.Lease)
 		if !ok1 || !ok2 {
 			return true
 		}
-		released, pod := galacticv1alpha1.EdgeLeaseReleasedAnnotation, galacticv1alpha1.EdgeLeasePodUIDAnnotation
-		return !equality.Semantic.DeepEqual(o.Spec.HolderIdentity, n.Spec.HolderIdentity) ||
-			!equality.Semantic.DeepEqual(o.Spec.LeaseTransitions, n.Spec.LeaseTransitions) ||
-			o.Annotations[released] != n.Annotations[released] || o.Annotations[pod] != n.Annotations[pod] ||
-			o.Labels[galacticv1alpha1.EdgeLeaseProviderLabel] != n.Labels[galacticv1alpha1.EdgeLeaseProviderLabel] ||
-			!equality.Semantic.DeepEqual(o.OwnerReferences, n.OwnerReferences) ||
-			o.DeletionTimestamp.IsZero() != n.DeletionTimestamp.IsZero()
-	},
+		if leaseChanged(o, n) {
+			return true
+		}
+		now := r.now()
+		oldUntil, oldOK, _ := provider.WallExpiry(o, r.leaseDuration())
+		newUntil, newOK, _ := provider.WallExpiry(n, r.leaseDuration())
+		return (!oldOK || !now.Before(oldUntil.Add(-r.MaxSkew))) && newOK && now.Before(newUntil.Add(-r.MaxSkew))
+	}}
+}
+
+// leaseChanged reports whether n differs from o in what HoldsLease reads.
+func leaseChanged(o, n *coordinationv1.Lease) bool {
+	released, pod := galacticv1alpha1.EdgeLeaseReleasedAnnotation, galacticv1alpha1.EdgeLeasePodUIDAnnotation
+	return !equality.Semantic.DeepEqual(o.Spec.HolderIdentity, n.Spec.HolderIdentity) ||
+		!equality.Semantic.DeepEqual(o.Spec.LeaseTransitions, n.Spec.LeaseTransitions) ||
+		o.Annotations[released] != n.Annotations[released] || o.Annotations[pod] != n.Annotations[pod] ||
+		o.Labels[galacticv1alpha1.EdgeLeaseProviderLabel] != n.Labels[galacticv1alpha1.EdgeLeaseProviderLabel] ||
+		!equality.Semantic.DeepEqual(o.OwnerReferences, n.OwnerReferences) ||
+		o.DeletionTimestamp.IsZero() != n.DeletionTimestamp.IsZero()
 }
 
 func (r *Reconciler) setup(mgr ctrl.Manager) error {
@@ -299,7 +348,7 @@ func (r *Reconciler) setup(mgr ctrl.Manager) error {
 		Watches(&galacticv1alpha1.EdgeInstance{}, byInstance, builder.WithPredicates(specOrDeletion)).
 		// A lease has its instance's namespace and name. Only who holds it
 		// decides a backend, not its renewals.
-		Watches(&coordinationv1.Lease{}, byInstance, builder.WithPredicates(edgeroute.InstanceLeases, leaseHolding)).
+		Watches(&coordinationv1.Lease{}, byInstance, builder.WithPredicates(edgeroute.InstanceLeases, r.leaseHolding())).
 		// A gateway node cannot deliver to a backend on itself.
 		Watches(&bgpv1alpha1.NetworkGateway{}, all, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		// An advertisement's listener, from its annotation, withdraws it

@@ -33,6 +33,9 @@ const deadlineRetry = time.Second
 // that its NetworkServices or advertisements are gone.
 const teardownRecheck = 5 * time.Second
 
+// defaultLeaseDuration is the foundation's lease duration, timing.Params'.
+const defaultLeaseDuration = 15 * time.Second
+
 // Reconciler admits EdgeListeners, reports their backends, publishes the
 // /128 of each serving backend and writes each accepted listener's
 // NetworkServices.
@@ -43,12 +46,13 @@ const teardownRecheck = 5 * time.Second
 // prefixes, and nothing else serves them on its ports. Its backends are the
 // attachments made against its EdgeService; one serves while the listener
 // is accepted and the attachment is programmed, ready, holding its
-// instance's lease and not past its drain deadline, unless its node runs a
-// gateway, which cannot deliver to its own node. Each serving backend's
-// address is advertised into the gVPC's VRF on its node, and withdrawn once
-// it stops serving or its listener is gone. An accepted listener has one
-// NetworkService per port in the gateway namespace; a listener refused or
-// deleted loses them, and its /128s only once they are gone.
+// instance's lease unexpired and not past its drain deadline, unless its
+// node runs a gateway, which cannot deliver to its own node. Each serving
+// backend's address is advertised into the gVPC's VRF on its node, and
+// withdrawn once it stops serving or its listener is gone. An accepted
+// listener has one NetworkService per port in the gateway namespace; a
+// listener refused or deleted loses them, and its /128s only once they are
+// gone.
 type Reconciler struct {
 	// Client reads listeners, attachments, instances, leases, services and
 	// gateways from the cache, and writes status, finalizers,
@@ -66,18 +70,27 @@ type Reconciler struct {
 	// outside them is refused.
 	VIPPrefixes []netip.Prefix
 	// MaxSkew is the cell's maximum wall-clock error; a grant stops
-	// admitting MaxSkew before its validUntil.
+	// admitting MaxSkew before its validUntil, and a backend stops serving
+	// MaxSkew before its lease expires.
 	MaxSkew time.Duration
+	// LeaseDuration is how long a renewal holds an instance lease that
+	// records no duration of its own. Zero means defaultLeaseDuration.
+	LeaseDuration time.Duration
 	// Now is the wall clock. Nil means time.Now.
 	Now func() time.Time
-	// Events records listeners whose NetworkService names are held by
-	// another object; nil records none.
+	// Events records listeners whose NetworkService names, or whose
+	// backends' advertisement names, another object holds; nil records
+	// none.
 	Events events.EventRecorder
 }
 
-// ReasonServiceNameTaken is the reason of the Event core records on a
-// listener a NetworkService of whose names another object holds.
-const ReasonServiceNameTaken = "NetworkServiceNameTaken"
+// Reasons of the Events core records on a listener one of whose
+// NetworkService names, or one of whose backends' /128 advertisement names,
+// another object holds.
+const (
+	ReasonServiceNameTaken       = "NetworkServiceNameTaken"
+	ReasonAdvertisementNameTaken = "BGPAdvertisementNameTaken"
+)
 
 func (r *Reconciler) now() time.Time {
 	if r.Now != nil {
@@ -126,6 +139,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	d, err := r.decide(ctx, &l, now)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+	for i := range d.backends {
+		if b := &d.backends[i]; b.advertisementTaken && r.Events != nil {
+			r.Events.Eventf(&l, nil, corev1.EventTypeWarning, ReasonAdvertisementNameTaken, "PublishAddress",
+				"%s: %s, so its address is not published", b.att.Namespace+"/"+b.att.Name, b.unpublishable)
+		}
 	}
 	var want []*bgpv1alpha1.NetworkService
 	if d.grant != nil {
