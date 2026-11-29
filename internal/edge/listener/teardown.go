@@ -7,6 +7,7 @@ package listener
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -96,9 +97,10 @@ func (r *Reconciler) setServicesGone(ctx context.Context, l *galacticv1alpha1.Ed
 
 // stillServes reports whether the backend adv was published for would still
 // serve but for its listener: its attachment exists as the object it was
-// published for, is eligible (attachmentEligible) and its instance holds
-// an unexpired lease. While a listener's /128s are held, only these stay.
-// An error reading them keeps the advertisement, and is logged.
+// published for, still has the gVPC and address adv advertises
+// (advertises), is eligible (attachmentEligible) and its instance holds an
+// unexpired lease. While a listener's /128s are held, only these stay. An
+// error reading them keeps the advertisement, and is logged.
 func (r *Reconciler) stillServes(ctx context.Context, adv *bgpv1alpha1.BGPAdvertisement, now time.Time) bool {
 	ns, name, ok := strings.Cut(adv.Annotations[crdnames.AnnotationEdgeListenerAttachment], "/")
 	if !ok {
@@ -111,7 +113,7 @@ func (r *Reconciler) stillServes(ctx context.Context, adv *bgpv1alpha1.BGPAdvert
 	case err != nil:
 		log.FromContext(ctx).Error(err, "read a held advertisement's attachment; keeping it", "advertisement", adv.Name)
 		return true
-	case string(att.UID) != adv.Labels[crdnames.LabelEdgeListenerAttachment]:
+	case string(att.UID) != adv.Labels[crdnames.LabelEdgeListenerAttachment], !advertises(adv, &att):
 		return false
 	}
 	if eligible, _ := attachmentEligible(&att, now); !eligible {
@@ -123,4 +125,21 @@ func (r *Reconciler) stillServes(ctx context.Context, adv *bgpv1alpha1.BGPAdvert
 		return true
 	}
 	return held && now.Before(until)
+}
+
+// advertises reports whether adv advertises att as att now is: adv's gVPC
+// is att's status.vpc and its only prefix is the /128 of att's
+// status.address. An attachment that moved to another gVPC or address no
+// longer matches its old advertisement, which must not stay published in
+// the old network.
+func advertises(adv *bgpv1alpha1.BGPAdvertisement, att *galacticv1alpha1.EdgeAttachment) bool {
+	if adv.Labels[crdnames.LabelEdgeListenerVPC] != att.Status.VPC || len(adv.Spec.Prefixes) != 1 {
+		return false
+	}
+	addr, err := netip.ParseAddr(att.Status.Address)
+	if err != nil {
+		return false
+	}
+	p, err := netip.ParsePrefix(string(adv.Spec.Prefixes[0]))
+	return err == nil && p == netip.PrefixFrom(addr, 128)
 }

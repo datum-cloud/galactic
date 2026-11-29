@@ -83,14 +83,14 @@ func TestListenerUnlabelledAdvertisementKept(t *testing.T) {
 
 	// The backend stops serving, which withdraws an advertisement core owns.
 	f.setReady(a, metav1.ConditionFalse)
-	f.expectCondition("public", galacticv1alpha1.EdgeListenerProgrammed, metav1.ConditionFalse,
+	f.expectCondition(publicListener, galacticv1alpha1.EdgeListenerProgrammed, metav1.ConditionFalse,
 		galacticv1alpha1.EdgeListenerReasonNoBackends)
 	never(t, "withdrew or rewrote an advertisement core does not own", func() bool { return !unchanged() })
 
-	if err := f.admin.Delete(ctx, f.listener("public")); err != nil {
+	if err := f.admin.Delete(ctx, f.listener(publicListener)); err != nil {
 		t.Fatal(err)
 	}
-	eventually(t, "the listener to be gone", func() bool { return f.listener("public") == nil })
+	eventually(t, "the listener to be gone", func() bool { return f.listener(publicListener) == nil })
 	never(t, "withdrew an advertisement core does not own with its listener", func() bool { return !unchanged() })
 }
 
