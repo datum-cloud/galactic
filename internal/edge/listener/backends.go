@@ -55,8 +55,8 @@ func (b *backend) unpublished(accepted bool) bool {
 // status is the backend as the listener's status reports it.
 func (b *backend) status() galacticv1alpha1.EdgeListenerBackend {
 	return galacticv1alpha1.EdgeListenerBackend{
-		Attachment: b.att.Namespace + "/" + b.att.Name, Node: b.att.Status.NodeName,
-		Address: b.att.Status.Address, Serving: b.serving,
+		Attachment: b.att.Namespace + "/" + b.att.Name, UID: string(b.att.UID), Node: b.att.Status.NodeName,
+		Address: b.att.Status.Address, HostLink: b.att.Status.HostLink, Serving: b.serving,
 	}
 }
 

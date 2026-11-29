@@ -328,8 +328,10 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `attachment` _string_ | Attachment is the EdgeAttachment's namespace and name. |  | MaxLength: 317 <br /> |
+| `uid` _string_ | UID is the EdgeAttachment's metadata.uid. A gateway health decision<br />must name it to apply to this backend. |  | MaxLength: 36 <br /> |
 | `node` _string_ | Node is the attachment's node. |  | MaxLength: 253 <br /> |
 | `address` _string_ | Address is the attachment's IPv6 address in the ingress gVPC. |  | MaxLength: 39 <br /> |
+| `hostLink` _string_ | HostLink is the host end of the attachment's link, which the gateway<br />health check probes through. |  | MaxLength: 15 <br /> |
 | `serving` _boolean_ | Serving is whether the attachment receives new flows: it is<br />programmed, its instance lease is valid and its provider reports Ready. |  |  |
 
 
