@@ -261,6 +261,15 @@ Limits of the proof:
 
 The feature is enabled per provider by listing `PublicListener/v1` and creating an `EdgeListener`. Deleting the `EdgeListener` withdraws the VIPs through the gateway's drain path, then removes the listener's `NetworkService`s. Rolling back the controllers leaves `EdgeListener` objects unserved and the VIPs withdrawn. Providers keep working on tenant attachments.
 
+Rolling `galactic-controller` back below the version that adds the listener controllers leaves every `EdgeListener` with core's `galactic.datumapis.com/edge-listener` finalizer, which nothing then removes, so a listener deleted after the rollback stays deleting. Delete the listener's `NetworkService`s, wait until they are gone and then the withdraw delay (30 s by default) more, delete its backend `/128` advertisements, and only then clear the finalizer by hand, for example:
+
+```sh
+kubectl -n galactic-system delete networkservices -l galactic.datumapis.com/edge-listener=<listener-uid>
+kubectl -n galactic-system delete bgpadvertisements -l galactic.datumapis.com/edge-listener=<listener-uid>
+kubectl -n galactic-system patch edgelistener <listener-name> --type=json \
+  -p '[{"op":"remove","path":"/metadata/finalizers"}]'
+```
+
 ### Rollout, Upgrade and Rollback Planning
 
 Roll out to the staging labs first, with the existing overlay left in place on a different address. Move clients by DNS. Remove the overlay only after the Phase 5 gate passes on staging.

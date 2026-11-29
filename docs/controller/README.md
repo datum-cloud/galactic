@@ -55,6 +55,19 @@ Admission fails closed. Deploy the webhook with its serving Deployment, and keep
 
 For `--edge`, first install the Edge prerequisites in `config/galactic-edge/` and its node agent on eligible nodes. Apply the bundle's CRDs (`config/crd/`) and `config/galactic-edge/`, with its RBAC, before rolling out a controller image that serves public listeners: without the `EdgeListener` CRD the controller logs that it does not start the listener controllers and runs the rest, and without the RBAC its caches cannot sync. A deleting attachment is held until the node reports `Released` or the node is removed. See [Edge troubleshooting](../edge/troubleshooting.md) and the [provider contract](../edge/provider-contract.md) for ownership and timing requirements.
 
+### Rolling back the cell role
+
+Rolling `galactic-controller` back below the version that adds the listener controllers leaves every `EdgeListener` with core's `galactic.datumapis.com/edge-listener` finalizer, which nothing then removes, so a listener deleted after the rollback stays deleting. Delete the listener's `NetworkService`s, wait until they are gone and then the withdraw delay (30 s by default) more, delete its backend `/128` advertisements, and only then clear the finalizer by hand, for example:
+
+```sh
+kubectl -n galactic-system delete networkservices -l galactic.datumapis.com/edge-listener=<listener-uid>
+kubectl -n galactic-system delete bgpadvertisements -l galactic.datumapis.com/edge-listener=<listener-uid>
+kubectl -n galactic-system patch edgelistener <listener-name> --type=json \
+  -p '[{"op":"remove","path":"/metadata/finalizers"}]'
+```
+
+The listener's ingress gVPC (`edge-ingress-<provider>`) and the `galactic-edge-controller-listener-services` policy are left in place; remove them with the bundle that added them.
+
 ### Pod-interface injection
 
 The pod webhook admits a pod labelled `networking.datumapis.com/inject-interfaces=true` only when its controlling `Instance` has a bound `NetworkInterface` for every declared interface. Each one needs a NetworkAttachmentDefinition of the same name that belongs to that instance. The definition, its `VPCAttachment` and its `NetworkInterface` are named after the interface slot, so a replacement instance of the same name can find its predecessor's objects until garbage collection removes them. A pod wired from those objects attaches under the previous attachment identifier and is never reported `Programmed`.
