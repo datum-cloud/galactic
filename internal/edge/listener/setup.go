@@ -113,6 +113,7 @@ func Setup(mgr ctrl.Manager, cfg Config) error {
 		Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Namespace: cfg.Namespace,
 		VPCs:        VPCLookup{Reader: mgr.GetAPIReader(), Namespace: cfg.Namespace},
 		VIPPrefixes: cfg.VIPPrefixes, MaxSkew: cfg.MaxSkew, Now: cfg.Now, LeaseDuration: cfg.LeaseDuration,
+		Events: cfg.Events,
 	}
 	if err := listeners.setup(mgr); err != nil {
 		return fmt.Errorf("set up EdgeListener reconciler: %w", err)

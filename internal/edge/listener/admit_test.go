@@ -17,6 +17,7 @@ import (
 
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/crdnames"
 	"go.datum.net/galactic/internal/edge/admission"
 )
 
@@ -309,6 +310,31 @@ func TestProgrammed(t *testing.T) {
 			c := programmed(&l, tt.accepted, tt.backends)
 			if c.Status != tt.status || c.Reason != tt.reason {
 				t.Errorf("programmed = %s %s, want %s %s", c.Status, c.Reason, tt.status, tt.reason)
+			}
+		})
+	}
+}
+
+// TestListenersAdvertisement: only an advertisement carrying the listener
+// label and the listener's key is the listener's to update.
+func TestListenersAdvertisement(t *testing.T) {
+	l := listenerAt("public", 1, vip6)
+	key := crdnames.EdgeListenerKey(gatewayNS, "public")
+	for _, tt := range []struct {
+		name   string
+		labels map[string]string
+		want   bool
+	}{
+		{"Unlabelled", nil, false},
+		{"KeyOnly", map[string]string{crdnames.LabelEdgeListenerKey: key}, false},
+		{"OtherListener", map[string]string{crdnames.LabelEdgeListener: "uid",
+			crdnames.LabelEdgeListenerKey: crdnames.EdgeListenerKey(gatewayNS, "other")}, false},
+		{"Ours", map[string]string{crdnames.LabelEdgeListener: "uid", crdnames.LabelEdgeListenerKey: key}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			adv := &bgpv1alpha1.BGPAdvertisement{ObjectMeta: metav1.ObjectMeta{Labels: tt.labels}}
+			if got := listenersAdvertisement(adv, &l); got != tt.want {
+				t.Errorf("listenersAdvertisement = %v, want %v", got, tt.want)
 			}
 		})
 	}

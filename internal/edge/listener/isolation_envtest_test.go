@@ -5,15 +5,20 @@
 package listener
 
 import (
+	"context"
 	"strings"
 	"testing"
 
+	eventsv1 "k8s.io/api/events/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/cloud/identifier"
+	"go.datum.net/galactic/internal/crdnames"
 )
 
 // programmedMessage reads the listener "public"'s Programmed message.
@@ -52,5 +57,51 @@ func TestListenerOtherGVPC(t *testing.T) {
 	})
 	never(t, "served or published an attachment in another gVPC", func() bool {
 		return f.serving()[a.att.Name] || f.advertisement(a) != nil
+	})
+}
+
+// TestListenerAdvertisementNameTaken checks that core neither updates nor
+// adopts an object at a backend's advertisement name that is not one of the
+// listener's, does not count that backend as serving, names it in
+// Programmed and records an Event.
+func TestListenerAdvertisementNameTaken(t *testing.T) {
+	f := startAPI(t)
+	ctx := context.Background()
+	vpc, svc := f.acceptedListener()
+	a := f.newBackend("a", svc, vpc, nodeA, 1)
+	function := bgpv1alpha1.SRv6FunctionEndDT46
+	foreign := &bgpv1alpha1.BGPAdvertisement{
+		ObjectMeta: metav1.ObjectMeta{Name: crdnames.EdgeListenerAdvertisementName(string(a.att.UID)),
+			Namespace: gatewayNS},
+		Spec: bgpv1alpha1.BGPAdvertisementSpec{
+			RouterRef:     bgpv1alpha1.RouterRef{Name: "router-z"},
+			AddressFamily: bgpv1alpha1.AddressFamily{AFI: bgpv1alpha1.AFIL2VPN, SAFI: bgpv1alpha1.SAFIEVPN},
+			Prefixes:      []bgpv1alpha1.Prefix{"fd00:e1::999/128"},
+			Function:      &function,
+		},
+	}
+	f.create(foreign)
+	f.vrf(vpc, nodeA, "router-a", 5)
+	eventually(t, "Programmed to name the advertisement", func() bool {
+		return strings.Contains(f.programmedMessage(), "is not this listener's")
+	})
+	never(t, "served the backend or wrote the foreign advertisement", func() bool {
+		var cur bgpv1alpha1.BGPAdvertisement
+		f.get(client.ObjectKeyFromObject(foreign), &cur)
+		return f.serving()[a.att.Name] || cur.ResourceVersion != foreign.ResourceVersion
+	})
+	f.expectCondition("public", galacticv1alpha1.EdgeListenerProgrammed, metav1.ConditionFalse,
+		galacticv1alpha1.EdgeListenerReasonNoBackends)
+	eventually(t, "a BGPAdvertisementNameTaken Event", func() bool {
+		var list eventsv1.EventList
+		if err := f.admin.List(ctx, &list, client.InNamespace(gatewayNS)); err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range list.Items {
+			if e.Reason == ReasonAdvertisementNameTaken && e.Regarding.Name == "public" {
+				return true
+			}
+		}
+		return false
 	})
 }

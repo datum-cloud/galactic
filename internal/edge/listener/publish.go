@@ -32,7 +32,7 @@ func (r *Reconciler) publish(ctx context.Context, l *galacticv1alpha1.EdgeListen
 		if !b.serving || b.adv == nil {
 			continue
 		}
-		if err := r.applyAdvertisement(ctx, b.adv); err != nil {
+		if err := r.applyAdvertisement(ctx, l, b.adv); err != nil {
 			return err
 		}
 		keep[b.adv.Name] = true
@@ -95,9 +95,36 @@ func (r *Reconciler) desiredAdvertisement(ctx context.Context, l *galacticv1alph
 	}, "", nil
 }
 
+// listenersAdvertisement reports whether adv is a listener attachment's
+// advertisement of the listener l's name: it carries LabelEdgeListener and
+// l's LabelEdgeListenerKey. Only such an advertisement is l's to update.
+func listenersAdvertisement(adv *bgpv1alpha1.BGPAdvertisement, l *galacticv1alpha1.EdgeListener) bool {
+	_, ok := adv.Labels[crdnames.LabelEdgeListener]
+	return ok && adv.Labels[crdnames.LabelEdgeListenerKey] == crdnames.EdgeListenerKey(l.Namespace, l.Name)
+}
+
+// advertisementTaken returns why the advertisement name belongs to another
+// object, or "" when no object holds it or it is l's
+// (listenersAdvertisement). It reads from the cache.
+func (r *Reconciler) advertisementTaken(ctx context.Context, l *galacticv1alpha1.EdgeListener, name string,
+) (string, error) {
+	var cur bgpv1alpha1.BGPAdvertisement
+	switch err := r.Client.Get(ctx, client.ObjectKey{Namespace: r.Namespace, Name: name}, &cur); {
+	case apierrors.IsNotFound(err):
+		return "", nil
+	case err != nil:
+		return "", err
+	case listenersAdvertisement(&cur, l):
+		return "", nil
+	}
+	return fmt.Sprintf("BGPAdvertisement %s/%s exists and is not this listener's", r.Namespace, name), nil
+}
+
 // applyAdvertisement creates want or updates the advertisement of its name
-// to it.
-func (r *Reconciler) applyAdvertisement(ctx context.Context, want *bgpv1alpha1.BGPAdvertisement) error {
+// to it. One of that name that is not l's (listenersAdvertisement) is left
+// alone.
+func (r *Reconciler) applyAdvertisement(ctx context.Context, l *galacticv1alpha1.EdgeListener,
+	want *bgpv1alpha1.BGPAdvertisement) error {
 	var cur bgpv1alpha1.BGPAdvertisement
 	switch err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(want), &cur); {
 	case apierrors.IsNotFound(err):
@@ -107,6 +134,8 @@ func (r *Reconciler) applyAdvertisement(ctx context.Context, want *bgpv1alpha1.B
 		return nil
 	case err != nil:
 		return err
+	case !listenersAdvertisement(&cur, l):
+		return nil
 	}
 	if equality.Semantic.DeepEqual(cur.Spec, want.Spec) && subset(want.Labels, cur.Labels) &&
 		subset(want.Annotations, cur.Annotations) {

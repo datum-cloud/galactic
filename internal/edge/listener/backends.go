@@ -41,6 +41,9 @@ type backend struct {
 	// unpublishable is why its /128 cannot be published, when it would
 	// serve but for that.
 	unpublishable string
+	// advertisementTaken is whether that is because another object holds
+	// its advertisement's name.
+	advertisementTaken bool
 }
 
 // unpublished reports whether b would serve but for its /128, which cannot be
@@ -126,6 +129,15 @@ func (r *Reconciler) backends(ctx context.Context, l *galacticv1alpha1.EdgeListe
 			adv, why, err := r.desiredAdvertisement(ctx, l, att)
 			if err != nil {
 				return nil, time.Time{}, err
+			}
+			if adv != nil {
+				taken, err := r.advertisementTaken(ctx, l, adv.Name)
+				if err != nil {
+					return nil, time.Time{}, err
+				}
+				if taken != "" {
+					adv, why, b.advertisementTaken = nil, taken, true
+				}
 			}
 			b.adv, b.serving, b.unpublishable = adv, adv != nil, why
 		}

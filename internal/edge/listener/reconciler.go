@@ -11,10 +11,12 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -65,7 +67,14 @@ type Reconciler struct {
 	LeaseDuration time.Duration
 	// Now is the wall clock. Nil means time.Now.
 	Now func() time.Time
+	// Events records backends whose advertisement name another object
+	// holds; nil records none.
+	Events events.EventRecorder
 }
+
+// ReasonAdvertisementNameTaken is the reason of the Event core records on a
+// listener whose backend's /128 advertisement name another object holds.
+const ReasonAdvertisementNameTaken = "BGPAdvertisementNameTaken"
 
 func (r *Reconciler) now() time.Time {
 	if r.Now != nil {
@@ -102,6 +111,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	d, err := r.decide(ctx, &l, now)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+	for i := range d.backends {
+		if b := &d.backends[i]; b.advertisementTaken && r.Events != nil {
+			r.Events.Eventf(&l, nil, corev1.EventTypeWarning, ReasonAdvertisementNameTaken, "PublishAddress",
+				"%s: %s, so its address is not published", b.att.Namespace+"/"+b.att.Name, b.unpublishable)
+		}
 	}
 	if err := r.publish(ctx, &l, d.backends); err != nil {
 		return ctrl.Result{}, err
