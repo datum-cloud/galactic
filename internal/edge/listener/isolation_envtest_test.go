@@ -60,6 +60,40 @@ func TestListenerOtherGVPC(t *testing.T) {
 	})
 }
 
+// TestListenerUnlabelledAdvertisementKept checks that core withdraws only
+// an advertisement it would update: one of the listener's whose
+// LabelEdgeListener is removed is neither withdrawn when its backend stops
+// serving nor when the listener is deleted.
+func TestListenerUnlabelledAdvertisementKept(t *testing.T) {
+	f := startAPI(t)
+	ctx := context.Background()
+	vpc, svc := f.acceptedListener()
+	f.vrf(vpc, nodeA, "router-a", 5)
+	a := f.newBackend("a", svc, vpc, nodeA, 1)
+	f.expectPublished(a, true)
+	adv := f.advertisement(a)
+	delete(adv.Labels, crdnames.LabelEdgeListener)
+	if err := f.admin.Update(ctx, adv); err != nil {
+		t.Fatal(err)
+	}
+	unchanged := func() bool {
+		cur := f.advertisement(a)
+		return cur != nil && cur.ResourceVersion == adv.ResourceVersion
+	}
+
+	// The backend stops serving, which withdraws an advertisement core owns.
+	f.setReady(a, metav1.ConditionFalse)
+	f.expectCondition("public", galacticv1alpha1.EdgeListenerProgrammed, metav1.ConditionFalse,
+		galacticv1alpha1.EdgeListenerReasonNoBackends)
+	never(t, "withdrew or rewrote an advertisement core does not own", func() bool { return !unchanged() })
+
+	if err := f.admin.Delete(ctx, f.listener("public")); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the listener to be gone", func() bool { return f.listener("public") == nil })
+	never(t, "withdrew an advertisement core does not own with its listener", func() bool { return !unchanged() })
+}
+
 // TestListenerAdvertisementNameTaken checks that core neither updates nor
 // adopts an object at a backend's advertisement name that is not one of the
 // listener's, does not count that backend as serving, names it in
