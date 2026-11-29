@@ -196,6 +196,39 @@ func (t *Table) Listener(ifindex uint32) (bool, error) {
 	return true, nil
 }
 
+// PruneListeners removes every listener mark on an ifindex with no link row,
+// such as one left when edge_link_table was recreated, so no later interface
+// that takes the ifindex inherits it.
+func (t *Table) PruneListeners() error {
+	if t.listeners == nil {
+		return nil
+	}
+	var (
+		ifindex uint32
+		v       uint8
+		orphans []uint32
+	)
+	it := t.listeners.Iterate()
+	for it.Next(&ifindex, &v) {
+		var link linkValue
+		err := t.links.Lookup(ifindex, &link)
+		switch {
+		case errors.Is(err, ebpf.ErrKeyNotExist):
+			orphans = append(orphans, ifindex)
+		case err != nil:
+			return fmt.Errorf("forwardgatemap: read link %d: %w", ifindex, err)
+		}
+	}
+	if err := it.Err(); err != nil {
+		return fmt.Errorf("forwardgatemap: list listeners: %w", err)
+	}
+	var errs []error
+	for _, i := range orphans {
+		errs = append(errs, t.SetListener(i, false))
+	}
+	return errors.Join(errs...)
+}
+
 // DeleteLink removes ifindex's gates and listener mark, then its link row.
 // Call it once the link is deleted and before its ifindex can be reused, so
 // no later interface inherits the rows. Absent rows are not errors.

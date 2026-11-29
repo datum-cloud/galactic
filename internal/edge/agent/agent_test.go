@@ -18,6 +18,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
@@ -141,39 +142,56 @@ func TestAttachDetach(t *testing.T) {
 }
 
 // TestListenerLinks: an attachment against an EdgeService that grants
-// PublicListener registers its host link as a listener's, any other as not,
-// and the mark follows the service's grant from one pass to the next.
+// PublicListener registers its host link as a listener's, one against a
+// service that does not as not, and one whose service is not found as a
+// listener's, failing closed. The mark follows the service's grant from one
+// pass to the next.
 func TestListenerLinks(t *testing.T) {
 	const socketAccess = "SocketAccess"
 	f := newFixture(t)
 	ctx := context.Background()
-	svc := &galacticv1alpha1.EdgeService{
-		ObjectMeta: metav1.ObjectMeta{Name: "listener", Namespace: edgeNS, UID: "33333333-0000-0000-0000-000000000001"},
-		Spec: galacticv1alpha1.EdgeServiceSpec{
-			Capabilities: []string{socketAccess, capabilityPublicListener},
-		},
+	service := func(name, uid string, caps ...string) *galacticv1alpha1.EdgeService {
+		s := &galacticv1alpha1.EdgeService{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: edgeNS, UID: types.UID(uid)},
+			Spec:       galacticv1alpha1.EdgeServiceSpec{Capabilities: caps},
+		}
+		if err := f.client.Create(ctx, s); err != nil {
+			t.Fatal(err)
+		}
+		return s
 	}
-	if err := f.client.Create(ctx, svc); err != nil {
-		t.Fatal(err)
+	refer := func(name string, s galacticv1alpha1.EdgeServiceReference) {
+		att := f.get(name)
+		att.Spec.ServiceRef = s
+		if err := f.client.Update(ctx, att); err != nil {
+			t.Fatal(err)
+		}
 	}
+	svc := service("listener", "33333333-0000-0000-0000-000000000001", socketAccess, capabilityPublicListener)
+	plain := service("plain", "33333333-0000-0000-0000-000000000002", socketAccess)
 	a := f.agent()
 	f.pod(pod1UID)
+	f.pod(pod2UID)
 	f.attach("a", attA, pod1UID, vpcA, addr, false)
 	f.attach("b", attB, pod1UID, vpcB, addr, false)
-	att := f.get("a")
-	att.Spec.ServiceRef = galacticv1alpha1.EdgeServiceReference{Namespace: edgeNS, Name: svc.Name, UID: string(svc.UID)}
-	if err := f.client.Update(ctx, att); err != nil {
-		t.Fatal(err)
-	}
+	f.attach("p", attP, pod2UID, vpcA, "fd00:aa::2", false)
+	refer("a", galacticv1alpha1.EdgeServiceReference{Namespace: edgeNS, Name: svc.Name, UID: string(svc.UID)})
+	refer("b", galacticv1alpha1.EdgeServiceReference{Namespace: edgeNS, Name: plain.Name, UID: string(plain.UID)})
+	refer("p", galacticv1alpha1.EdgeServiceReference{Namespace: edgeNS, Name: "gone",
+		UID: "33333333-0000-0000-0000-000000000009"})
 	f.reconcile(a)
-	f.programmed("a")
-	f.programmed("b")
+	for _, n := range []string{"a", "b", "p"} {
+		f.programmed(n)
+	}
 	linkA, linkB := uint32(f.hostLink("a").Attrs().Index), uint32(f.hostLink("b").Attrs().Index)
 	if !f.dp.listener(linkA) {
 		t.Error("a's host link is not registered as a listener's")
 	}
 	if f.dp.listener(linkB) {
 		t.Error("b's host link is registered as a listener's")
+	}
+	if !f.dp.listener(uint32(f.hostLink("p").Attrs().Index)) {
+		t.Error("p's host link, whose service is not found, is not registered as a listener's")
 	}
 
 	if err := f.client.Get(ctx, client.ObjectKeyFromObject(svc), svc); err != nil {

@@ -282,6 +282,9 @@ func (g *gates) DeleteLink(ifindex uint32) error {
 	return nil
 }
 
+// PruneListeners implements GateTable: the fake keeps no listener marks.
+func (g *gates) PruneListeners() error { return nil }
+
 func (g *gates) deleteLink(ifindex uint32) {
 	g.Lock()
 	defer g.Unlock()

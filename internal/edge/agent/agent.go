@@ -83,8 +83,8 @@ type Datapath interface {
 	// other link has its listener mark cleared.
 	Register(vrfTable, ifindex uint32, ifname string, addr netip.Addr, listener bool) error
 	// Unregister closes ifindex's gates and removes every row Register
-	// wrote for it except the gate's link row, so the link carries nothing
-	// beyond its own address until it is gone.
+	// wrote for it except the gate's link row and listener mark, so the
+	// link carries nothing beyond its own address until it is gone.
 	Unregister(ifindex uint32) error
 	// Forget removes ifindex's gate link row, once the link is deleted.
 	Forget(ifindex uint32) error
@@ -155,9 +155,9 @@ type Agent struct {
 	// held is, for the pass under way, each attachment's prefixes from
 	// routes still accepted on this node, by attachment UID.
 	held map[string][]netip.Prefix
-	// listenerServices is, for the pass under way, the UIDs of the
-	// EdgeServices that grant PublicListener. An attachment against one is a
-	// listener attachment.
+	// listenerServices is, for the pass under way, whether each EdgeService,
+	// by UID, grants PublicListener. An attachment against one that does is
+	// a listener attachment.
 	listenerServices map[string]bool
 	// local is, by VPC, each attachment's prefixes beyond its own address
 	// that the last sync of the VPC's local routes kept, by attachment UID.
@@ -503,7 +503,7 @@ func (a *Agent) heldPrefixes(ctx context.Context) (map[string][]netip.Prefix, er
 // attachments an Edge public listener's.
 const capabilityPublicListener = "PublicListener"
 
-// listenerServiceUIDs returns the UIDs of the EdgeServices that grant
+// listenerServiceUIDs returns, by UID, whether each EdgeService grants
 // PublicListener. A listener attachment's host link sends only replies that
 // match a VIP translation row, so a failure to list fails the pass rather
 // than programming a listener as an ordinary attachment.
@@ -514,11 +514,19 @@ func (a *Agent) listenerServiceUIDs(ctx context.Context) (map[string]bool, error
 	}
 	uids := map[string]bool{}
 	for i := range services.Items {
-		if slices.Contains(services.Items[i].Spec.Capabilities, capabilityPublicListener) {
-			uids[string(services.Items[i].UID)] = true
-		}
+		uids[string(services.Items[i].UID)] = slices.Contains(services.Items[i].Spec.Capabilities,
+			capabilityPublicListener)
 	}
 	return uids, nil
+}
+
+// listener reports whether att's host link is a listener's. An attachment
+// whose EdgeService is not found, deleted or not yet in the cache, is treated
+// as one: confining a link for a pass is safe, and unconfining a listener is
+// not.
+func (a *Agent) listener(att *galacticv1alpha1.EdgeAttachment) bool {
+	granted, known := a.listenerServices[att.Spec.ServiceRef.UID]
+	return granted || !known
 }
 
 // holds reports whether rt is accepted on node and its holder has not
@@ -699,7 +707,7 @@ func (a *Agent) program(att *galacticv1alpha1.EdgeAttachment, ns podNS, link hos
 		}
 		if datapathErr == nil {
 			datapathErr = a.Datapath.Register(res.HostTable, uint32(res.HostIndex), spec.HostLink, spec.Address,
-				a.listenerServices[att.Spec.ServiceRef.UID])
+				a.listener(att))
 		}
 		return datapathErr
 	}

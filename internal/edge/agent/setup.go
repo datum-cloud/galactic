@@ -52,8 +52,9 @@ func (d PinnedDatapath) Register(vrfTable, ifindex uint32, ifname string, addr n
 }
 
 // Unregister implements Datapath: the link's gates first, then its rows. The
-// link row stays until Forget, so the link stays gated while it exists. A
-// datapath whose gate maps are not pinned holds no gate.
+// link row and listener mark stay until Forget, so the link stays gated, and
+// a listener's confined, while it exists. A datapath whose gate maps are not
+// pinned holds no gate.
 func (d PinnedDatapath) Unregister(ifindex uint32) error {
 	gates, err := forwardgatemap.OpenPinned(d.PinDir)
 	switch {
@@ -149,6 +150,11 @@ func (g PinnedGates) Links() (links map[uint32]netip.Addr, err error) {
 // DeleteLink implements GateTable.
 func (g PinnedGates) DeleteLink(ifindex uint32) error {
 	return g.with(func(t *forwardgatemap.Table) error { return t.DeleteLink(ifindex) })
+}
+
+// PruneListeners implements GateTable.
+func (g PinnedGates) PruneListeners() error {
+	return g.with(func(t *forwardgatemap.Table) error { return t.PruneListeners() })
 }
 
 // Delete implements GateTable.
