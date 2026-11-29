@@ -78,6 +78,12 @@ func checkWatchPermissions(mgr ctrl.Manager, trafficPolicy bool) {
 		{group: bgpAPIGroup, version: bgpAPIVersion, resource: resourceProducerReports},
 		{group: bgpAPIGroup, version: bgpAPIVersion, resource: resourceServiceRoutePolicy},
 		{group: "galactic.datumapis.com", version: "v1alpha1", resource: resourceVPCAttachments},
+		// Watched only where the API server serves EdgeListener, but checked
+		// everywhere: this pre-flight only logs, and the ClusterRole grants it.
+		{
+			group: galacticv1alpha1.GroupVersion.Group, version: galacticv1alpha1.GroupVersion.Version,
+			resource: "edgelisteners",
+		},
 		{version: "v1", resource: resourceSecrets},
 		{version: "v1", resource: resourceNodes},
 	}

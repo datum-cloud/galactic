@@ -28,6 +28,7 @@ import (
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/healthprobe"
 )
 
@@ -44,7 +45,8 @@ type BackendProber interface {
 // ServiceVIPBindings.
 //
 // For each generated binding on its node it finds the VPCAttachment holding
-// the binding's backend address, probes that backend through Prober, and
+// the binding's backend address, or for a listener service the EdgeListener
+// backend holding it, probes that backend through Prober, and
 // writes the decision to the binding's status.health. Every binding of one
 // backend shares one probe loop and carries the same decision. status.health
 // is written only when the decision changes, with a merge patch of that field
@@ -68,6 +70,18 @@ type BackendHealthReconciler struct {
 	Prober BackendProber
 
 	events chan event.GenericEvent
+
+	// listenersServed is whether the API server serves EdgeListener, set by
+	// SetupWithManager. While it is false no listener backend is probed.
+	listenersServed bool
+}
+
+// probeBackend is the backend a binding's address belongs to, as a probe
+// needs it: the UID a published decision names, and the host-side interface
+// the probe leaves through.
+type probeBackend struct {
+	uid   types.UID
+	iface string
 }
 
 // Reconcile converges one binding's probe and status.health.
@@ -102,11 +116,11 @@ func (r *BackendHealthReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, r.publish(ctx, binding, nil)
 	}
 
-	attachment, err := r.backendAttachment(ctx, rule.Spec.VPCRef, binding.Spec.BackendAddress)
+	backend, err := r.backendFor(ctx, rule, binding.Spec.BackendAddress)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if attachment == nil {
+	if backend == nil {
 		// No attachment on this node holds the address any more, so the
 		// binding writer is about to delete the binding. A decision already
 		// published names the old attachment, which readers check.
@@ -114,7 +128,7 @@ func (r *BackendHealthReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, nil
 	}
 
-	target, err := healthTarget(rule, attachment, binding)
+	target, err := healthTarget(rule, backend.iface, binding)
 	if err != nil {
 		// Only an address the API server already validated reaches here, so
 		// this is not worth a retry.
@@ -122,8 +136,8 @@ func (r *BackendHealthReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		r.Prober.Release(owner)
 		return ctrl.Result{}, nil
 	}
-	id := healthTargetID(attachment.UID, target)
-	seed := seedDecision(binding.Status.Health, attachment.UID, target.Port)
+	id := healthTargetID(backend.uid, target)
+	seed := seedDecision(binding.Status.Health, backend.uid, target.Port)
 	if rule.Spec.HealthCheck.FailurePolicy == bgpv1alpha1.NetworkServiceHealthFailClosed {
 		id = fmt.Sprintf("%s|%s|%d", id, rule.UID, rule.Generation)
 		seed = nil
@@ -139,7 +153,7 @@ func (r *BackendHealthReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		State:              bgpv1alpha1.BackendHealthState(decision.State),
 		Reason:             decision.Reason,
 		Message:            truncateMessage(decision.Message),
-		AttachmentUID:      attachment.UID,
+		AttachmentUID:      backend.uid,
 		Port:               int32(target.Port),
 		LastTransitionTime: metav1.NewTime(decision.Since.Truncate(time.Second)),
 	})
@@ -154,22 +168,34 @@ func (r *BackendHealthReconciler) ownsBinding(binding *bgpv1alpha1.ServiceVIPBin
 		binding.Spec.TargetRef.Name == r.NodeName
 }
 
-// backendAttachment returns the VPCAttachment on this node in vpc that holds
-// address, or nil when none does.
-func (r *BackendHealthReconciler) backendAttachment(
-	ctx context.Context, vpc, address string,
-) (*cloudv1alpha1.VPCAttachment, error) {
+// backendFor returns the backend on this node that holds address for rule,
+// or nil when none does: the VPCAttachment in rule's VPC holding it or, for a
+// rule naming an EdgeListener, that listener's serving backend holding it.
+func (r *BackendHealthReconciler) backendFor(
+	ctx context.Context, rule *bgpv1alpha1.NetworkService, address string,
+) (*probeBackend, error) {
 	addr, err := netip.ParseAddr(address)
 	if err != nil {
 		return nil, nil //nolint:nilerr // an unparsable address belongs to no attachment
 	}
-	attachments, err := listVPCAttachmentsInVPC(ctx, r.Client, vpc)
+	if rule.Spec.EdgeListenerRef != nil {
+		listeners, err := listListenerBackends(ctx, r.Client, rule.Namespace, r.listenersServed)
+		if err != nil {
+			return nil, err
+		}
+		lb := listenerBackendOnNode(rule, listeners, r.NodeName, addr)
+		if lb == nil {
+			return nil, nil
+		}
+		return &probeBackend{uid: types.UID(lb.UID), iface: lb.HostLink}, nil
+	}
+	attachments, err := listVPCAttachmentsInVPC(ctx, r.Client, rule.Spec.VPCRef)
 	if err != nil {
 		return nil, err
 	}
 	for _, a := range attachments {
 		if a.Status.Node == r.NodeName && slices.Contains(attachmentIPv6Addresses(a), addr) {
-			return a, nil
+			return &probeBackend{uid: a.UID, iface: a.Status.HostInterface}, nil
 		}
 	}
 	return nil, nil
@@ -226,11 +252,12 @@ func ruleHealthCheckPort(rule *bgpv1alpha1.NetworkService) int32 {
 	return rule.Spec.BackendPort
 }
 
-// healthTarget returns the probe target for binding's backend, held by
-// attachment, under rule's healthCheck. Fields the API server defaults are
-// read as their defaults if a client left them zero anyway.
+// healthTarget returns the probe target for binding's backend, reached
+// through the host-side interface iface, under rule's healthCheck. Fields the
+// API server defaults are read as their defaults if a client left them zero
+// anyway.
 func healthTarget(
-	rule *bgpv1alpha1.NetworkService, attachment *cloudv1alpha1.VPCAttachment, binding *bgpv1alpha1.ServiceVIPBinding,
+	rule *bgpv1alpha1.NetworkService, iface string, binding *bgpv1alpha1.ServiceVIPBinding,
 ) (healthprobe.Target, error) {
 	addr, err := netip.ParseAddr(binding.Spec.BackendAddress)
 	if err != nil {
@@ -249,7 +276,7 @@ func healthTarget(
 	}
 	return healthprobe.Target{
 		Refresh:   failClosedHealth(rule),
-		Interface: attachment.Status.HostInterface,
+		Interface: iface,
 		Addr:      addr,
 		Port:      uint16(port),
 		Config: healthprobe.Config{
@@ -304,7 +331,12 @@ func (r *BackendHealthReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		r.Prober = healthprobe.NewProber(ctx, dial, func(owner string) { r.enqueue(ctx, owner) })
 	}
 
-	return ctrl.NewControllerManagedBy(mgr).
+	served, err := edgeListenerServed(mgr.GetRESTMapper())
+	if err != nil {
+		return err
+	}
+	r.listenersServed = served
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&bgpv1alpha1.ServiceVIPBinding{}, builder.WithPredicates(predicate.NewPredicateFuncs(r.isNodeBinding))).
 		// A rule gaining, losing or changing its healthCheck changes what its
 		// bindings on this node probe.
@@ -323,9 +355,26 @@ func (r *BackendHealthReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(attachmentProbeTargetChanged()),
 		).
 		// A probe loop's decision changed.
-		WatchesRawSource(source.Channel(r.events, &handler.EnqueueRequestForObject{})).
-		Named("backend-health").
-		Complete(r)
+		WatchesRawSource(source.Channel(r.events, &handler.EnqueueRequestForObject{}))
+	if served {
+		// A listener backend appearing, going, changing its UID or host
+		// link, or starting or stopping serving changes what the bindings of
+		// the services naming the listener probe.
+		b = b.Watches(&galacticv1alpha1.EdgeListener{}, handler.EnqueueRequestsFromMapFunc(
+			func(ctx context.Context, obj client.Object) []ctrlreconcile.Request {
+				rules := listenerRuleRequests(ctx, r.Client, obj)
+				reqs := make([]ctrlreconcile.Request, 0, len(rules))
+				for _, req := range rules {
+					reqs = append(reqs, r.ruleBindingRequests(ctx, &bgpv1alpha1.NetworkService{
+						ObjectMeta: metav1.ObjectMeta{Namespace: req.Namespace, Name: req.Name},
+					})...)
+				}
+				return reqs
+			}),
+			builder.WithPredicates(edgeListenerBackendsChanged()),
+		)
+	}
+	return b.Named("backend-health").Complete(r)
 }
 
 // enqueue asks for a reconcile of the binding named owner, "namespace/name".

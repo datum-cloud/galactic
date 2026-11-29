@@ -24,8 +24,10 @@ import (
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/controller"
+	"go.datum.net/galactic/internal/edge/listener"
 	"go.datum.net/galactic/internal/gateway"
 	"go.datum.net/galactic/internal/logging"
 	"go.datum.net/galactic/internal/metadata"
@@ -54,6 +56,7 @@ func runCmd(cfg *config.GatewayConfig) error {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(bgpv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(cloudv1alpha1.AddToScheme(scheme))
+	utilruntime.Must(galacticv1alpha1.AddToScheme(scheme))
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
@@ -101,9 +104,14 @@ func runCmd(cfg *config.GatewayConfig) error {
 		grpcSrv.GracefulStop()
 	}()
 
-	// Pre-flight RBAC check: a watch the role denies fails startup.
+	// Pre-flight RBAC check: a watch the role denies fails startup. The
+	// EdgeListener watch exists only where the API server serves the kind.
+	listenersServed, err := listener.ListenerAPIServed(mgr.GetRESTMapper())
+	if err != nil {
+		return err
+	}
 	rbacCtx, cancelRBAC := context.WithTimeout(ctx, 30*time.Second)
-	err = checkWatchPermissions(rbacCtx, mgr.GetClient(), cfg.ProjectServices)
+	err = checkWatchPermissions(rbacCtx, mgr.GetClient(), cfg.ProjectServices, listenersServed)
 	cancelRBAC()
 	if err != nil {
 		return err

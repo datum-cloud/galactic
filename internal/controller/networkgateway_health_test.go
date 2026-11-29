@@ -184,7 +184,7 @@ func TestBuildDesiredRule_Health(t *testing.T) {
 				bindings[b.Name] = b
 			}
 
-			dr, _, _, rh, err := buildDesiredRule(rule, []*cloudv1alpha1.VPCAttachment{newHealthAttachment()}, idx,
+			dr, _, _, rh, err := buildDesiredRule(rule, []*cloudv1alpha1.VPCAttachment{newHealthAttachment()}, nil, idx,
 				nil, false, bindings, tt.gate, "")
 			if err != nil {
 				t.Fatalf("buildDesiredRule: %v", err)
@@ -215,9 +215,9 @@ func TestBuildDesiredRule_HealthIsDeterministic(t *testing.T) {
 	sick := healthBinding(rule, testSickAddr, decision(bgpv1alpha1.BackendHealthUnhealthy))
 	attachments := []*cloudv1alpha1.VPCAttachment{newHealthAttachment()}
 
-	a, _, _, _, errA := buildDesiredRule(rule, attachments, idx, nil, false,
+	a, _, _, _, errA := buildDesiredRule(rule, attachments, nil, idx, nil, false,
 		serviceBindings{healthy.Name: healthy, sick.Name: sick}, healthGate{apply: true}, "")
-	b, _, _, _, errB := buildDesiredRule(rule, attachments, idx, nil, false,
+	b, _, _, _, errB := buildDesiredRule(rule, attachments, nil, idx, nil, false,
 		serviceBindings{sick.Name: sick, healthy.Name: healthy}, healthGate{apply: true}, "")
 	if errA != nil || errB != nil {
 		t.Fatalf("buildDesiredRule: %v, %v", errA, errB)
@@ -465,7 +465,7 @@ func TestBuildDesiredRuleFailClosedHealth(t *testing.T) {
 			}
 			b := healthBinding(rule, testHealthyAddr, h)
 			dr, _, _, _, err := buildDesiredRule(rule, []*cloudv1alpha1.VPCAttachment{newHealthAttachment()},
-				idx, nil, false, serviceBindings{b.Name: b}, healthGate{apply: !tc.disabled}, "")
+				nil, idx, nil, false, serviceBindings{b.Name: b}, healthGate{apply: !tc.disabled}, "")
 			if tc.want {
 				if err != nil {
 					t.Fatal(err)

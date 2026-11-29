@@ -68,6 +68,13 @@ rules:
       - vpcs
       - vpcattachments
     verbs: ["get", "list", "watch"]
+  # A listener NetworkService's backends, their bindings and their health
+  # probes come from its EdgeListener's status. The router skips the watch
+  # when the API server does not serve EdgeListener.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - edgelisteners
+    verbs: ["get", "list", "watch"]
   # GC keeps a VPC's VRF and BGPVRFInstance while an edge attachment on
   # this node uses it (internal/edge/maintenance), read uncached.
   - apiGroups: ["galactic.datumapis.com"]
