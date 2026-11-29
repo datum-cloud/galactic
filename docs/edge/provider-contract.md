@@ -124,6 +124,7 @@ A ValidatingAdmissionPolicy reads only its own parameter object, so the provider
 5. A person's writes are not checked by the policy: RBAC alone decides them, so an operator can still clear an object a provider left behind.
 6. A second policy holds core's own RoleBinding writes to the provider ClusterRole. Kubernetes runs no admission policy on policy bindings themselves, so core's write access to those is bounded by RBAC alone.
 7. `galactic-edge-provider-listener` has one binding, whose `paramRef` selects every `EdgeProvider` with `parameterNotFoundAction: Allow`. It refuses any create, update or delete of an `EdgeListener` or `NetworkService`, or their status, by a ServiceAccount an `EdgeProvider` lists. `galactic-edge-listener-namespace` refuses an `EdgeListener`, or a `NetworkService` with `edgeListenerRef`, outside `galactic-system`, which the file fixes as the gateway namespace, so a cell that runs the gateway with another `--gateway-namespace` must edit both expressions.
+8. `galactic-edge-controller-listener-services` holds core's `NetworkService` writes: core may create, update or delete only a service that names an `EdgeListener` in `spec.edgeListenerRef` and carries the `galactic.datumapis.com/edge-listener` label, and for an update or delete the existing object must carry both too. Core's Role in `galactic-system` cannot be scoped by label, so without the policy it could rewrite any service there.
 
 ### Idempotency
 

@@ -180,18 +180,23 @@ rules:
     resources: [edgelisteners/status]
     verbs: [patch]
   # The finalizer that holds a deleted listener until its NetworkServices
-  # and /128 advertisements are gone, and the owner references that make
-  # each NetworkService the listener's.
+  # and /128 advertisements are gone, and the annotation recording when its
+  # services went, both written by merge patch.
   - apiGroups: [galactic.datumapis.com]
     resources: [edgelisteners]
-    verbs: [update, patch]
+    verbs: [patch]
+  # Each NetworkService's owner reference to its listener blocks the
+  # listener's deletion, which OwnerReferencesPermissionEnforcement allows
+  # only with update on the listener's finalizers.
   - apiGroups: [galactic.datumapis.com]
     resources: [edgelisteners/finalizers]
     verbs: [update]
-  # One NetworkService per port of each accepted listener.
+  # One NetworkService per port of each accepted listener. The
+  # galactic-edge-controller-listener-services policy (policies.yaml) limits
+  # these writes to listener services.
   - apiGroups: [galactic.datumapis.com]
     resources: [networkservices]
-    verbs: [create, update, patch, delete]
+    verbs: [create, update, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
