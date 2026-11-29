@@ -22,6 +22,7 @@ import (
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/admission"
+	"go.datum.net/galactic/internal/edge/attachment"
 	"go.datum.net/galactic/internal/edge/claim"
 	"go.datum.net/galactic/internal/edge/provider"
 )
@@ -76,7 +77,25 @@ func (f *fixture) newService(name string, vpc *cloudv1alpha1.VPC, capabilities [
 		mutate(s)
 	}
 	f.create(s)
+	f.admitService(s, metav1.ConditionTrue)
 	return s
+}
+
+// admitService sets s's Admitted condition, for its current generation, to
+// status, as the EdgeService reconciler does.
+func (f *fixture) admitService(s *galacticv1alpha1.EdgeService, status metav1.ConditionStatus) {
+	f.t.Helper()
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := f.admin.Get(context.Background(), client.ObjectKeyFromObject(s), s); err != nil {
+			return err
+		}
+		s.Status.ObservedGeneration = s.Generation
+		meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{Type: attachment.ConditionServiceAdmitted,
+			Status: status, Reason: "Admitted", ObservedGeneration: s.Generation})
+		return f.admin.Status().Update(context.Background(), s)
+	}); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 // newListener creates listenerObject(name, service, addresses...).

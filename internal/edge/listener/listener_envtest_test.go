@@ -13,6 +13,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
@@ -63,6 +66,26 @@ func TestListenerAdmission(t *testing.T) {
 	})
 	f.newListener("expired", "expired", "2001:db8:100::304")
 	expectRefused("expired", notGranted)
+
+	// The service's own Admitted condition: False, then True, then stale
+	// once the service's generation moves.
+	unadmitted := f.newService("unadmitted", vpc, []string{SocketAccess, PublicListener}, nil)
+	f.admitService(unadmitted, metav1.ConditionFalse)
+	f.newListener("unadmitted", "unadmitted", "2001:db8:100::305")
+	expectRefused("unadmitted", notGranted)
+	f.admitService(unadmitted, metav1.ConditionTrue)
+	f.expectCondition("unadmitted", accepted, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonAccepted)
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		f.get(client.ObjectKeyFromObject(unadmitted), unadmitted)
+		unadmitted.Spec.DrainSeconds = ptr.To[int32](10)
+		return f.admin.Update(ctx, unadmitted)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	expectRefused("unadmitted", notGranted)
+	if err := f.admin.Delete(ctx, f.listener("unadmitted")); err != nil {
+		t.Fatal(err)
+	}
 
 	// The addresses.
 	f.newService(ingressSvc, vpc, []string{SocketAccess, PublicListener}, nil)

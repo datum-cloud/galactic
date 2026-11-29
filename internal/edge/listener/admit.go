@@ -20,6 +20,7 @@ import (
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/attachment"
 )
 
 // refusal is why core does not accept a listener: an Accepted reason and a
@@ -100,6 +101,9 @@ func (r *Reconciler) checkGrant(ctx context.Context, l *galacticv1alpha1.EdgeLis
 		return nil, refuse(notGranted, "EdgeService %s/%s grants provider %q, not %q", ref.Namespace, ref.Name,
 			svc.Spec.ProviderRef.Name, l.Spec.ProviderRef.Name), nil
 	}
+	if why := serviceNotAdmitted(svc); why != "" {
+		return nil, refuse(notGranted, "EdgeService %s/%s %s", ref.Namespace, ref.Name, why), nil
+	}
 	for _, c := range []string{SocketAccess, PublicListener} {
 		if !slices.Contains(svc.Spec.Capabilities, c) {
 			return nil, refuse(notGranted, "EdgeService %s/%s does not grant %s", ref.Namespace, ref.Name, c), nil
@@ -140,6 +144,20 @@ func contends(l *galacticv1alpha1.EdgeListener) bool {
 	c := meta.FindStatusCondition(l.Status.Conditions, galacticv1alpha1.EdgeListenerAccepted)
 	return l.DeletionTimestamp.IsZero() &&
 		(c == nil || c.Status != metav1.ConditionFalse || c.ObservedGeneration != l.Generation)
+}
+
+// serviceNotAdmitted returns why svc's own Admitted condition does not admit
+// it, or "" when it does: the condition is True and describes svc's current
+// generation.
+func serviceNotAdmitted(svc *galacticv1alpha1.EdgeService) string {
+	c := meta.FindStatusCondition(svc.Status.Conditions, attachment.ConditionServiceAdmitted)
+	switch {
+	case c == nil || c.ObservedGeneration != svc.Generation:
+		return fmt.Sprintf("has no Admitted condition for generation %d yet", svc.Generation)
+	case c.Status != metav1.ConditionTrue:
+		return fmt.Sprintf("is not admitted: %s: %s", c.Reason, c.Message)
+	}
+	return ""
 }
 
 // older reports whether listener a was created before b, breaking a tie by
