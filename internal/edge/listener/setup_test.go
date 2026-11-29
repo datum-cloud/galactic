@@ -9,12 +9,33 @@ import (
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 )
+
+// TestListenerAPIServed: the listener controllers run only where discovery
+// serves EdgeListener.
+func TestListenerAPIServed(t *testing.T) {
+	without := apimeta.NewDefaultRESTMapper(nil)
+	with := apimeta.NewDefaultRESTMapper(nil)
+	with.Add(galacticv1alpha1.GroupVersion.WithKind("EdgeListener"), apimeta.RESTScopeNamespace)
+	for _, tt := range []struct {
+		name   string
+		mapper apimeta.RESTMapper
+		want   bool
+	}{{"Served", with, true}, {"NotInstalled", without, false}} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ListenerAPIServed(tt.mapper)
+			if err != nil || got != tt.want {
+				t.Errorf("ListenerAPIServed = %v, %v; want %v", got, err, tt.want)
+			}
+		})
+	}
+}
 
 // TestInNamespace: a listener outside the gateway namespace is ignored.
 func TestInNamespace(t *testing.T) {

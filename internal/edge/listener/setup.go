@@ -13,6 +13,8 @@ import (
 
 	coordinationv1 "k8s.io/api/coordination/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -61,12 +63,42 @@ type Config struct {
 	Now func() time.Time
 }
 
+// ListenerAPIServed reports whether mapper, the API server's discovery,
+// serves the EdgeListener kind. It is false, with no error, when the kind is
+// not installed.
+func ListenerAPIServed(mapper apimeta.RESTMapper) (bool, error) {
+	gk := schema.GroupKind{Group: galacticv1alpha1.GroupVersion.Group, Kind: "EdgeListener"}
+	_, err := mapper.RESTMapping(gk, galacticv1alpha1.GroupVersion.Version)
+	switch {
+	case err == nil:
+		return true, nil
+	case apimeta.IsNoMatchError(err):
+		return false, nil
+	}
+	return false, fmt.Errorf("discover %s: %w", gk, err)
+}
+
 // Setup registers the ingress gVPC reconciler and the listener reconciler
 // with mgr. They run on the leader only. The manager's cache must hold only
 // instance leases (see edgeroute.LeaseCache).
+//
+// When the API server does not serve EdgeListener, Setup registers neither
+// and logs why, so a controller rolled out before the bundle's CRDs and RBAC
+// runs everything else rather than failing its cache sync. The ingress gVPC
+// reconciler is skipped too: its gVPCs serve only listeners, and the Role
+// that grants its VPC writes ships in the same bundle as the CRD.
 func Setup(mgr ctrl.Manager, cfg Config) error {
 	if len(cfg.Identities) > 0 && !cfg.IngressPrefix.IsValid() {
 		return errors.New("an ingress prefix is required with ingress identities")
+	}
+	served, err := ListenerAPIServed(mgr.GetRESTMapper())
+	if err != nil {
+		return err
+	}
+	if !served {
+		log.Log.WithName("edge-listener").Info("the API server does not serve EdgeListener; public listener " +
+			"controllers are not started. Apply the bundle's CRDs and config/galactic-edge, then restart")
+		return nil
 	}
 	ingress := &IngressReconciler{
 		Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Namespace: cfg.Namespace,
