@@ -177,7 +177,7 @@ rules:
     verbs: [get, update, patch]
   - apiGroups: [galactic.datumapis.com]
     resources: [edgelisteners/status]
-    verbs: [get, update, patch]
+    verbs: [patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

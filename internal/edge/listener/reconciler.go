@@ -26,6 +26,9 @@ import (
 // waits for has just passed.
 const deadlineRetry = time.Second
 
+// defaultLeaseDuration is the foundation's lease duration, timing.Params'.
+const defaultLeaseDuration = 15 * time.Second
+
 // Reconciler admits EdgeListeners, reports their backends and publishes the
 // /128 of each serving backend.
 //
@@ -35,10 +38,10 @@ const deadlineRetry = time.Second
 // prefixes, and nothing else serves them on its ports. Its backends are the
 // attachments made against its EdgeService; one serves while the listener
 // is accepted and the attachment is programmed, ready, holding its
-// instance's lease and not past its drain deadline, unless its node runs a
-// gateway, which cannot deliver to its own node. Each serving backend's
-// address is advertised into the gVPC's VRF on its node, and withdrawn once
-// it stops serving or its listener is gone.
+// instance's lease unexpired and not past its drain deadline, unless its
+// node runs a gateway, which cannot deliver to its own node. Each serving
+// backend's address is advertised into the gVPC's VRF on its node, and
+// withdrawn once it stops serving or its listener is gone.
 type Reconciler struct {
 	// Client reads listeners, attachments, instances, leases, services and
 	// gateways from the cache, and writes status.
@@ -54,8 +57,12 @@ type Reconciler struct {
 	// outside them is refused.
 	VIPPrefixes []netip.Prefix
 	// MaxSkew is the cell's maximum wall-clock error; a grant stops
-	// admitting MaxSkew before its validUntil.
+	// admitting MaxSkew before its validUntil, and a backend stops serving
+	// MaxSkew before its lease expires.
 	MaxSkew time.Duration
+	// LeaseDuration is how long a renewal holds an instance lease that
+	// records no duration of its own. Zero means defaultLeaseDuration.
+	LeaseDuration time.Duration
 	// Now is the wall clock. Nil means time.Now.
 	Now func() time.Time
 }

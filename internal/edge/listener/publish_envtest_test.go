@@ -67,7 +67,7 @@ func TestListenerPublication(t *testing.T) {
 	f := startAPI(t)
 	ctx := context.Background()
 	programmed := galacticv1alpha1.EdgeListenerProgrammed
-	vpc, svc := f.acceptedListener("public")
+	vpc, svc := f.acceptedListener()
 	a := f.newBackend("a", svc, vpc, nodeA, 1)
 	eventually(t, "the backend to be listed", func() bool { _, ok := f.serving()[a.att.Name]; return ok })
 	f.expectCondition("public", programmed, metav1.ConditionFalse, galacticv1alpha1.EdgeListenerReasonNoBackends)
@@ -150,7 +150,7 @@ func TestIngressVPCHeldByAdvertisement(t *testing.T) {
 	f := startAPI(t)
 	ctx := context.Background()
 	f.start(f.config())
-	vpc := f.readyVPC(providerName)
+	vpc := f.readyVPC()
 	function := bgpv1alpha1.SRv6FunctionEndDT46
 	adv := &bgpv1alpha1.BGPAdvertisement{
 		ObjectMeta: metav1.ObjectMeta{Name: "edge-listener-held", Namespace: gatewayNS,
@@ -180,7 +180,7 @@ func TestIngressVPCHeldByAdvertisement(t *testing.T) {
 func TestListenerUnpublishable(t *testing.T) {
 	f := startAPI(t)
 	programmed := galacticv1alpha1.EdgeListenerProgrammed
-	vpc, svc := f.acceptedListener("public")
+	vpc, svc := f.acceptedListener()
 	a := f.newBackend("a", svc, vpc, nodeA, 1)
 	message := func() string {
 		c := meta.FindStatusCondition(f.listener("public").Status.Conditions, programmed)

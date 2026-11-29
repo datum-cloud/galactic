@@ -105,11 +105,14 @@ func (r *Reconciler) backends(ctx context.Context, l *galacticv1alpha1.EdgeListe
 		b := backend{att: att}
 		eligible, deadline := attachmentEligible(att, now)
 		if eligible && att.Spec.ProviderRef == l.Spec.ProviderRef {
-			held, err := r.instanceHolds(ctx, att)
+			until, held, err := r.instanceHolds(ctx, att)
 			if err != nil {
 				return nil, time.Time{}, err
 			}
-			b.eligible = held
+			b.eligible = held && now.Before(until)
+			if b.eligible && (next.IsZero() || until.Before(next)) {
+				next = until
+			}
 		}
 		if b.eligible && !deadline.IsZero() && (next.IsZero() || deadline.Before(next)) {
 			next = deadline
@@ -132,22 +135,26 @@ func (r *Reconciler) backends(ctx context.Context, l *galacticv1alpha1.EdgeListe
 }
 
 // instanceHolds reports whether att's instance is its pod's, on its node,
-// and holds its lease. Both are read from the cache: the manager caches only
+// and holds its lease, and until when by the wall clock: the lease's expiry
+// (provider.LeaseExpiry) less the cell's maximum skew, so a holder whose
+// clock runs ahead never keeps a backend serving past its lease. Both are read from the cache: the manager caches only
 // Leases carrying the instance lease label, which every lease bound to an
 // instance carries, so a Lease the cache lacks is one HoldsLease refuses
 // anyway.
-func (r *Reconciler) instanceHolds(ctx context.Context, att *galacticv1alpha1.EdgeAttachment) (bool, error) {
+func (r *Reconciler) instanceHolds(ctx context.Context, att *galacticv1alpha1.EdgeAttachment,
+) (time.Time, bool, error) {
 	var inst galacticv1alpha1.EdgeInstance
 	key := client.ObjectKey{Namespace: att.Namespace, Name: att.Spec.InstanceRef.Name}
 	switch err := r.Client.Get(ctx, key, &inst); {
 	case apierrors.IsNotFound(err):
-		return false, nil
+		return time.Time{}, false, nil
 	case err != nil:
-		return false, err
+		return time.Time{}, false, err
 	case inst.Spec.PodUID != att.Spec.PodUID || inst.Spec.NodeName != att.Status.NodeName:
-		return false, nil
+		return time.Time{}, false, nil
 	}
-	return provider.HoldsLease(ctx, r.Client, &inst)
+	until, held, err := provider.LeaseExpiry(ctx, r.Client, &inst, r.leaseDuration())
+	return until.Add(-r.MaxSkew), held, err
 }
 
 // gatewayNodes is the set of nodes a NetworkGateway in the gateway namespace
@@ -164,4 +171,12 @@ func (r *Reconciler) gatewayNodes(ctx context.Context) (map[string]bool, error) 
 		}
 	}
 	return out, nil
+}
+
+// leaseDuration is LeaseDuration, or defaultLeaseDuration when it is zero.
+func (r *Reconciler) leaseDuration() time.Duration {
+	if r.LeaseDuration == 0 {
+		return defaultLeaseDuration
+	}
+	return r.LeaseDuration
 }

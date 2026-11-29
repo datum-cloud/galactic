@@ -22,6 +22,7 @@ import (
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/admission"
+	"go.datum.net/galactic/internal/edge/attachment"
 	"go.datum.net/galactic/internal/edge/claim"
 	"go.datum.net/galactic/internal/edge/provider"
 )
@@ -43,15 +44,17 @@ func (f *fixture) listenerConfig() Config {
 	cfg := f.config()
 	cfg.VIPPrefixes = vipPool
 	cfg.MaxSkew = 2 * time.Second
+	// Fixture leases record no duration and are never renewed.
+	cfg.LeaseDuration = time.Hour
 	return cfg
 }
 
-// readyVPC waits for provider's ingress gVPC to have its identifier.
-func (f *fixture) readyVPC(name string) *cloudv1alpha1.VPC {
+// readyVPC waits for providerName's ingress gVPC to have its identifier.
+func (f *fixture) readyVPC() *cloudv1alpha1.VPC {
 	f.t.Helper()
 	var vpc *cloudv1alpha1.VPC
-	eventually(f.t, "ingress gVPC "+IngressVPCName(name), func() bool {
-		vpc = f.ingressVPC(name)
+	eventually(f.t, "ingress gVPC "+IngressVPCName(providerName), func() bool {
+		vpc = f.ingressVPC(providerName)
 		return vpc != nil && vpc.Status.VPC != ""
 	})
 	return vpc
@@ -74,7 +77,25 @@ func (f *fixture) newService(name string, vpc *cloudv1alpha1.VPC, capabilities [
 		mutate(s)
 	}
 	f.create(s)
+	f.admitService(s, metav1.ConditionTrue)
 	return s
+}
+
+// admitService sets s's Admitted condition, for its current generation, to
+// status, as the EdgeService reconciler does.
+func (f *fixture) admitService(s *galacticv1alpha1.EdgeService, status metav1.ConditionStatus) {
+	f.t.Helper()
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := f.admin.Get(context.Background(), client.ObjectKeyFromObject(s), s); err != nil {
+			return err
+		}
+		s.Status.ObservedGeneration = s.Generation
+		meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{Type: attachment.ConditionServiceAdmitted,
+			Status: status, Reason: "Admitted", ObservedGeneration: s.Generation})
+		return f.admin.Status().Update(context.Background(), s)
+	}); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 // newListener creates listenerObject(name, service, addresses...).
@@ -244,6 +265,28 @@ func (f *fixture) startDrain(b *listenerBackend, deadline time.Time) {
 	})
 }
 
+// renewLease renews b's instance lease, as its provider does, which stamps
+// the Lease's renewal time.
+func (f *fixture) renewLease(b *listenerBackend) {
+	f.t.Helper()
+	ctx := context.Background()
+	store := provider.InstanceStore{Client: f.admin, Namespace: providerNS}
+	for range 5 {
+		cur, err := store.Get(ctx, b.inst.Name)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		cur.Sequence++
+		if _, err = store.Update(ctx, cur); !errors.Is(err, claim.ErrConflict) {
+			if err != nil {
+				f.t.Fatal(err)
+			}
+			return
+		}
+	}
+	f.t.Fatal("lease write kept conflicting")
+}
+
 // releaseLease releases b's instance lease, as its provider does on exit.
 func (f *fixture) releaseLease(b *listenerBackend) {
 	f.t.Helper()
@@ -273,16 +316,16 @@ func (f *fixture) gateway(node string) {
 	})
 }
 
-// acceptedListener starts the controllers and creates an accepted listener
-// named name against an ingress service, returning the ingress gVPC and the
+// acceptedListener starts the controllers and creates the accepted listener
+// "public" against an ingress service, returning the ingress gVPC and the
 // service.
-func (f *fixture) acceptedListener(name string) (*cloudv1alpha1.VPC, *galacticv1alpha1.EdgeService) {
+func (f *fixture) acceptedListener() (*cloudv1alpha1.VPC, *galacticv1alpha1.EdgeService) {
 	f.t.Helper()
 	f.start(f.listenerConfig())
-	vpc := f.readyVPC(providerName)
+	vpc := f.readyVPC()
 	svc := f.newService(ingressSvc, vpc, []string{SocketAccess, PublicListener}, nil)
-	f.newListener(name, ingressSvc, vip6, vip4)
-	f.expectCondition(name, galacticv1alpha1.EdgeListenerAccepted, metav1.ConditionTrue,
+	f.newListener("public", ingressSvc, vip6, vip4)
+	f.expectCondition("public", galacticv1alpha1.EdgeListenerAccepted, metav1.ConditionTrue,
 		galacticv1alpha1.EdgeListenerReasonAccepted)
 	return vpc, svc
 }

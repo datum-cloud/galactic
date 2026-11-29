@@ -6,12 +6,16 @@ package listener
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/retry"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
@@ -29,7 +33,7 @@ func TestListenerAdmission(t *testing.T) {
 	f.newProvider("unapproved", PublicListener)
 	f.setApproved("unapproved", false)
 	f.start(f.listenerConfig())
-	vpc := f.readyVPC(providerName)
+	vpc := f.readyVPC()
 	accepted, programmed := galacticv1alpha1.EdgeListenerAccepted, galacticv1alpha1.EdgeListenerProgrammed
 	expectRefused := func(name, reason string) {
 		t.Helper()
@@ -63,6 +67,26 @@ func TestListenerAdmission(t *testing.T) {
 	f.newListener("expired", "expired", "2001:db8:100::304")
 	expectRefused("expired", notGranted)
 
+	// The service's own Admitted condition: False, then True, then stale
+	// once the service's generation moves.
+	unadmitted := f.newService("unadmitted", vpc, []string{SocketAccess, PublicListener}, nil)
+	f.admitService(unadmitted, metav1.ConditionFalse)
+	f.newListener("unadmitted", "unadmitted", "2001:db8:100::305")
+	expectRefused("unadmitted", notGranted)
+	f.admitService(unadmitted, metav1.ConditionTrue)
+	f.expectCondition("unadmitted", accepted, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonAccepted)
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		f.get(client.ObjectKeyFromObject(unadmitted), unadmitted)
+		unadmitted.Spec.DrainSeconds = ptr.To[int32](10)
+		return f.admin.Update(ctx, unadmitted)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	expectRefused("unadmitted", notGranted)
+	if err := f.admin.Delete(ctx, f.listener("unadmitted")); err != nil {
+		t.Fatal(err)
+	}
+
 	// The addresses.
 	f.newService(ingressSvc, vpc, []string{SocketAccess, PublicListener}, nil)
 	f.newListener("outside", ingressSvc, "2001:db8:200::10")
@@ -71,31 +95,44 @@ func TestListenerAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A tenant service already serving the address claims it, until it
-	// goes.
+	// Only an older gateway-namespace service the gateway serves claims the
+	// address, as the gateway decides: not a project-namespace service,
+	// which always loses to a gateway one, and not one the gateway refused.
 	f.create(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tenantNS}})
-	tenant := netService("tenant", "web", vip4, bgpv1alpha1.NetworkServiceProtocolTCP, 443)
-	tenant.Spec.VPCRef = "tenantvpc"
-	tenant.Spec.BackendSelector = webSelector
-	f.create(&tenant)
+	service := func(namespace, name string) *bgpv1alpha1.NetworkService {
+		s := netService(namespace, name, vip4, bgpv1alpha1.NetworkServiceProtocolTCP, 443)
+		s.Spec.VPCRef = "tenantvpc"
+		s.Spec.BackendSelector = webSelector
+		f.create(&s)
+		return &s
+	}
+	service(tenantNS, "web")
+	refusedSvc := service(gatewayNS, "refused")
+	refusedSvc.Status.Conditions = []metav1.Condition{{Type: bgpv1alpha1.ConditionTypeAccepted,
+		Status: metav1.ConditionFalse, Reason: "VIPClaimed", Message: "refused", LastTransitionTime: metav1.Now()}}
+	if err := f.admin.Status().Update(ctx, refusedSvc); err != nil {
+		t.Fatal(err)
+	}
+	platform := service(gatewayNS, "platform")
 	f.newListener("public", ingressSvc, vip6, vip4)
 	expectRefused("public", galacticv1alpha1.EdgeListenerReasonAddressClaimed)
-	if err := f.admin.Delete(ctx, &tenant); err != nil {
+	if c := meta.FindStatusCondition(f.listener("public").Status.Conditions, accepted); !strings.Contains(c.Message,
+		gatewayNS+"/platform") {
+		t.Errorf("AddressClaimed message = %q, want the gateway-namespace service", c.Message)
+	}
+	if err := f.admin.Delete(ctx, platform); err != nil {
 		t.Fatal(err)
 	}
 	f.expectCondition("public", accepted, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonAccepted)
 
 	// A service created after the listener does not evict it.
 	nextSecond()
-	late := netService("tenant", "late", vip4, bgpv1alpha1.NetworkServiceProtocolTCP, 443)
-	late.Spec.VPCRef = "tenantvpc"
-	late.Spec.BackendSelector = webSelector
-	f.create(&late)
+	late := service(gatewayNS, "late")
 	never(t, "a newer NetworkService evicted an accepted listener", func() bool {
 		c := meta.FindStatusCondition(f.listener("public").Status.Conditions, accepted)
 		return c == nil || c.Status != metav1.ConditionTrue
 	})
-	if err := f.admin.Delete(ctx, &late); err != nil {
+	if err := f.admin.Delete(ctx, late); err != nil {
 		t.Fatal(err)
 	}
 
@@ -122,7 +159,7 @@ func TestListenerAdmission(t *testing.T) {
 func TestListenerBackends(t *testing.T) {
 	f := startAPI(t)
 	programmed := galacticv1alpha1.EdgeListenerProgrammed
-	vpc, svc := f.acceptedListener("public")
+	vpc, svc := f.acceptedListener()
 	f.expectCondition("public", programmed, metav1.ConditionFalse, galacticv1alpha1.EdgeListenerReasonNoBackends)
 	// A backend serves only once its address can be published.
 	f.vrf(vpc, nodeA, "router-a", 5)
@@ -175,4 +212,32 @@ func TestListenerBackends(t *testing.T) {
 	if f.serving()[c.att.Name] {
 		t.Error("a backend whose lease is released is serving")
 	}
+}
+
+// TestListenerLeaseExpiry checks that a backend whose provider stops
+// renewing its lease stops serving once the lease expires by the wall
+// clock, less the cell's maximum skew, and Programmed follows; and that a
+// renewal brings it back.
+func TestListenerLeaseExpiry(t *testing.T) {
+	f := startAPI(t)
+	programmed := galacticv1alpha1.EdgeListenerProgrammed
+	cfg := f.listenerConfig()
+	cfg.LeaseDuration = 8 * time.Second
+	f.start(cfg)
+	vpc := f.readyVPC()
+	f.vrf(vpc, nodeA, "router-a", 5)
+	svc := f.newService(ingressSvc, vpc, []string{SocketAccess, PublicListener}, nil)
+	f.newListener("public", ingressSvc, vip6, vip4)
+	a := f.newBackend("a", svc, vpc, nodeA, 1)
+	f.expectCondition("public", programmed, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonBackendsReady)
+	start := time.Now()
+	f.expectCondition("public", programmed, metav1.ConditionFalse, galacticv1alpha1.EdgeListenerReasonNoBackends)
+	if elapsed := time.Since(start); elapsed > 8*time.Second {
+		t.Errorf("the backend stopped serving %s after its last renewal, past its lease", elapsed)
+	}
+	if f.serving()[a.att.Name] {
+		t.Error("a backend whose lease expired is serving")
+	}
+	f.renewLease(a)
+	f.expectCondition("public", programmed, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonBackendsReady)
 }
