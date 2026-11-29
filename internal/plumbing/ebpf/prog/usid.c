@@ -1267,6 +1267,10 @@ enum drop_reason {
 	// A packet of an IPv4 VIP's flow arrived with a TTL or hop limit that
 	// translating it, as a router, would take to zero.
 	DROP_REASON_VIP_TTL_EXCEEDED = 46,
+	// A packet from an Edge public listener attachment matched no VIP
+	// translation row. A listener carries only replies to its VIPs' clients,
+	// so anything else it sends is dropped rather than routed.
+	DROP_REASON_LISTENER_UNMATCHED_EGRESS = 47,
 	__DROP_REASON_MAX,
 };
 
@@ -1458,6 +1462,28 @@ struct {
 	__type(key, __u32);
 	__type(value, __u64);
 } edge_gate_stats SEC(".maps");
+
+// edge_listener_link_table marks an edge host link as an Edge public listener
+// attachment's. usid_egress sends such a link's traffic only as a reply that
+// matches a VIP translation row, and drops the rest as
+// DROP_REASON_LISTENER_UNMATCHED_EGRESS. galactic-edge writes a row only for a
+// link that also has an edge_link_table row, and removes it first. The flag
+// is its own map so that adding it left edge_link_table's pinned layout as it
+// was: recreating that map would ungate every edge link until it was written
+// again.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u32); // host link ifindex
+	__type(value, __u8); // 1; the key's presence is the flag
+} edge_listener_link_table SEC(".maps");
+
+// listener_link reports whether ifindex is an Edge public listener's host
+// link.
+static USID_ALWAYS_INLINE int listener_link(__u32 ifindex)
+{
+	return bpf_map_lookup_elem(&edge_listener_link_table, &ifindex) != 0;
+}
 
 // nptv6_table: one row per VRF with NPTv6 configured, keyed like vrf_table.
 // usid_ingress already holds that key locally, and usid_egress resolves it
@@ -5886,8 +5912,15 @@ int usid_egress(struct __sk_buff *skb)
 	__u32 ifindex = skb->ifindex;
 	struct ifindex_vrf_value *iv = bpf_map_lookup_elem(&ifindex_vrf_table, &ifindex);
 
+	// A listener link whose rows are missing, such as after a map reload,
+	// fails closed until galactic-edge registers it again: handing its
+	// traffic to the kernel would route it.
 	if (!iv) {
 		count_drop(DROP_REASON_TRACE_IFINDEX_MISS);
+		if (listener_link(ifindex)) {
+			count_drop(DROP_REASON_LISTENER_UNMATCHED_EGRESS);
+			return TC_ACT_SHOT;
+		}
 		if (tp_decide(skb->ifindex, TP_DIR_EGRESS, TP_PATH_PRIVATE))
 			return TC_ACT_SHOT;
 		return TC_ACT_UNSPEC; // no attachment registered on this ifindex at all
@@ -5902,6 +5935,10 @@ int usid_egress(struct __sk_buff *skb)
 	struct vrf_value *vrf = bpf_map_lookup_elem(&vrf_table, &vrf_key);
 	if (!vrf) {
 		count_drop(DROP_REASON_TRACE_MISS_VRF);
+		if (listener_link(ifindex)) {
+			count_drop(DROP_REASON_LISTENER_UNMATCHED_EGRESS);
+			return TC_ACT_SHOT;
+		}
 		if (tp_decide(skb->ifindex, TP_DIR_EGRESS, TP_PATH_PRIVATE))
 			return TC_ACT_SHOT;
 		return TC_ACT_UNSPEC;
@@ -5976,6 +6013,14 @@ int usid_egress(struct __sk_buff *skb)
 		// never sending anything this program's drop counters could see.
 		// The kernel's own routing handles these scopes the same way.
 		if (ip6->daddr[0] == 0xFF || (ip6->daddr[0] == 0xFE && (ip6->daddr[1] & 0xC0) == 0x80)) {
+			// An Edge public listener's multicast stays within link
+			// scope (interface- or link-local, RFC 4291 section 2.7);
+			// anything wider would reach the kernel's routing.
+			if (ip6->daddr[0] == 0xFF && (ip6->daddr[1] & 0x0F) > 2 && listener_link(ifindex)) {
+				count_claimed_drop(DROP_REASON_LISTENER_UNMATCHED_EGRESS, vrf, vrf_key,
+						   VRF_DIRECTION_EGRESS);
+				return TC_ACT_SHOT;
+			}
 			count_drop(DROP_REASON_TRACE_MULTICAST_LL_BAIL);
 			if (tp_decide(skb->ifindex, TP_DIR_EGRESS, TP_PATH_PRIVATE))
 				return TC_ACT_SHOT;
@@ -6090,6 +6135,18 @@ int usid_egress(struct __sk_buff *skb)
 			}
 		}
 
+		// An Edge public listener sends nothing but replies to its VIPs'
+		// clients, and those left through the VIP redirect above. Anything
+		// else, including a VIP reply on a node whose uplink is not
+		// configured yet and Neighbor Discovery to anything but link scope,
+		// is dropped here rather than routed, whatever routes its VRF holds.
+		// A listener's own Neighbor Discovery is link-local: its pod's
+		// default route is via fe80::1, and the exit above passed it.
+		if (listener_link(ifindex)) {
+			count_claimed_drop(DROP_REASON_LISTENER_UNMATCHED_EGRESS, vrf, vrf_key, VRF_DIRECTION_EGRESS);
+			return TC_ACT_SHOT;
+		}
+
 		if (npt && !vip_hit)
 			apply_nptv6(ip6->saddr, npt, 1 /* outbound: ULA -> public */);
 
@@ -6168,6 +6225,13 @@ int usid_egress(struct __sk_buff *skb)
 			ip4 = (void *) (eth + 1);
 			if ((void *) (ip4 + 1) > data_end)
 				return TC_ACT_SHOT;
+		}
+
+		// As in the IPv6 branch: a listener's translated reply that did not
+		// leave through the uplink is not routed.
+		if (listener_link(ifindex)) {
+			count_claimed_drop(DROP_REASON_LISTENER_UNMATCHED_EGRESS, vrf, vrf_key, VRF_DIRECTION_EGRESS);
+			return TC_ACT_SHOT;
 		}
 
 		route_family = USID_EGRESS_ROUTE_FAMILY_INET4;
