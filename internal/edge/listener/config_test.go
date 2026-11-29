@@ -8,6 +8,7 @@ import (
 	"errors"
 	"maps"
 	"net/netip"
+	"strings"
 	"testing"
 )
 
@@ -68,6 +69,26 @@ func TestParseIngressPrefix(t *testing.T) {
 			}
 			if !tt.wantError && got != tt.want {
 				t.Errorf("ParseIngressPrefix(%q) = %s, want %s", tt.in, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestIngressVPCNameError(t *testing.T) {
+	limit := 253 - len(IngressVPCName(""))
+	for _, tt := range []struct {
+		name      string
+		provider  string
+		wantError bool
+	}{
+		{"Short", providerName, false},
+		{"AtLimit", strings.Repeat("a", limit), false},
+		{"OverLimit", strings.Repeat("a", limit+1), true},
+		{"MaxProviderName", strings.Repeat("a", 253), true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := ingressVPCNameError(tt.provider); (err != nil) != tt.wantError {
+				t.Errorf("ingressVPCNameError(%d characters) = %v, wantError = %v", len(tt.provider), err, tt.wantError)
 			}
 		})
 	}

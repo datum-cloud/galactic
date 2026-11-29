@@ -32,11 +32,11 @@ import (
 // PinDir.
 type PinnedDatapath struct{ PinDir string }
 
-// Register implements Datapath: the link's gate row first, so the link
-// carries only its own address from the moment usid_egress and tp_deliver
-// are attached to it, then its traffic policy row and programs
-// (attachreg.RegisterHostLink).
-func (d PinnedDatapath) Register(vrfTable, ifindex uint32, ifname string, addr netip.Addr) error {
+// Register implements Datapath: the link's gate row and listener mark first,
+// so the link carries only its own address, and a listener's only VIP
+// replies, from the moment usid_egress and tp_deliver are attached to it,
+// then its traffic policy row and programs (attachreg.RegisterHostLink).
+func (d PinnedDatapath) Register(vrfTable, ifindex uint32, ifname string, addr netip.Addr, listener bool) error {
 	gates, err := forwardgatemap.OpenPinned(d.PinDir)
 	if err != nil {
 		return err
@@ -45,12 +45,16 @@ func (d PinnedDatapath) Register(vrfTable, ifindex uint32, ifname string, addr n
 	if err := gates.SetLink(ifindex, addr); err != nil {
 		return err
 	}
+	if err := gates.SetListener(ifindex, listener); err != nil {
+		return err
+	}
 	return attachreg.RegisterHostLink(d.PinDir, vrfTable, ifindex, ifname, addr)
 }
 
 // Unregister implements Datapath: the link's gates first, then its rows. The
-// link row stays until Forget, so the link stays gated while it exists. A
-// datapath whose gate maps are not pinned holds no gate.
+// link row and listener mark stay until Forget, so the link stays gated, and
+// a listener's confined, while it exists. A datapath whose gate maps are not
+// pinned holds no gate.
 func (d PinnedDatapath) Unregister(ifindex uint32) error {
 	gates, err := forwardgatemap.OpenPinned(d.PinDir)
 	switch {
@@ -148,6 +152,11 @@ func (g PinnedGates) DeleteLink(ifindex uint32) error {
 	return g.with(func(t *forwardgatemap.Table) error { return t.DeleteLink(ifindex) })
 }
 
+// PruneListeners implements GateTable.
+func (g PinnedGates) PruneListeners() error {
+	return g.with(func(t *forwardgatemap.Table) error { return t.PruneListeners() })
+}
+
 // Delete implements GateTable.
 func (g PinnedGates) Delete(ifindex uint32, prefix netip.Prefix) error {
 	return g.with(func(t *forwardgatemap.Table) error { return t.Delete(ifindex, prefix) })
@@ -174,6 +183,9 @@ func (a *Agent) SetupWithManager(mgr ctrl.Manager) error {
 	if err := ctrl.NewControllerManagedBy(mgr).
 		Named("edge-agent").
 		Watches(&galacticv1alpha1.EdgeAttachment{}, toPass).
+		// A service gaining or losing PublicListener changes which links are
+		// listener links.
+		Watches(&galacticv1alpha1.EdgeService{}, toPass).
 		WatchesRawSource(source.Channel(start, toPass)).
 		WatchesRawSource(source.Channel(gated, toPass)).
 		Complete(reconcile.Func(func(ctx context.Context, _ reconcile.Request) (reconcile.Result, error) {

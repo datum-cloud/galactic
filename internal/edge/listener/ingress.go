@@ -10,12 +10,14 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -54,11 +56,24 @@ const (
 	ReasonIdentityMissing  = "IngressIdentityMissing"
 	ReasonPrefixExhausted  = "IngressPrefixExhausted"
 	ReasonNameTaken        = "IngressVPCNameTaken"
+	ReasonIdentityInUse    = "IdentityInUse"
+	ReasonNameTooLong      = "IngressVPCNameTooLong"
 	eventAction            = "ReconcileIngressVPC"
 )
 
 // IngressVPCName is the name of provider's ingress gVPC.
 func IngressVPCName(provider string) string { return "edge-ingress-" + provider }
+
+// ingressVPCNameError returns why IngressVPCName(provider) cannot name an
+// object, or nil when it can: a provider name may be up to the object-name
+// limit itself, which the prefix then exceeds.
+func ingressVPCNameError(provider string) error {
+	name := IngressVPCName(provider)
+	if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {
+		return fmt.Errorf("ingress gVPC name %q is not a valid object name: %s", name, strings.Join(errs, "; "))
+	}
+	return nil
+}
 
 // IngressVPCs finds a provider's ingress gVPC.
 type IngressVPCs interface {
@@ -90,6 +105,10 @@ func (l VPCLookup) IngressVPC(ctx context.Context, provider string) (*cloudv1alp
 		return nil, fmt.Sprintf("ingress gVPC %s is being deleted", key), nil
 	case vpc.Status.VPC == "":
 		return nil, fmt.Sprintf("ingress gVPC %s has no fabric identifier yet", key), nil
+	}
+	if c := meta.FindStatusCondition(vpc.Status.Conditions, ConditionReady); c != nil &&
+		c.Status == metav1.ConditionFalse && c.Reason == ReasonIdentityInUse {
+		return nil, fmt.Sprintf("ingress gVPC %s: %s", key, c.Message), nil
 	}
 	return &vpc, "", nil
 }
@@ -170,6 +189,12 @@ func (r *IngressReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	case !apierrors.IsNotFound(err):
 		return ctrl.Result{}, err
 	}
+	if err := ingressVPCNameError(name); err != nil {
+		// Nothing can change the name, so the provider is not retried.
+		logger.Info("provider name too long for an ingress gVPC", "reason", err.Error())
+		r.event(prov, ReasonNameTooLong, err.Error()+"; the provider gets no ingress gVPC")
+		return ctrl.Result{}, nil
+	}
 	var vpc cloudv1alpha1.VPC
 	key := client.ObjectKey{Namespace: r.Namespace, Name: IngressVPCName(name)}
 	exists := true
@@ -209,18 +234,28 @@ func (r *IngressReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			msg := fmt.Sprintf("ingress prefix %s has no free /64 for provider %s", r.Prefix, name)
 			logger.Info("ingress prefix exhausted", "vpc", key, "prefix", r.Prefix)
 			r.event(prov, ReasonPrefixExhausted, msg)
-			retry := r.PrefixRetry
-			if retry == 0 {
-				retry = defaultPrefixRetry
-			}
-			return ctrl.Result{RequeueAfter: retry}, nil
+			return ctrl.Result{RequeueAfter: r.retry()}, nil
 		}
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		vpc = *created
 	}
-	return ctrl.Result{}, r.setIdentity(ctx, &vpc, want, prov)
+	inUse, err := r.setIdentity(ctx, &vpc, want, prov)
+	if inUse {
+		// The other VPC's events do not reach this provider, so its
+		// release is seen on a retry.
+		return ctrl.Result{RequeueAfter: r.retry()}, err
+	}
+	return ctrl.Result{}, err
+}
+
+// retry is PrefixRetry, or defaultPrefixRetry when it is zero.
+func (r *IngressReconciler) retry() time.Duration {
+	if r.PrefixRetry == 0 {
+		return defaultPrefixRetry
+	}
+	return r.PrefixRetry
 }
 
 // create creates provider's ingress gVPC with a /64 no other VPC in the
@@ -261,31 +296,60 @@ func (r *IngressReconciler) create(ctx context.Context, key client.ObjectKey, pr
 }
 
 // setIdentity records want as vpc's fabric identifier and marks it Ready,
-// unless vpc already records another, which it keeps and reports.
+// unless vpc already records another, which it keeps and reports, or another
+// VPC, in any namespace, already records want, which it reports as
+// IdentityInUse without writing want. It returns whether want is in use.
 func (r *IngressReconciler) setIdentity(ctx context.Context, vpc *cloudv1alpha1.VPC, want string,
-	prov *galacticv1alpha1.EdgeProvider) error {
+	prov *galacticv1alpha1.EdgeProvider) (bool, error) {
 	before := vpc.DeepCopy()
 	cond := metav1.Condition{Type: ConditionReady, Status: metav1.ConditionTrue, Reason: ReasonIdentityAssigned,
 		Message: "fabric identifier " + want + " is the configured ingress identity", ObservedGeneration: vpc.Generation}
-	if vpc.Status.VPC != "" && vpc.Status.VPC != want {
+	holder, err := r.identityHolder(ctx, vpc, want)
+	if err != nil {
+		return false, err
+	}
+	inUse := false
+	switch {
+	case vpc.Status.VPC != "" && vpc.Status.VPC != want:
 		cond.Status, cond.Reason = metav1.ConditionFalse, ReasonIdentityMismatch
 		cond.Message = fmt.Sprintf("fabric identifier %s is kept: the configured ingress identity is now %s, "+
 			"and an identifier never moves", vpc.Status.VPC, want)
 		r.event(prov, ReasonIdentityMismatch, cond.Message)
-	} else {
+	case holder != "":
+		inUse = true
+		cond.Status, cond.Reason = metav1.ConditionFalse, ReasonIdentityInUse
+		cond.Message = fmt.Sprintf("fabric identifier %s, the configured ingress identity, is already VPC %s's",
+			want, holder)
+		r.event(prov, ReasonIdentityInUse, cond.Message)
+	default:
 		vpc.Status.VPC = want
 	}
 	vpc.Status.ObservedGeneration = vpc.Generation
 	meta.SetStatusCondition(&vpc.Status.Conditions, cond)
 	if vpc.Status.VPC == before.Status.VPC && vpc.Status.ObservedGeneration == before.Status.ObservedGeneration &&
 		sameCondition(before.Status.Conditions, cond) {
-		return nil
+		return inUse, nil
 	}
 	if err := r.Client.Status().Patch(ctx, vpc,
 		client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
-		return fmt.Errorf("update ingress gVPC %s/%s status: %w", vpc.Namespace, vpc.Name, err)
+		return inUse, fmt.Errorf("update ingress gVPC %s/%s status: %w", vpc.Namespace, vpc.Name, err)
 	}
-	return nil
+	return inUse, nil
+}
+
+// identityHolder returns the namespace and name of a VPC other than vpc, in
+// any namespace, whose status.vpc is id, or "" when there is none.
+func (r *IngressReconciler) identityHolder(ctx context.Context, vpc *cloudv1alpha1.VPC, id string) (string, error) {
+	var vpcs cloudv1alpha1.VPCList
+	if err := r.APIReader.List(ctx, &vpcs); err != nil {
+		return "", fmt.Errorf("list VPCs: %w", err)
+	}
+	for i := range vpcs.Items {
+		if o := &vpcs.Items[i]; o.UID != vpc.UID && o.Status.VPC == id {
+			return o.Namespace + "/" + o.Name, nil
+		}
+	}
+	return "", nil
 }
 
 // reclaim deletes vpc, whose provider may no longer hold a listener for
