@@ -6013,6 +6013,14 @@ int usid_egress(struct __sk_buff *skb)
 		// never sending anything this program's drop counters could see.
 		// The kernel's own routing handles these scopes the same way.
 		if (ip6->daddr[0] == 0xFF || (ip6->daddr[0] == 0xFE && (ip6->daddr[1] & 0xC0) == 0x80)) {
+			// An Edge public listener's multicast stays within link
+			// scope (interface- or link-local, RFC 4291 section 2.7);
+			// anything wider would reach the kernel's routing.
+			if (ip6->daddr[0] == 0xFF && (ip6->daddr[1] & 0x0F) > 2 && listener_link(ifindex)) {
+				count_claimed_drop(DROP_REASON_LISTENER_UNMATCHED_EGRESS, vrf, vrf_key,
+						   VRF_DIRECTION_EGRESS);
+				return TC_ACT_SHOT;
+			}
 			count_drop(DROP_REASON_TRACE_MULTICAST_LL_BAIL);
 			if (tp_decide(skb->ifindex, TP_DIR_EGRESS, TP_PATH_PRIVATE))
 				return TC_ACT_SHOT;

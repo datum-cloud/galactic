@@ -123,6 +123,37 @@ func TestUsidEgress_ListenerNeighborDiscoveryBeyondLinkDropped(t *testing.T) {
 	assertOnlyMetricDropReason(t, objs, DropReasonListenerUnmatchedEgress)
 }
 
+// TestUsidEgress_ListenerMulticastScope: a listener's multicast to link scope
+// reaches the kernel, and to any wider scope is dropped and counted.
+func TestUsidEgress_ListenerMulticastScope(t *testing.T) {
+	for _, tc := range []struct {
+		dst  string
+		want uint32
+	}{
+		{"ff02::1", tcActUnspec},
+		{"ff05::2", tcActShot},
+		{"ff0e::1:3", tcActShot},
+	} {
+		t.Run(tc.dst, func(t *testing.T) {
+			requireRoot(t)
+			objs := loadObjects(t)
+			setUpListenerLink(t, objs, listenerAddr, listenerVIP, true)
+
+			ret, _ := runEgressTo(t, objs, listenerAddr, netip.MustParseAddr(tc.dst), listenerPort)
+			if ret != tc.want {
+				t.Errorf("packet to %s: verdict=%d, want %d", tc.dst, ret, tc.want)
+			}
+			want := uint64(0)
+			if tc.want == tcActShot {
+				want = 1
+			}
+			if got := sumPerCPU(t, objs.DropReasons, DropReasonListenerUnmatchedEgress); got != want {
+				t.Errorf("drop_reasons[listener_unmatched_egress] = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
 // TestUsidEgress_ListenerVIPReplyWithoutUplinkDropped: on a node whose public
 // uplink is not configured yet, a listener's VIP reply cannot leave through
 // it, and is dropped rather than routed.
