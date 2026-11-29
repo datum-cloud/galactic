@@ -7,6 +7,7 @@ package listener
 import (
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -261,6 +262,8 @@ func TestProgrammed(t *testing.T) {
 	b := func(eligible, local, serving bool) backend {
 		return backend{att: eligibleAttachment(), eligible: eligible, local: local, serving: serving}
 	}
+	unpublishable := b(true, false, false)
+	unpublishable.unpublishable = `its address "192.0.2.50" is not a plain IPv6 address`
 	tests := []struct {
 		name     string
 		accepted bool
@@ -277,6 +280,12 @@ func TestProgrammed(t *testing.T) {
 			galacticv1alpha1.EdgeListenerReasonNoBackends},
 		{"NotAccepted", false, []backend{b(true, true, false)}, metav1.ConditionFalse,
 			galacticv1alpha1.EdgeListenerReasonNoBackends},
+		{"Unpublishable", true, []backend{unpublishable}, metav1.ConditionFalse,
+			galacticv1alpha1.EdgeListenerReasonNoBackends},
+	}
+	if c := programmed(&l, true, []backend{unpublishable}); !strings.Contains(c.Message, "plain IPv6") ||
+		strings.Contains(c.Message, "BGPVRFInstance") {
+		t.Errorf("Programmed message for an unpublishable address = %q, want its cause and no VRF", c.Message)
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

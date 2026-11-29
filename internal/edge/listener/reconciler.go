@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -154,9 +155,13 @@ func (r *Reconciler) decide(ctx context.Context, l *galacticv1alpha1.EdgeListene
 	return d, nil
 }
 
+// maxCauses is how many unpublishable backends Programmed's message names.
+const maxCauses = 3
+
 // programmed is l's Programmed condition from its backends.
 func programmed(l *galacticv1alpha1.EdgeListener, accepted bool, backends []backend) metav1.Condition {
 	serving, local, unpublished := 0, 0, 0
+	var causes []string
 	for i := range backends {
 		switch b := &backends[i]; {
 		case b.serving:
@@ -165,7 +170,14 @@ func programmed(l *galacticv1alpha1.EdgeListener, accepted bool, backends []back
 			local++
 		case b.unpublished(accepted):
 			unpublished++
+			if len(causes) < maxCauses {
+				causes = append(causes, b.att.Namespace+"/"+b.att.Name+": "+b.unpublishable)
+			}
 		}
+	}
+	why := strings.Join(causes, "; ")
+	if unpublished > len(causes) {
+		why += fmt.Sprintf("; and %d more", unpublished-len(causes))
 	}
 	c := metav1.Condition{Type: galacticv1alpha1.EdgeListenerProgrammed, Status: metav1.ConditionFalse,
 		Reason: galacticv1alpha1.EdgeListenerReasonNoBackends, ObservedGeneration: l.Generation}
@@ -177,7 +189,7 @@ func programmed(l *galacticv1alpha1.EdgeListener, accepted bool, backends []back
 			c.Message += fmt.Sprintf("; %d on gateway nodes are excluded", local)
 		}
 		if unpublished > 0 {
-			c.Message += fmt.Sprintf("; %d await a VRF to publish into", unpublished)
+			c.Message += fmt.Sprintf("; %d cannot be published (%s)", unpublished, why)
 		}
 	case !accepted:
 		c.Message = "the listener is not accepted"
@@ -186,8 +198,8 @@ func programmed(l *galacticv1alpha1.EdgeListener, accepted bool, backends []back
 		c.Message = fmt.Sprintf("every eligible listener attachment, %d, is on a gateway node, which cannot "+
 			"deliver to its own node", local)
 	case unpublished > 0:
-		c.Message = fmt.Sprintf("every eligible listener attachment, %d, awaits its gVPC's BGPVRFInstance on its "+
-			"node naming a router and an export route target, so its address cannot be published", unpublished)
+		c.Message = fmt.Sprintf("the address of every eligible listener attachment, %d, cannot be published: %s",
+			unpublished, why)
 	default:
 		c.Message = "no listener attachment is programmed, ready and holding its instance's lease"
 	}
