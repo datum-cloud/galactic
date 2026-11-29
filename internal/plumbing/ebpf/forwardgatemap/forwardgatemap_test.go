@@ -6,6 +6,7 @@ package forwardgatemap
 
 import (
 	"encoding/binary"
+	"errors"
 	"net/netip"
 	"testing"
 )
@@ -26,6 +27,23 @@ func TestLayout(t *testing.T) {
 		if got != want {
 			t.Errorf("%s is %d bytes, want %d", name, got, want)
 		}
+	}
+}
+
+// TestListenerWithoutMap: against a datapath that predates
+// edge_listener_link_table, clearing a listener mark succeeds and no link is
+// a listener's, but marking one fails rather than leave a listener's egress
+// unconfined.
+func TestListenerWithoutMap(t *testing.T) {
+	var tbl Table
+	if err := tbl.SetListener(7, false); err != nil {
+		t.Errorf("clear listener: %v", err)
+	}
+	if ok, err := tbl.Listener(7); ok || err != nil {
+		t.Errorf("Listener = %t, %v; want false, nil", ok, err)
+	}
+	if err := tbl.SetListener(7, true); !errors.Is(err, ErrListenerUnsupported) {
+		t.Errorf("set listener: %v, want ErrListenerUnsupported", err)
 	}
 }
 

@@ -48,13 +48,15 @@ func (r *Reconciler) publish(ctx context.Context, l *galacticv1alpha1.EdgeListen
 }
 
 // desiredAdvertisement returns the advertisement of att's /128 for l, or nil
-// when att's VRF on its node is not ready to publish into. The VRF is read
-// from the cache, which its watch keeps.
+// and why it cannot be published: att's address is not a plain IPv6
+// address, or its VRF on its node does not exist or names no router or
+// export route target. The VRF is read from the cache, which its watch
+// keeps.
 func (r *Reconciler) desiredAdvertisement(ctx context.Context, l *galacticv1alpha1.EdgeListener,
-	att *galacticv1alpha1.EdgeAttachment) (*bgpv1alpha1.BGPAdvertisement, error) {
+	att *galacticv1alpha1.EdgeAttachment) (*bgpv1alpha1.BGPAdvertisement, string, error) {
 	addr, err := netip.ParseAddr(att.Status.Address)
-	if err != nil || !addr.Is6() || addr.Is4In6() {
-		return nil, nil
+	if err != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
+		return nil, fmt.Sprintf("its address %q is not a plain IPv6 address", att.Status.Address), nil
 	}
 	key := client.ObjectKey{Namespace: r.Namespace,
 		Name: crdnames.BGPVRFInstanceName(att.Status.VPC, att.Status.NodeName)}
@@ -63,13 +65,13 @@ func (r *Reconciler) desiredAdvertisement(ctx context.Context, l *galacticv1alph
 	case apierrors.IsNotFound(err):
 		log.FromContext(ctx).V(1).Info("VRF not ready for a listener attachment", "vrf", key.Name,
 			"attachment", att.Name)
-		return nil, nil
+		return nil, fmt.Sprintf("BGPVRFInstance %s does not exist yet", key.Name), nil
 	case err != nil:
-		return nil, err
+		return nil, "", err
 	case vrf.Spec.RouterRef == nil || vrf.Spec.RouterRef.Name == "" || len(vrf.Spec.ExportRouteTargets) == 0:
 		log.FromContext(ctx).V(1).Info("VRF names no router or export route target", "vrf", key.Name,
 			"attachment", att.Name)
-		return nil, nil
+		return nil, fmt.Sprintf("BGPVRFInstance %s names no router or export route target", key.Name), nil
 	}
 	vrfID := vrf.Spec.VRFID
 	function := bgpv1alpha1.SRv6FunctionEndDT46
@@ -95,7 +97,7 @@ func (r *Reconciler) desiredAdvertisement(ctx context.Context, l *galacticv1alph
 			VRFID:         &vrfID,
 			Function:      &function,
 		},
-	}, nil
+	}, "", nil
 }
 
 // applyAdvertisement creates want or updates the advertisement of its name

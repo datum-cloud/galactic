@@ -6,9 +6,11 @@ package listener
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -170,4 +172,33 @@ func TestIngressVPCHeldByAdvertisement(t *testing.T) {
 		t.Fatal(err)
 	}
 	eventually(t, "the unused gVPC to be reclaimed", func() bool { return f.ingressVPC(providerName) == nil })
+}
+
+// TestListenerUnpublishable checks that Programmed names why a backend's
+// /128 cannot be published: its VRF when the VRF is missing, and its
+// address, not the VRF, when the address is not a plain IPv6 address.
+func TestListenerUnpublishable(t *testing.T) {
+	f := startAPI(t)
+	programmed := galacticv1alpha1.EdgeListenerProgrammed
+	vpc, svc := f.acceptedListener()
+	a := f.newBackend("a", svc, vpc, nodeA, 1)
+	message := func() string {
+		c := meta.FindStatusCondition(f.listener(publicListener).Status.Conditions, programmed)
+		if c == nil {
+			return ""
+		}
+		return c.Message
+	}
+	eventually(t, "Programmed to name the missing VRF", func() bool {
+		return strings.Contains(message(), "BGPVRFInstance") && strings.Contains(message(), "does not exist")
+	})
+	f.vrf(vpc, nodeA, "router-a", 5)
+	f.expectPublished(a, true)
+	f.attachmentStatus(a, func(s *galacticv1alpha1.EdgeAttachmentStatus) { s.Address = "192.0.2.50" })
+	f.expectPublished(a, false)
+	f.expectCondition(publicListener, programmed, metav1.ConditionFalse, galacticv1alpha1.EdgeListenerReasonNoBackends)
+	eventually(t, "Programmed to name the address", func() bool {
+		m := message()
+		return strings.Contains(m, "plain IPv6") && !strings.Contains(m, "BGPVRFInstance")
+	})
 }

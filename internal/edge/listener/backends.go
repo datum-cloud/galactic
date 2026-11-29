@@ -38,6 +38,9 @@ type backend struct {
 	// serving is whether it receives new flows: the listener is accepted,
 	// it is eligible and not local, and its /128 can be published.
 	serving bool
+	// unpublishable is why its /128 cannot be published, when it would
+	// serve but for that.
+	unpublishable string
 }
 
 // unpublished reports whether b would serve but for its /128, which cannot be
@@ -112,12 +115,16 @@ func (r *Reconciler) backends(ctx context.Context, l *galacticv1alpha1.EdgeListe
 			next = deadline
 		}
 		b.local = gateways[att.Status.NodeName]
-		if b.eligible && !b.local && vpc != "" && att.Status.VPC == vpc {
-			adv, err := r.desiredAdvertisement(ctx, l, att)
+		switch {
+		case !b.eligible || b.local || vpc == "":
+		case att.Status.VPC != vpc:
+			b.unpublishable = fmt.Sprintf("it is in gVPC %s, not the listener's %s", att.Status.VPC, vpc)
+		default:
+			adv, why, err := r.desiredAdvertisement(ctx, l, att)
 			if err != nil {
 				return nil, time.Time{}, err
 			}
-			b.adv, b.serving = adv, adv != nil
+			b.adv, b.serving, b.unpublishable = adv, adv != nil, why
 		}
 		out = append(out, b)
 	}

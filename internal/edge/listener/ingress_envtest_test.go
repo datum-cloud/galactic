@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	eventsv1 "k8s.io/api/events/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -209,8 +210,9 @@ func TestIngressVPC(t *testing.T) {
 	}
 }
 
-// TestIngressVPCNameTaken checks that core leaves alone a VPC of the ingress
-// gVPC's name that it did not create.
+// TestIngressVPCNameTaken checks that core neither writes nor deletes a VPC
+// of the ingress gVPC's name without core's label and annotation, whether
+// its provider may hold a listener or not.
 func TestIngressVPCNameTaken(t *testing.T) {
 	f := startAPI(t)
 	foreign := &cloudv1alpha1.VPC{
@@ -219,9 +221,64 @@ func TestIngressVPCNameTaken(t *testing.T) {
 	}
 	f.create(foreign)
 	f.start(f.config())
-	never(t, "wrote a VPC core did not create", func() bool {
+	untouched := func() bool {
 		var vpc cloudv1alpha1.VPC
-		f.get(client.ObjectKeyFromObject(foreign), &vpc)
-		return vpc.Status.VPC != "" || len(vpc.Status.Conditions) > 0
+		return f.get(client.ObjectKeyFromObject(foreign), &vpc) && vpc.Status.VPC == "" &&
+			len(vpc.Status.Conditions) == 0 && vpc.ResourceVersion == foreign.ResourceVersion
+	}
+	never(t, "wrote a VPC core did not create", func() bool { return !untouched() })
+	f.setApproved(providerName, false)
+	never(t, "wrote or deleted a VPC core did not create", func() bool { return !untouched() })
+}
+
+// TestIngressIdentityInUse checks that core does not record an ingress
+// identity another VPC, in any namespace, already holds: it reports
+// IdentityInUse, records an Event, refuses the gVPC to listeners, and
+// records the identity once the other VPC lets it go.
+func TestIngressIdentityInUse(t *testing.T) {
+	f := startAPI(t)
+	ctx := context.Background()
+	want, _ := identifier.VPCBase62(ingressIdentity)
+	f.create(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}})
+	other := &cloudv1alpha1.VPC{
+		ObjectMeta: metav1.ObjectMeta{Name: "prod", Namespace: "tenant"},
+		Spec:       cloudv1alpha1.VPCSpec{Networks: []cloudv1alpha1.Network{"fd00:10::/48"}},
+	}
+	f.create(other)
+	other.Status.VPC = want
+	if err := f.admin.Status().Update(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	cfg := f.config()
+	cfg.PrefixRetry = time.Second
+	f.start(cfg)
+	eventually(t, "the identity to be reported in use", func() bool {
+		vpc := f.ingressVPC(providerName)
+		return vpc != nil && ready(vpc, "", metav1.ConditionFalse, ReasonIdentityInUse)
+	})
+	never(t, "recorded an identity another VPC holds", func() bool {
+		return f.ingressVPC(providerName).Status.VPC != ""
+	})
+	got, why, err := (VPCLookup{Reader: f.admin, Namespace: gatewayNS}).IngressVPC(ctx, providerName)
+	if err != nil || got != nil || why == "" {
+		t.Errorf("IngressVPC = %v, %q, %v; want none and why", got, why, err)
+	}
+	eventually(t, "an IdentityInUse Event", func() bool {
+		var list eventsv1.EventList
+		if err := f.admin.List(ctx, &list); err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range list.Items {
+			if e.Reason == ReasonIdentityInUse && e.Regarding.Name == providerName {
+				return true
+			}
+		}
+		return false
+	})
+	if err := f.admin.Delete(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the released identity to be recorded", func() bool {
+		return ready(f.ingressVPC(providerName), want, metav1.ConditionTrue, ReasonIdentityAssigned)
 	})
 }

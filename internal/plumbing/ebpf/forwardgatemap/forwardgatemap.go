@@ -7,7 +7,9 @@
 // attachment's and holds its own address, and edge_gate_table, which holds
 // one CLOCK_BOOTTIME deadline per prefix the link may carry. The datapath
 // drops every packet on an edge link whose address is neither the link's
-// own nor under an unexpired gate (internal/plumbing/ebpf/prog/usid.c).
+// own nor under an unexpired gate (internal/plumbing/ebpf/prog/usid.c). It
+// also writes edge_listener_link_table, which marks an Edge public listener's
+// host link: such a link sends only replies that match a VIP translation row.
 //
 // galactic-edge is the only writer.
 package forwardgatemap
@@ -16,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -66,7 +69,14 @@ type Table struct {
 	links *ebpf.Map
 	gates *ebpf.Map
 	stats *ebpf.Map
+	// listeners is edge_listener_link_table, or nil when the loaded datapath
+	// predates it.
+	listeners *ebpf.Map
 }
+
+// ErrListenerUnsupported reports that the loaded datapath has no
+// edge_listener_link_table, so it cannot confine a listener link's egress.
+var ErrListenerUnsupported = errors.New("forwardgatemap: the loaded datapath cannot mark listener links")
 
 // OpenPinned opens the gate maps pinned under pinDir.
 func OpenPinned(pinDir string) (*Table, error) {
@@ -86,13 +96,23 @@ func OpenPinned(pinDir string) (*Table, error) {
 		}
 		*m.dst = opened
 	}
+	// A datapath loaded before edge_listener_link_table existed still gates
+	// every other link, so its absence fails only SetListener(true).
+	listeners, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, prog.UsidMapEdgeListenerLinkTable), nil)
+	switch {
+	case err == nil:
+		t.listeners = listeners
+	case !errors.Is(err, os.ErrNotExist):
+		_ = t.Close()
+		return nil, fmt.Errorf("forwardgatemap: open pinned map %q: %w", prog.UsidMapEdgeListenerLinkTable, err)
+	}
 	return t, nil
 }
 
 // Close releases the maps; the pins and their contents remain.
 func (t *Table) Close() error {
 	var errs []error
-	for _, m := range []*ebpf.Map{t.links, t.gates, t.stats} {
+	for _, m := range []*ebpf.Map{t.links, t.gates, t.stats, t.listeners} {
 		if m != nil {
 			errs = append(errs, m.Close())
 		}
@@ -138,11 +158,85 @@ func (t *Table) DeleteGates(ifindex uint32) error {
 	return errors.Join(errs...)
 }
 
-// DeleteLink removes ifindex's gates, then its link row. Call it once the
-// link is deleted and before its ifindex can be reused, so no later
-// interface inherits the row. Absent rows are not errors.
+// SetListener marks ifindex as an Edge public listener's host link, or clears
+// the mark. The datapath drops anything a marked link sends that matches no
+// VIP translation row, as listener_unmatched_egress. Mark a link only after
+// SetLink. Clearing an absent mark is not an error.
+func (t *Table) SetListener(ifindex uint32, listener bool) error {
+	if t.listeners == nil {
+		if listener {
+			return ErrListenerUnsupported
+		}
+		return nil
+	}
+	if listener {
+		if err := t.listeners.Put(ifindex, uint8(1)); err != nil {
+			return fmt.Errorf("forwardgatemap: set listener %d: %w", ifindex, err)
+		}
+		return nil
+	}
+	if err := t.listeners.Delete(ifindex); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("forwardgatemap: clear listener %d: %w", ifindex, err)
+	}
+	return nil
+}
+
+// Listener reports whether ifindex is marked as a listener's host link.
+func (t *Table) Listener(ifindex uint32) (bool, error) {
+	if t.listeners == nil {
+		return false, nil
+	}
+	var v uint8
+	if err := t.listeners.Lookup(ifindex, &v); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("forwardgatemap: read listener %d: %w", ifindex, err)
+	}
+	return true, nil
+}
+
+// PruneListeners removes every listener mark on an ifindex with no link row,
+// such as one left when edge_link_table was recreated, so no later interface
+// that takes the ifindex inherits it.
+func (t *Table) PruneListeners() error {
+	if t.listeners == nil {
+		return nil
+	}
+	var (
+		ifindex uint32
+		v       uint8
+		orphans []uint32
+	)
+	it := t.listeners.Iterate()
+	for it.Next(&ifindex, &v) {
+		var link linkValue
+		err := t.links.Lookup(ifindex, &link)
+		switch {
+		case errors.Is(err, ebpf.ErrKeyNotExist):
+			orphans = append(orphans, ifindex)
+		case err != nil:
+			return fmt.Errorf("forwardgatemap: read link %d: %w", ifindex, err)
+		}
+	}
+	if err := it.Err(); err != nil {
+		return fmt.Errorf("forwardgatemap: list listeners: %w", err)
+	}
+	var errs []error
+	for _, i := range orphans {
+		errs = append(errs, t.SetListener(i, false))
+	}
+	return errors.Join(errs...)
+}
+
+// DeleteLink removes ifindex's gates and listener mark, then its link row.
+// Call it once the link is deleted and before its ifindex can be reused, so
+// no later interface inherits the rows. Absent rows are not errors.
 func (t *Table) DeleteLink(ifindex uint32) error {
 	if err := t.DeleteGates(ifindex); err != nil {
+		return err
+	}
+	if err := t.SetListener(ifindex, false); err != nil {
 		return err
 	}
 	if err := t.links.Delete(ifindex); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
