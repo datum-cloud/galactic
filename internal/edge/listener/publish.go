@@ -106,10 +106,18 @@ func (r *Reconciler) desiredAdvertisement(ctx context.Context, l *galacticv1alph
 
 // listenersAdvertisement reports whether adv is a listener attachment's
 // advertisement of the listener l's name: it carries LabelEdgeListener and
-// l's LabelEdgeListenerKey. Only such an advertisement is l's to update.
+// l's LabelEdgeListenerKey. Only such an advertisement is l's to update or
+// withdraw.
 func listenersAdvertisement(adv *bgpv1alpha1.BGPAdvertisement, l *galacticv1alpha1.EdgeListener) bool {
+	return ownedBy(adv, client.ObjectKeyFromObject(l))
+}
+
+// ownedBy reports whether adv is a listener attachment's advertisement of
+// the listener named key: it carries LabelEdgeListener and key's
+// LabelEdgeListenerKey.
+func ownedBy(adv *bgpv1alpha1.BGPAdvertisement, key client.ObjectKey) bool {
 	_, ok := adv.Labels[crdnames.LabelEdgeListener]
-	return ok && adv.Labels[crdnames.LabelEdgeListenerKey] == crdnames.EdgeListenerKey(l.Namespace, l.Name)
+	return ok && adv.Labels[crdnames.LabelEdgeListenerKey] == crdnames.EdgeListenerKey(key.Namespace, key.Name)
 }
 
 // advertisementTaken returns why the advertisement name belongs to another
@@ -216,7 +224,9 @@ func (r *Reconciler) withdrawGone(ctx context.Context, key client.ObjectKey) (bo
 
 // listenerAdvertisements reads the advertisements of the listener named key,
 // selected by LabelEdgeListenerKey and checked against
-// AnnotationEdgeListener.
+// AnnotationEdgeListener. Only those core would update (ownedBy) are
+// returned, so an advertisement it refuses to update is never withdrawn
+// either.
 func (r *Reconciler) listenerAdvertisements(ctx context.Context, key client.ObjectKey,
 ) ([]bgpv1alpha1.BGPAdvertisement, error) {
 	var list bgpv1alpha1.BGPAdvertisementList
@@ -227,7 +237,7 @@ func (r *Reconciler) listenerAdvertisements(ctx context.Context, key client.Obje
 	}
 	out := list.Items[:0]
 	for i := range list.Items {
-		if list.Items[i].Annotations[crdnames.AnnotationEdgeListener] == key.String() {
+		if ownedBy(&list.Items[i], key) && list.Items[i].Annotations[crdnames.AnnotationEdgeListener] == key.String() {
 			out = append(out, list.Items[i])
 		}
 	}
