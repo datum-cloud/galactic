@@ -213,7 +213,7 @@ func (r *IngressReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		if !exists {
 			return ctrl.Result{}, nil
 		}
-		return ctrl.Result{}, r.reclaim(ctx, &vpc, why)
+		return ctrl.Result{}, r.reclaim(ctx, &vpc, name, why)
 	}
 	identity, ok := r.Identities[name]
 	if !ok {
@@ -351,9 +351,13 @@ func (r *IngressReconciler) identityHolder(ctx context.Context, vpc *cloudv1alph
 	return "", nil
 }
 
-// reclaim deletes vpc, whose provider may no longer hold a listener for
-// reason why, once nothing uses it.
-func (r *IngressReconciler) reclaim(ctx context.Context, vpc *cloudv1alpha1.VPC, why string) error {
+// reclaim deletes vpc, provider's ingress gVPC, whose provider may no longer
+// hold a listener for reason why, once nothing uses it. The delete is
+// conditioned on the version inspected, so a VPC changed since, for example
+// adopted by another controller, is not deleted: it is read again, and one
+// that is no longer an ingress gVPC core created (isIngressVPC) is left
+// alone, while one that still is is decided again on the next pass.
+func (r *IngressReconciler) reclaim(ctx context.Context, vpc *cloudv1alpha1.VPC, provider, why string) error {
 	if !vpc.DeletionTimestamp.IsZero() {
 		return nil
 	}
@@ -365,12 +369,36 @@ func (r *IngressReconciler) reclaim(ctx context.Context, vpc *cloudv1alpha1.VPC,
 		logger.Info("keeping ingress gVPC in use", "reason", why, "usedBy", by)
 		return nil
 	}
-	uid := vpc.UID
-	if err := r.Client.Delete(ctx, vpc, client.Preconditions{UID: &uid}); client.IgnoreNotFound(err) != nil {
+	uid, rv := vpc.UID, vpc.ResourceVersion
+	switch err := r.Client.Delete(ctx, vpc, client.Preconditions{UID: &uid, ResourceVersion: &rv}); {
+	case apierrors.IsNotFound(err):
+		return nil
+	case apierrors.IsConflict(err):
+		return r.reclaimConflict(ctx, client.ObjectKeyFromObject(vpc), provider, err)
+	case err != nil:
 		return fmt.Errorf("delete ingress gVPC %s/%s: %w", vpc.Namespace, vpc.Name, err)
 	}
 	logger.Info("deleted ingress gVPC", "reason", why)
 	return nil
+}
+
+// reclaimConflict handles a reclaim whose delete conflicted with err: the
+// VPC at key changed since it was inspected. One that is gone, or is no
+// longer provider's ingress gVPC, is left alone; otherwise err is returned
+// so the provider is decided again.
+func (r *IngressReconciler) reclaimConflict(ctx context.Context, key client.ObjectKey, provider string,
+	conflict error) error {
+	var cur cloudv1alpha1.VPC
+	switch err := r.APIReader.Get(ctx, key, &cur); {
+	case apierrors.IsNotFound(err):
+		return nil
+	case err != nil:
+		return err
+	case !isIngressVPC(&cur, provider):
+		log.FromContext(ctx).Info("ingress gVPC changed hands before its reclaim; it is left alone", "vpc", key)
+		return nil
+	}
+	return fmt.Errorf("delete ingress gVPC %s: changed since inspected: %w", key, conflict)
 }
 
 // holder returns what still uses vpc, or "" when nothing does: an
