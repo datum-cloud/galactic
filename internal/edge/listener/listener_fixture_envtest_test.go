@@ -196,29 +196,40 @@ type listenerBackend struct {
 func (f *fixture) newBackend(name string, svc *galacticv1alpha1.EdgeService, vpc *cloudv1alpha1.VPC, node string,
 	n uint64) *listenerBackend {
 	f.t.Helper()
-	ctx := context.Background()
 	podUID := "pod-" + name
-	b := &listenerBackend{}
-	b.inst = &galacticv1alpha1.EdgeInstance{
+	inst := &galacticv1alpha1.EdgeInstance{
 		ObjectMeta: metav1.ObjectMeta{Name: provider.InstanceName(podUID), Namespace: providerNS},
 		Spec: galacticv1alpha1.EdgeInstanceSpec{ProviderRef: galacticv1alpha1.EdgeProviderReference{Name: providerName},
 			PodName: name, PodUID: podUID, NodeName: node, BootID: "boot"},
 	}
-	f.create(b.inst)
-	if _, err := (provider.InstanceStore{Client: f.admin, Namespace: providerNS}).Create(ctx,
-		claim.Record{Key: b.inst.Name, Holder: leaseHolder, Epoch: 1}); err != nil {
+	f.create(inst)
+	if _, err := (provider.InstanceStore{Client: f.admin, Namespace: providerNS}).Create(context.Background(),
+		claim.Record{Key: inst.Name, Holder: leaseHolder, Epoch: 1}); err != nil {
 		f.t.Fatal(err)
 	}
+	return f.newAttachment(name, inst, svc, vpc, node, n, nil)
+}
+
+// newAttachment creates the attachment "ea-"+name of inst's pod against svc,
+// changed by mutate when it is not nil, and gives it the status newBackend
+// describes on node.
+func (f *fixture) newAttachment(name string, inst *galacticv1alpha1.EdgeInstance, svc *galacticv1alpha1.EdgeService,
+	vpc *cloudv1alpha1.VPC, node string, n uint64, mutate func(*galacticv1alpha1.EdgeAttachment)) *listenerBackend {
+	f.t.Helper()
+	b := &listenerBackend{inst: inst}
 	b.att = &galacticv1alpha1.EdgeAttachment{
 		ObjectMeta: metav1.ObjectMeta{Name: "ea-" + name, Namespace: providerNS},
 		Spec: galacticv1alpha1.EdgeAttachmentSpec{
 			ProviderRef:     galacticv1alpha1.EdgeProviderReference{Name: providerName},
 			ServiceRef:      galacticv1alpha1.EdgeServiceReference{Namespace: gatewayNS, Name: svc.Name, UID: string(svc.UID)},
-			InstanceRef:     galacticv1alpha1.EdgeInstanceReference{Name: b.inst.Name},
-			PodUID:          podUID,
+			InstanceRef:     galacticv1alpha1.EdgeInstanceReference{Name: inst.Name},
+			PodUID:          inst.Spec.PodUID,
 			ContractVersion: "v1alpha1",
 			Capabilities:    []galacticv1alpha1.EdgeCapability{{Name: SocketAccess, Version: "v1"}},
 		},
+	}
+	if mutate != nil {
+		mutate(b.att)
 	}
 	f.create(b.att)
 	network := netip.MustParsePrefix(string(vpc.Spec.Networks[0]))

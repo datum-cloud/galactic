@@ -87,10 +87,11 @@ func ListenerAPIServed(mapper apimeta.RESTMapper) (bool, error) {
 // instance leases (see edgeroute.LeaseCache).
 //
 // When the API server does not serve EdgeListener, Setup registers neither
-// and logs why, so a controller rolled out before the bundle's CRDs and RBAC
-// runs everything else rather than failing its cache sync. The ingress gVPC
-// reconciler is skipped too: its gVPCs serve only listeners, and the Role
-// that grants its VPC writes ships in the same bundle as the CRD.
+// and logs an error saying why, so a controller rolled out before the
+// bundle's CRDs and RBAC runs everything else rather than failing its cache
+// sync. The ingress gVPC reconciler is skipped too: its gVPCs serve only
+// listeners, and the Role that grants its VPC writes ships in the same bundle
+// as the CRD. Only a restart after the CRD is installed starts them.
 func Setup(mgr ctrl.Manager, cfg Config) error {
 	if len(cfg.Identities) > 0 && !cfg.IngressPrefix.IsValid() {
 		return errors.New("an ingress prefix is required with ingress identities")
@@ -100,8 +101,9 @@ func Setup(mgr ctrl.Manager, cfg Config) error {
 		return err
 	}
 	if !served {
-		log.Log.WithName("edge-listener").Info("the API server does not serve EdgeListener; public listener " +
-			"controllers are not started. Apply the bundle's CRDs and config/galactic-edge, then restart")
+		log.Log.WithName("edge-listener").Error(nil, "the API server does not serve EdgeListener; the ingress "+
+			"gVPC and public listener controllers are not started. Apply the bundle's CRDs and config/galactic-edge, "+
+			"then restart")
 		return nil
 	}
 	ingress := &IngressReconciler{
