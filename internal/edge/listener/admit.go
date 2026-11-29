@@ -151,12 +151,32 @@ func older(a, b *galacticv1alpha1.EdgeListener) bool {
 	return a.Name < b.Name
 }
 
+// gatewayRefusals are the reasons the gateway gives on a NetworkService's
+// Accepted condition, or on a node's Programmed condition, when it refuses
+// to serve the service's addresses (internal/controller servicescope.go).
+var gatewayRefusals = []string{"VIPClaimed", "VIPOutsidePool", "ProjectServicesOff",
+	bgpv1alpha1.AcceptedReasonOwnershipDenied}
+
+// gatewayRefused reports whether the gateway refuses to serve s: any of its
+// conditions is False with one of gatewayRefusals.
+func gatewayRefused(s *bgpv1alpha1.NetworkService) bool {
+	return slices.ContainsFunc(s.Status.Conditions, func(c metav1.Condition) bool {
+		return c.Status == metav1.ConditionFalse && slices.Contains(gatewayRefusals, c.Reason)
+	})
+}
+
 // serviceClaims reports whether NetworkService s, which serves no listener
-// in l's namespace that still exists, claims its addresses against l: it was
-// created no later than l, so a service created after an accepted listener
-// never evicts it.
+// in l's namespace that still exists, claims its addresses against l, as
+// the gateway decides between the two (tenantVIPConflicts in
+// internal/controller/servicescope.go): s is in l's namespace, the gateway
+// namespace, since a project-namespace service always loses to a gateway
+// one; the gateway has not refused it; and it was created no later than l,
+// so a service created after an accepted listener never evicts it. The
+// gateway itself does not choose between two gateway-namespace services
+// without an address group, and serves both; core refuses the newer
+// listener instead.
 func serviceClaims(s *bgpv1alpha1.NetworkService, l *galacticv1alpha1.EdgeListener) bool {
-	return !l.CreationTimestamp.Before(&s.CreationTimestamp)
+	return s.Namespace == l.Namespace && !gatewayRefused(s) && !l.CreationTimestamp.Before(&s.CreationTimestamp)
 }
 
 // outsidePool returns the first of addresses that no prefix of pool
@@ -232,8 +252,9 @@ func servicePorts(s *bgpv1alpha1.NetworkService) []vipPort {
 //     status, so it claims while it lingers being torn down. One naming a
 //     younger listener never claims: that listener's own pass refuses
 //     itself and withdraws its services.
-//   - Any other NetworkService, in any namespace, claims when it was created
-//     no later than l (see serviceClaims). Those naming l never claim.
+//   - Any other NetworkService claims as serviceClaims says: only in the
+//     gateway namespace, only while the gateway serves it, and only when it
+//     was created no later than l. Those naming l never claim.
 //   - An older listener in l's namespace that contends claims its ports.
 //
 // Of several claims, the one with the least name is returned.

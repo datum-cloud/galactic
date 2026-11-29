@@ -6,6 +6,7 @@ package listener
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -71,31 +72,44 @@ func TestListenerAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A tenant service already serving the address claims it, until it
-	// goes.
+	// Only an older gateway-namespace service the gateway serves claims the
+	// address, as the gateway decides: not a project-namespace service,
+	// which always loses to a gateway one, and not one the gateway refused.
 	f.create(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tenantNS}})
-	tenant := netService("tenant", "web", vip4, bgpv1alpha1.NetworkServiceProtocolTCP, 443)
-	tenant.Spec.VPCRef = "tenantvpc"
-	tenant.Spec.BackendSelector = webSelector
-	f.create(&tenant)
+	service := func(namespace, name string) *bgpv1alpha1.NetworkService {
+		s := netService(namespace, name, vip4, bgpv1alpha1.NetworkServiceProtocolTCP, 443)
+		s.Spec.VPCRef = "tenantvpc"
+		s.Spec.BackendSelector = webSelector
+		f.create(&s)
+		return &s
+	}
+	service(tenantNS, "web")
+	refusedSvc := service(gatewayNS, "refused")
+	refusedSvc.Status.Conditions = []metav1.Condition{{Type: bgpv1alpha1.ConditionTypeAccepted,
+		Status: metav1.ConditionFalse, Reason: "VIPClaimed", Message: "refused", LastTransitionTime: metav1.Now()}}
+	if err := f.admin.Status().Update(ctx, refusedSvc); err != nil {
+		t.Fatal(err)
+	}
+	platform := service(gatewayNS, "platform")
 	f.newListener("public", ingressSvc, vip6, vip4)
 	expectRefused("public", galacticv1alpha1.EdgeListenerReasonAddressClaimed)
-	if err := f.admin.Delete(ctx, &tenant); err != nil {
+	if c := meta.FindStatusCondition(f.listener("public").Status.Conditions, accepted); !strings.Contains(c.Message,
+		gatewayNS+"/platform") {
+		t.Errorf("AddressClaimed message = %q, want the gateway-namespace service", c.Message)
+	}
+	if err := f.admin.Delete(ctx, platform); err != nil {
 		t.Fatal(err)
 	}
 	f.expectCondition("public", accepted, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonAccepted)
 
 	// A service created after the listener does not evict it.
 	nextSecond()
-	late := netService("tenant", "late", vip4, bgpv1alpha1.NetworkServiceProtocolTCP, 443)
-	late.Spec.VPCRef = "tenantvpc"
-	late.Spec.BackendSelector = webSelector
-	f.create(&late)
+	late := service(gatewayNS, "late")
 	never(t, "a newer NetworkService evicted an accepted listener", func() bool {
 		c := meta.FindStatusCondition(f.listener("public").Status.Conditions, accepted)
 		return c == nil || c.Status != metav1.ConditionTrue
 	})
-	if err := f.admin.Delete(ctx, &late); err != nil {
+	if err := f.admin.Delete(ctx, late); err != nil {
 		t.Fatal(err)
 	}
 
