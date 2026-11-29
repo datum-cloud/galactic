@@ -140,10 +140,10 @@ func (r *Reconciler) ownedServices(ctx context.Context, l *galacticv1alpha1.Edge
 }
 
 // syncServices writes the NetworkServices want and deletes every other one
-// l controls. want is nil when l is not accepted. A wanted name held by a
-// service l does not control is left alone and returned in taken. It also
-// returns how many of the
-// services l controls that want does not hold still exist, being deleted.
+// l controls; want is nil when l is not accepted. A wanted name held by a
+// service l does not control is left alone and returned in taken. leaving
+// is how many of the services l controls that want does not hold still
+// exist, being deleted.
 func (r *Reconciler) syncServices(ctx context.Context, l *galacticv1alpha1.EdgeListener,
 	want []*bgpv1alpha1.NetworkService) (leaving int, taken []string, err error) {
 	owned, err := r.ownedServices(ctx, l)
