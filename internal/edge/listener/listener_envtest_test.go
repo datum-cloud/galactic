@@ -73,7 +73,7 @@ func TestListenerAdmission(t *testing.T) {
 
 	// A tenant service already serving the address claims it, until it
 	// goes.
-	f.create(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant"}})
+	f.create(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tenantNS}})
 	tenant := netService("tenant", "web", vip4, bgpv1alpha1.NetworkServiceProtocolTCP, 443)
 	tenant.Spec.VPCRef = "tenantvpc"
 	tenant.Spec.BackendSelector = webSelector

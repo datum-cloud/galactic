@@ -19,7 +19,7 @@ import (
 func TestInNamespace(t *testing.T) {
 	p := inNamespace(gatewayNS)
 	in := &galacticv1alpha1.EdgeListener{ObjectMeta: metav1.ObjectMeta{Namespace: gatewayNS, Name: "a"}}
-	out := &galacticv1alpha1.EdgeListener{ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "a"}}
+	out := &galacticv1alpha1.EdgeListener{ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: "a"}}
 	if !p.Create(event.CreateEvent{Object: in}) || p.Create(event.CreateEvent{Object: out}) ||
 		p.Update(event.UpdateEvent{ObjectOld: out, ObjectNew: out}) {
 		t.Error("inNamespace admits a listener outside the gateway namespace, or refuses one inside")

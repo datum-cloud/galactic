@@ -27,9 +27,11 @@ import (
 )
 
 const (
-	nodeA       = "edge-1"
-	nodeB       = "edge-2"
-	ingressSvc  = "ingress"
+	nodeA      = "edge-1"
+	nodeB      = "edge-2"
+	ingressSvc = "ingress"
+	// tenantNS is the namespace of every fixture tenant service.
+	tenantNS    = "tenant"
 	leaseHolder = "proc"
 )
 
