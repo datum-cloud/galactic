@@ -180,6 +180,12 @@ type EdgeListenerBackend struct {
 	// +kubebuilder:validation:MaxLength=317
 	Attachment string `json:"attachment"`
 
+	// UID is the EdgeAttachment's metadata.uid. A gateway health decision
+	// must name it to apply to this backend.
+	// +optional
+	// +kubebuilder:validation:MaxLength=36
+	UID string `json:"uid,omitempty"`
+
 	// Node is the attachment's node.
 	// +optional
 	// +kubebuilder:validation:MaxLength=253
@@ -189,6 +195,12 @@ type EdgeListenerBackend struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=39
 	Address string `json:"address,omitempty"`
+
+	// HostLink is the host end of the attachment's link, which the gateway
+	// health check probes through.
+	// +optional
+	// +kubebuilder:validation:MaxLength=15
+	HostLink string `json:"hostLink,omitempty"`
 
 	// Serving is whether the attachment receives new flows: it is
 	// programmed, its instance lease is valid and its provider reports Ready.

@@ -35,6 +35,7 @@ import (
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/gateway"
 )
 
@@ -149,6 +150,10 @@ type NetworkGatewayReconciler struct {
 	// now returns the current time. Nil means time.Now; tests set it to step
 	// past ruleDrainDelay.
 	now func() time.Time
+
+	// listenersServed is whether the API server serves EdgeListener, set by
+	// SetupWithManager. While it is false every listener service is pending.
+	listenersServed bool
 }
 
 const (
@@ -516,8 +521,15 @@ func (r *NetworkGatewayReconciler) reconcileServingGateway(ctx context.Context, 
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// A listener service takes its backends from its EdgeListener's status
+	// instead (listenerCandidateBackends).
+	listeners, err := listListenerBackends(ctx, r.Client, gw.Namespace, r.listenersServed)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 
-	desired, outcomes, requeueAfter, err := r.gatherRules(ctx, gw.Namespace, served, allRules, attachments, sidIndex)
+	desired, outcomes, requeueAfter, err := r.gatherRules(ctx, gw.Namespace, served, allRules, attachments, listeners,
+		sidIndex)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -769,7 +781,7 @@ func (r *NetworkGatewayReconciler) passBindings(
 // long until a held rule's drain delay ends, or zero.
 func (r *NetworkGatewayReconciler) gatherRules(
 	ctx context.Context, namespace string, rules, allRules []bgpv1alpha1.NetworkService,
-	attachments []*cloudv1alpha1.VPCAttachment, sidIndex *backendSIDIndex,
+	attachments []*cloudv1alpha1.VPCAttachment, listeners listenerBackends, sidIndex *backendSIDIndex,
 ) (gateway.EngineState, []ruleOutcome, time.Duration, error) {
 	logger := log.FromContext(ctx)
 	desired := gateway.EngineState{Rules: make(map[string]gateway.DesiredRule)}
@@ -795,7 +807,7 @@ func (r *NetworkGatewayReconciler) gatherRules(
 
 	// Every rule competes for its backends with every other rule in the
 	// cluster, the same set each backend node's binding writer compares.
-	owners := ruleBackendOwners(allRules, attachments, namespace)
+	owners := ruleBackendOwners(allRules, attachments, listeners, namespace)
 	vipLost := tenantVIPConflicts(allRules, namespace)
 	byVPC := groupAttachmentsByVPC(attachments)
 
@@ -814,7 +826,7 @@ func (r *NetworkGatewayReconciler) gatherRules(
 			// the Programmed condition alone. Once they are gone, the drain
 			// tracker keeps it for ruleDrainDelay so the withdrawal can reach
 			// every peer before the datapath drops it.
-			o, draining, err := r.drainingOutcome(ctx, namespace, rule, byVPC[rule.Spec.VPCRef], sidIndex, owners,
+			o, draining, err := r.drainingOutcome(ctx, namespace, rule, byVPC[rule.Spec.VPCRef], listeners, sidIndex, owners,
 				bindings, health)
 			if err != nil {
 				return desired, nil, 0, err
@@ -847,8 +859,8 @@ func (r *NetworkGatewayReconciler) gatherRules(
 			continue
 		}
 
-		dr, unresolved, ipv4, rh, err := buildDesiredRule(rule, byVPC[rule.Spec.VPCRef], sidIndex, owners, r.IPv4VIPs,
-			bindings, health, namespace)
+		dr, unresolved, ipv4, rh, err := buildDesiredRule(rule, byVPC[rule.Spec.VPCRef], listeners, sidIndex, owners,
+			r.IPv4VIPs, bindings, health, namespace)
 		if err != nil {
 			logger.Error(err, "build desired rule; skipping", "networkRule", rule.Name)
 			outcomes = append(outcomes, ruleOutcome{rule: rule, buildErr: err, ipv4: ipv4})
@@ -888,7 +900,8 @@ func (r *NetworkGatewayReconciler) clock() time.Time {
 // attachments, bindings and health are as for buildDesiredRule.
 func (r *NetworkGatewayReconciler) drainingOutcome(
 	ctx context.Context, objNS string, rule *bgpv1alpha1.NetworkService, attachments []*cloudv1alpha1.VPCAttachment,
-	sidIndex *backendSIDIndex, owners backendOwners, bindings serviceBindings, health healthGate,
+	listeners listenerBackends, sidIndex *backendSIDIndex, owners backendOwners, bindings serviceBindings,
+	health healthGate,
 ) (ruleOutcome, bool, error) {
 	if !controllerutil.ContainsFinalizer(rule, networkRuleFinalizer) {
 		return ruleOutcome{}, false, nil
@@ -902,7 +915,8 @@ func (r *NetworkGatewayReconciler) drainingOutcome(
 		return ruleOutcome{}, false, nil
 	}
 
-	dr, _, _, _, err := buildDesiredRule(rule, attachments, sidIndex, owners, r.IPv4VIPs, bindings, health, objNS)
+	dr, _, _, _, err := buildDesiredRule(rule, attachments, listeners, sidIndex, owners, r.IPv4VIPs, bindings,
+		health, objNS)
 	if err != nil {
 		var ok bool
 		if dr, ok = r.drain.lastLoaded(rule.Namespace + "/" + rule.Name); !ok {
@@ -1688,7 +1702,7 @@ func hasIPv4VIP(rule *bgpv1alpha1.NetworkService) bool {
 // first Bound binding is not filtered. A FailClosed rule instead leaves out a
 // family with no healthy backend, its IPv4 VIPs as ipv4NoHealthyBackends.
 func buildDesiredRule(
-	rule *bgpv1alpha1.NetworkService, attachments []*cloudv1alpha1.VPCAttachment,
+	rule *bgpv1alpha1.NetworkService, attachments []*cloudv1alpha1.VPCAttachment, listeners listenerBackends,
 	sidIndex *backendSIDIndex, owners backendOwners, serveIPv4 bool, bindings serviceBindings, health healthGate,
 	objNS string,
 ) (dr gateway.DesiredRule, unresolved []string, ipv4 ipv4Family, rh ruleHealth, err error) {
@@ -1764,7 +1778,8 @@ func buildDesiredRule(
 		if rule.Spec.HealthCheck != nil && health.apply {
 			unhealthy = func(b ruleBackend) bool { return bindings.unhealthy(rule, objNS, vip, b) }
 		}
-		fam, err := resolveFamilyBackends(rule, attachments, sidIndex, owners, f.family, objNS, unbound, unhealthy)
+		fam, err := resolveFamilyBackends(rule, attachments, listeners, sidIndex, owners, f.family, objNS, unbound,
+			unhealthy)
 		unresolved = append(unresolved, fam.unresolved...)
 		rh.unhealthy = append(rh.unhealthy, fam.unhealthy...)
 		rh.noneHealthy = rh.noneHealthy || fam.noneHealthy
@@ -1864,11 +1879,11 @@ type familyBackends struct {
 // Unhealthy, when all are kept and noneHealthy is set. It does not apply while
 // noneBound is set.
 func resolveFamilyBackends(
-	rule *bgpv1alpha1.NetworkService, attachments []*cloudv1alpha1.VPCAttachment,
+	rule *bgpv1alpha1.NetworkService, attachments []*cloudv1alpha1.VPCAttachment, listeners listenerBackends,
 	sidIndex *backendSIDIndex, owners backendOwners, family addrFamily, objNS string,
 	unbound func(ruleBackend) string, unhealthy func(ruleBackend) bool,
 ) (familyBackends, error) {
-	sel, err := selectRuleBackends(rule, attachments, owners, family, objNS)
+	sel, err := selectRuleBackends(rule, attachments, listeners, owners, family, objNS)
 	if err != nil {
 		return familyBackends{}, err
 	}
@@ -2192,6 +2207,11 @@ func prefixesByFamily(vips []netip.Addr) (v4, v6 []string) {
 
 // SetupWithManager registers the NetworkGatewayReconciler with the manager.
 func (r *NetworkGatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	served, err := edgeListenerServed(mgr.GetRESTMapper())
+	if err != nil {
+		return err
+	}
+	r.listenersServed = served
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&bgpv1alpha1.NetworkGateway{}).
 		Watches(&bgpv1alpha1.NetworkServiceAddress{}, handler.EnqueueRequestsFromMapFunc(
@@ -2271,6 +2291,17 @@ func (r *NetworkGatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				return broadcastToGatewayRequests(ctx, r.Client, obj.GetNamespace(), "ServiceVIPBinding", obj.GetName())
 			}),
 			builder.WithPredicates(bindingReadinessChanged(true)),
+		)
+	}
+	if r.listenersServed {
+		// A listener service's backends are its EdgeListener's serving
+		// backends, so a change to the listener's status.backends changes
+		// that service. Listeners live in the gateways' namespace.
+		b = b.Watches(&galacticv1alpha1.EdgeListener{}, handler.EnqueueRequestsFromMapFunc(
+			func(ctx context.Context, obj client.Object) []ctrlreconcile.Request {
+				return broadcastToGatewayRequests(ctx, r.Client, obj.GetNamespace(), "EdgeListener", obj.GetName())
+			}),
+			builder.WithPredicates(edgeListenerBackendsChanged()),
 		)
 	}
 	if r.BackendHealth {

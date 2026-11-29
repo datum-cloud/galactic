@@ -129,7 +129,7 @@ func TestCheckWatchPermissions(t *testing.T) {
 	denyVPCs := func(_, resource string) bool { return resource != resourceVPCs }
 
 	c, asked := accessReviewClient(t, denyVPCs, nil)
-	if err := checkWatchPermissions(ctx, c, false); err != nil {
+	if err := checkWatchPermissions(ctx, c, false, false); err != nil {
 		t.Fatalf("project services off: %v, want nil", err)
 	}
 	for _, a := range *asked {
@@ -139,13 +139,13 @@ func TestCheckWatchPermissions(t *testing.T) {
 	}
 
 	c, _ = accessReviewClient(t, denyVPCs, nil)
-	err := checkWatchPermissions(ctx, c, true)
+	err := checkWatchPermissions(ctx, c, true, false)
 	if err == nil || !strings.Contains(err.Error(), resourceVPCs) {
 		t.Fatalf("project services on without VPC access: %v, want an error naming %s", err, resourceVPCs)
 	}
 
 	c, _ = accessReviewClient(t, allowAll, nil)
-	if err := checkWatchPermissions(ctx, c, true); err != nil {
+	if err := checkWatchPermissions(ctx, c, true, false); err != nil {
 		t.Fatalf("all granted: %v, want nil", err)
 	}
 
@@ -153,20 +153,20 @@ func TestCheckWatchPermissions(t *testing.T) {
 		return verb != verbList || resource != resourceNetworkServiceAddresses
 	}
 	c, _ = accessReviewClient(t, denyAddressList, nil)
-	err = checkWatchPermissions(ctx, c, false)
+	err = checkWatchPermissions(ctx, c, false, false)
 	if err == nil || !strings.Contains(err.Error(), verbList+" on "+resourceNetworkServiceAddresses) {
 		t.Fatalf("list denied on %s: %v, want an error naming it", resourceNetworkServiceAddresses, err)
 	}
 
 	c, _ = accessReviewClient(t, allowAll, errors.New("unavailable"))
-	if err := checkWatchPermissions(ctx, c, true); err != nil {
+	if err := checkWatchPermissions(ctx, c, true, false); err != nil {
 		t.Fatalf("reviews that cannot be made: %v, want nil", err)
 	}
 
 	ended, cancel := context.WithCancel(ctx)
 	cancel()
 	c, _ = accessReviewClient(t, allowAll, context.Canceled)
-	if err := checkWatchPermissions(ended, c, true); err == nil {
+	if err := checkWatchPermissions(ended, c, true, false); err == nil {
 		t.Fatal("reviews cut off by the context ending: nil, want an error")
 	}
 }

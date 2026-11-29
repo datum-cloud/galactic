@@ -214,6 +214,12 @@ spec:
                         description: Attachment is the EdgeAttachment's namespace and name.
                         maxLength: 317
                         type: string
+                      hostLink:
+                        description: |-
+                          HostLink is the host end of the attachment's link, which the gateway
+                          health check probes through.
+                        maxLength: 15
+                        type: string
                       node:
                         description: Node is the attachment's node.
                         maxLength: 253
@@ -223,6 +229,12 @@ spec:
                           Serving is whether the attachment receives new flows: it is
                           programmed, its instance lease is valid and its provider reports Ready.
                         type: boolean
+                      uid:
+                        description: |-
+                          UID is the EdgeAttachment's metadata.uid. A gateway health decision
+                          must name it to apply to this backend.
+                        maxLength: 36
+                        type: string
                     required:
                       - attachment
                     type: object

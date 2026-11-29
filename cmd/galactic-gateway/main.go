@@ -24,6 +24,8 @@ import (
 	authorizationv1 "k8s.io/api/authorization/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 )
 
 const (
@@ -42,6 +44,7 @@ const (
 	cloudAPIVersion        = "v1alpha1"
 	resourceVPCAttachments = "vpcattachments"
 	resourceVPCs           = "vpcs"
+	resourceEdgeListeners  = "edgelisteners"
 )
 
 // verbList and verbWatch are the verbs an informer needs on each type it
@@ -74,7 +77,9 @@ type watchedResource struct{ group, version, kind, resource string }
 // is a real requirement here. VPCs are watched only with projectServices on.
 // ServiceVIPBindings are watched whatever the IPv4 VIP and backend health
 // switches say, since a shared address or port range rule reads them too.
-func watchedResources(projectServices bool) []watchedResource {
+// EdgeListeners are watched only when the API server serves them (listeners),
+// as the gateway controller registers that watch only then.
+func watchedResources(projectServices, listeners bool) []watchedResource {
 	resources := []watchedResource{
 		{group: networkAPIGroup, version: networkAPIVersion, kind: "NetworkGateway", resource: resourceNetworkGateways},
 		{group: networkAPIGroup, version: networkAPIVersion, kind: "NetworkService", resource: resourceNetworkServices},
@@ -92,6 +97,12 @@ func watchedResources(projectServices bool) []watchedResource {
 		resources = append(resources,
 			watchedResource{group: cloudAPIGroup, version: cloudAPIVersion, kind: "VPC", resource: resourceVPCs})
 	}
+	if listeners {
+		resources = append(resources, watchedResource{
+			group: galacticv1alpha1.GroupVersion.Group, version: galacticv1alpha1.GroupVersion.Version,
+			kind: "EdgeListener", resource: resourceEdgeListeners,
+		})
+	}
 	return resources
 }
 
@@ -101,11 +112,11 @@ func watchedResources(projectServices bool) []watchedResource {
 // startup with the resources it names. A review that cannot be made is logged
 // and skipped, since the manager's own cache sync reports a real outage, but
 // once ctx ends startup fails rather than passing a check it never finished.
-func checkWatchPermissions(ctx context.Context, c client.Client, projectServices bool) error {
+func checkWatchPermissions(ctx context.Context, c client.Client, projectServices, listeners bool) error {
 	logger := ctrl.Log.WithName("rbac-preflight")
 
 	var denied []string
-	for _, r := range watchedResources(projectServices) {
+	for _, r := range watchedResources(projectServices, listeners) {
 		var missing []string
 		for _, verb := range informerVerbs {
 			review := &authorizationv1.SelfSubjectAccessReview{

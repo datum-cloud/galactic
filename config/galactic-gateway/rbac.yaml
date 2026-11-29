@@ -72,6 +72,14 @@ rules:
     resources:
       - vpcattachments
     verbs: ["get", "list", "watch"]
+  # A listener NetworkService's backends are its EdgeListener's serving
+  # backends, read from the listener's status and watched so a backend that
+  # stops serving leaves the Maglev table. A gateway skips the watch when
+  # the API server does not serve EdgeListener.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - edgelisteners
+    verbs: ["get", "list", "watch"]
   # With GALACTIC_GATEWAY_PROJECT_SERVICES on, a NetworkService in a project
   # namespace is accepted only when a VPC in that namespace carries its
   # vpcRef, so the gateway reads VPCs and re-checks its services when one

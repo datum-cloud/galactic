@@ -21,6 +21,7 @@ import (
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/crdnames"
 )
 
@@ -84,6 +85,9 @@ func newRuleTestScheme(t *testing.T) *runtime.Scheme {
 	}
 	if err := cloudv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatalf("AddToScheme cloud: %v", err)
+	}
+	if err := galacticv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("AddToScheme galactic: %v", err)
 	}
 	return scheme
 }

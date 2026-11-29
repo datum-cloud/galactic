@@ -249,8 +249,9 @@ type NetworkServiceSpec struct {
 	// whose listener attachments are the service's backends, in place of
 	// BackendSelector. Core sets it on the services it writes for a
 	// listener, one per listener port. It is allowed only in the gateway
-	// namespace. Until gateways resolve listener backends, a service that
-	// sets it has no backends and its VIPs are not advertised.
+	// namespace. Its backends are the listener's status.backends that core
+	// reports serving; gateways and backend nodes never select them from
+	// VPCAttachments.
 	// +optional
 	EdgeListenerRef *NetworkServiceEdgeListenerReference `json:"edgeListenerRef,omitempty"`
 
