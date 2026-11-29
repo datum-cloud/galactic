@@ -49,6 +49,8 @@ func (f *fixture) listenerConfig() Config {
 	cfg.MaxSkew = 2 * time.Second
 	// Fixture leases record no duration and are never renewed.
 	cfg.LeaseDuration = time.Hour
+	// No gateway drains in the fixture.
+	cfg.WithdrawDelay = time.Second
 	return cfg
 }
 

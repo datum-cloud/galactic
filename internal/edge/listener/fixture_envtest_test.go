@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -162,8 +163,9 @@ func (f *fixture) config() Config {
 }
 
 // run starts a manager as galactic-controller with what setup registers,
-// caching leases as galactic-controller --edge does.
-func (f *fixture) run(setup func(ctrl.Manager) error) {
+// caching leases as galactic-controller --edge does, and returns a function
+// that stops it, which the test's cleanup also calls.
+func (f *fixture) run(setup func(ctrl.Manager) error) (stop func()) {
 	t := f.t
 	mgr, err := ctrl.NewManager(f.controllerConfig(), ctrl.Options{
 		Scheme: f.scheme, Metrics: metricsserver.Options{BindAddress: "0"},
@@ -180,17 +182,23 @@ func (f *fixture) run(setup func(ctrl.Manager) error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- mgr.Start(ctx) }()
-	t.Cleanup(func() {
-		cancel()
-		if err := <-done; err != nil {
-			t.Errorf("manager: %v", err)
-		}
-	})
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("manager: %v", err)
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return stop
 }
 
-// start runs the listener controllers with cfg, recording Events.
-func (f *fixture) start(cfg Config) {
-	f.run(func(mgr ctrl.Manager) error {
+// start runs the listener controllers with cfg, recording Events, and
+// returns a function that stops them.
+func (f *fixture) start(cfg Config) func() {
+	return f.run(func(mgr ctrl.Manager) error {
 		cfg.Events = mgr.GetEventRecorder("galactic-controller")
 		return Setup(mgr, cfg)
 	})

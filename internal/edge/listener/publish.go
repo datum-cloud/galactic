@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -23,11 +24,12 @@ import (
 
 // publish keeps one BGPAdvertisement of the /128 of each of l's serving
 // backends, in the gVPC's VRF on the backend's node, so the gateways can
-// resolve the backend's uSID, and, unless hold is set, withdraws every other
-// advertisement of l. A backend serves only once its advertisement can be
+// resolve the backend's uSID, and withdraws every other advertisement of l;
+// while hold is set, only those whose backend would no longer serve
+// (stillServes). A backend serves only once its advertisement can be
 // built (see backends).
 func (r *Reconciler) publish(ctx context.Context, l *galacticv1alpha1.EdgeListener, backends []backend,
-	hold bool) error {
+	hold bool, now time.Time) error {
 	keep := map[string]bool{}
 	for i := range backends {
 		b := &backends[i]
@@ -40,7 +42,9 @@ func (r *Reconciler) publish(ctx context.Context, l *galacticv1alpha1.EdgeListen
 		keep[b.adv.Name] = true
 	}
 	if hold {
-		return nil
+		return r.withdrawIf(ctx, client.ObjectKeyFromObject(l), func(adv *bgpv1alpha1.BGPAdvertisement) bool {
+			return !keep[adv.Name] && !r.stillServes(ctx, adv, now)
+		})
 	}
 	return r.withdrawIf(ctx, client.ObjectKeyFromObject(l), func(adv *bgpv1alpha1.BGPAdvertisement) bool {
 		return !keep[adv.Name]

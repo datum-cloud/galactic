@@ -76,6 +76,9 @@ type Reconciler struct {
 	// LeaseDuration is how long a renewal holds an instance lease that
 	// records no duration of its own. Zero means defaultLeaseDuration.
 	LeaseDuration time.Duration
+	// WithdrawDelay is how long a listener's /128s outlive its
+	// NetworkServices (withdrawHold). Zero means DefaultWithdrawDelay.
+	WithdrawDelay time.Duration
 	// Now is the wall clock. Nil means time.Now.
 	Now func() time.Time
 	// Events records listeners whose NetworkService names, or whose
@@ -163,8 +166,16 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 	// A listener no longer accepted keeps its backends' /128s until the
-	// gateways have let its services go, and so withdrawn its addresses.
-	if err := r.publish(ctx, &l, d.backends, d.grant == nil && leaving > 0); err != nil {
+	// gateways have let its services go and drained them (withdrawHold).
+	hold, wait := false, time.Duration(0)
+	if d.grant == nil {
+		if hold, wait, err = r.withdrawHold(ctx, &l, leaving, now); err != nil {
+			return ctrl.Result{}, err
+		}
+	} else if err := r.setServicesGone(ctx, &l, ""); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.publish(ctx, &l, d.backends, hold, now); err != nil {
 		return ctrl.Result{}, err
 	}
 	if err := r.setStatus(ctx, &l, d); err != nil {
@@ -174,13 +185,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if leaving > 0 && (res.RequeueAfter == 0 || res.RequeueAfter > teardownRecheck) {
 		res.RequeueAfter = teardownRecheck
 	}
+	if hold && wait > 0 && (res.RequeueAfter == 0 || res.RequeueAfter > wait) {
+		res.RequeueAfter = wait
+	}
 	return res, nil
 }
 
 // finalize tears a deleted listener down in order: it deletes its
 // NetworkServices and waits until they are gone, which the gateways allow
-// only once they have withdrawn its addresses; then it withdraws its
-// backends' /128s; then it removes its finalizer.
+// only once they have withdrawn its addresses, and then for the withdraw
+// delay, while the gateways drain them (withdrawHold), withdrawing meanwhile
+// only the /128s of backends that would no longer serve; then it withdraws
+// every /128; then it removes its finalizer.
 func (r *Reconciler) finalize(ctx context.Context, l *galacticv1alpha1.EdgeListener) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(l, Finalizer) {
 		return ctrl.Result{}, nil
@@ -189,10 +205,20 @@ func (r *Reconciler) finalize(ctx context.Context, l *galacticv1alpha1.EdgeListe
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if leaving > 0 {
-		return ctrl.Result{RequeueAfter: teardownRecheck}, nil
-	}
 	key := client.ObjectKeyFromObject(l)
+	now := r.now()
+	hold, wait, err := r.withdrawHold(ctx, l, leaving, now)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if hold {
+		if err := r.withdrawIf(ctx, key, func(adv *bgpv1alpha1.BGPAdvertisement) bool {
+			return !r.stillServes(ctx, adv, now)
+		}); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: wait}, nil
+	}
 	if err := r.withdrawIf(ctx, key, func(*bgpv1alpha1.BGPAdvertisement) bool { return true }); err != nil {
 		return ctrl.Result{}, err
 	}

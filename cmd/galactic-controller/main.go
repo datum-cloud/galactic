@@ -78,6 +78,7 @@ type options struct {
 	edgeIngressIDs     []string
 	edgeIngressPrefix  string
 	edgeVIPPrefixes    []string
+	edgeWithdrawDelay  time.Duration
 }
 
 func main() {
@@ -132,6 +133,10 @@ func newRootCommand() *cobra.Command {
 	f.StringVar(&o.edgeIngressPrefix, "edge-ingress-prefix", "",
 		"Cell role with --edge: IPv6 unique local prefix, /64 or shorter, from which each ingress gVPC takes a /64; "+
 			"required with --edge-ingress-identity")
+	f.DurationVar(&o.edgeWithdrawDelay, "edge-listener-withdraw-delay", edgelistener.DefaultWithdrawDelay,
+		"Cell role with --edge: how long a refused or deleted EdgeListener's backend /128s outlive its "+
+			"NetworkServices, covering the gateway's drain delay plus BGP convergence; it must exceed the gateway "+
+			"drain delay")
 	f.StringSliceVar(&o.edgeVIPPrefixes, "edge-listener-vip-prefixes", nil,
 		"Cell role with --edge: comma-separated IPv6 and IPv4 prefixes of the cell's gateway VIPs; an EdgeListener "+
 			"address outside them is refused with AddressOutsidePool, as is every address when none are given")
@@ -238,13 +243,18 @@ func setupListeners(mgr ctrl.Manager, o *options) error {
 	if len(identities) > 0 && !prefix.IsValid() {
 		return errors.New("--edge-ingress-prefix is required with --edge-ingress-identity")
 	}
+	if o.edgeWithdrawDelay <= edgelistener.GatewayDrainDelay {
+		return fmt.Errorf("--edge-listener-withdraw-delay %s must exceed the gateway drain delay %s",
+			o.edgeWithdrawDelay, edgelistener.GatewayDrainDelay)
+	}
 	vips, err := edgelistener.ParseVIPPrefixes(o.edgeVIPPrefixes)
 	if err != nil {
 		return fmt.Errorf("--edge-listener-vip-prefixes: %w", err)
 	}
 	if err := edgelistener.Setup(mgr, edgelistener.Config{
 		Namespace: galactic.SystemNamespace, Identities: identities, IngressPrefix: prefix, VIPPrefixes: vips,
-		MaxSkew: o.edgeMaxSkew, LeaseDuration: timing.Params.Duration, Events: mgr.GetEventRecorder("galactic-controller"),
+		MaxSkew: o.edgeMaxSkew, LeaseDuration: timing.Params.Duration,
+		WithdrawDelay: o.edgeWithdrawDelay, Events: mgr.GetEventRecorder("galactic-controller"),
 	}); err != nil {
 		return fmt.Errorf("set up edge listeners: %w", err)
 	}
