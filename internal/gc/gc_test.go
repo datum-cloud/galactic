@@ -54,6 +54,22 @@ func TestCollectNetNSPaths(t *testing.T) {
 			want: map[string]string{},
 		},
 		{
+			// galactic-controller withdraws a listener attachment's /128;
+			// with no netns annotation, GC never judges it orphaned.
+			name: "edge listener advertisement",
+			adv: &bgpv1alpha1.BGPAdvertisement{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   crdnames.EdgeListenerAdvertisementName("uid-attachment"),
+					Labels: map[string]string{crdnames.LabelEdgeListener: "uid-listener"},
+					Annotations: map[string]string{
+						crdnames.AnnotationEdgeListener:           "galactic-system/public",
+						crdnames.AnnotationEdgeListenerAttachment: "edge/ea-a",
+					},
+				},
+			},
+			want: map[string]string{},
+		},
+		{
 			name: "single netns annotation",
 			adv: &bgpv1alpha1.BGPAdvertisement{
 				ObjectMeta: metav1.ObjectMeta{

@@ -469,3 +469,42 @@ metadata:
 spec:
   policyName: galactic-edge-listener-namespace
   validationActions: [Deny]
+---
+# galactic-controller writes NetworkServices in the gateway namespace only
+# for EdgeListeners: Kubernetes RBAC cannot scope its Role there by label,
+# so this policy holds it to services that name a listener and carry the
+# listener label, before and after the write.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: galactic-edge-controller-listener-services
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [galactic.datumapis.com]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [networkservices]
+  matchConditions:
+    - name: controller
+      expression: request.userInfo.username == 'system:serviceaccount:galactic-system:galactic-controller'
+  validations:
+    - expression: >-
+        request.operation == 'DELETE' ||
+        (has(object.spec.edgeListenerRef) && has(object.metadata.labels) &&
+        'galactic.datumapis.com/edge-listener' in object.metadata.labels)
+      message: galactic-controller writes only NetworkServices that name an EdgeListener and carry its label
+    - expression: >-
+        request.operation == 'CREATE' ||
+        (has(oldObject.spec.edgeListenerRef) && has(oldObject.metadata.labels) &&
+        'galactic.datumapis.com/edge-listener' in oldObject.metadata.labels)
+      message: galactic-controller changes or deletes only NetworkServices that name an EdgeListener and carry its label
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: galactic-edge-controller-listener-services
+spec:
+  policyName: galactic-edge-controller-listener-services
+  validationActions: [Deny]

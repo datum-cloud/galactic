@@ -310,6 +310,57 @@ func ReadLease(ctx context.Context, reader client.Reader, inst *galacticv1alpha1
 	return r, true, nil
 }
 
+// HoldsLease reports whether inst holds its lease, as read from reader: the
+// Lease is bound to inst, as ReadLease requires, names a holder and is not
+// released. It does not check the lease's epoch or renewal time.
+func HoldsLease(ctx context.Context, reader client.Reader, inst *galacticv1alpha1.EdgeInstance) (bool, error) {
+	l, found, err := ReadLease(ctx, reader, inst)
+	if err != nil {
+		return false, err
+	}
+	return found && l.Holder != "" && !l.Released, nil
+}
+
+// LeaseExpiry returns the wall-clock instant inst's lease, as read from
+// reader, stops being held, and true; or false when inst does not hold it
+// (see HoldsLease) or the Lease records no renewal time. The instant is the
+// Lease's spec.renewTime plus its spec.leaseDurationSeconds, or plus
+// fallback when the Lease records no duration. Both fields are written from
+// the holder's wall clock on every renewal, so a reader allows for the
+// cell's clock skew.
+func LeaseExpiry(ctx context.Context, reader client.Reader, inst *galacticv1alpha1.EdgeInstance,
+	fallback time.Duration) (time.Time, bool, error) {
+	var l coordinationv1.Lease
+	switch err := reader.Get(ctx, client.ObjectKeyFromObject(inst), &l); {
+	case apierrors.IsNotFound(err):
+		return time.Time{}, false, nil
+	case err != nil:
+		return time.Time{}, false, err
+	}
+	if !bound(&l, inst) {
+		return time.Time{}, false, nil
+	}
+	r, err := record(&l)
+	if err != nil || r.Holder == "" || r.Released {
+		return time.Time{}, false, nil
+	}
+	return WallExpiry(&l, fallback)
+}
+
+// WallExpiry returns l's spec.renewTime plus its spec.leaseDurationSeconds,
+// or plus fallback when l records no duration, and true; or false when l
+// records no renewal time.
+func WallExpiry(l *coordinationv1.Lease, fallback time.Duration) (time.Time, bool, error) {
+	if l.Spec.RenewTime == nil {
+		return time.Time{}, false, nil
+	}
+	d := fallback
+	if s := l.Spec.LeaseDurationSeconds; s != nil && *s > 0 {
+		d = time.Duration(*s) * time.Second
+	}
+	return l.Spec.RenewTime.Add(d), true, nil
+}
+
 // bound reports whether l is inst's lease: owned by inst, labeled with
 // inst's provider and annotated with inst's pod.
 func bound(l *coordinationv1.Lease, inst *galacticv1alpha1.EdgeInstance) bool {

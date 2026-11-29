@@ -24,7 +24,8 @@ func (g gateSet) Open(adv *bgpv1alpha1.BGPAdvertisement) bool { return g[adv.Nam
 
 // TestBuildDesiredRouter_EdgeGate: a Galactic Edge route's advertisement is
 // in the desired router only while its gate is open on the node, and never
-// without a gate to check; every other advertisement is unaffected.
+// without a gate to check; every other advertisement, a listener
+// attachment's /128 included, is unaffected.
 func TestBuildDesiredRouter_EdgeGate(t *testing.T) {
 	const node = "node-a"
 	router := &bgpv1alpha1.BGPRouter{
@@ -48,8 +49,11 @@ func TestBuildDesiredRouter_EdgeGate(t *testing.T) {
 		}
 		return a
 	}
+	listener := adv("listener", false)
+	listener.Labels = map[string]string{crdnames.LabelEdgeListener: "uid-listener",
+		crdnames.LabelEdgeListenerAttachment: "uid-attachment"}
 	c := fake.NewClientBuilder().WithScheme(newTestScheme(t)).
-		WithObjects(adv("workload", false), adv("open", true), adv("closed", true)).
+		WithObjects(adv("workload", false), adv("open", true), adv("closed", true), listener).
 		WithIndex(&bgpv1alpha1.BGPAdvertisement{}, routerRefIndexer, func(obj client.Object) []string {
 			return []string{obj.(*bgpv1alpha1.BGPAdvertisement).Spec.RouterRef.Name}
 		}).
@@ -61,8 +65,8 @@ func TestBuildDesiredRouter_EdgeGate(t *testing.T) {
 		gate EdgeGate
 		want []string
 	}{
-		{"no gate", nil, []string{"workload"}},
-		{"gate", gateSet{"open": true}, []string{"open", "workload"}},
+		{"no gate", nil, []string{"listener", "workload"}},
+		{"gate", gateSet{"open": true}, []string{"listener", "open", "workload"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := New(c, node, "2001:db8::1")
