@@ -19,6 +19,7 @@ import (
 
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/provider"
 )
 
 // TestListenerAdmission checks every Accepted reason: a provider that is
@@ -213,9 +214,9 @@ func TestListenerBackends(t *testing.T) {
 }
 
 // TestListenerLeaseExpiry checks that a backend whose provider stops
-// renewing its lease stops serving once the lease expires by the wall
-// clock, less the cell's maximum skew, and Programmed follows; and that a
-// renewal brings it back.
+// renewing its lease stops serving when the lease expires by the wall clock
+// less the cell's maximum skew, not at the expiry itself, and Programmed
+// follows; and that a renewal brings it back.
 func TestListenerLeaseExpiry(t *testing.T) {
 	f := startAPI(t)
 	programmed := galacticv1alpha1.EdgeListenerProgrammed
@@ -227,14 +228,58 @@ func TestListenerLeaseExpiry(t *testing.T) {
 	f.newListener("public", ingressSvc, vip6, vip4)
 	a := f.newBackend("a", svc, vpc, nodeA, 1)
 	f.expectCondition("public", programmed, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonBackendsReady)
-	start := time.Now()
+	expiry, held, err := provider.LeaseExpiry(context.Background(), f.admin, a.inst, cfg.LeaseDuration)
+	if err != nil || !held {
+		t.Fatalf("lease expiry: held %t, %v", held, err)
+	}
+	// The backend must stop at expiry less MaxSkew. Serving until the
+	// expiry itself is MaxSkew late, which this bound rejects.
+	want := expiry.Add(-cfg.MaxSkew)
+	var stopped time.Time
+	eventually(t, "the backend to stop serving", func() bool {
+		if !f.serving()[a.att.Name] {
+			stopped = time.Now()
+			return true
+		}
+		return false
+	})
+	if stopped.Before(want) || stopped.After(want.Add(cfg.MaxSkew/2)) {
+		t.Errorf("the backend stopped serving at %s relative to its lease expiry, want %s plus at most %s",
+			stopped.Sub(expiry), -cfg.MaxSkew, cfg.MaxSkew/2)
+	}
 	f.expectCondition("public", programmed, metav1.ConditionFalse, galacticv1alpha1.EdgeListenerReasonNoBackends)
-	if elapsed := time.Since(start); elapsed > 8*time.Second {
-		t.Errorf("the backend stopped serving %s after its last renewal, past its lease", elapsed)
-	}
-	if f.serving()[a.att.Name] {
-		t.Error("a backend whose lease expired is serving")
-	}
 	f.renewLease(a)
 	f.expectCondition("public", programmed, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonBackendsReady)
+}
+
+// TestListenerBackendInstance checks that an attachment serves only on a
+// lease its own pod holds on its own node: an attachment behind an instance
+// of another pod, one whose node is not its instance's, and one of another
+// provider never serve, while the instance's own attachment does.
+func TestListenerBackendInstance(t *testing.T) {
+	f := startAPI(t)
+	programmed := galacticv1alpha1.EdgeListenerProgrammed
+	vpc, svc := f.acceptedListener("public")
+	a := f.newBackend("a", svc, vpc, nodeA, 1)
+	f.expectCondition("public", programmed, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonBackendsReady)
+
+	// A replaced pod's attachment names its successor's instance.
+	stale := f.newAttachment("stale", a.inst, svc, vpc, nodeA, 2, func(att *galacticv1alpha1.EdgeAttachment) {
+		att.Spec.PodUID = "pod-replaced"
+	})
+	// An attachment of the instance's pod reported on another node.
+	moved := f.newAttachment("moved", a.inst, svc, vpc, "edge-3", 3, nil)
+	// An attachment of another provider on the instance's lease.
+	foreign := f.newAttachment("foreign", a.inst, svc, vpc, nodeA, 4, func(att *galacticv1alpha1.EdgeAttachment) {
+		att.Spec.ProviderRef.Name = "other"
+	})
+	eventually(t, "every attachment to be listed", func() bool { return len(f.serving()) == 4 })
+	never(t, "an attachment served on a lease its pod and node do not hold", func() bool {
+		s := f.serving()
+		return !s[a.att.Name] || s[stale.att.Name] || s[moved.att.Name] || s[foreign.att.Name]
+	})
+
+	// Back on its instance's node, the attachment serves.
+	f.attachmentStatus(moved, func(s *galacticv1alpha1.EdgeAttachmentStatus) { s.NodeName = nodeA })
+	eventually(t, "the attachment on its instance's node to serve", func() bool { return f.serving()[moved.att.Name] })
 }
