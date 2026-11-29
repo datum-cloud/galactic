@@ -174,3 +174,30 @@ func TestListenerBackends(t *testing.T) {
 		t.Error("a backend whose lease is released is serving")
 	}
 }
+
+// TestListenerLeaseExpiry checks that a backend whose provider stops
+// renewing its lease stops serving once the lease expires by the wall
+// clock, less the cell's maximum skew, and Programmed follows; and that a
+// renewal brings it back.
+func TestListenerLeaseExpiry(t *testing.T) {
+	f := startAPI(t)
+	programmed := galacticv1alpha1.EdgeListenerProgrammed
+	cfg := f.listenerConfig()
+	cfg.LeaseDuration = 8 * time.Second
+	f.start(cfg)
+	vpc := f.readyVPC(providerName)
+	svc := f.newService(ingressSvc, vpc, []string{SocketAccess, PublicListener}, nil)
+	f.newListener("public", ingressSvc, vip6, vip4)
+	a := f.newBackend("a", svc, vpc, nodeA, 1)
+	f.expectCondition("public", programmed, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonBackendsReady)
+	start := time.Now()
+	f.expectCondition("public", programmed, metav1.ConditionFalse, galacticv1alpha1.EdgeListenerReasonNoBackends)
+	if elapsed := time.Since(start); elapsed > 8*time.Second {
+		t.Errorf("the backend stopped serving %s after its last renewal, past its lease", elapsed)
+	}
+	if f.serving()[a.att.Name] {
+		t.Error("a backend whose lease expired is serving")
+	}
+	f.renewLease(a)
+	f.expectCondition("public", programmed, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonBackendsReady)
+}

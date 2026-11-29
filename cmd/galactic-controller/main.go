@@ -244,7 +244,7 @@ func setupListeners(mgr ctrl.Manager, o *options) error {
 	}
 	if err := edgelistener.Setup(mgr, edgelistener.Config{
 		Namespace: galactic.SystemNamespace, Identities: identities, IngressPrefix: prefix, VIPPrefixes: vips,
-		MaxSkew: o.edgeMaxSkew, Events: mgr.GetEventRecorder("galactic-controller"),
+		MaxSkew: o.edgeMaxSkew, LeaseDuration: timing.Params.Duration, Events: mgr.GetEventRecorder("galactic-controller"),
 	}); err != nil {
 		return fmt.Errorf("set up edge listeners: %w", err)
 	}

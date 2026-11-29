@@ -6,6 +6,7 @@ package listener
 
 import (
 	"testing"
+	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,15 +27,18 @@ func TestInNamespace(t *testing.T) {
 	}
 }
 
-// TestLeaseHolding: a renewal does not reach the listeners; a change of
-// holder, epoch or release does.
+// TestLeaseHolding: a renewal of a live lease does not reach the listeners;
+// a change of holder, epoch or release does, and so does a renewal that
+// revives a lease that had expired.
 func TestLeaseHolding(t *testing.T) {
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	r := &Reconciler{MaxSkew: 2 * time.Second, LeaseDuration: 15 * time.Second, Now: func() time.Time { return now }}
 	base := &coordinationv1.Lease{
 		ObjectMeta: metav1.ObjectMeta{Name: "ei-a", Annotations: map[string]string{
 			galacticv1alpha1.EdgeLeaseReleasedAnnotation: "false", galacticv1alpha1.EdgeLeaseSequenceAnnotation: "1",
 		}},
 		Spec: coordinationv1.LeaseSpec{HolderIdentity: ptr.To("proc"), LeaseTransitions: ptr.To[int32](1),
-			RenewTime: &metav1.MicroTime{}},
+			RenewTime: ptr.To(metav1.NewMicroTime(now.Add(-5 * time.Second)))},
 	}
 	for _, tt := range []struct {
 		name   string
@@ -42,9 +46,10 @@ func TestLeaseHolding(t *testing.T) {
 		want   bool
 	}{
 		{"Renewal", func(l *coordinationv1.Lease) {
-			l.Spec.RenewTime = ptr.To(metav1.NowMicro())
+			l.Spec.RenewTime = ptr.To(metav1.NewMicroTime(now))
 			l.Annotations[galacticv1alpha1.EdgeLeaseSequenceAnnotation] = "2"
 		}, false},
+		{"RevivesExpired", nil, true},
 		{"Holder", func(l *coordinationv1.Lease) { l.Spec.HolderIdentity = nil }, true},
 		{"Epoch", func(l *coordinationv1.Lease) { l.Spec.LeaseTransitions = ptr.To[int32](2) }, true},
 		{"Released", func(l *coordinationv1.Lease) {
@@ -52,9 +57,14 @@ func TestLeaseHolding(t *testing.T) {
 		}, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			n := base.DeepCopy()
-			tt.mutate(n)
-			if got := leaseHolding.Update(event.UpdateEvent{ObjectOld: base, ObjectNew: n}); got != tt.want {
+			old, n := base.DeepCopy(), base.DeepCopy()
+			if tt.mutate == nil {
+				old.Spec.RenewTime = ptr.To(metav1.NewMicroTime(now.Add(-time.Minute)))
+				n.Spec.RenewTime = ptr.To(metav1.NewMicroTime(now))
+			} else {
+				tt.mutate(n)
+			}
+			if got := r.leaseHolding().Update(event.UpdateEvent{ObjectOld: old, ObjectNew: n}); got != tt.want {
 				t.Errorf("leaseHolding = %v, want %v", got, tt.want)
 			}
 		})

@@ -106,3 +106,30 @@ func TestHoldsLease(t *testing.T) {
 		})
 	}
 }
+
+// TestWallExpiry: a lease expires its duration after its renewal time, by
+// the cell's lease duration when it records none, and has no expiry without
+// a renewal time.
+func TestWallExpiry(t *testing.T) {
+	renew := metav1.NewMicroTime(time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC))
+	for _, tt := range []struct {
+		name   string
+		spec   coordinationv1.LeaseSpec
+		want   time.Time
+		wantOK bool
+	}{
+		{"Recorded", coordinationv1.LeaseSpec{RenewTime: &renew, LeaseDurationSeconds: ptrInt32(10)},
+			renew.Add(10 * time.Second), true},
+		{"Fallback", coordinationv1.LeaseSpec{RenewTime: &renew}, renew.Add(15 * time.Second), true},
+		{"NoRenewal", coordinationv1.LeaseSpec{LeaseDurationSeconds: ptrInt32(10)}, time.Time{}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok, err := WallExpiry(&coordinationv1.Lease{Spec: tt.spec}, 15*time.Second)
+			if err != nil || ok != tt.wantOK || !got.Equal(tt.want) {
+				t.Errorf("WallExpiry = %v, %v, %v; want %v, %v", got, ok, err, tt.want, tt.wantOK)
+			}
+		})
+	}
+}
+
+func ptrInt32(v int32) *int32 { return &v }

@@ -43,6 +43,8 @@ func (f *fixture) listenerConfig() Config {
 	cfg := f.config()
 	cfg.VIPPrefixes = vipPool
 	cfg.MaxSkew = 2 * time.Second
+	// Fixture leases record no duration and are never renewed.
+	cfg.LeaseDuration = time.Hour
 	return cfg
 }
 
@@ -242,6 +244,28 @@ func (f *fixture) startDrain(b *listenerBackend, deadline time.Time) {
 		meta.SetStatusCondition(&s.Conditions, metav1.Condition{Type: galacticv1alpha1.EdgeAttachmentDraining,
 			Status: metav1.ConditionTrue, Reason: string(admission.GrantRevoked)})
 	})
+}
+
+// renewLease renews b's instance lease, as its provider does, which stamps
+// the Lease's renewal time.
+func (f *fixture) renewLease(b *listenerBackend) {
+	f.t.Helper()
+	ctx := context.Background()
+	store := provider.InstanceStore{Client: f.admin, Namespace: providerNS}
+	for range 5 {
+		cur, err := store.Get(ctx, b.inst.Name)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		cur.Sequence++
+		if _, err = store.Update(ctx, cur); !errors.Is(err, claim.ErrConflict) {
+			if err != nil {
+				f.t.Fatal(err)
+			}
+			return
+		}
+	}
+	f.t.Fatal("lease write kept conflicting")
 }
 
 // releaseLease releases b's instance lease, as its provider does on exit.
