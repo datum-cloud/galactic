@@ -8,8 +8,9 @@
 // CLOCK_BOOTTIME, the clock edge leases are timed on, so the suite can
 // compare packet times with a lease's renew-start.
 //
-//	edgeprobe send -to [addr]:port -interval 20ms -duration 30s
-//	    sends numbered UDP datagrams and prints each reply: {"t","seq","from","reply"}
+//	edgeprobe send -to [addr]:port -interval 20ms -duration 30s [-device dev]
+//	    sends numbered UDP datagrams, from a socket bound to dev when given,
+//	    and prints each reply: {"t","seq","from","reply"}, then {"t","sent"}
 //	edgeprobe sniff -iface link -port 7777 -duration 30s
 //	    prints each IPv6 UDP datagram to port on link: {"t","src","dst"},
 //	    then {"t","end"} when the capture ends
@@ -27,6 +28,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -37,6 +39,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -81,15 +84,29 @@ func send(args []string) error {
 	to := fs.String("to", "", "destination [address]:port")
 	interval := fs.Duration("interval", 20*time.Millisecond, "time between datagrams")
 	duration := fs.Duration("duration", 10*time.Second, "how long to send")
+	device := fs.String("device", "", "bind the socket to this device, such as a pod VRF")
 	_ = fs.Parse(args)
 	dst, err := netip.ParseAddrPort(*to)
 	if err != nil {
 		return err
 	}
-	conn, err := net.ListenUDP("udp6", nil)
+	lc := net.ListenConfig{}
+	if *device != "" {
+		lc.Control = func(_, _ string, c syscall.RawConn) error {
+			var serr error
+			if err := c.Control(func(fd uintptr) {
+				serr = unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, *device)
+			}); err != nil {
+				return err
+			}
+			return serr
+		}
+	}
+	pc, err := lc.ListenPacket(context.Background(), "udp6", "")
 	if err != nil {
 		return err
 	}
+	conn := pc.(*net.UDPConn)
 	defer func() { _ = conn.Close() }()
 	done := make(chan struct{})
 	go func() {

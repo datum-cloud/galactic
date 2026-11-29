@@ -6,6 +6,7 @@ package edgeconformance_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"net/netip"
@@ -34,7 +35,9 @@ import (
 // VIP families:
 //
 //   - a dedicated ingress VPC, granted to a reference provider with
-//     SocketAccess only, under the lab's public-service traffic policy;
+//     SocketAccess and PublicListener, under the lab's public-service
+//     traffic policy, so the node agent marks the attachment's host link as a
+//     listener's (#1510);
 //   - a stand-in VPCAttachment for the edge attachment's address, which is
 //     how the gateway and galactic-router find backends today;
 //   - the attachment's /128 BGPAdvertisement with its VRF ID and End.DT46,
@@ -45,7 +48,9 @@ import (
 // transit router to edgeNode1, so the gateway that receives each packet is
 // not the backend's node; it must pass. Local delivery pins the VIP to
 // edgeNode2, the backend's own node; it records what happens, including the
-// gateway's drop counters, and does not fail the test.
+// gateway's drop counters, and does not fail the test. Negative egress sends
+// from the listener to an internet address, which the backend's node must
+// drop and count.
 func TestListenerBackend(t *testing.T) {
 	l := getLab(t)
 	t.Cleanup(func() { l.writeSummary(t) })
@@ -98,6 +103,45 @@ func TestListenerBackend(t *testing.T) {
 		}
 	})
 
+	// A listener sends nothing but replies to its VIPs' clients: anything
+	// else, here an echo request to the off-fabric client from the
+	// attachment's own address, is dropped on the backend's node and counted
+	// as listener_unmatched_egress (#1510).
+	t.Run("negative-egress", func(t *testing.T) {
+		const sinkPort = "7999"
+		before := p.l.usidDrops(t, p.node, reasonListenerUnmatchedEgress)
+		pid, err := sandboxPID(p.node, listenerNamespace, p.pod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The off-fabric client listens, and must receive nothing.
+		dst := listenerFamilies[0].client
+		received := make(chan string, 1)
+		go func() {
+			// Only datagrams reach stdout; socat's exit warning goes to stderr.
+			out, _ := nodeExec(transitHost(), "sh", "-c",
+				"timeout 6 socat -u UDP6-RECV:"+sinkPort+" STDOUT 2>/dev/null")
+			received <- out
+		}()
+		time.Sleep(time.Second)
+		out, err := nodeExec(p.node, "nsenter", "-t", strconv.Itoa(pid), "-n", "/usr/local/bin/edgeprobe", "send",
+			"-to", "["+dst+"]:"+sinkPort, "-device", p.podVRF, "-interval", "100ms", "-duration", "1s")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sent := probeSent(t, out)
+		p.l.record(t, "datagrams sent from the listener to "+dst, sent)
+		if got := <-received; got != "" {
+			t.Errorf("%s received %q from the listener; want nothing", dst, got)
+		}
+		var rose float64
+		eventually(t, 15*time.Second, time.Second, "listener_unmatched_egress on "+p.node, func() (bool, error) {
+			rose = p.l.usidDrops(t, p.node, reasonListenerUnmatchedEgress) - before
+			return sent > 0 && rose >= float64(sent), fmt.Errorf("rose by %g for %d sent", rose, sent)
+		})
+		p.l.record(t, p.node+" listener_unmatched_egress", rose)
+	})
+
 	t.Run("local-delivery", func(t *testing.T) {
 		for _, f := range listenerFamilies {
 			t.Run(f.name, func(t *testing.T) {
@@ -147,7 +191,11 @@ const (
 	protoTCP             = "tcp"
 	gatewayNamespace     = "galactic-system"
 	gatewayMetricsPort   = 8081
-	remoteHostNode       = "remote-host"
+	// usidMetricsPort serves a node's uSID datapath counters.
+	usidMetricsPort               = 9180
+	capPublicListener             = "PublicListener"
+	reasonListenerUnmatchedEgress = "listener_unmatched_egress"
+	remoteHostNode                = "remote-host"
 )
 
 // listenerFamily is one VIP family: its address, how the transit router
@@ -187,10 +235,11 @@ func (f listenerFamily) clientAsSeen() string {
 }
 
 type listenerProof struct {
-	l    *lab
-	node string
-	addr string
-	pod  string
+	l      *lab
+	node   string
+	addr   string
+	pod    string
+	podVRF string
 	// used holds every client source port drawn so far: a TCP port still in
 	// TIME_WAIT towards the same VIP and port would refuse a new connect.
 	used map[int]bool
@@ -230,14 +279,16 @@ spec:
 	l.applyOverlayOf(t, filepath.Join(l.root, "deploy", "containerlab", "resources", "tenants", "policies",
 		"public-service"), "listener-policies", "namespace: "+listenerVPCNamespace+"\n", nil)
 
-	// The provider and its SocketAccess grant.
+	// The provider and its grant: SocketAccess for the attachment, and
+	// PublicListener, which makes the node agent mark its host link as a
+	// listener's.
 	tn := tenant{vpcNamespace: listenerVPCNamespace, vpc: listenerVPC, provider: listenerProvider,
 		namespace: listenerNamespace, service: listenerService}
 	l.ensureNamespace(t, tn.namespace)
 	l.register(t, tn.provider, tn.namespace, true)
 	vpcUID := l.vpcUID(t, tn)
 	svc := l.grantService(t, tn, tn.service, func(s *galacticv1alpha1.EdgeService) {
-		s.Spec.Capabilities = []string{capSocket}
+		s.Spec.Capabilities = []string{capSocket, capPublicListener}
 		s.Spec.Prefixes = nil
 		s.Spec.ClientPool = listenerPool
 	})
@@ -255,6 +306,7 @@ services:
 	p.pod = pod.Name
 	att := l.waitServing(t, pod, svc)
 	p.addr = netip.MustParseAddr(att.Status.Address).String()
+	p.podVRF = att.Status.PodVRF
 	l.record(t, "attachment", fmt.Sprintf("%s address %s host link %s", att.Name, p.addr, att.Status.HostLink))
 
 	// The attachment's /128 in the ingress VRF, which is how the gateway
@@ -515,6 +567,36 @@ func (l *lab) gatewayDrops(t *testing.T, node string) map[string]float64 {
 		}
 	}
 	return m
+}
+
+// usidDrops returns node's galactic_usid_drops_total for reason.
+func (l *lab) usidDrops(t *testing.T, node, reason string) float64 {
+	t.Helper()
+	out, err := nodeExec(node, "curl", "-s", "--max-time", "4",
+		"http://localhost:"+strconv.Itoa(usidMetricsPort)+"/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sum float64
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "galactic_usid_drops_total{") && strings.Contains(line, `reason="`+reason+`"`) {
+			sum += sampleValue(line)
+		}
+	}
+	return sum
+}
+
+// probeSent reads the count from edgeprobe send's closing {"sent"} line.
+func probeSent(t *testing.T, out string) int {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	var end struct {
+		Sent *int `json:"sent"`
+	}
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &end); err != nil || end.Sent == nil {
+		t.Fatalf("edgeprobe send ended without a count: %q", out)
+	}
+	return *end.Sent
 }
 
 func sampleValue(line string) float64 {
