@@ -57,6 +57,9 @@ for site in dfw sjc iad; do
   copy_to "${node}" galactic-nat
   copy_nat_config "${node}"
   apply_k "${node}" "/galactic/resources/galactic-nat/${site}/"
+  # GALACTIC_XDP_MODE from XDP_MODE, on the gateways too, so the two keep
+  # resolving one mode (lib.sh apply_xdp_mode).
+  apply_xdp_mode "${node}"
   docker exec "${node}" kubectl -n galactic-system rollout status daemonset galactic-nat
   # Rollout means attached, not translating: a shard turns ready before its
   # identity is programmed. Programmed is what a tenant's egress route needs.
