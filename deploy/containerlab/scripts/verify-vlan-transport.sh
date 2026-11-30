@@ -158,6 +158,8 @@ meta third_vid "${THIRD_VID}"
 meta lab "${LAB}"
 meta pre_change "${PRE_CHANGE:-none}"
 meta host_kernel "$(uname -r)"
+meta uptime_deploy "${DEPLOY_UPTIME:-not recorded}"
+meta uptime_start "$(uptime)"
 if [ "${DRY_RUN}" = 1 ]; then
   meta images "not collected (dry run)"
 else
@@ -284,6 +286,8 @@ for XMODE in ${XMODES}; do
       continue
     fi
     row_start APPLY "apply ${CELL}"
+    echo "   host load at ${CELL} start: $(uptime)"
+    [ "${DRY_RUN}" = 1 ] || uptime >"${OUT}/uptime.txt"
     if ! x env LAB="${LAB}" "${VT_ENV[@]}" CNI_SELECT="${CNI_SELECT}" EXTRA_VIDS="${THIRD_VID}" "${VT}" apply "${BASE_CELL}" "${SELECT}"; then
       record APPLY "" FAIL "vlan-transport.sh apply ${BASE_CELL} failed; no row ran in this cell"
       continue
@@ -295,6 +299,7 @@ for XMODE in ${XMODES}; do
       BASE_DIR="${BASE_TOP:-${TOP}}/${BASE_REF}-${XMODE}-offload-${OFFLOAD}"
       mkdir -p "${OUT}"
       echo "== ${RUN_ID}"
+      [ "${DRY_RUN}" = 1 ] || uptime >"${OUT}/uptime.txt"
       row_start SETUP "offloads and snapshot"
       if ! x env LAB="${LAB}" "${VT}" offload "${OFFLOAD}" || ! x env LAB="${LAB}" "${VT}" csum "${CSUM}"; then
         record SETUP "" FAIL "setting VLAN offload ${OFFLOAD} or checksum offload ${CSUM} failed; no row ran in this state"
