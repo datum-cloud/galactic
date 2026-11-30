@@ -43,7 +43,7 @@ func main() {
 
 type options struct {
 	provider, authority, listen, listenTCP string
-	healthListen                           string
+	healthListen, listenerService          string
 	certFile, keyFile                      string
 	authorityURL, authorityCA, tokenFile   string
 }
@@ -68,11 +68,15 @@ func newRootCommand() *cobra.Command {
 	logOpts.BindFlags(cmd.Flags())
 	f := cmd.Flags()
 	f.StringVar(&o.provider, "provider", "", "EdgeProvider this pod runs as (required)")
-	f.StringVar(&o.authority, "authority", "", "host[:port] clients send as :authority (required)")
+	f.StringVar(&o.authority, "authority", "",
+		"host[:port] clients send as :authority, the public listener's hostname when --listener-service is set (required)")
 	f.StringVar(&o.listen, "listen", ":8443", "UDP address the HTTP/3 server listens on")
 	f.StringVar(&o.listenTCP, "listen-tcp", ":8443",
 		"TCP address the HTTP/2 server listens on; empty serves HTTP/3 only. Needs GODEBUG=http2xconnect=1")
 	f.StringVar(&o.healthListen, "health-listen", ":9188", "TCP address serving /healthz, /readyz and /metrics")
+	f.StringVar(&o.listenerService, "listener-service", "",
+		"namespace/name of the EdgeService granting the public listener; when set, --listen and --listen-tcp "+
+			"name only ports, served on the listener attachment's address in its pod VRF")
 	f.StringVar(&o.certFile, "tls-cert", "/etc/masque-provider/tls/tls.crt", "Server certificate, reread on change")
 	f.StringVar(&o.keyFile, "tls-key", "/etc/masque-provider/tls/tls.key", "Server key, reread on change")
 	f.StringVar(&o.authorityURL, "grant-authority-url", "", "https:// base URL of the MASQUE grant authority (required)")
@@ -117,8 +121,8 @@ func run(parent context.Context, o *options) error {
 	}
 	return service.Run(ctx, service.Config{
 		Client: c, Provider: o.provider, Authority: o.authority, Listen: o.listen, ListenTCP: o.listenTCP,
-		HealthListen: o.healthListen,
-		Pod:          pod, GetCertificate: certs.GetCertificate,
+		HealthListen: o.healthListen, ListenerService: o.listenerService,
+		Pod: pod, GetCertificate: certs.GetCertificate,
 		Authorizer: &authority.Client{URL: o.authorityURL, CAFile: o.authorityCA, TokenFile: o.tokenFile},
 	})
 }
