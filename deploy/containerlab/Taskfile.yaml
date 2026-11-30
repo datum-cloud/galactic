@@ -6,6 +6,13 @@ vars:
   TOPO:
     sh: echo *.clab.yaml
   FABRIC_ROUTER_IMAGE: fabric-router:latest
+  # XDP_MODE sets GALACTIC_XDP_MODE on every galactic-nat and galactic-gateway
+  # DaemonSet: "generic" or "native" forces that XDP attach mode on every edge
+  # node, and empty (the default) or "auto" leaves it to the NIC drivers,
+  # native on the lab's veths. deploy, deploy:galactic-nat,
+  # deploy:galactic-gateway and lab:xdp-mode read it, as in
+  # `task deploy XDP_MODE=generic`.
+  XDP_MODE: ''
 
 tasks:
   default:
@@ -413,12 +420,17 @@ tasks:
   "deploy:galactic-nat":
     desc: Install the NAT egress DaemonSet and shards
     cmds:
-      - ./scripts/deploy-galactic-nat.sh
+      - LAB_XDP_MODE={{.XDP_MODE}} ./scripts/deploy-galactic-nat.sh
 
   "deploy:galactic-gateway":
     desc: Install galactic-gateway on every edge node, with each site's VIP rules
     cmds:
-      - ./scripts/deploy-galactic-gateway.sh
+      - LAB_XDP_MODE={{.XDP_MODE}} ./scripts/deploy-galactic-gateway.sh
+
+  "lab:xdp-mode":
+    desc: Switch every edge node's Galactic XDP attach mode to XDP_MODE (generic, native, or empty for auto)
+    cmds:
+      - LAB_XDP_MODE={{.XDP_MODE}} ./scripts/xdp-mode.sh
 
   "deploy:galactic-edge":
     desc: Run Galactic Edge on dfw's edge nodes (node agent, galactic-controller --edge, VPC objects)
@@ -737,6 +749,14 @@ tasks:
   # #710: the gateway and the egress shard share each edge node's uplinks
   # through its XDP dispatcher, so restarting either must leave the other's
   # traffic flowing.
+  # Not part of `verify`: it needs the mode the lab was deployed in.
+  "verify:xdp-mode":
+    desc: Check every Galactic XDP attachment on every edge node runs in EXPECT mode (native or generic)
+    requires:
+      vars: [EXPECT]
+    cmds:
+      - ./scripts/verify-xdp-mode.sh {{.EXPECT}}
+
   "verify:gateway-restart":
     desc: Restart dfw-worker2's gateway and shard in turn while the other carries traffic
     cmds:

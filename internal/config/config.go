@@ -11,6 +11,10 @@ package config
 import (
 	"os"
 	"strings"
+
+	"github.com/spf13/pflag"
+
+	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
 )
 
 // --- Shared defaults -------------------------------------------------------
@@ -65,6 +69,34 @@ const (
 	KeyMetricsPort    = "metrics_port"
 	KeyGRPCHealthPort = "grpc_health_port"
 )
+
+// --- Shared XDP attach mode setting ---------------------------------------
+
+// EnvXDPMode forces the XDP attach mode (xdpmode) of every Galactic XDP
+// component on a host: "native" or "generic". Optional, defaulting to "auto",
+// which decides from the host's NIC drivers. Unlike every other setting it
+// carries no component prefix: galactic-gateway and galactic-nat read the same
+// name, since every XDP attachment on a host must use one mode, and each
+// refuses to start beside the other in a different mode (xdpmode.Claim).
+const EnvXDPMode = xdpmode.SettingEnv
+
+// FlagXDPMode is EnvXDPMode's CLI flag, the same for each component.
+const FlagXDPMode = "xdp-mode"
+
+// resolveXDPMode returns EnvXDPMode's value as a component reads it: flag
+// when the CLI flag was set, then the environment variable, then auto. It
+// reads the variable itself rather than through Viper, whose environment
+// prefix would also accept a component-prefixed spelling such as
+// GALACTIC_GATEWAY_XDP_MODE, and the setting has exactly one name.
+func resolveXDPMode(flags *pflag.FlagSet) string {
+	if flags != nil && flags.Changed(FlagXDPMode) {
+		return flags.Lookup(FlagXDPMode).Value.String()
+	}
+	if v, ok := os.LookupEnv(EnvXDPMode); ok {
+		return v
+	}
+	return xdpmode.SettingAutoValue
+}
 
 // --- Shared gRPC health services -------------------------------------------
 

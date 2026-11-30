@@ -18,6 +18,8 @@ import (
 const (
 	testNIC1 = "eno1"
 	testNIC2 = "eno2"
+	// testBnxt3 is how a decision names ens3 driven by bnxt_en.
+	testBnxt3 = "ens3=bnxt_en"
 )
 
 // fakeSysfs builds a /sys/class/net look-alike under a temp dir and points
@@ -131,7 +133,7 @@ func TestSelect(t *testing.T) {
 			},
 			required:   []string{testNIC1},
 			want:       Generic,
-			wantReason: "ens3=bnxt_en",
+			wantReason: testBnxt3,
 		},
 		{
 			name: "virtual targets follow the host's NICs",
@@ -156,9 +158,12 @@ func TestSelect(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newFakeSysfs(t)
 			tt.build(f)
-			got, err := Select(tt.required...)
+			got, err := Select(SettingAuto, tt.required...)
 			if err != nil {
 				t.Fatalf("Select: %v", err)
+			}
+			if got.Source != SourceDriver {
+				t.Errorf("Source = %q, want %q", got.Source, SourceDriver)
 			}
 			if got.Mode != tt.want {
 				t.Errorf("Mode = %s, want %s (reason %q)", got.Mode, tt.want, got.Reason)
@@ -206,7 +211,7 @@ func TestSelect_ReportsWhatItCannotDecideOn(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newFakeSysfs(t)
 			tt.build(f)
-			_, err := Select(tt.required...)
+			_, err := Select(SettingAuto, tt.required...)
 			if err == nil {
 				t.Fatal("Select: want an error")
 			}
@@ -223,7 +228,7 @@ func TestSelect_UnreadableSysfs(t *testing.T) {
 	old := sysClassNet
 	sysClassNet = filepath.Join(t.TempDir(), "missing")
 	t.Cleanup(func() { sysClassNet = old })
-	if _, err := Select(); err == nil {
+	if _, err := Select(SettingAuto); err == nil {
 		t.Fatal("Select over a missing sysfs: want an error")
 	}
 }
@@ -269,7 +274,7 @@ func TestSelect_SkipsANonTargetNICWithNoDriver(t *testing.T) {
 	f.physical("ens3", "bnxt_en")
 	f.unbound(testNIC2)
 
-	got, err := Select("ens3")
+	got, err := Select(SettingAuto, "ens3")
 	if err != nil {
 		t.Fatalf("Select: %v", err)
 	}
