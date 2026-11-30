@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -88,6 +89,7 @@ func newMemMaps(withOptional bool) *Maps {
 	if withOptional {
 		m.EgressKind = ifindexvrfmap.NewEgressKindTable(memTable{})
 		m.Gateway = ifindexvrfmap.NewGatewayTable(memTable{})
+		m.FabricUplink = egressroutemap.NewFabricUplink(memTable{})
 	}
 	return m
 }
@@ -234,7 +236,7 @@ func TestFillNode_NotConfiguredWritesNothing(t *testing.T) {
 		t.Fatal("resolver called for a node with no SRv6 identity")
 		return 0, nil, nil, nil
 	}
-	written, uplinkErr, err := m.FillNode(Node{}, resolve)
+	written, uplinkErr, err := m.FillNode(Node{}, UplinkResolvers{Public: resolve, Fabric: resolve})
 	if written.Total() != 0 || uplinkErr != nil || err != nil {
 		t.Errorf("FillNode(zero) = %+v, %v, %v; want nothing", written, uplinkErr, err)
 	}
@@ -270,7 +272,7 @@ func TestFillNode_PublicUplinkFollowsTheResolvedUplink(t *testing.T) {
 		},
 	}
 	for _, step := range steps {
-		written, uplinkErr, err := m.FillNode(node, step.resolve)
+		written, uplinkErr, err := m.FillNode(node, UplinkResolvers{Public: step.resolve})
 		if err != nil {
 			t.Fatalf("%s: FillNode: %v", step.name, err)
 		}
@@ -289,6 +291,69 @@ func TestFillNode_PublicUplinkFollowsTheResolvedUplink(t *testing.T) {
 			t.Errorf("%s: public_uplink_table = %d %s, want %d %s", step.name, index, dmac, step.wantIndex,
 				step.wantDmac)
 		}
+	}
+}
+
+// TestFillNode_FabricUplinkIsItsOwnRow checks fabric_uplink_table is filled
+// from its own resolver, so a node whose DSR replies leave through the public
+// side keeps its private-service tunnels on the fabric, that a fabric failure
+// is reported without touching the public row, and that a datapath without
+// the map is skipped.
+func TestFillNode_FabricUplinkIsItsOwnRow(t *testing.T) {
+	node := Node{Locator: "2001:db8:1::/48", NodeID: 5}
+	smac := net.HardwareAddr{0xbb, 0, 0, 0, 0, 0x01}
+	public := net.HardwareAddr{0xaa, 0, 0, 0, 0, 0x01}
+	fabric := net.HardwareAddr{0xaa, 0, 0, 0, 0, 0x02}
+	resolveTo := func(index int, dmac net.HardwareAddr, err error) UplinkResolver {
+		return func() (int, net.HardwareAddr, net.HardwareAddr, error) { return index, dmac, smac, err }
+	}
+
+	m := newMemMaps(true)
+	written, uplinkErr, err := m.FillNode(node, UplinkResolvers{
+		Public: resolveTo(7, public, nil), Fabric: resolveTo(3, fabric, nil),
+	})
+	if err != nil || uplinkErr != nil {
+		t.Fatalf("FillNode: uplinkErr %v, err %v", uplinkErr, err)
+	}
+	if written.PublicUplink != 1 || written.FabricUplink != 1 {
+		t.Errorf("wrote public %d, fabric %d; want 1 each", written.PublicUplink, written.FabricUplink)
+	}
+	if index, dmac, _, _, _ := m.PublicUplink.Get(); index != 7 || dmac.String() != public.String() {
+		t.Errorf("public_uplink_table = %d %s, want 7 %s", index, dmac, public)
+	}
+	if index, dmac, _, _, _ := m.FabricUplink.Get(); index != 3 || dmac.String() != fabric.String() {
+		t.Errorf("fabric_uplink_table = %d %s, want 3 %s", index, dmac, fabric)
+	}
+
+	written, uplinkErr, err = m.FillNode(node, UplinkResolvers{
+		Public: resolveTo(7, public, nil), Fabric: resolveTo(0, nil, errors.New("no neighbor")),
+	})
+	if err != nil || uplinkErr == nil || !strings.Contains(uplinkErr.Error(), "fabric uplink") {
+		t.Errorf("fabric failure: uplinkErr %v, err %v; want the fabric uplink reported", uplinkErr, err)
+	}
+	if written.PublicUplink != 0 || written.FabricUplink != 0 {
+		t.Errorf("fabric failure wrote %+v, want nothing", written)
+	}
+	if index, _, _, ok, _ := m.FabricUplink.Get(); !ok || index != 3 {
+		t.Errorf("fabric_uplink_table after failure = %d, %v; want the stored row kept", index, ok)
+	}
+
+	written, _, err = m.FillNode(node, UplinkResolvers{
+		Fabric: resolveTo(0, nil, fmt.Errorf("%w: no neighbor", srv6.ErrNoFabricUplink)),
+	})
+	if err != nil || written.FabricUplink != 1 {
+		t.Errorf("no fabric uplink with a public side: wrote %d, err %v; want the none row written",
+			written.FabricUplink, err)
+	}
+	if index, _, _, _, _ := m.FabricUplink.Get(); uint32(index) != egressroutemap.NoUplink {
+		t.Errorf("fabric_uplink_table = %d, want NoUplink so tunnels drop rather than leave the public side", index)
+	}
+
+	old := newMemMaps(false)
+	if _, uplinkErr, err := old.FillNode(node, UplinkResolvers{
+		Public: resolveTo(7, public, nil), Fabric: resolveTo(3, fabric, nil),
+	}); err != nil || uplinkErr != nil {
+		t.Errorf("datapath without fabric_uplink_table: uplinkErr %v, err %v", uplinkErr, err)
 	}
 }
 

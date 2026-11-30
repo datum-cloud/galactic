@@ -15,6 +15,7 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/egressroutemap"
 	"go.datum.net/galactic/internal/plumbing/nldump"
+	"go.datum.net/galactic/internal/plumbing/transport"
 )
 
 // ErrNoShardResolvable is wrapped by EgressPrefixRouteAdd and
@@ -218,37 +219,158 @@ func EgressDefaultRouteDel(tableID uint32) error {
 	return table.Unregister(tableID, egressroutemap.DefaultPrefix)
 }
 
-// ResolvePublicUplink returns the fabric uplink's link index and the
-// destination and source MACs a DSR backend's VIP-sourced reply is redirected
-// toward, regardless of that reply's own destination. See struct
-// public_uplink_value in usid.c for how the datapath uses them.
+// ResolvePublicUplink returns the link index and the destination and source
+// MACs a DSR backend's VIP-sourced reply is redirected toward, regardless of
+// that reply's own destination. See struct public_uplink_value in usid.c for
+// how the datapath uses them.
 //
-// The interfaces come from attach.ResolveInterfaces, so this cannot disagree
-// with where the datapath is attached. The datapath needs one next hop for
-// every reply, so this picks the uplink's router instead of doing a
-// destination-specific route lookup: the gateway of the IPv6 default route
-// through the uplink, or, with no default route there, the uplink's only
-// neighbor. See resolveUplinkNeighbor for the exact rule. On a node with
-// several uplinks, such as a compute node dual-homed to two edge nodes, it
-// takes the first in that order that has carrier and a resolved router, so a
-// reply is never sent toward an edge node that is gone. Returns an error when
-// no uplink qualifies.
+// The datapath needs one next hop for every reply, so on each uplink this
+// picks the uplink's router instead of doing a destination-specific route
+// lookup: the gateway of the IPv6 default route through the uplink, or, with
+// no default route there, the uplink's only neighbor. See
+// resolveUplinkNeighbor for the exact rule.
+//
+// When galactic-cni names a public side (attach.PublicInterface), the reply
+// leaves through it and nothing else: the selection is resolved through the
+// transport contract (attach.SelectedSides), so a public side that is not
+// selected or overlaps the fabric side is an error, and a tagged public side
+// resolves to its VLAN netdevice, where a tc redirect adds the side's own tag.
+// The public side must then have carrier and a resolved router.
+//
+// With no public side named, the interfaces come from
+// attach.ResolveInterfaces, so this cannot disagree with where the datapath is
+// attached, and it takes the first that has carrier and a resolved router. On
+// a node with several uplinks, such as a compute node dual-homed to two edge
+// nodes, a reply is never sent toward an edge node that is gone. Returns an
+// error when no uplink qualifies.
 func ResolvePublicUplink() (linkIndex int, dmac, smac net.HardwareAddr, err error) {
+	public, err := publicSide()
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	if public != "" {
+		return resolveUplinkNeighbor(public)
+	}
+	return firstUplink(nil)
+}
+
+// ErrNoFabricUplink is wrapped by ResolveFabricUplink when the node names a
+// public side and no fabric interface qualifies: there is none, or each is
+// unusable (see errUnusable). A netlink failure is returned without
+// it, so the stored row is kept. The caller then writes
+// egressroutemap.NoUplink, so a private-service tunnel packet is dropped
+// rather than sent out the public side.
+var ErrNoFabricUplink = errors.New("a public side is named and no fabric uplink qualifies")
+
+// ResolveFabricUplink returns the link index and MACs of this node's fabric
+// next hop, which fabric_uplink_table holds for traffic that must stay on the
+// fabric, such as a private-service tunnel packet. It is ResolvePublicUplink
+// with the public side, when one is named, left out of the candidates: its
+// logical interface and the physical members under it that no fabric side
+// shares. With no public side named the two return the same uplink.
+func ResolveFabricUplink() (linkIndex int, dmac, smac net.HardwareAddr, err error) {
+	public, set, err := publicSet()
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	if public == "" {
+		return firstUplink(nil)
+	}
+	excluded := make(map[string]bool)
+	for _, r := range set.Side(transport.SidePublic) {
+		excluded[r.Interface] = true
+		for _, m := range r.Members {
+			excluded[m] = true
+		}
+	}
+	for _, r := range set.Side(transport.SideFabric) {
+		delete(excluded, r.Interface)
+		for _, m := range r.Members {
+			delete(excluded, m)
+		}
+	}
+	linkIndex, dmac, smac, err = firstUplink(func(name string) bool { return excluded[name] })
+	if err != nil && onlyUnusable(err) {
+		return 0, nil, nil, fmt.Errorf("%w: %w", ErrNoFabricUplink, err)
+	}
+	return linkIndex, dmac, smac, err
+}
+
+// errUnusable marks an uplink that exists but cannot carry traffic now: it
+// has no carrier, its default gateway or only neighbor is not resolved, or it
+// has no default route and several neighbors, so its router is ambiguous.
+var errUnusable = errors.New("uplink unusable")
+
+// onlyUnusable reports whether every error joined in err marks an unusable
+// uplink, or no candidate at all, rather than a netlink failure that a retry
+// may clear.
+func onlyUnusable(err error) bool {
+	if errors.Is(err, errNoCandidates) {
+		return true
+	}
+	joined, ok := err.(interface{ Unwrap() []error })
+	if !ok {
+		return errors.Is(err, errUnusable)
+	}
+	for _, e := range joined.Unwrap() {
+		if !errors.Is(e, errUnusable) {
+			return false
+		}
+	}
+	return true
+}
+
+// publicSide returns the public interface galactic-cni names, after checking
+// the selection against the transport contract, or "" when none is named.
+func publicSide() (string, error) {
+	public, _, err := publicSet()
+	return public, err
+}
+
+// publicSet returns the public side's logical interface and the resolved
+// selection, or "" and a nil set when no public side is named.
+func publicSet() (string, *transport.Set, error) {
+	public, err := attach.PublicInterface("")
+	if err != nil || public == "" {
+		return "", nil, err
+	}
+	set, err := attach.SelectedSides()
+	if err != nil {
+		return "", nil, fmt.Errorf("resolve transport sides: %w", err)
+	}
+	sides := set.Side(transport.SidePublic)
+	if len(sides) == 0 {
+		return "", nil, fmt.Errorf("public interface %q did not resolve as the public side", public)
+	}
+	return sides[0].Interface, set, nil
+}
+
+// errNoCandidates is firstUplink's error when every resolved interface was
+// skipped.
+var errNoCandidates = errors.New("attach.ResolveInterfaces returned no candidate interfaces")
+
+// firstUplink returns the first interface attach.ResolveInterfaces lists,
+// skipping those skip reports, that has carrier and a resolved router.
+func firstUplink(skip func(name string) bool) (linkIndex int, dmac, smac net.HardwareAddr, err error) {
 	names, err := attach.ResolveInterfaces()
 	if err != nil {
 		return 0, nil, nil, fmt.Errorf("resolve SRv6/underlay-facing interface: %w", err)
 	}
-	if len(names) == 0 {
-		return 0, nil, nil, errors.New("attach.ResolveInterfaces returned no interfaces")
-	}
-
 	var errs []error
+	candidates := 0
 	for _, name := range names {
+		if skip != nil && skip(name) {
+			continue
+		}
+		candidates++
 		linkIndex, dmac, smac, err := resolveUplinkNeighbor(name)
 		if err == nil {
 			return linkIndex, dmac, smac, nil
 		}
 		errs = append(errs, err)
+	}
+	if candidates == 0 {
+		return 0, nil, nil, errNoCandidates
 	}
 	return 0, nil, nil, errors.Join(errs...)
 }
@@ -275,7 +397,7 @@ func resolveUplinkNeighbor(name string) (linkIndex int, dmac, smac net.HardwareA
 		return 0, nil, nil, fmt.Errorf("look up interface %q: %w", name, err)
 	}
 	if link.Attrs().RawFlags&unix.IFF_LOWER_UP == 0 {
-		return 0, nil, nil, fmt.Errorf("%s (an SRv6/underlay-facing interface) has no carrier", name)
+		return 0, nil, nil, fmt.Errorf("%w: %s (an SRv6/underlay-facing interface) has no carrier", errUnusable, name)
 	}
 	smac = link.Attrs().HardwareAddr
 	linkIndex = link.Attrs().Index
@@ -291,8 +413,8 @@ func resolveUplinkNeighbor(name string) (linkIndex int, dmac, smac net.HardwareA
 		}
 	}
 	notConverged := fmt.Errorf(
-		"no resolved neighbor found on %s (an SRv6/underlay-facing interface) -- the underlay hasn't converged yet",
-		name)
+		"%w: no resolved neighbor found on %s (an SRv6/underlay-facing interface) -- the underlay hasn't converged yet",
+		errUnusable, name)
 
 	gateways, err := defaultRouteGateways(linkIndex)
 	if err != nil {
@@ -316,8 +438,8 @@ func resolveUplinkNeighbor(name string) (linkIndex int, dmac, smac net.HardwareA
 	for _, n := range usable[1:] {
 		if n.HardwareAddr.String() != dmac.String() {
 			return 0, nil, nil, fmt.Errorf(
-				"%s (an SRv6/underlay-facing interface) has no IPv6 default route and resolved neighbors with "+
-					"different MAC addresses (%s, %s), so its router is ambiguous", name, dmac, n.HardwareAddr)
+				"%w: %s (an SRv6/underlay-facing interface) has no IPv6 default route and resolved neighbors with "+
+					"different MAC addresses (%s, %s), so its router is ambiguous", errUnusable, name, dmac, n.HardwareAddr)
 		}
 	}
 	return linkIndex, dmac, smac, nil
@@ -358,7 +480,8 @@ func defaultRouteGateways(linkIndex int) ([]net.IP, error) {
 
 // IsUplinkDefaultRoute reports whether r is an IPv6 default route in the main
 // table, the kind whose gateway resolveUplinkNeighbor picks as the uplink's
-// router. A route change matching it can move public_uplink_table's next hop.
+// router. A route change matching it can move the next hop in
+// public_uplink_table or fabric_uplink_table.
 func IsUplinkDefaultRoute(r netlink.Route) bool {
 	if r.Family != netlink.FAMILY_V6 || (r.Table != 0 && r.Table != unix.RT_TABLE_MAIN) {
 		return false

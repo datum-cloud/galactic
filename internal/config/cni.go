@@ -42,6 +42,17 @@ const (
 	// another node. Read only by galactic-cni init and run.
 	EnvCNIEBPFInterfacesByNode = "GALACTIC_CNI_EBPF_INTERFACES_BY_NODE"
 
+	// EnvCNIEBPFPublicInterface names which of the node's selected interfaces
+	// is its public side, where a DSR backend's reply leaves. A bare name
+	// applies to every node; entries "node=iface", separated by semicolons or
+	// newlines, set it for one node and override the bare name there. The
+	// interface must be in the node's EnvCNIEBPFInterfaces list, and the rest
+	// of that list is then the fabric side. Mode and VLAN ID are derived from
+	// the interface, never configured. Unset, every selected interface is
+	// unassigned and the reply leaves through the first one that has a
+	// neighbor.
+	EnvCNIEBPFPublicInterface = "GALACTIC_CNI_EBPF_PUBLIC_INTERFACE"
+
 	// EnvCNIEBPFFilterPriority overrides the tc priority the uSID datapath's
 	// ingress filter attaches at, the default being the highest tc allows. A
 	// cluster CNI may run its own programs on the same hook, and that default
@@ -341,6 +352,10 @@ type CNIConfig struct {
 	// same environment-over-conflist-over-default resolution as EgressShardSIDs,
 	// not a plain environment read at the call site.
 	EBPFInterfaces string
+
+	// EBPFPublicInterface is this node's public interface as the installer
+	// resolved it from EnvCNIEBPFPublicInterface: a bare name, or empty.
+	EBPFPublicInterface string
 }
 
 // NewCNIConfig creates a new CNI config resolver. Callers should invoke this
@@ -356,7 +371,7 @@ func (c *CNIConfig) Resolve(conflist *ConflistValues) {
 	var (
 		cnflistNode, cnflistKube, cnflistNS, cnflistLog, cnflistLevel string
 		cnflistShardSIDs, cnflistNAT64Prefix, cnflistEBPFIfaces       string
-		cnflistDANDir                                                 string
+		cnflistDANDir, cnflistEBPFPublic                              string
 	)
 	if conflist != nil {
 		cnflistNode = conflist.NodeName
@@ -368,6 +383,7 @@ func (c *CNIConfig) Resolve(conflist *ConflistValues) {
 		cnflistNAT64Prefix = conflist.NAT64Prefix
 		cnflistEBPFIfaces = conflist.EBPFInterfaces
 		cnflistDANDir = conflist.DANDir
+		cnflistEBPFPublic = conflist.EBPFPublicInterface
 	}
 
 	// NodeName: env > conflist > legacy fallback > (no default)
@@ -401,6 +417,9 @@ func (c *CNIConfig) Resolve(conflist *ConflistValues) {
 	// auto-detection, not an error.
 	c.EBPFInterfaces = resolveEnv(EnvCNIEBPFInterfaces, cnflistEBPFIfaces, "")
 
+	// No default: empty means no public side is named.
+	c.EBPFPublicInterface = resolveEnv(EnvCNIEBPFPublicInterface, cnflistEBPFPublic, "")
+
 	c.DANDir = resolveEnv(EnvCNIDANDir, cnflistDANDir, dan.DefaultDir)
 }
 
@@ -416,6 +435,8 @@ type ConflistValues struct {
 	NAT64Prefix     string
 	EBPFInterfaces  string
 	DANDir          string
+	// EBPFPublicInterface is the conflist's ebpf_public_interface.
+	EBPFPublicInterface string
 }
 
 // ParseEgressShardSIDs splits a comma-separated egress shard SID list into addresses,

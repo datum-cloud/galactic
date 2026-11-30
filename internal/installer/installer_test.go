@@ -210,6 +210,9 @@ func TestBootstrap(t *testing.T) {
 		t.Setenv(config.EnvCNIEgressShardSIDs, wantShardSIDs)
 		const wantEBPFIfaces = "eth1"
 		t.Setenv(config.EnvCNIEBPFInterfaces, wantEBPFIfaces)
+		// A per-node entry for this node, written to the conflist as a bare
+		// name the per-pod plugin can read without knowing the node.
+		t.Setenv(config.EnvCNIEBPFPublicInterface, "eth9;test-node=eth1")
 
 		err := Bootstrap(context.Background(), "test-node")
 		if err != nil {
@@ -249,6 +252,9 @@ func TestBootstrap(t *testing.T) {
 		}
 		if conflist.EBPFInterfaces != wantEBPFIfaces {
 			t.Errorf("expected ebpf_interfaces %s, got %s", wantEBPFIfaces, conflist.EBPFInterfaces)
+		}
+		if conflist.EBPFPublicInterface != wantEBPFIfaces {
+			t.Errorf("expected ebpf_public_interface %s, got %s", wantEBPFIfaces, conflist.EBPFPublicInterface)
 		}
 
 		// Verify kubeconfig written
