@@ -124,6 +124,15 @@ type NetworkGatewayReconciler struct {
 	// this node then reports too; see passHealthGate.
 	BackendHealth bool
 
+	// LocalDelivery reports whether this node's datapath delivers a flow
+	// whose backend is on this node: edge_lb recognizes the node's own uSIDs
+	// and usid_ingress is attached where edge_lb receives. It is asked on
+	// every status write, since galactic-cni may attach after the gateway
+	// starts. Nil means never. The gateway reports the answer in
+	// NetworkGateway status unless Disabled (reportsLocalDelivery), and core
+	// serves Edge listener backends on this node only while it does.
+	LocalDelivery func() bool
+
 	// EnsureIPv4Forwarding turns on the IPv4 forwarding the datapath's IPv4
 	// FIB lookups need. Each pass calls it before the engine loads any IPv4
 	// VIP, so a node that serves none never changes its IPv4 forwarding. It
@@ -449,6 +458,7 @@ func (r *NetworkGatewayReconciler) reconcileGateway(ctx context.Context, req ctr
 		r.drain.reset()
 		gwCopy := gw.DeepCopy()
 		gwCopy.Status.BackendHealthFiltering = r.BackendHealth
+		gwCopy.Status.LocalDelivery = r.reportsLocalDelivery()
 		setGatewayCondition(gwCopy, metav1.Condition{
 			Type:    bgpv1alpha1.ConditionTypeReady,
 			Status:  metav1.ConditionFalse,
@@ -469,6 +479,7 @@ func (r *NetworkGatewayReconciler) reconcileGateway(ctx context.Context, req ctr
 		)
 		gwCopy := gw.DeepCopy()
 		gwCopy.Status.BackendHealthFiltering = r.BackendHealth
+		gwCopy.Status.LocalDelivery = r.reportsLocalDelivery()
 		gwCopy.Status.ObservedGeneration = gw.Generation
 		gwCopy.Status.Capabilities = nil
 		setGatewayCondition(gwCopy, metav1.Condition{
@@ -583,6 +594,7 @@ func (r *NetworkGatewayReconciler) reconcileServingGateway(ctx context.Context, 
 
 	gwCopy := gw.DeepCopy()
 	gwCopy.Status.BackendHealthFiltering = r.BackendHealth
+	gwCopy.Status.LocalDelivery = r.reportsLocalDelivery()
 	gwCopy.Status.Capabilities = r.servingCapabilities(leaseSupport)
 	gwCopy.Status.ObservedGeneration = gw.Generation
 	ready := readyConditionFor(status, advErr)
@@ -682,6 +694,7 @@ func (r *NetworkGatewayReconciler) reconcileEngine(
 	if err != nil {
 		gwCopy := gw.DeepCopy()
 		gwCopy.Status.BackendHealthFiltering = r.BackendHealth
+		gwCopy.Status.LocalDelivery = r.reportsLocalDelivery()
 		setGatewayCondition(gwCopy, metav1.Condition{
 			Type:    bgpv1alpha1.ConditionTypeReady,
 			Status:  metav1.ConditionFalse,
@@ -879,6 +892,13 @@ func (r *NetworkGatewayReconciler) gatherRules(
 	}
 
 	return desired, outcomes, r.drain.settle(r.clock(), namespace, desired.Rules, live), nil
+}
+
+// reportsLocalDelivery is the status.localDelivery this node's gateway
+// writes: whether LocalDelivery says it delivers to backends on its own node,
+// and never while the gateway is Disabled.
+func (r *NetworkGatewayReconciler) reportsLocalDelivery() bool {
+	return !r.Disabled && r.LocalDelivery != nil && r.LocalDelivery()
 }
 
 // clock returns the current time from r.now, or time.Now when unset.

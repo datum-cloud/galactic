@@ -47,8 +47,9 @@ import (
 // The provider runs on edgeNode2. Remote delivery pins the VIP on the
 // transit router to edgeNode1, so the gateway that receives each packet is
 // not the backend's node; it must pass. Local delivery pins the VIP to
-// edgeNode2, the backend's own node; it records what happens, including the
-// gateway's drop counters, and does not fail the test. Negative egress sends
+// edgeNode2, the backend's own node, whose gateway hands each packet to its
+// own uplink's usid_ingress (#1526); it must pass too, and it records the
+// gateway's drop counters. Negative egress sends
 // from the listener to an internet address, which the backend's node must
 // drop and count.
 func TestListenerBackend(t *testing.T) {
@@ -149,22 +150,25 @@ func TestListenerBackend(t *testing.T) {
 				drops := p.l.gatewayDrops(t, p.node)
 				rule := p.l.rulePackets(t, p.node, f.vip)
 				for _, proto := range listenerProtocols {
+					eventually(t, 2*time.Minute, 2*time.Second, proto+" through "+p.node, func() (bool, error) {
+						err := p.request(f, proto)
+						return err == nil, err
+					})
 					answered := 0
-					var last error
 					for range listenerFlows {
 						if err := p.request(f, proto); err != nil {
-							last = err
+							t.Errorf("%s %s through the backend's own gateway: %v", f.name, proto, err)
 							continue
 						}
 						answered++
 					}
 					p.l.record(t, proto+" flows answered", fmt.Sprintf("%d/%d", answered, listenerFlows))
-					if last != nil {
-						p.l.record(t, proto+" last failure", last)
-					}
 				}
-				p.l.record(t, p.node+" rule packets",
-					p.l.rulePackets(t, p.node, f.vip)-rule)
+				after := p.l.rulePackets(t, p.node, f.vip)
+				p.l.record(t, p.node+" rule packets", after-rule)
+				if after <= rule {
+					t.Errorf("%s counted no packets for %s: another node served the VIP", p.node, f.vip)
+				}
 				p.l.record(t, p.node+" drops by reason", diffDrops(drops, p.l.gatewayDrops(t, p.node)))
 			})
 		}

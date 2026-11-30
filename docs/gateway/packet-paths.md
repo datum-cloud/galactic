@@ -255,9 +255,23 @@ forward half, so it has exactly one branch, not two. Replies are
    (`galactic_edge_neigh_fallbacks_total`), not as drops. Unlike the XDP
    path, they cross the node's netfilter FORWARD hook, as new flows from the
    node's own encapsulation source, so a host firewall that drops forwarded
-   traffic drops them too. The inner packet travels completely unmodified —
-   this is DSR's entire premise: no address or port rewriting and no checksum
-   touch anywhere.
+   traffic drops them too. A backend on the gateway's own node, one whose uSID
+   shares the first 64 bits (Block and Node ID) of the node's encapsulation
+   source, takes the same `XDP_PASS` without the lookup, which would only meet
+   the discard route for the node's own locator: the uplink's `usid_ingress`
+   claims the packet by that locator, decapsulates it, applies the backend's
+   VIP translation row and delivers it, as it does a packet from another
+   gateway. Those packets are counted in `local_deliveries`
+   (`galactic_edge_local_deliveries_total`), which counts the handoff;
+   `usid_ingress`'s per-VRF counters show the delivery. With
+   `GALACTIC_GATEWAY_LOCAL_DELIVERY` on (it is off by default), the gateway
+   reports `status.localDelivery` on its `NetworkGateway` while its encapsulation
+   source is its node's locator address and `usid_ingress` is attached to its
+   public interface (every member, for a bond), and core serves Edge listener
+   backends on its node only while it reports that and is `Ready`.
+
+   The inner packet travels completely unmodified, which is DSR's entire
+   premise: no address or port rewriting and no checksum touch anywhere.
 
 See `edgedsr.c`'s own header comment for the full byte-level walkthrough,
 including the `EDGE_BARRIER_VAR` eBPF-verifier bounds-narrowing workaround
