@@ -18,7 +18,7 @@ Performance and recovery targets are relative to the untagged baseline that [#14
 | L   | Containerlab with a tagged variant, run from `deploy/containerlab`, generic and native XDP on veth-backed bonds | Variant: [#1401](https://github.com/datum-cloud/galactic/issues/1401). Automation: [#1405](https://github.com/datum-cloud/galactic/issues/1405) |
 | H   | Hardware with the target NICs and bonds; named by the epic's open hardware decision                             | [#1406](https://github.com/datum-cloud/galactic/issues/1406)                                                                                    |
 
-[#1405](https://github.com/datum-cloud/galactic/issues/1405) adds one task target for the L rows, `task verify:vlan-transport`, taking a cell and row filter. Until it exists, [#1401](https://github.com/datum-cloud/galactic/issues/1401) records its commands with its evidence. The [baseline report](../../archive/benchmarks/vlan-transport-baseline-2026-11-30.md#lab-rows) lists those commands. They use the lab variant in `deploy/containerlab/scripts/vlan-transport.sh`, and no L row has run yet.
+`task verify:vlan-transport` in `deploy/containerlab` runs the L rows, taking a cell and row filter, and writes a row-by-row report ([README](../../../deploy/containerlab/README.md#acceptance-run)). It drives the lab variant in `deploy/containerlab/scripts/vlan-transport.sh`. No L row has run yet; [#1405](https://github.com/datum-cloud/galactic/issues/1405) runs them.
 
 ## Configuration cells
 
