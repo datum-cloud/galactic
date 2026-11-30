@@ -184,9 +184,7 @@ for site in "${SITES[@]}"; do
     [ -z "${only}" ] || [ "${only}" = "${gw}" ] || continue
     checked=$((checked + 1))
     read -r tr nexthop dev <<<"${UPLINK[${gw}]}"
-    # UPLINK_DEV=NODE=DEV,... overrides the transit-side device, for the
-    # tagged transport variant (vlan-transport.sh), where the link's addresses
-    # live on a VLAN netdevice rather than the bond.
+    # UPLINK_DEV: see the README's tagged transport variant section.
     dev=$(uplink_dev "${gw}" "${dev}")
     echo "--- ${site}: ${vip} through ${gw} (pinned on ${tr}) ---"
     transit "${tr}" ip -6 route replace "${vip}/128" via "${nexthop}" dev "${dev}"
