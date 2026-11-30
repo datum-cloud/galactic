@@ -55,6 +55,19 @@ func OpenPinnedPublicUplink(pinDir string) (*PublicUplink, io.Closer, error) {
 	return NewPublicUplink(usidmap.KernelTable{Map: m}), m, nil
 }
 
+// OpenPinnedFabricUplink opens fabric_uplink_table from its pinned path under
+// pinDir and returns a wrapper. The error wraps os.ErrNotExist on a datapath
+// that predates the map. See OpenPinnedEgressRouteTable for the pinning
+// convention and close contract.
+func OpenPinnedFabricUplink(pinDir string) (*PublicUplink, io.Closer, error) {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, prog.UsidMapFabricUplinkTable), nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("egressroutemap: open pinned map %q under %q: %w",
+			prog.UsidMapFabricUplinkTable, pinDir, err)
+	}
+	return NewFabricUplink(usidmap.KernelTable{Map: m}), m, nil
+}
+
 // OpenPinnedShardGroupTable opens egress_shard_groups from its pinned path
 // under pinDir and returns a table over it. See OpenPinnedEgressRouteTable for
 // the pinning convention and close contract.

@@ -30,6 +30,9 @@ const (
 	// logical interface, or two untagged sides share a physical member, so
 	// one side's hooks would overwrite the other's.
 	RuleSidesOverlap Rule = "sides_overlap"
+	// RulePublicNotSelected: the interface named as the public side is not
+	// one of the interfaces the component is pointed at.
+	RulePublicNotSelected Rule = "public_not_selected"
 )
 
 // ValidationError reports a side whose derived configuration breaks a rule of
