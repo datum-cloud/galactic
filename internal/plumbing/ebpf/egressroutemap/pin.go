@@ -112,14 +112,3 @@ func OpenPinnedShardGroupTable(pinDir string) (*ShardGroupTable, io.Closer, erro
 			prog.UsidMapEgressShardLocalGroups, pinDir, err)
 	}
 }
-
-// closers closes each of its members, joining their errors.
-type closers []io.Closer
-
-func (c closers) Close() error {
-	errs := make([]error, 0, len(c))
-	for _, m := range c {
-		errs = append(errs, m.Close())
-	}
-	return errors.Join(errs...)
-}

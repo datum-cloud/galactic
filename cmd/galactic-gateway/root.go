@@ -35,6 +35,7 @@ import (
 	"go.datum.net/galactic/internal/logging"
 	"go.datum.net/galactic/internal/metadata"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
+	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
 	"go.datum.net/galactic/internal/plumbing/sysctl"
 )
 
@@ -194,7 +195,7 @@ func runCmd(cfg *config.GatewayConfig) error {
 			},
 		}
 		gwDatapath, err = setupGatewayDatapath(ctx, cfg.PublicInterface, cfg.InternalInterfaces, encapSrc,
-			cfg.XDPAttach, ipv4, coverage)
+			xdpConfig{attach: cfg.XDPAttach, mode: cfg.XDPModeSetting}, ipv4, coverage)
 		if err != nil {
 			return fmt.Errorf("setup edge gateway eBPF datapath: %w", err)
 		}
@@ -203,7 +204,8 @@ func runCmd(cfg *config.GatewayConfig) error {
 		// is load-balanced here, but backend nodes can still send replies
 		// through it, which only edge_return lets past connection tracking.
 		turnOffDatapath(ctx, xdpdispatch.PinDir, xdpdispatch.SlotGatewayLB)
-		rp, err := setupReturnPath(ctx, cfg.InternalInterfaces, cfg.XDPAttach, ipv4, coverage)
+		rp, err := setupReturnPath(ctx, cfg.InternalInterfaces,
+			xdpConfig{attach: cfg.XDPAttach, mode: cfg.XDPModeSetting}, ipv4, coverage)
 		if err != nil {
 			return fmt.Errorf("setup edge gateway return path: %w", err)
 		}
@@ -365,6 +367,9 @@ func newRootCommand() *cobra.Command {
 	cmd.Flags().StringP("gateway-xdp-attach", "", config.GatewayXDPAttachDispatch,
 		"How the datapath reaches its interfaces' XDP hook: \"dispatch\" runs it from the node's shared, "+
 			"pinned XDP dispatcher, \"direct\" attaches it")
+	cmd.Flags().String(config.FlagXDPMode, xdpmode.SettingAutoValue,
+		"XDP attach mode for every Galactic XDP attachment on this host: \"auto\" decides from the NIC "+
+			"drivers, \"native\" or \"generic\" forces that mode; galactic-nat on the host must resolve the same")
 	cmd.Flags().Bool("gateway-datapath-enabled", true,
 		"Run the edge gateway datapath; false keeps the process up but attaches nothing and withdraws "+
 			"this node's VIP advertisements")
