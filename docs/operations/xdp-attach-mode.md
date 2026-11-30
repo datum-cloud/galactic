@@ -136,6 +136,27 @@ one. The new pod's dispatcher overwrites it, and the
 before. Roll out the release before setting `GALACTIC_XDP_MODE`, so every pod
 on the host makes a claim.
 
+## VLAN netdevices always use generic mode
+
+The host's mode applies to every interface except a VLAN netdevice. A VLAN
+netdevice always attaches in generic mode, whatever the host's mode or
+`GALACTIC_XDP_MODE`:
+
+- the kernel offers a VLAN netdevice no native XDP;
+- generic XDP on it runs after the kernel matched the frame's VLAN ID, so a
+  tagged transport side's hook sees only its own VLAN, whatever the parent's
+  receive VLAN offload.
+
+`galactic-gateway` and `galactic-nat` attach a tagged side's hooks there,
+directly or through the dispatcher, and skip the native support check for it.
+The rule depends only on the interface, so both components agree on it, and
+the [host-wide claim](#one-mode-per-host) is unchanged: it records the host's
+mode. A node whose sides are all untagged behaves exactly as before. See the
+[transport contract](../designs/vlan-transport/contract.md#logical-interface-to-hook-targets)
+for the hook placement and the transmit tagging, and its
+[measurement targets](../designs/vlan-transport/contract.md#measurement-and-recovery-targets)
+for the generic-mode cost on a native host.
+
 ## Attach, readiness and coverage
 
 - **No fallback between modes.** Every attach requests its mode explicitly
