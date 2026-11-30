@@ -268,7 +268,9 @@ forward half, so it has exactly one branch, not two. Replies are
    reports `status.localDelivery` on its `NetworkGateway` while its encapsulation
    source is its node's locator address and `usid_ingress` is attached to its
    public interface (every member, for a bond), and core serves Edge listener
-   backends on its node only while it reports that and is `Ready`.
+   backends on its node only while it reports that and is `Ready`. Its tag
+   handling on a tagged public interface is unqualified; see the
+   [transport contract](../designs/vlan-transport/contract.md#3-same-node-gateway-delivery).
 
    The inner packet travels completely unmodified, which is DSR's entire
    premise: no address or port rewriting and no checksum touch anywhere.
