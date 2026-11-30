@@ -151,6 +151,10 @@ func (t ebpfTransportTable) Keys() ([]uint32, error) {
 	return keys, iter.Err()
 }
 
+// syncTransportFn is how Start and Watch call SyncTransport, an override point
+// so tests can check the rows are written before usid_ingress attaches.
+var syncTransportFn = SyncTransport
+
 // SyncTransport writes transport_vlan_table for the attached interfaces from
 // the current interface selection, and returns the context written per
 // interface for logging.
