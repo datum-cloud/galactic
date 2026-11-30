@@ -88,7 +88,7 @@ case "${VT_SITE:-sjc}" in
 esac
 # Datapath images and kubectl live on the Kind nodes; the transit routers
 # have vtysh.
-kc() { docker exec "${CP}" kubectl -n "${NS}" "$@"; }
+kc() { kube_retry docker exec "${CP}" kubectl -n "${NS}" "$@"; }
 on() { local n="$1"; shift; echo "change: ${n}: $*"; docker exec "${n}" "$@"; }
 q() { local n="$1"; shift; docker exec "${n}" "$@"; }
 
