@@ -267,3 +267,32 @@ func TestEncapSourceIsNodeLocator(t *testing.T) {
 		})
 	}
 }
+
+// TestNodeLocatorCheck: a false answer is asked again only once the interval
+// has passed, so a router readable after startup turns local delivery on
+// without a restart, and a true answer is kept without asking again.
+func TestNodeLocatorCheck(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	answer, asked := false, 0
+	c := &nodeLocatorCheck{
+		interval: nodeLocatorRecheck,
+		now:      func() time.Time { return now },
+		check:    func() bool { asked++; return answer },
+	}
+	if c.holds() || asked != 1 {
+		t.Fatalf("first answer = true or asked %d times, want false after 1", asked)
+	}
+	answer = true
+	now = now.Add(nodeLocatorRecheck / 2)
+	if c.holds() || asked != 1 {
+		t.Errorf("asked again %d times before the interval passed", asked-1)
+	}
+	now = now.Add(nodeLocatorRecheck)
+	if !c.holds() || asked != 2 {
+		t.Errorf("answer after the interval = false or asked %d times, want true after 2", asked)
+	}
+	answer = false
+	if !c.holds() || asked != 2 {
+		t.Errorf("a true answer was asked again (%d) or dropped", asked)
+	}
+}

@@ -267,9 +267,10 @@ forward half, so it has exactly one branch, not two. Replies are
    `status.localDelivery` on its `NetworkGateway` while its encapsulation
    source is its node's locator address and `usid_ingress` is attached to its
    public interface (every member, for a bond), and core serves Edge listener
-   backends on its node only while it reports that and is `Ready`. The inner packet travels completely unmodified —
-   this is DSR's entire premise: no address or port rewriting and no checksum
-   touch anywhere.
+   backends on its node only while it reports that and is `Ready`.
+
+   The inner packet travels completely unmodified, which is DSR's entire
+   premise: no address or port rewriting and no checksum touch anywhere.
 
 See `edgedsr.c`'s own header comment for the full byte-level walkthrough,
 including the `EDGE_BARRIER_VAR` eBPF-verifier bounds-narrowing workaround

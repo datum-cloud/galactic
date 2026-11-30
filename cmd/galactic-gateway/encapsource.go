@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"sync"
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -153,9 +154,9 @@ func encapSourceFromRouters(ctx context.Context, reader client.Reader, nodeName 
 // the gateway reports LocalDelivery only when this holds.
 //
 // A derived source is the node's locator address by construction. A
-// configured one is compared against the BGPRouter targeting this node, read
-// once: one that differs, or a router not readable yet, reports false and is
-// logged, and the gateway goes on dropping local flows as before.
+// configured one is compared against the BGPRouter targeting this node: one
+// that differs, or a router not readable yet, reports false and is logged,
+// and nodeLocatorCheck asks again later.
 func encapSourceIsNodeLocator(
 	ctx context.Context, reader client.Reader, nodeName, configured, encapSrc string,
 ) bool {
@@ -196,4 +197,39 @@ func usidIngressAttached(iface string) bool {
 		return false
 	}
 	return true
+}
+
+// nodeLocatorRecheck is how often nodeLocatorCheck asks again while its answer
+// is false.
+const nodeLocatorRecheck = 30 * time.Second
+
+// nodeLocatorCheck answers encapSourceIsNodeLocator for the gateway's life,
+// since the gateway asks on every status write: it keeps a true answer, and
+// while the answer is false asks again at most every interval, so a router
+// that becomes readable after startup turns local delivery on without a
+// restart.
+type nodeLocatorCheck struct {
+	check    func() bool
+	interval time.Duration
+	now      func() time.Time
+
+	mu    sync.Mutex
+	ok    bool
+	asked time.Time
+}
+
+// holds reports the current answer, asking check when it is due.
+func (c *nodeLocatorCheck) holds() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ok {
+		return true
+	}
+	now := c.now()
+	if !c.asked.IsZero() && now.Sub(c.asked) < c.interval {
+		return false
+	}
+	c.asked = now
+	c.ok = c.check()
+	return c.ok
 }
