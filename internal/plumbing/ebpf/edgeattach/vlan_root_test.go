@@ -60,6 +60,9 @@ var (
 	vtOtherGW = netip.MustParseAddr("fd00:c::1")
 	vtFabGW   = netip.MustParseAddr("fd00:b::1")
 	vtFabNH   = netip.MustParseAddr("fd00:b::2")
+	// vtLocalUSID shares its first 64 bits with vtFabGW, the gateway's
+	// encapsulation source, which makes it a uSID on the gateway's own node.
+	vtLocalUSID = netip.MustParseAddr("fd00:b::a1b2")
 )
 
 // vtHostModes are the host modes each case runs in, as GALACTIC_XDP_MODE
@@ -92,6 +95,8 @@ type vtTopo struct {
 	// dispatch runs the programs from the node's XDP dispatcher slots
 	// instead of attaching them directly.
 	dispatch bool
+	// localBackend puts the VIP's only backend on the gateway's own node.
+	localBackend bool
 }
 
 type vtLab struct {
@@ -394,7 +399,7 @@ func (l *vtLab) load(topo vtTopo, mode xdpmode.Mode) error {
 	}
 	t.Cleanup(func() { _ = objs.Close() })
 	l.objs = &objs
-	if err := l.vip(); err != nil {
+	if err := l.vip(topo.localBackend); err != nil {
 		return err
 	}
 	sides := map[*ebpf.Program]string{l.objs.EdgeLb: l.pubLogical}
@@ -425,14 +430,18 @@ func (l *vtLab) load(topo vtTopo, mode xdpmode.Mode) error {
 	return vlanegress.Sync(l.objs.VlanEgress, lowers, ifindexes)
 }
 
-// vip loads one UDP VIP whose only backend is vtUSID.
-func (l *vtLab) vip() error {
+// vip loads one UDP VIP whose only backend is vtUSID, or vtLocalUSID on
+// this node.
+func (l *vtLab) vip(local bool) error {
 	if err := l.objs.EncapConfigTable.Put(uint32(0), edgeprog.EdgedsrEncapConfig{EncapSrc: vtFabGW.As16()}); err != nil {
 		return err
 	}
 	var backend edgeprog.EdgedsrVipValue
 	backend.BackendCount = 1
 	backend.Backends[0].Usid = vtUSID.As16()
+	if local {
+		backend.Backends[0].Usid = vtLocalUSID.As16()
+	}
 	key := edgeprog.EdgedsrVipKey{Proto: unix.IPPROTO_UDP, Port: vtSwap(vtPort), Vip: vtVIP.As16()}
 	if err := l.objs.VipTable.Put(key, backend); err != nil {
 		return err
@@ -550,6 +559,7 @@ func vtCapture(t *testing.T, ifindex int) int {
 type vtWire struct {
 	tags  []uint16
 	ether uint16
+	frame []byte
 }
 
 // vtAwait returns the first frame on fd containing marker within wait.
@@ -575,7 +585,7 @@ func vtAwait(t *testing.T, fd int, marker []byte, wait time.Duration) (vtWire, b
 		if ll, ok := from.(*unix.SockaddrLinklayer); ok && ll.Pkttype == unix.PACKET_OUTGOING {
 			continue
 		}
-		var w vtWire
+		w := vtWire{frame: append([]byte(nil), buf[:n]...)}
 		msgs, _ := unix.ParseSocketControlMessage(oob[:oobn])
 		for _, m := range msgs {
 			// struct tpacket_auxdata: status, len, snaplen (u32), mac, net,
@@ -799,6 +809,57 @@ func TestVLANTransport_ColdNeighborFallsBackInVLANContext(t *testing.T) {
 			}
 			if total == 0 {
 				t.Errorf("neigh_fallbacks = 0, want the request counted as a kernel fallback")
+			}
+		})
+	}
+}
+
+// TestVLANTransport_LocalDeliveryStaysOnThePublicVLAN covers same-node
+// delivery (GALACTIC_GATEWAY_LOCAL_DELIVERY) on a tagged public side. edge_lb
+// pushes the outer header and hands the packet to the kernel with XDP_PASS,
+// framed as it arrived. A capture on the public VLAN netdevice, which taps the
+// frame after its generic XDP hook, sees the encapsulated packet there with no
+// tag: the kernel continues it in the public VLAN's receive path, where
+// galactic-cni's usid_ingress on that VLAN netdevice claims it. The claim
+// itself belongs to usid_ingress and is not run here.
+func TestVLANTransport_LocalDeliveryStaysOnThePublicVLAN(t *testing.T) {
+	requireRoot(t)
+	for modeName, mode := range vtHostModes(t) {
+		t.Run(modeName, func(t *testing.T) {
+			l := newVTLab(t, vtTopo{pubTagged: true, fabTagged: true, localBackend: true}, mode)
+			var capture int
+			in(t, l.gw, func() error {
+				capture = vtCapture(t, mustIndex(l.pubLogical))
+				return nil
+			})
+			m := marker("local")
+			l.send(l.rtr, l.rtrLogical, vtFrame(l.gwPubMAC, vtClient, vtVIP, 40004, vtPort, m))
+			w, ok := vtAwait(t, capture, m, 2*time.Second)
+			if !ok {
+				t.Fatalf("the locally delivered packet never reached %s's receive path", l.pubLogical)
+			}
+			wantWire(t, "local delivery on the public VLAN", w)
+			const nexthdr, daddr = 14 + 6, 14 + 24
+			if got := netip.AddrFrom16([16]byte(w.frame[daddr : daddr+16])); w.frame[nexthdr] != 41 || got != vtLocalUSID {
+				t.Errorf("handed-up packet has next header %d to %s, want 41 to the local uSID %s",
+					w.frame[nexthdr], got, vtLocalUSID)
+			}
+			if !bytes.Equal(w.frame[0:6], l.gwPubMAC) {
+				t.Errorf("handed-up packet's destination MAC %x, want the gateway's %s", w.frame[0:6], l.gwPubMAC)
+			}
+			var delivered []uint64
+			if err := l.objs.LocalDeliveries.Lookup(uint32(0), &delivered); err != nil {
+				t.Fatalf("read local_deliveries: %v", err)
+			}
+			var total uint64
+			for _, v := range delivered {
+				total += v
+			}
+			if total != 1 {
+				t.Errorf("local_deliveries = %d, want 1", total)
+			}
+			if _, ok := vtAwait(t, l.nhCap, m, 300*time.Millisecond); ok {
+				t.Errorf("the locally delivered packet also left through the fabric")
 			}
 		})
 	}

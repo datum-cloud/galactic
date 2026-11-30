@@ -15,6 +15,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"github.com/vishvananda/netlink"
 	"go.miloapis.com/instrumentation/metrics"
 
 	"go.datum.net/galactic/internal/config"
@@ -322,14 +323,21 @@ func syncVLANEgress(m *ebpf.Map, publicInterface string, internalInterfaces []st
 	if !logSides {
 		return
 	}
-	for i, ifindex := range ifindexes {
+	for i, name := range names {
+		if name == "" {
+			continue
+		}
 		side := "internal"
-		if publicInterface != "" && i == 0 {
+		if i == 0 {
 			side = "public"
 		}
-		if lower, vid, ok := lowers.VLANLower(ifindex); ok {
+		l, err := netlink.LinkByName(name)
+		if err != nil {
+			continue
+		}
+		if lower, vid, ok := lowers.VLANLower(l.Attrs().Index); ok {
 			slog.Info("Edge gateway side is tagged; its XDP hook runs in generic mode on the VLAN device",
-				"side", side, "ifindex", ifindex, "vlanID", vid, "lowerIfindex", lower)
+				"side", side, "interface", name, "vlanID", vid, "lowerIfindex", lower)
 		}
 	}
 }
