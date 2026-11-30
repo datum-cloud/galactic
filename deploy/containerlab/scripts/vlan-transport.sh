@@ -15,6 +15,7 @@
 #   vlan-transport.sh plan CELL [logical|parent]    print what apply would change; needs no lab
 #   vlan-transport.sh apply CELL [logical|parent]   cells in ../resources/vlan-transport/cells.env
 #   vlan-transport.sh revert                        back to C1 with the saved Galactic settings
+#   vlan-transport.sh repair                        put every transport address back on its bond, with no saved state
 #   vlan-transport.sh status                        what is applied now
 #   vlan-transport.sh offload on|off                VLAN offloads on every transport member
 #   vlan-transport.sh csum on|off                   transmit checksum offload on every transport member
@@ -177,6 +178,18 @@ side_apply() {
   echo "${logical} ${parent}" >&3
 }
 
+# addr_home END: move the end's addresses from its first member back to
+# its bond. An untagged side on a plain NIC parent holds them on the member
+# itself, which no VLAN netdevice marks; on tr2 they are in FRR's running
+# configuration, so re-enslaving the member alone leaves the side with none.
+addr_home() {
+  local -n h="$1"
+  local n="${h[0]}" bond="${h[1]}" member="${h[2]}" v6="${h[3]}" v4="${h[4]}"
+  if q "${n}" ip -o addr show dev "${member}" 2>/dev/null | grep -qwF "${v6%/*}"; then
+    addr_move "${n}" "${member}" "${bond}" "${v6}" "${v4}"
+  fi
+}
+
 # side_revert END: remove any VLAN and re-bond, moving the addresses home.
 side_revert() {
   local -n e="$1"
@@ -189,6 +202,7 @@ side_revert() {
         ;;
     esac
   done
+  addr_home "$1"
   if ! q "${n}" ip -o link show dev "${member}" | grep -q " master ${bond} "; then
     if [ "${n}" = "${TR}" ]; then
       on "${n}" /opt/lab/mkbond.sh "${bond}" "${member}"
@@ -672,7 +686,9 @@ cmd_capture_stop() {
   sleep 1
   for c in "${CAPS[@]}"; do
     read -r n i role <<<"${c}"
-    q "${n}" sh -c "pkill -INT -f 'tcpdump -i ${i} -nn -e -s 128 -w /tmp/vt-${name}-${i}.pcap' || true"
+    # The bracket keeps the pattern from matching this sh -c itself, which
+    # pkill would otherwise interrupt before it stops tcpdump.
+    q "${n}" sh -c "pkill -INT -f '[t]cpdump -i ${i} -nn -e -s 128 -w /tmp/vt-${name}-${i}.pcap' || true"
   done
   sleep 1
   for c in "${CAPS[@]}"; do
@@ -717,6 +733,7 @@ case "${1:-}" in
   plan) shift; cmd_plan "$@" ;;
   apply) shift; cmd_apply "$@" ;;
   revert) cmd_revert ;;
+  repair) for end in PUB_PEER PUB_EDGE FAB_EDGE FAB_PEER; do side_revert "${end}"; done ;;
   status) cmd_status ;;
   offload) shift; cmd_offload "$@" ;;
   csum) shift; cmd_csum "$@" ;;
@@ -725,5 +742,5 @@ case "${1:-}" in
   capture-stop) shift; cmd_capture_stop "$@" ;;
   tenant-capture-start) shift; cmd_tenant_capture_start "$@" ;;
   tenant-capture-stop) shift; cmd_tenant_capture_stop "$@" ;;
-  *) sed -n '2,44p' "$0"; exit 2 ;;
+  *) sed -n '2,45p' "$0"; exit 2 ;;
 esac
