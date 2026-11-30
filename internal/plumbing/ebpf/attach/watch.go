@@ -93,7 +93,7 @@ func (w *Watcher) syncTransport(attached []string) {
 	if w == nil || w.transport == nil {
 		return
 	}
-	written, err := SyncTransport(w.transport, attached)
+	written, err := syncTransportFn(w.transport, attached)
 	if err != nil {
 		slog.Warn("attach: write transport VLAN context failed, retrying on the next re-evaluation", "err", err)
 	}

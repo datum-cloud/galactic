@@ -357,11 +357,12 @@ func expandBondSlaves(names []string) ([]string, error) {
 // The parent's slaves are what get added, not the parent itself, since
 // attaching to a bond master is inert for the same reason.
 //
-// The tag is handled in the datapath, not here. NICs that strip it in hardware
-// leave the frame at tc with ethertype IPv6 and the VLAN id in skb metadata,
-// which usid_ingress pops before redirecting. A deployment whose NICs leave the
-// tag in packet data would additionally need 802.1Q parsing, which the datapath
-// does not have.
+// The tag is handled in the datapath, not here. The kernel moves a single
+// 802.1Q tag into skb metadata (vlan_tci) before tc ingress runs on the parent
+// or a bond member, whether the NIC stripped it or left it in the frame, so
+// usid_ingress checks it against transport_vlan_table and pops it after
+// decapsulation. Only an 802.1ad outer tag or a second tag stays in packet
+// data, and usid_ingress does not claim those frames.
 func vlanBondMaster(link netlink.Link) netlink.Link {
 	if link.Type() != vlanLinkType {
 		return nil
