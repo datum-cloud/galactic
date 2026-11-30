@@ -34,7 +34,11 @@ SW=clab-${LAB}-vtsw
 TR=clab-${LAB}-tr2
 EDGE=sjc-worker2
 COMPUTE=sjc-worker
-IMAGE=${VT_SWITCH_IMAGE:-kindest/node:galactic}
+# The transit routers' image: it has iproute2 with XDP object loading,
+# tcpdump and the python3 the injection rows need, which the Kind node
+# image lacks.
+IMAGE=${VT_SWITCH_IMAGE:-fabric-router:latest}
+MKBOND="${SCRIPT_DIR}/../group_files/common/mkbond.sh"
 XDP_OBJ="${SCRIPT_DIR}/../node_files/common/xdp-passthrough.o"
 BOND_MODE=${BOND_MODE:-802.3ad}
 
@@ -56,14 +60,14 @@ vid_ok() {
   fi
 }
 
-# mkbond NODE: build bondsw from MEMBERS in BOND_MODE with the lab's bond
-# helper, baked into the Kind node image the switch also runs.
+# mkbond NODE PATH A B: build bondsw from A and B in BOND_MODE with the
+# lab's bond helper at PATH on NODE.
 mkbond() {
-  local n="$1" a="$2" b="$3"
+  local n="$1" helper="$2" a="$3" b="$4"
   if ! q "${n}" ip link show dev bondsw >/dev/null 2>&1 && [ "${BOND_MODE}" != 802.3ad ]; then
     on "${n}" ip link add bondsw type bond mode "${BOND_MODE}" miimon 100
   fi
-  on "${n}" /galactic/scripts/mkbond.sh bondsw "${a}" "${b}"
+  on "${n}" "${helper}" bondsw "${a}" "${b}"
 }
 
 cmd_plan() {
@@ -99,8 +103,9 @@ cmd_up() {
     fi
     on "${n}" ip link set dev "${i}" up
   done
-  mkbond "${EDGE}" vtsw1 vtsw2
-  mkbond "${SW}" e1 e2
+  docker cp "${MKBOND}" "${SW}:/mkbond.sh" >/dev/null
+  mkbond "${EDGE}" /galactic/scripts/mkbond.sh vtsw1 vtsw2
+  mkbond "${SW}" /mkbond.sh e1 e2
 
   docker cp "${XDP_OBJ}" "${SW}:/xdp-passthrough.o" >/dev/null
   for i in e1 e2; do
