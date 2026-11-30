@@ -34,6 +34,14 @@ const (
 	// ambiguous.
 	EnvCNIEBPFInterfaces = "GALACTIC_CNI_EBPF_INTERFACES"
 
+	// EnvCNIEBPFInterfacesByNode gives individual nodes their own
+	// EnvCNIEBPFInterfaces list: entries separated by semicolons or newlines,
+	// each "node=iface[,iface...]". A listed node's entry replaces the
+	// cluster-wide list; other nodes keep it. It lets one DaemonSet name a
+	// tagged transport side where the same interface plays a different side on
+	// another node. Read only by galactic-cni init and run.
+	EnvCNIEBPFInterfacesByNode = "GALACTIC_CNI_EBPF_INTERFACES_BY_NODE"
+
 	// EnvCNIEBPFFilterPriority overrides the tc priority the uSID datapath's
 	// ingress filter attaches at, the default being the highest tc allows. A
 	// cluster CNI may run its own programs on the same hook, and that default

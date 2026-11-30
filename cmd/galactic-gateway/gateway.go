@@ -15,7 +15,6 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
-	"github.com/vishvananda/netlink"
 	"go.miloapis.com/instrumentation/metrics"
 
 	"go.datum.net/galactic/internal/config"
@@ -29,6 +28,7 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xmitdrops"
 	"go.datum.net/galactic/internal/plumbing/sysctl"
+	"go.datum.net/galactic/internal/plumbing/transport"
 )
 
 // gatewayDatapathKeepAlive holds the loaded objects and every attached link for
@@ -297,7 +297,7 @@ func installGateway(
 		missing = append(missing, returnSet.reconcile(ctx, returnTargets)...)
 	}
 	coverage.set(missing)
-	syncVLANEgress(objs.VlanEgress, publicInterface, internalInterfaces, true)
+	syncVLANEgress(objs.VlanEgress, publicInterface, internalInterfaces)
 	go watchTargets(ctx, publicInterface, internalInterfaces, publicSet, returnSet, coverage, ipv4, objs.VlanEgress)
 
 	return nil
@@ -309,38 +309,30 @@ func installGateway(
 // its lower device with that side's tag pushed in XDP, since a native redirect
 // to a VLAN netdevice transmits nothing. A side that cannot be resolved keeps
 // no row and is reported; the attachment itself reports a missing interface.
-// logSides logs each tagged side, which startup does once.
-func syncVLANEgress(m *ebpf.Map, publicInterface string, internalInterfaces []string, logSides bool) {
-	names := append([]string{publicInterface}, internalInterfaces...)
-	lowers, ifindexes, err := vlanegress.FromNetlink(names)
+//
+// Every call publishes the derived sides through gatewayTransport: the first
+// logs each side's mode, VLAN ID, parent and members, later ones log and count
+// what changed, such as a VLAN recreated with a new ifindex.
+func syncVLANEgress(m *ebpf.Map, publicInterface string, internalInterfaces []string) {
+	set, ifindexes, err := vlanegress.Resolve(
+		vlanegress.Side{Side: transport.SidePublic, Names: []string{publicInterface}},
+		vlanegress.Side{Side: transport.SideFabric, Names: internalInterfaces},
+	)
 	if err != nil {
+		gatewayTransport.Fail(err)
 		slog.Warn("Cannot resolve every edge gateway interface for VLAN egress; routes through the ones "+
 			"left out are redirected to the VLAN device as the FIB names it", "err", err)
 	}
-	if err := vlanegress.Sync(m, lowers, ifindexes); err != nil {
+	if err := vlanegress.Sync(m, set, ifindexes); err != nil {
 		slog.Warn("Cannot update the edge gateway's VLAN egress map", "err", err)
 	}
-	if !logSides {
-		return
-	}
-	for i, name := range names {
-		if name == "" {
-			continue
-		}
-		side := "internal"
-		if i == 0 {
-			side = "public"
-		}
-		l, err := netlink.LinkByName(name)
-		if err != nil {
-			continue
-		}
-		if lower, vid, ok := lowers.VLANLower(l.Attrs().Index); ok {
-			slog.Info("Edge gateway side is tagged; its XDP hook runs in generic mode on the VLAN device",
-				"side", side, "interface", name, "vlanID", vid, "lowerIfindex", lower)
-		}
+	if set != nil {
+		gatewayTransport.Observe(set)
 	}
 }
+
+// gatewayTransport publishes the gateway's derived transport sides.
+var gatewayTransport = transport.NewTracker("galactic-gateway")
 
 // targetSet keeps one of the gateway's programs on a set of interfaces and
 // reports the ones it does not cover: xdpattach.Set in direct mode,
@@ -612,7 +604,7 @@ func watchTargets(ctx context.Context, publicInterface string, internalInterface
 	publicSet, returnSet targetSet, coverage *datapathCoverage, ipv4 *ipv4Forwarding, vlanEgress *ebpf.Map,
 ) {
 	xdpattach.OnNetlinkChange(ctx, func() {
-		syncVLANEgress(vlanEgress, publicInterface, internalInterfaces, false)
+		syncVLANEgress(vlanEgress, publicInterface, internalInterfaces)
 		var (
 			targets []string
 			err     error
