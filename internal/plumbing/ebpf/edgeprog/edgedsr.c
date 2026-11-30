@@ -111,6 +111,8 @@ static long (*bpf_redirect)(__u32 ifindex, __u64 flags) = (void *) BPF_FUNC_redi
 #define EDGE_AF_INET6 10
 #define EDGE_ETH_P_IP 0x0800
 #define EDGE_ETH_P_IPV6 0x86DD
+#define EDGE_ETH_P_8021Q 0x8100
+#define EDGE_VLAN_HLEN 4
 #define EDGE_IPPROTO_ICMP 1
 #define EDGE_IPPROTO_IPIP 4 // the pushed outer header's Next Header for an IPv4 packet
 #define EDGE_IPPROTO_TCP 6
@@ -459,6 +461,30 @@ struct {
 	__type(key, __u32);
 	__type(value, struct icmp_bucket);
 } icmp_rate_bucket SEC(".maps");
+
+// struct vlan_egress_value is vlan_egress's value: the device a VLAN
+// netdevice sits on and its 802.1Q VLAN ID, host order.
+struct vlan_egress_value {
+	__u32 lower_ifindex;
+	__u16 vid;
+	__u16 pad;
+};
+
+// vlan_egress maps the VLAN netdevice of each tagged transport side this
+// gateway uses to its lower device and VLAN ID. The control plane fills it
+// from netlink (internal/plumbing/ebpf/vlanegress); nothing here writes it.
+//
+// bpf_fib_lookup names the VLAN netdevice for a route through it, and a native
+// XDP redirect to a VLAN netdevice drops every frame, since a VLAN netdevice
+// has no ndo_xdp_xmit. leave_via therefore pushes the tag itself and leaves
+// through the lower device. A VLAN netdevice missing here is redirected to as
+// the FIB named it, as before.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 64);
+	__type(key, __u32);
+	__type(value, struct vlan_egress_value);
+} vlan_egress SEC(".maps");
 
 // The node's XDP dispatcher (internal/plumbing/ebpf/xdpdispatch). edge_lb and
 // edge_return run from its gateway slots, and a packet either does not claim
@@ -813,6 +839,27 @@ static EDGE_ALWAYS_INLINE int push_outer_header(struct xdp_md *ctx, const __u8 s
 	return 0;
 }
 
+// push_vlan_tag inserts one 802.1Q header carrying vid between the Ethernet
+// addresses and the EtherType, which then describes the payload as before.
+static EDGE_ALWAYS_INLINE int push_vlan_tag(struct xdp_md *ctx, __u16 vid)
+{
+	if (bpf_xdp_adjust_head(ctx, -EDGE_VLAN_HLEN) != 0)
+		return -1;
+	void *data = (void *) (long) ctx->data;
+	void *data_end = (void *) (long) ctx->data_end;
+	if (data + sizeof(struct edge_ethhdr) + EDGE_VLAN_HLEN > data_end)
+		return -1;
+	// Move both MAC addresses forward over the new four bytes; the old
+	// EtherType stays where it is and becomes the tag's encapsulated type.
+	__builtin_memmove(data, data + EDGE_VLAN_HLEN, 12);
+	__u8 *tag = (__u8 *) data + 12;
+	tag[0] = EDGE_ETH_P_8021Q >> 8;
+	tag[1] = EDGE_ETH_P_8021Q & 0xff;
+	tag[2] = (vid >> 8) & 0x0f;
+	tag[3] = vid & 0xff;
+	return 0;
+}
+
 // leave_via turns a resolved egress interface into this packet's verdict, for a
 // packet whose Ethernet header resolve_fib_and_write_eth has already written.
 //
@@ -825,6 +872,15 @@ static EDGE_ALWAYS_INLINE int push_outer_header(struct xdp_md *ctx, const __u8 s
 // counts that as a failure. XDP_TX is kept for the case where it is actually
 // correct, the route egressing the ingress interface, where it is also the
 // cheaper verdict.
+//
+// An egress interface in vlan_egress is a tagged side's VLAN netdevice: the
+// packet leaves through its lower device carrying exactly that side's tag,
+// pushed here (push_vlan_tag). The frame has no tag of its own at this point:
+// every hook sees untagged data, a tagged side's hook running on the VLAN
+// netdevice after the kernel removed the tag. Where the route egresses the
+// ingress interface itself, XDP_TX needs no tag push: only a generic hook on
+// a VLAN netdevice can see that, and its transmit goes through the VLAN
+// netdevice, which inserts the tag.
 static EDGE_ALWAYS_INLINE int leave_via(struct xdp_md *ctx, __u32 egress_ifindex,
 					 struct vip_stats_value *stats)
 {
@@ -834,6 +890,18 @@ static EDGE_ALWAYS_INLINE int leave_via(struct xdp_md *ctx, __u32 egress_ifindex
 	}
 	if (egress_ifindex == ctx->ingress_ifindex)
 		return XDP_TX;
+
+	struct vlan_egress_value *vlan = bpf_map_lookup_elem(&vlan_egress, &egress_ifindex);
+	if (vlan) {
+		__u32 lower = vlan->lower_ifindex;
+		if (push_vlan_tag(ctx, vlan->vid) != 0) {
+			count_claimed_drop(DROP_REASON_ADJUST_HEAD_FAILED, stats);
+			return XDP_DROP;
+		}
+		if (lower == ctx->ingress_ifindex)
+			return XDP_TX;
+		egress_ifindex = lower;
+	}
 
 	if (bpf_redirect(egress_ifindex, 0) != XDP_REDIRECT) {
 		count_claimed_drop(DROP_REASON_REDIRECT_FAILED, stats);

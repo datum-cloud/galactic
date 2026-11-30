@@ -24,6 +24,7 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/natattach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natmap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natprog"
+	"go.datum.net/galactic/internal/plumbing/ebpf/vlanegress"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpattach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
@@ -85,6 +86,10 @@ type natDatapath struct {
 	// resolveErrors counts watchUplinks' failed re-resolutions, which keep
 	// the previous coverage. Nil counts nothing.
 	resolveErrors prometheus.Counter
+
+	// vlanEgress is nat.c's vlan_egress, which syncVLANEgress keeps in step
+	// with the resolved uplinks. Nil skips it.
+	vlanEgress *ebpf.Map
 }
 
 // Attached reports whether startup completed its load and attach pass. It is
@@ -344,6 +349,8 @@ func setupNatDatapath(ctx context.Context, cfg *config.NATConfig,
 	// translating established flows until the first reconcile re-derives it
 	// from the EgressShard spec -- or clears it, if that shard is gone.
 	d.shardConfig = natmap.NewShardConfigTable(natmap.KernelTable{Map: objs.ShardConfigTable})
+	d.vlanEgress = objs.VlanEgress
+	d.syncVLANEgress(uplinks, true)
 
 	var (
 		set         *xdpattach.Set
@@ -396,6 +403,35 @@ func setupNatDatapath(ctx context.Context, cfg *config.NATConfig,
 	d.attached = true
 	go d.watchUplinks(ctx, cfg.UplinkInterfaces, coverageFor(ctx, set, dispatchSet), onCoverage)
 	return d, nil
+}
+
+// syncVLANEgress fills nat.c's vlan_egress from the resolved uplinks: every
+// one that is a VLAN netdevice, a tagged uplink, gets a row naming its lower
+// device and VLAN ID. A translated packet whose route leaves through it is
+// then sent through the lower device with that tag pushed in XDP, since a
+// native redirect to a VLAN netdevice transmits nothing. logSides logs each
+// tagged uplink, which startup does once.
+func (d *natDatapath) syncVLANEgress(uplinks []string, logSides bool) {
+	if d.vlanEgress == nil {
+		return
+	}
+	lowers, ifindexes, err := vlanegress.FromNetlink(uplinks)
+	if err != nil {
+		slog.Warn("Cannot resolve every uplink for VLAN egress; routes through the ones left out are "+
+			"redirected to the VLAN device as the FIB names it", "err", err)
+	}
+	if err := vlanegress.Sync(d.vlanEgress, lowers, ifindexes); err != nil {
+		slog.Warn("Cannot update the egress translation VLAN egress map", "err", err)
+	}
+	if !logSides {
+		return
+	}
+	for _, ifindex := range ifindexes {
+		if lower, vid, ok := lowers.VLANLower(ifindex); ok {
+			slog.Info("Uplink is tagged; its XDP hook runs in generic mode on the VLAN device",
+				"ifindex", ifindex, "vlanID", vid, "lowerIfindex", lower)
+		}
+	}
 }
 
 // registerUplinkQueueStats exports the per-queue receive counters of every
@@ -531,6 +567,7 @@ func (d *natDatapath) watchUplinks(ctx context.Context, override []string, cover
 			}
 			return
 		}
+		d.syncVLANEgress(uplinks, false)
 		ready := d.adoptUplinks(uplinks)
 
 		missing := uncovered(uplinks, cover(ready))
