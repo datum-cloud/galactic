@@ -39,6 +39,16 @@ exits. It first detaches an idle dispatcher from its interfaces, and refuses
 to start while another datapath's slot is live there. See
 [Sharing the XDP hook](packet-paths.md#sharing-the-xdp-hook-xdpdispatch).
 
+A tagged (802.1Q) transport side is configured by naming its VLAN netdevice,
+such as `bond0.101`, in `GALACTIC_GATEWAY_PUBLIC_INTERFACE` or
+`GALACTIC_GATEWAY_INTERNAL_INTERFACES`. Its XDP hook then runs on that VLAN
+netdevice in generic mode, whatever `GALACTIC_XDP_MODE` selects for the rest
+of the host, and a reply or encapsulated packet routed through it leaves
+through the VLAN's parent with exactly that side's tag. The
+[XDP attach mode guide](../operations/xdp-attach-mode.md#vlan-netdevices-always-use-generic-mode)
+and the [transport contract](../designs/vlan-transport/contract.md#logical-interface-to-hook-targets)
+give the details. Name the parent instead and the side runs untagged.
+
 `GALACTIC_XDP_MODE` has no `GALACTIC_GATEWAY` prefix. `galactic-nat` reads the
 same name, and both must resolve the same mode on a host. `auto` decides native
 or generic from the host's NIC drivers, and `native` or `generic` forces that
