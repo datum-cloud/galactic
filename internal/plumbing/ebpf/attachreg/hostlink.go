@@ -94,8 +94,9 @@ func RegisterHostLink(pinDir string, vrfTableID uint32, ifindex uint32, ifname s
 	// uplink, and an edge node with no CNI attachment has nothing else that
 	// writes the row first: CNI ADD never runs there and the datapath repair
 	// skips a node with no CNI attachment. Non-fatal, as on ADD, because
-	// resolving it needs a converged underlay neighbor; the uplink watch in
-	// galactic-cni keeps the row current once it exists.
+	// resolving it needs a converged underlay neighbor: galactic-edge
+	// registers every link again on each resync, which retries it, and once
+	// the row exists the uplink watch in galactic-cni keeps it current.
 	if err := registerPublicUplink(pinDir); err != nil {
 		slog.Warn("Could not register this node's public uplink; a listener's VIP replies are dropped until it is",
 			"interface", ifname, "err", err)
