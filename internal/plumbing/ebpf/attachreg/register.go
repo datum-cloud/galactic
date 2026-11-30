@@ -199,14 +199,20 @@ func RegisterDatapath(pinDir string, r Registration) (registered bool, err error
 			"egress routing will fail open until this succeeds", "err", err)
 	}
 
-	// Register this node's fabric-uplink next hop. Same per-node,
-	// redo-on-every-ADD, non-fatal shape as registerNodeSourceAddress above,
-	// for the same reason: resolving it needs a converged underlay neighbor.
-	// usid_egress falls through to egress_route_table while the entry is
-	// absent.
+	// Register where a DSR reply leaves, and this node's fabric next hop.
+	// Same per-node, redo-on-every-ADD, non-fatal shape as
+	// registerNodeSourceAddress above, for the same reason: resolving either
+	// needs a converged neighbor. usid_egress falls through to
+	// egress_route_table while the public entry is absent, and a
+	// private-service tunnel uses the public entry while the fabric one is.
 	if err := registerPublicUplink(pinDir); err != nil {
 		slog.Warn("ADD: could not register this node's own public uplink; "+
 			"a DSR backend's VIP-sourced reply traffic will fail open to egress_route_table until this succeeds",
+			"err", err)
+	}
+	if err := registerFabricUplink(pinDir); err != nil {
+		slog.Warn("ADD: could not register this node's own fabric uplink; "+
+			"private-service tunnel traffic leaves through the public uplink's next hop until this succeeds",
 			"err", err)
 	}
 
@@ -321,10 +327,11 @@ func registerNodeSourceAddress(pinDir, locator string, nodeID int32) error {
 	return nodeSrc.Set(addr)
 }
 
-// registerPublicUplink resolves this node's fabric-uplink next hop and writes
-// it into the public_uplink_table pinned under pinDir: where usid_egress
-// redirects a DSR backend's VIP-sourced reply once apply_vip_xlat has
-// rewritten its source, bypassing egress_route_table's NAT66 default.
+// registerPublicUplink resolves the next hop a DSR reply leaves through
+// (srv6.ResolvePublicUplink) and writes it into the public_uplink_table pinned
+// under pinDir: where usid_egress redirects a DSR backend's VIP-sourced reply
+// once apply_vip_xlat has rewritten its source, bypassing egress_route_table's
+// NAT66 default.
 func registerPublicUplink(pinDir string) error {
 	linkIndex, dmac, smac, err := srv6.ResolvePublicUplink()
 	if err != nil {
@@ -335,6 +342,32 @@ func registerPublicUplink(pinDir string) error {
 		return fmt.Errorf("open pinned public_uplink_table: %w", err)
 	}
 	defer func() { _ = closer.Close() }()
+	return uplink.Set(linkIndex, dmac, smac)
+}
+
+// registerFabricUplink resolves this node's fabric next hop
+// (srv6.ResolveFabricUplink) and writes it into the fabric_uplink_table pinned
+// under pinDir, where a private-service tunnel packet leaves. A datapath that
+// predates the map is left alone: it sends those packets to the public
+// uplink's next hop, as it always has.
+func registerFabricUplink(pinDir string) error {
+	uplink, closer, err := egressroutemap.OpenPinnedFabricUplink(pinDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open pinned fabric_uplink_table: %w", err)
+	}
+	defer func() { _ = closer.Close() }()
+	linkIndex, dmac, smac, err := srv6.ResolveFabricUplink()
+	if errors.Is(err, srv6.ErrNoFabricUplink) {
+		if _, noneErr := uplink.SetNone(); noneErr != nil {
+			return errors.Join(err, noneErr)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("resolve fabric uplink: %w", err)
+	}
 	return uplink.Set(linkIndex, dmac, smac)
 }
 
