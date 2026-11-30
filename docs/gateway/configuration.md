@@ -11,23 +11,24 @@ flags, or a combination of both (CLI flags take precedence), with the
 
 Logging takes `--log-level` (`LOG_LEVEL`), without the `GALACTIC_GATEWAY` prefix and the standard `--zap-*` flags; see [Logging](../observability/logging.md).
 
-| Option               | Environment Variable                    | CLI Flag                         | Default     | Required              |
-| -------------------- | --------------------------------------- | -------------------------------- | ----------- | --------------------- |
-| Node name            | `GALACTIC_GATEWAY_NODE_NAME`            | `--node-name`, `-n`              | —           | Yes                   |
-| Public interface     | `GALACTIC_GATEWAY_PUBLIC_INTERFACE`     | `--gateway-public-interface`     | —           | While enabled         |
-| SRv6 address         | `GALACTIC_GATEWAY_SRV6_ADDRESS`         | `--gateway-srv6-address`         | Derived     | No                    |
-| Internal interfaces  | `GALACTIC_GATEWAY_INTERNAL_INTERFACES`  | `--gateway-internal-interfaces`  | —           | No                    |
-| XDP attach mode      | `GALACTIC_GATEWAY_XDP_ATTACH`           | `--gateway-xdp-attach`           | `dispatch`  | No                    |
-| Datapath enabled     | `GALACTIC_GATEWAY_DATAPATH_ENABLED`     | `--gateway-datapath-enabled`     | `true`      | No                    |
-| IPv4 VIPs            | `GALACTIC_GATEWAY_IPV4_VIPS`            | `--gateway-ipv4-vips`            | `false`     | No                    |
-| Backend health       | `GALACTIC_GATEWAY_BACKEND_HEALTH`       | `--gateway-backend-health`       | `false`     | No                    |
-| Local delivery       | `GALACTIC_GATEWAY_LOCAL_DELIVERY`       | `--gateway-local-delivery`       | `false`     | No                    |
-| Procfs sysctl root   | `GALACTIC_GATEWAY_PROC_SYS_PATH`        | `--gateway-proc-sys-path`        | `/proc/sys` | No                    |
-| Project services     | `GALACTIC_GATEWAY_PROJECT_SERVICES`     | `--gateway-project-services`     | `false`     | No                    |
-| Gateway namespace    | `GALACTIC_GATEWAY_NAMESPACE`            | `--gateway-namespace`            | —           | With project services |
-| Project VIP prefixes | `GALACTIC_GATEWAY_PROJECT_VIP_PREFIXES` | `--gateway-project-vip-prefixes` | —           | With project services |
-| Metrics port         | `GALACTIC_GATEWAY_METRICS_PORT`         | `--metrics-port`                 | `8081`      | No                    |
-| gRPC health port     | `GALACTIC_GATEWAY_GRPC_HEALTH_PORT`     | `--grpc-health-port`             | `5181`      | No                    |
+| Option                | Environment Variable                    | CLI Flag                         | Default     | Required              |
+| --------------------- | --------------------------------------- | -------------------------------- | ----------- | --------------------- |
+| Node name             | `GALACTIC_GATEWAY_NODE_NAME`            | `--node-name`, `-n`              | —           | Yes                   |
+| Public interface      | `GALACTIC_GATEWAY_PUBLIC_INTERFACE`     | `--gateway-public-interface`     | —           | While enabled         |
+| SRv6 address          | `GALACTIC_GATEWAY_SRV6_ADDRESS`         | `--gateway-srv6-address`         | Derived     | No                    |
+| Internal interfaces   | `GALACTIC_GATEWAY_INTERNAL_INTERFACES`  | `--gateway-internal-interfaces`  | —           | No                    |
+| XDP attach mode       | `GALACTIC_GATEWAY_XDP_ATTACH`           | `--gateway-xdp-attach`           | `dispatch`  | No                    |
+| XDP native or generic | `GALACTIC_XDP_MODE`                     | `--xdp-mode`                     | `auto`      | No                    |
+| Datapath enabled      | `GALACTIC_GATEWAY_DATAPATH_ENABLED`     | `--gateway-datapath-enabled`     | `true`      | No                    |
+| IPv4 VIPs             | `GALACTIC_GATEWAY_IPV4_VIPS`            | `--gateway-ipv4-vips`            | `false`     | No                    |
+| Backend health        | `GALACTIC_GATEWAY_BACKEND_HEALTH`       | `--gateway-backend-health`       | `false`     | No                    |
+| Local delivery        | `GALACTIC_GATEWAY_LOCAL_DELIVERY`       | `--gateway-local-delivery`       | `false`     | No                    |
+| Procfs sysctl root    | `GALACTIC_GATEWAY_PROC_SYS_PATH`        | `--gateway-proc-sys-path`        | `/proc/sys` | No                    |
+| Project services      | `GALACTIC_GATEWAY_PROJECT_SERVICES`     | `--gateway-project-services`     | `false`     | No                    |
+| Gateway namespace     | `GALACTIC_GATEWAY_NAMESPACE`            | `--gateway-namespace`            | —           | With project services |
+| Project VIP prefixes  | `GALACTIC_GATEWAY_PROJECT_VIP_PREFIXES` | `--gateway-project-vip-prefixes` | —           | With project services |
+| Metrics port          | `GALACTIC_GATEWAY_METRICS_PORT`         | `--metrics-port`                 | `8081`      | No                    |
+| gRPC health port      | `GALACTIC_GATEWAY_GRPC_HEALTH_PORT`     | `--grpc-health-port`             | `5181`      | No                    |
 
 `GALACTIC_GATEWAY_XDP_ATTACH` is `dispatch` or `direct`. `dispatch` runs
 `edge_lb` and `edge_return` from the gateway slots of the node's shared,
@@ -37,6 +38,13 @@ attaches the programs themselves, unpinned, so they detach when the process
 exits. It first detaches an idle dispatcher from its interfaces, and refuses
 to start while another datapath's slot is live there. See
 [Sharing the XDP hook](packet-paths.md#sharing-the-xdp-hook-xdpdispatch).
+
+`GALACTIC_XDP_MODE` has no `GALACTIC_GATEWAY` prefix. `galactic-nat` reads the
+same name, and both must resolve the same mode on a host. `auto` decides native
+or generic from the host's NIC drivers, and `native` or `generic` forces that
+mode. A process that resolves a different mode from a live `galactic-nat` on
+the same host fails at startup. See
+[Forcing a mode](../operations/xdp-attach-mode.md#forcing-a-mode).
 
 `GALACTIC_GATEWAY_IPV4_VIPS=true` serves IPv4 VIPs on this node. It is off by
 default and is set per gateway node. It does three things:
