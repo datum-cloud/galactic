@@ -37,6 +37,7 @@ var (
 	listAddrsFn                                    = nldump.AddrList
 	linkByIndexFn                                  = netlink.LinkByIndex
 	resolvePublicUplinkFn attachreg.UplinkResolver = srv6.ResolvePublicUplink
+	resolveFabricUplinkFn attachreg.UplinkResolver = srv6.ResolveFabricUplink
 )
 
 // DatapathRepairConfig is RepairAttachmentDatapath's input beyond the
@@ -74,9 +75,9 @@ type DatapathRepairResult struct {
 	// Either may still be on its way, so a caller wanting a prompt repair
 	// retries while Pending is non-zero.
 	Pending int
-	// UplinkErr reports a missing public_uplink_table row that could not be
-	// rebuilt because the uplink's neighbor has not resolved. It is not a
-	// failure of the pass.
+	// UplinkErr reports a public_uplink_table or fabric_uplink_table row
+	// that could not be refreshed because its uplink's neighbor has not
+	// resolved. It is not a failure of the pass.
 	UplinkErr error
 }
 
@@ -183,7 +184,10 @@ func RepairAttachmentDatapath(
 	}
 
 	var errs []error
-	nodeRows, uplinkErr, err := maps.FillNode(node, resolvePublicUplinkFn)
+	nodeRows, uplinkErr, err := maps.FillNode(node, attachreg.UplinkResolvers{
+		Public: resolvePublicUplinkFn,
+		Fabric: resolveFabricUplinkFn,
+	})
 	result.Rebuilt.Add(nodeRows)
 	result.UplinkErr = uplinkErr
 	if err != nil {
