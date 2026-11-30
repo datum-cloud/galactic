@@ -213,6 +213,23 @@ var contention = predicate.Or[client.Object](specOrDeletion, predicate.Funcs{
 	},
 })
 
+// localDeliveryChanged admits updates of a NetworkGateway that change whether
+// it delivers locally (deliversLocally), which decides whether a backend on
+// its node serves (gatewayNodes). Creates and deletes are left to the
+// generation predicate it is combined with.
+func localDeliveryChanged() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			o, ok1 := e.ObjectOld.(*bgpv1alpha1.NetworkGateway)
+			n, ok2 := e.ObjectNew.(*bgpv1alpha1.NetworkGateway)
+			return ok1 && ok2 && deliversLocally(o) != deliversLocally(n)
+		},
+	}
+}
+
 // inNamespace admits only objects in namespace.
 func inNamespace(namespace string) predicate.Predicate {
 	return predicate.NewPredicateFuncs(func(o client.Object) bool { return o.GetNamespace() == namespace })
@@ -353,8 +370,10 @@ func (r *Reconciler) setup(mgr ctrl.Manager) error {
 		// A lease has its instance's namespace and name. Only who holds it
 		// decides a backend, not its renewals.
 		Watches(&coordinationv1.Lease{}, byInstance, builder.WithPredicates(edgeroute.InstanceLeases, r.leaseHolding())).
-		// A gateway node cannot deliver to a backend on itself.
-		Watches(&bgpv1alpha1.NetworkGateway{}, all, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		// A backend on a gateway's node serves only while that gateway
+		// reports LocalDelivery (gatewayNodes).
+		Watches(&bgpv1alpha1.NetworkGateway{}, all, builder.WithPredicates(predicate.Or(
+			predicate.GenerationChangedPredicate{}, localDeliveryChanged()))).
 		// An advertisement's listener, from its annotation, withdraws it
 		// once it may no longer publish it.
 		Watches(&bgpv1alpha1.BGPAdvertisement{}, handler.EnqueueRequestsFromMapFunc(
