@@ -261,7 +261,8 @@ The Worker branch adds no setting that selects a VLAN or an interface, so [§4](
 Source facts used by this contract:
 
 - `edge_lb`, `edge_return` and `nat_ingress` classify only Ethernet type IPv4 or IPv6 (`internal/plumbing/ebpf/edgeprog/edgedsr.c:1306`, `:1472`; `internal/plumbing/ebpf/natprog/nat.c:3068`). A frame whose tag is in packet data is not claimed.
-- `usid_ingress` pops a metadata tag after decapsulation and documents that an in-frame tag reaches its ethertype check unparsed (`usid.c:4479`, `DROP_REASON_TRACE_ING_ENTRY` comment).
+- `usid_ingress` pops a metadata tag after decapsulation (`bpf_skb_vlan_pop` in `usid.c`). A single 802.1Q tag never reaches it in packet data: the kernel moves it into `skb->vlan_tci` before tc ingress whatever the offload settings ([baseline](../../archive/benchmarks/vlan-transport-baseline-2026-11-30.md#finding-a-single-8021q-tag-never-reaches-tc-ingress-in-the-frame)). Only a second tag, or the tag under an 802.1ad outer tag, stays in the frame; it fails the ethertype check and is not claimed, as [§6](#frame-handling-per-mode) requires.
+- `usid_ingress` claims a frame only when its tag, or its lack of one, is in the receiving interface's `transport_vlan_table` row, derived from the selected interfaces by `attach.SyncTransport` ([#1402](https://github.com/datum-cloud/galactic/issues/1402)).
 - Tenant egress redirects to the interface its route uses (`EgressRouteTable.Register`, `PublicUplink.Set`, `internal/plumbing/ebpf/egressroutemap/egressroute.go:349`, `:667`). A route through a VLAN netdevice names that netdevice.
 - XDP attach in native mode refuses an interface the kernel reports without native support (`checkNativeXDPSupport`, `internal/plumbing/ebpf/xdpattach/gate.go:78`).
 - `main` has no tagged lab topology; `deploy/containerlab` builds untagged bonds.

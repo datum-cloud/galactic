@@ -106,6 +106,16 @@ func Start(pinDir string) (objs *prog.UsidObjects, ifaces []string, err error) {
 		return nil, nil, fmt.Errorf("attach: resolve interfaces: %w", err)
 	}
 
+	// Written before the attach and readiness-fatal: without its row, a hook on
+	// a tagged side's parent or bond members claims untagged frames only and
+	// leaves that side's SRv6 traffic to the kernel.
+	transport, err := SyncTransport(objs.TransportVlanTable, ifaces)
+	if err != nil {
+		_ = objs.Close()
+		return nil, nil, fmt.Errorf("attach: write transport VLAN context: %w", err)
+	}
+	slog.Info("attach: usid_ingress transport VLAN context", "accepts", transport)
+
 	if err := Attach(objs.UsidIngress, ifaces); err != nil {
 		_ = objs.Close()
 		return nil, nil, fmt.Errorf("attach: %w", err)
