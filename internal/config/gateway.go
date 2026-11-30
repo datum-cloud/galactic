@@ -12,6 +12,8 @@ import (
 
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
+
+	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
 )
 
 // --- Gateway defaults --------------------------------------------------
@@ -163,6 +165,9 @@ const (
 type GatewayConfig struct {
 	v      *viper.Viper
 	prefix string
+	// flags is the flag set BindFlags bound, for the settings Viper does not
+	// resolve. Nil until then.
+	flags *pflag.FlagSet
 
 	// Resolved fields.
 	NodeName       string
@@ -182,6 +187,11 @@ type GatewayConfig struct {
 
 	// XDPAttach is one of the GatewayXDPAttach values, from EnvGatewayXDPAttach.
 	XDPAttach string
+
+	// XDPMode is EnvXDPMode as given, and XDPModeSetting its value, parsed by
+	// Validate.
+	XDPMode        string
+	XDPModeSetting xdpmode.Setting
 
 	// DatapathEnabled is EnvGatewayDatapathEnabled.
 	DatapathEnabled bool
@@ -266,6 +276,7 @@ func (c *GatewayConfig) BindFlags(flags *pflag.FlagSet) {
 		{"gateway-namespace", keyGatewayNamespace},
 		{"gateway-project-vip-prefixes", "project_vip_prefixes"},
 	}
+	c.flags = flags
 	for _, b := range bindings {
 		if flags.Changed(b.flag) {
 			c.v.Set(b.key, flags.Lookup(b.flag).Value.String())
@@ -286,6 +297,7 @@ func (c *GatewayConfig) readFields() {
 	c.InternalInterfaces = splitCommaList(c.v.GetString("internal_interfaces"))
 	c.SRv6Address = c.v.GetString("srv6_address")
 	c.XDPAttach = c.v.GetString("xdp_attach")
+	c.XDPMode = resolveXDPMode(c.flags)
 	c.DatapathEnabled = c.v.GetBool("datapath_enabled")
 	c.IPv4VIPs = c.v.GetBool("ipv4_vips")
 	c.BackendHealth = c.v.GetBool("backend_health")
@@ -320,6 +332,11 @@ func (c *GatewayConfig) Validate() error {
 		return fmt.Errorf("%s must be %q or %q, got %q", EnvGatewayXDPAttach,
 			GatewayXDPAttachDispatch, GatewayXDPAttachDirect, c.XDPAttach)
 	}
+	setting, err := xdpmode.ParseSetting(c.XDPMode)
+	if err != nil {
+		return err
+	}
+	c.XDPModeSetting = setting
 	if c.MetricsPort < 1 || c.MetricsPort > 65535 {
 		return errors.New(errMetricsPortRange)
 	}

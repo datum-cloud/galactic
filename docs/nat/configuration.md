@@ -12,16 +12,17 @@ flags, or a combination of both (CLI flags take precedence), with the
 
 Logging takes `--log-level` (`LOG_LEVEL`), without the `GALACTIC_NAT` prefix and the standard `--zap-*` flags; see [Logging](../observability/logging.md).
 
-| Option             | Environment Variable             | CLI Flag                  | Default       | Required |
-| ------------------ | -------------------------------- | ------------------------- | ------------- | -------- |
-| Node name          | `GALACTIC_NAT_NODE_NAME`         | `--node-name`             | —             | Yes      |
-| Uplink interfaces  | `GALACTIC_NAT_UPLINK_INTERFACES` | `--nat-uplink-interfaces` | auto-detected | No       |
-| XDP attach mode    | `GALACTIC_NAT_XDP_ATTACH`        | `--nat-xdp-attach`        | `direct`      | No       |
-| Datapath enabled   | `GALACTIC_NAT_DATAPATH_ENABLED`  | `--nat-datapath-enabled`  | `true`        | No       |
-| Echo responder     | `GALACTIC_NAT_ECHO_RESPONDER`    | `--nat-echo-responder`    | `false`       | No       |
-| Procfs sysctl root | `GALACTIC_NAT_PROC_SYS_PATH`     | `--nat-proc-sys-path`     | `/proc/sys`   | No       |
-| Metrics port       | `GALACTIC_NAT_METRICS_PORT`      | `--metrics-port`          | `9182`        | No       |
-| gRPC health port   | `GALACTIC_NAT_GRPC_HEALTH_PORT`  | `--grpc-health-port`      | `5182`        | No       |
+| Option                | Environment Variable             | CLI Flag                  | Default       | Required |
+| --------------------- | -------------------------------- | ------------------------- | ------------- | -------- |
+| Node name             | `GALACTIC_NAT_NODE_NAME`         | `--node-name`             | —             | Yes      |
+| Uplink interfaces     | `GALACTIC_NAT_UPLINK_INTERFACES` | `--nat-uplink-interfaces` | auto-detected | No       |
+| XDP attach mode       | `GALACTIC_NAT_XDP_ATTACH`        | `--nat-xdp-attach`        | `direct`      | No       |
+| XDP native or generic | `GALACTIC_XDP_MODE`              | `--xdp-mode`              | `auto`        | No       |
+| Datapath enabled      | `GALACTIC_NAT_DATAPATH_ENABLED`  | `--nat-datapath-enabled`  | `true`        | No       |
+| Echo responder        | `GALACTIC_NAT_ECHO_RESPONDER`    | `--nat-echo-responder`    | `false`       | No       |
+| Procfs sysctl root    | `GALACTIC_NAT_PROC_SYS_PATH`     | `--nat-proc-sys-path`     | `/proc/sys`   | No       |
+| Metrics port          | `GALACTIC_NAT_METRICS_PORT`      | `--metrics-port`          | `9182`        | No       |
+| gRPC health port      | `GALACTIC_NAT_GRPC_HEALTH_PORT`  | `--grpc-health-port`      | `5182`        | No       |
 
 `config/galactic-nat/base/daemonset.yaml` leaves `GALACTIC_NAT_XDP_ATTACH`
 at the binary's default, `direct`. `dispatch` is the mode to move to: it is
@@ -105,6 +106,15 @@ In dispatch mode the shard attaches nothing of its own, so the uplinks are
 used for the forwarding sysctls and to check coverage. An uplink
 whose traffic does not reach the shard's program is reported missing the
 same way.
+
+**`--xdp-mode` / `GALACTIC_XDP_MODE`**
+Whether every XDP attachment on the host runs in native or generic mode:
+`auto` (the default) decides from the host's NIC drivers, and `native` or
+`generic` forces that mode. It has no `GALACTIC_NAT` prefix: `galactic-gateway`
+reads the same name, and both must resolve the same mode on a host. A shard
+that resolves a different mode from a live `galactic-gateway` on the same host
+fails at startup. Any other value fails validation. See
+[Forcing a mode](../operations/xdp-attach-mode.md#forcing-a-mode).
 
 **`--nat-xdp-attach` / `GALACTIC_NAT_XDP_ATTACH`**
 How the datapath reaches its uplinks' XDP hook: `direct` or `dispatch`. The
