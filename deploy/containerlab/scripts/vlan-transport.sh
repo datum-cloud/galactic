@@ -178,15 +178,33 @@ side_apply() {
   echo "${logical} ${parent}" >&3
 }
 
-# addr_home END: move the end's addresses from its first member back to
-# its bond. An untagged side on a plain NIC parent holds them on the member
-# itself, which no VLAN netdevice marks; on tr2 they are in FRR's running
-# configuration, so re-enslaving the member alone leaves the side with none.
+# addr_home END: take the end's addresses off its first member and put them
+# on its bond. An untagged side on a plain NIC parent holds them on the
+# member itself, which no VLAN netdevice marks: on tr2 in FRR's running
+# configuration, on a Kind node in the kernel, where re-enslaving the
+# member flushes its IPv6 address but keeps the IPv4 one. Each family is
+# checked on its own, since vtysh refuses to remove an address it lacks.
 addr_home() {
   local -n h="$1"
-  local n="${h[0]}" bond="${h[1]}" member="${h[2]}" v6="${h[3]}" v4="${h[4]}"
-  if q "${n}" ip -o addr show dev "${member}" 2>/dev/null | grep -qwF "${v6%/*}"; then
-    addr_move "${n}" "${member}" "${bond}" "${v6}" "${v4}"
+  local n="${h[0]}" bond="${h[1]}" member="${h[2]}" v6="${h[3]}" v4="${h[4]}" a
+  local -a held=()
+  for a in "${v6}" "${v4}"; do
+    q "${n}" ip -o addr show dev "${member}" 2>/dev/null | grep -qwF "${a}" && held+=("${a}")
+  done
+  [ "${#held[@]}" -gt 0 ] || return 0
+  if [ "${n}" = "${TR}" ]; then
+    local -a cmds=(-c "configure terminal" -c "interface ${member}")
+    for a in "${held[@]}"; do
+      if [[ "${a}" == *:* ]]; then cmds+=(-c "no ipv6 address ${a}"); else cmds+=(-c "no ip address ${a}"); fi
+    done
+    cmds+=(-c "interface ${bond}" -c "ipv6 address ${v6}" -c "ip address ${v4}")
+    on "${n}" vtysh "${cmds[@]}"
+  else
+    for a in "${held[@]}"; do
+      on "${n}" ip addr del "${a}" dev "${member}"
+    done
+    on "${n}" ip -6 addr replace "${v6}" dev "${bond}"
+    on "${n}" ip -4 addr replace "${v4}" dev "${bond}"
   fi
 }
 
