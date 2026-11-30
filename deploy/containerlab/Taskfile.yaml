@@ -1397,6 +1397,52 @@ tasks:
     cmds:
       - ./scripts/verify-ns40.sh
 
+  # Run every vlan-transport target except plan inside a containerlab-manager
+  # reservation, and end with variant:vlan-transport:revert (README).
+  "variant:vlan-transport:plan":
+    desc: Print what applying a transport cell would change, without touching the lab (CELL=, SELECT=)
+    requires:
+      vars: [CELL]
+    cmds:
+      - >-
+        {{if .PUB_VID}}PUB_VID={{.PUB_VID}} {{end}}{{if .FAB_VID}}FAB_VID={{.FAB_VID}} {{end}}
+        ./scripts/vlan-transport.sh plan {{.CELL}} {{.SELECT | default "logical"}}
+
+  "variant:vlan-transport:apply":
+    desc: Apply a transport cell to sjc (CELL=, SELECT=, PUB_VID=, FAB_VID=)
+    requires:
+      vars: [CELL]
+    cmds:
+      - >-
+        LAB={{.LAB}} {{if .PUB_VID}}PUB_VID={{.PUB_VID}} {{end}}{{if .FAB_VID}}FAB_VID={{.FAB_VID}} {{end}}
+        ./scripts/vlan-transport.sh apply {{.CELL}} {{.SELECT | default "logical"}}
+
+  "variant:vlan-transport:revert":
+    desc: Return sjc to untagged transport (C1) with its deployed Galactic settings
+    cmds:
+      - LAB={{.LAB}} ./scripts/vlan-transport.sh revert
+
+  "variant:vlan-transport:offload":
+    desc: Turn VLAN receive and transmit offload on or off on every sjc transport member (STATE=on|off)
+    requires:
+      vars: [STATE]
+    cmds:
+      - LAB={{.LAB}} ./scripts/vlan-transport.sh offload {{.STATE}}
+
+  "variant:vlan-transport:status":
+    desc: Show the applied transport cell and sjc's transport interfaces
+    cmds:
+      - LAB={{.LAB}} ./scripts/vlan-transport.sh status
+
+  "baseline:vlan-transport":
+    desc: Apply a transport cell and record its traffic rows with captures (CELL=, SELECT=, OUT=, ROWS=); does not revert
+    requires:
+      vars: [CELL, OUT]
+    cmds:
+      - >-
+        LAB={{.LAB}} {{if .PUB_VID}}PUB_VID={{.PUB_VID}} {{end}}{{if .FAB_VID}}FAB_VID={{.FAB_VID}} {{end}}
+        ./scripts/vlan-transport-baseline.sh {{.CELL}} {{.SELECT | default "logical"}} {{.OUT}} {{.ROWS | default "V06 V01 V03 V05 V07"}}
+
   clean:
     desc: Destroy the lab and delete artifacts
     cmds:
