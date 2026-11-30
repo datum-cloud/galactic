@@ -31,7 +31,9 @@ const (
 // VLAN and a VLAN with ID 0. Only synthetic names and IDs.
 func transportFixture(t *testing.T) {
 	t.Helper()
-	nic := &fakeLink{attrs: netlink.LinkAttrs{Name: tNIC, Index: 2}}
+	// The transport contract accepts a VLAN only on a NIC ("device"), a bond
+	// or a veth.
+	nic := &fakeLink{attrs: netlink.LinkAttrs{Name: tNIC, Index: 2}, linkType: "device"}
 	bondMaster := &fakeLink{attrs: netlink.LinkAttrs{Name: attachedBond, Index: 3}, linkType: "bond"}
 	m1 := &fakeLink{attrs: netlink.LinkAttrs{Name: "m1", Index: 4, MasterIndex: 3}}
 	m2 := &fakeLink{attrs: netlink.LinkAttrs{Name: "m2", Index: 5, MasterIndex: 3}}
