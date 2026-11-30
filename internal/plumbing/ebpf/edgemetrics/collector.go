@@ -47,6 +47,7 @@ type Collector struct {
 	rangeTable     *edgemap.VIPTable
 	dropReasons    DropReasonsReader
 	neighFallbacks DropReasonsReader
+	localDelivery  DropReasonsReader
 	attribution    VPCAttribution
 }
 
@@ -65,6 +66,13 @@ func (c *Collector) WithNeighFallbacks(m DropReasonsReader) *Collector {
 	return c
 }
 
+// WithLocalDeliveries adds the local_deliveries map, a single-entry per-CPU
+// array, as galactic_edge_local_deliveries_total.
+func (c *Collector) WithLocalDeliveries(m DropReasonsReader) *Collector {
+	c.localDelivery = m
+	return c
+}
+
 // NewCollectorFromObjects builds a Collector reading directly from a loaded
 // object set's maps.
 func NewCollectorFromObjects(objs *edgeprog.EdgedsrObjects, attribution VPCAttribution) *Collector {
@@ -75,7 +83,7 @@ func NewCollectorFromObjects(objs *edgeprog.EdgedsrObjects, attribution VPCAttri
 		).WithPeerTable(edgemap.KernelTable{Map: objs.VipRangeBackends}),
 		objs.DropReasons,
 		attribution,
-	).WithNeighFallbacks(objs.NeighFallbacks)
+	).WithNeighFallbacks(objs.NeighFallbacks).WithLocalDeliveries(objs.LocalDeliveries)
 	collector.rangeTable = edgemap.NewVIPTable(edgemap.KernelTable{Map: objs.VipRangeBackends},
 		edgemap.KernelTable{Map: objs.VipStatsTable},
 		edgemap.KernelTable{Map: objs.VipAddrTable},
@@ -144,6 +152,13 @@ var (
 			"Not counted in drops_total.",
 		nil, nil,
 	)
+	localDeliveriesDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, "", "local_deliveries_total"),
+		"Encapsulated packets edge_lb handed to the kernel because the backend Maglev chose is on "+
+			"this node, for the uplink's usid_ingress to decapsulate and deliver. Counts the handoff, "+
+			"not delivery. Not counted in drops_total.",
+		nil, nil,
+	)
 	returnPacketsDesc = prometheus.NewDesc(
 		prometheus.BuildFQName(namespace, "return", "packets_total"),
 		"Reply packets this node forwarded for traffic sourced from this VIP+port+protocol, bypassing "+
@@ -176,6 +191,7 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- ruleSecondsSinceLastPacketDesc
 	ch <- dropsDesc
 	ch <- neighFallbacksDesc
+	ch <- localDeliveriesDesc
 	ch <- returnPacketsDesc
 	ch <- returnBytesDesc
 	ch <- returnDroppedDesc
@@ -186,7 +202,8 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	c.collectRules(ch)
 	c.collectReturn(ch)
 	c.collectDrops(ch)
-	c.collectNeighFallbacks(ch)
+	collectCounter(ch, c.neighFallbacks, neighFallbacksDesc, "neigh_fallbacks")
+	collectCounter(ch, c.localDelivery, localDeliveriesDesc, "local_deliveries")
 }
 
 // vpcs snapshots the attribution. Callers take it after listing a map: the
@@ -308,18 +325,20 @@ func (c *Collector) collectDrops(ch chan<- prometheus.Metric) {
 	}
 }
 
-func (c *Collector) collectNeighFallbacks(ch chan<- prometheus.Metric) {
-	if c.neighFallbacks == nil {
+// collectCounter reports m, a single-entry per-CPU array named name, as the
+// counter desc. A nil m reports nothing.
+func collectCounter(ch chan<- prometheus.Metric, m DropReasonsReader, desc *prometheus.Desc, name string) {
+	if m == nil {
 		return
 	}
 	var perCPU []uint64
-	if err := c.neighFallbacks.Lookup(uint32(0), &perCPU); err != nil {
-		ch <- prometheus.NewInvalidMetric(neighFallbacksDesc, fmt.Errorf("lookup neigh_fallbacks: %w", err))
+	if err := m.Lookup(uint32(0), &perCPU); err != nil {
+		ch <- prometheus.NewInvalidMetric(desc, fmt.Errorf("lookup %s: %w", name, err))
 		return
 	}
 	var total uint64
 	for _, v := range perCPU {
 		total += v
 	}
-	ch <- prometheus.MustNewConstMetric(neighFallbacksDesc, prometheus.CounterValue, float64(total))
+	ch <- prometheus.MustNewConstMetric(desc, prometheus.CounterValue, float64(total))
 }

@@ -332,6 +332,27 @@ func (f *fixture) gateway(node string) {
 	})
 }
 
+// setLocalDelivery sets whether node's gateway reports LocalDelivery, as the
+// gateway does on its own status, and marks it Ready as a running gateway is.
+func (f *fixture) setLocalDelivery(node string, on bool) {
+	f.t.Helper()
+	ctx := context.Background()
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var gw bgpv1alpha1.NetworkGateway
+		if err := f.admin.Get(ctx, client.ObjectKey{Namespace: gatewayNS, Name: node}, &gw); err != nil {
+			return err
+		}
+		gw.Status.LocalDelivery = on
+		meta.SetStatusCondition(&gw.Status.Conditions, metav1.Condition{
+			Type: bgpv1alpha1.ConditionTypeReady, Status: metav1.ConditionTrue, Reason: "Ready",
+		})
+		return f.admin.Status().Update(ctx, &gw)
+	})
+	if err != nil {
+		f.t.Fatalf("set LocalDelivery=%t on NetworkGateway %s: %v", on, node, err)
+	}
+}
+
 // acceptedListener starts the controllers and creates the accepted listener
 // publicListener against an ingress service, returning the ingress gVPC and
 // the service.

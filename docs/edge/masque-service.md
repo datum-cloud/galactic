@@ -91,7 +91,24 @@ To serve through it, in this order:
 
 `kubectl -n galactic-system get edgelistener masque-public` then reports `Accepted` and `Programmed`, and lists each pod's attachment under `status.backends` with `serving: true` once the pod serves on it. [Startup and readiness](#startup-and-readiness) describes the pod's side.
 
-The bundle no longer ships the `masque-provider` Service. An overlay that patches that Service fails to build after the upgrade, and one that only relied on it loses it. Either add a Service to the overlay, or move clients to the listener: bring the listener up beside the Service on its own addresses, move clients by DNS, then remove the Service.
+#### Moving from a Service
+
+The bundle no longer ships the `masque-provider` Service. An overlay that patches that Service fails to build after the upgrade, and one that only relied on it loses it. To keep serving through a Service, add one to the overlay and leave out the component.
+
+A pod started with `--listener-service` listens only on its listener attachment, not on the pod network, so the same pods cannot serve the Service and the listener at once. Moving a cell to the listener therefore has a window in which a client that still resolves the Service's address cannot connect:
+
+- The window opens when the last pod without the listener terminates, which happens during the rollout as soon as a replacement pod is `Ready` on the listener.
+- It closes for each client when its DNS answer expires and it resolves the listener's addresses.
+- An open tunnel on an old pod ends when that pod terminates, and the connector reconnects to whatever address it then resolves.
+
+To keep the window to the DNS TTL:
+
+1. Lower the TTL of the `--authority` hostname's records, for example to 60 seconds, and wait for the old TTL to pass.
+2. Read the ingress gVPC's values and include the component as above, keeping the Service in the overlay for now. Apply it. The pods roll over to the listener.
+3. Once `kubectl -n galactic-system get edgelistener masque-public` reports `Programmed` with a serving backend, point the hostname's AAAA and A records at the listener's addresses.
+4. After the TTL passes, remove the Service from the overlay and raise the TTL again.
+
+To roll back, remove the component from the overlay, add the Service back if it was removed, and apply. The pods roll back to the pod network. Then point the hostname at the Service's address again. The same window applies in reverse. Each pod deletes its listener attachment on shutdown, and pruning the overlay removes the listener's `EdgeService`, `EdgeListener` and policies.
 
 ### Certificates
 

@@ -27,3 +27,8 @@ spec:
             # access as IPv4 VIPs covers it.
             - name: GALACTIC_GATEWAY_BACKEND_HEALTH
               value: "true"
+            # Off by default. Every lab gateway delivers flows to a backend
+            # on its own node, which the listener conformance test's local
+            # delivery case requires (tests/edgeconformance).
+            - name: GALACTIC_GATEWAY_LOCAL_DELIVERY
+              value: "true"

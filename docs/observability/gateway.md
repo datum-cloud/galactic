@@ -20,6 +20,7 @@ so there is no connection table to report. See
 | `galactic_edge_return_dropped_packets_total`            | counter | same                                | Those replies that the datapath dropped. A subset of `return_packets_total`                          |
 | `galactic_edge_drops_total`                             | counter | `reason`                            | Packets `edge_lb` and `edge_return` dropped, by reason                                               |
 | `galactic_edge_neigh_fallbacks_total`                   | counter | none                                | Packets `edge_lb` handed to the kernel to resolve the next hop. Not counted as drops                 |
+| `galactic_edge_local_deliveries_total`                  | counter | none                                | Packets `edge_lb` handed to the kernel for a backend on its own node. Not counted as drops           |
 | `galactic_edge_redirect_xmit_drops_total`               | counter | `interface`, `reason`               | Frames the kernel dropped after any XDP program redirected them, which no other counter shows        |
 | `galactic_edge_control_plane_drops_total`               | counter | `rule`, `reason` (`quota_exceeded`) | Rule applications refused before they reached the datapath                                           |
 | `galactic_edge_dispatch_lease_renewals_total`           | counter | `slot`, `result`                    | Renewals of the gateway's XDP dispatcher slot leases. Dispatch mode only                             |
