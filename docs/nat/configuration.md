@@ -54,6 +54,13 @@ loopback (`attach.DetectUplinks`). Either way a bonding master resolves to
 its slaves, never to itself, since native XDP on a master is unreliable
 (`natattach.ResolveUplinks`).
 
+A tagged (802.1Q) uplink is named by its VLAN netdevice, such as `bond0.101`.
+The XDP program runs on that VLAN netdevice in generic mode, whatever
+`GALACTIC_XDP_MODE` selects for the rest of the host, and a translated packet
+routed through it leaves through the VLAN's parent with exactly that uplink's
+tag. See the
+[XDP attach mode guide](../operations/xdp-attach-mode.md#vlan-netdevices-always-use-generic-mode).
+
 Set it on a node where detection is ambiguous — typically one whose
 management NIC carries the IPv6 default route, as Kind's `eth0` does in the
 containerlab lab. Detection would attach there too.
