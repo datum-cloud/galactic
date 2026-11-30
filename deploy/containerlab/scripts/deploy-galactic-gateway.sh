@@ -80,6 +80,9 @@ for site in dfw sjc iad; do
   # rules.
   docker exec "${node}" kubectl -n galactic-system delete servicevipbindings \
     -l "app.kubernetes.io/managed-by!=galactic-router" --ignore-not-found
+  # GALACTIC_XDP_MODE from XDP_MODE, on the shard too, so the two keep
+  # resolving one mode (lib.sh apply_xdp_mode).
+  apply_xdp_mode "${node}"
   for gw in ${GATEWAY_NODES[${site}]}; do
     docker exec "${node}" kubectl -n galactic-system rollout status daemonset "galactic-gateway-${gw}" --timeout=180s
   done

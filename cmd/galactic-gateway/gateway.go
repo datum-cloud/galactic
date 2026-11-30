@@ -49,6 +49,21 @@ var gatewayDatapathKeepAlive struct {
 	returnSet  targetSet
 	dispatcher *xdpdispatch.Dispatcher
 	xmitDrops  *xmitdrops.Counter
+	// modeClaim holds this host's XDP attach mode for the gateway until the
+	// process exits.
+	modeClaim *xdpmode.HostClaim
+}
+
+// xdpModeComponent names the gateway in this host's XDP attach mode claims
+// (xdpmode.Claim).
+const xdpModeComponent = "galactic-gateway"
+
+// xdpConfig is how the gateway attaches its XDP programs: attach is one of
+// the config.GatewayXDPAttach values, and mode is config.EnvXDPMode's
+// setting.
+type xdpConfig struct {
+	attach string
+	mode   xdpmode.Setting
 }
 
 // setupGatewayDatapath loads and attaches the edge Maglev datapath to
@@ -64,7 +79,7 @@ var gatewayDatapathKeepAlive struct {
 //
 // See installGateway for the attachment itself.
 func setupGatewayDatapath(
-	ctx context.Context, publicInterface string, internalInterfaces []string, srv6Address, attachMode string,
+	ctx context.Context, publicInterface string, internalInterfaces []string, srv6Address string, xdp xdpConfig,
 	ipv4 *ipv4Forwarding, coverage *datapathCoverage,
 ) (gateway.Datapath, error) {
 	encapSrc, err := netip.ParseAddr(srv6Address)
@@ -72,7 +87,7 @@ func setupGatewayDatapath(
 		return nil, fmt.Errorf("parse gateway SRv6 address %q: %w", srv6Address, err)
 	}
 	var datapath *gateway.KernelDatapath
-	err = installGateway(ctx, publicInterface, internalInterfaces, attachMode, ipv4, coverage,
+	err = installGateway(ctx, publicInterface, internalInterfaces, xdp, ipv4, coverage,
 		func(objs *edgeprog.EdgedsrObjects) (edgemetrics.VPCAttribution, error) {
 			dp, err := gateway.NewKernelDatapath(objs, encapSrc)
 			if err != nil {
@@ -95,11 +110,11 @@ func setupGatewayDatapath(
 // load-balancing slot is emptied and only the return slot is filled and
 // leased. See installGateway for the attachment itself.
 func setupReturnPath(
-	ctx context.Context, internalInterfaces []string, attachMode string, ipv4 *ipv4Forwarding,
+	ctx context.Context, internalInterfaces []string, xdp xdpConfig, ipv4 *ipv4Forwarding,
 	coverage *datapathCoverage,
 ) (*gateway.KernelReturnPath, error) {
 	var returnPath *gateway.KernelReturnPath
-	err := installGateway(ctx, "", internalInterfaces, attachMode, ipv4, coverage,
+	err := installGateway(ctx, "", internalInterfaces, xdp, ipv4, coverage,
 		func(objs *edgeprog.EdgedsrObjects) (edgemetrics.VPCAttribution, error) {
 			returnPath = gateway.NewKernelReturnPath(objs)
 			return nil, nil
@@ -138,7 +153,7 @@ func setupReturnPath(
 // (see edgedsr.c's edge_return comment). An empty list attaches nothing and
 // leaves the packet path unchanged.
 func installGateway(
-	ctx context.Context, publicInterface string, internalInterfaces []string, attachMode string,
+	ctx context.Context, publicInterface string, internalInterfaces []string, xdp xdpConfig,
 	ipv4 *ipv4Forwarding, coverage *datapathCoverage,
 	build func(*edgeprog.EdgedsrObjects) (edgemetrics.VPCAttribution, error),
 ) error {
@@ -167,16 +182,19 @@ func installGateway(
 	// One attach mode for every XDP attachment on the host, the public and
 	// internal targets alike (xdpmode). A target that does not exist, or a
 	// NIC whose driver cannot be read, fails startup rather than settling the
-	// mode without it.
-	modeDecision, err := xdpmode.Select(append(slices.Clone(targets), returnTargets...)...)
+	// mode without it, and so does the egress shard on this host attaching in
+	// the other mode.
+	modeDecision, err := xdpmode.Select(xdp.mode, append(slices.Clone(targets), returnTargets...)...)
 	if err != nil {
 		return fmt.Errorf("select the XDP attach mode for this host: %w", err)
 	}
-	mode := modeDecision.Mode
-	slog.Info("Selected the XDP attach mode for this host", "mode", mode.String(), "reason", modeDecision.Reason)
-	for _, skipped := range modeDecision.Skipped {
-		slog.Warn("Left a NIC with no driver out of the XDP attach mode decision", "reason", skipped)
+	modeDecision.Log()
+	claim, err := xdpmode.Claim(ctx, xdpmode.ClaimDir, xdpModeComponent, modeDecision)
+	if err != nil {
+		return fmt.Errorf("claim the XDP attach mode for this host: %w", err)
 	}
+	gatewayDatapathKeepAlive.modeClaim = claim
+	mode := modeDecision.Mode
 
 	// Required for the FIB lookup in the datapath's header push to succeed
 	// on the interface the program actually runs on. The lookup uses the
@@ -215,7 +233,7 @@ func installGateway(
 	// leases stop and the slots are emptied, so a half-set-up gateway never
 	// claims packets while the process exits.
 	abandon := func() {}
-	if attachMode == config.GatewayXDPAttachDispatch {
+	if xdp.attach == config.GatewayXDPAttachDispatch {
 		leaseCtx, stopLeases := context.WithCancel(ctx)
 		var leaseDone <-chan struct{}
 		lease := xdpdispatch.NewLeaseMetrics(edgemetrics.Namespace)

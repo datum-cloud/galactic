@@ -493,6 +493,27 @@ cd deploy/containerlab
 task deploy   # build all images, apply host sysctls, deploy lab end-to-end
 ```
 
+### Generic XDP mode
+
+The lab's veths select native XDP, so by default Galactic's programs never run
+in generic mode here. `XDP_MODE` forces a mode on every edge node by setting
+`GALACTIC_XDP_MODE` on every `galactic-nat` and `galactic-gateway` DaemonSet
+(see [XDP attach mode](../../docs/operations/xdp-attach-mode.md#forcing-a-mode)):
+
+```bash
+task deploy XDP_MODE=generic          # deploy the lab in generic mode
+task lab:xdp-mode XDP_MODE=generic    # switch a running lab
+task verify:xdp-mode EXPECT=generic   # every Galactic attachment shows xdpgeneric
+task lab:xdp-mode                     # back to the drivers' choice, native here
+task verify:xdp-mode EXPECT=native
+```
+
+`lab:xdp-mode` sets the gateways and the shard in each site together, since
+the two refuse to start beside each other in different modes, and dispatch
+links migrate in place, bouncing each uplink once. `deploy:galactic-nat` and
+`deploy:galactic-gateway` apply `XDP_MODE` too, and remove the variable when
+it is unset, so pass the same value on a redeploy to stay in generic mode.
+
 To tear down and start fresh:
 
 ```bash
@@ -530,6 +551,7 @@ task deploy
 | `deploy:bmp-collector`           | Install the BMP collector on iad-worker3, where the route reflector streams to it                                                           |
 | `deploy:galactic-router`         | Apply galactic-router DaemonSets and BGP CRs                                                                                                |
 | `deploy:galactic-gateway`        | Install galactic-gateway on every edge node, with each site's VIP rules (after `deploy:scenarios`)                                          |
+| `lab:xdp-mode`                   | Set every edge node's Galactic XDP attach mode to `XDP_MODE` (`generic`, `native`, or empty for the drivers' choice)                        |
 | `deploy:scenarios`               | Deploy all VPC test scenarios                                                                                                               |
 | `deploy:ns10`                    | Deploy ns10 test VPC (IPv6-only, fd20 ULA)                                                                                                  |
 | `deploy:ns20`                    | Deploy ns20 test VPC (dual-stack, fd20 ULA + IPv4)                                                                                          |
@@ -545,6 +567,7 @@ task deploy
 | `verify:gateway-ingress-ipv4`    | IPv4 TCP and UDP to each site's IPv4 VIP through every gateway node, translated to the IPv6-only backends                                   |
 | `verify:gateway-backend-health`  | Stops a dfw backend's listener; both gateways must drop it, keep it out across restarts, and take it back once it listens                   |
 | `verify:gateway-node-loss`       | Take dfw-worker2's fabric links down: ingress through dfw-worker3 must pass, then through dfw-worker2 once restored (not in `verify`)       |
+| `verify:xdp-mode`                | Check every Galactic XDP attachment on every edge node, and every pod's logged decision, is in `EXPECT` mode (not in `verify`)              |
 | `verify:gateway-restart`         | Restart dfw-worker2's gateway and shard in turn while the other carries traffic (#710)                                                      |
 | `verify:gateway-detach`          | Turn dfw-worker2's gateway datapath off: ingress through it must fail and through dfw-worker3 pass, then through it pass (not in `verify`)  |
 | `verify:nat-datapath`            | Full egress round trip to the off-fabric host, IPv6 (NAT66) and IPv4 (NAT64)                                                                |

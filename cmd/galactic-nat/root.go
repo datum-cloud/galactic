@@ -30,6 +30,7 @@ import (
 	"go.datum.net/galactic/internal/logging"
 	"go.datum.net/galactic/internal/metadata"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
+	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
 	"go.datum.net/galactic/internal/plumbing/sysctl"
 )
 
@@ -253,6 +254,9 @@ func newRootCommand() *cobra.Command {
 	cmd.Flags().StringP("nat-xdp-attach", "", config.NATXDPAttachDirect,
 		"How the datapath reaches its uplinks' XDP hook: \"direct\" attaches it, \"dispatch\" runs it "+
 			"from the node's shared, pinned XDP dispatcher (\"chain\" is read as dispatch)")
+	cmd.Flags().String(config.FlagXDPMode, xdpmode.SettingAutoValue,
+		"XDP attach mode for every Galactic XDP attachment on this host: \"auto\" decides from the NIC "+
+			"drivers, \"native\" or \"generic\" forces that mode; galactic-gateway on the host must resolve the same")
 	cmd.Flags().Bool("nat-datapath-enabled", true,
 		"Run the egress translation datapath; false keeps the process up but attaches nothing, "+
 			"clears the shard's identity and withdraws its advertisement")

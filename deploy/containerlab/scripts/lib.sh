@@ -76,6 +76,43 @@ apply_f() {
   docker exec -i "${node}" kubectl apply -f "${path}"
 }
 
+# apply_xdp_mode NODE sets GALACTIC_XDP_MODE, from LAB_XDP_MODE (the
+# Taskfile's XDP_MODE), on every DaemonSet in NODE's cluster that attaches
+# Galactic XDP programs: galactic-nat and each edge node's
+# galactic-gateway-<node>. Empty or "auto" removes the variable, so the
+# processes decide from the NIC drivers and the lab's veths run native, as
+# before the option existed; "native" or "generic" forces that mode. Every
+# such DaemonSet is set together, since a gateway and a shard on one node
+# refuse to start beside each other in different modes (xdpmode.Claim), and
+# the call waits for each to roll out.
+#
+# kubectl apply -k leaves an env var set this way in place, so every deploy
+# calls this, removing the variable again when XDP_MODE is unset.
+apply_xdp_mode() {
+  local node="$1" mode="${LAB_XDP_MODE:-}" ds
+  local -a daemonsets
+  case "${mode}" in
+    "" | auto | native | generic) ;;
+    *)
+      echo "error: XDP_MODE must be empty, auto, native or generic, got \"${mode}\"" >&2
+      return 1
+      ;;
+  esac
+  mapfile -t daemonsets < <(docker exec "${node}" kubectl -n galactic-system get daemonsets \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | grep -E '^galactic-(nat|gateway-.+)$')
+  for ds in "${daemonsets[@]}"; do
+    if [ -z "${mode}" ] || [ "${mode}" = auto ]; then
+      docker exec "${node}" kubectl -n galactic-system set env "daemonset/${ds}" -c 'galactic-*' GALACTIC_XDP_MODE-
+    else
+      docker exec "${node}" kubectl -n galactic-system set env "daemonset/${ds}" -c 'galactic-*' \
+        "GALACTIC_XDP_MODE=${mode}"
+    fi
+  done
+  for ds in "${daemonsets[@]}"; do
+    docker exec "${node}" kubectl -n galactic-system rollout status "daemonset/${ds}" --timeout=300s
+  done
+}
+
 ensure_namespace() {
   local node="$1" ns="$2"
   docker exec "${node}" sh -c "kubectl create namespace ${ns} --dry-run=client -o yaml | kubectl apply -f -"
