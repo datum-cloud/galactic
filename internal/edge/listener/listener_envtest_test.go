@@ -198,6 +198,19 @@ func TestListenerBackends(t *testing.T) {
 	f.setReady(a, metav1.ConditionTrue)
 	f.expectCondition(publicListener, programmed, metav1.ConditionTrue, galacticv1alpha1.EdgeListenerReasonBackendsReady)
 
+	// Once the gateway on that node delivers locally, its backend serves,
+	// and it is excluded again when the gateway stops reporting it.
+	f.vrf(vpc, nodeB, "router-b", 6)
+	f.setLocalDelivery(nodeB, true)
+	eventually(t, "the local-delivery gateway node's backend to serve", func() bool {
+		return f.serving()[b.att.Name]
+	})
+	f.setLocalDelivery(nodeB, false)
+	eventually(t, "the gateway node's backend to be excluded again", func() bool {
+		s, ok := f.serving()[b.att.Name]
+		return ok && !s
+	})
+
 	// A draining backend serves until its drain deadline.
 	f.startDrain(a, time.Now().Add(6*time.Second).Truncate(time.Second))
 	never(t, "stopped serving before the drain deadline", func() bool { return !f.serving()[a.att.Name] })

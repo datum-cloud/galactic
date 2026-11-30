@@ -29,8 +29,9 @@ type backend struct {
 	// eligible is whether the attachment may receive new flows wherever it
 	// is: programmed, ready, holding its lease and not drained.
 	eligible bool
-	// local is whether the attachment is on a node that advertises the
-	// listener's addresses.
+	// local is whether the attachment is on a node whose gateway advertises
+	// the listener's addresses but cannot deliver to a backend on its own
+	// node (gatewayNodes).
 	local bool
 	// adv is the advertisement of its /128, nil while its gVPC's VRF on its
 	// node names no router or export route target.
@@ -170,7 +171,11 @@ func (r *Reconciler) instanceHolds(ctx context.Context, att *galacticv1alpha1.Ed
 }
 
 // gatewayNodes is the set of nodes a NetworkGateway in the gateway namespace
-// targets: every one of them advertises every accepted service's addresses.
+// targets without reporting LocalDelivery. Every gateway advertises every
+// accepted service's addresses, and one that cannot deliver to a backend on
+// its own node drops the flows that pick it, so a backend there never serves.
+// A gateway that reports LocalDelivery hands those flows to the backend
+// through its own uplink, and its node's backends serve.
 func (r *Reconciler) gatewayNodes(ctx context.Context) (map[string]bool, error) {
 	var list bgpv1alpha1.NetworkGatewayList
 	if err := r.Client.List(ctx, &list, client.InNamespace(r.Namespace)); err != nil {
@@ -178,11 +183,23 @@ func (r *Reconciler) gatewayNodes(ctx context.Context) (map[string]bool, error) 
 	}
 	out := make(map[string]bool, len(list.Items))
 	for i := range list.Items {
-		if ref := list.Items[i].Spec.TargetRef; (ref.Kind == "" || ref.Kind == "Node") && ref.Name != "" {
+		gw := &list.Items[i]
+		if deliversLocally(gw) {
+			continue
+		}
+		if ref := gw.Spec.TargetRef; (ref.Kind == "" || ref.Kind == "Node") && ref.Name != "" {
 			out[ref.Name] = true
 		}
 	}
 	return out, nil
+}
+
+// deliversLocally reports whether gw delivers flows to backends on its own
+// node: it reports LocalDelivery and is Ready. A gateway that stopped, or
+// whose datapath failed, may still carry an old LocalDelivery, so Ready is
+// required too.
+func deliversLocally(gw *bgpv1alpha1.NetworkGateway) bool {
+	return gw.Status.LocalDelivery && meta.IsStatusConditionTrue(gw.Status.Conditions, bgpv1alpha1.ConditionTypeReady)
 }
 
 // leaseDuration is LeaseDuration, or defaultLeaseDuration when it is zero.

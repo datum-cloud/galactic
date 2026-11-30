@@ -428,6 +428,16 @@ struct {
 	__type(value, __u64);
 } neigh_fallbacks SEC(".maps");
 
+// local_deliveries counts the encapsulated packets edge_lb passed to the
+// kernel because the backend Maglev chose is on this node; see lb_forward.
+// They are deliveries, not drops, so they have their own map.
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} local_deliveries SEC(".maps");
+
 // struct icmp_bucket is one CPU's token bucket, held as nanoseconds of credit
 // rather than whole tokens so a refill is an addition, with no division on the
 // packet path: each message costs EDGE_ICMP_COST_NS, and credit accrues one
@@ -722,12 +732,18 @@ static EDGE_ALWAYS_INLINE long resolve_fib4_and_write_eth(void *ctx, __u32 ifind
 // the backend's uSID, queuing it while it solicits the neighbor, and every
 // later packet finds the entry and stays in XDP. That case returns
 // EDGE_PUSH_TO_KERNEL and is counted in neigh_fallbacks, not as a drop.
+//
+// A local destination, a uSID on this node, takes the same path without the
+// lookup, which would only meet the discard route for this node's own
+// locator. The uplink's usid_ingress claims the packet by that locator and
+// delivers it as it would one from another gateway. It returns
+// EDGE_PUSH_TO_KERNEL and is counted in local_deliveries.
 #define EDGE_PUSH_TO_KERNEL 1
 
 static EDGE_ALWAYS_INLINE int push_outer_header(struct xdp_md *ctx, const __u8 src[16],
 						 const __u8 dst[16], __be16 outer_payload_len, __u8 nexthdr,
 						 struct vip_stats_value *stats, __u32 *egress_ifindex,
-						 __u16 *frag_mtu)
+						 __u16 *frag_mtu, int local)
 {
 	struct edge_ethhdr orig_eth;
 	void *orig = (void *) (long) ctx->data;
@@ -765,6 +781,17 @@ static EDGE_ALWAYS_INLINE int push_outer_header(struct xdp_md *ctx, const __u8 s
 	outer->hop_limit = 64;
 	__builtin_memcpy(outer->saddr, src, 16);
 	__builtin_memcpy(outer->daddr, dst, 16);
+
+	if (local) {
+		__builtin_memcpy(eth->h_dest, orig_eth.h_dest, sizeof(eth->h_dest));
+		__builtin_memcpy(eth->h_source, orig_eth.h_source, sizeof(eth->h_source));
+		eth->h_proto = __builtin_bswap16(EDGE_ETH_P_IPV6);
+		__u32 key = 0;
+		__u64 *counter = bpf_map_lookup_elem(&local_deliveries, &key);
+		if (counter)
+			*counter += 1;
+		return EDGE_PUSH_TO_KERNEL;
+	}
 
 	long fib_rc = resolve_fib_and_write_eth(ctx, ctx->ingress_ifindex, src, dst,
 						 (__u16) (sizeof(*outer) + __builtin_bswap16(outer_payload_len)),
@@ -983,6 +1010,19 @@ static EDGE_ALWAYS_INLINE int send_frag_needed4(struct xdp_md *ctx, __u32 mtu)
 	return leave_via(ctx, egress_ifindex, 0);
 }
 
+// backend_is_local reports whether usid is on this node: whether its first 64
+// bits, the Block and Node ID that name a node, equal those of encap_src,
+// this node's locator address. usid_ingress claims a packet by the same 64
+// bits against locator_table, so a local backend's packet is one this node's
+// own uplink decapsulates.
+static EDGE_ALWAYS_INLINE int backend_is_local(const __u8 usid[16], const __u8 encap_src[16])
+{
+	__u64 a, b;
+	__builtin_memcpy(&a, usid, sizeof(a));
+	__builtin_memcpy(&b, encap_src, sizeof(b));
+	return a == b;
+}
+
 // ---------------------------------------------------------------------
 // Entry points.
 // ---------------------------------------------------------------------
@@ -1036,10 +1076,11 @@ static EDGE_ALWAYS_INLINE int lb_forward(struct xdp_md *ctx, struct vip_value *r
 
 	// The inner packet is pushed completely unmodified: no translation and no
 	// checksum touch, the client's packet travelling inside untouched to the
-	// backend, which replies to the client directly.
+	// backend, which replies to the client directly. A backend on this node is
+	// delivered through the kernel instead of the FIB (backend_is_local).
 	__u32 egress_ifindex = 0;
 	int pushed = push_outer_header(ctx, cfg->encap_src, b->usid, outer_payload_len, nexthdr, stats,
-				       &egress_ifindex, frag_mtu);
+				       &egress_ifindex, frag_mtu, backend_is_local(b->usid, cfg->encap_src));
 	if (pushed == EDGE_PUSH_TO_KERNEL)
 		return XDP_PASS;
 	if (pushed != 0)
