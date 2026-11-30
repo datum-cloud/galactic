@@ -433,6 +433,19 @@ func clab(node string) string {
 
 func transitRouter() string { return clab("tr1") }
 
+// uplinkDev returns tr1's device toward gateway: def, unless
+// EDGE_CONFORMANCE_UPLINK_DEV ("node=dev,...") names another. The tagged
+// transport variant (deploy/containerlab/scripts/vlan-transport.sh) moves a
+// link's addresses onto a VLAN netdevice, which the pin must then name.
+func uplinkDev(gateway, def string) string {
+	for _, pair := range strings.Split(os.Getenv("EDGE_CONFORMANCE_UPLINK_DEV"), ",") {
+		if node, dev, ok := strings.Cut(pair, "="); ok && node == gateway {
+			return dev
+		}
+	}
+	return def
+}
+
 // pin routes f's VIP from tr1 to gateway only, more specific than the
 // prefix both dfw edge nodes originate.
 func (p *listenerProof) pin(t *testing.T, f listenerFamily, gateway string) {
@@ -443,7 +456,7 @@ func (p *listenerProof) pin(t *testing.T, f listenerFamily, gateway string) {
 		fam, plen = "-4", "/32"
 	}
 	if _, err := nodeExec(transitRouter(), "ip", fam, "route", "replace", f.vip+plen, "via", up[0], "dev",
-		up[1]); err != nil {
+		uplinkDev(gateway, up[1])); err != nil {
 		t.Fatal(err)
 	}
 }
