@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"go.miloapis.com/instrumentation/metrics"
 
@@ -21,6 +22,7 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/edgeattach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/edgemetrics"
 	"go.datum.net/galactic/internal/plumbing/ebpf/edgeprog"
+	"go.datum.net/galactic/internal/plumbing/ebpf/vlanegress"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpattach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
@@ -294,9 +296,42 @@ func installGateway(
 		missing = append(missing, returnSet.reconcile(ctx, returnTargets)...)
 	}
 	coverage.set(missing)
-	go watchTargets(ctx, publicInterface, internalInterfaces, publicSet, returnSet, coverage, ipv4)
+	syncVLANEgress(objs.VlanEgress, publicInterface, internalInterfaces, true)
+	go watchTargets(ctx, publicInterface, internalInterfaces, publicSet, returnSet, coverage, ipv4, objs.VlanEgress)
 
 	return nil
+}
+
+// syncVLANEgress fills edgedsr.c's vlan_egress from the gateway's configured
+// sides: the public interface and every internal interface that is a VLAN
+// netdevice. A route the datapath resolves through one of them leaves through
+// its lower device with that side's tag pushed in XDP, since a native redirect
+// to a VLAN netdevice transmits nothing. A side that cannot be resolved keeps
+// no row and is reported; the attachment itself reports a missing interface.
+// logSides logs each tagged side, which startup does once.
+func syncVLANEgress(m *ebpf.Map, publicInterface string, internalInterfaces []string, logSides bool) {
+	names := append([]string{publicInterface}, internalInterfaces...)
+	lowers, ifindexes, err := vlanegress.FromNetlink(names)
+	if err != nil {
+		slog.Warn("Cannot resolve every edge gateway interface for VLAN egress; routes through the ones "+
+			"left out are redirected to the VLAN device as the FIB names it", "err", err)
+	}
+	if err := vlanegress.Sync(m, lowers, ifindexes); err != nil {
+		slog.Warn("Cannot update the edge gateway's VLAN egress map", "err", err)
+	}
+	if !logSides {
+		return
+	}
+	for i, ifindex := range ifindexes {
+		side := "internal"
+		if publicInterface != "" && i == 0 {
+			side = "public"
+		}
+		if lower, vid, ok := lowers.VLANLower(ifindex); ok {
+			slog.Info("Edge gateway side is tagged; its XDP hook runs in generic mode on the VLAN device",
+				"side", side, "ifindex", ifindex, "vlanID", vid, "lowerIfindex", lower)
+		}
+	}
 }
 
 // targetSet keeps one of the gateway's programs on a set of interfaces and
@@ -566,9 +601,10 @@ func (c *datapathCoverage) configure(targets []string) []string {
 // resolution failure, such as a bond in the moment between losing a member and
 // enslaving its replacement, keeps every attachment and skips that pass.
 func watchTargets(ctx context.Context, publicInterface string, internalInterfaces []string,
-	publicSet, returnSet targetSet, coverage *datapathCoverage, ipv4 *ipv4Forwarding,
+	publicSet, returnSet targetSet, coverage *datapathCoverage, ipv4 *ipv4Forwarding, vlanEgress *ebpf.Map,
 ) {
 	xdpattach.OnNetlinkChange(ctx, func() {
+		syncVLANEgress(vlanEgress, publicInterface, internalInterfaces, false)
 		var (
 			targets []string
 			err     error
