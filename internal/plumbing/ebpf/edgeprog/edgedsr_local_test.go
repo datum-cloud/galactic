@@ -114,3 +114,43 @@ func TestEdgeLB_RemoteBackendIsNotLocal(t *testing.T) {
 		t.Errorf("local_deliveries = %d, want 0", got)
 	}
 }
+
+// TestEdgeLB_LocalComparisonWidth pins backend_is_local to exactly the first
+// 64 bits. testUSID is fc00:1:2::a1b2. An encapsulation source that shares its
+// first 48 bits but differs in bits 48 to 63 is another node and takes the FIB
+// lookup; one that differs only from bit 64 on, the first bit past the Node
+// ID, is this node and is delivered locally.
+func TestEdgeLB_LocalComparisonWidth(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		encap netip.Addr
+		local bool
+	}{
+		{name: "differs in bits 48 to 63", encap: netip.MustParseAddr("fc00:1:2:1::1"), local: false},
+		{name: "differs from bit 64", encap: netip.MustParseAddr("fc00:1:2:0:8000::1"), local: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			requireRoot(t)
+			objs := loadObjects(t)
+			installChainStub(t, objs, roleGatewayLB|roleEgress)
+			vip := netip.MustParseAddr("2001:db8::100")
+			putIPv4VIP(t, objs, ipprotoTCP, 443, vip, testUSID)
+			if err := objs.EncapConfigTable.Put(uint32(0), EdgedsrEncapConfig{EncapSrc: tt.encap.As16()}); err != nil {
+				t.Fatalf("populate encap_config_table: %v", err)
+			}
+			pkt := buildL4Packet(t, ipprotoTCP, vip, netip.MustParseAddr("2001:db8:ffff::1"), 41000, 443, nil)
+
+			ret, _ := runLB(t, objs, pkt)
+			if got := ret == xdpPass; got != tt.local {
+				t.Errorf("XDP_PASS = %v (verdict %d), want %v", got, ret, tt.local)
+			}
+			want := uint64(0)
+			if tt.local {
+				want = 1
+			}
+			if got := sumPerCPU(t, objs.LocalDeliveries, 0); got != want {
+				t.Errorf("local_deliveries = %d, want %d", got, want)
+			}
+		})
+	}
+}
