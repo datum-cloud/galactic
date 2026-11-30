@@ -1,75 +1,231 @@
 #!/bin/bash
-# vlan-transport-interrupt.sh OUT: interruption baselines for the tagged
-# transport variant (acceptance rows V23, V24, V27, V28). A tenant pod on
-# sjc's compute node pings the off-fabric host every 20 ms through sjc's NAT
-# shard, crossing both of sjc's transport sides, while one event happens. The
-# interruption is the longest run of missing replies times 20 ms.
+# vlan-transport-interrupt.sh OUT [EVENT...]: interruption timing for the
+# tagged transport variant (acceptance rows V21 to V28, and their untagged
+# baselines in C1). Three probes send every 20 ms while one event happens:
 #
-# Events, each with its own prober:
-#   restart-C1         galactic-nat restarted on untagged sides (V27 baseline)
-#   transition-C1-C2   C1 to C2 with parent selection (V23)
-#   restart-C2         galactic-nat restarted with the public side tagged (V27)
-#   recreate-C2        the edge's public VLAN netdevice deleted and recreated (V24)
-#   rollback-C2-C1     C2 back to C1 (V28)
+#   public   tr2 pings sjc-worker2's public address: the public side alone
+#   fabric   sjc-worker pings sjc-worker2's fabric address: the fabric side alone
+#   tenant   sjc's ns20 pod pings the off-fabric host through sjc's NAT shard,
+#            crossing both sides
 #
-# Runs inside the lab reservation; leaves sjc at C1.
+# Each probe's interruption is its longest run of missing replies times
+# 20 ms. Results go to OUT/interrupt.tsv as "name probe replies sent gap_ms
+# event", where name is the event's position and spelling (01-restart_all),
+# and the old netdevice check to OUT/<name>.stale.
+#
+# Events:
+#   restart:COMPONENT    roll galactic-nat, galactic-gateway (the edge's own
+#                        DaemonSet) or galactic-cni; restart:all rolls the three,
+#                        the contract's reconfiguration step 4
+#   apply:CELL[:SELECT[:VAR=VAL,...]]
+#                        vlan-transport.sh apply, with PUB_VID, FAB_VID,
+#                        PUB_PARENT or FAB_PARENT set for that apply only
+#   revert               vlan-transport.sh revert
+#   recreate:SIDE        delete the edge's VLAN netdevice on SIDE (public or
+#                        fabric) and recreate it with its ID and addresses
+#   member:SIDE          take the peer end's first bond member on SIDE down
+#                        for MEMBER_HOLD seconds (default 10), then up
+#   neigh:SIDE           flush the edge's neighbours on SIDE's logical interface
+#   route:SIDE           hard-reset the BGP sessions on SIDE: tr2's toward
+#                        the edge (public), the edge's toward sjc-worker (fabric)
+#
+# With no EVENT, runs #1401's sequence: restart:galactic-nat in C1,
+# apply:C2:parent, restart:galactic-nat, recreate:public, revert.
+#
+# Runs inside the lab reservation. Events change the variant's state as the
+# named command does; the caller reverts at the end.
 set -uo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 source "${SCRIPT_DIR}/lib.sh"
 OUT=${1:?out}
+shift
+LAB=${LAB:-gvpc}
 VT="${SCRIPT_DIR}/vlan-transport.sh"
 CP=sjc-control-plane
 EDGE=sjc-worker2
+COMPUTE=sjc-worker
+TR=clab-${LAB}-tr2
+NS=galactic-system
 TARGET=2001:db8:1:40::2
+PUB_ADDR=2001:db8:1:21::2
+FAB_ADDR=2001:db8:1:20::1
 INTERVAL=0.02
-COUNT=9000 # 180 s, enough for an apply or revert to finish
+COUNT=${PROBE_COUNT:-9000} # 180 s at 20 ms, enough for an apply or revert to finish
+DELAY=${EVENT_DELAY:-10}
+MEMBER_HOLD=${MEMBER_HOLD:-10}
 mkdir -p "${OUT}"
 
-POD=$(pod_name "${CP}" ns20)
+kc() { docker exec "${CP}" kubectl -n "${NS}" "$@"; }
+field() { docker exec "${EDGE}" sh -c "grep '^$1=' /galactic/vlan-transport.state 2>/dev/null | cut -d= -f2-"; }
 
-# probe NAME EVENT_DELAY COMMAND...: start the prober, run COMMAND after
-# EVENT_DELAY seconds, wait for the prober, and report the longest gap.
-probe() {
-  local name="$1" delay="$2"
-  shift 2
-  docker exec "${CP}" kubectl -n ns20 exec "${POD}" -- \
-    ping -6 -n -i "${INTERVAL}" -c "${COUNT}" -W 1 "${TARGET}" >"${OUT}/${name}.ping" 2>&1 &
-  local pinger=$!
-  sleep "${delay}"
-  echo "event ${name} at $(date -u +%T.%N | cut -c1-12): $*"
-  "$@" >"${OUT}/${name}.event" 2>&1
-  wait "${pinger}"
-  python3 - "${OUT}/${name}.ping" "${COUNT}" <<'EOF' | tee -a "${OUT}/results.txt"
+# side_dev SIDE prints the edge's logical interface on SIDE now.
+side_dev() {
+  local d
+  d=$(field "$1" | cut -d/ -f1)
+  if [ -n "${d}" ]; then echo "${d}"; elif [ "$1" = public ]; then echo bond0; else echo bond1; fi
+}
+
+restart() {
+  local ds="$1"
+  if [ "${ds}" = galactic-gateway ]; then
+    ds=$(kc get ds -o name | grep -E "galactic-gateway.*${EDGE}" | head -1 | cut -d/ -f2)
+  fi
+  echo "change: rollout restart ds/${ds}"
+  kc rollout restart "ds/${ds}"
+  kc rollout status "ds/${ds}" --timeout=180s
+}
+
+recreate() {
+  local dev vid addrs
+  dev=$(side_dev "$1")
+  vid=${dev##*.}
+  [ "${dev}" != "${vid}" ] || { echo "recreate: ${1} side ${dev} is not a VLAN netdevice"; return 1; }
+  addrs=$(docker exec "${EDGE}" sh -c "ip -o addr show dev ${dev} scope global | awk '{print \$4}'")
+  echo "change: ${EDGE}: ip link del ${dev}; recreate it with VID ${vid} and ${addrs//$'\n'/ }"
+  docker exec "${EDGE}" ip link del "${dev}"
+  docker exec "${EDGE}" ip link add link "${dev%.*}" name "${dev}" type vlan id "${vid}"
+  docker exec "${EDGE}" ip link set "${dev}" up
+  local a
+  for a in ${addrs}; do docker exec "${EDGE}" ip addr add "${a}" dev "${dev}"; done
+}
+
+# member SIDE: the peer end's first member, as vlan-transport.sh names it.
+# On C5's shared parent both sides ride bondsw, whose far end is the bridge
+# node's e1 and e2.
+member() {
+  local node dev
+  if [[ "$(field pub_spec)" == shared/* ]]; then
+    node=clab-${LAB}-vtsw dev=e1
+  elif [ "$1" = public ]; then
+    node=${TR} dev=eth1
+  else
+    node=${COMPUTE} dev=eth1
+  fi
+  echo "change: ${node}: ip link set ${dev} down; ${MEMBER_HOLD}s; up"
+  docker exec "${node}" ip link set dev "${dev}" down
+  sleep "${MEMBER_HOLD}"
+  docker exec "${node}" ip link set dev "${dev}" up
+}
+
+neigh() {
+  local dev
+  dev=$(side_dev "$1")
+  echo "change: ${EDGE}: ip neigh flush dev ${dev}"
+  docker exec "${EDGE}" ip neigh flush dev "${dev}"
+}
+
+route() {
+  if [ "$1" = public ]; then
+    echo "change: tr2: clear bgp 2001:db8:1:21::2 and 10.1.21.2"
+    docker exec "${TR}" vtysh -c "clear bgp 2001:db8:1:21::2" -c "clear bgp 10.1.21.2"
+  else
+    local pod
+    pod=$(kc get pods -l app.kubernetes.io/name=fabric-router --field-selector "spec.nodeName=${EDGE}" -o name)
+    echo "change: ${EDGE} FRR: clear bgp 2001:db8:1:20::2 and 10.1.20.2"
+    kc exec "${pod}" -c frr -- vtysh -c "clear bgp 2001:db8:1:20::2" -c "clear bgp 10.1.20.2"
+  fi
+}
+
+apply_event() { # CELL[:SELECT[:VAR=VAL,...]]
+  local cell select vars kv
+  IFS=: read -r cell select vars <<<"$1"
+  local -a set_vars=() kvs=()
+  IFS=, read -ra kvs <<<"${vars}"
+  for kv in "${kvs[@]}"; do
+    case "${kv%%=*}" in PUB_VID | FAB_VID | PUB_PARENT | FAB_PARENT) set_vars+=("${kv}") ;; '') ;; *) echo "apply: ignoring ${kv}" ;; esac
+  done
+  env "${set_vars[@]}" LAB="${LAB}" "${VT}" apply "${cell}" "${select:-logical}"
+}
+
+run_event() {
+  case "$1" in
+    restart:all) restart galactic-cni && restart galactic-gateway && restart galactic-nat ;;
+    restart:*) restart "${1#restart:}" ;;
+    apply:*) apply_event "${1#apply:}" ;;
+    revert) LAB=${LAB} "${VT}" revert ;;
+    recreate:*) recreate "${1#recreate:}" ;;
+    member:*) member "${1#member:}" ;;
+    neigh:*) neigh "${1#neigh:}" ;;
+    route:*) route "${1#route:}" ;;
+    *) echo "unknown event $1"; return 2 ;;
+  esac
+}
+
+# links_now prints "ifindex name" for every link on the edge.
+links_now() { docker exec "${EDGE}" ip -o link show | awk -F': ' '{split($2, n, "@"); print $1, n[1]}'; }
+
+# stale NAME BEFORE: after an event, look for anything still naming a
+# netdevice that went away or came back with a new ifindex.
+stale() {
+  local name="$1" before="$2" idx dev now
+  now=$(links_now)
+  {
+    while read -r idx dev; do
+      grep -qx "${idx} ${dev}" <<<"${now}" && continue
+      echo "gone or recreated: ${dev} (old ifindex ${idx})"
+      # A recreated device rightly has routes under its old name again.
+      if ! awk '{print $2}' <<<"${now}" | grep -qx "${dev}"; then
+        docker exec "${EDGE}" sh -c "ip route show table all; ip -6 route show table all" | grep -qw "dev ${dev}" \
+          && echo "stale: a route still names ${dev}"
+      fi
+      docker exec "${EDGE}" sh -c "ip -d link show" | grep -E "^${idx}: " | grep -q xdp && echo "stale: XDP still on ifindex ${idx}"
+      if docker exec "${EDGE}" sh -c 'command -v bpftool' >/dev/null 2>&1; then
+        docker exec "${EDGE}" bpftool map dump name vlan_egress 2>/dev/null \
+          | grep -Eq "\"key\": ${idx}(,|\$)" && echo "stale: vlan_egress row for ifindex ${idx}"
+      else
+        echo "map check: bpftool not on ${EDGE} (not checked)"
+      fi
+    done <<<"${before}"
+  } | tee "${OUT}/${name}.stale"
+  grep -q '^stale:' "${OUT}/${name}.stale" || echo "stale: none" | tee -a "${OUT}/${name}.stale"
+}
+
+gap() { # FILE PROBE NAME EVENT
+  python3 -I - "$1" "${COUNT}" "$2" "$3" "$4" <<'EOF'
 import re, sys
-path, count = sys.argv[1], int(sys.argv[2])
+path, count, probe, name, event = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
 seen = set(int(m.group(1)) for m in re.finditer(r"icmp_seq=(\d+)", open(path).read()))
 gap = run = 0
 for s in range(1, count + 1):
     run = 0 if s in seen else run + 1
     gap = max(gap, run)
-name = path.rsplit("/", 1)[1][:-5]
-print("%s: %d/%d replies, longest gap %d probes = %d ms" % (name, len(seen), count, gap, gap * 20))
+print("%s\t%s\t%d\t%d\t%d\t%s" % (name, probe, len(seen), count, gap * 20, event))
 EOF
 }
 
-restart_nat() {
-  docker exec "${CP}" kubectl -n galactic-system rollout restart ds/galactic-nat
-  docker exec "${CP}" kubectl -n galactic-system rollout status ds/galactic-nat --timeout=120s
+# probe NAME EVENT: start the probes, run EVENT after DELAY seconds, wait for
+# the probes, and report each one's longest gap.
+probe() {
+  local name="$1" event="$2" pod before
+  pod=$(pod_name "${CP}" ns20)
+  local -a pids=()
+  docker exec "${TR}" ping -6 -n -i "${INTERVAL}" -c "${COUNT}" -W 1 "${PUB_ADDR}" >"${OUT}/${name}.public.ping" 2>&1 &
+  pids+=($!)
+  docker exec "${COMPUTE}" ping -6 -n -i "${INTERVAL}" -c "${COUNT}" -W 1 "${FAB_ADDR}" >"${OUT}/${name}.fabric.ping" 2>&1 &
+  pids+=($!)
+  docker exec "${CP}" kubectl -n ns20 exec "${pod}" -- \
+    ping -6 -n -i "${INTERVAL}" -c "${COUNT}" -W 1 "${TARGET}" >"${OUT}/${name}.tenant.ping" 2>&1 &
+  pids+=($!)
+  sleep "${DELAY}"
+  before=$(links_now)
+  echo "event ${name} at $(date -u +%T.%N | cut -c1-12): ${event}"
+  run_event "${event}" >"${OUT}/${name}.event" 2>&1
+  echo "event ${name} exit $?" >>"${OUT}/${name}.event"
+  wait "${pids[@]}"
+  local p
+  for p in public fabric tenant; do
+    gap "${OUT}/${name}.${p}.ping" "${p}" "${name}" "${event}" | tee -a "${OUT}/interrupt.tsv"
+  done
+  stale "${name}" "${before}" >/dev/null
 }
 
-recreate_vlan() {
-  local dev vid
-  dev=$(docker exec "${EDGE}" sh -c "grep '^public=' /galactic/vlan-transport.state | cut -d= -f2 | cut -d/ -f1")
-  vid=${dev##*.}
-  echo "change: ${EDGE}: ip link del ${dev}; recreate it with VID ${vid} and its addresses"
-  docker exec "${EDGE}" sh -c "ip link del ${dev} && ip link add link ${dev%.*} name ${dev} type vlan id ${vid} \
-    && ip link set ${dev} up && ip -6 addr add 2001:db8:1:21::2/64 dev ${dev} && ip -4 addr add 10.1.21.2/24 dev ${dev}"
-}
-
-probe restart-C1 10 restart_nat
-probe transition-C1-C2 10 "${VT}" apply C2 parent
-probe restart-C2 10 restart_nat
-probe recreate-C2 10 recreate_vlan
-probe rollback-C2-C1 10 "${VT}" revert
-cat "${OUT}/results.txt"
+if [ "$#" -eq 0 ]; then
+  set -- restart:galactic-nat apply:C2:parent restart:galactic-nat recreate:public revert
+fi
+i=0
+for event in "$@"; do
+  i=$((i + 1))
+  probe "$(printf '%02d-%s' "${i}" "$(tr ':=,' '___' <<<"${event}")")" "${event}"
+done
+cat "${OUT}/interrupt.tsv"
