@@ -1377,14 +1377,8 @@ tasks:
     cmds:
       - ./scripts/verify-ns40.sh
 
-  # Tagged/untagged transport variant (docs/designs/vlan-transport/, #1401).
-  # Moves sjc's public and fabric sides between 802.1Q and untagged transport
-  # at run time; see scripts/vlan-transport.sh. CELL is one of
-  # resources/vlan-transport/cells.env; SELECT=logical names each side's
-  # logical interface, as the contract requires, and SELECT=parent names the
-  # parent instead. PUB_VID and FAB_VID override the cell's IDs. Run every
-  # target except plan inside a containerlab-manager reservation, and end
-  # with variant:vlan-transport:revert.
+  # Run every vlan-transport target except plan inside a containerlab-manager
+  # reservation, and end with variant:vlan-transport:revert (README).
   "variant:vlan-transport:plan":
     desc: Print what applying a transport cell would change, without touching the lab (CELL=, SELECT=)
     requires:
