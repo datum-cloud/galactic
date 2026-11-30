@@ -152,6 +152,14 @@ rejects a set SRv6 address that isn't a native IPv6 address (an IPv4 or
 one is derived from the node's `BGPRouter`; two `BGPRouter`s for the same
 node that derive different addresses stop the gateway at startup.
 
+The gateway delivers a flow whose backend is on its own node only while its
+SRv6 address is the node's locator address, since it recognizes the node's
+own backends by that address's first 64 bits. A derived address always is.
+A set one is compared once, at startup, against the node's `BGPRouter`: one
+outside the node's locator, or a router not readable then, leaves local
+delivery off until the gateway restarts, and the gateway logs why. See
+[packet paths](packet-paths.md).
+
 The `8081`/`5181` metrics/gRPC-health port defaults deliberately differ
 from `galactic-router`'s own `9179`/`5179` defaults, because on a gateway
 node both run as separate `hostNetwork: true` pods — every port either one

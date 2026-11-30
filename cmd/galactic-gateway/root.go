@@ -161,6 +161,10 @@ func runCmd(cfg *config.GatewayConfig) error {
 	if ipv4VIPs {
 		ipv4 = newIPv4Forwarding()
 	}
+	// localDelivery is whether edge_lb recognizes this node's own backends
+	// (encapSourceIsNodeLocator); it stays false with no datapath.
+	localDelivery := false
+	publicInterface := cfg.PublicInterface
 	if cfg.DatapathEnabled {
 		if err := sysctl.SetProcSysPath(cfg.ProcSysPath); err != nil {
 			return err
@@ -169,6 +173,7 @@ func runCmd(cfg *config.GatewayConfig) error {
 		if err != nil {
 			return err
 		}
+		localDelivery = encapSourceIsNodeLocator(ctx, mgr.GetAPIReader(), nodeName, cfg.SRv6Address, encapSrc)
 		gwDatapath, err = setupGatewayDatapath(ctx, cfg.PublicInterface, cfg.InternalInterfaces, encapSrc,
 			cfg.XDPAttach, ipv4, coverage)
 		if err != nil {
@@ -213,6 +218,9 @@ func runCmd(cfg *config.GatewayConfig) error {
 		ReturnPath:    returnPath,
 		IPv4VIPs:      ipv4VIPs,
 		BackendHealth: backendHealth,
+		LocalDelivery: func() bool {
+			return localDelivery && usidIngressAttached(publicInterface)
+		},
 		// Forwarding follows need: on only once an IPv4 VIP is about to load.
 		EnsureIPv4Forwarding: ipv4.enable,
 		Scope:                scope,

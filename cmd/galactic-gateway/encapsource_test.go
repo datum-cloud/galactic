@@ -24,6 +24,8 @@ const (
 	testEncapNode    = "dfw-worker2"
 	testEncapLocator = "2001:db8:ff01::/48"
 	testEncapDerived = "2001:db8:ff01:1002::"
+	// testEncapOutside is a configured source outside testEncapLocator.
+	testEncapOutside = "2001:db8:ffff::1"
 )
 
 func testEncapRouter(namespace, name, node, locator string, nodeID int32) *bgpv1alpha1.BGPRouter {
@@ -56,9 +58,9 @@ func TestResolveEncapSource(t *testing.T) {
 	}{
 		{
 			name:       "configured value wins over the router",
-			configured: "2001:db8:ffff::1",
+			configured: testEncapOutside,
 			routers:    []client.Object{testEncapRouter("galactic-system", "r", testEncapNode, testEncapLocator, 0x1002)},
-			want:       "2001:db8:ffff::1",
+			want:       testEncapOutside,
 		},
 		{
 			name:    "derived from this node's router",
@@ -233,5 +235,35 @@ func TestResolveEncapSourceListErrorStopsWithContext(t *testing.T) {
 	}
 	if !errors.Is(err, errTestAPIDown) {
 		t.Errorf("resolveEncapSource() error = %v, want it to wrap the last list error", err)
+	}
+}
+
+// TestEncapSourceIsNodeLocator covers when the gateway reports LocalDelivery:
+// a derived source always names this node; a configured one only while it
+// shares the Block and Node ID of this node's locator address.
+func TestEncapSourceIsNodeLocator(t *testing.T) {
+	router := testEncapRouter("galactic-system", "r", testEncapNode, testEncapLocator, 0x1002)
+	for _, tt := range []struct {
+		name       string
+		configured string
+		encapSrc   string
+		routers    []client.Object
+		want       bool
+	}{
+		{name: "derived", encapSrc: testEncapDerived, want: true},
+		{name: "configured inside the node's locator", configured: "2001:db8:ff01:1002::7",
+			encapSrc: "2001:db8:ff01:1002::7", routers: []client.Object{router}, want: true},
+		{name: "configured outside the node's locator", configured: testEncapOutside,
+			encapSrc: testEncapOutside, routers: []client.Object{router}, want: false},
+		{name: "configured with no router yet", configured: testEncapDerived,
+			encapSrc: testEncapDerived, want: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := encapSourceIsNodeLocator(context.Background(), testEncapReader(t, tt.routers...),
+				testEncapNode, tt.configured, tt.encapSrc)
+			if got != tt.want {
+				t.Errorf("encapSourceIsNodeLocator = %t, want %t", got, tt.want)
+			}
+		})
 	}
 }

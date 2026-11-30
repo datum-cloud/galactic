@@ -16,6 +16,7 @@ import (
 
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/config"
+	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
 	"go.datum.net/galactic/internal/plumbing/srv6"
 )
 
@@ -143,4 +144,56 @@ func encapSourceFromRouters(ctx context.Context, reader client.Reader, nodeName 
 		return netip.Addr{}, noRouterYetError{nodeName: nodeName}
 	}
 	return found, nil
+}
+
+// encapSourceIsNodeLocator reports whether encapSrc, as resolveEncapSource
+// returned it, names this node: whether its first 64 bits, the Block and Node
+// ID, are those of this node's locator address. edge_lb treats a backend uSID
+// with those bits as local and delivers it through the node's own uplink, so
+// the gateway reports LocalDelivery only when this holds.
+//
+// A derived source is the node's locator address by construction. A
+// configured one is compared against the BGPRouter targeting this node, read
+// once: one that differs, or a router not readable yet, reports false and is
+// logged, and the gateway goes on dropping local flows as before.
+func encapSourceIsNodeLocator(
+	ctx context.Context, reader client.Reader, nodeName, configured, encapSrc string,
+) bool {
+	if configured == "" {
+		return true
+	}
+	src, err := netip.ParseAddr(encapSrc)
+	if err != nil {
+		return false
+	}
+	node, err := encapSourceFromRouters(ctx, reader, nodeName)
+	if err != nil {
+		slog.Warn("Not delivering to backends on this node: its locator could not be read",
+			"nodeName", nodeName, "error", err)
+		return false
+	}
+	if a, b := src.As16(), node.As16(); [8]byte(a[:8]) != [8]byte(b[:8]) {
+		slog.Warn("Not delivering to backends on this node: the configured SRv6 encapsulation source "+
+			"is outside this node's locator", "configured", src, "locator", node)
+		return false
+	}
+	return true
+}
+
+// usidIngressAttached reports whether usid_ingress is attached on iface, the
+// public interface edge_lb runs on, where a flow for a backend on this node
+// is handed up. Without it the packet meets the discard route for the node's
+// own locator, so the gateway must not report LocalDelivery. A failure is
+// logged at debug level: it is asked on every status write and is expected
+// until galactic-cni attaches.
+func usidIngressAttached(iface string) bool {
+	if iface == "" {
+		return false
+	}
+	if err := attach.IngressAttachedTo(iface); err != nil {
+		slog.Debug("Not delivering to backends on this node: usid_ingress is not attached to the public interface",
+			"interface", iface, "error", err)
+		return false
+	}
+	return true
 }
