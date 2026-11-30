@@ -4,7 +4,10 @@
 # dispatcher (xdp_dispatch) and any program galactic-gateway or galactic-nat
 # attached directly (edge_lb, edge_return, nat_ingress). It reads the mode
 # from the kernel, as `ip -d link show` reports it (xdp or xdpgeneric), and
-# fails on any attachment in the other mode or a node with none at all. It
+# fails on any attachment in the other mode or a node with none at all. A
+# VLAN netdevice, a tagged transport side's logical interface, is expected
+# in generic mode whatever EXPECT says: the kernel offers it no native XDP
+# (docs/designs/vlan-transport/contract.md section 5). It
 # then checks that every galactic-gateway and galactic-nat pod logged the
 # same mode, and prints the source each logged (driver or forced).
 #
@@ -52,7 +55,8 @@ for link in json.load(sys.stdin):
         continue
     seen += 1
     mode = modes.get(xdp.get("mode"), str(xdp.get("mode")))
-    ok = mode == expect
+    want = "generic" if link.get("linkinfo", {}).get("info_kind") == "vlan" else expect
+    ok = mode == want
     bad += not ok
     verdict = "ok" if ok else "WRONG MODE"
     print("  %s %s: %s %s %s" % (node, link["ifname"], mode, ",".join(sorted(names)), verdict))
