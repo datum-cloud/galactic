@@ -7,6 +7,7 @@ package attachreg
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net"
 	"net/netip"
@@ -36,7 +37,9 @@ var ErrNoEnforcement = errors.New("traffic policy is on but this node cannot enf
 // datapath under that VRF's own uSID entry: it allocates no Argument. It
 // writes the link's traffic policy row, with addr as its only address, and
 // its ifindex_vrf_table and ifindex_egress_kind_table rows, then attaches
-// usid_egress to its tc ingress and tp_deliver to its tc egress. Where the
+// usid_egress to its tc ingress and tp_deliver to its tc egress. It also
+// writes this node's public_uplink_table row, as CNI ADD does, without
+// failing the registration when the uplink cannot be resolved. Where the
 // VRF has more than one entry, the lowest Argument is used, so every call
 // picks the same one.
 //
@@ -86,6 +89,17 @@ func RegisterHostLink(pinDir string, vrfTableID uint32, ifindex uint32, ifname s
 	}
 	if err := attachUsidEgress(pinDir, ifname); err != nil {
 		return fmt.Errorf("attach eBPF usid_egress to host interface %q: %w", ifname, err)
+	}
+	// A listener attachment's VIP replies leave through this node's public
+	// uplink, and an edge node with no CNI attachment has nothing else that
+	// writes the row first: CNI ADD never runs there and the datapath repair
+	// skips a node with no CNI attachment. Non-fatal, as on ADD, because
+	// resolving it needs a converged underlay neighbor: galactic-edge
+	// registers every link again on each resync, which retries it, and once
+	// the row exists the uplink watch in galactic-cni keeps it current.
+	if err := registerPublicUplink(pinDir); err != nil {
+		slog.Warn("Could not register this node's public uplink; a listener's VIP replies are dropped until it is",
+			"interface", ifname, "err", err)
 	}
 	// tp_deliver checks what the kernel itself transmits to the link: the
 	// traffic policy, and an edge link's forwarding gate.
