@@ -107,6 +107,13 @@ spec:
             # docs/nat/configuration.md#active-active-egress.
             - name: GALACTIC_CNI_EGRESS_MODE
               value: ordered
+            # Matches this node's entry in
+            # GALACTIC_CNI_EBPF_INTERFACES_BY_NODE, which both containers
+            # read.
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
           # Documentation only: hostNetwork: true means these are the
           # process's actual listen ports on the node, not something
           # Kubernetes publishes -- containerPort here doesn't change

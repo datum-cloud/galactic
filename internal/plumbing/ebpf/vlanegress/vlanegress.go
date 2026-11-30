@@ -10,8 +10,9 @@
 // netdevice has no ndo_xdp_xmit. For each configured tagged side the map holds
 // the VLAN netdevice's lower device and VLAN ID, and the program pushes the tag
 // and redirects to the lower device instead. Rows are derived from netlink
-// only, never from a separate setting, and only for the logical interfaces the
-// component is configured with: see docs/designs/vlan-transport/contract.md.
+// only, through internal/plumbing/transport, never from a separate setting,
+// and only for the logical interfaces the component is configured with: see
+// docs/designs/vlan-transport/contract.md.
 package vlanegress
 
 import (
@@ -19,13 +20,13 @@ import (
 	"fmt"
 
 	"github.com/cilium/ebpf"
-	"github.com/vishvananda/netlink"
+
+	"go.datum.net/galactic/internal/plumbing/transport"
 )
 
 // Lowers resolves a configured tagged side's VLAN netdevice to its lower
 // device and VLAN ID. ok is false for any ifindex that is not a configured
-// tagged side. The shared transport resolution's Set implements it; Netlink is
-// a minimal implementation over netlink for the named logical interfaces.
+// tagged side. *transport.Set implements it.
 type Lowers interface {
 	VLANLower(ifindex int) (lower int, vid uint16, ok bool)
 }
@@ -89,80 +90,50 @@ func Sync(m Table, lowers Lowers, ifindexes []int) error {
 	return errors.Join(errs...)
 }
 
-// linkByNameFn and linkByIndexFn are override points so tests can substitute a
-// fake netlink view.
-var (
-	linkByNameFn  = netlink.LinkByName
-	linkByIndexFn = netlink.LinkByIndex
-)
-
-// Netlink is Lowers over netlink for a fixed set of logical interfaces.
-type Netlink struct {
-	rows map[int]Value
+// Side names the logical interfaces a component is configured with for one
+// transport side. transport.SideUnassigned is for a list that may hold both
+// sides, such as the egress translation shard's uplinks.
+type Side struct {
+	Side  transport.Side
+	Names []string
 }
 
-// VLANLower implements Lowers.
-func (n *Netlink) VLANLower(ifindex int) (int, uint16, bool) {
-	v, ok := n.rows[ifindex]
-	return int(v.LowerIfindex), v.VID, ok
-}
+// links is the netlink view Resolve reads; tests substitute a fake.
+var links = transport.Netlink
 
-// FromNetlink resolves each of names, the logical interfaces of a component's
-// configured sides. It returns their ifindexes, in order, and a Lowers holding
-// every one that is an 802.1Q VLAN netdevice with an ID from 1 to 4094 on a
-// parent that exists and is not itself a VLAN: a usable tagged side. An empty
-// name is skipped.
+// Resolve resolves every named logical interface through the shared transport
+// resolution and returns the resulting Set, which is the Lowers Sync takes,
+// and every resolved interface's ifindex. An empty name is skipped.
 //
-// A name that does not resolve, or a VLAN netdevice that is not a usable
-// tagged side, is left out and reported in the returned error; the caller
-// decides whether that is fatal. Without a row, the datapath redirects to the
-// VLAN netdevice as the FIB names it, which transmits only in generic mode.
-func FromNetlink(names []string) (*Netlink, []int, error) {
-	n := &Netlink{rows: map[int]Value{}}
+// A name that does not resolve, or that breaks the transport contract (VLAN ID
+// 0, 802.1ad, stacked tags, a missing or unsupported parent), is left out and
+// reported in the returned error; the caller decides whether that is fatal.
+// Without a row, the datapath redirects to the VLAN netdevice as the FIB names
+// it, which transmits only in generic mode. When the sides themselves conflict
+// (public and fabric on one interface), the Set is nil and holds no rows.
+func Resolve(sides ...Side) (*transport.Set, []int, error) {
 	var (
+		resolved  []transport.Resolution
 		ifindexes []int
 		errs      []error
 	)
-	for _, name := range names {
-		if name == "" {
-			continue
+	for _, s := range sides {
+		for _, name := range s.Names {
+			if name == "" {
+				continue
+			}
+			r, err := transport.ResolveWith(links, s.Side, name)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			resolved = append(resolved, r)
+			ifindexes = append(ifindexes, r.Index)
 		}
-		l, err := linkByNameFn(name)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("vlanegress: find link %q: %w", name, err))
-			continue
-		}
-		ifindex := l.Attrs().Index
-		ifindexes = append(ifindexes, ifindex)
-		vlan, ok := l.(*netlink.Vlan)
-		if !ok {
-			continue
-		}
-		if err := usable(vlan); err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		n.rows[ifindex] = Value{LowerIfindex: uint32(vlan.ParentIndex), VID: uint16(vlan.VlanId)}
 	}
-	return n, ifindexes, errors.Join(errs...)
-}
-
-// usable reports why vlan cannot carry a tagged side, or nil.
-func usable(vlan *netlink.Vlan) error {
-	name := vlan.Attrs().Name
-	if vlan.VlanProtocol != netlink.VLAN_PROTOCOL_UNKNOWN && vlan.VlanProtocol != netlink.VLAN_PROTOCOL_8021Q {
-		return fmt.Errorf("vlanegress: %s uses VLAN protocol %s; only 802.1Q is a supported transport tag",
-			name, vlan.VlanProtocol)
-	}
-	if vlan.VlanId < 1 || vlan.VlanId > 4094 {
-		return fmt.Errorf("vlanegress: %s has VLAN ID %d, outside 1 to 4094", name, vlan.VlanId)
-	}
-	parent, err := linkByIndexFn(vlan.ParentIndex)
+	set, err := transport.NewSet(resolved...)
 	if err != nil {
-		return fmt.Errorf("vlanegress: find parent %d of %s: %w", vlan.ParentIndex, name, err)
+		errs = append(errs, err)
 	}
-	if _, stacked := parent.(*netlink.Vlan); stacked {
-		return fmt.Errorf("vlanegress: %s sits on VLAN %s; stacked tags are not supported", name, parent.Attrs().Name)
-	}
-	return nil
+	return set, ifindexes, errors.Join(errs...)
 }

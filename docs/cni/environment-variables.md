@@ -130,6 +130,30 @@ field; as of this writing it is still env-only.
 
   **Type:** comma-separated string · **Default:** _(auto-detected)_
 
+- **`GALACTIC_CNI_EBPF_INTERFACES_BY_NODE`** gives individual nodes their
+  own `GALACTIC_CNI_EBPF_INTERFACES` list, so one cluster-wide DaemonSet can
+  name a tagged transport side on a node where the same interface plays a
+  different side elsewhere. Entries are separated by semicolons or newlines,
+  each `node=iface[,iface...]`:
+
+  ```yaml
+  - name: GALACTIC_CNI_EBPF_INTERFACES_BY_NODE
+    value: |
+      edge-a=bond0.101
+      compute-b=bond0
+  ```
+
+  `galactic-cni init` and `run` match the entry against `NODE_NAME` (or
+  `GALACTIC_CNI_NODE_NAME`), so set the variable on both the `install-cni`
+  and `credential-refresh` containers; the shipped DaemonSet gives both
+  `NODE_NAME`. A listed node's entry replaces `GALACTIC_CNI_EBPF_INTERFACES`
+  before anything resolves it, so the conflist carries the node's own list.
+  Other nodes keep the cluster-wide value or auto-detection. A malformed
+  value, a node listed twice, or a value set where the node name is unknown
+  fails startup.
+
+  **Type:** string · **Default:** _(unset)_
+
 - **`GALACTIC_CNI_EBPF_FILTER_PRIORITY`** — overrides the `tc` priority the
   ingress filter attaches at. Cilium also runs its own tc/bpf programs on
   the same native-device ingress hook, and the default has not been
@@ -141,6 +165,27 @@ field; as of this writing it is still env-only.
 
   **Type:** `uint16` · **Default:** `1` (highest/lowest-numbered priority
   `tc` allows)
+
+### Transport checks on the selected interfaces
+
+`galactic-cni run` checks every selected interface, however it was chosen,
+against the [transport contract](../designs/vlan-transport/contract.md#validation)
+before it attaches. It refuses to start on a named interface that does not
+exist, a VLAN with ID 0, an 802.1ad VLAN, a VLAN stacked on another VLAN, or
+a VLAN whose parent is missing, is a bond member, or is not a NIC or bond.
+
+While running, it re-checks on every health check (every 10 seconds) and on
+every change to the attached set. A failure then is reported once until it
+changes or clears, and does not detach anything.
+
+| Signal                                         | What it shows                                                                       |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `galactic_transport_side_info`                 | Each selected interface's derived mode, VLAN ID and parent, always 1                |
+| `galactic_transport_side_changes_total`        | Changes since the last check, such as `recreated` or `members_changed`, by `reason` |
+| `galactic_transport_validation_failures_total` | Distinct refusals, by the contract rule in `reason`                                 |
+
+The log lines `transport: resolved side` and `transport: side changed` carry
+the same state, with each interface's members.
 
 ## `GALACTIC_CNI_TCP_MSS_CLAMP`
 
