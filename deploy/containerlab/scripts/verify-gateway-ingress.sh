@@ -73,6 +73,18 @@ esac
 
 transit() { docker exec "clab-${LAB}-$1" "${@:2}"; }
 
+uplink_dev() {
+  local pair
+  local list=${UPLINK_DEV:-}
+  for pair in ${list//,/ }; do
+    if [ "${pair%%=*}" = "$1" ]; then
+      echo "${pair#*=}"
+      return
+    fi
+  done
+  echo "$2"
+}
+
 unpin_all() {
   local site tr
   for site in "${SITES[@]}"; do
@@ -172,6 +184,10 @@ for site in "${SITES[@]}"; do
     [ -z "${only}" ] || [ "${only}" = "${gw}" ] || continue
     checked=$((checked + 1))
     read -r tr nexthop dev <<<"${UPLINK[${gw}]}"
+    # UPLINK_DEV=NODE=DEV,... overrides the transit-side device, for the
+    # tagged transport variant (vlan-transport.sh), where the link's addresses
+    # live on a VLAN netdevice rather than the bond.
+    dev=$(uplink_dev "${gw}" "${dev}")
     echo "--- ${site}: ${vip} through ${gw} (pinned on ${tr}) ---"
     transit "${tr}" ip -6 route replace "${vip}/128" via "${nexthop}" dev "${dev}"
 
