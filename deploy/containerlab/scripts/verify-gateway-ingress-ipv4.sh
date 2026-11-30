@@ -137,6 +137,18 @@ case "${1:-}" in
 esac
 
 transit() { docker exec "clab-${LAB}-$1" "${@:2}"; }
+
+uplink_dev() {
+  local pair
+  local list=${UPLINK_DEV:-}
+  for pair in ${list//,/ }; do
+    if [ "${pair%%=*}" = "$1" ]; then
+      echo "${pair#*=}"
+      return
+    fi
+  done
+  echo "$2"
+}
 client() { docker exec "clab-${LAB}-remote-host" "$@"; }
 
 unpin_all() {
@@ -361,6 +373,10 @@ for site in "${SITES[@]}"; do
     [ -z "${only}" ] || [ "${only}" = "${gw}" ] || continue
     want_pins=$((want_pins + 1))
     read -r tr nexthop dev <<<"${UPLINK[${gw}]}"
+    # UPLINK_DEV=NODE=DEV,... overrides the transit-side device, for the
+    # tagged transport variant (vlan-transport.sh), where the link's addresses
+    # live on a VLAN netdevice rather than the bond.
+    dev=$(uplink_dev "${gw}" "${dev}")
     echo "--- ${site}: ${vip} through ${gw} (pinned on ${tr}) ---"
     if ! transit "${tr}" ip -4 route replace "${vip}/32" via "${nexthop}" dev "${dev}"; then
       fail "could not pin ${vip} to ${gw} on ${tr}"
