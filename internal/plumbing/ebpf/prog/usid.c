@@ -1169,7 +1169,7 @@ enum drop_reason {
 	// The redirect out the resolved physical interface failed.
 	DROP_REASON_EGRESS_ROUTE_REDIRECT_FAILED = 14,
 	// public_uplink_table matched, but the redirect to the resolved
-	// fabric-uplink interface failed. See struct public_uplink_value.
+	// uplink interface failed. See struct public_uplink_value.
 	DROP_REASON_PUBLIC_UPLINK_REDIRECT_FAILED = 15,
 	// TEMPORARY diagnostic checkpoints, not counted drops: markers of how far
 	// usid_egress's egress-routing extension got. Remove once resolved.
@@ -1852,8 +1852,8 @@ struct {
 	__type(value, __u8[16]);
 } node_src_addr_table SEC(".maps");
 
-// struct public_uplink_value is public_uplink_table's value: this node's
-// fabric-uplink next hop, the link index to redirect out plus the destination
+// struct public_uplink_value is public_uplink_table's value: the next hop a
+// DSR reply leaves through, the link index to redirect out plus the destination
 // and source MAC needed to reach it. Resolved Go-side, the same
 // resolve-at-registration, redirect-blindly-at-packet-time pattern
 // egress_route_value uses and for the same reason: a live FIB lookup from this
@@ -1869,9 +1869,12 @@ struct {
 // discards the reply as unrecognised.
 //
 // It is redirected here instead, whatever its own destination. The single
-// neighbor one hop off this node's fabric interface is always the correct next
-// hop for a plainly routable packet, the same property a host's default gateway
-// has, and ordinary routing takes over from there.
+// neighbor one hop off the chosen uplink is always a correct next hop for a
+// plainly routable packet, the same property a host's default gateway has, and
+// ordinary routing takes over from there. Go-side, the row is the node's
+// public side when galactic-cni names one, which a tagged public side reaches
+// by redirecting to its VLAN netdevice so the kernel adds its tag, and
+// otherwise the first fabric uplink that has a neighbor.
 struct public_uplink_value {
 	__u32 link_ifindex;
 	__u8 dmac[6];
@@ -1888,6 +1891,23 @@ struct {
 	__type(key, __u32);
 	__type(value, struct public_uplink_value);
 } public_uplink_table SEC(".maps");
+
+// fabric_uplink_table holds this node's fabric next hop, in the same shape as
+// public_uplink_table. service_remote_encap sends a private-service tunnel
+// packet there: it is SRv6, so it must reach the fabric even on an edge node
+// whose public_uplink_table row is the public side. While its row is empty,
+// as on a node whose control plane predates it, service_remote_encap falls
+// back to public_uplink_table, which is the fabric next hop on every node
+// without a public side. A node with a public side and no usable fabric next
+// hop writes FABRIC_UPLINK_NONE instead, and the packet is dropped rather
+// than sent out the public side.
+#define FABRIC_UPLINK_NONE 0xFFFFFFFFu
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct public_uplink_value);
+} fabric_uplink_table SEC(".maps");
 
 // struct mss_clamp_value is mss_clamp_table's value: the largest TCP MSS a SYN
 // crossing the fabric may advertise, per tenant address family, in host byte
@@ -5761,7 +5781,11 @@ static USID_NOINLINE long service_remote_encap(struct __sk_buff *skb,
 	struct ifindex_vrf_value *iv = bpf_map_lookup_elem(&ifindex_vrf_table, &ifindex);
 	__u32 zero = 0;
 	__u8 *base = bpf_map_lookup_elem(&node_src_addr_table, &zero);
-	struct public_uplink_value *uplink = bpf_map_lookup_elem(&public_uplink_table, &zero);
+	struct public_uplink_value *uplink = bpf_map_lookup_elem(&fabric_uplink_table, &zero);
+	if (!uplink || !uplink->link_ifindex)
+		uplink = bpf_map_lookup_elem(&public_uplink_table, &zero);
+	else if (uplink->link_ifindex == FABRIC_UPLINK_NONE)
+		return TC_ACT_SHOT;
 	if (!iv || !base || !uplink || !uplink->link_ifindex)
 		return TC_ACT_SHOT;
 	__u8 source_or = 0;
@@ -6855,7 +6879,7 @@ int usid_egress(struct __sk_buff *skb)
 
 					// This packet's source is now a binding's VIP rather
 					// than the backend's real address, so it must be
-					// redirected out the fabric uplink immediately and
+					// redirected out the public uplink immediately and
 					// unconditionally, rather than reach the
 					// egress_route_table lookup below. In a VRF with NAT66
 					// configured, that lookup re-translates an
@@ -6988,7 +7012,7 @@ int usid_egress(struct __sk_buff *skb)
 
 		// A reply vip_siit_egress translated to come from an IPv4 VIP, the
 		// IPv6 branch's VIP handling for IPv4: it leaves straight out the
-		// fabric uplink, never reaching egress_route_table, whose IPv4
+		// public uplink, never reaching egress_route_table, whose IPv4
 		// entries would encapsulate it toward a NAT64 shard or another node.
 		// Its SYN-ACK is clamped to the IPv4 limit less the 20 bytes
 		// vip_siit_ingress adds: the client's segments cross the fabric as

@@ -391,6 +391,8 @@ func Bootstrap(ctx context.Context, nodeName string) error {
 		NAT64Prefix:     nat64Prefix,
 		EBPFInterfaces:  ebpfInterfaces,
 		DANDir:          danDir,
+		// applyNodeInterfaces has resolved this node's value to a bare name.
+		EBPFPublicInterface: os.Getenv(config.EnvCNIEBPFPublicInterface),
 	})
 
 	if err := atomicWriteFile(HostConflist, []byte(conflistContent), 0644); err != nil {
@@ -419,12 +421,13 @@ func renderConflist(hc *hostconf.HostConf) string {
       "egress_shard_sids": %q,
       "nat64_prefix": %q,
       "ebpf_interfaces": %q,
+      "ebpf_public_interface": %q,
       "dan_dir": %q
     }
   ]
 }
 `, hc.NodeName, hc.Kubeconfig, hc.Namespace, hc.LogFile, hc.LogLevel,
-		hc.EgressShardSIDs, hc.NAT64Prefix, hc.EBPFInterfaces, hc.DANDir)
+		hc.EgressShardSIDs, hc.NAT64Prefix, hc.EBPFInterfaces, hc.EBPFPublicInterface, hc.DANDir)
 }
 
 // rewriteEBPFInterfaces rewrites the host conflist's ebpf_interfaces field to
