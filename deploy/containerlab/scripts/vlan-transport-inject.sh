@@ -11,8 +11,13 @@
 #             bond, so the tag crosses the veth as skb metadata, as receive
 #             VLAN offload presents it to XDP.
 #
-# Called by vlan-transport-baseline.sh inside the lab reservation; every
-# change on tr2 is echoed with "change:" and removed before returning.
+# INJECT_NODE, INJECT_DEV and INJECT_BOND move the sender: by default tr2's
+# bond1 and its member eth1. Cell C5 sends from the switch node's edge-facing
+# bond (vtsw, bondsw, e1), so the fabric VLAN reaches the shared parent too.
+# FAB_VID is the other side's ID (default 202), used as a wrong ID.
+#
+# Called inside the lab reservation; every change on the sender is echoed
+# with "change:" and removed before returning.
 set -uo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
@@ -21,7 +26,10 @@ OUT=${1:?out}
 PUB_L=${2:?public logical interface}
 PUB_VID=${3:-}
 EDGE=sjc-worker2
-TR=clab-${LAB}-tr2
+TR=${INJECT_NODE:-clab-${LAB}-tr2}
+DEV=${INJECT_DEV:-eth1}
+BOND=${INJECT_BOND:-bond1}
+FAB=${FAB_VID:-202}
 VIP=2001:db8:6060:2::1
 SRC=2001:db8:1:40::2
 COUNT=20
@@ -40,21 +48,21 @@ other=$(( ${PUB_VID:-0} == 999 ? 998 : 999 ))
 pub=${PUB_VID:-101}
 
 echo "edge public ${PUB_L} (VID ${PUB_VID:-none}); edge MAC ${edge_mac}"
-for c in untagged "q:${pub}" "q:${other}" q:202 prio "qq:${pub}:5" "ad:300:${pub}" "trunc:${pub}"; do
+for c in untagged "q:${pub}" "q:${other}" "q:${FAB}" prio "qq:${pub}:5" "ad:300:${pub}" "trunc:${pub}"; do
   before=$(rule_packets)
-  q "${TR}" python3 /tmp/vlan-inject.py eth1 "${edge_mac}" "${SRC}" "${VIP}" 80 "${c}" "${COUNT}" >/dev/null
+  q "${TR}" python3 /tmp/vlan-inject.py "${DEV}" "${edge_mac}" "${SRC}" "${VIP}" 80 "${c}" "${COUNT}" >/dev/null
   sleep 2
   after=$(rule_packets)
   echo "case in-frame ${c}: sent ${COUNT}, gateway rule packets +$((after - before))"
 done
 
 # Kernel-tagged: the same VIP reached through a temporary VLAN on tr2's bond.
-for vid in "${pub}" "${other}" 202; do
-  dev="bond1.${vid}"
+for vid in "${pub}" "${other}" "${FAB}"; do
+  dev="${BOND}.${vid}"
   created=0
   if ! q "${TR}" ip link show dev "${dev}" >/dev/null 2>&1; then
-    echo "change: ${TR}: ip link add link bond1 name ${dev} type vlan id ${vid}"
-    q "${TR}" ip link add link bond1 name "${dev}" type vlan id "${vid}"
+    echo "change: ${TR}: ip link add link ${BOND} name ${dev} type vlan id ${vid}"
+    q "${TR}" ip link add link "${BOND}" name "${dev}" type vlan id "${vid}"
     q "${TR}" ip link set dev "${dev}" up
     created=1
   fi

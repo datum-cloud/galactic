@@ -17,15 +17,27 @@
 #   vlan-transport.sh revert                        back to C1 with the saved Galactic settings
 #   vlan-transport.sh status                        what is applied now
 #   vlan-transport.sh offload on|off                VLAN offloads on every transport member
+#   vlan-transport.sh csum on|off                   transmit checksum offload on every transport member
 #   vlan-transport.sh snapshot DIR                  interfaces, offloads, XDP, versions
 #   vlan-transport.sh capture-start DIR NAME        tcpdump every transport link
 #   vlan-transport.sh capture-stop DIR NAME         stop and summarize tags per link
+#   vlan-transport.sh tenant-capture-start DIR NAME  tcpdump sjc's ns20 tenant attachment
+#   vlan-transport.sh tenant-capture-stop DIR NAME   stop and count tagged frames there
 #
 # SELECT=logical (default) names each side's logical interface, as the
 # contract requires: the VLAN netdevice on a tagged side. SELECT=parent names
 # the parent instead, the misconfiguration the contract's section 4 accepts,
 # which lets the unchanged XDP programs show how they treat tagged traffic.
-# PUB_VID and FAB_VID override the cell's IDs.
+# PUB_VID and FAB_VID override the cell's IDs, PUB_PARENT and FAB_PARENT its
+# parent kind per side (bond, nic or shared), and BOND_MODE its bond mode
+# (802.3ad or active-backup). A later apply changes only the sides whose
+# parent or ID differs, so one side can change while the other forwards; a
+# bond mode change, or entering or leaving the shared parent, rebuilds both.
+#
+# CNI_SELECT picks how galactic-cni gets a different interface list on the
+# edge and compute nodes: "copy" (default) gives the edge node its own copy
+# of the DaemonSet; "by-node" sets GALACTIC_CNI_EBPF_INTERFACES_BY_NODE on
+# the one DaemonSet, which needs a galactic-cni that reads it (#1404).
 #
 # The caller holds the containerlab-manager reservation. Every change here is
 # echoed with a "change:" prefix so the run's log records it exactly.
@@ -46,26 +58,28 @@ CNI_COPY=galactic-cni-vt-edge
 # the edge conformance suite runs on dfw; dfw's NAT DaemonSet also serves
 # dfw-worker2, so its settings stay as deployed there.
 #
-# Per side: "<node> <parent bond> <first member> <IPv6/64> <IPv4/24>" for
-# both ends. Keep in step with resources/node-addresses/ and node_files/tr*.
+# Per side: "<node> <parent bond> <first member> <IPv6/64> <IPv4/24> <second
+# member> <shared parent>" for both ends. The shared parent is the interface
+# vlan-transport-switch.sh gives that end for cell C5. Keep in step with
+# resources/node-addresses/ and node_files/tr*.
 # The side arrays are read through namerefs (side_apply, side_revert).
 # shellcheck disable=SC2034
 case "${VT_SITE:-sjc}" in
   sjc)
     EDGE=sjc-worker2 COMPUTE=sjc-worker CP=sjc-control-plane TR=clab-${LAB}-tr2
-    PUB_EDGE=("${EDGE}" bond0 eth1 2001:db8:1:21::2/64 10.1.21.2/24)
-    PUB_PEER=("${TR}" bond1 eth1 2001:db8:1:21::1/64 10.1.21.1/24)
-    FAB_EDGE=("${EDGE}" bond1 eth2 2001:db8:1:20::1/64 10.1.20.1/24)
-    FAB_PEER=("${COMPUTE}" bond0 eth1 2001:db8:1:20::2/64 10.1.20.2/24)
+    PUB_EDGE=("${EDGE}" bond0 eth1 2001:db8:1:21::2/64 10.1.21.2/24 eth3 bondsw)
+    PUB_PEER=("${TR}" bond1 eth1 2001:db8:1:21::1/64 10.1.21.1/24 eth5 vtsw0)
+    FAB_EDGE=("${EDGE}" bond1 eth2 2001:db8:1:20::1/64 10.1.20.1/24 eth4 bondsw)
+    FAB_PEER=("${COMPUTE}" bond0 eth1 2001:db8:1:20::2/64 10.1.20.2/24 eth2 vtsw0)
     MEMBERS=("${TR} eth1 eth5" "${EDGE} eth1 eth3 eth2 eth4" "${COMPUTE} eth1 eth2")
     SET_NAT=1
     ;;
   dfw-worker3)
     EDGE=dfw-worker3 COMPUTE=dfw-worker CP=dfw-control-plane TR=clab-${LAB}-tr1
-    PUB_EDGE=("${EDGE}" bond0 eth1 2001:db8:1:12::2/64 10.1.12.2/24)
-    PUB_PEER=("${TR}" bond2 eth5 2001:db8:1:12::1/64 10.1.12.1/24)
-    FAB_EDGE=("${EDGE}" bond1 eth2 2001:db8:1:13::1/64 10.1.13.1/24)
-    FAB_PEER=("${COMPUTE}" bond1 eth2 2001:db8:1:13::2/64 10.1.13.2/24)
+    PUB_EDGE=("${EDGE}" bond0 eth1 2001:db8:1:12::2/64 10.1.12.2/24 eth3 -)
+    PUB_PEER=("${TR}" bond2 eth5 2001:db8:1:12::1/64 10.1.12.1/24 eth7 -)
+    FAB_EDGE=("${EDGE}" bond1 eth2 2001:db8:1:13::1/64 10.1.13.1/24 eth4 -)
+    FAB_PEER=("${COMPUTE}" bond1 eth2 2001:db8:1:13::2/64 10.1.13.2/24 eth4 -)
     MEMBERS=("${TR} eth5 eth7" "${EDGE} eth1 eth3")
     SET_NAT=0
     ;;
@@ -112,6 +126,7 @@ save_original() {
   state_put gw_internal "$(ds_env "${gw}" galactic-gateway GALACTIC_GATEWAY_INTERNAL_INTERFACES)"
   state_put nat_uplinks "$(ds_env galactic-nat galactic-nat GALACTIC_NAT_UPLINK_INTERFACES)"
   state_put cni_ifaces "$(ds_env galactic-cni credential-refresh GALACTIC_CNI_EBPF_INTERFACES)"
+  state_put cni_by_node "$(ds_env galactic-cni credential-refresh GALACTIC_CNI_EBPF_INTERFACES_BY_NODE)"
   q "${EDGE}" cat "${STATE}" | sed 's/^/saved: /'
 }
 
@@ -139,6 +154,7 @@ side_apply() {
   local -n e="$1"
   local kind="$2" vid="$3" n="${e[0]}" bond="${e[1]}" member="${e[2]}" v6="${e[3]}" v4="${e[4]}"
   local parent="${bond}"
+  [ "${kind}" = shared ] && parent="${e[6]}"
   if [ "${kind}" = nic ]; then
     parent="${member}"
     if q "${n}" ip -o link show dev "${member}" | grep -q " master ${bond} "; then
@@ -162,10 +178,10 @@ side_apply() {
 # side_revert END: remove any VLAN and re-bond, moving the addresses home.
 side_revert() {
   local -n e="$1"
-  local n="${e[0]}" bond="${e[1]}" member="${e[2]}" v6="${e[3]}" v4="${e[4]}" dev
+  local n="${e[0]}" bond="${e[1]}" member="${e[2]}" v6="${e[3]}" v4="${e[4]}" shared="${e[6]}" dev
   for dev in $(q "${n}" sh -c "ip -o link show type vlan | awk -F': ' '{print \$2}' | cut -d@ -f1"); do
     case "${dev}" in
-      "${bond}".* | "${member}".*)
+      "${bond}".* | "${member}".* | "${shared}".*)
         addr_move "${n}" "${dev}" "${bond}" "${v6}" "${v4}"
         on "${n}" ip link del dev "${dev}"
         ;;
@@ -200,13 +216,27 @@ set_nat() {
 
 # set_cni COMPUTE_VALUE EDGE_VALUE. One cluster-wide DaemonSet serves both
 # sjc nodes, and bond0 is the public side on the edge but the fabric side on
-# the compute node, so a tagged side needs different names per node. When the
-# values differ, the edge gets its own copy of the DaemonSet and the original
-# excludes it.
+# the compute node, so a tagged side needs different names per node. With
+# CNI_SELECT=copy, when the values differ, the edge gets its own copy of the
+# DaemonSet and the original excludes it. With CNI_SELECT=by-node, the one
+# DaemonSet names each node in GALACTIC_CNI_EBPF_INTERFACES_BY_NODE.
 set_cni() {
   local compute="$1" edge="$2"
   if kc get ds "${CNI_COPY}" >/dev/null 2>&1; then
     cni_unsplit
+  fi
+  if [ "${CNI_SELECT:-copy}" = by-node ]; then
+    local by_node="${EDGE}=${edge}"
+    [ "${SET_NAT}" = 1 ] && by_node="${by_node};${COMPUTE}=${compute}"
+    if [ "${edge}" = "${compute}" ] && [ -z "$(state_get cni_by_node)" ]; then
+      echo "change: ds/galactic-cni: unset GALACTIC_CNI_EBPF_INTERFACES_BY_NODE (all containers)"
+      kc set env ds/galactic-cni --containers='*' GALACTIC_CNI_EBPF_INTERFACES_BY_NODE-
+    else
+      echo "change: ds/galactic-cni: GALACTIC_CNI_EBPF_INTERFACES_BY_NODE=${by_node} (all containers)"
+      kc set env ds/galactic-cni --containers='*' "GALACTIC_CNI_EBPF_INTERFACES_BY_NODE=${by_node}"
+    fi
+    kc rollout status ds/galactic-cni --timeout=300s || echo "set_cni: galactic-cni not ready (recorded, not fatal)"
+    return 0
   fi
   if [ "${edge}" != "${compute}" ]; then
     echo "change: ds/galactic-cni: exclude ${EDGE}; ds/${CNI_COPY} on ${EDGE} with GALACTIC_CNI_EBPF_INTERFACES=${edge}"
@@ -239,6 +269,25 @@ cni_unsplit() {
   fi
 }
 
+# cni_restore puts galactic-cni back as deployed, whichever CNI_SELECT ran.
+cni_restore() {
+  if kc get ds "${CNI_COPY}" >/dev/null 2>&1; then
+    cni_unsplit
+  fi
+  local orig
+  orig=$(state_get cni_by_node)
+  if [ -n "${orig}" ]; then
+    echo "change: ds/galactic-cni: GALACTIC_CNI_EBPF_INTERFACES_BY_NODE=${orig} (all containers)"
+    kc set env ds/galactic-cni --containers='*' "GALACTIC_CNI_EBPF_INTERFACES_BY_NODE=${orig}"
+  elif [ -n "$(ds_env galactic-cni credential-refresh GALACTIC_CNI_EBPF_INTERFACES_BY_NODE)" ]; then
+    echo "change: ds/galactic-cni: unset GALACTIC_CNI_EBPF_INTERFACES_BY_NODE (all containers)"
+    kc set env ds/galactic-cni --containers='*' GALACTIC_CNI_EBPF_INTERFACES_BY_NODE-
+  fi
+  echo "change: ds/galactic-cni: GALACTIC_CNI_EBPF_INTERFACES=$(state_get cni_ifaces) (all containers)"
+  kc set env ds/galactic-cni --containers='*' "GALACTIC_CNI_EBPF_INTERFACES=$(state_get cni_ifaces)"
+  kc rollout status ds/galactic-cni --timeout=300s || echo "cni_restore: galactic-cni not ready (recorded, not fatal)"
+}
+
 wait_galactic() {
   local gw rc=0
   gw=$(state_get gw_ds)
@@ -249,26 +298,72 @@ wait_galactic() {
   return "${rc}"
 }
 
+# --- bonds ------------------------------------------------------------------
+
+# bond_mode END MODE rebuilds one end's bond in MODE: a bond's mode changes
+# only while it is down and has no members. Taking it down drops its IPv6
+# addresses, so the Kind nodes get theirs back here; zebra restores tr2's.
+bond_mode() {
+  local -n e="$1"
+  local mode="$2" n="${e[0]}" bond="${e[1]}" cur m
+  cur=$(q "${n}" cat "/sys/class/net/${bond}/bonding/mode" | cut -d' ' -f1)
+  [ "${cur}" = "${mode}" ] && return 0
+  for m in "${e[2]}" "${e[5]}"; do
+    on "${n}" ip link set dev "${m}" nomaster || true
+  done
+  on "${n}" ip link set dev "${bond}" down
+  if [ "${mode}" = 802.3ad ]; then
+    on "${n}" ip link set dev "${bond}" type bond mode 802.3ad miimon 100 lacp_rate fast xmit_hash_policy layer3+4
+  else
+    on "${n}" ip link set dev "${bond}" type bond mode "${mode}" miimon 100
+  fi
+  for m in "${e[2]}" "${e[5]}"; do
+    on "${n}" ip link set dev "${m}" down
+    on "${n}" ip link set dev "${m}" master "${bond}"
+    on "${n}" ip link set dev "${m}" up
+  done
+  on "${n}" ip link set dev "${bond}" up
+  if [ "${n}" != "${TR}" ]; then
+    on "${n}" ip -6 addr replace "${e[3]}" dev "${bond}"
+    on "${n}" ip -4 addr replace "${e[4]}" dev "${bond}"
+  fi
+}
+
 # --- commands ---------------------------------------------------------------
 
-# cell_values CELL SELECT sets pv, fv and kind from cells.env, applying the
-# PUB_VID and FAB_VID overrides, and rejects values no transport may use.
+# cell_values CELL SELECT sets pv, fv, pk, fk (parent kind per side) and bm
+# (bond mode) from cells.env, applying the PUB_VID, FAB_VID, PUB_PARENT,
+# FAB_PARENT and BOND_MODE overrides, and rejects values no transport may use.
 cell_values() {
-  local cell="$1" select="$2" v
-  case "${cell}" in C[0-9]) ;; *) die "unknown cell ${cell}" ;; esac
+  local cell="$1" select="$2" v kind
+  [[ "${cell}" =~ ^C[0-9][A-Z0-9]*$ ]] || die "unknown cell ${cell}"
   case "${select}" in logical | parent) ;; *) die "select must be logical or parent, not ${select}" ;; esac
   # shellcheck disable=SC1090
   source "${CELLS}"
   eval "pv=\${${cell}_PUB_VID-unset} fv=\${${cell}_FAB_VID-unset} kind=\${${cell}_PARENT-unset}"
   [ "${kind}" != unset ] || die "unknown cell ${cell}"
+  eval "pk=\${${cell}_PUB_PARENT:-${kind}} fk=\${${cell}_FAB_PARENT:-${kind}} bm=\${${cell}_BOND_MODE:-802.3ad}"
   pv=${PUB_VID-${pv}}
   fv=${FAB_VID-${fv}}
+  pk=${PUB_PARENT:-${pk}}
+  fk=${FAB_PARENT:-${fk}}
+  bm=${BOND_MODE:-${bm}}
   for v in "${pv}" "${fv}"; do
     [ -z "${v}" ] && continue
     if ! [[ "${v}" =~ ^[0-9]+$ ]] || [ "${v}" -lt 1 ] || [ "${v}" -gt 4094 ]; then
       die "VLAN ID ${v} is outside 1 to 4094"
     fi
   done
+  for v in "${pk}" "${fk}"; do
+    case "${v}" in bond | nic | shared) ;; *) die "parent must be bond, nic or shared, not ${v}" ;; esac
+  done
+  case "${bm}" in 802.3ad | active-backup) ;; *) die "bond mode must be 802.3ad or active-backup, not ${bm}" ;; esac
+  if [ "${pk}" = shared ] || [ "${fk}" = shared ]; then
+    if [ "${pk}" != shared ] || [ "${fk}" != shared ]; then die "shared parent is for both sides at once"; fi
+    if [ -z "${pv}" ] || [ -z "${fv}" ]; then die "shared parent needs both sides tagged"; fi
+    [ "${pv}" != "${fv}" ] || die "shared parent needs two different VLAN IDs"
+    [ "${PUB_EDGE[6]}" != - ] || die "shared parent is not built on ${VT_SITE}"
+  fi
 }
 
 # name_of END KIND VID prints an end's logical interface and parent, as
@@ -277,18 +372,19 @@ name_of() {
   local -n e="$1"
   local parent="${e[1]}"
   [ "$2" = nic ] && parent="${e[2]}"
+  [ "$2" = shared ] && parent="${e[6]}"
   if [ -n "$3" ]; then echo "${parent}.$3 ${parent}"; else echo "${parent} ${parent}"; fi
 }
 
 # cmd_plan CELL [SELECT] prints what apply would change, touching nothing.
 cmd_plan() {
-  local cell="${1:?cell}" select="${2:-logical}" pv fv kind end l p
+  local cell="${1:?cell}" select="${2:-logical}" pv fv pk fk bm end l p
   cell_values "${cell}" "${select}"
-  echo "plan ${cell} on ${VT_SITE:-sjc}: public VID '${pv:-none}', fabric VID '${fv:-none}', parent ${kind}, select ${select}"
+  echo "plan ${cell} on ${VT_SITE:-sjc}: public VID '${pv:-none}' parent ${pk}, fabric VID '${fv:-none}' parent ${fk}, bonds ${bm}, select ${select}, cni ${CNI_SELECT:-copy}"
   declare -A pick
   for end in PUB_PEER PUB_EDGE FAB_EDGE FAB_PEER; do
-    local vid=${pv}
-    [[ "${end}" == FAB_* ]] && vid=${fv}
+    local vid=${pv} kind=${pk}
+    [[ "${end}" == FAB_* ]] && vid=${fv} kind=${fk}
     read -r l p <<<"$(name_of "${end}" "${kind}" "${vid}")"
     local -n arr="${end}"
     echo "  ${end}: ${arr[0]#clab-"${LAB}"-} logical ${l}, parent ${p}, addresses ${arr[3]} ${arr[4]}"
@@ -296,6 +392,9 @@ cmd_plan() {
     [ "${select}" = parent ] && pick[${end}]=${p}
     unset -n arr
   done
+  if [ "${pk}" = shared ]; then
+    "${SCRIPT_DIR}/vlan-transport-switch.sh" plan "${pv}" "${fv}"
+  fi
   echo "  galactic-gateway on ${EDGE}: PUBLIC=${pick[PUB_EDGE]} INTERNAL=${pick[FAB_EDGE]}"
   if [ "${SET_NAT}" = 1 ]; then
     echo "  galactic-nat: UPLINK_INTERFACES=${pick[PUB_EDGE]},${pick[FAB_EDGE]}"
@@ -305,19 +404,58 @@ cmd_plan() {
   fi
 }
 
+# side_keep END KIND VID reports an unchanged end's names as side_apply would.
+side_keep() { name_of "$1" "$2" "$3" >&3; }
+
 cmd_apply() {
-  local cell="${1:?cell}" select="${2:-logical}" pv fv kind
+  local cell="${1:?cell}" select="${2:-logical}" pv fv pk fk bm
   cell_values "${cell}" "${select}"
   save_original
-  [ -z "$(state_get cell)" ] || [ "$(state_get cell)" = C1 ] || cmd_revert_interfaces
-  echo "apply ${cell}: public VID '${pv:-none}', fabric VID '${fv:-none}', parent ${kind}, select ${select}"
+  local old_pub old_fab old_bm full=0 pub_changed=1 fab_changed=1
+  old_pub=$(state_get pub_spec)
+  old_fab=$(state_get fab_spec)
+  old_bm=$(state_get bond_mode)
+  old_pub=${old_pub:-bond/} old_fab=${old_fab:-bond/} old_bm=${old_bm:-802.3ad}
+  [ "${old_pub}" = "${pk}/${pv}" ] && pub_changed=0
+  [ "${old_fab}" = "${fk}/${fv}" ] && fab_changed=0
+  if [ "${old_bm}" != "${bm}" ] || [[ "${old_pub}${pk}" == *shared* ]]; then
+    if [ "${pub_changed}${fab_changed}" != 00 ] || [ "${old_bm}" != "${bm}" ]; then
+      full=1 pub_changed=1 fab_changed=1
+    fi
+  fi
+  echo "apply ${cell}: public VID '${pv:-none}' parent ${pk}, fabric VID '${fv:-none}' parent ${fk}, bonds ${bm}, select ${select}; changing public=${pub_changed} fabric=${fab_changed} rebuild=${full}"
+
+  if [ "${full}" = 1 ]; then
+    cmd_revert_interfaces
+    local end
+    for end in PUB_PEER PUB_EDGE FAB_EDGE FAB_PEER; do
+      bond_mode "${end}" "${bm}"
+    done
+    state_put bond_mode "${bm}"
+    if [ "${pk}" = shared ]; then
+      BOND_MODE=${bm} "${SCRIPT_DIR}/vlan-transport-switch.sh" up "${pv}" "${fv}"
+    fi
+  else
+    if [ "${pub_changed}" = 1 ]; then side_revert PUB_PEER; side_revert PUB_EDGE; fi
+    if [ "${fab_changed}" = 1 ]; then side_revert FAB_EDGE; side_revert FAB_PEER; fi
+  fi
 
   local pub fab cpt
   exec 3>/tmp/vlan-transport.$$
-  side_apply PUB_PEER "${kind}" "${pv}"
-  side_apply PUB_EDGE "${kind}" "${pv}"
-  side_apply FAB_EDGE "${kind}" "${fv}"
-  side_apply FAB_PEER "${kind}" "${fv}"
+  if [ "${pub_changed}" = 1 ]; then
+    side_apply PUB_PEER "${pk}" "${pv}"
+    side_apply PUB_EDGE "${pk}" "${pv}"
+  else
+    side_keep PUB_PEER "${pk}" "${pv}"
+    side_keep PUB_EDGE "${pk}" "${pv}"
+  fi
+  if [ "${fab_changed}" = 1 ]; then
+    side_apply FAB_EDGE "${fk}" "${fv}"
+    side_apply FAB_PEER "${fk}" "${fv}"
+  else
+    side_keep FAB_EDGE "${fk}" "${fv}"
+    side_keep FAB_PEER "${fk}" "${fv}"
+  fi
   exec 3>&-
   mapfile -t lines </tmp/vlan-transport.$$
   rm -f /tmp/vlan-transport.$$
@@ -337,8 +475,11 @@ cmd_apply() {
   fi
   state_put cell "${cell}"
   state_put select "${select}"
+  state_put pub_spec "${pk}/${pv}"
+  state_put fab_spec "${fk}/${fv}"
   state_put public "${pub_l}/${pub_p}/${pv}"
   state_put fabric "${fab_l}/${fab_p}/${fv}"
+  state_put compute "${cpt_l}/${cpt_p}/${fv}"
   if ! wait_galactic; then
     echo "apply ${cell}: a Galactic DaemonSet did not become ready (recorded, not fatal)"
   fi
@@ -350,6 +491,11 @@ cmd_revert_interfaces() {
   side_revert PUB_EDGE
   side_revert FAB_EDGE
   side_revert FAB_PEER
+  if [ "${PUB_EDGE[6]}" != - ]; then
+    "${SCRIPT_DIR}/vlan-transport-switch.sh" down
+  fi
+  state_put pub_spec bond/
+  state_put fab_spec bond/
 }
 
 cmd_revert() {
@@ -360,31 +506,71 @@ cmd_revert() {
   if [ "$(state_get offload)" = off ]; then
     cmd_offload on
   fi
+  if [ "$(state_get csum)" = off ]; then
+    cmd_csum on
+  fi
   cmd_revert_interfaces
+  if [ "$(state_get bond_mode)" != "" ] && [ "$(state_get bond_mode)" != 802.3ad ]; then
+    local end
+    for end in PUB_PEER PUB_EDGE FAB_EDGE FAB_PEER; do
+      bond_mode "${end}" 802.3ad
+    done
+  fi
   set_gateway "$(state_get gw_public)" "$(state_get gw_internal)"
   if [ "${SET_NAT}" = 1 ]; then
     set_nat "$(state_get nat_uplinks)"
   fi
-  set_cni "$(state_get cni_ifaces)" "$(state_get cni_ifaces)"
+  cni_restore
   wait_galactic
   on "${EDGE}" rm -f "${STATE}"
-  echo "revert: sjc back to C1"
+  echo "revert: ${EDGE} back to C1"
+}
+
+# for_members CMD runs CMD NODE IFACE for every transport member, and for the
+# shared parent's veths while the C5 switch is up.
+for_members() {
+  local m n i
+  for m in "${MEMBERS[@]}"; do
+    n=${m%% *}
+    for i in ${m#* }; do
+      "$@" "${n}" "${i}"
+    done
+  done
+  if [ "${PUB_EDGE[6]}" != - ] && q "${EDGE}" ip link show dev vtsw1 >/dev/null 2>&1; then
+    "$@" "${EDGE}" vtsw1
+    "$@" "${EDGE}" vtsw2
+    "$@" "${TR}" vtsw0
+    "$@" "${COMPUTE}" vtsw0
+  fi
 }
 
 # cmd_offload on|off sets rx-vlan-offload and tx-vlan-offload on every
 # transport member at once. With them off a veth carries the tag in packet
 # data, as a NIC without VLAN offload presents it to XDP.
+offload_one() {
+  echo "change: $1: ethtool -K $2 rxvlan ${OFFLOAD_STATE} txvlan ${OFFLOAD_STATE}"
+  eth "$1" -K "$2" rxvlan "${OFFLOAD_STATE}" txvlan "${OFFLOAD_STATE}" || echo "offload: $1 $2 refused (recorded)"
+}
 cmd_offload() {
-  local v="${1:?on or off}" m n i
+  OFFLOAD_STATE="${1:?on or off}"
   save_original
-  for m in "${MEMBERS[@]}"; do
-    read -r n i <<<"${m%% *} ${m#* }"
-    for i in ${m#* }; do
-      echo "change: ${n}: ethtool -K ${i} rxvlan ${v} txvlan ${v}"
-      eth "${n}" -K "${i}" rxvlan "${v}" txvlan "${v}" || echo "offload: ${n} ${i} refused (recorded)"
-    done
-  done
-  state_put offload "${v}"
+  for_members offload_one
+  state_put offload "${OFFLOAD_STATE}"
+}
+
+# cmd_csum on|off sets transmit checksum offload on every transport member.
+# A veth sender with it on hands its peer a frame whose checksum is still
+# partial, and a native XDP redirect forwards those bytes as they are, so the
+# far end counts a false checksum error (baseline report, probe-rig artifact).
+csum_one() {
+  echo "change: $1: ethtool -K $2 tx ${CSUM_STATE}"
+  eth "$1" -K "$2" tx "${CSUM_STATE}" || echo "csum: $1 $2 refused (recorded)"
+}
+cmd_csum() {
+  CSUM_STATE="${1:?on or off}"
+  save_original
+  for_members csum_one
+  state_put csum "${CSUM_STATE}"
 }
 
 cmd_status() {
@@ -392,7 +578,7 @@ cmd_status() {
   local n
   for n in "${TR}" "${EDGE}" "${COMPUTE}"; do
     echo "--- ${n}"
-    q "${n}" sh -c "ip -br addr show | grep -E '^(bond|eth[1-5])' || true"
+    q "${n}" sh -c "ip -br addr show | grep -E '^(bond|eth[1-5]|vtsw)' || true"
   done
   kc get pods -o wide 2>/dev/null | grep -E "galactic-(gateway|nat|cni).*(${EDGE}|${COMPUTE})" || true
 }
@@ -406,10 +592,11 @@ cmd_snapshot() {
     for n in "${TR}" "${EDGE}" "${COMPUTE}"; do
       echo "=== ${n}"
       q "${n}" uname -r
-      q "${n}" ip -d link show 2>/dev/null | grep -A3 -E '^[0-9]+: (bond|eth[1-5])' || true
-      for i in $(q "${n}" sh -c "ls /sys/class/net | grep -E '^(bond|eth[1-5])'"); do
+      q "${n}" ip -d link show 2>/dev/null | grep -A3 -E '^[0-9]+: (bond|eth[1-5]|vtsw)' || true
+      for i in $(q "${n}" sh -c "ls /sys/class/net | grep -E '^(bond|eth[1-5]|vtsw)'"); do
         echo "--- ${n} ${i} ethtool"
-        { eth "${n}" -i "${i}" 2>/dev/null | head -2; eth "${n}" -k "${i}" 2>/dev/null | grep -E 'vlan|generic-receive'; } || true
+        { eth "${n}" -i "${i}" 2>/dev/null | head -2; eth "${n}" -k "${i}" 2>/dev/null | grep -E 'vlan|generic-receive|tx-checksumming'; } || true
+        q "${n}" sh -c "cat /sys/class/net/${i}/bonding/mode 2>/dev/null | sed 's/^/bond mode: /'" || true
       done
     done
     echo "=== galactic images"
@@ -423,22 +610,27 @@ cmd_snapshot() {
 # sender transmits from XDP (invisible to its own tcpdump) are still seen.
 # Captures run on bond members or plain NICs, never on VLAN netdevices, so
 # libpcap reports the tag whether it is in the frame or in skb metadata.
-if [ "${VT_SITE:-sjc}" = sjc ]; then
-  CAPS=(
-    "${TR} eth1 public-at-router" "${TR} eth5 public-at-router"
-    "${EDGE} eth1 public-at-edge" "${EDGE} eth3 public-at-edge"
-    "${EDGE} eth2 fabric-at-edge" "${EDGE} eth4 fabric-at-edge"
-    "${COMPUTE} eth1 fabric-at-compute" "${COMPUTE} eth2 fabric-at-compute"
-  )
-else
-  CAPS=(
-    "${TR} eth5 public-at-router" "${TR} eth7 public-at-router"
-    "${EDGE} eth1 public-at-edge" "${EDGE} eth3 public-at-edge"
-  )
-fi
+# A role starting "trunk-" carries both sides' VLANs (C5's shared parent).
+caps() {
+  if [ "${VT_SITE:-sjc}" != sjc ]; then
+    printf '%s\n' "${TR} eth5 public-at-router" "${TR} eth7 public-at-router" \
+      "${EDGE} eth1 public-at-edge" "${EDGE} eth3 public-at-edge"
+  elif [[ "$(state_get pub_spec)" == shared/* ]]; then
+    printf '%s\n' "${TR} vtsw0 public-at-router" \
+      "${EDGE} vtsw1 trunk-at-edge" "${EDGE} vtsw2 trunk-at-edge" \
+      "clab-${LAB}-vtsw e1 trunk-at-switch" "clab-${LAB}-vtsw e2 trunk-at-switch" \
+      "${COMPUTE} vtsw0 fabric-at-compute"
+  else
+    printf '%s\n' "${TR} eth1 public-at-router" "${TR} eth5 public-at-router" \
+      "${EDGE} eth1 public-at-edge" "${EDGE} eth3 public-at-edge" \
+      "${EDGE} eth2 fabric-at-edge" "${EDGE} eth4 fabric-at-edge" \
+      "${COMPUTE} eth1 fabric-at-compute" "${COMPUTE} eth2 fabric-at-compute"
+  fi
+}
 
 cmd_capture_start() {
   local dir="${1:?dir}" name="${2:?name}" c n i role
+  mapfile -t CAPS < <(caps)
   for c in "${CAPS[@]}"; do
     read -r n i role <<<"${c}"
     q "${n}" sh -c "rm -f /tmp/vt-${name}-${i}.pcap; (timeout 300 tcpdump -i ${i} -nn -e -s 128 -w /tmp/vt-${name}-${i}.pcap >/dev/null 2>/tmp/vt-${name}-${i}.err &)"
@@ -446,9 +638,14 @@ cmd_capture_start() {
   sleep 2
 }
 
+# LACP, LLDP and STP frames are link-local and never tagged; they are left
+# out of every count so a tagged link's "untagged" means data frames only.
+L2CTL='(ether proto 0x8809 or ether proto 0x88cc or stp)'
+
 cmd_capture_stop() {
   local dir="${1:?dir}" name="${2:?name}" c n i role f
   mkdir -p "${dir}"
+  mapfile -t CAPS < <(caps)
   sleep 1
   for c in "${CAPS[@]}"; do
     read -r n i role <<<"${c}"
@@ -459,14 +656,38 @@ cmd_capture_stop() {
     read -r n i role <<<"${c}"
     f="${dir}/${name}-${n#clab-"${LAB}"-}-${i}.pcap"
     docker cp "${n}:/tmp/vt-${name}-${i}.pcap" "${f}" >/dev/null 2>&1 || continue
-    local tot v1 v2 un
-    tot=$(tcpdump -r "${f}" -nn 2>/dev/null | wc -l)
+    local tot v1 v2 un drop
+    tot=$(tcpdump -r "${f}" -nn "not ${L2CTL}" 2>/dev/null | wc -l)
     v1=$(tcpdump -r "${f}" -nn "vlan ${TAG_A:-101}" 2>/dev/null | wc -l)
     v2=$(tcpdump -r "${f}" -nn "vlan ${TAG_B:-202}" 2>/dev/null | wc -l)
-    un=$(tcpdump -r "${f}" -nn 'not vlan' 2>/dev/null | wc -l)
-    printf '%-18s %-12s %-5s total=%-6s vlan%s=%-6s vlan%s=%-6s untagged=%-6s other-tag=%s\n' "${role}" "${n#clab-"${LAB}"-}" "${i}" \
-      "${tot}" "${TAG_A:-101}" "${v1}" "${TAG_B:-202}" "${v2}" "${un}" "$((tot - v1 - v2 - un))"
+    un=$(tcpdump -r "${f}" -nn "not vlan and not ${L2CTL}" 2>/dev/null | wc -l)
+    drop=$(q "${n}" sh -c "grep -Eo '[0-9]+ packets dropped by kernel' /tmp/vt-${name}-${i}.err | cut -d' ' -f1" 2>/dev/null)
+    printf '%-18s %-12s %-5s total=%-6s vlan%s=%-6s vlan%s=%-6s untagged=%-6s other-tag=%-4s capture-drops=%s\n' "${role}" "${n#clab-"${LAB}"-}" "${i}" \
+      "${tot}" "${TAG_A:-101}" "${v1}" "${TAG_B:-202}" "${v2}" "${un}" "$((tot - v1 - v2 - un))" "${drop:-unknown}"
   done | tee "${dir}/${name}-tags.txt"
+}
+
+# The tenant attachment: sjc's ns20 pod, which V05 and the NAT rows reach.
+# Its own eth0 must never see a tag (wire observation rule).
+tenant_pod() { pod_name "${CP}" ns20; }
+
+cmd_tenant_capture_start() {
+  local name="${2:?name}" pod
+  pod=$(tenant_pod)
+  docker exec "${CP}" kubectl -n ns20 exec "${pod}" -- sh -c \
+    "rm -f /tmp/vt-${name}.pcap; (timeout 300 tcpdump -i eth0 -nn -e -s 128 -w /tmp/vt-${name}.pcap >/dev/null 2>&1 &)"
+  sleep 2
+}
+
+cmd_tenant_capture_stop() {
+  local dir="${1:?dir}" name="${2:?name}" pod tot tagged
+  pod=$(tenant_pod)
+  mkdir -p "${dir}"
+  docker exec "${CP}" kubectl -n ns20 exec "${pod}" -- sh -c "pkill -INT tcpdump || true"
+  sleep 1
+  tot=$(docker exec "${CP}" kubectl -n ns20 exec "${pod}" -- sh -c "tcpdump -r /tmp/vt-${name}.pcap -nn 2>/dev/null | wc -l")
+  tagged=$(docker exec "${CP}" kubectl -n ns20 exec "${pod}" -- sh -c "tcpdump -r /tmp/vt-${name}.pcap -nn vlan 2>/dev/null | wc -l")
+  printf '%-18s %-12s %-5s total=%-6s tagged=%s\n' tenant "${pod}" eth0 "${tot}" "${tagged}" | tee "${dir}/${name}-tenant.txt"
 }
 
 case "${1:-}" in
@@ -475,8 +696,11 @@ case "${1:-}" in
   revert) cmd_revert ;;
   status) cmd_status ;;
   offload) shift; cmd_offload "$@" ;;
+  csum) shift; cmd_csum "$@" ;;
   snapshot) shift; cmd_snapshot "$@" ;;
   capture-start) shift; cmd_capture_start "$@" ;;
   capture-stop) shift; cmd_capture_stop "$@" ;;
-  *) sed -n '2,30p' "$0"; exit 2 ;;
+  tenant-capture-start) shift; cmd_tenant_capture_start "$@" ;;
+  tenant-capture-stop) shift; cmd_tenant_capture_stop "$@" ;;
+  *) sed -n '2,44p' "$0"; exit 2 ;;
 esac
