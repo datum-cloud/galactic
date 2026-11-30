@@ -102,9 +102,9 @@ apply_xdp_mode() {
     -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | grep -E '^galactic-(nat|gateway-.+)$')
   for ds in "${daemonsets[@]}"; do
     if [ -z "${mode}" ] || [ "${mode}" = auto ]; then
-      docker exec "${node}" kubectl -n galactic-system set env "daemonset/${ds}" -c 'galactic-*' GALACTIC_XDP_MODE-
+      kube_retry docker exec "${node}" kubectl -n galactic-system set env "daemonset/${ds}" -c 'galactic-*' GALACTIC_XDP_MODE-
     else
-      docker exec "${node}" kubectl -n galactic-system set env "daemonset/${ds}" -c 'galactic-*' \
+      kube_retry docker exec "${node}" kubectl -n galactic-system set env "daemonset/${ds}" -c 'galactic-*' \
         "GALACTIC_XDP_MODE=${mode}"
     fi
   done
@@ -215,4 +215,22 @@ node_ping() {
     clab-*) docker exec "${node}" ping "$@" ;;
     *) docker run --rm ${name:+--name "${name}"} --network "container:${node}" "${PROBE_IMAGE}" ping "$@" ;;
   esac
+}
+
+# kube_retry CMD...: run a kubectl command, retrying up to five times in all
+# while it fails with "etcdserver: request timed out", which a loaded host
+# produces during rollouts. Any other failure returns at once.
+kube_retry() {
+  local i out rc
+  for i in 1 2 3 4 5; do
+    out=$("$@" 2>&1)
+    rc=$?
+    [ -n "${out}" ] && printf '%s\n' "${out}"
+    if [ "${rc}" -eq 0 ] || ! grep -q 'etcdserver: request timed out' <<<"${out}"; then
+      return "${rc}"
+    fi
+    echo "kube_retry: etcd timed out (attempt ${i} of 5): $*" >&2
+    sleep 5
+  done
+  return "${rc}"
 }
