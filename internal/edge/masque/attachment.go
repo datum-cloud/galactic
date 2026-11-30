@@ -58,6 +58,11 @@ func (e *attachment) serving(gen uint64) bool { return e.backend != nil && e.gen
 func (a *Adapter) acquireAttachment(ctx context.Context, g *Grant) (*attachment, error) {
 	name := provider.AttachmentName(g.Service.UID, a.cfg.Pod.UID)
 	a.mu.Lock()
+	if a.listener.isListenerService(g.Service.Namespace, g.Service.Name) {
+		a.mu.Unlock()
+		return nil, fmt.Errorf("service %s/%s is the public listener's, not a connector's", g.Service.Namespace,
+			g.Service.Name)
+	}
 	e := a.attachments[g.Service.UID]
 	if e == nil {
 		e = &attachment{svc: g.Service, name: name, prep: newPrepLock()}

@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -44,6 +45,15 @@ import (
 // after the transports stop. It fits a 30 second termination grace period.
 const DefaultShutdownTimeout = 20 * time.Second
 
+// listenerStopDelay is how long the listener keeps serving after it reports
+// its attachment not Ready at shutdown: about the gateway drain delay, while
+// core and the gateways stop sending it new flows.
+const listenerStopDelay = 5 * time.Second
+
+// listenerStopTimeout bounds the listener's stop: reporting the attachment
+// not Ready, then listenerStopDelay.
+const listenerStopTimeout = 5*time.Second + listenerStopDelay
+
 // Config configures Run.
 type Config struct {
 	// Client reaches the cell's API server as the pod's ServiceAccount.
@@ -58,6 +68,13 @@ type Config struct {
 	// serves HTTP/3 only. HTTP/2 needs the process to start with GODEBUG
 	// containing http2xconnect=1; Run fails without it.
 	ListenTCP string
+	// ListenerService is the namespace/name of the EdgeService granting the
+	// provider's public listener (PublicListener/v1). When it is set, the
+	// servers listen on no pod network address: they serve on Listen's and
+	// ListenTCP's ports, which must name no host, on the address of the
+	// pod's attachment to that service, bound to the attachment's pod VRF
+	// (masque.Listener).
+	ListenerService string
 	// HealthListen is the TCP address serving /healthz, /readyz and
 	// /metrics. Empty serves none of them.
 	HealthListen string
@@ -77,8 +94,9 @@ type Config struct {
 
 // Run serves until ctx is done or a component fails. It holds the pod's
 // EdgeInstance lease through the adapter, serves CONNECT-IP over HTTP/3 on
-// Listen and over HTTP/2 on ListenTCP, and reports ready on /readyz while
-// the listeners are open and the lease held.
+// Listen and over HTTP/2 on ListenTCP, or on the public listener when
+// ListenerService is set, and reports ready on /readyz while the listeners
+// serve and the lease is held.
 // On return the server has ended every session, then the adapter released
 // the routes, deleted the attachments and released the lease.
 func Run(ctx context.Context, cfg Config) error {
@@ -89,6 +107,14 @@ func Run(ctx context.Context, cfg Config) error {
 		return errors.New("listen address is required")
 	case cfg.ListenTCP != "" && !connectip.ExtendedConnectEnabled():
 		return connectip.ErrExtendedConnectDisabled
+	}
+	var lcfg *masque.ListenerConfig
+	if cfg.ListenerService != "" {
+		c, err := listenerConfig(cfg)
+		if err != nil {
+			return err
+		}
+		lcfg = &c
 	}
 	log := cfg.Log
 	if log == nil {
@@ -115,51 +141,39 @@ func Run(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	// Every socket opens before the instance is registered, so a port that
-	// cannot be bound leaves nothing behind in the API.
-	var listening atomic.Bool
-	health, err := serveHealth(ctx, cfg.HealthListen, func() bool { return listening.Load() && a.Ready() }, log)
+	t, err := newTransports(srv, a, lcfg)
 	if err != nil {
 		return err
 	}
-	pc, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp", cfg.Listen)
+	// Every socket opens before the instance is registered, so a port that
+	// cannot be bound leaves nothing behind in the API. A listener's sockets
+	// open once its attachment is programmed.
+	var listening atomic.Bool
+	health, err := serveHealth(ctx, cfg.HealthListen,
+		func() bool { return listening.Load() && a.Ready() && t.ready() }, log)
 	if err != nil {
+		return err
+	}
+	if err := t.open(ctx, cfg); err != nil {
 		return errors.Join(err, health.close())
 	}
-	var ln net.Listener
-	if cfg.ListenTCP != "" {
-		if ln, err = (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.ListenTCP); err != nil {
-			return errors.Join(err, pc.Close(), health.close())
-		}
-	}
-	closeSockets := func() error {
-		if ln == nil {
-			return pc.Close()
-		}
-		return errors.Join(pc.Close(), ln.Close())
-	}
 	if err := a.Start(ctx); err != nil {
-		return errors.Join(err, closeSockets(), health.close())
+		return errors.Join(err, t.closeSockets(), health.close())
 	}
 	listening.Store(true)
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- srv.Serve(pc) }()
-	serveTCPErr := make(chan error, 1)
-	if ln != nil {
-		go func() { serveTCPErr <- srv.ServeTLS(ln) }()
-	}
 	runCtx, cancelRun := context.WithCancel(ctx)
+	t.start(runCtx)
 	runErr := make(chan error, 1)
 	go func() { runErr <- a.Run(runCtx) }()
-	log.Info("serving CONNECT-IP", "listen", cfg.Listen, "listenTCP", cfg.ListenTCP, "authority", cfg.Authority,
-		"provider", cfg.Provider)
+	log.Info("serving CONNECT-IP", "listen", cfg.Listen, "listenTCP", cfg.ListenTCP,
+		"listenerService", cfg.ListenerService, "authority", cfg.Authority, "provider", cfg.Provider)
 
 	var stopped error
 	select {
 	case <-ctx.Done():
-	case err := <-serveErr:
+	case err := <-t.serveErr:
 		stopped = fmt.Errorf("HTTP/3 server stopped: %w", err)
-	case err := <-serveTCPErr:
+	case err := <-t.serveTCPErr:
 		stopped = fmt.Errorf("HTTP/2 server stopped: %w", err)
 	case err := <-health.errc:
 		stopped = fmt.Errorf("health server stopped: %w", err)
@@ -171,8 +185,10 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		runErr <- err
 	}
-	// Sessions end before the routes, attachments and lease are released.
+	// The listener attachment stops taking new flows first. Sessions then
+	// end before the routes, attachments and lease are released.
 	listening.Store(false)
+	t.stop()
 	_ = srv.Close()
 	cancelRun()
 	if err := <-runErr; err != nil {
@@ -180,7 +196,145 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	sctx, cancel := context.WithTimeout(context.Background(), cmp.Or(cfg.ShutdownTimeout, DefaultShutdownTimeout))
 	defer cancel()
-	return errors.Join(stopped, a.Shutdown(sctx), health.close())
+	return errors.Join(stopped, t.finish(sctx), a.Shutdown(sctx), health.close())
+}
+
+// transports are what the CONNECT-IP server serves on: sockets on the pod
+// network, or the public listener, which binds its own.
+type transports struct {
+	srv *connectip.Server
+	l   *masque.Listener
+	pc  net.PacketConn
+	ln  net.Listener
+	// serveErr and serveTCPErr receive the pod network servers' errors, so
+	// that a server that stops ends the process. They are nil with a
+	// listener, which rebinds its servers itself.
+	serveErr, serveTCPErr chan error
+	// listenerDone is closed once the listener's Run returns.
+	listenerDone chan struct{}
+}
+
+func newTransports(srv *connectip.Server, a *masque.Adapter, lcfg *masque.ListenerConfig) (*transports, error) {
+	t := &transports{srv: srv, listenerDone: make(chan struct{})}
+	if lcfg != nil {
+		lcfg.Server, lcfg.StopDelay = srv, listenerStopDelay
+		l, err := masque.NewListener(a, *lcfg)
+		if err != nil {
+			return nil, err
+		}
+		t.l = l
+	}
+	return t, nil
+}
+
+// ready reports whether the listener, if any, is serving.
+func (t *transports) ready() bool { return t.l == nil || t.l.Serving() }
+
+// open opens the pod network sockets. With a listener it opens nothing.
+func (t *transports) open(ctx context.Context, cfg Config) error {
+	if t.l != nil {
+		return nil
+	}
+	pc, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp", cfg.Listen)
+	if err != nil {
+		return err
+	}
+	t.pc = pc
+	if cfg.ListenTCP != "" {
+		if t.ln, err = (&net.ListenConfig{}).Listen(ctx, "tcp", cfg.ListenTCP); err != nil {
+			return errors.Join(err, t.closeSockets())
+		}
+	}
+	return nil
+}
+
+func (t *transports) closeSockets() error {
+	var errs []error
+	if t.pc != nil {
+		errs = append(errs, t.pc.Close())
+	}
+	if t.ln != nil {
+		errs = append(errs, t.ln.Close())
+	}
+	return errors.Join(errs...)
+}
+
+// start serves on the pod network sockets, or runs the listener until ctx
+// ends.
+func (t *transports) start(ctx context.Context) {
+	if t.l != nil {
+		go func() {
+			defer close(t.listenerDone)
+			t.l.Run(ctx)
+		}()
+		return
+	}
+	close(t.listenerDone)
+	t.serveErr = make(chan error, 1)
+	go func() { t.serveErr <- t.srv.Serve(t.pc) }()
+	if t.ln != nil {
+		t.serveTCPErr = make(chan error, 1)
+		go func() { t.serveTCPErr <- t.srv.ServeTLS(t.ln) }()
+	}
+}
+
+// stop reports the listener attachment not Ready, so gateways send it no new
+// flows, and closes its sockets. Call it before the server closes.
+func (t *transports) stop() {
+	if t.l == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), listenerStopTimeout)
+	defer cancel()
+	t.l.Stop(ctx)
+}
+
+// finish waits for the listener's Run, which ends with the run context, and
+// deletes its attachment. Call it before the adapter releases the lease.
+func (t *transports) finish(ctx context.Context) error {
+	<-t.listenerDone
+	if t.l == nil {
+		return nil
+	}
+	if err := t.l.Delete(ctx); err != nil {
+		return fmt.Errorf("delete listener attachment: %w", err)
+	}
+	return nil
+}
+
+// listenerConfig returns the listener cfg asks for, without its server.
+func listenerConfig(cfg Config) (masque.ListenerConfig, error) {
+	ns, name, ok := strings.Cut(cfg.ListenerService, "/")
+	if !ok || ns == "" || name == "" || strings.Contains(name, "/") {
+		return masque.ListenerConfig{}, fmt.Errorf("listener service %q is not namespace/name", cfg.ListenerService)
+	}
+	udp, err := portOnly(cfg.Listen)
+	if err != nil {
+		return masque.ListenerConfig{}, fmt.Errorf("listen address with a listener: %w", err)
+	}
+	var tcp uint16
+	if cfg.ListenTCP != "" {
+		if tcp, err = portOnly(cfg.ListenTCP); err != nil {
+			return masque.ListenerConfig{}, fmt.Errorf("TCP listen address with a listener: %w", err)
+		}
+	}
+	return masque.ListenerConfig{Namespace: ns, Name: name, UDPPort: udp, TCPPort: tcp}, nil
+}
+
+// portOnly returns the port of a ":port" address.
+func portOnly(addr string) (uint16, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0, err
+	}
+	if host != "" {
+		return 0, fmt.Errorf("%q names a host; the listener serves on its attachment's address", addr)
+	}
+	p, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || p == 0 {
+		return 0, fmt.Errorf("%q has no valid port", addr)
+	}
+	return uint16(p), nil
 }
 
 // healthServer serves the probes and metrics, or nothing when its address

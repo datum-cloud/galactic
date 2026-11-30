@@ -77,3 +77,43 @@ func TestRunRequiresExtendedConnectForTCP(t *testing.T) {
 
 // nilAuthorizer is never called: Run must fail before admitting anything.
 type nilAuthorizer struct{ masque.Authorizer }
+
+func TestListenerConfig(t *testing.T) {
+	const port, svc = ":8443", "ns/svc"
+	for _, tc := range []struct {
+		name                   string
+		cfg                    Config
+		wantErr                bool
+		wantUDP, wantTCP       uint16
+		wantNamespace, wantSvc string
+	}{
+		{name: "both transports", cfg: Config{ListenerService: "galactic-system/masque-ingress", Listen: port,
+			ListenTCP: port}, wantUDP: 8443, wantTCP: 8443, wantNamespace: "galactic-system",
+			wantSvc: "masque-ingress"},
+		{name: "HTTP/3 only", cfg: Config{ListenerService: svc, Listen: ":9443"}, wantUDP: 9443,
+			wantNamespace: "ns", wantSvc: "svc"},
+		{name: "no namespace", cfg: Config{ListenerService: "svc", Listen: port}, wantErr: true},
+		{name: "extra segment", cfg: Config{ListenerService: "ns/svc/x", Listen: port}, wantErr: true},
+		{name: "host in listen", cfg: Config{ListenerService: svc, Listen: "[::]:8443"}, wantErr: true},
+		{name: "host in TCP listen", cfg: Config{ListenerService: svc, Listen: port,
+			ListenTCP: "0.0.0.0:8443"}, wantErr: true},
+		{name: "port zero", cfg: Config{ListenerService: svc, Listen: ":0"}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := listenerConfig(tc.cfg)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("accepted %+v", tc.cfg)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Namespace != tc.wantNamespace || got.Name != tc.wantSvc || got.UDPPort != tc.wantUDP ||
+				got.TCPPort != tc.wantTCP {
+				t.Fatalf("got %+v", got)
+			}
+		})
+	}
+}

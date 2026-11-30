@@ -123,6 +123,8 @@ type Adapter struct {
 	attachments map[string]*attachment
 	routes      map[string]*route
 	sessions    map[uint64]*session
+	// listener is the public listener, or nil. Its attachment is its own.
+	listener *Listener
 }
 
 // New validates cfg and returns an Adapter.
@@ -177,12 +179,20 @@ func New(cfg Config) (*Adapter, error) {
 // claimed again under the lease this process acquires.
 func (a *Adapter) Start(ctx context.Context) error {
 	p := a.cfg.Pod
+	a.mu.Lock()
+	started := a.inst != nil
+	a.mu.Unlock()
+	if started {
+		return errors.New("the adapter has already started")
+	}
 	inst, err := provider.CreateInstance(ctx, a.cfg.Client,
 		provider.NewInstance(p.Namespace, a.cfg.Provider, p.Name, p.UID, p.Node, p.BootID))
 	if err != nil {
 		return fmt.Errorf("register EdgeInstance: %w", err)
 	}
+	a.mu.Lock()
 	a.inst = inst
+	a.mu.Unlock()
 	var list galacticv1alpha1.EdgeAttachmentList
 	if err := a.cfg.Client.List(ctx, &list, client.InNamespace(p.Namespace)); err != nil {
 		return fmt.Errorf("list EdgeAttachments: %w", err)
@@ -191,7 +201,8 @@ func (a *Adapter) Start(ctx context.Context) error {
 	for i := range list.Items {
 		att := &list.Items[i]
 		ref := att.Spec.ServiceRef
-		if att.Spec.PodUID != p.UID || att.Name != provider.AttachmentName(ref.UID, p.UID) {
+		if att.Spec.PodUID != p.UID || att.Name != provider.AttachmentName(ref.UID, p.UID) ||
+			a.listener.isListenerService(ref.Namespace, ref.Name) {
 			continue
 		}
 		a.mu.Lock()

@@ -108,18 +108,19 @@ A `secret` source works the same way. Keep `path: ca.crt`, or set `--grant-autho
 
 ## Configuration
 
-| Flag                      | Default                                   | Meaning                                                                               |
-| ------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------- |
-| `--provider`              | none, required                            | The `EdgeProvider` the pod runs as                                                    |
-| `--authority`             | none, required                            | The `host[:port]` clients send as `:authority`; a request naming another one gets 400 |
-| `--listen`                | `:8443`                                   | UDP address of the HTTP/3 server                                                      |
-| `--listen-tcp`            | `:8443`                                   | TCP address of the HTTP/2 server; empty serves HTTP/3 only                            |
-| `--health-listen`         | `:9188`                                   | TCP address of `/healthz`, `/readyz` and `/metrics`                                   |
-| `--tls-cert`, `--tls-key` | `/etc/masque-provider/tls/tls.{crt,key}`  | Server certificate and key, reread when either file changes                           |
-| `--grant-authority-url`   | none, required                            | `https://` base URL of `masque-authority serve`                                       |
-| `--grant-authority-ca`    | `/etc/masque-provider/authority/ca.crt`   | PEM roots the authority's certificate must chain to, reread when the file changes     |
-| `--grant-authority-token` | `/var/run/secrets/masque-authority/token` | Projected ServiceAccount token with audience `masque-authority`, reread on every call |
-| `--log-level`             | `LOG_LEVEL`, then `info`                  | Log level                                                                             |
+| Flag                      | Default                                   | Meaning                                                                                                                     |
+| ------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `--provider`              | none, required                            | The `EdgeProvider` the pod runs as                                                                                          |
+| `--authority`             | none, required                            | The `host[:port]` clients send as `:authority`; a request naming another one gets 400. With a public listener, its hostname |
+| `--listen`                | `:8443`                                   | UDP address of the HTTP/3 server; only `:port` with a public listener                                                       |
+| `--listen-tcp`            | `:8443`                                   | TCP address of the HTTP/2 server; empty serves HTTP/3 only; only `:port` with a public listener                             |
+| `--listener-service`      | none                                      | `namespace/name` of the public listener's `EdgeService`; see [Public listener](#public-listener)                            |
+| `--health-listen`         | `:9188`                                   | TCP address of `/healthz`, `/readyz` and `/metrics`                                                                         |
+| `--tls-cert`, `--tls-key` | `/etc/masque-provider/tls/tls.{crt,key}`  | Server certificate and key, reread when either file changes                                                                 |
+| `--grant-authority-url`   | none, required                            | `https://` base URL of `masque-authority serve`                                                                             |
+| `--grant-authority-ca`    | `/etc/masque-provider/authority/ca.crt`   | PEM roots the authority's certificate must chain to, reread when the file changes                                           |
+| `--grant-authority-token` | `/var/run/secrets/masque-authority/token` | Projected ServiceAccount token with audience `masque-authority`, reread on every call                                       |
+| `--log-level`             | `LOG_LEVEL`, then `info`                  | Log level                                                                                                                   |
 
 The HTTP/2 server needs Extended CONNECT ([RFC 8441](https://www.rfc-editor.org/rfc/rfc8441)), which Go's `net/http` offers only when the process starts with `GODEBUG` containing `http2xconnect=1`. The image sets it. With `--listen-tcp` set and the variable missing, the provider exits at startup rather than serve a listener no client can use. An overlay that sets `GODEBUG` for another reason must keep `http2xconnect=1` in it.
 
@@ -171,16 +172,30 @@ A client whose UDP/443 is blocked sends the same request over HTTP/2 with TLS on
 
 At start the service registers the pod's `EdgeInstance`, opens its UDP and TCP listeners and starts renewing the instance's Lease. `/readyz` answers 200 only while the listeners are open and the pod holds the Lease at a valid epoch. A pod without its Lease admits no request, so a readiness gate keeps it out of a Service's endpoints until then. `/healthz` answers 200 while the process runs.
 
+### Public listener
+
+With `--listener-service`, the pod serves clients through its cell's public listener ([PublicListener/v1](../designs/edge-public-listener.md)) instead of on the pod network. `--listen` and `--listen-tcp` then name only ports, and `--authority` is the hostname that resolves to the listener's addresses.
+
+1. The pod reads the named `EdgeService` and creates one `SocketAccess` attachment to it, named for the pod and the service's UID like every attachment of the pod.
+2. Once galactic-edge programs the attachment on the pod's node, the pod binds its UDP socket and TCP listener to the attachment's pod VRF, on the attachment's address and those ports. Binding a socket to a VRF needs no capability.
+3. The pod reports the attachment `Ready` only while both servers run on those sockets and the pod holds its Lease. Gateways send new flows only to a `Ready` attachment, and the gateway health check probes the TCP port.
+4. When galactic-edge programs the attachment again with another address or VRF, or a server stops, the pod closes the sockets, and the HTTP/2 connections they accepted, and binds new ones on its next pass, one second later.
+
+A draining attachment keeps serving its open connections and keeps its `Ready` condition. Core and the gateways stop sending it new flows. When the `EdgeService` is deleted the pod closes the sockets, and when it is recreated the pod deletes the attachment to the old one and creates a new one. `/readyz` also needs the listener to be serving.
+
+The pod needs `get` on that one `EdgeService`. The adapter neither admits a grant that names the listener's service nor reuses or deletes the listener attachment as idle.
+
 A request is admitted only after the authority authorizes its credential and the adapter's attachment and route are ready ([readiness](masque-provider.md#readiness)). The first request of a connector on a pod can take several seconds while galactic-edge programs the attachment.
 
 ## Shutdown
 
 SIGTERM or SIGINT starts shutdown:
 
-1. `/readyz` fails and both listeners close, which ends every session on either transport.
-2. The adapter stops renewing, releases each route claim, deletes its attachments and releases the Lease ([drain and shutdown](masque-provider.md#drain-and-shutdown)).
+1. `/readyz` fails. With a public listener, the pod reports its listener attachment not `Ready` and keeps serving for 5 seconds while core and the gateways stop sending it new flows.
+2. Both listeners close, which ends every session on either transport, including the HTTP/2 connections a listener accepted.
+3. The pod deletes its listener attachment. The adapter stops renewing, releases each route claim, deletes its attachments and releases the Lease ([drain and shutdown](masque-provider.md#drain-and-shutdown)).
 
-Step 2 has 20 seconds, so give the pod a termination grace period of at least 30 seconds. A pod killed before it finishes leaves its routes to expire: galactic-edge closes their gates at the Lease deadline, and core reaps the pod's objects.
+Step 3 has 20 seconds, so give the pod a termination grace period of at least 30 seconds, or 40 seconds with a public listener, whose step 1 takes up to 10. A pod killed before it finishes leaves its routes to expire: galactic-edge closes their gates at the Lease deadline, and core reaps the pod's objects.
 
 ## Metrics
 

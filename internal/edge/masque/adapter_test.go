@@ -99,6 +99,8 @@ type harness struct {
 	authorize func(context.Context) error
 	// retired holds the connectors whose grants were retired.
 	retired map[string]bool
+	// beforeStart, when set, runs on the adapter before it starts.
+	beforeStart func(*Adapter)
 }
 
 func (h *harness) record(call string) {
@@ -212,6 +214,9 @@ func (h *harness) start() {
 	})
 	if err != nil {
 		h.t.Fatal(err)
+	}
+	if h.beforeStart != nil {
+		h.beforeStart(a)
 	}
 	if err := a.Start(context.Background()); err != nil {
 		h.t.Fatal(err)
