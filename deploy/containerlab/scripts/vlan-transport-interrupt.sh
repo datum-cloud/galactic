@@ -59,7 +59,7 @@ SETTLE=${EVENT_SETTLE:-10}
 MEMBER_HOLD=${MEMBER_HOLD:-10}
 mkdir -p "${OUT}"
 
-kc() { docker exec "${CP}" kubectl -n "${NS}" "$@"; }
+kc() { kube_retry docker exec "${CP}" kubectl -n "${NS}" "$@"; }
 field() { docker exec "${EDGE}" sh -c "grep '^$1=' /galactic/vlan-transport.state 2>/dev/null | cut -d= -f2-"; }
 
 # side_dev SIDE prints the edge's logical interface on SIDE now.

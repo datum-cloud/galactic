@@ -46,7 +46,8 @@ w("| Item | Value |")
 w("| --- | --- |")
 for k, label in [("commit", "Code commit"), ("describe", "git describe"), ("branch", "Branch"),
                  ("worktree", "Worktree"), ("images", "Image digests"), ("host_kernel", "Host kernel"),
-                 ("containerlab", "containerlab"), ("docker", "Docker")]:
+                 ("containerlab", "containerlab"), ("docker", "Docker"),
+                 ("uptime_deploy", "Host load at deploy"), ("uptime_start", "Host load at run start")]:
     if k in meta:
         w("| %s | `%s` |" % (label, cell(meta[k])))
 w("")
@@ -91,6 +92,11 @@ for run, rs in runs.items():
     w("### %s" % run)
     w("")
     w("Cell `%s`, XDP `%s`, VLAN offload `%s`." % (rs[0]["cell"], rs[0]["xdp"], rs[0]["offload"]))
+    up = os.path.join(top, run, "uptime.txt")
+    if os.path.exists(up):
+        with open(up) as f:
+            w("")
+            w("Host load at the start: `%s`." % f.read().strip())
     w("")
     w("| Row | Case | Status | Expected | Observed | Evidence |")
     w("| --- | --- | --- | --- | --- | --- |")

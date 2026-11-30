@@ -31,6 +31,8 @@ result() { echo "RESULT ${CELL}/${SELECT} $1: $2" | tee -a "${OUT}/results.txt";
 
 # metrics, metric_delta and the counter snapshots are shared with
 # verify-vlan-transport.sh, which runs these rows as part of the full matrix.
+# shellcheck source=lib.sh
+source "${SCRIPT_DIR}/lib.sh"
 # shellcheck source=vlan-transport-rows.sh
 source "${SCRIPT_DIR}/vlan-transport-rows.sh"
 
