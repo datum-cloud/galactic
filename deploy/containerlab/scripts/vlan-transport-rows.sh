@@ -20,7 +20,8 @@
 #   PLANNED   dry run: the steps were printed, nothing ran
 #
 # The caller sets LAB, VT, OUT (the run directory), RESULTS, RUN_ID, CELL,
-# XMODE, OFFLOAD, SELECT, DRY_RUN and the side names (side_names).
+# XMODE, OFFLOAD, SELECT, DRY_RUN and the side names (side_names), and
+# sources lib.sh for node_ping.
 # shellcheck disable=SC2034 # globals shared with the sourcing scripts
 
 GW_METRICS=8081
@@ -474,9 +475,9 @@ third_vlan() {
   x docker exec "${a_node}" sh -c "ip link set ${dev_a} up && ip -6 addr add ${a_addr}/64 dev ${dev_a} nodad"
   x docker exec "${b_node}" sh -c "ip link set ${dev_b} up && ip -6 addr add ${b_addr}/64 dev ${dev_b} nodad"
   x env LAB="${LAB}" "${VT}" capture-start "${OUT}" "V15-${side}"
-  xo "${OUT}/V15-${side}-a.txt" docker exec "${a_node}" ping -6 -c 20 -i 0.2 -W 1 "${b_addr}"
+  xo "${OUT}/V15-${side}-a.txt" node_ping "${a_node}" -- -6 -c 20 -i 0.2 -W 1 "${b_addr}"
   local ra=$?
-  xo "${OUT}/V15-${side}-b.txt" docker exec "${b_node}" ping -6 -c 20 -i 0.2 -W 1 "${a_addr}"
+  xo "${OUT}/V15-${side}-b.txt" node_ping "${b_node}" -- -6 -c 20 -i 0.2 -W 1 "${a_addr}"
   local rb=$?
   x env LAB="${LAB}" TAG_A="${THIRD_VID}" TAG_B="${PUB_VID:-${FAB_VID}}" "${VT}" capture-stop "${OUT}" "V15-${side}"
   counters_after "V15-${side}"
