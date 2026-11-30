@@ -129,7 +129,7 @@ skip() { record "$1" "$2" SKIP "$3"; }
 
 # --- lab reads ----------------------------------------------------------------
 
-kc() { docker exec "${CP}" kubectl -n galactic-system "$@"; }
+kc() { kube_retry docker exec "${CP}" kubectl -n galactic-system "$@"; }
 
 # edge_gateway_ds names the edge node's own galactic-gateway DaemonSet.
 edge_gateway_ds() {
@@ -562,9 +562,9 @@ invalid() {
   local case="$1" rule="$2" pub="$3" int="$4" setup="$5" teardown="$6" gw
   [ -n "${setup}" ] && x docker exec "${EDGE}" sh -c "${setup}"
   gw=$(edge_gateway_ds)
-  x docker exec "${CP}" kubectl -n galactic-system set env "ds/${gw}" -c galactic-gateway \
+  x kube_retry docker exec "${CP}" kubectl -n galactic-system set env "ds/${gw}" -c galactic-gateway \
     "GALACTIC_GATEWAY_PUBLIC_INTERFACE=${pub}" "GALACTIC_GATEWAY_INTERNAL_INTERFACES=${int}"
-  x docker exec "${CP}" kubectl -n galactic-system set env ds/galactic-nat -c galactic-nat "GALACTIC_NAT_UPLINK_INTERFACES=${pub},${int}"
+  x kube_retry docker exec "${CP}" kubectl -n galactic-system set env ds/galactic-nat -c galactic-nat "GALACTIC_NAT_UPLINK_INTERFACES=${pub},${int}"
   x sleep "${V18_WAIT:-60}"
   xo "${OUT}/V18-${case}.txt" docker exec "${CP}" sh -c \
     "for l in app.kubernetes.io/name=galactic-gateway app.kubernetes.io/name=galactic-nat; do
@@ -613,9 +613,9 @@ row_V19() {
     side_info "${EDGE}" "${GW_METRICS}" >"${OUT}/V19-named.txt"
   fi
   log_cmd docker exec "${EDGE}" curl -s "http://localhost:${GW_METRICS}/metrics"
-  x docker exec "${CP}" kubectl -n galactic-system set env "ds/${gw}" -c galactic-gateway \
+  x kube_retry docker exec "${CP}" kubectl -n galactic-system set env "ds/${gw}" -c galactic-gateway \
     GALACTIC_GATEWAY_PUBLIC_INTERFACE- GALACTIC_GATEWAY_INTERNAL_INTERFACES-
-  x docker exec "${CP}" kubectl -n galactic-system rollout status "ds/${gw}" --timeout=120s
+  x kube_retry docker exec "${CP}" kubectl -n galactic-system rollout status "ds/${gw}" --timeout=120s
   x sleep 20
   xo "${OUT}/V19-unset.txt" docker exec "${CP}" sh -c \
     "kubectl -n galactic-system get pods -l app.kubernetes.io/name=galactic-gateway --field-selector spec.nodeName=${EDGE} -o wide;
