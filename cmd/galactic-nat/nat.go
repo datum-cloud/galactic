@@ -46,7 +46,14 @@ var natDatapathKeepAlive struct {
 	objs     *natprog.NatObjects
 	set      *xdpattach.Set
 	dispatch *xdpdispatch.Dispatcher
+	// modeClaim holds this host's XDP attach mode for the shard until the
+	// process exits.
+	modeClaim *xdpmode.HostClaim
 }
+
+// xdpModeComponent names the shard in this host's XDP attach mode claims
+// (xdpmode.Claim).
+const xdpModeComponent = "galactic-nat"
 
 // natDatapath is this node's attached egress translation datapath, as
 // controller.EgressShardReconciler drives it (controller.EgressDatapath).
@@ -290,16 +297,19 @@ func setupNatDatapath(ctx context.Context, cfg *config.NATConfig,
 	// One attach mode for every XDP attachment on the host, shared with the
 	// edge gateway's (xdpmode). An uplink that does not exist, or a NIC whose
 	// driver cannot be read, fails startup rather than settling the mode
-	// without it.
-	modeDecision, err := xdpmode.Select(uplinks...)
+	// without it, and so does the edge gateway on this host attaching in the
+	// other mode.
+	modeDecision, err := xdpmode.Select(cfg.XDPModeSetting, uplinks...)
 	if err != nil {
 		return nil, fmt.Errorf("select the XDP attach mode for this host: %w", err)
 	}
-	mode := modeDecision.Mode
-	slog.Info("Selected the XDP attach mode for this host", "mode", mode.String(), "reason", modeDecision.Reason)
-	for _, skipped := range modeDecision.Skipped {
-		slog.Warn("Left a NIC with no driver out of the XDP attach mode decision", "reason", skipped)
+	modeDecision.Log()
+	claim, err := xdpmode.Claim(ctx, xdpmode.ClaimDir, xdpModeComponent, modeDecision)
+	if err != nil {
+		return nil, fmt.Errorf("claim the XDP attach mode for this host: %w", err)
 	}
+	natDatapathKeepAlive.modeClaim = claim
+	mode := modeDecision.Mode
 
 	// Required for the FIB lookup in both the forward and return paths to
 	// succeed on the interface the program actually runs on. The lookup uses

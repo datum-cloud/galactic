@@ -10,6 +10,8 @@ import (
 
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
+
+	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
 )
 
 // --- NAT defaults -----------------------------------------------------
@@ -116,6 +118,9 @@ const (
 type NATConfig struct {
 	v      *viper.Viper
 	prefix string
+	// flags is the flag set BindFlags bound, for the settings Viper does not
+	// resolve. Nil until then.
+	flags *pflag.FlagSet
 
 	// Resolved fields.
 	NodeName       string
@@ -129,6 +134,11 @@ type NATConfig struct {
 	// XDPAttach is NATXDPAttachDirect or NATXDPAttachDispatch, from
 	// EnvNATXDPAttach.
 	XDPAttach string
+
+	// XDPMode is EnvXDPMode as given, and XDPModeSetting its value, parsed by
+	// Validate.
+	XDPMode        string
+	XDPModeSetting xdpmode.Setting
 
 	// XDPAttachDeprecated is set when EnvNATXDPAttach named the retired chain
 	// mode, which XDPAttach reads as dispatch, so the caller can warn.
@@ -185,6 +195,7 @@ func (c *NATConfig) BindFlags(flags *pflag.FlagSet) {
 		{"nat-echo-responder", "echo_responder"},
 		{"nat-proc-sys-path", "proc_sys_path"},
 	}
+	c.flags = flags
 	for _, b := range bindings {
 		if flags.Changed(b.flag) {
 			c.v.Set(b.key, flags.Lookup(b.flag).Value.String())
@@ -207,6 +218,7 @@ func (c *NATConfig) readFields() {
 	if c.XDPAttachDeprecated {
 		c.XDPAttach = NATXDPAttachDispatch
 	}
+	c.XDPMode = resolveXDPMode(c.flags)
 	c.DatapathEnabled = c.v.GetBool("datapath_enabled")
 	c.EchoResponder = c.v.GetBool("echo_responder")
 	c.ProcSysPath = c.v.GetString("proc_sys_path")
@@ -229,5 +241,10 @@ func (c *NATConfig) Validate() error {
 		return fmt.Errorf("%s must be %q or %q, got %q", EnvNATXDPAttach,
 			NATXDPAttachDirect, NATXDPAttachDispatch, c.XDPAttach)
 	}
+	setting, err := xdpmode.ParseSetting(c.XDPMode)
+	if err != nil {
+		return err
+	}
+	c.XDPModeSetting = setting
 	return nil
 }

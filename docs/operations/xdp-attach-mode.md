@@ -6,10 +6,15 @@ process at startup by `internal/plumbing/ebpf/xdpmode`. That covers
 `nat_ingress`, and the shared dispatcher (`xdp_dispatch`) both of them use in
 dispatch mode.
 
-| Host                        | Mode            | Shown by `ip -d link show` as |
-| --------------------------- | --------------- | ----------------------------- |
-| Any NIC driven by `bnxt_en` | generic (SKB)   | `xdpgeneric`                  |
-| Every other host            | native (driver) | `xdp`                         |
+| Host                               | Mode            | Shown by `ip -d link show` as |
+| ---------------------------------- | --------------- | ----------------------------- |
+| `GALACTIC_XDP_MODE=generic`        | generic (SKB)   | `xdpgeneric`                  |
+| `GALACTIC_XDP_MODE=native`         | native (driver) | `xdp`                         |
+| Unset: any NIC driven by `bnxt_en` | generic (SKB)   | `xdpgeneric`                  |
+| Unset: every other host            | native (driver) | `xdp`                         |
+
+`GALACTIC_XDP_MODE` is unset by default, and the drivers decide. See
+[Forcing a mode](#forcing-a-mode).
 
 ## Why bnxt_en hosts run generic mode
 
@@ -46,17 +51,90 @@ from #779.
   driver traffic, so it is left out of the decision with a warning naming
   it.
 - **The decision is logged.** Each process logs
-  `Selected the XDP attach mode for this host` with `mode` and `reason`. The
-  reason names the matching NICs.
+  `Selected the XDP attach mode for this host` with `mode`, `source` and
+  `reason`. `source` is `driver` or `forced`. For a driver decision the reason
+  names the matching NICs; for a forced one it names the setting and the mode
+  the drivers alone would select.
 - **The mode is fixed for the life of the process.** A NIC hot-added later
-  doesn't change it, so restart both pods after adding one.
+  doesn't change it, so restart both pods after adding one. Restart them
+  together: the [host-wide claim](#one-mode-per-host) stops the first one
+  restarted while the other still runs in the old mode.
 - **The latest decision is recorded on the host.** Each dispatch-mode process
   that attaches records the mode it selected in a pinned record beside the
   dispatcher (`/sys/fs/bpf/galactic-xdp/host_mode`). A datapath being turned
   off only clears its slots and records nothing. A process whose mode no longer
   matches the record doesn't move a link back. It logs the error, reports its
   interfaces uncovered, and stays not-ready until it is restarted. Two
-  processes that disagree therefore never move one link back and forth.
+  processes that disagree therefore never move one link back and forth. Since
+  the [host-wide claim](#one-mode-per-host), two live processes that disagree
+  no longer both start, so this record matters only beside a release older
+  than claims.
+
+## Forcing a mode
+
+`GALACTIC_XDP_MODE` (flag `--xdp-mode`) forces the mode of every Galactic XDP
+attachment on a host. Its use is testing, such as running a host without
+`bnxt_en` in generic mode.
+
+| Value           | Mode                         | Logged `source` |
+| --------------- | ---------------------------- | --------------- |
+| unset or `auto` | decided from the NIC drivers | `driver`        |
+| `native`        | native                       | `forced`        |
+| `generic`       | generic                      | `forced`        |
+
+- **One name for every component.** `galactic-gateway` and `galactic-nat`
+  read the same variable, with no component prefix. Set it to the same value
+  on both DaemonSets.
+- **Any other value fails startup.** The error names the variable and the
+  accepted values.
+- **A forced mode skips no check.** A missing target or an unreadable driver
+  still fails startup.
+- **Forcing `native` on a `bnxt_en` host is allowed but warned about.** Each
+  process logs `Forced native XDP on NICs whose native XDP redirect stalls
+  receive queues (#673)` with the NICs, and those NICs' receive queues can
+  stall again.
+- **Changing it moves a running node.** It works like any other mode change:
+  direct mode reattaches on restart, and dispatch mode
+  [migrates in place](#moving-a-running-node-to-the-selected-mode), bouncing
+  each uplink once. Change both DaemonSets together.
+
+## One mode per host
+
+Each process that attaches claims the host's mode before it attaches anything.
+That covers direct and dispatch mode, and every mode source.
+
+1. It records its mode and source under
+   `/sys/fs/bpf/galactic-xdp/modes/<component>/`, as a directory named
+   `<mode>_<source>` such as `generic_forced`.
+2. It holds a lock on that directory until it exits. The kernel drops the lock
+   when the process ends, however it ends.
+3. Before recording, it reads every other component's claim. If one is held
+   by a live process in the other mode, it fails startup with
+   `another Galactic XDP component on this host attaches in a different XDP
+   mode`, naming both components, modes and sources.
+4. A claim whose process has exited is stale, and the next claim replaces it.
+
+So two components on one host never attach in mixed modes, whatever each
+decision came from. That includes a `bnxt_en` NIC hot-added while one pod
+runs: the pod restarted next, now deciding generic, fails beside the other
+pod's native claim until the other restarts too.
+
+Before claims, the later process migrated the dispatcher links it covers and
+the earlier one went not-ready. Interfaces only the earlier one covered, such
+as the gateway's internal interfaces, stayed in the old mode, so the host was
+mixed until the earlier process restarted.
+
+When both DaemonSets roll to a new mode together, the pod that starts first
+may fail once beside the other's old pod. Its restart succeeds once the other
+pod is replaced.
+
+**Upgrading from a release without claims.** An old pod writes no claim, so
+it blocks nothing, and a new pod beside it starts. The dispatcher's
+`host_mode` record from the old release is not a claim and is never read as
+one. The new pod's dispatcher overwrites it, and the
+[migration rules](#moving-a-running-node-to-the-selected-mode) apply as
+before. Roll out the release before setting `GALACTIC_XDP_MODE`, so every pod
+on the host makes a claim.
 
 ## Attach, readiness and coverage
 
@@ -137,8 +215,9 @@ capacity figures.
 
   Every uplink bounces once, so do this in a maintenance window.
 - **In direct mode, rolling back and restarting is enough.**
-- **There is no override variable.** The mode follows the host's NICs, so
-  every datapath on a host always agrees.
+- **Unset `GALACTIC_XDP_MODE` before rolling back past it.** Older releases
+  ignore it, so a host forced generic without `bnxt_en` would return to
+  native. Older releases also ignore claims.
 
 ## Detaching the dispatcher
 
@@ -182,10 +261,12 @@ dispatcher again.
 
 ## Validation
 
-On a host with a `bnxt_en` NIC after the release reaches it:
+On a host with a `bnxt_en` NIC after the release reaches it (in the
+containerlab lab, `task lab:xdp-mode XDP_MODE=generic` and
+`task verify:xdp-mode EXPECT=generic` cover steps 1 and 2):
 
 1. Both pods log `Selected the XDP attach mode for this host` with
-   `mode=generic` and a reason naming the `bnxt_en` NICs.
+   `mode=generic`, `source=driver` and a reason naming the `bnxt_en` NICs.
 2. `ip -d link show` on the node shows `xdpgeneric` with
    `prog/xdp ... name xdp_dispatch` on every bond member, and nothing in
    native mode.
