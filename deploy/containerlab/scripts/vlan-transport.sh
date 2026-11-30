@@ -15,7 +15,8 @@
 #   vlan-transport.sh plan CELL [logical|parent]    print what apply would change; needs no lab
 #   vlan-transport.sh apply CELL [logical|parent]   cells in ../resources/vlan-transport/cells.env
 #   vlan-transport.sh revert                        back to C1 with the saved Galactic settings
-#   vlan-transport.sh repair                        put every transport address back on its bond, with no saved state
+#   vlan-transport.sh repair                        with no saved state: every transport address back on its
+#                                                   bond, transmit checksum offload back to containerlab's off
 #   vlan-transport.sh status                        what is applied now
 #   vlan-transport.sh offload on|off                VLAN offloads on every transport member
 #   vlan-transport.sh csum on|off                   transmit checksum offload on every transport member
@@ -561,8 +562,8 @@ cmd_revert() {
   if [ "$(state_get offload)" = off ]; then
     cmd_offload on
   fi
-  if [ "$(state_get csum)" = off ]; then
-    cmd_csum on
+  if [ -n "$(state_get csum)" ]; then
+    csum_restore
   fi
   cmd_revert_interfaces
   if [ "$(state_get bond_mode)" != "" ] && [ "$(state_get bond_mode)" != 802.3ad ]; then
@@ -617,7 +618,16 @@ cmd_offload() {
 # A veth sender with it on hands its peer a frame whose checksum is still
 # partial, and a native XDP redirect forwards those bytes as they are, so the
 # far end counts a false checksum error (baseline report, probe-rig artifact).
+# containerlab creates its veths with it off, which is the lab as deployed;
+# the first change records each member's own setting, and revert puts that
+# back (csum_restore).
 csum_one() {
+  local key="csum_orig_${1#clab-"${LAB}"-}_$2" cur
+  key=${key//-/_}
+  if [ -z "$(state_get "${key}")" ]; then
+    cur=$(eth "$1" -k "$2" 2>/dev/null | awk '/^tx-checksumming:/ {print $2}')
+    state_put "${key}" "${cur:-off}"
+  fi
   echo "change: $1: ethtool -K $2 tx ${CSUM_STATE}"
   eth "$1" -K "$2" tx "${CSUM_STATE}" || echo "csum: $1 $2 refused (recorded)"
 }
@@ -627,6 +637,17 @@ cmd_csum() {
   for_members csum_one
   state_put csum "${CSUM_STATE}"
 }
+
+# csum_restore_one NODE IFACE puts back the member's recorded setting, or
+# containerlab's default, off, when none was recorded.
+csum_restore_one() {
+  local key="csum_orig_${1#clab-"${LAB}"-}_$2" v
+  key=${key//-/_}
+  v=$(state_get "${key}" 2>/dev/null || true)
+  echo "change: $1: ethtool -K $2 tx ${v:-off}"
+  eth "$1" -K "$2" tx "${v:-off}" || echo "csum: $1 $2 refused (recorded)"
+}
+csum_restore() { for_members csum_restore_one; }
 
 cmd_status() {
   q "${EDGE}" sh -c "cat ${STATE} 2>/dev/null || echo 'no state: C1 as deployed'"
@@ -751,7 +772,10 @@ case "${1:-}" in
   plan) shift; cmd_plan "$@" ;;
   apply) shift; cmd_apply "$@" ;;
   revert) cmd_revert ;;
-  repair) for end in PUB_PEER PUB_EDGE FAB_EDGE FAB_PEER; do side_revert "${end}"; done ;;
+  repair)
+    for end in PUB_PEER PUB_EDGE FAB_EDGE FAB_PEER; do side_revert "${end}"; done
+    csum_restore
+    ;;
   status) cmd_status ;;
   offload) shift; cmd_offload "$@" ;;
   csum) shift; cmd_csum "$@" ;;
@@ -760,5 +784,5 @@ case "${1:-}" in
   capture-stop) shift; cmd_capture_stop "$@" ;;
   tenant-capture-start) shift; cmd_tenant_capture_start "$@" ;;
   tenant-capture-stop) shift; cmd_tenant_capture_stop "$@" ;;
-  *) sed -n '2,45p' "$0"; exit 2 ;;
+  *) sed -n '2,46p' "$0"; exit 2 ;;
 esac
