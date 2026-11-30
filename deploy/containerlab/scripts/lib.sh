@@ -193,3 +193,23 @@ pick_port() {
   PORTS_USED[${p}]=1
   PORT_PICKED=${p}
 }
+
+# PROBE_IMAGE: the netshoot release galactic-debug builds on. The Kind node
+# image has no ping, so node_ping runs one from it in the node's network
+# namespace.
+PROBE_IMAGE=${PROBE_IMAGE:-nicolaka/netshoot:v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70}
+
+# node_ping NODE [NAME] -- PING_ARGS...: ping from NODE's network namespace.
+# Transit routers (clab-*) have busybox ping; Kind nodes borrow PROBE_IMAGE's,
+# in a container named NAME when given, so a caller can stop it with
+# `docker kill -s INT NAME`.
+node_ping() {
+  local node="$1" name=""
+  shift
+  if [ "$1" != -- ]; then name="$1"; shift; fi
+  shift
+  case "${node}" in
+    clab-*) docker exec "${node}" ping "$@" ;;
+    *) docker run --rm ${name:+--name "${name}"} --network "container:${node}" "${PROBE_IMAGE}" ping "$@" ;;
+  esac
+}
