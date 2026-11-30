@@ -211,6 +211,8 @@ static long (*bpf_xdp_adjust_tail)(void *ctx, int delta) = (void *) BPF_FUNC_xdp
 #define NAT_AF_INET 2
 #define NAT_AF_INET6 10
 #define NAT_ETH_P_IPV6 0x86DD
+#define NAT_ETH_P_8021Q 0x8100
+#define NAT_VLAN_HLEN 4
 #define NAT_ETH_P_IP 0x0800
 #define NAT_IPPROTO_TCP 6
 #define NAT_IPPROTO_UDP 17
@@ -699,6 +701,30 @@ struct {
 	__type(key, __u32);
 	__type(value, __u64);
 } neigh_fallbacks SEC(".maps");
+
+// struct vlan_egress_value is vlan_egress's value: the device a VLAN
+// netdevice sits on and its 802.1Q VLAN ID, host order.
+struct vlan_egress_value {
+	__u32 lower_ifindex;
+	__u16 vid;
+	__u16 pad;
+};
+
+// vlan_egress maps the VLAN netdevice of each tagged uplink this shard uses to
+// its lower device and VLAN ID. The control plane fills it from netlink
+// (internal/plumbing/ebpf/vlanegress); nothing here writes it.
+//
+// bpf_fib_lookup names the VLAN netdevice for a route through it, and a native
+// XDP redirect to a VLAN netdevice drops every frame, since a VLAN netdevice
+// has no ndo_xdp_xmit. leave_via therefore pushes the tag itself and leaves
+// through the lower device. A VLAN netdevice missing here is redirected to as
+// the FIB named it, as before.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 64);
+	__type(key, __u32);
+	__type(value, struct vlan_egress_value);
+} vlan_egress SEC(".maps");
 
 // Translated traffic, by address family, direction and how the packet left.
 // The slot is family * 4 + direction * 2 + action, mirrored in Go by
@@ -1408,6 +1434,27 @@ static NAT_ALWAYS_INLINE void count_fib_drop(long fib_rc)
 		count_drop(DROP_REASON_NAT_FIB_LOOKUP_FAILED);
 }
 
+// push_vlan_tag inserts one 802.1Q header carrying vid between the Ethernet
+// addresses and the EtherType, which then describes the payload as before.
+static NAT_ALWAYS_INLINE int push_vlan_tag(struct xdp_md *ctx, __u16 vid)
+{
+	if (bpf_xdp_adjust_head(ctx, -NAT_VLAN_HLEN) != 0)
+		return -1;
+	void *data = (void *) (long) ctx->data;
+	void *data_end = (void *) (long) ctx->data_end;
+	if (data + sizeof(struct nat_ethhdr) + NAT_VLAN_HLEN > data_end)
+		return -1;
+	// Move both MAC addresses forward over the new four bytes; the old
+	// EtherType stays where it is and becomes the tag's encapsulated type.
+	__builtin_memmove(data, data + NAT_VLAN_HLEN, 12);
+	__u8 *tag = (__u8 *) data + 12;
+	tag[0] = NAT_ETH_P_8021Q >> 8;
+	tag[1] = NAT_ETH_P_8021Q & 0xff;
+	tag[2] = (vid >> 8) & 0x0f;
+	tag[3] = vid & 0xff;
+	return 0;
+}
+
 // leave_via turns a resolved egress interface into this packet's verdict, for a
 // packet whose Ethernet header one of the two resolvers above has already
 // written. Every leg of this program ends here: the forward legs so the kernel
@@ -1422,6 +1469,15 @@ static NAT_ALWAYS_INLINE void count_fib_drop(long fib_rc)
 // nodes it puts a frame carrying the egress link's source and next-hop MACs
 // onto the wrong wire, where the neighbour discards it -- and the FIB lookup
 // having succeeded, nothing counts that as a failure.
+//
+// An egress interface in vlan_egress is a tagged uplink's VLAN netdevice: the
+// packet leaves through its lower device carrying exactly that uplink's tag,
+// pushed here (push_vlan_tag). The frame has no tag of its own at this point:
+// every hook sees untagged data, a tagged uplink's hook running on the VLAN
+// netdevice after the kernel removed the tag. Where the route egresses the
+// ingress interface itself, XDP_TX needs no tag push: only a generic hook on
+// a VLAN netdevice can see that, and its transmit goes through the VLAN
+// netdevice, which inserts the tag.
 static NAT_ALWAYS_INLINE int leave_via(struct xdp_md *ctx, __u32 egress_ifindex)
 {
 	if (egress_ifindex == 0) {
@@ -1430,6 +1486,18 @@ static NAT_ALWAYS_INLINE int leave_via(struct xdp_md *ctx, __u32 egress_ifindex)
 	}
 	if (egress_ifindex == ctx->ingress_ifindex)
 		return XDP_TX;
+
+	struct vlan_egress_value *vlan = bpf_map_lookup_elem(&vlan_egress, &egress_ifindex);
+	if (vlan) {
+		__u32 lower = vlan->lower_ifindex;
+		if (push_vlan_tag(ctx, vlan->vid) != 0) {
+			count_drop(DROP_REASON_NAT_ADJUST_HEAD_FAILED);
+			return XDP_DROP;
+		}
+		if (lower == ctx->ingress_ifindex)
+			return XDP_TX;
+		egress_ifindex = lower;
+	}
 
 	if (bpf_redirect(egress_ifindex, 0) != XDP_REDIRECT) {
 		count_drop(DROP_REASON_NAT_REDIRECT_FAILED);
