@@ -417,6 +417,18 @@ func (d *Dispatcher) RootID() (ebpf.ProgramID, error) {
 // Mode returns the XDP attach mode the dispatcher attaches and checks in.
 func (d *Dispatcher) Mode() xdpmode.Mode { return d.mode }
 
+// ModeFor returns the mode the dispatcher attaches to ifindex and checks it
+// in: generic for a VLAN netdevice, the host's mode for every other interface
+// (xdpmode.ForLink). An interface it cannot read gets the host's mode; the
+// attach that follows reports the missing interface.
+func (d *Dispatcher) ModeFor(ifindex int) xdpmode.Mode {
+	nl, err := linkByIndexFn(ifindex)
+	if err != nil {
+		return d.mode
+	}
+	return xdpmode.ForLink(d.mode, nl)
+}
+
 // attachedMode returns the mode ifindex's XDP hook holds a program in, read
 // from the kernel, and false when it holds none or holds it some other way.
 func attachedMode(ifindex int) (xdpmode.Mode, bool, error) {
@@ -457,7 +469,7 @@ func (d *Dispatcher) Pinned(ifindex int) (bool, error) {
 }
 
 // Linked reports whether a live pinned dispatcher link holds ifindex in the
-// dispatcher's mode, which is when EnsureLink would neither attach nor bounce
+// mode ModeFor gives it, which is when EnsureLink would neither attach nor bounce
 // it.
 func (d *Dispatcher) Linked(ifindex int) (bool, error) {
 	pinned, err := d.Pinned(ifindex)
@@ -468,7 +480,7 @@ func (d *Dispatcher) Linked(ifindex int) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return ok && mode == d.mode, nil
+	return ok && mode == d.ModeFor(ifindex), nil
 }
 
 // Locked is the dispatch lock, held. Every call that changes shared state
@@ -504,7 +516,7 @@ func (l *Locked) Unlock() {
 }
 
 // EnsureLink makes sure the pinned root is attached to ifindex through a
-// pinned link, in the dispatcher's mode. bounced reports whether this call
+// pinned link, in the mode ModeFor gives it. bounced reports whether this call
 // attached it, which on most drivers resets the interface; the caller then
 // waits for a bond member to rejoin. A link running an older root is moved to
 // the pinned one. A pinned link in the other mode is migrated (migrateLink),
@@ -548,12 +560,12 @@ func (l *Locked) EnsureLink(ifindex int) (bounced bool, err error) {
 			if err != nil {
 				return false, err
 			}
-			if ok && mode == d.mode {
+			if ok && mode == d.ModeFor(ifindex) {
 				return false, nil
 			}
 			if !ok {
 				return false, fmt.Errorf("xdpdispatch: cannot read the XDP mode ifindex %d's pinned link is "+
-					"attached in, so it is not moved to %s mode", ifindex, d.mode)
+					"attached in, so it is not moved to %s mode", ifindex, d.ModeFor(ifindex))
 			}
 			if err := d.migrationAllowed(ifindex); err != nil {
 				return false, err
@@ -578,7 +590,7 @@ func (l *Locked) EnsureLink(ifindex int) (bounced bool, err error) {
 			ErrForeignProgram, nl.Attrs().Name, ifindex, xdp.ProgId)
 	}
 
-	if err := attachPinned(root, ifindex, d.mode, path); err != nil {
+	if err := attachPinned(root, ifindex, xdpmode.ForLink(d.mode, nl), path); err != nil {
 		return true, fmt.Errorf("xdpdispatch: %s: %w", nl.Attrs().Name, err)
 	}
 	return true, nil
@@ -638,7 +650,7 @@ func (d *Dispatcher) recordMigration(ifindex int, err error) {
 }
 
 // migrateLink moves ifindex's pinned link from the mode it is attached in to
-// the dispatcher's mode. A bpf_link keeps the mode it was created with, and
+// the mode ModeFor gives it. A bpf_link keeps the mode it was created with, and
 // the kernel will not hold a native and a generic program on one interface at
 // once, so the link is detached and the root attached again: the interface
 // carries no program between the two steps, and the driver resets its rings
@@ -652,18 +664,19 @@ func (d *Dispatcher) recordMigration(ifindex int, err error) {
 // reporting, so a later reconcile retries once migrationAllowed lets it.
 func (l *Locked) migrateLink(ifindex int, pinned link.Link, root *ebpf.Program, from xdpmode.Mode) error {
 	d := l.d
+	to := d.ModeFor(ifindex)
 	path := d.linkPath(ifindex)
 	if err := pinned.Detach(); err != nil && !errors.Is(err, unix.ENOLINK) {
-		return fmt.Errorf("xdpdispatch: detach ifindex %d to move it to %s mode: %w", ifindex, d.mode, err)
+		return fmt.Errorf("xdpdispatch: detach ifindex %d to move it to %s mode: %w", ifindex, to, err)
 	}
 	if err := pinned.Unpin(); err != nil {
-		return fmt.Errorf("xdpdispatch: unpin ifindex %d to move it to %s mode: %w", ifindex, d.mode, err)
+		return fmt.Errorf("xdpdispatch: unpin ifindex %d to move it to %s mode: %w", ifindex, to, err)
 	}
-	err := attachPinned(root, ifindex, d.mode, path)
+	err := attachPinned(root, ifindex, to, path)
 	if err == nil {
 		return nil
 	}
-	err = fmt.Errorf("xdpdispatch: move ifindex %d to %s mode: %w", ifindex, d.mode, err)
+	err = fmt.Errorf("xdpdispatch: move ifindex %d to %s mode: %w", ifindex, to, err)
 	if restoreErr := attachPinned(root, ifindex, from, path); restoreErr != nil {
 		return fmt.Errorf("%w; restoring %s mode also failed, so the interface has no dispatcher: %w",
 			err, from, restoreErr)
@@ -950,7 +963,7 @@ func (d *Dispatcher) Coverage(ifindex int, slot Slot, program *ebpf.Program) err
 	if err != nil {
 		return err
 	}
-	if !ok || mode != d.mode {
+	if !ok || mode != d.ModeFor(ifindex) {
 		return ErrModeMismatch
 	}
 
