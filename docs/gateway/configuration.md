@@ -161,6 +161,10 @@ listeners, as it does for a gateway that predates the switch. On, the gateway
 reports it once the checks below pass. To roll back, turn it off: the status
 clears on the next write and core stops serving this node's backends.
 
+Local delivery is not qualified on a tagged (802.1Q) public interface. The
+[tagged and untagged transport contract](../designs/vlan-transport/contract.md#3-same-node-gateway-delivery)
+defines its required tag handling, and its acceptance rows have not run.
+
 With the switch on, the gateway delivers a flow whose backend is on its own
 node only while its SRv6 address is the node's locator address, since it recognizes the node's
 own backends by that address's first 64 bits. A derived address always is.
