@@ -30,15 +30,17 @@ Each side has four properties. None is node-wide, and no property of one side is
 | VLAN ID           | The VLAN netdevice's ID, 1 to 4094              | None                            |
 | Mode              | Tagged, because the logical interface is a VLAN | Untagged                        |
 
-Galactic components map to the sides through settings that already exist:
+Galactic components map to the sides through these settings:
 
-| Component          | Public side                                                                    | Fabric side                                                 |
-| ------------------ | ------------------------------------------------------------------------------ | ----------------------------------------------------------- |
-| `galactic-gateway` | `GALACTIC_GATEWAY_PUBLIC_INTERFACE` (`edge_lb`)                                | `GALACTIC_GATEWAY_INTERNAL_INTERFACES` (`edge_return`)      |
-| `galactic-nat`     | Listed in `GALACTIC_NAT_UPLINK_INTERFACES` (returns)                           | Listed in `GALACTIC_NAT_UPLINK_INTERFACES` (tenant traffic) |
-| `galactic-cni`     | Listed in `GALACTIC_CNI_EBPF_INTERFACES` when same-node gateway delivery is on | Listed in `GALACTIC_CNI_EBPF_INTERFACES` (`usid_ingress`)   |
+| Component          | Public side                                                                                                                         | Fabric side                                                          |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `galactic-gateway` | `GALACTIC_GATEWAY_PUBLIC_INTERFACE` (`edge_lb`)                                                                                     | `GALACTIC_GATEWAY_INTERNAL_INTERFACES` (`edge_return`)               |
+| `galactic-nat`     | Listed in `GALACTIC_NAT_UPLINK_INTERFACES` (returns)                                                                                | Listed in `GALACTIC_NAT_UPLINK_INTERFACES` (tenant traffic)          |
+| `galactic-cni`     | Listed in `GALACTIC_CNI_EBPF_INTERFACES` and named by `GALACTIC_CNI_EBPF_PUBLIC_INTERFACE` (DSR return; same-node gateway delivery) | The other entries in `GALACTIC_CNI_EBPF_INTERFACES` (`usid_ingress`) |
 
-The settings are defined in `internal/config/gateway.go:39`, `:51`, `internal/config/nat.go:54` and `internal/config/cni.go:35`. A compute node has only a fabric side.
+The settings are defined in `internal/config/gateway.go:39`, `:51`, `internal/config/nat.go:54` and `internal/config/cni.go:35`, `:54`. A compute node has only a fabric side.
+
+`galactic-cni`'s one list can hold both sides, so `GALACTIC_CNI_EBPF_PUBLIC_INTERFACE` marks which entry is public, for every node or per node. It names an interface, never a mode or VLAN ID. Unset, every entry is unassigned and the DSR return takes the first one with a neighbor, which is correct only where a node has one side or both share an interface.
 
 Rules:
 
