@@ -21,6 +21,7 @@ Logging takes `--log-level` (`LOG_LEVEL`), without the `GALACTIC_GATEWAY` prefix
 | Datapath enabled     | `GALACTIC_GATEWAY_DATAPATH_ENABLED`     | `--gateway-datapath-enabled`     | `true`      | No                    |
 | IPv4 VIPs            | `GALACTIC_GATEWAY_IPV4_VIPS`            | `--gateway-ipv4-vips`            | `false`     | No                    |
 | Backend health       | `GALACTIC_GATEWAY_BACKEND_HEALTH`       | `--gateway-backend-health`       | `false`     | No                    |
+| Local delivery       | `GALACTIC_GATEWAY_LOCAL_DELIVERY`       | `--gateway-local-delivery`       | `false`     | No                    |
 | Procfs sysctl root   | `GALACTIC_GATEWAY_PROC_SYS_PATH`        | `--gateway-proc-sys-path`        | `/proc/sys` | No                    |
 | Project services     | `GALACTIC_GATEWAY_PROJECT_SERVICES`     | `--gateway-project-services`     | `false`     | No                    |
 | Gateway namespace    | `GALACTIC_GATEWAY_NAMESPACE`            | `--gateway-namespace`            | —           | With project services |
@@ -152,8 +153,16 @@ rejects a set SRv6 address that isn't a native IPv6 address (an IPv4 or
 one is derived from the node's `BGPRouter`; two `BGPRouter`s for the same
 node that derive different addresses stop the gateway at startup.
 
-The gateway delivers a flow whose backend is on its own node only while its
-SRv6 address is the node's locator address, since it recognizes the node's
+`GALACTIC_GATEWAY_LOCAL_DELIVERY=true` lets this node report
+`status.localDelivery`, so core sends Edge listener backends on this node
+through its gateway. It is off by default and is set per gateway node. Off,
+the gateway never reports it, and core leaves this node's backends out of its
+listeners, as it does for a gateway that predates the switch. On, the gateway
+reports it once the checks below pass. To roll back, turn it off: the status
+clears on the next write and core stops serving this node's backends.
+
+With the switch on, the gateway delivers a flow whose backend is on its own
+node only while its SRv6 address is the node's locator address, since it recognizes the node's
 own backends by that address's first 64 bits. A derived address always is.
 A set one is compared against the node's `BGPRouter`: while it is outside
 the node's locator, or the router is not readable, local delivery stays off,

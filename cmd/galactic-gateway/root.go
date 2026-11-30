@@ -165,6 +165,9 @@ func runCmd(cfg *config.GatewayConfig) error {
 	// (encapSourceIsNodeLocator); it stays nil, never, with no datapath.
 	var locator *nodeLocatorCheck
 	publicInterface := cfg.PublicInterface
+	// localDeliveryOn is GALACTIC_GATEWAY_LOCAL_DELIVERY: off, the gateway
+	// never reports local delivery, whatever the checks below answer.
+	localDeliveryOn := cfg.LocalDelivery
 	if cfg.DatapathEnabled {
 		if err := sysctl.SetProcSysPath(cfg.ProcSysPath); err != nil {
 			return err
@@ -228,7 +231,7 @@ func runCmd(cfg *config.GatewayConfig) error {
 		IPv4VIPs:      ipv4VIPs,
 		BackendHealth: backendHealth,
 		LocalDelivery: func() bool {
-			return locator != nil && locator.holds() && usidIngressAttached(publicInterface)
+			return localDeliveryOn && locator != nil && locator.holds() && usidIngressAttached(publicInterface)
 		},
 		// Forwarding follows need: on only once an IPv4 VIP is about to load.
 		EnsureIPv4Forwarding: ipv4.enable,
@@ -334,6 +337,9 @@ func newRootCommand() *cobra.Command {
 	cmd.Flags().Bool("gateway-backend-health", false,
 		"Leave a backend its node reports Unhealthy out of the rule's Maglev table, once every gateway "+
 			"in the namespace does the same")
+	cmd.Flags().Bool("gateway-local-delivery", false,
+		"Deliver flows to a backend on this node, reporting status.localDelivery once the SRv6 address "+
+			"is the node's locator address and usid_ingress is attached to the public interface")
 	cmd.Flags().String("gateway-proc-sys-path", config.DefaultProcSysPath,
 		"Procfs sysctl root to write the datapath's forwarding sysctls under, such as a writable mount "+
 			"of the host's /proc/sys/net at <path>/net")

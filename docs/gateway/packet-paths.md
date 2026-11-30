@@ -263,8 +263,9 @@ forward half, so it has exactly one branch, not two. Replies are
    VIP translation row and delivers it, as it does a packet from another
    gateway. Those packets are counted in `local_deliveries`
    (`galactic_edge_local_deliveries_total`), which counts the handoff;
-   `usid_ingress`'s per-VRF counters show the delivery. The gateway reports
-   `status.localDelivery` on its `NetworkGateway` while its encapsulation
+   `usid_ingress`'s per-VRF counters show the delivery. With
+   `GALACTIC_GATEWAY_LOCAL_DELIVERY` on (it is off by default), the gateway
+   reports `status.localDelivery` on its `NetworkGateway` while its encapsulation
    source is its node's locator address and `usid_ingress` is attached to its
    public interface (every member, for a bond), and core serves Edge listener
    backends on its node only while it reports that and is `Ready`.

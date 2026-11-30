@@ -107,6 +107,14 @@ const (
 	// cannot list and watch ServiceVIPBindings runs as if it were off.
 	EnvGatewayBackendHealth = "GALACTIC_GATEWAY_BACKEND_HEALTH"
 
+	// EnvGatewayLocalDelivery turns on delivering flows to a backend on the
+	// gateway's own node. Optional, defaulting to false. On, the gateway
+	// reports status.localDelivery once its SRv6 address is the node's
+	// locator address and usid_ingress is attached to its public interface,
+	// and core then sends this node's own backends through it. Off, it never
+	// reports it, so core leaves this node's backends out of its rules.
+	EnvGatewayLocalDelivery = "GALACTIC_GATEWAY_LOCAL_DELIVERY"
+
 	// EnvGatewayProcSysPath is the procfs sysctl root the datapath writes its
 	// interfaces' forwarding sysctls under. Optional, defaulting to
 	// DefaultProcSysPath. An unprivileged pod gets /proc/sys read-only, so the
@@ -184,6 +192,9 @@ type GatewayConfig struct {
 	// BackendHealth is EnvGatewayBackendHealth.
 	BackendHealth bool
 
+	// LocalDelivery is EnvGatewayLocalDelivery.
+	LocalDelivery bool
+
 	// ProcSysPath is EnvGatewayProcSysPath.
 	ProcSysPath string
 
@@ -218,6 +229,7 @@ func NewGatewayConfig() *GatewayConfig {
 	v.SetDefault("datapath_enabled", true)
 	v.SetDefault("ipv4_vips", false)
 	v.SetDefault("backend_health", false)
+	v.SetDefault("local_delivery", false)
 	v.SetDefault("proc_sys_path", DefaultProcSysPath)
 	v.SetDefault("project_services", false)
 	v.SetDefault(keyGatewayNamespace, "")
@@ -248,6 +260,7 @@ func (c *GatewayConfig) BindFlags(flags *pflag.FlagSet) {
 		{"gateway-datapath-enabled", "datapath_enabled"},
 		{"gateway-ipv4-vips", "ipv4_vips"},
 		{"gateway-backend-health", "backend_health"},
+		{"gateway-local-delivery", "local_delivery"},
 		{"gateway-proc-sys-path", "proc_sys_path"},
 		{"gateway-project-services", "project_services"},
 		{"gateway-namespace", keyGatewayNamespace},
@@ -276,6 +289,7 @@ func (c *GatewayConfig) readFields() {
 	c.DatapathEnabled = c.v.GetBool("datapath_enabled")
 	c.IPv4VIPs = c.v.GetBool("ipv4_vips")
 	c.BackendHealth = c.v.GetBool("backend_health")
+	c.LocalDelivery = c.v.GetBool("local_delivery")
 	c.ProcSysPath = c.v.GetString("proc_sys_path")
 	c.ProjectServices = c.v.GetBool("project_services")
 	c.Namespace = c.v.GetString(keyGatewayNamespace)
