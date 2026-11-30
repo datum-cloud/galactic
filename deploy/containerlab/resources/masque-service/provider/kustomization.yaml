@@ -6,7 +6,7 @@
 # (../authority/kustomization.yaml). The base's TUN resource,
 # devic.es/tun, is the one the device plugin serves
 # (config/galactic-edge/tun-device-plugin), so it is kept. Clients reach the
-# pod directly from its node, so the Service stays ClusterIP.
+# pod directly from its node, so it needs no Service or public listener.
 #
 # The edge nodes cannot reach the cluster DNS, so the pod resolves the
 # authority's name through a host alias to the fixed address of its Service

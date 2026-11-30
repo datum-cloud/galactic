@@ -1,6 +1,6 @@
 # Galactic Edge public listener
 
-Status: proposed, with its open decisions settled. The Phase 0 lab proof is done (see [Phase 0 results](#phase-0-results)), and Phase 1, the API, is implemented: `EdgeListener`, the `PublicListener` capability and `NetworkService.spec.edgeListenerRef` exist. Phase 2, core, is implemented: the ingress gVPC, listener admission and status, `/128` publication and the `NetworkService` writer. Phase 3's unmatched-egress drop is implemented. Gateways deliver to a backend on their own node (#1526), so the local-delivery exclusion applies only to a gateway that cannot. Phase 4's backend resolution is implemented: gateways and `galactic-router` serve a listener from the backends core reports serving. Its lab failover tests are not done yet. It extends the [Galactic Edge Foundation](galactic-edge.md) and reuses the [XDP/DSR gateway](../gateway/architecture.md). The [provider contract](../edge/provider-contract.md) remains the reference for behavior that exists today.
+Status: proposed, with its open decisions settled. The Phase 0 lab proof is done (see [Phase 0 results](#phase-0-results)), and Phase 1, the API, is implemented: `EdgeListener`, the `PublicListener` capability and `NetworkService.spec.edgeListenerRef` exist. Phase 2, core, is implemented: the ingress gVPC, listener admission and status, `/128` publication and the `NetworkService` writer. Phase 3's unmatched-egress drop is implemented. Gateways deliver to a backend on their own node (#1526), so the local-delivery exclusion applies only to a gateway that cannot. Phase 4's backend resolution is implemented: gateways and `galactic-router` serve a listener from the backends core reports serving. Its lab failover tests are not done yet. Phase 5's provider and bundle changes are implemented: `masque-provider --listener-service` serves from a listener attachment, and `config/masque/provider/components/public-listener` replaces the Service. Its lab acceptance tests are not done yet. It extends the [Galactic Edge Foundation](galactic-edge.md) and reuses the [XDP/DSR gateway](../gateway/architecture.md). The [provider contract](../edge/provider-contract.md) remains the reference for behavior that exists today.
 
 This design follows the [Datum enhancement template](https://github.com/datum-cloud/enhancements/blob/main/enhancements/template/README.md).
 
@@ -142,8 +142,8 @@ spec:
     - 2001:db8:100::10
     - 192.0.2.10
   ports:
-    - {name: h3, protocol: UDP, port: 443, backendPort: 8443}
-    - {name: h2, protocol: TCP, port: 443, backendPort: 8443}
+    - {protocol: udp, port: 443, backendPort: 8443}
+    - {protocol: tcp, port: 443, backendPort: 8443}
   healthPort: 8443                         # TCP backend port probed for health; defaults to the first TCP backendPort, required when every port is UDP
   sessionAffinity: ClientIPAndProtocol     # defaults to ClientIPAndProtocol
   failurePolicy: FailClosed                # copied into each NetworkService's healthCheck
@@ -305,6 +305,7 @@ Each listener has up to 16 ports and two addresses, and each port is one `Networ
 - 2026-11-28: Phase 0 proved remote delivery and the reply path, and showed local delivery failing ([#1507](https://github.com/datum-cloud/galactic/issues/1507)).
 - 2026-11-28: Phase 2 core controllers implemented ([#1509](https://github.com/datum-cloud/galactic/issues/1509)).
 - 2026-11-28: Phase 3 added the unmatched-egress drop on listener host links ([#1510](https://github.com/datum-cloud/galactic/issues/1510)).
+- 2026-11-30: Phase 5 served MASQUE from listener attachments and replaced its Service with the public listener ([#1512](https://github.com/datum-cloud/galactic/issues/1512)).
 
 ## Drawbacks
 

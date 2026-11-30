@@ -1,0 +1,42 @@
+# Serve the provider through the cell's public listener (PublicListener/v1,
+# docs/designs/edge-public-listener.md) instead of a Service. Include it from
+# the overlay of config/masque/provider:
+#
+#   resources:
+#     - ../../config/masque/provider
+#   components:
+#     - ../../config/masque/provider/components/public-listener
+#
+# It adds the ingress gVPC's EdgeService and its traffic policies, the
+# EdgeListener that serves it on the cell's gateway VIPs and the provider's
+# read access to that EdgeService, and starts the provider with
+# --listener-service. Before the first apply the overlay replaces the
+# per-cell placeholders: the EdgeService's vpcRef.uid and clientPool, read
+# from the edge-ingress-masque VPC that galactic-controller creates once
+# --edge-ingress-identity names masque, and the EdgeListener's addresses
+# (docs/edge/masque-service.md).
+#
+# The objects name their namespaces, galactic-system and masque-system, and
+# reference each other by them. An overlay that sets namespace: rewrites
+# them and breaks those references.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - trafficpolicy.yaml
+  - edgeservice.yaml
+  - edgelistener.yaml
+  - rbac.yaml
+patches:
+  # The pod serves on its listener attachment, not the pod network, and
+  # keeps serving for 5 seconds after it stops taking new flows, so its
+  # shutdown needs up to 30 seconds after SIGTERM.
+  - target:
+      kind: Deployment
+      name: masque-provider
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --listener-service=galactic-system/masque-ingress
+      - op: replace
+        path: /spec/template/spec/terminationGracePeriodSeconds
+        value: 40

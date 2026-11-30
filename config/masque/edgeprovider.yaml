@@ -7,10 +7,17 @@ metadata:
 spec:
   contractVersions:
     - v1alpha1
+  # PacketAccess and PrefixReachability serve connectors. SocketAccess and
+  # PublicListener serve the provider's public listener, whose EdgeService
+  # provider/components/public-listener adds.
   capabilities:
     - name: PacketAccess
       version: v1
     - name: PrefixReachability
+      version: v1
+    - name: SocketAccess
+      version: v1
+    - name: PublicListener
       version: v1
   serviceAccounts:
     - namespace: masque-system
