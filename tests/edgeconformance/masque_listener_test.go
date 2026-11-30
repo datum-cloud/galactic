@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -104,6 +105,17 @@ type publicListener struct {
 	overlayDir string
 	// blocked records that the client's UDP/443 is blocked, for teardown.
 	blocked bool
+	// pins are the tr1 host routes pin changed, in order, each with the
+	// route it replaced, so unpin restores exactly those.
+	pins []pinnedRoute
+}
+
+// pinnedRoute is one tr1 host route pin changed and the route it replaced.
+type pinnedRoute struct {
+	family, route string
+	// prior is the route tr1 held before, as ip route show prints it, or
+	// empty when it held none.
+	prior string
 }
 
 func (pl *publicListener) setup(t *testing.T) {
@@ -213,22 +225,47 @@ func hostRoute(f listenerFamily) (family, route string) {
 }
 
 // pin routes f's VIP from tr1 to gateway only, as TestListenerBackend does.
+// It records the host route tr1 held before, the first time it changes that
+// route, so unpin can put it back.
 func (pl *publicListener) pin(t *testing.T, f listenerFamily, gateway string) {
 	t.Helper()
 	up := f.uplinks[gateway]
 	fam, route := hostRoute(f)
+	if !slices.ContainsFunc(pl.pins, func(p pinnedRoute) bool { return p.family == fam && p.route == route }) {
+		prior, err := nodeExec(transitRouter(), "ip", fam, "route", "show", "exact", route)
+		if err != nil {
+			t.Fatalf("read tr1's route to %s before pinning it: %v", route, err)
+		}
+		// Recorded before the change, so a replace that fails partway is
+		// still undone.
+		pl.pins = append(pl.pins, pinnedRoute{family: fam, route: route, prior: strings.TrimSpace(prior)})
+	}
 	if _, err := nodeExec(transitRouter(), "ip", fam, "route", "replace", route, "via", up[0], "dev",
 		up[1]); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// unpin removes both VIPs' pins.
+// unpin restores each host route pin changed, newest first: the route it
+// replaced, or no route when there was none. Routes pin never touched are
+// left alone, including when setup failed before pinning.
 func (pl *publicListener) unpin() {
-	for _, f := range listenerVIPs {
-		fam, route := hostRoute(f)
-		_, _ = nodeExec(transitRouter(), "ip", fam, "route", "del", route)
+	for _, p := range slices.Backward(pl.pins) {
+		if p.prior == "" {
+			if out, err := nodeExec(transitRouter(), "ip", p.family, "route", "del", p.route); err != nil &&
+				!strings.Contains(out+err.Error(), "No such process") {
+				fmt.Fprintf(os.Stderr, "unpin: delete tr1's route to %s: %v: %s\n", p.route, err, out)
+			}
+			continue
+		}
+		// ip route show prints a multipath route over several lines; replace
+		// takes the same words on one.
+		args := append([]string{"ip", p.family, "route", "replace"}, strings.Fields(p.prior)...)
+		if out, err := nodeExec(transitRouter(), args...); err != nil {
+			fmt.Fprintf(os.Stderr, "unpin: restore tr1's route %q: %v: %s\n", p.prior, err, out)
+		}
 	}
+	pl.pins = nil
 }
 
 func (pl *publicListener) rowUnprivileged(t *testing.T) {
