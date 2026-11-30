@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"sort"
 	"sync"
@@ -78,6 +79,28 @@ type Watcher struct {
 	mu       sync.Mutex
 	attached []string
 	onChange func([]string)
+
+	// transport is usid_ingress's transport_vlan_table, rewritten after every
+	// re-evaluation; nil skips that. lastTransport is the context last
+	// logged, so an unchanged one is not logged again.
+	transport     *ebpf.Map
+	lastTransport map[string]string
+}
+
+// syncTransport rewrites transport_vlan_table for the attached set. A failure
+// is logged and retried on the next re-evaluation, like a failed attach.
+func (w *Watcher) syncTransport(attached []string) {
+	if w == nil || w.transport == nil {
+		return
+	}
+	written, err := SyncTransport(w.transport, attached)
+	if err != nil {
+		slog.Warn("attach: write transport VLAN context failed, retrying on the next re-evaluation", "err", err)
+	}
+	if !maps.Equal(written, w.lastTransport) {
+		slog.Info("attach: usid_ingress transport VLAN context", "accepts", written)
+		w.lastTransport = written
+	}
 }
 
 // newWatcher creates a Watcher in its not-yet-started state. It is marked alive
@@ -368,6 +391,9 @@ func Watch(ctx context.Context, program *ebpf.Program, initial []string, w *Watc
 			for _, name := range held {
 				fresh[name] = struct{}{}
 			}
+			// Rows first, so an interface attached by this pass never runs
+			// without its transport VLAN context.
+			w.syncTransport(append(slices.Clone(next), held...))
 			current = reconcileFn(program, current, fresh)
 			// Held interfaces go after the resolved ones, in their last
 			// published order, so the first entry stays the default-route
@@ -405,6 +431,7 @@ func StartWatching(ctx context.Context, pinDir string) (
 	}
 
 	watcher = newWatcher()
+	watcher.transport = objs.TransportVlanTable
 	go func() {
 		if werr := Watch(ctx, objs.UsidIngress, ifaces, watcher); werr != nil {
 			slog.Error("attach: netlink-driven interface watch loop exited unexpectedly", "err", werr)
