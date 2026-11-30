@@ -262,3 +262,5 @@ Step 3 has 20 seconds, so give the pod a termination grace period of at least 30
 - a restart of the provider's node container (`scripts/restart-node.sh` restores the lab links the restart removes).
 
 The [lab README](../../deploy/containerlab/README.md#masque-service) lists what the overlays change for the lab.
+
+`task verify:masque-listener` deploys the same service through `deploy/containerlab/resources/masque-service/provider-listener`, the [public listener](#public-listener), and from the lab's off-fabric host connects through dfw's listener VIPs over HTTP/3 and HTTP/2 on both families, again over HTTP/2 with the client's UDP/443 blocked, and checks the provider pod stays unprivileged. It needs gateway local delivery ([#1526](https://github.com/datum-cloud/galactic/issues/1526)), since every lab edge node also runs a gateway.

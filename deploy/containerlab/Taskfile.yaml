@@ -1357,6 +1357,23 @@ tasks:
     cmds:
       - EDGE_CONFORMANCE_KUBECONFIG={{.ROOT_DIR}}/dfw.kubeconfig go test -count=1 -v -timeout 60m -run '^TestMASQUEService$' ./tests/edgeconformance/
 
+  # Not part of verify: Phase 5 of docs/designs/edge-public-listener.md
+  # (#1512). It deploys the shipped MASQUE service like verify:masque-service,
+  # but through resources/masque-service/provider-listener, so clients reach
+  # it on dfw's public listener rather than the pod. It pins the listener's
+  # VIPs on tr1 to dfw-worker3's gateway, connects from remote-host over
+  # HTTP/3 and HTTP/2 on both families, again over HTTP/2 with remote-host's
+  # UDP/443 blocked, and removes everything it created. Needs galactic-edge
+  # deployed with the controller overlay's --edge-ingress-* flags
+  # (deploy:galactic-edge), the images verify:masque-service needs, and
+  # gateway local delivery (#1526), since every dfw edge node runs a gateway.
+  # Results land in bin/edge-conformance/.
+  "verify:masque-listener":
+    desc: Reach the shipped MASQUE service through dfw's public listener from remote-host
+    dir: ../..
+    cmds:
+      - EDGE_CONFORMANCE_KUBECONFIG={{.ROOT_DIR}}/dfw.kubeconfig LAB={{.LAB}} go test -count=1 -v -timeout 40m -run '^TestMASQUEPublicListener$' ./tests/edgeconformance/
+
   "verify:ns10":
     desc: Verify ns10 ping (IPv6-only, 3-site mesh)
     cmds:

@@ -562,6 +562,7 @@ task deploy
 | `verify:ns40`                    | Verify ns40 ping (iad only, 2 pods)                                                                                                         |
 | `verify:traffic-policy`          | Every binding installed; each path forwards what it grants and drops, and counts, what it does not                                          |
 | `verify:masque-service`          | Run the shipped MASQUE service and grant authority against dfw's gVPC workloads (about 20 min; restarts dfw-worker2; not in `verify`)       |
+| `verify:masque-listener`         | Reach the shipped MASQUE service through dfw's public listener from remote-host (needs gateway local delivery; not in `verify`)             |
 | `deploy:looking-glass`           | Enable the Looking Glass service on dfw in the documented order (restarts dfw's FRR twice); issue its test certificates                     |
 | `verify:looking-glass`           | Qualify the Looking Glass service on dfw with the independent client, with faults (about 45 min; not in `verify`)                           |
 | `undeploy:looking-glass`         | Switch the Looking Glass service off on dfw and roll its enabling steps back (restarts dfw's FRR twice)                                     |
