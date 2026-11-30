@@ -37,7 +37,8 @@
 # CNI_SELECT picks how galactic-cni gets a different interface list on the
 # edge and compute nodes: "copy" (default) gives the edge node its own copy
 # of the DaemonSet; "by-node" sets GALACTIC_CNI_EBPF_INTERFACES_BY_NODE on
-# the one DaemonSet, which needs a galactic-cni that reads it (#1404).
+# the one DaemonSet (#1539), and names the edge's public side in
+# GALACTIC_CNI_EBPF_PUBLIC_INTERFACE (#1542), so DSR replies leave by it.
 #
 # The caller holds the containerlab-manager reservation. Every change here is
 # echoed with a "change:" prefix so the run's log records it exactly.
@@ -127,6 +128,7 @@ save_original() {
   state_put nat_uplinks "$(ds_env galactic-nat galactic-nat GALACTIC_NAT_UPLINK_INTERFACES)"
   state_put cni_ifaces "$(ds_env galactic-cni credential-refresh GALACTIC_CNI_EBPF_INTERFACES)"
   state_put cni_by_node "$(ds_env galactic-cni credential-refresh GALACTIC_CNI_EBPF_INTERFACES_BY_NODE)"
+  state_put cni_public "$(ds_env galactic-cni credential-refresh GALACTIC_CNI_EBPF_PUBLIC_INTERFACE)"
   q "${EDGE}" cat "${STATE}" | sed 's/^/saved: /'
 }
 
@@ -214,14 +216,14 @@ set_nat() {
   kc set env ds/galactic-nat -c galactic-nat "GALACTIC_NAT_UPLINK_INTERFACES=$1"
 }
 
-# set_cni COMPUTE_VALUE EDGE_VALUE. One cluster-wide DaemonSet serves both
+# set_cni COMPUTE_VALUE EDGE_VALUE EDGE_PUBLIC. One cluster-wide DaemonSet serves both
 # sjc nodes, and bond0 is the public side on the edge but the fabric side on
 # the compute node, so a tagged side needs different names per node. With
 # CNI_SELECT=copy, when the values differ, the edge gets its own copy of the
 # DaemonSet and the original excludes it. With CNI_SELECT=by-node, the one
 # DaemonSet names each node in GALACTIC_CNI_EBPF_INTERFACES_BY_NODE.
 set_cni() {
-  local compute="$1" edge="$2"
+  local compute="$1" edge="$2" public="${3:-}"
   if kc get ds "${CNI_COPY}" >/dev/null 2>&1; then
     cni_unsplit
   fi
@@ -234,6 +236,16 @@ set_cni() {
     else
       echo "change: ds/galactic-cni: GALACTIC_CNI_EBPF_INTERFACES_BY_NODE=${by_node} (all containers)"
       kc set env ds/galactic-cni --containers='*' "GALACTIC_CNI_EBPF_INTERFACES_BY_NODE=${by_node}"
+    fi
+    if [ -n "${public}" ]; then
+      # Keep every other node's entry, and replace only this edge's.
+      local pv e
+      pv="${EDGE}=${public}"
+      for e in $(state_get cni_public | tr ';\n' '  '); do
+        [[ "${e}" == "${EDGE}="* ]] || pv="${e};${pv}"
+      done
+      echo "change: ds/galactic-cni: GALACTIC_CNI_EBPF_PUBLIC_INTERFACE=${pv} (all containers)"
+      kc set env ds/galactic-cni --containers='*' "GALACTIC_CNI_EBPF_PUBLIC_INTERFACE=${pv}"
     fi
     kc rollout status ds/galactic-cni --timeout=300s || echo "set_cni: galactic-cni not ready (recorded, not fatal)"
     return 0
@@ -282,6 +294,14 @@ cni_restore() {
   elif [ -n "$(ds_env galactic-cni credential-refresh GALACTIC_CNI_EBPF_INTERFACES_BY_NODE)" ]; then
     echo "change: ds/galactic-cni: unset GALACTIC_CNI_EBPF_INTERFACES_BY_NODE (all containers)"
     kc set env ds/galactic-cni --containers='*' GALACTIC_CNI_EBPF_INTERFACES_BY_NODE-
+  fi
+  orig=$(state_get cni_public)
+  if [ -n "${orig}" ]; then
+    echo "change: ds/galactic-cni: GALACTIC_CNI_EBPF_PUBLIC_INTERFACE=${orig} (all containers)"
+    kc set env ds/galactic-cni --containers='*' "GALACTIC_CNI_EBPF_PUBLIC_INTERFACE=${orig}"
+  elif [ -n "$(ds_env galactic-cni credential-refresh GALACTIC_CNI_EBPF_PUBLIC_INTERFACE)" ]; then
+    echo "change: ds/galactic-cni: unset GALACTIC_CNI_EBPF_PUBLIC_INTERFACE (all containers)"
+    kc set env ds/galactic-cni --containers='*' GALACTIC_CNI_EBPF_PUBLIC_INTERFACE-
   fi
   echo "change: ds/galactic-cni: GALACTIC_CNI_EBPF_INTERFACES=$(state_get cni_ifaces) (all containers)"
   kc set env ds/galactic-cni --containers='*' "GALACTIC_CNI_EBPF_INTERFACES=$(state_get cni_ifaces)"
@@ -399,6 +419,9 @@ cmd_plan() {
   if [ "${SET_NAT}" = 1 ]; then
     echo "  galactic-nat: UPLINK_INTERFACES=${pick[PUB_EDGE]},${pick[FAB_EDGE]}"
     echo "  galactic-cni: ${COMPUTE} EBPF_INTERFACES=${pick[FAB_PEER]}; ${EDGE} EBPF_INTERFACES=${pick[PUB_EDGE]}"
+    if [ "${CNI_SELECT:-copy}" = by-node ]; then
+      echo "  galactic-cni: ${EDGE} EBPF_PUBLIC_INTERFACE=${pick[PUB_EDGE]}"
+    fi
   else
     echo "  galactic-cni: ${EDGE} EBPF_INTERFACES=${pick[PUB_EDGE]},${pick[FAB_EDGE]}; other nodes unchanged"
   fi
@@ -468,10 +491,10 @@ cmd_apply() {
   set_gateway "${pub}" "${fab}"
   if [ "${SET_NAT}" = 1 ]; then
     set_nat "${pub},${fab}"
-    set_cni "${cpt}" "${pub}"
+    set_cni "${cpt}" "${pub}" "${pub}"
   else
     # dfw names both uplinks on every node (resources/galactic-cni/dfw).
-    set_cni "$(state_get cni_ifaces)" "${pub},${fab}"
+    set_cni "$(state_get cni_ifaces)" "${pub},${fab}" "${pub}"
   fi
   state_put cell "${cell}"
   state_put select "${select}"
