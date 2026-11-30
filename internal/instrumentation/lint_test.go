@@ -36,6 +36,7 @@ import (
 	_ "go.datum.net/galactic/internal/plumbing/ebpf/natattach"
 	_ "go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
 	_ "go.datum.net/galactic/internal/plumbing/nldump"
+	_ "go.datum.net/galactic/internal/plumbing/transport"
 	_ "go.datum.net/galactic/internal/runtime/gobgp"
 	_ "go.datum.net/galactic/internal/serviceroute"
 )
