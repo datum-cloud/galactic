@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,9 +15,8 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/vishvananda/netlink"
 
-	"go.datum.net/galactic/internal/config"
-	"go.datum.net/galactic/internal/plumbing/bond"
 	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
+	"go.datum.net/galactic/internal/plumbing/transport"
 )
 
 // Transport VLAN context for usid_ingress.
@@ -33,80 +31,6 @@ import (
 // moved a single 802.1Q tag into skb metadata, so that hook sees every VLAN of
 // the parent. transport_vlan_table tells it which of them, and whether
 // untagged frames, belong to a selected side. This file derives those rows.
-
-// transportResolution is one selected interface's derived transport context.
-// It has the shape of the per-side resolution the transport configuration
-// work (#1404) adds, which is expected to replace it.
-type transportResolution struct {
-	Interface   string
-	Index       int
-	Tagged      bool
-	VLANID      uint16
-	Parent      string
-	ParentIndex int
-	// Members are the bond members under Parent (tagged) or Interface
-	// (untagged), empty when that is not a bond.
-	Members []string
-}
-
-// vlanIDMin and vlanIDMax bound a usable transport VLAN ID: 0 marks a
-// priority-tagged frame and 4095 is reserved.
-const (
-	vlanIDMin = 1
-	vlanIDMax = 4094
-)
-
-// resolveTransport derives name's transport context from netlink. A VLAN
-// netdevice is tagged with its own ID and parent; anything else is untagged.
-// An 802.1ad VLAN, an ID outside 1 to 4094 and a VLAN stacked on another VLAN
-// are errors: the contract excludes them.
-//
-// transportPolicy calls it through resolveTransportFn, the seam the shared
-// transport resolution (#1404) replaces it through.
-var resolveTransportFn = resolveTransport
-
-func resolveTransport(name string, links []netlink.Link) (transportResolution, error) {
-	link, err := linkByNameFn(name)
-	if err != nil {
-		return transportResolution{}, fmt.Errorf("look up %q: %w", name, err)
-	}
-	r := transportResolution{Interface: name, Index: link.Attrs().Index}
-	if link.Type() != vlanLinkType {
-		if bond.IsMaster(link) {
-			r.Members = bond.SlaveNames(link, links)
-		}
-		return r, nil
-	}
-
-	vlan, ok := link.(*netlink.Vlan)
-	if !ok {
-		return transportResolution{}, fmt.Errorf("%q reports type vlan but carries no VLAN attributes", name)
-	}
-	if vlan.VlanProtocol != netlink.VLAN_PROTOCOL_UNKNOWN && vlan.VlanProtocol != netlink.VLAN_PROTOCOL_8021Q {
-		return transportResolution{}, fmt.Errorf("%q uses VLAN protocol %s; only 802.1Q is a transport VLAN",
-			name, vlan.VlanProtocol)
-	}
-	if vlan.VlanId < vlanIDMin || vlan.VlanId > vlanIDMax {
-		return transportResolution{}, fmt.Errorf("%q has VLAN ID %d, outside %d to %d",
-			name, vlan.VlanId, vlanIDMin, vlanIDMax)
-	}
-	parent, err := linkByIndexFn(link.Attrs().ParentIndex)
-	if err != nil {
-		return transportResolution{}, fmt.Errorf("look up parent %d of %q: %w", link.Attrs().ParentIndex, name, err)
-	}
-	if parent.Type() == vlanLinkType {
-		return transportResolution{}, fmt.Errorf("%q is stacked on VLAN %q; stacked tags are not a transport VLAN",
-			name, parent.Attrs().Name)
-	}
-	r.Tagged = true
-	r.VLANID = uint16(vlan.VlanId)
-	r.Parent = parent.Attrs().Name
-	r.ParentIndex = parent.Attrs().Index
-	if bond.IsMaster(parent) {
-		r.Members = bond.SlaveNames(parent, links)
-	}
-	return r, nil
-}
 
 // transportAccept is the transport VLAN context one hook accepts.
 type transportAccept struct {
@@ -168,23 +92,20 @@ func transportPolicy(selected []string) (policy map[string]*transportAccept, err
 		return policy[name]
 	}
 
-	links, err := linkListFn()
-	if err != nil {
-		return policy, []error{fmt.Errorf("enumerate links for bond members: %w", err)}
-	}
 	for _, name := range selected {
-		r, err := resolveTransportFn(name, links)
+		r, err := transport.ResolveWith(attachLinks{}, transport.SideUnassigned, name)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
 		at(r.Interface).untagged = true
-		if !r.Tagged {
+		if !r.Tagged() {
 			for _, m := range r.Members {
 				at(m).untagged = true
 			}
 			continue
 		}
+		// Members is the parent itself when the parent is not a bond.
 		at(r.Parent).addVLAN(r.VLANID)
 		for _, m := range r.Members {
 			at(m).addVLAN(r.VLANID)
@@ -194,19 +115,16 @@ func transportPolicy(selected []string) (policy map[string]*transportAccept, err
 }
 
 // resolveSelectedFn returns the interfaces selected for usid_ingress before
-// bond expansion: the override, or auto-detection. It is the first half of
-// ResolveInterfaces and an override point for tests.
-var resolveSelectedFn = func() ([]string, error) {
-	if override := os.Getenv(config.EnvCNIEBPFInterfaces); override != "" {
-		names := parseInterfaceList(override)
-		if len(names) == 0 {
-			return nil, fmt.Errorf("attach: %s is set to %q but contains no usable interface names",
-				config.EnvCNIEBPFInterfaces, override)
-		}
-		return names, nil
-	}
-	return autoDetectInterfaces()
-}
+// bond expansion. It is an override point for tests.
+var resolveSelectedFn = SelectedInterfaces
+
+// attachLinks is the transport.Links view over this package's netlink
+// override vars, so tests that fake those fake the transport resolution too.
+type attachLinks struct{}
+
+func (attachLinks) LinkByName(name string) (netlink.Link, error) { return linkByNameFn(name) }
+func (attachLinks) LinkByIndex(index int) (netlink.Link, error)  { return linkByIndexFn(index) }
+func (attachLinks) LinkList() ([]netlink.Link, error)            { return linkListFn() }
 
 // transportTable is the part of *ebpf.Map SyncTransport uses, so tests can
 // substitute a fake without root.
@@ -232,6 +150,10 @@ func (t ebpfTransportTable) Keys() ([]uint32, error) {
 	}
 	return keys, iter.Err()
 }
+
+// syncTransportFn is how Start and Watch call SyncTransport, an override point
+// so tests can check the rows are written before usid_ingress attaches.
+var syncTransportFn = SyncTransport
 
 // SyncTransport writes transport_vlan_table for the attached interfaces from
 // the current interface selection, and returns the context written per

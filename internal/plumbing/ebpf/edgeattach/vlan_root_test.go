@@ -30,6 +30,7 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpattach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
+	"go.datum.net/galactic/internal/plumbing/transport"
 )
 
 // The VLAN transport tests below run the gateway's programs on a real kernel,
@@ -58,11 +59,15 @@ var (
 	vtPubGW   = netip.MustParseAddr("fd00:a::1")
 	vtPubRtr  = netip.MustParseAddr("fd00:a::2")
 	vtOtherGW = netip.MustParseAddr("fd00:c::1")
-	vtFabGW   = netip.MustParseAddr("fd00:b::1")
-	vtFabNH   = netip.MustParseAddr("fd00:b::2")
-	// vtLocalUSID shares its first 64 bits with vtFabGW, the gateway's
-	// encapsulation source, which makes it a uSID on the gateway's own node.
-	vtLocalUSID = netip.MustParseAddr("fd00:b::a1b2")
+	// vtFabGW, the gateway's encapsulation source, sits in its node's uSID
+	// locator 2001:db8:b:1::/64 (block 2001:db8:b, node 1).
+	vtFabGW = netip.MustParseAddr("2001:db8:b:1::1")
+	vtFabNH = netip.MustParseAddr("2001:db8:b:1::2")
+	// vtLocalUSID shares its first 64 bits with vtFabGW, which makes it a
+	// uSID on the gateway's own node. It is a deliverable uFMT 48+16 uSID:
+	// End.DT46 (function 0xe) with argument 0x123, since usid_ingress
+	// refuses the reserved argument 0.
+	vtLocalUSID = netip.MustParseAddr("2001:db8:b:1:e123::")
 )
 
 // vtHostModes are the host modes each case runs in, as GALACTIC_XDP_MODE
@@ -423,11 +428,14 @@ func (l *vtLab) load(topo vtTopo, mode xdpmode.Mode) error {
 			return err
 		}
 	}
-	lowers, ifindexes, err := vlanegress.FromNetlink([]string{l.pubLogical, l.fabLogical})
+	set, ifindexes, err := vlanegress.Resolve(
+		vlanegress.Side{Side: transport.SidePublic, Names: []string{l.pubLogical}},
+		vlanegress.Side{Side: transport.SideFabric, Names: []string{l.fabLogical}},
+	)
 	if err != nil {
 		return err
 	}
-	return vlanegress.Sync(l.objs.VlanEgress, lowers, ifindexes)
+	return vlanegress.Sync(l.objs.VlanEgress, set, ifindexes)
 }
 
 // vip loads one UDP VIP whose only backend is vtUSID, or vtLocalUSID on
