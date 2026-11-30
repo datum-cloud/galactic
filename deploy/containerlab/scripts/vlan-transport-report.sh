@@ -38,7 +38,7 @@ if dry:
     w("> [!NOTE]")
     w("> Dry run. Every step below was printed, not executed. Nothing was observed, so no row has passed.")
     w("")
-w("Rows and pass conditions: `docs/designs/vlan-transport/acceptance.md`. A row passes only with status PASS and its evidence. SKIP, FAIL and PLANNED are gaps; a skip is never a pass. BASELINE rows are the untagged measurements other cells are compared with, not acceptance. N/A rows are cases the contract excludes for that cell.")
+w("Rows and pass conditions: `docs/designs/vlan-transport/acceptance.md`. A row passes only with status PASS and its evidence. SKIP, FAIL and PLANNED are gaps; a skip is never a pass. BASELINE rows are the untagged measurements other cells are compared with, not acceptance. N/A rows are cases the contract excludes for that cell. FLAKE rows failed once in a way an open lab bug explains, and passed on their one rerun; the observed column names the bug.")
 w("")
 w("## Pinned revisions")
 w("")
@@ -71,14 +71,14 @@ w("## Summary")
 w("")
 w("| Status | Checks |")
 w("| --- | --- |")
-for s in ["PASS", "FAIL", "SKIP", "BASELINE", "N/A", "PLANNED"]:
+for s in ["PASS", "FAIL", "FLAKE", "SKIP", "BASELINE", "N/A", "PLANNED"]:
     w("| %s | %d |" % (s, counts.get(s, 0)))
 w("")
-gaps = sum(counts.get(s, 0) for s in ("FAIL", "SKIP", "PLANNED"))
+gaps = sum(counts.get(s, 0) for s in ("FAIL", "FLAKE", "SKIP", "PLANNED"))
 if dry:
     w("**Verdict:** not run.")
 elif gaps:
-    w("**Verdict:** not qualified: %d checks failed, %d were skipped." % (counts.get("FAIL", 0), counts.get("SKIP", 0)))
+    w("**Verdict:** not qualified: %d checks failed, %d flaked on a known lab bug, %d were skipped." % (counts.get("FAIL", 0), counts.get("FLAKE", 0), counts.get("SKIP", 0)))
 else:
     w("**Verdict:** every check passed.")
 w("")

@@ -205,13 +205,18 @@ wire() {
           if (!breach) printf "rule holds"; exit breach }' "${f}")
   local rc=$?
   if [ -s "${t}" ]; then
-    local tagged
-    tagged=$(grep -Eo 'tagged=[0-9]+' "${t}" | cut -d= -f2)
+    local tagged total
+    tagged=$(grep -Eo ' tagged=[0-9]+' "${t}" | cut -d= -f2)
+    total=$(grep -Eo 'total=[0-9]+' "${t}" | cut -d= -f2)
     if [ "${tagged:-1}" != 0 ]; then
       WIRE="${WIRE}; tenant saw ${tagged:-unknown} tagged frames"
       rc=1
+    elif [ "${total:-0}" = 0 ]; then
+      # This path does not reach sjc's ns20 tenant, so its capture says
+      # nothing either way.
+      WIRE="${WIRE}; ns20 tenant not on this path"
     else
-      WIRE="${WIRE}; tenant untagged"
+      WIRE="${WIRE}; tenant untagged (${total} frames)"
     fi
   else
     WIRE="${WIRE}; no tenant capture"
@@ -275,8 +280,8 @@ row_V03() { # also V04
   local w=$?
   local n66="exit ${r}" n64="exit ${r}"
   if [ "${DRY_RUN}" != 1 ]; then
-    n66="${n66}, $(grep -ciE 'nat66.*ok|ok.*nat66' "${OUT}/V03.txt") NAT66 ok lines"
-    n64="${n64}, $(grep -ciE 'nat64.*ok|ok.*nat64' "${OUT}/V03.txt") NAT64 ok lines"
+    n66="${n66}, $(grep -cE '^ +ok .*(2001:db8|::)' "${OUT}/V03.txt") IPv6 ok lines"
+    n64="${n64}, $(grep -cE '^ +ok .*192\.0\.2\.' "${OUT}/V03.txt") IPv4 ok lines"
   fi
   record V03 "" "$(verdict "${r}" "${w}")" "verify:nat-datapath ${n66}; ${WIRE}" "V03.txt V03-tags.txt V03-counters.txt"
   record V04 "" "$(verdict "${r}" "${w}")" "verify:nat-datapath ${n64}; ${WIRE}" "V03.txt V03-tags.txt"
@@ -308,7 +313,7 @@ print(any(af.get("peers",{}).get(p,{}).get("state")=="Established" for af in d.v
   local pub=1 fab=1 nd node
   if [ "$(est "${OUT}/V06-public-bgp.txt" 2001:db8:1:21::2)" = True ] && [ "$(est "${OUT}/V06-public-bgp.txt" 10.1.21.2)" = True ]; then pub=0; fi
   if [ "$(est "${OUT}/V06-fabric-bgp.txt" 2001:db8:1:20::2)" = True ] && [ "$(est "${OUT}/V06-fabric-bgp.txt" 10.1.20.2)" = True ]; then fab=0; fi
-  nd=$(awk '/^---/{s=1; next} /REACHABLE|STALE|DELAY|PERMANENT/{ok[s]=1} END{exit !(ok[0] && ok[1])}' "${OUT}/V06-neigh.txt"; echo $?)
+  nd=$(awk 'BEGIN {s = 0} /^---/ {s = 1; next} / (REACHABLE|STALE|DELAY|PERMANENT) *$/ {ok[s] = 1} END {exit !(ok[0] && ok[1])}' "${OUT}/V06-neigh.txt"; echo $?)
   node=$(grep -qw Ready "${OUT}/V06-node.txt"; echo $?)
   record V06 "" "$(verdict "${pub}" "${fab}" "${nd}" "${node}")" \
     "public BGP $([ "${pub}" = 0 ] && echo up || echo down), fabric BGP $([ "${fab}" = 0 ] && echo up || echo down), neighbours on ${PUB_L} and ${FAB_L} $([ "${nd}" = 0 ] && echo resolved || echo missing), node $([ "${node}" = 0 ] && echo Ready || echo 'not Ready')" \
@@ -529,14 +534,15 @@ side_info() {
   docker exec "$1" curl -s --max-time 4 "http://localhost:$2/metrics" \
     | sed -n 's/^galactic_transport_side_info{\(.*\)} 1$/\1/p' \
     | awk -F, '{for (i = 1; i <= NF; i++) {split($i, kv, "="); gsub(/"/, "", kv[2]); v[kv[1]] = kv[2]}
-                print v["side"], v["interface"], v["mode"], (v["vlan_id"] == "" ? "-" : v["vlan_id"]), v["parent"]}'
+                print v["side"], v["interface"], v["mode"], (v["vlan_id"] == "" ? "-" : v["vlan_id"]), (v["parent"] == "" ? "-" : v["parent"])}'
 }
 
 row_V17() {
   row_start V17 "derived mode is visible"
   local comp node port want_pub want_fab
-  want_pub="public ${PUB_L} $([ -n "${PUB_VID}" ] && echo tagged || echo untagged) ${PUB_VID:--} ${PUB_P}"
-  want_fab="fabric ${FAB_L} $([ -n "${FAB_VID}" ] && echo tagged || echo untagged) ${FAB_VID:--} ${FAB_P}"
+  # An untagged side reports no parent.
+  want_pub="public ${PUB_L} $([ -n "${PUB_VID}" ] && echo "tagged ${PUB_VID} ${PUB_P}" || echo "untagged - -")"
+  want_fab="fabric ${FAB_L} $([ -n "${FAB_VID}" ] && echo "tagged ${FAB_VID} ${FAB_P}" || echo "untagged - -")"
   for comp in "galactic-gateway ${EDGE} ${GW_METRICS}" "galactic-nat ${EDGE} ${NAT_METRICS}" "galactic-cni ${EDGE} ${CNI_METRICS}" "galactic-cni ${COMPUTE} ${CNI_METRICS}"; do
     read -r comp node port <<<"${comp}"
     log_cmd docker exec "${node}" curl -s "http://localhost:${port}/metrics"
@@ -546,7 +552,7 @@ row_V17() {
     echo "${got}" >"${OUT}/V17-${comp}-${node}.txt"
     local want=("${want_pub}" "${want_fab}") w bad=0 miss=""
     if [ "${node}" = "${COMPUTE}" ]; then
-      want=("fabric ${CPT_L} $([ -n "${FAB_VID}" ] && echo tagged || echo untagged) ${FAB_VID:--} ${CPT_P}")
+      want=("fabric ${CPT_L} $([ -n "${FAB_VID}" ] && echo "tagged ${FAB_VID} ${CPT_P}" || echo "untagged - -")")
     fi
     for w in "${want[@]}"; do
       grep -qxF "${w}" <<<"${got}" || { bad=1; miss="${miss}missing '${w}'; "; }
