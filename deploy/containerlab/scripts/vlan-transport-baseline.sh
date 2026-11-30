@@ -23,39 +23,16 @@ EDGE=sjc-worker2
 COMPUTE=sjc-worker
 TR=clab-${LAB}-tr2
 VT="${SCRIPT_DIR}/vlan-transport.sh"
-GW_METRICS=8081
-NAT_METRICS=9182
 mkdir -p "${OUT}"
 exec > >(tee -a "${OUT}/run.log") 2>&1
 
 q() { docker exec "$@"; }
 result() { echo "RESULT ${CELL}/${SELECT} $1: $2" | tee -a "${OUT}/results.txt"; }
 
-metrics() { # NODE PORT FILE
-  q "$1" curl -s --max-time 4 "http://localhost:$2/metrics" | grep -E '^galactic_' >"$3" || true
-}
-
-# metric_delta BEFORE AFTER PATTERN: per-series increases for matching series.
-metric_delta() {
-  join -a2 -e 0 -o '0,1.2,2.2' <(grep -E "$3" "$1" | awk '{print $1, $2}' | sort) \
-    <(grep -E "$3" "$2" | awk '{print $1, $2}' | sort) | awk '$3 != $2 {printf "  %s %s -> %s\n", $1, $2, $3}'
-}
-
-counters_before() {
-  metrics "${EDGE}" "${GW_METRICS}" "${OUT}/$1-gw.before"
-  metrics "${EDGE}" "${NAT_METRICS}" "${OUT}/$1-nat.before"
-}
-
-counters_after() {
-  metrics "${EDGE}" "${GW_METRICS}" "${OUT}/$1-gw.after"
-  metrics "${EDGE}" "${NAT_METRICS}" "${OUT}/$1-nat.after"
-  {
-    echo "gateway counters that moved:"
-    metric_delta "${OUT}/$1-gw.before" "${OUT}/$1-gw.after" '^galactic_(edge|xdp|gateway)'
-    echo "nat counters that moved:"
-    metric_delta "${OUT}/$1-nat.before" "${OUT}/$1-nat.after" '^galactic_(nat|xdp)'
-  } | tee "${OUT}/$1-counters.txt"
-}
+# metrics, metric_delta and the counter snapshots are shared with
+# verify-vlan-transport.sh, which runs these rows as part of the full matrix.
+# shellcheck source=vlan-transport-rows.sh
+source "${SCRIPT_DIR}/vlan-transport-rows.sh"
 
 field() { q "${EDGE}" sh -c "grep '^$1=' /galactic/vlan-transport.state | cut -d= -f2-"; }
 
