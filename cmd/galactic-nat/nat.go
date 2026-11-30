@@ -31,6 +31,7 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
 	"go.datum.net/galactic/internal/plumbing/nicstats"
 	"go.datum.net/galactic/internal/plumbing/sysctl"
+	"go.datum.net/galactic/internal/plumbing/transport"
 )
 
 // natDatapathKeepAlive holds the loaded objects and the attached link for the
@@ -356,7 +357,7 @@ func setupNatDatapath(ctx context.Context, cfg *config.NATConfig,
 	// from the EgressShard spec -- or clears it, if that shard is gone.
 	d.shardConfig = natmap.NewShardConfigTable(natmap.KernelTable{Map: objs.ShardConfigTable})
 	d.vlanEgress = objs.VlanEgress
-	d.syncVLANEgress(uplinks, true)
+	d.syncVLANEgress(uplinks)
 
 	var (
 		set         *xdpattach.Set
@@ -416,30 +417,32 @@ func setupNatDatapath(ctx context.Context, cfg *config.NATConfig,
 // one that is a VLAN netdevice, a tagged uplink, gets a row naming its lower
 // device and VLAN ID. A translated packet whose route leaves through it is
 // then sent through the lower device with that tag pushed in XDP, since a
-// native redirect to a VLAN netdevice transmits nothing. logSides logs each
-// tagged uplink, which startup does once.
-func (d *natDatapath) syncVLANEgress(uplinks []string, logSides bool) {
+// native redirect to a VLAN netdevice transmits nothing.
+//
+// The uplink list can hold both sides, so each uplink is reported as
+// unassigned. Every call publishes them through natTransport: the first logs
+// each uplink's mode, VLAN ID, parent and members, later ones log and count
+// what changed.
+func (d *natDatapath) syncVLANEgress(uplinks []string) {
 	if d.vlanEgress == nil {
 		return
 	}
-	lowers, ifindexes, err := vlanegress.FromNetlink(uplinks)
+	set, ifindexes, err := vlanegress.Resolve(vlanegress.Side{Side: transport.SideUnassigned, Names: uplinks})
 	if err != nil {
+		natTransport.Fail(err)
 		slog.Warn("Cannot resolve every uplink for VLAN egress; routes through the ones left out are "+
 			"redirected to the VLAN device as the FIB names it", "err", err)
 	}
-	if err := vlanegress.Sync(d.vlanEgress, lowers, ifindexes); err != nil {
+	if err := vlanegress.Sync(d.vlanEgress, set, ifindexes); err != nil {
 		slog.Warn("Cannot update the egress translation VLAN egress map", "err", err)
 	}
-	if !logSides {
-		return
-	}
-	for _, ifindex := range ifindexes {
-		if lower, vid, ok := lowers.VLANLower(ifindex); ok {
-			slog.Info("Uplink is tagged; its XDP hook runs in generic mode on the VLAN device",
-				"ifindex", ifindex, "vlanID", vid, "lowerIfindex", lower)
-		}
+	if set != nil {
+		natTransport.Observe(set)
 	}
 }
+
+// natTransport publishes the shard's derived uplink transport state.
+var natTransport = transport.NewTracker("galactic-nat")
 
 // registerUplinkQueueStats exports the per-queue receive counters of every
 // uplink d currently resolves. A single stalled NIC receive queue drops packets
@@ -574,7 +577,7 @@ func (d *natDatapath) watchUplinks(ctx context.Context, override []string, cover
 			}
 			return
 		}
-		d.syncVLANEgress(uplinks, false)
+		d.syncVLANEgress(uplinks)
 		ready := d.adoptUplinks(uplinks)
 
 		missing := uncovered(uplinks, cover(ready))
