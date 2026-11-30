@@ -18,8 +18,10 @@
 #   --rows       all (default) is XM NAA V01-V28 POST. XM checks the XDP
 #                attach mode, NAA reproduces the verify:nat-active-active
 #                finding once, POST runs sjc's untagged checks after revert.
-#                V17 to V28 run once per cell and XDP mode, in the first
-#                offload state: they test configuration and lifecycle.
+#                V10 and V17 to V28 run once per cell and XDP mode, in the
+#                first offload state: they test configuration and lifecycle,
+#                or run on dfw-worker3, which the offload toggle leaves alone.
+#                V18 runs in the cells in V18_CELLS (default "C1 C4").
 #   --xdp-modes  host XDP modes, set with `task lab:xdp-mode` (generic,
 #                native or auto); default "native generic".
 #   --offloads   VLAN receive and transmit offload states; default "on off".
@@ -28,7 +30,12 @@
 #   --cni-select how galactic-cni gets per-node interfaces (vlan-transport.sh
 #                CNI_SELECT); by-node needs GALACTIC_CNI_EBPF_INTERFACES_BY_NODE.
 #   --baseline   a pre-change run's output directory, for V20.
+#   BASE_TOP     (environment) an earlier run's output directory holding the
+#                untagged baselines, so a rerun of a tagged cell's V09 or
+#                V21 to V28 compares against them.
 #   --out        output directory; default /tmp/vlan-transport-<UTC time>.
+#   --skip-cell  CELL=REASON, repeatable: record every row of CELL as SKIP
+#                with REASON instead of running it, for a missing prerequisite.
 #
 # --dry-run prints every step and writes the report skeleton without touching
 # the lab: no docker, kubectl or task call runs. Everything else needs the
@@ -56,6 +63,7 @@ ALT_FAB_VID=${ALT_FAB_VID:-3456}
 
 DRY_RUN=0 CELLS=all ROWS=all XMODES="native generic" OFFLOADS="on off" SELECT=logical CSUM=off
 CNI_SELECT=${CNI_SELECT:-copy} PRE_CHANGE="" TOP=""
+declare -A SKIP_CELL=()
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
@@ -68,7 +76,8 @@ while [ "$#" -gt 0 ]; do
     --cni-select) CNI_SELECT="$2"; shift ;;
     --baseline) PRE_CHANGE="$2"; shift ;;
     --out) TOP="$2"; shift ;;
-    -h | --help) sed -n '2,46p' "$0"; exit 0 ;;
+    --skip-cell) SKIP_CELL[${2%%=*}]="${2#*=}"; shift ;;
+    -h | --help) sed -n '2,48p' "$0"; exit 0 ;;
     *) echo "verify-vlan-transport: unknown argument $1" >&2; exit 2 ;;
   esac
   shift
@@ -80,6 +89,9 @@ die() { echo "verify-vlan-transport: $*" >&2; exit 2; }
 case "${SELECT}" in logical | parent) ;; *) die "--select must be logical or parent" ;; esac
 case "${CSUM}" in on | off) ;; *) die "--csum must be on or off" ;; esac
 case "${CNI_SELECT}" in copy | by-node) ;; *) die "--cni-select must be copy or by-node" ;; esac
+# Every apply, including the ones rows and recovery events make, selects
+# galactic-cni's interfaces the same way.
+export CNI_SELECT
 for m in ${XMODES}; do case "${m}" in native | generic | auto) ;; *) die "unknown XDP mode ${m}" ;; esac; done
 for o in ${OFFLOADS}; do case "${o}" in on | off) ;; *) die "unknown offload state ${o}" ;; esac; done
 
@@ -119,6 +131,8 @@ RESULTS="${TOP}/results.tsv"
 printf 'run\tcell\txdp\toffload\trow\tcase\tstatus\texpected\tobserved\tevidence\tcommands\n' >"${RESULTS}"
 exec > >(tee -a "${TOP}/$([ "${DRY_RUN}" = 1 ] && echo plan || echo run).log") 2>&1
 
+# shellcheck source=lib.sh
+source "${SCRIPT_DIR}/lib.sh"
 # shellcheck source=vlan-transport-rows.sh
 source "${SCRIPT_DIR}/vlan-transport-rows.sh"
 
@@ -203,12 +217,15 @@ run_rows() {
   any_wanted V11 V12 V13 && row_V11
   row_wanted V15 && row_V15
   row_wanted V09 && row_V09
-  row_wanted V10 && row_V10
   row_wanted V14 && row_V14
   row_wanted V16 && row_V16
   [ "${first}" = 1 ] || return 0
+  # V10 runs on dfw-worker3, which the sjc offload toggle does not touch.
+  row_wanted V10 && row_V10
   row_wanted V17 && row_V17
-  row_wanted V18 && row_V18
+  # V18's invalid configurations do not depend on the cell: C1 and C4 cover
+  # an untagged and a tagged parent (V18_CELLS).
+  row_wanted V18 && [[ " ${V18_CELLS:-C1 C4} " == *" ${CELL} "* ]] && row_V18
   row_wanted V19 && row_V19
   row_wanted V20 && row_V20
   any_wanted V21 V22 V23 V24 V25 V26 V27 V28 && row_V21
@@ -259,6 +276,13 @@ for XMODE in ${XMODES}; do
     OUT="${TOP}/${CELL}-${XMODE}"
     mkdir -p "${OUT}"
     RUN_ID="${CELL}-${XMODE}"
+    if [ -n "${SKIP_CELL[${CELL}]:-}" ]; then
+      OFFLOAD=-
+      for r in ${WANT}; do
+        [ "${r}" = NAA ] || [ "${r}" = POST ] || [ "${r}" = XM ] || skip "${r}" "" "${SKIP_CELL[${CELL}]}"
+      done
+      continue
+    fi
     row_start APPLY "apply ${CELL}"
     if ! x env LAB="${LAB}" "${VT_ENV[@]}" CNI_SELECT="${CNI_SELECT}" EXTRA_VIDS="${THIRD_VID}" "${VT}" apply "${BASE_CELL}" "${SELECT}"; then
       record APPLY "" FAIL "vlan-transport.sh apply ${BASE_CELL} failed; no row ran in this cell"
@@ -268,7 +292,7 @@ for XMODE in ${XMODES}; do
     for OFFLOAD in ${OFFLOADS}; do
       RUN_ID="${CELL}-${XMODE}-offload-${OFFLOAD}"
       OUT="${TOP}/${RUN_ID}"
-      BASE_DIR="${TOP}/${BASE_REF}-${XMODE}-offload-${OFFLOAD}"
+      BASE_DIR="${BASE_TOP:-${TOP}}/${BASE_REF}-${XMODE}-offload-${OFFLOAD}"
       mkdir -p "${OUT}"
       echo "== ${RUN_ID}"
       row_start SETUP "offloads and snapshot"

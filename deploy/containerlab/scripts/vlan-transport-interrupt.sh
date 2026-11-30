@@ -8,8 +8,10 @@
 #   tenant   sjc's ns20 pod pings the off-fabric host through sjc's NAT shard,
 #            crossing both sides
 #
-# Each probe's interruption is its longest run of missing replies times
-# 20 ms. Results go to OUT/interrupt.tsv as "name probe replies sent gap_ms
+# Probes start DELAY seconds (default 10) before the event and stop SETTLE
+# seconds (default 10) after it returns. Each probe's interruption is its
+# longest run of missing replies times 20 ms, leaving out the last five
+# probes, still in flight when the probe stopped. Results go to OUT/interrupt.tsv as "name probe replies sent gap_ms
 # event", where name is the event's position and spelling (01-restart_all),
 # and the old netdevice check to OUT/<name>.stale.
 #
@@ -51,8 +53,9 @@ TARGET=2001:db8:1:40::2
 PUB_ADDR=2001:db8:1:21::2
 FAB_ADDR=2001:db8:1:20::1
 INTERVAL=0.02
-COUNT=${PROBE_COUNT:-9000} # 180 s at 20 ms, enough for an apply or revert to finish
+COUNT=${PROBE_COUNT:-30000} # at most 600 s at 20 ms; probes stop SETTLE s after the event
 DELAY=${EVENT_DELAY:-10}
+SETTLE=${EVENT_SETTLE:-10}
 MEMBER_HOLD=${MEMBER_HOLD:-10}
 mkdir -p "${OUT}"
 
@@ -182,12 +185,18 @@ stale() {
 }
 
 gap() { # FILE PROBE NAME EVENT
-  python3 -I - "$1" "${COUNT}" "$2" "$3" "$4" <<'EOF'
+  python3 -I - "$1" "$2" "$3" "$4" <<'EOF'
 import re, sys
-path, count, probe, name, event = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
-seen = set(int(m.group(1)) for m in re.finditer(r"icmp_seq=(\d+)", open(path).read()))
+path, probe, name, event = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+text = open(path).read()
+seqs = [int(m.group(1)) for m in re.finditer(r"(?:icmp_)?seq=(\d+)", text)]
+seen = set(seqs)
+m = re.search(r"(\d+) packets transmitted", text)
+count = int(m.group(1)) if m else (max(seqs) if seqs else 0)
+# busybox ping counts from 0, iputils from 1.
+first = 0 if 0 in seen else 1
 gap = run = 0
-for s in range(1, count + 1):
+for s in range(first, first + max(count - 5, 0)):
     run = 0 if s in seen else run + 1
     gap = max(gap, run)
 print("%s\t%s\t%d\t%d\t%d\t%s" % (name, probe, len(seen), count, gap * 20, event))
@@ -200,9 +209,10 @@ probe() {
   local name="$1" event="$2" pod before
   pod=$(pod_name "${CP}" ns20)
   local -a pids=()
-  docker exec "${TR}" ping -6 -n -i "${INTERVAL}" -c "${COUNT}" -W 1 "${PUB_ADDR}" >"${OUT}/${name}.public.ping" 2>&1 &
+  node_ping "${TR}" -- -6 -n -i "${INTERVAL}" -c "${COUNT}" -W 1 "${PUB_ADDR}" >"${OUT}/${name}.public.ping" 2>&1 &
   pids+=($!)
-  docker exec "${COMPUTE}" ping -6 -n -i "${INTERVAL}" -c "${COUNT}" -W 1 "${FAB_ADDR}" >"${OUT}/${name}.fabric.ping" 2>&1 &
+  docker rm -f vt-probe-fabric >/dev/null 2>&1
+  node_ping "${COMPUTE}" vt-probe-fabric -- -6 -n -i "${INTERVAL}" -c "${COUNT}" -W 1 "${FAB_ADDR}" >"${OUT}/${name}.fabric.ping" 2>&1 &
   pids+=($!)
   docker exec "${CP}" kubectl -n ns20 exec "${pod}" -- \
     ping -6 -n -i "${INTERVAL}" -c "${COUNT}" -W 1 "${TARGET}" >"${OUT}/${name}.tenant.ping" 2>&1 &
@@ -211,7 +221,11 @@ probe() {
   before=$(links_now)
   echo "event ${name} at $(date -u +%T.%N | cut -c1-12): ${event}"
   run_event "${event}" >"${OUT}/${name}.event" 2>&1
-  echo "event ${name} exit $?" >>"${OUT}/${name}.event"
+  echo "event ${name} exit $? at $(date -u +%T.%N | cut -c1-12)" >>"${OUT}/${name}.event"
+  sleep "${SETTLE}"
+  docker exec "${TR}" pkill -INT -f "ping -6 -n -i ${INTERVAL} -c ${COUNT}" || true
+  docker kill -s INT vt-probe-fabric >/dev/null 2>&1 || true
+  docker exec "${CP}" kubectl -n ns20 exec "${pod}" -- pkill -INT -f "ping -6 -n -i ${INTERVAL}" || true
   wait "${pids[@]}"
   local p
   for p in public fabric tenant; do
