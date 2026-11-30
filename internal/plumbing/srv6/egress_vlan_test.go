@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	"go.datum.net/galactic/internal/config"
 )
@@ -46,8 +48,10 @@ func TestResolvePublicUplink_TaggedSides(t *testing.T) {
 
 	index := make(map[string]int)
 	err = nsObj.Do(func(_ ns.NetNS) error {
+		// Active-backup: its carrier follows a member without the LACP
+		// negotiation an 802.3ad bond of dummies may or may not finish.
 		bond := netlink.NewLinkBond(netlink.LinkAttrs{Name: bondName})
-		bond.Mode = netlink.BOND_MODE_802_3AD
+		bond.Mode = netlink.BOND_MODE_ACTIVE_BACKUP
 		if err := netlink.LinkAdd(bond); err != nil {
 			return fmt.Errorf("add bond: %w", err)
 		}
@@ -118,6 +122,31 @@ func TestResolvePublicUplink_TaggedSides(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("setup: %v", err)
+	}
+
+	// The bond, and the VLANs above it, gain carrier asynchronously once a
+	// member is up. Wait for it rather than race the resolution.
+	err = nsObj.Do(func(_ ns.NetNS) error {
+		deadline := time.Now().Add(5 * time.Second)
+		for _, name := range []string{pubName, fabName} {
+			for {
+				link, err := netlink.LinkByName(name)
+				if err != nil {
+					return fmt.Errorf("look up %s: %w", name, err)
+				}
+				if link.Attrs().RawFlags&unix.IFF_LOWER_UP != 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					return fmt.Errorf("%s has no carrier after 5s", name)
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("wait for carrier: %v", err)
 	}
 
 	for _, tc := range []struct {
