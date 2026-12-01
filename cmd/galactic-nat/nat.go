@@ -92,6 +92,10 @@ type natDatapath struct {
 	// vlanEgress is nat.c's vlan_egress, which syncVLANEgress keeps in step
 	// with the resolved uplinks. Nil skips it.
 	vlanEgress *ebpf.Map
+
+	// retire takes the datapath off every interface outside the given
+	// uplinks (retireFor). Nil retires nothing.
+	retire func([]string)
 }
 
 // Attached reports whether startup completed its load and attach pass. It is
@@ -289,7 +293,9 @@ func (d *natDatapath) Programmed() (controller.EgressShardIdentity, bool) {
 // either. It fills this shard's slot in the node's shared XDP dispatcher, whose
 // pinned root holds every uplink, and the slot's lease is renewed for the life
 // of the process. The root and the slot outlive the process, so a restart
-// never detaches anything; the next process swaps its program into the slot.
+// never detaches a selected uplink; the next process swaps its program into
+// the slot, and takes its role, and the root where no datapath uses it any
+// more, off every interface it no longer selects.
 // Nothing here is all-or-nothing: an uplink the dispatcher cannot hold yet is
 // reported missing and retried.
 //
@@ -378,10 +384,22 @@ func setupNatDatapath(ctx context.Context, cfg *config.NATConfig,
 			return nil, err
 		}
 		d.missing = dispatchSet.Reconcile(ctx, uplinks)
+		// The dispatcher's links outlive the process, so a role an earlier
+		// process gave an interface this one does not select, such as a bond
+		// member after the uplink moved to a VLAN netdevice, or an interface
+		// an earlier auto-detection picked, comes off here.
+		dispatchSet.Retire(ctx, uplinks)
 	default:
 		if err := releaseIdleDispatcher(ctx, xdpdispatch.PinDir, mode, uplinks); err != nil {
 			_ = objs.Close()
 			return nil, err
+		}
+		// In direct mode the shard uses the dispatcher nowhere, so its role
+		// comes off every interface a dispatch-mode predecessor gave it to.
+		if pending, err := xdpattach.ReleaseDispatcherRoles(ctx, xdpdispatch.PinDir, mode,
+			xdpdispatch.RoleEgress); err != nil || len(pending) > 0 {
+			slog.Warn("Cannot take the XDP dispatcher off every interface the egress shard left it on",
+				"pending", pending, "err", err)
 		}
 		xdpLinks, err = natattach.Attach(objs.NatIngress, uplinks, mode)
 		if err != nil {
@@ -410,6 +428,7 @@ func setupNatDatapath(ctx context.Context, cfg *config.NATConfig,
 	)
 
 	d.attached = true
+	d.retire = retireFor(ctx, cfg.UplinkInterfaces, set, dispatchSet)
 	go d.watchUplinks(ctx, cfg.UplinkInterfaces, coverageFor(ctx, set, dispatchSet), onCoverage)
 	return d, nil
 }
@@ -581,6 +600,26 @@ func coverageFor(ctx context.Context, set *xdpattach.Set, dispatchSet *xdpattach
 	}
 }
 
+// retireFor returns how watchUplinks takes the datapath off interfaces it no
+// longer selects, or nil when it leaves that to the next process's startup.
+//
+// Only an explicit override retires while the process runs. An auto-detected
+// uplink set follows routes, and a route flap that briefly drops an uplink
+// would bounce it twice, so an auto-detected uplink keeps its hook until a
+// restart selects without it.
+func retireFor(ctx context.Context, override []string, set *xdpattach.Set,
+	dispatchSet *xdpattach.DispatchSet,
+) func([]string) {
+	switch {
+	case len(override) == 0:
+		return nil
+	case set != nil:
+		return func(uplinks []string) { set.Retire(uplinks) }
+	default:
+		return func(uplinks []string) { dispatchSet.Retire(ctx, uplinks) }
+	}
+}
+
 // uplinkRetryInterval is how often waitForUplinks resolves again while none
 // resolve.
 const uplinkRetryInterval = 2 * time.Second
@@ -669,6 +708,9 @@ func (d *natDatapath) resyncUplinks(override []string, cover func([]string) []st
 	ready := d.adoptUplinks(uplinks)
 
 	missing := uncovered(uplinks, cover(ready))
+	if d.retire != nil {
+		d.retire(uplinks)
+	}
 
 	if !d.setCoverage(uplinks, missing) {
 		return
