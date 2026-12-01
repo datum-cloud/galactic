@@ -96,6 +96,11 @@ rules:
     resources: [vpcs]
     verbs: [get]
 ---
+# Reading the EdgeService and VPC an authorization names, in a tenant
+# namespace. Nothing binds it here: an operator binds it to
+# masque-system/masque-provider with a RoleBinding in each tenant namespace
+# the authority serves, beside masque-authority-tenant. Without it the
+# provider refuses every CONNECT-IP request with 503.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
