@@ -33,7 +33,7 @@ The gateway parses supported TCP/UDP packets, looks up the VIP tuple and determi
 
 IPv4 VIPs use IPv6 backends. The backend sees the IPv4 client's synthesized IPv6 source in `64:ff9b::/96`, so its traffic policy must permit that form and its reply path must route IPv4 after translation. IPv6 extension headers, fragments and ICMP translation limitations are described in [configuration](configuration.md#what-an-ipv4-vip-needs). The public service API admits TCP and UDP only; other transport protocols are not implemented.
 
-The XDP program answers an oversized encapsulation with the applicable Packet Too Big or Fragmentation Needed response. A failed neighbor lookup that the kernel can resolve is handed to the host forwarding path. The [packet-path reference](packet-paths.md) records the exact claim, drop, forwarding and fallback branches.
+The XDP program answers an oversized encapsulation with the applicable Packet Too Big or Fragmentation Needed response. A failed neighbor lookup that the kernel can resolve is handed to the host forwarding path, except a DSR reply, which a TC program on the return interfaces passes to the neighbor layer before netfilter can drop it as conntrack INVALID. The [packet-path reference](packet-paths.md) records the exact claim, drop, forwarding and fallback branches.
 
 ## XDP ownership and recovery
 
