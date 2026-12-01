@@ -57,7 +57,7 @@ declare -A EXPECTED=(
   [V16]="Zero frames with the other side's tag, zero tagged frames at the tenant, zero cross-VPC packets"
   [V17]="Each component reports per side: mode, VLAN ID, parent and logical interface"
   [V18]="Each invalid configuration fails with an error naming side, component, interface and rule"
-  [V19]="C1 unset matches C1 named; tagged cells need explicit edge selection; compute auto-detects"
+  [V19]="C1 unset matches C1 named (galactic-nat, galactic-cni); a compute node with only a fabric side auto-detects it"
   [V20]="C1 passes V01 to V08 with the same results as the pre-change baseline"
   [V21]="VLAN ID change: changed side recovers within baseline + 1 s; other side loses nothing; nothing stale"
   [V22]="Parent change: as V21"
@@ -576,8 +576,8 @@ invalid() {
     "for l in app.kubernetes.io/name=galactic-gateway app.kubernetes.io/name=galactic-nat; do
        for p in \$(kubectl -n galactic-system get pods -l \$l --field-selector spec.nodeName=${EDGE} -o name); do
          echo \"=== \$p\"; kubectl -n galactic-system get \$p -o jsonpath='{range .status.containerStatuses[*]}{.name} ready={.ready} restarts={.restartCount}{\"\\n\"}{end}';
-         kubectl -n galactic-system logs \$p --all-containers --tail=200 2>&1 | grep -iE 'transport|${rule}' | tail -5;
-         kubectl -n galactic-system logs \$p --all-containers --previous --tail=200 2>/dev/null | grep -iE 'transport|${rule}' | tail -5;
+         kubectl -n galactic-system logs \$p --all-containers --tail=200 2>&1 | grep -iE 'transport|error|fatal|refus|${rule}' | tail -8;
+         kubectl -n galactic-system logs \$p --all-containers --previous --tail=200 2>/dev/null | grep -iE 'transport|error|fatal|refus|${rule}' | tail -8;
        done; done"
   [ -n "${teardown}" ] && x docker exec "${EDGE}" sh -c "${teardown}"
   x env LAB="${LAB}" "${VT_ENV[@]}" "${VT}" apply "${BASE_CELL}" "${SELECT}"
@@ -611,35 +611,73 @@ row_V18() {
   skip V18 galactic-cni "the invalid cases are driven on the gateway and NAT only"
 }
 
+# cni_cluster_value prints galactic-cni's deployed cluster-wide interface
+# list, as vlan-transport.sh saved it before the first change.
+cni_cluster_value() {
+  if [ "${DRY_RUN}" = 1 ]; then echo bond0; return; fi
+  docker exec "${EDGE}" sh -c "grep '^cni_ifaces=' /galactic/vlan-transport.state | cut -d= -f2-"
+}
+
+# V19: contract section 1 rule 1. galactic-cni and galactic-nat auto-detect
+# their interfaces when unset; galactic-gateway never does. In C1, unset
+# matches named. In a tagged cell an edge node needs explicit selection, and
+# a compute node with only a fabric side auto-detects it.
 row_V19() {
   row_start V19 "auto-detection and explicit selection"
-  local gw
-  gw=$(edge_gateway_ds)
-  if [ "${DRY_RUN}" != 1 ]; then
-    side_info "${EDGE}" "${GW_METRICS}" >"${OUT}/V19-named.txt"
-  fi
-  log_cmd docker exec "${EDGE}" curl -s "http://localhost:${GW_METRICS}/metrics"
-  x kube_retry docker exec "${CP}" kubectl -n galactic-system set env "ds/${gw}" -c galactic-gateway \
-    GALACTIC_GATEWAY_PUBLIC_INTERFACE- GALACTIC_GATEWAY_INTERNAL_INTERFACES-
-  x kube_retry docker exec "${CP}" kubectl -n galactic-system rollout status "ds/${gw}" --timeout=120s
-  x sleep 20
-  xo "${OUT}/V19-unset.txt" docker exec "${CP}" sh -c \
-    "kubectl -n galactic-system get pods -l app.kubernetes.io/name=galactic-gateway --field-selector spec.nodeName=${EDGE} -o wide;
-     kubectl -n galactic-system logs -l app.kubernetes.io/name=galactic-gateway --all-containers --tail=100 2>&1 | grep -iE 'transport|interface' | tail -10"
-  [ "${DRY_RUN}" = 1 ] || side_info "${EDGE}" "${GW_METRICS}" >"${OUT}/V19-auto.txt"
-  x env LAB="${LAB}" "${VT_ENV[@]}" "${VT}" apply "${BASE_CELL}" "${SELECT}"
-  [ "${DRY_RUN}" = 1 ] && { record V19 edge PLANNED ""; return; }
+  local orig
+  orig=$(cni_cluster_value)
   if [ -z "${PUB_VID}${FAB_VID}" ]; then
+    if [ "${DRY_RUN}" != 1 ]; then
+      side_info "${EDGE}" "${NAT_METRICS}" | sort >"${OUT}/V19-nat-named.txt"
+      side_info "${EDGE}" "${CNI_METRICS}" | sort >"${OUT}/V19-cni-named.txt"
+    fi
+    x kube_retry docker exec "${CP}" kubectl -n galactic-system set env ds/galactic-nat -c galactic-nat GALACTIC_NAT_UPLINK_INTERFACES-
+    x kube_retry docker exec "${CP}" kubectl -n galactic-system set env ds/galactic-cni --containers='*' GALACTIC_CNI_EBPF_INTERFACES-
+    x kube_retry docker exec "${CP}" kubectl -n galactic-system rollout status ds/galactic-nat --timeout=180s
+    x kube_retry docker exec "${CP}" kubectl -n galactic-system rollout status ds/galactic-cni --timeout=300s
+    x sleep 20
+    if [ "${DRY_RUN}" != 1 ]; then
+      side_info "${EDGE}" "${NAT_METRICS}" | sort >"${OUT}/V19-nat-auto.txt"
+      side_info "${EDGE}" "${CNI_METRICS}" | sort >"${OUT}/V19-cni-auto.txt"
+    fi
+    x kube_retry docker exec "${CP}" kubectl -n galactic-system set env ds/galactic-cni --containers='*' "GALACTIC_CNI_EBPF_INTERFACES=${orig}"
+    x env LAB="${LAB}" "${VT_ENV[@]}" "${VT}" apply "${BASE_CELL}" "${SELECT}"
+    if [ "${DRY_RUN}" = 1 ]; then
+      record V19 nat-untagged PLANNED ""
+      record V19 cni-untagged PLANNED ""
+      return
+    fi
     local same=1
-    [ -s "${OUT}/V19-named.txt" ] && cmp -s "${OUT}/V19-named.txt" "${OUT}/V19-auto.txt" && same=0
-    record V19 edge-untagged "$(verdict "${same}")" "named: $(tr '\n' '|' <"${OUT}/V19-named.txt"); unset: $(tr '\n' '|' <"${OUT}/V19-auto.txt")" "V19-named.txt V19-auto.txt"
-  else
-    # Refused: the edge's gateway pod is not fully ready, or not Running.
-    local refused
-    refused=$(awk '$1 ~ /^galactic-gateway/ {split($2, r, "/"); if (r[1] != r[2] || $3 != "Running") f = 1} END {print f ? 0 : 1}' "${OUT}/V19-unset.txt")
-    record V19 edge-tagged "$(verdict "${refused}")" "gateway with no selection on a tagged edge: $(grep -m1 galactic-gateway "${OUT}/V19-unset.txt" | tr -s ' ')" "V19-unset.txt"
+    [ -s "${OUT}/V19-nat-named.txt" ] && cmp -s "${OUT}/V19-nat-named.txt" "${OUT}/V19-nat-auto.txt" && same=0
+    record V19 nat-untagged "$(verdict "${same}")" \
+      "named: $(tr '\n' '|' <"${OUT}/V19-nat-named.txt"); unset: $(tr '\n' '|' <"${OUT}/V19-nat-auto.txt")" "V19-nat-named.txt V19-nat-auto.txt"
+    # The lab names only the public side for galactic-cni on the edge, and
+    # detection also finds the fabric side, so only the public side compares.
+    local pub=1
+    grep '^public ' "${OUT}/V19-cni-named.txt" >"${OUT}/V19-cni-named-public.txt"
+    [ -s "${OUT}/V19-cni-named-public.txt" ] && grep -qxFf "${OUT}/V19-cni-named-public.txt" "${OUT}/V19-cni-auto.txt" && pub=0
+    record V19 cni-untagged "$(verdict "${pub}")" \
+      "named: $(tr '\n' '|' <"${OUT}/V19-cni-named.txt"); unset: $(tr '\n' '|' <"${OUT}/V19-cni-auto.txt")" "V19-cni-named.txt V19-cni-auto.txt"
+    return
   fi
-  skip V19 compute-auto "auto-detection of the compute node's fabric side needs galactic-cni's side report on the compute node (V17 galactic-cni@${COMPUTE}); not driven separately"
+  record V19 edge-tagged N/A "contract section 1 rule 1: an edge node whose sides use different interfaces needs explicit selection; there is nothing to auto-detect"
+  if [ "${CNI_SELECT:-copy}" != by-node ]; then
+    skip V19 compute-auto "needs CNI_SELECT=by-node, so the edge keeps its own list while the compute node auto-detects"
+    return
+  fi
+  local edge_entry="${EDGE}=${PUB_L}"
+  x kube_retry docker exec "${CP}" kubectl -n galactic-system set env ds/galactic-cni --containers='*' \
+    "GALACTIC_CNI_EBPF_INTERFACES_BY_NODE=${edge_entry}" GALACTIC_CNI_EBPF_INTERFACES-
+  x kube_retry docker exec "${CP}" kubectl -n galactic-system rollout status ds/galactic-cni --timeout=300s
+  x sleep 20
+  [ "${DRY_RUN}" = 1 ] || side_info "${COMPUTE}" "${CNI_METRICS}" >"${OUT}/V19-compute-auto.txt"
+  x kube_retry docker exec "${CP}" kubectl -n galactic-system set env ds/galactic-cni --containers='*' "GALACTIC_CNI_EBPF_INTERFACES=${orig}"
+  x env LAB="${LAB}" "${VT_ENV[@]}" "${VT}" apply "${BASE_CELL}" "${SELECT}"
+  [ "${DRY_RUN}" = 1 ] && { record V19 compute-auto PLANNED ""; return; }
+  local found=1
+  awk -v i="${CPT_L}" '$2 == i {f = 1} END {exit !f}' "${OUT}/V19-compute-auto.txt" && found=0
+  record V19 compute-auto "$(verdict "${found}")" \
+    "${COMPUTE} with no selection resolved: $(tr '\n' '|' <"${OUT}/V19-compute-auto.txt"); want ${CPT_L}" "V19-compute-auto.txt"
 }
 
 row_V20() {
