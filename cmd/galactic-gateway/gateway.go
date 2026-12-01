@@ -367,7 +367,7 @@ var transportLinks = transport.Netlink
 // xdpattach.DispatchSet in dispatch mode.
 //
 // retire takes the program off every interface outside targets that an
-// earlier resolution, or an earlier process, put it on (issue #1552), and
+// earlier resolution, or an earlier process, put it on, and
 // returns the ones still holding a hook it could not detach yet.
 type targetSet interface {
 	reconcile(ctx context.Context, targets []string) (missing []string)
