@@ -1634,6 +1634,12 @@ static EDGE_ALWAYS_INLINE int edge_return_neigh_v4(struct __sk_buff *skb, void *
 	struct edge_iphdr *ip4 = data + sizeof(struct edge_ethhdr);
 	if ((void *) (ip4 + 1) > data_end || (ip4->ver_ihl >> 4) != 4 || ip4->ttl <= 1)
 		return EDGE_TC_ACT_UNSPEC;
+	// The header checks edge_return_v4 makes before it claims anything: a
+	// header it passed unclaimed is not passed on here either.
+	__u32 hlen = (ip4->ver_ihl & 0x0f) << 2;
+	__u32 tot_len = __builtin_bswap16(ip4->tot_len);
+	if (hlen < EDGE_IP4HDR_LEN || tot_len < hlen || tot_len > skb->len - sizeof(struct edge_ethhdr))
+		return EDGE_TC_ACT_UNSPEC;
 	struct vip_addr_key ak;
 	map_v4(ak.vip, ip4->saddr);
 	if (!bpf_map_lookup_elem(&vip_addr_table, &ak))
@@ -1671,6 +1677,12 @@ static EDGE_ALWAYS_INLINE int edge_return_neigh_v4(struct __sk_buff *skb, void *
 // interfaces edge_return runs on, so it sees a frame only once edge_return has
 // passed it, and before netfilter, which would drop a TCP SYN-ACK, FIN or RST
 // there as INVALID: DSR leaves connection tracking no entry for the flow.
+//
+// It does not ask why the frame was passed. edge_return claims every reply
+// from a VIP and forwards or drops it itself, except one whose next hop is
+// unresolved, so a VIP-sourced frame arriving here is that fallback, or one
+// edge_return never saw, as when its dispatcher slot's lease has lapsed.
+// Either way the reply is forwarded the way edge_return would forward it.
 //
 // A reply sourced from one of this node's VIPs is forwarded as the kernel
 // would: route lookup from the ingress interface, hop limit or TTL decremented,
