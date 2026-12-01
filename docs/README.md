@@ -13,6 +13,7 @@ with the [system overview](overview.md) for components and ownership, or
 | Run a complete development environment               | [Local lab walkthrough](getting-started.md)                                            |
 | Deploy or operate a component                        | The component guides below and [shared operations](operations/README.md)               |
 | Inspect metrics and alerts                           | [Observability](observability/README.md)                                               |
+| Run a transport side tagged (802.1Q) or untagged     | [Tagged and untagged transport](operations/vlan-transport.md)                          |
 | Look up API resources                                | [API reference index](api/README.md)                                                   |
 | Evaluate a proposal or remaining implementation work | [Designs](designs/README.md)                                                           |
 | Find a dated review or test result                   | [Archive](archive/README.md)                                                           |
