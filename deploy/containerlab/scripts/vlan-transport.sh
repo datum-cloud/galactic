@@ -351,6 +351,70 @@ wait_galactic() {
   return "${rc}"
 }
 
+# --- BGP after a move -------------------------------------------------------
+
+# Moving a side's addresses onto another netdevice keeps its BGP sessions
+# up, so both ends keep the routes they learned with next hops on the old
+# netdevice, often the untagged parent. A hard reset makes them relearn.
+
+# frr_exec NODE ARGS...: vtysh on an end's FRR: the transit router itself,
+# or the fabric-router pod on a Kind node.
+frr_exec() {
+  local n="$1" pod
+  shift
+  if [ "${n}" = "${TR}" ]; then
+    docker exec "${n}" vtysh "$@"
+    return
+  fi
+  pod=$(kc get pods -l app.kubernetes.io/name=fabric-router --field-selector "spec.nodeName=${n}" -o name)
+  kc exec "${pod}" -c frr -- vtysh "$@"
+}
+
+# bgp_reset PEER_END EDGE_END: hard-reset the side's sessions from the peer.
+bgp_reset() {
+  local -n rp="$1"
+  local -n re="$2"
+  local a6=${re[3]%/*} a4=${re[4]%/*}
+  echo "change: ${rp[0]#clab-"${LAB}"-}: clear bgp ${a6} and ${a4}"
+  frr_exec "${rp[0]}" -c "clear bgp ${a6}" -c "clear bgp ${a4}" || echo "bgp_reset: ${rp[0]} refused (recorded)"
+}
+
+# bgp_routes NODE DEV prints how many BGP routes, IPv4 and IPv6, leave NODE
+# through DEV.
+bgp_routes() {
+  local dev=${2//./\\.}
+  q "$1" sh -c "{ ip -o -6 route; ip -o -4 route; } | grep 'proto bgp' | grep -cE 'dev ${dev}( |\\\\|\$)'" || true
+}
+
+# wait_moved END KIND VID: wait up to 180 s until END's BGP routes leave
+# through its logical interface, and none through a different parent.
+wait_moved() {
+  local -n we="$1"
+  local kind="$2" vid="$3" l p on_l on_p
+  read -r l p <<<"$(name_of "$1" "${kind}" "${vid}")"
+  for _ in $(seq 1 36); do
+    on_l=$(bgp_routes "${we[0]}" "${l}")
+    on_p=0
+    [ "${p}" != "${l}" ] && on_p=$(bgp_routes "${we[0]}" "${p}")
+    if [ "${on_l:-0}" -gt 0 ] && [ "${on_p:-0}" -eq 0 ]; then
+      echo "routes: ${we[0]#clab-"${LAB}"-}: ${on_l} BGP routes via ${l}, none via ${p}"
+      return 0
+    fi
+    sleep 5
+  done
+  echo "routes: ${we[0]#clab-"${LAB}"-}: ${on_l:-0} BGP routes via ${l}, ${on_p:-0} still via ${p} after 180 s" >&2
+  return 1
+}
+
+# settle_side SIDE KIND VID: reset a moved side's BGP and wait for both ends'
+# routes to follow. Returns 1 when they do not; apply then fails.
+settle_side() {
+  local side="$1" kind="$2" vid="$3" peer edge
+  if [ "${side}" = public ]; then peer=PUB_PEER edge=PUB_EDGE; else peer=FAB_PEER edge=FAB_EDGE; fi
+  bgp_reset "${peer}" "${edge}"
+  wait_moved "${peer}" "${kind}" "${vid}" && wait_moved "${edge}" "${kind}" "${vid}"
+}
+
 # --- bonds ------------------------------------------------------------------
 
 # bond_mode END MODE rebuilds one end's bond in MODE: a bond's mode changes
@@ -521,6 +585,13 @@ cmd_apply() {
   read -r cpt_l cpt_p <<<"${lines[3]}"
   if [ "${select}" = parent ]; then pub=${pub_p}; fab=${fab_p}; cpt=${cpt_p}; else pub=${pub_l}; fab=${fab_l}; cpt=${cpt_l}; fi
 
+  if [ "${pub_changed}" = 1 ]; then
+    settle_side public "${pk}" "${pv}" || die "public side: BGP routes did not move to ${pub_l}"
+  fi
+  if [ "${fab_changed}" = 1 ]; then
+    settle_side fabric "${fk}" "${fv}" || die "fabric side: BGP routes did not move to ${fab_l}"
+  fi
+
   set_gateway "${pub}" "${fab}"
   if [ "${SET_NAT}" = 1 ]; then
     set_nat "${pub},${fab}"
@@ -565,6 +636,10 @@ cmd_revert() {
   if [ -n "$(state_get csum)" ]; then
     csum_restore
   fi
+  # Which sides the cell moved, read before the revert resets them.
+  local pub_spec fab_spec
+  pub_spec=$(state_get pub_spec)
+  fab_spec=$(state_get fab_spec)
   cmd_revert_interfaces
   if [ "$(state_get bond_mode)" != "" ] && [ "$(state_get bond_mode)" != 802.3ad ]; then
     local end
@@ -578,6 +653,14 @@ cmd_revert() {
   fi
   cni_restore
   wait_galactic
+  # Only the sides the cell moved, and never fatal: the settings above are
+  # already restored, and a revert that stops here would strand the lab.
+  if [ -n "${pub_spec}" ] && [ "${pub_spec}" != bond/ ]; then
+    settle_side public bond "" || echo "revert: public side's BGP routes did not move back to its bond (recorded)"
+  fi
+  if [ -n "${fab_spec}" ] && [ "${fab_spec}" != bond/ ]; then
+    settle_side fabric bond "" || echo "revert: fabric side's BGP routes did not move back to its bond (recorded)"
+  fi
   on "${EDGE}" rm -f "${STATE}"
   echo "revert: ${EDGE} back to C1"
 }
