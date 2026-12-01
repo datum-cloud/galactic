@@ -162,7 +162,7 @@ func TestUplinkTransportReportsTheBondNotItsMembers(t *testing.T) {
 	}
 
 	rec := httptest.NewRecorder()
-	metrics.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	metrics.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), "GET", "/metrics", nil))
 	body, _ := io.ReadAll(rec.Result().Body)
 	var info []string
 	for line := range strings.SplitSeq(string(body), "\n") {
