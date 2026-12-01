@@ -238,9 +238,9 @@ Targets are relative to the untagged baseline that [#1401](https://github.com/da
 | Latency, p99 per direction                          | At most the untagged p99 plus 10%                         | As above                                                                                                                             |
 | Recovery after each event in [§5](#reconfiguration) | At most the untagged baseline for the same event plus 1 s | Tagging must not add a recovery step. The 1 s covers netdevice recreation and the 20 ms sampling uncertainty.                        |
 
-On a host whose mode is native, a tagged side runs its XDP hooks in generic mode on its VLAN netdevice, which builds an skb for every frame before the program runs. Its throughput and latency may therefore miss the throughput and latency targets above against a native untagged baseline, even though nothing falls back to the kernel stack. This cost is accepted. A host already in generic mode, such as one with a `bnxt_en` NIC, pays nothing extra.
+On a host whose mode is native, a tagged side runs its XDP hooks in generic mode on its VLAN netdevice, which builds an skb for every frame before the program runs. Its throughput and latency may therefore miss the targets above against a native untagged baseline, even though nothing falls back to the kernel stack. This cost is accepted. A host already in generic mode, such as one with a `bnxt_en` NIC, pays nothing extra.
 
-The [lab](../../archive/benchmarks/vlan-transport-acceptance-2026-11-30.md) measured it on veth bonds in cell C4: 64% to 75% of the untagged tenant throughput, 89% to 92% for NAT, and a p99 latency 9% to 17% higher. [#1406](https://github.com/datum-cloud/galactic/issues/1406) measures it on the target hardware.
+The [lab](../../archive/benchmarks/vlan-transport-acceptance-2026-11-30.md) measured it on veth bonds in cell C4, against the earlier C1 baseline of its smoke pass: 64% to 75% of the untagged tenant throughput, 89% to 92% for NAT, and a p99 latency 9% to 17% higher. [#1406](https://github.com/datum-cloud/galactic/issues/1406) measures it on the target hardware.
 
 [#1401](https://github.com/datum-cloud/galactic/issues/1401) records the baselines. If a baseline itself fails, it is discovery evidence, not acceptance, and the target is revisited in the epic.
 
