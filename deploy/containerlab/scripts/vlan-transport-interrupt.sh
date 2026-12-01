@@ -56,6 +56,7 @@ INTERVAL=0.02
 COUNT=${PROBE_COUNT:-30000} # at most 600 s at 20 ms; probes stop SETTLE s after the event
 DELAY=${EVENT_DELAY:-10}
 SETTLE=${EVENT_SETTLE:-10}
+STOP_GRACE=${PROBE_STOP_GRACE:-15}
 MEMBER_HOLD=${MEMBER_HOLD:-10}
 mkdir -p "${OUT}"
 
@@ -226,7 +227,16 @@ probe() {
   docker exec "${TR}" pkill -INT -f "ping -6 -n -i ${INTERVAL} -c ${COUNT}" || true
   docker kill -s INT vt-probe-fabric >/dev/null 2>&1 || true
   docker exec "${CP}" kubectl -n ns20 exec "${pod}" -- pkill -INT -f "ping -6 -n -i ${INTERVAL}" || true
-  wait "${pids[@]}"
+  # An image without pkill leaves the probes running to their count, so give
+  # them a short grace and then end the local processes.
+  local deadline=$((SECONDS + STOP_GRACE)) pid
+  for pid in "${pids[@]}"; do
+    while kill -0 "${pid}" 2>/dev/null && [ "${SECONDS}" -lt "${deadline}" ]; do
+      sleep 0.5
+    done
+    kill "${pid}" 2>/dev/null || true
+  done
+  wait "${pids[@]}" || true
   local p
   for p in public fabric tenant; do
     gap "${OUT}/${name}.${p}.ping" "${p}" "${name}" "${event}" | tee -a "${OUT}/interrupt.tsv"
