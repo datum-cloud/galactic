@@ -68,6 +68,16 @@ var (
 	// End.DT46 (function 0xe) with argument 0x123, since usid_ingress
 	// refuses the reserved argument 0.
 	vtLocalUSID = netip.MustParseAddr("2001:db8:b:1:e123::")
+
+	// The IPv4 counterparts, for the return path: an IPv4 VIP's replies
+	// cross the gateway as plain IPv4.
+	vtVIP4     = netip.MustParseAddr("198.51.100.10")
+	vtClient4  = netip.MustParseAddr("203.0.113.1")
+	vtPubGW4   = netip.MustParseAddr("192.0.2.1")
+	vtPubRtr4  = netip.MustParseAddr("192.0.2.2")
+	vtFabGW4   = netip.MustParseAddr("192.0.2.129")
+	vtFabNH4   = netip.MustParseAddr("192.0.2.130")
+	vtV4Prefix = 25
 )
 
 // vtHostModes are the host modes each case runs in, as GALACTIC_XDP_MODE
@@ -97,6 +107,9 @@ type vtTopo struct {
 	fabOnPub bool
 	// coldFab leaves the fabric next hop's neighbor entry to the kernel.
 	coldFab bool
+	// coldPub leaves the public next hop's (rtr's) neighbor entries, IPv6
+	// and IPv4, to the kernel.
+	coldPub bool
 	// dispatch runs the programs from the node's XDP dispatcher slots
 	// instead of attaching them directly.
 	dispatch bool
@@ -155,12 +168,17 @@ func vtAddVLAN(parent string, vid int) (string, error) {
 	return name, vtUp(name)
 }
 
+// vtAddr assigns a, as a /64 or an IPv4 /vtV4Prefix, to name.
 func vtAddr(name string, a netip.Addr) error {
 	l, err := netlink.LinkByName(name)
 	if err != nil {
 		return err
 	}
-	return netlink.AddrAdd(l, &netlink.Addr{IPNet: &net.IPNet{IP: a.AsSlice(), Mask: net.CIDRMask(64, 128)},
+	mask := net.CIDRMask(64, 128)
+	if a.Is4() {
+		mask = net.CIDRMask(vtV4Prefix, 32)
+	}
+	return netlink.AddrAdd(l, &netlink.Addr{IPNet: &net.IPNet{IP: a.AsSlice(), Mask: mask},
 		Flags: unix.IFA_F_NODAD})
 }
 
@@ -170,7 +188,14 @@ func vtRoute(name string, dst, via netip.Addr) error {
 		return err
 	}
 	return netlink.RouteAdd(&netlink.Route{LinkIndex: l.Attrs().Index, Gw: via.AsSlice(),
-		Dst: &net.IPNet{IP: dst.AsSlice(), Mask: net.CIDRMask(128, 128)}})
+		Dst: &net.IPNet{IP: dst.AsSlice(), Mask: net.CIDRMask(dst.BitLen(), dst.BitLen())}})
+}
+
+func vtFamily(ip netip.Addr) int {
+	if ip.Is4() {
+		return netlink.FAMILY_V4
+	}
+	return netlink.FAMILY_V6
 }
 
 func vtNeigh(name string, ip netip.Addr, mac net.HardwareAddr) error {
@@ -178,8 +203,28 @@ func vtNeigh(name string, ip netip.Addr, mac net.HardwareAddr) error {
 	if err != nil {
 		return err
 	}
-	return netlink.NeighSet(&netlink.Neigh{LinkIndex: l.Attrs().Index, Family: netlink.FAMILY_V6,
+	return netlink.NeighSet(&netlink.Neigh{LinkIndex: l.Attrs().Index, Family: vtFamily(ip),
 		State: netlink.NUD_PERMANENT, IP: ip.AsSlice(), HardwareAddr: mac})
+}
+
+// vtNeighValid reports whether name holds a usable neighbor entry for ip.
+func vtNeighValid(name string, ip netip.Addr) (bool, error) {
+	l, err := netlink.LinkByName(name)
+	if err != nil {
+		return false, err
+	}
+	neighs, err := netlink.NeighList(l.Attrs().Index, vtFamily(ip))
+	if err != nil {
+		return false, err
+	}
+	const valid = netlink.NUD_PERMANENT | netlink.NUD_NOARP | netlink.NUD_REACHABLE |
+		netlink.NUD_STALE | netlink.NUD_DELAY | netlink.NUD_PROBE
+	for _, n := range neighs {
+		if n.IP.Equal(ip.AsSlice()) && n.State&valid != 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func vtSysctl(key, val string) error {
@@ -232,8 +277,14 @@ func newVTLab(t *testing.T, topo vtTopo, mode xdpmode.Mode) *vtLab {
 
 // links creates the gateway's parents and their peers.
 func (l *vtLab) links(topo vtTopo) error {
-	for _, k := range []string{"net.ipv6.conf.all.forwarding", "net.ipv6.conf.default.forwarding"} {
-		if err := vtSysctl(k, "1"); err != nil {
+	for k, v := range map[string]string{
+		"net.ipv6.conf.all.forwarding": "1", "net.ipv6.conf.default.forwarding": "1",
+		"net.ipv4.ip_forward": "1",
+		// An IPv4 VIP's reply arrives from the fabric with a source this
+		// namespace has no route back to.
+		"net.ipv4.conf.all.rp_filter": "0", "net.ipv4.conf.default.rp_filter": "0",
+	} {
+		if err := vtSysctl(k, v); err != nil {
 			return err
 		}
 	}
@@ -338,12 +389,18 @@ func (l *vtLab) addressing(topo vtTopo, pass *ebpf.Program) {
 		if err := vtAddr(l.rtrLogical, vtPubRtr); err != nil {
 			return err
 		}
+		if err := vtAddr(l.rtrLogical, vtPubRtr4); err != nil {
+			return err
+		}
 		var err error
 		rtrMAC, l.rtrCap, err = vtPeer(t, vtRtr, pass)
 		return err
 	})
 	in(t, l.nhNS, func() error {
 		if err := vtAddr(l.nhLogical, vtFabNH); err != nil {
+			return err
+		}
+		if err := vtAddr(l.nhLogical, vtFabNH4); err != nil {
 			return err
 		}
 		if topo.fabOnPub {
@@ -361,14 +418,27 @@ func (l *vtLab) addressing(topo vtTopo, pass *ebpf.Program) {
 		if err := vtAddr(l.fabLogical, vtFabGW); err != nil {
 			return err
 		}
+		if err := vtAddr(l.pubLogical, vtPubGW4); err != nil {
+			return err
+		}
+		if err := vtAddr(l.fabLogical, vtFabGW4); err != nil {
+			return err
+		}
 		if err := vtRoute(l.pubLogical, vtClient, vtPubRtr); err != nil {
+			return err
+		}
+		if err := vtRoute(l.pubLogical, vtClient4, vtPubRtr4); err != nil {
 			return err
 		}
 		if err := vtRoute(l.fabLogical, vtUSID, vtFabNH); err != nil {
 			return err
 		}
-		if err := vtNeigh(l.pubLogical, vtPubRtr, rtrMAC); err != nil {
-			return err
+		if !topo.coldPub {
+			for _, rtr := range []netip.Addr{vtPubRtr, vtPubRtr4} {
+				if err := vtNeigh(l.pubLogical, rtr, rtrMAC); err != nil {
+					return err
+				}
+			}
 		}
 		if !topo.coldFab {
 			if err := vtNeigh(l.fabLogical, vtFabNH, nhMAC); err != nil {
@@ -454,8 +524,13 @@ func (l *vtLab) vip(local bool) error {
 	if err := l.objs.VipTable.Put(key, backend); err != nil {
 		return err
 	}
-	return l.objs.VipAddrTable.Put(edgeprog.EdgedsrVipAddrKey{Vip: vtVIP.As16()},
-		edgeprog.EdgedsrVipAddrValue{Generation: 1})
+	for _, vip := range []netip.Addr{vtVIP, netip.AddrFrom16(vtVIP4.As16())} {
+		if err := l.objs.VipAddrTable.Put(edgeprog.EdgedsrVipAddrKey{Vip: vip.As16()},
+			edgeprog.EdgedsrVipAddrValue{Generation: 1}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (l *vtLab) attach(prog *ebpf.Program, targets []string, mode xdpmode.Mode) error {
@@ -619,6 +694,34 @@ func vtAwait(t *testing.T, fd int, marker []byte, wait time.Duration) (vtWire, b
 	return vtWire{}, false
 }
 
+// vtFrame4 builds an Ethernet, IPv4 and UDP frame to dstMAC carrying marker,
+// with a valid header checksum and a zero UDP checksum.
+func vtFrame4(dstMAC net.HardwareAddr, src, dst netip.Addr, sport, dport uint16, marker []byte) []byte {
+	f := make([]byte, 14+20+8, 14+20+8+len(marker))
+	copy(f[0:6], dstMAC)
+	copy(f[6:12], []byte{0x02, 0, 0, 0, 0, 0x99})
+	binary.BigEndian.PutUint16(f[12:14], 0x0800)
+	ip := f[14:34]
+	ip[0] = 0x45
+	binary.BigEndian.PutUint16(ip[2:4], uint16(20+8+len(marker)))
+	ip[8], ip[9] = 64, unix.IPPROTO_UDP
+	s, d := src.As4(), dst.As4()
+	copy(ip[12:16], s[:])
+	copy(ip[16:20], d[:])
+	var sum uint32
+	for i := 0; i < 20; i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(ip[i : i+2]))
+	}
+	for sum > 0xffff {
+		sum = sum&0xffff + sum>>16
+	}
+	binary.BigEndian.PutUint16(ip[10:12], ^uint16(sum))
+	binary.BigEndian.PutUint16(f[34:36], sport)
+	binary.BigEndian.PutUint16(f[36:38], dport)
+	binary.BigEndian.PutUint16(f[38:40], uint16(8+len(marker)))
+	return append(f, marker...)
+}
+
 // vtFrame builds an Ethernet, IPv6 and UDP frame to dstMAC carrying marker.
 func vtFrame(dstMAC net.HardwareAddr, src, dst netip.Addr, sport, dport uint16, marker []byte) []byte {
 	f := make([]byte, 14+40+8, 14+40+8+len(marker))
@@ -647,7 +750,8 @@ func (l *vtLab) send(n ns.NetNS, iface string, frame []byte) {
 			return err
 		}
 		defer unix.Close(fd) //nolint:errcheck // test socket
-		return unix.Sendto(fd, frame, 0, &unix.SockaddrLinklayer{Ifindex: mustIndex(iface), Protocol: vtSwap(0x86DD)})
+		proto := vtSwap(binary.BigEndian.Uint16(frame[12:14]))
+		return unix.Sendto(fd, frame, 0, &unix.SockaddrLinklayer{Ifindex: mustIndex(iface), Protocol: proto})
 	})
 }
 
@@ -669,8 +773,14 @@ func marker(label string) []byte {
 // first, and IPv6 after them.
 func wantWire(t *testing.T, what string, w vtWire, want ...uint16) {
 	t.Helper()
-	if fmt.Sprint(w.tags) != fmt.Sprint(want) || w.ether != 0x86DD {
-		t.Errorf("%s: wire tags %v then EtherType %#04x, want tags %v then 0x86dd", what, w.tags, w.ether, want)
+	wantWireType(t, what, w, 0x86DD, want...)
+}
+
+// wantWireType is wantWire for a frame of EtherType ether.
+func wantWireType(t *testing.T, what string, w vtWire, ether uint16, want ...uint16) {
+	t.Helper()
+	if fmt.Sprint(w.tags) != fmt.Sprint(want) || w.ether != ether {
+		t.Errorf("%s: wire tags %v then EtherType %#04x, want tags %v then %#04x", what, w.tags, w.ether, want, ether)
 	}
 }
 
@@ -820,6 +930,111 @@ func TestVLANTransport_ColdNeighborFallsBackInVLANContext(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestVLANTransport_ColdClientNeighborReturnFallsBack leaves the public next
+// hop, the client's router, unresolved and sends a DSR reply from the fabric,
+// for an IPv6 and an IPv4 VIP, with the public side untagged and tagged.
+// edge_return hands the first reply to the kernel with XDP_PASS, counted as a
+// fallback and not as a fib_no_neigh drop. The kernel resolves the neighbor
+// and delivers that reply to the router with exactly the public side's tag,
+// and the next reply stays in XDP.
+func TestVLANTransport_ColdClientNeighborReturnFallsBack(t *testing.T) {
+	requireRoot(t)
+	type family struct {
+		name                string
+		vip, client, router netip.Addr
+		ether               uint16
+		frame               func(net.HardwareAddr, netip.Addr, netip.Addr, uint16, uint16, []byte) []byte
+	}
+	families := []family{
+		{name: "ipv6", vip: vtVIP, client: vtClient, router: vtPubRtr, ether: 0x86DD, frame: vtFrame},
+		{name: "ipv4", vip: vtVIP4, client: vtClient4, router: vtPubRtr4, ether: 0x0800, frame: vtFrame4},
+	}
+	for modeName, mode := range vtHostModes(t) {
+		for _, topo := range []vtTopo{
+			{coldPub: true}, {coldPub: true, pubTagged: true}, {coldPub: true, pubTagged: true, fabTagged: true},
+		} {
+			for _, fam := range families {
+				name := fmt.Sprintf("%s/%s/public-tagged=%v/fabric-tagged=%v", modeName, fam.name,
+					topo.pubTagged, topo.fabTagged)
+				t.Run(name, func(t *testing.T) {
+					l := newVTLab(t, topo, mode)
+					resolved := func() bool {
+						var ok bool
+						in(t, l.gw, func() error {
+							var err error
+							ok, err = vtNeighValid(l.pubLogical, fam.router)
+							return err
+						})
+						return ok
+					}
+					if resolved() {
+						t.Fatalf("a neighbor entry for %v exists before the first reply", fam.router)
+					}
+
+					m := marker("cold-return-" + fam.name)
+					l.send(l.nh, l.nhLogical, fam.frame(l.gwFabMAC, fam.vip, fam.client, vtPort, 40005, m))
+					w, ok := vtAwait(t, l.rtrCap, m, 3*time.Second)
+					if !ok {
+						t.Fatalf("the first DSR reply never reached the unresolved client router "+
+							"(neigh_fallbacks=%d, fib_no_neigh=%d)", l.neighFallbacks(), l.drops(edgeprog.DropReasonFibNoNeigh))
+					}
+					wantWireType(t, "kernel fallback toward the client", w, fam.ether, tagsFor(topo.pubTagged, vtPubVID)...)
+					if got := l.neighFallbacks(); got != 1 {
+						t.Errorf("neigh_fallbacks after the first reply = %d, want 1", got)
+					}
+					if got := l.drops(edgeprog.DropReasonFibNoNeigh); got != 0 {
+						t.Errorf("drop_reasons[fib_no_neigh] = %d, want 0", got)
+					}
+					if !resolved() {
+						t.Fatalf("no valid neighbor entry for %v after the first reply, want one the kernel resolved", fam.router)
+					}
+
+					m = marker("warm-return-" + fam.name)
+					l.send(l.nh, l.nhLogical, fam.frame(l.gwFabMAC, fam.vip, fam.client, vtPort, 40005, m))
+					w, ok = vtAwait(t, l.rtrCap, m, 2*time.Second)
+					if !ok {
+						t.Fatalf("the second DSR reply never reached the client router")
+					}
+					wantWireType(t, "XDP return toward the client", w, fam.ether, tagsFor(topo.pubTagged, vtPubVID)...)
+					if got := l.neighFallbacks(); got != 1 {
+						t.Errorf("neigh_fallbacks after the second reply = %d, want 1: a resolved next hop stays in XDP", got)
+					}
+					for i := range edgeprog.DropReasonCount {
+						if got := l.drops(i); got != 0 {
+							t.Errorf("drop_reasons[%s] = %d, want 0", edgeprog.DropReasonNames[i], got)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// neighFallbacks sums neigh_fallbacks across CPUs.
+func (l *vtLab) neighFallbacks() uint64 {
+	l.t.Helper()
+	return vtSumPerCPU(l.t, l.objs.NeighFallbacks, 0)
+}
+
+// drops sums one drop_reasons bucket across CPUs.
+func (l *vtLab) drops(reason uint32) uint64 {
+	l.t.Helper()
+	return vtSumPerCPU(l.t, l.objs.DropReasons, reason)
+}
+
+func vtSumPerCPU(t *testing.T, m *ebpf.Map, key uint32) uint64 {
+	t.Helper()
+	var perCPU []uint64
+	if err := m.Lookup(key, &perCPU); err != nil {
+		t.Fatalf("read %s[%d]: %v", m, key, err)
+	}
+	var total uint64
+	for _, v := range perCPU {
+		total += v
+	}
+	return total
 }
 
 // TestVLANTransport_LocalDeliveryStaysOnThePublicVLAN covers same-node
