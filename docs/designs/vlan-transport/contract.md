@@ -45,7 +45,7 @@ The settings are defined in `internal/config/gateway.go:39`, `:51`, `internal/co
 Rules:
 
 1. **Explicit selection when detection is ambiguous.** Unset, `galactic-cni` and `galactic-nat` auto-detect the interfaces that carry the IPv6 default route and BGP-learned routes (`ResolveInterfaces` and `DetectUplinks`, `internal/plumbing/ebpf/attach/interfaces.go:66`, `:95`). Auto-detection cannot tell public from fabric. On an edge node whose two sides use different logical interfaces, the operator names every interface of both sides explicitly. Auto-detection stays supported where a node has one side, or where both sides share one untagged interface as they do today.
-2. **No side overwrites the other.** The public and fabric logical interfaces of one node must be different netdevices. `galactic-gateway` already refuses internal interfaces that resolve onto its public targets (`cmd/galactic-gateway/gateway.go:158`); the same rule applies to every component and to tagged sides. Two VLANs on one parent are different netdevices and are allowed (see [§6](#6-supported-topologies)).
+2. **No side overwrites the other.** The public and fabric logical interfaces of one node must be different netdevices. `galactic-gateway` already refuses internal interfaces that resolve onto its public targets (`cmd/galactic-gateway/gateway.go:158`); the same rule applies to every component and to tagged sides. Two VLANs on one parent are different netdevices and are allowed (see [§6](#6-supported-topologies)). `galactic-nat` has no public and fabric split, so for it the rule means refusing an uplink listed twice, as `sides_overlap` ([#1548](https://github.com/datum-cloud/galactic/pull/1548)).
 3. **No shared-ID assumption.** No component compares or copies a VLAN ID between sides. A side's ID is read only from its own logical interface.
 
 ## 2. Routed public adjacency
@@ -179,18 +179,25 @@ Other requirements:
 
 ### Frame handling per mode
 
-| Frame received on a side          | Untagged mode                                                 | Tagged mode                                                                  |
-| --------------------------------- | ------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| Untagged                          | Processed                                                     | Not claimed by any Galactic program; the kernel handles it as parent traffic |
-| Tagged with this side's ID        | Not claimed; the kernel handles it (no VLAN netdevice exists) | Processed                                                                    |
-| Tagged with another ID            | Not claimed                                                   | Not claimed; delivered to that VLAN's own netdevice or dropped by the kernel |
-| Priority-tagged (VLAN ID 0)       | Not claimed                                                   | Not claimed                                                                  |
-| Two tags, or 802.1ad outer tag    | Not claimed                                                   | Not claimed                                                                  |
-| Malformed tag or truncated header | Not claimed                                                   | Not claimed                                                                  |
+| Frame received on a side          | Untagged mode                                                           | Tagged mode                                                                  |
+| --------------------------------- | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Untagged                          | Processed                                                               | Not claimed by any Galactic program; the kernel handles it as parent traffic |
+| Tagged with this side's ID        | Not claimed; the kernel handles it (no VLAN netdevice exists); see note | Processed                                                                    |
+| Tagged with another ID            | Not claimed; see note                                                   | Not claimed; delivered to that VLAN's own netdevice or dropped by the kernel |
+| Priority-tagged (VLAN ID 0)       | Not claimed                                                             | Not claimed                                                                  |
+| Two tags, or 802.1ad outer tag    | Not claimed                                                             | Not claimed                                                                  |
+| Malformed tag or truncated header | Not claimed                                                             | Not claimed                                                                  |
 
 "Not claimed" means no Galactic program forwards, translates or delivers the frame to a tenant. It continues to the kernel unchanged, so unrelated trunk traffic keeps its intended path. A Galactic program never forwards a frame between the two sides at Layer 2, and never delivers a frame to a tenant with a transit tag.
 
 Other programs on the parent, such as a cluster CNI's VLAN filter, are outside this contract and can still drop a VLAN's frames there, for example until they admit a VLAN netdevice added later. `TestVLANTransport_UnrelatedVLANHostTraffic` (`internal/plumbing/ebpf/edgeattach`) shows Galactic's own hooks carry such a VLAN both ways.
+
+**Note: receive VLAN offload on an untagged side.** The two noted rows hold when the tag is in packet data. With receive VLAN offload on, a single 802.1Q tag is in skb metadata, which native XDP on the untagged side's interface cannot read. The side may then claim the frame as untagged when it is addressed to that side's VIP, shard or SID. This is accepted:
+
+- Q8 excludes any other VLAN on an untagged side's parent, so such a frame can only come from the one peer on that link.
+- It reaches only what the same peer reaches untagged, and tenant isolation is unaffected.
+
+[Acceptance row V13](acceptance.md#isolation) stays strict for a tag in packet data. A device-bound program could read the tag with `bpf_xdp_metadata_rx_vlan_tag` and close the gap. That is a possible [#1406](https://github.com/datum-cloud/galactic/issues/1406) follow-up, only if a target NIC needs it.
 
 ## 7. Ownership
 
@@ -231,7 +238,9 @@ Targets are relative to the untagged baseline that [#1401](https://github.com/da
 | Latency, p99 per direction                          | At most the untagged p99 plus 10%                         | As above                                                                                                                             |
 | Recovery after each event in [§5](#reconfiguration) | At most the untagged baseline for the same event plus 1 s | Tagging must not add a recovery step. The 1 s covers netdevice recreation and the 20 ms sampling uncertainty.                        |
 
-On a host whose mode is native, a tagged side runs its XDP hooks in generic mode, which builds an skb for every frame before the program runs. Its throughput and latency can therefore miss the targets above against a native untagged baseline, even though nothing falls back to the kernel stack. [#1405](https://github.com/datum-cloud/galactic/issues/1405) and [#1406](https://github.com/datum-cloud/galactic/issues/1406) measure that cost. A host already in generic mode, such as one with a `bnxt_en` NIC, pays nothing extra.
+On a host whose mode is native, a tagged side runs its XDP hooks in generic mode on its VLAN netdevice, which builds an skb for every frame before the program runs. Its throughput and latency may therefore miss the targets above against a native untagged baseline, even though nothing falls back to the kernel stack. This cost is accepted. A host already in generic mode, such as one with a `bnxt_en` NIC, pays nothing extra.
+
+The [lab](../../archive/benchmarks/vlan-transport-acceptance-2026-11-30.md) measured it on veth bonds in cell C4, against the earlier C1 baseline of its smoke pass: 64% to 75% of the untagged tenant throughput, 89% to 92% for NAT, and a p99 latency 9% to 17% higher. [#1406](https://github.com/datum-cloud/galactic/issues/1406) measures it on the target hardware.
 
 [#1401](https://github.com/datum-cloud/galactic/issues/1401) records the baselines. If a baseline itself fails, it is discovery evidence, not acceptance, and the target is revisited in the epic.
 
