@@ -420,9 +420,11 @@ struct {
 	__type(value, __u64);
 } drop_reasons SEC(".maps");
 
-// neigh_fallbacks counts the encapsulated packets edge_lb passed to the kernel
-// because their next hop had no neighbor entry; see push_outer_header. They
-// are not drops, so they have their own map rather than a drop_reasons bucket.
+// neigh_fallbacks counts the packets passed to the kernel because their next
+// hop had no neighbor entry: encapsulated requests from edge_lb (see
+// push_outer_header) and replies from edge_return (see return_neigh_fallback).
+// They are not drops, so they have their own map rather than a drop_reasons
+// bucket.
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
 	__uint(max_entries, 1);
@@ -700,6 +702,39 @@ static EDGE_ALWAYS_INLINE long resolve_fib_and_write_eth(void *ctx, __u32 ifinde
 	return BPF_FIB_LKUP_RET_SUCCESS;
 }
 
+static EDGE_ALWAYS_INLINE void count_neigh_fallback(void)
+{
+	__u32 key = 0;
+	__u64 *counter = bpf_map_lookup_elem(&neigh_fallbacks, &key);
+	if (counter)
+		*counter += 1;
+}
+
+// return_neigh_fallback is edge_return's verdict for a reply whose next hop has
+// no neighbor entry, as after a neighbor table flush, a link flap or a gateway
+// restart. XDP cannot start neighbor resolution, so dropping the reply would
+// repeat for every reply until something else resolved the neighbor. The reply
+// goes to the kernel instead, unmodified: the FIB lookup wrote nothing on
+// failure, and the hop limit or TTL is still the one it arrived with, for the
+// kernel's own forwarding to decrement. The kernel continues it on the
+// interface it arrived on, a tagged side's VLAN netdevice included, solicits
+// the neighbor while it queues the reply, and transmits it through the route's
+// interface, which tags it for a tagged side. Later replies find the entry and
+// stay in XDP. It is counted in neigh_fallbacks, not as a drop, and returns
+// XDP_PASS directly rather than through the dispatcher's later slots, as
+// edge_lb's fallback does: the packet is claimed.
+//
+// Unlike the XDP path, the reply crosses netfilter. Connection tracking has no
+// entry for the flow, so a reply it judges INVALID, such as a TCP SYN-ACK, is
+// dropped by a FORWARD rule that drops INVALID packets, kube-proxy's
+// KUBE-FORWARD among them. That drop costs no more than the XDP drop it
+// replaces, and other replies, which tracking takes as NEW, are delivered.
+static EDGE_ALWAYS_INLINE int return_neigh_fallback(void)
+{
+	count_neigh_fallback();
+	return XDP_PASS;
+}
+
 static EDGE_ALWAYS_INLINE void count_fib_drop(long fib_rc, struct vip_stats_value *stats)
 {
 	if (fib_rc == BPF_FIB_LKUP_RET_NO_NEIGH)
@@ -826,10 +861,7 @@ static EDGE_ALWAYS_INLINE int push_outer_header(struct xdp_md *ctx, const __u8 s
 		__builtin_memcpy(eth->h_dest, orig_eth.h_dest, sizeof(eth->h_dest));
 		__builtin_memcpy(eth->h_source, orig_eth.h_source, sizeof(eth->h_source));
 		eth->h_proto = __builtin_bswap16(EDGE_ETH_P_IPV6);
-		__u32 key = 0;
-		__u64 *counter = bpf_map_lookup_elem(&neigh_fallbacks, &key);
-		if (counter)
-			*counter += 1;
+		count_neigh_fallback();
 		return EDGE_PUSH_TO_KERNEL;
 	}
 	if (fib_rc != BPF_FIB_LKUP_RET_SUCCESS) {
@@ -1422,6 +1454,7 @@ static EDGE_ALWAYS_INLINE int edge_return_v6(struct xdp_md *ctx, struct edge_eth
 	// Claimed past this point: this node owns the source address, so every
 	// subsequent failure is a counted drop rather than a pass-through that
 	// would meet the connection-tracking drop this program exists to avoid.
+	// An unresolved next hop is not a failure; see return_neigh_fallback.
 	int has_ports = 0;
 	__be16 sport = 0;
 	struct edge_l4ports *ports = (void *) (ip6 + 1);
@@ -1449,6 +1482,8 @@ static EDGE_ALWAYS_INLINE int edge_return_v6(struct xdp_md *ctx, struct edge_eth
 	long fib_rc = resolve_fib_and_write_eth(ctx, ctx->ingress_ifindex, ip6->saddr, ip6->daddr,
 						 (__u16) (sizeof(*ip6) + __builtin_bswap16(ip6->payload_len)),
 						 eth, &egress_ifindex, 0);
+	if (fib_rc == BPF_FIB_LKUP_RET_NO_NEIGH)
+		return return_neigh_fallback();
 	if (fib_rc != BPF_FIB_LKUP_RET_SUCCESS) {
 		// Including BPF_FIB_LKUP_RET_NOT_FWDED, which covers both a
 		// locally destined reply and forwarding being disabled on this
@@ -1516,6 +1551,8 @@ static EDGE_ALWAYS_INLINE int edge_return_v4(struct xdp_md *ctx, struct edge_eth
 	__u32 egress_ifindex = 0;
 	long fib_rc = resolve_fib4_and_write_eth(ctx, ctx->ingress_ifindex, ip4->saddr, ip4->daddr,
 						  (__u16) tot_len, eth, &egress_ifindex);
+	if (fib_rc == BPF_FIB_LKUP_RET_NO_NEIGH)
+		return return_neigh_fallback();
 	if (fib_rc != BPF_FIB_LKUP_RET_SUCCESS) {
 		count_fib_drop(fib_rc, stats);
 		return XDP_DROP;
