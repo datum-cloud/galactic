@@ -364,8 +364,16 @@ also covers the ICMP errors a port-keyed match would miss; decrements the
 hop limit or TTL, the kernel no longer being there to do it, updating an
 IPv4 header checksum incrementally (RFC 1624); resolves the next hop through
 the same `bpf_fib_lookup`, `AF_INET` for an IPv4 reply; and leaves over the
-interface that lookup selected. An IPv4 reply's header is validated as
-`edge_lb` validates it before it is claimed. It is as stateless as the forward path and has no
+interface that lookup selected. A reply whose next hop has no neighbor
+entry goes to the kernel unmodified with `XDP_PASS`, as `edge_lb`'s
+fallback does, and is counted in `neigh_fallbacks`
+(`galactic_edge_neigh_fallbacks_total`), not as a drop: the kernel
+decrements the hop limit or TTL, solicits the neighbor and forwards the
+reply, tagging it for a tagged public side, and later replies stay in XDP.
+That reply crosses netfilter, so one connection tracking judges `INVALID`,
+such as a TCP SYN-ACK, still meets the `KUBE-FORWARD` drop. An IPv4
+reply's header is validated as `edge_lb` validates it before it is
+claimed. It is as stateless as the forward path and has no
 relationship to the forward half's backend choice, so a site whose two edge
 nodes take the request and the reply respectively still works — both hold
 the same `vip_addr_table` rows.
