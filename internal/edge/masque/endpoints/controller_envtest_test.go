@@ -1,17 +1,19 @@
 package endpoints
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	authv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
-	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -83,12 +85,11 @@ func TestEndpointSchemaAndPodAcknowledgments(t *testing.T) {
 	if err := admin.Update(ctx, endpoint); err != nil {
 		t.Fatal(err)
 	}
-	policy, err := os.Open(filepath.Join(root, "config", "masque", "endpoint-status-policy.yaml"))
+	rendered, err := exec.CommandContext(ctx, "kubectl", "kustomize", filepath.Join(root, "tests/manifests/masque/endpoint-access")).Output()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = policy.Close() }()
-	decoder := yaml.NewYAMLOrJSONDecoder(policy, 4096)
+	decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(rendered), 4096)
 	for {
 		var object unstructured.Unstructured
 		if err := decoder.Decode(&object); errors.Is(err, io.EOF) {
@@ -96,22 +97,41 @@ func TestEndpointSchemaAndPodAcknowledgments(t *testing.T) {
 		} else if err != nil {
 			t.Fatal(err)
 		}
+		switch object.GetKind() {
+		case "Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding", "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding":
+		default:
+			continue
+		}
 		if err := admin.Create(ctx, &object); err != nil {
 			t.Fatal(err)
 		}
 	}
-	role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: "status-test", Namespace: endpoint.Namespace},
-		Rules: []rbacv1.PolicyRule{{APIGroups: []string{galacticv1alpha1.GroupVersion.Group},
-			Resources: []string{"masqueendpoints", "masqueendpoints/status"}, Verbs: []string{"get", "update"}}}}
-	if err := admin.Create(ctx, role); err != nil {
-		t.Fatal(err)
+	check := func(identity, verb, resource, name string, allowed bool) {
+		t.Helper()
+		review := authv1.SubjectAccessReview{Spec: authv1.SubjectAccessReviewSpec{User: "system:serviceaccount:masque-system:" + identity, ResourceAttributes: &authv1.ResourceAttributes{Namespace: testNamespace, Verb: verb, Resource: resource, Name: name}}}
+		if err := admin.Create(ctx, &review); err != nil {
+			t.Fatal(err)
+		}
+		if review.Status.Allowed != allowed {
+			t.Errorf("%s %s %s/%s: allowed=%v, want %v", identity, verb, resource, name, review.Status.Allowed, allowed)
+		}
 	}
-	binding := &rbacv1.RoleBinding{ObjectMeta: role.ObjectMeta,
-		RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: role.Name},
-		Subjects: []rbacv1.Subject{{Kind: "ServiceAccount", Name: "masque-provider", Namespace: endpoint.Namespace}}}
-	binding.ResourceVersion, binding.UID = "", ""
-	if err := admin.Create(ctx, binding); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{"first-tls", "other-provider-tls", "masque-authority-tls", "masque-authority-root", "grant-record"} {
+		check("masque-provider", "get", "secrets", name, name == "first-tls")
+	}
+	for _, resource := range []string{"secrets", "configmaps"} {
+		for _, verb := range []string{"list", "watch"} {
+			check("masque-provider", verb, resource, "", false)
+		}
+	}
+	for _, name := range []string{FenceName("first.connect.example"), FenceName("other.connect.example"), "ledger"} {
+		check("masque-provider", "get", "configmaps", name, name == FenceName("first.connect.example"))
+		for _, verb := range []string{"create", "update", "patch", "delete"} {
+			check("masque-provider", verb, "configmaps", name, false)
+		}
+		for _, verb := range []string{"get", "create", "update"} {
+			check("masque-authority", verb, "configmaps", name, true)
+		}
 	}
 	providerConfig := rest.CopyConfig(config)
 	providerConfig.Impersonate = rest.ImpersonationConfig{UserName: "system:serviceaccount:masque-system:masque-provider",

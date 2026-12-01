@@ -216,6 +216,15 @@ func TestRegistryStalenessStopsSessions(t *testing.T) {
 	<-stopped
 }
 
+func authorityFences(controller *Controller) *FenceController {
+	return &FenceController{Client: controller.Client, Namespace: controller.Namespace, Provider: controller.Provider}
+}
+
+func syncBoth(ctx context.Context, controller *Controller) error {
+	_ = authorityFences(controller).Sync(ctx)
+	return controller.Sync(ctx)
+}
+
 func testController(t *testing.T, objects ...client.Object) *Controller {
 	t.Helper()
 	scheme := runtime.NewScheme()
@@ -253,6 +262,12 @@ func TestControllerFencesRemovalAndRecreation(t *testing.T) {
 	if err := controller.Sync(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if controller.Prepared() {
+		t.Fatal("provider accepted a registration without a trusted fence")
+	}
+	if err := syncBoth(ctx, controller); err != nil {
+		t.Fatal(err)
+	}
 	var observed galacticv1alpha1.MASQUEEndpoint
 	if err := controller.Client.Get(ctx, client.ObjectKeyFromObject(endpoint), &observed); err != nil {
 		t.Fatal(err)
@@ -267,7 +282,7 @@ func TestControllerFencesRemovalAndRecreation(t *testing.T) {
 	if err := controller.Client.Update(ctx, &observed); err != nil {
 		t.Fatal(err)
 	}
-	if err := controller.Sync(ctx); err != nil {
+	if err := syncBoth(ctx, controller); err != nil {
 		t.Fatal(err)
 	}
 	if err := controller.Client.Get(ctx, client.ObjectKeyFromObject(endpoint), &observed); err != nil {
@@ -279,7 +294,7 @@ func TestControllerFencesRemovalAndRecreation(t *testing.T) {
 	if err := controller.Client.Delete(ctx, &observed); err != nil {
 		t.Fatal(err)
 	}
-	if err := controller.Sync(ctx); err != nil {
+	if err := syncBoth(ctx, controller); err != nil {
 		t.Fatal(err)
 	}
 	endpoint.ResourceVersion = ""
@@ -288,7 +303,7 @@ func TestControllerFencesRemovalAndRecreation(t *testing.T) {
 		t.Fatal(err)
 	}
 	controller.Registry = NewRegistry()
-	if err := controller.Sync(ctx); err != nil {
+	if err := syncBoth(ctx, controller); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := controller.Registry.Resolve(request(endpoint.Spec)); err == nil {
@@ -301,7 +316,7 @@ func TestControllerFencesRemovalAndRecreation(t *testing.T) {
 	if err := controller.Client.Update(ctx, &observed); err != nil {
 		t.Fatal(err)
 	}
-	if err := controller.Sync(ctx); err != nil {
+	if err := syncBoth(ctx, controller); err != nil {
 		t.Fatal(err)
 	}
 	_, release, err := controller.Registry.Resolve(request(endpoint.Spec))
@@ -315,7 +330,7 @@ func TestControllerMissingSecretAndFailedRenewal(t *testing.T) {
 	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
 	controller := testController(t, endpoint, secret)
 	ctx := context.Background()
-	if err := controller.Sync(ctx); err != nil {
+	if err := syncBoth(ctx, controller); err != nil {
 		t.Fatal(err)
 	}
 	var updated galacticv1alpha1.MASQUEEndpoint
@@ -327,7 +342,7 @@ func TestControllerMissingSecretAndFailedRenewal(t *testing.T) {
 	if err := controller.Client.Update(ctx, &updated); err != nil {
 		t.Fatal(err)
 	}
-	if err := controller.Sync(ctx); err != nil {
+	if err := syncBoth(ctx, controller); err != nil {
 		t.Fatal(err)
 	}
 	if current, ok := controller.Registry.Current(endpoint.Spec.Hostname); !ok || current.Revision != 1 {
@@ -342,7 +357,7 @@ func TestControllerMissingSecretAndFailedRenewal(t *testing.T) {
 	if err := controller.Client.Delete(ctx, secret); err != nil {
 		t.Fatal(err)
 	}
-	if err := controller.Sync(ctx); err != nil {
+	if err := syncBoth(ctx, controller); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := controller.Registry.Current(endpoint.Spec.Hostname); ok {
@@ -354,7 +369,7 @@ func TestControllerPendingVersionedSecretRetainsValidatedCertificate(t *testing.
 	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
 	controller := testController(t, endpoint, secret)
 	ctx := t.Context()
-	if err := controller.Sync(ctx); err != nil {
+	if err := syncBoth(ctx, controller); err != nil {
 		t.Fatal(err)
 	}
 	var updated galacticv1alpha1.MASQUEEndpoint
@@ -368,7 +383,7 @@ func TestControllerPendingVersionedSecretRetainsValidatedCertificate(t *testing.
 	}
 	now := time.Now().Add(MaxStaleness / 2)
 	controller.Registry.now = func() time.Time { return now }
-	if err := controller.Sync(ctx); err != nil {
+	if err := syncBoth(ctx, controller); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(MaxStaleness / 2)
@@ -379,7 +394,7 @@ func TestControllerPendingVersionedSecretRetainsValidatedCertificate(t *testing.
 	if err := controller.Client.Delete(ctx, secret); err != nil {
 		t.Fatal(err)
 	}
-	if err := controller.Sync(ctx); err != nil {
+	if err := syncBoth(ctx, controller); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := controller.Registry.Current(endpoint.Spec.Hostname); ok {
@@ -396,13 +411,13 @@ func TestControllerDuplicateRegistrationsFailClosed(t *testing.T) {
 			duplicate.Spec.Provider = "other"
 		}
 		controller := testController(t, endpoint, secret)
-		if err := controller.Sync(t.Context()); err != nil {
+		if err := syncBoth(t.Context(), controller); err != nil {
 			t.Fatal(err)
 		}
 		if err := controller.Client.Create(t.Context(), duplicate); err != nil {
 			t.Fatal(err)
 		}
-		if err := controller.Sync(t.Context()); err != nil {
+		if err := syncBoth(t.Context(), controller); err != nil {
 			t.Fatal(err)
 		}
 		if _, ok := controller.Registry.Current(endpoint.Spec.Hostname); ok {
@@ -482,16 +497,16 @@ func TestLegacyRegistryIsNotAFallback(t *testing.T) {
 func TestFenceMissedRecreationAndNameReuse(t *testing.T) {
 	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
 	controller := testController(t, endpoint, secret)
-	if err := controller.Sync(t.Context()); err != nil {
+	if err := syncBoth(t.Context(), controller); err != nil {
 		t.Fatal(err)
 	}
 	recreated := endpoint.DeepCopy()
 	recreated.UID = "new-incarnation"
-	if err := controller.fence(t.Context(), recreated, false); err == nil {
+	if err := authorityFences(controller).fence(t.Context(), recreated, false); err == nil {
 		t.Fatal("same revision recreated registration accepted")
 	}
 	recreated.Spec.Revision++
-	if err := controller.fence(t.Context(), recreated, false); err != nil {
+	if err := authorityFences(controller).fence(t.Context(), recreated, false); err != nil {
 		t.Fatal(err)
 	}
 	current, revoked, err := GrantRevision(t.Context(), controller.Client, endpoint.Namespace, endpoint.Spec.Hostname)
@@ -500,12 +515,12 @@ func TestFenceMissedRecreationAndNameReuse(t *testing.T) {
 	}
 	changedHost := recreated.DeepCopy()
 	changedHost.Spec.Hostname = "different.connect.example"
-	if err := controller.fence(t.Context(), changedHost, false); err == nil {
+	if err := authorityFences(controller).fence(t.Context(), changedHost, false); err == nil {
 		t.Fatal("same registration name changed its reserved hostname")
 	}
 	recreated.Name = "different-name"
 	recreated.Spec.Revision++
-	if err := controller.fence(t.Context(), recreated, false); err == nil {
+	if err := authorityFences(controller).fence(t.Context(), recreated, false); err == nil {
 		t.Fatal("different registration stole reserved hostname")
 	}
 }
@@ -541,16 +556,16 @@ func TestLegacyPlacementFencePreservesRevocations(t *testing.T) {
 			if err := controller.Client.Create(t.Context(), config); err != nil {
 				t.Fatal(err)
 			}
-			if err := controller.fence(t.Context(), endpoint, false); (err != nil) != removed {
+			if err := authorityFences(controller).fence(t.Context(), endpoint, false); (err != nil) != removed {
 				t.Fatalf("same revision legacy fence: removed=%v err=%v", removed, err)
 			}
 			stale := endpoint.DeepCopy()
 			stale.Spec.Revision--
-			if err := controller.fence(t.Context(), stale, false); err == nil {
+			if err := authorityFences(controller).fence(t.Context(), stale, false); err == nil {
 				t.Fatal("legacy fence allowed revision rollback")
 			}
 			endpoint.Spec.Revision++
-			if err := controller.fence(t.Context(), endpoint, false); err != nil {
+			if err := authorityFences(controller).fence(t.Context(), endpoint, false); err != nil {
 				t.Fatal(err)
 			}
 			current, revoked, err := GrantRevision(t.Context(), controller.Client, endpoint.Namespace, endpoint.Spec.Hostname)
@@ -648,7 +663,7 @@ func TestIndependentProvidersInOneControlPlane(t *testing.T) {
 	other := &Controller{Client: controller.Client, Registry: NewRegistry(), Namespace: testNamespace,
 		Provider: second.Spec.Provider, PodUID: instance.Spec.PodUID}
 	for _, candidate := range []*Controller{controller, other} {
-		if err := candidate.Sync(t.Context()); err != nil {
+		if err := syncBoth(t.Context(), candidate); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -680,7 +695,7 @@ func TestIndependentProvidersInOneControlPlane(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, candidate := range []*Controller{controller, other} {
-		if err := candidate.Sync(t.Context()); err != nil {
+		if err := syncBoth(t.Context(), candidate); err != nil {
 			t.Fatal(err)
 		}
 	}

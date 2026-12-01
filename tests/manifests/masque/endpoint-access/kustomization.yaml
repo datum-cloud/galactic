@@ -1,0 +1,21 @@
+resources:
+  - ../../../../config/masque
+patches:
+  - target:
+      kind: Role
+      name: masque-endpoints
+    patch: |-
+      - op: add
+        path: /rules/-
+        value:
+          apiGroups: [""]
+          resources: [secrets]
+          resourceNames: [first-tls]
+          verbs: [get]
+      - op: add
+        path: /rules/-
+        value:
+          apiGroups: [""]
+          resources: [configmaps]
+          resourceNames: [masque-endpoint-80abed5d3f652179eaf4aea09cf6754c510b5878d50e972ac0362901032756b4]
+          verbs: [get]

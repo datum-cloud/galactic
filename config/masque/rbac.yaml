@@ -27,12 +27,6 @@ rules:
   - apiGroups: [galactic.datumapis.com]
     resources: [masqueendpoints/status]
     verbs: [get, update, patch]
-  - apiGroups: [""]
-    resources: [secrets]
-    verbs: [get]
-  - apiGroups: [""]
-    resources: [configmaps]
-    verbs: [get, list, create, update]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

@@ -60,74 +60,6 @@ func SameIdentity(first, second galacticv1alpha1.MASQUEEndpointSpec) bool {
 	return first.Hostname == second.Hostname && first.Provider == second.Provider
 }
 
-func (controller *Controller) fence(
-	ctx context.Context, endpoint *galacticv1alpha1.MASQUEEndpoint, removed bool,
-) error {
-	spec := endpoint.Spec
-	var retained corev1.ConfigMapList
-	if err := controller.Client.List(ctx, &retained, client.InNamespace(controller.Namespace),
-		client.HasLabels{FenceLabel}); err != nil {
-		return err
-	}
-	for _, config := range retained.Items {
-		var previous Fence
-		if err := json.Unmarshal([]byte(config.Data["fence.json"]), &previous); err != nil {
-			return err
-		}
-		if previous.Name == endpoint.Name && !SameIdentity(previous.Spec, spec) {
-			return errors.New("registration name is reserved for another endpoint identity")
-		}
-	}
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		key := client.ObjectKey{Namespace: controller.Namespace, Name: FenceName(spec.Hostname)}
-		var config corev1.ConfigMap
-		err := controller.Client.Get(ctx, key, &config)
-		missing := apierrors.IsNotFound(err)
-		var revokedRevision int64
-		if err != nil && !missing {
-			return err
-		}
-		if !missing {
-			var previous Fence
-			if err := json.Unmarshal([]byte(config.Data["fence.json"]), &previous); err != nil {
-				return err
-			}
-			revokedRevision = previous.RevokedRevision
-			if previous.Name != endpoint.Name || !SameIdentity(previous.Spec, spec) || spec.Revision < previous.Spec.Revision ||
-				(spec.Revision == previous.Spec.Revision && (spec != previous.Spec || previous.Removed && !removed ||
-					previous.ObjectUID != string(endpoint.UID))) {
-				return errors.New("obsolete or conflicting endpoint revision")
-			}
-			if previous.ObjectUID != string(endpoint.UID) {
-				revokedRevision = previous.Spec.Revision
-			}
-			if previous.Spec == spec && previous.Removed == removed {
-				return nil
-			}
-		} else {
-			config.ObjectMeta = metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name,
-				Labels: map[string]string{FenceLabel: controller.Provider}}
-		}
-		if removed || !spec.Enabled {
-			revokedRevision = spec.Revision
-		}
-		encoded, err := json.Marshal(Fence{Name: endpoint.Name, ObjectUID: string(endpoint.UID), Spec: spec,
-			Removed: removed, RevokedRevision: revokedRevision})
-		if err != nil {
-			return err
-		}
-		config.Data = map[string]string{"fence.json": string(encoded)}
-		if missing {
-			err = controller.Client.Create(ctx, &config)
-			if apierrors.IsAlreadyExists(err) {
-				return apierrors.NewConflict(corev1.Resource("configmaps"), key.Name, err)
-			}
-			return err
-		}
-		return controller.Client.Update(ctx, &config)
-	})
-}
-
 func GrantRevision(ctx context.Context, reader client.Reader, namespace, hostname string) (int64, int64, error) {
 	var config corev1.ConfigMap
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: FenceName(hostname)}, &config); err != nil {
@@ -163,11 +95,6 @@ func (controller *Controller) Sync(ctx context.Context) error {
 	if err := controller.Client.List(ctx, &endpoints, client.InNamespace(controller.Namespace)); err != nil {
 		return err
 	}
-	var fences corev1.ConfigMapList
-	if err := controller.Client.List(ctx, &fences, client.InNamespace(controller.Namespace),
-		client.MatchingLabels{FenceLabel: controller.Provider}); err != nil {
-		return err
-	}
 	seen := map[string]bool{}
 	hostnames := map[string]int{}
 
@@ -188,7 +115,7 @@ func (controller *Controller) Sync(ctx context.Context) error {
 			applyErr = errors.New("duplicate endpoint identity or hostname")
 		}
 		if applyErr == nil {
-			applyErr = controller.fence(ctx, &endpoint, !endpoint.DeletionTimestamp.IsZero())
+			applyErr = acceptedFence(ctx, controller.Client, &endpoint)
 		}
 		if applyErr != nil || !spec.Enabled || !endpoint.DeletionTimestamp.IsZero() {
 			controller.Registry.Remove(spec.Hostname)
@@ -200,21 +127,7 @@ func (controller *Controller) Sync(ctx context.Context) error {
 		}
 		ready = ready && applyErr == nil
 	}
-	for _, config := range fences.Items {
-		var previous Fence
-		if err := json.Unmarshal([]byte(config.Data["fence.json"]), &previous); err != nil {
-			failures = append(failures, err)
-			continue
-		}
-		if !seen[previous.Spec.Hostname] {
-			controller.Registry.Remove(previous.Spec.Hostname)
-			if err := controller.fence(ctx, &galacticv1alpha1.MASQUEEndpoint{
-				ObjectMeta: metav1.ObjectMeta{Namespace: controller.Namespace, Name: previous.Name,
-					UID: types.UID(previous.ObjectUID)}, Spec: previous.Spec}, true); err != nil {
-				failures = append(failures, err)
-			}
-		}
-	}
+	controller.Registry.removeAbsent(seen)
 	if ready && len(failures) == 0 && prepared.epoch == controller.transportEpoch.Load() &&
 		(controller.Ready == nil || controller.Ready()) {
 		prepared.checked = time.Now()
@@ -421,20 +334,27 @@ func Resolve(ctx context.Context, reader client.Reader, namespace, provider stri
 			return nil, errors.New("duplicate hostname")
 		}
 	}
-	var config corev1.ConfigMap
-	key := client.ObjectKey{Namespace: namespace, Name: FenceName(endpoint.Spec.Hostname)}
-	if err := reader.Get(ctx, key, &config); err != nil {
+	if err := acceptedFence(ctx, reader, &endpoint); err != nil {
 		return nil, err
+	}
+	return &endpoint, nil
+}
+
+func acceptedFence(ctx context.Context, reader client.Reader, endpoint *galacticv1alpha1.MASQUEEndpoint) error {
+	var config corev1.ConfigMap
+	key := client.ObjectKey{Namespace: endpoint.Namespace, Name: FenceName(endpoint.Spec.Hostname)}
+	if err := reader.Get(ctx, key, &config); err != nil {
+		return err
 	}
 	var fence Fence
 	if err := json.Unmarshal([]byte(config.Data["fence.json"]), &fence); err != nil {
-		return nil, err
+		return err
 	}
-	if fence.Removed || fence.Name != endpoint.Name || fence.ObjectUID != string(endpoint.UID) ||
+	if fence.Removed != !endpoint.DeletionTimestamp.IsZero() || fence.Name != endpoint.Name || fence.ObjectUID != string(endpoint.UID) ||
 		fence.Spec != endpoint.Spec {
-		return nil, errors.New("endpoint revision not accepted")
+		return errors.New("endpoint revision not accepted")
 	}
-	return &endpoint, nil
+	return nil
 }
 
 func sameLease(current, previous *coordinationv1.Lease) bool {

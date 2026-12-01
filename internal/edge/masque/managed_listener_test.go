@@ -187,6 +187,10 @@ func testManagedPublicListener(t *testing.T, address string) {
 	}
 	synchronize := func() {
 		t.Helper()
+		fences := endpoints.FenceController{Client: cell, Namespace: testNS, Provider: coreProvider}
+		if err := fences.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		if err := controller.Sync(t.Context()); err != nil {
 			t.Fatal(err)
 		}

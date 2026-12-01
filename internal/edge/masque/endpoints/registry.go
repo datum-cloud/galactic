@@ -170,6 +170,22 @@ func (registry *Registry) Apply(endpoint *galacticv1alpha1.MASQUEEndpoint, secre
 	return nil
 }
 
+func (registry *Registry) removeAbsent(seen map[string]bool) {
+	registry.mutation.Lock()
+	defer registry.mutation.Unlock()
+	registry.mu.Lock()
+	var absent []string
+	for hostname := range registry.entries {
+		if !seen[hostname] {
+			absent = append(absent, hostname)
+		}
+	}
+	registry.mu.Unlock()
+	for _, hostname := range absent {
+		registry.remove(hostname)
+	}
+}
+
 func (registry *Registry) Remove(hostname string) {
 	registry.mutation.Lock()
 	defer registry.mutation.Unlock()

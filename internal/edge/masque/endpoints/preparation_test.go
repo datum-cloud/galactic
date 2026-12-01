@@ -18,7 +18,7 @@ func TestPrepareRequiresCurrentTransportAndRegistrations(t *testing.T) {
 	controller.Ready = func() bool { return serving }
 	synchronize := func() {
 		t.Helper()
-		if err := controller.Sync(t.Context()); err != nil {
+		if err := syncBoth(t.Context(), controller); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -78,13 +78,13 @@ func TestPrepareRequiresCurrentTransportAndRegistrations(t *testing.T) {
 func TestPrepareRejectsUnappliedCertificate(t *testing.T) {
 	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
 	controller := testController(t, endpoint, secret)
-	if err := controller.Sync(t.Context()); err != nil {
+	if err := syncBoth(t.Context(), controller); err != nil {
 		t.Fatal(err)
 	}
 	if err := controller.Client.Delete(t.Context(), secret); err != nil {
 		t.Fatal(err)
 	}
-	if err := controller.Sync(t.Context()); err != nil {
+	if err := syncBoth(t.Context(), controller); err != nil {
 		t.Fatal(err)
 	}
 	if err := controller.Prepare(t.Context()); err == nil {
@@ -95,7 +95,7 @@ func TestPrepareRejectsUnappliedCertificate(t *testing.T) {
 func TestPrepareDoesNotWaitForHungEndpointDrain(t *testing.T) {
 	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
 	controller := testController(t, endpoint, secret)
-	if err := controller.Sync(t.Context()); err != nil {
+	if err := syncBoth(t.Context(), controller); err != nil {
 		t.Fatal(err)
 	}
 	requestCtx, releaseRequest, err := controller.Registry.Resolve(request(endpoint.Spec))
@@ -115,7 +115,7 @@ func TestPrepareDoesNotWaitForHungEndpointDrain(t *testing.T) {
 		t.Fatal(err)
 	}
 	drained := make(chan error, 1)
-	go func() { drained <- controller.Sync(t.Context()) }()
+	go func() { drained <- syncBoth(t.Context(), controller) }()
 	select {
 	case <-requestCtx.Done():
 	case <-time.After(time.Second):
@@ -166,7 +166,7 @@ func TestPrepareDoesNotWaitForHungEndpointDrain(t *testing.T) {
 func TestPrepareDoesNotWaitForExpiredHandler(t *testing.T) {
 	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
 	controller := testController(t, endpoint, secret)
-	if err := controller.Sync(t.Context()); err != nil {
+	if err := syncBoth(t.Context(), controller); err != nil {
 		t.Fatal(err)
 	}
 	requestCtx, releaseRequest, err := controller.Registry.Resolve(request(endpoint.Spec))
@@ -204,7 +204,7 @@ func TestPrepareDoesNotWaitForExpiredHandler(t *testing.T) {
 func TestDisableAcknowledgesWithoutReadyTransport(t *testing.T) {
 	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
 	controller := testController(t, endpoint, secret)
-	if err := controller.Sync(t.Context()); err != nil {
+	if err := syncBoth(t.Context(), controller); err != nil {
 		t.Fatal(err)
 	}
 	controller.Ready = func() bool { return false }
@@ -217,7 +217,7 @@ func TestDisableAcknowledgesWithoutReadyTransport(t *testing.T) {
 	if err := controller.Client.Update(t.Context(), &updated); err != nil {
 		t.Fatal(err)
 	}
-	if err := controller.Sync(t.Context()); err != nil {
+	if err := syncBoth(t.Context(), controller); err != nil {
 		t.Fatal(err)
 	}
 	if err := controller.Client.Get(t.Context(), client.ObjectKeyFromObject(endpoint), &updated); err != nil {

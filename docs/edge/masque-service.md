@@ -89,6 +89,16 @@ checks the named registration certificate reference, exact fingerprint, matching
 key, SAN hostname and validity. Runtime trusts the authorized delivery writer;
 external probes must verify public WebPKI trust and packet reachability.
 
+The base provider Role cannot read any Secrets or ConfigMaps. For each provider,
+trusted provisioning grants `get` by exact `resourceNames` for its delivered
+TLS Secrets and hostname fences only, as in the [rendered overlay fixture](../../tests/manifests/masque/endpoint-access/kustomization.yaml).
+Use a separately bound Role per provider. Derive this allowlist from trusted
+delivery inventory, not a registration's requested Secret name. Never grant
+collection reads or ConfigMap writes. During rotation authorize both Secret
+names until the new revision is acknowledged. For upgrades, stage these named
+grants and the new authority before switching providers and removing old RBAC;
+the old provider binding must no longer grant broad access after rollout.
+
 ### Bounded legacy coexistence
 
 `--managed-endpoints` alone is exclusive: it replaces the file certificate and
@@ -192,7 +202,7 @@ them. External DNS, WebPKI, H3/H2 and forwarding probes remain necessary.
 
 Disable at a new revision and wait for all relevant instances' stopped
 acknowledgments before deleting registrations and delivered Secrets. The
-provider retains `masque-endpoint-<sha256(hostname)>` ConfigMaps labeled
+grant authority retains `masque-endpoint-<sha256(hostname)>` ConfigMaps labeled
 `masque.galactic.datumapis.com/endpoint-fence=<provider>` without owner references.
 The hash is lowercase hex SHA-256 of canonical hostname bytes only; the
 registration namespace scopes the ConfigMap. The fence privately binds the
