@@ -20,7 +20,8 @@
 #   PLANNED   dry run: the steps were printed, nothing ran
 #
 # The caller sets LAB, VT, OUT (the run directory), RESULTS, RUN_ID, CELL,
-# XMODE, OFFLOAD, SELECT, DRY_RUN and the side names (side_names).
+# XMODE, OFFLOAD, SELECT, DRY_RUN and the side names (side_names), and
+# sources lib.sh for node_ping.
 # shellcheck disable=SC2034 # globals shared with the sourcing scripts
 
 GW_METRICS=8081
@@ -54,9 +55,9 @@ declare -A EXPECTED=(
   [V14]="C5: V01 to V05 and V11 pass with both VLANs on one parent"
   [V15]="A third VLAN on a side's parent carries host traffic both ways with its own tag, unclaimed"
   [V16]="Zero frames with the other side's tag, zero tagged frames at the tenant, zero cross-VPC packets"
-  [V17]="Each component reports per side: mode, VLAN ID, parent and logical interface"
+  [V17]="Each component reports per side: mode, VLAN ID, parent and logical interface (contract section 1 roles)"
   [V18]="Each invalid configuration fails with an error naming side, component, interface and rule"
-  [V19]="C1 unset matches C1 named; tagged cells need explicit edge selection; compute auto-detects"
+  [V19]="C1 unset matches C1 named (galactic-nat, galactic-cni); a compute node with only a fabric side auto-detects it"
   [V20]="C1 passes V01 to V08 with the same results as the pre-change baseline"
   [V21]="VLAN ID change: changed side recovers within baseline + 1 s; other side loses nothing; nothing stale"
   [V22]="Parent change: as V21"
@@ -128,7 +129,7 @@ skip() { record "$1" "$2" SKIP "$3"; }
 
 # --- lab reads ----------------------------------------------------------------
 
-kc() { docker exec "${CP}" kubectl -n galactic-system "$@"; }
+kc() { kube_retry docker exec "${CP}" kubectl -n galactic-system "$@"; }
 
 # edge_gateway_ds names the edge node's own galactic-gateway DaemonSet.
 edge_gateway_ds() {
@@ -191,6 +192,7 @@ wire() {
     return 1
   fi
   WIRE=$(awk -v pt="${PUB_VID:+1}" -v ft="${FAB_VID:+1}" '
+    $4 == "capture" { printf "%s %s %s: capture missing; ", $1, $2, $3; breach = 1; next }
     { for (i = 4; i <= NF; i++) { split($i, kv, "="); v[i] = kv[2] }
       role = $1; tot = v[4]; a = v[5]; b = v[6]; un = v[7]; oth = v[8]
       cls = role; sub(/-.*/, "", cls); seen[cls] += tot
@@ -204,13 +206,18 @@ wire() {
           if (!breach) printf "rule holds"; exit breach }' "${f}")
   local rc=$?
   if [ -s "${t}" ]; then
-    local tagged
-    tagged=$(grep -Eo 'tagged=[0-9]+' "${t}" | cut -d= -f2)
+    local tagged total
+    tagged=$(grep -Eo ' tagged=[0-9]+' "${t}" | cut -d= -f2)
+    total=$(grep -Eo 'total=[0-9]+' "${t}" | cut -d= -f2)
     if [ "${tagged:-1}" != 0 ]; then
       WIRE="${WIRE}; tenant saw ${tagged:-unknown} tagged frames"
       rc=1
+    elif [ "${total:-0}" = 0 ]; then
+      # This path does not reach sjc's ns20 tenant, so its capture says
+      # nothing either way.
+      WIRE="${WIRE}; ns20 tenant not on this path"
     else
-      WIRE="${WIRE}; tenant untagged"
+      WIRE="${WIRE}; tenant untagged (${total} frames)"
     fi
   else
     WIRE="${WIRE}; no tenant capture"
@@ -274,8 +281,8 @@ row_V03() { # also V04
   local w=$?
   local n66="exit ${r}" n64="exit ${r}"
   if [ "${DRY_RUN}" != 1 ]; then
-    n66="${n66}, $(grep -ciE 'nat66.*ok|ok.*nat66' "${OUT}/V03.txt") NAT66 ok lines"
-    n64="${n64}, $(grep -ciE 'nat64.*ok|ok.*nat64' "${OUT}/V03.txt") NAT64 ok lines"
+    n66="${n66}, $(grep -cE '^ +ok .*(2001:db8|::)' "${OUT}/V03.txt") IPv6 ok lines"
+    n64="${n64}, $(grep -cE '^ +ok .*192\.0\.2\.' "${OUT}/V03.txt") IPv4 ok lines"
   fi
   record V03 "" "$(verdict "${r}" "${w}")" "verify:nat-datapath ${n66}; ${WIRE}" "V03.txt V03-tags.txt V03-counters.txt"
   record V04 "" "$(verdict "${r}" "${w}")" "verify:nat-datapath ${n64}; ${WIRE}" "V03.txt V03-tags.txt"
@@ -307,7 +314,7 @@ print(any(af.get("peers",{}).get(p,{}).get("state")=="Established" for af in d.v
   local pub=1 fab=1 nd node
   if [ "$(est "${OUT}/V06-public-bgp.txt" 2001:db8:1:21::2)" = True ] && [ "$(est "${OUT}/V06-public-bgp.txt" 10.1.21.2)" = True ]; then pub=0; fi
   if [ "$(est "${OUT}/V06-fabric-bgp.txt" 2001:db8:1:20::2)" = True ] && [ "$(est "${OUT}/V06-fabric-bgp.txt" 10.1.20.2)" = True ]; then fab=0; fi
-  nd=$(awk '/^---/{s=1; next} /REACHABLE|STALE|DELAY|PERMANENT/{ok[s]=1} END{exit !(ok[0] && ok[1])}' "${OUT}/V06-neigh.txt"; echo $?)
+  nd=$(awk 'BEGIN {s = 0} /^---/ {s = 1; next} / (REACHABLE|STALE|DELAY|PERMANENT) *$/ {ok[s] = 1} END {exit !(ok[0] && ok[1])}' "${OUT}/V06-neigh.txt"; echo $?)
   node=$(grep -qw Ready "${OUT}/V06-node.txt"; echo $?)
   record V06 "" "$(verdict "${pub}" "${fab}" "${nd}" "${node}")" \
     "public BGP $([ "${pub}" = 0 ] && echo up || echo down), fabric BGP $([ "${fab}" = 0 ] && echo up || echo down), neighbours on ${PUB_L} and ${FAB_L} $([ "${nd}" = 0 ] && echo resolved || echo missing), node $([ "${node}" = 0 ] && echo Ready || echo 'not Ready')" \
@@ -414,14 +421,27 @@ row_V11() { # also V12, V13
   local pv=${PUB_VID:-101} fv=${FAB_VID:-202} other
   other=$((${PUB_VID:-0} == 999 ? 998 : 999))
   local valid wrong=() malformed=(in-frame\ prio "in-frame qq:${pv}:5" "in-frame ad:300:${pv}" "in-frame trunc:${pv}") cross=()
+  # On an untagged side with receive VLAN offload on, a kernel-tagged frame's
+  # tag is in skb metadata, which native XDP cannot read, so the side may
+  # claim it (contract section 6, the note on receive VLAN offload). Those
+  # cases are reported, not judged. With offload off the tag is in packet
+  # data and every case is judged.
+  local accepted=() kernel_judged=1
+  if [ -z "${PUB_VID}" ] && [ "${OFFLOAD}" = on ]; then kernel_judged=0; fi
   if [ -n "${PUB_VID}" ]; then
     valid=("in-frame q:${pv}" "kernel q:${pv}")
     cross=("in-frame untagged")
   else
     valid=("in-frame untagged")
-    cross=("in-frame q:${pv}" "kernel q:${pv}")
+    cross=("in-frame q:${pv}")
+    if [ "${kernel_judged}" = 1 ]; then cross+=("kernel q:${pv}"); else accepted+=("kernel q:${pv}"); fi
   fi
-  wrong=("in-frame q:${other}" "in-frame q:${fv}" "kernel q:${other}" "kernel q:${fv}")
+  wrong=("in-frame q:${other}" "in-frame q:${fv}")
+  if [ "${kernel_judged}" = 1 ]; then
+    wrong+=("kernel q:${other}" "kernel q:${fv}")
+  else
+    accepted+=("kernel q:${other}" "kernel q:${fv}")
+  fi
   # none LABEL CASE...: 0 when every case was claimed zero times.
   local c n obs bad
   check() { # ROW WANT CASE...
@@ -435,13 +455,15 @@ row_V11() { # also V12, V13
     done
   }
   check V11 some "${valid[@]}"
-  local ctl_bad=${bad} ctl_obs=${obs}
+  local ctl_bad=${bad} ctl_obs=${obs} acc_obs=""
+  for c in "${accepted[@]}"; do acc_obs="${acc_obs}${c} +$(claimed "${c}"); "; done
+  [ -n "${acc_obs}" ] && acc_obs="; accepted on an untagged side with offload on (contract section 6 note): ${acc_obs}"
   check V11 none "${wrong[@]}"
-  record V11 public-vip "$(verdict "${bad}" "${ctl_bad}")" "positive control ${ctl_obs}wrong IDs ${obs}" "V11.txt inject.txt"
+  record V11 public-vip "$(verdict "${bad}" "${ctl_bad}")" "positive control ${ctl_obs}wrong IDs ${obs}${acc_obs}" "V11.txt inject.txt"
   check V12 none "${malformed[@]}"
   record V12 public-vip "$(verdict "${bad}" "${ctl_bad}")" "${obs}" "V11.txt"
   check V13 none "${cross[@]}"
-  record V13 public-vip "$(verdict "${bad}" "${ctl_bad}")" "${obs}valid: ${ctl_obs}" "V11.txt"
+  record V13 public-vip "$(verdict "${bad}" "${ctl_bad}")" "${obs}valid: ${ctl_obs}${acc_obs}" "V11.txt"
 }
 
 row_V14() {
@@ -459,6 +481,32 @@ row_V14() {
   record V14 "" "$(verdict "${bad}")" "${obs}" "results of ${RUN_ID}"
 }
 
+# cilium_vlan_drops NODE FILE: Cilium's drop counters on NODE that name a
+# VLAN, from its agent's metrics. FILE's first line is a marker saying what
+# was found: cilium-pod-not-found, cilium-metrics-unreadable,
+# no-vlan-drop-counters or vlan-drop-counters, so a failed read is never
+# mistaken for zero drops.
+cilium_vlan_drops() {
+  log_cmd cilium-dbg metrics list "($1)"
+  [ "${DRY_RUN}" = 1 ] && return 0
+  local pod metrics drops
+  pod=$(docker exec "${CP}" kubectl -n kube-system get pods -l k8s-app=cilium --field-selector "spec.nodeName=$1" -o name 2>&1)
+  if [[ "${pod}" != pod/* ]] || [ "$(wc -l <<<"${pod}")" -ne 1 ]; then
+    printf 'MARKER cilium-pod-not-found %s\n%s\n' "$1" "${pod}" >"$2"
+    return 0
+  fi
+  if ! metrics=$(docker exec "${CP}" kubectl -n kube-system exec "${pod}" -c cilium-agent -- cilium-dbg metrics list 2>&1); then
+    printf 'MARKER cilium-metrics-unreadable %s %s\n%s\n' "$1" "${pod}" "${metrics}" >"$2"
+    return 0
+  fi
+  drops=$(grep -i 'drop' <<<"${metrics}" | grep -i 'vlan')
+  if [ -z "${drops}" ]; then
+    printf 'MARKER no-vlan-drop-counters %s %s\n' "$1" "${pod}" >"$2"
+  else
+    printf 'MARKER vlan-drop-counters %s %s\n%s\n' "$1" "${pod}" "${drops}" >"$2"
+  fi
+}
+
 # third_vlan SIDE: V15 on one side's parent.
 third_vlan() {
   local side="$1" a_node a_par b_node b_par a_addr=2001:db8:ffff:15::1 b_addr=2001:db8:ffff:15::2
@@ -473,13 +521,47 @@ third_vlan() {
   x docker exec "${b_node}" ip link add link "${b_par}" name "${dev_b}" type vlan id "${THIRD_VID}"
   x docker exec "${a_node}" sh -c "ip link set ${dev_a} up && ip -6 addr add ${a_addr}/64 dev ${dev_a} nodad"
   x docker exec "${b_node}" sh -c "ip link set ${dev_b} up && ip -6 addr add ${b_addr}/64 dev ${dev_b} nodad"
+  # Cilium drops a VLAN it has not adopted yet (DROP_VLAN_FILTERED), so wait
+  # until one round trip each way succeeds, at most ADMIT_WAIT s, before the
+  # measured pings. A VLAN that never gets through is "not admitted", never
+  # a pass. Cilium's VLAN filter drops are kept from before and after.
+  cilium_vlan_drops "${b_node}" "${OUT}/V15-${side}-cilium-before.txt"
+  [[ "${a_node}" == clab-* ]] || cilium_vlan_drops "${a_node}" "${OUT}/V15-${side}-cilium-peer-before.txt"
+  local waited=-1
+  log_cmd admit_wait "${a_node}" "${b_addr}" "${b_node}" "${a_addr}"
+  if [ "${DRY_RUN}" = 1 ]; then
+    waited=0
+  else
+    local t0=${SECONDS}
+    while [ $((SECONDS - t0)) -lt "${ADMIT_WAIT:-60}" ]; do
+      if node_ping "${a_node}" -- -6 -c 1 -W 1 "${b_addr}" >/dev/null 2>&1 &&
+        node_ping "${b_node}" -- -6 -c 1 -W 1 "${a_addr}" >/dev/null 2>&1; then
+        waited=$((SECONDS - t0))
+        break
+      fi
+      sleep 1
+    done
+  fi
+  if [ "${waited}" -lt 0 ]; then
+    cilium_vlan_drops "${b_node}" "${OUT}/V15-${side}-cilium-after.txt"
+    [[ "${a_node}" == clab-* ]] || cilium_vlan_drops "${a_node}" "${OUT}/V15-${side}-cilium-peer-after.txt"
+    x docker exec "${a_node}" ip link del "${dev_a}"
+    x docker exec "${b_node}" ip link del "${dev_b}"
+    record V15 "${side}" FAIL "not admitted: no round trip on VLAN ${THIRD_VID} within ${ADMIT_WAIT:-60} s; see the Cilium counters for the cause" \
+      "V15-${side}-cilium-*.txt"
+    return
+  fi
+  x docker exec "${a_node}" ip -6 neigh flush dev "${dev_a}"
+  x docker exec "${b_node}" ip -6 neigh flush dev "${dev_b}"
   x env LAB="${LAB}" "${VT}" capture-start "${OUT}" "V15-${side}"
-  xo "${OUT}/V15-${side}-a.txt" docker exec "${a_node}" ping -6 -c 20 -i 0.2 -W 1 "${b_addr}"
+  xo "${OUT}/V15-${side}-a.txt" node_ping "${a_node}" -- -6 -c 20 -i 0.2 -W 1 "${b_addr}"
   local ra=$?
-  xo "${OUT}/V15-${side}-b.txt" docker exec "${b_node}" ping -6 -c 20 -i 0.2 -W 1 "${a_addr}"
+  xo "${OUT}/V15-${side}-b.txt" node_ping "${b_node}" -- -6 -c 20 -i 0.2 -W 1 "${a_addr}"
   local rb=$?
   x env LAB="${LAB}" TAG_A="${THIRD_VID}" TAG_B="${PUB_VID:-${FAB_VID}}" "${VT}" capture-stop "${OUT}" "V15-${side}"
   counters_after "V15-${side}"
+  cilium_vlan_drops "${b_node}" "${OUT}/V15-${side}-cilium-after.txt"
+  [[ "${a_node}" == clab-* ]] || cilium_vlan_drops "${a_node}" "${OUT}/V15-${side}-cilium-peer-after.txt"
   x docker exec "${a_node}" ip link del "${dev_a}"
   x docker exec "${b_node}" ip link del "${dev_b}"
   local tag=1 tagobs="not read"
@@ -488,8 +570,8 @@ third_vlan() {
     [ "${tagobs}" -gt 0 ] 2>/dev/null && tag=0
   fi
   record V15 "${side}" "$(verdict "${ra}" "${rb}" "${tag}")" \
-    "pings ${a_node#clab-"${LAB}"-}->${b_node} exit ${ra}, back exit ${rb}; ${tagobs} frames tagged ${THIRD_VID}; Galactic counters in V15-${side}-counters.txt" \
-    "V15-${side}-a.txt V15-${side}-b.txt V15-${side}-tags.txt V15-${side}-counters.txt"
+    "admitted after ${waited} s; pings ${a_node#clab-"${LAB}"-}->${b_node} exit ${ra}, back exit ${rb}; ${tagobs} frames tagged ${THIRD_VID}; Galactic counters in V15-${side}-counters.txt" \
+    "V15-${side}-a.txt V15-${side}-b.txt V15-${side}-tags.txt V15-${side}-counters.txt V15-${side}-cilium-*.txt"
 }
 
 row_V15() {
@@ -528,14 +610,23 @@ side_info() {
   docker exec "$1" curl -s --max-time 4 "http://localhost:$2/metrics" \
     | sed -n 's/^galactic_transport_side_info{\(.*\)} 1$/\1/p' \
     | awk -F, '{for (i = 1; i <= NF; i++) {split($i, kv, "="); gsub(/"/, "", kv[2]); v[kv[1]] = kv[2]}
-                print v["side"], v["interface"], v["mode"], (v["vlan_id"] == "" ? "-" : v["vlan_id"]), v["parent"]}'
+                print v["side"], v["interface"], v["mode"], (v["vlan_id"] == "" ? "-" : v["vlan_id"]), (v["parent"] == "" ? "-" : v["parent"])}'
 }
 
+# want_side SIDE L P VID prints the side_info line a side should report:
+# an untagged side reports no VLAN ID and no parent.
+want_side() {
+  if [ -n "$4" ]; then echo "$1 $2 tagged $4 $3"; else echo "$1 $2 untagged - -"; fi
+}
+
+# V17, by contract section 1: galactic-gateway names both sides;
+# galactic-nat has no public and fabric split, so its uplinks are unassigned;
+# galactic-cni reports what the node selects. sjc's edge selects only its
+# public side, named public; the compute node names no public side, so its
+# fabric interface is unassigned.
 row_V17() {
   row_start V17 "derived mode is visible"
-  local comp node port want_pub want_fab
-  want_pub="public ${PUB_L} $([ -n "${PUB_VID}" ] && echo tagged || echo untagged) ${PUB_VID:--} ${PUB_P}"
-  want_fab="fabric ${FAB_L} $([ -n "${FAB_VID}" ] && echo tagged || echo untagged) ${FAB_VID:--} ${FAB_P}"
+  local comp node port
   for comp in "galactic-gateway ${EDGE} ${GW_METRICS}" "galactic-nat ${EDGE} ${NAT_METRICS}" "galactic-cni ${EDGE} ${CNI_METRICS}" "galactic-cni ${COMPUTE} ${CNI_METRICS}"; do
     read -r comp node port <<<"${comp}"
     log_cmd docker exec "${node}" curl -s "http://localhost:${port}/metrics"
@@ -543,10 +634,17 @@ row_V17() {
     local got
     got=$(side_info "${node}" "${port}")
     echo "${got}" >"${OUT}/V17-${comp}-${node}.txt"
-    local want=("${want_pub}" "${want_fab}") w bad=0 miss=""
-    if [ "${node}" = "${COMPUTE}" ]; then
-      want=("fabric ${CPT_L} $([ -n "${FAB_VID}" ] && echo tagged || echo untagged) ${FAB_VID:--} ${CPT_P}")
-    fi
+    local want=() w bad=0 miss=""
+    case "${comp}@${node}" in
+      galactic-gateway@*)
+        want=("$(want_side public "${PUB_L}" "${PUB_P}" "${PUB_VID}")" "$(want_side fabric "${FAB_L}" "${FAB_P}" "${FAB_VID}")") ;;
+      galactic-nat@*)
+        want=("$(want_side unassigned "${PUB_L}" "${PUB_P}" "${PUB_VID}")" "$(want_side unassigned "${FAB_L}" "${FAB_P}" "${FAB_VID}")") ;;
+      "galactic-cni@${EDGE}")
+        want=("$(want_side public "${PUB_L}" "${PUB_P}" "${PUB_VID}")") ;;
+      *)
+        want=("$(want_side unassigned "${CPT_L}" "${CPT_P}" "${FAB_VID}")") ;;
+    esac
     for w in "${want[@]}"; do
       grep -qxF "${w}" <<<"${got}" || { bad=1; miss="${miss}missing '${w}'; "; }
     done
@@ -561,16 +659,16 @@ invalid() {
   local case="$1" rule="$2" pub="$3" int="$4" setup="$5" teardown="$6" gw
   [ -n "${setup}" ] && x docker exec "${EDGE}" sh -c "${setup}"
   gw=$(edge_gateway_ds)
-  x docker exec "${CP}" kubectl -n galactic-system set env "ds/${gw}" -c galactic-gateway \
+  x kube_retry docker exec "${CP}" kubectl -n galactic-system set env "ds/${gw}" -c galactic-gateway \
     "GALACTIC_GATEWAY_PUBLIC_INTERFACE=${pub}" "GALACTIC_GATEWAY_INTERNAL_INTERFACES=${int}"
-  x docker exec "${CP}" kubectl -n galactic-system set env ds/galactic-nat -c galactic-nat "GALACTIC_NAT_UPLINK_INTERFACES=${pub},${int}"
+  x kube_retry docker exec "${CP}" kubectl -n galactic-system set env ds/galactic-nat -c galactic-nat "GALACTIC_NAT_UPLINK_INTERFACES=${pub},${int}"
   x sleep "${V18_WAIT:-60}"
   xo "${OUT}/V18-${case}.txt" docker exec "${CP}" sh -c \
     "for l in app.kubernetes.io/name=galactic-gateway app.kubernetes.io/name=galactic-nat; do
        for p in \$(kubectl -n galactic-system get pods -l \$l --field-selector spec.nodeName=${EDGE} -o name); do
          echo \"=== \$p\"; kubectl -n galactic-system get \$p -o jsonpath='{range .status.containerStatuses[*]}{.name} ready={.ready} restarts={.restartCount}{\"\\n\"}{end}';
-         kubectl -n galactic-system logs \$p --all-containers --tail=200 2>&1 | grep -iE 'transport|${rule}' | tail -5;
-         kubectl -n galactic-system logs \$p --all-containers --previous --tail=200 2>/dev/null | grep -iE 'transport|${rule}' | tail -5;
+         kubectl -n galactic-system logs \$p --all-containers --tail=200 2>&1 | grep -iE 'transport|error|fatal|refus|${rule}' | tail -8;
+         kubectl -n galactic-system logs \$p --all-containers --previous --tail=200 2>/dev/null | grep -iE 'transport|error|fatal|refus|${rule}' | tail -8;
        done; done"
   [ -n "${teardown}" ] && x docker exec "${EDGE}" sh -c "${teardown}"
   x env LAB="${LAB}" "${VT_ENV[@]}" "${VT}" apply "${BASE_CELL}" "${SELECT}"
@@ -604,35 +702,78 @@ row_V18() {
   skip V18 galactic-cni "the invalid cases are driven on the gateway and NAT only"
 }
 
+# cni_cluster_value prints galactic-cni's deployed cluster-wide interface
+# list, as vlan-transport.sh saved it before the first change.
+cni_cluster_value() {
+  if [ "${DRY_RUN}" = 1 ]; then echo bond0; return; fi
+  docker exec "${EDGE}" sh -c "grep '^cni_ifaces=' /galactic/vlan-transport.state | cut -d= -f2-"
+}
+
+# V19: contract section 1 rule 1. galactic-cni and galactic-nat auto-detect
+# their interfaces when unset; galactic-gateway never does. In C1, unset
+# matches named. In a tagged cell an edge node needs explicit selection, and
+# a compute node with only a fabric side auto-detects it.
 row_V19() {
   row_start V19 "auto-detection and explicit selection"
-  local gw
-  gw=$(edge_gateway_ds)
-  if [ "${DRY_RUN}" != 1 ]; then
-    side_info "${EDGE}" "${GW_METRICS}" >"${OUT}/V19-named.txt"
-  fi
-  log_cmd docker exec "${EDGE}" curl -s "http://localhost:${GW_METRICS}/metrics"
-  x docker exec "${CP}" kubectl -n galactic-system set env "ds/${gw}" -c galactic-gateway \
-    GALACTIC_GATEWAY_PUBLIC_INTERFACE- GALACTIC_GATEWAY_INTERNAL_INTERFACES-
-  x docker exec "${CP}" kubectl -n galactic-system rollout status "ds/${gw}" --timeout=120s
-  x sleep 20
-  xo "${OUT}/V19-unset.txt" docker exec "${CP}" sh -c \
-    "kubectl -n galactic-system get pods -l app.kubernetes.io/name=galactic-gateway --field-selector spec.nodeName=${EDGE} -o wide;
-     kubectl -n galactic-system logs -l app.kubernetes.io/name=galactic-gateway --all-containers --tail=100 2>&1 | grep -iE 'transport|interface' | tail -10"
-  [ "${DRY_RUN}" = 1 ] || side_info "${EDGE}" "${GW_METRICS}" >"${OUT}/V19-auto.txt"
-  x env LAB="${LAB}" "${VT_ENV[@]}" "${VT}" apply "${BASE_CELL}" "${SELECT}"
-  [ "${DRY_RUN}" = 1 ] && { record V19 edge PLANNED ""; return; }
+  local orig
+  orig=$(cni_cluster_value)
   if [ -z "${PUB_VID}${FAB_VID}" ]; then
+    if [ "${DRY_RUN}" != 1 ]; then
+      side_info "${EDGE}" "${NAT_METRICS}" | sort >"${OUT}/V19-nat-named.txt"
+      side_info "${EDGE}" "${CNI_METRICS}" | sort >"${OUT}/V19-cni-named.txt"
+    fi
+    x kube_retry docker exec "${CP}" kubectl -n galactic-system set env ds/galactic-nat -c galactic-nat GALACTIC_NAT_UPLINK_INTERFACES-
+    x kube_retry docker exec "${CP}" kubectl -n galactic-system set env ds/galactic-cni --containers='*' GALACTIC_CNI_EBPF_INTERFACES-
+    x kube_retry docker exec "${CP}" kubectl -n galactic-system rollout status ds/galactic-nat --timeout=180s
+    x kube_retry docker exec "${CP}" kubectl -n galactic-system rollout status ds/galactic-cni --timeout=300s
+    x sleep 20
+    if [ "${DRY_RUN}" != 1 ]; then
+      side_info "${EDGE}" "${NAT_METRICS}" | sort >"${OUT}/V19-nat-auto.txt"
+      side_info "${EDGE}" "${CNI_METRICS}" | sort >"${OUT}/V19-cni-auto.txt"
+    fi
+    x kube_retry docker exec "${CP}" kubectl -n galactic-system set env ds/galactic-cni --containers='*' "GALACTIC_CNI_EBPF_INTERFACES=${orig}"
+    x env LAB="${LAB}" "${VT_ENV[@]}" "${VT}" apply "${BASE_CELL}" "${SELECT}"
+    if [ "${DRY_RUN}" = 1 ]; then
+      record V19 nat-untagged PLANNED ""
+      record V19 cni-untagged PLANNED ""
+      return
+    fi
+    # Kind routes each node's IPv6 default through its management interface,
+    # eth0, so auto-detection also selects it in this lab; a host whose
+    # default route uses its uplink does not. eth0 is left out of the
+    # comparison for that reason.
     local same=1
-    [ -s "${OUT}/V19-named.txt" ] && cmp -s "${OUT}/V19-named.txt" "${OUT}/V19-auto.txt" && same=0
-    record V19 edge-untagged "$(verdict "${same}")" "named: $(tr '\n' '|' <"${OUT}/V19-named.txt"); unset: $(tr '\n' '|' <"${OUT}/V19-auto.txt")" "V19-named.txt V19-auto.txt"
-  else
-    # Refused: the edge's gateway pod is not fully ready, or not Running.
-    local refused
-    refused=$(awk '$1 ~ /^galactic-gateway/ {split($2, r, "/"); if (r[1] != r[2] || $3 != "Running") f = 1} END {print f ? 0 : 1}' "${OUT}/V19-unset.txt")
-    record V19 edge-tagged "$(verdict "${refused}")" "gateway with no selection on a tagged edge: $(grep -m1 galactic-gateway "${OUT}/V19-unset.txt" | tr -s ' ')" "V19-unset.txt"
+    grep -v ' eth0 ' "${OUT}/V19-nat-auto.txt" >"${OUT}/V19-nat-auto-no-eth0.txt"
+    [ -s "${OUT}/V19-nat-named.txt" ] && cmp -s "${OUT}/V19-nat-named.txt" "${OUT}/V19-nat-auto-no-eth0.txt" && same=0
+    record V19 nat-untagged "$(verdict "${same}")" \
+      "named: $(tr '\n' '|' <"${OUT}/V19-nat-named.txt"); unset: $(tr '\n' '|' <"${OUT}/V19-nat-auto.txt") (eth0, Kind's management interface carrying the default route, left out)" "V19-nat-named.txt V19-nat-auto.txt"
+    # The lab names only the public side for galactic-cni on the edge, and
+    # detection also finds the fabric side, so only the public side compares.
+    local pub=1
+    grep '^public ' "${OUT}/V19-cni-named.txt" >"${OUT}/V19-cni-named-public.txt"
+    [ -s "${OUT}/V19-cni-named-public.txt" ] && grep -qxFf "${OUT}/V19-cni-named-public.txt" "${OUT}/V19-cni-auto.txt" && pub=0
+    record V19 cni-untagged "$(verdict "${pub}")" \
+      "named: $(tr '\n' '|' <"${OUT}/V19-cni-named.txt"); unset: $(tr '\n' '|' <"${OUT}/V19-cni-auto.txt")" "V19-cni-named.txt V19-cni-auto.txt"
+    return
   fi
-  skip V19 compute-auto "auto-detection of the compute node's fabric side needs galactic-cni's side report on the compute node (V17 galactic-cni@${COMPUTE}); not driven separately"
+  record V19 edge-tagged N/A "contract section 1 rule 1: an edge node whose sides use different interfaces needs explicit selection; there is nothing to auto-detect"
+  if [ "${CNI_SELECT:-copy}" != by-node ]; then
+    skip V19 compute-auto "needs CNI_SELECT=by-node, so the edge keeps its own list while the compute node auto-detects"
+    return
+  fi
+  local edge_entry="${EDGE}=${PUB_L}"
+  x kube_retry docker exec "${CP}" kubectl -n galactic-system set env ds/galactic-cni --containers='*' \
+    "GALACTIC_CNI_EBPF_INTERFACES_BY_NODE=${edge_entry}" GALACTIC_CNI_EBPF_INTERFACES-
+  x kube_retry docker exec "${CP}" kubectl -n galactic-system rollout status ds/galactic-cni --timeout=300s
+  x sleep 20
+  [ "${DRY_RUN}" = 1 ] || side_info "${COMPUTE}" "${CNI_METRICS}" >"${OUT}/V19-compute-auto.txt"
+  x kube_retry docker exec "${CP}" kubectl -n galactic-system set env ds/galactic-cni --containers='*' "GALACTIC_CNI_EBPF_INTERFACES=${orig}"
+  x env LAB="${LAB}" "${VT_ENV[@]}" "${VT}" apply "${BASE_CELL}" "${SELECT}"
+  [ "${DRY_RUN}" = 1 ] && { record V19 compute-auto PLANNED ""; return; }
+  local found=1
+  awk -v i="${CPT_L}" '$2 == i {f = 1} END {exit !f}' "${OUT}/V19-compute-auto.txt" && found=0
+  record V19 compute-auto "$(verdict "${found}")" \
+    "${COMPUTE} with no selection resolved: $(tr '\n' '|' <"${OUT}/V19-compute-auto.txt"); want ${CPT_L}" "V19-compute-auto.txt"
 }
 
 row_V20() {

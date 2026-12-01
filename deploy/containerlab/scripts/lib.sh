@@ -99,9 +99,9 @@ apply_xdp_mode() {
     -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | grep -E '^galactic-(nat|gateway-.+)$')
   for ds in "${daemonsets[@]}"; do
     if [ -z "${mode}" ] || [ "${mode}" = auto ]; then
-      docker exec "${node}" kubectl -n galactic-system set env "daemonset/${ds}" -c 'galactic-*' GALACTIC_XDP_MODE-
+      kube_retry docker exec "${node}" kubectl -n galactic-system set env "daemonset/${ds}" -c 'galactic-*' GALACTIC_XDP_MODE-
     else
-      docker exec "${node}" kubectl -n galactic-system set env "daemonset/${ds}" -c 'galactic-*' \
+      kube_retry docker exec "${node}" kubectl -n galactic-system set env "daemonset/${ds}" -c 'galactic-*' \
         "GALACTIC_XDP_MODE=${mode}"
     fi
   done
@@ -191,5 +191,48 @@ pick_port() {
     [ -n "${PORTS_USED[${p}]:-}" ] || break
   done
   PORTS_USED[${p}]=1
+  # shellcheck disable=SC2034 # read by the scripts that source this file
   PORT_PICKED=${p}
+}
+
+# PROBE_IMAGE: the netshoot release galactic-debug builds on. The Kind node
+# image has no ping, so node_ping runs one from it in the node's network
+# namespace.
+PROBE_IMAGE=${PROBE_IMAGE:-nicolaka/netshoot:v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70}
+
+# node_ping NODE [NAME] -- PING_ARGS...: ping from NODE's network namespace.
+# Transit routers (clab-*) have busybox ping; Kind nodes borrow PROBE_IMAGE's,
+# in a container named NAME when given, so a caller can stop it with
+# `docker kill -s INT NAME`.
+node_ping() {
+  local node="$1" name=""
+  shift
+  if [ "$1" != -- ]; then name="$1"; shift; fi
+  shift
+  case "${node}" in
+    clab-*) docker exec "${node}" ping "$@" ;;
+    *) docker run --rm ${name:+--name "${name}"} --network "container:${node}" "${PROBE_IMAGE}" ping "$@" ;;
+  esac
+}
+
+# kube_retry CMD...: run a kubectl command, retrying up to five times in all
+# while it fails with "etcdserver: request timed out", which a loaded host
+# produces during rollouts. Any other failure returns at once. Its stdout
+# and stderr pass through unchanged and apart, from the last attempt.
+kube_retry() {
+  local i rc out err
+  out=$(mktemp) err=$(mktemp)
+  for i in 1 2 3 4 5; do
+    "$@" >"${out}" 2>"${err}"
+    rc=$?
+    if [ "${rc}" -eq 0 ] || ! grep -q 'etcdserver: request timed out' "${err}"; then
+      break
+    fi
+    echo "kube_retry: etcd timed out (attempt ${i} of 5): $*" >&2
+    sleep 5
+  done
+  cat "${out}"
+  cat "${err}" >&2
+  rm -f "${out}" "${err}"
+  return "${rc}"
 }
