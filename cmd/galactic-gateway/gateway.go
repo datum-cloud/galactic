@@ -298,23 +298,19 @@ func installGateway(
 	for _, target := range append(slices.Clone(targets), returnTargets...) {
 		coverage.configured[target] = true
 	}
-	var missing []string
+	var publicMissing, returnMissing []string
 	if publicSet != nil {
-		missing = publicSet.reconcile(ctx, targets)
+		publicMissing = publicSet.reconcile(ctx, targets)
 	}
 	if returnSet != nil {
-		missing = append(missing, returnSet.reconcile(ctx, returnTargets)...)
+		returnMissing = returnSet.reconcile(ctx, returnTargets)
 	}
-	coverage.set(missing)
-	// Only once the selected interfaces are covered: a hook an earlier
-	// process left on an interface this one no longer selects, such as a
-	// bond member after the side moved to a VLAN netdevice, comes off.
-	if publicSet != nil {
-		publicSet.retire(ctx, targets)
-	}
-	if returnSet != nil {
-		returnSet.retire(ctx, returnTargets)
-	}
+	coverage.set(append(slices.Clone(publicMissing), returnMissing...))
+	// A hook an earlier process left on an interface this one no longer
+	// selects, such as a bond member after the side moved to a VLAN
+	// netdevice, comes off once the side's new targets are all covered.
+	retireCovered(ctx, publicSet, targets, publicMissing)
+	retireCovered(ctx, returnSet, returnTargets, returnMissing)
 	// A side that broke a rule since the check above turns readiness off, as
 	// a later re-resolution would.
 	if invalid, _ := syncVLANEgress(objs.VlanEgress, publicInterface, internalInterfaces); invalid != nil {
@@ -743,24 +739,30 @@ func resyncTargets(ctx context.Context, publicInterface string, internalInterfac
 
 	// A target whose forwarding sysctls failed is left out of the set and
 	// counted missing; configure retries it on the next pass.
-	var missing []string
+	var publicMissing, returnMissing []string
 	if publicSet != nil {
 		ready := coverage.configure(targets)
-		missing = append(publicSet.reconcile(ctx, ready), uncovered(targets, ready)...)
+		publicMissing = append(publicSet.reconcile(ctx, ready), uncovered(targets, ready)...)
 	}
 	if returnSet != nil {
 		ready := coverage.configure(returnTargets)
-		missing = append(missing, returnSet.reconcile(ctx, ready)...)
-		missing = append(missing, uncovered(returnTargets, ready)...)
+		returnMissing = append(returnSet.reconcile(ctx, ready), uncovered(returnTargets, ready)...)
 	}
-	coverage.set(dedupe(missing))
-	if publicSet != nil {
-		publicSet.retire(ctx, targets)
-	}
-	if returnSet != nil {
-		returnSet.retire(ctx, returnTargets)
-	}
+	coverage.set(dedupe(append(slices.Clone(publicMissing), returnMissing...)))
+	retireCovered(ctx, publicSet, targets, publicMissing)
+	retireCovered(ctx, returnSet, returnTargets, returnMissing)
 	ipv4.track(append(slices.Clone(targets), returnTargets...))
+}
+
+// retireCovered takes set's program off every interface outside targets, but
+// only once missing, the targets set does not cover, is empty, so an old hook
+// never comes off while the new selection still lacks one. A nil set is
+// skipped.
+func retireCovered(ctx context.Context, set targetSet, targets, missing []string) {
+	if set == nil || len(missing) > 0 {
+		return
+	}
+	set.retire(ctx, targets)
 }
 
 // dedupe drops repeated names, keeping the first of each.
