@@ -276,6 +276,9 @@ func installGateway(
 		abandon()
 		return err
 	}
+	if returnSet != nil {
+		returnSet = &neighFallbackSet{targetSet: returnSet, neigh: edgeattach.NewNeighSet(objs.EdgeReturnNeigh)}
+	}
 	metrics.MustRegister(edgemetrics.NewCollectorFromObjects(objs, attribution))
 
 	// A redirect the kernel fails after edge_lb or edge_return has returned
@@ -382,6 +385,54 @@ func (s directSet) reconcile(_ context.Context, targets []string) []string {
 }
 
 func (s directSet) retire(_ context.Context, targets []string) []string { return s.Retire(targets) }
+
+// neighFallbackSet is the return set with edge_return_neigh kept on TC ingress
+// of the same targets, in either attach mode: edge_return hands a reply whose
+// next hop is unresolved to the kernel, and edge_return_neigh delivers it
+// before netfilter can drop it as INVALID (see edgedsr.c). A target it cannot
+// attach to is not reported missing, since edge_return still runs there and
+// only those replies take the kernel's forwarding path. It is logged instead,
+// once for each change in the failure.
+type neighFallbackSet struct {
+	targetSet
+	neigh *edgeattach.NeighSet
+
+	mu      sync.Mutex
+	lastErr string
+}
+
+func (s *neighFallbackSet) reconcile(ctx context.Context, targets []string) []string {
+	missing := s.targetSet.reconcile(ctx, targets)
+	s.follow(targets)
+	return missing
+}
+
+func (s *neighFallbackSet) retire(ctx context.Context, targets []string) []string {
+	pending := s.targetSet.retire(ctx, targets)
+	s.follow(targets)
+	return pending
+}
+
+func (s *neighFallbackSet) follow(targets []string) {
+	failed, err := s.neigh.Reconcile(targets)
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if msg == s.lastErr {
+		return
+	}
+	s.lastErr = msg
+	if err != nil {
+		slog.Warn("Cannot attach the edge gateway's cold-neighbor return path; a reply to a client whose "+
+			"next hop is unresolved takes the kernel's forwarding path there, where a rule dropping "+
+			"conntrack INVALID packets drops TCP SYN-ACK, FIN and RST replies", "interfaces", failed, "err", err)
+		return
+	}
+	slog.Info("Edge gateway cold-neighbor return path attached", "interfaces", targets)
+}
 
 type dispatchSet struct{ *xdpattach.DispatchSet }
 
