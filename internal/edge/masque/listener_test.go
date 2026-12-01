@@ -17,9 +17,12 @@ import (
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/provider"
@@ -388,6 +391,73 @@ func TestListenerDraining(t *testing.T) {
 	}
 	lh.a.setLease(nil)
 	lh.settle("AwaitingLease")
+}
+
+func TestManagedListenerRequiresPersistedWithdrawalBeforeBind(t *testing.T) {
+	resource := schema.GroupResource{Group: "galactic.datumapis.com", Resource: "edgeattachments"}
+	for _, test := range []struct {
+		name     string
+		failure  error
+		attempts int
+	}{
+		{name: "forbidden", failure: apierrors.NewForbidden(resource, "listener", errors.New("denied")), attempts: 1},
+		{name: "conflicts", failure: apierrors.NewConflict(resource, "listener", errors.New("changed")), attempts: 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			harness := newHarness(t)
+			attachment := &galacticv1alpha1.EdgeAttachment{ObjectMeta: metav1.ObjectMeta{
+				Namespace: testNS, Name: "listener", Generation: 1,
+			}}
+			meta.SetStatusCondition(&attachment.Status.Conditions, metav1.Condition{
+				Type: galacticv1alpha1.EdgeAttachmentReady, Status: metav1.ConditionTrue,
+				Reason: "Serving", ObservedGeneration: 1,
+			})
+			if err := harness.c.Create(t.Context(), attachment); err != nil {
+				t.Fatal(err)
+			}
+			failWrites, attempts, listens := true, 0, 0
+			wrapped := interceptor.NewClient(harness.c.(client.WithWatch), interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, underlying client.Client, subResource string,
+					object client.Object, options ...client.SubResourceUpdateOption) error {
+					attempts++
+					if failWrites {
+						return test.failure
+					}
+					return underlying.SubResource(subResource).Update(ctx, object, options...)
+				},
+			})
+			listenErr := errors.New("test listen reached")
+			listener := &Listener{a: &Adapter{cfg: Config{Client: wrapped}}, cfg: ListenerConfig{
+				Prepare: func(context.Context) error { return nil },
+				Listen: func(context.Context, string, netip.Addr, uint16, uint16) (net.PacketConn, net.Listener, error) {
+					listens++
+					return nil, nil, listenErr
+				},
+			}}
+			if err := listener.bind(t.Context(), attachment, netip.MustParseAddr(listenerAddr)); !errors.Is(err, test.failure) {
+				t.Fatalf("bind error = %v, want status write failure", err)
+			}
+			if listens != 0 || attempts != test.attempts {
+				t.Fatalf("Listen calls=%d status attempts=%d, want 0 and %d", listens, attempts, test.attempts)
+			}
+			if err := harness.c.Get(t.Context(), client.ObjectKeyFromObject(attachment), attachment); err != nil {
+				t.Fatal(err)
+			}
+			if !meta.IsStatusConditionTrue(attachment.Status.Conditions, galacticv1alpha1.EdgeAttachmentReady) {
+				t.Fatal("failed update changed persisted Ready condition")
+			}
+			failWrites = false
+			if err := listener.bind(t.Context(), attachment, netip.MustParseAddr(listenerAddr)); !errors.Is(err, listenErr) {
+				t.Fatalf("retry bind error = %v, want Listen call", err)
+			}
+			if err := harness.c.Get(t.Context(), client.ObjectKeyFromObject(attachment), attachment); err != nil {
+				t.Fatal(err)
+			}
+			if listens != 1 || !meta.IsStatusConditionFalse(attachment.Status.Conditions, galacticv1alpha1.EdgeAttachmentReady) {
+				t.Fatal("Listen must run only after Ready=False is persisted")
+			}
+		})
+	}
 }
 
 func TestListenerPreparationBeforeReadyAndAfterRebind(t *testing.T) {

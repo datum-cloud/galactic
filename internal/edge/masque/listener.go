@@ -460,7 +460,8 @@ func (l *Listener) bind(ctx context.Context, att *galacticv1alpha1.EdgeAttachmen
 		return nil
 	}
 	if l.cfg.Prepare != nil {
-		if err := l.a.setReady(ctx, att, false, "EndpointsNotReady", "preparing a new managed listener binding"); err != nil {
+		if err := l.a.updateReady(ctx, att, false, "EndpointsNotReady",
+			"preparing a new managed listener binding"); err != nil {
 			return err
 		}
 	}

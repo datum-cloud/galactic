@@ -526,8 +526,9 @@ deadline; `Draining=True` alone does not establish new-flow exclusion. When the
 the pod deletes the attachment to the old one and creates a new one. `/readyz`
 also needs the listener to be serving.
 
-In managed mode, each new binding is reported not Ready before opening its
-sockets. The independent endpoint controller loads all registrations and
+In managed mode, each new binding must persist `Ready=False` before opening its
+sockets. A rejected status write or exhausted conflict retry prevents binding;
+shutdown still reports not Ready on a best-effort basis. The independent endpoint controller loads all registrations and
 certificates and acknowledges them only while the instance lease and the actual
 transport are ready. Before publishing attachment `Ready=True`, the listener
 checks a completed synchronization for that binding, compares the current desired
