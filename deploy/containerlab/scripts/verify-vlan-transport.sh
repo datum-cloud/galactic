@@ -34,6 +34,8 @@
 #                untagged baselines, so a rerun of a tagged cell's V09 or
 #                V21 to V28 compares against them.
 #   --out        output directory; default /tmp/vlan-transport-<UTC time>.
+#   ADMIT_WAIT   (environment) seconds V15 waits for Cilium to admit its
+#                third VLAN before measuring; default 60.
 #   --skip-cell  CELL=REASON, repeatable: record every row of CELL as SKIP
 #                with REASON instead of running it, for a missing prerequisite.
 #
@@ -155,6 +157,7 @@ meta csum "${CSUM}"
 meta cni_select "${CNI_SELECT}"
 meta alt_ids "${ALT_PUB_VID}/${ALT_FAB_VID}"
 meta third_vid "${THIRD_VID}"
+meta admit_wait "${ADMIT_WAIT:-60}"
 meta lab "${LAB}"
 meta pre_change "${PRE_CHANGE:-none}"
 meta host_kernel "$(uname -r)"
