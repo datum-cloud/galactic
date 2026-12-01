@@ -799,7 +799,12 @@ cmd_capture_start() {
 
 # LACP, LLDP and STP frames are link-local and never tagged; they are left
 # out of every count so a tagged link's "untagged" means data frames only.
-L2CTL='(ether proto 0x8809 or ether proto 0x88cc or stp)'
+L2CTL='ether proto 0x8809 or ether proto 0x88cc or stp'
+
+# pcount FILE FILTER counts FILE's frames matching FILTER. libpcap's `vlan`
+# primitive shifts the offsets of every primitive after it, so each count
+# uses one filter on its own and the others are derived by subtraction.
+pcount() { tcpdump -r "$1" -nn "$2" 2>/dev/null | wc -l; }
 
 cmd_capture_stop() {
   local dir="${1:?dir}" name="${2:?name}" c n i role f
@@ -816,15 +821,23 @@ cmd_capture_stop() {
   for c in "${CAPS[@]}"; do
     read -r n i role <<<"${c}"
     f="${dir}/${name}-${n#clab-"${LAB}"-}-${i}.pcap"
-    docker cp "${n}:/tmp/vt-${name}-${i}.pcap" "${f}" >/dev/null 2>&1 || continue
-    local tot v1 v2 un drop
-    tot=$(tcpdump -r "${f}" -nn "not ${L2CTL}" 2>/dev/null | wc -l)
-    v1=$(tcpdump -r "${f}" -nn "vlan ${TAG_A:-101}" 2>/dev/null | wc -l)
-    v2=$(tcpdump -r "${f}" -nn "vlan ${TAG_B:-202}" 2>/dev/null | wc -l)
-    un=$(tcpdump -r "${f}" -nn "not vlan and not ${L2CTL}" 2>/dev/null | wc -l)
+    # docker cp cannot read the Kind nodes' /tmp, a tmpfs, so copy through
+    # the container instead.
+    if ! q "${n}" cat "/tmp/vt-${name}-${i}.pcap" >"${f}" 2>/dev/null || [ ! -s "${f}" ]; then
+      printf '%-18s %-12s %-5s capture missing\n' "${role}" "${n#clab-"${LAB}"-}" "${i}"
+      rm -f "${f}"
+      continue
+    fi
+    local all anyv l2 v1 v2 un drop
+    all=$(pcount "${f}" "")
+    anyv=$(pcount "${f}" vlan)
+    l2=$(pcount "${f}" "${L2CTL}")
+    v1=$(pcount "${f}" "vlan ${TAG_A:-101}")
+    v2=$(pcount "${f}" "vlan ${TAG_B:-202}")
+    un=$((all - anyv - l2))
     drop=$(q "${n}" sh -c "grep -Eo '[0-9]+ packets dropped by kernel' /tmp/vt-${name}-${i}.err | cut -d' ' -f1" 2>/dev/null)
     printf '%-18s %-12s %-5s total=%-6s vlan%s=%-6s vlan%s=%-6s untagged=%-6s other-tag=%-4s capture-drops=%s\n' "${role}" "${n#clab-"${LAB}"-}" "${i}" \
-      "${tot}" "${TAG_A:-101}" "${v1}" "${TAG_B:-202}" "${v2}" "${un}" "$((tot - v1 - v2 - un))" "${drop:-unknown}"
+      "$((all - l2))" "${TAG_A:-101}" "${v1}" "${TAG_B:-202}" "${v2}" "${un}" "$((anyv - v1 - v2))" "${drop:-unknown}"
   done | tee "${dir}/${name}-tags.txt"
 }
 
