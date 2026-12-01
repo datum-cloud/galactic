@@ -17,8 +17,9 @@ const tcNext = 0xffffffff
 // forward: traffic not sourced from a VIP, a reply whose hop limit would
 // expire, a reply the FIB has no route for, and an IPv4 header edge_return
 // would not claim. Each goes on to the hook's next program untouched, for the
-// kernel to forward, answer or drop as it did before. Delivery itself, through bpf_redirect_neigh, is covered on a real
-// kernel by edgeattach's TestVLANTransport_ColdNeighborReplyEscapesConntrack.
+// kernel to forward, answer or drop as it did before. Delivery itself, through
+// bpf_redirect_neigh, is covered on a real kernel by edgeattach's
+// TestVLANTransport_ColdNeighborReplyEscapesConntrack.
 func TestEdgeReturnNeigh_LeavesToTheKernel(t *testing.T) {
 	requireRoot(t)
 	objs := loadObjects(t)
