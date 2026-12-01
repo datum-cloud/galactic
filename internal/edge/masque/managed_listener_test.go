@@ -228,7 +228,7 @@ func testManagedPublicListener(t *testing.T, address string) {
 	att := lh.settle("Serving")
 	check(first, firstSecret, true)
 	meta.SetStatusCondition(&att.Status.Conditions, metav1.Condition{Type: galacticv1alpha1.EdgeAttachmentDraining,
-		Status: metav1.ConditionTrue, Reason: "InstanceDraining"})
+		Status: metav1.ConditionTrue, Reason: listenerDrainingReason})
 	if err := lh.c.Status().Update(t.Context(), att); err != nil {
 		t.Fatal(err)
 	}

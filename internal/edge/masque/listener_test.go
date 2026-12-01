@@ -29,10 +29,11 @@ import (
 )
 
 const (
-	listenerNS   = "galactic-system"
-	listenerName = "masque-ingress"
-	listenerVRF  = "gv1"
-	listenerAddr = "fd00:e1::101"
+	listenerDrainingReason = "InstanceDraining"
+	listenerNS             = "galactic-system"
+	listenerName           = "masque-ingress"
+	listenerVRF            = "gv1"
+	listenerAddr           = "fd00:e1::101"
 )
 
 // fakeServer serves each socket until it closes, and fails ServeTLS once
@@ -377,7 +378,7 @@ func TestListenerDraining(t *testing.T) {
 	lh := newListenerHarness(t)
 	att := lh.settle("Serving")
 	meta.SetStatusCondition(&att.Status.Conditions, metav1.Condition{Type: galacticv1alpha1.EdgeAttachmentDraining,
-		Status: metav1.ConditionTrue, Reason: "InstanceDraining"})
+		Status: metav1.ConditionTrue, Reason: listenerDrainingReason})
 	if err := lh.c.Status().Update(context.Background(), att); err != nil {
 		t.Fatal(err)
 	}
@@ -491,7 +492,7 @@ func TestListenerPreparationBeforeReadyAndAfterRebind(t *testing.T) {
 	prepared.Store(true)
 	att = lh.settle("Serving")
 	meta.SetStatusCondition(&att.Status.Conditions, metav1.Condition{Type: galacticv1alpha1.EdgeAttachmentDraining,
-		Status: metav1.ConditionTrue, Reason: "InstanceDraining"})
+		Status: metav1.ConditionTrue, Reason: listenerDrainingReason})
 	if err := lh.c.Status().Update(t.Context(), att); err != nil {
 		t.Fatal(err)
 	}

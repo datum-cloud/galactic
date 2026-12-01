@@ -122,7 +122,7 @@ func TestEndpointSchemaAndPodAcknowledgments(t *testing.T) {
 	}
 	endpoint.Status.Instances = []galacticv1alpha1.MASQUEEndpointInstanceStatus{{
 		InstanceName:     "ei-pod-a",
-		ObservedRevision: 2, AppliedRevision: 2, State: "Disabled",
+		ObservedRevision: 2, AppliedRevision: 2, State: stateDisabled,
 		ForwardingStopped: true, LastHeartbeatTime: metav1.Now()}}
 	deadline := time.After(10 * time.Second)
 	ticker := time.NewTicker(100 * time.Millisecond)

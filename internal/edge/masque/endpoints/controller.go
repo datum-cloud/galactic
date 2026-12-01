@@ -22,6 +22,7 @@ import (
 const FenceLabel = "masque.galactic.datumapis.com/endpoint-fence"
 
 const stateApplied = "Applied"
+const stateDisabled = "Disabled"
 const stateError = "Error"
 
 type Fence struct {
@@ -331,7 +332,7 @@ func (controller *Controller) report(
 	}
 	status := galacticv1alpha1.MASQUEEndpointInstanceStatus{
 		InstanceName:     name,
-		ObservedRevision: endpoint.Spec.Revision, LastHeartbeatTime: heartbeat, State: "Disabled", ForwardingStopped: true,
+		ObservedRevision: endpoint.Spec.Revision, LastHeartbeatTime: heartbeat, State: stateDisabled, ForwardingStopped: true,
 	}
 	if current, ok := controller.Registry.Current(endpoint.Spec.Hostname); ok {
 		status.AppliedRevision = current.Revision

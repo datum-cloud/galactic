@@ -223,7 +223,7 @@ func TestDisableAcknowledgesWithoutReadyTransport(t *testing.T) {
 	if err := controller.Client.Get(t.Context(), client.ObjectKeyFromObject(endpoint), &updated); err != nil {
 		t.Fatal(err)
 	}
-	if status := updated.Status.Instances[0]; status.State != "Disabled" || !status.ForwardingStopped {
+	if status := updated.Status.Instances[0]; status.State != stateDisabled || !status.ForwardingStopped {
 		t.Fatalf("unready transport blocked disable: %+v", status)
 	}
 }
