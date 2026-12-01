@@ -226,11 +226,7 @@ func TestEdgeLB_KernelResolvesUnresolvedNextHop(t *testing.T) {
 // A dummy link would not do: it needs no neighbor resolution at all.
 func routeViaUnresolvedNextHop(t *testing.T, dst netip.Addr) {
 	t.Helper()
-	if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "nh0"}, PeerName: "nh1"}); err != nil {
-		t.Fatalf("add veth pair: %v", err)
-	}
-	setLinkUp(t, "nh1")
-	fabric := setLinkUp(t, "nh0")
+	fabric := addUnresolvedVeth(t)
 	addLinkAddr(t, fabric, unresolvedLocal)
 	routeOver(t, fabric, dst, unresolvedNextHop)
 }
@@ -395,4 +391,113 @@ func awaitMarker(t *testing.T, fd int, marker []byte, wait time.Duration) bool {
 			return true
 		}
 	}
+}
+
+// unresolvedLocal4 and unresolvedNextHop4 are unresolvedLocal and
+// unresolvedNextHop for IPv4.
+var (
+	unresolvedLocal4   = netip.MustParseAddr("192.0.2.201")
+	unresolvedNextHop4 = netip.MustParseAddr("192.0.2.202")
+)
+
+// TestEdgeReturn_UnresolvedNextHopGoesToKernel covers both reply families
+// through a test run: a reply whose route to the client has no neighbor entry
+// goes to the kernel with XDP_PASS, unmodified, its hop limit or TTL left for
+// the kernel to decrement, and counts as a fallback rather than a drop.
+func TestEdgeReturn_UnresolvedNextHopGoesToKernel(t *testing.T) {
+	client6 := netip.MustParseAddr("2001:db8:ffff::1")
+	vip6 := netip.MustParseAddr("2001:db8::100")
+	for _, tt := range []struct {
+		name  string
+		setup func(t *testing.T)
+		vip   netip.Addr
+		pkt   func(t *testing.T) []byte
+	}{
+		{
+			name: "IPv6 reply",
+			setup: func(t *testing.T) {
+				narrowFabric(t, fabricMTU)
+				routeViaUnresolvedNextHop(t, client6)
+			},
+			vip: vip6,
+			pkt: func(t *testing.T) []byte { return buildReturnPacket(t, vip6, client6, 64) },
+		},
+		{
+			name: "IPv4 reply",
+			setup: func(t *testing.T) {
+				narrowFabric4(t, nil)
+				routeViaUnresolvedNextHop4(t, testClient4)
+			},
+			vip: testVIP4,
+			pkt: func(t *testing.T) []byte {
+				return buildIPv4Packet(t, ipprotoUDP, testClient4, testVIP4, 53, 41000, []byte("reply"), ip4Opts{ttl: 64})
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			requireRoot(t)
+			tt.setup(t)
+			objs := loadObjects(t)
+			installChainStub(t, objs, roleGatewayReturn|roleEgress)
+			if err := objs.VipAddrTable.Put(vipAddrKey(tt.vip), EdgedsrVipAddrValue{Generation: 1}); err != nil {
+				t.Fatalf("populate vip_addr_table: %v", err)
+			}
+			pkt := tt.pkt(t)
+
+			ret, out := runReturn(t, objs, pkt)
+			if ret != xdpPass {
+				t.Fatalf("verdict = %d, want XDP_PASS (%d)", ret, xdpPass)
+			}
+			if !bytes.Equal(out, pkt) {
+				t.Errorf("reply changed on its way to the kernel:\n got: % x\nwant: % x", out, pkt)
+			}
+			if got := sumPerCPU(t, objs.NeighFallbacks, 0); got != 1 {
+				t.Errorf("neigh_fallbacks = %d, want 1", got)
+			}
+			for i := range DropReasonCount {
+				if got := sumPerCPU(t, objs.DropReasons, i); got != 0 {
+					t.Errorf("drop_reasons[%s] = %d, want 0", DropReasonNames[i], got)
+				}
+			}
+			rows := returnStatsRows(t, objs)
+			if len(rows) != 1 {
+				t.Errorf("return stats rows = %d, want 1", len(rows))
+			}
+			for key, stats := range rows {
+				if stats.Packets != 1 || stats.DroppedPackets != 0 {
+					t.Errorf("return stats %+v packets/dropped = %d/%d, want 1/0", key, stats.Packets, stats.DroppedPackets)
+				}
+			}
+		})
+	}
+}
+
+// routeViaUnresolvedNextHop4 is routeViaUnresolvedNextHop for an IPv4
+// destination, through unresolvedNextHop4.
+func routeViaUnresolvedNextHop4(t *testing.T, dst netip.Addr) {
+	t.Helper()
+	fabric := addUnresolvedVeth(t)
+	if err := netlink.AddrAdd(fabric, &netlink.Addr{
+		IPNet: &net.IPNet{IP: net.IP(unresolvedLocal4.AsSlice()), Mask: net.CIDRMask(24, 32)},
+	}); err != nil {
+		t.Fatalf("address nh0 with %v: %v", unresolvedLocal4, err)
+	}
+	if err := netlink.RouteAdd(&netlink.Route{
+		LinkIndex: fabric.Attrs().Index,
+		Dst:       &net.IPNet{IP: net.IP(dst.AsSlice()), Mask: net.CIDRMask(32, 32)},
+		Gw:        net.IP(unresolvedNextHop4.AsSlice()),
+	}); err != nil {
+		t.Fatalf("route %v via %v: %v", dst, unresolvedNextHop4, err)
+	}
+}
+
+// addUnresolvedVeth adds the veth pair nh0/nh1 in the current namespace, both
+// ends up, and returns nh0, the end the routes go over.
+func addUnresolvedVeth(t *testing.T) netlink.Link {
+	t.Helper()
+	if err := netlink.LinkAdd(&netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "nh0"}, PeerName: "nh1"}); err != nil {
+		t.Fatalf("add veth pair: %v", err)
+	}
+	setLinkUp(t, "nh1")
+	return setLinkUp(t, "nh0")
 }

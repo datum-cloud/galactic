@@ -19,7 +19,7 @@ so there is no connection table to report. See
 | `galactic_edge_return_bytes_total`                      | counter | same                                | Bytes of those replies                                                                               |
 | `galactic_edge_return_dropped_packets_total`            | counter | same                                | Those replies that the datapath dropped. A subset of `return_packets_total`                          |
 | `galactic_edge_drops_total`                             | counter | `reason`                            | Packets `edge_lb` and `edge_return` dropped, by reason                                               |
-| `galactic_edge_neigh_fallbacks_total`                   | counter | none                                | Packets `edge_lb` handed to the kernel to resolve the next hop. Not counted as drops                 |
+| `galactic_edge_neigh_fallbacks_total`                   | counter | none                                | Packets `edge_lb` and `edge_return` passed to the kernel to resolve the next hop. Not drops          |
 | `galactic_edge_local_deliveries_total`                  | counter | none                                | Packets `edge_lb` handed to the kernel for a backend on its own node. Not counted as drops           |
 | `galactic_edge_redirect_xmit_drops_total`               | counter | `interface`, `reason`               | Frames the kernel dropped after any XDP program redirected them, which no other counter shows        |
 | `galactic_edge_control_plane_drops_total`               | counter | `rule`, `reason` (`quota_exceeded`) | Rule applications refused before they reached the datapath                                           |
@@ -48,15 +48,21 @@ so there is no connection table to report. See
   `fib_lookup_failed`, `adjust_head_failed`, `no_egress_ifindex`,
   `redirect_failed`, `return_hop_limit`, `icmp_rate_limited`, plus
   `unknown_<n>` for an index the binary has no name for.
-- `fib_no_neigh` counts only replies `edge_return` forwards and ICMP errors
-  the gateway sends. A load-balanced packet whose next hop has no neighbor
-  entry goes to the kernel, which resolves the neighbor and forwards it, and
-  is counted in `galactic_edge_neigh_fallbacks_total` instead. That counter
-  rises briefly after a link or node rejoins the fabric. Steady growth means
-  neighbor entries keep expiring or a next hop does not answer, and the
-  kernel drops what it cannot resolve. The counter records the handoff, not
-  delivery: these packets cross the node's netfilter FORWARD hook, unlike the
-  XDP path, so a host firewall that drops forwarded traffic drops them too.
+- `fib_no_neigh` counts only ICMP errors the gateway sends. A load-balanced
+  packet or a DSR reply whose next hop has no neighbor entry goes to the
+  kernel, which resolves the neighbor and forwards it, and is counted in
+  `galactic_edge_neigh_fallbacks_total` instead. That counter rises briefly
+  after a link or node rejoins the fabric or a neighbor table is flushed.
+  Steady growth means neighbor entries keep expiring or a next hop does not
+  answer, and the kernel drops what it cannot resolve. The counter records
+  the handoff, not delivery: these packets cross the node's netfilter
+  FORWARD hook, unlike the XDP path, so a host firewall that drops forwarded
+  traffic drops them too. A reply has no connection-tracking entry there, so
+  a reply tracking judges invalid, such as a TCP SYN-ACK, is dropped by an
+  invalid-state rule like kube-proxy's `KUBE-FORWARD`. A reply handed over
+  this way still counts in `galactic_edge_return_packets_total`, though the
+  kernel and not `edge_return` forwards it, and never in
+  `galactic_edge_return_dropped_packets_total`.
 - `galactic_edge_redirect_xmit_drops_total` counts frames the kernel dropped
   after an XDP program returned `XDP_REDIRECT`, which the program itself
   records as forwarded. `reason` is the stage and errno: `redirect_<errno>`
