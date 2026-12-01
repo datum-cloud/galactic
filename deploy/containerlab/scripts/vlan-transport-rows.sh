@@ -55,7 +55,7 @@ declare -A EXPECTED=(
   [V14]="C5: V01 to V05 and V11 pass with both VLANs on one parent"
   [V15]="A third VLAN on a side's parent carries host traffic both ways with its own tag, unclaimed"
   [V16]="Zero frames with the other side's tag, zero tagged frames at the tenant, zero cross-VPC packets"
-  [V17]="Each component reports per side: mode, VLAN ID, parent and logical interface"
+  [V17]="Each component reports per side: mode, VLAN ID, parent and logical interface (contract section 1 roles)"
   [V18]="Each invalid configuration fails with an error naming side, component, interface and rule"
   [V19]="C1 unset matches C1 named (galactic-nat, galactic-cni); a compute node with only a fabric side auto-detects it"
   [V20]="C1 passes V01 to V08 with the same results as the pre-change baseline"
@@ -192,6 +192,7 @@ wire() {
     return 1
   fi
   WIRE=$(awk -v pt="${PUB_VID:+1}" -v ft="${FAB_VID:+1}" '
+    $4 == "capture" { printf "%s %s %s: capture missing; ", $1, $2, $3; breach = 1; next }
     { for (i = 4; i <= NF; i++) { split($i, kv, "="); v[i] = kv[2] }
       role = $1; tot = v[4]; a = v[5]; b = v[6]; un = v[7]; oth = v[8]
       cls = role; sub(/-.*/, "", cls); seen[cls] += tot
@@ -420,14 +421,27 @@ row_V11() { # also V12, V13
   local pv=${PUB_VID:-101} fv=${FAB_VID:-202} other
   other=$((${PUB_VID:-0} == 999 ? 998 : 999))
   local valid wrong=() malformed=(in-frame\ prio "in-frame qq:${pv}:5" "in-frame ad:300:${pv}" "in-frame trunc:${pv}") cross=()
+  # On an untagged side with receive VLAN offload on, a kernel-tagged frame's
+  # tag is in skb metadata, which native XDP cannot read, so the side may
+  # claim it (contract section 6, the note on receive VLAN offload). Those
+  # cases are reported, not judged. With offload off the tag is in packet
+  # data and every case is judged.
+  local accepted=() kernel_judged=1
+  if [ -z "${PUB_VID}" ] && [ "${OFFLOAD}" = on ]; then kernel_judged=0; fi
   if [ -n "${PUB_VID}" ]; then
     valid=("in-frame q:${pv}" "kernel q:${pv}")
     cross=("in-frame untagged")
   else
     valid=("in-frame untagged")
-    cross=("in-frame q:${pv}" "kernel q:${pv}")
+    cross=("in-frame q:${pv}")
+    if [ "${kernel_judged}" = 1 ]; then cross+=("kernel q:${pv}"); else accepted+=("kernel q:${pv}"); fi
   fi
-  wrong=("in-frame q:${other}" "in-frame q:${fv}" "kernel q:${other}" "kernel q:${fv}")
+  wrong=("in-frame q:${other}" "in-frame q:${fv}")
+  if [ "${kernel_judged}" = 1 ]; then
+    wrong+=("kernel q:${other}" "kernel q:${fv}")
+  else
+    accepted+=("kernel q:${other}" "kernel q:${fv}")
+  fi
   # none LABEL CASE...: 0 when every case was claimed zero times.
   local c n obs bad
   check() { # ROW WANT CASE...
@@ -441,13 +455,15 @@ row_V11() { # also V12, V13
     done
   }
   check V11 some "${valid[@]}"
-  local ctl_bad=${bad} ctl_obs=${obs}
+  local ctl_bad=${bad} ctl_obs=${obs} acc_obs=""
+  for c in "${accepted[@]}"; do acc_obs="${acc_obs}${c} +$(claimed "${c}"); "; done
+  [ -n "${acc_obs}" ] && acc_obs="; accepted on an untagged side with offload on (contract section 6 note): ${acc_obs}"
   check V11 none "${wrong[@]}"
-  record V11 public-vip "$(verdict "${bad}" "${ctl_bad}")" "positive control ${ctl_obs}wrong IDs ${obs}" "V11.txt inject.txt"
+  record V11 public-vip "$(verdict "${bad}" "${ctl_bad}")" "positive control ${ctl_obs}wrong IDs ${obs}${acc_obs}" "V11.txt inject.txt"
   check V12 none "${malformed[@]}"
   record V12 public-vip "$(verdict "${bad}" "${ctl_bad}")" "${obs}" "V11.txt"
   check V13 none "${cross[@]}"
-  record V13 public-vip "$(verdict "${bad}" "${ctl_bad}")" "${obs}valid: ${ctl_obs}" "V11.txt"
+  record V13 public-vip "$(verdict "${bad}" "${ctl_bad}")" "${obs}valid: ${ctl_obs}${acc_obs}" "V11.txt"
 }
 
 row_V14() {
@@ -537,12 +553,20 @@ side_info() {
                 print v["side"], v["interface"], v["mode"], (v["vlan_id"] == "" ? "-" : v["vlan_id"]), (v["parent"] == "" ? "-" : v["parent"])}'
 }
 
+# want_side SIDE L P VID prints the side_info line a side should report:
+# an untagged side reports no VLAN ID and no parent.
+want_side() {
+  if [ -n "$4" ]; then echo "$1 $2 tagged $4 $3"; else echo "$1 $2 untagged - -"; fi
+}
+
+# V17, by contract section 1: galactic-gateway names both sides;
+# galactic-nat has no public and fabric split, so its uplinks are unassigned;
+# galactic-cni reports what the node selects. sjc's edge selects only its
+# public side, named public; the compute node names no public side, so its
+# fabric interface is unassigned.
 row_V17() {
   row_start V17 "derived mode is visible"
-  local comp node port want_pub want_fab
-  # An untagged side reports no parent.
-  want_pub="public ${PUB_L} $([ -n "${PUB_VID}" ] && echo "tagged ${PUB_VID} ${PUB_P}" || echo "untagged - -")"
-  want_fab="fabric ${FAB_L} $([ -n "${FAB_VID}" ] && echo "tagged ${FAB_VID} ${FAB_P}" || echo "untagged - -")"
+  local comp node port
   for comp in "galactic-gateway ${EDGE} ${GW_METRICS}" "galactic-nat ${EDGE} ${NAT_METRICS}" "galactic-cni ${EDGE} ${CNI_METRICS}" "galactic-cni ${COMPUTE} ${CNI_METRICS}"; do
     read -r comp node port <<<"${comp}"
     log_cmd docker exec "${node}" curl -s "http://localhost:${port}/metrics"
@@ -550,10 +574,17 @@ row_V17() {
     local got
     got=$(side_info "${node}" "${port}")
     echo "${got}" >"${OUT}/V17-${comp}-${node}.txt"
-    local want=("${want_pub}" "${want_fab}") w bad=0 miss=""
-    if [ "${node}" = "${COMPUTE}" ]; then
-      want=("fabric ${CPT_L} $([ -n "${FAB_VID}" ] && echo "tagged ${FAB_VID} ${CPT_P}" || echo "untagged - -")")
-    fi
+    local want=() w bad=0 miss=""
+    case "${comp}@${node}" in
+      galactic-gateway@*)
+        want=("$(want_side public "${PUB_L}" "${PUB_P}" "${PUB_VID}")" "$(want_side fabric "${FAB_L}" "${FAB_P}" "${FAB_VID}")") ;;
+      galactic-nat@*)
+        want=("$(want_side unassigned "${PUB_L}" "${PUB_P}" "${PUB_VID}")" "$(want_side unassigned "${FAB_L}" "${FAB_P}" "${FAB_VID}")") ;;
+      "galactic-cni@${EDGE}")
+        want=("$(want_side public "${PUB_L}" "${PUB_P}" "${PUB_VID}")") ;;
+      *)
+        want=("$(want_side unassigned "${CPT_L}" "${CPT_P}" "${FAB_VID}")") ;;
+    esac
     for w in "${want[@]}"; do
       grep -qxF "${w}" <<<"${got}" || { bad=1; miss="${miss}missing '${w}'; "; }
     done
@@ -647,10 +678,15 @@ row_V19() {
       record V19 cni-untagged PLANNED ""
       return
     fi
+    # Kind routes each node's IPv6 default through its management interface,
+    # eth0, so auto-detection also selects it in this lab; a host whose
+    # default route uses its uplink does not. eth0 is left out of the
+    # comparison for that reason.
     local same=1
-    [ -s "${OUT}/V19-nat-named.txt" ] && cmp -s "${OUT}/V19-nat-named.txt" "${OUT}/V19-nat-auto.txt" && same=0
+    grep -v ' eth0 ' "${OUT}/V19-nat-auto.txt" >"${OUT}/V19-nat-auto-no-eth0.txt"
+    [ -s "${OUT}/V19-nat-named.txt" ] && cmp -s "${OUT}/V19-nat-named.txt" "${OUT}/V19-nat-auto-no-eth0.txt" && same=0
     record V19 nat-untagged "$(verdict "${same}")" \
-      "named: $(tr '\n' '|' <"${OUT}/V19-nat-named.txt"); unset: $(tr '\n' '|' <"${OUT}/V19-nat-auto.txt")" "V19-nat-named.txt V19-nat-auto.txt"
+      "named: $(tr '\n' '|' <"${OUT}/V19-nat-named.txt"); unset: $(tr '\n' '|' <"${OUT}/V19-nat-auto.txt") (eth0, Kind's management interface carrying the default route, left out)" "V19-nat-named.txt V19-nat-auto.txt"
     # The lab names only the public side for galactic-cni on the edge, and
     # detection also finds the fabric side, so only the public side compares.
     local pub=1
