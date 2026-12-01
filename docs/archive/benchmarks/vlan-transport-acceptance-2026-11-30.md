@@ -13,10 +13,50 @@ task verify:vlan-transport CELL="C1 C4" ROWS="XM NAA V01-V20 POST" XDP_MODES=nat
 
 A failure that loses only a few TCP flows of the gateway ingress check, and passes on its one rerun, is recorded as FLAKE under lab bug [#1483](https://github.com/datum-cloud/galactic/issues/1483). Any other failure, or a second one, is FAIL.
 
-## Smoke pass results
+## Smoke pass results, 2026-12-01
 
-> [!NOTE]
-> Not run yet. This section gets the pinned revisions, the deploy path, the host load, and each row's expected and observed result from the harness's `report.md`.
+| Item            | Value                                                                                                                                                                                                                                                                                          |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Code            | This branch at `2671ebe1`: the epic branch at `c72a7e9f`, with [#1548](https://github.com/datum-cloud/galactic/pull/1548), plus the harness. It predates [#1551](https://github.com/datum-cloud/galactic/pull/1551), the fix for [#1550](https://github.com/datum-cloud/galactic/issues/1550). |
+| Deployment      | Images built and the lab deployed from a dedicated worktree of this branch at `2671ebe1`, with no uncommitted changes                                                                                                                                                                          |
+| Environment (L) | containerlab 0.75.0 on host kernel 7.3.3; three Kind clusters; veth members in 802.3ad bonds                                                                                                                                                                                                   |
+| Run             | C1 from 03:42 UTC, C4 from 04:10 UTC, native XDP, VLAN offload on, `CNI_SELECT=by-node`; each failing row rerun once; load average 1.9 at C1's start and 4.2 at the run's start                                                                                                                |
+
+Each failing row failed the same way on its rerun, so none is a FLAKE.
+
+| Cell | Pass | Fail | Skip | N/A | Baseline |
+| ---- | ---- | ---- | ---- | --- | -------- |
+| C1   | 20   | 7    | 8    | 2   | 1        |
+| C4   | 11   | 18   | 7    | 1   | 0        |
+
+### C1, untagged
+
+Passed: XM, NAA, V01 to V06, V08, V10, V12, V16 (wire), V17 (gateway), all six V18 invalid configurations, and V19 (galactic-cni). V09 recorded the untagged baseline: tenant traffic 1347 Mb/s out and 1360 Mb/s in with a 0.215 ms p99, and NAT 2858 Mb/s out and 2421 Mb/s in with a 0.123 ms p99.
+
+| Row                         | Result | Finding                                                                                                                                       | Disposition                                                                                                                                                               |
+| --------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| V07                         | Fail   | After a neighbour flush, `edge_lb` dropped one packet as `fib_no_neigh` where the kernel should have taken it; every flow answered            | Code: [#1550](https://github.com/datum-cloud/galactic/issues/1550), fixed by [#1551](https://github.com/datum-cloud/galactic/pull/1551), which these images predate       |
+| V11, V13                    | Fail   | Kernel-tagged frames were claimed on the untagged side; no frame with its tag in packet data was                                              | Harness: the [contract's note](../../designs/vlan-transport/contract.md#frame-handling-per-mode) accepts these. The corrected check, rerun on this run's evidence, passes |
+| V17 (galactic-nat and -cni) | Fail   | galactic-nat reported its bonds unassigned, sjc's edge galactic-cni its public side only, the compute node's galactic-cni its bond unassigned | Harness: contract section 1 gives exactly these roles. The corrected check, rerun on this run's evidence, passes                                                          |
+| V19 (galactic-nat)          | Fail   | Auto-detection also selected `eth0`                                                                                                           | Lab: Kind routes each node's IPv6 default through its management interface `eth0`. The check now leaves `eth0` out                                                        |
+
+### C4, tagged and tagged
+
+Passed: XM, V06, V12, V17 (gateway), all six V18 invalid configurations, and POST after the revert to C1. V17 for galactic-nat and galactic-cni reported the tagged sides correctly (`bond0.101 tagged 101 bond0`, `bond1.202 tagged 202 bond1`), and passes the corrected check.
+
+> [!IMPORTANT]
+> C4's datapath rows give no verdict. Moving the side addresses onto the VLAN netdevices kept the BGP sessions up, so tr2 and the edge kept every BGP route through the untagged parents, and the traffic left untagged. The tagged sides correctly did not claim it. The harness now resets BGP after a move and waits for the routes to follow.
+
+| Row                                         | Result | Finding                                                                                                                                                                                       | Disposition                                                                                                                   |
+| ------------------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| V01, V02, V05, V07, V08, V09, V10, V15, V16 | Void   | Gateway, tenant, PMTU, throughput, same-node and third-VLAN traffic followed BGP routes through the untagged parents                                                                          | Harness; rerun after the BGP fix                                                                                              |
+| V03, V04                                    | Void   | NAT66 and NAT64 traffic passed; only the wire check failed                                                                                                                                    | Harness: frame counts combined `vlan` with other libpcap primitives, and the edge's and compute node's captures were not kept |
+| V11, V13                                    | Fail   | The tagged public side claimed untagged frames and frames with other IDs. Native `xdp_dispatch` was still on the bond members, and on `eth0`, beside the generic hooks on the VLAN netdevices | Code: stale XDP hooks after reconfiguration, [#1552](https://github.com/datum-cloud/galactic/issues/1552)                     |
+| V19 (compute)                               | Fail   | With no selection, the compute node selected `bond0` and `eth0`, not `bond0.202`                                                                                                              | Unconfirmed: the stale BGP routes through `bond0` may cause it; the rerun after the BGP fix decides                           |
+
+The lab was returned to C1. Its first baseline after the run failed full-size transfers into sjc (`verify:mss-clamp`). After one repair of addresses and checksum offload, every baseline check passed. The native `xdp_dispatch` left on sjc-worker2's `eth0` remained ([#1552](https://github.com/datum-cloud/galactic/issues/1552)).
+
+C4 needs a short rerun once #1552 merges, with the BGP fix.
 
 ## First lab run, 2026-11-30
 
@@ -28,7 +68,7 @@ The first run of the full matrix, at the epic branch head plus the harness, stop
 | V17                  | `galactic-nat` reported its uplinks' bond members, not the logical interfaces, as its sides                                                      | Code fix under #1399                                                                                               |
 | V18                  | `galactic-gateway` and `galactic-nat` logged each invalid VLAN interface with its rule, but stayed ready                                         | Code fix under #1399 ([#1548](https://github.com/datum-cloud/galactic/pull/1548))                                  |
 | V18                  | `galactic-nat` accepted an uplink listed twice                                                                                                   | Contract §1 rule 2 now requires `sides_overlap`; [#1548](https://github.com/datum-cloud/galactic/pull/1548)        |
-| V07                  | One `fib_no_neigh` drop on the edge after a neighbour flush, with every flow answered                                                            | Not rerun; the smoke pass checks it again                                                                          |
+| V07                  | One `fib_no_neigh` drop on the edge after a neighbour flush, with every flow answered                                                            | Reproduced in the smoke pass: [#1550](https://github.com/datum-cloud/galactic/issues/1550)                         |
 | V10, V12, XM, NAA    | Passed                                                                                                                                           | Rerun in the smoke pass                                                                                            |
 | V01 to V06, V08, V16 | The traffic checks passed, but no wire capture was summarised and the neighbour check misread its file                                           | Harness faults, fixed                                                                                              |
 | V17, V19             | The harness expected a parent on untagged sides and sides the lab does not configure, and unset gateway settings the contract never auto-detects | Harness faults, fixed                                                                                              |
