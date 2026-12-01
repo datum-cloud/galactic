@@ -9,6 +9,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 // The links TestIngressAttachedTo fakes: a bond with members testIfaceEth0
@@ -42,8 +43,12 @@ func TestIngressAttachedTo(t *testing.T) {
 		iface    string
 		attached map[string]bool
 		// tcx is each interface's tcx ingress chain, by program name.
-		tcx     map[string][]string
-		wantErr bool
+		tcx map[string][]string
+		// pinnedHead says the head link galactic-cni pinned is in place,
+		// and names is false when a program's name cannot be read, as in
+		// galactic-gateway, which lacks CAP_SYS_ADMIN.
+		pinnedHead, noNames bool
+		wantErr             bool
 	}{
 		{name: "bond with every member attached", iface: attachedBond,
 			attached: map[string]bool{attachedBond: true, testIfaceEth0: true, attachedMember: true}},
@@ -57,16 +62,24 @@ func TestIngressAttachedTo(t *testing.T) {
 		{name: "plain interface with another program first in tcx", iface: attachedNIC,
 			attached: map[string]bool{attachedNIC: true},
 			tcx:      map[string][]string{attachedNIC: {testForeignProgram}}, wantErr: true},
+		{name: "plain interface with the pinned head link first, names unreadable", iface: attachedNIC,
+			attached:   map[string]bool{attachedNIC: true},
+			tcx:        map[string][]string{attachedNIC: {usidIngressProgramName, testForeignProgram}},
+			pinnedHead: true, noNames: true},
+		{name: "plain interface with another program first, names unreadable", iface: attachedNIC,
+			attached:   map[string]bool{attachedNIC: true},
+			tcx:        map[string][]string{attachedNIC: {testForeignProgram, usidIngressProgramName}},
+			pinnedHead: true, noNames: true, wantErr: true},
 		{name: "bond with another program in its own tcx", iface: attachedBond,
 			attached: map[string]bool{attachedBond: true, testIfaceEth0: true, attachedMember: true},
 			tcx:      map[string][]string{attachedBond: {testForeignProgram}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			prevByName, prevList, prevFilters := linkByNameFn, linkListFn, filterListFn
-			prevByIndex, prevTCX, prevName := linkByIndexFn, tcxQueryFn, programNameFn
+			prevByIndex, prevTCX, prevName, prevHead := linkByIndexFn, tcxQueryFn, programNameFn, headProgramIDFn
 			t.Cleanup(func() {
 				linkByNameFn, linkListFn, filterListFn = prevByName, prevList, prevFilters
-				linkByIndexFn, tcxQueryFn, programNameFn = prevByIndex, prevTCX, prevName
+				linkByIndexFn, tcxQueryFn, programNameFn, headProgramIDFn = prevByIndex, prevTCX, prevName, prevHead
 			})
 			byIndex := map[int]netlink.Link{}
 			for _, l := range links {
@@ -88,7 +101,23 @@ func TestIngressAttachedTo(t *testing.T) {
 				}
 				return ids, nil
 			}
-			programNameFn = func(id ebpf.ProgramID) (string, error) { return names[id], nil }
+			programNameFn = func(id ebpf.ProgramID) (string, error) {
+				if tt.noNames {
+					return "", unix.EPERM
+				}
+				return names[id], nil
+			}
+			headProgramIDFn = func(netlink.Link) (ebpf.ProgramID, bool) {
+				if !tt.pinnedHead {
+					return 0, false
+				}
+				for id, name := range names {
+					if name == usidIngressProgramName {
+						return id, true
+					}
+				}
+				return 0, false
+			}
 			linkByNameFn = func(name string) (netlink.Link, error) {
 				if l, ok := links[name]; ok {
 					return l, nil
