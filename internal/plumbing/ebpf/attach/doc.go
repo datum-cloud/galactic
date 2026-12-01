@@ -27,6 +27,10 @@
 //     across the kernel range the preflight check targets. Re-attaching
 //     replaces an existing galactic filter rather than stacking a duplicate,
 //     which together with the pins makes Start idempotent across a restart.
+//     Where the kernel has tcx, an interface that is neither a bond nor a
+//     bond member also gets usid_ingress at the head of its tcx chain, ahead
+//     of a cluster CNI's tcx program, which would otherwise end
+//     classification before the clsact filter runs (tcx.go).
 //
 // Once attached, the filter holds its own kernel reference to the program,
 // independent of the process that loaded it. The returned objects can therefore

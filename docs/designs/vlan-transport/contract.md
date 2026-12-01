@@ -86,7 +86,7 @@ Required tag handling on a tagged public side:
 
 1. `edge_lb` claims the tagged VIP packet as it does an untagged one.
 2. The packet handed up with `XDP_PASS` keeps the public side's tag context, so the kernel delivers it to the public VLAN netdevice's receive path and not to the parent's.
-3. `usid_ingress` decapsulates it and removes the tag (`bpf_skb_vlan_pop`, `internal/plumbing/ebpf/prog/usid.c:4479`).
+3. `usid_ingress` claims it on the public VLAN netdevice ahead of any cluster CNI program there: it runs at the head of that interface's tcx chain as well as in clsact ([CNI architecture](../../cni/architecture.md)). It decapsulates it and removes the tag (`bpf_skb_vlan_pop`, `internal/plumbing/ebpf/prog/usid.c:4479`).
 4. The tenant receives the inner packet with no tag. The reply follows the DSR return rules in [§2](#2-routed-public-adjacency).
 
 Until its rows in the [matrix](acceptance.md#same-node-gateway-delivery) pass, the flag is not qualified on a tagged public side, and the [gateway configuration](../../gateway/configuration.md) says so.

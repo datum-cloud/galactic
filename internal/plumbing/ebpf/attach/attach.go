@@ -346,6 +346,9 @@ func HasDeliver(ifaceName string) (bool, error) {
 // clsact qdisc and a direct-action BPF filter, creating the qdisc if it does not
 // exist.
 //
+// On an interface that is neither a bond nor a bond member, usid_ingress is
+// also attached at the head of its tcx ingress chain; see tcx.go.
+//
 // Re-running against an interface that already carries this package's filter
 // replaces it rather than stacking a duplicate, so repeated calls are
 // idempotent. Every interface is attempted even if one fails, and the failures
@@ -362,7 +365,9 @@ func Attach(program *ebpf.Program, ifaceNames []string) error {
 	for _, name := range ifaceNames {
 		if err := attachOne(program, name, filterName, netlink.HANDLE_MIN_INGRESS); err != nil {
 			errs = append(errs, fmt.Errorf("interface %q: %w", name, err))
+			continue
 		}
+		attachHeadLogged(program, name)
 	}
 	return errors.Join(errs...)
 }
@@ -735,6 +740,9 @@ func Detach(ifaceNames []string) error {
 	var errs []error
 	for _, name := range ifaceNames {
 		if err := detachOne(name, filterName, netlink.HANDLE_MIN_INGRESS); err != nil {
+			errs = append(errs, fmt.Errorf("interface %q: %w", name, err))
+		}
+		if err := detachHead(name); err != nil {
 			errs = append(errs, fmt.Errorf("interface %q: %w", name, err))
 		}
 	}
