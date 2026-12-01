@@ -189,6 +189,10 @@ the gateway joins the dispatcher.
   counts as uncovered until it is migrated, one bond member at a time under
   the same lock, keeping every slot, lease and role.
 
+  A restarted shard takes its role, and the dispatcher where no other
+  datapath uses it, off every interface it no longer selects. See
+  [interfaces a component no longer selects](../operations/xdp-attach-mode.md#interfaces-a-component-no-longer-selects).
+
   The dispatcher stays attached after the shard is removed from a node.
   [Detach it](../operations/xdp-attach-mode.md#detaching-the-dispatcher)
   before rolling back to an image that predates dispatch mode, which would
