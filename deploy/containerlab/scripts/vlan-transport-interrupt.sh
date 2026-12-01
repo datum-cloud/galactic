@@ -11,9 +11,10 @@
 # Probes start DELAY seconds (default 10) before the event and stop SETTLE
 # seconds (default 10) after it returns. Each probe's interruption is its
 # longest run of missing replies times 20 ms, leaving out the last five
-# probes, still in flight when the probe stopped. Results go to OUT/interrupt.tsv as "name probe replies sent gap_ms
-# event", where name is the event's position and spelling (01-restart_all),
-# and the old netdevice check to OUT/<name>.stale.
+# probes, still in flight when the probe stopped. Results go to
+# OUT/interrupt.tsv as "name probe replies sent gap_ms event", where name is
+# the event's position and spelling (01-restart_all), and the old netdevice
+# check to OUT/<name>.stale.
 #
 # Events:
 #   restart:COMPONENT    roll galactic-nat, galactic-gateway (the edge's own
@@ -228,14 +229,28 @@ probe() {
   docker kill -s INT vt-probe-fabric >/dev/null 2>&1 || true
   docker exec "${CP}" kubectl -n ns20 exec "${pod}" -- pkill -INT -f "ping -6 -n -i ${INTERVAL}" || true
   # An image without pkill leaves the probes running to their count, so give
-  # them a short grace and then end the local processes.
-  local deadline=$((SECONDS + STOP_GRACE)) pid
+  # them a short grace, then stop each ping where it runs: the fabric
+  # probe's container, and by pidof on tr2 and in the tenant pod. Each
+  # background job is a subshell running a docker client, so end the client
+  # with its subshell rather than orphan it.
+  local deadline=$((SECONDS + STOP_GRACE)) pid alive=0
   for pid in "${pids[@]}"; do
     while kill -0 "${pid}" 2>/dev/null && [ "${SECONDS}" -lt "${deadline}" ]; do
       sleep 0.5
     done
-    kill "${pid}" 2>/dev/null || true
+    kill -0 "${pid}" 2>/dev/null && alive=1
   done
+  if [ "${alive}" = 1 ]; then
+    echo "probe ${name}: a probe outlived its stop; ending it at its source"
+    docker rm -f vt-probe-fabric >/dev/null 2>&1 || true
+    docker exec "${TR}" sh -c 'kill -INT $(pidof ping) 2>/dev/null' || true
+    docker exec "${CP}" kubectl -n ns20 exec "${pod}" -- sh -c 'kill -INT $(pidof ping) 2>/dev/null' || true
+    sleep 2
+    for pid in "${pids[@]}"; do
+      pkill -P "${pid}" 2>/dev/null || true
+      kill "${pid}" 2>/dev/null || true
+    done
+  fi
   wait "${pids[@]}" || true
   local p
   for p in public fabric tenant; do
