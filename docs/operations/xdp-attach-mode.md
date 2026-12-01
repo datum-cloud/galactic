@@ -219,7 +219,8 @@ restart changes what `galactic-gateway` or `galactic-nat` selects, such as a
 side moving from its bond members to a VLAN netdevice, or back, the new
 process takes the old interfaces off itself:
 
-1. It covers the interfaces it now selects first.
+1. It covers the interfaces it now selects first. Nothing comes off until
+   every one of them is covered.
 2. It removes its own role bits from every other interface. That stops its
    programs from claiming frames there at once. Another datapath's role bits
    and every slot stay as they are.
@@ -235,8 +236,8 @@ process takes the old interfaces off itself:
 The gateway also retires after every re-resolution, so a member that leaves
 its bond loses the hook without a restart. A role the gateway no longer runs,
 such as the public role with load balancing off, comes off every interface.
-`galactic-nat` retires after a re-resolution only with an explicit
-`GALACTIC_NAT_UPLINK_INTERFACES`. An auto-detected uplink set follows routes,
+`galactic-nat` retires on its first pass that covers every uplink, and after
+later re-resolutions only with an explicit `GALACTIC_NAT_UPLINK_INTERFACES`. An auto-detected uplink set follows routes,
 and a route flap would bounce the uplink twice, so an auto-detected uplink
 keeps its hook until the next restart selects without it.
 
