@@ -1,0 +1,150 @@
+package endpoints
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+)
+
+type FenceController struct {
+	Client              client.Client
+	Namespace, Provider string
+}
+
+func (controller *FenceController) Run(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_ = controller.Sync(callCtx)
+		cancel()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (controller *FenceController) Sync(ctx context.Context) error {
+	var registrations galacticv1alpha1.MASQUEEndpointList
+	if err := controller.Client.List(ctx, &registrations, client.InNamespace(controller.Namespace)); err != nil {
+		return err
+	}
+	var fences corev1.ConfigMapList
+	if err := controller.Client.List(ctx, &fences, client.InNamespace(controller.Namespace),
+		client.MatchingLabels{FenceLabel: controller.Provider}); err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	counts := map[string]int{}
+	for _, endpoint := range registrations.Items {
+		counts[endpoint.Spec.Hostname]++
+	}
+	var failures []error
+	for _, endpoint := range registrations.Items {
+		if endpoint.Spec.Provider != controller.Provider {
+			continue
+		}
+		seen[endpoint.Spec.Hostname] = true
+		if counts[endpoint.Spec.Hostname] != 1 || ValidateSpec(endpoint.Spec) != nil {
+			continue
+		}
+		if err := controller.fence(ctx, &endpoint, !endpoint.DeletionTimestamp.IsZero()); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	for _, config := range fences.Items {
+		var previous Fence
+		if err := json.Unmarshal([]byte(config.Data["fence.json"]), &previous); err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		if !seen[previous.Spec.Hostname] {
+			if err := controller.fence(ctx, &galacticv1alpha1.MASQUEEndpoint{
+				ObjectMeta: metav1.ObjectMeta{Namespace: controller.Namespace, Name: previous.Name,
+					UID: types.UID(previous.ObjectUID)}, Spec: previous.Spec}, true); err != nil {
+				failures = append(failures, err)
+			}
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (controller *FenceController) fence(
+	ctx context.Context, endpoint *galacticv1alpha1.MASQUEEndpoint, removed bool,
+) error {
+	spec := endpoint.Spec
+	var retained corev1.ConfigMapList
+	if err := controller.Client.List(ctx, &retained, client.InNamespace(controller.Namespace),
+		client.HasLabels{FenceLabel}); err != nil {
+		return err
+	}
+	for _, config := range retained.Items {
+		var previous Fence
+		if err := json.Unmarshal([]byte(config.Data["fence.json"]), &previous); err != nil {
+			return err
+		}
+		if previous.Name == endpoint.Name && !SameIdentity(previous.Spec, spec) {
+			return errors.New("registration name is reserved for another endpoint identity")
+		}
+	}
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		key := client.ObjectKey{Namespace: controller.Namespace, Name: FenceName(spec.Hostname)}
+		var config corev1.ConfigMap
+		err := controller.Client.Get(ctx, key, &config)
+		missing := apierrors.IsNotFound(err)
+		var revokedRevision int64
+		if err != nil && !missing {
+			return err
+		}
+		if !missing {
+			var previous Fence
+			if err := json.Unmarshal([]byte(config.Data["fence.json"]), &previous); err != nil {
+				return err
+			}
+			revokedRevision = previous.RevokedRevision
+			if previous.Name != endpoint.Name || !SameIdentity(previous.Spec, spec) || spec.Revision < previous.Spec.Revision ||
+				(spec.Revision == previous.Spec.Revision && (spec != previous.Spec || previous.Removed && !removed ||
+					previous.ObjectUID != string(endpoint.UID))) {
+				return errors.New("obsolete or conflicting endpoint revision")
+			}
+			if previous.ObjectUID != string(endpoint.UID) {
+				revokedRevision = previous.Spec.Revision
+			}
+			if previous.Spec == spec && previous.Removed == removed {
+				return nil
+			}
+		} else {
+			config.ObjectMeta = metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name,
+				Labels: map[string]string{FenceLabel: controller.Provider}}
+		}
+		if removed || !spec.Enabled {
+			revokedRevision = spec.Revision
+		}
+		encoded, err := json.Marshal(Fence{Name: endpoint.Name, ObjectUID: string(endpoint.UID), Spec: spec,
+			Removed: removed, RevokedRevision: revokedRevision})
+		if err != nil {
+			return err
+		}
+		config.Data = map[string]string{"fence.json": string(encoded)}
+		if missing {
+			err = controller.Client.Create(ctx, &config)
+			if apierrors.IsAlreadyExists(err) {
+				return apierrors.NewConflict(corev1.Resource("configmaps"), key.Name, err)
+			}
+			return err
+		}
+		return controller.Client.Update(ctx, &config)
+	})
+}

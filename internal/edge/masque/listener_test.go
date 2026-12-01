@@ -13,22 +13,27 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/provider"
 )
 
 const (
-	listenerNS   = "galactic-system"
-	listenerName = "masque-ingress"
-	listenerVRF  = "gv1"
-	listenerAddr = "fd00:e1::101"
+	listenerDrainingReason = "InstanceDraining"
+	listenerNS             = "galactic-system"
+	listenerName           = "masque-ingress"
+	listenerVRF            = "gv1"
+	listenerAddr           = "fd00:e1::101"
 )
 
 // fakeServer serves each socket until it closes, and fails ServeTLS once
@@ -373,7 +378,7 @@ func TestListenerDraining(t *testing.T) {
 	lh := newListenerHarness(t)
 	att := lh.settle("Serving")
 	meta.SetStatusCondition(&att.Status.Conditions, metav1.Condition{Type: galacticv1alpha1.EdgeAttachmentDraining,
-		Status: metav1.ConditionTrue, Reason: "InstanceDraining"})
+		Status: metav1.ConditionTrue, Reason: listenerDrainingReason})
 	if err := lh.c.Status().Update(context.Background(), att); err != nil {
 		t.Fatal(err)
 	}
@@ -387,6 +392,145 @@ func TestListenerDraining(t *testing.T) {
 	}
 	lh.a.setLease(nil)
 	lh.settle("AwaitingLease")
+}
+
+func TestManagedListenerRequiresPersistedWithdrawalBeforeBind(t *testing.T) {
+	resource := schema.GroupResource{Group: "galactic.datumapis.com", Resource: "edgeattachments"}
+	for _, test := range []struct {
+		name     string
+		failure  error
+		attempts int
+	}{
+		{name: "forbidden", failure: apierrors.NewForbidden(resource, "listener", errors.New("denied")), attempts: 1},
+		{name: "conflicts", failure: apierrors.NewConflict(resource, "listener", errors.New("changed")), attempts: 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			harness := newHarness(t)
+			attachment := &galacticv1alpha1.EdgeAttachment{ObjectMeta: metav1.ObjectMeta{
+				Namespace: testNS, Name: "listener", Generation: 1,
+			}}
+			meta.SetStatusCondition(&attachment.Status.Conditions, metav1.Condition{
+				Type: galacticv1alpha1.EdgeAttachmentReady, Status: metav1.ConditionTrue,
+				Reason: "Serving", ObservedGeneration: 1,
+			})
+			if err := harness.c.Create(t.Context(), attachment); err != nil {
+				t.Fatal(err)
+			}
+			failWrites, attempts, listens := true, 0, 0
+			wrapped := interceptor.NewClient(harness.c.(client.WithWatch), interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, underlying client.Client, subResource string,
+					object client.Object, options ...client.SubResourceUpdateOption) error {
+					attempts++
+					if failWrites {
+						return test.failure
+					}
+					return underlying.SubResource(subResource).Update(ctx, object, options...)
+				},
+			})
+			listenErr := errors.New("test listen reached")
+			listener := &Listener{a: &Adapter{cfg: Config{Client: wrapped}}, cfg: ListenerConfig{
+				Prepare: func(context.Context) error { return nil },
+				Listen: func(context.Context, string, netip.Addr, uint16, uint16) (net.PacketConn, net.Listener, error) {
+					listens++
+					return nil, nil, listenErr
+				},
+			}}
+			if err := listener.bind(t.Context(), attachment, netip.MustParseAddr(listenerAddr)); !errors.Is(err, test.failure) {
+				t.Fatalf("bind error = %v, want status write failure", err)
+			}
+			if listens != 0 || attempts != test.attempts {
+				t.Fatalf("Listen calls=%d status attempts=%d, want 0 and %d", listens, attempts, test.attempts)
+			}
+			if err := harness.c.Get(t.Context(), client.ObjectKeyFromObject(attachment), attachment); err != nil {
+				t.Fatal(err)
+			}
+			if !meta.IsStatusConditionTrue(attachment.Status.Conditions, galacticv1alpha1.EdgeAttachmentReady) {
+				t.Fatal("failed update changed persisted Ready condition")
+			}
+			failWrites = false
+			if err := listener.bind(t.Context(), attachment, netip.MustParseAddr(listenerAddr)); !errors.Is(err, listenErr) {
+				t.Fatalf("retry bind error = %v, want Listen call", err)
+			}
+			if err := harness.c.Get(t.Context(), client.ObjectKeyFromObject(attachment), attachment); err != nil {
+				t.Fatal(err)
+			}
+			if listens != 1 || !meta.IsStatusConditionFalse(attachment.Status.Conditions, galacticv1alpha1.EdgeAttachmentReady) {
+				t.Fatal("Listen must run only after Ready=False is persisted")
+			}
+		})
+	}
+}
+
+func TestListenerPreparationBeforeReadyAndAfterRebind(t *testing.T) {
+	lh := newListenerHarness(t)
+	var prepared atomic.Bool
+	var stops atomic.Int32
+	lh.l.cfg.Prepare = func(context.Context) error {
+		if !lh.l.Serving() {
+			t.Error("preparation ran before the transports were bound")
+		}
+		if !prepared.Load() {
+			return errors.New("managed endpoint synchronization pending")
+		}
+		return nil
+	}
+	lh.l.cfg.Invalidate = func() {
+		prepared.Store(false)
+		stops.Add(1)
+	}
+	att := lh.settle("EndpointsNotReady")
+	if meta.IsStatusConditionTrue(att.Status.Conditions, galacticv1alpha1.EdgeAttachmentReady) {
+		t.Fatal("unprepared listener reports Ready")
+	}
+	prepared.Store(true)
+	lh.settle("Serving")
+	lh.l.unbind("transport lost")
+	if stops.Load() != 1 || prepared.Load() {
+		t.Fatal("transport loss did not invalidate preparation")
+	}
+	lh.settle("EndpointsNotReady")
+	prepared.Store(true)
+	att = lh.settle("Serving")
+	meta.SetStatusCondition(&att.Status.Conditions, metav1.Condition{Type: galacticv1alpha1.EdgeAttachmentDraining,
+		Status: metav1.ConditionTrue, Reason: listenerDrainingReason})
+	if err := lh.c.Status().Update(t.Context(), att); err != nil {
+		t.Fatal(err)
+	}
+	prepared.Store(false)
+	lh.settle("EndpointsNotReady")
+	if !lh.l.Serving() {
+		t.Fatal("preparation failure closed draining connections")
+	}
+	lh.l.Stop(t.Context())
+	if lh.l.Serving() || stops.Load() != 2 {
+		t.Fatal("shutdown did not invalidate and close the binding")
+	}
+}
+
+func TestListenerLeaseChangesInvalidatePreparation(t *testing.T) {
+	lh := newListenerHarness(t)
+	var invalidations atomic.Int32
+	lh.l.cfg.Invalidate = func() { invalidations.Add(1) }
+	renewed := *lh.a.lease.Load()
+	renewed.Deadline += time.Minute
+	lh.a.setLease(&renewed)
+	if invalidations.Load() != 0 {
+		t.Fatal("ordinary lease renewal invalidated endpoint preparation")
+	}
+	lh.a.setLease(nil)
+	if invalidations.Load() != 1 {
+		t.Fatal("lease loss retained endpoint preparation")
+	}
+	lh.a.setLease(&renewed)
+	if invalidations.Load() != 2 {
+		t.Fatal("lease reacquisition retained endpoint preparation")
+	}
+	replacement := renewed
+	replacement.Epoch++
+	lh.a.setLease(&replacement)
+	if invalidations.Load() != 3 {
+		t.Fatal("replacement lease epoch retained endpoint preparation")
+	}
 }
 
 // TestListenerUnbindClosesConnections checks that closing a binding also
