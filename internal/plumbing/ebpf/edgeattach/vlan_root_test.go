@@ -50,6 +50,10 @@ const (
 	vtFabVID   = 303
 	vtPort     = 443
 	vtRtr      = "rtr"
+	// vtPub is the gateway's public parent, and vtPubMember its member when
+	// the parent is a bond.
+	vtPub       = "pub"
+	vtPubMember = "pubm"
 )
 
 var (
@@ -115,6 +119,9 @@ type vtTopo struct {
 	dispatch bool
 	// localBackend puts the VIP's only backend on the gateway's own node.
 	localBackend bool
+	// pubBond makes the public parent a bond pub whose one member pubm
+	// pairs with rtr.
+	pubBond bool
 }
 
 type vtLab struct {
@@ -128,6 +135,8 @@ type vtLab struct {
 	rtrNS, nhNS            ns.NetNS // where rtrLogical and nhLogical live
 	rtrCap, nhCap          int      // captures on the physical peers
 	gwPubMAC, gwFabMAC     net.HardwareAddr
+	// dispatcher is the node's XDP dispatcher in a dispatch topology.
+	dispatcher *xdpdispatch.Dispatcher
 }
 
 func newNS(t *testing.T) ns.NetNS {
@@ -267,7 +276,7 @@ func newVTLab(t *testing.T, topo vtTopo, mode xdpmode.Mode) *vtLab {
 	t.Helper()
 	l := &vtLab{t: t, gw: newNS(t), rtr: newNS(t), nh: newNS(t)}
 	l.rtrNS, l.nhNS = l.rtr, l.nh
-	l.pubLogical, l.rtrLogical, l.fabLogical, l.nhLogical = "pub", vtRtr, "fab", "nh"
+	l.pubLogical, l.rtrLogical, l.fabLogical, l.nhLogical = vtPub, vtRtr, "fab", "nh"
 	in(t, l.gw, func() error { return l.links(topo) })
 	l.vlans(topo)
 	l.addressing(topo, vtPassProgram(t))
@@ -288,32 +297,42 @@ func (l *vtLab) links(topo vtTopo) error {
 			return err
 		}
 	}
-	if err := vtVethTo("pub", vtRtr, l.rtr); err != nil {
+	if topo.pubBond {
+		if err := vtBond(vtPub, vtPubMember, vtRtr, l.rtr); err != nil {
+			return err
+		}
+	} else if err := vtVethTo(vtPub, vtRtr, l.rtr); err != nil {
 		return err
 	}
 	if !topo.fabBond {
 		return vtVethTo("fab", "nh", l.nh)
 	}
-	b := netlink.NewLinkBond(netlink.LinkAttrs{Name: "fab"})
+	return vtBond("fab", "fabm", "nh", l.nh)
+}
+
+// vtBond creates an active-backup bond name whose one member, member, is a
+// veth paired with peerName in peer.
+func vtBond(name, member, peerName string, peer ns.NetNS) error {
+	b := netlink.NewLinkBond(netlink.LinkAttrs{Name: name})
 	b.Mode, b.Miimon = netlink.BOND_MODE_ACTIVE_BACKUP, 100
 	if err := netlink.LinkAdd(b); err != nil {
 		return fmt.Errorf("add bond: %w", err)
 	}
-	if err := vtVethTo("fabm", "nh", l.nh); err != nil {
+	if err := vtVethTo(member, peerName, peer); err != nil {
 		return err
 	}
-	m, err := netlink.LinkByName("fabm")
+	m, err := netlink.LinkByName(member)
 	if err != nil {
 		return err
 	}
 	_ = netlink.LinkSetDown(m)
-	if err := netlink.LinkSetMasterByIndex(m, mustIndex("fab")); err != nil {
-		return fmt.Errorf("enslave fabm: %w", err)
+	if err := netlink.LinkSetMasterByIndex(m, mustIndex(name)); err != nil {
+		return fmt.Errorf("enslave %s: %w", member, err)
 	}
-	if err := vtUp("fabm"); err != nil {
+	if err := vtUp(member); err != nil {
 		return err
 	}
-	return vtUp("fab")
+	return vtUp(name)
 }
 
 // vlans adds each tagged side's VLAN netdevices on both ends.
@@ -322,10 +341,10 @@ func (l *vtLab) vlans(topo vtTopo) {
 	in(t, l.gw, func() error {
 		var err error
 		if topo.pubTagged {
-			if l.pubLogical, err = vtAddVLAN("pub", vtPubVID); err != nil {
+			if l.pubLogical, err = vtAddVLAN(vtPub, vtPubVID); err != nil {
 				return err
 			}
-			other, err := vtAddVLAN("pub", vtOtherVID)
+			other, err := vtAddVLAN(vtPub, vtOtherVID)
 			if err != nil {
 				return err
 			}
@@ -335,7 +354,7 @@ func (l *vtLab) vlans(topo vtTopo) {
 		}
 		switch {
 		case topo.fabOnPub:
-			l.fabLogical, err = vtAddVLAN("pub", vtFabVID)
+			l.fabLogical, err = vtAddVLAN(vtPub, vtFabVID)
 		case topo.fabTagged:
 			l.fabLogical, err = vtAddVLAN("fab", vtFabVID)
 		}
@@ -467,6 +486,7 @@ func (l *vtLab) load(topo vtTopo, mode xdpmode.Mode) error {
 		if dispatcher, err = vtDispatcher(t, mode); err != nil {
 			return err
 		}
+		l.dispatcher = dispatcher
 		opts = &ebpf.CollectionOptions{MapReplacements: dispatcher.Maps()}
 	}
 	if err := edgeprog.LoadEdgedsrObjects(&objs, opts); err != nil {

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -711,6 +712,54 @@ func (l *Locked) Release(ifindex int) error {
 		return fmt.Errorf("xdpdispatch: release ifindex %d: %w", ifindex, errors.Join(errs...))
 	}
 	return nil
+}
+
+// PinnedLinks returns, sorted, the ifindex of every interface a live pinned
+// dispatcher link holds, in either mode. A pin whose interface is gone is left
+// out; PruneDefunct removes it.
+func (d *Dispatcher) PinnedLinks() ([]int, error) {
+	entries, err := os.ReadDir(filepath.Join(d.dir, linksDirName))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("xdpdispatch: list pinned links: %w", err)
+	}
+	var out []int
+	for _, e := range entries {
+		ifindex, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		pinned, err := d.Pinned(ifindex)
+		if err != nil {
+			return nil, err
+		}
+		if pinned {
+			out = append(out, ifindex)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+// RoleRows returns every interface's role bits, keyed by ifindex. An
+// interface with no bits has no row.
+func (d *Dispatcher) RoleRows() (map[int]Role, error) {
+	rows := map[int]Role{}
+	var (
+		key, val uint32
+		it       = d.maps.IfaceRoles.Iterate()
+	)
+	for it.Next(&key, &val) {
+		if val != 0 {
+			rows[int(key)] = Role(val)
+		}
+	}
+	if err := it.Err(); err != nil {
+		return nil, fmt.Errorf("xdpdispatch: list role rows: %w", err)
+	}
+	return rows, nil
 }
 
 // PruneDefunct releases every pinned link whose interface is gone and drops
