@@ -486,10 +486,14 @@ row_V14() {
 cilium_vlan_drops() {
   log_cmd cilium-dbg metrics list "($1)"
   [ "${DRY_RUN}" = 1 ] && return 0
-  local pod
-  pod=$(docker exec "${CP}" kubectl -n kube-system get pods -l k8s-app=cilium --field-selector "spec.nodeName=$1" -o name 2>/dev/null)
-  docker exec "${CP}" kubectl -n kube-system exec "${pod}" -c cilium-agent -- cilium-dbg metrics list 2>/dev/null \
-    | grep -i 'drop' | grep -i 'vlan' >"$2" || echo "no VLAN drop counters" >"$2"
+  local pod metrics
+  pod=$(docker exec "${CP}" kubectl -n kube-system get pods -l k8s-app=cilium --field-selector "spec.nodeName=$1" -o name 2>&1)
+  if [ -z "${pod}" ] || [[ "${pod}" != pod/* ]] ||
+    ! metrics=$(docker exec "${CP}" kubectl -n kube-system exec "${pod}" -c cilium-agent -- cilium-dbg metrics list 2>&1); then
+    echo "could not read Cilium metrics on $1: ${pod}${metrics:+ ${metrics}}" >"$2"
+    return 0
+  fi
+  grep -i 'drop' <<<"${metrics}" | grep -i 'vlan' >"$2" || echo "no VLAN drop counters (metrics read from ${pod})" >"$2"
 }
 
 # third_vlan SIDE: V15 on one side's parent.
@@ -529,11 +533,11 @@ third_vlan() {
   fi
   if [ "${waited}" -lt 0 ]; then
     cilium_vlan_drops "${b_node}" "${OUT}/V15-${side}-cilium-after.txt"
-  [[ "${a_node}" == clab-* ]] || cilium_vlan_drops "${a_node}" "${OUT}/V15-${side}-cilium-peer-after.txt"
+    [[ "${a_node}" == clab-* ]] || cilium_vlan_drops "${a_node}" "${OUT}/V15-${side}-cilium-peer-after.txt"
     x docker exec "${a_node}" ip link del "${dev_a}"
     x docker exec "${b_node}" ip link del "${dev_b}"
-    record V15 "${side}" FAIL "not admitted: no round trip on VLAN ${THIRD_VID} within ${ADMIT_WAIT:-60} s; Cilium VLAN filter drops in V15-${side}-cilium-*.txt" \
-      "V15-${side}-cilium-before.txt V15-${side}-cilium-after.txt"
+    record V15 "${side}" FAIL "not admitted: no round trip on VLAN ${THIRD_VID} within ${ADMIT_WAIT:-60} s; see the Cilium counters for the cause" \
+      "V15-${side}-cilium-*.txt"
     return
   fi
   x docker exec "${a_node}" ip -6 neigh flush dev "${dev_a}"
@@ -556,7 +560,7 @@ third_vlan() {
   fi
   record V15 "${side}" "$(verdict "${ra}" "${rb}" "${tag}")" \
     "admitted after ${waited} s; pings ${a_node#clab-"${LAB}"-}->${b_node} exit ${ra}, back exit ${rb}; ${tagobs} frames tagged ${THIRD_VID}; Galactic counters in V15-${side}-counters.txt" \
-    "V15-${side}-a.txt V15-${side}-b.txt V15-${side}-tags.txt V15-${side}-counters.txt V15-${side}-cilium-before.txt V15-${side}-cilium-after.txt"
+    "V15-${side}-a.txt V15-${side}-b.txt V15-${side}-tags.txt V15-${side}-counters.txt V15-${side}-cilium-*.txt"
 }
 
 row_V15() {
