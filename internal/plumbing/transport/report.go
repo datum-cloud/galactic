@@ -129,6 +129,11 @@ type Tracker struct {
 	mu      sync.Mutex
 	current *Set
 	seen    bool
+
+	// failMu guards the failure Record last reported.
+	failMu      sync.Mutex
+	lastFailure string
+	invalid     *ValidationError
 }
 
 // NewTracker returns a Tracker whose log lines name component, such as
@@ -196,6 +201,60 @@ func (t *Tracker) Fail(err error) {
 		return
 	}
 	slog.Warn("transport: could not resolve sides", "component", t.component, "err", err)
+}
+
+// Record publishes one resolution of the component's sides: set, which may be
+// partial or nil, and err, the resolution's failure or nil.
+//
+// A failure is logged and counted once while it persists (Fail), so a check
+// that runs on every netlink event does not repeat it, and
+// galactic_transport_validation_failures_total counts distinct failures. A
+// nil err clears it. A non-nil set is then observed (Observe).
+//
+// It returns the *ValidationError err carries, nil when it carries none, and
+// whether that differs from the previous call's. A component treats a
+// non-nil result as a broken contract: at startup it refuses to start, later
+// it reports not-ready until a resolution succeeds.
+func (t *Tracker) Record(set *Set, err error) (invalid *ValidationError, changed bool) {
+	t.failMu.Lock()
+	var ve *ValidationError
+	if !errors.As(err, &ve) {
+		ve = nil
+	}
+	changed = !sameValidation(t.invalid, ve)
+	t.invalid = ve
+	report := false
+	switch {
+	case err == nil:
+		t.lastFailure = ""
+	case err.Error() != t.lastFailure:
+		t.lastFailure = err.Error()
+		report = true
+	}
+	t.failMu.Unlock()
+
+	if report {
+		t.Fail(err)
+	}
+	if set != nil {
+		t.Observe(set)
+	}
+	return ve, changed
+}
+
+// Invalid returns the *ValidationError the last Record call carried, nil
+// when it carried none or Record was never called.
+func (t *Tracker) Invalid() *ValidationError {
+	t.failMu.Lock()
+	defer t.failMu.Unlock()
+	return t.invalid
+}
+
+func sameValidation(a, b *ValidationError) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func infoLabels(r Resolution) []string {

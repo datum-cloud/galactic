@@ -320,3 +320,43 @@ func TestTrackerReplacesInfoSeriesAndCounts(t *testing.T) {
 		t.Fatal("Fail must keep the observed sides")
 	}
 }
+
+func TestTrackerRecordReportsAFailureOnceAndKeepsItForReadiness(t *testing.T) {
+	sideInfo.Reset()
+	validationFailures.Reset()
+
+	links := topology()
+	tr := NewTracker("test")
+	good, _ := NewSet(mustResolve(t, links, SidePublic, "bond0.101"))
+	if invalid, changed := tr.Record(good, nil); invalid != nil || changed {
+		t.Fatalf("Record(valid) = %v, %v; want nil, false", invalid, changed)
+	}
+	if tr.Current() != good {
+		t.Fatal("Record did not observe the set")
+	}
+
+	_, err := ResolveWith(links, SideFabric, "qinq")
+	for i := range 3 {
+		invalid, changed := tr.Record(nil, fmt.Errorf("wrapped: %w", err))
+		if invalid == nil || invalid.Rule != RuleVLANProtocol || changed != (i == 0) {
+			t.Fatalf("Record(invalid) #%d = %v, %v; want %s, %v", i, invalid, changed, RuleVLANProtocol, i == 0)
+		}
+	}
+	if v := testutil.ToFloat64(validationFailures.WithLabelValues("fabric", string(RuleVLANProtocol))); v != 1 {
+		t.Fatalf("a persisting failure was counted %v times, want 1", v)
+	}
+	if tr.Invalid() == nil || tr.Current() != good {
+		t.Fatal("Record(invalid) must keep the failure and the observed sides")
+	}
+
+	if invalid, changed := tr.Record(nil, errors.New("transient")); invalid != nil || !changed {
+		t.Fatalf("Record(transient) = %v, %v; want nil, true", invalid, changed)
+	}
+	if invalid, changed := tr.Record(good, nil); invalid != nil || changed {
+		t.Fatalf("Record(valid again) = %v, %v; want nil, false", invalid, changed)
+	}
+	tr.Record(nil, err)
+	if v := testutil.ToFloat64(validationFailures.WithLabelValues("fabric", string(RuleVLANProtocol))); v != 2 {
+		t.Fatalf("a failure after a success was counted %v times in all, want 2", v)
+	}
+}
