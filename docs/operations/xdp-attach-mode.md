@@ -212,6 +212,42 @@ attaches one fresh.
 A pinned link whose current mode can't be read is left alone with an error
 rather than detached, and so is a foreign XDP program in either mode.
 
+## Interfaces a component no longer selects
+
+The dispatcher's links outlive the process that attached them. So when a
+restart changes what `galactic-gateway` or `galactic-nat` selects, such as a
+side moving from its bond members to a VLAN netdevice, or back, the new
+process takes the old interfaces off itself:
+
+1. It covers the interfaces it now selects first. Nothing comes off until
+   every one of them is covered.
+2. It removes its own role bits from every other interface. That stops its
+   programs from claiming frames there at once. Another datapath's role bits
+   and every slot stay as they are.
+3. It detaches the dispatcher from every other interface that no Galactic
+   role uses any more. An interface another datapath still uses keeps the
+   dispatcher.
+4. Detaching bounces the interface as attaching does, so the same bond guards
+   apply. A member that is the only one of its bond carrying traffic keeps
+   the dispatcher, with no role, until a sibling carries traffic. Each
+   detached member is waited back into its bond before the next is touched.
+   An interface left attached is logged and tried again on the next pass.
+
+The gateway also retires after every re-resolution, so a member that leaves
+its bond loses the hook without a restart. A role the gateway no longer runs,
+such as the public role with load balancing off, comes off every interface.
+`galactic-nat` retires on its first pass that covers every uplink, and after
+later re-resolutions only with an explicit
+`GALACTIC_NAT_UPLINK_INTERFACES`. An auto-detected uplink set follows routes,
+and a route flap would bounce the uplink twice, so an auto-detected uplink
+keeps its hook until the next restart selects without it.
+
+A component in direct mode uses the dispatcher nowhere. At startup it takes
+its roles off every interface a dispatch-mode predecessor left them on, and
+detaches the dispatcher wherever no role is left. A direct-mode process's own
+links are not pinned, so a restart detaches them, and it detaches an interface
+it no longer selects in the same way as above.
+
 ## Performance
 
 Generic mode allocates an skb for every frame before the program runs, so

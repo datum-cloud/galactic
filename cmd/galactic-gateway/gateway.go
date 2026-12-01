@@ -298,14 +298,19 @@ func installGateway(
 	for _, target := range append(slices.Clone(targets), returnTargets...) {
 		coverage.configured[target] = true
 	}
-	var missing []string
+	var publicMissing, returnMissing []string
 	if publicSet != nil {
-		missing = publicSet.reconcile(ctx, targets)
+		publicMissing = publicSet.reconcile(ctx, targets)
 	}
 	if returnSet != nil {
-		missing = append(missing, returnSet.reconcile(ctx, returnTargets)...)
+		returnMissing = returnSet.reconcile(ctx, returnTargets)
 	}
-	coverage.set(missing)
+	coverage.set(append(slices.Clone(publicMissing), returnMissing...))
+	// A hook an earlier process left on an interface this one no longer
+	// selects, such as a bond member after the side moved to a VLAN
+	// netdevice, comes off once the side's new targets are all covered.
+	retireCovered(ctx, publicSet, targets, publicMissing)
+	retireCovered(ctx, returnSet, returnTargets, returnMissing)
 	// A side that broke a rule since the check above turns readiness off, as
 	// a later re-resolution would.
 	if invalid, _ := syncVLANEgress(objs.VlanEgress, publicInterface, internalInterfaces); invalid != nil {
@@ -360,8 +365,13 @@ var transportLinks = transport.Netlink
 // targetSet keeps one of the gateway's programs on a set of interfaces and
 // reports the ones it does not cover: xdpattach.Set in direct mode,
 // xdpattach.DispatchSet in dispatch mode.
+//
+// retire takes the program off every interface outside targets that an
+// earlier resolution, or an earlier process, put it on, and
+// returns the ones still holding a hook it could not detach yet.
 type targetSet interface {
 	reconcile(ctx context.Context, targets []string) (missing []string)
+	retire(ctx context.Context, targets []string) (pending []string)
 }
 
 type directSet struct{ *xdpattach.Set }
@@ -371,10 +381,16 @@ func (s directSet) reconcile(_ context.Context, targets []string) []string {
 	return uncovered(targets, s.Attached())
 }
 
+func (s directSet) retire(_ context.Context, targets []string) []string { return s.Retire(targets) }
+
 type dispatchSet struct{ *xdpattach.DispatchSet }
 
 func (s dispatchSet) reconcile(ctx context.Context, targets []string) []string {
 	return s.Reconcile(ctx, targets)
+}
+
+func (s dispatchSet) retire(ctx context.Context, targets []string) []string {
+	return s.Retire(ctx, targets)
 }
 
 // attachDirect loads the programs with their own dispatcher maps and attaches
@@ -393,6 +409,15 @@ func attachDirect(ctx context.Context, dispatchDir, edgeDir string, mode xdpmode
 		xdpdispatch.SlotGatewayLB, xdpdispatch.SlotGatewayReturn); err != nil {
 		return nil, nil, nil, fmt.Errorf("%w; set %s=%s", err, config.EnvGatewayXDPAttach,
 			config.GatewayXDPAttachDispatch)
+	}
+	// A dispatch-mode predecessor may have left the gateway's roles on
+	// interfaces other than today's targets. In direct mode the gateway uses
+	// the dispatcher nowhere, so its roles come off everywhere, and the
+	// dispatcher with them wherever no other datapath uses it.
+	if pending, err := xdpattach.ReleaseDispatcherRoles(ctx, dispatchDir, mode,
+		xdpdispatch.RolePublicLB|xdpdispatch.RoleInternalReturn); err != nil || len(pending) > 0 {
+		slog.Warn("Cannot take the XDP dispatcher off every interface the edge gateway left it on",
+			"pending", pending, "err", err)
 	}
 
 	objs, err := edgeattach.Load(edgeDir, nil)
@@ -506,6 +531,20 @@ func joinDispatcher(ctx context.Context, dispatchDir, edgeDir string, mode xdpmo
 			return fail(err)
 		}
 		ret = dispatchSet{rs}
+	}
+	// A role this process does not run comes off every interface an earlier
+	// process gave it to; the sets retire the others once they cover their
+	// targets.
+	for role, runs := range map[xdpdispatch.Role]bool{
+		xdpdispatch.RolePublicLB: withLB, xdpdispatch.RoleInternalReturn: withReturn,
+	} {
+		if runs {
+			continue
+		}
+		if pending, err := xdpattach.RetireRole(ctx, dispatcher, role, nil); err != nil || len(pending) > 0 {
+			slog.Warn("Cannot take an edge gateway role this node no longer runs off every interface",
+				"role", uint32(role), "pending", pending, "err", err)
+		}
 	}
 
 	// A lapsed lease shows as missing interfaces within one coverage resync,
@@ -647,8 +686,9 @@ func (c *datapathCoverage) configure(targets []string) []string {
 }
 
 // watchTargets re-resolves the public and internal interfaces on every netlink
-// link or route change, until ctx is done, and attaches each set's program to
-// any resolved target it does not hold yet. A nil set is skipped. A
+// link or route change, until ctx is done, attaches each set's program to any
+// resolved target it does not hold yet, and takes it off every interface no
+// longer resolved, such as a member that left its bond. A nil set is skipped. A
 // resolution failure, such as a bond in the moment between losing a member and
 // enslaving its replacement, keeps every attachment and skips that pass. So
 // does a side that breaks the transport contract, which coverage then reports
@@ -699,18 +739,30 @@ func resyncTargets(ctx context.Context, publicInterface string, internalInterfac
 
 	// A target whose forwarding sysctls failed is left out of the set and
 	// counted missing; configure retries it on the next pass.
-	var missing []string
+	var publicMissing, returnMissing []string
 	if publicSet != nil {
 		ready := coverage.configure(targets)
-		missing = append(publicSet.reconcile(ctx, ready), uncovered(targets, ready)...)
+		publicMissing = append(publicSet.reconcile(ctx, ready), uncovered(targets, ready)...)
 	}
 	if returnSet != nil {
 		ready := coverage.configure(returnTargets)
-		missing = append(missing, returnSet.reconcile(ctx, ready)...)
-		missing = append(missing, uncovered(returnTargets, ready)...)
+		returnMissing = append(returnSet.reconcile(ctx, ready), uncovered(returnTargets, ready)...)
 	}
-	coverage.set(dedupe(missing))
+	coverage.set(dedupe(append(slices.Clone(publicMissing), returnMissing...)))
+	retireCovered(ctx, publicSet, targets, publicMissing)
+	retireCovered(ctx, returnSet, returnTargets, returnMissing)
 	ipv4.track(append(slices.Clone(targets), returnTargets...))
+}
+
+// retireCovered takes set's program off every interface outside targets, but
+// only once missing, the targets set does not cover, is empty, so an old hook
+// never comes off while the new selection still lacks one. A nil set is
+// skipped.
+func retireCovered(ctx context.Context, set targetSet, targets, missing []string) {
+	if set == nil || len(missing) > 0 {
+		return
+	}
+	set.retire(ctx, targets)
 }
 
 // dedupe drops repeated names, keeping the first of each.
