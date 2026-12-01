@@ -28,11 +28,12 @@ import (
 // role, and reads coverage back from the pinned state. The datapath fills its
 // slot and renews the slot's lease itself.
 //
-// Unlike Set, nothing here is all-or-nothing and nothing is ever detached: an
+// Unlike Set, nothing here is all-or-nothing, and Reconcile never detaches: an
 // interface the dispatcher cannot hold yet is reported missing and tried again
 // on the next Reconcile, and an interface that leaves the set keeps the root
-// (another datapath may still use it) and its role (an auto-detected uplink
-// set is often partial while routing converges).
+// and its role until the caller calls Retire. A caller whose selection can
+// shrink only for a moment, such as an auto-detected uplink set while routing
+// converges, retires on startup alone.
 type DispatchSet struct {
 	backend dispatchBackend
 	// mode is the dispatcher's attach mode, which decides the pre-attach
@@ -59,6 +60,9 @@ type dispatchBackend interface {
 	coverage(ifindex int) error
 	// prune releases pinned links whose interface is gone.
 	prune(ctx context.Context) error
+	// retire takes the datapath's role off every interface outside keep and
+	// detaches the dispatcher where no role is left (RetireRole).
+	retire(ctx context.Context, keep []string) ([]string, error)
 }
 
 // NewDispatchSet returns a DispatchSet putting program's slot on interfaces
@@ -178,6 +182,26 @@ func (s *DispatchSet) attachable(name string) error {
 	return nil
 }
 
+// Retire takes this datapath's role off every interface outside keep, and
+// detaches the dispatcher from every interface outside keep that no Galactic
+// role uses any more (RetireRole). Reconcile never does either, so a caller
+// retires once the interfaces it now selects are covered, on startup and after
+// each change to its selection. It returns the interfaces still holding the
+// dispatcher that it could not detach yet; none of them carries this
+// datapath's role.
+func (s *DispatchSet) Retire(ctx context.Context, keep []string) []string {
+	pending, err := s.backend.retire(ctx, keep)
+	if err != nil {
+		slog.Warn("xdpattach: cannot retire the datapath from every interface it no longer selects, will retry",
+			"err", err)
+	}
+	if len(pending) > 0 {
+		slog.Warn("xdpattach: the XDP dispatcher is still attached to interfaces no datapath selects",
+			"interfaces", pending)
+	}
+	return pending
+}
+
 // Missing returns what the last Reconcile reported missing.
 func (s *DispatchSet) Missing() []string {
 	s.mu.Lock()
@@ -235,6 +259,10 @@ func (k *kernelDispatch) ensure(ctx context.Context, ifindex int, guard, afterBo
 }
 
 func (k *kernelDispatch) coverage(ifindex int) error { return k.d.Coverage(ifindex, k.slot, k.program) }
+
+func (k *kernelDispatch) retire(ctx context.Context, keep []string) ([]string, error) {
+	return RetireRole(ctx, k.d, k.role, keep)
+}
 
 func (k *kernelDispatch) prune(ctx context.Context) error {
 	l, err := k.d.Lock(ctx)

@@ -25,6 +25,7 @@ type fakeDispatch struct {
 	coverageErr    map[int]error
 	ensured        []int
 	prunes         int
+	retired        [][]string
 }
 
 func newFakeDispatch() *fakeDispatch {
@@ -67,6 +68,11 @@ func (f *fakeDispatch) coverage(ifindex int) error {
 func (f *fakeDispatch) prune(context.Context) error {
 	f.prunes++
 	return nil
+}
+
+func (f *fakeDispatch) retire(_ context.Context, keep []string) ([]string, error) {
+	f.retired = append(f.retired, keep)
+	return nil, nil
 }
 
 func TestDispatchSet_PutsTheDispatcherOnEveryInterface(t *testing.T) {
