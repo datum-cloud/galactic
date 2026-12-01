@@ -372,7 +372,12 @@ as the replacement programs. Both resolver frontends can continue forwarding
 while those programs are replaced. Missing identities, incomplete chains and
 changed map generations require new tokens; old authorization cannot transfer
 to them. An incompatible map layout still drains authorization before replacing
-maps, and the router must rebuild the policy before forwarding resumes.
+maps, and the router must rebuild the policy before forwarding resumes. The
+router does so on its next service-route resync, at most 30 seconds later, and
+needs no restart. When a replaced map belongs to the service map set, the
+router sees the new map IDs. When it does not, as when only the drop counters
+grow, the router finds the gate it finalized closed, rebuilds its generation
+behind it and reopens it.
 
 This continuity applies to an unchanged set of referenced maps. A program that
 starts referencing another map conservatively requires reauthorization even

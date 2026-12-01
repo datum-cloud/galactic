@@ -283,7 +283,7 @@ func TestInitializePreservesPinnedState(t *testing.T) {
 }
 
 func TestInitializeDoesNotDisableFinalizedPolicy(t *testing.T) {
-	policyState := &recordingTable{}
+	policyState := &pinnedGate{}
 	ids := mapSetIDs{1, 2, 3, 4, 5, 6}
 	programmer := &EBPFRouteProgrammer{
 		tables: serviceroutemap.New(

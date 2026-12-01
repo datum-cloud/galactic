@@ -8,6 +8,7 @@ package serviceroute
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -217,5 +218,56 @@ func TestInheritedGateClosesWhenFinalizeFails(t *testing.T) {
 	}
 	if gate.enabled != 0 || programmer.inheritedGate {
 		t.Fatalf("gate=%d inherited=%t after a failed Finalize, want closed", gate.enabled, programmer.inheritedGate)
+	}
+}
+
+// Before the CNI replaces an incompatible pinned map, it closes the gate and
+// empties the access, reverse and remote grant tables. When the replaced map
+// is not a service map, the service map set keeps its IDs, so the finalized
+// router sees no map change. Its next resync must still find the closed
+// gate, rebuild its generation and reopen the gate, or private services on
+// the node stay down until the router restarts.
+func TestFinalizedRouterReopensGateClosedByDatapath(t *testing.T) {
+	routes, access, grants := &recordingTable{}, &recordingTable{}, &recordingTable{}
+	gate := &pinnedGate{}
+	programmer := testRouteProgrammer(routes, access, grants)
+	programmer.tables = serviceroutemap.New(routes, access, &recordingTable{}, grants,
+		&recordingTable{identityTokens: map[uint32]uint64{10: 100, 20: 200}}, gate, &recordingTable{})
+	ids := mapSetIDs{1, 2, 3, 4, 5, 6, 7}
+	programmer.mapIDs = ids
+	programmer.mapIDsValid = true
+	programmer.readMapIDsFn = func(string) (mapSetIDs, error) { return ids, nil }
+	programmer.targetIndexFn = func(name string) (uint32, error) {
+		switch name {
+		case testConsumerDeviceName:
+			return 10, nil
+		case testProducerDeviceName:
+			return 20, nil
+		default:
+			return 0, fmt.Errorf("unknown interface %q", name)
+		}
+	}
+	if err := programmer.Apply(localTestIntent()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if err := programmer.Finalize(); err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+	if gate.enabled != 1 {
+		t.Fatal("test setup: Finalize left the gate closed")
+	}
+
+	gate.enabled = 0
+	accessPuts := access.puts
+	if err := programmer.Initialize(); err != nil {
+		t.Fatalf("resync Initialize: %v", err)
+	}
+	if gate.enabled != 1 || !programmer.policyFinalized {
+		t.Fatalf("gate=%d finalized=%t after resync, want the router to reopen the gate it finalized",
+			gate.enabled, programmer.policyFinalized)
+	}
+	if access.puts <= accessPuts {
+		t.Fatalf("access puts = %d after resync, want the drained access rows rewritten (more than %d)",
+			access.puts, accessPuts)
 	}
 }
