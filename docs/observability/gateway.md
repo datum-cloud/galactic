@@ -59,7 +59,10 @@ so there is no connection table to report. See
   FORWARD hook, unlike the XDP path, so a host firewall that drops forwarded
   traffic drops them too. A reply has no connection-tracking entry there, so
   a reply tracking judges invalid, such as a TCP SYN-ACK, is dropped by an
-  invalid-state rule like kube-proxy's `KUBE-FORWARD`.
+  invalid-state rule like kube-proxy's `KUBE-FORWARD`. A reply handed over
+  this way still counts in `galactic_edge_return_packets_total`, though the
+  kernel and not `edge_return` forwards it, and never in
+  `galactic_edge_return_dropped_packets_total`.
 - `galactic_edge_redirect_xmit_drops_total` counts frames the kernel dropped
   after an XDP program returned `XDP_REDIRECT`, which the program itself
   records as forwarded. `reason` is the stage and errno: `redirect_<errno>`
