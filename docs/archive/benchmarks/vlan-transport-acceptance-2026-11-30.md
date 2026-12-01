@@ -58,6 +58,29 @@ The lab was returned to C1. Its first baseline after the run failed full-size tr
 
 C4 needs a short rerun once #1552 merges, with the BGP fix.
 
+## C4 rerun, 2026-12-01
+
+| Item       | Value                                                                                                                                                                                                                                                                                                                                                          |
+| ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Code       | This branch at `3c685792`: the epic branch at `fd773e03`, with [#1551](https://github.com/datum-cloud/galactic/pull/1551) and [#1553](https://github.com/datum-cloud/galactic/pull/1553), plus the harness's BGP reset. It predates [#1560](https://github.com/datum-cloud/galactic/pull/1560) and [#1558](https://github.com/datum-cloud/galactic/pull/1558). |
+| Deployment | Images built and the lab deployed from a dedicated worktree of this branch at `3c685792`, with no uncommitted changes                                                                                                                                                                                                                                          |
+| Run        | C1's V07 at 08:03 UTC, then C4 from 08:05 to 08:41 UTC with its reruns, native XDP, VLAN offload on, `CNI_SELECT=by-node`                                                                                                                                                                                                                                      |
+
+C1's V07 passed: after a neighbour flush the first reply took the kernel path, and nothing was dropped.
+
+In C4 the BGP reset moved every route onto the VLAN netdevices before any row ran: 24 checks passed, 5 failed, 7 were skipped and 1 was N/A. Passed: XM, V01 to V06, V08, V11, V12, V13, V16 (wire, with no tag leakage on any link or at the tenant), V17 for every component, all six V18 invalid configurations, V19 (the compute node auto-detected its fabric side), and POST after the revert to C1.
+
+Each failing row failed the same way on its rerun. Cilium reloaded its netdev programs only at 08:40 and 08:41, during the revert, after every row and rerun, so no failure is a lab artifact of those reloads.
+
+| Row | Finding                                                                                                                                                          | Disposition                                                                                                                                                                                                                    |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| V07 | After a neighbour flush on tagged sides, the edge dropped 3 and then 4 replies as conntrack `INVALID`: they took the kernel's forwarding path, not `edge_return` | Code: [#1555](https://github.com/datum-cloud/galactic/issues/1555)                                                                                                                                                             |
+| V10 | Same-node delivery through a tagged public side on dfw-worker3 timed out for IPv6 and IPv4                                                                       | Code: [#1556](https://github.com/datum-cloud/galactic/issues/1556), fixed by [#1560](https://github.com/datum-cloud/galactic/pull/1560) after these images                                                                     |
+| V15 | A third VLAN on each side's parent carried traffic from the edge, but none from tr2 or the compute node to the edge                                              | No Galactic defect ([#1557](https://github.com/datum-cloud/galactic/issues/1557)): Cilium drops a VLAN it has not yet adopted. The check now waits for one round trip each way, at most 60 s, before measuring                 |
+| V09 | Against the C1 baseline of the smoke pass: 64% to 75% of the tenant throughput, 89% to 92% for NAT, and a p99 latency 9% to 17% higher                           | Accepted cost of generic XDP on a tagged side ([contract §8](../../designs/vlan-transport/contract.md#measurement-and-recovery-targets)); [#1406](https://github.com/datum-cloud/galactic/issues/1406) measures it on hardware |
+
+The lab was returned to C1, and every baseline check passed on the first try. V07, V10 and V15 get a final C4 retest once #1555 and #1558 merge.
+
 ## First lab run, 2026-11-30
 
 The first run of the full matrix, at the epic branch head plus the harness, stopped during cell C1 because of harness faults. No C1 result counts as acceptance. The run did find the following, by row:
