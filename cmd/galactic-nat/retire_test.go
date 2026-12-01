@@ -55,10 +55,14 @@ func TestUplinkRetirer_RetiresOnlyOnceCoveredAndOnlyOnceWhenAutoDetected(t *test
 	}
 }
 
+// TestUplinkRetirer_NilRetiresNothing covers a datapath with no retirer,
+// which afterCoverage must tolerate.
 func TestUplinkRetirer_NilRetiresNothing(t *testing.T) {
+	defer func() {
+		if p := recover(); p != nil {
+			t.Fatalf("afterCoverage on a nil retirer panicked: %v", p)
+		}
+	}()
 	var r *uplinkRetirer
 	r.afterCoverage([]string{rtUplink0}, nil)
-	if r != nil {
-		t.Fatal("unreachable")
-	}
 }
