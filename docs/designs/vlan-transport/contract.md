@@ -190,6 +190,8 @@ Other requirements:
 
 "Not claimed" means no Galactic program forwards, translates or delivers the frame to a tenant. It continues to the kernel unchanged, so unrelated trunk traffic keeps its intended path. A Galactic program never forwards a frame between the two sides at Layer 2, and never delivers a frame to a tenant with a transit tag.
 
+Other programs on the parent, such as a cluster CNI's VLAN filter, are outside this contract and can still drop a VLAN's frames there, for example until they admit a VLAN netdevice added later. `TestVLANTransport_UnrelatedVLANHostTraffic` (`internal/plumbing/ebpf/edgeattach`) shows Galactic's own hooks carry such a VLAN both ways.
+
 ## 7. Ownership
 
 | Resource                                          | Owner                                                       |
