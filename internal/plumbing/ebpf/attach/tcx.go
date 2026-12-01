@@ -234,9 +234,35 @@ func checkReached(name string) error {
 	if err != nil {
 		return fmt.Errorf("list tcx programs: %w", err)
 	}
+	// The head link galactic-cni pinned names usid_ingress's program ID, which
+	// needs no more than CAP_BPF to read. Opening a program by ID to read its
+	// name needs CAP_SYS_ADMIN, which galactic-gateway does not hold, so the
+	// name is only the fallback.
+	if id, ok := headProgramIDFn(l); ok && id == ids[0] {
+		return nil
+	}
 	if got, err := programNameFn(ids[0]); err == nil && got == usidIngressProgramName {
 		return nil
 	}
 	return fmt.Errorf("tc program id %d runs ahead of usid_ingress (tcx precedes clsact), "+
 		"so a packet it passes never reaches usid_ingress", ids[0])
+}
+
+// headProgramIDFn returns the program ID of the head link pinned for l, and
+// whether one is pinned and readable. An override point for tests.
+var headProgramIDFn = func(l netlink.Link) (ebpf.ProgramID, bool) {
+	pin, err := headPinPath(l)
+	if err != nil {
+		return 0, false
+	}
+	pinned, err := link.LoadPinnedLink(pin, nil)
+	if err != nil {
+		return 0, false
+	}
+	defer pinned.Close() //nolint:errcheck // read-only query of our own pin
+	info, err := pinned.Info()
+	if err != nil {
+		return 0, false
+	}
+	return info.Program, true
 }

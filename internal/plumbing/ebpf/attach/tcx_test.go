@@ -16,6 +16,7 @@ import (
 	"github.com/cilium/ebpf/link"
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 // TestAttach_HeadOfTCXAheadOfClusterCNI attaches usid_ingress to an interface
@@ -84,6 +85,15 @@ func TestAttach_HeadOfTCXAheadOfClusterCNI(t *testing.T) {
 		}
 		if err := IngressAttachedTo(iface); err != nil {
 			return fmt.Errorf("IngressAttachedTo after Attach: %w", err)
+		}
+		// galactic-gateway cannot read a program's name, which needs
+		// CAP_SYS_ADMIN; the pinned head link alone has to identify it.
+		prevName := programNameFn
+		programNameFn = func(ebpf.ProgramID) (string, error) { return "", unix.EPERM }
+		reachedErr := IngressAttachedTo(iface)
+		programNameFn = prevName
+		if reachedErr != nil {
+			return fmt.Errorf("IngressAttachedTo without program names: %w", reachedErr)
 		}
 
 		if err := Detach([]string{iface}); err != nil {
