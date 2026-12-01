@@ -38,7 +38,7 @@ if dry:
     w("> [!NOTE]")
     w("> Dry run. Every step below was printed, not executed. Nothing was observed, so no row has passed.")
     w("")
-w("Rows and pass conditions: `docs/designs/vlan-transport/acceptance.md`. A row passes only with status PASS and its evidence. SKIP, FAIL and PLANNED are gaps; a skip is never a pass. BASELINE rows are the untagged measurements other cells are compared with, not acceptance. N/A rows are cases the contract excludes for that cell. FLAKE rows failed once in a way an open lab bug explains, and passed on their one rerun; the observed column names the bug.")
+w("Rows and pass conditions: `docs/designs/vlan-transport/acceptance.md`. A row passes only with status PASS and its evidence. SKIP, FAIL and PLANNED are gaps; a skip is never a pass. BASELINE rows are the untagged measurements other cells are compared with, not acceptance. N/A rows are cases the contract excludes for that cell. FLAKE rows failed once in a way an open lab bug explains, and passed on their one rerun; the observed column names the bug. The harness never sets FLAKE itself: the operator reruns a failed row once and marks it after reading both results.")
 w("")
 w("## Pinned revisions")
 w("")
