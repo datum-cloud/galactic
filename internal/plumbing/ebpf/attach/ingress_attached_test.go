@@ -7,6 +7,7 @@ package attach
 import (
 	"testing"
 
+	"github.com/cilium/ebpf"
 	"github.com/vishvananda/netlink"
 )
 
@@ -21,7 +22,9 @@ const (
 // TestIngressAttachedTo covers galactic-gateway's check before it reports
 // local delivery: a bond passes only when usid_ingress's filter is on every
 // member, where tc ingress classifies its traffic, and a plain interface
-// when the filter is on it.
+// when the filter is on it and no other tcx program runs ahead of
+// usid_ingress there. A bond's own tcx chain does not matter: its members
+// claim its traffic.
 func TestIngressAttachedTo(t *testing.T) {
 	bondLink := &netlink.Bond{LinkAttrs: netlink.LinkAttrs{Name: attachedBond, Index: 10}}
 	member := func(name string, index int) netlink.Link {
@@ -38,7 +41,9 @@ func TestIngressAttachedTo(t *testing.T) {
 		name     string
 		iface    string
 		attached map[string]bool
-		wantErr  bool
+		// tcx is each interface's tcx ingress chain, by program name.
+		tcx     map[string][]string
+		wantErr bool
 	}{
 		{name: "bond with every member attached", iface: attachedBond,
 			attached: map[string]bool{attachedBond: true, testIfaceEth0: true, attachedMember: true}},
@@ -46,10 +51,44 @@ func TestIngressAttachedTo(t *testing.T) {
 			attached: map[string]bool{attachedBond: true, testIfaceEth0: true}, wantErr: true},
 		{name: "plain interface attached", iface: attachedNIC, attached: map[string]bool{attachedNIC: true}},
 		{name: "plain interface not attached", iface: attachedNIC, attached: map[string]bool{}, wantErr: true},
+		{name: "plain interface with usid_ingress first in tcx", iface: attachedNIC,
+			attached: map[string]bool{attachedNIC: true},
+			tcx:      map[string][]string{attachedNIC: {usidIngressProgramName, testForeignProgram}}},
+		{name: "plain interface with another program first in tcx", iface: attachedNIC,
+			attached: map[string]bool{attachedNIC: true},
+			tcx:      map[string][]string{attachedNIC: {testForeignProgram}}, wantErr: true},
+		{name: "bond with another program in its own tcx", iface: attachedBond,
+			attached: map[string]bool{attachedBond: true, testIfaceEth0: true, attachedMember: true},
+			tcx:      map[string][]string{attachedBond: {testForeignProgram}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			prevByName, prevList, prevFilters := linkByNameFn, linkListFn, filterListFn
-			t.Cleanup(func() { linkByNameFn, linkListFn, filterListFn = prevByName, prevList, prevFilters })
+			prevByIndex, prevTCX, prevName := linkByIndexFn, tcxQueryFn, programNameFn
+			t.Cleanup(func() {
+				linkByNameFn, linkListFn, filterListFn = prevByName, prevList, prevFilters
+				linkByIndexFn, tcxQueryFn, programNameFn = prevByIndex, prevTCX, prevName
+			})
+			byIndex := map[int]netlink.Link{}
+			for _, l := range links {
+				byIndex[l.Attrs().Index] = l
+			}
+			linkByIndexFn = func(index int) (netlink.Link, error) {
+				if l, ok := byIndex[index]; ok {
+					return l, nil
+				}
+				return nil, netlink.LinkNotFoundError{}
+			}
+			names := map[ebpf.ProgramID]string{}
+			tcxQueryFn = func(ifindex int) ([]ebpf.ProgramID, error) {
+				var ids []ebpf.ProgramID
+				for _, name := range tt.tcx[byIndex[ifindex].Attrs().Name] {
+					id := ebpf.ProgramID(len(names) + 1)
+					names[id] = name
+					ids = append(ids, id)
+				}
+				return ids, nil
+			}
+			programNameFn = func(id ebpf.ProgramID) (string, error) { return names[id], nil }
 			linkByNameFn = func(name string) (netlink.Link, error) {
 				if l, ok := links[name]; ok {
 					return l, nil

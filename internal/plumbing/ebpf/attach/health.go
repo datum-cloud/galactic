@@ -91,7 +91,9 @@ func checkMapsReachable(objs *prog.UsidObjects) error {
 
 // IngressAttachedTo reports whether usid_ingress's filter is on the ingress of
 // iface, or of every member of iface where it is a bond or a VLAN on one,
-// since tc ingress classifies a bond's traffic on its members. A nil error
+// since tc ingress classifies a bond's traffic on its members, and whether no
+// other tcx program runs ahead of it on an interface that is neither a bond
+// nor a bond member (checkReached). A nil error
 // means a packet received on iface, or handed up from its XDP hook, reaches
 // usid_ingress. galactic-gateway checks its public interface this way before
 // it reports that it delivers to backends on its own node.
@@ -100,7 +102,16 @@ func IngressAttachedTo(iface string) error {
 	if err != nil {
 		return fmt.Errorf("attach: expand %q: %w", iface, err)
 	}
-	return checkAttached(names)
+	if err := checkAttached(names); err != nil {
+		return err
+	}
+	var errs []error
+	for _, name := range names {
+		if err := checkReached(name); err != nil {
+			errs = append(errs, fmt.Errorf("attach: health: interface %q: %w", name, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // checkAttached confirms this package's TC-BPF ingress filter is present on
