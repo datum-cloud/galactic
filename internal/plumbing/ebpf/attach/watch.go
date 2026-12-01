@@ -564,6 +564,7 @@ func reconcile(program *ebpf.Program, current, next map[string]struct{}) map[str
 			delete(result, name)
 			continue
 		}
+		attachHeadLogged(program, name)
 		result[name] = struct{}{}
 	}
 
