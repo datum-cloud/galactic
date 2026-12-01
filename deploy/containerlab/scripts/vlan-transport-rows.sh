@@ -481,6 +481,17 @@ row_V14() {
   record V14 "" "$(verdict "${bad}")" "${obs}" "results of ${RUN_ID}"
 }
 
+# cilium_vlan_drops NODE FILE: Cilium's drop counters on NODE that name a
+# VLAN, from its agent's metrics.
+cilium_vlan_drops() {
+  log_cmd cilium-dbg metrics list "($1)"
+  [ "${DRY_RUN}" = 1 ] && return 0
+  local pod
+  pod=$(docker exec "${CP}" kubectl -n kube-system get pods -l k8s-app=cilium --field-selector "spec.nodeName=$1" -o name 2>/dev/null)
+  docker exec "${CP}" kubectl -n kube-system exec "${pod}" -c cilium-agent -- cilium-dbg metrics list 2>/dev/null \
+    | grep -i 'drop' | grep -i 'vlan' >"$2" || echo "no VLAN drop counters" >"$2"
+}
+
 # third_vlan SIDE: V15 on one side's parent.
 third_vlan() {
   local side="$1" a_node a_par b_node b_par a_addr=2001:db8:ffff:15::1 b_addr=2001:db8:ffff:15::2
@@ -495,6 +506,38 @@ third_vlan() {
   x docker exec "${b_node}" ip link add link "${b_par}" name "${dev_b}" type vlan id "${THIRD_VID}"
   x docker exec "${a_node}" sh -c "ip link set ${dev_a} up && ip -6 addr add ${a_addr}/64 dev ${dev_a} nodad"
   x docker exec "${b_node}" sh -c "ip link set ${dev_b} up && ip -6 addr add ${b_addr}/64 dev ${dev_b} nodad"
+  # Cilium drops a VLAN it has not adopted yet (DROP_VLAN_FILTERED), so wait
+  # until one round trip each way succeeds, at most ADMIT_WAIT s, before the
+  # measured pings. A VLAN that never gets through is "not admitted", never
+  # a pass. Cilium's VLAN filter drops are kept from before and after.
+  cilium_vlan_drops "${b_node}" "${OUT}/V15-${side}-cilium-before.txt"
+  [[ "${a_node}" == clab-* ]] || cilium_vlan_drops "${a_node}" "${OUT}/V15-${side}-cilium-peer-before.txt"
+  local waited=-1
+  log_cmd admit_wait "${a_node}" "${b_addr}" "${b_node}" "${a_addr}"
+  if [ "${DRY_RUN}" = 1 ]; then
+    waited=0
+  else
+    local t0=${SECONDS}
+    while [ $((SECONDS - t0)) -lt "${ADMIT_WAIT:-60}" ]; do
+      if node_ping "${a_node}" -- -6 -c 1 -W 1 "${b_addr}" >/dev/null 2>&1 &&
+        node_ping "${b_node}" -- -6 -c 1 -W 1 "${a_addr}" >/dev/null 2>&1; then
+        waited=$((SECONDS - t0))
+        break
+      fi
+      sleep 1
+    done
+  fi
+  if [ "${waited}" -lt 0 ]; then
+    cilium_vlan_drops "${b_node}" "${OUT}/V15-${side}-cilium-after.txt"
+  [[ "${a_node}" == clab-* ]] || cilium_vlan_drops "${a_node}" "${OUT}/V15-${side}-cilium-peer-after.txt"
+    x docker exec "${a_node}" ip link del "${dev_a}"
+    x docker exec "${b_node}" ip link del "${dev_b}"
+    record V15 "${side}" FAIL "not admitted: no round trip on VLAN ${THIRD_VID} within ${ADMIT_WAIT:-60} s; Cilium VLAN filter drops in V15-${side}-cilium-*.txt" \
+      "V15-${side}-cilium-before.txt V15-${side}-cilium-after.txt"
+    return
+  fi
+  x docker exec "${a_node}" ip -6 neigh flush dev "${dev_a}"
+  x docker exec "${b_node}" ip -6 neigh flush dev "${dev_b}"
   x env LAB="${LAB}" "${VT}" capture-start "${OUT}" "V15-${side}"
   xo "${OUT}/V15-${side}-a.txt" node_ping "${a_node}" -- -6 -c 20 -i 0.2 -W 1 "${b_addr}"
   local ra=$?
@@ -502,6 +545,8 @@ third_vlan() {
   local rb=$?
   x env LAB="${LAB}" TAG_A="${THIRD_VID}" TAG_B="${PUB_VID:-${FAB_VID}}" "${VT}" capture-stop "${OUT}" "V15-${side}"
   counters_after "V15-${side}"
+  cilium_vlan_drops "${b_node}" "${OUT}/V15-${side}-cilium-after.txt"
+  [[ "${a_node}" == clab-* ]] || cilium_vlan_drops "${a_node}" "${OUT}/V15-${side}-cilium-peer-after.txt"
   x docker exec "${a_node}" ip link del "${dev_a}"
   x docker exec "${b_node}" ip link del "${dev_b}"
   local tag=1 tagobs="not read"
@@ -510,8 +555,8 @@ third_vlan() {
     [ "${tagobs}" -gt 0 ] 2>/dev/null && tag=0
   fi
   record V15 "${side}" "$(verdict "${ra}" "${rb}" "${tag}")" \
-    "pings ${a_node#clab-"${LAB}"-}->${b_node} exit ${ra}, back exit ${rb}; ${tagobs} frames tagged ${THIRD_VID}; Galactic counters in V15-${side}-counters.txt" \
-    "V15-${side}-a.txt V15-${side}-b.txt V15-${side}-tags.txt V15-${side}-counters.txt"
+    "admitted after ${waited} s; pings ${a_node#clab-"${LAB}"-}->${b_node} exit ${ra}, back exit ${rb}; ${tagobs} frames tagged ${THIRD_VID}; Galactic counters in V15-${side}-counters.txt" \
+    "V15-${side}-a.txt V15-${side}-b.txt V15-${side}-tags.txt V15-${side}-counters.txt V15-${side}-cilium-before.txt V15-${side}-cilium-after.txt"
 }
 
 row_V15() {
