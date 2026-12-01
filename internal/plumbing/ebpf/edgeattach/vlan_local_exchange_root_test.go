@@ -82,8 +82,8 @@ func vxFamilies() []vxFamily {
 	seen := [16]byte{0, 0x64, 0xff, 0x9b}
 	copy(seen[12:], c4[:])
 	return []vxFamily{
-		{name: "ipv6", vip: vtVIP, client: vtClient, seen: vtClient},
-		{name: "ipv4", vip: vtVIP4, client: vtClient4, seen: netip.AddrFrom16(seen)},
+		{name: vtIPv6, vip: vtVIP, client: vtClient, seen: vtClient},
+		{name: vtIPv4, vip: vtVIP4, client: vtClient4, seen: netip.AddrFrom16(seen)},
 	}
 }
 

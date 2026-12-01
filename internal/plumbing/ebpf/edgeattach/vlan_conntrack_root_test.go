@@ -195,8 +195,8 @@ func TestVLANTransport_ColdNeighborReplyEscapesConntrack(t *testing.T) {
 		ether               uint16
 	}
 	families := []family{
-		{name: "ipv6", vip: vtVIP, client: vtClient, router: vtPubRtr, ether: 0x86DD},
-		{name: "ipv4", vip: vtVIP4, client: vtClient4, router: vtPubRtr4, ether: 0x0800},
+		{name: vtIPv6, vip: vtVIP, client: vtClient, router: vtPubRtr, ether: 0x86DD},
+		{name: vtIPv4, vip: vtVIP4, client: vtClient4, router: vtPubRtr4, ether: 0x0800},
 	}
 	for modeName, mode := range vtHostModes(t) {
 		for _, topo := range []vtTopo{

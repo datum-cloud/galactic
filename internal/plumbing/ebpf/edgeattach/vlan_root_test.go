@@ -54,6 +54,9 @@ const (
 	// the parent is a bond.
 	vtPub       = "pub"
 	vtPubMember = "pubm"
+	// vtIPv6 and vtIPv4 name each address family's subtest.
+	vtIPv6 = "ipv6"
+	vtIPv4 = "ipv4"
 )
 
 var (
@@ -978,8 +981,8 @@ func TestVLANTransport_ColdClientNeighborReturnFallsBack(t *testing.T) {
 		frame               func(net.HardwareAddr, netip.Addr, netip.Addr, uint16, uint16, []byte) []byte
 	}
 	families := []family{
-		{name: "ipv6", vip: vtVIP, client: vtClient, router: vtPubRtr, ether: 0x86DD, frame: vtFrame},
-		{name: "ipv4", vip: vtVIP4, client: vtClient4, router: vtPubRtr4, ether: 0x0800, frame: vtFrame4},
+		{name: vtIPv6, vip: vtVIP, client: vtClient, router: vtPubRtr, ether: 0x86DD, frame: vtFrame},
+		{name: vtIPv4, vip: vtVIP4, client: vtClient4, router: vtPubRtr4, ether: 0x0800, frame: vtFrame4},
 	}
 	for modeName, mode := range vtHostModes(t) {
 		for _, topo := range []vtTopo{
