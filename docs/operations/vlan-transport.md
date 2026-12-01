@@ -7,7 +7,7 @@ An edge node has two routed transport sides: the **public side** toward the exte
 
 ## Support matrix
 
-[#1405](https://github.com/datum-cloud/galactic/issues/1405) ran the lab smoke pass on veth members in 802.3ad bonds, in native XDP mode, with receive and transmit VLAN offload on. Lab qualification is not hardware or production qualification. [#1406](https://github.com/datum-cloud/galactic/issues/1406) owns every gap below.
+The [lab acceptance report](../archive/benchmarks/vlan-transport-acceptance-2026-11-30.md) from [#1405](https://github.com/datum-cloud/galactic/issues/1405) ran cells C1 and C4 on veth members in 802.3ad bonds, in native XDP mode, with receive and transmit VLAN offload on, as the [lab scope](../designs/vlan-transport/acceptance.md#lab-scope-for-1405) sets out. After the final C4 retest, every row passes, is a recorded skip, or is the accepted throughput cost of row V09. Lab qualification is not hardware or production qualification. [#1406](https://github.com/datum-cloud/galactic/issues/1406) owns every gap below.
 
 | Configuration                                                                    | Status                                                            | Notes                                                                                                                                                   |
 | -------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -26,7 +26,7 @@ An edge node has two routed transport sides: the **public side** toward the exte
 | QinQ, 802.1ad or stacked VLANs                                                   | Not supported                                                     | Refused as `vlan_protocol_unsupported` or `stacked_vlan`                                                                                                |
 | Bond modes other than 802.3ad and active-backup                                  | Not supported                                                     | Not in the contract and not advertised                                                                                                                  |
 
-Rows the #1405 report records as skipped in C1 or C4 are not covered by the lab qualification either.
+Rows the report records as skipped in C1 or C4 are not covered by the lab qualification either.
 
 ## Ownership
 
