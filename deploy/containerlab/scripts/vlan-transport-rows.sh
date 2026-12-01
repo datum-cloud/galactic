@@ -482,18 +482,29 @@ row_V14() {
 }
 
 # cilium_vlan_drops NODE FILE: Cilium's drop counters on NODE that name a
-# VLAN, from its agent's metrics.
+# VLAN, from its agent's metrics. FILE's first line is a marker saying what
+# was found: cilium-pod-not-found, cilium-metrics-unreadable,
+# no-vlan-drop-counters or vlan-drop-counters, so a failed read is never
+# mistaken for zero drops.
 cilium_vlan_drops() {
   log_cmd cilium-dbg metrics list "($1)"
   [ "${DRY_RUN}" = 1 ] && return 0
-  local pod metrics
+  local pod metrics drops
   pod=$(docker exec "${CP}" kubectl -n kube-system get pods -l k8s-app=cilium --field-selector "spec.nodeName=$1" -o name 2>&1)
-  if [ -z "${pod}" ] || [[ "${pod}" != pod/* ]] ||
-    ! metrics=$(docker exec "${CP}" kubectl -n kube-system exec "${pod}" -c cilium-agent -- cilium-dbg metrics list 2>&1); then
-    echo "could not read Cilium metrics on $1: ${pod}${metrics:+ ${metrics}}" >"$2"
+  if [[ "${pod}" != pod/* ]] || [ "$(wc -l <<<"${pod}")" -ne 1 ]; then
+    printf 'MARKER cilium-pod-not-found %s\n%s\n' "$1" "${pod}" >"$2"
     return 0
   fi
-  grep -i 'drop' <<<"${metrics}" | grep -i 'vlan' >"$2" || echo "no VLAN drop counters (metrics read from ${pod})" >"$2"
+  if ! metrics=$(docker exec "${CP}" kubectl -n kube-system exec "${pod}" -c cilium-agent -- cilium-dbg metrics list 2>&1); then
+    printf 'MARKER cilium-metrics-unreadable %s %s\n%s\n' "$1" "${pod}" "${metrics}" >"$2"
+    return 0
+  fi
+  drops=$(grep -i 'drop' <<<"${metrics}" | grep -i 'vlan')
+  if [ -z "${drops}" ]; then
+    printf 'MARKER no-vlan-drop-counters %s %s\n' "$1" "${pod}" >"$2"
+  else
+    printf 'MARKER vlan-drop-counters %s %s\n%s\n' "$1" "${pod}" "${drops}" >"$2"
+  fi
 }
 
 # third_vlan SIDE: V15 on one side's parent.
