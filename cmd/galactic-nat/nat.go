@@ -94,9 +94,9 @@ type natDatapath struct {
 	// with the resolved uplinks. Nil skips it.
 	vlanEgress *ebpf.Map
 
-	// retire takes the datapath off every interface outside the given
-	// uplinks (retireFor). Nil retires nothing.
-	retire func([]string)
+	// retire takes the datapath off every interface outside the resolved
+	// uplinks once they are all covered (retireFor). Nil retires nothing.
+	retire *uplinkRetirer
 }
 
 // Attached reports whether startup completed its load and attach pass. It is
@@ -390,11 +390,6 @@ func setupNatDatapath(ctx context.Context, cfg *config.NATConfig,
 			return nil, err
 		}
 		d.missing = dispatchSet.Reconcile(ctx, uplinks)
-		// The dispatcher's links outlive the process, so a role an earlier
-		// process gave an interface this one does not select, such as a bond
-		// member after the uplink moved to a VLAN netdevice, or an interface
-		// an earlier auto-detection picked, comes off here.
-		dispatchSet.Retire(ctx, uplinks)
 	default:
 		if err := releaseIdleDispatcher(ctx, xdpdispatch.PinDir, mode, uplinks); err != nil {
 			_ = objs.Close()
@@ -435,7 +430,13 @@ func setupNatDatapath(ctx context.Context, cfg *config.NATConfig,
 	)
 
 	d.attached = true
+	// The dispatcher's links outlive the process, so a role an earlier
+	// process gave an interface this one does not select, such as a bond
+	// member after the uplink moved to a VLAN netdevice, or an interface an
+	// earlier auto-detection picked, comes off once every selected uplink is
+	// covered: here, or on the first watchUplinks pass that covers them.
 	d.retire = retireFor(ctx, cfg.UplinkInterfaces, set, dispatchSet)
+	d.retire.afterCoverage(uplinks, d.missing)
 	go d.watchUplinks(ctx, cfg.UplinkInterfaces, coverageFor(ctx, set, dispatchSet), onCoverage)
 	return d, nil
 }
@@ -607,24 +608,46 @@ func coverageFor(ctx context.Context, set *xdpattach.Set, dispatchSet *xdpattach
 	}
 }
 
-// retireFor returns how watchUplinks takes the datapath off interfaces it no
-// longer selects, or nil when it leaves that to the next process's startup.
+// uplinkRetirer takes the datapath off the interfaces it no longer selects,
+// only on a pass that covers every selected uplink, so an old hook never comes
+// off while the new selection still lacks one.
+type uplinkRetirer struct {
+	retire func(uplinks []string)
+	// always retires on every covered pass. Otherwise only the first covered
+	// pass retires, which clears what an earlier process left behind.
+	always bool
+	done   bool
+}
+
+// afterCoverage retires against uplinks when missing is empty and r is due.
+// Calls are serialized: startup makes the first, watchUplinks' goroutine the
+// rest.
+func (r *uplinkRetirer) afterCoverage(uplinks, missing []string) {
+	if r == nil || len(missing) > 0 || (r.done && !r.always) {
+		return
+	}
+	r.retire(uplinks)
+	r.done = true
+}
+
+// retireFor returns how the datapath is taken off interfaces it no longer
+// selects: through set in direct mode, and dispatchSet in dispatch mode.
 //
-// Only an explicit override retires while the process runs. An auto-detected
-// uplink set follows routes, and a route flap that briefly drops an uplink
-// would bounce it twice, so an auto-detected uplink keeps its hook until a
-// restart selects without it.
+// The first covered pass always retires. Later ones retire only with an
+// explicit override. An auto-detected uplink set follows routes, and a route
+// flap that briefly drops an uplink would bounce it twice, so while the
+// process runs an auto-detected uplink keeps its hook until a restart selects
+// without it.
 func retireFor(ctx context.Context, override []string, set *xdpattach.Set,
 	dispatchSet *xdpattach.DispatchSet,
-) func([]string) {
-	switch {
-	case len(override) == 0:
-		return nil
-	case set != nil:
-		return func(uplinks []string) { set.Retire(uplinks) }
-	default:
-		return func(uplinks []string) { dispatchSet.Retire(ctx, uplinks) }
+) *uplinkRetirer {
+	r := &uplinkRetirer{always: len(override) > 0}
+	if set != nil {
+		r.retire = func(uplinks []string) { set.Retire(uplinks) }
+	} else {
+		r.retire = func(uplinks []string) { dispatchSet.Retire(ctx, uplinks) }
 	}
+	return r
 }
 
 // uplinkRetryInterval is how often waitForUplinks resolves again while none
@@ -715,9 +738,7 @@ func (d *natDatapath) resyncUplinks(override []string, cover func([]string) []st
 	ready := d.adoptUplinks(uplinks)
 
 	missing := uncovered(uplinks, cover(ready))
-	if d.retire != nil {
-		d.retire(uplinks)
-	}
+	d.retire.afterCoverage(uplinks, missing)
 
 	if !d.setCoverage(uplinks, missing) {
 		return
