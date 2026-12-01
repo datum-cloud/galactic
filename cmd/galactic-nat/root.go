@@ -32,6 +32,7 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
 	"go.datum.net/galactic/internal/plumbing/sysctl"
+	"go.datum.net/galactic/internal/plumbing/transport"
 )
 
 const (
@@ -182,7 +183,8 @@ func runCmd(cfg *config.NATConfig) error {
 
 // followCoverage publishes datapath's uplink coverage until ctx is done: once
 // at the start, then on every nudge from changed. Readiness is SERVING only
-// while no uplink is missing, and each change also sends on events, which
+// while no uplink is missing and the uplinks pass the transport contract
+// (transportInvalid), and each change also sends on events, which
 // re-publishes the EgressShard's Ready condition. Both sends coalesce, since
 // either consumer reads the current state rather than the event.
 func followCoverage(ctx context.Context, datapath controller.EgressDatapath, healthSrv *grpchealth.Server,
@@ -190,7 +192,7 @@ func followCoverage(ctx context.Context, datapath controller.EgressDatapath, hea
 ) {
 	for {
 		status := grpc_health_v1.HealthCheckResponse_SERVING
-		if len(datapath.MissingUplinks()) > 0 {
+		if len(datapath.MissingUplinks()) > 0 || transportInvalid(datapath) != nil {
 			status = grpc_health_v1.HealthCheckResponse_NOT_SERVING
 		}
 		healthSrv.SetServingStatus(config.GRPCReadinessService, status)
@@ -205,6 +207,22 @@ func followCoverage(ctx context.Context, datapath controller.EgressDatapath, hea
 		default:
 		}
 	}
+}
+
+// transportValidity is the datapath's view of whether its logical uplinks
+// pass the transport contract. natDatapath implements it; a turned-off
+// datapath has no uplinks and does not.
+type transportValidity interface {
+	TransportInvalid() *transport.ValidationError
+}
+
+// transportInvalid returns the transport contract rule datapath's uplinks
+// break, nil when they pass or datapath has no uplinks.
+func transportInvalid(datapath controller.EgressDatapath) *transport.ValidationError {
+	if v, ok := datapath.(transportValidity); ok {
+		return v.TransportInvalid()
+	}
+	return nil
 }
 
 // newRootCommand builds the root cobra command with all flags and the

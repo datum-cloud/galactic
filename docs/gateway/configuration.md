@@ -49,6 +49,18 @@ through the VLAN's parent with exactly that side's tag. The
 and the [transport contract](../designs/vlan-transport/contract.md#logical-interface-to-hook-targets)
 give the details. Name the parent instead and the side runs untagged.
 
+Both settings are checked against the
+[transport contract](../designs/vlan-transport/contract.md#validation) before
+anything is attached. `galactic-gateway` refuses to start on an interface that
+does not exist, a VLAN with ID 0, an 802.1ad VLAN, a VLAN stacked on another
+VLAN, a VLAN whose parent is missing, is a bond member or is not a NIC or bond,
+or an internal interface that is also the public one (`sides_overlap`). The
+error and the log name the side, the interface and the rule. The gateway
+re-checks on every link or route change; a failure then turns readiness off,
+keeps the current attachments, and is logged once until it changes or clears.
+`galactic_transport_side_info` and `galactic_transport_validation_failures_total`
+report each side and each refusal.
+
 `GALACTIC_XDP_MODE` has no `GALACTIC_GATEWAY` prefix. `galactic-nat` reads the
 same name, and both must resolve the same mode on a host. `auto` decides native
 or generic from the host's NIC drivers, and `native` or `generic` forces that
