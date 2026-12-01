@@ -357,7 +357,9 @@ func setupNatDatapath(ctx context.Context, cfg *config.NATConfig,
 	// from the EgressShard spec -- or clears it, if that shard is gone.
 	d.shardConfig = natmap.NewShardConfigTable(natmap.KernelTable{Map: objs.ShardConfigTable})
 	d.vlanEgress = objs.VlanEgress
-	d.syncVLANEgress(logical)
+	// waitForUplinks refused a broken rule already. One that appeared since
+	// is kept in natTransport, which readiness reads (TransportInvalid).
+	_, _ = d.syncVLANEgress(logical)
 
 	var (
 		set         *xdpattach.Set
