@@ -194,6 +194,7 @@ pick_port() {
     [ -n "${PORTS_USED[${p}]:-}" ] || break
   done
   PORTS_USED[${p}]=1
+  # shellcheck disable=SC2034 # read by the scripts that source this file
   PORT_PICKED=${p}
 }
 
@@ -219,18 +220,22 @@ node_ping() {
 
 # kube_retry CMD...: run a kubectl command, retrying up to five times in all
 # while it fails with "etcdserver: request timed out", which a loaded host
-# produces during rollouts. Any other failure returns at once.
+# produces during rollouts. Any other failure returns at once. Its stdout
+# and stderr pass through unchanged and apart, from the last attempt.
 kube_retry() {
-  local i out rc
+  local i rc out err
+  out=$(mktemp) err=$(mktemp)
   for i in 1 2 3 4 5; do
-    out=$("$@" 2>&1)
+    "$@" >"${out}" 2>"${err}"
     rc=$?
-    [ -n "${out}" ] && printf '%s\n' "${out}"
-    if [ "${rc}" -eq 0 ] || ! grep -q 'etcdserver: request timed out' <<<"${out}"; then
-      return "${rc}"
+    if [ "${rc}" -eq 0 ] || ! grep -q 'etcdserver: request timed out' "${err}"; then
+      break
     fi
     echo "kube_retry: etcd timed out (attempt ${i} of 5): $*" >&2
     sleep 5
   done
+  cat "${out}"
+  cat "${err}" >&2
+  rm -f "${out}" "${err}"
   return "${rc}"
 }
