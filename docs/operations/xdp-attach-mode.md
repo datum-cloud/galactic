@@ -237,7 +237,8 @@ The gateway also retires after every re-resolution, so a member that leaves
 its bond loses the hook without a restart. A role the gateway no longer runs,
 such as the public role with load balancing off, comes off every interface.
 `galactic-nat` retires on its first pass that covers every uplink, and after
-later re-resolutions only with an explicit `GALACTIC_NAT_UPLINK_INTERFACES`. An auto-detected uplink set follows routes,
+later re-resolutions only with an explicit
+`GALACTIC_NAT_UPLINK_INTERFACES`. An auto-detected uplink set follows routes,
 and a route flap would bounce the uplink twice, so an auto-detected uplink
 keeps its hook until the next restart selects without it.
 
