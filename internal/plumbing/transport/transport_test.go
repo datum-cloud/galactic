@@ -355,7 +355,7 @@ func TestTrackerRecordReportsAFailureOnceAndKeepsItForReadiness(t *testing.T) {
 	if invalid, changed := tr.Record(good, nil); invalid != nil || changed {
 		t.Fatalf("Record(valid again) = %v, %v; want nil, false", invalid, changed)
 	}
-	tr.Record(nil, err)
+	_, _ = tr.Record(nil, err)
 	if v := testutil.ToFloat64(validationFailures.WithLabelValues("fabric", string(RuleVLANProtocol))); v != 2 {
 		t.Fatalf("a failure after a success was counted %v times in all, want 2", v)
 	}
