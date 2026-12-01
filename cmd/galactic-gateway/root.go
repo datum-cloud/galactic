@@ -262,14 +262,14 @@ func runCmd(cfg *config.GatewayConfig) error {
 }
 
 // followCoverage keeps the readiness service SERVING only while coverage
-// reports no missing interface, until ctx is done: once at the start, then on
-// every nudge from changed.
+// reports no missing interface and no side breaking the transport contract,
+// until ctx is done: once at the start, then on every nudge from changed.
 func followCoverage(ctx context.Context, coverage *datapathCoverage, healthSrv *grpchealth.Server,
 	changed <-chan struct{},
 ) {
 	for {
 		status := grpc_health_v1.HealthCheckResponse_SERVING
-		if len(coverage.Missing()) > 0 {
+		if len(coverage.Missing()) > 0 || coverage.TransportInvalid() != nil {
 			status = grpc_health_v1.HealthCheckResponse_NOT_SERVING
 		}
 		healthSrv.SetServingStatus(config.GRPCReadinessService, status)

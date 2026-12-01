@@ -111,3 +111,27 @@ func TestResolveUplinks_NoRouteYetIsErrNoUplinks(t *testing.T) {
 		t.Errorf("ResolveUplinks() error = %v; a real detection failure must not read as ErrNoUplinks", err)
 	}
 }
+
+// TestSelectUplinksKeepsLogicalInterfaces covers #1547: the shard's logical
+// uplinks, which it validates and reports as transport sides, are the
+// interfaces it was pointed at, a bond and not its members.
+func TestSelectUplinksKeepsLogicalInterfaces(t *testing.T) {
+	fakeUplinkHost(t, []string{testUplink, testBond}, nil)
+	for _, override := range [][]string{nil, {testBond, testUplink}} {
+		names, err := SelectUplinks(override)
+		if err != nil {
+			t.Fatalf("SelectUplinks(%v) error = %v", override, err)
+		}
+		want := override
+		if want == nil {
+			want = []string{testUplink, testBond}
+		}
+		if !slices.Equal(names, want) {
+			t.Errorf("SelectUplinks(%v) = %v, want %v", override, names, want)
+		}
+		targets, err := UplinkTargets(names)
+		if err != nil || slices.Contains(targets, testBond) {
+			t.Errorf("UplinkTargets(%v) = %v, %v; want the bond's members, not the bond", names, targets, err)
+		}
+	}
+}

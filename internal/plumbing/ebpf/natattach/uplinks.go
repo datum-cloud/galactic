@@ -25,18 +25,39 @@ var detectUplinksFn = attach.DetectUplinks
 // route has been learned, which waiting fixes.
 var ErrNoUplinks = errors.New("natattach: no uplink interfaces resolved")
 
-// ResolveUplinks returns the interfaces Attach should attach the egress
-// translation program to.
+// SelectUplinks returns this node's logical uplinks: the interfaces the
+// egress translation shard is pointed at, before any bond is expanded to its
+// members. These are the transport sides the shard validates and reports
+// (docs/designs/vlan-transport/contract.md).
 //
 // A non-empty override is used as given. Otherwise the uplinks are
 // auto-detected with the same derivation the CNI's SRv6 datapath uses
 // (attach.DetectUplinks), so the shard and the CNI on one node converge on the
-// same physical uplinks with no per-node configuration. The override exists for
-// a multi-homed node where that derivation cannot be confident.
+// same uplinks with no per-node configuration. The override exists for a
+// multi-homed node where that derivation cannot be confident.
 //
-// Either way, every name then passes through ResolveTargets: a bonding master
-// resolves to its slaves and never to itself, native XDP on a master being
-// unreliable.
+// A detection that finds no route yet is ErrNoUplinks.
+func SelectUplinks(override []string) ([]string, error) {
+	if len(override) != 0 {
+		return override, nil
+	}
+	detected, err := detectUplinksFn()
+	if errors.Is(err, attach.ErrNoUplinkRoute) {
+		return nil, fmt.Errorf("%w: %w", ErrNoUplinks, err)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("natattach: auto-detect uplinks: %w", err)
+	}
+	if len(detected) == 0 {
+		return nil, ErrNoUplinks
+	}
+	return detected, nil
+}
+
+// ResolveUplinks returns the interfaces Attach should attach the egress
+// translation program to: SelectUplinks' logical uplinks passed through
+// ResolveTargets, so a bonding master resolves to its slaves and never to
+// itself, native XDP on a master being unreliable.
 //
 // An empty result is ErrNoUplinks. The datapath claims a packet only on an
 // interface it is attached to, so too few uplinks is a silent blackhole rather
@@ -46,18 +67,17 @@ var ErrNoUplinks = errors.New("natattach: no uplink interfaces resolved")
 // keeps it current by calling again as routes change, which
 // xdpattach.Watch does.
 func ResolveUplinks(override []string) ([]string, error) {
-	names := override
-	if len(names) == 0 {
-		detected, err := detectUplinksFn()
-		if errors.Is(err, attach.ErrNoUplinkRoute) {
-			return nil, fmt.Errorf("%w: %w", ErrNoUplinks, err)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("natattach: auto-detect uplinks: %w", err)
-		}
-		names = detected
+	names, err := SelectUplinks(override)
+	if err != nil {
+		return nil, err
 	}
+	return UplinkTargets(names)
+}
 
+// UplinkTargets expands logical uplinks, from SelectUplinks, to the
+// interfaces Attach attaches to (ResolveTargets). An empty result is
+// ErrNoUplinks.
+func UplinkTargets(names []string) ([]string, error) {
 	targets, err := ResolveTargets(names)
 	if err != nil {
 		return nil, err
