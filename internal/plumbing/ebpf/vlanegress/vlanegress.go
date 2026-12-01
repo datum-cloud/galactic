@@ -112,6 +112,12 @@ var links = transport.Netlink
 // it, which transmits only in generic mode. When the sides themselves conflict
 // (public and fabric on one interface), the Set is nil and holds no rows.
 func Resolve(sides ...Side) (*transport.Set, []int, error) {
+	return ResolveWith(links, sides...)
+}
+
+// ResolveWith is Resolve over view, the netlink view a component's tests
+// substitute.
+func ResolveWith(view transport.Links, sides ...Side) (*transport.Set, []int, error) {
 	var (
 		resolved  []transport.Resolution
 		ifindexes []int
@@ -122,7 +128,7 @@ func Resolve(sides ...Side) (*transport.Set, []int, error) {
 			if name == "" {
 				continue
 			}
-			r, err := transport.ResolveWith(links, s.Side, name)
+			r, err := transport.ResolveWith(view, s.Side, name)
 			if err != nil {
 				errs = append(errs, err)
 				continue

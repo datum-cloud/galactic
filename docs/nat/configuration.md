@@ -62,6 +62,21 @@ routed through it leaves through the VLAN's parent with exactly that uplink's
 tag. See the
 [XDP attach mode guide](../operations/xdp-attach-mode.md#vlan-netdevices-always-use-generic-mode).
 
+Every uplink, named or detected, is checked against the
+[transport contract](../designs/vlan-transport/contract.md#validation) before
+its bond is expanded or anything is attached. `galactic-nat` refuses to start
+on an uplink that does not exist, a VLAN with ID 0, an 802.1ad VLAN, a VLAN
+stacked on another VLAN, a VLAN whose parent is missing, is a bond member or
+is not a NIC or bond, or an uplink named twice (`sides_overlap`). The error
+and the log name the interface and the rule. The shard re-checks on every link
+or route change; a failure then turns readiness off, keeps the current
+attachments, and is logged once until it changes or clears.
+
+The shard reports each uplink as the interface it was given, such as `bond0`,
+never as the bond's members, in `galactic_transport_side_info` and the
+`transport: resolved side` log line. Refusals are counted in
+`galactic_transport_validation_failures_total` by rule.
+
 Set it on a node where detection is ambiguous — typically one whose
 management NIC carries the IPv6 default route, as Kind's `eth0` does in the
 containerlab lab. Detection would attach there too.
