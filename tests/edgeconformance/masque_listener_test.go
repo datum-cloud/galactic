@@ -118,7 +118,12 @@ type pinnedRoute struct {
 	prior string
 }
 
-func (pl *publicListener) setup(t *testing.T) {
+func (pl *publicListener) setup(t *testing.T) { pl.setupWith(t, "", plBackendNode) }
+
+// setupWith is setup with extra appended to the provider overlay's patches,
+// as further list items, and a ready provider pod awaited on each of nodes;
+// pl.s.pod is the one on nodes[0].
+func (pl *publicListener) setupWith(t *testing.T, extra string, nodes ...string) {
 	s, l := pl.s, pl.s.l
 	for i := 1; i <= 3; i++ {
 		p := l.clientPod(t, svcTenant10, i)
@@ -167,8 +172,10 @@ func (pl *publicListener) setup(t *testing.T) {
     patch: |-
       - {op: replace, path: /spec/vpcRef/uid, value: %q}
       - {op: replace, path: /spec/clientPool, value: %q}
-`, plService, uid, network), nil)
-	s.pod = s.waitReady(t, "masque-provider", plBackendNode, "")
+`, plService, uid, network)+extra, nil)
+	for i := len(nodes) - 1; i >= 0; i-- {
+		s.pod = s.waitReady(t, "masque-provider", nodes[i], "")
+	}
 
 	// Every packet enters at plGateway, not the backend's node.
 	for _, f := range listenerVIPs {
