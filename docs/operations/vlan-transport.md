@@ -247,7 +247,7 @@ A Galactic hook anywhere else is stale.
 
 ## Reconfiguration and rollback
 
-Seamless live migration is not supported. Each change below affects only the side it names, and the other side keeps forwarding. Recovery time is unmeasured until [#1406](https://github.com/datum-cloud/galactic/issues/1406) runs acceptance rows V21 to V28.
+Live migration without traffic loss is not supported. Each change below affects only the side it names, and the other side keeps forwarding. Recovery time is unmeasured until [#1406](https://github.com/datum-cloud/galactic/issues/1406) runs acceptance rows V21 to V28.
 
 ### Restarts each change needs
 
