@@ -45,6 +45,10 @@ import (
 // parent. Each case runs once per host mode, as GALACTIC_XDP_MODE forces it.
 // All addresses are documentation or unique local ranges.
 const (
+	// The address family names that subtests are called by.
+	vtFamV4 = "ipv4"
+	vtFamV6 = "ipv6"
+
 	vtPubVID   = 101
 	vtOtherVID = 202
 	vtFabVID   = 303
@@ -978,8 +982,8 @@ func TestVLANTransport_ColdClientNeighborReturnFallsBack(t *testing.T) {
 		frame               func(net.HardwareAddr, netip.Addr, netip.Addr, uint16, uint16, []byte) []byte
 	}
 	families := []family{
-		{name: "ipv6", vip: vtVIP, client: vtClient, router: vtPubRtr, ether: 0x86DD, frame: vtFrame},
-		{name: "ipv4", vip: vtVIP4, client: vtClient4, router: vtPubRtr4, ether: 0x0800, frame: vtFrame4},
+		{name: vtFamV6, vip: vtVIP, client: vtClient, router: vtPubRtr, ether: 0x86DD, frame: vtFrame},
+		{name: vtFamV4, vip: vtVIP4, client: vtClient4, router: vtPubRtr4, ether: 0x0800, frame: vtFrame4},
 	}
 	for modeName, mode := range vtHostModes(t) {
 		for _, topo := range []vtTopo{
