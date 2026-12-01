@@ -350,8 +350,8 @@ func acceptedFence(ctx context.Context, reader client.Reader, endpoint *galactic
 	if err := json.Unmarshal([]byte(config.Data["fence.json"]), &fence); err != nil {
 		return err
 	}
-	if fence.Removed != !endpoint.DeletionTimestamp.IsZero() || fence.Name != endpoint.Name || fence.ObjectUID != string(endpoint.UID) ||
-		fence.Spec != endpoint.Spec {
+	if fence.Removed != !endpoint.DeletionTimestamp.IsZero() || fence.Name != endpoint.Name ||
+		fence.ObjectUID != string(endpoint.UID) || fence.Spec != endpoint.Spec {
 		return errors.New("endpoint revision not accepted")
 	}
 	return nil

@@ -85,54 +85,7 @@ func TestEndpointSchemaAndPodAcknowledgments(t *testing.T) {
 	if err := admin.Update(ctx, endpoint); err != nil {
 		t.Fatal(err)
 	}
-	rendered, err := exec.CommandContext(ctx, "kubectl", "kustomize", filepath.Join(root, "tests/manifests/masque/endpoint-access")).Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(rendered), 4096)
-	for {
-		var object unstructured.Unstructured
-		if err := decoder.Decode(&object); errors.Is(err, io.EOF) {
-			break
-		} else if err != nil {
-			t.Fatal(err)
-		}
-		switch object.GetKind() {
-		case "Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding", "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding":
-		default:
-			continue
-		}
-		if err := admin.Create(ctx, &object); err != nil {
-			t.Fatal(err)
-		}
-	}
-	check := func(identity, verb, resource, name string, allowed bool) {
-		t.Helper()
-		review := authv1.SubjectAccessReview{Spec: authv1.SubjectAccessReviewSpec{User: "system:serviceaccount:masque-system:" + identity, ResourceAttributes: &authv1.ResourceAttributes{Namespace: testNamespace, Verb: verb, Resource: resource, Name: name}}}
-		if err := admin.Create(ctx, &review); err != nil {
-			t.Fatal(err)
-		}
-		if review.Status.Allowed != allowed {
-			t.Errorf("%s %s %s/%s: allowed=%v, want %v", identity, verb, resource, name, review.Status.Allowed, allowed)
-		}
-	}
-	for _, name := range []string{"first-tls", "other-provider-tls", "masque-authority-tls", "masque-authority-root", "grant-record"} {
-		check("masque-provider", "get", "secrets", name, name == "first-tls")
-	}
-	for _, resource := range []string{"secrets", "configmaps"} {
-		for _, verb := range []string{"list", "watch"} {
-			check("masque-provider", verb, resource, "", false)
-		}
-	}
-	for _, name := range []string{FenceName("first.connect.example"), FenceName("other.connect.example"), "ledger"} {
-		check("masque-provider", "get", "configmaps", name, name == FenceName("first.connect.example"))
-		for _, verb := range []string{"create", "update", "patch", "delete"} {
-			check("masque-provider", verb, "configmaps", name, false)
-		}
-		for _, verb := range []string{"get", "create", "update"} {
-			check("masque-authority", verb, "configmaps", name, true)
-		}
-	}
+	checkEndpointAccess(t, ctx, admin, root)
 	providerConfig := rest.CopyConfig(config)
 	providerConfig.Impersonate = rest.ImpersonationConfig{UserName: "system:serviceaccount:masque-system:masque-provider",
 		Extra: map[string][]string{"authentication.kubernetes.io/pod-uid": {"pod-a"}}}
@@ -172,6 +125,67 @@ func TestEndpointSchemaAndPodAcknowledgments(t *testing.T) {
 		mutate(changed)
 		if err := provider.Status().Update(ctx, changed); err == nil {
 			t.Fatal("cross-pod status forgery accepted")
+		}
+	}
+}
+
+func checkEndpointAccess(t *testing.T, ctx context.Context, admin client.Client, root string) {
+	t.Helper()
+	manifest := filepath.Join(root, "tests/manifests/masque/endpoint-access")
+	rendered, err := exec.CommandContext(ctx, "kubectl", "kustomize", manifest).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(rendered), 4096)
+	for {
+		var object unstructured.Unstructured
+		if err := decoder.Decode(&object); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		switch object.GetKind() {
+		case "Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding",
+			"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding":
+		default:
+			continue
+		}
+		if err := admin.Create(ctx, &object); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(identity, verb, resource, name string, allowed bool) {
+		t.Helper()
+		review := authv1.SubjectAccessReview{Spec: authv1.SubjectAccessReviewSpec{
+			User: "system:serviceaccount:masque-system:" + identity,
+			ResourceAttributes: &authv1.ResourceAttributes{
+				Namespace: testNamespace, Verb: verb, Resource: resource, Name: name,
+			},
+		}}
+		if err := admin.Create(ctx, &review); err != nil {
+			t.Fatal(err)
+		}
+		if review.Status.Allowed != allowed {
+			t.Errorf("%s %s %s/%s: allowed=%v, want %v", identity, verb, resource, name, review.Status.Allowed, allowed)
+		}
+	}
+	for _, name := range []string{
+		"first-tls", "other-provider-tls", "masque-authority-tls", "masque-authority-root", "grant-record",
+	} {
+		check("masque-provider", "get", "secrets", name, name == "first-tls")
+	}
+	for _, resource := range []string{"secrets", "configmaps"} {
+		for _, verb := range []string{"list", "watch"} {
+			check("masque-provider", verb, resource, "", false)
+		}
+	}
+	for _, name := range []string{FenceName("first.connect.example"), FenceName("other.connect.example"), "ledger"} {
+		check("masque-provider", "get", "configmaps", name, name == FenceName("first.connect.example"))
+		for _, verb := range []string{"create", "update", "patch", "delete"} {
+			check("masque-provider", verb, "configmaps", name, false)
+		}
+		for _, verb := range []string{"get", "create", "update"} {
+			check("masque-authority", verb, "configmaps", name, true)
 		}
 	}
 }
