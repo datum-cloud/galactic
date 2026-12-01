@@ -1,4 +1,4 @@
-# VLAN transport lab acceptance
+# VLAN transport lab acceptance, November 30 to December 1, 2026
 
 This is the environment L report for issue [#1405](https://github.com/datum-cloud/galactic/issues/1405) under epic [#1399](https://github.com/datum-cloud/galactic/issues/1399). It checks the [transport contract](../../designs/vlan-transport/contract.md) against the [acceptance matrix](../../designs/vlan-transport/acceptance.md) in the containerlab lab. A lab result does not qualify hardware, a staging cell or a release.
 
@@ -13,7 +13,7 @@ task verify:vlan-transport CELL="C1 C4" ROWS="XM NAA V01-V20 POST" XDP_MODES=nat
 
 A failure that loses only a few TCP flows of the gateway ingress check, and passes on its one rerun, is recorded as FLAKE under lab bug [#1483](https://github.com/datum-cloud/galactic/issues/1483). Any other failure, or a second one, is FAIL.
 
-## Smoke pass results, 2026-12-01
+## Smoke pass results, December 1, 2026
 
 | Item            | Value                                                                                                                                                                                                                                                                                          |
 | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -33,12 +33,12 @@ Each failing row failed the same way on its rerun, so none is a FLAKE.
 
 Passed: XM, NAA, V01 to V06, V08, V10, V12, V16 (wire), V17 (gateway), all six V18 invalid configurations, and V19 (galactic-cni). V09 recorded the untagged baseline: tenant traffic 1347 Mb/s out and 1360 Mb/s in with a 0.215 ms p99, and NAT 2858 Mb/s out and 2421 Mb/s in with a 0.123 ms p99.
 
-| Row                         | Result | Finding                                                                                                                                       | Disposition                                                                                                                                                               |
-| --------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| V07                         | Fail   | After a neighbour flush, `edge_lb` dropped one packet as `fib_no_neigh` where the kernel should have taken it; every flow answered            | Code: [#1550](https://github.com/datum-cloud/galactic/issues/1550), fixed by [#1551](https://github.com/datum-cloud/galactic/pull/1551), which these images predate       |
-| V11, V13                    | Fail   | Kernel-tagged frames were claimed on the untagged side; no frame with its tag in packet data was                                              | Harness: the [contract's note](../../designs/vlan-transport/contract.md#frame-handling-per-mode) accepts these. The corrected check, rerun on this run's evidence, passes |
-| V17 (galactic-nat and -cni) | Fail   | galactic-nat reported its bonds unassigned, sjc's edge galactic-cni its public side only, the compute node's galactic-cni its bond unassigned | Harness: contract section 1 gives exactly these roles. The corrected check, rerun on this run's evidence, passes                                                          |
-| V19 (galactic-nat)          | Fail   | Auto-detection also selected `eth0`                                                                                                           | Lab: Kind routes each node's IPv6 default through its management interface `eth0`. The check now leaves `eth0` out                                                        |
+| Row                         | Result | Finding                                                                                                                                       | Disposition                                                                                                                                                                                                         |
+| --------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| V07                         | Fail   | After a neighbour flush, `edge_lb` dropped one packet as `fib_no_neigh` where the kernel should have taken it; every flow answered            | Code: [#1550](https://github.com/datum-cloud/galactic/issues/1550), fixed by [#1551](https://github.com/datum-cloud/galactic/pull/1551), which these images predate                                                 |
+| V11, V13                    | Fail   | Kernel-tagged frames were claimed on the untagged side; no frame with its tag in packet data was                                              | Harness: the [contract's note](../../designs/vlan-transport/contract.md#frame-handling-per-mode) accepts these. The corrected check, applied offline to this run's saved captures rather than observed live, passes |
+| V17 (galactic-nat and -cni) | Fail   | galactic-nat reported its bonds unassigned, sjc's edge galactic-cni its public side only, the compute node's galactic-cni its bond unassigned | Harness: contract section 1 gives exactly these roles. The corrected check, applied offline to this run's saved captures rather than observed live, passes                                                          |
+| V19 (galactic-nat)          | Fail   | Auto-detection also selected `eth0`                                                                                                           | Lab: Kind routes each node's IPv6 default through its management interface `eth0`. The check now leaves `eth0` out                                                                                                  |
 
 ### C4, tagged and tagged
 
@@ -58,7 +58,7 @@ The lab was returned to C1. Its first baseline after the run failed full-size tr
 
 The C4 rerun below repeated these rows after #1552 merged, with the BGP fix.
 
-## C4 rerun, 2026-12-01
+## C4 rerun, December 1, 2026
 
 | Item       | Value                                                                                                                                                                                                                                                                                                                                                          |
 | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -81,7 +81,7 @@ Each failing row failed the same way on its rerun. Cilium reloaded its netdev pr
 
 The lab was returned to C1, and every baseline check passed on the first try. The final retest below repeated V07, V10 and V15 after their fixes merged.
 
-## Final C4 retest, 2026-12-01
+## Final C4 retest, December 1, 2026
 
 | Item       | Value                                                                                                                                                                                                                                                                                                                                                                                                           |
 | ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -102,7 +102,7 @@ While the new VLAN waited, Cilium's "VLAN traffic disallowed by VLAN filter" dro
 
 With this retest, every smoke-pass row in C1 and C4 either passes, is a skip listed above, or is the accepted tagged-side cost of V09.
 
-## First lab run, 2026-11-30
+## First lab run, November 30, 2026
 
 The first run of the full matrix, at the epic branch head plus the harness, stopped during cell C1 because of harness faults. No C1 result counts as acceptance. The run did find the following, by row:
 
