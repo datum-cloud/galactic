@@ -122,6 +122,9 @@ type vtTopo struct {
 	// pubBond makes the public parent a bond pub whose one member pubm
 	// pairs with rtr.
 	pubBond bool
+	// noNeighTC leaves edge_return_neigh off the fabric side's TC ingress
+	// hook, which galactic-gateway attaches next to edge_return.
+	noNeighTC bool
 }
 
 type vtLab struct {
@@ -516,6 +519,13 @@ func (l *vtLab) load(topo vtTopo, mode xdpmode.Mode) error {
 		}
 		if err := vtCheckModes(targets, mode); err != nil {
 			return err
+		}
+		if prog == l.objs.EdgeReturn && !topo.noNeighTC {
+			neigh := NewNeighSet(l.objs.EdgeReturnNeigh)
+			t.Cleanup(func() { _ = neigh.Close() })
+			if _, err := neigh.Reconcile(targets); err != nil {
+				return err
+			}
 		}
 	}
 	set, ifindexes, err := vlanegress.Resolve(

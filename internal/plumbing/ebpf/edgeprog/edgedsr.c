@@ -102,6 +102,10 @@ static __s64 (*bpf_csum_diff)(__be32 *from, __u32 from_size, __be32 *to, __u32 t
 // bpf_redirect, not bpf_redirect_peer: the latter is TC-only, and every egress
 // interface here is in this node's own namespace anyway.
 static long (*bpf_redirect)(__u32 ifindex, __u64 flags) = (void *) BPF_FUNC_redirect;
+// edge_return_neigh's two, TC-only: see that program.
+static long (*bpf_redirect_neigh)(__u32 ifindex, struct bpf_redir_neigh *params, int plen,
+				  __u64 flags) = (void *) BPF_FUNC_redirect_neigh;
+static long (*bpf_skb_pull_data)(struct __sk_buff *skb, __u32 len) = (void *) BPF_FUNC_skb_pull_data;
 
 // ---------------------------------------------------------------------
 // Constants.
@@ -724,11 +728,15 @@ static EDGE_ALWAYS_INLINE void count_neigh_fallback(void)
 // XDP_PASS directly rather than through the dispatcher's later slots, as
 // edge_lb's fallback does: the packet is claimed.
 //
-// Unlike the XDP path, the reply crosses netfilter. Connection tracking has no
-// entry for the flow, so a reply it judges INVALID, such as a TCP SYN-ACK, is
-// dropped by a FORWARD rule that drops INVALID packets, kube-proxy's
-// KUBE-FORWARD among them. That drop costs no more than the XDP drop it
-// replaces, and other replies, which tracking takes as NEW, are delivered.
+// The kernel's own forwarding would take the reply through netfilter, where
+// connection tracking has no entry for the flow. It judges a TCP SYN-ACK, FIN
+// or RST INVALID, and a FORWARD rule that drops INVALID packets, kube-proxy's
+// KUBE-FORWARD among them, drops it before it reaches the neighbor layer: the
+// reply is lost and starts no resolution either, so every later one falls
+// back and is dropped the same way. edge_return_neigh, on the same interfaces'
+// TC ingress hook, which runs before netfilter, takes the reply first and
+// hands it to the neighbor layer itself. Where it is not attached, the reply
+// takes the kernel's forwarding path and meets that drop.
 static EDGE_ALWAYS_INLINE int return_neigh_fallback(void)
 {
 	count_neigh_fallback();
@@ -1579,6 +1587,130 @@ int edge_return(struct xdp_md *ctx)
 	if (eth->h_proto == __builtin_bswap16(EDGE_ETH_P_IP))
 		return edge_return_v4(ctx, eth, data_end);
 	return pass_unclaimed_return(ctx);
+}
+
+// TC verdicts, reproduced to avoid a second header dependency. TC_ACT_UNSPEC
+// is TCX_NEXT under TCX: the next program or classifier on the hook decides.
+#define EDGE_TC_ACT_UNSPEC (-1)
+
+// edge_return_neigh_v6 is edge_return_neigh for an IPv6 reply, whose headers
+// start at data.
+static EDGE_ALWAYS_INLINE int edge_return_neigh_v6(struct __sk_buff *skb, void *data, void *data_end)
+{
+	struct edge_ip6hdr *ip6 = data + sizeof(struct edge_ethhdr);
+	if ((void *) (ip6 + 1) > data_end || is_v4_mapped(ip6->saddr) || ip6->hop_limit <= 1)
+		return EDGE_TC_ACT_UNSPEC;
+	struct vip_addr_key ak;
+	__builtin_memset(&ak, 0, sizeof(ak));
+	__builtin_memcpy(ak.vip, ip6->saddr, 16);
+	if (!bpf_map_lookup_elem(&vip_addr_table, &ak))
+		return EDGE_TC_ACT_UNSPEC;
+
+	// tot_len 0 has the lookup check the route's MTU against the sk_buff,
+	// a GRO-merged one included, and only where the neighbor is resolved;
+	// either way this program forwards only what the kernel would.
+	struct bpf_fib_lookup fib;
+	__builtin_memset(&fib, 0, sizeof(fib));
+	fib.family = EDGE_AF_INET6;
+	__builtin_memcpy(&fib.ipv6_src, ip6->saddr, 16);
+	__builtin_memcpy(&fib.ipv6_dst, ip6->daddr, 16);
+	fib.ifindex = skb->ingress_ifindex;
+	long rc = bpf_fib_lookup(skb, &fib, sizeof(fib), BPF_FIB_LOOKUP_DIRECT);
+	if (rc != BPF_FIB_LKUP_RET_SUCCESS && rc != BPF_FIB_LKUP_RET_NO_NEIGH)
+		return EDGE_TC_ACT_UNSPEC;
+
+	ip6->hop_limit -= 1;
+	// The lookup left the next hop in ipv6_dst, and its family in family.
+	struct bpf_redir_neigh nh;
+	__builtin_memset(&nh, 0, sizeof(nh));
+	nh.nh_family = fib.family;
+	__builtin_memcpy(nh.ipv6_nh, fib.ipv6_dst, 16);
+	return bpf_redirect_neigh(fib.ifindex, &nh, sizeof(nh), 0);
+}
+
+// edge_return_neigh_v4 is edge_return_neigh for an IPv4 reply.
+static EDGE_ALWAYS_INLINE int edge_return_neigh_v4(struct __sk_buff *skb, void *data, void *data_end)
+{
+	struct edge_iphdr *ip4 = data + sizeof(struct edge_ethhdr);
+	if ((void *) (ip4 + 1) > data_end || (ip4->ver_ihl >> 4) != 4 || ip4->ttl <= 1)
+		return EDGE_TC_ACT_UNSPEC;
+	struct vip_addr_key ak;
+	map_v4(ak.vip, ip4->saddr);
+	if (!bpf_map_lookup_elem(&vip_addr_table, &ak))
+		return EDGE_TC_ACT_UNSPEC;
+
+	struct bpf_fib_lookup fib;
+	__builtin_memset(&fib, 0, sizeof(fib));
+	fib.family = EDGE_AF_INET;
+	__builtin_memcpy(&fib.ipv4_src, ip4->saddr, 4);
+	__builtin_memcpy(&fib.ipv4_dst, ip4->daddr, 4);
+	fib.ifindex = skb->ingress_ifindex;
+	long rc = bpf_fib_lookup(skb, &fib, sizeof(fib), BPF_FIB_LOOKUP_DIRECT);
+	if (rc != BPF_FIB_LKUP_RET_SUCCESS && rc != BPF_FIB_LKUP_RET_NO_NEIGH)
+		return EDGE_TC_ACT_UNSPEC;
+
+	// As edge_return_v4 decrements it (RFC 1624).
+	__u32 check = ip4->check;
+	check += __builtin_bswap16(0x0100);
+	ip4->check = (__be16) (check + (check >= 0xFFFF));
+	ip4->ttl -= 1;
+	// An IPv4 route through an IPv6 next hop (RFC 5549) reports family
+	// AF_INET6 and the next hop in ipv6_dst.
+	struct bpf_redir_neigh nh;
+	__builtin_memset(&nh, 0, sizeof(nh));
+	nh.nh_family = fib.family;
+	if (fib.family == EDGE_AF_INET6)
+		__builtin_memcpy(nh.ipv6_nh, fib.ipv6_dst, 16);
+	else
+		nh.ipv4_nh = fib.ipv4_dst;
+	return bpf_redirect_neigh(fib.ifindex, &nh, sizeof(nh), 0);
+}
+
+// edge_return_neigh delivers the replies edge_return hands to the kernel for
+// an unresolved next hop (return_neigh_fallback). It runs on TC ingress of the
+// interfaces edge_return runs on, so it sees a frame only once edge_return has
+// passed it, and before netfilter, which would drop a TCP SYN-ACK, FIN or RST
+// there as INVALID: DSR leaves connection tracking no entry for the flow.
+//
+// A reply sourced from one of this node's VIPs is forwarded as the kernel
+// would: route lookup from the ingress interface, hop limit or TTL decremented,
+// then bpf_redirect_neigh to the route's interface and next hop. The neighbor
+// layer queues the reply while it solicits the next hop, and a tagged side's
+// VLAN netdevice tags it on transmit. Later replies find the entry and stay in
+// edge_return.
+//
+// Everything else goes on to the hook's next program unchanged: traffic not
+// from a VIP, a hop limit or TTL that would expire, and any route the lookup
+// does not resolve or refuses for size, which the kernel then answers or
+// drops as before.
+SEC("tc")
+int edge_return_neigh(struct __sk_buff *skb)
+{
+	// A frame tagged for a VLAN this interface does not terminate reaches
+	// the hook with its tag already moved out of the frame, so its headers
+	// read as untagged. It belongs to that VLAN's netdevice, not to this
+	// side, and edge_return never claimed it.
+	if (skb->vlan_present)
+		return EDGE_TC_ACT_UNSPEC;
+	// The headers this reads, Ethernet then a fixed IPv6 header, must sit in
+	// the sk_buff's linear part for direct access.
+	const __u32 need = sizeof(struct edge_ethhdr) + sizeof(struct edge_ip6hdr);
+	void *data = (void *) (long) skb->data;
+	void *data_end = (void *) (long) skb->data_end;
+	if (data + need > data_end && skb->len >= need) {
+		if (bpf_skb_pull_data(skb, need) != 0)
+			return EDGE_TC_ACT_UNSPEC;
+		data = (void *) (long) skb->data;
+		data_end = (void *) (long) skb->data_end;
+	}
+	struct edge_ethhdr *eth = data;
+	if ((void *) (eth + 1) > data_end)
+		return EDGE_TC_ACT_UNSPEC;
+	if (eth->h_proto == __builtin_bswap16(EDGE_ETH_P_IPV6))
+		return edge_return_neigh_v6(skb, data, data_end);
+	if (eth->h_proto == __builtin_bswap16(EDGE_ETH_P_IP))
+		return edge_return_neigh_v4(skb, data, data_end);
+	return EDGE_TC_ACT_UNSPEC;
 }
 
 char _license[] SEC("license") = "GPL";

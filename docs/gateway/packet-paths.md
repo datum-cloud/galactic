@@ -367,11 +367,23 @@ the same `bpf_fib_lookup`, `AF_INET` for an IPv4 reply; and leaves over the
 interface that lookup selected. A reply whose next hop has no neighbor
 entry goes to the kernel unmodified with `XDP_PASS`, as `edge_lb`'s
 fallback does, and is counted in `neigh_fallbacks`
-(`galactic_edge_neigh_fallbacks_total`), not as a drop: the kernel
-decrements the hop limit or TTL, solicits the neighbor and forwards the
-reply, tagging it for a tagged public side, and later replies stay in XDP.
-That reply crosses netfilter, so one connection tracking judges `INVALID`,
-such as a TCP SYN-ACK, still meets the `KUBE-FORWARD` drop. An IPv4
+(`galactic_edge_neigh_fallbacks_total`), not as a drop.
+
+The kernel's own forwarding would take that reply through netfilter, where
+connection tracking judges a TCP SYN-ACK, FIN or RST `INVALID` and the
+`KUBE-FORWARD` drop discards it before it reaches the neighbor layer: the
+reply is lost and starts no resolution, so every later one falls back and is
+dropped too. A second program, `edge_return_neigh`, runs on the TCX ingress
+hook of the same interfaces, ahead of netfilter, and takes the reply first. It
+repeats the route lookup, decrements the hop limit or TTL and sends the reply
+with `bpf_redirect_neigh`: the neighbor layer queues it while it solicits the
+next hop, a tagged public side's VLAN netdevice tags it, and later replies
+stay in XDP. It leaves everything else to the kernel, including a reply
+whose hop limit or TTL would expire and one the route refuses for size.
+galactic-gateway attaches it next to `edge_return` in both attach modes,
+unpinned, so it comes off when the process exits. Where the attach fails,
+as on a kernel without TCX (before 6.6), the gateway logs a warning and the
+reply takes the kernel's forwarding path. An IPv4
 reply's header is validated as `edge_lb` validates it before it is
 claimed. It is as stateless as the forward path and has no
 relationship to the forward half's backend choice, so a site whose two edge
