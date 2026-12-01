@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -42,6 +43,7 @@ import (
 	"go.datum.net/galactic/internal/edge/admission"
 	edgeattachment "go.datum.net/galactic/internal/edge/attachment"
 	edgediag "go.datum.net/galactic/internal/edge/diag"
+	edgelistener "go.datum.net/galactic/internal/edge/listener"
 	edgeroute "go.datum.net/galactic/internal/edge/route"
 	"go.datum.net/galactic/internal/edge/timing"
 	"go.datum.net/galactic/internal/logging"
@@ -73,6 +75,10 @@ type options struct {
 	hubKubeconfig      string
 	edge               bool
 	edgeMaxSkew        time.Duration
+	edgeIngressIDs     []string
+	edgeIngressPrefix  string
+	edgeVIPPrefixes    []string
+	edgeWithdrawDelay  time.Duration
 }
 
 func main() {
@@ -114,12 +120,26 @@ func newRootCommand() *cobra.Command {
 	f.StringVar(&o.platformProject, "platform-project", "", "Fabric role: platform project for IPAM")
 	f.StringVar(&o.ipamKubeconfig, "ipam-kubeconfig", "", "Fabric role: IPAM cluster kubeconfig")
 	f.StringVar(&o.hubKubeconfig, "hub-kubeconfig", "", "Fabric role: federation hub kubeconfig")
-	f.BoolVar(&o.edge, "edge", false, "Cell role: admit, allocate and drain Galactic Edge attachments, and "+
-		"accept and revoke their route claims (requires the edge CRDs and config/galactic-edge applied first; "+
-		"a deleted attachment is held until galactic-edge on its node reports it released, or the node is removed)")
+	f.BoolVar(&o.edge, "edge", false, "Cell role: admit, allocate and drain Galactic Edge attachments, "+
+		"accept and revoke their route claims, and serve public listeners (requires the edge CRDs and "+
+		"config/galactic-edge applied first; a deleted attachment is held until galactic-edge on its node "+
+		"reports it released, or the node is removed)")
 	f.DurationVar(&o.edgeMaxSkew, "edge-max-skew", 2*time.Second,
 		"Cell role: maximum wall-clock error of any node; an EdgeService stops admitting this long before its "+
 			"validUntil. It must equal galactic-edge's --max-skew")
+	f.StringSliceVar(&o.edgeIngressIDs, "edge-ingress-identity", nil,
+		"Cell role with --edge: <provider>=<identity> giving a provider's ingress gVPC its decimal fabric VPC "+
+			"identity; repeat it or separate entries with commas. A provider without one gets no ingress gVPC")
+	f.StringVar(&o.edgeIngressPrefix, "edge-ingress-prefix", "",
+		"Cell role with --edge: IPv6 unique local prefix, /64 or shorter, from which each ingress gVPC takes a /64; "+
+			"required with --edge-ingress-identity")
+	f.DurationVar(&o.edgeWithdrawDelay, "edge-listener-withdraw-delay", edgelistener.DefaultWithdrawDelay,
+		"Cell role with --edge: how long a refused or deleted EdgeListener's backend /128s outlive its "+
+			"NetworkServices, covering the gateway's drain delay plus BGP convergence; it must exceed the gateway "+
+			"drain delay")
+	f.StringSliceVar(&o.edgeVIPPrefixes, "edge-listener-vip-prefixes", nil,
+		"Cell role with --edge: comma-separated IPv6 and IPv4 prefixes of the cell's gateway VIPs; an EdgeListener "+
+			"address outside them is refused with AddressOutsidePool, as is every address when none are given")
 	logOpts.BindFlags(cmd.PersistentFlags())
 	return cmd
 }
@@ -195,6 +215,9 @@ func run(parent context.Context, o *options) error {
 		if err := edgeroute.Setup(mgr, params, timing.BootClock, galactic.SystemNamespace, rec); err != nil {
 			return fmt.Errorf("set up edge routes: %w", err)
 		}
+		if err := setupListeners(mgr, o); err != nil {
+			return err
+		}
 	}
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		return err
@@ -204,6 +227,38 @@ func run(parent context.Context, o *options) error {
 	}
 	slog.Info("starting galactic-controller", "role", o.role, "version", metadata.Version)
 	return mgr.Start(ctx)
+}
+
+// setupListeners parses the public listener flags and registers the
+// listener controllers.
+func setupListeners(mgr ctrl.Manager, o *options) error {
+	identities, err := edgelistener.ParseIdentities(o.edgeIngressIDs)
+	if err != nil {
+		return fmt.Errorf("--edge-ingress-identity: %w", err)
+	}
+	prefix, err := edgelistener.ParseIngressPrefix(o.edgeIngressPrefix)
+	if err != nil {
+		return fmt.Errorf("--edge-ingress-prefix: %w", err)
+	}
+	if len(identities) > 0 && !prefix.IsValid() {
+		return errors.New("--edge-ingress-prefix is required with --edge-ingress-identity")
+	}
+	if o.edgeWithdrawDelay <= edgelistener.GatewayDrainDelay {
+		return fmt.Errorf("--edge-listener-withdraw-delay %s must exceed the gateway drain delay %s",
+			o.edgeWithdrawDelay, edgelistener.GatewayDrainDelay)
+	}
+	vips, err := edgelistener.ParseVIPPrefixes(o.edgeVIPPrefixes)
+	if err != nil {
+		return fmt.Errorf("--edge-listener-vip-prefixes: %w", err)
+	}
+	if err := edgelistener.Setup(mgr, edgelistener.Config{
+		Namespace: galactic.SystemNamespace, Identities: identities, IngressPrefix: prefix, VIPPrefixes: vips,
+		MaxSkew: o.edgeMaxSkew, LeaseDuration: timing.Params.Duration,
+		WithdrawDelay: o.edgeWithdrawDelay, Events: mgr.GetEventRecorder("galactic-controller"),
+	}); err != nil {
+		return fmt.Errorf("set up edge listeners: %w", err)
+	}
+	return nil
 }
 
 // SetupCloud registers the Galactic data-plane status controller and the

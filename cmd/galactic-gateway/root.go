@@ -24,8 +24,10 @@ import (
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/controller"
+	"go.datum.net/galactic/internal/edge/listener"
 	"go.datum.net/galactic/internal/gateway"
 	"go.datum.net/galactic/internal/logging"
 	"go.datum.net/galactic/internal/metadata"
@@ -54,6 +56,7 @@ func runCmd(cfg *config.GatewayConfig) error {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(bgpv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(cloudv1alpha1.AddToScheme(scheme))
+	utilruntime.Must(galacticv1alpha1.AddToScheme(scheme))
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
@@ -101,9 +104,14 @@ func runCmd(cfg *config.GatewayConfig) error {
 		grpcSrv.GracefulStop()
 	}()
 
-	// Pre-flight RBAC check: a watch the role denies fails startup.
+	// Pre-flight RBAC check: a watch the role denies fails startup. The
+	// EdgeListener watch exists only where the API server serves the kind.
+	listenersServed, err := listener.ListenerAPIServed(mgr.GetRESTMapper())
+	if err != nil {
+		return err
+	}
 	rbacCtx, cancelRBAC := context.WithTimeout(ctx, 30*time.Second)
-	err = checkWatchPermissions(rbacCtx, mgr.GetClient(), cfg.ProjectServices)
+	err = checkWatchPermissions(rbacCtx, mgr.GetClient(), cfg.ProjectServices, listenersServed)
 	cancelRBAC()
 	if err != nil {
 		return err
@@ -153,6 +161,13 @@ func runCmd(cfg *config.GatewayConfig) error {
 	if ipv4VIPs {
 		ipv4 = newIPv4Forwarding()
 	}
+	// locator answers whether edge_lb recognizes this node's own backends
+	// (encapSourceIsNodeLocator); it stays nil, never, with no datapath.
+	var locator *nodeLocatorCheck
+	publicInterface := cfg.PublicInterface
+	// localDeliveryOn is GALACTIC_GATEWAY_LOCAL_DELIVERY: off, the gateway
+	// never reports local delivery, whatever the checks below answer.
+	localDeliveryOn := cfg.LocalDelivery
 	if cfg.DatapathEnabled {
 		if err := sysctl.SetProcSysPath(cfg.ProcSysPath); err != nil {
 			return err
@@ -160,6 +175,16 @@ func runCmd(cfg *config.GatewayConfig) error {
 		encapSrc, err := resolveEncapSource(ctx, mgr.GetAPIReader(), nodeName, cfg.SRv6Address)
 		if err != nil {
 			return err
+		}
+		reader, configured := mgr.GetAPIReader(), cfg.SRv6Address
+		locator = &nodeLocatorCheck{
+			interval: nodeLocatorRecheck,
+			now:      time.Now,
+			check: func() bool {
+				checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				return encapSourceIsNodeLocator(checkCtx, reader, nodeName, configured, encapSrc)
+			},
 		}
 		gwDatapath, err = setupGatewayDatapath(ctx, cfg.PublicInterface, cfg.InternalInterfaces, encapSrc,
 			cfg.XDPAttach, ipv4, coverage)
@@ -205,6 +230,9 @@ func runCmd(cfg *config.GatewayConfig) error {
 		ReturnPath:    returnPath,
 		IPv4VIPs:      ipv4VIPs,
 		BackendHealth: backendHealth,
+		LocalDelivery: func() bool {
+			return localDeliveryOn && locator != nil && locator.holds() && usidIngressAttached(publicInterface)
+		},
 		// Forwarding follows need: on only once an IPv4 VIP is about to load.
 		EnsureIPv4Forwarding: ipv4.enable,
 		Scope:                scope,
@@ -309,6 +337,9 @@ func newRootCommand() *cobra.Command {
 	cmd.Flags().Bool("gateway-backend-health", false,
 		"Leave a backend its node reports Unhealthy out of the rule's Maglev table, once every gateway "+
 			"in the namespace does the same")
+	cmd.Flags().Bool("gateway-local-delivery", false,
+		"Deliver flows to a backend on this node, reporting status.localDelivery once the SRv6 address "+
+			"is the node's locator address and usid_ingress is attached to the public interface")
 	cmd.Flags().String("gateway-proc-sys-path", config.DefaultProcSysPath,
 		"Procfs sysctl root to write the datapath's forwarding sysctls under, such as a writable mount "+
 			"of the host's /proc/sys/net at <path>/net")

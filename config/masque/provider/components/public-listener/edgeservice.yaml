@@ -1,0 +1,30 @@
+# Grants the masque provider's listener attachments in its ingress gVPC.
+# vpcRef.uid and clientPool are placeholders an overlay must replace before
+# the first apply: both are immutable once the object exists, so an
+# EdgeService created with the placeholders has to be deleted and created
+# again. Read them from the ingress gVPC, which galactic-controller creates
+# without this component, with
+#   kubectl -n galactic-system get vpc edge-ingress-masque \
+#     -o jsonpath='{.metadata.uid} {.spec.networks[0]}'
+# The pool may be the gVPC's whole /64. trafficpolicy.yaml holds the
+# policies it binds.
+apiVersion: galactic.datumapis.com/v1alpha1
+kind: EdgeService
+metadata:
+  name: masque-ingress
+  namespace: galactic-system
+spec:
+  providerRef:
+    name: masque
+  vpcRef:
+    name: edge-ingress-masque
+    uid: 00000000-0000-0000-0000-000000000000
+  capabilities:
+    - SocketAccess
+    - PublicListener
+  clientPool: fd00:ffff::/64
+  trafficPolicy:
+    ingressPolicyRef:
+      name: masque-listener-ingress
+    egressPolicyRef:
+      name: masque-listener-egress

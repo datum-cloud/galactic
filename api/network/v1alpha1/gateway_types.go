@@ -68,6 +68,18 @@ type NetworkGatewayStatus struct {
 	// health, an older one included, writes its status without it.
 	// +optional
 	BackendHealthFiltering bool `json:"backendHealthFiltering,omitempty"`
+
+	// LocalDelivery reports that this node's gateway delivers a flow whose
+	// backend is on this node through the node's own uplink, rather than
+	// dropping it: GALACTIC_GATEWAY_LOCAL_DELIVERY is on, its encapsulation
+	// source is the node's locator address and usid_ingress is attached to
+	// its public interface. Core serves an
+	// Edge listener backend on a gateway's node only while that gateway
+	// reports it and is Ready. The gateway sets it on every status write;
+	// one that cannot deliver locally, an older one included, writes its
+	// status without it.
+	// +optional
+	LocalDelivery bool `json:"localDelivery,omitempty"`
 }
 
 // NetworkGatewayList is a list of NetworkGateway resources.

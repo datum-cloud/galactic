@@ -32,6 +32,7 @@ import (
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/crdnames"
 )
 
@@ -130,6 +131,10 @@ type NetworkServiceBindingReconciler struct {
 	// beside the BGPRouter its rows resolve against. Empty writes each
 	// rule's bindings in the rule's own namespace.
 	Namespace string
+
+	// listenersServed is whether the API server serves EdgeListener, set by
+	// SetupWithManager. While it is false every listener service is pending.
+	listenersServed bool
 }
 
 // Reconcile converges this node's generated bindings for one NetworkService.
@@ -198,8 +203,12 @@ func (r *NetworkServiceBindingReconciler) Reconcile(ctx context.Context, req ctr
 	if err := r.List(ctx, rules); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list NetworkServices: %w", err)
 	}
-	owners := ruleBackendOwners(rules.Items, attachments, r.Namespace)
-	desired, claimed, ipv4Err, buildErr := r.desiredBindings(rule, attachments, owners)
+	listeners, err := listListenerBackends(ctx, r.Client, r.Namespace, r.listenersServed)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	owners := ruleBackendOwners(rules.Items, attachments, listeners, r.Namespace)
+	desired, claimed, ipv4Err, buildErr := r.desiredBindings(rule, attachments, listeners, owners)
 	if buildErr != nil {
 		// The spec cannot be built into bindings: a second IPv6 VIP, a
 		// selector that does not parse, or a protocol or port the datapath
@@ -251,7 +260,8 @@ func (r *NetworkServiceBindingReconciler) Reconcile(ctx context.Context, req ctr
 // bindings, since it invalidates the IPv4 family alone. The IPv4 VIP's
 // bindings are left out unless a gateway node has it loaded.
 func (r *NetworkServiceBindingReconciler) desiredBindings(
-	rule *bgpv1alpha1.NetworkService, attachments []*cloudv1alpha1.VPCAttachment, owners backendOwners,
+	rule *bgpv1alpha1.NetworkService, attachments []*cloudv1alpha1.VPCAttachment, listeners listenerBackends,
+	owners backendOwners,
 ) (desired []*bgpv1alpha1.ServiceVIPBinding, claimed []claimedBackend, ipv4Err, err error) {
 	if _, _, err := rulePorts(rule); err != nil {
 		return nil, nil, nil, err
@@ -265,7 +275,7 @@ func (r *NetworkServiceBindingReconciler) desiredBindings(
 		if tv.family == familyIPv4 && !ipv4Served {
 			continue
 		}
-		sel, err := selectRuleBackends(rule, attachments, owners, tv.family, r.Namespace)
+		sel, err := selectRuleBackends(rule, attachments, listeners, owners, tv.family, r.Namespace)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -601,7 +611,12 @@ func backendsBoundConditionType(node string) string {
 // SetupWithManager registers the NetworkServiceBindingReconciler with the manager.
 func (r *NetworkServiceBindingReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.APIReader = mgr.GetAPIReader()
-	return ctrl.NewControllerManagedBy(mgr).
+	served, err := edgeListenerServed(mgr.GetRESTMapper())
+	if err != nil {
+		return err
+	}
+	r.listenersServed = served
+	b := ctrl.NewControllerManagedBy(mgr).
 		// A rule's bindings depend on its spec and on whether it is
 		// Accepted. Other status writes, including this reconciler's own
 		// conditions and the gateways' Programmed conditions, change neither.
@@ -659,9 +674,20 @@ func (r *NetworkServiceBindingReconciler) SetupWithManager(mgr ctrl.Manager) err
 			func(_ context.Context, obj client.Object) []ctrlreconcile.Request {
 				return r.bindingRuleRequests(obj)
 			}),
-		).
-		Named("networkservice-binding").
-		Complete(r)
+		)
+	if served {
+		// A listener service's backends are its EdgeListener's serving
+		// backends, so a change to the listener's status.backends changes
+		// those services and, since rules in one VPC compete for backends,
+		// every other rule in their VPC.
+		b = b.Watches(&galacticv1alpha1.EdgeListener{}, handler.EnqueueRequestsFromMapFunc(
+			func(ctx context.Context, obj client.Object) []ctrlreconcile.Request {
+				return listenerVPCRuleRequests(ctx, r.Client, obj)
+			}),
+			builder.WithPredicates(edgeListenerBackendsChanged()),
+		)
+	}
+	return b.Named("networkservice-binding").Complete(r)
 }
 
 // ruleBindingInputsChanged passes NetworkService events that can change the

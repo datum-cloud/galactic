@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -31,10 +33,26 @@ type Fence struct {
 }
 
 type Controller struct {
+	syncOnce                    sync.Once
+	syncGate                    chan struct{}
+	transportEpoch              atomic.Uint64
+	prepared                    atomic.Pointer[preparation]
 	Ready                       func() bool
 	Client                      client.Client
 	Registry                    *Registry
 	Namespace, Provider, PodUID string
+}
+
+type endpointVersion struct {
+	uid      types.UID
+	spec     galacticv1alpha1.MASQUEEndpointSpec
+	deleting bool
+}
+
+type preparation struct {
+	epoch     uint64
+	checked   time.Time
+	endpoints map[string]endpointVersion
 }
 
 func SameIdentity(first, second galacticv1alpha1.MASQUEEndpointSpec) bool {
@@ -125,6 +143,21 @@ func GrantRevision(ctx context.Context, reader client.Reader, namespace, hostnam
 }
 
 func (controller *Controller) Sync(ctx context.Context) error {
+	controller.syncOnce.Do(func() { controller.syncGate = make(chan struct{}, 1) })
+	select {
+	case controller.syncGate <- struct{}{}:
+		defer func() { <-controller.syncGate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	prepared := &preparation{epoch: controller.transportEpoch.Load(), endpoints: map[string]endpointVersion{}}
+	ready := controller.Ready == nil || controller.Ready()
+	completed := false
+	defer func() {
+		if !completed {
+			controller.prepared.Store(nil)
+		}
+	}()
 	var endpoints galacticv1alpha1.MASQUEEndpointList
 	if err := controller.Client.List(ctx, &endpoints, client.InNamespace(controller.Namespace)); err != nil {
 		return err
@@ -147,6 +180,8 @@ func (controller *Controller) Sync(ctx context.Context) error {
 			continue
 		}
 		seen[spec.Hostname] = true
+		prepared.endpoints[endpoint.Name] = endpointVersion{uid: endpoint.UID, spec: spec,
+			deleting: !endpoint.DeletionTimestamp.IsZero()}
 		applyErr := ValidateSpec(spec)
 		if hostnames[spec.Hostname] > 1 {
 			applyErr = errors.New("duplicate endpoint identity or hostname")
@@ -162,6 +197,7 @@ func (controller *Controller) Sync(ctx context.Context) error {
 		if err := controller.report(ctx, &endpoint, applyErr); err != nil {
 			failures = append(failures, err)
 		}
+		ready = ready && applyErr == nil
 	}
 	for _, config := range fences.Items {
 		var previous Fence
@@ -178,7 +214,64 @@ func (controller *Controller) Sync(ctx context.Context) error {
 			}
 		}
 	}
+	if ready && len(failures) == 0 && prepared.epoch == controller.transportEpoch.Load() &&
+		(controller.Ready == nil || controller.Ready()) {
+		prepared.checked = time.Now()
+		controller.prepared.Store(prepared)
+		completed = true
+	}
 	return errors.Join(failures...)
+}
+
+func (controller *Controller) Invalidate() {
+	controller.transportEpoch.Add(1)
+	controller.prepared.Store(nil)
+}
+
+func (controller *Controller) Prepared() bool {
+	prepared := controller.prepared.Load()
+	if prepared == nil || prepared.epoch != controller.transportEpoch.Load() ||
+		time.Since(prepared.checked) >= MaxStaleness || controller.Ready != nil && !controller.Ready() {
+		return false
+	}
+	for _, version := range prepared.endpoints {
+		if version.spec.Enabled && !version.deleting && !controller.Registry.Applied(version.spec) {
+			return false
+		}
+	}
+	return controller.prepared.Load() == prepared && prepared.epoch == controller.transportEpoch.Load()
+}
+
+func (controller *Controller) Prepare(ctx context.Context) error {
+	prepared := controller.prepared.Load()
+	if prepared == nil || prepared.epoch != controller.transportEpoch.Load() ||
+		time.Since(prepared.checked) >= MaxStaleness || controller.Ready != nil && !controller.Ready() {
+		return errors.New("endpoint synchronization for the current transport is pending")
+	}
+	var list galacticv1alpha1.MASQUEEndpointList
+	if err := controller.Client.List(ctx, &list, client.InNamespace(controller.Namespace)); err != nil {
+		return err
+	}
+	count := 0
+	for _, endpoint := range list.Items {
+		if endpoint.Spec.Provider != controller.Provider {
+			continue
+		}
+		count++
+		version := endpointVersion{uid: endpoint.UID, spec: endpoint.Spec,
+			deleting: !endpoint.DeletionTimestamp.IsZero()}
+		if previous, ok := prepared.endpoints[endpoint.Name]; !ok || previous != version {
+			return errors.New("endpoint registration changed since synchronization")
+		}
+		if endpoint.Spec.Enabled && endpoint.DeletionTimestamp.IsZero() && !controller.Registry.Applied(endpoint.Spec) {
+			return errors.New("endpoint certificate is not installed or is stale")
+		}
+	}
+	if count != len(prepared.endpoints) || controller.prepared.Load() != prepared ||
+		prepared.epoch != controller.transportEpoch.Load() || controller.Ready != nil && !controller.Ready() {
+		return errors.New("endpoint synchronization changed before listener publication")
+	}
+	return nil
 }
 
 func (controller *Controller) activate(ctx context.Context, endpoint *galacticv1alpha1.MASQUEEndpoint) error {

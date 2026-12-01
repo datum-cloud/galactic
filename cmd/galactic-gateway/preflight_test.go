@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	rbacv1 "k8s.io/api/rbac/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -34,6 +36,7 @@ import (
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/controller"
 )
 
@@ -100,13 +103,23 @@ func (c *recordingCache) recorded() []schema.GroupVersionKind {
 
 // watchedKinds starts a manager with the field index and controllers
 // setupControllers registers, configured by projectServices, ipv4VIPs and
-// backendHealth, and returns every kind they watch.
-func watchedKinds(t *testing.T, projectServices, ipv4VIPs, backendHealth bool) []schema.GroupVersionKind {
+// backendHealth, and returns every kind they watch. listeners is whether the
+// manager's discovery serves EdgeListener.
+func watchedKinds(t *testing.T, projectServices, ipv4VIPs, backendHealth, listeners bool) []schema.GroupVersionKind {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(bgpv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(cloudv1alpha1.AddToScheme(scheme))
+	utilruntime.Must(galacticv1alpha1.AddToScheme(scheme))
+	// Discovery is static, so it needs no API server either.
+	mapper := apimeta.NewDefaultRESTMapper(nil)
+	for gvk := range scheme.AllKnownTypes() {
+		if gvk.Group == galacticv1alpha1.GroupVersion.Group && gvk.Kind == "EdgeListener" && !listeners {
+			continue
+		}
+		mapper.Add(gvk, apimeta.RESTScopeNamespace)
+	}
 	rc := &recordingCache{
 		FakeInformers: &informertest.FakeInformers{Scheme: scheme},
 		kinds:         map[schema.GroupVersionKind]bool{},
@@ -118,6 +131,7 @@ func watchedKinds(t *testing.T, projectServices, ipv4VIPs, backendHealth bool) [
 		HealthProbeBindAddress: "0",
 		Metrics:                metricsserver.Options{BindAddress: "0"},
 		NewCache:               func(*rest.Config, cache.Options) (cache.Cache, error) { return rc, nil },
+		MapperProvider:         func(*rest.Config, *http.Client) (apimeta.RESTMapper, error) { return mapper, nil },
 		Controller:             config.Controller{SkipNameValidation: ptr.To(true)},
 	})
 	if err != nil {
@@ -171,19 +185,20 @@ func watchedKinds(t *testing.T, projectServices, ipv4VIPs, backendHealth bool) [
 // watch a type checkWatchPermissions does not check, or the other way round,
 // so a new watch cannot ship without its pre-flight entry.
 func TestWatchedResourcesMatchControllers(t *testing.T) {
-	for _, tc := range []struct{ projectServices, ipv4VIPs, backendHealth bool }{
+	for _, tc := range []struct{ projectServices, ipv4VIPs, backendHealth, listeners bool }{
 		{},
 		{ipv4VIPs: true},
 		{backendHealth: true},
-		{projectServices: true, ipv4VIPs: true, backendHealth: true},
+		{listeners: true},
+		{projectServices: true, ipv4VIPs: true, backendHealth: true, listeners: true},
 	} {
-		t.Run(fmt.Sprintf("projectServices=%t,ipv4VIPs=%t,backendHealth=%t",
-			tc.projectServices, tc.ipv4VIPs, tc.backendHealth), func(t *testing.T) {
+		t.Run(fmt.Sprintf("projectServices=%t,ipv4VIPs=%t,backendHealth=%t,listeners=%t",
+			tc.projectServices, tc.ipv4VIPs, tc.backendHealth, tc.listeners), func(t *testing.T) {
 			want := map[schema.GroupVersionKind]watchedResource{}
-			for _, r := range watchedResources(tc.projectServices) {
+			for _, r := range watchedResources(tc.projectServices, tc.listeners) {
 				want[schema.GroupVersionKind{Group: r.group, Version: r.version, Kind: r.kind}] = r
 			}
-			got := watchedKinds(t, tc.projectServices, tc.ipv4VIPs, tc.backendHealth)
+			got := watchedKinds(t, tc.projectServices, tc.ipv4VIPs, tc.backendHealth, tc.listeners)
 			for _, gvk := range got {
 				if _, ok := want[gvk]; !ok {
 					t.Errorf("a controller watches %s, which watchedResources leaves out", gvk)
@@ -202,7 +217,7 @@ func TestWatchedResourcesMatchControllers(t *testing.T) {
 // other than its kind's CRD does, which would review access to the wrong
 // resource.
 func TestWatchedResourceNames(t *testing.T) {
-	for _, r := range watchedResources(true) {
+	for _, r := range watchedResources(true, true) {
 		data, err := os.ReadFile(filepath.Join("..", "..", "config", "crd", r.group+"_"+r.resource+".yaml"))
 		if err != nil {
 			t.Errorf("%s: no CRD for resource %q: %v", r.kind, r.resource, err)
@@ -255,7 +270,7 @@ func TestShippedRoleGrantsWatches(t *testing.T) {
 				slices.Contains(rule.Verbs, verb)
 		})
 	}
-	for _, r := range watchedResources(true) {
+	for _, r := range watchedResources(true, true) {
 		for _, verb := range informerVerbs {
 			if !grants(r.group, r.resource, verb) {
 				t.Errorf("config/galactic-gateway/rbac.yaml does not grant %s on %s.%s", verb, r.resource, r.group)

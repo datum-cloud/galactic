@@ -306,6 +306,28 @@ func TestVPCSegmentSharedByBothNames(t *testing.T) {
 	}
 }
 
+// TestEdgeListenerAdvertisementName: a listener attachment's advertisement
+// is a valid object name, never a route's, and is not labelled as a route's,
+// which galactic-router would advertise only behind a forwarding gate.
+func TestEdgeListenerAdvertisementName(t *testing.T) {
+	const uid = "0f3c9a1e-6b2d-4e8f-9a7c-1d2e3f4a5b6c"
+	got := EdgeListenerAdvertisementName(uid)
+	assertValidObjectName(t, "EdgeListenerAdvertisementName", got)
+	if got == EdgeAdvertisementName(uid) {
+		t.Errorf("a listener attachment's advertisement shares the name %q of a route's", got)
+	}
+	if LabelEdgeListener == LabelEdgeRoute || LabelEdgeListenerAttachment == LabelEdgeRoute {
+		t.Error("a listener attachment's advertisement carries the edge route label")
+	}
+	key := EdgeListenerKey("galactic-system", strings.Repeat("a", 253))
+	if errs := validation.IsValidLabelValue(key); len(errs) > 0 {
+		t.Errorf("EdgeListenerKey = %q is not a label value: %v", key, errs)
+	}
+	if key == EdgeListenerKey("galactic-system", strings.Repeat("a", 252)) {
+		t.Error("EdgeListenerKey collides for distinct listeners")
+	}
+}
+
 func assertValidObjectName(t *testing.T, who, name string) {
 	t.Helper()
 	if errs := validation.IsDNS1123Subdomain(name); len(errs) > 0 {

@@ -111,6 +111,11 @@ rules:
   - apiGroups: [galactic.datumapis.com]
     resources: [bgpvrfinstances]
     verbs: [get, list, watch]
+  # Listener admission reads every EdgeListener; its writes are in the
+  # galactic-controller-edge-listener Role.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgelisteners]
+    verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -125,8 +130,8 @@ subjects:
     name: galactic-controller
     namespace: galactic-system
 ---
-# Route publication: one BGPAdvertisement per accepted route, written only
-# where the cell's BGP objects live.
+# Publication: one BGPAdvertisement per accepted route and per serving
+# listener attachment, written only where the cell's BGP objects live.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -146,6 +151,62 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: galactic-controller-edge-publication
+subjects:
+  - kind: ServiceAccount
+    name: galactic-controller
+    namespace: galactic-system
+---
+# Public listeners, all in the gateway namespace: one ingress gVPC per
+# provider holding PublicListener, created with its fabric identifier in
+# status and deleted once its provider may no longer hold a listener and no
+# EdgeService references it; each EdgeListener's status and finalizer; and
+# the listener's NetworkServices. Kubernetes RBAC cannot scope a create by
+# name, so the Role covers every VPC and NetworkService in the namespace,
+# though core writes only the VPCs labelled galactic.datumapis.com/edge-ingress
+# and the NetworkServices an EdgeListener controls.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: galactic-controller-edge-listener
+  namespace: galactic-system
+rules:
+  - apiGroups: [galactic.datumapis.com]
+    resources: [vpcs]
+    verbs: [create, update, patch, delete]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [vpcs/status]
+    verbs: [get, update, patch]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgelisteners/status]
+    verbs: [patch]
+  # The finalizer that holds a deleted listener until its NetworkServices
+  # and /128 advertisements are gone, and the annotation recording when its
+  # services went, both written by merge patch.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgelisteners]
+    verbs: [patch]
+  # Each NetworkService's owner reference to its listener blocks the
+  # listener's deletion, which OwnerReferencesPermissionEnforcement allows
+  # only with update on the listener's finalizers.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgelisteners/finalizers]
+    verbs: [update]
+  # One NetworkService per port of each accepted listener. The
+  # galactic-edge-controller-listener-services policy (policies.yaml) limits
+  # these writes to listener services.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [networkservices]
+    verbs: [create, update, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: galactic-controller-edge-listener
+  namespace: galactic-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: galactic-controller-edge-listener
 subjects:
   - kind: ServiceAccount
     name: galactic-controller

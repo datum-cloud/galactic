@@ -209,6 +209,13 @@ func (registry *Registry) valid(current *entry) bool {
 	return current != nil && registry.now().Before(current.expires) && registry.now().Sub(current.checked) < MaxStaleness
 }
 
+func (registry *Registry) Applied(spec galacticv1alpha1.MASQUEEndpointSpec) bool {
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	current := registry.entries[spec.Hostname]
+	return registry.valid(current) && current.spec == spec
+}
+
 func (registry *Registry) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	registry.mu.Lock()
 	defer registry.mu.Unlock()

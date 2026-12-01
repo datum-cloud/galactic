@@ -25,8 +25,9 @@ import (
 	"go.datum.net/galactic/internal/plumbing/srv6"
 )
 
-// ruleBackend is one backend a NetworkService's BackendSelector picks: one IPv6
-// interface address of one selected VPCAttachment, on the rule's BackendPort.
+// ruleBackend is one backend of a NetworkService, on the rule's BackendPort:
+// one IPv6 interface address of one VPCAttachment its BackendSelector picks,
+// or one serving backend of the EdgeListener it names.
 // Workloads are IPv6 only, so it serves the rule's VIPs of both families: its
 // node translates an IPv4 VIP's flows to and from IPv6.
 //
@@ -192,10 +193,10 @@ func groupAttachmentsByVPC(attachments []*cloudv1alpha1.VPCAttachment) map[strin
 //
 // An invalid selector is a spec error and fails the rule.
 func selectRuleBackends(
-	rule *bgpv1alpha1.NetworkService, attachments []*cloudv1alpha1.VPCAttachment, owners backendOwners,
-	family addrFamily, objNS string,
+	rule *bgpv1alpha1.NetworkService, attachments []*cloudv1alpha1.VPCAttachment, listeners listenerBackends,
+	owners backendOwners, family addrFamily, objNS string,
 ) (ruleSelection, error) {
-	candidates, pending, err := ruleCandidateBackends(rule, attachments, objNS)
+	candidates, pending, err := ruleCandidateBackends(rule, attachments, listeners, objNS)
 	if err != nil {
 		return ruleSelection{}, err
 	}
@@ -215,13 +216,48 @@ func selectRuleBackends(
 // from attachments, whatever other rules select, sorted by address, and the
 // selected attachments that are not backends yet, as "namespace/name: reason".
 // See selectRuleBackends for which attachments qualify.
+//
+// A rule that names an EdgeListener instead of a BackendSelector takes its
+// backends from that listener's status in listeners
+// (listenerCandidateBackends), never from attachments.
 func ruleCandidateBackends(
-	rule *bgpv1alpha1.NetworkService, attachments []*cloudv1alpha1.VPCAttachment, objNS string,
+	rule *bgpv1alpha1.NetworkService, attachments []*cloudv1alpha1.VPCAttachment, listeners listenerBackends,
+	objNS string,
 ) (backends []ruleBackend, pending []string, err error) {
 	_, port, err := rulePorts(rule)
 	if err != nil {
 		return nil, nil, err
 	}
+	if rule.Spec.EdgeListenerRef != nil {
+		backends, pending = listenerCandidateBackends(rule, listeners, objNS, port)
+	} else {
+		backends, pending, err = selectorCandidateBackends(rule, attachments, objNS, port)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	// The list order is the cache's, so sort for a stable Maglev input and a
+	// stable status message. Two attachments claiming one address keep their
+	// relative order by name.
+	sort.SliceStable(backends, func(i, j int) bool {
+		if c := backends[i].addr.Compare(backends[j].addr); c != 0 {
+			return c < 0
+		}
+		return backends[i].attachment.String() < backends[j].attachment.String()
+	})
+	backends, rejected := dropConflictingBackends(backends)
+	pending = append(pending, rejected...)
+	sort.Strings(pending)
+	return backends, pending, nil
+}
+
+// selectorCandidateBackends returns, unsorted, the backends rule's
+// BackendSelector picks from attachments on port, and the selected
+// attachments that are not backends yet. See selectRuleBackends.
+func selectorCandidateBackends(
+	rule *bgpv1alpha1.NetworkService, attachments []*cloudv1alpha1.VPCAttachment, objNS string, port uint16,
+) (backends []ruleBackend, pending []string, err error) {
 	selector, err := ruleBackendSelector(rule)
 	if err != nil {
 		return nil, nil, err
@@ -256,19 +292,6 @@ func ruleCandidateBackends(
 			})
 		}
 	}
-
-	// The list order is the cache's, so sort for a stable Maglev input and a
-	// stable status message. Two attachments claiming one address keep their
-	// relative order by name.
-	sort.SliceStable(backends, func(i, j int) bool {
-		if c := backends[i].addr.Compare(backends[j].addr); c != 0 {
-			return c < 0
-		}
-		return backends[i].attachment.String() < backends[j].attachment.String()
-	})
-	backends, rejected := dropConflictingBackends(backends)
-	pending = append(pending, rejected...)
-	sort.Strings(pending)
 	return backends, pending, nil
 }
 
@@ -372,7 +395,8 @@ func intervalsIntersect(a, endA, b, endB uint16) bool {
 // VIP, and a valid selector (ruleTranslatedVIPs). A rule being deleted keeps
 // its claims, since its bindings, and their rows, last until it is gone.
 func ruleBackendOwners(
-	rules []bgpv1alpha1.NetworkService, attachments []*cloudv1alpha1.VPCAttachment, objNS string,
+	rules []bgpv1alpha1.NetworkService, attachments []*cloudv1alpha1.VPCAttachment, listeners listenerBackends,
+	objNS string,
 ) backendOwners {
 	ordered := make([]*bgpv1alpha1.NetworkService, 0, len(rules))
 	for i := range rules {
@@ -386,7 +410,7 @@ func ruleBackendOwners(
 		if err != nil {
 			continue
 		}
-		backends, _, err := ruleCandidateBackends(rule, attachments, objNS)
+		backends, _, err := ruleCandidateBackends(rule, attachments, listeners, objNS)
 		if err != nil {
 			continue
 		}

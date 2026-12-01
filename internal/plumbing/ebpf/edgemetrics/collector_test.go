@@ -455,6 +455,25 @@ func TestCollector_CollectsNeighFallbacks(t *testing.T) {
 	}
 }
 
+// TestCollector_CollectsLocalDeliveries covers the packets edge_lb handed to
+// the kernel for a backend on its own node: they report as their own counter,
+// apart from neighbor fallbacks and drops.
+func TestCollector_CollectsLocalDeliveries(t *testing.T) {
+	vt := edgemap.NewVIPTable(
+		newFakeVIPTable(), newFakeStatsTable(), newFakeAddrTable(), newFakeReturnStatsTable())
+	c := NewCollector(vt, fakeDropReasons{}, nil).
+		WithNeighFallbacks(fakeDropReasons{0: 2}).
+		WithLocalDeliveries(fakeDropReasons{0: 7})
+	metrics := collect(t, c)
+
+	if got := metricValue(findMetric(t, metrics, localDeliveriesDesc, "", "")); got != 7 {
+		t.Errorf("local_deliveries_total = %v, want 7", got)
+	}
+	if got := metricValue(findMetric(t, metrics, neighFallbacksDesc, "", "")); got != 2 {
+		t.Errorf("neigh_fallbacks_total = %v, want 2", got)
+	}
+}
+
 // TestCollector_CollectsReturnCounters covers #1377: the return counters are
 // keyed per listener, as the forward counters are, so two listeners sharing
 // one address report separate series. A listener that has not sourced a reply

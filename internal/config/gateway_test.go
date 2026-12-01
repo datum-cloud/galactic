@@ -271,6 +271,31 @@ func TestGatewayConfigBackendHealth(t *testing.T) {
 	}
 }
 
+// TestGatewayConfigLocalDelivery covers the local delivery switch: off by
+// default, on from the environment, and on from the flag over the
+// environment.
+func TestGatewayConfigLocalDelivery(t *testing.T) {
+	if NewGatewayConfig().LocalDelivery {
+		t.Error("LocalDelivery = true by default, want false")
+	}
+	t.Setenv(EnvGatewayLocalDelivery, "true")
+	if !NewGatewayConfig().LocalDelivery {
+		t.Error("LocalDelivery = false with the env set to true")
+	}
+
+	t.Setenv(EnvGatewayLocalDelivery, "false")
+	cfg := NewGatewayConfig()
+	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	flags.Bool("gateway-local-delivery", false, "")
+	if err := flags.Parse([]string{"--gateway-local-delivery=true"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg.BindFlags(flags)
+	if !cfg.LocalDelivery {
+		t.Error("LocalDelivery = false with the flag set to true over the env")
+	}
+}
+
 func TestGatewayConfigProjectServices(t *testing.T) {
 	t.Setenv(EnvGatewayNodeName, testGatewayNodeName)
 	t.Setenv(EnvGatewayDatapathEnabled, "false")

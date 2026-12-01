@@ -321,12 +321,17 @@ func registerNodeSourceAddress(pinDir, locator string, nodeID int32) error {
 	return nodeSrc.Set(addr)
 }
 
+// resolvePublicUplink resolves this node's fabric-uplink next hop for
+// registerPublicUplink. A variable so tests can stand in for the netlink
+// lookup.
+var resolvePublicUplink UplinkResolver = srv6.ResolvePublicUplink
+
 // registerPublicUplink resolves this node's fabric-uplink next hop and writes
 // it into the public_uplink_table pinned under pinDir: where usid_egress
 // redirects a DSR backend's VIP-sourced reply once apply_vip_xlat has
 // rewritten its source, bypassing egress_route_table's NAT66 default.
 func registerPublicUplink(pinDir string) error {
-	linkIndex, dmac, smac, err := srv6.ResolvePublicUplink()
+	linkIndex, dmac, smac, err := resolvePublicUplink()
 	if err != nil {
 		return fmt.Errorf("resolve public uplink: %w", err)
 	}

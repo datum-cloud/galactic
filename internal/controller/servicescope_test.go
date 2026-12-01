@@ -195,7 +195,7 @@ func TestTenantService_BackendsOnlyFromOwnNamespace(t *testing.T) {
 	intruder := newTestRule(testRuleName, testVPCRef, testVIP)
 	intruder.Namespace = "intruder"
 
-	sel, err := selectRuleBackends(intruder, []*cloudv1alpha1.VPCAttachment{attachment}, nil, familyIPv6,
+	sel, err := selectRuleBackends(intruder, []*cloudv1alpha1.VPCAttachment{attachment}, nil, nil, familyIPv6,
 		testNamespace)
 	if err != nil {
 		t.Fatalf("selectRuleBackends: %v", err)
@@ -204,12 +204,12 @@ func TestTenantService_BackendsOnlyFromOwnNamespace(t *testing.T) {
 		t.Errorf("backends = %+v, want none from another namespace", sel.backends)
 	}
 	if owners := ruleBackendOwners([]bgpv1alpha1.NetworkService{*intruder},
-		[]*cloudv1alpha1.VPCAttachment{attachment}, testNamespace); len(owners) != 0 {
+		[]*cloudv1alpha1.VPCAttachment{attachment}, nil, testNamespace); len(owners) != 0 {
 		t.Errorf("claims = %v, want none", owners)
 	}
 
 	own := newTenantRule(testRuleName, testVIP)
-	sel, err = selectRuleBackends(own, []*cloudv1alpha1.VPCAttachment{attachment}, nil, familyIPv6, testNamespace)
+	sel, err = selectRuleBackends(own, []*cloudv1alpha1.VPCAttachment{attachment}, nil, nil, familyIPv6, testNamespace)
 	if err != nil {
 		t.Fatalf("selectRuleBackends: %v", err)
 	}

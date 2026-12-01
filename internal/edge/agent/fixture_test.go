@@ -153,7 +153,9 @@ func (r *resolver) set(podUID, path string) {
 // gated in gates as the pinned datapath does.
 type datapath struct {
 	sync.Mutex
-	rows         map[uint32]uint32
+	rows map[uint32]uint32
+	// listeners is the listener flag of each link's last Register.
+	listeners    map[uint32]bool
 	unregistered []uint32
 	// failUnregister fails the next Unregister calls.
 	failUnregister int
@@ -166,7 +168,7 @@ type datapath struct {
 	routes map[uint32][]netip.Prefix
 }
 
-func (d *datapath) Register(vrfTable, ifindex uint32, _ string, addr netip.Addr) error {
+func (d *datapath) Register(vrfTable, ifindex uint32, _ string, addr netip.Addr, listener bool) error {
 	d.Lock()
 	defer d.Unlock()
 	if d.onRegister != nil {
@@ -176,8 +178,19 @@ func (d *datapath) Register(vrfTable, ifindex uint32, _ string, addr netip.Addr)
 		return d.failRegister
 	}
 	d.rows[ifindex] = vrfTable
+	if d.listeners == nil {
+		d.listeners = map[uint32]bool{}
+	}
+	d.listeners[ifindex] = listener
 	d.gates.setLink(ifindex, addr)
 	return nil
+}
+
+// listener reports the listener flag of ifindex's last Register.
+func (d *datapath) listener(ifindex uint32) bool {
+	d.Lock()
+	defer d.Unlock()
+	return d.listeners[ifindex]
 }
 
 func (d *datapath) Unregister(ifindex uint32) error {
@@ -268,6 +281,9 @@ func (g *gates) DeleteLink(ifindex uint32) error {
 	g.deleteLink(ifindex)
 	return nil
 }
+
+// PruneListeners implements GateTable: the fake keeps no listener marks.
+func (g *gates) PruneListeners() error { return nil }
 
 func (g *gates) deleteLink(ifindex uint32) {
 	g.Lock()

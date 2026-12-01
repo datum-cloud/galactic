@@ -39,8 +39,10 @@ type GateTable interface {
 	Delete(ifindex uint32, prefix netip.Prefix) error
 	// Links returns every registered edge link and its own address.
 	Links() (map[uint32]netip.Addr, error)
-	// DeleteLink removes ifindex's gates and its link row.
+	// DeleteLink removes ifindex's gates, listener mark and link row.
 	DeleteLink(ifindex uint32) error
+	// PruneListeners removes every listener mark with no link row.
+	PruneListeners() error
 }
 
 // gateLink is a registered edge link: its ifindex, VPC and gates.
@@ -529,6 +531,7 @@ func (a *Agent) SweepGates(ctx context.Context) error {
 			errs = append(errs, a.Gates.DeleteLink(ifindex))
 		}
 	}
+	errs = append(errs, a.Gates.PruneListeners())
 	now := a.bootClock()
 	for uid, l := range links {
 		for p, g := range l.rows {
