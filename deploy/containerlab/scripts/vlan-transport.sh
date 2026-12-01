@@ -15,6 +15,8 @@
 #   vlan-transport.sh plan CELL [logical|parent]    print what apply would change; needs no lab
 #   vlan-transport.sh apply CELL [logical|parent]   cells in ../resources/vlan-transport/cells.env
 #   vlan-transport.sh revert                        back to C1 with the saved Galactic settings
+#   vlan-transport.sh repair                        with no saved state: every transport address back on its
+#                                                   bond, transmit checksum offload back to containerlab's off
 #   vlan-transport.sh status                        what is applied now
 #   vlan-transport.sh offload on|off                VLAN offloads on every transport member
 #   vlan-transport.sh csum on|off                   transmit checksum offload on every transport member
@@ -37,7 +39,8 @@
 # CNI_SELECT picks how galactic-cni gets a different interface list on the
 # edge and compute nodes: "copy" (default) gives the edge node its own copy
 # of the DaemonSet; "by-node" sets GALACTIC_CNI_EBPF_INTERFACES_BY_NODE on
-# the one DaemonSet, which needs a galactic-cni that reads it (#1404).
+# the one DaemonSet (#1539), and names the edge's public side in
+# GALACTIC_CNI_EBPF_PUBLIC_INTERFACE (#1542), so DSR replies leave by it.
 #
 # The caller holds the containerlab-manager reservation. Every change here is
 # echoed with a "change:" prefix so the run's log records it exactly.
@@ -87,7 +90,7 @@ case "${VT_SITE:-sjc}" in
 esac
 # Datapath images and kubectl live on the Kind nodes; the transit routers
 # have vtysh.
-kc() { docker exec "${CP}" kubectl -n "${NS}" "$@"; }
+kc() { kube_retry docker exec "${CP}" kubectl -n "${NS}" "$@"; }
 on() { local n="$1"; shift; echo "change: ${n}: $*"; docker exec "${n}" "$@"; }
 q() { local n="$1"; shift; docker exec "${n}" "$@"; }
 
@@ -127,6 +130,7 @@ save_original() {
   state_put nat_uplinks "$(ds_env galactic-nat galactic-nat GALACTIC_NAT_UPLINK_INTERFACES)"
   state_put cni_ifaces "$(ds_env galactic-cni credential-refresh GALACTIC_CNI_EBPF_INTERFACES)"
   state_put cni_by_node "$(ds_env galactic-cni credential-refresh GALACTIC_CNI_EBPF_INTERFACES_BY_NODE)"
+  state_put cni_public "$(ds_env galactic-cni credential-refresh GALACTIC_CNI_EBPF_PUBLIC_INTERFACE)"
   q "${EDGE}" cat "${STATE}" | sed 's/^/saved: /'
 }
 
@@ -175,6 +179,36 @@ side_apply() {
   echo "${logical} ${parent}" >&3
 }
 
+# addr_home END: take the end's addresses off its first member and put them
+# on its bond. An untagged side on a plain NIC parent holds them on the
+# member itself, which no VLAN netdevice marks: on tr2 in FRR's running
+# configuration, on a Kind node in the kernel, where re-enslaving the
+# member flushes its IPv6 address but keeps the IPv4 one. Each family is
+# checked on its own, since vtysh refuses to remove an address it lacks.
+addr_home() {
+  local -n h="$1"
+  local n="${h[0]}" bond="${h[1]}" member="${h[2]}" v6="${h[3]}" v4="${h[4]}" a
+  local -a held=()
+  for a in "${v6}" "${v4}"; do
+    q "${n}" ip -o addr show dev "${member}" 2>/dev/null | grep -qwF "${a}" && held+=("${a}")
+  done
+  [ "${#held[@]}" -gt 0 ] || return 0
+  if [ "${n}" = "${TR}" ]; then
+    local -a cmds=(-c "configure terminal" -c "interface ${member}")
+    for a in "${held[@]}"; do
+      if [[ "${a}" == *:* ]]; then cmds+=(-c "no ipv6 address ${a}"); else cmds+=(-c "no ip address ${a}"); fi
+    done
+    cmds+=(-c "interface ${bond}" -c "ipv6 address ${v6}" -c "ip address ${v4}")
+    on "${n}" vtysh "${cmds[@]}"
+  else
+    for a in "${held[@]}"; do
+      on "${n}" ip addr del "${a}" dev "${member}"
+    done
+    on "${n}" ip -6 addr replace "${v6}" dev "${bond}"
+    on "${n}" ip -4 addr replace "${v4}" dev "${bond}"
+  fi
+}
+
 # side_revert END: remove any VLAN and re-bond, moving the addresses home.
 side_revert() {
   local -n e="$1"
@@ -187,6 +221,7 @@ side_revert() {
         ;;
     esac
   done
+  addr_home "$1"
   if ! q "${n}" ip -o link show dev "${member}" | grep -q " master ${bond} "; then
     if [ "${n}" = "${TR}" ]; then
       on "${n}" /opt/lab/mkbond.sh "${bond}" "${member}"
@@ -214,14 +249,14 @@ set_nat() {
   kc set env ds/galactic-nat -c galactic-nat "GALACTIC_NAT_UPLINK_INTERFACES=$1"
 }
 
-# set_cni COMPUTE_VALUE EDGE_VALUE. One cluster-wide DaemonSet serves both
+# set_cni COMPUTE_VALUE EDGE_VALUE EDGE_PUBLIC. One cluster-wide DaemonSet serves both
 # sjc nodes, and bond0 is the public side on the edge but the fabric side on
 # the compute node, so a tagged side needs different names per node. With
 # CNI_SELECT=copy, when the values differ, the edge gets its own copy of the
 # DaemonSet and the original excludes it. With CNI_SELECT=by-node, the one
 # DaemonSet names each node in GALACTIC_CNI_EBPF_INTERFACES_BY_NODE.
 set_cni() {
-  local compute="$1" edge="$2"
+  local compute="$1" edge="$2" public="${3:-}"
   if kc get ds "${CNI_COPY}" >/dev/null 2>&1; then
     cni_unsplit
   fi
@@ -234,6 +269,16 @@ set_cni() {
     else
       echo "change: ds/galactic-cni: GALACTIC_CNI_EBPF_INTERFACES_BY_NODE=${by_node} (all containers)"
       kc set env ds/galactic-cni --containers='*' "GALACTIC_CNI_EBPF_INTERFACES_BY_NODE=${by_node}"
+    fi
+    if [ -n "${public}" ]; then
+      # Keep every other node's entry, and replace only this edge's.
+      local pv e
+      pv="${EDGE}=${public}"
+      for e in $(state_get cni_public | tr ';\n' '  '); do
+        [[ "${e}" == "${EDGE}="* ]] || pv="${e};${pv}"
+      done
+      echo "change: ds/galactic-cni: GALACTIC_CNI_EBPF_PUBLIC_INTERFACE=${pv} (all containers)"
+      kc set env ds/galactic-cni --containers='*' "GALACTIC_CNI_EBPF_PUBLIC_INTERFACE=${pv}"
     fi
     kc rollout status ds/galactic-cni --timeout=300s || echo "set_cni: galactic-cni not ready (recorded, not fatal)"
     return 0
@@ -283,6 +328,14 @@ cni_restore() {
     echo "change: ds/galactic-cni: unset GALACTIC_CNI_EBPF_INTERFACES_BY_NODE (all containers)"
     kc set env ds/galactic-cni --containers='*' GALACTIC_CNI_EBPF_INTERFACES_BY_NODE-
   fi
+  orig=$(state_get cni_public)
+  if [ -n "${orig}" ]; then
+    echo "change: ds/galactic-cni: GALACTIC_CNI_EBPF_PUBLIC_INTERFACE=${orig} (all containers)"
+    kc set env ds/galactic-cni --containers='*' "GALACTIC_CNI_EBPF_PUBLIC_INTERFACE=${orig}"
+  elif [ -n "$(ds_env galactic-cni credential-refresh GALACTIC_CNI_EBPF_PUBLIC_INTERFACE)" ]; then
+    echo "change: ds/galactic-cni: unset GALACTIC_CNI_EBPF_PUBLIC_INTERFACE (all containers)"
+    kc set env ds/galactic-cni --containers='*' GALACTIC_CNI_EBPF_PUBLIC_INTERFACE-
+  fi
   echo "change: ds/galactic-cni: GALACTIC_CNI_EBPF_INTERFACES=$(state_get cni_ifaces) (all containers)"
   kc set env ds/galactic-cni --containers='*' "GALACTIC_CNI_EBPF_INTERFACES=$(state_get cni_ifaces)"
   kc rollout status ds/galactic-cni --timeout=300s || echo "cni_restore: galactic-cni not ready (recorded, not fatal)"
@@ -296,6 +349,70 @@ wait_galactic() {
     kc rollout status ds/galactic-nat --timeout=180s || rc=1
   fi
   return "${rc}"
+}
+
+# --- BGP after a move -------------------------------------------------------
+
+# Moving a side's addresses onto another netdevice keeps its BGP sessions
+# up, so both ends keep the routes they learned with next hops on the old
+# netdevice, often the untagged parent. A hard reset makes them relearn.
+
+# frr_exec NODE ARGS...: vtysh on an end's FRR: the transit router itself,
+# or the fabric-router pod on a Kind node.
+frr_exec() {
+  local n="$1" pod
+  shift
+  if [ "${n}" = "${TR}" ]; then
+    docker exec "${n}" vtysh "$@"
+    return
+  fi
+  pod=$(kc get pods -l app.kubernetes.io/name=fabric-router --field-selector "spec.nodeName=${n}" -o name)
+  kc exec "${pod}" -c frr -- vtysh "$@"
+}
+
+# bgp_reset PEER_END EDGE_END: hard-reset the side's sessions from the peer.
+bgp_reset() {
+  local -n rp="$1"
+  local -n re="$2"
+  local a6=${re[3]%/*} a4=${re[4]%/*}
+  echo "change: ${rp[0]#clab-"${LAB}"-}: clear bgp ${a6} and ${a4}"
+  frr_exec "${rp[0]}" -c "clear bgp ${a6}" -c "clear bgp ${a4}" || echo "bgp_reset: ${rp[0]} refused (recorded)"
+}
+
+# bgp_routes NODE DEV prints how many BGP routes, IPv4 and IPv6, leave NODE
+# through DEV.
+bgp_routes() {
+  local dev=${2//./\\.}
+  q "$1" sh -c "{ ip -o -6 route; ip -o -4 route; } | grep 'proto bgp' | grep -cE 'dev ${dev}( |\\\\|\$)'" || true
+}
+
+# wait_moved END KIND VID: wait up to 180 s until END's BGP routes leave
+# through its logical interface, and none through a different parent.
+wait_moved() {
+  local -n we="$1"
+  local kind="$2" vid="$3" l p on_l on_p
+  read -r l p <<<"$(name_of "$1" "${kind}" "${vid}")"
+  for _ in $(seq 1 36); do
+    on_l=$(bgp_routes "${we[0]}" "${l}")
+    on_p=0
+    [ "${p}" != "${l}" ] && on_p=$(bgp_routes "${we[0]}" "${p}")
+    if [ "${on_l:-0}" -gt 0 ] && [ "${on_p:-0}" -eq 0 ]; then
+      echo "routes: ${we[0]#clab-"${LAB}"-}: ${on_l} BGP routes via ${l}, none via ${p}"
+      return 0
+    fi
+    sleep 5
+  done
+  echo "routes: ${we[0]#clab-"${LAB}"-}: ${on_l:-0} BGP routes via ${l}, ${on_p:-0} still via ${p} after 180 s" >&2
+  return 1
+}
+
+# settle_side SIDE KIND VID: reset a moved side's BGP and wait for both ends'
+# routes to follow. Returns 1 when they do not; apply then fails.
+settle_side() {
+  local side="$1" kind="$2" vid="$3" peer edge
+  if [ "${side}" = public ]; then peer=PUB_PEER edge=PUB_EDGE; else peer=FAB_PEER edge=FAB_EDGE; fi
+  bgp_reset "${peer}" "${edge}"
+  wait_moved "${peer}" "${kind}" "${vid}" && wait_moved "${edge}" "${kind}" "${vid}"
 }
 
 # --- bonds ------------------------------------------------------------------
@@ -399,6 +516,9 @@ cmd_plan() {
   if [ "${SET_NAT}" = 1 ]; then
     echo "  galactic-nat: UPLINK_INTERFACES=${pick[PUB_EDGE]},${pick[FAB_EDGE]}"
     echo "  galactic-cni: ${COMPUTE} EBPF_INTERFACES=${pick[FAB_PEER]}; ${EDGE} EBPF_INTERFACES=${pick[PUB_EDGE]}"
+    if [ "${CNI_SELECT:-copy}" = by-node ]; then
+      echo "  galactic-cni: ${EDGE} EBPF_PUBLIC_INTERFACE=${pick[PUB_EDGE]}"
+    fi
   else
     echo "  galactic-cni: ${EDGE} EBPF_INTERFACES=${pick[PUB_EDGE]},${pick[FAB_EDGE]}; other nodes unchanged"
   fi
@@ -465,13 +585,20 @@ cmd_apply() {
   read -r cpt_l cpt_p <<<"${lines[3]}"
   if [ "${select}" = parent ]; then pub=${pub_p}; fab=${fab_p}; cpt=${cpt_p}; else pub=${pub_l}; fab=${fab_l}; cpt=${cpt_l}; fi
 
+  if [ "${pub_changed}" = 1 ]; then
+    settle_side public "${pk}" "${pv}" || die "public side: BGP routes did not move to ${pub_l}"
+  fi
+  if [ "${fab_changed}" = 1 ]; then
+    settle_side fabric "${fk}" "${fv}" || die "fabric side: BGP routes did not move to ${fab_l}"
+  fi
+
   set_gateway "${pub}" "${fab}"
   if [ "${SET_NAT}" = 1 ]; then
     set_nat "${pub},${fab}"
-    set_cni "${cpt}" "${pub}"
+    set_cni "${cpt}" "${pub}" "${pub}"
   else
     # dfw names both uplinks on every node (resources/galactic-cni/dfw).
-    set_cni "$(state_get cni_ifaces)" "${pub},${fab}"
+    set_cni "$(state_get cni_ifaces)" "${pub},${fab}" "${pub}"
   fi
   state_put cell "${cell}"
   state_put select "${select}"
@@ -506,9 +633,13 @@ cmd_revert() {
   if [ "$(state_get offload)" = off ]; then
     cmd_offload on
   fi
-  if [ "$(state_get csum)" = off ]; then
-    cmd_csum on
+  if [ -n "$(state_get csum)" ]; then
+    csum_restore
   fi
+  # Which sides the cell moved, read before the revert resets them.
+  local pub_spec fab_spec
+  pub_spec=$(state_get pub_spec)
+  fab_spec=$(state_get fab_spec)
   cmd_revert_interfaces
   if [ "$(state_get bond_mode)" != "" ] && [ "$(state_get bond_mode)" != 802.3ad ]; then
     local end
@@ -522,6 +653,14 @@ cmd_revert() {
   fi
   cni_restore
   wait_galactic
+  # Only the sides the cell moved, and never fatal: the settings above are
+  # already restored, and a revert that stops here would strand the lab.
+  if [ -n "${pub_spec}" ] && [ "${pub_spec}" != bond/ ]; then
+    settle_side public bond "" || echo "revert: public side's BGP routes did not move back to its bond (recorded)"
+  fi
+  if [ -n "${fab_spec}" ] && [ "${fab_spec}" != bond/ ]; then
+    settle_side fabric bond "" || echo "revert: fabric side's BGP routes did not move back to its bond (recorded)"
+  fi
   on "${EDGE}" rm -f "${STATE}"
   echo "revert: ${EDGE} back to C1"
 }
@@ -562,7 +701,16 @@ cmd_offload() {
 # A veth sender with it on hands its peer a frame whose checksum is still
 # partial, and a native XDP redirect forwards those bytes as they are, so the
 # far end counts a false checksum error (baseline report, probe-rig artifact).
+# containerlab creates its veths with it off, which is the lab as deployed;
+# the first change records each member's own setting, and revert puts that
+# back (csum_restore).
 csum_one() {
+  local key="csum_orig_${1#clab-"${LAB}"-}_$2" cur
+  key=${key//-/_}
+  if [ -z "$(state_get "${key}")" ]; then
+    cur=$(eth "$1" -k "$2" 2>/dev/null | awk '/^tx-checksumming:/ {print $2}')
+    state_put "${key}" "${cur:-off}"
+  fi
   echo "change: $1: ethtool -K $2 tx ${CSUM_STATE}"
   eth "$1" -K "$2" tx "${CSUM_STATE}" || echo "csum: $1 $2 refused (recorded)"
 }
@@ -572,6 +720,17 @@ cmd_csum() {
   for_members csum_one
   state_put csum "${CSUM_STATE}"
 }
+
+# csum_restore_one NODE IFACE puts back the member's recorded setting, or
+# containerlab's default, off, when none was recorded.
+csum_restore_one() {
+  local key="csum_orig_${1#clab-"${LAB}"-}_$2" v
+  key=${key//-/_}
+  v=$(state_get "${key}" 2>/dev/null || true)
+  echo "change: $1: ethtool -K $2 tx ${v:-off}"
+  eth "$1" -K "$2" tx "${v:-off}" || echo "csum: $1 $2 refused (recorded)"
+}
+csum_restore() { for_members csum_restore_one; }
 
 cmd_status() {
   q "${EDGE}" sh -c "cat ${STATE} 2>/dev/null || echo 'no state: C1 as deployed'"
@@ -640,7 +799,12 @@ cmd_capture_start() {
 
 # LACP, LLDP and STP frames are link-local and never tagged; they are left
 # out of every count so a tagged link's "untagged" means data frames only.
-L2CTL='(ether proto 0x8809 or ether proto 0x88cc or stp)'
+L2CTL='ether proto 0x8809 or ether proto 0x88cc or stp'
+
+# pcount FILE FILTER counts FILE's frames matching FILTER. libpcap's `vlan`
+# primitive shifts the offsets of every primitive after it, so each count
+# uses one filter on its own and the others are derived by subtraction.
+pcount() { tcpdump -r "$1" -nn "$2" 2>/dev/null | wc -l; }
 
 cmd_capture_stop() {
   local dir="${1:?dir}" name="${2:?name}" c n i role f
@@ -649,21 +813,31 @@ cmd_capture_stop() {
   sleep 1
   for c in "${CAPS[@]}"; do
     read -r n i role <<<"${c}"
-    q "${n}" sh -c "pkill -INT -f 'tcpdump -i ${i} -nn -e -s 128 -w /tmp/vt-${name}-${i}.pcap' || true"
+    # The bracket keeps the pattern from matching this sh -c itself, which
+    # pkill would otherwise interrupt before it stops tcpdump.
+    q "${n}" sh -c "pkill -INT -f '[t]cpdump -i ${i} -nn -e -s 128 -w /tmp/vt-${name}-${i}.pcap' || true"
   done
   sleep 1
   for c in "${CAPS[@]}"; do
     read -r n i role <<<"${c}"
     f="${dir}/${name}-${n#clab-"${LAB}"-}-${i}.pcap"
-    docker cp "${n}:/tmp/vt-${name}-${i}.pcap" "${f}" >/dev/null 2>&1 || continue
-    local tot v1 v2 un drop
-    tot=$(tcpdump -r "${f}" -nn "not ${L2CTL}" 2>/dev/null | wc -l)
-    v1=$(tcpdump -r "${f}" -nn "vlan ${TAG_A:-101}" 2>/dev/null | wc -l)
-    v2=$(tcpdump -r "${f}" -nn "vlan ${TAG_B:-202}" 2>/dev/null | wc -l)
-    un=$(tcpdump -r "${f}" -nn "not vlan and not ${L2CTL}" 2>/dev/null | wc -l)
+    # docker cp cannot read the Kind nodes' /tmp, a tmpfs, so copy through
+    # the container instead.
+    if ! q "${n}" cat "/tmp/vt-${name}-${i}.pcap" >"${f}" 2>/dev/null || [ ! -s "${f}" ]; then
+      printf '%-18s %-12s %-5s capture missing\n' "${role}" "${n#clab-"${LAB}"-}" "${i}"
+      rm -f "${f}"
+      continue
+    fi
+    local all anyv l2 v1 v2 un drop
+    all=$(pcount "${f}" "")
+    anyv=$(pcount "${f}" vlan)
+    l2=$(pcount "${f}" "${L2CTL}")
+    v1=$(pcount "${f}" "vlan ${TAG_A:-101}")
+    v2=$(pcount "${f}" "vlan ${TAG_B:-202}")
+    un=$((all - anyv - l2))
     drop=$(q "${n}" sh -c "grep -Eo '[0-9]+ packets dropped by kernel' /tmp/vt-${name}-${i}.err | cut -d' ' -f1" 2>/dev/null)
     printf '%-18s %-12s %-5s total=%-6s vlan%s=%-6s vlan%s=%-6s untagged=%-6s other-tag=%-4s capture-drops=%s\n' "${role}" "${n#clab-"${LAB}"-}" "${i}" \
-      "${tot}" "${TAG_A:-101}" "${v1}" "${TAG_B:-202}" "${v2}" "${un}" "$((tot - v1 - v2 - un))" "${drop:-unknown}"
+      "$((all - l2))" "${TAG_A:-101}" "${v1}" "${TAG_B:-202}" "${v2}" "${un}" "$((anyv - v1 - v2))" "${drop:-unknown}"
   done | tee "${dir}/${name}-tags.txt"
 }
 
@@ -694,6 +868,10 @@ case "${1:-}" in
   plan) shift; cmd_plan "$@" ;;
   apply) shift; cmd_apply "$@" ;;
   revert) cmd_revert ;;
+  repair)
+    for end in PUB_PEER PUB_EDGE FAB_EDGE FAB_PEER; do side_revert "${end}"; done
+    csum_restore
+    ;;
   status) cmd_status ;;
   offload) shift; cmd_offload "$@" ;;
   csum) shift; cmd_csum "$@" ;;
@@ -702,5 +880,5 @@ case "${1:-}" in
   capture-stop) shift; cmd_capture_stop "$@" ;;
   tenant-capture-start) shift; cmd_tenant_capture_start "$@" ;;
   tenant-capture-stop) shift; cmd_tenant_capture_stop "$@" ;;
-  *) sed -n '2,44p' "$0"; exit 2 ;;
+  *) sed -n '2,46p' "$0"; exit 2 ;;
 esac
