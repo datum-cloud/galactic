@@ -43,6 +43,7 @@ type Registry struct {
 	now               func() time.Time
 	legacyAuthority   string
 	legacyHostname    string
+	legacySNI         string
 	legacyCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 }
 
@@ -53,7 +54,12 @@ func NewRegistry() *Registry {
 func NewRegistryWithLegacy(authority string,
 	certificateSource func(*tls.ClientHelloInfo) (*tls.Certificate, error)) (*Registry, error) {
 	hostname := authority
-	if strings.Contains(authority, ":") {
+	if strings.HasPrefix(authority, "[") && strings.HasSuffix(authority, "]") && strings.Contains(authority, ":") {
+		hostname = authority[1 : len(authority)-1]
+		if net.ParseIP(hostname) == nil {
+			return nil, errors.New("invalid bracketed IP authority")
+		}
+	} else if strings.Contains(authority, ":") {
 		var port string
 		var err error
 		hostname, port, err = net.SplitHostPort(authority)
@@ -65,13 +71,23 @@ func NewRegistryWithLegacy(authority string,
 			return nil, errors.New("invalid legacy authority port")
 		}
 	}
-	if hostname != strings.ToLower(hostname) || len(validation.IsDNS1123Subdomain(hostname)) != 0 ||
-		!strings.Contains(hostname, ".") || certificateSource == nil {
-		return nil, errors.New("legacy authority requires a canonical DNS hostname and certificate source")
+	sni := hostname
+	if net.ParseIP(hostname) != nil {
+		if strings.HasPrefix(authority, "[") && !strings.Contains(hostname, ":") {
+			return nil, errors.New("bracketed authority requires IPv6")
+		}
+		sni = ""
+	} else if hostname != strings.ToLower(hostname) || len(validation.IsDNS1123Subdomain(hostname)) != 0 ||
+		!strings.Contains(hostname, ".") || strings.HasPrefix(authority, "[") {
+		return nil, errors.New("invalid legacy authority hostname")
+	}
+	if certificateSource == nil {
+		return nil, errors.New("legacy certificate source required")
 	}
 	registry := NewRegistry()
 	registry.legacyAuthority, registry.legacyHostname, registry.legacyCertificate = authority, hostname, certificateSource
-	if _, err := registry.GetCertificate(&tls.ClientHelloInfo{ServerName: hostname}); err != nil {
+	registry.legacySNI = sni
+	if _, err := registry.GetCertificate(&tls.ClientHelloInfo{ServerName: sni}); err != nil {
 		return nil, err
 	}
 	return registry, nil
@@ -235,7 +251,7 @@ func (registry *Registry) Applied(spec galacticv1alpha1.MASQUEEndpointSpec) bool
 func (registry *Registry) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
-	if registry.legacyCertificate != nil && hello.ServerName == registry.legacyHostname {
+	if registry.legacyCertificate != nil && hello.ServerName == registry.legacySNI {
 		pair, err := registry.legacyCertificate(hello)
 		if err != nil {
 			return nil, err
@@ -244,7 +260,7 @@ func (registry *Registry) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certi
 			return nil, errors.New("legacy certificate unavailable")
 		}
 		leaf, err := x509.ParseCertificate(pair.Certificate[0])
-		if err != nil || leaf.VerifyHostname(registry.legacyHostname) != nil ||
+		if err != nil || (registry.legacySNI != "" && leaf.VerifyHostname(registry.legacySNI) != nil) ||
 			registry.now().Before(leaf.NotBefore) || !registry.now().Before(leaf.NotAfter) {
 			return nil, errors.New("legacy certificate name or validity mismatch")
 		}
@@ -261,7 +277,7 @@ func (registry *Registry) Resolve(request *http.Request) (context.Context, func(
 	registry.mu.Lock()
 	defer registry.mu.Unlock()
 	if registry.legacyCertificate != nil && request.Host == registry.legacyAuthority && request.TLS != nil &&
-		request.TLS.ServerName == registry.legacyHostname {
+		request.TLS.ServerName == registry.legacySNI {
 		return request.Context(), func() {}, nil
 	}
 	hostname := strings.TrimSuffix(request.Host, ":443")

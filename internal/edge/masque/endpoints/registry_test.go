@@ -494,6 +494,44 @@ func TestLegacyRegistryIsNotAFallback(t *testing.T) {
 	}
 }
 
+func TestIPLiteralLegacySelection(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "managed", time.Now().Add(time.Hour))
+	_, legacySecret := testEndpoint(t, "file", time.Now().Add(time.Hour))
+	pair, err := tls.X509KeyPair(legacySecret.Data[corev1.TLSCertKey], legacySecret.Data[corev1.TLSPrivateKeyKey])
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		if hello.ServerName != "" {
+			t.Fatal("named handshake reached the IP authority's certificate source")
+		}
+		return &pair, nil
+	}
+	for _, authority := range []string{"192.0.2.1", "192.0.2.1:8443", "[2001:db8::1]", "[2001:db8::1]:8443"} {
+		registry, err := NewRegistryWithLegacy(authority, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := registry.Apply(endpoint, secret); err != nil {
+			t.Fatal(err)
+		}
+		for _, host := range []string{authority, authority + ":443", endpoint.Spec.Hostname} {
+			req := request(endpoint.Spec)
+			req.Host, req.TLS.ServerName = host, ""
+			ctx, release, err := registry.Resolve(req)
+			if err == nil {
+				release()
+				if connectip.EndpointFromContext(ctx) != nil {
+					t.Fatal("legacy stream acquired managed identity")
+				}
+			}
+			if (err == nil) != (host == authority) {
+				t.Fatalf("authority %q, stream %q: %v", authority, host, err)
+			}
+		}
+	}
+}
+
 func TestFenceMissedRecreationAndNameReuse(t *testing.T) {
 	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
 	controller := testController(t, endpoint, secret)

@@ -110,8 +110,11 @@ The same provider and shared listeners then serve both paths without additional
 capacity or per-gateway deployments.
 
 Only the exact configured legacy HTTP authority (including any explicit port)
-with its matching lowercase DNS SNI can use the legacy path. Its file certificate
-must be available, valid and cover that hostname; it is reloaded on change.
+can use the legacy path. A DNS authority requires matching lowercase DNS SNI and
+a file certificate covering that name. An IP-literal authority requires empty
+SNI and serves the existing valid file certificate without requiring an IP SAN
+on the provider. Clients retain their existing certificate verification policy.
+The file certificate is reloaded on change for both forms.
 Only grants with no endpoint reference authorize there. Managed grants cannot
 be replayed there, and legacy grants cannot authorize a managed hostname.
 The legacy hostname is reserved against managed registration. Unknown, stale,

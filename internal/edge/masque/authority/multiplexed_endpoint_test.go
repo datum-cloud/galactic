@@ -124,6 +124,10 @@ func managedCertificate(t *testing.T, endpoint *galacticv1alpha1.MASQUEEndpoint)
 		DNSNames: []string{endpoint.Spec.Hostname}, NotBefore: time.Now().Add(-time.Hour),
 		NotAfter: time.Now().Add(time.Hour / time.Duration(endpoint.Spec.Revision)),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	if ip := net.ParseIP(endpoint.Spec.Hostname); ip != nil {
+		leaf.DNSNames = nil
+		leaf.IPAddresses = []net.IP{ip}
+	}
 	der, err := x509.CreateCertificate(rand.Reader, leaf, leaf, &key.PublicKey, key)
 	if err != nil {
 		t.Fatal(err)
@@ -299,6 +303,15 @@ func sharedHostnameTransport(t *testing.T, base http.RoundTripper, hostname stri
 }
 
 func TestLegacyManagedCoexistenceAuthority(t *testing.T) {
+	testCoexistenceAuthority(t, "legacy.connect.example")
+}
+
+func TestIPLegacyManagedStreams(t *testing.T) {
+	testCoexistenceAuthority(t, "192.0.2.1")
+}
+
+func testCoexistenceAuthority(t *testing.T, legacyHost string) {
+	t.Helper()
 	for _, protocol := range []string{"h3", "h2"} {
 		t.Run(protocol, func(t *testing.T) {
 			if protocol == "h2" && !connectip.ExtendedConnectEnabled() {
@@ -308,7 +321,7 @@ func TestLegacyManagedCoexistenceAuthority(t *testing.T) {
 			endpoint := scopedEndpoint()
 			secret := managedCertificate(t, endpoint)
 			legacyEndpoint := scopedEndpoint()
-			legacyEndpoint.Spec.Hostname = "legacy.connect.example"
+			legacyEndpoint.Spec.Hostname = legacyHost
 			legacySecret := managedCertificate(t, legacyEndpoint)
 			legacyCertificate, err := tls.X509KeyPair(legacySecret.Data[corev1.TLSCertKey],
 				legacySecret.Data[corev1.TLSPrivateKeyKey])
@@ -352,6 +365,14 @@ func TestLegacyManagedCoexistenceAuthority(t *testing.T) {
 			}
 			legacySession := open(legacy, legacyEndpoint.Spec.Hostname, legacyGrant)
 			managedSession := open(managed, endpoint.Spec.Hostname, managedGrant)
+			if net.ParseIP(legacyHost) != nil {
+				open(legacy, legacyHost, legacyGrant)
+				open(managed, endpoint.Spec.Hostname, managedGrant)
+				if connections.Load() != 2 {
+					t.Fatal("expected the second streams to reuse the two connections")
+				}
+				return
+			}
 			managedRequest(t, legacy, protocol, legacyEndpoint.Spec.Hostname,
 				managedGrant.Credential, managedGrant.VPC, http.StatusForbidden)
 			managedRequest(t, managed, protocol, endpoint.Spec.Hostname,
