@@ -125,6 +125,11 @@ func TestAdmit(t *testing.T) {
 		{"ForeignConfigurationKind", func(r *Request, _ *Grant) {
 			r.ConfigKind = "TailnetBinding"
 		}, epoch, InvalidConfiguration},
+		{"NoProviderNamed", func(r *Request, _ *Grant) { r.Provider = "" }, epoch, InvalidRequest},
+		{"NoVPCNamed", func(r *Request, _ *Grant) { r.VPC = "" }, epoch, InvalidRequest},
+		{"NoVPCNamedAgainstGrantWithoutVPC", func(r *Request, g *Grant) {
+			r.VPC, g.VPC = "", ""
+		}, epoch, InvalidRequest},
 		{"NoGrantNamed", func(r *Request, _ *Grant) { r.Grant = GrantRef{} }, epoch, InvalidRequest},
 		{"UnknownGrant", func(r *Request, _ *Grant) { r.Grant.UID = "missing" }, epoch, GrantRevoked},
 		{"GrantBeingDeleted", func(_ *Request, g *Grant) { g.Revoked = true }, epoch, GrantRevoked},
