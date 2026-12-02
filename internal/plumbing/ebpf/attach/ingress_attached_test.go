@@ -48,6 +48,9 @@ func TestIngressAttachedTo(t *testing.T) {
 		{name: "plain interface not attached", iface: attachedNIC, attached: map[string]bool{}, wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			// The links are fakes, so their tcx chains must be too: empty,
+			// which leaves the classic filter as the first program.
+			newFakeChain(t)
 			prevByName, prevList, prevFilters := linkByNameFn, linkListFn, filterListFn
 			t.Cleanup(func() { linkByNameFn, linkListFn, filterListFn = prevByName, prevList, prevFilters })
 			linkByNameFn = func(name string) (netlink.Link, error) {
