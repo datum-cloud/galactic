@@ -103,6 +103,36 @@ type harness struct {
 	retireErr error
 	// beforeStart, when set, runs on the adapter before it starts.
 	beforeStart func(*Adapter)
+	// stallRoutes, while set, holds every EdgeRoute create and update until
+	// it is closed or the call's context ends. Reads are not held.
+	stallRoutes chan struct{}
+	// stalled counts the EdgeRoute calls stallRoutes has held, by verb and
+	// route name, such as "create/" + name.
+	stalled map[string]int
+}
+
+// routeWrite holds an EdgeRoute verb call on the route named name while
+// stallRoutes is set. It returns the call's context error if that ends
+// first.
+func (h *harness) routeWrite(ctx context.Context, verb string, obj client.Object) error {
+	if _, ok := obj.(*galacticv1alpha1.EdgeRoute); !ok {
+		return nil
+	}
+	h.mu.Lock()
+	gate := h.stallRoutes
+	if gate != nil {
+		h.stalled[verb+"/"+obj.GetName()]++
+	}
+	h.mu.Unlock()
+	if gate == nil {
+		return nil
+	}
+	select {
+	case <-gate:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (h *harness) record(call string) {
@@ -163,11 +193,17 @@ func newHarness(t *testing.T) *harness {
 		WithInterceptorFuncs(interceptor.Funcs{
 			Create: func(ctx context.Context, c client.WithWatch, obj client.Object,
 				opts ...client.CreateOption) error {
+				if err := h.routeWrite(ctx, "create", obj); err != nil {
+					return err
+				}
 				obj.SetUID(types.UID(rand.Text()))
 				return c.Create(ctx, obj, opts...)
 			},
 			Update: func(ctx context.Context, c client.WithWatch, obj client.Object,
 				opts ...client.UpdateOption) error {
+				if err := h.routeWrite(ctx, "update", obj); err != nil {
+					return err
+				}
 				err := c.Update(ctx, obj, opts...)
 				if rt, ok := obj.(*galacticv1alpha1.EdgeRoute); ok && err == nil && rt.Spec.Claim != nil &&
 					rt.Spec.Claim.Released {
@@ -855,6 +891,132 @@ func TestReplaceStalledRequest(t *testing.T) {
 	}
 	if _, err := h.a.Admit(context.Background(), credA1, testVPCName); !errors.Is(err, connectip.ErrForbidden) {
 		t.Fatalf("a request after retirement = %v, want forbidden", err)
+	}
+}
+
+// renewalStore is an instance's lease store that reports the RenewStart of
+// each renewal it stores.
+type renewalStore struct {
+	claim.Store
+	renewed chan time.Duration
+}
+
+func (s *renewalStore) Update(ctx context.Context, r claim.Record) (claim.Record, error) {
+	got, err := s.Store.Update(ctx, r)
+	if err == nil && !r.Released {
+		s.renewed <- r.RenewStart
+	}
+	return got, err
+}
+
+// TestRenewalNotBlockedByRouteIO stalls the route claim of one connector's
+// admission and the route release of another connector's last request in
+// the API server, and renews the instance's lease twice while both wait:
+// each renewal is stored and taken up while both are still blocked.
+func TestRenewalNotBlockedByRouteIO(t *testing.T) {
+	const renew = 500 * time.Millisecond
+	// land bounds how long a due renewal may take to be stored and taken
+	// up. It is wider than renew to absorb scheduling delay on a loaded
+	// runner; a renewal that waits on the stalled route I/O never lands
+	// at all, so the margin does not hide a regression.
+	const land = 5 * time.Second
+	h := newHarness(t)
+	store := &renewalStore{renewed: make(chan time.Duration, 16)}
+	h.beforeStart = func(a *Adapter) {
+		a.cfg.Renew = renew
+		// The lease start gives the adapter runs an hour, so a renewal
+		// falls due only when the test advances the clock by renew.
+		a.cfg.Claims.Params = claim.Params{Duration: time.Hour}
+		store.Store = a.cfg.Claims.Store
+		a.cfg.Claims.Store = store
+	}
+	h.start()
+	h.a.cfg.Prepare = 10 * time.Second
+	ctx, cancel := context.WithCancel(context.Background())
+	ran := make(chan error, 1)
+	go func() { ran <- h.a.Run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-ran; err != nil {
+			t.Errorf("Run: %v", err)
+		}
+	})
+	l1 := h.admit(credA1)
+	routeA1 := provider.RouteName(testVPCUID, grants[credA1].Prefix)
+	routeA2 := provider.RouteName(testVPCUID, grants["cred-a2"].Prefix)
+
+	gate := make(chan struct{})
+	h.mu.Lock()
+	h.stallRoutes, h.stalled = gate, map[string]int{}
+	h.mu.Unlock()
+	unstall := sync.OnceFunc(func() {
+		h.mu.Lock()
+		h.stallRoutes = nil
+		h.mu.Unlock()
+		close(gate)
+	})
+	defer unstall()
+	type admitted struct {
+		l   connectip.Lease
+		err error
+	}
+	admission := make(chan admitted, 1)
+	go func() {
+		l, err := h.a.Admit(ctx, "cred-a2", testVPCName)
+		admission <- admitted{l, err}
+	}()
+	released := make(chan struct{})
+	go func() {
+		_ = l1.Close()
+		close(released)
+	}()
+	// The admission creates a2's route and the release updates a1's: both
+	// writes, not any other route call, must be the ones held.
+	waitFor(t, "the admission's route create and the release's route update to stall", func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.stalled["create/"+routeA2] > 0 && h.stalled["update/"+routeA1] > 0
+	})
+
+	for i := range 2 {
+		h.clock.advance(renew)
+		due, at := h.clock.read(), time.Now()
+		select {
+		case start := <-store.renewed:
+			if start < due {
+				t.Fatalf("renewal %d started at %v, before it fell due at %v", i, start, due)
+			}
+		case <-time.After(land):
+			t.Fatalf("renewal %d was not stored within %v while route I/O stalled", i, land)
+		}
+		waitFor(t, "the adapter to take up the renewed lease", func() bool {
+			l := h.a.lease.Load()
+			return l != nil && l.Deadline >= due+time.Hour
+		})
+		if d := time.Since(at); d > land {
+			t.Fatalf("renewal %d took %v to land, more than %v", i, d, land)
+		}
+		select {
+		case got := <-admission:
+			t.Fatalf("the admission finished with its route claim stalled: %v", got.err)
+		default:
+		}
+		select {
+		case <-released:
+			t.Fatal("the release finished with its route stalled")
+		default:
+		}
+	}
+
+	unstall()
+	got := <-admission
+	if got.err != nil {
+		t.Fatalf("the admission after the stall: %v", got.err)
+	}
+	defer func() { _ = got.l.Close() }()
+	<-released
+	if !h.route(credA1).Spec.Claim.Released {
+		t.Fatal("the release after the stall left the claim held")
 	}
 }
 

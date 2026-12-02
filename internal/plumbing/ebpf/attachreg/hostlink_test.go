@@ -23,9 +23,9 @@ import (
 )
 
 // TestRegisterHostLink registers a link under its VRF's existing uSID entry,
-// with a traffic policy row that keeps its token across registrations,
-// refuses a VRF with none and a node that cannot enforce the policy it has
-// on, and removes only the link's own rows.
+// with a traffic policy row that keeps its token across registrations and a
+// veth egress kind row, refuses a VRF with none and a node that cannot
+// enforce the policy it has on, and removes only the link's own rows.
 func TestRegisterHostLink(t *testing.T) {
 	requireRoot(t)
 	runtime.LockOSThread()
@@ -89,9 +89,11 @@ func TestRegisterHostLink(t *testing.T) {
 	if err := ifindexes.Register(uint32(links["peer-h"]), block, 0x05); err != nil {
 		t.Fatal(err)
 	}
+	kinds := tapEgressKinds(t, pinDir, links)
 
 	edge := uint32(links["edge-h"])
 	maps := testHostLinkPolicy(t, pinDir, table, edge, addr)
+	expectEgressKind(t, kinds, edge, usidmap.EgressKindVeth, true)
 	e, ok, err := ifindexes.Get(uint32(links["edge-h"]))
 	if err != nil || !ok {
 		t.Fatalf("edge-h row = %v, %v", ok, err)
@@ -113,11 +115,42 @@ func TestRegisterHostLink(t *testing.T) {
 	if _, ok, err := ifindexes.Get(uint32(links["peer-h"])); err != nil || !ok {
 		t.Errorf("another link's row after unregister = %v, %v", ok, err)
 	}
+	expectEgressKind(t, kinds, edge, 0, false)
+	expectEgressKind(t, kinds, uint32(links["peer-h"]), usidmap.EgressKindTap, true)
 	if err := UnregisterHostLink(pinDir, uint32(links["edge-h"])); err != nil {
 		t.Errorf("repeated unregister: %v", err)
 	}
 	if err := UnregisterHostLink(pinDir+"-absent", uint32(links["edge-h"])); err != nil {
 		t.Errorf("unregister with no pinned maps: %v", err)
+	}
+}
+
+// tapEgressKinds gives every link a tap row in ifindex_egress_kind_table, so
+// a veth row can only come from a registration, and returns the table.
+func tapEgressKinds(t *testing.T, pinDir string, links map[string]int) *ifindexvrfmap.EgressKindTable {
+	t.Helper()
+	kinds, closer, err := ifindexvrfmap.OpenPinnedEgressKind(pinDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = closer.Close() })
+	for _, ifindex := range links {
+		if err := kinds.Register(uint32(ifindex), usidmap.EgressKindTap); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return kinds
+}
+
+// expectEgressKind checks ifindex's ifindex_egress_kind_table row is want
+// when present is set, and absent otherwise. Presence is checked on its own
+// because EgressKindVeth is the zero value, and an absent row means the
+// datapath's plain-redirect fallback.
+func expectEgressKind(t *testing.T, kinds *ifindexvrfmap.EgressKindTable, ifindex, want uint32, present bool) {
+	t.Helper()
+	kind, ok, err := kinds.Get(ifindex)
+	if err != nil || ok != present || (present && kind != want) {
+		t.Errorf("ifindex %d egress kind row = %d, %v, %v; want %d, present %v", ifindex, kind, ok, err, want, present)
 	}
 }
 
