@@ -20,6 +20,7 @@ carries `service: galactic`, `team: connect` and a `runbook_url`.
 | FabricRouterExporterCollectorFailing      | `frr_collector_up == 0`                                                     | 10m   | warning    |
 | FabricRouterMetricsDown                   | `fabric-router` scrape down                                                 | 5m    | warning    |
 | FabricBGPMappedNextHop                    | `fabric_router_bgp_mapped_nexthop == 1`                                     | 15m   | critical   |
+| FabricBGPUnboundSession                   | `fabric_router_bgp_unbound_session == 1`                                    | 15m   | critical   |
 | FabricBGPRoutesNotInstalled               | `fabric_router_bgp_uninstalled_routes > 0`                                  | 10m   | warning    |
 | FabricConnectedRouteMissing               | `fabric_router_connected_routes_missing > 0`                                | 5m    | critical   |
 | FabricConfigAgentMetricsDown              | `fabric-config-agent` scrape down                                           | 5m    | warning    |
