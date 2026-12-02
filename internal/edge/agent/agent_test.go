@@ -409,13 +409,13 @@ func TestPartialProvisionRecovers(t *testing.T) {
 	}
 }
 
-// TestFailedRepairKeepsLinkUp fails a pass's repair of a programmed
+// TestFailedRepairLinkState fails a pass's repair of a programmed
 // attachment. The attachment leaves Programmed with the step's reason and
 // error, and keeps its host link, with the same ifindex and datapath rows. A
-// failed host-state step leaves the link up; a failed datapath registration
+// failed host-state step leaves the link up. A failed datapath registration
 // takes it down, so it carries nothing its traffic policy has not checked.
 // The next pass without the fault programs it again, with the link up.
-func TestFailedRepairKeepsLinkUp(t *testing.T) {
+func TestFailedRepairLinkState(t *testing.T) {
 	f := newFixture(t)
 	a := f.agent()
 	podPath := f.pod(pod1UID)
