@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -250,7 +251,7 @@ func TestTargetProvisioner(t *testing.T) {
 	pod, pid := openPodNamespace(t, uid)
 	t.Logf("pod %s: process %d, namespace %s", uid, pid, pod.Path())
 
-	setupTargetVRF(t)
+	setupTargetVRF(t, pod)
 	current, err := ns.GetCurrentNS()
 	if err != nil {
 		t.Fatal(err)
@@ -359,8 +360,9 @@ func TestTargetProvisioner(t *testing.T) {
 // fixture's to remove. Its cleanup removes the VRF, the workload's host link
 // and the table's routes, and runs after every cleanup registered later, such
 // as releasing the attachment, so it then asserts that none of the fixture's
-// state is left.
-func setupTargetVRF(t *testing.T) {
+// state is left on the node or in pod, apart from the pod VRF, which Release
+// leaves to the pod.
+func setupTargetVRF(t *testing.T, pod *Namespace) {
 	t.Helper()
 	left, err := targetLeftovers()
 	if err != nil {
@@ -373,10 +375,21 @@ func setupTargetVRF(t *testing.T) {
 		left, err := targetLeftovers()
 		if err != nil {
 			t.Errorf("check the node after teardown: %v", err)
+		} else if len(left) > 0 {
+			t.Errorf("teardown left on the node: %s", strings.Join(left, "; "))
+		}
+		if err := pod.Verify(); err != nil {
+			// A replaced sandbox's devices are not Release's to remove.
+			t.Logf("not checking the pod after teardown: %v", err)
 			return
 		}
-		if len(left) > 0 {
-			t.Errorf("teardown left: %s", strings.Join(left, "; "))
+		if err := pod.do(func() error {
+			left, err = targetLeftovers(targetVRF)
+			return err
+		}); err != nil {
+			t.Errorf("check the pod after teardown: %v", err)
+		} else if len(left) > 0 {
+			t.Errorf("teardown left in the pod: %s", strings.Join(left, "; "))
 		}
 	})
 	vrfDev := &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: targetVRF}, Table: targetTable}
@@ -406,16 +419,17 @@ func setupTargetVRF(t *testing.T) {
 }
 
 // targetLeftovers describes the fixture's state in the calling thread's
-// namespace: every link whose name starts with targetPrefix, and every route
-// in targetTable and rule that looks it up, in both address families.
-func targetLeftovers() ([]string, error) {
+// namespace: every link whose name starts with targetPrefix, other than those
+// named in keep, and every route in targetTable and rule that looks it up, in
+// both address families.
+func targetLeftovers(keep ...string) ([]string, error) {
 	var out []string
 	links, err := netlink.LinkList()
 	if err != nil {
 		return nil, fmt.Errorf("list links: %w", err)
 	}
 	for _, l := range links {
-		if strings.HasPrefix(l.Attrs().Name, targetPrefix) {
+		if name := l.Attrs().Name; strings.HasPrefix(name, targetPrefix) && !slices.Contains(keep, name) {
 			out = append(out, fmt.Sprintf("link %q", l.Attrs().Name))
 		}
 	}
@@ -474,11 +488,16 @@ func deleteLinkIfPresent(name string) error {
 // attached to the attachment's host and pod links. It first runs the control:
 // the pod's own interface is the CNI's, so the listing must find the CNI's
 // programs on its host side, or an empty listing for the attachment links
-// proves nothing. Without them the check skips, or fails when
+// proves nothing. Without them, or without a host-side peer to list, the
+// check skips, or fails when
 // GALACTIC_EDGE_TARGET_BPF_CNI says the CNI attaches programs.
 func checkCNILeavesAttachmentLinksAlone(t *testing.T, pod *Namespace) {
 	t.Helper()
 	cniLink, cniProgs, err := cniHostPrograms(pod)
+	if errors.Is(err, errNoCNIPeer) && os.Getenv(targetBPFCNIEnv) == "" {
+		t.Skipf("skipping: %v, so the attachment links' listing has no positive control; "+
+			"set %s=1 on a node whose CNI attaches BPF programs to a veth", err, targetBPFCNIEnv)
+	}
 	if err != nil {
 		t.Fatalf("list the programs on the CNI's host link: %v", err)
 	}
@@ -511,9 +530,13 @@ func checkCNILeavesAttachmentLinksAlone(t *testing.T, pod *Namespace) {
 	}
 }
 
+// errNoCNIPeer reports that the pod's own interface has no host-side peer
+// link, as with a CNI that does not use a veth pair.
+var errNoCNIPeer = errors.New("the pod's " + podEth0 + " has no host-side peer")
+
 // cniHostPrograms returns the name of the host side of the pod's own
 // interface, which the pod's CNI created, and the programs attachedPrograms
-// finds on it.
+// finds on it. It returns errNoCNIPeer when the interface has no peer.
 func cniHostPrograms(pod *Namespace) (string, []string, error) {
 	var peer int
 	if err := pod.do(func() error {
@@ -527,7 +550,7 @@ func cniHostPrograms(pod *Namespace) (string, []string, error) {
 		return "", nil, err
 	}
 	if peer == 0 {
-		return "", nil, fmt.Errorf("the pod's %s has no host-side peer", podEth0)
+		return "", nil, errNoCNIPeer
 	}
 	l, err := netlink.LinkByIndex(peer)
 	if err != nil {
@@ -570,11 +593,12 @@ func flushTable(table int) error {
 // TestTargetConsumer is the consumer side: it runs unprivileged in the pod
 // the provisioner attaches, receives the TUN descriptor over a Unix socket,
 // answers echo requests on it, and serves its identity on a socket bound to
-// the pod VRF. It serves until targetTeardownMargin before the test deadline,
-// or for GALACTIC_EDGE_TARGET_SERVE if that is shorter.
+// the pod VRF. It waits for the descriptor until targetTeardownMargin before
+// the test deadline and serves until then, or for GALACTIC_EDGE_TARGET_SERVE
+// after receiving the descriptor if that ends sooner.
 func TestTargetConsumer(t *testing.T) {
 	targetRole(t, "consumer")
-	stop := consumerServeUntil(t)
+	limit, serve := consumerServeWindow(t)
 	path := filepath.Join(targetDir(), targetSocket)
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("remove a stale descriptor socket: %v", err)
@@ -588,7 +612,7 @@ func TestTargetConsumer(t *testing.T) {
 			t.Errorf("close the descriptor socket: %v", err)
 		}
 	})
-	if err := ln.SetDeadline(stop); err != nil {
+	if err := ln.SetDeadline(limit); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -611,7 +635,7 @@ func TestTargetConsumer(t *testing.T) {
 			t.Errorf("close the provisioner's connection: %v", err)
 		}
 	})
-	if err := c.SetDeadline(stop); err != nil {
+	if err := c.SetDeadline(limit); err != nil {
 		t.Fatal(err)
 	}
 	buf, oob := make([]byte, 16), make([]byte, unix.CmsgSpace(4))
@@ -619,6 +643,7 @@ func TestTargetConsumer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	stop := consumerServeUntil(t, time.Now(), limit, serve)
 	msgs, err := unix.ParseSocketControlMessage(oob[:oobn])
 	if err != nil || len(msgs) != 1 {
 		t.Fatalf("control message: %v", err)
@@ -638,16 +663,14 @@ func TestTargetConsumer(t *testing.T) {
 	t.Logf("answered %d echo requests, largest %d bytes", r.echoes.Load(), r.largest.Load())
 }
 
-// consumerServeUntil returns when the consumer stops serving:
-// targetTeardownMargin before the test deadline, capped at
-// GALACTIC_EDGE_TARGET_SERVE from now when that is set. A test without a
-// deadline serves for GALACTIC_EDGE_TARGET_SERVE, or targetDefaultServe when
-// it is unset. It fails the test when the variable is not a positive duration
-// or the deadline leaves less than targetMinServe to serve in.
-func consumerServeUntil(t *testing.T) time.Time {
+// consumerServeWindow returns the latest time the consumer may serve until,
+// targetTeardownMargin before the test deadline, or the zero time when the
+// test has no deadline; and the GALACTIC_EDGE_TARGET_SERVE duration, or zero
+// when it is unset. It fails the test when the variable is not a positive
+// duration or the deadline already leaves less than targetMinServe.
+func consumerServeWindow(t *testing.T) (time.Time, time.Duration) {
 	t.Helper()
-	now := time.Now()
-	serve := time.Duration(0)
+	var serve time.Duration
 	if v := os.Getenv(targetServeEnv); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil || d <= 0 {
@@ -657,25 +680,46 @@ func consumerServeUntil(t *testing.T) time.Time {
 	}
 	deadline, ok := t.Deadline()
 	if !ok {
+		return time.Time{}, serve
+	}
+	limit := deadline.Add(-targetTeardownMargin)
+	checkServeLeft(t, time.Now(), limit)
+	return limit, serve
+}
+
+// consumerServeUntil returns when a consumer that received its descriptor at
+// received stops serving: serve after received, or targetDefaultServe when
+// serve is zero and the test has no deadline, and no later than limit when
+// limit is set. It fails the test when limit leaves less than targetMinServe
+// after received.
+func consumerServeUntil(t *testing.T, received, limit time.Time, serve time.Duration) time.Time {
+	t.Helper()
+	if limit.IsZero() {
 		if serve == 0 {
 			serve = targetDefaultServe
 		}
-		return now.Add(serve)
+		return received.Add(serve)
 	}
-	stop := deadline.Add(-targetTeardownMargin)
-	if left := stop.Sub(now); left < targetMinServe {
-		t.Fatalf("the test deadline leaves %v to serve after a %v teardown margin, want at least %v; raise -timeout",
-			left.Round(time.Second), targetTeardownMargin, targetMinServe)
-	}
+	checkServeLeft(t, received, limit)
 	if serve == 0 {
-		return stop
+		return limit
 	}
-	if want := now.Add(serve); want.Before(stop) {
+	if want := received.Add(serve); want.Before(limit) {
 		return want
 	}
 	t.Logf("%s=%v runs past the test deadline less its teardown margin; serving %v",
-		targetServeEnv, serve, stop.Sub(now).Round(time.Second))
-	return stop
+		targetServeEnv, serve, limit.Sub(received).Round(time.Second))
+	return limit
+}
+
+// checkServeLeft fails the test when limit leaves less than targetMinServe
+// after from.
+func checkServeLeft(t *testing.T, from, limit time.Time) {
+	t.Helper()
+	if left := limit.Sub(from); left < targetMinServe {
+		t.Fatalf("the test deadline leaves %v to serve after a %v teardown margin, want at least %v; raise -timeout",
+			left.Round(time.Second), targetTeardownMargin, targetMinServe)
+	}
 }
 
 // serveVRFBound binds to the pod VRF once it exists and answers every
