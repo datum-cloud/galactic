@@ -3,7 +3,8 @@
 # sidecar is serving metrics, that each of its collectors succeeded, and that
 # every underlay session it reports is Established. Also confirm its
 # config-agent serves the next-hop check's metrics, that no session announces
-# an IPv4-mapped next hop, and that every BGP route is installed.
+# an IPv4-mapped next hop or is bound to no interface, and that every BGP
+# route is installed.
 #
 # The exporter listens on the node itself (the pod uses hostNetwork), so each
 # node is scraped from inside its own Kind container rather than through the
@@ -55,14 +56,16 @@ for site in dfw iad sjc; do
     # every check, so its absence means no check has completed.
     afis=$(grep -c '^fabric_router_bgp_uninstalled_routes' <<<"${agent}" || true)
     mapped=$(awk '/^fabric_router_bgp_mapped_nexthop\{/ && $NF != 0' <<<"${agent}")
+    unbound=$(awk '/^fabric_router_bgp_unbound_session\{/ && $NF != 0' <<<"${agent}")
     uninstalled=$(awk '/^fabric_router_bgp_uninstalled_routes/ && $NF != 0' <<<"${agent}")
-    if [[ "${afis}" -ne 2 || -n "${mapped}" || -n "${uninstalled}" ]]; then
+    if [[ "${afis}" -ne 2 || -n "${mapped}" || -n "${unbound}" || -n "${uninstalled}" ]]; then
       echo "FAIL ${node}: next-hop check families=${afis}"
       [[ -n "${mapped}" ]] && echo "${mapped}"
+      [[ -n "${unbound}" ]] && echo "${unbound}"
       [[ -n "${uninstalled}" ]] && echo "${uninstalled}"
       fail=1
     else
-      echo "ok   ${node}: no IPv4-mapped next hops, every BGP route installed"
+      echo "ok   ${node}: no IPv4-mapped next hops or unbound sessions, every BGP route installed"
     fi
   done
 done
