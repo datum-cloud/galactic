@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -36,15 +37,28 @@ import (
 // galactic's garbage collection and repair act on, and they register nothing
 // in the shared eBPF maps.
 const (
-	targetRoleEnv  = "GALACTIC_EDGE_TARGET"
-	targetVRF      = "edgefx-vrf"
-	targetTable    = 0x7EDC0001
-	targetHostLink = "edgefx-h1"
-	targetPodLink  = "edgefx0"
-	targetTUN      = "edgefx-tun"
-	targetWorkload = "edgefx-wl"
-	targetSocket   = "consumer.sock"
-	targetSiteMTU  = 1400
+	targetRoleEnv   = "GALACTIC_EDGE_TARGET"
+	targetBPFCNIEnv = "GALACTIC_EDGE_TARGET_BPF_CNI"
+	targetServeEnv  = "GALACTIC_EDGE_TARGET_SERVE"
+	targetPrefix    = "edgefx"
+	targetVRF       = "edgefx-vrf"
+	targetTable     = 0x7EDC0001
+	targetHostLink  = "edgefx-h1"
+	targetPodLink   = "edgefx0"
+	targetTUN       = "edgefx-tun"
+	targetWorkload  = "edgefx-wl"
+	targetSocket    = "consumer.sock"
+	targetSiteMTU   = 1400
+
+	// targetTeardownMargin is how long before the test deadline the consumer
+	// stops serving, leaving time for its cleanup to run.
+	targetTeardownMargin = time.Minute
+	// targetMinServe is the shortest time the deadline may leave the consumer
+	// to serve in.
+	targetMinServe = time.Minute
+	// targetDefaultServe is how long the consumer serves when the test has
+	// no deadline and GALACTIC_EDGE_TARGET_SERVE is unset.
+	targetDefaultServe = 10 * time.Minute
 )
 
 func targetRole(t *testing.T, role string) {
@@ -118,10 +132,13 @@ func openPodNamespace(t *testing.T, uid string) (*Namespace, int) {
 		t.Fatal(err)
 	}
 	if ok, err := processInPod(pid, "pod"+uid, "pod"+strings.ReplaceAll(uid, "-", "_")); !ok {
-		_ = h.Close()
-		t.Fatalf("process %d left pod %s while its namespace was opened (%v)", pid, uid, err)
+		t.Fatalf("process %d left pod %s while its namespace was opened (%v)", pid, uid, errors.Join(err, h.Close()))
 	}
-	t.Cleanup(func() { _ = h.Close() })
+	t.Cleanup(func() {
+		if err := h.Close(); err != nil {
+			t.Errorf("close the pod namespace: %v", err)
+		}
+	})
 	return h, pid
 }
 
@@ -169,20 +186,20 @@ func openTUNIn(h *Namespace, name string) (int, error) {
 	return fd, err
 }
 
-// attachedPrograms lists every BPF program and tc filter attached to link:
-// classic tc filters, tcx programs, which classic filter listings do not
-// show, and XDP.
-func attachedPrograms(t *testing.T, name string) []string {
-	t.Helper()
+// attachedPrograms lists every BPF program and tc filter attached to the link
+// named name in the calling thread's namespace: classic tc filters, tcx
+// programs, which classic filter listings do not show, and XDP. A failed
+// lookup or listing is an error, never an empty result.
+func attachedPrograms(name string) ([]string, error) {
 	l, err := netlink.LinkByName(name)
 	if err != nil {
-		t.Fatal(err)
+		return nil, fmt.Errorf("look up link %q: %w", name, err)
 	}
 	var out []string
 	for _, parent := range []uint32{netlink.HANDLE_MIN_INGRESS, netlink.HANDLE_MIN_EGRESS} {
 		filters, err := netlink.FilterList(l, parent)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("list tc filters under %#x on %q: %w", parent, name, err)
 		}
 		for _, f := range filters {
 			if b, ok := f.(*netlink.BpfFilter); ok {
@@ -195,7 +212,7 @@ func attachedPrograms(t *testing.T, name string) []string {
 	for _, attach := range []ebpf.AttachType{ebpf.AttachTCXIngress, ebpf.AttachTCXEgress} {
 		res, err := link.QueryPrograms(link.QueryOptions{Target: l.Attrs().Index, Attach: attach})
 		if err != nil {
-			t.Fatalf("query %v programs on %q: %v", attach, name, err)
+			return nil, fmt.Errorf("query %v programs on %q: %w", attach, name, err)
 		}
 		for _, p := range res.Programs {
 			out = append(out, fmt.Sprintf("%v:%d", attach, p.ID))
@@ -204,13 +221,16 @@ func attachedPrograms(t *testing.T, name string) []string {
 	if xdp := l.Attrs().Xdp; xdp != nil && xdp.Attached {
 		out = append(out, fmt.Sprintf("xdp:%d", xdp.ProgId))
 	}
-	return out
+	return out, nil
 }
 
 // TestTargetProvisioner attaches a running consumer pod to a fixture VRF on
 // the node it runs on and checks that the attachment works with the node's
 // real CNI, kernel and runtime. Set GALACTIC_EDGE_TARGET_POD_UID to the
-// consumer pod's UID and GALACTIC_EDGE_TARGET_UID to its user.
+// consumer pod's UID and GALACTIC_EDGE_TARGET_UID to its user. Set
+// GALACTIC_EDGE_TARGET_BPF_CNI on a node whose CNI attaches BPF programs to
+// the pod's interface: without them the attachment program check has no
+// positive control and skips, and with the variable set their absence fails.
 func TestTargetProvisioner(t *testing.T) {
 	targetRole(t, "provision")
 	requireRoot(t)
@@ -223,11 +243,15 @@ func TestTargetProvisioner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = host.Close() })
+	t.Cleanup(func() {
+		if err := host.Close(); err != nil {
+			t.Errorf("close the host namespace: %v", err)
+		}
+	})
 	pod, pid := openPodNamespace(t, uid)
 	t.Logf("pod %s: process %d, namespace %s", uid, pid, pod.Path())
 
-	setupTargetVRF(t)
+	setupTargetVRF(t, pod)
 	current, err := ns.GetCurrentNS()
 	if err != nil {
 		t.Fatal(err)
@@ -242,7 +266,11 @@ func TestTargetProvisioner(t *testing.T) {
 	}
 	// Registered before provisioning, so a provisioning failure part way
 	// through still removes what was created.
-	t.Cleanup(func() { _ = Release(host, pod, att) })
+	t.Cleanup(func() {
+		if err := Release(host, pod, att); err != nil {
+			t.Errorf("release the attachment: %v", err)
+		}
+	})
 	start := time.Now()
 	res, err := Provision(host, pod, att)
 	if err != nil {
@@ -257,24 +285,11 @@ func TestTargetProvisioner(t *testing.T) {
 	if err := sendFD(filepath.Join(targetDir(), targetSocket), fd); err != nil {
 		t.Fatalf("pass TUN to the consumer: %v", err)
 	}
-	_ = unix.Close(fd)
-
-	t.Run("CNILeavesAttachmentLinksAlone", func(t *testing.T) {
-		if p := attachedPrograms(t, targetHostLink); len(p) > 0 {
-			t.Errorf("programs attached to the host link: %v", p)
-		}
-		if err := pod.do(func() error {
-			if p := attachedPrograms(t, targetPodLink); len(p) > 0 {
-				t.Errorf("programs attached to the pod link: %v", p)
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-	})
-	if os.Getenv("GALACTIC_EDGE_TARGET_BPF_CNI") != "" {
-		t.Run("AttachmentCheckSeesCNIPrograms", func(t *testing.T) { checkCNIProgramsVisible(t, pod) })
+	if err := unix.Close(fd); err != nil {
+		t.Errorf("close the TUN descriptor: %v", err)
 	}
+
+	t.Run("CNILeavesAttachmentLinksAlone", func(t *testing.T) { checkCNILeavesAttachmentLinksAlone(t, pod) })
 	t.Run("PacketConsumerOverPassedDescriptor", func(t *testing.T) {
 		if err := retryPing(workload, siteHost, 128); err != nil {
 			t.Fatalf("ping to the site behind the consumer's TUN: %v", err)
@@ -326,7 +341,14 @@ func TestTargetProvisioner(t *testing.T) {
 			}
 			t.Logf("delete the consumer pod within %v", d)
 			deadline := time.Now().Add(d)
-			for pod.Verify() == nil {
+			for {
+				err := pod.Verify()
+				if errors.Is(err, ErrNamespaceReplaced) {
+					break
+				}
+				if err != nil {
+					t.Fatalf("verify the consumer pod while waiting for its replacement: %v", err)
+				}
 				if time.Now().After(deadline) {
 					t.Fatal("the consumer pod was not replaced")
 				}
@@ -340,28 +362,61 @@ func TestTargetProvisioner(t *testing.T) {
 }
 
 // setupTargetVRF creates the fixture's stand-in for a canonical host VRF,
-// refusing to start on a node that already has anything with the fixture's
-// names or routes in its table: none of it would be the fixture's to remove.
-func setupTargetVRF(t *testing.T) {
+// refusing to start on a node that already has a link with the fixture's
+// prefix, routes in its table or rules that use it: none of it would be the
+// fixture's to remove. Its cleanup removes the VRF, the workload's host link
+// and the table's routes, and runs after every cleanup registered later, such
+// as releasing the attachment, so it then asserts that none of the fixture's
+// state is left on the node or in pod, apart from the pod VRF and its
+// unreachable defaults, which Release leaves to the pod.
+func setupTargetVRF(t *testing.T, pod *Namespace) {
 	t.Helper()
-	for _, name := range []string{targetVRF, targetHostLink, targetWorkload} {
-		if _, err := netlink.LinkByName(name); err == nil {
-			t.Fatalf("link %q already exists on this node", name)
+	left, err := targetLeftovers()
+	if err != nil {
+		t.Fatalf("check the node for the fixture's state: %v", err)
+	}
+	if len(left) > 0 {
+		t.Fatalf("refusing to start, this node already has: %s", strings.Join(left, "; "))
+	}
+	t.Cleanup(func() {
+		left, err := targetLeftovers()
+		if err != nil {
+			t.Errorf("check the node after teardown: %v", err)
+		} else if len(left) > 0 {
+			t.Errorf("teardown left on the node: %s", strings.Join(left, "; "))
 		}
-	}
-	if routes, err := netlink.RouteListFiltered(unix.AF_INET6,
-		&netlink.Route{Table: targetTable}, netlink.RT_FILTER_TABLE); err != nil || len(routes) > 0 {
-		t.Fatalf("table %#x is not empty (%d routes, %v)", targetTable, len(routes), err)
-	}
+		switch err := pod.Verify(); {
+		case errors.Is(err, ErrNamespaceReplaced):
+			// A replaced sandbox's devices are not Release's to remove.
+			t.Logf("not checking the pod after teardown: %v", err)
+			return
+		case err != nil:
+			// Any other failure would leave the pod unchecked.
+			t.Errorf("verify the pod after teardown: %v", err)
+			return
+		}
+		if err := pod.do(func() error {
+			links, err := targetLeftovers(targetVRF)
+			if err != nil {
+				return err
+			}
+			routes, err := podTableLeftovers()
+			left = append(links, routes...)
+			return err
+		}); err != nil {
+			t.Errorf("check the pod after teardown: %v", err)
+		} else if len(left) > 0 {
+			t.Errorf("teardown left in the pod: %s", strings.Join(left, "; "))
+		}
+	})
 	vrfDev := &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: targetVRF}, Table: targetTable}
 	if err := netlink.LinkAdd(vrfDev); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if l, err := netlink.LinkByName(targetVRF); err == nil {
-			_ = netlink.LinkDel(l)
+		if err := teardownTargetVRF(); err != nil {
+			t.Errorf("tear down the fixture VRF: %v", err)
 		}
-		_ = flushTable(targetTable)
 	})
 	for _, dst := range []string{"0.0.0.0/0", "::/0"} {
 		_, n, _ := net.ParseCIDR(dst)
@@ -380,32 +435,180 @@ func setupTargetVRF(t *testing.T) {
 	}
 }
 
-// checkCNIProgramsVisible is the control for the attachment program check:
-// the pod's own interface is the CNI's, so on a CNI that attaches BPF
-// programs attachedPrograms must find them on its host side, or an empty
-// result for the attachment links proves nothing.
-func checkCNIProgramsVisible(t *testing.T, pod *Namespace) {
+// targetLeftovers describes the fixture's state in the calling thread's
+// namespace: every link whose name starts with targetPrefix, other than those
+// named in keep, and every route in targetTable and rule that looks it up, in
+// both address families.
+func targetLeftovers(keep ...string) ([]string, error) {
+	var out []string
+	links, err := netlink.LinkList()
+	if err != nil {
+		return nil, fmt.Errorf("list links: %w", err)
+	}
+	for _, l := range links {
+		if name := l.Attrs().Name; strings.HasPrefix(name, targetPrefix) && !slices.Contains(keep, name) {
+			out = append(out, fmt.Sprintf("link %q", l.Attrs().Name))
+		}
+	}
+	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
+		routes, err := netlink.RouteListFiltered(family, &netlink.Route{Table: targetTable}, netlink.RT_FILTER_TABLE)
+		if err != nil {
+			return nil, fmt.Errorf("list routes in table %#x: %w", targetTable, err)
+		}
+		for _, r := range routes {
+			out = append(out, fmt.Sprintf("route %s type %d in table %#x", r.Dst, r.Type, targetTable))
+		}
+		rules, err := netlink.RuleListFiltered(family, &netlink.Rule{Table: targetTable}, netlink.RT_FILTER_TABLE)
+		if err != nil {
+			return nil, fmt.Errorf("list rules for table %#x: %w", targetTable, err)
+		}
+		for _, r := range rules {
+			out = append(out, fmt.Sprintf("rule %s for table %#x", r, targetTable))
+		}
+	}
+	return out, nil
+}
+
+// podTableLeftovers describes, in the calling thread's namespace, every route
+// in podTable through a link other than the pod VRF, and every rule that
+// looks podTable up, in both address families. Release removes the
+// attachment's links and with them every route through them; the pod VRF and
+// its unreachable defaults stay with the pod and are not reported.
+func podTableLeftovers() ([]string, error) {
+	vrfIndex := 0
+	if l, err := netlink.LinkByName(targetVRF); err == nil {
+		vrfIndex = l.Attrs().Index
+	} else if !linkMissing(err) {
+		return nil, fmt.Errorf("look up the pod VRF %q: %w", targetVRF, err)
+	}
+	var out []string
+	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
+		routes, err := netlink.RouteListFiltered(family, &netlink.Route{Table: podTable}, netlink.RT_FILTER_TABLE)
+		if err != nil {
+			return nil, fmt.Errorf("list routes in pod table %d: %w", podTable, err)
+		}
+		for _, r := range routes {
+			if r.LinkIndex != 0 && r.LinkIndex != vrfIndex {
+				out = append(out, fmt.Sprintf("route %s via link %d in pod table %d", r.Dst, r.LinkIndex, podTable))
+			}
+		}
+		rules, err := netlink.RuleListFiltered(family, &netlink.Rule{Table: podTable}, netlink.RT_FILTER_TABLE)
+		if err != nil {
+			return nil, fmt.Errorf("list rules for pod table %d: %w", podTable, err)
+		}
+		for _, r := range rules {
+			out = append(out, fmt.Sprintf("rule %s for pod table %d", r, podTable))
+		}
+	}
+	return out, nil
+}
+
+// teardownTargetVRF removes the workload's host link and the fixture VRF and
+// flushes the VRF's table. The workload's link is deleted here rather than
+// left to its namespace's asynchronous destruction. A link already gone is
+// not an error.
+func teardownTargetVRF() error {
+	var errs []error
+	for _, name := range []string{targetWorkload, targetVRF} {
+		if err := deleteLinkIfPresent(name); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := flushTable(targetTable); err != nil {
+		errs = append(errs, fmt.Errorf("flush table %#x: %w", targetTable, err))
+	}
+	return errors.Join(errs...)
+}
+
+// deleteLinkIfPresent deletes the link named name, if there is one.
+func deleteLinkIfPresent(name string) error {
+	l, err := netlink.LinkByName(name)
+	if linkMissing(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("look up link %q: %w", name, err)
+	}
+	if err := netlink.LinkDel(l); err != nil && !errors.Is(err, unix.ENODEV) {
+		return fmt.Errorf("delete link %q: %w", name, err)
+	}
+	return nil
+}
+
+// checkCNILeavesAttachmentLinksAlone checks that no program or tc filter is
+// attached to the attachment's host and pod links. It first runs the control:
+// the pod's own interface is the CNI's, so the listing must find the CNI's
+// programs on its host side, or an empty listing for the attachment links
+// proves nothing. Without them, or without a host-side peer to list, the
+// check skips, or fails when
+// GALACTIC_EDGE_TARGET_BPF_CNI says the CNI attaches programs.
+func checkCNILeavesAttachmentLinksAlone(t *testing.T, pod *Namespace) {
 	t.Helper()
+	cniLink, cniProgs, err := cniHostPrograms(pod)
+	if errors.Is(err, errNoCNIPeer) && os.Getenv(targetBPFCNIEnv) == "" {
+		t.Skipf("skipping: %v, so the attachment links' listing has no positive control; "+
+			"set %s=1 on a node whose CNI attaches BPF programs to a veth", err, targetBPFCNIEnv)
+	}
+	if err != nil {
+		t.Fatalf("list the programs on the CNI's host link: %v", err)
+	}
+	if len(cniProgs) == 0 {
+		if os.Getenv(targetBPFCNIEnv) != "" {
+			t.Fatalf("no programs found on the CNI's host link %q, but %s says the CNI attaches them",
+				cniLink, targetBPFCNIEnv)
+		}
+		t.Skipf("skipping: the CNI's host link %q carries no programs, so the attachment links' listing "+
+			"has no positive control; set %s=1 on a node whose CNI attaches BPF programs", cniLink, targetBPFCNIEnv)
+	}
+	t.Logf("CNI host link %q carries %v", cniLink, cniProgs)
+
+	p, err := attachedPrograms(targetHostLink)
+	if err != nil {
+		t.Fatalf("list the programs on the host link: %v", err)
+	}
+	if len(p) > 0 {
+		t.Errorf("programs attached to the host link: %v", p)
+	}
+	if err := pod.do(func() error {
+		var err error
+		p, err = attachedPrograms(targetPodLink)
+		return err
+	}); err != nil {
+		t.Fatalf("list the programs on the pod link: %v", err)
+	}
+	if len(p) > 0 {
+		t.Errorf("programs attached to the pod link: %v", p)
+	}
+}
+
+// errNoCNIPeer reports that the pod's own interface has no host-side peer
+// link, as with a CNI that does not use a veth pair.
+var errNoCNIPeer = errors.New("the pod's " + podEth0 + " has no host-side peer")
+
+// cniHostPrograms returns the name of the host side of the pod's own
+// interface, which the pod's CNI created, and the programs attachedPrograms
+// finds on it. It returns errNoCNIPeer when the interface has no peer.
+func cniHostPrograms(pod *Namespace) (string, []string, error) {
 	var peer int
 	if err := pod.do(func() error {
 		l, err := netlink.LinkByName(podEth0)
 		if err != nil {
-			return err
+			return fmt.Errorf("look up the pod's %s: %w", podEth0, err)
 		}
 		peer = l.Attrs().ParentIndex
 		return nil
 	}); err != nil {
-		t.Fatal(err)
+		return "", nil, err
+	}
+	if peer == 0 {
+		return "", nil, errNoCNIPeer
 	}
 	l, err := netlink.LinkByIndex(peer)
 	if err != nil {
-		t.Fatal(err)
+		return "", nil, fmt.Errorf("look up the CNI's host link %d: %w", peer, err)
 	}
-	p := attachedPrograms(t, l.Attrs().Name)
-	if len(p) == 0 {
-		t.Fatalf("no programs found on the CNI's host link %q", l.Attrs().Name)
-	}
-	t.Logf("CNI host link %q carries %v", l.Attrs().Name, p)
+	p, err := attachedPrograms(l.Attrs().Name)
+	return l.Attrs().Name, p, err
 }
 
 func retryPing(n testNS, dst netip.Addr, size int) error {
@@ -419,32 +622,50 @@ func retryPing(n testNS, dst netip.Addr, size int) error {
 	return err
 }
 
+// flushTable deletes every route in table, in both address families. A route
+// that disappears between listing and deletion is not an error.
 func flushTable(table int) error {
+	var errs []error
 	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
 		routes, err := netlink.RouteListFiltered(family, &netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
 		if err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("list routes: %w", err))
+			continue
 		}
 		for i := range routes {
-			_ = netlink.RouteDel(&routes[i])
+			if err := netlink.RouteDel(&routes[i]); err != nil && !errors.Is(err, unix.ESRCH) {
+				errs = append(errs, fmt.Errorf("delete route %s: %w", routes[i].Dst, err))
+			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // TestTargetConsumer is the consumer side: it runs unprivileged in the pod
 // the provisioner attaches, receives the TUN descriptor over a Unix socket,
 // answers echo requests on it, and serves its identity on a socket bound to
-// the pod VRF.
+// the pod VRF. It waits for the descriptor until targetTeardownMargin before
+// the test deadline and serves until then, or for GALACTIC_EDGE_TARGET_SERVE
+// after receiving the descriptor if that ends sooner.
 func TestTargetConsumer(t *testing.T) {
 	targetRole(t, "consumer")
+	limit, serve := consumerServeWindow(t)
 	path := filepath.Join(targetDir(), targetSocket)
-	_ = os.Remove(path)
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("remove a stale descriptor socket: %v", err)
+	}
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = ln.Close() })
+	t.Cleanup(func() {
+		if err := ln.Close(); err != nil {
+			t.Errorf("close the descriptor socket: %v", err)
+		}
+	})
+	if err := ln.SetDeadline(limit); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan struct{})
 	go func() {
@@ -458,6 +679,14 @@ func TestTargetConsumer(t *testing.T) {
 
 	c, err := ln.AcceptUnix()
 	if err != nil {
+		t.Fatalf("wait for the provisioner to pass the TUN descriptor: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Errorf("close the provisioner's connection: %v", err)
+		}
+	})
+	if err := c.SetDeadline(limit); err != nil {
 		t.Fatal(err)
 	}
 	buf, oob := make([]byte, 16), make([]byte, unix.CmsgSpace(4))
@@ -465,6 +694,7 @@ func TestTargetConsumer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	stop := consumerServeUntil(t, time.Now(), limit, serve)
 	msgs, err := unix.ParseSocketControlMessage(oob[:oobn])
 	if err != nil || len(msgs) != 1 {
 		t.Fatalf("control message: %v", err)
@@ -479,14 +709,68 @@ func TestTargetConsumer(t *testing.T) {
 	}
 	r := &tunResponder{f: os.NewFile(uintptr(fds[0]), targetTUN)}
 	go r.run()
-	d := 10 * time.Minute
-	if v := os.Getenv("GALACTIC_EDGE_TARGET_SERVE"); v != "" {
-		if d, err = time.ParseDuration(v); err != nil {
-			t.Fatal(err)
-		}
-	}
-	time.Sleep(d)
+	t.Logf("serving until %v", stop.Format(time.RFC3339))
+	time.Sleep(time.Until(stop))
 	t.Logf("answered %d echo requests, largest %d bytes", r.echoes.Load(), r.largest.Load())
+}
+
+// consumerServeWindow returns the latest time the consumer may serve until,
+// targetTeardownMargin before the test deadline, or the zero time when the
+// test has no deadline; and the GALACTIC_EDGE_TARGET_SERVE duration, or zero
+// when it is unset. It fails the test when the variable is not a positive
+// duration or the deadline already leaves less than targetMinServe.
+func consumerServeWindow(t *testing.T) (time.Time, time.Duration) {
+	t.Helper()
+	var serve time.Duration
+	if v := os.Getenv(targetServeEnv); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			t.Fatalf("%s=%q is not a positive duration (%v)", targetServeEnv, v, err)
+		}
+		serve = d
+	}
+	deadline, ok := t.Deadline()
+	if !ok {
+		return time.Time{}, serve
+	}
+	limit := deadline.Add(-targetTeardownMargin)
+	checkServeLeft(t, time.Now(), limit)
+	return limit, serve
+}
+
+// consumerServeUntil returns when a consumer that received its descriptor at
+// received stops serving: serve after received, or targetDefaultServe when
+// serve is zero and the test has no deadline, and no later than limit when
+// limit is set. It fails the test when limit leaves less than targetMinServe
+// after received.
+func consumerServeUntil(t *testing.T, received, limit time.Time, serve time.Duration) time.Time {
+	t.Helper()
+	if limit.IsZero() {
+		if serve == 0 {
+			serve = targetDefaultServe
+		}
+		return received.Add(serve)
+	}
+	checkServeLeft(t, received, limit)
+	if serve == 0 {
+		return limit
+	}
+	if want := received.Add(serve); want.Before(limit) {
+		return want
+	}
+	t.Logf("%s=%v runs past the test deadline less its teardown margin; serving %v",
+		targetServeEnv, serve, limit.Sub(received).Round(time.Second))
+	return limit
+}
+
+// checkServeLeft fails the test when limit leaves less than targetMinServe
+// after from.
+func checkServeLeft(t *testing.T, from, limit time.Time) {
+	t.Helper()
+	if left := limit.Sub(from); left < targetMinServe {
+		t.Fatalf("the test deadline leaves %v to serve after a %v teardown margin, want at least %v; raise -timeout",
+			left.Round(time.Second), targetTeardownMargin, targetMinServe)
+	}
 }
 
 // serveVRFBound binds to the pod VRF once it exists and answers every
