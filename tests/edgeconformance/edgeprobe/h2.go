@@ -43,7 +43,8 @@ func dialH2(ctx context.Context, r cipRequest) (cipTunnel, cipResponse, error) {
 		return nil, cipResponse{}, fmt.Errorf("dial %s: %w", r.server, err)
 	}
 	conn := nc.(*tls.Conn)
-	rsp := cipResponse{Proto: conn.ConnectionState().NegotiatedProtocol}
+	state := conn.ConnectionState()
+	rsp := cipResponse{Proto: state.NegotiatedProtocol, Leaf: leafHash(state)}
 	if rsp.Proto != http2.NextProtoTLS {
 		_ = conn.Close()
 		return nil, rsp, fmt.Errorf("ALPN %q, want %s", rsp.Proto, http2.NextProtoTLS)
