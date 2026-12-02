@@ -1,6 +1,8 @@
-# The grant authority issues connector EdgeServices only in the tenant
-# namespaces an operator binds it in (docs/edge/masque-service.md, step 3):
-# here the two VPCs Galactic Edge runs in the lab, ns10 and ns20.
+# The grant authority issues connector EdgeServices, and the provider reads
+# them and their VPCs, only in the tenant namespaces an operator binds each
+# in (docs/edge/masque-service.md, step 4): here the two VPCs Galactic Edge
+# runs in the lab, ns10 and ns20. Without the provider's bindings it refuses
+# every CONNECT-IP request with 503 once the authority has authorized it.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
@@ -27,4 +29,32 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: masque-authority
+    namespace: masque-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: masque-provider
+  namespace: ns10
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: masque-provider-tenant
+subjects:
+  - kind: ServiceAccount
+    name: masque-provider
+    namespace: masque-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: masque-provider
+  namespace: ns20
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: masque-provider-tenant
+subjects:
+  - kind: ServiceAccount
+    name: masque-provider
     namespace: masque-system

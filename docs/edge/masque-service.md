@@ -171,8 +171,11 @@ acknowledgment list. Require an exact desired revision/certificate revision, a
 fresh heartbeat (at most ten seconds) strictly after both instance creation and
 Lease `spec.acquireTime`, and a live same-name Lease owned by that instance.
 The provider preserves acquisition time on renewal and changes it on takeover.
-Status does not copy instance or pod UIDs; the runtime privately checks object
-incarnations again before publishing the acknowledgment. Lease boot-clock annotations are not
+`instanceName` is the EdgeInstance object name, `ei-<pod UID>`, so status
+exposes each provider pod's UID. This is an accepted exposure: the name is the
+key readiness consumers use to find the instance and its Lease, and a pod UID
+grants no access. Status copies no other UIDs, and the runtime privately checks
+object incarnations again before publishing the acknowledgment. Lease boot-clock annotations are not
 wall timestamps; remote readers can use renewal time/duration and released
 state as a liveness check but must not replace the runtime lease gate. New pods
 without acknowledgments block endpoint readiness. Karmada delivery, pod
@@ -612,3 +615,10 @@ Step 3 has 20 seconds, so give the pod a termination grace period of at least 30
 The [lab README](../../deploy/containerlab/README.md#masque-service) lists what the overlays change for the lab.
 
 `task verify:masque-listener` deploys the same service through `deploy/containerlab/resources/masque-service/provider-listener`, the [public listener](#public-listener), and from the lab's off-fabric host connects through dfw's listener VIPs over HTTP/3 and HTTP/2 on both families, again over HTTP/2 with the client's UDP/443 blocked, and checks the provider pod stays unprivileged. It needs gateway local delivery ([#1526](https://github.com/datum-cloud/galactic/issues/1526)), since every lab edge node also runs a gateway.
+
+`task verify:masque-endpoints` deploys the same service through `deploy/containerlab/resources/masque-service/provider-managed`: two provider instances, one on each dfw edge node, in [managed-endpoint](#managed-endpoints) mode with legacy coexistence. It registers two `MASQUEEndpoint` hostnames on the shared listener, each with its own certificate, grants connectors on them through `pkg/masquegrant`, and checks that:
+
+- each hostname presents its own certificate by SNI and refuses the other hostname's grants with 403 over HTTP/3 and HTTP/2, and an `:authority` that differs from the SNI gets 421;
+- one HTTP/3 connection carries two CONNECT-IP requests to two VPCs, each reaches only its own VPC, and revoking one grant ends only its request;
+- with one instance's process stopped, `status.instances` shows the running instance at the new revision and the stopped one at the old revision with a stale heartbeat;
+- a certificate replacement and then a disable reach both instances, the endpoint's requests end before both acknowledge, the other hostname keeps forwarding, and a disabled hostname fails the TLS handshake.

@@ -108,6 +108,20 @@ type service struct {
 	// unrelated holds the UIDs of the tenants' edge-client pods, which the
 	// run must leave in place.
 	unrelated map[string]types.UID
+	// providerOverlay is the lab overlay setup applies for the provider,
+	// provider/ when empty.
+	providerOverlay string
+	// beforeProvider, when set, runs in setup once the authority serves and
+	// the ledgers exist, before the provider is applied.
+	beforeProvider func(*testing.T)
+}
+
+// provider is the lab overlay directory of the provider Deployment.
+func (s *service) provider() string {
+	if s.providerOverlay != "" {
+		return s.overlay(s.providerOverlay)
+	}
+	return s.overlay("provider")
 }
 
 // The two VPCs the service serves, as tenant selectors.
@@ -254,7 +268,10 @@ func (s *service) setup(t *testing.T) {
 	l.record(t, "VPC 10 second connector /96", s.c10b.issued.Prefix)
 	l.record(t, "VPC 20 connector /96", s.c20.issued.Prefix)
 
-	if _, err := l.kubectl("apply", "-k", s.overlay("provider")); err != nil {
+	if s.beforeProvider != nil {
+		s.beforeProvider(t)
+	}
+	if _, err := l.kubectl("apply", "-k", s.provider()); err != nil {
 		t.Fatal(err)
 	}
 	s.pod = s.waitReady(t, "masque-provider", edgeNode1, "")
@@ -286,7 +303,7 @@ func (s *service) grant(t *testing.T, name string, tn tenant, echo int, lifetime
 	t.Helper()
 	args := []string{"grant", "create", "--vpc", tn.vpcNamespace + "/" + tn.vpc, "--cell", svcCell,
 		"--route", "fd20:" + tn.vpc + "::/32", "--route", remoteHost + "/128",
-		"--ingress-policy", labIngress, "--egress-policy", "lab-egress"}
+		"--ingress-policy", labIngress, "--egress-policy", labEgress}
 	if lifetime > 0 {
 		args = append(args, "--lifetime", lifetime.String())
 	}
@@ -1267,7 +1284,7 @@ func (s *service) teardown(t *testing.T) {
 	}
 	// The provider's pods release their routes and attachments as they
 	// stop, before the authority and the registration go.
-	if _, err := l.kubectl("delete", "-k", s.overlay("provider"), "--ignore-not-found", "--wait=true",
+	if _, err := l.kubectl("delete", "-k", s.provider(), "--ignore-not-found", "--wait=true",
 		"--timeout=120s"); err != nil {
 		t.Error(err)
 	}
