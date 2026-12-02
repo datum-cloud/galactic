@@ -196,7 +196,9 @@ func (r *ServiceVIPBindingReconciler) Reconcile(ctx context.Context, req ctrl.Re
 // resourceVersion. BackendHealthReconciler patches status.health on every
 // fail-closed probe, so an optimistic-lock update from the cached copy would
 // keep failing with a conflict. The patch carries only the fields this
-// reconciler owns, so it never overwrites status.health.
+// reconciler owns, so it never overwrites status.health. A merge patch
+// replaces the whole conditions list, so this reconciler must stay the only
+// writer of status.conditions.
 func (r *ServiceVIPBindingReconciler) reconcileBind(ctx context.Context, binding *bgpv1alpha1.ServiceVIPBinding) error {
 	bindErr := r.applyBind(ctx, binding)
 
