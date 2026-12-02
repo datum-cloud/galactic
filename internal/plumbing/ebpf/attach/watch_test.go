@@ -421,30 +421,22 @@ func TestWatch_ReEvaluatesAndReattachesOnInterfaceSetChange(t *testing.T) {
 	// Verify the re-attachment actually happened at the kernel level: B now
 	// carries the filter, A no longer does.
 	err = nsObj.Do(func(_ ns.NetNS) error {
-		linkB, err := netlink.LinkByName(ifaceB)
+		nB, err := ingressAttachmentCount(ifaceB)
 		if err != nil {
-			return fmt.Errorf("find link %q: %w", ifaceB, err)
+			return fmt.Errorf("count attachments on %q: %w", ifaceB, err)
 		}
-		filtersB, err := netlink.FilterList(linkB, netlink.HANDLE_MIN_INGRESS)
-		if err != nil {
-			return fmt.Errorf("list filters on %q: %w", ifaceB, err)
-		}
-		if len(filtersB) != 1 {
-			return fmt.Errorf("filter count on %q = %d, want 1 (re-attached after the interface-set change)",
-				ifaceB, len(filtersB))
+		if nB != 1 {
+			return fmt.Errorf("attachment count on %q = %d, want 1 (re-attached after the interface-set change)",
+				ifaceB, nB)
 		}
 
-		linkA, err := netlink.LinkByName(ifaceA)
+		nA, err := ingressAttachmentCount(ifaceA)
 		if err != nil {
-			return fmt.Errorf("find link %q: %w", ifaceA, err)
+			return fmt.Errorf("count attachments on %q: %w", ifaceA, err)
 		}
-		filtersA, err := netlink.FilterList(linkA, netlink.HANDLE_MIN_INGRESS)
-		if err != nil {
-			return fmt.Errorf("list filters on %q: %w", ifaceA, err)
-		}
-		if len(filtersA) != 0 {
-			return fmt.Errorf("filter count on %q = %d, want 0 (detached after dropping out of the resolved set)",
-				ifaceA, len(filtersA))
+		if nA != 0 {
+			return fmt.Errorf("attachment count on %q = %d, want 0 (detached after dropping out of the resolved set)",
+				ifaceA, nA)
 		}
 		return nil
 	})
@@ -512,22 +504,24 @@ func TestWatch_HealsExternallyClearedFilterWithoutSetChange(t *testing.T) {
 			return fmt.Errorf("initial attach to %q: %w", ifaceA, err)
 		}
 
-		// Simulate the external drift: clear the filter kernel-side without
-		// going through this package's own Detach, so Watch's internal
-		// bookkeeping still believes ifaceA is attached.
-		link, err := netlink.LinkByName(ifaceA)
+		// Simulate the external drift: clear the attachment kernel-side
+		// without going through this package's own Detach, so Watch's
+		// internal bookkeeping still believes ifaceA is attached.
+		n, err := ingressAttachmentCount(ifaceA)
 		if err != nil {
-			return fmt.Errorf("find link %q: %w", ifaceA, err)
+			return fmt.Errorf("count attachments on %q: %w", ifaceA, err)
 		}
-		filters, err := netlink.FilterList(link, netlink.HANDLE_MIN_INGRESS)
-		if err != nil {
-			return fmt.Errorf("list filters on %q: %w", ifaceA, err)
+		if n != 1 {
+			return fmt.Errorf("attachment count on %q = %d, want 1 before simulated drift", ifaceA, n)
 		}
-		if len(filters) != 1 {
-			return fmt.Errorf("filter count on %q = %d, want 1 before simulated drift", ifaceA, len(filters))
+		if err := clearIngressAttachment(ifaceA); err != nil {
+			return fmt.Errorf("simulate external clear on %q: %w", ifaceA, err)
 		}
-		if err := netlink.FilterDel(filters[0]); err != nil {
-			return fmt.Errorf("simulate external filter clear on %q: %w", ifaceA, err)
+		if n, err = ingressAttachmentCount(ifaceA); err != nil {
+			return fmt.Errorf("count attachments on %q after simulated drift: %w", ifaceA, err)
+		}
+		if n != 0 {
+			return fmt.Errorf("attachment count on %q after simulated drift = %d, want 0", ifaceA, n)
 		}
 
 		trigger := make(chan struct{}, 1)
@@ -565,18 +559,14 @@ func TestWatch_HealsExternallyClearedFilterWithoutSetChange(t *testing.T) {
 	}
 
 	err = nsObj.Do(func(_ ns.NetNS) error {
-		link, err := netlink.LinkByName(ifaceA)
+		n, err := ingressAttachmentCount(ifaceA)
 		if err != nil {
-			return fmt.Errorf("find link %q: %w", ifaceA, err)
+			return fmt.Errorf("count attachments on %q: %w", ifaceA, err)
 		}
-		filters, err := netlink.FilterList(link, netlink.HANDLE_MIN_INGRESS)
-		if err != nil {
-			return fmt.Errorf("list filters on %q: %w", ifaceA, err)
-		}
-		if len(filters) != 1 {
+		if n != 1 {
 			return fmt.Errorf(
-				"filter count on %q = %d, want 1 (self-healed after external drift, with no interface-set change)",
-				ifaceA, len(filters))
+				"attachment count on %q = %d, want 1 (self-healed after external drift, with no interface-set change)",
+				ifaceA, n)
 		}
 		return nil
 	})
@@ -637,19 +627,21 @@ func TestWatch_HealsExternallyClearedFilterViaWatcherReconcile(t *testing.T) {
 		}
 
 		// Simulate the external drift, same as the netlink-event variant.
-		link, err := netlink.LinkByName(ifaceA)
+		n, err := ingressAttachmentCount(ifaceA)
 		if err != nil {
-			return fmt.Errorf("find link %q: %w", ifaceA, err)
+			return fmt.Errorf("count attachments on %q: %w", ifaceA, err)
 		}
-		filters, err := netlink.FilterList(link, netlink.HANDLE_MIN_INGRESS)
-		if err != nil {
-			return fmt.Errorf("list filters on %q: %w", ifaceA, err)
+		if n != 1 {
+			return fmt.Errorf("attachment count on %q = %d, want 1 before simulated drift", ifaceA, n)
 		}
-		if len(filters) != 1 {
-			return fmt.Errorf("filter count on %q = %d, want 1 before simulated drift", ifaceA, len(filters))
+		if err := clearIngressAttachment(ifaceA); err != nil {
+			return fmt.Errorf("simulate external clear on %q: %w", ifaceA, err)
 		}
-		if err := netlink.FilterDel(filters[0]); err != nil {
-			return fmt.Errorf("simulate external filter clear on %q: %w", ifaceA, err)
+		if n, err = ingressAttachmentCount(ifaceA); err != nil {
+			return fmt.Errorf("count attachments on %q after simulated drift: %w", ifaceA, err)
+		}
+		if n != 0 {
+			return fmt.Errorf("attachment count on %q after simulated drift = %d, want 0", ifaceA, n)
 		}
 
 		resolveInterfacesFn = func() ([]string, error) { return []string{ifaceA}, nil }
@@ -687,18 +679,14 @@ func TestWatch_HealsExternallyClearedFilterViaWatcherReconcile(t *testing.T) {
 	}
 
 	err = nsObj.Do(func(_ ns.NetNS) error {
-		link, err := netlink.LinkByName(ifaceA)
+		n, err := ingressAttachmentCount(ifaceA)
 		if err != nil {
-			return fmt.Errorf("find link %q: %w", ifaceA, err)
+			return fmt.Errorf("count attachments on %q: %w", ifaceA, err)
 		}
-		filters, err := netlink.FilterList(link, netlink.HANDLE_MIN_INGRESS)
-		if err != nil {
-			return fmt.Errorf("list filters on %q: %w", ifaceA, err)
-		}
-		if len(filters) != 1 {
+		if n != 1 {
 			return fmt.Errorf(
-				"filter count on %q = %d, want 1 (self-healed via Watcher.Reconcile(), with no netlink event at all)",
-				ifaceA, len(filters))
+				"attachment count on %q = %d, want 1 (self-healed via Watcher.Reconcile(), with no netlink event at all)",
+				ifaceA, n)
 		}
 		return nil
 	})

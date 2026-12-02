@@ -546,8 +546,9 @@ func reconcile(program *ebpf.Program, current, next map[string]struct{}) map[str
 		result[name] = struct{}{}
 	}
 
+	sweepIngressLinks()
 	for name := range next {
-		if err := attachOne(program, name, filterName, netlink.HANDLE_MIN_INGRESS); err != nil {
+		if err := attachIngressOne(program, name); err != nil {
 			slog.Warn("attach: failed to (re)attach resolved interface, will retry on next re-evaluation",
 				"interface", name, "err", err)
 			delete(result, name)

@@ -350,13 +350,13 @@ func HasDeliver(ifaceName string) (bool, error) {
 }
 
 // Attach attaches program to the ingress hook of each named interface, through a
-// clsact qdisc and a direct-action BPF filter, creating the qdisc if it does not
-// exist.
+// pinned tcx link at the head of the tcx chain, or through a clsact qdisc and a
+// direct-action BPF filter on a kernel without tcx. tcx.go says why.
 //
-// Re-running against an interface that already carries this package's filter
-// replaces it rather than stacking a duplicate, so repeated calls are
-// idempotent. Every interface is attempted even if one fails, and the failures
-// are joined and returned together.
+// Re-running against an interface that already carries this package's link or
+// filter updates it in place rather than stacking a duplicate, so repeated
+// calls are idempotent. Every interface is attempted even if one fails, and the
+// failures are joined and returned together.
 func Attach(program *ebpf.Program, ifaceNames []string) error {
 	if program == nil {
 		return errors.New("attach: program is nil")
@@ -365,9 +365,10 @@ func Attach(program *ebpf.Program, ifaceNames []string) error {
 		return errors.New("attach: no interfaces to attach to")
 	}
 
+	sweepIngressLinks()
 	var errs []error
 	for _, name := range ifaceNames {
-		if err := attachOne(program, name, filterName, netlink.HANDLE_MIN_INGRESS); err != nil {
+		if err := attachIngressOne(program, name); err != nil {
 			errs = append(errs, fmt.Errorf("interface %q: %w", name, err))
 		}
 	}
@@ -705,10 +706,17 @@ func attachOneAtPriority(program *ebpf.Program, name, tcFilterName string, paren
 		err = fmt.Errorf("find link: %w", err)
 		return err
 	}
+	err = replaceFilter(program, link, tcFilterName, parent, priority, handle)
+	return err
+}
 
-	if err = ensureClsact(link); err != nil {
-		err = fmt.Errorf("ensure clsact qdisc: %w", err)
-		return err
+// replaceFilter attaches program to link as the direct-action filter
+// tcFilterName, creating the clsact qdisc if needed. Unlike attachOneAtPriority
+// it reports nothing to the attach hook, for callers that report on their own.
+func replaceFilter(program *ebpf.Program, link netlink.Link, tcFilterName string, parent uint32,
+	priority uint16, handle uint32) error {
+	if err := ensureClsact(link); err != nil {
+		return fmt.Errorf("ensure clsact qdisc: %w", err)
 	}
 
 	filter := &netlink.BpfFilter{
@@ -723,63 +731,67 @@ func attachOneAtPriority(program *ebpf.Program, name, tcFilterName string, paren
 		Name:         tcFilterName,
 		DirectAction: true,
 	}
-	if err = filterReplaceFn(filter); err != nil {
-		err = fmt.Errorf("attach tc-bpf filter: %w", err)
-		return err
+	if err := filterReplaceFn(filter); err != nil {
+		return fmt.Errorf("attach tc-bpf filter: %w", err)
 	}
 	return nil
 }
 
-// Detach removes this package's ingress filter from each named interface,
-// leaving the clsact qdisc in place since another filter or a future attach may
-// still need it.
+// Detach removes this package's ingress tcx link and filter from each named
+// interface, leaving the clsact qdisc in place since another filter or a future
+// attach may still need it.
 //
-// An interface that already lacks the filter, or no longer exists at all, is not
-// an error: the watch loop detaches interfaces that just left the resolved set,
+// An interface that already lacks both, or no longer exists at all, is not an
+// error: the watch loop detaches interfaces that just left the resolved set,
 // by which time one may already be gone. Every interface is attempted even if
 // one fails, and the failures are joined and returned together.
 func Detach(ifaceNames []string) error {
 	var errs []error
 	for _, name := range ifaceNames {
-		if err := detachOne(name, filterName, netlink.HANDLE_MIN_INGRESS); err != nil {
+		if err := detachIngressOne(name); err != nil {
 			errs = append(errs, fmt.Errorf("interface %q: %w", name, err))
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// detachOne removes the filter named tcFilterName from one interface's TC hook
-// at parent, if present. Like attachOne it is the choke point every detach path
-// goes through, so instrumenting it here observes every attempt whatever the
-// caller. An interface that already lacks the filter, or no longer exists, is
-// not an error.
-func detachOne(name, tcFilterName string, parent uint32) (err error) {
+// detachIngressOne removes usid_ingress from one interface, whichever way it
+// was attached.
+func detachIngressOne(name string) (err error) {
 	defer func() { detachHook(name, err) }()
+	err = errors.Join(detachIngressLink(name), detachFilter(name, filterName, netlink.HANDLE_MIN_INGRESS))
+	return err
+}
 
+// detachFilter removes the filter named tcFilterName from one interface's TC
+// hook at parent, if present. An interface that already lacks the filter, or no
+// longer exists, is not an error.
+func detachFilter(name, tcFilterName string, parent uint32) error {
 	link, err := netlink.LinkByName(name)
 	if err != nil {
 		var notFound netlink.LinkNotFoundError
 		if errors.As(err, &notFound) {
-			err = nil
 			return nil
 		}
-		err = fmt.Errorf("find link: %w", err)
-		return err
+		return fmt.Errorf("find link: %w", err)
 	}
+	return deleteFilters(link, tcFilterName, parent)
+}
 
-	filters, listErr := netlink.FilterList(link, parent)
-	if listErr != nil {
-		err = fmt.Errorf("list filters: %w", listErr)
-		return err
+// deleteFilters removes every BPF filter named tcFilterName from link's hook at
+// parent. It reports nothing to the detach hook.
+func deleteFilters(link netlink.Link, tcFilterName string, parent uint32) error {
+	filters, err := filterListFn(link, parent)
+	if err != nil {
+		return fmt.Errorf("list filters: %w", err)
 	}
 	for _, f := range filters {
 		bpfFilter, ok := f.(*netlink.BpfFilter)
 		if !ok || bpfFilter.Name != tcFilterName {
 			continue
 		}
-		if delErr := filterDeleteFn(f); delErr != nil {
-			err = fmt.Errorf("delete tc-bpf filter: %w", delErr)
-			return err
+		if err := filterDeleteFn(f); err != nil {
+			return fmt.Errorf("delete tc-bpf filter: %w", err)
 		}
 	}
 	return nil
