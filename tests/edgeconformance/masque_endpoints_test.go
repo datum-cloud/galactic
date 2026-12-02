@@ -528,23 +528,45 @@ func acknowledged(st galacticv1alpha1.MASQUEEndpointInstanceStatus, spec galacti
 }
 
 // waitStatus waits until every pod's instance acknowledges spec on
-// registration name, and returns when it saw that.
+// registration name.
 func (m *managed) waitStatus(t *testing.T, name string, spec galacticv1alpha1.MASQUEEndpointSpec,
-	pods ...*corev1.Pod) time.Time {
+	pods ...*corev1.Pod) {
 	t.Helper()
-	eventually(t, 2*time.Minute, 500*time.Millisecond, fmt.Sprintf("%s revision %d acknowledged by %d instances",
+	m.waitStatusEach(t, name, spec, pods...)
+}
+
+// waitStatusEach waits until every pod's instance acknowledges spec on
+// registration name, and returns, per pod, a time no earlier than that
+// instance's first acknowledgment: the earlier of when the poll first saw
+// it and that entry's heartbeat plus a second. The provider stamps the
+// heartbeat when it writes the entry, truncated to the second.
+func (m *managed) waitStatusEach(t *testing.T, name string, spec galacticv1alpha1.MASQUEEndpointSpec,
+	pods ...*corev1.Pod) []time.Time {
+	t.Helper()
+	acks := make([]time.Time, len(pods))
+	eventually(t, 2*time.Minute, 200*time.Millisecond, fmt.Sprintf("%s revision %d acknowledged by %d instances",
 		name, spec.Revision, len(pods)), func() (bool, error) {
 		sts := m.instances(t, name)
-		for _, p := range pods {
-			if st, ok := sts["ei-"+string(p.UID)]; !ok || !acknowledged(st, spec) {
-				return false, fmt.Errorf("instance on %s: %+v", p.Spec.NodeName, st)
+		seen := time.Now()
+		var waiting error
+		for i, p := range pods {
+			if !acks[i].IsZero() {
+				continue
+			}
+			st, ok := sts["ei-"+string(p.UID)]
+			if !ok || !acknowledged(st, spec) {
+				waiting = fmt.Errorf("instance on %s: %+v", p.Spec.NodeName, st)
+				continue
+			}
+			acks[i] = seen
+			if hb := st.LastHeartbeatTime.Add(time.Second); hb.Before(seen) {
+				acks[i] = hb
 			}
 		}
-		return true, nil
+		return waiting == nil, waiting
 	})
-	seen := time.Now()
 	m.l.record(t, fmt.Sprintf("%s revision %d status", name, spec.Revision), m.endpoint(t, name).Status.Instances)
-	return seen
+	return acks
 }
 
 // rowStaleInstance stops the second instance's process with SIGSTOP,
@@ -660,9 +682,10 @@ func (m *managed) rowDisableEndpoint(t *testing.T) {
 
 // changeWhileForwarding runs an A connector through each instance and a B
 // connector through the first for streamWindow, applies change to endpoint A 5 s in
-// and waits for both instances to acknowledge the new spec. A's requests
-// must end within the window and before the acknowledgment, B's must run
-// the whole window untouched. It returns the new spec.
+// and waits for both instances to acknowledge the new spec. Each A request
+// must end within the window and before its own instance's acknowledgment,
+// not only before the slower instance's, and B's must run the whole window
+// untouched. It returns the new spec.
 func (m *managed) changeWhileForwarding(t *testing.T, label string,
 	change func() galacticv1alpha1.MASQUEEndpointSpec) galacticv1alpha1.MASQUEEndpointSpec {
 	t.Helper()
@@ -684,13 +707,14 @@ func (m *managed) changeWhileForwarding(t *testing.T, label string,
 	time.Sleep(5 * time.Second)
 	changed := wallToBoot(time.Now())
 	spec := change()
-	acked := wallToBoot(m.waitStatus(t, endpointA, spec, m.pods[:]...))
-	l.record(t, label+" acknowledged by both instances after", acked-changed)
+	acks := m.waitStatusEach(t, endpointA, spec, m.pods[:]...)
 	for i, p := range as {
 		evs := p.wait(l, t)
 		rs := echoes(evs, adsts[i])
 		end, early := ended(evs, streamWindow)
 		where := m.pods[i].Spec.NodeName
+		acked := wallToBoot(acks[i])
+		l.record(t, fmt.Sprintf("%s acknowledged by the instance on %s after", label, where), acked-changed)
 		if status(evs) != 200 || len(rs) == 0 {
 			t.Errorf("%s's request on %s before the %s: status %d, %d replies", hostA, where, label, status(evs),
 				len(rs))
