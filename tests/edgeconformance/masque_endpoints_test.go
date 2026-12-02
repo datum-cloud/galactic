@@ -532,41 +532,125 @@ func acknowledged(st galacticv1alpha1.MASQUEEndpointInstanceStatus, spec galacti
 func (m *managed) waitStatus(t *testing.T, name string, spec galacticv1alpha1.MASQUEEndpointSpec,
 	pods ...*corev1.Pod) {
 	t.Helper()
-	m.waitStatusEach(t, name, spec, pods...)
-}
-
-// waitStatusEach waits until every pod's instance acknowledges spec on
-// registration name, and returns, per pod, a time no earlier than that
-// instance's first acknowledgment: the earlier of when the poll first saw
-// it and that entry's heartbeat plus a second. The provider stamps the
-// heartbeat when it writes the entry, truncated to the second.
-func (m *managed) waitStatusEach(t *testing.T, name string, spec galacticv1alpha1.MASQUEEndpointSpec,
-	pods ...*corev1.Pod) []time.Time {
-	t.Helper()
-	acks := make([]time.Time, len(pods))
-	eventually(t, 2*time.Minute, 200*time.Millisecond, fmt.Sprintf("%s revision %d acknowledged by %d instances",
+	eventually(t, 2*time.Minute, 500*time.Millisecond, fmt.Sprintf("%s revision %d acknowledged by %d instances",
 		name, spec.Revision, len(pods)), func() (bool, error) {
 		sts := m.instances(t, name)
-		seen := time.Now()
-		var waiting error
-		for i, p := range pods {
-			if !acks[i].IsZero() {
-				continue
-			}
-			st, ok := sts["ei-"+string(p.UID)]
-			if !ok || !acknowledged(st, spec) {
-				waiting = fmt.Errorf("instance on %s: %+v", p.Spec.NodeName, st)
-				continue
-			}
-			acks[i] = seen
-			if hb := st.LastHeartbeatTime.Add(time.Second); hb.Before(seen) {
-				acks[i] = hb
+		for _, p := range pods {
+			if st, ok := sts["ei-"+string(p.UID)]; !ok || !acknowledged(st, spec) {
+				return false, fmt.Errorf("instance on %s: %+v", p.Spec.NodeName, st)
 			}
 		}
-		return waiting == nil, waiting
+		return true, nil
 	})
 	m.l.record(t, fmt.Sprintf("%s revision %d status", name, spec.Revision), m.endpoint(t, name).Status.Instances)
-	return acks
+}
+
+// ackWindow bounds when an instance decided to acknowledge a spec: no
+// earlier than lo and no later than hi.
+type ackWindow struct{ lo, hi time.Time }
+
+// drain is how a request's end orders against its instance's
+// acknowledgment.
+type drain int
+
+const (
+	// drainedBefore: the request ended before the acknowledgment could
+	// have been decided.
+	drainedBefore drain = iota
+	// drainUnordered: the request ended inside the acknowledgment window,
+	// so the evidence does not order the two.
+	drainUnordered
+	// drainedAfter: the request was still open at the end of its window,
+	// or ended after the acknowledgment had certainly been decided.
+	drainedAfter
+)
+
+// drainOrder orders a request that ended at end (early when it ended
+// before its window ran out) against an acknowledgment decided in [lo, hi].
+// Only an end before lo proves the request drained first.
+func drainOrder(early bool, end, lo, hi time.Duration) drain {
+	switch {
+	case !early || end > hi:
+		return drainedAfter
+	case end >= lo:
+		return drainUnordered
+	default:
+		return drainedBefore
+	}
+}
+
+// watchAcks watches registration name from its current version, runs
+// change, and returns the spec change returned with, per pod, the window
+// of the first status write in which that pod's instance acknowledges it.
+// The watch delivers every write in order, so a later heartbeat refresh
+// cannot stand in for the first acknowledgment. The provider stamps the
+// heartbeat when it decides, truncated to the second (metav1.Time has no
+// finer precision), and cannot decide before change began. So the decision
+// lies between the later of the heartbeat and changed, and the earlier of
+// the heartbeat plus a second and the watch's delivery of the write.
+func (m *managed) watchAcks(t *testing.T, name string, changed time.Time,
+	change func() galacticv1alpha1.MASQUEEndpointSpec, pods ...*corev1.Pod) (
+	galacticv1alpha1.MASQUEEndpointSpec, []ackWindow) {
+	t.Helper()
+	wc, err := client.NewWithWatch(m.l.rest, client.Options{Scheme: m.l.scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	w, err := wc.Watch(ctx, &galacticv1alpha1.MASQUEEndpointList{}, &client.ListOptions{Namespace: svcNS,
+		Raw: &metav1.ListOptions{FieldSelector: "metadata.name=" + name,
+			ResourceVersion: m.endpoint(t, name).ResourceVersion}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
+	type delivery struct {
+		at time.Time
+		e  *galacticv1alpha1.MASQUEEndpoint
+	}
+	// Stamp each write as it arrives, while change and the loop below run.
+	deliveries := make(chan delivery, 256)
+	go func() {
+		defer close(deliveries)
+		for ev := range w.ResultChan() {
+			e, ok := ev.Object.(*galacticv1alpha1.MASQUEEndpoint)
+			if !ok {
+				continue
+			}
+			select {
+			case deliveries <- delivery{time.Now(), e}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	spec := change()
+	acks := make([]ackWindow, len(pods))
+	for left := len(pods); left > 0; {
+		d, ok := <-deliveries
+		if !ok {
+			t.Fatalf("watch of %s ended before %d instances acknowledged revision %d", name, left, spec.Revision)
+		}
+		for _, st := range d.e.Status.Instances {
+			for i, p := range pods {
+				if !acks[i].hi.IsZero() || st.InstanceName != "ei-"+string(p.UID) || !acknowledged(st, spec) {
+					continue
+				}
+				hb := st.LastHeartbeatTime.Time
+				acks[i] = ackWindow{lo: hb, hi: hb.Add(time.Second)}
+				if changed.After(hb) {
+					acks[i].lo = changed
+				}
+				if d.at.Before(acks[i].hi) {
+					acks[i].hi = d.at
+				}
+				left--
+			}
+		}
+	}
+	m.l.record(t, fmt.Sprintf("%s revision %d status", name, spec.Revision), m.endpoint(t, name).Status.Instances)
+	return spec, acks
 }
 
 // rowStaleInstance stops the second instance's process with SIGSTOP,
@@ -683,9 +767,12 @@ func (m *managed) rowDisableEndpoint(t *testing.T) {
 // changeWhileForwarding runs an A connector through each instance and a B
 // connector through the first for streamWindow, applies change to endpoint A 5 s in
 // and waits for both instances to acknowledge the new spec. Each A request
-// must end within the window and before its own instance's acknowledgment,
-// not only before the slower instance's, and B's must run the whole window
-// untouched. It returns the new spec.
+// must end within the window and no later than its own instance's
+// acknowledgment window. A subtest per instance passes only when the
+// request ended before that window began, which proves it drained first;
+// an end inside the window cannot be ordered against the acknowledgment
+// and skips as inconclusive rather than passing. B's request must run the
+// whole window untouched. It returns the new spec.
 func (m *managed) changeWhileForwarding(t *testing.T, label string,
 	change func() galacticv1alpha1.MASQUEEndpointSpec) galacticv1alpha1.MASQUEEndpointSpec {
 	t.Helper()
@@ -705,16 +792,17 @@ func (m *managed) changeWhileForwarding(t *testing.T, label string,
 	bdst := l.workloadOn(t, m.b[0].tn, m.pods[0].Spec.NodeName).addr
 	pb := m.endpointStart(t, label+"-b", m.pods[0], hostB, m.b[0], "h3", streamWindow, bdst)
 	time.Sleep(5 * time.Second)
-	changed := wallToBoot(time.Now())
-	spec := change()
-	acks := m.waitStatusEach(t, endpointA, spec, m.pods[:]...)
+	changedWall := time.Now()
+	changed := wallToBoot(changedWall)
+	spec, acks := m.watchAcks(t, endpointA, changedWall, change, m.pods[:]...)
 	for i, p := range as {
 		evs := p.wait(l, t)
 		rs := echoes(evs, adsts[i])
 		end, early := ended(evs, streamWindow)
 		where := m.pods[i].Spec.NodeName
-		acked := wallToBoot(acks[i])
-		l.record(t, fmt.Sprintf("%s acknowledged by the instance on %s after", label, where), acked-changed)
+		lo, hi := wallToBoot(acks[i].lo), wallToBoot(acks[i].hi)
+		l.record(t, fmt.Sprintf("%s acknowledged by the instance on %s between", label, where),
+			fmt.Sprintf("%v and %v", lo-changed, hi-changed))
 		if status(evs) != 200 || len(rs) == 0 {
 			t.Errorf("%s's request on %s before the %s: status %d, %d replies", hostA, where, label, status(evs),
 				len(rs))
@@ -723,11 +811,19 @@ func (m *managed) changeWhileForwarding(t *testing.T, label string,
 		last := rs[len(rs)-1].T
 		l.record(t, fmt.Sprintf("%s's request on %s: last reply and end after the %s", hostA, where, label),
 			fmt.Sprintf("%v %v", last-changed, end-changed))
-		if !early || end > acked || last > acked {
-			t.Errorf("%s's request on %s did not drain before the %s was acknowledged: end %v (early %v), "+
-				"last reply %v, acknowledged %v after the change", hostA, where, label, end-changed, early,
-				last-changed, acked-changed)
-		}
+		t.Run("drained-before-ack-"+where, func(t *testing.T) {
+			switch drainOrder(early, end, lo, hi) {
+			case drainedAfter:
+				t.Errorf("%s's request on %s did not drain before the %s was acknowledged: end %v (early %v), "+
+					"last reply %v, acknowledged by %v after the change", hostA, where, label, end-changed, early,
+					last-changed, hi-changed)
+			case drainUnordered:
+				t.Skipf("inconclusive: %s's request on %s ended %v after the %s, inside its instance's "+
+					"acknowledgment window [%v, %v]; the order is not established", hostA, where, end-changed, label,
+					lo-changed, hi-changed)
+			case drainedBefore:
+			}
+		})
 	}
 	evs := pb.wait(l, t)
 	requireSessionFor(t, hostB+"'s request", evs, streamWindow, 1, m.b[0].issued.Prefix)
@@ -762,5 +858,34 @@ func (m *managed) teardownManaged(t *testing.T) {
 		client.HasLabels{endpoints.FenceLabel}); err == nil && len(fences.Items) > 0 {
 		t.Errorf("%d endpoint fences remain in %s after teardown", len(fences.Items),
 			svcNS)
+	}
+}
+
+// TestDrainOrder checks the drain ordering without a lab. Times are after
+// the change. The acknowledgment is decided at 1.0 s, so its heartbeat
+// reads 1 s and the watch delivers the write at 1.6 s: the window is
+// [1 s, 1.6 s].
+func TestDrainOrder(t *testing.T) {
+	const ms = time.Millisecond
+	lo, hi := 1000*ms, 1600*ms
+	for _, tc := range []struct {
+		name  string
+		early bool
+		end   time.Duration
+		want  drain
+	}{
+		{"ended before the window", true, 900 * ms, drainedBefore},
+		// Acknowledged first, request ended second, observed last: an upper
+		// bound alone would pass this; the order is not established.
+		{"ended after the decision, before delivery", true, 1300 * ms, drainUnordered},
+		{"ended at the window's start", true, lo, drainUnordered},
+		{"ended at the window's end", true, hi, drainUnordered},
+		{"ended after the window", true, 1700 * ms, drainedAfter},
+		{"still open when the window ran out", false, 900 * ms, drainedAfter},
+	} {
+		if got := drainOrder(tc.early, tc.end, lo, hi); got != tc.want {
+			t.Errorf("%s: drainOrder(%v, %v, %v, %v) = %d, want %d", tc.name, tc.early, tc.end, lo, hi, got,
+				tc.want)
+		}
 	}
 }
