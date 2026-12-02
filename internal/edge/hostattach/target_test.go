@@ -360,8 +360,8 @@ func TestTargetProvisioner(t *testing.T) {
 // fixture's to remove. Its cleanup removes the VRF, the workload's host link
 // and the table's routes, and runs after every cleanup registered later, such
 // as releasing the attachment, so it then asserts that none of the fixture's
-// state is left on the node or in pod, apart from the pod VRF, which Release
-// leaves to the pod.
+// state is left on the node or in pod, apart from the pod VRF and its
+// unreachable defaults, which Release leaves to the pod.
 func setupTargetVRF(t *testing.T, pod *Namespace) {
 	t.Helper()
 	left, err := targetLeftovers()
@@ -384,7 +384,12 @@ func setupTargetVRF(t *testing.T, pod *Namespace) {
 			return
 		}
 		if err := pod.do(func() error {
-			left, err = targetLeftovers(targetVRF)
+			links, err := targetLeftovers(targetVRF)
+			if err != nil {
+				return err
+			}
+			routes, err := podTableLeftovers()
+			left = append(links, routes...)
 			return err
 		}); err != nil {
 			t.Errorf("check the pod after teardown: %v", err)
@@ -447,6 +452,40 @@ func targetLeftovers(keep ...string) ([]string, error) {
 		}
 		for _, r := range rules {
 			out = append(out, fmt.Sprintf("rule %s for table %#x", r, targetTable))
+		}
+	}
+	return out, nil
+}
+
+// podTableLeftovers describes, in the calling thread's namespace, every route
+// in podTable through a link other than the pod VRF, and every rule that
+// looks podTable up, in both address families. Release removes the
+// attachment's links and with them every route through them; the pod VRF and
+// its unreachable defaults stay with the pod and are not reported.
+func podTableLeftovers() ([]string, error) {
+	vrfIndex := 0
+	if l, err := netlink.LinkByName(targetVRF); err == nil {
+		vrfIndex = l.Attrs().Index
+	} else if !linkMissing(err) {
+		return nil, fmt.Errorf("look up the pod VRF %q: %w", targetVRF, err)
+	}
+	var out []string
+	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
+		routes, err := netlink.RouteListFiltered(family, &netlink.Route{Table: podTable}, netlink.RT_FILTER_TABLE)
+		if err != nil {
+			return nil, fmt.Errorf("list routes in pod table %d: %w", podTable, err)
+		}
+		for _, r := range routes {
+			if r.LinkIndex != 0 && r.LinkIndex != vrfIndex {
+				out = append(out, fmt.Sprintf("route %s via link %d in pod table %d", r.Dst, r.LinkIndex, podTable))
+			}
+		}
+		rules, err := netlink.RuleListFiltered(family, &netlink.Rule{Table: podTable}, netlink.RT_FILTER_TABLE)
+		if err != nil {
+			return nil, fmt.Errorf("list rules for pod table %d: %w", podTable, err)
+		}
+		for _, r := range rules {
+			out = append(out, fmt.Sprintf("rule %s for pod table %d", r, podTable))
 		}
 	}
 	return out, nil
