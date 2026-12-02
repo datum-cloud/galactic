@@ -134,6 +134,62 @@ func TestUplinkIndexesServesTheCacheUntilItExpires(t *testing.T) {
 	}
 }
 
+// recordWatchedUplinks records names as a running Watch loop's attached set
+// for the length of the test.
+func recordWatchedUplinks(t *testing.T, names ...string) {
+	t.Helper()
+	setWatchedUplinks(names)
+	t.Cleanup(func() { setWatchedUplinks(nil) })
+}
+
+// TestUplinkIndexesKeepsAHeldUplink reproduces #1570: an uplink the watch loop
+// keeps attached through its hold-down, while its BGP routes are reinstalled,
+// is missing from ResolveInterfaces. Every egress shard reached over it was
+// rejected, and every shard group published with no alive member.
+func TestUplinkIndexesKeepsAHeldUplink(t *testing.T) {
+	stubUplinkLinks(t, testIfaceEth1, map[string]int{testIfaceEth1: 1060, testIfaceEth2: 1061})
+	recordWatchedUplinks(t, testIfaceEth1, testIfaceEth2)
+
+	got, err := UplinkIndexes()
+	if err != nil {
+		t.Fatalf("UplinkIndexes() = %v, want success", err)
+	}
+	for _, want := range []int{1060, 1061} {
+		if _, ok := got[want]; !ok {
+			t.Errorf("UplinkIndexes() = %v, want it to contain ifindex %d", got, want)
+		}
+	}
+
+	// Once no loop holds it, the resolved set alone decides again.
+	setWatchedUplinks(nil)
+	got, err = UplinkIndexes()
+	if err != nil {
+		t.Fatalf("UplinkIndexes() after the record cleared = %v, want success", err)
+	}
+	if _, ok := got[1061]; ok {
+		t.Errorf("UplinkIndexes() = %v, want ifindex 1061 gone once no watch loop holds it", got)
+	}
+}
+
+// TestUplinkIndexesFallsBackToTheWatchedSet covers a resolution that fails
+// outright while a watch loop runs: the attached set still names the links
+// the datapath forwards on.
+func TestUplinkIndexesFallsBackToTheWatchedSet(t *testing.T) {
+	stubUplinkLinks(t, " ", map[string]int{testIfaceEth1: 1060})
+	if _, err := UplinkIndexes(); err == nil {
+		t.Fatal("UplinkIndexes() with a malformed override and no watch loop = nil error, want a failure")
+	}
+
+	recordWatchedUplinks(t, testIfaceEth1)
+	got, err := UplinkIndexes()
+	if err != nil {
+		t.Fatalf("UplinkIndexes() = %v, want the watched set", err)
+	}
+	if _, ok := got[1060]; !ok || len(got) != 1 {
+		t.Errorf("UplinkIndexes() = %v, want only ifindex 1060", got)
+	}
+}
+
 func TestInvalidateUplinkIndexesForcesAFreshResolve(t *testing.T) {
 	stubUplinkLinks(t, testIfaceEth1, map[string]int{testIfaceEth1: 1060})
 
