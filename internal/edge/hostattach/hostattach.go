@@ -180,10 +180,14 @@ func (a Attachment) validate() error {
 // sandbox replaced during provisioning is reported rather than silently
 // half-configured; the handles pin the original namespaces, so no change can
 // land in the replacement. An unstamped host link requires proof of its actual
-// peer namespace before adoption. On later failure the owned host link is disabled
-// and remains discoverable for retry or release. Callers must persist authorized
-// intent before Provision; a crash before stamping requires that intent and the
-// actual peer namespace to recover, never inference from an unstamped link name.
+// peer namespace before adoption. On later failure the owned host link remains
+// discoverable for retry or release. It is disabled unless it was already up
+// and stamped with a.ID when the call began, so a failed repair of a live
+// attachment returns the error without taking its link down. A failed removal
+// of a stray route or address, and a failed register, disable it even then.
+// Callers must persist authorized intent before Provision; a crash before
+// stamping requires that intent and the actual peer namespace to recover,
+// never inference from an unstamped link name.
 func Provision(host, pod *Namespace, a Attachment) (Result, error) {
 	return ProvisionRegistered(host, pod, a, nil)
 }
@@ -194,7 +198,7 @@ func Provision(host, pod *Namespace, a Attachment) (Result, error) {
 // register installs on it, such as the node's datapath and its traffic policy
 // enforcement, is in place before the first packet. A link that is already up
 // stays up while register runs. If register fails, Provision fails and the
-// host link is left down.
+// host link is left down, even one that was live when the call began.
 func ProvisionRegistered(host, pod *Namespace, a Attachment, register func(Result) error,
 ) (result Result, provisionErr error) {
 	if err := a.validate(); err != nil {
@@ -225,9 +229,20 @@ func ProvisionRegistered(host, pod *Namespace, a Attachment, register func(Resul
 	if err != nil {
 		return Result{}, err
 	}
+	// hostLink holds the attributes read before this call changed anything: a
+	// link that was up and already stamped with this ID was carrying the
+	// attachment's traffic when the call began.
+	live := hostLink.Attrs().Flags&net.FlagUp != 0 && hostLink.Attrs().Alias == ownerAlias(a.ID)
 	// A partial attempt is discoverable by alias but must not remain active.
+	// A failed repair of a live attachment leaves its link up instead: taking
+	// it down would turn a transient failure in one step into an outage of
+	// traffic the rest of its state still carries, and the caller retries.
+	// A fail-closed step is the exception, a failed register, whose
+	// enforcement may not be in place, or a failed prune, whose stray route or
+	// address forwards past the datapath: unchecked traffic is worse than an
+	// outage.
 	defer func() {
-		if provisionErr == nil {
+		if provisionErr == nil || (live && !isFailClosed(provisionErr)) {
 			return
 		}
 		current, err := hostH.LinkByName(a.HostLink)
@@ -246,7 +261,10 @@ func ProvisionRegistered(host, pod *Namespace, a Attachment, register func(Resul
 		if register == nil {
 			return nil
 		}
-		return register(res)
+		if err := register(res); err != nil {
+			return failClosed(err)
+		}
+		return nil
 	}
 	if err := configureHostLink(hostH, hostLink, a, hostTable, podLink.Attrs().HardwareAddr, beforeUp); err != nil {
 		return Result{}, err

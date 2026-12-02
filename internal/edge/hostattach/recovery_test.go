@@ -260,7 +260,8 @@ func TestPrefixRemovalAndPartialRecovery(t *testing.T) {
 	if err := Release(hostH, podH, a); err != nil {
 		t.Fatal(err)
 	}
-	// Force failure after the host path has been configured.
+	// Force failure after the host path has been configured. The attachment
+	// was released, so this provisions a new one, whose link must stay down.
 	pod.do(t, func() error { return netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: a.TUN.Name}}) })
 	if _, err := Provision(hostH, podH, a); !errors.Is(err, ErrNotOwned) {
 		t.Fatalf("partial setup = %v", err)
@@ -291,6 +292,226 @@ func TestPrefixRemovalAndPartialRecovery(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("released host link still inventoried: %+v", entries)
+	}
+}
+
+// errInjected is the failure a test injects into a provisioning step.
+var errInjected = errors.New("injected failure")
+
+// hostLinkUp reports whether the host link name is administratively up.
+func hostLinkUp(t *testing.T, host testNS, name string) bool {
+	t.Helper()
+	var up bool
+	host.do(t, func() error {
+		link, err := netlink.LinkByName(name)
+		if err != nil {
+			return err
+		}
+		up = link.Attrs().Flags&net.FlagUp != 0
+		return nil
+	})
+	return up
+}
+
+// repairAttachment is a packet-access attachment with documentation-prefix
+// addresses, for the failed-repair tests.
+func repairAttachment() Attachment {
+	return Attachment{ID: "repair", HostVRF: vrfA, HostLink: "repair-h", PodVRF: "repair-vrf",
+		MTU: 1500, PodTable: 100, PodLink: "repair-p", PodIndex: 42,
+		Address:  netip.MustParseAddr("2001:db8:aa::9"),
+		Prefixes: []netip.Prefix{netip.MustParsePrefix("2001:db8:5::/96")},
+		TUN:      &TUN{Name: "repair-tun", Owner: uint32(os.Getuid()), Group: uint32(os.Getgid())}}
+}
+
+// TestFailedRepairKeepsLiveLinkUp provisions an attachment that carries a
+// workload's connections, then fails a repair of it. The repair returns the
+// error. A failed host-state step leaves the link up and carrying traffic. A
+// failed register, which may leave enforcement missing, and a failed prune,
+// which leaves a stray route forwarding past the datapath, take it down. A
+// later repair succeeds, the attachment reads back clean and traffic passes.
+func TestFailedRepairKeepsLiveLinkUp(t *testing.T) {
+	requireRoot(t)
+	host := newHost(t, vpcA)
+	hostH := host.open(t)
+	wl := newWorkload(t, host, vrfA, "repair-wl", "2001:db8:10::10")
+	pod := newPod(t, host, "mgmt-repair", 1)
+	podH := pod.open(t)
+	a := repairAttachment()
+	res, err := Provision(hostH, podH, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realDelete := deleteRoute
+	t.Cleanup(func() { deleteRoute = realDelete })
+	serveIdentity(t, pod, a.PodVRF, podPort, "repair-pod")
+	dst := netip.AddrPortFrom(a.Address, podPort)
+	expectIdentity(t, wl, "", dst, "repair-pod")
+
+	for _, tc := range []struct {
+		name    string
+		inject  func()
+		repair  func() error
+		want    error
+		wantUp  bool
+		recover func()
+	}{
+		{
+			name:   "RegisterFails",
+			inject: func() {},
+			repair: func() error {
+				_, err := ProvisionRegistered(hostH, podH, a, func(Result) error { return errInjected })
+				return err
+			},
+			want:    errInjected,
+			wantUp:  false,
+			recover: func() {},
+		},
+		{
+			// A stray route through the host link that the repair fails to
+			// remove.
+			name: "PruneFails",
+			inject: func() {
+				host.do(t, func() error {
+					return netlink.RouteAdd(&netlink.Route{LinkIndex: res.HostIndex, Table: int(res.HostTable),
+						Dst: ip6Net("2001:db8:dead::/64")})
+				})
+				deleteRoute = func(*netlink.Handle, *netlink.Route) error { return errInjected }
+			},
+			repair: func() error {
+				_, err := Provision(hostH, podH, a)
+				return err
+			},
+			want:    errInjected,
+			wantUp:  false,
+			recover: func() { deleteRoute = realDelete },
+		},
+		{
+			// The fault TestPrefixRemovalAndPartialRecovery injects into a new
+			// attachment, here under a live one.
+			name: "ForeignLinkAtTUNName",
+			inject: func() {
+				pod.do(t, func() error {
+					tun, err := netlink.LinkByName(a.TUN.Name)
+					if err != nil {
+						return err
+					}
+					if err := netlink.LinkDel(tun); err != nil {
+						return err
+					}
+					return netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: a.TUN.Name}})
+				})
+			},
+			repair: func() error {
+				_, err := Provision(hostH, podH, a)
+				return err
+			},
+			want:   ErrNotOwned,
+			wantUp: true,
+			recover: func() {
+				pod.do(t, func() error {
+					dummy, err := netlink.LinkByName(a.TUN.Name)
+					if err != nil {
+						return err
+					}
+					return netlink.LinkDel(dummy)
+				})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.inject()
+			err := tc.repair()
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("failed repair = %v, want %v", err, tc.want)
+			}
+			if up := hostLinkUp(t, host, a.HostLink); up != tc.wantUp {
+				t.Fatalf("host link up after the failed repair = %t, want %t", up, tc.wantUp)
+			}
+			if tc.wantUp {
+				expectIdentity(t, wl, "", dst, "repair-pod")
+			} else if _, err := dialIdentity(wl, "", dst); err == nil {
+				t.Fatal("traffic reached the attachment after its registration failed")
+			}
+
+			tc.recover()
+			if _, err := Provision(hostH, podH, a); err != nil {
+				t.Fatalf("repair after the fault cleared: %v", err)
+			}
+			if err := Readback(hostH, podH, a); err != nil {
+				t.Fatalf("readback after repair = %v", err)
+			}
+			expectIdentity(t, wl, "", dst, "repair-pod")
+		})
+	}
+}
+
+// TestFailedProvisionLeavesNewLinkDown fails provisioning a new attachment,
+// and then a retry of the partial one it left: each leaves the stamped host
+// link down and inventoried. A retry without the fault brings it up.
+func TestFailedProvisionLeavesNewLinkDown(t *testing.T) {
+	requireRoot(t)
+	host := newHost(t, vpcA)
+	hostH := host.open(t)
+	pod := newTestNS(t)
+	podH := pod.open(t)
+	a := repairAttachment()
+	for _, attempt := range []string{"new", "retry of the partial attachment"} {
+		_, err := ProvisionRegistered(hostH, podH, a, func(Result) error { return errInjected })
+		if !errors.Is(err, errInjected) {
+			t.Fatalf("%s: provision = %v, want the injected failure", attempt, err)
+		}
+		if hostLinkUp(t, host, a.HostLink) {
+			t.Fatalf("%s: a failed provision left the host link up", attempt)
+		}
+		if entries, err := List(hostH); err != nil || len(entries) != 1 || entries[0].ID != a.ID {
+			t.Fatalf("%s: inventory = %+v, %v", attempt, entries, err)
+		}
+	}
+	if _, err := Provision(hostH, podH, a); err != nil {
+		t.Fatalf("provision without the fault: %v", err)
+	}
+	if !hostLinkUp(t, host, a.HostLink) {
+		t.Fatal("provisioned host link is down")
+	}
+}
+
+// TestUnstampedUpLinkGoesDownOnFailure fails provisioning over a verified
+// pair whose host link is up but carries no owner stamp, as after a crash
+// before stamping. Up alone does not make the link live, so the failure takes
+// it down.
+func TestUnstampedUpLinkGoesDownOnFailure(t *testing.T) {
+	requireRoot(t)
+	host := newHost(t, vpcA)
+	hostH := host.open(t)
+	pod := newTestNS(t)
+	podH := pod.open(t)
+	a := repairAttachment()
+	pod.do(t, func() error {
+		if err := netlink.LinkAdd(&netlink.Veth{
+			LinkAttrs: netlink.LinkAttrs{Name: a.PodLink, Index: a.PodIndex},
+			PeerName:  a.HostLink, PeerNamespace: netlink.NsFd(int(host.Fd())),
+		}); err != nil {
+			return err
+		}
+		// A foreign device at the TUN's name fails the provision after the
+		// host link is configured, with a refusal that is not fail-closed.
+		return netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: a.TUN.Name}})
+	})
+	host.do(t, func() error {
+		link, err := netlink.LinkByName(a.HostLink)
+		if err != nil {
+			return err
+		}
+		return netlink.LinkSetUp(link)
+	})
+	if !hostLinkUp(t, host, a.HostLink) {
+		t.Fatal("precondition: unstamped host link is down")
+	}
+	if _, err := Provision(hostH, podH, a); !errors.Is(err, ErrNotOwned) {
+		t.Fatalf("provision with a foreign device at the TUN's name = %v, want ErrNotOwned", err)
+	}
+	if hostLinkUp(t, host, a.HostLink) {
+		t.Fatal("a failed provision left an up but unstamped host link up")
 	}
 }
 
