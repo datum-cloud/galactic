@@ -67,6 +67,9 @@ roles:
     - galactic.datumapis.com/bgpvrfinstances:get
     - galactic.datumapis.com/bgpvrfinstances:list
     - galactic.datumapis.com/bgpvrfinstances:watch
+    - galactic.datumapis.com/edgelisteners:get
+    - galactic.datumapis.com/edgelisteners:list
+    - galactic.datumapis.com/edgelisteners:watch
     - galactic.datumapis.com/networkgateways/status:get
     - galactic.datumapis.com/networkgateways/status:patch
     - galactic.datumapis.com/networkgateways/status:update
@@ -185,6 +188,9 @@ roles:
     - galactic.datumapis.com/edgeattachments:get
     - galactic.datumapis.com/edgeattachments:list
     - galactic.datumapis.com/edgeattachments:watch
+    - galactic.datumapis.com/edgelisteners:get
+    - galactic.datumapis.com/edgelisteners:list
+    - galactic.datumapis.com/edgelisteners:watch
     - galactic.datumapis.com/edgeservices:get
     - galactic.datumapis.com/edgeservices:list
     - galactic.datumapis.com/edgeservices:watch
