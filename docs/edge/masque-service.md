@@ -172,9 +172,9 @@ fresh heartbeat (at most ten seconds) strictly after both instance creation and
 Lease `spec.acquireTime`, and a live same-name Lease owned by that instance.
 The provider preserves acquisition time on renewal and changes it on takeover.
 `instanceName` is the EdgeInstance object name, `ei-<pod UID>`, so status
-exposes each provider pod's UID. This is an accepted exposure: the name is the
-key readiness consumers use to find the instance and its Lease, and a pod UID
-grants no access. Status copies no other UIDs, and the runtime privately checks
+exposes each provider pod's UID. This is an accepted exposure: the name matches
+the EdgeInstance and its same-name Lease that readiness consumers check, and a
+pod UID grants no access. Status copies no other UIDs, and the runtime privately checks
 object incarnations again before publishing the acknowledgment. Lease boot-clock annotations are not
 wall timestamps; remote readers can use renewal time/duration and released
 state as a liveness check but must not replace the runtime lease gate. New pods
