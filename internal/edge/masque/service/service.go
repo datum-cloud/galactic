@@ -229,9 +229,13 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		runErr <- err
 	}
-	// The listener attachment stops taking new flows first. Sessions then
-	// end before the routes, attachments and lease are released.
+	// The listener attachment stops taking new flows first. The server then
+	// closes while the listener's sockets are still open, so every client
+	// receives a close rather than waiting for its idle timeout, and each
+	// request that ends retires its grant. Sessions end before the routes,
+	// attachments and lease are released.
 	listening.Store(false)
+	a.BeginShutdown()
 	t.stop()
 	_ = srv.Close()
 	cancelRun()
@@ -323,7 +327,8 @@ func (t *transports) start(ctx context.Context) {
 }
 
 // stop reports the listener attachment not Ready, so gateways send it no new
-// flows, and closes its sockets. Call it before the server closes.
+// flows, then closes the server and, after it, the listener's sockets, so
+// that the server can still send its clients a close on them.
 func (t *transports) stop() {
 	if t.l == nil {
 		return

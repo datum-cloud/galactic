@@ -99,6 +99,8 @@ type harness struct {
 	authorize func(context.Context) error
 	// retired holds the connectors whose grants were retired.
 	retired map[string]bool
+	// retireErr, when set, fails every Retire after recording it.
+	retireErr error
 	// beforeStart, when set, runs on the adapter before it starts.
 	beforeStart func(*Adapter)
 }
@@ -303,6 +305,9 @@ func (h *harness) Retire(_ context.Context, g Grant) error {
 	h.record("retired " + g.Connector)
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.retireErr != nil {
+		return h.retireErr
+	}
 	if h.retired == nil {
 		h.retired = map[string]bool{}
 	}
@@ -1296,11 +1301,112 @@ func TestShutdownReleasesInOrder(t *testing.T) {
 	h.mu.Lock()
 	calls := strings.Join(h.calls, ", ")
 	h.mu.Unlock()
-	if want := "claim released, attachment deleted, lease released"; calls != want {
+	if want := "claim released, retired a1, attachment deleted, lease released"; calls != want {
 		t.Fatalf("shutdown did %q, want %q", calls, want)
 	}
-	if _, err := h.a.Admit(context.Background(), credA1, testVPCName); !errors.Is(err, ErrUnavailable) {
+	// a1's grant is retired now; a2's is not, so the adapter's own refusal
+	// is what answers.
+	if _, err := h.a.Admit(context.Background(), "cred-a2", testVPCName); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("Admit after shutdown = %v", err)
+	}
+}
+
+// retiredCounts returns how often each connector's grant was retired.
+func (h *harness) retiredCounts() map[string]int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	retired := map[string]int{}
+	for _, c := range h.calls {
+		if connector, ok := strings.CutPrefix(c, "retired "); ok {
+			retired[connector]++
+		}
+	}
+	return retired
+}
+
+// TestShutdownRetiresGrants shuts down as the service does: BeginShutdown,
+// then the server closes every connection, which closes each request, then
+// Shutdown. Every connector served retires its grant once, so another
+// provider pod can admit it without waiting for the authority to find the
+// grant unrenewed.
+func TestShutdownRetiresGrants(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	a1 := h.admit(credA1)
+	b := h.admit("cred-b")
+	h.a.BeginShutdown()
+	if err := a1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.a.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if retired := h.retiredCounts(); retired["a1"] != 1 || retired["b"] != 1 || len(retired) != 2 {
+		t.Fatalf("shutdown retired %v, want a1 and b once each", retired)
+	}
+}
+
+// TestRequestEndBeforeShutdownKeepsGrant checks that a request ending in
+// normal service leaves its grant to be renewed by a reconnect.
+func TestRequestEndBeforeShutdownKeepsGrant(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	if err := h.admit(credA1).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if retired := h.retiredCounts(); len(retired) != 0 {
+		t.Fatalf("a request ending in service retired %v", retired)
+	}
+}
+
+// TestShutdownSparesReplacedRequest checks that a request replaced by a
+// newer one of its connector during shutdown does not retire the grant,
+// which the newer request may hold too. The newer one retires it as it ends.
+func TestShutdownSparesReplacedRequest(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	old := h.admit(credA1)
+	serve(old, nil)
+	h.a.BeginShutdown()
+	cur := h.admit(credA1)
+	<-old.(*session).closed
+	if retired := h.retiredCounts(); len(retired) != 0 {
+		t.Fatalf("the replaced request retired %v", retired)
+	}
+	if err := cur.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if retired := h.retiredCounts(); retired["a1"] != 1 || len(retired) != 1 {
+		t.Fatalf("shutdown retired %v, want a1 once", retired)
+	}
+}
+
+// TestShutdownReportsFailedRetirement checks that a grant the authority
+// could not retire is reported, and that shutdown still releases the claim,
+// the attachment and the lease.
+func TestShutdownReportsFailedRetirement(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	l := h.admit(credA1)
+	h.mu.Lock()
+	h.retireErr = errors.New("authority unavailable")
+	h.mu.Unlock()
+	h.a.BeginShutdown()
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	err := h.a.Shutdown(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "retire the grant of connector a1") {
+		t.Fatalf("Shutdown = %v, want the failed retirement reported", err)
+	}
+	h.mu.Lock()
+	calls := strings.Join(h.calls, ", ")
+	h.mu.Unlock()
+	if want := "claim released, retired a1, attachment deleted, lease released"; calls != want {
+		t.Fatalf("shutdown did %q, want %q", calls, want)
 	}
 }
 

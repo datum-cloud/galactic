@@ -60,6 +60,9 @@ const (
 	AnnotationRetired = annotationPrefix + "retired"
 	// AnnotationRetiredAt is when the authorization was retired.
 	AnnotationRetiredAt = annotationPrefix + "retired-at"
+	// AnnotationIssuedAt is when the authority issued the authorization, by
+	// its own clock.
+	AnnotationIssuedAt = annotationPrefix + "issued-at"
 	// AnnotationCell is the cell of the authority that issued it.
 	AnnotationCell = annotationPrefix + "cell"
 
@@ -74,8 +77,9 @@ const (
 	// DefaultIssuerSkew is the issuer clock allowance subtracted from TTL.
 	DefaultIssuerSkew = 2 * time.Second
 	// RetryWindow is how long after it was issued an Authorize call is
-	// accepted. A retired authorization is kept at least this long, so a
-	// retry of the call that issued it finds it and is refused.
+	// accepted. A retired authorization is kept until a retry of the call
+	// that issued it can no longer be accepted, so the retry finds it and is
+	// refused.
 	RetryWindow = 10 * time.Second
 	// maxCallerSkew is how far ahead of the authority's clock a call's
 	// issue time may be.
@@ -402,7 +406,7 @@ func (a *Authority) issue(ctx context.Context, id admission.Identity, r *Record,
 			Annotations: map[string]string{
 				AnnotationAuthorization: auth, AnnotationPod: id.PodUID, AnnotationNonce: nonce,
 				AnnotationRevision: strconv.FormatInt(r.Revision, 10), AnnotationAllocation: e.Allocation,
-				AnnotationCell: a.Cell,
+				AnnotationCell: a.Cell, AnnotationIssuedAt: a.now().UTC().Format(time.RFC3339Nano),
 			},
 		},
 		Spec: galacticv1alpha1.EdgeServiceSpec{
@@ -668,22 +672,49 @@ func (a *Authority) retire(ctx context.Context, s *galacticv1alpha1.EdgeService,
 	return fmt.Errorf("%w: EdgeService %s/%s kept changing", ErrUnavailable, s.Namespace, s.Name)
 }
 
-// reap deletes retired service s once it was retired for RetryWindow and
-// core holds no client pool address for it, conditioned on its UID. It
-// reports whether s is gone.
+// reap deletes retired service s once a retry of the call that issued it
+// no longer needs it (retryDeadline) and core holds no client pool address
+// for it. The delete is conditioned on the UID and resourceVersion read: core
+// records an allocation in the service's status before the node programs the
+// address, and an admission core began before the retirement may still
+// record one after s was read, so a changed service is kept for a later
+// pass. It reports whether s is gone.
 func (a *Authority) reap(ctx context.Context, s *galacticv1alpha1.EdgeService) (bool, error) {
 	if !retired(s) || len(s.Status.Allocations) > 0 {
 		return false, nil
 	}
-	at, err := time.Parse(time.RFC3339Nano, s.Annotations[AnnotationRetiredAt])
-	if err == nil && a.now().Before(at.Add(RetryWindow)) {
+	if a.now().Before(retryDeadline(s)) {
 		return false, nil
 	}
-	err = a.Client.Delete(ctx, s, client.Preconditions{UID: &s.UID})
-	if err != nil && !apierrors.IsNotFound(err) {
+	err := a.Client.Delete(ctx, s, client.Preconditions{UID: &s.UID, ResourceVersion: &s.ResourceVersion})
+	switch {
+	case apierrors.IsConflict(err):
+		return false, nil
+	case err != nil && !apierrors.IsNotFound(err):
 		return false, err
 	}
 	return true, nil
+}
+
+// retryDeadline is how long retired s is kept so that a retry of the
+// Authorize call that issued it finds it: RetryWindow after its retirement,
+// or, when sooner, once the retry can no longer be accepted. A call is
+// accepted only while its issue time is within RetryWindow, and that time is
+// at most maxCallerSkew ahead of the authority's clock when it issued s. An
+// authorization retired long after its issue is therefore not held at all.
+// One issued before AnnotationIssuedAt was recorded is held the full
+// RetryWindow after its retirement.
+func retryDeadline(s *galacticv1alpha1.EdgeService) time.Time {
+	var deadline time.Time
+	if at, err := time.Parse(time.RFC3339Nano, s.Annotations[AnnotationRetiredAt]); err == nil {
+		deadline = at.Add(RetryWindow)
+	}
+	if at, err := time.Parse(time.RFC3339Nano, s.Annotations[AnnotationIssuedAt]); err == nil {
+		if issued := at.Add(RetryWindow + maxCallerSkew); deadline.IsZero() || issued.Before(deadline) {
+			deadline = issued
+		}
+	}
+	return deadline
 }
 
 // Sweep retires every issued authorization whose grant record is gone,

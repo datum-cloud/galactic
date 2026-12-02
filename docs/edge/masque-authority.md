@@ -63,12 +63,12 @@ Answers map to HTTP status as follows. 401 is unauthenticated: an unknown, malfo
 
 ### Retries and replacement
 
-Each `authorize` call carries a random nonce and the time it was first sent. A retry resends both. The authority refuses a call sent more than 10 s ago (`RetryWindow`) or more than 2 s in the future. A retired incarnation is deleted only after `RetryWindow` has passed and core has released every client-pool address it held (`status.allocations` empty). A retry therefore either finds the incarnation it created, or is refused as stale. It never creates a second one.
+Each `authorize` call carries a random nonce and the time it was first sent. A retry resends both. The authority refuses a call sent more than 10 s ago (`RetryWindow`) or more than 2 s in the future. A retired incarnation is kept `RetryWindow` after its retirement, or only until a retry of the call that issued it can no longer be accepted when that is sooner: 12 s after its issue (`RetryWindow` plus the 2 s allowance), by the issue time the authority records in `masque.galactic.datumapis.com/issued-at`. An incarnation retired long after its issue, as at a provider's shutdown, is therefore not held for retries. It is deleted only once core has released every client-pool address it held (`status.allocations` empty), and the delete is conditioned on the resourceVersion read, so an address core records after that read keeps the incarnation for a later pass. A retry therefore either finds the incarnation it created, or is refused as stale. It never creates a second one.
 
 A connector's pool is the same in every incarnation, and core refuses the attachments of the later of two services with overlapping pools. Replacement is therefore sequential:
 
 1. Retire the old incarnation, which ends its forwarding at core and galactic-edge.
-2. Wait for core to release its attachments and for `RetryWindow` to pass.
+2. Wait for core to release its attachments and, unless a retry of its issuing call can no longer be accepted, for `RetryWindow` to pass.
 3. Delete it.
 4. Issue the successor.
 
@@ -82,7 +82,7 @@ Until then, `authorize` answers 503 and the client retries. An incarnation is na
 - its record is at another revision; or
 - it reached `validUntil` less MaxSkew without renewal.
 
-Retired incarnations that core has released are deleted after `RetryWindow`. The provider learns of a revocation from its next `refresh` (403), at most 5 s later. The service's `validUntil` is the backstop if the provider, the authority or the API stalls: no packets 31 s after a committed revocation, or 1 s after credential expiry. Revocation push notifications are not built. Revoking one connector never touches another connector's incarnation, and the shared instance Lease keeps renewing.
+Retired incarnations that core has released are deleted as the retry rule above allows. A provider retires the grants of the requests it ends at shutdown, so a connector it served can be admitted elsewhere without waiting for the sweep. The provider learns of a revocation from its next `refresh` (403), at most 5 s later. The service's `validUntil` is the backstop if the provider, the authority or the API stalls: no packets 31 s after a committed revocation, or 1 s after credential expiry. Revocation push notifications are not built. Revoking one connector never touches another connector's incarnation, and the shared instance Lease keeps renewing.
 
 ## Operator tasks
 

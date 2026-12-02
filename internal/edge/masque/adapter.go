@@ -112,8 +112,14 @@ type Adapter struct {
 	cancelStop context.CancelFunc
 	admitting  sync.WaitGroup
 
+	// retiring is set once shutdown begins: every request that ends from
+	// then on retires its grant.
+	retiring atomic.Bool
+
 	mu      sync.Mutex
 	closing bool
+	// retireErrs holds the retirements that failed during shutdown.
+	retireErrs []error
 	// pending holds the connectors whose request is being prepared.
 	pending map[string]bool
 	// revokeSeq counts Revoke calls and revokedAt holds each connector's
@@ -540,10 +546,13 @@ func (a *Adapter) isClosing() bool {
 // Shutdown stops admitting requests and waits, bounded by ctx, for those
 // still being prepared to give up. It then ends every request, releases the
 // routes, deletes the attachments and releases the lease, in that order, so
-// that nothing is taken over while this pod still forwards. Call it after
-// Run returned and the transports stopped serving.
+// that nothing is taken over while this pod still forwards. Every request
+// that ended since BeginShutdown, or that Shutdown ends, retired its grant;
+// Shutdown reports the retirements that failed. Call it after Run returned
+// and the transports stopped serving.
 func (a *Adapter) Shutdown(ctx context.Context) error {
 	defer untrack(a)
+	a.BeginShutdown()
 	a.mu.Lock()
 	a.closing = true
 	a.mu.Unlock()
@@ -573,6 +582,7 @@ func (a *Adapter) Shutdown(ctx context.Context) error {
 		s.close(ctx)
 	}
 	a.mu.Lock()
+	errs = append(errs, a.retireErrs...)
 	routes := make([]*route, 0, len(a.routes))
 	for _, r := range a.routes {
 		routes = append(routes, r)
@@ -609,6 +619,48 @@ func (a *Adapter) Shutdown(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// BeginShutdown marks the adapter as shutting down. Call it before the
+// transports stop: every request that ends from then on, as the server
+// closes its connections, retires its grant, so the authority releases the
+// connector at once rather than when its sweep finds the authorization
+// unrenewed, and another pod can admit the connector as soon as core
+// revokes what this pod held. Shutdown calls it too.
+func (a *Adapter) BeginShutdown() { a.retiring.Store(true) }
+
+// retireAtShutdown retires the grant g of a request that ended once
+// shutdown has begun, bounded by ctx and refreshTimeout, and records a
+// failure for Shutdown to report. It leaves g alone while a newer request of
+// the connector on this pod is being admitted or is open with the same
+// authorization: the authority renews a pod's authorization in place, so
+// that request may hold g's.
+func (a *Adapter) retireAtShutdown(ctx context.Context, g Grant) {
+	a.mu.Lock()
+	inUse := a.pending[g.Connector]
+	for _, s := range a.sessions {
+		if s.grant.Connector == g.Connector && s.grant.Authorization == g.Authorization {
+			inUse = true
+		}
+	}
+	a.mu.Unlock()
+	if inUse {
+		return
+	}
+	err := ctx.Err()
+	if err == nil {
+		rctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+		err = a.cfg.Authorizer.Retire(rctx, g)
+		cancel()
+	}
+	if err == nil {
+		return
+	}
+	a.log.Warn("could not retire a grant at shutdown", "connector", g.Connector, "serviceUID", g.Service.UID,
+		"error", err)
+	a.mu.Lock()
+	a.retireErrs = append(a.retireErrs, fmt.Errorf("retire the grant of connector %s: %w", g.Connector, err))
+	a.mu.Unlock()
 }
 
 // check ends the requests whose attachment or route is no longer current

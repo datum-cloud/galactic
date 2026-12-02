@@ -45,6 +45,10 @@ type fakeServer struct {
 	failTLS bool
 }
 
+// Close implements ListenerServer. The fake's serve loops end when their
+// sockets close.
+func (s *fakeServer) Close() error { return nil }
+
 func (s *fakeServer) Serve(pc net.PacketConn) error {
 	s.mu.Lock()
 	s.serves++
@@ -108,7 +112,17 @@ type listenerHarness struct {
 
 func newListenerHarness(t *testing.T) *listenerHarness {
 	t.Helper()
+	return newListenerHarnessServing(t, nil)
+}
+
+// newListenerHarnessServing is newListenerHarness whose listener serves
+// with srv, or with the harness's fakeServer when srv is nil.
+func newListenerHarnessServing(t *testing.T, srv ListenerServer) *listenerHarness {
+	t.Helper()
 	lh := &listenerHarness{harness: newHarness(t), srv: &fakeServer{}}
+	if srv == nil {
+		srv = lh.srv
+	}
 	lh.createService()
 	lh.setCore(func(att *galacticv1alpha1.EdgeAttachment) {
 		lh.programmed(att)
@@ -118,7 +132,7 @@ func newListenerHarness(t *testing.T) *listenerHarness {
 	}, lh.accepted)
 	lh.beforeStart = func(a *Adapter) {
 		l, err := NewListener(a, ListenerConfig{Namespace: listenerNS, Name: listenerName, UDPPort: 8443,
-			TCPPort: 8443, Server: lh.srv, Listen: lh.listen})
+			TCPPort: 8443, Server: srv, Listen: lh.listen})
 		if err != nil {
 			t.Fatal(err)
 		}
