@@ -552,8 +552,11 @@ func (a *Adapter) isClosing() bool {
 // routes, deletes the attachments and releases the lease, in that order, so
 // that nothing is taken over while this pod still forwards. Every request
 // that ended since BeginShutdown, or that Shutdown ends, retired its grant;
-// Shutdown reports the retirements that failed. Call it after Run returned
-// and the transports stopped serving.
+// Shutdown reports the retirements that failed. It stops waiting for
+// requests being prepared refreshTimeout before ctx's deadline, so a grant
+// deferred to one of them is still retired. Only a ctx already done, or with
+// less time left than that, leaves such a grant to lapse at its validUntil.
+// Call it after Run returned and the transports stopped serving.
 func (a *Adapter) Shutdown(ctx context.Context) error {
 	defer untrack(a)
 	a.BeginShutdown()
@@ -569,11 +572,16 @@ func (a *Adapter) Shutdown(ctx context.Context) error {
 		a.admitting.Wait()
 		close(admitted)
 	}()
+	wctx, stopWait := ctx, context.CancelFunc(func() {})
+	if deadline, ok := ctx.Deadline(); ok {
+		wctx, stopWait = context.WithDeadline(ctx, deadline.Add(-refreshTimeout))
+	}
 	select {
 	case <-admitted:
-	case <-ctx.Done():
-		errs = append(errs, fmt.Errorf("requests still being admitted: %w", context.Cause(ctx)))
+	case <-wctx.Done():
+		errs = append(errs, fmt.Errorf("requests still being admitted: %w", context.Cause(wctx)))
 	}
+	stopWait()
 	a.mu.Lock()
 	sessions := make([]*session, 0, len(a.sessions))
 	for _, s := range a.sessions {
@@ -653,6 +661,13 @@ func (a *Adapter) retireAtShutdown(ctx context.Context, g Grant) {
 	if held || pending {
 		return
 	}
+	a.retire(ctx, g)
+}
+
+// retire retires g, bounded by ctx and refreshTimeout, and records a failure
+// for Shutdown to report. With ctx already done it records the failure
+// without calling the authority, and g lapses at its validUntil instead.
+func (a *Adapter) retire(ctx context.Context, g Grant) {
 	err := ctx.Err()
 	if err == nil {
 		rctx, cancel := context.WithTimeout(ctx, refreshTimeout)
@@ -699,19 +714,19 @@ func (a *Adapter) admissionDone(connector string) {
 }
 
 // retireDeferred retires every grant still deferred to an admission, as
-// when Shutdown gave up waiting for the admission to end.
+// when Shutdown gave up waiting for the admission to end. It retires a grant
+// even while its admission still holds the reservation: admission has
+// stopped, and whatever request that admission registers ends with the pod.
 func (a *Adapter) retireDeferred(ctx context.Context) {
 	a.mu.Lock()
 	grants := make([]Grant, 0, len(a.deferred))
 	for c, g := range a.deferred {
-		if !a.pending[c] {
-			grants = append(grants, g)
-			delete(a.deferred, c)
-		}
+		grants = append(grants, g)
+		delete(a.deferred, c)
 	}
 	a.mu.Unlock()
 	for _, g := range grants {
-		a.retireAtShutdown(ctx, g)
+		a.retire(ctx, g)
 	}
 }
 

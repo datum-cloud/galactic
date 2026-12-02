@@ -1418,28 +1418,77 @@ func TestShutdownRetiresGrantOfFailedReplacement(t *testing.T) {
 	}
 }
 
+// holdAdmission makes a newer admission of connector hold its reservation,
+// as admit does between authorizing and registering a request, until the
+// returned func ends it.
+func (h *harness) holdAdmission(connector string) func() {
+	h.a.mu.Lock()
+	h.a.pending[connector] = true
+	h.a.admitting.Add(1)
+	h.a.mu.Unlock()
+	return func() {
+		h.a.admissionDone(connector)
+		h.a.admitting.Done()
+	}
+}
+
 // TestShutdownRetiresGrantDeferredToStuckAdmission covers an admission that
-// has not ended when Shutdown gives up waiting for it: Shutdown retires the
-// grant deferred to it once the admission no longer holds the reservation.
+// still holds its reservation when Shutdown's deadline comes: Shutdown stops
+// waiting for it with time left, and retires the grant deferred to it, so
+// another pod need not wait for the grant to lapse.
 func TestShutdownRetiresGrantDeferredToStuckAdmission(t *testing.T) {
 	h := newHarness(t)
 	h.start()
 	old := h.admit(credA1)
 	h.a.BeginShutdown()
-	h.a.mu.Lock()
-	h.a.pending["a1"] = true
-	h.a.mu.Unlock()
+	release := h.holdAdmission("a1")
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
-	h.a.mu.Lock()
-	delete(h.a.pending, "a1")
-	h.a.mu.Unlock()
-	if err := h.a.Shutdown(context.Background()); err != nil {
-		t.Fatal(err)
+	ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout+time.Second)
+	defer cancel()
+	start := time.Now()
+	err := h.a.Shutdown(ctx)
+	if err == nil || !strings.Contains(err.Error(), "requests still being admitted") {
+		t.Fatalf("Shutdown = %v, want the stuck admission reported", err)
+	}
+	if strings.Contains(err.Error(), "retire the grant") {
+		t.Fatalf("Shutdown = %v, want the deferred grant retired", err)
+	}
+	if d := time.Since(start); d >= refreshTimeout+time.Second {
+		t.Fatalf("Shutdown took %v, past its deadline", d)
 	}
 	if retired := h.retiredCounts(); retired["a1"] != 1 || len(retired) != 1 {
-		t.Fatalf("shutdown retired %v, want a1 once", retired)
+		t.Fatalf("shutdown retired %v with the admission still holding its reservation, want a1 once", retired)
+	}
+	release()
+	if retired := h.retiredCounts(); retired["a1"] != 1 {
+		t.Fatalf("the admission ending afterwards retired a1 again: %v", retired)
+	}
+}
+
+// TestShutdownWithoutTimeLeavesGrantToLapse pins the fallback: a Shutdown
+// whose ctx is already done cannot reach the authority, so it reports the
+// grant deferred to a stuck admission, and the grant lapses at its
+// validUntil.
+func TestShutdownWithoutTimeLeavesGrantToLapse(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	old := h.admit(credA1)
+	h.a.BeginShutdown()
+	release := h.holdAdmission("a1")
+	defer release()
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := h.a.Shutdown(ctx)
+	if err == nil || !strings.Contains(err.Error(), "retire the grant of connector a1") {
+		t.Fatalf("Shutdown = %v, want the unretired grant reported", err)
+	}
+	if retired := h.retiredCounts(); len(retired) != 0 {
+		t.Fatalf("shutdown without time retired %v", retired)
 	}
 }
 
