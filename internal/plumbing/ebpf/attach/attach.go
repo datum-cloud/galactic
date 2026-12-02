@@ -97,8 +97,9 @@ func Start(pinDir string) (objs *prog.UsidObjects, ifaces []string, err error) {
 		return nil, nil, err
 	}
 	// Compatible reloads retain the pinned policy gate and attachment tokens.
-	// Load drains authorization before replacing incompatible maps, and a new
-	// gate defaults to disabled until the controller completes its startup sync.
+	// Load drains authorization before replacing an incompatible policy map,
+	// and a new gate defaults to disabled until the controller completes its
+	// startup sync.
 
 	ifaces, err = ResolveInterfaces()
 	if err != nil {
@@ -191,12 +192,28 @@ func Load(pinDir string) (objs *prog.UsidObjects, err error) {
 		// re-attaches, which blackholes every attachment on the node. An
 		// unchanged map keeps its rows.
 		// An already-attached old classifier keeps map FDs after their pins
-		// are removed. Revoke its service authorization before replacing any
-		// incompatible pin so it cannot keep forwarding against an orphaned
-		// policy generation if the subsequent reattach fails.
-		if drainErr := drainLegacyServiceAuthorization(pinDir); drainErr != nil {
-			err = fmt.Errorf("attach: revoke legacy service authorization before map replacement: %w", drainErr)
+		// are removed. When a policy map is replaced, revoke its service
+		// authorization first so it cannot keep forwarding against an
+		// orphaned policy generation if the subsequent reattach fails. A map
+		// outside the policy set holds no authorization: the old and new
+		// classifiers keep sharing one generation, so the gate and its tables
+		// stay as they are and a router restart in any order keeps serving.
+		incompatible, checkErr := mappin.Incompatible(spec, pinDir, nil)
+		if checkErr != nil {
+			// Which maps changed is unknown, so fail closed as for a policy map.
+			err = fmt.Errorf("attach: check pinned maps against the compiled map spec: %w", checkErr)
+			if drainErr := drainLegacyServiceAuthorization(pinDir); drainErr != nil {
+				err = errors.Join(err, fmt.Errorf("attach: revoke legacy service authorization: %w", drainErr))
+			}
 			return nil, err
+		}
+		if policy := policyMaps(incompatible); len(policy) > 0 {
+			slog.Warn("attach: service policy maps changed layout, draining service authorization",
+				"pinDir", pinDir, "maps", policy)
+			if drainErr := drainLegacyServiceAuthorization(pinDir); drainErr != nil {
+				err = fmt.Errorf("attach: revoke legacy service authorization before map replacement: %w", drainErr)
+				return nil, err
+			}
 		}
 		unpinned, unpinErr := mappin.UnpinIncompatible(spec, pinDir, nil)
 		if unpinErr != nil {
