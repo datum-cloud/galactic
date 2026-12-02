@@ -184,7 +184,8 @@ func (a Attachment) validate() error {
 // discoverable for retry or release. It is disabled unless it was already up
 // and stamped with a.ID when the call began, so a failed repair of a live
 // attachment returns the error without taking its link down. A failed removal
-// of a stray route or address, and a failed register, disable it even then.
+// of a stray route or address, a failed register, and a namespace replaced
+// during the call disable it even then.
 // Callers must persist authorized intent before Provision; a crash before
 // stamping requires that intent and the actual peer namespace to recover,
 // never inference from an unstamped link name.
@@ -238,9 +239,10 @@ func ProvisionRegistered(host, pod *Namespace, a Attachment, register func(Resul
 	// it down would turn a transient failure in one step into an outage of
 	// traffic the rest of its state still carries, and the caller retries.
 	// A fail-closed step is the exception, a failed register, whose
-	// enforcement may not be in place, or a failed prune, whose stray route or
-	// address forwards past the datapath: unchecked traffic is worse than an
-	// outage.
+	// enforcement may not be in place, a failed prune, whose stray route or
+	// address forwards past the datapath, or a replaced namespace, after which
+	// the link's peer is no longer the attachment's pod: unchecked traffic is
+	// worse than an outage.
 	defer func() {
 		if provisionErr == nil || (live && !isFailClosed(provisionErr)) {
 			return
@@ -278,9 +280,18 @@ func ProvisionRegistered(host, pod *Namespace, a Attachment, register func(Resul
 		}
 	}
 	if err := verifyBoth(host, pod); err != nil {
-		return Result{}, err
+		return Result{}, replacedFailsClosed(err)
 	}
-	return res, settle(host, pod, a)
+	return res, replacedFailsClosed(settle(host, pod, a))
+}
+
+// replacedFailsClosed marks err fail-closed when it reports a replaced
+// namespace: the host link's peer is then no longer in the attachment's pod.
+func replacedFailsClosed(err error) error {
+	if errors.Is(err, ErrNamespaceReplaced) {
+		return failClosed(err)
+	}
+	return err
 }
 
 // settleTimeout bounds how long Provision waits for the kernel to finish

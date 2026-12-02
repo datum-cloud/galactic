@@ -515,6 +515,39 @@ func TestUnstampedUpLinkGoesDownOnFailure(t *testing.T) {
 	}
 }
 
+// TestReplacedSandboxTakesLiveLinkDown replaces the pod's sandbox while a
+// repair of its live attachment runs. The final check reports
+// ErrNamespaceReplaced, and the host link, whose peer is no longer in the
+// attachment's pod, goes down.
+func TestReplacedSandboxTakesLiveLinkDown(t *testing.T) {
+	requireRoot(t)
+	host := newHost(t, vpcA)
+	hostH := host.open(t)
+	pod := newTestNS(t)
+	podH := pod.open(t)
+	a := repairAttachment()
+	if _, err := Provision(hostH, podH, a); err != nil {
+		t.Fatal(err)
+	}
+	if !hostLinkUp(t, host, a.HostLink) {
+		t.Fatal("precondition: provisioned host link is down")
+	}
+	replacement := newTestNS(t)
+	replace := func(Result) error {
+		path := pod.Path()
+		if err := unix.Unmount(path, unix.MNT_DETACH); err != nil {
+			return err
+		}
+		return unix.Mount(replacement.Path(), path, "none", unix.MS_BIND, "")
+	}
+	if _, err := ProvisionRegistered(hostH, podH, a, replace); !errors.Is(err, ErrNamespaceReplaced) {
+		t.Fatalf("repair across a sandbox replacement = %v, want ErrNamespaceReplaced", err)
+	}
+	if hostLinkUp(t, host, a.HostLink) {
+		t.Fatal("a repair that found the sandbox replaced left the live host link up")
+	}
+}
+
 func TestRestoreFailureDoesNotPoisonCaller(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
