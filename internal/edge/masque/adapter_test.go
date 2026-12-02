@@ -1384,6 +1384,65 @@ func TestShutdownSparesReplacedRequest(t *testing.T) {
 	}
 }
 
+// TestShutdownRetiresGrantOfFailedReplacement covers a request that ends
+// during shutdown while a newer request of its connector is being admitted:
+// its grant is deferred to that admission, and the admission retires it when
+// it fails without registering a request. Otherwise the grant would stay
+// live until the authority's sweep, and another pod would wait for it.
+func TestShutdownRetiresGrantOfFailedReplacement(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	old := h.admit(credA1)
+	h.a.BeginShutdown()
+	// A newer admission of a1 holds the connector's reservation, as admit
+	// does between authorizing and registering the request.
+	h.a.mu.Lock()
+	h.a.pending["a1"] = true
+	h.a.mu.Unlock()
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if retired := h.retiredCounts(); len(retired) != 0 {
+		t.Fatalf("the grant was retired %v while a newer admission might take it", retired)
+	}
+	// The admission fails before registering a request.
+	h.a.admissionDone("a1")
+	if retired := h.retiredCounts(); retired["a1"] != 1 || len(retired) != 1 {
+		t.Fatalf("after the admission failed, retired %v, want a1 once", retired)
+	}
+	if err := h.a.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if retired := h.retiredCounts(); retired["a1"] != 1 {
+		t.Fatalf("shutdown retired a1 %d times, want once", retired["a1"])
+	}
+}
+
+// TestShutdownRetiresGrantDeferredToStuckAdmission covers an admission that
+// has not ended when Shutdown gives up waiting for it: Shutdown retires the
+// grant deferred to it once the admission no longer holds the reservation.
+func TestShutdownRetiresGrantDeferredToStuckAdmission(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	old := h.admit(credA1)
+	h.a.BeginShutdown()
+	h.a.mu.Lock()
+	h.a.pending["a1"] = true
+	h.a.mu.Unlock()
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.a.mu.Lock()
+	delete(h.a.pending, "a1")
+	h.a.mu.Unlock()
+	if err := h.a.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if retired := h.retiredCounts(); retired["a1"] != 1 || len(retired) != 1 {
+		t.Fatalf("shutdown retired %v, want a1 once", retired)
+	}
+}
+
 // TestShutdownReportsFailedRetirement checks that a grant the authority
 // could not retire is reported, and that shutdown still releases the claim,
 // the attachment and the lease.
