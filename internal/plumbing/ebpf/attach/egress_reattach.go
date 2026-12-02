@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"go.datum.net/galactic/internal/plumbing/ebpf/attachmentidentity"
+	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
 	"go.datum.net/galactic/internal/plumbing/nldump"
 )
 
@@ -122,8 +123,10 @@ func reattachEgressLinkLocked(link netlink.Link, serviceProgram, legacyProgram *
 		return false, nil
 	}
 	// A program replacement is not a new interface incarnation. Keep its
-	// authorization only when the complete old chain shares the new programs'
-	// map generation. Orphaned maps and incomplete chains require a new token.
+	// authorization only when the complete old chain references the same maps
+	// as the new programs and shares every service policy map with them. An
+	// orphaned policy map, a newly referenced map and an incomplete chain
+	// require a new token. A recreated map outside the policy set does not.
 	preserve, err := canPreserveEgressIdentity(filters, serviceProgram, legacyProgram, identityMap)
 	if err != nil {
 		return false, err
@@ -352,7 +355,77 @@ func sameProgramMaps(previous, current *ebpf.Program, identityID ebpf.MapID, ide
 	if identityRequired && !slices.Contains(newIDs, identityID) {
 		return false, nil
 	}
-	slices.Sort(oldIDs)
-	slices.Sort(newIDs)
-	return slices.Equal(oldIDs, newIDs), nil
+	oldKeys, err := authorizationMapKeys(oldIDs)
+	if err != nil {
+		return false, fmt.Errorf("inspect previous egress program maps: %w", err)
+	}
+	newKeys, err := authorizationMapKeys(newIDs)
+	if err != nil {
+		return false, fmt.Errorf("inspect replacement egress program maps: %w", err)
+	}
+	if oldKeys == nil || newKeys == nil {
+		// Without map names there is no telling a policy map from any other,
+		// so every map must be the same one.
+		slices.Sort(oldIDs)
+		slices.Sort(newIDs)
+		return slices.Equal(oldIDs, newIDs), nil
+	}
+	return slices.Equal(oldKeys, newKeys), nil
+}
+
+// authorizationMapKeys returns, sorted, one authorizationMapKey per map in
+// ids. Two programs with equal keys reference the same set of maps and share
+// every map that holds service authorization, while a map outside that set,
+// such as a recreated drop counter, may differ. It returns nil when the kernel
+// reports a map with no name.
+func authorizationMapKeys(ids []ebpf.MapID) ([]string, error) {
+	keys := make([]string, 0, len(ids))
+	for _, id := range ids {
+		m, err := ebpf.NewMapFromID(id)
+		if err != nil {
+			return nil, fmt.Errorf("open map %d: %w", id, err)
+		}
+		info, err := m.Info()
+		_ = m.Close()
+		if err != nil {
+			return nil, fmt.Errorf("inspect map %d: %w", id, err)
+		}
+		if info.Name == "" {
+			return nil, nil
+		}
+		keys = append(keys, authorizationMapKey(info.Name, info.Type, info.KeySize, info.ValueSize, id))
+	}
+	slices.Sort(keys)
+	return keys, nil
+}
+
+// authorizationMapKey identifies one map a program references: its kernel
+// name and shape, and for a service policy map its kernel ID too. The shape
+// tells apart policy maps whose truncated kernel names collide, such as
+// service_remote_grant_table and service_remote_target_table, so swapping
+// them between roles cannot keep a token.
+func authorizationMapKey(name string, typ ebpf.MapType, keySize, valueSize uint32, id ebpf.MapID) string {
+	key := fmt.Sprintf("%s/%d/%d/%d", name, typ, keySize, valueSize)
+	if isServicePolicyKernelName(name) {
+		key = fmt.Sprintf("%s#%d", key, id)
+	}
+	return key
+}
+
+// kernelObjNameLen is the longest object name the kernel keeps; it truncates
+// longer ones.
+const kernelObjNameLen = unix.BPF_OBJ_NAME_LEN - 1
+
+// isServicePolicyKernelName reports whether name, as the kernel reports a map
+// name, is a service policy map's.
+func isServicePolicyKernelName(name string) bool {
+	for _, policy := range prog.ServicePolicyMapNames {
+		if len(policy) > kernelObjNameLen {
+			policy = policy[:kernelObjNameLen]
+		}
+		if name == policy {
+			return true
+		}
+	}
+	return false
 }

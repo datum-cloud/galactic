@@ -366,23 +366,45 @@ during an incompatible map replacement. A router restart is covered in
 
 ## CNI program reloads
 
-A CNI restart preserves the service-policy gate and attachment incarnation
-tokens when the live two-program chain uses exactly the same kernel map IDs
-as the replacement programs. Both resolver frontends can continue forwarding
-while those programs are replaced. Missing identities, incomplete chains and
-changed map generations require new tokens; old authorization cannot transfer
-to them. An incompatible map layout still drains authorization before replacing
-maps, and the router must rebuild the policy before forwarding resumes. The
-router does so on its next service-route resync, at most 30 seconds later, and
-needs no restart. When a replaced map belongs to the service map set, the
-router sees the new map IDs. When it does not, as when only the drop counters
-grow, the router finds the gate it finalized closed, rebuilds its generation
-behind it and reopens it.
+Service authorization lives in the service policy map set, the maps listed in
+`prog.ServicePolicyMapNames`:
 
-This continuity applies to an unchanged set of referenced maps. A program that
-starts referencing another map conservatively requires reauthorization even
-if existing map layouts did not change. Router startup still performs its
-cache-synchronized policy rebuild and stale-entry sweep.
+| Map                           | Holds                                     |
+| ----------------------------- | ----------------------------------------- |
+| `service_route_table`         | Node-local service routes                 |
+| `service_access_table`        | Consumer access rows                      |
+| `service_reverse_table`       | Reply state                               |
+| `service_remote_grant_table`  | Grants for tunneled requests              |
+| `service_remote_target_table` | Producer interface of each remote grant   |
+| `service_deny_table`          | Explicit denies                           |
+| `service_peer_table`          | Per-attachment next hops                  |
+| `service_producer_set_table`  | Producer sets of `LocalSet` routes        |
+| `service_policy_state_table`  | The node's service-policy gate            |
+| `attachment_identity_table`   | Attachment incarnation tokens             |
+
+A CNI restart keeps the service-policy gate and every attachment's identity
+token when the live two-program chain references the same maps as the
+replacement programs and shares every policy map with them. Both resolver
+frontends keep forwarding while those programs are replaced. A map outside the
+policy set may be recreated without either: when `drop_reasons` grows, the gate
+stays open, the policy tables keep their rows and the tokens stay the same. A
+router that restarts during such a rollout, in either order, keeps serving its
+inherited generation. This covers service authorization only. A recreated
+forwarding table starts empty and serves only what its writers put back.
+
+An incompatible layout of a policy map drains authorization before the CNI
+replaces any map, and so does a failure to tell which maps changed. The CNI
+closes the gate, removes the access rows and empties the reverse and remote
+grant tables, and the new programs get new tokens. Missing identities
+and incomplete chains also get new tokens; old authorization cannot transfer
+to them. The router must rebuild the policy before forwarding resumes. It sees
+the new policy map IDs and does so on its next service-route resync, at most
+30 seconds later, with no restart. A router restarting at the same time keeps
+the gate closed until its startup sync finalizes.
+
+A program that starts referencing another map conservatively requires new
+tokens even if no existing map layout changed. Router startup still performs
+its cache-synchronized policy rebuild and stale-entry sweep.
 
 ## Router restarts
 
@@ -399,7 +421,7 @@ sync.
 The inherited gate closes, as it did before this behavior, when the startup
 sync fails a dataplane mutation or cannot finalize. Only a finalizing router
 opens the gate, and the CNI datapath only ever closes it, which it does when
-it drains authorization to replace an incompatible map set. A compatible
+it drains authorization to replace an incompatible policy map. Any other
 reload keeps the pinned gate, so the router keeps the inherited generation
 across it. A gate the previous process left closed, for example after a crash
 during a rebuild, stays closed until the startup sync finalizes.

@@ -23,6 +23,7 @@ import (
 
 	api "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
+	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
 	"go.datum.net/galactic/internal/plumbing/ebpf/serviceroutemap"
 )
 
@@ -498,18 +499,9 @@ func (p *EBPFRouteProgrammer) ensureOpen() error {
 	return nil
 }
 
-var serviceRouteMapNames = [...]string{
-	"service_route_table",
-	"service_access_table",
-	"service_reverse_table",
-	"service_remote_grant_table",
-	"attachment_identity_table",
-	"service_policy_state_table",
-	"service_deny_table",
-	serviceroutemap.ServicePeerMapName,
-	serviceroutemap.ServiceProducerSetMapName,
-	serviceroutemap.ServiceRemoteTargetMapName,
-}
+// serviceRouteMapNames is the policy map set galactic-cni drains and fences
+// identity tokens by, so the two sides agree on what holds authorization.
+var serviceRouteMapNames = prog.ServicePolicyMapNames
 
 // optionalServiceRouteMap reports whether an older datapath may lack the map.
 func optionalServiceRouteMap(name string) bool {
