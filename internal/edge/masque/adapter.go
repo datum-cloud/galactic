@@ -112,10 +112,21 @@ type Adapter struct {
 	cancelStop context.CancelFunc
 	admitting  sync.WaitGroup
 
+	// retiring is set once shutdown begins: every request that ends from
+	// then on retires its grant.
+	retiring atomic.Bool
+
 	mu      sync.Mutex
 	closing bool
+	// retireErrs holds the retirements that failed during shutdown.
+	retireErrs []error
 	// pending holds the connectors whose request is being prepared.
 	pending map[string]bool
+	// deferred holds, by connector, the grant of a request that ended during
+	// shutdown while a newer request of its connector was being admitted.
+	// That admission retires it when it ends, unless the request it
+	// registered holds the grant's authorization.
+	deferred map[string]Grant
 	// revokeSeq counts Revoke calls and revokedAt holds each connector's
 	// latest, so an admission that began before it is refused.
 	revokeSeq   uint64
@@ -166,7 +177,8 @@ func New(cfg Config) (*Adapter, error) {
 	}
 	a := &Adapter{
 		cfg: cfg, log: log, attachments: map[string]*attachment{}, routes: map[string]*route{},
-		sessions: map[uint64]*session{}, pending: map[string]bool{}, revokedAt: map[string]uint64{},
+		sessions: map[uint64]*session{}, pending: map[string]bool{}, deferred: map[string]Grant{},
+		revokedAt: map[string]uint64{},
 	}
 	a.stop, a.cancelStop = context.WithCancel(context.Background())
 	return a, nil
@@ -418,9 +430,7 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 	// The connector's reservation ends once its request is registered or
 	// refused.
 	defer func() {
-		a.mu.Lock()
-		delete(a.pending, g.Connector)
-		a.mu.Unlock()
+		a.admissionDone(g.Connector)
 		a.admitting.Done()
 	}()
 
@@ -540,10 +550,16 @@ func (a *Adapter) isClosing() bool {
 // Shutdown stops admitting requests and waits, bounded by ctx, for those
 // still being prepared to give up. It then ends every request, releases the
 // routes, deletes the attachments and releases the lease, in that order, so
-// that nothing is taken over while this pod still forwards. Call it after
-// Run returned and the transports stopped serving.
+// that nothing is taken over while this pod still forwards. Every request
+// that ended since BeginShutdown, or that Shutdown ends, retired its grant;
+// Shutdown reports the retirements that failed. It stops waiting for
+// requests being prepared refreshTimeout before ctx's deadline, so a grant
+// deferred to one of them is still retired. Only a ctx already done, or with
+// less time left than that, leaves such a grant to lapse at its validUntil.
+// Call it after Run returned and the transports stopped serving.
 func (a *Adapter) Shutdown(ctx context.Context) error {
 	defer untrack(a)
+	a.BeginShutdown()
 	a.mu.Lock()
 	a.closing = true
 	a.mu.Unlock()
@@ -556,11 +572,16 @@ func (a *Adapter) Shutdown(ctx context.Context) error {
 		a.admitting.Wait()
 		close(admitted)
 	}()
+	wctx, stopWait := ctx, context.CancelFunc(func() {})
+	if deadline, ok := ctx.Deadline(); ok {
+		wctx, stopWait = context.WithDeadline(ctx, deadline.Add(-refreshTimeout))
+	}
 	select {
 	case <-admitted:
-	case <-ctx.Done():
-		errs = append(errs, fmt.Errorf("requests still being admitted: %w", context.Cause(ctx)))
+	case <-wctx.Done():
+		errs = append(errs, fmt.Errorf("requests still being admitted: %w", context.Cause(wctx)))
 	}
+	stopWait()
 	a.mu.Lock()
 	sessions := make([]*session, 0, len(a.sessions))
 	for _, s := range a.sessions {
@@ -572,7 +593,9 @@ func (a *Adapter) Shutdown(ctx context.Context) error {
 	for _, s := range sessions {
 		s.close(ctx)
 	}
+	a.retireDeferred(ctx)
 	a.mu.Lock()
+	errs = append(errs, a.retireErrs...)
 	routes := make([]*route, 0, len(a.routes))
 	for _, r := range a.routes {
 		routes = append(routes, r)
@@ -609,6 +632,102 @@ func (a *Adapter) Shutdown(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// BeginShutdown marks the adapter as shutting down. Call it before the
+// transports stop: every request that ends from then on, as the server
+// closes its connections, retires its grant, so the authority releases the
+// connector at once rather than when its sweep finds the authorization
+// unrenewed, and another pod can admit the connector as soon as core
+// revokes what this pod held. Shutdown calls it too.
+func (a *Adapter) BeginShutdown() { a.retiring.Store(true) }
+
+// retireAtShutdown retires the grant g of a request that ended once
+// shutdown has begun, bounded by ctx and refreshTimeout, and records a
+// failure for Shutdown to report. It leaves g alone while a request of the
+// connector on this pod is open with the same authorization, which retires
+// it as it ends: the authority renews a pod's authorization in place. While
+// a newer request of the connector is being admitted, it defers g to that
+// admission, which retires g when it ends unless the request it registered
+// holds g's authorization.
+func (a *Adapter) retireAtShutdown(ctx context.Context, g Grant) {
+	a.mu.Lock()
+	held := a.holdsLocked(g)
+	pending := !held && a.pending[g.Connector]
+	if pending {
+		a.deferred[g.Connector] = g
+	}
+	a.mu.Unlock()
+	if held || pending {
+		return
+	}
+	a.retire(ctx, g)
+}
+
+// retire retires g, bounded by ctx and refreshTimeout, and records a failure
+// for Shutdown to report. With ctx already done it records the failure
+// without calling the authority, and g lapses at its validUntil instead.
+func (a *Adapter) retire(ctx context.Context, g Grant) {
+	err := ctx.Err()
+	if err == nil {
+		rctx, cancel := context.WithTimeout(ctx, refreshTimeout)
+		err = a.cfg.Authorizer.Retire(rctx, g)
+		cancel()
+	}
+	if err == nil {
+		return
+	}
+	a.log.Warn("could not retire a grant at shutdown", "connector", g.Connector, "serviceUID", g.Service.UID,
+		"error", err)
+	a.mu.Lock()
+	a.retireErrs = append(a.retireErrs, fmt.Errorf("retire the grant of connector %s: %w", g.Connector, err))
+	a.mu.Unlock()
+}
+
+// holdsLocked reports whether an open request holds g's authorization. a.mu
+// must be held.
+func (a *Adapter) holdsLocked(g Grant) bool {
+	for _, s := range a.sessions {
+		if s.grant.Connector == g.Connector && s.grant.Authorization == g.Authorization {
+			return true
+		}
+	}
+	return false
+}
+
+// admissionDone ends connector's reservation once its request is registered
+// or refused. A grant deferred to this admission is retired now, unless the
+// request it registered holds the grant's authorization and will retire it
+// as it ends.
+func (a *Adapter) admissionDone(connector string) {
+	a.mu.Lock()
+	delete(a.pending, connector)
+	g, ok := a.deferred[connector]
+	delete(a.deferred, connector)
+	a.mu.Unlock()
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+	defer cancel()
+	a.retireAtShutdown(ctx, g)
+}
+
+// retireDeferred retires every grant still deferred to an admission, as
+// when Shutdown gave up waiting for the admission to end. It retires a grant
+// even while its admission still holds the reservation: admission has
+// stopped, and whatever request that admission registers ends with the pod.
+func (a *Adapter) retireDeferred(ctx context.Context) {
+	a.mu.Lock()
+	grants := make([]Grant, 0, len(a.deferred))
+	for c, g := range a.deferred {
+		grants = append(grants, g)
+		delete(a.deferred, c)
+	}
+	a.mu.Unlock()
+	for _, g := range grants {
+		a.retire(ctx, g)
+	}
 }
 
 // check ends the requests whose attachment or route is no longer current

@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -33,10 +34,13 @@ import (
 const SocketAccess = "SocketAccess"
 
 // ListenerServer serves CONNECT-IP on the sockets a Listener binds.
-// connectip.Server implements it.
+// connectip.Server implements it. Close ends every connection, sending each
+// HTTP/3 client a CONNECTION_CLOSE on the socket it serves, and must allow
+// a second call.
 type ListenerServer interface {
 	Serve(net.PacketConn) error
 	ServeTLS(net.Listener) error
+	Close() error
 }
 
 // ListenFunc opens the UDP socket, and the TCP listener when tcpPort is not
@@ -72,7 +76,7 @@ type ListenerConfig struct {
 // Gateways send new flows only to an attachment that is Ready.
 //
 // Create it with NewListener before Adapter.Start, run Run beside
-// Adapter.Run, and on shutdown call Stop before the server closes and
+// Adapter.Run, and on shutdown call Stop, which closes the server, and
 // Delete before Adapter.Shutdown releases the lease.
 type Listener struct {
 	a   *Adapter
@@ -81,6 +85,10 @@ type Listener struct {
 
 	// rec serializes reconcile, Stop and Delete.
 	rec sync.Mutex
+
+	// stopping is set once Stop closes the server, so that a serve loop
+	// ending for that reason is expected rather than a failure.
+	stopping atomic.Bool
 
 	// The fields below are guarded by rec.
 
@@ -476,7 +484,7 @@ func (l *Listener) bind(ctx context.Context, att *galacticv1alpha1.EdgeAttachmen
 	}
 	go func() {
 		err := l.cfg.Server.Serve(pc)
-		if b.serving() {
+		if b.serving() && !l.stopping.Load() {
 			l.log.Error("listener HTTP/3 server stopped", "error", err)
 		}
 		b.stop()
@@ -484,7 +492,7 @@ func (l *Listener) bind(ctx context.Context, att *galacticv1alpha1.EdgeAttachmen
 	if b.ln != nil {
 		go func() {
 			err := l.cfg.Server.ServeTLS(b.ln)
-			if b.serving() {
+			if b.serving() && !l.stopping.Load() {
 				l.log.Error("listener HTTP/2 server stopped", "error", err)
 			}
 			b.stop()
@@ -512,9 +520,12 @@ func (l *Listener) unbind(reason string) {
 }
 
 // Stop reports the listener attachment not Ready, so gateways send it no
-// new flows, keeps the sockets open for StopDelay or until ctx ends while
-// they stop, then closes them. Reconcile does nothing afterwards. Call it
-// before the server closes.
+// new flows, and keeps the sockets open for StopDelay or until ctx ends
+// while they stop. It then closes the server, which sends every client a
+// close on the still open sockets, and only then closes the sockets: with
+// the UDP socket closed first, the server could send no close, and clients
+// would learn of it only at their idle timeout. Reconcile does nothing
+// afterwards.
 func (l *Listener) Stop(ctx context.Context) {
 	l.rec.Lock()
 	defer l.rec.Unlock()
@@ -535,6 +546,19 @@ func (l *Listener) Stop(ctx context.Context) {
 		case <-ctx.Done():
 			t.Stop()
 		}
+	}
+	// The server waits for every request to end, so the wait is bounded by
+	// ctx; the sockets close regardless, which ends whatever is left.
+	l.stopping.Store(true)
+	closed := make(chan error, 1)
+	go func() { closed <- l.cfg.Server.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			l.log.Warn("closing the listener's server", "error", err)
+		}
+	case <-ctx.Done():
+		l.log.Warn("the listener's server did not close in time; closing its sockets", "error", ctx.Err())
 	}
 	l.unbind(reasonShuttingDown)
 }

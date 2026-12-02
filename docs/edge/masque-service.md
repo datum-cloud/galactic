@@ -584,8 +584,8 @@ A request is admitted only after the authority authorizes its credential and the
 SIGTERM or SIGINT starts shutdown:
 
 1. `/readyz` fails. With a public listener, the pod reports its listener attachment not `Ready` and keeps serving for 5 seconds while core and the gateways stop sending it new flows.
-2. Both listeners close, which ends every session on either transport, including the HTTP/2 connections a listener accepted.
-3. The pod deletes its listener attachment. The adapter stops renewing, releases each route claim, deletes its attachments and releases the Lease ([drain and shutdown](masque-provider.md#drain-and-shutdown)).
+2. The server closes, which ends every session on either transport and sends each HTTP/3 client a QUIC CONNECTION_CLOSE. Only then do the listener's sockets close, including the HTTP/2 connections it accepted. Closing the UDP socket first would leave the server nothing to send the close on, and clients would learn of it only at their 30 second idle timeout.
+3. The pod deletes its listener attachment. The adapter retires the authorization of every request it ended, stops renewing, releases each route claim, deletes its attachments and releases the Lease ([drain and shutdown](masque-provider.md#drain-and-shutdown)).
 
 Step 3 has 20 seconds, so give the pod a termination grace period of at least 30 seconds, or 40 seconds with a public listener, whose step 1 takes up to 10. A pod killed before it finishes leaves its routes to expire: galactic-edge closes their gates at the Lease deadline, and core reaps the pod's objects.
 

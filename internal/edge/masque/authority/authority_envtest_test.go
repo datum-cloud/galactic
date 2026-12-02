@@ -464,6 +464,8 @@ func TestAuthority(t *testing.T) { //nolint:gocyclo // one ordered scenario over
 		}
 
 		t.Run("unrenewed authorization is swept", func(t *testing.T) {
+			// Core holds an address of it, so the sweep keeps it retired.
+			f.holdPool(g2)
 			f.advance(DefaultTTL)
 			if err := f.auth.Sweep(ctx); err != nil {
 				t.Fatal(err)
@@ -471,6 +473,7 @@ func TestAuthority(t *testing.T) { //nolint:gocyclo // one ordered scenario over
 			if s := f.service(g2); s == nil || !retired(s) {
 				t.Fatal("the sweep left an authorization past its validUntil unretired")
 			}
+			f.releasePool(g2)
 			f.advance(RetryWindow)
 			if err := f.auth.Sweep(ctx); err != nil {
 				t.Fatal(err)
