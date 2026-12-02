@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,8 @@ import (
 	"time"
 
 	"github.com/vishvananda/netlink"
+	instmetrics "go.miloapis.com/instrumentation/metrics"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
@@ -28,17 +31,19 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/gc"
 	"go.datum.net/galactic/internal/hostconf"
 	"go.datum.net/galactic/internal/hostgw"
 	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
-	"go.datum.net/galactic/internal/plumbing/ebpf/egressroutemap"
+	"go.datum.net/galactic/internal/plumbing/ebpf/attachreg"
 	"go.datum.net/galactic/internal/plumbing/ebpf/metrics"
 	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
 	"go.datum.net/galactic/internal/plumbing/ebpf/usidmap"
+	"go.datum.net/galactic/internal/plumbing/nldump"
 	"go.datum.net/galactic/internal/plumbing/radv"
-	bgpv1alpha1 "go.datum.net/network/api/v1alpha1"
 )
 
 // ebpfHealthCheckInterval controls how often Run polls attach.Health once the
@@ -184,6 +189,8 @@ func init() {
 	// sweeps make. The client is shared with Bootstrap's plain Node lookup,
 	// which does not need it, but must know every kind either caller lists.
 	_ = bgpv1alpha1.AddToScheme(scheme)
+	// Registered for the VPCAttachment list the stale tap reclaim makes.
+	_ = cloudv1alpha1.AddToScheme(scheme)
 }
 
 var newK8sClientFn = func() (client.Client, error) {
@@ -196,7 +203,7 @@ var newK8sClientFn = func() (client.Client, error) {
 
 // addrListFn can be overridden in tests to mock netlink interface addresses.
 var addrListFn = func(family int) ([]netlink.Addr, error) {
-	return netlink.AddrList(nil, family)
+	return nldump.AddrList(nil, family)
 }
 
 // ebpfStartFn loads, pins, and attaches the eBPF uSID datapath, then keeps its
@@ -229,7 +236,8 @@ func resolveEgressShardSIDs() string {
 	return os.Getenv(config.EnvCNIEgressShardSIDs)
 }
 
-// resolveNAT64Prefix reads the fabric-wide NAT64 prefix from the environment.
+// resolveNAT64Prefix reads the fabric-wide NAT64 prefix list from the
+// environment.
 // Empty means this fabric has no NAT64, and is written through verbatim for the
 // same reason the shard list is.
 func resolveNAT64Prefix() string {
@@ -278,6 +286,9 @@ func Bootstrap(ctx context.Context, nodeName string) error {
 	}
 	if err := atomicCopyFile(SourceTapBinary, filepath.Join(HostBinDir, "galactic-tap"), 0755); err != nil {
 		return fmt.Errorf("copy galactic-tap binary: %w", err)
+	}
+	if err := atomicCopyFile(SourceTapBinary, filepath.Join(HostBinDir, "galactic-tap-host-only"), 0755); err != nil {
+		return fmt.Errorf("copy galactic-tap-host-only binary: %w", err)
 	}
 	if err := atomicCopyFile(SourceIPAMBinary, filepath.Join(HostBinDir, "galactic-ipam"), 0755); err != nil {
 		return fmt.Errorf("copy galactic-ipam binary: %w", err)
@@ -367,7 +378,31 @@ func Bootstrap(ctx context.Context, nodeName string) error {
 	nat64Prefix := resolveNAT64Prefix()
 	ebpfInterfaces := resolveEBPFInterfaces()
 	danDir := os.Getenv(config.EnvCNIDANDir)
-	conflistContent := fmt.Sprintf(`{
+	conflistContent := renderConflist(&hostconf.HostConf{
+		NodeName:        nodeName,
+		Kubeconfig:      config.DefaultKubeconfig,
+		Namespace:       config.DefaultNamespace,
+		LogFile:         config.DefaultLogFile,
+		LogLevel:        logLevel,
+		EgressShardSIDs: egressShardSIDs,
+		NAT64Prefix:     nat64Prefix,
+		EBPFInterfaces:  ebpfInterfaces,
+		DANDir:          danDir,
+	})
+
+	if err := atomicWriteFile(HostConflist, []byte(conflistContent), 0644); err != nil {
+		return fmt.Errorf("write conflist file: %w", err)
+	}
+	slog.Info("Static CNI conflist written successfully")
+
+	return nil
+}
+
+// renderConflist renders the static host conflist from hc. Bootstrap writes it
+// first, and rewriteEBPFInterfaces rewrites it whenever the datapath's attached
+// set changes, so both go through this one template.
+func renderConflist(hc *hostconf.HostConf) string {
+	return fmt.Sprintf(`{
   "cniVersion": "1.0.0",
   "name": "galactic",
   "plugins": [
@@ -385,15 +420,42 @@ func Bootstrap(ctx context.Context, nodeName string) error {
     }
   ]
 }
-`, nodeName, config.DefaultKubeconfig, config.DefaultNamespace, config.DefaultLogFile, logLevel,
-		egressShardSIDs, nat64Prefix, ebpfInterfaces, danDir)
+`, hc.NodeName, hc.Kubeconfig, hc.Namespace, hc.LogFile, hc.LogLevel,
+		hc.EgressShardSIDs, hc.NAT64Prefix, hc.EBPFInterfaces, hc.DANDir)
+}
 
-	if err := atomicWriteFile(HostConflist, []byte(conflistContent), 0644); err != nil {
-		return fmt.Errorf("write conflist file: %w", err)
+// rewriteEBPFInterfaces rewrites the host conflist's ebpf_interfaces field to
+// names, leaving every other field as it is on disk. The datapath's watch loop
+// calls it each time its attached set changes.
+//
+// Bootstrap resolves the list once, in an init container that often runs
+// before BGP has converged. A link that only carries fabric routes later is
+// then attached by the daemon but missing from the conflist, and since the
+// plugin enforces the conflist's list, every egress route leaving through that
+// link is rejected and every ADD on the node fails until the pod restarts.
+//
+// A failure is logged, not returned: the watch loop has nothing better to do
+// with it, and the next change retries the write.
+func rewriteEBPFInterfaces(names []string) {
+	hc, err := hostconf.Load(HostConflist, hostconf.PluginType)
+	if err != nil {
+		slog.Warn("Could not update the conflist's eBPF interface list; CNI ADD keeps enforcing the old one",
+			"interfaces", names, "err", err)
+		return
 	}
-	slog.Info("Static CNI conflist written successfully")
-
-	return nil
+	joined := strings.Join(names, ",")
+	if hc.EBPFInterfaces == joined {
+		return
+	}
+	previous := hc.EBPFInterfaces
+	hc.EBPFInterfaces = joined
+	if err := atomicWriteFile(HostConflist, []byte(renderConflist(hc)), 0644); err != nil {
+		slog.Warn("Could not update the conflist's eBPF interface list; CNI ADD keeps enforcing the old one",
+			"interfaces", names, "err", err)
+		return
+	}
+	slog.Info("Updated the conflist's eBPF interface list to match the attached datapath",
+		"previous", previous, "interfaces", joined)
 }
 
 // writeKubeconfig writes the kubeconfig file using the ServiceAccount token.
@@ -443,10 +505,34 @@ type ebpfDatapathState struct {
 	namespace string
 	nodeName  string
 
-	// egressShardSIDs is the configured egress shard list, in preference
-	// order, from the same host conflist CNI ADD reads it from. The egress
-	// route sweep uses it to keep each VRF on the first reachable shard.
-	egressShardSIDs []net.IP
+	// mssClamp keeps the datapath's TCP MSS clamp sized to the uplink MTU.
+	// Nil when the datapath is a test fake.
+	mssClamp *mssClampState
+
+	// egressGroup is the egress route sweep: it keeps each VRF on the first
+	// reachable shard of the conflist's list in ordered mode, and on the
+	// cluster's shard group in hashed mode.
+	egressGroup *egressGroup
+
+	// egress is the same host conflist's raw egress configuration, which the
+	// datapath repair rebuilds a VRF's shard routes from exactly as CNI ADD
+	// installs them.
+	egress attachreg.EgressConfig
+
+	// sidecarReap carries the ingress sidecar reaper's state from one sidecar
+	// return sweep to the next. Nil leaves reaping off.
+	sidecarReap *sidecarReaper
+
+	// sidecarReturn records each sidecar return sweep. Nil records nothing.
+	sidecarReturn *metrics.SidecarReturn
+
+	// endpointSliceRepair records each EndpointSlice repair pass. Nil records
+	// nothing.
+	endpointSliceRepair *metrics.EndpointSliceRepair
+
+	// trafficPolicy owns the node's traffic policy mode and NAT locators. Nil
+	// when the datapath is a test fake.
+	trafficPolicy *trafficPolicyState
 }
 
 // startEBPFDatapath loads and attaches the eBPF datapath and returns the state
@@ -457,6 +543,15 @@ type ebpfDatapathState struct {
 // only forwarding path, so there is no partial or legacy state to fall back
 // to.
 func startEBPFDatapath(ctx context.Context, m *metrics.Metrics) (ebpfDatapathState, io.Closer, error) {
+	egressCfg, err := config.ParseEgressGroupConfig(os.Getenv)
+	if err != nil {
+		return ebpfDatapathState{}, nil, fmt.Errorf("egress shard configuration: %w", err)
+	}
+	policyCfg, err := config.ParseTrafficPolicyConfig(os.Getenv)
+	if err != nil {
+		return ebpfDatapathState{}, nil, fmt.Errorf("traffic policy configuration: %w", err)
+	}
+
 	attach.SetHooks(m.Events.Hooks())
 
 	datapath, ifaces, watcher, err := ebpfStartFn(ctx, attach.PinDir)
@@ -465,16 +560,33 @@ func startEBPFDatapath(ctx context.Context, m *metrics.Metrics) (ebpfDatapathSta
 	}
 	slog.Info("eBPF uSID datapath loaded, pinned, and attached", "interfaces", ifaces, "pinDir", attach.PinDir)
 
-	state := ebpfDatapathState{ifaces: ifaces, watcher: watcher}
+	state := ebpfDatapathState{
+		ifaces: ifaces, watcher: watcher, sidecarReap: &sidecarReaper{},
+		egressGroup: newEgressGroup(egressCfg, nil, nil, attach.PinDir),
+	}
+	state.egressGroup.ctl = m.Egress
+	state.sidecarReturn = m.SidecarReturn
+	state.endpointSliceRepair = m.EndpointSliceRepair
+	m.Egress.SetMode(string(egressCfg.Mode), string(config.EgressModeOrdered), string(config.EgressModeHashed))
+	watcher.OnChange(rewriteEBPFInterfaces)
 
 	// The closer is the loaded objects in production. A test fake stands in a
 	// plain mock closer, which correctly leaves the metrics, health, and GC
 	// wiring below inert.
 	if objs, ok := datapath.(*prog.UsidObjects); ok {
 		state.objs = objs
-		if err := m.RegisterDatapathCollector(objs); err != nil {
-			slog.Warn("Failed to register eBPF datapath metrics collector", "err", err)
+		state.trafficPolicy = startTrafficPolicy(objs, attach.PinDir, policyCfg)
+		state.mssClamp = newMSSClampState(objs.MssClampTable, objs.EncapMtuTable)
+		state.mssClamp.reconcile()
+		state.egressGroup.counters = objs.EgressShardCounters
+		// Give every registered VRF its traffic counter row now, rather than
+		// at the first GC sweep, so counting starts with the first packet.
+		if err := usidmap.NewRegistryFromObjects(objs).VRF.SyncTraffic(); err != nil {
+			slog.Warn("Failed to create per-VRF traffic counter rows; the next GC sweep retries", "err", err)
 		}
+		m.RegisterDatapathCollector(objs)
+		m.RegisterAttachmentCollector()
+		m.RegisterEgressShardCollector(objs, egressCfg.MinActive)
 	}
 
 	// Best-effort setup for the eBPF map GC sweeps. Unlike the datapath start
@@ -487,14 +599,73 @@ func startEBPFDatapath(ctx context.Context, m *metrics.Metrics) (ebpfDatapathSta
 			"err", err)
 		return state, datapath, nil
 	}
-	state.egressShardSIDs = loadEgressShardSIDs(hostConf.EgressShardSIDs)
+	nat64, err := egressNAT64Prefixes(hostConf.NAT64Prefix)
+	if err != nil {
+		slog.Warn("Egress shard groups serve NAT66 only: the conflist's NAT64 prefix list does not parse", "err", err)
+	}
+	if err := checkEgressClasses(egressCfg, nat64); err != nil {
+		return state, datapath, fmt.Errorf("egress shard configuration: %w", err)
+	}
+	state.egressGroup = newEgressGroup(egressCfg, loadEgressShardSIDs(hostConf.EgressShardSIDs), nat64, attach.PinDir)
+	state.egressGroup.ctl = m.Egress
+	state.sidecarReturn = m.SidecarReturn
+	state.endpointSliceRepair = m.EndpointSliceRepair
+	// Ordered mode routes only to the configured shards, so their locators
+	// are the complete set. Hashed mode adds the cluster's EgressShards once
+	// its watch has listed them.
+	if egressCfg.Mode == config.EgressModeHashed {
+		state.egressGroup.natLocators = state.trafficPolicy.setNATLocators
+	} else {
+		state.trafficPolicy.setNATLocators(state.egressGroup.staticSIDs)
+	}
+	state.egressGroup.nodeName = hostConf.NodeName
+	if state.objs != nil {
+		state.egressGroup.counters = state.objs.EgressShardCounters
+	}
+	state.egress = attachreg.EgressConfig{ShardSIDs: hostConf.EgressShardSIDs, NAT64Prefix: hostConf.NAT64Prefix}
 	if k8sClient, err := newK8sClientFn(); err != nil {
 		slog.Warn("eBPF vrf_table GC sweep disabled: failed to create k8s client", "err", err)
 	} else {
 		state.k8sClient, state.namespace, state.nodeName = k8sClient, hostConf.Namespace, hostConf.NodeName
 	}
+	if egressCfg.Mode == config.EgressModeHashed {
+		startHashedEgress(ctx, state.egressGroup, hostConf.Namespace)
+	}
 
 	return state, datapath, nil
+}
+
+// egressNAT64Prefixes parses the conflist's NAT64 prefix list into the
+// prefixes the NAT64 shard groups serve, in order.
+func egressNAT64Prefixes(raw string) ([]netip.Prefix, error) {
+	parsed, err := config.ParseNAT64Prefixes(raw)
+	if err != nil {
+		return nil, err
+	}
+	prefixes := make([]netip.Prefix, 0, len(parsed))
+	for _, p := range parsed {
+		addr, _ := netip.AddrFromSlice(p.IP)
+		ones, _ := p.Mask.Size()
+		prefixes = append(prefixes, netip.PrefixFrom(addr, ones).Masked())
+	}
+	return prefixes, nil
+}
+
+// startHashedEgress starts what hashed mode needs beyond the sweep itself: the
+// EgressShard watch its members come from, and the netlink watch that makes a
+// shard's withdrawal take effect at once. A watch that fails to start is
+// logged; the group keeps its last members and the ticker keeps sweeping.
+func startHashedEgress(ctx context.Context, g *egressGroup, namespace string) {
+	lister, err := startEgressShardWatchFn(ctx, namespace, g.kick)
+	if err != nil {
+		slog.Error("Hashed egress: EgressShard watch failed to start; the shard group keeps its last members",
+			"err", err)
+	} else {
+		g.shards = lister
+	}
+	go g.watchShardReachability(ctx)
+	slog.Info("Hashed egress mode: spreading tenant egress across the cluster's EgressShards",
+		"resource_namespace", namespace, "hash", g.cfg.Hash, "pinIdle", g.cfg.PinIdle)
 }
 
 // loadEgressShardSIDs parses the host conflist's egress shard list for the
@@ -561,82 +732,151 @@ func startSidecarReturnSweep(ctx context.Context, sem chan struct{}, st ebpfData
 	}
 }
 
-// startEgressRouteRefreshSweep runs one egress_route_table re-resolution pass,
-// which also moves each VRF onto the first reachable of shardSIDs, off Run's
-// goroutine, for the same reason the two sweeps above run off it: an
-// entry whose next hop has no neighbor costs a solicit plus a poll, so a node
-// that has lost its fabric uplink would hold the select loop past the next tick
-// and starve the credential refresh, GC sweeps, and health check with it.
-//
-// sem is a size-1 semaphore, dropping a tick rather than queueing it when the
-// previous pass is still running.
-//
-// A missing pinned map is not an error worth logging on every tick: it means
-// the datapath is not loaded on this node, and the sweep has nothing to do.
-//
-// The ingress sidecar shares these pinned maps from inside a pod network
-// namespace, so the sweep first reads back which VRF routing tables that writer
-// owns and passes them to Refresh to be left alone. Failing to read that set
-// skips the whole sweep: a sweep that cannot tell the two writers apart
-// rewrites the sidecar's entries to host interfaces the pod does not have, and
-// a stale next hop is recoverable where that is not.
-func startEgressRouteRefreshSweep(sem chan struct{}, shardSIDs []net.IP) {
-	select {
-	case sem <- struct{}{}:
-		go func() {
-			defer func() { <-sem }()
-			table, closer, err := egressroutemap.OpenPinnedEgressRouteTable(attach.PinDir)
-			if err != nil {
-				return
-			}
-			defer func() { _ = closer.Close() }()
-
-			registry, registryCloser, err := usidmap.OpenPinnedRegistry(attach.PinDir)
-			if err != nil {
-				return
-			}
-			defer func() { _ = registryCloser.Close() }()
-
-			foreignTableIDs, err := egressroutemap.SidecarOwnedTableIDs(registry.VRF)
-			if err != nil {
-				slog.Error("egress_route_table refresh sweep skipped: could not resolve entry ownership", "err", err)
-				return
-			}
-
-			result, err := table.Refresh(foreignTableIDs, shardSIDs)
-			if err != nil {
-				slog.Error("egress_route_table refresh sweep failed", "err", err,
-					"scanned", result.Scanned, "refreshed", result.Refreshed)
-				return
-			}
-			if result.Refreshed > 0 || result.Unresolved > 0 {
-				slog.Info("egress_route_table refresh sweep complete",
-					"scanned", result.Scanned, "refreshed", result.Refreshed, "reselected", result.Reselected,
-					"unresolved", result.Unresolved, "skipped", result.Skipped)
-			}
-		}()
-	default:
-	}
-}
-
 // radvActorSet tracks the running radv.RunActor goroutines, keyed by host
-// interface name. It is Run's local state, reconciled against the recorded
-// attachments on every tick. The zero value is ready to use.
+// interface name, plus the retry state of attachments not currently served. It
+// is Run's local state, reconciled against the recorded attachments on every
+// tick. The zero value is ready to use.
 //
-// cancel is touched only from Run's own goroutine and is deliberately
-// unguarded, since single ownership is simpler than synchronizing with the
-// actor goroutines. Those goroutines report a failed startup on failed
+// cancel and pending are touched only from Run's own goroutine and are
+// deliberately unguarded, since single ownership is simpler than synchronizing
+// with the actor goroutines. Those goroutines report a failed startup on failed
 // instead, which Run's select drains on its own turn.
 type radvActorSet struct {
-	cancel map[string]context.CancelFunc
-	failed chan string
-	wg     sync.WaitGroup
+	cancel  map[string]context.CancelFunc
+	pending map[string]*radvPending
+	failed  chan radvActorFailure
+	wg      sync.WaitGroup
+	// lastGen numbers each actor started, so a failure reported by an actor
+	// that has since been replaced is told apart from one by its successor.
+	lastGen uint64
 }
 
-// reconcileRadvActors starts one radv.RunActor per newly recorded tap
-// attachment and cancels one for each attachment that has disappeared. It is
-// also called once before Run's loop starts, so attachments already recorded
-// when this daemon starts are served immediately.
+// radvPending is the retry state of one recorded attachment that has no running
+// actor, or whose host interface has gone missing.
+type radvPending struct {
+	// failures counts consecutive failed starts, and retryAt is the earliest
+	// time the next one may run. Both reset whenever the interface loses
+	// carrier, so a guest that restarts gets a fresh, fast retry cycle.
+	failures int
+	retryAt  time.Time
+	// notReady counts consecutive starts that exhausted their retries on
+	// radv.ErrAddrNotReady. The first radvWarnAfterFailures-1 retry on the next
+	// reconcile with no backoff, since the address is normally still being
+	// assigned; from radvWarnAfterFailures on the interface has carrier but no
+	// usable link-local address (for instance IPv6 disabled), so one warning is
+	// logged and retries back off. It resets with failures, and on any other
+	// failure.
+	notReady int
+	// noCarrier records that the last reconcile found the interface without
+	// carrier, so the wait is logged once rather than on every tick.
+	noCarrier bool
+	// missingSince is when a reconcile first found the interface absent, zero
+	// while it exists.
+	missingSince time.Time
+	// removeFailed records that removing the stale record has failed, so the
+	// failure is warned about once rather than on every tick.
+	removeFailed bool
+	// ifindex is the interface index the last reconcile found, zero before
+	// the first. A change means the tap was recreated under the same name.
+	ifindex int
+	// actorGen is the generation of the actor last started on the interface.
+	// A failure report carrying any other generation comes from an actor
+	// already cancelled and replaced, and is ignored.
+	actorGen uint64
+}
+
+// radvActorFailure is an actor goroutine's report that radv.RunActor could not
+// start.
+type radvActorFailure struct {
+	iface string
+	// gen is the generation the actor was started with, matched against
+	// radvPending.actorGen.
+	gen uint64
+	err error
+}
+
+// radvStaleRecordGrace is how long a recorded attachment's host interface must
+// stay missing before its record is removed. DEL removes the record before the
+// tap, and ADD creates the tap before the record, so a missing interface with a
+// record is always stale; the grace only keeps the removal from racing a DEL
+// that is still running.
+var radvStaleRecordGrace = 30 * time.Second
+
+// radvMaxRetryBackoff caps the delay between failed starts on an interface that
+// has carrier. Failures double the delay from radvReconcileInterval upward.
+var radvMaxRetryBackoff = 5 * time.Minute
+
+// radvWarnAfterFailures is the consecutive failed start that is logged as a
+// warning. Later ones would repeat the same warning for as long as the failure
+// lasts.
+const radvWarnAfterFailures = 3
+
+// radvAddrNotReadyRetryDelay and radvAddrNotReadyRetries bound how long an
+// actor goroutine keeps retrying a start that failed with radv.ErrAddrNotReady
+// before reporting it. The tap's link-local address appears, and leaves the
+// tentative state, moments after the tap gains carrier, often just after the
+// carrier event that started the actor, so a short local retry serves the
+// guest within a fraction of a second instead of waiting for the next tick.
+// Vars so tests can shrink them.
+var (
+	radvAddrNotReadyRetryDelay = 100 * time.Millisecond
+	radvAddrNotReadyRetries    = 20
+)
+
+// radvRunActor is the actor each started attachment runs. A var so tests can
+// fake its result without a real interface.
+var radvRunActor = radv.RunActor
+
+// radvNow is the clock reconcileRadvActors reads. A var so tests can move it.
+var radvNow = time.Now
+
+// radvLinkState reports whether iface exists, whether it has carrier, and its
+// interface index. A tap has carrier only while a VMM holds it open, and until
+// then the kernel never assigns it a link-local address, so an actor started on
+// it cannot open its NDP connection. The index tells a tap recreated under the
+// same name apart from the one it replaced. A var so tests can fake the kernel.
+var radvLinkState = func(iface string) (exists, carrier bool, index int, err error) {
+	link, err := netlink.LinkByName(iface)
+	if err != nil {
+		var notFound netlink.LinkNotFoundError
+		if errors.As(err, &notFound) {
+			return false, false, 0, nil
+		}
+		return false, false, 0, err
+	}
+	attrs := link.Attrs()
+	return true, attrs.RawFlags&unix.IFF_LOWER_UP != 0, attrs.Index, nil
+}
+
+// radvInterfaceReplaced records iface's current index in p and reports whether
+// it differs from the one last seen, meaning the interface was deleted and
+// recreated under the same name. The retry state belonged to the old interface,
+// so it is reset, giving the new tap's guest a fresh, fast retry cycle.
+func radvInterfaceReplaced(p *radvPending, iface string, index int) bool {
+	prev := p.ifindex
+	p.ifindex = index
+	if prev == 0 || prev == index {
+		return false
+	}
+	slog.Info("Router advertisement interface was recreated, restarting its actor",
+		"hostInterface", iface, "oldIfindex", prev, "ifindex", index)
+	p.failures = 0
+	p.notReady = 0
+	p.retryAt = time.Time{}
+	return true
+}
+
+// reconcileRadvActors starts one radv.RunActor per recorded tap attachment that
+// is ready to be served and cancels one for each attachment that has
+// disappeared. It is also called once before Run's loop starts, so attachments
+// already recorded when this daemon starts are served immediately.
+//
+// An attachment is ready once its host interface has carrier and any backoff
+// from earlier failed starts has elapsed. A tap without carrier belongs to a
+// guest whose VMM has not opened it, whether because it is still booting or
+// because it never will, so it is waited on quietly rather than retried. A
+// record whose host interface stays missing past radvStaleRecordGrace is
+// removed, since nothing else would ever remove it once its DEL has been missed.
 //
 // A listing failure is never fatal. Resending and soliciting is best-effort
 // maintenance for already-attached guests, so running actors are left alone
@@ -651,36 +891,75 @@ func reconcileRadvActors(ctx context.Context, actors *radvActorSet) {
 
 	if actors.cancel == nil {
 		actors.cancel = make(map[string]context.CancelFunc)
+		actors.pending = make(map[string]*radvPending)
 		// Buffered well past any realistic node's attachment count, so a run
 		// of startup failures cannot block an actor goroutine on this send.
-		// radvActorFailed sends non-blocking anyway, so a full channel only
+		// The goroutine sends non-blocking anyway, so a full channel only
 		// delays a retry.
-		actors.failed = make(chan string, 256)
+		actors.failed = make(chan radvActorFailure, 256)
 	}
 
+	now := radvNow()
 	seen := make(map[string]struct{}, len(records))
 	for _, r := range records {
+		exists, carrier, index, err := radvLinkState(r.HostInterface)
+		if err != nil {
+			// Unknown, so leave the attachment as it is until a tick can tell.
+			slog.Debug("Failed to look up router advertisement interface",
+				"err", err, "hostInterface", r.HostInterface)
+			seen[r.HostInterface] = struct{}{}
+			continue
+		}
+		p := radvPendingFor(actors, r.HostInterface)
+		if !exists {
+			if !removeStaleRadvRecord(p, r.HostInterface, now) {
+				seen[r.HostInterface] = struct{}{}
+			}
+			continue
+		}
+		p.missingSince = time.Time{}
 		seen[r.HostInterface] = struct{}{}
-		if _, running := actors.cancel[r.HostInterface]; running {
+		if radvInterfaceReplaced(p, r.HostInterface, index) {
+			if cancel, running := actors.cancel[r.HostInterface]; running {
+				// Its connection is bound to the deleted interface and would
+				// never reach the new tap's guest. Stop it, so one is started
+				// on the new tap below as soon as that tap is ready.
+				cancel()
+				delete(actors.cancel, r.HostInterface)
+			}
+		}
+
+		if cancel, running := actors.cancel[r.HostInterface]; running {
+			if !carrier {
+				// The guest went away while its actor kept running. Stop the
+				// actor, so the carrier's return starts a fresh one that sends
+				// an immediate advertisement and a new initial burst.
+				cancel()
+				delete(actors.cancel, r.HostInterface)
+				radvReadyToStart(p, r.HostInterface, carrier, now)
+			}
+			continue
+		}
+		if !radvReadyToStart(p, r.HostInterface, carrier, now) {
 			continue
 		}
 
 		actorCtx, cancel := context.WithCancel(ctx)
 		actors.cancel[r.HostInterface] = cancel
+		actors.lastGen++
+		p.actorGen = actors.lastGen
 		actors.wg.Add(1)
-		go func(iface string, mtu int) {
+		go func(iface string, mtu int, gen uint64) {
 			defer actors.wg.Done()
-			if err := radv.RunActor(actorCtx, iface, mtu); err != nil {
-				slog.Warn("Router advertisement actor failed to start, will retry next reconcile",
-					"err", err, "hostInterface", iface)
+			if err := runRadvActor(actorCtx, iface, mtu); err != nil {
 				select {
-				case actors.failed <- iface:
+				case actors.failed <- radvActorFailure{iface: iface, gen: gen, err: err}:
 				default:
 					slog.Warn("Router advertisement failed-actor channel full, retry may be delayed",
-						"hostInterface", iface)
+						"err", err, "hostInterface", iface)
 				}
 			}
-		}(r.HostInterface, r.MTU)
+		}(r.HostInterface, r.MTU, p.actorGen)
 	}
 
 	for iface, cancel := range actors.cancel {
@@ -690,24 +969,169 @@ func reconcileRadvActors(ctx context.Context, actors *radvActorSet) {
 		cancel()
 		delete(actors.cancel, iface)
 	}
+	for iface := range actors.pending {
+		if _, ok := seen[iface]; !ok {
+			delete(actors.pending, iface)
+		}
+	}
 }
 
-// radvActorFailed clears the map entry for an actor that could not start, so
-// the next reconcile sees the attachment as unserved and retries it. Without
-// it, reconcileRadvActors would stay convinced the actor is running. Deleting a
-// key that is already gone, because the attachment itself disappeared, is a
-// safe no-op.
+// runRadvActor runs radvRunActor on iface, retrying a start that fails with
+// radv.ErrAddrNotReady every radvAddrNotReadyRetryDelay, up to
+// radvAddrNotReadyRetries times, before returning the error.
+func runRadvActor(ctx context.Context, iface string, mtu int) error {
+	for attempt := 0; ; attempt++ {
+		err := radvRunActor(ctx, iface, mtu)
+		if !errors.Is(err, radv.ErrAddrNotReady) || attempt >= radvAddrNotReadyRetries {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(radvAddrNotReadyRetryDelay):
+		}
+	}
+}
+
+// removeStaleRadvRecord handles a record whose host interface is missing. It
+// notes when the interface was first found missing, and once it has stayed
+// missing past radvStaleRecordGrace removes the record, reporting true.
+func removeStaleRadvRecord(p *radvPending, iface string, now time.Time) bool {
+	if p.missingSince.IsZero() {
+		p.missingSince = now
+		return false
+	}
+	if now.Sub(p.missingSince) < radvStaleRecordGrace {
+		return false
+	}
+	// Only a record written before the interface was first found missing is
+	// stale. A newer one comes from an ADD that is creating the interface again.
+	removed, err := radv.RemoveStaleAttachment(radv.DefaultStateDir, iface, p.missingSince)
+	if err != nil {
+		if !p.removeFailed {
+			slog.Warn("Failed to remove router advertisement record for missing interface, will keep retrying",
+				"err", err, "hostInterface", iface)
+		} else {
+			slog.Debug("Failed to remove router advertisement record for missing interface",
+				"err", err, "hostInterface", iface)
+		}
+		p.removeFailed = true
+		return false
+	}
+	if !removed {
+		p.missingSince = time.Time{}
+		return false
+	}
+	slog.Info("Removed router advertisement record for missing interface",
+		"hostInterface", iface, "missingFor", now.Sub(p.missingSince).Round(time.Second))
+	return true
+}
+
+// radvReadyToStart reports whether an actor should be started on an existing
+// interface now: it has carrier and any backoff from earlier failures has
+// elapsed. Losing carrier resets the backoff, so a guest that restarts is
+// served as soon as its VMM opens the tap again.
+func radvReadyToStart(p *radvPending, iface string, carrier bool, now time.Time) bool {
+	if !carrier {
+		if !p.noCarrier {
+			slog.Debug("Router advertisement interface has no carrier, waiting for its guest",
+				"hostInterface", iface)
+		}
+		p.noCarrier = true
+		p.failures = 0
+		p.notReady = 0
+		p.retryAt = time.Time{}
+		return false
+	}
+	p.noCarrier = false
+
+	return !now.Before(p.retryAt)
+}
+
+// radvPendingFor returns iface's retry state, creating it on first use.
+func radvPendingFor(actors *radvActorSet, iface string) *radvPending {
+	p, ok := actors.pending[iface]
+	if !ok {
+		p = &radvPending{}
+		actors.pending[iface] = p
+	}
+	return p
+}
+
+// radvBackoff returns the delay after the nth consecutive failure: it starts at
+// radvReconcileInterval, doubles each time and stops at radvMaxRetryBackoff.
+func radvBackoff(n int) time.Duration {
+	backoff := radvReconcileInterval << min(max(n-1, 0), 16)
+	if backoff <= 0 || backoff > radvMaxRetryBackoff {
+		backoff = radvMaxRetryBackoff
+	}
+	return backoff
+}
+
+// radvActorFailed clears the map entry for an actor that could not start, so a
+// later reconcile sees the attachment as unserved and retries it once its
+// backoff has elapsed. Without it, reconcileRadvActors would stay convinced the
+// actor is running. A report for an attachment that is already gone, or from an
+// actor since replaced by a newer one on the same name (a recreated tap), is a
+// safe no-op, so it cannot cancel the actor serving the new tap.
+//
+// A start that failed only because the interface's link-local address is not
+// usable yet (radv.ErrAddrNotReady) is retried on the next reconcile and does
+// not count toward the backoff: the address is still being assigned, and
+// counting it would delay the guest's first advertisement for no fault of its
+// own. Only when that keeps happening, radvWarnAfterFailures times in a row,
+// does it warn once and back off like an ordinary failure.
 //
 // Each attempt derives its context from one that lives as long as the process.
 // Only cancelling detaches the derived context. Deleting the entry alone leaves
 // it attached, so a retry loop grows this daemon's memory without bound.
-func radvActorFailed(actors *radvActorSet, iface string) {
-	cancel, ok := actors.cancel[iface]
+func radvActorFailed(actors *radvActorSet, failure radvActorFailure) {
+	cancel, ok := actors.cancel[failure.iface]
 	if !ok {
 		return
 	}
+	p := radvPendingFor(actors, failure.iface)
+	if failure.gen != p.actorGen {
+		return
+	}
 	cancel()
-	delete(actors.cancel, iface)
+	delete(actors.cancel, failure.iface)
+
+	if errors.Is(failure.err, radv.ErrAddrNotReady) {
+		p.notReady++
+		if p.notReady < radvWarnAfterFailures {
+			p.retryAt = time.Time{}
+			slog.Debug("Router advertisement interface address not ready yet, will retry",
+				"err", failure.err, "hostInterface", failure.iface)
+			return
+		}
+		backoff := radvBackoff(p.notReady - radvWarnAfterFailures + 1)
+		p.retryAt = radvNow().Add(backoff)
+		if p.notReady == radvWarnAfterFailures {
+			slog.Warn("Router advertisement interface has carrier but no usable link-local address, backing off",
+				"err", failure.err, "hostInterface", failure.iface, "attempts", p.notReady, "maxBackoff", radvMaxRetryBackoff)
+		}
+		return
+	}
+	p.notReady = 0
+	p.failures++
+	backoff := radvBackoff(p.failures)
+	p.retryAt = radvNow().Add(backoff)
+
+	if p.failures == radvWarnAfterFailures {
+		slog.Warn("Router advertisement actor keeps failing to start, backing off",
+			"err", failure.err, "hostInterface", failure.iface, "failures", p.failures, "maxBackoff", radvMaxRetryBackoff)
+		return
+	}
+	slog.Debug("Router advertisement actor failed to start, will retry",
+		"err", failure.err, "hostInterface", failure.iface, "failures", p.failures, "retryIn", backoff)
+}
+
+// NewMetrics creates the series the run daemon serves at /metrics, before the
+// datapath collectors that need loaded eBPF objects are added. Run calls it
+// once.
+func NewMetrics() *metrics.Metrics {
+	return metrics.New()
 }
 
 // Run executes the CNI installer main container tasks:
@@ -726,18 +1150,25 @@ func radvActorFailed(actors *radvActorSet, iface string) {
 //     reports SERVING once the process is up, since credential refresh and log
 //     rotation have no meaningful unhealthy state; a separate
 //     ebpfHealthServiceName service reports the polled result of attach.Health.
-//  7. Sweeps stale vrf_table entries and reconciles nptv6_table entries on a
-//     ticker. Both run here rather than in galactic-router's GC controller
-//     because the pinned maps exist only inside this container.
+//  7. Rebuilds the attachment and per-node rows only CNI ADD otherwise
+//     writes, once the datapath loads and again on the GC ticker, so a map
+//     recreated empty does not stay empty until every workload re-attaches.
+//     Each pass runs off this goroutine. The same ticker also sweeps stale
+//     vrf_table and vpc_attribution_table entries (reconciled together
+//     against the same live set) and reconciles nptv6_table entries. All of
+//     this runs here rather than in
+//     galactic-router's GC controller because the pinned maps exist only
+//     inside this container.
 //  8. Runs one radv.RunActor per recorded tap attachment, reconciled on a short
-//     ticker. Each actor resends Router Advertisements on a jittered schedule
-//     and replies to that guest's solicitations. This runs here, not from
+//     ticker and whenever a tap gains carrier. Each actor advertises as soon as
+//     it starts, resends Router Advertisements on a jittered schedule, and
+//     replies to that guest's solicitations. This runs here, not from
 //     galactic-tap's cmdAdd, because a guest's boot outlives that short-lived
 //     process. It is independent of the eBPF datapath and runs regardless.
 func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 	slog.Info("Starting CNI installer run daemon", "grpcHealthPort", grpcHealthPort, "metricsPort", metricsPort)
 
-	m := metrics.New()
+	m := NewMetrics()
 
 	ebpfState, datapath, err := startEBPFDatapath(ctx, m)
 	if err != nil {
@@ -756,9 +1187,20 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 	// the BGPRouter carrying the locator may not exist yet.
 	reconcileLocatorLocalRoute(ctx, ebpfState)
 
+	// Rebuild the attachment rows only CNI ADD otherwise writes, which a map
+	// recreated by this load has lost. Off this goroutine and retried while a
+	// pass fails or leaves attachments pending; the GC tick below repeats it.
+	// Size-1 semaphore, so the startup and tick passes never overlap.
+	datapathRepairSem := make(chan struct{}, 1)
+	startDatapathRepair(ctx, datapathRepairSem, ebpfState)
+
+	// Move DSR replies off an uplink the moment it loses carrier or its
+	// neighbor, rather than at the next repair pass.
+	startPublicUplinkWatch(ctx, ebpfState)
+
 	// Serve Prometheus metrics at the conventional /metrics scrape path.
 	metricsMux := http.NewServeMux()
-	metricsMux.Handle("/metrics", m.Handler())
+	metricsMux.Handle("/metrics", instmetrics.Handler())
 	metricsSrv := &http.Server{
 		Addr:              fmt.Sprintf(":%d", metricsPort),
 		Handler:           metricsMux,
@@ -829,8 +1271,12 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 	reconcileRadvActors(ctx, radvActors)
 	defer radvActors.wg.Wait()
 
-	radvReconcileTicker := time.NewTicker(radvReconcileInterval)
-	defer radvReconcileTicker.Stop()
+	// Reconciled every radvReconcileInterval, and again the moment a tap
+	// gains carrier, which is when its VMM opens it, so the guest's first
+	// advertisement does not wait for the next tick.
+	radvReconcileCh := make(chan struct{}, 1)
+	go signalEvery(ctx, radvReconcileInterval, radvReconcileCh)
+	go watchTapCarrier(ctx, radvReconcileCh)
 
 	tapNeighTicker := time.NewTicker(tapNeighReconcileInterval)
 	defer tapNeighTicker.Stop()
@@ -840,11 +1286,20 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 	// Size-1 semaphore, so at most one sweep runs at a time and a tick
 	// arriving during one is dropped instead of piling up behind it.
 	tapNeighSem := make(chan struct{}, 1)
+	hostLinkRepairSem := make(chan struct{}, 1)
+	staleTapSem := make(chan struct{}, 1)
+	staleTaps := &staleTapReclaimer{}
 	sidecarReturnSem := make(chan struct{}, 1)
+	endpointSliceRepairSem := make(chan struct{}, 1)
+
+	// Once now, so a node restarting with a host link already stranded does
+	// not wait out the first tick.
+	startHostLinkRepair(hostLinkRepairSem, m.HostLinks)
 
 	egressRouteRefreshTicker := time.NewTicker(egressRouteRefreshInterval)
 	defer egressRouteRefreshTicker.Stop()
-	egressRouteRefreshSem := make(chan struct{}, 1)
+	go ebpfState.egressGroup.run(ctx)
+	ebpfState.egressGroup.kick()
 
 	for {
 		select {
@@ -875,11 +1330,28 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 
 		case <-ebpfHealthTicker.C:
 			reportEBPFHealth(ebpfState, healthSrv, &ebpfLastHealthy)
+			ebpfState.mssClamp.reconcile()
 
 		case <-ebpfGCSweepTicker.C:
+			if ebpfState.objs != nil {
+				if removed, err := attach.SweepAttachmentIdentities(ebpfState.objs.AttachmentIdentityTable); err != nil {
+					slog.Error("GC: failed to sweep attachment identity map", "err", err)
+				} else if removed != 0 {
+					slog.Info("GC: removed stale attachment identities", "removed", removed)
+				}
+			}
 			if ebpfState.k8sClient == nil {
 				continue
 			}
+			// Off this goroutine. Ordering against the sweep below does
+			// not matter: the sweep reaps only keys no live CRD names,
+			// and the repair writes keys for live CRDs only.
+			repairDatapathOnTick(ctx, datapathRepairSem, ebpfState)
+			repairEndpointSlicesOnTick(ctx, endpointSliceRepairSem, ebpfState)
+			// Taps no DEL removed whose BGPAdvertisement is gone too: the
+			// router's GC no longer sees them, and this daemon owns their
+			// eBPF rows and the tap teardown.
+			startStaleTapReclaim(ctx, staleTapSem, staleTaps, ebpfState, m.HostLinks)
 			result := gc.SweepEBPFVRFTable(ctx, ebpfState.k8sClient, ebpfState.namespace, ebpfState.nodeName, attach.PinDir)
 			logEBPFVRFSweepResult(result)
 
@@ -892,7 +1364,7 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 					"removed", nptv6Result.EBPFNPTv6EntriesRemoved, "errors", nptv6Result.Errors)
 			}
 
-		case <-radvReconcileTicker.C:
+		case <-radvReconcileCh:
 			reconcileRadvActors(ctx, radvActors)
 
 		case <-tapNeighTicker.C:
@@ -909,6 +1381,10 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 			// and starve the credential refresh, GC sweeps, and health check
 			// with it.
 			startTapNeighborSweep(tapNeighSem)
+			// Re-enslave any host link whose VRF was deleted under it, on
+			// the same pace: until it is, the guest is routed outside its
+			// VPC.
+			startHostLinkRepair(hostLinkRepairSem, m.HostLinks)
 
 		case <-sidecarReturnTicker.C:
 			// Install and re-assert the host side of the ingress sidecar's
@@ -926,11 +1402,18 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 			// stay wrong for the life of the node. The same pass moves each
 			// VRF onto the first reachable shard in the configured order,
 			// since the one ADD picked may just have been the first whose
-			// route happened to arrive.
-			startEgressRouteRefreshSweep(egressRouteRefreshSem, ebpfState.egressShardSIDs)
+			// route happened to arrive. In hashed mode it also re-resolves
+			// the cluster's shard group; see egressGroup.
+			//
+			// Off this goroutine, on egressGroup's own: an entry whose next
+			// hop has no neighbor costs a solicit plus a poll, so a node that
+			// has lost its fabric uplink would otherwise hold the select loop
+			// past the next tick and starve the credential refresh, GC
+			// sweeps and health check with it.
+			ebpfState.egressGroup.kick()
 
-		case iface := <-radvActors.failed:
-			radvActorFailed(radvActors, iface)
+		case failure := <-radvActors.failed:
+			radvActorFailed(radvActors, failure)
 		}
 	}
 }
@@ -970,10 +1453,12 @@ func reportEBPFHealth(st ebpfDatapathState, healthSrv *health.Server, lastHealth
 // worth logging. Split out of Run's select to keep it within the gocyclo
 // budget.
 func logEBPFVRFSweepResult(result gc.CleanupResult) {
-	if result.EBPFVRFEntriesRemoved > 0 || result.EBPFVRFEntriesRegistered > 0 || result.Errors > 0 {
+	if result.EBPFVRFEntriesRemoved > 0 || result.EBPFVRFEntriesRegistered > 0 || result.EBPFVRFEntriesRewritten > 0 ||
+		result.VRFTableReservationsReleased > 0 || result.EgressRouteTablesRemoved > 0 || result.Errors > 0 {
 		slog.Info("eBPF vrf_table GC sweep complete",
 			"removed", result.EBPFVRFEntriesRemoved, "registered", result.EBPFVRFEntriesRegistered,
-			"errors", result.Errors)
+			"rewritten", result.EBPFVRFEntriesRewritten, "reservationsReleased", result.VRFTableReservationsReleased,
+			"egressTablesRemoved", result.EgressRouteTablesRemoved, "errors", result.Errors)
 	}
 }
 

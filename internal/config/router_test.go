@@ -18,6 +18,8 @@ const (
 	// from RouterConfig by the galactic-gateway split.
 	testGatewayIface = "eth0"
 	testGatewaySRv6  = "2001:db8:3::1"
+	// testHostProcSys is the procfs root the gateway and NAT DaemonSets set.
+	testHostProcSys = "/host/proc/sys"
 )
 
 func TestRouterConfigDefaults(t *testing.T) {
@@ -41,14 +43,20 @@ func TestRouterConfigDefaults(t *testing.T) {
 	if cfg.Reflector {
 		t.Error("Reflector = true, want false")
 	}
-	if cfg.WebhookEnabled {
-		t.Error("WebhookEnabled = true, want false (disabled by default)")
+	if cfg.ServiceFrontendEnabled {
+		t.Error("service frontends must be disabled by default")
 	}
-	if cfg.WebhookPort != DefaultRouterWebhookPort {
-		t.Errorf("WebhookPort = %d, want %d", cfg.WebhookPort, DefaultRouterWebhookPort)
+	if len(cfg.BMPStations) != 0 {
+		t.Errorf("BMPStations = %v, want none (BMP disabled by default)", cfg.BMPStations)
 	}
-	if cfg.WebhookCertDir != "" {
-		t.Errorf("WebhookCertDir = %q, want empty", cfg.WebhookCertDir)
+	if cfg.BMPPolicy != DefaultRouterBMPPolicy {
+		t.Errorf("BMPPolicy = %q, want %q", cfg.BMPPolicy, DefaultRouterBMPPolicy)
+	}
+	if cfg.BMPStatisticsInterval != DefaultRouterBMPStatisticsInterval {
+		t.Errorf("BMPStatisticsInterval = %v, want %v", cfg.BMPStatisticsInterval, DefaultRouterBMPStatisticsInterval)
+	}
+	if cfg.GoBGPAPIDir != "" {
+		t.Errorf("GoBGPAPIDir = %q, want empty", cfg.GoBGPAPIDir)
 	}
 }
 
@@ -61,9 +69,10 @@ func TestRouterConfigEnvOverride(t *testing.T) {
 	t.Setenv(EnvRouterGRPCHealthPort, "5179")
 	t.Setenv(EnvRouterGCNamespace, "custom-ns")
 	t.Setenv(EnvRouterGCInterval, "10m")
-	t.Setenv(EnvRouterWebhookEnabled, testBoolTrue)
-	t.Setenv(EnvRouterWebhookPort, "9444")
-	t.Setenv(EnvRouterWebhookCertDir, "/tmp/certs")
+	t.Setenv(EnvRouterBMPStations, "gobmp.galactic-system.svc:5000, [2001:db8::5]:5000,")
+	t.Setenv(EnvRouterBMPPolicy, "local-rib")
+	t.Setenv(EnvRouterBMPStatisticsInterval, "0s")
+	t.Setenv(EnvRouterGoBGPAPIDir, "/run/galactic-router")
 
 	cfg := NewRouterConfig()
 
@@ -91,14 +100,18 @@ func TestRouterConfigEnvOverride(t *testing.T) {
 	if cfg.GCInterval != 10*time.Minute {
 		t.Errorf("GCInterval = %v, want 10m", cfg.GCInterval)
 	}
-	if !cfg.WebhookEnabled {
-		t.Error("WebhookEnabled = false, want true")
+	wantStations := []string{"gobmp.galactic-system.svc:5000", "[2001:db8::5]:5000"}
+	if strings.Join(cfg.BMPStations, ",") != strings.Join(wantStations, ",") {
+		t.Errorf("BMPStations = %q, want %q", cfg.BMPStations, wantStations)
 	}
-	if cfg.WebhookPort != 9444 {
-		t.Errorf("WebhookPort = %d, want 9444", cfg.WebhookPort)
+	if cfg.BMPPolicy != "local-rib" {
+		t.Errorf("BMPPolicy = %q, want local-rib", cfg.BMPPolicy)
 	}
-	if cfg.WebhookCertDir != "/tmp/certs" {
-		t.Errorf("WebhookCertDir = %q, want %q", cfg.WebhookCertDir, "/tmp/certs")
+	if cfg.BMPStatisticsInterval != 0 {
+		t.Errorf("BMPStatisticsInterval = %v, want 0", cfg.BMPStatisticsInterval)
+	}
+	if cfg.GoBGPAPIDir != "/run/galactic-router" {
+		t.Errorf("GoBGPAPIDir = %q, want /run/galactic-router", cfg.GoBGPAPIDir)
 	}
 }
 
@@ -161,12 +174,68 @@ func TestRouterConfigValidate(t *testing.T) {
 			wantErr: testErrGRPCHealthPortRange,
 		},
 		{
-			name: "invalid webhook port",
+			name: "valid bmp stations",
 			envVars: map[string]string{
 				EnvRouterNodeName:    testRouterNodeName,
-				EnvRouterWebhookPort: "0",
+				EnvRouterBMPStations: "gobmp:5000,[fc00:0:7::1]:5000,10.0.0.1:11019",
 			},
-			wantErr: "webhook port must be between",
+			wantErr: "",
+		},
+		{
+			name: "bmp station without port",
+			envVars: map[string]string{
+				EnvRouterNodeName:    testRouterNodeName,
+				EnvRouterBMPStations: "gobmp",
+			},
+			wantErr: EnvRouterBMPStations,
+		},
+		{
+			name: "bmp station with port 0",
+			envVars: map[string]string{
+				EnvRouterNodeName:    testRouterNodeName,
+				EnvRouterBMPStations: "gobmp:0",
+			},
+			wantErr: "port must be between 1 and 65535",
+		},
+		{
+			name: "bmp station without host",
+			envVars: map[string]string{
+				EnvRouterNodeName:    testRouterNodeName,
+				EnvRouterBMPStations: ":5000",
+			},
+			wantErr: "has no host",
+		},
+		{
+			name: "unbracketed ipv6 bmp station",
+			envVars: map[string]string{
+				EnvRouterNodeName:    testRouterNodeName,
+				EnvRouterBMPStations: "fc00:0:7::1:5000",
+			},
+			wantErr: EnvRouterBMPStations,
+		},
+		{
+			name: "unknown bmp policy",
+			envVars: map[string]string{
+				EnvRouterNodeName:  testRouterNodeName,
+				EnvRouterBMPPolicy: "both",
+			},
+			wantErr: EnvRouterBMPPolicy,
+		},
+		{
+			name: "fractional bmp statistics interval",
+			envVars: map[string]string{
+				EnvRouterNodeName:              testRouterNodeName,
+				EnvRouterBMPStatisticsInterval: "1500ms",
+			},
+			wantErr: EnvRouterBMPStatisticsInterval,
+		},
+		{
+			name: "bmp statistics interval too long",
+			envVars: map[string]string{
+				EnvRouterNodeName:              testRouterNodeName,
+				EnvRouterBMPStatisticsInterval: "24h",
+			},
+			wantErr: EnvRouterBMPStatisticsInterval,
 		},
 	}
 
@@ -191,5 +260,78 @@ func TestRouterConfigValidate(t *testing.T) {
 				t.Errorf("Validate() = %q, want error containing %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestParseBMPStation(t *testing.T) {
+	tests := []struct {
+		in       string
+		wantHost string
+		wantPort uint16
+		wantErr  bool
+	}{
+		{in: "gobmp.galactic-system.svc:5000", wantHost: "gobmp.galactic-system.svc", wantPort: 5000},
+		{in: "[fc00:0:7::1]:5000", wantHost: "fc00:0:7::1", wantPort: 5000},
+		{in: "10.0.0.1:65535", wantHost: "10.0.0.1", wantPort: 65535},
+		{in: "gobmp", wantErr: true},
+		{in: "gobmp:65536", wantErr: true},
+		{in: "gobmp:abc", wantErr: true},
+		{in: "[]:5000", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.in, func(t *testing.T) {
+			host, port, err := ParseBMPStation(tt.in)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if !tt.wantErr && (host != tt.wantHost || port != tt.wantPort) {
+				t.Errorf("= %q, %d, want %q, %d", host, port, tt.wantHost, tt.wantPort)
+			}
+		})
+	}
+}
+
+func TestRouterConfigServiceFrontendEnv(t *testing.T) {
+	t.Setenv(EnvRouterServiceFrontendEnabled, testBoolTrue)
+	if !NewRouterConfig().ServiceFrontendEnabled {
+		t.Fatal("explicit service frontend enablement was ignored")
+	}
+}
+
+func TestRouterConfigTrafficPolicy(t *testing.T) {
+	if NewRouterConfig().TrafficPolicy {
+		t.Fatal("traffic policy is on by default")
+	}
+	t.Setenv(EnvRouterNodeName, "node-a")
+	t.Setenv(EnvRouterTrafficPolicy, testBoolTrue)
+	cfg := NewRouterConfig()
+	if !cfg.TrafficPolicy {
+		t.Fatal("explicit traffic policy enablement was ignored")
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() = %v", err)
+	}
+	cfg.Reflector = true
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("a route reflector accepted traffic policy")
+	}
+}
+
+func TestRouterConfigServiceSpreadPairing(t *testing.T) {
+	t.Setenv(EnvRouterNodeName, "node-a")
+	if got := NewRouterConfig().ServiceSpreadPairing; got != DefaultRouterServiceSpreadPairing {
+		t.Fatalf("default Spread pairing = %q, want %q", got, DefaultRouterServiceSpreadPairing)
+	}
+	t.Setenv(EnvRouterServiceSpreadPairing, "rendezvous")
+	cfg := NewRouterConfig()
+	if cfg.ServiceSpreadPairing != "rendezvous" {
+		t.Fatalf("Spread pairing = %q, want rendezvous", cfg.ServiceSpreadPairing)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() = %v", err)
+	}
+	cfg.ServiceSpreadPairing = "hash"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("an unknown Spread pairing was accepted")
 	}
 }

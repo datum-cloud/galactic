@@ -1,0 +1,23 @@
+# Scrapes each egress shard's galactic-nat metrics port (metrics, 9182), which
+# serves the session table, the NAT datapath's drop counters and the uplinks'
+# per-queue NIC receive counters. The pod uses hostNetwork, so its pod IP is
+# the node's own. The pod labels do not depend on the XDP attach mode, so
+# this covers shards in either.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: galactic-nat
+  labels:
+    app.kubernetes.io/name: galactic-nat
+spec:
+  # job="galactic-nat", which the alert rules match on.
+  jobLabel: app.kubernetes.io/name
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: galactic-nat
+  podMetricsEndpoints:
+    - port: metrics
+      interval: 30s
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_pod_node_name]
+          targetLabel: node

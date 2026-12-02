@@ -34,6 +34,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"go.datum.net/galactic/internal/plumbing/nldump"
 )
 
 // PluginType is the "type" value the installer writes into the static
@@ -65,15 +67,18 @@ type HostConf struct {
 	// entry here -- only NAT64Prefix below.
 	EgressShardSIDs string `json:"egress_shard_sids,omitempty"`
 
-	// NAT64Prefix is the fabric-wide NAT64 prefix, written by the installer
-	// from the same environment. Empty means this fabric has no NAT64 and a VRF
-	// gets no route toward it.
+	// NAT64Prefix is the comma-separated fabric-wide NAT64 prefix list, written
+	// by the installer from the same environment. A single prefix is a one-entry
+	// list, so a conflist written before the list form reads unchanged. Empty
+	// means this fabric has no NAT64 and a VRF gets no route toward it.
 	NAT64Prefix string `json:"nat64_prefix,omitempty"`
 
 	// EBPFInterfaces is the comma-separated interface list, written by the
 	// installer from its own environment or auto-detection. The installer runs
 	// as an init container sharing its pod's environment with the long-running
-	// one, so its detection is correct there.
+	// one, so its detection is correct there. The long-running container then
+	// rewrites it whenever the datapath's attached set changes, since the init
+	// container often runs before BGP has brought up every fabric link.
 	//
 	// The BGP plugin, invoked per pod by the CNI runtime rather than being a
 	// long-lived process with configurable environment, would otherwise never
@@ -264,7 +269,7 @@ func DetectNodeNameFromAPI() (string, error) {
 		return "", fmt.Errorf("list nodes: %w", err)
 	}
 
-	addrs, err := netlink.AddrList(nil, netlink.FAMILY_ALL)
+	addrs, err := nldump.AddrList(nil, netlink.FAMILY_ALL)
 	if err != nil {
 		return "", fmt.Errorf("list local addresses: %w", err)
 	}

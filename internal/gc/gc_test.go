@@ -9,9 +9,9 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/crdnames"
 	"go.datum.net/galactic/internal/plumbing/intf"
-	bgpv1alpha1 "go.datum.net/network/api/v1alpha1"
 )
 
 const (
@@ -48,6 +48,22 @@ func TestCollectNetNSPaths(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Annotations: map[string]string{
 						"galactic.datum.net/srv6-sid": "2001:db8::1234:5678",
+					},
+				},
+			},
+			want: map[string]string{},
+		},
+		{
+			// galactic-controller withdraws a listener attachment's /128;
+			// with no netns annotation, GC never judges it orphaned.
+			name: "edge listener advertisement",
+			adv: &bgpv1alpha1.BGPAdvertisement{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   crdnames.EdgeListenerAdvertisementName("uid-attachment"),
+					Labels: map[string]string{crdnames.LabelEdgeListener: "uid-listener"},
+					Annotations: map[string]string{
+						crdnames.AnnotationEdgeListener:           "galactic-system/public",
+						crdnames.AnnotationEdgeListenerAttachment: "edge/ea-a",
 					},
 				},
 			},
@@ -123,11 +139,9 @@ func TestParseVRFName(t *testing.T) {
 			wantOk:  true,
 		},
 		{
-			// parseVRFName must keep rejecting the legacy shape: it feeds
-			// vrf.Delete, which rebuilds the current name from the VPC and
-			// would no-op against a legacy interface. RemoveOrphanedVRFs
-			// relies on this to route legacy names into its by-name fallback.
-			name:    "legacy VRF name is not resolvable to a deletable VPC",
+			// parseVRFName matches the current shape only; vpcFromVRFName
+			// is what also resolves a legacy name.
+			name:    "legacy VRF name does not match the current shape",
 			vrfName: testVRFNameLegacy,
 			wantOk:  false,
 		},

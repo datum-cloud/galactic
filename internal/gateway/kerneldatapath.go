@@ -6,6 +6,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -22,18 +23,48 @@ import (
 // and this is the one place the two representations meet.
 func protoNumber(protocol string) (uint8, error) {
 	switch protocol {
-	case "tcp":
+	case protocolTCP:
 		return 6, nil
-	case "udp":
+	case protocolUDP:
 		return 17, nil
 	default:
 		return 0, fmt.Errorf("kerneldatapath: unsupported protocol %q (want \"tcp\" or \"udp\")", protocol)
 	}
 }
 
+// affinityNumber maps a rule's affinity string to the edgeprog Affinity value
+// vip_table stores, an empty string meaning "None", and rejects anything else.
+func affinityNumber(affinity string) (uint8, error) {
+	switch affinity {
+	case "", affinityNone:
+		return edgeprog.AffinityNone, nil
+	case affinityClientIP:
+		return edgeprog.AffinityClientIP, nil
+	case affinityClientIPAndProtocol:
+		return edgeprog.AffinityClientIPAndProtocol, nil
+	default:
+		return 0, fmt.Errorf(
+			"kerneldatapath: unsupported affinity %q (want \"None\", \"ClientIP\" or \"ClientIPAndProtocol\")",
+			affinity)
+	}
+}
+
+// addressKeyed is a DesiredBackend whose Maglev key is its address alone. A
+// rule with a client-IP affinity builds its table from these, so its table
+// depends only on its backends' addresses, and another rule over the same
+// addresses, whatever their ports, gets the same table and so pins a client to
+// the same backend.
+type addressKeyed struct{ DesiredBackend }
+
+// Key implements maglev.Backend.
+func (b addressKeyed) Key() string {
+	return b.Address.String()
+}
+
 // vipKeysForRule returns the vip_table keys ApplyRule registers for rule, one
 // per VIP address, the map being keyed by protocol, port, and address with the
-// backend list and Maglev table identical across every VIP a rule owns.
+// backend list and Maglev table identical across every VIP of one family a
+// rule owns.
 func vipKeysForRule(rule DesiredRule) ([]edgemap.VIPKey, error) {
 	proto, err := protoNumber(rule.Protocol)
 	if err != nil {
@@ -47,29 +78,40 @@ func vipKeysForRule(rule DesiredRule) ([]edgemap.VIPKey, error) {
 }
 
 // buildMaglevTable builds the ordered backend list and the flattened Maglev
-// lookup table Register expects from rule.Backends:
+// lookup table Register expects from in, the backends of one of rule's VIP
+// families:
 //
 //  1. Reject up front when the backend count exceeds the cap. The CRD already
 //     bounds it, but a silently truncated array is worse than a clear error.
 //  2. Build a Maglev table over the backends, each of which supplies its own
-//     key.
+//     key: its address and port, or under a client-IP affinity its address
+//     alone (see addressKeyed). The latter refuses two backends sharing an
+//     address.
 //  3. The table returns its backend set sorted by key, and that order becomes
 //     each backend's index into the returned slice, and so into the map value's
 //     fixed-size array.
 //  4. For each slot, resolve the assigned backend and translate it back to its
 //     index through a key-to-index map built from the same sorted list.
-func buildMaglevTable(rule DesiredRule) ([]edgemap.Backend, [edgemap.MaglevTableSize]byte, error) {
+func buildMaglevTable(rule DesiredRule, in []DesiredBackend) ([]edgemap.Backend, [edgemap.MaglevTableSize]byte, error) {
 	var maglevTable [edgemap.MaglevTableSize]byte
 
-	if len(rule.Backends) > edgemap.MaxBackends {
+	if len(in) > edgemap.MaxBackends {
 		return nil, maglevTable, fmt.Errorf(
 			"kerneldatapath: rule %s: %d backends exceeds MaxBackends (%d)",
-			rule.Key, len(rule.Backends), edgemap.MaxBackends)
+			rule.Key, len(in), edgemap.MaxBackends)
 	}
 
-	candidates := make([]maglev.Backend, len(rule.Backends))
-	for i, b := range rule.Backends {
-		candidates[i] = b
+	affinity, err := affinityNumber(rule.Affinity)
+	if err != nil {
+		return nil, maglevTable, fmt.Errorf("kerneldatapath: rule %s: %w", rule.Key, err)
+	}
+	candidates := make([]maglev.Backend, len(in))
+	for i, b := range in {
+		if affinity == edgeprog.AffinityNone {
+			candidates[i] = b
+		} else {
+			candidates[i] = addressKeyed{b}
+		}
 	}
 
 	table, err := maglev.New(candidates, edgemap.MaglevTableSize)
@@ -81,7 +123,13 @@ func buildMaglevTable(rule DesiredRule) ([]edgemap.Backend, [edgemap.MaglevTable
 	backends := make([]edgemap.Backend, len(sorted))
 	indexByKey := make(map[string]int, len(sorted))
 	for i, b := range sorted {
-		db := b.(DesiredBackend) // every candidate above was built from a DesiredBackend
+		var db DesiredBackend
+		switch c := b.(type) { // every candidate above is one of these
+		case DesiredBackend:
+			db = c
+		case addressKeyed:
+			db = c.DesiredBackend
+		}
 		backends[i] = edgemap.Backend{Addr: db.Address, Port: db.Port, USID: db.USID}
 		indexByKey[b.Key()] = i
 	}
@@ -99,14 +147,28 @@ func buildMaglevTable(rule DesiredRule) ([]edgemap.Backend, [edgemap.MaglevTable
 // attached to the node's public interface by the time ApplyRule is first
 // called; that lifecycle belongs to the attach package and process startup.
 type KernelDatapath struct {
-	mu       sync.Mutex
-	vipTable *edgemap.VIPTable
+	mu            sync.Mutex
+	vipTable      *edgemap.VIPTable
+	rangeVIPTable *edgemap.VIPTable
+	rangeRules    map[string]bool
+	ranges        *edgemap.RangeTable
+	owned         edgemap.Table
 
 	// vipKeysByName maps a rule's key to the vip_table keys currently registered
 	// for it, so RemoveRule, which receives only a key string, knows what to
 	// unregister, and ApplyRule can prune a key the rule dropped since its last
 	// apply without the caller having tracked it.
 	vipKeysByName map[string][]edgemap.VIPKey
+
+	// vpcMu guards vpcByKey on its own, so a metrics scrape never waits on a
+	// rule's map writes under mu.
+	vpcMu sync.RWMutex
+
+	// vpcByKey maps each vip_table key this process registered to the VPC of
+	// the rule that registered it, for the metrics collector's vpc label. It
+	// is in memory only: after a restart it is empty until the first
+	// reconcile re-applies every rule.
+	vpcByKey map[edgemap.VIPKey]string
 }
 
 // NewKernelDatapath constructs a KernelDatapath and writes encapSrc into the
@@ -125,15 +187,31 @@ func NewKernelDatapath(objs *edgeprog.EdgedsrObjects, encapSrc netip.Addr) (*Ker
 
 	return &KernelDatapath{
 		vipTable: edgemap.NewVIPTable(
-			edgemap.KernelTable{Map: objs.VipTable}, edgemap.KernelTable{Map: objs.VipStatsTable},
-			edgemap.KernelTable{Map: objs.VipAddrTable}, edgemap.KernelTable{Map: objs.VipReturnStatsTable}),
+			edgemap.KernelTable{Map: objs.VipTable},
+			edgemap.KernelTable{Map: objs.VipStatsTable},
+			edgemap.KernelTable{Map: objs.VipAddrTable},
+			edgemap.KernelTable{
+				Map: objs.VipReturnStatsTable,
+			},
+		).WithPeerTable(edgemap.KernelTable{Map: objs.VipRangeBackends}),
+
+		rangeVIPTable: edgemap.NewVIPTable(edgemap.KernelTable{Map: objs.VipRangeBackends},
+			edgemap.KernelTable{Map: objs.VipStatsTable},
+			edgemap.KernelTable{Map: objs.VipAddrTable},
+			edgemap.KernelTable{Map: objs.VipReturnStatsTable}).WithPeerTable(edgemap.KernelTable{Map: objs.VipTable}),
+
+		rangeRules:    make(map[string]bool),
+		ranges:        edgemap.NewRangeTable(edgemap.KernelTable{Map: objs.VipRangeTable}),
+		owned:         edgemap.KernelTable{Map: objs.VipOwnedTable},
 		vipKeysByName: make(map[string][]edgemap.VIPKey),
+		vpcByKey:      make(map[edgemap.VIPKey]string),
 	}, nil
 }
 
-// ApplyRule registers vip_table entries for rule, one per VIP address sharing
-// its Maglev table, replacing whatever the rule had registered before and
-// pruning any key it no longer owns.
+// ApplyRule registers vip_table entries for rule, one per VIP address, the
+// VIPs of one family sharing a Maglev table over that family's backends,
+// replacing whatever the rule had registered before and pruning any key it no
+// longer owns.
 func (d *KernelDatapath) ApplyRule(_ context.Context, rule DesiredRule) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -142,20 +220,73 @@ func (d *KernelDatapath) ApplyRule(_ context.Context, rule DesiredRule) error {
 	if err != nil {
 		return err
 	}
-
-	backends, maglevTable, err := buildMaglevTable(rule)
-	if err != nil {
+	if err := d.retireCoverage(rule); err != nil {
 		return err
 	}
+	affinity, err := affinityNumber(rule.Affinity)
+	if err != nil {
+		return fmt.Errorf("kerneldatapath: rule %s: %w", rule.Key, err)
+	}
+
+	table := d.vipTable
+	if rule.PortEnd != 0 {
+		table = d.rangeVIPTable
+		if table == nil {
+			return errors.New("range backend map unavailable")
+		}
+	}
+	if d.rangeRules == nil {
+		d.rangeRules = make(map[string]bool)
+	}
+	if oldRange, exists := d.rangeRules[rule.Key]; exists && oldRange != (rule.PortEnd != 0) {
+		oldTable := d.vipTable
+		if oldRange {
+			oldTable = d.rangeVIPTable
+		}
+		for _, key := range d.vipKeysByName[rule.Key] {
+			if err := oldTable.Unregister(key); err != nil {
+				return err
+			}
+		}
+	}
+	d.rangeRules[rule.Key] = rule.PortEnd != 0
+	type family struct {
+		backends []edgemap.Backend
+		table    [edgemap.MaglevTableSize]byte
+	}
+	families := make(map[bool]family, 2)
+	for _, key := range keys {
+		v4 := key.VIP.Is4()
+		if _, ok := families[v4]; ok {
+			continue
+		}
+		backends, maglevTable, err := buildMaglevTable(rule, rule.backendsFor(key.VIP))
+		if err != nil {
+			return err
+		}
+		families[v4] = family{backends: backends, table: maglevTable}
+	}
+
+	// Attribute every key, and every key the rule already owns, before any
+	// write, so a scrape never lists a new entry without its VPC. A key whose
+	// write then fails emits no series, and is forgotten again below.
+	d.setVPCs(keys, rule.VPCRef)
+	d.setVPCs(d.vipKeysByName[rule.Key], rule.VPCRef)
 
 	for i, key := range keys {
-		if err := d.vipTable.Register(key, backends, maglevTable); err != nil {
+		f := families[key.VIP.Is4()]
+		if err := table.Register(key, affinity, f.backends, f.table); err != nil {
 			// Record the keys that did land, alongside the ones this rule
 			// already owned, the prune below not having run yet, so
 			// RemoveRule can still find every live entry.
-			for _, written := range keys[:i] {
+			for _, written := range keys[:i+1] {
 				if !slices.Contains(d.vipKeysByName[rule.Key], written) {
 					d.vipKeysByName[rule.Key] = append(d.vipKeysByName[rule.Key], written)
+				}
+			}
+			for _, unwritten := range keys[i+1:] {
+				if !slices.Contains(d.vipKeysByName[rule.Key], unwritten) {
+					d.clearVPC(unwritten)
 				}
 			}
 			return fmt.Errorf("kerneldatapath: apply rule %s: %w", rule.Key, err)
@@ -172,12 +303,49 @@ func (d *KernelDatapath) ApplyRule(_ context.Context, rule DesiredRule) error {
 		if _, ok := stillOwned[old]; ok {
 			continue
 		}
-		if err := d.vipTable.Unregister(old); err != nil {
+		if err := table.Unregister(old); err != nil {
 			return fmt.Errorf("kerneldatapath: apply rule %s: prune dropped key %+v: %w", rule.Key, old, err)
 		}
+		d.clearVPC(old)
 	}
 
 	d.vipKeysByName[rule.Key] = keys
+	return d.activateRanges(rule, keys, table)
+}
+
+// retireCoverage makes prior range sockets unreachable before backend rows change.
+// The caller holds d.mu across retirement, backend writes, and activation.
+func (d *KernelDatapath) retireCoverage(rule DesiredRule) error {
+	if rule.PortEnd != 0 && (rule.Protocol != protocolUDP || rule.PortEnd < rule.Port || d.ranges == nil) {
+		return errors.New("invalid or unsupported UDP range")
+	}
+	if d.ranges != nil {
+		for _, key := range d.vipKeysByName[rule.Key] {
+			if err := d.ranges.Remove(key); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// activateRanges publishes only complete backend snapshots after staging.
+func (d *KernelDatapath) activateRanges(rule DesiredRule, keys []edgemap.VIPKey, table *edgemap.VIPTable) error {
+	if rule.PortEnd != 0 {
+		for _, key := range keys {
+			entry, exists, readErr := table.Get(key)
+			if readErr != nil || !exists {
+				return fmt.Errorf("read range backend row: exists=%t: %w", exists, readErr)
+			}
+			if err := d.ranges.Register(key, rule.PortEnd, entry.Generation); err != nil {
+				cleanupErrors := []error{err}
+				for _, written := range keys {
+					cleanupErrors = append(cleanupErrors, d.ranges.Remove(written), table.Unregister(written))
+				}
+				return fmt.Errorf("activate range: %w", errors.Join(cleanupErrors...))
+			}
+		}
+	}
 	return nil
 }
 
@@ -186,13 +354,67 @@ func (d *KernelDatapath) RemoveRule(_ context.Context, key string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	table := d.vipTable
+	if d.rangeRules[key] {
+		table = d.rangeVIPTable
+	}
 	for _, k := range d.vipKeysByName[key] {
-		if err := d.vipTable.Unregister(k); err != nil {
+		if d.ranges != nil {
+			if err := d.ranges.Remove(k); err != nil {
+				return err
+			}
+		}
+		if err := table.Unregister(k); err != nil {
 			return fmt.Errorf("kerneldatapath: remove rule %s: %w", key, err)
 		}
+		d.clearVPC(k)
 	}
 	delete(d.vipKeysByName, key)
+	delete(d.rangeRules, key)
 	return nil
+}
+
+// setVPCs records vpc as the owner of every key in keys.
+func (d *KernelDatapath) setVPCs(keys []edgemap.VIPKey, vpc string) {
+	d.vpcMu.Lock()
+	defer d.vpcMu.Unlock()
+	if d.vpcByKey == nil {
+		d.vpcByKey = make(map[edgemap.VIPKey]string)
+	}
+	for _, k := range keys {
+		d.vpcByKey[k] = vpc
+	}
+}
+
+// clearVPC forgets the owner of key once its vip_table entry is gone.
+func (d *KernelDatapath) clearVPC(key edgemap.VIPKey) {
+	d.vpcMu.Lock()
+	defer d.vpcMu.Unlock()
+	delete(d.vpcByKey, key)
+}
+
+// VPCAttribution implements edgemetrics.VPCAttribution. Several rules can
+// share one VIP address on different ports or protocols, and edge_return counts
+// per address, so an address whose rules belong to more than one VPC is left
+// out of addrs rather than credited to any one of them.
+func (d *KernelDatapath) VPCAttribution() (rules map[edgemap.VIPKey]string, addrs map[netip.Addr]string) {
+	d.vpcMu.RLock()
+	defer d.vpcMu.RUnlock()
+
+	rules = make(map[edgemap.VIPKey]string, len(d.vpcByKey))
+	addrs = make(map[netip.Addr]string, len(d.vpcByKey))
+	shared := make(map[netip.Addr]struct{})
+	for key, vpc := range d.vpcByKey {
+		rules[key] = vpc
+		if prev, ok := addrs[key.VIP]; ok && prev != vpc {
+			shared[key.VIP] = struct{}{}
+		}
+		addrs[key.VIP] = vpc
+	}
+	for addr := range shared {
+		delete(addrs, addr)
+	}
+	return rules, addrs
 }
 
 // Generation returns vip_table's own monotonic-clock snapshot.
@@ -213,11 +435,39 @@ func (d *KernelDatapath) ReconcileOrphans(_ context.Context, live []DesiredRule,
 			// whole sweep over one bad rule.
 			continue
 		}
-		for _, k := range keys {
-			liveKeys[k] = struct{}{}
+		if rule.PortEnd == 0 {
+			for _, k := range keys {
+				liveKeys[k] = struct{}{}
+			}
 		}
 	}
 
+	if d.ranges != nil {
+		ranges := map[edgemap.VIPKey]uint16{}
+		for _, rule := range live {
+			if rule.PortEnd != 0 {
+				keys, err := vipKeysForRule(rule)
+				if err != nil {
+					continue
+				}
+				for _, key := range keys {
+					ranges[key] = rule.PortEnd
+				}
+			}
+		}
+		if err := d.ranges.Reconcile(ranges, cutoff); err != nil {
+			return err
+		}
+		if d.rangeVIPTable != nil {
+			liveRangeKeys := map[edgemap.VIPKey]struct{}{}
+			for key := range ranges {
+				liveRangeKeys[key] = struct{}{}
+			}
+			if _, err := d.rangeVIPTable.Reconcile(liveRangeKeys, cutoff); err != nil {
+				return err
+			}
+		}
+	}
 	if _, err := d.vipTable.Reconcile(liveKeys, cutoff); err != nil {
 		return fmt.Errorf("kerneldatapath: reconcile orphans: %w", err)
 	}
@@ -225,3 +475,45 @@ func (d *KernelDatapath) ReconcileOrphans(_ context.Context, live []DesiredRule,
 }
 
 var _ Datapath = (*KernelDatapath)(nil)
+
+func (d *KernelDatapath) SetOwnedVIPs(_ context.Context, addrs []netip.Addr) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.owned == nil {
+		return errors.New("owned VIP protection is unavailable")
+	}
+	return edgemap.ReplaceOwnedVIPs(d.owned, addrs, d.Generation())
+}
+
+func (d *KernelDatapath) SupportsPortRanges() bool {
+	return d.ranges != nil && d.rangeVIPTable != nil && d.owned != nil
+}
+
+// SetBlockedVIPs suppresses data traffic to owned addresses during convergence.
+func (d *KernelDatapath) SetBlockedVIPs(_ context.Context, addrs []netip.Addr) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.owned == nil {
+		return errors.New("owned VIP protection is unavailable")
+	}
+	return edgemap.SetBlockedVIPs(d.owned, addrs)
+}
+func (d *KernelDatapath) SupportsOwnedVIPs() bool { return d.owned != nil }
+
+func (d *KernelDatapath) RenewVIPs(_ context.Context, addresses []netip.Addr) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.owned == nil {
+		return errors.New("owned VIP protection is unavailable")
+	}
+	return edgemap.RenewVIPs(d.owned, addresses)
+}
+
+func (d *KernelDatapath) OwnedVIPs() ([]netip.Addr, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.owned == nil {
+		return nil, nil
+	}
+	return edgemap.OwnedVIPs(d.owned)
+}

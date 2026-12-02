@@ -8,8 +8,8 @@ import (
 	"net/netip"
 	"testing"
 
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/plumbing/ebpf/uformat"
-	bgpv1alpha1 "go.datum.net/network/api/v1alpha1"
 )
 
 const testUSIDLocator = "2001:db8:ff01::/48"
@@ -282,5 +282,123 @@ func TestNodeSIDBaseRejectsUnusableIdentity(t *testing.T) {
 				t.Errorf("NodeSIDBase(%q, %d) = nil error, want an error", tt.locator, tt.nodeID)
 			}
 		})
+	}
+}
+
+// TestNodeLocatorAddress pins galactic-gateway's derived encapsulation source
+// to the values deployments set by hand before #707: the node's Block and
+// Node-ID, with nothing after them. The lab rows are its four edge nodes.
+func TestNodeLocatorAddress(t *testing.T) {
+	tests := []struct {
+		name    string
+		locator string
+		nodeID  int32
+		want    string
+		wantErr bool
+	}{
+		{name: "dfw-worker2", locator: "2001:db8:ff01::/48", nodeID: 0x1002, want: "2001:db8:ff01:1002::"},
+		{name: "dfw-worker3", locator: "2001:db8:ff01::/48", nodeID: 0x1003, want: "2001:db8:ff01:1003::"},
+		{name: "sjc-worker2", locator: "2001:db8:ff02::/48", nodeID: 0x1002, want: "2001:db8:ff02:1002::"},
+		{name: "iad-worker2", locator: "2001:db8:ff03::/48", nodeID: 0x1002, want: "2001:db8:ff03:1002::"},
+		{name: "locator not a /48", locator: "2001:db8:ff01::/64", nodeID: 0x1002, wantErr: true},
+		{name: "IPv4 locator", locator: "10.0.0.0/8", nodeID: 0x1002, wantErr: true},
+		{name: "unparseable locator", locator: "not-a-prefix", nodeID: 0x1002, wantErr: true},
+		{name: "node ID zero", locator: testUSIDLocator, nodeID: 0, wantErr: true},
+		{name: "node ID in reserved range", locator: testUSIDLocator, nodeID: 0xE000, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := NodeLocatorAddress(tc.locator, tc.nodeID)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("NodeLocatorAddress() = %s, want error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NodeLocatorAddress() error: %v", err)
+			}
+			if got.String() != tc.want {
+				t.Errorf("NodeLocatorAddress() = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestNodeLocatorAddressNamesSameNodeAsSIDBase checks that the gateway's
+// source and the CNI's SID base cannot drift apart: they share bits 1-64.
+func TestNodeLocatorAddressNamesSameNodeAsSIDBase(t *testing.T) {
+	addr, err := NodeLocatorAddress(testUSIDLocator, 9)
+	if err != nil {
+		t.Fatalf("NodeLocatorAddress() error: %v", err)
+	}
+	base, err := NodeSIDBase(testUSIDLocator, 9)
+	if err != nil {
+		t.Fatalf("NodeSIDBase() error: %v", err)
+	}
+	a, b := addr.As16(), base.As16()
+	if [8]byte(a[:8]) != [8]byte(b[:8]) {
+		t.Errorf("NodeLocatorAddress() %s and NodeSIDBase() %s differ in bits 1-64", addr, base)
+	}
+}
+
+// TestBackendSlot checks BackendSlot is deterministic, never zero, and tells
+// apart a handful of backends sharing a node, including two that differ only by
+// port.
+func TestBackendSlot(t *testing.T) {
+	backends := []netip.AddrPort{
+		netip.MustParseAddrPort("[fd20:60:ff03:a::100]:80"),
+		netip.MustParseAddrPort("[fd20:60:ff03:a::101]:80"),
+		netip.MustParseAddrPort("[fd20:60:ff03:a::102]:80"),
+		netip.MustParseAddrPort("[fd20:60:ff03:a::100]:8080"),
+		netip.MustParseAddrPort("[fd00:10:1::1]:8443"),
+	}
+	seen := make(map[uint16]netip.AddrPort, len(backends))
+	for _, b := range backends {
+		slot := BackendSlot(b.Addr(), b.Port())
+		if slot == 0 {
+			t.Errorf("BackendSlot(%s) = 0, want nonzero", b)
+		}
+		if again := BackendSlot(b.Addr(), b.Port()); again != slot {
+			t.Errorf("BackendSlot(%s) not deterministic: %#x then %#x", b, slot, again)
+		}
+		if prev, dup := seen[slot]; dup {
+			t.Errorf("BackendSlot(%s) = %#x, same as %s", b, slot, prev)
+		}
+		seen[slot] = b
+	}
+}
+
+// TestComputeBackendSID checks the slot lands in the SID's Slot field, leaves
+// every other field equal to ComputeSID's, and that slot zero is ComputeSID.
+func TestComputeBackendSID(t *testing.T) {
+	plain, err := ComputeSID(testUSIDLocator, 7, 0x123, bgpv1alpha1.SRv6FunctionEndDT46)
+	if err != nil {
+		t.Fatalf("ComputeSID: %v", err)
+	}
+	zero, err := ComputeBackendSID(testUSIDLocator, 7, 0x123, bgpv1alpha1.SRv6FunctionEndDT46, 0)
+	if err != nil {
+		t.Fatalf("ComputeBackendSID(slot 0): %v", err)
+	}
+	if zero != plain {
+		t.Errorf("ComputeBackendSID(slot 0) = %s, want ComputeSID's %s", zero, plain)
+	}
+
+	slot := BackendSlot(netip.MustParseAddr("fd20:60:ff03:a::100"), 80)
+	sid, err := ComputeBackendSID(testUSIDLocator, 7, 0x123, bgpv1alpha1.SRv6FunctionEndDT46, slot)
+	if err != nil {
+		t.Fatalf("ComputeBackendSID: %v", err)
+	}
+	got, err := uformat.Decode(sid)
+	if err != nil {
+		t.Fatalf("uformat.Decode(%s): %v", sid, err)
+	}
+	want, err := uformat.Decode(plain)
+	if err != nil {
+		t.Fatalf("uformat.Decode(%s): %v", plain, err)
+	}
+	want.Slot = slot
+	if got != want {
+		t.Errorf("Decode(ComputeBackendSID) = %+v, want %+v", got, want)
 	}
 }

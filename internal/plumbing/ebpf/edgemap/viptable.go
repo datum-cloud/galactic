@@ -71,6 +71,9 @@ type VIPEntry struct {
 	// builder returns them. A caller reading it back must not mutate it.
 	MaglevTable [MaglevTableSize]byte
 
+	// Affinity is the edgeprog Affinity value this entry was registered with.
+	Affinity uint8
+
 	// Generation is this table's monotonic-clock reading when Register last
 	// wrote this entry. See the package doc comment.
 	Generation uint64
@@ -92,20 +95,26 @@ type VIPEntry struct {
 }
 
 // ReturnEntry is one vip_addr_table row: a VIP address this node claims return
-// traffic for, joined with the counters edge_return keeps for it.
-//
-// Keyed by address alone, with no port or protocol, because the return program
-// matches on the source address alone -- so one ReturnEntry covers every rule
-// sharing that VIP, and its counters aggregate across them.
+// traffic for. Keyed by address alone, with no port or protocol, because the
+// return program claims a reply on its source address alone.
 type ReturnEntry struct {
 	VIP netip.Addr
 
 	// Generation is this table's monotonic-clock reading when the address was
 	// last written, serving the same reconcile cutoff as VIPEntry's.
 	Generation uint64
+}
+
+// ReturnStatsEntry is one vip_return_stats_table row: the counters edge_return
+// keeps for replies from one listener, keyed like vip_stats_table. A reply
+// whose source port matches no listener, or that carries no ports, counts
+// under VPort 0 of its protocol, so the rows for an address sum to every reply
+// it sourced.
+type ReturnStatsEntry struct {
+	VIPKey
 
 	// Packets, Bytes, DroppedPackets, and LastSeenNs mirror VIPEntry's, for
-	// traffic this VIP sourced rather than traffic addressed to it.
+	// traffic this listener sourced rather than traffic addressed to it.
 	Packets        uint64
 	Bytes          uint64
 	DroppedPackets uint64
@@ -115,8 +124,9 @@ type ReturnEntry struct {
 // VIPTable is the read/write API for vip_table, vip_stats_table, and the two
 // return-path maps, which this type presents as one logical table. table holds
 // the configuration: backend list, Maglev table, and generation. stats holds the
-// datapath's counters, which Register never touches. addrs and returnStats are
-// the return path's equivalents, keyed by VIP address alone.
+// datapath's counters, which Register never touches. addrs is the return
+// path's address set, keyed by VIP address alone, and returnStats its counters,
+// keyed like stats.
 //
 // The address set is maintained here rather than by a caller because every
 // mutation of vip_table already passes through this type: an address is present
@@ -124,6 +134,7 @@ type ReturnEntry struct {
 // true between them and no caller has to remember to.
 type VIPTable struct {
 	table       Table
+	peer        Table
 	stats       Table
 	addrs       Table
 	returnStats Table
@@ -144,45 +155,74 @@ func (t *VIPTable) Generation() uint64 {
 	return t.clock()
 }
 
-func toWireKey(key VIPKey) (edgeprog.EdgedsrVipKey, error) {
-	if !key.VIP.Is6() || key.VIP.Is4In6() {
-		return edgeprog.EdgedsrVipKey{}, fmt.Errorf("VIP %s is not a native IPv6 address (phase 1 is IPv6-only)", key.VIP)
+// toWireAddr returns addr as the datapath keys it: an IPv6 address as is, and
+// an IPv4 address in its IPv4-mapped form (::ffff:a.b.c.d), which is what
+// edgedsr.c builds from an IPv4 header. An IPv4-mapped IPv6 address is refused,
+// so no IPv6 row can ever take an IPv4 row's key.
+func toWireAddr(addr netip.Addr) ([16]byte, error) {
+	switch {
+	case addr.Is4():
+		return addr.As16(), nil
+	case addr.Is6() && !addr.Is4In6():
+		return addr.As16(), nil
+	default:
+		return [16]byte{}, fmt.Errorf("%s is neither an IPv4 nor a native IPv6 address", addr)
 	}
-	return edgeprog.EdgedsrVipKey{Proto: key.Proto, Port: beU16(key.VPort), Vip: key.VIP.As16()}, nil
+}
+
+// fromWireAddr reverses toWireAddr: an IPv4-mapped key reads back as the IPv4
+// address it was written for.
+func fromWireAddr(raw [16]byte) netip.Addr {
+	return netip.AddrFrom16(raw).Unmap()
+}
+
+func toWireKey(key VIPKey) (edgeprog.EdgedsrVipKey, error) {
+	vip, err := toWireAddr(key.VIP)
+	if err != nil {
+		return edgeprog.EdgedsrVipKey{}, fmt.Errorf("VIP: %w", err)
+	}
+	return edgeprog.EdgedsrVipKey{Proto: key.Proto, Port: beU16(key.VPort), Vip: vip}, nil
 }
 
 func toWireAddrKey(vip netip.Addr) (edgeprog.EdgedsrVipAddrKey, error) {
-	if !vip.Is6() || vip.Is4In6() {
-		return edgeprog.EdgedsrVipAddrKey{}, fmt.Errorf(
-			"VIP %s is not a native IPv6 address (phase 1 is IPv6-only)", vip)
+	raw, err := toWireAddr(vip)
+	if err != nil {
+		return edgeprog.EdgedsrVipAddrKey{}, fmt.Errorf("VIP: %w", err)
 	}
-	return edgeprog.EdgedsrVipAddrKey{Vip: vip.As16()}, nil
+	return edgeprog.EdgedsrVipAddrKey{Vip: raw}, nil
 }
 
 func toWireBackends(backends []Backend) ([MaxBackends]edgeprog.EdgedsrBackend, error) {
 	var out [MaxBackends]edgeprog.EdgedsrBackend
 	for i, b := range backends {
-		if !b.Addr.Is6() || b.Addr.Is4In6() {
-			return out, fmt.Errorf("backend %d address %s is not a native IPv6 address (phase 1 is IPv6-only)", i, b.Addr)
+		addr, err := toWireAddr(b.Addr)
+		if err != nil {
+			return out, fmt.Errorf("backend %d address: %w", i, err)
 		}
 		if !b.USID.Is6() || b.USID.Is4In6() {
 			return out, fmt.Errorf("backend %d uSID %s is not a native IPv6 address", i, b.USID)
 		}
-		out[i] = edgeprog.EdgedsrBackend{Addr: b.Addr.As16(), Port: beU16(b.Port), Usid: b.USID.As16()}
+		out[i] = edgeprog.EdgedsrBackend{Addr: addr, Port: beU16(b.Port), Usid: b.USID.As16()}
 	}
 	return out, nil
 }
 
 // Register writes, or overwrites, the vip_table entry for key, mapping it to
-// backends and maglevTable and stamping it with the current generation. Each
-// slot of maglevTable must be an index into backends, in the same order.
-// Rejects an empty or over-capacity backend list before writing.
+// backends and maglevTable under affinity, one of edgeprog's Affinity values,
+// and stamping it with the current generation. Each slot of maglevTable must be
+// an index into backends, in the same order. Rejects an unknown affinity and an
+// empty or over-capacity backend list before writing.
 //
 // A blind overwrite rather than a read-modify-write, because it never touches
 // the statistics map and so has nothing to race against the datapath's
 // per-packet increments. Keeping the counters in a map this method has no
 // reason to read closes that race rather than narrowing it.
-func (t *VIPTable) Register(key VIPKey, backends []Backend, maglevTable [MaglevTableSize]byte) error {
+func (t *VIPTable) Register(key VIPKey, affinity uint8, backends []Backend, maglevTable [MaglevTableSize]byte) error {
+	switch affinity {
+	case edgeprog.AffinityNone, edgeprog.AffinityClientIP, edgeprog.AffinityClientIPAndProtocol:
+	default:
+		return fmt.Errorf("edgemap: vip_table: register %+v: unknown affinity %d", key, affinity)
+	}
 	if len(backends) == 0 {
 		return fmt.Errorf("edgemap: vip_table: register %+v: at least one backend is required", key)
 	}
@@ -204,6 +244,7 @@ func (t *VIPTable) Register(key VIPKey, backends []Backend, maglevTable [MaglevT
 		BackendCount: uint32(len(backends)),
 		Backends:     wireBackends,
 		MaglevTable:  maglevTable,
+		Affinity:     affinity,
 		Generation:   t.clock(),
 	}
 	if err := t.table.Put(wireKey, value); err != nil {
@@ -240,6 +281,20 @@ func (t *VIPTable) claimAddr(vip netip.Addr, generation uint64) error {
 // this process would be wrong after the restart Reconcile's cutoff exists to
 // survive.
 func (t *VIPTable) releaseAddr(vip netip.Addr) error {
+	if t.peer != nil {
+		it := t.peer.Iterate()
+		var key edgeprog.EdgedsrVipKey
+		var value edgeprog.EdgedsrVipValue
+		for it.Next(&key, &value) {
+			if fromWireAddr(key.Vip) == vip {
+				return nil
+			}
+		}
+		if err := it.Err(); err != nil {
+			return err
+		}
+	}
+
 	wireAddr, err := toWireAddrKey(vip)
 	if err != nil {
 		return err
@@ -251,7 +306,7 @@ func (t *VIPTable) releaseAddr(vip netip.Addr) error {
 	)
 	it := t.table.Iterate()
 	for it.Next(&rawKey, &value) {
-		if netip.AddrFrom16(rawKey.Vip) == vip {
+		if fromWireAddr(rawKey.Vip) == vip {
 			return nil // still in use by another rule, port, or protocol
 		}
 	}
@@ -262,14 +317,43 @@ func (t *VIPTable) releaseAddr(vip netip.Addr) error {
 	if err := t.addrs.Delete(wireAddr); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 		return fmt.Errorf("release %s from vip_addr_table: %w", vip, err)
 	}
-	if err := t.returnStats.Delete(wireAddr); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-		return fmt.Errorf("delete %s vip_return_stats_table row: %w", vip, err)
+	if err := t.deleteReturnStats(vip); err != nil {
+		return fmt.Errorf("delete %s vip_return_stats_table rows: %w", vip, err)
 	}
 	return nil
 }
 
+// deleteReturnStats deletes every vip_return_stats_table row for vip: one per
+// listener, and the port-0 rows for replies that matched none. The keys are
+// collected before any is deleted, since deleting while iterating a hash map
+// can skip or repeat keys.
+func (t *VIPTable) deleteReturnStats(vip netip.Addr) error {
+	var (
+		keys   []edgeprog.EdgedsrVipKey
+		rawKey edgeprog.EdgedsrVipKey
+		value  edgeprog.EdgedsrVipStatsValue
+	)
+	it := t.returnStats.Iterate()
+	for it.Next(&rawKey, &value) {
+		if fromWireAddr(rawKey.Vip) == vip {
+			keys = append(keys, rawKey)
+		}
+	}
+	if err := it.Err(); err != nil {
+		return err
+	}
+	var errs []error
+	for _, k := range keys {
+		if err := t.returnStats.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // Unregister removes the vip_table entry for key, if present, and its
-// statistics row, if any. Neither being present is not an error.
+// forward and return statistics rows, if any. None being present is not an
+// error. Once the entry is gone, replies from its port count under port 0.
 //
 // The statistics row is deleted rather than left behind so that map does not
 // accumulate rows for VIPs that no longer exist: unlike vip_table, whose
@@ -290,15 +374,75 @@ func (t *VIPTable) Unregister(key VIPKey) error {
 	if err := t.stats.Delete(wireKey); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 		return fmt.Errorf("edgemap: vip_table: unregister %+v: delete vip_stats_table row: %w", key, err)
 	}
+	if err := t.returnStats.Delete(wireKey); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("edgemap: vip_table: unregister %+v: delete vip_return_stats_table row: %w", key, err)
+	}
 	if err := t.releaseAddr(key.VIP); err != nil {
 		return fmt.Errorf("edgemap: vip_table: unregister %+v: %w", key, err)
 	}
 	return nil
 }
 
-// ListReturn returns every vip_addr_table row joined with its counters, in
-// unspecified order. A row with no counters yet reads back as zero rather than
-// an error, as with vip_stats_table.
+// ReplaceReturnAddrs makes vip_addr_table hold exactly addrs and empties
+// vip_table, for a node whose datapath is turned off: it load-balances no rule
+// but still forwards the replies its compute-facing links carry. With no
+// listener left, those replies count under port 0 of their protocol.
+//
+// Every address in addrs is claimed before anything is removed, so a reply
+// from a VIP present before and after is never left unclaimed. Each vip_table
+// row goes with its forward and return counters, so no rule series outlives
+// the rules this node stopped serving. An address no longer in addrs is
+// released with its counters.
+func (t *VIPTable) ReplaceReturnAddrs(addrs []netip.Addr) error {
+	want := make(map[netip.Addr]struct{}, len(addrs))
+	generation := t.clock()
+	var errs []error
+	for _, vip := range addrs {
+		want[vip] = struct{}{}
+		if err := t.claimAddr(vip, generation); err != nil {
+			errs = append(errs, fmt.Errorf("edgemap: vip_addr_table: replace: %w", err))
+		}
+	}
+
+	entries, err := t.List()
+	if err != nil {
+		return errors.Join(append(errs, fmt.Errorf("edgemap: vip_addr_table: replace: %w", err))...)
+	}
+	for _, e := range entries {
+		wireKey, err := toWireKey(e.VIPKey)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("edgemap: vip_table: replace: %+v: %w", e.VIPKey, err))
+			continue
+		}
+		if err := t.table.Delete(wireKey); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			errs = append(errs, fmt.Errorf("edgemap: vip_table: replace: delete %+v: %w", e.VIPKey, err))
+		}
+		if err := t.stats.Delete(wireKey); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			errs = append(errs, fmt.Errorf("edgemap: vip_table: replace: delete %+v vip_stats_table row: %w",
+				e.VIPKey, err))
+		}
+		if err := t.returnStats.Delete(wireKey); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			errs = append(errs, fmt.Errorf("edgemap: vip_table: replace: delete %+v vip_return_stats_table row: %w",
+				e.VIPKey, err))
+		}
+	}
+
+	returns, err := t.ListReturn()
+	if err != nil {
+		return errors.Join(append(errs, fmt.Errorf("edgemap: vip_addr_table: replace: %w", err))...)
+	}
+	for _, r := range returns {
+		if _, ok := want[r.VIP]; ok {
+			continue
+		}
+		if err := t.releaseAddr(r.VIP); err != nil {
+			errs = append(errs, fmt.Errorf("edgemap: vip_addr_table: replace: %w", err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// ListReturn returns every vip_addr_table row, in unspecified order.
 func (t *VIPTable) ListReturn() ([]ReturnEntry, error) {
 	var (
 		entries []ReturnEntry
@@ -307,13 +451,44 @@ func (t *VIPTable) ListReturn() ([]ReturnEntry, error) {
 	)
 	it := t.addrs.Iterate()
 	for it.Next(&rawKey, &value) {
-		var stats edgeprog.EdgedsrVipStatsValue
-		if err := t.returnStats.Lookup(rawKey, &stats); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			return nil, fmt.Errorf("edgemap: vip_addr_table: list: read vip_return_stats_table row: %w", err)
+		entries = append(entries, ReturnEntry{VIP: fromWireAddr(rawKey.Vip), Generation: value.Generation})
+	}
+	if err := it.Err(); err != nil {
+		return nil, fmt.Errorf("edgemap: vip_addr_table: list: %w", err)
+	}
+	return entries, nil
+}
+
+// ListReturnStats returns the return counters of every address in
+// vip_addr_table, in unspecified order: each vip_return_stats_table row, and a
+// zero row for each listener in table or peer that has not yet sourced a
+// reply, so a listener's series reads zero rather than going absent. A row for
+// an address no longer claimed is left out.
+func (t *VIPTable) ListReturnStats() ([]ReturnStatsEntry, error) {
+	addrs, err := t.ListReturn()
+	if err != nil {
+		return nil, fmt.Errorf("edgemap: vip_return_stats_table: list: %w", err)
+	}
+	claimed := make(map[netip.Addr]struct{}, len(addrs))
+	for _, a := range addrs {
+		claimed[a.VIP] = struct{}{}
+	}
+
+	seen := make(map[VIPKey]struct{})
+	var (
+		entries []ReturnStatsEntry
+		rawKey  edgeprog.EdgedsrVipKey
+		stats   edgeprog.EdgedsrVipStatsValue
+	)
+	it := t.returnStats.Iterate()
+	for it.Next(&rawKey, &stats) {
+		key := VIPKey{Proto: rawKey.Proto, VPort: beU16(rawKey.Port), VIP: fromWireAddr(rawKey.Vip)}
+		if _, ok := claimed[key.VIP]; !ok {
+			continue
 		}
-		entries = append(entries, ReturnEntry{
-			VIP:            netip.AddrFrom16(rawKey.Vip),
-			Generation:     value.Generation,
+		seen[key] = struct{}{}
+		entries = append(entries, ReturnStatsEntry{
+			VIPKey:         key,
 			Packets:        stats.Packets,
 			Bytes:          stats.Bytes,
 			DroppedPackets: stats.DroppedPackets,
@@ -321,7 +496,29 @@ func (t *VIPTable) ListReturn() ([]ReturnEntry, error) {
 		})
 	}
 	if err := it.Err(); err != nil {
-		return nil, fmt.Errorf("edgemap: vip_addr_table: list: %w", err)
+		return nil, fmt.Errorf("edgemap: vip_return_stats_table: list: %w", err)
+	}
+
+	for _, listeners := range []Table{t.table, t.peer} {
+		if listeners == nil {
+			continue
+		}
+		var value edgeprog.EdgedsrVipValue
+		it := listeners.Iterate()
+		for it.Next(&rawKey, &value) {
+			key := VIPKey{Proto: rawKey.Proto, VPort: beU16(rawKey.Port), VIP: fromWireAddr(rawKey.Vip)}
+			if _, ok := claimed[key.VIP]; !ok {
+				continue
+			}
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			entries = append(entries, ReturnStatsEntry{VIPKey: key})
+		}
+		if err := it.Err(); err != nil {
+			return nil, fmt.Errorf("edgemap: vip_return_stats_table: list listeners: %w", err)
+		}
 	}
 	return entries, nil
 }
@@ -342,7 +539,7 @@ func fromWireValue(key VIPKey, value edgeprog.EdgedsrVipValue, stats edgeprog.Ed
 	for i := range backends {
 		wb := value.Backends[i]
 		backends[i] = Backend{
-			Addr: netip.AddrFrom16(wb.Addr),
+			Addr: fromWireAddr(wb.Addr),
 			Port: beU16(wb.Port),
 			USID: netip.AddrFrom16(wb.Usid),
 		}
@@ -351,6 +548,7 @@ func fromWireValue(key VIPKey, value edgeprog.EdgedsrVipValue, stats edgeprog.Ed
 		VIPKey:         key,
 		Backends:       backends,
 		MaglevTable:    value.MaglevTable,
+		Affinity:       value.Affinity,
 		Generation:     value.Generation,
 		Packets:        stats.Packets,
 		Bytes:          stats.Bytes,
@@ -391,7 +589,7 @@ func (t *VIPTable) List() ([]VIPEntry, error) {
 	)
 	it := t.table.Iterate()
 	for it.Next(&rawKey, &value) {
-		key := VIPKey{Proto: rawKey.Proto, VPort: beU16(rawKey.Port), VIP: netip.AddrFrom16(rawKey.Vip)}
+		key := VIPKey{Proto: rawKey.Proto, VPort: beU16(rawKey.Port), VIP: fromWireAddr(rawKey.Vip)}
 		stats, err := t.lookupStats(rawKey)
 		if err != nil {
 			return nil, fmt.Errorf("edgemap: vip_table: list: read vip_stats_table row for %+v: %w", key, err)
@@ -405,7 +603,7 @@ func (t *VIPTable) List() ([]VIPEntry, error) {
 }
 
 // Reconcile brings vip_table into agreement with live, the caller's current set
-// of keys backed by a live NetworkRule, removing every entry whose key is absent
+// of keys backed by a live NetworkService, removing every entry whose key is absent
 // from live except one whose generation is at or above cutoff, which was written
 // after the caller's snapshot and could race a fresh Register.
 func (t *VIPTable) Reconcile(live map[VIPKey]struct{}, cutoff uint64) (removed []VIPEntry, err error) {
@@ -470,3 +668,5 @@ func (t *VIPTable) reconcileAddrs(cutoff uint64) error {
 	}
 	return errors.Join(errs...)
 }
+
+func (t *VIPTable) WithPeerTable(peer Table) *VIPTable { t.peer = peer; return t }

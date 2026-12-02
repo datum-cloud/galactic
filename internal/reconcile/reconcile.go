@@ -8,19 +8,23 @@ package reconcile
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"sort"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	"go.datum.net/galactic/internal/crdnames"
 	"go.datum.net/galactic/internal/model"
 	"go.datum.net/galactic/internal/plumbing/srv6"
-	bgpv1alpha1 "go.datum.net/network/api/v1alpha1"
 )
 
 // legacySRv6SIDAnnotation carries a SID directly, for a BGPAdvertisement or
@@ -28,11 +32,38 @@ import (
 // working whose routers may not set a node ID.
 const legacySRv6SIDAnnotation = "galactic.datum.net/srv6-sid"
 
+// EdgeGate decides whether this node may advertise a Galactic Edge route's
+// BGPAdvertisement now: whether the forwarding gate it names is open here.
+type EdgeGate interface {
+	Open(adv *bgpv1alpha1.BGPAdvertisement) bool
+}
+
 // Reconciler assembles DesiredRouter values from BGP CRDs.
 type Reconciler struct {
 	client       client.Client
+	apiReader    client.Reader
 	nodeName     string
 	localAddress string
+	edgeGate     EdgeGate
+}
+
+// SetEdgeGate sets the gate Galactic Edge route advertisements are checked
+// against. Without one, none is advertised.
+func (r *Reconciler) SetEdgeGate(g EdgeGate) {
+	r.edgeGate = g
+}
+
+// EdgeGateOpen reports whether this node may advertise the Galactic Edge
+// route advertisement adv now: a gate is set and holds adv's prefix open.
+func (r *Reconciler) EdgeGateOpen(adv *bgpv1alpha1.BGPAdvertisement) bool {
+	return r.edgeGate != nil && r.edgeGate.Open(adv)
+}
+
+// IsEdgeAdvertisement reports whether adv is a Galactic Edge route's, which
+// is advertised only while its forwarding gate is open on the node.
+func IsEdgeAdvertisement(adv *bgpv1alpha1.BGPAdvertisement) bool {
+	_, ok := adv.Labels[crdnames.LabelEdgeRoute]
+	return ok
 }
 
 // New returns a Reconciler for the given node and local BGP address.
@@ -49,12 +80,21 @@ func New(c client.Client, nodeName, localAddress string) *Reconciler {
 
 // BuildDesiredRouter assembles the full desired router from BGP CRDs for the
 // given BGPRouter. It returns nil with a nil error when the router targets
-// another node and should be silently skipped.
+// another node, or names a routerClassName, and should be silently skipped.
 func (r *Reconciler) BuildDesiredRouter(
 	ctx context.Context, router *bgpv1alpha1.BGPRouter,
 ) (*model.DesiredRouter, error) {
-	// Node check: skip routers that don't target this node.
-	if router.Spec.TargetRef.Name != r.nodeName {
+	return r.BuildDesiredRouterExcluding(ctx, router, nil)
+}
+
+// BuildDesiredRouterExcluding also fences advertisements whose preparation failed.
+func (r *Reconciler) BuildDesiredRouterExcluding(
+	ctx context.Context, router *bgpv1alpha1.BGPRouter, excluded map[string]bool,
+) (*model.DesiredRouter, error) {
+	// Node and owner check: skip routers that don't target this node, and
+	// routers naming a routerClassName, which belong to another
+	// implementation (the fabric underlay) even on this node.
+	if router.Spec.TargetRef.Name != r.nodeName || !bgpv1alpha1.IsLegacyOwned(router) {
 		return nil, nil
 	}
 
@@ -80,6 +120,24 @@ func (r *Reconciler) BuildDesiredRouter(
 	); err != nil {
 		return nil, fmt.Errorf("list BGPAdvertisements for router %s/%s: %w", namespace, router.Name, err)
 	}
+
+	active := advList.Items[:0]
+	now := time.Now()
+	for _, adv := range advList.Items {
+		if excluded[adv.Name] {
+			continue
+		}
+		current, allowed, err := r.coordinatedAdvertisement(ctx, &adv)
+		if err != nil {
+			log.FromContext(ctx).Error(err, "fence advertisement with unreadable allocation authority",
+				"advertisement", client.ObjectKeyFromObject(&adv))
+			continue
+		}
+		if allowed && !AdvertisementLeaseExpired(current, now) {
+			active = append(active, *current)
+		}
+	}
+	advList.Items = active
 
 	// A node hosts one instance per VPC with at least one attachment here,
 	// shared by every attachment on that VPC, so every instance targeting this
@@ -133,10 +191,20 @@ func (r *Reconciler) BuildDesiredRouter(
 		Policies:        policies,
 	}
 
-	// Build advertisements.
+	// Build advertisements. A Galactic Edge route's is left out unless its
+	// forwarding gate is open on this node, read from the pinned gate map on
+	// every build, so a restarted router or one cut off from the API
+	// server never advertises a prefix its node does not forward.
 	for _, adv := range advList.Items {
+		if IsEdgeAdvertisement(&adv) && !r.EdgeGateOpen(&adv) {
+			continue
+		}
 		if err := validateAFI(adv.Spec.AddressFamily); err != nil {
 			return nil, fmt.Errorf("BGPAdvertisement %s/%s invalid address family: %w", namespace, adv.Name, err)
+		}
+		if adv.Spec.Aggregation != nil {
+			return nil, fmt.Errorf("BGPAdvertisement %s/%s: aggregation is implemented only by the fabric router",
+				namespace, adv.Name)
 		}
 		prefixes := make([]string, len(adv.Spec.Prefixes))
 		for i, p := range adv.Spec.Prefixes {
@@ -152,6 +220,7 @@ func (r *Reconciler) BuildDesiredRouter(
 		}
 		desired.Advertisements = append(desired.Advertisements, model.DesiredAdvertisement{
 			Name:            adv.Name,
+			ExpiresAt:       advertisementDeadline(&adv),
 			AddressFamily:   adv.Spec.AddressFamily,
 			Prefixes:        prefixes,
 			Communities:     communities,
@@ -163,6 +232,22 @@ func (r *Reconciler) BuildDesiredRouter(
 	}
 
 	return desired, nil
+}
+
+// rejectFabricPeerFields refuses the peer settings only the fabric router
+// implements, rather than running the session without them.
+func rejectFabricPeerFields(peer *bgpv1alpha1.BGPPeer) error {
+	switch {
+	case peer.Spec.PeerProfileRef != nil:
+		return errors.New("peerProfileRef is implemented only by the fabric router")
+	case peer.Spec.Transport != nil:
+		return errors.New("transport is implemented only by the fabric router")
+	case len(peer.Spec.FamilySettings) > 0:
+		return errors.New("familySettings is implemented only by the fabric router")
+	case len(peer.Spec.AddressFamilies) == 0:
+		return errors.New("addressFamilies is required")
+	}
+	return nil
 }
 
 // gatherPeers collects BGPPeers that bind to this router via routerRef or routerSelector.
@@ -178,6 +263,9 @@ func (r *Reconciler) gatherPeers(ctx context.Context, router *bgpv1alpha1.BGPRou
 	for _, peer := range peerList.Items {
 		if !peerTargetsRouter(&peer, router) {
 			continue
+		}
+		if err := rejectFabricPeerFields(&peer); err != nil {
+			return nil, fmt.Errorf("BGPPeer %s/%s: %w", namespace, peer.Name, err)
 		}
 		if err := validateAFIsAll(peer.Spec.AddressFamilies); err != nil {
 			return nil, fmt.Errorf("BGPPeer %s/%s invalid address family: %w", namespace, peer.Name, err)
@@ -419,4 +507,16 @@ func validateTimers(holdTime, keepaliveTime *metav1.Duration) error {
 		return fmt.Errorf("keepaliveTime %v must be <= holdTime/3 (%v)", keepalive, maxKeepalive)
 	}
 	return nil
+}
+
+// AdvertisementLeaseExpired reports whether an advertisement's serving lease has ended.
+func AdvertisementLeaseExpired(adv *bgpv1alpha1.BGPAdvertisement, now time.Time) bool {
+	return adv.Spec.ExpiresAt != nil && !adv.Spec.ExpiresAt.After(now)
+}
+
+func advertisementDeadline(adv *bgpv1alpha1.BGPAdvertisement) time.Time {
+	if adv.Spec.ExpiresAt == nil {
+		return time.Time{}
+	}
+	return adv.Spec.ExpiresAt.Time
 }

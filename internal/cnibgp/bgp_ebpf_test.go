@@ -16,7 +16,9 @@ import (
 
 	"go.datum.net/galactic/internal/cni/tap"
 	"go.datum.net/galactic/internal/cni/veth"
+	"go.datum.net/galactic/internal/cniipam"
 	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
+	"go.datum.net/galactic/internal/plumbing/ebpf/attachreg"
 	"go.datum.net/galactic/internal/plumbing/ebpf/egressroutemap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/ifindexvrfmap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/uformat"
@@ -205,15 +207,23 @@ func TestRegisterEBPFDatapath_RegistersAllThreeTables(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FilterList(ingress) on host interface: %v", err)
 	}
-	var foundEgressFilter bool
+	foundFilters := map[string]bool{
+		"galactic_usid_service_egress": false,
+		"galactic_usid_egress":         false,
+	}
 	for _, f := range filters {
-		if bpfFilter, ok := f.(*netlink.BpfFilter); ok && bpfFilter.Name == "galactic_usid_egress" {
-			foundEgressFilter = true
+		if bpfFilter, ok := f.(*netlink.BpfFilter); ok {
+			if _, expected := foundFilters[bpfFilter.Name]; expected {
+				foundFilters[bpfFilter.Name] = true
+			}
 		}
 	}
-	if !foundEgressFilter {
-		t.Errorf("no galactic_usid_egress tc filter found on host interface %q ingress hook -- "+
-			"registerEBPFDatapath must attach usid_egress there", intf.GenerateInterfaceNameHost(vpc, testAttachment))
+	for name, found := range foundFilters {
+		if !found {
+			t.Errorf("no %s tc filter found on host interface %q ingress hook -- "+
+				"registerEBPFDatapath must attach the service egress chain there",
+				name, intf.GenerateInterfaceNameHost(vpc, testAttachment))
+		}
 	}
 }
 
@@ -240,8 +250,9 @@ func TestRegisterEBPFDatapath_SecondAttachmentSharesEntry(t *testing.T) {
 		firstAttachment  = testAttachment
 		secondAttachment = "def2"
 
-		firstPrefix  = "fd20:30:ff01::/96"
-		secondPrefix = "fd20:30:ff02::/96"
+		firstPrefix   = "fd20:30:ff01::/96"
+		secondPrefix  = "fd20:30:ff02::/96"
+		gatewayPrefix = "fd20:30::1/128"
 	)
 
 	if err := vrf.Add(vpc); err != nil {
@@ -267,15 +278,21 @@ func TestRegisterEBPFDatapath_SecondAttachmentSharesEntry(t *testing.T) {
 	t.Cleanup(func() { _ = loaderObjs.Close() })
 
 	cfg := bgpConfig{srv6Locator: locator, nodeID: nodeID}
+	firstLocal := localEgressPrefixes(&cniipam.IPAMResult{
+		IPv6Subnet: mustParseCIDR(t, firstPrefix), IPv6Gateway: net.ParseIP("fd20:30::1"),
+	})
+	secondLocal := localEgressPrefixes(&cniipam.IPAMResult{
+		IPv6Subnet: mustParseCIDR(t, secondPrefix), IPv6Gateway: net.ParseIP("fd20:30::1"),
+	})
 	if _, err := registerEBPFDatapath(
-		cfg, vpc, firstAttachment, ifaceTypeVeth, uint16(vrfID), pinDir, []string{firstPrefix},
+		cfg, vpc, firstAttachment, ifaceTypeVeth, uint16(vrfID), pinDir, firstLocal,
 	); err != nil {
 		t.Fatalf("first attachment's registerEBPFDatapath: %v", err)
 	}
 	// A second attachment on the same VPC/node resolves the same Argument
 	// (allocateArgument's idempotent lookup) and re-registers the same key.
 	registered, err := registerEBPFDatapath(
-		cfg, vpc, secondAttachment, ifaceTypeVeth, uint16(vrfID), pinDir, []string{secondPrefix},
+		cfg, vpc, secondAttachment, ifaceTypeVeth, uint16(vrfID), pinDir, secondLocal,
 	)
 	if err != nil {
 		t.Fatalf("second attachment's registerEBPFDatapath: %v", err)
@@ -314,7 +331,7 @@ func TestRegisterEBPFDatapath_SecondAttachmentSharesEntry(t *testing.T) {
 		t.Fatalf("OpenPinnedEgressRouteTable: %v", err)
 	}
 	defer func() { _ = egressCloser.Close() }()
-	for _, prefixStr := range []string{firstPrefix, secondPrefix} {
+	for _, prefixStr := range []string{firstPrefix, secondPrefix, gatewayPrefix} {
 		_, prefix, err := net.ParseCIDR(prefixStr)
 		if err != nil {
 			t.Fatalf("ParseCIDR(%q): %v", prefixStr, err)
@@ -365,10 +382,10 @@ func TestRegisterEBPFDatapath_MixedInterfaceTypesKeepOwnEgressKind(t *testing.T)
 				t.Fatalf("vrf.Add: %v", err)
 			}
 			t.Cleanup(func() { _ = vrf.Delete(vpc) })
-			if err := tap.Add(vpc, tapAttachment, 1500); err != nil {
+			if _, err := tap.Add(vpc, tapAttachment, testContainerID, 1500); err != nil {
 				t.Fatalf("tap.Add: %v", err)
 			}
-			t.Cleanup(func() { _ = tap.Delete(vpc, tapAttachment) })
+			t.Cleanup(func() { _ = tap.Delete(vpc, tapAttachment, testContainerID) })
 			if _, err := veth.Add(vpc, vethAttachment, testContainerID, 1500); err != nil {
 				t.Fatalf("veth.Add: %v", err)
 			}
@@ -403,9 +420,9 @@ func TestRegisterEBPFDatapath_MixedInterfaceTypesKeepOwnEgressKind(t *testing.T)
 				t.Fatalf("OpenPinnedEgressKind: %v", err)
 			}
 			defer func() { _ = closer.Close() }()
-			tapIfindex, err := hostInterfaceIndex(vpc, tapAttachment)
+			tapIfindex, err := attachreg.HostInterfaceIndex(vpc, tapAttachment)
 			if err != nil {
-				t.Fatalf("hostInterfaceIndex(tap): %v", err)
+				t.Fatalf("attachreg.HostInterfaceIndex(tap): %v", err)
 			}
 			if err := kinds.Unregister(tapIfindex); err != nil {
 				t.Fatalf("Unregister(tap): %v", err)
@@ -420,13 +437,61 @@ func TestRegisterEBPFDatapath_MixedInterfaceTypesKeepOwnEgressKind(t *testing.T)
 	}
 }
 
-// TestRegisterEgressKind_UnpinnedMapIsNotFatal covers an ADD that runs after
-// install-cni replaced this binary but before the datapath reloaded and pinned
-// the map. Failing it would block Instances from starting during an upgrade.
-func TestRegisterEgressKind_UnpinnedMapIsNotFatal(t *testing.T) {
+// TestRegisterTenantGateway_WritesAndClearsEntry checks an attachment's IPAM
+// gateways reach tenant_gw_table under its host interface's ifindex, and that
+// an ADD with no IPAM result clears the entry rather than leaving a previous
+// attachment's gateway on a reused ifindex.
+func TestRegisterTenantGateway_WritesAndClearsEntry(t *testing.T) {
 	requireRoot(t)
-	pinDir := fmt.Sprintf("/sys/fs/bpf/galactic-bgp-test-unpinned-%d", os.Getpid())
-	if err := registerEgressKind(pinDir, 42, usidmap.EgressKindTap); err != nil {
-		t.Errorf("registerEgressKind with no pinned map = %v, want nil", err)
+
+	const vpc = testVPC
+	if err := vrf.Add(vpc); err != nil {
+		t.Fatalf("vrf.Add: %v", err)
+	}
+	t.Cleanup(func() { _ = vrf.Delete(vpc) })
+	if _, err := veth.Add(vpc, testAttachment, testContainerID, 1500); err != nil {
+		t.Fatalf("veth.Add: %v", err)
+	}
+	t.Cleanup(func() { _ = veth.Delete(vpc, testAttachment, testContainerID) })
+	hostLinkObj, err := netlink.LinkByName(intf.GenerateInterfaceNameHost(vpc, testAttachment))
+	if err != nil {
+		t.Fatalf("look up host interface: %v", err)
+	}
+	hostLink := uint32(hostLinkObj.Attrs().Index)
+
+	pinDir := fmt.Sprintf("/sys/fs/bpf/galactic-bgp-gw-test-%d", os.Getpid())
+	t.Cleanup(func() { _ = os.RemoveAll(pinDir) })
+	loaderObjs, err := attach.Load(pinDir)
+	if err != nil {
+		t.Fatalf("attach.Load: %v", err)
+	}
+	t.Cleanup(func() { _ = loaderObjs.Close() })
+
+	registerTenantGateway(pinDir, vpc, testAttachment, &cniipam.IPAMResult{
+		IPv6Gateway: net.ParseIP("fd20:70::1"),
+		IPv4Gateway: net.ParseIP("172.21.1.1"),
+	})
+
+	table, closer, err := ifindexvrfmap.OpenPinnedGateway(pinDir)
+	if err != nil {
+		t.Fatalf("OpenPinnedGateway: %v", err)
+	}
+	t.Cleanup(func() { _ = closer.Close() })
+
+	gw6, gw4, ok, err := table.Get(hostLink)
+	if err != nil || !ok {
+		t.Fatalf("tenant_gw_table[%d] = ok %v, err %v; want the entry", hostLink, ok, err)
+	}
+	if want := netip.MustParseAddr("fd20:70::1"); gw6 != want {
+		t.Errorf("IPv6 gateway = %v, want %v", gw6, want)
+	}
+	// net.ParseIP returns IPv4 in its 16-byte form; it must land as IPv4.
+	if want := netip.MustParseAddr("172.21.1.1"); gw4 != want {
+		t.Errorf("IPv4 gateway = %v, want %v", gw4, want)
+	}
+
+	registerTenantGateway(pinDir, vpc, testAttachment, nil)
+	if _, _, ok, err := table.Get(hostLink); ok || err != nil {
+		t.Errorf("after an ADD with no IPAM result: ok %v, err %v; want the entry removed", ok, err)
 	}
 }

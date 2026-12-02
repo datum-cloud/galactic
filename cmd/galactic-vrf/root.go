@@ -10,21 +10,19 @@ import (
 	"log"
 	"net"
 	"strings"
-	"time"
 
 	"github.com/spf13/cobra"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/log/zap"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/ingresssidecar"
+	"go.datum.net/galactic/internal/logging"
 	"go.datum.net/galactic/internal/metadata"
-	bgpv1alpha1 "go.datum.net/network/api/v1alpha1"
 )
 
 const (
@@ -35,6 +33,37 @@ const (
  Find more information at: https://www.datum.net/docs`
 )
 
+// sidecarMetrics are the sidecar's metrics, all on the instrumentation
+// library's registry.
+type sidecarMetrics struct {
+	store       *ingresssidecar.Metrics
+	lifecycle   *ingresssidecar.LifecycleMetrics
+	convergence *ingresssidecar.ConvergenceMetrics
+	inputs      *ingresssidecar.InputMetrics
+	datapath    *ingresssidecar.DatapathMetrics
+	nodeSource  *ingresssidecar.NodeSourceMetrics
+	gateway     *ingresssidecar.GatewayMetrics
+}
+
+// newSidecarMetrics creates every metric the sidecar serves, configured from
+// cfg, and registers the collectors among them. runCmd calls it once.
+func newSidecarMetrics(cfg *config.VRFConfig) sidecarMetrics {
+	m := sidecarMetrics{
+		store:       ingresssidecar.NewMetrics(),
+		lifecycle:   ingresssidecar.NewLifecycleMetrics(cfg.SweepInterval, cfg.TeardownGracePeriod),
+		convergence: ingresssidecar.NewConvergenceMetrics(),
+		inputs:      ingresssidecar.NewInputMetrics(),
+		datapath:    ingresssidecar.NewDatapathMetrics(),
+		nodeSource:  ingresssidecar.NewNodeSourceMetrics(),
+		gateway: ingresssidecar.NewGatewayMetrics(cfg.NodeName != "",
+			cfg.NodeName != "" && cfg.GatewayPrefix != ""),
+	}
+	m.lifecycle.MustRegister()
+	m.datapath.MustRegister()
+	m.nodeSource.MustRegister()
+	return m
+}
+
 // runCmd is the application startup: it registers the ingress sidecar's
 // reconciler against a cluster-scoped EndpointSlice watch, then seeds the store
 // from live API state and runs its startup inventory and periodic sweep.
@@ -43,13 +72,20 @@ const (
 // optional gateway publisher below can read routers and instances and write
 // advertisements, which stays off while no node name is configured.
 func runCmd(cfg *config.VRFConfig) error {
-	ctrl.SetLogger(zap.New(zap.UseDevMode(true)))
-
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(bgpv1alpha1.AddToScheme(scheme))
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	restCfg := ctrl.GetConfigOrDie()
+	if cfg.APISocket != "" {
+		// Every client below derives from this one config: the watch, the
+		// uncached reader, the RBAC pre-flight, the gateway publisher and the
+		// node-source resolver.
+		dialAPIThroughSocket(restCfg, cfg.APISocket)
+		log.Printf("reaching the Kubernetes API through unix socket %s", cfg.APISocket)
+	}
+
+	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 scheme,
 		HealthProbeBindAddress: "0",
 		Metrics: metricsserver.Options{
@@ -66,11 +102,14 @@ func runCmd(cfg *config.VRFConfig) error {
 	// Pre-flight RBAC check.
 	checkWatchPermissions(mgr)
 
-	metrics := ingresssidecar.NewMetrics()
-	metrics.MustRegister(ctrlmetrics.Registry)
+	m := newSidecarMetrics(cfg)
 
 	backend := ingresssidecar.NewKernelBackend()
-	store := ingresssidecar.NewStore(backend, cfg.TeardownGracePeriod, metrics)
+	store := ingresssidecar.NewStore(backend, cfg.TeardownGracePeriod, m.store)
+	store.SetConvergenceMetrics(m.convergence)
+	store.SetInputMetrics(m.inputs)
+	store.SetDatapathMetrics(m.datapath)
+	store.SetNodeSourceMetrics(m.nodeSource)
 
 	// Return-path gateway advertisement is opt-in on the node name alone,
 	// and leaving it unset is fully inert. The cached client is fine here:
@@ -116,6 +155,8 @@ func runCmd(cfg *config.VRFConfig) error {
 			"return-path gateway advertisement publishing is disabled", config.EnvVRFNodeName)
 	}
 
+	store.SetGatewayMetrics(m.gateway)
+
 	if err := (&ingresssidecar.Reconciler{Store: store}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup EndpointSlice controller: %w", err)
 	}
@@ -130,16 +171,7 @@ func runCmd(cfg *config.VRFConfig) error {
 	// controller's own reconciles have drained the workqueue that list
 	// fed, so on a busy node at boot the two race. Seeding uses the
 	// manager's uncached reader, which depends on neither.
-	go func() {
-		if err := ingresssidecar.SeedFromAPI(ctx, mgr.GetAPIReader(), store); err != nil {
-			log.Printf("startup seed: %v", err)
-			return
-		}
-		if err := store.Inventory(ctx, time.Now()); err != nil {
-			log.Printf("startup inventory: %v", err)
-		}
-		ingresssidecar.RunSweeper(ctx, store, cfg.SweepInterval)
-	}()
+	go ingresssidecar.RunStartup(ctx, mgr.GetAPIReader(), store, cfg.SweepInterval, m.lifecycle)
 
 	if err := mgr.Start(ctx); err != nil {
 		return fmt.Errorf("manager exited: %w", err)
@@ -157,10 +189,14 @@ func runCmd(cfg *config.VRFConfig) error {
 // newRootCommand builds the root cobra command with all flags and the
 // application startup logic.
 func newRootCommand() *cobra.Command {
+	var logOpts logging.Options
 	cmd := &cobra.Command{
 		Use:   appName,
 		Short: strings.Split(appDesc, "\n")[0],
 		Long:  appDesc,
+		PersistentPreRunE: func(*cobra.Command, []string) error {
+			return logOpts.Setup()
+		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if ok, _ := cmd.Flags().GetBool("build-info"); ok {
 				fmt.Println(metadata.BuildInfo(appName))
@@ -199,7 +235,12 @@ func newRootCommand() *cobra.Command {
 			"return-path gateway address from -- must be address space no tenant IPAM (this repo's own or "+
 			"external) ever allocates from; only takes effect when --node-name is also set (env "+
 			config.EnvVRFGatewayPrefix+")")
+	cmd.Flags().StringP("api-socket", "", "",
+		"Absolute path to a unix socket served by a per-node proxy that forwards bytes to the Kubernetes API "+
+			"server; when set, every API connection is dialed through it while TLS and credentials stay "+
+			"end to end (env "+config.EnvVRFAPISocket+")")
 	cmd.Flags().Bool("build-info", false, "Print build information and exit")
 	cmd.Flags().BoolP("version", "V", false, "Print version and exit")
+	logOpts.BindFlags(cmd.PersistentFlags())
 	return cmd
 }

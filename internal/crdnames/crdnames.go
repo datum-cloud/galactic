@@ -45,9 +45,9 @@ const AnnotationNetNS = "galactic.datum.net/netns"
 // A reply for a sidecar gateway address must be redirected into the pod holding
 // it, so the host needs the ifindex of the host-side end of that pod's veth and
 // the pod-side MAC to address the frame to. Both are trivial to read from
-// inside the pod and unreadable from outside without entering the namespace,
-// which needs CAP_SYS_ADMIN, a privilege the node agent deliberately does not
-// carry.
+// inside the pod and unreadable from outside without entering the namespace.
+// The node agent deliberately does not cross that boundary; its CAP_SYS_ADMIN
+// grant is reserved for the eBPF datapath lifecycle.
 //
 // The side that can see them publishes them, on the advertisement the sidecar
 // already creates for this address, so one object describes one return path.
@@ -80,6 +80,14 @@ const AnnotationNoAddressingValue = "true"
 // configured.
 const AnnotationSID = "galactic.datum.net/srv6-sid"
 
+// AnnotationSandboxID is the per-pod EndpointSlice annotation holding the
+// container ID of the pod sandbox whose CNI ADD last wrote the slice. CNI DEL
+// deletes the slice only when this names the sandbox being torn down, so a
+// late DEL for a pod's previous sandbox never removes the slice its
+// replacement wrote. Absent on a slice the node-side repair recreated, which
+// no DEL deletes; the owner reference to the pod reclaims it instead.
+const AnnotationSandboxID = "galactic.datum.net/sandbox-id"
+
 // LabelTenantID is the per-pod EndpointSlice label carrying the
 // TenantIdentifier value, which is how the HTTP ingress extension server finds
 // the EndpointSlices for a VPC attachment. A label rather than only an
@@ -90,6 +98,79 @@ const LabelTenantID = "galactic.datum.net/tenant-id"
 // TenantIdentifier value as LabelTenantID, as human-readable detail alongside
 // the label that drives discovery.
 const AnnotationTenantID = LabelTenantID
+
+// Labels and annotations of the BGPAdvertisement galactic-controller
+// publishes for one accepted Galactic Edge route (EdgeAdvertisementName).
+// galactic-router advertises one only while the forwarding gate it names is
+// open on its node: the host link AnnotationEdgeHostLink, while it is the
+// edge link of address AnnotationEdgeAddress, holds an unexpired gate for the
+// advertised prefix.
+const (
+	// LabelEdgeRoute is the route's metadata.uid. Its presence marks the
+	// advertisement as an edge route's.
+	LabelEdgeRoute = "galactic.datumapis.com/edge-route"
+	// LabelEdgeEpoch is the accepted claim epoch the advertisement is for.
+	LabelEdgeEpoch = "galactic.datumapis.com/edge-epoch"
+	// AnnotationEdgeRoute is the route's namespace and name.
+	AnnotationEdgeRoute = "galactic.datumapis.com/edge-route"
+	// AnnotationEdgeHostLink is the accepted attachment's host link.
+	AnnotationEdgeHostLink = "galactic.datumapis.com/edge-host-link"
+	// AnnotationEdgeAddress is the accepted attachment's own address.
+	AnnotationEdgeAddress = "galactic.datumapis.com/edge-address"
+)
+
+// EdgeAdvertisementName returns the name of the BGPAdvertisement for the
+// Galactic Edge route with metadata.uid routeUID. One route has one
+// advertisement, which follows its accepted holder; a route recreated under
+// the same name has a new UID and so a new advertisement.
+func EdgeAdvertisementName(routeUID string) string {
+	return "edge-" + routeUID
+}
+
+// Labels and annotations of the BGPAdvertisement galactic-controller
+// publishes for the /128 of one serving Galactic Edge listener attachment
+// (EdgeListenerAdvertisementName). It carries no LabelEdgeRoute, so
+// galactic-router advertises it as it does any other advertisement, with no
+// forwarding gate, and router GC, finding no netns annotation on it, never
+// reclaims it: galactic-controller withdraws it.
+const (
+	// LabelEdgeListener is the listener's metadata.uid. Its presence marks
+	// the advertisement as a listener attachment's.
+	LabelEdgeListener = "galactic.datumapis.com/edge-listener"
+	// LabelEdgeListenerAttachment is the attachment's metadata.uid.
+	LabelEdgeListenerAttachment = "galactic.datumapis.com/edge-listener-attachment"
+	// LabelEdgeListenerKey is EdgeListenerKey of the listener's namespace
+	// and name, which selects every advertisement of a listener by name,
+	// whichever object of that name it was published for.
+	LabelEdgeListenerKey = "galactic.datumapis.com/edge-listener-key"
+	// LabelEdgeListenerVPC is the base62 identifier of the gVPC the
+	// advertisement is published in.
+	LabelEdgeListenerVPC = "galactic.datumapis.com/edge-listener-vpc"
+	// AnnotationEdgeListener is the listener's namespace and name.
+	AnnotationEdgeListener = "galactic.datumapis.com/edge-listener"
+	// AnnotationEdgeListenerAttachment is the attachment's namespace and
+	// name.
+	AnnotationEdgeListenerAttachment = "galactic.datumapis.com/edge-listener-attachment"
+)
+
+// edgeListenerKeyLen is how many hex characters of a SHA-256 EdgeListenerKey
+// keeps.
+const edgeListenerKeyLen = 32
+
+// EdgeListenerKey returns the value of LabelEdgeListenerKey for the listener
+// namespace/name: a hash, since a listener's name may be longer than a label
+// value. A reader checks AnnotationEdgeListener as well.
+func EdgeListenerKey(namespace, name string) string {
+	sum := sha256.Sum256([]byte(namespace + "/" + name))
+	return hex.EncodeToString(sum[:])[:edgeListenerKeyLen]
+}
+
+// EdgeListenerAdvertisementName returns the name of the BGPAdvertisement of
+// the /128 of the listener attachment with metadata.uid attachmentUID. An
+// attachment serves at most one listener, so it has at most one.
+func EdgeListenerAdvertisementName(attachmentUID string) string {
+	return "edge-listener-" + attachmentUID
+}
 
 // containerIDLen is how many characters of a container ID appear in an
 // annotation key. Kubernetes limits the name part of an annotation key to 63
@@ -194,17 +275,39 @@ func BGPAdvertisementName(vpc, vpcAttachment, nodeName string) string {
 	return fmt.Sprintf("%s-%s-%s", VPCSegment(vpc), nameSegment(vpcAttachment), nodeName)
 }
 
-// vipNameReplacer sanitizes an IP address for use inside a Kubernetes object
-// name, which must be an RFC 1123 DNS subdomain. Neither ':' nor '.' is valid
-// there.
-var vipNameReplacer = strings.NewReplacer(":", "-", ".", "-")
+// serviceVIPBindingHashLen is how many hex characters of the binding identity's
+// SHA-256 ServiceVIPBindingName keeps.
+const serviceVIPBindingHashLen = 16
 
-// ServiceVIPBindingName returns the deterministic name for a ServiceVIPBinding,
-// one per (node, VIP, protocol, port). It leads with nodeName, which is always
-// alphanumeric, so an IPv6 address's leading "::" never produces a name
-// starting with '-'.
-func ServiceVIPBindingName(nodeName, vip string, port int32, proto string) string {
-	return fmt.Sprintf("%s-%s-%s-%d", nodeName, vipNameReplacer.Replace(vip), proto, port)
+// ServiceVIPBindingName returns the deterministic name of the ServiceVIPBinding
+// galactic-router writes for one backend of one NetworkService VIP on nodeName:
+// "<rule>-<node>-<hash>", where the hash covers every part of the identity, so
+// two backends of one VIP on one node, the case a selector makes routine, get
+// distinct names. The readable prefix is cut to keep the result within an
+// object name's 253 characters and trimmed to end in an alphanumeric.
+func ServiceVIPBindingName(rule, nodeName, vip, backend string, backendPort int32) string {
+	return serviceVIPBindingName(rule, rule, nodeName, vip, backend, backendPort)
+}
+
+// TenantServiceVIPBindingName is ServiceVIPBindingName for a NetworkService in
+// namespace whose bindings live in another namespace: the prefix is
+// "<namespace>-<rule>-<node>" and the hash covers "<namespace>/<rule>", which
+// no rule name can be, so it never matches a name ServiceVIPBindingName gives.
+func TenantServiceVIPBindingName(namespace, rule, nodeName, vip, backend string, backendPort int32) string {
+	return serviceVIPBindingName(namespace+"/"+rule, namespace+"-"+rule, nodeName, vip, backend, backendPort)
+}
+
+func serviceVIPBindingName(ruleKey, rulePrefix, nodeName, vip, backend string, backendPort int32) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s/%s/%s/%s/%d", ruleKey, nodeName, vip, backend, backendPort)))
+	suffix := "-" + hex.EncodeToString(sum[:])[:serviceVIPBindingHashLen]
+	prefix := rulePrefix + "-" + nodeName
+	if maxPrefix := 253 - len(suffix); len(prefix) > maxPrefix {
+		prefix = prefix[:maxPrefix]
+	}
+	prefix = strings.TrimRightFunc(prefix, func(c rune) bool {
+		return (c < 'a' || c > 'z') && (c < '0' || c > '9')
+	})
+	return prefix + suffix
 }
 
 // TenantIdentifier returns the value identifying a VPC attachment across the

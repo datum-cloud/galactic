@@ -8,10 +8,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"strings"
 
 	"github.com/spf13/cobra"
+	"go.miloapis.com/instrumentation/metrics"
 	"google.golang.org/grpc"
 	grpchealth "google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
@@ -19,14 +21,16 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/log/zap"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/controller"
+	"go.datum.net/galactic/internal/logging"
 	"go.datum.net/galactic/internal/metadata"
-	bgpv1alpha1 "go.datum.net/network/api/v1alpha1"
+	"go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
+	"go.datum.net/galactic/internal/plumbing/sysctl"
 )
 
 const (
@@ -37,15 +41,14 @@ const (
  Find more information at: https://www.datum.net/docs`
 )
 
-// runCmd is the application startup: it loads and attaches this shard's NAT66
-// egress datapath to its fabric-facing uplink and registers the reconciler that
-// publishes this shard's identity and health.
+// runCmd is the application startup: it loads and attaches this node's egress
+// translation datapath to its fabric-facing uplinks and registers the
+// reconciler that programs it from this node's EgressShard and publishes the
+// result.
 func runCmd(cfg *config.NATConfig) error {
 	nodeName := cfg.NodeName
 	metricsPort := cfg.MetricsPort
 	grpcHealthPort := cfg.GRPCHealthPort
-
-	ctrl.SetLogger(zap.New(zap.UseDevMode(true)))
 
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
@@ -79,6 +82,7 @@ func runCmd(cfg *config.NATConfig) error {
 	healthSrv := grpchealth.NewServer()
 	grpc_health_v1.RegisterHealthServer(grpcSrv, healthSrv)
 	healthSrv.SetServingStatus("", grpc_health_v1.HealthCheckResponse_NOT_SERVING)
+	healthSrv.SetServingStatus(config.GRPCReadinessService, grpc_health_v1.HealthCheckResponse_NOT_SERVING)
 	go func() {
 		// A Serve failure is fatal rather than merely logged: with no health
 		// server left and nothing to notice, the process would carry on
@@ -111,28 +115,53 @@ func runCmd(cfg *config.NATConfig) error {
 	// Pre-flight RBAC check.
 	checkWatchPermissions(mgr)
 
-	// Load and attach the egress translation datapath. Always a real datapath:
-	// configuration validation rejects an empty uplink or SID, and a shard
-	// serving neither address family, before this is reached -- this binary
-	// exists only to run a shard.
-	datapathHealth, err := setupNatDatapath(cfg, ctrlmetrics.Registry)
+	// Load and attach the egress translation datapath. It needs no identity to
+	// attach: that comes from this node's EgressShard spec, which the
+	// reconciler below programs on its first reconcile.
+	//
+	// The datapath reports a change in which uplinks it covers through
+	// coverageChanged, possibly before setupNatDatapath has even returned, so
+	// the callback only nudges and followCoverage below does the work.
+	coverageChanged := make(chan struct{}, 1)
+	var datapath controller.EgressDatapath
+	if cfg.DatapathEnabled {
+		if err := sysctl.SetProcSysPath(cfg.ProcSysPath); err != nil {
+			return err
+		}
+		datapath, err = setupNatDatapath(ctx, cfg, func() {
+			select {
+			case coverageChanged <- struct{}{}:
+			default:
+			}
+		})
+	} else {
+		turnOffDatapath(ctx, xdpdispatch.PinDir)
+		datapath = disabledDatapath{}
+	}
 	if err != nil {
 		return fmt.Errorf("setup egress translation eBPF datapath: %w", err)
 	}
-	// Only now is the datapath attached. Report serving from here on, not from
-	// process start.
+	metrics.MustRegister(newShardStateCollector(datapath, cfg.DatapathEnabled, cfg.XDPAttach))
+	coverageEvents := make(chan event.GenericEvent, 1)
+	go followCoverage(ctx, datapath, healthSrv, coverageChanged, coverageEvents)
+
+	// Only now is the datapath attached, installed in the XDP dispatcher or,
+	// in chain mode, in the edge gateway's XDP chain, or turned off. Report serving from here on, not from
+	// process start; readiness, on its own service, additionally needs every
+	// uplink covered (followCoverage). Neither waits for an identity to be
+	// programmed: a node whose shard has not been assigned one yet would
+	// otherwise never turn ready and would block the DaemonSet's rollout. The
+	// EgressShard's Programmed condition reports that instead.
 	healthSrv.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
 
 	// Register EgressShard controller.
 	if err := (&controller.EgressShardReconciler{
-		Client:           mgr.GetClient(),
-		Scheme:           mgr.GetScheme(),
-		NodeName:         nodeName,
-		ShardSID:         cfg.ShardSID,
-		ShardAddressIPv6: cfg.ShardPubAddr6,
-		ShardAddressIPv4: cfg.ShardPubAddr4,
-		NAT64Prefix:      cfg.NAT64Prefix,
-		Datapath:         datapathHealth,
+		Client:         mgr.GetClient(),
+		Scheme:         mgr.GetScheme(),
+		NodeName:       nodeName,
+		Datapath:       datapath,
+		Disabled:       !cfg.DatapathEnabled,
+		CoverageEvents: coverageEvents,
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup EgressShard controller: %w", err)
 	}
@@ -150,13 +179,44 @@ func runCmd(cfg *config.NATConfig) error {
 	return nil
 }
 
+// followCoverage publishes datapath's uplink coverage until ctx is done: once
+// at the start, then on every nudge from changed. Readiness is SERVING only
+// while no uplink is missing, and each change also sends on events, which
+// re-publishes the EgressShard's Ready condition. Both sends coalesce, since
+// either consumer reads the current state rather than the event.
+func followCoverage(ctx context.Context, datapath controller.EgressDatapath, healthSrv *grpchealth.Server,
+	changed <-chan struct{}, events chan<- event.GenericEvent,
+) {
+	for {
+		status := grpc_health_v1.HealthCheckResponse_SERVING
+		if len(datapath.MissingUplinks()) > 0 {
+			status = grpc_health_v1.HealthCheckResponse_NOT_SERVING
+		}
+		healthSrv.SetServingStatus(config.GRPCReadinessService, status)
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+		}
+		select {
+		case events <- event.GenericEvent{Object: &bgpv1alpha1.EgressShard{}}:
+		default:
+		}
+	}
+}
+
 // newRootCommand builds the root cobra command with all flags and the
 // application startup logic.
 func newRootCommand() *cobra.Command {
+	var logOpts logging.Options
 	cmd := &cobra.Command{
 		Use:   appName,
 		Short: strings.Split(appDesc, "\n")[0],
 		Long:  appDesc,
+		PersistentPreRunE: func(*cobra.Command, []string) error {
+			return logOpts.Setup()
+		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if ok, _ := cmd.Flags().GetBool("build-info"); ok {
 				fmt.Println(metadata.BuildInfo(appName))
@@ -172,6 +232,10 @@ func newRootCommand() *cobra.Command {
 			if err := cfg.Validate(); err != nil {
 				return err
 			}
+			if cfg.XDPAttachDeprecated {
+				slog.Warn("GALACTIC_NAT_XDP_ATTACH=chain is retired and runs as dispatch; set it to dispatch",
+					"env", config.EnvNATXDPAttach)
+			}
 			return runCmd(cfg)
 		},
 	}
@@ -184,18 +248,22 @@ func newRootCommand() *cobra.Command {
 		config.DefaultNATGRPCHealthPort,
 		"gRPC health check port")
 	cmd.Flags().StringP("nat-uplink-interfaces", "", "",
-		"Comma-separated fabric-facing uplink interfaces this shard's XDP datapath attaches to; "+
-			"name every fabric uplink, not just the primary (required)")
-	cmd.Flags().StringP("nat-shard-sid", "", "",
-		"This shard's own SRv6 uSID, encapsulation target for tenant egress traffic (required)")
-	cmd.Flags().StringP("nat-shard-pub-addr6", "", "",
-		"This shard's own publicly-routable IPv6 masquerade source address, enabling NAT66")
-	cmd.Flags().StringP("nat-shard-pub-addr4", "", "",
-		"This shard's own publicly-routable IPv4 masquerade source address, enabling NAT64 "+
-			"together with --nat64-prefix")
-	cmd.Flags().StringP("nat64-prefix", "", "",
-		"Fabric-wide NAT64 /96 this shard translates for; must match what DNS64 synthesizes into")
+		"Comma-separated fabric-facing uplink interfaces this shard's XDP datapath attaches to, "+
+			"overriding auto-detection; name every fabric uplink, not just the primary")
+	cmd.Flags().StringP("nat-xdp-attach", "", config.NATXDPAttachDirect,
+		"How the datapath reaches its uplinks' XDP hook: \"direct\" attaches it, \"dispatch\" runs it "+
+			"from the node's shared, pinned XDP dispatcher (\"chain\" is read as dispatch)")
+	cmd.Flags().Bool("nat-datapath-enabled", true,
+		"Run the egress translation datapath; false keeps the process up but attaches nothing, "+
+			"clears the shard's identity and withdraws its advertisement")
+	cmd.Flags().Bool("nat-echo-responder", false,
+		"Answer ICMP and ICMPv6 Echo Requests addressed to this shard's own masquerade addresses, "+
+			"rate-limited, instead of dropping them")
+	cmd.Flags().String("nat-proc-sys-path", config.DefaultProcSysPath,
+		"Procfs sysctl root to write the datapath's forwarding sysctls under, such as a writable mount "+
+			"of the host's /proc/sys/net at <path>/net")
 	cmd.Flags().Bool("build-info", false, "Print build information and exit")
 	cmd.Flags().BoolP("version", "V", false, "Print version and exit")
+	logOpts.BindFlags(cmd.PersistentFlags())
 	return cmd
 }

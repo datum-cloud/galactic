@@ -14,6 +14,7 @@ import (
 
 	"go.datum.net/galactic/internal/nadpatch"
 	"go.datum.net/galactic/internal/plumbing/intf"
+	"go.datum.net/galactic/internal/podslice"
 )
 
 // cmdAdd is this plugin's ADD: the last in the chain, publishing SRv6, BGP, and
@@ -35,7 +36,7 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 
 	slog.Info("ADD: starting", "containerID", args.ContainerID,
 		"vpc", pluginConf.VPC, "vpcAttachment", pluginConf.VPCAttachment,
-		"ifaceType", ifaceType, "namespace", namespace, "nodeName", nodeName)
+		"ifaceType", ifaceType, "resource_namespace", namespace, "nodeName", nodeName)
 
 	tracker := &resourceTracker{
 		vpc:           pluginConf.VPC,
@@ -76,7 +77,13 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 		return fmt.Errorf("decode VPC: %w", err)
 	}
 
-	cfg := publishConfig{vpc: pluginConf.VPC, vpcAttachment: pluginConf.VPCAttachment, ifaceType: ifaceType}
+	cfg := publishConfig{
+		vpc: pluginConf.VPC, vpcAttachment: pluginConf.VPCAttachment, ifaceType: ifaceType,
+		guestHWAddr: guestHWAddrFrom(prevResult),
+	}
+	if cfg.guestHWAddr == nil && ifaceType == ifaceTypeTap {
+		cfg.guestHWAddr = tapGuestHWAddr(args.ContainerID, pluginConf.VPC, pluginConf.VPCAttachment)
+	}
 	result, err := publishBGPState(args, cfg, nodeName, namespace, ipamResult, vpcHex, k8sClient)
 	tracker.publishResult = result
 	if err != nil {
@@ -98,10 +105,13 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 				"publish EndpointSlice: no K8S_POD_NAME/K8S_POD_NAMESPACE in CNI_ARGS %q", args.Args)
 		}
 		esCtx, esCancel := context.WithTimeout(context.Background(), cniTimeout)
-		esErr := publishEndpointSlice(
-			esCtx, k8sClient, podNamespace, podName, pluginConf.VPC, pluginConf.VPCAttachment,
-			ipamResult.IPv6Subnet.IP, result.sid,
-		)
+		esErr := podslice.Publish(esCtx, k8sClient, podNamespace, podName, podslice.Endpoint{
+			VPC:           pluginConf.VPC,
+			VPCAttachment: pluginConf.VPCAttachment,
+			Addr:          ipamResult.IPv6Subnet.IP,
+			SID:           result.sid,
+			SandboxID:     args.ContainerID,
+		})
 		esCancel()
 		if esErr != nil {
 			return fmt.Errorf("publish EndpointSlice: %w", esErr)

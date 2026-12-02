@@ -65,7 +65,7 @@ func loadObjects(t *testing.T) *NatObjects {
 	return &objs
 }
 
-// populateProgArray fills nat_progs with the four translation leaves, which is
+// populateProgArray fills nat_progs with every translation leaf, which is
 // what makes nat_ingress's tail calls resolve. natattach does the same thing
 // before attaching in production; a test that skipped it would exercise only
 // the dispatcher's fall-through-to-XDP_PASS path and silently prove nothing.
@@ -76,6 +76,12 @@ func populateProgArray(t *testing.T, objs *NatObjects) {
 		ProgNAT66Return:  objs.Nat66Return,
 		ProgNAT64Forward: objs.Nat64Forward,
 		ProgNAT64Return:  objs.Nat64Return,
+
+		ProgNAT66ICMPForward: objs.Nat66IcmpForward,
+		ProgNAT66ICMPReturn:  objs.Nat66IcmpReturn,
+		ProgNAT64ICMPForward: objs.Nat64IcmpForward,
+		ProgNAT64ICMPReturn:  objs.Nat64IcmpReturn,
+		ProgNAT64ICMPError:   objs.Nat64IcmpError,
 	}
 	for slot, prog := range slots {
 		if err := objs.NatProgs.Put(slot, prog); err != nil {
@@ -85,7 +91,10 @@ func populateProgArray(t *testing.T, objs *NatObjects) {
 }
 
 // assertLeftFromDatapath is the shared regression guard for #565: no leg of
-// this datapath may hand a packet it has translated to the kernel.
+// this datapath may hand a packet it has translated to the kernel. The one
+// exception, a return packet whose next hop has no neighbor entry, is covered
+// in neigh_test.go and cannot arise here: these tests route nothing through an
+// unresolved neighbor.
 //
 // A shard's return leg is claimed at ingress and re-encapsulated straight back
 // out of the driver, so netfilter never sees a reply. A forward leg that went
@@ -265,6 +274,30 @@ func TestNatIngress_UnclaimedTrafficPassesThrough(t *testing.T) {
 	}
 }
 
+// TestNatIngress_UnconfiguredClaimsNothing covers the all-zero row an array
+// map holds before the shard is programmed, or after it is cleared. Its zero
+// shard_sid matches any outer destination whose top 64 bits are zero, so the
+// dispatcher must reject the row for serving no family before comparing it.
+func TestNatIngress_UnconfiguredClaimsNothing(t *testing.T) {
+	requireRoot(t)
+	objs := loadObjects(t)
+	populateProgArray(t, objs)
+
+	pkt := buildEncappedUDPPacket(t, netip.MustParseAddr("::1:0:0:1"),
+		netip.MustParseAddr("fc00:9::1"), netip.MustParseAddr("fd00::10"),
+		netip.MustParseAddr("2001:db8::9999"), []byte("hi"))
+	ret, out, err := objs.NatIngress.Test(pkt)
+	if err != nil {
+		t.Fatalf("program test-run: %v", err)
+	}
+	if ret != xdpPass {
+		t.Errorf("verdict = %d, want XDP_PASS (%d) from an unconfigured shard", ret, xdpPass)
+	}
+	if string(out) != string(pkt) {
+		t.Errorf("unconfigured shard mutated a packet:\n in: % x\nout: % x", pkt, out)
+	}
+}
+
 // TestNatIngress_ForwardSNATsAndPreservesChecksum covers handle_forward:
 // a tenant's own SRv6-encapsulated egress packet must be decapsulated,
 // SNAT'd to shard_pub_addr6 with an allocated port, and passed through
@@ -298,11 +331,13 @@ func TestNatIngress_ForwardSNATsAndPreservesChecksum(t *testing.T) {
 	pkt := buildEncappedUDPPacket(t, netip.AddrFrom16(shardSIDWithArg), backendUSID,
 		backendAddr, destAddr, payload)
 
+	before := trafficSnapshot(t, objs)
 	ret, out, err := objs.NatIngress.Test(pkt)
 	if err != nil {
 		t.Fatalf("program test-run: %v", err)
 	}
 	assertLeftFromDatapath(t, ret)
+	assertTranslatedDelta(t, objs, before, TrafficFamilyNAT66, TrafficDirectionOutbound, ret, out)
 
 	// The decapsulated frame must still carry a real link header. Widening the
 	// head past it and reclaiming 14 bytes exposes the old packet's bytes at
@@ -531,10 +566,12 @@ func TestNatIngress_ReturnUnNATsAndReencapsulates(t *testing.T) {
 	// Now the reply: from destAddr:destPort, to shardPub:masqPort.
 	replyPkt := buildUDPPacket(t, shardPub, destAddr, destPort, masqPort, []byte("reply"))
 
+	before := trafficSnapshot(t, objs)
 	ret, out, err := objs.NatIngress.Test(replyPkt)
 	if err != nil {
 		t.Fatalf("return program test-run: %v", err)
 	}
+	assertTranslatedDelta(t, objs, before, TrafficFamilyNAT66, TrafficDirectionReturn, ret, out)
 	if ret != xdpDrop {
 		t.Fatalf("verdict = %d, want XDP_DROP (%d) (FIB lookup against a synthetic backend uSID must "+
 			"fail, not succeed, on this test host)", ret, xdpDrop)

@@ -30,7 +30,29 @@ const (
 	DropReasonEgressRouteRedirectFailed  uint32 = 14
 	DropReasonPublicUplinkRedirectFailed uint32 = 15
 	DropReasonCount                      uint32 = 16
+	DropReasonServiceRouteDenied         uint32 = 40
+	DropReasonServiceRouteRedirectFailed uint32 = 41
+	DropReasonVIPXlatFailed              uint32 = 42
+	DropReasonVIPIPv4Fragment            uint32 = 43
+	DropReasonVIPUDPNoChecksum           uint32 = 44
+	DropReasonVIPIPv4Backend             uint32 = 45
+	DropReasonVIPTTLExceeded             uint32 = 46
+	DropReasonListenerUnmatchedEgress    uint32 = 47
 )
+
+// DropReasonMetricIndices lists stable production counters. Diagnostic trace
+// slots between DropReasonCount and the service-route counters are deliberately
+// excluded from metrics.
+var DropReasonMetricIndices = func() []uint32 {
+	indices := make([]uint32, 0, DropReasonCount+8)
+	for index := range DropReasonCount {
+		indices = append(indices, index)
+	}
+	return append(indices,
+		DropReasonServiceRouteDenied, DropReasonServiceRouteRedirectFailed,
+		DropReasonVIPXlatFailed, DropReasonVIPIPv4Fragment, DropReasonVIPUDPNoChecksum,
+		DropReasonVIPIPv4Backend, DropReasonVIPTTLExceeded, DropReasonListenerUnmatchedEgress)
+}()
 
 // DropReasonNames maps each index to a short, stable, metrics-friendly name,
 // decoupling label values and any other external representation from the C
@@ -52,4 +74,12 @@ var DropReasonNames = map[uint32]string{
 	DropReasonEgressRouteFibLookupFailed: "egress_route_fib_lookup_failed",
 	DropReasonEgressRouteRedirectFailed:  "egress_route_redirect_failed",
 	DropReasonPublicUplinkRedirectFailed: "public_uplink_redirect_failed",
+	DropReasonServiceRouteDenied:         "service_route_denied",
+	DropReasonServiceRouteRedirectFailed: "service_route_redirect_failed",
+	DropReasonVIPXlatFailed:              "vip_xlat_failed",
+	DropReasonVIPIPv4Fragment:            "vip_ipv4_fragment",
+	DropReasonVIPUDPNoChecksum:           "vip_udp_no_checksum",
+	DropReasonVIPIPv4Backend:             "vip_ipv4_backend",
+	DropReasonVIPTTLExceeded:             "vip_ttl_exceeded",
+	DropReasonListenerUnmatchedEgress:    "listener_unmatched_egress",
 }

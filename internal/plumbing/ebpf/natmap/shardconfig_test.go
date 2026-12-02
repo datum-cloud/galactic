@@ -33,6 +33,31 @@ func TestShardConfigTable_SetAndGet(t *testing.T) {
 	}
 }
 
+// TestShardConfigTable_EchoResponderRoundTrips covers the one field that is
+// process configuration rather than identity: it rides in shard_config's flags
+// byte, and has to come back out of Get as it went in, in both states, or the
+// reconciler's compare-before-write never converges.
+func TestShardConfigTable_EchoResponderRoundTrips(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		table := NewShardConfigTable(newFakeTable())
+		cfg := ShardConfig{
+			ShardSID:      netip.MustParseAddr("fc00:1:2::1"),
+			ShardPubAddr6: netip.MustParseAddr("2001:db8:9999::1"),
+			EchoResponder: on,
+		}
+		if err := table.Set(cfg); err != nil {
+			t.Fatalf("Set(EchoResponder=%v) error = %v", on, err)
+		}
+		got, ok, err := table.Get()
+		if err != nil || !ok {
+			t.Fatalf("Get() = _, %v, %v; want a configuration", ok, err)
+		}
+		if got != cfg {
+			t.Errorf("Get() = %+v, want %+v", got, cfg)
+		}
+	}
+}
+
 func TestShardConfigTable_GetBeforeSet(t *testing.T) {
 	table := NewShardConfigTable(newFakeTable())
 
@@ -42,6 +67,31 @@ func TestShardConfigTable_GetBeforeSet(t *testing.T) {
 	}
 	if ok {
 		t.Errorf("Get() ok = true, want false before any Set; got %+v", got)
+	}
+}
+
+// TestShardConfigTable_ClearReadsAsUnconfigured covers the zero row Clear
+// writes, which is also what a real array map holds before its first write:
+// Get must report it as unconfigured, not as a shard with an all-zero SID.
+func TestShardConfigTable_ClearReadsAsUnconfigured(t *testing.T) {
+	table := NewShardConfigTable(newFakeTable())
+
+	if err := table.Set(ShardConfig{
+		ShardSID:      netip.MustParseAddr("fc00:1:2::1"),
+		ShardPubAddr6: netip.MustParseAddr("2001:db8:9999::1"),
+	}); err != nil {
+		t.Fatalf("Set() error = %v", err)
+	}
+	if err := table.Clear(); err != nil {
+		t.Fatalf("Clear() error = %v", err)
+	}
+
+	got, ok, err := table.Get()
+	if err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+	if ok {
+		t.Errorf("Get() ok = true after Clear, want false; got %+v", got)
 	}
 }
 
@@ -116,5 +166,39 @@ func TestShardConfigTable_SetRejectsIPv4(t *testing.T) {
 				t.Errorf("Set() error = %q, want it to mention the IPv6-only requirement", err)
 			}
 		})
+	}
+}
+
+func TestShardConfigTable_WellKnownPrefixRoundTrips(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		table := NewShardConfigTable(newFakeTable())
+		cfg := ShardConfig{
+			ShardSID:                 netip.MustParseAddr("fc00:1:2::1"),
+			ShardPubAddr4:            netip.MustParseAddr("192.0.2.10"),
+			NAT64Prefix:              netip.MustParsePrefix("2001:db8:64::/96"),
+			TranslateWellKnownPrefix: on,
+		}
+		if err := table.Set(cfg); err != nil {
+			t.Fatalf("Set(TranslateWellKnownPrefix=%v) error = %v", on, err)
+		}
+		got, ok, err := table.Get()
+		if err != nil || !ok {
+			t.Fatalf("Get() = _, %v, %v; want a configuration", ok, err)
+		}
+		if got != cfg {
+			t.Errorf("Get() = %+v, want %+v", got, cfg)
+		}
+	}
+}
+
+func TestShardConfigTable_WellKnownPrefixNeedsNAT64(t *testing.T) {
+	table := NewShardConfigTable(newFakeTable())
+	err := table.Set(ShardConfig{
+		ShardSID:                 netip.MustParseAddr("fc00:1:2::1"),
+		ShardPubAddr6:            netip.MustParseAddr("2001:db8:9999::1"),
+		TranslateWellKnownPrefix: true,
+	})
+	if err == nil {
+		t.Fatal("Set() error = nil, want an error for well-known prefix translation without NAT64")
 	}
 }

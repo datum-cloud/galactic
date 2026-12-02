@@ -27,10 +27,8 @@ func testCmd(t *testing.T) *cobra.Command {
 	cmd.Flags().IntP("metrics-port", "", config.DefaultRouterMetricsPort, "Metrics listen port")
 	cmd.Flags().IntP("grpc-health-port", "", config.DefaultRouterGRPCHealthPort, "gRPC health check port")
 	cmd.Flags().StringP("gc-namespace", "", config.DefaultRouterGCNamespace, "Namespace for orphaned CRD cleanup")
+	cmd.Flags().Bool("traffic-policy", false, "Enforce TrafficPolicy")
 	cmd.Flags().DurationP("gc-interval", "", config.DefaultRouterGCInterval, "Cleanup interval")
-	cmd.Flags().Bool("webhook-enabled", false, "Enable the NetworkRule admission webhook")
-	cmd.Flags().IntP("webhook-port", "", config.DefaultRouterWebhookPort, "Webhook server listen port")
-	cmd.Flags().StringP("webhook-cert-dir", "", "", "Webhook server TLS cert/key directory")
 	return cmd
 }
 
@@ -143,29 +141,6 @@ func TestGRPCHealthPortFlagOverridesEnv(t *testing.T) {
 	}
 }
 
-func TestWebhookFlagsOverrideEnv(t *testing.T) {
-	t.Setenv(config.EnvRouterNodeName, "test-node")
-	t.Setenv(config.EnvRouterWebhookEnabled, "false")
-	t.Setenv(config.EnvRouterWebhookPort, "9443")
-
-	cfg := config.NewRouterConfig()
-	cmd := testCmd(t)
-	if err := cmd.Flags().Set("webhook-enabled", "true"); err != nil {
-		t.Fatalf("set --webhook-enabled flag: %v", err)
-	}
-	if err := cmd.Flags().Set("webhook-port", "9444"); err != nil {
-		t.Fatalf("set --webhook-port flag: %v", err)
-	}
-	cfg.BindFlags(cmd.Flags())
-
-	if !cfg.WebhookEnabled {
-		t.Error("WebhookEnabled = false, want true (flag should override env var)")
-	}
-	if cfg.WebhookPort != 9444 {
-		t.Errorf("WebhookPort = %d, want 9444 (flag should override env var)", cfg.WebhookPort)
-	}
-}
-
 func TestVersionFlag(t *testing.T) {
 	if metadata.Version == "" {
 		t.Error("metadata.Version should not be empty")
@@ -215,4 +190,16 @@ func TestResolveBGPLocalAddress(t *testing.T) {
 			t.Fatal("resolveBGPLocalAddress() error = nil, want error")
 		}
 	})
+}
+
+// TestServiceRouteControllerEnabled covers #834: a route reflector has no
+// service route maps, so it must not run the node-local controller.
+func TestServiceRouteControllerEnabled(t *testing.T) {
+	for _, reflector := range []bool{false, true} {
+		cfg := config.NewRouterConfig()
+		cfg.Reflector = reflector
+		if got, want := serviceRouteControllerEnabled(cfg), !reflector; got != want {
+			t.Errorf("serviceRouteControllerEnabled(reflector=%t) = %t, want %t", reflector, got, want)
+		}
+	}
 }

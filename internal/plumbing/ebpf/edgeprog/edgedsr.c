@@ -5,8 +5,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // edgedsr.c implements the XDP ingress datapath for the edge gateway's Maglev
-// direct-server-return load balancer. IPv6-only, plain TCP and UDP, no
-// extension headers.
+// direct-server-return load balancer, for IPv6 and IPv4 VIPs. Plain TCP and
+// UDP; IPv6 without extension headers, IPv4 with or without options.
 //
 // A second program, edge_return, carries the other half of the same connection
 // on a node that also routes for the compute tier; see its own comment further
@@ -18,32 +18,40 @@
 // inside unmodified. The backend answers the client directly, so reply traffic
 // never re-enters this program. That has three consequences:
 //
-//   - No connection table. A full-NAT datapath needs one to remember which
-//     backend and translated port a flow was assigned, because that state must
-//     persist for the life of the connection. Here the same hash table produces
-//     the same backend for the same flow on every packet, with no state.
+//   - No connection table. The same hash table produces the same backend for
+//     the same flow on every packet, with no state.
 //   - No return or decap branch, since this node never sees replies.
 //   - No port allocation and no checksum touch anywhere in this file, the
 //     packet's own checksum already being correct for its unmodified content.
 //
 // Packet path:
 //
-//  1. Parse the outer Ethernet and IPv6 header, bounds-checked. Not IPv6, or
-//     unparseable: XDP_PASS to the kernel stack.
+//  1. Parse the outer Ethernet and IP header, bounds-checked. Neither IPv6 nor
+//     a well-formed IPv4 header, or unparseable: unclaimed. Every unclaimed packet goes on to the later
+//     slots of the node's XDP dispatcher (dispatch_next), and past the last
+//     one, or with no dispatcher, XDP_PASS to the kernel stack.
 //  2. Parse the L4 header, TCP or UDP only. Only the ports are read, and
 //     nothing is ever rewritten.
 //  3. Match (proto, destination port, destination address) against vip_table. A
 //     VIP is globally unique by construction, so no tenant dimension is needed.
-//     No match: XDP_PASS.
+//     An IPv4 address is keyed in its IPv4-mapped form (::ffff:a.b.c.d), which
+//     no IPv6 VIP can take, so the two families share every map without
+//     colliding. No match: unclaimed. An IPv4 fragment to a VIP address is a
+//     counted drop instead: a later fragment carries no ports to hash, so the
+//     fragments of one packet would reach different backends. That drop
+//     covers every port on the address and is counted only in drop_reasons,
+//     since a fragment's port, and so its rule, is unknown.
 //  4. Claimed past this point. Bump vip_stats_table's counters, creating the
 //     row on first match. Stats live in their own map so a control-plane
 //     read-modify-write can never race these per-packet increments.
 //  5. An empty backend list is a counted drop. Otherwise hash the client's
-//     address and port and index the precomputed Maglev table to get a backend.
+//     address, with its port or protocol as the rule's affinity selects, and
+//     index the precomputed Maglev table to get a backend.
 //     Every gateway node computes the same index for the same flow from the
 //     same inputs, which is what makes this safe under anycast: a flow landing
 //     on a different node mid-connection still resolves to the same backend.
-//  6. Push a fresh 40-byte outer IPv6 header addressed to that backend's
+//  6. Push a fresh 40-byte outer IPv6 header, Next Header 41 for an IPv6
+//     packet and 4 for an IPv4 one, addressed to that backend's
 //     worker-node uSID, sourced from this node's encap_config_table entry,
 //     which is simply this node's SRv6-reachable address and is never compared
 //     against anything on a receive path. Resolve the L2 next hop, and leave
@@ -51,6 +59,13 @@
 //     ingress interface, bpf_redirect and XDP_REDIRECT where it is not. The
 //     two differ on every gateway that reaches its clients and its compute
 //     nodes over different links, which is this role's normal shape.
+//     Where the next hop has no neighbor entry, the encapsulated packet goes
+//     to the kernel instead, which resolves the neighbor and forwards it;
+//     see push_outer_header.
+//  7. A packet the route refuses for size, too big once the outer header is
+//     on, is answered with an ICMPv6 Packet Too Big, or for an IPv4 packet
+//     with Don't Fragment set an ICMPv4 Fragmentation Needed, to the client
+//     instead of vanishing; see send_too_big6 and send_frag_needed4.
 //
 // The verifier's bounds-narrowing behavior described at EDGE_BARRIER_VAR
 // applies to the backend-index lookup below, a plain byte read from a map
@@ -81,6 +96,9 @@ static long (*bpf_xdp_adjust_head)(void *ctx, int delta) = (void *) BPF_FUNC_xdp
 static long (*bpf_fib_lookup)(void *ctx, struct bpf_fib_lookup *params, __s32 plen,
 			       __u32 flags) = (void *) BPF_FUNC_fib_lookup;
 static __u64 (*bpf_ktime_get_ns)(void) = (void *) BPF_FUNC_ktime_get_ns;
+static long (*bpf_xdp_adjust_tail)(void *ctx, int delta) = (void *) BPF_FUNC_xdp_adjust_tail;
+static __s64 (*bpf_csum_diff)(__be32 *from, __u32 from_size, __be32 *to, __u32 to_size,
+			       __wsum seed) = (void *) BPF_FUNC_csum_diff;
 // bpf_redirect, not bpf_redirect_peer: the latter is TC-only, and every egress
 // interface here is in this node's own namespace anyway.
 static long (*bpf_redirect)(__u32 ifindex, __u64 flags) = (void *) BPF_FUNC_redirect;
@@ -89,11 +107,56 @@ static long (*bpf_redirect)(__u32 ifindex, __u64 flags) = (void *) BPF_FUNC_redi
 // Constants.
 // ---------------------------------------------------------------------
 
+#define EDGE_AF_INET 2
 #define EDGE_AF_INET6 10
+#define EDGE_ETH_P_IP 0x0800
 #define EDGE_ETH_P_IPV6 0x86DD
+#define EDGE_IPPROTO_ICMP 1
+#define EDGE_IPPROTO_IPIP 4 // the pushed outer header's Next Header for an IPv4 packet
 #define EDGE_IPPROTO_TCP 6
 #define EDGE_IPPROTO_UDP 17
-#define EDGE_IPPROTO_IPV6 41 // this program's own pushed outer header's Next Header, always
+#define EDGE_IPPROTO_IPV6 41 // the pushed outer header's Next Header for an IPv6 packet
+#define EDGE_IPPROTO_ICMPV6 58
+#define EDGE_ICMPV6_PACKET_TOO_BIG 2
+
+// EDGE_IP6HDR_LEN is the IPv6 fixed header size, and also exactly what
+// push_outer_header adds to every packet.
+#define EDGE_IP6HDR_LEN 40
+
+// EDGE_FRAG_QUOTE6 is how much of the offending packet a Packet Too Big quotes:
+// its IPv6 header and first 8 transport bytes, all a sender's stack matches an
+// error on.
+#define EDGE_FRAG_QUOTE6 (EDGE_IP6HDR_LEN + 8)
+
+// EDGE_IP4HDR_LEN is the IPv4 header without options. A Fragmentation Needed
+// quotes it and the first 8 transport bytes, so it is sent only for a packet
+// without options; see send_frag_needed4.
+#define EDGE_IP4HDR_LEN 20
+#define EDGE_FRAG_QUOTE4 (EDGE_IP4HDR_LEN + 8)
+#define EDGE_ICMP_DEST_UNREACH 3
+#define EDGE_ICMP_FRAG_NEEDED 4
+
+// EDGE_IPV4_MIN_MTU is the smallest MTU an IPv4 host must accept (RFC 791). A
+// Fragmentation Needed reporting less is never sent.
+#define EDGE_IPV4_MIN_MTU 68
+
+// IPv4 frag_off bits, host order: Don't Fragment, More Fragments and the
+// offset. A packet with More Fragments or a non-zero offset is a fragment.
+#define EDGE_IP_DF 0x4000
+#define EDGE_IP_FRAGMENT 0x3fff
+#define EDGE_IP_OFFSET 0x1fff
+
+// EDGE_IPV6_MIN_MTU is the smallest MTU an IPv6 sender ever uses (RFC 8200
+// section 5). A Packet Too Big reporting less cannot help: the sender keeps
+// sending 1280-byte packets, still too big once encapsulated.
+#define EDGE_IPV6_MIN_MTU 1280
+
+// The Packet Too Big this program sends is limited by one token bucket per CPU:
+// EDGE_ICMP_RATE messages a second with a burst of EDGE_ICMP_BURST, the same
+// limits the egress shard uses. See icmp_rate_bucket.
+#define EDGE_ICMP_RATE 1000
+#define EDGE_ICMP_BURST 100
+#define EDGE_ICMP_COST_NS (1000000000ULL / EDGE_ICMP_RATE)
 
 // EDGE_MAX_BACKENDS matches the CRD's own maximum backend count. It must stay a
 // power of two for the masking below to be equivalent to a range check.
@@ -109,6 +172,13 @@ static long (*bpf_redirect)(__u32 ifindex, __u64 flags) = (void *) BPF_FUNC_redi
 // memory cost near 3KB while still bounding disruption meaningfully. Revisit if
 // a deployment's measured disruption on backend-set changes needs tighter.
 #define EDGE_MAGLEV_TABLE_SIZE 1021
+
+// EDGE_AFFINITY_* are vip_value.affinity's values, selecting what flow_hash
+// hashes besides the client's address. Zero is the default, so a value whose
+// affinity byte the control plane left zero hashes by address and port.
+#define EDGE_AFFINITY_NONE 0 // address and source port
+#define EDGE_AFFINITY_CLIENT_IP 1 // address only
+#define EDGE_AFFINITY_CLIENT_IP_PROTO 2 // address and L4 protocol
 
 // ---------------------------------------------------------------------
 // Minimal, self-contained header structs, byte-exact to the wire formats, with
@@ -130,6 +200,21 @@ struct edge_ip6hdr {
 	__u8 daddr[16];
 } __attribute__((packed));
 
+// struct edge_iphdr is the fixed part of an IPv4 header. Options, when
+// ver_ihl says there are any, follow it and are carried unchanged.
+struct edge_iphdr {
+	__u8 ver_ihl;
+	__u8 tos;
+	__be16 tot_len;
+	__be16 id;
+	__be16 frag_off;
+	__u8 ttl;
+	__u8 protocol;
+	__be16 check;
+	__u8 saddr[4];
+	__u8 daddr[4];
+} __attribute__((packed));
+
 // Only the ports are ever read, and TCP and UDP place them at the same offset,
 // so one shared struct covers both.
 struct edge_l4ports {
@@ -142,17 +227,17 @@ struct edge_l4ports {
 // ---------------------------------------------------------------------
 
 // struct backend is one load-balancing target. addr and port are carried
-// through as identifying metadata for the control plane; only usid is used, as
-// the encapsulation destination.
+// through as identifying metadata for the control plane, an IPv4 address in its
+// IPv4-mapped form; only usid, always IPv6, is used, as the encapsulation
+// destination.
 struct backend {
 	__u8 addr[16];
 	__be16 port;
 	__u8 usid[16];
 };
 
-// struct vip_key is vip_table's key -- identical composition to edgenat.c's
-// former rule_key (proto, dst port, VIP address). No tenant dimension: a
-// VIP is globally unique by construction.
+// struct vip_key is vip_table's key: proto, dst port, VIP address. No tenant
+// dimension: a VIP is globally unique by construction.
 struct vip_key {
 	__u8 proto;
 	__u8 pad[1];
@@ -160,9 +245,27 @@ struct vip_key {
 	__u8 vip[16];
 };
 
+#define EDGE_MAX_RANGES 16
+
+struct vip_range {
+	__u16 start;
+	__u16 end;
+	__u64 generation;
+};
+
+struct vip_range_value {
+	__u32 count;
+	struct vip_range ranges[EDGE_MAX_RANGES];
+	__u64 generation;
+};
+
 // struct vip_value is vip_table's value: the backend set for one VIP, port, and
 // protocol, plus a precomputed Maglev table mapping each slot to an index into
-// backends. generation is a monotonic reading stamped by the control plane on
+// backends, and the session affinity that selects flow_hash's inputs (one of
+// EDGE_AFFINITY_*). affinity sits in the alignment gap before generation and
+// adds nothing to the value's size. Keep it there: a size change makes every
+// pinned vip_table incompatible, and edgeattach recreates it empty.
+// generation is a monotonic reading stamped by the control plane on
 // every registration, backing the crash-safe reconcile cutoff, and is never
 // read here.
 //
@@ -172,6 +275,7 @@ struct vip_value {
 	__u32 backend_count;
 	struct backend backends[EDGE_MAX_BACKENDS];
 	__u8 maglev_table[EDGE_MAGLEV_TABLE_SIZE];
+	__u8 affinity;
 	__u64 generation;
 };
 
@@ -209,9 +313,9 @@ struct encap_config {
 	__u8 encap_src[16];
 };
 
-// Drop reason indices into the drop_reasons map -- a much smaller set than
-// edgenat.c's former enum edge_drop_reason, since DSR has no conn_table,
-// no PAT allocation, and no return/decap branch to fail in.
+// Drop reason indices into the drop_reasons map -- a small set, since DSR has
+// no connection table, no port allocation, and no return/decap branch to fail
+// in.
 enum edge_drop_reason {
 	DROP_REASON_EMPTY_BACKEND_LIST = 0,
 	DROP_REASON_NO_ENCAP_CONFIG    = 1,
@@ -223,7 +327,9 @@ enum edge_drop_reason {
 	DROP_REASON_NO_EGRESS_IFINDEX  = 7,
 	DROP_REASON_REDIRECT_FAILED    = 8,
 	DROP_REASON_RETURN_HOP_LIMIT   = 9,
-	DROP_REASON_COUNT              = 10,
+	DROP_REASON_ICMP_RATE_LIMITED  = 10,
+	DROP_REASON_IPV4_FRAGMENT      = 11,
+	DROP_REASON_COUNT              = 12,
 };
 
 // ---------------------------------------------------------------------
@@ -236,6 +342,37 @@ struct {
 	__type(key, struct vip_key);
 	__type(value, struct vip_value);
 } vip_table SEC(".maps");
+
+// Separate from vip_table so an older program cannot expose a range start
+// as an accidental singleton after rollback. One row serves the whole interval.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct vip_key);
+	__type(value, struct vip_value);
+} vip_range_backends SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct vip_key);
+	__type(value, struct vip_range_value);
+} vip_range_table SEC(".maps");
+
+// Ownership outlives individual listeners. Expiry fails closed if reconciliation
+// stops while a separate routing process still advertises this address.
+struct vip_owned_value {
+	__u64 generation;
+	__u64 expires_at_ns;
+	__u8 blocked;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct vip_addr_key);
+	__type(value, struct vip_owned_value);
+} vip_owned_table SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -255,10 +392,15 @@ struct {
 	__type(value, struct vip_addr_value);
 } vip_addr_table SEC(".maps");
 
+// vip_return_stats_table is keyed like vip_stats_table, by the listener a reply
+// came from: see return_stats_key. A reply matching no listener counts under
+// port 0 of TCP, UDP, ICMP, ICMPv6 or, for any other protocol, protocol 0, so
+// the map holds at most one row per listener plus five per address, and a
+// backend sourcing from arbitrary ports or protocols cannot fill it.
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 4096);
-	__type(key, struct vip_addr_key);
+	__type(key, struct vip_key);
 	__type(value, struct vip_stats_value);
 } vip_return_stats_table SEC(".maps");
 
@@ -276,6 +418,70 @@ struct {
 	__type(value, __u64);
 } drop_reasons SEC(".maps");
 
+// neigh_fallbacks counts the encapsulated packets edge_lb passed to the kernel
+// because their next hop had no neighbor entry; see push_outer_header. They
+// are not drops, so they have their own map rather than a drop_reasons bucket.
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} neigh_fallbacks SEC(".maps");
+
+// local_deliveries counts the encapsulated packets edge_lb passed to the
+// kernel because the backend Maglev chose is on this node; see lb_forward.
+// They are deliveries, not drops, so they have their own map.
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} local_deliveries SEC(".maps");
+
+// struct icmp_bucket is one CPU's token bucket, held as nanoseconds of credit
+// rather than whole tokens so a refill is an addition, with no division on the
+// packet path: each message costs EDGE_ICMP_COST_NS, and credit accrues one
+// nanosecond per nanosecond up to EDGE_ICMP_BURST messages' worth.
+struct icmp_bucket {
+	__u64 last_ns;
+	__u64 credit_ns;
+};
+
+// icmp_rate_bucket limits the ICMP this program emits, with one independent
+// bucket per CPU and no locking. The effective limit for the node is the
+// per-CPU rate times the number of CPUs receiving VIP traffic, and it is not
+// per client: one client draining a CPU's bucket suppresses the errors every
+// other client hashed to that CPU would get until it refills. Every refusal is
+// counted as icmp_rate_limited.
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct icmp_bucket);
+} icmp_rate_bucket SEC(".maps");
+
+// The node's XDP dispatcher (internal/plumbing/ebpf/xdpdispatch). edge_lb and
+// edge_return run from its gateway slots, and a packet either does not claim
+// goes on to the later slots, in practice the egress translation shard, which
+// shares these interfaces. The two claim disjoint traffic, a VIP destination
+// or source here and a shard SID or masquerade address there, so the order
+// they run in changes no verdict. Attached directly instead, with no
+// dispatcher on the node, these programs see an empty iface_roles and every
+// unclaimed packet passes to the kernel.
+#include "../xdpdispatch/dispatch.h"
+
+// pass_unclaimed_lb and pass_unclaimed_return are every exit for a packet the
+// gateway does not claim, from edge_lb and edge_return.
+static EDGE_ALWAYS_INLINE int pass_unclaimed_lb(struct xdp_md *ctx)
+{
+	return dispatch_next(ctx, XDPD_SLOT_GATEWAY_LB);
+}
+
+static EDGE_ALWAYS_INLINE int pass_unclaimed_return(struct xdp_md *ctx)
+{
+	return dispatch_next(ctx, XDPD_SLOT_GATEWAY_RETURN);
+}
+
 static EDGE_ALWAYS_INLINE void count_drop(__u32 reason)
 {
 	__u64 *counter = bpf_map_lookup_elem(&drop_reasons, &reason);
@@ -288,6 +494,41 @@ static EDGE_ALWAYS_INLINE void count_claimed_drop(__u32 reason, struct vip_stats
 	count_drop(reason);
 	if (stats)
 		__sync_fetch_and_add(&stats->dropped_packets, 1);
+}
+
+// take_icmp_token reports whether this CPU's bucket can pay for one more
+// message, and spends it if so. A clock reading behind last_ns earns nothing
+// rather than underflowing into a full bucket.
+static EDGE_ALWAYS_INLINE int take_icmp_token(void)
+{
+	__u32 key = 0;
+	struct icmp_bucket *b = bpf_map_lookup_elem(&icmp_rate_bucket, &key);
+	if (!b)
+		return 0;
+
+	__u64 now = bpf_ktime_get_ns();
+	__u64 credit = b->credit_ns + (now > b->last_ns ? now - b->last_ns : 0);
+	if (credit > EDGE_ICMP_BURST * EDGE_ICMP_COST_NS)
+		credit = EDGE_ICMP_BURST * EDGE_ICMP_COST_NS;
+	if (now > b->last_ns)
+		b->last_ns = now;
+
+	if (credit < EDGE_ICMP_COST_NS) {
+		b->credit_ns = credit;
+		return 0;
+	}
+	b->credit_ns = credit - EDGE_ICMP_COST_NS;
+	return 1;
+}
+
+// csum_fold_add folds a bpf_csum_diff result into a ones'-complement checksum.
+static EDGE_ALWAYS_INLINE __be16 csum_fold_add(__be16 check, __s64 diff)
+{
+	__s64 sum = (__u16) ~check;
+	sum += diff;
+	sum = (sum & 0xffff) + (sum >> 16);
+	sum = (sum & 0xffff) + (sum >> 16);
+	return (__be16) ~((__u16) sum);
 }
 
 // stats_row returns key's row in a statistics map, creating a zeroed one on
@@ -318,22 +559,79 @@ static EDGE_ALWAYS_INLINE void count_match(struct vip_stats_value *stats, __u64 
 	stats->last_seen_ns = bpf_ktime_get_ns();
 }
 
-// fnv1a_flow is a deterministic, stateless hash of a flow's client-facing
+// flow_hash is a deterministic, stateless hash of a flow's client-facing
 // tuple. It feeds Maglev slot selection rather than a direct modulo over the
 // backend count, which is what makes a backend-set change reassign roughly one
 // flow in N instead of nearly all of them.
-static EDGE_ALWAYS_INLINE __u32 fnv1a_flow(const __u8 addr[16], __be16 port)
+//
+// It is 32-bit FNV-1a over the 16 address bytes, then, by affinity, the port's
+// two bytes in wire order (EDGE_AFFINITY_NONE), nothing (CLIENT_IP) or the L4
+// protocol number (CLIENT_IP_PROTO), then murmur3's fmix32 finalizer. Wire
+// order keeps bpfel and bpfeb builds in agreement. An affinity value this
+// program does not know hashes as EDGE_AFFINITY_NONE; the control plane never
+// writes one.
+//
+// Every gateway node must run this same hash: a flow that changes gateway
+// keeps its backend only if both nodes hash it alike. FlowHash in flowhash.go
+// mirrors it and must change with it.
+static EDGE_ALWAYS_INLINE __u32 flow_hash(const __u8 addr[16], __u8 affinity, __u8 proto,
+					  __be16 port)
 {
 	__u32 h = 2166136261u;
 	for (int i = 0; i < 16; i++) {
 		h ^= addr[i];
 		h *= 16777619u;
 	}
-	h ^= (__u8) (port & 0xff);
-	h *= 16777619u;
-	h ^= (__u8) (port >> 8);
-	h *= 16777619u;
+	if (affinity == EDGE_AFFINITY_CLIENT_IP_PROTO) {
+		h ^= proto;
+		h *= 16777619u;
+	} else if (affinity != EDGE_AFFINITY_CLIENT_IP) {
+		const __u8 *p = (const __u8 *) &port;
+		h ^= p[0];
+		h *= 16777619u;
+		h ^= p[1];
+		h *= 16777619u;
+	}
+
+	h ^= h >> 16;
+	h *= 0x85ebca6bu;
+	h ^= h >> 13;
+	h *= 0xc2b2ae35u;
+	h ^= h >> 16;
 	return h;
+}
+
+// map_v4 writes addr's IPv4-mapped IPv6 form (::ffff:a.b.c.d) into out, the
+// form every map here keys an IPv4 address by.
+static EDGE_ALWAYS_INLINE void map_v4(__u8 out[16], const __u8 addr[4])
+{
+	__builtin_memset(out, 0, 10);
+	out[10] = 0xff;
+	out[11] = 0xff;
+	__builtin_memcpy(&out[12], addr, 4);
+}
+
+// is_v4_mapped reports whether a is in ::ffff:0:0/96, the range IPv4 rows are
+// keyed in. No IPv6 VIP is ever loaded in it, so a native IPv6 packet carrying
+// such an address is never one of this gateway's: without this check it would
+// match an IPv4 VIP's row and be claimed by the IPv6 path.
+static EDGE_ALWAYS_INLINE int is_v4_mapped(const __u8 a[16])
+{
+	__u64 lo = 0;
+	__u16 mid = 0;
+	__builtin_memcpy(&lo, a, 8);
+	__builtin_memcpy(&mid, &a[8], 2);
+	return lo == 0 && mid == 0 && a[10] == 0xff && a[11] == 0xff;
+}
+
+// v4_answerable_source reports whether an ICMPv4 error may be sent to addr.
+// RFC 1122 3.2.2 forbids one to an unspecified, broadcast or multicast source,
+// and a loopback or this-network source cannot be a real client on the wire.
+static EDGE_ALWAYS_INLINE int v4_answerable_source(const __u8 addr[4])
+{
+	if (addr[0] == 0 || addr[0] == 127 || addr[0] >= 224)
+		return 0; // 0/8, 127/8, 224/4 multicast, 240/4 and the broadcast address
+	return 1;
 }
 
 // resolve_fib_and_write_eth and push_outer_header carry the encapsulation
@@ -347,10 +645,13 @@ static EDGE_ALWAYS_INLINE __u32 fnv1a_flow(const __u8 addr[16], __be16 port)
 // overwrites fib_params.ifindex with it on success. Discarding that value is
 // what made every encapsulated packet leave on the wrong wire before, since the
 // MACs written below belong to the egress link and nothing else.
+//
+// A lookup refused for size reports the route's MTU through frag_mtu, when the
+// caller passes one.
 static EDGE_ALWAYS_INLINE long resolve_fib_and_write_eth(void *ctx, __u32 ifindex,
 							  const __u8 src[16], const __u8 dst[16],
 							  __u16 tot_len, struct edge_ethhdr *eth,
-							  __u32 *egress_ifindex)
+							  __u32 *egress_ifindex, __u16 *frag_mtu)
 {
 	struct bpf_fib_lookup fib_params;
 	__builtin_memset(&fib_params, 0, sizeof(fib_params));
@@ -361,6 +662,8 @@ static EDGE_ALWAYS_INLINE long resolve_fib_and_write_eth(void *ctx, __u32 ifinde
 	fib_params.tot_len = tot_len;
 
 	long fib_rc = bpf_fib_lookup(ctx, &fib_params, sizeof(fib_params), BPF_FIB_LOOKUP_DIRECT);
+	if (fib_rc == BPF_FIB_LKUP_RET_FRAG_NEEDED && frag_mtu)
+		*frag_mtu = fib_params.mtu_result;
 	if (fib_rc != BPF_FIB_LKUP_RET_SUCCESS)
 		return fib_rc;
 
@@ -384,13 +687,72 @@ static EDGE_ALWAYS_INLINE void count_fib_drop(long fib_rc, struct vip_stats_valu
 		count_claimed_drop(DROP_REASON_FIB_LOOKUP_FAILED, stats);
 }
 
+// resolve_fib4_and_write_eth is resolve_fib_and_write_eth for a plain IPv4
+// packet, which only edge_return forwards and send_frag_needed4 emits; every
+// packet edge_lb sends on is IPv6 once encapsulated.
+static EDGE_ALWAYS_INLINE long resolve_fib4_and_write_eth(void *ctx, __u32 ifindex, const __u8 src[4],
+							   const __u8 dst[4], __u16 tot_len,
+							   struct edge_ethhdr *eth, __u32 *egress_ifindex)
+{
+	struct bpf_fib_lookup fib_params;
+	__builtin_memset(&fib_params, 0, sizeof(fib_params));
+	fib_params.family = EDGE_AF_INET;
+	__builtin_memcpy(&fib_params.ipv4_src, src, 4);
+	__builtin_memcpy(&fib_params.ipv4_dst, dst, 4);
+	fib_params.ifindex = ifindex;
+	fib_params.tot_len = tot_len;
+
+	long fib_rc = bpf_fib_lookup(ctx, &fib_params, sizeof(fib_params), BPF_FIB_LOOKUP_DIRECT);
+	if (fib_rc != BPF_FIB_LKUP_RET_SUCCESS)
+		return fib_rc;
+
+	__builtin_memcpy(eth->h_dest, fib_params.dmac, sizeof(eth->h_dest));
+	__builtin_memcpy(eth->h_source, fib_params.smac, sizeof(eth->h_source));
+	eth->h_proto = __builtin_bswap16(EDGE_ETH_P_IP);
+	*egress_ifindex = fib_params.ifindex;
+	return BPF_FIB_LKUP_RET_SUCCESS;
+}
+
 // Every failure here is a claimed packet this gateway then failed to deliver,
 // so each one counts against the VIP's own dropped_packets as well as its
 // reason bucket -- a gateway that cannot deliver must not read as one that did.
+//
+// A packet the route refuses for size also reports the route's MTU through
+// frag_mtu, so the caller can tell the client; see send_too_big6.
+//
+// outer_payload_len is the whole inner packet's length, header included, and
+// nexthdr says what that packet is: EDGE_IPPROTO_IPV6 or EDGE_IPPROTO_IPIP.
+//
+// A next hop with no neighbor entry is not a failure. XDP has no way to start
+// neighbor resolution, so a drop here repeats for every packet until something
+// else resolves the neighbor, as after a link flap, a neighbor table purge or
+// a gateway restart, for as long as the kernel takes to notice. The
+// encapsulated packet goes to the kernel instead, framed as the original was
+// so the stack takes it as addressed to this host: the kernel forwards it to
+// the backend's uSID, queuing it while it solicits the neighbor, and every
+// later packet finds the entry and stays in XDP. That case returns
+// EDGE_PUSH_TO_KERNEL and is counted in neigh_fallbacks, not as a drop.
+//
+// A local destination, a uSID on this node, takes the same path without the
+// lookup, which would only meet the discard route for this node's own
+// locator. The uplink's usid_ingress claims the packet by that locator and
+// delivers it as it would one from another gateway. It returns
+// EDGE_PUSH_TO_KERNEL and is counted in local_deliveries.
+#define EDGE_PUSH_TO_KERNEL 1
+
 static EDGE_ALWAYS_INLINE int push_outer_header(struct xdp_md *ctx, const __u8 src[16],
-						 const __u8 dst[16], __be16 inner_payload_len_plus_ip6hdr,
-						 struct vip_stats_value *stats, __u32 *egress_ifindex)
+						 const __u8 dst[16], __be16 outer_payload_len, __u8 nexthdr,
+						 struct vip_stats_value *stats, __u32 *egress_ifindex,
+						 __u16 *frag_mtu, int local)
 {
+	struct edge_ethhdr orig_eth;
+	void *orig = (void *) (long) ctx->data;
+	if (orig + sizeof(orig_eth) > (void *) (long) ctx->data_end) {
+		count_claimed_drop(DROP_REASON_ADJUST_HEAD_FAILED, stats);
+		return -1;
+	}
+	__builtin_memcpy(&orig_eth, orig, sizeof(orig_eth));
+
 	if (bpf_xdp_adjust_head(ctx, -40) != 0) {
 		count_claimed_drop(DROP_REASON_ADJUST_HEAD_FAILED, stats);
 		return -1;
@@ -414,15 +776,36 @@ static EDGE_ALWAYS_INLINE int push_outer_header(struct xdp_md *ctx, const __u8 s
 	// hop or receiver would reject every packet pushed.
 	__builtin_memset(outer->vtc_flow, 0, sizeof(outer->vtc_flow));
 	outer->vtc_flow[0] = 0x60;
-	outer->payload_len = inner_payload_len_plus_ip6hdr;
-	outer->nexthdr = EDGE_IPPROTO_IPV6;
+	outer->payload_len = outer_payload_len;
+	outer->nexthdr = nexthdr;
 	outer->hop_limit = 64;
 	__builtin_memcpy(outer->saddr, src, 16);
 	__builtin_memcpy(outer->daddr, dst, 16);
 
+	if (local) {
+		__builtin_memcpy(eth->h_dest, orig_eth.h_dest, sizeof(eth->h_dest));
+		__builtin_memcpy(eth->h_source, orig_eth.h_source, sizeof(eth->h_source));
+		eth->h_proto = __builtin_bswap16(EDGE_ETH_P_IPV6);
+		__u32 key = 0;
+		__u64 *counter = bpf_map_lookup_elem(&local_deliveries, &key);
+		if (counter)
+			*counter += 1;
+		return EDGE_PUSH_TO_KERNEL;
+	}
+
 	long fib_rc = resolve_fib_and_write_eth(ctx, ctx->ingress_ifindex, src, dst,
-						 (__u16) (sizeof(*outer) + __builtin_bswap16(inner_payload_len_plus_ip6hdr)),
-						 eth, egress_ifindex);
+						 (__u16) (sizeof(*outer) + __builtin_bswap16(outer_payload_len)),
+						 eth, egress_ifindex, frag_mtu);
+	if (fib_rc == BPF_FIB_LKUP_RET_NO_NEIGH) {
+		__builtin_memcpy(eth->h_dest, orig_eth.h_dest, sizeof(eth->h_dest));
+		__builtin_memcpy(eth->h_source, orig_eth.h_source, sizeof(eth->h_source));
+		eth->h_proto = __builtin_bswap16(EDGE_ETH_P_IPV6);
+		__u32 key = 0;
+		__u64 *counter = bpf_map_lookup_elem(&neigh_fallbacks, &key);
+		if (counter)
+			*counter += 1;
+		return EDGE_PUSH_TO_KERNEL;
+	}
 	if (fib_rc != BPF_FIB_LKUP_RET_SUCCESS) {
 		count_fib_drop(fib_rc, stats);
 		return -1;
@@ -459,48 +842,204 @@ static EDGE_ALWAYS_INLINE int leave_via(struct xdp_md *ctx, __u32 egress_ifindex
 	return XDP_REDIRECT;
 }
 
+// send_too_big6 answers a client whose packet is too big for the fabric once
+// push_outer_header has added its 40 bytes, the way a router would: with an
+// ICMPv6 Packet Too Big, so its path MTU discovery adapts instead of every
+// large packet to the VIP vanishing.
+//
+// It runs after push_outer_header has failed, so the frame holds the 54 bytes
+// it wrote and then the client's packet, untouched, which is what gets quoted.
+// The message comes from the VIP, the address the client was talking to and
+// the one announced publicly, rather than this node's SRv6 source, which
+// upstream source filtering may drop. mtu is the route's, less the
+// encapsulation, so the client's next packet fits once wrapped.
+//
+// The packet itself is already counted as a fib_frag_needed drop against the
+// VIP, so nothing here counts against the VIP's dropped_packets again; a
+// failure only moves its reason bucket. edge_lb claims only TCP and UDP, so
+// this never answers an ICMP error with another.
+static EDGE_ALWAYS_INLINE int send_too_big6(struct xdp_md *ctx, __u32 mtu)
+{
+	void *data = (void *) (long) ctx->data;
+	void *data_end = (void *) (long) ctx->data_end;
+	const __u8 *inner = data + sizeof(struct edge_ethhdr) + EDGE_IP6HDR_LEN;
+	if ((void *) (inner + EDGE_FRAG_QUOTE6) > data_end)
+		return XDP_DROP;
+
+	if (!take_icmp_token()) {
+		count_drop(DROP_REASON_ICMP_RATE_LIMITED);
+		return XDP_DROP;
+	}
+
+	__be32 msg[(8 + EDGE_FRAG_QUOTE6) / 4];
+	__builtin_memset(msg, 0, 8);
+	((__u8 *) msg)[0] = EDGE_ICMPV6_PACKET_TOO_BIG;
+	msg[1] = __builtin_bswap32(mtu);
+	__builtin_memcpy(&msg[2], inner, EDGE_FRAG_QUOTE6);
+
+	// The client is the quoted packet's source, and the VIP its destination.
+	__u8 client[16];
+	__builtin_memcpy(client, &inner[8], 16);
+	__u8 vip[16];
+	__builtin_memcpy(vip, &inner[24], 16);
+
+	{
+		__be32 pseudo[10];
+		__builtin_memcpy(&pseudo[0], vip, 16);
+		__builtin_memcpy(&pseudo[4], client, 16);
+		pseudo[8] = __builtin_bswap32(sizeof(msg));
+		pseudo[9] = __builtin_bswap32(EDGE_IPPROTO_ICMPV6);
+		__s64 sum = bpf_csum_diff(0, 0, pseudo, sizeof(pseudo), 0);
+		sum = bpf_csum_diff(0, 0, msg, sizeof(msg), (__wsum) sum);
+		__be16 check = csum_fold_add(0xFFFF, sum);
+		__builtin_memcpy(&((__u8 *) msg)[2], &check, 2);
+	}
+
+	int cur = (int) ((long) data_end - (long) data);
+	int want = (int) (sizeof(struct edge_ethhdr) + EDGE_IP6HDR_LEN + sizeof(msg));
+	if (bpf_xdp_adjust_tail(ctx, want - cur) != 0) {
+		count_drop(DROP_REASON_ADJUST_HEAD_FAILED);
+		return XDP_DROP;
+	}
+	data = (void *) (long) ctx->data;
+	data_end = (void *) (long) ctx->data_end;
+	if (data + sizeof(struct edge_ethhdr) + EDGE_IP6HDR_LEN + sizeof(msg) > data_end) {
+		count_drop(DROP_REASON_ADJUST_HEAD_FAILED);
+		return XDP_DROP;
+	}
+
+	struct edge_ethhdr *eth = data;
+	struct edge_ip6hdr *ip6 = (void *) (eth + 1);
+	__builtin_memset(ip6->vtc_flow, 0, sizeof(ip6->vtc_flow));
+	ip6->vtc_flow[0] = 0x60;
+	ip6->payload_len = __builtin_bswap16(sizeof(msg));
+	ip6->nexthdr = EDGE_IPPROTO_ICMPV6;
+	ip6->hop_limit = 64;
+	__builtin_memcpy(ip6->saddr, vip, 16);
+	__builtin_memcpy(ip6->daddr, client, 16);
+	__builtin_memcpy((void *) (ip6 + 1), msg, sizeof(msg));
+
+	__u32 egress_ifindex = 0;
+	long fib_rc = resolve_fib_and_write_eth(ctx, ctx->ingress_ifindex, vip, client,
+						 (__u16) (EDGE_IP6HDR_LEN + sizeof(msg)), eth, &egress_ifindex, 0);
+	if (fib_rc != BPF_FIB_LKUP_RET_SUCCESS) {
+		count_fib_drop(fib_rc, 0);
+		return XDP_DROP;
+	}
+	return leave_via(ctx, egress_ifindex, 0);
+}
+
+// send_frag_needed4 is send_too_big6 for an IPv4 client: an ICMPv4
+// Destination Unreachable, Fragmentation Needed (RFC 1191), sent only when the
+// client set Don't Fragment, since that is the packet a router would have
+// answered the same way. Without Don't Fragment a router would fragment
+// instead, which this program cannot do, so that packet stays a
+// fib_frag_needed drop.
+//
+// The quote is the client's IPv4 header and first 8 transport bytes, so only a
+// header without options is answered; the caller checks. ICMPv4 has no
+// pseudo-header, so the checksum covers the message alone.
+static EDGE_ALWAYS_INLINE int send_frag_needed4(struct xdp_md *ctx, __u32 mtu)
+{
+	void *data = (void *) (long) ctx->data;
+	void *data_end = (void *) (long) ctx->data_end;
+	const __u8 *inner = data + sizeof(struct edge_ethhdr) + EDGE_IP6HDR_LEN;
+	if ((void *) (inner + EDGE_FRAG_QUOTE4) > data_end)
+		return XDP_DROP;
+
+	if (!take_icmp_token()) {
+		count_drop(DROP_REASON_ICMP_RATE_LIMITED);
+		return XDP_DROP;
+	}
+
+	__be32 msg[(8 + EDGE_FRAG_QUOTE4) / 4];
+	__builtin_memset(msg, 0, 8);
+	((__u8 *) msg)[0] = EDGE_ICMP_DEST_UNREACH;
+	((__u8 *) msg)[1] = EDGE_ICMP_FRAG_NEEDED;
+	msg[1] = __builtin_bswap32(mtu & 0xffff);
+	__builtin_memcpy(&msg[2], inner, EDGE_FRAG_QUOTE4);
+	{
+		__s64 sum = bpf_csum_diff(0, 0, msg, sizeof(msg), 0);
+		__be16 check = csum_fold_add(0xFFFF, sum);
+		__builtin_memcpy(&((__u8 *) msg)[2], &check, 2);
+	}
+
+	// The client is the quoted packet's source, and the VIP its destination.
+	__u8 client[4];
+	__builtin_memcpy(client, &inner[12], 4);
+	__u8 vip[4];
+	__builtin_memcpy(vip, &inner[16], 4);
+
+	struct edge_iphdr ip;
+	__builtin_memset(&ip, 0, sizeof(ip));
+	ip.ver_ihl = 0x45;
+	ip.tot_len = __builtin_bswap16(EDGE_IP4HDR_LEN + sizeof(msg));
+	ip.ttl = 64;
+	ip.protocol = EDGE_IPPROTO_ICMP;
+	__builtin_memcpy(ip.saddr, vip, 4);
+	__builtin_memcpy(ip.daddr, client, 4);
+	{
+		__s64 sum = bpf_csum_diff(0, 0, (__be32 *) &ip, sizeof(ip), 0);
+		ip.check = csum_fold_add(0xFFFF, sum);
+	}
+
+	int cur = (int) ((long) data_end - (long) data);
+	int want = (int) (sizeof(struct edge_ethhdr) + EDGE_IP4HDR_LEN + sizeof(msg));
+	if (bpf_xdp_adjust_tail(ctx, want - cur) != 0) {
+		count_drop(DROP_REASON_ADJUST_HEAD_FAILED);
+		return XDP_DROP;
+	}
+	data = (void *) (long) ctx->data;
+	data_end = (void *) (long) ctx->data_end;
+	if (data + sizeof(struct edge_ethhdr) + EDGE_IP4HDR_LEN + sizeof(msg) > data_end) {
+		count_drop(DROP_REASON_ADJUST_HEAD_FAILED);
+		return XDP_DROP;
+	}
+
+	struct edge_ethhdr *eth = data;
+	__builtin_memcpy((void *) (eth + 1), &ip, sizeof(ip));
+	__builtin_memcpy((__u8 *) (eth + 1) + EDGE_IP4HDR_LEN, msg, sizeof(msg));
+
+	__u32 egress_ifindex = 0;
+	long fib_rc = resolve_fib4_and_write_eth(ctx, ctx->ingress_ifindex, vip, client,
+						  (__u16) (EDGE_IP4HDR_LEN + sizeof(msg)), eth, &egress_ifindex);
+	if (fib_rc != BPF_FIB_LKUP_RET_SUCCESS) {
+		count_fib_drop(fib_rc, 0);
+		return XDP_DROP;
+	}
+	return leave_via(ctx, egress_ifindex, 0);
+}
+
+// backend_is_local reports whether usid is on this node: whether its first 64
+// bits, the Block and Node ID that name a node, equal those of encap_src,
+// this node's locator address. usid_ingress claims a packet by the same 64
+// bits against locator_table, so a local backend's packet is one this node's
+// own uplink decapsulates.
+static EDGE_ALWAYS_INLINE int backend_is_local(const __u8 usid[16], const __u8 encap_src[16])
+{
+	__u64 a, b;
+	__builtin_memcpy(&a, usid, sizeof(a));
+	__builtin_memcpy(&b, encap_src, sizeof(b));
+	return a == b;
+}
+
 // ---------------------------------------------------------------------
 // Entry points.
 // ---------------------------------------------------------------------
 
-SEC("xdp")
-int edge_lb(struct xdp_md *ctx)
+// lb_forward sends a claimed packet to the backend rule's Maglev table picks for
+// the client's address and source port, by pushing the outer header and
+// leaving over the interface its route selects. client is 16 bytes, an IPv4
+// address in its IPv4-mapped form, and is read before the push, which
+// invalidates every pointer into the packet. outer_payload_len is the inner
+// packet's whole length and nexthdr its family, as push_outer_header takes
+// them. It returns the verdict, or -1 with frag_mtu set when the route refused
+// the packet for size, for the caller to answer.
+static EDGE_ALWAYS_INLINE int lb_forward(struct xdp_md *ctx, struct vip_value *rule,
+					  struct vip_stats_value *stats, const __u8 client[16],
+					  __u8 proto, __be16 sport, __be16 outer_payload_len,
+					  __u8 nexthdr, __u16 *frag_mtu)
 {
-	void *data = (void *) (long) ctx->data;
-	void *data_end = (void *) (long) ctx->data_end;
-
-	struct edge_ethhdr *eth = data;
-	if ((void *) (eth + 1) > data_end)
-		return XDP_PASS;
-	if (eth->h_proto != __builtin_bswap16(EDGE_ETH_P_IPV6))
-		return XDP_PASS;
-
-	struct edge_ip6hdr *ip6 = (void *) (eth + 1);
-	if ((void *) (ip6 + 1) > data_end)
-		return XDP_PASS;
-
-	if (ip6->nexthdr != EDGE_IPPROTO_TCP && ip6->nexthdr != EDGE_IPPROTO_UDP)
-		return XDP_PASS;
-
-	struct edge_l4ports *ports = (void *) (ip6 + 1);
-	if ((void *) (ports + 1) > data_end)
-		return XDP_PASS;
-
-	struct vip_key vk;
-	__builtin_memset(&vk, 0, sizeof(vk));
-	vk.proto = ip6->nexthdr;
-	vk.port = ports->dest;
-	__builtin_memcpy(vk.vip, ip6->daddr, 16);
-
-	struct vip_value *rule = bpf_map_lookup_elem(&vip_table, &vk);
-	if (!rule)
-		return XDP_PASS; // not one of this gateway's VIPs
-
-	// Claimed past this point -- every subsequent failure is a drop, not
-	// a pass-through (this gateway owns this VIP+port+protocol).
-	struct vip_stats_value *stats = stats_row(&vip_stats_table, &vk);
-	count_match(stats, (__u64) ((char *) data_end - (char *) data));
-
 	if (rule->backend_count == 0) {
 		count_claimed_drop(DROP_REASON_EMPTY_BACKEND_LIST, stats);
 		return XDP_DROP;
@@ -513,7 +1052,7 @@ int edge_lb(struct xdp_md *ctx)
 	// rejected as unbounded without help. The same barrier-then-clamp technique
 	// the backend index needs is applied here, as an explicit range clamp
 	// rather than a mask, since no bitmask bounds a prime.
-	__u32 slot = fnv1a_flow(ip6->saddr, ports->source) % EDGE_MAGLEV_TABLE_SIZE;
+	__u32 slot = flow_hash(client, rule->affinity, proto, sport) % EDGE_MAGLEV_TABLE_SIZE;
 	EDGE_BARRIER_VAR(slot);
 	if (slot >= EDGE_MAGLEV_TABLE_SIZE)
 		slot = EDGE_MAGLEV_TABLE_SIZE - 1;
@@ -537,8 +1076,113 @@ int edge_lb(struct xdp_md *ctx)
 
 	// The inner packet is pushed completely unmodified: no translation and no
 	// checksum touch, the client's packet travelling inside untouched to the
-	// backend, which replies to the client directly.
-	//
+	// backend, which replies to the client directly. A backend on this node is
+	// delivered through the kernel instead of the FIB (backend_is_local).
+	__u32 egress_ifindex = 0;
+	int pushed = push_outer_header(ctx, cfg->encap_src, b->usid, outer_payload_len, nexthdr, stats,
+				       &egress_ifindex, frag_mtu, backend_is_local(b->usid, cfg->encap_src));
+	if (pushed == EDGE_PUSH_TO_KERNEL)
+		return XDP_PASS;
+	if (pushed != 0)
+		return -1;
+	return leave_via(ctx, egress_ifindex, stats);
+}
+
+static EDGE_ALWAYS_INLINE struct vip_value *lookup_vip_rule(struct vip_key *key)
+{
+	struct vip_value *rule = bpf_map_lookup_elem(&vip_table, key);
+	__u16 wire_port = key->port;
+	__u16 port = __builtin_bswap16(wire_port);
+	key->port = 0;
+	struct vip_range_value *ranges = bpf_map_lookup_elem(&vip_range_table, key);
+	key->port = wire_port;
+	if (!ranges)
+		return rule;
+#pragma unroll
+	for (int i = 0; i < EDGE_MAX_RANGES; i++) {
+		if (i < ranges->count && port >= ranges->ranges[i].start && port <= ranges->ranges[i].end) {
+			// A stale exact row must not override newly claimed range coverage.
+			if (rule)
+				return (void *) 0;
+			key->port = __builtin_bswap16(ranges->ranges[i].start);
+			struct vip_value *matched = bpf_map_lookup_elem(&vip_range_backends, key);
+			if (matched && matched->generation == ranges->ranges[i].generation)
+				return matched;
+			return (void *) 0;
+		}
+	}
+	return rule;
+}
+
+static EDGE_ALWAYS_INLINE int vip_owned(const __u8 *addr)
+{
+	struct vip_addr_key key;
+	__builtin_memcpy(key.vip, addr, 16);
+	struct vip_owned_value *value = bpf_map_lookup_elem(&vip_owned_table, &key);
+	return value ? ((value->blocked || value->expires_at_ns <= bpf_ktime_get_ns()) ? 2 : 1) : 0;
+}
+
+// return_stats_key fills key with the listener a reply sourced from vip came
+// from, for vip_return_stats_table: proto and the reply's source port, resolved
+// the way edge_lb resolves a request's destination port, so a UDP port range
+// counts under its start port as the forward counters do. has_ports is 0 for a
+// reply carrying no readable ports. A reply whose port matches no listener, or
+// that has none, counts under port 0. Protocols other than TCP, UDP, ICMP and
+// ICMPv6 share protocol 0, since edge_return claims any protocol and keying on
+// each would let one address take up to 256 rows.
+static EDGE_ALWAYS_INLINE void return_stats_key(struct vip_key *key, const __u8 *vip, __u8 proto, int has_ports,
+						__be16 sport)
+{
+	__builtin_memset(key, 0, sizeof(*key));
+	if (proto == EDGE_IPPROTO_TCP || proto == EDGE_IPPROTO_UDP || proto == EDGE_IPPROTO_ICMP ||
+	    proto == EDGE_IPPROTO_ICMPV6)
+		key->proto = proto;
+	__builtin_memcpy(key->vip, vip, 16);
+	if (!has_ports)
+		return;
+	key->port = sport;
+	if (!lookup_vip_rule(key))
+		key->port = 0;
+}
+
+static EDGE_ALWAYS_INLINE int edge_lb_v6(struct xdp_md *ctx, struct edge_ethhdr *eth, void *data_end)
+{
+	struct edge_ip6hdr *ip6 = (void *) (eth + 1);
+	if ((void *) (ip6 + 1) > data_end)
+		return pass_unclaimed_lb(ctx);
+
+	int owned = vip_owned(ip6->daddr);
+	if (ip6->nexthdr != EDGE_IPPROTO_TCP && ip6->nexthdr != EDGE_IPPROTO_UDP) {
+		if (owned && ip6->nexthdr != 58)
+			return XDP_DROP;
+		return pass_unclaimed_lb(ctx);
+	}
+
+	if (owned == 2)
+		return XDP_DROP;
+
+	if (is_v4_mapped(ip6->daddr))
+		return pass_unclaimed_lb(ctx);
+
+	struct edge_l4ports *ports = (void *) (ip6 + 1);
+	if ((void *) (ports + 1) > data_end)
+		return owned ? XDP_DROP : pass_unclaimed_lb(ctx);
+
+	struct vip_key vk;
+	__builtin_memset(&vk, 0, sizeof(vk));
+	vk.proto = ip6->nexthdr;
+	vk.port = ports->dest;
+	__builtin_memcpy(vk.vip, ip6->daddr, 16);
+
+	struct vip_value *rule = lookup_vip_rule(&vk);
+	if (!rule)
+		return owned ? XDP_DROP : pass_unclaimed_lb(ctx);
+
+	// Claimed past this point -- every subsequent failure is a drop, not
+	// a pass-through (this gateway owns this VIP+port+protocol).
+	struct vip_stats_value *stats = stats_row(&vip_stats_table, &vk);
+	count_match(stats, (__u64) ((char *) data_end - (char *) eth));
+
 	// The outer header's payload length must cover the entire inner packet
 	// including its own 40-byte IPv6 header, not just the transport payload the
 	// inner payload_len names. Passing that field directly undercounts the outer
@@ -546,15 +1190,124 @@ int edge_lb(struct xdp_md *ctx)
 	// invalid length. usid_ingress's decap reads at fixed offsets and never
 	// validates the length, so this is invisible on that path while any
 	// length-validating hop would reject every packet pushed.
-	__be16 inner_payload_len_plus_ip6hdr =
+	__be16 outer_payload_len =
 		__builtin_bswap16((__u16) sizeof(struct edge_ip6hdr) + __builtin_bswap16(ip6->payload_len));
 
-	__u32 egress_ifindex = 0;
-	if (push_outer_header(ctx, cfg->encap_src, b->usid, inner_payload_len_plus_ip6hdr, stats,
-			      &egress_ifindex) != 0)
-		return XDP_DROP;
+	__u16 frag_mtu = 0;
+	int verdict = lb_forward(ctx, rule, stats, ip6->saddr, vk.proto, ports->source, outer_payload_len,
+				 EDGE_IPPROTO_IPV6, &frag_mtu);
+	if (verdict >= 0)
+		return verdict;
+	// A fabric route under 1320 bytes cannot carry even a minimum-MTU packet
+	// once encapsulated, so no Packet Too Big would help; the drop is already
+	// counted as fib_frag_needed.
+	if (frag_mtu >= EDGE_IPV6_MIN_MTU + EDGE_IP6HDR_LEN)
+		return send_too_big6(ctx, frag_mtu - EDGE_IP6HDR_LEN);
+	return XDP_DROP;
+}
 
-	return leave_via(ctx, egress_ifindex, stats);
+// edge_lb_v4 claims an IPv4 TCP or UDP packet to one of this gateway's IPv4
+// VIPs. Everything that decides whether to claim it is checked first, so a
+// short or malformed header is passed on unclaimed, for the later slots and the
+// kernel to judge, rather than dropped here: the version, a header length of at
+// least 20 bytes, a total length that covers the header and fits the frame,
+// and a whole TCP or UDP header inside that total length. The header checksum
+// is not checked; the packet travels unmodified, and the backend's kernel
+// drops it if it is wrong.
+//
+// Options are carried unchanged, and the transport header is read past them.
+// Bytes past the total length are Ethernet padding, which a short frame
+// carries to reach the minimum size; they are trimmed before the outer header
+// goes on, so its payload length is exactly the inner packet's.
+static EDGE_ALWAYS_INLINE int edge_lb_v4(struct xdp_md *ctx, struct edge_ethhdr *eth, void *data_end)
+{
+	struct edge_iphdr *ip4 = (void *) (eth + 1);
+	if ((void *) (ip4 + 1) > data_end)
+		return pass_unclaimed_lb(ctx);
+	if ((ip4->ver_ihl >> 4) != 4)
+		return pass_unclaimed_lb(ctx);
+	__u32 hlen = (ip4->ver_ihl & 0x0f) << 2;
+	if (hlen < EDGE_IP4HDR_LEN)
+		return pass_unclaimed_lb(ctx);
+	__u32 tot_len = __builtin_bswap16(ip4->tot_len);
+	__u32 frame_l3 = (__u32) ((long) data_end - (long) ip4);
+	if (tot_len < hlen || tot_len > frame_l3)
+		return pass_unclaimed_lb(ctx);
+
+	__u8 proto = ip4->protocol;
+	if (proto != EDGE_IPPROTO_TCP && proto != EDGE_IPPROTO_UDP)
+		return pass_unclaimed_lb(ctx);
+
+	__u8 vip[16];
+	map_v4(vip, ip4->daddr);
+
+	__u16 frag_off = __builtin_bswap16(ip4->frag_off);
+	if (frag_off & EDGE_IP_FRAGMENT) {
+		struct vip_addr_key ak;
+		__builtin_memcpy(ak.vip, vip, 16);
+		if (!bpf_map_lookup_elem(&vip_addr_table, &ak))
+			return pass_unclaimed_lb(ctx);
+		count_drop(DROP_REASON_IPV4_FRAGMENT);
+		return XDP_DROP;
+	}
+
+	__u32 l4min = proto == EDGE_IPPROTO_TCP ? 20 : 8;
+	if (hlen + l4min > tot_len)
+		return pass_unclaimed_lb(ctx);
+	struct edge_l4ports *ports = (void *) ((__u8 *) ip4 + hlen);
+	if ((void *) (ports + 1) > data_end)
+		return pass_unclaimed_lb(ctx);
+
+	struct vip_key vk;
+	__builtin_memset(&vk, 0, sizeof(vk));
+	vk.proto = proto;
+	vk.port = ports->dest;
+	__builtin_memcpy(vk.vip, vip, 16);
+
+	struct vip_value *rule = lookup_vip_rule(&vk);
+	if (!rule)
+		return pass_unclaimed_lb(ctx); // not one of this gateway's VIPs
+
+	struct vip_stats_value *stats = stats_row(&vip_stats_table, &vk);
+	count_match(stats, (__u64) ((char *) data_end - (char *) eth));
+
+	__u8 client[16];
+	map_v4(client, ip4->saddr);
+	__be16 sport = ports->source;
+	int answerable = (frag_off & EDGE_IP_DF) && hlen == EDGE_IP4HDR_LEN &&
+			 v4_answerable_source(ip4->saddr);
+
+	if (frame_l3 > tot_len) {
+		if (bpf_xdp_adjust_tail(ctx, -(int) (frame_l3 - tot_len)) != 0) {
+			count_claimed_drop(DROP_REASON_ADJUST_HEAD_FAILED, stats);
+			return XDP_DROP;
+		}
+	}
+
+	__u16 frag_mtu = 0;
+	int verdict = lb_forward(ctx, rule, stats, client, vk.proto, sport, __builtin_bswap16((__u16) tot_len),
+				 EDGE_IPPROTO_IPIP, &frag_mtu);
+	if (verdict >= 0)
+		return verdict;
+	if (answerable && frag_mtu >= EDGE_IPV4_MIN_MTU + EDGE_IP6HDR_LEN)
+		return send_frag_needed4(ctx, frag_mtu - EDGE_IP6HDR_LEN);
+	return XDP_DROP;
+}
+
+SEC("xdp")
+int edge_lb(struct xdp_md *ctx)
+{
+	void *data = (void *) (long) ctx->data;
+	void *data_end = (void *) (long) ctx->data_end;
+
+	struct edge_ethhdr *eth = data;
+	if ((void *) (eth + 1) > data_end)
+		return pass_unclaimed_lb(ctx);
+	if (eth->h_proto == __builtin_bswap16(EDGE_ETH_P_IPV6))
+		return edge_lb_v6(ctx, eth, data_end);
+	if (eth->h_proto == __builtin_bswap16(EDGE_ETH_P_IP))
+		return edge_lb_v4(ctx, eth, data_end);
+	return pass_unclaimed_lb(ctx);
 }
 
 // edge_return forwards the other half of a load-balanced connection: a reply a
@@ -583,40 +1336,42 @@ int edge_lb(struct xdp_md *ctx)
 // so it holds under anycast the same way the forward path does: a site with two
 // edge nodes may take the request through one and the reply through the other,
 // and both hold the same VIP rows.
-SEC("xdp")
-int edge_return(struct xdp_md *ctx)
+static EDGE_ALWAYS_INLINE int edge_return_v6(struct xdp_md *ctx, struct edge_ethhdr *eth, void *data_end)
 {
-	void *data = (void *) (long) ctx->data;
-	void *data_end = (void *) (long) ctx->data_end;
-
-	struct edge_ethhdr *eth = data;
-	if ((void *) (eth + 1) > data_end)
-		return XDP_PASS;
-	if (eth->h_proto != __builtin_bswap16(EDGE_ETH_P_IPV6))
-		return XDP_PASS;
-
 	struct edge_ip6hdr *ip6 = (void *) (eth + 1);
 	if ((void *) (ip6 + 1) > data_end)
-		return XDP_PASS;
+		return pass_unclaimed_return(ctx);
+	if (is_v4_mapped(ip6->saddr))
+		return pass_unclaimed_return(ctx);
 
 	struct vip_addr_key ak;
 	__builtin_memset(&ak, 0, sizeof(ak));
 	__builtin_memcpy(ak.vip, ip6->saddr, 16);
 
 	if (!bpf_map_lookup_elem(&vip_addr_table, &ak))
-		return XDP_PASS; // not sourced from one of this gateway's VIPs
+		return pass_unclaimed_return(ctx); // not sourced from one of this gateway's VIPs
 
 	// Claimed past this point: this node owns the source address, so every
 	// subsequent failure is a counted drop rather than a pass-through that
 	// would meet the connection-tracking drop this program exists to avoid.
-	struct vip_stats_value *stats = stats_row(&vip_return_stats_table, &ak);
-	count_match(stats, (__u64) ((char *) data_end - (char *) data));
+	int has_ports = 0;
+	__be16 sport = 0;
+	struct edge_l4ports *ports = (void *) (ip6 + 1);
+	if ((ip6->nexthdr == EDGE_IPPROTO_TCP || ip6->nexthdr == EDGE_IPPROTO_UDP) &&
+	    (void *) (ports + 1) <= data_end) {
+		has_ports = 1;
+		sport = ports->source;
+	}
+	struct vip_key rk;
+	return_stats_key(&rk, ip6->saddr, ip6->nexthdr, has_ports, sport);
+	struct vip_stats_value *stats = stats_row(&vip_return_stats_table, &rk);
+	count_match(stats, (__u64) ((char *) data_end - (char *) eth));
 
 	// Forwarding in XDP means the kernel never sees this packet, so nothing
 	// else decrements the hop limit. Omitting it would forward a looping
 	// packet forever and make this node invisible to traceroute. No ICMPv6
-	// Time Exceeded is emitted, the same accepted gap this datapath already
-	// has for Packet Too Big.
+	// Time Exceeded is emitted, and a reply too big for its route is dropped
+	// as fib_frag_needed without a Packet Too Big; only edge_lb sends one.
 	if (ip6->hop_limit <= 1) {
 		count_claimed_drop(DROP_REASON_RETURN_HOP_LIMIT, stats);
 		return XDP_DROP;
@@ -625,7 +1380,7 @@ int edge_return(struct xdp_md *ctx)
 	__u32 egress_ifindex = 0;
 	long fib_rc = resolve_fib_and_write_eth(ctx, ctx->ingress_ifindex, ip6->saddr, ip6->daddr,
 						 (__u16) (sizeof(*ip6) + __builtin_bswap16(ip6->payload_len)),
-						 eth, &egress_ifindex);
+						 eth, &egress_ifindex, 0);
 	if (fib_rc != BPF_FIB_LKUP_RET_SUCCESS) {
 		// Including BPF_FIB_LKUP_RET_NOT_FWDED, which covers both a
 		// locally destined reply and forwarding being disabled on this
@@ -640,6 +1395,85 @@ int edge_return(struct xdp_md *ctx)
 
 	ip6->hop_limit -= 1;
 	return leave_via(ctx, egress_ifindex, stats);
+}
+
+// edge_return_v4 is edge_return_v6 for a reply sourced from an IPv4 VIP. The
+// header is validated as edge_lb_v4 validates it before anything is claimed.
+// Any protocol is accepted and a fragment is forwarded like any other packet,
+// since nothing here reads past the IPv4 header. The TTL is decremented with
+// the header checksum updated incrementally, as the kernel's own forwarding
+// does (RFC 1624): the TTL is the high byte of its 16-bit word, so the word
+// drops by 0x0100 and the checksum rises by the same, end-around carry
+// included.
+static EDGE_ALWAYS_INLINE int edge_return_v4(struct xdp_md *ctx, struct edge_ethhdr *eth, void *data_end)
+{
+	struct edge_iphdr *ip4 = (void *) (eth + 1);
+	if ((void *) (ip4 + 1) > data_end)
+		return pass_unclaimed_return(ctx);
+	if ((ip4->ver_ihl >> 4) != 4)
+		return pass_unclaimed_return(ctx);
+	__u32 hlen = (ip4->ver_ihl & 0x0f) << 2;
+	__u32 tot_len = __builtin_bswap16(ip4->tot_len);
+	if (hlen < EDGE_IP4HDR_LEN || tot_len < hlen ||
+	    tot_len > (__u32) ((long) data_end - (long) ip4))
+		return pass_unclaimed_return(ctx);
+
+	struct vip_addr_key ak;
+	map_v4(ak.vip, ip4->saddr);
+	if (!bpf_map_lookup_elem(&vip_addr_table, &ak))
+		return pass_unclaimed_return(ctx);
+
+	// Only a first or unfragmented TCP or UDP packet carries ports, and only
+	// inside the header's total length.
+	__u8 proto = ip4->protocol;
+	int has_ports = 0;
+	__be16 sport = 0;
+	struct edge_l4ports *ports = (void *) ((__u8 *) ip4 + hlen);
+	if ((proto == EDGE_IPPROTO_TCP || proto == EDGE_IPPROTO_UDP) &&
+	    !(__builtin_bswap16(ip4->frag_off) & EDGE_IP_OFFSET) && hlen + sizeof(*ports) <= tot_len &&
+	    (void *) (ports + 1) <= data_end) {
+		has_ports = 1;
+		sport = ports->source;
+	}
+	struct vip_key rk;
+	return_stats_key(&rk, ak.vip, proto, has_ports, sport);
+	struct vip_stats_value *stats = stats_row(&vip_return_stats_table, &rk);
+	count_match(stats, (__u64) ((char *) data_end - (char *) eth));
+
+	if (ip4->ttl <= 1) {
+		count_claimed_drop(DROP_REASON_RETURN_HOP_LIMIT, stats);
+		return XDP_DROP;
+	}
+
+	__u32 egress_ifindex = 0;
+	long fib_rc = resolve_fib4_and_write_eth(ctx, ctx->ingress_ifindex, ip4->saddr, ip4->daddr,
+						  (__u16) tot_len, eth, &egress_ifindex);
+	if (fib_rc != BPF_FIB_LKUP_RET_SUCCESS) {
+		count_fib_drop(fib_rc, stats);
+		return XDP_DROP;
+	}
+
+	__u32 check = ip4->check;
+	check += __builtin_bswap16(0x0100);
+	ip4->check = (__be16) (check + (check >= 0xFFFF));
+	ip4->ttl -= 1;
+	return leave_via(ctx, egress_ifindex, stats);
+}
+
+SEC("xdp")
+int edge_return(struct xdp_md *ctx)
+{
+	void *data = (void *) (long) ctx->data;
+	void *data_end = (void *) (long) ctx->data_end;
+
+	struct edge_ethhdr *eth = data;
+	if ((void *) (eth + 1) > data_end)
+		return pass_unclaimed_return(ctx);
+	if (eth->h_proto == __builtin_bswap16(EDGE_ETH_P_IPV6))
+		return edge_return_v6(ctx, eth, data_end);
+	if (eth->h_proto == __builtin_bswap16(EDGE_ETH_P_IP))
+		return edge_return_v4(ctx, eth, data_end);
+	return pass_unclaimed_return(ctx);
 }
 
 char _license[] SEC("license") = "GPL";

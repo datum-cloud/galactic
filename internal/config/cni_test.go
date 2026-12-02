@@ -6,6 +6,7 @@ package config
 
 import (
 	"testing"
+	"time"
 
 	"go.datum.net/galactic/internal/plumbing/dan"
 )
@@ -232,5 +233,115 @@ func TestParseEgressShardSIDs_TrimsWhitespaceAndSkipsBlankEntries(t *testing.T) 
 func TestParseEgressShardSIDs_InvalidEntryFailsLoudly(t *testing.T) {
 	if _, err := ParseEgressShardSIDs("2001:db8:ff01:1:e001::,not-an-ip"); err == nil {
 		t.Error("ParseEgressShardSIDs() error = nil, want an error for the invalid entry")
+	}
+}
+
+const (
+	testNSP = "2001:db8:64::/96"
+	testWKP = "64:ff9b::/96"
+)
+
+func TestParseNAT64Prefixes(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		want    []string
+		wantErr bool
+	}{
+		{name: "empty", raw: "", want: nil},
+		{name: "blank entries only", raw: " , ,", want: nil},
+		{name: "single", raw: testNSP, want: []string{testNSP}},
+		{name: "multiple", raw: testNSP + "," + testWKP, want: []string{testNSP, testWKP}},
+		{
+			name: "whitespace and trailing comma",
+			raw:  " " + testNSP + " ,\t" + testWKP + " , ",
+			want: []string{testNSP, testWKP},
+		},
+		{name: "host bits masked", raw: "64:ff9b::1/96", want: []string{testWKP}},
+		{name: "unparseable", raw: "2001:db8:64::/96,not-a-prefix", wantErr: true},
+		{name: "bare address", raw: "64:ff9b::", wantErr: true},
+		{name: "not /96", raw: "64:ff9b::/64", wantErr: true},
+		{name: "IPv4", raw: "192.0.2.0/24", wantErr: true},
+		{name: "IPv4-mapped", raw: "::ffff:0.0.0.0/96", wantErr: true},
+		{name: "duplicate", raw: "64:ff9b::/96, 64:ff9b::/96", wantErr: true},
+		{name: "duplicate after masking", raw: "64:ff9b::/96,64:ff9b::1/96", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParseNAT64Prefixes(tt.raw)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("ParseNAT64Prefixes(%q) = %v, want an error", tt.raw, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseNAT64Prefixes(%q) error = %v, want nil", tt.raw, err)
+			}
+			if len(got) != len(tt.want) {
+				t.Fatalf("ParseNAT64Prefixes(%q) = %v, want %v", tt.raw, got, tt.want)
+			}
+			for i, w := range tt.want {
+				if got[i].String() != w {
+					t.Errorf("ParseNAT64Prefixes(%q)[%d] = %s, want %s", tt.raw, i, got[i], w)
+				}
+			}
+		})
+	}
+}
+
+func TestParseEgressGroupConfig(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     map[string]string
+		want    EgressGroupConfig
+		wantErr bool
+	}{
+		{
+			name: "DefaultsToOrderedSourceWithPins",
+			want: EgressGroupConfig{
+				Mode: EgressModeOrdered, Hash: EgressHashSource, PinIdle: DefaultEgressPinIdle, MinActive: 1,
+			},
+		},
+		{
+			name: "HashedFlowWithoutPins",
+			env: map[string]string{
+				EnvCNIEgressMode: "hashed", EnvCNIEgressHash: "flow", EnvCNIEgressPinIdle: "0",
+				EnvCNIEgressPoolMinActive: "3",
+			},
+			want: EgressGroupConfig{Mode: EgressModeHashed, Hash: EgressHashFlow, PinIdle: 0, MinActive: 3},
+		},
+		{
+			name: "CustomPinIdle",
+			env:  map[string]string{EnvCNIEgressPinIdle: "45m"},
+			want: EgressGroupConfig{Mode: EgressModeOrdered, Hash: EgressHashSource, PinIdle: 45 * time.Minute, MinActive: 1},
+		},
+		{
+			name: "ZeroSecondsPinIdleTurnsPinsOff",
+			env:  map[string]string{EnvCNIEgressPinIdle: "0s"},
+			want: EgressGroupConfig{Mode: EgressModeOrdered, Hash: EgressHashSource, PinIdle: 0, MinActive: 1},
+		},
+		{
+			name: "ZeroMinutesPinIdleTurnsPinsOff",
+			env:  map[string]string{EnvCNIEgressPinIdle: "0m"},
+			want: EgressGroupConfig{Mode: EgressModeOrdered, Hash: EgressHashSource, PinIdle: 0, MinActive: 1},
+		},
+		{name: "UnknownModeFails", env: map[string]string{EnvCNIEgressMode: "anycast"}, wantErr: true},
+		{name: "UnknownHashFails", env: map[string]string{EnvCNIEgressHash: "5tuple"}, wantErr: true},
+		{name: "BadPinIdleFails", env: map[string]string{EnvCNIEgressPinIdle: "forever"}, wantErr: true},
+		{name: "SubSecondPinIdleFails", env: map[string]string{EnvCNIEgressPinIdle: "10ms"}, wantErr: true},
+		{name: "NegativePinIdleFails", env: map[string]string{EnvCNIEgressPinIdle: "-5s"}, wantErr: true},
+		{name: "NegativeMinActiveFails", env: map[string]string{EnvCNIEgressPoolMinActive: "-1"}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := ParseEgressGroupConfig(func(k string) string { return tt.env[k] })
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("ParseEgressGroupConfig() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if !tt.wantErr && got != tt.want {
+				t.Errorf("ParseEgressGroupConfig() = %+v, want %+v", got, tt.want)
+			}
+		})
 	}
 }

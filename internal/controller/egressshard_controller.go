@@ -6,8 +6,11 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
+	"sync"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -15,20 +18,59 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	ctrlreconcile "sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/plumbing/ebpf/uformat"
-	bgpv1alpha1 "go.datum.net/network/api/v1alpha1"
+	"go.datum.net/galactic/internal/plumbing/srv6"
 )
 
-// EgressDatapathHealth reports whether this node's egress translation XDP datapath is
-// attached and serving traffic. EgressShardReconciler uses it to decide whether
-// to set its Ready condition, and it is an interface so tests can fake it.
-type EgressDatapathHealth interface {
+// EgressShardIdentity is the identity an egress translation datapath is
+// programmed with: the shard SID tenant egress routes encapsulate toward, and
+// the masquerade address of each family it serves. ShardAddressIPv4 and
+// NAT64Prefix are valid together or not at all, and TranslateWellKnownPrefix
+// is set only alongside them.
+//
+// It is this package's own type rather than the datapath's map row so the
+// controller package, which every binary links, does not pull in the egress
+// translation eBPF objects.
+type EgressShardIdentity struct {
+	ShardSID         netip.Addr
+	ShardAddressIPv6 netip.Addr
+	ShardAddressIPv4 netip.Addr
+	NAT64Prefix      netip.Prefix
+
+	TranslateWellKnownPrefix bool
+}
+
+// EgressDatapath is this node's egress translation XDP datapath, as
+// EgressShardReconciler drives it. It is an interface so tests can fake it.
+type EgressDatapath interface {
 	// Attached reports whether the datapath is loaded and attached.
 	Attached() bool
+
+	// MissingUplinks reports the uplinks the datapath should be translating
+	// on but is not, empty when it covers every one. An uplink it misses is
+	// one whose traffic leaves untranslated and uncounted, so any keeps the
+	// shard from reporting Ready.
+	MissingUplinks() []string
+
+	// Program replaces the identity the datapath translates with. It rejects
+	// an identity the datapath cannot translate with, leaving the previous one
+	// in place.
+	Program(EgressShardIdentity) error
+
+	// Clear removes the identity, so the datapath claims no packet.
+	Clear() error
+
+	// Programmed reports the identity the datapath currently translates with,
+	// and false when it has none.
+	Programmed() (EgressShardIdentity, bool)
 }
 
 const (
@@ -39,72 +81,101 @@ const (
 	// reasonEgressDatapathNotAttached is the Ready condition reason while
 	// the datapath is not yet (or no longer) attached.
 	reasonEgressDatapathNotAttached = "DatapathNotAttached"
+
+	// reasonEgressDatapathUplinksMissing is the Ready condition reason while
+	// the datapath is attached but not to every uplink it should cover.
+	reasonEgressDatapathUplinksMissing = "UplinksMissing"
+
+	// reasonEgressDatapathDisabled is the Ready and Programmed condition reason
+	// while this node's datapath is turned off by configuration.
+	reasonEgressDatapathDisabled = "DatapathDisabled"
+
+	// reasonEgressShardConflict is the Programmed condition reason on every
+	// EgressShard targeting a node that more than one targets. The datapath
+	// holds one identity, so none of them is programmed until the conflict is
+	// resolved.
+	reasonEgressShardConflict = "ShardConflict"
+
+	// reasonEgressShardLocatorConflict is the Programmed condition reason on
+	// an EgressShard whose SID shares its Block and Node-ID with a BGPRouter.
+	// The datapath claims every packet matching those 64 bits, so programming
+	// the shard would capture that router's tenant ingress.
+	reasonEgressShardLocatorConflict = "LocatorConflict"
 )
 
-// EgressShardReconciler reconciles the single EgressShard object whose
-// spec.targetRef.name is this node. It publishes the shard address and SID this
-// node's datapath process was started with, echoing the operator-configured
-// values rather than deriving them, sets Ready once the datapath is confirmed
-// attached, and maintains one BGPAdvertisement carrying a /128 for each.
+// EgressShardReconciler programs this node's egress translation datapath from
+// the spec of the single EgressShard whose spec.targetRef.name is this node,
+// and publishes what the datapath is actually programmed with in its status.
+// Ready reports that the datapath is attached to every uplink it should cover;
+// Programmed reports that it is
+// translating with the identity the spec assigns.
 //
-// That advertisement is what makes both addresses reachable across the fabric,
-// in the same route-target-less, VRFID-less shape the gateway's VIP
-// advertisements use. Without the SID's route, a tenant VRF default egress
-// route points at a SID no node ever learns a kernel route to, so no forward
-// traffic reaches this shard. Without the address's route, forward traffic
-// arrives and is correctly translated, but the reply has no route back from
-// anywhere else on the fabric, so a TCP connection never completes even while
-// every forward-path counter looks healthy.
+// It also maintains one BGPAdvertisement per shard carrying the shard SID's
+// locator and the IPv6 masquerade address, built from status rather than spec
+// so the fabric only learns an identity this node actually translates with.
+//
+// That advertisement is what makes both reachable across the fabric, in the
+// same route-target-less, VRFID-less shape the gateway's VIP advertisements
+// use. Without the SID's route, a tenant VRF default egress route points at a
+// SID no node ever learns a kernel route to, so no forward traffic reaches this
+// shard. Without the address's route, forward traffic arrives and is correctly
+// translated, but the reply has no route back from anywhere else on the fabric,
+// so a TCP connection never completes even while every forward-path counter
+// looks healthy.
 type EgressShardReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
 
 	NodeName string
 
-	// ShardSID and the ShardAddress fields are this node's operator-configured
-	// shard identity, the same values the running datapath was configured with.
-	// This reconciler publishes them; it does not compute them.
-	//
-	// ShardAddressIPv4 and NAT64Prefix are set together or not at all, and only
-	// on a shard performing NAT64.
-	ShardSID         string
-	ShardAddressIPv6 string
-	ShardAddressIPv4 string
-	NAT64Prefix      string
+	// Datapath is this node's egress translation datapath -- see
+	// EgressDatapath's doc comment.
+	Datapath EgressDatapath
 
-	// Datapath reports whether this node's egress translation datapath is
-	// currently attached -- see EgressDatapathHealth's doc comment.
-	Datapath EgressDatapathHealth
+	// Disabled is set when this node's datapath is turned off by
+	// configuration. The reconciler then keeps the datapath cleared and every
+	// shard targeting the node unprogrammed, which withdraws its
+	// advertisement, so the fabric stops sending egress traffic to a node that
+	// will not translate it.
+	Disabled bool
+
+	// CoverageEvents, when non-nil, delivers an event whenever the datapath's
+	// uplink coverage changes, so Ready follows it without waiting for an
+	// unrelated EgressShard or BGPRouter event.
+	CoverageEvents <-chan event.GenericEvent
+
+	// syncMu serializes syncNode between the controller's reconciles and the
+	// startup sync SetupWithManager registers, which run concurrently.
+	syncMu sync.Mutex
 }
 
 // Reconcile reconciles a single EgressShard.
+//
+// The datapath holds one identity per node, so which shard it is programmed
+// from is a property of every EgressShard targeting this node together, not of
+// the one named in req. Every request therefore ends in syncNode, which
+// re-derives the datapath's state from all of them. That is also what clears
+// the datapath when this node's shard is deleted: by then the object is gone
+// and could not say which node it targeted.
 func (r *EgressShardReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 
 	shard := &bgpv1alpha1.EgressShard{}
-	if err := r.Get(ctx, req.NamespacedName, shard); err != nil {
-		if apierrors.IsNotFound(err) {
-			// EgressShard carries no finalizer, so by the time this Get sees
-			// NotFound the object is gone everywhere, on whichever node's
-			// process handled the event and not necessarily the shard's own.
-			// Withdraw keyed on req.Name, which the advertisement name is
-			// derived from, rather than on the unreadable deleted object.
-			if err := withdrawShardAdvertisement(ctx, r.Client, req.Namespace, req.Name); err != nil {
-				logger.Error(err, "withdraw BGPAdvertisement for deleted EgressShard", "egressShard", req.NamespacedName)
-				return ctrl.Result{}, err
-			}
-			return ctrl.Result{}, nil
+	err := r.Get(ctx, req.NamespacedName, shard)
+	switch {
+	case apierrors.IsNotFound(err):
+		// EgressShard carries no finalizer, so by the time this Get sees
+		// NotFound the object is gone everywhere, on whichever node's
+		// process handled the event and not necessarily the shard's own.
+		// Withdraw keyed on req.Name, which the advertisement name is
+		// derived from, rather than on the unreadable deleted object.
+		if err := withdrawShardAdvertisement(ctx, r.Client, req.Namespace, req.Name); err != nil {
+			logger.Error(err, "withdraw BGPAdvertisement for deleted EgressShard", "egressShard", req.NamespacedName)
+			return ctrl.Result{}, err
 		}
+	case err != nil:
 		return ctrl.Result{}, fmt.Errorf("get EgressShard %s: %w", req.NamespacedName, err)
-	}
-
-	// Node check: skip shards that don't target this node, mirroring
-	// NetworkGatewayReconciler's identical targetRef.Name check.
-	if shard.Spec.TargetRef.Name != r.NodeName {
-		return ctrl.Result{}, nil
-	}
-
-	if !shard.DeletionTimestamp.IsZero() {
+	case !shard.DeletionTimestamp.IsZero() && shard.Spec.TargetRef.Name == r.NodeName:
 		// Not known to be reachable while there is no finalizer, the NotFound
 		// branch above being the one a real delete takes, but kept correct in
 		// case that changes.
@@ -112,36 +183,271 @@ func (r *EgressShardReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			logger.Error(err, "withdraw BGPAdvertisement for terminating EgressShard", "egressShard", req.NamespacedName)
 			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, nil
 	}
 
-	shardCopy := shard.DeepCopy()
-	shardCopy.Status.ObservedGeneration = shard.Generation
-	if r.ShardSID != "" {
-		shardCopy.Status.ShardSID = r.ShardSID
-	}
-	if r.ShardAddressIPv6 != "" {
-		shardCopy.Status.ShardAddressIPv6 = r.ShardAddressIPv6
-	}
-	if r.ShardAddressIPv4 != "" {
-		shardCopy.Status.ShardAddressIPv4 = r.ShardAddressIPv4
-	}
-	if r.NAT64Prefix != "" {
-		shardCopy.Status.NAT64Prefix = r.NAT64Prefix
-	}
-	setEgressShardCondition(shardCopy, r.readyCondition())
-
-	if err := r.Status().Update(ctx, shardCopy); err != nil {
-		logger.Error(err, "update EgressShard status", "egressShard", req.NamespacedName)
-		return ctrl.Result{}, fmt.Errorf("update EgressShard %s status: %w", req.NamespacedName, err)
-	}
-
-	if err := r.applyShardAdvertisement(ctx, shardCopy); err != nil {
-		logger.Error(err, "apply BGPAdvertisement for EgressShard", "egressShard", req.NamespacedName)
+	if err := r.syncNode(ctx); err != nil {
+		logger.Error(err, "sync egress translation datapath", "nodeName", r.NodeName)
 		return ctrl.Result{}, err
 	}
-
 	return ctrl.Result{}, nil
+}
+
+// syncNode drives the datapath from every live EgressShard targeting this node
+// and publishes the result on each of them:
+//
+//   - the datapath turned off (Disabled): it is cleared and every one of them
+//     reports it, so each withdraws its advertisement.
+//   - none: the datapath is cleared. Nothing assigns this node an identity, so
+//     it must not keep translating with one a deleted shard left behind.
+//   - one: the datapath is programmed from its spec.
+//   - more than one: the datapath is cleared and every one of them reports the
+//     conflict. Picking one would make which shard translates depend on list
+//     order, and the other would publish an identity nothing translates with.
+func (r *EgressShardReconciler) syncNode(ctx context.Context) error {
+	if r.Datapath == nil {
+		return errors.New("no egress translation datapath configured")
+	}
+	r.syncMu.Lock()
+	defer r.syncMu.Unlock()
+
+	shardList := &bgpv1alpha1.EgressShardList{}
+	if err := r.List(ctx, shardList); err != nil {
+		return fmt.Errorf("list EgressShards: %w", err)
+	}
+	var mine []*bgpv1alpha1.EgressShard
+	for i := range shardList.Items {
+		s := &shardList.Items[i]
+		if s.Spec.TargetRef.Name == r.NodeName && s.DeletionTimestamp.IsZero() {
+			mine = append(mine, s)
+		}
+	}
+
+	var programmed metav1.Condition
+	switch {
+	case r.Disabled:
+		if err := r.Datapath.Clear(); err != nil {
+			return fmt.Errorf("clear egress translation datapath: %w", err)
+		}
+		programmed = metav1.Condition{
+			Type:    bgpv1alpha1.ConditionTypeProgrammed,
+			Status:  metav1.ConditionFalse,
+			Reason:  reasonEgressDatapathDisabled,
+			Message: fmt.Sprintf("The egress translation datapath on node %s is turned off", r.NodeName),
+		}
+	case len(mine) == 0:
+		if err := r.Datapath.Clear(); err != nil {
+			return fmt.Errorf("clear egress translation datapath: %w", err)
+		}
+		return nil
+	case len(mine) == 1:
+		var err error
+		if programmed, err = r.program(ctx, mine[0]); err != nil {
+			// Publish why before returning the error for a retry.
+			if pubErr := r.publish(ctx, mine[0], programmed); pubErr != nil {
+				return errors.Join(err, pubErr)
+			}
+			return err
+		}
+	default:
+		if err := r.Datapath.Clear(); err != nil {
+			return fmt.Errorf("clear egress translation datapath: %w", err)
+		}
+		programmed = metav1.Condition{
+			Type:    bgpv1alpha1.ConditionTypeProgrammed,
+			Status:  metav1.ConditionFalse,
+			Reason:  reasonEgressShardConflict,
+			Message: fmt.Sprintf("%d EgressShards target node %s; exactly one may", len(mine), r.NodeName),
+		}
+	}
+
+	var errs []error
+	for _, s := range mine {
+		errs = append(errs, r.publish(ctx, s, programmed))
+	}
+	return errors.Join(errs...)
+}
+
+// program writes shard's spec into the datapath and returns the resulting
+// Programmed condition. A spec that assigns no usable identity yet clears the
+// datapath rather than leaving a previous one in place, which is not an error:
+// the assignment arrives later as a spec update. A SID that shares its Block
+// and Node-ID with a BGPRouter is refused too; see routerLocatorConflict.
+func (r *EgressShardReconciler) program(ctx context.Context, shard *bgpv1alpha1.EgressShard) (metav1.Condition, error) {
+	cond := metav1.Condition{Type: bgpv1alpha1.ConditionTypeProgrammed, Status: metav1.ConditionFalse}
+
+	identity, missing, err := identityFromSpec(shard.Spec)
+	if err != nil {
+		cond.Reason = bgpv1alpha1.ProgrammedReasonProgrammingFailed
+		cond.Message = err.Error()
+		return cond, nil
+	}
+	if missing != "" {
+		if err := r.Datapath.Clear(); err != nil {
+			return cond, fmt.Errorf("clear egress translation datapath: %w", err)
+		}
+		cond.Reason = bgpv1alpha1.ProgrammedReasonAddressUnassigned
+		cond.Message = missing
+		return cond, nil
+	}
+	conflict, err := r.routerLocatorConflict(ctx, identity.ShardSID)
+	if err != nil {
+		cond.Reason = bgpv1alpha1.ProgrammedReasonProgrammingFailed
+		cond.Message = err.Error()
+		return cond, err
+	}
+	if conflict != "" {
+		if err := r.Datapath.Clear(); err != nil {
+			cond.Reason = bgpv1alpha1.ProgrammedReasonProgrammingFailed
+			cond.Message = err.Error()
+			return cond, fmt.Errorf("clear egress translation datapath: %w", err)
+		}
+		cond.Reason = reasonEgressShardLocatorConflict
+		cond.Message = conflict
+		return cond, nil
+	}
+	if err := r.Datapath.Program(identity); err != nil {
+		cond.Reason = bgpv1alpha1.ProgrammedReasonProgrammingFailed
+		cond.Message = err.Error()
+		return cond, fmt.Errorf("program egress translation datapath from EgressShard %s/%s: %w",
+			shard.Namespace, shard.Name, err)
+	}
+
+	cond.Status = metav1.ConditionTrue
+	cond.Reason = bgpv1alpha1.ProgrammedReasonAddressesProgrammed
+	cond.Message = "Egress translation datapath is translating with the assigned identity"
+	return cond, nil
+}
+
+// routerLocatorConflict reports, as a condition message, the first BGPRouter
+// whose Block and Node-ID equal sid's top 64 bits, or "" if none does.
+//
+// locator_matches in internal/plumbing/ebpf/natprog/nat.c claims every
+// encapsulated packet matching those 64 bits, so a shard reusing a router's
+// Block and Node-ID captures the tenant ingress addressed to it and drops what
+// it cannot translate. Every BGPRouter in the cluster is checked, not only this
+// node's: the shard's SID is advertised across the fabric, so a clash with any
+// router misroutes that router's traffic. Classed routers (the fabric
+// underlay) are checked too: the clash misroutes their traffic just the
+// same, whoever owns the router. A router whose locator or Node-ID is
+// unset or invalid owns no uSID identity and is skipped.
+func (r *EgressShardReconciler) routerLocatorConflict(ctx context.Context, sid netip.Addr) (string, error) {
+	if !sid.Is6() {
+		return "", nil
+	}
+	routers := &bgpv1alpha1.BGPRouterList{}
+	if err := r.List(ctx, routers); err != nil {
+		return "", fmt.Errorf("list BGPRouters: %w", err)
+	}
+	shardLocator := netip.PrefixFrom(sid, uformat.LocatorBits).Masked()
+	for i := range routers.Items {
+		router := &routers.Items[i]
+		if router.Spec.SRv6Locator == "" || router.Spec.NodeID == 0 {
+			continue
+		}
+		base, err := srv6.NodeSIDBase(router.Spec.SRv6Locator, router.Spec.NodeID)
+		if err != nil {
+			log.FromContext(ctx).V(1).Info("skip BGPRouter with no valid uSID identity",
+				"bgpRouter", client.ObjectKeyFromObject(router), "error", err.Error())
+			continue
+		}
+		if netip.PrefixFrom(base, uformat.LocatorBits).Masked() == shardLocator {
+			return fmt.Sprintf(
+				"Shard SID %s shares Block and Node-ID %s with BGPRouter %s/%s (srv6Locator %s, nodeID %d); "+
+					"a shard needs a Node-ID no BGPRouter uses",
+				sid, shardLocator, router.Namespace, router.Name, router.Spec.SRv6Locator, router.Spec.NodeID), nil
+		}
+	}
+	return "", nil
+}
+
+// identityFromSpec parses spec's identity fields. missing is non-empty, with
+// the error nil, when the spec does not yet assign enough to translate with: a
+// SID and at least one family. err is a value that does not parse, which the
+// CRD's own validation should already have rejected.
+func identityFromSpec(spec bgpv1alpha1.EgressShardSpec) (identity EgressShardIdentity, missing string, err error) {
+	parseAddr := func(field, raw string) (netip.Addr, error) {
+		if raw == "" {
+			return netip.Addr{}, nil
+		}
+		addr, err := netip.ParseAddr(raw)
+		if err != nil {
+			return netip.Addr{}, fmt.Errorf("spec.%s: %w", field, err)
+		}
+		return addr, nil
+	}
+
+	if identity.ShardSID, err = parseAddr("shardSID", spec.ShardSID); err != nil {
+		return identity, "", err
+	}
+	if identity.ShardAddressIPv6, err = parseAddr("shardAddressIPv6", spec.ShardAddressIPv6); err != nil {
+		return identity, "", err
+	}
+	if identity.ShardAddressIPv4, err = parseAddr("shardAddressIPv4", spec.ShardAddressIPv4); err != nil {
+		return identity, "", err
+	}
+	if spec.NAT64Prefix != "" {
+		if identity.NAT64Prefix, err = netip.ParsePrefix(spec.NAT64Prefix); err != nil {
+			return identity, "", fmt.Errorf("spec.nat64Prefix: %w", err)
+		}
+		identity.TranslateWellKnownPrefix = spec.TranslateWellKnownPrefix
+	}
+
+	switch {
+	case !identity.ShardSID.IsValid():
+		return identity, "No shard SID is assigned", nil
+	case !identity.ShardAddressIPv6.IsValid() && !identity.ShardAddressIPv4.IsValid():
+		return identity, "No masquerade address is assigned for either family", nil
+	}
+	return identity, "", nil
+}
+
+// publish writes shard's status from what the datapath is programmed with --
+// not from its spec, so a shard that has not converged shows it -- together
+// with the Ready and Programmed conditions, then reconciles its advertisement
+// to match.
+func (r *EgressShardReconciler) publish(ctx context.Context, shard *bgpv1alpha1.EgressShard,
+	programmed metav1.Condition,
+) error {
+	shardCopy := shard.DeepCopy()
+	shardCopy.Status.ObservedGeneration = shard.Generation
+	shardCopy.Status.ShardSID = ""
+	shardCopy.Status.ShardAddressIPv6 = ""
+	shardCopy.Status.ShardAddressIPv4 = ""
+	shardCopy.Status.NAT64Prefix = ""
+	shardCopy.Status.TranslatesWellKnownPrefix = false
+	// A conflicting shard publishes no identity even while the datapath holds
+	// one, which it cannot here: syncNode clears it first. Checking the
+	// condition rather than relying on that keeps the two from drifting.
+	if programmed.Reason != reasonEgressShardConflict && programmed.Reason != reasonEgressDatapathDisabled {
+		if identity, ok := r.Datapath.Programmed(); ok {
+			shardCopy.Status.ShardSID = addrString(identity.ShardSID)
+			shardCopy.Status.ShardAddressIPv6 = addrString(identity.ShardAddressIPv6)
+			shardCopy.Status.ShardAddressIPv4 = addrString(identity.ShardAddressIPv4)
+			if identity.NAT64Prefix.IsValid() {
+				shardCopy.Status.NAT64Prefix = identity.NAT64Prefix.String()
+				shardCopy.Status.TranslatesWellKnownPrefix = identity.TranslateWellKnownPrefix
+			}
+		}
+	}
+	setEgressShardCondition(shardCopy, r.readyCondition())
+	setEgressShardCondition(shardCopy, programmed)
+
+	if err := r.Status().Update(ctx, shardCopy); err != nil {
+		return fmt.Errorf("update EgressShard %s/%s status: %w", shard.Namespace, shard.Name, err)
+	}
+	if err := r.applyShardAdvertisement(ctx, shardCopy); err != nil {
+		return fmt.Errorf("apply BGPAdvertisement for EgressShard %s/%s: %w", shard.Namespace, shard.Name, err)
+	}
+	return nil
+}
+
+// addrString is addr's string form, or empty for the zero Addr rather than
+// netip's "invalid IP".
+func addrString(addr netip.Addr) string {
+	if !addr.IsValid() {
+		return ""
+	}
+	return addr.String()
 }
 
 // shardAdvertisementName derives the deterministic BGPAdvertisement name for a
@@ -169,10 +475,11 @@ func shardAdvertisementName(shardName string) string {
 // makes the control plane agree with that.
 //
 // Whatever Argument the operator baked into the configured SID is therefore not
-// advertised and carries no meaning; installEgressRoutes overwrites it per
+// advertised and carries no meaning; attachreg overwrites it per
 // tenant. Reserving the Block and Node-ID for this shard alone is what the /64
 // requires, which was already true -- locator_matches' doc comment spells out
-// what reusing a co-located BGPRouter's Node-ID silently breaks.
+// what reusing a co-located BGPRouter's Node-ID silently breaks, and program
+// refuses a shard that does.
 //
 // The shard address stays a /128. It is an ordinary masquerade source address,
 // not a uSID, and nothing varies below it.
@@ -183,10 +490,10 @@ func shardAdvertisementName(shardName string) string {
 // the underlay or an upstream announcement has to attract it to this node. See
 // EgressShard's own field documentation.
 //
-// Either prefix may be independently unset, by an operator who has not finished
-// configuring this node's identity, in which case it is omitted rather than
-// failing the whole advertisement. Callers treat an empty result as nothing to
-// advertise yet, not an error.
+// Either prefix may be independently unset -- a NAT64-only shard has no IPv6
+// address, and a shard its node is not translating for has neither -- in which
+// case it is omitted rather than failing the whole advertisement. Callers treat
+// an empty result as nothing to advertise, not an error.
 func shardAdvertisementPrefixes(shard *bgpv1alpha1.EgressShard) ([]bgpv1alpha1.Prefix, error) {
 	var prefixes []bgpv1alpha1.Prefix
 
@@ -217,16 +524,17 @@ func shardAdvertisementPrefixes(shard *bgpv1alpha1.EgressShard) ([]bgpv1alpha1.P
 // covering both prefixes, in the route-target-less, VRFID-less plain
 // reachability shape the gateway's VIP advertisements use.
 //
-// A no-op rather than an error when neither address is set yet, or when no
-// BGPRouter targets this node yet: the BGPRouter watch retries once one
-// appears.
+// With neither prefix set, which is a shard its node is not translating for,
+// any advertisement left from an earlier identity is withdrawn. With no
+// BGPRouter targeting this node yet it is a no-op rather than an error: the
+// BGPRouter watch retries once one appears.
 func (r *EgressShardReconciler) applyShardAdvertisement(ctx context.Context, shard *bgpv1alpha1.EgressShard) error {
 	prefixes, err := shardAdvertisementPrefixes(shard)
 	if err != nil {
 		return fmt.Errorf("build advertised prefixes: %w", err)
 	}
 	if len(prefixes) == 0 {
-		return nil
+		return withdrawShardAdvertisement(ctx, r.Client, shard.Namespace, shard.Name)
 	}
 
 	routerName, err := routerNameForNode(ctx, r.Client, shard.Namespace, r.NodeName)
@@ -287,7 +595,24 @@ func withdrawShardAdvertisement(ctx context.Context, c client.Client, namespace,
 // attachment state. A nil datapath, not expected in production, is treated as
 // not attached rather than a panic.
 func (r *EgressShardReconciler) readyCondition() metav1.Condition {
+	if r.Disabled {
+		return metav1.Condition{
+			Type:    bgpv1alpha1.ConditionTypeReady,
+			Status:  metav1.ConditionFalse,
+			Reason:  reasonEgressDatapathDisabled,
+			Message: "Egress translation datapath is turned off on this node",
+		}
+	}
 	if r.Datapath != nil && r.Datapath.Attached() {
+		if missing := r.Datapath.MissingUplinks(); len(missing) > 0 {
+			return metav1.Condition{
+				Type:   bgpv1alpha1.ConditionTypeReady,
+				Status: metav1.ConditionFalse,
+				Reason: reasonEgressDatapathUplinksMissing,
+				Message: fmt.Sprintf("Egress translation datapath does not cover uplinks %s; "+
+					"traffic arriving on them leaves untranslated", strings.Join(missing, ", ")),
+			}
+		}
 		return metav1.Condition{
 			Type:    bgpv1alpha1.ConditionTypeReady,
 			Status:  metav1.ConditionTrue,
@@ -308,34 +633,63 @@ func (r *EgressShardReconciler) readyCondition() metav1.Condition {
 // The BGPRouter watch closes a startup race: without it, a EgressShard whose
 // node's BGPRouter does not exist yet at first reconcile fails its router
 // lookup once and gets no second chance until an unrelated event triggers a
-// fresh reconcile.
+// fresh reconcile. It also re-checks this node's shard against every
+// BGPRouter's uSID identity whenever any of them changes, in any namespace,
+// so a router created over the shard's Block and Node-ID unprograms it and
+// one moved off them programs it again.
+//
+// The startup runnable closes another. The datapath's maps are pinned, so a
+// restarted process inherits whatever identity its predecessor programmed. If
+// this node's shard was deleted while no process was running and no other
+// EgressShard exists, no event ever arrives to clear it, and the node would go
+// on translating for a shard that no longer exists.
 func (r *EgressShardReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		if !mgr.GetCache().WaitForCacheSync(ctx) {
+			return nil
+		}
+		if err := r.syncNode(ctx); err != nil {
+			// Not fatal: the next EgressShard event syncs again.
+			log.FromContext(ctx).Error(err, "initial egress translation datapath sync", "nodeName", r.NodeName)
+		}
+		return nil
+	})); err != nil {
+		return fmt.Errorf("add initial EgressShard sync: %w", err)
+	}
+
+	b := ctrl.NewControllerManagedBy(mgr).
 		For(&bgpv1alpha1.EgressShard{}).
 		Watches(&bgpv1alpha1.BGPRouter{}, handler.EnqueueRequestsFromMapFunc(
-			func(ctx context.Context, obj client.Object) []ctrlreconcile.Request {
-				return broadcastToShardRequests(ctx, r.Client, obj.GetNamespace())
+			func(ctx context.Context, _ client.Object) []ctrlreconcile.Request {
+				return r.nodeShardRequests(ctx)
 			}),
-		).
-		Named("egressshard").
-		Complete(r)
+		)
+	if r.CoverageEvents != nil {
+		b = b.WatchesRawSource(source.Channel(r.CoverageEvents, handler.EnqueueRequestsFromMapFunc(
+			func(ctx context.Context, _ client.Object) []ctrlreconcile.Request {
+				return r.nodeShardRequests(ctx)
+			}),
+		))
+	}
+	return b.Named("egressshard").Complete(r)
 }
 
-// broadcastToShardRequests enqueues every EgressShard in namespace. A BGPRouter
-// change may be the one this node's shard was waiting on, and there is normally
-// at most one shard per node, so listing the namespace is cheap.
-func broadcastToShardRequests(ctx context.Context, c client.Client, namespace string) []ctrlreconcile.Request {
-	logger := log.FromContext(ctx)
+// nodeShardRequests enqueues every EgressShard targeting this node. A change in
+// this node's datapath concerns only those, and syncNode re-derives them all
+// from any one request.
+func (r *EgressShardReconciler) nodeShardRequests(ctx context.Context) []ctrlreconcile.Request {
 	shardList := &bgpv1alpha1.EgressShardList{}
-	if err := c.List(ctx, shardList, client.InNamespace(namespace)); err != nil {
-		logger.Error(err, "list EgressShards for BGPRouter change", "namespace", namespace)
+	if err := r.List(ctx, shardList); err != nil {
+		log.FromContext(ctx).Error(err, "list EgressShards for datapath coverage change", "nodeName", r.NodeName)
 		return nil
 	}
-	reqs := make([]ctrlreconcile.Request, 0, len(shardList.Items))
+	var reqs []ctrlreconcile.Request
 	for _, s := range shardList.Items {
-		reqs = append(reqs, ctrlreconcile.Request{
-			NamespacedName: types.NamespacedName{Namespace: s.Namespace, Name: s.Name},
-		})
+		if s.Spec.TargetRef.Name == r.NodeName {
+			reqs = append(reqs, ctrlreconcile.Request{
+				NamespacedName: types.NamespacedName{Namespace: s.Namespace, Name: s.Name},
+			})
+		}
 	}
 	return reqs
 }

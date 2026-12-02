@@ -6,10 +6,10 @@
 			"version": "1.26.0"
 		},
 		"ghcr.io/devcontainers/features/python:1": {
-			"version": "3.14",
+			"version": "3.15",
 			"installTools": true
 		},
-		"ghcr.io/devcontainers/features/docker-in-docker:2": {
+		"ghcr.io/devcontainers/features/docker-in-docker:4": {
 			"version": "latest",
 			"enableNonRootDocker": "true",
 			"moby": "true"

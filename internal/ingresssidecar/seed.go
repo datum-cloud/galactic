@@ -37,6 +37,10 @@ import (
 //
 // Seeding first closes that race. Applying desired state is idempotent, so the
 // reconciler's later, now-redundant pass over the same objects is harmless.
+//
+// It returns an error only when the list itself fails. A slice that fails to
+// apply is logged and skipped: the store still records it as desired, which is
+// all Inventory needs, and retries applying it.
 func SeedFromAPI(ctx context.Context, reader client.Reader, store *Store) error {
 	req, err := labels.NewRequirement(crdnames.LabelTenantID, selection.Exists, nil)
 	if err != nil {
@@ -44,14 +48,23 @@ func SeedFromAPI(ctx context.Context, reader client.Reader, store *Store) error 
 	}
 	sel := labels.NewSelector().Add(*req)
 
+	inputs := store.inputMetrics()
+	inputs.beginSeed()
+	defer inputs.endSeed()
+
 	var list discoveryv1.EndpointSliceList
 	if err := reader.List(ctx, &list, client.MatchingLabelsSelector{Selector: sel}); err != nil {
 		return fmt.Errorf("list EndpointSlices: %w", err)
 	}
 
 	for i := range list.Items {
+		if err := ctx.Err(); err != nil {
+			return err // interrupted part way: not a completed seed
+		}
 		slice := &list.Items[i]
-		desired, err := BuildDesiredRoute(slice)
+		key := fmt.Sprintf("%s/%s", slice.Namespace, slice.Name)
+		state, desired, err := classifySlice(slice)
+		inputs.observeSeed(key, state)
 		if err != nil {
 			// Same handling as Reconciler.Reconcile: malformed-but-selected
 			// is worth logging, not worth failing startup over.
@@ -62,9 +75,12 @@ func SeedFromAPI(ctx context.Context, reader client.Reader, store *Store) error 
 		if desired == nil {
 			continue // not yet ready (no SID annotation) -- nothing to seed
 		}
-		key := fmt.Sprintf("%s/%s", slice.Namespace, slice.Name)
 		if err := store.SetDesired(ctx, key, desired); err != nil {
-			return fmt.Errorf("seed EndpointSlice %s: %w", key, err)
+			// The store keeps the route desired and retries it on every
+			// sweep, so one VPC whose datapath is not ready yet must not
+			// stop the rest from loading.
+			ctrl.LoggerFrom(ctx).Error(err, "seed EndpointSlice; retrying on the next sweep",
+				"endpointslice", key)
 		}
 	}
 	return nil

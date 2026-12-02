@@ -7,6 +7,7 @@ package egressroutemap
 import (
 	"net"
 	"net/netip"
+	"reflect"
 	"testing"
 
 	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
@@ -378,5 +379,91 @@ func TestPublicUplink_SetRejectsWrongLengthMAC(t *testing.T) {
 	}
 	if err := p.Set(7, valid, short); err == nil {
 		t.Error("Set with a 3-byte smac = nil error, want an error")
+	}
+}
+
+// TestEgressRouteTable_PrefixesListsExactEntriesByTable covers the
+// existence check a repair relies on: a prefix covered by ::/0 is not
+// reported unless it has an entry of its own, and each table's entries are
+// kept apart.
+func TestEgressRouteTable_PrefixesListsExactEntriesByTable(t *testing.T) {
+	tbl := NewEgressRouteTable(newFakeTable())
+	for _, p := range []string{"::/0", "fd20:30:ff01::/96", "10.1.0.5/32"} {
+		if err := tbl.RegisterPassThrough(7, mustCIDR(t, p)); err != nil {
+			t.Fatalf("RegisterPassThrough(7, %s): %v", p, err)
+		}
+	}
+	if err := tbl.RegisterPassThrough(8, mustCIDR(t, "fd20:40::/96")); err != nil {
+		t.Fatalf("RegisterPassThrough(8): %v", err)
+	}
+
+	all, err := tbl.Prefixes()
+	if err != nil {
+		t.Fatalf("Prefixes(): %v", err)
+	}
+	want := map[uint32]map[string]struct{}{
+		7: {"::/0": {}, "fd20:30:ff01::/96": {}, "10.1.0.5/32": {}},
+		8: {"fd20:40::/96": {}},
+	}
+	if !reflect.DeepEqual(all, want) {
+		t.Errorf("Prefixes() = %v, want %v", all, want)
+	}
+}
+
+// TestEgressRouteTable_PassThroughOwners: an owner's pass-through entries are
+// listed with that owner and removed only by it, and an encapsulating entry
+// is never removed as a pass-through.
+func TestEgressRouteTable_PassThroughOwners(t *testing.T) {
+	stubResolveLinkAndL2(t)
+	tbl := NewEgressRouteTable(newFakeTable())
+	cni, edge, encap := mustCIDR(t, "fd20::/64"), mustCIDR(t, "fd00:aa::1/128"), mustCIDR(t, "fd00:bb::/64")
+	if err := tbl.RegisterPassThrough(7, cni); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.RegisterPassThroughAs(7, edge, PassThroughEdge); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.Register(7, encap, net.ParseIP("2001:db8:ff01:9:e001::")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.RegisterPassThroughAs(8, edge, PassThroughEdge); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := tbl.Entries(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[netip.Prefix]Entry{
+		netip.MustParsePrefix("fd20::/64"):      {PassThrough: true, Owner: PassThroughCNI},
+		netip.MustParsePrefix("fd00:aa::1/128"): {PassThrough: true, Owner: PassThroughEdge},
+		netip.MustParsePrefix("fd00:bb::/64"):   {PassThrough: false},
+	}
+	if len(entries) != len(want) {
+		t.Fatalf("Entries(7) = %v, want %d entries", entries, len(want))
+	}
+	for p, w := range want {
+		got, ok := entries[p]
+		if !ok || got.PassThrough != w.PassThrough || (w.PassThrough && got.Owner != w.Owner) {
+			t.Errorf("Entries(7)[%s] = %+v (%t), want %+v", p, got, ok, w)
+		}
+	}
+
+	for _, p := range []*net.IPNet{cni, encap} {
+		if removed, err := tbl.UnregisterPassThroughAs(7, p, PassThroughEdge); err != nil || removed {
+			t.Errorf("UnregisterPassThroughAs(7, %s, edge) = %t, %v; want another owner's entry kept", p, removed, err)
+		}
+	}
+	if removed, err := tbl.UnregisterPassThroughAs(7, edge, PassThroughEdge); err != nil || !removed {
+		t.Fatalf("UnregisterPassThroughAs(7, %s, edge) = %t, %v; want removed", edge, removed, err)
+	}
+	if removed, err := tbl.UnregisterPassThroughAs(7, edge, PassThroughEdge); err != nil || removed {
+		t.Errorf("second UnregisterPassThroughAs = %t, %v; want nothing left to remove", removed, err)
+	}
+	if entries, _ = tbl.Entries(7); len(entries) != 2 {
+		t.Errorf("Entries(7) after removal = %v, want the CNI and encapsulating entries", entries)
+	}
+	if entries, _ = tbl.Entries(8); len(entries) != 1 {
+		t.Errorf("Entries(8) = %v, want the other table's entry kept", entries)
 	}
 }

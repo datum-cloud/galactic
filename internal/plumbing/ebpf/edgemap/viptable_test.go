@@ -7,6 +7,7 @@ package edgemap
 import (
 	"errors"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -88,7 +89,7 @@ type (
 	fakeTable            = fakeMap[edgeprog.EdgedsrVipKey, edgeprog.EdgedsrVipValue]
 	fakeStatsTable       = fakeMap[edgeprog.EdgedsrVipKey, edgeprog.EdgedsrVipStatsValue]
 	fakeAddrTable        = fakeMap[edgeprog.EdgedsrVipAddrKey, edgeprog.EdgedsrVipAddrValue]
-	fakeReturnStatsTable = fakeMap[edgeprog.EdgedsrVipAddrKey, edgeprog.EdgedsrVipStatsValue]
+	fakeReturnStatsTable = fakeMap[edgeprog.EdgedsrVipKey, edgeprog.EdgedsrVipStatsValue]
 )
 
 func newFakeTable() *fakeTable { return newFakeMap[edgeprog.EdgedsrVipKey, edgeprog.EdgedsrVipValue]() }
@@ -102,7 +103,7 @@ func newFakeAddrTable() *fakeAddrTable {
 }
 
 func newFakeReturnStatsTable() *fakeReturnStatsTable {
-	return newFakeMap[edgeprog.EdgedsrVipAddrKey, edgeprog.EdgedsrVipStatsValue]()
+	return newFakeMap[edgeprog.EdgedsrVipKey, edgeprog.EdgedsrVipStatsValue]()
 }
 
 var _ Table = (*fakeTable)(nil)
@@ -138,7 +139,7 @@ func TestVIPTable_RegisterGetRoundTrip(t *testing.T) {
 	vt := newTestVIPTable()
 	key, backend := testKey(t), testBackend(t)
 
-	if err := vt.Register(key, []Backend{backend}, [MaglevTableSize]byte{}); err != nil {
+	if err := vt.Register(key, edgeprog.AffinityNone, []Backend{backend}, [MaglevTableSize]byte{}); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
 
@@ -162,7 +163,7 @@ func TestVIPTable_RegisterStoresMaglevTable(t *testing.T) {
 	maglevTable[0] = 5
 	maglevTable[1020] = 9
 
-	if err := vt.Register(key, []Backend{backend}, maglevTable); err != nil {
+	if err := vt.Register(key, edgeprog.AffinityNone, []Backend{backend}, maglevTable); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
 
@@ -175,9 +176,38 @@ func TestVIPTable_RegisterStoresMaglevTable(t *testing.T) {
 	}
 }
 
+func TestVIPTable_RegisterStoresAffinity(t *testing.T) {
+	vt := newTestVIPTable()
+	key, backend := testKey(t), testBackend(t)
+
+	affinities := []uint8{edgeprog.AffinityClientIP, edgeprog.AffinityClientIPAndProtocol, edgeprog.AffinityNone}
+	for _, affinity := range affinities {
+		if err := vt.Register(key, affinity, []Backend{backend}, [MaglevTableSize]byte{}); err != nil {
+			t.Fatalf("Register(affinity %d): %v", affinity, err)
+		}
+		got, ok, err := vt.Get(key)
+		if err != nil || !ok {
+			t.Fatalf("Get: ok=%v err=%v", ok, err)
+		}
+		if got.Affinity != affinity {
+			t.Errorf("Get: Affinity = %d, want %d", got.Affinity, affinity)
+		}
+	}
+}
+
+func TestVIPTable_RegisterRejectsUnknownAffinity(t *testing.T) {
+	vt := newTestVIPTable()
+	if err := vt.Register(testKey(t), 3, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err == nil {
+		t.Error("Register with affinity 3: want error, got nil")
+	}
+	if _, ok, err := vt.Get(testKey(t)); err != nil || ok {
+		t.Errorf("Get after a refused Register: ok=%v err=%v, want no entry", ok, err)
+	}
+}
+
 func TestVIPTable_RegisterRejectsEmptyBackends(t *testing.T) {
 	vt := newTestVIPTable()
-	if err := vt.Register(testKey(t), nil, [MaglevTableSize]byte{}); err == nil {
+	if err := vt.Register(testKey(t), edgeprog.AffinityNone, nil, [MaglevTableSize]byte{}); err == nil {
 		t.Error("Register with no backends: want error, got nil")
 	}
 }
@@ -188,17 +218,86 @@ func TestVIPTable_RegisterRejectsTooManyBackends(t *testing.T) {
 	for i := range backends {
 		backends[i] = testBackend(t)
 	}
-	if err := vt.Register(testKey(t), backends, [MaglevTableSize]byte{}); err == nil {
+	if err := vt.Register(testKey(t), edgeprog.AffinityNone, backends, [MaglevTableSize]byte{}); err == nil {
 		t.Error("Register with MaxBackends+1 backends: want error, got nil")
 	}
 }
 
-func TestVIPTable_RegisterRejectsIPv4Backend(t *testing.T) {
+func TestVIPTable_RegisterRejectsIPv4MappedAddresses(t *testing.T) {
 	vt := newTestVIPTable()
+	mapped := mustAddr(t, "::ffff:192.0.2.1")
+
 	backend := testBackend(t)
-	backend.Addr = netip.MustParseAddr("192.0.2.1")
-	if err := vt.Register(testKey(t), []Backend{backend}, [MaglevTableSize]byte{}); err == nil {
-		t.Error("Register with an IPv4 backend address: want error, got nil")
+	backend.Addr = mapped
+	if err := vt.Register(testKey(t), edgeprog.AffinityNone, []Backend{backend}, [MaglevTableSize]byte{}); err == nil {
+		t.Error("Register with an IPv4-mapped backend address: want error, got nil")
+	}
+	key := testKey(t)
+	key.VIP = mapped
+	if err := vt.Register(key, edgeprog.AffinityNone, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err == nil {
+		t.Error("Register with an IPv4-mapped VIP: want error, got nil")
+	}
+}
+
+// TestVIPTable_IPv4RoundTrip covers an IPv4 VIP and backend: both are written
+// in their IPv4-mapped form, the form edgedsr.c builds from an IPv4 header,
+// and read back as the IPv4 addresses they were written for.
+func TestVIPTable_IPv4RoundTrip(t *testing.T) {
+	table, addrs := newFakeTable(), newFakeAddrTable()
+	vt := NewVIPTable(table, newFakeStatsTable(), addrs, newFakeReturnStatsTable())
+	key := VIPKey{Proto: 6, VPort: 443, VIP: mustAddr(t, "192.0.2.10")}
+	backend := testBackend(t)
+	backend.Addr = mustAddr(t, "10.60.0.5")
+
+	if err := vt.Register(key, edgeprog.AffinityNone, []Backend{backend}, [MaglevTableSize]byte{}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	wire := mustAddr(t, "::ffff:192.0.2.10").As16()
+	if _, ok := table.entries[edgeprog.EdgedsrVipKey{Proto: 6, Port: beU16(443), Vip: wire}]; !ok {
+		t.Errorf("vip_table holds no row under the IPv4-mapped key")
+	}
+	if _, ok := addrs.entries[edgeprog.EdgedsrVipAddrKey{Vip: wire}]; !ok {
+		t.Errorf("vip_addr_table holds no row under the IPv4-mapped key")
+	}
+
+	got, ok, err := vt.Get(key)
+	if err != nil || !ok {
+		t.Fatalf("Get = %v, %v; want the entry", ok, err)
+	}
+	if got.VIP != key.VIP || len(got.Backends) != 1 || got.Backends[0] != backend {
+		t.Errorf("Get = %+v, want VIP %s and backend %+v", got, key.VIP, backend)
+	}
+	entries, err := vt.ListReturn()
+	if err != nil || len(entries) != 1 || entries[0].VIP != key.VIP {
+		t.Errorf("ListReturn = %+v, %v; want one entry for %s", entries, err, key.VIP)
+	}
+}
+
+// TestVIPTable_IPv4AndIPv6RowsDoNotCollide registers an IPv4 and an IPv6 VIP
+// on the same port and protocol: they occupy separate rows, and removing one
+// leaves the other.
+func TestVIPTable_IPv4AndIPv6RowsDoNotCollide(t *testing.T) {
+	vt := newTestVIPTable()
+	v6, v4 := testKey(t), VIPKey{Proto: 6, VPort: 443, VIP: mustAddr(t, "192.0.2.10")}
+	for _, k := range []VIPKey{v6, v4} {
+		if err := vt.Register(k, edgeprog.AffinityNone, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
+			t.Fatalf("Register %s: %v", k.VIP, err)
+		}
+	}
+	entries, err := vt.List()
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("List = %d entries, %v; want 2", len(entries), err)
+	}
+	if err := vt.Unregister(v4); err != nil {
+		t.Fatalf("Unregister IPv4: %v", err)
+	}
+	if _, ok, _ := vt.Get(v6); !ok {
+		t.Error("removing the IPv4 VIP removed the IPv6 one")
+	}
+	ret, err := vt.ListReturn()
+	if err != nil || len(ret) != 1 || ret[0].VIP != v6.VIP {
+		t.Errorf("ListReturn = %+v, %v; want only %s", ret, err, v6.VIP)
 	}
 }
 
@@ -208,7 +307,7 @@ func TestVIPTable_UnregisterIsIdempotent(t *testing.T) {
 	if err := vt.Unregister(key); err != nil {
 		t.Fatalf("Unregister on an absent key: %v, want nil", err)
 	}
-	if err := vt.Register(key, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
+	if err := vt.Register(key, edgeprog.AffinityNone, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
 	if err := vt.Unregister(key); err != nil {
@@ -238,10 +337,10 @@ func TestVIPTable_List(t *testing.T) {
 	key1 := testKey(t)
 	key2 := VIPKey{Proto: 17, VPort: 53, VIP: mustAddr(t, "2001:db8:1::11")}
 
-	if err := vt.Register(key1, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
+	if err := vt.Register(key1, edgeprog.AffinityNone, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
 		t.Fatalf("Register key1: %v", err)
 	}
-	if err := vt.Register(key2, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
+	if err := vt.Register(key2, edgeprog.AffinityNone, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
 		t.Fatalf("Register key2: %v", err)
 	}
 
@@ -263,17 +362,18 @@ func TestVIPTable_ReconcileRemovesStaleNotLive(t *testing.T) {
 	staleKey := VIPKey{Proto: 17, VPort: 53, VIP: mustAddr(t, "2001:db8:1::11")}
 
 	fakeClock = 100
-	if err := vt.Register(liveKey, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
+	if err := vt.Register(liveKey, edgeprog.AffinityNone, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
 		t.Fatalf("Register liveKey: %v", err)
 	}
-	if err := vt.Register(staleKey, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
+	if err := vt.Register(staleKey, edgeprog.AffinityNone,
+		[]Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
 		t.Fatalf("Register staleKey: %v", err)
 	}
 
 	// The cutoff snapshot is taken strictly after both entries were
 	// written (generation 100 < cutoff 150), matching the real ordering
 	// contract: capture Generation() immediately before listing the live
-	// NetworkRule CRDs, i.e. after whatever already-registered state
+	// NetworkService CRDs, i.e. after whatever already-registered state
 	// exists, not before it.
 	fakeClock = 150
 	cutoff := vt.Generation()
@@ -308,7 +408,8 @@ func TestVIPTable_ReconcileSparesRecentGeneration(t *testing.T) {
 
 	fakeClock = 50 // written AFTER the cutoff snapshot was taken
 	recentKey := testKey(t)
-	if err := vt.Register(recentKey, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
+	if err := vt.Register(recentKey, edgeprog.AffinityNone,
+		[]Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
 
@@ -330,10 +431,10 @@ func TestVIPTable_RegisterOverwritesExistingKey(t *testing.T) {
 	b1 := testBackend(t)
 	b2 := Backend{Addr: mustAddr(t, "fd00:10:1::99"), Port: 9999, USID: mustAddr(t, "2001:db8:2::2")}
 
-	if err := vt.Register(key, []Backend{b1}, [MaglevTableSize]byte{}); err != nil {
+	if err := vt.Register(key, edgeprog.AffinityNone, []Backend{b1}, [MaglevTableSize]byte{}); err != nil {
 		t.Fatalf("first Register: %v", err)
 	}
-	if err := vt.Register(key, []Backend{b2}, [MaglevTableSize]byte{}); err != nil {
+	if err := vt.Register(key, edgeprog.AffinityNone, []Backend{b2}, [MaglevTableSize]byte{}); err != nil {
 		t.Fatalf("second Register: %v", err)
 	}
 
@@ -358,7 +459,7 @@ func TestVIPTable_RegisterPreservesHitCounters(t *testing.T) {
 	vt := NewVIPTable(newFakeTable(), statsTable, newFakeAddrTable(), newFakeReturnStatsTable())
 	key := testKey(t)
 
-	if err := vt.Register(key, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
+	if err := vt.Register(key, edgeprog.AffinityNone, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
 		t.Fatalf("first Register: %v", err)
 	}
 
@@ -380,7 +481,7 @@ func TestVIPTable_RegisterPreservesHitCounters(t *testing.T) {
 	// Re-register with a different backend, exactly as a later
 	// convergence pass would (e.g. a backend Pod rescheduled).
 	b2 := Backend{Addr: mustAddr(t, "fd00:10:1::99"), Port: 9999, USID: mustAddr(t, "2001:db8:2::2")}
-	if err := vt.Register(key, []Backend{b2}, [MaglevTableSize]byte{}); err != nil {
+	if err := vt.Register(key, edgeprog.AffinityNone, []Backend{b2}, [MaglevTableSize]byte{}); err != nil {
 		t.Fatalf("second Register: %v", err)
 	}
 
@@ -417,11 +518,11 @@ func TestVIPTable_RegisterNeverTouchesStatsTable(t *testing.T) {
 	vt := NewVIPTable(newFakeTable(), statsTable, newFakeAddrTable(), newFakeReturnStatsTable())
 	key := testKey(t)
 
-	if err := vt.Register(key, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
+	if err := vt.Register(key, edgeprog.AffinityNone, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
 		t.Fatalf("first Register: %v", err)
 	}
 	b2 := Backend{Addr: mustAddr(t, "fd00:10:1::99"), Port: 9999, USID: mustAddr(t, "2001:db8:2::2")}
-	if err := vt.Register(key, []Backend{b2}, [MaglevTableSize]byte{}); err != nil {
+	if err := vt.Register(key, edgeprog.AffinityNone, []Backend{b2}, [MaglevTableSize]byte{}); err != nil {
 		t.Fatalf("second Register (re-registration): %v", err)
 	}
 
@@ -443,7 +544,7 @@ func TestVIPTable_UnregisterDeletesStatsRow(t *testing.T) {
 	vt := NewVIPTable(newFakeTable(), statsTable, newFakeAddrTable(), newFakeReturnStatsTable())
 	key := testKey(t)
 
-	if err := vt.Register(key, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
+	if err := vt.Register(key, edgeprog.AffinityNone, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
 	wireKey, err := toWireKey(key)
@@ -470,7 +571,7 @@ func TestVIPTable_RegisterOnFreshKeyStartsCountersAtZero(t *testing.T) {
 	vt := newTestVIPTable()
 	key := testKey(t)
 
-	if err := vt.Register(key, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
+	if err := vt.Register(key, edgeprog.AffinityNone, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
 
@@ -509,7 +610,7 @@ func TestVIPTable_RegisterClaimsTheVIPAddress(t *testing.T) {
 	vt := NewVIPTable(newFakeTable(), newFakeStatsTable(), addrs, newFakeReturnStatsTable())
 
 	key := testKey(t)
-	if err := vt.Register(key, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
+	if err := vt.Register(key, edgeprog.AffinityNone, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
 
@@ -538,7 +639,7 @@ func TestVIPTable_UnregisterKeepsAnAddressAnotherRuleStillUses(t *testing.T) {
 	https := VIPKey{Proto: 6, VPort: 443, VIP: vip}
 	http := VIPKey{Proto: 6, VPort: 80, VIP: vip}
 	for _, key := range []VIPKey{https, http} {
-		if err := vt.Register(key, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
+		if err := vt.Register(key, edgeprog.AffinityNone, []Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
 			t.Fatalf("Register %+v: %v", key, err)
 		}
 	}
@@ -616,5 +717,90 @@ func TestVIPTable_ReconcileSparesAnAddressClaimedAfterTheSnapshot(t *testing.T) 
 	if len(entries) != 1 {
 		t.Errorf("ListReturn returned %d entries, want 1 (an address at or above the cutoff must survive)",
 			len(entries))
+	}
+}
+
+// TestVIPTable_ReplaceReturnAddrs covers a node whose datapath is turned off:
+// it keeps claiming replies from every VIP it is given, IPv4 among them, and
+// holds no rule and no address beyond those.
+func TestVIPTable_ReplaceReturnAddrs(t *testing.T) {
+	stats := newFakeStatsTable()
+	addrs := newFakeAddrTable()
+	returnStats := newFakeReturnStatsTable()
+	vt := NewVIPTable(newFakeTable(), stats, addrs, returnStats)
+
+	served := testKey(t)
+	if err := vt.Register(served, edgeprog.AffinityNone,
+		[]Backend{testBackend(t)}, [MaglevTableSize]byte{}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	wireKey, err := toWireKey(served)
+	if err != nil {
+		t.Fatalf("toWireKey: %v", err)
+	}
+	if err := stats.Put(wireKey, edgeprog.EdgedsrVipStatsValue{Packets: 7}); err != nil {
+		t.Fatalf("seed vip_stats_table row: %v", err)
+	}
+	stale := mustAddr(t, "2001:db8:1::99")
+	staleKey := edgeprog.EdgedsrVipAddrKey{Vip: stale.As16()}
+	if err := addrs.Put(staleKey, edgeprog.EdgedsrVipAddrValue{Generation: 1}); err != nil {
+		t.Fatalf("seed vip_addr_table row: %v", err)
+	}
+	staleStatsKey := edgeprog.EdgedsrVipKey{Proto: 6, Vip: stale.As16()}
+	if err := returnStats.Put(staleStatsKey, edgeprog.EdgedsrVipStatsValue{Packets: 3}); err != nil {
+		t.Fatalf("seed vip_return_stats_table row: %v", err)
+	}
+	if err := returnStats.Put(wireKey, edgeprog.EdgedsrVipStatsValue{Packets: 4}); err != nil {
+		t.Fatalf("seed vip_return_stats_table row: %v", err)
+	}
+
+	v4 := mustAddr(t, "192.0.2.10")
+	want := []netip.Addr{served.VIP, v4}
+	for pass := range 2 {
+		if err := vt.ReplaceReturnAddrs(want); err != nil {
+			t.Fatalf("pass %d: ReplaceReturnAddrs: %v", pass, err)
+		}
+
+		rules, err := vt.List()
+		if err != nil {
+			t.Fatalf("pass %d: List: %v", pass, err)
+		}
+		if len(rules) != 0 {
+			t.Errorf("pass %d: vip_table holds %d rows, want 0", pass, len(rules))
+		}
+		var leftover edgeprog.EdgedsrVipStatsValue
+		if err := stats.Lookup(wireKey, &leftover); !errors.Is(err, ebpf.ErrKeyNotExist) {
+			t.Errorf("pass %d: vip_stats_table row survived: %+v, err %v", pass, leftover, err)
+		}
+
+		returns, err := vt.ListReturn()
+		if err != nil {
+			t.Fatalf("pass %d: ListReturn: %v", pass, err)
+		}
+		got := make([]netip.Addr, 0, len(returns))
+		for _, r := range returns {
+			got = append(got, r.VIP)
+		}
+		slices.SortFunc(got, netip.Addr.Compare)
+		if !slices.Equal(got, []netip.Addr{v4, served.VIP}) {
+			t.Errorf("pass %d: vip_addr_table holds %v, want %v", pass, got, want)
+		}
+		if err := returnStats.Lookup(staleStatsKey, &leftover); !errors.Is(err, ebpf.ErrKeyNotExist) {
+			t.Errorf("pass %d: stale address kept its counters: %+v, err %v", pass, leftover, err)
+		}
+		if err := returnStats.Lookup(wireKey, &leftover); !errors.Is(err, ebpf.ErrKeyNotExist) {
+			t.Errorf("pass %d: removed listener kept its return counters: %+v, err %v", pass, leftover, err)
+		}
+	}
+
+	if err := vt.ReplaceReturnAddrs(nil); err != nil {
+		t.Fatalf("ReplaceReturnAddrs(nil): %v", err)
+	}
+	returns, err := vt.ListReturn()
+	if err != nil {
+		t.Fatalf("ListReturn: %v", err)
+	}
+	if len(returns) != 0 {
+		t.Errorf("vip_addr_table holds %d rows after replacing with none, want 0", len(returns))
 	}
 }

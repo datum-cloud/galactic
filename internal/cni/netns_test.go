@@ -5,6 +5,7 @@
 package cni
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/containernetworking/plugins/pkg/testutils"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 // requireRoot skips the test when not running as root.
@@ -59,7 +61,7 @@ func createTestNetnsWithDummy(t *testing.T) (netnsPath string, cleanup func()) {
 		if err != nil {
 			return err
 		}
-		defer handle.Close() //nolint:errcheck // best-effort cleanup
+		defer func() { _ = handle.Close() }() //nolint:errcheck // best-effort cleanup
 
 		dummy := &netlink.Dummy{
 			LinkAttrs: netlink.LinkAttrs{Name: "test-dummy"},
@@ -84,7 +86,7 @@ func createTestNetnsWithDummy(t *testing.T) (netnsPath string, cleanup func()) {
 			if err != nil {
 				return err
 			}
-			defer handle.Close() //nolint:errcheck // best-effort cleanup
+			defer func() { _ = handle.Close() }() //nolint:errcheck // best-effort cleanup
 			link, err := handle.LinkByName("test-dummy")
 			if err != nil {
 				return nil // already gone
@@ -162,7 +164,7 @@ func TestCleanupContainerNetnsVeth(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		defer handle.Close() //nolint:errcheck // best-effort cleanup
+		defer func() { _ = handle.Close() }() //nolint:errcheck // best-effort cleanup
 
 		veth := &netlink.Veth{
 			LinkAttrs: netlink.LinkAttrs{Name: guestVethName},
@@ -193,7 +195,7 @@ func TestCleanupContainerNetnsVeth(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		defer handle.Close() //nolint:errcheck // best-effort cleanup
+		defer func() { _ = handle.Close() }() //nolint:errcheck // best-effort cleanup
 		for _, name := range []string{guestVethName, peerVethName} {
 			if _, err := handle.LinkByName(name); err == nil {
 				return fmt.Errorf("interface %q still exists after cleanup", name)
@@ -234,7 +236,7 @@ func defaultRouteVia(t *testing.T, netnsPath string) net.IP {
 		if err != nil {
 			return err
 		}
-		defer handle.Close() //nolint:errcheck // netlink cleanup on teardown
+		defer func() { _ = handle.Close() }() //nolint:errcheck // netlink cleanup on teardown
 
 		link, err := handle.LinkByName("test-dummy")
 		if err != nil {
@@ -318,7 +320,7 @@ func TestConfigureInterfaceInNetnsAddAfterDel(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		defer handle.Close() //nolint:errcheck // netlink cleanup on teardown
+		defer func() { _ = handle.Close() }() //nolint:errcheck // netlink cleanup on teardown
 
 		link, err := handle.LinkByName("test-dummy")
 		if err != nil {
@@ -407,7 +409,7 @@ func TestFlushGuestNetnsConfigRemovesAddressAndRoute(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		defer handle.Close() //nolint:errcheck // netlink cleanup on teardown
+		defer func() { _ = handle.Close() }() //nolint:errcheck // netlink cleanup on teardown
 
 		link, err := handle.LinkByName("test-dummy")
 		if err != nil {
@@ -474,5 +476,124 @@ func TestFlushGuestNetnsConfigThenRetryAddSucceeds(t *testing.T) {
 	gw := defaultRouteVia(t, netnsPath)
 	if gw == nil || !gw.Equal(testGateway) {
 		t.Fatalf("default route gateway = %v, want %v", gw, testGateway)
+	}
+}
+
+func TestSecondaryInterfacePreservesPrimaryDefault(t *testing.T) {
+	netnsPath, cleanup := createTestNetnsWithDummy(t)
+	defer cleanup()
+	netns, err := ns.GetNS(netnsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = netns.Close() }()
+	primaryGateway := net.ParseIP("fd00:99::1")
+	err = netns.Do(func(_ ns.NetNS) error {
+		handle, err := netlink.NewHandle()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = handle.Close() }()
+		primary := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "primary"}}
+		if err := handle.LinkAdd(primary); err != nil {
+			return err
+		}
+		if err := handle.LinkSetUp(primary); err != nil {
+			return err
+		}
+		return handle.RouteAdd(&netlink.Route{
+			Gw: primaryGateway, LinkIndex: primary.Attrs().Index, Flags: int(netlink.FLAG_ONLINK),
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := configureInterfaceInNetns(netnsPath, "test-dummy", testIPNet, testGateway, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if gateway := defaultRouteVia(t, netnsPath); gateway != nil {
+		t.Fatalf("secondary interface installed default route via %s", gateway)
+	}
+	err = netns.Do(func(_ ns.NetNS) error {
+		handle, err := netlink.NewHandle()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = handle.Close() }()
+		routes, err := handle.RouteList(nil, netlink.FAMILY_V6)
+		if err != nil {
+			return err
+		}
+		for _, route := range routes {
+			if isDefaultRouteDst(route.Dst) && route.Gw.Equal(primaryGateway) {
+				return nil
+			}
+		}
+		return errors.New("primary default route is missing")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestBlackholeDefaultDoesNotSuppressVPCDefault: a default route that
+// forwards nothing, as the kernel reports it, must not cost the attachment
+// its VPC default.
+func TestBlackholeDefaultDoesNotSuppressVPCDefault(t *testing.T) {
+	netnsPath, cleanup := createTestNetnsWithDummy(t)
+	defer cleanup()
+	netns, err := ns.GetNS(netnsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = netns.Close() }()
+	err = netns.Do(func(_ ns.NetNS) error {
+		handle, err := netlink.NewHandle()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = handle.Close() }()
+		_, all, _ := net.ParseCIDR("::/0")
+		return handle.RouteAdd(&netlink.Route{Dst: all, Type: unix.RTN_BLACKHOLE, Priority: 4000})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := configureInterfaceInNetns(netnsPath, "test-dummy", testIPNet, testGateway, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if gateway := defaultRouteVia(t, netnsPath); !gateway.Equal(testGateway) {
+		t.Fatalf("VPC default route = %v, want via %s", gateway, testGateway)
+	}
+}
+
+// TestSameMetricBlackholeDefaultNamesConflict: the kernel refuses a second
+// default at the metric a blackhole default already holds, and ADD must say
+// which route is in the way rather than leave the guest without a default.
+func TestSameMetricBlackholeDefaultNamesConflict(t *testing.T) {
+	netnsPath, cleanup := createTestNetnsWithDummy(t)
+	defer cleanup()
+	netns, err := ns.GetNS(netnsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = netns.Close() }()
+	err = netns.Do(func(_ ns.NetNS) error {
+		handle, err := netlink.NewHandle()
+		if err != nil {
+			return err
+		}
+		defer func() { _ = handle.Close() }()
+		_, all, _ := net.ParseCIDR("::/0")
+		return handle.RouteAdd(&netlink.Route{Dst: all, Type: unix.RTN_BLACKHOLE})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = configureInterfaceInNetns(netnsPath, "test-dummy", testIPNet, testGateway, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "forwards nothing") {
+		t.Fatalf("configureInterfaceInNetns error = %v, want the named blackhole conflict", err)
 	}
 }

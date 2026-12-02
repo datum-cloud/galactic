@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"google.golang.org/grpc"
@@ -19,21 +20,25 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/log/zap"
-	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
+	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/controller"
+	"go.datum.net/galactic/internal/edge/listener"
 	"go.datum.net/galactic/internal/gateway"
+	"go.datum.net/galactic/internal/logging"
 	"go.datum.net/galactic/internal/metadata"
-	bgpv1alpha1 "go.datum.net/network/api/v1alpha1"
+	"go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
+	"go.datum.net/galactic/internal/plumbing/sysctl"
 )
 
 const (
 	appName = "galactic-gateway"
 
-	appDesc = `Galactic edge XDP NAT+LB gateway
+	appDesc = `Galactic edge XDP DSR load balancer
 
  Find more information at: https://www.datum.net/docs`
 )
@@ -47,11 +52,11 @@ func runCmd(cfg *config.GatewayConfig) error {
 	metricsPort := cfg.MetricsPort
 	grpcHealthPort := cfg.GRPCHealthPort
 
-	ctrl.SetLogger(zap.New(zap.UseDevMode(true)))
-
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(bgpv1alpha1.AddToScheme(scheme))
+	utilruntime.Must(cloudv1alpha1.AddToScheme(scheme))
+	utilruntime.Must(galacticv1alpha1.AddToScheme(scheme))
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
@@ -83,6 +88,7 @@ func runCmd(cfg *config.GatewayConfig) error {
 	healthSrv := grpchealth.NewServer()
 	grpc_health_v1.RegisterHealthServer(grpcSrv, healthSrv)
 	healthSrv.SetServingStatus("", grpc_health_v1.HealthCheckResponse_NOT_SERVING)
+	healthSrv.SetServingStatus(config.GRPCReadinessService, grpc_health_v1.HealthCheckResponse_NOT_SERVING)
 	go func() {
 		// A Serve failure is fatal rather than merely logged: with no health
 		// server left and nothing to notice, the process would carry on
@@ -98,62 +104,146 @@ func runCmd(cfg *config.GatewayConfig) error {
 		grpcSrv.GracefulStop()
 	}()
 
-	// Register the field index the gateway reconciler queries. It is an index
-	// rather than a real API field, so it resolves only if this process's own
-	// manager registered it: every reconcile here fails outright without this,
-	// even though another binary registers the same index on its own manager.
-	//
-	// Only this one index, not the full set. This binary's reconcilers query no
-	// other, and registering the rest starts live informers for kinds this
-	// binary's role grants no access to, which wedges the manager permanently
-	// with every controller blocked on cache sync behind forbidden reflector
-	// errors.
-	if err := controller.RegisterBGPRouterTargetIndex(ctx, mgr); err != nil {
-		return fmt.Errorf("register field indexes: %w", err)
+	// Pre-flight RBAC check: a watch the role denies fails startup. The
+	// EdgeListener watch exists only where the API server serves the kind.
+	listenersServed, err := listener.ListenerAPIServed(mgr.GetRESTMapper())
+	if err != nil {
+		return err
+	}
+	rbacCtx, cancelRBAC := context.WithTimeout(ctx, 30*time.Second)
+	err = checkWatchPermissions(rbacCtx, mgr.GetClient(), cfg.ProjectServices, listenersServed)
+	cancelRBAC()
+	if err != nil {
+		return err
+	}
+	scope := controller.ServiceScope{
+		ProjectServices:  cfg.ProjectServices,
+		GatewayNamespace: cfg.Namespace,
+		VIPPrefixes:      cfg.ProjectVIPPrefixes,
 	}
 
-	// Pre-flight RBAC check.
-	checkWatchPermissions(mgr)
+	// IPv4 VIPs and backend health need read access to ServiceVIPBindings.
+	// The pre-flight above already fails startup without it, since the
+	// gateway watches bindings for every rule; these reviews still fail
+	// startup when they cannot be made, so the restart checks again.
+	reviewCtx, cancelReview := context.WithTimeout(ctx, 30*time.Second)
+	ipv4VIPs, err := resolveIPv4VIPs(reviewCtx, mgr.GetClient(), cfg.IPv4VIPs)
+	if err != nil {
+		cancelReview()
+		return err
+	}
+	backendHealth, err := resolveBackendHealth(reviewCtx, mgr.GetClient(), cfg.BackendHealth)
+	cancelReview()
+	if err != nil {
+		return err
+	}
 
 	// Load and attach the edge eBPF datapath. Always a real datapath, never a
-	// no-op: configuration validation rejects an empty public interface or SRv6
-	// address before this is reached.
-	gwDatapath, err := setupGatewayDatapath(
-		cfg.PublicInterface, cfg.InternalInterfaces, cfg.SRv6Address, ctrlmetrics.Registry)
-	if err != nil {
-		return fmt.Errorf("setup edge gateway eBPF datapath: %w", err)
+	// no-op: configuration validation rejects an empty public interface before
+	// this is reached, and an empty SRv6 address is derived from this node's
+	// BGPRouter first.
+	//
+	// Readiness, on its own gRPC health service, additionally needs the
+	// datapath on every interface it resolves, which can change after startup
+	// as bond members come and go. The coverage callback runs on the
+	// datapath's watch goroutine, possibly before setup returns, so it only
+	// nudges and followCoverage does the work.
+	coverageChanged := make(chan struct{}, 1)
+	coverage := newDatapathCoverage(func() {
+		select {
+		case coverageChanged <- struct{}{}:
+		default:
+		}
+	})
+	var gwDatapath gateway.Datapath = gateway.NoopDatapath{}
+	var returnPath controller.ReturnAddrSyncer
+	var ipv4 *ipv4Forwarding
+	if ipv4VIPs {
+		ipv4 = newIPv4Forwarding()
+	}
+	// locator answers whether edge_lb recognizes this node's own backends
+	// (encapSourceIsNodeLocator); it stays nil, never, with no datapath.
+	var locator *nodeLocatorCheck
+	publicInterface := cfg.PublicInterface
+	// localDeliveryOn is GALACTIC_GATEWAY_LOCAL_DELIVERY: off, the gateway
+	// never reports local delivery, whatever the checks below answer.
+	localDeliveryOn := cfg.LocalDelivery
+	if cfg.DatapathEnabled {
+		if err := sysctl.SetProcSysPath(cfg.ProcSysPath); err != nil {
+			return err
+		}
+		encapSrc, err := resolveEncapSource(ctx, mgr.GetAPIReader(), nodeName, cfg.SRv6Address)
+		if err != nil {
+			return err
+		}
+		reader, configured := mgr.GetAPIReader(), cfg.SRv6Address
+		locator = &nodeLocatorCheck{
+			interval: nodeLocatorRecheck,
+			now:      time.Now,
+			check: func() bool {
+				checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				return encapSourceIsNodeLocator(checkCtx, reader, nodeName, configured, encapSrc)
+			},
+		}
+		gwDatapath, err = setupGatewayDatapath(ctx, cfg.PublicInterface, cfg.InternalInterfaces, encapSrc,
+			cfg.XDPAttach, ipv4, coverage)
+		if err != nil {
+			return fmt.Errorf("setup edge gateway eBPF datapath: %w", err)
+		}
+	} else if len(cfg.InternalInterfaces) > 0 {
+		// The reconciler below keeps this node's VIPs withdrawn, so nothing
+		// is load-balanced here, but backend nodes can still send replies
+		// through it, which only edge_return lets past connection tracking.
+		turnOffDatapath(ctx, xdpdispatch.PinDir, xdpdispatch.SlotGatewayLB)
+		rp, err := setupReturnPath(ctx, cfg.InternalInterfaces, cfg.XDPAttach, ipv4, coverage)
+		if err != nil {
+			return fmt.Errorf("setup edge gateway return path: %w", err)
+		}
+		returnPath = rp
+	} else {
+		// Nothing to attach and nothing to load: the reconciler below keeps
+		// this node's VIPs withdrawn, so no rule reaches this datapath.
+		turnOffDatapath(ctx, xdpdispatch.PinDir, xdpdispatch.SlotGatewayLB, xdpdispatch.SlotGatewayReturn)
 	}
 	// Only now is the datapath attached and its rule table reachable. Report
 	// serving from here on, not from process start.
 	healthSrv.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
+	go followCoverage(ctx, coverage, healthSrv, coverageChanged)
 
 	// Real quota and telemetry implementations, not stubs. See their own doc
 	// comments for what each does and does not cover.
 	gwQuota := gateway.NewNodeQuotaEnforcer(gateway.DefaultMaxRulesPerTenant, gateway.DefaultMaxRuleTableEntries)
 	gwTelemetry := gateway.NewPrometheusTelemetryEmitter()
-	gwTelemetry.MustRegister(ctrlmetrics.Registry)
 	gwEngine := gateway.NewEngine(gwDatapath, gwQuota, gwTelemetry)
 
 	// The gateway engine reconciler. No SRv6 address is passed: this datapath
 	// rewrites nothing, so a gateway node has no translation source of its own
 	// to publish.
-	if err := (&controller.NetworkGatewayReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Engine:   gwEngine,
-		NodeName: nodeName,
-	}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("setup NetworkGateway controller: %w", err)
-	}
-
-	// The rule reconciler: finalizer-guarded teardown ordering and the Accepted
-	// condition.
-	if err := (&controller.NetworkRuleReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		NodeName: nodeName,
-	}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("setup NetworkRule controller: %w", err)
+	if err := setupControllers(ctx, mgr, &controller.NetworkGatewayReconciler{
+		Client:        mgr.GetClient(),
+		Scheme:        mgr.GetScheme(),
+		Engine:        gwEngine,
+		NodeName:      nodeName,
+		APIReader:     mgr.GetAPIReader(),
+		Disabled:      !cfg.DatapathEnabled,
+		ReturnPath:    returnPath,
+		IPv4VIPs:      ipv4VIPs,
+		BackendHealth: backendHealth,
+		LocalDelivery: func() bool {
+			return localDeliveryOn && locator != nil && locator.holds() && usidIngressAttached(publicInterface)
+		},
+		// Forwarding follows need: on only once an IPv4 VIP is about to load.
+		EnsureIPv4Forwarding: ipv4.enable,
+		Scope:                scope,
+	}, &controller.NetworkServiceReconciler{
+		Client:    mgr.GetClient(),
+		Scheme:    mgr.GetScheme(),
+		NodeName:  nodeName,
+		APIReader: mgr.GetAPIReader(),
+		Scope:     scope,
+	}); err != nil {
+		return err
 	}
 
 	if err := mgr.Start(ctx); err != nil {
@@ -169,13 +259,38 @@ func runCmd(cfg *config.GatewayConfig) error {
 	return nil
 }
 
+// followCoverage keeps the readiness service SERVING only while coverage
+// reports no missing interface, until ctx is done: once at the start, then on
+// every nudge from changed.
+func followCoverage(ctx context.Context, coverage *datapathCoverage, healthSrv *grpchealth.Server,
+	changed <-chan struct{},
+) {
+	for {
+		status := grpc_health_v1.HealthCheckResponse_SERVING
+		if len(coverage.Missing()) > 0 {
+			status = grpc_health_v1.HealthCheckResponse_NOT_SERVING
+		}
+		healthSrv.SetServingStatus(config.GRPCReadinessService, status)
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-changed:
+		}
+	}
+}
+
 // newRootCommand builds the root cobra command with all flags and the
 // application startup logic.
 func newRootCommand() *cobra.Command {
+	var logOpts logging.Options
 	cmd := &cobra.Command{
 		Use:   appName,
 		Short: strings.Split(appDesc, "\n")[0],
 		Long:  appDesc,
+		PersistentPreRunE: func(*cobra.Command, []string) error {
+			return logOpts.Setup()
+		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if ok, _ := cmd.Flags().GetBool("build-info"); ok {
 				fmt.Println(metadata.BuildInfo(appName))
@@ -203,13 +318,73 @@ func newRootCommand() *cobra.Command {
 		config.DefaultGatewayGRPCHealthPort,
 		"gRPC health check port")
 	cmd.Flags().StringP("gateway-public-interface", "", "",
-		"Public/underlay-facing uplink interface for the edge NAT+LB gateway datapath (required)")
+		"Public/underlay-facing uplink interface for the edge DSR load-balancer datapath (required)")
 	cmd.Flags().StringP("gateway-internal-interfaces", "", "",
 		"Comma-separated compute-facing interfaces whose VIP-sourced return traffic this node "+
 			"forwards before netfilter (optional; empty means this node carries no return traffic)")
 	cmd.Flags().StringP("gateway-srv6-address", "", "",
-		"This gateway node's own SRv6-reachable address, used as the Maglev/DSR encap source (required)")
+		"This gateway node's own SRv6-reachable address, used as the Maglev/DSR encap source "+
+			"(optional; empty derives it from this node's BGPRouter)")
+	cmd.Flags().StringP("gateway-xdp-attach", "", config.GatewayXDPAttachDispatch,
+		"How the datapath reaches its interfaces' XDP hook: \"dispatch\" runs it from the node's shared, "+
+			"pinned XDP dispatcher, \"direct\" attaches it")
+	cmd.Flags().Bool("gateway-datapath-enabled", true,
+		"Run the edge gateway datapath; false keeps the process up but attaches nothing and withdraws "+
+			"this node's VIP advertisements")
+	cmd.Flags().Bool("gateway-ipv4-vips", false,
+		"Serve IPv4 VIPs: load them over the rule's IPv6 backends, which translate them, and advertise "+
+			"each once its backends' ServiceVIPBindings are Bound")
+	cmd.Flags().Bool("gateway-backend-health", false,
+		"Leave a backend its node reports Unhealthy out of the rule's Maglev table, once every gateway "+
+			"in the namespace does the same")
+	cmd.Flags().Bool("gateway-local-delivery", false,
+		"Deliver flows to a backend on this node, reporting status.localDelivery once the SRv6 address "+
+			"is the node's locator address and usid_ingress is attached to the public interface")
+	cmd.Flags().String("gateway-proc-sys-path", config.DefaultProcSysPath,
+		"Procfs sysctl root to write the datapath's forwarding sysctls under, such as a writable mount "+
+			"of the host's /proc/sys/net at <path>/net")
+	cmd.Flags().Bool("gateway-project-services", false,
+		"Serve NetworkServices in project namespaces, after checking their VIP addresses, VPC and claims, "+
+			"and trust only NetworkGateways in --gateway-namespace")
+	cmd.Flags().String("gateway-namespace", "",
+		"The gateway namespace, whose NetworkGateways and NetworkServices are trusted "+
+			"(required with --gateway-project-services)")
+	cmd.Flags().String("gateway-project-vip-prefixes", "",
+		"Comma-separated prefixes the platform allocates load balancer addresses from; a project "+
+			"NetworkService with a VIP outside them is refused (required with --gateway-project-services)")
 	cmd.Flags().Bool("build-info", false, "Print build information and exit")
 	cmd.Flags().BoolP("version", "V", false, "Print version and exit")
+	logOpts.BindFlags(cmd.PersistentFlags())
 	return cmd
+}
+
+// setupControllers registers the field index and controllers the manager
+// runs: gateways, the gateway engine reconciler, and rules, the rule
+// reconciler handling finalizer-guarded teardown ordering and the Accepted
+// condition. Every type they watch must be in watchedResources;
+// TestWatchedResourcesMatchControllers runs this function to check.
+func setupControllers(
+	ctx context.Context, mgr ctrl.Manager,
+	gateways *controller.NetworkGatewayReconciler, rules *controller.NetworkServiceReconciler,
+) error {
+	// Register the field index the gateway reconciler queries. It is an index
+	// rather than a real API field, so it resolves only if this process's own
+	// manager registered it: every reconcile here fails outright without this,
+	// even though another binary registers the same index on its own manager.
+	//
+	// Only this one index, not the full set. This binary's reconcilers query no
+	// other, and registering the rest starts live informers for kinds this
+	// binary's role grants no access to, which wedges the manager permanently
+	// with every controller blocked on cache sync behind forbidden reflector
+	// errors.
+	if err := controller.RegisterBGPRouterTargetIndex(ctx, mgr); err != nil {
+		return fmt.Errorf("register field indexes: %w", err)
+	}
+	if err := gateways.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setup NetworkGateway controller: %w", err)
+	}
+	if err := rules.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("setup NetworkService controller: %w", err)
+	}
+	return nil
 }

@@ -1,0 +1,4 @@
+# ns10's traffic policy at a site whose only ns10 attachment is private
+# (base/). dfw/ adds its edge conformance clients.
+resources:
+  - base

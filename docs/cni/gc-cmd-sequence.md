@@ -32,23 +32,61 @@ is safe. It used to be deferred the same way as the VRF, which was a real
 leak: GC's own kernel sweep below only ever recognizes VRF-shaped interface
 names, so a host interface deferred to GC was never actually reclaimed by
 anything, and was left behind enslaved to a VRF that no longer existed once
-GC collected it. Nothing in this document's diagrams covers the host
-veth/tap interface for that reason — it has no GC path at all, by design.
+GC collected it.
 
-Both sweeps below are conceptually "GC" and live in the same `internal/gc`
-package, but run as two unrelated ticker loops in two different processes,
-each reading only the liveness signal it can see for itself:
+The one exception is a host link whose DEL never removed it. A veth dies with
+its pod's netns, but a host-namespace tap (the Kata DAN and Unikraft path)
+survives its sandbox, stays enslaved to the VPC's VRF and keeps its
+pod-subnet route. When the control plane later gives that address to another
+attachment, the new attachment's route is refused as a conflict on every
+retry. So when GC reaps a dead attachment's `BGPAdvertisement`, it first
+removes that attachment's host link (`reclaimHostLinks`,
+`internal/gc/hostlinks.go`), and the kernel removes the link's routes with it.
+It removes only a link on the advertisement's VPC whose owner alias is one of
+the containers the advertisement recorded, all of which GC has just found
+gone, or an unstamped link whose name maps to the advertisement exactly. It
+decides again under the VRF lock, so a link a new container adopted since is
+kept. A link it cannot remove keeps the advertisement for the next pass,
+because once the advertisement is gone nothing on the node can prove the link
+dead.
 
-| Sweep                                  | Process                          | Reads                                                                | Removes                                                                              |
-| --------------------------------------- | --------------------------------- | --------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Orphaned CRD + kernel VRF sweep         | `galactic-router` (`GCReconciler`) | `/var/run/netns` on this node, `BGPRouter`/`BGPAdvertisement`/`BGPVRFInstance` CRDs | `BGPAdvertisement`, `BGPVRFInstance` CRDs; kernel VRF interfaces                        |
-| eBPF `vrf_table` sweep                  | `galactic-cni`'s `run` container    | the pinned eBPF `vrf_table` map, `BGPRouter`/`BGPVRFInstance` CRDs     | stale `vrf_table` map entries (`Block`, `Argument` keys)                                |
+A tap can still outlive both its DEL and its advertisement, for example when
+the advertisement was deleted by another path first or the tap leaked before
+this reclaim existed. `galactic-cni`'s `run` container covers that case on its
+eBPF GC tick (`staleTapReclaimer`, `internal/installer/staletaps.go`). It
+considers only a stamped tenant tap that no file descriptor holds, so no VMM is
+using it. A host-only port stamp counts as stamped whether or not it names an
+owner. No `BGPAdvertisement` on this node may carry the tap's `(VPC,
+attachment)` identity. Either one on another node must, the workload having
+moved there (its ADD deletes this node's leftover advertisement), or no
+`VPCAttachment` in the cluster may carry it, while the cluster lists at least
+one `VPCAttachment` with an identity. It removes a
+candidate only when the previous tick read every input and found it too, with
+the same ifindex and owner stamp, and checks again under the VRF lock. It first
+removes the tap's ifindex-keyed eBPF rows through
+`attachreg.UnregisterInterface`, the helper CNI DEL uses (traffic policy state,
+`ifindex_vrf_table`, egress kind, gateway and host-only ports), then the tap
+through `tap.Delete`. The kernel removes the tap's routes with it. The
+distroless production image has no `iptables`, so a leaked tap's `FORWARD`
+accept rules stay behind. A failed list removes nothing, and a tap whose rows
+could not be removed is kept for the next tick.
 
-They stay split rather than merging into one loop because the pinned
-`vrf_table` map only exists inside `galactic-cni`'s `run` container, which is
-the process holding the `/sys/fs/bpf` hostPath mount and `CAP_BPF` — RBAC and
-capabilities `galactic-router`'s own DaemonSet neither has nor, for this
-alone, should need.
+The sweeps below are all conceptually "GC". The first two live in
+`internal/gc`, and the stale tap reclaim in `internal/installer`. They run as
+unrelated ticker loops in two different processes, each reading only the
+liveness signal it can see for itself:
+
+| Sweep                                   | Process                            | Reads                                                                               | Removes                                                                                 |
+| --------------------------------------- | ---------------------------------- | ----------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Orphaned CRD + kernel VRF sweep         | `galactic-router` (`GCReconciler`) | `/var/run/netns` on this node, `BGPRouter`/`BGPAdvertisement`/`BGPVRFInstance` CRDs | `BGPAdvertisement`, `BGPVRFInstance` CRDs; a dead attachment's host link; kernel VRFs   |
+| eBPF `vrf_table` sweep                  | `galactic-cni`'s `run` container   | the pinned eBPF `vrf_table` map, `BGPRouter`/`BGPVRFInstance` CRDs                  | stale `vrf_table` map entries (`Block`, `Argument` keys)                                |
+| Stale tap reclaim                       | `galactic-cni`'s `run` container   | host taps, `BGPAdvertisement` and `VPCAttachment` CRDs                              | a detached tap no advertisement or attachment names, with its ifindex-keyed eBPF rows   |
+
+The loops have different ownership and liveness inputs. The installer loads and
+repairs the uSID maps and sweeps their stale VRF entries; the router reclaims
+orphaned CRDs and kernel VRFs. Both processes now mount `/sys/fs/bpf` and the
+router has `CAP_BPF` for its binding and traffic-policy work. The split is not
+an isolation boundary based on the router lacking BPF access.
 
 ---
 
@@ -63,12 +101,13 @@ sequenceDiagram
     participant K8s
     participant Netns as /var/run/netns
     participant Kernel as kernel VRF interfaces
+    participant Edge as maintenance.Guard<br/>(edge write fence)
 
     Note over Ticker,GCR: On startup, root.go waits for the manager's<br/>informer cache to sync, then runs one pass<br/>immediately before the ticker's first tick
 
     Ticker->>GCR: tick
     activate GCR
-    GCR->>GC: RunGC(ctx, k8s, namespace, nodeName)
+    GCR->>GC: RunGC(ctx, k8s, namespace, nodeName, edge)
     activate GC
 
     Note over GC: Phase 1 — orphaned CRDs
@@ -93,36 +132,58 @@ sequenceDiagram
         end
     end
 
-    GC->>K8s: List BGPVRFInstances in namespace
-    loop each BGPVRFInstance owned by one of routerNames
-        alt this VPC has no surviving BGPAdvertisement
-            GC->>GC: record BGPVRFInstance as orphaned
+    GC->>Edge: VPCs() — VPCs edge attachments use on this node
+    alt edge use unknown
+        GC->>GC: record no BGPVRFInstance this pass
+    else known
+        GC->>K8s: List BGPVRFInstances in namespace
+        GC->>Kernel: list VRF interfaces and the links enslaved to them
+        loop each BGPVRFInstance owned by one of routerNames
+            alt no surviving BGPAdvertisement, no edge attachment and no enslaved link for this VPC
+                GC->>GC: record BGPVRFInstance as orphaned
+            end
         end
     end
 
     loop each orphaned CRD
-        GC->>K8s: Delete (best-effort — errors logged, sweep continues)
+        alt BGPAdvertisement
+            GC->>Kernel: under the VRF lock, delete the attachment's host link still owned by a recorded dead container
+            GC->>K8s: Delete, only if no such link remains (best-effort — errors logged, sweep continues)
+        else BGPVRFInstance whose VRF is gone
+            GC->>Kernel: under the VRF lock, look for its VRF again
+            GC->>K8s: Delete, only if its VRF is still absent or holds no link
+        else BGPVRFInstance
+            GC->>Edge: Reclaim(vpc of its VRF) — under the VPC's fence, check edge use again
+            Edge->>Kernel: under the VRF lock, check the VRF holds no link
+            Edge->>K8s: Delete, only if neither an edge attachment nor a link uses the VPC
+        end
     end
 
     Note over GC: Phase 2 — orphaned kernel VRFs
     GC->>Kernel: list VRF interfaces on this node
     GC->>K8s: List BGPRouters, then BGPAdvertisements again (post-deletion)
     GC->>GC: activeVPCs = VPCs with a surviving BGPAdvertisement owned by this node
+    GC->>Edge: VPCs() — added to activeVPCs; unknown skips Phase 2
 
     loop each kernel VRF interface
         GC->>GC: resolve VPC from interface name<br/>(current "G{vpc}V" shape or legacy "G{vpc}{att}V" shape)
         alt interface name doesn't match either Galactic shape
             GC->>GC: skip, not ours
-        else VPC not in activeVPCs
+        else VPC in activeVPCs
+            GC->>GC: keep
+        else a link is enslaved to the VRF
+            GC->>GC: keep, logged
+        else
             GC->>GC: record VRF as orphaned
         end
     end
 
     loop each orphaned VRF
-        alt current-shape name
-            GC->>Kernel: vrf.Delete(vpc) — rebuilds and removes the current interface
-        else legacy pre-rename shape
-            GC->>Kernel: delete the interface actually observed, by name
+        GC->>Edge: Reclaim(vpc) — under the VPC's fence, check edge use again
+        alt an edge attachment uses the VPC
+            Edge-->>GC: ErrInUse, VRF kept
+        else
+            Edge->>Kernel: vrf.DeleteIfUnused(name) — under the VRF lock, delete the interface observed unless a link is enslaved to it
         end
     end
 
@@ -183,17 +244,29 @@ sequenceDiagram
   template (`G{9-char-vpc}{3-char-att}V`) carried a VPCAttachment segment
   the same way host/guest veth names still do. A node upgraded in place can
   still be running interfaces named the old way, and both resolve to the
-  same VPC for liveness purposes — but only the current-shape name is
-  reconstructible well enough to delete via `vrf.Delete(vpc)`; a legacy name
-  is deleted by the exact interface observed instead, since rebuilding the
-  *current* name from its VPC and deleting that would silently no-op against
-  the legacy interface.
+  same VPC for liveness purposes. Either is deleted by the exact interface
+  name observed, since rebuilding the *current* name from a legacy
+  interface's VPC would silently no-op against it.
+- **The kernel overrides the objects for a VRF that holds a link.** A VPC's
+  first ADD creates the VRF and enslaves its host link before `galactic-bgp`
+  writes the `BGPVRFInstance` and `BGPAdvertisement`, and the informer cache
+  can lag behind both. GC therefore keeps the VRF, and the `BGPVRFInstance`
+  with its SID Argument, of any VPC whose VRF still has a link enslaved to
+  it. The CNI creates or reuses the VRF and enslaves the host link under the
+  node's VRF lock (`vrf.EnsureAndEnslave`), and GC re-checks for enslaved
+  links under that same lock before deleting either, so no GC pass can find
+  the VRF between its creation and its first link. A leaked host link keeps
+  its VRF alive; that is the fail-safe direction, and GC logs it. The guard
+  needs both sides: a router with this check against a CNI that still
+  enslaves outside the lock leaves the original window open, so roll out
+  `galactic-cni` and `galactic-router` together.
 - **This sweep never matches a per-attachment host veth/tap interface, by
   design.** Both the current and legacy name shapes above end in the VRF
   suffix (`V`); the host interface's own suffix (`H`) never matches either
-  regex. That interface isn't orphaned state for this sweep to find at all —
-  `cmdDel` deletes it directly and immediately, see
-  [docs/cni/cni-cmd-sequence.md](cni-cmd-sequence.md#notes-on-del).
+  regex. `cmdDel` deletes that interface directly, see
+  [docs/cni/cni-cmd-sequence.md](cni-cmd-sequence.md#notes-on-del); its only
+  GC path is the dead-advertisement reclaim described in
+  [Why GC exists](#why-gc-exists).
 - **Node scoping matters because CRDs are namespace-, not node-, scoped.**
   `BGPAdvertisement`/`BGPVRFInstance` objects in a namespace can belong to
   routers on other nodes (e.g. the default and rr roles watching
@@ -207,6 +280,20 @@ sequenceDiagram
   never aborts the rest of the sweep — one stuck resource doesn't block
   reclaiming everything else found orphaned in the same pass. The next tick
   tries the failed one again.
+- **Edge attachments keep their VPC's VRF and `BGPVRFInstance`.** A Galactic
+  Edge attachment joins its VPC's canonical host VRF and writes no
+  `BGPAdvertisement`, so `maintenance.Guard` (`internal/edge/maintenance`)
+  counts a VPC as used while an `EdgeAttachment` on this node is not
+  `Released`, read uncached, or a host link stamped
+  `galactic-edge:hostattach:` for it remains. Each delete runs inside
+  `Reclaim`, which takes the VPC's write fence (`internal/edge/ownership`,
+  `/var/lib/galactic-edge/ownership`) that `galactic-edge` holds while it
+  programs, checks again and deletes only if nothing uses the VPC. An
+  attachment admitted after collection therefore keeps the VRF, and a change
+  `galactic-edge` prepared before the delete is refused and prepared again.
+  If the guard cannot answer, because the fence directory is not mounted,
+  `edgeattachments` cannot be listed or the links cannot be read, GC deletes
+  no VRF or `BGPVRFInstance` that pass and counts an error.
 - **The very first pass waits for the cache to sync.** `root.go` calls
   `mgr.GetCache().WaitForCacheSync(ctx)` before the initial `RunGC` — an
   empty, not-yet-populated `BGPAdvertisement`/`BGPRouter` list would
@@ -275,6 +362,12 @@ sequenceDiagram
 
 ### Notes
 
+- **Missing rows are rebuilt alongside.** The same tick starts
+  `RepairAttachmentDatapath` (`internal/gc/datapath_repair.go`) off the main
+  loop, which writes back every row CNI ADD wrote that a recreated map has
+  lost, from kernel state and the CRDs. It also runs when the datapath loads.
+  The two need no ordering: this sweep reaps only keys no live
+  `BGPVRFInstance` names, and the repair writes keys for live ones only.
 - **This is a reconcile against a generation cutoff, not a two-list diff.**
   `Generation()` is captured *before* `BGPVRFInstance`s are listed. A CNI ADD
   that registers a brand-new entry (`registerEBPFDatapath`, see
@@ -297,6 +390,11 @@ sequenceDiagram
   map yet, or `/sys/fs/bpf` may be in a restrictive mode this process can't
   stat. Either way, `SweepEBPFVRFTable` returns cleanly with nothing done —
   it isn't this function's job to diagnose why the pin isn't there yet.
+- **Edge attachment links keep their entry.** A Galactic Edge host link
+  reuses its VPC's entry (`attachreg.RegisterHostLink`) and has no
+  `BGPVRFInstance` of its own, so every entry a link stamped
+  `galactic-edge:hostattach:` resolves to through its `ifindex_vrf_table` row
+  is live. A sweep that cannot list those links removes nothing that tick.
 - **CRD field validation happens inline, per instance.** A `BGPVRFInstance`
   whose router has no `srv6Locator` (not eBPF-relevant at all), an
   unparseable locator, or a `VRFID` outside the valid Argument range is

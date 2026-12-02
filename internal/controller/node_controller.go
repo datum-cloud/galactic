@@ -16,7 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	bgpv1alpha1 "go.datum.net/network/api/v1alpha1"
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 )
 
 // NodeReconciler watches Node resources for IPv6 address changes and enqueues
@@ -58,7 +58,7 @@ func nodeToRouterRequests(ctx context.Context, c client.Client, obj client.Objec
 	if err := c.List(ctx, routerList,
 		client.MatchingFields{BGPRouterByTargetName: node.Name},
 	); err != nil {
-		logger.Error(err, "list BGPRouters for node change", "node", node.Name)
+		logger.Error(err, "list BGPRouters for node change", "nodeName", node.Name)
 		return nil
 	}
 

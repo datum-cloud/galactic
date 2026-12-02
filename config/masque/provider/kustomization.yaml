@@ -1,0 +1,15 @@
+# The CONNECT-IP service; see ../kustomization.yaml for why it is not
+# applied as-is. An overlay appends --authority with the name clients use,
+# supplies the masque-provider-tls Secret (tls.crt, tls.key) for that name
+# and the masque-authority-ca ConfigMap (ca.crt) the grant authority's
+# certificate chains to, and chooses how clients reach the pods: through
+# the cell's public listener with components/public-listener, or through
+# a Service of its own. The bundle ships no Service. It may also set the
+# TUN device plugin's resource name.
+#
+# With the authority's components/cert-manager, include components/cert-manager
+# here to trust the CA that issued it. A CA published under another name is
+# swapped in by patching the authority-ca volume's sources by name
+# (docs/edge/masque-service.md).
+resources:
+  - deployment.yaml

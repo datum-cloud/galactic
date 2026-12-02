@@ -6,17 +6,36 @@ package cnibgp
 
 import (
 	"context"
+	"net"
 	"strings"
 	"testing"
 
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/crdnames"
 	"go.datum.net/galactic/internal/plumbing/srv6"
-	bgpv1alpha1 "go.datum.net/network/api/v1alpha1"
 )
+
+const (
+	testPodName      = "web-0"
+	testPodNamespace = "default"
+	testPodAddr      = "fd00::1"
+
+	// testStaleTenantID stands in for a value some earlier ADD wrote.
+	testStaleTenantID = "stale-tenant"
+)
+
+func mustParseAddr(t *testing.T) net.IP {
+	t.Helper()
+	ip := net.ParseIP(testPodAddr)
+	if ip == nil {
+		t.Fatalf("net.ParseIP(%q) failed", testPodAddr)
+	}
+	return ip
+}
 
 func withNodeName(t *testing.T, nodeName string) {
 	t.Helper()

@@ -6,6 +6,7 @@ package gc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -13,25 +14,37 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/crdnames"
+	"go.datum.net/galactic/internal/edge/hostattach"
+	"go.datum.net/galactic/internal/edge/maintenance"
+	"go.datum.net/galactic/internal/plumbing/ebpf/ifindexvrfmap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/nptv6map"
 	"go.datum.net/galactic/internal/plumbing/ebpf/uformat"
 	"go.datum.net/galactic/internal/plumbing/ebpf/usidmap"
+	"go.datum.net/galactic/internal/plumbing/intf"
+	"go.datum.net/galactic/internal/plumbing/nldump"
 	"go.datum.net/galactic/internal/plumbing/nptv6"
 	"go.datum.net/galactic/internal/plumbing/vrf"
-	bgpv1alpha1 "go.datum.net/network/api/v1alpha1"
 )
 
 // annotationNetNS is the annotation key prefix the CNI plugin uses to record
 // the netns path it was invoked with, keyed by container ID. It is the
 // liveness signal GC reads.
 const annotationNetNS = "galactic.datum.net/netns"
+
+// kindBGPVRFInstance is OrphanedCRD.Kind for a BGPVRFInstance.
+const kindBGPVRFInstance = "BGPVRFInstance"
+
+// kindBGPAdvertisement is OrphanedCRD.Kind for a BGPAdvertisement.
+const kindBGPAdvertisement = "BGPAdvertisement"
 
 // OrphanedCRD represents a BGP CRD that appears to be orphaned because its
 // associated container is no longer present on the node.
@@ -40,12 +53,62 @@ type OrphanedCRD struct {
 	Namespace   string
 	Kind        string // "BGPAdvertisement" or "BGPVRFInstance"
 	ContainerID string // truncated container ID prefix from annotation
+	// VPC is the VPC of the kernel VRF a BGPVRFInstance serves on this node,
+	// as the VRF's name gives it. Empty for a BGPAdvertisement, and for a
+	// BGPVRFInstance whose VRF is gone, which no edge attachment can use.
+	VPC string
+	// Node is the node the CRD was collected for. RemoveOrphanedCRDs uses it
+	// to find a BGPVRFInstance's kernel VRF again under the VRF lock, and a
+	// BGPAdvertisement's unstamped host link by name.
+	Node string
+	// DeadContainers holds, for a BGPAdvertisement, the key of every container
+	// its netns annotations recorded, all of them found gone. Only a host link
+	// one of them still owns is reclaimed with it.
+	DeadContainers map[string]struct{}
+}
+
+// EdgeUsers keeps garbage collection off the VPCs Galactic Edge attachments
+// use on this node (internal/edge/maintenance). An edge attachment joins its
+// VPC's canonical host VRF, so that VRF, its BGPVRFInstance and its uSID rows
+// must outlive the VPC's last workload while an edge attachment remains.
+//
+// Every function here that takes one requires it; there is no nil default.
+type EdgeUsers interface {
+	// VPCs returns every VPC an edge attachment uses on this node. An error
+	// means the answer is unknown.
+	VPCs(ctx context.Context) (map[string]struct{}, error)
+	// Reclaim runs reclaim under vpc's write fence, after confirming under
+	// the fence that no edge attachment uses vpc; otherwise it returns an
+	// error wrapping maintenance.ErrInUse and runs nothing.
+	Reclaim(ctx context.Context, vpc string, reclaim func() error) error
+}
+
+// passEdgeUsers answers VPCs once for a whole GC pass, so both collection
+// phases share one cluster-wide read of edge attachments. Reclaim is not
+// cached: it reads again under the fence for every delete.
+type passEdgeUsers struct {
+	EdgeUsers
+	read bool
+	vpcs map[string]struct{}
+	err  error
+}
+
+// VPCs returns the first answer of the pass.
+func (p *passEdgeUsers) VPCs(ctx context.Context) (map[string]struct{}, error) {
+	if !p.read {
+		p.vpcs, p.err = p.EdgeUsers.VPCs(ctx)
+		p.read = true
+	}
+	return p.vpcs, p.err
 }
 
 // CleanupResult tracks the outcome of a GC pass.
 type CleanupResult struct {
 	OrphanedCRDsRemoved int
 	OrphanedVRFsRemoved int
+	// HostLinksRemoved counts host links RemoveOrphanedCRDs removed with
+	// their dead attachment's BGPAdvertisement.
+	HostLinksRemoved int
 	// EBPFVRFEntriesRemoved counts stale eBPF vrf_table map entries removed by
 	// SweepEBPFVRFTable, a different resource from the kernel VRF interfaces
 	// OrphanedVRFsRemoved counts.
@@ -53,10 +116,29 @@ type CleanupResult struct {
 	// EBPFVRFEntriesRegistered counts vrf_table entries SweepEBPFVRFTable
 	// re-registered for a live BGPVRFInstance CRD that had no matching row.
 	EBPFVRFEntriesRegistered int
+	// EBPFVRFEntriesRewritten counts vrf_table entries SweepEBPFVRFTable
+	// rewrote because their table ID was not their kernel VRF's.
+	EBPFVRFEntriesRewritten int
+	// VRFTableReservationsReleased counts VRF table ID reservations
+	// SweepEBPFVRFTable released once nothing on the node referenced them.
+	VRFTableReservationsReleased int
+	// EgressRouteTablesRemoved counts table IDs whose egress_route_table
+	// entries SweepEBPFVRFTable removed, for a released reservation or a
+	// table no VRF and no reservation holds.
+	EgressRouteTablesRemoved int
 	// EBPFNPTv6EntriesRemoved counts stale eBPF uSID datapath nptv6_table
 	// map entries removed by SweepEBPFNPTv6Table.
 	EBPFNPTv6EntriesRemoved int
-	Errors                  int
+	// EBPFVPCAttributionEntriesRemoved counts stale eBPF
+	// vpc_attribution_table entries removed by SweepEBPFVRFTable,
+	// reconciled against the same live set as EBPFVRFEntriesRemoved since
+	// the two tables share the same (Block, Argument) key and lifecycle.
+	EBPFVPCAttributionEntriesRemoved int
+	// EBPFVIPXlatEntriesRemoved counts stale eBPF vip_xlat_table entries
+	// removed by galactic-router's controller.VIPXlatSweeper, rows no live
+	// ServiceVIPBinding on this node claims.
+	EBPFVIPXlatEntriesRemoved int
+	Errors                    int
 }
 
 // vrfNameRegex matches the deterministic VRF interface name Galactic
@@ -111,8 +193,11 @@ func routersForNode(
 		return nil, fmt.Errorf("list BGPRouters: %w", err)
 	}
 
+	// Only Galactic-owned routers: GC, the eBPF sweeps and datapath repair
+	// must never treat a classed router's (the fabric underlay's) objects
+	// as this node's tenant state.
 	routers := make(map[string]bgpv1alpha1.BGPRouter)
-	for _, r := range routerList.Items {
+	for _, r := range bgpv1alpha1.LegacyOwnedRouters(routerList.Items) {
 		if r.Spec.TargetRef.Name == nodeName {
 			routers[r.Name] = r
 		}
@@ -126,6 +211,21 @@ func routersForNode(
 // the suffix holds, including a node name that itself contains '-'.
 func vpcFromName(name string) string {
 	vpc, _, _ := strings.Cut(name, "-")
+	return vpc
+}
+
+// instanceNameVPC returns the base62 VPC whose encoded segment leads the
+// BGPVRFInstance name name, or "" when the segment is not hex, such as the
+// hashed segment of an identifier that is not base62. A name written before
+// the encoding carries the raw VPC, which may decode to another VPC, so the
+// fence taken for it is not that VPC's. galactic-edge only ever reuses an
+// instance under the encoded name nodevpc.Ensure writes, so its use is always
+// fenced.
+func instanceNameVPC(name string) string {
+	vpc, err := intf.HexToBase62(vpcFromName(name))
+	if err != nil {
+		return ""
+	}
 	return vpc
 }
 
@@ -169,11 +269,19 @@ func vpcInSet(set map[string]struct{}, vpc string) bool {
 //     adds annotations without removing old ones, so the object is orphaned
 //     only once every container that referenced it is gone.
 //   - It is a BGPVRFInstance, shared by every attachment on this VPC on this
-//     node, whose VPC has no surviving BGPAdvertisement. A BGPAdvertisement
-//     whose liveness this pass cannot determine, having no netns annotations,
-//     counts as surviving: GC must never guess that a shared VRF is safe to
-//     reclaim.
-func CollectOrphanedCRDs(ctx context.Context, k8s client.Client, namespace, nodeName string) ([]OrphanedCRD, error) {
+//     node, whose VPC has no surviving BGPAdvertisement, no edge attachment
+//     on this node, and no link enslaved to its kernel VRF. A VPC's first
+//     ADD enslaves its host link before it writes the BGPVRFInstance and the
+//     BGPAdvertisement, so the kernel is what keeps the instance, and its SID
+//     Argument, during that window. A BGPAdvertisement whose liveness this
+//     pass cannot determine, having no netns annotations, counts as
+//     surviving: GC must never guess that a shared VRF is safe to reclaim.
+//
+// If edge's answer is unknown, no BGPVRFInstance is reported, the error is
+// returned, and the orphaned BGPAdvertisements are returned with it.
+func CollectOrphanedCRDs(
+	ctx context.Context, k8s client.Client, namespace, nodeName string, edge EdgeUsers,
+) ([]OrphanedCRD, error) {
 	routerNames, err := routerNamesForNode(ctx, k8s, namespace, nodeName)
 	if err != nil {
 		return nil, err
@@ -221,17 +329,23 @@ func CollectOrphanedCRDs(ctx context.Context, k8s client.Client, namespace, node
 		}
 
 		// None of the recorded containers are alive. Report an arbitrary
-		// one purely for logging context.
+		// one purely for logging context, and keep them all so only a host
+		// link one of them still owns is reclaimed with the object.
 		var anyContainerID string
+		dead := make(map[string]struct{}, len(netnsPaths))
 		for containerID := range netnsPaths {
-			anyContainerID = containerID
-			break
+			if anyContainerID == "" {
+				anyContainerID = containerID
+			}
+			dead[containerID] = struct{}{}
 		}
 		orphaned = append(orphaned, OrphanedCRD{
-			Name:        adv.Name,
-			Namespace:   adv.Namespace,
-			Kind:        "BGPAdvertisement",
-			ContainerID: anyContainerID,
+			Name:           adv.Name,
+			Namespace:      adv.Namespace,
+			Kind:           kindBGPAdvertisement,
+			ContainerID:    anyContainerID,
+			Node:           nodeName,
+			DeadContainers: dead,
 		})
 	}
 
@@ -239,9 +353,30 @@ func CollectOrphanedCRDs(ctx context.Context, k8s client.Client, namespace, node
 	// orphaned only once all of them are gone. This counts across every
 	// BGPAdvertisement for the VPC rather than aliasing off a single one's
 	// name.
+	edgeVPCs, err := edge.VPCs(ctx)
+	if err != nil {
+		return orphaned, fmt.Errorf("find VPCs edge attachments use: %w", err)
+	}
+	for vpc := range edgeVPCs {
+		addVPC(vpcSurvives, vpc)
+	}
+	// Instances are listed before the kernel is read. A host link is
+	// enslaved before its ADD writes the instance, so any instance this list
+	// returns already had its link in place when the links are read below.
 	vrfList := &bgpv1alpha1.BGPVRFInstanceList{}
 	if err := k8s.List(ctx, vrfList, client.InNamespace(namespace)); err != nil {
 		return nil, fmt.Errorf("list BGPVRFInstances: %w", err)
+	}
+	vrfLinks, err := listVRFLinksFn()
+	if err != nil {
+		return orphaned, fmt.Errorf("list VRF links: %w", err)
+	}
+	occupied, err := occupiedVPCs(vrfLinks)
+	if err != nil {
+		return orphaned, err
+	}
+	for vpc := range occupied {
+		addVPC(vpcSurvives, vpc)
 	}
 	for _, inst := range vrfList.Items {
 		if inst.Spec.RouterRef == nil {
@@ -256,7 +391,9 @@ func CollectOrphanedCRDs(ctx context.Context, k8s client.Client, namespace, node
 		orphaned = append(orphaned, OrphanedCRD{
 			Name:      inst.Name,
 			Namespace: namespace,
-			Kind:      "BGPVRFInstance",
+			Kind:      kindBGPVRFInstance,
+			VPC:       instanceVPC(vrfLinks, nodeName, inst.Name),
+			Node:      nodeName,
 		})
 	}
 
@@ -265,12 +402,29 @@ func CollectOrphanedCRDs(ctx context.Context, k8s client.Client, namespace, node
 
 // RemoveOrphanedCRDs deletes the given orphaned CRDs from Kubernetes.
 // Errors are logged but do not abort the cleanup — best-effort semantics.
-func RemoveOrphanedCRDs(ctx context.Context, k8s client.Client, orphans []OrphanedCRD) CleanupResult {
+// A BGPVRFInstance is deleted through edge.Reclaim, so one an edge attachment
+// started using since it was collected is kept, and under the VRF lock only
+// while no link is enslaved to its VRF, so one a CNI ADD has started using
+// since is kept too.
+func RemoveOrphanedCRDs(ctx context.Context, k8s client.Client, orphans []OrphanedCRD, edge EdgeUsers) CleanupResult {
 	result := CleanupResult{}
 
 	for _, o := range orphans {
 		switch o.Kind {
-		case "BGPAdvertisement":
+		case kindBGPAdvertisement:
+			// The attachment's host link goes first: once the object is
+			// deleted, nothing on the node can prove the link dead, and a
+			// leftover link's route blocks the next attachment given its
+			// address (see reclaimHostLinks). A link that could not be
+			// removed keeps the object, so the next pass retries.
+			links, err := reclaimHostLinksFn(o)
+			result.HostLinksRemoved += links
+			if err != nil {
+				slog.Error("GC: kept orphaned BGPAdvertisement whose host link could not be removed",
+					"resource_name", o.Name, "resource_namespace", o.Namespace, "err", err)
+				result.Errors++
+				continue
+			}
 			adv := &bgpv1alpha1.BGPAdvertisement{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      o.Name,
@@ -279,34 +433,101 @@ func RemoveOrphanedCRDs(ctx context.Context, k8s client.Client, orphans []Orphan
 			}
 			if err := k8s.Delete(ctx, adv); err != nil {
 				slog.Error("GC: failed to delete orphaned BGPAdvertisement",
-					"name", o.Name, "namespace", o.Namespace, "err", err)
+					"resource_name", o.Name, "resource_namespace", o.Namespace, "err", err)
 				result.Errors++
 				continue
 			}
 			slog.Info("GC: removed orphaned BGPAdvertisement",
-				"name", o.Name, "namespace", o.Namespace, "containerID", o.ContainerID)
+				"resource_name", o.Name, "resource_namespace", o.Namespace, "containerID", o.ContainerID)
 			result.OrphanedCRDsRemoved++
 
-		case "BGPVRFInstance":
+		case kindBGPVRFInstance:
 			vrfInst := &bgpv1alpha1.BGPVRFInstance{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      o.Name,
 					Namespace: o.Namespace,
 				},
 			}
-			if err := k8s.Delete(ctx, vrfInst); err != nil {
+			// The fence is found through the VRF it serves or, when that VRF
+			// was gone at collection, through the VPC its name encodes:
+			// galactic-edge may since have created the VRF again for an
+			// attachment and reused this instance, before enslaving its
+			// link, and only the fence shows that use.
+			deleteInst := func() error {
+				return deleteInstanceIfUnoccupied(o, func() error {
+					// Bounded: the delete runs under the VRF lock, which
+					// every CNI ADD on the node waits for.
+					delCtx, cancel := context.WithTimeout(ctx, lockedDeleteTimeout)
+					defer cancel()
+					return k8s.Delete(delCtx, vrfInst)
+				})
+			}
+			vpc := o.VPC
+			if vpc == "" {
+				vpc = instanceNameVPC(o.Name)
+			}
+			var err error
+			if vpc == "" {
+				err = deleteInst()
+			} else {
+				err = edge.Reclaim(ctx, vpc, deleteInst)
+			}
+			if errors.Is(err, maintenance.ErrInUse) {
+				slog.Info("GC: kept BGPVRFInstance an edge attachment uses",
+					"resource_name", o.Name, "resource_namespace", o.Namespace, "vpc", o.VPC)
+				continue
+			}
+			if errors.Is(err, vrf.ErrInUse) {
+				slog.Info("GC: kept BGPVRFInstance whose VRF a link joined since it was collected",
+					"resource_name", o.Name, "resource_namespace", o.Namespace, "reason", err.Error())
+				continue
+			}
+			if err != nil {
 				slog.Error("GC: failed to delete orphaned BGPVRFInstance",
-					"name", o.Name, "namespace", o.Namespace, "err", err)
+					"resource_name", o.Name, "resource_namespace", o.Namespace, "err", err)
 				result.Errors++
 				continue
 			}
 			slog.Info("GC: removed orphaned BGPVRFInstance",
-				"name", o.Name, "namespace", o.Namespace)
+				"resource_name", o.Name, "resource_namespace", o.Namespace)
 			result.OrphanedCRDsRemoved++
 		}
 	}
 
 	return result
+}
+
+// deleteInstanceIfUnoccupied runs del, which deletes the BGPVRFInstance o,
+// under the VRF lock, unless a link is now enslaved to the kernel VRF o
+// serves; then it returns an error wrapping vrf.ErrInUse.
+//
+// The VRF is looked up again under the lock rather than taken from o.VPC: a
+// VRF that was absent at collection may since have been created by an ADD
+// that reuses this instance. An ADD that enslaves its link after this returns
+// writes the instance again itself.
+func deleteInstanceIfUnoccupied(o OrphanedCRD, del func() error) error {
+	return vrfLockedFn(func() error {
+		vrfLinks, err := listVRFLinksFn()
+		if err != nil {
+			return fmt.Errorf("list VRF links: %w", err)
+		}
+		vpc := o.VPC
+		if o.Node != "" {
+			if found := instanceVPC(vrfLinks, o.Node, o.Name); found != "" {
+				vpc = found
+			}
+		}
+		if vpc != "" {
+			occupied, err := occupiedVPCs(vrfLinks)
+			if err != nil {
+				return err
+			}
+			if slaves, ok := occupied[vpc]; ok {
+				return fmt.Errorf("VRF for VPC %q holds %v: %w", vpc, slaves, vrf.ErrInUse)
+			}
+		}
+		return del()
+	})
 }
 
 // activeVPCsFromEndpointSlices returns every VPC named by an EndpointSlice
@@ -346,7 +567,8 @@ func activeVPCsFromEndpointSlices(ctx context.Context, k8s client.Client) (map[s
 
 // CollectOrphanedVRFs scans the VRF interfaces on this node and returns those
 // whose VPC has no surviving BGPAdvertisement owned by nodeName's BGPRouters in
-// namespace, and no ingress-sidecar EndpointSlice claiming it.
+// namespace, no ingress-sidecar EndpointSlice claiming it, and no edge
+// attachment using it.
 //
 // A VRF is orphaned when:
 //   - Its name matches the current per-VPC pattern or the legacy pattern that
@@ -360,8 +582,16 @@ func activeVPCsFromEndpointSlices(ctx context.Context, k8s client.Client) (map[s
 //     a local VRF, since another node may reuse the same VPC for an unrelated
 //     attachment.
 //   - No EndpointSlice claims the VPC, per activeVPCsFromEndpointSlices.
-func CollectOrphanedVRFs(ctx context.Context, k8s client.Client, namespace, nodeName string) ([]string, error) {
-	vrfs, err := vrf.ListVRFLinks()
+//   - No edge attachment uses the VPC on this node, per edge.VPCs. An edge
+//     attachment's host link is enslaved to this same VRF.
+//   - No link is enslaved to it. A VPC's first ADD enslaves its host link
+//     before its BGPAdvertisement exists, and a link whose VRF is deleted
+//     drops out of the VPC, so the kernel's answer overrides the objects'.
+//     RemoveOrphanedVRFs checks again under the VRF lock before deleting.
+func CollectOrphanedVRFs(
+	ctx context.Context, k8s client.Client, namespace, nodeName string, edge EdgeUsers,
+) ([]string, error) {
+	vrfs, err := listVRFLinksFn()
 	if err != nil {
 		return nil, fmt.Errorf("list VRF links: %w", err)
 	}
@@ -393,6 +623,18 @@ func CollectOrphanedVRFs(ctx context.Context, k8s client.Client, namespace, node
 	for vpc := range sidecarVPCs {
 		addVPC(activeVPCs, vpc)
 	}
+	edgeVPCs, err := edge.VPCs(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("find VPCs edge attachments use: %w", err)
+	}
+	for vpc := range edgeVPCs {
+		addVPC(activeVPCs, vpc)
+	}
+
+	occupied, err := occupiedVPCs(vrfs)
+	if err != nil {
+		return nil, err
+	}
 
 	var orphaned []string
 	for _, v := range vrfs {
@@ -401,80 +643,97 @@ func CollectOrphanedVRFs(ctx context.Context, k8s client.Client, namespace, node
 			// Not a Galactic VRF — skip.
 			continue
 		}
-
-		if !vpcInSet(activeVPCs, vpc) {
-			orphaned = append(orphaned, v.Name)
+		if vpcInSet(activeVPCs, vpc) {
+			continue
 		}
+		if slaves, ok := occupied[vpc]; ok {
+			slog.Info("GC: kept VRF with no Kubernetes owner that still holds links",
+				"name", v.Name, "vpc", vpc, "links", slaves)
+			continue
+		}
+		orphaned = append(orphaned, v.Name)
 	}
 
 	return orphaned, nil
 }
 
+// occupiedVPCs returns, for every Galactic VRF in vrfs with at least one link
+// enslaved to it, the VPC its name resolves to and the names of those links.
+func occupiedVPCs(vrfs []*netlink.Vrf) (map[string][]string, error) {
+	vpcByIndex := make(map[int]string, len(vrfs))
+	for _, v := range vrfs {
+		if vpc, ok := vpcFromVRFName(v.Name); ok {
+			vpcByIndex[v.Attrs().Index] = vpc
+		}
+	}
+	if len(vpcByIndex) == 0 {
+		return nil, nil
+	}
+	links, err := listAllLinksFn()
+	if err != nil {
+		return nil, fmt.Errorf("list links: %w", err)
+	}
+	occupied := make(map[string][]string)
+	for _, l := range links {
+		if vpc, ok := vpcByIndex[l.Attrs().MasterIndex]; ok && l.Attrs().MasterIndex != 0 {
+			occupied[vpc] = append(occupied[vpc], l.Attrs().Name)
+		}
+	}
+	return occupied, nil
+}
+
 // RemoveOrphanedVRFs deletes the named orphaned VRF interfaces from the
 // kernel. Errors are logged rather than returned; cleanup is best effort and
-// continues past a failure.
-func RemoveOrphanedVRFs(vrfNames []string) CleanupResult {
+// continues past a failure. Each VRF is deleted through edge.Reclaim, so one
+// an edge attachment started using since it was collected is kept, and only
+// while no link is enslaved to it, so one a CNI ADD has populated since is
+// kept too.
+func RemoveOrphanedVRFs(ctx context.Context, vrfNames []string, edge EdgeUsers) CleanupResult {
 	result := CleanupResult{}
 
 	for _, name := range vrfNames {
-		// Parse the name back to the VPC that vrf.Delete needs. Deliberately
-		// parseVRFName, not vpcFromVRFName: vrf.Delete rebuilds the current
-		// "G%09sV" name from the VPC, so a legacy interface resolved that way
-		// would be looked up under a name that does not exist and silently
-		// reported as removed.
-		vpc, ok := parseVRFName(name)
+		vpc, ok := vpcFromVRFName(name)
 		if !ok {
-			// Not a current-shape name, so this is where a legacy VRF lands.
-			// Delete the interface actually observed, by name, flushing its
-			// routing table first in the same order vrf.Delete uses, so this
-			// path leaves the same state behind rather than leaning on Add's
-			// flush-on-reuse to clean up a table it skipped.
-			link, err := netlink.LinkByName(name)
-			if err != nil {
-				// Already gone — not an error.
-				continue
-			}
-			if vrfLink, ok := link.(*netlink.Vrf); ok {
-				if flushErr := vrf.FlushTable(vrfLink.Table); flushErr != nil {
-					slog.Error("GC: failed to flush routing table for orphaned VRF by name",
-						"name", name, "table", vrfLink.Table, "err", flushErr)
-					result.Errors++
-					continue
-				}
-			} else {
-				// Names are only ever collected from vrf.ListVRFLinks, which
-				// filters to VRF links, so this means the interface changed
-				// kind between that scan and this delete. Nothing to flush.
-				slog.Warn("GC: orphaned VRF name no longer resolves to a VRF interface, skipping flush",
-					"name", name)
-			}
-			if delErr := netlink.LinkDel(link); delErr != nil {
-				slog.Error("GC: failed to delete orphaned VRF by name",
-					"name", name, "err", delErr)
-				result.Errors++
-				continue
-			}
-			slog.Info("GC: removed orphaned VRF by name", "name", name)
-			result.OrphanedVRFsRemoved++
+			// Names are only ever collected by CollectOrphanedVRFs, which
+			// resolves every one it returns.
+			slog.Warn("GC: orphaned VRF name resolves to no VPC, skipping", "name", name)
 			continue
 		}
-
-		if err := vrf.Delete(vpc); err != nil {
-			slog.Error("GC: failed to delete orphaned VRF",
-				"name", name, "vpc", vpc, "err", err)
+		var removed bool
+		err := edge.Reclaim(ctx, vpc, func() error {
+			var err error
+			removed, err = removeVRF(name)
+			return err
+		})
+		switch {
+		case errors.Is(err, maintenance.ErrInUse):
+			slog.Info("GC: kept VRF an edge attachment uses", "name", name, "vpc", vpc)
+		case errors.Is(err, vrf.ErrInUse):
+			slog.Info("GC: kept VRF that a link joined since it was collected", "name", name, "vpc", vpc,
+				"reason", err.Error())
+		case err != nil:
+			slog.Error("GC: failed to delete orphaned VRF", "name", name, "vpc", vpc, "err", err)
 			result.Errors++
-			continue
+		case removed:
+			slog.Info("GC: removed orphaned VRF", "name", name, "vpc", vpc)
+			result.OrphanedVRFsRemoved++
 		}
-		slog.Info("GC: removed orphaned VRF", "name", name, "vpc", vpc)
-		result.OrphanedVRFsRemoved++
 	}
 
 	return result
 }
 
+// removeVRF deletes the VRF interface named name and flushes its routing
+// table, unless a link is enslaved to it, in which case the error wraps
+// vrf.ErrInUse. removed is false when the interface was already gone.
+func removeVRF(name string) (removed bool, err error) {
+	return vrf.DeleteIfUnused(name)
+}
+
 // SweepEBPFVRFTable removes eBPF vrf_table entries whose (Block, Argument) key
 // no longer matches a live BGPVRFInstance CRD owned by nodeName's BGPRouters,
-// and re-registers entries a live CRD expects but the map lacks. pinDir is the
+// the ingress sidecar's Block, or a Galactic Edge host link on the node, and
+// re-registers entries a live CRD expects but the map lacks. pinDir is the
 // bpffs directory holding the pinned map.
 //
 // It runs from internal/installer.Run's ticker rather than galactic-router's GC
@@ -514,7 +773,7 @@ func SweepEBPFVRFTable(ctx context.Context, k8s client.Client, namespace, nodeNa
 	}
 	if len(routers) == 0 {
 		// A node with any live eBPF-registered attachment necessarily has a
-		// BGPRouter targeting it, since registerEBPFDatapath requires one.
+		// BGPRouter targeting it, since attachreg.RegisterDatapath requires one.
 		// Finding none is indistinguishable from a transient listing hiccup or
 		// a router just renamed, so it must not read as "genuinely nothing is
 		// live": that would fold every entry into the stale case and wipe the
@@ -581,55 +840,42 @@ func SweepEBPFVRFTable(ctx context.Context, k8s client.Client, namespace, nodeNa
 	// on the next tick, leaving vrf_table empty for those entries while
 	// ifindex_vrf_table, which this sweep never touches, still holds them, and
 	// silently blackholing the sidecar's outbound connections. Preserve every
-	// entry in that block unconditionally.
+	// entry in that block here. Removing a deleted sidecar pod's rows is the
+	// sidecar's own job at startup and the installer's task once every sidecar
+	// advertisement on the node has looked gone for two sweeps, since only they
+	// can tell a live sidecar from a gone one.
 	existing, err := reg.VRF.List()
 	if err != nil {
 		slog.Error("GC: failed to list eBPF vrf_table for sweep", "err", err)
 		result.Errors++
 		return result
 	}
-	existingKeys := make(map[usidmap.VRFKey]struct{}, len(existing))
+	existingRows := make(map[usidmap.VRFKey]usidmap.VRFEntry, len(existing))
 	for _, e := range existing {
-		existingKeys[e.VRFKey] = struct{}{}
+		existingRows[e.VRFKey] = e
 		if e.Block == uformat.BlockIngressSidecar {
 			live[e.VRFKey] = struct{}{}
 		}
 	}
 
-	// Repair entries a live BGPVRFInstance expects but vrf_table lacks. An
-	// incompatible-schema reload wipes every pinned map, and nothing
-	// repopulates a pre-existing attachment: registerEBPFDatapath runs once,
-	// at CNI ADD, and is never re-invoked for an attachment that already
-	// succeeded. Reconcile above only deletes, so this is vrf_table's only
-	// self-healing path.
-	for key, instName := range liveCRDNames {
-		if _, ok := existingKeys[key]; ok {
-			continue // already present -- Reconcile above is what handles this one
-		}
-		vrfTableID, egressKind, ok, err := resolveVRFKernelState(nodeName, instName)
-		if err != nil {
-			slog.Error("GC: failed to resolve kernel VRF state while repairing eBPF vrf_table entry",
-				"vrfInstance", instName, "block", key.Block, "argument", key.Argument, "err", err)
-			result.Errors++
-			continue
-		}
-		if !ok {
-			// No matching kernel VRF interface right now, because teardown is
-			// in flight or the CNI ADD that creates it has not run. Nothing
-			// to repopulate from this tick.
-			continue
-		}
-		if err := reg.VRF.Register(key.Block, key.Argument, vrfTableID, egressKind); err != nil {
-			slog.Error("GC: failed to repair missing eBPF vrf_table entry",
-				"vrfInstance", instName, "block", key.Block, "argument", key.Argument, "err", err)
-			result.Errors++
-			continue
-		}
-		slog.Info("GC: repaired missing eBPF vrf_table entry",
-			"vrfInstance", instName, "block", key.Block, "argument", key.Argument,
-			"vrfTableID", vrfTableID, "egressKind", egressKind)
-		result.EBPFVRFEntriesRegistered++
+	// A Galactic Edge attachment's host link reuses its VRF's entry
+	// (attachreg.RegisterHostLink) and has no BGPVRFInstance of its own, so
+	// every entry a live edge link resolves to stays. Not knowing which those
+	// are skips the sweep, as above. A link not yet registered resolves to
+	// nothing here; its entry stays because galactic-router's GC keeps the
+	// BGPVRFInstance of every VPC an edge attachment uses, and that instance
+	// names the entry.
+	edgeKeys, err := edgeLinkVRFKeys(pinDir)
+	if err != nil {
+		slog.Error("GC: failed to read edge attachment links for eBPF vrf_table sweep", "err", err)
+		result.Errors++
+		return result
 	}
+	for key := range edgeKeys {
+		live[key] = struct{}{}
+	}
+
+	repairVRFRows(reg.VRF, nodeName, liveCRDNames, existingRows, &result)
 
 	removed, err := reg.VRF.Reconcile(live, cutoff)
 	for _, e := range removed {
@@ -641,7 +887,146 @@ func SweepEBPFVRFTable(ctx context.Context, k8s client.Client, namespace, nodeNa
 		result.Errors++
 	}
 
+	// vpc_attribution_table shares vrf_table's exact (Block, Argument) key
+	// and lifecycle (see its own doc comment in usid.c), so it reconciles
+	// against the same live set and cutoff captured above. A missing row is
+	// rebuilt by RepairAttachmentDatapath, not here; until then it reports as
+	// unattributed (internal/plumbing/ebpf/metrics).
+	attrRemoved, attrErr := reg.VPCAttribution.Reconcile(live, cutoff)
+	for _, e := range attrRemoved {
+		slog.Info("GC: removed stale eBPF vpc_attribution_table entry", "block", e.Block, "argument", e.Argument)
+	}
+	result.EBPFVPCAttributionEntriesRemoved = len(attrRemoved)
+	if attrErr != nil {
+		slog.Error("GC: errors while reconciling eBPF vpc_attribution_table", "err", attrErr)
+		result.Errors++
+	}
+
+	// Last, once the entries of VPCs gone from the node are removed above, so
+	// their table IDs can be released on this same pass.
+	instNames := make(map[string]struct{}, len(liveCRDNames))
+	for _, name := range liveCRDNames {
+		instNames[name] = struct{}{}
+	}
+	sweepVRFTableState(reg.VRF, pinDir, nodeName, instNames, &result)
+
 	return result
+}
+
+// repairVRFRows registers the vrf_table entry each live BGPVRFInstance in
+// liveCRDNames expects but vrf_table lacks. A reload that changes vrf_table's
+// layout recreates it empty, and CNI ADD never re-registers an attachment that
+// already succeeded. RepairAttachmentDatapath, started on the same tick,
+// rebuilds them from each attachment's interface; this covers a VRF it
+// skipped, such as one whose attachment interface is mid-replacement.
+//
+// It also rewrites an entry whose table ID is not its kernel VRF's: the VRF
+// was recreated on another table with no CNI ADD to re-register it, and the
+// datapath would otherwise route the VPC through a table another VPC can be
+// given (#1270). The egress kind the CNI wrote is kept.
+func repairVRFRows(table *usidmap.VRFTable, nodeName string, liveCRDNames map[usidmap.VRFKey]string,
+	existingRows map[usidmap.VRFKey]usidmap.VRFEntry, result *CleanupResult) {
+	if len(liveCRDNames) == 0 {
+		return
+	}
+	kernel, err := listKernelVRFs()
+	if err != nil {
+		slog.Error("GC: failed to list kernel VRFs while repairing eBPF vrf_table entries", "err", err)
+		result.Errors++
+		return
+	}
+	for key, instName := range liveCRDNames {
+		vrfTableID, egressKind, ok := kernel.resolve(nodeName, instName)
+		if !ok {
+			// No matching kernel VRF interface right now, because teardown is
+			// in flight or the CNI ADD that creates it has not run. Nothing
+			// to repopulate from this tick.
+			continue
+		}
+		row, present := existingRows[key]
+		switch {
+		case !present:
+			if err := table.Register(key.Block, key.Argument, vrfTableID, egressKind); err != nil {
+				slog.Error("GC: failed to repair missing eBPF vrf_table entry",
+					"vrfInstance", instName, "block", key.Block, "argument", key.Argument, "err", err)
+				result.Errors++
+				continue
+			}
+			slog.Info("GC: repaired missing eBPF vrf_table entry",
+				"vrfInstance", instName, "block", key.Block, "argument", key.Argument,
+				"vrfTableID", vrfTableID, "egressKind", egressKind)
+			result.EBPFVRFEntriesRegistered++
+		case row.VRFTableID != vrfTableID:
+			if err := table.Register(key.Block, key.Argument, vrfTableID, row.EgressKind); err != nil {
+				slog.Error("GC: failed to rewrite eBPF vrf_table entry with a stale table ID",
+					"vrfInstance", instName, "block", key.Block, "argument", key.Argument, "err", err)
+				result.Errors++
+				continue
+			}
+			slog.Warn("GC: rewrote eBPF vrf_table entry with a stale table ID",
+				"vrfInstance", instName, "block", key.Block, "argument", key.Argument,
+				"from", row.VRFTableID, "to", vrfTableID)
+			result.EBPFVRFEntriesRewritten++
+		}
+	}
+}
+
+// instanceVPC returns the VPC of the kernel VRF among links that the
+// BGPVRFInstance named instName serves on nodeName, in either CRD name form,
+// or "" when none does.
+func instanceVPC(links []*netlink.Vrf, nodeName, instName string) string {
+	for _, link := range links {
+		vpc, ok := vpcFromVRFName(link.Name)
+		if !ok {
+			continue
+		}
+		for _, key := range vpcKeys(vpc) {
+			if key+"-"+nodeName == instName {
+				return vpc
+			}
+		}
+	}
+	return ""
+}
+
+// lockedDeleteTimeout bounds a Kubernetes delete GC makes while holding the
+// node's VRF lock, so a slow API server cannot hold up CNI ADDs for long.
+const lockedDeleteTimeout = 10 * time.Second
+
+// vrfLockedFn runs a function under the VRF lock; a variable so unprivileged
+// tests, which cannot create the node-wide lock file, can run without it.
+var vrfLockedFn = vrf.Locked
+
+// listEdgeLinksFn lists the host links galactic-edge stamped for its
+// attachments; a variable so tests can substitute fabricated links.
+var listEdgeLinksFn = hostattach.ListHost
+
+// edgeLinkVRFKeys returns the vrf_table key each Galactic Edge host link on
+// the node resolves to through its ifindex_vrf_table row.
+func edgeLinkVRFKeys(pinDir string) (map[usidmap.VRFKey]struct{}, error) {
+	links, err := listEdgeLinksFn()
+	if err != nil {
+		return nil, err
+	}
+	keys := map[usidmap.VRFKey]struct{}{}
+	if len(links) == 0 {
+		return keys, nil
+	}
+	table, closer, err := ifindexvrfmap.OpenPinned(pinDir)
+	if err != nil {
+		return nil, fmt.Errorf("open pinned eBPF ifindex_vrf_table: %w", err)
+	}
+	defer func() { _ = closer.Close() }()
+	for _, l := range links {
+		entry, ok, err := table.Get(uint32(l.HostIndex))
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			keys[usidmap.VRFKey{Block: entry.Block, Argument: entry.Argument}] = struct{}{}
+		}
+	}
+	return keys, nil
 }
 
 // listVRFLinksFn and listAllLinksFn indirect the netlink calls
@@ -649,7 +1034,7 @@ func SweepEBPFVRFTable(ctx context.Context, k8s client.Client, namespace, nodeNa
 // needing no real VRF interface or CAP_NET_ADMIN.
 var (
 	listVRFLinksFn = vrf.ListVRFLinks
-	listAllLinksFn = netlink.LinkList
+	listAllLinksFn = nldump.LinkList
 )
 
 // resolveVRFKernelState recovers the Linux VRF routing table ID and egress
@@ -675,13 +1060,42 @@ var (
 // yet falls back to EgressKindVeth, the common case and vrf_table's zero
 // value.
 func resolveVRFKernelState(nodeName, instName string) (vrfTableID uint32, egressKind uint32, ok bool, err error) {
-	links, err := listVRFLinksFn()
+	kernel, err := listKernelVRFs()
 	if err != nil {
-		return 0, 0, false, fmt.Errorf("list kernel VRF interfaces: %w", err)
+		return 0, 0, false, err
 	}
+	vrfTableID, egressKind, ok = kernel.resolve(nodeName, instName)
+	return vrfTableID, egressKind, ok, nil
+}
 
+// kernelVRFs is one listing of the node's kernel VRF interfaces and of every
+// link, so that resolving many BGPVRFInstances costs two link dumps rather
+// than two each.
+type kernelVRFs struct {
+	vrfs []*netlink.Vrf
+	all  []netlink.Link
+}
+
+// listKernelVRFs lists the node's kernel VRF interfaces and every link.
+func listKernelVRFs() (kernelVRFs, error) {
+	vrfs, err := listVRFLinksFn()
+	if err != nil {
+		return kernelVRFs{}, fmt.Errorf("list kernel VRF interfaces: %w", err)
+	}
+	if len(vrfs) == 0 {
+		return kernelVRFs{}, nil
+	}
+	all, err := listAllLinksFn()
+	if err != nil {
+		return kernelVRFs{}, fmt.Errorf("list kernel interfaces: %w", err)
+	}
+	return kernelVRFs{vrfs: vrfs, all: all}, nil
+}
+
+// resolve is resolveVRFKernelState against this listing.
+func (k kernelVRFs) resolve(nodeName, instName string) (vrfTableID uint32, egressKind uint32, ok bool) {
 	var match *netlink.Vrf
-	for _, link := range links {
+	for _, link := range k.vrfs {
 		vpc, vpcOK := parseVRFName(link.Name)
 		if !vpcOK {
 			continue
@@ -697,15 +1111,11 @@ func resolveVRFKernelState(nodeName, instName string) (vrfTableID uint32, egress
 		}
 	}
 	if match == nil {
-		return 0, 0, false, nil
+		return 0, 0, false
 	}
 
 	kind := usidmap.EgressKindVeth
-	allLinks, err := listAllLinksFn()
-	if err != nil {
-		return 0, 0, false, fmt.Errorf("list kernel interfaces: %w", err)
-	}
-	for _, l := range allLinks {
+	for _, l := range k.all {
 		if l.Attrs().MasterIndex != match.Attrs().Index {
 			continue
 		}
@@ -715,7 +1125,7 @@ func resolveVRFKernelState(nodeName, instName string) (vrfTableID uint32, egress
 		break
 	}
 
-	return match.Table, kind, true, nil
+	return match.Table, kind, true
 }
 
 // SweepEBPFNPTv6Table reconciles the eBPF nptv6_table map against the NPTv6
@@ -849,38 +1259,44 @@ func buildNPTv6Mapping(spec *bgpv1alpha1.NPTv6Spec) (nptv6.Mapping, error) {
 
 // RunGC performs a full garbage collection pass, removing orphaned BGP CRDs
 // and orphaned VRF interfaces, and returns a summary of what it cleaned up.
-// nodeName scopes the pass to CRDs owned by this node's BGPRouters.
-func RunGC(ctx context.Context, k8s client.Client, namespace, nodeName string) CleanupResult {
+// nodeName scopes the pass to CRDs owned by this node's BGPRouters, and edge,
+// which must not be nil, keeps it off every VPC a Galactic Edge attachment
+// uses on this node.
+func RunGC(ctx context.Context, k8s client.Client, namespace, nodeName string, edge EdgeUsers) CleanupResult {
 	var result CleanupResult
+	edge = &passEdgeUsers{EdgeUsers: edge}
 
 	// Phase 1: Remove orphaned BGP CRDs.
-	orphans, err := CollectOrphanedCRDs(ctx, k8s, namespace, nodeName)
+	orphans, err := CollectOrphanedCRDs(ctx, k8s, namespace, nodeName, edge)
 	if err != nil {
 		slog.Error("GC: failed to collect orphaned CRDs", "err", err)
 		result.Errors++
-	} else if len(orphans) > 0 {
+	}
+	if len(orphans) > 0 {
 		slog.Info("GC: found orphaned CRDs", "count", len(orphans))
-		crResult := RemoveOrphanedCRDs(ctx, k8s, orphans)
+		crResult := RemoveOrphanedCRDs(ctx, k8s, orphans, edge)
 		result.OrphanedCRDsRemoved += crResult.OrphanedCRDsRemoved
+		result.HostLinksRemoved += crResult.HostLinksRemoved
 		result.Errors += crResult.Errors
 	}
 
 	// Phase 2: Remove orphaned VRF interfaces.
-	orphanedVRFs, err := CollectOrphanedVRFs(ctx, k8s, namespace, nodeName)
+	orphanedVRFs, err := CollectOrphanedVRFs(ctx, k8s, namespace, nodeName, edge)
 	if err != nil {
 		slog.Error("GC: failed to collect orphaned VRFs", "err", err)
 		result.Errors++
 	} else if len(orphanedVRFs) > 0 {
 		slog.Info("GC: found orphaned VRFs", "count", len(orphanedVRFs))
-		vrfResult := RemoveOrphanedVRFs(orphanedVRFs)
+		vrfResult := RemoveOrphanedVRFs(ctx, orphanedVRFs, edge)
 		result.OrphanedVRFsRemoved += vrfResult.OrphanedVRFsRemoved
 		result.Errors += vrfResult.Errors
 	}
 
-	if result.OrphanedCRDsRemoved > 0 || result.OrphanedVRFsRemoved > 0 {
+	if result.OrphanedCRDsRemoved > 0 || result.OrphanedVRFsRemoved > 0 || result.HostLinksRemoved > 0 {
 		slog.Info("GC: cleanup complete",
 			"crdsRemoved", result.OrphanedCRDsRemoved,
 			"vrfsRemoved", result.OrphanedVRFsRemoved,
+			"hostLinksRemoved", result.HostLinksRemoved,
 			"errors", result.Errors)
 	}
 
@@ -928,12 +1344,6 @@ func parseVRFName(name string) (vpc string, ok bool) {
 // both the current per-VPC name and the legacy pre-rename name. Both carry the
 // same base62 VPC in the same leading position, so a legacy VRF resolves to
 // exactly the VPC its BGPAdvertisements are named after.
-//
-// Only CollectOrphanedVRFs uses this. RemoveOrphanedVRFs keeps parseVRFName,
-// because it deletes through vrf.Delete, which rebuilds the current interface
-// name from the VPC and would silently no-op against a legacy interface.
-// Leaving a legacy name unresolved there routes it into the by-name fallback,
-// which deletes the interface actually observed.
 func vpcFromVRFName(name string) (vpc string, ok bool) {
 	if vpc, ok := parseVRFName(name); ok {
 		return vpc, true

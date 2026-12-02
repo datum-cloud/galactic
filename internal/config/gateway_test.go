@@ -7,6 +7,8 @@ package config
 import (
 	"strings"
 	"testing"
+
+	"github.com/spf13/pflag"
 )
 
 const (
@@ -76,9 +78,11 @@ func TestGatewayConfigValidate(t *testing.T) {
 			wantErr: "public interface is required",
 		},
 		{
-			name:    "missing srv6 address",
+			// #707: left unset, the address is derived from this node's
+			// BGPRouter at startup, so Validate has nothing to reject.
+			name:    "missing srv6 address is derived",
 			envVars: map[string]string{EnvGatewayNodeName: testGatewayNodeName, EnvGatewayPublicInterface: testGatewayIface},
-			wantErr: "SRv6 address is required",
+			wantErr: "",
 		},
 		{
 			name: "unparseable srv6 address",
@@ -152,6 +156,193 @@ func TestGatewayConfigValidate(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Errorf("Validate() = %q, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestGatewayConfigXDPAttach covers the attach mode: dispatch unless set,
+// direct when asked for, and anything else refused at startup.
+func TestGatewayConfigXDPAttach(t *testing.T) {
+	tests := []struct {
+		value   string
+		want    string
+		wantErr bool
+	}{
+		{want: GatewayXDPAttachDispatch},
+		{value: GatewayXDPAttachDirect, want: GatewayXDPAttachDirect},
+		{value: "chain", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.value, func(t *testing.T) {
+			t.Setenv(EnvGatewayNodeName, testEnvNode)
+			t.Setenv(EnvGatewayPublicInterface, testGatewayIface)
+			t.Setenv(EnvGatewaySRv6Address, testGatewaySRv6)
+			if tt.value != "" {
+				t.Setenv(EnvGatewayXDPAttach, tt.value)
+			}
+			cfg := NewGatewayConfig()
+			err := cfg.Validate()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Validate() = %v, wantErr %v", err, tt.wantErr)
+			}
+			if !tt.wantErr && cfg.XDPAttach != tt.want {
+				t.Errorf("XDPAttach = %q, want %q", cfg.XDPAttach, tt.want)
+			}
+		})
+	}
+}
+
+// TestGatewayConfigDisabledNeedsNoInterface: a node with its datapath off has
+// nothing to attach, so it starts without a public interface or SRv6 address.
+func TestGatewayConfigDisabledNeedsNoInterface(t *testing.T) {
+	t.Setenv(EnvGatewayNodeName, testEnvNode)
+	t.Setenv(EnvGatewayDatapathEnabled, "false")
+	cfg := NewGatewayConfig()
+	if cfg.DatapathEnabled {
+		t.Fatal("DatapathEnabled = true with the env set to false")
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("Validate() = %v for a disabled datapath with no interface", err)
+	}
+
+	t.Setenv(EnvGatewayDatapathEnabled, "true")
+	if err := NewGatewayConfig().Validate(); err == nil {
+		t.Error("Validate() = nil for an enabled datapath with no public interface")
+	}
+}
+
+func TestGatewayConfigProcSysPath(t *testing.T) {
+	if got := NewGatewayConfig().ProcSysPath; got != DefaultProcSysPath {
+		t.Errorf("default ProcSysPath = %q, want %q", got, DefaultProcSysPath)
+	}
+	t.Setenv(EnvGatewayProcSysPath, testHostProcSys)
+	if got := NewGatewayConfig().ProcSysPath; got != testHostProcSys {
+		t.Errorf("ProcSysPath = %q with %s set, want %s", got, EnvGatewayProcSysPath, testHostProcSys)
+	}
+}
+
+// TestGatewayConfigIPv4VIPs covers the IPv4 VIP switch: off by default, on
+// from the environment, and on from the flag over the environment.
+func TestGatewayConfigIPv4VIPs(t *testing.T) {
+	if NewGatewayConfig().IPv4VIPs {
+		t.Error("IPv4VIPs = true by default, want false")
+	}
+	t.Setenv(EnvGatewayIPv4VIPs, "true")
+	if !NewGatewayConfig().IPv4VIPs {
+		t.Error("IPv4VIPs = false with the env set to true")
+	}
+
+	t.Setenv(EnvGatewayIPv4VIPs, "false")
+	cfg := NewGatewayConfig()
+	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	flags.Bool("gateway-ipv4-vips", false, "")
+	if err := flags.Parse([]string{"--gateway-ipv4-vips=true"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg.BindFlags(flags)
+	if !cfg.IPv4VIPs {
+		t.Error("IPv4VIPs = false with the flag set to true over the env")
+	}
+}
+
+// TestGatewayConfigBackendHealth covers the backend health switch: off by
+// default, on from the environment, and on from the flag over the
+// environment.
+func TestGatewayConfigBackendHealth(t *testing.T) {
+	if NewGatewayConfig().BackendHealth {
+		t.Error("BackendHealth = true by default, want false")
+	}
+	t.Setenv(EnvGatewayBackendHealth, "true")
+	if !NewGatewayConfig().BackendHealth {
+		t.Error("BackendHealth = false with the env set to true")
+	}
+
+	t.Setenv(EnvGatewayBackendHealth, "false")
+	cfg := NewGatewayConfig()
+	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	flags.Bool("gateway-backend-health", false, "")
+	if err := flags.Parse([]string{"--gateway-backend-health=true"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg.BindFlags(flags)
+	if !cfg.BackendHealth {
+		t.Error("BackendHealth = false with the flag set to true over the env")
+	}
+}
+
+// TestGatewayConfigLocalDelivery covers the local delivery switch: off by
+// default, on from the environment, and on from the flag over the
+// environment.
+func TestGatewayConfigLocalDelivery(t *testing.T) {
+	if NewGatewayConfig().LocalDelivery {
+		t.Error("LocalDelivery = true by default, want false")
+	}
+	t.Setenv(EnvGatewayLocalDelivery, "true")
+	if !NewGatewayConfig().LocalDelivery {
+		t.Error("LocalDelivery = false with the env set to true")
+	}
+
+	t.Setenv(EnvGatewayLocalDelivery, "false")
+	cfg := NewGatewayConfig()
+	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	flags.Bool("gateway-local-delivery", false, "")
+	if err := flags.Parse([]string{"--gateway-local-delivery=true"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg.BindFlags(flags)
+	if !cfg.LocalDelivery {
+		t.Error("LocalDelivery = false with the flag set to true over the env")
+	}
+}
+
+func TestGatewayConfigProjectServices(t *testing.T) {
+	t.Setenv(EnvGatewayNodeName, testGatewayNodeName)
+	t.Setenv(EnvGatewayDatapathEnabled, "false")
+	cfg := NewGatewayConfig()
+	if cfg.ProjectServices {
+		t.Error("ProjectServices = true by default, want false")
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate with project services off: %v", err)
+	}
+
+	tests := []struct {
+		name      string
+		namespace string
+		prefixes  string
+		wantErr   string
+	}{
+		{name: "no namespace", prefixes: "2001:db8:5::/64", wantErr: EnvGatewayNamespace},
+		{name: "no prefixes", namespace: DefaultNamespace, wantErr: EnvGatewayProjectVIPPrefixes},
+		{name: "bad prefix", namespace: DefaultNamespace, prefixes: "2001:db8:5::", wantErr: "not a valid prefix"},
+		{name: "every address", namespace: DefaultNamespace, prefixes: "::/0", wantErr: "covers every address"},
+		{name: "valid", namespace: DefaultNamespace, prefixes: "2001:db8:5::1/64, 192.0.2.0/24"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(EnvGatewayProjectServices, "true")
+			t.Setenv(EnvGatewayNamespace, tt.namespace)
+			t.Setenv(EnvGatewayProjectVIPPrefixes, tt.prefixes)
+			cfg := NewGatewayConfig()
+			err := cfg.Validate()
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Validate = %v, want an error naming %s", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Validate: %v", err)
+			}
+			want := []string{"2001:db8:5::/64", "192.0.2.0/24"}
+			if len(cfg.ProjectVIPPrefixes) != len(want) {
+				t.Fatalf("ProjectVIPPrefixes = %v, want %v", cfg.ProjectVIPPrefixes, want)
+			}
+			for i, p := range cfg.ProjectVIPPrefixes {
+				if p.String() != want[i] {
+					t.Errorf("ProjectVIPPrefixes[%d] = %s, want %s", i, p, want[i])
+				}
 			}
 		})
 	}

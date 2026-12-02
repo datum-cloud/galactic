@@ -1,15 +1,18 @@
-# The edge XDP NAT+LB gateway control plane's own RBAC. This ClusterRole
-# covers only what NetworkGatewayReconciler/NetworkRuleReconciler
+# The edge XDP DSR load-balancer control plane's own RBAC. This ClusterRole
+# covers only what NetworkGatewayReconciler/NetworkServiceReconciler
 # (internal/controller/networkgateway_controller.go,
-# internal/controller/networkrule_controller.go) actually touch.
+# internal/controller/networkservice_controller.go) actually touch.
 #
 # bgprouters (get/list/watch) is included even though neither reconciler
 # imports internal/runtime or internal/reconcile (this binary needs no
 # BGP client of its own): internal/controller/usidresolver.go's
 # buildBackendSIDIndex lists BGPRouter CRDs directly
-# (alongside BGPAdvertisement) to resolve a NetworkRule backend's SRv6
+# (alongside BGPAdvertisement) to resolve a NetworkService backend's SRv6
 # uSID. "No BGP client" and "no BGPRouter read access needed" are
-# different claims — only the first is true.
+# different claims — only the first is true. cmd/galactic-gateway's
+# resolveEncapSource also lists BGPRouters cluster-wide at startup, to derive
+# this node's SRv6 encapsulation source when
+# GALACTIC_GATEWAY_SRV6_ADDRESS is unset.
 #
 # galactic-gateway is a single-container pod (config/galactic-gateway/base/
 # daemonset.yaml) -- galactic-router runs alongside it on edge nodes as its
@@ -21,26 +24,28 @@ kind: ClusterRole
 metadata:
   name: galactic-gateway
 rules:
-  - apiGroups: ["network.datumapis.com"]
+  - apiGroups: ["galactic.datumapis.com"]
     resources:
       - networkgateways
-      - networkrules
+      - networkservices
+      - networkserviceaddresses
     verbs: ["get", "list", "watch", "update", "patch"]
-  - apiGroups: ["network.datumapis.com"]
+  - apiGroups: ["galactic.datumapis.com"]
     resources:
       - networkgateways/status
-      - networkrules/status
+      - networkservices/status
+      - networkserviceaddresses/status
     verbs: ["get", "update", "patch"]
   # Full CRUD: NetworkGatewayReconciler creates one BGPAdvertisement per VIP
-  # address family per NetworkRule it serves plus one for its own
-  # SRv6Address, and NetworkRuleReconciler deletes them on rule teardown
+  # address family per NetworkService it serves plus one for its own
+  # SRv6Address, and NetworkServiceReconciler deletes them on rule teardown
   # (internal/controller/networkgateway_controller.go,
-  # internal/controller/networkrule_controller.go).
-  - apiGroups: ["network.datumapis.com"]
+  # internal/controller/networkservice_controller.go).
+  - apiGroups: ["galactic.datumapis.com"]
     resources:
       - bgpadvertisements
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  - apiGroups: ["network.datumapis.com"]
+  - apiGroups: ["galactic.datumapis.com"]
     resources:
       - bgprouters
     verbs: ["get", "list", "watch"]
@@ -55,9 +60,44 @@ rules:
   # BGPVRFInstance -- found live as the manager never finishing
   # WaitForCacheSync (no controller ever started reconciling, silently,
   # behind a "bgpvrfinstances ... is forbidden" reflector error loop).
-  - apiGroups: ["network.datumapis.com"]
+  - apiGroups: ["galactic.datumapis.com"]
     resources:
       - bgpvrfinstances
+    verbs: ["get", "list", "watch"]
+  # A NetworkService's backends are the VPCAttachments its backendSelector
+  # picks, read cluster-wide since they live in tenant namespaces, and
+  # watched so a backend appearing, moving node or changing address
+  # reconverges the rule.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - vpcattachments
+    verbs: ["get", "list", "watch"]
+  # A listener NetworkService's backends are its EdgeListener's serving
+  # backends, read from the listener's status and watched so a backend that
+  # stops serving leaves the Maglev table. A gateway skips the watch when
+  # the API server does not serve EdgeListener.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - edgelisteners
+    verbs: ["get", "list", "watch"]
+  # With GALACTIC_GATEWAY_PROJECT_SERVICES on, a NetworkService in a project
+  # namespace is accepted only when a VPC in that namespace carries its
+  # vpcRef, so the gateway reads VPCs and re-checks its services when one
+  # changes. A gateway with the switch on and no watch here fails startup.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - vpcs
+    verbs: ["get", "list", "watch"]
+  # With GALACTIC_GATEWAY_IPV4_VIPS on, a rule's IPv4 VIP is load-balanced
+  # only over backends whose ServiceVIPBinding (written by galactic-router on
+  # the backend's node) reports Bound, and advertised only while one does, so
+  # the reconciler reads and watches them, as it does for shared address and
+  # port range rules whatever the switch says. Read-only: the gateway never
+  # writes a binding. Without list and watch here, the gateway fails startup
+  # naming the missing access.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - servicevipbindings
     verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

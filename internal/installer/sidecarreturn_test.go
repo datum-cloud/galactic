@@ -8,17 +8,22 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/crdnames"
+	"go.datum.net/galactic/internal/plumbing/ebpf/ifindexvrfmap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/uformat"
-	bgpv1alpha1 "go.datum.net/network/api/v1alpha1"
+	"go.datum.net/galactic/internal/plumbing/vrf"
 )
 
 const (
@@ -28,7 +33,9 @@ const (
 
 // newAdvClient builds a fake client holding advertisements, so endpoint
 // selection can be exercised without an API server. The counterpart to
-// locatorroute_test.go's newRouterClient, which holds BGPRouters.
+// locatorroute_test.go's newRouterClient, which holds BGPRouters. Each
+// advertisement's router is added too, named after and targeting its node,
+// since advertisements reach a node only through a router targeting it.
 func newAdvClient(t *testing.T, advs ...*bgpv1alpha1.BGPAdvertisement) client.Client {
 	t.Helper()
 	s := runtime.NewScheme()
@@ -36,8 +43,15 @@ func newAdvClient(t *testing.T, advs ...*bgpv1alpha1.BGPAdvertisement) client.Cl
 		t.Fatalf("AddToScheme: %v", err)
 	}
 	b := fake.NewClientBuilder().WithScheme(s)
+	routers := make(map[string]bool)
 	for _, a := range advs {
 		b = b.WithObjects(a)
+		if name := a.Spec.RouterRef.Name; !routers[name] {
+			routers[name] = true
+			r := router(name, testLocator, 1)
+			r.Name = name
+			b = b.WithObjects(r)
+		}
 	}
 	return b.Build()
 }
@@ -109,8 +123,8 @@ func TestIsIngressAdvertisementName(t *testing.T) {
 		},
 		{
 			name:    "sidecar advertisement on a single-word node",
-			advName: crdnames.BGPAdvertisementName("2", crdnames.IngressAttachment, "eris-giune"),
-			node:    "eris-giune", want: true,
+			advName: crdnames.BGPAdvertisementName("2", crdnames.IngressAttachment, "gateway-node"),
+			node:    "gateway-node", want: true,
 		},
 		// A pod's own advertisement: identical shape, different segment.
 		{
@@ -121,7 +135,7 @@ func TestIsIngressAdvertisementName(t *testing.T) {
 		// The same sidecar advertisement, but originated by another node.
 		{
 			name:    "another node's sidecar advertisement",
-			advName: crdnames.BGPAdvertisementName("2", crdnames.IngressAttachment, "eris-giune"),
+			advName: crdnames.BGPAdvertisementName("2", crdnames.IngressAttachment, "gateway-node"),
 			node:    testSidecarNode, want: false,
 		},
 		{name: "empty", advName: "", node: testSidecarNode, want: false},
@@ -155,6 +169,20 @@ func TestSidecarReturnTableID_StaysInTheReservedRange(t *testing.T) {
 			t.Errorf("sidecarReturnTableID(%d) = %d, outside the reserved range [%d,%d]",
 				vrfID, got, sidecarReturnTableBase, sidecarReturnTableMax)
 		}
+	}
+}
+
+// TestSidecarReturnTableRange_SitsBetweenVRFRanges checks that the return-path
+// tables, which live in the host namespace, overlap neither the host's tenant
+// VRF tables nor the ingress sidecar's.
+func TestSidecarReturnTableRange_SitsBetweenVRFRanges(t *testing.T) {
+	if sidecarReturnTableBase <= vrf.HostTableIDMax {
+		t.Errorf("sidecarReturnTableBase %#x overlaps host VRF tables up to %#x",
+			sidecarReturnTableBase, vrf.HostTableIDMax)
+	}
+	if sidecarReturnTableMax >= vrf.SidecarTableIDBase {
+		t.Errorf("sidecarReturnTableMax %#x reaches the sidecar's VRF tables from %#x",
+			sidecarReturnTableMax, vrf.SidecarTableIDBase)
 	}
 }
 
@@ -212,6 +240,14 @@ func TestStaleSidecarReturnRoute(t *testing.T) {
 		{"a tenant VRF table", returnRoute(testSidecarAddr+"/128", 1), false},
 		{"just below the range", returnRoute(testSidecarAddr+"/128", sidecarReturnTableBase-1), false},
 		{"just above the range", returnRoute(testSidecarAddr+"/128", sidecarReturnTableMax+1), false},
+		// vrf.Add's catch-all, which stops tenant traffic falling through to
+		// the main table. Deleting it would reopen that leak.
+		{"a tenant VRF's unreachable default", netlink.Route{
+			Dst:      &net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)},
+			Table:    1,
+			Type:     unix.RTN_UNREACHABLE,
+			Priority: vrf.UnreachableDefaultMetric,
+		}, false},
 
 		{"no destination", netlink.Route{Table: int(table)}, false},
 	} {
@@ -221,6 +257,22 @@ func TestStaleSidecarReturnRoute(t *testing.T) {
 					tc.route.Dst, tc.route.Table, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestStaleSidecarReturnInfra: only a host interface no advertisement names
+// loses its infra row. The ingress sidecar's own veth peers, at and above
+// SidecarIfindexBase, are its rows and are never selected.
+func TestStaleSidecarReturnInfra(t *testing.T) {
+	base := ifindexvrfmap.SidecarIfindexBase
+	rows := []uint32{24, 31, base - 1, base, ifindexvrfmap.SidecarIfindex(7)}
+	got := staleSidecarReturnInfra(rows, map[uint32]bool{24: true})
+	want := []uint32{31, base - 1}
+	if !slices.Equal(got, want) {
+		t.Errorf("staleSidecarReturnInfra = %v, want %v", got, want)
+	}
+	if got := staleSidecarReturnInfra(nil, nil); len(got) != 0 {
+		t.Errorf("no rows: got %v, want none", got)
 	}
 }
 
@@ -280,7 +332,7 @@ func TestSidecarGatewayEndpoints_IgnoresPodAdvertisements(t *testing.T) {
 // this node's return path at an address that lives somewhere else.
 func TestSidecarGatewayEndpoints_IgnoresOtherNodes(t *testing.T) {
 	c := newAdvClient(t,
-		gatewayAdv("2", "eris-giune", "fd30:e2e:af7::1/128", 1),
+		gatewayAdv("2", "gateway-node", "fd30:e2e:af7::1/128", 1),
 		gatewayAdv("2", testSidecarNode, testSidecarAddr+"/128", 1),
 	)
 	got, err := sidecarGatewayEndpoints(context.Background(), c, testNamespace, testSidecarNode)
@@ -328,8 +380,8 @@ func TestNodeLocatorIdentity_DecodesBlockAndNodeID(t *testing.T) {
 	if !ok {
 		t.Fatal("nodeLocatorIdentity() ok = false, want a configured identity")
 	}
-	if block != 0x2607ed408002 {
-		t.Errorf("block = %#x, want 0x2607ed408002", block)
+	if block != 0x20010db88002 {
+		t.Errorf("block = %#x, want 0x20010db88002", block)
 	}
 	if nodeID != 6 {
 		t.Errorf("nodeID = %d, want 6", nodeID)
@@ -494,7 +546,7 @@ func TestSidecarGatewayEndpoints_CarriesEntryPoint(t *testing.T) {
 func TestEnsureSidecarReturnPath_NoAdvertisementsIsQuiet(t *testing.T) {
 	c := newAdvClient(t)
 	if err := ensureSidecarReturnPath(
-		context.Background(), c, testNamespace, testSidecarNode); err != nil {
+		context.Background(), c, testNamespace, testSidecarNode, nil, time.Now); err != nil {
 		t.Errorf("ensureSidecarReturnPath() error = %v, want nil", err)
 	}
 }

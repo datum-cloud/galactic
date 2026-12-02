@@ -1,19 +1,6 @@
 frr defaults traditional
-hostname iad-fabric-rr
+hostname iad-worker3-fabric
 log syslog informational
-
-interface lo
- ip address 10.255.255.4/32
- # /128 provides the reachable address every galactic-router in the lab
- # opens its EVPN session to (fc00:0:8::1 port 1790). This node is the
- # single route reflector for all three clusters.
- ipv6 address fc00:0:8::1/128
-!
-interface eth1
- description iad-worker2-facing (site edge node)
- ip address 10.1.31.2/24
- ipv6 address 2001:db8:1:31::2/64
-!
 
 ipv6 route fc00:0:8::/48 Null0
 !
@@ -52,6 +39,30 @@ router bgp 65000
   neighbor 10.1.31.1 allowas-in 1
   network 10.255.255.4/32
  exit-address-family
+ # Streams this node's underlay BGP to the lab's BMP collector on
+ # iad-worker3 (resources/bmp-collector/iad/): each peer's Adj-RIB-In before
+ # import policy (what it sent) and the Loc-RIB (what was selected), for
+ # both families, plus Peer Up/Down with the reason and any NOTIFICATION.
+ # FRR has no Adj-RIB-Out monitoring. source-interface lo is required: the
+ # collector is reached over the underlay, which carries loopbacks but not
+ # link subnets, so a session sourced from the outgoing link's address
+ # never gets a reply.
+ bmp targets collector
+  bmp connect fc00:0:8::1 port 5000 min-retry 1000 max-retry 30000 source-interface lo
+  bmp monitor ipv4 unicast pre-policy
+  bmp monitor ipv4 unicast loc-rib
+  bmp monitor ipv6 unicast pre-policy
+  bmp monitor ipv6 unicast loc-rib
+  bmp stats interval 60000
+ exit
+ # The fabric-api sidecar's search index, on this node's loopback: bgpd
+ # streams its selected routes (Loc-RIB) to it, and AS-path and community
+ # searches run against that copy instead of scanning bgpd's table.
+ bmp targets fabric-api
+  bmp connect 127.0.0.1 port 9348 min-retry 1000 max-retry 10000
+  bmp monitor ipv4 unicast loc-rib
+  bmp monitor ipv6 unicast loc-rib
+ exit
 
 ip forwarding
 ipv6 forwarding

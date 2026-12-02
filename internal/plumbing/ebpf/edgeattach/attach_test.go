@@ -7,6 +7,7 @@ package edgeattach
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,6 +20,7 @@ import (
 
 	"go.datum.net/galactic/internal/plumbing/bond"
 	"go.datum.net/galactic/internal/plumbing/ebpf/edgeprog"
+	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
 )
 
 func requireRoot(t *testing.T) {
@@ -40,7 +42,7 @@ func TestLoad_PreflightBlocksLoad(t *testing.T) {
 
 	pinDir := filepath.Join(t.TempDir(), "does-not-exist", "galactic-edge")
 
-	objs, err := Load(pinDir)
+	objs, err := Load(pinDir, nil)
 	if err == nil {
 		t.Fatal("Load() error = nil, want a preflight failure")
 	}
@@ -58,7 +60,7 @@ func TestLoad_PreflightBlocksLoad(t *testing.T) {
 // TestAttach_NilProgramIsError covers Attach's defensive nil-program
 // guard directly, without needing root.
 func TestAttach_NilProgramIsError(t *testing.T) {
-	if _, err := Attach(nil, []string{"eth0"}); err == nil {
+	if _, err := Attach(nil, []string{"eth0"}, xdpmode.Native); err == nil {
 		t.Error("Attach(nil program, ...) error = nil, want an error")
 	}
 }
@@ -66,7 +68,7 @@ func TestAttach_NilProgramIsError(t *testing.T) {
 // TestAttach_NoInterfacesIsError covers Attach's defensive empty-slice
 // guard directly, without needing root or a real program.
 func TestAttach_NoInterfacesIsError(t *testing.T) {
-	if _, err := Attach(&ebpf.Program{}, nil); err == nil {
+	if _, err := Attach(&ebpf.Program{}, nil, xdpmode.Native); err == nil {
 		t.Error("Attach(program, nil) error = nil, want an error")
 	}
 }
@@ -99,7 +101,7 @@ func TestResolveTargets(t *testing.T) {
 		nonBondName = "eth0"
 		bondName    = "bond0"
 		bondIndex   = 10
-		slave1      = "enp3s0f1"
+		slave1      = "ens1"
 		slave2      = "eno2"
 	)
 
@@ -240,13 +242,13 @@ func TestLoadAttach_SurvivesRestartWithMapsIntact(t *testing.T) {
 	// --- pre-restart: first load, attach, and populate a map entry. ---
 	var firstLink interface{ Close() error }
 	err = nsObj.Do(func(_ ns.NetNS) error {
-		objs, err := Load(pinDir)
+		objs, err := Load(pinDir, nil)
 		if err != nil {
 			return fmt.Errorf("load: %w", err)
 		}
 		defer func() { _ = objs.Close() }()
 
-		links, err := Attach(objs.EdgeLb, []string{ifaceName})
+		links, err := Attach(objs.EdgeLb, []string{ifaceName}, xdpmode.Native)
 		if err != nil {
 			return fmt.Errorf("attach: %w", err)
 		}
@@ -274,13 +276,13 @@ func TestLoadAttach_SurvivesRestartWithMapsIntact(t *testing.T) {
 	// --- simulate a container restart: fresh Load+Attach against the
 	// same pinDir/interface, as a brand new process would do. ---
 	err = nsObj.Do(func(_ ns.NetNS) error {
-		objs, err := Load(pinDir)
+		objs, err := Load(pinDir, nil)
 		if err != nil {
 			return fmt.Errorf("reload after restart: %w", err)
 		}
 		defer func() { _ = objs.Close() }()
 
-		links, err := Attach(objs.EdgeLb, []string{ifaceName})
+		links, err := Attach(objs.EdgeLb, []string{ifaceName}, xdpmode.Native)
 		if err != nil {
 			return fmt.Errorf("re-attach after restart: %w", err)
 		}
@@ -356,14 +358,14 @@ func TestAttach_MultipleInterfacesRollsBackOnPartialFailure(t *testing.T) {
 	}
 
 	err = nsObj.Do(func(_ ns.NetNS) error {
-		objs, err := Load(pinDir)
+		objs, err := Load(pinDir, nil)
 		if err != nil {
 			return fmt.Errorf("load: %w", err)
 		}
 		defer func() { _ = objs.Close() }()
 
 		// --- attach to both real interfaces: two links back. ---
-		links, err := Attach(objs.EdgeLb, []string{iface0Name, iface1Name})
+		links, err := Attach(objs.EdgeLb, []string{iface0Name, iface1Name}, xdpmode.Native)
 		if err != nil {
 			return fmt.Errorf("attach to both interfaces: %w", err)
 		}
@@ -377,7 +379,7 @@ func TestAttach_MultipleInterfacesRollsBackOnPartialFailure(t *testing.T) {
 		// --- attach again, this time with a second name that can never
 		// attach (it doesn't exist): the first interface's attach must be
 		// rolled back, not left dangling. ---
-		if _, err := Attach(objs.EdgeLb, []string{iface0Name, "does-not-exist"}); err == nil {
+		if _, err := Attach(objs.EdgeLb, []string{iface0Name, "does-not-exist"}, xdpmode.Native); err == nil {
 			return errors.New("Attach() with an unresolvable second interface error = nil, want an error")
 		}
 
@@ -385,7 +387,7 @@ func TestAttach_MultipleInterfacesRollsBackOnPartialFailure(t *testing.T) {
 		// fresh solo attach to it succeeds; if it leaked, this fails with
 		// the kernel refusing a second native XDP program on the same
 		// interface.
-		links, err = Attach(objs.EdgeLb, []string{iface0Name})
+		links, err = Attach(objs.EdgeLb, []string{iface0Name}, xdpmode.Native)
 		if err != nil {
 			return fmt.Errorf(
 				"re-attach to %q after a rolled-back partial failure: %w "+
@@ -409,10 +411,8 @@ func TestAttach_MultipleInterfacesRollsBackOnPartialFailure(t *testing.T) {
 // master fails: on this test's kernel, with veth slaves (which do support
 // native XDP themselves), it does not -- some kernels' bonding driver does
 // implement ndo_bpf by forwarding the attach to every slave, which only
-// fails if a slave's own driver lacks native XDP support (this is believed
-// to be the actual failure mode on proxima-evices: 802.3ad over an
-// igb/tg3 pair, and tg3 in particular is commonly cited as lacking native
-// XDP support; not independently confirmed against that node's kernel).
+// fails if a slave's own driver lacks native XDP support (tg3, for example,
+// is commonly cited as lacking it).
 // Whether master-attach fails outright or succeeds-but-silently-relies-on
 // slave support is kernel/driver dependent either way, so asserting one
 // direction here would make this test flaky across kernels rather than
@@ -478,7 +478,7 @@ func TestResolveTargetsAndAttach_RealBondDevice(t *testing.T) {
 			return fmt.Errorf("ResolveTargets(%q) = %v, want %v", bondName, got, want)
 		}
 
-		objs, err := Load(pinDir)
+		objs, err := Load(pinDir, nil)
 		if err != nil {
 			return fmt.Errorf("load: %w", err)
 		}
@@ -486,7 +486,7 @@ func TestResolveTargetsAndAttach_RealBondDevice(t *testing.T) {
 
 		// Attaching to the resolved slaves is exactly what this design
 		// exists to make work.
-		links, err := Attach(objs.EdgeLb, got)
+		links, err := Attach(objs.EdgeLb, got, xdpmode.Native)
 		if err != nil {
 			return fmt.Errorf("attach to bond slaves %v: %w", got, err)
 		}
@@ -497,5 +497,217 @@ func TestResolveTargetsAndAttach_RealBondDevice(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("resolve/attach against a real bond device: %v", err)
+	}
+}
+
+// TestLoad_RemovesTheRetiredChainPin: a gateway upgraded from the xdp_chain
+// era must not leave that map pinned, where a shard not yet upgraded would
+// install itself into a map no datapath runs.
+func TestLoad_RemovesTheRetiredChainPin(t *testing.T) {
+	requireRoot(t)
+	pinDir := filepath.Join("/sys/fs/bpf", fmt.Sprintf("galactic-edge-test-chain-%d", os.Getpid()))
+	if err := os.MkdirAll(pinDir, 0o755); err != nil {
+		t.Skipf("bpffs not writable at /sys/fs/bpf: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(pinDir) })
+
+	legacy, err := ebpf.NewMap(&ebpf.MapSpec{
+		Type: ebpf.ProgramArray, KeySize: 4, ValueSize: 4, MaxEntries: 1,
+	})
+	if err != nil {
+		t.Fatalf("create legacy chain map: %v", err)
+	}
+	t.Cleanup(func() { _ = legacy.Close() })
+	chainPin := filepath.Join(pinDir, "xdp_chain")
+	if err := legacy.Pin(chainPin); err != nil {
+		t.Fatalf("pin legacy chain map: %v", err)
+	}
+
+	objs, err := Load(pinDir, nil)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	if _, err := os.Stat(chainPin); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("retired xdp_chain pin still present after Load (stat err = %v)", err)
+	}
+}
+
+// TestLoad_UpgradeReplacesOnlyTheGrownDropReasons covers the upgrade that adds
+// IPv4 VIPs: drop_reasons grows by a reason, so its old pin is incompatible
+// and replaced, its counters starting again from zero, while vip_table keeps
+// its shape and, with it, every row, IPv6 ones included.
+func TestLoad_UpgradeReplacesOnlyTheGrownDropReasons(t *testing.T) {
+	requireRoot(t)
+	pinDir := filepath.Join("/sys/fs/bpf", fmt.Sprintf("galactic-edge-test-upgrade-%d", os.Getpid()))
+	if err := os.MkdirAll(pinDir, 0o755); err != nil {
+		t.Skipf("bpffs not writable at /sys/fs/bpf: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(pinDir) })
+
+	first, err := Load(pinDir, nil)
+	if err != nil {
+		t.Fatalf("first Load: %v", err)
+	}
+	key := edgeprog.EdgedsrVipKey{Proto: 6, Port: 0xbb01, Vip: netip.MustParseAddr("2001:db8::100").As16()}
+	if err := first.VipTable.Put(key, edgeprog.EdgedsrVipValue{BackendCount: 1, Generation: 9}); err != nil {
+		t.Fatalf("populate vip_table: %v", err)
+	}
+	_ = first.Close()
+
+	// Stand in for the previous release's drop_reasons, one reason shorter.
+	dropPin := filepath.Join(pinDir, "drop_reasons")
+	if err := os.Remove(dropPin); err != nil {
+		t.Fatalf("remove drop_reasons pin: %v", err)
+	}
+	old, err := ebpf.NewMap(&ebpf.MapSpec{
+		Name: "drop_reasons", Type: ebpf.PerCPUArray, KeySize: 4, ValueSize: 8,
+		MaxEntries: edgeprog.DropReasonCount - 1,
+	})
+	if err != nil {
+		t.Fatalf("create old drop_reasons: %v", err)
+	}
+	if err := old.Pin(dropPin); err != nil {
+		t.Fatalf("pin old drop_reasons: %v", err)
+	}
+	_ = old.Close()
+
+	objs, err := Load(pinDir, nil)
+	if err != nil {
+		t.Fatalf("Load over the old pins: %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	info, err := objs.DropReasons.Info()
+	if err != nil {
+		t.Fatalf("drop_reasons info: %v", err)
+	}
+	if info.MaxEntries != edgeprog.DropReasonCount {
+		t.Errorf("drop_reasons has %d entries, want %d", info.MaxEntries, edgeprog.DropReasonCount)
+	}
+	var got edgeprog.EdgedsrVipValue
+	if err := objs.VipTable.Lookup(key, &got); err != nil || got.Generation != 9 {
+		t.Errorf("vip_table row after the upgrade = %+v, %v; want it kept", got, err)
+	}
+}
+
+// TestLoad_UpgradeRecreatesAddressKeyedReturnStats covers the upgrade that
+// keys reply counters per listener (#1377): the previous release pinned
+// vip_return_stats_table with a 16-byte address key, so Load replaces it with
+// the 20-byte vip_key layout and its counters restart from zero. vip_table and
+// vip_addr_table keep their rows, so edge_return keeps claiming replies.
+func TestLoad_UpgradeRecreatesAddressKeyedReturnStats(t *testing.T) {
+	requireRoot(t)
+	pinDir := filepath.Join("/sys/fs/bpf", fmt.Sprintf("galactic-edge-test-return-%d", os.Getpid()))
+	if err := os.MkdirAll(pinDir, 0o755); err != nil {
+		t.Skipf("bpffs not writable at /sys/fs/bpf: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(pinDir) })
+
+	first, err := Load(pinDir, nil)
+	if err != nil {
+		t.Fatalf("first Load: %v", err)
+	}
+	vip := netip.MustParseAddr("2001:db8::100").As16()
+	key := edgeprog.EdgedsrVipKey{Proto: 6, Port: 0xbb01, Vip: vip}
+	if err := first.VipTable.Put(key, edgeprog.EdgedsrVipValue{BackendCount: 1, Generation: 9}); err != nil {
+		t.Fatalf("populate vip_table: %v", err)
+	}
+	addrKey := edgeprog.EdgedsrVipAddrKey{Vip: vip}
+	if err := first.VipAddrTable.Put(addrKey, edgeprog.EdgedsrVipAddrValue{Generation: 9}); err != nil {
+		t.Fatalf("populate vip_addr_table: %v", err)
+	}
+	_ = first.Close()
+
+	// Stand in for the previous release's vip_return_stats_table, keyed by
+	// address alone.
+	statsPin := filepath.Join(pinDir, "vip_return_stats_table")
+	if err := os.Remove(statsPin); err != nil {
+		t.Fatalf("remove vip_return_stats_table pin: %v", err)
+	}
+	old, err := ebpf.NewMap(&ebpf.MapSpec{
+		Name: "vip_return_stat", Type: ebpf.Hash, KeySize: 16, ValueSize: 32, MaxEntries: 4096,
+	})
+	if err != nil {
+		t.Fatalf("create old vip_return_stats_table: %v", err)
+	}
+	if err := old.Put(vip, edgeprog.EdgedsrVipStatsValue{Packets: 5}); err != nil {
+		t.Fatalf("seed old vip_return_stats_table: %v", err)
+	}
+	if err := old.Pin(statsPin); err != nil {
+		t.Fatalf("pin old vip_return_stats_table: %v", err)
+	}
+	_ = old.Close()
+
+	objs, err := Load(pinDir, nil)
+	if err != nil {
+		t.Fatalf("Load over the old pins: %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	if got := objs.VipReturnStatsTable.KeySize(); got != 20 {
+		t.Errorf("vip_return_stats_table key size = %d, want 20 (struct vip_key)", got)
+	}
+	var stats edgeprog.EdgedsrVipStatsValue
+	if err := objs.VipReturnStatsTable.Lookup(key, &stats); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Errorf("recreated vip_return_stats_table holds %+v, %v; want it empty", stats, err)
+	}
+	var rule edgeprog.EdgedsrVipValue
+	if err := objs.VipTable.Lookup(key, &rule); err != nil || rule.Generation != 9 {
+		t.Errorf("vip_table row after the upgrade = %+v, %v; want it kept", rule, err)
+	}
+	var addr edgeprog.EdgedsrVipAddrValue
+	if err := objs.VipAddrTable.Lookup(addrKey, &addr); err != nil || addr.Generation != 9 {
+		t.Errorf("vip_addr_table row after the upgrade = %+v, %v; want it kept", addr, err)
+	}
+}
+
+// TestLoad_KeepsPinnedVipTableWithZeroedAffinity: vip_value's affinity byte
+// sits in the alignment gap before generation, so a pinned vip_table of
+// 3216-byte values with that gap zeroed stays compatible. Load keeps it and
+// every row, which reads as AffinityNone.
+func TestLoad_KeepsPinnedVipTableWithZeroedAffinity(t *testing.T) {
+	requireRoot(t)
+	const previousValueSize = 3216
+	pinDir := filepath.Join("/sys/fs/bpf", fmt.Sprintf("galactic-edge-test-affinity-%d", os.Getpid()))
+	if err := os.MkdirAll(pinDir, 0o755); err != nil {
+		t.Skipf("bpffs not writable at /sys/fs/bpf: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(pinDir) })
+
+	spec, err := edgeprog.LoadEdgedsr()
+	if err != nil {
+		t.Fatalf("LoadEdgedsr: %v", err)
+	}
+	oldSpec := spec.Maps["vip_table"].Copy()
+	oldSpec.ValueSize = previousValueSize
+	oldSpec.Key, oldSpec.Value = nil, nil
+	oldSpec.Pinning = ebpf.PinNone
+	old, err := ebpf.NewMap(oldSpec)
+	if err != nil {
+		t.Fatalf("create previous vip_table: %v", err)
+	}
+	key := edgeprog.EdgedsrVipKey{Proto: 6, Port: 0xbb01, Vip: netip.MustParseAddr("2001:db8::100").As16()}
+	row := make([]byte, previousValueSize)
+	row[0] = 1                   // backend_count, little-endian
+	row[previousValueSize-8] = 9 // generation, little-endian
+	if err := old.Put(key, row); err != nil {
+		t.Fatalf("write previous vip_table row: %v", err)
+	}
+	if err := old.Pin(filepath.Join(pinDir, "vip_table")); err != nil {
+		t.Fatalf("pin previous vip_table: %v", err)
+	}
+	_ = old.Close()
+
+	objs, err := Load(pinDir, nil)
+	if err != nil {
+		t.Fatalf("Load over the previous vip_table: %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	var got edgeprog.EdgedsrVipValue
+	if err := objs.VipTable.Lookup(key, &got); err != nil {
+		t.Fatalf("vip_table row after the upgrade: %v; want it kept", err)
+	}
+	if got.BackendCount != 1 || got.Generation != 9 || got.Affinity != edgeprog.AffinityNone {
+		t.Errorf("vip_table row after the upgrade = count %d, generation %d, affinity %d; want 1, 9, %d",
+			got.BackendCount, got.Generation, got.Affinity, edgeprog.AffinityNone)
 	}
 }

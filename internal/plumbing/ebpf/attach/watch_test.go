@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -99,17 +100,24 @@ func withWatchTestDefaults(t *testing.T) {
 	origResolve := resolveInterfacesFn
 	origDebounce := debounceInterval
 	origHook := onReconcileDone
+	origReconcile := reconcileFn
+	origHoldDown := detachHoldDown
 	t.Cleanup(func() {
 		linkSubscribeFn, routeSubscribeFn = origLink, origRoute
 		resolveInterfacesFn = origResolve
 		debounceInterval = origDebounce
 		onReconcileDone = origHook
+		reconcileFn = origReconcile
+		detachHoldDown = origHoldDown
 	})
 
 	linkSubscribeFn = stubLinkSubscribe(nil)
 	routeSubscribeFn = stubRouteSubscribe(nil)
 	resolveInterfacesFn = func() ([]string, error) { return nil, nil }
 	debounceInterval = 10 * time.Millisecond
+	// Detach on the first miss, as the tests written before the hold-down
+	// expect. The hold-down tests set their own.
+	detachHoldDown = 0
 }
 
 // TestWatcher_AliveTracksLoopLifetime covers Watcher.Alive transitioning
@@ -695,5 +703,268 @@ func TestWatch_HealsExternallyClearedFilterViaWatcherReconcile(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("post-watch verification: %v", err)
+	}
+}
+
+// The uplinks the publication tests below resolve: one present at start, one
+// BGP brings up later, and one whose attach fails.
+const (
+	primaryUplink = "bond0"
+	lateUplink    = "bond1"
+	failedUplink  = "ens3"
+)
+
+// TestWatch_PublishesAttachedSetWhenBGPConvergesAfterStart reproduces issue
+// #644 at the watch loop: the datapath starts on bond0 alone because bond1
+// carries no BGP-learned route yet, then a route event adds bond1. OnChange
+// must receive the initial set and then the grown one, in resolution order,
+// so the daemon can rewrite the conflist the plugin enforces. An interface
+// whose attach failed must be left out, and an unchanged re-evaluation must
+// not publish again.
+func TestWatch_PublishesAttachedSetWhenBGPConvergesAfterStart(t *testing.T) {
+	withWatchTestDefaults(t)
+
+	trigger := make(chan struct{}, 1)
+	routeSubscribeFn = stubRouteSubscribe(trigger)
+
+	resolved := make(chan []string, 3)
+	resolved <- []string{primaryUplink, lateUplink, failedUplink} // BGP converged on bond1
+	resolved <- []string{primaryUplink, lateUplink, failedUplink} // unchanged: no publish
+	resolveInterfacesFn = func() ([]string, error) { return <-resolved, nil }
+
+	// ens3 fails to attach, so the plugin must not be told to use it.
+	reconcileFn = func(_ *ebpf.Program, _, next map[string]struct{}) map[string]struct{} {
+		out := make(map[string]struct{}, len(next))
+		for name := range next {
+			if name != failedUplink {
+				out[name] = struct{}{}
+			}
+		}
+		return out
+	}
+
+	reconciled := make(chan struct{}, 4)
+	onReconcileDone = func() { reconciled <- struct{}{} }
+
+	var published [][]string
+	w := newWatcher()
+	w.OnChange(func(names []string) { published = append(published, names) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Watch(ctx, &ebpf.Program{}, []string{primaryUplink}, w) }()
+
+	for range 2 {
+		trigger <- struct{}{}
+		select {
+		case <-reconciled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("watch loop never re-evaluated after a route event")
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+
+	want := [][]string{{primaryUplink}, {primaryUplink, lateUplink}}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !reflect.DeepEqual(published, want) {
+		t.Errorf("published sets = %v, want %v", published, want)
+	}
+}
+
+// TestWatcher_OnChangeReplaysLastPublishedSet covers the daemon registering
+// its callback after the loop has already published: it must still receive
+// the current set, or a change made between start and registration is lost.
+func TestWatcher_OnChangeReplaysLastPublishedSet(t *testing.T) {
+	w := newWatcher()
+	w.publish(nil) // empty sets are never published
+	w.publish([]string{primaryUplink, lateUplink})
+
+	var got []string
+	w.OnChange(func(names []string) { got = names })
+	if want := []string{primaryUplink, lateUplink}; !reflect.DeepEqual(got, want) {
+		t.Errorf("replayed set = %v, want %v", got, want)
+	}
+
+	got = nil
+	w.publish([]string{primaryUplink, lateUplink})
+	if got != nil {
+		t.Errorf("unchanged set published again: %v", got)
+	}
+}
+
+// lateMember is a member port of lateUplink.
+const lateMember = "eno3"
+
+// holdDownScenario runs Watch from initial through one route event per entry
+// in resolves, plus extra re-evaluations Watch starts on its own, and returns
+// every name reconcile was asked to detach and every set published after
+// initial. links names the interfaces whose link still exists.
+func holdDownScenario(t *testing.T, initial []string, resolves [][]string, extra int,
+	links ...string,
+) (detached []string, published [][]string) {
+	t.Helper()
+	return holdDownScenarioErr(t, netlink.LinkNotFoundError{}, initial, resolves, extra, links...)
+}
+
+// holdDownScenarioErr is holdDownScenario with the error the fake link lookup
+// returns for names not in links.
+func holdDownScenarioErr(t *testing.T, missingErr error, initial []string, resolves [][]string, extra int,
+	links ...string,
+) (detached []string, published [][]string) {
+	t.Helper()
+
+	trigger := make(chan struct{}, 1)
+	routeSubscribeFn = stubRouteSubscribe(trigger)
+
+	exists := toSet(links)
+	origLinkByName := linkByNameFn
+	t.Cleanup(func() { linkByNameFn = origLinkByName })
+	linkByNameFn = func(name string) (netlink.Link, error) {
+		if _, ok := exists[name]; !ok {
+			return nil, missingErr
+		}
+		return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}, nil
+	}
+
+	resolved := make(chan []string, len(resolves)+extra)
+	for _, r := range resolves {
+		resolved <- r
+	}
+	last := resolves[len(resolves)-1]
+	for range extra {
+		resolved <- last
+	}
+	resolveInterfacesFn = func() ([]string, error) { return <-resolved, nil }
+
+	var mu sync.Mutex
+	reconcileFn = func(_ *ebpf.Program, current, next map[string]struct{}) map[string]struct{} {
+		_, removed := diffSets(current, next)
+		mu.Lock()
+		detached = append(detached, removed...)
+		mu.Unlock()
+		return next
+	}
+	reconciled := make(chan struct{}, len(resolves)+extra)
+	onReconcileDone = func() { reconciled <- struct{}{} }
+
+	w := newWatcher()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Watch(ctx, &ebpf.Program{}, initial, w) }()
+
+	wait := func() {
+		select {
+		case <-reconciled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("watch loop never re-evaluated")
+		}
+	}
+	for range resolves {
+		trigger <- struct{}{}
+		wait()
+	}
+	for range extra {
+		wait()
+	}
+	w.OnChange(func(names []string) { published = append(published, names) })
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	return detached, published
+}
+
+// TestWatch_HoldsFabricBondThroughRouteWithdrawal reproduces #778: FRR
+// withdraws the BGP-learned routes that make bond1 an uplink while it
+// restarts, and the loop detached bond1 and its members on the first
+// re-evaluation that missed them.
+func TestWatch_HoldsFabricBondThroughRouteWithdrawal(t *testing.T) {
+	withWatchTestDefaults(t)
+	detachHoldDown = time.Minute
+
+	all := []string{primaryUplink, "eno1", "eno2", lateUplink, lateMember, "eno4"}
+	detached, published := holdDownScenario(t, all, [][]string{
+		{primaryUplink, "eno1", "eno2"}, // FRR restarting: bond1's routes withdrawn
+		all,                             // FRR back
+	}, 0, all...)
+
+	if len(detached) != 0 {
+		t.Errorf("detached %v during a transient route withdrawal, want nothing", detached)
+	}
+	// OnChange replays the last published set: still all six, so nothing
+	// told the plugin the uplinks shrank either.
+	if want := [][]string{all}; !reflect.DeepEqual(published, want) {
+		t.Errorf("published sets = %v, want %v", published, want)
+	}
+}
+
+// TestWatch_DetachesWhenHoldDownEnds covers an uplink that really stops
+// carrying fabric routes: once the hold-down passes it is detached, with no
+// further netlink event to prompt the re-evaluation.
+func TestWatch_DetachesWhenHoldDownEnds(t *testing.T) {
+	withWatchTestDefaults(t)
+	detachHoldDown = 50 * time.Millisecond
+
+	all := []string{primaryUplink, lateUplink, lateMember}
+	detached, published := holdDownScenario(t, all, [][]string{{primaryUplink}}, 1, all...)
+
+	sort.Strings(detached)
+	if want := []string{lateUplink, lateMember}; !reflect.DeepEqual(detached, want) {
+		t.Errorf("detached = %v, want %v", detached, want)
+	}
+	if want := [][]string{{primaryUplink}}; !reflect.DeepEqual(published, want) {
+		t.Errorf("published sets = %v, want %v", published, want)
+	}
+}
+
+// TestWatch_DetachesDeletedLinkWithoutHoldDown covers a link that no longer
+// exists: there is no hook left to keep, so it leaves the set at once.
+func TestWatch_DetachesDeletedLinkWithoutHoldDown(t *testing.T) {
+	withWatchTestDefaults(t)
+	detachHoldDown = time.Minute
+
+	detached, _ := holdDownScenario(t, []string{primaryUplink, lateUplink}, [][]string{{primaryUplink}}, 0, primaryUplink)
+
+	if want := []string{lateUplink}; !reflect.DeepEqual(detached, want) {
+		t.Errorf("detached = %v, want %v", detached, want)
+	}
+}
+
+// TestWatch_HoldsOnLinkLookupError covers a link lookup that fails for a reason
+// other than the link being gone: the interface is held as if its link exists.
+func TestWatch_HoldsOnLinkLookupError(t *testing.T) {
+	withWatchTestDefaults(t)
+	detachHoldDown = time.Minute
+
+	detached, _ := holdDownScenarioErr(t, errors.New("netlink: resource busy"),
+		[]string{primaryUplink, lateUplink}, [][]string{{primaryUplink}}, 0, primaryUplink)
+
+	if len(detached) != 0 {
+		t.Errorf("detached %v after a transient lookup error, want nothing", detached)
+	}
+}
+
+// TestWatch_PublishesHeldUplinksAfterResolvedOnes covers the published order
+// while an uplink is held: the resolved set comes first, so its first entry is
+// still the default-route interface, and held ones follow in the order they
+// were last published.
+func TestWatch_PublishesHeldUplinksAfterResolvedOnes(t *testing.T) {
+	withWatchTestDefaults(t)
+	detachHoldDown = time.Minute
+
+	initial := []string{primaryUplink, "eno6", lateUplink, lateMember}
+	_, published := holdDownScenario(t, initial, [][]string{{primaryUplink, "eno5"}}, 0,
+		primaryUplink, lateUplink, lateMember, "eno6", "eno5")
+
+	if want := [][]string{{primaryUplink, "eno5", "eno6", lateUplink, lateMember}}; !reflect.DeepEqual(published, want) {
+		t.Errorf("published sets = %v, want %v", published, want)
 	}
 }

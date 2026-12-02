@@ -5,6 +5,7 @@
 package attach
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -16,6 +17,7 @@ import (
 
 	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/plumbing/bond"
+	"go.datum.net/galactic/internal/plumbing/nldump"
 )
 
 // routeListFn and linkByIndexFn are package vars so tests can substitute a fake
@@ -28,7 +30,7 @@ import (
 // VRF-scoped underlay, and would otherwise be undetectable.
 var (
 	routeListFn = func() ([]netlink.Route, error) {
-		return netlink.RouteListFiltered(netlink.FAMILY_V6,
+		return nldump.RouteListFiltered(netlink.FAMILY_V6,
 			&netlink.Route{Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE)
 	}
 	linkByIndexFn = func(index int) (netlink.Link, error) {
@@ -37,20 +39,22 @@ var (
 	// linkListFn enumerates every link on the host, for expandBondSlaves.
 	// linkByNameFn is declared in health.go and reused here.
 	linkListFn = func() ([]netlink.Link, error) {
-		return netlink.LinkList()
+		return nldump.LinkList()
 	}
 )
 
 // ResolveInterfaces returns the interface names the uSID datapath should attach
 // its TC-BPF ingress hook to.
 //
-// When config.EnvCNIEBPFInterfaces is set it is parsed as a comma-separated
-// list, with whitespace trimmed and duplicates and empty entries removed, and
-// used as-is. That is the explicit override for multi-homed nodes where
-// auto-detection is ambiguous.
+// When config.EnvCNIEBPFInterfaces is non-empty it is parsed as a
+// comma-separated list, with whitespace trimmed and duplicates and empty
+// entries removed, and used as-is. That is the explicit override for
+// multi-homed nodes where auto-detection is ambiguous. A non-empty value that
+// yields no names, such as only commas or only whitespace, is an error.
 //
-// Otherwise interfaces are auto-detected: those carrying the default IPv6
-// route first, then those carrying a BGP-learned route, which is where a fabric
+// When it is unset or empty, interfaces are auto-detected: those carrying the default IPv6
+// route first, then those carrying a BGP-learned route (every nexthop of a
+// multipath route counts), which is where a fabric
 // peer's SRv6 traffic arrives when locators travel over a segment the default
 // route does not use. Attaching to too few interfaces shows up as silently
 // blackholed overlay traffic, so a caller that gets an error here must not
@@ -64,7 +68,10 @@ func ResolveInterfaces() ([]string, error) {
 		names []string
 		err   error
 	)
-	if override := strings.TrimSpace(os.Getenv(config.EnvCNIEBPFInterfaces)); override != "" {
+	// Whether the override is set is decided on the raw value, not the trimmed
+	// one: a value made only of whitespace is a malformed override, rejected
+	// like one made only of commas, rather than a request to auto-detect.
+	if override := os.Getenv(config.EnvCNIEBPFInterfaces); override != "" {
 		names = parseInterfaceList(override)
 		if len(names) == 0 {
 			return nil, fmt.Errorf("attach: %s is set to %q but contains no usable interface names",
@@ -73,10 +80,20 @@ func ResolveInterfaces() ([]string, error) {
 	} else {
 		names, err = autoDetectInterfaces()
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w; set %s to override", err, config.EnvCNIEBPFInterfaces)
 		}
 	}
 	return expandBondSlaves(names)
+}
+
+// DetectUplinks returns the interfaces carrying the IPv6 default route or a
+// BGP-learned route, in the order and with the exclusions ResolveInterfaces'
+// auto-detection applies. Unlike ResolveInterfaces it reads no override and
+// expands no bond, so a caller attaching some other hook applies its own: the
+// egress translation datapath attaches native XDP, which must land on a bond's
+// slaves and never on its master, where the TC-BPF path attaches to both.
+func DetectUplinks() ([]string, error) {
+	return autoDetectInterfaces()
 }
 
 // parseInterfaceList splits a comma-separated interface list, trimming
@@ -123,33 +140,38 @@ func autoDetectInterfaces() ([]string, error) {
 
 	var names []string
 	seen := make(map[string]bool)
+	add := func(index int) {
+		link, err := linkByIndexFn(index)
+		if err != nil {
+			// A route pointing at an interface that will not resolve
+			// is not actionable; skip it rather than fail the whole
+			// detection over one stale route.
+			return
+		}
+		if link.Type() == excludedLinkType {
+			return
+		}
+		if isVRFSlave(link) {
+			return
+		}
+		if link.Attrs().Flags&net.FlagLoopback != 0 {
+			return
+		}
+		name := link.Attrs().Name
+		if seen[name] {
+			return
+		}
+		seen[name] = true
+		names = append(names, name)
+	}
 	collect := func(match func(netlink.Route) bool) {
 		for _, r := range routes {
-			if !match(r) || r.LinkIndex <= 0 {
+			if !match(r) {
 				continue
 			}
-			link, err := linkByIndexFn(r.LinkIndex)
-			if err != nil {
-				// A route pointing at an interface that will not resolve
-				// is not actionable; skip it rather than fail the whole
-				// detection over one stale route.
-				continue
+			for _, index := range routeLinkIndexes(r) {
+				add(index)
 			}
-			if link.Type() == excludedLinkType {
-				continue
-			}
-			if isVRFSlave(link) {
-				continue
-			}
-			if link.Attrs().Flags&net.FlagLoopback != 0 {
-				continue
-			}
-			name := link.Attrs().Name
-			if seen[name] {
-				continue
-			}
-			seen[name] = true
-			names = append(names, name)
 		}
 	}
 
@@ -163,11 +185,37 @@ func autoDetectInterfaces() ([]string, error) {
 	collect(isFabricPeerRoute)
 
 	if len(names) == 0 {
-		return nil, fmt.Errorf(
-			"attach: no default or BGP-learned IPv6 route found to auto-detect the "+
-				"SRv6/underlay-facing interface; set %s to override", config.EnvCNIEBPFInterfaces)
+		return nil, ErrNoUplinkRoute
 	}
 	return names, nil
+}
+
+// ErrNoUplinkRoute is auto-detection's error when no route it derives uplinks
+// from exists yet: the state of a node that has not learned its default or
+// fabric routes, which a caller that can wait for BGP to converge tells apart
+// from a real failure.
+var ErrNoUplinkRoute = errors.New(
+	"attach: no default or BGP-learned IPv6 route found to auto-detect the SRv6/underlay-facing interface")
+
+// routeLinkIndexes returns the interface indexes r leaves through. A route with
+// several nexthops (ECMP) reports no LinkIndex of its own; netlink puts each
+// nexthop's interface in MultiPath instead. Reading LinkIndex alone drops every
+// uplink that is reachable only through such a route, and the ingress hook is
+// then never attached there.
+func routeLinkIndexes(r netlink.Route) []int {
+	if len(r.MultiPath) == 0 {
+		if r.LinkIndex <= 0 {
+			return nil
+		}
+		return []int{r.LinkIndex}
+	}
+	out := make([]int, 0, len(r.MultiPath))
+	for _, nh := range r.MultiPath {
+		if nh != nil && nh.LinkIndex > 0 {
+			out = append(out, nh.LinkIndex)
+		}
+	}
+	return out
 }
 
 // isFabricPeerRoute reports whether r was learned over BGP, making r's

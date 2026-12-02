@@ -50,13 +50,14 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 	slog.Info("ADD: starting",
 		"containerID", args.ContainerID, "netns", args.Netns, "ifName", args.IfName,
 		"vpc", pluginConf.VPC, "vpcAttachment", pluginConf.VPCAttachment,
-		"namespace", namespace, "nodeName", nodeName)
+		"resource_namespace", namespace, "nodeName", nodeName)
 
-	// Chain-completeness check, before any kernel state is created: a conflist
-	// missing the BGP plugin would otherwise attach successfully with no path
-	// to its VPC. The client and namespace are resolved here rather than at the
-	// annotation site below, so a stale conflist fails ADD with nothing to roll
-	// back yet.
+	// Definition check, before any kernel state is created: a conflist missing
+	// the BGP plugin would otherwise attach successfully with no path to its
+	// VPC, and identifiers the live definition no longer names would attach a
+	// recreated pod under its predecessor's attachment (#651). The client and
+	// namespace are resolved here rather than at the annotation site below, so
+	// a stale conflist fails ADD with nothing to roll back yet.
 	k8sClient, err := cnimaster.NewK8sClient()
 	if err != nil {
 		return fmt.Errorf("create k8s client: %w", err)
@@ -64,10 +65,12 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 	podNamespace := nadpatch.ParsePodNamespace(args.Args)
 	chainCtx, chainCancel := context.WithTimeout(context.Background(), cnimaster.NADPatchTimeout)
 	defer chainCancel()
-	if err := nadpatch.VerifyChainComplete(
-		chainCtx, k8sClient, pluginConf.Name, podNamespace, hostconf.BGPPluginType,
-	); err != nil {
-		return &types.Error{Code: 7, Msg: fmt.Sprintf("chain completeness check: %v", err)}
+	if err := nadpatch.VerifyDefinition(chainCtx, k8sClient, pluginConf.Name, podNamespace, nadpatch.Expected{
+		ChainType:     hostconf.BGPPluginType,
+		VPC:           pluginConf.VPC,
+		VPCAttachment: pluginConf.VPCAttachment,
+	}); err != nil {
+		return err
 	}
 
 	// Track resources for selective rollback on failure.
@@ -94,15 +97,20 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 		}
 	}()
 
-	if err := vrf.Add(pluginConf.VPC); err != nil {
-		return fmt.Errorf("add VRF: %w", err)
+	// The VRF is created and the veth enslaved to it under one lock, so
+	// garbage collection never finds this VPC's VRF empty in between.
+	var addRes veth.AddResult
+	if err := vrf.EnsureAndEnslave(pluginConf.VPC, func(*netlink.Vrf) error {
+		var addErr error
+		addRes, addErr = veth.Add(pluginConf.VPC, pluginConf.VPCAttachment, args.ContainerID, pluginConf.MTU)
+		if addErr != nil {
+			return fmt.Errorf("add veth: %w", addErr)
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
-	slog.Debug("ADD: VRF ready", "vpc", pluginConf.VPC, "vpcAttachment", pluginConf.VPCAttachment)
-
-	addRes, err := veth.Add(pluginConf.VPC, pluginConf.VPCAttachment, args.ContainerID, pluginConf.MTU)
-	if err != nil {
-		return fmt.Errorf("add veth: %w", err)
-	}
+	slog.Debug("ADD: VRF ready and veth enslaved", "vpc", pluginConf.VPC, "vpcAttachment", pluginConf.VPCAttachment)
 	// Remember whether this ADD created the pair or took over one a
 	// predecessor left, so a later failure rolls the veth back correctly: a
 	// created pair is deleted, a taken-over one is handed back to its owner.

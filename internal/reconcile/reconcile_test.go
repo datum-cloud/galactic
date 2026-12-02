@@ -13,8 +13,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/model"
-	bgpv1alpha1 "go.datum.net/network/api/v1alpha1"
 )
 
 const (
@@ -228,7 +228,7 @@ func TestBuildDesiredRouter_PeerUpdateSource(t *testing.T) {
 		want         string
 	}{
 		{name: "unset stays empty", updateSource: nil, want: ""},
-		{name: "explicit value carries through", updateSource: ptrString("2607:f740:100::635"), want: "2607:f740:100::635"},
+		{name: "explicit value carries through", updateSource: ptrString("2001:db8:100::635"), want: "2001:db8:100::635"},
 	}
 
 	for _, tc := range tests {

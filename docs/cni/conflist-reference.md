@@ -21,14 +21,15 @@ else is).
 
 ## Master Plugin Fields (`galactic-veth` / `galactic-tap`)
 
-| Field           | Required | Type     | Description                                                                                                                                                                                                          |
-| --------------- | -------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `vpc`           | **Yes**  | `string` | Base62-encoded VPC identifier (48-bit value). Used to derive VRF names, interface names, and BGP route targets.                                                                                                      |
-| `vpcattachment` | **Yes**  | `string` | Base62-encoded VPC attachment identifier (16-bit value). Paired with `vpc` for deterministic VRF/BGP naming.                                                                                                         |
-| `mtu`           | No       | `int`    | MTU for the host-side interface. For `galactic-veth` this applies to both veth endpoints; for `galactic-tap` it applies to the tap interface.                                                                        |
-| `namespace`     | No       | `string` | Kubernetes namespace used for NAD lookup (and, for `galactic-bgp`'s own stanza, `BGPRouter`/BGP CRD lookup). Resolution order: this field → `GALACTIC_CNI_NAMESPACE` env → `HostConf.Namespace` → `galactic-system`. |
-| `dan`           | No       | `bool`   | `galactic-tap` only. Write a Directly Attachable Network file for the sandbox, so a Kata runtime-rs shim adopts this tap instead of discovering a network of its own. Off unless set. See [Directly attachable networking](#directly-attachable-networking) below.                                                     |
-| `ipam`          | No       | `IPAM`   | IPAM delegation block (see [IPAM Fields](#ipam-fields) below). Presence alone decides whether IPAM runs at all — no env var or sibling field can trigger or suppress it.                                             |
+| Field           | Required | Type     | Description                                                                                                                                                                                                                                                        |
+| --------------- | -------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `vpc`           | **Yes**  | `string` | Base62-encoded VPC identifier (48-bit value). Used to derive VRF names, interface names, and BGP route targets.                                                                                                                                                    |
+| `vpcattachment` | **Yes**  | `string` | Base62-encoded VPC attachment identifier (16-bit value). Paired with `vpc` for deterministic VRF/BGP naming.                                                                                                                                                       |
+| `mtu`           | No       | `int`    | MTU for the host-side interface. For `galactic-veth` this applies to both veth endpoints; for `galactic-tap` it applies to the tap interface.                                                                                                                      |
+| `namespace`     | No       | `string` | Kubernetes namespace used for NAD lookup (and, for `galactic-bgp`'s own stanza, `BGPRouter`/BGP CRD lookup). Resolution order: this field → `GALACTIC_CNI_NAMESPACE` env → `HostConf.Namespace` → `galactic-system`.                                               |
+| `dan`           | No       | `bool`   | `galactic-tap` only. Write a Directly Attachable Network file for the sandbox, so a Kata runtime-rs shim adopts this tap instead of discovering a network of its own. Off unless set. See [Directly attachable networking](#directly-attachable-networking) below. |
+| `hostOnlyPorts` | No       | `[]int`  | `galactic-tap` only. Up to 4 TCP ports the guest serves only to its node. The datapath drops traffic to them unless it is addressed to the guest's link-local address. See [Host-only ports](#host-only-ports) below.                                              |
+| `ipam`          | No       | `IPAM`   | IPAM delegation block (see [IPAM Fields](#ipam-fields) below). Presence alone decides whether IPAM runs at all — no env var or sibling field can trigger or suppress it.                                                                                           |
 
 Standard CNI fields (`cniVersion`, `name`, `dns`, `runtimeConfig`) are also
 supported via the embedded `types.PluginConf`. Both binaries declare support
@@ -95,7 +96,7 @@ across instance replacement. The directory is node-level configuration (see
 defaults to `/run/kata-containers/dans-rs`.
 
 Per attachment rather than per node, because the decision follows the
-workload: one cell runs guests of several runtimes over this same plugin, and
+workload: a cell may run guests of several runtimes over this same plugin, and
 only some of them read the file. It is carried in the CNI config because that
 is the one channel delivered identically to ADD, DEL, and CHECK, so no
 operation has to re-derive it.
@@ -105,9 +106,73 @@ prefix allocated to the attachment, so the guest kernel has nothing telling it
 the gateway is reachable and rejects the route as unreachable otherwise. The
 host side of the tap is given the same treatment.
 
+Neither side has to discover the other. The file gives the guest a permanent
+neighbor entry for each gateway, pointing at the tap's host MAC, and
+`galactic-bgp` reads the guest MAC back from the file and installs a permanent
+neighbor entry for the guest's addresses on the host side, as it does for a
+veth. Without them, a new guest's first packets wait for neighbor discovery to
+complete in both directions, which can hold its first DNS lookups for several
+seconds.
+
 A failed write fails ADD. Kata treats a missing file as "discover the network
 yourself", which produces a healthy-looking sandbox on the wrong network — a
 far worse outcome than an attachment that does not come up.
+
+#### Host-only ports
+
+Some runtimes put an agent of their own inside the guest, such as Unikraft's
+exec plugin, which listens on a TCP port on every guest address and asks for
+no credentials. On a VPC address, every other workload in the VPC can reach
+it. `"hostOnlyPorts"` lists those ports, and `tp_deliver` then drops TCP to
+them on this tap unless the packet is addressed to the guest's link-local
+address. Only the node can send to that address, because link-local traffic
+is never routed, so the runtime keeps its agent by dialing it there from the
+host.
+
+The check runs before traffic policy and whatever its mode, on every packet
+the host transmits to the tap: same-node delivery through the VRF, delivery
+from the fabric (`usid_ingress` redirects to a tap through its tc egress), and
+traffic the host itself sends. A non-first fragment carries no ports and
+passes, since its first fragment is judged. An IPv6 header chain the check
+cannot follow to the transport header is dropped rather than guessed.
+Refused packets are counted in `host_only_port_drops`, exported as
+`galactic_usid_host_only_port_drops_total`.
+
+`galactic-tap` writes the list into `host_only_port_table` at ADD, before
+the tap is addressed, and removes it at DEL. ADD fails on an invalid list, on
+a datapath that predates the table, or when the pinned `tp_deliver` does not
+reference the pinned table, rather than leaving a port open. The last covers
+a node rolled back to an older datapath, which keeps the newer table pinned
+while its `tp_deliver` never reads it.
+`galactic-bgp` brings the tap up only with `tp_deliver` attached, so on a
+router with no SRv6 locator, which attaches none, an attachment listing
+host-only ports stays down and its ADD fails. The
+entry lives in the pinned map, so it survives agent restarts and program
+replacement. `galactic-tap` also records the list in the tap's interface
+alias (`galactic-host-only-tcp=<ports>;owner=<container ID>`), and datapath
+repair writes back any entry a recreated map lost from it. The alias keeps the
+owning container ID because it is also the tap's ownership stamp: its DEL, and
+GC once its sandbox is gone, remove the tap only while it records them as the
+owner. The list is read only at ADD, so a
+change to it reaches an attachment only when it is added again.
+
+A node whose `galactic-tap` predates `"hostOnlyPorts"` ignores the field
+and would bring the guest up with the ports open. The installer therefore
+also installs the tap plugin as `galactic-tap-host-only`, and a conflist that
+lists host-only ports names that type instead of `galactic-tap`. The binary is
+the same; only its name tells the runtime the node can enforce the list. On an
+older node the runtime cannot find the plugin and ADD fails, so the guest
+does not start rather than starting exposed. A rollback leaves the newer
+`galactic-tap-host-only` on disk, and the `tp_deliver` check above still
+refuses the ports there. A node that has lost the file instead fails DEL for
+a sandbox whose conflist names it as well, so its teardown retries until the
+plugin is back.
+
+The check only refuses traffic; it grants nothing. While a node enforces
+[interface traffic policy](../designs/interface-traffic-policy.md), the
+host's link-local connection to the port and the guest's replies are ordinary
+Private traffic on that attachment, so whoever sets `"hostOnlyPorts"` also
+binds policies that allow them in both directions.
 
 DEL removes the file unconditionally, whether or not the attachment asked for
 one. Nothing in Kata removes it, so the CNI plugin owns it for the sandbox's
@@ -120,7 +185,7 @@ bare host route. Because a wider mask would normally make the kernel
 auto-install a connected route for the whole `/25` in the VRF table — exactly
 the subnet-router-anycast hazard the `/32` choice exists to avoid elsewhere —
 the address is added with `IFA_F_NOPREFIXROUTE`, which suppresses that
-auto-created route. The explicit pod-subnet `/32` route `hostgw.ConfigureHostGateway`
+auto-created route. The explicit pod-subnet `/32` route the host gateway step
 installs remains the only route governing delivery to the VM's address.
 
 ## IPAM Fields
@@ -274,15 +339,64 @@ EndpointSlice carries:
 - Annotation `galactic.datum.net/srv6-sid`: the computed SRv6 uSID
   (`internal/plumbing/srv6.ComputeSID`) routing to this pod's VRF — absent
   when this node's `BGPRouter` has no `srv6Locator`/`nodeID` configured.
+- Annotation `galactic.datum.net/sandbox-id`: the container ID of the pod
+  sandbox whose ADD wrote the slice.
 - `metadata.ownerReferences`: the owning Pod, so the Kubernetes garbage
   collector reclaims it if this plugin's own DEL is never run (a
-  force-deleted pod). CNI DEL deletes it explicitly and unconditionally on
-  the normal path — unlike the BGP CRDs, an EndpointSlice is 1:1 with
-  exactly one pod and is never shared with a sibling attachment, so DEL
-  deleting it immediately is safe.
+  force-deleted pod).
+
+CNI DEL deletes the EndpointSlice only when its `sandbox-id` annotation names
+the sandbox being torn down, with a UID and resourceVersion precondition on
+the delete. A pod keeps its name and often its UID across sandboxes, as when
+the kubelet rebuilds every sandbox after a node reboot, and the runtime can
+tear down the previous sandbox after the replacement's ADD. A slice naming
+another sandbox, or none, is left in place, and the owner reference removes it
+when the pod is deleted.
 
 CHECK verifies the EndpointSlice still exists with the expected address and
 annotations.
+
+`galactic-cni run` recreates a missing EndpointSlice every 5 minutes, on the
+same tick as its eBPF map sweeps
+(`internal/installer/endpointslice_repair.go`). It covers each Running pod
+bound to its node or to a virtual kubelet Node the node hosts, a Node labelled
+`unikraft.com/virtual-kubelet=true` that shares one of the node's `InternalIP`
+addresses. A Unikraft instance's pod is bound to such a Node while its tap and
+host link are on the host. For each pod, it reads the
+Multus `k8s.v1.cni.cncf.io/network-status` annotation, takes the last entry
+whose NetworkAttachmentDefinition chains `galactic-bgp` and carries an IPv6
+address, the default network's entry included, as a compute instance's
+Galactic attachment is its default network, and creates the slice from that
+definition's `vpc`, `vpcattachment` and `namespace`, with the SID computed
+from the node's `BGPRouter` and the VPC's `BGPVRFInstance`. It only creates:
+an existing slice is never rewritten, and an ADD that loses its create to the
+repair retries as an update. A recreated slice has no `sandbox-id` annotation
+until the pod's next ADD. An attachment whose definition no longer exists is
+passed over for the pod's earlier one. A pod whose definition, `BGPRouter` or
+`BGPVRFInstance` cannot be read is skipped, logged and retried on the next
+tick. When the virtual kubelet Nodes cannot be listed, the pass still covers
+the node's own pods but counts as failed.
+`galactic_endpointslice_repair_restored_total` counts the slices recreated,
+and `galactic_endpointslice_repair_failures_total` the passes that failed.
+
+The same pass reports a pod left on a superseded VPC attachment. A pod keeps
+the attachment its ADD ran with, and ADD names the host link after it. When the
+NetworkAttachmentDefinition is rewritten for a replacement `VPCAttachment`
+while the pod runs, nothing attaches the pod under the new one: the
+replacement gets no host link and no `BGPAdvertisement`, so it is never
+`Programmed`, until the pod is recreated. The guest stays on the original
+attachment's host link and VRF. Node-side cleanup keys on that host link, the
+pod's netns and the VPC rather than on the `VPCAttachment`, so none of it
+removes the original attachment while the pod runs. For every Running pod with
+a galactic attachment, whether or not its slice exists, the pass checks that
+the node holds the host link of the `vpc`/`vpcattachment` the definition names
+now. When it does not, the pass logs a warning naming the pod, both
+identifiers and the missing link, and counts the pod in
+`galactic_endpointslice_repair_superseded_pods`. The gauge changes only after a
+pass that examined every pod; a definition whose config cannot be parsed is
+skipped without holding it back. A pod whose sandbox is being recreated misses
+its host link for a moment, so a single pass can count it. Deleting a
+superseded pod re-attaches it under the current attachment.
 
 Both the pod's name and its namespace are parsed from `K8S_POD_NAME`/
 `K8S_POD_NAMESPACE` in `CNI_ARGS` (`internal/nadpatch.ParsePodName`/

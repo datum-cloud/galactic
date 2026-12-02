@@ -22,7 +22,6 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/egressroutemap"
 	"go.datum.net/galactic/internal/plumbing/intf"
-	"go.datum.net/galactic/internal/plumbing/srv6"
 	vrfpkg "go.datum.net/galactic/internal/plumbing/vrf"
 )
 
@@ -31,11 +30,22 @@ import (
 // root.
 var pinDir = attach.PinDir
 
-// errVRFNotInThisNetns marks the one vrfTableID failure that is an ordinary
-// condition rather than a fault: the VRF exists, but not in this process's
-// network namespace. applyVRFs skips such a VRF at debug level, since there is
-// nothing for this process to install for it anyway.
+// errVRFNotInThisNetns marks the vrfTableID failure that is usually an ordinary
+// condition rather than a fault: no kernel VRF exists in this process's network
+// namespace, typically because the ingress sidecar created it inside an Envoy
+// pod's. applyVRFs skips such a VRF without failing it, but keeps retrying,
+// since a VRF the CNI has not created yet looks exactly the same.
 var errVRFNotInThisNetns = errors.New("kernel VRF interface is not in this process's network namespace")
+
+// resolveVRFTable and probeVRFDatapath are the kernel-facing steps applyVRFs
+// runs for a VRF not yet applied, and snapshotVRFTables the listing it
+// re-checks applied VRFs against. Package vars so tests can make them fail
+// and then succeed without real VRF devices or bpffs.
+var (
+	resolveVRFTable   = vrfTableID
+	probeVRFDatapath  = probeEgressRouteWrite
+	snapshotVRFTables = vrfTableSnapshot
+)
 
 // startRIBMonitor starts the shared EVPN best-path watcher goroutine, once per
 // runtime lifetime however many VRFs exist. It installs and removes routes in
@@ -43,6 +53,10 @@ var errVRFNotInThisNetns = errors.New("kernel VRF interface is not in this proce
 // withdrawn, dispatching each path to its VRF through the route-target index.
 // One goroutine and subscription for all VRFs, because a node can host
 // thousands and one per VRF would not scale.
+//
+// It also starts the plain-route reconciler, which owns the kernel routes for
+// paths carrying no route target, and the loop retrying VRF routes whose
+// install failed.
 func (r *GoBGPRuntime) startRIBMonitor(b *gobgpserver.BgpServer) {
 	if r.srvCtx == nil {
 		slog.Info("startRIBMonitor: skipping — srvCtx is nil")
@@ -55,6 +69,20 @@ func (r *GoBGPRuntime) startRIBMonitor(b *gobgpserver.BgpServer) {
 			defer r.wg.Done()
 			r.watchEVPNRIB(r.srvCtx, b)
 		}()
+		if r.plain != nil {
+			r.wg.Add(1)
+			go func() {
+				defer r.wg.Done()
+				r.plain.run(r.srvCtx)
+			}()
+		}
+		if r.vrf != nil {
+			r.wg.Add(1)
+			go func() {
+				defer r.wg.Done()
+				r.vrf.run(r.srvCtx)
+			}()
+		}
 	})
 }
 
@@ -126,52 +154,58 @@ func (r *GoBGPRuntime) processEVPNPath(path *apiutil.Path, logPrefix string) {
 	tableID := install.tableID
 
 	prefix := addrToIPNet(ipPrefix.IPPrefix, int(ipPrefix.IPPrefixLength))
+	routePrefix := netip.PrefixFrom(ipPrefix.IPPrefix, int(ipPrefix.IPPrefixLength)).Masked()
 
 	if path.Withdrawal {
 		slog.Info(logPrefix+": withdrawing route", "prefix", prefix, "table", tableID, "plain", install.plain)
-		var delErr error
 		if install.plain {
-			delErr = srv6.RouteMainDel(prefix, tableID)
-		} else {
-			delErr = srv6.RouteEgressDel(prefix, tableID)
+			r.plain.withdraw(routePrefix)
+			return
 		}
-		if delErr != nil {
+		if delErr := r.vrf.withdraw(vrfRouteKey{tableID: tableID, prefix: routePrefix}); delErr != nil {
 			slog.Error(logPrefix+": route delete failed", "prefix", prefix, "table", tableID, "err", delErr)
 		}
 		return
 	}
 
-	// The destination SID travels in the BGP Prefix-SID attribute, not the EVPN
-	// route's Gateway IP field. That field cannot carry an IPv6 SID for an IPv4
-	// prefix, since RFC 9136 requires the Gateway IP and Prefix to share an
-	// address family, so reading it installs a garbage segment for every IPv4
-	// VPC prefix. Fall back to the transit next hop for non-SRv6
-	// advertisements, which carry no Prefix-SID.
-	gw, ok := evpnPrefixSID(path.Attrs)
+	gw := evpnGateway(path.Attrs)
+
+	slog.Info(logPrefix+": installing route", "prefix", prefix, "gw", gw, "table", tableID, "plain", install.plain)
+	if install.plain {
+		// The reconciler installs it, and keeps its next hop current.
+		r.plain.set(routePrefix, gw)
+		return
+	}
+	// Retried by r.vrf until it installs or is withdrawn, since BGP will not
+	// deliver this path again unless it changes.
+	r.vrf.install(vrfRouteKey{tableID: tableID, prefix: routePrefix}, gw)
+}
+
+// evpnGateway returns the SID an EVPN Type 5 path's route encapsulates toward.
+//
+// The destination SID travels in the BGP Prefix-SID attribute, not the EVPN
+// route's Gateway IP field. That field cannot carry an IPv6 SID for an IPv4
+// prefix, since RFC 9136 requires the Gateway IP and Prefix to share an
+// address family, so reading it installs a garbage segment for every IPv4
+// VPC prefix. Fall back to the transit next hop for non-SRv6
+// advertisements, which carry no Prefix-SID.
+func evpnGateway(attrs []bgp.PathAttributeInterface) net.IP {
+	gw, ok := evpnPrefixSID(attrs)
 	if !ok {
-		if nh := evpnMpReachNexthop(path.Attrs); nh != "" {
+		if nh := evpnMpReachNexthop(attrs); nh != "" {
 			if addr, err := netip.ParseAddr(nh); err == nil {
 				gw = addrToNetIP(addr)
 			}
 		}
 	}
-
-	slog.Info(logPrefix+": installing route", "prefix", prefix, "gw", gw, "table", tableID, "plain", install.plain)
-	var addErr error
-	if install.plain {
-		addErr = srv6.RouteMainAdd(prefix, gw, tableID)
-	} else {
-		addErr = srv6.RouteEgressAdd(prefix, gw, tableID)
-	}
-	if addErr != nil {
-		slog.Error(logPrefix+": route install failed", "prefix", prefix, "gw", gw, "table", tableID, "err", addErr)
-	}
+	return gw
 }
 
 // routeInstall is matchTableID's result: which kernel table the route belongs
 // in, and which installer to use. plain selects an ordinary next-hop route for
-// a path with no route target; otherwise the route is encapsulated toward a
-// uSID decap SID.
+// a path with no route target, owned by the plain-route reconciler, which
+// ignores tableID; otherwise the route is encapsulated toward a uSID decap SID
+// in VRF table tableID.
 type routeInstall struct {
 	tableID uint32
 	plain   bool
@@ -188,12 +222,13 @@ type routeInstall struct {
 // A path carrying no route target is not VRF-scoped by construction, since the
 // extended communities attribute is attached only when there is at least one.
 // The anycast ingress-VIP advertisements are the case today, and they leave
-// VRFID and Function unset for exactly this reason. Such a path goes into the
-// main routing table as a plain route rather than an encapsulated one.
+// VRFID and Function unset for exactly this reason, as do the egress shards'
+// SID and masquerade-address advertisements. Such a path becomes a plain route
+// rather than an encapsulated one; see srv6.PlainRouteTable.
 //
 // The distinction is on the absence of any route target, not on a lookup miss,
 // so a path naming a VRF this node does not have still returns false rather
-// than landing in the main table by accident.
+// than becoming a plain route by accident.
 func (r *GoBGPRuntime) matchTableID(attrs []bgp.PathAttributeInterface) (routeInstall, bool) {
 	r.rtIndexMu.RLock()
 	defer r.rtIndexMu.RUnlock()
@@ -238,18 +273,14 @@ func (r *GoBGPRuntime) matchTableID(attrs []bgp.PathAttributeInterface) (routeIn
 // there. On a node running only the sidecar for a VPC, that lookup fails on
 // every reconcile and no restart or wait changes it.
 //
-// Skipping quietly is the honest handling. On such a node the egress routes
+// Skipping without failing the VRF is the honest handling. On such a node the egress routes
 // this table ID would install are already written per-EndpointSlice by the
 // sidecar itself, and Envoy only connects to backends those slices published,
 // so there is nothing for this process to add.
 func vrfTableID(vrfName string) (uint32, error) {
-	parts := strings.SplitN(vrfName, "-", 2)
-	if len(parts) != 2 {
-		return 0, fmt.Errorf("VRF name %q does not contain '-'", vrfName)
-	}
-	vpc, err := intf.HexToBase62(parts[0])
+	vpc, err := vrfVPC(vrfName)
 	if err != nil {
-		return 0, fmt.Errorf("VRF name %q: could not decode VPC segment %q back to base62: %w", vrfName, parts[0], err)
+		return 0, err
 	}
 
 	tableID, err := vrfpkg.TableID(vpc)
@@ -260,6 +291,45 @@ func vrfTableID(vrfName string) (uint32, error) {
 		return 0, fmt.Errorf("VRF %q: %w", vrfName, err)
 	}
 	return tableID, nil
+}
+
+// vrfVPC returns the base62 VPC of a VRF named "{vpc}-{node}"; see
+// vrfTableID.
+func vrfVPC(vrfName string) (string, error) {
+	parts := strings.SplitN(vrfName, "-", 2)
+	if len(parts) != 2 {
+		return "", fmt.Errorf("VRF name %q does not contain '-'", vrfName)
+	}
+	vpc, err := intf.HexToBase62(parts[0])
+	if err != nil {
+		return "", fmt.Errorf("VRF name %q: could not decode VPC segment %q back to base62: %w", vrfName, parts[0], err)
+	}
+	return vpc, nil
+}
+
+// vrfTableSnapshot lists this namespace's VRFs once and returns a resolver
+// that answers as vrfTableID does from that listing, so applyVRFs re-checks
+// every applied VRF for the cost of one link dump.
+func vrfTableSnapshot() (func(vrfName string) (uint32, error), error) {
+	links, err := vrfpkg.ListVRFLinks()
+	if err != nil {
+		return nil, err
+	}
+	tables := make(map[string]uint32, len(links))
+	for _, l := range links {
+		tables[l.Name] = l.Table
+	}
+	return func(vrfName string) (uint32, error) {
+		vpc, err := vrfVPC(vrfName)
+		if err != nil {
+			return 0, err
+		}
+		table, ok := tables[intf.GenerateInterfaceNameVRF(vpc)]
+		if !ok {
+			return 0, fmt.Errorf("VRF %q: %w", vrfName, errVRFNotInThisNetns)
+		}
+		return table, nil
+	}, nil
 }
 
 // evpnMpReachNexthop returns the MpReachNLRI next-hop address from attrs, or ""

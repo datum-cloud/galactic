@@ -10,20 +10,29 @@ spec:
           image: galactic-cni:latest
           imagePullPolicy: Never
           env:
-            # Fabric-wide NAT66 shard SIDs
-            - name: GALACTIC_CNI_EGRESS_SHARD_SIDS
-              value: "2001:db8:ff01:2001:e001::,2001:db8:ff02:2001:e001::,2001:db8:ff03:2001:e001::"
+            # GALACTIC_CNI_EGRESS_SHARD_SIDS is per site, not here: each
+            # site's compute node egresses only through that site's own edge
+            # shards (<site>/egress-shards-patch.yaml).
             # Fabric-wide NAT64 prefix
             - name: GALACTIC_CNI_NAT64_PREFIX
               value: "2001:db8:64::/96"
-            # Fabric uplink the eBPF hook attaches to
+            # Fabric uplink the eBPF hook attaches to: bond0, the first
+            # uplink on every node (see gvpc.clab.yaml's links comment). A
+            # bond expands to its master plus members.
             - name: GALACTIC_CNI_EBPF_INTERFACES
-              value: eth1
+              value: bond0
       containers:
         - name: credential-refresh
           image: galactic-cni:latest
           imagePullPolicy: Never
           env:
+            # The lab enforces interface traffic policy, though production
+            # defaults to off: every tenant interface denies until
+            # galactic-router publishes its bindings, and each tenant's
+            # fixtures grant what the lab's checks send
+            # (resources/tenants/policies/, verify:traffic-policy).
+            - name: GALACTIC_CNI_TRAFFIC_POLICY
+              value: enforce
             # Fabric uplink the eBPF hook attaches to
             - name: GALACTIC_CNI_EBPF_INTERFACES
-              value: eth1
+              value: bond0

@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,6 +26,18 @@ import (
 // interface-set re-evaluation rather than one per netlink message. A var, not a
 // const, so tests can shrink it.
 var debounceInterval = 250 * time.Millisecond
+
+// detachHoldDown is how long an attached interface that drops out of the
+// resolved set keeps its hook before Watch detaches it, as long as its link
+// still exists. A var, not a const, so tests can shrink it.
+//
+// An uplink found only through BGP-learned routes leaves the resolved set
+// whenever the underlay routing daemon withdraws those routes, which FRR does
+// for the length of every restart. Detaching on the first re-evaluation that
+// misses it drops all SRv6 traffic still arriving on that uplink until the
+// routes come back. An uplink that really stops carrying fabric routes still
+// loses the hook once this passes.
+var detachHoldDown = 60 * time.Second
 
 // linkSubscribeFn and routeSubscribeFn are override points so tests can
 // simulate interface and route change events without a live netlink socket or
@@ -40,6 +54,11 @@ var (
 // its own.
 var resolveInterfacesFn = ResolveInterfaces
 
+// reconcileFn is an override point so tests can drive Watch's publication of
+// the attached set without root or a loaded program. Production always leaves
+// it at reconcile.
+var reconcileFn = reconcile
+
 // onReconcileDone is a test-only hook invoked after every debounced
 // re-evaluation, whether or not anything changed and whether or not resolution
 // failed, so tests can wait deterministically instead of sleeping. Production
@@ -53,6 +72,12 @@ var onReconcileDone = func() {}
 type Watcher struct {
 	alive atomic.Bool
 	nudge chan struct{}
+
+	// mu guards attached and onChange, and is held across every onChange call
+	// so two calls never run at once or land out of order.
+	mu       sync.Mutex
+	attached []string
+	onChange func([]string)
 }
 
 // newWatcher creates a Watcher in its not-yet-started state. It is marked alive
@@ -90,6 +115,64 @@ func (w *Watcher) Reconcile() {
 	}
 }
 
+// OnChange registers fn to receive the attached interface set, in resolution
+// order, every time it changes. If the loop has already published a set, fn
+// receives it before OnChange returns, so a caller registering after the loop
+// started misses nothing. Registering again replaces the previous fn.
+//
+// The CNI plugin reads its uplink list from a file the installer writes once,
+// before BGP has converged. A link the fabric routes over only later is
+// attached here but invisible to the plugin, which then rejects every route
+// leaving through it. fn is how the daemon keeps that file in step.
+//
+// fn runs on the watch loop's goroutine and blocks the next re-evaluation
+// until it returns, so it must not block for long.
+func (w *Watcher) OnChange(fn func([]string)) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.onChange = fn
+	if fn != nil && w.attached != nil {
+		fn(slices.Clone(w.attached))
+	}
+}
+
+// publish records names as the attached set and passes it to the registered
+// OnChange fn, if it differs from the set last recorded.
+//
+// An empty set is never published. It means every attach just failed, and
+// those are retried on the next re-evaluation; publishing it would tell the
+// plugin to fall back to its own detection for no gain.
+func (w *Watcher) publish(names []string) {
+	if w == nil || len(names) == 0 {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.attached != nil && slices.Equal(w.attached, names) {
+		return
+	}
+	w.attached = slices.Clone(names)
+	if w.onChange != nil {
+		w.onChange(slices.Clone(names))
+	}
+}
+
+// attachedInOrder returns the names in resolved that are also in attached, in
+// resolved's order. A set loses the order ResolveInterfaces returns, and the
+// first entry matters: it is the uplink a DSR reply is redirected toward.
+func attachedInOrder(resolved []string, attached map[string]struct{}) []string {
+	out := make([]string, 0, len(resolved))
+	for _, name := range resolved {
+		if _, ok := attached[name]; ok {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
 // logDegradedSubscription logs a netlink subscription channel closing, which
 // Watch reacts to by nil-ing that channel so its select case never fires again.
 // otherKindAlreadyNil says whether the other subscription is already gone,
@@ -123,15 +206,20 @@ func logDegradedSubscription(kind string, otherKindAlreadyNil bool) {
 //     the default-route interface, which a diff-only reconcile never notices.
 //   - Every interface no longer present has this package's filter removed, so a
 //     downed or reassigned interface stops forwarding into whatever VRF its
-//     Argument used to resolve to.
+//     Argument used to resolve to. While its link still exists, that waits
+//     until it has been missing for detachHoldDown. A link that no longer
+//     exists is dropped at once. When a hold-down ends, Watch re-evaluates on
+//     its own, with or without a netlink event.
 //
 // A per-interface attach or detach failure is logged and retried on the next
 // re-evaluation, for as long as the mismatch persists. A resolution failure is
 // likewise logged and skipped, leaving the previous attachment set in place
 // rather than tearing anything down on a transient error.
 //
-// w, when non-nil, is marked alive while this loop runs and supplies the
-// out-of-band re-evaluation trigger. Passing nil disables both.
+// w, when non-nil, is marked alive while this loop runs, supplies the
+// out-of-band re-evaluation trigger, and receives the attached set, initial
+// first and then after every re-evaluation that changes it (see
+// Watcher.OnChange). Passing nil disables all three.
 //
 // Returns nil when ctx is canceled, and a non-nil error only if establishing
 // the initial netlink subscriptions fails.
@@ -178,6 +266,25 @@ func Watch(ctx context.Context, program *ebpf.Program, initial []string, w *Watc
 	}
 
 	current := toSet(initial)
+	order := slices.Clone(initial)
+	w.publish(initial)
+
+	// missingSince records when each attached interface left the resolved set.
+	missingSince := make(map[string]time.Time)
+	var holdTimer *time.Timer
+	var holdC <-chan time.Time
+	resetHoldTimer := func(expiry time.Time) {
+		if holdTimer != nil {
+			holdTimer.Stop()
+		}
+		holdTimer, holdC = nil, nil
+		if expiry.IsZero() {
+			return
+		}
+		holdTimer = time.NewTimer(time.Until(expiry))
+		holdC = holdTimer.C
+	}
+	defer resetHoldTimer(time.Time{})
 
 	var debounceTimer *time.Timer
 	var debounceC <-chan time.Time
@@ -227,6 +334,12 @@ func Watch(ctx context.Context, program *ebpf.Program, initial []string, w *Watc
 			// event coalesces into one re-evaluation.
 			scheduleReevaluate()
 
+		case <-holdC:
+			// A hold-down ended. Re-evaluate so an interface that is still
+			// missing is detached without waiting for another event.
+			holdC = nil
+			scheduleReevaluate()
+
 		case <-debounceC:
 			debounceC = nil
 			next, err := resolveInterfacesFn()
@@ -235,7 +348,18 @@ func Watch(ctx context.Context, program *ebpf.Program, initial []string, w *Watc
 				onReconcileDone()
 				continue
 			}
-			current = reconcile(program, current, toSet(next))
+			fresh := toSet(next)
+			held, expiry := holdMissing(current, fresh, missingSince, time.Now())
+			for _, name := range held {
+				fresh[name] = struct{}{}
+			}
+			current = reconcileFn(program, current, fresh)
+			// Held interfaces go after the resolved ones, in their last
+			// published order, so the first entry stays the default-route
+			// interface.
+			order = attachedInOrder(append(slices.Clone(next), inOrder(held, order)...), current)
+			w.publish(order)
+			resetHoldTimer(expiry)
 			// The uplink set just moved, or a link/route event says it may
 			// have. Drop the cached ifindexes so an egress route resolved
 			// right after an interface appears is judged against the new set
@@ -272,6 +396,88 @@ func StartWatching(ctx context.Context, pinDir string) (
 	}()
 
 	return objs, ifaces, watcher, nil
+}
+
+// holdMissing returns the interfaces in current that are missing from next but
+// still inside their detachHoldDown, and the earliest time one of those holds
+// ends, zero when nothing is held. missingSince is updated in place: an
+// interface's hold starts when it is first seen missing, and its entry is
+// dropped once it resolves again or is no longer attached. An expired entry
+// stays while the interface is attached, so a failed detach is retried.
+//
+// An interface whose link is gone (netlink.LinkNotFoundError) is not held. Any
+// other lookup error holds it as if the link exists.
+func holdMissing(current, next map[string]struct{}, missingSince map[string]time.Time, now time.Time) (
+	held []string, expiry time.Time,
+) {
+	for name := range missingSince {
+		_, attached := current[name]
+		_, resolved := next[name]
+		if !attached || resolved {
+			delete(missingSince, name)
+		}
+	}
+
+	var started, expired []string
+	for name := range current {
+		if _, ok := next[name]; ok {
+			continue
+		}
+		if _, err := linkByNameFn(name); err != nil {
+			var notFound netlink.LinkNotFoundError
+			if errors.As(err, &notFound) {
+				delete(missingSince, name)
+				continue
+			}
+		}
+		since, ok := missingSince[name]
+		if !ok {
+			since = now
+			missingSince[name] = now
+			started = append(started, name)
+		}
+		deadline := since.Add(detachHoldDown)
+		if !now.Before(deadline) {
+			expired = append(expired, name)
+			continue
+		}
+		held = append(held, name)
+		if expiry.IsZero() || deadline.Before(expiry) {
+			expiry = deadline
+		}
+	}
+
+	sort.Strings(held)
+	if len(started) != 0 && detachHoldDown > 0 {
+		sort.Strings(started)
+		slog.Info("attach: interface left the resolved set, keeping it attached until the hold-down ends",
+			"interfaces", started, "holdDown", detachHoldDown)
+	}
+	if len(expired) != 0 {
+		sort.Strings(expired)
+		slog.Info("attach: hold-down ended with the interface still unresolved, detaching",
+			"interfaces", expired)
+	}
+	return held, expiry
+}
+
+// inOrder returns names sorted by their position in order, with any name order
+// does not contain after the rest, keeping their order in names.
+func inOrder(names, order []string) []string {
+	pos := make(map[string]int, len(order))
+	for i, name := range order {
+		pos[name] = i
+	}
+	out := slices.Clone(names)
+	sort.SliceStable(out, func(i, j int) bool {
+		pi, iok := pos[out[i]]
+		pj, jok := pos[out[j]]
+		if iok && jok {
+			return pi < pj
+		}
+		return iok && !jok
+	})
+	return out
 }
 
 // toSet converts a slice of interface names into a set, for

@@ -1,0 +1,23 @@
+# The lab's CONNECT-IP service served through dfw's public listener: the
+# provider/ overlay plus config/masque/provider/components/public-listener,
+# with the listener on dfw's VIPs 2001:db8:6060:1::443 and 198.51.100.43,
+# inside the prefixes galactic-controller accepts
+# (../../galactic-edge/controller/kustomization.yaml) and unused by ns60 (::1,
+# .1) and TestListenerBackend (::95, .30).
+#
+# Not applied as-is: the EdgeService's vpcRef.uid and clientPool are
+# placeholders, and both are immutable. TestMASQUEPublicListener
+# (task verify:masque-listener) reads them from the edge-ingress-masque VPC
+# and applies this overlay through one more that patches them in.
+resources:
+  - ../provider
+components:
+  - ../../../../../config/masque/provider/components/public-listener
+patches:
+  - target:
+      kind: EdgeListener
+      name: masque-public
+    patch: |-
+      - op: replace
+        path: /spec/addresses
+        value: ["2001:db8:6060:1::443", "198.51.100.43"]

@@ -1,0 +1,28 @@
+# CONNECT-IP over HTTP/3 on UDP/443 and over HTTP/2 on TCP/443, both to the
+# provider's port 8443. The addresses are documentation placeholders: an
+# overlay sets one IPv6 and one IPv4 address from the cell's gateway VIP
+# prefixes (galactic-controller --edge-listener-vip-prefixes). The gateway
+# health check probes TCP 8443 on each listener attachment.
+apiVersion: galactic.datumapis.com/v1alpha1
+kind: EdgeListener
+metadata:
+  name: masque-public
+  namespace: galactic-system
+spec:
+  providerRef:
+    name: masque
+  serviceRef:
+    namespace: galactic-system
+    name: masque-ingress
+  addresses:
+    - 2001:db8::443
+    - 192.0.2.43
+  ports:
+    - protocol: udp
+      port: 443
+      backendPort: 8443
+    - protocol: tcp
+      port: 443
+      backendPort: 8443
+  sessionAffinity: ClientIPAndProtocol
+  failurePolicy: FailClosed

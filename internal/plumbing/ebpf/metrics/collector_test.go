@@ -6,6 +6,7 @@ package metrics
 
 import (
 	"errors"
+	"fmt"
 	"strconv"
 	"testing"
 
@@ -15,6 +16,7 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
 	"go.datum.net/galactic/internal/plumbing/ebpf/uformat"
 	"go.datum.net/galactic/internal/plumbing/ebpf/usidmap"
+	"go.datum.net/galactic/internal/plumbing/intf"
 )
 
 const (
@@ -97,7 +99,7 @@ func TestCollector_VRFPacketsAndBytes(t *testing.T) {
 	putVRFEntry(t, vrfFake, testBlock, 0x001, vrfTableID1, 10, 1000)
 	putVRFEntry(t, vrfFake, testBlock, 0x002, vrfTableID2, 20, 2000)
 
-	c := NewCollector(usidmap.NewVRFTable(vrfFake), usidmap.NewLocatorTable(newFakeTable()), fakeDropReasons{})
+	c := NewCollector(usidmap.NewVRFTable(vrfFake), usidmap.NewLocatorTable(newFakeTable()), fakeDropReasons{}, nil)
 	metrics := collect(t, c)
 
 	wantVRFTableID := map[string]string{
@@ -132,6 +134,110 @@ func TestCollector_VRFPacketsAndBytes(t *testing.T) {
 	}
 }
 
+// putVPCAttribution writes a raw vpc_attribution_table entry directly into
+// fake, matching putVRFEntry's own bypass-Register shape above.
+// The VRF interface is the name intf.GenerateInterfaceNameVRF gives vpc.
+func putVPCAttribution(t *testing.T, fake *fakeTable, block uint64, argument uint16, vpc uint64, vpcAttachment uint32) {
+	t.Helper()
+	key, err := uformat.NewVRFKey(block, argument)
+	if err != nil {
+		t.Fatalf("uformat.NewVRFKey: %v", err)
+	}
+	value := prog.UsidVpcAttributionValue{
+		Vpc:           vpc,
+		VpcAttachment: vpcAttachment,
+	}
+	copy(value.VrfInterface[:], vrfInterfaceFor(t, vpc))
+	if err := fake.Put(uint64(key), value); err != nil {
+		t.Fatalf("fake.Put: %v", err)
+	}
+}
+
+// vrfInterfaceFor returns the VRF device name of the VPC with numeric
+// identifier vpc.
+func vrfInterfaceFor(t *testing.T, vpc uint64) string {
+	t.Helper()
+	encoded, err := intf.HexToBase62(strconv.FormatUint(vpc, 16))
+	if err != nil {
+		t.Fatalf("HexToBase62: %v", err)
+	}
+	return intf.GenerateInterfaceNameVRF(encoded)
+}
+
+func TestCollector_VPCAttribution(t *testing.T) {
+	// 0x2589 base62-round-trips to a short, easy-to-recognize string; the
+	// exact identifiers don't matter, only that they survive a decode ->
+	// store -> re-encode round trip unchanged.
+	const (
+		vpc1           uint64 = 0x2589
+		vpcAttachment1 uint32 = 0x07
+		vpc2           uint64 = 0xDEAD
+		vpcAttachment2 uint32 = 0x0B
+	)
+	wantVPC1, err := intf.HexToBase62(strconv.FormatUint(vpc1, 16))
+	if err != nil {
+		t.Fatalf("HexToBase62: %v", err)
+	}
+	wantVPCAttachment1, err := intf.HexToBase62(strconv.FormatUint(uint64(vpcAttachment1), 16))
+	if err != nil {
+		t.Fatalf("HexToBase62: %v", err)
+	}
+
+	vrfFake := newFakeTable()
+	putVRFEntry(t, vrfFake, testBlock, 0x001, 1, 10, 1000)  // has a matching attribution row below
+	putVRFEntry(t, vrfFake, testBlock2, 0x002, 2, 20, 2000) // no attribution row for THIS block -- must still report
+
+	attrFake := newFakeTable()
+	putVPCAttribution(t, attrFake, testBlock, 0x001, vpc1, vpcAttachment1)
+	// Same Argument as the testBlock2 vrf_table row above, but registered
+	// under testBlock instead -- must not satisfy that lookup, proving
+	// vpc_attribution_table is keyed on (Block, Argument) together, matching
+	// vrf_table's own key (uformat.NewVRFKey), not Argument alone.
+	putVPCAttribution(t, attrFake, testBlock, 0x002, vpc2, vpcAttachment2)
+
+	c := NewCollector(
+		usidmap.NewVRFTable(vrfFake), usidmap.NewLocatorTable(newFakeTable()), fakeDropReasons{},
+		usidmap.NewVPCAttributionTable(attrFake),
+	)
+	metrics := collect(t, c)
+
+	var sawAttributed, sawUnattributed int
+	for _, m := range metrics {
+		switch {
+		case labelValue(m, labelBlock) == formatBlock(testBlock) && labelValue(m, "argument") == "1":
+			if got := labelValue(m, "vpc"); got != wantVPC1 {
+				t.Errorf("argument=1: vpc label = %q, want %q", got, wantVPC1)
+			}
+			if got := labelValue(m, "vpc_attachment"); got != wantVPCAttachment1 {
+				t.Errorf("argument=1: vpc_attachment label = %q, want %q", got, wantVPCAttachment1)
+			}
+			if got, want := labelValue(m, "vrf_interface"), vrfInterfaceFor(t, vpc1); got != want {
+				t.Errorf("argument=1: vrf_interface label = %q, want %q", got, want)
+			}
+			sawAttributed++
+		case labelValue(m, labelBlock) == formatBlock(testBlock2) && labelValue(m, "argument") == "2":
+			if got := labelValue(m, "vpc"); got != "" {
+				t.Errorf("argument=2: vpc label = %q, want empty (no attribution row for this block)", got)
+			}
+			if got := labelValue(m, "vpc_attachment"); got != "" {
+				t.Errorf("argument=2: vpc_attachment label = %q, want empty (no attribution row for this block)", got)
+			}
+			if got := labelValue(m, "vrf_interface"); got != "" {
+				t.Errorf("argument=2: vrf_interface label = %q, want empty (no attribution row for this block)", got)
+			}
+			sawUnattributed++
+		}
+	}
+	// Each argument emits both a packets and a bytes sample.
+	if sawAttributed != 2 {
+		t.Errorf("saw %d attributed samples for argument=1, want 2", sawAttributed)
+	}
+	if sawUnattributed != 2 {
+		t.Errorf("saw %d unattributed samples for argument=2, want 2 -- a missing attribution row must "+
+			"not drop the vrf_table sample", sawUnattributed)
+	}
+}
+
 func TestCollector_BlockUtilization(t *testing.T) {
 	locFake := newFakeTable()
 	loc := usidmap.NewLocatorTable(locFake)
@@ -140,7 +246,7 @@ func TestCollector_BlockUtilization(t *testing.T) {
 	}
 
 	vrfFake := newFakeTable()
-	c := NewCollector(usidmap.NewVRFTable(vrfFake), loc, fakeDropReasons{})
+	c := NewCollector(usidmap.NewVRFTable(vrfFake), loc, fakeDropReasons{}, nil)
 
 	t.Run("zero entries reports zero, not absent", func(t *testing.T) {
 		metrics := collect(t, c)
@@ -200,10 +306,11 @@ func findBlockGauges(metrics []*dto.Metric, block uint64) (used, ratio float64, 
 
 func TestCollector_Drops(t *testing.T) {
 	drops := fakeDropReasons{
-		prog.DropReasonUnknownArgument: 42,
-		prog.DropReasonFibLookupFailed: 7,
+		prog.DropReasonUnknownArgument:    42,
+		prog.DropReasonFibLookupFailed:    7,
+		prog.DropReasonServiceRouteDenied: 3,
 	}
-	c := NewCollector(usidmap.NewVRFTable(newFakeTable()), usidmap.NewLocatorTable(newFakeTable()), drops)
+	c := NewCollector(usidmap.NewVRFTable(newFakeTable()), usidmap.NewLocatorTable(newFakeTable()), drops, nil)
 
 	metrics := collect(t, c)
 
@@ -222,20 +329,21 @@ func TestCollector_Drops(t *testing.T) {
 		"strip_failed":          0,
 		"fib_lookup_failed":     7,
 		"redirect_failed":       0,
+		"service_route_denied":  3,
 	}
 	for reason, wantVal := range want {
 		got, ok := seen[reason]
 		if !ok {
-			t.Errorf("reason %q not emitted at all (all %d drop reasons must always be emitted, even at zero)",
-				reason, prog.DropReasonCount)
+			t.Errorf("reason %q not emitted at all (all %d metric reasons must always be emitted, even at zero)",
+				reason, len(prog.DropReasonMetricIndices))
 			continue
 		}
 		if got != wantVal {
 			t.Errorf("reason %q = %v, want %v", reason, got, wantVal)
 		}
 	}
-	if len(seen) != int(prog.DropReasonCount) {
-		t.Errorf("emitted %d distinct drop reasons, want %d", len(seen), prog.DropReasonCount)
+	if len(seen) != len(prog.DropReasonMetricIndices) {
+		t.Errorf("emitted %d distinct drop reasons, want %d", len(seen), len(prog.DropReasonMetricIndices))
 	}
 }
 
@@ -257,7 +365,8 @@ func (erroringIterator) Next(any, any) bool { return false }
 func (erroringIterator) Err() error         { return errors.New("simulated map iteration failure") }
 
 func TestCollector_VRFListErrorReportsInvalidMetric(t *testing.T) {
-	c := NewCollector(usidmap.NewVRFTable(erroringTable{}), usidmap.NewLocatorTable(newFakeTable()), fakeDropReasons{})
+	c := NewCollector(
+		usidmap.NewVRFTable(erroringTable{}), usidmap.NewLocatorTable(newFakeTable()), fakeDropReasons{}, nil)
 
 	// 256, not a count sized to exactly this test's own metrics: Collect
 	// sends synchronously and this channel isn't drained concurrently
@@ -282,5 +391,171 @@ func TestCollector_VRFListErrorReportsInvalidMetric(t *testing.T) {
 	}
 	if !sawInvalid {
 		t.Error("expected at least one metric to fail Write() (an InvalidMetric) when vrf_table listing fails")
+	}
+}
+
+// fakeMSSClampTable is mss_clamp_table's single entry.
+type fakeMSSClampTable struct {
+	value prog.UsidMssClampValue
+	err   error
+}
+
+func (f fakeMSSClampTable) Lookup(key, valueOut any) error {
+	if f.err != nil {
+		return f.err
+	}
+	if k, ok := key.(uint32); !ok || k != 0 {
+		return fmt.Errorf("fakeMSSClampTable: key %v, want uint32(0)", key)
+	}
+	*valueOut.(*prog.UsidMssClampValue) = f.value
+	return nil
+}
+
+func TestCollector_MSSClamp(t *testing.T) {
+	stats := fakeDropReasons{prog.MSSClampStatClampedIPv6: 9, prog.MSSClampStatWalkLimit: 2}
+	table := fakeMSSClampTable{value: prog.UsidMssClampValue{MssIpv4: 1420, MssIpv6: 1400}}
+	c := NewCollector(
+		usidmap.NewVRFTable(newFakeTable()), usidmap.NewLocatorTable(newFakeTable()), fakeDropReasons{}, nil,
+	).
+		WithMSSClamp(stats, table)
+
+	results := map[string]float64{}
+	limits := map[string]float64{}
+	for _, m := range collect(t, c) {
+		if r := labelValue(m, "result"); r != "" {
+			results[r] = metricValue(m)
+		}
+		if f := labelValue(m, "family"); f != "" {
+			limits[f] = metricValue(m)
+		}
+	}
+
+	// Every outcome is always emitted, even at zero, so a rate() over one
+	// never starts from a missing series.
+	if len(results) != int(prog.MSSClampStatCount) {
+		t.Errorf("emitted %d MSS clamp outcomes, want all %d", len(results), prog.MSSClampStatCount)
+	}
+	for name, want := range map[string]float64{"clamped_ipv6": 9, "walk_limit": 2, "clamped_ipv4": 0} {
+		if results[name] != want {
+			t.Errorf("result %q = %v, want %v", name, results[name], want)
+		}
+	}
+	if limits["ipv4"] != 1420 || limits["ipv6"] != 1400 {
+		t.Errorf("limits = %v, want ipv4 1420 and ipv6 1400", limits)
+	}
+}
+
+// TestCollector_MSSClampOptional checks a collector built without the clamp's
+// maps emits none of its series, the state of every existing caller.
+func TestCollector_MSSClampOptional(t *testing.T) {
+	c := NewCollector(usidmap.NewVRFTable(newFakeTable()), usidmap.NewLocatorTable(newFakeTable()), fakeDropReasons{}, nil)
+	for _, m := range collect(t, c) {
+		if labelValue(m, "result") != "" || labelValue(m, "family") != "" {
+			t.Errorf("collector without WithMSSClamp emitted an MSS clamp series: %v", m)
+		}
+	}
+}
+
+func TestCollector_MSSClampTableErrorReportsInvalidMetric(t *testing.T) {
+	c := NewCollector(
+		usidmap.NewVRFTable(newFakeTable()), usidmap.NewLocatorTable(newFakeTable()), fakeDropReasons{}, nil,
+	).
+		WithMSSClamp(nil, fakeMSSClampTable{err: errors.New("map closed")})
+	ch := make(chan prometheus.Metric, 64)
+	c.Collect(ch)
+	close(ch)
+	invalid := 0
+	for m := range ch {
+		var out dto.Metric
+		if err := m.Write(&out); err != nil {
+			invalid++
+		}
+	}
+	if invalid != 1 {
+		t.Errorf("got %d invalid metrics, want 1 for the failed mss_clamp_table read", invalid)
+	}
+}
+
+type fakeEncapMTUTable struct {
+	limit uint32
+	err   error
+}
+
+func (f fakeEncapMTUTable) Lookup(key, valueOut any) error {
+	if f.err != nil {
+		return f.err
+	}
+	if k, ok := key.(uint32); !ok || k != 0 {
+		return fmt.Errorf("fakeEncapMTUTable: key %v, want uint32(0)", key)
+	}
+	*valueOut.(*uint32) = f.limit
+	return nil
+}
+
+func TestCollector_PMTU(t *testing.T) {
+	stats := fakeDropReasons{prog.PMTUStatTooBigSentIPv6: 5, prog.PMTUStatRateLimited: 3}
+	c := NewCollector(
+		usidmap.NewVRFTable(newFakeTable()), usidmap.NewLocatorTable(newFakeTable()), fakeDropReasons{}, nil,
+	).
+		WithPMTU(stats, fakeEncapMTUTable{limit: 1460})
+
+	results := map[string]float64{}
+	var limits []float64
+	for _, m := range collect(t, c) {
+		if r := labelValue(m, "result"); r != "" {
+			results[r] = metricValue(m)
+		}
+		if len(m.GetLabel()) == 0 {
+			limits = append(limits, metricValue(m))
+		}
+	}
+
+	if len(results) != int(prog.PMTUStatCount) {
+		t.Errorf("emitted %d path MTU outcomes, want all %d", len(results), prog.PMTUStatCount)
+	}
+	for name, want := range map[string]float64{"too_big_sent_ipv6": 5, "rate_limited": 3, "no_gateway": 0} {
+		if results[name] != want {
+			t.Errorf("result %q = %v, want %v", name, results[name], want)
+		}
+	}
+	if len(limits) != 1 || limits[0] != 1460 {
+		t.Errorf("limit series = %v, want one at 1460", limits)
+	}
+}
+
+func TestCollector_HostOnlyPortDrops(t *testing.T) {
+	c := NewCollector(
+		usidmap.NewVRFTable(newFakeTable()), usidmap.NewLocatorTable(newFakeTable()), fakeDropReasons{}, nil,
+	).
+		WithHostOnlyPorts(fakeDropReasons{0: 7})
+
+	var drops []float64
+	for _, m := range collect(t, c) {
+		if len(m.GetLabel()) == 0 {
+			drops = append(drops, metricValue(m))
+		}
+	}
+	if len(drops) != 1 || drops[0] != 7 {
+		t.Errorf("host-only port drops = %v, want one series at 7", drops)
+	}
+}
+
+func TestCollector_EncapMTUTableErrorReportsInvalidMetric(t *testing.T) {
+	c := NewCollector(
+		usidmap.NewVRFTable(newFakeTable()), usidmap.NewLocatorTable(newFakeTable()), fakeDropReasons{}, nil,
+	).
+		WithPMTU(nil, fakeEncapMTUTable{err: errors.New("map closed")})
+	ch := make(chan prometheus.Metric, 64)
+	c.Collect(ch)
+	close(ch)
+	invalid := 0
+	for m := range ch {
+		var out dto.Metric
+		if err := m.Write(&out); err != nil {
+			invalid++
+		}
+	}
+	if invalid != 1 {
+		t.Errorf("got %d invalid metrics, want 1 for the failed encap_mtu_table read", invalid)
 	}
 }

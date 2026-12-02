@@ -1,0 +1,31 @@
+# The lab's galactic-controller --role=cell (resources/galactic-controller)
+# with Galactic Edge's control plane turned on. scripts/deploy-galactic-edge.sh
+# applies config/galactic-edge, whose RBAC and policies --edge needs, first.
+#
+# The public listener (docs/designs/edge-public-listener.md): the masque
+# provider's ingress gVPC takes fabric VPC identity 96 and a /64 from
+# fd00:ed96::/48, which no lab tenant or test uses (TestListenerBackend's
+# hand-made ingress VPC is 95 in fd00:ed95::/32). A listener's addresses
+# must fall in dfw's gateway VIP prefixes, the ones dfw's edge nodes
+# originate to the transit (resources/galactic-gateway). The gVPC exists
+# only once the masque provider is registered and approved, which
+# task verify:masque-listener does.
+resources:
+  - ../../galactic-controller
+patches:
+  - target:
+      kind: Deployment
+      name: galactic-controller
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --edge
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --edge-ingress-identity=masque=96
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --edge-ingress-prefix=fd00:ed96::/48
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --edge-listener-vip-prefixes=2001:db8:6060:1::/64,198.51.100.0/26

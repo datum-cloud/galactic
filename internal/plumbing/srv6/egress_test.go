@@ -7,6 +7,7 @@ package srv6
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"testing"
 
@@ -19,7 +20,7 @@ import (
 )
 
 // testCaseIPv6Zero names the shared "IPv6 zero" test-table-case fixture
-// used across RouteEgressAdd/RouteMainAdd/EgressDefaultRouteAdd's own
+// used across RouteEgressAdd/PlainRouteReplace/EgressDefaultRouteAdd's own
 // unspecified-gateway/SID rejection tests (goconst).
 const testCaseIPv6Zero = "IPv6 zero"
 
@@ -288,202 +289,39 @@ func TestRouteEgressDel_RemovesInstalledEntry(t *testing.T) {
 	}
 }
 
-// TestRouteMainAddRejectsUnspecifiedGateway mirrors
-// TestRouteEgressAddRejectsUnspecifiedGateway for RouteMainAdd's identical
-// guard.
-func TestRouteMainAddRejectsUnspecifiedGateway(t *testing.T) {
-	_, prefix, err := net.ParseCIDR("2001:db8:6060::1/128")
-	if err != nil {
-		t.Fatalf("ParseCIDR: %v", err)
-	}
-
-	tests := []struct {
-		name    string
-		gateway net.IP
-	}{
-		{name: "nil gateway", gateway: nil},
-		{name: "IPv4 zero", gateway: net.IPv4zero},
-		{name: testCaseIPv6Zero, gateway: net.IPv6unspecified},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if err := RouteMainAdd(prefix, tt.gateway, 0); err == nil {
-				t.Errorf("RouteMainAdd(%v) = nil error, want an error rejecting the unusable gateway", tt.gateway)
-			}
-		})
-	}
-}
-
-// TestRouteMainAdd_InstallsPlainRouteNoEncap installs a RouteMainAdd route
-// against a real kernel routing table and asserts it lands as a plain
-// gateway route with no SEG6 (or any other) encapsulation attached --
-// the entire point of RouteMainAdd over RouteEgressAdd (see its own doc
-// comment). Also exercises RouteMainDel as the add/delete round trip.
-func TestRouteMainAdd_InstallsPlainRouteNoEncap(t *testing.T) {
+// TestRouteEgressDel_KeepsEdgePassThrough: withdrawing a remote route keeps
+// the pass-through entry galactic-edge holds for the same prefix, and a
+// remote route more specific than one is still removed.
+func TestRouteEgressDel_KeepsEdgePassThrough(t *testing.T) {
 	requireRoot(t)
-
-	const (
-		ifaceName = "srv6mtest0"
-		ifaceAddr = "2001:db8:2::1/64"
-		gateway   = "2001:db8:2::2" // on-link next-hop, no encap SID involved
-		vipPrefix = "2001:db8:6060::1/128"
-		table     = 0 // main table -- see matchTableID's own doc comment
-	)
-
-	nsObj, err := ns.TempNetNS()
+	testPinDir := setUpTestPinDir(t)
+	entryTable, closer, err := egressroutemap.OpenPinnedEgressRouteTable(testPinDir)
 	if err != nil {
-		t.Fatalf("create test netns: %v", err)
+		t.Fatalf("open pinned egress_route_table: %v", err)
 	}
-	defer func() { _ = nsObj.Close() }()
+	defer func() { _ = closer.Close() }()
 
-	err = nsObj.Do(func(_ ns.NetNS) error {
-		dummy := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: ifaceName}}
-		if err := netlink.LinkAdd(dummy); err != nil {
-			return fmt.Errorf("add dummy link: %w", err)
+	const table = 102
+	_, held, _ := net.ParseCIDR("fd00:5::/48")
+	_, inside, _ := net.ParseCIDR("fd00:5::9/128")
+	if err := entryTable.RegisterPassThroughAs(table, held, egressroutemap.PassThroughEdge); err != nil {
+		t.Fatal(err)
+	}
+	if err := entryTable.RegisterPassThrough(table, inside); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []*net.IPNet{held, inside} {
+		if err := RouteEgressDel(p, table); err != nil {
+			t.Fatalf("RouteEgressDel(%s): %v", p, err)
 		}
-		if err := netlink.LinkSetUp(dummy); err != nil {
-			return fmt.Errorf("set link up: %w", err)
-		}
-		addr, err := netlink.ParseAddr(ifaceAddr)
-		if err != nil {
-			return fmt.Errorf("parse addr: %w", err)
-		}
-		return netlink.AddrAdd(dummy, addr)
-	})
+	}
+	entries, err := entryTable.Entries(table)
 	if err != nil {
-		t.Fatalf("setup: %v", err)
+		t.Fatal(err)
 	}
-
-	_, prefix, err := net.ParseCIDR(vipPrefix)
-	if err != nil {
-		t.Fatalf("ParseCIDR(%q): %v", vipPrefix, err)
-	}
-	gw := net.ParseIP(gateway)
-
-	err = nsObj.Do(func(_ ns.NetNS) error {
-		return RouteMainAdd(prefix, gw, table)
-	})
-	if err != nil {
-		t.Fatalf("RouteMainAdd(%s) = %v, want success", vipPrefix, err)
-	}
-
-	var installed *netlink.Route
-	err = nsObj.Do(func(_ ns.NetNS) error {
-		routes, err := netlink.RouteListFiltered(netlink.FAMILY_V6, &netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
-		if err != nil {
-			return err
-		}
-		for i := range routes {
-			if routes[i].Dst != nil && routes[i].Dst.String() == prefix.String() {
-				installed = &routes[i]
-				return nil
-			}
-		}
-		return fmt.Errorf("no route to %s found in table %d", prefix, table)
-	})
-	if err != nil {
-		t.Fatalf("verify installed route: %v", err)
-	}
-	if installed.Encap != nil {
-		t.Errorf("installed route for %s has Encap %+v, want no encapsulation at all", vipPrefix, installed.Encap)
-	}
-	if installed.Gw == nil || !installed.Gw.Equal(gw) {
-		t.Errorf("installed route for %s has Gw %v, want %v", vipPrefix, installed.Gw, gw)
-	}
-
-	err = nsObj.Do(func(_ ns.NetNS) error {
-		return RouteMainDel(prefix, table)
-	})
-	if err != nil {
-		t.Fatalf("RouteMainDel(%s) = %v, want success", vipPrefix, err)
-	}
-
-	err = nsObj.Do(func(_ ns.NetNS) error {
-		routes, err := netlink.RouteListFiltered(netlink.FAMILY_V6, &netlink.Route{Table: table}, netlink.RT_FILTER_TABLE)
-		if err != nil {
-			return err
-		}
-		for i := range routes {
-			if routes[i].Dst != nil && routes[i].Dst.String() == prefix.String() {
-				return fmt.Errorf("route to %s still present in table %d after RouteMainDel", prefix, table)
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("verify deleted route: %v", err)
-	}
-}
-
-// TestRouteMainAdd_ResolvesIndirectGateway is the regression test for the
-// bug found live in containerlab: RouteMainAdd originally passed gateway
-// straight through as a route's plain Gw with no LinkIndex, which fails
-// with "no route to host" whenever gateway is only reachable via its own
-// separate route rather than being on-link itself -- exactly the shape of
-// a real EVPN path's BGP next-hop (reached through a link-local next-hop,
-// not directly on the receiving node's own subnet). RouteEgressAdd already
-// handled this via netlink.RouteGet (see resolveNextHop); RouteMainAdd
-// initially didn't. Mirrors TestRouteEgressAdd_InstallsForBothPrefixFamilies'
-// own multi-hop setup.
-func TestRouteMainAdd_ResolvesIndirectGateway(t *testing.T) {
-	requireRoot(t)
-
-	const (
-		ifaceName     = "srv6mtest1"
-		ifaceAddr     = "2001:db8:3::1/64"
-		gatewayRoute  = "2001:db8:9::9/128" // reachable via ifaceAddr's subnet
-		onLinkNextHop = "2001:db8:3::2"     // on-link next-hop for gatewayRoute
-		gateway       = "2001:db8:9::9"     // NOT on-link -- reached indirectly
-		vipPrefix     = "2001:db8:6060::1/128"
-		table         = 0
-	)
-
-	nsObj, err := ns.TempNetNS()
-	if err != nil {
-		t.Fatalf("create test netns: %v", err)
-	}
-	defer func() { _ = nsObj.Close() }()
-
-	err = nsObj.Do(func(_ ns.NetNS) error {
-		dummy := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: ifaceName}}
-		if err := netlink.LinkAdd(dummy); err != nil {
-			return fmt.Errorf("add dummy link: %w", err)
-		}
-		if err := netlink.LinkSetUp(dummy); err != nil {
-			return fmt.Errorf("set link up: %w", err)
-		}
-		addr, err := netlink.ParseAddr(ifaceAddr)
-		if err != nil {
-			return fmt.Errorf("parse addr: %w", err)
-		}
-		if err := netlink.AddrAdd(dummy, addr); err != nil {
-			return fmt.Errorf("add addr: %w", err)
-		}
-		_, gwDst, err := net.ParseCIDR(gatewayRoute)
-		if err != nil {
-			return fmt.Errorf("parse gateway route: %w", err)
-		}
-		return netlink.RouteAdd(&netlink.Route{
-			LinkIndex: dummy.Attrs().Index,
-			Dst:       gwDst,
-			Gw:        net.ParseIP(onLinkNextHop),
-		})
-	})
-	if err != nil {
-		t.Fatalf("setup: %v", err)
-	}
-
-	_, prefix, err := net.ParseCIDR(vipPrefix)
-	if err != nil {
-		t.Fatalf("ParseCIDR(%q): %v", vipPrefix, err)
-	}
-
-	err = nsObj.Do(func(_ ns.NetNS) error {
-		return RouteMainAdd(prefix, net.ParseIP(gateway), table)
-	})
-	if err != nil {
-		t.Fatalf("RouteMainAdd(%s) via indirect gateway %s = %v, want success", vipPrefix, gateway, err)
+	want := egressroutemap.Entry{PassThrough: true, Owner: egressroutemap.PassThroughEdge}
+	if len(entries) != 1 || entries[netip.MustParsePrefix(held.String())] != want {
+		t.Errorf("entries after RouteEgressDel %v, want only the edge entry for %s", entries, held)
 	}
 }
 
@@ -501,7 +339,7 @@ func TestEgressDefaultRouteAdd_EmptyShardListIsANoop(t *testing.T) {
 }
 
 // TestEgressDefaultRouteAddRejectsUnspecifiedShardSID mirrors
-// TestRouteEgressAddRejectsUnspecifiedGateway/TestRouteMainAddRejectsUnspecifiedGateway:
+// TestRouteEgressAddRejectsUnspecifiedGateway/TestPlainRouteReplaceRejectsUnspecifiedGateway:
 // a shard SID that is nil or the unspecified address would otherwise
 // install a route to nowhere.
 func TestEgressDefaultRouteAddRejectsUnspecifiedShardSID(t *testing.T) {
@@ -718,5 +556,78 @@ func TestResolvePublicUplink_NoResolvedNeighborFailsLoudly(t *testing.T) {
 	})
 	if err == nil {
 		t.Error("ResolvePublicUplink() = nil error with no resolved neighbor, want an error")
+	}
+}
+
+// TestResolvePublicUplink_SkipsAnUplinkWithoutCarrier covers a compute node
+// dual-homed to two edge nodes that loses the first: that uplink keeps its
+// stale neighbor entry but has no carrier, and replies must go out the second.
+func TestResolvePublicUplink_SkipsAnUplinkWithoutCarrier(t *testing.T) {
+	requireRoot(t)
+
+	const (
+		downName = "srv6puptest2"
+		upName   = "srv6puptest3"
+	)
+	downMAC := net.HardwareAddr{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0x02}
+	upMAC := net.HardwareAddr{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0x03}
+
+	t.Setenv(config.EnvCNIEBPFInterfaces, downName+","+upName)
+
+	nsObj, err := ns.TempNetNS()
+	if err != nil {
+		t.Fatalf("create test netns: %v", err)
+	}
+	defer func() { _ = nsObj.Close() }()
+
+	var wantIndex int
+	err = nsObj.Do(func(_ ns.NetNS) error {
+		for i, uplink := range []struct {
+			name string
+			mac  net.HardwareAddr
+		}{{downName, downMAC}, {upName, upMAC}} {
+			dummy := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: uplink.name}}
+			if err := netlink.LinkAdd(dummy); err != nil {
+				return fmt.Errorf("add dummy link: %w", err)
+			}
+			link, err := netlink.LinkByName(uplink.name)
+			if err != nil {
+				return fmt.Errorf("look up link: %w", err)
+			}
+			if err := netlink.NeighAdd(&netlink.Neigh{
+				LinkIndex:    link.Attrs().Index,
+				Family:       netlink.FAMILY_V6,
+				State:        netlink.NUD_PERMANENT,
+				IP:           net.ParseIP(fmt.Sprintf("2001:db8:a:%d::1", i)),
+				HardwareAddr: uplink.mac,
+			}); err != nil {
+				return fmt.Errorf("add neighbor: %w", err)
+			}
+			if uplink.name == upName {
+				if err := netlink.LinkSetUp(link); err != nil {
+					return fmt.Errorf("set link up: %w", err)
+				}
+				wantIndex = link.Attrs().Index
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+
+	var gotIndex int
+	var gotDmac net.HardwareAddr
+	err = nsObj.Do(func(_ ns.NetNS) error {
+		var doErr error
+		gotIndex, gotDmac, _, doErr = ResolvePublicUplink()
+		return doErr
+	})
+	if err != nil {
+		t.Fatalf("ResolvePublicUplink: %v", err)
+	}
+	if gotIndex != wantIndex || gotDmac.String() != upMAC.String() {
+		t.Errorf("ResolvePublicUplink() = %d %s, want %d %s (the uplink with carrier)", gotIndex, gotDmac,
+			wantIndex, upMAC)
 	}
 }

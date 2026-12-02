@@ -1,30 +1,62 @@
----
 apiVersion: k8s.cni.cncf.io/v1
 kind: NetworkAttachmentDefinition
 metadata:
-  name: private
+  name: backend-a
   namespace: ns60
 spec:
   config: |-
     {
       "cniVersion": "1.0.0",
-      "name": "private",
+      "name": "backend-a",
       "plugins": [
         {
           "type": "galactic-veth",
           "vpc": "60",
-          "vpcattachment": "60",
+          "vpcattachment": "60a",
           "namespace": "galactic-system",
           "ipam": {
             "type": "galactic-ipam",
-            "ipv6_subnet": "fd20:60:ff03::/48",
-            "address_families": ["ipv6"]
+            "addresses": [
+              { "address": "fd20:60:ff03:a::100/96", "gateway": "fd20:60:ff03:a::1" }
+            ]
           }
         },
         {
           "type": "galactic-bgp",
           "vpc": "60",
-          "vpcattachment": "60",
+          "vpcattachment": "60a",
+          "namespace": "galactic-system"
+        }
+      ]
+    }
+---
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: backend-b
+  namespace: ns60
+spec:
+  config: |-
+    {
+      "cniVersion": "1.0.0",
+      "name": "backend-b",
+      "plugins": [
+        {
+          "type": "galactic-veth",
+          "vpc": "60",
+          "vpcattachment": "60b",
+          "namespace": "galactic-system",
+          "ipam": {
+            "type": "galactic-ipam",
+            "addresses": [
+              { "address": "fd20:60:ff03:b::100/96", "gateway": "fd20:60:ff03:b::1" }
+            ]
+          }
+        },
+        {
+          "type": "galactic-bgp",
+          "vpc": "60",
+          "vpcattachment": "60b",
           "namespace": "galactic-system"
         }
       ]

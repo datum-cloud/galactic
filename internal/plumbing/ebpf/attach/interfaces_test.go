@@ -5,6 +5,7 @@
 package attach
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -63,6 +64,23 @@ func stubNonBondLinks(t *testing.T) {
 func TestResolveInterfaces_EnvOverride(t *testing.T) {
 	stubNonBondLinks(t)
 
+	// No override case may fall through to auto-detection, which would
+	// otherwise read the host's routing table and make the result depend on
+	// the machine running the test. The stubs record the call and fail.
+	origRouteListFn, origLinkByIndexFn := routeListFn, linkByIndexFn
+	t.Cleanup(func() {
+		routeListFn, linkByIndexFn = origRouteListFn, origLinkByIndexFn
+	})
+	var autoDetected bool
+	routeListFn = func() ([]netlink.Route, error) {
+		autoDetected = true
+		return nil, errors.New("auto-detection reached from an override case")
+	}
+	linkByIndexFn = func(int) (netlink.Link, error) {
+		autoDetected = true
+		return nil, errFixtureNotFound
+	}
+
 	tests := []struct {
 		name      string
 		envValue  string
@@ -96,12 +114,17 @@ func TestResolveInterfaces_EnvOverride(t *testing.T) {
 		},
 		{"OnlyCommasIsError", ",,,", nil, true},
 		{"OnlyWhitespaceIsError", "   ", nil, true},
+		{"WhitespaceAndCommasIsError", " , \t, ", nil, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv(config.EnvCNIEBPFInterfaces, tt.envValue)
+			autoDetected = false
 
 			got, err := ResolveInterfaces()
+			if autoDetected {
+				t.Fatalf("ResolveInterfaces() fell through to auto-detection for override %q", tt.envValue)
+			}
 			if (err != nil) != tt.wantError {
 				t.Fatalf("ResolveInterfaces() error = %v, wantError = %v", err, tt.wantError)
 			}
@@ -335,8 +358,8 @@ func TestExpandBondSlaves(t *testing.T) {
 	const (
 		bondName  = "bond0"
 		bondIndex = 10
-		slave1    = "ens1f1np1"
-		slave2    = "ens2f1np1"
+		slave1    = "ens4"
+		slave2    = "ens6"
 	)
 
 	slave1Link := &fakeLink{attrs: netlink.LinkAttrs{Name: slave1, Index: 11, MasterIndex: bondIndex}}
@@ -432,8 +455,8 @@ func TestResolveInterfaces_BondExpansion(t *testing.T) {
 	const (
 		bondName  = "bond0"
 		bondIndex = 5
-		slave1    = "ens1f1np1"
-		slave2    = "ens2f1np1"
+		slave1    = "ens4"
+		slave2    = "ens6"
 	)
 
 	bondLink := &fakeLink{attrs: netlink.LinkAttrs{Name: bondName, Index: bondIndex}, linkType: bond.LinkType}
@@ -610,8 +633,16 @@ func TestAutoDetect_FabricPeerRoutes(t *testing.T) {
 	}
 	bgp := func(idx int) netlink.Route {
 		return netlink.Route{LinkIndex: idx, Dst: &net.IPNet{
-			IP: net.ParseIP("2607:ed40:8002:6::"), Mask: net.CIDRMask(64, 128),
+			IP: net.ParseIP("2001:db8:8002:6::"), Mask: net.CIDRMask(64, 128),
 		}, Protocol: unix.RTPROT_BGP}
+	}
+
+	bgpECMP := func(idxs ...int) netlink.Route {
+		r := bgp(0)
+		for _, i := range idxs {
+			r.MultiPath = append(r.MultiPath, &netlink.NexthopInfo{LinkIndex: i})
+		}
+		return r
 	}
 
 	for _, tt := range []struct {
@@ -653,7 +684,7 @@ func TestAutoDetect_FabricPeerRoutes(t *testing.T) {
 			// node nominates lo as a fabric interface.
 			name: "an originated aggregate's blackhole is not a peer path",
 			routes: []netlink.Route{{LinkIndex: 2, Dst: nil}, {LinkIndex: 4, Dst: &net.IPNet{
-				IP: net.ParseIP("2607:ed40:1fe::"), Mask: net.CIDRMask(48, 128),
+				IP: net.ParseIP("2001:db8:1fe::"), Mask: net.CIDRMask(48, 128),
 			}, Protocol: unix.RTPROT_BGP, Type: unix.RTN_BLACKHOLE}},
 			want: []string{testIfaceEth0},
 		},
@@ -662,9 +693,27 @@ func TestAutoDetect_FabricPeerRoutes(t *testing.T) {
 			// reported on loopback must not attach the ingress hook there.
 			name: "loopback is never a fabric interface",
 			routes: []netlink.Route{{LinkIndex: 2, Dst: nil}, {LinkIndex: 4, Dst: &net.IPNet{
-				IP: net.ParseIP("2607:ed40:8002:6::"), Mask: net.CIDRMask(64, 128),
+				IP: net.ParseIP("2001:db8:8002:6::"), Mask: net.CIDRMask(64, 128),
 			}, Protocol: unix.RTPROT_BGP}},
 			want: []string{testIfaceEth0},
+		},
+		{
+			// An ECMP route has no LinkIndex of its own; netlink reports
+			// each nexthop in MultiPath. An uplink reachable only that way
+			// must still be attached (issue #629).
+			name:   "every nexthop of a multipath BGP route is a fabric interface",
+			routes: []netlink.Route{{LinkIndex: 2, Dst: nil}, bgpECMP(2, 3)},
+			want:   []string{testIfaceEth0, testIfaceEth1},
+		},
+		{
+			name:   "a multipath default route yields all its uplinks in order",
+			routes: []netlink.Route{{Dst: nil, MultiPath: []*netlink.NexthopInfo{{LinkIndex: 3}, {LinkIndex: 2}}}},
+			want:   []string{testIfaceEth1, testIfaceEth0},
+		},
+		{
+			name:   "multipath nexthops on loopback are excluded",
+			routes: []netlink.Route{{LinkIndex: 2, Dst: nil}, bgpECMP(3, 4)},
+			want:   []string{testIfaceEth0, testIfaceEth1},
 		},
 		{
 			// Every EVPN route for a tenant prefix is BGP-learned and points
@@ -672,7 +721,7 @@ func TestAutoDetect_FabricPeerRoutes(t *testing.T) {
 			// tenant plumbing.
 			name: "non-BGP protocols are not fabric signals",
 			routes: []netlink.Route{{LinkIndex: 2, Dst: nil}, {LinkIndex: 3, Dst: &net.IPNet{
-				IP: net.ParseIP("2607:ed40:8002:6::"), Mask: net.CIDRMask(64, 128),
+				IP: net.ParseIP("2001:db8:8002:6::"), Mask: net.CIDRMask(64, 128),
 			}, Protocol: unix.RTPROT_KERNEL}},
 			want: []string{testIfaceEth0},
 		},
@@ -702,7 +751,7 @@ func TestAutoDetect_NoUsableRouteStillErrors(t *testing.T) {
 	t.Cleanup(func() { routeListFn = origRouteListFn })
 	routeListFn = func() ([]netlink.Route, error) {
 		return []netlink.Route{{LinkIndex: 2, Dst: &net.IPNet{
-			IP: net.ParseIP("2607:ed40:8002:6::"), Mask: net.CIDRMask(64, 128),
+			IP: net.ParseIP("2001:db8:8002:6::"), Mask: net.CIDRMask(64, 128),
 		}, Protocol: unix.RTPROT_STATIC}}, nil
 	}
 	if _, err := ResolveInterfaces(); err == nil {
@@ -726,8 +775,8 @@ func TestResolveInterfaces_VLANOverBondExpansion(t *testing.T) {
 		vlanIndex = 20
 		bondName  = "bond1"
 		bondIndex = 8
-		slave1    = "ens2f0np0"
-		slave2    = "ens1f0np0"
+		slave1    = "ens5"
+		slave2    = "ens3"
 		nicName   = "eth9"
 		nicVLAN   = "eth9.7"
 	)

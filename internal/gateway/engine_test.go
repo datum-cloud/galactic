@@ -7,6 +7,8 @@ package gateway
 import (
 	"context"
 	"errors"
+	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -15,6 +17,7 @@ import (
 // convergence logic without a kernel or root privileges.
 type fakeDatapath struct {
 	applied            map[string]DesiredRule
+	applyCalls         []string
 	removed            []string
 	applyErr           error
 	removeErr          error
@@ -27,6 +30,7 @@ func newFakeDatapath() *fakeDatapath {
 }
 
 func (f *fakeDatapath) ApplyRule(_ context.Context, rule DesiredRule) error {
+	f.applyCalls = append(f.applyCalls, rule.Key)
 	if f.applyErr != nil {
 		return f.applyErr
 	}
@@ -56,6 +60,7 @@ var _ Datapath = (*fakeDatapath)(nil)
 
 // fakeQuota is a controllable QuotaEnforcer.
 type fakeQuota struct {
+	reserved   int
 	deny       bool
 	checkErr   error
 	releaseErr error
@@ -63,6 +68,7 @@ type fakeQuota struct {
 }
 
 func (f *fakeQuota) CheckAndReserve(context.Context, DesiredRule) (bool, error) {
+	f.reserved++
 	if f.checkErr != nil {
 		return false, f.checkErr
 	}
@@ -151,12 +157,156 @@ func TestEngine_ReconcileIsIdempotentAcrossRepeatedCalls(t *testing.T) {
 	}
 }
 
+func TestEngine_ReconcileSkipsUnchangedRule(t *testing.T) {
+	dp := newFakeDatapath()
+	quota := &fakeQuota{}
+	tel := &fakeTelemetry{}
+	e := NewEngine(dp, quota, tel)
+	ctx := context.Background()
+	desired := EngineState{Rules: map[string]DesiredRule{testKeyA: {Key: testKeyA, Port: 80}}}
+
+	for i := range 3 {
+		status, err := e.Reconcile(ctx, desired)
+		if err != nil {
+			t.Fatalf("Reconcile %d: %v", i, err)
+		}
+		if !status.Healthy || len(status.Rules) != 1 || !status.Rules[0].Applied || status.Rules[0].Key != testKeyA {
+			t.Errorf("Reconcile %d status = %+v, want one healthy applied entry for %s", i, status, testKeyA)
+		}
+	}
+	if len(dp.applyCalls) != 1 {
+		t.Errorf("ApplyRule calls = %v, want exactly one for an unchanged rule", dp.applyCalls)
+	}
+	if quota.reserved != 1 {
+		t.Errorf("quota reservations = %d, want 1", quota.reserved)
+	}
+	if len(tel.applied) != 1 {
+		t.Errorf("RuleApplied events = %v, want 1", tel.applied)
+	}
+}
+
+func TestEngine_ReconcileReappliesOnlyChangedRule(t *testing.T) {
+	dp := newFakeDatapath()
+	e := NewEngine(dp, &fakeQuota{}, &fakeTelemetry{})
+	ctx := context.Background()
+	backend := func(usid string) []DesiredBackend {
+		return []DesiredBackend{{
+			Address: netip.MustParseAddr("2001:db8:1::10"), Port: 8080, USID: netip.MustParseAddr(usid),
+		}}
+	}
+	ruleA := DesiredRule{Key: testKeyA, Port: 80, Backends: backend("fc00:0:1::")}
+	ruleB := DesiredRule{Key: testKeyB, Port: 443, Backends: backend("fc00:0:1::")}
+
+	first := EngineState{Rules: map[string]DesiredRule{testKeyA: ruleA, testKeyB: ruleB}}
+	if _, err := e.Reconcile(ctx, first); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+	dp.applyCalls = nil
+
+	moved := ruleA
+	moved.Backends = backend("fc00:0:2::")
+	second := EngineState{Rules: map[string]DesiredRule{testKeyA: moved, testKeyB: ruleB}}
+	if _, err := e.Reconcile(ctx, second); err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	if want := []string{testKeyA}; !slices.Equal(dp.applyCalls, want) {
+		t.Errorf("ApplyRule calls = %v, want %v", dp.applyCalls, want)
+	}
+	if got := dp.applied[testKeyA].Backends[0].USID; got != netip.MustParseAddr("fc00:0:2::") {
+		t.Errorf("applied backend uSID = %s, want fc00:0:2::", got)
+	}
+}
+
+func TestEngine_ReconcileRetriesFailedRule(t *testing.T) {
+	dp := newFakeDatapath()
+	e := NewEngine(dp, &fakeQuota{}, &fakeTelemetry{})
+	ctx := context.Background()
+	desired := EngineState{Rules: map[string]DesiredRule{testKeyA: {Key: testKeyA}}}
+
+	dp.applyErr = errors.New("simulated apply failure")
+	if _, err := e.Reconcile(ctx, desired); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+	dp.applyErr = nil
+	if _, err := e.Reconcile(ctx, desired); err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	if len(dp.applyCalls) != 2 {
+		t.Errorf("ApplyRule calls = %v, want a retry after the failed apply", dp.applyCalls)
+	}
+	if _, ok := dp.applied[testKeyA]; !ok {
+		t.Error("rule not applied after the retry")
+	}
+}
+
+func TestEngine_ReconcileRetriesActiveRuleAfterFailedUpdate(t *testing.T) {
+	dp := newFakeDatapath()
+	e := NewEngine(dp, &fakeQuota{}, &fakeTelemetry{})
+	ctx := context.Background()
+	rule := DesiredRule{Key: testKeyA, Port: 80}
+	changed := DesiredRule{Key: testKeyA, Port: 443}
+
+	if _, err := e.Reconcile(ctx, EngineState{Rules: map[string]DesiredRule{testKeyA: rule}}); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+	dp.applyErr = errors.New("simulated apply failure")
+	if _, err := e.Reconcile(ctx, EngineState{Rules: map[string]DesiredRule{testKeyA: changed}}); err != nil {
+		t.Fatalf("failed update Reconcile: %v", err)
+	}
+	dp.applyErr = nil
+	dp.applyCalls = nil
+
+	// Reverting to the still-active rule must reapply it: the failed update
+	// released its quota and may have left the datapath half-written.
+	if _, err := e.Reconcile(ctx, EngineState{Rules: map[string]DesiredRule{testKeyA: rule}}); err != nil {
+		t.Fatalf("revert Reconcile: %v", err)
+	}
+	if want := []string{testKeyA}; !slices.Equal(dp.applyCalls, want) {
+		t.Errorf("ApplyRule calls after revert = %v, want %v", dp.applyCalls, want)
+	}
+
+	dp.applyCalls = nil
+	if _, err := e.Reconcile(ctx, EngineState{Rules: map[string]DesiredRule{testKeyA: rule}}); err != nil {
+		t.Fatalf("steady Reconcile: %v", err)
+	}
+	if len(dp.applyCalls) != 0 {
+		t.Errorf("ApplyRule calls once clean = %v, want none", dp.applyCalls)
+	}
+}
+
+func TestEngine_ReconcileReappliesRuleWhoseRemovalFailed(t *testing.T) {
+	dp := newFakeDatapath()
+	e := NewEngine(dp, &fakeQuota{}, &fakeTelemetry{})
+	ctx := context.Background()
+	desired := EngineState{Rules: map[string]DesiredRule{testKeyA: {Key: testKeyA, Port: 80}}}
+
+	if _, err := e.Reconcile(ctx, desired); err != nil {
+		t.Fatalf("first Reconcile: %v", err)
+	}
+	dp.removeErr = errors.New("simulated teardown failure")
+	if _, err := e.Reconcile(ctx, EngineState{Rules: map[string]DesiredRule{}}); err != nil {
+		t.Fatalf("failed removal Reconcile: %v", err)
+	}
+	dp.removeErr = nil
+	dp.applyCalls = nil
+
+	if _, err := e.Reconcile(ctx, desired); err != nil {
+		t.Fatalf("return Reconcile: %v", err)
+	}
+	if want := []string{testKeyA}; !slices.Equal(dp.applyCalls, want) {
+		t.Errorf("ApplyRule calls = %v, want %v after a failed removal", dp.applyCalls, want)
+	}
+}
+
 func TestEngine_ReconcileQuotaDeniedSkipsApply(t *testing.T) {
 	dp := newFakeDatapath()
 	telem := &fakeTelemetry{}
 	e := NewEngine(dp, &fakeQuota{deny: true}, telem)
 
-	status, err := e.Reconcile(context.Background(), EngineState{Rules: map[string]DesiredRule{testKeyA: {Key: testKeyA}}})
+	status, err := e.Reconcile(
+		context.Background(),
+		EngineState{Rules: map[string]DesiredRule{testKeyA: {Key: testKeyA}}},
+	)
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
@@ -176,7 +326,10 @@ func TestEngine_ReconcileApplyErrorReportsUnhealthyKeepsGoing(t *testing.T) {
 	dp.applyErr = errors.New("simulated datapath failure")
 	e := NewEngine(dp, &fakeQuota{}, &fakeTelemetry{})
 
-	status, err := e.Reconcile(context.Background(), EngineState{Rules: map[string]DesiredRule{testKeyA: {Key: testKeyA}}})
+	status, err := e.Reconcile(
+		context.Background(),
+		EngineState{Rules: map[string]DesiredRule{testKeyA: {Key: testKeyA}}},
+	)
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
@@ -206,7 +359,7 @@ func TestEngine_ReconcileApplyErrorReleasesQuotaReservation(t *testing.T) {
 	}
 }
 
-func TestEngine_ReconcileRemoveErrorKeepsRuleActiveAndReleasesQuota(t *testing.T) {
+func TestEngine_ReconcileRemoveErrorKeepsRuleActiveAndReservation(t *testing.T) {
 	dp := newFakeDatapath()
 	quota := &fakeQuota{}
 	e := NewEngine(dp, quota, &fakeTelemetry{})
@@ -227,8 +380,8 @@ func TestEngine_ReconcileRemoveErrorKeepsRuleActiveAndReleasesQuota(t *testing.T
 	if len(status.Rules) != 1 || !strings.Contains(status.Rules[0].Error, "simulated teardown failure") {
 		t.Errorf("status.Rules = %+v, want one entry reporting the datapath error", status.Rules)
 	}
-	if len(quota.released) != 1 || quota.released[0] != testKeyA {
-		t.Errorf("quota.released = %v, want [%s] even though datapath removal failed", quota.released, testKeyA)
+	if len(quota.released) != 0 {
+		t.Errorf("quota released despite failed removal: %v", quota.released)
 	}
 
 	// The key stays active so the next pass retries the datapath teardown.
@@ -319,5 +472,91 @@ func TestEngine_DatapathGenerationDelegates(t *testing.T) {
 
 	if got := e.DatapathGeneration(); got != 12345 {
 		t.Errorf("DatapathGeneration() = %d, want 12345", got)
+	}
+}
+
+func TestEngineFailedPartialApplyRetainsOwnershipUntilCleanup(t *testing.T) {
+	ctx := context.Background()
+	dp := newFakeDatapath()
+	dp.applyErr = errors.New("partial write")
+	dp.removeErr = errors.New("cleanup failed")
+	quota := NewNodeQuotaEnforcer(64, 64)
+	engine := NewEngine(dp, quota, &fakeTelemetry{})
+	a := testDesiredRule(t, "a", "2001:db8::1")
+	a.Protocol = protocolUDP
+	a.Port = 10000
+	a.PortEnd = 10127
+	_, err := engine.Reconcile(ctx, EngineState{Rules: map[string]DesiredRule{"a": a}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total, _ := quota.Stats(); total != 1 {
+		t.Fatalf("lost failed rule reservation: %d", total)
+	}
+	dp.applyErr = nil
+	b := a
+	b.Key = "b"
+	status, err := engine.Reconcile(ctx, EngineState{Rules: map[string]DesiredRule{"b": b}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Healthy || len(dp.applyCalls) != 1 {
+		t.Fatalf("overlapping replacement applied: %+v %v", status, dp.applyCalls)
+	}
+	dp.removeErr = nil
+	status, err = engine.Reconcile(ctx, EngineState{Rules: map[string]DesiredRule{"b": b}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !status.Healthy || len(dp.applyCalls) != 2 {
+		t.Fatalf("replacement failed after cleanup: %+v", status)
+	}
+	if total, _ := quota.Stats(); total != 1 {
+		t.Fatalf("reservation leak: %d", total)
+	}
+}
+
+func TestPendingChangedVIPRetainsOldFailureOwnership(t *testing.T) {
+	ctx := context.Background()
+	d := newFakeDatapath()
+	e := NewEngine(d, NoopQuotaEnforcer{}, NoopTelemetryEmitter{})
+	a, b := netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::2")
+	rule := DesiredRule{Key: "changing", VIPAddresses: []netip.Addr{a}, Protocol: "tcp", Port: 443}
+	if _, err := e.Reconcile(ctx, EngineState{Rules: map[string]DesiredRule{rule.Key: rule}}); err != nil {
+		t.Fatal(err)
+	}
+	rule.VIPAddresses = []netip.Addr{b}
+	desired := EngineState{Rules: map[string]DesiredRule{rule.Key: rule}}
+	d.applyErr, d.removeErr = errors.New("partial apply"), errors.New("rollback failed")
+	for range 2 {
+		status, err := e.Reconcile(ctx, desired)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status.VIPConverged(a) || status.VIPConverged(b) {
+			t.Fatalf("failure lost old or new VIP: %+v", status)
+		}
+		changed := e.ChangedVIPs(desired)
+		if !slices.Contains(changed, a) || !slices.Contains(changed, b) {
+			t.Fatalf("dirty VIP inventory lost old address: %v", changed)
+		}
+	}
+	d.applyErr = nil
+	replacement := rule
+	replacement.Key = "replacement"
+	replacement.VIPAddresses = []netip.Addr{a}
+	desired.Rules[replacement.Key] = replacement
+	status, err := e.Reconcile(ctx, desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ruleStatus := range status.Rules {
+		if ruleStatus.Key == replacement.Key && ruleStatus.Applied {
+			t.Fatal("replacement claimed old VIP before dirty owner cleanup")
+		}
+	}
+	d.removeErr = nil
+	if status, err := e.Reconcile(ctx, EngineState{Rules: map[string]DesiredRule{}}); err != nil || !status.Healthy {
+		t.Fatalf("cleanup failed: %+v %v", status, err)
 	}
 }

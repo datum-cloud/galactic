@@ -10,7 +10,7 @@ kubectl apply -k config/galactic-cni/
 or as part of the whole platform with `kubectl apply -k config/`. This
 DaemonSet opts in via the independent `galactic.datumapis.com/galactic:
 router` label and runs on both compute and edge nodes (see
-[docs/node-labels.md](../../docs/node-labels.md)).
+[docs/node-labels.md](../../docs/operations/node-labels.md)).
 
 ## What's here
 
@@ -27,14 +27,14 @@ router` label and runs on both compute and edge nodes (see
 `config/galactic-cni` applies independently; the namespace
 (`galactic-system`) is created by `config/galactic-system/`.
 
-## Container privileges (BPF / PERFMON / NET_ADMIN / NET_RAW)
+## Container privileges (BPF / PERFMON / SYS_ADMIN / NET_ADMIN / NET_RAW)
 
 Because `credential-refresh` hosts the eBPF datapath's control daemon, its
-securityContext grants `BPF`, `PERFMON`, `NET_ADMIN`, and `NET_RAW` (with
-everything else dropped) plus a `bpf-fs` hostPath mount. The grant is
-required **unconditionally**: the datapath is the only forwarding path, so
-there is no flag to gate it behind, and it takes effect on every node
-running this manifest. The rationale for each capability:
+securityContext grants `BPF`, `PERFMON`, `SYS_ADMIN`, `NET_ADMIN`, and
+`NET_RAW` (with everything else dropped) plus a `bpf-fs` hostPath mount. The
+grant is required **unconditionally**: the datapath is the only forwarding
+path, so there is no flag to gate it behind, and it takes effect on every
+node running this manifest. The rationale for each capability:
 
 - **BPF / NET_ADMIN** — required by the binary's BPF loader dependencies to
   load, attach, and pin the datapath's programs and maps, and to create the
@@ -55,6 +55,57 @@ running this manifest. The rationale for each capability:
   so this container ran without it for as long as the program happened to
   stay inside what unprivileged BPF allows — luck rather than a property
   worth depending on.
+- **SYS_ADMIN** — required to reopen an already-attached TC program with
+  `BPF_PROG_GET_FD_BY_ID` while snapshotting the current chain before a
+  failure-atomic replacement. Some kernels reject that operation with
+  `EPERM` despite `BPF` and `PERFMON`; without this capability, a restart on
+  a node that already has Galactic TC filters cannot reattach the datapath.
+  This is a broad capability, so the container retains `drop: ["ALL"]`, a
+  runtime-default seccomp profile, no privilege escalation, and a read-only
+  root filesystem to limit the surrounding attack surface.
+
+## Memory limit
+
+The kernel charges eBPF map memory to the memory cgroup of the process that
+creates the map. `credential-refresh` creates the uSID datapath's maps when a
+node has none pinned: a new node, or one upgraded from a build that lacks a
+map. Those maps take about 63Mi when created on a 12-CPU node (the root unit
+test measures it), most of it the preallocated `service_reverse_table` and
+`service_flow_table`, and the figure grows slightly with CPU count. When the
+container's limit leaves too little room for them, the map create fails with
+`cannot allocate memory` and the pod crash-loops (#808).
+
+The service policy maps that only userspace writes
+(`service_route_table`, `service_access_table`, `service_deny_table`,
+`service_remote_grant_table`, `service_remote_target_table` and
+`attachment_identity_table`) are not preallocated. Created empty, they cost
+only their bucket arrays, a few Mi together. Their rows are still charged to
+this container's memory cgroup as they are written (by `galactic-router` for
+the policy maps, by `galactic-cni` for `attachment_identity_table`), up to
+about 34Mi more if all of them filled to `max_entries`. A row that doesn't fit fails that write, which
+its writer retries, rather than failing the container's start.
+
+`TestUsid_MapMemoryFitsGalacticCNILimit` in `internal/plumbing/ebpf/prog`
+loads the maps, sums the size the kernel reports for each, adds 40Mi for the
+process, and fails if the total exceeds this manifest's limit. It runs as
+root, in CI's `task test:unit-root` step. A map change that outgrows the limit
+fails there, so raise the limit in the same change.
+
+The test reads that size from each map's fdinfo `memlock` line. It is the
+kernel's estimate of the map, not the memory cgroup's charge, and it grows
+slightly with CPU count. For a map that isn't preallocated it counts only the
+rows present, so the test covers the cost of creating the maps, not of filling
+the policy maps. The 40Mi allowance doubles as margin for that gap.
+The end-to-end check is loading the datapath in a memory cgroup: with a 32M
+limit it fails at `service_reverse_table` with `cannot allocate memory`, and
+with 96M it loads.
+
+The limit is 256Mi. After a reboot the daemon recreates the maps and refills
+the policy maps, and on 48- to 64-core hosts that took a working set of up to
+126Mi, which a 128Mi limit cannot hold: one staging host crash-looped out of
+memory under it. The map sizes grow with CPU count, which the unit test's
+12-CPU measurement does not show, so the limit keeps about twice the largest
+measured peak.
 
 ## The `bpf-fs` hostPath mount
 
@@ -83,9 +134,8 @@ reviewer rather than let it pass as a footnote.
 
 ## The `radv-state-dir` mount
 
-`/var/lib/cni` backs `internal/plumbing/radv.DefaultStateDir`
-("/var/lib/cni/ra"). It is read unprefixed by `credential-refresh`'s own
-`reconcileRadvActors` loop, unlike the other host dirs which are mounted
+`/var/lib/cni/ra` backs `internal/plumbing/radv.DefaultStateDir`. It is
+read unprefixed by `credential-refresh`'s own `reconcileRadvActors` loop, unlike the other host dirs which are mounted
 under `/host/...`: radv's constant is shared with `galactic-tap`, a
 separate binary invoked directly on the host by the kubelet's own CNI exec
 (never inside this or any other container), so it has to stay the real
@@ -95,6 +145,35 @@ hostPath is mounted at its own literal path rather than relocated under
 empty/missing directory — every tap attachment `galactic-tap` records on
 the host is invisible to it, so no RunActor ever starts and no guest gets
 an RA or a Router Solicitation reply, silently, on every node.
+
+The mount is writable, and covers only `/var/lib/cni/ra`, not the rest of the
+host's CNI state. `reconcileRadvActors` removes the record of a tap whose
+interface has been missing for 30 seconds, since nothing else would ever
+remove it once that tap's DEL has been missed. On a read-only mount every
+removal fails.
+
+## The `vrf-lock-dir` mount
+
+`/var/lib/cni/galactic-vrf` holds the node's VRF lock
+(`internal/plumbing/vrf`), which host-executed CNI ADD holds from creating a
+VPC's VRF until its host link is enslaved, and which `galactic-router`'s GC
+holds while it checks a VRF for enslaved links before deleting it.
+`credential-refresh` takes the same lock for its host link repair, which
+re-enslaves a tap or host-side veth that has lost its VRF master. Like
+`radv-state-dir`, it is mounted at its own host-absolute path, because the
+lock path is a constant every one of those processes shares. Without the
+mount, the repair would lock a file only it can see, and could re-enslave a
+link at the same moment an ADD or GC acts on its VRF.
+
+## The `cni-net-dir` mount
+
+`credential-refresh` mounts the host's `/etc/cni/net.d` writable, as the
+`install-cni` init container does. Each time the datapath's attached uplink set
+changes, the run daemon rewrites the conflist's `ebpf_interfaces` through an
+atomic temp-file rename in that directory. Bootstrap resolves the list before
+BGP has converged, and the plugin rejects any egress route leaving through an
+uplink the list omits. On a read-only mount every rewrite fails and new pods on
+the node cannot attach until the pod restarts.
 
 ## Further reading
 

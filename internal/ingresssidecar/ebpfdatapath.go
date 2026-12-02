@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -19,8 +20,12 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/egressroutemap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/ifindexvrfmap"
+	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
+	"go.datum.net/galactic/internal/plumbing/ebpf/sidecarmap"
+	"go.datum.net/galactic/internal/plumbing/ebpf/tpmap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/uformat"
 	"go.datum.net/galactic/internal/plumbing/ebpf/usidmap"
+	"go.datum.net/galactic/internal/plumbing/nldump"
 	"go.datum.net/galactic/internal/plumbing/vrf"
 )
 
@@ -55,22 +60,31 @@ var ebpfPinDir = attach.PinDir
 // real locator the way the CNI path does.
 const ingressSidecarBlock = uformat.BlockIngressSidecar
 
+// Routing table IDs this sidecar allocates its VRFs from: the range just above
+// vrf.SidecarTableIDBase, one per possible uSID Argument. Disjoint from the
+// host's range, because egress_route_table is keyed by table ID alone and both
+// namespaces write it; see vrf.SidecarTableIDBase.
+const (
+	sidecarTableIDMin = vrf.SidecarTableIDBase + uint32(uformat.ArgumentMin)
+	sidecarTableIDMax = vrf.SidecarTableIDBase + uint32(uformat.ArgumentMax)
+)
+
 // argumentForTableID derives the uSID Argument for a VPC's VRF from its Linux
-// routing table ID rather than allocating a separate value. The table ID is
-// already unique per VPC on this node, which is the only property Argument
-// needs here, so reusing it avoids a second allocator.
+// routing table ID rather than allocating a separate value: the table ID's
+// offset from vrf.SidecarTableIDBase. The table ID is already unique per VPC
+// in this pod, which is the only property Argument needs here, so reusing it
+// avoids a second allocator.
 //
-// Fails if tableID does not fit Argument's 12-bit range. Table IDs are
-// allocated from 1 upward, so this needs about 4095 live VPCs on one node, but
-// a silently aliased Argument would be a cross-VPC datapath bug rather than a
+// Fails if tableID is outside [sidecarTableIDMin, sidecarTableIDMax]. A
+// silently aliased Argument would be a cross-VPC datapath bug rather than a
 // safe fallback.
 func argumentForTableID(tableID uint32) (uint16, error) {
-	if tableID < uint32(uformat.ArgumentMin) || tableID > uint32(uformat.ArgumentMax) {
+	if tableID < sidecarTableIDMin || tableID > sidecarTableIDMax {
 		return 0, fmt.Errorf(
-			"ingresssidecar: VRF table id %d does not fit uSID Argument's range [%#x,%#x]",
-			tableID, uint16(uformat.ArgumentMin), uint16(uformat.ArgumentMax))
+			"ingresssidecar: VRF table id %d is outside the sidecar's range [%d,%d]",
+			tableID, sidecarTableIDMin, sidecarTableIDMax)
 	}
-	return uint16(tableID), nil
+	return uint16(tableID - vrf.SidecarTableIDBase), nil
 }
 
 // vrfLinkForTable returns the kernel VRF link whose routing table is tableID,
@@ -87,13 +101,17 @@ func vrfLinkForTable(tableID uint32) (*netlink.Vrf, error) {
 			return link, nil
 		}
 	}
-	return nil, fmt.Errorf("no VRF interface found for table %d", tableID)
+	return nil, fmt.Errorf("table %d: %w", tableID, errNoVRFForTable)
 }
+
+// errNoVRFForTable is vrfLinkForTable's error when no VRF device uses the
+// table.
+var errNoVRFForTable = errors.New("no VRF interface found")
 
 // egressVethNames derives a VPC's veth pair names from tableID alone, since the
 // callers carry only a tableID forward. Collision-free because table IDs are
-// already unique per VPC on this node, and comfortably inside IFNAMSIZ, since a
-// table ID that fits Argument's 12-bit range is at most 4 decimal digits.
+// already unique per VPC in this pod, and comfortably inside IFNAMSIZ, since a
+// table ID in the sidecar's range is at most 5 decimal digits.
 func egressVethNames(tableID uint32) (inner, peer string) {
 	return fmt.Sprintf("ivs%d", tableID), fmt.Sprintf("ivp%d", tableID)
 }
@@ -105,19 +123,29 @@ func egressVethNames(tableID uint32) (inner, peer string) {
 // redoes its route lookup inside the VRF. peer stays outside the VRF, in the
 // pod's main namespace, and is where usid_egress actually attaches.
 //
-// Idempotent: an existing name counts as already done, and the route is
-// replaced rather than added, so it is safe on every call that ensures a
-// VRF.
-func ensureEgressVeth(vrfLink *netlink.Vrf, inner, peer string) (netlink.Link, error) {
+// peer is created with the explicit interface index peerIndex, because its
+// index keys ifindex_vrf_table, which the host writes its own indexes into;
+// see ifindexvrfmap.SidecarIfindexBase. It is therefore the veth's primary
+// link and inner its peer, since netlink only sets the primary's index.
+//
+// Idempotent: an existing name with the right index counts as already done,
+// and the route is replaced rather than added, so it is safe on every call
+// that ensures a VRF. An existing peer with any other index is an error, since
+// registering it would put a row in the host's index range.
+func ensureEgressVeth(vrfLink *netlink.Vrf, inner, peer string, peerIndex uint32) (netlink.Link, error) {
 	peerLink, err := netlink.LinkByName(peer)
+	if err == nil && uint32(peerLink.Attrs().Index) != peerIndex {
+		return nil, fmt.Errorf("veth peer %q has index %d, want %d; an older sidecar created it in this pod, "+
+			"so replace the pod rather than restarting the container", peer, peerLink.Attrs().Index, peerIndex)
+	}
 	if err != nil {
 		var notFound netlink.LinkNotFoundError
 		if !errors.As(err, &notFound) {
 			return nil, fmt.Errorf("look up veth peer %q: %w", peer, err)
 		}
 		veth := &netlink.Veth{
-			LinkAttrs: netlink.LinkAttrs{Name: inner},
-			PeerName:  peer,
+			LinkAttrs: netlink.LinkAttrs{Name: peer, Index: int(peerIndex)},
+			PeerName:  inner,
 		}
 		if err := netlink.LinkAdd(veth); err != nil {
 			return nil, fmt.Errorf("add veth pair %q/%q: %w", inner, peer, err)
@@ -176,7 +204,7 @@ func ensureEgressVeth(vrfLink *netlink.Vrf, inner, peer string) (netlink.Link, e
 func waitForLinkLocalAddr(link netlink.Link) (net.IP, error) {
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		addrs, err := netlink.AddrList(link, netlink.FAMILY_V6)
+		addrs, err := nldump.AddrList(link, netlink.FAMILY_V6)
 		if err != nil {
 			return nil, fmt.Errorf("list addresses on %q: %w", link.Attrs().Name, err)
 		}
@@ -193,7 +221,9 @@ func waitForLinkLocalAddr(link netlink.Link) (net.IP, error) {
 }
 
 // ensureNodeSourceAddress registers this node's own SRv6 SID base into
-// node_src_addr_table. Idempotent and cheap, so it is safe on every call.
+// node_src_addr_table and reports whether it had to write it. Idempotent and
+// cheap, so it is safe on every call: it writes only when the table holds
+// nothing or another address, and reads the write back.
 //
 // The resolver configured through SetNodeSourceAddressResolver is the only
 // source. There is no local fallback: the value is this node's SID, which is
@@ -211,21 +241,17 @@ func waitForLinkLocalAddr(link netlink.Link) (net.IP, error) {
 // default, so no egress shard ever reflects this source back. A sidecar that
 // grows a NAT66 default would need a real Argument here first -- see
 // ingressSidecarBlock above for why these entries use a synthetic Block.
-func ensureNodeSourceAddress() error {
+func ensureNodeSourceAddress() (wrote bool, err error) {
 	resolver := getNodeSourceAddressResolver()
 	if resolver == nil {
-		return errors.New("no node source address resolver configured")
-	}
-	addr, err := resolver.ResolveNodeSourceAddress()
-	if err != nil {
-		return fmt.Errorf("resolve node source address: %w", err)
+		return false, errNodeSourceUnconfigured
 	}
 	nodeSrc, closer, err := egressroutemap.OpenPinnedNodeSourceAddress(ebpfPinDir)
 	if err != nil {
-		return fmt.Errorf("open pinned node_src_addr_table: %w", err)
+		return false, fmt.Errorf("open pinned node_src_addr_table: %w", err)
 	}
 	defer func() { _ = closer.Close() }()
-	return nodeSrc.Set(addr)
+	return syncNodeSourceAddress(resolver, nodeSrc)
 }
 
 // ensureEgressDatapath makes usid_egress's VRF resolution, from
@@ -262,7 +288,7 @@ func ensureEgressDatapath(vpc string, tableID uint32) error {
 	// Non-fatal, as at the CNI call site and for the same reason: resolving
 	// the address needs a converged underlay default route, which this pod can
 	// transiently lack right after a restart.
-	if err := ensureNodeSourceAddress(); err != nil {
+	if _, err := ensureNodeSourceAddress(); err != nil {
 		slog.Warn("ensureEgressDatapath: could not register this node's own SRv6 source address; "+
 			"egress routing will fail open until this succeeds", "err", err)
 	}
@@ -278,17 +304,16 @@ func ensureEgressDatapath(vpc string, tableID uint32) error {
 	}
 
 	inner, peer := egressVethNames(tableID)
-	peerLink, err := ensureEgressVeth(vrfLink, inner, peer)
+	peerLink, err := ensureEgressVeth(vrfLink, inner, peer, ifindexvrfmap.SidecarIfindex(argument))
 	if err != nil {
 		return fmt.Errorf("ensure egress veth for VRF table %d: %w", tableID, err)
 	}
 
-	// Assign this VPC's return-path gateway address, when one is configured,
-	// to the VRF-slave veth enslaved above. Non-fatal, like
-	// ensureNodeSourceAddress: a missing gateway address degrades the return
-	// path without making the forward path any worse.
+	// Assign the return-path gateway address and install its reply redirect
+	// before this VPC can publish a route. A missing redirect would advertise
+	// a gateway whose VRF-bound Envoy sockets cannot receive replies.
 	if err := ensureGatewayAddress(vpc, inner); err != nil {
-		slog.Warn("ensureEgressDatapath: could not assign this VPC's own gateway address", "vpc", vpc, "err", err)
+		return fmt.Errorf("ensure gateway return path for vpc %s: %w", vpc, err)
 	}
 
 	registry, closer, err := usidmap.OpenPinnedRegistry(ebpfPinDir)
@@ -312,10 +337,22 @@ func ensureEgressDatapath(vpc string, tableID uint32) error {
 	defer func() { _ = ifindexCloser.Close() }()
 
 	// Keyed by the veth peer's ifindex, not the VRF's, because usid_egress has
-	// to see this traffic arrive on that interface's ingress hook.
+	// to see this traffic arrive on that interface's ingress hook. That index
+	// is ifindexvrfmap.SidecarIfindex(argument), set by ensureEgressVeth.
 	if err := ifindexTable.Register(uint32(peerLink.Attrs().Index), ingressSidecarBlock, argument); err != nil {
 		return fmt.Errorf("register eBPF ifindex_vrf_table entry: %w", err)
 	}
+	// The peer is the platform's, not a tenant interface: traffic policy never
+	// evaluates it, and checks what it passes on at the tenant interface.
+	if err := tpmap.PutPinnedInfra(ebpfPinDir, uint32(peerLink.Attrs().Index)); err != nil {
+		return fmt.Errorf("mark veth peer as infrastructure for traffic policy: %w", err)
+	}
+
+	serviceProgram, err := ebpf.LoadPinnedProgram(filepath.Join(ebpfPinDir, attach.UsidServiceEgressPinName), nil)
+	if err != nil {
+		return fmt.Errorf("load pinned usid_service_egress program: %w", err)
+	}
+	defer func() { _ = serviceProgram.Close() }()
 
 	program, err := ebpf.LoadPinnedProgram(filepath.Join(ebpfPinDir, attach.UsidEgressPinName), nil)
 	if err != nil {
@@ -323,10 +360,63 @@ func ensureEgressDatapath(vpc string, tableID uint32) error {
 	}
 	defer func() { _ = program.Close() }()
 
-	if err := attach.AttachEgress(program, peerLink.Attrs().Name); err != nil {
+	if err := attach.AttachEgress(serviceProgram, program, peerLink.Attrs().Name); err != nil {
 		return fmt.Errorf("attach usid_egress to VRF %d's veth peer %q: %w", tableID, peerLink.Attrs().Name, err)
 	}
+	// tp_deliver passes everything on an infra interface, but clears the
+	// mark usid_ingress sets on what it delivers here, so the mark cannot
+	// travel on with the packet and make a later check skip it.
+	deliver, err := ebpf.LoadPinnedProgram(filepath.Join(ebpfPinDir, attach.TpDeliverPinName), nil)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil // an older datapath without tp_deliver
+		}
+		return fmt.Errorf("load pinned tp_deliver program: %w", err)
+	}
+	defer func() { _ = deliver.Close() }()
+	if err := attach.AttachDeliver(deliver, peerLink.Attrs().Name); err != nil {
+		return fmt.Errorf("attach tp_deliver to VRF %d's veth peer %q: %w", tableID, peerLink.Attrs().Name, err)
+	}
 	return nil
+}
+
+// datapathGeneration identifies the eBPF objects currently pinned under
+// ebpfPinDir by the kernel IDs of usid_egress and egress_route_table. Both
+// change when the CNI control daemon reloads the datapath: the program is
+// re-pinned on every load, and the maps are recreated empty when their schema
+// changes. Either change strands this sidecar's state, since its veths keep
+// running the program they were attached with, reading the maps it was loaded
+// against, and a map recreated empty has lost every entry written to it.
+func datapathGeneration() (string, error) {
+	program, err := ebpf.LoadPinnedProgram(filepath.Join(ebpfPinDir, attach.UsidEgressPinName), nil)
+	if err != nil {
+		return "", fmt.Errorf("load pinned usid_egress program: %w", err)
+	}
+	defer func() { _ = program.Close() }()
+	progInfo, err := program.Info()
+	if err != nil {
+		return "", fmt.Errorf("read pinned usid_egress program info: %w", err)
+	}
+	progID, ok := progInfo.ID()
+	if !ok {
+		return "", errors.New("kernel does not report a program ID for usid_egress")
+	}
+
+	routeTable, err := ebpf.LoadPinnedMap(filepath.Join(ebpfPinDir, prog.UsidMapEgressRouteTable), nil)
+	if err != nil {
+		return "", fmt.Errorf("load pinned %s: %w", prog.UsidMapEgressRouteTable, err)
+	}
+	defer func() { _ = routeTable.Close() }()
+	mapInfo, err := routeTable.Info()
+	if err != nil {
+		return "", fmt.Errorf("read pinned %s info: %w", prog.UsidMapEgressRouteTable, err)
+	}
+	mapID, ok := mapInfo.ID()
+	if !ok {
+		return "", fmt.Errorf("kernel does not report a map ID for %s", prog.UsidMapEgressRouteTable)
+	}
+
+	return fmt.Sprintf("%d/%d", progID, mapID), nil
 }
 
 // removeEgressDatapath undoes ensureEgressDatapath's registrations for the VPC
@@ -364,6 +454,9 @@ func removeEgressDatapath(tableID uint32) error {
 			}
 			_ = closer.Close()
 		}
+		if err := tpmap.RemovePinnedInterface(ebpfPinDir, uint32(peerLink.Attrs().Index)); err != nil {
+			errs = append(errs, fmt.Errorf("remove traffic policy row: %w", err))
+		}
 		if err := netlink.LinkDel(peerLink); err != nil {
 			errs = append(errs, fmt.Errorf("delete veth pair %q/%q: %w", inner, peer, err))
 		}
@@ -379,6 +472,71 @@ func removeEgressDatapath(tableID uint32) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// pruneDatapath removes every row in the shared maps that an ingress sidecar
+// registered for a VRF whose routing table is not in keepTableIDs.
+//
+// This sidecar leaves its rows in place when it exits, so that a restarted
+// container in the same pod finds them still serving. A deleted pod takes its
+// VRFs and veths with it but leaves the rows, and its replacement only
+// overwrites the rows of the VPCs it serves again. This sidecar is the only
+// writer of the sidecar's share of these maps on its node, so whatever its own
+// VRFs do not account for is a predecessor's.
+func pruneDatapath(keepTableIDs map[uint32]struct{}) (int, error) {
+	keep := make(map[uint16]struct{}, len(keepTableIDs))
+	for tableID := range keepTableIDs {
+		argument, err := argumentForTableID(tableID)
+		if err != nil {
+			continue // not a table this sidecar registers rows for
+		}
+		keep[argument] = struct{}{}
+	}
+
+	maps, closer, err := sidecarmap.OpenPinned(ebpfPinDir)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = closer.Close() }()
+
+	result, err := sidecarmap.Prune(maps, keep)
+	return result.Total(), err
+}
+
+// datapathRowsPresent reports whether the shared maps still hold the rows
+// ensureEgressDatapath registered for each VRF in tableIDs: the vrf_table and
+// ifindex_vrf_table rows, and the veth peer's traffic policy infra row (see
+// sidecarmap.Present).
+//
+// The vrf_table and ifindex_vrf_table rows are written together, before any
+// egress_route_table entry, and removed together by every path that removes a
+// sidecar's rows: this sidecar's own startup prune in a later pod, and the
+// host installer's reaper once it judges every sidecar on the node gone.
+// Either can be wrong about a live sidecar, in a pod overlapping its
+// predecessor or one slow to publish its advertisements, and reading the rows
+// back is what lets this one notice. Without the infra row, a node that
+// enforces traffic policy drops everything the peer carries, so it is read
+// back too.
+func datapathRowsPresent(tableIDs []uint32) (bool, error) {
+	if len(tableIDs) == 0 {
+		return true, nil
+	}
+	maps, closer, err := sidecarmap.OpenPinned(ebpfPinDir)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = closer.Close() }()
+
+	for _, tableID := range tableIDs {
+		argument, err := argumentForTableID(tableID)
+		if err != nil {
+			continue // not a table this sidecar registers rows for
+		}
+		if ok, err := sidecarmap.Present(maps, argument); err != nil || !ok {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // ensureRedirectRoute installs a plain host route for prefix into this pod's
@@ -410,17 +568,34 @@ func ensureRedirectRoute(prefix *net.IPNet, tableID uint32) error {
 }
 
 // removeRedirectRoute removes the main-table route ensureRedirectRoute
-// installed for prefix. Deleting by destination and table alone is enough to
-// identify it.
+// installed for prefix toward tableID's VRF device, and only that route.
+//
+// The main table holds one route per destination, and ensureRedirectRoute
+// replaces it. Two VPCs can carry the same backend address, as when IPAM hands
+// a deleted Network's subnet to the next one, so by the time a deleted VPC's
+// route is torn down the destination may already point at the live VPC's
+// VRF. The delete therefore names the device as well: the kernel then removes
+// the route only while it still points at this VPC's VRF.
+//
+// A missing VRF device means the kernel already dropped every route through
+// it, so there is nothing of this VPC's left to remove, and any route still
+// held for prefix belongs to another VPC.
 //
 // An absent route is the outcome a removal asks for, so ESRCH counts as
 // success. Reporting failure instead retries a teardown that can never
-// complete, and keeps the entry alive to collide with the next tenant given
-// this address.
-func removeRedirectRoute(prefix *net.IPNet) error {
-	err := netlink.RouteDel(&netlink.Route{
-		Dst:   prefix,
-		Table: unix.RT_TABLE_MAIN,
+// complete.
+func removeRedirectRoute(prefix *net.IPNet, tableID uint32) error {
+	link, err := vrfLinkForTable(tableID)
+	if errors.Is(err, errNoVRFForTable) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	err = netlink.RouteDel(&netlink.Route{
+		Dst:       prefix,
+		Table:     unix.RT_TABLE_MAIN,
+		LinkIndex: link.Attrs().Index,
 	})
 	if errors.Is(err, unix.ESRCH) || errors.Is(err, unix.ENOENT) {
 		return nil

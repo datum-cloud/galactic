@@ -7,7 +7,6 @@ package config
 import (
 	"errors"
 	"fmt"
-	"net/netip"
 
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
@@ -23,10 +22,6 @@ const (
 	// these avoid every value already claimed rather than assume no overlap.
 	DefaultNATMetricsPort    = 9182
 	DefaultNATGRPCHealthPort = 5182
-
-	// DefaultNAT64PrefixLen is the only NAT64 prefix length the datapath
-	// supports; see natmap's own constant for why a /96 specifically.
-	DefaultNAT64PrefixLen = 96
 )
 
 // --- NAT environment variable keys ------------------------------------
@@ -36,56 +31,80 @@ const (
 	EnvNATMetricsPort    = "GALACTIC_NAT_METRICS_PORT"
 	EnvNATGRPCHealthPort = "GALACTIC_NAT_GRPC_HEALTH_PORT"
 
-	// EnvNATUplinkInterfaces names this shard's fabric-facing uplinks, comma-
-	// separated -- every interface the XDP datapath attaches to. Required: this
-	// binary only ever runs as a dedicated shard, so there is no "not this
-	// role, skip the datapath" case.
+	// EnvNATUplinkInterfaces overrides the fabric-facing uplinks the XDP
+	// datapath attaches to, comma-separated. Optional: unset, the uplinks are
+	// auto-detected the way the CNI's SRv6 datapath detects its own (see
+	// natattach.ResolveUplinks), so the shard and the CNI on one node converge
+	// on the same interfaces with no per-node configuration.
 	//
-	// Every fabric uplink belongs here, not just the one a node's traffic
-	// happens to use today. A shard claims a packet only on an interface its
-	// program is attached to; an encapsulated tenant packet arriving anywhere
-	// else reaches no translation program at all and is forwarded untranslated
-	// and uncounted, with nothing on either side reporting a fault. Naming one
-	// uplink on a multi-homed node therefore makes the shard role survive only
-	// as long as that uplink does, which is what this taking a list rather than
-	// a single name exists to prevent.
+	// Set it only on a multi-homed node where that detection cannot be
+	// confident, and then name every fabric uplink, not just the one a node's
+	// traffic happens to use today. A shard claims a packet only on an
+	// interface its program is attached to; an encapsulated tenant packet
+	// arriving anywhere else reaches no translation program at all and is
+	// forwarded untranslated and uncounted, with nothing on either side
+	// reporting a fault.
+	//
+	// A bonding master may be named in place of its members: it is expanded
+	// to its slaves at startup and the program attached to each, never to the
+	// master itself.
+	//
+	// The shard's identity -- its SID, masquerade addresses and NAT64 prefix --
+	// is not process configuration: it comes from its EgressShard's spec.
 	EnvNATUplinkInterfaces = "GALACTIC_NAT_UPLINK_INTERFACES"
 
-	// EnvNATShardSID is this shard's own SRv6 uSID, the outer destination a
-	// tenant's egress packet is encapsulated toward. Required, and
-	// operator-supplied: no in-cluster mechanism derives it yet, the same gap
-	// the router locator and the gateway address both have.
+	// EnvNATXDPAttach selects how the datapath reaches its uplinks' XDP hook:
+	// NATXDPAttachDirect or NATXDPAttachDispatch. Optional, defaulting to
+	// direct. NATXDPAttachChain is still accepted and runs as dispatch.
 	//
-	// One SID serves both address families. Which translation a packet gets is
-	// decided from its inner destination, so enabling NAT64 on a shard needs no
-	// second SID and no second route on any tenant VRF.
-	EnvNATShardSID = "GALACTIC_NAT_SHARD_SID"
-
-	// EnvNATShardPubAddr6 is this shard's publicly routable IPv6 masquerade
-	// source. Every NAT66 flow this shard translates is given an address and
-	// port within it. Optional: a shard may serve NAT64 alone.
-	EnvNATShardPubAddr6 = "GALACTIC_NAT_SHARD_PUB_ADDR6"
-
-	// EnvNATShardPubAddr4 is this shard's publicly routable IPv4 masquerade
-	// source, the address an IPv4-only destination sees. Setting it, together
-	// with a NAT64 prefix, is what turns NAT64 on for this shard.
+	// An interface takes one native XDP program. Direct attaches the shard's
+	// own program, unpinned, so it detaches when the process exits and every
+	// restart bounces each uplink. Dispatch puts the node's shared XDP
+	// dispatcher (xdpdispatch) on the uplinks instead and runs the shard from
+	// its slot: the attachment is pinned, so a restart swaps the program in
+	// place, and the edge gateway can share the same uplinks. Chain, which
+	// installed the shard in the gateway's own xdp_chain map, is gone: the
+	// gateway now runs from the same dispatcher, so the value is read as
+	// dispatch.
 	//
-	// Unlike the IPv6 address, nothing in this repo makes it reachable: a NAT64
-	// reply arrives from the IPv4 internet, so the underlay or an upstream
-	// announcement has to attract this address to this node. Setting it here
-	// without that in place produces a shard that translates outbound traffic
-	// and never sees a single reply.
-	EnvNATShardPubAddr4 = "GALACTIC_NAT_SHARD_PUB_ADDR4"
+	// Switching a node back from dispatch to direct is safe while nothing else
+	// uses the dispatcher there: direct mode detaches an idle dispatcher before
+	// attaching. While another datapath's slot is live it refuses to start.
+	EnvNATXDPAttach = "GALACTIC_NAT_XDP_ATTACH"
 
-	// EnvNAT64Prefix is the IPv6 /96 whose synthesized addresses this shard
-	// translates to IPv4 -- one Datum-operated Network-Specific Prefix, shared
-	// fabric-wide, never per-tenant. Required whenever the IPv4 address is set.
+	// EnvNATDatapathEnabled turns the shard's datapath on or off. Optional,
+	// defaulting to true. Off, the process stays up and healthy but attaches
+	// nothing, empties its dispatcher slot, clears its identity and withdraws
+	// its BGPAdvertisement, so no traffic is drawn to a shard that does not
+	// translate. Every other datapath on the node keeps running.
+	EnvNATDatapathEnabled = "GALACTIC_NAT_DATAPATH_ENABLED"
+
+	// EnvNATEchoResponder makes the shard answer an ICMP or ICMPv6 Echo
+	// Request addressed to one of its own masquerade addresses. Optional,
+	// defaulting to false, under which the datapath drops such a request and
+	// counts it as icmp_unsolicited.
 	//
-	// It must be the same value DNS64 synthesizes into. A shard translating for
-	// a different prefix than the resolver hands out is a blackhole with no
-	// symptom on either side, which is why this value is echoed into
-	// EgressShard status rather than living only here.
-	EnvNAT64Prefix = "GALACTIC_NAT_NAT64_PREFIX"
+	// It exists so an operator can check from the internet that a masquerade
+	// address reaches its shard. It is off by default because an
+	// internet-facing address that answers pings is a policy decision. Replies
+	// are rate-limited in the datapath by a token bucket per CPU, shared with
+	// any other ICMP the shard emits on its own behalf.
+	EnvNATEchoResponder = "GALACTIC_NAT_ECHO_RESPONDER"
+
+	// EnvNATProcSysPath is the procfs sysctl root the datapath writes its
+	// uplinks' forwarding sysctls under. Optional, defaulting to
+	// DefaultProcSysPath. An unprivileged pod gets /proc/sys read-only, so the
+	// DaemonSet mounts the host's /proc/sys/net at /host/proc/sys/net and sets
+	// this to /host/proc/sys.
+	EnvNATProcSysPath = "GALACTIC_NAT_PROC_SYS_PATH"
+)
+
+// EnvNATXDPAttach's values. NATXDPAttachChain is deprecated and read as
+// NATXDPAttachDispatch.
+const (
+	NATXDPAttachDirect   = "direct"
+	NATXDPAttachDispatch = "dispatch"
+	NATXDPAttachChain    = "chain"
 )
 
 // --- NATConfig ---------------------------------------------------------
@@ -103,18 +122,26 @@ type NATConfig struct {
 	MetricsPort    int
 	GRPCHealthPort int
 
-	// UplinkInterfaces and ShardSID configure the shard's identity and are
-	// always required. UplinkInterfaces is parsed from the comma-separated
-	// EnvNATUplinkInterfaces and carries every fabric uplink the datapath
-	// attaches to, never only the primary -- see that variable's own comment.
+	// UplinkInterfaces is the optional override parsed from the
+	// comma-separated EnvNATUplinkInterfaces. Empty means auto-detect.
 	UplinkInterfaces []string
-	ShardSID         string
 
-	// ShardPubAddr6 enables NAT66; ShardPubAddr4 with NAT64Prefix enables NAT64.
-	// Validate requires at least one family, and rejects half of either.
-	ShardPubAddr6 string
-	ShardPubAddr4 string
-	NAT64Prefix   string
+	// XDPAttach is NATXDPAttachDirect or NATXDPAttachDispatch, from
+	// EnvNATXDPAttach.
+	XDPAttach string
+
+	// XDPAttachDeprecated is set when EnvNATXDPAttach named the retired chain
+	// mode, which XDPAttach reads as dispatch, so the caller can warn.
+	XDPAttachDeprecated bool
+
+	// DatapathEnabled is EnvNATDatapathEnabled.
+	DatapathEnabled bool
+
+	// EchoResponder is EnvNATEchoResponder.
+	EchoResponder bool
+
+	// ProcSysPath is EnvNATProcSysPath.
+	ProcSysPath string
 }
 
 // NewNATConfig creates a config resolver reading the GALACTIC_NAT
@@ -129,10 +156,10 @@ func NewNATConfig() *NATConfig {
 	v.SetDefault(KeyMetricsPort, DefaultNATMetricsPort)
 	v.SetDefault(KeyGRPCHealthPort, DefaultNATGRPCHealthPort)
 	v.SetDefault("uplink_interfaces", "")
-	v.SetDefault("shard_sid", "")
-	v.SetDefault("shard_pub_addr6", "")
-	v.SetDefault("shard_pub_addr4", "")
-	v.SetDefault("nat64_prefix", "")
+	v.SetDefault("xdp_attach", NATXDPAttachDirect)
+	v.SetDefault("datapath_enabled", true)
+	v.SetDefault("echo_responder", false)
+	v.SetDefault("proc_sys_path", DefaultProcSysPath)
 
 	cfg := &NATConfig{
 		v:      v,
@@ -153,10 +180,10 @@ func (c *NATConfig) BindFlags(flags *pflag.FlagSet) {
 		{FlagMetricsPort, KeyMetricsPort},
 		{FlagGRPCHealthPort, KeyGRPCHealthPort},
 		{"nat-uplink-interfaces", "uplink_interfaces"},
-		{"nat-shard-sid", "shard_sid"},
-		{"nat-shard-pub-addr6", "shard_pub_addr6"},
-		{"nat-shard-pub-addr4", "shard_pub_addr4"},
-		{"nat64-prefix", "nat64_prefix"},
+		{"nat-xdp-attach", "xdp_attach"},
+		{"nat-datapath-enabled", "datapath_enabled"},
+		{"nat-echo-responder", "echo_responder"},
+		{"nat-proc-sys-path", "proc_sys_path"},
 	}
 	for _, b := range bindings {
 		if flags.Changed(b.flag) {
@@ -174,79 +201,15 @@ func (c *NATConfig) readFields() {
 	c.NodeName = c.v.GetString(KeyNodeName)
 	c.MetricsPort = c.v.GetInt(KeyMetricsPort)
 	c.GRPCHealthPort = c.v.GetInt(KeyGRPCHealthPort)
-	c.UplinkInterfaces = splitInterfaceList(c.v.GetString("uplink_interfaces"))
-	c.ShardSID = c.v.GetString("shard_sid")
-	c.ShardPubAddr6 = c.v.GetString("shard_pub_addr6")
-	c.ShardPubAddr4 = c.v.GetString("shard_pub_addr4")
-	c.NAT64Prefix = c.v.GetString("nat64_prefix")
-}
-
-// ServesNAT66 and ServesNAT64 report which families this shard's configuration
-// turns on. They are what the binary and the EgressShard reconciler both read,
-// so "does this shard do NAT64" has one answer rather than each caller
-// re-deriving it from which fields happen to be non-empty.
-func (c *NATConfig) ServesNAT66() bool { return c.ShardPubAddr6 != "" }
-func (c *NATConfig) ServesNAT64() bool { return c.ShardPubAddr4 != "" }
-
-// validateShardAddr parses and range-checks a shard identity address, rejecting
-// anything that is not a native IPv6 address.
-//
-// The map layer catches the same thing eventually, but only after the datapath
-// has been loaded and attached. Rejecting it at startup names the actual field
-// instead of surfacing as a deeper kernel-datapath error.
-func validateShardAddr(field, value string) error {
-	addr, err := netip.ParseAddr(value)
-	if err != nil {
-		return fmt.Errorf("%s %q is not a valid IP address: %w", field, value, err)
+	c.UplinkInterfaces = splitCommaList(c.v.GetString("uplink_interfaces"))
+	c.XDPAttach = c.v.GetString("xdp_attach")
+	c.XDPAttachDeprecated = c.XDPAttach == NATXDPAttachChain
+	if c.XDPAttachDeprecated {
+		c.XDPAttach = NATXDPAttachDispatch
 	}
-	if !addr.Is6() || addr.Is4In6() {
-		return fmt.Errorf("%s %q must be a native IPv6 address, not IPv4", field, value)
-	}
-	return nil
-}
-
-// validateNAT64 checks the IPv4 half of the configuration, which is all-or-
-// nothing: an IPv4 address with no prefix has nothing to translate for, and a
-// prefix with no address has nothing to translate into. Either half alone
-// produces a shard that drops every NAT64 packet it is sent, so both are
-// rejected at startup rather than at the first packet.
-func (c *NATConfig) validateNAT64() error {
-	if c.ShardPubAddr4 == "" && c.NAT64Prefix == "" {
-		return nil
-	}
-	if c.ShardPubAddr4 == "" {
-		return fmt.Errorf(
-			"NAT64 prefix is set but shard public IPv4 address is not (use --nat-shard-pub-addr4 flag or %s env var)",
-			EnvNATShardPubAddr4)
-	}
-	if c.NAT64Prefix == "" {
-		return fmt.Errorf(
-			"shard public IPv4 address is set but NAT64 prefix is not (use --nat64-prefix flag or %s env var)",
-			EnvNAT64Prefix)
-	}
-
-	addr4, err := netip.ParseAddr(c.ShardPubAddr4)
-	if err != nil {
-		return fmt.Errorf("shard public IPv4 address %q is not a valid IP address: %w", c.ShardPubAddr4, err)
-	}
-	if !addr4.Is4() {
-		return fmt.Errorf("shard public IPv4 address %q must be an IPv4 address", c.ShardPubAddr4)
-	}
-
-	prefix, err := netip.ParsePrefix(c.NAT64Prefix)
-	if err != nil {
-		return fmt.Errorf("NAT64 prefix %q is not a valid CIDR: %w", c.NAT64Prefix, err)
-	}
-	if !prefix.Addr().Is6() || prefix.Addr().Is4In6() {
-		return fmt.Errorf("NAT64 prefix %q must be an IPv6 prefix", c.NAT64Prefix)
-	}
-	if prefix.Bits() != DefaultNAT64PrefixLen {
-		return fmt.Errorf("NAT64 prefix %q must be a /%d", c.NAT64Prefix, DefaultNAT64PrefixLen)
-	}
-	if prefix.Masked() != prefix {
-		return fmt.Errorf("NAT64 prefix %q has bits set below its prefix length", c.NAT64Prefix)
-	}
-	return nil
+	c.DatapathEnabled = c.v.GetBool("datapath_enabled")
+	c.EchoResponder = c.v.GetBool("echo_responder")
+	c.ProcSysPath = c.v.GetString("proc_sys_path")
 }
 
 // Validate checks that the required configuration fields are set.
@@ -254,39 +217,17 @@ func (c *NATConfig) Validate() error {
 	if c.NodeName == "" {
 		return fmt.Errorf("node name is required (use --node-name flag or %s env var)", EnvNATNodeName)
 	}
-	if len(c.UplinkInterfaces) == 0 {
-		return fmt.Errorf(
-			"at least one uplink interface is required (use --nat-uplink-interfaces flag or %s env var)",
-			EnvNATUplinkInterfaces)
-	}
-	if c.ShardSID == "" {
-		return fmt.Errorf(
-			"shard SID is required (use --nat-shard-sid flag or %s env var)", EnvNATShardSID)
-	}
-	if err := validateShardAddr("shard SID", c.ShardSID); err != nil {
-		return err
-	}
-	if c.ShardPubAddr6 != "" {
-		if err := validateShardAddr("shard public address", c.ShardPubAddr6); err != nil {
-			return err
-		}
-	}
-	if err := c.validateNAT64(); err != nil {
-		return err
-	}
-	// A shard serving neither family loads a datapath that claims no packet at
-	// all, which presents as a silent blackhole rather than as the
-	// misconfiguration it is.
-	if !c.ServesNAT66() && !c.ServesNAT64() {
-		return fmt.Errorf(
-			"a shard must serve at least one address family: set %s for NAT66, or %s and %s for NAT64",
-			EnvNATShardPubAddr6, EnvNATShardPubAddr4, EnvNAT64Prefix)
-	}
 	if c.MetricsPort < 1 || c.MetricsPort > 65535 {
 		return errors.New("metrics port must be between 1 and 65535")
 	}
 	if c.GRPCHealthPort < 1 || c.GRPCHealthPort > 65535 {
 		return errors.New("grpc health port must be between 1 and 65535")
+	}
+	switch c.XDPAttach {
+	case NATXDPAttachDirect, NATXDPAttachDispatch:
+	default:
+		return fmt.Errorf("%s must be %q or %q, got %q", EnvNATXDPAttach,
+			NATXDPAttachDirect, NATXDPAttachDispatch, c.XDPAttach)
 	}
 	return nil
 }

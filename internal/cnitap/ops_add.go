@@ -6,6 +6,7 @@ package cnitap
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -22,6 +23,9 @@ import (
 	"go.datum.net/galactic/internal/hostconf"
 	"go.datum.net/galactic/internal/hostgw"
 	"go.datum.net/galactic/internal/nadpatch"
+	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
+	"go.datum.net/galactic/internal/plumbing/ebpf/ifindexvrfmap"
+	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
 	"go.datum.net/galactic/internal/plumbing/intf"
 	"go.datum.net/galactic/internal/plumbing/radv"
 	"go.datum.net/galactic/internal/plumbing/vrf"
@@ -44,6 +48,11 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 		}
 	}
 
+	protectedPorts, err := hostOnlyPorts(args.StdinData)
+	if err != nil {
+		return &types.Error{Code: types.ErrDecodingFailure, Msg: err.Error()}
+	}
+
 	nodeName := os.Getenv("NODE_NAME")
 	if nodeName == "" {
 		return &types.Error{Code: 4, Msg: "NODE_NAME environment variable is not set"}
@@ -54,13 +63,14 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 	slog.Info("ADD: starting",
 		"containerID", args.ContainerID, "netns", args.Netns, "ifName", args.IfName,
 		"vpc", pluginConf.VPC, "vpcAttachment", pluginConf.VPCAttachment,
-		"namespace", namespace, "nodeName", nodeName)
+		"resource_namespace", namespace, "nodeName", nodeName)
 
-	// Chain-completeness check, before any kernel state is created: a conflist
-	// missing the BGP plugin would otherwise attach successfully with no path
-	// to its VPC. The client and namespace are resolved here rather than at the
-	// annotation site below, so a stale conflist fails ADD with nothing to roll
-	// back yet.
+	// Definition check, before any kernel state is created: a conflist missing
+	// the BGP plugin would otherwise attach successfully with no path to its
+	// VPC, and identifiers the live definition no longer names would attach a
+	// recreated pod under its predecessor's attachment (#651). The client and
+	// namespace are resolved here rather than at the annotation site below, so
+	// a stale conflist fails ADD with nothing to roll back yet.
 	k8sClient, err := cnimaster.NewK8sClient()
 	if err != nil {
 		return fmt.Errorf("create k8s client: %w", err)
@@ -68,15 +78,18 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 	podNamespace := nadpatch.ParsePodNamespace(args.Args)
 	chainCtx, chainCancel := context.WithTimeout(context.Background(), cnimaster.NADPatchTimeout)
 	defer chainCancel()
-	if err := nadpatch.VerifyChainComplete(
-		chainCtx, k8sClient, pluginConf.Name, podNamespace, hostconf.BGPPluginType,
-	); err != nil {
-		return &types.Error{Code: 7, Msg: fmt.Sprintf("chain completeness check: %v", err)}
+	if err := nadpatch.VerifyDefinition(chainCtx, k8sClient, pluginConf.Name, podNamespace, nadpatch.Expected{
+		ChainType:     hostconf.BGPPluginType,
+		VPC:           pluginConf.VPC,
+		VPCAttachment: pluginConf.VPCAttachment,
+	}); err != nil {
+		return err
 	}
 
 	tracker := &resourceTracker{
 		vpc:           pluginConf.VPC,
 		vpcAttachment: pluginConf.VPCAttachment,
+		containerID:   args.ContainerID,
 	}
 	// Record IPAM delegation intent up front, before the ExecAdd call
 	// below ever runs — see resourceTracker's ipamDelegated doc comment.
@@ -94,19 +107,35 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 		}
 	}()
 
-	if err := vrf.Add(pluginConf.VPC); err != nil {
-		return fmt.Errorf("add VRF: %w", err)
+	// The VRF is created and the tap enslaved to it under one lock, so
+	// garbage collection never finds this VPC's VRF empty in between.
+	var addRes tap.AddResult
+	if err := vrf.EnsureAndEnslave(pluginConf.VPC, func(*netlink.Vrf) error {
+		var addErr error
+		addRes, addErr = tap.Add(pluginConf.VPC, pluginConf.VPCAttachment, args.ContainerID, pluginConf.MTU)
+		if addErr != nil {
+			return fmt.Errorf("add tap: %w", addErr)
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
-	slog.Debug("ADD: VRF ready", "vpc", pluginConf.VPC, "vpcAttachment", pluginConf.VPCAttachment)
-
-	if err := tap.Add(pluginConf.VPC, pluginConf.VPCAttachment, pluginConf.MTU); err != nil {
-		return fmt.Errorf("add tap: %w", err)
-	}
+	slog.Debug("ADD: VRF ready and tap enslaved", "vpc", pluginConf.VPC, "vpcAttachment", pluginConf.VPCAttachment)
+	tracker.tapAdopted = addRes.Adopted
+	tracker.tapPriorOwner = addRes.PriorOwner
 
 	hostName := intf.GenerateInterfaceNameHost(pluginConf.VPC, pluginConf.VPCAttachment)
 	hostLink, err := netlink.LinkByName(hostName)
 	if err != nil {
 		return fmt.Errorf("get host interface %q: %w", hostName, err)
+	}
+	// Before anything addresses the tap, so the guest is never reachable on a
+	// host-only port. A list written here and then rolled back goes with the
+	// tap; an adopted tap's stale list is replaced, or cleared when this
+	// attachment asks for none.
+	tracker.hostOnlyIfindex = uint32(hostLink.Attrs().Index)
+	if err := setHostOnlyPorts(hostLink, protectedPorts, args.ContainerID); err != nil {
+		return err
 	}
 	hostMac := hostLink.Attrs().HardwareAddr.String()
 	hostMTU := hostLink.Attrs().MTU
@@ -168,6 +197,8 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 		if err := radv.RecordAttachment(radv.DefaultStateDir, hostName, hostMTU); err != nil {
 			slog.Warn("ADD: failed to record attachment for router advertisement (non-fatal)",
 				"err", err, "name", hostName)
+		} else {
+			tracker.radvHostInterface = hostName
 		}
 	}
 
@@ -177,7 +208,8 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 	// best-effort. See dan.Write.
 	if danRequested(args.StdinData) {
 		tracker.danDir, tracker.danSandboxID = cniConfig.DANDir, args.ContainerID
-		if err := writeDANFile(cniConfig.DANDir, args.ContainerID, hostName, ipamResult, hostMTU); err != nil {
+		if err := writeDANFile(cniConfig.DANDir, args.ContainerID, hostName, hostLink.Attrs().HardwareAddr,
+			ipamResult, hostMTU); err != nil {
 			return fmt.Errorf("emit DAN file: %w", err)
 		}
 		slog.Debug("ADD: DAN file written", "containerID", args.ContainerID,
@@ -192,4 +224,55 @@ func cmdAdd(args *skel.CmdArgs) (err error) {
 	}
 	result := buildTapResult(pluginConf, ipamResult, resultIfName, hostMac, hostMTU)
 	return types.PrintResult(result, pluginConf.CNIVersion)
+}
+
+// setHostOnlyPorts writes ports as hostLink's host-only TCP ports, or removes
+// any entry when ports is empty. A datapath without the table, or whose
+// tp_deliver does not read it, cannot enforce a list, so asking for one there
+// fails ADD; asking for none is a no-op.
+//
+// The list is also recorded in hostLink's alias, which outlasts the table, so
+// datapath repair can restore an entry a recreated table lost. The alias keeps
+// owner, the container ID tap.Add stamped, so the tap's own DEL, and GC once
+// its sandbox is gone, still recognise it as owner's (see
+// ifindexvrfmap.HostOnlyAlias).
+func setHostOnlyPorts(hostLink netlink.Link, ports []uint16, owner string) error {
+	ifindex := uint32(hostLink.Attrs().Index) //nolint:gosec // a kernel ifindex
+	table, closer, err := ifindexvrfmap.OpenPinnedHostOnlyPorts(attach.PinDir)
+	if err != nil {
+		if len(ports) == 0 && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("open host-only port table: %w", err)
+	}
+	defer func() { _ = closer.Close() }()
+
+	if len(ports) == 0 {
+		if err := table.Unregister(ifindex); err != nil {
+			return err
+		}
+		if _, ours, _ := ifindexvrfmap.ParseHostOnlyAlias(hostLink.Attrs().Alias); !ours {
+			return nil
+		}
+		if err := netlink.LinkSetAlias(hostLink, owner); err != nil {
+			return fmt.Errorf("clear host-only alias on %s: %w", hostLink.Attrs().Name, err)
+		}
+		return nil
+	}
+	reads, err := attach.DeliverReadsHostOnlyPorts(attach.PinDir, closer)
+	if err != nil {
+		return err
+	}
+	if !reads {
+		return fmt.Errorf("host-only ports %v cannot be enforced: this node's tp_deliver does not read %s",
+			ports, prog.UsidMapHostOnlyPortTable)
+	}
+	if err := table.Register(ifindex, ports); err != nil {
+		return err
+	}
+	if err := netlink.LinkSetAlias(hostLink, ifindexvrfmap.HostOnlyAlias(ports, owner)); err != nil {
+		return fmt.Errorf("record host-only ports on %s: %w", hostLink.Attrs().Name, err)
+	}
+	slog.Debug("ADD: host-only ports set", "ifindex", ifindex, "ports", ports)
+	return nil
 }

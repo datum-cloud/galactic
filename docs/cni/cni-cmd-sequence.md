@@ -68,11 +68,10 @@ sequenceDiagram
     Note over Master: master is first in the chain — prevResult must be nil.<br/>A non-nil, structurally invalid prevResult here means<br/>a misconfigured conflist, and ADD fails
     Master->>Master: resourceTracker{vpc, attachment}
 
-    Master->>VRF: vrf.Add(vpc)
+    Master->>VRF: vrf.EnsureAndEnslave(vpc, host link step)
     activate VRF
+    Note over VRF,Iface: the node's VRF lock is held until the host link is enslaved,<br/>so GC never finds this VRF empty in between
     VRF->>VRF: create/reuse VRF interface, assign table ID
-    VRF-->>Master: ok
-    deactivate VRF
 
     alt galactic-veth
         Master->>Iface: veth.Add(vpc, attachment, mtu)
@@ -89,6 +88,8 @@ sequenceDiagram
         Iface-->>Master: ok
         deactivate Iface
     end
+    VRF-->>Master: ok, lock released
+    deactivate VRF
 
     Master->>Master: netlink.LinkByName(host) -> hostMac, hostMTU
 
@@ -124,7 +125,9 @@ sequenceDiagram
     Master->>HostGW: hostgw.ConfigureHostGateway(vpc, attachment, ipamResult, guestMAC-or-nil)
     activate HostGW
     HostGW->>HostGW: AddrAdd(gateway) on this attachment's own host iface<br/>(/128 IPv6, /32 IPv4 veth, /25 + NOPREFIXROUTE IPv4 tap)
-    HostGW->>HostGW: RouteAdd(pod subnet) into the (VPC-shared) VRF table
+    opt host iface up (traffic policy off)
+        HostGW->>HostGW: RouteAdd(pod subnet) into the (VPC-shared) VRF table
+    end
     opt guest MAC known (veth only)
         HostGW->>HostGW: NeighSet(pod IP -> guest MAC), permanent
     end
@@ -154,9 +157,10 @@ sequenceDiagram
     BGP->>BGP: publishBGPState() — up to 3 attempts total,<br/>exponential backoff on transient k8s errors
     activate BGP
     BGP->>K8s: lookupBGPRouter(nodeName)
+    Note over BGP,K8s: claimArgument, under the node's Argument lock
     BGP->>K8s: allocateArgument() -> VRFID<br/>(reuses the existing value if this BGPVRFInstance already exists)
     BGP->>K8s: CreateOrUpdate BGPVRFInstance<br/>(RD/RT = routeTarget(vpc))
-    BGP->>K8s: checkArgumentCollision()
+    BGP->>K8s: re-list for another instance holding VRFID<br/>(moves an instance this ADD created, fails on a reused one)
     opt this node's BGPRouter has srv6Locator + nodeID
         BGP->>eBPF: registerEBPFDatapath(block, argument, vrfTableID, egressKind)
         activate eBPF
@@ -165,6 +169,8 @@ sequenceDiagram
         deactivate eBPF
     end
     Note over BGP,eBPF: missing srv6Locator or nodeID skips eBPF<br/>registration entirely (registered=false, not an error)
+    BGP->>BGP: activateTrafficPolicy — while policy is on, attach and verify<br/>tp_deliver before the host iface comes up
+    BGP->>HostGW: hostgw.RestoreHostGateway after the host iface is up<br/>(gateway addresses, neighbors, pod-subnet routes; no sweep)
 
     BGP->>BGP: set this container's own netns + subnet annotations
     BGP->>BGP: pruneDeadContainerAnnotations — drop annotations for<br/>any other containerID whose recorded netns no longer exists<br/>(self-heals stale siblings without waiting on GC)
@@ -207,20 +213,36 @@ sequenceDiagram
   persisted to an on-disk, flock-guarded marker file keyed by `containerID`
   under this node's own filesystem, not to a CRD — so `galactic-ipam`'s own
   DEL never needs a Kubernetes round-trip to find what to release.
-- **Host gateway configuration is why `galactic-bgp` never touches the
-  kernel.** `internal/hostgw.ConfigureHostGateway` — called directly by
-  both master plugins, before they print their own result — assigns the
-  gateway address on *this attachment's own* host interface (never the
-  shared VRF device: IPv6 NDP only resolves on the link an address is
-  actually configured on) and installs an explicit pod-subnet route into
-  the VRF table. For veth, it also primes a permanent ARP/NDP neighbor
-  entry for the pod's address, because the eBPF uSID datapath's
-  `bpf_fib_lookup()` never triggers dynamic neighbor resolution itself —
-  without a pre-existing entry the datapath drops with
-  `BPF_FIB_LKUP_RET_NO_NEIGH`. Tap has no separate guest-side link in this
-  netns to resolve a MAC from, so no neighbor entry is installed there.
-  Once this step returns, `galactic-bgp` has zero kernel-interface
-  dependency of its own — everything it advertises comes from `prevResult`.
+- **Host gateway configuration belongs to the master plugins.**
+  `internal/hostgw.ConfigureHostGateway` — called directly by both master
+  plugins, before they print their own result — assigns the gateway
+  address on *this attachment's own* host interface (never the shared VRF
+  device: IPv6 NDP only resolves on the link an address is actually
+  configured on) and installs an explicit pod-subnet route into the VRF
+  table. The kernel refuses a route through a down interface and flushes a
+  device's routes when it goes down, so while traffic policy holds the
+  host interface down the route is skipped here, and `galactic-bgp` adds
+  it once it has verified enforcement and brought the interface up. For
+  veth, it also primes a permanent ARP/NDP neighbor entry for the pod's
+  address, so the eBPF uSID datapath's `bpf_fib_lookup()` always finds one
+  and every packet takes the `bpf_redirect_peer` fast path. Tap has no
+  separate guest-side link in this netns to resolve a MAC from, so no
+  neighbor entry is installed there: the guest's entry is learned
+  dynamically, and the kernel garbage-collects it once it goes stale. When
+  the lookup finds no valid entry (`BPF_FIB_LKUP_RET_NO_NEIGH`), the
+  datapath hands the packet to `bpf_redirect_neigh`, which makes the
+  kernel resolve the address on that interface and recreates the entry. It
+  used to drop the packet instead, which blacked out a VM's inbound
+  traffic until the guest next sent its own solicitation. Everything
+  `galactic-bgp` advertises comes from `prevResult`. Its only
+  kernel-interface work is the host side's final state: with traffic
+  policy on it brings the interface up after verifying enforcement, and
+  after its last link transition it restores the host gateway
+  (`hostgw.RestoreHostGateway`), since taking a link down drops its
+  routes, its IPv6 addresses and its neighbor entries. That restore adds
+  without sweeping, so routes `galactic-route` added on the link survive.
+  A `galactic-route` termination cannot be installed while traffic policy
+  holds the link down, so terminations are unsupported with policy on.
 - **BGP/SRv6/eBPF publish is retried, not best-effort.** `publishBGPState`
   wraps its Kubernetes operations in `retryK8sOps`, which retries up to two
   additional times (three attempts total) with exponential backoff, but
@@ -249,14 +271,25 @@ sequenceDiagram
   for this exact attachment name — an idempotent CNI ADD retry, or a repeat
   ADD on an attachment that's already live — and reuses its VRFID rather
   than allocating a new one; only a genuinely new attachment gets the
-  lowest unused value. `checkArgumentCollision` then re-lists to catch a
-  concurrent allocation race.
+  lowest unused value. Allocation, the write and a re-list for another
+  instance holding the same value all run under a node-local lock
+  (`argument.lock` beside the VRF lock), so two first ADDs on one node never
+  take the same value. A collision can then only come from a writer outside
+  the lock. An instance this ADD created moves to the next free value, up to
+  three times; a reused one already carries attachments, so the ADD fails
+  and names both instances. After a move, the ADD removes the `vrf_table`
+  and `vpc_attribution_table` rows an earlier attempt registered under the
+  value it left, where they still point at this VPC's VRF, so the writer now
+  holding that value never has its traffic delivered into this VPC. If that
+  removal fails, the ADD fails.
 - **Failure rolls back only what that call created.** Every binary's own
   `cmdAdd` tracks what it created this invocation and calls
   `tracker.cleanup()` from a deferred function keyed on a non-nil named
   return `err`. This is strictly binary-local and per-call: it never
   deletes state another attachment might be depending on (e.g. a shared
-  `BGPVRFInstance` another pod on the same VPC already created) — the same
+  `BGPVRFInstance` another pod on the same VPC already created, or one this
+  ADD created that a sibling ADD has since reused, which rollback detects
+  from the sibling's host link in the VPC's VRF) — the same
   "don't race a concurrent user of shared state" principle DEL follows,
   covered next.
 
@@ -280,6 +313,7 @@ sequenceDiagram
     participant Master as galactic-veth or galactic-tap
     participant IPAM as galactic-ipam
     participant HostDevice as host-device (veth only)
+    participant K8s
 
     Note over Runtime: DEL runs on every chain entry that had a successful<br/>ADD, in reverse conflist order. Every call below is<br/>independently idempotent.
 
@@ -287,8 +321,9 @@ sequenceDiagram
         Runtime->>BGP: DEL (stdin config)
         activate BGP
         BGP->>BGP: parseConf() (parse failure: log + return empty result, still success)
-        Note over BGP: BGPVRFInstance/BGPAdvertisement CRDs and the eBPF<br/>vrf_table entry are shared by (vpc, attachment) —<br/>NOT deleted here, another pod/VM may still need them
-        BGP->>BGP: slog.Info("DEL: skipping shared resource cleanup (handled by GC)")
+        BGP->>BGP: deleteEndpointSliceBestEffort() (only if this sandbox wrote it)
+        BGP->>K8s: releaseAdvertisement(): drop this container's entries from this node's BGPAdvertisement
+        Note over BGP,K8s: Deleted once no container it records is alive;<br/>a replacement whose ADD ran first keeps it.<br/>Writes carry resourceVersion, a conflict rereads.<br/>BGPVRFInstance and vrf_table stay for GC (shared per VPC and node)
         BGP-->>Runtime: empty CNI result
         deactivate BGP
     end
@@ -373,10 +408,28 @@ sequenceDiagram
   `veth.Delete`/`tap.Delete` here are the same idempotent functions already
   used for ADD-failure rollback, so calling them again from DEL adds no new
   failure mode.
-- **`galactic-bgp` and `galactic-route` are pure no-ops on DEL.** Neither
-  holds any per-container state to release — their entire DEL body is a log
-  line plus an empty CNI result. `galactic-route`'s DEL doesn't even parse
-  `vpc`/`vpcAttachment` for logging, unlike the other four binaries.
+- **`galactic-bgp` releases what its ADD published.** It deletes the pod's
+  EndpointSlice when this sandbox wrote it, and removes this container's
+  entries from this node's `BGPAdvertisement`, deleting the advertisement once
+  no container it records is still alive (`releaseAdvertisement`). A
+  replacement container on the same node whose ADD ran first keeps it; in the
+  kubelet's usual order, DEL then ADD, the advertisement is deleted and
+  created again, so the attachment's routes are withdrawn and re-advertised
+  across a same-node restart. An advertisement recording no container is left
+  to GC. Every
+  failure is logged and DEL still succeeds; GC is the backstop. The
+  `BGPVRFInstance` and `vrf_table` entry are shared by every attachment on the
+  VPC and node, so GC still reclaims them. `galactic-route` is a pure no-op on
+  DEL; it doesn't even parse `vpc`/`vpcAttachment` for logging.
+- **ADD deletes the attachment's leftover advertisements on other nodes.**
+  A recreated instance keeps its attachment identity, so when it moves node a
+  predecessor whose DEL never ran leaves its old node's `BGPAdvertisement`
+  behind, and the cloud controller would copy the attachment's node from
+  both in turn. `galactic-bgp` ADD deletes those created before its own, best
+  effort. An attachment identity runs on one node at a time, so an older one
+  elsewhere is a leftover; a newer one is left for that node's ADD to judge. The old node's
+  `galactic-cni` then removes the predecessor's tap once no VMM holds it
+  (see [gc-cmd-sequence.md](gc-cmd-sequence.md)).
 - **A config parse failure never fails DEL.** If `parseConf` can't parse
   `stdin`, every binary logs the error and still prints an empty, successful
   CNI result — per the CNI spec, DEL must never propagate an error the

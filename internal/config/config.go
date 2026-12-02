@@ -22,6 +22,10 @@ const (
 	DefaultLogFile    = "/var/log/galactic/galactic-cni.log"
 	DefaultLogLevel   = "info"
 
+	// DefaultProcSysPath is the procfs sysctl root galactic-gateway and
+	// galactic-nat write forwarding sysctls under unless configured otherwise.
+	DefaultProcSysPath = "/proc/sys"
+
 	LogLevelDebug   = "debug"
 	LogLevelWarn    = "warn"
 	LogLevelWarning = "warning"
@@ -61,6 +65,16 @@ const (
 	KeyMetricsPort    = "metrics_port"
 	KeyGRPCHealthPort = "grpc_health_port"
 )
+
+// --- Shared gRPC health services -------------------------------------------
+
+// GRPCReadinessService is the gRPC health service an XDP datapath binary
+// reports readiness on, separately from the overall service ("") its startup
+// and liveness probes check. It is SERVING only while the datapath covers every
+// interface it should: a missing one takes the pod out of ready without
+// failing liveness, since a restart re-attaches every interface and would
+// bounce each of them to fix one.
+const GRPCReadinessService = "readiness"
 
 // --- Shared helpers --------------------------------------------------------
 

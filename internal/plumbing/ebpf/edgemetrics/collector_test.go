@@ -213,8 +213,10 @@ func newFakeAddrTable() *fakeReturnMap[edgeprog.EdgedsrVipAddrValue] {
 	return newFakeReturnMap[edgeprog.EdgedsrVipAddrValue]()
 }
 
-func newFakeReturnStatsTable() *fakeReturnMap[edgeprog.EdgedsrVipStatsValue] {
-	return newFakeReturnMap[edgeprog.EdgedsrVipStatsValue]()
+// newFakeReturnStatsTable fakes vip_return_stats_table, keyed like
+// vip_stats_table.
+func newFakeReturnStatsTable() *fakeStatsTable {
+	return newFakeStatsTable()
 }
 
 type fakeDropReasons map[uint32]uint64
@@ -327,7 +329,8 @@ func TestCollector_CollectsRuleCounters(t *testing.T) {
 		Port: 8443,
 		USID: mustAddr(t, "2001:db8:2::1"),
 	}
-	if err := vt.Register(key, []edgemap.Backend{backend}, [edgemap.MaglevTableSize]byte{}); err != nil {
+	if err := vt.Register(key, edgeprog.AffinityNone,
+		[]edgemap.Backend{backend}, [edgemap.MaglevTableSize]byte{}); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
 
@@ -346,7 +349,7 @@ func TestCollector_CollectsRuleCounters(t *testing.T) {
 		}
 	}
 
-	c := NewCollector(vt, fakeDropReasons{})
+	c := NewCollector(vt, fakeDropReasons{}, nil)
 	metrics := collect(t, c)
 
 	packets := findMetric(t, metrics, rulePacketsDesc, "vip", "2001:db8:1::10")
@@ -385,13 +388,13 @@ func TestCollector_OmitsSecondsSinceLastPacketWhenNeverSeen(t *testing.T) {
 	table := newFakeVIPTable()
 	vt := edgemap.NewVIPTable(table, newFakeStatsTable(), newFakeAddrTable(), newFakeReturnStatsTable())
 	key := edgemap.VIPKey{Proto: 6, VPort: 443, VIP: mustAddr(t, "2001:db8:1::10")}
-	if err := vt.Register(key, []edgemap.Backend{{
+	if err := vt.Register(key, edgeprog.AffinityNone, []edgemap.Backend{{
 		Addr: mustAddr(t, "fd00:10:1::20"), Port: 8443, USID: mustAddr(t, "2001:db8:2::1"),
 	}}, [edgemap.MaglevTableSize]byte{}); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
 
-	c := NewCollector(vt, fakeDropReasons{})
+	c := NewCollector(vt, fakeDropReasons{}, nil)
 	metrics := collect(t, c)
 
 	// 4 metrics per rule (packets/bytes/dropped/backends) when
@@ -423,7 +426,7 @@ func TestCollector_CollectsDropsByReason(t *testing.T) {
 	}
 	vt := edgemap.NewVIPTable(
 		newFakeVIPTable(), newFakeStatsTable(), newFakeAddrTable(), newFakeReturnStatsTable())
-	c := NewCollector(vt, drops)
+	c := NewCollector(vt, drops, nil)
 	metrics := collect(t, c)
 
 	emptyBackends := findMetric(t, metrics, dropsDesc, "reason", "empty_backend_list")
@@ -436,10 +439,45 @@ func TestCollector_CollectsDropsByReason(t *testing.T) {
 	}
 }
 
-// TestCollector_CollectsReturnCounters covers the return path's own counters.
-// They are keyed by VIP address alone, with no port or protocol, since
-// edge_return matches a reply on its source address -- so one series covers
-// every rule sharing that VIP rather than one per rule.
+// TestCollector_CollectsNeighFallbacks covers the packets edge_lb handed to the
+// kernel for neighbor resolution, which are counted apart from every drop.
+func TestCollector_CollectsNeighFallbacks(t *testing.T) {
+	vt := edgemap.NewVIPTable(
+		newFakeVIPTable(), newFakeStatsTable(), newFakeAddrTable(), newFakeReturnStatsTable())
+	c := NewCollector(vt, fakeDropReasons{}, nil).WithNeighFallbacks(fakeDropReasons{0: 5})
+	metrics := collect(t, c)
+
+	if got := metricValue(findMetric(t, metrics, neighFallbacksDesc, "", "")); got != 5 {
+		t.Errorf("neigh_fallbacks_total = %v, want 5", got)
+	}
+	if got := metricValue(findMetric(t, metrics, dropsDesc, "reason", "fib_no_neigh")); got != 0 {
+		t.Errorf("drops_total{reason=fib_no_neigh} = %v, want 0", got)
+	}
+}
+
+// TestCollector_CollectsLocalDeliveries covers the packets edge_lb handed to
+// the kernel for a backend on its own node: they report as their own counter,
+// apart from neighbor fallbacks and drops.
+func TestCollector_CollectsLocalDeliveries(t *testing.T) {
+	vt := edgemap.NewVIPTable(
+		newFakeVIPTable(), newFakeStatsTable(), newFakeAddrTable(), newFakeReturnStatsTable())
+	c := NewCollector(vt, fakeDropReasons{}, nil).
+		WithNeighFallbacks(fakeDropReasons{0: 2}).
+		WithLocalDeliveries(fakeDropReasons{0: 7})
+	metrics := collect(t, c)
+
+	if got := metricValue(findMetric(t, metrics, localDeliveriesDesc, "", "")); got != 7 {
+		t.Errorf("local_deliveries_total = %v, want 7", got)
+	}
+	if got := metricValue(findMetric(t, metrics, neighFallbacksDesc, "", "")); got != 2 {
+		t.Errorf("neigh_fallbacks_total = %v, want 2", got)
+	}
+}
+
+// TestCollector_CollectsReturnCounters covers #1377: the return counters are
+// keyed per listener, as the forward counters are, so two listeners sharing
+// one address report separate series. A listener that has not sourced a reply
+// reads zero, and replies that matched no listener report under port 0.
 func TestCollector_CollectsReturnCounters(t *testing.T) {
 	table := newFakeVIPTable()
 	addrs := newFakeAddrTable()
@@ -447,41 +485,190 @@ func TestCollector_CollectsReturnCounters(t *testing.T) {
 	vt := edgemap.NewVIPTable(table, newFakeStatsTable(), addrs, returnStats)
 
 	vip := mustAddr(t, "2001:db8:6060::1")
-	key := edgemap.VIPKey{Proto: 6, VPort: 80, VIP: vip}
 	backend := edgemap.Backend{
 		Addr: mustAddr(t, "fd20:60:ff01::100:0"),
 		Port: 80,
 		USID: mustAddr(t, "2001:db8:ff01:1:e003::"),
 	}
-	if err := vt.Register(key, []edgemap.Backend{backend}, [edgemap.MaglevTableSize]byte{}); err != nil {
+	keys := []edgemap.VIPKey{
+		{Proto: 6, VPort: 80, VIP: vip},
+		{Proto: 6, VPort: 443, VIP: vip},
+		{Proto: 17, VPort: 53, VIP: vip},
+	}
+	for _, key := range keys {
+		if err := vt.Register(key, edgeprog.AffinityNone,
+			[]edgemap.Backend{backend}, [edgemap.MaglevTableSize]byte{}); err != nil {
+			t.Fatalf("Register(%+v): %v", key, err)
+		}
+	}
+
+	// Seeded on the fake's backing map the way edge_return's own increments
+	// would arrive. UDP 53 has sourced nothing yet.
+	wireKey := func(proto uint8, port uint16) edgeprog.EdgedsrVipKey {
+		return edgeprog.EdgedsrVipKey{Proto: proto, Port: port<<8 | port>>8, Vip: vip.As16()}
+	}
+	returnStats.entries[wireKey(6, 80)] = edgeprog.EdgedsrVipStatsValue{Packets: 12, Bytes: 9000, DroppedPackets: 2}
+	returnStats.entries[wireKey(6, 443)] = edgeprog.EdgedsrVipStatsValue{Packets: 5, Bytes: 4000}
+	returnStats.entries[wireKey(58, 0)] = edgeprog.EdgedsrVipStatsValue{Packets: 1, Bytes: 90}
+
+	metrics := collect(t, NewCollector(vt, fakeDropReasons{}, nil))
+
+	type series struct{ proto, port string }
+	want := map[series][3]float64{
+		{protoLabel(6), "80"}:  {12, 9000, 2},
+		{protoLabel(6), "443"}: {5, 4000, 0},
+		{protoLabel(17), "53"}: {0, 0, 0},
+		{protoLabel(58), "0"}:  {1, 90, 0},
+	}
+	for i, desc := range []*prometheus.Desc{returnPacketsDesc, returnBytesDesc, returnDroppedDesc} {
+		got := make(map[series]float64)
+		for _, m := range metrics {
+			if m.desc != desc {
+				continue
+			}
+			if v := labelValue(m.pb, "vip"); v != vip.String() {
+				t.Errorf("%v: vip = %q, want %s", desc, v, vip)
+			}
+			got[series{labelValue(m.pb, "proto"), labelValue(m.pb, "port")}] = metricValue(m.pb)
+		}
+		if len(got) != len(want) {
+			t.Errorf("%v: %d series, want %d: %v", desc, len(got), len(want), got)
+		}
+		for s, w := range want {
+			if v, ok := got[s]; !ok || v != w[i] {
+				t.Errorf("%v{proto=%s,port=%s} = %v (present %v), want %v", desc, s.proto, s.port, v, ok, w[i])
+			}
+		}
+	}
+}
+
+// fakeAttribution is a fixed VPCAttribution.
+type fakeAttribution struct {
+	rules map[edgemap.VIPKey]string
+	addrs map[netip.Addr]string
+}
+
+func (f fakeAttribution) VPCAttribution() (map[edgemap.VIPKey]string, map[netip.Addr]string) {
+	return f.rules, f.addrs
+}
+
+// testVPC is the VPC identifier the attribution tests assign.
+const testVPC = "vpcA"
+
+// TestCollector_LabelsSeriesWithOwningVPC covers #709: every per-VIP series
+// carries the owning VPC, and an entry nothing attributes reads an empty vpc
+// label rather than going absent.
+func TestCollector_LabelsSeriesWithOwningVPC(t *testing.T) {
+	table := newFakeVIPTable()
+	statsTable := newFakeStatsTable()
+	addrs := newFakeAddrTable()
+	returnStats := newFakeReturnStatsTable()
+	vt := edgemap.NewVIPTable(table, statsTable, addrs, returnStats)
+
+	owned := edgemap.VIPKey{Proto: 6, VPort: 443, VIP: mustAddr(t, "2001:db8:1::10")}
+	unowned := edgemap.VIPKey{Proto: 17, VPort: 53, VIP: mustAddr(t, "2001:db8:1::20")}
+	backend := edgemap.Backend{
+		Addr: mustAddr(t, "fd00:10:1::20"), Port: 8443, USID: mustAddr(t, "2001:db8:2::1"),
+	}
+	for _, key := range []edgemap.VIPKey{owned, unowned} {
+		if err := vt.Register(key, edgeprog.AffinityNone,
+			[]edgemap.Backend{backend}, [edgemap.MaglevTableSize]byte{}); err != nil {
+			t.Fatalf("Register(%+v): %v", key, err)
+		}
+	}
+	now := vt.Generation()
+	for k := range table.entries {
+		statsTable.entries[k] = edgeprog.EdgedsrVipStatsValue{Packets: 1, Bytes: 100, LastSeenNs: now}
+	}
+
+	c := NewCollector(vt, fakeDropReasons{}, fakeAttribution{
+		rules: map[edgemap.VIPKey]string{owned: testVPC},
+		addrs: map[netip.Addr]string{owned.VIP: testVPC},
+	})
+	metrics := collect(t, c)
+
+	for _, desc := range []*prometheus.Desc{
+		rulePacketsDesc, ruleBytesDesc, ruleDroppedDesc, ruleBackendsDesc, ruleSecondsSinceLastPacketDesc,
+	} {
+		if got := labelValue(findMetric(t, metrics, desc, "vip", owned.VIP.String()), "vpc"); got != testVPC {
+			t.Errorf("%v{vip=%s} vpc = %q, want %s", desc, owned.VIP, got, testVPC)
+		}
+		if got := labelValue(findMetric(t, metrics, desc, "vip", unowned.VIP.String()), "vpc"); got != "" {
+			t.Errorf("%v{vip=%s} vpc = %q, want empty", desc, unowned.VIP, got)
+		}
+	}
+	for _, desc := range []*prometheus.Desc{returnPacketsDesc, returnBytesDesc, returnDroppedDesc} {
+		if got := labelValue(findMetric(t, metrics, desc, "vip", owned.VIP.String()), "vpc"); got != testVPC {
+			t.Errorf("%v{vip=%s} vpc = %q, want %s", desc, owned.VIP, got, testVPC)
+		}
+		if got := labelValue(findMetric(t, metrics, desc, "vip", unowned.VIP.String()), "vpc"); got != "" {
+			t.Errorf("%v{vip=%s} vpc = %q, want empty", desc, unowned.VIP, got)
+		}
+	}
+}
+
+// TestCollector_SharedAddressKeepsRuleVPCs covers a VIP address two VPCs' rules
+// share: each rule series keeps its own VPC, while the address's return series,
+// which the attribution leaves out, reads an empty vpc label.
+func TestCollector_SharedAddressKeepsRuleVPCs(t *testing.T) {
+	table := newFakeVIPTable()
+	vt := edgemap.NewVIPTable(table, newFakeStatsTable(), newFakeAddrTable(), newFakeReturnStatsTable())
+	vip := mustAddr(t, "2001:db8:1::10")
+	https := edgemap.VIPKey{Proto: 6, VPort: 443, VIP: vip}
+	dns := edgemap.VIPKey{Proto: 17, VPort: 53, VIP: vip}
+	backend := edgemap.Backend{
+		Addr: mustAddr(t, "fd00:10:1::20"), Port: 8443, USID: mustAddr(t, "2001:db8:2::1"),
+	}
+	for _, key := range []edgemap.VIPKey{https, dns} {
+		if err := vt.Register(key, edgeprog.AffinityNone,
+			[]edgemap.Backend{backend}, [edgemap.MaglevTableSize]byte{}); err != nil {
+			t.Fatalf("Register(%+v): %v", key, err)
+		}
+	}
+
+	c := NewCollector(vt, fakeDropReasons{}, fakeAttribution{
+		rules: map[edgemap.VIPKey]string{https: testVPC, dns: "vpcB"},
+	})
+	metrics := collect(t, c)
+
+	for _, tc := range []struct{ proto, want string }{{protoLabel(6), testVPC}, {protoLabel(17), "vpcB"}} {
+		m := findMetric(t, metrics, rulePacketsDesc, "proto", tc.proto)
+		if got := labelValue(m, "vpc"); got != tc.want {
+			t.Errorf("rule_packets_total{proto=%s} vpc = %q, want %q", tc.proto, got, tc.want)
+		}
+	}
+	// Both listeners' return series come from the shared address, which no
+	// single VPC owns.
+	for _, port := range []string{"443", "53"} {
+		if got := labelValue(findMetric(t, metrics, returnPacketsDesc, "port", port), "vpc"); got != "" {
+			t.Errorf("return_packets_total{vip=%s,port=%s} vpc = %q, want empty", vip, port, got)
+		}
+	}
+}
+
+// TestCollector_LabelsIPv4VIPsPlainly covers an IPv4 VIP: the datapath keys it
+// in its IPv4-mapped form, but its rule and return series carry the plain
+// address, and the IPv4 fragment drop reason is exported by name.
+func TestCollector_LabelsIPv4VIPsPlainly(t *testing.T) {
+	table := newFakeVIPTable()
+	vt := edgemap.NewVIPTable(table, newFakeStatsTable(), newFakeAddrTable(), newFakeReturnStatsTable())
+	key := edgemap.VIPKey{Proto: 17, VPort: 53, VIP: mustAddr(t, "192.0.2.10")}
+	backend := edgemap.Backend{Addr: mustAddr(t, "10.60.0.5"), Port: 5353, USID: mustAddr(t, "2001:db8:2::1")}
+	if err := vt.Register(key, edgeprog.AffinityNone,
+		[]edgemap.Backend{backend}, [edgemap.MaglevTableSize]byte{}); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
 
-	// As in TestCollector_CollectsRuleCounters, seeded on the fake's backing
-	// map the way edge_return's own increments would arrive.
-	for k := range addrs.entries {
-		returnStats.entries[k] = edgeprog.EdgedsrVipStatsValue{Packets: 12, Bytes: 9000, DroppedPackets: 2}
-	}
-
-	c := NewCollector(vt, fakeDropReasons{})
+	c := NewCollector(vt, fakeDropReasons{edgeprog.DropReasonIPv4Fragment: 4}, nil)
 	metrics := collect(t, c)
 
-	for _, tc := range []struct {
-		desc *prometheus.Desc
-		name string
-		want float64
-	}{
-		{returnPacketsDesc, "return_packets_total", 12},
-		{returnBytesDesc, "return_bytes_total", 9000},
-		{returnDroppedDesc, "return_dropped_packets_total", 2},
-	} {
-		m := findMetric(t, metrics, tc.desc, "vip", vip.String())
-		if m == nil {
-			t.Errorf("%s: no metric for vip %s", tc.name, vip)
-			continue
-		}
-		if got := metricValue(m); got != tc.want {
-			t.Errorf("%s = %v, want %v", tc.name, got, tc.want)
-		}
+	if m := findMetric(t, metrics, ruleBackendsDesc, "vip", "192.0.2.10"); m == nil || metricValue(m) != 1 {
+		t.Errorf("rule_backends{vip=192.0.2.10} = %v, want 1", m)
+	}
+	if m := findMetric(t, metrics, returnPacketsDesc, "vip", "192.0.2.10"); m == nil {
+		t.Error("no return series labelled with the plain IPv4 VIP")
+	}
+	if m := findMetric(t, metrics, dropsDesc, "reason", "ipv4_fragment"); m == nil || metricValue(m) != 4 {
+		t.Errorf("drops_total{reason=ipv4_fragment} = %v, want 4", m)
 	}
 }

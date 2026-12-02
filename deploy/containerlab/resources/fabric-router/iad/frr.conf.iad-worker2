@@ -1,34 +1,21 @@
 frr defaults traditional
-hostname iad-fabric-edge1
+hostname iad-worker2-fabric
 log syslog informational
 
-interface lo
- ip address 10.255.255.5/32
- # /128. This is the address galactic-router's outbound EVPN session to the
- # route reflector sources from, auto-detected from lo via
- # GALACTIC_ROUTER_BGP_LOCAL_ADDRESS.
- ipv6 address fc00:0:9::1/128
-!
-interface eth1
- description tr3-facing (transit uplink)
- ip address 10.1.32.2/24
- ipv6 address 2001:db8:1:32::2/64
-!
-interface eth2
- description iad-worker-facing (compute)
- ip address 10.1.30.1/24
- ipv6 address 2001:db8:1:30::1/64
-!
-interface eth3
- description iad-worker3-facing (route reflector)
- ip address 10.1.31.1/24
- ipv6 address 2001:db8:1:31::1/64
-!
+# This site's ingress VIP prefix -- see
+# resources/fabric-router/dfw/frr.conf.dfw-worker2 for why each site
+# originates its own, from its own edge nodes only.
+ipv6 route 2001:db8:6060:3::/64 Null0
+ip route 198.51.100.128/26 Null0
 
-# Anycast ingress VIP aggregate -- see
-# resources/fabric-router/dfw/frr.conf.dfw-worker2 for the full rationale.
-# Originated identically by every edge node in the lab.
-ipv6 route 2001:db8:6060::/48 Null0
+# This node's egress shard (resources/galactic-nat/iad/egressshard.yaml),
+# originated into the underlay: its SID's covering /64 and its two masquerade
+# addresses. See resources/fabric-router/dfw/frr.conf.dfw-worker2 for the
+# full rationale, including why the shard's own node originates them and why
+# Null0 is safe here.
+ipv6 route 2001:db8:ff03:2002::/64 Null0
+ipv6 route 2001:db8:9966:2::/64 Null0
+ip route 192.0.2.2/32 Null0
 
 router bgp 65000
  bgp router-id 10.255.255.5
@@ -82,14 +69,17 @@ router bgp 65000
   # /128, not the site /48 -- a per-node peering loopback is the only
   # thing meant to cross the transit as a host route.
   network fc00:0:9::1/128
-  # Anycast ingress VIP aggregate -- see this file's own comment above.
-  network 2001:db8:6060::/48
+  # This site's ingress VIP prefix -- see this file's own comment above.
+  network 2001:db8:6060:3::/64
+  # This node's egress shard's SID /64 and IPv6 masquerade address -- see
+  # this file's own comment above.
+  network 2001:db8:ff03:2002::/64
+  network 2001:db8:9966:2::/64
  exit-address-family
  !
- # IPv4 underlay -- per-node /32 loopbacks only. There is no IPv4
- # counterpart to the SRv6 locator block, and the ingress VIP aggregate
- # stays IPv6-only: this lab's NetworkRule VIPs are IPv6, matching the
- # edge datapath's own scope (see edgedsr.c).
+ # IPv4 underlay -- this node's /32 loopback, its site's IPv4 VIP prefix
+ # and its egress shard's NAT64 masquerade address. There is no IPv4
+ # counterpart to the SRv6 locator block.
  address-family ipv4 unicast
   neighbor 10.1.32.1 activate
   neighbor 10.1.32.1 allowas-in 1
@@ -100,7 +90,37 @@ router bgp 65000
   neighbor 10.1.31.2 next-hop-self force
   neighbor 10.1.31.2 route-reflector-client
   network 10.255.255.5/32
+  # This site's IPv4 ingress VIP prefix, the IPv4 twin of the /64 above.
+  network 198.51.100.128/26
+  # This node's egress shard's IPv4 (NAT64) masquerade address. A NAT64
+  # reply arrives from an IPv4-only destination, so unlike tenant IPv4 it
+  # does not ride inside SRv6 and does need a route in the transit FIB.
+  network 192.0.2.2/32
  exit-address-family
+ # Streams this node's underlay BGP to the lab's BMP collector on
+ # iad-worker3 (resources/bmp-collector/iad/): each peer's Adj-RIB-In before
+ # import policy (what it sent) and the Loc-RIB (what was selected), for
+ # both families, plus Peer Up/Down with the reason and any NOTIFICATION.
+ # FRR has no Adj-RIB-Out monitoring. source-interface lo is required: the
+ # collector is reached over the underlay, which carries loopbacks but not
+ # link subnets, so a session sourced from the outgoing link's address
+ # never gets a reply.
+ bmp targets collector
+  bmp connect fc00:0:8::1 port 5000 min-retry 1000 max-retry 30000 source-interface lo
+  bmp monitor ipv4 unicast pre-policy
+  bmp monitor ipv4 unicast loc-rib
+  bmp monitor ipv6 unicast pre-policy
+  bmp monitor ipv6 unicast loc-rib
+  bmp stats interval 60000
+ exit
+ # The fabric-api sidecar's search index, on this node's loopback: bgpd
+ # streams its selected routes (Loc-RIB) to it, and AS-path and community
+ # searches run against that copy instead of scanning bgpd's table.
+ bmp targets fabric-api
+  bmp connect 127.0.0.1 port 9348 min-retry 1000 max-retry 10000
+  bmp monitor ipv4 unicast loc-rib
+  bmp monitor ipv6 unicast loc-rib
+ exit
 !
 
 ip forwarding

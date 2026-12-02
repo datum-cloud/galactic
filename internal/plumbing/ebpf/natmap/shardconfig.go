@@ -42,6 +42,17 @@ type ShardConfig struct {
 	// translates to IPv4 -- one Datum-operated Network-Specific Prefix, shared
 	// fabric-wide, never per-tenant. Required whenever ShardPubAddr4 is set.
 	NAT64Prefix netip.Prefix
+
+	// TranslateWellKnownPrefix additionally translates the RFC 6052
+	// Well-Known Prefix 64:ff9b::/96 to IPv4. Requires ShardPubAddr4.
+	TranslateWellKnownPrefix bool
+
+	// EchoResponder makes the shard answer Echo Requests addressed to its own
+	// masquerade addresses, rate-limited by the datapath, instead of dropping
+	// them as unsolicited. Unlike the fields above it is process
+	// configuration, not shard identity: it comes from the shard's own
+	// GALACTIC_NAT_ECHO_RESPONDER, not from its EgressShard.
+	EchoResponder bool
 }
 
 // nat64PrefixLen is the only NAT64 prefix length this datapath supports. RFC
@@ -113,6 +124,9 @@ func (c ShardConfig) toWire() (natprog.NatShardConfig, error) {
 	value := natprog.NatShardConfig{
 		ShardSid: c.ShardSID.As16(),
 	}
+	if c.EchoResponder {
+		value.Flags |= natprog.ShardFlagEchoResponder
+	}
 
 	if c.ShardPubAddr6.IsValid() {
 		if err := validateAddr("shard public address", c.ShardPubAddr6); err != nil {
@@ -145,9 +159,15 @@ func (c ShardConfig) toWire() (natprog.NatShardConfig, error) {
 		value.Nat64Prefix = c.NAT64Prefix.Addr().As16()
 		value.ShardPubAddr4 = v4ToWire(c.ShardPubAddr4)
 		value.ServesV4 = 1
+		if c.TranslateWellKnownPrefix {
+			value.Flags |= natprog.ShardFlagWKP
+		}
 	} else if c.NAT64Prefix.IsValid() {
 		return natprog.NatShardConfig{}, errors.New(
 			"a NAT64 prefix needs a shard public IPv4 address to translate into")
+	} else if c.TranslateWellKnownPrefix {
+		return natprog.NatShardConfig{}, errors.New(
+			"well-known prefix translation needs a shard public IPv4 address to translate into")
 	}
 
 	if value.ServesV6 == 0 && value.ServesV4 == 0 {
@@ -157,8 +177,21 @@ func (c ShardConfig) toWire() (natprog.NatShardConfig, error) {
 	return value, nil
 }
 
-// Get reads the single entry and reports whether it has been written yet. Until
-// it has, the datapath fails open and claims no packets.
+// Clear overwrites the single entry with the all-zero row, which serves no
+// family and so is what the datapath reads as unconfigured: it fails open and
+// claims no packets. An array map has no entry to delete, so this is how a
+// shard that no longer has an identity stops translating.
+func (t *ShardConfigTable) Clear() error {
+	if err := t.table.Put(shardConfigKey, natprog.NatShardConfig{}); err != nil {
+		return fmt.Errorf("natmap: shard_config_table: clear: %w", err)
+	}
+	return nil
+}
+
+// Get reads the single entry and reports whether it holds a configuration.
+// Until one is written, and after Clear, the datapath fails open and claims no
+// packets. A row serving no family counts as unconfigured: the kernel's array
+// map always returns a row, zeroed until first written.
 func (t *ShardConfigTable) Get() (ShardConfig, bool, error) {
 	var value natprog.NatShardConfig
 	if err := t.table.Lookup(shardConfigKey, &value); err != nil {
@@ -167,8 +200,12 @@ func (t *ShardConfigTable) Get() (ShardConfig, bool, error) {
 		}
 		return ShardConfig{}, false, fmt.Errorf("natmap: shard_config_table: get: %w", err)
 	}
+	if value.ServesV6 == 0 && value.ServesV4 == 0 {
+		return ShardConfig{}, false, nil
+	}
 	cfg := ShardConfig{
-		ShardSID: netip.AddrFrom16(value.ShardSid),
+		ShardSID:      netip.AddrFrom16(value.ShardSid),
+		EchoResponder: value.Flags&natprog.ShardFlagEchoResponder != 0,
 	}
 	if value.ServesV6 != 0 {
 		cfg.ShardPubAddr6 = netip.AddrFrom16(value.ShardPubAddr6)
@@ -176,6 +213,7 @@ func (t *ShardConfigTable) Get() (ShardConfig, bool, error) {
 	if value.ServesV4 != 0 {
 		cfg.ShardPubAddr4 = v4FromWire(value.ShardPubAddr4)
 		cfg.NAT64Prefix = netip.PrefixFrom(netip.AddrFrom16(value.Nat64Prefix), nat64PrefixLen)
+		cfg.TranslateWellKnownPrefix = value.Flags&natprog.ShardFlagWKP != 0
 	}
 	return cfg, true, nil
 }

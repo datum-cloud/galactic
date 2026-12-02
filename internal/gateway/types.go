@@ -9,6 +9,17 @@ import (
 	"net/netip"
 )
 
+// DesiredRule.Protocol and DesiredRule.Affinity values, the CRD's enum
+// strings.
+const (
+	protocolTCP = "tcp"
+	protocolUDP = "udp"
+
+	affinityNone                = "None"
+	affinityClientIP            = "ClientIP"
+	affinityClientIPAndProtocol = "ClientIPAndProtocol"
+)
+
 // DesiredBackend is one backend endpoint a rule load-balances to. It mirrors
 // the CRD's backend plus one field the CRD does not carry: the SRv6 uSID of the
 // worker node the backend is reachable through. The controller resolves that
@@ -30,30 +41,52 @@ func (b DesiredBackend) Key() string {
 	return fmt.Sprintf("%s:%d", b.Address, b.Port)
 }
 
-// DesiredRule is the engine's representation of one NetworkRule, assembled by
+// DesiredRule is the engine's representation of one NetworkService, assembled by
 // the reconcilers from the CRD. There is no tunnel identifier or VRF table here,
 // this engine having no VRF dependency, and no placement field either, every
 // gateway node serving every rule identically under anycast.
 type DesiredRule struct {
 	// Key uniquely identifies the rule (namespace/name of the source
-	// NetworkRule), used as the map key in Engine's convergence pass.
+	// NetworkService), used as the map key in Engine's convergence pass.
 	Key string
 
-	// VPCRef and VPCAttachmentRef are opaque tenant identifiers, carried for
-	// telemetry labels and admission auditing. The datapath never needs them: a
-	// VIP is globally unique, so no tenant dimension disambiguates ingress
-	// traffic.
-	VPCRef           string
-	VPCAttachmentRef string
+	// VPCRef is the tenant's opaque VPC identifier, used to count rules against
+	// the per-tenant quota. The datapath never needs it: a VIP is globally
+	// unique, so no tenant dimension disambiguates ingress traffic.
+	VPCRef string
 
 	// VIPAddresses are the ingress VIP addresses this rule provisions.
 	VIPAddresses []netip.Addr
 
 	// Protocol is "tcp" or "udp", matching
-	// network.datumapis.com/v1alpha1's NetworkRuleProtocol enum values.
+	// galactic.datumapis.com/v1alpha1's NetworkServiceProtocol enum values.
 	Protocol string
 	Port     uint16
-	Backends []DesiredBackend
+	PortEnd  uint16
+
+	// Affinity is "None", "ClientIP" or "ClientIPAndProtocol", matching
+	// galactic.datumapis.com/v1alpha1's NetworkServiceSessionAffinity enum
+	// values; empty means "None". It selects what the datapath hashes besides
+	// the client's address, and under either client-IP mode keys the Maglev
+	// table by backend address alone, so services over the same backend
+	// addresses pin a client to the same one.
+	Affinity string
+
+	// Backends serve the rule's IPv6 VIPs and IPv4Backends its IPv4 VIPs. Both
+	// are IPv6 backends, the IPv4 VIPs' reached by translation on their nodes,
+	// and usually the same ones; they differ only where another rule owns a
+	// backend's reply row for one family. A family with a VIP has at least one
+	// backend.
+	Backends     []DesiredBackend
+	IPv4Backends []DesiredBackend
+}
+
+// backendsFor returns the backends that serve vip.
+func (r DesiredRule) backendsFor(vip netip.Addr) []DesiredBackend {
+	if vip.Is4() {
+		return r.IPv4Backends
+	}
+	return r.Backends
 }
 
 // EngineState is the full desired state for one gateway node's engine,
@@ -68,9 +101,11 @@ type EngineState struct {
 // RuleStatus is the observed state of a single rule after a convergence
 // pass, analogous to model.AdvertisementStatus for the BGP runtime.
 type RuleStatus struct {
-	Key     string
-	Applied bool
-	Error   string
+	// VIPAddresses includes both old and desired addresses affected by this rule.
+	VIPAddresses []netip.Addr
+	Key          string
+	Applied      bool
+	Error        string
 }
 
 // EngineStatus is the observed state returned by Engine.Status, analogous
@@ -78,4 +113,25 @@ type RuleStatus struct {
 type EngineStatus struct {
 	Healthy bool
 	Rules   []RuleStatus
+}
+
+// VIPConverged reports whether every operation affecting vip completed. An
+// unscoped failure remains conservative, including engines without VIP metadata.
+func (s EngineStatus) VIPConverged(vip netip.Addr) bool {
+	failed := false
+	for _, rule := range s.Rules {
+		if rule.Error == "" && rule.Applied {
+			continue
+		}
+		failed = true
+		if len(rule.VIPAddresses) == 0 {
+			return false
+		}
+		for _, addr := range rule.VIPAddresses {
+			if addr == vip {
+				return false
+			}
+		}
+	}
+	return s.Healthy || failed
 }

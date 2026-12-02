@@ -18,10 +18,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/crdnames"
 	"go.datum.net/galactic/internal/plumbing/ebpf/uformat"
 	"go.datum.net/galactic/internal/plumbing/intf"
-	bgpv1alpha1 "go.datum.net/network/api/v1alpha1"
+	"go.datum.net/galactic/internal/plumbing/nldump"
 )
 
 // ingressVPCAttachment is the synthetic attachment segment
@@ -70,7 +71,7 @@ func (NetlinkGatewayAddressResolver) ResolveGatewayAddress(vpc string) (net.IP, 
 	}
 	vrfIndex := vrfLink.Attrs().Index
 
-	links, err := netlink.LinkList()
+	links, err := nldump.LinkList()
 	if err != nil {
 		return nil, fmt.Errorf("list links: %w", err)
 	}
@@ -79,7 +80,7 @@ func (NetlinkGatewayAddressResolver) ResolveGatewayAddress(vpc string) (net.IP, 
 		if attrs.Index == vrfIndex || attrs.MasterIndex != vrfIndex {
 			continue // not a slave of this VPC's VRF
 		}
-		addrs, err := netlink.AddrList(link, netlink.FAMILY_V6)
+		addrs, err := nldump.AddrList(link, netlink.FAMILY_V6)
 		if err != nil {
 			return nil, fmt.Errorf("list addresses on %s: %w", attrs.Name, err)
 		}
@@ -141,7 +142,7 @@ func (p *k8sGatewayPublisher) lookupBGPRouter(ctx context.Context) (gatewayBGPCo
 		return gatewayBGPConfig{}, fmt.Errorf("list BGPRouters in namespace %s: %w", p.namespace, err)
 	}
 	var matches []bgpv1alpha1.BGPRouter
-	for _, r := range routerList.Items {
+	for _, r := range bgpv1alpha1.LegacyOwnedRouters(routerList.Items) {
 		if r.Spec.TargetRef.Name == p.nodeName {
 			matches = append(matches, r)
 		}

@@ -12,15 +12,18 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/crdnames"
 	"go.datum.net/galactic/internal/plumbing/srv6"
-	bgpv1alpha1 "go.datum.net/network/api/v1alpha1"
 )
 
 // testVPCRef is the tenant identity used by the single-VPC fixtures below.
-// See TestBackendSIDIndex_TenantOwnershipDisambiguatesCollidingPrefixes for
-// the case where two different VPCRef values are in play at once.
-const testVPCRef = "vpc-1"
+// See the colliding-prefix tests below for the cases where two different
+// VPCRef values are in play at once.
+const (
+	testVPCRef      = "vpc-1"
+	testOtherVPCRef = "vpc-2"
+)
 
 func TestBackendSIDIndex_ResolvesMatchingPrefix(t *testing.T) {
 	scheme := newRuleTestScheme(t)
@@ -32,7 +35,7 @@ func TestBackendSIDIndex_ResolvesMatchingPrefix(t *testing.T) {
 		t.Fatalf("buildBackendSIDIndex: %v", err)
 	}
 
-	got, err := idx.resolveUSID(netip.MustParseAddr(testBackendAddr), testVPCRef)
+	got, err := idx.resolveUSID(netip.MustParseAddr(testBackendAddr), testVPCRef, testComputeNodeName)
 	if err != nil {
 		t.Fatalf("resolveUSID: %v", err)
 	}
@@ -46,6 +49,24 @@ func TestBackendSIDIndex_ResolvesMatchingPrefix(t *testing.T) {
 	}
 }
 
+// TestBackendSIDIndex_OtherNodeIsError verifies that a backend resolves only
+// on the node its attachment reports: an advertisement from another node's
+// router is never a candidate, even with a matching prefix and VPC.
+func TestBackendSIDIndex_OtherNodeIsError(t *testing.T) {
+	scheme := newRuleTestScheme(t)
+	router, adv, vrf := newBackendFixtures(testVPCRef)
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(router, adv, vrf).Build()
+
+	idx, err := buildBackendSIDIndex(context.Background(), fakeClient, testNamespace)
+	if err != nil {
+		t.Fatalf("buildBackendSIDIndex: %v", err)
+	}
+
+	if _, err := idx.resolveUSID(netip.MustParseAddr(testBackendAddr), testVPCRef, testOtherNode); err == nil {
+		t.Fatal("resolveUSID: expected error for a node whose router does not advertise the backend")
+	}
+}
+
 func TestBackendSIDIndex_NoMatchingPrefixIsError(t *testing.T) {
 	scheme := newRuleTestScheme(t)
 	router, adv, vrf := newBackendFixtures(testVPCRef)
@@ -56,15 +77,14 @@ func TestBackendSIDIndex_NoMatchingPrefixIsError(t *testing.T) {
 		t.Fatalf("buildBackendSIDIndex: %v", err)
 	}
 
-	if _, err := idx.resolveUSID(netip.MustParseAddr("192.0.2.1"), testVPCRef); err == nil {
+	if _, err := idx.resolveUSID(netip.MustParseAddr("192.0.2.1"), testVPCRef, testComputeNodeName); err == nil {
 		t.Fatal("resolveUSID: expected error for an address with no matching BGPAdvertisement prefix")
 	}
 }
 
 // TestBackendSIDIndex_ExcludesAdvertisementsWithoutVRFIDOrFunction verifies
-// that an advertisement with no SRv6 VRFID/Function (e.g. a NetworkRule VIP
-// preference advertisement, or a rule's own self-address advertisement --
-// see NetworkGatewayReconciler.applyBGPAdvertisements/publishSelfAddress)
+// that an advertisement with no SRv6 VRFID/Function (e.g. a NetworkService VIP
+// advertisement -- see NetworkGatewayReconciler.applyBGPAdvertisements)
 // is excluded from matching even if its prefix would otherwise contain the
 // address, since it carries no SRv6 decap behavior of its own.
 func TestBackendSIDIndex_ExcludesAdvertisementsWithoutVRFIDOrFunction(t *testing.T) {
@@ -89,7 +109,7 @@ func TestBackendSIDIndex_ExcludesAdvertisementsWithoutVRFIDOrFunction(t *testing
 		t.Fatalf("advs = %d, want 0 (VRFID/Function-less advertisement must be excluded)", len(idx.advs))
 	}
 
-	if _, err := idx.resolveUSID(netip.MustParseAddr(testBackendAddr), testVPCRef); err == nil {
+	if _, err := idx.resolveUSID(netip.MustParseAddr(testBackendAddr), testVPCRef, testComputeNodeName); err == nil {
 		t.Fatal("resolveUSID: expected error since the only matching advertisement has no VRFID/Function")
 	}
 }
@@ -127,18 +147,18 @@ func TestBackendSIDIndex_SkipsRouterWithoutSRv6Config(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildBackendSIDIndex: %v", err)
 	}
-	if _, err := idx.resolveUSID(netip.MustParseAddr(testBackendAddr), testVPCRef); err == nil {
+	if _, err := idx.resolveUSID(netip.MustParseAddr(testBackendAddr), testVPCRef, testComputeNodeName); err == nil {
 		t.Fatal("resolveUSID: expected error since the matching router has no SRv6Locator/NodeID")
 	}
 }
 
-// TestBackendSIDIndex_TenantOwnershipDisambiguatesCollidingPrefixes is the
-// regression test for the gap usidresolver.go's own doc comment used to
-// flag: two tenants (here vpc-1 and vpc-2) each advertising the *same*
-// backend prefix -- realistic for colliding ULA space across VPCs -- must
-// resolve independently and correctly, never into each other's VRF, even
-// though both candidate BGPAdvertisements pass prefix containment.
-func TestBackendSIDIndex_TenantOwnershipDisambiguatesCollidingPrefixes(t *testing.T) {
+// TestBackendSIDIndex_CollidingPrefixesOnDifferentNodesResolveSeparately
+// verifies that two tenants (vpc-1 and vpc-2) advertising the same backend
+// prefix from routers on different nodes each resolve to their own node's
+// uSID. The backend's node alone separates them here, so this test does not
+// exercise the tenant ownership check; see
+// TestBackendSIDIndex_CollidingPrefixesOnSharedNodeResolveToOwnVRF for that.
+func TestBackendSIDIndex_CollidingPrefixesOnDifferentNodesResolveSeparately(t *testing.T) {
 	scheme := newRuleTestScheme(t)
 
 	const (
@@ -155,7 +175,7 @@ func TestBackendSIDIndex_TenantOwnershipDisambiguatesCollidingPrefixes(t *testin
 	routerA := &bgpv1alpha1.BGPRouter{
 		ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "router-vpc-a"},
 		Spec: bgpv1alpha1.BGPRouterSpec{
-			TargetRef:   bgpv1alpha1.TargetRef{Kind: testTargetRefKind, Name: "node-a"},
+			TargetRef:   bgpv1alpha1.TargetRef{Kind: testTargetRefKind, Name: testNAT66NodeA},
 			LocalASN:    65000,
 			RouterID:    "1.1.1.1",
 			SRv6Locator: vpcALocator,
@@ -176,7 +196,7 @@ func TestBackendSIDIndex_TenantOwnershipDisambiguatesCollidingPrefixes(t *testin
 	advA := &bgpv1alpha1.BGPAdvertisement{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: testNamespace,
-			Name:      crdnames.BGPAdvertisementName(vpcA, "attach-a", "node-a"),
+			Name:      crdnames.BGPAdvertisementName(vpcA, "attach-a", testNAT66NodeA),
 		},
 		Spec: bgpv1alpha1.BGPAdvertisementSpec{
 			RouterRef:     bgpv1alpha1.RouterRef{Name: routerA.Name},
@@ -201,7 +221,10 @@ func TestBackendSIDIndex_TenantOwnershipDisambiguatesCollidingPrefixes(t *testin
 	}
 
 	vrfA := &bgpv1alpha1.BGPVRFInstance{
-		ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: crdnames.BGPVRFInstanceName(vpcA, "node-a")},
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: testNamespace,
+			Name:      crdnames.BGPVRFInstanceName(vpcA, testNAT66NodeA),
+		},
 		Spec: bgpv1alpha1.BGPVRFInstanceSpec{
 			RouterTarget:       bgpv1alpha1.RouterTarget{RouterRef: &bgpv1alpha1.RouterRef{Name: routerA.Name}},
 			VRFID:              vpcAVRFID,
@@ -229,7 +252,7 @@ func TestBackendSIDIndex_TenantOwnershipDisambiguatesCollidingPrefixes(t *testin
 
 	addr := netip.MustParseAddr(testBackendAddr) // falls within both advA's and advB's prefix
 
-	gotA, err := idx.resolveUSID(addr, vpcA)
+	gotA, err := idx.resolveUSID(addr, vpcA, testNAT66NodeA)
 	if err != nil {
 		t.Fatalf("resolveUSID(vpc-1): %v", err)
 	}
@@ -241,7 +264,7 @@ func TestBackendSIDIndex_TenantOwnershipDisambiguatesCollidingPrefixes(t *testin
 		t.Errorf("resolveUSID(vpc-1) = %s, want %s (vpc-1's own SID, not vpc-2's)", gotA, wantA)
 	}
 
-	gotB, err := idx.resolveUSID(addr, vpcB)
+	gotB, err := idx.resolveUSID(addr, vpcB, "node-b")
 	if err != nil {
 		t.Fatalf("resolveUSID(vpc-2): %v", err)
 	}
@@ -255,6 +278,66 @@ func TestBackendSIDIndex_TenantOwnershipDisambiguatesCollidingPrefixes(t *testin
 
 	if gotA == gotB {
 		t.Fatal("resolveUSID(vpc-1) and resolveUSID(vpc-2) must never agree for a colliding backend address")
+	}
+}
+
+// TestBackendSIDIndex_CollidingPrefixesOnSharedNodeResolveToOwnVRF verifies
+// that two tenants on the same node and router, each with its own
+// BGPVRFInstance and VRFID, advertising an identical prefix each resolve a
+// backend in that prefix to their own VRFID's uSID, whichever advertisement
+// is listed first. It fails if the tenant ownership check is removed, since
+// the node and router filters cannot tell these advertisements apart.
+func TestBackendSIDIndex_CollidingPrefixesOnSharedNodeResolveToOwnVRF(t *testing.T) {
+	vrfIDs := map[string]int32{testVPCRef: 100, testOtherVPCRef: 101}
+	router, _, _ := newBackendFixtures(testVPCRef)
+	advs := map[string]*bgpv1alpha1.BGPAdvertisement{}
+	vrfs := map[string]*bgpv1alpha1.BGPVRFInstance{}
+	for vpc, vrfID := range vrfIDs {
+		_, adv, vrf := newBackendFixtures(vpc)
+		adv.Spec.VRFID = ptr(vrfID)
+		vrf.Spec.VRFID = vrfID
+		advs[vpc], vrfs[vpc] = adv, vrf
+	}
+
+	tests := []struct {
+		name     string
+		advOrder []string
+	}{
+		{"first tenant listed first", []string{testVPCRef, testOtherVPCRef}},
+		{"second tenant listed first", []string{testOtherVPCRef, testVPCRef}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			idx := &backendSIDIndex{
+				routers: map[string]*bgpv1alpha1.BGPRouter{router.Name: router},
+				vrfInstances: map[string]*bgpv1alpha1.BGPVRFInstance{
+					vrfs[testVPCRef].Name:      vrfs[testVPCRef],
+					vrfs[testOtherVPCRef].Name: vrfs[testOtherVPCRef],
+				},
+			}
+			for _, vpc := range tt.advOrder {
+				idx.advs = append(idx.advs, advs[vpc])
+			}
+
+			got := map[string]netip.Addr{}
+			for vpc, vrfID := range vrfIDs {
+				sid, err := idx.resolveUSID(netip.MustParseAddr(testBackendAddr), vpc, testComputeNodeName)
+				if err != nil {
+					t.Fatalf("resolveUSID(%s): %v", vpc, err)
+				}
+				want, err := srv6.ComputeSID(testBackendLocator, testBackendNodeID, vrfID, bgpv1alpha1.SRv6FunctionEndDT46)
+				if err != nil {
+					t.Fatalf("srv6.ComputeSID(%s): %v", vpc, err)
+				}
+				if sid != want {
+					t.Errorf("resolveUSID(%s) = %s, want %s (VRFID %d)", vpc, sid, want, vrfID)
+				}
+				got[vpc] = sid
+			}
+			if got[testVPCRef] == got[testOtherVPCRef] {
+				t.Errorf("both tenants resolved to %s; each must resolve into its own VRF", got[testVPCRef])
+			}
+		})
 	}
 }
 
@@ -281,7 +364,7 @@ func TestBackendSIDIndex_UnrelatedTenantVRFIsNotTrusted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildBackendSIDIndex: %v", err)
 	}
-	if _, err := idx.resolveUSID(netip.MustParseAddr(testBackendAddr), testVPCRef); err == nil {
+	if _, err := idx.resolveUSID(netip.MustParseAddr(testBackendAddr), testVPCRef, testComputeNodeName); err == nil {
 		t.Fatal("resolveUSID: expected error -- no BGPVRFInstance named for testVPCRef exists, " +
 			"a same-node VRF instance belonging to a different VPC must not be trusted")
 	}

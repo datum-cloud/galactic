@@ -8,9 +8,11 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -18,15 +20,17 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	ctrlreconcile "sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/model"
 	"go.datum.net/galactic/internal/plumbing/nptv6"
 	"go.datum.net/galactic/internal/reconcile"
 	galacticruntime "go.datum.net/galactic/internal/runtime"
-	bgpv1alpha1 "go.datum.net/network/api/v1alpha1"
 )
 
 // annotationConfigHash is the annotation key used to persist the last-applied
@@ -38,19 +42,42 @@ const annotationConfigHash = "galactic.datum.net/config-hash"
 // is what keeps BGPPeer status current.
 const peerStatusRequeue = 30 * time.Second
 
+const advertisementLeaseRequeue = 5 * time.Second
+
 // reasonAccepted is the shared condition Reason used across this
 // reconciler's Accepted-condition updates below.
 const reasonAccepted = "Accepted"
+
+// ReasonGateClosed is the Advertised reason of a Galactic Edge route's
+// advertisement this node leaves out because its forwarding gate is closed.
+const ReasonGateClosed = "GateClosed"
 
 // BGPRouterReconciler reconciles BGPRouter resources.
 type BGPRouterReconciler struct {
 	client.Client
 	Scheme         *runtime.Scheme
+	APIReader      client.Reader
 	Reconciler     *reconcile.Reconciler
 	RuntimeManager galacticruntime.RuntimeManager
 	Hasher         func(model.DesiredRouter) (string, error)
 	NodeName       string
+	// Wake, when set, reconciles the BGPRouter each event names: what the
+	// desired router is built from changed outside the API, such as a
+	// forwarding gate opening or closing.
+	Wake <-chan event.GenericEvent
+
+	// vrfRetryAt holds, by router, when a VRF the runtime last reported not
+	// in the router's network namespace is next retried.
+	vrfRetryMu sync.Mutex
+	vrfRetryAt map[types.NamespacedName]time.Time
 }
+
+// vrfNotInNetnsRetryInterval is how often a router whose only unwired VRFs
+// are not in its network namespace re-applies to look for them. Such a VRF
+// is usually served by the ingress sidecar and never appears, so retrying it
+// on every reconcile would re-apply the whole router, and rewrite its status,
+// on every event that reaches it.
+const vrfNotInNetnsRetryInterval = 30 * time.Second
 
 // Reconcile reconciles a single BGPRouter.
 func (r *BGPRouterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -61,17 +88,34 @@ func (r *BGPRouterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		if errors.IsNotFound(err) {
 			// Router deleted: stop its runtime.
 			if stopErr := r.RuntimeManager.Stop(ctx, req.NamespacedName); stopErr != nil {
-				logger.Error(stopErr, "stop runtime for deleted router", "router", req.NamespacedName)
+				return ctrl.Result{}, stopErr
 			}
-			return ctrl.Result{}, nil
+			forgetRouterMetrics(req.NamespacedName)
+			r.forgetVRFRetry(req.NamespacedName)
+			return ctrl.Result{}, r.releaseStoppedRouterAdvertisements(ctx, req.NamespacedName)
 		}
 		return ctrl.Result{}, fmt.Errorf("get BGPRouter %s: %w", req.NamespacedName, err)
 	}
 
+	// A router naming a routerClassName belongs to that class's controller
+	// (the fabric underlay). galactic-router never starts a runtime for it,
+	// writes its status, or acts on its deletion.
+	if !bgpv1alpha1.IsLegacyOwned(router) {
+		return ctrl.Result{}, nil
+	}
+
 	// Handle deletion.
 	if !router.DeletionTimestamp.IsZero() {
+		if router.Spec.TargetRef.Name != r.NodeName {
+			return ctrl.Result{}, nil
+		}
 		if stopErr := r.RuntimeManager.Stop(ctx, req.NamespacedName); stopErr != nil {
-			logger.Error(stopErr, "stop runtime for terminating router", "router", req.NamespacedName)
+			return ctrl.Result{}, stopErr
+		}
+		forgetRouterMetrics(req.NamespacedName)
+		r.forgetVRFRetry(req.NamespacedName)
+		if err := r.releaseStoppedRouterAdvertisements(ctx, req.NamespacedName); err != nil {
+			return ctrl.Result{}, err
 		}
 		routerCopy := router.DeepCopy()
 		setRouterPhase(routerCopy, bgpv1alpha1.BGPRouterPhaseFailed)
@@ -87,8 +131,16 @@ func (r *BGPRouterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, nil
 	}
 
+	fenced, err := r.prepareCoordinatedAdvertisements(ctx, router)
+	if err != nil {
+		// Harmless for a router this node does not run: its status is empty,
+		// and only peers already exported here are touched.
+		r.recordRuntimePeers(ctx, req.NamespacedName)
+		return ctrl.Result{}, err
+	}
+
 	// Build desired state.
-	desired, err := r.Reconciler.BuildDesiredRouter(ctx, router)
+	desired, err := r.Reconciler.BuildDesiredRouterExcluding(ctx, router, fenced)
 	if err != nil {
 		routerCopy := router.DeepCopy()
 		setRouterPhase(routerCopy, bgpv1alpha1.BGPRouterPhaseFailed)
@@ -98,19 +150,34 @@ func (r *BGPRouterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			Reason:  "ReconcileError",
 			Message: err.Error(),
 		})
+		recordRouterReady(routerCopy)
 		if updateErr := r.Status().Update(ctx, routerCopy); updateErr != nil {
 			logger.Error(updateErr, "update status after reconcile error")
 		}
 		return ctrl.Result{}, err
 	}
 	if desired == nil {
-		// Not for this node/role — skip silently.
+		// Not for this node/role — skip silently. A router retargeted away
+		// from this node must not keep reporting the state it had here.
+		forgetRouterMetrics(req.NamespacedName)
 		return ctrl.Result{}, nil
+	}
+
+	requeueAfter, err := r.advertisementRequeueAfter(ctx, router, time.Now())
+	if err != nil {
+		r.recordRuntimePeers(ctx, req.NamespacedName)
+		return ctrl.Result{}, err
+	}
+
+	if err := r.refreshAdvertisementLeases(ctx, req.NamespacedName, desired.Advertisements); err != nil {
+		r.recordRuntimePeers(ctx, req.NamespacedName)
+		return ctrl.Result{}, err
 	}
 
 	// Hash the desired state to skip no-op reconciles.
 	newHash, hashErr := r.Hasher(*desired)
 	if hashErr != nil {
+		r.recordRuntimePeers(ctx, req.NamespacedName)
 		return ctrl.Result{}, fmt.Errorf("hash desired router: %w", hashErr)
 	}
 
@@ -135,17 +202,21 @@ func (r *BGPRouterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	//
 	// An unhealthy runtime, such as after a restart where GoBGP is not yet
 	// running, must also re-apply even when the hash matches.
+	//
+	// So must a VRF the runtime has not yet wired into the kernel. Apply does
+	// not fail for one, so as not to hold every other VRF back, and the hash
+	// is persisted regardless; without this check a VRF whose first attempt
+	// failed would never be retried until some unrelated change moved the
+	// hash. A VRF not in this netns is retried only every
+	// vrfNotInNetnsRetryInterval: it is usually served by the ingress sidecar
+	// and never appears here.
+	vrfsSettled, retryIn := r.vrfsSettled(req.NamespacedName, desired.VRFInstances, runtimeStatus, time.Now())
 	if router.Annotations[annotationConfigHash] == newHash && runtimeStatus.Healthy &&
-		allDesiredPeersPresent(desired.Peers, runtimeStatus) {
+		allDesiredPeersPresent(desired.Peers, runtimeStatus) && vrfsSettled &&
+		advertisementsMatchRuntime(desired.Advertisements, runtimeStatus) {
 		// True no-op: runtime is healthy with the current config.
-		routerCopy := router.DeepCopy()
-		routerCopy.Status.ObservedGeneration = router.Generation
-		r.updateRouterStatus(routerCopy, runtimeStatus)
-		if updateErr := r.Status().Update(ctx, routerCopy); updateErr != nil {
-			logger.Error(updateErr, "update observedGeneration (no-op reconcile)")
-		}
-		r.updatePeerStatuses(ctx, router, runtimeStatus)
-		return ctrl.Result{RequeueAfter: peerStatusRequeue}, nil
+		r.reportNoOp(ctx, req.NamespacedName, router, runtimeStatus)
+		return ctrl.Result{RequeueAfter: earliestRequeue(requeueAfter, retryIn)}, nil
 	}
 
 	// Apply to runtime.
@@ -158,6 +229,8 @@ func (r *BGPRouterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 			Reason:  "ApplyFailed",
 			Message: applyErr.Error(),
 		})
+		recordRouterReady(routerCopy)
+		recordPeerStates(req.NamespacedName, runtimeStatus)
 		if updateErr := r.Status().Update(ctx, routerCopy); updateErr != nil {
 			logger.Error(updateErr, "update status after apply error")
 		}
@@ -177,9 +250,13 @@ func (r *BGPRouterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	// Update BGPRouter status.
 	routerCopy := router.DeepCopy()
 	r.updateRouterStatus(routerCopy, postApplyStatus)
+	recordRouterReady(routerCopy)
+	recordPeerStates(req.NamespacedName, postApplyStatus)
 	if updateErr := r.Status().Update(ctx, routerCopy); updateErr != nil {
 		logger.Error(updateErr, "update BGPRouter status")
 	}
+
+	r.scheduleVRFRetry(req.NamespacedName, postApplyStatus, desired.VRFInstances, time.Now())
 
 	// Persist the config hash as an annotation so no-op detection survives pod restarts.
 	patchBase := router.DeepCopy()
@@ -201,13 +278,35 @@ func (r *BGPRouterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	r.updatePolicyStatuses(ctx, router)
 
 	// Update per-VRF-instance BGPVRFInstance statuses.
-	r.updateVRFInstanceStatuses(ctx, router)
+	r.updateVRFInstanceStatuses(ctx, router, postApplyStatus)
 
-	return ctrl.Result{RequeueAfter: peerStatusRequeue}, nil
+	if _, absent := unwiredVRFs(desired.VRFInstances, postApplyStatus); absent != 0 {
+		requeueAfter = earliestRequeue(requeueAfter, vrfNotInNetnsRetryInterval)
+	}
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+// recordRuntimePeers refreshes galactic_router_peer_established for key from
+// its runtime's current status. A reconcile that returns an error before
+// reaching the status update calls it, so a session that drops while
+// reconciles keep failing still reads 0 instead of its last value.
+func (r *BGPRouterReconciler) recordRuntimePeers(ctx context.Context, key types.NamespacedName) {
+	rs, err := r.RuntimeManager.Status(ctx, key)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "get runtime status for peer metrics")
+		return
+	}
+	recordPeerStates(key, rs)
 }
 
 // updateRouterStatus updates the BGPRouter status from runtime status.
 func (r *BGPRouterReconciler) updateRouterStatus(router *bgpv1alpha1.BGPRouter, rs model.RuntimeStatus) {
+	router.Status.ObservedGeneration = router.Generation
+	router.Status.SupportsAdvertisementLeases = rs.Healthy
+	if rs.Healthy {
+		now := metav1.Now()
+		router.Status.LastSuccessfulReconcileTime = &now
+	}
 	if rs.Healthy {
 		setRouterPhase(router, bgpv1alpha1.BGPRouterPhaseReady)
 		setRouterCondition(router, metav1.Condition{
@@ -254,7 +353,7 @@ func (r *BGPRouterReconciler) updatePeerStatuses(
 	logger := log.FromContext(ctx)
 
 	// Build a lookup map by normalized peer address so IPv6 variants
-	// (e.g. 2607:ed40:01fb::2 vs 2607:ed40:1fb::2) match.
+	// (e.g. 2001:db8:01fb::2 vs 2001:db8:1fb::2) match.
 	stateByAddr := make(map[string]model.PeerStatus, len(rs.Peers))
 	for _, ps := range rs.Peers {
 		stateByAddr[normalizeIP(ps.Address)] = ps
@@ -285,6 +384,9 @@ func (r *BGPRouterReconciler) updatePeerStatuses(
 		setPeerReadyCondition(peerCopy, ps.SessionState, "Idle")
 		if ps.LastEstablishedTime != nil {
 			peerCopy.Status.LastEstablishedTime = ps.LastEstablishedTime
+		}
+		if equality.Semantic.DeepEqual(peer.Status, peerCopy.Status) {
+			continue
 		}
 		if updateErr := r.Status().Update(ctx, peerCopy); updateErr != nil {
 			logger.Error(updateErr, "update BGPPeer status", "peer", peer.Name)
@@ -343,7 +445,8 @@ func peersForRouter(
 	return targetPeers, nil
 }
 
-// updateAdvertisementStatuses updates BGPAdvertisement status.
+// updateAdvertisementStatuses updates the status of the router's
+// BGPAdvertisements from rs, writing only those whose status changed.
 func (r *BGPRouterReconciler) updateAdvertisementStatuses(
 	ctx context.Context, router *bgpv1alpha1.BGPRouter,
 	rs model.RuntimeStatus,
@@ -375,6 +478,22 @@ func (r *BGPRouterReconciler) updateAdvertisementStatuses(
 				Reason:  "Advertised",
 				Message: "Prefixes are being advertised",
 			})
+		} else if reconcile.AdvertisementLeaseExpired(adv, time.Now()) {
+			advCopy.Status.AdvertisedPrefixes = 0
+			setAdvertisementCondition(advCopy, metav1.Condition{
+				Type: ConditionAdvertised, Status: metav1.ConditionFalse,
+				Reason: "LeaseExpired", Message: "The serving lease expired and its prefixes were withdrawn",
+			})
+		} else if reconcile.IsEdgeAdvertisement(adv) && !r.Reconciler.EdgeGateOpen(adv) {
+			// Left out of the desired router because its forwarding
+			// gate is not open on this node.
+			advCopy.Status.AdvertisedPrefixes = 0
+			setAdvertisementCondition(advCopy, metav1.Condition{
+				Type:    ConditionAdvertised,
+				Status:  metav1.ConditionFalse,
+				Reason:  ReasonGateClosed,
+				Message: "the forwarding gate for the prefix is not open on this node",
+			})
 		}
 		setAdvertisementCondition(advCopy, metav1.Condition{
 			Type:    ConditionReady,
@@ -382,6 +501,9 @@ func (r *BGPRouterReconciler) updateAdvertisementStatuses(
 			Reason:  reasonAccepted,
 			Message: "Advertisement accepted",
 		})
+		if equality.Semantic.DeepEqual(adv.Status, advCopy.Status) {
+			continue
+		}
 		if updateErr := r.Status().Update(ctx, advCopy); updateErr != nil {
 			logger.Error(updateErr, "update BGPAdvertisement status", "advertisement", adv.Name)
 		}
@@ -416,38 +538,79 @@ func (r *BGPRouterReconciler) updatePolicyStatuses(ctx context.Context, router *
 			Reason:  "Ready",
 			Message: "Policy is ready",
 		})
+		if equality.Semantic.DeepEqual(policy.Status, policyCopy.Status) {
+			continue
+		}
 		if updateErr := r.Status().Update(ctx, policyCopy); updateErr != nil {
 			logger.Error(updateErr, "update BGPPolicy status", "policy", policy.Name)
 		}
 	}
 }
 
-// updateVRFInstanceStatuses updates BGPVRFInstance status.
-func (r *BGPRouterReconciler) updateVRFInstanceStatuses(ctx context.Context, router *bgpv1alpha1.BGPRouter) {
+// updateVRFInstanceStatuses updates BGPVRFInstance status from the runtime's
+// per-VRF outcome, so a VRF whose routes cannot be installed reads Ready=False
+// rather than looking healthy while carrying no traffic.
+func (r *BGPRouterReconciler) updateVRFInstanceStatuses(
+	ctx context.Context, router *bgpv1alpha1.BGPRouter, rs model.RuntimeStatus,
+) {
 	logger := log.FromContext(ctx)
 
 	vrfList := &bgpv1alpha1.BGPVRFInstanceList{}
 	if err := r.List(ctx, vrfList,
 		client.InNamespace(router.Namespace),
-		client.MatchingFields{BGPPeerByRouterName: router.Name},
+		client.MatchingFields{BGPVRFInstanceByRouterName: router.Name},
 	); err != nil {
 		logger.Error(err, "list BGPVRFInstances for status update")
 		return
 	}
+	vrfByName := make(map[string]model.VRFStatus, len(rs.VRFs))
+	for _, vs := range rs.VRFs {
+		vrfByName[vs.Name] = vs
+	}
 	for i := range vrfList.Items {
 		vrf := &vrfList.Items[i]
 		vrfCopy := vrf.DeepCopy()
-		setVRFInstanceCondition(vrfCopy, metav1.Condition{
-			Type:    ConditionReady,
-			Status:  metav1.ConditionTrue,
-			Reason:  reasonAccepted,
-			Message: "VRF instance accepted",
-		})
+		vs, ok := vrfByName[vrf.Name]
+		setVRFInstanceCondition(vrfCopy, vrfReadyCondition(vs, ok))
 		if vrfCopy.Spec.NPTv6 != nil {
 			setVRFInstanceCondition(vrfCopy, nptv6ConfiguredCondition(vrfCopy.Spec.NPTv6))
 		}
+		if equality.Semantic.DeepEqual(vrf.Status, vrfCopy.Status) {
+			continue
+		}
 		if updateErr := r.Status().Update(ctx, vrfCopy); updateErr != nil {
 			logger.Error(updateErr, "update BGPVRFInstance status", "vrf", vrf.Name)
+		}
+	}
+}
+
+// vrfReadyCondition returns the Ready condition for a VRF instance whose
+// runtime outcome is vs, ok being false when the runtime reported none.
+func vrfReadyCondition(vs model.VRFStatus, ok bool) metav1.Condition {
+	if !ok {
+		return metav1.Condition{
+			Type: ConditionReady, Status: metav1.ConditionUnknown,
+			Reason: "Pending", Message: "VRF instance not yet applied by the runtime",
+		}
+	}
+	switch vs.State {
+	case model.VRFStateApplied:
+		return metav1.Condition{
+			Type: ConditionReady, Status: metav1.ConditionTrue,
+			Reason: reasonAccepted, Message: "VRF instance wired into the kernel",
+		}
+	case model.VRFStateNotInNetns:
+		// Expected where only the ingress sidecar serves this VPC, which wires
+		// the VRF inside its own pod's namespace, out of this process's sight.
+		return metav1.Condition{
+			Type: ConditionReady, Status: metav1.ConditionTrue,
+			Reason: vs.Reason, Message: "VRF accepted; its kernel interface is not in the router's network " +
+				"namespace, as expected for a VPC served only by the ingress sidecar on this node",
+		}
+	default:
+		return metav1.Condition{
+			Type: ConditionReady, Status: metav1.ConditionFalse,
+			Reason: vs.Reason, Message: vs.Message,
 		}
 	}
 }
@@ -488,7 +651,12 @@ func nptv6ConfiguredCondition(spec *bgpv1alpha1.NPTv6Spec) metav1.Condition {
 
 // SetupWithManager registers the BGPRouterReconciler with the manager.
 func (r *BGPRouterReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	r.APIReader = mgr.GetAPIReader()
+	b := ctrl.NewControllerManagedBy(mgr)
+	if r.Wake != nil {
+		b = b.WatchesRawSource(source.Channel(r.Wake, &handler.EnqueueRequestForObject{}))
+	}
+	return b.
 		For(&bgpv1alpha1.BGPRouter{}).
 		Watches(&bgpv1alpha1.BGPPeer{}, handler.EnqueueRequestsFromMapFunc(
 			func(ctx context.Context, obj client.Object) []ctrlreconcile.Request {
@@ -540,6 +708,100 @@ func allDesiredPeersPresent(peers []model.DesiredPeer, rs model.RuntimeStatus) b
 	return true
 }
 
+// reportNoOp publishes the statuses of a reconcile that applies nothing.
+func (r *BGPRouterReconciler) reportNoOp(ctx context.Context, key types.NamespacedName,
+	router *bgpv1alpha1.BGPRouter, runtimeStatus model.RuntimeStatus,
+) {
+	routerCopy := router.DeepCopy()
+	routerCopy.Status.ObservedGeneration = router.Generation
+	r.updateRouterStatus(routerCopy, runtimeStatus)
+	recordRouterReady(routerCopy)
+	recordPeerStates(key, runtimeStatus)
+	if updateErr := r.Status().Update(ctx, routerCopy); updateErr != nil {
+		log.FromContext(ctx).Error(updateErr, "update observedGeneration (no-op reconcile)")
+	}
+	r.updatePeerStatuses(ctx, router, runtimeStatus)
+	// A Galactic Edge advertisement left out by a closed gate does not
+	// move the hash, so it is reported here too.
+	r.updateAdvertisementStatuses(ctx, router, runtimeStatus)
+}
+
+// earliestRequeue returns the sooner of two requeue delays, zero meaning none.
+func earliestRequeue(a, b time.Duration) time.Duration {
+	if a == 0 || (b > 0 && b < a) {
+		return b
+	}
+	return a
+}
+
+// forgetVRFRetry stops tracking the VRF retry of a router this node no longer
+// runs.
+func (r *BGPRouterReconciler) forgetVRFRetry(key types.NamespacedName) {
+	r.vrfRetryMu.Lock()
+	defer r.vrfRetryMu.Unlock()
+	delete(r.vrfRetryAt, key)
+}
+
+// unwiredVRFs counts the desired VRFs the runtime reports failed, and those it
+// reports not in the router's network namespace or not at all. A failed VRF
+// sends every reconcile through Apply; the others are retried every
+// vrfNotInNetnsRetryInterval.
+func unwiredVRFs(vrfs []model.DesiredVRFInstance, rs model.RuntimeStatus) (failed, absent int) {
+	state := make(map[string]model.VRFState, len(rs.VRFs))
+	for _, vs := range rs.VRFs {
+		state[vs.Name] = vs.State
+	}
+	for _, v := range vrfs {
+		switch state[v.Name] {
+		case model.VRFStateApplied:
+		case model.VRFStateFailed:
+			failed++
+		default:
+			absent++
+		}
+	}
+	return failed, absent
+}
+
+// vrfsSettled reports whether key's VRFs need no apply now: none failed, and
+// any not in its network namespace are not yet due a retry, in which case it
+// also returns how long until they are. A router with every VRF wired stops
+// being tracked.
+func (r *BGPRouterReconciler) vrfsSettled(key types.NamespacedName, vrfs []model.DesiredVRFInstance,
+	rs model.RuntimeStatus, now time.Time,
+) (bool, time.Duration) {
+	failed, absent := unwiredVRFs(vrfs, rs)
+	r.vrfRetryMu.Lock()
+	defer r.vrfRetryMu.Unlock()
+	if absent == 0 {
+		delete(r.vrfRetryAt, key)
+		return failed == 0, 0
+	}
+	at, ok := r.vrfRetryAt[key]
+	if failed != 0 || !ok || !now.Before(at) {
+		return false, 0
+	}
+	return true, at.Sub(now)
+}
+
+// scheduleVRFRetry records, after an apply, when key's VRFs that are still
+// not in its network namespace are next retried, and forgets the router when
+// none are left.
+func (r *BGPRouterReconciler) scheduleVRFRetry(key types.NamespacedName, rs model.RuntimeStatus,
+	vrfs []model.DesiredVRFInstance, now time.Time,
+) {
+	r.vrfRetryMu.Lock()
+	defer r.vrfRetryMu.Unlock()
+	if _, absent := unwiredVRFs(vrfs, rs); absent == 0 {
+		delete(r.vrfRetryAt, key)
+		return
+	}
+	if r.vrfRetryAt == nil {
+		r.vrfRetryAt = make(map[types.NamespacedName]time.Time)
+	}
+	r.vrfRetryAt[key] = now.Add(vrfNotInNetnsRetryInterval)
+}
+
 // normalizeIP returns the canonical text form of an IP address, so an IPv6
 // address written with leading zeros matches its normalized form. Falls back to
 // the original string when parsing fails.
@@ -548,4 +810,56 @@ func normalizeIP(s string) string {
 		return ip.String()
 	}
 	return s
+}
+
+func (r *BGPRouterReconciler) advertisementRequeueAfter(
+	ctx context.Context, router *bgpv1alpha1.BGPRouter, now time.Time,
+) (time.Duration, error) {
+	var advertisements bgpv1alpha1.BGPAdvertisementList
+	if err := r.List(ctx, &advertisements, client.InNamespace(router.Namespace),
+		client.MatchingFields{BGPAdvByRouterName: router.Name}); err != nil {
+		return 0, fmt.Errorf("list advertisement lease deadlines: %w", err)
+	}
+	delay := peerStatusRequeue
+	for _, adv := range advertisements.Items {
+		if adv.Labels[serviceAddressLabel] != "" {
+			delay = min(delay, advertisementLeaseRequeue)
+		}
+		if adv.Spec.ExpiresAt == nil {
+			continue
+		}
+		delay = min(delay, advertisementLeaseRequeue)
+		remaining := adv.Spec.ExpiresAt.Sub(now)
+		if remaining > 0 {
+			delay = min(delay, remaining)
+		}
+	}
+	return delay, nil
+}
+
+func advertisementsMatchRuntime(desired []model.DesiredAdvertisement, status model.RuntimeStatus) bool {
+	if len(desired) != len(status.Advertisements) {
+		return false
+	}
+	names := make(map[string]bool, len(status.Advertisements))
+	for _, advertisement := range status.Advertisements {
+		names[advertisement.Name] = true
+	}
+	for _, advertisement := range desired {
+		if !names[advertisement.Name] {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *BGPRouterReconciler) refreshAdvertisementLeases(
+	ctx context.Context,
+	key types.NamespacedName,
+	advertisements []model.DesiredAdvertisement,
+) error {
+	if leases, ok := r.RuntimeManager.(galacticruntime.AdvertisementLeaseManager); ok {
+		return leases.RefreshAdvertisementLeases(ctx, key, advertisements)
+	}
+	return nil
 }

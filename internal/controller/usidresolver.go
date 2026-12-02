@@ -11,12 +11,13 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/crdnames"
+	"go.datum.net/galactic/internal/plumbing/ebpf/uformat"
 	"go.datum.net/galactic/internal/plumbing/srv6"
-	bgpv1alpha1 "go.datum.net/network/api/v1alpha1"
 )
 
-// backendSIDIndex resolves a NetworkRule backend's address to the SRv6 uSID of
+// backendSIDIndex resolves a NetworkService backend's address to the SRv6 uSID of
 // the worker node it is reachable through, by listing BGPAdvertisement,
 // BGPRouter, and BGPVRFInstance CRDs and matching by prefix containment, then
 // confirming tenant ownership of the match before trusting it.
@@ -44,8 +45,9 @@ type backendSIDIndex struct {
 	vrfInstances map[string]*bgpv1alpha1.BGPVRFInstance // keyed by name: crdnames.BGPVRFInstanceName(vpc, nodeName)
 }
 
-// buildBackendSIDIndex lists every BGPRouter, BGPAdvertisement, and
-// BGPVRFInstance in namespace once, so resolving many backends across a
+// buildBackendSIDIndex lists every Galactic-owned BGPRouter (one with no
+// routerClassName), and every BGPAdvertisement and BGPVRFInstance, in
+// namespace once, so resolving many backends across a
 // reconcile costs one set of list calls rather than one per backend.
 //
 // Advertisements with no VRFID or function set are excluded up front: those
@@ -57,7 +59,11 @@ func buildBackendSIDIndex(ctx context.Context, c client.Client, namespace string
 	}
 	routers := make(map[string]*bgpv1alpha1.BGPRouter, len(routerList.Items))
 	for i := range routerList.Items {
-		routers[routerList.Items[i].Name] = &routerList.Items[i]
+		// Only Galactic-owned routers can host a backend: an advertisement
+		// on a classed router (the fabric underlay) never yields a uSID.
+		if bgpv1alpha1.IsLegacyOwned(&routerList.Items[i]) {
+			routers[routerList.Items[i].Name] = &routerList.Items[i]
+		}
 	}
 
 	advList := &bgpv1alpha1.BGPAdvertisementList{}
@@ -100,15 +106,17 @@ func (idx *backendSIDIndex) verifyTenantOwnership(vpcRef string, router *bgpv1al
 	return ok && vrf.Spec.VRFID == vrfID
 }
 
-// resolveUSID returns the SRv6 uSID of the worker node the backend address addr,
-// belonging to vpcRef, is reachable through. vpcRef scopes the match to
-// advertisements that tenant's own BGPVRFInstance owns: a prefix-containment hit
-// alone is never sufficient, so two tenants with colliding address space cannot
-// resolve into each other's VRF.
-func (idx *backendSIDIndex) resolveUSID(addr netip.Addr, vpcRef string) (netip.Addr, error) {
+// resolveUSID returns the SRv6 uSID of node for the backend address addr,
+// belonging to vpcRef. vpcRef scopes the match to advertisements that tenant's
+// own BGPVRFInstance owns: a prefix-containment hit alone is never sufficient,
+// so two tenants with colliding address space cannot resolve into each other's
+// VRF. node is the node the backend's VPCAttachment reports, and only that
+// node's routers are candidates, so the gateway never sends a backend's flows
+// to a node other than the one galactic-router writes its ServiceVIPBinding on.
+func (idx *backendSIDIndex) resolveUSID(addr netip.Addr, vpcRef, node string) (netip.Addr, error) {
 	for _, adv := range idx.advs {
 		router, ok := idx.routers[adv.Spec.RouterRef.Name]
-		if !ok || router.Spec.SRv6Locator == "" || router.Spec.NodeID == 0 {
+		if !ok || router.Spec.SRv6Locator == "" || router.Spec.NodeID == 0 || router.Spec.TargetRef.Name != node {
 			continue
 		}
 		if !idx.verifyTenantOwnership(vpcRef, router, *adv.Spec.VRFID) {
@@ -132,6 +140,22 @@ func (idx *backendSIDIndex) resolveUSID(addr netip.Addr, vpcRef string) (netip.A
 		}
 	}
 	return netip.Addr{}, fmt.Errorf(
-		"no BGPAdvertisement owned by VPC %s with a matching prefix and SRv6 VRFID/Function found for backend address %s",
-		vpcRef, addr)
+		"no BGPAdvertisement owned by VPC %s on node %s with a matching prefix and SRv6 VRFID/Function "+
+			"found for backend address %s",
+		vpcRef, node, addr)
+}
+
+// backendSID returns nodeSID, a node's End.DT46 uSID for the backend's VRF,
+// with the backend's slot (srv6.BackendSlot) set. The gateway encapsulates a
+// flow to this address, and the backend's node reads the slot back to pick
+// the vip_xlat_table row for the backend Maglev chose, so several backends of
+// one VIP can share a node. The node's ServiceVIPBinding reconciler derives
+// the same slot from the binding's backend address and port.
+func backendSID(nodeSID netip.Addr, addr netip.Addr, port uint16) (netip.Addr, error) {
+	fields, err := uformat.Decode(nodeSID)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("decode node uSID %s: %w", nodeSID, err)
+	}
+	fields.Slot = srv6.BackendSlot(addr, port)
+	return uformat.Encode(fields)
 }

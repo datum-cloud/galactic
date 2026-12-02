@@ -5,7 +5,6 @@ vars:
     sh: awk '/^name:/ {print $2; exit}' *.clab.yaml
   TOPO:
     sh: echo *.clab.yaml
-  FRR_VERSION: "10.2.0"
   FABRIC_ROUTER_IMAGE: fabric-router:latest
 
 tasks:
@@ -19,10 +18,18 @@ tasks:
     deps:
       - "build:node"
       - "build:fabric-router"
+      - "build:fabric-api"
       - "build:galactic-router"
-      - "build:galactic-gateway"
       - "build:galactic-cni"
       - "build:galactic-nat"
+      - "build:galactic-gateway"
+      - "build:galactic-controller"
+      - "build:galactic-edge"
+      - "build:edge-provider"
+      - "build:masque-provider"
+      - "build:masque-service"
+      - "build:masque-authority"
+      - "build:fabric-router-controller"
       - "build:remote-host"
 
   "build:node":
@@ -31,39 +38,84 @@ tasks:
       - docker build --network=host -t kindest/node:galactic -f containers/kindest-node-galactic/Dockerfile ../..
 
   "build:fabric-router":
-    desc: Build the fabric-router image (FRR v{{.FRR_VERSION}})
+    desc: Build the fabric-router image
+    # No --build-arg FRR_VERSION: the lab builds the FRR version the
+    # Dockerfile pins, the same one the published image ships to production.
     cmds:
-      - docker build --network=host --build-arg FRR_VERSION={{.FRR_VERSION}} -t {{.FABRIC_ROUTER_IMAGE}} -f ../../containers/fabric-router/Dockerfile ../..
+      - docker build --network=host -t {{.FABRIC_ROUTER_IMAGE}} -f ../../containers/fabric-router/Dockerfile ../..
 
-  # --build-context network=../../../network satisfies go.mod's local
-  # `replace go.datum.net/network => ../network` (see that line's own
-  # comment) inside each Dockerfile's "network" build stage -- see
-  # containers/galactic-{router,gateway,cni}/Dockerfile's own comment on
-  # that stage for the full mechanism. ../../../network is this Taskfile's
-  # own cwd (deploy/containerlab) relative to the network repo checked out
-  # as galactic's sibling; harmless to pass even once that replace
-  # directive is eventually removed, since the Dockerfile's "network"
-  # stage is unused by go.mod at that point regardless of what's passed
-  # here.
+  "build:fabric-api":
+    desc: Build the fabric-api image (node sidecar, cell gateway, janitor)
+    # The commit becomes the gateway's Looking Glass contract_revision, which
+    # verify:looking-glass records as the build under test.
+    vars:
+      GIT_COMMIT:
+        sh: git rev-parse HEAD
+      GIT_TREE_STATE:
+        sh: git diff --quiet HEAD && echo clean || echo dirty
+    cmds:
+      - >-
+        docker build --network=host -t fabric-api:latest
+        --build-arg GIT_COMMIT={{.GIT_COMMIT}} --build-arg GIT_TREE_STATE={{.GIT_TREE_STATE}}
+        -f ../../containers/fabric-api/Dockerfile ../..
+
   "build:galactic-router":
     desc: Build the galactic-router container image
     cmds:
-      - docker build --network=host --build-context network=../../../network -t galactic-router:latest -f ../../containers/galactic-router/Dockerfile ../..
-
-  "build:galactic-gateway":
-    desc: Build the galactic-gateway container image
-    cmds:
-      - docker build --network=host --build-context network=../../../network -t galactic-gateway:latest -f ../../containers/galactic-gateway/Dockerfile ../..
+      - docker build --network=host -t galactic-router:latest -f ../../containers/galactic-router/Dockerfile ../..
 
   "build:galactic-cni":
     desc: Build the galactic-cni installer image
     cmds:
-      - docker build --network=host --build-context network=../../../network -t galactic-cni:latest -f ../../containers/galactic-cni/Dockerfile ../..
+      - docker build --network=host -t galactic-cni:latest -f ../../containers/galactic-cni/Dockerfile ../..
 
   "build:galactic-nat":
     desc: Build the galactic-nat egress datapath image
     cmds:
-      - docker build --network=host --build-context network=../../../network -t galactic-nat:latest -f ../../containers/galactic-nat/Dockerfile ../..
+      - docker build --network=host -t galactic-nat:latest -f ../../containers/galactic-nat/Dockerfile ../..
+
+  "build:galactic-gateway":
+    desc: Build the galactic-gateway edge load balancer image
+    cmds:
+      - docker build --network=host -t galactic-gateway:latest -f ../../containers/galactic-gateway/Dockerfile ../..
+
+  "build:galactic-controller":
+    desc: Build the galactic-controller image (traffic policy's cell role)
+    cmds:
+      - docker build --network=host -t galactic-controller:latest -f ../../containers/galactic-controller/Dockerfile ../..
+
+  "build:galactic-edge":
+    desc: Build the galactic-edge node agent image
+    cmds:
+      - docker build --network=host -t galactic-edge:latest -f ../../containers/galactic-edge/Dockerfile ../..
+
+  "build:edge-provider":
+    desc: Build the reference edge provider image (examples/edge-provider)
+    cmds:
+      - docker build --network=host -t edge-provider:latest -f ../../examples/edge-provider/Dockerfile ../..
+
+  "build:masque-provider":
+    desc: Build the conformance suite's MASQUE fixture provider image (tests/edgeconformance/masqueprovider)
+    cmds:
+      - docker build --network=host -t masque-provider:latest -f ../../tests/edgeconformance/masqueprovider/Dockerfile ../..
+
+  # The shipped CONNECT-IP service (cmd/masque-provider), tagged apart from
+  # the conformance fixture above, which keeps the masque-provider:latest
+  # name verify:masque-conformance and verify:edge-conformance load.
+  "build:masque-service":
+    desc: Build the MASQUE CONNECT-IP service image (containers/masque-provider)
+    cmds:
+      - docker build --network=host -t masque-service:latest -f ../../containers/masque-provider/Dockerfile ../..
+
+  "build:masque-authority":
+    desc: Build the MASQUE grant authority image (containers/masque-authority)
+    cmds:
+      - docker build --network=host -t masque-authority:latest -f ../../containers/masque-authority/Dockerfile ../..
+
+  "build:fabric-router-controller":
+    desc: Build the fabric-router-controller image (typed fabric routing)
+    cmds:
+      - docker build --network=host -t fabric-router-controller:latest -f ../../containers/fabric-router-controller/Dockerfile ../..
 
   "build:remote-host":
     desc: Build the off-fabric remote host image (nginx)
@@ -83,10 +135,30 @@ tasks:
       - task: "deploy:images"
       - task: "deploy:system"
       - task: "deploy:cni"
+      - task: "deploy:lab-xdp-passthrough-compute"
+      # Before deploy:fabric: the fabric-router pods' fabric-api sidecar
+      # mounts a csi-driver volume, and without the driver the pod (FRR
+      # included) cannot start.
+      - task: "deploy:cert-manager"
+      # After cert-manager, which issues its webhook's certificate, and
+      # before deploy:galactic-router, whose traffic policy reconciler
+      # watches the CRDs it installs.
+      - task: "deploy:traffic-policy"
+      - task: "deploy:node-addresses"
       - task: "deploy:fabric"
+      - task: "deploy:fabric-routing"
+      - task: "deploy:bmp-collector"
       - task: "deploy:galactic-router"
       - task: "deploy:galactic-nat"
       - task: "deploy:scenarios"
+      # After the scenarios: the gateway's NetworkServices select ns60's
+      # backends, which deploy:scenarios creates.
+      - task: "deploy:galactic-gateway"
+      - task: "deploy:fabric-api"
+      # After deploy:galactic-router, whose edge-ownership mount keeps GC
+      # off the VRFs edge attachments join, and the scenarios, whose
+      # tenants the edge services grant.
+      - task: "deploy:galactic-edge"
 
   "deploy:clusters":
     desc: Create Kind clusters
@@ -125,21 +197,27 @@ tasks:
     cmds:
       - clang -O2 -g -target bpf -c node_files/common/xdp-passthrough.c -o node_files/common/xdp-passthrough.o
 
-  # Loads the pass-through XDP program on every transit port facing an
-  # edge node -- makes those veth links behave like a real gateway's
-  # physical NIC uplink for edgedsr.c's XDP_TX redirect (see
+  # Loads the pass-through XDP program on every transit port facing an edge
+  # node -- makes those veth links behave like a real edge node's physical NIC
+  # uplink for the egress shard's XDP_TX/XDP_REDIRECT toward the transit (see
   # xdp-passthrough.c's own doc comment). Idempotent: `ip link set ... xdp
-  # obj` replaces whatever program (if any) is already attached.
+  # obj` replaces whatever program (if any) is already attached. The compute
+  # side is deploy:lab-xdp-passthrough-compute, which has to run later.
   "deploy:lab-xdp-passthrough":
     desc: Load the pass-through XDP program on edge-facing transit ports
     deps: [build:lab-xdp-passthrough]
     cmds:
       # Every transit port facing an edge node, and only those: edge nodes
       # are the lab's only transit-facing nodes, so these are exactly the
-      # links an edge XDP_TX redirect ever lands on. tr1:eth1/eth5 face
-      # dfw-worker2/dfw-worker3, tr2:eth1 faces sjc-worker2, tr3:eth4 faces
-      # iad-worker2 -- keep this list in step with gvpc.clab.yaml's edge
-      # uplinks and node_files/tr*/frr.conf's interface descriptions. The
+      # links a shard's XDP transmit toward the transit ever lands on. Each is
+      # a *member* of a transit-side LACP bond, never the bond itself: the
+      # shard's program runs on the far end's members and transmits back out
+      # whichever member a packet arrived on, so the veth peer that has to be ready
+      # for an XDP frame is always a member. tr1:eth1/eth6 (bond1) face
+      # dfw-worker2, tr1:eth5/eth7 (bond2) dfw-worker3, tr2:eth1/eth5
+      # (bond1) sjc-worker2, tr3:eth4/eth5 (bond1) iad-worker2 -- keep this
+      # list in step with gvpc.clab.yaml's edge uplinks and
+      # node_files/tr*/startup.sh's mkbond.sh calls. The
       # transit routers are real containerlab-managed nodes (kind: linux),
       # unlike the Kind-cluster nodes elsewhere in this Taskfile (kind:
       # ext-container, which keep their bare Kind-assigned names) --
@@ -147,13 +225,57 @@ tasks:
       # "clab-{{.LAB}}-".
       - |
         set -e
-        for pair in tr1:eth1 tr1:eth5 tr2:eth1 tr3:eth4; do
+        for pair in tr1:eth1 tr1:eth6 tr1:eth5 tr1:eth7 tr2:eth1 tr2:eth5 tr3:eth4 tr3:eth5; do
           tr=${pair%%:*}; iface=${pair##*:}
           container="clab-{{.LAB}}-${tr}"
           docker cp node_files/common/xdp-passthrough.o "${container}:/xdp-passthrough.o"
           # -force: without it, `ip link set ... xdp obj` errors "XDP
           # program already attached" on any re-run instead of replacing it
           # (verified live) -- needed for this task to be idempotent.
+          docker exec "${container}" ip -force link set dev "${iface}" xdp obj /xdp-passthrough.o sec xdp
+        done
+
+  # The compute half of deploy:lab-xdp-passthrough: every compute-node port
+  # facing an edge node, where a shard's XDP_REDIRECT of an un-translated
+  # reply toward the tenant's node lands (see xdp-passthrough.c). Without it
+  # those replies are never received. galactic-nat used to hold these hooks
+  # while its shards ran on the compute nodes; nothing else attaches XDP here
+  # now that they run on the edge.
+  #
+  # Separate from, and later than, the transit half because these are Kind
+  # nodes, and it must run after deploy:cni. Loading an object with `ip`
+  # mounts a bpffs of its own on /sys/fs/bpf when none is there yet, and
+  # that mount is private. Cilium's pods mount /sys/fs/bpf with
+  # bidirectional propagation and refuse to start on a node whose
+  # /sys/fs/bpf is not a shared mount ("path /sys/fs/bpf is mounted on
+  # /sys/fs/bpf but it is not a shared or slave mount") -- confirmed live,
+  # when this ran before deploy:cni and wedged Cilium on every compute node.
+  # After deploy:cni, Cilium's own shared bpffs is already there and `ip`
+  # reuses it, so the guard below refuses to run on a node without one
+  # rather than create the private mount.
+  #
+  # Each port is a bond member, as on the transit side. dfw-worker's
+  # eth1/eth3 (bond0) face dfw-worker2 and eth2/eth4 (bond1) dfw-worker3;
+  # sjc-worker's and iad-worker's eth1/eth2 (bond0) face their site's edge
+  # node -- keep this in step with gvpc.clab.yaml's site-internal links.
+  # Kind nodes' containers carry bare names.
+  "deploy:lab-xdp-passthrough-compute":
+    desc: Load the pass-through XDP program on edge-facing compute ports (after deploy:cni)
+    deps: [build:lab-xdp-passthrough]
+    cmds:
+      - |
+        set -e
+        for node in dfw-worker sjc-worker iad-worker; do
+          if ! docker exec "${node}" sh -c '[ "$(stat -f -c %T /sys/fs/bpf)" = bpf_fs ]'; then
+            echo "ERROR: ${node} has no bpffs on /sys/fs/bpf yet; run deploy:cni first." >&2
+            echo "       Loading an XDP object now would mount a private one and break Cilium." >&2
+            exit 1
+          fi
+        done
+        for pair in dfw-worker:eth1 dfw-worker:eth3 dfw-worker:eth2 dfw-worker:eth4 \
+            sjc-worker:eth1 sjc-worker:eth2 iad-worker:eth1 iad-worker:eth2; do
+          container=${pair%%:*}; iface=${pair##*:}
+          docker cp node_files/common/xdp-passthrough.o "${container}:/xdp-passthrough.o"
           docker exec "${container}" ip -force link set dev "${iface}" xdp obj /xdp-passthrough.o sec xdp
         done
 
@@ -174,10 +296,12 @@ tasks:
         dfw-worker dfw-worker2 dfw-worker3
         sjc-worker sjc-worker2
         iad-worker iad-worker2
-      # The edge XDP DSR/Maglev datapath: one instance per edge node.
+      # Egress shards and gateways: one each per edge node.
+      NAT_NODES: "dfw-worker2 dfw-worker3 sjc-worker2 iad-worker2"
       GATEWAY_NODES: "dfw-worker2 dfw-worker3 sjc-worker2 iad-worker2"
-      # Egress shards reuse each site's compute worker (design plan §8).
-      NAT_NODES: "dfw-worker sjc-worker iad-worker"
+      # Galactic Edge runs on dfw's edge nodes (deploy:galactic-edge).
+      EDGE_NODES: "dfw-worker2 dfw-worker3"
+      MASQUE_AUTHORITY_NODES: "dfw-worker"
     cmds:
       - |
         set -e
@@ -190,10 +314,23 @@ tasks:
           done
         }
         load {{.FABRIC_ROUTER_IMAGE}} {{.FABRIC_NODES}}
+        # The fabric-api sidecar rides in every fabric-router pod, and the
+        # cell gateway and janitor schedule on any worker.
+        load fabric-api:latest {{.FABRIC_NODES}}
         load galactic-router:latest {{.FABRIC_NODES}}
         load galactic-cni:latest {{.CNI_NODES}}
-        load galactic-gateway:latest {{.GATEWAY_NODES}}
         load galactic-nat:latest {{.NAT_NODES}}
+        load galactic-gateway:latest {{.GATEWAY_NODES}}
+        # The cell controller schedules on any untainted worker.
+        load galactic-controller:latest {{.FABRIC_NODES}}
+        load fabric-router-controller:latest {{.FABRIC_NODES}}
+        load galactic-edge:latest {{.EDGE_NODES}}
+        load edge-provider:latest {{.EDGE_NODES}}
+        load masque-provider:latest {{.EDGE_NODES}}
+        load masque-service:latest {{.EDGE_NODES}}
+        # The grant authority tolerates no edge taint, so it schedules on
+        # dfw's compute node.
+        load masque-authority:latest {{.MASQUE_AUTHORITY_NODES}}
 
   "deploy:system":
     desc: Install CRDs, namespace, and RBAC
@@ -228,10 +365,45 @@ tasks:
     cmds:
       - sudo ./scripts/host-setup.sh
 
+  "deploy:node-addresses":
+    desc: Address the fabric router nodes' interfaces, outside FRR
+    cmds:
+      - ./scripts/deploy-node-addresses.sh
+
   "deploy:fabric":
     desc: Install the FRR fabric DaemonSet
     cmds:
       - ./scripts/deploy-fabric.sh
+
+  "deploy:fabric-routing":
+    desc: Install fabric-router-controller and import every fabric router into the typed API
+    cmds:
+      - ./scripts/deploy-fabric-routing.sh
+
+  "deploy:fabric-topology":
+    desc: Generate each site's fabric peers from its topology instead of the imported ones (SITES, default sjc and iad)
+    cmds:
+      - ./scripts/deploy-fabric-topology.sh
+
+  "deploy:traffic-policy":
+    desc: Install the traffic policy and networking CRDs and galactic-controller in every cluster
+    cmds:
+      - ./scripts/deploy-traffic-policy.sh
+
+  "deploy:cert-manager":
+    desc: Install cert-manager and its csi-driver (fabric-api certificates)
+    cmds:
+      - ./scripts/deploy-cert-manager.sh
+
+  "deploy:fabric-api":
+    desc: Install the fabric-api PKI, CRD, gateway and janitor in every cluster
+    cmds:
+      - ./scripts/deploy-fabric-api.sh
+
+  "deploy:bmp-collector":
+    desc: Install the lab's BMP collector on iad-worker3
+    cmds:
+      - ./scripts/deploy-bmp-collector.sh
 
   "deploy:galactic-router":
     desc: Install galactic-router and BGP resources
@@ -243,6 +415,16 @@ tasks:
     cmds:
       - ./scripts/deploy-galactic-nat.sh
 
+  "deploy:galactic-gateway":
+    desc: Install galactic-gateway on every edge node, with each site's VIP rules
+    cmds:
+      - ./scripts/deploy-galactic-gateway.sh
+
+  "deploy:galactic-edge":
+    desc: Run Galactic Edge on dfw's edge nodes (node agent, galactic-controller --edge, VPC objects)
+    cmds:
+      - ./scripts/deploy-galactic-edge.sh
+
   "deploy:scenarios":
     desc: Deploy all VPC test scenarios
     cmds:
@@ -251,61 +433,97 @@ tasks:
       - task: "deploy:ns30"
       - task: "deploy:ns40"
       - task: "deploy:ns60"
-      - task: "deploy:ns70"
       - task: "deploy:ns71"
 
   "deploy:ns10":
     desc: Deploy ns10 test VPC (IPv6-only, fd20 ULA)
     cmds:
+      - ./scripts/deploy-tenant-policy.sh ns10 dfw sjc iad
       - ./scripts/deploy-ns.sh ns10 dfw sjc iad
+      - ./scripts/publish-attachments.sh ns10 dfw sjc iad
 
   "deploy:ns20":
     desc: Deploy ns20 test VPC (dual-stack)
     cmds:
+      - ./scripts/deploy-tenant-policy.sh ns20 dfw sjc iad
       - ./scripts/deploy-ns.sh ns20 dfw sjc iad
+      - ./scripts/publish-attachments.sh ns20 dfw sjc iad
 
   "deploy:ns30":
     desc: Deploy ns30 test VPC (dfw only, 2 pods)
     cmds:
+      - ./scripts/deploy-tenant-policy.sh ns30 dfw
       - ./scripts/deploy-ns.sh ns30 dfw
+      - ./scripts/publish-attachments.sh ns30 dfw
 
   "deploy:ns40":
     desc: Deploy ns40 test VPC (iad only, 2 pods)
     cmds:
+      - ./scripts/deploy-tenant-policy.sh ns40 iad
       - ./scripts/deploy-ns.sh ns40 iad
+      - ./scripts/publish-attachments.sh ns40 iad
 
-  "deploy:ns70":
-    desc: Deploy ns70 test VPC (overlapping ULA on two sites, collision fixture)
+  "deploy:ns60":
+    desc: Deploy ns60 test VPC (two VIP backends per site, on one node)
     cmds:
-      - ./scripts/deploy-ns.sh ns70 iad sjc
+      - ./scripts/deploy-tenant-policy.sh ns60 dfw sjc iad
+      - ./scripts/deploy-ns.sh ns60 dfw sjc iad
+      - ./scripts/publish-attachments.sh ns60 dfw sjc iad
 
   "deploy:ns71":
     desc: Deploy ns71 test VPCs (overlapping ULA on one node, same-node collision fixture)
     cmds:
+      - ./scripts/deploy-tenant-policy.sh ns71 sjc
       - ./scripts/deploy-ns.sh ns71 sjc
-
-  "deploy:ns60":
-    desc: Deploy ns60 test VPC (gateway backend, one per site)
-    cmds:
-      - ./scripts/deploy-ns.sh ns60 dfw sjc iad
+      - ./scripts/publish-attachments.sh ns71 sjc
 
   verify:
     desc: Run all verification checks
     cmds:
+      - task: "verify:bonds"
       - task: "verify:bgp-transit"
       - task: "verify:bgp-fabric"
+      - task: "verify:fabric-metrics"
+      - task: "verify:fabric-api"
       - task: "verify:bgp-peers"
+      - task: "verify:bmp"
       - task: "verify:underlay"
       - task: "verify:srv6"
       - task: "verify:evpn"
       - task: "verify:gateway"
       - task: "verify:gateway-ingress"
+      - task: "verify:gateway-ingress-ipv4"
+      - task: "verify:gateway-backend-health"
+      - task: "verify:gateway-restart"
       - task: "verify:nat-sharding"
       - task: "verify:nat-egress"
       - task: "verify:nat-return-route"
+      - task: "verify:nat-local"
       - task: "verify:nat-collision"
-      - task: "verify:nat-collision-samenode"
+      - task: "verify:mss-clamp"
+      - task: "verify:pmtu"
+      - task: "verify:nat-icmp"
+      - task: "verify:nat64-non-global"
+      - task: "verify:nat-active-active"
       - task: "verify:scenarios"
+      # Last: it briefly rebinds and edits tenant policies, and restores
+      # them before it returns.
+      - task: "verify:traffic-policy"
+
+  # First, because every check after it rides these bonds: a member that
+  # never joined its aggregate leaves everything else passing over the
+  # other member, with the datapath attachments on the missing one
+  # unexercised.
+  "verify:bonds":
+    desc: Verify every LACP bond has aggregated on both ends
+    cmds:
+      - LAB={{.LAB}} ./scripts/verify-bonds.sh
+
+  # Not part of `verify`: it takes links down, briefly but on purpose.
+  "verify:bond-failover":
+    desc: Take each bond member down in turn and confirm BGP and reachability hold
+    cmds:
+      - LAB={{.LAB}} ./scripts/verify-bond-failover.sh
 
   "verify:bgp-transit":
     desc: Verify transit router BGP sessions (both address families)
@@ -317,6 +535,13 @@ tasks:
           echo "--- $r (ipv4) ---"
           docker exec clab-gvpc-$r vtysh -c "show bgp ipv4 unicast summary"
         done
+
+  "verify:fabric-routing":
+    desc: >-
+      Move one site's fabric routers to the typed API and exercise every
+      activation path; leaves them on the CRD source (not part of verify)
+    cmds:
+      - ./scripts/verify-fabric-routing.sh
 
   "verify:bgp-fabric":
     desc: Verify fabric BGP sessions on all sites (both address families)
@@ -330,6 +555,71 @@ tasks:
               -- vtysh -c "show bgp ${af} unicast summary"
           done
         done
+
+  "verify:fabric-metrics":
+    desc: Verify every fabric-router's frr-exporter reports all underlay sessions Established
+    cmds:
+      - ./scripts/verify-fabric-metrics.sh
+
+  # Looking Glass service qualification on dfw (tests/lgqualify): the
+  # independent client in examples/looking-glass-client against real fabric
+  # routers, with faults. deploy:looking-glass enables the service in the
+  # documented order (restarting dfw's FRR twice) and undeploy:looking-glass
+  # rolls it back. The run takes about 45 minutes, restarts and pauses the
+  # gateway leader, resets one of dfw-worker's BGP sessions 80 times, and
+  # writes its evidence to bin/lg-qualify/<run>/ at the repository root.
+  "deploy:looking-glass":
+    desc: Enable the Looking Glass service on dfw and issue the qualification's service certificates
+    deps: ["build:fabric-api"]
+    cmds:
+      - |
+        set -e
+        for node in dfw-worker dfw-worker2 dfw-worker3; do
+          docker save fabric-api:latest | docker exec -i "${node}" ctr --namespace k8s.io images import -
+        done
+      - ./scripts/deploy-looking-glass.sh
+
+  "undeploy:looking-glass":
+    desc: Switch the Looking Glass service off on dfw and roll its enabling steps back
+    cmds:
+      - ./scripts/undeploy-looking-glass.sh
+
+  "verify:looking-glass":
+    desc: Qualify the Looking Glass service on dfw with the independent client (about 45 minutes)
+    dir: ../..
+    vars:
+      OUT: '{{.ROOT_DIR}}/../../bin/lg-qualify'
+    cmds:
+      - mkdir -p {{.OUT}}
+      - cd examples/looking-glass-client && CGO_ENABLED=0 go build -o {{.OUT}}/looking-glass-client .
+      - CGO_ENABLED=0 go build -o {{.OUT}}/fabric-api ./cmd/fabric-api
+      - kind get kubeconfig --name dfw > {{.OUT}}/dfw.kubeconfig
+      - >-
+        LG_QUALIFY_KUBECONFIG={{.OUT}}/dfw.kubeconfig
+        LG_QUALIFY_CLIENT={{.OUT}}/looking-glass-client
+        LG_QUALIFY_FABRIC_API={{.OUT}}/fabric-api
+        go test -count=1 -v -timeout 120m -run TestQualify ./tests/lgqualify/
+
+  "verify:fabric-api":
+    desc: Verify the fabric-api looking glass on every fabric node, directly and through FabricQuery
+    deps: ["verify:fabric-api-config"]
+    cmds:
+      - ./scripts/verify-fabric-api.sh
+
+  "verify:fabric-api-config":
+    desc: Verify each site's fabric-router overlay renders the fabric-api ConfigMap the node sidecar reads
+    cmds:
+      - ./scripts/verify-fabric-api-config.sh
+
+  "verify:fabric-api-bootstrap":
+    desc: Verify a fabric-router pod starts and FRR converges while fabric-api has no certificate
+    cmds:
+      - ./scripts/verify-fabric-api-bootstrap.sh
+
+  "verify:bmp":
+    desc: Verify the route reflector streams every EVPN peer to the BMP collector
+    cmds:
+      - ./scripts/verify-bmp.sh
 
   "verify:bgp-peers":
     desc: Verify galactic-router BGP peer sessions
@@ -381,163 +671,135 @@ tasks:
       - docker exec dfw-control-plane kubectl get bgprouters -A
 
   "verify:gateway":
-    desc: Verify every site's edge gateway CRDs and DaemonSets
-    cmds:
-      - |
-        for site in dfw sjc iad; do
-          echo "--- ${site} ---"
-          docker exec ${site}-control-plane \
-            kubectl get networkgateways,networkrules,servicevipbindings -n galactic-system
-          docker exec ${site}-control-plane \
-            kubectl get daemonset -n galactic-system -l app.kubernetes.io/name=galactic-gateway
-        done
-
-  # verify:gateway above reads CRDs and DaemonSets, so it passes on a datapath
-  # where no connection can complete -- the same shape as #551. This drives a
-  # real request from the one host outside every cluster (remote-host on tr4)
-  # to the anycast ingress VIP and reads what came back, on the wire and in the
-  # counters.
-  #
-  # Four assertions, because a 200 alone would not tell them apart:
-  #
-  #   - The VIP answers. Both halves of the connection worked at all.
-  #   - A backend logged the request, with the off-fabric client's own address
-  #     as its peer. That is DSR's defining property -- the client's packet
-  #     reaches the backend unmodified -- and it is what separates a real
-  #     round trip from some other nginx in the lab answering.
-  #   - The gateway counted the request and the reply. Traffic that took the
-  #     kernel's own forwarding path instead of the datapath would still
-  #     return 200 while both counters sat still.
-  #   - No edge node dropped a packet as ctstate INVALID. The reply crossing
-  #     the kernel forwarding path rather than edge_return is exactly what
-  #     that counter catches, and nothing else in this lab moves it.
-  #
-  # Which site answers is transit best-path's choice, not this task's, so
-  # everything here discovers the serving site rather than assuming one. Note
-  # that only that site is exercised: a second site's gateways stay untested
-  # until best-path moves.
-  #
-  # Needs deploy:ns60's backends (the `deploy` task installs them).
-  "verify:gateway-ingress":
-    desc: Full round trip from the off-fabric client to an anycast ingress VIP
-    # silent: the script is long enough that echoing it buries the result.
-    silent: true
-    vars:
-      VIP: "2001:db8:6060::1"
-      # remote-host on tr4, the one host outside every cluster.
-      CLIENT: "2001:db8:1:40::2"
-      EDGE_NODES: "dfw-worker2 dfw-worker3 sjc-worker2 iad-worker2"
-      SITES: "dfw sjc iad"
-      METRICS_PORT: "8081"
+    desc: Verify every edge node's gateway is ready and every site's VIP rules are accepted and bound
     cmds:
       - |
         set -e
-        marker="galactic-verify-$(date +%s)"
-
-        # One sample per edge node: the kernel's invalid-drop counter plus the
-        # three datapath counters, as "<invalid> <forward> <return> <drops>".
-        # The KUBE-FORWARD rule is matched on its text rather than its
-        # position -- kube-proxy owns that chain and its ordering is not ours
-        # to assume.
-        sample() {
-          inv=$(docker exec "$1" ip6tables -t filter -L KUBE-FORWARD -n -v -x 2>/dev/null \
-            | awk '/ctstate INVALID/ {print $1; exit}')
-          m=$(docker exec "$1" curl -s --max-time 5 http://localhost:{{.METRICS_PORT}}/metrics 2>/dev/null || true)
-          fwd=$(printf '%s\n' "${m}" | awk '/^galactic_edge_rule_packets_total/ {s+=$2} END {print s+0}')
-          ret=$(printf '%s\n' "${m}" | awk '/^galactic_edge_return_packets_total/ {s+=$2} END {print s+0}')
-          drp=$(printf '%s\n' "${m}" | awk '/^galactic_edge_drops_total/ {s+=$2} END {print s+0}')
-          echo "${inv:-0} ${fwd} ${ret} ${drp}"
-        }
-
-        # Counter values are Prometheus floats, so compare in awk rather than
-        # with shell integer tests.
-        rose() { awk -v a="$1" -v b="$2" 'BEGIN {exit !(b > a)}'; }
-
-        snap=$(mktemp -d)
-        for node in {{.EDGE_NODES}}; do sample ${node} > ${snap}/${node}; done
-
-        echo "--- GET http://[{{.VIP}}]/ from the off-fabric client ---"
-        code=$(docker exec clab-gvpc-remote-host curl -sS --max-time 12 -A "${marker}" \
-          -o /dev/null -w '%{http_code}' "http://[{{.VIP}}]/") && rc=0 || rc=$?
-        if [ "${rc}" -ne 0 ]; then
-          echo "FAIL: no response from the VIP (curl exit ${rc}) -- the request never reached a backend," \
-               "or its reply never came back" >&2
-          exit 1
-        fi
-        if [ "${code}" != "200" ]; then
-          echo "FAIL: VIP answered HTTP ${code}, want 200" >&2
-          exit 1
-        fi
-
-        # Which backend served it, and what it saw as the client.
-        served=""
-        for site in {{.SITES}}; do
+        rc=0
+        for site in dfw sjc iad; do
           cp=${site}-control-plane
-          pods=$(docker exec ${cp} kubectl -n ns60 get pods \
-            -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true)
-          for pod in ${pods}; do
-            line=$(docker exec ${cp} kubectl -n ns60 logs ${pod} --tail=200 2>/dev/null \
-              | grep "${marker}" | tail -1 || true)
-            if [ -n "${line}" ]; then served="${site}/${pod}"; served_line="${line}"; fi
+          echo "--- ${site} ---"
+          docker exec ${cp} kubectl -n galactic-system get networkgateways,networkservices,servicevipbindings
+          # Ready: the engine loaded every rule and advertised it. Accepted:
+          # the rule found a gateway. Bound: the backend's node rewrites the
+          # VIP for it. Each backend's node writes one binding per rule per
+          # ns60 backend per VIP family: two rules, two backends, an IPv6
+          # and an IPv4 VIP. Only the bindings galactic-router generated
+          # count; deploy:galactic-gateway deletes any other.
+          generated=app.kubernetes.io/managed-by=galactic-router
+          bindings=$(docker exec ${cp} kubectl -n galactic-system get servicevipbindings -l ${generated} -o name | wc -l)
+          if [ "${bindings}" -ne 8 ]; then
+            echo "FAIL ${site}: ${bindings} generated ServiceVIPBindings, want 8" >&2
+            rc=1
+          fi
+          for check in "networkgateway Ready --all" "networkservice Accepted --all" "servicevipbinding Bound -l=${generated}"; do
+            set -- ${check}
+            if ! docker exec ${cp} kubectl -n galactic-system wait $1 $3 \
+                --for=condition=$2 --timeout=10s >/dev/null; then
+              echo "FAIL ${site}: not every $1 is $2" >&2
+              rc=1
+            fi
           done
         done
-        if [ -z "${served}" ]; then
-          echo "FAIL: the VIP answered 200 but no ns60 backend logged the request -- something other than a" \
-               "tenant backend answered (or ns60 is not deployed: run deploy:ns60)" >&2
-          exit 1
-        fi
-        peer=$(echo "${served_line}" | awk '{print $1}')
-        if [ "${peer}" != "{{.CLIENT}}" ]; then
-          echo "FAIL: ${served} saw the client as ${peer}, want {{.CLIENT}} -- DSR must carry the client's" \
-               "own address to the backend unmodified" >&2
-          exit 1
-        fi
-        echo "served by ${served}, which saw the client as ${peer}"
+        exit ${rc}
 
-        # The datapath's own account of the same request.
-        fwd_moved=0
-        ret_moved=0
-        for node in {{.EDGE_NODES}}; do
-          set -- $(cat ${snap}/${node}); was_inv=$1; was_fwd=$2; was_ret=$3; was_drp=$4
-          set -- $(sample ${node});      now_inv=$1; now_fwd=$2; now_ret=$3; now_drp=$4
+  # verify:gateway reads CRDs, so it passes on a datapath where no
+  # connection completes. This sends real TCP and UDP from the off-fabric
+  # host to each site's VIP, through each of the site's gateway nodes in
+  # turn, and checks the replies and the datapath's own counters. See the
+  # script's header for each assertion.
+  "verify:gateway-ingress":
+    desc: TCP and UDP from the off-fabric host to each site's VIP, through every gateway node
+    cmds:
+      - LAB={{.LAB}} ./scripts/verify-gateway-ingress.sh
 
-          if [ "${now_inv:-0}" -gt "${was_inv:-0}" ]; then
-            echo "FAIL: ${node} dropped $((now_inv - was_inv)) packet(s) as ctstate INVALID -- a reply crossed" \
-                 "the kernel forwarding path instead of the return datapath (#554)" >&2
-            exit 1
-          fi
-          if rose "${was_drp}" "${now_drp}"; then
-            echo "FAIL: ${node}'s datapath counted a drop during this request (galactic_edge_drops_total" \
-                 "${was_drp} -> ${now_drp}); see its drops_total reason labels" >&2
-            exit 1
-          fi
-          if rose "${was_fwd}" "${now_fwd}"; then fwd_moved=1; echo "forward half claimed by ${node}"; fi
-          if rose "${was_ret}" "${now_ret}"; then ret_moved=1; echo "reply forwarded by ${node}"; fi
-        done
+  # The same through each site's IPv4 VIP, to the same IPv6-only backends:
+  # IPv4 TCP and UDP from the off-fabric host, which the backend's node
+  # translates to IPv6. The backend must see the client as its address under
+  # 64:ff9b::/96, the client must see the VIP as the reply's source, and the
+  # IPv4 bindings and every gateway's IPv4Served must be in place first. The
+  # script's header lists its pass thresholds.
+  "verify:gateway-ingress-ipv4":
+    desc: IPv4 TCP and UDP from the off-fabric host to each site's IPv4 VIP, through every gateway node
+    cmds:
+      - LAB={{.LAB}} ./scripts/verify-gateway-ingress-ipv4.sh
 
-        if [ "${fwd_moved}" -eq 0 ]; then
-          echo "FAIL: no gateway counted the request (galactic_edge_rule_packets_total did not move) -- the VIP" \
-               "answered without the XDP datapath intercepting anything" >&2
-          exit 1
-        fi
-        if [ "${ret_moved}" -eq 0 ]; then
-          echo "FAIL: no gateway counted the reply (galactic_edge_return_packets_total did not move) -- the" \
-               "reply took the kernel forwarding path, which survives only while conntrack happens to allow it" >&2
-          exit 1
-        fi
-        rm -rf ${snap}
+  # dfw's VIP drops a backend whose listener stops while its pod stays up,
+  # on both gateway nodes and with no operator action, keeps it out across a
+  # galactic-router and a galactic-gateway restart, and takes it back once it
+  # listens again. Fixed client ports must map to the same backend through
+  # both gateways, and back where they were after recovery.
+  "verify:gateway-backend-health":
+    desc: Stop one dfw backend's listener and check both gateways drop it, then restore it
+    cmds:
+      - LAB={{.LAB}} ./scripts/verify-gateway-backend-health.sh
 
-        echo "PASS: VIP answered 200, backend saw the real client, both halves counted, no invalid drops"
+  # #710: the gateway and the egress shard share each edge node's uplinks
+  # through its XDP dispatcher, so restarting either must leave the other's
+  # traffic flowing.
+  "verify:gateway-restart":
+    desc: Restart dfw-worker2's gateway and shard in turn while the other carries traffic
+    cmds:
+      - LAB={{.LAB}} ./scripts/verify-gateway-restart.sh
+
+  # Not part of `verify`: dfw-worker2 serves no VIP while it runs. Proves
+  # verify:gateway-ingress fails when a gateway's XDP program is off its
+  # uplinks, and that dfw-worker3 keeps serving meanwhile even though
+  # dfw-worker's replies still cross dfw-worker2.
+  "verify:gateway-detach":
+    desc: Turn dfw-worker2's gateway datapath off, confirm ingress fails through it and passes through dfw-worker3, then passes again
+    cmds:
+      - LAB={{.LAB}} ./scripts/verify-gateway-detach.sh
+
+  # Not part of `verify`: cuts dfw-worker2 off the fabric while it runs.
+  # Proves a gateway node that goes away entirely leaves the VIP serving
+  # through the site's other gateway node, which needs dfw-worker to move its
+  # replies off the uplink to the node that went.
+  "verify:gateway-node-loss":
+    desc: Take dfw-worker2's fabric links down, confirm ingress passes through dfw-worker3, then through dfw-worker2 once restored
+    cmds:
+      - LAB={{.LAB}} ./scripts/verify-gateway-node-loss.sh
+
+  # Switches dfw's galactic-cni to hashed egress mode for its duration and
+  # back to ordered mode at the end, so the NAT checks around it, which expect
+  # dfw-worker2 to carry dfw's egress, see the lab as they left it. dfw is the
+  # only site with two shards.
+  "verify:nat-active-active":
+    desc: Verify dfw spreads egress across both shards in hashed mode, survives a shard failure and a drain, and returns to ordered mode
+    cmds:
+      - LAB={{.LAB}} ./scripts/verify-nat-active-active.sh
 
   "verify:nat-sharding":
-    desc: Verify each site's EgressShard and shard SID
+    desc: Verify every edge node's EgressShard is programmed and advertised
     cmds:
+      # One shard per edge node: two in dfw, one each in sjc and iad. Each
+      # must report Programmed=True -- attached is not enough, since a shard
+      # with no programmed identity claims no packet -- and must target a
+      # node labeled galactic.datumapis.com/nat=enabled. The shard
+      # DaemonSet runs only on node=edge nodes carrying that label.
       - |
+        set -e
+        rc=0
+        for pair in "dfw dfw-worker2" "dfw dfw-worker3" "sjc sjc-worker2" "iad iad-worker2"; do
+          set -- ${pair}; site=$1; node=$2
+          cp=${site}-control-plane
+          programmed=$(docker exec ${cp} kubectl -n galactic-system get egressshard ${node}-egress \
+            -o jsonpath='{.status.conditions[?(@.type=="Programmed")].status}' 2>/dev/null || true)
+          nat=$(docker exec ${cp} kubectl get node ${node} \
+            -o jsonpath='{.metadata.labels.galactic\.datumapis\.com/nat}')
+          if [ "${programmed}" != "True" ] || [ "${nat}" != "enabled" ]; then
+            echo "FAIL ${site}/${node}-egress: Programmed=${programmed:-missing}, nat label=${nat:-none}" >&2
+            rc=1
+          else
+            echo "ok   ${site}/${node}-egress programmed on a NAT node"
+          fi
+        done
         for site in dfw sjc iad; do
           echo "--- ${site} ---"
           docker exec ${site}-control-plane kubectl get egressshards -n galactic-system -o wide
           docker exec ${site}-control-plane kubectl get bgpadvertisements -n galactic-system
         done
+        exit ${rc}
 
   "verify:nat-egress":
     desc: Prove a tenant's packet is actually translated, not just that the shards exist
@@ -546,9 +808,8 @@ tasks:
       # plane agrees with itself. This drives a real packet through the
       # datapath and reads what came out on the wire.
       #
-      # dfw's tenants egress through sjc's shard: a node cannot resolve its own
-      # self-originated shard SID, so dfw falls through to the next configured
-      # one. That is why the sender and the capture are on different sites.
+      # dfw's tenant egresses through dfw's own edge shard on dfw-worker2, the
+      # first entry in dfw's shard list (resources/galactic-cni/dfw/).
       #
       # Three things are checked, each of which has been broken at some point:
       # the EtherType (the decapsulated frame needs a rebuilt link header, or
@@ -566,13 +827,13 @@ tasks:
       # a counter that moves while this task is probing means anything.
       - |
         set -e
-        shard=$(docker exec sjc-control-plane kubectl -n galactic-system get egressshard \
-          -o jsonpath='{.items[0].status.shardAddressIPv6}')
+        shard=$(docker exec dfw-control-plane kubectl -n galactic-system get egressshard \
+          dfw-worker2-egress -o jsonpath='{.status.shardAddressIPv6}')
         if [ -z "${shard}" ]; then
-          echo "FAIL: sjc's EgressShard publishes no IPv6 masquerade address" >&2
+          echo "FAIL: dfw-worker2's EgressShard publishes no IPv6 masquerade address" >&2
           exit 1
         fi
-        echo "sjc shard masquerade address: ${shard}"
+        echo "dfw-worker2 shard masquerade address: ${shard}"
 
         snap=$(mktemp -d)
         trap 'rm -rf "${snap}"' EXIT
@@ -582,7 +843,7 @@ tasks:
         conns_of() { awk -F' ' '/^galactic_nat_conns\{family="nat66"\}/ {print $2}'; }
         drops_of() { awk '/^galactic_nat_drops_total/ {print $1, $2}' | sort; }
 
-        metrics=$(docker exec sjc-worker curl -s --max-time 4 http://localhost:9182/metrics)
+        metrics=$(docker exec dfw-worker2 curl -s --max-time 4 http://localhost:9182/metrics)
         before=$(printf '%s\n' "${metrics}" | conns_of)
         printf '%s\n' "${metrics}" | drops_of > "${snap}/drops.before"
 
@@ -597,13 +858,13 @@ tasks:
         #
         # TCP, against a port the off-fabric host actually serves. The old
         # probe was UDP at a closed port on an address nothing answered to; the
-        # same UDP against a real host draws an ICMPv6 port-unreachable back to
-        # the shard, which a TCP/UDP-only datapath drops as malformed_return
-        # by design -- and the drop check below, rightly, fails on it.
+        # same UDP against a real host draws an ICMPv6 port-unreachable back
+        # through the shard's ICMP path, which verify:nat-icmp covers and this
+        # check is not about.
         docker exec clab-gvpc-remote-host timeout 16 tcpdump -i eth1 -nn -e -c 2 \
           "ip6 and src ${shard}" >/tmp/nat-egress.txt 2>&1 &
         sleep 2
-        pod=$(docker exec dfw-control-plane kubectl -n ns10 get pods -o jsonpath='{.items[0].metadata.name}')
+        pod=$(docker exec dfw-control-plane kubectl -n ns10 get pods -l app=private -o jsonpath='{.items[0].metadata.name}')
         docker exec dfw-control-plane kubectl -n ns10 exec "${pod}" -- \
           timeout 6 bash -c 'for i in 1 2; do nc -w1 2001:db8:1:40::2 80 </dev/null; done' \
           >/dev/null 2>&1 || true
@@ -620,7 +881,7 @@ tasks:
           exit 1
         fi
 
-        metrics=$(docker exec sjc-worker curl -s --max-time 4 http://localhost:9182/metrics)
+        metrics=$(docker exec dfw-worker2 curl -s --max-time 4 http://localhost:9182/metrics)
         after=$(printf '%s\n' "${metrics}" | conns_of)
         printf '%s\n' "${metrics}" | drops_of > "${snap}/drops.after"
         if [ "${after}" -le "${before}" ]; then
@@ -651,7 +912,8 @@ tasks:
   # took that router's own management default, so every masqueraded flow was
   # one-way while every forward-path counter stayed green (#549). Each shard
   # node's fabric-router now originates its own two addresses into the
-  # underlay (resources/fabric-router/*/frr.conf.*-worker).
+  # underlay (resources/fabric-router/*/frr.conf.*-worker{2,3}, the edge
+  # nodes the shards run on).
   #
   # Two assertions per family, because either half alone is satisfiable by a
   # datapath that still cannot complete a session: the transit resolves the
@@ -703,14 +965,13 @@ tasks:
             | tr -d ' '
         }
 
-        for pair in "dfw dfw-worker" "iad iad-worker" "sjc sjc-worker"; do
+        for pair in "dfw dfw-worker2" "dfw dfw-worker3" "iad iad-worker2" "sjc sjc-worker2"; do
           set -- ${pair}; site=$1; node=$2
           cp=${site}-control-plane
-          shard6=$(docker exec ${cp} kubectl -n galactic-system get egressshard \
-            -o jsonpath='{.items[0].status.shardAddressIPv6}')
-          shard4=$(docker exec ${cp} kubectl -n galactic-system get ds galactic-nat \
-            -o jsonpath='{range .spec.template.spec.containers[*].env[*]}{.name}={.value}{"\n"}{end}' \
-            | awk -F= '/GALACTIC_NAT_SHARD_PUB_ADDR4/ {print $2}')
+          shard6=$(docker exec ${cp} kubectl -n galactic-system get egressshard ${node}-egress \
+            -o jsonpath='{.status.shardAddressIPv6}')
+          shard4=$(docker exec ${cp} kubectl -n galactic-system get egressshard ${node}-egress \
+            -o jsonpath='{.status.shardAddressIPv4}')
           echo "--- ${site} (${node}): ${shard6} / ${shard4} ---"
           if [ -z "${shard6}" ] || [ -z "${shard4}" ]; then
             echo "  FAIL: shard publishes no masquerade address pair" >&2
@@ -804,27 +1065,25 @@ tasks:
     silent: true
     vars:
       HOST6: "2001:db8:1:40::2"
-      HOST4: "10.1.40.2"
-      # {{.HOST4}} synthesized into the fabric NAT64 prefix: 10.1.40.2 is
-      # 0a01:2802, so the tenant addresses 2001:db8:64::a01:2802.
-      HOST4_SYNTH: "2001:db8:64::a01:2802"
-      # dfw's tenant egresses through sjc's shard -- a node cannot resolve its
-      # own self-originated shard SID, so it falls through to the next one.
+      HOST4: "11.1.40.2"
+      # {{.HOST4}} synthesized into the fabric NAT64 prefix: 11.1.40.2 is
+      # 0b01:2802, so the tenant addresses 2001:db8:64::b01:2802.
+      HOST4_SYNTH: "2001:db8:64::b01:2802"
+      # dfw's tenant egresses through dfw's own first edge shard.
       SENDER_SITE: dfw
-      SHARD_NODE: sjc-worker
-      SHARD_SITE: sjc
+      SHARD_NODE: dfw-worker2
+      SHARD_SITE: dfw
     cmds:
       - |
         set -e
         cp={{.SENDER_SITE}}-control-plane
-        pod=$(docker exec ${cp} kubectl -n ns10 get pods -o jsonpath='{.items[0].metadata.name}')
+        pod=$(docker exec ${cp} kubectl -n ns10 get pods -l app=private -o jsonpath='{.items[0].metadata.name}')
         shard6=$(docker exec {{.SHARD_SITE}}-control-plane kubectl -n galactic-system \
-          get egressshard -o jsonpath='{.items[0].status.shardAddressIPv6}')
-        shard4=$(docker exec {{.SHARD_SITE}}-control-plane kubectl -n galactic-system get ds galactic-nat \
-          -o jsonpath='{range .spec.template.spec.containers[*].env[*]}{.name}={.value}{"\n"}{end}' \
-          | awk -F= '/GALACTIC_NAT_SHARD_PUB_ADDR4/ {print $2}')
+          get egressshard {{.SHARD_NODE}}-egress -o jsonpath='{.status.shardAddressIPv6}')
+        shard4=$(docker exec {{.SHARD_SITE}}-control-plane kubectl -n galactic-system \
+          get egressshard {{.SHARD_NODE}}-egress -o jsonpath='{.status.shardAddressIPv4}')
         if [ -z "${shard6}" ]; then echo "FAIL: shard publishes no IPv6 masquerade address" >&2; exit 1; fi
-        if [ -z "${shard4}" ]; then echo "FAIL: shard has no IPv4 masquerade address configured" >&2; exit 1; fi
+        if [ -z "${shard4}" ]; then echo "FAIL: shard publishes no IPv4 masquerade address" >&2; exit 1; fi
         echo "sender ${pod} (${cp})  shard ${shard6} / ${shard4}"
         rc=0
 
@@ -887,64 +1146,68 @@ tasks:
         fi
         echo "PASS: both families completed a round trip through the shard"
 
-  "verify:nat-collision":
-    desc: Prove two tenants sharing a ULA on different nodes do not share a translation
+  # Proves each compute node egresses through its own site's edge shard, and
+  # no other site's. Each site's compute node lists only its site's shards
+  # (resources/galactic-cni/<site>/egress-shards-patch.yaml), so a tenant's
+  # translated packet must reach the off-fabric host from that site's first
+  # shard's masquerade address -- one hop from the transit, never hairpinned
+  # through another site's edge. A missing capture means the site has no
+  # working egress at all; the wrong source means the shard list or the
+  # route installation is not what the site configured.
+  "verify:nat-local":
+    desc: Prove each site's tenants egress through that site's own edge shard
+    silent: true
     cmds:
-      # ns70's iad and sjc pods hold the same address by construction, and both
-      # egress through dfw's shard because neither site can resolve its own
-      # self-originated shard SID. Sending an identical 5-tuple from each makes
-      # every field of the connection key identical except the encapsulation
-      # source, so a shard that keyed on the SRv6 Argument alone would collapse
-      # them into one row -- and then deliver one tenant's replies to the other.
-      #
-      # Two distinct masquerade ports in the capture is the pass condition.
-      # They are normally adjacent: identical hash inputs give both flows the
-      # same probe starting point, so the second claims the next candidate.
       - |
         set -e
-        # A source port that changes per run, so each run creates genuinely new
-        # flows. With a fixed port the connection rows survive in the pinned
-        # map across a DaemonSet restart, and a rerun re-asserts the ports an
-        # earlier run allocated instead of exercising the allocator at all --
-        # the test would keep passing after the code it covers stopped working.
-        sport=$(( 20000 + ($(date +%s) % 10000) ))
-        echo "source port for this run: ${sport}"
-        # Captured at the off-fabric host, not on the shard node, and aimed at
-        # the one destination outside the fabric rather than the shard's own
-        # link peer. Both legs of a shard now leave from the driver via XDP,
-        # which never enters the kernel's transmit path, so an AF_PACKET tap on
-        # the shard node itself sees nothing -- the packet is on the wire, but
-        # tcpdump there is blind to it (#565). Reading the far end instead
-        # proves more than the old capture did: the frame the shard's own FIB
-        # resolution addressed was accepted by every hop in between.
-        docker exec clab-gvpc-remote-host timeout 16 tcpdump -i eth1 -nn -c 4 \
-          'ip6 and src 2001:db8:9966:1::1 and dst 2001:db8:1:40::2' >/tmp/nat-collision.txt 2>&1 &
-        sleep 2
-        for site in iad sjc; do
-          pod=$(docker exec ${site}-control-plane kubectl -n ns70 get pods -o jsonpath='{.items[0].metadata.name}')
-          docker exec ${site}-control-plane kubectl -n ns70 exec "${pod}" -- \
-            timeout 5 bash -c "echo collide | nc -u -w1 -p ${sport} 2001:db8:1:40::2 9999" >/dev/null 2>&1 || true
+        rc=0
+        for pair in "dfw dfw-worker2" "sjc sjc-worker2" "iad iad-worker2"; do
+          set -- ${pair}; site=$1; node=$2
+          cp=${site}-control-plane
+          want=$(docker exec ${cp} kubectl -n galactic-system get egressshard ${node}-egress \
+            -o jsonpath='{.status.shardAddressIPv6}')
+          docker exec clab-gvpc-remote-host timeout 12 tcpdump -i eth1 -nn -c 1 \
+            'ip6 and dst 2001:db8:1:40::2 and tcp dst port 80' >/tmp/nat-local.txt 2>&1 &
+          dumper=$!
+          sleep 2
+          pod=$(docker exec ${cp} kubectl -n ns10 get pods -l app=private -o jsonpath='{.items[0].metadata.name}')
+          docker exec ${cp} kubectl -n ns10 exec "${pod}" -- \
+            timeout 6 bash -c 'nc -w2 2001:db8:1:40::2 80 </dev/null' >/dev/null 2>&1 || true
+          wait ${dumper} || true
+          # tcpdump -nn prints "IP6 <src>.<port> > <dst>.<port>: ..."
+          got=$(grep -oE 'IP6 [0-9a-f:]+\.[0-9]+ >' /tmp/nat-local.txt \
+            | sed -E 's/^IP6 ([0-9a-f:]+)\.[0-9]+ >$/\1/' | head -1)
+          if [ "${got}" = "${want}" ]; then
+            echo "ok   ${site}: egress masqueraded to ${node}'s ${want}"
+          else
+            echo "FAIL ${site}: egress reached the off-fabric host from '${got:-nothing}'," \
+                 "want ${node}'s ${want}" >&2
+            rc=1
+          fi
         done
-        wait
-        ports=$(grep -oE '2001:db8:9966:1::1\.[0-9]+' /tmp/nat-collision.txt | cut -d. -f2 | sort -u)
-        echo "masquerade ports allocated: $(echo ${ports} | tr '\n' ' ')"
-        if [ "$(echo "${ports}" | wc -l)" -lt 2 ]; then
-          echo "FAIL: both tenants share one masquerade port -- their flows collided" >&2
+        if [ ${rc} -ne 0 ]; then
+          echo "FAIL: not every site egresses through its own edge shard" >&2
           exit 1
         fi
-        echo "PASS: each tenant received its own translation"
+        echo "PASS: every site egresses through its own edge shard"
 
-  "verify:nat-collision-samenode":
-    desc: Prove two tenants sharing a ULA on the SAME node do not share a translation
+  "verify:nat-collision":
+    desc: Prove two tenants sharing a ULA on one node do not share a translation
     cmds:
-      # The same-node half of #538, and the counterpart to verify:nat-collision
-      # above. There, the two tenants sit on different nodes and the connection
-      # key's encapsulation source separates them on its own. Here both flows
-      # reach the shard from sjc-worker and carry an identical encapsulation
-      # source, so the SRv6 Argument is the only field left that can: ns71's two
-      # pods are two distinct VPCs on one node holding one address by
-      # construction (resources/tenants/ns71/), and an identical 5-tuple from
-      # each makes every remaining field of the connection key match too.
+      # #538. Both flows reach sjc's edge shard from sjc-worker and carry an
+      # identical encapsulation source, so the SRv6 Argument is the only field
+      # of the connection key left that can separate them: ns71's two pods are
+      # two distinct VPCs on one node holding one address by construction
+      # (resources/tenants/ns71/), and an identical 5-tuple from each makes
+      # every remaining field match too.
+      #
+      # This is the lab's only collision check. Its cross-node counterpart --
+      # two tenants on different nodes, separated by the encapsulation source
+      # alone -- needed two compute nodes sharing one shard, which no longer
+      # happens now that every site egresses through its own edge shards and
+      # each site has one compute node. The datapath half of it stays covered
+      # by internal/plumbing/ebpf/natprog's tests, which build packets with an
+      # explicit encapsulation source.
       #
       # Before the fix, installEgressRoutes registered the operator-configured
       # shard SID verbatim, every VRF on the node encapsulated toward a
@@ -952,15 +1215,22 @@ tasks:
       # both -- one connection row, one masquerade port, and the second tenant's
       # replies delivered to the first.
       #
-      # Two distinct masquerade ports in the capture is the pass condition, as
-      # in verify:nat-collision. It is observable on the forward path alone and
-      # so does not depend on the return leg, which verify:nat-datapath covers.
+      # Two distinct masquerade ports in the capture is the pass condition.
+      # They are normally adjacent: identical hash inputs give both flows the
+      # same probe starting point, so the second claims the next candidate. It
+      # is observable on the forward path alone and so does not depend on the
+      # return leg, which verify:nat-datapath covers.
       - |
         set -e
-        # A source port that changes per run, for the reason
-        # verify:nat-collision states at length: a fixed one re-asserts ports an
-        # earlier run already allocated instead of exercising the allocator.
+        # A source port that changes per run, so each run creates genuinely new
+        # flows. With a fixed port the connection rows survive in the pinned
+        # map across a DaemonSet restart, and a rerun re-asserts the ports an
+        # earlier run allocated instead of exercising the allocator at all --
+        # the test would keep passing after the code it covers stopped working.
         sport=$(( 30000 + ($(date +%s) % 10000) ))
+        shard=$(docker exec sjc-control-plane kubectl -n galactic-system get egressshard \
+          sjc-worker2-egress -o jsonpath='{.status.shardAddressIPv6}')
+        echo "sjc-worker2 shard masquerade address: ${shard}"
         echo "source port for this run: ${sport}"
         # Captured at the off-fabric host, not on the shard node, and aimed at
         # the one destination outside the fabric rather than the shard's own
@@ -971,7 +1241,7 @@ tasks:
         # proves more than the old capture did: the frame the shard's own FIB
         # resolution addressed was accepted by every hop in between.
         docker exec clab-gvpc-remote-host timeout 16 tcpdump -i eth1 -nn -c 4 \
-          'ip6 and src 2001:db8:9966:1::1 and dst 2001:db8:1:40::2' >/tmp/nat-collision-samenode.txt 2>&1 &
+          "ip6 and src ${shard} and dst 2001:db8:1:40::2" >/tmp/nat-collision.txt 2>&1 &
         sleep 2
         for app in private private-b; do
           pod=$(docker exec sjc-control-plane kubectl -n ns71 get pods -l app=${app} \
@@ -981,13 +1251,43 @@ tasks:
             timeout 5 bash -c "echo collide | nc -u -w1 -p ${sport} 2001:db8:1:40::2 9999" >/dev/null 2>&1 || true
         done
         wait
-        ports=$(grep -oE '2001:db8:9966:1::1\.[0-9]+' /tmp/nat-collision-samenode.txt | cut -d. -f2 | sort -u)
+        ports=$(grep -oE "${shard}\.[0-9]+" /tmp/nat-collision.txt | cut -d. -f2 | sort -u)
         echo "masquerade ports allocated: $(echo ${ports} | tr '\n' ' ')"
         if [ "$(echo "${ports}" | wc -l)" -lt 2 ]; then
           echo "FAIL: both tenants share one masquerade port -- their flows collided" >&2
           exit 1
         fi
         echo "PASS: each tenant received its own translation"
+
+  # Full-size TCP segments across the fabric, which a 1500-byte link only
+  # carries because the uSID datapath clamps each SYN's MSS: 1 MiB through
+  # each site's egress shard over NAT64 and NAT66, and 3 MB between sites
+  # for both tenant families. See the script's header for each check.
+  "verify:mss-clamp":
+    desc: Prove full-size TCP segments cross the fabric (TCP MSS clamp)
+    cmds:
+      - ./scripts/verify-mss-clamp.sh
+
+  # A packet too big for the fabric draws a Packet Too Big or Fragmentation
+  # Needed from the sender's own node. See the script's header for each check.
+  "verify:pmtu":
+    desc: Prove a packet too big for the fabric draws an ICMP error from its node
+    cmds:
+      - ./scripts/verify-pmtu.sh
+
+  # Ping, Time Exceeded, and Packet Too Big through each site's egress shard.
+  # See the script's header for each check.
+  "verify:nat-icmp":
+    desc: Prove ICMP crosses each site's egress shard (ping, traceroute, PMTUD)
+    cmds:
+      - ./scripts/verify-nat-icmp.sh
+
+  # A shard refuses NAT64 to IPv4 that is not globally reachable. See the
+  # script's header.
+  "verify:nat64-non-global":
+    desc: Prove each site's egress shard refuses NAT64 to non-global IPv4
+    cmds:
+      - ./scripts/verify-nat64-non-global.sh
 
   "verify:scenarios":
     desc: Verify ping across all VPC test scenarios
@@ -996,6 +1296,83 @@ tasks:
       - task: "verify:ns20"
       - task: "verify:ns30"
       - task: "verify:ns40"
+
+  # Not idempotent while it runs: it edits ns60's dfw policy and unbinds
+  # ns30/private-b's ingress for a moment, and restores both on exit.
+  "verify:traffic-policy":
+    desc: Verify every tenant binding is installed and each path forwards what it grants and drops what it does not
+    cmds:
+      - ./scripts/verify-traffic-policy.sh
+
+  # Not part of verify: it takes about 30 minutes, stops and restarts
+  # galactic-edge and galactic-router on dfw's edge nodes, and briefly
+  # breaks ns10's edge reachability on purpose. Results, captures and a
+  # summary land in bin/edge-conformance/ at the repository root.
+  "verify:edge-conformance":
+    desc: Run the Galactic Edge provider conformance suite against dfw with the reference provider
+    dir: ../..
+    cmds:
+      - EDGE_CONFORMANCE_KUBECONFIG={{.ROOT_DIR}}/dfw.kubeconfig go test -count=1 -v -timeout 90m -run TestConformance ./tests/edgeconformance/
+
+  # Not part of verify: it takes about 15 minutes and deletes and replaces
+  # its own provider pods on dfw-worker2. Results land beside the
+  # conformance suite's in bin/edge-conformance/.
+  "verify:masque-conformance":
+    desc: Run the MASQUE packet-access rows against dfw with the MASQUE fixture provider
+    dir: ../..
+    cmds:
+      - EDGE_CONFORMANCE_KUBECONFIG={{.ROOT_DIR}}/dfw.kubeconfig go test -count=1 -v -timeout 40m -run '^TestMASQUE$' ./tests/edgeconformance/
+
+  # Not part of verify: it takes about 15 minutes, scales ns10's edge-client
+  # on dfw-worker3 to zero and back, and restarts galactic-edge there. Run it
+  # on its own; edge-conformance also uses dfw-worker3. Results land beside
+  # the conformance suite's in bin/edge-conformance/.
+  "verify:edge-no-local-workload":
+    desc: Verify an edge attachment on a node where its VPC has no workload, and its VPC state's removal
+    dir: ../..
+    cmds:
+      - EDGE_CONFORMANCE_KUBECONFIG={{.ROOT_DIR}}/dfw.kubeconfig go test -count=1 -v -timeout 40m -run '^TestNoLocalWorkload$' ./tests/edgeconformance/
+
+  # Not part of verify: Phase 0 of docs/designs/edge-public-listener.md
+  # (#1507). It hand-wires a reference provider's SocketAccess attachment on
+  # dfw-worker3 as the backend of a dfw VIP, pins the VIP on tr1 to each dfw
+  # gateway in turn, sends UDP and TCP over both families from remote-host,
+  # and removes everything it created. Remote delivery must pass; local
+  # delivery is recorded. Needs the edge-provider image from
+  # build:edge-provider. Results land in bin/edge-conformance/.
+  "verify:edge-listener":
+    desc: Prove an edge SocketAccess attachment as a gateway VIP backend, remote and local delivery
+    dir: ../..
+    cmds:
+      - EDGE_CONFORMANCE_KUBECONFIG={{.ROOT_DIR}}/dfw.kubeconfig LAB={{.LAB}} go test -count=1 -v -timeout 30m -run '^TestListenerBackend$' ./tests/edgeconformance/
+
+  # Not part of verify: it takes about 20 minutes, deploys the shipped MASQUE
+  # service from config/masque through resources/masque-service (images from
+  # build:masque-service and build:masque-authority, loaded by
+  # deploy:images), and removes it when it ends. Results land beside the
+  # conformance suite's in bin/edge-conformance/.
+  "verify:masque-service":
+    desc: Run the shipped MASQUE service and grant authority against dfw's gVPC workloads
+    dir: ../..
+    cmds:
+      - EDGE_CONFORMANCE_KUBECONFIG={{.ROOT_DIR}}/dfw.kubeconfig go test -count=1 -v -timeout 60m -run '^TestMASQUEService$' ./tests/edgeconformance/
+
+  # Not part of verify: Phase 5 of docs/designs/edge-public-listener.md
+  # (#1512). It deploys the shipped MASQUE service like verify:masque-service,
+  # but through resources/masque-service/provider-listener, so clients reach
+  # it on dfw's public listener rather than the pod. It pins the listener's
+  # VIPs on tr1 to dfw-worker3's gateway, connects from remote-host over
+  # HTTP/3 and HTTP/2 on both families, again over HTTP/2 with remote-host's
+  # UDP/443 blocked, and removes everything it created. Needs galactic-edge
+  # deployed with the controller overlay's --edge-ingress-* flags
+  # (deploy:galactic-edge), the images verify:masque-service needs, and
+  # gateway local delivery (#1526), since every dfw edge node runs a gateway.
+  # Results land in bin/edge-conformance/.
+  "verify:masque-listener":
+    desc: Reach the shipped MASQUE service through dfw's public listener from remote-host
+    dir: ../..
+    cmds:
+      - EDGE_CONFORMANCE_KUBECONFIG={{.ROOT_DIR}}/dfw.kubeconfig LAB={{.LAB}} go test -count=1 -v -timeout 40m -run '^TestMASQUEPublicListener$' ./tests/edgeconformance/
 
   "verify:ns10":
     desc: Verify ns10 ping (IPv6-only, 3-site mesh)
@@ -1023,6 +1400,7 @@ tasks:
       - task: destroy
       - docker rmi kindest/node:galactic || true
       - docker rmi galactic-router:latest || true
+      - docker rmi galactic-nat:latest || true
       - docker rmi galactic-gateway:latest || true
       - docker rmi galactic-cni:latest || true
       - docker rmi {{.FABRIC_ROUTER_IMAGE}} || true

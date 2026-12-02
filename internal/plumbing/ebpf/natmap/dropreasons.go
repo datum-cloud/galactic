@@ -46,3 +46,48 @@ func DropReasonTotals(reader DropReasonsReader) (map[uint32]uint64, error) {
 	}
 	return totals, nil
 }
+
+// TrafficReader narrows the nat_traffic map, a per-CPU array keyed by
+// natprog.TrafficSlot, to the one operation TrafficTotals needs.
+type TrafficReader interface {
+	Lookup(key, valueOut any) error
+}
+
+// TrafficTotals reads every nat_traffic slot and returns its packets and bytes
+// summed across CPUs, indexed by natprog.TrafficSlot.
+func TrafficTotals(reader TrafficReader) ([natprog.TrafficSlots]natprog.NatNatTrafficCounter, error) {
+	var totals [natprog.TrafficSlots]natprog.NatNatTrafficCounter
+	for slot := range natprog.TrafficSlots {
+		var perCPU []natprog.NatNatTrafficCounter
+		if err := reader.Lookup(slot, &perCPU); err != nil {
+			return totals, fmt.Errorf("natmap: nat_traffic: lookup[%d]: %w", slot, err)
+		}
+		for _, v := range perCPU {
+			totals[slot].Packets += v.Packets
+			totals[slot].Bytes += v.Bytes
+		}
+	}
+	return totals, nil
+}
+
+// CounterReader narrows a per-CPU array of uint64 counters, such as
+// nat_claims, to the one operation its readers need.
+type CounterReader interface {
+	Lookup(key, valueOut any) error
+}
+
+// ClaimTotals reads every nat_claims slot and returns its count summed across
+// CPUs, indexed by natprog.ClaimSlot.
+func ClaimTotals(reader CounterReader) ([natprog.ClaimSlots]uint64, error) {
+	var totals [natprog.ClaimSlots]uint64
+	for slot := range natprog.ClaimSlots {
+		var perCPU []uint64
+		if err := reader.Lookup(slot, &perCPU); err != nil {
+			return totals, fmt.Errorf("natmap: nat_claims: lookup[%d]: %w", slot, err)
+		}
+		for _, v := range perCPU {
+			totals[slot] += v
+		}
+	}
+	return totals, nil
+}

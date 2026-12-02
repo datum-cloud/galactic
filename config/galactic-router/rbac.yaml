@@ -3,37 +3,55 @@ kind: ClusterRole
 metadata:
   name: galactic-router
 rules:
-  - apiGroups: ["network.datumapis.com"]
+  - apiGroups: ["galactic.datumapis.com"]
+    resources: ["networkserviceaddresses"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["galactic.datumapis.com"]
     resources:
       - bgprouters
       - bgppeers
       - bgppolicies
     verbs: ["get", "list", "watch", "update", "patch"]
-  # bgpadvertisements/bgpvrfinstances need delete: the GC reconciler
-  # periodically removes orphaned CRDs left behind when CNI DEL never fires
-  # (e.g. a force-terminated container). No create/update/patch on either
-  # base resource: galactic-cni already owns creating/updating both
-  # (config/galactic-cni/rbac.yaml) via galactic-bgp, and this binary's own
-  # reconcilers only read them and write their /status subresource (see
-  # the rule below). NetworkGatewayReconciler/NetworkRuleReconciler need
-  # create/update/patch on bgpadvertisements, but that's galactic-gateway's
-  # ClusterRole (config/galactic-gateway/rbac.yaml), not this one.
-  - apiGroups: ["network.datumapis.com"]
-    resources:
-      - bgpadvertisements
-      - bgpvrfinstances
+  # The router patches coordinated advertisement withdrawal finalizers.
+  # GC deletes orphaned advertisements and VRFs; CNI/gateway own their specs.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources: ["bgpadvertisements"]
+    verbs: ["get", "list", "watch", "patch", "delete"]
+  - apiGroups: ["galactic.datumapis.com"]
+    resources: ["bgpvrfinstances"]
     verbs: ["get", "list", "watch", "delete"]
-  # servicevipbindings needs update/patch on the base resource (not just
-  # delete, unlike bgpadvertisements/bgpvrfinstances above):
-  # ServiceVIPBindingReconciler adds/removes its own teardown finalizer via
-  # a Patch call on the object itself (mirroring NetworkRuleReconciler's
-  # identical finalizer pattern on NetworkRule, config/galactic-gateway/
-  # rbac.yaml), not just its /status subresource.
-  - apiGroups: ["network.datumapis.com"]
+  # servicevipbindings needs full CRUD on the base resource:
+  # NetworkServiceBindingReconciler creates, updates and deletes this node's
+  # generated bindings, and ServiceVIPBindingReconciler adds and removes its
+  # own teardown finalizer with a Patch on the object itself, not just its
+  # /status subresource. NodeDepartureReconciler deletes a departed node's
+  # generated bindings and patches the finalizer off every binding that
+  # targets it.
+  - apiGroups: ["galactic.datumapis.com"]
     resources:
       - servicevipbindings
-    verbs: ["get", "list", "watch", "update", "patch"]
-  - apiGroups: ["network.datumapis.com"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # NetworkServiceBindingReconciler reads every NetworkService to find the backends
+  # on this node, and writes its per-node BackendsBound condition to rule
+  # status. It never writes the rule itself.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - networkservices
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - serviceendpoints
+      - serviceroutepolicies
+    verbs: ["get", "list", "watch"]
+  # ServiceProducerHealthReconciler server-side applies this node's report
+  # for each Spread endpoint, deletes it once the node has no producers
+  # left, and deletes reports whose node stopped renewing them.
+  # ServiceRoutePolicyReconciler reads every report.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - serviceendpointproducerreports
+    verbs: ["get", "list", "watch", "create", "patch", "delete"]
+  - apiGroups: ["galactic.datumapis.com"]
     resources:
       - bgprouters/status
       - bgppeers/status
@@ -41,7 +59,44 @@ rules:
       - bgppolicies/status
       - bgpvrfinstances/status
       - servicevipbindings/status
+      - networkservices/status
+      - serviceroutepolicies/status
+      - serviceendpoints/status
     verbs: ["get", "update", "patch"]
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - vpcs
+      - vpcattachments
+    verbs: ["get", "list", "watch"]
+  # A listener NetworkService's backends, their bindings and their health
+  # probes come from its EdgeListener's status. The router skips the watch
+  # when the API server does not serve EdgeListener.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - edgelisteners
+    verbs: ["get", "list", "watch"]
+  # GC keeps a VPC's VRF and BGPVRFInstance while an edge attachment on
+  # this node uses it (internal/edge/maintenance), read uncached.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - edgeattachments
+    verbs: ["get", "list"]
+  # The traffic policy reconciler (GALACTIC_ROUTER_TRAFFIC_POLICY) reads
+  # policies and bindings and applies this node's entry in each binding's
+  # status.nodes. It never writes either resource itself. It also enforces
+  # the policy each edge attachment's EdgeService selects, so it watches
+  # both.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - trafficpolicies
+      - trafficpolicybindings
+      - edgeattachments
+      - edgeservices
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - trafficpolicybindings/status
+    verbs: ["get", "patch"]
   - apiGroups: [""]
     resources:
       - secrets

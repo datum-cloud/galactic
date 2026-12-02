@@ -1,0 +1,1678 @@
+# Alerts on the underlay (fabric-router's FRR, via frr-exporter and
+# fabric-config-agent), on fabric routing through the API
+# (fabric-router-controller's deployments, releases and compile results), on
+# galactic-router's BMP export and route installs, on the galactic-nat egress
+# shards' session tables, masquerade ports and uplink NICs, on the fabric-api
+# looking glass's gateway and node sidecars, on the Galactic Edge
+# foundation's attachments, services and node agents, on the MASQUE
+# connector's provider pods, and on running instances whose VPC attachments
+# are not programmed. A BGP session that drops is also streamed to the BMP
+# collector as a Peer Down carrying the reason and any NOTIFICATION; these
+# rules are the Prometheus-side signal for the same events, so an alert does
+# not depend on the collector or the log pipeline behind it.
+#
+# This file is the tested source for these rules, not necessarily where they
+# run. A deployment that evaluates its own copy elsewhere changes the rules
+# here first, with their tests, then updates that copy to match.
+#
+# Every alert carries severity, service and team labels and summary,
+# description and runbook_url annotations. service is galactic, which covers
+# galactic-router, galactic-nat and the fabric router underlay, and team is
+# connect, its owner.
+#
+# Unit tests: tests/rules-test.yaml, run with task test:alerts.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: galactic-bgp
+  labels:
+    app.kubernetes.io/name: galactic-bgp
+spec:
+  groups:
+    - name: fabric-router
+      rules:
+        # frr_bgp_peer_state is 1 for Established, 0 for any other FSM state,
+        # 2 for a neighbor that is administratively shut down. Only 0 is an
+        # outage; a deliberate shutdown is covered by the next rule.
+        - alert: FabricBGPSessionDown
+          expr: |
+            frr_bgp_peer_state{job="fabric-router"} == 0
+            unless on (cluster) (
+              count by (cluster) (
+                (
+                  max_over_time(kube_node_spec_unschedulable[5m]) == 1
+                  unless on (cluster, node) (
+                    avg_over_time(max by (cluster, node) (kube_node_spec_unschedulable)[3h:1m]) > 0.9
+                    and on (cluster, node)
+                    (time() - min_over_time(timestamp(kube_node_spec_unschedulable)[3h:1m]) > 10500)
+                  )
+                )
+                and on (cluster, node) group by (cluster, node) (last_over_time(frr_status_up{job="fabric-router"}[1h]))
+              )
+            )
+            unless on (peer) label_replace(
+              kube_node_status_addresses{type="InternalIP"}
+                and on (cluster, node) (
+                  max_over_time(kube_node_spec_unschedulable[5m]) == 1
+                  unless on (cluster, node) (
+                    avg_over_time(max by (cluster, node) (kube_node_spec_unschedulable)[3h:1m]) > 0.9
+                    and on (cluster, node)
+                    (time() - min_over_time(timestamp(kube_node_spec_unschedulable)[3h:1m]) > 10500)
+                  )
+                ),
+              "peer", "$1", "address", "(.*)"
+            )
+          for: 5m
+          labels:
+            severity: critical
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Underlay BGP session {{ $labels.node }} -> {{ $labels.peer }} ({{ $labels.afi }}) is down"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricbgpsessiondown"
+            description: >-
+              fabric-router on {{ $labels.node }} has not had its {{ $labels.afi }} {{ $labels.safi }} session to
+              {{ $labels.peer }} (AS {{ $labels.peer_as }}) Established for 5 minutes. The BMP collector's Peer Down
+              for this session carries the reason and any NOTIFICATION.
+        - alert: FabricBGPSessionAdminDown
+          expr: frr_bgp_peer_state{job="fabric-router"} == 2
+          for: 1h
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Underlay BGP session {{ $labels.node }} -> {{ $labels.peer }} ({{ $labels.afi }}) has been shut down for an hour"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricbgpsessionadmindown"
+            description: >-
+              The neighbor is administratively shut down in fabric-router's running config on {{ $labels.node }}.
+              Re-enable it, or remove it from that node's fabric-router.<nodename> ConfigMap if the shutdown is
+              meant to last.
+        # A session's uptime falls back toward zero each time it re-establishes,
+        # so resets() counts re-establishments, including flaps that come and
+        # go between two scrapes and never show in frr_bgp_peer_state.
+        - alert: FabricBGPSessionFlapping
+          expr: resets(frr_bgp_peer_uptime_seconds{job="fabric-router"}[30m]) >= 3
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Underlay BGP session {{ $labels.node }} -> {{ $labels.peer }} ({{ $labels.afi }}) is flapping"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricbgpsessionflapping"
+            description: >-
+              The session re-established {{ $value }} times in the last 30 minutes. The BMP collector's Peer Down
+              messages for it carry the reason for each drop.
+        # Compared against the same session an hour ago, so a session new
+        # within the hour has nothing to compare against and does not alert,
+        # and only while the session is Established, since a session that is
+        # down already has FabricBGPSessionDown.
+        - alert: FabricBGPPrefixesDropped
+          expr: |
+            (
+              frr_bgp_peer_prefixes_received_count_total{job="fabric-router"}
+                < 0.5 * (frr_bgp_peer_prefixes_received_count_total{job="fabric-router"} offset 1h)
+            )
+            and frr_bgp_peer_state{job="fabric-router"} == 1
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $labels.node }} receives under half its usual prefixes from {{ $labels.peer }} ({{ $labels.afi }})"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricbgpprefixesdropped"
+            description: >-
+              {{ $labels.node }} now receives {{ $value }} {{ $labels.afi }} prefixes from {{ $labels.peer }}, under
+              half what it received an hour ago, while the session stays up. Check the peer's export policy and
+              this node's import filters; the BMP collector's pre-policy routes show what the peer actually sent.
+        - alert: FabricRouterExporterCollectorFailing
+          expr: frr_collector_up{job="fabric-router"} == 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "frr-exporter's {{ $labels.collector }} collector is failing on {{ $labels.node }}"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricrouterexportercollectorfailing"
+            description: >-
+              frr-exporter on {{ $labels.node }} cannot read the {{ $labels.collector }} data from FRR, usually
+              because a daemon's vty socket in /run/frr is missing or unreadable. The other fabric-router alerts on
+              this node are blind until it recovers.
+        - alert: FabricRouterMetricsDown
+          expr: up{job="fabric-router"} == 0
+          for: 5m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "fabric-router metrics on {{ $labels.node }} cannot be scraped"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricroutermetricsdown"
+            description: >-
+              Prometheus cannot reach frr-exporter on {{ $labels.node }} (port 9342). Every other fabric-router
+              alert on this node is blind until it recovers.
+    # From fabric-config-agent's session check (job fabric-config-agent, port
+    # 9343).
+    - name: fabric-config-agent
+      rules:
+        # The agent hard-resets a session with a mapped next hop at most once
+        # per 10 minutes, so 15 minutes means at least one reset did not fix
+        # it, or the agent runs with --detect-only.
+        - alert: FabricBGPMappedNextHop
+          expr: fabric_router_bgp_mapped_nexthop{job="fabric-config-agent"} == 1
+          for: 15m
+          labels:
+            severity: critical
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $labels.node }} announces an IPv4-mapped next hop to {{ $labels.peer }}"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricbgpmappednexthop"
+            description: >-
+              fabric-router on {{ $labels.node }} has announced ::ffff:<router-id> as the IPv6 next hop to
+              {{ $labels.peer }} for 15 minutes, despite the agent's resets. Receiving routers cannot install these
+              routes, so other sites lose their routes to this node's locators and NAT shards. The agent's
+              MappedNextHopReset events on the pod show each reset.
+        # A BGP route that loses to an installed connected or static route is
+        # not counted, so this fires only for prefixes nothing routes.
+        - alert: FabricBGPRoutesNotInstalled
+          expr: fabric_router_bgp_uninstalled_routes{job="fabric-config-agent"} > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $value }} {{ $labels.afi }} BGP routes on {{ $labels.node }} are not installed"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricbgproutesnotinstalled"
+            description: >-
+              zebra on {{ $labels.node }} holds {{ $value }} {{ $labels.afi }} prefixes learned over BGP with no
+              route installed in the kernel for 10 minutes, usually because the next hop does not resolve.
+              `show {{ $labels.afi }} route` in the frr container shows which. An IPv4-mapped next hop from the
+              announcing node (FabricBGPMappedNextHop) is one cause.
+        # The agent reports this and changes nothing. A loopback address
+        # added moments before a check can be counted until zebra learns it,
+        # which 5 minutes absorbs.
+        - alert: FabricConnectedRouteMissing
+          expr: fabric_router_connected_routes_missing{job="fabric-config-agent"} > 0
+          for: 5m
+          labels:
+            severity: critical
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $value }} {{ $labels.afi }} loopback addresses on {{ $labels.node }} have no connected route in zebra"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricconnectedroutemissing"
+            description: >-
+              {{ $value }} global {{ $labels.afi }} addresses on lo on {{ $labels.node }} have had no selected connected
+              route in zebra for 5 minutes, though the kernel holds them. redistribute connected does not export
+              them, so the node no longer announces its loopback to the underlay. This has been seen after an FRR
+              restart. `show {{ $labels.afi }} route connected` in the frr container shows which prefixes zebra holds.
+        - alert: FabricConfigAgentMetricsDown
+          expr: up{job="fabric-config-agent"} == 0
+          for: 5m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "fabric-config-agent metrics on {{ $labels.node }} cannot be scraped"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricconfigagentmetricsdown"
+            description: >-
+              Prometheus cannot reach fabric-config-agent on {{ $labels.node }} (port 9343), so
+              FabricBGPMappedNextHop, FabricBGPRoutesNotInstalled and FabricConnectedRouteMissing cannot fire for it.
+    # Fabric routing through the API, from fabric-router-controller (job
+    # fabric-router-controller, port 9185). Only the leader exports the
+    # galactic_fabric_routing_* series, and a leader change leaves them
+    # absent for up to about a minute: the old leader stops at once, and the
+    # new one exports from its first scrape after it wins the lease. Every
+    # rule therefore reads each series' last value over 2 minutes and
+    # aggregates away only what differs between the replicas, pod, instance
+    # and the node the controller pod runs on, so a leader change neither
+    # resets a pending alert nor resolves a firing one. A series'
+    # target_node is the node its deployment or router targets. Every other
+    # label, such as the cluster label a central evaluator adds, is kept, so
+    # an alert names its cluster and one cluster's alert is never masked by
+    # another's healthy series. In exchange, an alert on a deleted object or
+    # a finished release clears up to 2 minutes late. Every series describes
+    # a FabricRouterDeployment, release or fabric-class BGPRouter, which
+    # exist only once routing goes through the API, so a cluster on
+    # ConfigMaps alone has nothing here to fire on; a deployment left on its
+    # ConfigMap is held to nothing but its compile result.
+    - name: fabric-routing
+      rules:
+        # The activation failed and nothing may be restored: the router runs
+        # whatever the failed apply left, and its release's domain stays
+        # blocked until an operator confirms recovery.
+        - alert: FabricRoutingNoEligibleRecovery
+          expr: >-
+            max without (pod, instance, node, type, status, reason) (
+              last_over_time(galactic_fabric_routing_deployment_condition{job="fabric-router-controller", type="Degraded", status="True", reason="NoEligibleRecovery"}[2m])
+            ) == 1
+          for: 5m
+          labels:
+            severity: critical
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Fabric router {{ $labels.deployment }} on {{ $labels.target_node }} failed an activation and cannot recover"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricroutingnoeligiblerecovery"
+            description: >-
+              The node agent on {{ $labels.target_node }} failed to activate FabricRouterDeployment
+              {{ $labels.resource_namespace }}/{{ $labels.deployment }}'s active revision and had no recovery target it may
+              restore, so FRR runs what the failed apply left. The deployment's status.epochs[0].detail says why
+              the activation failed. Promote a fixed revision, or hand the node back to its ConfigMap.
+        # The node runs its committed revision's checkpoint in name only: FRR
+        # drifted from it and could not be brought back (ReassertFailed), or
+        # frr.conf could not be rewritten, so a restart would start from
+        # something else (PersistFailed). Recovered is a failed epoch the
+        # agent already recovered from, which FabricRoutingReleaseFailed
+        # covers.
+        - alert: FabricRoutingDeploymentDegraded
+          expr: >-
+            max without (pod, instance, node, type, status) (
+              last_over_time(galactic_fabric_routing_deployment_condition{job="fabric-router-controller", type="Degraded", status="True", reason!~"NoEligibleRecovery|Recovered"}[2m])
+            ) == 1
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Fabric router {{ $labels.deployment }} on {{ $labels.target_node }} is degraded ({{ $labels.reason }})"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricroutingdeploymentdegraded"
+            description: >-
+              FabricRouterDeployment {{ $labels.resource_namespace }}/{{ $labels.deployment }} has reported Degraded with
+              reason {{ $labels.reason }} for 15 minutes: FRR on {{ $labels.target_node }} does not run the committed
+              checkpoint and the agent could not bring it back, or frr.conf could not be rewritten to it. The
+              condition's message names the error.
+        # The agent refuses to act: its journal is bound to another
+        # deployment, or its state directory to another Node, cluster or
+        # machine. Nothing is promoted on the node until an operator resolves
+        # it.
+        - alert: FabricRoutingRecoveryConflict
+          expr: >-
+            max without (pod, instance, node, type, status, reason) (
+              last_over_time(galactic_fabric_routing_deployment_condition{job="fabric-router-controller", type="RecoveryConflict", status="True"}[2m])
+            ) == 1
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "The node agent on {{ $labels.target_node }} refuses FabricRouterDeployment {{ $labels.deployment }}"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricroutingrecoveryconflict"
+            description: >-
+              fabric-config-agent on {{ $labels.target_node }} has reported RecoveryConflict on
+              {{ $labels.resource_namespace }}/{{ $labels.deployment }} for 10 minutes: its journal is bound to another
+              deployment UID, or its host state belongs to another Node, cluster or machine. It activates nothing
+              until an operator sets spec.rebind or clears the host state directory.
+        # The agent writes status at least every 30s. Only a deployment on
+        # Shadow or CRD, by spec or as last reported, needs it to: a node on
+        # its ConfigMap runs without the API's involvement. A deployment
+        # there that never reported counts as stale, as on a node without
+        # the activation Component.
+        - alert: FabricRoutingAgentHeartbeatStale
+          expr: >-
+            (
+              time() - max without (pod, instance, node) (last_over_time(galactic_fabric_routing_deployment_heartbeat_timestamp_seconds{job="fabric-router-controller"}[2m])) > 300
+              or
+              max without (pod, instance, node, source, effective_source) (last_over_time(galactic_fabric_routing_deployment_info{job="fabric-router-controller"}[2m]))
+                unless ignoring (source, effective_source)
+              max without (pod, instance, node) (last_over_time(galactic_fabric_routing_deployment_heartbeat_timestamp_seconds{job="fabric-router-controller"}[2m]))
+            )
+            and ignoring (source, effective_source)
+            max without (pod, instance, node, source, effective_source) (
+              last_over_time(galactic_fabric_routing_deployment_info{job="fabric-router-controller", source=~"Shadow|CRD"}[2m])
+              or
+              last_over_time(galactic_fabric_routing_deployment_info{job="fabric-router-controller", effective_source=~"Shadow|CRD"}[2m])
+            )
+          for: 5m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "The node agent on {{ $labels.target_node }} has stopped reporting on {{ $labels.deployment }}"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricroutingagentheartbeatstale"
+            description: >-
+              FabricRouterDeployment {{ $labels.resource_namespace }}/{{ $labels.deployment }} is on the Shadow or CRD
+              source, but fabric-config-agent on {{ $labels.target_node }} has not written its status for over 10 minutes,
+              or never has. Nothing is staged or activated there, and a release promoting it goes Unknown. Check
+              that the node's fabric-router pod runs with the activation Component and can reach the API server.
+        # A failed release keeps its routing domain blocked until every router
+        # it failed reports Recovered or an operator verifies recovery.
+        - alert: FabricRoutingReleaseFailed
+          expr: >-
+            max without (pod, instance, node, type, phase) (
+              last_over_time(galactic_fabric_routing_release_outstanding{job="fabric-router-controller", phase="Failed"}[2m])
+            ) == 1
+          for: 30m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Failed fabric release {{ $labels.release }} is blocking routing domain {{ $labels.routing_domain }}"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricroutingreleasefailed"
+            description: >-
+              FabricReleaseAuthorization {{ $labels.resource_namespace }}/{{ $labels.release }} failed over 30 minutes ago
+              and no release in {{ $labels.routing_domain }} can start until its routers report Recovered or an
+              operator confirms them safe (`fabric-router-controller release confirm-recovery`).
+              `fabric-router-controller release status {{ $labels.release }}` shows where each router stands.
+        # A promoted router stopped reporting mid-release, so the rollout
+        # manager cannot tell whether it committed.
+        - alert: FabricRoutingReleaseUnknown
+          expr: >-
+            max without (pod, instance, node, type, phase) (
+              last_over_time(galactic_fabric_routing_release_outstanding{job="fabric-router-controller", phase="Unknown"}[2m])
+            ) == 1
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Fabric release {{ $labels.release }} has lost track of a router it promoted"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricroutingreleaseunknown"
+            description: >-
+              FabricReleaseAuthorization {{ $labels.resource_namespace }}/{{ $labels.release }} has been Unknown for 15
+              minutes: a router it promoted stopped reporting, so the release can neither complete nor fail, and
+              {{ $labels.routing_domain }} stays blocked. FabricRoutingAgentHeartbeatStale names the router.
+        # Leaving CRD waits for the handoff's ConfigMap UID and
+        # resourceVersion to match the live ConfigMap; an edit after the
+        # handoff was written keeps the node on CRD for good.
+        - alert: FabricRoutingHandoffPending
+          expr: >-
+            max without (pod, instance, node, type, status) (
+              last_over_time(galactic_fabric_routing_deployment_condition{job="fabric-router-controller", type="Accepted", status="False", reason=~"HandoffPending|ConfigMapRetired"}[2m])
+            ) == 1
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Fabric router {{ $labels.deployment }} on {{ $labels.target_node }} is stuck handing back to its ConfigMap"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricroutinghandoffpending"
+            description: >-
+              FabricRouterDeployment {{ $labels.resource_namespace }}/{{ $labels.deployment }} asks to leave the CRD source
+              but the agent has kept the node on CRD for 15 minutes ({{ $labels.reason }}). HandoffPending: the
+              spec.sourceHandoff does not name the node's ConfigMap as it is now; run `fabric-router-controller
+              source {{ $labels.deployment }} ConfigMap` again to name the current version. ConfigMapRetired: the
+              node runs with the ConfigMap path retired; set the source back to CRD, or follow the way back in the
+              runbook before handing the node to a ConfigMap.
+        # The node validated the candidate and refused it, or cannot read it.
+        # The agent stages only on Shadow and CRD, so a node on its ConfigMap
+        # never fires.
+        - alert: FabricRoutingCandidateRejected
+          expr: >-
+            max without (pod, instance, node, type, status) (
+              last_over_time(galactic_fabric_routing_deployment_condition{job="fabric-router-controller", type="Staged", status="False"}[2m])
+            ) == 1
+            and ignoring (reason)
+            max without (pod, instance, node, source, effective_source) (
+              last_over_time(galactic_fabric_routing_deployment_info{job="fabric-router-controller", effective_source=~"Shadow|CRD"}[2m])
+            )
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Fabric router {{ $labels.deployment }} on {{ $labels.target_node }} cannot stage its candidate ({{ $labels.reason }})"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricroutingcandidaterejected"
+            description: >-
+              fabric-config-agent on {{ $labels.target_node }} has reported Staged False ({{ $labels.reason }}) on
+              {{ $labels.resource_namespace }}/{{ $labels.deployment }} for 15 minutes: the candidate revision fails FRR's
+              validation on this node, or the agent cannot read it. A release promoting it would fail here. The
+              condition's message carries FRR's error.
+        # The agent will not activate the promoted revision: its release
+        # authorization is gone, finished or does not cover it
+        # (PromotionRefused), the release has not started or went Unknown
+        # (NotAuthorized), or the revision cannot be read (RevisionNotFound).
+        # The release fails or waits on it, but the router is named here.
+        - alert: FabricRoutingPromotionRefused
+          expr: >-
+            max without (pod, instance, node, type, status) (
+              last_over_time(galactic_fabric_routing_deployment_condition{job="fabric-router-controller", type="Accepted", status="False", reason=~"PromotionRefused|NotAuthorized|RevisionNotFound"}[2m])
+            ) == 1
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "The node agent on {{ $labels.target_node }} will not activate {{ $labels.deployment }}'s promotion ({{ $labels.reason }})"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricroutingpromotionrefused"
+            description: >-
+              fabric-config-agent on {{ $labels.target_node }} has refused FabricRouterDeployment
+              {{ $labels.resource_namespace }}/{{ $labels.deployment }}'s active epoch for 15 minutes with reason
+              {{ $labels.reason }}: its release authorization does not cover it or has not started, or the
+              revision cannot be read. The node keeps running what it ran. The deployment's Accepted condition
+              names the release and revision.
+        # The controller refused to compile the router's latest inputs, so
+        # it keeps its last revision and nothing new reaches the node.
+        - alert: FabricRoutingRevisionRefused
+          expr: >-
+            max without (pod, instance, node) (
+              last_over_time(galactic_fabric_routing_router_accepted{job="fabric-router-controller"}[2m])
+            ) == 0
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Fabric router {{ $labels.router }} on {{ $labels.target_node }} does not compile ({{ $labels.reason }})"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricroutingrevisionrefused"
+            description: >-
+              fabric-router-controller has refused BGPRouter {{ $labels.resource_namespace }}/{{ $labels.router }}'s inputs
+              for 15 minutes with reason {{ $labels.reason }}, so no revision of the current inputs exists and the
+              router keeps running its last one. The router's Accepted condition names each problem.
+        # The leader could not read a kind from its cache, so that kind's
+        # series are missing and every alert on them looks healthy. A read
+        # just after the leader starts can time out while its cache syncs;
+        # ten minutes is well past that.
+        - alert: FabricRoutingCollectFailing
+          expr: >-
+            max without (pod, instance, node) (
+              last_over_time(galactic_fabric_routing_collect_success{job="fabric-router-controller"}[2m])
+            ) == 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "fabric-router-controller cannot read {{ $labels.kind }} for its fleet metrics"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricroutingcollectfailing"
+            description: >-
+              fabric-router-controller's leader has failed for 10 minutes to read {{ $labels.kind }} from its
+              cache, so their galactic_fabric_routing_* series are missing and the fabric-routing alerts that read
+              them cannot fire. The controller's log names the error.
+        - alert: FabricRouterControllerMetricsDown
+          expr: up{job="fabric-router-controller"} == 0
+          for: 5m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "fabric-router-controller metrics on {{ $labels.pod }} cannot be scraped"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricroutercontrollermetricsdown"
+            description: >-
+              Prometheus cannot reach fabric-router-controller's metrics port on {{ $labels.pod }} (9185). If that
+              pod leads, no fabric-routing alert can fire.
+    - name: galactic-router
+      rules:
+        - alert: GalacticRouterBMPStationDown
+          expr: galactic_router_bmp_station_up{job=~"galactic-router|galactic-router-rr"} == 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $labels.router }} on {{ $labels.node }} is not streaming to BMP collector {{ $labels.station }}"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticrouterbmpstationdown"
+            description: >-
+              galactic-router's BMP session to {{ $labels.station }} has been down for 10 minutes, or the station's
+              name does not resolve. Route history and Peer Down events for this router are not being recorded.
+        # vrf counts tenant VPC routes, plain counts egress shard and VIP routes.
+        # The router retries both as the underlay changes, so this fires only
+        # for routes still failing after 10 minutes of retries.
+        - alert: GalacticRouterRoutesNotInstalled
+          expr: galactic_router_route_install_failing{job=~"galactic-router|galactic-router-rr"} > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $value }} {{ $labels.kind }} routes on {{ $labels.node }} are not installed"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticrouterroutesnotinstalled"
+            description: >-
+              galactic-router on {{ $labels.node }} has failed for 10 minutes to install {{ $value }}
+              {{ $labels.kind }} routes it holds a best path for, so this node cannot reach those prefixes.
+              The router's "route install failed" log lines name each prefix and the error, usually a SID
+              with no route over an SRv6 uplink or an unresolved neighbor.
+        # galactic_router_peer_established is refreshed on every BGPRouter
+        # reconcile (30s), and exists only for peers the router's GoBGP runtime
+        # holds. A runtime that is down reads 0 for every peer it last held.
+        - alert: GalacticRouterPeerNotEstablished
+          expr: galactic_router_peer_established{job=~"galactic-router|galactic-router-rr"} == 0
+          for: 5m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $labels.router }} on {{ $labels.node }} has no Established session to {{ $labels.peer }}"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticrouterpeernotestablished"
+            description: >-
+              galactic-router's overlay BGP session from {{ $labels.router }} to {{ $labels.peer }} has not been
+              Established for 5 minutes. The router still has its other sessions, but has lost this peer's EVPN
+              routes and redundancy. The BGPPeer's status and events, and the router's "bgp peer state
+              transition" log lines, give the FSM state and the disconnect reason.
+        - alert: GalacticRouterNoPeersEstablished
+          expr: max by (job, node, router) (galactic_router_peer_established{job=~"galactic-router|galactic-router-rr"}) == 0
+          for: 5m
+          labels:
+            severity: critical
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $labels.router }} on {{ $labels.node }} has no Established BGP session"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticrouternopeersestablished"
+            description: >-
+              None of {{ $labels.router }}'s overlay BGP sessions has been Established for 5 minutes, which
+              supersedes GalacticRouterPeerNotEstablished for its peers. The router learns and advertises no
+              EVPN routes: a node's router loses reachability to and from other nodes' VPC prefixes as routes
+              are withdrawn, and a route reflector stops reflecting routes between its clients.
+        # The counter is driven by GoBGP's peer events, not the 30s status
+        # poll, so it counts sessions that drop and recover between polls.
+        - alert: GalacticRouterPeerFlapping
+          expr: increase(galactic_router_peer_session_drops_total{job=~"galactic-router|galactic-router-rr"}[15m]) >= 3
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "BGP session {{ $labels.router }} -> {{ $labels.peer }} on {{ $labels.node }} is flapping"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticrouterpeerflapping"
+            description: >-
+              The overlay BGP session from {{ $labels.router }} to {{ $labels.peer }} has left Established
+              {{ $value | printf "%.0f" }} times in 15 minutes. Each drop withdraws the peer's EVPN routes until
+              the session recovers. The router's "bgp peer state transition" log lines give each disconnect reason.
+        - alert: GalacticRouterNotReady
+          expr: galactic_router_ready{job=~"galactic-router|galactic-router-rr"} == 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "BGPRouter {{ $labels.router }} on {{ $labels.node }} is not Ready"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticrouternotready"
+            description: >-
+              BGPRouter {{ $labels.router }}'s Ready condition has not been True for 10 minutes: its GoBGP
+              runtime is not running, or galactic-router cannot build its desired configuration. The condition's
+              reason and message, and the ConfigApplied condition, say which.
+        - alert: GalacticServiceRouteProgrammingFailing
+          expr: sum without (operation, result) (increase(galactic_service_route_route_operations_total{job="galactic-router",result="error"}[10m])) > 0
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Private service routing on {{ $labels.node }} keeps failing"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticservicerouteprogrammingfailing"
+            description: >-
+              Private service routes have repeatedly failed to apply or remove on {{ $labels.node }}.
+              Consumers can lose access even when the router Pod is ready and policies are accepted.
+              Check the router's service policy errors, attachment host interfaces, and node programming acknowledgments.
+        - alert: GalacticServiceRouteNextHopUnresolved
+          expr: galactic_service_route_unresolved_next_hops{job="galactic-router"} > 0
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $value }} private service paths on {{ $labels.node }} have no consumer next hop"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticserviceroutenexthopunresolved"
+            description: >-
+              {{ $value }} private service paths on {{ $labels.node }} have no next hop for their consumer
+              attachment, because its PodSubnet is missing or of the other address family from the service.
+              They forward to the destination address instead, which IPv4 services and attachments with
+              several subnets cannot use. The router's "no consumer next hop" log lines name each attachment.
+        - alert: GalacticRouterMetricsDown
+          expr: up{job=~"galactic-router|galactic-router-rr"} == 0
+          for: 5m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $labels.job }} metrics on {{ $labels.node }} cannot be scraped"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticroutermetricsdown"
+            description: >-
+              Prometheus cannot reach galactic-router's metrics port on {{ $labels.node }} (9179), so no
+              galactic-router alert (BGP sessions, readiness, BMP, route installation) can fire for it.
+    # From each egress shard's galactic-nat (job galactic-nat, port 9182).
+    - name: galactic-nat
+      rules:
+        # Expired sessions keep their rows until the LRU evicts them, so a
+        # busy shard's table sits near full by design. Live sessions are lost
+        # only once the table is full and its least recently seen row is
+        # younger than the longest session timeout, 7440s for established
+        # TCP: the LRU is then evicting sessions that were still live.
+        - alert: GalacticNatSessionTableEvictingLive
+          expr: >-
+            sum by (node) (galactic_nat_conns{job="galactic-nat"})
+              / on (node) max by (node) (galactic_nat_conn_table_max_entries{job="galactic-nat"}) > 0.9
+            and on (node)
+            max by (node) (galactic_nat_conn_table_oldest_row_age_seconds{job="galactic-nat"}) < 7440
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "The NAT session table on {{ $labels.node }} is over 90% full and evicting live sessions"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticnatsessiontableevictinglive"
+            description: >-
+              The egress shard on {{ $labels.node }} has had its session table over 90% full for 15 minutes, with
+              its least recently used row younger than the 7440s established-TCP timeout. The table is evicting
+              idle sessions that have not expired, so tenants' long-lived connections through this shard break
+              when they next send. galactic_nat_sessions shows which family and protocol hold the table.
+        # A shard drops a new flow when it finds no free masquerade port (or
+        # Echo Identifier) for it. It probes only 8 of 28000 ports per
+        # destination address and port, so a lone drop can happen while ports
+        # remain free, and they grow more frequent as a destination fills:
+        # about 1 in 250 new flows at half full. Drops in every 10-minute
+        # window for 15 minutes mean a destination is full or close to it.
+        # The counter lives in a pinned map and outlives the process, so only
+        # its increase is read.
+        - alert: GalacticNatPortExhausted
+          expr: >-
+            sum by (node, reason) (
+              increase(galactic_nat_drops_total{job="galactic-nat", reason=~"nat(66|64)_pat_exhausted"}[10m])
+            ) > 0
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "The egress shard on {{ $labels.node }} is out of masquerade ports ({{ $labels.reason }})"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticnatportexhausted"
+            description: >-
+              The egress shard on {{ $labels.node }} has dropped new flows for want of a free masquerade port
+              ({{ $labels.reason }}) in every 10-minute window for 15 minutes, about {{ $value | humanize }} in the last
+              one. Each drop is a connection a tenant failed to open. Many flows to one destination address and
+              port fill its ports first.
+        # One NIC receive queue that has stopped delivering while it still
+        # discards (#673). The NIC drops these before the XDP datapath sees
+        # them, so galactic_nat_drops_total stays flat. Every flow hashed to
+        # the queue fails on every retry, and a BGP session on it expires its
+        # hold timer. A burst never empties a queue entirely, so this is
+        # unambiguous at any rate and however many of the interface's queues
+        # share it. Only drivers that count discards per queue report them,
+        # bnxt_en among them.
+        - alert: GalacticNatUplinkRxQueueStalled
+          expr: |
+            rate(galactic_nat_uplink_rx_queue_discards_total{job="galactic-nat"}[5m]) > 0
+            and
+            rate(galactic_nat_uplink_rx_queue_packets_total{job="galactic-nat"}[5m]) == 0
+          for: 10m
+          labels:
+            severity: critical
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Receive queue {{ $labels.queue }} of {{ $labels.interface }} on {{ $labels.node }} has stopped delivering"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticnatuplinkrxqueuestalled"
+            description: >-
+              Queue {{ $labels.queue }} of uplink {{ $labels.interface }} ({{ $labels.driver }}) has delivered nothing
+              for 10 minutes while discarding about {{ $value | humanize }} packets a second. Flows hashed to that
+              queue fail on every retry. Bouncing the interface clears it, once its bond partner is confirmed up.
+        # One NIC receive queue dropping a steady share of its traffic while it
+        # still delivers and most of the interface's queues do not. One heavy
+        # flow overrunning a ring looks the same for a few minutes and clears
+        # by itself, so the conditions must hold for 30 minutes: the queue
+        # drops over 1% of its packets while no more than half of the
+        # interface's queues drop that much (a burst spreads across queues, and
+        # a single-queue uplink is all of its own queues so it cannot fire),
+        # and delivers over 10 packets a second (so a handful of drops on an
+        # idle queue does not count). Idle queues count as queues of the
+        # interface.
+        - alert: GalacticNatUplinkRxQueueLossy
+          expr: |
+            (
+              rate(galactic_nat_uplink_rx_queue_discards_total{job="galactic-nat"}[5m])
+                /
+              (rate(galactic_nat_uplink_rx_queue_discards_total{job="galactic-nat"}[5m]) + rate(galactic_nat_uplink_rx_queue_packets_total{job="galactic-nat"}[5m]))
+            ) > 0.01
+            and on (node, interface)
+            (
+              count by (node, interface) (
+                (
+                  rate(galactic_nat_uplink_rx_queue_discards_total{job="galactic-nat"}[5m])
+                    /
+                  (rate(galactic_nat_uplink_rx_queue_discards_total{job="galactic-nat"}[5m]) + rate(galactic_nat_uplink_rx_queue_packets_total{job="galactic-nat"}[5m]))
+                ) > 0.01
+              )
+                <=
+              0.5 * count by (node, interface) (
+                (
+                  rate(galactic_nat_uplink_rx_queue_discards_total{job="galactic-nat"}[5m])
+                    /
+                  (rate(galactic_nat_uplink_rx_queue_discards_total{job="galactic-nat"}[5m]) + rate(galactic_nat_uplink_rx_queue_packets_total{job="galactic-nat"}[5m]))
+                )
+              )
+            )
+            and
+            rate(galactic_nat_uplink_rx_queue_packets_total{job="galactic-nat"}[5m]) > 10
+          for: 30m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Receive queue {{ $labels.queue }} of {{ $labels.interface }} on {{ $labels.node }} is losing packets"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticnatuplinkrxqueuelossy"
+            description: >-
+              Queue {{ $labels.queue }} of uplink {{ $labels.interface }} ({{ $labels.driver }}) has discarded
+              {{ $value | humanizePercentage }} of its packets for 30 minutes while no more than half of the
+              interface's queues have. Flows hashed to that queue are retrying. GalacticNatUplinkRxQueueStalled
+              fires if it stops delivering entirely.
+        # A shard that is turned on but holds no EgressShard identity claims no
+        # packet: tenants routed to it get no egress. Ten minutes covers a
+        # restart and the first reconcile.
+        - alert: GalacticNatNotProgrammed
+          expr: >-
+            galactic_nat_datapath_enabled{job="galactic-nat"} == 1
+            and on (node)
+            galactic_nat_programmed{job="galactic-nat"} == 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "The egress shard on {{ $labels.node }} is running but not programmed"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticnatnotprogrammed"
+            description: >-
+              galactic-nat on {{ $labels.node }} has been turned on for 10 minutes without an EgressShard identity
+              to translate with, so it claims no packet. Check that an EgressShard targets the node and what its
+              status conditions say.
+        # Traffic arriving on an uplink the datapath does not cover leaves
+        # untranslated: tenants whose flows hash onto that link have no egress.
+        - alert: GalacticNatUplinkUncovered
+          expr: galactic_nat_uplink_covered{job="galactic-nat"} == 0
+          for: 10m
+          labels:
+            severity: critical
+            service: galactic
+            team: connect
+          annotations:
+            summary: "The egress shard on {{ $labels.node }} does not translate on uplink {{ $labels.interface }}"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticnatuplinkuncovered"
+            description: >-
+              galactic-nat on {{ $labels.node }} has not covered uplink {{ $labels.interface }} for 10 minutes, so
+              packets arriving on it leave untranslated. The shard's log names why it cannot attach there.
+        # Drops of traffic the shard owned, as a share of what it translated.
+        # The no-session return reasons are left out: they are mostly
+        # unsolicited internet traffic and scans, which no tenant sent. Three
+        # of the reasons kept (redirect_failed, no_egress_ifindex,
+        # adjust_head_failed) fire on either leg, so the denominator is every
+        # translated packet, both directions. A healthy shard drops almost none, so 1% over
+        # 15 minutes is a real fault (exhausted ports, malformed encapsulation,
+        # an egress link it cannot send on) rather than a burst, and is already
+        # enough loss to cut a TCP flow's throughput sharply. The volume floor
+        # keeps a few drops on a nearly idle shard from firing it.
+        - alert: GalacticNatForwardDropRatio
+          expr: |
+            (
+              sum by (node) (rate(galactic_nat_drops_total{job="galactic-nat", reason=~"nat(66|64)_pat_exhausted|nat(66|64)_malformed_forward|redirect_failed|no_egress_ifindex|adjust_head_failed"}[10m]))
+                /
+              (
+                sum by (node) (rate(galactic_nat_drops_total{job="galactic-nat", reason=~"nat(66|64)_pat_exhausted|nat(66|64)_malformed_forward|redirect_failed|no_egress_ifindex|adjust_head_failed"}[10m]))
+                +
+                sum by (node) (rate(galactic_nat_packets_total{job="galactic-nat"}[10m]))
+              )
+            ) > 0.01
+            and on (node)
+            (
+              sum by (node) (rate(galactic_nat_drops_total{job="galactic-nat", reason=~"nat(66|64)_pat_exhausted|nat(66|64)_malformed_forward|redirect_failed|no_egress_ifindex|adjust_head_failed"}[10m]))
+              +
+              sum by (node) (rate(galactic_nat_packets_total{job="galactic-nat"}[10m]))
+            ) > 10
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "The egress shard on {{ $labels.node }} drops {{ $value | humanizePercentage }} of its traffic"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticnatforwarddropratio"
+            description: >-
+              galactic-nat on {{ $labels.node }} has dropped {{ $value | humanizePercentage }} of the packets it
+              owned, tenant traffic and replies to it, for 15 minutes. galactic_nat_drops_total by reason shows
+              which check refuses them.
+        # Compute nodes keep sending tenant traffic to this shard's SID, but the
+        # shard translates none of it outbound: the packets die between the
+        # fabric and the datapath (an uncovered uplink, a detached program, a
+        # dispatcher slot whose lease lapsed). Only hashed egress publishes the
+        # per-shard series this joins on.
+        - alert: GalacticNatNotTranslating
+          expr: |
+            max by (node, shard_sid) (galactic_nat_info{job="galactic-nat", shard_sid!=""})
+            and on (node)
+            sum by (node) (rate(galactic_nat_packets_total{job="galactic-nat", direction="outbound"}[5m])) == 0
+            and on (shard_sid)
+            sum by (shard_sid) (rate(galactic_cni_egress_shard_packets_total{job="galactic-cni"}[5m])) > 0.1
+          for: 10m
+          labels:
+            severity: critical
+            service: galactic
+            team: connect
+          annotations:
+            summary: "The egress shard on {{ $labels.node }} translates nothing while tenants send to it"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticnatnottranslating"
+            description: >-
+              Compute nodes have encapsulated tenant traffic toward {{ $labels.shard_sid }} for 10 minutes, but the
+              shard on {{ $labels.node }} translated none of it outbound. Check galactic_nat_uplink_covered,
+              galactic_nat_datapath_attached and the shard's XDP attachment.
+        # A claim needs a free port toward one destination address and port,
+        # and probes 8 of the range's candidates. With a share u of that
+        # destination's ports held, a new flow fails with probability about
+        # u^8: 0.4% at half full, 1.7% at 60%, 17% at 80%. Half full is the
+        # last point before GalacticNatPortExhausted's drops become routine,
+        # so this warns while new flows still almost always succeed.
+        - alert: GalacticNatPortsNearExhaustion
+          expr: >-
+            max by (node, family, address, proto) (galactic_nat_masquerade_destination_ports_max{job="galactic-nat"})
+              / on (node) group_left () max by (node) (galactic_nat_masquerade_port_range{job="galactic-nat"}) > 0.5
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Masquerade {{ $labels.proto }} ports on {{ $labels.address }} are {{ $value | humanizePercentage }} used toward one destination"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticnatportsnearexhaustion"
+            description: >-
+              The egress shard on {{ $labels.node }} holds {{ $value | humanizePercentage }} of the {{ $labels.proto }}
+              ports on {{ $labels.address }} toward a single destination for 10 minutes. New flows to that destination
+              start failing as this approaches 100%, with GalacticNatPortExhausted.
+        # The lease is renewed every 10s for 120s, so it survives 11 failed
+        # renewals in a row. More than two failures in every 5-minute window
+        # means renewals keep failing, well before the lease is at risk.
+        - alert: GalacticNatDispatchLeaseFailing
+          expr: >-
+            increase(galactic_nat_dispatch_lease_renewals_total{job="galactic-nat", result="error"}[5m]) > 2
+          for: 5m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "The egress shard on {{ $labels.node }} cannot renew its XDP dispatcher lease"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticnatdispatchleasefailing"
+            description: >-
+              galactic-nat on {{ $labels.node }} has failed to renew its {{ $labels.slot }} slot's lease in the XDP
+              dispatcher more than twice in every 5-minute window for 5 minutes. Once the lease expires the
+              dispatcher skips the slot and tenant traffic leaves untranslated. The shard's log names the error.
+        # No successful renewal in two minutes means the 120s lease has lapsed
+        # or is about to. Read from the renewal counter rather than the expiry
+        # timestamp, which would compare the node's clock with the evaluator's
+        # and page on skew alone; a two-minute window holds four samples at
+        # the 30s scrape, so jitter cannot empty it.
+        - alert: GalacticNatDispatchLeaseExpiring
+          expr: >-
+            changes(galactic_nat_dispatch_lease_renewals_total{job="galactic-nat", result="success"}[2m]) == 0
+          for: 0s
+          labels:
+            severity: critical
+            service: galactic
+            team: connect
+          annotations:
+            summary: "The egress shard's XDP dispatcher lease on {{ $labels.node }} has lapsed or is about to"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticnatdispatchleaseexpiring"
+            description: >-
+              galactic-nat on {{ $labels.node }} has not renewed its {{ $labels.slot }} slot lease for two minutes,
+              so the 120-second lease has lapsed or is about to. The dispatcher skips a lapsed slot, so the shard's
+              uplinks pass tenant traffic untranslated.
+        - alert: GalacticNatMetricsDown
+          expr: up{job="galactic-nat"} == 0
+          for: 5m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "galactic-nat metrics on {{ $labels.node }} cannot be scraped"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticnatmetricsdown"
+            description: >-
+              Prometheus cannot reach galactic-nat's metrics port on {{ $labels.node }} (9182), so no other
+              galactic-nat alert can fire for it.
+    # From galactic-cni (job galactic-cni, port 9180): its egress shard groups,
+    # one per translation class (nat66, or nat64:<prefix>), and its own
+    # control loop. A node in ordered mode with no group left publishes no
+    # pool series, so these rules key off galactic_cni_egress_mode and
+    # galactic_cni_egress_group_routes, which galactic-cni always exports,
+    # rather than read missing pool series as a healthy pool.
+    - name: galactic-cni-egress
+      rules:
+        # Routes on this node name a class's group, but no shard takes
+        # tenants: every candidate is unreachable from this node or draining,
+        # or the cluster has none left. Every tenant of that class on the
+        # node without a live pin has no egress. A node with no route on the
+        # group has nothing to egress, so an empty pool there is no outage:
+        # an edge node running a shard sees its own shard as local, never
+        # active, and has no tenant.
+        - alert: GalacticEgressPoolEmpty
+          expr: |
+            sum by (node, class) (galactic_cni_egress_pool_members{job="galactic-cni", state="active"}) == 0
+            and on (node, class)
+            sum by (node, class) (galactic_cni_egress_group_routes{job="galactic-cni"}) > 0
+          for: 2m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "No egress shard takes {{ $labels.class }} traffic from {{ $labels.node }}"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticegresspoolempty"
+            description: >-
+              No egress shard in {{ $labels.node }}'s {{ $labels.class }} group has taken new tenants for 2
+              minutes while routes on that node name the group, so new {{ $labels.class }} egress from that node
+              is dropped. galactic_cni_egress_pool_members shows whether its shards are unreachable (no route to their
+              SID over an SRv6 uplink) or draining.
+        # Fewer shards take tenants than the operator said the class should
+        # have, on a node with routes on the group. A NAT64 standby held out
+        # of the class while a primary serves it counts toward the minimum:
+        # it takes the class over as soon as no primary resolves, so a site
+        # with one primary and one standby still has its redundancy. A class
+        # with no eligible shard at all is GalacticEgressClassUnserved
+        # instead. A node with no route on the group is left out for the same
+        # reason as in GalacticEgressPoolEmpty: an edge node running a shard
+        # counts one shard fewer than the rest of the cluster, its own.
+        - alert: GalacticEgressPoolBelowMinimum
+          expr: |
+            sum by (node, class) (galactic_cni_egress_pool_members{job="galactic-cni", state=~"active|standby"})
+              < on (node) group_left max by (node) (galactic_cni_egress_pool_min_active{job="galactic-cni"})
+            and on (node, class)
+            sum by (node, class) (galactic_cni_egress_pool_members{job="galactic-cni", state=~"active|standby|draining|unreachable"}) > 0
+            and on (node, class)
+            max by (node, class) (galactic_cni_egress_pool_enabled{job="galactic-cni"}) == 1
+            and on (node, class)
+            sum by (node, class) (galactic_cni_egress_group_routes{job="galactic-cni"}) > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $labels.node }} has fewer active {{ $labels.class }} egress shards than the pool minimum"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticegresspoolbelowminimum"
+            description: >-
+              {{ $labels.node }} has had {{ $value }} active or standby {{ $labels.class }} egress shards for 10
+              minutes, below the GALACTIC_CNI_EGRESS_POOL_MIN_ACTIVE the cluster is configured for. The remaining
+              shards carry the metro's whole egress load for that class. galactic_cni_egress_pool_members shows
+              which shards are draining or unreachable.
+        # Every EgressShard in the cluster is ready but none can translate
+        # this class: none has a masquerade address in its family, or none
+        # translates this NAT64 prefix. galactic-cni then installs no route
+        # for the class, so its traffic has no egress.
+        - alert: GalacticEgressClassUnserved
+          expr: |
+            sum by (node, class) (galactic_cni_egress_pool_members{job="galactic-cni", state=~"active|standby|draining|unreachable|local"}) == 0
+            and on (node, class)
+            sum by (node, class) (galactic_cni_egress_pool_members{job="galactic-cni", state="ineligible"}) > 0
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "No egress shard can translate {{ $labels.class }} for {{ $labels.node }}"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticegressclassunserved"
+            description: >-
+              {{ $labels.node }} is configured for {{ $labels.class }} egress, but none of the cluster's
+              EgressShards can translate it: none has a masquerade address in that family, or none translates that
+              NAT64 prefix. galactic-cni logs the shards it kept out. Either give a shard that capability or remove
+              the prefix from GALACTIC_CNI_NAT64_PREFIX.
+        # usid_egress dropped tenant packets bound for a shard group: the
+        # group was empty or disabled, its Maglev table named a shard that
+        # was not alive, or the packet could not be parsed. Drops in every
+        # window for 10 minutes are not a passing rebuild.
+        - alert: GalacticEgressShardGroupDropping
+          expr: >-
+            sum by (node, result) (
+              increase(galactic_cni_egress_shard_selections_total{job="galactic-cni", result=~"group_empty|shard_dead|parse_failed"}[5m])
+            ) > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $labels.node }} is dropping tenant egress bound for a shard group ({{ $labels.result }})"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticegressshardgroupdropping"
+            description: >-
+              usid_egress on {{ $labels.node }} has dropped tenant packets bound for an egress shard group
+              ({{ $labels.result }}) in every 5-minute window for 10 minutes, about {{ $value | humanize }} in the
+              last one. group_empty means no shard takes tenants; shard_dead means the group was not rebuilt
+              after a shard became unreachable, which points at galactic-cni's egress sweep.
+        # Hashed mode is configured but galactic-cni has never listed the
+        # cluster's EgressShards: RBAC, the API server or the CRD is missing.
+        # Its groups keep whatever they last held, and a new node has none.
+        - alert: GalacticEgressShardWatchNotSynced
+          expr: |
+            max by (node) (galactic_cni_egress_mode{job="galactic-cni", mode="hashed"}) == 1
+            and on (node)
+            max by (node) (galactic_cni_egress_shard_watch_synced{job="galactic-cni"}) == 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "galactic-cni on {{ $labels.node }} cannot list EgressShards"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticegressshardwatchnotsynced"
+            description: >-
+              galactic-cni on {{ $labels.node }} runs hashed egress mode but its EgressShard watch has not listed
+              the cluster for 10 minutes. Its shard groups keep their last members, and a node that never
+              listed them has no group at all. Check galactic-cni's logs, its get/list/watch permission on
+              egressshards, and that the EgressShard CRD is installed.
+        # A sweep step keeps failing: publishing a group, reading or rewriting
+        # egress_route_table, listing EgressShards, or retiring groups. While
+        # it fails, membership and next hops go stale, and a move back to
+        # ordered mode does not finish.
+        - alert: GalacticEgressSweepFailing
+          expr: |
+            sum by (node, stage) (increase(galactic_cni_egress_sweep_errors_total{job="galactic-cni"}[10m])) > 0
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "galactic-cni's egress sweep on {{ $labels.node }} keeps failing at {{ $labels.stage }}"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticegresssweepfailing"
+            description: >-
+              galactic-cni on {{ $labels.node }} has failed its egress sweep at the {{ $labels.stage }} step in
+              every 10-minute window for 15 minutes. Shard group membership and next hops are going stale, and a
+              switch back to ordered mode leaves routes on the groups until it succeeds.
+        # A tap or host-side veth has had no VRF master for 10 minutes. Its
+        # VPC's VRF was deleted under it and galactic-cni's repair, which runs
+        # every 30 seconds, could not put it back: the VRF does not exist or
+        # re-enslaving keeps failing. The guest's traffic is routed in the
+        # main table, outside its VPC.
+        - alert: GalacticHostLinkMasterless
+          expr: |
+            max by (node) (galactic_cni_host_links_masterless{job="galactic-cni"}) > 0
+          for: 10m
+          labels:
+            severity: critical
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $value }} Galactic host link(s) on {{ $labels.node }} have no VRF master"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galactichostlinkmasterless"
+            description: >-
+              galactic-cni on {{ $labels.node }} has found {{ $value }} tap or host-side veth link(s) with no VRF
+              master for 10 minutes and could not re-enslave them. Their guests' traffic is routed outside their
+              VPC. galactic-cni's log names each link and whether its VPC's VRF exists.
+        - alert: GalacticCNIMetricsDown
+          expr: up{job="galactic-cni"} == 0
+          for: 5m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "galactic-cni metrics on {{ $labels.node }} cannot be scraped"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticcnimetricsdown"
+            description: >-
+              Prometheus cannot reach galactic-cni's metrics port on {{ $labels.node }} (9180), so no egress
+              shard group alert can fire for it.
+    # fabric-api: the looking glass's cell gateway and node sidecars. None of
+    # these fire merely because nobody ran a query: each is either a state
+    # the components report continuously (availability, credentials,
+    # certificate expiry, stale objects, scrapes) or a ratio over executions
+    # that actually happened.
+    - name: fabric-api
+      rules:
+        # A gateway with executions in flight that finished none for 10
+        # minutes is stuck: every execution is bounded by its 120s lifetime.
+        - alert: FabricAPIExecutionStalled
+          expr: >-
+            max by (namespace, pod) (fabric_api_gateway_executions_in_flight{job="fabric-api-gateway"}) > 0
+            unless on (namespace, pod)
+            sum by (namespace, pod) (increase(fabric_api_gateway_queries_total{job="fabric-api-gateway"}[10m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "fabric-api gateway {{ $labels.pod }} has executions in flight but completes none"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricapiexecutionstalled"
+            description: >-
+              {{ $labels.pod }} has had fabric queries executing for 20 minutes without finishing any, although each
+              is bounded by a 120 second lifetime. Looking-glass queries in this cell will end DeadlineExceeded at
+              NSO. Check the gateway's logs and its status-write metrics.
+        # The sidecar reports diagnostics unavailable while FRR is
+        # unreachable or at an unsupported version, or its certificate is
+        # missing. FRR itself may be fine; this is about the looking glass.
+        - alert: FabricAPINodeDiagnosticsUnavailable
+          expr: fabric_api_node_diagnostics_available{job="fabric-api-node"} == 0
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "fabric-api diagnostics are unavailable on {{ $labels.node }}"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricapinodediagnosticsunavailable"
+            description: >-
+              The fabric-api sidecar on {{ $labels.node }} has reported diagnostics unavailable for 15 minutes:
+              FRR's vty sockets are unreachable, FRR runs a release the sidecar has no parsers for, or its mTLS
+              certificate is missing. Queries record this node as failed. Its Info RPC and logs give the reason.
+        # Over at least five node calls in 30 minutes, more than half could
+        # not reach the node or timed out.
+        - alert: FabricAPINodeUnreachable
+          expr: >-
+            (
+              sum by (namespace, pod) (increase(fabric_api_gateway_node_outcomes_total{job="fabric-api-gateway",outcome=~"NodeUnreachable|Timeout"}[30m]))
+              /
+              sum by (namespace, pod) (increase(fabric_api_gateway_node_outcomes_total{job="fabric-api-gateway"}[30m]))
+            ) > 0.5
+            and on (namespace, pod)
+            sum by (namespace, pod) (increase(fabric_api_gateway_node_outcomes_total{job="fabric-api-gateway"}[30m])) >= 5
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "fabric-api gateway {{ $labels.pod }} cannot reach most node sidecars"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricapinodeunreachable"
+            description: >-
+              {{ $value | humanizePercentage }} of {{ $labels.pod }}'s node calls in the last 30 minutes failed to
+              connect or timed out. Check the sidecars' hostIP listener on port 9344, host firewall rules between
+              the gateway and the nodes, and certificate identities.
+        - alert: FabricAPIResultsOversized
+          expr: sum by (node) (increase(fabric_api_node_requests_total{job="fabric-api-node",outcome="ResponseTooLarge"}[1h])) >= 10
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "fabric-api on {{ $labels.node }} keeps refusing results as too large"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricapiresultsoversized"
+            description: >-
+              {{ $value | humanize }} queries on {{ $labels.node }} in the last hour failed with ResponseTooLarge:
+              FRR's answer exceeded the 4 MiB read cap or could not be shaped into the node's response budget.
+              Usually a routing table that grew past what the budgets were sized for.
+        - alert: FabricAPICleanupBacklog
+          expr: max by (namespace) (fabric_api_gateway_stale_objects{job="fabric-api-gateway"}) > 50
+          for: 1h
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $value }} expired FabricQuery objects are not being cleaned up"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricapicleanupbacklog"
+            description: >-
+              More than 50 FabricQuery objects in this cell have been past their expiration plus retention and
+              cleanup grace for an hour. Neither Karmada nor the fabric-api-janitor CronJob is deleting them;
+              check the CronJob's recent jobs and the federation's deletion propagation.
+        # Certificates last 24h and renew 8h before expiry, so less than 4h
+        # left means renewal has been failing for over 4h.
+        - alert: FabricAPICertificateRenewalFailing
+          expr: (fabric_api_certificate_expiry_timestamp_seconds{job=~"fabric-api-node|fabric-api-gateway"} - time()) < 4 * 3600
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "fabric-api certificate on {{ $labels.pod }} expires in under 4 hours"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricapicertificaterenewalfailing"
+            description: >-
+              The mTLS certificate {{ $labels.pod }} has loaded expires in {{ $value | humanizeDuration }} and has not
+              been renewed. When it expires the looking glass fails closed for this pod; routing is unaffected.
+              Check cert-manager csi-driver and the cell's fabric-api Issuer.
+        - alert: FabricAPICredentialsMissing
+          expr: fabric_api_credentials_loaded{job=~"fabric-api-node|fabric-api-gateway"} == 0
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "fabric-api on {{ $labels.pod }} has no valid mTLS credentials"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricapicredentialsmissing"
+            description: >-
+              {{ $labels.pod }} has had no loadable certificate, key and trust bundle for 15 minutes, so every
+              fabric-api call to or from it fails. Check the csi-driver volume, the Issuer and the pod's logs.
+        # The sidecar's search index follows bgpd's Loc-RIB over BMP; while
+        # it is unsynced, AS-path and community searches are refused. Only a
+        # node whose index has held routes can fire, so a node whose frr.conf
+        # has no fabric-api BMP target never does.
+        - alert: FabricAPISearchIndexUnsynced
+          expr: >-
+            fabric_api_node_search_index_synced{job="fabric-api-node"} == 0
+            and on (node)
+            max by (node) (fabric_api_node_search_index_routes{job="fabric-api-node"}) > 0
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "fabric-api search index on {{ $labels.node }} is not following bgpd"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricapisearchindexunsynced"
+            description: >-
+              The fabric-api sidecar on {{ $labels.node }} holds routes but has not been in sync with bgpd's
+              Loc-RIB for 15 minutes, so its AS-path and community searches are refused. bgpd's BMP session to
+              the sidecar (bmp targets fabric-api, 127.0.0.1:9348) is down or has not completed its initial table.
+        - alert: FabricAPIMetricsDown
+          expr: up{job=~"fabric-api-node|fabric-api-gateway"} == 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $labels.job }} metrics on {{ $labels.pod }} cannot be scraped"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricapimetricsdown"
+            description: >-
+              Prometheus cannot scrape {{ $labels.job }} on {{ $labels.pod }}, so the other fabric-api alerts cannot
+              fire for it.
+        # The leader's aggregate limiter admits nothing during its 125 s
+        # recovery hold after a start, failover or failed Lease read; ten
+        # minutes without a ready replica is no ordinary hold. The series
+        # exist only on gateways run with --aggregate-budgets, and the max
+        # over replicas keeps a leader change from resetting the alert.
+        - alert: FabricAPILimiterUnavailable
+          expr: >-
+            max without (pod, instance, state) (fabric_api_gateway_limiter_state{job="fabric-api-gateway",state="ready"}) == 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "fabric-api's aggregate limiter in {{ $labels.namespace }} has admitted nothing for 10 minutes"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricapilimiterunavailable"
+            description: >-
+              No fabric-api gateway replica in {{ $labels.namespace }} has had a ready aggregate limiter for 10
+              minutes, so every probe in the cell, operator, FabricQuery and Looking Glass alike, is refused with
+              LimiterUnavailable; route lookups and BGP summaries are unaffected. The leader cannot read its
+              election Lease, keeps losing the election, or its clock is unsynchronised
+              (fabric_api_gateway_clock_synchronized). Check the leader's logs and Lease.
+        # The limiter and each node's permit check trust the clock only while
+        # the kernel reports it synchronised within 500 ms. The gauges exist
+        # only where that trust is in use: a gateway with --aggregate-budgets
+        # and a node with --probe-permits.
+        - alert: FabricAPIClockUnsynchronized
+          expr: >-
+            fabric_api_gateway_clock_synchronized{job="fabric-api-gateway"} == 0
+            or
+            fabric_api_node_clock_synchronized{job="fabric-api-node"} == 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "fabric-api on {{ $labels.pod }} runs on an unsynchronised clock"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricapiclockunsynchronized"
+            description: >-
+              The kernel clock under {{ $labels.pod }} has not been synchronised within 500 ms for 10 minutes. A
+              gateway on it admits no probe and no Looking Glass request; a node on it refuses every probe permit.
+              Check the host's time daemon (chrony, ntpd, systemd-timesyncd or Talos timed).
+        # More than half of at least 20 Looking Glass requests in 30 minutes
+        # were refused by a budget, a queue or the limiter. Throttling is the
+        # limits working; sustained throttling means the cell's limits or the
+        # service's own admission need attention. Disabled or idle cells never
+        # fire.
+        - alert: FabricAPIServiceThrottled
+          expr: >-
+            (
+              sum without (pod, instance, operation, reason) (increase(fabric_api_gateway_service_requests_total{job="fabric-api-gateway",reason=~"Throttled|QueueFull|LimiterUnavailable"}[30m]))
+              /
+              sum without (pod, instance, operation, reason) (increase(fabric_api_gateway_service_requests_total{job="fabric-api-gateway"}[30m]))
+            ) > 0.5
+            and
+            sum without (pod, instance, operation, reason) (increase(fabric_api_gateway_service_requests_total{job="fabric-api-gateway"}[30m])) >= 20
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Most Looking Glass requests in {{ $labels.namespace }} are refused by the cell's limits"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricapiservicethrottled"
+            description: >-
+              {{ $value | humanizePercentage }} of Looking Glass requests in {{ $labels.namespace }} in the last 30
+              minutes were refused with Throttled, QueueFull or LimiterUnavailable. fabric_api_gateway_admission_refusals_total
+              names the scope (cell, project, destination or queue) that refused them.
+        # More than half of at least 10 Looking Glass requests that reached
+        # execution in 30 minutes produced no router result: every selected
+        # router failed, none was selectable, or the leader lost the election.
+        - alert: FabricAPIServiceExecutionFailing
+          expr: >-
+            (
+              sum without (pod, instance, operation, reason) (increase(fabric_api_gateway_service_requests_total{job="fabric-api-gateway",reason=~"ExecutionFailed|NoNodesAvailable|OwnershipLost|Internal"}[30m]))
+              /
+              sum without (pod, instance, operation, reason) (increase(fabric_api_gateway_service_requests_total{job="fabric-api-gateway",reason=~"Succeeded|PartialResults|ExecutionFailed|NoNodesAvailable|OwnershipLost|Internal"}[30m]))
+            ) > 0.5
+            and
+            sum without (pod, instance, operation, reason) (increase(fabric_api_gateway_service_requests_total{job="fabric-api-gateway",reason=~"Succeeded|PartialResults|ExecutionFailed|NoNodesAvailable|OwnershipLost|Internal"}[30m])) >= 10
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Most Looking Glass requests in {{ $labels.namespace }} return no router result"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricapiserviceexecutionfailing"
+            description: >-
+              {{ $value | humanizePercentage }} of the Looking Glass requests {{ $labels.namespace }} executed in the
+              last 30 minutes ended ExecutionFailed, NoNodesAvailable, OwnershipLost or Internal.
+              fabric_api_gateway_service_router_outcomes_total gives each router's failure or omission reason.
+    # The Galactic Edge foundation: galactic-controller --edge (job
+    # galactic-controller, port 9184) exports attachment, route and service
+    # state from every replica's cache, so the state rules take the max over
+    # replicas; galactic-edge (job galactic-edge, port 9186) exports each
+    # node's gates, lost scopes and cleanup failures. A refused admission is a
+    # tenant or provider decision and alerts nothing; these rules fire on
+    # what the foundation itself has stopped doing. docs/edge/troubleshooting.md
+    # in this repository walks each stage.
+    - name: galactic-edge
+      rules:
+        # Admitted and allocated, but not programmed on its node.
+        - alert: GalacticEdgeAttachmentNotProgrammed
+          expr: >-
+            max by (edge_provider, reason) (galactic_edge_foundation_attachments{job="galactic-controller",state="Programming"}) > 0
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Edge attachments of {{ $labels.edge_provider }} are not programmed ({{ $labels.reason }})"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticedgeattachmentnotprogrammed"
+            description: >-
+              {{ $value }} attachments of provider {{ $labels.edge_provider }} have been admitted and allocated for 15
+              minutes without their node programming them, reason {{ $labels.reason }}. Their providers have no
+              tenant connectivity. The Programming Warning Events on the attachments name the node, pod and error.
+        # A service whose traffic policy does not resolve leaves its
+        # attachments forwarding nothing but neighbor discovery.
+        - alert: GalacticEdgeServicePolicyUnresolved
+          expr: >-
+            max by (edge_provider, reason) (galactic_edge_foundation_services{job="galactic-controller",policy="Unresolved"}) > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Edge services of {{ $labels.edge_provider }} have no resolvable traffic policy"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticedgeservicepolicyunresolved"
+            description: >-
+              {{ $value }} EdgeServices of provider {{ $labels.edge_provider }} have reported TrafficPolicyResolved
+              False ({{ $labels.reason }}) for 10 minutes. Their attachments carry nothing but neighbor discovery.
+              The Policy Warning Event on each service names the missing or invalid policy.
+        # Another writer took a VPC scope from this process: it no longer
+        # programs or releases anything there until it restarts.
+        - alert: GalacticEdgeScopeLost
+          expr: galactic_edge_foundation_scopes_lost{job="galactic-edge"} > 0
+          for: 5m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "galactic-edge on {{ $labels.node }} lost {{ $value }} VPC ownership scopes"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticedgescopelost"
+            description: >-
+              Another writer has taken {{ $value }} VPC scopes from galactic-edge on {{ $labels.node }}, which no
+              longer programs or releases attachments in them. Its scope-ownership health check fails, so the
+              kubelet restarts it; this alert means the restart has not resolved it.
+        # Releases and gate sweeps that keep failing leave host state behind.
+        - alert: GalacticEdgeCleanupFailing
+          expr: increase(galactic_edge_foundation_cleanup_failures_total{job="galactic-edge"}[15m]) > 2
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "galactic-edge on {{ $labels.node }} keeps failing to release host state"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticedgecleanupfailing"
+            description: >-
+              galactic-edge on {{ $labels.node }} has failed more than twice in every 15-minute window for 15 minutes
+              to release an attachment's host state or sweep expired gates. Deleted attachments stay held by their
+              finalizer and their addresses stay allocated. The agent's log names the error.
+        # Checked on every node, so a bad --mtu shows before an attachment is
+        # refused for it. A limit galactic-cni has not set turns the check off.
+        - alert: GalacticEdgeMTUExceedsUnderlay
+          expr: >-
+            galactic_edge_foundation_mtu_bytes{job="galactic-edge"}
+              > (galactic_edge_foundation_encap_limit_bytes{job="galactic-edge"} > 0)
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "galactic-edge on {{ $labels.node }} has an attachment MTU over its underlay ceiling"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticedgemtuexceedsunderlay"
+            description: >-
+              galactic-edge on {{ $labels.node }} gives attachment links an MTU of {{ $value }}, more than the largest
+              packet the fabric underlay carries once encapsulated. It refuses every attachment on the node with
+              reason MTUExceedsUnderlay. galactic_edge_foundation_encap_limit_bytes gives the limit.
+        - alert: GalacticEdgeMetricsDown
+          expr: up{job=~"galactic-edge|galactic-controller"} == 0
+          for: 5m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $labels.job }} metrics on {{ $labels.pod }} cannot be scraped"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticedgemetricsdown"
+            description: >-
+              Prometheus cannot scrape {{ $labels.job }} on {{ $labels.pod }}, so the other Galactic Edge alerts
+              cannot fire for it.
+    # The MASQUE connector's provider pods (job masque-provider, port 9188):
+    # the CONNECT-IP server's galactic_connectip_* and the adapter's
+    # galactic_masque_*. Every rule is per pod, since each pod is one provider
+    # instance with its own Lease. A request the client or its grant gets
+    # wrong (bad_request, unauthenticated, forbidden, invalid_grant, busy) is
+    # not the provider's failure and alerts nothing. The runbooks are in
+    # docs/edge/troubleshooting.md in this repository.
+    - name: masque-provider
+      rules:
+        # More than a quarter of at least 10 requests in 30 minutes failed on
+        # the provider's side: refused as unavailable (authority, attachment,
+        # route or replacement failure) or backend_unavailable, or ended by a
+        # device error or a failed setup after being accepted.
+        - alert: GalacticMasqueRequestsFailing
+          expr: >-
+            (
+              sum without (instance, transport, outcome, cause) (
+                increase(galactic_connectip_requests_total{job="masque-provider",outcome=~"unavailable|backend_unavailable"}[30m])
+                or
+                increase(galactic_connectip_tunnel_ends_total{job="masque-provider",cause=~"backend_error|setup_failed"}[30m])
+              )
+              /
+              sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome!="bad_request"}[30m]))
+            ) > 0.25
+            and
+            sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome!="bad_request"}[30m])) >= 10
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "MASQUE provider {{ $labels.pod }} fails a large share of CONNECT-IP requests"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasquerequestsfailing"
+            description: >-
+              {{ $value | humanizePercentage }} of the CONNECT-IP requests {{ $labels.pod }} answered in the last 30
+              minutes failed on the provider's side: refused as unavailable or backend_unavailable, or ended by a
+              backend_error or setup_failed. galactic_masque_admissions_total by outcome names the stage that refused
+              them (authorizer_failed, attachment_failed, route_refused, route_failed or replace_failed).
+        # Route claims that core refuses or does not accept in time leave the
+        # connector without its /96. A refusal is for good (a prefix
+        # conflict), so a connector retrying it keeps counting.
+        - alert: GalacticMasqueRouteClaimsFailing
+          expr: increase(galactic_masque_route_claims_total{job="masque-provider",outcome=~"refused|failed"}[15m]) > 2
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "MASQUE provider {{ $labels.pod }} keeps failing connector route claims ({{ $labels.outcome }})"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasquerouteclaimsfailing"
+            description: >-
+              {{ $labels.pod }} has had more than two connector /96 route claims {{ $labels.outcome }} in every
+              15-minute window for 15 minutes. refused means core refuses the prefix for good, usually because
+              another forwarder holds it; failed means core did not accept the claim in time. The connectors
+              behind them cannot be admitted. The adapter's admission refused log lines name the route.
+        # A pod without a valid instance Lease admits nothing and fails its
+        # readiness, so the Service sends it no new clients.
+        - alert: GalacticMasqueLeaseNotHeld
+          expr: galactic_masque_lease_held{job="masque-provider"} == 0
+          for: 5m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "MASQUE provider {{ $labels.pod }} holds no instance Lease"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueleasenotheld"
+            description: >-
+              {{ $labels.pod }} has held no valid instance Lease for 5 minutes. It refuses every request with
+              no_lease and is not ready. If no other provider pod holds its Lease, the MASQUE service in
+              {{ $labels.namespace }} admits no connector. The pod's lease log lines give the error.
+        # Every loss ends all of the pod's requests at once. A pod that keeps
+        # reacquiring its Lease never trips the rule above.
+        - alert: GalacticMasqueLeaseLost
+          expr: increase(galactic_masque_lease_losses_total{job="masque-provider"}[1h]) > 1
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "MASQUE provider {{ $labels.pod }} keeps losing its instance Lease"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueleaselost"
+            description: >-
+              {{ $labels.pod }} lost its instance Lease {{ $value | humanize }} times in the last hour. Each loss
+              ended every request on the pod with lease_lost, and their connectors had to reconnect. The pod's
+              lease renewal failed log lines give the error.
+        # More than a quarter of at least 10 requests that reached the HTTP/3
+        # path probe in 30 minutes could not carry a 1280-byte inner packet,
+        # whether refused at admission (mtu) or ended later (path_mtu). One
+        # client's network rarely does this to a quarter of the pod's
+        # requests; something in front of the pod is cutting the path MTU.
+        - alert: GalacticMasquePathMTUTooSmall
+          expr: >-
+            (
+              sum without (instance, transport, outcome, cause) (
+                increase(galactic_connectip_requests_total{job="masque-provider",outcome="mtu"}[30m])
+                or
+                increase(galactic_connectip_tunnel_ends_total{job="masque-provider",cause="path_mtu"}[30m])
+              )
+              /
+              sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome=~"accepted|mtu"}[30m]))
+            ) > 0.25
+            and
+            sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome=~"accepted|mtu"}[30m])) >= 10
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "MASQUE provider {{ $labels.pod }} sees paths too small for 1280-byte packets"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasquepathmtutoosmall"
+            description: >-
+              In the last 30 minutes, the HTTP/3 path of {{ $value | humanizePercentage }} of the requests
+              {{ $labels.pod }} accepted or probed could not carry a 1280-byte inner packet: refused with mtu or
+              ended with path_mtu. Check the MTU of every hop in front of the pod, such as the load balancer and
+              the node's uplink. Clients can fall back to HTTP/2.
+        - alert: GalacticMasqueMetricsDown
+          expr: up{job="masque-provider"} == 0
+          for: 5m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "masque-provider metrics on {{ $labels.pod }} cannot be scraped"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasquemetricsdown"
+            description: >-
+              Prometheus cannot scrape masque-provider on {{ $labels.pod }}, so the other MASQUE alerts cannot fire
+              for it.
+    # Running instances whose VPC attachment their pod or the data plane does
+    # not hold. galactic-controller --role=cell follows every Running pod of a
+    # compute Instance to its VPCAttachments and checks that the pod's Multus
+    # network-status lists each one and that it is Programmed on the pod's
+    # node. A pod that started on the cluster's default network without
+    # Multus, such as during a node boot, can be Ready while it has no VPC
+    # connectivity; only this comparison sees it.
+    # Every replica exports the state, so the rules aggregate with max.
+    - name: galactic-vpc-attachments
+      rules:
+        - alert: GalacticInstanceAttachmentNotProgrammed
+          expr: >-
+            max by (instance_namespace, compute_instance, interface, vpc, attachment, instance_node, location, reason)
+            (galactic_vpc_instance_interface_unprogrammed{job="galactic-controller"}) > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Instance {{ $labels.instance_namespace }}/{{ $labels.compute_instance }} runs without its {{ $labels.interface }} VPC attachment"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticinstanceattachmentnotprogrammed"
+            description: >-
+              Instance {{ $labels.instance_namespace }}/{{ $labels.compute_instance }} in location
+              {{ $labels.location }} has been Running on {{ $labels.instance_node }} for 10 minutes without
+              interface {{ $labels.interface }}: VPC "{{ $labels.vpc }}", attachment "{{ $labels.attachment }}",
+              reason {{ $labels.reason }}. The interface has no VPC connectivity. PodNotAttached means the pod's
+              Multus network-status does not list the attachment, which a pod started on the default network
+              without Multus leaves; recreating the pod attaches it again. AwaitingDataPlane and NodeMismatch mean
+              the data plane has not advertised it from the pod's node. InterfaceUnbound and AttachmentMissing mean
+              the control plane never finished preparing it.
+        - alert: GalacticInstanceAttachmentStateIncomplete
+          expr: >-
+            max by (pod) (galactic_vpc_instance_interfaces_collect_errors{job="galactic-controller"}) > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "galactic-controller on {{ $labels.pod }} cannot read instance attachment state"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticinstanceattachmentstateincomplete"
+            description: >-
+              galactic-controller on {{ $labels.pod }} has failed for 10 minutes to list {{ $value }} of the kinds
+              it compares (Pods, Instances, NetworkInterfaces and VPCAttachments). It exports no per-interface
+              state meanwhile, so GalacticInstanceAttachmentNotProgrammed cannot fire from it. Its log names the
+              failing list, which is usually missing RBAC or a CRD that is not installed.
+        # Evaluate this rule only where galactic-controller --role=cell runs:
+        # elsewhere the series is always absent.
+        - alert: GalacticInstanceAttachmentStateAbsent
+          expr: >-
+            absent(galactic_vpc_instance_interfaces_collect_errors{job="galactic-controller"})
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "No galactic-controller exports instance attachment state"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticinstanceattachmentstateabsent"
+            description: >-
+              No galactic-controller replica has exported galactic_vpc_instance_interfaces_collect_errors for 15
+              minutes. The controller is not running, is not scraped, or runs a release without the instance
+              attachment comparison. GalacticInstanceAttachmentNotProgrammed cannot fire until it returns.

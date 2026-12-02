@@ -75,10 +75,11 @@ func NextInterval() time.Duration {
 }
 
 // MinDelayBetweenRAs and MaxRADelayTime are the fixed protocol constants
-// governing solicited replies: no more than one advertisement within
-// MinDelayBetweenRAs of the last one sent, solicited or not, and a random delay
-// in [0, MaxRADelayTime) before replying, so several solicitations arriving
-// together do not each provoke a synchronized reply.
+// governing solicited replies: multicast advertisements are separated by at
+// least MinDelayBetweenRAs, and a reply waits a random delay in
+// [0, MaxRADelayTime), so several solicitations arriving together do not each
+// provoke a synchronized reply. A unicast reply is not subject to the
+// multicast spacing requirement.
 //
 // Vars rather than consts so tests can shrink them; unlike the intervals above,
 // the RFC does not intend these to be tunable in production.
@@ -86,6 +87,27 @@ var (
 	MinDelayBetweenRAs = 3 * time.Second
 	MaxRADelayTime     = 500 * time.Millisecond
 )
+
+// MaxInitialRtrAdvertisements is how many advertisements an actor sends
+// MinDelayBetweenRAs apart when it starts, before falling back to the jittered
+// NextInterval schedule. RFC 4861 section 6.2.4 allows up to three, at intervals
+// of at most 16 seconds.
+//
+// A guest learns its default route only from an RA, and one that solicited
+// before the actor was listening has lost that solicitation, so the first
+// advertisement goes out the moment the actor starts and the burst covers a
+// guest whose network stack was not yet up to receive it. A solicited reply
+// counts toward the burst, as the RFC permits.
+const MaxInitialRtrAdvertisements = 3
+
+// nextUnsolicitedDelay returns the delay before the next unsolicited RA, given
+// how many advertisements this actor has sent so far.
+func nextUnsolicitedDelay(sent int) time.Duration {
+	if sent < MaxInitialRtrAdvertisements {
+		return MinDelayBetweenRAs
+	}
+	return NextInterval()
+}
 
 // nextResponseDelay returns a random delay in [0, MaxRADelayTime) to wait
 // before replying to a Router Solicitation.
@@ -131,7 +153,7 @@ func SendRouterAdvertisement(iface string, mtu int) error {
 		return fmt.Errorf("look up interface %q: %w", iface, err)
 	}
 
-	conn, _, err := ndp.Listen(ifi, ndp.LinkLocal)
+	conn, _, err := ndp.Listen(indexZoned(ifi), ndp.LinkLocal)
 	if err != nil {
 		return fmt.Errorf("open NDP connection on %q: %w", iface, err)
 	}

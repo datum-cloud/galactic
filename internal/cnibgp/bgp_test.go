@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"maps"
 	"net"
-	"net/netip"
 	"os"
 	"reflect"
 	"strings"
@@ -27,16 +26,16 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/cni/veth"
 	"go.datum.net/galactic/internal/cniipam"
 	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/crdnames"
 	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
+	"go.datum.net/galactic/internal/plumbing/ebpf/attachreg"
 	"go.datum.net/galactic/internal/plumbing/ebpf/uformat"
-	"go.datum.net/galactic/internal/plumbing/ebpf/usidmap"
 	"go.datum.net/galactic/internal/plumbing/srv6"
 	"go.datum.net/galactic/internal/plumbing/vrf"
-	bgpv1alpha1 "go.datum.net/network/api/v1alpha1"
 )
 
 const (
@@ -180,85 +179,55 @@ func TestAllocateArgument(t *testing.T) {
 	})
 }
 
-// ---- checkArgumentCollision -------------------------------------------------
+// ---- argumentHolder ---------------------------------------------------------
 
-func TestCheckArgumentCollision(t *testing.T) {
+func TestArgumentHolder(t *testing.T) {
 	const (
+		self       = "this-att"
 		namespace  = "default"
 		routerName = "router-a"
 		vrfID      = int32(42)
 	)
-
-	t.Run("no collision when no other instance shares the VRFID", func(t *testing.T) {
-		other := vrfInstanceForRouter("other-att", namespace, routerName, vrfID+1)
-		k8s := fakeClient(other)
-		if err := checkArgumentCollision(context.Background(), k8s, namespace, routerName, "this-att", vrfID); err != nil {
-			t.Errorf("checkArgumentCollision() = %v, want nil", err)
-		}
-	})
-
-	t.Run("detects collision when the other name sorts before this one", func(t *testing.T) {
-		colliding := vrfInstanceForRouter("aaa-att", namespace, routerName, vrfID)
-		k8s := fakeClient(colliding)
-		if err := checkArgumentCollision(context.Background(), k8s, namespace, routerName, "zzz-att", vrfID); err == nil {
-			t.Error("checkArgumentCollision() = nil, want a collision error")
-		}
-	})
-
-	t.Run("detects collision when the other name sorts after this one", func(t *testing.T) {
-		colliding := vrfInstanceForRouter("zzz-att", namespace, routerName, vrfID)
-		k8s := fakeClient(colliding)
-		if err := checkArgumentCollision(context.Background(), k8s, namespace, routerName, "aaa-att", vrfID); err == nil {
-			t.Error("checkArgumentCollision() = nil, want a collision error")
-		}
-	})
-
-	t.Run("ignores a same-VRFID instance under a different router", func(t *testing.T) {
-		differentRouter := vrfInstanceForRouter("other-router-att", namespace, "other-router", vrfID)
-		k8s := fakeClient(differentRouter)
-		if err := checkArgumentCollision(context.Background(), k8s, namespace, routerName, "this-att", vrfID); err != nil {
-			t.Errorf("checkArgumentCollision() = %v, want nil", err)
-		}
-	})
-
-	t.Run("ignores this instance's own entry", func(t *testing.T) {
-		self := vrfInstanceForRouter("this-att", namespace, routerName, vrfID)
-		k8s := fakeClient(self)
-		if err := checkArgumentCollision(context.Background(), k8s, namespace, routerName, "this-att", vrfID); err != nil {
-			t.Errorf("checkArgumentCollision() = %v, want nil", err)
-		}
-	})
-}
-
-// ---- egressKindForInterfaceType --------------------------------------------
-
-func TestEgressKindForInterfaceType(t *testing.T) {
 	tests := []struct {
-		name    string
-		iface   string
-		want    uint32
-		wantErr bool
+		name     string
+		existing *bgpv1alpha1.BGPVRFInstance
+		self     string
+		want     string
 	}{
-		{name: "veth maps to EgressKindVeth", iface: ifaceTypeVeth, want: usidmap.EgressKindVeth},
-		{name: "tap maps to EgressKindTap", iface: ifaceTypeTap, want: usidmap.EgressKindTap},
-		{name: "empty type errors", iface: "", wantErr: true},
-		{name: "unknown type errors", iface: "bogus", wantErr: true},
+		{
+			name:     "no holder when no other instance shares the VRFID",
+			existing: vrfInstanceForRouter("other-att", namespace, routerName, vrfID+1),
+			self:     self,
+		},
+		{
+			name:     "finds a holder whose name sorts before this one",
+			existing: vrfInstanceForRouter("aaa-att", namespace, routerName, vrfID),
+			self:     "zzz-att",
+			want:     "aaa-att",
+		},
+		{
+			name:     "finds a holder whose name sorts after this one",
+			existing: vrfInstanceForRouter("zzz-att", namespace, routerName, vrfID),
+			self:     "aaa-att",
+			want:     "zzz-att",
+		},
+		{
+			name:     "ignores a same-VRFID instance under a different router",
+			existing: vrfInstanceForRouter("other-router-att", namespace, "other-router", vrfID),
+			self:     self,
+		},
+		{
+			name:     "ignores this instance's own entry",
+			existing: vrfInstanceForRouter(self, namespace, routerName, vrfID),
+			self:     self,
+		},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := egressKindForInterfaceType(tt.iface)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("egressKindForInterfaceType(%q) error = nil, want error", tt.iface)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("egressKindForInterfaceType(%q) unexpected error: %v", tt.iface, err)
-			}
-			if got != tt.want {
-				t.Errorf("egressKindForInterfaceType(%q) = %d, want %d", tt.iface, got, tt.want)
+			k8s := fakeClient(tt.existing)
+			holder, err := argumentHolder(context.Background(), k8s, namespace, routerName, tt.self, vrfID)
+			if err != nil || holder != tt.want {
+				t.Errorf("argumentHolder() = %q, %v; want %q", holder, err, tt.want)
 			}
 		})
 	}
@@ -313,7 +282,10 @@ func TestIPAMAdvertisementPrefixesIPv4Only(t *testing.T) {
 
 func TestIPAMAdvertisementPrefixesDualStack(t *testing.T) {
 	ipv6Subnet := mustParseCIDR(t, "fd00:10:ff01::1234/96")
-	res := &cniipam.IPAMResult{IPv6Subnet: ipv6Subnet, IPv4Address: net.ParseIP("10.128.0.5")}
+	res := &cniipam.IPAMResult{
+		IPv6Subnet: ipv6Subnet, IPv4Address: net.ParseIP("10.128.0.5"),
+		IPv6Gateway: net.ParseIP("fd00:10:ff01::1"), IPv4Gateway: net.ParseIP("10.128.0.1"),
+	}
 
 	prefixes, gotIPv6Subnet, gotIPv4Addr := ipamAdvertisementPrefixes(res)
 
@@ -325,6 +297,51 @@ func TestIPAMAdvertisementPrefixesDualStack(t *testing.T) {
 	}
 	if len(prefixes) != 2 || prefixes[0] != ipv6Subnet.String() || prefixes[1] != "10.128.0.5/32" {
 		t.Errorf("prefixes = %v, want [%q, \"10.128.0.5/32\"]", prefixes, ipv6Subnet.String())
+	}
+}
+
+func TestLocalEgressPrefixes(t *testing.T) {
+	const ipv4Prefix = "10.128.0.5/32"
+	subnet := mustParseCIDR(t, "fd20:0:9::1:0:0/96")
+	gateway := net.ParseIP("fd20:0:9::1")
+	if subnet.Contains(gateway) {
+		t.Fatal("regression fixture must have a gateway outside the guest subnet")
+	}
+	tests := []struct {
+		name string
+		res  *cniipam.IPAMResult
+		want []string
+	}{
+		{name: "nil allocation"},
+		{name: "empty allocation", res: &cniipam.IPAMResult{}},
+		{
+			name: "no gateways", res: &cniipam.IPAMResult{IPv6Subnet: subnet, IPv4Address: net.ParseIP("10.128.0.5")},
+			want: []string{subnet.String(), ipv4Prefix},
+		},
+		{
+			name: "IPv6 gateway outside subnet", res: &cniipam.IPAMResult{IPv6Subnet: subnet, IPv6Gateway: gateway},
+			want: []string{subnet.String(), "fd20:0:9::1/128"},
+		},
+		{
+			name: "IPv4 gateway", res: &cniipam.IPAMResult{
+				IPv4Address: net.ParseIP("10.128.0.5"), IPv4Gateway: net.ParseIP("10.128.0.1"),
+			},
+			want: []string{ipv4Prefix, "10.128.0.1/32"},
+		},
+		{
+			name: "dual stack", res: &cniipam.IPAMResult{
+				IPv6Subnet: subnet, IPv6Gateway: gateway,
+				IPv4Address: net.ParseIP("10.128.0.5"), IPv4Gateway: net.ParseIP("10.128.0.1"),
+			},
+			want: []string{subnet.String(), ipv4Prefix, "fd20:0:9::1/128", "10.128.0.1/32"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := localEgressPrefixes(tt.res); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("localEgressPrefixes() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -448,6 +465,16 @@ func withNetNSExistsFn(t *testing.T, fn func(string) bool) {
 	t.Cleanup(func() { netNSExistsFn = orig })
 }
 
+// withoutDatapath points ebpfPinDir at an empty directory, as on a node
+// whose datapath was never loaded, so an unprivileged test neither reads
+// the host's real pinned maps nor is refused by their permissions.
+func withoutDatapath(t *testing.T) {
+	t.Helper()
+	orig := ebpfPinDir
+	ebpfPinDir = t.TempDir()
+	t.Cleanup(func() { ebpfPinDir = orig })
+}
+
 // withTempPinDir points the package-level ebpfPinDir var (see cnibgp.go's
 // doc comment) at a throwaway bpffs directory for the duration of the test,
 // loading the eBPF datapath's pinned maps into it first (simulating the run
@@ -549,6 +576,7 @@ func TestPruneDeadContainerAnnotationsIgnoresUnrelatedAnnotations(t *testing.T) 
 // netns now gone — must succeed, and must not leave two annotations with the
 // same CIDR value in spec.Prefixes.
 func TestPublishBGPStateReplacedPodDoesNotDuplicatePrefix(t *testing.T) {
+	withoutDatapath(t)
 	const (
 		nodeName  = "node1"
 		namespace = "default"
@@ -601,6 +629,7 @@ func TestPublishBGPStateReplacedPodDoesNotDuplicatePrefix(t *testing.T) {
 // BGPAdvertisement — so its empty spec.Prefixes reads as intentional, not as
 // addressing that silently failed to arrive (#342).
 func TestPublishBGPStateNilIPAMMarksNoAddressing(t *testing.T) {
+	withoutDatapath(t)
 	const (
 		nodeName  = "node1"
 		namespace = "default"
@@ -636,6 +665,7 @@ func TestPublishBGPStateNilIPAMMarksNoAddressing(t *testing.T) {
 // covering an attachment whose config changes, or a retried ADD that now
 // resolves an allocation after a previous attempt ran without one.
 func TestPublishBGPStateIPAMClearsNoAddressing(t *testing.T) {
+	withoutDatapath(t)
 	const (
 		nodeName  = "node1"
 		namespace = "default"
@@ -682,6 +712,7 @@ func TestPublishBGPStateIPAMClearsNoAddressing(t *testing.T) {
 // case, so this test needs no root privileges (registerEBPFDatapath itself
 // never opens a pinned eBPF map here).
 func TestPublishBGPStateSIDNotComputedWhenSRv6Unconfigured(t *testing.T) {
+	withoutDatapath(t)
 	const (
 		nodeName  = "node1"
 		namespace = "default"
@@ -766,6 +797,7 @@ func TestPublishBGPStateComputesSIDWhenSRv6Configured(t *testing.T) {
 // BGPAdvertisement still backing a live sibling's route on an unrelated
 // later failure.
 func TestPublishBGPStateAdvertisementCreatedGatedOnCreate(t *testing.T) {
+	withoutDatapath(t)
 	const (
 		nodeName  = "node1"
 		namespace = "default"
@@ -1006,7 +1038,7 @@ func TestIsTransientError(t *testing.T) {
 		{"validation error is not transient", apierrors.NewBadRequest("bad request"), false},
 		{
 			"not found error is not transient",
-			apierrors.NewNotFound(schema.GroupResource{Group: "network.datumapis.com", Resource: "bgpadvertisements"}, "test"),
+			apierrors.NewNotFound(schema.GroupResource{Group: "galactic.datumapis.com", Resource: "bgpadvertisements"}, "test"),
 			false,
 		},
 		{"503 service unavailable is transient", apierrors.NewServiceUnavailable("service unavailable"), true},
@@ -1102,141 +1134,21 @@ func TestRetryK8sOpsExhaustsDeadline(t *testing.T) {
 	}
 }
 
-// TestInstallNAT66EgressRoute_NilCNIConfigIsANoop is the regression test
-// for a real panic found live: several tests in this package (and, before
-// this guard, installEgressRoutes itself) call registerEBPFDatapath
-// directly without ever calling InitCNIConfig first, leaving the
-// package-level cniConfig nil -- exactly the state ops_del_test.go's own
-// helper already works around for a different call path. Production never
-// hits this (cmd/galactic-bgp's main.go always calls InitCNIConfig before
-// any cmdAdd can run), but a nil cniConfig here must be treated as "no
-// shard configured yet," not a nil pointer dereference.
-func TestInstallNAT66EgressRoute_NilCNIConfigIsANoop(t *testing.T) {
+// TestEgressConfig_NilCNIConfigIsNoShard covers unit tests that call
+// registerEBPFDatapath without InitCNIConfig, leaving cniConfig nil: that must
+// read as no shard configured rather than dereference nil.
+func TestEgressConfig_NilCNIConfigIsNoShard(t *testing.T) {
 	original := cniConfig
 	cniConfig = nil
-	defer func() { cniConfig = original }()
+	t.Cleanup(func() { cniConfig = original })
 
-	if err := installEgressRoutes(1, 0x005); err != nil {
-		t.Errorf("installEgressRoutes(1, 0x005) = %v, want nil with cniConfig == nil", err)
-	}
-}
-
-// TestShardSIDsForTenant_WritesTheArgument is the regression test for #538:
-// every tenant VRF on a node encapsulated toward a byte-identical shard SID, so
-// a shard read one constant Argument for all of them and two same-node tenants
-// with overlapping ULAs shared a connection row.
-func TestShardSIDsForTenant_WritesTheArgument(t *testing.T) {
-	sids, err := config.ParseEgressShardSIDs("2001:db8:ff01:9:e001::,2001:db8:ff02:9:e001::")
-	if err != nil {
-		t.Fatalf("config.ParseEgressShardSIDs() error = %v, want nil", err)
+	if got := egressConfig(); got != (attachreg.EgressConfig{}) {
+		t.Errorf("egressConfig() = %+v with cniConfig == nil, want the zero value", got)
 	}
 
-	got, err := shardSIDsForTenant(sids, 0x2a5)
-	if err != nil {
-		t.Fatalf("shardSIDsForTenant() error = %v, want nil", err)
-	}
-
-	want := []string{"2001:db8:ff01:9:e2a5::", "2001:db8:ff02:9:e2a5::"}
-	if len(got) != len(want) {
-		t.Fatalf("shardSIDsForTenant() = %v, want %v", got, want)
-	}
-	for i, w := range want {
-		if got[i].String() != w {
-			t.Errorf("shardSIDsForTenant()[%d] = %v, want %s", i, got[i], w)
-		}
-	}
-}
-
-// TestShardSIDsForTenant_DistinctPerTenant states the property #538 is about
-// directly: two VRFIDs on one node must not produce the same destination.
-func TestShardSIDsForTenant_DistinctPerTenant(t *testing.T) {
-	sids, err := config.ParseEgressShardSIDs("2001:db8:ff01:9:e001::")
-	if err != nil {
-		t.Fatalf("config.ParseEgressShardSIDs() error = %v, want nil", err)
-	}
-
-	a, err := shardSIDsForTenant(sids, 0x001)
-	if err != nil {
-		t.Fatalf("shardSIDsForTenant(0x001) error = %v, want nil", err)
-	}
-	b, err := shardSIDsForTenant(sids, 0x002)
-	if err != nil {
-		t.Fatalf("shardSIDsForTenant(0x002) error = %v, want nil", err)
-	}
-	if a[0].Equal(b[0]) {
-		t.Errorf("VRFIDs 0x001 and 0x002 both encapsulate toward %v; they must differ", a[0])
-	}
-}
-
-// TestShardSIDsForTenant_OverwritesAConfiguredArgument covers the operator-
-// supplied Argument every deployment bakes into its shard SID today. It
-// identifies no tenant -- one configured value is shared by every VRF on every
-// node -- so it is replaced, not honoured or treated as a conflict.
-func TestShardSIDsForTenant_OverwritesAConfiguredArgument(t *testing.T) {
-	sids, err := config.ParseEgressShardSIDs("2001:db8:ff01:9:efff::")
-	if err != nil {
-		t.Fatalf("config.ParseEgressShardSIDs() error = %v, want nil", err)
-	}
-
-	got, err := shardSIDsForTenant(sids, 0x007)
-	if err != nil {
-		t.Fatalf("shardSIDsForTenant() error = %v, want nil", err)
-	}
-	if want := "2001:db8:ff01:9:e007::"; got[0].String() != want {
-		t.Errorf("shardSIDsForTenant() = %v, want %s", got[0], want)
-	}
-}
-
-// TestShardSIDsForTenant_PreservesBlockNodeIDAndFunction guards the fields the
-// Argument rewrite must leave alone: get any of them wrong and the packet is
-// addressed to a different shard, or to no shard at all.
-func TestShardSIDsForTenant_PreservesBlockNodeIDAndFunction(t *testing.T) {
-	sids, err := config.ParseEgressShardSIDs("2001:db8:ff01:9:e001::")
-	if err != nil {
-		t.Fatalf("config.ParseEgressShardSIDs() error = %v, want nil", err)
-	}
-
-	got, err := shardSIDsForTenant(sids, 0x123)
-	if err != nil {
-		t.Fatalf("shardSIDsForTenant() error = %v, want nil", err)
-	}
-	addr, ok := netip.AddrFromSlice(got[0].To16())
-	if !ok {
-		t.Fatalf("shardSIDsForTenant() returned %v, which is not a 16-byte address", got[0])
-	}
-	fields, err := uformat.Decode(addr)
-	if err != nil {
-		t.Fatalf("uformat.Decode(%v) error = %v, want nil", addr, err)
-	}
-	if fields.Block != 0x2001_0db8_ff01 {
-		t.Errorf("Block = %#x, want %#x", fields.Block, 0x2001_0db8_ff01)
-	}
-	if fields.NodeID != 9 {
-		t.Errorf("NodeID = %d, want 9", fields.NodeID)
-	}
-	if fields.Function != uformat.FunctionEndDT46 {
-		t.Errorf("Function = %#x, want %#x", fields.Function, uformat.FunctionEndDT46)
-	}
-	if fields.Argument != 0x123 {
-		t.Errorf("Argument = %#x, want %#x", fields.Argument, 0x123)
-	}
-}
-
-// TestShardSIDsForTenant_RejectsAMalformedSID covers the entries config.ParseEgressShardSIDs
-// accepts as valid IP addresses but that are not uSIDs. Writing an Argument
-// into one produces a plausible-looking destination that addresses nothing, so
-// it fails the ADD instead of being passed through unchanged.
-func TestShardSIDsForTenant_RejectsAMalformedSID(t *testing.T) {
-	for _, raw := range []string{
-		"2001:db8:ff01:9:e001::1", // non-zero padding: not a uFMT 48+16 address
-		"192.0.2.1",               // IPv4: not an SRv6 SID at all
-	} {
-		sids, err := config.ParseEgressShardSIDs(raw)
-		if err != nil {
-			t.Fatalf("config.ParseEgressShardSIDs(%q) error = %v, want nil", raw, err)
-		}
-		if _, err := shardSIDsForTenant(sids, 0x005); err == nil {
-			t.Errorf("shardSIDsForTenant(%q) error = nil, want an error", raw)
-		}
+	cniConfig = &config.CNIConfig{EgressShardSIDs: "2001:db8:ff01:9:e001::", NAT64Prefix: "64:ff9b::/96"}
+	want := attachreg.EgressConfig{ShardSIDs: "2001:db8:ff01:9:e001::", NAT64Prefix: "64:ff9b::/96"}
+	if got := egressConfig(); got != want {
+		t.Errorf("egressConfig() = %+v, want %+v", got, want)
 	}
 }

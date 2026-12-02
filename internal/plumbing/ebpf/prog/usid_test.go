@@ -5,8 +5,10 @@
 package prog
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
+	"math/bits"
 	"net/netip"
 	"os"
 	"testing"
@@ -77,12 +79,13 @@ type testUSID struct {
 	nodeID   uint16
 	function uint8
 	argument uint16
+	slot     uint16
 }
 
 func (u testUSID) addr(t *testing.T) netip.Addr {
 	t.Helper()
 	addr, err := uformat.Encode(uformat.Fields{
-		Block: u.block, NodeID: u.nodeID, Function: u.function, Argument: u.argument,
+		Block: u.block, NodeID: u.nodeID, Function: u.function, Argument: u.argument, Slot: u.slot,
 	})
 	if err != nil {
 		t.Fatalf("uformat.Encode(%+v): %v", u, err)
@@ -562,6 +565,65 @@ func TestUsidIngress_VRFTableMatchReachesFIBLookup(t *testing.T) {
 	}
 }
 
+// TestUsidIngress_NeverTouchesVPCAttributionTable proves
+// vpc_attribution_table (datum-cloud/enhancements#878's byte-accounting
+// attribution, populated only by userspace at CNI ADD time -- see
+// internal/plumbing/ebpf/usidmap.VPCAttributionTable) is genuinely inert
+// from usid_ingress's own perspective: a claimed, successfully-matched
+// packet must leave a pre-seeded entry byte-for-byte unread and unwritten.
+// This is the property that lets the map's schema change independently of
+// vrf_table's own ErrMapIncompatible reload path -- see the map's doc
+// comment in usid.c.
+func TestUsidIngress_NeverTouchesVPCAttributionTable(t *testing.T) {
+	requireRoot(t)
+	objs := loadObjects(t)
+
+	usid := testUSID{block: baseUSID.block, nodeID: baseUSID.nodeID, function: uformat.FunctionEndDT46, argument: 0x123}
+	if err := objs.LocatorTable.Put(usid.locatorKey(t), UsidLocatorValue{Generation: 1}); err != nil {
+		t.Fatalf("populate locator_table: %v", err)
+	}
+	if err := objs.FunctionTable.Put(usid.functionKey(t), UsidFunctionValue{Behavior: 1}); err != nil {
+		t.Fatalf("populate function_table: %v", err)
+	}
+	if err := objs.VrfTable.Put(usid.vrfKey(), UsidVrfValue{VrfTableId: 0x2A2A2A}); err != nil {
+		t.Fatalf("populate vrf_table: %v", err)
+	}
+	seeded := UsidVpcAttributionValue{Vpc: 0xC0FFEE, VpcAttachment: 0x42, Generation: 1}
+	if err := objs.VpcAttributionTable.Put(usid.vrfKey(), seeded); err != nil {
+		t.Fatalf("populate vpc_attribution_table: %v", err)
+	}
+
+	pkt := buildPacket(t, usid.addr(t), netip.MustParseAddr("2001:db8::1"), true /* inner IPv6 header present */)
+
+	if _, _, err := objs.UsidIngress.Test(pkt); err != nil {
+		t.Fatalf("program test-run: %v", err)
+	}
+
+	var got UsidVpcAttributionValue
+	if err := objs.VpcAttributionTable.Lookup(usid.vrfKey(), &got); err != nil {
+		t.Fatalf("lookup vpc_attribution_table entry: %v", err)
+	}
+	if got != seeded {
+		t.Errorf("vpc_attribution_table entry = %+v after usid_ingress ran, want unchanged %+v "+
+			"(usid_ingress must never read or write this map)", got, seeded)
+	}
+
+	var count int
+	var rawKey uint64
+	var val UsidVpcAttributionValue
+	it := objs.VpcAttributionTable.Iterate()
+	for it.Next(&rawKey, &val) {
+		count++
+	}
+	if err := it.Err(); err != nil {
+		t.Fatalf("iterate vpc_attribution_table: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("vpc_attribution_table has %d entries after usid_ingress ran, want exactly 1 "+
+			"(the pre-seeded one -- usid_ingress must never write a new entry)", count)
+	}
+}
+
 // TestUsidIngress_InnerIPv4ReachesFIBLookup covers step 7's inner-IPv4
 // branch (usid.c's `inner_version == 4` case), which
 // TestUsidIngress_VRFTableMatchReachesFIBLookup above never exercises
@@ -951,7 +1013,10 @@ func TestUsidIngress_VIPXlatRewritesAddrPortAndChecksum(t *testing.T) {
 	backend := netip.MustParseAddr("fd20:60::5:5")
 	const vipPort, backendPort = 8080, 30080
 
-	key := UsidVipXlatKey{Block: usid.block, Argument: usid.argument, Proto: 17 /* UDP */, Port: bswap16(vipPort)}
+	key := UsidVipXlatKey{
+		Block: usid.block, Argument: usid.argument, Proto: 17, /* UDP */
+		Port: bswap16(vipPort), Addr: vip.As16(),
+	}
 	if err := objs.VipXlatTable.Put(key, UsidVipXlatValue{
 		Addr: backend.As16(), Port: bswap16(backendPort),
 	}); err != nil {
@@ -1040,7 +1105,7 @@ func TestUsidIngress_VIPXlatSurvivesIdenticalPortEgressRow(t *testing.T) {
 
 	ingressKey := UsidVipXlatKey{
 		Block: usid.block, Argument: usid.argument, Proto: 17, /* UDP */
-		Direction: usidVIPXlatDirIngress, Port: bswap16(port),
+		Direction: usidVIPXlatDirIngress, Port: bswap16(port), Addr: vip.As16(),
 	}
 	if err := objs.VipXlatTable.Put(ingressKey, UsidVipXlatValue{
 		Addr: backend.As16(), Port: bswap16(port),
@@ -1053,7 +1118,7 @@ func TestUsidIngress_VIPXlatSurvivesIdenticalPortEgressRow(t *testing.T) {
 	// would have overwritten the ingress row above.
 	egressKey := UsidVipXlatKey{
 		Block: usid.block, Argument: usid.argument, Proto: 17,
-		Direction: usidVIPXlatDirEgress, Port: bswap16(port),
+		Direction: usidVIPXlatDirEgress, Port: bswap16(port), Addr: backend.As16(),
 	}
 	if err := objs.VipXlatTable.Put(egressKey, UsidVipXlatValue{
 		Addr: vip.As16(), Port: bswap16(port),
@@ -1227,15 +1292,12 @@ func buildPlainIPv4Packet(t *testing.T, src, dst netip.Addr) []byte {
 // to the L4 header's start, and fail (silently, by this function's own
 // design -- see usid_egress's own comment at its call site) if that
 // offset falls outside the packet's bounds, which a 4-byte packet would.
-// proto is currently always 6 (TCP) at this file's only two call sites,
-// but is still a parameter, matching buildPlainIPv4Packet's own shape,
-// rather than a hardcoded assumption baked into the function body.
-func buildPlainV6PacketWithL4Ports(t *testing.T, src, dst netip.Addr, proto uint8, srcPort, dstPort uint16) []byte {
+func buildPlainV6PacketWithL4Ports(t *testing.T, src, dst netip.Addr, srcPort, dstPort uint16) []byte {
 	t.Helper()
-	if proto != 6 {
-		t.Fatalf("buildPlainV6PacketWithL4Ports: proto %d unsupported, only TCP(6)'s 20-byte header is built", proto)
-	}
-	const tcpHeaderLen = 20
+	const (
+		tcpProtocol  = 6
+		tcpHeaderLen = 20
+	)
 
 	pkt := make([]byte, 0, ethHeaderLen+ip6HeaderLen+tcpHeaderLen)
 	pkt = append(pkt, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA)
@@ -1244,7 +1306,7 @@ func buildPlainV6PacketWithL4Ports(t *testing.T, src, dst netip.Addr, proto uint
 
 	pkt = append(pkt, 0x60, 0x00, 0x00, 0x00)
 	pkt = append(pkt, byte(tcpHeaderLen>>8), byte(tcpHeaderLen))
-	pkt = append(pkt, proto)
+	pkt = append(pkt, tcpProtocol)
 	pkt = append(pkt, 64)
 	srcBytes := src.As16()
 	pkt = append(pkt, srcBytes[:]...)
@@ -1258,6 +1320,42 @@ func buildPlainV6PacketWithL4Ports(t *testing.T, src, dst netip.Addr, proto uint
 	pkt = append(pkt, tcp...)
 
 	return pkt
+}
+
+func buildPlainV4PacketWithL4Ports(t *testing.T, src, dst netip.Addr, srcPort, dstPort uint16) []byte {
+	t.Helper()
+	if !src.Is4() || !dst.Is4() {
+		t.Fatalf("buildPlainV4PacketWithL4Ports: src=%s dst=%s must both be IPv4", src, dst)
+	}
+	const tcpHeaderLen = 20
+	pkt := buildPlainIPv4Packet(t, src, dst)
+	binary.BigEndian.PutUint16(pkt[ethHeaderLen+2:ethHeaderLen+4], ipv4HeaderLen+tcpHeaderLen)
+	pkt[ethHeaderLen+9] = 6
+	tcp := make([]byte, tcpHeaderLen)
+	binary.BigEndian.PutUint16(tcp[0:2], srcPort)
+	binary.BigEndian.PutUint16(tcp[2:4], dstPort)
+	tcp[12] = 5 << 4
+	return append(pkt, tcp...)
+}
+
+func fragmentServicePacket(t *testing.T, family uint8, src, dst netip.Addr, srcPort, dstPort uint16) []byte {
+	t.Helper()
+	if family == egressRouteFamilyINET4 {
+		pkt := buildPlainV4PacketWithL4Ports(t, src, dst, srcPort, dstPort)
+		// MF is enough to make even a first fragment unsupported: later
+		// fragments cannot be tied to the transport authorization.
+		binary.BigEndian.PutUint16(pkt[ethHeaderLen+6:ethHeaderLen+8], 0x2000)
+		return pkt
+	}
+	pkt := buildPlainV6PacketWithL4Ports(t, src, dst, srcPort, dstPort)
+	const fragmentHeaderLen = 8
+	fragment := [fragmentHeaderLen]byte{6, 0, 0, 1, 0, 0, 0, 1}
+	pkt[ethHeaderLen+6] = 44
+	binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:ethHeaderLen+6], 20+fragmentHeaderLen)
+	result := make([]byte, 0, len(pkt)+fragmentHeaderLen)
+	result = append(result, pkt[:ethHeaderLen+ip6HeaderLen]...)
+	result = append(result, fragment[:]...)
+	return append(result, pkt[ethHeaderLen+ip6HeaderLen:]...)
 }
 
 // egressRouteFamilyINET6/egressRouteFamilyINET4 mirror usid.c's
@@ -1299,6 +1397,36 @@ func egressRouteKey(tableID uint32, family uint8, addr netip.Addr, prefixBits in
 		TableId:   tableID,
 		Family:    family,
 		Addr:      a,
+	}
+}
+
+func serviceRouteKey(addr netip.Addr) UsidServiceRouteKey {
+	return UsidServiceRouteKey{
+		IngressIfindex: 1, Family: egressRouteFamilyINET6, Protocol: 6,
+		Port: bits.ReverseBytes16(8443), Addr: addr.As16(),
+	}
+}
+
+func serviceAddressMarker(ifindex uint32, addr netip.Addr) UsidServiceAccessKey {
+	key := UsidServiceAccessKey{IngressIfindex: ifindex}
+	if addr.Is4() {
+		key.Family = egressRouteFamilyINET4
+		v4 := addr.As4()
+		copy(key.Addr[:4], v4[:])
+	} else {
+		key.Family = egressRouteFamilyINET6
+		key.Addr = addr.As16()
+	}
+	return key
+}
+
+func setServiceIdentity(t *testing.T, objs *UsidObjects, token uint64) {
+	t.Helper()
+	if err := objs.ServicePolicyStateTable.Put(uint32(0), UsidServicePolicyStateValue{Enabled: 1}); err != nil {
+		t.Fatalf("enable service policy: %v", err)
+	}
+	if err := objs.AttachmentIdentityTable.Put(uint32(1), token); err != nil {
+		t.Fatalf("populate attachment identity: %v", err)
 	}
 }
 
@@ -1385,6 +1513,469 @@ func TestUsidEgress_RouteMissPassesThroughUnmodified(t *testing.T) {
 	}
 }
 
+func TestUsidEgress_ServiceRouteAllowsAuthorizedPort(t *testing.T) {
+	requireRoot(t)
+	objs := loadObjects(t)
+
+	const (
+		tableID     = uint32(7)
+		loopback    = uint32(1)
+		servicePort = uint16(8443)
+	)
+	setUpEgressRouteAttachment(t, objs, 0xABCDEF, 0x100, tableID)
+	setServiceIdentity(t, objs, 1)
+
+	service := netip.MustParseAddr("fd20:70::100")
+	frontend := netip.MustParseAddr("fd53::53")
+	if err := objs.ServiceRouteTable.Put(
+		serviceRouteKey(frontend),
+		UsidServiceRouteValue{
+			TargetIfindex: loopback, Mode: 1, ConsumerToken: 1, ProducerToken: 1, BackendAddr: service.As16(),
+		},
+	); err != nil {
+		t.Fatalf("populate service_route_table: %v", err)
+	}
+	if err := objs.ServiceAccessTable.Put(UsidServiceAccessKey{
+		IngressIfindex: loopback,
+		Family:         egressRouteFamilyINET6,
+		Protocol:       6,
+		Port:           bits.ReverseBytes16(servicePort),
+		Addr:           frontend.As16(),
+	}, UsidServiceAccessValue{AttachmentToken: 1}); err != nil {
+		t.Fatalf("populate service_access_table: %v", err)
+	}
+
+	pkt := buildPlainV6PacketWithL4Ports(t,
+		netip.MustParseAddr("fd20:70::2"), frontend, 49152, servicePort)
+	ret, out, err := objs.UsidServiceEgress.Test(pkt)
+	if err != nil {
+		t.Fatalf("program test-run: %v", err)
+	}
+	if ret != tcActRedirect {
+		t.Errorf("verdict = %d, want TC_ACT_REDIRECT (%d)", ret, tcActRedirect)
+	}
+	const ipv6HopLimitOffset = 14 + 7
+	if got, want := out[ipv6HopLimitOffset], pkt[ipv6HopLimitOffset]-1; got != want {
+		t.Errorf("IPv6 hop limit = %d, want %d", got, want)
+	}
+	if got := netip.AddrFrom16([16]byte(out[22:38])); got != netip.MustParseAddr("fd20:70::2") {
+		t.Errorf("source = %s, want original consumer fd20:70::2", got)
+	}
+	if got := netip.AddrFrom16([16]byte(out[38:54])); got != service {
+		t.Errorf("destination = %s, want endpoint %s", got, service)
+	}
+	if got := sumPerCPU(t, objs.DropReasons, 40); got != 0 {
+		t.Errorf("drop_reasons[service_route_denied] = %d, want 0", got)
+	}
+	peerKey := UsidServicePeerKey{Ifindex: loopback, Family: egressRouteFamilyINET6}
+	peer := UsidServicePeerValue{Token: 99, Address: netip.MustParseAddr("fd20::4").As16()}
+	if err := objs.ServicePeerTable.Put(peerKey, peer); err != nil {
+		t.Fatal(err)
+	}
+	if ret, _, err := objs.UsidServiceEgress.Test(pkt); err != nil || ret != tcActShot {
+		t.Fatalf("stale attachment next hop verdict = %d, err = %v; want drop", ret, err)
+	}
+	peer.Token = 1
+	if err := objs.ServicePeerTable.Put(peerKey, peer); err != nil {
+		t.Fatal(err)
+	}
+	if ret, _, err := objs.UsidServiceEgress.Test(pkt); err != nil || ret != tcActRedirect {
+		t.Fatalf("current attachment next hop verdict = %d, err = %v; want redirect", ret, err)
+	}
+	// Simulate deletion and immediate kernel ifindex reuse. The stale route and
+	// access keys still match ifindex 1, but their old incarnation token must
+	// not authorize the replacement interface.
+	setServiceIdentity(t, objs, 2)
+	if ret, _, err := objs.UsidServiceEgress.Test(pkt); err != nil || ret != tcActShot {
+		t.Fatalf("request after identity rotation verdict = %d, err = %v; want TC_ACT_SHOT", ret, err)
+	}
+}
+
+func TestUsidEgress_ServiceRouteDropsUnauthorizedPort(t *testing.T) {
+	requireRoot(t)
+	objs := loadObjects(t)
+
+	const tableID = uint32(7)
+	setUpEgressRouteAttachment(t, objs, 0xABCDEF, 0x100, tableID)
+	setServiceIdentity(t, objs, 1)
+
+	service := netip.MustParseAddr("fd20:70::100")
+	if err := objs.ServiceRouteTable.Put(
+		serviceRouteKey(service),
+		UsidServiceRouteValue{TargetIfindex: 1, Mode: 1, ConsumerToken: 1, ProducerToken: 1, BackendAddr: service.As16()},
+	); err != nil {
+		t.Fatalf("populate service_route_table: %v", err)
+	}
+
+	pkt := buildPlainV6PacketWithL4Ports(t,
+		netip.MustParseAddr("fd20:70::2"), service, 49152, 8443)
+	ret, out, err := objs.UsidServiceEgress.Test(pkt)
+	if err != nil {
+		t.Fatalf("program test-run: %v", err)
+	}
+	if ret != tcActShot {
+		t.Errorf("verdict = %d, want TC_ACT_SHOT (%d)", ret, tcActShot)
+	}
+	if string(out) != string(pkt) {
+		t.Errorf("packet mutated on denied service route:\n in: % x\nout: % x", pkt, out)
+	}
+	if got := sumPerCPU(t, objs.DropReasons, 40); got != 1 {
+		t.Errorf("drop_reasons[service_route_denied] = %d, want 1", got)
+	}
+}
+
+func TestUsidServiceEgress_RemoteRequestPreservesInnerSource(t *testing.T) {
+	requireRoot(t)
+	objs := loadObjects(t)
+	const servicePort = uint16(8443)
+	setUpEgressRouteAttachment(t, objs, 0xABCDEF, 0x100, 7)
+	setServiceIdentity(t, objs, 1)
+	wantOuterSource := setUpNodeSIDBase(t, objs, netip.MustParseAddr("fd00:1:2:3::"), 0x100)
+	service := netip.MustParseAddr("fd20:70::100")
+	consumer := netip.MustParseAddr("fd20:70::2")
+	targetSID := netip.MustParseAddr("fd00:9:8:7:e000::")
+	grantID := [16]byte{1, 2, 3, 4}
+	if err := objs.PublicUplinkTable.Put(uint32(0), UsidPublicUplinkValue{LinkIfindex: 1}); err != nil {
+		t.Fatalf("populate public uplink: %v", err)
+	}
+	if err := objs.ServiceRouteTable.Put(serviceRouteKey(service),
+		UsidServiceRouteValue{Mode: 2, ConsumerToken: 1, GrantId: grantID, TargetSid: targetSID.As16(),
+			BackendAddr: service.As16()}); err != nil {
+		t.Fatalf("populate remote service route: %v", err)
+	}
+	if err := objs.ServiceAccessTable.Put(UsidServiceAccessKey{IngressIfindex: 1, Family: egressRouteFamilyINET6,
+		Protocol: 6, Port: bits.ReverseBytes16(servicePort), Addr: service.As16()},
+		UsidServiceAccessValue{AttachmentToken: 1}); err != nil {
+		t.Fatalf("populate service access: %v", err)
+	}
+	pkt := buildPlainV6PacketWithL4Ports(t, consumer, service, 49152, servicePort)
+	ret, out, err := objs.UsidServiceEgress.Test(pkt)
+	if err != nil || ret != tcActRedirect {
+		t.Fatalf("remote request verdict = %d, err = %v; want TC_ACT_REDIRECT", ret, err)
+	}
+	if len(out) != len(pkt)+76 {
+		t.Fatalf("encapsulated length = %d, want %d", len(out), len(pkt)+76)
+	}
+	if got := netip.AddrFrom16([16]byte(out[22:38])); got != wantOuterSource {
+		t.Errorf("outer source = %s, want %s", got, wantOuterSource)
+	}
+	if got := netip.AddrFrom16([16]byte(out[38:54])); got != targetSID {
+		t.Errorf("outer destination = %s, want %s", got, targetSID)
+	}
+	if out[54] != 1 || out[55] != 41 || out[56] != 1 || !bytes.Equal(out[58:74], grantID[:]) {
+		t.Errorf("service shim = % x, want version=1 inner=41 request=1 grant=%x", out[54:74], grantID)
+	}
+	if got := netip.AddrFrom16([16]byte(out[98:114])); got != consumer {
+		t.Errorf("inner source = %s, want original consumer %s", got, consumer)
+	}
+	if got := netip.AddrFrom16([16]byte(out[114:130])); got != service {
+		t.Errorf("inner destination = %s, want endpoint %s", got, service)
+	}
+}
+
+func TestUsidServiceEgress_ServiceFragmentsFailClosed(t *testing.T) {
+	requireRoot(t)
+	tests := []struct {
+		name            string
+		family          uint8
+		consumer        netip.Addr
+		service         netip.Addr
+		requestSource   bool
+		configured      bool
+		wrongDirection  bool
+		mismatchedToken bool
+	}{
+		{
+			name: "IPv4 service request", family: egressRouteFamilyINET4,
+			consumer: netip.MustParseAddr("10.0.0.2"), service: netip.MustParseAddr("10.0.0.100"),
+			requestSource: true, configured: true,
+		},
+		{
+			name: "IPv4 service reply", family: egressRouteFamilyINET4,
+			consumer: netip.MustParseAddr("10.0.0.2"), service: netip.MustParseAddr("10.0.0.100"), configured: true,
+		},
+		{
+			name: "IPv4 unrelated", family: egressRouteFamilyINET4,
+			consumer: netip.MustParseAddr("10.0.0.2"), service: netip.MustParseAddr("10.0.0.200"), requestSource: true,
+		},
+		{
+			name: "IPv4 request with reply-only marker", family: egressRouteFamilyINET4,
+			consumer: netip.MustParseAddr("10.0.0.2"), service: netip.MustParseAddr("10.0.0.100"),
+			requestSource: true, configured: true, wrongDirection: true,
+		},
+		{
+			name: "IPv6 service request", family: egressRouteFamilyINET6,
+			consumer: netip.MustParseAddr("fd20:70::2"), service: netip.MustParseAddr("fd20:70::100"),
+			requestSource: true, configured: true,
+		},
+		{
+			name: "IPv6 service reply", family: egressRouteFamilyINET6,
+			consumer: netip.MustParseAddr("fd20:70::2"), service: netip.MustParseAddr("fd20:70::100"), configured: true,
+		},
+		{
+			name: "IPv6 unrelated", family: egressRouteFamilyINET6,
+			consumer: netip.MustParseAddr("fd20:70::2"), service: netip.MustParseAddr("fd20:70::200"),
+			requestSource: true,
+		},
+		{
+			name: "IPv6 reply with request-only marker", family: egressRouteFamilyINET6,
+			consumer: netip.MustParseAddr("fd20:70::2"), service: netip.MustParseAddr("fd20:70::100"),
+			configured: true, wrongDirection: true,
+		},
+		{
+			name: "IPv6 service request with stale token", family: egressRouteFamilyINET6,
+			consumer: netip.MustParseAddr("fd20:70::2"), service: netip.MustParseAddr("fd20:70::100"),
+			requestSource: true, configured: true, mismatchedToken: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			objs := loadObjects(t)
+			setServiceIdentity(t, objs, 1)
+			if tt.configured {
+				direction := uint8(2)
+				if tt.requestSource {
+					direction = 1
+				}
+				if tt.wrongDirection {
+					direction ^= 3
+				}
+				token := uint64(1)
+				if tt.mismatchedToken {
+					token = 2
+				}
+				marker := serviceAddressMarker(1, tt.service)
+				if err := objs.ServiceDenyTable.Put(UsidServiceDenyKey{
+					IngressIfindex: marker.IngressIfindex, Family: marker.Family, Addr: marker.Addr,
+				}, UsidServiceDenyValue{AttachmentToken: token, Directions: direction}); err != nil {
+					t.Fatalf("populate service address marker: %v", err)
+				}
+			}
+			src, dst := tt.service, tt.consumer
+			srcPort, dstPort := uint16(8443), uint16(49152)
+			if tt.requestSource {
+				src, dst = tt.consumer, tt.service
+				srcPort, dstPort = dstPort, srcPort
+			}
+			pkt := fragmentServicePacket(t, tt.family, src, dst, srcPort, dstPort)
+			ret, out, err := objs.UsidServiceEgress.Test(pkt)
+			if err != nil {
+				t.Fatalf("program test-run: %v", err)
+			}
+			wantVerdict := tcActUnspec
+			wantDrops := uint64(0)
+			if tt.configured && !tt.wrongDirection {
+				wantVerdict = tcActShot
+				wantDrops = 1
+			}
+			if ret != wantVerdict {
+				t.Errorf("verdict = %d, want %d", ret, wantVerdict)
+			}
+			if !bytes.Equal(out, pkt) {
+				t.Errorf("fragment mutated before denial:\n in: % x\nout: % x", pkt, out)
+			}
+			if got := sumPerCPU(t, objs.DropReasons, 40); got != wantDrops {
+				t.Errorf("drop_reasons[service_route_denied] = %d, want %d", got, wantDrops)
+			}
+		})
+	}
+}
+
+func TestUsidServiceEgress_NeighborAdvertisementFromServicePasses(t *testing.T) {
+	requireRoot(t)
+	objs := loadObjects(t)
+	service := netip.MustParseAddr("fd20:70::100")
+	consumer := netip.MustParseAddr("fd20:70::2")
+	if err := objs.ServiceAccessTable.Put(serviceAddressMarker(1, service),
+		UsidServiceAccessValue{AttachmentToken: 1, MarkerDirections: 2}); err != nil {
+		t.Fatal(err)
+	}
+	pkt := buildPlainV6PacketWithICMPv6Type(t, service, consumer, 136)
+	ret, out, err := objs.UsidServiceEgress.Test(pkt)
+	if err != nil || ret != tcActUnspec {
+		t.Fatalf("neighbor advertisement verdict=%d err=%v, want TC_ACT_UNSPEC", ret, err)
+	}
+	if !bytes.Equal(out, pkt) {
+		t.Fatal("neighbor advertisement was mutated")
+	}
+}
+
+func TestUsidServiceEgress_DisabledGateDeniesKnownServiceRouteMiss(t *testing.T) {
+	requireRoot(t)
+	objs := loadObjects(t)
+	service := netip.MustParseAddr("fd20:70::100")
+	if err := objs.ServiceDenyTable.Put(UsidServiceDenyKey{
+		IngressIfindex: 1, Family: egressRouteFamilyINET6, Addr: service.As16(),
+	}, UsidServiceDenyValue{AttachmentToken: 1, Directions: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := objs.ServicePolicyStateTable.Put(uint32(0), UsidServicePolicyStateValue{}); err != nil {
+		t.Fatal(err)
+	}
+	pkt := buildPlainV6PacketWithL4Ports(t, netip.MustParseAddr("fd20:70::2"), service, 49152, 8443)
+	if ret, _, err := objs.UsidServiceEgress.Test(pkt); err != nil || ret != tcActShot {
+		t.Fatalf("known route miss verdict=%d err=%v, want TC_ACT_SHOT", ret, err)
+	}
+}
+
+func TestUsidServiceEgress_ReplyRequiresAuthorizedForwardFlow(t *testing.T) {
+	requireRoot(t)
+	objs := loadObjects(t)
+	setServiceIdentity(t, objs, 1)
+
+	service := netip.MustParseAddr("fd20:70::100")
+	consumer := netip.MustParseAddr("fd20:70::2")
+	accessKey := UsidServiceAccessKey{
+		IngressIfindex: 1,
+		Family:         egressRouteFamilyINET6,
+		Protocol:       6,
+		Port:           bits.ReverseBytes16(8443),
+		Addr:           service.As16(),
+	}
+	if err := objs.ServiceRouteTable.Put(
+		serviceRouteKey(service),
+		UsidServiceRouteValue{TargetIfindex: 1, Mode: 1, ConsumerToken: 1, ProducerToken: 1, BackendAddr: service.As16()},
+	); err != nil {
+		t.Fatalf("populate service_route_table: %v", err)
+	}
+	if err := objs.ServiceAccessTable.Put(accessKey, UsidServiceAccessValue{AttachmentToken: 1}); err != nil {
+		t.Fatalf("populate service_access_table: %v", err)
+	}
+	if err := objs.ServiceDenyTable.Put(UsidServiceDenyKey{
+		IngressIfindex: 1, Family: egressRouteFamilyINET6, Addr: service.As16(),
+	}, UsidServiceDenyValue{AttachmentToken: 1, Directions: 2}); err != nil {
+		t.Fatalf("populate reply deny marker: %v", err)
+	}
+
+	reply := buildPlainV6PacketWithL4Ports(t, service, consumer, 8443, 49152)
+	if ret, _, err := objs.UsidServiceEgress.Test(reply); err != nil || ret != tcActShot {
+		t.Fatalf("unsolicited reply verdict = %d, err = %v; want TC_ACT_SHOT", ret, err)
+	}
+
+	request := buildPlainV6PacketWithL4Ports(t, consumer, service, 49152, 8443)
+	if ret, _, err := objs.UsidServiceEgress.Test(request); err != nil || ret != tcActRedirect {
+		t.Fatalf("authorized request verdict = %d, err = %v; want TC_ACT_REDIRECT", ret, err)
+	}
+	if ret, _, err := objs.UsidServiceEgress.Test(reply); err != nil || ret != tcActRedirect {
+		t.Fatalf("established reply verdict = %d, err = %v; want TC_ACT_REDIRECT", ret, err)
+	}
+
+	if err := objs.ServiceRouteTable.Put(
+		serviceRouteKey(service),
+		UsidServiceRouteValue{TargetIfindex: 2, Mode: 1, ConsumerToken: 1, ProducerToken: 1, BackendAddr: service.As16()},
+	); err != nil {
+		t.Fatalf("replace service route target: %v", err)
+	}
+	if ret, _, err := objs.UsidServiceEgress.Test(reply); err != nil || ret != tcActShot {
+		t.Fatalf("reply after route target change verdict = %d, err = %v; want TC_ACT_SHOT", ret, err)
+	}
+	if err := objs.ServiceRouteTable.Put(
+		serviceRouteKey(service),
+		UsidServiceRouteValue{TargetIfindex: 1, Mode: 1, ConsumerToken: 1, ProducerToken: 1, BackendAddr: service.As16()},
+	); err != nil {
+		t.Fatalf("restore service route target: %v", err)
+	}
+
+	if err := objs.ServiceAccessTable.Delete(accessKey); err != nil {
+		t.Fatalf("revoke service access: %v", err)
+	}
+	if ret, _, err := objs.UsidServiceEgress.Test(reply); err != nil || ret != tcActShot {
+		t.Fatalf("reply after revocation verdict = %d, err = %v; want TC_ACT_SHOT", ret, err)
+	}
+}
+
+func TestUsidServiceEgress_ReclaimsCollisionFromStaleRemoteGrant(t *testing.T) {
+	requireRoot(t)
+	objs := loadObjects(t)
+	const currentToken = uint64(2)
+	setServiceIdentity(t, objs, currentToken)
+	service := netip.MustParseAddr("fd20:70::100")
+	consumer := netip.MustParseAddr("fd20:70::2")
+	grantID := [16]byte{9}
+
+	if err := objs.ServiceRouteTable.Put(serviceRouteKey(service), UsidServiceRouteValue{
+		TargetIfindex: 1, Mode: 1, ConsumerToken: currentToken, ProducerToken: currentToken, BackendAddr: service.As16(),
+	}); err != nil {
+		t.Fatalf("populate service route: %v", err)
+	}
+	if err := objs.ServiceAccessTable.Put(UsidServiceAccessKey{
+		IngressIfindex: 1, Family: egressRouteFamilyINET6, Protocol: 6,
+		Port: bits.ReverseBytes16(8443), Addr: service.As16(),
+	}, UsidServiceAccessValue{AttachmentToken: currentToken}); err != nil {
+		t.Fatalf("populate service access: %v", err)
+	}
+	reverseKey := UsidServiceReverseKey{
+		IngressIfindex: 1, Family: egressRouteFamilyINET6, Protocol: 6,
+		SourcePort: bits.ReverseBytes16(8443), DestPort: bits.ReverseBytes16(49152),
+		SourceAddr: service.As16(), DestAddr: consumer.As16(),
+	}
+	if err := objs.ServiceReverseTable.Put(reverseKey, UsidServiceReverseValue{
+		Mode: 2, ProducerToken: currentToken, GrantId: grantID, ReturnSid: [16]byte{1}, FrontendAddr: service.As16(),
+	}); err != nil {
+		t.Fatalf("seed stale remote reverse: %v", err)
+	}
+	if err := objs.ServiceRemoteGrantTable.Put(UsidServiceRemoteGrantKey{
+		ProducerIfindex: 1, Family: egressRouteFamilyINET6, Protocol: 6,
+		Port: bits.ReverseBytes16(8443), GrantId: grantID, Addr: service.As16(),
+	}, UsidServiceRemoteGrantValue{ProducerToken: currentToken, ConsumerSid: [16]byte{2},
+		FrontendAddr: service.As16()}); err != nil {
+		t.Fatalf("seed stale remote grant: %v", err)
+	}
+
+	request := buildPlainV6PacketWithL4Ports(t, consumer, service, 49152, 8443)
+	if ret, _, err := objs.UsidServiceEgress.Test(request); err != nil || ret != tcActRedirect {
+		t.Fatalf("replacement request verdict = %d, err = %v; want TC_ACT_REDIRECT", ret, err)
+	}
+	var reverse UsidServiceReverseValue
+	if err := objs.ServiceReverseTable.Lookup(reverseKey, &reverse); err != nil {
+		t.Fatalf("lookup replacement reverse: %v", err)
+	}
+	if reverse.Mode != 1 || reverse.ConsumerToken != currentToken || reverse.ProducerToken != currentToken {
+		t.Fatalf("replacement reverse = %#v, want current local owner", reverse)
+	}
+}
+
+func TestUsidServiceEgress_ReclaimsCollisionFromStaleLocalRoute(t *testing.T) {
+	requireRoot(t)
+	objs := loadObjects(t)
+	const currentToken = uint64(2)
+	setServiceIdentity(t, objs, currentToken)
+	service := netip.MustParseAddr("fd20:70::100")
+	consumer := netip.MustParseAddr("fd20:70::2")
+	if err := objs.ServiceRouteTable.Put(serviceRouteKey(service), UsidServiceRouteValue{
+		TargetIfindex: 1, Mode: 1, ConsumerToken: currentToken, ProducerToken: currentToken, BackendAddr: service.As16(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := objs.ServiceAccessTable.Put(UsidServiceAccessKey{
+		IngressIfindex: 1, Family: egressRouteFamilyINET6, Protocol: 6,
+		Port: bits.ReverseBytes16(8443), Addr: service.As16(),
+	}, UsidServiceAccessValue{AttachmentToken: currentToken}); err != nil {
+		t.Fatal(err)
+	}
+	reverseKey := UsidServiceReverseKey{
+		IngressIfindex: 1, Family: egressRouteFamilyINET6, Protocol: 6,
+		SourcePort: bits.ReverseBytes16(8443), DestPort: bits.ReverseBytes16(49152),
+		SourceAddr: service.As16(), DestAddr: consumer.As16(),
+	}
+	if err := objs.ServiceReverseTable.Put(reverseKey, UsidServiceReverseValue{
+		ConsumerIfindex: 1, Mode: 1, ConsumerToken: 1, ProducerToken: 1, FrontendAddr: service.As16(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	request := buildPlainV6PacketWithL4Ports(t, consumer, service, 49152, 8443)
+	if ret, _, err := objs.UsidServiceEgress.Test(request); err != nil || ret != tcActRedirect {
+		t.Fatalf("replacement request verdict=%d err=%v, want redirect", ret, err)
+	}
+	var reverse UsidServiceReverseValue
+	if err := objs.ServiceReverseTable.Lookup(reverseKey, &reverse); err != nil {
+		t.Fatal(err)
+	}
+	if reverse.ConsumerToken != currentToken || reverse.ProducerToken != currentToken {
+		t.Fatalf("replacement reverse = %#v, want current tokens", reverse)
+	}
+}
+
 // TestUsidEgress_PassThroughEntryDefersToKernel covers the local
 // pass-through sentinel (egressroutemap.EgressRouteTable.RegisterPassThrough,
 // struct egress_route_value's own link_ifindex==0 doc comment): unlike
@@ -1418,28 +2009,32 @@ func TestUsidEgress_PassThroughEntryDefersToKernel(t *testing.T) {
 	); err != nil {
 		t.Fatalf("populate egress_route_table default entry: %v", err)
 	}
-	// The sibling attachment's own /96, registered pass-through: an
-	// all-zero value, link_ifindex included.
-	if err := objs.EgressRouteTable.Put(
-		egressRouteKey(tableID, egressRouteFamilyINET6, dst, 96),
-		UsidEgressRouteValue{},
-	); err != nil {
-		t.Fatalf("populate egress_route_table pass-through entry: %v", err)
-	}
+	// The sibling attachment's own /96, registered pass-through: a zero
+	// link_ifindex, with its owner (egressroutemap.PassThroughOwner) in the
+	// first SID byte. Every owner's entry must defer alike: a workload's (0)
+	// and an edge attachment's (1).
+	for _, owner := range []byte{0, 1} {
+		var value UsidEgressRouteValue
+		value.Sid[0] = owner
+		if err := objs.EgressRouteTable.Put(egressRouteKey(tableID, egressRouteFamilyINET6, dst, 96), value); err != nil {
+			t.Fatalf("populate egress_route_table pass-through entry: %v", err)
+		}
 
-	pkt := buildPacketWithV6Addrs(t,
-		netip.MustParseAddr("fd20:30:ff01::100:0"), dst,
-		netip.MustParseAddr("fd20:30:ff01::100:0"), dst)
+		pkt := buildPacketWithV6Addrs(t,
+			netip.MustParseAddr("fd20:30:ff01::100:0"), dst,
+			netip.MustParseAddr("fd20:30:ff01::100:0"), dst)
 
-	ret, out, err := objs.UsidEgress.Test(pkt)
-	if err != nil {
-		t.Fatalf("program test-run: %v", err)
-	}
-	if ret != tcActUnspec {
-		t.Errorf("verdict = %d, want TC_ACT_UNSPEC (%d) -- a pass-through hit must defer to the kernel", ret, tcActUnspec)
-	}
-	if string(out) != string(pkt) {
-		t.Errorf("packet mutated on a pass-through entry hit:\n in: % x\nout: % x", pkt, out)
+		ret, out, err := objs.UsidEgress.Test(pkt)
+		if err != nil {
+			t.Fatalf("program test-run: %v", err)
+		}
+		if ret != tcActUnspec {
+			t.Errorf("owner %d: verdict = %d, want TC_ACT_UNSPEC (%d) -- a pass-through hit must defer to the kernel",
+				owner, ret, tcActUnspec)
+		}
+		if string(out) != string(pkt) {
+			t.Errorf("owner %d: packet mutated on a pass-through entry hit:\n in: % x\nout: % x", owner, pkt, out)
+		}
 	}
 }
 
@@ -1780,7 +2375,7 @@ func TestUsidEgress_VIPSourcedReplyRedirectsToPublicUplinkNotNAT66(t *testing.T)
 
 	vipXlatKey := UsidVipXlatKey{
 		Block: block, Argument: argument, Proto: 6, // TCP
-		Direction: usidVIPXlatDirEgress, Port: bswap16(backendPort),
+		Direction: usidVIPXlatDirEgress, Port: bswap16(backendPort), Addr: backendReal.As16(),
 	}
 	if err := objs.VipXlatTable.Put(vipXlatKey, UsidVipXlatValue{
 		Addr: vip.As16(), Port: bswap16(backendPort),
@@ -1797,7 +2392,7 @@ func TestUsidEgress_VIPSourcedReplyRedirectsToPublicUplinkNotNAT66(t *testing.T)
 		t.Fatalf("populate public_uplink_table: %v", err)
 	}
 
-	pkt := buildPlainV6PacketWithL4Ports(t, backendReal, client, 6 /* TCP */, backendPort, clientPort)
+	pkt := buildPlainV6PacketWithL4Ports(t, backendReal, client, backendPort, clientPort)
 
 	ret, out, err := objs.UsidEgress.Test(pkt)
 	if err != nil {
@@ -1896,4 +2491,137 @@ func TestUsidEgress_LinkLocalAndMulticastDestinationsNeverMatchEgressRoute(t *te
 			}
 		})
 	}
+}
+
+// TestUsidEgress_NeighborDiscoveryNeverMatchesEgressRoute covers the gap
+// TestUsidEgress_LinkLocalAndMulticastDestinationsNeverMatchEgressRoute's own
+// carve-out left open: a solicited Neighbor Advertisement replying to this
+// VRF's own gateway address is unicast to a ULA, neither multicast nor
+// link-local, so that destination-scope carve-out alone does not exempt it.
+// Before usid_egress also bailed on the ICMPv6 message type, such a reply hit
+// this same ::/0 default and never reached the host-side NDP handling that
+// must answer it -- the tenant's gateway neighbor entry went to FAILED and
+// every packet through it died with a locally synthesized unreachable.
+func TestUsidEgress_NeighborDiscoveryNeverMatchesEgressRoute(t *testing.T) {
+	requireRoot(t)
+
+	const tableID = 12
+	sid := netip.MustParseAddr("2001:db8:ff09:9:e001::")
+	// gateway is this VRF's own ULA gateway address, the shape a solicited
+	// NA's destination takes -- not link-local, so the multicast/link-local
+	// carve-out does not exempt it.
+	gateway := netip.MustParseAddr("fd20:0:7::1")
+	guest := netip.MustParseAddr("fd20:0:7::1:0:0")
+
+	ndpTypes := []struct {
+		name string
+		typ  uint8
+	}{
+		{name: "router solicitation", typ: 133},
+		{name: "router advertisement", typ: 134},
+		{name: "neighbor solicitation", typ: 135},
+		{name: "neighbor advertisement", typ: 136},
+		{name: "redirect", typ: 137},
+	}
+	for _, tt := range ndpTypes {
+		t.Run(tt.name, func(t *testing.T) {
+			objs := loadObjects(t)
+			setUpEgressRouteAttachment(t, objs, 0xaabbcc, 0x600, tableID)
+
+			// A ::/0 default entry -- the exact shape EgressDefaultRouteAdd
+			// installs -- so this test proves the exclusion, not just "no
+			// route happened to match."
+			if err := objs.EgressRouteTable.Put(
+				egressRouteKey(tableID, egressRouteFamilyINET6, netip.IPv6Unspecified(), 0),
+				UsidEgressRouteValue{Sid: sid.As16()},
+			); err != nil {
+				t.Fatalf("populate egress_route_table default entry: %v", err)
+			}
+			if err := objs.NodeSrcAddrTable.Put(uint32(0), netip.MustParseAddr("2001:db8:1:10::2").As16()); err != nil {
+				t.Fatalf("populate node_src_addr_table: %v", err)
+			}
+
+			pkt := buildPlainV6PacketWithICMPv6Type(t, guest, gateway, tt.typ)
+			ret, out, err := objs.UsidEgress.Test(pkt)
+			if err != nil {
+				t.Fatalf("program test-run: %v", err)
+			}
+			if ret != tcActUnspec {
+				t.Errorf("verdict = %d, want TC_ACT_UNSPEC (%d) -- must never be claimed by the default route", ret, tcActUnspec)
+			}
+			if string(out) != string(pkt) {
+				t.Errorf("packet mutated for excluded ICMPv6 type %d:\n in: % x\nout: % x", tt.typ, pkt, out)
+			}
+		})
+	}
+
+	// A non-NDP ICMPv6 message to the same gateway address is ordinary
+	// traffic and must still be free to match the default route, proving the
+	// carve-out is scoped to Neighbor Discovery's message types and not
+	// ICMPv6 wholesale.
+	t.Run("echo request is not exempted", func(t *testing.T) {
+		objs := loadObjects(t)
+		setUpEgressRouteAttachment(t, objs, 0xaabbcc, 0x600, tableID)
+
+		// A route entry with no link_ifindex is a local pass-through, deferring
+		// to the kernel regardless of message type -- see
+		// TestUsidEgress_RouteMissPassesThroughUnmodified's neighbor,
+		// TestUsidEgress_PassThroughEntryDefersToKernel. Proving this packet is
+		// *not* exempted needs a real redirect target, so it takes the same
+		// fully-populated entry TestUsidEgress_RouteHitPushesIPv6InIPv6OuterHeader
+		// uses, not the bare Sid-only entry the exclusion cases above use, which
+		// would return TC_ACT_UNSPEC for this packet too, just for the
+		// unrelated reason of being a pass-through entry.
+		dmac := [6]byte{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA}
+		smac := [6]byte{0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB}
+		// loopback always exists; redirect delivery itself is a live-cluster
+		// concern, see the neighbor test above
+		const linkIfindex = 1
+		if err := objs.EgressRouteTable.Put(
+			egressRouteKey(tableID, egressRouteFamilyINET6, netip.IPv6Unspecified(), 0),
+			UsidEgressRouteValue{Sid: sid.As16(), LinkIfindex: linkIfindex, Dmac: dmac, Smac: smac},
+		); err != nil {
+			t.Fatalf("populate egress_route_table default entry: %v", err)
+		}
+		setUpNodeSIDBase(t, objs, netip.MustParseAddr("2001:db8:ff01:1:e000::"), 0x600)
+
+		const icmpv6EchoRequest = 128
+		pkt := buildPlainV6PacketWithICMPv6Type(t, guest, gateway, icmpv6EchoRequest)
+		ret, _, err := objs.UsidEgress.Test(pkt)
+		if err != nil {
+			t.Fatalf("program test-run: %v", err)
+		}
+		if ret != tcActRedirect {
+			t.Errorf("verdict = %d, want TC_ACT_REDIRECT (%d) -- the default route must still claim ordinary traffic",
+				ret, tcActRedirect)
+		}
+	})
+}
+
+// buildPlainV6PacketWithICMPv6Type builds a single-level Ethernet+IPv6 packet
+// whose payload is a minimal ICMPv6 header of the given type, for
+// usid_egress's NDP carve-out. code and checksum are left zero; nothing under
+// test reads them.
+func buildPlainV6PacketWithICMPv6Type(t *testing.T, src, dst netip.Addr, icmpv6Type uint8) []byte {
+	t.Helper()
+	const icmpv6HeaderLen = 4
+	const icmpv6NextHeader = 58
+
+	pkt := make([]byte, 0, ethHeaderLen+ip6HeaderLen+icmpv6HeaderLen)
+	pkt = append(pkt, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA)
+	pkt = append(pkt, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB)
+	pkt = append(pkt, 0x86, 0xDD)
+
+	pkt = append(pkt, 0x60, 0x00, 0x00, 0x00)
+	pkt = append(pkt, byte(icmpv6HeaderLen>>8), byte(icmpv6HeaderLen))
+	pkt = append(pkt, icmpv6NextHeader)
+	pkt = append(pkt, 255) // hop_limit -- NDP requires 255, irrelevant to this program but kept realistic
+	srcBytes := src.As16()
+	pkt = append(pkt, srcBytes[:]...)
+	dstBytes := dst.As16()
+	pkt = append(pkt, dstBytes[:]...)
+
+	pkt = append(pkt, icmpv6Type, 0x00, 0x00, 0x00) // type, code, checksum(2)
+
+	return pkt
 }

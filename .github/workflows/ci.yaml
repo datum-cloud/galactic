@@ -13,6 +13,10 @@ on:
 
 env:
   GO_VERSION: '1.26'
+  # Pinned rather than 3.x: setup-task resolves a range from git tags, so a
+  # tag pushed before its release assets exist (v3.54.0) breaks every job
+  # with a 404 on download.
+  TASK_VERSION: '3.53.1'
   # Pins every job's regeneration of internal/plumbing/ebpf/prog's bpf2go
   # output (usid_bpfel/eb.go and their embedded .o's; not committed, see
   # that package's doc.go) to the same explicit clang version, rather than
@@ -41,12 +45,13 @@ jobs:
 
       - uses: arduino/setup-task@v3.0.0
         with:
-          version: 3.x
+          version: ${{ env.TASK_VERSION }}
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install eBPF build dependencies
         # `task lint` type-checks the whole module, which needs
         # internal/plumbing/ebpf/prog's bpf2go output regenerated first.
+        timeout-minutes: 6
         uses: ./.github/actions/install-ebpf-deps
 
       - name: Run lint
@@ -55,7 +60,9 @@ jobs:
   test-unit:
     name: Unit Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # The race-enabled suite plus the example modules take about 12 minutes on
+    # a typical runner and over 15 on a slow one.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
 
@@ -65,13 +72,22 @@ jobs:
 
       - uses: arduino/setup-task@v3.0.0
         with:
-          version: 3.x
+          version: ${{ env.TASK_VERSION }}
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install eBPF build dependencies
         # `task test:unit` builds internal/plumbing/ebpf/prog, which needs
         # its bpf2go output regenerated first.
+        timeout-minutes: 6
         uses: ./.github/actions/install-ebpf-deps
+
+      - name: Install envtest binaries
+        # The CRD schema tests (api/v1alpha1, internal/fabric/api/v1alpha1)
+        # need a real kube-apiserver and etcd, and skip without them.
+        run: |
+          assets="$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25 use 1.37.x --bin-dir "$RUNNER_TEMP/envtest" -p path)"
+          test -x "$assets/kube-apiserver"
+          echo "KUBEBUILDER_ASSETS=$assets" >> "$GITHUB_ENV"
 
       - name: Run unit tests
         run: task test:unit
@@ -113,14 +129,15 @@ jobs:
 
       - uses: arduino/setup-task@v3.0.0
         with:
-          version: 3.x
+          version: ${{ env.TASK_VERSION }}
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Mark workspace as safe for root
         # actions/checkout leaves the repo owned by the runner user; git
         # refuses "dubious ownership" once root reads it below, which
-        # would otherwise make `go test`'s VCS stamping fail.
-        run: sudo git config --global --add safe.directory "$GITHUB_WORKSPACE"
+        # would otherwise make `go test`'s VCS stamping fail. Written to the
+        # system config so it applies whatever HOME root runs with below.
+        run: sudo git config --system --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Load vrf kernel module
         # internal/cni's bgp_ebpf_test.go creates a real netlink.Vrf link
@@ -128,38 +145,52 @@ jobs:
         # "operation not supported" (EOPNOTSUPP) on this runner: the vrf
         # module isn't built into its kernel and isn't preinstalled either,
         # so a bare `modprobe vrf` 404s with "Module vrf not found". It
-        # lives in linux-modules-extra-<kernel-version> -- pinned to
-        # `uname -r` rather than the unversioned meta-package, which can
-        # pull a newer kernel's modules than the one actually running --
-        # same fix and same reasoning as scripts/ci.sh's e2etest case,
-        # which needs this for the same underlying reason (SEG6Local
-        # END.DT46's VRFTABLE flag) and already does this exact install.
+        # lives in linux-modules-extra-<kernel-version> on kernels that
+        # split their modules -- pinned to `uname -r` rather than the
+        # unversioned meta-package, which can pull a newer kernel's
+        # modules than the one actually running. Kernels that ship no
+        # such package carry vrf in the modules installed with the
+        # kernel, so the package is installed only when modprobe cannot
+        # find the module. Same fix and same reasoning as scripts/ci.sh's
+        # e2etest case, which needs this for the same underlying reason
+        # (SEG6Local END.DT46's VRFTABLE flag).
         #
         # -o Acquire::Retries/::*::Timeout: see install-ebpf-deps' own
         # identical flags -- without them this step hung the whole job
         # against a stalled mirror until timeout-minutes killed it (#425).
         run: |
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 update -qq
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
-          sudo modprobe vrf
+          if ! sudo modprobe vrf; then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 update -qq
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+            sudo modprobe vrf
+          fi
 
       - name: Install eBPF build dependencies
         # `task test:unit-root` builds internal/plumbing/ebpf/prog, which
         # needs its bpf2go output regenerated first. This runs as the
         # unprivileged runner user -- it's the regeneration below, run as
-        # root via `sudo -E task test:unit-root`, that needs clang on
-        # root's PATH, which -E's preserved PATH (asserted explicitly via
-        # `env "PATH=$PATH"`) already covers.
+        # root, that needs clang-18 and llvm-strip-18 on root's PATH and
+        # BPF2GO_CC in root's environment, both passed explicitly there.
+        timeout-minutes: 6
         uses: ./.github/actions/install-ebpf-deps
 
+      - name: Install envtest binaries
+        # The traffic policy node reconciler's test needs a real API server
+        # as well as root, and skips without one.
+        run: |
+          assets="$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25 use 1.37.x --bin-dir "$RUNNER_TEMP/envtest" -p path)"
+          test -x "$assets/kube-apiserver"
+          echo "KUBEBUILDER_ASSETS=$assets" >> "$GITHUB_ENV"
+
       - name: Run root-gated unit tests as root
-        # sudo's secure_path policy overrides -E's preserved PATH for
-        # exactly the PATH variable, which would hide the go/task binaries
-        # setup-go/setup-task just installed -- routing through `env`
-        # re-asserts it explicitly. -E otherwise keeps HOME (and so
-        # GOPATH/GOMODCACHE) pointed at the same module cache test-unit
-        # already populated, instead of root's empty one.
-        run: sudo -E env "PATH=$PATH" task test:unit-root
+        # The runner's sudo ignores -E, so every variable the run needs is
+        # passed to `env` by name. PATH keeps the go/task binaries that
+        # setup-go/setup-task installed, which sudo's secure_path hides.
+        # HOME keeps GOPATH/GOMODCACHE on the module cache test-unit
+        # populated. BPF2GO_CC selects clang-18 and, from it, llvm-strip-18,
+        # the only llvm-strip installed. KUBEBUILDER_ASSETS points the
+        # envtest-backed tests at the API server installed above.
+        run: sudo env "PATH=$PATH" "HOME=$HOME" "BPF2GO_CC=$BPF2GO_CC" "KUBEBUILDER_ASSETS=$KUBEBUILDER_ASSETS" task test:unit-root
 
   build:
     name: Build
@@ -174,13 +205,14 @@ jobs:
 
       - uses: arduino/setup-task@v3.0.0
         with:
-          version: 3.x
+          version: ${{ env.TASK_VERSION }}
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install eBPF build dependencies
         # `task build`'s build:ebpf step regenerates
         # internal/plumbing/ebpf/prog's bpf2go output before it builds any
         # binary -- see the composite action for the package pins.
+        timeout-minutes: 6
         uses: ./.github/actions/install-ebpf-deps
 
       - name: Build binary
@@ -191,6 +223,65 @@ jobs:
         # there's nothing checked in for this to drift against; it's
         # produced fresh on every build, here exactly as everywhere else.
         run: task build
+
+  # The Looking Glass service API bundle publish.yaml attaches to releases:
+  # built and verified here so a broken bundle fails a pull request rather
+  # than a release.
+  service-api:
+    name: Service API bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Install buf
+        run: go install github.com/bufbuild/buf/cmd/buf@v1.70.0
+
+      - name: Build and verify the bundle
+        run: |
+          hack/service-api-bundle.sh ci dist
+          cd dist && sha256sum -c SHA256SUMS
+
+  # The opt-in Kustomize Components that must be listed in order fail their
+  # build when one is missing; tests/manifests renders each composition. The
+  # same task checks every manifest's log level and format.
+  manifests:
+    name: Manifests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - uses: arduino/setup-task@v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Render the manifests and check log settings
+        run: task test:manifests
+
+  alerts:
+    name: Alerts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: arduino/setup-task@v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Test the alert rules
+        run: task test:alerts
 
   # Tier 2: Integration tests (every PR, main branch, and releases)
   test-e2e:
@@ -207,7 +298,7 @@ jobs:
 
       - uses: arduino/setup-task@v3.0.0
         with:
-          version: 3.x
+          version: ${{ env.TASK_VERSION }}
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install eBPF build dependencies
@@ -216,6 +307,7 @@ jobs:
         # inside containers/galactic-cni/Dockerfile's builder stage), which
         # needs internal/plumbing/ebpf/prog's bpf2go output regenerated
         # first.
+        timeout-minutes: 6
         uses: ./.github/actions/install-ebpf-deps
 
       - name: Run E2E tests

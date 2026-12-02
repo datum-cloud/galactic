@@ -11,12 +11,26 @@ control_plane() {
 
 # copy_to NODE SRC [DEST]
 # SRC is relative to RESOURCES_DIR; DEST defaults to the same path under
-# /galactic/resources/ on the node. docker cp requires DEST's parent to
-# already exist (it won't create intermediate directories), which matters
-# once SRC nests more than one level deep (e.g. "tenants/ns10") — so create
-# it first.
+# /galactic/resources/ on the node. DEST is replaced, not merged into: docker
+# cp copies SRC *into* a DEST that already exists, nesting it one level down,
+# so a rerun against a provisioned node would leave the old copy where
+# kustomize reads it and `kubectl apply` would report it unchanged. docker cp
+# also requires DEST's parent to exist, which matters once SRC nests more
+# than one level deep (e.g. "tenants/ns10"), so that is created first.
 copy_to() {
   local node="$1" src="$2" dest="${3:-/galactic/resources/${2}/}"
+  case "${dest}" in
+    *..*)
+      echo "copy_to: refusing to replace ${dest}: it contains .." >&2
+      return 1
+      ;;
+    /galactic/?*) ;;
+    *)
+      echo "copy_to: refusing to replace ${dest}: not under /galactic/" >&2
+      return 1
+      ;;
+  esac
+  docker exec "${node}" rm -rf "${dest}"
   docker exec "${node}" mkdir -p "$(dirname "${dest}")"
   docker cp "${RESOURCES_DIR}/${src}" "${node}:${dest}"
 }
@@ -32,6 +46,21 @@ copy_to() {
 copy_config() {
   local node="$1"
   docker cp "${CONFIG_DIR}" "${node}:/galactic/config"
+}
+
+# copy_fabric_config NODE copies config/fabric-router/ onto NODE, nested under
+# resources/fabric-router/base/ so the base overlay's "fabric" resource
+# reference resolves. rm -rf first: like deploy-galactic-router.sh's
+# copy_router_config, docker cp nests SRC inside an already-existing DEST
+# dir instead of overwriting it, so a rerun against an already-provisioned
+# node would silently keep serving the prior copy from underneath the new
+# one -- kubectl would then report the DaemonSet "unchanged" even after a
+# real manifest edit (found live: a fabric-lab-patch.yaml affinity fix
+# never took effect on a redeploy until this guard was added).
+copy_fabric_config() {
+  local node="$1"
+  docker exec "${node}" rm -rf /galactic/resources/fabric-router/base/fabric
+  docker cp "${CONFIG_DIR}/fabric-router" "${node}:/galactic/resources/fabric-router/base/fabric"
 }
 
 apply_k() {
@@ -98,4 +127,32 @@ pod_ip6() {
 ping_pod() {
   local node="$1" ns="$2" pod="$3" family="$4" ip="$5"
   docker exec "${node}" kubectl exec -n "${ns}" "${pod}" -- ping "${family}" -c 3 -W 2 "${ip}"
+}
+
+# site_kubeconfig SITE writes a current kubeconfig for SITE's Kind cluster to
+# a temporary file and prints its path, for host-side tools (helm, kubectl)
+# that cannot run inside a node. The kubeconfigs `deploy:clusters` exports go
+# stale whenever Kind restarts a cluster on a new API port.
+site_kubeconfig() {
+  local f
+  f=$(mktemp "${TMPDIR:-/tmp}/${1}.kubeconfig.XXXXXX")
+  kind get kubeconfig --name "$1" > "${f}"
+  echo "${f}"
+}
+
+# pick_port sets PORT_PICKED to a client source port in 20000-59999 that no
+# earlier call in this run returned. The VIP checks draw each flow's port at
+# random rather than counting up: the gateway's flow hash maps consecutive
+# ports to correlated Maglev slots, so a run of consecutive ports often lands
+# on one backend and proves nothing about the spread. It sets a variable
+# rather than printing, so the record of used ports survives the call.
+declare -gA PORTS_USED=()
+pick_port() {
+  local p
+  while :; do
+    p=$((((RANDOM << 15) | RANDOM) % 40000 + 20000))
+    [ -n "${PORTS_USED[${p}]:-}" ] || break
+  done
+  PORTS_USED[${p}]=1
+  PORT_PICKED=${p}
 }

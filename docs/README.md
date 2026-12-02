@@ -1,64 +1,46 @@
-# Galactic Docs
+# Galactic documentation
 
-Index of everything under `docs/`. `AGENTS.md`/`CLAUDE.md` at the repo root
-is the primary entry point for working in this codebase (architecture
-reference table, dev workflow, deployment overview) — start there first.
-This page exists to help you find a specific document once you already know
-roughly what you're looking for.
+Galactic connects VPC workloads through SRv6, BGP and Linux networking. Start
+with the [system overview](overview.md) for components and ownership, or
+[run the local lab](getting-started.md) to exercise the packet paths.
 
-## Architecture — the "why" and internal design
+## Find a task
 
-One self-contained reference per binary/subsystem (layout, entry points,
-data flow, module reference, known constraints):
+| I want to…                                           | Start here                                                                             |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| Understand components and packet paths               | [Overview](overview.md), [system diagrams](architecture/README.md)                     |
+| Build, test or contribute                            | [Development](development/README.md), [coding conventions](development/conventions.md) |
+| Run a complete development environment               | [Local lab walkthrough](getting-started.md)                                            |
+| Deploy or operate a component                        | The component guides below and [shared operations](operations/README.md)               |
+| Inspect metrics and alerts                           | [Observability](observability/README.md)                                               |
+| Look up API resources                                | [API reference index](api/README.md)                                                   |
+| Evaluate a proposal or remaining implementation work | [Designs](designs/README.md)                                                           |
+| Find a dated review or test result                   | [Archive](archive/README.md)                                                           |
+| Change this documentation                            | [Documentation maintenance](development/documentation.md)                              |
 
-- [agents/ARCHITECTURE-CNI.md](agents/ARCHITECTURE-CNI.md) — the CNI attach
-  chain (`galactic-cni`, `-veth`, `-tap`, `-ipam`, `-bgp`, `-route`).
-- [agents/ARCHITECTURE-ROUTER.md](agents/ARCHITECTURE-ROUTER.md) — the
-  BGP/EVPN control plane (`galactic-router`, embedded GoBGP, GC).
-- [agents/ARCHITECTURE-GATEWAY.md](agents/ARCHITECTURE-GATEWAY.md) — the edge
-  XDP DSR NAT+LB gateway (`galactic-gateway`, `NetworkGateway`/`NetworkRule`).
-- [agents/ARCHITECTURE.md](agents/ARCHITECTURE.md) — superseded by the three
-  documents above; kept only as a redirect for old links.
-- [agents/CONVENTIONS.md](agents/CONVENTIONS.md) — Go naming, error
-  handling, testing patterns, linting, and commit-message conventions
-  enforced across every binary.
-- [node-labels.md](node-labels.md) — the `galactic.datumapis.com/*`
-  node-labeling scheme shared across `galactic-cni`, `-router`, `-gateway`,
-  `-nat66`, and `fabric-router`; cross-cutting, owned by no single component.
-- [architecture/README.md](architecture/README.md) — C4-model diagrams (system
-  context, container) rendered from PlantUML sources.
+## Component guides
 
-## Configuration — the "how" of deploying and operating each binary
+| Area                        | Architecture and behavior                                                                                                                            | Configuration and operation                                                                                                                                                  |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Workload attachment         | [CNI overview](cni/README.md), [architecture](cni/architecture.md), [ADD/DEL](cni/cni-cmd-sequence.md), [garbage collection](cni/gc-cmd-sequence.md) | [Chain configuration](cni/configuration.md), [environment](cni/environment-variables.md), [conflist fields](cni/conflist-reference.md), [examples](cni/conflist-examples.md) |
+| Tenant routing              | [Router architecture](router/architecture.md)                                                                                                        | [Router configuration](router/configuration.md)                                                                                                                              |
+| Public ingress              | [Gateway architecture](gateway/architecture.md), [backend health](gateway/backend-health.md)                                                         | [Deployment](gateway/deployment.md), [configuration](gateway/configuration.md)                                                                                               |
+| Public egress               | [Active/active egress](nat/active-active.md)                                                                                                         | [Deployment](nat/deployment.md), [configuration](nat/configuration.md), [rollout and rollback](nat/active-active-rollout.md)                                                 |
+| Cluster controllers         | [Cell and fabric roles](controller/README.md)                                                                                                        | [API migration](operations/migrations/galactic-api-consolidation.md)                                                                                                         |
+| Interface traffic policy    | [Node behavior](traffic-policy/node.md), [cell behavior](traffic-policy/controller.md)                                                               | [Rollout and rollback](traffic-policy/rollout.md)                                                                                                                            |
+| Underlay and fabric routing | [Fabric routing index](fabric-routing/README.md), [topology](fabric-routing/topology.md)                                                             | [Operations](fabric-routing/operations.md)                                                                                                                                   |
+| VPC ingress sidecar         | [VPC ingress metrics](observability/vpc-ingress.md)                                                                                                  | [Configuration](vrf/configuration.md)                                                                                                                                        |
+| Fabric diagnostics          | [Fabric API index](fabric-api/README.md), [architecture](fabric-api/architecture.md), [query API](fabric-api/api.md)                                 | [Deployment](fabric-api/deployment.md), [configuration](fabric-api/configuration.md), [operations](fabric-api/operations.md), [load test](fabric-api/load-test.md)           |
+| Provider attachments        | [Edge index](edge/README.md), [provider contract](edge/provider-contract.md)                                                                         | [Troubleshooting](edge/troubleshooting.md)                                                                                                                                   |
+| Private services            | [Private-service routing](private-services/README.md)                                                                                                | Configuration and qualification limits are recorded in the same guide.                                                                                                       |
 
-- [router/configuration.md](router/configuration.md) — `galactic-router`
-  env vars/CLI flags, the webhook options, and DaemonSet examples.
-- [gateway/configuration.md](gateway/configuration.md) — `galactic-gateway`
-  deployment (node labeling, RBAC, per-node overlay), its config reference,
-  and the `NetworkGateway`/`NetworkRule`/`ServiceVIPBinding` CRD fields.
-- [nat/configuration.md](nat/configuration.md) — `galactic-nat` config
-  reference, the `EgressShard` CRD, and the `galactic-cni`-side shard
-  membership settings that point tenant nodes at it.
-- [cni/README.md](cni/README.md) — entry point for the `galactic-cni` docs
-  subtree; from there:
-  - [cni/environment-variables.md](cni/environment-variables.md) — every
-    `GALACTIC_CNI_*`/`GALACTIC_IPAM_*` env var and conflist `HostConf` field.
-  - [cni/conflist-reference.md](cni/conflist-reference.md) /
-    [cni/conflist-examples.md](cni/conflist-examples.md) — the conflist field
-    reference and worked, copy-pasteable examples.
-  - [cni/cni-cmd-sequence.md](cni/cni-cmd-sequence.md) /
-    [cni/gc-cmd-sequence.md](cni/gc-cmd-sequence.md) — Mermaid sequence
-    diagrams for the attach/detach path and orphan garbage collection.
+## Reading status correctly
 
-## Proposals and exploratory design
+Component guides describe the current repository. A feature may still be
+disabled by default or require deployment-specific qualification. Designs state
+their implementation status; historical reviews and measurements retain their
+original scope and date. None of those is a substitute for a release's rollout
+and acceptance checks.
 
-Not descriptions of what's implemented today — read the architecture docs
-above for that.
-
-- [enhancements/proposals/masque-gateway-design.md](enhancements/proposals/masque-gateway-design.md)
-  — an alternative MASQUE/QUIC/Iroh-based ingress gateway design, distinct
-  from the implemented `galactic-gateway` (XDP DSR over a Maglev ring).
-- [enhancements/networking/latency-aware-routing/README.md](enhancements/networking/latency-aware-routing/README.md)
-  — latency-aware SRv6 path selection as a tenant-facing routing policy.
-  `status: provisional`, `stage: alpha`.
-- [enhancements/networking/srv6-ingress-source-filtering/README.md](enhancements/networking/srv6-ingress-source-filtering/README.md)
-  — accept SRv6 traffic only from known fabric peers, in the uSID ingress and NAT gateway datapaths.
+The legacy `agents/`, `enhancements/` and other moved paths contain compatibility
+pointers for existing links. Use the canonical pages indexed here for new links.

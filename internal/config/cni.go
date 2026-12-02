@@ -5,10 +5,14 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"go.datum.net/galactic/internal/plumbing/dan"
 )
@@ -37,6 +41,17 @@ const (
 	// where a deployment needs this filter ordered differently.
 	EnvCNIEBPFFilterPriority = "GALACTIC_CNI_EBPF_FILTER_PRIORITY"
 
+	// EnvCNITCPMSSClamp sets the fabric MTU the uSID datapath sizes tenant
+	// traffic to: the TCP MSS it clamps SYNs crossing the fabric to, and the
+	// largest packet it encapsulates, above which it answers with an ICMP
+	// Packet Too Big or Fragmentation Needed. "auto" (the default) sizes both
+	// from the smallest uplink MTU, "off" disables both, and a number is the
+	// fabric MTU to size them against, for a path whose real MTU is below what
+	// the interfaces report. Read only by galactic-cni run, which writes the
+	// datapath's mss_clamp_table and encap_mtu_table. See
+	// internal/plumbing/ebpf/mssclamp.
+	EnvCNITCPMSSClamp = "GALACTIC_CNI_TCP_MSS_CLAMP"
+
 	// EnvCNIEgressShardSIDs is a comma-separated list of every live egress
 	// shard's SID: the fabric-wide membership a tenant VRF's egress routes need.
 	// One SID per shard covers both address families -- a shard decides which
@@ -49,7 +64,7 @@ const (
 	// it carries is a placeholder. Every attachment's ADD rewrites that
 	// Argument to its own VRFID before installing the route, which is what
 	// lets a shard tell two tenants on one node apart -- see
-	// internal/cnibgp's shardSIDsForTenant. An entry that is not a well-formed
+	// attachreg.ShardSIDsForTenant. An entry that is not a well-formed
 	// uFMT 48+16 address fails the ADD there rather than being passed through.
 	//
 	// The installer resolves it once at startup, from its real pod environment
@@ -68,8 +83,11 @@ const (
 	// is stated in its own CNI config, that being a property of the workload.
 	EnvCNIDANDir = "GALACTIC_CNI_DAN_DIR"
 
-	// EnvCNINAT64Prefix is the fabric-wide NAT64 prefix, and setting it is what
-	// gives a tenant VRF a route toward IPv4 reachability.
+	// EnvCNINAT64Prefix is the comma-separated list of fabric-wide NAT64 /96
+	// prefixes, and setting it is what gives a tenant VRF a route toward IPv4
+	// reachability: one route per prefix, all toward the same shard SID, so a
+	// Network-Specific Prefix and the RFC 6052 Well-Known Prefix can be served
+	// together.
 	//
 	// It has to be installed as its own more-specific route rather than relying
 	// on the ::/0 default, because the two are independent: a VRF may have NAT64
@@ -80,7 +98,183 @@ const (
 	// Unset or empty means this fabric has no NAT64, and a VRF gets no such
 	// route -- not an error.
 	EnvCNINAT64Prefix = "GALACTIC_CNI_NAT64_PREFIX"
+
+	// EnvCNIEgressMode selects how a tenant VRF's egress reaches the
+	// cluster's egress shards. EgressModeOrdered, the default, sends each VRF
+	// to the first shard in EnvCNIEgressShardSIDs that resolves.
+	// EgressModeHashed spreads tenants across every healthy EgressShard in the
+	// cluster, picking a shard per tenant address in the datapath, and does not
+	// read EnvCNIEgressShardSIDs. Read only by galactic-cni run, which owns
+	// the shard group CNI ADD then follows.
+	EnvCNIEgressMode = "GALACTIC_CNI_EGRESS_MODE"
+
+	// EnvCNIEgressHash selects what hashed mode hashes: "source" (the
+	// default) keeps every connection from one tenant address on one shard
+	// and one public address, as RFC 4787 REQ-2 asks; "flow" hashes the
+	// 5-tuple, spreading one heavy address over every shard at the cost of
+	// that pairing.
+	EnvCNIEgressHash = "GALACTIC_CNI_EGRESS_HASH"
+
+	// EnvCNIEgressPinIdle is how long, as a Go duration, hashed mode keeps a
+	// tenant address on the shard it was first sent to after its last packet,
+	// so adding or draining a shard does not move established sessions. A zero
+	// duration ("0", "0s", "0m") turns pinning off. The default,
+	// DefaultEgressPinIdle, is the egress shard's longest idle timeout.
+	EnvCNIEgressPinIdle = "GALACTIC_CNI_EGRESS_PIN_IDLE"
+
+	// EnvCNIEgressPoolMinActive is the fewest active egress shards the cluster
+	// is expected to have. It is exported as a metric for the pool alert to
+	// compare against, and does not change forwarding. A NAT64 standby held
+	// out of a class counts toward it there. Default 1.
+	EnvCNIEgressPoolMinActive = "GALACTIC_CNI_EGRESS_POOL_MIN_ACTIVE"
+
+	// EnvCNITrafficPolicy is the node's interface traffic policy mode: "off"
+	// (the default) loads the policy programs but decides nothing, "audit"
+	// decides and counts every packet but forwards as before, and "enforce"
+	// drops what policy denies. Read by galactic-cni run, which writes it
+	// where the datapath and the CNI plugins read it.
+	EnvCNITrafficPolicy = "GALACTIC_CNI_TRAFFIC_POLICY"
+
+	// EnvCNIPolicyMark is the skb mark usid_ingress sets on a packet whose
+	// ingress policy it already decided and delivers through the host
+	// interface, so tp_deliver does not decide it twice. It must not collide
+	// with a mark another host component uses; 0 disables it, which counts
+	// such packets twice. Default DefaultPolicyMark.
+	EnvCNIPolicyMark = "GALACTIC_CNI_POLICY_MARK"
+
+	// EnvCNITrafficPolicyKernelCheck, when "false", skips the traffic policy
+	// preflight's kernel version check, for a distribution kernel older than
+	// 6.8 that carries the inner-map freeing fix. Default true.
+	EnvCNITrafficPolicyKernelCheck = "GALACTIC_CNI_TRAFFIC_POLICY_KERNEL_CHECK"
 )
+
+// The EnvCNITrafficPolicy values.
+const (
+	TrafficPolicyOff     = "off"
+	TrafficPolicyAudit   = "audit"
+	TrafficPolicyEnforce = "enforce"
+)
+
+// DefaultPolicyMark is EnvCNIPolicyMark's default.
+const DefaultPolicyMark uint32 = 0x0de10000
+
+// TrafficPolicyConfig is galactic-cni run's traffic policy configuration.
+type TrafficPolicyConfig struct {
+	Mode        string
+	Mark        uint32
+	KernelCheck bool
+}
+
+// ParseTrafficPolicyConfig reads the traffic policy settings from getenv. A
+// set but invalid value is an error, so a typo fails the installer at
+// startup instead of silently leaving enforcement off.
+func ParseTrafficPolicyConfig(getenv func(string) string) (TrafficPolicyConfig, error) {
+	cfg := TrafficPolicyConfig{Mode: TrafficPolicyOff, Mark: DefaultPolicyMark, KernelCheck: true}
+	var errs []error
+	switch mode := strings.TrimSpace(getenv(EnvCNITrafficPolicy)); mode {
+	case "":
+	case TrafficPolicyOff, TrafficPolicyAudit, TrafficPolicyEnforce:
+		cfg.Mode = mode
+	default:
+		errs = append(errs, fmt.Errorf("%s=%q: want %q, %q or %q", EnvCNITrafficPolicy, mode,
+			TrafficPolicyOff, TrafficPolicyAudit, TrafficPolicyEnforce))
+	}
+	if raw := strings.TrimSpace(getenv(EnvCNIPolicyMark)); raw != "" {
+		mark, err := strconv.ParseUint(raw, 0, 32)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s=%q: %w", EnvCNIPolicyMark, raw, err))
+		} else {
+			cfg.Mark = uint32(mark)
+		}
+	}
+	if raw := strings.TrimSpace(getenv(EnvCNITrafficPolicyKernelCheck)); raw != "" {
+		check, err := strconv.ParseBool(raw)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s=%q: %w", EnvCNITrafficPolicyKernelCheck, raw, err))
+		} else {
+			cfg.KernelCheck = check
+		}
+	}
+	return cfg, errors.Join(errs...)
+}
+
+// EgressMode is how tenant VRFs reach the cluster's egress shards; see
+// EnvCNIEgressMode.
+type EgressMode string
+
+// The EgressMode values.
+const (
+	EgressModeOrdered EgressMode = "ordered"
+	EgressModeHashed  EgressMode = "hashed"
+)
+
+// The EnvCNIEgressHash values.
+const (
+	EgressHashSource = "source"
+	EgressHashFlow   = "flow"
+)
+
+// DefaultEgressPinIdle is EnvCNIEgressPinIdle's default: 2 h 4 min, the
+// egress shard's established-TCP idle timeout (RFC 5382 REQ-5).
+const DefaultEgressPinIdle = 2*time.Hour + 4*time.Minute
+
+// EgressGroupConfig is galactic-cni run's hashed-mode configuration.
+type EgressGroupConfig struct {
+	Mode    EgressMode
+	Hash    string
+	PinIdle time.Duration
+	// MinActive is EnvCNIEgressPoolMinActive.
+	MinActive int
+}
+
+// ParseEgressGroupConfig reads the hashed-mode settings from getenv. Unset
+// values take their defaults; a set but invalid one is an error, so a typo
+// fails the installer at startup instead of silently running ordered.
+func ParseEgressGroupConfig(getenv func(string) string) (EgressGroupConfig, error) {
+	cfg := EgressGroupConfig{
+		Mode:      EgressModeOrdered,
+		Hash:      EgressHashSource,
+		PinIdle:   DefaultEgressPinIdle,
+		MinActive: 1,
+	}
+	var errs []error
+	switch mode := EgressMode(strings.TrimSpace(getenv(EnvCNIEgressMode))); mode {
+	case "":
+	case EgressModeOrdered, EgressModeHashed:
+		cfg.Mode = mode
+	default:
+		errs = append(errs, fmt.Errorf("%s=%q: want %q or %q", EnvCNIEgressMode, mode, EgressModeOrdered, EgressModeHashed))
+	}
+	switch hash := strings.TrimSpace(getenv(EnvCNIEgressHash)); hash {
+	case "":
+	case EgressHashSource, EgressHashFlow:
+		cfg.Hash = hash
+	default:
+		errs = append(errs, fmt.Errorf("%s=%q: want %q or %q", EnvCNIEgressHash, hash, EgressHashSource, EgressHashFlow))
+	}
+	if raw := strings.TrimSpace(getenv(EnvCNIEgressPinIdle)); raw != "" {
+		idle, err := time.ParseDuration(raw)
+		switch {
+		case err != nil:
+			errs = append(errs, fmt.Errorf("%s=%q: %w", EnvCNIEgressPinIdle, raw, err))
+		case idle == 0:
+			cfg.PinIdle = 0
+		case idle < time.Second:
+			errs = append(errs, fmt.Errorf("%s=%q: want 0 or at least 1s", EnvCNIEgressPinIdle, raw))
+		default:
+			cfg.PinIdle = idle
+		}
+	}
+	if raw := strings.TrimSpace(getenv(EnvCNIEgressPoolMinActive)); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			errs = append(errs, fmt.Errorf("%s=%q: want a non-negative integer", EnvCNIEgressPoolMinActive, raw))
+		} else {
+			cfg.MinActive = n
+		}
+	}
+	return cfg, errors.Join(errs...)
+}
 
 // --- CNIConfig -------------------------------------------------------------
 
@@ -100,8 +294,8 @@ type CNIConfig struct {
 	// plugin splits and validates it.
 	EgressShardSIDs string
 
-	// NAT64Prefix is the raw fabric-wide NAT64 prefix, unparsed for the same
-	// reason. Empty means this fabric has no NAT64.
+	// NAT64Prefix is the raw comma-separated NAT64 prefix list, unparsed for
+	// the same reason. Empty means this fabric has no NAT64.
 	NAT64Prefix string
 
 	// DANDir is where Directly Attachable Network files are written.
@@ -211,4 +405,44 @@ func ParseEgressShardSIDs(raw string) ([]net.IP, error) {
 		sids = append(sids, sid)
 	}
 	return sids, nil
+}
+
+// nat64PrefixLen is the only NAT64 prefix length the shard datapath supports.
+const nat64PrefixLen = 96
+
+// ParseNAT64Prefixes splits a comma-separated NAT64 prefix list, trimming
+// whitespace and skipping blank entries as ParseEgressShardSIDs does. Every
+// entry must be an IPv6 /96, and no two may name the same prefix. Host bits are
+// masked off, as net.ParseCIDR always did for the single-prefix form.
+func ParseNAT64Prefixes(raw string) ([]*net.IPNet, error) {
+	var (
+		prefixes []*net.IPNet
+		seen     = map[netip.Prefix]struct{}{}
+	)
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(part)
+		if err != nil {
+			return nil, fmt.Errorf("invalid NAT64 prefix %q: %w", part, err)
+		}
+		if !p.Addr().Is6() || p.Addr().Is4In6() {
+			return nil, fmt.Errorf("NAT64 prefix %q is not an IPv6 prefix", part)
+		}
+		if p.Bits() != nat64PrefixLen {
+			return nil, fmt.Errorf("NAT64 prefix %q must be a /%d", part, nat64PrefixLen)
+		}
+		p = p.Masked()
+		if _, dup := seen[p]; dup {
+			return nil, fmt.Errorf("duplicate NAT64 prefix %q", part)
+		}
+		seen[p] = struct{}{}
+		prefixes = append(prefixes, &net.IPNet{
+			IP:   net.IP(p.Addr().AsSlice()),
+			Mask: net.CIDRMask(nat64PrefixLen, 8*net.IPv6len),
+		})
+	}
+	return prefixes, nil
 }

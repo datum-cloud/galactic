@@ -89,6 +89,20 @@ func checkMapsReachable(objs *prog.UsidObjects) error {
 	return errors.Join(errs...)
 }
 
+// IngressAttachedTo reports whether usid_ingress's filter is on the ingress of
+// iface, or of every member of iface where it is a bond or a VLAN on one,
+// since tc ingress classifies a bond's traffic on its members. A nil error
+// means a packet received on iface, or handed up from its XDP hook, reaches
+// usid_ingress. galactic-gateway checks its public interface this way before
+// it reports that it delivers to backends on its own node.
+func IngressAttachedTo(iface string) error {
+	names, err := expandBondSlaves([]string{iface})
+	if err != nil {
+		return fmt.Errorf("attach: expand %q: %w", iface, err)
+	}
+	return checkAttached(names)
+}
+
 // checkAttached confirms this package's TC-BPF ingress filter is present on
 // every interface in ifaces. That proves kernel-level attachment, which the
 // program and map checks do not: those pass even after the filter itself was
@@ -225,16 +239,16 @@ var programNameFn = func(id ebpf.ProgramID) (string, error) {
 // checkNotPreempted can recognise itself.
 //
 // By ID rather than by name, because reading a name means opening the program
-// by ID, which wants CAP_SYS_ADMIN or CAP_PERFMON. This container carries
-// neither, so that call returns EPERM. An ID needs no such privilege: it comes
-// from an info query on a descriptor this process already holds.
+// by ID, which requires elevated BPF inspection privileges and can return
+// EPERM under a reduced capability set. An ID needs no additional syscall: it
+// comes from an info query on a descriptor this process already holds.
 //
 // Getting this wrong is what made the first version of the check useless. It
 // compared names, could not read them, and treated the failure as nothing to
 // report, so it sat inert on a node that genuinely was preempted.
 func ownProgramIDs(objs *prog.UsidObjects) map[ebpf.ProgramID]struct{} {
-	out := make(map[ebpf.ProgramID]struct{}, 2)
-	for _, p := range []*ebpf.Program{objs.UsidIngress, objs.UsidEgress} {
+	out := make(map[ebpf.ProgramID]struct{}, 3)
+	for _, p := range []*ebpf.Program{objs.UsidIngress, objs.UsidServiceEgress, objs.UsidEgress} {
 		if p == nil {
 			continue
 		}

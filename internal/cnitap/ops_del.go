@@ -16,6 +16,7 @@ import (
 	"go.datum.net/galactic/internal/cni/tap"
 	"go.datum.net/galactic/internal/plumbing/dan"
 	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
+	"go.datum.net/galactic/internal/plumbing/ebpf/attachreg"
 	"go.datum.net/galactic/internal/plumbing/ebpf/ifindexvrfmap"
 	"go.datum.net/galactic/internal/plumbing/intf"
 	"go.datum.net/galactic/internal/plumbing/radv"
@@ -44,7 +45,7 @@ func cmdDel(args *skel.CmdArgs) error {
 		}
 	}
 
-	// Unregister this attachment's ifindex_vrf_table entry. Private to this
+	// Unregister this attachment's ifindex-keyed map rows. Private to this
 	// attachment's own ifindex, so it belongs alongside the device deletion
 	// below rather than the shared cleanup deferred to GC. Resolved and removed
 	// before the interface is torn down, since there is nothing to resolve an
@@ -68,14 +69,17 @@ func cmdDel(args *skel.CmdArgs) error {
 			"containerID", args.ContainerID, "dir", cniConfig.DANDir)
 	}
 
-	// Delete this attachment's tap device. Unlike the VRF and CRDs below it is
-	// private to this attachment, so no sibling VM can still depend on it and
-	// there is no race to defer to GC.
+	// Delete this attachment's tap device, but only while it still belongs to
+	// this container: the host name is keyed by (vpc, vpcAttachment) alone, so
+	// a replacement container's ADD can already have taken this same device
+	// over by the time this DEL, for a predecessor still terminating, arrives.
+	// tap.Delete checks the ownership stamp Add leaves and leaves a
+	// successor's tap alone rather than tearing it down by name.
 	//
 	// A VMM still holding the device's descriptor open can make the kernel
 	// delete lazily rather than immediately, but never blocks or fails this
 	// call.
-	if err := tap.Delete(vpc, vpcAtt); err != nil {
+	if err := tap.Delete(vpc, vpcAtt, args.ContainerID); err != nil {
 		slog.Warn("DEL: failed to delete tap device", "err", err,
 			"containerID", args.ContainerID, "vpc", vpc, "vpcAttachment", vpcAtt)
 	}
@@ -92,38 +96,18 @@ func cmdDel(args *skel.CmdArgs) error {
 	return nil
 }
 
-// unregisterIfindexVRFEntry removes this attachment's ifindex_vrf_table and
-// ifindex_egress_kind_table entries if they exist, mirroring the veth plugin's identical helper but resolving a
-// tap device's host-side interface rather than a veth pair's.
+// unregisterIfindexVRFEntry removes every pinned map row keyed on this
+// attachment's host ifindex (see attachreg.UnregisterInterface), mirroring the
+// veth plugin's identical helper but resolving a tap device's host-side
+// interface rather than a veth pair's.
 func unregisterIfindexVRFEntry(vpc, vpcAttachment, containerID string) {
 	hostName := intf.GenerateInterfaceNameHost(vpc, vpcAttachment)
 	link, err := netlink.LinkByName(hostName)
 	if err != nil {
 		return
 	}
-
-	table, closer, err := ifindexvrfmap.OpenPinned(attach.PinDir)
-	if err != nil {
-		return
-	}
-	defer func() { _ = closer.Close() }()
-
-	if err := table.Unregister(uint32(link.Attrs().Index)); err != nil {
-		slog.Warn("DEL: failed to unregister eBPF ifindex_vrf_table entry", "err", err,
-			"containerID", containerID, "vpc", vpc, "vpcAttachment", vpcAttachment, "hostInterface", hostName)
-	}
-
-	// The egress kind entry shares this row's lifecycle. Left behind, it would
-	// steer delivery for whatever attachment next reuses this ifindex until
-	// that attachment's own ADD overwrites it.
-	kinds, kindsCloser, err := ifindexvrfmap.OpenPinnedEgressKind(attach.PinDir)
-	if err != nil {
-		return
-	}
-	defer func() { _ = kindsCloser.Close() }()
-
-	if err := kinds.Unregister(uint32(link.Attrs().Index)); err != nil {
-		slog.Warn("DEL: failed to unregister eBPF ifindex_egress_kind_table entry", "err", err,
+	if err := attachreg.UnregisterInterface(attach.PinDir, uint32(link.Attrs().Index)); err != nil {
+		slog.Warn("DEL: failed to remove eBPF interface state", "err", err,
 			"containerID", containerID, "vpc", vpc, "vpcAttachment", vpcAttachment, "hostInterface", hostName)
 	}
 }
@@ -137,5 +121,20 @@ func removeRadvState(vpc, vpcAttachment, containerID string) {
 	if err := radv.RemoveAttachment(radv.DefaultStateDir, hostName); err != nil {
 		slog.Warn("DEL: failed to remove router advertisement state", "err", err,
 			"containerID", containerID, "vpc", vpc, "vpcAttachment", vpcAttachment, "hostInterface", hostName)
+	}
+}
+
+// removeHostOnlyPorts removes ifindex's host-only port entry if there is one.
+// Left behind, it would close those ports on whatever attachment next reuses
+// the ifindex.
+func removeHostOnlyPorts(ifindex uint32) {
+	table, closer, err := ifindexvrfmap.OpenPinnedHostOnlyPorts(attach.PinDir)
+	if err != nil {
+		return
+	}
+	defer func() { _ = closer.Close() }()
+
+	if err := table.Unregister(ifindex); err != nil {
+		slog.Warn("failed to remove host-only ports", "err", err, "ifindex", ifindex)
 	}
 }

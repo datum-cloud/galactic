@@ -97,6 +97,16 @@ spec:
           # placeholder, not a published tag.
           image: ghcr.io/datum-cloud/galactic-cni:latest
           command: ["/galactic-cni", "run"]
+          env:
+            # How tenant VRFs reach the cluster's egress shards. "ordered"
+            # sends each VRF to the first reachable shard in
+            # GALACTIC_CNI_EGRESS_SHARD_SIDS. "hashed" spreads tenants across
+            # every EgressShard in this namespace, and also reads
+            # GALACTIC_CNI_EGRESS_HASH, GALACTIC_CNI_EGRESS_PIN_IDLE and
+            # GALACTIC_CNI_EGRESS_POOL_MIN_ACTIVE. See
+            # docs/nat/configuration.md#active-active-egress.
+            - name: GALACTIC_CNI_EGRESS_MODE
+              value: ordered
           # Documentation only: hostNetwork: true means these are the
           # process's actual listen ports on the node, not something
           # Kubernetes publishes -- containerPort here doesn't change
@@ -110,7 +120,7 @@ spec:
             - name: metrics
               containerPort: 9180
               protocol: TCP
-          # The BPF/PERFMON/NET_ADMIN/NET_RAW grant and the bpf-fs
+          # The BPF/PERFMON/SYS_ADMIN/NET_ADMIN/NET_RAW grant and the bpf-fs
           # volumeMount below are required unconditionally by the eBPF
           # uSID datapath's control daemon this container hosts -- see
           # config/galactic-cni/README.md for the per-capability rationale.
@@ -121,32 +131,46 @@ spec:
               add:
                 - BPF
                 - PERFMON
+                - SYS_ADMIN
                 - NET_ADMIN
                 - NET_RAW
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
+          # The kernel charges eBPF map memory to the cgroup of the process
+          # that creates the map, and this container creates the uSID
+          # datapath's maps (about 63Mi on 12 CPUs) on a node that has none
+          # pinned.
+          # TestUsid_MapMemoryFitsGalacticCNILimit fails when the maps plus
+          # the process outgrow this limit -- see config/galactic-cni/README.md.
           resources:
             requests:
               cpu: 5m
-              memory: 16Mi
+              memory: 96Mi
             limits:
-              memory: 32Mi
+              memory: 256Mi
           volumeMounts:
             - name: cni-net-dir
               mountPath: /host/etc/cni/net.d
-              readOnly: true
             - name: galactic-etc
               mountPath: /host/var/lib/galactic
             - name: galactic-log
               mountPath: /host/var/log/galactic
             - name: bpf-fs
               mountPath: /sys/fs/bpf
-            # /var/lib/cni backs radv's DefaultStateDir, shared with
-            # galactic-tap on the host -- see
-            # config/galactic-cni/README.md.
+            # Shared with host-executed CNI ADD so both processes take
+            # the same per-interface TC transaction lock.
+            - name: galactic-run
+              mountPath: /run/galactic
+            # radv's DefaultStateDir, shared with galactic-tap on the host --
+            # see config/galactic-cni/README.md. Writable: the run daemon
+            # removes the record of a tap that has gone missing.
             - name: radv-state-dir
-              mountPath: /var/lib/cni
-              readOnly: true
+              mountPath: /var/lib/cni/ra
+            # The node's VRF lock, shared with host-executed CNI ADD and
+            # galactic-router's GC. The host link repair re-enslaves a
+            # stranded tap or veth under it. See config/galactic-cni/README.md.
+            - name: vrf-lock-dir
+              mountPath: /var/lib/cni/galactic-vrf
           # BPF map creation under load (image pull + verifier work on a
           # slow node) can outrun readinessProbe/livenessProbe's short
           # initialDelaySeconds, risking a liveness-triggered restart loop
@@ -190,11 +214,16 @@ spec:
             type: DirectoryOrCreate
         # Backs radv's DefaultStateDir -- see the radv-state-dir volumeMount
         # comment above. DirectoryOrCreate (unlike bpf-fs): a node with no tap
-        # attachment yet may not have galactic-tap's /var/lib/cni/ra
-        # subdirectory created at all.
+        # attachment yet may not have galactic-tap's /var/lib/cni/ra created
+        # at all. Only this subdirectory is mounted, so the rest of the host's
+        # CNI state under /var/lib/cni stays out of the container.
         - name: radv-state-dir
           hostPath:
-            path: /var/lib/cni
+            path: /var/lib/cni/ra
+            type: DirectoryOrCreate
+        - name: vrf-lock-dir
+          hostPath:
+            path: /var/lib/cni/galactic-vrf
             type: DirectoryOrCreate
         - name: bpf-fs
           # Host bpffs for pinned-map continuity; `Directory` (not
@@ -203,3 +232,7 @@ spec:
           hostPath:
             path: /sys/fs/bpf
             type: Directory
+        - name: galactic-run
+          hostPath:
+            path: /run/galactic
+            type: DirectoryOrCreate

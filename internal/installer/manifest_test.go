@@ -15,6 +15,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"go.datum.net/galactic/internal/plumbing/radv"
+	"go.datum.net/galactic/internal/plumbing/vrf"
 )
 
 // TestDaemonsetManifest_RunContainerMountsHostConflistDir is a regression
@@ -57,12 +58,45 @@ func TestDaemonsetManifest_RunContainerMountsHostConflistDir(t *testing.T) {
 	}
 }
 
+// The run container rewrites the host conflist through atomicWriteFile, which
+// needs a writable mount.
+func TestDaemonsetManifest_RunContainerMountsHostConflistDirWritable(t *testing.T) {
+	c := findRunContainer(t)
+
+	hostConflistDir := filepath.Dir(hostConflistDefault)
+	for _, vm := range c.VolumeMounts {
+		if vm.MountPath != hostConflistDir {
+			continue
+		}
+		if vm.ReadOnly {
+			t.Errorf("container %q in %s mounts %s read-only; rewriteEBPFInterfaces must be able to "+
+				"rewrite %s there", c.Name, manifestPath, hostConflistDir, hostConflistDefault)
+		}
+		return
+	}
+	t.Errorf("container %q in %s does not mount %s", c.Name, manifestPath, hostConflistDir)
+}
+
+func TestDaemonsetManifest_RunContainerMountsSharedTCLockDirWritable(t *testing.T) {
+	c := findRunContainer(t)
+	const lockDir = "/run/galactic"
+	for _, vm := range c.VolumeMounts {
+		if vm.MountPath == lockDir {
+			if vm.ReadOnly {
+				t.Fatalf("container %q mounts shared TC lock directory %s read-only", c.Name, lockDir)
+			}
+			return
+		}
+	}
+	t.Fatalf("container %q does not mount host TC lock directory %s", c.Name, lockDir)
+}
+
 // TestDaemonsetManifest_RunContainerMountsRadvStateDir is a regression test
 // for the same class of manifest/code mismatch as
 // TestDaemonsetManifest_RunContainerMountsHostConflistDir above, this time
 // for radv.DefaultStateDir ("/var/lib/cni/ra"): reconcileRadvActors calls
 // radv.ListAttachments(radv.DefaultStateDir) from inside the run container
-// on every radvReconcileTicker tick. That directory is populated by
+// on every reconcile. That directory is populated by
 // galactic-tap's cmdAdd/cmdDel (internal/cnitap/ops_add.go,
 // internal/cnitap/ops_del.go) -- a separate binary invoked directly on the
 // host by the kubelet's own CNI exec, not inside this or any other
@@ -76,15 +110,45 @@ func TestDaemonsetManifest_RunContainerMountsHostConflistDir(t *testing.T) {
 // unnoticed the same way HostConflist's own gap did, confirmed live on
 // staging infra.
 func TestDaemonsetManifest_RunContainerMountsRadvStateDir(t *testing.T) {
-	runContainerName, mountPaths := runContainerMountPaths(t)
+	c := findRunContainer(t)
 
-	radvStateDir := filepath.Dir(radv.DefaultStateDir)
-	if !slices.Contains(mountPaths, radvStateDir) {
-		t.Errorf("container %q in %s does not mount %s (needed to read radv.DefaultStateDir=%s via "+
-			"radv.ListAttachments; without it no tap attachment's Router Advertisement/Solicitation "+
-			"actor ever starts on any node); mounted paths: %v",
-			runContainerName, manifestPath, radvStateDir, radv.DefaultStateDir, mountPaths)
+	for _, vm := range c.VolumeMounts {
+		if vm.MountPath != radv.DefaultStateDir {
+			continue
+		}
+		// reconcileRadvActors removes the record of a tap that has gone
+		// missing, which fails on a read-only mount.
+		if vm.ReadOnly {
+			t.Errorf("container %q in %s mounts %s read-only; reconcileRadvActors must be able to "+
+				"remove stale records there", c.Name, manifestPath, radv.DefaultStateDir)
+		}
+		return
 	}
+	_, mountPaths := runContainerMountPaths(t)
+	t.Errorf("container %q in %s does not mount %s (needed to read it via radv.ListAttachments; "+
+		"without it no tap attachment's Router Advertisement/Solicitation actor ever starts on any "+
+		"node); mounted paths: %v", c.Name, manifestPath, radv.DefaultStateDir, mountPaths)
+}
+
+// TestDaemonsetManifest_RunContainerMountsVRFLockDir requires the run
+// container to mount the node's VRF lock directory, writable, at its host
+// path. The host link repair re-enslaves a stranded link under that lock, and
+// CNI ADD and galactic-router's GC take it from the host. Without the mount
+// the repair would lock a file only it can see.
+func TestDaemonsetManifest_RunContainerMountsVRFLockDir(t *testing.T) {
+	c := findRunContainer(t)
+	for _, vm := range c.VolumeMounts {
+		if vm.MountPath != vrf.LockDir {
+			continue
+		}
+		if vm.ReadOnly {
+			t.Errorf("container %q in %s mounts %s read-only; taking the lock opens its file for writing",
+				c.Name, manifestPath, vrf.LockDir)
+		}
+		return
+	}
+	_, mountPaths := runContainerMountPaths(t)
+	t.Errorf("container %q in %s does not mount %s; mounted paths: %v", c.Name, manifestPath, vrf.LockDir, mountPaths)
 }
 
 // TestDaemonsetManifest_RunContainerHasNetRawCapability is a regression test
@@ -109,6 +173,21 @@ func TestDaemonsetManifest_RunContainerHasNetRawCapability(t *testing.T) {
 		t.Errorf("container %q in %s does not add capability %s (needed by radv.RunActor's "+
 			"raw ICMPv6 socket via ndp.Listen; without it no attachment's actor ever starts on "+
 			"any node); added capabilities: %v", runContainerName, manifestPath, required, capabilities)
+	}
+}
+
+// The run container snapshots the existing TC chain before replacing it so a
+// failed attach can roll back without disrupting traffic. Reopening an already
+// attached program by ID requires CAP_SYS_ADMIN on kernels that do not permit
+// BPF_PROG_GET_FD_BY_ID with CAP_BPF and CAP_PERFMON alone.
+func TestDaemonsetManifest_RunContainerHasSysAdminCapability(t *testing.T) {
+	runContainerName, capabilities := runContainerCapabilities(t)
+
+	const required = "SYS_ADMIN"
+	if !slices.Contains(capabilities, required) {
+		t.Errorf("container %q in %s does not add capability %s (needed to snapshot existing TC "+
+			"programs before failure-atomic replacement); added capabilities: %v",
+			runContainerName, manifestPath, required, capabilities)
 	}
 }
 

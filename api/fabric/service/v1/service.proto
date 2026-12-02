@@ -1,0 +1,237 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// The Looking Glass service contract: the API an authorized customer-facing
+// service calls on a cell's fabric-api gateway to run bounded diagnostics on
+// the cell's fabric routers. docs/fabric-api/service-contract.md is the
+// normative description of every field and of the stream grammar.
+//
+// Only a cell-scoped service identity
+// (spiffe://fabric-api.datumapis.com/cell/<cell>/service/<name>) named in the
+// gateway's allowlist may call it. The project and request attribution in a
+// request is trusted only because that identity is authenticated; the fields
+// alone authorize nothing. Every failure is a gRPC status carrying a
+// google.rpc.ErrorInfo whose reason is a typed error code (domain
+// fabric-api.datumapis.com).
+
+syntax = "proto3";
+
+package fabric.service.v1;
+
+import "fabric/v1/fabric.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "go.datum.net/galactic/api/fabric/service/v1;servicev1";
+
+// LookingGlassService runs on each cell's fabric-api gateway.
+service LookingGlassService {
+  // GetCapabilities reports the cell's service policy. It probes no router
+  // and reserves no capacity.
+  rpc GetCapabilities(GetCapabilitiesRequest) returns (GetCapabilitiesResponse);
+  // RunDiagnostic runs one diagnostic and streams its events.
+  // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+  // buf:lint:ignore RPC_REQUEST_RESPONSE_UNIQUE
+  rpc RunDiagnostic(RunDiagnosticRequest) returns (stream DiagnosticEvent);
+}
+
+message GetCapabilitiesRequest {
+  // cell must be the cell of the caller's identity and of the gateway.
+  string cell = 1;
+  // api_major must be 1.
+  uint32 api_major = 2;
+}
+
+message GetCapabilitiesResponse {
+  string cell = 1;
+  uint32 api_major = 2;
+  // enabled reports whether the cell executes service diagnostics.
+  bool enabled = 3;
+  // contract_revision is the commit the gateway was built from.
+  string contract_revision = 4;
+  // policy_revision is a digest of every other policy field below; it
+  // changes whenever the effective policy does.
+  string policy_revision = 5;
+  // operations lists the diagnostics and address families the service may
+  // request.
+  repeated Operation operations = 6;
+  // features names the capabilities a request may list in
+  // required_features.
+  repeated string features = 7;
+  Limits limits = 8;
+  google.protobuf.Timestamp generated_at = 9;
+}
+
+// Operation is one diagnostic and the address families it serves.
+message Operation {
+  fabric.v1.QueryType type = 1;
+  repeated fabric.v1.AddressFamily address_families = 2;
+}
+
+// Limits are the bounds the gateway applies to every service request.
+message Limits {
+  // max_request_lifetime bounds expires_at, measured from receipt.
+  google.protobuf.Duration max_request_lifetime = 1;
+  // max_node_execution bounds one router's queueing and execution.
+  google.protobuf.Duration max_node_execution = 2;
+  // max_selected_routers bounds the routers one request executes on.
+  uint32 max_selected_routers = 3;
+  // max_inventory_routers bounds the routers one snapshot may list; a
+  // larger inventory fails with InventoryTooLarge.
+  uint32 max_inventory_routers = 4;
+  // max_budgets holds the largest value each request budget may take.
+  fabric.v1.Budgets max_budgets = 5;
+  // admission holds the cell's aggregate admission and probe budgets. It is
+  // set when the aggregate-probe-budgets feature is served.
+  AdmissionLimits admission = 6;
+}
+
+// TokenRate is a token bucket's sustained rate, in tokens per second, and
+// its burst.
+message TokenRate {
+  double per_second = 1;
+  double burst = 2;
+}
+
+// AdmissionLimits are a cell's aggregate limits. Request buckets charge one
+// token per RunDiagnostic; packet buckets charge each probe's worst case,
+// ping_packets or traceroute_packets, when its router job is dispatched.
+// Packet budgets are shared with the cell's operator and FabricQuery probes.
+message AdmissionLimits {
+  TokenRate request_cell = 1;
+  TokenRate request_project = 2;
+  TokenRate packet_cell = 3;
+  TokenRate packet_project = 4;
+  // packet_destination_host charges the destination's /32 or /128, and
+  // packet_destination_prefix its /24 or /64, whatever the project.
+  TokenRate packet_destination_host = 5;
+  TokenRate packet_destination_prefix = 6;
+  // active_jobs and project_active_jobs bound router jobs executing at once
+  // in the cell and per project.
+  uint32 active_jobs = 7;
+  uint32 project_active_jobs = 8;
+  // queued_jobs and project_queued_jobs bound router jobs waiting for a
+  // slot. A request's selected routers are admitted together or refused
+  // with QueueFull.
+  uint32 queued_jobs = 9;
+  uint32 project_queued_jobs = 10;
+  // streams and project_streams bound live RunDiagnostic streams.
+  uint32 streams = 11;
+  uint32 project_streams = 12;
+  // queue_wait bounds a router job's wait for a slot (QueueTimeout).
+  google.protobuf.Duration queue_wait = 13;
+  uint32 ping_packets = 14;
+  uint32 traceroute_packets = 15;
+}
+
+message RunDiagnosticRequest {
+  // api_major must be 1.
+  uint32 api_major = 1;
+  // cell must be the cell of the caller's identity and of the gateway.
+  string cell = 2;
+  // project_id is the canonical project UID the service attributes this
+  // request to: ASCII [A-Za-z0-9._:-], 1 to 128 bytes.
+  string project_id = 3;
+  // request_id is a lowercase UUID identifying this backend attempt.
+  string request_id = 4;
+  // expires_at is the absolute expiration, in the future and at most 120 s
+  // after the gateway first receives the request.
+  google.protobuf.Timestamp expires_at = 5;
+  // query is a RouteLookup, BGPSummary, Ping or Traceroute; a probe target
+  // must be a numeric address.
+  fabric.v1.Query query = 6;
+  // nodes optionally selects at most 32 unique routers by node name.
+  repeated string nodes = 7;
+  // budgets optionally lowers the advertised result limits.
+  fabric.v1.Budgets budgets = 8;
+  // required_features names the capabilities the caller needs.
+  repeated string required_features = 9;
+}
+
+// DiagnosticEvent is one event of a RunDiagnostic stream. A stream holds one
+// snapshot first, then one outcome per selected router in completion order,
+// then at most one complete. A stream that ends without complete was not
+// fully delivered, whatever its gRPC status.
+message DiagnosticEvent {
+  string request_id = 1;
+  // sequence is consecutive, starting at 1.
+  uint64 sequence = 2;
+  oneof event {
+    Snapshot snapshot = 3;
+    RouterOutcome outcome = 4;
+    Complete complete = 5;
+  }
+}
+
+// Snapshot is the fixed router membership a request runs against, taken
+// once before any router executes.
+message Snapshot {
+  string snapshot_id = 1;
+  google.protobuf.Timestamp captured_at = 2;
+  // resource_version is the fabric-router pod list's resourceVersion.
+  string resource_version = 3;
+  // unscheduled_pod_count counts fabric-router pods with no node, which
+  // have no router identity.
+  uint32 unscheduled_pod_count = 4;
+  // routers lists every router of the inventory, one per node, by name.
+  repeated SnapshotRouter routers = 5;
+}
+
+message SnapshotRouter {
+  string node = 1;
+  // pod_uid is the fabric-router pod a selected router runs on; empty for
+  // an omitted router.
+  string pod_uid = 2;
+  bool selected = 3;
+  // omitted_reason says why an omitted router does not run: NotRequested,
+  // NoSidecar, PodTerminating, PodNotRunning, SidecarNotRunning, NoHostIP,
+  // NoCertificatePod or NodeBudget.
+  string omitted_reason = 4;
+}
+
+// RouterOutcome is one selected router's result: an observation or a typed
+// failure. Packet loss, unanswered hops and an empty route lookup are
+// observations.
+message RouterOutcome {
+  string node = 1;
+  string pod_uid = 2;
+  google.protobuf.Timestamp completed_at = 3;
+  oneof result {
+    fabric.v1.Observation observation = 4;
+    Failure failure = 5;
+  }
+}
+
+// Failure is a typed router failure. An unknown reason is a backend
+// failure, never packet loss.
+message Failure {
+  // reason is a fabric-api error code, e.g. NodeUnreachable or Timeout.
+  string reason = 1;
+  // message is a sanitized description of at most 256 bytes.
+  string message = 2;
+  // scope is the limit that refused a Throttled, QueueFull or
+  // LimiterUnavailable router: cell, project, destination or queue.
+  string scope = 3;
+  // retry_delay is the advised delay before a new attempt, for a refusal
+  // that carries one. It is guidance, not a reservation.
+  google.protobuf.Duration retry_delay = 4;
+}
+
+// Complete is a stream's terminal coverage. expected equals successful +
+// failed + omitted, and successful + failed is the number of selected
+// routers in the snapshot.
+message Complete {
+  string snapshot_id = 1;
+  google.protobuf.Timestamp finished_at = 2;
+  uint32 expected = 3;
+  uint32 successful = 4;
+  uint32 failed = 5;
+  uint32 omitted = 6;
+  // truncated_routers counts successful observations whose payload is
+  // incomplete.
+  uint32 truncated_routers = 7;
+  // reason is Succeeded, PartialResults, ExecutionFailed, NoNodesAvailable,
+  // DeadlineExceeded, Cancelled, OwnershipLost or OutputLimitExceeded.
+  string reason = 8;
+}

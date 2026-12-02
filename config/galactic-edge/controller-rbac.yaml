@@ -1,0 +1,213 @@
+# What an approved provider's ServiceAccounts may do in their own namespace.
+# galactic-controller --edge binds it per provider (RoleBinding
+# galactic-edge-provider-<provider>) and removes the binding when approval
+# is withdrawn. A provider cannot update or patch an attachment, so it
+# cannot remove the finalizer that holds it until its node releases it. It
+# writes its instance's lease (a Lease) and its routes' claims (spec) by
+# compare-and-swap, never deletes a Lease, and cannot write a route's
+# status: only galactic-controller accepts a claim.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: galactic-edge-provider
+rules:
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeinstances]
+    verbs: [get, list, watch, create, delete]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, create, update, patch]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeroutes]
+    verbs: [get, list, watch, create, update, delete]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeattachments]
+    verbs: [get, list, watch, create, delete]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeattachments/status]
+    verbs: [get, update, patch]
+---
+# galactic-controller --edge: what the edge controllers need beyond the
+# controller's own role (config/galactic-controller). It is applied only
+# with the rest of this directory, so a cell that never enables --edge
+# grants none of it, and the galactic-edge-controller-rolebindings policy
+# that bounds its RoleBinding writes is always applied with it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: galactic-controller-edge
+rules:
+  # Admission reads providers, grants, instances, VPCs and nodes (pods
+  # come from the controller's own role); allocation and the Admitted
+  # condition are in EdgeService status; the finalizer, drain deletion and
+  # lifecycle conditions are on EdgeAttachment.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeproviders, edgeservices, vpcs]
+    verbs: [get, list, watch]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeservices/status]
+    verbs: [get, update, patch]
+  # Per approved provider: a binding of the galactic-edge-provider policy
+  # and RoleBindings of the galactic-edge-provider ClusterRole, both owned
+  # by the EdgeProvider.
+  # The finalizer on EdgeProvider withdraws them before it goes; the
+  # galactic-edge-controller-rolebindings policy (config/galactic-edge)
+  # holds the RoleBinding writes to the provider role.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeproviders]
+    verbs: [update, patch]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeproviders/finalizers]
+    verbs: [update]
+  # Approval: an EdgeProviderApproval, which the controller only reads,
+  # projected into the provider's status.approved. Creating or deleting an
+  # approval is the operator's privilege; no galactic or provider
+  # ServiceAccount holds it.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeproviderapprovals]
+    verbs: [get, list, watch]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeproviders/status]
+    verbs: [patch]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [validatingadmissionpolicybindings]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles]
+    verbs: [bind]
+    resourceNames: [galactic-edge-provider]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeattachments]
+    verbs: [get, list, watch, update, patch, delete]
+  # Route acceptance: the accepted holder and conditions in EdgeRoute
+  # status, every VPC's EdgeRouteIndex, and reaping routes and instances
+  # no live pod can use.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeroutes, edgeinstances]
+    verbs: [get, list, watch, delete]
+  # Fencing a previous holder's lease before accepting a takeover: a
+  # compare-and-swap that advances its epoch, which galactic-edge-lease
+  # holds to the claim's ordering.
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, list, watch, update, patch]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeroutes/status]
+    verbs: [get, update, patch]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgerouteindices]
+    verbs: [get, list, watch, create, update, patch]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeattachments/status]
+    verbs: [get, patch]
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list, watch]
+  # Publication reads each VPC's BGPVRFInstance on the accepted holder's
+  # node for the router, VRF ID and route target to advertise under.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [bgpvrfinstances]
+    verbs: [get, list, watch]
+  # Listener admission reads every EdgeListener; its writes are in the
+  # galactic-controller-edge-listener Role.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgelisteners]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: galactic-controller-edge
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: galactic-controller-edge
+subjects:
+  - kind: ServiceAccount
+    name: galactic-controller
+    namespace: galactic-system
+---
+# Publication: one BGPAdvertisement per accepted route and per serving
+# listener attachment, written only where the cell's BGP objects live.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: galactic-controller-edge-publication
+  namespace: galactic-system
+rules:
+  - apiGroups: [galactic.datumapis.com]
+    resources: [bgpadvertisements]
+    verbs: [get, list, watch, create, update, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: galactic-controller-edge-publication
+  namespace: galactic-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: galactic-controller-edge-publication
+subjects:
+  - kind: ServiceAccount
+    name: galactic-controller
+    namespace: galactic-system
+---
+# Public listeners, all in the gateway namespace: one ingress gVPC per
+# provider holding PublicListener, created with its fabric identifier in
+# status and deleted once its provider may no longer hold a listener and no
+# EdgeService references it; each EdgeListener's status and finalizer; and
+# the listener's NetworkServices. Kubernetes RBAC cannot scope a create by
+# name, so the Role covers every VPC and NetworkService in the namespace,
+# though core writes only the VPCs labelled galactic.datumapis.com/edge-ingress
+# and the NetworkServices an EdgeListener controls.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: galactic-controller-edge-listener
+  namespace: galactic-system
+rules:
+  - apiGroups: [galactic.datumapis.com]
+    resources: [vpcs]
+    verbs: [create, update, patch, delete]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [vpcs/status]
+    verbs: [get, update, patch]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgelisteners/status]
+    verbs: [patch]
+  # The finalizer that holds a deleted listener until its NetworkServices
+  # and /128 advertisements are gone, and the annotation recording when its
+  # services went, both written by merge patch.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgelisteners]
+    verbs: [patch]
+  # Each NetworkService's owner reference to its listener blocks the
+  # listener's deletion, which OwnerReferencesPermissionEnforcement allows
+  # only with update on the listener's finalizers.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgelisteners/finalizers]
+    verbs: [update]
+  # One NetworkService per port of each accepted listener. The
+  # galactic-edge-controller-listener-services policy (policies.yaml) limits
+  # these writes to listener services.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [networkservices]
+    verbs: [create, update, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: galactic-controller-edge-listener
+  namespace: galactic-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: galactic-controller-edge-listener
+subjects:
+  - kind: ServiceAccount
+    name: galactic-controller
+    namespace: galactic-system

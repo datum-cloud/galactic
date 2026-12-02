@@ -15,16 +15,18 @@ tenant traffic.
 ## Topology
 
 ```
-   dfw-worker ─┬─┐                              ┌─ sjc-worker
-     (compute) │ │                              │   (compute)
+   dfw-worker ═╦═╗                              ╔═ sjc-worker
+     (compute) ║ ║                              ║   (compute)
                 ▼ ▼                            ▼
-        dfw-worker2 ─eth1─ tr1 ────────── tr2 ─eth1─ sjc-worker2
-        dfw-worker3 ─eth5─  │ ╲          ╱ │             (edge)
-             (edge)         │  tr3 ─ tr4   │
-                            │ ╱         ╲  │ ─eth4─ remote-host
-                           (mesh)      (mesh)           (nginx)
-                       tr3 ─eth4─ iad-worker2 ◀─ iad-worker  (compute)
-                                     (edge)   ◀─ iad-worker3 (EVPN RR)
+        dfw-worker2 ═bond1═ tr1 ───────── tr2 ═bond1═ sjc-worker2
+        dfw-worker3 ═bond2═  │ ╲          ╱ │              (edge)
+             (edge)          │  tr3 ─ tr4   │
+                             │ ╱         ╲  │ ─eth4─ remote-host
+                            (mesh)      (mesh)           (nginx)
+                       tr3 ═bond1═ iad-worker2 ◀═ iad-worker  (compute)
+                                      (edge)   ◀─ iad-worker3 (EVPN RR)
+
+   ═  two-member LACP bond        ─  single link
 ```
 
 Only edge nodes touch the transit. Each holds the eBGP session to its site's
@@ -32,11 +34,71 @@ transit router, and every other worker in the site sits behind it, reaching
 the fabric over an iBGP session to that edge node — compute nodes and the
 route reflector have no transit uplink and no eBGP session anywhere.
 
-`dfw-worker` is **dual-homed**, one link to each of dfw's two edge nodes, so
+`dfw-worker` is **dual-homed**, one bond to each of dfw's two edge nodes, so
 losing an edge node does not take the site's compute node off the fabric with
 it. sjc and iad have a single edge node each and nothing to dual-home to. The
-second link is a backup rather than an equal path — see the BGP design below
-for why.
+two bonds are equal paths — see the BGP design below.
+
+### Bonded links
+
+Every link that carries a datapath is an 802.3ad (LACP) bond of two veths: each
+edge node's transit uplink, and each compute node's uplink to its edge node.
+Edge uplinks are commonly bonds, and each datapath resolves a bond to its
+members before attaching — the XDP dispatcher `galactic-nat` and
+`galactic-gateway` run from attaches to the members only, `galactic-cni` attaches TC to the master and its members —
+so the lab presents bonds to exercise those code paths rather than leaving them
+to be found out in production. The route reflector's link, the `remote-host`
+link and the transit mesh stay single links: nothing attaches to them.
+
+- **Both ends run `group_files/common/mkbond.sh`** — the Kind nodes from
+  `gvpc.clab.yaml`'s `exec`, the transit routers from
+  `node_files/tr*/startup.sh` — so the two ends of an aggregate share one
+  definition: `mode 802.3ad miimon 100 lacp_rate fast xmit_hash_policy
+  layer3+4`. `miimon` must stay non-zero: with it at 0 a member that bounces
+  while an XDP program attaches never comes back.
+- **Addresses live on the bond**, never a member. On the Kind nodes the names
+  are uniform per role, which is what lets one cluster-wide `galactic-cni`
+  DaemonSet name the same interfaces on every node in a site:
+  - `bond0` is the node's first uplink: the transit uplink on an edge node,
+    the uplink to the site's first edge node on a compute node.
+  - `bond1` is an edge node's compute-facing link, and on `dfw-worker` its
+    uplink to the second edge node.
+
+  On the transit routers the bonds are `bond1`/`bond2`, per edge node faced.
+- **A bond's members go to one peer.** LACP aggregates links between two
+  systems, so `dfw-worker`'s dual-homing is two bonds with ECMP across them,
+  not one bond split across two edge nodes, which would need MLAG or EVPN
+  multihoming.
+- **The original link keeps its interface number** and the second member takes
+  the next free one, so `eth1` is still the transit-facing member on every edge
+  node. The table below lists the members.
+
+| Node          | Bond    | Members     | Peer                       |
+| ------------- | ------- | ----------- | -------------------------- |
+| dfw-worker    | bond0   | eth1 eth3   | dfw-worker2 bond1          |
+| dfw-worker    | bond1   | eth2 eth4   | dfw-worker3 bond1          |
+| dfw-worker2   | bond0   | eth1 eth3   | tr1 bond1 (eth1 eth6)      |
+| dfw-worker2   | bond1   | eth2 eth4   | dfw-worker bond0           |
+| dfw-worker3   | bond0   | eth1 eth3   | tr1 bond2 (eth5 eth7)      |
+| dfw-worker3   | bond1   | eth2 eth4   | dfw-worker bond1           |
+| sjc-worker    | bond0   | eth1 eth2   | sjc-worker2 bond1          |
+| sjc-worker2   | bond0   | eth1 eth3   | tr2 bond1 (eth1 eth5)      |
+| sjc-worker2   | bond1   | eth2 eth4   | sjc-worker bond0           |
+| iad-worker    | bond0   | eth1 eth2   | iad-worker2 bond1          |
+| iad-worker2   | bond0   | eth1 eth4   | tr3 bond1 (eth4 eth5)      |
+| iad-worker2   | bond1   | eth2 eth5   | iad-worker bond0           |
+
+`task verify:bonds` (part of `task verify`) checks every member on both ends is
+collecting and distributing in its bond's active aggregator. `task
+verify:bond-failover` takes each member down in turn and checks the BGP session
+over the bond holds and the loopback behind it stays reachable; it is not part
+of `task verify`, since it deliberately takes links down.
+
+The veth members make this a test of the attach *plumbing*, not of the hardware
+behaviour it guards against. A veth never drops carrier when a native XDP
+program attaches, and always reports native XDP support, so the shard's
+per-member attach never has to wait for a member to rejoin its aggregate. A NIC whose driver bounces the link, or lacks native XDP entirely, can
+only be tested on real hardware.
 
 Every worker's role comes from its labels alone — Kind's sequential names
 (`<cluster>-worker`, `-worker2`, `-worker3`) are used as-is, with no renaming
@@ -45,55 +107,61 @@ hanging off `tr4`, the transit router with no site attached.
 
 ### Node roles
 
-| Node                | Kind          | Role                                                             |
-|---------------------|---------------|------------------------------------------------------------------|
-| `dfw-control-plane` | ext-container | Kind control-plane; runs Cilium, Multus                          |
-| `dfw-worker`        | ext-container | compute: FRR PE, galactic-router PE, galactic-cni, egress shard  |
-| `dfw-worker2`       | ext-container | edge: FRR PE, galactic-router PE, galactic-cni, galactic-gateway |
-| `dfw-worker3`       | ext-container | edge: second gateway of dfw's active-active pair                 |
-| `sjc-control-plane` | ext-container | Kind control-plane; runs Cilium, Multus                          |
-| `sjc-worker`        | ext-container | compute: FRR PE, galactic-router PE, galactic-cni, egress shard  |
-| `sjc-worker2`       | ext-container | edge: FRR PE, galactic-router PE, galactic-cni, galactic-gateway |
-| `iad-control-plane` | ext-container | Kind control-plane; runs Cilium, Multus                          |
-| `iad-worker`        | ext-container | compute: FRR PE, galactic-router PE, galactic-cni, egress shard  |
-| `iad-worker2`       | ext-container | edge: FRR PE, galactic-router PE, galactic-cni, galactic-gateway |
-| `iad-worker3`       | ext-container | EVPN route reflector for all three clusters; FRR PE only         |
-| `tr1`–`tr4`         | linux (FRR)   | iBGP full mesh, AS 65100                                         |
-| `remote-host`       | linux (nginx) | off-fabric host on `tr4`; runs no Galactic component, no BGP     |
+| Node                  | Kind            | Role                                                                             |
+| --------------------- | --------------- | -------------------------------------------------------------------------------- |
+| `dfw-control-plane`   | ext-container   | Kind control-plane; runs Cilium, Multus                                          |
+| `dfw-worker`          | ext-container   | compute: FRR PE, galactic-router PE, galactic-cni                                |
+| `dfw-worker2`         | ext-container   | edge: FRR PE, galactic-router PE, galactic-cni, egress shard, galactic-gateway   |
+| `dfw-worker3`         | ext-container   | edge: dfw's second edge node, same components as `dfw-worker2`                   |
+| `sjc-control-plane`   | ext-container   | Kind control-plane; runs Cilium, Multus                                          |
+| `sjc-worker`          | ext-container   | compute: FRR PE, galactic-router PE, galactic-cni                                |
+| `sjc-worker2`         | ext-container   | edge: FRR PE, galactic-router PE, galactic-cni, egress shard, galactic-gateway   |
+| `iad-control-plane`   | ext-container   | Kind control-plane; runs Cilium, Multus                                          |
+| `iad-worker`          | ext-container   | compute: FRR PE, galactic-router PE, galactic-cni                                |
+| `iad-worker2`         | ext-container   | edge: FRR PE, galactic-router PE, galactic-cni, egress shard, galactic-gateway   |
+| `iad-worker3`         | ext-container   | EVPN route reflector for all three clusters; FRR PE only                         |
+| `tr1`–`tr4`           | linux (FRR)     | iBGP full mesh, AS 65100                                                         |
+| `remote-host`         | linux (nginx)   | off-fabric host on `tr4`; runs no Galactic component, no BGP; VIP client         |
 
-Every edge node is tainted (`galactic.datumapis.com/node=edge:NoSchedule`) and so is the
+Every edge node is tainted (`galactic.datumapis.com/nat=enabled:NoSchedule`) and so is the
 route reflector (`galactic.datumapis.com/galactic=control:NoSchedule`): no tenant pods land
 on either, only DaemonSets with a blanket toleration. Edge nodes run `galactic-cni` and
 plain-mode `galactic-router` as their own independent DaemonSets, exactly like compute
-nodes, plus their own single-container `galactic-gateway`. They never run `galactic-nat`
-(compute-only). The reflector runs neither `galactic-cni` nor the gateway — its
+nodes, plus `galactic-nat`, the egress shard, and `galactic-gateway`, the VIP load balancer
+(one DaemonSet per node, `galactic-gateway-<node>`). Both run from the node's XDP dispatcher
+(`GALACTIC_NAT_XDP_ATTACH=dispatch`; the gateway's default), each in its own slot, so either
+can restart without detaching the other. Each site has its own VIP `/64`
+(`2001:db8:6060:1::/64` for dfw, `:2::` for sjc, `:3::` for iad) and IPv4 VIP `/26`
+(`198.51.100.0/26`, `.64/26`, `.128/26`), originated only by that site's edge nodes and
+served by two IPv6-only `ns60` backends on the site's compute node, which the site's
+`NetworkService`s select by label through their `VPCAttachment`s. The compute node
+translates the IPv4 VIP's flows to IPv6 for them.
+Compute nodes run no shard: each egresses through its own site's edge shards only. The
+reflector runs neither `galactic-cni` nor a shard — its
 `galactic=control` label is mutually exclusive with the `galactic=router` value that pulls
 those in, which is why the reflector needs a worker of its own (see
-[docs/node-labels.md](../../docs/node-labels.md)).
+[docs/node-labels.md](../../docs/operations/node-labels.md)).
 
-Real end-to-end ingress traffic through the edge datapath is **live-validated** — three
-stacked issues were found and fixed along the way, not one: (1) IPv6 forwarding sysctls
-weren't enabled (fixed, `sysctl.ConfigureFIBLookupUplinkSysctls`); (2) veth's native
-`XDP_TX` fast path does not deliver a frame to the peer interface's normal receive stack at
-all unless the peer *also* runs an XDP program — confirmed live via a real destination-side
-packet counter, not just `tcpdump` invisibility. Worked around for this lab specifically,
-not by converting `edgedsr.c`'s production datapath from XDP to TC (a real gateway's public
-uplink is a physical NIC, where this veth-specific behavior doesn't apply, and XDP's
-throughput advantage is exactly why that datapath uses it): `task deploy:lab-xdp-passthrough`
-loads a trivial pass-through XDP program on every edge-facing transit port
-(`node_files/common/xdp-passthrough.c`), already wired into `task deploy`. (3)
-`vip_xlat_table`'s veth-kind delivery gap and its identical-VIP/backend-port key collision,
-both fixed in galactic. See the redesign plan's
-[§8](../../docs/plans/dsr-maglev-nptv6-nat66-gateway-redesign.md#8-containerlab-validation) for
-the full account, and `resources/galactic-gateway/`.
+veth's native `XDP_TX`/`XDP_REDIRECT` fast path does not deliver a frame to the peer
+interface's normal receive stack at all unless the peer *also* runs an XDP program, and
+both legs of a shard, and both of the gateway's programs, leave from the driver via XDP. A real edge node's uplinks are
+physical NICs, where this veth-specific behavior doesn't apply, so the lab works around it
+rather than changing the datapath: `task deploy:lab-xdp-passthrough` loads a trivial
+pass-through XDP program on every transit port facing an edge node (where a translated
+packet or a backend's VIP reply leaves), and `task deploy:lab-xdp-passthrough-compute` on
+the compute-node bond members a shard redirects un-translated replies onto and `edge_lb`
+redirects VIP traffic onto (`node_files/common/xdp-passthrough.c`),
+both already wired into `task deploy`. The compute half runs after `deploy:cni`: loaded
+before Cilium, `ip` mounts a private bpffs on `/sys/fs/bpf` and Cilium then refuses to
+start on that node.
 
-The NAT/default-egress gap that validation surfaced (no tenant VRF had any route out at
-all) is now closed: `task deploy:galactic-nat` stands up the sharded NAT egress tier on the
-three site compute workers as shards (`resources/galactic-nat/`), and every CNI ADD now
-installs a default route toward those shards' advertised SIDs
+The NAT/default-egress gap (no tenant VRF had any route out at
+all) is now closed: `task deploy:galactic-nat` stands up the sharded NAT egress tier with one
+shard per edge node — two in dfw, one each in sjc and iad (`resources/galactic-nat/`) — and
+every CNI ADD now installs a default route toward its own site's shards' advertised SIDs
 (`internal/plumbing/srv6.EgressDefaultRouteAdd`, `internal/cnibgp`) — see
 `resources/galactic-nat/README.md` for the full mechanism. `remote-host` is what that
-egress path now has to reach: nginx on `2001:db8:1:40::2` and `10.1.40.2`, outside every
+egress path now has to reach: nginx on `2001:db8:1:40::2` and `11.1.40.2`, outside every
 cluster, advertised into the fabric by `tr4` on the host's behalf.
 
 `dfw`, `iad`, and `sjc` are the three Kind cluster names — not separate ContainerLab
@@ -104,8 +172,8 @@ topology nodes. Each cluster's `control-plane`/`worker` nodes above are its memb
 ```
 underlay (FRR fabric, IPv6 + IPv4 unicast)
   edge nodes only     ──eBGP──▶  their own site's TR (AS 65100)
-    dfw-worker2 ── tr1:eth1     dfw-worker3 ── tr1:eth5
-    sjc-worker2 ── tr2:eth1     iad-worker2 ── tr3:eth4
+    dfw-worker2 ══ tr1:bond1    dfw-worker3 ══ tr1:bond2
+    sjc-worker2 ══ tr2:bond1    iad-worker2 ══ tr3:bond1
 
   everything else     ──iBGP──▶  its own site's edge node (AS 65000)
     dfw-worker  ──▶ dfw-worker2     sjc-worker  ──▶ sjc-worker2
@@ -127,12 +195,12 @@ overlay (galactic-router, l2vpn/evpn)
 - The IPv4 address family carries per-node `/32` loopbacks only. There is no IPv4 counterpart to the
   SRv6 locator block, and the numbered link subnets are never redistributed — so a ping between
   underlay nodes must be sourced from a loopback (`task verify:underlay` does this).
-- Each site's **compute** node originates that site's covering SRv6 locator `2001:db8:ff0X::/48` and its `fc00:0:X::/48` loopback pool; its edge nodes originate the shared anycast ingress VIP aggregate (`2001:db8:6060::/48`) and their own `/128` peering loopback. No node originates a locator prefix longer than that `/48`, so every per-node `/64` in [Node-ID allocation](#node-id-allocation) is reachable only via the one site aggregate.
+- Each site's **compute** node originates that site's covering SRv6 locator `2001:db8:ff0X::/48` and its `fc00:0:X::/48` loopback pool; its edge nodes originate their own `/128` peering loopback and their egress shard's `/64`. dfw's edge nodes, which run Galactic Edge, also originate their tenant-delivery `/64` (`0x1002`, `0x1003`), since an edge attachment receives its VPC's traffic there and the site `/48` would otherwise send it to the compute node. Every other per-node `/64` in [Node-ID allocation](#node-id-allocation) is reachable only via the one site aggregate.
 - **Known gap:** the addressing plan's `fabric.md` calls for per-node `/64` origination instead of one site-wide `/48`. Originating the covering aggregate from a single compute node means a second compute node joining a site would create an anycast ambiguity — the `/48` would attract its `/64` too, to a node that cannot deliver it. The lab has not hit this (one compute node per site) and the renumber onto service-classed Node-IDs deliberately did not change origination.
 - `allowas-in 1` is configured on all cluster FRR instances so each site accepts prefixes that carry AS 65000 in the path — necessary because the transit reflects routes from one AS 65000 site to another.
 - **Only edge nodes are transit-facing.** They alone hold eBGP sessions to AS 65100; a compute node or the route reflector has no link to a transit router and no eBGP session anywhere. Each site's edge node is its border router.
 - Everything behind an edge node reaches the fabric over an iBGP session to it. The edge node sets `next-hop-self force` on those sessions (a path learned from the transit carries the transit router's own address as next hop, which the node behind it has no route to; `force` is required because plain `next-hop-self` is not applied to *reflected* paths — a route reflector preserves the originator's NEXT_HOP by design, RFC 4456 §10) and `route-reflector-client` (iBGP split horizon would otherwise stop it passing one client's prefixes to another — iad has two behind it).
-- **`dfw-worker`'s two uplinks are equal paths**, plain ECMP with no steering policy. Both of its datapaths attach to both uplinks: the uSID decap hook via `GALACTIC_CNI_EBPF_INTERFACES` (`eth1,eth2` in dfw, `eth1` elsewhere) and the egress shard via `GALACTIC_NAT_UPLINK_INTERFACES` (likewise `eth1,eth2` in dfw), so losing either edge node costs this node neither its fabric connectivity nor its shard role. This used to be a primary/backup pair — `dfw-worker` tagged what it advertised over `eth2` with community `65000:900`, `dfw-worker3` re-advertised that to `tr1` with `MED 100`, and `dfw-worker` set `local-preference 90` on what it learned over `eth2` — purely because `galactic-nat` attached to one interface and traffic reaching `eth2` would have missed translation ([#545](https://github.com/datum-cloud/galactic/issues/545)). The shard now attaches to both, so all of that policy is gone.
+- **`dfw-worker`'s two uplinks are equal paths**, plain ECMP with no steering policy. The uSID decap hook attaches to both uplinks, each a bond, via `GALACTIC_CNI_EBPF_INTERFACES` (`bond0,bond1` in dfw, `bond0` elsewhere), so losing either edge node costs this node none of its fabric connectivity. Its egress leaves through dfw's edge shards, which run on the edge nodes themselves, so nothing here steers it toward either uplink. This used to be a primary/backup pair, from before the links were bonded — `dfw-worker` tagged what it advertised over `eth2` with community `65000:900`, `dfw-worker3` re-advertised that to `tr1` with `MED 100`, and `dfw-worker` set `local-preference 90` on what it learned over `eth2` — purely because `galactic-nat`, then running on this node, attached to one interface and traffic reaching `eth2` would have missed translation ([#545](https://github.com/datum-cloud/galactic/issues/545)). That policy went when the shard learned to attach to both, and the shard has since moved to the edge nodes.
 - Edge and compute nodes exchange EVPN paths over iBGP **through the reflector**, never as direct sessions between them: `iad-worker3` is the lab's single route reflector and every galactic-router in all three clusters is a client of it. A node cannot be both a reflector and a compute/edge node, since `galactic=control` and `galactic=router` are two values of one label key.
 - galactic-router runs with outbound-only mode (`listenPort=-1`) on every client; only the reflector listens, on port `1790`. All sessions are initiated outbound toward it.
 
@@ -143,39 +211,39 @@ node's pre-existing `bgp router-id`, so router-id and loopback are the same valu
 
 ### Transit loopbacks
 
-| Node | IPv6 loopback   | IPv4 loopback     |
-|------|-----------------|-------------------|
-| tr1  | fc00:0:1::1/128 | 10.255.255.100/32 |
-| tr2  | fc00:0:5::1/128 | 10.255.255.101/32 |
-| tr3  | fc00:0:6::1/128 | 10.255.255.102/32 |
-| tr4  | fc00:0:7::1/128 | 10.255.255.103/32 |
+| Node   | IPv6 loopback     | IPv4 loopback       |
+| ------ | ----------------- | ------------------- |
+| tr1    | fc00:0:1::1/128   | 10.255.255.100/32   |
+| tr2    | fc00:0:5::1/128   | 10.255.255.101/32   |
+| tr3    | fc00:0:6::1/128   | 10.255.255.102/32   |
+| tr4    | fc00:0:7::1/128   | 10.255.255.103/32   |
 
 ### Fabric (worker) loopbacks
 
-| Node        | Role    | IPv6 loopback   | IPv4 loopback   |
-|-------------|---------|-----------------|-----------------|
-| iad-worker  | compute | fc00:0:4::1/128 | 10.255.255.1/32 |
-| dfw-worker  | compute | fc00:0:2::1/128 | 10.255.255.2/32 |
-| sjc-worker  | compute | fc00:0:3::1/128 | 10.255.255.3/32 |
-| iad-worker3 | EVPN RR | fc00:0:8::1/128 | 10.255.255.4/32 |
-| iad-worker2 | edge    | fc00:0:9::1/128 | 10.255.255.5/32 |
-| dfw-worker2 | edge    | fc00:0:a::1/128 | 10.255.255.6/32 |
-| dfw-worker3 | edge    | fc00:0:b::1/128 | 10.255.255.7/32 |
-| sjc-worker2 | edge    | fc00:0:c::1/128 | 10.255.255.8/32 |
+| Node          | Role      | IPv6 loopback     | IPv4 loopback     |
+| ------------- | --------- | ----------------- | ----------------- |
+| iad-worker    | compute   | fc00:0:4::1/128   | 10.255.255.1/32   |
+| dfw-worker    | compute   | fc00:0:2::1/128   | 10.255.255.2/32   |
+| sjc-worker    | compute   | fc00:0:3::1/128   | 10.255.255.3/32   |
+| iad-worker3   | EVPN RR   | fc00:0:8::1/128   | 10.255.255.4/32   |
+| iad-worker2   | edge      | fc00:0:9::1/128   | 10.255.255.5/32   |
+| dfw-worker2   | edge      | fc00:0:a::1/128   | 10.255.255.6/32   |
+| dfw-worker3   | edge      | fc00:0:b::1/128   | 10.255.255.7/32   |
+| sjc-worker2   | edge      | fc00:0:c::1/128   | 10.255.255.8/32   |
 
 ### TR–TR point-to-point links (numbered)
 
 The host octet/hextet is the transit router's own index on both families, so `10.0.13.3`
 and `2001:db8:0:13::3` are both tr3 on the tr1–tr3 link.
 
-| Link    | IPv6 subnet        | IPv4 subnet  |
-|---------|--------------------|--------------|
-| tr1–tr2 | 2001:db8:0:12::/64 | 10.0.12.0/24 |
-| tr1–tr3 | 2001:db8:0:13::/64 | 10.0.13.0/24 |
-| tr1–tr4 | 2001:db8:0:14::/64 | 10.0.14.0/24 |
-| tr2–tr3 | 2001:db8:0:23::/64 | 10.0.23.0/24 |
-| tr2–tr4 | 2001:db8:0:24::/64 | 10.0.24.0/24 |
-| tr3–tr4 | 2001:db8:0:34::/64 | 10.0.34.0/24 |
+| Link      | IPv6 subnet          | IPv4 subnet    |
+| --------- | -------------------- | -------------- |
+| tr1–tr2   | 2001:db8:0:12::/64   | 10.0.12.0/24   |
+| tr1–tr3   | 2001:db8:0:13::/64   | 10.0.13.0/24   |
+| tr1–tr4   | 2001:db8:0:14::/64   | 10.0.14.0/24   |
+| tr2–tr3   | 2001:db8:0:23::/64   | 10.0.23.0/24   |
+| tr2–tr4   | 2001:db8:0:24::/64   | 10.0.24.0/24   |
+| tr3–tr4   | 2001:db8:0:34::/64   | 10.0.34.0/24   |
 
 ### Edge uplinks (numbered, eBGP to the transit)
 
@@ -184,26 +252,33 @@ site (`1x` dfw, `2x` sjc, `3x` iad) and the node within it; the IPv4 third octet
 exactly. `remote-host` is not a worker and runs no BGP — `tr4` originates its subnets on
 its behalf.
 
-| Link                   | IPv6 subnet        | TR address       | Edge address     | IPv4 subnet  | TR address | Edge address |
-|------------------------|--------------------|------------------|------------------|--------------|------------|--------------|
-| dfw-worker2 – tr1:eth1 | 2001:db8:1:11::/64 | 2001:db8:1:11::1 | 2001:db8:1:11::2 | 10.1.11.0/24 | 10.1.11.1  | 10.1.11.2    |
-| dfw-worker3 – tr1:eth5 | 2001:db8:1:12::/64 | 2001:db8:1:12::1 | 2001:db8:1:12::2 | 10.1.12.0/24 | 10.1.12.1  | 10.1.12.2    |
-| sjc-worker2 – tr2:eth1 | 2001:db8:1:21::/64 | 2001:db8:1:21::1 | 2001:db8:1:21::2 | 10.1.21.0/24 | 10.1.21.1  | 10.1.21.2    |
-| iad-worker2 – tr3:eth4 | 2001:db8:1:32::/64 | 2001:db8:1:32::1 | 2001:db8:1:32::2 | 10.1.32.0/24 | 10.1.32.1  | 10.1.32.2    |
-| remote-host – tr4:eth4 | 2001:db8:1:40::/64 | 2001:db8:1:40::1 | 2001:db8:1:40::2 | 10.1.40.0/24 | 10.1.40.1  | 10.1.40.2    |
+| Link                      | IPv6 subnet          | TR address         | Edge address       | IPv4 subnet    | TR address   | Edge address   |
+| ------------------------- | -------------------- | ------------------ | ------------------ | -------------- | ------------ | -------------- |
+| dfw-worker2 – tr1:bond1   | 2001:db8:1:11::/64   | 2001:db8:1:11::1   | 2001:db8:1:11::2   | 10.1.11.0/24   | 10.1.11.1    | 10.1.11.2      |
+| dfw-worker3 – tr1:bond2   | 2001:db8:1:12::/64   | 2001:db8:1:12::1   | 2001:db8:1:12::2   | 10.1.12.0/24   | 10.1.12.1    | 10.1.12.2      |
+| sjc-worker2 – tr2:bond1   | 2001:db8:1:21::/64   | 2001:db8:1:21::1   | 2001:db8:1:21::2   | 10.1.21.0/24   | 10.1.21.1    | 10.1.21.2      |
+| iad-worker2 – tr3:bond1   | 2001:db8:1:32::/64   | 2001:db8:1:32::1   | 2001:db8:1:32::2   | 10.1.32.0/24   | 10.1.32.1    | 10.1.32.2      |
+| remote-host – tr4:eth4    | 2001:db8:1:40::/64   | 2001:db8:1:40::1   | 2001:db8:1:40::2   | 11.1.40.0/24   | 11.1.40.1    | 11.1.40.2      |
+
+`remote-host` also takes `2c0f:40::2/64` on the same link. fabric-api's public probe
+policy refuses `2001:db8::/32`, so a Looking Glass ping or traceroute over IPv6 needs a
+global destination, and this is it. `tr4` also originates `11.1.42.0/24` and `2c0f:42::/64`
+and drops them without an ICMP error: a probe there is lost and a traceroute ends in silent
+hops, keeping its routers busy for about 20 s (`verify:looking-glass` cancels, expires and
+fails over such probes). None of these prefixes leave the lab.
 
 ### Site-internal links (numbered, iBGP to the site's edge node)
 
 Same convention with the edge node in the router's seat: it takes `::1`/`.1`, the worker
 behind it `::2`/`.2`.
 
-| Link                           | IPv6 subnet        | Edge address     | Node address     | IPv4 subnet  | Edge address | Node address |
-|--------------------------------|--------------------|------------------|------------------|--------------|--------------|--------------|
-| dfw-worker – dfw-worker2:eth2  | 2001:db8:1:10::/64 | 2001:db8:1:10::1 | 2001:db8:1:10::2 | 10.1.10.0/24 | 10.1.10.1    | 10.1.10.2    |
-| dfw-worker – dfw-worker3:eth2  | 2001:db8:1:13::/64 | 2001:db8:1:13::1 | 2001:db8:1:13::2 | 10.1.13.0/24 | 10.1.13.1    | 10.1.13.2    |
-| sjc-worker – sjc-worker2:eth2  | 2001:db8:1:20::/64 | 2001:db8:1:20::1 | 2001:db8:1:20::2 | 10.1.20.0/24 | 10.1.20.1    | 10.1.20.2    |
-| iad-worker – iad-worker2:eth2  | 2001:db8:1:30::/64 | 2001:db8:1:30::1 | 2001:db8:1:30::2 | 10.1.30.0/24 | 10.1.30.1    | 10.1.30.2    |
-| iad-worker3 – iad-worker2:eth3 | 2001:db8:1:31::/64 | 2001:db8:1:31::1 | 2001:db8:1:31::2 | 10.1.31.0/24 | 10.1.31.1    | 10.1.31.2    |
+| Link                             | IPv6 subnet          | Edge address       | Node address       | IPv4 subnet    | Edge address   | Node address   |
+| -------------------------------- | -------------------- | ------------------ | ------------------ | -------------- | -------------- | -------------- |
+| dfw-worker – dfw-worker2:bond1   | 2001:db8:1:10::/64   | 2001:db8:1:10::1   | 2001:db8:1:10::2   | 10.1.10.0/24   | 10.1.10.1      | 10.1.10.2      |
+| dfw-worker – dfw-worker3:bond1   | 2001:db8:1:13::/64   | 2001:db8:1:13::1   | 2001:db8:1:13::2   | 10.1.13.0/24   | 10.1.13.1      | 10.1.13.2      |
+| sjc-worker – sjc-worker2:bond1   | 2001:db8:1:20::/64   | 2001:db8:1:20::1   | 2001:db8:1:20::2   | 10.1.20.0/24   | 10.1.20.1      | 10.1.20.2      |
+| iad-worker – iad-worker2:bond1   | 2001:db8:1:30::/64   | 2001:db8:1:30::1   | 2001:db8:1:30::2   | 10.1.30.0/24   | 10.1.30.1      | 10.1.30.2      |
+| iad-worker3 – iad-worker2:eth3   | 2001:db8:1:31::/64   | 2001:db8:1:31::1   | 2001:db8:1:31::2   | 10.1.31.0/24   | 10.1.31.1      | 10.1.31.2      |
 
 ### Cluster SRv6 addressing
 
@@ -231,12 +306,12 @@ node running both tenant delivery and an egress shard needs two Node-IDs, not
 one. Sharing one would let `galactic-nat`'s XDP program claim that node's own
 tenant ingress before the TC decap hook ever ran, silently.
 
-| Service     | Node-ID range     | Identity                                       |
-|-------------|-------------------|------------------------------------------------|
-| `0x1`       | `0x1000`–`0x1FFF` | Tenant delivery — every node's `BGPRouter`     |
-| `0x2`       | `0x2000`–`0x2FFF` | NAT egress shard (`GALACTIC_NAT_SHARD_SID`)    |
-| `0x3`       | `0x3000`–`0x3FFF` | Edge gateway (`GALACTIC_GATEWAY_SRV6_ADDRESS`) |
-| `0x4`–`0xD` | —                 | Unallocated                                    |
+| Service       | Node-ID range       | Identity                                                                                                                |
+| ------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `0x1`         | `0x1000`–`0x1FFF`   | Tenant delivery — every node's `BGPRouter`                                                                              |
+| `0x2`         | `0x2000`–`0x2FFF`   | NAT egress shard (`EgressShard.spec.shardSID`)                                                                          |
+| `0x3`         | `0x3000`–`0x3FFF`   | Edge gateway (`GALACTIC_GATEWAY_SRV6_ADDRESS`); unused in this lab, whose gateways derive their node's own `0x1` uSID   |
+| `0x4`–`0xD`   | —                   | Unallocated                                                                                                             |
 
 `0x0` is left reserved (it is the one short range, since Node-ID `0x0000` is
 invalid), and `0xE`–`0xF` are the LIB — Function space, not Node-ID space. See
@@ -245,16 +320,22 @@ invalid), and `0xE`–`0xF` are the LIB — Function space, not Node-ID space. S
 The node index is per site and stable across services: `*-worker` is `001`,
 `*-worker2` is `002`, `*-worker3` is `003`.
 
-| Node        | BGPRouter nodeID | Shard SID                   | Gateway SRv6 address        |
-|-------------|------------------|-----------------------------|-----------------------------|
-| dfw-worker  | 4097 (`0x1001`)  | `2001:db8:ff01:2001:e001::` | —                           |
-| dfw-worker2 | 4098 (`0x1002`)  | —                           | `2001:db8:ff01:3002:e000::` |
-| dfw-worker3 | 4099 (`0x1003`)  | —                           | `2001:db8:ff01:3003:e000::` |
-| sjc-worker  | 4097 (`0x1001`)  | `2001:db8:ff02:2001:e001::` | —                           |
-| sjc-worker2 | 4098 (`0x1002`)  | —                           | `2001:db8:ff02:3002:e000::` |
-| iad-worker  | 4097 (`0x1001`)  | `2001:db8:ff03:2001:e001::` | —                           |
-| iad-worker2 | 4098 (`0x1002`)  | —                           | `2001:db8:ff03:3002:e000::` |
-| iad-worker3 | 4099 (`0x1003`)  | — (route reflector)         | —                           |
+| Node          | BGPRouter nodeID   | Shard SID                     |
+| ------------- | ------------------ | ----------------------------- |
+| dfw-worker    | 4097 (`0x1001`)    | —                             |
+| dfw-worker2   | 4098 (`0x1002`)    | `2001:db8:ff01:2002:e001::`   |
+| dfw-worker3   | 4099 (`0x1003`)    | `2001:db8:ff01:2003:e001::`   |
+| sjc-worker    | 4097 (`0x1001`)    | —                             |
+| sjc-worker2   | 4098 (`0x1002`)    | `2001:db8:ff02:2002:e001::`   |
+| iad-worker    | 4097 (`0x1001`)    | —                             |
+| iad-worker2   | 4098 (`0x1002`)    | `2001:db8:ff03:2002:e001::`   |
+| iad-worker3   | 4099 (`0x1003`)    | — (route reflector)           |
+
+Each edge node therefore holds two identities in its site locator: delivery
+(`0x1NNN`) and egress shard (`0x2NNN`). Its `frr.conf`
+originates the shard's `/64` into the underlay, along with the shard's two
+masquerade addresses (`2001:db8:9966:N::/64`, `192.0.2.N/32`), since only the
+compute node originates the site's `/48`.
 
 Each site's compute node owns the `/64` under its own delivery Node-ID inside the
 site locator — a node's own block, never the site's full `/48` uSID Block, which
@@ -263,67 +344,40 @@ The test VPC `ns10` (see [docs/tenants.md](docs/tenants.md)) gets a host address
 within its node's block (illustrative only — the exact hextet depends on allocation
 order; see docs/tenants.md's [SRv6 USID Argument allocation](docs/tenants.md#srv6-usid-argument-allocation)):
 
-| Cluster | Compute node | FRR loopback    | Node locator block      | USID ns10                       |
-|---------|--------------|-----------------|-------------------------|---------------------------------|
-| dfw     | dfw-worker   | fc00:0:2::1/128 | 2001:db8:ff01:1001::/64 | 2001:db8:ff01:1001:e001::/128   |
-| sjc     | sjc-worker   | fc00:0:3::1/128 | 2001:db8:ff02:1001::/64 | 2001:db8:ff02:1001:e001::/128   |
-| iad     | iad-worker   | fc00:0:4::1/128 | 2001:db8:ff03:1001::/64 | 2001:db8:ff03:1001:e001::/128   |
+| Cluster   | Compute node   | FRR loopback      | Node locator block        | USID ns10                         |
+| --------- | -------------- | ----------------- | ------------------------- | --------------------------------- |
+| dfw       | dfw-worker     | fc00:0:2::1/128   | 2001:db8:ff01:1001::/64   | 2001:db8:ff01:1001:e001::/128     |
+| sjc       | sjc-worker     | fc00:0:3::1/128   | 2001:db8:ff02:1001::/64   | 2001:db8:ff02:1001:e001::/128     |
+| iad       | iad-worker     | fc00:0:4::1/128   | 2001:db8:ff03:1001::/64   | 2001:db8:ff03:1001:e001::/128     |
 
 The `galactic-router address` column is no longer set explicitly in the
 per-cluster Kustomize patches — `galactic-router` auto-detects it from `lo`
 at startup (see `docs/router/configuration.md`), since it always matches the
 FRR loopback address on the same host.
 
-### Edge node self-addressing
-
-Each edge node gets a uFMT 48+16 uSID over its own site's locator, at the reserved
-Argument 0 (never registered into any tenant VRF — see
-`internal/plumbing/ebpf/uformat.go`'s `ArgumentMin`). Unlike a tenant's per-VPC uSID,
-`srv6.ComputeSID` can't derive this value (it rejects `argument==0` by design), so these
-were computed directly via `internal/plumbing/ebpf/uformat.Encode` and are supplied
-statically through `GALACTIC_GATEWAY_SRV6_ADDRESS` — see
-`resources/galactic-gateway/<node>/node-patch.yaml`.
-
-An edge node's gateway address takes a service-`0x3` Node-ID, distinct from the
-service-`0x1` Node-ID its own `BGPRouter` uses — see
-[Node-ID allocation](#node-id-allocation) above. The two are independent:
-`GALACTIC_GATEWAY_SRV6_ADDRESS` is validated only as a native IPv6 address
-(`internal/config/gateway.go`), never cross-checked against the `BGPRouter`.
-
-| Node        | Site locator       | Gateway Node-ID  | SRv6 self-address (Argument 0) |
-|-------------|--------------------|------------------|--------------------------------|
-| dfw-worker2 | 2001:db8:ff01::/48 | 12290 (`0x3002`) | 2001:db8:ff01:3002:e000::      |
-| dfw-worker3 | 2001:db8:ff01::/48 | 12291 (`0x3003`) | 2001:db8:ff01:3003:e000::      |
-| sjc-worker2 | 2001:db8:ff02::/48 | 12290 (`0x3002`) | 2001:db8:ff02:3002:e000::      |
-| iad-worker2 | 2001:db8:ff03::/48 | 12290 (`0x3002`) | 2001:db8:ff03:3002:e000::      |
-
-All four originate the same anycast ingress VIP aggregate (`2001:db8:6060::/48`) into the
-underlay, and each site's `NetworkRule` binds the same VIP `2001:db8:6060::1` to its own
-site-local `ns60` backend — one anycast service, three sites, four gateways.
-
 ### Management network (fc00:10::/64)
 
-| Node              | Address      |
-|-------------------|--------------|
-| dfw-control-plane | fc00:10::102 |
-| dfw-worker        | fc00:10::103 |
-| dfw-worker2       | fc00:10::104 |
-| dfw-worker3       | fc00:10::105 |
-| iad-control-plane | fc00:10::112 |
-| iad-worker        | fc00:10::113 |
-| iad-worker2       | fc00:10::114 |
-| iad-worker3       | fc00:10::115 |
-| sjc-control-plane | fc00:10::122 |
-| sjc-worker        | fc00:10::123 |
-| sjc-worker2       | fc00:10::124 |
+| Node                | Address        |
+| ------------------- | -------------- |
+| dfw-control-plane   | fc00:10::102   |
+| dfw-worker          | fc00:10::103   |
+| dfw-worker2         | fc00:10::104   |
+| dfw-worker3         | fc00:10::105   |
+| iad-control-plane   | fc00:10::112   |
+| iad-worker          | fc00:10::113   |
+| iad-worker2         | fc00:10::114   |
+| iad-worker3         | fc00:10::115   |
+| sjc-control-plane   | fc00:10::122   |
+| sjc-worker          | fc00:10::123   |
+| sjc-worker2         | fc00:10::124   |
 
 ## Known limitations
 
 - **Tenant egress is now round-trip on both families.** The forward half is
   proven end to end by `task verify:nat-datapath`: a tenant's traffic reaches
   `remote-host`, outside every cluster, masqueraded to the shard's own public
-  address. A reply reaches the shard — each shard node's `fabric-router`
-  originates its own two masquerade addresses into the underlay, since the
+  address. A reply reaches the shard — each shard node (an edge node) has its
+  `fabric-router` originate its own two masquerade addresses into the underlay, since the
   EVPN path `galactic-nat` advertises never leaves `galactic-router`'s iBGP
   mesh, and `verify:nat-return-route` is the check for that
   ([#549](https://github.com/datum-cloud/galactic/issues/549), fixed). The
@@ -336,12 +390,13 @@ site-local `ns60` backend — one anycast service, three sites, four gateways.
   driver, so conntrack sees the reply
   ([#565](https://github.com/datum-cloud/galactic/issues/565), fixed);
   `verify:nat-datapath` is deliberately kept out of the `verify` chain.
-- **A shard attaches to its uplinks once, at process startup.**
-  `GALACTIC_NAT_UPLINK_INTERFACES` is a list and every interface in it gets
-  the shard XDP program, so a dual-homed node like `dfw-worker` keeps
-  translating across an uplink failure. Nothing watches for link changes
-  afterwards, though: an interface that appears after the process started
-  gets no program until it restarts.
+- **A shard follows its uplinks.** Every shard here runs from the node's XDP
+  dispatcher (`GALACTIC_NAT_XDP_ATTACH=dispatch`) on every member of the
+  interfaces in `GALACTIC_NAT_UPLINK_INTERFACES` (`bond0,bond1`, set
+  explicitly: auto-detection would also claim Kind's `eth0`, which carries
+  each node's IPv6 default route). It resolves them again on every netlink
+  link or route change and every 30 seconds; an uplink it cannot cover yet
+  shows as `Ready=False` with reason `UplinksMissing` until it is.
 - **The tenant egress route resolves its outgoing link once, at CNI ADD.**
   `srv6.EgressPrefixRouteAdd` stores the resolved `ifindex` in
   `egress_route_table`, and nothing re-resolves it when routing changes. A pod
@@ -365,22 +420,36 @@ deploy/containerlab/
 ├── resources/
 │   ├── galactic-cni/            # galactic-cni installer DaemonSet + ConfigMap
 │   ├── fabric-router/           # FRR DaemonSet per-site overlays (dfw, iad, sjc),
-│   │                            #   one frr.conf.<nodename> per worker
-│   ├── galactic-router/         # galactic-router DaemonSet + BGP CRs, compute nodes
+│   │                            #   one fabric-router.<nodename> ConfigMap per worker;
+│   │                            #   routing only, with node activation on
+│   ├── node-addresses/          # each fabric router node's interface addresses,
+│   │                            #   applied by the host rather than FRR
+│   ├── fabric-router-controller/ # the typed fabric routing controller, rollout and
+│   │                            #   topology generator on
+│   ├── fabric-topology/         # each site's FabricEndpoints and FabricTopology,
+│   │                            #   applied by deploy:fabric-topology
+│   ├── galactic-router/         # galactic-router DaemonSet + BGP CRs, compute and edge nodes
 │   ├── galactic-control/iad/    # the EVPN route reflector + one BGPPeer per client
-│   ├── galactic-gateway/        # per-edge-node overlays (dfw-worker2, dfw-worker3,
-│   │                            #   sjc-worker2, iad-worker2) + per-site VIP rules
-│   ├── galactic-nat/          # egress shard per site, on that site's compute node
+│   ├── bmp-collector/iad/       # the lab's one BMP collector, on the reflector's host network
+│   ├── galactic-nat/            # egress shards per site, one per edge node (dfw has two)
+│   ├── galactic-gateway/        # one gateway overlay per edge node, plus each site's
+│   │                            #   ns60 NetworkServices (backends picked by selector)
+│   ├── galactic-controller/     # traffic policy's cell controller, on the host network
 │   └── tenants/                 # test VPCs — one shared base/ (Namespace + netshoot
 │       ├── base/                 # Deployment), each tenant patching its namespace and
 │       ├── ns10/                 # default-network annotation; per-site dirs hold each
 │       ├── ns20/                 # site's NAD(s): ns10 (IPv6-only, 3-site), ns20
 │       ├── ns30/                 # (dual-stack, 3-site), ns30 (IPv6-only, dfw only, 2
-│       └── ns40/                 # attachments), ns40 (IPv4-only, iad only, 2
-│                                  # attachments) — ns30/ns40's two attachments are each
-│                                  # their own NAD+Deployment (distinct vpcattachment,
-│                                  # same vpc), not one NAD scaled to replicas: 2 — see
-│                                  # docs/tenants.md for why.
+│       ├── ns40/                 # attachments), ns40 (IPv4-only, iad only, 2
+│       │                          # attachments) — ns30/ns40's two attachments are each
+│       │                          # their own NAD+Deployment (distinct vpcattachment,
+│       │                          # same vpc), not one NAD scaled to replicas: 2 — see
+│       │                          # docs/tenants.md for why.
+│       ├── ns60/                 # the gateway's VIP backends, two per site on one node,
+│       │                          # each with a fixed address and a VPCAttachment,
+│       │                          # answering TCP and UDP on port 80
+│       └── policies/             # the traffic policy sets tenants bind; each
+│                                  # tenant's own policy/ binds every attachment
 ├── node_files/
 │   ├── dfw/          config.yaml
 │   ├── iad/          config.yaml
@@ -398,9 +467,15 @@ deploy/containerlab/
     ├── lib.sh
     ├── deploy-system.sh
     ├── deploy-cni.sh
+    ├── deploy-node-addresses.sh
     ├── deploy-fabric.sh
+    ├── deploy-fabric-routing.sh
+    ├── deploy-fabric-topology.sh
     ├── deploy-galactic-router.sh
-    └── deploy-ns.sh
+    ├── deploy-traffic-policy.sh
+    ├── deploy-tenant-policy.sh
+    ├── deploy-ns.sh
+    └── publish-attachments.sh
 ```
 
 ## Prerequisites
@@ -408,6 +483,7 @@ deploy/containerlab/
 - ContainerLab >= 0.54
 - Docker
 - `kind` CLI
+- `jq`
 - Host kernel with SRv6 support
 
 ## Quick start
@@ -427,48 +503,98 @@ task deploy
 
 ## Tasks
 
-| Task                      | Description                                                                     |
-|---------------------------|---------------------------------------------------------------------------------|
-| `build`                   | Build all container images (node, galactic-router, galactic-cni, frr, host)     |
-| `build:node`              | Build the custom `kindest/node:galactic` image                                  |
-| `build:galactic-router`   | Build the galactic-router container from Go source                              |
-| `build:galactic-cni`      | Build the galactic-cni installer image                                          |
-| `build:frr`               | Build the FRR container from Alpine edge                                        |
-| `build:remote-host`       | Build the off-fabric nginx host image                                           |
-| `deploy`                  | Build images, apply host sysctls, and deploy the lab                            |
-| `deploy:topology`         | Deploy the ContainerLab topology (transit routers)                              |
-| `deploy:clusters`         | Create the three Kind clusters and export their kubeconfigs                     |
-| `deploy:images`           | Load container images into Kind clusters                                        |
-| `deploy:system`           | Install BGP and VPC CRDs; apply the galactic-system namespace and shared RBAC¹  |
-| `deploy:cni`              | Install Cilium and Multus, then the galactic-cni DaemonSet                      |
-| `deploy:fabric`           | Apply FRR DaemonSets to all clusters                                            |
-| `deploy:galactic-router`  | Apply galactic-router DaemonSets and BGP CRs                                    |
-| `deploy:scenarios`        | Deploy all VPC test scenarios                                                   |
-| `deploy:ns10`             | Deploy ns10 test VPC (IPv6-only, fd20 ULA)                                      |
-| `deploy:ns20`             | Deploy ns20 test VPC (dual-stack, fd20 ULA + IPv4)                              |
-| `deploy:ns30`             | Deploy ns30 test VPC (dfw only, 2 pods)                                         |
-| `deploy:ns40`             | Deploy ns40 test VPC (iad only, 2 pods)                                         |
-| `verify:underlay`         | Ping every underlay loopback from tr1 over both IPv4 and IPv6                   |
-| `verify:nat-datapath`     | Full egress round trip to the off-fabric host, IPv6 (NAT66) and IPv4 (NAT64)    |
-| `verify:nat-return-route` | Prove a reply from outside the fabric reaches each shard's masquerade addresses |
-| `verify:scenarios`        | Verify ping across all VPC test scenarios                                       |
-| `verify:ns10`             | Verify ns10 ping (IPv6-only, 3-site mesh)                                       |
-| `verify:ns20`             | Verify ns20 ping (dual-stack, 3-site mesh)                                      |
-| `verify:ns30`             | Verify ns30 ping (dfw only, 2 pods)                                             |
-| `verify:ns40`             | Verify ns40 ping (iad only, 2 pods)                                             |
-| `verify:gateway`          | Verify every site's edge gateway CRDs and DaemonSets                            |
-| `destroy`                 | Destroy the lab and remove all Kind clusters                                    |
-| `restart`                 | Full rebuild — destroy then redeploy                                            |
-| `rebuild`                 | Full rebuild — clean (destroy + delete images/artifacts) then redeploy          |
-| `inspect`                 | Show running nodes and management addresses                                     |
-| `graph`                   | Generate a draw.io diagram for the topology                                     |
-| `host-setup`              | Apply required host sysctls (IPv6 forwarding, inotify limits)                   |
-| `clean`                   | Destroy lab, delete built images, and remove lab artifacts                      |
-| `test`                    | Run all verification checks                                                     |
+| Task                             | Description                                                                                                                                 |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `build`                          | Build all container images (node, galactic-router, galactic-cni, frr, host)                                                                 |
+| `build:node`                     | Build the custom `kindest/node:galactic` image                                                                                              |
+| `build:galactic-router`          | Build the galactic-router container from Go source                                                                                          |
+| `build:galactic-cni`             | Build the galactic-cni installer image                                                                                                      |
+| `build:galactic-gateway`         | Build the galactic-gateway edge load balancer image                                                                                         |
+| `build:frr`                      | Build the FRR container from Alpine edge                                                                                                    |
+| `build:remote-host`              | Build the off-fabric nginx host image                                                                                                       |
+| `build:galactic-controller`      | Build the galactic-controller image (traffic policy's cell role)                                                                            |
+| `build:fabric-router-controller` | Build the fabric-router-controller image (typed fabric routing)                                                                             |
+| `build:masque-service`           | Build the MASQUE CONNECT-IP service image (`containers/masque-provider`), tagged `masque-service:latest`                                    |
+| `build:masque-authority`         | Build the MASQUE grant authority image (`containers/masque-authority`)                                                                      |
+| `deploy`                         | Build images, apply host sysctls, and deploy the lab                                                                                        |
+| `deploy:topology`                | Deploy the ContainerLab topology (transit routers)                                                                                          |
+| `deploy:clusters`                | Create the three Kind clusters and export their kubeconfigs                                                                                 |
+| `deploy:images`                  | Load container images into Kind clusters                                                                                                    |
+| `deploy:system`                  | Install BGP and VPC CRDs; apply the galactic-system namespace and shared RBAC¹                                                              |
+| `deploy:cni`                     | Install Cilium and Multus, then the galactic-cni DaemonSet                                                                                  |
+| `deploy:traffic-policy`          | Install the traffic policy CRDs and galactic-controller, and wait for its webhook (after `deploy:cert-manager`)                             |
+| `deploy:node-addresses`          | Address every fabric router node's interfaces outside FRR, as a host-managed deployment does                                                |
+| `deploy:fabric`                  | Apply FRR DaemonSets to all clusters                                                                                                        |
+| `deploy:fabric-routing`          | Install fabric-router-controller and import every node's `frr.conf` into the typed API (each stays on its ConfigMap)                        |
+| `deploy:fabric-topology`         | Generate each site's fabric peers from its `FabricTopology` instead of the imported ones (`SITES`, default sjc and iad)                     |
+| `deploy:bmp-collector`           | Install the BMP collector on iad-worker3, where the route reflector streams to it                                                           |
+| `deploy:galactic-router`         | Apply galactic-router DaemonSets and BGP CRs                                                                                                |
+| `deploy:galactic-gateway`        | Install galactic-gateway on every edge node, with each site's VIP rules (after `deploy:scenarios`)                                          |
+| `deploy:scenarios`               | Deploy all VPC test scenarios                                                                                                               |
+| `deploy:ns10`                    | Deploy ns10 test VPC (IPv6-only, fd20 ULA)                                                                                                  |
+| `deploy:ns20`                    | Deploy ns20 test VPC (dual-stack, fd20 ULA + IPv4)                                                                                          |
+| `deploy:ns30`                    | Deploy ns30 test VPC (dfw only, 2 pods)                                                                                                     |
+| `deploy:ns40`                    | Deploy ns40 test VPC (iad only, 2 pods)                                                                                                     |
+| `deploy:ns60`                    | Deploy ns60 test VPC (two VIP backends per site, on one node)                                                                               |
+| `verify:fabric-metrics`          | Scrape every fabric-router's frr-exporter; fail on a failed collector or a session not Established                                          |
+| `verify:fabric-routing`          | Move one site (`SITE`, default dfw) to the typed API and through a change, a failure and recovery, and an offline restart (not in `verify`) |
+| `verify:bmp`                     | Check the route reflector and every fabric-router stream to the BMP collector, and that it agrees with each on every session's state        |
+| `verify:underlay`                | Ping every underlay loopback from tr1 over both IPv4 and IPv6                                                                               |
+| `verify:gateway`                 | Check every NetworkGateway is Ready, every NetworkService Accepted, every generated ServiceVIPBinding Bound                                 |
+| `verify:gateway-ingress`         | TCP and UDP from the off-fabric host to each site's VIP, through every gateway node in turn                                                 |
+| `verify:gateway-ingress-ipv4`    | IPv4 TCP and UDP to each site's IPv4 VIP through every gateway node, translated to the IPv6-only backends                                   |
+| `verify:gateway-backend-health`  | Stops a dfw backend's listener; both gateways must drop it, keep it out across restarts, and take it back once it listens                   |
+| `verify:gateway-node-loss`       | Take dfw-worker2's fabric links down: ingress through dfw-worker3 must pass, then through dfw-worker2 once restored (not in `verify`)       |
+| `verify:gateway-restart`         | Restart dfw-worker2's gateway and shard in turn while the other carries traffic (#710)                                                      |
+| `verify:gateway-detach`          | Turn dfw-worker2's gateway datapath off: ingress through it must fail and through dfw-worker3 pass, then through it pass (not in `verify`)  |
+| `verify:nat-datapath`            | Full egress round trip to the off-fabric host, IPv6 (NAT66) and IPv4 (NAT64)                                                                |
+| `verify:nat-return-route`        | Prove a reply from outside the fabric reaches each shard's masquerade addresses                                                             |
+| `verify:nat-local`               | Prove each site's tenants egress through that site's own edge shard                                                                         |
+| `verify:nat-collision`           | Prove two tenants sharing a ULA on one node do not share a translation                                                                      |
+| `verify:mss-clamp`               | Prove full-size TCP segments cross the fabric, out through NAT and across sites                                                             |
+| `verify:pmtu`                    | Prove a packet too big for the fabric draws an ICMP error from its own node, between sites and through NAT                                  |
+| `verify:nat-icmp`                | Prove ping, traceroute and path MTU discovery work through each site's egress shard                                                         |
+| `verify:nat-active-active`       | Hashed egress on dfw: both shards carry tenants, a failure and a drain move only theirs                                                     |
+| `verify:scenarios`               | Verify ping across all VPC test scenarios                                                                                                   |
+| `verify:ns10`                    | Verify ns10 ping (IPv6-only, 3-site mesh)                                                                                                   |
+| `verify:ns20`                    | Verify ns20 ping (dual-stack, 3-site mesh)                                                                                                  |
+| `verify:ns30`                    | Verify ns30 ping (dfw only, 2 pods)                                                                                                         |
+| `verify:ns40`                    | Verify ns40 ping (iad only, 2 pods)                                                                                                         |
+| `verify:traffic-policy`          | Every binding installed; each path forwards what it grants and drops, and counts, what it does not                                          |
+| `verify:masque-service`          | Run the shipped MASQUE service and grant authority against dfw's gVPC workloads (about 20 min; restarts dfw-worker2; not in `verify`)       |
+| `verify:masque-listener`         | Reach the shipped MASQUE service through dfw's public listener from remote-host (needs gateway local delivery; not in `verify`)             |
+| `deploy:looking-glass`           | Enable the Looking Glass service on dfw in the documented order (restarts dfw's FRR twice); issue its test certificates                     |
+| `verify:looking-glass`           | Qualify the Looking Glass service on dfw with the independent client, with faults (about 45 min; not in `verify`)                           |
+| `undeploy:looking-glass`         | Switch the Looking Glass service off on dfw and roll its enabling steps back (restarts dfw's FRR twice)                                     |
+| `destroy`                        | Destroy the lab and remove all Kind clusters                                                                                                |
+| `restart`                        | Full rebuild — destroy then redeploy                                                                                                        |
+| `rebuild`                        | Full rebuild — clean (destroy + delete images/artifacts) then redeploy                                                                      |
+| `inspect`                        | Show running nodes and management addresses                                                                                                 |
+| `graph`                          | Generate a draw.io diagram for the topology                                                                                                 |
+| `host-setup`                     | Apply required host sysctls (IPv6 forwarding, inotify limits)                                                                               |
+| `clean`                          | Destroy lab, delete built images, and remove lab artifacts                                                                                  |
+| `test`                           | Run all verification checks                                                                                                                 |
 
 ¹ Network CRDs come from the latest commit on `datum-cloud/network`'s `main`,
 not the version `go.mod` requires. Set `NETWORK_REF=<branch>` to track a
 different branch, or `NETWORK_SHA=<commit>` to pin one commit.
+
+## Traffic policy
+
+The lab enforces interface traffic policy (`GALACTIC_CNI_TRAFFIC_POLICY=enforce`
+in `resources/galactic-cni/shared/`), while the shipped default is `off`. A
+tenant interface therefore forwards nothing until galactic-router publishes
+its bindings, so each `deploy:nsNN` task applies the tenant's policies and
+bindings (`scripts/deploy-tenant-policy.sh`, from
+`resources/tenants/<ns>/policy/`, or `policy/<site>/` where a site has
+attachments the others lack), deploys its pods, then publishes every
+attachment's status, including the host interface the bindings attach to
+(`scripts/publish-attachments.sh`, which needs `jq` on the host). The policy
+sets in `resources/tenants/policies/` grant each tenant only the paths its
+checks use, so a new check that sends something new needs a grant too.
+`task verify:traffic-policy` proves a grant and a denial on the Private,
+PublicNAT and PublicService paths and the built-in default. See
+[docs/traffic-policy/rollout.md](../../docs/traffic-policy/rollout.md).
 
 ## Verification
 
@@ -488,6 +614,62 @@ Quick smoke test:
 task verify  # automated: bgp-transit, bgp-fabric, bgp-peers, srv6, evpn
 ```
 
+### Edge attachment without a local workload
+
+`task verify:edge-no-local-workload` runs rows 26 to 26d of the
+[failure-test matrix](../../docs/edge/provider-contract.md#failure-test-matrix)
+(`TestNoLocalWorkload` in `tests/edgeconformance`). It needs Galactic Edge on
+dfw (`deploy:galactic-edge`) and the `ns10` scenario. It scales ns10's
+`edge-client-3` on dfw-worker3 to zero, waits for galactic-router GC to remove
+the VPC's `BGPVRFInstance` there, attaches a reference provider on that node,
+and checks
+the VPC's host VRF and `BGPVRFInstance` as a workload arrives and leaves, as
+galactic-edge restarts and as the attachment is removed. GC keeps the host VRF
+itself while ns10 has workloads on other nodes, so it stays throughout. It
+restores
+`edge-client-3` when it ends. Run it on its own: `verify:edge-conformance`
+also places providers on dfw-worker3.
+
+### MASQUE service
+
+`task verify:masque-service` runs the shipped MASQUE CONNECT-IP service and
+its grant authority against dfw's gVPC workloads (`TestMASQUEService` in
+`tests/edgeconformance`). It needs Galactic Edge on dfw (`deploy:galactic-edge`),
+the `ns10` and `ns20` scenarios, and both images on the nodes:
+
+```bash
+task build:masque-service build:masque-authority
+task deploy:images   # or load just these two, as deploy:images does
+task verify:masque-service
+```
+
+The suite applies `resources/masque-service/`, the lab overlays of
+`config/masque`, after creating the service's TLS Secret from a CA it
+generates. The overlays include both `components/cert-manager`, so
+cert-manager (`deploy:cert-manager`) issues the authority's certificate and
+the provider pod trusts its CA. The overlay approves the `masque`
+EdgeProvider with `config/masque/approval`. The suite creates each VPC's ledger and the connectors' grants with `masque-authority ledger init` and
+`grant create` run in the authority's pod, and removes everything in the
+reverse order when it ends. The overlays differ from `config/masque` only
+where the lab must:
+
+- The images are `masque-service:latest` and `masque-authority:latest`, never
+  pulled. `masque-provider:latest` stays the conformance fixture of
+  `verify:masque-conformance`.
+- The provider pod runs on dfw-worker2 and clients send `:authority`
+  `masque.dfw.lab.test:443`. The probe dials the pod from its own node.
+- Pods on one worker cannot reach pod addresses or the cluster DNS on
+  another, so the authority runs on dfw-worker's host network behind a
+  Service with a fixed address, and the provider pod resolves the authority's
+  name to it through a host alias.
+
+Its node-restart row restarts dfw-worker2's container with
+`scripts/restart-node.sh`, which `docker restart`s a Kind node and restores
+what lived in its network namespace: its gvpc.clab.yaml links (through
+`containerlab tools veth create`, so it needs passwordless `sudo`), its
+sysctls and exec commands, its peers' bonds, the pass-through XDP programs and
+its addresses. The script works for any Kind node of the topology.
+
 ## Notes
 
 - All three Kind clusters use `disableDefaultCNI: true`. Cilium and Multus are installed
@@ -497,12 +679,14 @@ task verify  # automated: bgp-transit, bgp-fabric, bgp-peers, srv6, evpn
 - Every link is dual-stack: numbered IPv6 (/64) and IPv4 (/24) subnets, each carrying its own
   BGP session — eBGP on the edge uplinks, iBGP on the site-internal links.
 - Kind worker names are used exactly as Kind assigns them. Nothing renames a container or a
-  node after creation, so `frr.conf.<nodename>` keys, `targetRef` names, `kubernetes.io/hostname`
+  node after creation, so `fabric-router.<nodename>` ConfigMap names, `targetRef` names, `kubernetes.io/hostname`
   pins and container names never drift apart.
 - Cilium's iptables rules block BGP by default; the worker bootstrap script
   (`install.sh`) inserts `ip6tables -I INPUT` *and* `iptables -I INPUT` rules for TCP/179 before
   Cilium starts — one per address family, since the underlay runs a session on each. Changing
   `install.sh` requires rebuilding the node image (`task build:node`).
 - Cilium itself is installed with `ipv4.enabled=false` (the clusters are `ipFamily: ipv6`), so the
-  IPv4 addresses FRR puts on `lo`/`eth1` are underlay-only and invisible to the cluster network.
+  IPv4 addresses FRR puts on `lo` and the fabric links are underlay-only and invisible to the cluster network.
+- Cilium reaches each site's API server at `<site>-control-plane:6443` (`k8sServiceHost`), not through the
+  `kubernetes` Service it load-balances, so a site recovers by itself after its API server restarts.
 - iad-worker3, the EVPN route reflector, peers with tr3 as AS 65000 like every other worker — its reflector role is an overlay concern only, invisible to the underlay.

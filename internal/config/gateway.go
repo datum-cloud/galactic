@@ -53,8 +53,105 @@ const (
 	// EnvGatewaySRv6Address is this node's plain SRv6-reachable address, used
 	// as the outer-header source for every packet this datapath forwards. It is
 	// never a translation source and is never compared against anything on a
-	// receive path. Required.
+	// receive path.
+	//
+	// Optional. Left unset, galactic-gateway derives it at startup from the
+	// BGPRouter targeting this node: the node's locator address, its SRv6
+	// locator's Block and its node ID with nothing after them
+	// (srv6.NodeLocatorAddress). Set, it wins, for a node that needs an
+	// override.
 	EnvGatewaySRv6Address = "GALACTIC_GATEWAY_SRV6_ADDRESS"
+
+	// EnvGatewayXDPAttach selects how the datapath reaches its interfaces' XDP
+	// hook: GatewayXDPAttachDispatch, the default, or GatewayXDPAttachDirect.
+	//
+	// Dispatch runs edge_lb and edge_return from the gateway slots of the
+	// node's shared XDP dispatcher (xdpdispatch), whose attachments are pinned:
+	// a restart swaps the programs in place without detaching anything, and the
+	// egress shard can share the same uplinks. Direct attaches the programs
+	// themselves, unpinned, so they detach when the process exits; it releases
+	// an idle dispatcher first and refuses to start while another datapath's
+	// slot is live, since taking the hook would cut that datapath's traffic.
+	EnvGatewayXDPAttach = "GALACTIC_GATEWAY_XDP_ATTACH"
+
+	// EnvGatewayDatapathEnabled turns the gateway's load balancing on or off.
+	// Optional, defaulting to true. Off, the process stays up and healthy,
+	// empties its load-balancing dispatcher slot, and withdraws this node's
+	// VIP advertisements, so no traffic is drawn to a node that will not
+	// load-balance it. A backend node can still send VIP replies through it,
+	// so with EnvGatewayInternalInterfaces set it keeps edge_return on those
+	// interfaces, claiming replies from every rule's VIPs; with none set it
+	// attaches nothing. Every other datapath on the node keeps running. The
+	// public interface is not required while it is off.
+	EnvGatewayDatapathEnabled = "GALACTIC_GATEWAY_DATAPATH_ENABLED"
+
+	// EnvGatewayIPv4VIPs turns on serving IPv4 VIPs. Optional, defaulting to
+	// false. Off, the gateway leaves every IPv4 VIP out of the datapath and
+	// advertises none. On, it loads each rule's IPv4 VIP over the rule's
+	// IPv6 backends, whose nodes translate its flows, and advertises it once
+	// those backends' ServiceVIPBindings are Bound. The IPv4 forwarding the
+	// FIB lookups of edge_return and the Fragmentation Needed reply need is
+	// turned on only once the first IPv4 VIP is due to load, and then left
+	// on. Turning the switch off withdraws every IPv4 VIP this node
+	// advertises and leaves IPv6 VIPs alone. A gateway that cannot list and
+	// watch ServiceVIPBindings runs as if it were off.
+	EnvGatewayIPv4VIPs = "GALACTIC_GATEWAY_IPV4_VIPS"
+
+	// EnvGatewayBackendHealth turns on taking unhealthy backends out of the
+	// Maglev table. Optional, defaulting to false. On, the gateway reads the
+	// health galactic-router publishes on each ServiceVIPBinding and, for a
+	// NetworkService with a healthCheck, leaves a backend reported Unhealthy
+	// out of the rule's table, keeping every backend when all are Unhealthy.
+	// It applies health only while every NetworkGateway in its namespace
+	// reports doing so, so every gateway builds the same table. A gateway that
+	// cannot list and watch ServiceVIPBindings runs as if it were off.
+	EnvGatewayBackendHealth = "GALACTIC_GATEWAY_BACKEND_HEALTH"
+
+	// EnvGatewayLocalDelivery turns on delivering flows to a backend on the
+	// gateway's own node. Optional, defaulting to false. On, the gateway
+	// reports status.localDelivery once its SRv6 address is the node's
+	// locator address and usid_ingress is attached to its public interface,
+	// and core then sends this node's own backends through it. Off, it never
+	// reports it, so core leaves this node's backends out of its rules.
+	EnvGatewayLocalDelivery = "GALACTIC_GATEWAY_LOCAL_DELIVERY"
+
+	// EnvGatewayProcSysPath is the procfs sysctl root the datapath writes its
+	// interfaces' forwarding sysctls under. Optional, defaulting to
+	// DefaultProcSysPath. An unprivileged pod gets /proc/sys read-only, so the
+	// DaemonSet mounts the host's /proc/sys/net at /host/proc/sys/net and sets
+	// this to /host/proc/sys.
+	EnvGatewayProcSysPath = "GALACTIC_GATEWAY_PROC_SYS_PATH"
+
+	// EnvGatewayProjectServices turns on serving NetworkServices in project
+	// namespaces. Optional, defaulting to false. Off, a gateway serves only
+	// the NetworkServices in its own NetworkGateway's namespace. On, it also
+	// serves every NetworkService elsewhere, after checking that its VIP
+	// addresses fall in EnvGatewayProjectVIPPrefixes, that a VPC in its
+	// namespace carries its vpcRef and that no other service already serves
+	// its VIPs, and it trusts only NetworkGateways in EnvGatewayNamespace.
+	// On, the gateway needs list and watch on VPCs.
+	EnvGatewayProjectServices = "GALACTIC_GATEWAY_PROJECT_SERVICES"
+
+	// EnvGatewayNamespace is the gateway namespace: the one whose
+	// NetworkGateways and NetworkServices are trusted. Required with
+	// EnvGatewayProjectServices. The DaemonSet sets it to the pod's own
+	// namespace.
+	EnvGatewayNamespace = "GALACTIC_GATEWAY_NAMESPACE"
+
+	// EnvGatewayProjectVIPPrefixes lists, comma-separated, the prefixes the
+	// platform allocates load balancer addresses from. A NetworkService in a
+	// project namespace with a VIP address outside them is refused. Required
+	// with EnvGatewayProjectServices.
+	EnvGatewayProjectVIPPrefixes = "GALACTIC_GATEWAY_PROJECT_VIP_PREFIXES"
+)
+
+// keyGatewayNamespace is EnvGatewayNamespace's key.
+const keyGatewayNamespace = "namespace"
+
+// EnvGatewayXDPAttach's values.
+const (
+	GatewayXDPAttachDispatch = "dispatch"
+	GatewayXDPAttachDirect   = "direct"
 )
 
 // --- GatewayConfig -----------------------------------------------------
@@ -72,8 +169,9 @@ type GatewayConfig struct {
 	MetricsPort    int
 	GRPCHealthPort int
 
-	// PublicInterface and SRv6Address configure the edge gateway datapath. Both
-	// are required; Validate rejects either being empty.
+	// PublicInterface and SRv6Address configure the edge gateway datapath.
+	// PublicInterface is required. SRv6Address is optional: empty means derive
+	// it from this node's BGPRouter at startup. See EnvGatewaySRv6Address.
 	PublicInterface string
 	SRv6Address     string
 
@@ -81,6 +179,37 @@ type GatewayConfig struct {
 	// the comma-separated environment value. Empty is valid and means this node
 	// carries no return traffic -- see EnvGatewayInternalInterfaces.
 	InternalInterfaces []string
+
+	// XDPAttach is one of the GatewayXDPAttach values, from EnvGatewayXDPAttach.
+	XDPAttach string
+
+	// DatapathEnabled is EnvGatewayDatapathEnabled.
+	DatapathEnabled bool
+
+	// IPv4VIPs is EnvGatewayIPv4VIPs.
+	IPv4VIPs bool
+
+	// BackendHealth is EnvGatewayBackendHealth.
+	BackendHealth bool
+
+	// LocalDelivery is EnvGatewayLocalDelivery.
+	LocalDelivery bool
+
+	// ProcSysPath is EnvGatewayProcSysPath.
+	ProcSysPath string
+
+	// ProjectServices is EnvGatewayProjectServices.
+	ProjectServices bool
+
+	// Namespace is EnvGatewayNamespace.
+	Namespace string
+
+	// ProjectVIPPrefixes is EnvGatewayProjectVIPPrefixes, parsed by
+	// Validate.
+	ProjectVIPPrefixes []netip.Prefix
+
+	// projectVIPPrefixes is EnvGatewayProjectVIPPrefixes as given.
+	projectVIPPrefixes []string
 }
 
 // NewGatewayConfig creates a config resolver reading the GALACTIC_GATEWAY
@@ -96,6 +225,15 @@ func NewGatewayConfig() *GatewayConfig {
 	v.SetDefault(KeyGRPCHealthPort, DefaultGatewayGRPCHealthPort)
 	v.SetDefault("public_interface", "")
 	v.SetDefault("srv6_address", "")
+	v.SetDefault("xdp_attach", GatewayXDPAttachDispatch)
+	v.SetDefault("datapath_enabled", true)
+	v.SetDefault("ipv4_vips", false)
+	v.SetDefault("backend_health", false)
+	v.SetDefault("local_delivery", false)
+	v.SetDefault("proc_sys_path", DefaultProcSysPath)
+	v.SetDefault("project_services", false)
+	v.SetDefault(keyGatewayNamespace, "")
+	v.SetDefault("project_vip_prefixes", "")
 
 	cfg := &GatewayConfig{
 		v:      v,
@@ -118,13 +256,22 @@ func (c *GatewayConfig) BindFlags(flags *pflag.FlagSet) {
 		{"gateway-public-interface", "public_interface"},
 		{"gateway-internal-interfaces", "internal_interfaces"},
 		{"gateway-srv6-address", "srv6_address"},
+		{"gateway-xdp-attach", "xdp_attach"},
+		{"gateway-datapath-enabled", "datapath_enabled"},
+		{"gateway-ipv4-vips", "ipv4_vips"},
+		{"gateway-backend-health", "backend_health"},
+		{"gateway-local-delivery", "local_delivery"},
+		{"gateway-proc-sys-path", "proc_sys_path"},
+		{"gateway-project-services", "project_services"},
+		{"gateway-namespace", keyGatewayNamespace},
+		{"gateway-project-vip-prefixes", "project_vip_prefixes"},
 	}
 	for _, b := range bindings {
 		if flags.Changed(b.flag) {
 			c.v.Set(b.key, flags.Lookup(b.flag).Value.String())
-		} else {
+		} else if f := flags.Lookup(b.flag); f != nil {
 			//nolint:errcheck // controlled keys, BindPFlag cannot fail here
-			c.v.BindPFlag(b.key, flags.Lookup(b.flag))
+			c.v.BindPFlag(b.key, f)
 		}
 	}
 	c.readFields()
@@ -136,14 +283,23 @@ func (c *GatewayConfig) readFields() {
 	c.MetricsPort = c.v.GetInt(KeyMetricsPort)
 	c.GRPCHealthPort = c.v.GetInt(KeyGRPCHealthPort)
 	c.PublicInterface = c.v.GetString("public_interface")
-	c.InternalInterfaces = splitInterfaceList(c.v.GetString("internal_interfaces"))
+	c.InternalInterfaces = splitCommaList(c.v.GetString("internal_interfaces"))
 	c.SRv6Address = c.v.GetString("srv6_address")
+	c.XDPAttach = c.v.GetString("xdp_attach")
+	c.DatapathEnabled = c.v.GetBool("datapath_enabled")
+	c.IPv4VIPs = c.v.GetBool("ipv4_vips")
+	c.BackendHealth = c.v.GetBool("backend_health")
+	c.LocalDelivery = c.v.GetBool("local_delivery")
+	c.ProcSysPath = c.v.GetString("proc_sys_path")
+	c.ProjectServices = c.v.GetBool("project_services")
+	c.Namespace = c.v.GetString(keyGatewayNamespace)
+	c.projectVIPPrefixes = splitCommaList(c.v.GetString("project_vip_prefixes"))
 }
 
-// splitInterfaceList parses a comma-separated interface list, dropping blank
-// entries so a trailing comma or a stray space does not produce an interface
-// name no attach could ever resolve.
-func splitInterfaceList(raw string) []string {
+// splitCommaList parses a comma-separated list, such as interface names or BMP
+// stations, dropping blank entries so a trailing comma or a stray space does
+// not produce an entry nothing could ever resolve.
+func splitCommaList(raw string) []string {
 	var names []string
 	for _, part := range strings.Split(raw, ",") {
 		if part = strings.TrimSpace(part); part != "" {
@@ -158,14 +314,31 @@ func (c *GatewayConfig) Validate() error {
 	if c.NodeName == "" {
 		return fmt.Errorf("node name is required (use --node-name flag or %s env var)", EnvGatewayNodeName)
 	}
+	switch c.XDPAttach {
+	case GatewayXDPAttachDispatch, GatewayXDPAttachDirect:
+	default:
+		return fmt.Errorf("%s must be %q or %q, got %q", EnvGatewayXDPAttach,
+			GatewayXDPAttachDispatch, GatewayXDPAttachDirect, c.XDPAttach)
+	}
+	if c.MetricsPort < 1 || c.MetricsPort > 65535 {
+		return errors.New(errMetricsPortRange)
+	}
+	if c.GRPCHealthPort < 1 || c.GRPCHealthPort > 65535 {
+		return errors.New("grpc health port must be between 1 and 65535")
+	}
+	if err := c.validateProjectServices(); err != nil {
+		return err
+	}
+	if !c.DatapathEnabled {
+		return nil
+	}
 	if c.PublicInterface == "" {
 		return fmt.Errorf(
 			"public interface is required (use --gateway-public-interface flag or %s env var)",
 			EnvGatewayPublicInterface)
 	}
 	if c.SRv6Address == "" {
-		return fmt.Errorf(
-			"SRv6 address is required (use --gateway-srv6-address flag or %s env var)", EnvGatewaySRv6Address)
+		return nil
 	}
 	addr, err := netip.ParseAddr(c.SRv6Address)
 	if err != nil {
@@ -177,11 +350,32 @@ func (c *GatewayConfig) Validate() error {
 	if !addr.Is6() || addr.Is4In6() {
 		return fmt.Errorf("SRv6 address %q must be a native IPv6 address, not IPv4", c.SRv6Address)
 	}
-	if c.MetricsPort < 1 || c.MetricsPort > 65535 {
-		return errors.New(errMetricsPortRange)
+	return nil
+}
+
+// validateProjectServices checks the settings EnvGatewayProjectServices
+// needs and parses ProjectVIPPrefixes.
+func (c *GatewayConfig) validateProjectServices() error {
+	c.ProjectVIPPrefixes = nil
+	if !c.ProjectServices {
+		return nil
 	}
-	if c.GRPCHealthPort < 1 || c.GRPCHealthPort > 65535 {
-		return errors.New("grpc health port must be between 1 and 65535")
+	for _, raw := range c.projectVIPPrefixes {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return fmt.Errorf("%s: %q is not a valid prefix: %w", EnvGatewayProjectVIPPrefixes, raw, err)
+		}
+		if p.Bits() == 0 {
+			return fmt.Errorf("%s: %q covers every address, so it would accept any VIP",
+				EnvGatewayProjectVIPPrefixes, raw)
+		}
+		c.ProjectVIPPrefixes = append(c.ProjectVIPPrefixes, p.Masked())
+	}
+	if c.Namespace == "" {
+		return fmt.Errorf("%s is required with %s", EnvGatewayNamespace, EnvGatewayProjectServices)
+	}
+	if len(c.ProjectVIPPrefixes) == 0 {
+		return fmt.Errorf("%s is required with %s", EnvGatewayProjectVIPPrefixes, EnvGatewayProjectServices)
 	}
 	return nil
 }

@@ -19,6 +19,8 @@ source "${SCRIPT_DIR}/lib.sh"
 GALACTIC_CNI_DIR=$(cd "${SCRIPT_DIR}/../../../config/galactic-cni" && pwd)
 
 CILIUM_VERSION="v0.18.8"
+# The Cilium release to install. The CLI's default, v1.18.2, exits on Linux 7.3.
+CILIUM_RELEASE="v1.20.4"
 MULTUS_VERSION="v4.2.3"
 
 # Must match the podSubnet in node_files/{dfw,sjc,iad}/config.yaml.
@@ -58,6 +60,10 @@ for site in dfw sjc iad; do
   # node silently kept serving the old config instead of applying the fix
   # above. `set -e` inside the inner script plus install-or-upgrade makes
   # reruns actually idempotent.
+  # k8sServiceHost/k8sServicePort point the agent at the API server directly.
+  # Without them it uses the kubernetes Service, which Cilium itself
+  # load-balances, so an API server restart can leave the site unable to
+  # reconnect.
   docker exec "${node}" bash -c "
     set -e
     curl -sL https://github.com/cilium/cilium-cli/releases/download/${CILIUM_VERSION}/cilium-linux-${ARCH}.tar.gz | tar xz -C /usr/local/bin
@@ -65,6 +71,7 @@ for site in dfw sjc iad; do
     CILIUM_ACTION=install
     cilium status &>/dev/null && CILIUM_ACTION=upgrade
     cilium \${CILIUM_ACTION} \
+      --version ${CILIUM_RELEASE} \
       --set ipv4.enabled=false \
       --set ipv6.enabled=true \
       --set ipam.mode=cluster-pool \
@@ -72,6 +79,8 @@ for site in dfw sjc iad; do
       --set ipam.operator.clusterPoolIPv6MaskSize=${CILIUM_POD_CIDR_V6_MASK_SIZE} \
       --set cni.exclusive=false \
       --set kubeProxyReplacement=true \
+      --set k8sServiceHost=${node} \
+      --set k8sServicePort=6443 \
       --set tunnelProtocol=vxlan \
       --wait --wait-duration 5m
     cilium status --wait
@@ -85,20 +94,22 @@ for site in dfw sjc iad; do
 
   # Multus
   docker exec "${node}" kubectl apply -f "https://raw.githubusercontent.com/k8snetworkplumbingwg/multus-cni/refs/tags/${MULTUS_VERSION}/deployments/multus-daemonset-thick.yml"
+  # Upstream's 50Mi limit OOM-kills the thick daemon when a node starts
+  # several pods at once (each CNI ADD it serves costs memory), and every
+  # pod on that node then waits in ContainerCreating behind the crash loop.
+  docker exec "${node}" kubectl -n kube-system set resources daemonset kube-multus-ds \
+    -c kube-multus --requests=memory=50Mi --limits=memory=256Mi
   docker exec "${node}" kubectl -n kube-system rollout status daemonset kube-multus-ds
 
   # docker cp copies SRC *into* an already-existing DEST directory
   # (nesting SRC's basename underneath it) instead of overwriting it,
-  # which would break kustomize's "../base" resource reference — so
-  # rm -rf first and only docker cp into paths that don't yet exist:
-  # copy_to lands resources/galactic-cni/ fresh, then the config/galactic-cni/
+  # which would break kustomize's "../base" resource reference — so only
+  # docker cp into paths that don't yet exist: copy_to replaces
+  # resources/galactic-cni/ (see lib.sh), then the config/galactic-cni/
   # copy targets "base", a leaf copy_to didn't create. Each site then applies
   # its own overlay directory (galactic-cni/<site>/), which layers onto the
   # shared one -- dfw needs a different GALACTIC_CNI_EBPF_INTERFACES than the
-  # single-homed sites. A rerun without
-  # the rm -rf would otherwise silently keep serving the prior copy from
-  # underneath the new nested directory.
-  docker exec "${node}" rm -rf /galactic/resources/galactic-cni
+  # single-homed sites.
   copy_to "${node}" galactic-cni
   docker cp "${GALACTIC_CNI_DIR}" "${node}:/galactic/resources/galactic-cni/base"
 

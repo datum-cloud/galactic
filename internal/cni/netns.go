@@ -11,6 +11,9 @@ import (
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
+
+	"go.datum.net/galactic/internal/plumbing/nldump"
 )
 
 // configureInterfaceInNetns applies addresses and default routes to the guest
@@ -101,7 +104,7 @@ func addrFamily(ip net.IP) int {
 func addAddrIfMissing(handle *netlink.Handle, link netlink.Link, ifName string, ipNet *net.IPNet) error {
 	want := netlink.Addr{IPNet: ipNet}
 
-	existing, err := handle.AddrList(link, addrFamily(ipNet.IP))
+	existing, err := nldump.On(handle).AddrList(link, addrFamily(ipNet.IP))
 	if err != nil {
 		return fmt.Errorf("list addresses on %q: %w", ifName, err)
 	}
@@ -122,7 +125,7 @@ func addAddrIfMissing(handle *netlink.Handle, link netlink.Link, ifName string, 
 // gateway is a real misconfiguration rather than something a retried ADD should
 // paper over, so it returns an error.
 func addDefaultRouteIfMissing(handle *netlink.Handle, link netlink.Link, ifName string, gateway net.IP) error {
-	existing, err := handle.RouteList(link, addrFamily(gateway))
+	existing, err := nldump.On(handle).RouteList(link, addrFamily(gateway))
 	if err != nil {
 		return fmt.Errorf("list routes on %q: %w", ifName, err)
 	}
@@ -136,6 +139,20 @@ func addDefaultRouteIfMissing(handle *netlink.Handle, link netlink.Link, ifName 
 		return fmt.Errorf("default route on %q already points via %s, refusing to add conflicting route via %s",
 			ifName, r.Gw, gateway)
 	}
+	routes, err := nldump.On(handle).RouteList(nil, addrFamily(gateway))
+	if err != nil {
+		return fmt.Errorf("list namespace routes: %w", err)
+	}
+	nonForwarding := false
+	for _, route := range routes {
+		if !isDefaultRouteDst(route.Dst) {
+			continue
+		}
+		if forwardsThroughOtherLink(route, link.Attrs().Index) {
+			return nil
+		}
+		nonForwarding = nonForwarding || route.LinkIndex != link.Attrs().Index
+	}
 
 	// The on-link flag: a VPC gateway sits outside the prefix allocated to the
 	// attachment, for either family, so nothing on the interface tells the
@@ -148,9 +165,37 @@ func addDefaultRouteIfMissing(handle *netlink.Handle, link netlink.Link, ifName 
 		Flags:     int(netlink.FLAG_ONLINK),
 	}
 	if err := handle.RouteAdd(defaultRoute); err != nil {
+		if nonForwarding {
+			// A blackhole, unreachable or prohibit default at the same
+			// metric makes the kernel refuse this one. Name it rather than
+			// leave the attachment without a default route.
+			return fmt.Errorf("add default route via %s beside a default route that forwards nothing: %w",
+				gateway, err)
+		}
 		return fmt.Errorf("add default route via %s: %w", gateway, err)
 	}
 	return nil
+}
+
+// forwardsThroughOtherLink reports whether route is a unicast route that
+// leaves through a link other than linkIndex, which makes it the guest's
+// primary default. Blackhole, unreachable and prohibit routes and routes with
+// no egress link carry LinkIndex 0 and forward nothing, so they must not
+// suppress the VPC default. A multipath route counts when any of its next
+// hops leaves through another link.
+func forwardsThroughOtherLink(route netlink.Route, linkIndex int) bool {
+	if route.Type != 0 && route.Type != unix.RTN_UNICAST {
+		return false
+	}
+	if route.LinkIndex > 0 {
+		return route.LinkIndex != linkIndex
+	}
+	for _, hop := range route.MultiPath {
+		if hop != nil && hop.LinkIndex > 0 && hop.LinkIndex != linkIndex {
+			return true
+		}
+	}
+	return false
 }
 
 // isDefaultRouteDst reports whether dst is a default route. Netlink represents
@@ -199,7 +244,7 @@ func flushGuestNetnsConfig(netnsPath, ifName string) error {
 		}
 
 		for _, family := range []int{netlink.FAMILY_V6, netlink.FAMILY_V4} {
-			routes, err := handle.RouteList(link, family)
+			routes, err := nldump.On(handle).RouteList(link, family)
 			if err != nil {
 				return fmt.Errorf("list routes on %q: %w", ifName, err)
 			}
@@ -212,7 +257,7 @@ func flushGuestNetnsConfig(netnsPath, ifName string) error {
 				}
 			}
 
-			addrs, err := handle.AddrList(link, family)
+			addrs, err := nldump.On(handle).AddrList(link, family)
 			if err != nil {
 				return fmt.Errorf("list addresses on %q: %w", ifName, err)
 			}

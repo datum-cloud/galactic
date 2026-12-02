@@ -1,0 +1,9 @@
+# The lab's galactic-edge node agent: config/galactic-edge/base, copied in
+# as agent/ by scripts/deploy-galactic-edge.sh, with the lab image.
+resources:
+  - agent
+patches:
+  - path: agent-lab-patch.yaml
+    target:
+      kind: DaemonSet
+      name: galactic-edge

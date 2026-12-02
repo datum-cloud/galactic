@@ -5,14 +5,13 @@
 package ingresssidecar
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"regexp"
 	"strings"
 
-	"github.com/vishvananda/netlink"
-	"golang.org/x/sys/unix"
-
+	"go.datum.net/galactic/internal/plumbing/ebpf/egressroutemap"
 	"go.datum.net/galactic/internal/plumbing/srv6"
 	"go.datum.net/galactic/internal/plumbing/vrf"
 )
@@ -36,9 +35,32 @@ type Backend interface {
 	// ListVRFs returns every per-VPC VRF device present on the host, resolved
 	// back to its owning VPC, for the startup inventory.
 	ListVRFs() ([]VRFInfo, error)
-	// ListRoutes returns every seg6-encapsulated route currently installed
-	// in tableID — the route half of the same startup-inventory step.
+	// ListRoutes returns the egress routes this pod installed in tableID,
+	// the route half of the same startup-inventory step. A route's SID is
+	// nil when its egress_route_table entry is gone. See listRoutes for how
+	// a route is known to be this pod's.
 	ListRoutes(tableID uint32) ([]RouteInfo, error)
+	// DatapathGeneration returns an opaque value that changes whenever the
+	// shared eBPF datapath this sidecar writes into is reloaded out from under
+	// it. Store compares successive values to know when every VRF and route
+	// must be reapplied.
+	DatapathGeneration() (string, error)
+	// PruneDatapath removes every row in the node's shared eBPF maps that an
+	// ingress sidecar wrote for a VRF whose routing table is not in
+	// keepTableIDs, and reports how many it removed. Those rows belong to an
+	// earlier sidecar pod on this node, which never removes its own on exit.
+	PruneDatapath(keepTableIDs map[uint32]struct{}) (removed int, err error)
+	// DatapathRowsPresent reports whether the shared eBPF maps still hold the
+	// rows EnsureVRF registered for every VRF in tableIDs. Another writer can
+	// remove them without reloading the datapath, which DatapathGeneration
+	// does not see.
+	DatapathRowsPresent(tableIDs []uint32) (bool, error)
+	// EnsureNodeSourceAddress makes the node's shared node_src_addr_table
+	// hold this node's own SRv6 source address, writing it only when the
+	// table holds nothing or another address, and reports whether it wrote.
+	// A reloaded datapath starts with the table empty, and every VRF's
+	// encapsulation fails open until it is set again.
+	EnsureNodeSourceAddress() (wrote bool, err error)
 }
 
 // VRFInfo describes one kernel VRF device discovered by Backend.ListVRFs.
@@ -59,10 +81,22 @@ type kernelBackend struct{}
 
 // NewKernelBackend returns the production Backend, wired to real kernel state.
 // Requires CAP_NET_ADMIN.
-func NewKernelBackend() Backend { return kernelBackend{} }
+//
+// It also makes the process accept a default route to a backend's SID. The
+// sidecar resolves SIDs in Envoy's pod namespace, where the default toward the
+// host is the only route, so the shard check that rejects a default-route
+// match would refuse every backend.
+func NewKernelBackend() Backend {
+	egressroutemap.AcceptDefaultRoute()
+	return kernelBackend{}
+}
 
 func (kernelBackend) EnsureVRF(vpc string) (uint32, error) {
-	if err := vrf.Add(vpc); err != nil {
+	if err := vrf.AddInRange(vpc, sidecarTableIDMin, sidecarTableIDMax); err != nil {
+		if errors.Is(err, vrf.ErrTableOutOfRange) {
+			return 0, fmt.Errorf("create VRF for vpc %s: %w; an older sidecar created it in this pod, "+
+				"so replace the pod rather than restarting the container", vpc, err)
+		}
 		return 0, fmt.Errorf("create VRF for vpc %s: %w", vpc, err)
 	}
 	tableID, err := vrf.TableID(vpc)
@@ -80,16 +114,27 @@ func (kernelBackend) EnsureVRF(vpc string) (uint32, error) {
 }
 
 func (kernelBackend) RemoveVRF(vpc string) error {
+	if err := removeGatewayReplyRedirect(vpc); err != nil {
+		return fmt.Errorf("remove gateway reply redirect for vpc %s: %w", vpc, err)
+	}
 	tableID, err := vrf.TableID(vpc)
-	if err != nil {
-		return nil // VRF already gone — idempotent, matching vrf.Delete's own stance
+	switch {
+	case errors.Is(err, vrf.ErrNotFound):
+		// VRF already gone, which is idempotent, but a removal that failed
+		// after deleting it may have left its table ID reserved.
+		if err := vrf.DeleteInRange(vpc, sidecarTableIDMin, sidecarTableIDMax); err != nil {
+			return fmt.Errorf("release VRF table for vpc %s: %w", vpc, err)
+		}
+		return nil
+	case err != nil:
+		return fmt.Errorf("resolve VRF table ID for vpc %s: %w", vpc, err)
 	}
 	// Torn down before the interface is removed below, while its ifindex can
 	// still be resolved.
 	if err := removeEgressDatapath(tableID); err != nil {
 		return fmt.Errorf("detach eBPF egress datapath for vpc %s: %w", vpc, err)
 	}
-	if err := vrf.Delete(vpc); err != nil {
+	if err := vrf.DeleteInRange(vpc, sidecarTableIDMin, sidecarTableIDMax); err != nil {
 		return fmt.Errorf("delete VRF for vpc %s: %w", vpc, err)
 	}
 	return nil
@@ -108,13 +153,29 @@ func (kernelBackend) EnsureRoute(prefix *net.IPNet, sid net.IP, tableID uint32) 
 }
 
 func (kernelBackend) RemoveRoute(prefix *net.IPNet, tableID uint32) error {
-	if err := removeRedirectRoute(prefix); err != nil {
+	if err := removeRedirectRoute(prefix, tableID); err != nil {
 		return fmt.Errorf("remove main-table redirect route for %s: %w", prefix, err)
 	}
 	if err := srv6.RouteEgressDel(prefix, tableID); err != nil {
 		return fmt.Errorf("remove seg6 route for %s: %w", prefix, err)
 	}
 	return nil
+}
+
+func (kernelBackend) EnsureNodeSourceAddress() (bool, error) {
+	return ensureNodeSourceAddress()
+}
+
+func (kernelBackend) DatapathGeneration() (string, error) {
+	return datapathGeneration()
+}
+
+func (kernelBackend) DatapathRowsPresent(tableIDs []uint32) (bool, error) {
+	return datapathRowsPresent(tableIDs)
+}
+
+func (kernelBackend) PruneDatapath(keepTableIDs map[uint32]struct{}) (int, error) {
+	return pruneDatapath(keepTableIDs)
 }
 
 // vrfNameRegex matches the interface name generated for a VPC: a leading
@@ -146,25 +207,5 @@ func (kernelBackend) ListVRFs() ([]VRFInfo, error) {
 }
 
 func (kernelBackend) ListRoutes(tableID uint32) ([]RouteInfo, error) {
-	var infos []RouteInfo
-	// Two passes, not AF_UNSPEC, matching internal/plumbing/vrf.FlushTable's
-	// own approach to listing everything in one table across both families.
-	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
-		routes, err := netlink.RouteListFiltered(
-			family,
-			&netlink.Route{Table: int(tableID)},
-			netlink.RT_FILTER_TABLE,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("list routes in table %d: %w", tableID, err)
-		}
-		for _, route := range routes {
-			enc, ok := route.Encap.(*netlink.SEG6Encap)
-			if !ok || len(enc.Segments) == 0 || route.Dst == nil {
-				continue // not one of this sidecar's seg6 egress routes
-			}
-			infos = append(infos, RouteInfo{Prefix: route.Dst, SID: enc.Segments[0]})
-		}
-	}
-	return infos, nil
+	return listRoutes(tableID)
 }

@@ -1,7 +1,9 @@
-# Single entry point for iad's edge tier: per-edge-node DaemonSet+BGP+
-# NetworkGateway, plus this site's ns60 NetworkRule and ServiceVIPBinding.
+# iad's ingress tier: a galactic-gateway and NetworkGateway on each of
+# its edge nodes, and the NetworkServices for ns60, the site's backend tenant
+# (resources/tenants/ns60/iad/). The VIP is iad's own, and so are its
+# backends: a load balancer belongs to one region
+# (datum-cloud/enhancements#884).
 namespace: galactic-system
 resources:
   - ../iad-worker2
-  - networkrule-ns60.yaml
-  - servicevipbinding-ns60.yaml
+  - networkservices.yaml

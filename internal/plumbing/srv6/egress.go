@@ -10,10 +10,17 @@ import (
 	"net"
 
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/egressroutemap"
+	"go.datum.net/galactic/internal/plumbing/nldump"
 )
+
+// ErrNoShardResolvable is wrapped by EgressPrefixRouteAdd and
+// EgressPrefixRouteAddTo when not one configured shard SID has a resolvable
+// route and neighbor.
+var ErrNoShardResolvable = errors.New("no egress shard SID is resolvable")
 
 // pinDir is the bpffs directory the egress route helpers open
 // egress_route_table from. A package var so tests can redirect it and avoid
@@ -48,84 +55,41 @@ func RouteEgressAdd(prefix *net.IPNet, gateway net.IP, tableID uint32) error {
 	return table.Register(tableID, prefix, gateway)
 }
 
-// resolveNextHop flattens gateway into the link index plus the concrete
-// next-hop address the kernel would forward through right now, via
-// netlink.RouteGet. nextHop is nil when gateway is itself on-link.
-//
-// IPv6 route installation does not recurse through an indirect gateway:
-// passing gateway as a route's Gw with no LinkIndex set fails with "no route
-// to host" whenever gateway is reachable only via a separate route, such as
-// through a link-local next-hop. BGP next-hops are usually exactly that
-// shape.
-func resolveNextHop(gateway net.IP) (linkIndex int, nextHop net.IP, err error) {
-	routes, err := netlink.RouteGet(gateway)
-	if err != nil {
-		return 0, nil, fmt.Errorf("no route to gateway %s: %w", gateway, err)
-	}
-	if len(routes) == 0 {
-		return 0, nil, fmt.Errorf("no route to gateway %s", gateway)
-	}
-	return routes[0].LinkIndex, routes[0].Gw, nil
-}
-
 // RouteEgressDel removes the egress_route_table entry for prefix from Linux
 // VRF table tableID. The counterpart to RouteEgressAdd.
+//
+// It keeps a pass-through entry galactic-edge owns: the prefix is then held
+// by an edge attachment on this node, and withdrawing another node's route
+// for it, as when the prefix moves here, must not hand the VRF's workloads
+// on this node to its ::/0 shard route.
 func RouteEgressDel(prefix *net.IPNet, tableID uint32) error {
 	table, closer, err := egressroutemap.OpenPinnedEgressRouteTable(pinDir)
 	if err != nil {
 		return fmt.Errorf("srv6: RouteEgressDel: %w", err)
 	}
 	defer closer.Close() //nolint:errcheck // best-effort close of our own fd, immediately after use
-	return table.Unregister(tableID, prefix)
+	return table.UnregisterUnlessPassThroughAs(tableID, prefix, egressroutemap.PassThroughEdge)
 }
 
-// RouteMainAdd installs a plain kernel route for prefix in routing table
-// tableID, forwarding to gateway through ordinary recursive next-hop
-// resolution and no encapsulation at all.
-//
-// It exists for EVPN Type 5 paths carrying no Route Target extended community,
-// which today means the anycast ingress-VIP advertisements that name no tenant
-// VRF. Such a path carries no Prefix-SID either, so gateway is the path's
-// plain BGP next-hop: a node address already reachable over the fabric, not a
-// uSID decap SID. Wrapping it in an outer IPv6 header the way RouteEgressAdd
-// does would make the packet undeliverable, because nothing at that address
-// listens for that encapsulation.
-//
-// gateway must be a real address; an unspecified one would blackhole prefix.
-func RouteMainAdd(prefix *net.IPNet, gateway net.IP, tableID uint32) error {
-	if gateway == nil || gateway.IsUnspecified() {
-		return fmt.Errorf("refusing to install route for %s: gateway %s is not a usable next-hop", prefix, gateway)
+// RouteEgressDelIfSID is RouteEgressDel for an entry that still encapsulates
+// toward sid, and leaves any other entry for prefix in tableID alone. A caller
+// removing routes from a table it no longer owns uses it, so that an entry
+// another writer has since installed there is kept. The entry is read just
+// before it is deleted, as the map offers no compare-and-delete.
+func RouteEgressDelIfSID(prefix *net.IPNet, tableID uint32, sid net.IP) error {
+	if sid == nil || sid.IsUnspecified() {
+		return nil // no SID was ever installed toward, so no entry is this caller's
 	}
-	linkIndex, nextHop, err := resolveNextHop(gateway)
+	table, closer, err := egressroutemap.OpenPinnedEgressRouteTable(pinDir)
 	if err != nil {
+		return fmt.Errorf("srv6: RouteEgressDelIfSID: %w", err)
+	}
+	defer closer.Close() //nolint:errcheck // best-effort close of our own fd, immediately after use
+	current, ok, err := table.Lookup(tableID, prefix)
+	if err != nil || !ok || !current.Equal(sid) {
 		return err
 	}
-	route := &netlink.Route{
-		Dst:       prefix,
-		Table:     int(tableID),
-		LinkIndex: linkIndex,
-	}
-	if len(nextHop) > 0 {
-		if prefix.IP.To4() != nil {
-			route.Via = &netlink.Via{AddrFamily: netlink.FAMILY_V6, Addr: nextHop}
-		} else {
-			route.Gw = nextHop
-		}
-	} else {
-		// gateway is on-link. A plain route still needs it stated explicitly,
-		// or the kernel treats prefix itself as directly reachable here.
-		route.Gw = gateway
-	}
-	return netlink.RouteReplace(route)
-}
-
-// RouteMainDel removes the plain route for prefix from routing table tableID.
-// The counterpart to RouteMainAdd.
-func RouteMainDel(prefix *net.IPNet, tableID uint32) error {
-	return netlink.RouteDel(&netlink.Route{
-		Dst:   prefix,
-		Table: int(tableID),
-	})
+	return table.UnregisterUnlessPassThroughAs(tableID, prefix, egressroutemap.PassThroughEdge)
 }
 
 // EgressDefaultRouteAdd installs egress_route_table's default (::/0) entry for
@@ -144,8 +108,9 @@ func EgressDefaultRouteAdd(tableID uint32, shardSIDs []net.IP) error {
 // VRF table tableID, encapsulating toward the first usable address in
 // shardSIDs.
 //
-// Two prefixes are installed in practice: ::/0, reaching the IPv6 internet
-// through NAT66, and the fabric's NAT64 prefix, reaching the IPv4 internet.
+// Two kinds of prefix are installed in practice: ::/0, reaching the IPv6
+// internet through NAT66, and each of the fabric's NAT64 prefixes, reaching
+// the IPv4 internet.
 // Both point at the same shard SID -- a shard decides which translation a
 // packet gets from its inner destination, not from which route carried it --
 // so the NAT64 entry exists to make that prefix reachable where no default
@@ -176,10 +141,25 @@ func EgressPrefixRouteAdd(tableID uint32, prefix *net.IPNet, shardSIDs []net.IP)
 		return fmt.Errorf("srv6: EgressPrefixRouteAdd: %w", err)
 	}
 	defer closer.Close() //nolint:errcheck // best-effort close of our own fd, immediately after use
+	return EgressPrefixRouteAddTo(table, tableID, prefix, shardSIDs)
+}
+
+// EgressPrefixRouteAddTo is EgressPrefixRouteAdd against an egress_route_table
+// the caller has already opened. Shard selection and error behavior are
+// identical; an empty shardSIDs installs nothing and returns nil.
+func EgressPrefixRouteAddTo(
+	table *egressroutemap.EgressRouteTable, tableID uint32, prefix *net.IPNet, shardSIDs []net.IP,
+) error {
+	if len(shardSIDs) == 0 {
+		return nil
+	}
+	if prefix == nil {
+		return errors.New("srv6: EgressPrefixRouteAddTo: prefix is nil")
+	}
 
 	var unresolved []error
 	for _, sid := range shardSIDs {
-		// Checked before touching bpffs, as in RouteEgressAdd.
+		// Checked before writing the entry, as in RouteEgressAdd.
 		if sid == nil || sid.IsUnspecified() {
 			return fmt.Errorf("refusing to install egress route for %s: shard SID %s is not a usable SRv6 SID",
 				prefix, sid)
@@ -190,8 +170,8 @@ func EgressPrefixRouteAdd(tableID uint32, prefix *net.IPNet, shardSIDs []net.IP)
 		}
 		return nil
 	}
-	return fmt.Errorf("no egress shard SID is resolvable yet for %s, out of %d configured: %w",
-		prefix, len(shardSIDs), errors.Join(unresolved...))
+	return fmt.Errorf("%w yet for %s, out of %d configured: %w",
+		ErrNoShardResolvable, prefix, len(shardSIDs), errors.Join(unresolved...))
 }
 
 // EgressDefaultRouteDel removes egress_route_table's default (::/0) entry for
@@ -210,11 +190,14 @@ func EgressDefaultRouteDel(tableID uint32) error {
 // toward, regardless of that reply's own destination. See struct
 // public_uplink_value in usid.c for how the datapath uses them.
 //
-// The interface comes from attach.ResolveInterfaces, so this cannot disagree
+// The interfaces come from attach.ResolveInterfaces, so this cannot disagree
 // with where the datapath is attached. A fabric uplink is point to point and
 // has exactly one real neighbor, so this takes the first resolved IPv6
-// neighbor on it instead of doing a destination-specific route lookup.
-// Returns an error when no neighbor has resolved yet.
+// neighbor on it instead of doing a destination-specific route lookup. On a
+// node with several uplinks, such as a compute node dual-homed to two edge
+// nodes, it takes the first in that order that has carrier and a resolved
+// neighbor, so a reply is never sent toward an edge node that is gone.
+// Returns an error when no uplink qualifies.
 func ResolvePublicUplink() (linkIndex int, dmac, smac net.HardwareAddr, err error) {
 	names, err := attach.ResolveInterfaces()
 	if err != nil {
@@ -224,27 +207,45 @@ func ResolvePublicUplink() (linkIndex int, dmac, smac net.HardwareAddr, err erro
 		return 0, nil, nil, errors.New("attach.ResolveInterfaces returned no interfaces")
 	}
 
-	link, err := netlink.LinkByName(names[0])
+	var errs []error
+	for _, name := range names {
+		linkIndex, dmac, smac, err := resolveUplinkNeighbor(name)
+		if err == nil {
+			return linkIndex, dmac, smac, nil
+		}
+		errs = append(errs, err)
+	}
+	return 0, nil, nil, errors.Join(errs...)
+}
+
+// resolveUplinkNeighbor returns name's link index, its first resolved
+// non-multicast IPv6 neighbor's MAC and its own MAC, or an error when the link
+// has no carrier or no such neighbor.
+func resolveUplinkNeighbor(name string) (linkIndex int, dmac, smac net.HardwareAddr, err error) {
+	link, err := netlink.LinkByName(name)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("look up interface %q: %w", names[0], err)
+		return 0, nil, nil, fmt.Errorf("look up interface %q: %w", name, err)
+	}
+	if link.Attrs().RawFlags&unix.IFF_LOWER_UP == 0 {
+		return 0, nil, nil, fmt.Errorf("%s (an SRv6/underlay-facing interface) has no carrier", name)
 	}
 	smac = link.Attrs().HardwareAddr
 	linkIndex = link.Attrs().Index
 
-	neighs, err := netlink.NeighList(linkIndex, netlink.FAMILY_V6)
+	neighs, err := nldump.NeighList(linkIndex, netlink.FAMILY_V6)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("list neighbors on %s: %w", names[0], err)
+		return 0, nil, nil, fmt.Errorf("list neighbors on %s: %w", name, err)
 	}
 	for _, n := range neighs {
 		// Every IPv6 interface auto-populates a permanent, already-resolved
 		// multicast neighbor entry for its group memberships, whether or not
 		// any real next hop was ever discovered. Skipping multicast leaves
 		// only the genuine neighbor.
-		if len(n.HardwareAddr) == 6 && n.IP != nil && !n.IP.IsMulticast() {
+		if len(n.HardwareAddr) == 6 && n.IP != nil && !n.IP.IsMulticast() && n.State&netlink.NUD_FAILED == 0 {
 			return linkIndex, n.HardwareAddr, smac, nil
 		}
 	}
 	return 0, nil, nil, fmt.Errorf(
-		"no resolved neighbor found on %s (the SRv6/underlay-facing interface) -- the underlay hasn't converged yet",
-		names[0])
+		"no resolved neighbor found on %s (an SRv6/underlay-facing interface) -- the underlay hasn't converged yet",
+		name)
 }

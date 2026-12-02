@@ -1,0 +1,510 @@
+# The Galactic Edge contract trusts a provider only as the pod its bound
+# ServiceAccount token was issued for, and galactic-edge only as the node
+# it runs on. RBAC cannot express either, so these policies do. Bound
+# tokens carry the pod UID and Node in the request's user extras
+# (Kubernetes 1.32 or later); a token without them is refused.
+#
+# galactic-edge-provider has one binding per approved EdgeProvider, which
+# galactic-controller --edge creates with the provider as its parameter,
+# together with RoleBindings of the galactic-edge-provider ClusterRole for
+# the provider's ServiceAccounts. A binding holds the provider's own
+# ServiceAccounts to objects naming the provider, and objects naming the
+# provider to its ServiceAccounts: in the object's namespace, as the pod the
+# object names, and an instance only for the node that pod runs on. An
+# instance and its lease are created only under the name derived from their
+# pod, and an attachment only under the name derived from its pod and
+# service, so one pod cannot take another's first. An instance's lease is a
+# Lease labeled galactic.datumapis.com/edge-provider and annotated with its
+# pod; only that pod writes it, and the provider's ServiceAccounts write no
+# other Lease. A route is held to the pod its claim names: a pod may claim a
+# route for itself, never for another pod, and only the claiming pod may
+# release, rewrite or delete its claim; another pod of the provider may only
+# take it over with a new epoch, which galactic-controller accepts once the
+# holder is fenced. A provider's deletes are held to the same rules; another
+# ServiceAccount's delete is left to RBAC, so namespace deletion and garbage
+# collection proceed. An unapproved provider has no RoleBinding, so RBAC
+# refuses it first.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: galactic-edge-provider
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: galactic.datumapis.com/v1alpha1
+    kind: EdgeProvider
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [galactic.datumapis.com]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [edgeinstances, edgeattachments, edgeattachments/status, edgeroutes]
+      - apiGroups: [coordination.k8s.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [leases]
+    # Kubernetes writes its own Leases in these namespaces: the API servers'
+    # identity leases and node heartbeats. A binding whose provider is not
+    # yet cached, as right after an API server starts, denies every request
+    # it matches, and must not block those. No provider runs in them.
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kube-system, kube-node-lease]
+  # Every ServiceAccount but the foundation's own is checked; a person's
+  # access is RBAC's alone, so an operator can still clear a stuck object.
+  # The foundation's identities are in galactic-system, which this file
+  # fixes: kustomize does not rewrite names inside expressions.
+  matchConditions:
+    - name: workload
+      expression: >-
+        request.userInfo.username.startsWith('system:serviceaccount:') &&
+        !(request.userInfo.username in [
+          'system:serviceaccount:galactic-system:galactic-controller',
+          'system:serviceaccount:galactic-system:galactic-edge'])
+  variables:
+    - name: obj
+      expression: "request.operation == 'DELETE' ? oldObject : object"
+    # The writer is one of this provider's ServiceAccounts.
+    - name: writer
+      expression: >-
+        params.spec.serviceAccounts.exists(sa,
+        request.userInfo.username == 'system:serviceaccount:' + sa.namespace + ':' + sa.name)
+    # The object names this provider: a lease by its label, so an unlabeled
+    # Lease names none and a provider's ServiceAccounts cannot write it.
+    - name: target
+      expression: >-
+        request.resource.resource == 'leases' ?
+        variables.obj.metadata.?labels[?'galactic.datumapis.com/edge-provider'].orValue('') == params.metadata.name :
+        variables.obj.spec.providerRef.name == params.metadata.name
+    # The pod the object names: a lease's annotated pod, a route's claiming
+    # pod, or none for an unclaimed route.
+    - name: pod
+      expression: >-
+        request.resource.resource == 'leases' ?
+        variables.obj.metadata.?annotations[?'galactic.datumapis.com/edge-pod-uid'].orValue('') :
+        request.resource.resource != 'edgeroutes' ? variables.obj.spec.podUID :
+        has(variables.obj.spec.claim) ? variables.obj.spec.claim.holderPodUID : ''
+    # Whether the caller is the pod holding the route's claim before the
+    # write; true for any other kind and for an unclaimed route.
+    - name: ownsOld
+      expression: >-
+        request.resource.resource != 'edgeroutes' || request.operation == 'CREATE' ||
+        !has(oldObject.spec.claim) ||
+        ('authentication.kubernetes.io/pod-uid' in request.userInfo.extra &&
+        request.userInfo.extra['authentication.kubernetes.io/pod-uid'] == [oldObject.spec.claim.holderPodUID])
+  validations:
+    # Only the provider's ServiceAccounts create or change its objects, and
+    # they touch no other provider's. Any other ServiceAccount's delete,
+    # such as the namespace controller's or the garbage collector's, is
+    # RBAC's to decide.
+    - expression: >-
+        request.operation == 'DELETE' ? (!variables.writer || variables.target) :
+        variables.writer == variables.target
+      message: a provider's ServiceAccounts write only that provider's objects, and only they create or change them
+    - expression: >-
+        !(variables.writer && variables.target) ||
+        request.userInfo.username.startsWith('system:serviceaccount:' + variables.obj.metadata.namespace + ':')
+      message: a provider writes only in its own ServiceAccount's namespace
+    - expression: >-
+        !(variables.writer && variables.target) ||
+        (variables.pod == '' && request.operation in ['CREATE', 'DELETE']) ||
+        ('authentication.kubernetes.io/pod-uid' in request.userInfo.extra &&
+        request.userInfo.extra['authentication.kubernetes.io/pod-uid'] == [variables.pod])
+      message: a provider pod writes only objects naming the pod its token was issued for
+    # An instance and its lease are named for their pod (provider.InstanceName),
+    # so no pod can take another pod's name before it.
+    - expression: >-
+        !(variables.writer && variables.target) || request.operation != 'CREATE' ||
+        !(request.resource.resource in ['edgeinstances', 'leases']) ||
+        object.metadata.name == 'ei-' + variables.pod
+      messageExpression: >-
+        'an instance and its lease must be named ei-' + variables.pod +
+        ' for the pod they name, not ' + object.metadata.name
+    # An attachment is named for its pod and service (provider.AttachmentName).
+    - expression: >-
+        !(variables.writer && variables.target) || request.operation != 'CREATE' ||
+        request.resource.resource != 'edgeattachments' ||
+        object.metadata.name == 'ea-' + variables.pod + '-' + object.spec.serviceRef.uid
+      messageExpression: >-
+        'an attachment must be named ea-' + variables.pod + '-' + object.spec.serviceRef.uid +
+        ' for the pod and service it names, not ' + object.metadata.name
+    - expression: >-
+        !(variables.writer && variables.target) || variables.ownsOld ||
+        (request.operation == 'UPDATE' && has(object.spec.claim) &&
+        !(has(object.spec.claim.released) && object.spec.claim.released) &&
+        object.spec.claim.epoch > oldObject.spec.claim.epoch)
+      message: a pod changes another pod's route claim only by claiming a new epoch for itself
+    - expression: >-
+        !variables.target || request.operation != 'CREATE' || request.resource.resource != 'edgeinstances' ||
+        ('authentication.kubernetes.io/node-name' in request.userInfo.extra &&
+        request.userInfo.extra['authentication.kubernetes.io/node-name'] == [object.spec.nodeName])
+      message: spec.nodeName must be the node the caller's pod runs on
+---
+# Each status writer changes only its own part: a provider pod only the
+# Ready condition of its own attachments, galactic-edge only the
+# Programmed and Released conditions and the device names of attachments
+# on its own node. Core (galactic-controller) is not restricted.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: galactic-edge-attachment-status
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [galactic.datumapis.com]
+        apiVersions: ["*"]
+        operations: [UPDATE]
+        resources: [edgeattachments/status]
+  matchConditions:
+    - name: not-core
+      expression: >-
+        request.userInfo.username.startsWith('system:serviceaccount:') &&
+        request.userInfo.username != 'system:serviceaccount:galactic-system:galactic-controller'
+  variables:
+    - name: node
+      expression: request.userInfo.username == 'system:serviceaccount:galactic-system:galactic-edge'
+    - name: own
+      expression: "variables.node ? ['Programmed', 'Released'] : ['Ready']"
+  validations:
+    - expression: >-
+        variables.node ?
+        ('authentication.kubernetes.io/node-name' in request.userInfo.extra &&
+        request.userInfo.extra['authentication.kubernetes.io/node-name'] == [oldObject.?status.?nodeName.orValue('')]) :
+        ('authentication.kubernetes.io/pod-uid' in request.userInfo.extra &&
+        request.userInfo.extra['authentication.kubernetes.io/pod-uid'] == [object.spec.podUID])
+      message: a status writer may write only its own pod's or its own node's attachments
+    - expression: >-
+        object.?status.?conditions.orValue([]).filter(c, !(c.type in variables.own)) ==
+        oldObject.?status.?conditions.orValue([]).filter(c, !(c.type in variables.own))
+      message: the caller may change only its own conditions
+    - expression: >-
+        object.?status.?nodeName == oldObject.?status.?nodeName &&
+        object.?status.?vpc == oldObject.?status.?vpc &&
+        object.?status.?address == oldObject.?status.?address &&
+        object.?status.?drainDeadline == oldObject.?status.?drainDeadline
+      message: nodeName, vpc, address and drainDeadline are written only by galactic-controller
+    - expression: >-
+        variables.node || (
+        object.?status.?hostLink == oldObject.?status.?hostLink &&
+        object.?status.?podVRF == oldObject.?status.?podVRF &&
+        object.?status.?packetDevice == oldObject.?status.?packetDevice)
+      message: hostLink, podVRF and packetDevice are written only by galactic-edge
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: galactic-edge-attachment-status
+spec:
+  policyName: galactic-edge-attachment-status
+  validationActions: [Deny]
+---
+# galactic-controller writes RoleBindings only for providers: this holds it
+# to RoleBindings of the galactic-edge-provider ClusterRole, so it cannot
+# rebind another role. Admission policies are not consulted for policy
+# bindings themselves, so its write access to those is limited by RBAC
+# alone.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: galactic-edge-controller-rolebindings
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [rbac.authorization.k8s.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [rolebindings]
+  matchConditions:
+    - name: controller
+      expression: request.userInfo.username == 'system:serviceaccount:galactic-system:galactic-controller'
+  variables:
+    - name: obj
+      expression: "request.operation == 'DELETE' ? oldObject : object"
+  validations:
+    - expression: >-
+        variables.obj.roleRef.kind == 'ClusterRole' && variables.obj.roleRef.name == 'galactic-edge-provider'
+      message: galactic-controller writes only the Galactic Edge provider RoleBindings
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: galactic-edge-controller-rolebindings
+spec:
+  policyName: galactic-edge-controller-rolebindings
+  validationActions: [Deny]
+---
+# galactic-edge writes only a route's closedEpoch, never lowers it or sets it
+# past the accepted epoch, and only for a route accepted on its own node; no
+# provider writes route status. Core (galactic-controller) is not
+# restricted.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: galactic-edge-route-status
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [galactic.datumapis.com]
+        apiVersions: ["*"]
+        operations: [UPDATE]
+        resources: [edgeroutes/status]
+  matchConditions:
+    - name: not-core
+      expression: >-
+        request.userInfo.username.startsWith('system:serviceaccount:') &&
+        request.userInfo.username != 'system:serviceaccount:galactic-system:galactic-controller'
+  validations:
+    - expression: request.userInfo.username == 'system:serviceaccount:galactic-system:galactic-edge'
+      message: only galactic-controller and galactic-edge write route status
+    - expression: >-
+        'authentication.kubernetes.io/node-name' in request.userInfo.extra &&
+        request.userInfo.extra['authentication.kubernetes.io/node-name'] == [oldObject.?status.?accepted.?node.orValue('')]
+      message: galactic-edge writes only routes accepted on its own node
+    - expression: >-
+        object.?status.?accepted == oldObject.?status.?accepted &&
+        object.?status.?conditions.orValue([]) == oldObject.?status.?conditions.orValue([])
+      message: galactic-edge changes only closedEpoch
+    - expression: >-
+        object.?status.?closedEpoch.orValue(0) >= oldObject.?status.?closedEpoch.orValue(0) &&
+        object.?status.?closedEpoch.orValue(0) <= oldObject.?status.?accepted.?epoch.orValue(0)
+      message: closedEpoch never decreases and never passes the accepted epoch
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: galactic-edge-route-status
+spec:
+  policyName: galactic-edge-route-status
+  validationActions: [Deny]
+---
+# An instance's lease follows the forwarding claim's ordering whoever writes
+# it: its labels, pod and owner never change, its epoch (leaseTransitions)
+# never decreases, a released lease stays released until a new epoch, and
+# its protocol annotations stay well formed. Its incarnation is its UID,
+# which never changes. Readers ignore a Lease without the label, so only
+# labeled Leases, before or after the write, are checked.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: galactic-edge-lease
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [coordination.k8s.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [leases]
+  matchConditions:
+    - name: edge-lease
+      expression: >-
+        'galactic.datumapis.com/edge-provider' in object.metadata.?labels.orValue({}) ||
+        (oldObject != null && 'galactic.datumapis.com/edge-provider' in oldObject.metadata.?labels.orValue({}))
+  variables:
+    - name: annotations
+      expression: object.metadata.?annotations.orValue({})
+    - name: epoch
+      expression: object.spec.?leaseTransitions.orValue(0)
+    - name: oldEpoch
+      expression: "oldObject == null ? 0 : oldObject.spec.?leaseTransitions.orValue(0)"
+  validations:
+    - expression: >-
+        variables.annotations[?'galactic.datumapis.com/edge-pod-uid'].orValue('') != '' &&
+        object.metadata.?ownerReferences.orValue([]).exists(o, o.kind == 'EdgeInstance' &&
+        o.apiVersion.startsWith('galactic.datumapis.com/') && o.name == object.metadata.name)
+      message: an instance lease names its pod and is owned by the EdgeInstance of its name
+    - expression: >-
+        variables.annotations[?'galactic.datumapis.com/edge-renew-start'].orValue('').matches('^[0-9]{1,19}$') &&
+        variables.annotations[?'galactic.datumapis.com/edge-sequence'].orValue('').matches('^[0-9]{1,20}$') &&
+        variables.annotations[?'galactic.datumapis.com/edge-released'].orValue('') in ['true', 'false']
+      message: renew-start and sequence are decimal integers and released is true or false
+    - expression: >-
+        oldObject == null ||
+        (object.metadata.?labels[?'galactic.datumapis.com/edge-provider'] ==
+        oldObject.metadata.?labels[?'galactic.datumapis.com/edge-provider'] &&
+        variables.annotations[?'galactic.datumapis.com/edge-pod-uid'] ==
+        oldObject.metadata.?annotations.orValue({})[?'galactic.datumapis.com/edge-pod-uid'] &&
+        object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([]))
+      message: an instance lease keeps its provider label, pod and owner
+    - expression: variables.epoch >= variables.oldEpoch
+      message: leaseTransitions never decreases
+    - expression: >-
+        oldObject == null || variables.epoch > variables.oldEpoch ||
+        oldObject.metadata.?annotations.orValue({})[?'galactic.datumapis.com/edge-released'].orValue('') != 'true' ||
+        variables.annotations[?'galactic.datumapis.com/edge-released'].orValue('') == 'true'
+      message: a released lease stays released until a new epoch
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: galactic-edge-lease
+spec:
+  policyName: galactic-edge-lease
+  validationActions: [Deny]
+---
+# galactic-controller's role may update any Lease, but outside its own
+# namespace, where its leader election runs, it writes a Lease only to fence
+# an instance lease before a takeover: an update of a Lease carrying the
+# provider label that moves it to the next epoch with no holder.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: galactic-edge-controller-lease
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [coordination.k8s.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [leases]
+  matchConditions:
+    - name: controller
+      expression: request.userInfo.username == 'system:serviceaccount:galactic-system:galactic-controller'
+    - name: outside-own-namespace
+      expression: request.namespace != 'galactic-system'
+  validations:
+    - expression: >-
+        request.operation == 'UPDATE' &&
+        'galactic.datumapis.com/edge-provider' in oldObject.metadata.?labels.orValue({}) &&
+        object.spec.?holderIdentity.orValue('') == '' &&
+        object.spec.?leaseTransitions.orValue(0) == oldObject.spec.?leaseTransitions.orValue(0) + 1
+      message: galactic-controller writes a Lease outside its namespace only to fence an instance lease
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: galactic-edge-controller-lease
+spec:
+  policyName: galactic-edge-controller-lease
+  validationActions: [Deny]
+---
+# A provider never writes its own public listener or the gateway services
+# core makes from it: the platform authority writes an EdgeListener's spec
+# and core its status and the NetworkServices. RBAC already grants a
+# provider neither, so this holds even where an operator binds a broader
+# role to a provider's ServiceAccount. One binding evaluates the policy
+# against every EdgeProvider, so it needs no per-provider binding, and
+# allows every request while no provider is registered.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: galactic-edge-provider-listener
+spec:
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: galactic.datumapis.com/v1alpha1
+    kind: EdgeProvider
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [galactic.datumapis.com]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [edgelisteners, edgelisteners/status, networkservices, networkservices/status]
+  matchConditions:
+    - name: workload
+      expression: request.userInfo.username.startsWith('system:serviceaccount:')
+  variables:
+    # The resource written, with its subresource when there is one.
+    - name: resource
+      expression: >-
+        request.resource.resource +
+        (request.?subResource.orValue('') == '' ? '' : '/' + request.subResource)
+  validations:
+    - expression: >-
+        !params.spec.serviceAccounts.exists(sa,
+        request.userInfo.username == 'system:serviceaccount:' + sa.namespace + ':' + sa.name)
+      messageExpression: >-
+        'a ServiceAccount of provider ' + params.metadata.name + ' cannot write ' + variables.resource
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: galactic-edge-provider-listener
+spec:
+  policyName: galactic-edge-provider-listener
+  paramRef:
+    selector: {}
+    parameterNotFoundAction: Allow
+  validationActions: [Deny]
+---
+# An EdgeListener and every NetworkService naming one live in the gateway
+# namespace. A project-namespace NetworkService is trusted for nothing, so
+# it cannot take its backends from a provider's listener. The CRD's own
+# validation cannot read an object's namespace.
+# The policy assumes the gateway namespace is galactic-system, which this file
+# fixes because kustomize does not rewrite names inside expressions. A cell
+# that runs the gateway with another --gateway-namespace must change both
+# expressions.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: galactic-edge-listener-namespace
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [galactic.datumapis.com]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [edgelisteners, networkservices]
+  validations:
+    - expression: >-
+        request.resource.resource != 'edgelisteners' || object.metadata.namespace == 'galactic-system'
+      message: an EdgeListener lives only in the gateway namespace, galactic-system
+    - expression: >-
+        request.resource.resource != 'networkservices' || !has(object.spec.edgeListenerRef) ||
+        object.metadata.namespace == 'galactic-system'
+      message: edgeListenerRef is allowed only in the gateway namespace, galactic-system
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: galactic-edge-listener-namespace
+spec:
+  policyName: galactic-edge-listener-namespace
+  validationActions: [Deny]
+---
+# galactic-controller writes NetworkServices in the gateway namespace only
+# for EdgeListeners: Kubernetes RBAC cannot scope its Role there by label,
+# so this policy holds it to services that name a listener and carry the
+# listener label, before and after the write.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: galactic-edge-controller-listener-services
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [galactic.datumapis.com]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [networkservices]
+  matchConditions:
+    - name: controller
+      expression: request.userInfo.username == 'system:serviceaccount:galactic-system:galactic-controller'
+  validations:
+    - expression: >-
+        request.operation == 'DELETE' ||
+        (has(object.spec.edgeListenerRef) && has(object.metadata.labels) &&
+        'galactic.datumapis.com/edge-listener' in object.metadata.labels)
+      message: galactic-controller writes only NetworkServices that name an EdgeListener and carry its label
+    - expression: >-
+        request.operation == 'CREATE' ||
+        (has(oldObject.spec.edgeListenerRef) && has(oldObject.metadata.labels) &&
+        'galactic.datumapis.com/edge-listener' in oldObject.metadata.labels)
+      message: galactic-controller changes or deletes only NetworkServices that name an EdgeListener and carry its label
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: galactic-edge-controller-listener-services
+spec:
+  policyName: galactic-edge-controller-listener-services
+  validationActions: [Deny]

@@ -25,6 +25,7 @@ import (
 
 	"go.datum.net/galactic/internal/cniipam"
 	"go.datum.net/galactic/internal/plumbing/intf"
+	"go.datum.net/galactic/internal/plumbing/nldump"
 	"go.datum.net/galactic/internal/plumbing/vrf"
 )
 
@@ -60,6 +61,10 @@ import (
 // guestHWAddr is the guest-side veth's MAC, used to prime a permanent neighbor
 // entry for the pod's address. It is nil for a tap, which has no guest-side
 // link in this namespace to read a MAC from.
+//
+// The pod-subnet routes are installed only while the host-side interface is
+// up, since the kernel refuses a route through a down interface. An interface
+// brought up later gets them from RestoreHostGateway.
 func ConfigureHostGateway(vpc, vpcAttachment string, res *cniipam.IPAMResult, guestHWAddr net.HardwareAddr) error {
 	if res == nil {
 		return nil
@@ -69,17 +74,22 @@ func ConfigureHostGateway(vpc, vpcAttachment string, res *cniipam.IPAMResult, gu
 	if err != nil {
 		return fmt.Errorf("get host interface %q: %w", hostName, err)
 	}
-	tableID, err := vrf.TableID(vpc)
-	if err != nil {
-		return fmt.Errorf("get VRF table ID for pod subnet route: %w", err)
+	if err := installGateway(hostLink, res, guestHWAddr); err != nil {
+		return err
 	}
+	if hostLink.Attrs().Flags&net.FlagUp == 0 {
+		return nil
+	}
+	return installPodSubnetRoutes(hostLink, vpc, res, true)
+}
 
+// installGateway assigns res's gateway address for each configured family on
+// hostLink and, when guestHWAddr is known, the guest's permanent neighbor
+// entry.
+func installGateway(hostLink netlink.Link, res *cniipam.IPAMResult, guestHWAddr net.HardwareAddr) error {
 	if res.IPv6Gateway != nil {
 		gwNet := &net.IPNet{IP: res.IPv6Gateway, Mask: net.CIDRMask(128, 128)}
 		if err := installGatewayAddress(hostLink, gwNet, 0); err != nil {
-			return err
-		}
-		if err := installPodSubnetRoute(hostLink, res.IPv6Subnet, netlink.FAMILY_V6, int(tableID)); err != nil {
 			return err
 		}
 		if guestHWAddr != nil {
@@ -94,14 +104,55 @@ func ConfigureHostGateway(vpc, vpcAttachment string, res *cniipam.IPAMResult, gu
 		if err := installGatewayAddress(hostLink, gwNet, addrFlags); err != nil {
 			return err
 		}
-		ipv4Subnet := &net.IPNet{IP: res.IPv4Address, Mask: net.CIDRMask(32, 32)}
-		if err := installPodSubnetRoute(hostLink, ipv4Subnet, netlink.FAMILY_V4, int(tableID)); err != nil {
-			return err
-		}
 		if guestHWAddr != nil {
 			if err := installGatewayNeighbor(hostLink, res.IPv4Address, netlink.FAMILY_V4, guestHWAddr); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+// RestoreHostGateway re-applies this attachment's host gateway after its
+// host-side interface came up: the gateway addresses, the guest's permanent
+// neighbor entries when guestHWAddr is known, and the pod-subnet routes. Taking
+// an interface down drops its routes, its IPv6 addresses and its neighbor
+// entries, and the kernel refuses a route through a down interface, so
+// ConfigureHostGateway alone leaves an interface brought up later without
+// them. Idempotent. Unlike ConfigureHostGateway it removes no other route, so
+// routes a later plugin in the chain added survive. A nil res restores nothing.
+func RestoreHostGateway(vpc, vpcAttachment string, res *cniipam.IPAMResult, guestHWAddr net.HardwareAddr) error {
+	if res == nil {
+		return nil
+	}
+	hostName := intf.GenerateInterfaceNameHost(vpc, vpcAttachment)
+	hostLink, err := netlink.LinkByName(hostName)
+	if err != nil {
+		return fmt.Errorf("get host interface %q: %w", hostName, err)
+	}
+	if err := installGateway(hostLink, res, guestHWAddr); err != nil {
+		return err
+	}
+	return installPodSubnetRoutes(hostLink, vpc, res, false)
+}
+
+// installPodSubnetRoutes installs res's pod-subnet route for each family whose
+// gateway res configures, on hostLink, in vpc's VRF table. sweep removes the
+// other pod-subnet routes on hostLink (see installPodSubnetRoute).
+func installPodSubnetRoutes(hostLink netlink.Link, vpc string, res *cniipam.IPAMResult, sweep bool) error {
+	tableID, err := vrf.TableID(vpc)
+	if err != nil {
+		return fmt.Errorf("get VRF table ID for pod subnet route: %w", err)
+	}
+	if res.IPv6Gateway != nil {
+		if err := installPodSubnetRoute(hostLink, res.IPv6Subnet, netlink.FAMILY_V6, int(tableID), sweep); err != nil {
+			return err
+		}
+	}
+	if res.IPv4Gateway != nil {
+		ipv4Subnet := &net.IPNet{IP: res.IPv4Address, Mask: net.CIDRMask(32, 32)}
+		if err := installPodSubnetRoute(hostLink, ipv4Subnet, netlink.FAMILY_V4, int(tableID), sweep); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -114,9 +165,9 @@ func ConfigureHostGateway(vpc, vpcAttachment string, res *cniipam.IPAMResult, gu
 // egress with bpf_fib_lookup, and redirects straight to the resolved neighbor,
 // never touching the normal forwarding stack. That lookup does not trigger
 // neighbor resolution the way ordinary forwarding does, so without an existing
-// entry it fails and the datapath drops the packet. A permanent entry installed
-// once at CNI ADD, from the guest veth's known MAC, removes that dependency
-// entirely.
+// entry the datapath falls back to bpf_redirect_neigh, the kernel's slower
+// path. A permanent entry installed once at CNI ADD, from the guest veth's
+// known MAC, keeps every packet on the fast path.
 func installGatewayNeighbor(hostLink netlink.Link, podIP net.IP, family int, guestHWAddr net.HardwareAddr) error {
 	neigh := &netlink.Neigh{
 		LinkIndex:    hostLink.Attrs().Index,
@@ -158,14 +209,29 @@ func installGatewayAddress(hostLink netlink.Link, gwNet *net.IPNet, addrFlags in
 // table, pointing at hostLink, for one address family. Idempotent: a matching
 // route is left alone, and a conflicting one is an error rather than being
 // overwritten.
-func installPodSubnetRoute(hostLink netlink.Link, subnet *net.IPNet, family, tableID int) error {
+//
+// With sweep, it is also authoritative for hostLink: any other route already
+// in this table on hostLink, for a destination that isn't subnet, is removed
+// first. Only the master plugin sweeps, before any later plugin in the chain
+// adds routes of its own on hostLink. A
+// tap's host-side name is keyed by (vpc, vpcAttachment) alone, so a container
+// replacing another on the same attachment reuses the very same device and
+// the very same call finds it "already exists" and adopts it in place rather
+// than recreating it fresh. Left on its own, a route this device carried for
+// its previous container's subnet would keep routing to that address forever,
+// while the new container's own subnet never gets a route at all.
+func installPodSubnetRoute(hostLink netlink.Link, subnet *net.IPNet, family, tableID int, sweep bool) error {
 	desiredRoute := &netlink.Route{
 		Dst:       subnet,
 		LinkIndex: hostLink.Attrs().Index,
 		Table:     tableID,
 	}
+	if ones, bits := subnet.Mask.Size(); hostLink.Type() == "veth" && bits == 128 && ones < bits {
+		desiredRoute.Gw = subnet.IP
+		desiredRoute.Flags = int(netlink.FLAG_ONLINK)
+	}
 
-	existingRoutes, err := netlink.RouteListFiltered(
+	existingRoutes, err := nldump.RouteListFiltered(
 		family,
 		&netlink.Route{Table: tableID},
 		netlink.RT_FILTER_TABLE,
@@ -173,19 +239,42 @@ func installPodSubnetRoute(hostLink netlink.Link, subnet *net.IPNet, family, tab
 	if err != nil {
 		return fmt.Errorf("list routes in VRF table: %w", err)
 	}
+
+	alreadyPresent := false
 	for _, r := range existingRoutes {
 		if r.Dst == nil {
 			continue
 		}
-		if r.Dst.String() != desiredRoute.Dst.String() {
+		if r.Dst.String() == desiredRoute.Dst.String() {
+			if r.LinkIndex == desiredRoute.LinkIndex && r.Gw == nil && desiredRoute.Gw != nil &&
+				isPodSubnetRouteCandidate(&r) && len(r.MultiPath) == 0 {
+				if err := netlink.RouteReplace(desiredRoute); err != nil {
+					return fmt.Errorf("route delegated subnet through guest address: %w", err)
+				}
+				alreadyPresent = true
+				continue
+			}
+			if routeConflicts(&r, desiredRoute) {
+				return fmt.Errorf(
+					"existing route %v to %s%s conflicts with desired route %v",
+					r, desiredRoute.Dst, describeRouteLink(r.LinkIndex), desiredRoute,
+				)
+			}
+			alreadyPresent = true
 			continue
 		}
-		if routeConflicts(&r, desiredRoute) {
-			return fmt.Errorf(
-				"existing route %v to %s conflicts with desired route %v",
-				r, desiredRoute.Dst, desiredRoute,
-			)
+
+		if !sweep || r.LinkIndex != desiredRoute.LinkIndex || !isPodSubnetRouteCandidate(&r) {
+			continue
 		}
+		stale := r
+		if err := netlink.RouteDel(&stale); err != nil &&
+			!errors.Is(err, unix.ESRCH) && !errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("remove stale route %s on %q: %w", stale.Dst, hostLink.Attrs().Name, err)
+		}
+	}
+
+	if alreadyPresent {
 		return nil
 	}
 
@@ -196,6 +285,39 @@ func installPodSubnetRoute(hostLink netlink.Link, subnet *net.IPNet, family, tab
 		return fmt.Errorf("add pod subnet route to VRF table: %w", err)
 	}
 	return nil
+}
+
+// linkByIndex resolves a conflicting route's link for describeRouteLink; a
+// variable so tests can substitute a fabricated link.
+var linkByIndex = netlink.LinkByIndex
+
+// describeRouteLink names the link a conflicting route leaves through, and the
+// alias holding its owner's container ID, for the conflict error. A route left
+// by a pod that is gone is still on that pod's host link, and its name and
+// owner are what an operator needs to tell a dead leftover from a live pod
+// given an overlapping address. Empty when the link can't be read.
+func describeRouteLink(index int) string {
+	if index == 0 {
+		return ""
+	}
+	link, err := linkByIndex(index)
+	if err != nil {
+		return ""
+	}
+	attrs := link.Attrs()
+	return fmt.Sprintf(" (on %s %q, alias %q)", link.Type(), attrs.Name, attrs.Alias)
+}
+
+// isPodSubnetRouteCandidate reports whether r could be a pod-subnet route this
+// package installed, and so is eligible for stale-route removal. The kernel
+// puts its own routes for hostLink in the same VRF table -- fe80::/64, the
+// multicast ff00::/8, local and anycast entries for its addresses -- and
+// removing them breaks the device outright: without ff00::/8 the VRF has no
+// input route for the solicited-node multicast a container's Neighbor
+// Solicitation for its gateway is sent to, so the solicitation is discarded
+// and the container never resolves its gateway at all.
+func isPodSubnetRouteCandidate(r *netlink.Route) bool {
+	return r.Type == unix.RTN_UNICAST && r.Protocol != unix.RTPROT_KERNEL
 }
 
 // routeConflicts reports whether existing conflicts with the desired

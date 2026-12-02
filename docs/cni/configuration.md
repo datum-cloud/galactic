@@ -14,6 +14,15 @@ pages linked below.
 > `internal/cnitap/`, `internal/cniipam/`, `internal/cnibgp/`, `internal/cniroute/`,
 > and `internal/installer/installer.go`.
 
+## Installer command options
+
+`galactic-cni` is the installer, not a CNI plugin. `init --node-name` selects
+the node; if omitted, it uses `GALACTIC_CNI_NODE_NAME`, then `NODE_NAME`, and
+fails if none is set. `run --grpc-health-port` defaults to `5180` and
+`--metrics-port` to `9180`. Both commands accept the
+[shared logging options](../observability/logging.md). Node-local environment
+and persisted HostConf are described in the [environment guide](environment-variables.md).
+
 ## Chain structure
 
 Each `NetworkAttachmentDefinition` (or other Multus-driven config) supplies a
@@ -48,13 +57,20 @@ inside the master plugin. A real-world attachment's conflist has this shape:
   (interface kind, allocated addresses) from `prevResult` alone. In
   practice this stage is not optional — without it the attachment is
   never BGP-advertised and stays unreachable from other nodes. The
-  conflist itself is still authored outside this repo (the companion
-  operator, cross-repo), but the master plugin (`galactic-veth`/
+  NSO cell manager authors the conflist using the Galactic attachment
+  integration, but the master plugin (`galactic-veth`/
   `galactic-tap`) fetches its own attachment's `NetworkAttachmentDefinition`
   and fails ADD before creating any kernel state if `galactic-bgp` is
   missing from its `plugins` list — see `internal/hostconf.VerifyChainIncludes`
-  and `internal/nadpatch.VerifyChainComplete`
-  ([#331](https://github.com/datum-cloud/galactic/issues/331)).
+  and `internal/nadpatch.VerifyDefinition`
+  ([#331](https://github.com/datum-cloud/galactic/issues/331)). The same
+  fetch fails ADD with CNI code 11 ("try again later") when the definition
+  is being deleted, or when any stanza in it names a `vpc`/`vpcattachment`
+  other than the ones the runtime passed. A workload recreated under the
+  same names can otherwise start from its predecessor's copy of the
+  definition and attach with an identifier its `VPCAttachment` record no
+  longer names; the retry rereads the definition
+  ([#651](https://github.com/datum-cloud/galactic/issues/651)).
 
 Every binary's own JSON stanza carries only the fields that binary itself
 reads (`vpc`/`vpcattachment` are duplicated across every stanza; nothing

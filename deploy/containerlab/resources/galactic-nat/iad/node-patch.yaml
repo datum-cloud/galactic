@@ -8,18 +8,17 @@ spec:
       containers:
         - name: galactic-nat
           env:
-            # single-homed node: eth1 uplink
+            # Both of an edge node's uplinks, each an LACP bond: bond0 to the
+            # transit (NAT replies arrive here) and bond1 to the site's
+            # compute node (encapsulated tenant egress arrives here). The shard
+            # runs from the XDP dispatcher on every member of both. Named
+            # explicitly rather
+            # than auto-detected: Kind's eth0 carries this node's IPv6 default
+            # route, so detection would also claim the management bridge.
             - name: GALACTIC_NAT_UPLINK_INTERFACES
-              value: eth1
-            # shard SID: uFMT uSID over iad's locator (2001:db8:ff03::/48),
-            # nodeID=0x2001 (service 2 = NAT shard, node index 001)
-            - name: GALACTIC_NAT_SHARD_SID
-              value: "2001:db8:ff03:2001:e001::"
-            # NAT66 masquerade source address, docs-range 2001:db8:9966::/32 block
-            - name: GALACTIC_NAT_SHARD_PUB_ADDR6
-              value: "2001:db8:9966:2::1"
-            # NAT64 masquerade source address (RFC 5737 TEST-NET-1)
-            - name: GALACTIC_NAT_SHARD_PUB_ADDR4
-              value: "192.0.2.2"
-            - name: GALACTIC_NAT_NAT64_PREFIX
-              value: "2001:db8:64::/96"
+              value: bond0,bond1
+            # On in iad only, so verify:nat-icmp sees the shard answer a ping
+            # to its own masquerade address here and drop one at every other
+            # site, where the base leaves it off.
+            - name: GALACTIC_NAT_ECHO_RESPONDER
+              value: "true"
