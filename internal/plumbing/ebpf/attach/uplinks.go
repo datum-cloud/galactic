@@ -32,11 +32,8 @@ var uplinkIndexCache struct {
 }
 
 // watchedUplinks is the attached set the running Watch loop last reconciled to,
-// in this process: the interfaces ResolveInterfaces names plus any it keeps
-// through a detach hold-down. Nil when no Watch loop runs here, as in the CNI
-// plugin binary. It assumes one Watch loop per process, as StartWatching
-// runs: a second loop would overwrite the first's set, and the first to exit
-// would clear both.
+// held interfaces included. Nil when no loop runs. Only one Watch loop may run
+// per process.
 var watchedUplinks struct {
 	mu    sync.Mutex
 	names []string
