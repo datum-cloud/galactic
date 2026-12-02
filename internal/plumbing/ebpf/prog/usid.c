@@ -4088,6 +4088,450 @@ __attribute__((noinline)) int send_too_big(struct __sk_buff *skb, __u32 ip_versi
 	return PMTU_SENT;
 }
 
+// ---------------------------------------------------------------------
+// Edge public listener ICMPv6 errors
+// ---------------------------------------------------------------------
+
+#define USID_ICMPV6_DEST_UNREACH 1
+#define USID_ICMPV6_TIME_EXCEEDED 3
+#define USID_ICMPV6_PARAM_PROBLEM 4
+#define USID_ICMP_TIME_EXCEEDED 11
+#define USID_ICMP_PARAM_PROBLEM 12
+// RFC 791: every IPv4 module forwards a 68-byte datagram unfragmented, so no
+// Fragmentation Needed reports a smaller MTU.
+#define USID_ICMP_MIN_MTU 68
+#define USID_V6_V4_HDR_DELTA 20
+
+// What listener_icmp_error did.
+#define USID_LISTENER_ICMP_DROP 0
+#define USID_LISTENER_ICMP_SENT 1
+#define USID_LISTENER_ICMP_TTL_EXCEEDED (-1)
+#define USID_LISTENER_ICMP_FAILED (-2)
+
+// struct listener_icmp_front is the start of a listener's ICMPv6 error: the
+// outer header, the 8-byte ICMPv6 header, the quoted IPv6 header and the
+// first 8 quoted transport bytes, which hold the ports and a UDP checksum.
+struct listener_icmp_front {
+	struct usid_ip6hdr ip6;
+	__u8 icmp[8];
+	struct usid_ip6hdr q6;
+	__u8 ql4[8];
+} __attribute__((packed));
+
+// The quoted transport header's offset from the outer IPv6 header.
+#define USID_LISTENER_ICMP_QL4_OFF (2 * sizeof(struct usid_ip6hdr) + 8)
+
+// struct listener_icmp4_front is the same front translated to IPv4.
+struct listener_icmp4_front {
+	struct usid_iphdr ip4;
+	__u8 icmp[8];
+	struct usid_iphdr q4;
+	__u8 ql4[8];
+} __attribute__((packed));
+
+// A union so each IPv4 header checksum sums aligned 16-bit words.
+union listener_icmp4_buf {
+	struct listener_icmp4_front h;
+	__u16 w[sizeof(struct listener_icmp4_front) / 2];
+};
+
+// struct listener_icmp_scratch holds listener_icmp_error's buffers, which
+// together outgrow the BPF stack: the error's front as read, its IPv4
+// translation, and the old pseudo-header and front a checksum diff takes out.
+struct listener_icmp_scratch {
+	struct listener_icmp_front f;
+	union listener_icmp4_buf n;
+	__be32 was[10 + (sizeof(struct listener_icmp_front) - sizeof(struct usid_ip6hdr)) / 4];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct listener_icmp_scratch);
+} listener_icmp_scratch SEC(".maps");
+
+// csum_adjust folds a bpf_csum_diff result into the Internet checksum check
+// (RFC 1624), both in wire order.
+static USID_ALWAYS_INLINE __u16 csum_adjust(__u16 check, __s64 diff)
+{
+	__u64 sum = (__u64) (__u16) ~check + (__u64) (__u32) diff;
+
+	sum = (sum & 0xFFFFFFFF) + (sum >> 32);
+	return (__u16) ~csum_fold16((__u32) sum);
+}
+
+static USID_ALWAYS_INLINE int usid_addr_eq(const __u8 *a, const __u8 *b)
+{
+	__u64 a_hi, a_lo, b_hi, b_lo;
+
+	__builtin_memcpy(&a_hi, a, sizeof(a_hi));
+	__builtin_memcpy(&a_lo, a + 8, sizeof(a_lo));
+	__builtin_memcpy(&b_hi, b, sizeof(b_hi));
+	__builtin_memcpy(&b_lo, b + 8, sizeof(b_lo));
+	return a_hi == b_hi && a_lo == b_lo;
+}
+
+// icmp6_err_to_icmp4 writes into out the ICMPv4 header (checksum zero) that
+// RFC 7915 section 5.2 translates the ICMPv6 error header in to, and returns
+// 0, or 1 for an error the RFC drops. A Packet Too Big becomes Fragmentation
+// Needed, its MTU lowered by the 20 bytes the IPv4 header saves, never below
+// USID_ICMP_MIN_MTU and at most what the 16-bit field holds.
+static USID_ALWAYS_INLINE int icmp6_err_to_icmp4(const __u8 *in, __u8 *out)
+{
+	__u8 code = in[1];
+
+	__builtin_memset(out, 0, 8);
+	switch (in[0]) {
+	case USID_ICMPV6_DEST_UNREACH:
+		out[0] = USID_ICMP_DEST_UNREACH;
+		switch (code) {
+		case 0: // no route to destination
+		case 2: // beyond scope of source address
+		case 3: // address unreachable
+			out[1] = 1; // host unreachable
+			return 0;
+		case 1: // administratively prohibited
+			out[1] = 10; // communication with host administratively prohibited
+			return 0;
+		case 4: // port unreachable
+			out[1] = 3;
+			return 0;
+		}
+		return 1;
+	case USID_ICMPV6_PACKET_TOO_BIG: {
+		__u32 mtu = ((__u32) in[4] << 24) | ((__u32) in[5] << 16) | ((__u32) in[6] << 8) | in[7];
+
+		mtu = mtu > USID_V6_V4_HDR_DELTA ? mtu - USID_V6_V4_HDR_DELTA : 0;
+		if (mtu < USID_ICMP_MIN_MTU)
+			mtu = USID_ICMP_MIN_MTU;
+		if (mtu > 0xFFFF)
+			mtu = 0xFFFF;
+		out[0] = USID_ICMP_DEST_UNREACH;
+		out[1] = USID_ICMP_FRAG_NEEDED;
+		out[6] = (__u8) (mtu >> 8);
+		out[7] = (__u8) mtu;
+		return 0;
+	}
+	case USID_ICMPV6_TIME_EXCEEDED:
+		out[0] = USID_ICMP_TIME_EXCEEDED;
+		out[1] = code;
+		return 0;
+	case USID_ICMPV6_PARAM_PROBLEM:
+		if (code == 1) {
+			// Unrecognized Next Header becomes Protocol Unreachable.
+			out[0] = USID_ICMP_DEST_UNREACH;
+			out[1] = 2;
+			return 0;
+		}
+		if (code != 0 || in[4] | in[5] | in[6])
+			return 1;
+		// Erroneous header field: the pointer moves to the IPv4 field
+		// that holds the same thing (RFC 7915 figure 6). The rest have
+		// none, and the error is dropped.
+		__u8 ptr = in[7];
+
+		out[0] = USID_ICMP_PARAM_PROBLEM;
+		if (ptr == 0 || ptr == 1)
+			out[4] = ptr; // Version and Traffic Class: Version/IHL, Type of Service
+		else if (ptr == 4 || ptr == 5)
+			out[4] = 2; // Payload Length: Total Length
+		else if (ptr == 6)
+			out[4] = 9; // Next Header: Protocol
+		else if (ptr == 7)
+			out[4] = 8; // Hop Limit: Time to Live
+		else if (ptr >= 8 && ptr <= 23)
+			out[4] = 12; // Source Address
+		else if (ptr >= 24 && ptr <= 39)
+			out[4] = 16; // Destination Address
+		else
+			return 1;
+		return 0;
+	}
+	return 1;
+}
+
+// listener_icmp_error turns an ICMPv6 error an Edge public listener sends about
+// one of its VIP flows into the error the flow's client expects from the VIP,
+// for the packet at USID_L3_OFFSET from listener host link ifindex. The caller
+// sends it out the public uplink as it does a VIP reply.
+//
+// The error is matched through the packet it quotes, which is the client's
+// packet as the listener received it: from the client to the link's own
+// address and port. The quote's destination must be the link's own address,
+// so no error uses another link's row in the same VRF, and its source the
+// error's destination, the client. The VIP row is the one the listener's
+// replies from that address and port take: the IPv4 translation row when the
+// error goes to 64:ff9b::/96, otherwise the IPv6 one. Only an error with no
+// extension header that quotes TCP or UDP with at least its first 8 bytes can
+// match.
+//
+// For an IPv6 VIP, the error's source and the quote's destination become the
+// VIP and the quoted destination port the VIP's. For an IPv4 VIP, the error
+// becomes ICMPv4 as RFC 7915 section 5.2 specifies (icmp6_err_to_icmp4), and
+// the quote becomes the client's IPv4 packet to the VIP: from the address the
+// 64:ff9b:: source embeds, with the VIP's port. Both IPv4 headers are built
+// as vip_siit_egress builds one, the outer TTL from the hop limit less one,
+// and the whole quote is kept: an IPv6 error is at most 1280 bytes. Every
+// checksum is updated: the quoted transport checksum when the quote holds it,
+// a zero UDP checksum staying zero, and the ICMP one. The ICMPv4 checksum is
+// the ICMPv6 one less its pseudo-header and with the rebuilt front swapped in,
+// which holds because the bytes after the front keep their parity.
+//
+// The header pair shrinks by 40 bytes, 20 each, so bpf_skb_change_proto and a
+// 20-byte bpf_skb_adjust_room remove 40 bytes inside the front, and the front
+// is then written whole from the stack. The bytes after it are already in
+// place.
+//
+// Returns USID_LISTENER_ICMP_SENT, USID_LISTENER_ICMP_DROP for an error that
+// matches no row or that RFC 7915 does not translate, with the packet
+// unchanged, USID_LISTENER_ICMP_TTL_EXCEEDED for an IPv4 VIP's error with a
+// hop limit of 1 or less, also unchanged, or USID_LISTENER_ICMP_FAILED when a
+// helper failed and the packet may be half-rewritten. Every caller re-derives
+// its packet pointers afterwards.
+//
+// A global function, for the same reason as clamp_tcp_mss.
+__attribute__((noinline)) int listener_icmp_error(struct __sk_buff *skb, __u64 block, __u32 argument, __u32 ifindex)
+{
+	__u32 zero = 0;
+	struct listener_icmp_scratch *s = bpf_map_lookup_elem(&listener_icmp_scratch, &zero);
+
+	if (!s)
+		return USID_LISTENER_ICMP_DROP;
+
+	struct listener_icmp_front *f = &s->f;
+
+	if (bpf_skb_load_bytes(skb, USID_L3_OFFSET, f, sizeof(*f)))
+		return USID_LISTENER_ICMP_DROP;
+	if ((f->ip6.vtc_flow[0] >> 4) != 6 || f->ip6.nexthdr != USID_IPPROTO_ICMPV6 ||
+	    f->icmp[0] < USID_ICMPV6_DEST_UNREACH || f->icmp[0] > USID_ICMPV6_PARAM_PROBLEM)
+		return USID_LISTENER_ICMP_DROP;
+	if ((f->q6.vtc_flow[0] >> 4) != 6 || (f->q6.nexthdr != USID_IPPROTO_TCP && f->q6.nexthdr != USID_IPPROTO_UDP))
+		return USID_LISTENER_ICMP_DROP;
+
+	__u32 payload_len = __builtin_bswap16(f->ip6.payload_len);
+	__u32 q_payload_len = __builtin_bswap16(f->q6.payload_len);
+
+	if (payload_len < sizeof(*f) - sizeof(f->ip6) ||
+	    payload_len > skb->len - USID_L3_OFFSET - (__u32) sizeof(struct usid_ip6hdr))
+		return USID_LISTENER_ICMP_DROP;
+
+	struct edge_link_value *link = bpf_map_lookup_elem(&edge_link_table, &ifindex);
+
+	if (!link || !usid_addr_eq(f->q6.daddr, link->addr) || !usid_addr_eq(f->q6.saddr, f->ip6.daddr))
+		return USID_LISTENER_ICMP_DROP;
+
+	__be16 qdport;
+
+	__builtin_memcpy(&qdport, &f->ql4[2], sizeof(qdport));
+
+	struct vip_xlat_value *vv = (void *) 0;
+	int v4 = 0;
+
+	if (usid_is_nat64_wkp(f->ip6.daddr)) {
+		vv = lookup_vip_xlat(block, (__u16) argument, 0, f->q6.nexthdr, USID_VIP_XLAT_DIR_EGRESS_XLAT, qdport,
+				     f->q6.daddr);
+		if (vv && usid_is_v4_mapped(vv->addr))
+			v4 = 1;
+		else
+			vv = (void *) 0;
+	}
+	if (!vv) {
+		vv = lookup_vip_xlat(block, (__u16) argument, 0, f->q6.nexthdr, USID_VIP_XLAT_DIR_EGRESS, qdport,
+				     f->q6.daddr);
+		if (!vv || usid_is_v4_mapped(vv->addr))
+			return USID_LISTENER_ICMP_DROP;
+	}
+
+	__u8 vip[16];
+	__be16 vport = vv->port ? vv->port : qdport;
+
+	__builtin_memcpy(vip, vv->addr, sizeof(vip));
+
+	// The quoted transport checksum: UDP's is in the front, TCP's further in,
+	// where only a long enough quote holds it.
+	__u32 is_udp = f->q6.nexthdr == USID_IPPROTO_UDP;
+	__u32 qcsum_off = USID_L3_OFFSET + USID_LISTENER_ICMP_QL4_OFF + (is_udp ? USID_UDP_CSUM_OFFSET : USID_TCP_CSUM_OFFSET);
+	__u16 qcsum = 0;
+	int have_qcsum = 0;
+
+	if (is_udp) {
+		__builtin_memcpy(&qcsum, &f->ql4[USID_UDP_CSUM_OFFSET], sizeof(qcsum));
+		have_qcsum = qcsum != 0;
+	} else if (payload_len >= USID_LISTENER_ICMP_QL4_OFF - sizeof(struct usid_ip6hdr) + USID_TCP_CSUM_OFFSET + 2 &&
+		   !bpf_skb_load_bytes(skb, qcsum_off, &qcsum, sizeof(qcsum))) {
+		have_qcsum = 1;
+	}
+
+	__u16 icsum;
+
+	__builtin_memcpy(&icsum, &f->icmp[2], sizeof(icsum));
+
+	if (!v4) {
+		// The quoted pseudo-header's destination and the destination port.
+		__be32 from[5] = {0}, to[5] = {0};
+
+		__builtin_memcpy(from, f->q6.daddr, 16);
+		__builtin_memcpy(&from[4], &qdport, 2);
+		__builtin_memcpy(to, vip, 16);
+		__builtin_memcpy(&to[4], &vport, 2);
+
+		__s64 qdiff = bpf_csum_diff(from, sizeof(from), to, sizeof(to), 0);
+
+		if (qdiff < 0)
+			return USID_LISTENER_ICMP_DROP;
+
+		__u16 new_qcsum = have_qcsum ? csum_adjust(qcsum, qdiff) : qcsum;
+
+		// The ICMPv6 checksum covers the pseudo-header's source and the
+		// whole quote, so it moves by the same fields plus the outer
+		// source and the quoted checksum.
+		__be32 ifrom[10] = {0}, ito[10] = {0};
+
+		__builtin_memcpy(ifrom, f->ip6.saddr, 16);
+		__builtin_memcpy(&ifrom[4], from, 20);
+		__builtin_memcpy(&ifrom[9], &qcsum, 2);
+		__builtin_memcpy(ito, vip, 16);
+		__builtin_memcpy(&ito[4], to, 20);
+		__builtin_memcpy(&ito[9], &new_qcsum, 2);
+
+		__s64 idiff = bpf_csum_diff(ifrom, sizeof(ifrom), ito, sizeof(ito), 0);
+
+		if (idiff < 0)
+			return USID_LISTENER_ICMP_DROP;
+
+		__u16 new_icsum = csum_adjust(icsum, idiff);
+		__u32 q6_off = USID_L3_OFFSET + (__u32) sizeof(struct usid_ip6hdr) + 8;
+
+		if (bpf_skb_store_bytes(skb, USID_L3_OFFSET + USID_OFFSETOF(struct usid_ip6hdr, saddr), vip, 16,
+					BPF_F_RECOMPUTE_CSUM) ||
+		    bpf_skb_store_bytes(skb, q6_off + USID_OFFSETOF(struct usid_ip6hdr, daddr), vip, 16,
+					BPF_F_RECOMPUTE_CSUM) ||
+		    bpf_skb_store_bytes(skb, USID_L3_OFFSET + USID_LISTENER_ICMP_QL4_OFF + 2, &vport, 2,
+					BPF_F_RECOMPUTE_CSUM) ||
+		    (have_qcsum && bpf_skb_store_bytes(skb, qcsum_off, &new_qcsum, 2, BPF_F_RECOMPUTE_CSUM)) ||
+		    bpf_skb_store_bytes(skb, USID_L3_OFFSET + (__u32) sizeof(struct usid_ip6hdr) + 2, &new_icsum, 2,
+					BPF_F_RECOMPUTE_CSUM))
+			return USID_LISTENER_ICMP_FAILED;
+		return USID_LISTENER_ICMP_SENT;
+	}
+
+	if (q_payload_len > 0xFFFF - USID_IPV4_MIN_HDR_LEN)
+		return USID_LISTENER_ICMP_DROP;
+
+	union listener_icmp4_buf *n = &s->n;
+
+	if (icmp6_err_to_icmp4(f->icmp, n->h.icmp))
+		return USID_LISTENER_ICMP_DROP;
+	if (f->ip6.hop_limit <= 1)
+		return USID_LISTENER_ICMP_TTL_EXCEEDED;
+
+	n->h.q4.ver_ihl = 0x45;
+	n->h.q4.tos = (__u8) ((f->q6.vtc_flow[0] << 4) | (f->q6.vtc_flow[1] >> 4));
+	n->h.q4.tot_len = __builtin_bswap16((__u16) (q_payload_len + USID_IPV4_MIN_HDR_LEN));
+	n->h.q4.id = 0;
+	n->h.q4.frag_off = __builtin_bswap16(USID_IPV4_DONT_FRAGMENT);
+	n->h.q4.ttl = f->q6.hop_limit;
+	n->h.q4.protocol = f->q6.nexthdr;
+	n->h.q4.check = 0;
+	__builtin_memcpy(n->h.q4.saddr, &f->q6.saddr[12], 4);
+	__builtin_memcpy(n->h.q4.daddr, &vip[12], 4);
+	n->h.q4.check = usid_ip4_hdr_csum(&n->w[(sizeof(struct usid_iphdr) + 8) / 2]);
+
+	// The quoted pseudo-header loses its 64:ff9b:: and attachment addresses
+	// for the client's and the VIP's IPv4 ones, and the destination port
+	// becomes the VIP's.
+	__u16 new_qcsum = qcsum;
+	{
+		__be32 from[9] = {0}, to[3] = {0};
+
+		__builtin_memcpy(from, f->q6.saddr, 16);
+		__builtin_memcpy(&from[4], f->q6.daddr, 16);
+		__builtin_memcpy(&from[8], &qdport, 2);
+		__builtin_memcpy(&to[0], n->h.q4.saddr, 4);
+		__builtin_memcpy(&to[1], n->h.q4.daddr, 4);
+		__builtin_memcpy(&to[2], &vport, 2);
+
+		__s64 qdiff = bpf_csum_diff(from, sizeof(from), to, sizeof(to), 0);
+
+		if (qdiff < 0)
+			return USID_LISTENER_ICMP_DROP;
+		if (have_qcsum)
+			new_qcsum = csum_adjust(qcsum, qdiff);
+	}
+	__builtin_memcpy(n->h.ql4, f->ql4, sizeof(n->h.ql4));
+	__builtin_memcpy(&n->h.ql4[2], &vport, 2);
+	if (is_udp)
+		__builtin_memcpy(&n->h.ql4[USID_UDP_CSUM_OFFSET], &new_qcsum, 2);
+
+	// The ICMPv4 checksum: the ICMPv6 one, less the pseudo-header and the
+	// old front, plus the new front, and a TCP checksum's change past it.
+	{
+		// The pseudo-header (both addresses, the length and next header
+		// as 32-bit words), then the ICMPv6 message's front.
+		__be32 *was = s->was;
+
+		__builtin_memcpy(was, f->ip6.saddr, 32);
+		was[8] = __builtin_bswap32(payload_len);
+		was[9] = __builtin_bswap32(USID_IPPROTO_ICMPV6);
+		__builtin_memcpy(&was[10], f->icmp, sizeof(*f) - sizeof(f->ip6));
+		((__u8 *) &was[10])[2] = 0;
+		((__u8 *) &was[10])[3] = 0;
+
+		__s64 idiff = bpf_csum_diff(was, sizeof(s->was), (__be32 *) &n->w[sizeof(struct usid_iphdr) / 2],
+					    sizeof(*n) - sizeof(struct usid_iphdr), 0);
+
+		if (idiff < 0)
+			return USID_LISTENER_ICMP_DROP;
+
+		__u16 check = csum_adjust(icsum, idiff);
+
+		if (!is_udp && have_qcsum) {
+			__be32 a = 0, b = 0;
+
+			__builtin_memcpy(&a, &qcsum, 2);
+			__builtin_memcpy(&b, &new_qcsum, 2);
+			__s64 tdiff = bpf_csum_diff(&a, sizeof(a), &b, sizeof(b), 0);
+
+			if (tdiff < 0)
+				return USID_LISTENER_ICMP_DROP;
+			check = csum_adjust(check, tdiff);
+		}
+		__builtin_memcpy(&n->h.icmp[2], &check, 2);
+	}
+
+	n->h.ip4.ver_ihl = 0x45;
+	n->h.ip4.tos = (__u8) ((f->ip6.vtc_flow[0] << 4) | (f->ip6.vtc_flow[1] >> 4));
+	// The ICMP message loses the quoted header's 20 bytes and the packet the
+	// outer header's 20, then gains the IPv4 header's 20.
+	n->h.ip4.tot_len = __builtin_bswap16((__u16) payload_len);
+	n->h.ip4.id = 0;
+	n->h.ip4.frag_off = __builtin_bswap16(USID_IPV4_DONT_FRAGMENT);
+	n->h.ip4.ttl = f->ip6.hop_limit - 1;
+	n->h.ip4.protocol = USID_IPPROTO_ICMP;
+	n->h.ip4.check = 0;
+	__builtin_memcpy(n->h.ip4.saddr, &vip[12], 4);
+	__builtin_memcpy(n->h.ip4.daddr, &f->ip6.daddr[12], 4);
+	n->h.ip4.check = usid_ip4_hdr_csum(n->w);
+
+	// A TCP checksum past the front changes in place, before the shrink
+	// moves it.
+	if (!is_udp && have_qcsum && bpf_skb_store_bytes(skb, qcsum_off, &new_qcsum, 2, BPF_F_RECOMPUTE_CSUM))
+		return USID_LISTENER_ICMP_FAILED;
+	if (bpf_skb_change_proto(skb, __builtin_bswap16(USID_ETH_P_IP), 0))
+		return USID_LISTENER_ICMP_FAILED;
+	if (bpf_skb_adjust_room(skb, -(__s32) USID_V6_V4_HDR_DELTA, BPF_ADJ_ROOM_NET, 0))
+		return USID_LISTENER_ICMP_FAILED;
+	if (bpf_skb_store_bytes(skb, USID_L3_OFFSET, &n->h, sizeof(n->h), BPF_F_RECOMPUTE_CSUM))
+		return USID_LISTENER_ICMP_FAILED;
+
+	__be16 eth_proto = __builtin_bswap16(USID_ETH_P_IP);
+
+	if (bpf_skb_store_bytes(skb, USID_OFFSETOF(struct usid_ethhdr, h_proto), &eth_proto, sizeof(eth_proto), 0))
+		return USID_LISTENER_ICMP_FAILED;
+	return USID_LISTENER_ICMP_SENT;
+}
+
 static USID_ALWAYS_INLINE int parse_service_packet(struct __sk_buff *skb, __be16 h_proto,
 						    struct service_fib_scratch_value *scratch);
 static USID_NOINLINE int service_install_reverse(struct service_fib_scratch_value *s);
@@ -5866,6 +6310,40 @@ static USID_NOINLINE int resolve_egress_group(struct __sk_buff *skb, __u32 table
 	return 0;
 }
 
+// listener_public_send sends a listener's translated ICMP error out the public
+// uplink, as usid_egress sends a VIP reply. It returns the program's verdict,
+// or -1 when this node's uplink is not configured yet, which leaves the error
+// to the listener drop.
+static USID_ALWAYS_INLINE long listener_public_send(struct __sk_buff *skb, __u64 vrf_key)
+{
+	void *data = (void *) (long) skb->data;
+	void *data_end = (void *) (long) skb->data_end;
+	struct usid_ethhdr *eth = data;
+
+	if ((void *) (eth + 1) > data_end)
+		return TC_ACT_SHOT;
+
+	__u32 pu_key = 0;
+	struct public_uplink_value *pu = bpf_map_lookup_elem(&public_uplink_table, &pu_key);
+
+	if (!pu || pu->link_ifindex == 0)
+		return -1;
+	__builtin_memcpy(eth->h_dest, pu->dmac, sizeof(eth->h_dest));
+	__builtin_memcpy(eth->h_source, pu->smac, sizeof(eth->h_source));
+
+	if (tp_decide(skb->ifindex, TP_DIR_EGRESS, TP_PATH_PUBLIC_SERVICE))
+		return TC_ACT_SHOT;
+
+	long redirect_rc = bpf_redirect(pu->link_ifindex, 0);
+
+	if (redirect_rc != TC_ACT_REDIRECT) {
+		count_drop(DROP_REASON_PUBLIC_UPLINK_REDIRECT_FAILED);
+		return TC_ACT_SHOT;
+	}
+	count_vrf_forwarded(vrf_key, VRF_DIRECTION_EGRESS, tenant_len(skb));
+	return redirect_rc;
+}
+
 SEC("tc")
 int usid_egress(struct __sk_buff *skb)
 {
@@ -6142,7 +6620,27 @@ int usid_egress(struct __sk_buff *skb)
 		// is dropped here rather than routed, whatever routes its VRF holds.
 		// A listener's own Neighbor Discovery is link-local: its pod's
 		// default route is via fe80::1, and the exit above passed it.
+		//
+		// The one exception is an ICMPv6 error about a VIP flow, such as
+		// a Packet Too Big, which leaves from the VIP like a reply
+		// (listener_icmp_error).
 		if (listener_link(ifindex)) {
+			if (ip6->nexthdr == USID_IPPROTO_ICMPV6) {
+				int icmp_rc = listener_icmp_error(skb, iv->block, iv->argument, ifindex);
+
+				if (icmp_rc == USID_LISTENER_ICMP_SENT) {
+					long sent = listener_public_send(skb, vrf_key);
+
+					if (sent >= 0)
+						return sent;
+				} else if (icmp_rc == USID_LISTENER_ICMP_TTL_EXCEEDED) {
+					count_claimed_drop(DROP_REASON_VIP_TTL_EXCEEDED, vrf, vrf_key, VRF_DIRECTION_EGRESS);
+					return TC_ACT_SHOT;
+				} else if (icmp_rc == USID_LISTENER_ICMP_FAILED) {
+					count_claimed_drop(DROP_REASON_VIP_XLAT_FAILED, vrf, vrf_key, VRF_DIRECTION_EGRESS);
+					return TC_ACT_SHOT;
+				}
+			}
 			count_claimed_drop(DROP_REASON_LISTENER_UNMATCHED_EGRESS, vrf, vrf_key, VRF_DIRECTION_EGRESS);
 			return TC_ACT_SHOT;
 		}
@@ -6190,11 +6688,12 @@ int usid_egress(struct __sk_buff *skb)
 		// IPv6 branch's VIP handling for IPv4: it leaves straight out the
 		// fabric uplink, never reaching egress_route_table, whose IPv4
 		// entries would encapsulate it toward a NAT64 shard or another node.
-		// Its SYN-ACK is clamped to the IPv4 limit, since the client's
-		// segments reach the backend as IPv4 inside the gateway's
-		// encapsulation.
+		// Its SYN-ACK is clamped to the IPv4 limit less the 20 bytes
+		// vip_siit_ingress adds: the client's segments cross the fabric as
+		// IPv4, but reach the backend's link as IPv6, where the ingress FIB
+		// lookup drops one that no longer fits without a Packet Too Big.
 		if (siit) {
-			if (clamp_tcp_mss(skb, 4, 0))
+			if (clamp_tcp_mss(skb, 4, USID_V6_V4_HDR_DELTA))
 				return TC_ACT_SHOT;
 			data = (void *) (long) skb->data;
 			data_end = (void *) (long) skb->data_end;

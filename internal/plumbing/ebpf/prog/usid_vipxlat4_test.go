@@ -730,8 +730,9 @@ func TestUsidEgress_VIPXlat4UDPNoChecksumStaysZero(t *testing.T) {
 }
 
 // TestUsidEgress_VIPXlat4ClampsSYNACK: the backend's SYN-ACK on an IPv4 VIP
-// is clamped to the IPv4 limit, the family the client's segments reach the
-// backend's node in, with the checksum still valid after both rewrites.
+// is clamped to the IPv4 limit less the 20 bytes translation adds, so a
+// full-size client segment still fits the backend's link once it is IPv6,
+// with the checksum still valid after both rewrites.
 func TestUsidEgress_VIPXlat4ClampsSYNACK(t *testing.T) {
 	objs := vip4EgressFixture(t)
 	setMSSClamp(t, objs, testMSSLimitV4, testMSSLimitV6)
@@ -748,8 +749,8 @@ func TestUsidEgress_VIPXlat4ClampsSYNACK(t *testing.T) {
 		t.Errorf("source %s, header valid %v, TCP valid %v; want %s and both valid",
 			got.src, got.hdrValid, got.l4Valid, xlat4VIP)
 	}
-	if mss, ok := mssOf(l3[20:]); !ok || mss != testMSSLimitV4 {
-		t.Errorf("MSS = %d (present %v), want %d", mss, ok, testMSSLimitV4)
+	if mss, ok := mssOf(l3[20:]); !ok || mss != testMSSLimitV4-20 {
+		t.Errorf("MSS = %d (present %v), want %d", mss, ok, testMSSLimitV4-20)
 	}
 }
 

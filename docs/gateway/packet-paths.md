@@ -378,6 +378,13 @@ egress shard ever sees or translates it (see
 address is in `vip_addr_table` only on a node that loads IPv4 VIPs, so only
 such a node forwards its replies.
 
+An Edge public listener's ICMPv6 error about a VIP flow takes the same path.
+`usid_egress` on the listener's node rewrites it to come from the VIP, or
+translates it to ICMPv4 from an IPv4 VIP (RFC 7915 section 5.2), with its
+quoted packet rewritten to the one the client sent the VIP. `edge_return`
+then forwards it by its VIP source like any reply (see the
+[listener design](../designs/edge-public-listener.md#policy)).
+
 Whether a reply crosses an edge node at all depends on the site:
 
 | Topology             | Compute node's first uplink neighbor           | Reply path                                             |
