@@ -374,11 +374,10 @@ func sameProgramMaps(previous, current *ebpf.Program, identityID ebpf.MapID, ide
 }
 
 // authorizationMapKeys returns, sorted, one authorizationMapKey per map in
-// ids. Two programs with equal keys
-// reference the same set of maps and share every map that holds service
-// authorization, while a map outside that set, such as a recreated drop
-// counter, may differ. It returns nil when the kernel reports a map with no
-// name.
+// ids. Two programs with equal keys reference the same set of maps and share
+// every map that holds service authorization, while a map outside that set,
+// such as a recreated drop counter, may differ. It returns nil when the kernel
+// reports a map with no name.
 func authorizationMapKeys(ids []ebpf.MapID) ([]string, error) {
 	keys := make([]string, 0, len(ids))
 	for _, id := range ids {
