@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 	"testing"
@@ -955,6 +956,81 @@ func TestWatch_HeldUplinkStaysAnEgressLink(t *testing.T) {
 	}
 	if _, ok := got[1016]; ok {
 		t.Errorf("UplinkIndexes() after the loop exited = %v, want bond1 gone", got)
+	}
+}
+
+// TestWatch_LastUplinkMissingExpiresTheHold covers the last uplink losing its
+// routes, so that ResolveInterfaces fails with ErrNoUplinkRoute. The attached
+// set is held, and accepted by UplinkIndexes, only until the hold-down ends.
+// Then it is detached and no longer accepted.
+func TestWatch_LastUplinkMissingExpiresTheHold(t *testing.T) {
+	withWatchTestDefaults(t)
+	detachHoldDown = 100 * time.Millisecond
+
+	// A malformed override makes ResolveInterfaces fail for UplinkIndexes, as
+	// it does once no interface carries an uplink route.
+	stubUplinkLinks(t, " ", map[string]int{primaryUplink: 1002, lateUplink: 1016})
+
+	trigger := make(chan struct{}, 1)
+	routeSubscribeFn = stubRouteSubscribe(trigger)
+	resolveInterfacesFn = func() ([]string, error) { return nil, ErrNoUplinkRoute }
+	var mu sync.Mutex
+	var detached []string
+	reconcileFn = func(_ *ebpf.Program, current, next map[string]struct{}) map[string]struct{} {
+		_, removed := diffSets(current, next)
+		mu.Lock()
+		detached = append(detached, removed...)
+		mu.Unlock()
+		return next
+	}
+	reconciled := make(chan struct{}, 4)
+	onReconcileDone = func() { reconciled <- struct{}{} }
+	wait := func() {
+		t.Helper()
+		select {
+		case <-reconciled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("watch loop never re-evaluated")
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Watch(ctx, &ebpf.Program{}, []string{primaryUplink, lateUplink}, newWatcher()) }()
+
+	// Routes gone: both uplinks are held, still attached and still accepted.
+	trigger <- struct{}{}
+	wait()
+	mu.Lock()
+	if len(detached) != 0 {
+		t.Errorf("detached %v on the first miss, want both held", detached)
+	}
+	mu.Unlock()
+	got, err := UplinkIndexes()
+	if err != nil {
+		t.Fatalf("UplinkIndexes() during the hold-down = %v, want the held set", err)
+	}
+	if _, ok := got[1016]; !ok {
+		t.Errorf("UplinkIndexes() during the hold-down = %v, want the held bond1 (ifindex 1016)", got)
+	}
+
+	// Still no route when the hold-down ends: both are detached, and nothing
+	// is accepted any more.
+	wait()
+	mu.Lock()
+	slices.Sort(detached)
+	if want := []string{primaryUplink, lateUplink}; !reflect.DeepEqual(detached, want) {
+		t.Errorf("detached %v after the hold-down, want %v", detached, want)
+	}
+	mu.Unlock()
+	if got, err := UplinkIndexes(); err == nil {
+		t.Errorf("UplinkIndexes() after the hold-down = %v, want a failure: no uplink is held or resolved", got)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Watch: %v", err)
 	}
 }
 
