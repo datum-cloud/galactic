@@ -250,6 +250,12 @@ type event struct {
 	Status   int    `json:"status"`
 	Proto    string `json:"proto"`
 	Assigned string `json:"assigned"`
+	// Leaf is the hex SHA-256 of the server's leaf certificate, on a
+	// CONNECT-IP request's status event.
+	Leaf string `json:"leaf"`
+	// Stream is 2 for the second request of a two-request probe, 0
+	// otherwise.
+	Stream int `json:"stream"`
 	// Len is the size of a packet a CONNECT-IP tunnel delivered.
 	Len int `json:"len"`
 	// Error is why a CONNECT-IP tunnel or a capture ended.

@@ -669,8 +669,12 @@ func (p *EBPFRouteProgrammer) rebuildDesired() error {
 
 func (p *EBPFRouteProgrammer) repairDesired() error {
 	p.pruneProducerIncarnations()
+	revoked, err := p.gateRevoked()
+	if err != nil {
+		return err
+	}
 	expired := p.expiredDesiredKeys(time.Now())
-	needsRepair := p.generationIncomplete || len(expired) != 0
+	needsRepair := p.generationIncomplete || len(expired) != 0 || revoked
 	changed := make(map[string][][]appliedEntry)
 	completeRefs := true
 	for _, key := range sortedIntentKeys(p.desiredIntents) {
@@ -701,7 +705,7 @@ func (p *EBPFRouteProgrammer) repairDesired() error {
 	}
 	// Ordinary attachment churn must not close the node-wide forwarding gate.
 	// Keep the full fail-closed rebuild for expiry, inconsistent state or errors.
-	if !p.generationIncomplete && len(expired) == 0 && completeRefs && p.syncFailures == 0 {
+	if !revoked && !p.generationIncomplete && len(expired) == 0 && completeRefs && p.syncFailures == 0 {
 		if err := p.repairChangedEntries(changed); err != nil {
 			p.generationWasFinalized = p.policyFinalized
 			p.policyFinalized = false
@@ -752,6 +756,22 @@ func (p *EBPFRouteProgrammer) repairDesired() error {
 	p.generationIncomplete = false
 	p.generationWasFinalized = false
 	return nil
+}
+
+// gateRevoked reports whether a gate this process finalized open now reads
+// closed. Every close of its own ends finalization first, so a closed gate
+// under a finalized generation was closed by the datapath, as the CNI does
+// before replacing an incompatible pinned map. The access, reverse and remote
+// grant rows it drained are then rebuilt behind the gate before it reopens.
+func (p *EBPFRouteProgrammer) gateRevoked() (bool, error) {
+	if !p.policyFinalized {
+		return false, nil
+	}
+	enabled, err := p.tables.PolicyEnabled()
+	if err != nil {
+		return false, err
+	}
+	return !enabled, nil
 }
 
 func (p *EBPFRouteProgrammer) expiredDesiredKeys(now time.Time) map[string]struct{} {

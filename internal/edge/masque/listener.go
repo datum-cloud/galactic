@@ -59,7 +59,9 @@ type ListenerConfig struct {
 	// StopDelay is how long Stop keeps the sockets open after it reports
 	// the attachment not Ready, while core and the gateways stop sending
 	// it new flows. Zero closes them at once.
-	StopDelay time.Duration
+	StopDelay  time.Duration
+	Prepare    func(context.Context) error
+	Invalidate func()
 }
 
 // Listener serves the provider's public listener (PublicListener/v1). It
@@ -101,7 +103,8 @@ type boundSockets struct {
 	ln   *trackingListener
 	once sync.Once
 	// done is closed when either serve loop returns or the sockets close.
-	done chan struct{}
+	done    chan struct{}
+	stopped func()
 }
 
 // trackingListener records the connections it accepted, so that closing a
@@ -161,7 +164,14 @@ func (l *trackingListener) closeAll() {
 	}
 }
 
-func (b *boundSockets) stop() { b.once.Do(func() { close(b.done) }) }
+func (b *boundSockets) stop() {
+	b.once.Do(func() {
+		close(b.done)
+		if b.stopped != nil {
+			b.stopped()
+		}
+	})
+}
 
 func (b *boundSockets) serving() bool {
 	select {
@@ -306,7 +316,7 @@ func (l *Listener) reconcile(ctx context.Context) {
 		_ = l.a.setReady(ctx, &att, false, "DataPlaneFailed", err.Error())
 		return
 	}
-	if err := l.bind(ctx, att.Status.PodVRF, addr); err != nil {
+	if err := l.bind(ctx, &att, addr); err != nil {
 		l.log.Error("listener sockets not bound", "attachment", name, "error", err)
 		_ = l.a.setReady(ctx, &att, false, "DataPlaneFailed", err.Error())
 		return
@@ -314,6 +324,12 @@ func (l *Listener) reconcile(ctx context.Context) {
 	if !l.a.Ready() {
 		_ = l.a.setReady(ctx, &att, false, "AwaitingLease", "the listener is Ready once the instance holds its lease")
 		return
+	}
+	if l.cfg.Prepare != nil {
+		if err := l.cfg.Prepare(ctx); err != nil {
+			_ = l.a.setReady(ctx, &att, false, "EndpointsNotReady", err.Error())
+			return
+		}
 	}
 	if draining {
 		return
@@ -434,7 +450,8 @@ func (l *Listener) verify(att *galacticv1alpha1.EdgeAttachment) error {
 
 // bind serves the listener on address in vrf. It keeps a binding that is
 // still serving on the same VRF and address, and replaces any other.
-func (l *Listener) bind(ctx context.Context, vrf string, address netip.Addr) error {
+func (l *Listener) bind(ctx context.Context, att *galacticv1alpha1.EdgeAttachment, address netip.Addr) error {
+	vrf := att.Status.PodVRF
 	key := vrf + "/" + address.String()
 	l.mu.Lock()
 	b := l.bound
@@ -442,12 +459,18 @@ func (l *Listener) bind(ctx context.Context, vrf string, address netip.Addr) err
 	if b != nil && b.key == key && b.serving() {
 		return nil
 	}
+	if l.cfg.Prepare != nil {
+		if err := l.a.updateReady(ctx, att, false, "EndpointsNotReady",
+			"preparing a new managed listener binding"); err != nil {
+			return err
+		}
+	}
 	l.unbind("attachment reprogrammed")
 	pc, ln, err := l.cfg.Listen(ctx, vrf, address, l.cfg.UDPPort, l.cfg.TCPPort)
 	if err != nil {
 		return err
 	}
-	b = &boundSockets{key: key, pc: pc, done: make(chan struct{})}
+	b = &boundSockets{key: key, pc: pc, done: make(chan struct{}), stopped: l.cfg.Invalidate}
 	if ln != nil {
 		b.ln = &trackingListener{Listener: ln, conns: map[*trackedConn]struct{}{}}
 	}

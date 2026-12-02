@@ -307,12 +307,18 @@ func (a *Adapter) renew(ctx context.Context) error {
 }
 
 func (a *Adapter) setLease(l *claim.Lease) {
+	previous := a.lease.Load()
 	if l == nil {
 		a.deadline.Store(0)
 	} else {
 		a.deadline.Store(int64(l.Deadline))
 	}
 	a.lease.Store(l)
+	changed := previous == nil || l == nil || previous.Key != l.Key || previous.Holder != l.Holder ||
+		previous.Epoch != l.Epoch || previous.Incarnation != l.Incarnation
+	if changed && a.listener != nil && a.listener.cfg.Invalidate != nil {
+		a.listener.cfg.Invalidate()
+	}
 }
 
 // heldLease returns the lease while it is valid.
@@ -378,6 +384,9 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 	actx, stopAuthorize := context.WithTimeout(ctx, a.cfg.AuthorizeTimeout)
 	g, err := a.cfg.Authorizer.Authorize(actx, credential, vpc)
 	stopAuthorize()
+	if err == nil && !SameEndpoint(connectip.EndpointFromContext(ctx), g.EndpointRef) {
+		return nil, admitForbidden, connectip.ErrForbidden
+	}
 	switch {
 	case errors.Is(err, connectip.ErrUnauthenticated):
 		return nil, admitUnauthenticated, err

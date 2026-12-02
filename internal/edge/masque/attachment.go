@@ -260,6 +260,16 @@ func (a *Adapter) openBackend(device, vpc string) (*connectip.TUNBackend, error)
 // is returned; reporting not Ready is best effort.
 func (a *Adapter) setReady(ctx context.Context, att *galacticv1alpha1.EdgeAttachment, ready bool, reason,
 	msg string) error {
+	err := a.updateReady(ctx, att, ready, reason, msg)
+	if err != nil && !ready {
+		a.log.Debug("could not report attachment not Ready", "attachment", att.Name, "error", err)
+		return nil
+	}
+	return err
+}
+
+func (a *Adapter) updateReady(ctx context.Context, att *galacticv1alpha1.EdgeAttachment, ready bool, reason,
+	msg string) error {
 	status := metav1.ConditionFalse
 	if ready {
 		status = metav1.ConditionTrue
@@ -271,22 +281,22 @@ func (a *Adapter) setReady(ctx context.Context, att *galacticv1alpha1.EdgeAttach
 			c.Status == status && c.Reason == reason && c.ObservedGeneration == att.Generation {
 			return nil
 		}
-		meta.SetStatusCondition(&att.Status.Conditions, metav1.Condition{Type: galacticv1alpha1.EdgeAttachmentReady,
+		updated := att.DeepCopy()
+		meta.SetStatusCondition(&updated.Status.Conditions, metav1.Condition{Type: galacticv1alpha1.EdgeAttachmentReady,
 			Status: status, Reason: reason, Message: msg, ObservedGeneration: att.Generation})
-		if err = a.cfg.Client.Status().Update(ctx, att); !apierrors.IsConflict(err) {
-			break
+		if err = a.cfg.Client.Status().Update(ctx, updated); !apierrors.IsConflict(err) {
+			if err == nil {
+				*att = *updated
+			}
+			return err
 		}
-		if err = a.cfg.Client.Get(ctx, client.ObjectKeyFromObject(att), att); err != nil {
-			break
+		if readErr := a.cfg.Client.Get(ctx, client.ObjectKeyFromObject(att), att); readErr != nil {
+			return readErr
 		}
 		if att.UID != uid {
 			err = fmt.Errorf("attachment %s was replaced", att.Name)
 			break
 		}
-	}
-	if err != nil && !ready {
-		a.log.Debug("could not report attachment not Ready", "attachment", att.Name, "error", err)
-		return nil
 	}
 	return err
 }

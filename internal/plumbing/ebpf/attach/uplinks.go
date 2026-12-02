@@ -6,6 +6,8 @@ package attach
 
 import (
 	"fmt"
+	"log/slog"
+	"slices"
 	"sync"
 	"time"
 )
@@ -29,8 +31,46 @@ var uplinkIndexCache struct {
 	resolved time.Time
 }
 
+// watchedUplinks is the attached set the running Watch loop last reconciled to,
+// held interfaces included. Nil when no loop runs. Only one Watch loop may run
+// per process.
+var watchedUplinks struct {
+	mu    sync.Mutex
+	names []string
+}
+
+// setWatchedUplinks records names as the attached set and drops the cached
+// ifindexes, so the next UplinkIndexes call sees the change. Nil clears it.
+func setWatchedUplinks(names []string) {
+	watchedUplinks.mu.Lock()
+	if len(names) == 0 {
+		watchedUplinks.names = nil
+	} else {
+		watchedUplinks.names = slices.Clone(names)
+	}
+	watchedUplinks.mu.Unlock()
+	InvalidateUplinkIndexes()
+}
+
+// watchedUplinkNames returns the attached set setWatchedUplinks last recorded.
+func watchedUplinkNames() []string {
+	watchedUplinks.mu.Lock()
+	defer watchedUplinks.mu.Unlock()
+	return slices.Clone(watchedUplinks.names)
+}
+
 // UplinkIndexes returns the ifindexes of the interfaces the SRv6 datapath
-// attaches to, the set ResolveInterfaces names.
+// attaches to: the set ResolveInterfaces names, plus every interface the
+// running Watch loop keeps attached through its detach hold-down.
+//
+// The hold-down exists because the underlay routing daemon withdraws an
+// uplink's BGP routes while it restarts or reinstalls them, and that uplink
+// drops out of ResolveInterfaces until they return. The datapath keeps
+// forwarding through it meanwhile, so a route leaving through it is still
+// good. Judging routes against ResolveInterfaces alone rejected every egress
+// shard reached over that uplink for as long as it was missing, and emptied
+// every egress shard group on the node. When resolution fails outright, the
+// attached set alone is used, if there is one.
 //
 // It exists so a caller resolving where to send an encapsulated packet can
 // reject a route that leaves through some other interface. A node's management
@@ -60,8 +100,19 @@ func UplinkIndexes() (map[int]struct{}, error) {
 	}
 
 	names, err := ResolveInterfaces()
+	watched := watchedUplinkNames()
 	if err != nil {
-		return nil, fmt.Errorf("attach: resolve SRv6 uplink interfaces: %w", err)
+		if len(watched) == 0 {
+			return nil, fmt.Errorf("attach: resolve SRv6 uplink interfaces: %w", err)
+		}
+		slog.Warn("attach: could not resolve SRv6 uplink interfaces; judging egress routes against the attached set",
+			"attached", watched, "err", err)
+		names = nil
+	}
+	for _, name := range watched {
+		if !slices.Contains(names, name) {
+			names = append(names, name)
+		}
 	}
 
 	indexes := make(map[int]struct{}, len(names))

@@ -1,0 +1,41 @@
+# The provider/ overlay in managed-endpoint mode with two instances, one on
+# each of dfw's edge nodes. --managed-endpoints serves every MASQUEEndpoint
+# in masque-system for provider masque on the same listeners, and
+# --legacy-coexistence keeps the overlay's --authority with its file
+# certificate (docs/edge/masque-service.md, Bounded legacy coexistence).
+# The required pod anti-affinity puts the two pods on different nodes, so a
+# rolling update could never place a surge pod; pods are recreated instead.
+#
+# TestMASQUEManagedEndpoints (task verify:masque-endpoints) applies it in
+# place of provider/. The suite creates the endpoints, their TLS Secrets and
+# the provider's named read grant on them before it applies this overlay.
+resources:
+  - ../provider
+patches:
+  - target:
+      kind: Deployment
+      name: masque-provider
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 2
+      - op: add
+        path: /spec/strategy
+        value: {type: Recreate}
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --managed-endpoints
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --legacy-coexistence
+      - op: replace
+        path: /spec/template/spec/nodeSelector
+        value: {galactic.datumapis.com/node: edge}
+      - op: add
+        path: /spec/template/spec/affinity/podAntiAffinity
+        value:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: masque-provider

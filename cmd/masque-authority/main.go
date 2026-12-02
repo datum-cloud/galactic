@@ -37,6 +37,7 @@ import (
 	"go.datum.net/galactic/internal/certreload"
 	"go.datum.net/galactic/internal/edge/admission"
 	"go.datum.net/galactic/internal/edge/masque/authority"
+	"go.datum.net/galactic/internal/edge/masque/endpoints"
 	"go.datum.net/galactic/internal/edge/timing"
 	"go.datum.net/galactic/internal/logging"
 	"go.datum.net/galactic/internal/metadata"
@@ -156,6 +157,7 @@ func serve(parent context.Context, namespace string, o *serveOptions) error {
 		WriteTimeout:      5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	go (&endpoints.FenceController{Client: c, Namespace: namespace, Provider: o.provider}).Run(ctx)
 	go a.RunSweeps(ctx, o.sweep)
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServeTLS("", "") }()
@@ -212,12 +214,14 @@ func newLedgerCommand(namespace *string) *cobra.Command {
 
 func newGrantCommand(namespace *string) *cobra.Command {
 	cmd := &cobra.Command{Use: "grant", Short: "Provision, rotate, disable and retire connector grants"}
+	var cell string
+	cmd.PersistentFlags().StringVar(&cell, "cell", "", "Configured cell name (required for all grant operations)")
 	grants := func() (authority.Grants, error) {
 		if err := requireNamespace(*namespace); err != nil {
 			return authority.Grants{}, err
 		}
 		c, err := newClient()
-		return authority.Grants{Client: c, Namespace: *namespace, Now: time.Now}, err
+		return authority.Grants{Client: c, Namespace: *namespace, Cell: cell, Now: time.Now}, err
 	}
 
 	var req authority.CreateRequest
@@ -260,7 +264,6 @@ func newGrantCommand(namespace *string) *cobra.Command {
 	}
 	f := create.Flags()
 	f.StringVar(&vpc, "vpc", "", "VPC as namespace/name (required)")
-	f.StringVar(&req.Cell, "cell", "", "Cell name (required)")
 	f.StringVar(&req.Connector, "connector", "", "Connector UUID; empty generates one")
 	f.DurationVar(&req.Lifetime, "lifetime", authority.MaxLifetime, "Credential lifetime, at most 24h")
 	f.StringSliceVar(&routes, "route", nil, "gVPC destination prefix the connector may reach; repeatable")

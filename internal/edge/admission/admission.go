@@ -4,7 +4,7 @@
 
 // Package admission decides whether a provider's request for a gateway
 // service binding may be admitted, what it is then authorized to do and for
-// how long, and which writer may set which part of its status.
+// how long, and which writer may write its claims.
 //
 // A provider's registration describes what it can do and which
 // ServiceAccounts act for it: the contract versions and capability versions it
@@ -232,9 +232,10 @@ func checkGrant(g Grant, found bool, req Request, now time.Time, maxSkew time.Du
 }
 
 // validate rejects a request without an authenticated identity, one whose
-// asserted pod UID is not the caller's, one that names no grant or
-// capability or names a capability twice, or one carrying a prefix that is
-// invalid or has host bits set.
+// asserted pod UID is not the caller's, one that names no provider, VPC,
+// grant or capability or names a capability twice, or one carrying a prefix
+// that is invalid or has host bits set. Rejecting an empty VPC here keeps
+// checkGrant from matching it against a grant whose VPC is also empty.
 func validate(req Request) (Decision, bool) {
 	if err := req.Identity.validate(); err != nil {
 		return refuse(Unauthenticated, "%v", err), false
@@ -242,6 +243,12 @@ func validate(req Request) (Decision, bool) {
 	if req.PodUID != "" && req.PodUID != req.Identity.PodUID {
 		return refuse(IdentityMismatch, "object names pod %s, but the caller is pod %s",
 			req.PodUID, req.Identity.PodUID), false
+	}
+	if req.Provider == "" {
+		return refuse(InvalidRequest, "no provider named"), false
+	}
+	if req.VPC == "" {
+		return refuse(InvalidRequest, "no VPC named"), false
 	}
 	if req.Grant.UID == "" {
 		return refuse(InvalidRequest, "no grant named"), false
@@ -273,32 +280,12 @@ func covered(grants []netip.Prefix, p netip.Prefix) bool {
 	return false
 }
 
-// Writer identifies who is writing an attachment's status.
+// Writer identifies who is writing an attachment's claims.
 type Writer struct {
 	// Core is set for galactic's own controllers and node authority.
 	Core bool
 	// Provider is the provider name a provider's identity resolves to.
 	Provider string
-}
-
-// Condition types on an attachment. The core writes admission, allocation and
-// programming; the provider writes only its own readiness; only the core
-// combines them into publication.
-const (
-	ConditionAdmitted   = "Admitted"
-	ConditionAllocated  = "Allocated"
-	ConditionProgrammed = "Programmed"
-	ConditionReady      = "Ready"
-	ConditionPublished  = "Published"
-)
-
-// MaySetCondition reports whether w may set condition cond on an attachment
-// bound to provider.
-func MaySetCondition(w Writer, provider, cond string) bool {
-	if w.Core {
-		return cond != ConditionReady
-	}
-	return cond == ConditionReady && w.Provider != "" && w.Provider == provider
 }
 
 // MayWriteClaim reports whether w may write a claim or route candidate for an

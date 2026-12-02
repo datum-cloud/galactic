@@ -1357,6 +1357,21 @@ tasks:
     cmds:
       - EDGE_CONFORMANCE_KUBECONFIG={{.ROOT_DIR}}/dfw.kubeconfig go test -count=1 -v -timeout 60m -run '^TestMASQUEService$' ./tests/edgeconformance/
 
+  # Not part of verify: it deploys the shipped MASQUE service like
+  # verify:masque-service, but through resources/masque-service/provider-managed:
+  # two provider instances, one on each dfw edge node, serving two
+  # MASQUEEndpoint hostnames on one listener (#1577). It covers per-hostname
+  # certificates and grants over HTTP/3 and HTTP/2, two VPCs on one HTTP/3
+  # connection, per-instance status, certificate rotation and endpoint
+  # disable, and removes everything it created. Needs the images
+  # verify:masque-service needs and the galactic CRDs deploy:traffic-policy
+  # installs. Results land in bin/edge-conformance/.
+  "verify:masque-endpoints":
+    desc: Run managed MASQUEEndpoint serving on two provider instances against dfw's gVPC workloads
+    dir: ../..
+    cmds:
+      - EDGE_CONFORMANCE_KUBECONFIG={{.ROOT_DIR}}/dfw.kubeconfig go test -count=1 -v -timeout 40m -run '^TestMASQUEManagedEndpoints$' ./tests/edgeconformance/
+
   # Not part of verify: Phase 5 of docs/designs/edge-public-listener.md
   # (#1512). It deploys the shipped MASQUE service like verify:masque-service,
   # but through resources/masque-service/provider-listener, so clients reach
