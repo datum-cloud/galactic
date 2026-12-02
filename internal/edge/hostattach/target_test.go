@@ -341,7 +341,14 @@ func TestTargetProvisioner(t *testing.T) {
 			}
 			t.Logf("delete the consumer pod within %v", d)
 			deadline := time.Now().Add(d)
-			for pod.Verify() == nil {
+			for {
+				err := pod.Verify()
+				if errors.Is(err, ErrNamespaceReplaced) {
+					break
+				}
+				if err != nil {
+					t.Fatalf("verify the consumer pod while waiting for its replacement: %v", err)
+				}
 				if time.Now().After(deadline) {
 					t.Fatal("the consumer pod was not replaced")
 				}
@@ -378,9 +385,14 @@ func setupTargetVRF(t *testing.T, pod *Namespace) {
 		} else if len(left) > 0 {
 			t.Errorf("teardown left on the node: %s", strings.Join(left, "; "))
 		}
-		if err := pod.Verify(); err != nil {
+		switch err := pod.Verify(); {
+		case errors.Is(err, ErrNamespaceReplaced):
 			// A replaced sandbox's devices are not Release's to remove.
 			t.Logf("not checking the pod after teardown: %v", err)
+			return
+		case err != nil:
+			// Any other failure would leave the pod unchecked.
+			t.Errorf("verify the pod after teardown: %v", err)
 			return
 		}
 		if err := pod.do(func() error {
