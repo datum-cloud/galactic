@@ -268,6 +268,10 @@ func Watch(ctx context.Context, program *ebpf.Program, initial []string, w *Watc
 	current := toSet(initial)
 	order := slices.Clone(initial)
 	w.publish(initial)
+	// UplinkIndexes accepts what this loop keeps attached, held interfaces
+	// included, and only while it runs.
+	setWatchedUplinks(order)
+	defer setWatchedUplinks(nil)
 
 	// missingSince records when each attached interface left the resolved set.
 	missingSince := make(map[string]time.Time)
@@ -361,10 +365,11 @@ func Watch(ctx context.Context, program *ebpf.Program, initial []string, w *Watc
 			w.publish(order)
 			resetHoldTimer(expiry)
 			// The uplink set just moved, or a link/route event says it may
-			// have. Drop the cached ifindexes so an egress route resolved
-			// right after an interface appears is judged against the new set
-			// rather than waiting out the TTL.
-			InvalidateUplinkIndexes()
+			// have. Record it, which also drops the cached ifindexes, so an
+			// egress route resolved right after an interface appears or is
+			// held is judged against the new set rather than waiting out the
+			// TTL.
+			setWatchedUplinks(order)
 			onReconcileDone()
 		}
 	}

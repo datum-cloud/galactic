@@ -906,6 +906,58 @@ func TestWatch_HoldsFabricBondThroughRouteWithdrawal(t *testing.T) {
 	}
 }
 
+// TestWatch_HeldUplinkStaysAnEgressLink reproduces #1570 through the loop: while
+// bond1 is held through a route withdrawal, UplinkIndexes still accepts it,
+// though ResolveInterfaces no longer names it. Once the loop exits, it does
+// not.
+func TestWatch_HeldUplinkStaysAnEgressLink(t *testing.T) {
+	withWatchTestDefaults(t)
+	detachHoldDown = time.Minute
+
+	// ResolveInterfaces, which UplinkIndexes calls directly, names only bond0,
+	// as it does while bond1's BGP routes are being reinstalled.
+	stubUplinkLinks(t, primaryUplink, map[string]int{primaryUplink: 1002, lateUplink: 1016})
+
+	trigger := make(chan struct{}, 1)
+	routeSubscribeFn = stubRouteSubscribe(trigger)
+	resolveInterfacesFn = func() ([]string, error) { return []string{primaryUplink}, nil }
+	reconcileFn = func(_ *ebpf.Program, _, next map[string]struct{}) map[string]struct{} { return next }
+	reconciled := make(chan struct{}, 1)
+	onReconcileDone = func() { reconciled <- struct{}{} }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Watch(ctx, &ebpf.Program{}, []string{primaryUplink, lateUplink}, newWatcher()) }()
+
+	trigger <- struct{}{}
+	select {
+	case <-reconciled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watch loop never re-evaluated")
+	}
+
+	got, err := UplinkIndexes()
+	if err != nil {
+		t.Fatalf("UplinkIndexes() during the hold-down = %v, want success", err)
+	}
+	if _, ok := got[1016]; !ok {
+		t.Errorf("UplinkIndexes() during the hold-down = %v, want the held bond1 (ifindex 1016)", got)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	got, err = UplinkIndexes()
+	if err != nil {
+		t.Fatalf("UplinkIndexes() after the loop exited = %v, want success", err)
+	}
+	if _, ok := got[1016]; ok {
+		t.Errorf("UplinkIndexes() after the loop exited = %v, want bond1 gone", got)
+	}
+}
+
 // TestWatch_DetachesWhenHoldDownEnds covers an uplink that really stops
 // carrying fabric routes: once the hold-down passes it is detached, with no
 // further netlink event to prompt the re-evaluation.
