@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -187,9 +188,15 @@ func (r *ServiceVIPBindingReconciler) Reconcile(ctx context.Context, req ctrl.Re
 }
 
 // reconcileBind applies binding's desired bind and translation state and records
-// the outcome on the Bound condition. The status update happens whether or not
-// the bind succeeded, and the error is returned afterward so controller-runtime
+// the outcome on the Bound condition. The status is written whether or not the
+// bind succeeded, and the error is returned afterward so controller-runtime
 // requeues.
+//
+// The status is written only when it changes, as a merge patch without a
+// resourceVersion. BackendHealthReconciler patches status.health on every
+// fail-closed probe, so an optimistic-lock update from the cached copy would
+// keep failing with a conflict. The patch carries only the fields this
+// reconciler owns, so it never overwrites status.health.
 func (r *ServiceVIPBindingReconciler) reconcileBind(ctx context.Context, binding *bgpv1alpha1.ServiceVIPBinding) error {
 	bindErr := r.applyBind(ctx, binding)
 
@@ -216,8 +223,10 @@ func (r *ServiceVIPBindingReconciler) reconcileBind(ctx context.Context, binding
 	}
 	setBindingCondition(bindingCopy, cond)
 	bindingCopy.Status.ObservedGeneration = binding.Generation
-	if err := r.Status().Update(ctx, bindingCopy); err != nil {
-		return fmt.Errorf("update ServiceVIPBinding %s/%s status: %w", binding.Namespace, binding.Name, err)
+	if !equality.Semantic.DeepEqual(binding.Status, bindingCopy.Status) {
+		if err := r.Status().Patch(ctx, bindingCopy, client.MergeFrom(binding)); err != nil {
+			return fmt.Errorf("patch ServiceVIPBinding %s/%s status: %w", binding.Namespace, binding.Name, err)
+		}
 	}
 
 	if bindErr != nil {
@@ -945,14 +954,39 @@ func vrfInstanceTargetsRouter(vrf *bgpv1alpha1.BGPVRFInstance, router *bgpv1alph
 func (r *ServiceVIPBindingReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.APIReader = mgr.GetAPIReader()
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&bgpv1alpha1.ServiceVIPBinding{}).
+		For(&bgpv1alpha1.ServiceVIPBinding{}, builder.WithPredicates(bindingChangePredicate())).
 		Watches(&bgpv1alpha1.NetworkService{}, handler.EnqueueRequestsFromMapFunc(r.bindingAuthorityRequests)).
 		Watches(&bgpv1alpha1.NetworkServiceAddress{}, handler.EnqueueRequestsFromMapFunc(r.bindingAuthorityRequests)).
-		Watches(&bgpv1alpha1.ServiceVIPBinding{}, handler.EnqueueRequestsFromMapFunc(r.nodePeerRequests)).
+		Watches(&bgpv1alpha1.ServiceVIPBinding{}, handler.EnqueueRequestsFromMapFunc(r.nodePeerRequests),
+			builder.WithPredicates(bindingChangePredicate())).
 		Watches(&bgpv1alpha1.BGPAdvertisement{}, handler.EnqueueRequestsFromMapFunc(r.advertisementRequests),
 			builder.WithPredicates(bindingAdvertisementPredicate())).
 		Named("servicevipbinding").
 		Complete(r)
+}
+
+// bindingChangePredicate drops ServiceVIPBinding updates that change only the
+// status. The reconciler and its peers read only the spec and metadata, and
+// BackendHealthReconciler patches status.health on every fail-closed probe, so
+// passing those updates would re-run this binding and every peer on the node
+// once per probe. An update passes when the generation, labels, annotations,
+// finalizers or deletion timestamp change, and a resync, which repeats the same
+// resourceVersion, passes so the periodic re-check of the datapath still runs.
+func bindingChangePredicate() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			if e.ObjectOld == nil || e.ObjectNew == nil {
+				return true
+			}
+			oldObj, newObj := e.ObjectOld, e.ObjectNew
+			return oldObj.GetResourceVersion() == newObj.GetResourceVersion() ||
+				oldObj.GetGeneration() != newObj.GetGeneration() ||
+				!reflect.DeepEqual(oldObj.GetLabels(), newObj.GetLabels()) ||
+				!reflect.DeepEqual(oldObj.GetAnnotations(), newObj.GetAnnotations()) ||
+				!reflect.DeepEqual(oldObj.GetFinalizers(), newObj.GetFinalizers()) ||
+				!oldObj.GetDeletionTimestamp().Equal(newObj.GetDeletionTimestamp())
+		},
+	}
 }
 
 // bindingAdvertisementPredicate passes BGPAdvertisement events that can change
