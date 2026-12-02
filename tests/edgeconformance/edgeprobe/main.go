@@ -25,6 +25,9 @@
 //	edgeprobe rib -socket path -prefix p -interval 200ms -duration 30s
 //	    counts a galactic-router's EVPN routes for p through its GoBGP API
 //	    socket on every poll and prints each change: {"t","paths"} (see rib)
+//	edgeprobe tcpsink -listen [addr]:port -timeout 1m
+//	    accepts one TCP connection and prints how many bytes it carried:
+//	    {"t","listening"}, then {"t","from","bytes"} (see tcpSink)
 package main
 
 import (
@@ -47,7 +50,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: edgeprobe send|sniff|connectip|egresskind|rib [flags]")
+		fmt.Fprintln(os.Stderr, "usage: edgeprobe send|sniff|connectip|egresskind|rib|tcpsink [flags]")
 		os.Exit(2)
 	}
 	var err error
@@ -62,6 +65,8 @@ func main() {
 		err = egressKind(os.Args[2:])
 	case "rib":
 		err = rib(os.Args[2:])
+	case "tcpsink":
+		err = tcpSink(os.Args[2:])
 	default:
 		err = fmt.Errorf("unknown command %q", os.Args[1])
 	}

@@ -216,7 +216,7 @@ Listener attachments use the `PublicService` traffic policy path in both directi
 
 The node agent marks a listener attachment's host link in `edge_listener_link_table` when the attachment's `EdgeService` grants `PublicListener`, or cannot be found, and clears the mark when the grant goes or the link is removed. A marked link's packet leaves only as a VIP reply through the node's public uplink, or as link-scope traffic such as the link's own Neighbor Discovery. `usid_egress` drops everything else, including Neighbor Discovery to a global address, multicast beyond link scope, a VIP reply on a node whose uplink is not configured, and any packet from a marked link whose datapath rows are missing, and counts it as `galactic_usid_drops_total{reason="listener_unmatched_egress"}`. The drop does not depend on the ingress VRF's routes. A datapath that predates the map leaves a listener attachment unprogrammed rather than unconfined, so the uSID datapath rolls out before `galactic-edge`.
 
-ICMPv6 errors a listener sends about a VIP flow, such as Packet Too Big, match no translation row and are dropped for now. Translating them so they leave from the VIP is [#1519](https://github.com/datum-cloud/galactic/issues/1519).
+An ICMPv6 error a listener sends about a VIP flow, such as Packet Too Big or Port Unreachable, leaves like a reply ([#1519](https://github.com/datum-cloud/galactic/issues/1519)). `usid_egress` matches it through the packet it quotes: that packet's destination must be the link's own address and its source the error's destination, and the row is the one the listener's replies from that address and port take. For an IPv6 VIP, the error's source and the quote's destination and port become the VIP's. For an IPv4 VIP, the error becomes ICMPv4 as RFC 7915 section 5.2 specifies, and its quote the IPv4 packet the client sent the VIP. A Packet Too Big becomes Fragmentation Needed with the MTU lowered by 20, never below 68. Every checksum is updated. An error that matches no row, matches another link's row, quotes too little to carry ports, or that RFC 7915 does not translate is dropped as `listener_unmatched_egress`.
 
 ### Implementation phases
 
@@ -306,6 +306,7 @@ Each listener has up to 16 ports and two addresses, and each port is one `Networ
 - 2026-11-28: Phase 2 core controllers implemented ([#1509](https://github.com/datum-cloud/galactic/issues/1509)).
 - 2026-11-28: Phase 3 added the unmatched-egress drop on listener host links ([#1510](https://github.com/datum-cloud/galactic/issues/1510)).
 - 2026-11-30: Phase 5 served MASQUE from listener attachments and replaced its Service with the public listener ([#1512](https://github.com/datum-cloud/galactic/issues/1512)).
+- 2026-12-01: listener ICMPv6 errors about VIP flows leave from the VIP, translated to ICMPv4 for an IPv4 VIP ([#1519](https://github.com/datum-cloud/galactic/issues/1519)).
 
 ## Drawbacks
 
