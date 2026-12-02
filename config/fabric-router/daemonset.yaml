@@ -219,8 +219,11 @@ spec:
         # raises RestartRequired instead.
         #
         # Every 30s it also hard-resets any IPv6 session announcing an
-        # IPv4-mapped next hop, at most once per session per 10 minutes, and
-        # raises a MappedNextHopReset event on this pod. --detect-only keeps
+        # IPv4-mapped next hop, and any session to a directly connected peer
+        # that bgpd bound to no interface because it came up before zebra had
+        # sent bgpd the interface. It resets each session at most once per 10
+        # minutes, and raises a MappedNextHopReset or UnboundSessionReset
+        # event on this pod. --detect-only keeps
         # the check's metrics without the resets. It also counts BGP routes
         # zebra has not installed and the node's lo addresses zebra holds no
         # connected route for; it reads lo over netlink, so it depends on

@@ -175,6 +175,24 @@ spec:
               {{ $labels.peer }} for 15 minutes, despite the agent's resets. Receiving routers cannot install these
               routes, so other sites lose their routes to this node's locators and NAT shards. The agent's
               MappedNextHopReset events on the pod show each reset.
+        # The agent hard-resets an unbound session at most once per 10
+        # minutes, so 15 minutes means at least one reset did not bind it, or
+        # the agent runs with --detect-only.
+        - alert: FabricBGPUnboundSession
+          expr: fabric_router_bgp_unbound_session{job="fabric-config-agent"} == 1
+          for: 15m
+          labels:
+            severity: critical
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $labels.node }}'s session to {{ $labels.peer }} is bound to no interface"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricbgpunboundsession"
+            description: >-
+              fabric-router on {{ $labels.node }} has held its session to the directly connected peer
+              {{ $labels.peer }} bound to no interface (FRR's non shared network) for 15 minutes, despite the
+              agent's resets. The session accepts no routes from the peer, so this node loses every route it
+              learns there. The agent's UnboundSessionReset events on the pod show each reset.
         # A BGP route that loses to an installed connected or static route is
         # not counted, so this fires only for prefixes nothing routes.
         - alert: FabricBGPRoutesNotInstalled

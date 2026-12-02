@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/netip"
 	"os/exec"
 	"strings"
 )
@@ -59,10 +60,23 @@ func (e ExecFRR) ConnectedRoutes(ctx context.Context, afi string) ([]byte, error
 	return output(ctx, e.Vtysh, "-c", "show "+afi+" route connected json")
 }
 
-// ResetNeighbor runs `clear bgp ipv6 <neighbor>` through vtysh, a hard reset
-// that tears the session down and recomputes its next hop when it comes back.
+// ResetNeighbor runs `clear bgp <afi> <neighbor>` through vtysh, a hard reset
+// that tears the session down and recomputes its next hop and interface
+// binding when it comes back.
 func (e ExecFRR) ResetNeighbor(ctx context.Context, neighbor string) error {
-	return run(ctx, e.Vtysh, "-c", "clear bgp ipv6 "+neighbor)
+	return run(ctx, e.Vtysh, "-c", resetCommand(neighbor))
+}
+
+// resetCommand returns the vtysh command that hard-resets the session to
+// neighbor. Given an address family, FRR clears only peers active in that
+// family and silently skips the rest, so an IPv4 neighbor, active in ipv4
+// unicast, is cleared under ipv4. Any other neighbor, an IPv6 address or an
+// interface name, is cleared under ipv6.
+func resetCommand(neighbor string) string {
+	if addr, err := netip.ParseAddr(neighbor); err == nil && addr.Unmap().Is4() {
+		return "clear bgp ipv4 " + neighbor
+	}
+	return "clear bgp ipv6 " + neighbor
 }
 
 // run executes name with args and returns an error including its combined
