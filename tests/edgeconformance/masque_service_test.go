@@ -823,10 +823,20 @@ type metric struct {
 // scrape reads pod's /metrics from its node.
 func (s *service) scrape(t *testing.T, pod *corev1.Pod) []metric {
 	t.Helper()
+	ms, err := scrapePod(pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ms
+}
+
+// scrapePod reads pod's /metrics from its node, for a caller that can carry
+// on without them.
+func scrapePod(pod *corev1.Pod) ([]metric, error) {
 	out, err := nodeExec(pod.Spec.NodeName, "curl", "-sf", "--max-time", "5",
 		"http://["+pod.Status.PodIP+"]:"+strconv.Itoa(svcHealthPort)+"/metrics")
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
 	var ms []metric
 	for _, line := range strings.Split(out, "\n") {
@@ -848,7 +858,7 @@ func (s *service) scrape(t *testing.T, pod *corev1.Pod) []metric {
 		}
 		ms = append(ms, m)
 	}
-	return ms
+	return ms, nil
 }
 
 // splitLabels splits a label set at the commas between its pairs.

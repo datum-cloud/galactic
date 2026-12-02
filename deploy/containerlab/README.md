@@ -563,6 +563,7 @@ task deploy
 | `verify:traffic-policy`          | Every binding installed; each path forwards what it grants and drops, and counts, what it does not                                          |
 | `verify:masque-service`          | Run the shipped MASQUE service and grant authority against dfw's gVPC workloads (about 20 min; restarts dfw-worker2; not in `verify`)       |
 | `verify:masque-listener`         | Reach the shipped MASQUE service through dfw's public listener from remote-host (needs gateway local delivery; not in `verify`)             |
+| `verify:listener-failover`       | Prove the public listener's failover with two MASQUE instances on dfw (takes a dfw edge node off the fabric; not in `verify`)               |
 | `verify:masque-endpoints`        | Serve two managed MASQUEEndpoint hostnames on two provider instances: certificates, grants, rotation and disable (not in `verify`)          |
 | `deploy:looking-glass`           | Enable the Looking Glass service on dfw in the documented order (restarts dfw's FRR twice); issue its test certificates                     |
 | `verify:looking-glass`           | Qualify the Looking Glass service on dfw with the independent client, with faults (about 45 min; not in `verify`)                           |
