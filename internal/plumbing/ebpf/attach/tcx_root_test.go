@@ -254,8 +254,9 @@ func TestAttach_RestartUpdatesPinnedLink(t *testing.T) {
 }
 
 // TestAttach_MovesAheadOfForeignHeadTCXLink covers another program's tcx link
-// put at the head after ours. The next attach puts usid_ingress back at the
-// head and leaves the other program attached.
+// put at the head after ours. Until the next attach puts usid_ingress back at
+// the head, leaving the other program attached, the gateway's delivery check
+// fails while the CNI health check still passes.
 func TestAttach_MovesAheadOfForeignHeadTCXLink(t *testing.T) {
 	f := newTCXRootFixture(t, "usidtcx2")
 	ours := programID(t, f.objs.UsidIngress)
@@ -286,6 +287,12 @@ func TestAttach_MovesAheadOfForeignHeadTCXLink(t *testing.T) {
 
 		if !ingressLinkMisplaced(f.iface) {
 			return errors.New("ingressLinkMisplaced() = false with a foreign link ahead of ours")
+		}
+		if IngressAttachedTo(f.iface) == nil {
+			return errors.New("IngressAttachedTo() = nil with a foreign link ahead of ours, want an error")
+		}
+		if err := Health(f.objs, []string{f.iface}); err != nil {
+			return fmt.Errorf("Health() with a foreign link ahead of ours = %w, want nil: still attached", err)
 		}
 		if err := Attach(f.objs.UsidIngress, []string{f.iface}); err != nil {
 			return fmt.Errorf("re-attach: %w", err)

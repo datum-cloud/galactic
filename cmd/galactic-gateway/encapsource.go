@@ -181,18 +181,19 @@ func encapSourceIsNodeLocator(
 	return true
 }
 
-// usidIngressAttached reports whether usid_ingress is attached on iface, the
-// public interface edge_lb runs on, where a flow for a backend on this node
-// is handed up. Without it the packet meets the discard route for the node's
-// own locator, so the gateway must not report LocalDelivery. A failure is
-// logged at debug level: it is asked on every status write and is expected
-// until galactic-cni attaches.
+// usidIngressAttached reports whether usid_ingress receives the traffic on
+// iface, the public interface edge_lb runs on, where a flow for a backend on
+// this node is handed up. Attached behind another tcx program is not enough.
+// Without it the packet meets the discard route for the node's own locator,
+// so the gateway must not report LocalDelivery. A failure is logged at debug
+// level: it is asked on every status write and is expected until galactic-cni
+// attaches, or moves its link back to the head of the chain.
 func usidIngressAttached(iface string) bool {
 	if iface == "" {
 		return false
 	}
 	if err := attach.IngressAttachedTo(iface); err != nil {
-		slog.Debug("Not delivering to backends on this node: usid_ingress is not attached to the public interface",
+		slog.Debug("Not delivering to backends on this node: usid_ingress does not receive the public interface's traffic",
 			"interface", iface, "error", err)
 		return false
 	}

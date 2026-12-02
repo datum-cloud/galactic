@@ -401,30 +401,38 @@ func detachIngressLink(name string) error {
 // tcxIngressAttached reports whether name's pinned tcx link is on the tcx
 // ingress chain of the interface with ifindex.
 func tcxIngressAttached(name string, ifindex int) (bool, error) {
-	path, err := ingressLinkPath(name)
-	if err != nil {
+	id, ok, err := pinnedIngressLinkID(name, ifindex)
+	if err != nil || !ok {
 		return false, err
-	}
-	l, err := loadIngressLinkFn(path)
-	if errors.Is(err, errNoIngressLink) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("load pinned tcx link: %w", err)
-	}
-	defer l.Close() //nolint:errcheck // the pin holds the link
-	id, idx, err := l.target()
-	if err != nil {
-		return false, fmt.Errorf("read tcx link: %w", err)
-	}
-	if idx != ifindex {
-		return false, nil
 	}
 	ids, err := tcxIngressLinkIDsFn(ifindex)
 	if err != nil {
 		return false, fmt.Errorf("query tcx ingress chain: %w", err)
 	}
 	return slices.Contains(ids, id), nil
+}
+
+// pinnedIngressLinkID returns the ID of the tcx link pinned for name. It
+// reports false when no link is pinned, or the pinned one targets an interface
+// other than ifindex.
+func pinnedIngressLinkID(name string, ifindex int) (link.ID, bool, error) {
+	path, err := ingressLinkPath(name)
+	if err != nil {
+		return 0, false, err
+	}
+	l, err := loadIngressLinkFn(path)
+	if errors.Is(err, errNoIngressLink) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("load pinned tcx link: %w", err)
+	}
+	defer l.Close() //nolint:errcheck // the pin holds the link
+	id, idx, err := l.target()
+	if err != nil {
+		return 0, false, fmt.Errorf("read tcx link: %w", err)
+	}
+	return id, idx == ifindex, nil
 }
 
 // ingressLinkMisplaced reports whether name carries this package's tcx link

@@ -122,19 +122,19 @@ func newFakeChain(t *testing.T) *fakeChain {
 	return c
 }
 
-// addForeign puts another program's link at the tail of ifindex's chain, as
-// Cilium attaches its own.
-func (c *fakeChain) addForeign(ifindex int) link.ID {
+// addForeign puts another program's link at the tail of the test interface's
+// chain, as Cilium attaches its own.
+func (c *fakeChain) addForeign() link.ID {
 	c.nextID++
-	c.chain[ifindex] = append(c.chain[ifindex], c.nextID)
+	c.chain[tcxTestIfindex] = append(c.chain[tcxTestIfindex], c.nextID)
 	return c.nextID
 }
 
-// addForeignAtHead puts another program's link at the head of ifindex's
-// chain, ahead of ours.
-func (c *fakeChain) addForeignAtHead(ifindex int) link.ID {
+// addForeignAtHead puts another program's link at the head of the test
+// interface's chain, ahead of ours.
+func (c *fakeChain) addForeignAtHead() link.ID {
 	c.nextID++
-	c.chain[ifindex] = append([]link.ID{c.nextID}, c.chain[ifindex]...)
+	c.chain[tcxTestIfindex] = append([]link.ID{c.nextID}, c.chain[tcxTestIfindex]...)
 	return c.nextID
 }
 
@@ -219,7 +219,7 @@ func TestAttachIngressTCX_UpgradesClassicFilter(t *testing.T) {
 	c := newFakeChain(t)
 	ff := &fakeFilters{filters: []netlink.Filter{&netlink.BpfFilter{Name: filterName}}}
 	installFakeFilters(t, ff, tcxTestIface())
-	foreign := c.addForeign(tcxTestIfindex)
+	foreign := c.addForeign()
 
 	if err := attachIngressTCX(&ebpf.Program{}, testIfaceEth0); err != nil {
 		t.Fatalf("attachIngressTCX() = %v", err)
@@ -244,7 +244,7 @@ func TestAttachIngressTCX_UpdatesPinnedLinkInPlace(t *testing.T) {
 		t.Fatalf("first attach: %v", err)
 	}
 	first := c.pinned()
-	c.addForeign(tcxTestIfindex)
+	c.addForeign()
 
 	next := &ebpf.Program{}
 	if err := attachIngressTCX(next, testIfaceEth0); err != nil {
@@ -271,7 +271,7 @@ func TestAttachIngressTCX_MovesLinkAheadOfForeignHeadLink(t *testing.T) {
 		t.Fatalf("first attach: %v", err)
 	}
 	old := c.pinned()
-	foreign := c.addForeignAtHead(tcxTestIfindex)
+	foreign := c.addForeignAtHead()
 
 	if !ingressLinkMisplaced(testIfaceEth0) {
 		t.Fatal("ingressLinkMisplaced() = false with a foreign link ahead of ours")
@@ -308,7 +308,7 @@ func TestAttachIngressTCX_KeepsClassicFilterWhenMoveFails(t *testing.T) {
 	if err := attachIngressTCX(&ebpf.Program{}, testIfaceEth0); err != nil {
 		t.Fatalf("first attach: %v", err)
 	}
-	c.addForeignAtHead(tcxTestIfindex)
+	c.addForeignAtHead()
 
 	attachTCXIngressFn = func(*ebpf.Program, int) (ingressLink, error) {
 		return nil, errors.New("attach refused")
@@ -453,6 +453,69 @@ func TestCheckAttachedOne_TCX(t *testing.T) {
 	err := checkAttachedOne(testIfaceEth0)
 	if err == nil || !strings.Contains(err.Error(), "not attached") {
 		t.Errorf("checkAttachedOne() with the link off the chain = %v, want a not-attached error", err)
+	}
+}
+
+// TestCheckReceivesOne_RequiresHeadOfChain covers the gateway's delivery
+// check: usid_ingress counts as receiving traffic only when nothing runs ahead
+// of it, so a link behind another program's head link fails until the
+// reconcile moves it back, and so does a classic filter behind any tcx link.
+func TestCheckReceivesOne_RequiresHeadOfChain(t *testing.T) {
+	c := newFakeChain(t)
+	ff := &fakeFilters{}
+	installFakeFilters(t, ff, tcxTestIface())
+	if err := attachIngressTCX(&ebpf.Program{}, testIfaceEth0); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	c.addForeign() // Cilium, at the tail
+
+	if err := checkReceivesOne(testIfaceEth0); err != nil {
+		t.Errorf("checkReceivesOne() at the head = %v, want nil", err)
+	}
+
+	c.addForeignAtHead()
+	err := checkReceivesOne(testIfaceEth0)
+	if err == nil || !strings.Contains(err.Error(), "run ahead of it") {
+		t.Errorf("checkReceivesOne() behind a foreign head link = %v, want a run-ahead error", err)
+	}
+	if err := checkAttachedOne(testIfaceEth0); err != nil {
+		t.Errorf("checkAttachedOne() behind a foreign head link = %v, want nil: the CNI is still attached", err)
+	}
+
+	if err := attachIngressTCX(&ebpf.Program{}, testIfaceEth0); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if err := checkReceivesOne(testIfaceEth0); err != nil {
+		t.Errorf("checkReceivesOne() after the reconcile moved the link back = %v, want nil", err)
+	}
+}
+
+// TestCheckReceivesOne_ClassicFilter covers the classic filter: it receives
+// traffic with no tcx chain, or no tcx at all, and not behind a tcx link.
+func TestCheckReceivesOne_ClassicFilter(t *testing.T) {
+	c := newFakeChain(t)
+	ff := &fakeFilters{filters: []netlink.Filter{&netlink.BpfFilter{Name: filterName}}}
+	installFakeFilters(t, ff, tcxTestIface())
+
+	if err := checkReceivesOne(testIfaceEth0); err != nil {
+		t.Errorf("checkReceivesOne() with an empty tcx chain = %v, want nil", err)
+	}
+
+	c.addForeign()
+	err := checkReceivesOne(testIfaceEth0)
+	if err == nil || !strings.Contains(err.Error(), "classic tc filter") {
+		t.Errorf("checkReceivesOne() behind a tcx link = %v, want a classic-filter error", err)
+	}
+
+	tcxIngressLinkIDsFn = func(int) ([]link.ID, error) { return nil, ebpf.ErrNotSupported }
+	if err := checkReceivesOne(testIfaceEth0); err != nil {
+		t.Errorf("checkReceivesOne() without tcx = %v, want nil", err)
+	}
+
+	ff.filters = nil
+	err = checkReceivesOne(testIfaceEth0)
+	if err == nil || !strings.Contains(err.Error(), "not attached") {
+		t.Errorf("checkReceivesOne() with nothing attached = %v, want a not-attached error", err)
 	}
 }
 
