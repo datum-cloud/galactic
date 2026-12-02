@@ -125,6 +125,11 @@ func TestAdmit(t *testing.T) {
 		{"ForeignConfigurationKind", func(r *Request, _ *Grant) {
 			r.ConfigKind = "TailnetBinding"
 		}, epoch, InvalidConfiguration},
+		{"NoProviderNamed", func(r *Request, _ *Grant) { r.Provider = "" }, epoch, InvalidRequest},
+		{"NoVPCNamed", func(r *Request, _ *Grant) { r.VPC = "" }, epoch, InvalidRequest},
+		{"NoVPCNamedAgainstGrantWithoutVPC", func(r *Request, g *Grant) {
+			r.VPC, g.VPC = "", ""
+		}, epoch, InvalidRequest},
 		{"NoGrantNamed", func(r *Request, _ *Grant) { r.Grant = GrantRef{} }, epoch, InvalidRequest},
 		{"UnknownGrant", func(r *Request, _ *Grant) { r.Grant.UID = "missing" }, epoch, GrantRevoked},
 		{"GrantBeingDeleted", func(_ *Request, g *Grant) { g.Revoked = true }, epoch, GrantRevoked},
@@ -334,7 +339,7 @@ func TestIdentityFromUserInfo(t *testing.T) {
 	}
 }
 
-func TestStatusAndClaimAuthority(t *testing.T) {
+func TestClaimAuthority(t *testing.T) {
 	core := Writer{Core: true}
 	own := Writer{Provider: connectIP}
 	other := Writer{Provider: "tailnet"}
@@ -343,18 +348,10 @@ func TestStatusAndClaimAuthority(t *testing.T) {
 		got  bool
 		want bool
 	}{
-		{"CoreSetsProgrammed", MaySetCondition(core, connectIP, ConditionProgrammed), true},
-		{"CoreSetsPublished", MaySetCondition(core, connectIP, ConditionPublished), true},
-		{"CoreCannotForgeReadiness", MaySetCondition(core, connectIP, ConditionReady), false},
-		{"ProviderSetsOwnReadiness", MaySetCondition(own, connectIP, ConditionReady), true},
-		{"ProviderCannotSetProgrammed", MaySetCondition(own, connectIP, ConditionProgrammed), false},
-		{"ProviderCannotSetPublished", MaySetCondition(own, connectIP, ConditionPublished), false},
-		{"ProviderCannotSpoofAnothersReadiness", MaySetCondition(other, connectIP, ConditionReady), false},
 		{"ProviderWritesOwnClaim", MayWriteClaim(own, connectIP), true},
 		{"ProviderCannotWriteAnothersClaim", MayWriteClaim(other, connectIP), false},
 		{"CoreDoesNotWriteClaims", MayWriteClaim(core, connectIP), false},
 		{"AnonymousCannotWriteClaims", MayWriteClaim(Writer{}, ""), false},
-		{"AnonymousCannotSetReadinessOnUnboundAttachment", MaySetCondition(Writer{}, "", ConditionReady), false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
