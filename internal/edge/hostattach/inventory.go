@@ -5,6 +5,7 @@
 package hostattach
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -204,29 +205,50 @@ func extraAddrs(h *netlink.Handle, link netlink.Link, own []netip.Addr) ([]netli
 	return extras, nil
 }
 
-// pruneAddrs removes the addresses extraAddrs finds on link.
+// pruneAddrs removes the addresses extraAddrs finds on link. Its error is
+// fail-closed: a stray address may still be on the link.
 func pruneAddrs(h *netlink.Handle, link netlink.Link, own []netip.Addr) error {
 	extras, err := extraAddrs(h, link, own)
 	if err != nil {
-		return err
+		return failClosed(err)
 	}
 	for _, a := range extras {
 		if err := h.AddrDel(link, &a); err != nil {
-			return fmt.Errorf("hostattach: remove stray address %s from %q: %w", a.IPNet, link.Attrs().Name, err)
+			return failClosed(fmt.Errorf("hostattach: remove stray address %s from %q: %w",
+				a.IPNet, link.Attrs().Name, err))
 		}
 	}
 	return nil
 }
 
+// pruneRoutes removes the routes extraRoutes finds through index. Its error
+// is fail-closed: a stray route may still be in the table.
 func pruneRoutes(h *netlink.Handle, index int, table uint32, want []installed, kernel []netip.Prefix) error {
 	extras, err := extraRoutes(h, index, table, want, kernel)
 	if err != nil {
-		return err
+		return failClosed(err)
 	}
 	for _, r := range extras {
-		if err := h.RouteDel(&r); err != nil {
-			return fmt.Errorf("hostattach: remove stale route %s: %w", r.Dst, err)
+		if err := deleteRoute(h, &r); err != nil {
+			return failClosed(fmt.Errorf("hostattach: remove stale route %s: %w", r.Dst, err))
 		}
 	}
 	return nil
+}
+
+// deleteRoute removes r; a variable so a test can make a prune fail.
+var deleteRoute = func(h *netlink.Handle, r *netlink.Route) error { return h.RouteDel(r) }
+
+// failClosedError marks a failed step after which an attachment's host link
+// must not carry traffic, even if it was up when the call began.
+type failClosedError struct{ error }
+
+func (e failClosedError) Unwrap() error { return e.error }
+
+func failClosed(err error) error { return failClosedError{err} }
+
+// isFailClosed reports whether err, or an error it wraps, is fail-closed.
+func isFailClosed(err error) bool {
+	var fc failClosedError
+	return errors.As(err, &fc)
 }

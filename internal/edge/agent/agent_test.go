@@ -409,6 +409,158 @@ func TestPartialProvisionRecovers(t *testing.T) {
 	}
 }
 
+// TestFailedRepairLinkState fails a pass's repair of a programmed
+// attachment. The attachment leaves Programmed with the step's reason and
+// error, and keeps its host link, with the same ifindex and datapath rows. A
+// failed host-state step leaves the link up. A failed datapath registration
+// takes it down, so it carries nothing its traffic policy has not checked.
+// The next pass without the fault programs it again, with the link up.
+func TestFailedRepairLinkState(t *testing.T) {
+	f := newFixture(t)
+	a := f.agent()
+	podPath := f.pod(pod1UID)
+	att := f.attach("p", attP, pod1UID, vpcA, addr, true)
+	spec, err := desired(att, mtu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.reconcile(a)
+	f.programmed("p")
+	index := f.hostLink("p").Attrs().Index
+
+	for _, tc := range []struct {
+		name    string
+		inject  func()
+		reason  string
+		message string
+		wantUp  bool
+		recover func()
+	}{
+		{
+			name:    "RegisterFails",
+			inject:  func() { f.dp.failRegister = errors.New("datapath maps unavailable") },
+			reason:  ReasonDatapathFailed,
+			message: "datapath maps unavailable",
+			wantUp:  false,
+			recover: func() { f.dp.failRegister = nil },
+		},
+		{
+			name: "ForeignLinkAtTUNName",
+			inject: func() {
+				in(t, podPath, func() error {
+					tun, err := netlink.LinkByName(spec.TUN.Name)
+					if err != nil {
+						return err
+					}
+					if err := netlink.LinkDel(tun); err != nil {
+						return err
+					}
+					return netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: spec.TUN.Name}})
+				})
+			},
+			reason:  ReasonProvisionFailed,
+			message: "not a TUN",
+			wantUp:  true,
+			recover: func() {
+				in(t, podPath, func() error {
+					l, err := netlink.LinkByName(spec.TUN.Name)
+					if err != nil {
+						return err
+					}
+					return netlink.LinkDel(l)
+				})
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.inject()
+			f.reconcile(a)
+			c := f.condition("p", galacticv1alpha1.EdgeAttachmentProgrammed)
+			if c == nil || c.Status != metav1.ConditionFalse || c.Reason != tc.reason ||
+				!strings.Contains(c.Message, tc.message) {
+				t.Fatalf("Programmed after a failed repair = %+v, want False/%s naming %q", c, tc.reason, tc.message)
+			}
+			link := f.hostLink("p")
+			if link.Attrs().Index != index {
+				t.Fatalf("a failed repair replaced the host link: %d -> %d", index, link.Attrs().Index)
+			}
+			if up := link.Attrs().Flags&net.FlagUp != 0; up != tc.wantUp {
+				t.Fatalf("host link up after the failed repair = %t, want %t", up, tc.wantUp)
+			}
+			if _, ok := f.dp.table(index); !ok {
+				t.Fatal("a failed repair removed the live link's datapath rows")
+			}
+
+			tc.recover()
+			f.reconcile(a)
+			f.programmed("p")
+			link = f.hostLink("p")
+			if link.Attrs().Index != index {
+				t.Fatalf("repair replaced the host link: %d -> %d", index, link.Attrs().Index)
+			}
+			if link.Attrs().Flags&net.FlagUp == 0 {
+				t.Fatal("the host link is down after a clean pass")
+			}
+		})
+	}
+}
+
+// TestFailedRepairConfinesNewListener grants PublicListener to the service of
+// a programmed attachment in the same pass whose repair fails on an MTU the
+// kernel rejects. The link stays up, so the pass registers it as a
+// listener's before that step: it is never left up without the confinement
+// its service now requires.
+func TestFailedRepairConfinesNewListener(t *testing.T) {
+	const socketAccess = "SocketAccess"
+	f := newFixture(t)
+	ctx := context.Background()
+	svc := &galacticv1alpha1.EdgeService{
+		ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: edgeNS, UID: "33333333-0000-0000-0000-000000000003"},
+		Spec:       galacticv1alpha1.EdgeServiceSpec{Capabilities: []string{socketAccess}},
+	}
+	if err := f.client.Create(ctx, svc); err != nil {
+		t.Fatal(err)
+	}
+	a := f.agent()
+	f.pod(pod1UID)
+	f.attach("a", attA, pod1UID, vpcA, addr, false)
+	att := f.get("a")
+	att.Spec.ServiceRef = galacticv1alpha1.EdgeServiceReference{Namespace: edgeNS, Name: svc.Name, UID: string(svc.UID)}
+	if err := f.client.Update(ctx, att); err != nil {
+		t.Fatal(err)
+	}
+	f.reconcile(a)
+	f.programmed("a")
+	index := f.hostLink("a").Attrs().Index
+	if f.dp.listener(uint32(index)) {
+		t.Fatal("precondition: the link is registered as a listener's before its service grants it")
+	}
+
+	svc.Spec.Capabilities = []string{socketAccess, capabilityPublicListener}
+	if err := f.client.Update(ctx, svc); err != nil {
+		t.Fatal(err)
+	}
+	a.MTU = 70000
+	f.reconcile(a)
+	c := f.condition("a", galacticv1alpha1.EdgeAttachmentProgrammed)
+	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != ReasonProvisionFailed ||
+		!strings.Contains(c.Message, "MTU") {
+		t.Fatalf("Programmed after a rejected MTU = %+v, want False/%s naming the MTU", c, ReasonProvisionFailed)
+	}
+	link := f.hostLink("a")
+	if link.Attrs().Index != index || link.Attrs().Flags&net.FlagUp == 0 {
+		t.Fatalf("host link after the failed repair: index %d up %t, want index %d up",
+			link.Attrs().Index, link.Attrs().Flags&net.FlagUp != 0, index)
+	}
+	if !f.dp.listener(uint32(index)) {
+		t.Fatal("a failed repair left the link up without the listener mark its service now grants")
+	}
+
+	a.MTU = mtu
+	f.reconcile(a)
+	f.programmed("a")
+}
+
 // TestNamespaceReplacement replaces a pod's sandbox: the attachment moves to
 // the new namespace. A pod with no sandbox fails closed.
 func TestNamespaceReplacement(t *testing.T) {
