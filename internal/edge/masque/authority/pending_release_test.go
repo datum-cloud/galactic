@@ -6,6 +6,7 @@ package authority
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
@@ -19,6 +20,8 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/connectip"
@@ -67,12 +70,46 @@ func TestPendingReleaseResponse(t *testing.T) {
 	}
 }
 
+// TestReapFailureIsNotPendingRelease answers a delete the API server fails
+// as write_failed, without Retry-After, so the provider and its alert count
+// it as an authority failure rather than a routine release.
+func TestReapFailureIsNotPendingRelease(t *testing.T) {
+	f := newMetricFixture(t, testVPCID)
+	if code, _ := f.authorize(testPodA); code != http.StatusOK {
+		t.Fatalf("Authorize = %d, want 200", code)
+	}
+	f.auth.Client = interceptor.NewClient(f.auth.Client.(client.WithWatch), interceptor.Funcs{
+		Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
+			return errors.New("delete refused")
+		},
+	})
+	// Past the retry window, so reap tries to delete the first pod's
+	// authorization once it is retired.
+	f.auth.Now = func() time.Time { return time.Now().Add(time.Minute) }
+	before := decisions(callAuthorize, outcomeWriteFailed)
+	rec := f.record(testPodB)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("second pod's Authorize = %d, want 503", rec.Code)
+	}
+	if v := rec.Header().Get("Retry-After"); v != "" {
+		t.Errorf("Retry-After = %q, want none", v)
+	}
+	var body errorBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Reason != "" {
+		t.Errorf("reason = %q, want none", body.Reason)
+	}
+	assertDelta(t, "authorize/write_failed", before, decisions(callAuthorize, outcomeWriteFailed), 1)
+}
+
 // record sends an Authorize call of the fixture's credential from pod and
 // returns the whole response.
 func (f *metricFixture) record(pod string) *httptest.ResponseRecorder {
 	f.t.Helper()
 	req := authorizeRequest(f.t, pod, AuthorizeRequest{Credential: f.issued.Credential, VPC: f.vpc,
-		Nonce: rand.Text(), Issued: time.Now()})
+		Nonce: rand.Text(), Issued: f.auth.now()})
 	rec := httptest.NewRecorder()
 	f.handler.ServeHTTP(rec, req)
 	return rec
@@ -153,6 +190,8 @@ func TestClientOtherUnavailable(t *testing.T) {
 		"pending, no Retry-After": {body: pending, pending: true, after: minReleaseWait},
 		"pending, HTTP-date retry": {body: pending, retryAfter: "Wed, 21 Oct 2026 07:28:00 GMT",
 			pending: true, after: minReleaseWait},
+		"pending, Retry-After too long": {body: pending, retryAfter: "86400", pending: true, after: maxReleaseWait},
+		"pending, Retry-After zero":     {body: pending, retryAfter: "0", pending: true, after: minReleaseWait},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := tlsClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

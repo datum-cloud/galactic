@@ -163,7 +163,8 @@ func (c *Client) call(ctx context.Context, path string, body, out any) (bool, er
 // connectip.ErrReleasePending when the 503 resp, whose body r holds, refuses
 // a call while the connector's previous authorization is released, and nil
 // for any other 503. An authority that sends no Retry-After is waited for
-// minReleaseWait.
+// minReleaseWait, and the wait is kept within the bounds the authority
+// itself applies, so a faulty answer cannot stall connectors.
 func pendingRelease(resp *http.Response, r io.Reader) error {
 	var body errorBody
 	if err := json.NewDecoder(r).Decode(&body); err != nil || body.Reason != ReasonPendingRelease {
@@ -175,7 +176,7 @@ func pendingRelease(resp *http.Response, r io.Reader) error {
 	}
 	return &connectip.RetryAfterError{
 		Err:   fmt.Errorf("authority: %w", connectip.ErrReleasePending),
-		After: after,
+		After: min(max(after, minReleaseWait), maxReleaseWait),
 	}
 }
 

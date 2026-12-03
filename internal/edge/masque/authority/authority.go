@@ -296,27 +296,49 @@ func (a *Authority) Authorize(ctx context.Context, id admission.Identity, req Au
 	// Every other incarnation of the connector ends before a new one
 	// exists: its pool is the new one's, and pools of one VPC may not
 	// overlap.
+	if err := a.supersede(ctx, r.Connector, list.Items); err != nil {
+		return Grant{}, err
+	}
+	return a.issue(ctx, id, r, e, vpcID, nonce, until)
+}
+
+// supersede retires every incarnation of connector in services and deletes
+// those reap may. While any is still being released it returns a
+// connectip.RetryAfterError wrapping connectip.ErrReleasePending, with the
+// longest releaseWait among them.
+func (a *Authority) supersede(ctx context.Context, connector string,
+	services []galacticv1alpha1.EdgeService) error {
 	draining, wait := 0, time.Duration(0)
-	for i := range list.Items {
-		s := &list.Items[i]
+	var reapErrs []error
+	for i := range services {
+		s := &services[i]
 		if !retired(s) {
 			if err := a.retire(ctx, s, retireSuperseded, ""); err != nil {
-				return Grant{}, err
+				return err
 			}
 		}
-		if released, err := a.reap(ctx, s); err != nil || !released {
+		released, err := a.reap(ctx, s)
+		switch {
+		case err != nil:
+			reapErrs = append(reapErrs, fmt.Errorf("delete EdgeService %s/%s: %w", s.Namespace, s.Name, err))
+		case !released:
 			draining++
 			wait = max(wait, a.releaseWait(s))
 		}
 	}
+	// A delete that failed is the authority's fault, not a release still
+	// under way, so it is not answered as one.
+	if len(reapErrs) > 0 {
+		return unavailable(outcomeWriteFailed, fmt.Errorf("%w: %w", ErrUnavailable, errors.Join(reapErrs...)))
+	}
 	if draining > 0 {
-		return Grant{}, &connectip.RetryAfterError{
+		return &connectip.RetryAfterError{
 			After: min(max(wait, minReleaseWait), maxReleaseWait),
 			Err: unavailable(outcomePendingRelease,
-				fmt.Errorf("%w: connector %s: %w", ErrUnavailable, r.Connector, connectip.ErrReleasePending)),
+				fmt.Errorf("%w: connector %s: %w", ErrUnavailable, connector, connectip.ErrReleasePending)),
 		}
 	}
-	return a.issue(ctx, id, r, e, vpcID, nonce, until)
+	return nil
 }
 
 // match returns the record whose digest is credential's, comparing every
