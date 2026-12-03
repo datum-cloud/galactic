@@ -57,6 +57,27 @@ sum by (reason) (increase(galactic_masque_request_ends_total[1h]))
 sum by (transport, direction) (rate(galactic_connectip_bytes_total[1m]))
 ```
 
+## Grant authority
+
+`masque-authority serve` serves `galactic_masque_authority_*` on `--metrics-listen` (port 9188, plain HTTP), apart from its HTTPS listener. The `masque-authority` PodMonitor scrapes it. These counters explain a provider admission that ended as `authorizer_failed` without the authority's logs.
+
+| Metric                                        | Type    | Labels            | Meaning                                                  |
+| --------------------------------------------- | ------- | ----------------- | -------------------------------------------------------- |
+| `galactic_masque_authority_decisions_total`   | counter | `call`, `outcome` | Calls from provider pods, by call and outcome            |
+| `galactic_masque_authority_retirements_total` | counter | `reason`          | Authorizations retired, by reason, each counted once     |
+
+- `call`: `authorize`, `refresh` or `retire`. The label is not `endpoint`, which the collection pipeline reserves for the scrape port.
+- `outcome`: `ok`; `unauthenticated` (401); `forbidden` (403); `invalid` (400). Every 503 names its cause: `pending_release` (the connector's previous authorization is not released yet); `grant_record_list_failed`; `grant_record_read_failed`; `vpc_read_failed`; `vpc_no_fabric_id` (the VPC has no fabric identifier yet); `ledger_read_failed`; `service_read_failed` (reading or listing the connector's EdgeServices); `service_invalid` (an issued EdgeService has no `validUntil`); `token_review_failed`; `write_failed` (creating, renewing or retiring an EdgeService); `unavailable_other`.
+- `reason`: `superseded` (a new `authorize` of the same connector); `expired` (a `refresh` past the cutoff); `refused` (a `refresh` the authority refused); `grant_changed` (the grant record changed while the authorization was issued or renewed); `provider` (the provider's `retire`); and, from the sweep, `grant_record_deleted`, `grant_disabled_or_expired`, `credential_rotated` and `not_renewed`. Retiring an authorization that is already retired counts nothing.
+
+```promql
+# Why the authority answered 503 in the last hour
+sum by (call, outcome) (increase(galactic_masque_authority_decisions_total{outcome!~"ok|unauthenticated|forbidden|invalid"}[1h]))
+
+# Retirements by reason
+sum by (reason) (rate(galactic_masque_authority_retirements_total[5m]))
+```
+
 ## Alerts
 
 The `masque-provider` group in `config/monitoring/prometheusrule.yaml` alerts on these metrics, per provider pod, through the `masque-provider` PodMonitor. [Shipped alerts](alerts.md) gives each condition and [the troubleshooting guide](../edge/troubleshooting.md#alerts) the response.

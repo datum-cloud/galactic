@@ -46,6 +46,9 @@ spec:
             - name: https
               containerPort: 8443
               protocol: TCP
+            - name: metrics
+              containerPort: 9188
+              protocol: TCP
           livenessProbe:
             tcpSocket:
               port: https

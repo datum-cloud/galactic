@@ -16,6 +16,7 @@ selects the authority namespace and defaults to `POD_NAMESPACE`; one must be set
 | `--provider-service-account` | required                            | Provider pod ServiceAccount as `namespace/name`. |
 | `--cell`                     | required                            | Cell whose grant records are honored.            |
 | `--listen`                   | `:8443`                             | HTTPS listener.                                  |
+| `--metrics-listen`           | `:9188`                             | Plain HTTP listener serving `/metrics`.          |
 | `--tls-cert`                 | `/etc/masque-authority/tls/tls.crt` | Server certificate, reread on change.            |
 | `--tls-key`                  | `/etc/masque-authority/tls/tls.key` | Server key, reread on change.                    |
 | `--audience`                 | `masque-authority`                  | Audience required on provider pod tokens.        |
@@ -125,6 +126,10 @@ The authority's ServiceAccount needs these permissions:
 The provider's ServiceAccount needs none of these.
 
 The conformance fixture uses the authority when its configuration sets `grantAuthority` (`url`, `caFile`, `tokenFile`) in place of `services` and `connectors`.
+
+## Metrics
+
+`serve` counts every call by call and outcome, and every retirement by reason, on `--metrics-listen`. Each 503 outcome names its cause, such as `pending_release` or `vpc_no_fabric_id`, so a provider admission that ended as `authorizer_failed` can be explained without the authority's logs. The [MASQUE metrics reference](../observability/masque.md#grant-authority) lists the metrics and every label value. `config/masque/authority/deployment.yaml` names the port `metrics`, and `config/monitoring/podmonitor-masque-authority.yaml` scrapes it. If a cell restricts ingress to `masque-system`, allow Prometheus to reach the metrics port.
 
 ## Verification
 
