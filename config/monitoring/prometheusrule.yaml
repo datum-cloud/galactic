@@ -1142,7 +1142,7 @@ spec:
             )
             or
             (
-              max by (node) (galactic_cni_src_filter_configured_mode{job="galactic-cni"}) > 0
+              max by (node) (galactic_cni_src_filter_configured_mode{job="galactic-cni"}) != 0
                 unless on (node)
               max by (node) (galactic_usid_src_filter_mode{job="galactic-cni"})
             )
