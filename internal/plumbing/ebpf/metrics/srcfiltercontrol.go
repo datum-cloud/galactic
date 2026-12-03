@@ -9,6 +9,13 @@ import (
 	instmetrics "go.miloapis.com/instrumentation/metrics"
 )
 
+// srcFilterControlNamespace and srcFilterControlSubsystem name galactic-cni's
+// source filter control series.
+const (
+	srcFilterControlNamespace = "galactic"
+	srcFilterControlSubsystem = "cni"
+)
+
 // SourceFilterControl reports galactic-cni's control of the SRv6 source
 // filter's mode. All methods are safe on a nil receiver, which tests use.
 type SourceFilterControl struct {
@@ -20,8 +27,8 @@ type SourceFilterControl struct {
 func NewSourceFilterControl() *SourceFilterControl {
 	return &SourceFilterControl{
 		disableFailing: instmetrics.NewGauge(prometheus.GaugeOpts{
-			Namespace: sidecarReturnNamespace,
-			Subsystem: hostLinkSubsystem,
+			Namespace: srcFilterControlNamespace,
+			Subsystem: srcFilterControlSubsystem,
 			Name:      "src_filter_disable_failing",
 			Help: "1 while galactic-cni is configured to turn the SRv6 source filter off and cannot write " +
 				"mode off to its map, so the mode an earlier run wrote stays in force; 0 otherwise.",
