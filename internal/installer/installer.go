@@ -1236,7 +1236,7 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 		healthSrv.SetServingStatus(ebpfHealthServiceName, grpc_health_v1.HealthCheckResponse_SERVING)
 	}
 
-	startSourceFilter(ctx, ebpfState, healthSrv)
+	startSourceFilter(ctx, ebpfState, healthSrv, m.SourceFilter)
 
 	go func() {
 		if err := grpcSrv.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {

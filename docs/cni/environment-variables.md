@@ -205,9 +205,10 @@ Controls the uSID datapath's SRv6 ingress source filter: a node accepts SRv6 tra
 | `GALACTIC_CNI_SRV6_DOMAIN_PREFIXES`    | comma-separated IPv6 prefixes | _(none)_ | The prefixes fabric locators are allocated from. Only routes inside them, and at least a /64, become allowed sources. Required unless `off`.                                                                            |
 | `GALACTIC_CNI_SRV6_SOURCE_BINDING`     | `strict`, `loose`             | `strict` | `strict` accepts a source only on the uplinks this node's route to it uses. `loose` accepts a known source on any uplink.                                                                                               |
 | `GALACTIC_CNI_SRV6_SOURCE_ALLOW_EXTRA` | comma-separated IPv6 prefixes | _(none)_ | Extra sources allowed on any uplink, for senders with no route in the main table.                                                                                                                                       |
-| `GALACTIC_CNI_SRV6_FABRIC_NEXTHOPS`    | comma-separated IPv6 prefixes | _(none)_ | Addresses of the fabric's BGP peers as route gateways: link and transit addresses, `fe80::/10` for unnumbered sessions. When set, a route counts only through a hop to one of them on an uplink. Unset skips the check. |
+| `GALACTIC_CNI_SRV6_FABRIC_NEXTHOPS`    | comma-separated IPv6 prefixes | _(none)_ | Addresses of the fabric's BGP peers as route gateways: link and transit addresses, `fe80::/10` for unnumbered sessions. When set, a route counts only through a hop to one of them on an uplink. Required for `enforce`. Unset skips the check, which only `audit` allows. |
 
-- An invalid value, or `audit`/`enforce` without domain prefixes, logs an error, writes `off` and reports the `srv6-source-filter` health service as not serving. The filter is never enforced on a configuration it could not read.
+- An invalid value, `audit`/`enforce` without domain prefixes, or `enforce` without fabric next hops, logs an error, writes `off` and reports the `srv6-source-filter` health service as not serving. The filter is never enforced on a configuration it could not read.
+- If writing `off` fails, the mode an earlier run left in the pinned map stays in force. `galactic-cni` retries the write with backoff until it succeeds, and meanwhile reports the health service as not serving and `galactic_cni_src_filter_disable_failing` as 1, which `GalacticSrcFilterOffFailing` alerts on after 5 minutes.
 - The filter lets every packet through until the first complete sync, and a sync that cannot read routes, or finds no fabric route at all, keeps the previous allow-list rather than clearing it.
 - A protocol 250 plain route contributes its uplinks only when its prefix has no overlap with a specific main-table route. This respects the kernel's preference for the underlay and avoids granting fallback interfaces for partially shadowed prefixes.
 - Roll out with `audit` first and watch `galactic_usid_src_filter_packets_total{result=~"deny_.*"}` before switching to `enforce`. Debug logging lists the most-denied sources every minute.
@@ -219,6 +220,7 @@ Controls the uSID datapath's SRv6 ingress source filter: a node accepts SRv6 tra
 | `galactic_usid_src_filter_mode`           | gauge   | 0 off, 1 audit, 2 enforce                                                                      |
 | `galactic_usid_src_filter_populated`      | gauge   | 1 once the allow-list reflects a complete sync                                                 |
 | `galactic_usid_src_filter_denied_sources` | gauge   | Distinct denied source /64s recorded for triage                                                |
+| `galactic_cni_src_filter_disable_failing` | gauge   | 1 while `off` cannot be written to the map, so an earlier run's mode stays in force            |
 
 ## `GALACTIC_CNI_EGRESS_SHARD_SIDS`
 

@@ -63,6 +63,7 @@ carries `service: galactic`, `team: connect` and a `runbook_url`.
 | GalacticEgressShardWatchNotSynced         | hashed mode, `EgressShard` watch never listed                               | 10m   | warning    |
 | GalacticEgressSweepFailing                | sweep errors in every 10-minute window                                      | 15m   | warning    |
 | GalacticHostLinkMasterless                | `galactic_cni_host_links_masterless > 0`, a link galactic-cni cannot repair | 10m   | critical   |
+| GalacticSrcFilterOffFailing               | `galactic_cni_src_filter_disable_failing > 0`, mode off cannot be written   | 5m    | critical   |
 | GalacticCNIMetricsDown                    | `galactic-cni` scrape down                                                  | 5m    | warning    |
 | FabricAPIExecutionStalled                 | gateway has executions in flight, finished none in 10m                      | 10m   | warning    |
 | FabricAPINodeDiagnosticsUnavailable       | `fabric_api_node_diagnostics_available == 0`                                | 15m   | warning    |

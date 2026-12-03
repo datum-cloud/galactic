@@ -231,8 +231,10 @@ an invalid configuration, the container writes mode `off` and starts nothing.
   directly connected gateway even for recursive or iBGP routes, so the list
   names peer link and transit addresses (and `fe80::/10` for unnumbered
   sessions), not loopbacks. The peer set lives in the underlay's own
-  configuration, which galactic does not read, so this is operator-supplied;
-  unset skips the check.
+  configuration, which galactic does not read, so this is operator-supplied.
+  `enforce` requires it, and a configuration without it is invalid. `audit`
+  allows it unset, which skips the check, so operators can watch denials
+  before they pick the list.
 - **Interface binding.** An entry's mask is the union of the slots of every
   hop's link, a bond master or a VLAN on a bond counting as the bond's slaves.
   Uplinks are what `attach.ResolveInterfaces` returns, each keeping its slot
@@ -246,6 +248,13 @@ an invalid configuration, the container writes mode `off` and starts nothing.
   locator, or that finds no fabric route at all, changes nothing, so the last
   allow-list stays in force. The outcome is reported on the
   `srv6-source-filter` gRPC health service, which no probe checks.
+- **Turning off.** Mode `off`, an invalid configuration, or a reconciler that
+  cannot start writes mode `off` to the map. If that write fails, an `audit` or
+  `enforce` mode a previous run wrote stays in force, so the container retries
+  it with backoff (1 s, doubling to 60 s) until it lands. While it fails, the
+  health service reports `NOT_SERVING` and
+  `galactic_cni_src_filter_disable_failing` reads 1, which
+  `GalacticSrcFilterOffFailing` alerts on.
 - **Triggers.** Startup, every debounced re-evaluation of the attach watch loop
   (`Watcher.Reevaluated`), and a 60 s resync that keeps running if the watch
   loop dies. The resync also logs the most-denied sources at debug level.

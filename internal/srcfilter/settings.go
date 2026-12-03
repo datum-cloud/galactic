@@ -106,13 +106,16 @@ type Settings struct {
 	Binding        Binding
 	ExtraSources   []netip.Prefix
 	// FabricNextHops, when set, are the only route gateways that count as a
-	// fabric BGP peer. Empty skips the next-hop check.
+	// fabric BGP peer. Empty skips the next-hop check, which only audit mode
+	// allows.
 	FabricNextHops []netip.Prefix
 }
 
 // LoadSettings reads Settings from the GALACTIC_CNI_SRV6_* variables through
 // getenv. It returns an error for an unknown mode or binding, a malformed
-// prefix, or audit or enforce mode with no SR domain prefixes. With mode off
+// prefix, audit or enforce mode with no SR domain prefixes, or enforce mode
+// with no fabric next hops. Without next hops a route is trusted whatever its
+// gateway, which audit mode tolerates because it drops nothing. With mode off
 // the other variables are not validated.
 func LoadSettings(getenv func(string) string) (Settings, error) {
 	mode, err := ParseMode(getenv(config.EnvCNISRv6SourceFilter))
@@ -139,6 +142,9 @@ func LoadSettings(getenv func(string) string) (Settings, error) {
 	}
 	if s.FabricNextHops, err = ParsePrefixList(getenv(config.EnvCNISRv6FabricNextHops)); err != nil {
 		errs = append(errs, fmt.Errorf("%s: %w", config.EnvCNISRv6FabricNextHops, err))
+	} else if mode == ModeEnforce && len(s.FabricNextHops) == 0 {
+		errs = append(errs, fmt.Errorf("%s is required when %s is %s",
+			config.EnvCNISRv6FabricNextHops, config.EnvCNISRv6SourceFilter, mode))
 	}
 	if len(errs) > 0 {
 		return Settings{}, errors.Join(errs...)

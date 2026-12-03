@@ -88,7 +88,7 @@ func TestSourceFilterPassReportsHealth(t *testing.T) {
 func TestStartSourceFilterWithoutDatapathIsNoOp(t *testing.T) {
 	t.Setenv("GALACTIC_CNI_SRV6_SOURCE_FILTER", "enforce")
 	h := health.NewServer()
-	startSourceFilter(context.Background(), ebpfDatapathState{}, h)
+	startSourceFilter(context.Background(), ebpfDatapathState{}, h, nil)
 	if _, err := h.Check(context.Background(),
 		&grpc_health_v1.HealthCheckRequest{Service: srcFilterHealthServiceName}); err == nil {
 		t.Error("health service registered with no datapath loaded")
