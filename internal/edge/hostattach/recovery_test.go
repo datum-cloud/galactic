@@ -325,10 +325,13 @@ func repairAttachment() Attachment {
 
 // TestFailedRepairKeepsLiveLinkUp provisions an attachment that carries a
 // workload's connections, then fails a repair of it. The repair returns the
-// error. A failed host-state step leaves the link up and carrying traffic. A
-// failed register, which may leave enforcement missing, and a failed prune,
-// which leaves a stray route forwarding past the datapath, take it down. A
-// later repair succeeds, the attachment reads back clean and traffic passes.
+// error. A failed host-state step after register, which has then already
+// made the link's enforcement current, leaves the link up and carrying
+// traffic. A failed register, which may leave enforcement missing, a failed
+// re-enslave of a link that drifted out of its VRF, a failed prune, which
+// leaves a stray route forwarding past the datapath, and a failure that
+// leaves a stray readback finds, take it down. A later repair succeeds, the
+// attachment reads back clean and traffic passes.
 func TestFailedRepairKeepsLiveLinkUp(t *testing.T) {
 	requireRoot(t)
 	host := newHost(t, vpcA)
@@ -341,8 +344,29 @@ func TestFailedRepairKeepsLiveLinkUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	realDelete := deleteRoute
-	t.Cleanup(func() { deleteRoute = realDelete })
+	realDelete, realEnslave := deleteRoute, enslave
+	t.Cleanup(func() { deleteRoute, enslave = realDelete, realEnslave })
+	foreignAtTUN := func() error {
+		tun, err := netlink.LinkByName(a.TUN.Name)
+		if err != nil {
+			return err
+		}
+		if err := netlink.LinkDel(tun); err != nil {
+			return err
+		}
+		return netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: a.TUN.Name}})
+	}
+	removeForeign := func() {
+		pod.do(t, func() error {
+			dummy, err := netlink.LinkByName(a.TUN.Name)
+			if err != nil {
+				return err
+			}
+			return netlink.LinkDel(dummy)
+		})
+	}
+	registered := false
+	recordRegister := func(Result) error { registered = true; return nil } //nolint:unparam // register's signature
 	serveIdentity(t, pod, a.PodVRF, podPort, "repair-pod")
 	dst := netip.AddrPortFrom(a.Address, podPort)
 	expectIdentity(t, wl, "", dst, "repair-pod")
@@ -367,6 +391,53 @@ func TestFailedRepairKeepsLiveLinkUp(t *testing.T) {
 			recover: func() {},
 		},
 		{
+			// A link that drifted out of its VRF, whose re-enslave fails
+			// before register: it would stay up in the wrong VRF, with
+			// enforcement the repair never made current.
+			name: "ReenslaveFails",
+			inject: func() {
+				host.do(t, func() error {
+					link, err := netlink.LinkByName(a.HostLink)
+					if err != nil {
+						return err
+					}
+					return netlink.LinkSetNoMaster(link)
+				})
+				enslave = func(*netlink.Handle, netlink.Link, int) error { return errInjected }
+			},
+			repair: func() error {
+				registered = false
+				_, err := ProvisionRegistered(hostH, podH, a, recordRegister)
+				if registered {
+					t.Error("register ran although the re-enslave failed")
+				}
+				return err
+			},
+			want:    errInjected,
+			wantUp:  false,
+			recover: func() { enslave = realEnslave },
+		},
+		{
+			// An MTU the kernel rejects fails after register, which has made
+			// the link's enforcement, such as a listener mark its service
+			// just gained, current: the link stays up.
+			name:   "MTURejectedAfterRegister",
+			inject: func() {},
+			repair: func() error {
+				registered = false
+				bad := a
+				bad.MTU = 70000
+				_, err := ProvisionRegistered(hostH, podH, bad, recordRegister)
+				if !registered {
+					t.Error("the MTU failed before register made the link's enforcement current")
+				}
+				return err
+			},
+			want:    unix.EINVAL,
+			wantUp:  true,
+			recover: func() {},
+		},
+		{
 			// A stray route through the host link that the repair fails to
 			// remove.
 			name: "PruneFails",
@@ -388,34 +459,48 @@ func TestFailedRepairKeepsLiveLinkUp(t *testing.T) {
 		{
 			// The fault TestPrefixRemovalAndPartialRecovery injects into a new
 			// attachment, here under a live one.
-			name: "ForeignLinkAtTUNName",
-			inject: func() {
-				pod.do(t, func() error {
-					tun, err := netlink.LinkByName(a.TUN.Name)
-					if err != nil {
-						return err
-					}
-					if err := netlink.LinkDel(tun); err != nil {
-						return err
-					}
-					return netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: a.TUN.Name}})
-				})
-			},
+			name:   "ForeignLinkAtTUNName",
+			inject: func() { pod.do(t, foreignAtTUN) },
 			repair: func() error {
 				_, err := Provision(hostH, podH, a)
 				return err
 			},
-			want:   ErrNotOwned,
-			wantUp: true,
-			recover: func() {
+			want:    ErrNotOwned,
+			wantUp:  true,
+			recover: removeForeign,
+		},
+		{
+			// The same refusal, which is not fail-closed, with a stray route
+			// in the pod VRF through the device at the TUN's name. The repair
+			// fails before it prunes that device, and the readback after the
+			// failure finds the stray.
+			name: "StrayAfterFailure",
+			inject: func() {
 				pod.do(t, func() error {
+					if err := foreignAtTUN(); err != nil {
+						return err
+					}
 					dummy, err := netlink.LinkByName(a.TUN.Name)
 					if err != nil {
 						return err
 					}
-					return netlink.LinkDel(dummy)
+					if err := netlink.LinkSetUp(dummy); err != nil {
+						return err
+					}
+					return netlink.RouteAdd(&netlink.Route{LinkIndex: dummy.Attrs().Index, Table: int(a.PodTable),
+						Dst: ip6Net("2001:db8:beef::/64")})
 				})
 			},
+			repair: func() error {
+				_, err := Provision(hostH, podH, a)
+				if !isFailClosed(err) {
+					t.Errorf("failed repair with a stray = %v, want it fail-closed", err)
+				}
+				return err
+			},
+			want:    ErrNotOwned,
+			wantUp:  false,
+			recover: removeForeign,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

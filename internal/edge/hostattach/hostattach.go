@@ -183,9 +183,11 @@ func (a Attachment) validate() error {
 // peer namespace before adoption. On later failure the owned host link remains
 // discoverable for retry or release. It is disabled unless it was already up
 // and stamped with a.ID when the call began, so a failed repair of a live
-// attachment returns the error without taking its link down. A failed removal
-// of a stray route or address, a failed register, and a namespace replaced
-// during the call disable it even then.
+// attachment returns the error without taking its link down. It is disabled
+// even then when the failure leaves isolation in doubt: a failed host VRF
+// enslave or register, a failed removal of a stray route or address, or a
+// readback after the failure that finds a link outside its VRF, a stray
+// route or address, or a namespace it cannot verify.
 // Callers must persist authorized intent before Provision; a crash before
 // stamping requires that intent and the actual peer namespace to recover,
 // never inference from an unstamped link name.
@@ -194,12 +196,14 @@ func Provision(host, pod *Namespace, a Attachment) (Result, error) {
 }
 
 // ProvisionRegistered is Provision with register called once the host link is
-// enslaved and addressed but before it is brought up, with the link's host
-// ifindex and canonical table. A link that is down carries nothing, so what
-// register installs on it, such as the node's datapath and its traffic policy
-// enforcement, is in place before the first packet. A link that is already up
-// stays up while register runs. If register fails, Provision fails and the
-// host link is left down, even one that was live when the call began.
+// enslaved to its VRF but before any other step and before it is brought up,
+// with the link's host ifindex and canonical table. A link that is down
+// carries nothing, so what register installs on it, such as the node's
+// datapath and its traffic policy enforcement, is in place before the first
+// packet. A link that is already up stays up while register runs, and its
+// enforcement, listener mark included, is current before any later step can
+// fail and leave it up. If the enslave or register fails, Provision fails and
+// the host link is left down, even one that was live when the call began.
 func ProvisionRegistered(host, pod *Namespace, a Attachment, register func(Result) error,
 ) (result Result, provisionErr error) {
 	if err := a.validate(); err != nil {
@@ -219,13 +223,6 @@ func ProvisionRegistered(host, pod *Namespace, a Attachment, register func(Resul
 	}
 	defer func() { _ = podH.Close() }()
 
-	hostTable, err := vrfTable(hostH, a.HostVRF)
-	if err != nil {
-		return Result{}, fmt.Errorf("hostattach: canonical host VRF: %w", err)
-	}
-	if err := ensurePodVRF(podH, a.PodVRF, a.PodTable); err != nil {
-		return Result{}, err
-	}
 	hostLink, podLink, err := ensureVeth(hostH, podH, host, pod, a)
 	if err != nil {
 		return Result{}, err
@@ -234,18 +231,30 @@ func ProvisionRegistered(host, pod *Namespace, a Attachment, register func(Resul
 	// link that was up and already stamped with this ID was carrying the
 	// attachment's traffic when the call began.
 	live := hostLink.Attrs().Flags&net.FlagUp != 0 && hostLink.Attrs().Alias == ownerAlias(a.ID)
+	// registered is set once the host link is enslaved and register has
+	// passed, so its enforcement matches this call's attachment.
+	registered := false
 	// A partial attempt is discoverable by alias but must not remain active.
 	// A failed repair of a live attachment leaves its link up instead: taking
 	// it down would turn a transient failure in one step into an outage of
 	// traffic the rest of its state still carries, and the caller retries.
-	// A fail-closed step is the exception, a failed register, whose
-	// enforcement may not be in place, a failed prune, whose stray route or
-	// address forwards past the datapath, or a replaced namespace, after which
-	// the link's peer is no longer the attachment's pod: unchecked traffic is
-	// worse than an outage.
+	// The link goes down even then when the failure leaves isolation in
+	// doubt, because unchecked traffic is worse than an outage: a failure
+	// before register passed, whose enforcement may be stale or missing; a
+	// fail-closed step, such as a failed prune whose stray route or address
+	// forwards past the datapath; or state read back after the failure that
+	// is fail-closed drift, such as a link outside its VRF or a stray, or
+	// that cannot be read at all, such as a replaced namespace.
 	defer func() {
-		if provisionErr == nil || (live && !isFailClosed(provisionErr)) {
+		if provisionErr == nil {
 			return
+		}
+		if live && registered && !isFailClosed(provisionErr) {
+			unsafe := failClosedState(host, pod, a)
+			if unsafe == nil {
+				return
+			}
+			provisionErr = errors.Join(provisionErr, unsafe)
 		}
 		current, err := hostH.LinkByName(a.HostLink)
 		if err != nil {
@@ -258,14 +267,23 @@ func ProvisionRegistered(host, pod *Namespace, a Attachment, register func(Resul
 		}
 		provisionErr = errors.Join(provisionErr, hostH.LinkSetDown(current))
 	}()
+	// The VRFs are resolved once the deferred check above can take a live
+	// link down: a live link whose host VRF was deleted has lost its master.
+	hostTable, err := vrfTable(hostH, a.HostVRF)
+	if err != nil {
+		return Result{}, fmt.Errorf("hostattach: canonical host VRF: %w", err)
+	}
+	if err := ensurePodVRF(podH, a.PodVRF, a.PodTable); err != nil {
+		return Result{}, err
+	}
 	res := Result{HostIndex: hostLink.Attrs().Index, HostTable: hostTable, PodIndex: podLink.Attrs().Index}
 	beforeUp := func() error {
-		if register == nil {
-			return nil
+		if register != nil {
+			if err := register(res); err != nil {
+				return failClosed(err)
+			}
 		}
-		if err := register(res); err != nil {
-			return failClosed(err)
-		}
+		registered = true
 		return nil
 	}
 	if err := configureHostLink(hostH, hostLink, a, hostTable, podLink.Attrs().HardwareAddr, beforeUp); err != nil {
@@ -283,6 +301,18 @@ func ProvisionRegistered(host, pod *Namespace, a Attachment, register func(Resul
 		return Result{}, replacedFailsClosed(err)
 	}
 	return res, replacedFailsClosed(settle(host, pod, a))
+}
+
+// failClosedState reads a back after a failed repair and returns why its
+// live host link must still go down: fail-closed drift, or an error that
+// leaves the state unread, such as a replaced namespace. It returns nil when
+// the attachment reads back clean or with drift that cannot widen access.
+func failClosedState(host, pod *Namespace, a Attachment) error {
+	err := Readback(host, pod, a)
+	if err == nil || (errors.Is(err, ErrDrift) && !isFailClosed(err)) {
+		return nil
+	}
+	return failClosed(err)
 }
 
 // replacedFailsClosed marks err fail-closed when it reports a replaced
@@ -526,11 +556,18 @@ func configureHostLink(
 		if err != nil {
 			return fmt.Errorf("hostattach: look up host VRF %q: %w", a.HostVRF, err)
 		}
-		if err := h.LinkSetMasterByIndex(link, vrfLink.Attrs().Index); err != nil {
+		if err := enslave(h, link, vrfLink.Attrs().Index); err != nil {
 			return fmt.Errorf("hostattach: enslave %q to %q: %w", a.HostLink, a.HostVRF, err)
 		}
 		return nil
 	}); err != nil {
+		// A live link that drifted out of its VRF stays in the wrong one.
+		return failClosed(err)
+	}
+	// Register before any step that can fail, so a live link that such a
+	// step leaves up carries the enforcement and listener mark this call's
+	// attachment requires.
+	if err := beforeUp(); err != nil {
 		return err
 	}
 	if err := ensureMTU(h, link, a.MTU); err != nil {
@@ -538,9 +575,6 @@ func configureHostLink(
 	}
 	if err := ensureAddr(h, link, linkLocal(hostLinkLocal)); err != nil {
 		return fmt.Errorf("hostattach: address host link %q: %w", a.HostLink, err)
-	}
-	if err := beforeUp(); err != nil {
-		return err
 	}
 	if err := h.LinkSetUp(link); err != nil {
 		return fmt.Errorf("hostattach: set host link %q up: %w", a.HostLink, err)
@@ -573,6 +607,12 @@ func configureHostLink(
 		}
 	}
 	return nil
+}
+
+// enslave sets the host link's VRF master; a variable so a test can make a
+// re-enslave fail.
+var enslave = func(h *netlink.Handle, link netlink.Link, index int) error {
+	return h.LinkSetMasterByIndex(link, index)
 }
 
 // checkRouteOwner refuses to replace a unicast route for r's destination in

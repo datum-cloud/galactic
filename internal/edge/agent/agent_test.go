@@ -505,6 +505,62 @@ func TestFailedRepairLinkState(t *testing.T) {
 	}
 }
 
+// TestFailedRepairConfinesNewListener grants PublicListener to the service of
+// a programmed attachment in the same pass whose repair fails on an MTU the
+// kernel rejects. The link stays up, so the pass registers it as a
+// listener's before that step: it is never left up without the confinement
+// its service now requires.
+func TestFailedRepairConfinesNewListener(t *testing.T) {
+	const socketAccess = "SocketAccess"
+	f := newFixture(t)
+	ctx := context.Background()
+	svc := &galacticv1alpha1.EdgeService{
+		ObjectMeta: metav1.ObjectMeta{Name: "svc", Namespace: edgeNS, UID: "33333333-0000-0000-0000-000000000003"},
+		Spec:       galacticv1alpha1.EdgeServiceSpec{Capabilities: []string{socketAccess}},
+	}
+	if err := f.client.Create(ctx, svc); err != nil {
+		t.Fatal(err)
+	}
+	a := f.agent()
+	f.pod(pod1UID)
+	f.attach("a", attA, pod1UID, vpcA, addr, false)
+	att := f.get("a")
+	att.Spec.ServiceRef = galacticv1alpha1.EdgeServiceReference{Namespace: edgeNS, Name: svc.Name, UID: string(svc.UID)}
+	if err := f.client.Update(ctx, att); err != nil {
+		t.Fatal(err)
+	}
+	f.reconcile(a)
+	f.programmed("a")
+	index := f.hostLink("a").Attrs().Index
+	if f.dp.listener(uint32(index)) {
+		t.Fatal("precondition: the link is registered as a listener's before its service grants it")
+	}
+
+	svc.Spec.Capabilities = []string{socketAccess, capabilityPublicListener}
+	if err := f.client.Update(ctx, svc); err != nil {
+		t.Fatal(err)
+	}
+	a.MTU = 70000
+	f.reconcile(a)
+	c := f.condition("a", galacticv1alpha1.EdgeAttachmentProgrammed)
+	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != ReasonProvisionFailed ||
+		!strings.Contains(c.Message, "MTU") {
+		t.Fatalf("Programmed after a rejected MTU = %+v, want False/%s naming the MTU", c, ReasonProvisionFailed)
+	}
+	link := f.hostLink("a")
+	if link.Attrs().Index != index || link.Attrs().Flags&net.FlagUp == 0 {
+		t.Fatalf("host link after the failed repair: index %d up %t, want index %d up",
+			link.Attrs().Index, link.Attrs().Flags&net.FlagUp != 0, index)
+	}
+	if !f.dp.listener(uint32(index)) {
+		t.Fatal("a failed repair left the link up without the listener mark its service now grants")
+	}
+
+	a.MTU = mtu
+	f.reconcile(a)
+	f.programmed("a")
+}
+
 // TestNamespaceReplacement replaces a pod's sandbox: the attachment moves to
 // the new namespace. A pod with no sandbox fails closed.
 func TestNamespaceReplacement(t *testing.T) {

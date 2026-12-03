@@ -27,6 +27,11 @@ var ErrDrift = errors.New("hostattach: kernel state does not match the attachmen
 // from both namespaces and reports every difference from a, wrapped in
 // ErrDrift. A successful netlink write is not proof the state is in place, so
 // an attachment is only programmed once Readback passes.
+//
+// Drift that can widen what the attachment reaches is fail-closed: the host
+// or pod link outside its VRF, a stray address or route, or a link, VRF or
+// listing that cannot be read to tell. A live link with such drift must not
+// stay up after a failed repair.
 func Readback(host, pod *Namespace, a Attachment) error {
 	if err := verifyBoth(host, pod); err != nil {
 		return err
@@ -43,15 +48,17 @@ func Readback(host, pod *Namespace, a Attachment) error {
 	defer func() { _ = podH.Close() }()
 
 	var drift []error
+	closed := false
 	add := func(format string, args ...any) { drift = append(drift, fmt.Errorf(format, args...)) }
+	addClosed := func(format string, args ...any) { closed = true; add(format, args...) }
 
 	hostTable, err := vrfTable(hostH, a.HostVRF)
 	if err != nil {
-		return fmt.Errorf("%w: canonical host VRF: %w", ErrDrift, err)
+		return failClosed(fmt.Errorf("%w: canonical host VRF: %w", ErrDrift, err))
 	}
-	hostLink, err := checkLink(hostH, a.HostLink, a.HostVRF, add)
+	hostLink, err := checkLink(hostH, a.HostLink, a.HostVRF, add, addClosed)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrDrift, err)
+		return failClosed(fmt.Errorf("%w: %w", ErrDrift, err))
 	}
 	if hostLink.Attrs().MTU != a.MTU {
 		add("link %q MTU %d, want %d", a.HostLink, hostLink.Attrs().MTU, a.MTU)
@@ -59,9 +66,9 @@ func Readback(host, pod *Namespace, a Attachment) error {
 	if hostLink.Attrs().Alias != ownerAlias(a.ID) {
 		add("host link %q has owner %q, want %q", a.HostLink, hostLink.Attrs().Alias, ownerAlias(a.ID))
 	}
-	podLink, err := checkLink(podH, a.PodLink, a.PodVRF, add)
+	podLink, err := checkLink(podH, a.PodLink, a.PodVRF, add, addClosed)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrDrift, err)
+		return failClosed(fmt.Errorf("%w: %w", ErrDrift, err))
 	}
 	if podLink.Attrs().MTU != a.MTU {
 		add("link %q MTU %d, want %d", a.PodLink, podLink.Attrs().MTU, a.MTU)
@@ -76,25 +83,27 @@ func Readback(host, pod *Namespace, a Attachment) error {
 	checkNeigh(podH, podLink, hostLinkLocal, hostLink.Attrs().HardwareAddr, add)
 
 	hostIdx := hostLink.Attrs().Index
-	checkExtraRoutes(hostH, hostIdx, hostTable, hostRoutes(a), connected(), add)
+	checkExtraRoutes(hostH, hostIdx, hostTable, hostRoutes(a), connected(), addClosed)
 	checkRoute(hostH, hostTable, netip.PrefixFrom(a.Address, 128), hostIdx, netip.Addr{}, add)
 	for _, p := range a.Prefixes {
 		checkRoute(hostH, hostTable, p, hostIdx, a.Address, add)
 	}
-	checkExtraAddrs(podH, podLink, []netip.Addr{a.Address}, add)
-	checkExtraRoutes(podH, podLink.Attrs().Index, a.PodTable, podRoutes, connected(a.Address), add)
+	checkExtraAddrs(podH, podLink, []netip.Addr{a.Address}, addClosed)
+	checkExtraRoutes(podH, podLink.Attrs().Index, a.PodTable, podRoutes, connected(a.Address), addClosed)
 	checkRoute(podH, a.PodTable, podDefault, podLink.Attrs().Index, hostLinkLocal, add)
 	checkUnreachableDefault(podH, a.PodTable, add)
 	checkLocalRoute(podH, a.PodTable, a.Address, add)
 
 	if a.TUN != nil {
-		tun, err := checkLink(podH, a.TUN.Name, a.PodVRF, add)
+		// The packet device's VRF is plain drift: the pod reads it, and a
+		// device another owner put at its name is refused, not adopted.
+		tun, err := checkLink(podH, a.TUN.Name, a.PodVRF, add, add)
 		if err == nil {
 			if want := a.TUN.effectiveMTU(a.MTU); tun.Attrs().MTU != want {
 				add("TUN %q MTU %d, want %d", a.TUN.Name, tun.Attrs().MTU, want)
 			}
-			checkExtraAddrs(podH, tun, nil, add)
-			checkExtraRoutes(podH, tun.Attrs().Index, a.PodTable, tunRoutes(a), connected(), add)
+			checkExtraAddrs(podH, tun, nil, addClosed)
+			checkExtraRoutes(podH, tun.Attrs().Index, a.PodTable, tunRoutes(a), connected(), addClosed)
 			if tun.Attrs().Alias != ownerAlias(a.ID) {
 				add("TUN ownership does not match attachment")
 			}
@@ -119,12 +128,18 @@ func Readback(host, pod *Namespace, a Attachment) error {
 	}
 
 	if len(drift) > 0 {
-		return fmt.Errorf("%w: %w", ErrDrift, errors.Join(drift...))
+		err := fmt.Errorf("%w: %w", ErrDrift, errors.Join(drift...))
+		if closed {
+			return failClosed(err)
+		}
+		return err
 	}
 	return nil
 }
 
-func checkLink(h *netlink.Handle, name, master string, add func(string, ...any)) (netlink.Link, error) {
+// checkLink reads link name back, reporting it down through add and outside
+// VRF master through addMaster.
+func checkLink(h *netlink.Handle, name, master string, add, addMaster func(string, ...any)) (netlink.Link, error) {
 	link, err := h.LinkByName(name)
 	if err != nil {
 		return nil, fmt.Errorf("link %q: %w", name, err)
@@ -134,7 +149,7 @@ func checkLink(h *netlink.Handle, name, master string, add func(string, ...any))
 		return nil, fmt.Errorf("VRF %q: %w", master, err)
 	}
 	if link.Attrs().MasterIndex != vrfLink.Attrs().Index {
-		add("link %q is not enslaved to %q", name, master)
+		addMaster("link %q is not enslaved to %q", name, master)
 	}
 	if link.Attrs().Flags&net.FlagUp == 0 {
 		add("link %q is down", name)
