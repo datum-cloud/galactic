@@ -129,7 +129,7 @@ The conformance fixture uses the authority when its configuration sets `grantAut
 
 ## Metrics
 
-`serve` counts every call by call and outcome, and every retirement by reason, on `--metrics-listen`. Each 503 outcome names its cause, such as `pending_release` or `vpc_no_fabric_id`, so a provider admission that ended as `authorizer_failed` can be explained without the authority's logs. The [MASQUE metrics reference](../observability/masque.md#grant-authority) lists the metrics and every label value. `config/masque/authority/deployment.yaml` names the port `metrics`, and `config/monitoring/podmonitor-masque-authority.yaml` scrapes it. A cell that restricts ingress to `masque-system` must also let Prometheus reach port 9188.
+`serve` counts every call by call and outcome, and every retirement by reason, on `--metrics-listen`. Each 503 outcome names its cause, such as `pending_release` or `vpc_no_fabric_id`, so a provider admission that ended as `authorizer_failed` can be explained without the authority's logs. The [MASQUE metrics reference](../observability/masque.md#grant-authority) lists the metrics and every label value. `config/masque/authority/deployment.yaml` names the port `metrics`, and `config/monitoring/podmonitor-masque-authority.yaml` scrapes it. If a cell restricts ingress to `masque-system`, allow Prometheus to reach the metrics port.
 
 ## Verification
 

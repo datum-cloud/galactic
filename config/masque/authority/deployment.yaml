@@ -46,8 +46,6 @@ spec:
             - name: https
               containerPort: 8443
               protocol: TCP
-            # --metrics-listen: /metrics over plain HTTP, scraped by
-            # config/monitoring/podmonitor-masque-authority.yaml.
             - name: metrics
               containerPort: 9188
               protocol: TCP

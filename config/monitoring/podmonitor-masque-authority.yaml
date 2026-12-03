@@ -1,7 +1,4 @@
-# Scrapes each masque-authority pod's metrics port (metrics, 9188), which
-# serves the grant authority's decision and retirement counters
-# (galactic_masque_authority_*). The pods run in masque-system, so the
-# PodMonitor names that namespace.
+# The pods run in masque-system, so the PodMonitor names that namespace.
 apiVersion: monitoring.coreos.com/v1
 kind: PodMonitor
 metadata:
@@ -9,7 +6,6 @@ metadata:
   labels:
     app.kubernetes.io/name: masque-authority
 spec:
-  # job="masque-authority".
   jobLabel: app.kubernetes.io/name
   namespaceSelector:
     matchNames:
