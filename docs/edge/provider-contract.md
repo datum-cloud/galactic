@@ -201,7 +201,9 @@ A repair that fails does not take the attachment offline. Each pass enslaves the
 - A failed datapath registration, reported as `DatapathFailed` or `HostVRFMissing`: the link's traffic policy enforcement, or the confinement of a listener's link, may not be in place (see [Traffic policy](#traffic-policy)).
 - A failed removal of a stray route or address through the host link, the pod link or the packet device, reported as `ProvisionFailed`: what is left forwards past the uSID datapath's view of the attachment.
 - A pod sandbox replaced while the pass runs, reported as `NamespaceReplaced`: the link's peer is no longer in the attachment's pod.
-- Any other failure after which the node, reading the attachment back, finds the host link or the pod link outside its VRF, a stray route or address through one of the attachment's links, or state it cannot read, such as a namespace it cannot verify.
+- Any other failure after which the node, reading the attachment back, finds the host link, the pod link or the packet device outside its VRF, a stray route or address through one of the attachment's links, or state it cannot read, such as a namespace or packet device it cannot verify.
+
+A pass that fails before it reaches the host link leaves a live link exactly as it was, with the enforcement and listener mark of the last pass that registered it. Those steps are the underlay MTU check (`MTUExceedsUnderlay`), opening the pod's namespace (`NamespaceUnavailable`), setting up the gVPC's host VRF, and verifying the namespaces and finding or creating the veth pair. A `PublicListener` grant made since the last registration confines the link only once a pass gets past them.
 
 A link that was not yet up, for a new attachment or one a failed provision left down, stays down when any step fails, so it carries nothing until a pass completes. Refusals are unchanged: a link, route or device another attachment owns is never changed.
 

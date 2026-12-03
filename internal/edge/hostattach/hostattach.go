@@ -609,8 +609,8 @@ func configureHostLink(
 	return nil
 }
 
-// enslave sets the host link's VRF master; a variable so a test can make a
-// re-enslave fail.
+// enslave sets the VRF master of the host link or the TUN; a variable so a
+// test can make a re-enslave fail.
 var enslave = func(h *netlink.Handle, link netlink.Link, index int) error {
 	return h.LinkSetMasterByIndex(link, index)
 }
@@ -713,7 +713,7 @@ func ensureTUN(h *netlink.Handle, pod *Namespace, a Attachment) error {
 	if err != nil {
 		return fmt.Errorf("hostattach: look up pod VRF %q: %w", a.PodVRF, err)
 	}
-	if err := h.LinkSetMasterByIndex(tun, vrfLink.Attrs().Index); err != nil {
+	if err := enslave(h, tun, vrfLink.Attrs().Index); err != nil {
 		return fmt.Errorf("hostattach: enslave TUN %q to %q: %w", a.TUN.Name, a.PodVRF, err)
 	}
 	if err := ensureMTU(h, tun, a.TUN.effectiveMTU(a.MTU)); err != nil {

@@ -328,7 +328,7 @@ func repairAttachment() Attachment {
 // error. A failed host-state step after register, which has then already
 // made the link's enforcement current, leaves the link up and carrying
 // traffic. A failed register, which may leave enforcement missing, a failed
-// re-enslave of a link that drifted out of its VRF, a failed prune, which
+// re-enslave of a host link or TUN that drifted out of its VRF, a failed prune, which
 // leaves a stray route forwarding past the datapath, and a failure that
 // leaves a stray readback finds, take it down. A later repair succeeds, the
 // attachment reads back clean and traffic passes.
@@ -416,6 +416,74 @@ func TestFailedRepairKeepsLiveLinkUp(t *testing.T) {
 			want:    errInjected,
 			wantUp:  false,
 			recover: func() { enslave = realEnslave },
+		},
+		{
+			// A TUN that drifted out of the pod VRF, whose re-enslave fails
+			// after register: packets the pod writes to it would route
+			// through the pod's main table, so the link goes down.
+			name: "TUNReenslaveFails",
+			inject: func() {
+				pod.do(t, func() error {
+					tun, err := netlink.LinkByName(a.TUN.Name)
+					if err != nil {
+						return err
+					}
+					return netlink.LinkSetNoMaster(tun)
+				})
+				enslave = func(h *netlink.Handle, link netlink.Link, index int) error {
+					if link.Attrs().Name == a.TUN.Name {
+						return errInjected
+					}
+					return realEnslave(h, link, index)
+				}
+			},
+			repair: func() error {
+				registered = false
+				_, err := ProvisionRegistered(hostH, podH, a, recordRegister)
+				if !registered {
+					t.Error("the TUN enslave failed before register")
+				}
+				return err
+			},
+			want:    errInjected,
+			wantUp:  false,
+			recover: func() { enslave = realEnslave },
+		},
+		{
+			// A prefix whose host route another link took over, which the
+			// repair refuses after register. Traffic for the prefix keeps
+			// going to its existing owner, so access does not widen: plain
+			// drift, and the link stays up.
+			name: "PrefixRouteOwnedElsewhere",
+			inject: func() {
+				host.do(t, func() error {
+					other, err := netlink.LinkByName("repair-wl")
+					if err != nil {
+						return err
+					}
+					return netlink.RouteReplace(&netlink.Route{LinkIndex: other.Attrs().Index,
+						Table: int(res.HostTable), Dst: ip6Net(a.Prefixes[0].String())})
+				})
+			},
+			repair: func() error {
+				_, err := Provision(hostH, podH, a)
+				if isFailClosed(err) {
+					t.Errorf("refused prefix route = %v, want it not fail-closed", err)
+				}
+				return err
+			},
+			want:   ErrNotOwned,
+			wantUp: true,
+			recover: func() {
+				host.do(t, func() error {
+					other, err := netlink.LinkByName("repair-wl")
+					if err != nil {
+						return err
+					}
+					return netlink.RouteDel(&netlink.Route{LinkIndex: other.Attrs().Index,
+						Table: int(res.HostTable), Dst: ip6Net(a.Prefixes[0].String())})
+				})
+			},
 		},
 		{
 			// An MTU the kernel rejects fails after register, which has made

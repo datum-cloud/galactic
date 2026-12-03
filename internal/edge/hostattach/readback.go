@@ -29,8 +29,8 @@ var ErrDrift = errors.New("hostattach: kernel state does not match the attachmen
 // an attachment is only programmed once Readback passes.
 //
 // Drift that can widen what the attachment reaches is fail-closed: the host
-// or pod link outside its VRF, a stray address or route, or a link, VRF or
-// listing that cannot be read to tell. A live link with such drift must not
+// link, pod link or TUN outside its VRF, a stray address or route, or a link,
+// VRF or listing that cannot be read to tell. A live link with such drift must not
 // stay up after a failed repair.
 func Readback(host, pod *Namespace, a Attachment) error {
 	if err := verifyBoth(host, pod); err != nil {
@@ -95,9 +95,19 @@ func Readback(host, pod *Namespace, a Attachment) error {
 	checkLocalRoute(podH, a.PodTable, a.Address, add)
 
 	if a.TUN != nil {
-		// The packet device's VRF is plain drift: the pod reads it, and a
-		// device another owner put at its name is refused, not adopted.
-		tun, err := checkLink(podH, a.TUN.Name, a.PodVRF, add, add)
+		// A TUN outside the pod VRF is fail-closed: packets the pod writes
+		// to it route through the pod's main table instead of the
+		// attachment's. Another device at its name is refused, not adopted,
+		// and carries nothing the pod writes, so its VRF is plain drift; a
+		// stray route through it is still fail-closed below. A TUN that
+		// cannot be read leaves its strays unchecked, so it is fail-closed.
+		tunMaster := add
+		if l, err := podH.LinkByName(a.TUN.Name); err == nil {
+			if _, ok := l.(*netlink.Tuntap); ok {
+				tunMaster = addClosed
+			}
+		}
+		tun, err := checkLink(podH, a.TUN.Name, a.PodVRF, add, tunMaster)
 		if err == nil {
 			if want := a.TUN.effectiveMTU(a.MTU); tun.Attrs().MTU != want {
 				add("TUN %q MTU %d, want %d", a.TUN.Name, tun.Attrs().MTU, want)
@@ -123,7 +133,7 @@ func Readback(host, pod *Namespace, a Attachment) error {
 				add("read pod forwarding: %v", err)
 			}
 		} else {
-			add("%v", err)
+			addClosed("%v", err)
 		}
 	}
 
