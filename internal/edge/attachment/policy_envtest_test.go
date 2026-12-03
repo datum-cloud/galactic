@@ -155,6 +155,7 @@ func TestPolicies(t *testing.T) {
 			})
 		}, false},
 		{"provider sets Programmed", pod1, condition(galacticv1alpha1.EdgeAttachmentProgrammed), false},
+		{"provider sets an undefined condition", pod1, condition("Bogus"), false},
 		{"provider changes address", pod1, func(a *galacticv1alpha1.EdgeAttachment) {
 			a.Status.Address = "fd00:10:0:e::9"
 		}, false},

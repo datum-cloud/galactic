@@ -412,7 +412,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 		return
 	}
 	transport := transportOf(r)
-	lease, admitted, err := s.admit(r.Context(), transport, token, vpcName)
+	lease, admitted, err := s.admit(WithRemote(r.Context(), r.RemoteAddr), transport, token, vpcName)
 	if !admitted {
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeLimited,
 			"too many admissions in progress for one credential", nil)
@@ -429,7 +429,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 	}
 	defer func() {
 		if err := lease.Close(); err != nil {
-			s.log.Warn("could not release admission lease", "error", err)
+			s.log.Warn("could not release admission lease", "remote", r.RemoteAddr, "error", err)
 		}
 	}()
 	info := lease.Info()
@@ -461,8 +461,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 		}
 	}()
 	defer func() { cancel(); <-watchDone }()
-	log := s.log.With("transport", transport, "session", info.ID, "connector", info.Connector,
-		"principal", info.Principal, "vpc", info.VPC, "prefix", info.Prefix, "attachment", info.Attachment,
+	log := s.log.With("transport", transport, "remote", r.RemoteAddr,
+		"session", info.ID, "connector", info.Connector, "principal", info.Principal,
+		"vpc", info.VPC, "prefix", info.Prefix, "attachment", info.Attachment,
 		"claim", info.Claim, "epoch", info.Epoch)
 	sess, err := s.backend.Open(ctx, info)
 	if err != nil {
@@ -995,7 +996,8 @@ func admissionStatus(w http.ResponseWriter, err error) (int, string) {
 func (s *Server) reject(w http.ResponseWriter, r *http.Request, status int, outcome, reason string, err error) {
 	transport := transportOf(r)
 	requestsTotal.WithLabelValues(transport, outcome).Inc()
-	s.log.Info("CONNECT-IP request rejected", "transport", transport, "status", status, "outcome", outcome,
+	s.log.Info("CONNECT-IP request rejected", "transport", transport, "remote", r.RemoteAddr,
+		"status", status, "outcome", outcome,
 		"reason", reason, "error", err)
 	w.WriteHeader(status)
 }

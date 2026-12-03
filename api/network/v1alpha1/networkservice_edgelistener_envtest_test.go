@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	exactlyOneBackendSourceMsg = "exactly one of backendSelector and edgeListenerRef is required"
+	exactlyOneBackendSourceMsg = "choose attachment backends or an edgeListenerRef"
 	emptySelectorMsg           = "backendSelector must not be empty"
 )
 
@@ -38,6 +38,11 @@ func TestNetworkServiceBackendSource(t *testing.T) {
 			s.Spec.BackendSelector = metav1.LabelSelector{}
 			s.Spec.EdgeListenerRef = listener
 		}, ""},
+		{"AddressesAndListener", func(s *networkv1alpha1.NetworkService) {
+			s.Spec.BackendSelector = metav1.LabelSelector{}
+			s.Spec.BackendAddresses = &[]string{"2001:db8::1"}
+			s.Spec.EdgeListenerRef = listener
+		}, exactlyOneBackendSourceMsg},
 		{"Both", func(s *networkv1alpha1.NetworkService) { s.Spec.EdgeListenerRef = listener }, exactlyOneBackendSourceMsg},
 		{"Neither", func(s *networkv1alpha1.NetworkService) {
 			s.Spec.BackendSelector = metav1.LabelSelector{}

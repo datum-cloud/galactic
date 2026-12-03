@@ -157,8 +157,8 @@ func TestReattachEgress_MovesAttachmentsToTheNewProgram(t *testing.T) { //nolint
 		if tokenAfter != tokenBefore {
 			t.Errorf("idempotent CNI ADD rotated token from %d to %d", tokenBefore, tokenAfter)
 		}
-		if got, want := filterProgID(t, uplinkLink, filterName), progID(t, previous.UsidIngress); got != want {
-			t.Errorf("uplink0's usid_ingress filter runs program %d, want it untouched at %d", got, want)
+		if got, want := ingressProgID(t, uplinkLink), progID(t, previous.UsidIngress); got != want {
+			t.Errorf("uplink0's usid_ingress runs program %d, want it untouched at %d", got, want)
 		}
 
 		replaced, err = ReattachEgress(current.UsidServiceEgress, current.UsidEgress, current.AttachmentIdentityTable)

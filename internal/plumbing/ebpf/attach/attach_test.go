@@ -152,8 +152,8 @@ func TestLoadAttach_SurvivesRestartWithMapsIntact(t *testing.T) {
 			return fmt.Errorf("locator_table entry after restart: generation = %d, want 1", val.Generation)
 		}
 
-		// Re-attach must replace the existing filter, not stack a second
-		// one alongside it.
+		// Re-attach must update the existing tcx link or replace the
+		// existing filter, not stack a second attachment alongside it.
 		link, err := netlink.LinkByName(ifaceName)
 		if err != nil {
 			return fmt.Errorf("find link: %w", err)
@@ -162,11 +162,15 @@ func TestLoadAttach_SurvivesRestartWithMapsIntact(t *testing.T) {
 		if err != nil {
 			return fmt.Errorf("list filters: %w", err)
 		}
-		if len(filters) != 1 {
-			return fmt.Errorf("filter count after re-attach = %d, want 1 (idempotent replace, not a duplicate)",
-				len(filters))
+		tcx, err := tcxIngressIDs(ifaceName)
+		if err != nil && !errors.Is(err, ebpf.ErrNotSupported) {
+			return fmt.Errorf("query tcx ingress chain: %w", err)
 		}
-		return nil
+		if n := len(filters) + len(tcx); n != 1 {
+			return fmt.Errorf("attachments after re-attach = %d (%d filters, %d tcx), want 1 "+
+				"(idempotent replace, not a duplicate)", n, len(filters), len(tcx))
+		}
+		return Detach([]string{ifaceName})
 	})
 	if err != nil {
 		t.Fatalf("post-restart verification: %v", err)

@@ -131,7 +131,7 @@ has no name for.
 | Egress             | `egress_route_encap_failed`, `egress_route_fib_lookup_failed`, `egress_route_redirect_failed`, `public_uplink_redirect_failed`   | Tenant traffic leaving the node couldn't be encapsulated or sent                                  |
 | Service routes     | `service_route_denied`, `service_route_redirect_failed`                                                                          | A private service route refused the sender, or its redirect to the target failed                  |
 | IPv4 VIP           | `vip_xlat_failed`, `vip_ipv4_fragment`, `vip_udp_no_checksum`, `vip_ipv4_backend`, `vip_ttl_exceeded`                            | An IPv4 VIP packet was untranslatable; `vip_ipv4_backend` means a pre-translation router          |
-| Edge listener      | `listener_unmatched_egress`                                                                                                      | An Edge public listener sent traffic other than a VIP reply                                       |
+| Edge listener      | `listener_unmatched_egress`                                                                                                      | An Edge public listener sent traffic other than a VIP reply or a translatable error about one     |
 
 ```promql
 sum by (node, reason) (rate(galactic_usid_drops_total[5m])) > 0

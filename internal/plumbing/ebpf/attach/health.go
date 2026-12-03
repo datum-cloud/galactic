@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -89,18 +90,93 @@ func checkMapsReachable(objs *prog.UsidObjects) error {
 	return errors.Join(errs...)
 }
 
-// IngressAttachedTo reports whether usid_ingress's filter is on the ingress of
-// iface, or of every member of iface where it is a bond or a VLAN on one,
+// IngressAttachedTo reports whether usid_ingress receives the traffic arriving
+// on iface, or on every member of iface where it is a bond or a VLAN on one,
 // since tc ingress classifies a bond's traffic on its members. A nil error
 // means a packet received on iface, or handed up from its XDP hook, reaches
 // usid_ingress. galactic-gateway checks its public interface this way before
 // it reports that it delivers to backends on its own node.
+//
+// That asks for more than the CNI health check does. Being attached is not
+// enough: a tcx program that returns TC_ACT_OK, as Cilium's does, ends the
+// chain, so usid_ingress receives traffic only when nothing runs ahead of it.
+// See checkReceivesOne.
 func IngressAttachedTo(iface string) error {
 	names, err := expandBondSlaves([]string{iface})
 	if err != nil {
 		return fmt.Errorf("attach: expand %q: %w", iface, err)
 	}
-	return checkAttached(names)
+	if len(names) == 0 {
+		return fmt.Errorf("attach: %q resolved to no interfaces", iface)
+	}
+	var errs []error
+	for _, name := range names {
+		if err := checkReceivesOne(name); err != nil {
+			errs = append(errs, fmt.Errorf("attach: interface %q: %w", name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// checkReceivesOne reports whether usid_ingress is the first program name's
+// ingress traffic meets. It passes only for this package's tcx link at the
+// head of the tcx chain, or for the classic filter with an empty or absent
+// tcx chain, since the kernel runs every tcx program before any classic
+// filter.
+//
+// A link that another program's link was put ahead of fails until a
+// reconcile moves it back to the head. The CNI health check accepts that
+// placement and asks for the reconcile. This check withholds local delivery
+// until the reconcile has run.
+func checkReceivesOne(name string) error {
+	iface, err := linkByNameFn(name)
+	if err != nil {
+		return fmt.Errorf("find link: %w", err)
+	}
+	ifindex := iface.Attrs().Index
+
+	chain, err := tcxIngressLinkIDsFn(ifindex)
+	if errors.Is(err, ebpf.ErrNotSupported) {
+		chain, err = nil, nil // no tcx, so nothing runs ahead of the classic filter
+	}
+	if err != nil {
+		return fmt.Errorf("query tcx ingress chain: %w", err)
+	}
+
+	ours, pinned, err := pinnedIngressLinkID(name, ifindex)
+	if err != nil {
+		return err
+	}
+	if pinned {
+		switch pos := slices.Index(chain, ours); {
+		case pos == 0:
+			return nil
+		case pos > 0:
+			return fmt.Errorf("usid_ingress tcx link %d is attached but %d tcx program(s) run ahead of it "+
+				"and may keep traffic from it; the next reconcile moves it back to the head", ours, pos)
+		}
+		// Pinned but off the chain: only the classic filter can be in place.
+	}
+
+	filters, err := filterListFn(iface, netlink.HANDLE_MIN_INGRESS)
+	if err != nil {
+		return fmt.Errorf("list filters: %w", err)
+	}
+	if !slices.ContainsFunc(filters, isIngressFilter) {
+		return errors.New("galactic uSID ingress program not attached (no tcx link or tc filter)")
+	}
+	if len(chain) > 0 {
+		return fmt.Errorf("usid_ingress is attached only as a classic tc filter, and %d tcx program(s) "+
+			"run ahead of it and may keep traffic from it", len(chain))
+	}
+	return nil
+}
+
+// isIngressFilter reports whether f is this package's classic usid_ingress
+// filter.
+func isIngressFilter(f netlink.Filter) bool {
+	bpfFilter, ok := f.(*netlink.BpfFilter)
+	return ok && bpfFilter.Name == filterName
 }
 
 // checkAttached confirms this package's TC-BPF ingress filter is present on
@@ -121,25 +197,29 @@ func checkAttached(ifaces []string) error {
 	return errors.Join(errs...)
 }
 
-// checkAttachedOne confirms the filter is present among name's ingress filters,
-// matched by name rather than by descriptor number, which is process-local and
-// not comparable against a netlink query result.
+// checkAttachedOne confirms usid_ingress is on name's ingress, through this
+// package's pinned tcx link or its classic filter. The filter is matched by
+// name rather than by descriptor number, which is process-local and not
+// comparable against a netlink query result.
 func checkAttachedOne(name string) error {
 	iface, err := linkByNameFn(name)
 	if err != nil {
 		return fmt.Errorf("find link: %w", err)
 	}
 
+	onTCX, tcxErr := tcxIngressAttached(name, iface.Attrs().Index)
+	if onTCX {
+		return nil
+	}
+
 	filters, err := filterListFn(iface, netlink.HANDLE_MIN_INGRESS)
 	if err != nil {
-		return fmt.Errorf("list filters: %w", err)
+		return errors.Join(fmt.Errorf("list filters: %w", err), tcxErr)
 	}
-	for _, f := range filters {
-		if bpfFilter, ok := f.(*netlink.BpfFilter); ok && bpfFilter.Name == filterName {
-			return nil
-		}
+	if slices.ContainsFunc(filters, isIngressFilter) {
+		return nil
 	}
-	return errors.New("galactic uSID ingress filter not attached")
+	return errors.Join(errors.New("galactic uSID ingress program not attached (no tcx link or tc filter)"), tcxErr)
 }
 
 // Handle bundles loaded objects with a health check, so a caller can query
@@ -193,7 +273,11 @@ func (h *Handle) Healthy() error {
 	reportPreemption(h.Objs)
 
 	healthErr := Health(h.Objs, ifaces)
-	if healthErr != nil {
+	if healthErr != nil || slices.ContainsFunc(ifaces, ingressLinkMisplaced) {
+		// A misplaced tcx link is still attached, so it is not unhealthy, but
+		// only a reconcile moves it back to the head. Nothing else asks for
+		// one when another program's link is created on an otherwise quiet
+		// node.
 		h.Watcher.Reconcile() // nil-safe no-op if no Watcher is wired up
 	}
 	if h.Watcher != nil && !h.Watcher.Alive() {
