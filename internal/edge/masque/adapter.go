@@ -405,6 +405,8 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 		return nil, admitUnauthenticated, err
 	case errors.Is(err, connectip.ErrForbidden):
 		return nil, admitForbidden, err
+	case errors.Is(err, connectip.ErrReleasePending):
+		return nil, admitReleasePending, err
 	case err != nil:
 		return nil, admitAuthorizerFailed, err
 	}

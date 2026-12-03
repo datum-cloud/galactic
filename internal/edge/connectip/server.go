@@ -978,14 +978,20 @@ func answerAddressRequests(ctx context.Context, log *slog.Logger, conn tunnel, a
 }
 
 // admissionStatus returns the HTTP status and outcome for an Admit error,
-// and asks for a bearer credential when the error is ErrUnauthenticated.
+// asks for a bearer credential when the error is ErrUnauthenticated, and
+// sets Retry-After when it carries a RetryAfterError.
 func admissionStatus(w http.ResponseWriter, err error) (int, string) {
+	if retry, ok := errors.AsType[*RetryAfterError](err); ok {
+		w.Header().Set("Retry-After", FormatRetryAfter(retry.After))
+	}
 	switch {
 	case errors.Is(err, ErrUnauthenticated):
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		return http.StatusUnauthorized, outcomeUnauthenticated
 	case errors.Is(err, ErrForbidden):
 		return http.StatusForbidden, outcomeForbidden
+	case errors.Is(err, ErrReleasePending):
+		return http.StatusServiceUnavailable, outcomeReleasePending
 	default:
 		return http.StatusServiceUnavailable, outcomeUnavailable
 	}

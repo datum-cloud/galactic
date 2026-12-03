@@ -1,0 +1,203 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package authority
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/connectip"
+)
+
+// TestPendingReleaseResponse refuses a connector's second pod while the
+// first pod's authorization is released, with reason pending_release and a
+// Retry-After for the rest of its retry window. Another 503 carries neither.
+func TestPendingReleaseResponse(t *testing.T) {
+	f := newMetricFixture(t, testVPCID)
+	if code, _ := f.authorize(testPodA); code != http.StatusOK {
+		t.Fatalf("Authorize = %d, want 200", code)
+	}
+	rec := f.record(testPodB)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("second pod's Authorize = %d, want 503", rec.Code)
+	}
+	var body errorBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Reason != ReasonPendingRelease {
+		t.Errorf("reason = %q, want %q", body.Reason, ReasonPendingRelease)
+	}
+	// The first authorization was retired just now, so RetryWindow is
+	// nearly all left.
+	after, ok := connectip.ParseRetryAfter(rec.Header().Get("Retry-After"))
+	if !ok || after < RetryWindow-time.Second || after > RetryWindow {
+		t.Errorf("Retry-After = %q, want about %v", rec.Header().Get("Retry-After"), RetryWindow)
+	}
+
+	g := newMetricFixture(t, "")
+	rec = g.record(testPodA)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("Authorize without fabric ID = %d, want 503", rec.Code)
+	}
+	if v := rec.Header().Get("Retry-After"); v != "" {
+		t.Errorf("Retry-After = %q, want none", v)
+	}
+	var other errorBody
+	if err := json.Unmarshal(rec.Body.Bytes(), &other); err != nil {
+		t.Fatal(err)
+	}
+	if other.Reason != "" {
+		t.Errorf("reason = %q, want none", other.Reason)
+	}
+}
+
+// record sends an Authorize call of the fixture's credential from pod and
+// returns the whole response.
+func (f *metricFixture) record(pod string) *httptest.ResponseRecorder {
+	f.t.Helper()
+	req := authorizeRequest(f.t, pod, AuthorizeRequest{Credential: f.issued.Credential, VPC: f.vpc,
+		Nonce: rand.Text(), Issued: time.Now()})
+	rec := httptest.NewRecorder()
+	f.handler.ServeHTTP(rec, req)
+	return rec
+}
+
+func authorizeRequest(t *testing.T, token string, body AuthorizeRequest) *http.Request {
+	t.Helper()
+	b, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, PathAuthorize, bytes.NewReader(b))
+	req.Header.Set("Authorization", "Bearer "+token)
+	return req
+}
+
+func TestReleaseWait(t *testing.T) {
+	t0 := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	a := &Authority{Now: func() time.Time { return t0 }}
+	retiredAt := func(d time.Duration, allocations int) *galacticv1alpha1.EdgeService {
+		s := &galacticv1alpha1.EdgeService{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{
+			AnnotationRetiredAt: t0.Add(d).Format(time.RFC3339Nano),
+		}}}
+		s.Status.Allocations = make([]galacticv1alpha1.EdgeAllocation, allocations)
+		return s
+	}
+	for name, tc := range map[string]struct {
+		s    *galacticv1alpha1.EdgeService
+		want time.Duration
+	}{
+		"retired now":                       {retiredAt(0, 0), RetryWindow},
+		"retired 4s ago":                    {retiredAt(-4*time.Second, 0), RetryWindow - 4*time.Second},
+		"retry window passed":               {retiredAt(-time.Minute, 0), -time.Minute + RetryWindow},
+		"window passed, core holds address": {retiredAt(-time.Minute, 1), allocationReleaseWait},
+		"core holds address, window longer": {retiredAt(0, 1), RetryWindow},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := a.releaseWait(tc.s); got != tc.want {
+				t.Fatalf("releaseWait = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestClientPendingRelease has the provider's Client read the authority's
+// pending-release refusal as connectip.ErrReleasePending carrying its
+// Retry-After.
+func TestClientPendingRelease(t *testing.T) {
+	f := newMetricFixture(t, testVPCID)
+	if code, _ := f.authorize(testPodA); code != http.StatusOK {
+		t.Fatalf("Authorize = %d, want 200", code)
+	}
+	c := tlsClient(t, f.handler, testPodB)
+	_, err := c.Authorize(t.Context(), f.issued.Credential, f.vpc)
+	if !errors.Is(err, connectip.ErrReleasePending) {
+		t.Fatalf("Authorize = %v, want ErrReleasePending", err)
+	}
+	retry, ok := errors.AsType[*connectip.RetryAfterError](err)
+	if !ok || retry.After < RetryWindow-time.Second || retry.After > RetryWindow {
+		t.Fatalf("Authorize = %#v, want a RetryAfterError of about %v", err, RetryWindow)
+	}
+}
+
+// TestClientOtherUnavailable keeps every other 503, including one from an
+// authority that sends no reason, a generic error, and waits minReleaseWait
+// for a pending release without Retry-After.
+func TestClientOtherUnavailable(t *testing.T) {
+	const pending = `{"reason":"pending_release"}`
+	for name, tc := range map[string]struct {
+		body, retryAfter string
+		pending          bool
+		after            time.Duration
+	}{
+		"no reason":               {body: `{"error":"Service Unavailable"}`, retryAfter: "7"},
+		"other reason":            {body: `{"error":"Service Unavailable","reason":"other"}`},
+		"no body":                 {},
+		"pending, Retry-After":    {body: pending, retryAfter: "7", pending: true, after: 7 * time.Second},
+		"pending, no Retry-After": {body: pending, pending: true, after: minReleaseWait},
+		"pending, HTTP-date retry": {body: pending, retryAfter: "Wed, 21 Oct 2026 07:28:00 GMT",
+			pending: true, after: minReleaseWait},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := tlsClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(tc.body))
+			}), testPodA)
+			_, err := c.Authorize(t.Context(), "credential", "vpc")
+			if err == nil {
+				t.Fatal("Authorize succeeded")
+			}
+			if got := errors.Is(err, connectip.ErrReleasePending); got != tc.pending {
+				t.Fatalf("Authorize = %v, pending release %v, want %v", err, got, tc.pending)
+			}
+			if !tc.pending {
+				return
+			}
+			if retry, ok := errors.AsType[*connectip.RetryAfterError](err); !ok || retry.After != tc.after {
+				t.Fatalf("Authorize = %#v, want a RetryAfterError of %v", err, tc.after)
+			}
+		})
+	}
+}
+
+// pemCertificate is the PEM block type of a certificate.
+const pemCertificate = "CERTIFICATE"
+
+// tlsClient serves h over TLS 1.3 and returns a Client that calls it with
+// token.
+func tlsClient(t *testing.T, h http.Handler, token string) *Client {
+	t.Helper()
+	ts := httptest.NewUnstartedServer(h)
+	ts.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
+	ts.StartTLS()
+	t.Cleanup(ts.Close)
+	dir := t.TempDir()
+	caFile, tokenFile := filepath.Join(dir, "ca.crt"), filepath.Join(dir, "token")
+	ca := pem.EncodeToMemory(&pem.Block{Type: pemCertificate, Bytes: ts.Certificate().Raw})
+	if err := os.WriteFile(caFile, ca, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokenFile, []byte(token+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return &Client{URL: ts.URL, TokenFile: tokenFile, CAFile: caFile, Timeout: 5 * time.Second}
+}

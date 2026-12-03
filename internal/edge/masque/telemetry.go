@@ -24,6 +24,10 @@ const (
 	// admitAuthorizerFailed is any other Authorizer error, its timeout
 	// included.
 	admitAuthorizerFailed = "authorizer_failed"
+	// admitReleasePending is the Authorizer's
+	// connectip.ErrReleasePending: the connector reconnected before its
+	// previous authorization was released. It is routine, not a failure.
+	admitReleasePending = "release_pending"
 	// admitInvalidGrant is a grant that fails validation.
 	admitInvalidGrant = "invalid_grant"
 	// admitNoLease is an instance that holds no lease.

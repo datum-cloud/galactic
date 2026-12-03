@@ -3246,6 +3246,43 @@ tests:
                 backend_error or setup_failed. galactic_masque_admissions_total by outcome names the stage that refused
                 them (authorizer_failed, attachment_failed, route_refused, route_failed or replace_failed).
 
+  # A connector reconnecting in a loop, refused as release_pending while its
+  # previous authorization is released, is not a provider failure, so
+  # masque-f does not fire. Those refusals stay out of the total too, so they
+  # cannot hide masque-g's one-in-three unavailable share.
+  - interval: 30s
+    input_series:
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-f",node="edge-f",transport="h3",outcome="release_pending"}'
+        values: "0+5x60"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-f",node="edge-f",transport="h3",outcome="accepted"}'
+        values: "0+1x60"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-g",node="edge-g",transport="h3",outcome="release_pending"}'
+        values: "0+10x60"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-g",node="edge-g",transport="h3",outcome="unavailable"}'
+        values: "0+1x60"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-g",node="edge-g",transport="h3",outcome="accepted"}'
+        values: "0+2x60"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: GalacticMasqueRequestsFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              job: masque-provider
+              namespace: masque-system
+              pod: masque-g
+              node: edge-g
+            exp_annotations:
+              summary: "MASQUE provider masque-g fails a large share of CONNECT-IP requests"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasquerequestsfailing"
+              description: >-
+                33.33% of the CONNECT-IP requests masque-g answered in the last 30
+                minutes failed on the provider's side: refused as unavailable or backend_unavailable, or ended by a
+                backend_error or setup_failed. galactic_masque_admissions_total by outcome names the stage that refused
+                them (authorizer_failed, attachment_failed, route_refused, route_failed or replace_failed).
+
   # Refused claims in every 15-minute window fire; two failed claims and
   # accepted claims do not.
   - interval: 30s

@@ -51,6 +51,9 @@ const (
 	// outcomeUnavailable is a closing server, or Admission failing for any
 	// reason but authentication and authorization.
 	outcomeUnavailable = "unavailable"
+	// outcomeReleasePending is Admission refusing with ErrReleasePending:
+	// the connector's previous admission is still being released.
+	outcomeReleasePending = "release_pending"
 	// outcomeInvalidGrant is an admitted request whose lease is missing or
 	// fails the grant checks.
 	outcomeInvalidGrant = "invalid_grant"
