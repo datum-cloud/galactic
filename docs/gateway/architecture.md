@@ -25,6 +25,8 @@ All gateways advertise a VIP identically through `BGPAdvertisement` resources co
 
 A backend needs a valid node locator, VPC identity and attachment context. The gateway encodes the backend slot in the uSID; the backend's ingress translation row includes that slot. Gateway and router releases must agree on this map/key contract. A new gateway paired with an older router that has not written slot-aware rows drops the affected flows.
 
+Address selection can narrow the backend set to specific IPv6 addresses in eligible VPCAttachments. The reply translation key includes VPC, backend socket, protocol and VIP family. Two services with different VIPs of the same family cannot share that backend socket. The older rule retains the claim.
+
 The router owns each backend's `ServiceVIPBinding` and reports `Bound` after programming its rows. IPv4 VIP advertisement is additionally gated on these bindings. See [IPv4 rollout](deployment.md#rolling-out-and-rolling-back-ipv4-vips) before enabling the feature or rolling either backend component back.
 
 ## Datapath
