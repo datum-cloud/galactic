@@ -379,10 +379,11 @@ func (a *Adapter) Admit(ctx context.Context, credential, vpc string) (connectip.
 	if err != nil {
 		// The error names the connector but never the credential.
 		// A client's bad credential is routine, so it is logged below Info.
+		remote := connectip.RemoteFromContext(ctx)
 		if outcome == admitUnauthenticated || outcome == admitForbidden {
-			a.log.Debug("admission refused", "outcome", outcome, "vpc", vpc, "error", err)
+			a.log.Debug("admission refused", "outcome", outcome, "remote", remote, "vpc", vpc, "error", err)
 		} else {
-			a.log.Info("admission refused", "outcome", outcome, "vpc", vpc, "error", err)
+			a.log.Info("admission refused", "outcome", outcome, "remote", remote, "vpc", vpc, "error", err)
 		}
 	}
 	return l, err
