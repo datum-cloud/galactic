@@ -24,3 +24,15 @@ func TestSourceFilterControlSetDisableFailing(t *testing.T) {
 	var nilControl *SourceFilterControl
 	nilControl.SetDisableFailing(true)
 }
+
+func TestSourceFilterControlSetConfiguredMode(t *testing.T) {
+	c := &SourceFilterControl{configuredMode: prometheus.NewGauge(prometheus.GaugeOpts{Name: "t"})}
+	for _, mode := range []int{2, 1, 0, -1} {
+		c.SetConfiguredMode(mode)
+		if got := testutil.ToFloat64(c.configuredMode); got != float64(mode) {
+			t.Errorf("SetConfiguredMode(%d): gauge %v", mode, got)
+		}
+	}
+	var nilControl *SourceFilterControl
+	nilControl.SetConfiguredMode(2)
+}

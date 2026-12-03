@@ -255,6 +255,13 @@ an invalid configuration, the container writes mode `off` and starts nothing.
   health service reports `NOT_SERVING` and
   `galactic_cni_src_filter_disable_failing` reads 1, which
   `GalacticSrcFilterOffFailing` alerts on.
+- **Mode mismatch.** `galactic_cni_src_filter_configured_mode` reports the
+  mode the setting names, before the rest is validated.
+  `GalacticSrcFilterModeMismatch` fires when it differs from
+  `galactic_usid_src_filter_mode` for 10 minutes, or when anything but off
+  is configured, including an unparsable mode, and the mode in force cannot
+  be read. This catches a filter left
+  off by an invalid configuration.
 - **Triggers.** Startup, every debounced re-evaluation of the attach watch loop
   (`Watcher.Reevaluated`), and a 60 s resync that keeps running if the watch
   loop dies. The resync also logs the most-denied sources at debug level.

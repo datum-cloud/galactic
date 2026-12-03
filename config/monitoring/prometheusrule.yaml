@@ -1131,6 +1131,34 @@ spec:
               galactic-cni on {{ $labels.node }} has failed to write mode off to the SRv6 source filter for 5
               minutes. The mode a previous run left in the pinned map stays active, and in enforce mode it drops
               every fabric source missing from the allow-list. galactic-cni's log has the map error.
+        # The node is configured to filter SRv6 sources and is not, usually
+        # because an invalid configuration made galactic-cni write mode off.
+        - alert: GalacticSrcFilterModeMismatch
+          expr: |
+            (
+              max by (node) (galactic_cni_src_filter_configured_mode{job="galactic-cni"})
+                != on (node)
+              max by (node) (galactic_usid_src_filter_mode{job="galactic-cni"})
+            )
+            or
+            (
+              max by (node) (galactic_cni_src_filter_configured_mode{job="galactic-cni"}) != 0
+                unless on (node)
+              max by (node) (galactic_usid_src_filter_mode{job="galactic-cni"})
+            )
+          for: 10m
+          labels:
+            severity: critical
+            service: galactic
+            team: connect
+          annotations:
+            summary: "SRv6 source filter on {{ $labels.node }} is not in its configured mode"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticsrcfiltermodemismatch"
+            description: >-
+              galactic-cni on {{ $labels.node }} is configured with SRv6 source filter mode {{ $value }} (0 off,
+              1 audit, 2 enforce, -1 unparsable), but for 10 minutes the mode in force has differed or could not
+              be read. An invalid configuration turns the filter off. galactic-cni's log names the setting it
+              rejected.
         - alert: GalacticCNIMetricsDown
           expr: up{job="galactic-cni"} == 0
           for: 5m

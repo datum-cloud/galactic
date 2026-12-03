@@ -16,9 +16,61 @@ import (
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
 
+	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/plumbing/ebpf/srcfiltermap"
 	"go.datum.net/galactic/internal/srcfilter"
 )
+
+func TestConfiguredSourceFilterMode(t *testing.T) {
+	const domain = "2001:db8::/32"
+	enforce := srcfilter.ModeEnforce.String()
+	cases := []struct {
+		name    string
+		env     map[string]string
+		want    int
+		invalid bool // LoadSettings rejects env, so the filter is left off
+	}{
+		{name: "unset", env: nil, want: 0},
+		{name: "off", env: map[string]string{config.EnvCNISRv6SourceFilter: srcfilter.ModeOff.String()}, want: 0},
+		{name: "audit, any case", env: map[string]string{
+			config.EnvCNISRv6SourceFilter:   "Audit",
+			config.EnvCNISRv6DomainPrefixes: domain,
+		}, want: 1},
+		{name: "enforce without domain prefixes", env: map[string]string{
+			config.EnvCNISRv6SourceFilter:   enforce,
+			config.EnvCNISRv6FabricNextHops: "fe80::/10",
+		}, want: 2, invalid: true},
+		{name: "enforce without fabric next hops", env: map[string]string{
+			config.EnvCNISRv6SourceFilter:   enforce,
+			config.EnvCNISRv6DomainPrefixes: domain,
+		}, want: 2, invalid: true},
+		{name: "enforce with a bad prefix", env: map[string]string{
+			config.EnvCNISRv6SourceFilter:   enforce,
+			config.EnvCNISRv6DomainPrefixes: domain,
+			config.EnvCNISRv6FabricNextHops: "not-a-prefix",
+		}, want: 2, invalid: true},
+		{name: "unparsable mode", env: map[string]string{
+			config.EnvCNISRv6SourceFilter:   "enforcing",
+			config.EnvCNISRv6DomainPrefixes: domain,
+		}, want: srcFilterModeUnparsable, invalid: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			getenv := func(k string) string { return tc.env[k] }
+			if got := configuredSourceFilterMode(getenv); got != tc.want {
+				t.Errorf("configured mode = %d, want %d", got, tc.want)
+			}
+			// An invalid configuration leaves the filter off, so its configured
+			// mode must differ from off for the mismatch alert to fire.
+			if _, err := srcfilter.LoadSettings(getenv); (err != nil) != tc.invalid {
+				t.Fatalf("LoadSettings error = %v, want invalid %v", err, tc.invalid)
+			}
+			if tc.invalid && tc.want == int(srcfilter.ModeOff) {
+				t.Errorf("invalid configuration reports mode off; the mismatch alert could not fire")
+			}
+		})
+	}
+}
 
 func srcFilterStatus(t *testing.T, h *health.Server) grpc_health_v1.HealthCheckResponse_ServingStatus {
 	t.Helper()
