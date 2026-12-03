@@ -39,6 +39,30 @@ type srcFilterDisableReporter interface {
 	SetDisableFailing(failing bool)
 }
 
+// srcFilterReporter also records the mode galactic-cni is configured with.
+// *metrics.SourceFilterControl satisfies it.
+type srcFilterReporter interface {
+	srcFilterDisableReporter
+	SetConfiguredMode(mode int)
+}
+
+// srcFilterModeUnparsable is the configured mode reported when the setting
+// names no mode. It matches no mode the datapath can be in, so it always
+// differs from the mode in force.
+const srcFilterModeUnparsable = -1
+
+// configuredSourceFilterMode returns the mode the environment asks for, or
+// srcFilterModeUnparsable. It reads only the mode setting, so an otherwise
+// invalid configuration still reports the mode its operator meant; comparing
+// it with the mode in force shows a filter left off by a configuration error.
+func configuredSourceFilterMode(getenv func(string) string) int {
+	m, err := srcfilter.ParseMode(getenv(config.EnvCNISRv6SourceFilter))
+	if err != nil {
+		return srcFilterModeUnparsable
+	}
+	return int(m)
+}
+
 // srcFilterTopDenied is how many denied sources each periodic pass logs at
 // debug level.
 const srcFilterTopDenied = 5
@@ -58,10 +82,12 @@ const srcFilterHealthServiceName = "srv6-source-filter"
 // the watch loop dies. Mode off, or a configuration error, writes mode off and
 // starts nothing; a configuration error also reports the health service not
 // serving. A failed write of mode off is retried, and reported on the health
-// service and through ctl, until it succeeds (see disableSourceFilter). A nil
-// st.objs means no datapath is loaded, and nothing happens.
+// service and through ctl, until it succeeds (see disableSourceFilter). The
+// configured mode is reported through ctl before validation, so an alert can
+// compare it with the mode in force. A nil st.objs means no datapath is
+// loaded, and nothing happens.
 func startSourceFilter(
-	ctx context.Context, st ebpfDatapathState, healthSrv *health.Server, ctl srcFilterDisableReporter,
+	ctx context.Context, st ebpfDatapathState, healthSrv *health.Server, ctl srcFilterReporter,
 ) {
 	if st.objs == nil {
 		return
@@ -69,6 +95,7 @@ func startSourceFilter(
 	filter := srcfiltermap.NewFromObjects(st.objs)
 	target := srcfilter.USIDTarget{Filter: filter}
 
+	ctl.SetConfiguredMode(configuredSourceFilterMode(os.Getenv))
 	settings, err := srcfilter.LoadSettings(os.Getenv)
 	if err != nil {
 		slog.Error("SRv6 source filter configuration is invalid; leaving the filter off", "err", err)

@@ -2291,6 +2291,84 @@ tests:
                 minutes. The mode a previous run left in the pinned map stays active, and in enforce mode it drops
                 every fabric source missing from the allow-list. galactic-cni's log has the map error.
 
+  # A node configured to enforce that runs off fires after 10m, as does one
+  # whose mode setting does not parse. One whose reconciler writes enforce a
+  # minute after start, one configured off, and one in audit as configured do
+  # not. A node configured to enforce whose mode in force cannot be read
+  # fires; one configured off with no such series does not.
+  - interval: 30s
+    input_series:
+      - series: 'galactic_cni_src_filter_configured_mode{job="galactic-cni",node="worker-f"}'
+        values: "2x30"
+      - series: 'galactic_cni_src_filter_configured_mode{job="galactic-cni",node="worker-g"}'
+        values: "0x30"
+      - series: 'galactic_cni_src_filter_configured_mode{job="galactic-cni",node="worker-a"}'
+        values: "2x30"
+      - series: 'galactic_usid_src_filter_mode{job="galactic-cni",node="worker-a"}'
+        values: "0x30"
+      - series: 'galactic_cni_src_filter_configured_mode{job="galactic-cni",node="worker-b"}'
+        values: "2x30"
+      - series: 'galactic_usid_src_filter_mode{job="galactic-cni",node="worker-b"}'
+        values: "0x2 2x28"
+      - series: 'galactic_cni_src_filter_configured_mode{job="galactic-cni",node="worker-c"}'
+        values: "-1x30"
+      - series: 'galactic_usid_src_filter_mode{job="galactic-cni",node="worker-c"}'
+        values: "0x30"
+      - series: 'galactic_cni_src_filter_configured_mode{job="galactic-cni",node="worker-d"}'
+        values: "0x30"
+      - series: 'galactic_usid_src_filter_mode{job="galactic-cni",node="worker-d"}'
+        values: "0x30"
+      - series: 'galactic_cni_src_filter_configured_mode{job="galactic-cni",node="worker-e"}'
+        values: "1x30"
+      - series: 'galactic_usid_src_filter_mode{job="galactic-cni",node="worker-e"}'
+        values: "1x30"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: GalacticSrcFilterModeMismatch
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: GalacticSrcFilterModeMismatch
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: galactic
+              team: connect
+              node: worker-a
+            exp_annotations:
+              summary: "SRv6 source filter on worker-a is not in its configured mode"
+              runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticsrcfiltermodemismatch"
+              description: >-
+                galactic-cni on worker-a is configured with SRv6 source filter mode 2 (0 off,
+                1 audit, 2 enforce, -1 unparsable), but for 10 minutes the mode in force has differed or could not
+                be read. An invalid configuration turns the filter off. galactic-cni's log names the setting it
+                rejected.
+          - exp_labels:
+              severity: critical
+              service: galactic
+              team: connect
+              node: worker-c
+            exp_annotations:
+              summary: "SRv6 source filter on worker-c is not in its configured mode"
+              runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticsrcfiltermodemismatch"
+              description: >-
+                galactic-cni on worker-c is configured with SRv6 source filter mode -1 (0 off,
+                1 audit, 2 enforce, -1 unparsable), but for 10 minutes the mode in force has differed or could not
+                be read. An invalid configuration turns the filter off. galactic-cni's log names the setting it
+                rejected.
+          - exp_labels:
+              severity: critical
+              service: galactic
+              team: connect
+              node: worker-f
+            exp_annotations:
+              summary: "SRv6 source filter on worker-f is not in its configured mode"
+              runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticsrcfiltermodemismatch"
+              description: >-
+                galactic-cni on worker-f is configured with SRv6 source filter mode 2 (0 off,
+                1 audit, 2 enforce, -1 unparsable), but for 10 minutes the mode in force has differed or could not
+                be read. An invalid configuration turns the filter off. galactic-cni's log names the setting it
+                rejected.
+
   - interval: 30s
     input_series:
       - series: 'up{job="galactic-cni",node="dfw-worker"}'
