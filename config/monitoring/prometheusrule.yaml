@@ -1112,6 +1112,25 @@ spec:
               galactic-cni on {{ $labels.node }} has found {{ $value }} tap or host-side veth link(s) with no VRF
               master for 10 minutes and could not re-enslave them. Their guests' traffic is routed outside their
               VPC. galactic-cni's log names each link and whether its VPC's VRF exists.
+        # galactic-cni could not write mode off to the SRv6 source filter for
+        # 5 minutes. The mode an earlier run wrote, possibly enforce, stays in
+        # force although this run is configured off or failed validation.
+        # galactic-cni keeps retrying with backoff.
+        - alert: GalacticSrcFilterOffFailing
+          expr: |
+            max by (node) (galactic_cni_src_filter_disable_failing{job="galactic-cni"}) > 0
+          for: 5m
+          labels:
+            severity: critical
+            service: galactic
+            team: connect
+          annotations:
+            summary: "galactic-cni on {{ $labels.node }} cannot turn the SRv6 source filter off"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticsrcfilterofffailing"
+            description: >-
+              galactic-cni on {{ $labels.node }} has failed to write mode off to the SRv6 source filter for 5
+              minutes. The mode a previous run left in the pinned map stays active, and in enforce mode it drops
+              every fabric source missing from the allow-list. galactic-cni's log has the map error.
         - alert: GalacticCNIMetricsDown
           expr: up{job="galactic-cni"} == 0
           for: 5m

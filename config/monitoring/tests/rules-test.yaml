@@ -2261,6 +2261,36 @@ tests:
                 master for 10 minutes and could not re-enslave them. Their guests' traffic is routed outside their
                 VPC. galactic-cni's log names each link and whether its VPC's VRF exists.
 
+  # A switch to off that keeps failing for 5m fires; one a retry fixes within
+  # minutes, and a node that never failed, do not.
+  - interval: 30s
+    input_series:
+      - series: 'galactic_cni_src_filter_disable_failing{job="galactic-cni",node="worker-a"}'
+        values: "0x2 1x20"
+      - series: 'galactic_cni_src_filter_disable_failing{job="galactic-cni",node="worker-b"}'
+        values: "0x2 1x4 0x16"
+      - series: 'galactic_cni_src_filter_disable_failing{job="galactic-cni",node="worker-c"}'
+        values: "0x22"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: GalacticSrcFilterOffFailing
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: GalacticSrcFilterOffFailing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: galactic
+              team: connect
+              node: worker-a
+            exp_annotations:
+              summary: "galactic-cni on worker-a cannot turn the SRv6 source filter off"
+              runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticsrcfilterofffailing"
+              description: >-
+                galactic-cni on worker-a has failed to write mode off to the SRv6 source filter for 5
+                minutes. The mode a previous run left in the pinned map stays active, and in enforce mode it drops
+                every fabric source missing from the allow-list. galactic-cni's log has the map error.
+
   - interval: 30s
     input_series:
       - series: 'up{job="galactic-cni",node="dfw-worker"}'

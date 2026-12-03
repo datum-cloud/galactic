@@ -25,6 +25,20 @@ import (
 // heals drift no netlink event reports. A var so tests can shrink it.
 var srcFilterResyncInterval = 60 * time.Second
 
+// srcFilterDisableRetryInitial and srcFilterDisableRetryMax pace retries of a
+// failed switch to mode off: the first retry waits the initial delay, and each
+// later one doubles it up to the maximum. Vars so tests can shrink them.
+var (
+	srcFilterDisableRetryInitial = time.Second
+	srcFilterDisableRetryMax     = 60 * time.Second
+)
+
+// srcFilterDisableReporter records whether writing mode off is failing.
+// *metrics.SourceFilterControl satisfies it.
+type srcFilterDisableReporter interface {
+	SetDisableFailing(failing bool)
+}
+
 // srcFilterTopDenied is how many denied sources each periodic pass logs at
 // debug level.
 const srcFilterTopDenied = 5
@@ -43,8 +57,12 @@ const srcFilterHealthServiceName = "srv6-source-filter"
 // and every srcFilterResyncInterval, so the filter keeps being maintained if
 // the watch loop dies. Mode off, or a configuration error, writes mode off and
 // starts nothing; a configuration error also reports the health service not
-// serving. A nil st.objs means no datapath is loaded, and nothing happens.
-func startSourceFilter(ctx context.Context, st ebpfDatapathState, healthSrv *health.Server) {
+// serving. A failed write of mode off is retried, and reported on the health
+// service and through ctl, until it succeeds (see disableSourceFilter). A nil
+// st.objs means no datapath is loaded, and nothing happens.
+func startSourceFilter(
+	ctx context.Context, st ebpfDatapathState, healthSrv *health.Server, ctl srcFilterDisableReporter,
+) {
 	if st.objs == nil {
 		return
 	}
@@ -55,11 +73,11 @@ func startSourceFilter(ctx context.Context, st ebpfDatapathState, healthSrv *hea
 	if err != nil {
 		slog.Error("SRv6 source filter configuration is invalid; leaving the filter off", "err", err)
 		healthSrv.SetServingStatus(srcFilterHealthServiceName, grpc_health_v1.HealthCheckResponse_NOT_SERVING)
-		disableSourceFilter(target)
+		disableSourceFilter(ctx, target, healthSrv, ctl, false)
 		return
 	}
 	if settings.Mode == srcfilter.ModeOff {
-		disableSourceFilter(target)
+		disableSourceFilter(ctx, target, healthSrv, ctl, true)
 		return
 	}
 
@@ -74,7 +92,7 @@ func startSourceFilter(ctx context.Context, st ebpfDatapathState, healthSrv *hea
 	if err != nil {
 		slog.Error("Could not start the SRv6 source filter reconciler; leaving the filter off", "err", err)
 		healthSrv.SetServingStatus(srcFilterHealthServiceName, grpc_health_v1.HealthCheckResponse_NOT_SERVING)
-		disableSourceFilter(target)
+		disableSourceFilter(ctx, target, healthSrv, ctl, false)
 		return
 	}
 
@@ -159,10 +177,58 @@ func ownLocatorFn(st ebpfDatapathState) func(context.Context) (netip.Prefix, err
 	}
 }
 
-// disableSourceFilter writes mode off, logging a failure.
-func disableSourceFilter(target srcfilter.Target) {
-	if err := srcfilter.Disable(target); err != nil {
-		slog.Error("Could not turn the SRv6 source filter off", "err", err)
+// disableSourceFilter writes mode off to target. A failure leaves whatever
+// mode an earlier run wrote in force, possibly enforce, so it is not only
+// logged: the health service reports not serving, ctl reports the failure, and
+// a goroutine retries with backoff until the write succeeds or ctx is
+// canceled. healthyOnceOff says whether a retry that succeeds reports the
+// health service serving; false keeps it not serving, as an invalid
+// configuration needs.
+func disableSourceFilter(
+	ctx context.Context, target srcfilter.Target, healthSrv *health.Server, ctl srcFilterDisableReporter,
+	healthyOnceOff bool,
+) {
+	err := srcfilter.Disable(target)
+	if err == nil {
+		ctl.SetDisableFailing(false)
+		return
+	}
+	slog.Error("Could not turn the SRv6 source filter off; an earlier run's mode stays in force until a retry succeeds",
+		"err", err, "retryIn", srcFilterDisableRetryInitial)
+	ctl.SetDisableFailing(true)
+	healthSrv.SetServingStatus(srcFilterHealthServiceName, grpc_health_v1.HealthCheckResponse_NOT_SERVING)
+	go retryDisableSourceFilter(ctx, target, healthSrv, ctl, healthyOnceOff,
+		srcFilterDisableRetryInitial, srcFilterDisableRetryMax)
+}
+
+// retryDisableSourceFilter retries srcfilter.Disable with backoff, starting at
+// initial and doubling up to maxDelay, until it succeeds or ctx is canceled,
+// then clears the failure disableSourceFilter reported.
+func retryDisableSourceFilter(
+	ctx context.Context, target srcfilter.Target, healthSrv *health.Server, ctl srcFilterDisableReporter,
+	healthyOnceOff bool, initial, maxDelay time.Duration,
+) {
+	backoff := initial
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		if err := srcfilter.Disable(target); err != nil {
+			backoff = min(backoff*2, maxDelay)
+			slog.Warn("Could not turn the SRv6 source filter off", "err", err, "retryIn", backoff)
+			timer.Reset(backoff)
+			continue
+		}
+		ctl.SetDisableFailing(false)
+		if healthyOnceOff {
+			healthSrv.SetServingStatus(srcFilterHealthServiceName, grpc_health_v1.HealthCheckResponse_SERVING)
+		}
+		slog.Info("SRv6 source filter turned off after retrying")
+		return
 	}
 }
 

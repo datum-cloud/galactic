@@ -40,10 +40,23 @@ func TestLoadSettings(t *testing.T) {
 			config.EnvCNISRv6SourceFilter:   modeNameEnforce,
 			config.EnvCNISRv6DomainPrefixes: testDomain,
 			config.EnvCNISRv6SourceBinding:  bindingNameLoose,
+			config.EnvCNISRv6FabricNextHops: "fe80::/10",
 		}, Settings{
 			Mode:           ModeEnforce,
 			DomainPrefixes: []netip.Prefix{netip.MustParsePrefix(testDomain)},
 			Binding:        BindingLoose,
+			FabricNextHops: []netip.Prefix{netip.MustParsePrefix("fe80::/10")},
+		}, false},
+		{"EnforceWithoutFabricNextHops", map[string]string{
+			config.EnvCNISRv6SourceFilter:   modeNameEnforce,
+			config.EnvCNISRv6DomainPrefixes: testDomain,
+		}, Settings{}, true},
+		{"AuditWithoutFabricNextHops", map[string]string{
+			config.EnvCNISRv6SourceFilter:   modeNameAudit,
+			config.EnvCNISRv6DomainPrefixes: testDomain,
+		}, Settings{
+			Mode:           ModeAudit,
+			DomainPrefixes: []netip.Prefix{netip.MustParsePrefix(testDomain)},
 		}, false},
 		{"EnforceWithoutDomain", map[string]string{config.EnvCNISRv6SourceFilter: modeNameEnforce}, Settings{}, true},
 		{"AuditWithoutDomain", map[string]string{config.EnvCNISRv6SourceFilter: modeNameAudit}, Settings{}, true},

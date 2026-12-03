@@ -26,6 +26,9 @@ type Metrics struct {
 	// HostLinks reports the host links galactic-cni found without a VRF
 	// master and re-enslaved.
 	HostLinks *HostLinks
+	// SourceFilter reports galactic-cni's control of the SRv6 source filter's
+	// mode.
+	SourceFilter *SourceFilterControl
 }
 
 // New creates every series that does not read loaded eBPF objects. Call
@@ -35,6 +38,7 @@ func New() *Metrics {
 	return &Metrics{
 		Events: NewEventCounters(), Egress: NewEgressControl(), SidecarReturn: NewSidecarReturn(),
 		EndpointSliceRepair: NewEndpointSliceRepair(), HostLinks: NewHostLinks(),
+		SourceFilter: NewSourceFilterControl(),
 	}
 }
 
