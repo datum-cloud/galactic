@@ -22,17 +22,18 @@
 //     pinned there instead of recreating them empty.
 //  3. Resolves the interface set, from an explicit override or by
 //     auto-detection, and attaches usid_ingress to each one's ingress hook
-//     through a clsact qdisc and a direct-action filter. Classic TC-BPF rather
-//     than the newer tcx link mechanism, which keeps the attach path working
-//     across the kernel range the preflight check targets. Re-attaching
-//     replaces an existing galactic filter rather than stacking a duplicate,
-//     which together with the pins makes Start idempotent across a restart.
+//     through a pinned tcx link at the head of the tcx chain. A kernel without
+//     tcx gets a clsact qdisc and a direct-action filter instead. tcx.go says
+//     why tcx: a cluster CNI on the same uplink deletes classic filters it
+//     does not own. Re-attaching updates the existing link or replaces the
+//     existing filter rather than stacking a duplicate, which together with
+//     the pins makes Start idempotent across a restart.
 //
-// Once attached, the filter holds its own kernel reference to the program,
-// independent of the process that loaded it. The returned objects can therefore
-// stay open for the life of the process and be closed on shutdown without
-// disrupting forwarding: closing releases this process's descriptors, and does
-// not detach the filter or unpin the maps.
+// Once attached, the pinned link or the filter holds its own kernel reference
+// to the program, independent of the process that loaded it. The returned
+// objects can therefore stay open for the life of the process and be closed on
+// shutdown without disrupting forwarding: closing releases this process's
+// descriptors, and does not detach the program or unpin the maps.
 //
 // This package populates none of the maps with real data and owns no
 // health-check surface beyond Health itself. It builds the lifecycle the

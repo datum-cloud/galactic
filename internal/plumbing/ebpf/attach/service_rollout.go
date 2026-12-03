@@ -11,7 +11,22 @@ import (
 	"path/filepath"
 
 	"github.com/cilium/ebpf"
+
+	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
 )
+
+// policyMaps returns the names in names that hold service authorization, in
+// their given order. Replacing any of them drains authorization; replacing
+// only other maps leaves the gate and its tables alone.
+func policyMaps(names []string) []string {
+	var out []string
+	for _, name := range names {
+		if prog.IsServicePolicyMap(name) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
 
 // drainLegacyServiceAuthorization revokes the authorization held by a
 // classifier that may continue running briefly while an incompatible map set

@@ -540,6 +540,16 @@ func TestAgainstCore(t *testing.T) {
 
 	l2, s2 := f.checkSharedAttachment(t, a)
 	t.Run("capability not granted", func(t *testing.T) { f.checkCapabilityNotGranted(t, a) })
+	t.Run("service grants no prefix", func(t *testing.T) {
+		svc := f.service(t, "no-prefix", "fd00:10:0:e::700/120", Capabilities)
+		f.checkPrefixNotGranted(t, a, "c10", svc, "fd00:10:0:1:a::/96")
+		expectLive(t, l2, "a refused request for an ungranted prefix")
+	})
+	t.Run("service grants another prefix", func(t *testing.T) {
+		svc := f.service(t, "other-prefix", "fd00:10:0:e::800/120", Capabilities, "fd00:10:0:1:b::/96")
+		f.checkPrefixNotGranted(t, a, "c11", svc, "fd00:10:0:1:c::/96")
+		expectLive(t, l2, "a refused request for an ungranted prefix")
+	})
 	t.Run("grant for another VPC", func(t *testing.T) {
 		f.mu.Lock()
 		g := f.grants["c2"]
@@ -718,6 +728,39 @@ func (f *coreFixture) checkCapabilityNotGranted(t *testing.T, a *Adapter) {
 			(rt.Status.Accepted != nil || rt.Spec.Claim == nil || !rt.Spec.Claim.Released) {
 			t.Fatalf("a refused route is accepted or still claimed: %+v %+v", rt.Spec.Claim, rt.Status.Accepted)
 		}
+	}
+}
+
+// checkPrefixNotGranted requests a connector of svc under credential for
+// prefix, which svc does not grant: core refuses its route claim with
+// PrefixNotGranted, and the request fails without the route accepted or
+// still claimed.
+func (f *coreFixture) checkPrefixNotGranted(t *testing.T, a *Adapter, credential string,
+	svc *galacticv1alpha1.EdgeService, prefix string) {
+	t.Helper()
+	f.connector(credential, svc, prefix)
+	_, err := a.Admit(context.Background(), credential, f.vpc.Name)
+	if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), string(admission.PrefixNotGranted)) {
+		t.Fatalf("Admit = %v, want a PrefixNotGranted refusal for %s", err, prefix)
+	}
+	var routes galacticv1alpha1.EdgeRouteList
+	if err := f.admin.List(context.Background(), &routes); err != nil {
+		t.Fatal(err)
+	}
+	// Core refuses the claim on the route the adapter wrote, so the route
+	// exists: finding none would make the checks below vacuous.
+	found := 0
+	for _, rt := range routes.Items {
+		if rt.Spec.Prefix != prefix {
+			continue
+		}
+		found++
+		if rt.Status.Accepted != nil || rt.Spec.Claim == nil || !rt.Spec.Claim.Released {
+			t.Fatalf("a refused route is accepted or still claimed: %+v %+v", rt.Spec.Claim, rt.Status.Accepted)
+		}
+	}
+	if found != 1 {
+		t.Fatalf("found %d routes for %s, want the 1 refused claim", found, prefix)
 	}
 }
 

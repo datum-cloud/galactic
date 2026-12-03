@@ -48,6 +48,7 @@ const (
 	// runs no provider.
 	fixtureTag = "conformance"
 	labIngress = "lab-ingress"
+	labEgress  = "lab-egress"
 )
 
 // edgeTaint tolerates the taint the lab's edge nodes carry for the egress
@@ -210,7 +211,7 @@ func (l *lab) grantService(t *testing.T, tn tenant, name string, mutate func(*ga
 			DrainSeconds: ptr.To[int32](10),
 			TrafficPolicy: &galacticv1alpha1.TrafficPolicyBindingSpec{
 				IngressPolicyRef: &galacticv1alpha1.LocalPolicyReference{Name: labIngress},
-				EgressPolicyRef:  &galacticv1alpha1.LocalPolicyReference{Name: "lab-egress"},
+				EgressPolicyRef:  &galacticv1alpha1.LocalPolicyReference{Name: labEgress},
 			},
 		},
 	}

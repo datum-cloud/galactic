@@ -4,7 +4,8 @@
 
 // Command masque-authority is the MASQUE grant authority. "serve" answers
 // the MASQUE provider pods' Authorize, Refresh and Retire calls over HTTPS
-// and sweeps revoked authorizations. The "ledger" and "grant" commands are
+// and sweeps revoked authorizations; it serves the authority's metrics at
+// /metrics on --metrics-listen. The "ledger" and "grant" commands are
 // the operator's internal provisioning path: they create allocation ledgers
 // and connector grants, print a new credential exactly once, and rotate,
 // disable or retire connectors.
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"go.miloapis.com/instrumentation/metrics"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -92,8 +94,8 @@ func requireNamespace(ns string) error {
 }
 
 type serveOptions struct {
-	provider, providerSA, cell, listen, certFile, keyFile, audience string
-	sweep, maxSkew                                                  time.Duration
+	provider, providerSA, cell, listen, metricsListen, certFile, keyFile, audience string
+	sweep, maxSkew                                                                 time.Duration
 }
 
 func newServeCommand(namespace *string) *cobra.Command {
@@ -110,6 +112,7 @@ func newServeCommand(namespace *string) *cobra.Command {
 		"namespace/name of the ServiceAccount the provider pods run as; no other caller is served (required)")
 	f.StringVar(&o.cell, "cell", "", "This cell's name; only its grant records are honored (required)")
 	f.StringVar(&o.listen, "listen", ":8443", "HTTPS listen address")
+	f.StringVar(&o.metricsListen, "metrics-listen", ":9188", "TCP address serving /metrics over plain HTTP")
 	f.StringVar(&o.certFile, "tls-cert", "/etc/masque-authority/tls/tls.crt", "Server certificate, reread on change")
 	f.StringVar(&o.keyFile, "tls-key", "/etc/masque-authority/tls/tls.key", "Server key, reread on change")
 	f.StringVar(&o.audience, "audience", authority.DefaultAudience, "Audience of the provider pods' tokens")
@@ -157,19 +160,38 @@ func serve(parent context.Context, namespace string, o *serveOptions) error {
 		WriteTimeout:      5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	metricsSrv := newMetricsServer(o.metricsListen)
 	go (&endpoints.FenceController{Client: c, Namespace: namespace, Provider: o.provider}).Run(ctx)
 	go a.RunSweeps(ctx, o.sweep)
-	errc := make(chan error, 1)
+	errc := make(chan error, 2)
 	go func() { errc <- srv.ListenAndServeTLS("", "") }()
-	slog.Info("serving", "listen", o.listen, "provider", o.provider, "cell", o.cell)
+	go func() { errc <- metricsSrv.ListenAndServe() }()
+	slog.Info("serving", "listen", o.listen, "metricsListen", o.metricsListen, "provider", o.provider,
+		"cell", o.cell)
+	var served error
 	select {
-	case err := <-errc:
-		return err
+	case served = <-errc:
 	case <-ctx.Done():
 	}
 	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	return srv.Shutdown(shutdown)
+	return errors.Join(served, srv.Shutdown(shutdown), metricsSrv.Shutdown(shutdown))
+}
+
+// newMetricsServer serves the process's metrics at /metrics on addr. It is
+// plain HTTP, unlike the provider pods' TLS listener, so Prometheus scrapes
+// it with neither a token nor the authority's CA.
+func newMetricsServer(addr string) *http.Server {
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", metrics.Handler())
+	return &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 2 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 }
 
 func newLedgerCommand(namespace *string) *cobra.Command {

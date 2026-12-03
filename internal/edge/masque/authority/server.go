@@ -89,7 +89,8 @@ func (k KubeTokenReviewer) Review(ctx context.Context, token string) (authentica
 		Token: token, Audiences: []string{k.Audience},
 	}}
 	if err := k.Client.Create(ctx, tr); err != nil {
-		return authenticationv1.UserInfo{}, fmt.Errorf("%w: review token: %w", ErrUnavailable, err)
+		return authenticationv1.UserInfo{}, unavailable(outcomeTokenReviewFailed,
+			fmt.Errorf("%w: review token: %w", ErrUnavailable, err))
 	}
 	if !tr.Status.Authenticated || !slices.Contains(tr.Status.Audiences, k.Audience) {
 		return authenticationv1.UserInfo{}, fmt.Errorf("%w: token not authenticated for %s",
@@ -108,7 +109,7 @@ type Server struct {
 // Handler returns the server's routes.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST "+PathAuthorize, s.handle(func(ctx context.Context, id admission.Identity,
+	mux.HandleFunc("POST "+PathAuthorize, s.handle(callAuthorize, func(ctx context.Context, id admission.Identity,
 		dec *json.Decoder) (any, error) {
 		var req AuthorizeRequest
 		if err := dec.Decode(&req); err != nil {
@@ -116,7 +117,7 @@ func (s *Server) Handler() http.Handler {
 		}
 		return s.Authority.Authorize(ctx, id, req)
 	}))
-	mux.HandleFunc("POST "+PathRefresh, s.handle(func(ctx context.Context, id admission.Identity,
+	mux.HandleFunc("POST "+PathRefresh, s.handle(callRefresh, func(ctx context.Context, id admission.Identity,
 		dec *json.Decoder) (any, error) {
 		var req RefreshRequest
 		if err := dec.Decode(&req); err != nil {
@@ -124,7 +125,7 @@ func (s *Server) Handler() http.Handler {
 		}
 		return s.Authority.Refresh(ctx, id, req.Authorization, req.Revision, req.Service)
 	}))
-	mux.HandleFunc("POST "+PathRetire, s.handle(func(ctx context.Context, id admission.Identity,
+	mux.HandleFunc("POST "+PathRetire, s.handle(callRetire, func(ctx context.Context, id admission.Identity,
 		dec *json.Decoder) (any, error) {
 		var req RetireRequest
 		if err := dec.Decode(&req); err != nil {
@@ -135,14 +136,16 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// handle authenticates the calling pod, bounds the call and writes call's
-// result or error. Request bodies, which may carry a credential, are never
-// logged.
-func (s *Server) handle(call func(context.Context, admission.Identity, *json.Decoder) (any, error)) http.HandlerFunc {
+// handle authenticates the calling pod, bounds the call, counts its outcome
+// under name and writes call's result or error. Request bodies, which may
+// carry a credential, are never logged.
+func (s *Server) handle(name string,
+	call func(context.Context, admission.Identity, *json.Decoder) (any, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), requestTimeout)
 		defer cancel()
 		res, err := s.call(ctx, r, call)
+		decisionsTotal.WithLabelValues(name, outcome(err)).Inc()
 		if err != nil {
 			code := status(err)
 			s.log().Info("call refused", "path", r.URL.Path, "status", code, "error", err)

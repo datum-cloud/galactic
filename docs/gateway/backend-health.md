@@ -102,13 +102,21 @@ only by `galactic-router` on the backend's node:
 | `attachmentUID`      | The `VPCAttachment` incarnation the decision is about                            |
 | `port`               | The port that was probed                                                         |
 | `lastTransitionTime` | When `state` last changed                                                        |
+| `lastProbeTime`      | When the last probe finished; set only for `FailClosed` services                 |
 
 A backend has one binding per VIP family it serves, and each carries the same
 decision. A gateway reads a family's decision from that family's binding.
 
 The router writes `status.health` only when the decision changes, with a merge
 patch of that field alone, so it never rewrites the `Bound` condition the same
-process sets. The write volume is one patch per binding per transition.
+process sets. For a `FailClosed` service, `lastProbeTime` also changes after
+every probe, so the write volume is one patch per binding per probe interval;
+otherwise it is one patch per binding per transition.
+
+The `Bound` condition is written the same way: only when it changes, with a
+merge patch of the fields the binding reconciler owns. Neither write carries a
+`resourceVersion`, so the two never conflict, and an update that changes only
+the status does not trigger another reconcile of the binding or its peers.
 
 ### Identity
 

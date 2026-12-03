@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"sync"
 	"testing"
@@ -420,30 +421,22 @@ func TestWatch_ReEvaluatesAndReattachesOnInterfaceSetChange(t *testing.T) {
 	// Verify the re-attachment actually happened at the kernel level: B now
 	// carries the filter, A no longer does.
 	err = nsObj.Do(func(_ ns.NetNS) error {
-		linkB, err := netlink.LinkByName(ifaceB)
+		nB, err := ingressAttachmentCount(ifaceB)
 		if err != nil {
-			return fmt.Errorf("find link %q: %w", ifaceB, err)
+			return fmt.Errorf("count attachments on %q: %w", ifaceB, err)
 		}
-		filtersB, err := netlink.FilterList(linkB, netlink.HANDLE_MIN_INGRESS)
-		if err != nil {
-			return fmt.Errorf("list filters on %q: %w", ifaceB, err)
-		}
-		if len(filtersB) != 1 {
-			return fmt.Errorf("filter count on %q = %d, want 1 (re-attached after the interface-set change)",
-				ifaceB, len(filtersB))
+		if nB != 1 {
+			return fmt.Errorf("attachment count on %q = %d, want 1 (re-attached after the interface-set change)",
+				ifaceB, nB)
 		}
 
-		linkA, err := netlink.LinkByName(ifaceA)
+		nA, err := ingressAttachmentCount(ifaceA)
 		if err != nil {
-			return fmt.Errorf("find link %q: %w", ifaceA, err)
+			return fmt.Errorf("count attachments on %q: %w", ifaceA, err)
 		}
-		filtersA, err := netlink.FilterList(linkA, netlink.HANDLE_MIN_INGRESS)
-		if err != nil {
-			return fmt.Errorf("list filters on %q: %w", ifaceA, err)
-		}
-		if len(filtersA) != 0 {
-			return fmt.Errorf("filter count on %q = %d, want 0 (detached after dropping out of the resolved set)",
-				ifaceA, len(filtersA))
+		if nA != 0 {
+			return fmt.Errorf("attachment count on %q = %d, want 0 (detached after dropping out of the resolved set)",
+				ifaceA, nA)
 		}
 		return nil
 	})
@@ -511,22 +504,24 @@ func TestWatch_HealsExternallyClearedFilterWithoutSetChange(t *testing.T) {
 			return fmt.Errorf("initial attach to %q: %w", ifaceA, err)
 		}
 
-		// Simulate the external drift: clear the filter kernel-side without
-		// going through this package's own Detach, so Watch's internal
-		// bookkeeping still believes ifaceA is attached.
-		link, err := netlink.LinkByName(ifaceA)
+		// Simulate the external drift: clear the attachment kernel-side
+		// without going through this package's own Detach, so Watch's
+		// internal bookkeeping still believes ifaceA is attached.
+		n, err := ingressAttachmentCount(ifaceA)
 		if err != nil {
-			return fmt.Errorf("find link %q: %w", ifaceA, err)
+			return fmt.Errorf("count attachments on %q: %w", ifaceA, err)
 		}
-		filters, err := netlink.FilterList(link, netlink.HANDLE_MIN_INGRESS)
-		if err != nil {
-			return fmt.Errorf("list filters on %q: %w", ifaceA, err)
+		if n != 1 {
+			return fmt.Errorf("attachment count on %q = %d, want 1 before simulated drift", ifaceA, n)
 		}
-		if len(filters) != 1 {
-			return fmt.Errorf("filter count on %q = %d, want 1 before simulated drift", ifaceA, len(filters))
+		if err := clearIngressAttachment(ifaceA); err != nil {
+			return fmt.Errorf("simulate external clear on %q: %w", ifaceA, err)
 		}
-		if err := netlink.FilterDel(filters[0]); err != nil {
-			return fmt.Errorf("simulate external filter clear on %q: %w", ifaceA, err)
+		if n, err = ingressAttachmentCount(ifaceA); err != nil {
+			return fmt.Errorf("count attachments on %q after simulated drift: %w", ifaceA, err)
+		}
+		if n != 0 {
+			return fmt.Errorf("attachment count on %q after simulated drift = %d, want 0", ifaceA, n)
 		}
 
 		trigger := make(chan struct{}, 1)
@@ -564,18 +559,14 @@ func TestWatch_HealsExternallyClearedFilterWithoutSetChange(t *testing.T) {
 	}
 
 	err = nsObj.Do(func(_ ns.NetNS) error {
-		link, err := netlink.LinkByName(ifaceA)
+		n, err := ingressAttachmentCount(ifaceA)
 		if err != nil {
-			return fmt.Errorf("find link %q: %w", ifaceA, err)
+			return fmt.Errorf("count attachments on %q: %w", ifaceA, err)
 		}
-		filters, err := netlink.FilterList(link, netlink.HANDLE_MIN_INGRESS)
-		if err != nil {
-			return fmt.Errorf("list filters on %q: %w", ifaceA, err)
-		}
-		if len(filters) != 1 {
+		if n != 1 {
 			return fmt.Errorf(
-				"filter count on %q = %d, want 1 (self-healed after external drift, with no interface-set change)",
-				ifaceA, len(filters))
+				"attachment count on %q = %d, want 1 (self-healed after external drift, with no interface-set change)",
+				ifaceA, n)
 		}
 		return nil
 	})
@@ -636,19 +627,21 @@ func TestWatch_HealsExternallyClearedFilterViaWatcherReconcile(t *testing.T) {
 		}
 
 		// Simulate the external drift, same as the netlink-event variant.
-		link, err := netlink.LinkByName(ifaceA)
+		n, err := ingressAttachmentCount(ifaceA)
 		if err != nil {
-			return fmt.Errorf("find link %q: %w", ifaceA, err)
+			return fmt.Errorf("count attachments on %q: %w", ifaceA, err)
 		}
-		filters, err := netlink.FilterList(link, netlink.HANDLE_MIN_INGRESS)
-		if err != nil {
-			return fmt.Errorf("list filters on %q: %w", ifaceA, err)
+		if n != 1 {
+			return fmt.Errorf("attachment count on %q = %d, want 1 before simulated drift", ifaceA, n)
 		}
-		if len(filters) != 1 {
-			return fmt.Errorf("filter count on %q = %d, want 1 before simulated drift", ifaceA, len(filters))
+		if err := clearIngressAttachment(ifaceA); err != nil {
+			return fmt.Errorf("simulate external clear on %q: %w", ifaceA, err)
 		}
-		if err := netlink.FilterDel(filters[0]); err != nil {
-			return fmt.Errorf("simulate external filter clear on %q: %w", ifaceA, err)
+		if n, err = ingressAttachmentCount(ifaceA); err != nil {
+			return fmt.Errorf("count attachments on %q after simulated drift: %w", ifaceA, err)
+		}
+		if n != 0 {
+			return fmt.Errorf("attachment count on %q after simulated drift = %d, want 0", ifaceA, n)
 		}
 
 		resolveInterfacesFn = func() ([]string, error) { return []string{ifaceA}, nil }
@@ -686,18 +679,14 @@ func TestWatch_HealsExternallyClearedFilterViaWatcherReconcile(t *testing.T) {
 	}
 
 	err = nsObj.Do(func(_ ns.NetNS) error {
-		link, err := netlink.LinkByName(ifaceA)
+		n, err := ingressAttachmentCount(ifaceA)
 		if err != nil {
-			return fmt.Errorf("find link %q: %w", ifaceA, err)
+			return fmt.Errorf("count attachments on %q: %w", ifaceA, err)
 		}
-		filters, err := netlink.FilterList(link, netlink.HANDLE_MIN_INGRESS)
-		if err != nil {
-			return fmt.Errorf("list filters on %q: %w", ifaceA, err)
-		}
-		if len(filters) != 1 {
+		if n != 1 {
 			return fmt.Errorf(
-				"filter count on %q = %d, want 1 (self-healed via Watcher.Reconcile(), with no netlink event at all)",
-				ifaceA, len(filters))
+				"attachment count on %q = %d, want 1 (self-healed via Watcher.Reconcile(), with no netlink event at all)",
+				ifaceA, n)
 		}
 		return nil
 	})
@@ -906,6 +895,133 @@ func TestWatch_HoldsFabricBondThroughRouteWithdrawal(t *testing.T) {
 	}
 }
 
+// TestWatch_HeldUplinkStaysAnEgressLink reproduces #1570 through the loop: while
+// bond1 is held through a route withdrawal, UplinkIndexes still accepts it,
+// though ResolveInterfaces no longer names it. Once the loop exits, it does
+// not.
+func TestWatch_HeldUplinkStaysAnEgressLink(t *testing.T) {
+	withWatchTestDefaults(t)
+	detachHoldDown = time.Minute
+
+	// ResolveInterfaces, which UplinkIndexes calls directly, names only bond0,
+	// as it does while bond1's BGP routes are being reinstalled.
+	stubUplinkLinks(t, primaryUplink, map[string]int{primaryUplink: 1002, lateUplink: 1016})
+
+	trigger := make(chan struct{}, 1)
+	routeSubscribeFn = stubRouteSubscribe(trigger)
+	resolveInterfacesFn = func() ([]string, error) { return []string{primaryUplink}, nil }
+	reconcileFn = func(_ *ebpf.Program, _, next map[string]struct{}) map[string]struct{} { return next }
+	reconciled := make(chan struct{}, 1)
+	onReconcileDone = func() { reconciled <- struct{}{} }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Watch(ctx, &ebpf.Program{}, []string{primaryUplink, lateUplink}, newWatcher()) }()
+
+	trigger <- struct{}{}
+	select {
+	case <-reconciled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watch loop never re-evaluated")
+	}
+
+	got, err := UplinkIndexes()
+	if err != nil {
+		t.Fatalf("UplinkIndexes() during the hold-down = %v, want success", err)
+	}
+	if _, ok := got[1016]; !ok {
+		t.Errorf("UplinkIndexes() during the hold-down = %v, want the held bond1 (ifindex 1016)", got)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	got, err = UplinkIndexes()
+	if err != nil {
+		t.Fatalf("UplinkIndexes() after the loop exited = %v, want success", err)
+	}
+	if _, ok := got[1016]; ok {
+		t.Errorf("UplinkIndexes() after the loop exited = %v, want bond1 gone", got)
+	}
+}
+
+// TestWatch_LastUplinkMissingExpiresTheHold covers the last uplink losing its
+// routes, so that ResolveInterfaces fails with ErrNoUplinkRoute. The attached
+// set is held, and accepted by UplinkIndexes, only until the hold-down ends.
+// Then it is detached and no longer accepted.
+func TestWatch_LastUplinkMissingExpiresTheHold(t *testing.T) {
+	withWatchTestDefaults(t)
+	detachHoldDown = 100 * time.Millisecond
+
+	// A malformed override makes ResolveInterfaces fail for UplinkIndexes, as
+	// it does once no interface carries an uplink route.
+	stubUplinkLinks(t, " ", map[string]int{primaryUplink: 1002, lateUplink: 1016})
+
+	trigger := make(chan struct{}, 1)
+	routeSubscribeFn = stubRouteSubscribe(trigger)
+	resolveInterfacesFn = func() ([]string, error) { return nil, ErrNoUplinkRoute }
+	var mu sync.Mutex
+	var detached []string
+	reconcileFn = func(_ *ebpf.Program, current, next map[string]struct{}) map[string]struct{} {
+		_, removed := diffSets(current, next)
+		mu.Lock()
+		detached = append(detached, removed...)
+		mu.Unlock()
+		return next
+	}
+	reconciled := make(chan struct{}, 4)
+	onReconcileDone = func() { reconciled <- struct{}{} }
+	wait := func() {
+		t.Helper()
+		select {
+		case <-reconciled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("watch loop never re-evaluated")
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Watch(ctx, &ebpf.Program{}, []string{primaryUplink, lateUplink}, newWatcher()) }()
+
+	// Routes gone: both uplinks are held, still attached and still accepted.
+	trigger <- struct{}{}
+	wait()
+	mu.Lock()
+	if len(detached) != 0 {
+		t.Errorf("detached %v on the first miss, want both held", detached)
+	}
+	mu.Unlock()
+	got, err := UplinkIndexes()
+	if err != nil {
+		t.Fatalf("UplinkIndexes() during the hold-down = %v, want the held set", err)
+	}
+	if _, ok := got[1016]; !ok {
+		t.Errorf("UplinkIndexes() during the hold-down = %v, want the held bond1 (ifindex 1016)", got)
+	}
+
+	// Still no route when the hold-down ends: both are detached, and nothing
+	// is accepted any more.
+	wait()
+	mu.Lock()
+	slices.Sort(detached)
+	if want := []string{primaryUplink, lateUplink}; !reflect.DeepEqual(detached, want) {
+		t.Errorf("detached %v after the hold-down, want %v", detached, want)
+	}
+	mu.Unlock()
+	if got, err := UplinkIndexes(); err == nil {
+		t.Errorf("UplinkIndexes() after the hold-down = %v, want a failure: no uplink is held or resolved", got)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+}
+
 // TestWatch_DetachesWhenHoldDownEnds covers an uplink that really stops
 // carrying fabric routes: once the hold-down passes it is detached, with no
 // further netlink event to prompt the re-evaluation.
@@ -966,5 +1082,37 @@ func TestWatch_PublishesHeldUplinksAfterResolvedOnes(t *testing.T) {
 
 	if want := [][]string{{primaryUplink, "eno5", "eno6", lateUplink, lateMember}}; !reflect.DeepEqual(published, want) {
 		t.Errorf("published sets = %v, want %v", published, want)
+	}
+}
+
+// TestWatcher_ReevaluatedSignalsEveryPass covers Reevaluated receiving after a
+// debounced re-evaluation, including one whose resolution failed, and a nil
+// Watcher returning a channel that never receives.
+func TestWatcher_ReevaluatedSignalsEveryPass(t *testing.T) {
+	withWatchTestDefaults(t)
+	resolveInterfacesFn = func() ([]string, error) { return nil, errors.New("no default route") }
+
+	var nilWatcher *Watcher
+	if nilWatcher.Reevaluated() != nil {
+		t.Error("nil Watcher.Reevaluated() is non-nil")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	w := newWatcher()
+	done := make(chan error, 1)
+	go func() { done <- Watch(ctx, &ebpf.Program{}, nil, w) }()
+
+	for range 2 {
+		w.Reconcile()
+		select {
+		case <-w.Reevaluated():
+		case <-time.After(5 * time.Second):
+			t.Fatal("Reevaluated did not receive after a nudge")
+		}
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Watch: %v", err)
 	}
 }

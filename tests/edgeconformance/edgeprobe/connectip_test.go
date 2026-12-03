@@ -10,10 +10,12 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -40,6 +42,7 @@ import (
 
 const (
 	testToken   = "test-token"
+	testToken2  = "test-token-2"
 	testVPC     = "blue"
 	testTimeout = 5 * time.Second
 )
@@ -129,6 +132,61 @@ func TestConnectIP(t *testing.T) {
 	}
 }
 
+// TestConnectIPLeaf checks that the status event carries the SHA-256 of
+// the server's leaf certificate on both transports, and that a TLS server
+// name the certificate does not cover fails the handshake.
+func TestConnectIPLeaf(t *testing.T) {
+	env := startServer(t)
+	for _, tc := range []struct{ transport, server string }{{"h3", env.udpAddr}, {"h2", env.tcpAddr}} {
+		t.Run(tc.transport, func(t *testing.T) {
+			events := env.run(t, tc.transport, tc.server, testToken)
+			if got := first(events).Leaf; got != env.leaf {
+				t.Fatalf("leaf %q, want %q", got, env.leaf)
+			}
+			env.backend.session(t).waitClosed(t)
+			if _, err := env.runErr(tc.transport, tc.server, testToken, "-sni", "other.invalid"); err == nil {
+				t.Fatal("a server name the certificate does not cover connected")
+			}
+		})
+	}
+}
+
+// TestConnectIPTwoStreams opens two requests on one HTTP/3 connection with
+// different credentials: both are admitted, each prints its own events, and
+// the server opens one backend session for each.
+func TestConnectIPTwoStreams(t *testing.T) {
+	env := startServer(t)
+	events := env.run(t, "h3", env.udpAddr, testToken, "-token2", testToken2, "-vpc2", testVPC,
+		"-to2", testTarget.String(), "-id2", "9")
+	type counts struct{ status, replies, sent int }
+	per := map[int]counts{}
+	for _, e := range events {
+		c := per[e.Stream]
+		if e.Status != 0 {
+			c.status = e.Status
+		}
+		if e.Reply == replyEcho {
+			c.replies++
+		}
+		if e.Sent != 0 {
+			c.sent = e.Sent
+		}
+		per[e.Stream] = c
+	}
+	for _, stream := range []int{0, 2} {
+		c := per[stream]
+		if c.status != 200 || c.replies == 0 || c.sent < c.replies {
+			t.Errorf("stream %d: status %d, %d replies for %d sent, want 200 and replies", stream, c.status,
+				c.replies, c.sent)
+		}
+	}
+	env.backend.session(t).waitClosed(t)
+	env.backend.session(t).waitClosed(t)
+	if _, err := env.runErr("h2", env.tcpAddr, testToken, "-token2", testToken2); err == nil {
+		t.Fatal("-token2 over h2 was accepted")
+	}
+}
+
 func first(events []cipEvent) cipEvent {
 	if len(events) == 0 {
 		return cipEvent{}
@@ -141,6 +199,7 @@ type testEnv struct {
 	tcpAddr   string
 	authority string
 	caFile    string
+	leaf      string
 	backend   *echoBackend
 }
 
@@ -187,13 +246,28 @@ func startServer(t *testing.T) *testEnv {
 	})
 	return &testEnv{
 		udpAddr: pconn.LocalAddr().String(), tcpAddr: tcp.Addr().String(),
-		authority: authority, caFile: caFile, backend: backend,
+		authority: authority, caFile: caFile, backend: backend, leaf: leafOf(cert.Certificate[0]),
 	}
 }
 
 // run runs the probe's connectip command and returns the events it printed.
 func (e *testEnv) run(t *testing.T, transport, server, token string, extra ...string) []cipEvent {
 	t.Helper()
+	events, err := e.runErr(transport, server, token, extra...)
+	if err != nil {
+		t.Fatalf("connectip: %v", err)
+	}
+	return events
+}
+
+// leafOf is the hex SHA-256 of a certificate's DER, as the probe prints it.
+func leafOf(der []byte) string {
+	sum := sha256.Sum256(der)
+	return hex.EncodeToString(sum[:])
+}
+
+// runErr is run returning the command's error.
+func (e *testEnv) runErr(transport, server, token string, extra ...string) ([]cipEvent, error) {
 	var buf bytes.Buffer
 	saved := out
 	out = json.NewEncoder(&buf)
@@ -202,16 +276,16 @@ func (e *testEnv) run(t *testing.T, transport, server, token string, extra ...st
 		"-ca", e.caFile, "-token", token, "-vpc", testVPC, "-to", testTarget.String(), "-id", "7",
 		"-interval", "50ms", "-duration", "300ms"}, extra...)
 	if err := connectIP(args); err != nil {
-		t.Fatalf("connectip: %v", err)
+		return nil, err
 	}
 	var events []cipEvent
 	dec := json.NewDecoder(&buf)
 	for {
 		var ev cipEvent
 		if err := dec.Decode(&ev); errors.Is(err, io.EOF) {
-			return events
+			return events, nil
 		} else if err != nil {
-			t.Fatalf("decode event: %v", err)
+			return nil, fmt.Errorf("decode event: %w", err)
 		}
 		events = append(events, ev)
 	}
@@ -253,7 +327,7 @@ type testAdmission struct {
 }
 
 func (a *testAdmission) Admit(_ context.Context, token, vpc string) (connectip.Lease, error) {
-	if token != testToken {
+	if token != testToken && token != testToken2 {
 		return nil, connectip.ErrUnauthenticated
 	}
 	if vpc != testVPC {

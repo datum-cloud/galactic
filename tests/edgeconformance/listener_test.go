@@ -143,6 +143,10 @@ func TestListenerBackend(t *testing.T) {
 		p.l.record(t, p.node+" listener_unmatched_egress", rose)
 	})
 
+	// A listener's ICMPv6 errors about its VIP flows leave from the VIP
+	// (#1519), as an ICMPv4 error for an IPv4 VIP.
+	t.Run("icmp-errors", p.icmpErrors)
+
 	t.Run("local-delivery", func(t *testing.T) {
 		for _, f := range listenerFamilies {
 			t.Run(f.name, func(t *testing.T) {
@@ -199,6 +203,7 @@ const (
 	usidMetricsPort               = 9180
 	capPublicListener             = "PublicListener"
 	reasonListenerUnmatchedEgress = "listener_unmatched_egress"
+	reasonVIPXlatFailed           = "vip_xlat_failed"
 	remoteHostNode                = "remote-host"
 )
 
@@ -408,6 +413,125 @@ spec:
 		}
 		return bound == 4, fmt.Errorf("%d of 4 bound", bound)
 	})
+}
+
+// The icmp-errors row's fixed values: a namespace on the backend's node
+// behind a link from the provider pod whose pod side is icmpSinkMTU bytes.
+const (
+	icmpSinkNetns   = "lp1519"
+	icmpSinkPodLink = "lpf0"
+	icmpSinkLink    = "lpf1"
+	icmpSinkPodAddr = "fd00:1519:f::1"
+	icmpSinkAddr    = "fd00:1519:f::2"
+	icmpSinkMTU     = 1280
+	icmpUploadBytes = 1 << 20
+)
+
+// icmpErrors proves that a client of the listener learns a smaller path MTU
+// from the listener's Packet Too Big. The provider pod forwards the TCP echo
+// port to a namespace behind a link whose pod side has icmpSinkMTU bytes and
+// whose far side has the usual 1500, so the far side advertises an MSS the
+// link cannot carry. Each client segment too big for the link draws the
+// pod's Packet Too Big, sent from the attachment's address and quoting the
+// segment as the pod received it. A 1 MiB upload through each VIP finishes
+// only once that error reaches the client from the VIP: as Packet Too Big
+// for the IPv6 VIP, and as Fragmentation Needed for 20 bytes less for the
+// IPv4 one. The client's route cache must then hold that MTU for the VIP.
+func (p *listenerProof) icmpErrors(t *testing.T) {
+	pid, err := sandboxPID(p.node, listenerNamespace, p.pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inPod := "nsenter -t " + strconv.Itoa(pid) + " -n "
+	forwarding, err := nodeExec(p.node, nsenter, "-t", strconv.Itoa(pid), "-n", "sysctl", "-n",
+		"net.ipv6.conf.all.forwarding")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := strconv.Itoa(echoPort)
+	dnat := fmt.Sprintf("PREROUTING -p tcp --dport %s -j DNAT --to-destination [%s]:%s", port, icmpSinkAddr, port)
+	flushClientCache := func() {
+		_, _ = nodeExec(transitHost(), "sh", "-c", "ip -6 route flush cache; ip -4 route flush cache")
+	}
+	t.Cleanup(func() {
+		_, _ = nodeExec(p.node, "sh", "-c", fmt.Sprintf(`%[1]sip6tables -t nat -D %[2]s
+%[1]sip link del %[3]s
+ip netns del %[4]s
+%[1]ssysctl -w net.ipv6.conf.all.forwarding=%[5]s`, inPod, dnat, icmpSinkPodLink, icmpSinkNetns, forwarding))
+		flushClientCache()
+		p.unpin()
+	})
+
+	setup := fmt.Sprintf(`set -e
+ip netns add %[2]s
+%[1]sip link add %[3]s mtu %[5]d type veth peer name %[4]s mtu 1500 netns %[2]s
+%[1]sip link set %[3]s master %[6]s up
+%[1]sip addr add %[7]s/64 dev %[3]s nodad
+ip -n %[2]s link set lo up
+ip -n %[2]s addr add %[8]s/64 dev %[4]s nodad
+ip -n %[2]s link set %[4]s up
+ip -n %[2]s -6 route add default via %[7]s
+%[1]ssysctl -w net.ipv6.conf.all.forwarding=1
+%[1]sip6tables -t nat -A %[9]s`, inPod, icmpSinkNetns, icmpSinkPodLink, icmpSinkLink, icmpSinkMTU, p.podVRF,
+		icmpSinkPodAddr, icmpSinkAddr, dnat)
+	if out, err := nodeExec(p.node, "sh", "-c", setup); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+
+	for _, f := range listenerFamilies {
+		t.Run(f.name, func(t *testing.T) {
+			p.pin(t, f, edgeNode1)
+			flushClientCache()
+			before := p.l.usidDrops(t, p.node, reasonListenerUnmatchedEgress)
+			xlatBefore := p.l.usidDrops(t, p.node, reasonVIPXlatFailed)
+
+			sink := make(chan string, 1)
+			go func() {
+				out, err := nodeExec(p.node, "ip", "netns", "exec", icmpSinkNetns, "/usr/local/bin/edgeprobe",
+					"tcpsink", "-listen", "["+icmpSinkAddr+"]:"+port, "-timeout", "90s")
+				if err != nil {
+					out += " " + err.Error()
+				}
+				sink <- out
+			}()
+			time.Sleep(time.Second)
+
+			kind, host := "TCP6", "["+f.vip+"]"
+			if f.v4() {
+				kind, host = "TCP4", f.vip
+			}
+			upload := fmt.Sprintf("head -c %d /dev/zero | timeout 60 socat -u - %s:%s:%d,sourceport=%d,reuseaddr",
+				icmpUploadBytes, kind, host, listenerPort, p.sourcePort())
+			if _, err := nodeExec(transitHost(), "sh", "-c", upload); err != nil {
+				t.Errorf("1 MiB upload through %s: %v", f.vip, err)
+			}
+			got := <-sink
+			p.l.record(t, "sink", got)
+			if want := fmt.Sprintf(`"bytes":%d`, icmpUploadBytes); !strings.Contains(got, want) {
+				t.Errorf("sink behind the %d-byte link got %s, want %s", icmpSinkMTU, got, want)
+			}
+
+			// The client learned the link's MTU from the VIP: the listener's
+			// error reached it, translated for an IPv4 VIP.
+			fam, want := "-6", icmpSinkMTU
+			if f.v4() {
+				fam, want = "-4", icmpSinkMTU-20
+			}
+			route, err := nodeExec(transitHost(), "sh", "-c", "ip "+fam+" route get "+f.vip)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.l.record(t, "client route to "+f.vip, route)
+			if !strings.Contains(route, "mtu "+strconv.Itoa(want)) {
+				t.Errorf("client route to %s is %q, want a cached mtu %d", f.vip, route, want)
+			}
+			p.l.record(t, p.node+" listener_unmatched_egress",
+				p.l.usidDrops(t, p.node, reasonListenerUnmatchedEgress)-before)
+			if rose := p.l.usidDrops(t, p.node, reasonVIPXlatFailed) - xlatBefore; rose != 0 {
+				t.Errorf("%s vip_xlat_failed rose by %g: a listener error was half-translated", p.node, rose)
+			}
+		})
+	}
 }
 
 // applyYAML writes body to the run's artifacts and applies it.

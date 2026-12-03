@@ -4168,6 +4168,15 @@ func (in *NetworkServiceSpec) DeepCopyInto(out *NetworkServiceSpec) {
 		(*in).DeepCopyInto(*out)
 	}
 	in.BackendSelector.DeepCopyInto(&out.BackendSelector)
+	if in.BackendAddresses != nil {
+		in, out := &in.BackendAddresses, &out.BackendAddresses
+		*out = new([]string)
+		if **in != nil {
+			in, out := *in, *out
+			*out = make([]string, len(*in))
+			copy(*out, *in)
+		}
+	}
 	if in.EdgeListenerRef != nil {
 		in, out := &in.EdgeListenerRef, &out.EdgeListenerRef
 		*out = new(NetworkServiceEdgeListenerReference)

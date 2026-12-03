@@ -24,6 +24,7 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/natattach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natmap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natprog"
+	"go.datum.net/galactic/internal/plumbing/ebpf/natsrcfiltermap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpattach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
@@ -322,6 +323,11 @@ func setupNatDatapath(ctx context.Context, cfg *config.NATConfig,
 		return nil, fmt.Errorf("load egress translation eBPF datapath: %w", err)
 	}
 
+	if err := setupSourceFilter(cfg.SRv6SourceFilter, uplinks, natsrcfiltermap.NewKernelFilter(objs)); err != nil {
+		_ = objs.Close()
+		return nil, fmt.Errorf("configure SRv6 source filter: %w", err)
+	}
+
 	// Before the attach, not after: the dispatcher tail-calls into these, and a
 	// packet arriving at an empty slot passes through untranslated.
 	if err := natattach.PopulateProgArray(objs); err != nil {
@@ -381,6 +387,7 @@ func setupNatDatapath(ctx context.Context, cfg *config.NATConfig,
 		"interfaces", uplinks,
 		"autoDetected", len(cfg.UplinkInterfaces) == 0,
 		"xdpAttach", cfg.XDPAttach,
+		"srv6SourceFilter", cfg.SRv6SourceFilter,
 	)
 
 	d.attached = true

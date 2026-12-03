@@ -70,8 +70,9 @@ var onReconcileDone = func() {}
 // and ask it to re-evaluate the attachment set out of band, without waiting for
 // the next netlink event or a container restart.
 type Watcher struct {
-	alive atomic.Bool
-	nudge chan struct{}
+	alive       atomic.Bool
+	nudge       chan struct{}
+	reevaluated chan struct{}
 
 	// mu guards attached and onChange, and is held across every onChange call
 	// so two calls never run at once or land out of order.
@@ -84,7 +85,29 @@ type Watcher struct {
 // once the Watch loop it is passed to starts running, and dead again once that
 // loop exits for any reason.
 func newWatcher() *Watcher {
-	return &Watcher{nudge: make(chan struct{}, 1)}
+	return &Watcher{nudge: make(chan struct{}, 1), reevaluated: make(chan struct{}, 1)}
+}
+
+// Reevaluated returns a channel that receives after every debounced
+// re-evaluation, whether or not it changed anything or succeeded, so a consumer
+// of the same link and route events can react without subscribing again.
+// Signals coalesce: a consumer that falls behind sees one pending signal, not
+// a backlog. A nil Watcher returns a nil channel, which never receives.
+func (w *Watcher) Reevaluated() <-chan struct{} {
+	if w == nil {
+		return nil
+	}
+	return w.reevaluated
+}
+
+func (w *Watcher) signalReevaluated() {
+	if w == nil {
+		return
+	}
+	select {
+	case w.reevaluated <- struct{}{}:
+	default:
+	}
 }
 
 // Alive reports whether the Watch loop this Watcher was passed to is still
@@ -214,7 +237,10 @@ func logDegradedSubscription(kind string, otherKindAlreadyNil bool) {
 // A per-interface attach or detach failure is logged and retried on the next
 // re-evaluation, for as long as the mismatch persists. A resolution failure is
 // likewise logged and skipped, leaving the previous attachment set in place
-// rather than tearing anything down on a transient error.
+// rather than tearing anything down on a transient error. ErrNoUplinkRoute is
+// not one: it means no interface carries a default or fabric route, so it is
+// reconciled as an empty set, and every attached interface goes through the
+// hold-down and is detached once it ends.
 //
 // w, when non-nil, is marked alive while this loop runs, supplies the
 // out-of-band re-evaluation trigger, and receives the attached set, initial
@@ -268,6 +294,10 @@ func Watch(ctx context.Context, program *ebpf.Program, initial []string, w *Watc
 	current := toSet(initial)
 	order := slices.Clone(initial)
 	w.publish(initial)
+	// UplinkIndexes accepts what this loop keeps attached, held interfaces
+	// included, and only while it runs.
+	setWatchedUplinks(order)
+	defer setWatchedUplinks(nil)
 
 	// missingSince records when each attached interface left the resolved set.
 	missingSince := make(map[string]time.Time)
@@ -343,8 +373,17 @@ func Watch(ctx context.Context, program *ebpf.Program, initial []string, w *Watc
 		case <-debounceC:
 			debounceC = nil
 			next, err := resolveInterfacesFn()
-			if err != nil {
+			switch {
+			case errors.Is(err, ErrNoUplinkRoute):
+				// The last uplink lost its routes. Skipping this pass, as for a
+				// transient error, would keep every held interface attached,
+				// and accepted by UplinkIndexes, for good.
+				slog.Warn("attach: no interface carries an uplink route; holding the attached set until the hold-down ends",
+					"err", err)
+				next = nil
+			case err != nil:
 				slog.Warn("attach: re-evaluate interface set failed, keeping previous attachment", "err", err)
+				w.signalReevaluated()
 				onReconcileDone()
 				continue
 			}
@@ -361,10 +400,12 @@ func Watch(ctx context.Context, program *ebpf.Program, initial []string, w *Watc
 			w.publish(order)
 			resetHoldTimer(expiry)
 			// The uplink set just moved, or a link/route event says it may
-			// have. Drop the cached ifindexes so an egress route resolved
-			// right after an interface appears is judged against the new set
-			// rather than waiting out the TTL.
-			InvalidateUplinkIndexes()
+			// have. Record it, which also drops the cached ifindexes, so an
+			// egress route resolved right after an interface appears or is
+			// held is judged against the new set rather than waiting out the
+			// TTL.
+			setWatchedUplinks(order)
+			w.signalReevaluated()
 			onReconcileDone()
 		}
 	}
@@ -530,8 +571,9 @@ func reconcile(program *ebpf.Program, current, next map[string]struct{}) map[str
 		result[name] = struct{}{}
 	}
 
+	sweepIngressLinks()
 	for name := range next {
-		if err := attachOne(program, name, filterName, netlink.HANDLE_MIN_INGRESS); err != nil {
+		if err := attachIngressOne(program, name); err != nil {
 			slog.Warn("attach: failed to (re)attach resolved interface, will retry on next re-evaluation",
 				"interface", name, "err", err)
 			delete(result, name)

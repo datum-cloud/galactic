@@ -123,3 +123,35 @@ func TestUnpinIncompatible_CompatiblePinsUntouched(t *testing.T) {
 		t.Errorf("a's pin is gone: %v", err)
 	}
 }
+
+// Incompatible lists the changed maps, honours skip, and removes no pin.
+func TestIncompatible_ReportsWithoutUnpinning(t *testing.T) {
+	requireRoot(t)
+	dir := pinDir(t)
+	const same, changed, skipped = "same", "changed", "skipped"
+
+	value := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	pin(t, dir, hashSpec(same, 8), make([]byte, 8), value)
+	pin(t, dir, hashSpec(changed, 16), make([]byte, 16), value)
+	pin(t, dir, hashSpec(skipped, 16), make([]byte, 16), value)
+
+	spec := &ebpf.CollectionSpec{Maps: map[string]*ebpf.MapSpec{
+		same:     hashSpec(same, 8),
+		changed:  hashSpec(changed, 32),
+		skipped:  hashSpec(skipped, 32),
+		"absent": hashSpec("absent", 8),
+	}}
+
+	names, err := Incompatible(spec, dir, func(name string) bool { return name == skipped })
+	if err != nil {
+		t.Fatalf("Incompatible: %v", err)
+	}
+	if !slices.Equal(names, []string{changed}) {
+		t.Errorf("incompatible = %v, want [%s]", names, changed)
+	}
+	for _, name := range []string{same, changed, skipped} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("%s's pin is gone (%v), want every pin left in place", name, err)
+		}
+	}
+}

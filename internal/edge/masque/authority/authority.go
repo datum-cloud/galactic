@@ -60,6 +60,9 @@ const (
 	AnnotationRetired = annotationPrefix + "retired"
 	// AnnotationRetiredAt is when the authorization was retired.
 	AnnotationRetiredAt = annotationPrefix + "retired-at"
+	// AnnotationIssuedAt is when the authority issued the authorization, by
+	// its own clock.
+	AnnotationIssuedAt = annotationPrefix + "issued-at"
 	// AnnotationCell is the cell of the authority that issued it.
 	AnnotationCell = annotationPrefix + "cell"
 
@@ -74,8 +77,9 @@ const (
 	// DefaultIssuerSkew is the issuer clock allowance subtracted from TTL.
 	DefaultIssuerSkew = 2 * time.Second
 	// RetryWindow is how long after it was issued an Authorize call is
-	// accepted. A retired authorization is kept at least this long, so a
-	// retry of the call that issued it finds it and is refused.
+	// accepted. A retired authorization is kept until a retry of the call
+	// that issued it can no longer be accepted, so the retry finds it and is
+	// refused.
 	RetryWindow = 10 * time.Second
 	// maxCallerSkew is how far ahead of the authority's clock a call's
 	// issue time may be.
@@ -257,7 +261,8 @@ func (a *Authority) Authorize(ctx context.Context, id admission.Identity, req Au
 	var list galacticv1alpha1.EdgeServiceList
 	if err := a.Client.List(ctx, &list, client.InNamespace(r.VPC.Namespace),
 		client.MatchingLabels{LabelConnector: r.Connector, LabelManagedBy: ManagedBy}); err != nil {
-		return Grant{}, fmt.Errorf("%w: list services of connector %s: %w", ErrUnavailable, r.Connector, err)
+		return Grant{}, unavailable(outcomeServiceReadFailed,
+			fmt.Errorf("%w: list services of connector %s: %w", ErrUnavailable, r.Connector, err))
 	}
 	for i := range list.Items {
 		s := &list.Items[i]
@@ -288,7 +293,7 @@ func (a *Authority) Authorize(ctx context.Context, id admission.Identity, req Au
 	for i := range list.Items {
 		s := &list.Items[i]
 		if !retired(s) {
-			if err := a.retire(ctx, s, "superseded"); err != nil {
+			if err := a.retire(ctx, s, retireSuperseded, ""); err != nil {
 				return Grant{}, err
 			}
 		}
@@ -297,8 +302,8 @@ func (a *Authority) Authorize(ctx context.Context, id admission.Identity, req Au
 		}
 	}
 	if draining > 0 {
-		return Grant{}, fmt.Errorf("%w: connector %s's previous authorization is still being released",
-			ErrUnavailable, r.Connector)
+		return Grant{}, unavailable(outcomePendingRelease,
+			fmt.Errorf("%w: connector %s's previous authorization is still being released", ErrUnavailable, r.Connector))
 	}
 	return a.issue(ctx, id, r, e, vpcID, nonce, until)
 }
@@ -313,7 +318,7 @@ func (a *Authority) match(ctx context.Context, credential string) (*Record, erro
 	var list corev1.SecretList
 	if err := a.Client.List(ctx, &list, client.InNamespace(a.Namespace),
 		client.MatchingLabels{LabelGrant: yes}); err != nil {
-		return nil, fmt.Errorf("%w: list grant records: %w", ErrUnavailable, err)
+		return nil, unavailable(outcomeGrantRecordListFailed, fmt.Errorf("%w: list grant records: %w", ErrUnavailable, err))
 	}
 	var found *Record
 	for i := range list.Items {
@@ -353,11 +358,12 @@ func (a *Authority) vpc(ctx context.Context, ref VPCRef) (string, error) {
 	case apierrors.IsNotFound(err):
 		return "", fmt.Errorf("%w: VPC %s no longer exists", connectip.ErrForbidden, ref.Selector())
 	case err != nil:
-		return "", fmt.Errorf("%w: read VPC %s: %w", ErrUnavailable, ref.Selector(), err)
+		return "", unavailable(outcomeVPCReadFailed, fmt.Errorf("%w: read VPC %s: %w", ErrUnavailable, ref.Selector(), err))
 	case string(v.UID) != ref.UID || !v.DeletionTimestamp.IsZero():
 		return "", fmt.Errorf("%w: VPC %s was replaced or is being deleted", connectip.ErrForbidden, ref.Selector())
 	case v.Status.VPC == "":
-		return "", fmt.Errorf("%w: VPC %s has no fabric identifier yet", ErrUnavailable, ref.Selector())
+		return "", unavailable(outcomeVPCNoFabricID,
+			fmt.Errorf("%w: VPC %s has no fabric identifier yet", ErrUnavailable, ref.Selector()))
 	}
 	return v.Status.VPC, nil
 }
@@ -367,7 +373,7 @@ func (a *Authority) vpc(ctx context.Context, ref VPCRef) (string, error) {
 func (a *Authority) allocation(ctx context.Context, r *Record) (Entry, error) {
 	l, _, err := a.ledgers().Read(ctx, r.VPC.UID, r.Cell)
 	if err != nil {
-		return Entry{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
+		return Entry{}, unavailable(outcomeLedgerReadFailed, fmt.Errorf("%w: %w", ErrUnavailable, err))
 	}
 	e, ok := l.Lookup(r.Connector)
 	switch {
@@ -402,7 +408,7 @@ func (a *Authority) issue(ctx context.Context, id admission.Identity, r *Record,
 			Annotations: map[string]string{
 				AnnotationAuthorization: auth, AnnotationPod: id.PodUID, AnnotationNonce: nonce,
 				AnnotationRevision: strconv.FormatInt(r.Revision, 10), AnnotationAllocation: e.Allocation,
-				AnnotationCell: a.Cell,
+				AnnotationCell: a.Cell, AnnotationIssuedAt: a.now().UTC().Format(time.RFC3339Nano),
 			},
 		},
 		Spec: galacticv1alpha1.EdgeServiceSpec{
@@ -416,12 +422,13 @@ func (a *Authority) issue(ctx context.Context, id admission.Identity, r *Record,
 		},
 	}
 	if err := a.Client.Create(ctx, s); err != nil {
-		return Grant{}, fmt.Errorf("%w: create EdgeService %s/%s: %w", ErrUnavailable, s.Namespace, s.Name, err)
+		return Grant{}, unavailable(outcomeWriteFailed,
+			fmt.Errorf("%w: create EdgeService %s/%s: %w", ErrUnavailable, s.Namespace, s.Name, err))
 	}
 	auth = receipt(s)
 	s.Annotations[AnnotationAuthorization] = auth
 	if err := a.Client.Update(ctx, s); err != nil {
-		return Grant{}, fmt.Errorf("%w: bind authorization receipt: %w", ErrUnavailable, err)
+		return Grant{}, unavailable(outcomeWriteFailed, fmt.Errorf("%w: bind authorization receipt: %w", ErrUnavailable, err))
 	}
 	if err := a.unchanged(ctx, s, r); err != nil {
 		return Grant{}, err
@@ -437,7 +444,8 @@ func (a *Authority) grant(s *galacticv1alpha1.EdgeService, r *Record, e Entry, v
 		return Grant{}, fmt.Errorf("%w: stale authorization receipt", connectip.ErrForbidden)
 	}
 	if s.Spec.ValidUntil == nil {
-		return Grant{}, fmt.Errorf("%w: EdgeService %s/%s has no validUntil", ErrUnavailable, s.Namespace, s.Name)
+		return Grant{}, unavailable(outcomeServiceInvalid,
+			fmt.Errorf("%w: EdgeService %s/%s has no validUntil", ErrUnavailable, s.Namespace, s.Name))
 	}
 	return Grant{
 		EndpointRef:   r.EndpointRef,
@@ -469,7 +477,7 @@ func (a *Authority) Refresh(ctx context.Context, id admission.Identity, auth str
 			auth, revision)
 	}
 	if retired(s) || a.expired(s, start) {
-		if err := a.retire(ctx, s, "expired"); err != nil {
+		if err := a.retire(ctx, s, retireExpired, ""); err != nil {
 			a.log().Warn("could not retire an expired authorization", "authorization", auth, "error", err)
 		}
 		return Grant{}, fmt.Errorf("%w: authorization %s is retired or expired", connectip.ErrForbidden, auth)
@@ -477,7 +485,7 @@ func (a *Authority) Refresh(ctx context.Context, id admission.Identity, auth str
 	g, err := a.revalidate(ctx, s, revision, start)
 	if err != nil {
 		if !errors.Is(err, ErrUnavailable) {
-			if rerr := a.retire(ctx, s, err.Error()); rerr != nil {
+			if rerr := a.retire(ctx, s, retireRefused, err.Error()); rerr != nil {
 				a.log().Warn("could not retire a refused authorization", "authorization", auth, "error", rerr)
 			}
 		}
@@ -496,7 +504,8 @@ func (a *Authority) revalidate(ctx context.Context, s *galacticv1alpha1.EdgeServ
 	case apierrors.IsNotFound(err):
 		return Grant{}, fmt.Errorf("%w: connector %s has no grant record", connectip.ErrForbidden, connector)
 	case err != nil:
-		return Grant{}, fmt.Errorf("%w: read grant record of %s: %w", ErrUnavailable, connector, err)
+		return Grant{}, unavailable(outcomeGrantRecordReadFailed,
+			fmt.Errorf("%w: read grant record of %s: %w", ErrUnavailable, connector, err))
 	}
 	if err := a.current(r, start); err != nil {
 		return Grant{}, err
@@ -543,11 +552,12 @@ func (a *Authority) unchanged(ctx context.Context, s *galacticv1alpha1.EdgeServi
 		a.endpoint(ctx, cur) == nil {
 		return nil
 	}
-	if rerr := a.retire(ctx, s, "grant changed during issue"); rerr != nil {
+	if rerr := a.retire(ctx, s, retireGrantChanged, ""); rerr != nil {
 		a.log().Warn("could not retire an authorization whose grant changed", "serviceName", s.Name, "error", rerr)
 	}
 	if err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("%w: reread grant record of %s: %w", ErrUnavailable, r.Connector, err)
+		return unavailable(outcomeGrantRecordReadFailed,
+			fmt.Errorf("%w: reread grant record of %s: %w", ErrUnavailable, r.Connector, err))
 	}
 	return fmt.Errorf("%w: connector %s's grant changed", connectip.ErrForbidden, r.Connector)
 }
@@ -591,7 +601,8 @@ func (a *Authority) service(ctx context.Context, id admission.Identity, auth str
 	case apierrors.IsNotFound(err):
 		return nil, fmt.Errorf("%w: authorization %s no longer exists", connectip.ErrForbidden, auth)
 	case err != nil:
-		return nil, fmt.Errorf("%w: read EdgeService %s/%s: %w", ErrUnavailable, ref.Namespace, ref.Name, err)
+		return nil, unavailable(outcomeServiceReadFailed,
+			fmt.Errorf("%w: read EdgeService %s/%s: %w", ErrUnavailable, ref.Namespace, ref.Name, err))
 	case ref.UID != "" && string(s.UID) != ref.UID || !validReceipt(&s) || s.Labels[LabelManagedBy] != ManagedBy ||
 		s.Annotations[AnnotationAuthorization] != auth || s.Annotations[AnnotationPod] != id.PodUID ||
 		!s.DeletionTimestamp.IsZero():
@@ -609,7 +620,8 @@ func (a *Authority) renew(ctx context.Context, s *galacticv1alpha1.EdgeService, 
 	}
 	s.Spec.ValidUntil = &metav1.Time{Time: until}
 	if err := a.Client.Update(ctx, s); err != nil {
-		return fmt.Errorf("%w: renew EdgeService %s/%s: %w", ErrUnavailable, s.Namespace, s.Name, err)
+		return unavailable(outcomeWriteFailed,
+			fmt.Errorf("%w: renew EdgeService %s/%s: %w", ErrUnavailable, s.Namespace, s.Name, err))
 	}
 	return nil
 }
@@ -632,12 +644,13 @@ func (a *Authority) Retire(ctx context.Context, id admission.Identity, auth stri
 	if err != nil {
 		return err
 	}
-	return a.retire(ctx, s, "retired by the provider")
+	return a.retire(ctx, s, retireProvider, "")
 }
 
 // retire marks s retired and moves its validUntil into the past, retrying
 // from a fresh read after a conflict.
-func (a *Authority) retire(ctx context.Context, s *galacticv1alpha1.EdgeService, reason string) error {
+func (a *Authority) retire(ctx context.Context, s *galacticv1alpha1.EdgeService, reason retireReason,
+	detail string) error {
 	for range conflictRetries {
 		if retired(s) {
 			return nil
@@ -653,37 +666,72 @@ func (a *Authority) retire(ctx context.Context, s *galacticv1alpha1.EdgeService,
 		}
 		err := a.Client.Update(ctx, s)
 		if err == nil {
-			a.log().Info("authorization retired", "authorization", s.Annotations[AnnotationAuthorization],
-				"connector", s.Labels[LabelConnector], "serviceName", s.Namespace+"/"+s.Name, "reason", reason)
+			retirementsTotal.WithLabelValues(string(reason)).Inc()
+			attrs := []any{"authorization", s.Annotations[AnnotationAuthorization],
+				"connector", s.Labels[LabelConnector], "serviceName", s.Namespace + "/" + s.Name, "reason", reason}
+			if detail != "" {
+				attrs = append(attrs, "detail", detail)
+			}
+			a.log().Info("authorization retired", attrs...)
 			return nil
 		}
 		if !apierrors.IsConflict(err) {
-			return fmt.Errorf("%w: retire EdgeService %s/%s: %w", ErrUnavailable, s.Namespace, s.Name, err)
+			return unavailable(outcomeWriteFailed,
+				fmt.Errorf("%w: retire EdgeService %s/%s: %w", ErrUnavailable, s.Namespace, s.Name, err))
 		}
 		uid := s.UID
 		if err := a.Client.Get(ctx, client.ObjectKeyFromObject(s), s); err != nil || s.UID != uid {
-			return fmt.Errorf("%w: reread EdgeService %s/%s: %w", ErrUnavailable, s.Namespace, s.Name, err)
+			return unavailable(outcomeServiceReadFailed,
+				fmt.Errorf("%w: reread EdgeService %s/%s: %w", ErrUnavailable, s.Namespace, s.Name, err))
 		}
 	}
-	return fmt.Errorf("%w: EdgeService %s/%s kept changing", ErrUnavailable, s.Namespace, s.Name)
+	return unavailable(outcomeWriteFailed,
+		fmt.Errorf("%w: EdgeService %s/%s kept changing", ErrUnavailable, s.Namespace, s.Name))
 }
 
-// reap deletes retired service s once it was retired for RetryWindow and
-// core holds no client pool address for it, conditioned on its UID. It
-// reports whether s is gone.
+// reap deletes retired service s once a retry of the call that issued it
+// no longer needs it (retryDeadline) and core holds no client pool address
+// for it. The delete is conditioned on the UID and resourceVersion read: core
+// records an allocation in the service's status before the node programs the
+// address, and an admission core began before the retirement may still
+// record one after s was read, so a changed service is kept for a later
+// pass. It reports whether s is gone.
 func (a *Authority) reap(ctx context.Context, s *galacticv1alpha1.EdgeService) (bool, error) {
 	if !retired(s) || len(s.Status.Allocations) > 0 {
 		return false, nil
 	}
-	at, err := time.Parse(time.RFC3339Nano, s.Annotations[AnnotationRetiredAt])
-	if err == nil && a.now().Before(at.Add(RetryWindow)) {
+	if a.now().Before(retryDeadline(s)) {
 		return false, nil
 	}
-	err = a.Client.Delete(ctx, s, client.Preconditions{UID: &s.UID})
-	if err != nil && !apierrors.IsNotFound(err) {
+	err := a.Client.Delete(ctx, s, client.Preconditions{UID: &s.UID, ResourceVersion: &s.ResourceVersion})
+	switch {
+	case apierrors.IsConflict(err):
+		return false, nil
+	case err != nil && !apierrors.IsNotFound(err):
 		return false, err
 	}
 	return true, nil
+}
+
+// retryDeadline is how long retired s is kept so that a retry of the
+// Authorize call that issued it finds it: RetryWindow after its retirement,
+// or, when sooner, once the retry can no longer be accepted. A call is
+// accepted only while its issue time is within RetryWindow, and that time is
+// at most maxCallerSkew ahead of the authority's clock when it issued s. An
+// authorization retired long after its issue is therefore not held at all.
+// One issued before AnnotationIssuedAt was recorded is held the full
+// RetryWindow after its retirement.
+func retryDeadline(s *galacticv1alpha1.EdgeService) time.Time {
+	var deadline time.Time
+	if at, err := time.Parse(time.RFC3339Nano, s.Annotations[AnnotationRetiredAt]); err == nil {
+		deadline = at.Add(RetryWindow)
+	}
+	if at, err := time.Parse(time.RFC3339Nano, s.Annotations[AnnotationIssuedAt]); err == nil {
+		if issued := at.Add(RetryWindow + maxCallerSkew); deadline.IsZero() || issued.Before(deadline) {
+			deadline = issued
+		}
+	}
+	return deadline
 }
 
 // Sweep retires every issued authorization whose grant record is gone,
@@ -715,21 +763,21 @@ func (a *Authority) Sweep(ctx context.Context) error {
 		}
 		if !retired(s) {
 			r := byConnector[s.Labels[LabelConnector]]
-			reason := ""
+			var reason retireReason
 			switch {
 			case r == nil:
-				reason = "grant record deleted"
+				reason = retireGrantRecordDeleted
 			case a.current(r, now) != nil:
-				reason = "grant disabled or expired"
+				reason = retireGrantDisabledOrExpired
 			case strconv.FormatInt(r.Revision, 10) != s.Annotations[AnnotationRevision]:
-				reason = "credential rotated"
+				reason = retireCredentialRotated
 			case a.expired(s, now):
-				reason = "not renewed"
+				reason = retireNotRenewed
 			}
 			if reason == "" {
 				continue
 			}
-			if err := a.retire(ctx, s, reason); err != nil {
+			if err := a.retire(ctx, s, reason, ""); err != nil {
 				errs = append(errs, err)
 				continue
 			}

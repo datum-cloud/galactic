@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/connectip"
 	"go.datum.net/galactic/internal/edge/timing"
 )
@@ -17,6 +18,29 @@ func (f *fixture) set(now time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.now = now
+}
+
+// holdPool records an address of g's service in its status, as core does
+// before the node programs it.
+func (f *fixture) holdPool(g Grant) {
+	f.t.Helper()
+	s := f.service(g)
+	s.Status.Allocations = []galacticv1alpha1.EdgeAllocation{{Address: "fd20:a1b:2c3d:10:2::101",
+		Attachment: "edge/a", AttachmentUID: "u"}}
+	if err := f.admin.Status().Update(context.Background(), s); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// releasePool clears the addresses of g's service, as core does once the
+// node released them.
+func (f *fixture) releasePool(g Grant) {
+	f.t.Helper()
+	s := f.service(g)
+	s.Status.Allocations = nil
+	if err := f.admin.Status().Update(context.Background(), s); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 // TestStoppedGrantIsNotRenewed covers an incarnation within the cell's
@@ -33,6 +57,7 @@ func TestStoppedGrantIsNotRenewed(t *testing.T) {
 	t.Run("authorize", func(t *testing.T) {
 		c := f.connector()
 		g := f.authorize(podA, c.Credential, "nonceK0000000001")
+		f.holdPool(g)
 		stopped(g)
 		r, err := f.tryAuthorize(podA, c.Credential, "nonceK0000000002")
 		if err == nil && r.Service == g.Service {
@@ -43,6 +68,7 @@ func TestStoppedGrantIsNotRenewed(t *testing.T) {
 		if s := f.service(g); s == nil || !retired(s) {
 			t.Fatal("the stopped incarnation was left live")
 		}
+		f.releasePool(g)
 		f.set(f.clock().Add(RetryWindow))
 		r = f.authorize(podA, c.Credential, "nonceK0000000007")
 		if r.Service.UID == g.Service.UID || f.service(g) != nil {
@@ -78,6 +104,7 @@ func TestStoppedGrantIsNotRenewed(t *testing.T) {
 		next()
 		c := f.connector()
 		g := f.authorize(podA, c.Credential, "nonceK0000000005")
+		f.holdPool(g)
 		stopped(g)
 		if err := f.auth.Sweep(ctx); err != nil {
 			t.Fatal(err)

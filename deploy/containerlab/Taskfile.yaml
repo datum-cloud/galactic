@@ -1357,6 +1357,21 @@ tasks:
     cmds:
       - EDGE_CONFORMANCE_KUBECONFIG={{.ROOT_DIR}}/dfw.kubeconfig go test -count=1 -v -timeout 60m -run '^TestMASQUEService$' ./tests/edgeconformance/
 
+  # Not part of verify: it deploys the shipped MASQUE service like
+  # verify:masque-service, but through resources/masque-service/provider-managed:
+  # two provider instances, one on each dfw edge node, serving two
+  # MASQUEEndpoint hostnames on one listener (#1577). It covers per-hostname
+  # certificates and grants over HTTP/3 and HTTP/2, two VPCs on one HTTP/3
+  # connection, per-instance status, certificate rotation and endpoint
+  # disable, and removes everything it created. Needs the images
+  # verify:masque-service needs and the galactic CRDs deploy:traffic-policy
+  # installs. Results land in bin/edge-conformance/.
+  "verify:masque-endpoints":
+    desc: Run managed MASQUEEndpoint serving on two provider instances against dfw's gVPC workloads
+    dir: ../..
+    cmds:
+      - EDGE_CONFORMANCE_KUBECONFIG={{.ROOT_DIR}}/dfw.kubeconfig go test -count=1 -v -timeout 40m -run '^TestMASQUEManagedEndpoints$' ./tests/edgeconformance/
+
   # Not part of verify: Phase 5 of docs/designs/edge-public-listener.md
   # (#1512). It deploys the shipped MASQUE service like verify:masque-service,
   # but through resources/masque-service/provider-listener, so clients reach
@@ -1373,6 +1388,24 @@ tasks:
     dir: ../..
     cmds:
       - EDGE_CONFORMANCE_KUBECONFIG={{.ROOT_DIR}}/dfw.kubeconfig LAB={{.LAB}} go test -count=1 -v -timeout 40m -run '^TestMASQUEPublicListener$' ./tests/edgeconformance/
+
+  # Not part of verify: Phase 4's failover proof of
+  # docs/designs/edge-public-listener.md (#1511). It serves the MASQUE
+  # service through dfw's public listener as verify:masque-listener does, but
+  # from two instances, one on each dfw edge node, and checks from remote-host
+  # that new connections leave an instance that goes unready, that a draining
+  # one serves until its deadline, that one cut off from the API leaves
+  # within 15.5 s of its last lease renewal, that every gateway withdraws the
+  # listener with no instance left, and that the client keeps its instance
+  # when the gateway it entered through loses its links. It takes one dfw
+  # edge node off the fabric and restores it, as verify:gateway-node-loss
+  # does. Same prerequisites as verify:masque-listener. Results land in
+  # bin/edge-conformance/.
+  "verify:listener-failover":
+    desc: Prove the public listener's failover with two MASQUE instances on dfw
+    dir: ../..
+    cmds:
+      - EDGE_CONFORMANCE_KUBECONFIG={{.ROOT_DIR}}/dfw.kubeconfig LAB={{.LAB}} go test -count=1 -v -timeout 60m -run '^TestListenerFailover$' ./tests/edgeconformance/
 
   "verify:ns10":
     desc: Verify ns10 ping (IPv6-only, 3-site mesh)

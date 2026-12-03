@@ -43,8 +43,11 @@ copy_to() {
 # (see deploy-cni.sh and deploy-galactic-router.sh): they're copied into a base/
 # subdirectory nested under the consuming kustomization's own root, since
 # kubectl apply -k refuses to load resource files from outside that root.
+#
+# rm -rf first: docker cp nests SRC inside an existing DEST.
 copy_config() {
   local node="$1"
+  docker exec "${node}" rm -rf /galactic/config
   docker cp "${CONFIG_DIR}" "${node}:/galactic/config"
 }
 
