@@ -183,6 +183,76 @@ All nodes in the same VPC derive the same BGP Route Target by truncating the
 configuration. The RT is also used as the `BGPVRFInstance`'s Route
 Distinguisher and import/export Route Target.
 
+### SRv6 ingress source filter
+
+`usid_ingress` can check each claimed packet's outer source before any tenant
+delivery. The check runs only after the destination matches `locator_table`,
+so traffic not addressed to this node's locator (BGP, BFD, everything else)
+never reaches it. The source must match an allowed prefix, and unless that
+entry accepts any interface, the packet must arrive on an uplink whose slot bit
+is set in the entry's mask.
+
+- `off` (the default, and what a never-written config reads as) is a single
+  array read with no other effect. `audit` counts and records rejections but
+  still delivers. `enforce` drops them.
+- Until the control plane marks the allow-list populated, every packet passes
+  and is counted as a bypass, so the filter cannot drop traffic before its
+  first complete sync.
+- All state lives in new maps, so upgrading never trips the loader's
+  incompatible-pin recreation of the existing uSID maps.
+- `internal/plumbing/ebpf/srcfiltermap` is the typed read/write API over these
+  maps, with an in-memory fake for tests.
+
+| Map                       | Type              | Holds                                                                                |
+|---------------------------|-------------------|--------------------------------------------------------------------------------------|
+| `src_allow_table`         | LPM trie (4096)   | Allowed outer source prefixes, each with an uplink bitmask and an any-interface flag |
+| `uplink_slot_table`       | Hash (64)         | Uplink ifindex to its bit (0-31) in the bitmask                                      |
+| `src_filter_config_table` | Array (1)         | Mode (`off`/`audit`/`enforce`), populated flag, generation                           |
+| `src_filter_stats`        | Per-CPU array (8) | Checked, allowed, denied by prefix, denied by interface, bypassed before first sync  |
+| `src_filter_denied`       | LRU hash (1024)   | Denied source /64s with count, last interface, last reason and time, for triage      |
+
+#### Control plane
+
+`galactic-cni run` (the DaemonSet's long-running `credential-refresh`
+container) owns the allow-list through `internal/srcfilter`. It is started only
+when `GALACTIC_CNI_SRV6_SOURCE_FILTER` is `audit` or `enforce`; with `off`, or
+an invalid configuration, the container writes mode `off` and starts nothing.
+
+- **Inputs.** Main-table IPv6 routes that forward and were installed by the
+  fabric's own routing: protocol `bgp` (FRR's underlay). The filter also considers
+  protocol 250 gateway and shard routes from the router's dedicated plain-route
+  table when their prefix does not overlap a specific main-table route.
+  Static, boot, kernel and other routes never count. Eligible prefixes lie
+  inside a configured SR domain, are at least a /64, and exclude this
+  node's own locator from its `BGPRouter`.
+- **Fabric next hop.** When `GALACTIC_CNI_SRV6_FABRIC_NEXTHOPS` is set, only
+  hops whose gateway lies inside it and that leave through an uplink count,
+  and a route with no such hop is left out. Kernel routes carry the resolved,
+  directly connected gateway even for recursive or iBGP routes, so the list
+  names peer link and transit addresses (and `fe80::/10` for unnumbered
+  sessions), not loopbacks. The peer set lives in the underlay's own
+  configuration, which galactic does not read, so this is operator-supplied;
+  unset skips the check.
+- **Interface binding.** An entry's mask is the union of the slots of every
+  hop's link, a bond master or a VLAN on a bond counting as the bond's slaves.
+  Uplinks are what `attach.ResolveInterfaces` returns, each keeping its slot
+  for as long as it exists (at most 32). Loose binding, or a hop whose link is
+  unknown, accepts the entry on any interface. Static extra sources always do.
+- **Apply.** Uplink slots first, then new and changed entries, then removals,
+  then the config with `populated` set and the generation bumped. `populated`
+  is set only after a pass with no error, and the configured mode is written
+  as soon as the reconciler starts.
+- **Failure.** A pass that cannot read routes, links, uplinks or the node's
+  locator, or that finds no fabric route at all, changes nothing, so the last
+  allow-list stays in force. The outcome is reported on the
+  `srv6-source-filter` gRPC health service, which no probe checks.
+- **Triggers.** Startup, every debounced re-evaluation of the attach watch loop
+  (`Watcher.Reevaluated`), and a 60 s resync that keeps running if the watch
+  loop dies. The resync also logs the most-denied sources at debug level.
+- **Reuse.** The reconciler writes through the `srcfilter.Target` interface;
+  `USIDTarget` adapts `srcfiltermap`. `SlotAssigner` lets a datapath that owns
+  its own uplink slots (`KeepSlots`) reuse it unchanged.
+
 ---
 
 ## Data flow
