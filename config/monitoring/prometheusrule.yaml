@@ -1511,7 +1511,10 @@ spec:
         # More than a quarter of at least 10 requests in 30 minutes failed on
         # the provider's side: refused as unavailable (authority, attachment,
         # route or replacement failure) or backend_unavailable, or ended by a
-        # device error or a failed setup after being accepted.
+        # device error or a failed setup after being accepted. A
+        # release_pending refusal, a connector reconnecting before its
+        # previous authorization is released, counts as neither a failure nor
+        # a request, so a reconnect loop cannot fire or mask the alert.
         - alert: GalacticMasqueRequestsFailing
           expr: >-
             (
@@ -1521,10 +1524,10 @@ spec:
                 increase(galactic_connectip_tunnel_ends_total{job="masque-provider",cause=~"backend_error|setup_failed"}[30m])
               )
               /
-              sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome!="bad_request"}[30m]))
+              sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome!~"bad_request|release_pending"}[30m]))
             ) > 0.25
             and
-            sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome!="bad_request"}[30m])) >= 10
+            sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome!~"bad_request|release_pending"}[30m])) >= 10
           for: 15m
           labels:
             severity: warning

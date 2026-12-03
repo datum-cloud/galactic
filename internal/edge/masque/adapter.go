@@ -378,9 +378,10 @@ func (a *Adapter) Admit(ctx context.Context, credential, vpc string) (connectip.
 	admissionsTotal.WithLabelValues(outcome).Inc()
 	if err != nil {
 		// The error names the connector but never the credential.
-		// A client's bad credential is routine, so it is logged below Info.
+		// A client's bad credential, and a reconnect waiting on its previous
+		// authorization's release, are routine, so they are logged below Info.
 		remote := connectip.RemoteFromContext(ctx)
-		if outcome == admitUnauthenticated || outcome == admitForbidden {
+		if outcome == admitUnauthenticated || outcome == admitForbidden || outcome == admitReleasePending {
 			a.log.Debug("admission refused", "outcome", outcome, "remote", remote, "vpc", vpc, "error", err)
 		} else {
 			a.log.Info("admission refused", "outcome", outcome, "remote", remote, "vpc", vpc, "error", err)
@@ -405,6 +406,8 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 		return nil, admitUnauthenticated, err
 	case errors.Is(err, connectip.ErrForbidden):
 		return nil, admitForbidden, err
+	case errors.Is(err, connectip.ErrReleasePending):
+		return nil, admitReleasePending, err
 	case err != nil:
 		return nil, admitAuthorizerFailed, err
 	}

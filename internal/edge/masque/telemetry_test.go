@@ -80,6 +80,12 @@ func TestTelemetryAdmissionOutcomes(t *testing.T) {
 		{name: "authorizer failed", credential: credA1, outcome: admitAuthorizerFailed, setup: func(h *harness) {
 			h.authorize = func(context.Context) error { return errors.New("authority unreachable") }
 		}},
+		{name: "release pending", credential: credA1, outcome: admitReleasePending,
+			wantErr: connectip.ErrReleasePending, setup: func(h *harness) {
+				h.authorize = func(context.Context) error {
+					return &connectip.RetryAfterError{Err: connectip.ErrReleasePending, After: 7 * time.Second}
+				}
+			}},
 		{name: "no instance lease", credential: credA1, outcome: admitNoLease, wantErr: ErrUnavailable,
 			setup: func(h *harness) { h.a.setLease(nil) }},
 		{name: "attachment refused", credential: credA1, outcome: admitAttachmentFailed, wantErr: ErrUnavailable,

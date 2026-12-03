@@ -84,6 +84,13 @@ const (
 	// maxCallerSkew is how far ahead of the authority's clock a call's
 	// issue time may be.
 	maxCallerSkew = 2 * time.Second
+
+	// minReleaseWait and maxReleaseWait bound the retry delay of a refusal
+	// for a pending release. allocationReleaseWait is the delay while core
+	// still holds the previous authorization's address.
+	minReleaseWait        = time.Second
+	maxReleaseWait        = 30 * time.Second
+	allocationReleaseWait = 5 * time.Second
 )
 
 // nonceRE is the form of an Authorize nonce.
@@ -289,23 +296,49 @@ func (a *Authority) Authorize(ctx context.Context, id admission.Identity, req Au
 	// Every other incarnation of the connector ends before a new one
 	// exists: its pool is the new one's, and pools of one VPC may not
 	// overlap.
-	draining := 0
-	for i := range list.Items {
-		s := &list.Items[i]
-		if !retired(s) {
-			if err := a.retire(ctx, s, retireSuperseded, ""); err != nil {
-				return Grant{}, err
-			}
-		}
-		if released, err := a.reap(ctx, s); err != nil || !released {
-			draining++
-		}
-	}
-	if draining > 0 {
-		return Grant{}, unavailable(outcomePendingRelease,
-			fmt.Errorf("%w: connector %s's previous authorization is still being released", ErrUnavailable, r.Connector))
+	if err := a.supersede(ctx, r.Connector, list.Items); err != nil {
+		return Grant{}, err
 	}
 	return a.issue(ctx, id, r, e, vpcID, nonce, until)
+}
+
+// supersede retires every incarnation of connector in services and deletes
+// those reap may. While any is still being released it returns a
+// connectip.RetryAfterError wrapping connectip.ErrReleasePending, with the
+// longest releaseWait among them.
+func (a *Authority) supersede(ctx context.Context, connector string,
+	services []galacticv1alpha1.EdgeService) error {
+	draining, wait := 0, time.Duration(0)
+	var reapErrs []error
+	for i := range services {
+		s := &services[i]
+		if !retired(s) {
+			if err := a.retire(ctx, s, retireSuperseded, ""); err != nil {
+				return err
+			}
+		}
+		released, err := a.reap(ctx, s)
+		switch {
+		case err != nil:
+			reapErrs = append(reapErrs, fmt.Errorf("delete EdgeService %s/%s: %w", s.Namespace, s.Name, err))
+		case !released:
+			draining++
+			wait = max(wait, a.releaseWait(s))
+		}
+	}
+	// A delete that failed is the authority's fault, not a release still
+	// under way, so it is not answered as one.
+	if len(reapErrs) > 0 {
+		return unavailable(outcomeWriteFailed, fmt.Errorf("%w: %w", ErrUnavailable, errors.Join(reapErrs...)))
+	}
+	if draining > 0 {
+		return &connectip.RetryAfterError{
+			After: min(max(wait, minReleaseWait), maxReleaseWait),
+			Err: unavailable(outcomePendingRelease,
+				fmt.Errorf("%w: connector %s: %w", ErrUnavailable, connector, connectip.ErrReleasePending)),
+		}
+	}
+	return nil
 }
 
 // match returns the record whose digest is credential's, comparing every
@@ -711,6 +744,19 @@ func (a *Authority) reap(ctx context.Context, s *galacticv1alpha1.EdgeService) (
 		return false, err
 	}
 	return true, nil
+}
+
+// releaseWait estimates how long until reap can delete retired s: the time
+// left before its retryDeadline, or allocationReleaseWait while core still
+// holds a client pool address for it, whichever is longer. The authority
+// cannot see when core will release that address, so the estimate is a
+// polling interval rather than a promise.
+func (a *Authority) releaseWait(s *galacticv1alpha1.EdgeService) time.Duration {
+	wait := retryDeadline(s).Sub(a.now())
+	if len(s.Status.Allocations) > 0 {
+		wait = max(wait, allocationReleaseWait)
+	}
+	return wait
 }
 
 // retryDeadline is how long retired s is kept so that a retry of the

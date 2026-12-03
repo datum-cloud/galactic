@@ -106,8 +106,9 @@ func (c *Client) Retire(ctx context.Context, g masque.Grant) error {
 
 // call posts body to path and decodes a successful answer into out. It
 // reports whether the server answered. A 401 wraps
-// connectip.ErrUnauthenticated and a 403 connectip.ErrForbidden; any other
-// failure is retryable.
+// connectip.ErrUnauthenticated, a 403 connectip.ErrForbidden, and a 503 for
+// a pending release connectip.ErrReleasePending in a
+// connectip.RetryAfterError; any other failure is retryable.
 func (c *Client) call(ctx context.Context, path string, body, out any) (bool, error) {
 	timeout := c.Timeout
 	if timeout == 0 {
@@ -150,8 +151,32 @@ func (c *Client) call(ctx context.Context, path string, body, out any) (bool, er
 		return true, fmt.Errorf("authority: %w", connectip.ErrUnauthenticated)
 	case http.StatusForbidden:
 		return true, fmt.Errorf("authority: %w", connectip.ErrForbidden)
-	default:
-		return true, fmt.Errorf("authority answered %s", resp.Status)
+	case http.StatusServiceUnavailable:
+		if err := pendingRelease(resp, r); err != nil {
+			return true, err
+		}
+	}
+	return true, fmt.Errorf("authority answered %s", resp.Status)
+}
+
+// pendingRelease returns a connectip.RetryAfterError wrapping
+// connectip.ErrReleasePending when the 503 resp, whose body r holds, refuses
+// a call while the connector's previous authorization is released, and nil
+// for any other 503. An authority that sends no Retry-After is waited for
+// minReleaseWait, and the wait is kept within the bounds the authority
+// itself applies, so a faulty answer cannot stall connectors.
+func pendingRelease(resp *http.Response, r io.Reader) error {
+	var body errorBody
+	if err := json.NewDecoder(r).Decode(&body); err != nil || body.Reason != ReasonPendingRelease {
+		return nil
+	}
+	after, ok := connectip.ParseRetryAfter(resp.Header.Get("Retry-After"))
+	if !ok {
+		after = minReleaseWait
+	}
+	return &connectip.RetryAfterError{
+		Err:   fmt.Errorf("authority: %w", connectip.ErrReleasePending),
+		After: min(max(after, minReleaseWait), maxReleaseWait),
 	}
 }
 

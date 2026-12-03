@@ -73,7 +73,7 @@ A connector's pool is the same in every incarnation, and core refuses the attach
 3. Delete it.
 4. Issue the successor.
 
-Until then, `authorize` answers 503 and the client retries. An incarnation is named for its connector, and the authority creates one only after every other incarnation of the connector is gone. Pods racing to issue therefore contend for one name: the API server accepts one create, and the others get 503. The UID tells successive incarnations of one name apart. After each create or renewal, the authority rereads the grant record. If the record was rotated, disabled or deleted in the meantime, it retires the incarnation and answers 403.
+Until then, `authorize` answers 503 with body `{"error":"Service Unavailable","reason":"pending_release"}` and a `Retry-After` header. The delay is the time left before step 2's `RetryWindow` passes, or 5 s while core still holds the old incarnation's address, kept between 1 s and 30 s. The provider counts the refusal as `release_pending`, not `authorizer_failed`, and passes `Retry-After` on to its client. An incarnation is named for its connector, and the authority creates one only after every other incarnation of the connector is gone. Pods racing to issue therefore contend for one name: the API server accepts one create, and the others get 503. The UID tells successive incarnations of one name apart. After each create or renewal, the authority rereads the grant record. If the record was rotated, disabled or deleted in the meantime, it retires the incarnation and answers 403.
 
 ### Revocation
 

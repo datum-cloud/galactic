@@ -67,7 +67,15 @@ type RetireRequest struct {
 // errorBody is the body of a refused or failed call.
 type errorBody struct {
 	Error string `json:"error"`
+	// Reason is ReasonPendingRelease for a refusal that waits on the
+	// release of the connector's previous authorization, and empty
+	// otherwise. Such a refusal also carries Retry-After.
+	Reason string `json:"reason,omitempty"`
 }
+
+// ReasonPendingRelease is errorBody.Reason for a refusal that waits on the
+// release of the connector's previous authorization.
+const ReasonPendingRelease = "pending_release"
 
 // TokenReviewer authenticates a bearer token.
 type TokenReviewer interface {
@@ -149,7 +157,14 @@ func (s *Server) handle(name string,
 		if err != nil {
 			code := status(err)
 			s.log().Info("call refused", "path", r.URL.Path, "status", code, "error", err)
-			writeJSON(w, code, errorBody{Error: http.StatusText(code)})
+			body := errorBody{Error: http.StatusText(code)}
+			if retry, ok := errors.AsType[*connectip.RetryAfterError](err); ok {
+				w.Header().Set("Retry-After", connectip.FormatRetryAfter(retry.After))
+			}
+			if errors.Is(err, connectip.ErrReleasePending) {
+				body.Reason = ReasonPendingRelease
+			}
+			writeJSON(w, code, body)
 			return
 		}
 		writeJSON(w, http.StatusOK, res)
