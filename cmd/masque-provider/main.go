@@ -75,7 +75,8 @@ func newRootCommand() *cobra.Command {
 	f.BoolVar(&o.legacyCoexistence, "legacy-coexistence", false,
 		"Also serve only the configured legacy authority using the file certificate; requires managed-endpoints")
 	f.StringVar(&o.legacyServerName, "legacy-server-name", "",
-		"TLS server name legacy clients send, when it differs from the --authority host; required when --authority is an IP address")
+		"TLS server name legacy clients send, when it differs from the --authority host; "+
+			"required when --authority is an IP address")
 	f.StringVar(&o.provider, "provider", "", "EdgeProvider this pod runs as (required)")
 	f.StringVar(&o.authority, "authority", "",
 		"host[:port] clients send as :authority, the public listener's hostname when --listener-service is set (required)")

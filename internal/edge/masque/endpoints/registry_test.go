@@ -718,16 +718,17 @@ func TestLegacyRegistryServesIPAuthorityUnderServerName(t *testing.T) {
 	}
 	source := func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &pair, nil }
 	name := legacy.Spec.Hostname
+	const address = "192.0.2.10"
 	for _, invalid := range [][2]string{
-		{"192.0.2.10", ""}, {"192.0.2.10:8443", ""}, {"192.0.2.10", "192.0.2.10"},
-		{"192.0.2.10", "Legacy.connect.example"}, {"192.0.2.10", "other.connect.example"},
-		{"192.0.2.10:0", name}, {"2001:db8::10", name}, {"not a host", name},
+		{address, ""}, {address + ":8443", ""}, {address, address},
+		{address, "UPPER.connect.example"}, {address, "other.connect.example"},
+		{address + ":0", name}, {"2001:db8::10", name}, {"not a host", name},
 	} {
 		if _, err := NewRegistryWithLegacy(invalid[0], invalid[1], source); err == nil {
 			t.Fatalf("accepted authority %q with server name %q", invalid[0], invalid[1])
 		}
 	}
-	for _, authority := range []string{"192.0.2.10", "192.0.2.10:8443"} {
+	for _, authority := range []string{address, address + ":8443"} {
 		registry, err := NewRegistryWithLegacy(authority, name, source)
 		if err != nil {
 			t.Fatal(authority, err)
@@ -738,7 +739,7 @@ func TestLegacyRegistryServesIPAuthorityUnderServerName(t *testing.T) {
 		if _, err := registry.GetCertificate(&tls.ClientHelloInfo{ServerName: name}); err != nil {
 			t.Fatal("legacy server name got no certificate", err)
 		}
-		for _, sni := range []string{"", "192.0.2.10", "unknown.connect.example"} {
+		for _, sni := range []string{"", address, "unknown.connect.example"} {
 			if _, err := registry.GetCertificate(&tls.ClientHelloInfo{ServerName: sni}); err == nil {
 				t.Fatalf("legacy certificate served for SNI %q", sni)
 			}
