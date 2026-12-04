@@ -51,7 +51,10 @@ type VPCRef struct {
 // namespace/name.
 func (v VPCRef) Selector() string { return v.Namespace + "/" + v.Name }
 
-// Record is one connector's grant, as the operator approved it.
+// Record is one connector's grant, as the operator approved it. It is
+// either a credential record, holding the digest of an opaque bearer
+// credential that expires, or a key-bound record, holding the connector's
+// Ed25519 public key and an optional expiry.
 type Record struct {
 	EndpointHostname string                                    `json:"endpointHostname,omitempty"`
 	EndpointRevision int64                                     `json:"endpointRevision,omitempty"`
@@ -62,13 +65,19 @@ type Record struct {
 	Cell string `json:"cell"`
 	// VPC is the only VPC the connector may use.
 	VPC VPCRef `json:"vpc"`
-	// Revision is the credential revision. Rotating or disabling the
-	// credential increments it.
+	// Revision is the credential revision. Rotating, disabling or
+	// enabling the credential increments it.
 	Revision int64 `json:"revision"`
-	// Digest is the hex SHA-256 digest of the current credential.
-	Digest string `json:"digest"`
-	// Expires is when the current credential stops being valid.
-	Expires time.Time `json:"expires"`
+	// Digest is the hex SHA-256 digest of the current credential. A
+	// key-bound record has none.
+	Digest string `json:"digest,omitempty"`
+	// PublicKey is the lowercase hex Ed25519 public key of a key-bound
+	// record: the connector authenticates with tokens it signs with that
+	// key (see ConnectorTokenPrefix) and the record holds no digest.
+	PublicKey string `json:"publicKey,omitempty"`
+	// Expires is when the current credential stops being valid. A
+	// key-bound record may have none.
+	Expires time.Time `json:"expires,omitzero"`
 	// Enabled is false once the operator revoked the connector.
 	Enabled bool `json:"enabled"`
 	// Routes are the gVPC destinations the connector may reach, advertised
@@ -96,11 +105,20 @@ func (r *Record) validate() error {
 	if r.Cell == "" || r.VPC.Namespace == "" || r.VPC.Name == "" || r.VPC.UID == "" {
 		return errors.New("cell and VPC namespace, name and UID are required")
 	}
-	if b, err := hex.DecodeString(r.Digest); err != nil || len(b) != 32 {
-		return errors.New("digest is not a hex SHA-256 digest")
+	if r.PublicKey != "" {
+		if r.Digest != "" || !validPublicKey(r.PublicKey) {
+			return errors.New("a key-bound record needs a lowercase hex Ed25519 public key and no digest")
+		}
+	} else {
+		if b, err := hex.DecodeString(r.Digest); err != nil || len(b) != 32 {
+			return errors.New("digest is not a hex SHA-256 digest")
+		}
+		if r.Expires.IsZero() {
+			return errors.New("a credential record needs an expiry")
+		}
 	}
-	if r.Expires.IsZero() || r.Revision < 1 {
-		return errors.New("expiry and a positive revision are required")
+	if r.Revision < 1 {
+		return errors.New("a positive revision is required")
 	}
 	if len(r.Routes) > MaxRoutes {
 		return fmt.Errorf("%d routes exceed the limit of %d", len(r.Routes), MaxRoutes)

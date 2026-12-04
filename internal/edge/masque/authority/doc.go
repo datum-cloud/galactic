@@ -14,11 +14,20 @@
 // per VPC and cell holds every connector's /96 and attachment pool; retired
 // entries stay as tombstones, so no /96 or pool is ever reassigned.
 //
+// A key-bound record stores the connector's Ed25519 public key instead of a
+// digest, and may have no expiry. Its connector presents a short-lived
+// dck1 token it signs with that key (see ConnectorTokenPrefix); the
+// authority verifies it with the key of the record that holds the token's
+// key for the request's VPC, and checks its audience against the host the
+// request was sent to, which the provider passes on. The token only opens
+// an authorization: Refresh never looks at it again, so the authorization
+// lasts while the record stays enabled and unchanged in revision.
+//
 // Authorize matches a credential against every record in constant time,
 // rereads the record, the VPC and the ledger without a cache, and issues one
 // EdgeService per authorization incarnation, bound to the calling provider
-// pod. Its validUntil is the credential expiry or the read start plus TTL
-// less IssuerSkew, whichever is earlier. Refresh repeats those reads and
+// pod. Its validUntil is the credential expiry, if the record has one, or
+// the read start plus TTL less IssuerSkew, whichever is earlier. Refresh repeats those reads and
 // renews validUntil only while the credential revision is current and
 // enabled. Retire, revocation and rotation set validUntil in the past and
 // mark the incarnation retired, which is never renewed again. The authority

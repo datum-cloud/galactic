@@ -3,6 +3,7 @@ package masquegrant
 import (
 	"net/netip"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,13 +78,57 @@ func TestNamedFacade(t *testing.T) {
 			}
 		}
 	}
-	requestType := reflect.TypeOf(CreateRequest{})
-	for _, name := range []string{"Cell", "Endpoint", "NetworkUID", "BindingUID", "NetworkRef", "BindingRef"} {
-		if _, found := requestType.FieldByName(name); found {
-			t.Fatalf("facade exposes unresolvable identity %s", name)
+	for _, requestType := range []reflect.Type{reflect.TypeOf(CreateRequest{}), reflect.TypeOf(KeyBoundRequest{})} {
+		for _, name := range []string{"Cell", "Endpoint", "NetworkUID", "BindingUID", "NetworkRef", "BindingRef"} {
+			if _, found := requestType.FieldByName(name); found {
+				t.Fatalf("facade exposes unresolvable identity %s", name)
+			}
 		}
 	}
 	if selector := (VPCRef{Namespace: "tenant", Name: "vpc"}).Selector(); selector != "tenant/vpc" {
 		t.Fatal(selector)
+	}
+}
+
+func TestKeyBoundFacade(t *testing.T) {
+	const tenant, vpcName = "keys", "keys-vpc"
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, cloudv1alpha1.AddToScheme,
+		galacticv1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	vpc := &cloudv1alpha1.VPC{ObjectMeta: metav1.ObjectMeta{Namespace: tenant, Name: vpcName, UID: "vpc-incarnation"},
+		Spec: cloudv1alpha1.VPCSpec{Networks: []cloudv1alpha1.Network{"fd20:a1b:2c3d::/48"}}}
+	cellClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vpc).Build()
+	ref := VPCRef{Namespace: vpc.Namespace, Name: vpc.Name}
+	if err := NewLedgers(cellClient, "masque-system").Init(t.Context(), ref, "cell",
+		netip.MustParsePrefix("fd20:a1b:2c3d:10:1::/80"), netip.MustParsePrefix("fd20:a1b:2c3d:10:2::/80")); err != nil {
+		t.Fatal(err)
+	}
+	grants := New(cellClient, "masque-system", "cell")
+	key := strings.Repeat("ab", 32)
+	connector := "6f1c1f7e-8f43-4c55-9a1e-1d2b3c4d5e6f"
+	created, err := grants.CreateKeyBound(t.Context(), KeyBoundRequest{VPC: ref, Connector: connector, PublicKey: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created.Connector != connector || created.Prefix.Bits() != 96 || !created.Enabled || created.PublicKey != key {
+		t.Fatalf("created %+v", created)
+	}
+	disabled := false
+	if updated, err := grants.UpdateKeyBound(t.Context(), connector, KeyBoundUpdate{Enabled: &disabled}); err != nil ||
+		updated.Enabled || updated.Prefix != created.Prefix {
+		t.Fatalf("UpdateKeyBound = %+v, %v", updated, err)
+	}
+	if read, err := grants.KeyBound(t.Context(), connector); err != nil || read.Prefix != created.Prefix {
+		t.Fatalf("KeyBound = %+v, %v", read, err)
+	}
+	if err := grants.Delete(t.Context(), connector); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := grants.KeyBound(t.Context(), connector); err == nil {
+		t.Fatal("grant survived Delete")
 	}
 }

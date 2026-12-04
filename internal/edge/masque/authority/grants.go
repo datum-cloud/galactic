@@ -77,66 +77,80 @@ func (g Grants) expiry(lifetime time.Duration) (time.Time, error) {
 // Connector reuses its allocation rather than taking another /96, and
 // Retire tombstones it.
 func (g Grants) Create(ctx context.Context, req CreateRequest) (Issued, error) {
-	if g.Cell == "" {
-		return Issued{}, errors.New("configured cell is required")
-	}
 	expires, err := g.expiry(req.Lifetime)
 	if err != nil {
 		return Issued{}, err
 	}
-	if req.Connector == "" {
-		req.Connector = uuid.NewString()
-	}
-	var vpc cloudv1alpha1.VPC
-	if err := g.Client.Get(ctx, client.ObjectKey{Namespace: req.VPC.Namespace, Name: req.VPC.Name}, &vpc); err != nil {
-		return Issued{}, fmt.Errorf("read VPC %s: %w", req.VPC.Selector(), err)
-	}
-	if req.VPC.UID != "" && req.VPC.UID != string(vpc.UID) {
-		return Issued{}, fmt.Errorf("VPC %s has UID %s, not %s", req.VPC.Selector(), vpc.UID, req.VPC.UID)
-	}
-	req.VPC.UID = string(vpc.UID)
-	var endpointRevision int64
-	var endpointHostname string
-	if req.EndpointRef != nil {
-		if !vpc.DeletionTimestamp.IsZero() {
-			return Issued{}, errors.New("endpoint grant VPC is being deleted")
-		}
-		endpoint, err := endpoints.Resolve(ctx, g.Client, g.Namespace, "", req.EndpointRef)
-		if err != nil {
-			return Issued{}, err
-		}
-		endpointHostname = endpoint.Spec.Hostname
-		endpointRevision, _, err = endpoints.GrantRevision(ctx, g.Client, g.Namespace, endpointHostname)
-		if err != nil {
-			return Issued{}, err
-		}
-	}
 	cred := NewCredential()
-	r := &Record{
-		EndpointHostname: endpointHostname,
-		EndpointRevision: endpointRevision,
-		EndpointRef:      req.EndpointRef,
-		Connector:        req.Connector, Cell: g.Cell, VPC: req.VPC, Revision: 1, Digest: Digest(cred),
-		Expires: expires, Enabled: true, Routes: req.Routes, TrafficPolicy: req.TrafficPolicy,
-	}
-	s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: g.Namespace}}
-	if err := encodeRecord(s, r); err != nil {
+	r, err := g.newRecord(ctx, req.EndpointRef, req.VPC, req.Connector)
+	if err != nil {
 		return Issued{}, err
 	}
-	e, err := g.ledgers().Allocate(ctx, r.VPC.UID, r.Cell, r.Connector)
+	r.Digest, r.Expires, r.Routes, r.TrafficPolicy = Digest(cred), expires, req.Routes, req.TrafficPolicy
+	e, err := g.store(ctx, r, "rotate it for a new credential")
 	if err != nil {
-		return Issued{}, fmt.Errorf("allocate connector %s: %w", r.Connector, err)
-	}
-	if err := g.Client.Create(ctx, s); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			return Issued{}, fmt.Errorf("connector %s already has a grant record; rotate it for a new credential: %w",
-				r.Connector, err)
-		}
-		return Issued{}, fmt.Errorf("create grant record of connector %s, which holds %s; create it again with "+
-			"this connector to keep that /96, or retire it: %w", r.Connector, e.Prefix, err)
+		return Issued{}, err
 	}
 	return Issued{Connector: r.Connector, Credential: cred, Revision: r.Revision, VPC: r.VPC.Selector(),
 		Prefix: e.Prefix, Expires: expires}, nil
+}
+
+// newRecord returns the enabled first revision of connector's record, for
+// the VPC that ref names now and the endpoint endpointRef names, if any,
+// without its credential. An empty connector is a new random UUID.
+func (g Grants) newRecord(ctx context.Context, endpointRef *galacticv1alpha1.MASQUEEndpointReference, ref VPCRef,
+	connector string) (*Record, error) {
+	if g.Cell == "" {
+		return nil, errors.New("configured cell is required")
+	}
+	if connector == "" {
+		connector = uuid.NewString()
+	}
+	var vpc cloudv1alpha1.VPC
+	if err := g.Client.Get(ctx, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}, &vpc); err != nil {
+		return nil, fmt.Errorf("read VPC %s: %w", ref.Selector(), err)
+	}
+	if ref.UID != "" && ref.UID != string(vpc.UID) {
+		return nil, fmt.Errorf("VPC %s has UID %s, not %s", ref.Selector(), vpc.UID, ref.UID)
+	}
+	ref.UID = string(vpc.UID)
+	r := &Record{EndpointRef: endpointRef, Connector: connector, Cell: g.Cell, VPC: ref, Revision: 1, Enabled: true}
+	if endpointRef != nil {
+		if !vpc.DeletionTimestamp.IsZero() {
+			return nil, errors.New("endpoint grant VPC is being deleted")
+		}
+		endpoint, err := endpoints.Resolve(ctx, g.Client, g.Namespace, "", endpointRef)
+		if err != nil {
+			return nil, err
+		}
+		r.EndpointHostname = endpoint.Spec.Hostname
+		r.EndpointRevision, _, err = endpoints.GrantRevision(ctx, g.Client, g.Namespace, r.EndpointHostname)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return r, nil
+}
+
+// store allocates r's connector its /96 and writes r. exists is the advice
+// given when the connector already has a record.
+func (g Grants) store(ctx context.Context, r *Record, exists string) (Entry, error) {
+	s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: g.Namespace}}
+	if err := encodeRecord(s, r); err != nil {
+		return Entry{}, err
+	}
+	e, err := g.ledgers().Allocate(ctx, r.VPC.UID, r.Cell, r.Connector)
+	if err != nil {
+		return Entry{}, fmt.Errorf("allocate connector %s: %w", r.Connector, err)
+	}
+	if err := g.Client.Create(ctx, s); err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			return Entry{}, fmt.Errorf("connector %s already has a grant record; %s: %w", r.Connector, exists, err)
+		}
+		return Entry{}, fmt.Errorf("create grant record of connector %s, which holds %s; create it again with "+
+			"this connector to keep that /96, or retire it: %w", r.Connector, e.Prefix, err)
+	}
+	return e, nil
 }
 
 // Rotate replaces the connector's credential with a new one valid for
@@ -152,6 +166,9 @@ func (g Grants) Rotate(ctx context.Context, connector string, lifetime time.Dura
 	var out Issued
 	var vpcUID, cell string
 	err = g.update(ctx, connector, func(r *Record) error {
+		if r.PublicKey != "" {
+			return errors.New("a key-bound grant has no credential to rotate")
+		}
 		if !r.Enabled {
 			return errors.New("connector is disabled")
 		}

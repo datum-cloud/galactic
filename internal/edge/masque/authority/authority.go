@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -187,7 +188,7 @@ func (a *Authority) deadline(start time.Time, r *Record) time.Time {
 		skew = DefaultIssuerSkew
 	}
 	until := start.Add(ttl - skew)
-	if r.Expires.Before(until) {
+	if !r.Expires.IsZero() && r.Expires.Before(until) {
 		until = r.Expires
 	}
 	return until.UTC().Truncate(time.Second)
@@ -244,7 +245,13 @@ func (a *Authority) Authorize(ctx context.Context, id admission.Identity, req Au
 	if req.Issued.Before(start.Add(-RetryWindow)) || req.Issued.After(start.Add(maxCallerSkew)) {
 		return Grant{}, fmt.Errorf("%w: call issued at %v is outside the retry window", ErrInvalid, req.Issued)
 	}
-	r, err := a.match(ctx, req.Credential)
+	var r *Record
+	var err error
+	if isConnectorToken(req.Credential) {
+		r, err = a.matchKey(ctx, req, start)
+	} else {
+		r, err = a.match(ctx, req.Credential)
+	}
 	if err != nil {
 		return Grant{}, err
 	}
@@ -370,10 +377,71 @@ func (a *Authority) match(ctx context.Context, credential string) (*Record, erro
 	return found, nil
 }
 
+// matchKey verifies the connector token req carries and returns the
+// key-bound record of this cell that holds the token's key for req's VPC.
+// The signature is checked with the key the records hold, and the token's
+// audience against the host the provider says the request was sent to and
+// the hostname of the record's endpoint, if it has one. Every failure to
+// authenticate the token is ErrUnauthenticated, including a key no record
+// holds; a key held only for another VPC is ErrForbidden, as for a
+// credential, and so is a disabled record, through current.
+func (a *Authority) matchKey(ctx context.Context, req AuthorizeRequest, now time.Time) (*Record, error) {
+	token, err := parseConnectorToken(req.Credential)
+	if err != nil {
+		return nil, fmt.Errorf("%w: malformed connector token: %w", connectip.ErrUnauthenticated, err)
+	}
+	var list corev1.SecretList
+	if err := a.Client.List(ctx, &list, client.InNamespace(a.Namespace),
+		client.MatchingLabels{LabelGrant: yes}); err != nil {
+		return nil, unavailable(outcomeGrantRecordListFailed, fmt.Errorf("%w: list grant records: %w", ErrUnavailable, err))
+	}
+	var holding []*Record
+	for i := range list.Items {
+		r, err := decodeRecord(&list.Items[i])
+		if err != nil {
+			a.log().Warn("skipping malformed grant record", "secret", list.Items[i].Name, "error", err)
+			continue
+		}
+		if r.PublicKey == token.claims.Key && r.Cell == a.Cell {
+			holding = append(holding, r)
+		}
+	}
+	if len(holding) == 0 {
+		return nil, fmt.Errorf("%w: no grant holds connector key %s", connectip.ErrUnauthenticated, token.claims.Key)
+	}
+	host := connectip.RequestHost(req.Authority)
+	if err := token.verify(publicKeyBytes(holding[0].PublicKey), req.VPC, host, now); err != nil {
+		return nil, fmt.Errorf("%w: connector token of key %s: %w", connectip.ErrUnauthenticated,
+			token.claims.Key, err)
+	}
+	var found *Record
+	for _, r := range holding {
+		if r.VPC.Selector() != req.VPC {
+			continue
+		}
+		switch {
+		case found == nil || !found.Enabled && r.Enabled:
+			found = r
+		case found.Enabled && r.Enabled:
+			return nil, fmt.Errorf("%w: connectors %s and %s both hold key %s for VPC %s", connectip.ErrForbidden,
+				found.Connector, r.Connector, token.claims.Key, req.VPC)
+		}
+	}
+	if found == nil {
+		return nil, fmt.Errorf("%w: connector key %s has no grant for VPC %s", connectip.ErrForbidden,
+			token.claims.Key, req.VPC)
+	}
+	if found.EndpointHostname != "" && !strings.EqualFold(found.EndpointHostname, host) {
+		return nil, fmt.Errorf("%w: connector token of key %s is for another gateway than its grant's",
+			connectip.ErrUnauthenticated, token.claims.Key)
+	}
+	return found, nil
+}
+
 // current refuses a record that cannot authorize anything at now.
 func (a *Authority) current(r *Record, now time.Time) error {
 	switch {
-	case !now.Before(r.Expires):
+	case !r.Expires.IsZero() && !now.Before(r.Expires):
 		return fmt.Errorf("%w: connector %s's credential expired", connectip.ErrUnauthenticated, r.Connector)
 	case !r.Enabled:
 		return fmt.Errorf("%w: connector %s is disabled", connectip.ErrForbidden, r.Connector)
@@ -580,6 +648,7 @@ func (a *Authority) revalidate(ctx context.Context, s *galacticv1alpha1.EdgeServ
 func (a *Authority) unchanged(ctx context.Context, s *galacticv1alpha1.EdgeService, r *Record) error {
 	cur, _, err := readRecord(ctx, a.Client, a.Namespace, r.Connector)
 	if err == nil && cur.Revision == r.Revision && cur.Enabled && sameDigest(cur.Digest, r.Digest) &&
+		cur.PublicKey == r.PublicKey &&
 		sameEndpoint(cur.EndpointRef, r.EndpointRef) && cur.EndpointHostname == r.EndpointHostname &&
 		cur.VPC == r.VPC &&
 		a.endpoint(ctx, cur) == nil {
