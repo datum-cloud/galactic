@@ -48,6 +48,9 @@ func addKnownTypes(s *runtime.Scheme) error {
 		&EdgeRoute{}, &EdgeRouteList{},
 		&EdgeRouteIndex{}, &EdgeRouteIndexList{},
 		&EdgeListener{}, &EdgeListenerList{},
+		&Tailnet{}, &TailnetList{},
+		&TailnetDevice{}, &TailnetDeviceList{},
+		&TailnetAuthKey{}, &TailnetAuthKeyList{},
 	)
 	metav1.AddToGroupVersion(s, GroupVersion)
 	return nil

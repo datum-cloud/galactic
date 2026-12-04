@@ -38,6 +38,9 @@ resources:
   - galactic.datumapis.com_serviceendpoints.yaml
   - galactic.datumapis.com_serviceroutepolicies.yaml
   - galactic.datumapis.com_servicevipbindings.yaml
+  - galactic.datumapis.com_tailnetauthkeys.yaml
+  - galactic.datumapis.com_tailnetdevices.yaml
+  - galactic.datumapis.com_tailnets.yaml
   - galactic.datumapis.com_trafficpolicies.yaml
   - galactic.datumapis.com_trafficpolicybindings.yaml
   - galactic.datumapis.com_vpcattachments.yaml

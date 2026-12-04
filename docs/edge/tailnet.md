@@ -1,0 +1,89 @@
+# Tailnet
+
+A tailnet lets a stock Tailscale client join one VPC. Each device gets an IPv6 `/128` inside the VPC, so devices, workloads and MASQUE clients reach each other by ordinary VPC routing, under the VPC's `TrafficPolicy`. Two components serve it, and both use the [Edge provider contract](provider-contract.md) without changing it:
+
+- `tailnet-control`, the Tailscale coordination server;
+- `tailnet-provider`, an Edge provider using `PacketAccess`, `PrefixReachability` and `PublicListener`.
+
+Status: the resources, the address allocator and the `EdgeService` derivation exist (`api/v1alpha1/tailnet_types.go`, `internal/edge/tailnet`). The control server, provider data path, slot listeners and packaging are not built yet. This page is the design they implement.
+
+## Resources and writers
+
+All three resources live in the VPC's namespace.
+
+| Resource         | Spec writer       | Status writer     | Holds                                                                                    |
+| ---------------- | ----------------- | ----------------- | ---------------------------------------------------------------------------------------- |
+| `Tailnet`        | platform          | allocator         | VPC, device `/80`, shard size, allowed destinations, traffic policy, device key expiry   |
+| `TailnetDevice`  | `tailnet-control` | none              | node key, shard, `/128`, allowed destinations, enabled flag, expiry                      |
+| `TailnetAuthKey` | platform          | `tailnet-control` | SHA-256 digest of the key, reusable or single use, expiry; status records the first use  |
+| `EdgeService`    | `tailnet-control` | Edge core         | derived from the `Tailnet`: provider, VPC, shards as prefixes, traffic policy references |
+
+The [generated API reference](../api/galactic.md) lists every field and validation rule. The fields that identify an object are immutable:
+
+- on a `Tailnet`: the VPC, the device prefix and the shard size;
+- on a `TailnetDevice`: the tailnet, the node key, the shard and the address;
+- on a `TailnetAuthKey`: the tailnet, the digest and the reusable flag.
+
+A key is stored only as its digest. Whoever creates a key sees it once; nothing in the API can recover it.
+
+## Shards and slots
+
+A tailnet's device prefix is a `/80` inside the VPC. It splits into `/96` shards. Shard `i` sets bits 80 to 95 of the prefix to `i`. Each shard is one `EdgeRoute`, held by one provider instance, so the number of routes grows with shards, not devices.
+
+A tailnet uses its first 64 shards, each with 1024 slots:
+
+- **Index.** `Tailnet.status.nextDeviceIndex` counts the addresses issued. It only increases: the API refuses a status write that lowers it.
+- **Address.** Index `n` maps to shard `n / 1024` and slot `n % 1024 + 1`. The slot is the low 32 bits of the address. Slot 0, the shard's first address, is never issued.
+- **Spill.** Shard 0 fills first. When it is full, the next device lands in shard 1.
+- **Exhaustion.** After 65,536 addresses the tailnet issues no more. `Allocate` returns `ErrExhausted` and writes nothing.
+- **No reuse.** An address is issued once per tailnet. A deleted device's address, or one issued to a registration that never completed, stays unused.
+
+`Allocate` updates the status counter with a `resourceVersion` precondition and retries on conflict, so two control server replicas never issue one address. The control server creates the `TailnetDevice` after the counter write succeeds.
+
+### Why 64 shards
+
+`EdgeService.spec.prefixes` holds at most 64 prefixes, and the tailnet's grant lists each shard, so a tailnet can never use more than 64 shards. The derived `EdgeService` grants all 64 when it is created. Granting them as they fill would change the service's spec each time, and every change re-admits all of the service's attachments and routes under the new generation. A tailnet that needs more than 65,536 addresses in its life needs a new tailnet.
+
+## The tailnet's EdgeService
+
+`DesiredEdgeService` derives one `EdgeService` per `Tailnet`, with the same name and namespace:
+
+- `providerRef`: the tailnet provider, given by the control server's configuration;
+- `vpcRef`: the tailnet's;
+- `capabilities`: `PacketAccess` and `PrefixReachability`;
+- `prefixes`: the 64 shards;
+- `trafficPolicy`: copied from the tailnet;
+- an owner reference to the `Tailnet`, so deleting the tailnet deletes the grant.
+
+`UpdateEdgeService` copies only the traffic policy onto an existing service. The provider, VPC, capabilities and prefixes stay as first issued.
+
+The derived service sets no `clientPool`. The provider's own `PacketAccess` attachments need one. The [data path Task](https://github.com/datum-cloud/galactic/issues/1609) adds it, before any attachment exists, so adding it revokes nothing. The per-slot ingress `EdgeService` behind each listener is separate, and belongs to the [slot listener Task](https://github.com/datum-cloud/galactic/issues/1610).
+
+## Revocation
+
+Each of these stops a device forwarding. The control server and provider Tasks build the actors; until they land, nothing acts on these events.
+
+| Event                                                     | Who acts                                                                                                                         |
+| --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `TailnetDevice` deleted, or `enabled: false`              | the provider removes the device's peer                                                                                           |
+| `TailnetDevice.spec.expiresAt` passes without renewal     | the provider removes the peer; the device must register again                                                                    |
+| `TailnetAuthKey` expired, deleted or single use and spent | the control server refuses new registrations with it                                                                             |
+| `Tailnet` deleted                                         | garbage collection deletes its `EdgeService` through the owner reference the control server sets, which revokes every attachment |
+| `Tailnet.spec.trafficPolicy` changed                      | the new policy applies through the `EdgeService`                                                                                 |
+
+An expired or deleted key does not revoke the devices it registered. To remove them, delete or disable each device.
+
+## Bounds the later Tasks enforce
+
+| Bound                                                                                     | Enforced by                     |
+| ----------------------------------------------------------------------------------------- | ------------------------------- |
+| A device's allowed destinations are a subset of its tailnet's destinations                | control server, at registration |
+| A device's shard is one of its tailnet's 64 shards, which the CRD cannot check            | control server, at registration |
+| A device's registration expiry is `deviceKeyExpiry` after registration (default 180 days) | control server                  |
+| A device peers only with the provider instance holding its shard                          | control server netmap           |
+| A device's WireGuard AllowedIPs on the provider is exactly its `/128`                     | provider                        |
+| A device sends only from its `/128` and only to its allowed destinations                  | provider                        |
+| One provider instance holds one shard's `EdgeRoute` at a time                             | Edge core route claims          |
+| Each provider slot has its own UDP listener                                               | slot listeners                  |
+
+Out of scope for the MVP: DERP, OIDC login, IPv4, subnet routes, a tailnet spanning more than one cell, and Taildrop, Funnel, Serve, SSH and exit nodes.

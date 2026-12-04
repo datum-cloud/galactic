@@ -1,0 +1,139 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: tailnetdevices.galactic.datumapis.com
+spec:
+  group: galactic.datumapis.com
+  names:
+    categories:
+      - galactic
+    kind: TailnetDevice
+    listKind: TailnetDeviceList
+    plural: tailnetdevices
+    singular: tailnetdevice
+  scope: Namespaced
+  versions:
+    - additionalPrinterColumns:
+        - jsonPath: .spec.tailnetRef.name
+          name: Tailnet
+          type: string
+        - jsonPath: .spec.address
+          name: Address
+          type: string
+        - jsonPath: .spec.enabled
+          name: Enabled
+          type: boolean
+        - jsonPath: .spec.expiresAt
+          name: Expires
+          type: date
+      name: v1alpha1
+      schema:
+        openAPIV3Schema:
+          description: |-
+            TailnetDevice is one Tailscale device registered with a tailnet, and the
+            /128 it holds for life. The tailnet control server writes it.
+          properties:
+            apiVersion:
+              description: |-
+                APIVersion defines the versioned schema of this representation of an object.
+                Servers should convert recognized schemas to the latest internal value, and
+                may reject unrecognized values.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+              type: string
+            kind:
+              description: |-
+                Kind is a string value representing the REST resource this object represents.
+                Servers may infer this from the endpoint the client submits requests to.
+                Cannot be updated.
+                In CamelCase.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+              type: string
+            metadata:
+              type: object
+            spec:
+              description: TailnetDeviceSpec is one registered device.
+              properties:
+                address:
+                  description: |-
+                    Address is the device's IPv6 /128, in canonical form, without a
+                    prefix length. It is the device's only source address.
+                  maxLength: 39
+                  type: string
+                  x-kubernetes-validations:
+                    - message: address must be an IPv6 address in canonical form
+                      rule: isIP(self) && ip(self).family() == 6 && string(ip(self)) == self
+                allowedDestinations:
+                  description: |-
+                    AllowedDestinations are the VPC prefixes the device may send to: a
+                    subset of its tailnet's destinations, as masked IPv6 CIDRs.
+                  items:
+                    maxLength: 43
+                    type: string
+                  maxItems: 64
+                  type: array
+                  x-kubernetes-list-type: set
+                  x-kubernetes-validations:
+                    - message: each destination must be a masked IPv6 CIDR
+                      rule: self.all(p, isCIDR(p) && cidr(p).ip().family() == 6 && cidr(p) == cidr(p).masked())
+                enabled:
+                  description: |-
+                    Enabled is false to stop forwarding for the device without deleting
+                    it.
+                  type: boolean
+                expiresAt:
+                  description: |-
+                    ExpiresAt is when the registration lapses. The device forwards
+                    nothing from then until it registers again.
+                  format: date-time
+                  type: string
+                nodeKey:
+                  description: NodeKey is the device's Tailscale node public key in text form.
+                  pattern: ^nodekey:[0-9a-f]{64}$
+                  type: string
+                shard:
+                  description: |-
+                    Shard is the tailnet /96 the device's address is in: a masked IPv6
+                    CIDR in canonical form.
+                  maxLength: 43
+                  type: string
+                  x-kubernetes-validations:
+                    - message: shard must be a masked IPv6 /96 in canonical form
+                      rule: isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self) == cidr(self).masked() && cidr(self).prefixLength() == 96 && string(cidr(self)) == self
+                tailnetRef:
+                  description: TailnetRef is the tailnet the device belongs to.
+                  properties:
+                    name:
+                      description: Name is the Tailnet's name.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                  required:
+                    - name
+                  type: object
+              required:
+                - address
+                - enabled
+                - expiresAt
+                - nodeKey
+                - shard
+                - tailnetRef
+              type: object
+              x-kubernetes-validations:
+                - message: tailnetRef is immutable
+                  rule: self.tailnetRef == oldSelf.tailnetRef
+                - message: nodeKey is immutable
+                  rule: self.nodeKey == oldSelf.nodeKey
+                - message: shard is immutable
+                  rule: self.shard == oldSelf.shard
+                - message: address is immutable
+                  rule: self.address == oldSelf.address
+                - message: address must be inside shard and not its first address
+                  rule: '!isCIDR(self.shard) || !isIP(self.address) || (cidr(self.shard).containsIP(self.address) && string(cidr(self.shard).ip()) != self.address)'
+          required:
+            - spec
+          type: object
+      served: true
+      storage: true
+      subresources: {}

@@ -33,6 +33,9 @@ docs/enhancements/networking/galactic-edge).
 - [EdgeService](#edgeservice)
 - [MASQUEAuthorizedKey](#masqueauthorizedkey)
 - [MASQUEEndpoint](#masqueendpoint)
+- [Tailnet](#tailnet)
+- [TailnetAuthKey](#tailnetauthkey)
+- [TailnetDevice](#tailnetdevice)
 - [TrafficPolicy](#trafficpolicy)
 - [TrafficPolicyBinding](#trafficpolicybinding)
 
@@ -881,6 +884,7 @@ is not granted.
 
 _Appears in:_
 - [EdgeServiceSpec](#edgeservicespec)
+- [TailnetSpec](#tailnetspec)
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
@@ -1293,6 +1297,187 @@ _Appears in:_
 | `name` _string_ | Name is the ServiceAccount's name. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
 
 
+#### Tailnet
+
+
+
+Tailnet lets stock Tailscale clients join one VPC. Each device gets an IPv6
+/128 from the tailnet's device prefix, in one of its /96 shards. The
+platform writes it; galactic derives the tailnet's EdgeService from it.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `galactic.datumapis.com/v1alpha1` | | |
+| `kind` _string_ | `Tailnet` | | |
+| `kind` _string_ | Kind is a string value representing the REST resource this object represents.<br />Servers may infer this from the endpoint the client submits requests to.<br />Cannot be updated.<br />In CamelCase.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds |  |  |
+| `apiVersion` _string_ | APIVersion defines the versioned schema of this representation of an object.<br />Servers should convert recognized schemas to the latest internal value, and<br />may reject unrecognized values.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources |  |  |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[TailnetSpec](#tailnetspec)_ |  |  |  |
+| `status` _[TailnetStatus](#tailnetstatus)_ |  |  |  |
+
+
+#### TailnetAuthKey
+
+
+
+TailnetAuthKey lets a device register with a tailnet by presenting the key
+whose digest it holds. The platform writes the spec; the tailnet control
+server writes the status.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `galactic.datumapis.com/v1alpha1` | | |
+| `kind` _string_ | `TailnetAuthKey` | | |
+| `kind` _string_ | Kind is a string value representing the REST resource this object represents.<br />Servers may infer this from the endpoint the client submits requests to.<br />Cannot be updated.<br />In CamelCase.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds |  |  |
+| `apiVersion` _string_ | APIVersion defines the versioned schema of this representation of an object.<br />Servers should convert recognized schemas to the latest internal value, and<br />may reject unrecognized values.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources |  |  |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[TailnetAuthKeySpec](#tailnetauthkeyspec)_ |  |  |  |
+| `status` _[TailnetAuthKeyStatus](#tailnetauthkeystatus)_ |  |  |  |
+
+
+#### TailnetAuthKeySpec
+
+
+
+TailnetAuthKeySpec is one pre-authentication key. Only its digest is
+stored; the key itself is shown once, to whoever creates it.
+
+
+
+_Appears in:_
+- [TailnetAuthKey](#tailnetauthkey)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `tailnetRef` _[TailnetReference](#tailnetreference)_ | TailnetRef is the tailnet the key registers devices with. |  |  |
+| `digest` _string_ | Digest is the SHA-256 digest of the key, as lowercase hex. |  | Pattern: `^[0-9a-f]\{64\}$` <br /> |
+| `reusable` _boolean_ | Reusable is true when the key may register more than one device. A<br />single-use key registers one device and is spent. |  |  |
+| `expiresAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#time-v1-meta)_ | ExpiresAt is when the key stops registering devices. Devices it<br />registered are unaffected. |  |  |
+
+
+#### TailnetAuthKeyStatus
+
+
+
+TailnetAuthKeyStatus reports the key's use.
+
+
+
+_Appears in:_
+- [TailnetAuthKey](#tailnetauthkey)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `usedAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#time-v1-meta)_ | UsedAt is when the key first registered a device. A single-use key<br />with UsedAt set registers nothing more. |  |  |
+
+
+#### TailnetDevice
+
+
+
+TailnetDevice is one Tailscale device registered with a tailnet, and the
+/128 it holds for life. The tailnet control server writes it.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `galactic.datumapis.com/v1alpha1` | | |
+| `kind` _string_ | `TailnetDevice` | | |
+| `kind` _string_ | Kind is a string value representing the REST resource this object represents.<br />Servers may infer this from the endpoint the client submits requests to.<br />Cannot be updated.<br />In CamelCase.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds |  |  |
+| `apiVersion` _string_ | APIVersion defines the versioned schema of this representation of an object.<br />Servers should convert recognized schemas to the latest internal value, and<br />may reject unrecognized values.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources |  |  |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[TailnetDeviceSpec](#tailnetdevicespec)_ |  |  |  |
+
+
+#### TailnetDeviceSpec
+
+
+
+TailnetDeviceSpec is one registered device.
+
+
+
+_Appears in:_
+- [TailnetDevice](#tailnetdevice)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `tailnetRef` _[TailnetReference](#tailnetreference)_ | TailnetRef is the tailnet the device belongs to. |  |  |
+| `nodeKey` _string_ | NodeKey is the device's Tailscale node public key in text form. |  | Pattern: `^nodekey:[0-9a-f]\{64\}$` <br /> |
+| `shard` _string_ | Shard is the tailnet /96 the device's address is in: a masked IPv6<br />CIDR in canonical form. |  | MaxLength: 43 <br /> |
+| `address` _string_ | Address is the device's IPv6 /128, in canonical form, without a<br />prefix length. It is the device's only source address. |  | MaxLength: 39 <br /> |
+| `allowedDestinations` _string array_ | AllowedDestinations are the VPC prefixes the device may send to: a<br />subset of its tailnet's destinations, as masked IPv6 CIDRs. |  | MaxItems: 64 <br />items:MaxLength: 43 <br /> |
+| `enabled` _boolean_ | Enabled is false to stop forwarding for the device without deleting<br />it. |  |  |
+| `expiresAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#time-v1-meta)_ | ExpiresAt is when the registration lapses. The device forwards<br />nothing from then until it registers again. |  |  |
+
+
+#### TailnetReference
+
+
+
+TailnetReference names a Tailnet in the referring object's namespace.
+
+
+
+_Appears in:_
+- [TailnetAuthKeySpec](#tailnetauthkeyspec)
+- [TailnetDeviceSpec](#tailnetdevicespec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name is the Tailnet's name. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
+
+
+#### TailnetSpec
+
+
+
+TailnetSpec makes one VPC reachable to Tailscale devices.
+
+
+
+_Appears in:_
+- [Tailnet](#tailnet)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `vpcRef` _[EdgeVPCReference](#edgevpcreference)_ | VPCRef is the VPC the tailnet's devices join. The VPC is in the<br />tailnet's namespace. |  |  |
+| `devicePrefix` _string_ | DevicePrefix is the IPv6 /80, inside the VPC, that device addresses<br />come from: a masked CIDR in canonical form. It must not overlap a<br />workload subnet, client pool or route of the VPC. |  | MaxLength: 43 <br /> |
+| `shardPrefixLength` _integer_ | ShardPrefixLength is the length of the shards DevicePrefix is split<br />into. Each shard is one EdgeRoute held by one provider instance. Only<br />96 is accepted. | 96 | Enum: [96] <br /> |
+| `destinations` _string array_ | Destinations are the VPC prefixes devices may reach: masked IPv6<br />CIDRs. A device's allowed destinations are a subset of these. |  | MaxItems: 64 <br />items:MaxLength: 43 <br /> |
+| `trafficPolicy` _[TrafficPolicyBindingSpec](#trafficpolicybindingspec)_ | TrafficPolicy names the TrafficPolicy, in the tailnet's namespace,<br />for each direction of the tailnet's EdgeService. Ingress is traffic<br />from the VPC to devices; egress is traffic devices send into the VPC.<br />An omitted reference denies everything in that direction. |  |  |
+| `deviceKeyExpiry` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#duration-v1-meta)_ | DeviceKeyExpiry is how long a device registration lasts before the<br />device has to register again, from 1h to 8760h. Unset means 4320h<br />(180 days). |  |  |
+
+
+#### TailnetStatus
+
+
+
+TailnetStatus reports the tailnet's allocation state.
+
+
+
+_Appears in:_
+- [Tailnet](#tailnet)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `observedGeneration` _integer_ | ObservedGeneration is the generation Conditions describe. |  |  |
+| `nextDeviceIndex` _integer_ | NextDeviceIndex is the index the next device address is allocated<br />at. It only increases, so no address is issued twice within the<br />tailnet. The allocator writes it with a resourceVersion precondition. |  | Minimum: 0 <br /> |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#condition-v1-meta) array_ | Conditions describe the tailnet's state. |  | MaxItems: 8 <br /> |
+
+
 #### TrafficPolicy
 
 
@@ -1351,6 +1536,7 @@ rule denies everything, for that direction alone.
 
 _Appears in:_
 - [EdgeServiceSpec](#edgeservicespec)
+- [TailnetSpec](#tailnetspec)
 - [TrafficPolicyBinding](#trafficpolicybinding)
 
 | Field | Description | Default | Validation |
