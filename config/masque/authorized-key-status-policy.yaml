@@ -1,0 +1,27 @@
+# Only the grant authority reports a MASQUEAuthorizedKey's /96 and
+# readiness. A writer that may edit the resource therefore cannot claim a
+# prefix or readiness the authority did not grant. Adapt the username if
+# renaming the namespace or ServiceAccount.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: masque-authorized-key-status
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [galactic.datumapis.com]
+        apiVersions: [v1alpha1]
+        operations: [UPDATE]
+        resources: [masqueauthorizedkeys/status]
+  validations:
+    - expression: request.userInfo.username == 'system:serviceaccount:masque-system:masque-authority'
+      message: only the MASQUE grant authority writes authorized key status
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: masque-authorized-key-status
+spec:
+  policyName: masque-authorized-key-status
+  validationActions: [Deny]

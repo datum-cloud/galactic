@@ -42,8 +42,14 @@ const (
 // AuthorizeRequest is the body of an Authorize call.
 type AuthorizeRequest struct {
 	EndpointRef *galacticv1alpha1.MASQUEEndpointReference `json:"endpointRef,omitempty"`
-	Credential  string                                    `json:"credential"`
-	VPC         string                                    `json:"vpc"`
+	// Credential is an opaque credential or a key token.
+	Credential string `json:"credential"`
+	VPC        string `json:"vpc"`
+	// Authority is the host the CONNECT-IP request was sent to, without
+	// its port. Only key tokens need it: their audience must match it.
+	// Clients leave it empty for opaque credentials, so an authority that
+	// predates it still decodes their calls.
+	Authority string `json:"authority,omitempty"`
 	// Nonce identifies the call: its retries send the same nonce and
 	// issue time.
 	Nonce string `json:"nonce"`

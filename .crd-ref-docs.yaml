@@ -21,6 +21,7 @@ references:
         - "[.]EdgeRouteIndexList$"
         - "[.]EdgeRouteList$"
         - "[.]EdgeServiceList$"
+        - "[.]MASQUEAuthorizedKeyList$"
         - "[.]MASQUEEndpointList$"
         - "[.]TrafficPolicyBindingList$"
         - "[.]TrafficPolicyList$"

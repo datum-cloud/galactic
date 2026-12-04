@@ -15,7 +15,9 @@
 // without it.
 //
 // Each request supplies exactly one bearer credential and one Galactic-VPC
-// header. Admission authenticates and authorizes the request, returning an
+// header. Admit's context carries the host the request was sent to
+// (RequestHostFromContext), for credentials bound to one gateway hostname.
+// Admission authenticates and authorizes the request, returning an
 // exclusive connector /96 lease on a programmed gVPC attachment. The server
 // validates the grant before opening its packet backend or accepting the tunnel.
 // Invalid credentials produce 401, denied gVPC access 403, and unavailable

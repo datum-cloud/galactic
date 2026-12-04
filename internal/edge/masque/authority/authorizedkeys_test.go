@@ -1,0 +1,393 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package authority
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"slices"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/connectip"
+	"go.datum.net/galactic/internal/edge/masque/endpoints"
+)
+
+const (
+	testRoute    = "fd20:a1b:2c3d::/48"
+	changedRoute = "fd20:a1b:2c3d:1::/64"
+	otherHost    = "other.example.com"
+	// fenceKey is the ConfigMap key of an endpoint fence.
+	fenceKey = "fence.json"
+)
+
+// putFence writes endpoint's grant fence with revoked as its revoked
+// revision, as the fence controller would.
+func putFence(t *testing.T, c client.Client, endpoint *galacticv1alpha1.MASQUEEndpoint, revoked int64) {
+	t.Helper()
+	ctx := context.Background()
+	encoded, err := json.Marshal(endpoints.Fence{Name: endpoint.Name, ObjectUID: string(endpoint.UID),
+		Spec: endpoint.Spec, RevokedRevision: revoked})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fence := &corev1.ConfigMap{}
+	key := client.ObjectKey{Namespace: endpoint.Namespace, Name: endpoints.FenceName(endpoint.Spec.Hostname)}
+	err = c.Get(ctx, key, fence)
+	fence.Name, fence.Namespace = key.Name, key.Namespace
+	fence.Data = map[string]string{fenceKey: string(encoded)}
+	switch {
+	case apierrors.IsNotFound(err):
+		err = c.Create(ctx, fence)
+	case err == nil:
+		err = c.Update(ctx, fence)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func authorizedKey(name, uid, publicKey string) *galacticv1alpha1.MASQUEAuthorizedKey {
+	return &galacticv1alpha1.MASQUEAuthorizedKey{
+		ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: name, UID: types.UID(uid)},
+		Spec: galacticv1alpha1.MASQUEAuthorizedKeySpec{
+			EndpointRef: galacticv1alpha1.MASQUEAuthorizedKeyEndpointReference{Name: scopedEndpoint().Name},
+			PublicKey:   publicKey,
+			VPCRef:      galacticv1alpha1.MASQUEAuthorizedKeyVPCReference{Namespace: tenantNS, Name: vpcName},
+			Routes:      []string{testRoute}, Enabled: true,
+		},
+	}
+}
+
+type keyEnv struct {
+	t        *testing.T
+	c        client.Client
+	ctl      *AuthorizedKeyController
+	endpoint *galacticv1alpha1.MASQUEEndpoint
+	vpcUID   string
+}
+
+func newKeyEnv(t *testing.T) *keyEnv {
+	t.Helper()
+	vpc, endpoint := testVPC(), scopedEndpoint()
+	c := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(vpc, endpoint).
+		WithStatusSubresource(&galacticv1alpha1.MASQUEAuthorizedKey{}).Build()
+	putFence(t, c, endpoint, 0)
+	ref := VPCRef{Namespace: tenantNS, Name: vpcName, UID: string(vpc.UID)}
+	ledgers := Ledgers{Client: c, Namespace: testNS, Now: time.Now}
+	if err := ledgers.Init(context.Background(), ref, testCell, testConnectors, testPools); err != nil {
+		t.Fatal(err)
+	}
+	return &keyEnv{t: t, c: c, endpoint: endpoint, vpcUID: string(vpc.UID),
+		ctl: &AuthorizedKeyController{Client: c, Namespace: testNS, Provider: testProvider, Cell: testCell}}
+}
+
+func (e *keyEnv) sync() {
+	e.t.Helper()
+	if err := e.ctl.Sync(context.Background()); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *keyEnv) create(obj client.Object) {
+	e.t.Helper()
+	if err := e.c.Create(context.Background(), obj); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// read returns the current state of key.
+func (e *keyEnv) read(key *galacticv1alpha1.MASQUEAuthorizedKey) *galacticv1alpha1.MASQUEAuthorizedKey {
+	e.t.Helper()
+	var out galacticv1alpha1.MASQUEAuthorizedKey
+	if err := e.c.Get(context.Background(), client.ObjectKeyFromObject(key), &out); err != nil {
+		e.t.Fatal(err)
+	}
+	return &out
+}
+
+// ready returns key's Ready condition.
+func (e *keyEnv) ready(key *galacticv1alpha1.MASQUEAuthorizedKey) *metav1.Condition {
+	e.t.Helper()
+	return meta.FindStatusCondition(e.read(key).Status.Conditions, galacticv1alpha1.MASQUEAuthorizedKeyReadyCondition)
+}
+
+func (e *keyEnv) wantReason(key *galacticv1alpha1.MASQUEAuthorizedKey, status metav1.ConditionStatus, reason string) {
+	e.t.Helper()
+	if c := e.ready(key); c == nil || c.Status != status || c.Reason != reason {
+		e.t.Fatalf("%s Ready = %+v, want %s %s", key.Name, c, status, reason)
+	}
+}
+
+// record returns the record of publicKey for the test VPC, or nil.
+func (e *keyEnv) record(publicKey string) *Record {
+	e.t.Helper()
+	r, _, err := readRecord(context.Background(), e.c, testNS, KeyGrantID(publicKey, e.vpcUID, testCell))
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return r
+}
+
+func (e *keyEnv) update(key *galacticv1alpha1.MASQUEAuthorizedKey, change func(*galacticv1alpha1.MASQUEAuthorizedKey)) {
+	e.t.Helper()
+	cur := e.read(key)
+	change(cur)
+	if err := e.c.Update(context.Background(), cur); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func TestAuthorizedKeyController(t *testing.T) { //nolint:gocyclo // one ordered scenario
+	e := newKeyEnv(t)
+	ctx := context.Background()
+	key := publicHex(vectorKey())
+	first := authorizedKey("first", "aaaaaaaa-0000-4000-8000-000000000001", key)
+	e.create(first)
+	credential, err := (Grants{Client: e.c, Namespace: testNS, Cell: testCell, Now: time.Now}).Create(ctx,
+		CreateRequest{VPC: VPCRef{Namespace: tenantNS, Name: vpcName}, Lifetime: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.sync()
+
+	r := e.record(key)
+	if r == nil || r.PublicKey != key || r.Owner != string(first.UID) || r.Digest != "" || !r.Expires.IsZero() ||
+		r.EndpointHostname != e.endpoint.Spec.Hostname || r.EndpointRef.Name != e.endpoint.Name ||
+		r.VPC.Selector() != vpcSelector || r.Revision < 1 || !r.Enabled ||
+		!slices.Equal(r.Routes, []netip.Prefix{netip.MustParsePrefix(testRoute)}) {
+		t.Fatalf("record %+v", r)
+	}
+	e.wantReason(first, metav1.ConditionTrue, ReasonAuthorized)
+	revision := r.Revision
+	prefix := e.read(first).Status.Prefix
+	if p, err := netip.ParsePrefix(prefix); err != nil || p.Bits() != 96 {
+		t.Fatalf("status prefix %q", prefix)
+	}
+
+	t.Run("routes follow the resource", func(t *testing.T) {
+		e.update(first, func(k *galacticv1alpha1.MASQUEAuthorizedKey) {
+			k.Spec.Routes = []string{changedRoute}
+		})
+		e.sync()
+		if r := e.record(key); r == nil || r.Revision != revision || len(r.Routes) != 1 || r.Routes[0].Bits() != 64 {
+			t.Fatalf("record after a route change %+v", r)
+		}
+	})
+	t.Run("disable deletes the record and keeps the /96", func(t *testing.T) {
+		e.update(first, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Enabled = false })
+		e.sync()
+		if e.record(key) != nil {
+			t.Fatal("a disabled key kept its record")
+		}
+		e.wantReason(first, metav1.ConditionFalse, ReasonDisabled)
+		e.update(first, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Enabled = true })
+		later := time.Now().Add(time.Second)
+		e.ctl.Now = func() time.Time { return later }
+		e.sync()
+		r := e.record(key)
+		if r == nil || r.Revision == revision || e.read(first).Status.Prefix != prefix {
+			t.Fatalf("reenabled key: record %+v, prefix %s, want %s under a new revision", r,
+				e.read(first).Status.Prefix, prefix)
+		}
+		revision = r.Revision
+	})
+	second := authorizedKey("second", "aaaaaaaa-0000-4000-8000-000000000002", key)
+	t.Run("one resource per key and VPC", func(t *testing.T) {
+		e.create(second)
+		e.sync()
+		e.wantReason(second, metav1.ConditionFalse, ReasonKeyConflict)
+		if r := e.record(key); r == nil || r.Owner != string(first.UID) {
+			t.Fatalf("conflict changed the record: %+v", r)
+		}
+		if err := e.c.Delete(ctx, e.read(first)); err != nil {
+			t.Fatal(err)
+		}
+		e.sync()
+		e.wantReason(second, metav1.ConditionTrue, ReasonAuthorized)
+		if r := e.record(key); r == nil || r.Owner != string(second.UID) || e.read(second).Status.Prefix != prefix {
+			t.Fatalf("takeover record %+v", r)
+		}
+	})
+	t.Run("a revoked endpoint is reauthorized under a new revision", func(t *testing.T) {
+		e.endpoint.Spec.Revision, e.endpoint.Spec.Enabled = 2, false
+		if err := e.c.Update(ctx, e.endpoint); err != nil {
+			t.Fatal(err)
+		}
+		putFence(t, e.c, e.endpoint, 2)
+		e.sync()
+		e.wantReason(second, metav1.ConditionFalse, ReasonEndpointUnavailable)
+		if r := e.record(key); r == nil || r.Revision != revision {
+			t.Fatalf("record while the endpoint is revoked %+v", r)
+		}
+		e.endpoint.Spec.Revision, e.endpoint.Spec.Enabled = 3, true
+		if err := e.c.Update(ctx, e.endpoint); err != nil {
+			t.Fatal(err)
+		}
+		putFence(t, e.c, e.endpoint, 2)
+		e.sync()
+		e.wantReason(second, metav1.ConditionTrue, ReasonAuthorized)
+		if r := e.record(key); r == nil || r.Revision != revision+1 || r.EndpointRevision != 3 {
+			t.Fatalf("record after reactivation %+v", r)
+		}
+	})
+	t.Run("refusals", func(t *testing.T) {
+		missing := authorizedKey("no-endpoint", "aaaaaaaa-0000-4000-8000-000000000003", publicHex(seededKey(3)))
+		missing.Spec.EndpointRef.Name = "absent"
+		noVPC := authorizedKey("no-vpc", "aaaaaaaa-0000-4000-8000-000000000004", publicHex(seededKey(4)))
+		noVPC.Spec.VPCRef.Name = "absent"
+		badRoute := authorizedKey("bad-route", "aaaaaaaa-0000-4000-8000-000000000005", publicHex(seededKey(5)))
+		badRoute.Spec.Routes = []string{"10.0.0.0/8"}
+		for _, k := range []*galacticv1alpha1.MASQUEAuthorizedKey{missing, noVPC, badRoute} {
+			e.create(k)
+		}
+		e.sync()
+		e.wantReason(missing, metav1.ConditionFalse, ReasonEndpointNotFound)
+		e.wantReason(noVPC, metav1.ConditionFalse, ReasonVPCNotFound)
+		e.wantReason(badRoute, metav1.ConditionFalse, ReasonInvalidSpec)
+		for _, k := range []string{publicHex(seededKey(3)), publicHex(seededKey(5))} {
+			if e.record(k) != nil {
+				t.Fatal("a refused key got a record")
+			}
+		}
+	})
+	t.Run("another provider's endpoint is not this controller's", func(t *testing.T) {
+		other := scopedEndpoint()
+		other.Name, other.Spec.Hostname, other.Spec.Provider = "other", otherHost, "other-provider"
+		e.create(other)
+		foreign := authorizedKey("foreign", "aaaaaaaa-0000-4000-8000-000000000006", publicHex(seededKey(6)))
+		foreign.Spec.EndpointRef.Name = other.Name
+		e.create(foreign)
+		e.sync()
+		if e.ready(foreign) != nil || e.record(publicHex(seededKey(6))) != nil {
+			t.Fatal("the controller acted on another provider's key")
+		}
+	})
+	t.Run("delete removes the record and leaves credential grants", func(t *testing.T) {
+		if err := e.c.Delete(ctx, e.read(second)); err != nil {
+			t.Fatal(err)
+		}
+		e.sync()
+		if e.record(key) != nil {
+			t.Fatal("a deleted key kept its record")
+		}
+		if _, _, err := readRecord(ctx, e.c, testNS, credential.Connector); err != nil {
+			t.Fatalf("credential grant: %v", err)
+		}
+		l, _, err := e.ctl.ledgers().Read(ctx, e.vpcUID, testCell)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if entry, ok := l.Lookup(KeyGrantID(key, e.vpcUID, testCell)); !ok || entry.Retired ||
+			entry.Prefix.String() != prefix {
+			t.Fatalf("ledger entry after delete %+v", entry)
+		}
+	})
+}
+
+func TestKeyGrantID(t *testing.T) {
+	id := KeyGrantID(vectorPublicKey, "vpc-uid", testCell)
+	if id != KeyGrantID(vectorPublicKey, "vpc-uid", testCell) {
+		t.Fatal("KeyGrantID is not deterministic")
+	}
+	for _, other := range []string{KeyGrantID(publicHex(otherKey()), "vpc-uid", testCell),
+		KeyGrantID(vectorPublicKey, "other-uid", testCell), KeyGrantID(vectorPublicKey, "vpc-uid", cell2)} {
+		if other == id {
+			t.Fatal("KeyGrantID collides")
+		}
+	}
+	if (&Record{Connector: id, Cell: testCell, Revision: 1, Enabled: true, PublicKey: vectorPublicKey, Owner: "o",
+		EndpointRef: &galacticv1alpha1.MASQUEEndpointReference{Namespace: testNS, Name: "e"}, EndpointHostname: "h",
+		EndpointRevision: 1, VPC: VPCRef{Namespace: tenantNS, Name: vpcName, UID: "u"}}).validate() != nil {
+		t.Fatal("a key grant ID is not a valid record identity")
+	}
+}
+
+// writeRecord stores r directly.
+func writeRecord(t *testing.T, c client.Client, r *Record) {
+	t.Helper()
+	s := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: testNS}}
+	if err := encodeRecord(s, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Create(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMatchKey(t *testing.T) {
+	e := newKeyEnv(t)
+	ctx := context.Background()
+	key := vectorKey()
+	e.create(authorizedKey("key", "bbbbbbbb-0000-4000-8000-000000000001", publicHex(key)))
+	e.sync()
+	a := &Authority{Client: e.c, Namespace: testNS, Provider: testProvider, Cell: testCell}
+	now := vectorIssued
+	request := func(token, vpc, host string) AuthorizeRequest {
+		return AuthorizeRequest{Credential: token, VPC: vpc, Authority: host}
+	}
+	r, err := a.matchKey(ctx, request(newToken(t, key, now), vectorVPC, "Gateway.Example.com:443"), now)
+	if err != nil || r.PublicKey != publicHex(key) {
+		t.Fatalf("matchKey = %+v, %v", r, err)
+	}
+	// A token another key signed, claiming this key.
+	forged := signToken(otherKey(), claimsJSON(t, key, vectorVPC, now, time.Minute, nil))
+	otherVPC := signToken(key, claimsJSON(t, key, "tenant/other", now, time.Minute, nil))
+	valid, unknown := newToken(t, key, now), newToken(t, otherKey(), now)
+	expired, early := newToken(t, key, now.Add(-3*time.Minute)), newToken(t, key, now.Add(2*time.Minute))
+	unauthenticated, forbidden := connectip.ErrUnauthenticated, connectip.ErrForbidden
+	for name, tc := range map[string]struct {
+		req  AuthorizeRequest
+		want error
+	}{
+		"key no record holds":   {request(unknown, vectorVPC, vectorHost), unauthenticated},
+		"signed by another key": {request(forged, vectorVPC, vectorHost), unauthenticated},
+		"token for another VPC": {request(valid, "tenant/other", vectorHost), unauthenticated},
+		"key not for the VPC":   {request(otherVPC, "tenant/other", vectorHost), forbidden},
+		"another gateway":       {request(valid, vectorVPC, "other.example.com"), unauthenticated},
+		"no request host":       {request(valid, vectorVPC, ""), unauthenticated},
+		"expired":               {request(expired, vectorVPC, vectorHost), unauthenticated},
+		"not yet valid":         {request(early, vectorVPC, vectorHost), unauthenticated},
+		"malformed":             {request(KeyTokenPrefix+"x.y", vectorVPC, vectorHost), unauthenticated},
+	} {
+		_, err := a.matchKey(ctx, tc.req, now)
+		expectErr(t, name, err, tc.want)
+	}
+	if _, err := a.match(ctx, NewCredential()); !errors.Is(err, connectip.ErrUnauthenticated) {
+		t.Fatalf("an opaque credential matched a key-bound record: %v", err)
+	}
+	endpointRef := &galacticv1alpha1.MASQUEEndpointReference{Namespace: testNS, Name: "bound-endpoint"}
+	t.Run("another cell's record is ignored", func(t *testing.T) {
+		foreign := seededKey(8)
+		writeRecord(t, e.c, &Record{Connector: KeyGrantID(publicHex(foreign), "u", cell2), Cell: cell2, Revision: 1,
+			Enabled: true, PublicKey: publicHex(foreign), Owner: "o", EndpointRef: endpointRef,
+			EndpointHostname: vectorHost, EndpointRevision: 1, VPC: VPCRef{Namespace: tenantNS, Name: vpcName, UID: "u"}})
+		_, err := a.matchKey(ctx, request(newToken(t, foreign, now), vectorVPC, vectorHost), now)
+		expectErr(t, "foreign cell key", err, connectip.ErrUnauthenticated)
+	})
+	t.Run("the grant's endpoint hostname binds the audience", func(t *testing.T) {
+		bound := seededKey(7)
+		writeRecord(t, e.c, &Record{Connector: KeyGrantID(publicHex(bound), "u", testCell), Cell: testCell,
+			Revision: 1, Enabled: true, PublicKey: publicHex(bound), Owner: "o", EndpointRef: endpointRef,
+			EndpointHostname: otherHost, EndpointRevision: 1,
+			VPC: VPCRef{Namespace: tenantNS, Name: vpcName, UID: "u"}})
+		_, err := a.matchKey(ctx, request(newToken(t, bound, now), vectorVPC, vectorHost), now)
+		expectErr(t, "token for the request host but not the grant's endpoint", err, connectip.ErrUnauthenticated)
+	})
+}

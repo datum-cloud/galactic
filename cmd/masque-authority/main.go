@@ -122,6 +122,10 @@ func newServeCommand(namespace *string) *cobra.Command {
 	return cmd
 }
 
+// authorizedKeyInterval is how often MASQUEAuthorizedKeys are reconciled
+// into grant records.
+const authorizedKeyInterval = 2 * time.Second
+
 func serve(parent context.Context, namespace string, o *serveOptions) error {
 	if err := requireNamespace(namespace); err != nil {
 		return err
@@ -163,6 +167,8 @@ func serve(parent context.Context, namespace string, o *serveOptions) error {
 	metricsSrv := newMetricsServer(o.metricsListen)
 	go (&endpoints.FenceController{Client: c, Namespace: namespace, Provider: o.provider}).Run(ctx)
 	go a.RunSweeps(ctx, o.sweep)
+	go (&authority.AuthorizedKeyController{Client: c, Namespace: namespace, Provider: o.provider, Cell: o.cell,
+		Log: slog.Default()}).Run(ctx, authorizedKeyInterval)
 	errc := make(chan error, 2)
 	go func() { errc <- srv.ListenAndServeTLS("", "") }()
 	go func() { errc <- metricsSrv.ListenAndServe() }()

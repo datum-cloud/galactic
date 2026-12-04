@@ -14,13 +14,26 @@
 // per VPC and cell holds every connector's /96 and attachment pool; retired
 // entries stay as tombstones, so no /96 or pool is ever reassigned.
 //
+// AuthorizedKeyController turns each enabled MASQUEAuthorizedKey of the
+// namespace into a key-bound record: an Ed25519 public key authorized on
+// one MASQUEEndpoint for one VPC, with no credential digest and no expiry.
+// Its identity is the key and VPC, so it has one /96 and at most one
+// forwarding session; disabling or deleting the resource deletes the
+// record but keeps the /96 for the same key and VPC. A client presents a
+// short-lived key token signed with that key (see KeyTokenPrefix); the
+// authority verifies it with the record's key and checks its audience
+// against the host the request was sent to, which the provider passes on,
+// and the endpoint's hostname. The token only opens an authorization:
+// Refresh never looks at it again, so the authorization lasts while the
+// record exists at the same revision.
+//
 // Authorize matches a credential against every record in constant time,
 // rereads the record, the VPC and the ledger without a cache, and issues one
 // EdgeService per authorization incarnation, bound to the calling provider
-// pod. Its validUntil is the credential expiry or the read start plus TTL
-// less IssuerSkew, whichever is earlier. Refresh repeats those reads and
-// renews validUntil only while the credential revision is current and
-// enabled. Retire, revocation and rotation set validUntil in the past and
+// pod. Its validUntil is the credential expiry, if the record has one, or
+// the read start plus TTL less IssuerSkew, whichever is earlier. Refresh
+// repeats those reads and renews validUntil only while the credential
+// revision is current and enabled. Retire, revocation and rotation set validUntil in the past and
 // mark the incarnation retired, which is never renewed again. The authority
 // keeps no state of its own beyond the API objects, so a restarted or new
 // instance rereads everything before issuing anything.

@@ -31,6 +31,7 @@ docs/enhancements/networking/galactic-edge).
 - [EdgeRoute](#edgeroute)
 - [EdgeRouteIndex](#edgerouteindex)
 - [EdgeService](#edgeservice)
+- [MASQUEAuthorizedKey](#masqueauthorizedkey)
 - [MASQUEEndpoint](#masqueendpoint)
 - [TrafficPolicy](#trafficpolicy)
 - [TrafficPolicyBinding](#trafficpolicybinding)
@@ -981,6 +982,101 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `name` _string_ | Name is the TrafficPolicy's name. |  | MaxLength: 253 <br />MinLength: 1 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` <br /> |
+
+
+#### MASQUEAuthorizedKey
+
+
+
+MASQUEAuthorizedKey lets the holder of an Ed25519 private key
+authenticate to a MASQUE gateway endpoint for a VPC with tokens it signs.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `galactic.datumapis.com/v1alpha1` | | |
+| `kind` _string_ | `MASQUEAuthorizedKey` | | |
+| `kind` _string_ | Kind is a string value representing the REST resource this object represents.<br />Servers may infer this from the endpoint the client submits requests to.<br />Cannot be updated.<br />In CamelCase.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds |  |  |
+| `apiVersion` _string_ | APIVersion defines the versioned schema of this representation of an object.<br />Servers should convert recognized schemas to the latest internal value, and<br />may reject unrecognized values.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources |  |  |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[MASQUEAuthorizedKeySpec](#masqueauthorizedkeyspec)_ |  |  |  |
+| `status` _[MASQUEAuthorizedKeyStatus](#masqueauthorizedkeystatus)_ |  |  |  |
+
+
+#### MASQUEAuthorizedKeyEndpointReference
+
+
+
+MASQUEAuthorizedKeyEndpointReference names a MASQUEEndpoint in the
+authorized key's namespace.
+
+
+
+_Appears in:_
+- [MASQUEAuthorizedKeySpec](#masqueauthorizedkeyspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ |  |  | MinLength: 1 <br /> |
+
+
+#### MASQUEAuthorizedKeySpec
+
+
+
+MASQUEAuthorizedKeySpec authorizes one Ed25519 public key on one MASQUE
+gateway endpoint for one VPC.
+
+
+
+_Appears in:_
+- [MASQUEAuthorizedKey](#masqueauthorizedkey)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `endpointRef` _[MASQUEAuthorizedKeyEndpointReference](#masqueauthorizedkeyendpointreference)_ | EndpointRef is the MASQUEEndpoint the key may authenticate to. |  |  |
+| `publicKey` _string_ | PublicKey is the Ed25519 public key, 32 bytes as lowercase hex. |  | Pattern: `^[0-9a-f]\{64\}$` <br /> |
+| `vpcRef` _[MASQUEAuthorizedKeyVPCReference](#masqueauthorizedkeyvpcreference)_ | VPCRef is the VPC the key may reach. |  |  |
+| `routes` _string array_ | Routes are the masked IPv6 destinations advertised to the client. |  | MaxItems: 64 <br />items:MaxLength: 43 <br /> |
+| `enabled` _boolean_ | Enabled is false to revoke the key without deleting the resource. |  |  |
+
+
+#### MASQUEAuthorizedKeyStatus
+
+
+
+MASQUEAuthorizedKeyStatus reports the key's grant.
+
+
+
+_Appears in:_
+- [MASQUEAuthorizedKey](#masqueauthorizedkey)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `prefix` _string_ | Prefix is the IPv6 /96 allocated to the key in the VPC. It stays the<br />same for the same key and VPC, also after disable or deletion. |  |  |
+| `observedGeneration` _integer_ | ObservedGeneration is the generation the status describes. |  |  |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#condition-v1-meta) array_ | Conditions holds Ready. |  |  |
+
+
+#### MASQUEAuthorizedKeyVPCReference
+
+
+
+MASQUEAuthorizedKeyVPCReference names a VPC.
+
+
+
+_Appears in:_
+- [MASQUEAuthorizedKeySpec](#masqueauthorizedkeyspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `namespace` _string_ |  |  | MinLength: 1 <br /> |
+| `name` _string_ |  |  | MinLength: 1 <br /> |
 
 
 #### MASQUEEndpoint

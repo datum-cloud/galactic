@@ -1,0 +1,362 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package authority
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/netip"
+	"slices"
+	"time"
+
+	"github.com/google/uuid"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/masque/endpoints"
+)
+
+// Ready condition reasons of a MASQUEAuthorizedKey.
+const (
+	ReasonAuthorized          = "Authorized"
+	ReasonDisabled            = "Disabled"
+	ReasonInvalidSpec         = "InvalidSpec"
+	ReasonEndpointNotFound    = "EndpointNotFound"
+	ReasonEndpointUnavailable = "EndpointUnavailable"
+	ReasonVPCNotFound         = "VPCNotFound"
+	ReasonKeyConflict         = "KeyConflict"
+	ReasonAllocationFailed    = "AllocationFailed"
+)
+
+// keyGrantSpace is the UUID namespace of KeyGrantID.
+var keyGrantSpace = uuid.MustParse("6c0e4f35-3f5b-4d0a-9a43-2f1f6b0f8a51")
+
+// KeyGrantID is the identity of the key-bound record that authorizes
+// publicKey for the VPC with UID vpcUID in cell. The same key and VPC
+// always have the same record, ledger entry and /96, and at most one
+// forwarding session; another VPC incarnation or cell has another.
+func KeyGrantID(publicKey, vpcUID, cell string) string {
+	return uuid.NewSHA1(keyGrantSpace, []byte(publicKey+"\x00"+vpcUID+"\x00"+cell)).String()
+}
+
+// AuthorizedKeyController keeps one key-bound grant record for each enabled
+// MASQUEAuthorizedKey of Namespace whose endpoint is served by Provider, and
+// reports each key's /96 and readiness in its status. A record whose
+// resource is disabled, deleted, or no longer resolvable is deleted, which
+// ends its session at the provider's next refresh; its ledger entry stays,
+// so the same key and VPC get the same /96 back. Client must read without
+// a cache.
+type AuthorizedKeyController struct {
+	Client    client.Client
+	Namespace string
+	Provider  string
+	Cell      string
+	Now       func() time.Time
+	Log       *slog.Logger
+}
+
+// keyOutcome is what one resource's reconcile decided.
+type keyOutcome struct {
+	// keep names the records the resource still needs.
+	keep []string
+	// report is false when the resource is not this controller's to report.
+	report         bool
+	ready          bool
+	reason, detail string
+	prefix         netip.Prefix
+	err            error
+}
+
+func (c *AuthorizedKeyController) log() *slog.Logger {
+	if c.Log != nil {
+		return c.Log
+	}
+	return slog.Default()
+}
+
+// firstRevision is the revision of a new record: the current time in
+// milliseconds, so a record deleted and written again for the same key and
+// VPC never renews what was issued under the earlier one.
+func (c *AuthorizedKeyController) firstRevision() int64 {
+	now := time.Now
+	if c.Now != nil {
+		now = c.Now
+	}
+	return max(now().UnixMilli(), 1)
+}
+
+func (c *AuthorizedKeyController) ledgers() Ledgers {
+	now := c.Now
+	if now == nil {
+		now = time.Now
+	}
+	return Ledgers{Client: c.Client, Namespace: c.Namespace, Now: now}
+}
+
+// Run syncs every interval until ctx ends.
+func (c *AuthorizedKeyController) Run(ctx context.Context, interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		callCtx, cancel := context.WithTimeout(ctx, max(interval, 5*time.Second))
+		// A cell without the MASQUEAuthorizedKey API has nothing to sync.
+		if err := c.Sync(callCtx); err != nil && ctx.Err() == nil && !meta.IsNoMatchError(err) {
+			c.log().Warn("authorized key sync failed", "error", err)
+		}
+		cancel()
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// Sync reconciles every MASQUEAuthorizedKey of the namespace and deletes
+// the key-bound records of this cell that none needs.
+func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
+	if c.Cell == "" || c.Provider == "" {
+		return errors.New("cell and provider are required")
+	}
+	var keys galacticv1alpha1.MASQUEAuthorizedKeyList
+	if err := c.Client.List(ctx, &keys, client.InNamespace(c.Namespace)); err != nil {
+		return fmt.Errorf("list authorized keys: %w", err)
+	}
+	var secrets corev1.SecretList
+	if err := c.Client.List(ctx, &secrets, client.InNamespace(c.Namespace),
+		client.MatchingLabels{LabelGrant: yes}); err != nil {
+		return fmt.Errorf("list grant records: %w", err)
+	}
+	records := map[string]*Record{}
+	stored := map[string]*corev1.Secret{}
+	for i := range secrets.Items {
+		r, err := decodeRecord(&secrets.Items[i])
+		if err != nil || r.PublicKey == "" || r.Cell != c.Cell {
+			continue
+		}
+		records[secrets.Items[i].Name], stored[secrets.Items[i].Name] = r, &secrets.Items[i]
+	}
+	live := map[string]bool{}
+	for i := range keys.Items {
+		live[string(keys.Items[i].UID)] = true
+	}
+	keep := map[string]bool{}
+	var errs []error
+	for i := range keys.Items {
+		key := &keys.Items[i]
+		out := c.reconcile(ctx, key, records, stored, live)
+		for _, name := range out.keep {
+			keep[name] = true
+		}
+		if out.err != nil {
+			errs = append(errs, fmt.Errorf("authorized key %s: %w", key.Name, out.err))
+		}
+		if out.report {
+			if err := c.report(ctx, key, out); err != nil {
+				errs = append(errs, fmt.Errorf("status of authorized key %s: %w", key.Name, err))
+			}
+		}
+	}
+	for name, s := range stored {
+		if keep[name] {
+			continue
+		}
+		err := c.Client.Delete(ctx, s, client.Preconditions{UID: &s.UID, ResourceVersion: &s.ResourceVersion})
+		if err != nil && !apierrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("delete grant record %s: %w", name, err))
+			continue
+		}
+		c.log().Info("authorized key grant removed", "record", name, "publicKey", records[name].PublicKey,
+			"vpc", records[name].VPC.Selector())
+	}
+	return errors.Join(errs...)
+}
+
+// owned names the records of key, which a transient failure keeps.
+func owned(key *galacticv1alpha1.MASQUEAuthorizedKey, records map[string]*Record) []string {
+	var names []string
+	for name, r := range records {
+		if r.Owner == string(key.UID) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func refused(reason, detail string) keyOutcome {
+	return keyOutcome{report: true, reason: reason, detail: detail}
+}
+
+// reconcile writes or updates key's record and returns what it decided.
+func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1alpha1.MASQUEAuthorizedKey,
+	records map[string]*Record, stored map[string]*corev1.Secret, live map[string]bool) keyOutcome {
+	transient := func(err error) keyOutcome { return keyOutcome{keep: owned(key, records), err: err} }
+	var endpoint galacticv1alpha1.MASQUEEndpoint
+	switch err := c.Client.Get(ctx, client.ObjectKey{Namespace: c.Namespace, Name: key.Spec.EndpointRef.Name},
+		&endpoint); {
+	case apierrors.IsNotFound(err):
+		return refused(ReasonEndpointNotFound, "MASQUEEndpoint "+key.Spec.EndpointRef.Name+" does not exist")
+	case err != nil:
+		return transient(err)
+	case endpoint.Spec.Provider != c.Provider:
+		return keyOutcome{}
+	}
+	if !key.Spec.Enabled || !key.DeletionTimestamp.IsZero() {
+		return refused(ReasonDisabled, "the key is disabled")
+	}
+	routes, err := parseRoutes(key.Spec.Routes)
+	if err != nil || !validPublicKey(key.Spec.PublicKey) {
+		return refused(ReasonInvalidSpec, fmt.Sprintf("invalid public key or routes: %v", err))
+	}
+	var vpc cloudv1alpha1.VPC
+	switch err := c.Client.Get(ctx, client.ObjectKey{Namespace: key.Spec.VPCRef.Namespace,
+		Name: key.Spec.VPCRef.Name}, &vpc); {
+	case apierrors.IsNotFound(err):
+		return refused(ReasonVPCNotFound, "VPC "+key.Spec.VPCRef.Namespace+"/"+key.Spec.VPCRef.Name+" does not exist")
+	case err != nil:
+		return transient(err)
+	case !vpc.DeletionTimestamp.IsZero():
+		return refused(ReasonVPCNotFound, "the VPC is being deleted")
+	}
+	id := KeyGrantID(key.Spec.PublicKey, string(vpc.UID), c.Cell)
+	name := RecordName(id)
+	existing := records[name]
+	if existing != nil && existing.Owner != string(key.UID) && live[existing.Owner] {
+		out := refused(ReasonKeyConflict, "another MASQUEAuthorizedKey already authorizes this key for this VPC")
+		out.keep = []string{name}
+		return out
+	}
+	ref := &galacticv1alpha1.MASQUEEndpointReference{Namespace: c.Namespace, Name: endpoint.Name}
+	resolved, err := endpoints.Resolve(ctx, c.Client, c.Namespace, c.Provider, ref)
+	var current, revoked int64
+	if err == nil {
+		current, revoked, err = endpoints.GrantRevision(ctx, c.Client, c.Namespace, resolved.Spec.Hostname)
+	}
+	if err != nil {
+		// The authority refuses the key while its endpoint is unavailable;
+		// the record and its revision stay for when the endpoint returns.
+		out := refused(ReasonEndpointUnavailable, err.Error())
+		if existing != nil && existing.Owner == string(key.UID) {
+			out.keep = []string{name}
+		}
+		return out
+	}
+	r := &Record{
+		EndpointHostname: resolved.Spec.Hostname, EndpointRevision: current, EndpointRef: ref,
+		Connector: id, Cell: c.Cell, Revision: c.firstRevision(), Enabled: true, PublicKey: key.Spec.PublicKey,
+		Owner: string(key.UID), Routes: routes,
+		VPC: VPCRef{Namespace: vpc.Namespace, Name: vpc.Name, UID: string(vpc.UID)},
+	}
+	if existing != nil {
+		r.Revision, r.EndpointRevision = existing.Revision, existing.EndpointRevision
+		if existing.EndpointRevision <= revoked || existing.EndpointHostname != r.EndpointHostname {
+			// The endpoint was revoked or replaced since the record was
+			// written: authorize the key on its current revision, under a
+			// new record revision so nothing issued before carries over.
+			r.Revision, r.EndpointRevision = existing.Revision+1, current
+		}
+	}
+	e, err := c.ledgers().Allocate(ctx, r.VPC.UID, r.Cell, r.Connector)
+	switch {
+	case errors.Is(err, ErrLedgerMissing):
+		return refused(ReasonAllocationFailed, err.Error())
+	case err != nil:
+		out := transient(err)
+		out.report, out.reason, out.detail = true, ReasonAllocationFailed, err.Error()
+		return out
+	}
+	if err := c.write(ctx, r, existing, stored[name]); err != nil {
+		return transient(err)
+	}
+	return keyOutcome{keep: []string{name}, report: true, ready: true, reason: ReasonAuthorized,
+		detail: "the key may authenticate to " + r.EndpointHostname, prefix: e.Prefix}
+}
+
+// write creates r, or updates s, which holds existing, when r differs.
+func (c *AuthorizedKeyController) write(ctx context.Context, r, existing *Record, s *corev1.Secret) error {
+	if existing != nil && sameRecord(existing, r) {
+		return nil
+	}
+	if s == nil {
+		s = &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: c.Namespace}}
+	}
+	if err := encodeRecord(s, r); err != nil {
+		return err
+	}
+	var err error
+	if existing == nil {
+		err = c.Client.Create(ctx, s)
+	} else {
+		err = c.Client.Update(ctx, s)
+	}
+	if err != nil {
+		return fmt.Errorf("write grant record %s: %w", s.Name, err)
+	}
+	c.log().Info("authorized key grant written", "record", s.Name, "publicKey", r.PublicKey,
+		"vpc", r.VPC.Selector(), "endpoint", r.EndpointHostname, "revision", r.Revision)
+	return nil
+}
+
+// report writes out into key's status when it changed.
+func (c *AuthorizedKeyController) report(ctx context.Context, key *galacticv1alpha1.MASQUEAuthorizedKey,
+	out keyOutcome) error {
+	status := *key.Status.DeepCopy()
+	if out.ready {
+		status.Prefix = out.prefix.String()
+	}
+	status.ObservedGeneration = key.Generation
+	condition := metav1.Condition{Type: galacticv1alpha1.MASQUEAuthorizedKeyReadyCondition,
+		Status: metav1.ConditionFalse, Reason: out.reason, Message: out.detail, ObservedGeneration: key.Generation}
+	if out.ready {
+		condition.Status = metav1.ConditionTrue
+	}
+	meta.SetStatusCondition(&status.Conditions, condition)
+	if equality.Semantic.DeepEqual(status, key.Status) {
+		return nil
+	}
+	key.Status = status
+	return c.Client.Status().Update(ctx, key)
+}
+
+// parseRoutes parses masked IPv6 prefixes, as a record holds them.
+func parseRoutes(in []string) ([]netip.Prefix, error) {
+	if len(in) > MaxRoutes {
+		return nil, fmt.Errorf("%d routes exceed the limit of %d", len(in), MaxRoutes)
+	}
+	out := make([]netip.Prefix, 0, len(in))
+	for _, s := range in {
+		p, err := netip.ParsePrefix(s)
+		if err != nil || !p.Addr().Is6() || p.Addr().Is4In6() || p != p.Masked() {
+			return nil, fmt.Errorf("route %q is not a masked IPv6 prefix", s)
+		}
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// sameRecord reports whether a and b store the same record.
+func sameRecord(a, b *Record) bool {
+	first, err := json.Marshal(a)
+	if err != nil {
+		return false
+	}
+	second, err := json.Marshal(b)
+	return err == nil && bytes.Equal(first, second)
+}
