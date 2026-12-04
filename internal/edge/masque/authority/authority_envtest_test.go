@@ -25,6 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
@@ -52,6 +53,7 @@ func podID(uid string) admission.Identity {
 // authority on a clock the test moves.
 type fixture struct {
 	t     *testing.T
+	cfg   *rest.Config
 	admin client.Client
 	vpc   *cloudv1alpha1.VPC
 
@@ -116,7 +118,7 @@ func startFixture(t *testing.T) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fixture{t: t, admin: admin, now: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC), logs: &syncBuffer{},
+	f := &fixture{t: t, cfg: cfg, admin: admin, now: time.Date(2026, 10, 27, 12, 0, 0, 0, time.UTC), logs: &syncBuffer{},
 		issued: map[string]time.Time{}}
 	ctx := context.Background()
 	for _, ns := range []string{testNS, tenantNS} {

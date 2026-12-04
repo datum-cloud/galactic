@@ -56,8 +56,11 @@ func KeyGrantID(publicKey, vpcUID, cell string) string {
 // reports each key's /96 and readiness in its status. A record whose
 // resource is disabled, deleted, or no longer resolvable is deleted, which
 // ends its session at the provider's next refresh; its ledger entry stays,
-// so the same key and VPC get the same /96 back. Client must read without
-// a cache.
+// so the same key and VPC get the same /96 back. A record is kept only for
+// its owner while the owner is present, enabled and valid; another resource
+// for the same key and VPC then takes it over under a new revision. It
+// checks only that the named VPC exists; nothing ties the VPC to the
+// resource's writer. Client must read without a cache.
 type AuthorizedKeyController struct {
 	Client    client.Client
 	Namespace string
@@ -148,15 +151,28 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 		}
 		records[secrets.Items[i].Name], stored[secrets.Items[i].Name] = r, &secrets.Items[i]
 	}
-	live := map[string]bool{}
-	for i := range keys.Items {
-		live[string(keys.Items[i].UID)] = true
+	// A record's owner is reconciled before any other resource naming the
+	// same key and VPC, so the others see whether the owner kept it: a
+	// record is kept for a rival only while its owner is present, enabled
+	// and otherwise still authorizes it.
+	owners := map[string]bool{}
+	for _, r := range records {
+		owners[r.Owner] = true
 	}
+	slices.SortStableFunc(keys.Items, func(a, b galacticv1alpha1.MASQUEAuthorizedKey) int {
+		switch first, second := owners[string(a.UID)], owners[string(b.UID)]; {
+		case first && !second:
+			return -1
+		case second && !first:
+			return 1
+		}
+		return 0
+	})
 	keep := map[string]bool{}
 	var errs []error
 	for i := range keys.Items {
 		key := &keys.Items[i]
-		out := c.reconcile(ctx, key, records, stored, live)
+		out := c.reconcile(ctx, key, records, stored, keep)
 		for _, name := range out.keep {
 			keep[name] = true
 		}
@@ -200,8 +216,9 @@ func refused(reason, detail string) keyOutcome {
 }
 
 // reconcile writes or updates key's record and returns what it decided.
+// kept names the records already kept this sync, by their owners.
 func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1alpha1.MASQUEAuthorizedKey,
-	records map[string]*Record, stored map[string]*corev1.Secret, live map[string]bool) keyOutcome {
+	records map[string]*Record, stored map[string]*corev1.Secret, kept map[string]bool) keyOutcome {
 	transient := func(err error) keyOutcome { return keyOutcome{keep: owned(key, records), err: err} }
 	var endpoint galacticv1alpha1.MASQUEEndpoint
 	switch err := c.Client.Get(ctx, client.ObjectKey{Namespace: c.Namespace, Name: key.Spec.EndpointRef.Name},
@@ -233,10 +250,11 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 	id := KeyGrantID(key.Spec.PublicKey, string(vpc.UID), c.Cell)
 	name := RecordName(id)
 	existing := records[name]
-	if existing != nil && existing.Owner != string(key.UID) && live[existing.Owner] {
-		out := refused(ReasonKeyConflict, "another MASQUEAuthorizedKey already authorizes this key for this VPC")
-		out.keep = []string{name}
-		return out
+	takeover := existing != nil && existing.Owner != string(key.UID)
+	if takeover && kept[name] {
+		// The owner keeps the record. The rival keeps nothing, so the
+		// record goes once the owner stops authorizing it.
+		return refused(ReasonKeyConflict, "another MASQUEAuthorizedKey already authorizes this key for this VPC")
 	}
 	ref := &galacticv1alpha1.MASQUEEndpointReference{Namespace: c.Namespace, Name: endpoint.Name}
 	resolved, err := endpoints.Resolve(ctx, c.Client, c.Namespace, c.Provider, ref)
@@ -261,10 +279,12 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 	}
 	if existing != nil {
 		r.Revision, r.EndpointRevision = existing.Revision, existing.EndpointRevision
-		if existing.EndpointRevision <= revoked || existing.EndpointHostname != r.EndpointHostname {
-			// The endpoint was revoked or replaced since the record was
-			// written: authorize the key on its current revision, under a
-			// new record revision so nothing issued before carries over.
+		if takeover || existing.EndpointRevision <= revoked || existing.EndpointHostname != r.EndpointHostname {
+			// The record changes owner, or the endpoint was revoked or
+			// replaced since it was written: authorize the key on the
+			// endpoint's current revision, under a new record revision so
+			// nothing issued before, such as the previous owner's session,
+			// carries over.
 			r.Revision, r.EndpointRevision = existing.Revision+1, current
 		}
 	}

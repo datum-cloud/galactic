@@ -19,7 +19,12 @@
 // one MASQUEEndpoint for one VPC, with no credential digest and no expiry.
 // Its identity is the key and VPC, so it has one /96 and at most one
 // forwarding session; disabling or deleting the resource deletes the
-// record but keeps the /96 for the same key and VPC. A client presents a
+// record but keeps the /96 for the same key and VPC. Another resource for
+// the same key and VPC takes the record over, under a new revision, only
+// once the owner stops authorizing it. The controller checks only that the
+// named VPC exists: isolation rests on who is bound to write the resource
+// and on the authority's tenant binding in the VPC's namespace, without
+// which it cannot read the VPC and grants nothing. A client presents a
 // short-lived key token signed with that key (see KeyTokenPrefix); the
 // authority verifies it with the record's key and checks its audience
 // against the host the request was sent to, which the provider passes on,

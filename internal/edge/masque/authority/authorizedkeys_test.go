@@ -213,16 +213,35 @@ func TestAuthorizedKeyController(t *testing.T) { //nolint:gocyclo // one ordered
 		e.create(second)
 		e.sync()
 		e.wantReason(second, metav1.ConditionFalse, ReasonKeyConflict)
-		if r := e.record(key); r == nil || r.Owner != string(first.UID) {
+		if r := e.record(key); r == nil || r.Owner != string(first.UID) || r.Revision != revision {
 			t.Fatalf("conflict changed the record: %+v", r)
+		}
+		// Disabling the owner hands the record to the rival under a new
+		// revision, so the owner's session is not renewed.
+		e.update(first, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Enabled = false })
+		e.sync()
+		e.wantReason(first, metav1.ConditionFalse, ReasonDisabled)
+		e.wantReason(second, metav1.ConditionTrue, ReasonAuthorized)
+		r := e.record(key)
+		if r == nil || r.Owner != string(second.UID) || r.Revision == revision ||
+			e.read(second).Status.Prefix != prefix {
+			t.Fatalf("takeover from a disabled owner: record %+v, want owner %s under a new revision", r, second.UID)
+		}
+		revision = r.Revision
+		// Reenabled, the former owner is now the rival.
+		e.update(first, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Enabled = true })
+		e.sync()
+		e.wantReason(first, metav1.ConditionFalse, ReasonKeyConflict)
+		if r := e.record(key); r == nil || r.Owner != string(second.UID) || r.Revision != revision {
+			t.Fatalf("a rival changed the record: %+v", r)
 		}
 		if err := e.c.Delete(ctx, e.read(first)); err != nil {
 			t.Fatal(err)
 		}
 		e.sync()
 		e.wantReason(second, metav1.ConditionTrue, ReasonAuthorized)
-		if r := e.record(key); r == nil || r.Owner != string(second.UID) || e.read(second).Status.Prefix != prefix {
-			t.Fatalf("takeover record %+v", r)
+		if r := e.record(key); r == nil || r.Owner != string(second.UID) || r.Revision != revision {
+			t.Fatalf("deleting the rival changed the record: %+v", r)
 		}
 	})
 	t.Run("a revoked endpoint is reauthorized under a new revision", func(t *testing.T) {
