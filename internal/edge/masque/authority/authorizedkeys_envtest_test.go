@@ -1,0 +1,441 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package authority
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	authenticationv1 "k8s.io/api/authentication/v1"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/admission"
+	"go.datum.net/galactic/internal/edge/connectip"
+)
+
+// providerUser is the user providerSA's tokens authenticate as.
+const providerUser = "system:serviceaccount:edge:masque"
+
+// keyFixture is a fixture with a served MASQUEEndpoint and an
+// AuthorizedKeyController on the fixture's clock.
+type keyFixture struct {
+	*fixture
+	ctl         *AuthorizedKeyController
+	endpointRef *galacticv1alpha1.MASQUEEndpointReference
+}
+
+func startKeyFixture(t *testing.T) *keyFixture {
+	t.Helper()
+	f := startFixture(t)
+	endpoint := scopedEndpoint()
+	f.create(endpoint)
+	putFence(t, f.admin, endpoint, 0)
+	return &keyFixture{fixture: f,
+		ctl: &AuthorizedKeyController{Client: f.admin, Namespace: testNS, Provider: testProvider, Cell: testCell,
+			Now: f.clock, Log: f.auth.Log},
+		endpointRef: &galacticv1alpha1.MASQUEEndpointReference{Namespace: testNS, Name: endpoint.Name}}
+}
+
+func (f *keyFixture) sync() {
+	f.t.Helper()
+	if err := f.ctl.Sync(context.Background()); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *keyFixture) change(key *galacticv1alpha1.MASQUEAuthorizedKey,
+	change func(*galacticv1alpha1.MASQUEAuthorizedKey)) {
+	f.t.Helper()
+	if err := f.admin.Get(context.Background(), client.ObjectKeyFromObject(key), key); err != nil {
+		f.t.Fatal(err)
+	}
+	change(key)
+	if err := f.admin.Update(context.Background(), key); err != nil {
+		f.t.Fatal(err)
+	}
+	f.sync()
+}
+
+// wantReason fails unless key's Ready condition has reason.
+func (f *keyFixture) wantReason(key *galacticv1alpha1.MASQUEAuthorizedKey, reason string) {
+	f.t.Helper()
+	var cur galacticv1alpha1.MASQUEAuthorizedKey
+	if err := f.admin.Get(context.Background(), client.ObjectKeyFromObject(key), &cur); err != nil {
+		f.t.Fatal(err)
+	}
+	if c := meta.FindStatusCondition(cur.Status.Conditions,
+		galacticv1alpha1.MASQUEAuthorizedKeyReadyCondition); c == nil || c.Reason != reason {
+		f.t.Fatalf("%s Ready = %+v, want %s", key.Name, c, reason)
+	}
+}
+
+// TestAuthorizedKeySession follows an authorized key's authorization: it is
+// issued for a signed token, renewed by Refresh long after the token
+// expired, and ended by the next Refresh once the resource is disabled or
+// deleted.
+func TestAuthorizedKeySession(t *testing.T) { //nolint:gocyclo // one ordered scenario over one API server
+	f := startKeyFixture(t)
+	ctx := context.Background()
+	podA := podID(testPodA)
+	key := vectorKey()
+	resource := authorizedKey("key", "", publicHex(key))
+	f.create(resource)
+	f.sync()
+	if err := f.admin.Get(ctx, client.ObjectKeyFromObject(resource), resource); err != nil {
+		t.Fatal(err)
+	}
+	if resource.Status.Prefix == "" || resource.Status.ObservedGeneration != resource.Generation {
+		t.Fatalf("status %+v", resource.Status)
+	}
+	authorize := func(nonce string) (Grant, error) {
+		req := f.req(newToken(t, key, f.clock()), vpcSelector, nonce)
+		req.Authority, req.EndpointRef = "gateway.example.com:443", f.endpointRef
+		return f.auth.Authorize(ctx, podA, req)
+	}
+	g, err := authorize("nonceK0000000001")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.Prefix.String() != resource.Status.Prefix || !g.NotAfter.Equal(f.deadline()) || len(g.Routes) != 1 {
+		t.Fatalf("grant %+v for status %+v, want deadline %v", g, resource.Status, f.deadline())
+	}
+	stale := f.req(newToken(t, key, f.clock()), vpcSelector, "nonceK0000000002")
+	stale.Authority, stale.EndpointRef = vectorHost, f.endpointRef
+
+	t.Run("refresh outlives the token", func(t *testing.T) {
+		for range 10 {
+			f.advance(20 * time.Second)
+			r, err := f.auth.Refresh(ctx, podA, g.Authorization, g.Revision, g.Service)
+			if err != nil || !r.NotAfter.Equal(f.deadline()) {
+				t.Fatalf("Refresh at %v = %+v, %v", f.clock(), r, err)
+			}
+		}
+		stale.Issued = f.clock()
+		_, err := f.auth.Authorize(ctx, podA, stale)
+		expectErr(t, "Authorize with an expired token", err, connectip.ErrUnauthenticated)
+	})
+	t.Run("a route change reaches the session", func(t *testing.T) {
+		f.change(resource, func(k *galacticv1alpha1.MASQUEAuthorizedKey) {
+			k.Spec.Routes = []string{changedRoute}
+		})
+		r, err := f.auth.Refresh(ctx, podA, g.Authorization, g.Revision, g.Service)
+		if err != nil || len(r.Routes) != 1 || r.Routes[0].String() != changedRoute {
+			t.Fatalf("Refresh after a route change = %+v, %v", r, err)
+		}
+	})
+	t.Run("disable ends it", func(t *testing.T) {
+		f.change(resource, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Enabled = false })
+		_, err := f.auth.Refresh(ctx, podA, g.Authorization, g.Revision, g.Service)
+		expectErr(t, "Refresh of a disabled key", err, connectip.ErrForbidden)
+		if s := f.service(g); s == nil || !retired(s) {
+			t.Fatal("the disabled key's authorization was not retired")
+		}
+		_, err = authorize("nonceK0000000003")
+		expectErr(t, "Authorize of a disabled key", err, connectip.ErrUnauthenticated)
+	})
+	t.Run("reenabling admits a fresh token with the same /96", func(t *testing.T) {
+		f.advance(RetryWindow + maxCallerSkew + time.Second)
+		f.change(resource, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Enabled = true })
+		previous := g
+		var err error
+		g, err = authorize("nonceK0000000004")
+		if err != nil || g.Prefix != previous.Prefix || g.Revision == previous.Revision {
+			t.Fatalf("Authorize after reenabling = %+v, %v", g, err)
+		}
+	})
+	t.Run("a rival for the same key and VPC keeps no session alive", func(t *testing.T) {
+		rival := authorizedKey("rival", "", publicHex(key))
+		f.create(rival)
+		f.sync()
+		f.wantReason(rival, ReasonKeyConflict)
+		if _, err := f.auth.Refresh(ctx, podA, g.Authorization, g.Revision, g.Service); err != nil {
+			t.Fatalf("Refresh with a rival present = %v", err)
+		}
+		// Disabling the owner ends its session; the rival takes the record
+		// over under a new revision, with the same /96.
+		f.change(resource, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Enabled = false })
+		_, err := f.auth.Refresh(ctx, podA, g.Authorization, g.Revision, g.Service)
+		expectErr(t, "Refresh of a disabled owner's session", err, connectip.ErrForbidden)
+		f.wantReason(resource, ReasonDisabled)
+		f.wantReason(rival, ReasonAuthorized)
+		f.advance(RetryWindow + maxCallerSkew + time.Second)
+		previous := g
+		g, err = authorize("nonceK0000000005")
+		if err != nil || g.Prefix != previous.Prefix || g.Revision == previous.Revision {
+			t.Fatalf("Authorize after the rival took over = %+v, %v", g, err)
+		}
+		// Deleting the owner ends its session; the other resource takes
+		// over again.
+		f.change(resource, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Enabled = true })
+		f.wantReason(resource, ReasonKeyConflict)
+		if err := f.admin.Delete(ctx, rival); err != nil {
+			t.Fatal(err)
+		}
+		f.sync()
+		_, err = f.auth.Refresh(ctx, podA, g.Authorization, g.Revision, g.Service)
+		expectErr(t, "Refresh of a deleted owner's session", err, connectip.ErrForbidden)
+		f.wantReason(resource, ReasonAuthorized)
+		f.advance(RetryWindow + maxCallerSkew + time.Second)
+		previous = g
+		g, err = authorize("nonceK0000000006")
+		if err != nil || g.Prefix != previous.Prefix || g.Revision == previous.Revision {
+			t.Fatalf("Authorize after the takeover = %+v, %v", g, err)
+		}
+	})
+	t.Run("delete ends it", func(t *testing.T) {
+		if err := f.admin.Delete(ctx, resource); err != nil {
+			t.Fatal(err)
+		}
+		f.sync()
+		_, err := f.auth.Refresh(ctx, podA, g.Authorization, g.Revision, g.Service)
+		expectErr(t, "Refresh of a deleted key", err, connectip.ErrForbidden)
+		_, err = authorize("nonceK0000000007")
+		expectErr(t, "Authorize of a deleted key", err, connectip.ErrUnauthenticated)
+	})
+	t.Run("the API refuses malformed resources", func(t *testing.T) {
+		for name, mutate := range map[string]func(*galacticv1alpha1.MASQUEAuthorizedKey){
+			"uppercase key": func(k *galacticv1alpha1.MASQUEAuthorizedKey) {
+				k.Spec.PublicKey = strings.ToUpper(k.Spec.PublicKey)
+			},
+			"IPv4 route":     func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Routes = []string{"10.0.0.0/8"} },
+			"unmasked route": func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Routes = []string{"fd20::1/64"} },
+		} {
+			bad := authorizedKey("bad", "", publicHex(seededKey(9)))
+			mutate(bad)
+			if err := f.admin.Create(ctx, bad); err == nil {
+				t.Errorf("%s accepted", name)
+				_ = f.admin.Delete(ctx, bad)
+			}
+		}
+		immutable := authorizedKey("immutable", "", publicHex(seededKey(10)))
+		f.create(immutable)
+		immutable.Spec.PublicKey = publicHex(seededKey(11))
+		if err := f.admin.Update(ctx, immutable); err == nil {
+			t.Error("public key changed in place")
+		}
+	})
+	if strings.Contains(f.logs.String(), KeyTokenPrefix) {
+		t.Fatal("a key token appears in the authority's logs")
+	}
+}
+
+// TestAuthorizedKeyOverHTTPS checks the provider's Client passes the request
+// host with a key token, and that the token admits only for it.
+func TestAuthorizedKeyOverHTTPS(t *testing.T) {
+	f := startKeyFixture(t)
+	ctx := connectip.WithEndpoint(context.Background(), *f.endpointRef)
+	key := vectorKey()
+	f.create(authorizedKey("key", "", publicHex(key)))
+	f.sync()
+	reviewer := tokenReviewer{"pod-a-token": {Username: providerUser,
+		Extra: map[string]authenticationv1.ExtraValue{admission.PodUIDExtra: {testPodA}}}}
+	logs := &syncBuffer{}
+	log := slog.New(slog.NewJSONHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	f.auth.Log = log
+	ts := httptest.NewUnstartedServer((&Server{Authority: f.auth, Reviewer: reviewer, Log: log}).Handler())
+	ts.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
+	ts.StartTLS()
+	defer ts.Close()
+	dir := t.TempDir()
+	caFile, tokenFile := filepath.Join(dir, "ca.crt"), filepath.Join(dir, "token")
+	ca := pem.EncodeToMemory(&pem.Block{Type: pemCertificate, Bytes: ts.Certificate().Raw})
+	if err := os.WriteFile(caFile, ca, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokenFile, []byte("pod-a-token"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := &Client{Reader: f.admin, URL: ts.URL, TokenFile: tokenFile, CAFile: caFile, Now: f.clock}
+
+	token := newToken(t, key, f.clock())
+	if _, err := c.Authorize(connectip.WithRequestHost(ctx, "other.example.com:443"), token,
+		vpcSelector); !errors.Is(err, connectip.ErrUnauthenticated) {
+		t.Fatalf("token sent to another gateway = %v", err)
+	}
+	if _, err := c.Authorize(ctx, token, vpcSelector); !errors.Is(err, connectip.ErrUnauthenticated) {
+		t.Fatalf("token without a request host = %v", err)
+	}
+	g, err := c.Authorize(connectip.WithRequestHost(ctx, "gateway.example.com:443"), token, vpcSelector)
+	if err != nil || g.Prefix.Bits() != 96 || g.EndpointRef == nil || *g.EndpointRef != *f.endpointRef {
+		t.Fatalf("Authorize = %+v, %v", g, err)
+	}
+	if strings.Contains(logs.String(), token) {
+		t.Fatal("the key token appears in the server's logs")
+	}
+}
+
+// authorityUser is the user the authority's ServiceAccount authenticates as.
+const authorityUser = "system:serviceaccount:" + testNS + ":masque-authority"
+
+// applyManifest creates the RBAC and admission policy objects of a
+// config/masque manifest.
+func (f *keyFixture) applyManifest(name string) {
+	f.t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "config", "masque", name))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(raw), 4096)
+	for {
+		var object unstructured.Unstructured
+		if err := decoder.Decode(&object); errors.Is(err, io.EOF) {
+			return
+		} else if err != nil {
+			f.t.Fatal(err)
+		}
+		if len(object.Object) == 0 {
+			continue
+		}
+		f.create(&object)
+	}
+}
+
+// as returns a client that authenticates as user.
+func (f *keyFixture) as(user string) client.Client {
+	f.t.Helper()
+	cfg := rest.CopyConfig(f.cfg)
+	cfg.Impersonate = rest.ImpersonationConfig{UserName: user,
+		Groups: []string{"system:authenticated", "system:serviceaccounts"}}
+	c, err := client.New(cfg, client.Options{Scheme: testScheme()})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return c
+}
+
+// eventually retries check until it returns nil or 10 s pass, since RBAC
+// and admission policies take effect asynchronously.
+func eventually(t *testing.T, what string, check func() error) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		err := check()
+		if err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: %v", what, err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// TestAuthorizedKeyAccess runs the controller as the authority's
+// ServiceAccount under config/masque's RBAC and status admission policy. A
+// VPC in a namespace without the authority's tenant binding yields no
+// grant, and only the authority may write the resource's status.
+func TestAuthorizedKeyAccess(t *testing.T) {
+	f := startKeyFixture(t)
+	ctx := context.Background()
+	f.applyManifest("rbac.yaml")
+	f.applyManifest("authorized-key-status-policy.yaml")
+	key := publicHex(vectorKey())
+	resource := authorizedKey("key", "", key)
+	f.create(resource)
+
+	t.Run("only the authority writes status", func(t *testing.T) {
+		eventually(t, "status write by a cluster admin", func() error {
+			probe := resource.DeepCopy()
+			probe.Status.ObservedGeneration = 7
+			err := f.admin.Status().Update(ctx, probe, client.DryRunAll)
+			if err != nil && strings.Contains(err.Error(), "only the MASQUE grant authority writes authorized key status") {
+				return nil
+			}
+			return fmt.Errorf("want the admission policy's denial, got %w", err)
+		})
+		f.create(&rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: "writer"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "masque-authorized-key-writer"},
+			Subjects:   []rbacv1.Subject{{APIGroup: rbacv1.GroupName, Kind: "User", Name: "writer"}},
+		})
+		writer := f.as("writer")
+		eventually(t, "spec write by the writer", func() error {
+			probe := resource.DeepCopy()
+			probe.Spec.Routes = []string{changedRoute}
+			return writer.Update(ctx, probe, client.DryRunAll)
+		})
+		probe := resource.DeepCopy()
+		probe.Status.ObservedGeneration = 7
+		if err := writer.Status().Update(ctx, probe); err == nil {
+			t.Fatal("the writer wrote status")
+		}
+	})
+
+	authority := f.as(authorityUser)
+	f.ctl.Client = authority
+	t.Run("an unbound tenant namespace yields no grant", func(t *testing.T) {
+		// Wait for the authority's own Role, so the refusal below is the
+		// tenant namespace's.
+		eventually(t, "the authority's Role", func() error {
+			return authority.List(ctx, &galacticv1alpha1.MASQUEAuthorizedKeyList{}, client.InNamespace(testNS))
+		})
+		err := f.ctl.Sync(ctx)
+		if !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), `"vpcs"`) ||
+			!strings.Contains(err.Error(), `namespace "`+tenantNS+`"`) {
+			t.Fatalf("Sync without a tenant binding = %v, want the VPC read forbidden", err)
+		}
+		if records := f.keyRecords(); len(records) != 0 {
+			t.Fatalf("records without a tenant binding: %v", records)
+		}
+		var cur galacticv1alpha1.MASQUEAuthorizedKey
+		if err := f.admin.Get(ctx, client.ObjectKeyFromObject(resource), &cur); err != nil {
+			t.Fatal(err)
+		}
+		if meta.IsStatusConditionTrue(cur.Status.Conditions, galacticv1alpha1.MASQUEAuthorizedKeyReadyCondition) ||
+			cur.Status.Prefix != "" {
+			t.Fatalf("status without a tenant binding %+v", cur.Status)
+		}
+	})
+	t.Run("the tenant binding admits it and the authority writes status", func(t *testing.T) {
+		f.create(&rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: "masque-authority-tenant"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "masque-authority-tenant"},
+			Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: testNS, Name: "masque-authority"}},
+		})
+		eventually(t, "Sync with a tenant binding", func() error { return f.ctl.Sync(ctx) })
+		f.wantReason(resource, ReasonAuthorized)
+		if records := f.keyRecords(); len(records) != 1 || records[0].PublicKey != key {
+			t.Fatalf("records with a tenant binding: %+v", records)
+		}
+	})
+}
+
+// keyRecords returns the key-bound records of the authority namespace.
+func (f *keyFixture) keyRecords() []*Record {
+	f.t.Helper()
+	var secrets corev1.SecretList
+	if err := f.admin.List(context.Background(), &secrets, client.InNamespace(testNS),
+		client.MatchingLabels{LabelGrant: yes}); err != nil {
+		f.t.Fatal(err)
+	}
+	var out []*Record
+	for i := range secrets.Items {
+		if r, err := decodeRecord(&secrets.Items[i]); err == nil && r.PublicKey != "" {
+			out = append(out, r)
+		}
+	}
+	return out
+}

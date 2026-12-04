@@ -152,6 +152,9 @@ func (g Grants) Rotate(ctx context.Context, connector string, lifetime time.Dura
 	var out Issued
 	var vpcUID, cell string
 	err = g.update(ctx, connector, func(r *Record) error {
+		if r.PublicKey != "" {
+			return errors.New("a key-bound grant has no credential to rotate")
+		}
 		if !r.Enabled {
 			return errors.New("connector is disabled")
 		}

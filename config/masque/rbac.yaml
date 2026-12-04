@@ -1,6 +1,7 @@
 # The grant authority's permissions, as docs/edge/masque-authority.md lists
 # them. It reads and writes its grant records (Secrets) and allocation
-# ledgers (ConfigMaps) in its own namespace, reviews the provider pods'
+# ledgers (ConfigMaps) in its own namespace, turns MASQUEAuthorizedKeys into
+# grant records and reports their status, reviews the provider pods'
 # tokens, and lists every EdgeService for its revocation sweep.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -9,11 +10,31 @@ metadata:
   namespace: masque-system
 rules:
   - apiGroups: [galactic.datumapis.com]
-    resources: [masqueendpoints]
+    resources: [masqueendpoints, masqueauthorizedkeys]
     verbs: [get, list, watch]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [masqueauthorizedkeys/status]
+    verbs: [get, update, patch]
   - apiGroups: [""]
     resources: [secrets, configmaps]
     verbs: [get, list, create, update]
+  # Removing the grant record of a disabled or deleted authorized key.
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [delete]
+---
+# Authorizing public keys on MASQUE endpoints. Nothing binds it here: an
+# operator binds it to the writer that manages MASQUEAuthorizedKeys. It
+# grants no status writes; the authority owns status.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: masque-authorized-key-writer
+  namespace: masque-system
+rules:
+  - apiGroups: [galactic.datumapis.com]
+    resources: [masqueauthorizedkeys]
+    verbs: [get, list, watch, create, update, patch, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

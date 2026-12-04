@@ -69,6 +69,9 @@ func (c *Client) Authorize(ctx context.Context, credential, vpc string) (masque.
 	}
 	req := AuthorizeRequest{Credential: credential, VPC: vpc, Nonce: rand.Text(), Issued: now(),
 		EndpointRef: connectip.EndpointFromContext(ctx)}
+	if isKeyToken(credential) {
+		req.Authority = connectip.RequestHostFromContext(ctx)
+	}
 	var g Grant
 	var err error
 	for range authorizeAttempts {
