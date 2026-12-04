@@ -81,4 +81,12 @@ func TestLegacyCoexistenceRequiresExplicitAuthority(t *testing.T) {
 	if err := options.validate(); err != nil {
 		t.Fatal(err)
 	}
+	options.authority, options.legacyServerName = "192.0.2.10", "legacy.example.test"
+	if err := options.validate(); err != nil {
+		t.Fatal(err)
+	}
+	options.legacyCoexistence = false
+	if err := options.validate(); err == nil {
+		t.Fatal("legacy server name without coexistence allowed")
+	}
 }

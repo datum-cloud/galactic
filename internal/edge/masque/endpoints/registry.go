@@ -50,24 +50,39 @@ func NewRegistry() *Registry {
 	return &Registry{entries: map[string]*entry{}, now: time.Now}
 }
 
-func NewRegistryWithLegacy(authority string,
+// NewRegistryWithLegacy also serves one legacy authority with the file
+// certificate. serverName is the TLS name legacy clients send and the
+// certificate must cover; when empty it is the authority's host, which then
+// must be a DNS hostname. A separate serverName lets the authority be an IP
+// address, which clients cannot send as SNI or match against a DNS-only
+// certificate.
+func NewRegistryWithLegacy(authority, serverName string,
 	certificateSource func(*tls.ClientHelloInfo) (*tls.Certificate, error)) (*Registry, error) {
-	hostname := authority
+	host := authority
 	if strings.Contains(authority, ":") {
 		var port string
 		var err error
-		hostname, port, err = net.SplitHostPort(authority)
+		host, port, err = net.SplitHostPort(authority)
 		if err != nil {
-			return nil, errors.New("legacy authority must be a DNS hostname with optional port")
+			return nil, errors.New("legacy authority must be a hostname or IPv4 address with optional port")
 		}
 		portNumber, err := strconv.Atoi(port)
 		if err != nil || portNumber < 1 || portNumber > 65535 {
 			return nil, errors.New("invalid legacy authority port")
 		}
 	}
-	if hostname != strings.ToLower(hostname) || len(validation.IsDNS1123Subdomain(hostname)) != 0 ||
-		!strings.Contains(hostname, ".") || certificateSource == nil {
-		return nil, errors.New("legacy authority requires a canonical DNS hostname and certificate source")
+	canonical := func(name string) bool {
+		return name == strings.ToLower(name) && len(validation.IsDNS1123Subdomain(name)) == 0 &&
+			strings.Contains(name, ".") && net.ParseIP(name) == nil
+	}
+	hostname := serverName
+	if hostname == "" {
+		hostname = host
+	} else if !canonical(host) && net.ParseIP(host).To4() == nil {
+		return nil, errors.New("legacy authority must be a hostname or IPv4 address with optional port")
+	}
+	if !canonical(hostname) || certificateSource == nil {
+		return nil, errors.New("legacy authority requires a canonical DNS server name and certificate source")
 	}
 	registry := NewRegistry()
 	registry.legacyAuthority, registry.legacyHostname, registry.legacyCertificate = authority, hostname, certificateSource

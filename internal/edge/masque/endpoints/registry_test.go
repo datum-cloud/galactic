@@ -435,11 +435,11 @@ func TestLegacyRegistryIsNotAFallback(t *testing.T) {
 	source := func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &pair, nil }
 	for _, invalid := range []string{"", "Legacy.connect.example", "legacy.connect.example.",
 		"legacy.connect.example:0", "legacy.connect.example:wrong", "https://legacy.connect.example"} {
-		if _, err := NewRegistryWithLegacy(invalid, source); err == nil {
+		if _, err := NewRegistryWithLegacy(invalid, "", source); err == nil {
 			t.Fatalf("accepted %q", invalid)
 		}
 	}
-	registry, err := NewRegistryWithLegacy(legacy.Spec.Hostname+":8443", source)
+	registry, err := NewRegistryWithLegacy(legacy.Spec.Hostname+":8443", "", source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -704,5 +704,70 @@ func TestIndependentProvidersInOneControlPlane(t *testing.T) {
 	}
 	if _, ok := other.Registry.Current(second.Spec.Hostname); !ok {
 		t.Fatal("another provider's endpoint was removed")
+	}
+}
+
+// A cell whose public listener is reached by IP address keeps its legacy
+// clients: they send the IP as :authority and the certificate's DNS name as
+// SNI. Managed hostnames stay strict.
+func TestLegacyRegistryServesIPAuthorityUnderServerName(t *testing.T) {
+	legacy, secret := testEndpoint(t, "legacy", time.Now().Add(time.Hour))
+	pair, err := tls.X509KeyPair(secret.Data[corev1.TLSCertKey], secret.Data[corev1.TLSPrivateKeyKey])
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &pair, nil }
+	name := legacy.Spec.Hostname
+	const address = "192.0.2.10"
+	for _, invalid := range [][2]string{
+		{address, ""}, {address + ":8443", ""}, {address, address},
+		{address, "UPPER.connect.example"}, {address, "other.connect.example"},
+		{address + ":0", name}, {"2001:db8::10", name}, {"not a host", name},
+	} {
+		if _, err := NewRegistryWithLegacy(invalid[0], invalid[1], source); err == nil {
+			t.Fatalf("accepted authority %q with server name %q", invalid[0], invalid[1])
+		}
+	}
+	for _, authority := range []string{address, address + ":8443"} {
+		registry, err := NewRegistryWithLegacy(authority, name, source)
+		if err != nil {
+			t.Fatal(authority, err)
+		}
+		if err := registry.Apply(legacy, secret); err == nil {
+			t.Fatal("managed registration claimed the legacy server name")
+		}
+		if _, err := registry.GetCertificate(&tls.ClientHelloInfo{ServerName: name}); err != nil {
+			t.Fatal("legacy server name got no certificate", err)
+		}
+		for _, sni := range []string{"", address, "unknown.connect.example"} {
+			if _, err := registry.GetCertificate(&tls.ClientHelloInfo{ServerName: sni}); err == nil {
+				t.Fatalf("legacy certificate served for SNI %q", sni)
+			}
+		}
+		for _, attempt := range []struct {
+			host, sni string
+			allowed   bool
+		}{
+			{authority, name, true},
+			{authority, "", false},
+			{authority, "unknown.connect.example", false},
+			{name, name, false},
+			{"192.0.2.11", name, false},
+		} {
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodConnect,
+				"https://"+attempt.host+connectip.TemplatePath, nil)
+			request.Host = attempt.host
+			request.TLS = &tls.ConnectionState{ServerName: attempt.sni}
+			ctx, release, err := registry.Resolve(request)
+			if (err == nil) != attempt.allowed {
+				t.Fatalf("authority %q: host %q with SNI %q allowed=%v", authority, attempt.host, attempt.sni, err == nil)
+			}
+			if err == nil {
+				if connectip.EndpointFromContext(ctx) != nil {
+					t.Fatal("legacy request acquired managed identity")
+				}
+				release()
+			}
+		}
 	}
 }

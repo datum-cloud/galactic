@@ -109,6 +109,11 @@ Explicit `--legacy-coexistence` requires `--managed-endpoints` and the existing
 The same provider and shared listeners then serve both paths without additional
 capacity or per-gateway deployments.
 
+When legacy clients reach the listener by IP address, the `--authority` is that
+address and clients send the file certificate's DNS name as SNI. Set
+`--legacy-server-name` to that DNS name. Without it the authority must be a DNS
+hostname the file certificate covers.
+
 Only the exact configured legacy HTTP authority (including any explicit port)
 with its matching lowercase DNS SNI can use the legacy path. Its file certificate
 must be available, valid and cover that hostname; it is reloaded on change.
