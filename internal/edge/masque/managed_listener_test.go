@@ -137,7 +137,7 @@ func testManagedPublicListener(t *testing.T, address string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	registry, err := endpoints.NewRegistryWithLegacy(legacy.Spec.Hostname,
+	registry, err := endpoints.NewRegistryWithLegacy(legacy.Spec.Hostname, "",
 		func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &legacyPair, nil })
 	if err != nil {
 		t.Fatal(err)

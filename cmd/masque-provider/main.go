@@ -44,6 +44,7 @@ func main() {
 type options struct {
 	managedEndpoints                       bool
 	legacyCoexistence                      bool
+	legacyServerName                       string
 	provider, authority, listen, listenTCP string
 	healthListen, listenerService          string
 	certFile, keyFile                      string
@@ -73,6 +74,8 @@ func newRootCommand() *cobra.Command {
 		"Serve cell-local MASQUEEndpoint registrations on shared listeners")
 	f.BoolVar(&o.legacyCoexistence, "legacy-coexistence", false,
 		"Also serve only the configured legacy authority using the file certificate; requires managed-endpoints")
+	f.StringVar(&o.legacyServerName, "legacy-server-name", "",
+		"TLS server name legacy clients send, when it differs from the --authority host; required when --authority is an IP address")
 	f.StringVar(&o.provider, "provider", "", "EdgeProvider this pod runs as (required)")
 	f.StringVar(&o.authority, "authority", "",
 		"host[:port] clients send as :authority, the public listener's hostname when --listener-service is set (required)")
@@ -97,6 +100,8 @@ func (o *options) validate() error {
 	switch {
 	case o.legacyCoexistence && (!o.managedEndpoints || o.authority == ""):
 		return errors.New("--legacy-coexistence requires --managed-endpoints and --authority")
+	case o.legacyServerName != "" && !o.legacyCoexistence:
+		return errors.New("--legacy-server-name requires --legacy-coexistence")
 	case o.provider == "" || !o.managedEndpoints && o.authority == "":
 		return errors.New("--provider and --authority are required")
 	case !strings.HasPrefix(o.authorityURL, "https://"):
@@ -132,6 +137,7 @@ func run(parent context.Context, o *options) error {
 	return service.Run(ctx, service.Config{
 		ManagedEndpoints:  o.managedEndpoints,
 		LegacyCoexistence: o.legacyCoexistence,
+		LegacyServerName:  o.legacyServerName,
 		Client:            c, Provider: o.provider, Authority: o.authority, Listen: o.listen, ListenTCP: o.listenTCP,
 		HealthListen: o.healthListen, ListenerService: o.listenerService,
 		Pod: pod, GetCertificate: certs.GetCertificate,

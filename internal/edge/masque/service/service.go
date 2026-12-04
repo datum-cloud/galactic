@@ -61,6 +61,9 @@ const listenerStopTimeout = 5*time.Second + listenerStopDelay
 type Config struct {
 	ManagedEndpoints  bool
 	LegacyCoexistence bool
+	// LegacyServerName is the TLS name legacy clients send when it differs
+	// from the authority host, as it must when the authority is an IP address.
+	LegacyServerName string
 	// Client reaches the cell's API server as the pod's ServiceAccount.
 	Client client.Client
 	// Provider is the EdgeProvider this pod runs as.
@@ -101,6 +104,8 @@ func validateConfig(cfg Config) error {
 	switch {
 	case cfg.LegacyCoexistence && (!cfg.ManagedEndpoints || cfg.Authority == "" || cfg.GetCertificate == nil):
 		return errors.New("legacy coexistence requires managed endpoints, authority and file certificate")
+	case cfg.LegacyServerName != "" && !cfg.LegacyCoexistence:
+		return errors.New("legacy server name requires legacy coexistence")
 	case cfg.Client == nil || cfg.Authorizer == nil || !cfg.ManagedEndpoints && cfg.GetCertificate == nil:
 		return errors.New("client, authorizer and certificate source are required")
 	case cfg.Listen == "":
@@ -156,7 +161,7 @@ func Run(ctx context.Context, cfg Config) error {
 	if cfg.ManagedEndpoints {
 		registry := endpoints.NewRegistry()
 		if cfg.LegacyCoexistence {
-			registry, err = endpoints.NewRegistryWithLegacy(cfg.Authority, cfg.GetCertificate)
+			registry, err = endpoints.NewRegistryWithLegacy(cfg.Authority, cfg.LegacyServerName, cfg.GetCertificate)
 			if err != nil {
 				return err
 			}

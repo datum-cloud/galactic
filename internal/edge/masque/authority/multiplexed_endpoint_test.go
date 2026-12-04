@@ -315,7 +315,7 @@ func TestLegacyManagedCoexistenceAuthority(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			registry, err := endpoints.NewRegistryWithLegacy(legacyEndpoint.Spec.Hostname,
+			registry, err := endpoints.NewRegistryWithLegacy(legacyEndpoint.Spec.Hostname, "",
 				func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return &legacyCertificate, nil })
 			if err != nil {
 				t.Fatal(err)
