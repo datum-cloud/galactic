@@ -95,6 +95,7 @@ the fabric-api gateway are Deployments, scraped per pod.
 | MASQUE connector        | `masque-provider`                                         | `galactic_connectip_*`, `galactic_masque_*`                   | 9188           | `masque-provider`                        |
 | MASQUE grant authority  | `masque-authority serve`                                  | `galactic_masque_authority_*`                                 | 9188           | `masque-authority`                       |
 | Tailnet control         | `tailnet-control serve`                                   | `galactic_tailnet_control_*`                                  | 9189           | not packaged yet                         |
+| Tailnet provider        | `tailnet-provider`                                        | `galactic_tailnet_provider_*`                                 | 9190           | not packaged yet                         |
 
 `config/monitoring/` ships PodMonitors for `galactic-cni`,
 `galactic-router`, `fabric-router` (including the opt-in fabric-api

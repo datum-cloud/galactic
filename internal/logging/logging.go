@@ -63,6 +63,7 @@ var Binaries = []string{
 	"masque-authority",
 	"masque-provider",
 	"tailnet-control",
+	"tailnet-provider",
 }
 
 // Options holds the --log-level value and controller-runtime's standard zap

@@ -5,7 +5,7 @@ A tailnet lets a stock Tailscale client join one VPC. Each device gets an IPv6 `
 - `tailnet-control`, the Tailscale coordination server;
 - `tailnet-provider`, an Edge provider using `PacketAccess`, `PrefixReachability` and `PublicListener`.
 
-Status: the resources, the address allocator, the `EdgeService` derivation and the control server exist (`api/v1alpha1/tailnet_types.go`, `internal/edge/tailnet`, `internal/edge/tailnet/control`, `cmd/tailnet-control`). The provider data path, slot listeners and packaging are not built yet. This page is the design they implement.
+Status: the resources, the address allocator, the `EdgeService` derivation, the control server and the provider data path exist (`api/v1alpha1/tailnet_types.go`, `internal/edge/tailnet`, `internal/edge/tailnet/control`, `internal/edge/tailnet/datapath`, `internal/edge/tailnet/edgeprovider`, `cmd/tailnet-control`, `cmd/tailnet-provider`). Slot listeners and packaging are not built yet. This page is the design they implement.
 
 ## Resources and writers
 
@@ -52,12 +52,13 @@ A tailnet uses its first 64 shards, each with 1024 slots:
 - `vpcRef`: the tailnet's;
 - `capabilities`: `PacketAccess` and `PrefixReachability`;
 - `prefixes`: the 64 shards;
+- `clientPool`: the last `/96` of the device prefix, which no shard uses, for the provider's `PacketAccess` attachments;
 - `trafficPolicy`: copied from the tailnet;
 - an owner reference to the `Tailnet`, so deleting the tailnet deletes the grant.
 
-`UpdateEdgeService` copies only the traffic policy onto an existing service. The provider, VPC, capabilities and prefixes stay as first issued.
+`UpdateEdgeService` copies the traffic policy onto an existing service, and adds the client pool to one issued without it. The API fixes a pool once set. The provider, VPC, capabilities and prefixes stay as first issued.
 
-The derived service sets no `clientPool`. The provider's own `PacketAccess` attachments need one. The [data path Task](https://github.com/datum-cloud/galactic/issues/1609) adds it, before any attachment exists, so adding it revokes nothing. The per-slot ingress `EdgeService` behind each listener is separate, and belongs to the [slot listener Task](https://github.com/datum-cloud/galactic/issues/1610).
+The per-slot ingress `EdgeService` behind each listener is separate, and belongs to the [slot listener Task](https://github.com/datum-cloud/galactic/issues/1610).
 
 ## Revocation
 
@@ -130,6 +131,55 @@ Device and key state is in the API. Live session state is in memory: disco keys,
 | `galactic_tailnet_control_map_streams`         | gauge   | none                     | Map long-polls held open                                         |
 
 `outcome` is `ok`, `refused` (a request the client may not make) or `failed` (an API error; the client retries).
+
+## Provider
+
+`tailnet-provider` runs one Edge provider instance per pod, following the [provider contract](provider-contract.md):
+
+1. It registers the pod's `EdgeInstance` and holds its lease.
+2. For each `EdgeService` of its provider that a `Tailnet` controls, it requests one `PacketAccess` attachment.
+3. Once galactic-edge programs an attachment, it starts one WireGuard engine on the attachment's packet device.
+4. It claims the `EdgeRoute` of each shard assigned to its slot.
+
+On `SIGTERM` it stops forwarding, then releases its routes, deletes its attachments and releases its lease.
+
+### Shards and slots
+
+The provider runs as a StatefulSet. Pod `i` of `N` (`--slot`, taken from the pod name by default, and `--slots`) claims shard `j` of every tailnet when `j mod N = i`. It claims only shards in use: those in which the tailnet has issued an address.
+
+### Engines
+
+Each attachment's engine is a `tsnet` server from the pinned `tailscale.com`, running over a filtering TUN device on the attachment's packet device.
+
+- **Registration.** The engine registers with `tailnet-control` as the tailnet's provider node, with the auth key `provider:<namespace>/<tailnet>:<token>`. The token is the pod's projected ServiceAccount token for `tailnet-control` (`--control-token`).
+- **Isolation.** The engine keeps its node state in memory, so each attachment is its own node, with its own keys and peers. A restarted engine is a new node.
+- **Routes.** The engine advertises the tailnet's destinations, so its packet filter admits traffic to them.
+- **No uploads.** The engine never uploads logs to Tailscale.
+
+### Forwarding checks
+
+The control server gives each device peer AllowedIPs of exactly its `/128`. The engine therefore drops a packet whose source is not the sending device's address, before the filter sees it.
+
+The filter forwards a packet from a device into the VPC only while all of these hold:
+
+- the instance holds its lease, up to the lease's deadline;
+- the device is in the current netmap, and is an enabled, unexpired `TailnetDevice` of this tailnet object in a shard whose route core accepted for this attachment;
+- the device's lease has not lapsed;
+- the destination is in the device's `allowedDestinations` that the tailnet still lists.
+
+A packet from the VPC goes to the engine only when its destination is such a device. Everything else is dropped and counted.
+
+A device's lease is 10 minutes (`--device-lease`). A netmap that newly lists the device starts it. While the map stream is up, keep-alives included, every reconcile renews the leases of the listed devices. A device that leaves the netmap stops at once. If the stream stays down, the devices it listed stop when their leases lapse, and no new device is admitted until it is back.
+
+### Provider metrics
+
+`tailnet-provider` serves `/healthz`, `/readyz` and `/metrics` on `--health-listen` (port 9190).
+
+| Metric                                            | Type    | Labels               | Meaning                                                                                                |
+| ------------------------------------------------- | ------- | -------------------- | ------------------------------------------------------------------------------------------------------ |
+| `galactic_tailnet_provider_dropped_packets_total` | counter | `direction`,`reason` | Packets dropped between a device (`to_vpc`) or the VPC (`to_devices`) and the packet device, by reason |
+
+`reason` is one of `not_forwarding`, `malformed`, `unknown_device`, `device_lease_expired` and `destination_not_allowed` (`to_vpc` only).
 
 ## Bounds the later Tasks enforce
 
