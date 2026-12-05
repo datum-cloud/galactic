@@ -18,11 +18,19 @@ import (
 func DetachEgress(ifaceName string) error {
 	return withInterfaceLockFn(ifaceName, func() error {
 		return errors.Join(
-			detachOne(ifaceName, serviceEgressFilterName, netlink.HANDLE_MIN_INGRESS),
-			detachOne(ifaceName, egressFilterName, netlink.HANDLE_MIN_INGRESS),
-			detachOne(ifaceName, tpDeliverFilterName, netlink.HANDLE_MIN_EGRESS),
+			detachEgressFilter(ifaceName, serviceEgressFilterName, netlink.HANDLE_MIN_INGRESS),
+			detachEgressFilter(ifaceName, egressFilterName, netlink.HANDLE_MIN_INGRESS),
+			detachEgressFilter(ifaceName, tpDeliverFilterName, netlink.HANDLE_MIN_EGRESS),
 		)
 	})
+}
+
+// detachEgressFilter removes one filter of the egress datapath from name's tc
+// hook at parent through detachFilter, and reports the attempt to the detach
+// hook as every detach path does.
+func detachEgressFilter(name, tcFilterName string, parent uint32) (err error) {
+	defer func() { detachHook(name, err) }()
+	return detachFilter(name, tcFilterName, parent)
 }
 
 // HasAnyEgress reports whether ifaceName carries any part of the egress
