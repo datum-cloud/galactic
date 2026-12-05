@@ -30,6 +30,7 @@ const (
 	tailnetDestination     = "2001:db8:7::/64"
 	errDevicePrefix        = "masked IPv6 /80"
 	errDeviceAddress       = "IPv6 address in canonical form"
+	errUsedAtSet           = "usedAt cannot be cleared or changed once set"
 )
 
 func tailnet(name string) *galacticv1alpha1.Tailnet {
@@ -248,7 +249,8 @@ func TestTailnetDeviceSchema(t *testing.T) {
 	runSchemaCases(t, c, "device", tailnetDevice, creates, updates)
 }
 
-// TestTailnetAuthKeySchema covers the digest form and the immutable fields.
+// TestTailnetAuthKeySchema covers the digest form, the immutable fields and
+// the used mark that cannot be cleared.
 func TestTailnetAuthKeySchema(t *testing.T) {
 	c, _ := startAPIServer(t)
 	type key = *galacticv1alpha1.TailnetAuthKey
@@ -285,7 +287,17 @@ func TestTailnetAuthKeySchema(t *testing.T) {
 			t.Fatal(err)
 		}
 		if got.Status.UsedAt == nil {
-			t.Error("usedAt not stored")
+			t.Fatal("usedAt not stored")
 		}
+
+		// A used single-use key stays used, whoever writes the status.
+		used := *got.Status.UsedAt
+		got.Status.UsedAt = nil
+		checkWrite(t, "status update", c.Status().Update(ctx, &got), errUsedAtSet)
+		later := metav1.NewTime(used.Add(time.Hour))
+		got.Status.UsedAt = &later
+		checkWrite(t, "status update", c.Status().Update(ctx, &got), errUsedAtSet)
+		got.Status.UsedAt = &used
+		checkWrite(t, "status update", c.Status().Update(ctx, &got), "")
 	})
 }
