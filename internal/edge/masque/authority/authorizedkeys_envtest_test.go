@@ -39,6 +39,10 @@ import (
 // providerUser is the user providerSA's tokens authenticate as.
 const providerUser = "system:serviceaccount:edge:masque"
 
+// gatewayAuthority is the authority a client's request to the fixture's
+// endpoint names.
+const gatewayAuthority = "gateway.example.com:443"
+
 // keyFixture is a fixture with a served MASQUEEndpoint and an
 // AuthorizedKeyController on the fixture's clock.
 type keyFixture struct {
@@ -112,7 +116,7 @@ func TestAuthorizedKeySession(t *testing.T) { //nolint:gocyclo // one ordered sc
 	}
 	authorize := func(nonce string) (Grant, error) {
 		req := f.req(newToken(t, key, f.clock()), vpcSelector, nonce)
-		req.Authority, req.EndpointRef = "gateway.example.com:443", f.endpointRef
+		req.Authority, req.EndpointRef = gatewayAuthority, f.endpointRef
 		return f.auth.Authorize(ctx, podA, req)
 	}
 	g, err := authorize("nonceK0000000001")
@@ -278,7 +282,7 @@ func TestAuthorizedKeyOverHTTPS(t *testing.T) {
 	if _, err := c.Authorize(ctx, token, vpcSelector); !errors.Is(err, connectip.ErrUnauthenticated) {
 		t.Fatalf("token without a request host = %v", err)
 	}
-	g, err := c.Authorize(connectip.WithRequestHost(ctx, "gateway.example.com:443"), token, vpcSelector)
+	g, err := c.Authorize(connectip.WithRequestHost(ctx, gatewayAuthority), token, vpcSelector)
 	if err != nil || g.Prefix.Bits() != 96 || g.EndpointRef == nil || *g.EndpointRef != *f.endpointRef {
 		t.Fatalf("Authorize = %+v, %v", g, err)
 	}
@@ -452,7 +456,7 @@ func TestAssignedRangesSession(t *testing.T) {
 	f.sync()
 	f.wantReason(resource, ReasonAuthorized)
 	req := f.req(newToken(t, key, f.clock()), vpcSelector, "nonceA0000000001")
-	req.Authority, req.EndpointRef = "gateway.example.com:443", f.endpointRef
+	req.Authority, req.EndpointRef = gatewayAuthority, f.endpointRef
 	g, err := f.auth.Authorize(ctx, podID(testPodA), req)
 	if err != nil {
 		t.Fatal(err)
@@ -465,8 +469,64 @@ func TestAssignedRangesSession(t *testing.T) {
 	if _, err := f.auth.Refresh(ctx, podID(testPodA), g.Authorization, g.Revision, g.Service); err != nil {
 		t.Fatalf("Refresh = %v", err)
 	}
-	half := assign(authorizedKey("half", "", publicHex(seededKey(11))), assignedPrefix, "")
-	if err := f.admin.Create(ctx, half); err == nil {
-		t.Fatal("the API accepted a prefix without a clientPool")
+	for name, half := range map[string]*galacticv1alpha1.MASQUEAuthorizedKey{
+		"a prefix without a clientPool": assign(authorizedKey("half", "", publicHex(seededKey(11))), assignedPrefix, ""),
+		"a clientPool without a prefix": assign(authorizedKey("half", "", publicHex(seededKey(11))), "", assignedPool),
+	} {
+		if err := f.admin.Create(ctx, half); err == nil {
+			t.Fatalf("the API accepted %s", name)
+		}
 	}
+	for name, clear := range map[string]func(*galacticv1alpha1.MASQUEAuthorizedKey){
+		"the clientPool": func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.ClientPool = "" },
+		"the prefix":     func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Prefix = "" },
+	} {
+		var cur galacticv1alpha1.MASQUEAuthorizedKey
+		if err := f.admin.Get(ctx, client.ObjectKeyFromObject(resource), &cur); err != nil {
+			t.Fatal(err)
+		}
+		clear(&cur)
+		if err := f.admin.Update(ctx, &cur); err == nil {
+			t.Fatalf("the API accepted an update clearing only %s", name)
+		}
+	}
+
+	t.Run("freed ranges wait for the session that carried them", func(t *testing.T) {
+		if err := f.admin.Delete(ctx, resource); err != nil {
+			t.Fatal(err)
+		}
+		next := seededKey(12)
+		// The same pool behind another /96: core refuses overlapping
+		// granted prefixes, so only the authority keeps the pools apart.
+		heir := assign(authorizedKey("heir", "", publicHex(next)), freePrefix, assignedPool)
+		f.create(heir)
+		f.sync()
+		f.wantReason(heir, ReasonAuthorized)
+		again := func(nonce string) error {
+			req := f.req(newToken(t, next, f.clock()), vpcSelector, nonce)
+			req.Authority, req.EndpointRef = gatewayAuthority, f.endpointRef
+			_, err := f.auth.Authorize(ctx, podID(testPodB), req)
+			return err
+		}
+		var retry *connectip.RetryAfterError
+		if err := again("nonceB0000000001"); !errors.Is(err, connectip.ErrReleasePending) || !errors.As(err, &retry) {
+			t.Fatalf("Authorize over a live session's pool = %v, want ErrReleasePending", err)
+		}
+		if s := f.service(g); s == nil || retired(s) {
+			t.Fatalf("the earlier session was touched: %+v", s)
+		}
+		if err := f.auth.Sweep(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := again("nonceB0000000002"); !errors.Is(err, connectip.ErrReleasePending) {
+			t.Fatalf("Authorize while the retired session is kept = %v, want ErrReleasePending", err)
+		}
+		f.advance(RetryWindow + maxCallerSkew + time.Second)
+		if err := f.auth.Sweep(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := again("nonceB0000000003"); err != nil {
+			t.Fatalf("Authorize once the earlier session is gone = %v", err)
+		}
+	})
 }

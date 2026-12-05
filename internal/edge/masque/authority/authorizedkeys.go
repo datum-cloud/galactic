@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -167,10 +168,9 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 			held.live[string(keys.Items[i].UID)] = true
 		}
 	}
-	var err error
-	if held.ledgers, err = c.vpcLedgers(ctx); err != nil {
-		return err
-	}
+	// A failed read stops assigned keys from being authorized anew, not the
+	// rest of the sync: records nothing needs are still deleted.
+	held.ledgers, held.unread, held.err = c.vpcLedgers(ctx)
 	// A record's owner is reconciled before any other resource naming the
 	// same key, endpoint and VPC, so the others see whether the owner kept it: a
 	// record is kept for a rival only while its owner is present, enabled
@@ -349,6 +349,9 @@ func (c *AuthorizedKeyController) ranges(ctx context.Context, key *galacticv1alp
 		}
 		return e.Prefix, nil
 	}
+	if held.err != nil {
+		return netip.Prefix{}, transient(held.err)
+	}
 	if holder := held.holder(r, name, records); holder != "" {
 		out := refused(ReasonPrefixConflict, "the assigned ranges overlap those of "+holder)
 		if existing != nil && existing.Owner == string(key.UID) && !moved {
@@ -395,31 +398,42 @@ func sameAssignment(a, b *Assignment) bool {
 
 // heldRanges is what one Sync knows to hold ranges besides the records it
 // reconciles: the ledgers of the namespace, the key-bound records of other
-// cells, and the UIDs of the keys that are present and enabled.
+// cells, and the UIDs of the keys that are present and enabled. unread names
+// the ledger ConfigMaps that do not decode, whose ranges are unknown, and err
+// is set when the ledgers could not be listed at all.
 type heldRanges struct {
 	ledgers []Ledger
+	unread  []string
 	foreign []*Record
 	live    map[string]bool
+	err     error
 }
 
-// vpcLedgers reads every ledger of the namespace. One that does not decode
-// is logged and skipped, so it cannot stop keys of other VPCs.
-func (c *AuthorizedKeyController) vpcLedgers(ctx context.Context) ([]Ledger, error) {
+// vpcLedgers reads every ledger of the namespace, and names the ConfigMaps
+// that do not decode. Such a ledger stops the assigned keys of the VPC its
+// name carries, and no key of another VPC.
+func (c *AuthorizedKeyController) vpcLedgers(ctx context.Context) ([]Ledger, []string, error) {
 	var list corev1.ConfigMapList
 	if err := c.Client.List(ctx, &list, client.InNamespace(c.Namespace),
 		client.MatchingLabels{LabelLedger: yes}); err != nil {
-		return nil, fmt.Errorf("list ledgers: %w", err)
+		return nil, nil, fmt.Errorf("list ledgers: %w", err)
 	}
 	out := make([]Ledger, 0, len(list.Items))
+	var unread []string
 	for i := range list.Items {
 		var l Ledger
-		if err := json.Unmarshal([]byte(list.Items[i].Data[ledgerKey]), &l); err != nil {
-			c.log().Warn("skipping malformed ledger", "configMap", list.Items[i].Name, "error", err)
+		err := json.Unmarshal([]byte(list.Items[i].Data[ledgerKey]), &l)
+		if err == nil && (!l.Connectors.IsValid() || !l.Pools.IsValid()) {
+			err = errors.New("the ledger has no ranges")
+		}
+		if err != nil {
+			c.log().Warn("malformed ledger", "configMap", list.Items[i].Name, "error", err)
+			unread = append(unread, list.Items[i].Name)
 			continue
 		}
 		out = append(out, l)
 	}
-	return out, nil
+	return out, unread, nil
 }
 
 // holder names what already holds a range overlapping r's assigned ranges
@@ -429,6 +443,10 @@ func (c *AuthorizedKeyController) vpcLedgers(ctx context.Context) ([]Ledger, err
 // record and a ledger of the VPC in any cell, whose ranges an authority
 // allocates from on its own, always hold theirs. Only what this namespace
 // stores is seen: across clusters the writer keeps assigned ranges unique.
+// A ledger of the VPC that does not decode holds every range, since what it
+// allocates from cannot be known. Ranges a key freed may still be carried by
+// its last session; Authority.exclusive keeps a new session off them until
+// that one is gone.
 func (h *heldRanges) holder(r *Record, name string, records map[string]*Record) string {
 	overlaps := func(o *Assignment) bool {
 		return o != nil && (o.Prefix.Overlaps(r.Assigned.Prefix) || o.Prefix.Overlaps(r.Assigned.Pool) ||
@@ -442,6 +460,11 @@ func (h *heldRanges) holder(r *Record, name string, records map[string]*Record) 
 	for _, o := range h.foreign {
 		if o.VPC.UID == r.VPC.UID && overlaps(o.Assigned) {
 			return "the key " + o.PublicKey + " holds in cell " + o.Cell
+		}
+	}
+	for _, cm := range h.unread {
+		if strings.HasPrefix(cm, LedgerName(r.VPC.UID, "")) {
+			return "the VPC's allocation ledger " + cm + ", which cannot be read"
 		}
 	}
 	for _, l := range h.ledgers {

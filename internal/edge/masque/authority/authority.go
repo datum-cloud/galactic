@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -492,6 +493,65 @@ func (a *Authority) allocation(ctx context.Context, r *Record) (Entry, error) {
 	return e, nil
 }
 
+// exclusive refuses to issue for r while another EdgeService of r's VPC
+// still carries a range overlapping e's. Assigned ranges are free for a new
+// key as soon as the key that held them is disabled, deleted or given other
+// ranges, but the session that key had lives until Sweep retires it and core
+// releases its addresses, and core refuses only overlapping granted
+// prefixes, not overlapping pools. A ledger entry is never handed to another
+// connector, so only assigned ranges are checked. issued is the service just
+// created for r, or nil before it exists; with it only an earlier service
+// (admission.Earlier) refuses, so of two created at once one stays. The
+// refusal is a connectip.RetryAfterError wrapping
+// connectip.ErrReleasePending.
+func (a *Authority) exclusive(ctx context.Context, r *Record, e Entry, issued *galacticv1alpha1.EdgeService) error {
+	if r.Assigned == nil {
+		return nil
+	}
+	var list galacticv1alpha1.EdgeServiceList
+	if err := a.Client.List(ctx, &list, client.InNamespace(r.VPC.Namespace)); err != nil {
+		return unavailable(outcomeServiceReadFailed,
+			fmt.Errorf("%w: list services of VPC %s: %w", ErrUnavailable, r.VPC.Selector(), err))
+	}
+	for i := range list.Items {
+		o := &list.Items[i]
+		if o.Spec.VPCRef.UID != r.VPC.UID || o.Labels[LabelConnector] == r.Connector ||
+			(issued != nil && (o.UID == issued.UID || !admission.Earlier(o, issued))) {
+			continue
+		}
+		if !carries(o, e.Prefix, e.Pool) {
+			continue
+		}
+		wait := a.releaseWait(o)
+		if !retired(o) && o.Spec.ValidUntil != nil {
+			wait = o.Spec.ValidUntil.Sub(a.now())
+		}
+		return &connectip.RetryAfterError{
+			After: min(max(wait, minReleaseWait), maxReleaseWait),
+			Err: unavailable(outcomePendingRelease, fmt.Errorf("%w: EdgeService %s/%s still carries ranges of connector %s: %w",
+				ErrUnavailable, o.Namespace, o.Name, r.Connector, connectip.ErrReleasePending)),
+		}
+	}
+	return nil
+}
+
+// carries reports whether one of s's granted prefixes or its client pool
+// overlaps one of ranges. A range of s that does not parse overlaps nothing.
+func carries(s *galacticv1alpha1.EdgeService, ranges ...netip.Prefix) bool {
+	for _, held := range append(slices.Clone(s.Spec.Prefixes), s.Spec.ClientPool) {
+		p, err := netip.ParsePrefix(held)
+		if err != nil {
+			continue
+		}
+		for _, q := range ranges {
+			if p.Overlaps(q) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // authorizationID derives the authorization ID of an Authorize call, so a
 // retry of it names the same EdgeService.
 func authorizationID(connector string, revision int64, pod, nonce string) string {
@@ -507,6 +567,9 @@ func ServiceName(connector string) string { return "masque-" + connector }
 // issue creates the EdgeService of a new authorization incarnation.
 func (a *Authority) issue(ctx context.Context, id admission.Identity, r *Record, e Entry, vpcID, nonce string,
 	until time.Time) (Grant, error) {
+	if err := a.exclusive(ctx, r, e, nil); err != nil {
+		return Grant{}, err
+	}
 	auth := authorizationID(r.Connector, r.Revision, id.PodUID, nonce)
 	s := &galacticv1alpha1.EdgeService{
 		ObjectMeta: metav1.ObjectMeta{
@@ -531,6 +594,15 @@ func (a *Authority) issue(ctx context.Context, id admission.Identity, r *Record,
 	if err := a.Client.Create(ctx, s); err != nil {
 		return Grant{}, unavailable(outcomeWriteFailed,
 			fmt.Errorf("%w: create EdgeService %s/%s: %w", ErrUnavailable, s.Namespace, s.Name, err))
+	}
+	// A service created since the check above, for ranges this one shares,
+	// is seen now; the later of the two gives way.
+	if err := a.exclusive(ctx, r, e, s); err != nil {
+		if rerr := a.retire(ctx, s, retireRangesInUse, ""); rerr != nil {
+			a.log().Warn("could not retire an authorization whose ranges are in use", "serviceName", s.Name,
+				"error", rerr)
+		}
+		return Grant{}, err
 	}
 	auth = receipt(s)
 	s.Annotations[AnnotationAuthorization] = auth

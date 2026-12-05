@@ -21,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/connectip"
@@ -618,6 +619,66 @@ func TestAssignedRanges(t *testing.T) { //nolint:gocyclo // one ordered scenario
 		e.wantReason(first, metav1.ConditionTrue, ReasonAuthorized)
 		if err := e.c.Delete(ctx, bad); err != nil {
 			t.Fatal(err)
+		}
+	})
+	t.Run("a malformed ledger of the key's VPC stops its assigned keys", func(t *testing.T) {
+		for name, data := range map[string]string{"undecodable": "{", "without ranges": "{}"} {
+			bad := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: LedgerName(e.vpcUID, cell2),
+				Labels: map[string]string{LabelLedger: yes}}, Data: map[string]string{ledgerKey: data}}
+			e.create(bad)
+			fresh := assign(authorizedKey("fresh", "dddddddd-0000-4000-8000-000000000006", publicHex(seededKey(16))),
+				"fd20:a1b:2c3d:20:0:b::/96", "fd20:a1b:2c3d:20:0:c::/96")
+			e.create(fresh)
+			e.sync()
+			e.wantReason(fresh, metav1.ConditionFalse, ReasonPrefixConflict)
+			if e.record(publicHex(seededKey(16))) != nil {
+				t.Fatalf("%s: a key was authorized beside an unreadable ledger of its VPC", name)
+			}
+			// The record written before the ledger broke stays.
+			e.wantReason(first, metav1.ConditionFalse, ReasonPrefixConflict)
+			if cur := e.record(key); cur == nil || cur.Revision != revision {
+				t.Fatalf("%s: record beside an unreadable ledger %+v", name, cur)
+			}
+			if err := e.c.Delete(ctx, bad); err != nil {
+				t.Fatal(err)
+			}
+			e.sync()
+			e.wantReason(fresh, metav1.ConditionTrue, ReasonAuthorized)
+			e.wantReason(first, metav1.ConditionTrue, ReasonAuthorized)
+			if err := e.c.Delete(ctx, e.read(fresh)); err != nil {
+				t.Fatal(err)
+			}
+			e.sync()
+		}
+	})
+	t.Run("a failed ledger read stops new assignments, not revocations", func(t *testing.T) {
+		gone := assign(authorizedKey("leaving", "dddddddd-0000-4000-8000-000000000005", publicHex(seededKey(17))),
+			"fd20:a1b:2c3d:20:0:d::/96", "fd20:a1b:2c3d:20:0:e::/96")
+		e.create(gone)
+		e.sync()
+		e.wantReason(gone, metav1.ConditionTrue, ReasonAuthorized)
+		if err := e.c.Delete(ctx, e.read(gone)); err != nil {
+			t.Fatal(err)
+		}
+		whole := e.ctl.Client
+		e.ctl.Client = interceptor.NewClient(whole.(client.WithWatch), interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*corev1.ConfigMapList); ok {
+					return errors.New("ledgers unavailable")
+				}
+				return c.List(ctx, list, opts...)
+			},
+		})
+		err := e.ctl.Sync(ctx)
+		e.ctl.Client = whole
+		if err == nil || !strings.Contains(err.Error(), "ledgers unavailable") {
+			t.Fatalf("Sync without ledgers = %v", err)
+		}
+		if e.record(publicHex(seededKey(17))) != nil {
+			t.Fatal("a deleted key's record outlived a sync whose ledger read failed")
+		}
+		if cur := e.record(key); cur == nil || cur.Revision != revision {
+			t.Fatalf("a present key's record after a failed ledger read %+v", cur)
 		}
 	})
 	t.Run("a ledger cannot be seeded over assigned ranges", func(t *testing.T) {
