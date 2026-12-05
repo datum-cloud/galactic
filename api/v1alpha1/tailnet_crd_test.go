@@ -12,6 +12,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
@@ -30,6 +31,7 @@ const (
 	tailnetDestination     = "2001:db8:7::/64"
 	errDevicePrefix        = "masked IPv6 /80"
 	errDeviceAddress       = "IPv6 address in canonical form"
+	errUsedAtSet           = "usedAt cannot be cleared or changed once set"
 )
 
 func tailnet(name string) *galacticv1alpha1.Tailnet {
@@ -68,6 +70,11 @@ func tailnetAuthKey(name string) *galacticv1alpha1.TailnetAuthKey {
 		},
 	}
 }
+
+// dropStatus removes status entirely. The Go client always sends a status
+// object, so only a raw patch reaches the case where a rule placed on status
+// itself would not run.
+var dropStatus = client.RawPatch(types.MergePatchType, []byte(`{"status":null}`))
 
 // schemaCase is one create or update and the error text it must produce,
 // empty when the write is admitted.
@@ -202,6 +209,10 @@ func TestTailnetSchema(t *testing.T) {
 		checkWrite(t, "status update", c.Status().Update(ctx, &got), "nextDeviceIndex cannot decrease")
 		got.Status.NextDeviceIndex = 8
 		checkWrite(t, "status update", c.Status().Update(ctx, &got), "")
+
+		// Dropping status entirely would also reset the index, so the rule
+		// sits on the object, where it runs even then.
+		checkWrite(t, "status patch", c.Status().Patch(ctx, &got, dropStatus), "nextDeviceIndex cannot decrease")
 	})
 }
 
@@ -248,7 +259,8 @@ func TestTailnetDeviceSchema(t *testing.T) {
 	runSchemaCases(t, c, "device", tailnetDevice, creates, updates)
 }
 
-// TestTailnetAuthKeySchema covers the digest form and the immutable fields.
+// TestTailnetAuthKeySchema covers the digest form, the immutable fields and
+// the used mark that cannot be cleared.
 func TestTailnetAuthKeySchema(t *testing.T) {
 	c, _ := startAPIServer(t)
 	type key = *galacticv1alpha1.TailnetAuthKey
@@ -285,7 +297,18 @@ func TestTailnetAuthKeySchema(t *testing.T) {
 			t.Fatal(err)
 		}
 		if got.Status.UsedAt == nil {
-			t.Error("usedAt not stored")
+			t.Fatal("usedAt not stored")
 		}
+
+		// A used single-use key stays used, whoever writes the status.
+		used := *got.Status.UsedAt
+		got.Status.UsedAt = nil
+		checkWrite(t, "status update", c.Status().Update(ctx, &got), errUsedAtSet)
+		later := metav1.NewTime(used.Add(time.Hour))
+		got.Status.UsedAt = &later
+		checkWrite(t, "status update", c.Status().Update(ctx, &got), errUsedAtSet)
+		got.Status.UsedAt = &used
+		checkWrite(t, "status update", c.Status().Update(ctx, &got), "")
+		checkWrite(t, "status patch", c.Status().Patch(ctx, &got, dropStatus), errUsedAtSet)
 	})
 }

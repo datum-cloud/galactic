@@ -80,7 +80,6 @@ type TailnetSpec struct {
 }
 
 // TailnetStatus reports the tailnet's allocation state.
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.nextDeviceIndex) || (has(self.nextDeviceIndex) && self.nextDeviceIndex >= oldSelf.nextDeviceIndex)",message="nextDeviceIndex cannot decrease"
 type TailnetStatus struct {
 	// ObservedGeneration is the generation Conditions describe.
 	// +optional
@@ -105,6 +104,7 @@ type TailnetStatus struct {
 // /128 from the tailnet's device prefix, in one of its /96 shards. The
 // platform writes it; galactic derives the tailnet's EdgeService from it.
 // +kubebuilder:object:root=true
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.nextDeviceIndex) || (has(self.status) && has(self.status.nextDeviceIndex) && self.status.nextDeviceIndex >= oldSelf.status.nextDeviceIndex)",message="nextDeviceIndex cannot decrease"
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:categories=galactic
 // +kubebuilder:printcolumn:name="VPC",type=string,JSONPath=`.spec.vpcRef.name`
@@ -233,7 +233,8 @@ type TailnetAuthKeySpec struct {
 // TailnetAuthKeyStatus reports the key's use.
 type TailnetAuthKeyStatus struct {
 	// UsedAt is when the key first registered a device. A single-use key
-	// with UsedAt set registers nothing more.
+	// with UsedAt set registers nothing more. Once set it cannot be
+	// cleared or changed, so a used single-use key stays used.
 	// +optional
 	UsedAt *metav1.Time `json:"usedAt,omitempty"`
 }
@@ -242,6 +243,7 @@ type TailnetAuthKeyStatus struct {
 // whose digest it holds. The platform writes the spec; the tailnet control
 // server writes the status.
 // +kubebuilder:object:root=true
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.usedAt) || (has(self.status) && has(self.status.usedAt) && self.status.usedAt == oldSelf.status.usedAt)",message="usedAt cannot be cleared or changed once set"
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:categories=galactic
 // +kubebuilder:printcolumn:name="Tailnet",type=string,JSONPath=`.spec.tailnetRef.name`

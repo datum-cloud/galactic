@@ -108,13 +108,17 @@ spec:
                 usedAt:
                   description: |-
                     UsedAt is when the key first registered a device. A single-use key
-                    with UsedAt set registers nothing more.
+                    with UsedAt set registers nothing more. Once set it cannot be
+                    cleared or changed, so a used single-use key stays used.
                   format: date-time
                   type: string
               type: object
           required:
             - spec
           type: object
+          x-kubernetes-validations:
+            - message: usedAt cannot be cleared or changed once set
+              rule: '!has(oldSelf.status) || !has(oldSelf.status.usedAt) || (has(self.status) && has(self.status.usedAt) && self.status.usedAt == oldSelf.status.usedAt)'
       served: true
       storage: true
       subresources:

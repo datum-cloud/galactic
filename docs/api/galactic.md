@@ -1376,7 +1376,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `usedAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#time-v1-meta)_ | UsedAt is when the key first registered a device. A single-use key<br />with UsedAt set registers nothing more. |  |  |
+| `usedAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#time-v1-meta)_ | UsedAt is when the key first registered a device. A single-use key<br />with UsedAt set registers nothing more. Once set it cannot be<br />cleared or changed, so a used single-use key stays used. |  |  |
 
 
 #### TailnetDevice
