@@ -1,6 +1,6 @@
 module github.com/datum-cloud/galactic/examples/edge-provider
 
-go 1.26.4
+go 1.26.6
 
 // The provider is built against the Galactic API in this checkout. It
 // imports only go.datum.net/galactic/api/v1alpha1: its module path is
