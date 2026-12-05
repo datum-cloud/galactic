@@ -6,6 +6,7 @@ package edgeprovider
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/netip"
@@ -421,13 +422,19 @@ func TestProviderLifecycle(t *testing.T) {
 	}
 
 	// galactic-controller fences the lease; every shard stops forwarding.
-	l, err := h.p.cfg.Claims.Store.Get(ctx, inst.Name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := provider.Fence(ctx, h.c, podNS, l); err != nil {
-		t.Fatal(err)
-	}
+	// The provider renews every 20ms, so a fence of a record read before a
+	// renewal conflicts; read again and retry, as core does.
+	h.eventually("the fence", func() bool {
+		l, err := h.p.cfg.Claims.Store.Get(ctx, inst.Name)
+		if err != nil {
+			return false
+		}
+		err = provider.Fence(ctx, h.c, podNS, l)
+		if err != nil && !errors.Is(err, claim.ErrConflict) && !apierrors.IsConflict(err) {
+			t.Fatal(err)
+		}
+		return err == nil
+	})
 	h.eventually("forwarding to stop", func() bool { return !table().Forwarding() })
 	if h.p.Ready() {
 		t.Error("Ready without the lease")
@@ -443,7 +450,7 @@ func TestProviderLifecycle(t *testing.T) {
 	if !e.closed {
 		t.Error("engine not closed")
 	}
-	err = h.c.Get(ctx, client.ObjectKeyFromObject(&att), &att)
+	err := h.c.Get(ctx, client.ObjectKeyFromObject(&att), &att)
 	if !apierrors.IsNotFound(err) && att.DeletionTimestamp == nil {
 		t.Errorf("attachment not deleted: %v", err)
 	}
@@ -456,10 +463,14 @@ func TestShutdownReleasesClaims(t *testing.T) {
 	ctx := context.Background()
 	h.program()
 	shards, _ := tailnet.ShardPrefixes(h.tn)
-	h.eventually("the claim of shard 0", func() bool {
-		r, err := h.route(shards[0])
-		return err == nil && r.Spec.Claim != nil
-	})
+	// Shards 0 and 2 are claimed in one pass, but the test must not cancel
+	// between the two claims.
+	for _, s := range []netip.Prefix{shards[0], shards[2]} {
+		h.eventually("the claim of "+s.String(), func() bool {
+			r, err := h.route(s)
+			return err == nil && r.Spec.Claim != nil
+		})
+	}
 	h.cancel()
 	if err := <-h.done; err != nil {
 		t.Errorf("Run: %v", err)

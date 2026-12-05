@@ -112,7 +112,7 @@ func TestSlotObjects(t *testing.T) {
 	if len(svcs) != 3 || len(lis) != 3 {
 		t.Fatalf("got %d services and %d listeners, want 3 of each", len(svcs), len(lis))
 	}
-	var pools []netip.Prefix
+	pools := make([]netip.Prefix, 0, len(svcs))
 	for _, svc := range svcs {
 		slot, ok := tailnet.SlotOf(&svc)
 		if !ok || svc.Name != tailnet.SlotName(slot) {

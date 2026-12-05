@@ -37,11 +37,11 @@ type healthListens struct {
 	calls []string
 }
 
-func (h *healthListens) listen(_ context.Context, vrf string, addr netip.Addr, port uint16) (net.Listener, error) {
+func (h *healthListens) listen(ctx context.Context, vrf string, addr netip.Addr, _ uint16) (net.Listener, error) {
 	h.mu.Lock()
 	h.calls = append(h.calls, vrf+"/"+addr.String())
 	h.mu.Unlock()
-	return net.Listen("tcp", "127.0.0.1:0")
+	return (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 }
 
 func (h *healthListens) count() int {
