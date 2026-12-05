@@ -499,12 +499,10 @@ func (a *Authority) allocation(ctx context.Context, r *Record) (Entry, error) {
 // ranges, but the session that key had lives until Sweep retires it and core
 // releases its addresses, and core refuses only overlapping granted
 // prefixes, not overlapping pools. A ledger entry is never handed to another
-// connector, so only assigned ranges are checked. issued is the service just
-// created for r, or nil before it exists; with it only an earlier service
-// (admission.Earlier) refuses, so of two created at once one stays. The
-// refusal is a connectip.RetryAfterError wrapping
-// connectip.ErrReleasePending.
-func (a *Authority) exclusive(ctx context.Context, r *Record, e Entry, issued *galacticv1alpha1.EdgeService) error {
+// connector, so only assigned ranges are checked. Services of r's own
+// connector are supersede's to end. The refusal is a
+// connectip.RetryAfterError wrapping connectip.ErrReleasePending.
+func (a *Authority) exclusive(ctx context.Context, r *Record, e Entry) error {
 	if r.Assigned == nil {
 		return nil
 	}
@@ -516,10 +514,7 @@ func (a *Authority) exclusive(ctx context.Context, r *Record, e Entry, issued *g
 	for i := range list.Items {
 		o := &list.Items[i]
 		if o.Spec.VPCRef.UID != r.VPC.UID || o.Labels[LabelConnector] == r.Connector ||
-			(issued != nil && (o.UID == issued.UID || !admission.Earlier(o, issued))) {
-			continue
-		}
-		if !carries(o, e.Prefix, e.Pool) {
+			!carries(o, e.Prefix, e.Pool) {
 			continue
 		}
 		wait := a.releaseWait(o)
@@ -567,7 +562,7 @@ func ServiceName(connector string) string { return "masque-" + connector }
 // issue creates the EdgeService of a new authorization incarnation.
 func (a *Authority) issue(ctx context.Context, id admission.Identity, r *Record, e Entry, vpcID, nonce string,
 	until time.Time) (Grant, error) {
-	if err := a.exclusive(ctx, r, e, nil); err != nil {
+	if err := a.exclusive(ctx, r, e); err != nil {
 		return Grant{}, err
 	}
 	auth := authorizationID(r.Connector, r.Revision, id.PodUID, nonce)
@@ -596,8 +591,9 @@ func (a *Authority) issue(ctx context.Context, id admission.Identity, r *Record,
 			fmt.Errorf("%w: create EdgeService %s/%s: %w", ErrUnavailable, s.Namespace, s.Name, err))
 	}
 	// A service created since the check above, for ranges this one shares,
-	// is seen now; the later of the two gives way.
-	if err := a.exclusive(ctx, r, e, s); err != nil {
+	// is seen now, and this one gives way. Two created at once may both
+	// give way, which is safe: each caller retries.
+	if err := a.exclusive(ctx, r, e); err != nil {
 		if rerr := a.retire(ctx, s, retireRangesInUse, ""); rerr != nil {
 			a.log().Warn("could not retire an authorization whose ranges are in use", "serviceName", s.Name,
 				"error", rerr)

@@ -529,4 +529,56 @@ func TestAssignedRangesSession(t *testing.T) {
 			t.Fatalf("Authorize once the earlier session is gone = %v", err)
 		}
 	})
+	t.Run("a session created meanwhile for the same pool wins", func(t *testing.T) {
+		// A rival service appears between Authorize's check and its own
+		// create, as one issued by a concurrent call would.
+		third := seededKey(13)
+		late := assign(authorizedKey("late", "", publicHex(third)), "fd20:a1b:2c3d:20:0:b::/96",
+			"fd20:a1b:2c3d:20:0:c::/96")
+		f.create(late)
+		f.sync()
+		f.wantReason(late, ReasonAuthorized)
+		whole := f.auth.Client
+		f.auth.Client = &rivalClient{Client: whole, t: t, rival: &galacticv1alpha1.EdgeService{
+			ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: "rival"},
+			Spec: galacticv1alpha1.EdgeServiceSpec{
+				ProviderRef:  galacticv1alpha1.EdgeProviderReference{Name: testProvider},
+				VPCRef:       galacticv1alpha1.EdgeVPCReference{Name: vpcName, UID: string(f.vpc.UID)},
+				Capabilities: []string{packetAccess, prefixReachability},
+				Prefixes:     []string{"fd20:a1b:2c3d:20:0:d::/96"}, ClientPool: "fd20:a1b:2c3d:20:0:c::/96",
+				ValidUntil: &metav1.Time{Time: f.clock().Add(time.Minute)},
+			}}}
+		defer func() { f.auth.Client = whole }()
+		req := f.req(newToken(t, third, f.clock()), vpcSelector, "nonceC0000000001")
+		req.Authority, req.EndpointRef = gatewayAuthority, f.endpointRef
+		if _, err := f.auth.Authorize(ctx, podID(testPodA), req); !errors.Is(err, connectip.ErrReleasePending) {
+			t.Fatalf("Authorize beside a rival created meanwhile = %v, want ErrReleasePending", err)
+		}
+		id := KeyGrantID(publicHex(third), string(f.vpc.UID), testCell, f.endpointRef.Name)
+		var s galacticv1alpha1.EdgeService
+		if err := f.admin.Get(ctx, client.ObjectKey{Namespace: tenantNS, Name: ServiceName(id)}, &s); err != nil {
+			t.Fatal(err)
+		}
+		if !retired(&s) {
+			t.Fatalf("the later service stayed live beside its rival: %+v", s)
+		}
+	})
+}
+
+// rivalClient creates rival just before the first EdgeService it is asked to
+// create.
+type rivalClient struct {
+	client.Client
+	t     *testing.T
+	rival *galacticv1alpha1.EdgeService
+}
+
+func (c *rivalClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if _, ok := obj.(*galacticv1alpha1.EdgeService); ok && c.rival != nil {
+		if err := c.Client.Create(ctx, c.rival); err != nil {
+			c.t.Fatal(err)
+		}
+		c.rival = nil
+	}
+	return c.Client.Create(ctx, obj, opts...)
 }
