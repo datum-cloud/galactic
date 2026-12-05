@@ -225,7 +225,7 @@ func (h *harness) fence(ctx context.Context, name string) {
 
 // start creates a tailnet whose first three shards are in use, its
 // EdgeService, and a provider in slot 0 of 2, which holds shards 0 and 2.
-func start(t *testing.T) *harness {
+func start(t *testing.T, opts ...func(*Config)) *harness {
 	t.Helper()
 	c := startAPI(t)
 	ctx := context.Background()
@@ -249,7 +249,7 @@ func start(t *testing.T) *harness {
 	h := &harness{t: t, c: c, clk: &clock{}, tn: tn, svc: svc, done: make(chan error, 1)}
 	claims := &claim.Instance{ID: "holder", Clock: h.clk.read, Params: params,
 		Store: provider.InstanceStore{Client: c, Namespace: podNS, Now: func() time.Time { return time.Now() }}}
-	h.p, err = New(Config{
+	cfg := Config{
 		Client: c, Provider: providerName, Slot: 0, Slots: 2, Claims: claims,
 		Pod: Pod{Namespace: podNS, Name: "tailnet-provider-0", UID: "pod-uid", Node: nodeName, BootID: "boot"},
 		OpenDevice: func(name string) (datapath.PacketDevice, error) {
@@ -268,7 +268,11 @@ func start(t *testing.T) *harness {
 		Tick: 20 * time.Millisecond, Renew: 20 * time.Millisecond,
 		Now: func() time.Time { return now },
 		Log: testLog(),
-	})
+	}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	h.p, err = New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,8 +294,22 @@ func start(t *testing.T) *harness {
 		var l coordinationv1.Lease
 		return c.Get(ctx, types.NamespacedName{Namespace: podNS, Name: provider.InstanceName("pod-uid")}, &l) == nil
 	})
-	h.clk.advance(params.TakeoverWait() + time.Second)
-	h.eventually("the lease", func() bool { return h.p.currentLease() != nil })
+	// The provider timestamps its observation of the new lease after its
+	// create returns, which can land after an advance; the wait then never
+	// passes on that advance. The lease is only taken just after an advance,
+	// so advancing again once a second has passed without it cannot race a
+	// takeover in progress.
+	advanced := time.Time{}
+	h.eventually("the lease", func() bool {
+		if h.p.currentLease() != nil {
+			return true
+		}
+		if time.Since(advanced) > time.Second {
+			h.clk.advance(params.TakeoverWait() + time.Second)
+			advanced = time.Now()
+		}
+		return false
+	})
 	return h
 }
 
@@ -468,10 +486,14 @@ func TestShutdownReleasesClaims(t *testing.T) {
 	ctx := context.Background()
 	h.program()
 	shards, _ := tailnet.ShardPrefixes(h.tn)
-	h.eventually("the claim of shard 0", func() bool {
-		r, err := h.route(shards[0])
-		return err == nil && r.Spec.Claim != nil
-	})
+	// Shards 0 and 2 are claimed in one pass, but the test must not cancel
+	// between the two claims.
+	for _, s := range []netip.Prefix{shards[0], shards[2]} {
+		h.eventually("the claim of "+s.String(), func() bool {
+			r, err := h.route(s)
+			return err == nil && r.Spec.Claim != nil
+		})
+	}
 	h.cancel()
 	if err := <-h.done; err != nil {
 		t.Errorf("Run: %v", err)

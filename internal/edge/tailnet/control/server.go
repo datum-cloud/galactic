@@ -26,6 +26,7 @@ import (
 	"tailscale.com/util/zstdframe"
 
 	"go.datum.net/galactic/internal/edge/admission"
+	"go.datum.net/galactic/internal/edge/tailnet"
 )
 
 const (
@@ -77,6 +78,10 @@ type Config struct {
 	// MinCapabilityVersion is the oldest client capability version served.
 	// Zero means DefaultMinCapabilityVersion.
 	MinCapabilityVersion tailcfg.CapabilityVersion
+	// Slots exposes each provider slot through its own UDP EdgeListener,
+	// and gives devices their holder's slot address and port. Zero slots
+	// leaves the provider's reported endpoints in the netmaps.
+	Slots tailnet.SlotConfig
 	// Clock drives registration expiry, session expiry and keep-alives.
 	// Nil means the real clock.
 	Clock clock.WithTicker

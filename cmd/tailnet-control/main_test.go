@@ -96,3 +96,32 @@ func TestServeFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestSlotFlags(t *testing.T) {
+	ok := slotOptions{count: 3, addresses: []string{"2001:db8::64", "192.0.2.64"}, basePort: 41641,
+		healthPort: 9191, namespace: "galactic-system", ingressPolicy: "in"}
+	c, err := ok.config("tailnet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Slots != 3 || len(c.Addresses) != 2 || c.Port(2) != 41643 || c.TrafficPolicy == nil ||
+		c.TrafficPolicy.IngressPolicyRef.Name != "in" || c.TrafficPolicy.EgressPolicyRef != nil {
+		t.Errorf("config = %+v", c)
+	}
+	if c, err := (&slotOptions{namespace: "galactic-system"}).config("tailnet"); err != nil || c.Enabled() {
+		t.Errorf("zero slots: %+v, %v", c, err)
+	}
+	for name, mutate := range map[string]func(*slotOptions){
+		"bad address":    func(o *slotOptions) { o.addresses = []string{"nope"} },
+		"no addresses":   func(o *slotOptions) { o.addresses = nil },
+		"port overflow":  func(o *slotOptions) { o.basePort = 65535 },
+		"no health port": func(o *slotOptions) { o.healthPort = 0 },
+		"negative slots": func(o *slotOptions) { o.count = -1 },
+	} {
+		o := ok
+		mutate(&o)
+		if _, err := o.config("tailnet"); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

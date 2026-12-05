@@ -83,6 +83,10 @@ type Config struct {
 	// Slot is this pod's ordinal among Slots provider pods. Slot i holds
 	// shard j of every tailnet when j mod Slots is i.
 	Slot, Slots int
+	// SlotListener attaches the pod to its slot's public listener. While
+	// it is set, the pod holds shards only while that listener reports the
+	// pod's attachment serving.
+	SlotListener SlotConfig
 	// Claims holds the instance's lease. Its Store must be a
 	// provider.InstanceStore in Pod.Namespace. Its Clock is the clock every
 	// deadline is read on.
@@ -117,6 +121,7 @@ type Provider struct {
 	mu          sync.Mutex
 	lease       *claim.Lease
 	attachments map[types.UID]*attachment
+	slot        slotState
 }
 
 // attachment is the instance's state for one tailnet EdgeService.
@@ -148,6 +153,8 @@ func New(cfg Config) (*Provider, error) {
 		return nil, errors.New("edgeprovider: the provider and the pod's namespace, UID and node are required")
 	case cfg.Slots < 1 || cfg.Slot < 0 || cfg.Slot >= cfg.Slots:
 		return nil, fmt.Errorf("edgeprovider: slot %d of %d", cfg.Slot, cfg.Slots)
+	case cfg.SlotListener.enabled() && (cfg.SlotListener.ListenHealth == nil || cfg.SlotListener.HealthPort == 0):
+		return nil, errors.New("edgeprovider: a slot listener needs ListenHealth and a health port")
 	}
 	if cfg.Tick <= 0 {
 		cfg.Tick = time.Second
@@ -314,8 +321,14 @@ func (p *Provider) currentLease() *claim.Lease {
 	return &l
 }
 
-// reconcile makes one pass over the provider's tailnet EdgeServices.
+// reconcile makes one pass over the pod's slot attachment and the
+// provider's tailnet EdgeServices.
 func (p *Provider) reconcile(ctx context.Context) {
+	if p.cfg.SlotListener.enabled() {
+		if err := p.reconcileSlot(ctx); err != nil {
+			p.log.Debug("slot not serving", "error", err)
+		}
+	}
 	var list galacticv1alpha1.EdgeServiceList
 	if err := p.cfg.Client.List(ctx, &list); err != nil {
 		p.log.Warn("could not list EdgeServices", "error", err)
@@ -534,10 +547,26 @@ func (p *Provider) stopEngine(a *attachment) {
 }
 
 // reconcileRoutes claims the route of every shard assigned to this slot
-// while the lease is held, and records which core accepted.
+// while the lease is held, and records which core accepted. While the
+// slot listener does not report this pod serving, devices could not reach
+// it, so it releases every shard instead. Shards are assigned to slots by
+// index, so they stay unclaimed until this pod's backend serves again.
 func (p *Provider) reconcileRoutes(ctx context.Context, a *attachment, tn *galacticv1alpha1.Tailnet) {
 	l := p.currentLease()
 	if l == nil {
+		return
+	}
+	if !p.mayHoldShards() {
+		p.mu.Lock()
+		clear(a.held)
+		claimed := len(a.claimed)
+		p.mu.Unlock()
+		if claimed > 0 {
+			p.log.Info("releasing shards: the slot listener does not report this pod serving", "attachment", a.name)
+			if err := p.releaseRoutes(ctx, a); err != nil {
+				p.log.Warn("could not release routes", "attachment", a.name, "error", err)
+			}
+		}
 		return
 	}
 	shards, err := assignedShards(tn, p.cfg.Slot, p.cfg.Slots)
@@ -717,6 +746,7 @@ func (p *Provider) shutdown(ctx context.Context) error {
 		all = append(all, a)
 	}
 	p.mu.Unlock()
+	p.stopSlot(ctx)
 	for _, a := range all {
 		p.stopEngine(a)
 	}
@@ -729,6 +759,11 @@ func (p *Provider) shutdown(ctx context.Context) error {
 	for _, a := range all {
 		if err := p.deleteAttachment(ctx, a); err != nil {
 			errs = append(errs, fmt.Errorf("delete attachment %s: %w", a.name, err))
+		}
+	}
+	if p.cfg.SlotListener.enabled() {
+		if err := p.deleteSlotAttachment(ctx); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	if l := p.currentLease(); l != nil {

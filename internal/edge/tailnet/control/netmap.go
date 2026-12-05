@@ -132,6 +132,16 @@ func (s *Server) devicePeers(ctx context.Context, n *node, now time.Time, nm *bu
 	tn := s.baseNode(holder, holder.instance)
 	tn.Addresses = []netip.Prefix{holderAddress(shard)}
 	tn.AllowedIPs = destinations(n.tailnet, d)
+	// The holder's pod is reachable only through its slot's listener, not
+	// at the addresses it reports from inside the cell.
+	if s.Slots.Enabled() {
+		tn.Endpoints = nil
+		if slot, ok := s.slotOfInstance(ctx, holder.instance); ok {
+			tn.Endpoints = s.Slots.Endpoints(slot)
+		} else {
+			s.Log.Debug("holder has no slot; giving its device no endpoint", "instance", holder.instance)
+		}
+	}
 	nm.res.Peers = append(nm.res.Peers, tn)
 	return nil
 }
