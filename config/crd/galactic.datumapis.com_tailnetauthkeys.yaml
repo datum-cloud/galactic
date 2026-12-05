@@ -1,0 +1,121 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: tailnetauthkeys.galactic.datumapis.com
+spec:
+  group: galactic.datumapis.com
+  names:
+    categories:
+      - galactic
+    kind: TailnetAuthKey
+    listKind: TailnetAuthKeyList
+    plural: tailnetauthkeys
+    singular: tailnetauthkey
+  scope: Namespaced
+  versions:
+    - additionalPrinterColumns:
+        - jsonPath: .spec.tailnetRef.name
+          name: Tailnet
+          type: string
+        - jsonPath: .spec.reusable
+          name: Reusable
+          type: boolean
+        - jsonPath: .spec.expiresAt
+          name: Expires
+          type: date
+        - jsonPath: .status.usedAt
+          name: Used
+          type: date
+      name: v1alpha1
+      schema:
+        openAPIV3Schema:
+          description: |-
+            TailnetAuthKey lets a device register with a tailnet by presenting the key
+            whose digest it holds. The platform writes the spec; the tailnet control
+            server writes the status.
+          properties:
+            apiVersion:
+              description: |-
+                APIVersion defines the versioned schema of this representation of an object.
+                Servers should convert recognized schemas to the latest internal value, and
+                may reject unrecognized values.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+              type: string
+            kind:
+              description: |-
+                Kind is a string value representing the REST resource this object represents.
+                Servers may infer this from the endpoint the client submits requests to.
+                Cannot be updated.
+                In CamelCase.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+              type: string
+            metadata:
+              type: object
+            spec:
+              description: |-
+                TailnetAuthKeySpec is one pre-authentication key. Only its digest is
+                stored; the key itself is shown once, to whoever creates it.
+              properties:
+                digest:
+                  description: Digest is the SHA-256 digest of the key, as lowercase hex.
+                  pattern: ^[0-9a-f]{64}$
+                  type: string
+                expiresAt:
+                  description: |-
+                    ExpiresAt is when the key stops registering devices. Devices it
+                    registered are unaffected.
+                  format: date-time
+                  type: string
+                reusable:
+                  description: |-
+                    Reusable is true when the key may register more than one device. A
+                    single-use key registers one device and is spent.
+                  type: boolean
+                tailnetRef:
+                  description: TailnetRef is the tailnet the key registers devices with.
+                  properties:
+                    name:
+                      description: Name is the Tailnet's name.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    uid:
+                      description: UID is the Tailnet's metadata.uid.
+                      maxLength: 36
+                      minLength: 1
+                      type: string
+                  required:
+                    - name
+                    - uid
+                  type: object
+              required:
+                - digest
+                - expiresAt
+                - tailnetRef
+              type: object
+              x-kubernetes-validations:
+                - message: tailnetRef is immutable
+                  rule: self.tailnetRef == oldSelf.tailnetRef
+                - message: digest is immutable
+                  rule: self.digest == oldSelf.digest
+                - message: reusable is immutable
+                  rule: (has(self.reusable) && self.reusable) == (has(oldSelf.reusable) && oldSelf.reusable)
+            status:
+              description: TailnetAuthKeyStatus reports the key's use.
+              properties:
+                usedAt:
+                  description: |-
+                    UsedAt is when the key first registered a device. A single-use key
+                    with UsedAt set registers nothing more.
+                  format: date-time
+                  type: string
+              type: object
+          required:
+            - spec
+          type: object
+      served: true
+      storage: true
+      subresources:
+        status: {}

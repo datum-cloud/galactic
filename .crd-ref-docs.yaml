@@ -23,6 +23,9 @@ references:
         - "[.]EdgeServiceList$"
         - "[.]MASQUEAuthorizedKeyList$"
         - "[.]MASQUEEndpointList$"
+        - "[.]TailnetAuthKeyList$"
+        - "[.]TailnetDeviceList$"
+        - "[.]TailnetList$"
         - "[.]TrafficPolicyBindingList$"
         - "[.]TrafficPolicyList$"
   - name: cloud

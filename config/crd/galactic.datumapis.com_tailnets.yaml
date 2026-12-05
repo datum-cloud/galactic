@@ -1,0 +1,248 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: tailnets.galactic.datumapis.com
+spec:
+  group: galactic.datumapis.com
+  names:
+    categories:
+      - galactic
+    kind: Tailnet
+    listKind: TailnetList
+    plural: tailnets
+    singular: tailnet
+  scope: Namespaced
+  versions:
+    - additionalPrinterColumns:
+        - jsonPath: .spec.vpcRef.name
+          name: VPC
+          type: string
+        - jsonPath: .spec.devicePrefix
+          name: Device Prefix
+          type: string
+        - jsonPath: .status.nextDeviceIndex
+          name: Next Index
+          type: integer
+        - jsonPath: .metadata.creationTimestamp
+          name: Age
+          type: date
+      name: v1alpha1
+      schema:
+        openAPIV3Schema:
+          description: |-
+            Tailnet lets stock Tailscale clients join one VPC. Each device gets an IPv6
+            /128 from the tailnet's device prefix, in one of its /96 shards. The
+            platform writes it; galactic derives the tailnet's EdgeService from it.
+          properties:
+            apiVersion:
+              description: |-
+                APIVersion defines the versioned schema of this representation of an object.
+                Servers should convert recognized schemas to the latest internal value, and
+                may reject unrecognized values.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+              type: string
+            kind:
+              description: |-
+                Kind is a string value representing the REST resource this object represents.
+                Servers may infer this from the endpoint the client submits requests to.
+                Cannot be updated.
+                In CamelCase.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+              type: string
+            metadata:
+              type: object
+            spec:
+              description: TailnetSpec makes one VPC reachable to Tailscale devices.
+              properties:
+                destinations:
+                  description: |-
+                    Destinations are the VPC prefixes devices may reach: masked IPv6
+                    CIDRs. A device's allowed destinations are a subset of these.
+                  items:
+                    maxLength: 43
+                    type: string
+                  maxItems: 64
+                  type: array
+                  x-kubernetes-list-type: set
+                  x-kubernetes-validations:
+                    - message: each destination must be a masked IPv6 CIDR
+                      rule: self.all(p, isCIDR(p) && cidr(p).ip().family() == 6 && cidr(p) == cidr(p).masked())
+                deviceKeyExpiry:
+                  description: |-
+                    DeviceKeyExpiry is how long a device registration lasts before the
+                    device has to register again, from 1h to 8760h. Unset means 4320h
+                    (180 days).
+                  type: string
+                  x-kubernetes-validations:
+                    - message: deviceKeyExpiry must be from 1h to 8760h
+                      rule: duration(self) >= duration('1h') && duration(self) <= duration('8760h')
+                devicePrefix:
+                  description: |-
+                    DevicePrefix is the IPv6 /80, inside the VPC, that device addresses
+                    come from: a masked CIDR in canonical form. It must not overlap a
+                    workload subnet, client pool or route of the VPC.
+                  maxLength: 43
+                  type: string
+                  x-kubernetes-validations:
+                    - message: devicePrefix must be a masked IPv6 /80 in canonical form
+                      rule: isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self) == cidr(self).masked() && cidr(self).prefixLength() == 80 && string(cidr(self)) == self
+                shardPrefixLength:
+                  default: 96
+                  description: |-
+                    ShardPrefixLength is the length of the shards DevicePrefix is split
+                    into. Each shard is one EdgeRoute held by one provider instance. Only
+                    96 is accepted.
+                  enum:
+                    - 96
+                  format: int32
+                  type: integer
+                trafficPolicy:
+                  description: |-
+                    TrafficPolicy names the TrafficPolicy, in the tailnet's namespace,
+                    for each direction of the tailnet's EdgeService. Ingress is traffic
+                    from the VPC to devices; egress is traffic devices send into the VPC.
+                    An omitted reference denies everything in that direction.
+                  properties:
+                    egressPolicyRef:
+                      description: EgressPolicyRef is the policy for traffic the workload sends.
+                      properties:
+                        name:
+                          description: Name is the TrafficPolicy's name.
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                      required:
+                        - name
+                      type: object
+                    ingressPolicyRef:
+                      description: IngressPolicyRef is the policy for traffic delivered to the workload.
+                      properties:
+                        name:
+                          description: Name is the TrafficPolicy's name.
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                      required:
+                        - name
+                      type: object
+                  type: object
+                vpcRef:
+                  description: |-
+                    VPCRef is the VPC the tailnet's devices join. The VPC is in the
+                    tailnet's namespace.
+                  properties:
+                    name:
+                      description: Name is the VPC's name.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    uid:
+                      description: UID is the VPC's metadata.uid.
+                      maxLength: 36
+                      minLength: 1
+                      type: string
+                  required:
+                    - name
+                    - uid
+                  type: object
+              required:
+                - devicePrefix
+                - vpcRef
+              type: object
+              x-kubernetes-validations:
+                - message: vpcRef is immutable
+                  rule: self.vpcRef == oldSelf.vpcRef
+                - message: devicePrefix is immutable
+                  rule: self.devicePrefix == oldSelf.devicePrefix
+                - message: shardPrefixLength is immutable
+                  rule: self.shardPrefixLength == oldSelf.shardPrefixLength
+            status:
+              description: TailnetStatus reports the tailnet's allocation state.
+              properties:
+                conditions:
+                  description: Conditions describe the tailnet's state.
+                  items:
+                    description: Condition contains details for one aspect of the current state of this API Resource.
+                    properties:
+                      lastTransitionTime:
+                        description: |-
+                          lastTransitionTime is the last time the condition transitioned from one status to another.
+                          This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                        format: date-time
+                        type: string
+                      message:
+                        description: |-
+                          message is a human readable message indicating details about the transition.
+                          This may be an empty string.
+                        maxLength: 32768
+                        type: string
+                      observedGeneration:
+                        description: |-
+                          observedGeneration represents the .metadata.generation that the condition was set based upon.
+                          For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                          with respect to the current state of the instance.
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      reason:
+                        description: |-
+                          reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                          Producers of specific condition types may define expected values and meanings for this field,
+                          and whether the values are considered a guaranteed API.
+                          The value should be a CamelCase string.
+                          This field may not be empty.
+                        maxLength: 1024
+                        minLength: 1
+                        pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                        type: string
+                      status:
+                        description: status of the condition, one of True, False, Unknown.
+                        enum:
+                          - "True"
+                          - "False"
+                          - Unknown
+                        type: string
+                      type:
+                        description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                        maxLength: 316
+                        pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                        type: string
+                    required:
+                      - lastTransitionTime
+                      - message
+                      - reason
+                      - status
+                      - type
+                    type: object
+                  maxItems: 8
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - type
+                  x-kubernetes-list-type: map
+                nextDeviceIndex:
+                  description: |-
+                    NextDeviceIndex is the index the next device address is allocated
+                    at. It only increases, so no address is issued twice within the
+                    tailnet. The allocator writes it with a resourceVersion precondition.
+                  format: int64
+                  minimum: 0
+                  type: integer
+                observedGeneration:
+                  description: ObservedGeneration is the generation Conditions describe.
+                  format: int64
+                  type: integer
+              type: object
+              x-kubernetes-validations:
+                - message: nextDeviceIndex cannot decrease
+                  rule: '!has(oldSelf.nextDeviceIndex) || (has(self.nextDeviceIndex) && self.nextDeviceIndex >= oldSelf.nextDeviceIndex)'
+          required:
+            - spec
+          type: object
+      served: true
+      storage: true
+      subresources:
+        status: {}
