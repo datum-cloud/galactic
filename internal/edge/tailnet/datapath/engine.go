@@ -1,0 +1,176 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package datapath
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"sync"
+
+	"tailscale.com/envknob"
+	"tailscale.com/ipn"
+	"tailscale.com/ipn/store/mem"
+	"tailscale.com/logtail"
+	"tailscale.com/tsnet"
+	"tailscale.com/types/key"
+	"tailscale.com/types/logger"
+)
+
+// Netmap is what the control server's latest netmap says about the
+// attachment's peers.
+type Netmap struct {
+	Peers []Peer
+}
+
+// Peer is one peer in a netmap.
+type Peer struct {
+	Key       key.NodePublic
+	Addresses []netip.Prefix
+}
+
+// EngineConfig configures one attachment's engine.
+type EngineConfig struct {
+	// ControlURL is the tailnet control server's URL.
+	ControlURL string
+	// AuthKey registers the engine as a provider node of one tailnet:
+	// provider:<namespace>/<tailnet>:<token>.
+	AuthKey string
+	// Hostname is the node's name in the tailnet.
+	Hostname string
+	// Dir holds the engine's scratch files. Its node state is in memory, so
+	// a restarted engine is a new node.
+	Dir string
+	// TUN is the device the engine reads and writes packets through.
+	TUN *TUN
+	// Routes are advertised so the engine's packet filter admits packets
+	// to them: the tailnet's destinations. The TUN decides what forwards.
+	Routes []netip.Prefix
+	// Port is the UDP port WireGuard listens on; zero picks one.
+	Port uint16
+	// Logf receives the engine's logs; nil discards them.
+	Logf logger.Logf
+}
+
+// Engine is one attachment's WireGuard engine and control client.
+type Engine struct {
+	srv *tsnet.Server
+	tun *TUN
+}
+
+var disableUploads sync.Once
+
+// StartEngine registers with the control server and returns once the
+// engine is running. It never uploads logs to Tailscale.
+func StartEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
+	disableUploads.Do(func() {
+		envknob.SetNoLogsNoSupport()
+		logtail.Disable()
+	})
+	if cfg.TUN == nil || cfg.ControlURL == "" || cfg.Dir == "" {
+		return nil, errors.New("datapath: an engine needs a TUN, a control URL and a directory")
+	}
+	logf := cfg.Logf
+	if logf == nil {
+		logf = logger.Discard
+	}
+	srv := &tsnet.Server{
+		Dir: cfg.Dir, ControlURL: cfg.ControlURL, AuthKey: cfg.AuthKey, Hostname: cfg.Hostname,
+		Ephemeral: true, Store: new(mem.Store), Tun: cfg.TUN, Port: cfg.Port, Logf: logf, UserLogf: logf,
+	}
+	e := &Engine{srv: srv, tun: cfg.TUN}
+	if _, err := srv.Up(ctx); err != nil {
+		_ = srv.Close()
+		return nil, fmt.Errorf("start engine: %w", err)
+	}
+	if err := e.SetRoutes(ctx, cfg.Routes); err != nil {
+		_ = srv.Close()
+		return nil, err
+	}
+	return e, nil
+}
+
+// SetRoutes sets the routes the engine advertises.
+func (e *Engine) SetRoutes(ctx context.Context, routes []netip.Prefix) error {
+	lc, err := e.srv.LocalClient()
+	if err != nil {
+		return err
+	}
+	routes = slices.Clone(routes)
+	slices.SortFunc(routes, netip.Prefix.Compare)
+	_, err = lc.EditPrefs(ctx, &ipn.MaskedPrefs{
+		Prefs: ipn.Prefs{AdvertiseRoutes: routes}, AdvertiseRoutesSet: true,
+	})
+	if err != nil {
+		return fmt.Errorf("advertise routes: %w", err)
+	}
+	return nil
+}
+
+// Netmap returns the engine's current netmap. A peer's Addresses are its
+// single-address AllowedIPs: for a device, exactly its /128. The client's
+// own address list for a peer keeps only Tailscale-range addresses, so it
+// cannot carry gVPC addresses.
+func (e *Engine) Netmap(ctx context.Context) (Netmap, error) {
+	lc, err := e.srv.LocalClient()
+	if err != nil {
+		return Netmap{}, err
+	}
+	st, err := lc.Status(ctx)
+	if err != nil {
+		return Netmap{}, err
+	}
+	var nm Netmap
+	for _, p := range st.Peer {
+		peer := Peer{Key: p.PublicKey}
+		if p.AllowedIPs != nil {
+			for _, a := range p.AllowedIPs.All() {
+				if a.IsSingleIP() {
+					peer.Addresses = append(peer.Addresses, a)
+				}
+			}
+		}
+		nm.Peers = append(nm.Peers, peer)
+	}
+	slices.SortFunc(nm.Peers, func(a, b Peer) int { return a.Key.Compare(b.Key) })
+	return nm, nil
+}
+
+// InPoll reports whether the engine's map stream is up. The control server
+// sends keep-alives on it, so it stays up while the server serves the
+// node.
+func (e *Engine) InPoll() bool {
+	return e.srv.Sys().HealthTracker.Get().GetInPollNetMap()
+}
+
+// NodeKey returns the engine's node key.
+func (e *Engine) NodeKey(ctx context.Context) (key.NodePublic, error) {
+	lc, err := e.srv.LocalClient()
+	if err != nil {
+		return key.NodePublic{}, err
+	}
+	st, err := lc.StatusWithoutPeers(ctx)
+	if err != nil {
+		return key.NodePublic{}, err
+	}
+	if st.Self == nil {
+		return key.NodePublic{}, errors.New("engine has no node key")
+	}
+	return st.Self.PublicKey, nil
+}
+
+// Server returns the engine's tsnet server, for tests.
+func (e *Engine) Server() *tsnet.Server { return e.srv }
+
+// TUN returns the device the engine runs over.
+func (e *Engine) TUN() *TUN { return e.tun }
+
+// Close stops forwarding and the engine.
+func (e *Engine) Close() error {
+	e.tun.Table().SetForwarding(false)
+	return e.srv.Close()
+}

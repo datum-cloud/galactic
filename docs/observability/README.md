@@ -94,6 +94,7 @@ the fabric-api gateway are Deployments, scraped per pod.
 | NAT66 / NAT64           | `galactic-nat` (one per egress shard)                     | `galactic_nat_*`                                              | 9182           | `galactic-nat`                           |
 | MASQUE connector        | `masque-provider`                                         | `galactic_connectip_*`, `galactic_masque_*`                   | 9188           | `masque-provider`                        |
 | MASQUE grant authority  | `masque-authority serve`                                  | `galactic_masque_authority_*`                                 | 9188           | `masque-authority`                       |
+| Tailnet provider        | `tailnet-provider`                                        | `galactic_tailnet_provider_*`                                 | 9190           | none shipped                             |
 
 `config/monitoring/` ships PodMonitors for `galactic-cni`,
 `galactic-router`, `fabric-router` (including the opt-in fabric-api
