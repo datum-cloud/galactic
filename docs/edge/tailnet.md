@@ -202,11 +202,11 @@ A slot at or above `--slots` keeps its objects while it still holds a shard: an 
 
 With `--slot-namespace` set, `tailnet-provider`:
 
-1. Keeps one `SocketAccess` attachment to `tailnet-slot-<slot>` (or `--slot-service`). It refuses a service whose slot label is not its own ordinal and requests no attachment to it.
+1. Keeps one `SocketAccess` attachment to `tailnet-slot-<slot>` (or `--slot-service`). It refuses a service whose slot label is not its own ordinal and requests no attachment to it. The provider enforces this, not core.
 2. Once galactic-edge programs the attachment, serves TCP `--slot-health-port` on the attachment's address in its pod VRF. It reports the attachment Ready while that serves and it holds its lease.
-3. Reads the slot listener's `status.backends`. While its own attachment is not a serving backend, for example while core reports `LocalBackendsExcluded`, it releases every shard and claims none. Another slot's pod then takes them, and their devices move with the netmap. When the backend serves again, it claims its shards again.
+3. Reads the slot listener's `status.backends`. While its own attachment is not a serving backend, for example while core reports `LocalBackendsExcluded`, it releases every shard and claims none. A failed API read leaves the last answer in place. Shards are assigned to slots by index, so no other pod takes them: their devices have no peer until the backend serves again and the pod claims them again.
 
-Without `--slot-namespace`, the provider claims its shards whatever a listener reports.
+Without `--slot-namespace`, the provider claims its shards whatever a listener reports. Set it explicitly, to the same namespace as `tailnet-control --slot-namespace`.
 
 Core serves a listener backend on a node that a `NetworkGateway` targets only while that gateway reports `localDelivery` (see [the provider contract](provider-contract.md#public-listener)). Provider pods therefore need gateway local delivery on their nodes, or must run on nodes no gateway targets.
 

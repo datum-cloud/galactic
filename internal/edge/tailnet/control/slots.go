@@ -228,7 +228,9 @@ func (r *SlotReconciler) retire(ctx context.Context) error {
 			continue
 		}
 		log.Info("retired slot EdgeListener", "slot", slot)
-		listenerLeft[slot] = true // gone from the API once its finalizer clears; the next pass deletes the service.
+		// Core's finalizer holds the listener until its services are
+		// gone, so the service waits for a later pass.
+		listenerLeft[slot] = true
 	}
 	for i := range services.Items {
 		s := &services.Items[i]

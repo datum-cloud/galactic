@@ -26,7 +26,8 @@ import (
 const SocketAccess = "SocketAccess"
 
 // ErrWrongSlot is returned for a slot EdgeService that is not this pod's:
-// each slot's service admits only the pod with that slot's ordinal.
+// the provider attaches only to the service labelled with its own ordinal.
+// Core does not enforce this; the provider refuses on its own side.
 var ErrWrongSlot = errors.New("the slot EdgeService is not this pod's slot")
 
 // ListenHealthFunc opens the TCP listener the gateway's health check probes,
@@ -156,9 +157,14 @@ func (p *Provider) reconcileSlot(ctx context.Context) error {
 		p.slot.svcUID, p.slot.attUID, p.slot.refusal = svc.UID, "", ""
 	}
 	att, err := p.ensureSlotAttachment(ctx)
-	if err != nil || att == nil {
-		p.setSlotServing(false, "slot attachment not programmed")
+	if err != nil {
+		// An API error says nothing about the backend; keep the last
+		// answer rather than releasing every shard on one failed read.
 		return err
+	}
+	if att == nil {
+		p.setSlotServing(false, "slot attachment not programmed")
+		return nil
 	}
 	if err := p.bindHealth(ctx, att); err != nil {
 		p.setReady(ctx, att, false, "DataPlaneFailed", err.Error())
@@ -203,6 +209,7 @@ func (p *Provider) ensureSlotAttachment(ctx context.Context) (*galacticv1alpha1.
 	err := p.cfg.Client.Get(ctx, client.ObjectKey{Namespace: p.cfg.Pod.Namespace, Name: name}, &att)
 	if apierrors.IsNotFound(err) {
 		p.unbindHealth("slot attachment missing")
+		p.setSlotServing(false, "slot attachment missing")
 		key := p.slotServiceKey()
 		created, err := provider.CreateAttachment(ctx, p.cfg.Client, &galacticv1alpha1.EdgeAttachment{
 			ObjectMeta: metav1.ObjectMeta{Namespace: p.cfg.Pod.Namespace, Name: name},
@@ -230,6 +237,7 @@ func (p *Provider) ensureSlotAttachment(ctx context.Context) (*galacticv1alpha1.
 	if s.PodUID != p.cfg.Pod.UID || s.ProviderRef.Name != p.cfg.Provider || s.ServiceRef.UID != string(p.slot.svcUID) ||
 		s.InstanceRef.Name != p.inst.Name {
 		p.unbindHealth("slot attachment name taken")
+		p.setSlotServing(false, "slot attachment name taken")
 		return nil, fmt.Errorf("%w: EdgeAttachment %s names pod %q and service %q", provider.ErrNameTaken, att.Name,
 			s.PodUID, s.ServiceRef.UID)
 	}

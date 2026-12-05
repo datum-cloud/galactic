@@ -549,7 +549,8 @@ func (p *Provider) stopEngine(a *attachment) {
 // reconcileRoutes claims the route of every shard assigned to this slot
 // while the lease is held, and records which core accepted. While the
 // slot listener does not report this pod serving, devices could not reach
-// it, so it releases every shard instead and lets another slot take them.
+// it, so it releases every shard instead. Shards are assigned to slots by
+// index, so they stay unclaimed until this pod's backend serves again.
 func (p *Provider) reconcileRoutes(ctx context.Context, a *attachment, tn *galacticv1alpha1.Tailnet) {
 	l := p.currentLease()
 	if l == nil {
