@@ -1057,7 +1057,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `prefix` _string_ | Prefix is the IPv6 /96 allocated to the key in the VPC. It stays the<br />same for the same key and VPC, also after disable or deletion. |  |  |
+| `prefix` _string_ | Prefix is the IPv6 /96 allocated to the key on the endpoint in the<br />VPC. It stays the same for the same key, endpoint and VPC, also after<br />disable or deletion. |  |  |
 | `observedGeneration` _integer_ | ObservedGeneration is the generation the status describes. |  |  |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#condition-v1-meta) array_ | Conditions holds Ready. |  |  |
 

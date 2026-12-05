@@ -44,11 +44,13 @@ const (
 var keyGrantSpace = uuid.MustParse("6c0e4f35-3f5b-4d0a-9a43-2f1f6b0f8a51")
 
 // KeyGrantID is the identity of the key-bound record that authorizes
-// publicKey for the VPC with UID vpcUID in cell. The same key and VPC
-// always have the same record, ledger entry and /96, and at most one
-// forwarding session; another VPC incarnation or cell has another.
-func KeyGrantID(publicKey, vpcUID, cell string) string {
-	return uuid.NewSHA1(keyGrantSpace, []byte(publicKey+"\x00"+vpcUID+"\x00"+cell)).String()
+// publicKey on the MASQUEEndpoint named endpoint for the VPC with UID
+// vpcUID in cell. The same key, endpoint and VPC always have the same
+// record, ledger entry and /96, and at most one forwarding session; another
+// endpoint, VPC incarnation or cell has another, so one key may be
+// authorized on every endpoint of a VPC at once.
+func KeyGrantID(publicKey, vpcUID, cell, endpoint string) string {
+	return uuid.NewSHA1(keyGrantSpace, []byte(publicKey+"\x00"+vpcUID+"\x00"+cell+"\x00"+endpoint)).String()
 }
 
 // AuthorizedKeyController keeps one key-bound grant record for each enabled
@@ -56,9 +58,10 @@ func KeyGrantID(publicKey, vpcUID, cell string) string {
 // reports each key's /96 and readiness in its status. A record whose
 // resource is disabled, deleted, or no longer resolvable is deleted, which
 // ends its session at the provider's next refresh; its ledger entry stays,
-// so the same key and VPC get the same /96 back. A record is kept only for
-// its owner while the owner is present, enabled and valid; another resource
-// for the same key and VPC then takes it over under a new revision. It
+// so the same key, endpoint and VPC get the same /96 back. A record is kept
+// only for its owner while the owner is present, enabled and valid; another
+// resource for the same key, endpoint and VPC then takes it over under a new
+// revision. It
 // checks only that the named VPC exists; nothing ties the VPC to the
 // resource's writer. Client must read without a cache.
 type AuthorizedKeyController struct {
@@ -90,8 +93,8 @@ func (c *AuthorizedKeyController) log() *slog.Logger {
 }
 
 // firstRevision is the revision of a new record: the current time in
-// milliseconds, so a record deleted and written again for the same key and
-// VPC never renews what was issued under the earlier one.
+// milliseconds, so a record deleted and written again for the same key,
+// endpoint and VPC never renews what was issued under the earlier one.
 func (c *AuthorizedKeyController) firstRevision() int64 {
 	now := time.Now
 	if c.Now != nil {
@@ -152,7 +155,7 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 		records[secrets.Items[i].Name], stored[secrets.Items[i].Name] = r, &secrets.Items[i]
 	}
 	// A record's owner is reconciled before any other resource naming the
-	// same key and VPC, so the others see whether the owner kept it: a
+	// same key, endpoint and VPC, so the others see whether the owner kept it: a
 	// record is kept for a rival only while its owner is present, enabled
 	// and otherwise still authorizes it.
 	owners := map[string]bool{}
@@ -247,14 +250,15 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 	case !vpc.DeletionTimestamp.IsZero():
 		return refused(ReasonVPCNotFound, "the VPC is being deleted")
 	}
-	id := KeyGrantID(key.Spec.PublicKey, string(vpc.UID), c.Cell)
+	id := KeyGrantID(key.Spec.PublicKey, string(vpc.UID), c.Cell, endpoint.Name)
 	name := RecordName(id)
 	existing := records[name]
 	takeover := existing != nil && existing.Owner != string(key.UID)
 	if takeover && kept[name] {
 		// The owner keeps the record. The rival keeps nothing, so the
 		// record goes once the owner stops authorizing it.
-		return refused(ReasonKeyConflict, "another MASQUEAuthorizedKey already authorizes this key for this VPC")
+		return refused(ReasonKeyConflict,
+			"another MASQUEAuthorizedKey already authorizes this key on this endpoint for this VPC")
 	}
 	ref := &galacticv1alpha1.MASQUEEndpointReference{Namespace: c.Namespace, Name: endpoint.Name}
 	resolved, err := endpoints.Resolve(ctx, c.Client, c.Namespace, c.Provider, ref)

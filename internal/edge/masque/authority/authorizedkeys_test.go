@@ -135,7 +135,8 @@ func (e *keyEnv) wantReason(key *galacticv1alpha1.MASQUEAuthorizedKey, status me
 // record returns the record of publicKey for the test VPC, or nil.
 func (e *keyEnv) record(publicKey string) *Record {
 	e.t.Helper()
-	r, _, err := readRecord(context.Background(), e.c, testNS, KeyGrantID(publicKey, e.vpcUID, testCell))
+	r, _, err := readRecord(context.Background(), e.c, testNS,
+		KeyGrantID(publicKey, e.vpcUID, testCell, e.endpoint.Name))
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
@@ -209,7 +210,7 @@ func TestAuthorizedKeyController(t *testing.T) { //nolint:gocyclo // one ordered
 		revision = r.Revision
 	})
 	second := authorizedKey("second", "aaaaaaaa-0000-4000-8000-000000000002", key)
-	t.Run("one resource per key and VPC", func(t *testing.T) {
+	t.Run("one resource per key, endpoint and VPC", func(t *testing.T) {
 		e.create(second)
 		e.sync()
 		e.wantReason(second, metav1.ConditionFalse, ReasonKeyConflict)
@@ -313,7 +314,7 @@ func TestAuthorizedKeyController(t *testing.T) { //nolint:gocyclo // one ordered
 		if err != nil {
 			t.Fatal(err)
 		}
-		if entry, ok := l.Lookup(KeyGrantID(key, e.vpcUID, testCell)); !ok || entry.Retired ||
+		if entry, ok := l.Lookup(KeyGrantID(key, e.vpcUID, testCell, e.endpoint.Name)); !ok || entry.Retired ||
 			entry.Prefix.String() != prefix {
 			t.Fatalf("ledger entry after delete %+v", entry)
 		}
@@ -321,12 +322,14 @@ func TestAuthorizedKeyController(t *testing.T) { //nolint:gocyclo // one ordered
 }
 
 func TestKeyGrantID(t *testing.T) {
-	id := KeyGrantID(vectorPublicKey, "vpc-uid", testCell)
-	if id != KeyGrantID(vectorPublicKey, "vpc-uid", testCell) {
+	const vpc, endpoint = "vpc-uid", "endpoint"
+	id := KeyGrantID(vectorPublicKey, vpc, testCell, endpoint)
+	if id != KeyGrantID(vectorPublicKey, vpc, testCell, endpoint) {
 		t.Fatal("KeyGrantID is not deterministic")
 	}
-	for _, other := range []string{KeyGrantID(publicHex(otherKey()), "vpc-uid", testCell),
-		KeyGrantID(vectorPublicKey, "other-uid", testCell), KeyGrantID(vectorPublicKey, "vpc-uid", cell2)} {
+	for _, other := range []string{KeyGrantID(publicHex(otherKey()), vpc, testCell, endpoint),
+		KeyGrantID(vectorPublicKey, "other-uid", testCell, endpoint), KeyGrantID(vectorPublicKey, vpc, cell2, endpoint),
+		KeyGrantID(vectorPublicKey, vpc, testCell, "other-endpoint")} {
 		if other == id {
 			t.Fatal("KeyGrantID collides")
 		}
@@ -394,19 +397,63 @@ func TestMatchKey(t *testing.T) {
 	endpointRef := &galacticv1alpha1.MASQUEEndpointReference{Namespace: testNS, Name: "bound-endpoint"}
 	t.Run("another cell's record is ignored", func(t *testing.T) {
 		foreign := seededKey(8)
-		writeRecord(t, e.c, &Record{Connector: KeyGrantID(publicHex(foreign), "u", cell2), Cell: cell2, Revision: 1,
-			Enabled: true, PublicKey: publicHex(foreign), Owner: "o", EndpointRef: endpointRef,
+		writeRecord(t, e.c, &Record{Connector: KeyGrantID(publicHex(foreign), "u", cell2, endpointRef.Name),
+			Cell: cell2, Revision: 1, Enabled: true, PublicKey: publicHex(foreign), Owner: "o", EndpointRef: endpointRef,
 			EndpointHostname: vectorHost, EndpointRevision: 1, VPC: VPCRef{Namespace: tenantNS, Name: vpcName, UID: "u"}})
 		_, err := a.matchKey(ctx, request(newToken(t, foreign, now), vectorVPC, vectorHost), now)
 		expectErr(t, "foreign cell key", err, connectip.ErrUnauthenticated)
 	})
 	t.Run("the grant's endpoint hostname binds the audience", func(t *testing.T) {
 		bound := seededKey(7)
-		writeRecord(t, e.c, &Record{Connector: KeyGrantID(publicHex(bound), "u", testCell), Cell: testCell,
+		writeRecord(t, e.c, &Record{Connector: KeyGrantID(publicHex(bound), "u", testCell, endpointRef.Name), Cell: testCell,
 			Revision: 1, Enabled: true, PublicKey: publicHex(bound), Owner: "o", EndpointRef: endpointRef,
 			EndpointHostname: otherHost, EndpointRevision: 1,
 			VPC: VPCRef{Namespace: tenantNS, Name: vpcName, UID: "u"}})
 		_, err := a.matchKey(ctx, request(newToken(t, bound, now), vectorVPC, vectorHost), now)
 		expectErr(t, "token for the request host but not the grant's endpoint", err, connectip.ErrUnauthenticated)
 	})
+}
+
+// TestKeyOnEveryEndpoint authorizes one key on two endpoints of one VPC:
+// each resource is Ready with its own record and /96, and a token reaches
+// the record of the gateway it names.
+func TestKeyOnEveryEndpoint(t *testing.T) {
+	e := newKeyEnv(t)
+	ctx := context.Background()
+	key := vectorKey()
+	other := scopedEndpoint()
+	other.Name, other.Spec.Hostname = "other-endpoint", otherHost
+	e.create(other)
+	putFence(t, e.c, other, 0)
+	first := authorizedKey("first", "cccccccc-0000-4000-8000-000000000001", publicHex(key))
+	second := authorizedKey("second", "cccccccc-0000-4000-8000-000000000002", publicHex(key))
+	second.Spec.EndpointRef.Name = other.Name
+	e.create(first)
+	e.create(second)
+	for range 2 {
+		e.sync()
+		e.wantReason(first, metav1.ConditionTrue, ReasonAuthorized)
+		e.wantReason(second, metav1.ConditionTrue, ReasonAuthorized)
+	}
+	prefixes := []string{e.read(first).Status.Prefix, e.read(second).Status.Prefix}
+	if prefixes[0] == "" || prefixes[1] == "" || prefixes[0] == prefixes[1] {
+		t.Fatalf("prefixes %v, want one distinct /96 on each endpoint", prefixes)
+	}
+	a := &Authority{Client: e.c, Namespace: testNS, Provider: testProvider, Cell: testCell}
+	now := vectorIssued
+	for host, owner := range map[string]*galacticv1alpha1.MASQUEAuthorizedKey{vectorHost: first, otherHost: second} {
+		token := signToken(key, claimsJSON(t, key, vectorVPC, now, time.Minute, map[string]any{claimAud: host}))
+		r, err := a.matchKey(ctx, AuthorizeRequest{Credential: token, VPC: vectorVPC, Authority: host}, now)
+		if err != nil || r.Owner != string(owner.UID) || r.EndpointHostname != host {
+			t.Fatalf("matchKey for %s = %+v, %v, want the record of %s", host, r, err, owner.Name)
+		}
+	}
+	// Revoking the key on one endpoint leaves the other authorized.
+	e.update(first, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Enabled = false })
+	e.sync()
+	e.wantReason(first, metav1.ConditionFalse, ReasonDisabled)
+	e.wantReason(second, metav1.ConditionTrue, ReasonAuthorized)
+	token := newToken(t, key, now)
+	_, err := a.matchKey(ctx, AuthorizeRequest{Credential: token, VPC: vectorVPC, Authority: vectorHost}, now)
+	expectErr(t, "token for the endpoint the key was revoked on", err, connectip.ErrUnauthenticated)
 }

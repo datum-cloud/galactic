@@ -54,8 +54,8 @@ func (v VPCRef) Selector() string { return v.Namespace + "/" + v.Name }
 // Record is one connector's grant, as the operator approved it. A
 // key-bound record instead holds an authorized Ed25519 public key and no
 // credential digest or expiry; AuthorizedKeyController writes it from a
-// MASQUEAuthorizedKey, and its Connector is KeyGrantID of the key, VPC and
-// cell.
+// MASQUEAuthorizedKey, and its Connector is KeyGrantID of the key, VPC,
+// cell and endpoint.
 type Record struct {
 	EndpointHostname string                                    `json:"endpointHostname,omitempty"`
 	EndpointRevision int64                                     `json:"endpointRevision,omitempty"`
