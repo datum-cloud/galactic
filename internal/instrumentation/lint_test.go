@@ -27,6 +27,8 @@ import (
 	_ "go.datum.net/galactic/internal/edge/diag"
 	_ "go.datum.net/galactic/internal/edge/masque"
 	_ "go.datum.net/galactic/internal/edge/masque/authority"
+	_ "go.datum.net/galactic/internal/edge/tailnet/control"
+	_ "go.datum.net/galactic/internal/edge/tailnet/datapath"
 	_ "go.datum.net/galactic/internal/fabric/gateway"
 	_ "go.datum.net/galactic/internal/fabric/node"
 	_ "go.datum.net/galactic/internal/fabricconfig"

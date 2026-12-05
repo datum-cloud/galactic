@@ -62,6 +62,8 @@ var Binaries = []string{
 	"galactic-vrf",
 	"masque-authority",
 	"masque-provider",
+	"tailnet-control",
+	"tailnet-provider",
 }
 
 // Options holds the --log-level value and controller-runtime's standard zap
