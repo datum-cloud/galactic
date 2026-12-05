@@ -207,7 +207,7 @@ func TestProviderDropsForeignSource(t *testing.T) {
 // `tailscale up --accept-routes` sets it, the client still reaches the
 // provider's own /128 but installs no route to the rest of the provider's
 // AllowedIPs. If this test fails after a tailscale.com upgrade, revisit the
-// --accept-routes requirement in docs/edge/tailnet.md.
+// --accept-routes requirement in docs/edge/tailnet-client.md.
 func TestGVPCRoutesNeedRouteAll(t *testing.T) {
 	a := plans[0]
 	c := newControl(t, a.specs())

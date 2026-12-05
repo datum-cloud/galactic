@@ -10,7 +10,7 @@
 // describes. A tsnet node stands in for the tailnet provider. Nothing needs
 // privileges, and all traffic stays on loopback.
 //
-// The result is recorded in docs/edge/tailnet.md.
+// The result is recorded in docs/edge/tailnet-client.md.
 package tailnetfeasibility
 
 import (
