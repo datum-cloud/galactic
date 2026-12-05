@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"tailscale.com/tailcfg"
 	"tailscale.com/types/netmap"
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
@@ -269,5 +270,16 @@ func TestNetmapSlotEndpoint(t *testing.T) {
 	f.setHolder(tn, shard(t, tn, 0), pod2)
 	d.waitMap("slot 2's endpoint", func(nm *netmap.NetworkMap) bool {
 		return onlyPeer(nm, h2.nk) && slices.Equal(endpoints(nm), want(2))
+	})
+
+	// A holder whose pod name carries no ordinal has no slot. Its device
+	// gets no endpoint rather than the ones the holder reports.
+	noSlot := f.newPodNamed(providerSA, "tailnet-provider")
+	hn := f.holder(tn, noSlot)
+	f.srv.live.record(&tailcfg.MapRequest{NodeKey: hn.nk,
+		Endpoints: []netip.AddrPort{netip.MustParseAddrPort("[2001:db8:ffff::9]:41641")}})
+	f.setHolder(tn, shard(t, tn, 0), noSlot)
+	d.waitMap("no endpoint for a holder without a slot", func(nm *netmap.NetworkMap) bool {
+		return onlyPeer(nm, hn.nk) && len(endpoints(nm)) == 0
 	})
 }
