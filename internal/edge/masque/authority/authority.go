@@ -472,9 +472,12 @@ func (a *Authority) vpc(ctx context.Context, ref VPCRef) (string, error) {
 	return v.Status.VPC, nil
 }
 
-// allocation returns the record's ledger entry, refusing a retired or
-// missing one.
+// allocation returns the record's assigned ranges, or else its ledger
+// entry, refusing a retired or missing one.
 func (a *Authority) allocation(ctx context.Context, r *Record) (Entry, error) {
+	if r.Assigned != nil {
+		return r.Assigned.entry(r.Connector), nil
+	}
 	l, _, err := a.ledgers().Read(ctx, r.VPC.UID, r.Cell)
 	if err != nil {
 		return Entry{}, unavailable(outcomeLedgerReadFailed, fmt.Errorf("%w: %w", ErrUnavailable, err))

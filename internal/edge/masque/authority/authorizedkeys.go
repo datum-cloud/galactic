@@ -38,6 +38,7 @@ const (
 	ReasonVPCNotFound         = "VPCNotFound"
 	ReasonKeyConflict         = "KeyConflict"
 	ReasonAllocationFailed    = "AllocationFailed"
+	ReasonPrefixConflict      = "PrefixConflict"
 )
 
 // keyGrantSpace is the UUID namespace of KeyGrantID.
@@ -250,6 +251,10 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 	case !vpc.DeletionTimestamp.IsZero():
 		return refused(ReasonVPCNotFound, "the VPC is being deleted")
 	}
+	assigned, err := parseAssignment(key, vpc.Spec.Networks)
+	if err != nil {
+		return refused(ReasonInvalidSpec, "invalid assigned ranges: "+err.Error())
+	}
 	id := KeyGrantID(key.Spec.PublicKey, string(vpc.UID), c.Cell, endpoint.Name)
 	name := RecordName(id)
 	existing := records[name]
@@ -278,7 +283,7 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 	r := &Record{
 		EndpointHostname: resolved.Spec.Hostname, EndpointRevision: current, EndpointRef: ref,
 		Connector: id, Cell: c.Cell, Revision: c.firstRevision(), Enabled: true, PublicKey: key.Spec.PublicKey,
-		Owner: string(key.UID), Routes: routes,
+		Owner: string(key.UID), Routes: routes, Assigned: assigned,
 		VPC: VPCRef{Namespace: vpc.Namespace, Name: vpc.Name, UID: string(vpc.UID)},
 	}
 	if existing != nil {
@@ -292,20 +297,117 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 			r.Revision, r.EndpointRevision = existing.Revision+1, current
 		}
 	}
-	e, err := c.ledgers().Allocate(ctx, r.VPC.UID, r.Cell, r.Connector)
-	switch {
-	case errors.Is(err, ErrLedgerMissing):
-		return refused(ReasonAllocationFailed, err.Error())
-	case err != nil:
-		out := transient(err)
-		out.report, out.reason, out.detail = true, ReasonAllocationFailed, err.Error()
-		return out
+	prefix, refusal := c.ranges(ctx, key, r, existing, name, records)
+	if refusal != nil {
+		return *refusal
 	}
 	if err := c.write(ctx, r, existing, stored[name]); err != nil {
 		return transient(err)
 	}
+	records[name] = r
 	return keyOutcome{keep: []string{name}, report: true, ready: true, reason: ReasonAuthorized,
-		detail: "the key may authenticate to " + r.EndpointHostname, prefix: e.Prefix}
+		detail: "the key may authenticate to " + r.EndpointHostname, prefix: prefix}
+}
+
+// ranges settles the /96 of r: its assigned one, checked against what else
+// holds ranges in the VPC, or else its ledger entry's. It moves r to a new
+// revision when the ranges differ from existing's, so nothing issued for
+// the earlier ones carries over. A non-nil outcome refuses the key.
+func (c *AuthorizedKeyController) ranges(ctx context.Context, key *galacticv1alpha1.MASQUEAuthorizedKey,
+	r, existing *Record, name string, records map[string]*Record) (netip.Prefix, *keyOutcome) {
+	transient := func(err error) *keyOutcome { return &keyOutcome{keep: owned(key, records), err: err} }
+	moved := existing != nil && !sameAssignment(existing.Assigned, r.Assigned) && r.Revision == existing.Revision
+	if r.Assigned == nil {
+		e, err := c.ledgers().Allocate(ctx, r.VPC.UID, r.Cell, r.Connector)
+		switch {
+		case errors.Is(err, ErrLedgerMissing):
+			out := refused(ReasonAllocationFailed, err.Error())
+			return netip.Prefix{}, &out
+		case err != nil:
+			out := transient(err)
+			out.report, out.reason, out.detail = true, ReasonAllocationFailed, err.Error()
+			return netip.Prefix{}, out
+		}
+		if moved {
+			r.Revision = existing.Revision + 1
+		}
+		return e.Prefix, nil
+	}
+	switch holder, err := c.assignedHolder(ctx, r, name, records); {
+	case err != nil:
+		return netip.Prefix{}, transient(err)
+	case holder != "":
+		out := refused(ReasonPrefixConflict, "the assigned ranges overlap those of "+holder)
+		if existing != nil && existing.Owner == string(key.UID) && !moved {
+			// The record held the ranges first; it stays.
+			out.keep = []string{name}
+		}
+		return netip.Prefix{}, &out
+	}
+	if moved {
+		r.Revision = existing.Revision + 1
+	}
+	return r.Assigned.Prefix, nil
+}
+
+// parseAssignment returns the ranges key's writer assigned, or nil when it
+// assigned none. The ranges must lie inside one of networks.
+func parseAssignment(key *galacticv1alpha1.MASQUEAuthorizedKey, networks []cloudv1alpha1.Network) (*Assignment, error) {
+	if key.Spec.Prefix == "" && key.Spec.ClientPool == "" {
+		return nil, nil
+	}
+	prefix, err := netip.ParsePrefix(key.Spec.Prefix)
+	if err != nil {
+		return nil, fmt.Errorf("prefix %q: %w", key.Spec.Prefix, err)
+	}
+	pool, err := netip.ParsePrefix(key.Spec.ClientPool)
+	if err != nil {
+		return nil, fmt.Errorf("clientPool %q: %w", key.Spec.ClientPool, err)
+	}
+	a := &Assignment{Prefix: prefix, Pool: pool}
+	if err := a.validate(); err != nil {
+		return nil, err
+	}
+	for _, p := range []netip.Prefix{prefix, pool} {
+		if !inNetworks(networks, p) {
+			return nil, fmt.Errorf("range %s is outside the VPC's networks", p)
+		}
+	}
+	return a, nil
+}
+
+func sameAssignment(a, b *Assignment) bool {
+	return (a == nil) == (b == nil) && (a == nil || *a == *b)
+}
+
+// assignedHolder names what already holds a range overlapping r's assigned
+// ranges in r's VPC: another key-bound record of this cell, or the VPC's
+// ledger in any cell, whose ranges the authority allocates from on its own.
+// It returns "" when the ranges are free.
+func (c *AuthorizedKeyController) assignedHolder(ctx context.Context, r *Record, name string,
+	records map[string]*Record) (string, error) {
+	overlaps := func(p netip.Prefix) bool { return p.Overlaps(r.Assigned.Prefix) || p.Overlaps(r.Assigned.Pool) }
+	for other, o := range records {
+		if other != name && o.VPC.UID == r.VPC.UID && o.Assigned != nil &&
+			(overlaps(o.Assigned.Prefix) || overlaps(o.Assigned.Pool)) {
+			return "the key " + o.PublicKey + " holds on " + o.EndpointHostname, nil
+		}
+	}
+	var ledgers corev1.ConfigMapList
+	if err := c.Client.List(ctx, &ledgers, client.InNamespace(c.Namespace),
+		client.MatchingLabels{LabelLedger: yes}); err != nil {
+		return "", fmt.Errorf("list ledgers: %w", err)
+	}
+	for i := range ledgers.Items {
+		var l Ledger
+		if err := json.Unmarshal([]byte(ledgers.Items[i].Data[ledgerKey]), &l); err != nil {
+			return "", fmt.Errorf("decode ledger %s: %w", ledgers.Items[i].Name, err)
+		}
+		if l.VPC.UID == r.VPC.UID && (overlaps(l.Connectors) || overlaps(l.Pools)) {
+			return "the VPC's allocation ledger in cell " + l.Cell, nil
+		}
+	}
+	return "", nil
 }
 
 // write creates r, or updates s, which holds existing, when r differs.

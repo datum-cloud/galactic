@@ -439,3 +439,34 @@ func (f *keyFixture) keyRecords() []*Record {
 	}
 	return out
 }
+
+// TestAssignedRangesSession authorizes a key whose writer assigned its
+// ranges: the grant and its EdgeService carry them, and the API refuses a
+// prefix without a pool.
+func TestAssignedRangesSession(t *testing.T) {
+	f := startKeyFixture(t)
+	ctx := context.Background()
+	key := vectorKey()
+	resource := assign(authorizedKey("assigned", "", publicHex(key)), assignedPrefix, assignedPool)
+	f.create(resource)
+	f.sync()
+	f.wantReason(resource, ReasonAuthorized)
+	req := f.req(newToken(t, key, f.clock()), vpcSelector, "nonceA0000000001")
+	req.Authority, req.EndpointRef = "gateway.example.com:443", f.endpointRef
+	g, err := f.auth.Authorize(ctx, podID(testPodA), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := f.service(g)
+	if g.Prefix.String() != assignedPrefix || s == nil || len(s.Spec.Prefixes) != 1 ||
+		s.Spec.Prefixes[0] != assignedPrefix || s.Spec.ClientPool != assignedPool {
+		t.Fatalf("grant %+v, service %+v", g, s)
+	}
+	if _, err := f.auth.Refresh(ctx, podID(testPodA), g.Authorization, g.Revision, g.Service); err != nil {
+		t.Fatalf("Refresh = %v", err)
+	}
+	half := assign(authorizedKey("half", "", publicHex(seededKey(11))), assignedPrefix, "")
+	if err := f.admin.Create(ctx, half); err == nil {
+		t.Fatal("the API accepted a prefix without a clientPool")
+	}
+}

@@ -457,3 +457,132 @@ func TestKeyOnEveryEndpoint(t *testing.T) {
 	_, err := a.matchKey(ctx, AuthorizeRequest{Credential: token, VPC: vectorVPC, Authority: vectorHost}, now)
 	expectErr(t, "token for the endpoint the key was revoked on", err, connectip.ErrUnauthenticated)
 }
+
+const (
+	assignedPrefix = "fd20:a1b:2c3d:20:0:1::/96"
+	assignedPool   = "fd20:a1b:2c3d:20:0:2::/96"
+	freePrefix     = "fd20:a1b:2c3d:20:0:6::/96"
+	freePool       = "fd20:a1b:2c3d:20:0:7::/96"
+)
+
+// assign sets the ranges key's writer assigned.
+func assign(key *galacticv1alpha1.MASQUEAuthorizedKey, prefix, pool string) *galacticv1alpha1.MASQUEAuthorizedKey {
+	key.Spec.Prefix, key.Spec.ClientPool = prefix, pool
+	return key
+}
+
+// TestAssignedRanges covers a key whose writer assigned its /96 and pool:
+// the authority uses them, takes nothing from the ledger, and refuses
+// ranges that are malformed, outside the VPC or already held.
+func TestAssignedRanges(t *testing.T) { //nolint:gocyclo // one ordered scenario over one fake API
+	e := newKeyEnv(t)
+	ctx := context.Background()
+	key := publicHex(vectorKey())
+	first := assign(authorizedKey("first", "dddddddd-0000-4000-8000-000000000001", key), assignedPrefix, assignedPool)
+	e.create(first)
+	e.sync()
+	e.wantReason(first, metav1.ConditionTrue, ReasonAuthorized)
+	r := e.record(key)
+	if r == nil || r.Assigned == nil || r.Assigned.Prefix.String() != assignedPrefix ||
+		r.Assigned.Pool.String() != assignedPool || e.read(first).Status.Prefix != assignedPrefix {
+		t.Fatalf("record %+v, status prefix %s", r, e.read(first).Status.Prefix)
+	}
+	revision := r.Revision
+	l, _, err := e.ctl.ledgers().Read(ctx, e.vpcUID, testCell)
+	if err != nil || len(l.Entries) != 0 {
+		t.Fatalf("ledger after an assigned key: %+v, %v", l, err)
+	}
+	a := &Authority{Client: e.c, Namespace: testNS, Provider: testProvider, Cell: testCell}
+	entry, err := a.allocation(ctx, r)
+	if err != nil || entry.Prefix.String() != assignedPrefix || entry.Pool.String() != assignedPool ||
+		entry.Allocation == "" {
+		t.Fatalf("allocation = %+v, %v", entry, err)
+	}
+
+	t.Run("a VPC without a ledger still authorizes", func(t *testing.T) {
+		_, cm, err := e.ctl.ledgers().Read(ctx, e.vpcUID, testCell)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.c.Delete(ctx, cm); err != nil {
+			t.Fatal(err)
+		}
+		e.sync()
+		e.wantReason(first, metav1.ConditionTrue, ReasonAuthorized)
+		if cur := e.record(key); cur == nil || cur.Revision != revision {
+			t.Fatalf("record without a ledger %+v", cur)
+		}
+		ref := VPCRef{Namespace: tenantNS, Name: vpcName, UID: e.vpcUID}
+		if err := e.ctl.ledgers().Init(ctx, ref, testCell, testConnectors, testPools); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("new ranges end what the earlier ones issued", func(t *testing.T) {
+		const moved = "fd20:a1b:2c3d:20:0:3::/96"
+		e.update(first, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Prefix = moved })
+		e.sync()
+		cur := e.record(key)
+		if cur == nil || cur.Revision == revision || cur.Assigned.Prefix.String() != moved ||
+			e.read(first).Status.Prefix != moved {
+			t.Fatalf("record after moving the prefix %+v", cur)
+		}
+		moving, _ := a.allocation(ctx, cur)
+		if moving.Allocation == entry.Allocation {
+			t.Fatal("the allocation ID did not change with the prefix")
+		}
+		e.update(first, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Prefix = assignedPrefix })
+		e.sync()
+		revision = e.record(key).Revision
+	})
+	t.Run("ranges another key holds are refused", func(t *testing.T) {
+		other := scopedEndpoint()
+		other.Name, other.Spec.Hostname = "other-endpoint", otherHost
+		e.create(other)
+		putFence(t, e.c, other, 0)
+		rival := assign(authorizedKey("rival", "dddddddd-0000-4000-8000-000000000002", key),
+			"fd20:a1b:2c3d:20:0:4::/96", assignedPrefix)
+		rival.Spec.EndpointRef.Name = other.Name
+		e.create(rival)
+		for range 2 {
+			e.sync()
+			e.wantReason(rival, metav1.ConditionFalse, ReasonPrefixConflict)
+			e.wantReason(first, metav1.ConditionTrue, ReasonAuthorized)
+		}
+		if cur := e.record(key); cur == nil || cur.Revision != revision {
+			t.Fatalf("a rival's overlap changed the holder's record: %+v", cur)
+		}
+		e.update(rival, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.ClientPool = "fd20:a1b:2c3d:20:0:5::/96" })
+		e.sync()
+		e.wantReason(rival, metav1.ConditionTrue, ReasonAuthorized)
+	})
+	for name, tc := range map[string]struct {
+		prefix, pool, reason string
+	}{
+		"inside the ledger's connector range": {"fd20:a1b:2c3d:10:1:9::/96", freePool, ReasonPrefixConflict},
+		"pool inside the ledger's pool range": {freePrefix, "fd20:a1b:2c3d:10:2::100/120", ReasonPrefixConflict},
+		"outside the VPC":                     {"fd99:0:0:20:0:6::/96", freePool, ReasonInvalidSpec},
+		"prefix overlapping its own pool":     {freePrefix, "fd20:a1b:2c3d:20::/80", ReasonInvalidSpec},
+		"prefix that is not a /96":            {"fd20:a1b:2c3d:20:6::/80", freePool, ReasonInvalidSpec},
+		"only one of the two":                 {freePrefix, "", ReasonInvalidSpec},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := assign(authorizedKey("bad", "", publicHex(seededKey(9))), tc.prefix, tc.pool)
+			e.create(bad)
+			e.sync()
+			e.wantReason(bad, metav1.ConditionFalse, tc.reason)
+			if err := e.c.Delete(ctx, e.read(bad)); err != nil {
+				t.Fatal(err)
+			}
+			e.sync()
+		})
+	}
+	t.Run("dropping the ranges returns to the ledger", func(t *testing.T) {
+		e.update(first, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Prefix, k.Spec.ClientPool = "", "" })
+		e.sync()
+		cur := e.record(key)
+		if cur == nil || cur.Assigned != nil || cur.Revision == revision ||
+			!testConnectors.Contains(netip.MustParsePrefix(e.read(first).Status.Prefix).Addr()) {
+			t.Fatalf("record %+v, status prefix %s", cur, e.read(first).Status.Prefix)
+		}
+	})
+}

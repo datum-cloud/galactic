@@ -83,11 +83,46 @@ type Record struct {
 	Expires time.Time `json:"expires,omitzero"`
 	// Enabled is false once the operator revoked the connector.
 	Enabled bool `json:"enabled"`
+	// Assigned holds the ranges a key-bound record's writer assigned. With
+	// it the record has no ledger entry.
+	Assigned *Assignment `json:"assigned,omitempty"`
 	// Routes are the gVPC destinations the connector may reach, advertised
 	// to the client.
 	Routes []netip.Prefix `json:"routes,omitempty"`
 	// TrafficPolicy is copied into every EdgeService the record yields.
 	TrafficPolicy *galacticv1alpha1.TrafficPolicyBindingSpec `json:"trafficPolicy,omitempty"`
+}
+
+// Assignment is the /96 and attachment pool a MASQUEAuthorizedKey's writer
+// assigned, in place of a ledger entry.
+type Assignment struct {
+	Prefix netip.Prefix `json:"prefix"`
+	Pool   netip.Prefix `json:"pool"`
+}
+
+// validate reports the first malformed range of a.
+func (a *Assignment) validate() error {
+	p, pool := a.Prefix, a.Pool
+	switch {
+	case !p.IsValid() || !p.Addr().Is6() || p.Addr().Is4In6() || p.Bits() != 96 || p != p.Masked():
+		return fmt.Errorf("assigned prefix %s is not a masked IPv6 /96", p)
+	case !pool.IsValid() || !pool.Addr().Is6() || pool.Addr().Is4In6() || pool.Bits() < 64 || pool.Bits() > 120 ||
+		pool != pool.Masked():
+		return fmt.Errorf("assigned pool %s is not a masked IPv6 CIDR from /64 to /120", pool)
+	case p.Overlaps(pool):
+		return fmt.Errorf("assigned prefix %s overlaps assigned pool %s", p, pool)
+	}
+	return nil
+}
+
+// allocationSpace is the UUID namespace of an assignment's allocation ID.
+var allocationSpace = uuid.MustParse("3a0f5d1c-8f0e-4a55-b0c0-6c1a6c3b7e12")
+
+// entry is the allocation a's record has in place of a ledger entry. Its ID
+// changes with either range, as a ledger entry's does when it is replaced.
+func (a *Assignment) entry(connector string) Entry {
+	id := uuid.NewSHA1(allocationSpace, []byte(a.Prefix.String()+"\x00"+a.Pool.String())).String()
+	return Entry{Connector: connector, Allocation: id, Prefix: a.Prefix, Pool: a.Pool}
 }
 
 // RecordName is the name of connector's grant record Secret.
@@ -132,7 +167,19 @@ func (r *Record) validate() error {
 			return fmt.Errorf("route %s is not a masked IPv6 prefix", p)
 		}
 	}
-	return nil
+	return r.validAssignment()
+}
+
+// validAssignment reports malformed assigned ranges, or ones on a record
+// that is not key-bound.
+func (r *Record) validAssignment() error {
+	switch {
+	case r.Assigned == nil:
+		return nil
+	case r.PublicKey == "":
+		return errors.New("only a key-bound record has assigned ranges")
+	}
+	return r.Assigned.validate()
 }
 
 // decodeRecord reads the record of a grant Secret.

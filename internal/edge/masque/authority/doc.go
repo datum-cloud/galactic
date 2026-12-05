@@ -22,7 +22,10 @@
 // every endpoint of a VPC at once. Disabling or deleting the resource
 // deletes the record but keeps the /96 for the same key, endpoint and VPC.
 // Another resource for the same key, endpoint and VPC takes the record
-// over, under a new revision, only once the owner stops authorizing it. The controller checks only that the
+// over, under a new revision, only once the owner stops authorizing it. A
+// resource may carry the /96 and attachment pool its writer assigned; the
+// record then holds them and has no ledger entry, and the controller
+// refuses ranges that overlap another key's or a ledger's. The controller checks only that the
 // named VPC exists: isolation rests on who is bound to write the resource
 // and on the authority's tenant binding in the VPC's namespace, without
 // which it cannot read the VPC and grants nothing. A client presents a

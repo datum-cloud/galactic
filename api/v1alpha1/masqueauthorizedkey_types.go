@@ -29,6 +29,7 @@ type MASQUEAuthorizedKeyVPCReference struct {
 // gateway endpoint for one VPC.
 //
 // +kubebuilder:validation:XValidation:rule="self.publicKey == oldSelf.publicKey && self.endpointRef == oldSelf.endpointRef && self.vpcRef == oldSelf.vpcRef",message="publicKey, endpointRef and vpcRef are immutable"
+// +kubebuilder:validation:XValidation:rule="has(self.prefix) == has(self.clientPool)",message="prefix and clientPool are set together"
 type MASQUEAuthorizedKeySpec struct {
 	// EndpointRef is the MASQUEEndpoint the key may authenticate to.
 	EndpointRef MASQUEAuthorizedKeyEndpointReference `json:"endpointRef"`
@@ -43,15 +44,34 @@ type MASQUEAuthorizedKeySpec struct {
 	// +kubebuilder:validation:items:MaxLength=43
 	// +kubebuilder:validation:XValidation:rule="self.all(r, isCIDR(r) && cidr(r).ip().family() == 6 && cidr(r) == cidr(r).masked())",message="each route must be a masked IPv6 CIDR"
 	Routes []string `json:"routes,omitempty"`
+	// Prefix is the IPv6 /96, inside the VPC, the writer assigns to the key
+	// on the endpoint. With it and ClientPool set, the authority uses them
+	// and allocates nothing from the VPC's ledger. Without them it
+	// allocates both from the ledger. The writer keeps assigned ranges
+	// unique in the VPC; the authority refuses one that overlaps another
+	// key's or a ledger's.
+	// +optional
+	// +kubebuilder:validation:MaxLength=43
+	// +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self) == cidr(self).masked() && cidr(self).prefixLength() == 96",message="prefix must be a masked IPv6 /96"
+	Prefix string `json:"prefix,omitempty"`
+	// ClientPool is the IPv6 range, inside the VPC, the gateway's
+	// attachments for the key take their addresses from: a masked CIDR from
+	// /64 to /120 that does not overlap Prefix. It is set together with
+	// Prefix.
+	// +optional
+	// +kubebuilder:validation:MaxLength=43
+	// +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self) == cidr(self).masked() && cidr(self).prefixLength() >= 64 && cidr(self).prefixLength() <= 120",message="clientPool must be a masked IPv6 CIDR from /64 to /120"
+	ClientPool string `json:"clientPool,omitempty"`
 	// Enabled is false to revoke the key without deleting the resource.
 	Enabled bool `json:"enabled"`
 }
 
 // MASQUEAuthorizedKeyStatus reports the key's grant.
 type MASQUEAuthorizedKeyStatus struct {
-	// Prefix is the IPv6 /96 allocated to the key on the endpoint in the
-	// VPC. It stays the same for the same key, endpoint and VPC, also after
-	// disable or deletion.
+	// Prefix is the IPv6 /96 the key has on the endpoint in the VPC: the
+	// spec's when one is assigned, otherwise the ledger's, which stays the
+	// same for the same key, endpoint and VPC, also after disable or
+	// deletion.
 	// +optional
 	Prefix string `json:"prefix,omitempty"`
 	// ObservedGeneration is the generation the status describes.
