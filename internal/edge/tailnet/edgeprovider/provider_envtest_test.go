@@ -6,6 +6,7 @@ package edgeprovider
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/netip"
@@ -198,6 +199,27 @@ func (h *harness) eventually(what string, cond func() bool) {
 			h.t.Fatalf("timed out waiting for %s", what)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// fence fences the instance's lease as galactic-controller does. The provider
+// renews the lease concurrently, so a renewal between the read and the fence
+// is a conflict, and the fence is retried on the renewed record.
+func (h *harness) fence(ctx context.Context, name string) {
+	h.t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		l, err := h.p.cfg.Claims.Store.Get(ctx, name)
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		err = provider.Fence(ctx, h.c, podNS, l)
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, claim.ErrConflict) || time.Now().After(deadline) {
+			h.t.Fatal(err)
+		}
 	}
 }
 
@@ -417,13 +439,7 @@ func TestProviderLifecycle(t *testing.T) {
 	}
 
 	// galactic-controller fences the lease; every shard stops forwarding.
-	l, err := h.p.cfg.Claims.Store.Get(ctx, inst.Name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := provider.Fence(ctx, h.c, podNS, l); err != nil {
-		t.Fatal(err)
-	}
+	h.fence(ctx, inst.Name)
 	h.eventually("forwarding to stop", func() bool { return !table().Forwarding() })
 	if h.p.Ready() {
 		t.Error("Ready without the lease")
@@ -439,7 +455,7 @@ func TestProviderLifecycle(t *testing.T) {
 	if !e.closed {
 		t.Error("engine not closed")
 	}
-	err = h.c.Get(ctx, client.ObjectKeyFromObject(&att), &att)
+	err := h.c.Get(ctx, client.ObjectKeyFromObject(&att), &att)
 	if !apierrors.IsNotFound(err) && att.DeletionTimestamp == nil {
 		t.Errorf("attachment not deleted: %v", err)
 	}
