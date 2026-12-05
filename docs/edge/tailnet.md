@@ -5,7 +5,7 @@ A tailnet lets a stock Tailscale client join one VPC. Each device gets an IPv6 `
 - `tailnet-control`, the Tailscale coordination server;
 - `tailnet-provider`, an Edge provider using `PacketAccess`, `PrefixReachability` and `PublicListener`.
 
-Status: the resources, the address allocator, the `EdgeService` derivation, the control server and the provider data path exist (`api/v1alpha1/tailnet_types.go`, `internal/edge/tailnet`, `internal/edge/tailnet/control`, `internal/edge/tailnet/datapath`, `internal/edge/tailnet/edgeprovider`, `cmd/tailnet-control`, `cmd/tailnet-provider`). Slot listeners and packaging are not built yet. This page is the design they implement.
+Status: the resources, the address allocator, the `EdgeService` derivation, the control server, the provider data path and the slot listeners exist (`api/v1alpha1/tailnet_types.go`, `internal/edge/tailnet`, `internal/edge/tailnet/control`, `internal/edge/tailnet/datapath`, `internal/edge/tailnet/edgeprovider`, `cmd/tailnet-control`, `cmd/tailnet-provider`). The engines do not yet send and receive on their slot's listener ([#1620](https://github.com/datum-cloud/galactic/issues/1620)), and packaging is not built yet. This page is the design they implement.
 
 ## Resources and writers
 
@@ -58,7 +58,7 @@ A tailnet uses its first 64 shards, each with 1024 slots:
 
 `UpdateEdgeService` copies the traffic policy onto an existing service, and adds the client pool to one issued without it. The API fixes a pool once set. The provider, VPC, capabilities and prefixes stay as first issued.
 
-The per-slot ingress `EdgeService` behind each listener is separate, and belongs to the [slot listener Task](https://github.com/datum-cloud/galactic/issues/1610).
+The per-slot ingress `EdgeService` behind each listener is separate; see [Slot listeners](#slot-listeners).
 
 ## Revocation
 
@@ -115,7 +115,7 @@ Every refusal happens before an address is allocated. A single-use key is spent 
 - Peers are read only from the node's own `Tailnet`, by UID.
 - Every change to a `Tailnet`, `TailnetDevice`, `EdgeRoute`, `EdgeService` or `EdgeInstance` makes each open stream rebuild its netmap. A stream sends only when its netmap changed, so a holder change reaches only that shard's devices. A device or holder expiry wakes the stream without an API change.
 - A device's stream ends when its `TailnetDevice` is deleted or expires; a provider's ends when its `EdgeInstance` is gone.
-- Until the [slot listener Task](https://github.com/datum-cloud/galactic/issues/1610) lands, a holder's endpoints are the ones its provider reports. No DERP map is served.
+- With `--slots` set, a device sees its holder at the holder's [slot listener](#slot-listeners): each `--slot-addresses` address at `--slot-base-port` plus the slot, the ordinal ending the holder pod's name. The endpoint moves when the holder does. Without `--slots`, a holder's endpoints are the ones its provider reports. No DERP map is served.
 
 ### Replicas
 
@@ -180,6 +180,37 @@ A device's lease is 10 minutes (`--device-lease`). A netmap that newly lists the
 | `galactic_tailnet_provider_dropped_packets_total` | counter | `direction`,`reason` | Packets dropped between a device (`to_vpc`) or the VPC (`to_devices`) and the packet device, by reason |
 
 `reason` is one of `not_forwarding`, `malformed`, `unknown_device`, `device_lease_expired` and `destination_not_allowed` (`to_vpc` only).
+
+## Slot listeners
+
+A gateway listener picks a backend by client, not by shard, so one listener shared by every provider pod cannot steer a device to its shard's holder. Each StatefulSet slot gets its own public UDP port instead.
+
+### What tailnet-control writes
+
+With `--slots N`, `tailnet-control` writes two objects per slot `i` below `N`, both named `tailnet-slot-<i>`, in `--slot-namespace` (default `galactic-system`). Both carry the label `tailnet.galactic.datumapis.com/slot: "<i>"`.
+
+- **`EdgeService`**: `SocketAccess` and `PublicListener` for the provider on its ingress gVPC `edge-ingress-<provider>`. The client pool is `/120` number `i` of the gVPC's IPv6 network, so no two slots' pools overlap. `--slot-ingress-policy` and `--slot-egress-policy` name its traffic policies; without them, the gVPC's default denies all.
+- **`EdgeListener`**: `--slot-addresses` (one IPv6, one IPv4 or one of each), one UDP port `--slot-base-port` plus `i` with the same backend port, `healthPort` `--slot-health-port`, session affinity `ClientIP` and failure policy `FailClosed`.
+
+The reconciler runs on the leader. It waits for the ingress gVPC and never changes or deletes an object at a slot name that lacks the label or names another provider. A service whose ingress gVPC was recreated, or whose pool moved, is deleted and created again, since the API fixes both.
+
+### Scaling down
+
+A slot at or above `--slots` keeps its objects while it still holds a shard: an `EdgeRoute` of the provider has an unreleased claim, or an acceptance, by an `EdgeInstance` whose pod name ends with that ordinal. Once none does, `tailnet-control` deletes the listener, then the service on a later pass.
+
+### What the provider does
+
+With `--slot-namespace` set, `tailnet-provider`:
+
+1. Keeps one `SocketAccess` attachment to `tailnet-slot-<slot>` (or `--slot-service`). It refuses a service whose slot label is not its own ordinal and requests no attachment to it.
+2. Once galactic-edge programs the attachment, serves TCP `--slot-health-port` on the attachment's address in its pod VRF. It reports the attachment Ready while that serves and it holds its lease.
+3. Reads the slot listener's `status.backends`. While its own attachment is not a serving backend, for example while core reports `LocalBackendsExcluded`, it releases every shard and claims none. Another slot's pod then takes them, and their devices move with the netmap. When the backend serves again, it claims its shards again.
+
+Without `--slot-namespace`, the provider claims its shards whatever a listener reports.
+
+Core serves a listener backend on a node that a `NetworkGateway` targets only while that gateway reports `localDelivery` (see [the provider contract](provider-contract.md#public-listener)). Provider pods therefore need gateway local delivery on their nodes, or must run on nodes no gateway targets.
+
+The engines' WireGuard sockets are not yet bound to the slot attachment. The pinned `tailscale.com` has no hook to bind them to an address or VRF, and a slot's one port must be shared by its pod's engines. [#1620](https://github.com/datum-cloud/galactic/issues/1620) tracks it.
 
 ## Bounds the later Tasks enforce
 

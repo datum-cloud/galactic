@@ -203,7 +203,7 @@ func (h *harness) eventually(what string, cond func() bool) {
 
 // start creates a tailnet whose first three shards are in use, its
 // EdgeService, and a provider in slot 0 of 2, which holds shards 0 and 2.
-func start(t *testing.T) *harness {
+func start(t *testing.T, opts ...func(*Config)) *harness {
 	t.Helper()
 	c := startAPI(t)
 	ctx := context.Background()
@@ -227,7 +227,7 @@ func start(t *testing.T) *harness {
 	h := &harness{t: t, c: c, clk: &clock{}, tn: tn, svc: svc, done: make(chan error, 1)}
 	claims := &claim.Instance{ID: "holder", Clock: h.clk.read, Params: params,
 		Store: provider.InstanceStore{Client: c, Namespace: podNS, Now: func() time.Time { return time.Now() }}}
-	h.p, err = New(Config{
+	cfg := Config{
 		Client: c, Provider: providerName, Slot: 0, Slots: 2, Claims: claims,
 		Pod: Pod{Namespace: podNS, Name: "tailnet-provider-0", UID: "pod-uid", Node: nodeName, BootID: "boot"},
 		OpenDevice: func(name string) (datapath.PacketDevice, error) {
@@ -246,7 +246,11 @@ func start(t *testing.T) *harness {
 		Tick: 20 * time.Millisecond, Renew: 20 * time.Millisecond,
 		Now: func() time.Time { return now },
 		Log: testLog(),
-	})
+	}
+	for _, o := range opts {
+		o(&cfg)
+	}
+	h.p, err = New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

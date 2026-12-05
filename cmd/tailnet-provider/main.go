@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -33,11 +34,13 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/sys/unix"
 
 	"go.datum.net/galactic/internal/edge/claim"
 	"go.datum.net/galactic/internal/edge/masque"
 	"go.datum.net/galactic/internal/edge/masque/service"
 	"go.datum.net/galactic/internal/edge/provider"
+	"go.datum.net/galactic/internal/edge/tailnet"
 	"go.datum.net/galactic/internal/edge/tailnet/datapath"
 	"go.datum.net/galactic/internal/edge/tailnet/edgeprovider"
 	"go.datum.net/galactic/internal/edge/timing"
@@ -55,6 +58,8 @@ type options struct {
 	provider, controlURL, tokenFile, stateDir, healthListen string
 	slot, slots, mtu                                        int
 	deviceLease                                             time.Duration
+	slotNamespace, slotService                              string
+	slotHealthPort                                          int
 }
 
 func newRootCommand() *cobra.Command {
@@ -88,6 +93,12 @@ func newRootCommand() *cobra.Command {
 	f.IntVar(&o.mtu, "mtu", datapath.DefaultMTU, "MTU the engines are told the packet devices have")
 	f.DurationVar(&o.deviceLease, "device-lease", datapath.DefaultDeviceLease,
 		"How long a device forwards after the netmap stream last renewed it")
+	f.StringVar(&o.slotNamespace, "slot-namespace", "",
+		"Namespace of the slot EdgeServices and EdgeListeners tailnet-control writes; empty turns the slot listener off")
+	f.StringVar(&o.slotService, "slot-service", "",
+		"Slot EdgeService to attach to; empty takes tailnet-slot-<slot>. A service of another slot is refused")
+	f.IntVar(&o.slotHealthPort, "slot-health-port", 9191,
+		"TCP port served on the slot attachment for the gateway's health check, as tailnet-control --slot-health-port")
 	return cmd
 }
 
@@ -105,18 +116,43 @@ func (o *options) validate() error {
 		return errors.New("--mtu must be at least 1280")
 	case o.deviceLease <= 0:
 		return errors.New("--device-lease must be positive")
+	case o.slotNamespace != "" && (o.slotHealthPort < 1 || o.slotHealthPort > 65535):
+		return errors.New("--slot-health-port must be a TCP port")
 	}
 	return nil
 }
 
 // slotFromPodName returns the ordinal a StatefulSet pod's name ends with.
 func slotFromPodName(name string) (int, error) {
-	i := strings.LastIndexByte(name, '-')
-	n, err := strconv.Atoi(name[i+1:])
-	if i < 0 || err != nil || n < 0 {
-		return 0, fmt.Errorf("pod name %q does not end with a StatefulSet ordinal; set --slot", name)
+	n, err := tailnet.SlotFromPodName(name)
+	if err != nil {
+		return 0, fmt.Errorf("%w; set --slot", err)
 	}
 	return n, nil
+}
+
+// listenHealth opens a TCP listener on address port, bound to the VRF
+// device vrf. Binding a socket to a device needs no capability as long as
+// the socket is not already bound to one.
+func listenHealth(ctx context.Context, vrf string, address netip.Addr, port uint16) (net.Listener, error) {
+	lc := net.ListenConfig{Control: func(_, _ string, c syscall.RawConn) error {
+		var serr error
+		if err := c.Control(func(fd uintptr) {
+			serr = unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, vrf)
+		}); err != nil {
+			return err
+		}
+		return serr
+	}}
+	network := "tcp6"
+	if address.Is4() {
+		network = "tcp4"
+	}
+	ln, err := lc.Listen(ctx, network, net.JoinHostPort(address.String(), strconv.Itoa(int(port))))
+	if err != nil {
+		return nil, fmt.Errorf("listen on TCP %s port %d in VRF %s: %w", address, port, vrf, err)
+	}
+	return ln, nil
 }
 
 // authKey is the key a provider node registers into tailnet with:
@@ -187,6 +223,8 @@ func run(parent context.Context, o *options) error {
 			return e, nil
 		},
 		DeviceLease: o.deviceLease, MTU: o.mtu, Renew: timing.RenewInterval, Log: log,
+		SlotListener: edgeprovider.SlotConfig{Namespace: o.slotNamespace, Service: o.slotService,
+			HealthPort: uint16(o.slotHealthPort), ListenHealth: listenHealth},
 	})
 	if err != nil {
 		return err
@@ -197,7 +235,7 @@ func run(parent context.Context, o *options) error {
 	}
 	defer health.close()
 	log.Info("serving tailnet devices", "provider", o.provider, "controlURL", o.controlURL, "slot", o.slot,
-		"slots", o.slots)
+		"slots", o.slots, "slotNamespace", o.slotNamespace)
 	runErr := make(chan error, 1)
 	go func() {
 		runErr <- p.Run(ctx, func() (context.Context, context.CancelFunc) {

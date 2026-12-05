@@ -45,8 +45,20 @@ func (s *Server) Setup(ctx context.Context, mgr manager.Manager) error {
 			return fmt.Errorf("watch %T: %w", obj, err)
 		}
 	}
-	return (&EdgeServiceReconciler{Client: s.Direct, Reader: mgr.GetClient(), Provider: s.Provider}).
-		SetupWithManager(mgr)
+	if err := (&EdgeServiceReconciler{Client: s.Direct, Reader: mgr.GetClient(), Provider: s.Provider}).
+		SetupWithManager(mgr); err != nil {
+		return err
+	}
+	if !s.Slots.Enabled() {
+		return nil
+	}
+	if err := s.Slots.Validate(); err != nil {
+		return err
+	}
+	// The netmap reads the holder's slot from its EdgeInstance, which the
+	// informer above already watches.
+	return (&SlotReconciler{Client: s.Direct, Reader: mgr.GetClient(), Config: s.Slots,
+		ProviderNamespace: s.ProviderNamespace}).SetupWithManager(mgr)
 }
 
 // EdgeServiceReconciler issues each Tailnet's EdgeService: it creates the

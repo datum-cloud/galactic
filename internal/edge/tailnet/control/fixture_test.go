@@ -40,6 +40,7 @@ import (
 	"tailscale.com/types/views"
 	"tailscale.com/util/eventbus"
 
+	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/admission"
 	"go.datum.net/galactic/internal/edge/provider"
@@ -86,6 +87,7 @@ func testScheme() *runtime.Scheme {
 	s := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(s))
 	utilruntime.Must(galacticv1alpha1.AddToScheme(s))
+	utilruntime.Must(cloudv1alpha1.AddToScheme(s))
 	return s
 }
 
@@ -119,6 +121,10 @@ type fixture struct {
 }
 
 type fixtureOption func(*Config)
+
+func withSlots(c tailnet.SlotConfig) fixtureOption {
+	return func(cfg *Config) { cfg.Slots = c }
+}
 
 func withMinCapabilityVersion(v tailcfg.CapabilityVersion) fixtureOption {
 	return func(c *Config) { c.MinCapabilityVersion = v }
@@ -279,9 +285,15 @@ type pod struct {
 // newPod creates a provider pod's EdgeInstance and a token for it from sa.
 func (f *fixture) newPod(sa string) pod {
 	f.t.Helper()
+	return f.newPodNamed(sa, "tailnet-provider-0")
+}
+
+// newPodNamed is newPod for a pod named podName, whose ordinal is its slot.
+func (f *fixture) newPodNamed(sa, podName string) pod {
+	f.t.Helper()
 	uid := uuid.NewString()
 	p := pod{uid: uid, instance: provider.InstanceName(uid), token: "token-" + uid}
-	f.create(provider.NewInstance(f.provNS, testProvider, "tailnet-provider-0", uid, "node-a", uuid.NewString()))
+	f.create(provider.NewInstance(f.provNS, testProvider, podName, uid, "node-a", uuid.NewString()))
 	f.reviewer.mu.Lock()
 	f.reviewer.users[p.token] = authenticationv1.UserInfo{
 		Username: "system:serviceaccount:" + f.provNS + ":" + sa,

@@ -46,6 +46,7 @@ func TestValidate(t *testing.T) {
 		"no device lease":  func(o *options) { o.deviceLease = 0 },
 		"no token file":    func(o *options) { o.tokenFile = "" },
 		"negative slot -2": func(o *options) { o.slot = -2 },
+		"slot health port": func(o *options) { o.slotNamespace, o.slotHealthPort = "galactic-system", 0 },
 	} {
 		o := valid()
 		mutate(o)

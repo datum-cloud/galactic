@@ -18,12 +18,14 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"go.miloapis.com/instrumentation/metrics"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -35,10 +37,12 @@ import (
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 
+	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/certreload"
 	"go.datum.net/galactic/internal/cloud/leaderelection"
 	"go.datum.net/galactic/internal/edge/admission"
+	"go.datum.net/galactic/internal/edge/tailnet"
 	"go.datum.net/galactic/internal/edge/tailnet/control"
 	"go.datum.net/galactic/internal/logging"
 	"go.datum.net/galactic/internal/metadata"
@@ -71,6 +75,60 @@ type serveOptions struct {
 	provider, providerNamespace, providerSA, audience, namespace           string
 	minCapabilityVersion                                                   int
 	leaderElect                                                            bool
+	slots                                                                  slotOptions
+}
+
+// slotOptions are the flags that expose each provider slot through its own
+// UDP EdgeListener.
+type slotOptions struct {
+	count                                  int
+	addresses                              []string
+	basePort, healthPort                   int
+	namespace, ingressPolicy, egressPolicy string
+}
+
+func (o *slotOptions) bind(f *pflag.FlagSet) {
+	f.IntVar(&o.count, "slots", 0,
+		"Provider StatefulSet slots to expose, one UDP EdgeListener each; 0 writes none")
+	f.StringSliceVar(&o.addresses, "slot-addresses", nil,
+		"Public addresses every slot listener shares: one IPv6, one IPv4 or one of each")
+	f.IntVar(&o.basePort, "slot-base-port", 41641, "Slot 0's UDP port; slot i serves on this port plus i")
+	f.IntVar(&o.healthPort, "slot-health-port", 9191, "TCP port the gateway probes on each slot's provider pod")
+	f.StringVar(&o.namespace, "slot-namespace", "galactic-system",
+		"Gateway namespace holding the provider's ingress gVPC and the slots' EdgeServices and EdgeListeners")
+	f.StringVar(&o.ingressPolicy, "slot-ingress-policy", "",
+		"TrafficPolicy in --slot-namespace for traffic the slots deliver to the provider; empty denies all")
+	f.StringVar(&o.egressPolicy, "slot-egress-policy", "",
+		"TrafficPolicy in --slot-namespace for traffic the provider sends through its slot; empty denies all")
+}
+
+// config returns the slot configuration the flags describe.
+func (o *slotOptions) config(provider string) (tailnet.SlotConfig, error) {
+	c := tailnet.SlotConfig{Provider: provider, Namespace: o.namespace, Slots: o.count}
+	if o.count == 0 {
+		return c, nil
+	}
+	if o.count < 0 || o.basePort < 1 || o.basePort > 65535 || o.healthPort < 1 || o.healthPort > 65535 {
+		return c, errors.New("--slots, --slot-base-port and --slot-health-port must be positive, the ports at most 65535")
+	}
+	for _, a := range o.addresses {
+		addr, err := netip.ParseAddr(strings.TrimSpace(a))
+		if err != nil {
+			return c, fmt.Errorf("--slot-addresses: %w", err)
+		}
+		c.Addresses = append(c.Addresses, addr)
+	}
+	c.BasePort, c.HealthPort = uint16(o.basePort), uint16(o.healthPort)
+	if o.ingressPolicy != "" || o.egressPolicy != "" {
+		c.TrafficPolicy = &galacticv1alpha1.TrafficPolicyBindingSpec{}
+		if o.ingressPolicy != "" {
+			c.TrafficPolicy.IngressPolicyRef = &galacticv1alpha1.LocalPolicyReference{Name: o.ingressPolicy}
+		}
+		if o.egressPolicy != "" {
+			c.TrafficPolicy.EgressPolicyRef = &galacticv1alpha1.LocalPolicyReference{Name: o.egressPolicy}
+		}
+	}
+	return c, c.Validate()
 }
 
 func newServeCommand() *cobra.Command {
@@ -100,6 +158,7 @@ func newServeCommand() *cobra.Command {
 	f.BoolVar(&o.leaderElect, "leader-elect", true, "Elect one serving replica")
 	f.StringVar(&o.namespace, "namespace", os.Getenv("POD_NAMESPACE"),
 		"Namespace of the leader election Lease (env POD_NAMESPACE)")
+	o.slots.bind(f)
 	return cmd
 }
 
@@ -114,6 +173,10 @@ func serve(ctx context.Context, o *serveOptions) error {
 	if (o.certFile == "") != (o.keyFile == "") {
 		return errors.New("--tls-cert and --tls-key are set together")
 	}
+	slots, err := o.slots.config(o.provider)
+	if err != nil {
+		return err
+	}
 	controlKey, err := readControlKey(o.controlKeyFile)
 	if err != nil {
 		return err
@@ -121,6 +184,7 @@ func serve(ctx context.Context, o *serveOptions) error {
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(galacticv1alpha1.AddToScheme(scheme))
+	utilruntime.Must(cloudv1alpha1.AddToScheme(scheme))
 	cfg, err := ctrl.GetConfig()
 	if err != nil {
 		return err
@@ -152,6 +216,7 @@ func serve(ctx context.Context, o *serveOptions) error {
 		ProviderNamespace:      o.providerNamespace,
 		ProviderServiceAccount: admission.ServiceAccount{Namespace: saNS, Name: saName},
 		MinCapabilityVersion:   tailcfg.CapabilityVersion(o.minCapabilityVersion),
+		Slots:                  slots,
 		Log:                    slog.Default(),
 	})
 	if ctx == nil {
@@ -193,7 +258,7 @@ func serve(ctx context.Context, o *serveOptions) error {
 		_ = metricsSrv.Shutdown(shutdown)
 	}()
 	slog.Info("starting", "listen", o.listen, "tls", cs.tls != nil, "provider", o.provider,
-		"providerNamespace", o.providerNamespace, "minCapabilityVersion", o.minCapabilityVersion)
+		"providerNamespace", o.providerNamespace, "minCapabilityVersion", o.minCapabilityVersion, "slots", slots.Slots)
 	return mgr.Start(ctrl.SetupSignalHandler())
 }
 
