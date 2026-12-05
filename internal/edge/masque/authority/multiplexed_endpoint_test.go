@@ -302,7 +302,7 @@ func TestLegacyManagedCoexistenceAuthority(t *testing.T) {
 	for _, protocol := range []string{"h3", "h2"} {
 		t.Run(protocol, func(t *testing.T) {
 			if protocol == "h2" && !connectip.ExtendedConnectEnabled() {
-				t.Skip("start tests with GODEBUG=http2xconnect=1")
+				t.Skip("HTTP/2 Extended CONNECT is unavailable in this process")
 			}
 			fixture := startFixture(t)
 			endpoint := scopedEndpoint()
@@ -412,7 +412,7 @@ func TestManagedEndpointMultiplexedAuthority(t *testing.T) {
 	for _, protocol := range []string{"h3", "h2"} {
 		t.Run(protocol, func(t *testing.T) {
 			if protocol == "h2" && !connectip.ExtendedConnectEnabled() {
-				t.Skip("start tests with GODEBUG=http2xconnect=1")
+				t.Skip("HTTP/2 Extended CONNECT is unavailable in this process")
 			}
 			fixture := startFixture(t)
 			endpoint := scopedEndpoint()

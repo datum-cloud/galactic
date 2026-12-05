@@ -120,7 +120,7 @@ func listenerHTTPS(t *testing.T, bound binding, endpoint *galacticv1alpha1.MASQU
 
 func TestManagedPublicListenerTransports(t *testing.T) {
 	if !connectip.ExtendedConnectEnabled() {
-		t.Skip("requires GODEBUG=http2xconnect=1")
+		t.Skip("HTTP/2 Extended CONNECT is unavailable in this process")
 	}
 	for _, address := range []string{"127.0.0.1:0", "[::1]:0"} {
 		t.Run(address, func(t *testing.T) { testManagedPublicListener(t, address) })
