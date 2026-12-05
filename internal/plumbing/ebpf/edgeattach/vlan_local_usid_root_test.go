@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -190,13 +191,17 @@ func (l *vtLab) vtTenant(usid netip.Addr) (*prog.UsidObjects, int) {
 }
 
 // vtAttachUsid selects usid_ingress's interfaces as galactic-cni does, from
-// this node's entry in the per-node list, writes their transport_vlan_table
-// rows and attaches usid_ingress to them in the gateway's namespace. It
-// returns the interfaces it attached to.
-func (l *vtLab) vtAttachUsid(objs *prog.UsidObjects) []string {
+// this node's entry in the per-node list, names (the public side's logical
+// interface when empty), writes their transport_vlan_table rows and attaches
+// usid_ingress to them in the gateway's namespace: the named ones and the
+// members a bond under them expands to.
+func (l *vtLab) vtAttachUsid(objs *prog.UsidObjects, names ...string) {
 	t := l.t
 	t.Helper()
-	t.Setenv(config.EnvCNIEBPFInterfacesByNode, vtNode+"="+l.pubLogical)
+	if len(names) == 0 {
+		names = []string{l.pubLogical}
+	}
+	t.Setenv(config.EnvCNIEBPFInterfacesByNode, vtNode+"="+strings.Join(names, ","))
 	t.Setenv(config.EnvCNIEBPFInterfaces, "") // ApplyNodeOverride sets it; restore after
 	t.Setenv(config.EnvCNINodeName, "")
 	t.Setenv(config.EnvNodeNameLegacy, vtNode)
@@ -207,8 +212,8 @@ func (l *vtLab) vtAttachUsid(objs *prog.UsidObjects) []string {
 		if err != nil {
 			return err
 		}
-		if !slices.Equal(applied, []string{l.pubLogical}) {
-			return fmt.Errorf("node override applied %v, want [%s]", applied, l.pubLogical)
+		if !slices.Equal(applied, names) {
+			return fmt.Errorf("node override applied %v, want %v", applied, names)
 		}
 		if targets, err = attach.ResolveInterfaces(); err != nil {
 			return err
@@ -220,8 +225,13 @@ func (l *vtLab) vtAttachUsid(objs *prog.UsidObjects) []string {
 		t.Logf("usid_ingress targets %v, transport contexts %v", targets, contexts)
 		return attach.Attach(objs.UsidIngress, targets)
 	})
-	if !slices.Equal(targets, []string{l.pubLogical}) {
-		t.Fatalf("usid_ingress resolved to %v, want only the public VLAN netdevice %s", targets, l.pubLogical)
+	if len(names) == 1 && !slices.Equal(targets, names) {
+		t.Fatalf("usid_ingress resolved to %v, want only %v", targets, names)
+	}
+	for _, name := range names {
+		if !slices.Contains(targets, name) {
+			t.Fatalf("usid_ingress resolved to %v, which leaves out %s", targets, name)
+		}
 	}
 	in(t, l.gw, func() error {
 		var row prog.UsidTransportVlanValue
@@ -234,7 +244,6 @@ func (l *vtLab) vtAttachUsid(objs *prog.UsidObjects) []string {
 		}
 		return nil
 	})
-	return targets
 }
 
 // TestVLANTransport_SameNodeDeliveryThroughUsidIngress covers same-node
