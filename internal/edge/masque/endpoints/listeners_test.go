@@ -54,7 +54,7 @@ func TestSharedListenersCheckEveryMultiplexedAuthority(t *testing.T) {
 	for _, protocol := range []string{"h2", "h3"} {
 		t.Run(protocol, func(t *testing.T) {
 			if protocol == "h2" && !connectip.ExtendedConnectEnabled() {
-				t.Skip("start tests with GODEBUG=http2xconnect=1 for extended CONNECT")
+				t.Skip("HTTP/2 Extended CONNECT is unavailable in this process")
 			}
 			registry := NewRegistry()
 			first, firstSecret := testEndpoint(t, "first", time.Now().Add(time.Hour))

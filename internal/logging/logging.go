@@ -62,6 +62,7 @@ var Binaries = []string{
 	"galactic-vrf",
 	"masque-authority",
 	"masque-provider",
+	"tailnet-control",
 	"tailnet-provider",
 }
 
