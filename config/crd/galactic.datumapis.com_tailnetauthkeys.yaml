@@ -81,8 +81,14 @@ spec:
                       maxLength: 253
                       minLength: 1
                       type: string
+                    uid:
+                      description: UID is the Tailnet's metadata.uid.
+                      maxLength: 36
+                      minLength: 1
+                      type: string
                   required:
                     - name
+                    - uid
                   type: object
               required:
                 - digest

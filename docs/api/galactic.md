@@ -1426,7 +1426,10 @@ _Appears in:_
 
 
 
-TailnetReference names a Tailnet in the referring object's namespace.
+TailnetReference names a Tailnet in the referring object's namespace. UID
+pins the reference to one Tailnet object, so a Tailnet deleted and
+recreated under the same name does not adopt the old one's devices and
+keys.
 
 
 
@@ -1437,6 +1440,7 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `name` _string_ | Name is the Tailnet's name. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
+| `uid` _string_ | UID is the Tailnet's metadata.uid. |  | MaxLength: 36 <br />MinLength: 1 <br /> |
 
 
 #### TailnetSpec

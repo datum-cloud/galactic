@@ -38,7 +38,7 @@ func TestDesiredEdgeService(t *testing.T) {
 		t.Errorf("metadata = %s/%s, want the tailnet's name and namespace", svc.Namespace, svc.Name)
 	}
 	owner := svc.OwnerReferences
-	if len(owner) != 1 || owner[0].Kind != "Tailnet" || owner[0].UID != tn.UID || owner[0].Controller == nil ||
+	if len(owner) != 1 || owner[0].Kind != TailnetKind || owner[0].UID != tn.UID || owner[0].Controller == nil ||
 		!*owner[0].Controller || owner[0].BlockOwnerDeletion == nil || !*owner[0].BlockOwnerDeletion {
 		t.Errorf("ownerReferences = %+v, want the tailnet as controller", owner)
 	}

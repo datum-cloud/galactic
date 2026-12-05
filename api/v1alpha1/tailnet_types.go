@@ -11,13 +11,22 @@ import (
 // TailnetShardPrefixLength is the only shard size a Tailnet accepts.
 const TailnetShardPrefixLength = 96
 
-// TailnetReference names a Tailnet in the referring object's namespace.
+// TailnetReference names a Tailnet in the referring object's namespace. UID
+// pins the reference to one Tailnet object, so a Tailnet deleted and
+// recreated under the same name does not adopt the old one's devices and
+// keys.
 type TailnetReference struct {
 	// Name is the Tailnet's name.
 	// +required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	Name string `json:"name"`
+
+	// UID is the Tailnet's metadata.uid.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=36
+	UID string `json:"uid"`
 }
 
 // TailnetSpec makes one VPC reachable to Tailscale devices.

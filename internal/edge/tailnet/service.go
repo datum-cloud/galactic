@@ -29,19 +29,11 @@ func DesiredEdgeService(t *galacticv1alpha1.Tailnet, provider string) (*galactic
 	for i, s := range shards {
 		prefixes[i] = s.String()
 	}
-	yes := true
 	return &galacticv1alpha1.EdgeService{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      t.Name,
-			Namespace: t.Namespace,
-			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion:         galacticv1alpha1.GroupVersion.String(),
-				Kind:               "Tailnet",
-				Name:               t.Name,
-				UID:                t.UID,
-				Controller:         &yes,
-				BlockOwnerDeletion: &yes,
-			}},
+			Name:            t.Name,
+			Namespace:       t.Namespace,
+			OwnerReferences: []metav1.OwnerReference{OwnerReference(t)},
 		},
 		Spec: galacticv1alpha1.EdgeServiceSpec{
 			ProviderRef:   galacticv1alpha1.EdgeProviderReference{Name: provider},

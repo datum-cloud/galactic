@@ -11,12 +11,12 @@ Status: the resources, the address allocator and the `EdgeService` derivation ex
 
 All three resources live in the VPC's namespace.
 
-| Resource         | Spec writer       | Status writer     | Holds                                                                                    |
-| ---------------- | ----------------- | ----------------- | ---------------------------------------------------------------------------------------- |
-| `Tailnet`        | platform          | allocator         | VPC, device `/80`, shard size, allowed destinations, traffic policy, device key expiry   |
-| `TailnetDevice`  | `tailnet-control` | none              | node key, shard, `/128`, allowed destinations, enabled flag, expiry                      |
-| `TailnetAuthKey` | platform          | `tailnet-control` | SHA-256 digest of the key, reusable or single use, expiry; status records the first use  |
-| `EdgeService`    | `tailnet-control` | Edge core         | derived from the `Tailnet`: provider, VPC, shards as prefixes, traffic policy references |
+| Resource         | Spec writer       | Status writer     | Holds                                                                                                         |
+| ---------------- | ----------------- | ----------------- | ------------------------------------------------------------------------------------------------------------- |
+| `Tailnet`        | platform          | allocator         | VPC, device `/80`, shard size, allowed destinations, traffic policy, device key expiry                        |
+| `TailnetDevice`  | `tailnet-control` | none              | tailnet name and UID, node key, shard, `/128`, allowed destinations, enabled flag, expiry                     |
+| `TailnetAuthKey` | platform          | `tailnet-control` | tailnet name and UID, SHA-256 digest of the key, reusable or single use, expiry; status records the first use |
+| `EdgeService`    | `tailnet-control` | Edge core         | derived from the `Tailnet`: provider, VPC, shards as prefixes, traffic policy references                      |
 
 The [generated API reference](../api/galactic.md) lists every field and validation rule. The fields that identify an object are immutable:
 
@@ -36,7 +36,7 @@ A tailnet uses its first 64 shards, each with 1024 slots:
 - **Address.** Index `n` maps to shard `n / 1024` and slot `n % 1024 + 1`. The slot is the low 32 bits of the address. Slot 0, the shard's first address, is never issued.
 - **Spill.** Shard 0 fills first. When it is full, the next device lands in shard 1.
 - **Exhaustion.** After 65,536 addresses the tailnet issues no more. `Allocate` returns `ErrExhausted` and writes nothing.
-- **No reuse.** An address is issued once per tailnet. A deleted device's address, or one issued to a registration that never completed, stays unused.
+- **No reuse.** An address is issued once per tailnet object; a recreated tailnet is a new one (see [Ownership](#ownership)). A deleted device's address, or one issued to a registration that never completed, stays unused.
 
 `Allocate` updates the status counter with a `resourceVersion` precondition and retries on conflict, so two control server replicas never issue one address. The control server creates the `TailnetDevice` after the counter write succeeds.
 
@@ -63,13 +63,23 @@ The derived service sets no `clientPool`. The provider's own `PacketAccess` atta
 
 Each of these stops a device forwarding. The control server and provider Tasks build the actors; until they land, nothing acts on these events.
 
-| Event                                                     | Who acts                                                                                                                         |
-| --------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `TailnetDevice` deleted, or `enabled: false`              | the provider removes the device's peer                                                                                           |
-| `TailnetDevice.spec.expiresAt` passes without renewal     | the provider removes the peer; the device must register again                                                                    |
-| `TailnetAuthKey` expired, deleted or single use and spent | the control server refuses new registrations with it                                                                             |
-| `Tailnet` deleted                                         | garbage collection deletes its `EdgeService` through the owner reference the control server sets, which revokes every attachment |
-| `Tailnet.spec.trafficPolicy` changed                      | the new policy applies through the `EdgeService`                                                                                 |
+| Event                                                     | Who acts                                                                                                                                                           |
+| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `TailnetDevice` deleted, or `enabled: false`              | the provider removes the device's peer                                                                                                                             |
+| `TailnetDevice.spec.expiresAt` passes without renewal     | the provider removes the peer; the device must register again                                                                                                      |
+| `TailnetAuthKey` expired, deleted or single use and spent | the control server refuses new registrations with it                                                                                                               |
+| `Tailnet` deleted                                         | garbage collection deletes its `EdgeService`, devices and keys through the owner references their writers set; deleting the `EdgeService` revokes every attachment |
+| `Tailnet` recreated under the same name                   | the control server and provider refuse every device and key whose tailnet UID is not the new tailnet's, until garbage collection removes them                      |
+| `Tailnet.spec.trafficPolicy` changed                      | the new policy applies through the `EdgeService`                                                                                                                   |
+
+### Ownership
+
+Every device and key names its tailnet by name and UID, both immutable. Its writer also gives it an owner reference to the `Tailnet` (`OwnerReference` in `internal/edge/tailnet`), as the derived `EdgeService` has. Two rules follow:
+
+1. Deleting a tailnet deletes its devices, keys and `EdgeService`.
+2. A tailnet recreated under an old name gets a new UID and starts its counter at 0. Old devices and keys that garbage collection has not yet removed fail `CheckReference`. They register nothing and forward nothing in the new tailnet, so an address the new tailnet issues is never held by a live device of the old one.
+
+Addresses are unique per tailnet UID, not per name.
 
 An expired or deleted key does not revoke the devices it registered. To remove them, delete or disable each device.
 

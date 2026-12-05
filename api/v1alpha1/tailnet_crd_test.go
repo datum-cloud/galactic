@@ -18,15 +18,18 @@ import (
 )
 
 const (
-	tailnetDevicePrefix = "2001:db8:7:0:1::/80"
-	tailnetShard        = "2001:db8:7:0:1::/96"
-	tailnetAddress      = "2001:db8:7:0:1::1"
-	tailnetNodeKey      = "nodekey:0000000000000000000000000000000000000000000000000000000000000001"
-	tailnetDigest       = "0000000000000000000000000000000000000000000000000000000000000002"
-	tailnetName         = "tailnet"
-	tailnetDestination  = "2001:db8:7::/64"
-	errDevicePrefix     = "masked IPv6 /80"
-	errDeviceAddress    = "IPv6 address in canonical form"
+	tailnetDevicePrefix    = "2001:db8:7:0:1::/80"
+	tailnetShard           = "2001:db8:7:0:1::/96"
+	tailnetAddress         = "2001:db8:7:0:1::1"
+	tailnetNodeKey         = "nodekey:0000000000000000000000000000000000000000000000000000000000000001"
+	tailnetDigest          = "0000000000000000000000000000000000000000000000000000000000000002"
+	tailnetName            = "tailnet"
+	tailnetUID             = "00000000-0000-0000-0000-0000000000a1"
+	otherTailnetUID        = "00000000-0000-0000-0000-0000000000a2"
+	errTailnetRefImmutable = "tailnetRef is immutable"
+	tailnetDestination     = "2001:db8:7::/64"
+	errDevicePrefix        = "masked IPv6 /80"
+	errDeviceAddress       = "IPv6 address in canonical form"
 )
 
 func tailnet(name string) *galacticv1alpha1.Tailnet {
@@ -44,7 +47,7 @@ func tailnetDevice(name string) *galacticv1alpha1.TailnetDevice {
 	return &galacticv1alpha1.TailnetDevice{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
 		Spec: galacticv1alpha1.TailnetDeviceSpec{
-			TailnetRef:          galacticv1alpha1.TailnetReference{Name: tailnetName},
+			TailnetRef:          galacticv1alpha1.TailnetReference{Name: tailnetName, UID: tailnetUID},
 			NodeKey:             tailnetNodeKey,
 			Shard:               tailnetShard,
 			Address:             tailnetAddress,
@@ -59,7 +62,7 @@ func tailnetAuthKey(name string) *galacticv1alpha1.TailnetAuthKey {
 	return &galacticv1alpha1.TailnetAuthKey{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
 		Spec: galacticv1alpha1.TailnetAuthKeySpec{
-			TailnetRef: galacticv1alpha1.TailnetReference{Name: tailnetName},
+			TailnetRef: galacticv1alpha1.TailnetReference{Name: tailnetName, UID: tailnetUID},
 			Digest:     tailnetDigest,
 			ExpiresAt:  metav1.NewTime(time.Now().Add(time.Hour).Truncate(time.Second)),
 		},
@@ -214,6 +217,7 @@ func TestTailnetDeviceSchema(t *testing.T) {
 	}
 	creates := []schemaCase[dev]{
 		{"ValidDevice", func(dev) {}, ""},
+		{"NoTailnetUID", func(d dev) { d.Spec.TailnetRef.UID = "" }, "spec.tailnetRef.uid"},
 		{"NodeKeyNoPrefix", func(d dev) { d.Spec.NodeKey = strings.TrimPrefix(tailnetNodeKey, "nodekey:") }, "spec.nodeKey"},
 		{"NodeKeyUpper", func(d dev) { d.Spec.NodeKey = strings.ToUpper(tailnetNodeKey) }, "spec.nodeKey"},
 		{"Shard80", func(d dev) { d.Spec.Shard = tailnetDevicePrefix }, "masked IPv6 /96"},
@@ -230,7 +234,8 @@ func TestTailnetDeviceSchema(t *testing.T) {
 		{"Enabled", func(d dev) { d.Spec.Enabled = false }, ""},
 		{"ExpiresAt", func(d dev) { d.Spec.ExpiresAt = metav1.NewTime(d.Spec.ExpiresAt.Add(time.Hour)) }, ""},
 		{"AllowedDestinations", func(d dev) { d.Spec.AllowedDestinations = nil }, ""},
-		{"TailnetRef", func(d dev) { d.Spec.TailnetRef.Name = otherValue }, "tailnetRef is immutable"},
+		{"TailnetRef", func(d dev) { d.Spec.TailnetRef.Name = otherValue }, errTailnetRefImmutable},
+		{"TailnetUID", func(d dev) { d.Spec.TailnetRef.UID = otherTailnetUID }, errTailnetRefImmutable},
 		{"NodeKey", func(d dev) {
 			d.Spec.NodeKey = strings.TrimSuffix(tailnetNodeKey, "1") + "2"
 		}, "nodeKey is immutable"},
@@ -250,13 +255,15 @@ func TestTailnetAuthKeySchema(t *testing.T) {
 
 	creates := []schemaCase[key]{
 		{"ValidKey", func(key) {}, ""},
+		{"NoTailnetUID", func(k key) { k.Spec.TailnetRef.UID = "" }, "spec.tailnetRef.uid"},
 		{"Reusable", func(k key) { k.Spec.Reusable = true }, ""},
 		{"DigestShort", func(k key) { k.Spec.Digest = tailnetDigest[1:] }, "spec.digest"},
 		{"DigestUpper", func(k key) { k.Spec.Digest = strings.ToUpper("ab" + tailnetDigest[2:]) }, "spec.digest"},
 	}
 	updates := []schemaCase[key]{
 		{"ExpiresAt", func(k key) { k.Spec.ExpiresAt = metav1.NewTime(k.Spec.ExpiresAt.Add(time.Hour)) }, ""},
-		{"TailnetRef", func(k key) { k.Spec.TailnetRef.Name = otherValue }, "tailnetRef is immutable"},
+		{"TailnetRef", func(k key) { k.Spec.TailnetRef.Name = otherValue }, errTailnetRefImmutable},
+		{"TailnetUID", func(k key) { k.Spec.TailnetRef.UID = otherTailnetUID }, errTailnetRefImmutable},
 		{"Digest", func(k key) { k.Spec.Digest = "f" + tailnetDigest[1:] }, "digest is immutable"},
 		{"Reusable", func(k key) { k.Spec.Reusable = true }, "reusable is immutable"},
 	}

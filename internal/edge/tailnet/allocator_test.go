@@ -160,7 +160,7 @@ func TestAllocateNeverReissuesDeleted(t *testing.T) {
 		d := &galacticv1alpha1.TailnetDevice{
 			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("device-%d", i), Namespace: testKey.Namespace},
 			Spec: galacticv1alpha1.TailnetDeviceSpec{
-				TailnetRef: galacticv1alpha1.TailnetReference{Name: testKey.Name},
+				TailnetRef: Reference(testTailnet(0)),
 				Shard:      a.Shard.String(),
 				Address:    a.Address.String(),
 				Enabled:    true,
