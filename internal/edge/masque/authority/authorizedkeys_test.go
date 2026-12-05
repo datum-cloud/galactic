@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -576,6 +577,73 @@ func TestAssignedRanges(t *testing.T) { //nolint:gocyclo // one ordered scenario
 			e.sync()
 		})
 	}
+	t.Run("a deleted key's ranges are free in the same sync", func(t *testing.T) {
+		gone := assign(authorizedKey("gone", "dddddddd-0000-4000-8000-000000000003", publicHex(seededKey(12))),
+			freePrefix, freePool)
+		e.create(gone)
+		e.sync()
+		e.wantReason(gone, metav1.ConditionTrue, ReasonAuthorized)
+		if err := e.c.Delete(ctx, e.read(gone)); err != nil {
+			t.Fatal(err)
+		}
+		e.update(first, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Prefix = freePrefix })
+		e.sync()
+		e.wantReason(first, metav1.ConditionTrue, ReasonAuthorized)
+		e.update(first, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Prefix = assignedPrefix })
+		e.sync()
+		revision = e.record(key).Revision
+	})
+	t.Run("another cell's record in the namespace holds its ranges", func(t *testing.T) {
+		foreign := seededKey(13)
+		ref := &galacticv1alpha1.MASQUEEndpointReference{Namespace: testNS, Name: "foreign-endpoint"}
+		writeRecord(t, e.c, &Record{Connector: KeyGrantID(publicHex(foreign), e.vpcUID, cell2, ref.Name), Cell: cell2,
+			Revision: 1, Enabled: true, PublicKey: publicHex(foreign), Owner: "o", EndpointRef: ref,
+			EndpointHostname: otherHost, EndpointRevision: 1,
+			VPC:      VPCRef{Namespace: tenantNS, Name: vpcName, UID: e.vpcUID},
+			Assigned: &Assignment{Prefix: netip.MustParsePrefix(freePrefix), Pool: netip.MustParsePrefix(freePool)}})
+		late := assign(authorizedKey("late", "", publicHex(seededKey(14))), freePrefix, "fd20:a1b:2c3d:20:0:8::/96")
+		e.create(late)
+		e.sync()
+		e.wantReason(late, metav1.ConditionFalse, ReasonPrefixConflict)
+		if err := e.c.Delete(ctx, e.read(late)); err != nil {
+			t.Fatal(err)
+		}
+		e.sync()
+	})
+	t.Run("a malformed ledger of the namespace stops no key", func(t *testing.T) {
+		bad := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: "masque-ledger-broken",
+			Labels: map[string]string{LabelLedger: yes}}, Data: map[string]string{ledgerKey: "{"}}
+		e.create(bad)
+		e.sync()
+		e.wantReason(first, metav1.ConditionTrue, ReasonAuthorized)
+		if err := e.c.Delete(ctx, bad); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("a ledger cannot be seeded over assigned ranges", func(t *testing.T) {
+		ref := VPCRef{Namespace: tenantNS, Name: vpcName, UID: e.vpcUID}
+		err := e.ctl.ledgers().Init(ctx, ref, cell2, netip.MustParsePrefix("fd20:a1b:2c3d:20::/80"),
+			netip.MustParsePrefix("fd20:a1b:2c3d:21::/80"))
+		if err == nil || !strings.Contains(err.Error(), "assigned to key") {
+			t.Fatalf("Init over assigned ranges = %v", err)
+		}
+	})
+	t.Run("retiring an assigned key needs no ledger entry", func(t *testing.T) {
+		g := Grants{Client: e.c, Namespace: testNS, Cell: testCell, Now: time.Now}
+		spare := assign(authorizedKey("spare", "dddddddd-0000-4000-8000-000000000004", publicHex(seededKey(15))),
+			"fd20:a1b:2c3d:20:0:9::/96", "fd20:a1b:2c3d:20:0:a::/96")
+		e.create(spare)
+		e.sync()
+		e.wantReason(spare, metav1.ConditionTrue, ReasonAuthorized)
+		id := KeyGrantID(publicHex(seededKey(15)), e.vpcUID, testCell, e.endpoint.Name)
+		if err := g.Retire(ctx, id); err != nil {
+			t.Fatalf("Retire of an assigned key = %v", err)
+		}
+		if err := e.c.Delete(ctx, e.read(spare)); err != nil {
+			t.Fatal(err)
+		}
+		e.sync()
+	})
 	t.Run("dropping the ranges returns to the ledger", func(t *testing.T) {
 		e.update(first, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Prefix, k.Spec.ClientPool = "", "" })
 		e.sync()

@@ -148,12 +148,28 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 	}
 	records := map[string]*Record{}
 	stored := map[string]*corev1.Secret{}
+	held := &heldRanges{live: map[string]bool{}}
 	for i := range secrets.Items {
 		r, err := decodeRecord(&secrets.Items[i])
-		if err != nil || r.PublicKey == "" || r.Cell != c.Cell {
+		if err != nil || r.PublicKey == "" {
+			continue
+		}
+		if r.Cell != c.Cell {
+			// Another cell's authority sharing the namespace owns the
+			// record; its assigned ranges are still taken.
+			held.foreign = append(held.foreign, r)
 			continue
 		}
 		records[secrets.Items[i].Name], stored[secrets.Items[i].Name] = r, &secrets.Items[i]
+	}
+	for i := range keys.Items {
+		if keys.Items[i].Spec.Enabled && keys.Items[i].DeletionTimestamp.IsZero() {
+			held.live[string(keys.Items[i].UID)] = true
+		}
+	}
+	var err error
+	if held.ledgers, err = c.vpcLedgers(ctx); err != nil {
+		return err
 	}
 	// A record's owner is reconciled before any other resource naming the
 	// same key, endpoint and VPC, so the others see whether the owner kept it: a
@@ -176,7 +192,7 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 	var errs []error
 	for i := range keys.Items {
 		key := &keys.Items[i]
-		out := c.reconcile(ctx, key, records, stored, keep)
+		out := c.reconcile(ctx, key, records, stored, keep, held)
 		for _, name := range out.keep {
 			keep[name] = true
 		}
@@ -222,7 +238,7 @@ func refused(reason, detail string) keyOutcome {
 // reconcile writes or updates key's record and returns what it decided.
 // kept names the records already kept this sync, by their owners.
 func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1alpha1.MASQUEAuthorizedKey,
-	records map[string]*Record, stored map[string]*corev1.Secret, kept map[string]bool) keyOutcome {
+	records map[string]*Record, stored map[string]*corev1.Secret, kept map[string]bool, held *heldRanges) keyOutcome {
 	transient := func(err error) keyOutcome { return keyOutcome{keep: owned(key, records), err: err} }
 	var endpoint galacticv1alpha1.MASQUEEndpoint
 	switch err := c.Client.Get(ctx, client.ObjectKey{Namespace: c.Namespace, Name: key.Spec.EndpointRef.Name},
@@ -297,7 +313,7 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 			r.Revision, r.EndpointRevision = existing.Revision+1, current
 		}
 	}
-	prefix, refusal := c.ranges(ctx, key, r, existing, name, records)
+	prefix, refusal := c.ranges(ctx, key, r, existing, name, records, held)
 	if refusal != nil {
 		return *refusal
 	}
@@ -314,7 +330,7 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 // revision when the ranges differ from existing's, so nothing issued for
 // the earlier ones carries over. A non-nil outcome refuses the key.
 func (c *AuthorizedKeyController) ranges(ctx context.Context, key *galacticv1alpha1.MASQUEAuthorizedKey,
-	r, existing *Record, name string, records map[string]*Record) (netip.Prefix, *keyOutcome) {
+	r, existing *Record, name string, records map[string]*Record, held *heldRanges) (netip.Prefix, *keyOutcome) {
 	transient := func(err error) *keyOutcome { return &keyOutcome{keep: owned(key, records), err: err} }
 	moved := existing != nil && !sameAssignment(existing.Assigned, r.Assigned) && r.Revision == existing.Revision
 	if r.Assigned == nil {
@@ -333,10 +349,7 @@ func (c *AuthorizedKeyController) ranges(ctx context.Context, key *galacticv1alp
 		}
 		return e.Prefix, nil
 	}
-	switch holder, err := c.assignedHolder(ctx, r, name, records); {
-	case err != nil:
-		return netip.Prefix{}, transient(err)
-	case holder != "":
+	if holder := held.holder(r, name, records); holder != "" {
 		out := refused(ReasonPrefixConflict, "the assigned ranges overlap those of "+holder)
 		if existing != nil && existing.Owner == string(key.UID) && !moved {
 			// The record held the ranges first; it stays.
@@ -380,34 +393,63 @@ func sameAssignment(a, b *Assignment) bool {
 	return (a == nil) == (b == nil) && (a == nil || *a == *b)
 }
 
-// assignedHolder names what already holds a range overlapping r's assigned
-// ranges in r's VPC: another key-bound record of this cell, or the VPC's
-// ledger in any cell, whose ranges the authority allocates from on its own.
-// It returns "" when the ranges are free.
-func (c *AuthorizedKeyController) assignedHolder(ctx context.Context, r *Record, name string,
-	records map[string]*Record) (string, error) {
-	overlaps := func(p netip.Prefix) bool { return p.Overlaps(r.Assigned.Prefix) || p.Overlaps(r.Assigned.Pool) }
-	for other, o := range records {
-		if other != name && o.VPC.UID == r.VPC.UID && o.Assigned != nil &&
-			(overlaps(o.Assigned.Prefix) || overlaps(o.Assigned.Pool)) {
-			return "the key " + o.PublicKey + " holds on " + o.EndpointHostname, nil
-		}
-	}
-	var ledgers corev1.ConfigMapList
-	if err := c.Client.List(ctx, &ledgers, client.InNamespace(c.Namespace),
+// heldRanges is what one Sync knows to hold ranges besides the records it
+// reconciles: the ledgers of the namespace, the key-bound records of other
+// cells, and the UIDs of the keys that are present and enabled.
+type heldRanges struct {
+	ledgers []Ledger
+	foreign []*Record
+	live    map[string]bool
+}
+
+// vpcLedgers reads every ledger of the namespace. One that does not decode
+// is logged and skipped, so it cannot stop keys of other VPCs.
+func (c *AuthorizedKeyController) vpcLedgers(ctx context.Context) ([]Ledger, error) {
+	var list corev1.ConfigMapList
+	if err := c.Client.List(ctx, &list, client.InNamespace(c.Namespace),
 		client.MatchingLabels{LabelLedger: yes}); err != nil {
-		return "", fmt.Errorf("list ledgers: %w", err)
+		return nil, fmt.Errorf("list ledgers: %w", err)
 	}
-	for i := range ledgers.Items {
+	out := make([]Ledger, 0, len(list.Items))
+	for i := range list.Items {
 		var l Ledger
-		if err := json.Unmarshal([]byte(ledgers.Items[i].Data[ledgerKey]), &l); err != nil {
-			return "", fmt.Errorf("decode ledger %s: %w", ledgers.Items[i].Name, err)
+		if err := json.Unmarshal([]byte(list.Items[i].Data[ledgerKey]), &l); err != nil {
+			c.log().Warn("skipping malformed ledger", "configMap", list.Items[i].Name, "error", err)
+			continue
 		}
-		if l.VPC.UID == r.VPC.UID && (overlaps(l.Connectors) || overlaps(l.Pools)) {
-			return "the VPC's allocation ledger in cell " + l.Cell, nil
+		out = append(out, l)
+	}
+	return out, nil
+}
+
+// holder names what already holds a range overlapping r's assigned ranges
+// in r's VPC, or returns "" when they are free. A key-bound record of this
+// cell holds its ranges while its owner is present and enabled, so the
+// ranges of a key deleted in this Sync are free at once. Another cell's
+// record and a ledger of the VPC in any cell, whose ranges an authority
+// allocates from on its own, always hold theirs. Only what this namespace
+// stores is seen: across clusters the writer keeps assigned ranges unique.
+func (h *heldRanges) holder(r *Record, name string, records map[string]*Record) string {
+	overlaps := func(o *Assignment) bool {
+		return o != nil && (o.Prefix.Overlaps(r.Assigned.Prefix) || o.Prefix.Overlaps(r.Assigned.Pool) ||
+			o.Pool.Overlaps(r.Assigned.Prefix) || o.Pool.Overlaps(r.Assigned.Pool))
+	}
+	for other, o := range records {
+		if other != name && o.VPC.UID == r.VPC.UID && h.live[o.Owner] && overlaps(o.Assigned) {
+			return "the key " + o.PublicKey + " holds on " + o.EndpointHostname
 		}
 	}
-	return "", nil
+	for _, o := range h.foreign {
+		if o.VPC.UID == r.VPC.UID && overlaps(o.Assigned) {
+			return "the key " + o.PublicKey + " holds in cell " + o.Cell
+		}
+	}
+	for _, l := range h.ledgers {
+		if l.VPC.UID == r.VPC.UID && overlaps(&Assignment{Prefix: l.Connectors, Pool: l.Pools}) {
+			return "the VPC's allocation ledger in cell " + l.Cell
+		}
+	}
+	return ""
 }
 
 // write creates r, or updates s, which holds existing, when r differs.

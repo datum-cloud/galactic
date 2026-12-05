@@ -232,6 +232,10 @@ func (g Grants) Retire(ctx context.Context, connector string) error {
 	if r.Cell != g.Cell {
 		return errors.New("grant belongs to another cell")
 	}
+	if r.Assigned != nil {
+		// Its ranges are its writer's; no ledger holds an entry for it.
+		return nil
+	}
 	return g.ledgers().Retire(ctx, r.VPC.UID, r.Cell, connector)
 }
 
