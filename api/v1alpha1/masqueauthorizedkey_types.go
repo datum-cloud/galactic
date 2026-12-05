@@ -49,8 +49,9 @@ type MASQUEAuthorizedKeySpec struct {
 
 // MASQUEAuthorizedKeyStatus reports the key's grant.
 type MASQUEAuthorizedKeyStatus struct {
-	// Prefix is the IPv6 /96 allocated to the key in the VPC. It stays the
-	// same for the same key and VPC, also after disable or deletion.
+	// Prefix is the IPv6 /96 allocated to the key on the endpoint in the
+	// VPC. It stays the same for the same key, endpoint and VPC, also after
+	// disable or deletion.
 	// +optional
 	Prefix string `json:"prefix,omitempty"`
 	// ObservedGeneration is the generation the status describes.

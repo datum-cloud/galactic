@@ -166,7 +166,7 @@ func TestAuthorizedKeySession(t *testing.T) { //nolint:gocyclo // one ordered sc
 			t.Fatalf("Authorize after reenabling = %+v, %v", g, err)
 		}
 	})
-	t.Run("a rival for the same key and VPC keeps no session alive", func(t *testing.T) {
+	t.Run("a rival for the same key, endpoint and VPC keeps no session alive", func(t *testing.T) {
 		rival := authorizedKey("rival", "", publicHex(key))
 		f.create(rival)
 		f.sync()

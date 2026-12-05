@@ -378,12 +378,14 @@ func (a *Authority) match(ctx context.Context, credential string) (*Record, erro
 }
 
 // matchKey verifies the key token req carries and returns the key-bound
-// record of this cell that authorizes the token's key for req's VPC. The
-// signature is checked with the key the records hold, and the token's
-// audience against both the host the provider says the request was sent to
-// and the hostname of the record's endpoint. Every failure to authenticate
-// the token is ErrUnauthenticated, including a key no record holds; a key
-// authorized only for another VPC is ErrForbidden, as for a credential.
+// record of this cell that authorizes the token's key for req's VPC on the
+// gateway the request was sent to. The signature is checked with the key
+// the records hold, and the token's audience against both the host the
+// provider says the request was sent to and the hostname of the record's
+// endpoint. Every failure to authenticate the token is ErrUnauthenticated,
+// including a key no record holds and a key authorized for the VPC only on
+// other gateways; a key authorized only for another VPC is ErrForbidden, as
+// for a credential.
 func (a *Authority) matchKey(ctx context.Context, req AuthorizeRequest, now time.Time) (*Record, error) {
 	token, err := parseKeyToken(req.Credential)
 	if err != nil {
@@ -413,22 +415,27 @@ func (a *Authority) matchKey(ctx context.Context, req AuthorizeRequest, now time
 		return nil, fmt.Errorf("%w: key token of %s: %w", connectip.ErrUnauthenticated, token.claims.Key, err)
 	}
 	var found *Record
+	inVPC := false
 	for _, r := range holding {
 		if r.VPC.Selector() != req.VPC {
 			continue
 		}
+		inVPC = true
+		if !strings.EqualFold(r.EndpointHostname, host) {
+			continue
+		}
 		if found != nil {
-			return nil, fmt.Errorf("%w: grants %s and %s both authorize key %s for VPC %s", connectip.ErrForbidden,
-				found.Connector, r.Connector, token.claims.Key, req.VPC)
+			return nil, fmt.Errorf("%w: grants %s and %s both authorize key %s for VPC %s on %s", connectip.ErrForbidden,
+				found.Connector, r.Connector, token.claims.Key, req.VPC, host)
 		}
 		found = r
 	}
-	if found == nil {
+	switch {
+	case !inVPC:
 		return nil, fmt.Errorf("%w: public key %s is not authorized for VPC %s", connectip.ErrForbidden,
 			token.claims.Key, req.VPC)
-	}
-	if !strings.EqualFold(found.EndpointHostname, host) {
-		return nil, fmt.Errorf("%w: key token of %s is for another gateway than its grant's",
+	case found == nil:
+		return nil, fmt.Errorf("%w: key token of %s is for another gateway than its grants'",
 			connectip.ErrUnauthenticated, token.claims.Key)
 	}
 	return found, nil
