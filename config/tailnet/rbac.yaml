@@ -1,0 +1,135 @@
+# tailnet-control serves every tailnet in the cell from one process, and its
+# informers watch every namespace, so it reads the tailnet and Edge kinds
+# cluster-wide. It writes:
+#   - each Tailnet's address counter (status) and its TailnetDevices;
+#   - each TailnetAuthKey's first use (status); the platform writes the spec;
+#   - each Tailnet's EdgeService, and the provider node annotations on it;
+#   - with --slots, the slot EdgeServices in galactic-system.
+# policies.yaml holds its EdgeService and EdgeListener writes to the tailnet
+# provider's objects, and in galactic-system to the slot objects alone,
+# since RBAC cannot scope a create by name or label.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: tailnet-control
+rules:
+  - apiGroups: [galactic.datumapis.com]
+    resources: [tailnets]
+    verbs: [get, list, watch]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [tailnets/status]
+    verbs: [get, update]
+  # The EdgeServices, devices and keys it writes name their Tailnet as an
+  # owner that blocks deletion.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [tailnets/finalizers]
+    verbs: [update]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [tailnetdevices]
+    verbs: [get, list, watch, create, patch, delete]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [tailnetauthkeys]
+    verbs: [get, list, watch]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [tailnetauthkeys/status]
+    verbs: [get, update]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeservices]
+    verbs: [get, list, watch, create, update, patch, delete]
+  # Writes go through galactic-edge-listener-authority, bound below in
+  # galactic-system only.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgelisteners, edgeroutes, edgeinstances, vpcs]
+    verbs: [get, list, watch]
+  # A provider pod registers with its projected ServiceAccount token.
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: tailnet-control
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: tailnet-control
+subjects:
+  - kind: ServiceAccount
+    name: tailnet-control
+    namespace: tailnet-system
+---
+# The leader election Lease, in the control server's own namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tailnet-control-leader
+  namespace: tailnet-system
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, list, watch, create, update, patch]
+  - apiGroups: ["", events.k8s.io]
+    resources: [events]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tailnet-control-leader
+  namespace: tailnet-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tailnet-control-leader
+subjects:
+  - kind: ServiceAccount
+    name: tailnet-control
+    namespace: tailnet-system
+---
+# tailnet-control is the platform authority for the slot listeners: it
+# writes one EdgeListener per provider slot with --slots. Core's
+# galactic-edge-listener-authority ClusterRole grants that, bound only in
+# the gateway namespace, the one namespace an EdgeListener may live in.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tailnet-control-listener-authority
+  namespace: galactic-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: galactic-edge-listener-authority
+subjects:
+  - kind: ServiceAccount
+    name: tailnet-control
+    namespace: tailnet-system
+---
+# What the provider pods read beyond the core provider role: every
+# EdgeService, to find its tailnets' services; each Tailnet and its
+# TailnetDevices, to build the forwarding table; and its slot's EdgeService
+# and EdgeListener in galactic-system. It writes none of them.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: tailnet-provider
+rules:
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeservices, tailnetdevices]
+    verbs: [get, list]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [tailnets, edgelisteners]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: tailnet-provider
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: tailnet-provider
+subjects:
+  - kind: ServiceAccount
+    name: tailnet-provider
+    namespace: tailnet-system

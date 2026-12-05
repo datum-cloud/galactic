@@ -5,7 +5,7 @@ A tailnet lets a stock Tailscale client join one VPC. Each device gets an IPv6 `
 - `tailnet-control`, the Tailscale coordination server;
 - `tailnet-provider`, an Edge provider using `PacketAccess`, `PrefixReachability` and `PublicListener`.
 
-Status: the resources, the address allocator, the `EdgeService` derivation, the control server, the provider data path and the slot listeners exist (`api/v1alpha1/tailnet_types.go`, `internal/edge/tailnet`, `internal/edge/tailnet/control`, `internal/edge/tailnet/datapath`, `internal/edge/tailnet/edgeprovider`, `cmd/tailnet-control`, `cmd/tailnet-provider`). The engines do not yet send and receive on their slot's listener ([#1620](https://github.com/datum-cloud/galactic/issues/1620)), and packaging is not built yet. This page is the design they implement.
+Status: the resources, the address allocator, the `EdgeService` derivation, the control server, the provider data path and the slot listeners exist (`api/v1alpha1/tailnet_types.go`, `internal/edge/tailnet`, `internal/edge/tailnet/control`, `internal/edge/tailnet/datapath`, `internal/edge/tailnet/edgeprovider`, `cmd/tailnet-control`, `cmd/tailnet-provider`). `config/tailnet` packages both, and [Tailnet service](tailnet-service.md) installs them. The engines do not yet send and receive on their slot's listener ([#1620](https://github.com/datum-cloud/galactic/issues/1620)). This page is the design they implement.
 
 ## Resources and writers
 

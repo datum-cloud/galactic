@@ -1,0 +1,47 @@
+# Give each provider slot its own public UDP port (docs/edge/tailnet.md,
+# "Slot listeners"). Include it from an overlay that has both workloads:
+#
+#   resources:
+#     - ../../config/tailnet/control
+#     - ../../config/tailnet/provider
+#   components:
+#     - ../../config/tailnet/components/slot-listeners
+#
+# It adds the slots' traffic policies and points both workloads at the
+# slot objects in galactic-system. The overlay then appends to
+# tailnet-control's args:
+#   --slots=<the provider StatefulSet's replicas>
+#   --slot-addresses=<one IPv6>,<one IPv4>, from the cell's gateway VIP
+#     prefixes (galactic-controller --edge-listener-vip-prefixes)
+# and galactic-controller must run with --edge-ingress-identity naming
+# tailnet, so the edge-ingress-tailnet gVPC the slots attach to exists.
+#
+# The objects name their namespaces, galactic-system and tailnet-system.
+# An overlay that sets namespace: rewrites them and breaks the slots.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - trafficpolicy.yaml
+patches:
+  - target:
+      kind: Deployment
+      name: tailnet-control
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --slot-namespace=galactic-system
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --slot-ingress-policy=tailnet-slot-ingress
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --slot-egress-policy=tailnet-slot-egress
+  # The pod releases its shards while its slot's listener backend is not
+  # serving, and serves the gateway's health check on its slot attachment.
+  - target:
+      kind: StatefulSet
+      name: tailnet-provider
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --slot-namespace=galactic-system

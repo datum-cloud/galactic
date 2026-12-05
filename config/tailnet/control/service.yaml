@@ -1,0 +1,18 @@
+# The provider pods reach the control server here. Devices reach it at the
+# public login server URL, which an overlay serves through the cell's
+# ingress or a Service of its own (docs/edge/tailnet-service.md).
+apiVersion: v1
+kind: Service
+metadata:
+  name: tailnet-control
+  namespace: tailnet-system
+  labels:
+    app.kubernetes.io/name: tailnet-control
+spec:
+  selector:
+    app.kubernetes.io/name: tailnet-control
+  ports:
+    - name: https
+      port: 443
+      targetPort: control
+      protocol: TCP

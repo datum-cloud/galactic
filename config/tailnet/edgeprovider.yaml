@@ -1,0 +1,30 @@
+# The provider registration. It grants nothing until an operator approves
+# it with config/tailnet/approval; until then core refuses its attachments.
+# Its name is the --provider both workloads run with, and policies.yaml
+# names it too.
+apiVersion: galactic.datumapis.com/v1alpha1
+kind: EdgeProvider
+metadata:
+  name: tailnet
+spec:
+  contractVersions:
+    - v1alpha1
+  # PacketAccess and PrefixReachability serve the tailnets' EdgeServices.
+  # SocketAccess and PublicListener serve the slot listeners' EdgeServices,
+  # which tailnet-control writes with --slots.
+  capabilities:
+    - name: PacketAccess
+      version: v1
+    - name: PrefixReachability
+      version: v1
+    - name: SocketAccess
+      version: v1
+    - name: PublicListener
+      version: v1
+  serviceAccounts:
+    - namespace: tailnet-system
+      name: tailnet-provider
+  # A tailnet's configuration is its Tailnet object.
+  configuration:
+    group: galactic.datumapis.com
+    kind: Tailnet
