@@ -158,6 +158,9 @@ func (s Ledgers) Init(ctx context.Context, vpc VPCRef, cell string, connectors, 
 			}
 		}
 	}
+	if err := s.clearOfAssigned(ctx, vpc, connectors, pools); err != nil {
+		return err
+	}
 	l := &Ledger{VPC: vpc, Cell: cell, Connectors: connectors, Pools: pools, Entries: []Entry{}}
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
 		Namespace: s.Namespace, Name: LedgerName(vpc.UID, cell),
@@ -190,6 +193,29 @@ func (s Ledgers) holding(ctx context.Context, connector string) ([]*Ledger, erro
 		}
 	}
 	return out, nil
+}
+
+// clearOfAssigned refuses ledger ranges that overlap ranges a key's writer
+// assigned in vpc, which the ledger must not allocate inside.
+func (s Ledgers) clearOfAssigned(ctx context.Context, vpc VPCRef, ranges ...netip.Prefix) error {
+	var grants corev1.SecretList
+	if err := s.Client.List(ctx, &grants, client.InNamespace(s.Namespace),
+		client.MatchingLabels{LabelGrant: yes}); err != nil {
+		return fmt.Errorf("list grant records: %w", err)
+	}
+	for i := range grants.Items {
+		r, err := decodeRecord(&grants.Items[i])
+		if err != nil || r.Assigned == nil || r.VPC.UID != vpc.UID {
+			continue
+		}
+		for _, p := range ranges {
+			if p.Overlaps(r.Assigned.Prefix) || p.Overlaps(r.Assigned.Pool) {
+				return fmt.Errorf("range %s overlaps the ranges assigned to key %s on %s", p, r.PublicKey,
+					r.EndpointHostname)
+			}
+		}
+	}
+	return nil
 }
 
 // inNetworks reports whether p lies inside one of networks.

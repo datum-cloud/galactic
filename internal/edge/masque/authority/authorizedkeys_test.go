@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/connectip"
@@ -456,4 +458,260 @@ func TestKeyOnEveryEndpoint(t *testing.T) {
 	token := newToken(t, key, now)
 	_, err := a.matchKey(ctx, AuthorizeRequest{Credential: token, VPC: vectorVPC, Authority: vectorHost}, now)
 	expectErr(t, "token for the endpoint the key was revoked on", err, connectip.ErrUnauthenticated)
+}
+
+const (
+	assignedPrefix = "fd20:a1b:2c3d:20:0:1::/96"
+	assignedPool   = "fd20:a1b:2c3d:20:0:2::/96"
+	freePrefix     = "fd20:a1b:2c3d:20:0:6::/96"
+	freePool       = "fd20:a1b:2c3d:20:0:7::/96"
+)
+
+// assign sets the ranges key's writer assigned.
+func assign(key *galacticv1alpha1.MASQUEAuthorizedKey, prefix, pool string) *galacticv1alpha1.MASQUEAuthorizedKey {
+	key.Spec.Prefix, key.Spec.ClientPool = prefix, pool
+	return key
+}
+
+// TestAssignedRanges covers a key whose writer assigned its /96 and pool:
+// the authority uses them, takes nothing from the ledger, and refuses
+// ranges that are malformed, outside the VPC or already held.
+func TestAssignedRanges(t *testing.T) { //nolint:gocyclo // one ordered scenario over one fake API
+	e := newKeyEnv(t)
+	ctx := context.Background()
+	key := publicHex(vectorKey())
+	first := assign(authorizedKey("first", "dddddddd-0000-4000-8000-000000000001", key), assignedPrefix, assignedPool)
+	e.create(first)
+	e.sync()
+	e.wantReason(first, metav1.ConditionTrue, ReasonAuthorized)
+	r := e.record(key)
+	if r == nil || r.Assigned == nil || r.Assigned.Prefix.String() != assignedPrefix ||
+		r.Assigned.Pool.String() != assignedPool || e.read(first).Status.Prefix != assignedPrefix {
+		t.Fatalf("record %+v, status prefix %s", r, e.read(first).Status.Prefix)
+	}
+	revision := r.Revision
+	l, _, err := e.ctl.ledgers().Read(ctx, e.vpcUID, testCell)
+	if err != nil || len(l.Entries) != 0 {
+		t.Fatalf("ledger after an assigned key: %+v, %v", l, err)
+	}
+	a := &Authority{Client: e.c, Namespace: testNS, Provider: testProvider, Cell: testCell}
+	entry, err := a.allocation(ctx, r)
+	if err != nil || entry.Prefix.String() != assignedPrefix || entry.Pool.String() != assignedPool ||
+		entry.Allocation == "" {
+		t.Fatalf("allocation = %+v, %v", entry, err)
+	}
+
+	t.Run("a VPC without a ledger still authorizes", func(t *testing.T) {
+		_, cm, err := e.ctl.ledgers().Read(ctx, e.vpcUID, testCell)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.c.Delete(ctx, cm); err != nil {
+			t.Fatal(err)
+		}
+		e.sync()
+		e.wantReason(first, metav1.ConditionTrue, ReasonAuthorized)
+		if cur := e.record(key); cur == nil || cur.Revision != revision {
+			t.Fatalf("record without a ledger %+v", cur)
+		}
+		ref := VPCRef{Namespace: tenantNS, Name: vpcName, UID: e.vpcUID}
+		if err := e.ctl.ledgers().Init(ctx, ref, testCell, testConnectors, testPools); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("new ranges end what the earlier ones issued", func(t *testing.T) {
+		const moved = "fd20:a1b:2c3d:20:0:3::/96"
+		e.update(first, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Prefix = moved })
+		e.sync()
+		cur := e.record(key)
+		if cur == nil || cur.Revision == revision || cur.Assigned.Prefix.String() != moved ||
+			e.read(first).Status.Prefix != moved {
+			t.Fatalf("record after moving the prefix %+v", cur)
+		}
+		moving, _ := a.allocation(ctx, cur)
+		if moving.Allocation == entry.Allocation {
+			t.Fatal("the allocation ID did not change with the prefix")
+		}
+		e.update(first, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Prefix = assignedPrefix })
+		e.sync()
+		revision = e.record(key).Revision
+	})
+	t.Run("ranges another key holds are refused", func(t *testing.T) {
+		other := scopedEndpoint()
+		other.Name, other.Spec.Hostname = "other-endpoint", otherHost
+		e.create(other)
+		putFence(t, e.c, other, 0)
+		rival := assign(authorizedKey("rival", "dddddddd-0000-4000-8000-000000000002", key),
+			"fd20:a1b:2c3d:20:0:4::/96", assignedPrefix)
+		rival.Spec.EndpointRef.Name = other.Name
+		e.create(rival)
+		for range 2 {
+			e.sync()
+			e.wantReason(rival, metav1.ConditionFalse, ReasonPrefixConflict)
+			e.wantReason(first, metav1.ConditionTrue, ReasonAuthorized)
+		}
+		if cur := e.record(key); cur == nil || cur.Revision != revision {
+			t.Fatalf("a rival's overlap changed the holder's record: %+v", cur)
+		}
+		e.update(rival, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.ClientPool = "fd20:a1b:2c3d:20:0:5::/96" })
+		e.sync()
+		e.wantReason(rival, metav1.ConditionTrue, ReasonAuthorized)
+	})
+	for name, tc := range map[string]struct {
+		prefix, pool, reason string
+	}{
+		"inside the ledger's connector range": {"fd20:a1b:2c3d:10:1:9::/96", freePool, ReasonPrefixConflict},
+		"pool inside the ledger's pool range": {freePrefix, "fd20:a1b:2c3d:10:2::100/120", ReasonPrefixConflict},
+		"outside the VPC":                     {"fd99:0:0:20:0:6::/96", freePool, ReasonInvalidSpec},
+		"prefix overlapping its own pool":     {freePrefix, "fd20:a1b:2c3d:20::/80", ReasonInvalidSpec},
+		"prefix that is not a /96":            {"fd20:a1b:2c3d:20:6::/80", freePool, ReasonInvalidSpec},
+		"only one of the two":                 {freePrefix, "", ReasonInvalidSpec},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bad := assign(authorizedKey("bad", "", publicHex(seededKey(9))), tc.prefix, tc.pool)
+			e.create(bad)
+			e.sync()
+			e.wantReason(bad, metav1.ConditionFalse, tc.reason)
+			if err := e.c.Delete(ctx, e.read(bad)); err != nil {
+				t.Fatal(err)
+			}
+			e.sync()
+		})
+	}
+	t.Run("a deleted key's ranges are free in the same sync", func(t *testing.T) {
+		gone := assign(authorizedKey("gone", "dddddddd-0000-4000-8000-000000000003", publicHex(seededKey(12))),
+			freePrefix, freePool)
+		e.create(gone)
+		e.sync()
+		e.wantReason(gone, metav1.ConditionTrue, ReasonAuthorized)
+		if err := e.c.Delete(ctx, e.read(gone)); err != nil {
+			t.Fatal(err)
+		}
+		e.update(first, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Prefix = freePrefix })
+		e.sync()
+		e.wantReason(first, metav1.ConditionTrue, ReasonAuthorized)
+		e.update(first, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Prefix = assignedPrefix })
+		e.sync()
+		revision = e.record(key).Revision
+	})
+	t.Run("another cell's record in the namespace holds its ranges", func(t *testing.T) {
+		foreign := seededKey(13)
+		ref := &galacticv1alpha1.MASQUEEndpointReference{Namespace: testNS, Name: "foreign-endpoint"}
+		writeRecord(t, e.c, &Record{Connector: KeyGrantID(publicHex(foreign), e.vpcUID, cell2, ref.Name), Cell: cell2,
+			Revision: 1, Enabled: true, PublicKey: publicHex(foreign), Owner: "o", EndpointRef: ref,
+			EndpointHostname: otherHost, EndpointRevision: 1,
+			VPC:      VPCRef{Namespace: tenantNS, Name: vpcName, UID: e.vpcUID},
+			Assigned: &Assignment{Prefix: netip.MustParsePrefix(freePrefix), Pool: netip.MustParsePrefix(freePool)}})
+		late := assign(authorizedKey("late", "", publicHex(seededKey(14))), freePrefix, "fd20:a1b:2c3d:20:0:8::/96")
+		e.create(late)
+		e.sync()
+		e.wantReason(late, metav1.ConditionFalse, ReasonPrefixConflict)
+		if err := e.c.Delete(ctx, e.read(late)); err != nil {
+			t.Fatal(err)
+		}
+		e.sync()
+	})
+	t.Run("a malformed ledger of the namespace stops no key", func(t *testing.T) {
+		bad := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: "masque-ledger-broken",
+			Labels: map[string]string{LabelLedger: yes}}, Data: map[string]string{ledgerKey: "{"}}
+		e.create(bad)
+		e.sync()
+		e.wantReason(first, metav1.ConditionTrue, ReasonAuthorized)
+		if err := e.c.Delete(ctx, bad); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("a malformed ledger of the key's VPC stops its assigned keys", func(t *testing.T) {
+		for name, data := range map[string]string{"undecodable": "{", "without ranges": "{}"} {
+			bad := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: LedgerName(e.vpcUID, cell2),
+				Labels: map[string]string{LabelLedger: yes}}, Data: map[string]string{ledgerKey: data}}
+			e.create(bad)
+			fresh := assign(authorizedKey("fresh", "dddddddd-0000-4000-8000-000000000006", publicHex(seededKey(16))),
+				"fd20:a1b:2c3d:20:0:b::/96", "fd20:a1b:2c3d:20:0:c::/96")
+			e.create(fresh)
+			e.sync()
+			e.wantReason(fresh, metav1.ConditionFalse, ReasonPrefixConflict)
+			if e.record(publicHex(seededKey(16))) != nil {
+				t.Fatalf("%s: a key was authorized beside an unreadable ledger of its VPC", name)
+			}
+			// The record written before the ledger broke stays.
+			e.wantReason(first, metav1.ConditionFalse, ReasonPrefixConflict)
+			if cur := e.record(key); cur == nil || cur.Revision != revision {
+				t.Fatalf("%s: record beside an unreadable ledger %+v", name, cur)
+			}
+			if err := e.c.Delete(ctx, bad); err != nil {
+				t.Fatal(err)
+			}
+			e.sync()
+			e.wantReason(fresh, metav1.ConditionTrue, ReasonAuthorized)
+			e.wantReason(first, metav1.ConditionTrue, ReasonAuthorized)
+			if err := e.c.Delete(ctx, e.read(fresh)); err != nil {
+				t.Fatal(err)
+			}
+			e.sync()
+		}
+	})
+	t.Run("a failed ledger read stops new assignments, not revocations", func(t *testing.T) {
+		gone := assign(authorizedKey("leaving", "dddddddd-0000-4000-8000-000000000005", publicHex(seededKey(17))),
+			"fd20:a1b:2c3d:20:0:d::/96", "fd20:a1b:2c3d:20:0:e::/96")
+		e.create(gone)
+		e.sync()
+		e.wantReason(gone, metav1.ConditionTrue, ReasonAuthorized)
+		if err := e.c.Delete(ctx, e.read(gone)); err != nil {
+			t.Fatal(err)
+		}
+		whole := e.ctl.Client
+		e.ctl.Client = interceptor.NewClient(whole.(client.WithWatch), interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*corev1.ConfigMapList); ok {
+					return errors.New("ledgers unavailable")
+				}
+				return c.List(ctx, list, opts...)
+			},
+		})
+		err := e.ctl.Sync(ctx)
+		e.ctl.Client = whole
+		if err == nil || !strings.Contains(err.Error(), "ledgers unavailable") {
+			t.Fatalf("Sync without ledgers = %v", err)
+		}
+		if e.record(publicHex(seededKey(17))) != nil {
+			t.Fatal("a deleted key's record outlived a sync whose ledger read failed")
+		}
+		if cur := e.record(key); cur == nil || cur.Revision != revision {
+			t.Fatalf("a present key's record after a failed ledger read %+v", cur)
+		}
+	})
+	t.Run("a ledger cannot be seeded over assigned ranges", func(t *testing.T) {
+		ref := VPCRef{Namespace: tenantNS, Name: vpcName, UID: e.vpcUID}
+		err := e.ctl.ledgers().Init(ctx, ref, cell2, netip.MustParsePrefix("fd20:a1b:2c3d:20::/80"),
+			netip.MustParsePrefix("fd20:a1b:2c3d:21::/80"))
+		if err == nil || !strings.Contains(err.Error(), "assigned to key") {
+			t.Fatalf("Init over assigned ranges = %v", err)
+		}
+	})
+	t.Run("retiring an assigned key needs no ledger entry", func(t *testing.T) {
+		g := Grants{Client: e.c, Namespace: testNS, Cell: testCell, Now: time.Now}
+		spare := assign(authorizedKey("spare", "dddddddd-0000-4000-8000-000000000004", publicHex(seededKey(15))),
+			"fd20:a1b:2c3d:20:0:9::/96", "fd20:a1b:2c3d:20:0:a::/96")
+		e.create(spare)
+		e.sync()
+		e.wantReason(spare, metav1.ConditionTrue, ReasonAuthorized)
+		id := KeyGrantID(publicHex(seededKey(15)), e.vpcUID, testCell, e.endpoint.Name)
+		if err := g.Retire(ctx, id); err != nil {
+			t.Fatalf("Retire of an assigned key = %v", err)
+		}
+		if err := e.c.Delete(ctx, e.read(spare)); err != nil {
+			t.Fatal(err)
+		}
+		e.sync()
+	})
+	t.Run("dropping the ranges returns to the ledger", func(t *testing.T) {
+		e.update(first, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Prefix, k.Spec.ClientPool = "", "" })
+		e.sync()
+		cur := e.record(key)
+		if cur == nil || cur.Assigned != nil || cur.Revision == revision ||
+			!testConnectors.Contains(netip.MustParsePrefix(e.read(first).Status.Prefix).Addr()) {
+			t.Fatalf("record %+v, status prefix %s", cur, e.read(first).Status.Prefix)
+		}
+	})
 }

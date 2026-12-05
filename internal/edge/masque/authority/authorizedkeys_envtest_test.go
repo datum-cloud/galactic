@@ -39,6 +39,10 @@ import (
 // providerUser is the user providerSA's tokens authenticate as.
 const providerUser = "system:serviceaccount:edge:masque"
 
+// gatewayAuthority is the authority a client's request to the fixture's
+// endpoint names.
+const gatewayAuthority = "gateway.example.com:443"
+
 // keyFixture is a fixture with a served MASQUEEndpoint and an
 // AuthorizedKeyController on the fixture's clock.
 type keyFixture struct {
@@ -112,7 +116,7 @@ func TestAuthorizedKeySession(t *testing.T) { //nolint:gocyclo // one ordered sc
 	}
 	authorize := func(nonce string) (Grant, error) {
 		req := f.req(newToken(t, key, f.clock()), vpcSelector, nonce)
-		req.Authority, req.EndpointRef = "gateway.example.com:443", f.endpointRef
+		req.Authority, req.EndpointRef = gatewayAuthority, f.endpointRef
 		return f.auth.Authorize(ctx, podA, req)
 	}
 	g, err := authorize("nonceK0000000001")
@@ -278,7 +282,7 @@ func TestAuthorizedKeyOverHTTPS(t *testing.T) {
 	if _, err := c.Authorize(ctx, token, vpcSelector); !errors.Is(err, connectip.ErrUnauthenticated) {
 		t.Fatalf("token without a request host = %v", err)
 	}
-	g, err := c.Authorize(connectip.WithRequestHost(ctx, "gateway.example.com:443"), token, vpcSelector)
+	g, err := c.Authorize(connectip.WithRequestHost(ctx, gatewayAuthority), token, vpcSelector)
 	if err != nil || g.Prefix.Bits() != 96 || g.EndpointRef == nil || *g.EndpointRef != *f.endpointRef {
 		t.Fatalf("Authorize = %+v, %v", g, err)
 	}
@@ -438,4 +442,143 @@ func (f *keyFixture) keyRecords() []*Record {
 		}
 	}
 	return out
+}
+
+// TestAssignedRangesSession authorizes a key whose writer assigned its
+// ranges: the grant and its EdgeService carry them, and the API refuses a
+// prefix without a pool.
+func TestAssignedRangesSession(t *testing.T) {
+	f := startKeyFixture(t)
+	ctx := context.Background()
+	key := vectorKey()
+	resource := assign(authorizedKey("assigned", "", publicHex(key)), assignedPrefix, assignedPool)
+	f.create(resource)
+	f.sync()
+	f.wantReason(resource, ReasonAuthorized)
+	req := f.req(newToken(t, key, f.clock()), vpcSelector, "nonceA0000000001")
+	req.Authority, req.EndpointRef = gatewayAuthority, f.endpointRef
+	g, err := f.auth.Authorize(ctx, podID(testPodA), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := f.service(g)
+	if g.Prefix.String() != assignedPrefix || s == nil || len(s.Spec.Prefixes) != 1 ||
+		s.Spec.Prefixes[0] != assignedPrefix || s.Spec.ClientPool != assignedPool {
+		t.Fatalf("grant %+v, service %+v", g, s)
+	}
+	if _, err := f.auth.Refresh(ctx, podID(testPodA), g.Authorization, g.Revision, g.Service); err != nil {
+		t.Fatalf("Refresh = %v", err)
+	}
+	for name, half := range map[string]*galacticv1alpha1.MASQUEAuthorizedKey{
+		"a prefix without a clientPool": assign(authorizedKey("half", "", publicHex(seededKey(11))), assignedPrefix, ""),
+		"a clientPool without a prefix": assign(authorizedKey("half", "", publicHex(seededKey(11))), "", assignedPool),
+	} {
+		if err := f.admin.Create(ctx, half); err == nil {
+			t.Fatalf("the API accepted %s", name)
+		}
+	}
+	for name, clear := range map[string]func(*galacticv1alpha1.MASQUEAuthorizedKey){
+		"the clientPool": func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.ClientPool = "" },
+		"the prefix":     func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Prefix = "" },
+	} {
+		var cur galacticv1alpha1.MASQUEAuthorizedKey
+		if err := f.admin.Get(ctx, client.ObjectKeyFromObject(resource), &cur); err != nil {
+			t.Fatal(err)
+		}
+		clear(&cur)
+		if err := f.admin.Update(ctx, &cur); err == nil {
+			t.Fatalf("the API accepted an update clearing only %s", name)
+		}
+	}
+
+	t.Run("freed ranges wait for the session that carried them", func(t *testing.T) {
+		if err := f.admin.Delete(ctx, resource); err != nil {
+			t.Fatal(err)
+		}
+		next := seededKey(12)
+		// The same pool behind another /96: core refuses overlapping
+		// granted prefixes, so only the authority keeps the pools apart.
+		heir := assign(authorizedKey("heir", "", publicHex(next)), freePrefix, assignedPool)
+		f.create(heir)
+		f.sync()
+		f.wantReason(heir, ReasonAuthorized)
+		again := func(nonce string) error {
+			req := f.req(newToken(t, next, f.clock()), vpcSelector, nonce)
+			req.Authority, req.EndpointRef = gatewayAuthority, f.endpointRef
+			_, err := f.auth.Authorize(ctx, podID(testPodB), req)
+			return err
+		}
+		var retry *connectip.RetryAfterError
+		if err := again("nonceB0000000001"); !errors.Is(err, connectip.ErrReleasePending) || !errors.As(err, &retry) {
+			t.Fatalf("Authorize over a live session's pool = %v, want ErrReleasePending", err)
+		}
+		if s := f.service(g); s == nil || retired(s) {
+			t.Fatalf("the earlier session was touched: %+v", s)
+		}
+		if err := f.auth.Sweep(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := again("nonceB0000000002"); !errors.Is(err, connectip.ErrReleasePending) {
+			t.Fatalf("Authorize while the retired session is kept = %v, want ErrReleasePending", err)
+		}
+		f.advance(RetryWindow + maxCallerSkew + time.Second)
+		if err := f.auth.Sweep(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := again("nonceB0000000003"); err != nil {
+			t.Fatalf("Authorize once the earlier session is gone = %v", err)
+		}
+	})
+	t.Run("a session created meanwhile for the same pool wins", func(t *testing.T) {
+		// A rival service appears between Authorize's check and its own
+		// create, as one issued by a concurrent call would.
+		third := seededKey(13)
+		late := assign(authorizedKey("late", "", publicHex(third)), "fd20:a1b:2c3d:20:0:b::/96",
+			"fd20:a1b:2c3d:20:0:c::/96")
+		f.create(late)
+		f.sync()
+		f.wantReason(late, ReasonAuthorized)
+		whole := f.auth.Client
+		f.auth.Client = &rivalClient{Client: whole, t: t, rival: &galacticv1alpha1.EdgeService{
+			ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: "rival"},
+			Spec: galacticv1alpha1.EdgeServiceSpec{
+				ProviderRef:  galacticv1alpha1.EdgeProviderReference{Name: testProvider},
+				VPCRef:       galacticv1alpha1.EdgeVPCReference{Name: vpcName, UID: string(f.vpc.UID)},
+				Capabilities: []string{packetAccess, prefixReachability},
+				Prefixes:     []string{"fd20:a1b:2c3d:20:0:d::/96"}, ClientPool: "fd20:a1b:2c3d:20:0:c::/96",
+				ValidUntil: &metav1.Time{Time: f.clock().Add(time.Minute)},
+			}}}
+		defer func() { f.auth.Client = whole }()
+		req := f.req(newToken(t, third, f.clock()), vpcSelector, "nonceC0000000001")
+		req.Authority, req.EndpointRef = gatewayAuthority, f.endpointRef
+		if _, err := f.auth.Authorize(ctx, podID(testPodA), req); !errors.Is(err, connectip.ErrReleasePending) {
+			t.Fatalf("Authorize beside a rival created meanwhile = %v, want ErrReleasePending", err)
+		}
+		id := KeyGrantID(publicHex(third), string(f.vpc.UID), testCell, f.endpointRef.Name)
+		var s galacticv1alpha1.EdgeService
+		if err := f.admin.Get(ctx, client.ObjectKey{Namespace: tenantNS, Name: ServiceName(id)}, &s); err != nil {
+			t.Fatal(err)
+		}
+		if !retired(&s) {
+			t.Fatalf("the later service stayed live beside its rival: %+v", s)
+		}
+	})
+}
+
+// rivalClient creates rival just before the first EdgeService it is asked to
+// create.
+type rivalClient struct {
+	client.Client
+	t     *testing.T
+	rival *galacticv1alpha1.EdgeService
+}
+
+func (c *rivalClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if _, ok := obj.(*galacticv1alpha1.EdgeService); ok && c.rival != nil {
+		if err := c.Client.Create(ctx, c.rival); err != nil {
+			c.t.Fatal(err)
+		}
+		c.rival = nil
+	}
+	return c.Client.Create(ctx, obj, opts...)
 }

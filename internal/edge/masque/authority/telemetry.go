@@ -61,6 +61,9 @@ const (
 	retireExpired retireReason = "expired"
 	// retireRefused is a Refresh the authority refused.
 	retireRefused retireReason = "refused"
+	// retireRangesInUse is an authorization issued while another service of
+	// the VPC still carried its ranges.
+	retireRangesInUse retireReason = "ranges_in_use"
 	// retireGrantChanged is a grant record that changed while an
 	// authorization was issued or renewed.
 	retireGrantChanged retireReason = "grant_changed"
