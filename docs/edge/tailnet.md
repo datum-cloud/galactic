@@ -5,7 +5,7 @@ A tailnet lets a stock Tailscale client join one VPC. Each device gets an IPv6 `
 - `tailnet-control`, the Tailscale coordination server;
 - `tailnet-provider`, an Edge provider using `PacketAccess`, `PrefixReachability` and `PublicListener`.
 
-Status: the resources, the address allocator and the `EdgeService` derivation exist (`api/v1alpha1/tailnet_types.go`, `internal/edge/tailnet`). The control server, provider data path, slot listeners and packaging are not built yet. This page is the design they implement.
+Status: the resources, the address allocator, the `EdgeService` derivation and the control server exist (`api/v1alpha1/tailnet_types.go`, `internal/edge/tailnet`, `internal/edge/tailnet/control`, `cmd/tailnet-control`). The provider data path, slot listeners and packaging are not built yet. This page is the design they implement.
 
 ## Resources and writers
 
@@ -82,6 +82,54 @@ Every device and key names its tailnet by name and UID, both immutable. Its writ
 Addresses are unique per tailnet UID, not per name.
 
 An expired or deleted key does not revoke the devices it registered. To remove them, delete or disable each device.
+
+## Control server
+
+`tailnet-control serve` speaks the Tailscale control protocol. It is built on the `tailscale.com` packages pinned in `go.mod` (`control/controlbase`, `control/controlhttp/controlhttpserver`, `tailcfg`, `types/key`): `/key`, the `/ts2021` Noise upgrade, then `/machine/register` and the `/machine/map` long-poll over HTTP/2 inside the Noise connection. It also issues each tailnet's `EdgeService`.
+
+One server serves every tailnet. The auth key a client presents picks the tailnet, so every device uses the same login server URL:
+
+```sh
+tailscale up --login-server <tailnet-control URL> --authkey <key> --accept-routes
+```
+
+`--accept-routes` is needed on Linux and macOS `tailscaled`; [Tailscale client addressing](tailnet-client.md) explains why.
+
+### Registration
+
+| Client                    | Auth key                                 | What the server checks                                                                                                                                                                                                                        | Result                                                                                                                                                                        |
+| ------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Device                    | a `TailnetAuthKey`'s key                 | the key's SHA-256 matches one key; the key is unexpired, and unspent if single use; its tailnet reference passes `CheckReference`                                                                                                             | `Allocate` issues an address, a `TailnetDevice` is created with the owner reference, the machine and auth key names and an expiry of `deviceKeyExpiry`, then the key is spent |
+| Device already registered | a usable key of the same tailnet         | the same machine key registered it                                                                                                                                                                                                            | the expiry is renewed; the address stays                                                                                                                                      |
+| Provider pod              | `provider:<namespace>/<tailnet>:<token>` | a TokenReview of the projected ServiceAccount token for audience `tailnet-control` returns the provider's ServiceAccount, bound to a pod; `EdgeInstance` `ei-<podUID>` exists for this provider; the tailnet's `EdgeService` is the tailnet's | the node's keys are recorded on the tailnet's `EdgeService` in the annotation `tailnet.galactic.datumapis.com/node.<instance>`; each instance and tailnet is its own node     |
+| Any registered node       | none                                     | the node key is registered and the device is unexpired                                                                                                                                                                                        | accepted, as after a client restart                                                                                                                                           |
+| Any registered node       | logout                                   | the same machine key registered it                                                                                                                                                                                                            | a device's `TailnetDevice` is deleted; a provider node's annotation is removed                                                                                                |
+
+Every refusal happens before an address is allocated. A single-use key is spent under a `resourceVersion` precondition only after its device exists, so a failed registration leaves the key usable, and of two clients racing with one key, the loser's device is removed. A client that lost the response to its registration may retry with its spent key for one minute; the server answers it without renewing the device. A client below capability version 124 is refused with a message naming the minimum (`--min-capability-version`); from 124 on, cryptokey routing is mandatory in the client. A client that rotates its node key gets a new device and a new address.
+
+### Netmaps
+
+- A device's only peer is the accepted holder of its shard: the instance in `EdgeRoute.status.accepted` while the route's `Accepted` condition is True. The peer's address is the shard's first address, slot 0, and its AllowedIPs are the tailnet destinations the device may send to. A device that is disabled or expired, or whose shard has no registered holder, has no peer.
+- A holder's addresses are slot 0 of each shard it holds. Its peers are the enabled, unexpired devices in those shards, each with AllowedIPs of exactly its `/128`.
+- Peers are read only from the node's own `Tailnet`, by UID.
+- Every change to a `Tailnet`, `TailnetDevice`, `EdgeRoute`, `EdgeService` or `EdgeInstance` makes each open stream rebuild its netmap. A stream sends only when its netmap changed, so a holder change reaches only that shard's devices. A device or holder expiry wakes the stream without an API change.
+- A device's stream ends when its `TailnetDevice` is deleted or expires; a provider's ends when its `EdgeInstance` is gone.
+- Until the [slot listener Task](https://github.com/datum-cloud/galactic/issues/1610) lands, a holder's endpoints are the ones its provider reports. No DERP map is served.
+
+### Replicas
+
+Device and key state is in the API. Live session state is in memory: disco keys, endpoints and open map streams. One replica serves, the leader elected through the `tailnet-control` Lease; the others are not ready. When leadership moves, clients reconnect to the new leader and report their endpoints again.
+
+### Metrics
+
+`tailnet-control serve` serves `galactic_tailnet_control_*` on `--metrics-listen` (port 9189, plain HTTP).
+
+| Metric                                         | Type    | Labels                   | Meaning                                                          |
+| ---------------------------------------------- | ------- | ------------------------ | ---------------------------------------------------------------- |
+| `galactic_tailnet_control_registrations_total` | counter | `registration`,`outcome` | Registrations by kind (`device`, `provider`, `resume`, `logout`) |
+| `galactic_tailnet_control_map_streams`         | gauge   | none                     | Map long-polls held open                                         |
+
+`outcome` is `ok`, `refused` (a request the client may not make) or `failed` (an API error; the client retries).
 
 ## Bounds the later Tasks enforce
 
