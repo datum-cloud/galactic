@@ -149,7 +149,7 @@ The edge node's `bondpub.101` then holds `2001:db8:100::a/64` and `192.0.2.10/24
 
 These were observed with Cilium in the lab.
 
-- **tcx ordering.** Cilium attaches its host program through tcx to each interface that holds an address, which is the VLAN netdevice on a tagged side. The kernel runs tcx programs before clsact filters, so `galactic-cni` also attaches `usid_ingress` at the head of the tcx chain on every selected interface that is not a bond or a bond member. If another program gets ahead of it, `galactic-cni` moves `usid_ingress` back to the head on its next re-evaluation after a link or route change. Until then `galactic-gateway` does not report `status.localDelivery`. A failed head attach logs `attach: cannot put usid_ingress at the head of the tcx chain`.
+- **tcx ordering.** Cilium attaches its host program through tcx to each interface that holds an address, which is the VLAN netdevice on a tagged side. The kernel runs tcx programs before clsact filters, so where the kernel has tcx `galactic-cni` attaches `usid_ingress` as a tcx link at the head of the chain on every interface it selects, and keeps the clsact filter only on a kernel without tcx. If another program gets ahead of it, `galactic-cni` moves `usid_ingress` back to the head on its next reconcile. Until then `galactic-gateway` does not report `status.localDelivery`. A failed move logs `attach: usid_ingress tcx link is attached but could not be moved to the head of the chain`.
 - **VLAN filter.** Cilium drops a VLAN's frames on a parent it manages until it adopts the new VLAN netdevice and reloads its programs. In the lab that took 12 to 25 seconds for a new VLAN on each side. Cilium counts those drops as `VLAN traffic disallowed by VLAN filter`. Wait for that counter to stop rising before you measure, or route traffic over, a new VLAN. Galactic's own hooks pass unrelated VLANs ([contract §6](../designs/vlan-transport/contract.md#frame-handling-per-mode)).
 
 ## Troubleshooting
@@ -220,30 +220,33 @@ tc filter show dev bondpub.101 ingress
 
 - `ip -d link` shows the VLAN ID (`vlan protocol 802.1Q id 101`) and any XDP program, such as `prog/xdp ... name xdp_dispatch`, in mode `xdp` (native) or `xdpgeneric`.
 - `bpftool net` lists the XDP, tc and tcx programs on the interface.
-- `tc filter` shows `galactic_usid_ingress`, the clsact filter `galactic-cni` attaches.
+- `tc filter` shows `galactic_usid_ingress`, the clsact filter `galactic-cni` attaches on a kernel without tcx.
 
 What to expect:
 
-| Side              | Galactic XDP program                     | `galactic_usid_ingress` (tc)          | `usid_ingress` tcx head |
-| ----------------- | ---------------------------------------- | ------------------------------------- | ----------------------- |
-| Tagged, on a bond | On the VLAN netdevice only, `xdpgeneric` | On the VLAN netdevice and each member | On the VLAN netdevice   |
-| Tagged, on a NIC  | On the VLAN netdevice only, `xdpgeneric` | On the VLAN netdevice                 | On the VLAN netdevice   |
-| Untagged bond     | On each member, in the host's mode       | On the bond and each member           | None                    |
-| Untagged NIC      | On the NIC, in the host's mode           | On the NIC                            | On the NIC              |
+| Side              | Galactic XDP program                     | `usid_ingress` (tcx head link, or tc filter without tcx) |
+| ----------------- | ---------------------------------------- | -------------------------------------------------------- |
+| Tagged, on a bond | On the VLAN netdevice only, `xdpgeneric` | On the VLAN netdevice and each member                    |
+| Tagged, on a NIC  | On the VLAN netdevice only, `xdpgeneric` | On the VLAN netdevice                                    |
+| Untagged bond     | On each member, in the host's mode       | On the bond and each member                              |
+| Untagged NIC      | On the NIC, in the host's mode           | On the NIC                                               |
 
 A Galactic hook anywhere else is stale.
 
 - **XDP.** `galactic-gateway` and `galactic-nat` take their roles off interfaces they no longer select, and detach the dispatcher where no role is left, once the new targets are covered ([XDP mode](xdp-attach-mode.md#interfaces-a-component-no-longer-selects)). `galactic-nat` with auto-detected uplinks does so only at its next restart. To remove a dispatcher by hand, follow [Detaching the dispatcher](xdp-attach-mode.md#detaching-the-dispatcher).
-- **tc.** `galactic-cni` removes `usid_ingress` only from interfaces it attached in its current run, after a 60-second hold-down. It does not remove a filter a previous run left on an interface the new selection drops, such as the bond after a side moves to `bondpub.101`, or the NIC after a side moves to a VLAN on it. That filter still claims untagged SRv6 frames there. Remove it by hand. Check that `galactic_usid_ingress` is the only filter at its priority (`GALACTIC_CNI_EBPF_FILTER_PRIORITY`, default 1), then delete it, and remove its tcx head link pin if the interface had one:
+- **tc.** `galactic-cni` removes `usid_ingress` only from interfaces it attached in its current run, after a 60-second hold-down. It does not remove a hook a previous run left on an interface the new selection drops, such as the bond after a side moves to `bondpub.101`, or the NIC after a side moves to a VLAN on it. That hook still claims untagged SRv6 frames there. Remove it by hand. Removing its tcx link pin detaches the link:
+
+  ```sh
+  ls /host/sys/fs/bpf/galactic/links/usid_ingress/
+  rm /host/sys/fs/bpf/galactic/links/usid_ingress/<netns-inode>_bondpub
+  ```
+
+  On a kernel without tcx, check that `galactic_usid_ingress` is the only filter at its priority (`GALACTIC_CNI_EBPF_FILTER_PRIORITY`, default 1), then delete it:
 
   ```sh
   tc filter show dev bondpub ingress
   tc filter del dev bondpub ingress pref 1
-  ls /host/sys/fs/bpf/galactic/ingress_tcx/
-  rm /host/sys/fs/bpf/galactic/ingress_tcx/usid_ingress_<netns-inode>_<ifindex>
   ```
-
-  The pin name ends in the interface's ifindex, from `cat /sys/class/net/<interface>/ifindex`.
 
 ## Reconfiguration and rollback
 
