@@ -57,8 +57,9 @@ func TestDesiredEdgeService(t *testing.T) {
 	if svc.Spec.TrafficPolicy == tn.Spec.TrafficPolicy {
 		t.Error("trafficPolicy aliases the tailnet's")
 	}
-	if svc.Spec.ClientPool != "" || svc.Spec.ValidUntil != nil {
-		t.Errorf("clientPool %q, validUntil %v: want neither set", svc.Spec.ClientPool, svc.Spec.ValidUntil)
+	if svc.Spec.ClientPool != "2001:db8:7:0:1:ffff::/96" || svc.Spec.ValidUntil != nil {
+		t.Errorf("clientPool %q, validUntil %v: want the device prefix's last /96 and no validUntil",
+			svc.Spec.ClientPool, svc.Spec.ValidUntil)
 	}
 
 	p := svc.Spec.Prefixes
@@ -152,4 +153,36 @@ func TestUpdateEdgeService(t *testing.T) {
 			t.Errorf("update changed metadata")
 		}
 	})
+
+	t.Run("AddsMissingPool", func(t *testing.T) {
+		old, _ := DesiredEdgeService(issued, testProvider)
+		old.Spec.ClientPool = ""
+		desired, _ := DesiredEdgeService(issued, testProvider)
+		if !UpdateEdgeService(old, desired) {
+			t.Fatal("reported no change for a service without a client pool")
+		}
+		if old.Spec.ClientPool != desired.Spec.ClientPool {
+			t.Errorf("clientPool = %q, want %q", old.Spec.ClientPool, desired.Spec.ClientPool)
+		}
+	})
+}
+
+// TestClientPoolOutsideShards checks the pool overlaps no shard the
+// EdgeService grants.
+func TestClientPoolOutsideShards(t *testing.T) {
+	tn := testTailnet(0)
+	pool, err := ClientPool(tn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shards, _ := ShardPrefixes(tn)
+	for _, s := range shards {
+		if s.Overlaps(pool) {
+			t.Fatalf("pool %s overlaps shard %s", pool, s)
+		}
+	}
+	device, _ := devicePrefix(tn)
+	if !device.Contains(pool.Addr()) || pool.Bits() != galacticv1alpha1.TailnetShardPrefixLength {
+		t.Fatalf("pool %s is not a /96 of %s", pool, device)
+	}
 }
