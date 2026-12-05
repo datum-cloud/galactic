@@ -294,8 +294,22 @@ func start(t *testing.T, opts ...func(*Config)) *harness {
 		var l coordinationv1.Lease
 		return c.Get(ctx, types.NamespacedName{Namespace: podNS, Name: provider.InstanceName("pod-uid")}, &l) == nil
 	})
-	h.clk.advance(params.TakeoverWait() + time.Second)
-	h.eventually("the lease", func() bool { return h.p.currentLease() != nil })
+	// The provider timestamps its observation of the new lease after its
+	// create returns, which can land after an advance; the wait then never
+	// passes on that advance. The lease is only taken just after an advance,
+	// so advancing again once a second has passed without it cannot race a
+	// takeover in progress.
+	advanced := time.Time{}
+	h.eventually("the lease", func() bool {
+		if h.p.currentLease() != nil {
+			return true
+		}
+		if time.Since(advanced) > time.Second {
+			h.clk.advance(params.TakeoverWait() + time.Second)
+			advanced = time.Now()
+		}
+		return false
+	})
 	return h
 }
 
