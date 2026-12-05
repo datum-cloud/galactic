@@ -1,0 +1,59 @@
+# tailnet-control writes EdgeServices in every tailnet's namespace, and
+# EdgeServices and EdgeListeners in the gateway namespace for its slot
+# listeners. RBAC cannot scope those writes by name, label or provider, so
+# this policy holds each one, before and after the write, to:
+#   - objects of the tailnet provider, and
+#   - in the gateway namespace, the slot objects alone: tailnet-slot-<i>,
+#     labelled tailnet.galactic.datumapis.com/slot: "<i>".
+# It cannot then change another provider's grant, or a listener or
+# ingress service it did not make.
+#
+# The expressions fix the provider name, tailnet, the gateway namespace,
+# galactic-system, and the control server's ServiceAccount, because
+# kustomize does not rewrite names inside expressions. A cell that renames
+# any of them changes this file too.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tailnet-control-writes
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [galactic.datumapis.com]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [edgeservices, edgelisteners]
+  matchConditions:
+    - name: tailnet-control
+      expression: request.userInfo.username == 'system:serviceaccount:tailnet-system:tailnet-control'
+  validations:
+    - expression: >-
+        request.operation == 'DELETE' ||
+        (object.spec.providerRef.name == 'tailnet' &&
+        (object.metadata.namespace != 'galactic-system' ||
+        (has(object.metadata.labels) &&
+        'tailnet.galactic.datumapis.com/slot' in object.metadata.labels &&
+        object.metadata.name == 'tailnet-slot-' + object.metadata.labels['tailnet.galactic.datumapis.com/slot'])))
+      message: >-
+        tailnet-control writes only the tailnet provider's objects, and in
+        galactic-system only tailnet-slot-<i> labelled with its slot
+    - expression: >-
+        request.operation == 'CREATE' ||
+        (oldObject.spec.providerRef.name == 'tailnet' &&
+        (oldObject.metadata.namespace != 'galactic-system' ||
+        (has(oldObject.metadata.labels) &&
+        'tailnet.galactic.datumapis.com/slot' in oldObject.metadata.labels &&
+        oldObject.metadata.name == 'tailnet-slot-' + oldObject.metadata.labels['tailnet.galactic.datumapis.com/slot'])))
+      message: >-
+        tailnet-control changes or deletes only the tailnet provider's
+        objects, and in galactic-system only tailnet-slot-<i> labelled with
+        its slot
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tailnet-control-writes
+spec:
+  policyName: tailnet-control-writes
+  validationActions: [Deny]

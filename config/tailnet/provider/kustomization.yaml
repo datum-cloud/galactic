@@ -1,0 +1,11 @@
+# The tailnet provider; see ../kustomization.yaml for why it is not applied
+# as-is. An overlay supplies the tailnet-control-ca ConfigMap (ca.crt), the
+# CA tailnet-control's certificate chains to, and sets replicas and --slots
+# to the same count. It may also set the TUN device plugin's resource name.
+#
+# Without ../components/slot-listeners the provider claims its shards
+# whatever a listener reports, and devices have no public endpoint for it
+# (docs/edge/tailnet-service.md).
+resources:
+  - statefulset.yaml
+  - service.yaml

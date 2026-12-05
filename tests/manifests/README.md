@@ -4,6 +4,8 @@
 directory under `fabric-api/` composes opt-in Components the way a cell
 overlay does and must build; each directory under `masque/` composes the
 MASQUE bases the ways [the service guide](../../docs/edge/masque-service.md#certificates)
+describes and must build; each directory under `tailnet/` composes the
+tailnet bases the way [the tailnet service guide](../../docs/edge/tailnet-service.md)
 describes and must build; each directory under `invalid/` lists a Component
 without the one it requires and must fail to build.
 

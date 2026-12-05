@@ -1,0 +1,13 @@
+# The tailnet control server; see ../kustomization.yaml for why it is not
+# applied as-is. An overlay supplies:
+#   - the tailnet-control-tls Secret (tls.crt, tls.key), valid for the
+#     public login server name and tailnet-control.tailnet-system.svc;
+#   - the tailnet-control-key Secret (control.key), from
+#     "tailnet-control generate-key";
+#   - a way for devices to reach port 443 of the Service from outside the
+#     cell.
+# With ../components/slot-listeners it also sets the slot count and the
+# listener addresses (docs/edge/tailnet-service.md).
+resources:
+  - deployment.yaml
+  - service.yaml

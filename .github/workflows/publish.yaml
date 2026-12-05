@@ -168,6 +168,34 @@ jobs:
       platforms: ${{ needs.platforms.outputs.platforms }}
     secrets: inherit
 
+  publish-tailnet-control-image:
+    needs: platforms
+    permissions:
+      id-token: write
+      contents: read
+      packages: write
+      attestations: write
+    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.27.1
+    with:
+      image-name: tailnet-control
+      dockerfile-path: containers/tailnet-control/Dockerfile
+      platforms: ${{ needs.platforms.outputs.platforms }}
+    secrets: inherit
+
+  publish-tailnet-provider-image:
+    needs: platforms
+    permissions:
+      id-token: write
+      contents: read
+      packages: write
+      attestations: write
+    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.27.1
+    with:
+      image-name: tailnet-provider
+      dockerfile-path: containers/tailnet-provider/Dockerfile
+      platforms: ${{ needs.platforms.outputs.platforms }}
+    secrets: inherit
+
   # galactic-vrf, the #855 ingress sidecar, deliberately has no entry in
   # publish-kustomize-bundles below: it has no config/galactic-vrf base to
   # stamp an image into yet (the #856 deployment contract is still open).
@@ -226,6 +254,8 @@ jobs:
         publish-fabric-router-controller-image,
         publish-masque-provider-image,
         publish-masque-authority-image,
+        publish-tailnet-control-image,
+        publish-tailnet-provider-image,
       ]
     runs-on: ubuntu-latest
     outputs:
@@ -269,6 +299,8 @@ jobs:
         publish-fabric-router-controller-image,
         publish-masque-provider-image,
         publish-masque-authority-image,
+        publish-tailnet-control-image,
+        publish-tailnet-provider-image,
       ]
     permissions:
       id-token: write
@@ -308,6 +340,11 @@ jobs:
         # config/galactic-edge/base.
         - { path: config/masque/provider, name: ghcr.io/datum-cloud/masque-provider, tag: "${{ needs.publish-masque-provider-image.outputs.tag }}" }
         - { path: config/masque/authority, name: ghcr.io/datum-cloud/masque-authority, tag: "${{ needs.publish-masque-authority-image.outputs.tag }}" }
+        # config/tailnet/control and config/tailnet/provider are opt-in and
+        # need the control server's TLS, CA and Noise key, like
+        # config/masque/provider.
+        - { path: config/tailnet/control, name: ghcr.io/datum-cloud/tailnet-control, tag: "${{ needs.publish-tailnet-control-image.outputs.tag }}" }
+        - { path: config/tailnet/provider, name: ghcr.io/datum-cloud/tailnet-provider, tag: "${{ needs.publish-tailnet-provider-image.outputs.tag }}" }
     secrets: inherit
 
   # The Looking Glass service API (protobuf sources, a descriptor set with

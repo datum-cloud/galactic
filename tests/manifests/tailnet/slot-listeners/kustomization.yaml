@@ -1,0 +1,28 @@
+# Both tailnet workloads behind per-slot listeners, with the slot count and
+# addresses a cell overlay appends (docs/edge/tailnet-service.md).
+resources:
+  - ../../../../config/tailnet/control
+  - ../../../../config/tailnet/provider
+components:
+  - ../../../../config/tailnet/components/slot-listeners
+patches:
+  - target:
+      kind: Deployment
+      name: tailnet-control
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --slots=2
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --slot-addresses=2001:db8::41,192.0.2.41
+  - target:
+      kind: StatefulSet
+      name: tailnet-provider
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 2
+      - op: replace
+        path: /spec/template/spec/containers/0/args/2
+        value: --slots=2

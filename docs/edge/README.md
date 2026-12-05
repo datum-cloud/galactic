@@ -10,6 +10,7 @@ Galactic Edge gives providers authorized attachments to tenant VPCs and controls
 - [MASQUE grant authority](masque-authority.md): connector credentials, allocation ledgers, EdgeService issue, refresh and revocation, and the operator commands.
 - [MASQUE capacity](masque-capacity.md): the CONNECT-IP load harness, its loopback results and what the containerlab qualification run adds.
 - [Tailnet](tailnet.md): Tailscale device access to a VPC: the tailnet resources, shard and slot allocation, the derived EdgeService and revocation.
+- [Tailnet service](tailnet-service.md): installing `tailnet-control` and `tailnet-provider`, auth keys, device revocation, slot listeners and limits.
 - [CONNECT-IP interoperability](connectip-interop.md): HTTP/3 and HTTP/2 protocol proof with an independent client, and the stacks selected for it.
 - [Tailscale client addressing](tailnet-client.md): whether the stock Tailscale client accepts gVPC addressing for tailnet devices, and the route acceptance it needs.
 - [Foundation metrics](../observability/edge.md): lifecycle and forwarding-gate measurements.
