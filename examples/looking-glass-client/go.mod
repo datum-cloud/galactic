@@ -1,6 +1,6 @@
 module github.com/datum-cloud/galactic/examples/looking-glass-client
 
-go 1.26.4
+go 1.26.6
 
 // The client is built against the service API in this checkout. It imports
 // only go.datum.net/galactic/api/fabric/service/v1 and api/fabric/v1: its
