@@ -301,7 +301,7 @@ this feature does not implement transparent roaming or address preservation.
 With `setup-envtest` installed, run:
 
 ```sh
-CI=true GODEBUG=http2xconnect=1 \
+CI=true \
   KUBEBUILDER_ASSETS="$(setup-envtest use 1.37.0 -p path)" \
   go test -race ./internal/edge/masque/authority \
   -run '^(TestManagedEndpointMultiplexedAuthority|TestLegacyManagedCoexistenceAuthority)$' -count=1 -v
@@ -568,9 +568,13 @@ check or shutdown; no timeout manufactures a successful stopped acknowledgment.
 On Linux, run the combined local regression:
 
 ```sh
-GODEBUG=http2xconnect=1 go test -race ./internal/edge/masque \
+go test -race ./internal/edge/masque \
   -run TestManagedPublicListenerTransports -count=1
 ```
+
+The test packages enable HTTP/2 Extended CONNECT themselves: their `TestMain`
+re-runs the test binary with `GODEBUG=http2xconnect=1` when it is missing, so
+`go test` and `task test:unit` run the HTTP/2 cases without it.
 
 It combines the listener lifecycle, managed controller and real H3/H2 TLS
 servers on IPv4 and IPv6 loopback, covering multi-host SNI, shorter-lived rekey,
