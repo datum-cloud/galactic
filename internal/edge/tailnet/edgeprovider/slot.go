@@ -112,6 +112,23 @@ func (p *Provider) mayHoldShards() bool {
 	return p.slot.serving
 }
 
+// setSlotRefusal records why the slot service or attachment is refused, ""
+// for none, and reports whether that changed.
+func (p *Provider) setSlotRefusal(why string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	changed := p.slot.refusal != why
+	p.slot.refusal = why
+	return changed
+}
+
+// slotRefusal is why the slot service or attachment is refused, or "".
+func (p *Provider) slotRefusal() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.slot.refusal
+}
+
 func (p *Provider) setSlotServing(serving bool, why string) {
 	p.mu.Lock()
 	changed := p.slot.serving != serving
@@ -141,8 +158,7 @@ func (p *Provider) reconcileSlot(ctx context.Context) error {
 	if err := p.checkSlotService(&svc); err != nil {
 		p.unbindHealth("slot EdgeService refused")
 		p.setSlotServing(false, "slot EdgeService refused")
-		if p.slot.refusal != err.Error() {
-			p.slot.refusal = err.Error()
+		if p.setSlotRefusal(err.Error()) {
 			p.log.Error("slot EdgeService refused", "service", key, "error", err)
 		}
 		return err
@@ -154,7 +170,8 @@ func (p *Provider) reconcileSlot(ctx context.Context) error {
 				return err
 			}
 		}
-		p.slot.svcUID, p.slot.attUID, p.slot.refusal = svc.UID, "", ""
+		p.slot.svcUID, p.slot.attUID = svc.UID, ""
+		p.setSlotRefusal("")
 	}
 	att, err := p.ensureSlotAttachment(ctx)
 	if err != nil {
@@ -248,13 +265,12 @@ func (p *Provider) ensureSlotAttachment(ctx context.Context) (*galacticv1alpha1.
 	if c := meta.FindStatusCondition(att.Status.Conditions, galacticv1alpha1.EdgeAttachmentAdmitted); c != nil &&
 		c.Status == metav1.ConditionFalse {
 		p.unbindHealth("slot attachment refused")
-		if p.slot.refusal != c.Reason {
-			p.slot.refusal = c.Reason
+		if p.setSlotRefusal(c.Reason) {
 			p.log.Warn("slot attachment refused", "attachment", att.Name, "reason", c.Reason, "message", c.Message)
 		}
 		return nil, nil
 	}
-	p.slot.refusal = ""
+	p.setSlotRefusal("")
 	if att.DeletionTimestamp != nil ||
 		!meta.IsStatusConditionTrue(att.Status.Conditions, galacticv1alpha1.EdgeAttachmentProgrammed) {
 		p.unbindHealth("slot attachment not programmed")

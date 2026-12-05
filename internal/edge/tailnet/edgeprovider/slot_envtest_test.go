@@ -97,24 +97,29 @@ func (h *harness) slotAttachment(slot int) (*galacticv1alpha1.EdgeAttachment, er
 }
 
 // programSlot writes the status core and galactic-edge write once they
-// admit and program the slot attachment.
+// admit and program the slot attachment. The provider writes the same
+// status, so a conflicting write is read again and retried.
 func (h *harness) programSlot(slot int) *galacticv1alpha1.EdgeAttachment {
 	h.t.Helper()
 	var att *galacticv1alpha1.EdgeAttachment
-	h.eventually("the slot attachment", func() bool {
+	h.eventually("the slot attachment programmed", func() bool {
 		var err error
-		att, err = h.slotAttachment(slot)
+		if att, err = h.slotAttachment(slot); err != nil {
+			return false
+		}
+		for _, typ := range []string{galacticv1alpha1.EdgeAttachmentAdmitted,
+			galacticv1alpha1.EdgeAttachmentProgrammed} {
+			meta.SetStatusCondition(&att.Status.Conditions, metav1.Condition{Type: typ,
+				Status: metav1.ConditionTrue, Reason: testReason, ObservedGeneration: att.Generation})
+		}
+		att.Status.NodeName, att.Status.PodVRF, att.Status.HostLink = nodeName, "vrf-slot", "hostslot"
+		att.Status.Address = "fd00:ffff:0:7::1"
+		err = h.c.Status().Update(context.Background(), att)
+		if err != nil && !apierrors.IsConflict(err) {
+			h.t.Fatal(err)
+		}
 		return err == nil
 	})
-	for _, typ := range []string{galacticv1alpha1.EdgeAttachmentAdmitted, galacticv1alpha1.EdgeAttachmentProgrammed} {
-		meta.SetStatusCondition(&att.Status.Conditions, metav1.Condition{Type: typ, Status: metav1.ConditionTrue,
-			Reason: testReason, ObservedGeneration: att.Generation})
-	}
-	att.Status.NodeName, att.Status.PodVRF, att.Status.HostLink = nodeName, "vrf-slot", "hostslot"
-	att.Status.Address = "fd00:ffff:0:7::1"
-	if err := h.c.Status().Update(context.Background(), att); err != nil {
-		h.t.Fatal(err)
-	}
 	return att
 }
 
@@ -154,9 +159,7 @@ func TestSlotOrdinalRefused(t *testing.T) {
 	h := start(t, withSlot(2, 3, tailnet.SlotName(1), hl))
 	createSlot(t, h.c, 1)
 	h.eventually("the refusal", func() bool {
-		h.p.mu.Lock()
-		defer h.p.mu.Unlock()
-		return strings.Contains(h.p.slot.refusal, ErrWrongSlot.Error())
+		return strings.Contains(h.p.slotRefusal(), ErrWrongSlot.Error())
 	})
 	time.Sleep(200 * time.Millisecond)
 	var list galacticv1alpha1.EdgeAttachmentList
