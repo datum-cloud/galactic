@@ -202,6 +202,27 @@ func (h *harness) eventually(what string, cond func() bool) {
 	}
 }
 
+// fence fences the instance's lease as galactic-controller does. The provider
+// renews the lease concurrently, so a renewal between the read and the fence
+// is a conflict, and the fence is retried on the renewed record.
+func (h *harness) fence(ctx context.Context, name string) {
+	h.t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		l, err := h.p.cfg.Claims.Store.Get(ctx, name)
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		err = provider.Fence(ctx, h.c, podNS, l)
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, claim.ErrConflict) || time.Now().After(deadline) {
+			h.t.Fatal(err)
+		}
+	}
+}
+
 // start creates a tailnet whose first three shards are in use, its
 // EdgeService, and a provider in slot 0 of 2, which holds shards 0 and 2.
 func start(t *testing.T, opts ...func(*Config)) *harness {
@@ -422,19 +443,7 @@ func TestProviderLifecycle(t *testing.T) {
 	}
 
 	// galactic-controller fences the lease; every shard stops forwarding.
-	// The provider renews every 20ms, so a fence of a record read before a
-	// renewal conflicts; read again and retry, as core does.
-	h.eventually("the fence", func() bool {
-		l, err := h.p.cfg.Claims.Store.Get(ctx, inst.Name)
-		if err != nil {
-			return false
-		}
-		err = provider.Fence(ctx, h.c, podNS, l)
-		if err != nil && !errors.Is(err, claim.ErrConflict) && !apierrors.IsConflict(err) {
-			t.Fatal(err)
-		}
-		return err == nil
-	})
+	h.fence(ctx, inst.Name)
 	h.eventually("forwarding to stop", func() bool { return !table().Forwarding() })
 	if h.p.Ready() {
 		t.Error("Ready without the lease")
