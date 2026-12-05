@@ -236,12 +236,12 @@ spec:
                   format: int64
                   type: integer
               type: object
-              x-kubernetes-validations:
-                - message: nextDeviceIndex cannot decrease
-                  rule: '!has(oldSelf.nextDeviceIndex) || (has(self.nextDeviceIndex) && self.nextDeviceIndex >= oldSelf.nextDeviceIndex)'
           required:
             - spec
           type: object
+          x-kubernetes-validations:
+            - message: nextDeviceIndex cannot decrease
+              rule: '!has(oldSelf.status) || !has(oldSelf.status.nextDeviceIndex) || (has(self.status) && has(self.status.nextDeviceIndex) && self.status.nextDeviceIndex >= oldSelf.status.nextDeviceIndex)'
       served: true
       storage: true
       subresources:

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
@@ -69,6 +70,11 @@ func tailnetAuthKey(name string) *galacticv1alpha1.TailnetAuthKey {
 		},
 	}
 }
+
+// dropStatus removes status entirely. The Go client always sends a status
+// object, so only a raw patch reaches the case where a rule placed on status
+// itself would not run.
+var dropStatus = client.RawPatch(types.MergePatchType, []byte(`{"status":null}`))
 
 // schemaCase is one create or update and the error text it must produce,
 // empty when the write is admitted.
@@ -203,6 +209,10 @@ func TestTailnetSchema(t *testing.T) {
 		checkWrite(t, "status update", c.Status().Update(ctx, &got), "nextDeviceIndex cannot decrease")
 		got.Status.NextDeviceIndex = 8
 		checkWrite(t, "status update", c.Status().Update(ctx, &got), "")
+
+		// Dropping status entirely would also reset the index, so the rule
+		// sits on the object, where it runs even then.
+		checkWrite(t, "status patch", c.Status().Patch(ctx, &got, dropStatus), "nextDeviceIndex cannot decrease")
 	})
 }
 
@@ -299,5 +309,6 @@ func TestTailnetAuthKeySchema(t *testing.T) {
 		checkWrite(t, "status update", c.Status().Update(ctx, &got), errUsedAtSet)
 		got.Status.UsedAt = &used
 		checkWrite(t, "status update", c.Status().Update(ctx, &got), "")
+		checkWrite(t, "status patch", c.Status().Patch(ctx, &got, dropStatus), errUsedAtSet)
 	})
 }
