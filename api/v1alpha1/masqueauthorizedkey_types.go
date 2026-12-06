@@ -62,8 +62,25 @@ type MASQUEAuthorizedKeySpec struct {
 	// +kubebuilder:validation:MaxLength=43
 	// +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self) == cidr(self).masked() && cidr(self).prefixLength() >= 64 && cidr(self).prefixLength() <= 120",message="clientPool must be a masked IPv6 CIDR from /64 to /120"
 	ClientPool string `json:"clientPool,omitempty"`
+	// TrafficPolicy holds the rules for the key's traffic on the endpoint.
+	// The authority writes them as TrafficPolicies in the VPC's namespace
+	// and names those in every EdgeService it issues for the key. An
+	// omitted direction, or no TrafficPolicy at all, denies that direction.
+	// +optional
+	TrafficPolicy *MASQUEAuthorizedKeyTrafficPolicy `json:"trafficPolicy,omitempty"`
 	// Enabled is false to revoke the key without deleting the resource.
 	Enabled bool `json:"enabled"`
+}
+
+// MASQUEAuthorizedKeyTrafficPolicy is the traffic policy of a key, one rule
+// list for each direction.
+type MASQUEAuthorizedKeyTrafficPolicy struct {
+	// Ingress decides traffic delivered to the client from the VPC.
+	// +optional
+	Ingress *TrafficPolicySpec `json:"ingress,omitempty"`
+	// Egress decides traffic the client sends into the VPC.
+	// +optional
+	Egress *TrafficPolicySpec `json:"egress,omitempty"`
 }
 
 // MASQUEAuthorizedKeyStatus reports the key's grant.

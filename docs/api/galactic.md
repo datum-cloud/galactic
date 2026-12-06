@@ -937,7 +937,7 @@ _Appears in:_
 
 #### ICMPMatch
 
-
+_Underlying type:_ _[struct{Type int32 "json:\"type\""; Code *int32 "json:\"code,omitempty\""}](#struct{type-int32-"json:\"type\"";-code-*int32-"json:\"code,omitempty\""})_
 
 ICMPMatch matches an ICMP or ICMPv6 message type, and optionally its code.
 
@@ -946,10 +946,6 @@ ICMPMatch matches an ICMP or ICMPv6 message type, and optionally its code.
 _Appears in:_
 - [TrafficRuleMatch](#trafficrulematch)
 
-| Field | Description | Default | Validation |
-| --- | --- | --- | --- |
-| `type` _integer_ | Type is the ICMP or ICMPv6 message type. |  | Maximum: 255 <br />Minimum: 0 <br /> |
-| `code` _integer_ | Code is the message code. Omitted, any code matches. |  | Maximum: 255 <br />Minimum: 0 <br /> |
 
 
 #### IPFamily
@@ -1047,6 +1043,7 @@ _Appears in:_
 | `routes` _string array_ | Routes are the masked IPv6 destinations advertised to the client. |  | MaxItems: 64 <br />items:MaxLength: 43 <br /> |
 | `prefix` _string_ | Prefix is the IPv6 /96, inside the VPC, the writer assigns to the key<br />on the endpoint. With it and ClientPool set, the authority uses them<br />and allocates nothing from the VPC's ledger. Without them it<br />allocates both from the ledger. The writer keeps assigned ranges<br />unique in the VPC; the authority refuses one that overlaps another<br />key's or a ledger's. |  | MaxLength: 43 <br /> |
 | `clientPool` _string_ | ClientPool is the IPv6 range, inside the VPC, the gateway's<br />attachments for the key take their addresses from: a masked CIDR from<br />/64 to /120 that does not overlap Prefix. It is set together with<br />Prefix. |  | MaxLength: 43 <br /> |
+| `trafficPolicy` _[MASQUEAuthorizedKeyTrafficPolicy](#masqueauthorizedkeytrafficpolicy)_ | TrafficPolicy holds the rules for the key's traffic on the endpoint.<br />The authority writes them as TrafficPolicies in the VPC's namespace<br />and names those in every EdgeService it issues for the key. An<br />omitted direction, or no TrafficPolicy at all, denies that direction. |  |  |
 | `enabled` _boolean_ | Enabled is false to revoke the key without deleting the resource. |  |  |
 
 
@@ -1066,6 +1063,24 @@ _Appears in:_
 | `prefix` _string_ | Prefix is the IPv6 /96 the key has on the endpoint in the VPC: the<br />spec's when one is assigned, otherwise the ledger's, which stays the<br />same for the same key, endpoint and VPC, also after disable or<br />deletion. |  |  |
 | `observedGeneration` _integer_ | ObservedGeneration is the generation the status describes. |  |  |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#condition-v1-meta) array_ | Conditions holds Ready. |  |  |
+
+
+#### MASQUEAuthorizedKeyTrafficPolicy
+
+
+
+MASQUEAuthorizedKeyTrafficPolicy is the traffic policy of a key, one rule
+list for each direction.
+
+
+
+_Appears in:_
+- [MASQUEAuthorizedKeySpec](#masqueauthorizedkeyspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `ingress` _[TrafficPolicySpec](#trafficpolicyspec)_ | Ingress decides traffic delivered to the client from the VPC. |  |  |
+| `egress` _[TrafficPolicySpec](#trafficpolicyspec)_ | Egress decides traffic the client sends into the VPC. |  |  |
 
 
 #### MASQUEAuthorizedKeyVPCReference
@@ -1228,7 +1243,7 @@ _Appears in:_
 
 #### PortRange
 
-
+_Underlying type:_ _[struct{Start int32 "json:\"start\""; End int32 "json:\"end\""}](#struct{start-int32-"json:\"start\"";-end-int32-"json:\"end\""})_
 
 PortRange is an inclusive range of transport ports. A single port has equal
 endpoints. Port 0 is representable so a rule can match it.
@@ -1238,10 +1253,6 @@ endpoints. Port 0 is representable so a rule can match it.
 _Appears in:_
 - [TrafficRuleMatch](#trafficrulematch)
 
-| Field | Description | Default | Validation |
-| --- | --- | --- | --- |
-| `start` _integer_ | Start is the first port in the range. |  | Maximum: 65535 <br />Minimum: 0 <br /> |
-| `end` _integer_ | End is the last port in the range. |  | Maximum: 65535 <br />Minimum: 0 <br /> |
 
 
 #### Protocol
@@ -1582,6 +1593,7 @@ a packet, and a packet no rule matches is denied.
 
 
 _Appears in:_
+- [MASQUEAuthorizedKeyTrafficPolicy](#masqueauthorizedkeytrafficpolicy)
 - [TrafficPolicy](#trafficpolicy)
 
 | Field | Description | Default | Validation |

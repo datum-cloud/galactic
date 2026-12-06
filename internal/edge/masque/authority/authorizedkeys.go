@@ -209,6 +209,11 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 		if keep[name] {
 			continue
 		}
+		// The policies go first: a failure leaves the record to retry from.
+		if err := c.dropPolicies(ctx, records[name]); err != nil {
+			errs = append(errs, fmt.Errorf("grant record %s: %w", name, err))
+			continue
+		}
 		err := c.Client.Delete(ctx, s, client.Preconditions{UID: &s.UID, ResourceVersion: &s.ResourceVersion})
 		if err != nil && !apierrors.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("delete grant record %s: %w", name, err))
@@ -317,6 +322,15 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 	if refusal != nil {
 		return *refusal
 	}
+	if r.TrafficPolicy, err = c.policies(ctx, key, r); err != nil {
+		return transient(err)
+	}
+	if existing != nil && r.Revision == existing.Revision &&
+		!equality.Semantic.DeepEqual(existing.TrafficPolicy, r.TrafficPolicy) {
+		// An issued EdgeService names the policies it was issued with, so
+		// a direction gained or lost ends the key's session.
+		r.Revision = existing.Revision + 1
+	}
 	if err := c.write(ctx, r, existing, stored[name]); err != nil {
 		return transient(err)
 	}
@@ -364,6 +378,87 @@ func (c *AuthorizedKeyController) ranges(ctx context.Context, key *galacticv1alp
 		r.Revision = existing.Revision + 1
 	}
 	return r.Assigned.Prefix, nil
+}
+
+// Directions of a key's traffic policy, as PolicyName takes them.
+const (
+	policyIngress = "ingress"
+	policyEgress  = "egress"
+)
+
+// PolicyName is the name of the TrafficPolicy holding one direction of the
+// rules of the key-bound record connector, in its VPC's namespace.
+func PolicyName(connector, direction string) string { return "masque-" + connector + "-" + direction }
+
+// policies writes key's traffic rules as TrafficPolicies in r's VPC's
+// namespace and returns the references r's EdgeServices carry, or nil when
+// the key has no rules. It deletes the policy of a direction the key no
+// longer has. Rules that change are updated in place, which
+// galactic-router applies to the key's live session.
+func (c *AuthorizedKeyController) policies(ctx context.Context, key *galacticv1alpha1.MASQUEAuthorizedKey,
+	r *Record) (*galacticv1alpha1.TrafficPolicyBindingSpec, error) {
+	var ingress, egress *galacticv1alpha1.TrafficPolicySpec
+	if key.Spec.TrafficPolicy != nil {
+		ingress, egress = key.Spec.TrafficPolicy.Ingress, key.Spec.TrafficPolicy.Egress
+	}
+	var refs galacticv1alpha1.TrafficPolicyBindingSpec
+	var err error
+	if refs.IngressPolicyRef, err = c.policy(ctx, r, policyIngress, ingress); err != nil {
+		return nil, err
+	}
+	if refs.EgressPolicyRef, err = c.policy(ctx, r, policyEgress, egress); err != nil {
+		return nil, err
+	}
+	if refs.IngressPolicyRef == nil && refs.EgressPolicyRef == nil {
+		return nil, nil
+	}
+	return &refs, nil
+}
+
+// policy makes the TrafficPolicy of one direction of r hold spec, or
+// deletes it when spec is nil.
+func (c *AuthorizedKeyController) policy(ctx context.Context, r *Record, direction string,
+	spec *galacticv1alpha1.TrafficPolicySpec) (*galacticv1alpha1.LocalPolicyReference, error) {
+	name := PolicyName(r.Connector, direction)
+	var p galacticv1alpha1.TrafficPolicy
+	err := c.Client.Get(ctx, client.ObjectKey{Namespace: r.VPC.Namespace, Name: name}, &p)
+	switch {
+	case err != nil && !apierrors.IsNotFound(err):
+		return nil, fmt.Errorf("read traffic policy %s/%s: %w", r.VPC.Namespace, name, err)
+	case err == nil && p.Labels[LabelConnector] != r.Connector:
+		return nil, fmt.Errorf("traffic policy %s/%s is not the authority's", r.VPC.Namespace, name)
+	case spec == nil && err != nil:
+		return nil, nil
+	case spec == nil:
+		if err := c.Client.Delete(ctx, &p); err != nil && !apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("delete traffic policy %s/%s: %w", r.VPC.Namespace, name, err)
+		}
+		return nil, nil
+	case err != nil:
+		p = galacticv1alpha1.TrafficPolicy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: r.VPC.Namespace, Name: name,
+				Labels: map[string]string{LabelConnector: r.Connector, LabelManagedBy: ManagedBy}},
+			Spec: *spec.DeepCopy(),
+		}
+		if err := c.Client.Create(ctx, &p); err != nil {
+			return nil, fmt.Errorf("create traffic policy %s/%s: %w", r.VPC.Namespace, name, err)
+		}
+	case !equality.Semantic.DeepEqual(p.Spec, *spec):
+		p.Spec = *spec.DeepCopy()
+		if err := c.Client.Update(ctx, &p); err != nil {
+			return nil, fmt.Errorf("update traffic policy %s/%s: %w", r.VPC.Namespace, name, err)
+		}
+	}
+	return &galacticv1alpha1.LocalPolicyReference{Name: name}, nil
+}
+
+// dropPolicies deletes the TrafficPolicies of key-bound record r.
+func (c *AuthorizedKeyController) dropPolicies(ctx context.Context, r *Record) error {
+	if _, err := c.policy(ctx, r, policyIngress, nil); err != nil {
+		return err
+	}
+	_, err := c.policy(ctx, r, policyEgress, nil)
+	return err
 }
 
 // parseAssignment returns the ranges key's writer assigned, or nil when it
