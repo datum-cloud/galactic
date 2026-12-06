@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 
 	"tailscale.com/envknob"
@@ -25,12 +26,52 @@ import (
 // attachment's peers.
 type Netmap struct {
 	Peers []Peer
+	// PrimaryRoutes are the advertised routes the control server has made
+	// this engine the primary router for. The control server, not the
+	// engine, chooses the primary among the nodes advertising a route.
+	PrimaryRoutes []netip.Prefix
 }
 
 // Peer is one peer in a netmap.
 type Peer struct {
 	Key       key.NodePublic
 	Addresses []netip.Prefix
+	// PrimaryRoutes are the routes the control server has made the peer
+	// the primary router for.
+	PrimaryRoutes []netip.Prefix
+}
+
+// ErrCredentialsRejected marks a StartEngine error caused by the control
+// server refusing the auth key: one that is unknown, expired or revoked.
+var ErrCredentialsRejected = errors.New("control server rejected the credentials")
+
+// upBackendError is how tsnet.Server.Up reports an error the client
+// shows the user while the engine is logging in. The client keeps the
+// error only as text, so its message is all there is to classify. In
+// tailscale.com v1.102.5 three errors arrive this way: the register
+// response's error, which refuses the key; a rate-limited registration;
+// and a tailnet that requires the logging the engine turns off. Only the
+// first is a rejected credential.
+const upBackendError = "tsnet.Up: backend: "
+
+// notCredentialErrors are the starts of the backend messages that are not
+// a refusal of the key.
+var notCredentialErrors = []string{
+	// control/controlclient: an HTTP 429 to the register request. The
+	// client retries after the delay it names.
+	"node registration rate limited",
+	// ipn/ipnlocal: the tailnet has network flow logs on, and the engine
+	// runs with no logs, so the client stops.
+	"tailnet requires logging to be enabled",
+}
+
+// classifyUpError maps tsnet.Server.Up's error to StartEngine's.
+func classifyUpError(err error) error {
+	msg, ok := strings.CutPrefix(err.Error(), upBackendError)
+	if !ok || slices.ContainsFunc(notCredentialErrors, func(p string) bool { return strings.HasPrefix(msg, p) }) {
+		return fmt.Errorf("start engine: %w", err)
+	}
+	return fmt.Errorf("start engine: %w: %s", ErrCredentialsRejected, msg)
 }
 
 // EngineConfig configures one attachment's engine.
@@ -50,6 +91,10 @@ type EngineConfig struct {
 	// Routes are advertised so the engine's packet filter admits packets
 	// to them: the tailnet's destinations. The TUN decides what forwards.
 	Routes []netip.Prefix
+	// Tags are the ACL tags the engine requests, such as tag:datum-edge.
+	// A tailnet's control server grants them only if the auth key carries
+	// them.
+	Tags []string
 	// Port is the UDP port WireGuard listens on; zero picks one.
 	Port uint16
 	// Logf receives the engine's logs; nil discards them.
@@ -65,7 +110,9 @@ type Engine struct {
 var disableUploads sync.Once
 
 // StartEngine registers with the control server and returns once the
-// engine is running. It never uploads logs to Tailscale.
+// engine is running. It never uploads logs to Tailscale. An error that
+// wraps ErrCredentialsRejected means the control server refused the auth
+// key; retrying with the same key fails the same way.
 func StartEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	disableUploads.Do(func() {
 		envknob.SetNoLogsNoSupport()
@@ -81,11 +128,12 @@ func StartEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	srv := &tsnet.Server{
 		Dir: cfg.Dir, ControlURL: cfg.ControlURL, AuthKey: cfg.AuthKey, Hostname: cfg.Hostname,
 		Ephemeral: true, Store: new(mem.Store), Tun: cfg.TUN, Port: cfg.Port, Logf: logf, UserLogf: logf,
+		AdvertiseTags: slices.Clone(cfg.Tags),
 	}
 	e := &Engine{srv: srv, tun: cfg.TUN}
 	if _, err := srv.Up(ctx); err != nil {
 		_ = srv.Close()
-		return nil, fmt.Errorf("start engine: %w", err)
+		return nil, classifyUpError(err)
 	}
 	if err := e.SetRoutes(ctx, cfg.Routes); err != nil {
 		_ = srv.Close()
@@ -114,7 +162,8 @@ func (e *Engine) SetRoutes(ctx context.Context, routes []netip.Prefix) error {
 // Netmap returns the engine's current netmap. A peer's Addresses are its
 // single-address AllowedIPs: for a device, exactly its /128. The client's
 // own address list for a peer keeps only Tailscale-range addresses, so it
-// cannot carry gVPC addresses.
+// cannot carry gVPC addresses. PrimaryRoutes, the engine's own and each
+// peer's, are as the control server last sent them.
 func (e *Engine) Netmap(ctx context.Context) (Netmap, error) {
 	lc, err := e.srv.LocalClient()
 	if err != nil {
@@ -125,8 +174,14 @@ func (e *Engine) Netmap(ctx context.Context) (Netmap, error) {
 		return Netmap{}, err
 	}
 	var nm Netmap
+	if st.Self != nil && st.Self.PrimaryRoutes != nil {
+		nm.PrimaryRoutes = st.Self.PrimaryRoutes.AsSlice()
+	}
 	for _, p := range st.Peer {
 		peer := Peer{Key: p.PublicKey}
+		if p.PrimaryRoutes != nil {
+			peer.PrimaryRoutes = p.PrimaryRoutes.AsSlice()
+		}
 		if p.AllowedIPs != nil {
 			for _, a := range p.AllowedIPs.All() {
 				if a.IsSingleIP() {

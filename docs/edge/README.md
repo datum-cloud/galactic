@@ -14,6 +14,7 @@ Galactic Edge gives providers authorized attachments to tenant VPCs and controls
 - [External tailnet](external-tailnet.md): linking a gVPC to a customer's own tailnet on Tailscale's service: the `ExternalTailnet` API, its validation and status, and how provider instances report.
 - [CONNECT-IP interoperability](connectip-interop.md): HTTP/3 and HTTP/2 protocol proof with an independent client, and the stacks selected for it.
 - [Tailscale client addressing](tailnet-client.md): whether the stock Tailscale client accepts gVPC addressing for tailnet devices, and the route acceptance it needs.
+- [External tailnet subnet routing](external-tailnet-routing.md): whether the provider's engine works as a subnet router on a customer's tailnet without rewriting addresses, how it sees the primary router, and the Tailscale service limits external mode relies on.
 - [Foundation metrics](../observability/edge.md): lifecycle and forwarding-gate measurements.
 - [Design record](../designs/galactic-edge.md): motivation and design alternatives.
 - [Generated API](../api/galactic.md): exact resource fields and validation.
