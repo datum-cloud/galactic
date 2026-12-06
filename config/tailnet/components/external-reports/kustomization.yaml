@@ -1,0 +1,14 @@
+# What a tailnet-provider running with --mode=external needs beyond the
+# core provider role: reading its ExternalTailnets' services and auth key
+# copies, writing its ExternalTailnetReports, and the admission policy that
+# holds each pod to its own reports (docs/edge/external-tailnet.md,
+# "Instance reports"). The external bundle includes it.
+#
+# The objects name the provider's namespace, tailnet-external, and its
+# ServiceAccount, tailnet-provider. An overlay that renames either changes
+# rbac.yaml too; policies.yaml names neither.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - rbac.yaml
+  - policies.yaml

@@ -223,6 +223,12 @@ func (h *harness) fence(ctx context.Context, name string) {
 	}
 }
 
+// claims is the instance's lease store, on the harness's clock.
+func (h *harness) claims() *claim.Instance {
+	return &claim.Instance{ID: "holder", Clock: h.clk.read, Params: params,
+		Store: provider.InstanceStore{Client: h.c, Namespace: podNS, Now: func() time.Time { return time.Now() }}}
+}
+
 // start creates a tailnet whose first three shards are in use, its
 // EdgeService, and a provider in slot 0 of 2, which holds shards 0 and 2.
 func start(t *testing.T, opts ...func(*Config)) *harness {
@@ -247,10 +253,8 @@ func start(t *testing.T, opts ...func(*Config)) *harness {
 	}
 
 	h := &harness{t: t, c: c, clk: &clock{}, tn: tn, svc: svc, done: make(chan error, 1)}
-	claims := &claim.Instance{ID: "holder", Clock: h.clk.read, Params: params,
-		Store: provider.InstanceStore{Client: c, Namespace: podNS, Now: func() time.Time { return time.Now() }}}
 	cfg := Config{
-		Client: c, Provider: providerName, Slot: 0, Slots: 2, Claims: claims,
+		Client: c, Provider: providerName, Slot: 0, Slots: 2, Claims: h.claims(),
 		Pod: Pod{Namespace: podNS, Name: "tailnet-provider-0", UID: "pod-uid", Node: nodeName, BootID: "boot"},
 		OpenDevice: func(name string) (datapath.PacketDevice, error) {
 			h.mu.Lock()
@@ -272,6 +276,16 @@ func start(t *testing.T, opts ...func(*Config)) *harness {
 	for _, o := range opts {
 		o(&cfg)
 	}
+	h.launch(cfg)
+	return h
+}
+
+// launch runs a provider with cfg until the test ends, and waits until it
+// holds its lease.
+func (h *harness) launch(cfg Config) {
+	t, c, ctx := h.t, h.c, context.Background()
+	t.Helper()
+	var err error
 	h.p, err = New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -310,7 +324,6 @@ func start(t *testing.T, opts ...func(*Config)) *harness {
 		}
 		return false
 	})
-	return h
 }
 
 func (h *harness) attachmentName() string {

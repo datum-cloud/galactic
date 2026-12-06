@@ -30,13 +30,33 @@ func TestMetricsScrape(t *testing.T) {
 
 func TestValidate(t *testing.T) {
 	valid := func() *options {
-		return &options{provider: "tailnet", controlURL: "https://control.example.test", tokenFile: "/token",
-			stateDir: "/state", slot: -1, slots: 2, mtu: 1280, deviceLease: 1}
+		return &options{mode: "hosted", provider: "tailnet", controlURL: "https://control.example.test",
+			tokenFile: "/token", stateDir: "/state", slot: -1, slots: 2, mtu: 1280, deviceLease: 1}
+	}
+	external := func() *options {
+		return &options{mode: "external", provider: "tailnet-external", stateDir: "/state", slot: -1, slots: 2,
+			mtu: 1280, deviceLease: 1}
 	}
 	if err := valid().validate(); err != nil {
 		t.Fatalf("valid options: %v", err)
 	}
+	if err := external().validate(); err != nil {
+		t.Fatalf("valid external options: %v", err)
+	}
 	for name, mutate := range map[string]func(*options){
+		"external with a control URL":    func(o *options) { o.controlURL = "https://control.example.test" },
+		"external with a slot namespace": func(o *options) { o.slotNamespace = "galactic-system" },
+		"external without a provider":    func(o *options) { o.provider = "" },
+	} {
+		o := external()
+		mutate(o)
+		if o.validate() == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	for name, mutate := range map[string]func(*options){
+		"unknown mode":     func(o *options) { o.mode = "headscale" },
+		"empty mode":       func(o *options) { o.mode = "" },
 		"no provider":      func(o *options) { o.provider = "" },
 		"no control URL":   func(o *options) { o.controlURL = "" },
 		"control URL":      func(o *options) { o.controlURL = "control.example.test" },
@@ -88,5 +108,43 @@ func TestAuthKey(t *testing.T) {
 	}
 	if _, err := authKey(file, edgeprovider.EngineParams{}); err == nil {
 		t.Error("an empty token was accepted")
+	}
+}
+
+// TestEngineConfig: a hosted engine registers with tailnet-control's
+// provider key under its attachment's name; an external engine registers
+// with the ExternalTailnet's control server, key, tags and hostname, and
+// never reads the tailnet-control token.
+func TestEngineConfig(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(file, []byte("abc.def"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o := &options{controlURL: "https://control.example.test", tokenFile: file, stateDir: "/state"}
+	p := edgeprovider.EngineParams{Tailnet: types.NamespacedName{Namespace: "tenant", Name: "devices"},
+		Attachment: "ea-pod-svc"}
+	hosted, err := engineConfig(o, edgeprovider.ModeHosted, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hosted.ControlURL != o.controlURL || hosted.AuthKey != "provider:tenant/devices:abc.def" ||
+		hosted.Hostname != "ea-pod-svc" || hosted.Dir != "/state/ea-pod-svc" || hosted.Tags != nil {
+		t.Errorf("hosted config %+v", hosted)
+	}
+
+	p.ControlURL, p.AuthKey = "https://controlplane.example.test", "tskey-auth-kTEST"
+	p.Tags, p.Hostname = []string{"tag:datum-edge"}, "datum-prod-0"
+	o.tokenFile = filepath.Join(t.TempDir(), "missing")
+	ext, err := engineConfig(o, edgeprovider.ModeExternal, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ext.ControlURL != p.ControlURL || ext.AuthKey != p.AuthKey || ext.Hostname != p.Hostname ||
+		len(ext.Tags) != 1 || ext.Tags[0] != "tag:datum-edge" || ext.Dir != "/state/ea-pod-svc" {
+		t.Errorf("external config %+v", ext)
+	}
+	p.AuthKey = ""
+	if _, err := engineConfig(o, edgeprovider.ModeExternal, p); err == nil {
+		t.Error("an external engine without a key was configured")
 	}
 }

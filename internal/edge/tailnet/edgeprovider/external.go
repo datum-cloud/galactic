@@ -1,0 +1,320 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package edgeprovider
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/netip"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/tailnet/datapath"
+	"go.datum.net/galactic/internal/edge/tailnet/external"
+)
+
+// logoutTimeout bounds an external engine's logout before it closes.
+const logoutTimeout = 5 * time.Second
+
+// maxHostname is the longest hostname a tailnet node gets: one DNS label.
+const maxHostname = 63
+
+// externalState is an attachment's state in external mode. The provider's
+// mutex guards rejection; the reconcile loop alone reads the rest.
+type externalState struct {
+	// rejection is why the instance is not a node of the tailnet: the
+	// tailnet refused the key, or there is no key copy. Empty otherwise.
+	rejection galacticv1alpha1.ExternalTailnetReportRejection
+	// rejectedKey is the digest of the key the tailnet last refused. The
+	// engine is not started again until the key copy changes.
+	rejectedKey string
+	// startedKey is the digest of the key the running engine started with.
+	startedKey string
+	// failures counts the engine starts that failed in a row for another
+	// reason than the key, and nextStart is when the next may begin, so a
+	// failing start does not register with the tailnet every pass.
+	failures  int
+	nextStart time.Time
+	// reported is the report spec last written; nil before the first.
+	reported *galacticv1alpha1.ExternalTailnetReportSpec
+}
+
+// ReportName is the name of the ExternalTailnetReport a pod writes for one
+// EdgeService, as an attachment is named for its pod and service.
+func ReportName(podUID, serviceUID string) string { return "etr-" + podUID + "-" + serviceUID }
+
+// externalHostname is an external engine's name in the customer's tailnet:
+// datum-<vpc>-<slot>, lower case, with the VPC name cut to fit one DNS
+// label. The tailnet makes the name unique if two nodes share it.
+func externalHostname(vpc string, slot int) string {
+	suffix := "-" + strconv.Itoa(slot)
+	var b strings.Builder
+	for _, r := range strings.ToLower(vpc) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	name := strings.Trim(b.String(), "-")
+	if limit := maxHostname - len("datum-") - len(suffix); len(name) > limit {
+		name = strings.TrimRight(name[:limit], "-")
+	}
+	if name == "" {
+		return "datum" + suffix
+	}
+	return "datum-" + name + suffix
+}
+
+// reconcileExternal serves one ExternalTailnet EdgeService: it checks the
+// ExternalTailnet is the service's owner, reads the auth key copy, starts
+// the engine on the programmed attachment and reports the engine's state.
+// It neither forwards nor claims a route; the engine's table admits no
+// device.
+func (p *Provider) reconcileExternal(ctx context.Context, a *attachment, ownerUID types.UID) error {
+	var et galacticv1alpha1.ExternalTailnet
+	if err := p.cfg.Client.Get(ctx, a.tailnet, &et); err != nil {
+		p.stopEngine(a)
+		return fmt.Errorf("read ExternalTailnet %s: %w", a.tailnet, err)
+	}
+	if et.UID != ownerUID {
+		p.stopEngine(a)
+		return fmt.Errorf("ExternalTailnet %s is not the EdgeService's owner", a.tailnet)
+	}
+	key, digest, err := p.readKeyCopy(ctx, ownerUID)
+	if err != nil {
+		p.stopEngine(a)
+		return err
+	}
+	if key == "" {
+		p.stopEngine(a)
+		p.setRejection(a, galacticv1alpha1.ExternalTailnetReportAuthKeyNotFound, "")
+		p.writeReport(ctx, a)
+		return nil
+	}
+	if a.ext.rejection == galacticv1alpha1.ExternalTailnetReportAuthKeyNotFound {
+		p.setRejection(a, "", "")
+	}
+	att, err := p.ensureAttachment(ctx, a)
+	if err != nil || att == nil {
+		p.writeReport(ctx, a)
+		return err
+	}
+	if a.engine == nil && a.ext.rejection == galacticv1alpha1.ExternalTailnetReportCredentialsRejected &&
+		a.ext.rejectedKey == digest {
+		// The same key fails the same way; wait for it to change.
+		p.writeReport(ctx, a)
+		return nil
+	}
+	routes, err := advertisedPrefixes(&et)
+	if err != nil {
+		p.stopEngine(a)
+		return err
+	}
+	if a.engine != nil && a.ext.startedKey != digest && !a.engine.InPoll() {
+		// A registered engine keeps its node when the key rotates; one the
+		// tailnet no longer serves, such as an expired node, starts again
+		// with the new key.
+		p.log.Info("auth key changed while not registered; restarting the engine", "attachment", a.name)
+		p.stopEngine(a)
+	}
+	controlURL := et.Spec.ControlURL
+	if controlURL == "" {
+		controlURL = galacticv1alpha1.ExternalTailnetControlURL
+	}
+	started := a.engine == nil
+	if started && p.cfg.Now().Before(a.ext.nextStart) {
+		p.writeReport(ctx, a)
+		return nil
+	}
+	err = p.serve(ctx, a, att, EngineParams{
+		Tailnet: a.tailnet, Attachment: a.name, Routes: routes,
+		ControlURL: controlURL, AuthKey: key, Tags: slices.Clone(et.Spec.Tags),
+		Hostname: externalHostname(et.Spec.VPCRef.Name, p.cfg.Slot),
+	})
+	switch {
+	case errors.Is(err, datapath.ErrCredentialsRejected):
+		p.setRejection(a, galacticv1alpha1.ExternalTailnetReportCredentialsRejected, digest)
+		a.ext.failures = 0
+	case err != nil && started:
+		// Such as a rate-limited registration, an unreachable control
+		// server, or a tailnet that requires logging.
+		a.ext.failures++
+		a.ext.nextStart = p.cfg.Now().Add(startBackoff(a.ext.failures))
+	case err == nil && a.engine != nil:
+		p.setRejection(a, "", "")
+		if started {
+			a.ext.startedKey, a.ext.failures = digest, 0
+		}
+	}
+	p.writeReport(ctx, a)
+	return err
+}
+
+// startBackoff is how long to wait after the nth failed engine start in a
+// row: one second, doubling to a minute.
+func startBackoff(n int) time.Duration {
+	d := time.Second
+	for i := 1; i < n && d < time.Minute; i++ {
+		d *= 2
+	}
+	return min(d, time.Minute)
+}
+
+// setRejection records why a is not registered, logging a change.
+func (p *Provider) setRejection(a *attachment, r galacticv1alpha1.ExternalTailnetReportRejection, digest string) {
+	p.mu.Lock()
+	changed := a.ext.rejection != r
+	a.ext.rejection, a.ext.rejectedKey = r, digest
+	p.mu.Unlock()
+	if changed && r != "" {
+		p.log.Warn("not registered with the tailnet", "attachment", a.name, "tailnet", a.tailnet, "reason", r)
+	}
+}
+
+// readKeyCopy reads the auth key copy of the ExternalTailnet uid in the
+// pod's namespace and returns the key and its digest. It returns an empty
+// key when there is no copy, or the copy names another ExternalTailnet.
+func (p *Provider) readKeyCopy(ctx context.Context, uid types.UID) (string, string, error) {
+	var s corev1.Secret
+	err := p.cfg.Client.Get(ctx, client.ObjectKey{Namespace: p.cfg.Pod.Namespace, Name: external.KeyCopyName(uid)}, &s)
+	if apierrors.IsNotFound(err) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("read auth key copy: %w", err)
+	}
+	if s.Labels[external.LabelUID] != string(uid) {
+		p.log.Warn("auth key copy names another ExternalTailnet; not using it", "secret", s.Name,
+			"label", s.Labels[external.LabelUID])
+		return "", "", nil
+	}
+	key := strings.TrimSpace(string(s.Data[external.KeyCopyDataKey]))
+	if key == "" {
+		return "", "", nil
+	}
+	sum := sha256.Sum256([]byte(key))
+	return key, hex.EncodeToString(sum[:]), nil
+}
+
+// advertisedPrefixes parses et's advertised prefixes, sorted.
+func advertisedPrefixes(et *galacticv1alpha1.ExternalTailnet) ([]netip.Prefix, error) {
+	routes := make([]netip.Prefix, 0, len(et.Spec.AdvertisedPrefixes))
+	for _, s := range et.Spec.AdvertisedPrefixes {
+		pfx, err := netip.ParsePrefix(s)
+		if err != nil {
+			return nil, fmt.Errorf("ExternalTailnet %s/%s: advertised prefix %q: %w", et.Namespace, et.Name, s, err)
+		}
+		routes = append(routes, pfx.Masked())
+	}
+	slices.SortFunc(routes, netip.Prefix.Compare)
+	return slices.Compact(routes), nil
+}
+
+// containsAll reports whether have holds every prefix of want, and want
+// is not empty.
+func containsAll(have, want []netip.Prefix) bool {
+	if len(want) == 0 {
+		return false
+	}
+	for _, w := range want {
+		if !slices.Contains(have, w) {
+			return false
+		}
+	}
+	return true
+}
+
+// reportSpec is a's report as its engine sees the tailnet now.
+func (p *Provider) reportSpec(ctx context.Context, a *attachment) galacticv1alpha1.ExternalTailnetReportSpec {
+	p.mu.Lock()
+	engine, routes, rejection := a.engine, slices.Clone(a.routes), a.ext.rejection
+	p.mu.Unlock()
+	spec := galacticv1alpha1.ExternalTailnetReportSpec{
+		PodUID:      p.cfg.Pod.UID,
+		InstanceRef: galacticv1alpha1.EdgeInstanceReference{Name: p.inst.Name},
+		ServiceRef: galacticv1alpha1.EdgeServiceReference{Namespace: a.svc.Namespace, Name: a.svc.Name,
+			UID: string(a.svcUID)},
+		Rejection: rejection,
+	}
+	if engine == nil || !engine.InPoll() {
+		return spec
+	}
+	nm, err := engine.Netmap(ctx)
+	if err != nil || nm.NodeID == "" {
+		return spec
+	}
+	spec.Registered, spec.Rejection, spec.NodeID = true, "", nm.NodeID
+	for _, addr := range nm.Addresses {
+		if len(spec.TailnetAddresses) == 4 {
+			break
+		}
+		spec.TailnetAddresses = append(spec.TailnetAddresses, addr.String())
+	}
+	slices.Sort(spec.TailnetAddresses)
+	spec.RoutesApproved = containsAll(nm.ApprovedRoutes, routes)
+	spec.Primary = containsAll(nm.PrimaryRoutes, routes)
+	return spec
+}
+
+// writeReport writes a's ExternalTailnetReport when it changed. Failures
+// are logged; the next pass writes it again.
+func (p *Provider) writeReport(ctx context.Context, a *attachment) {
+	spec := p.reportSpec(ctx, a)
+	if a.ext.reported != nil && reflect.DeepEqual(*a.ext.reported, spec) {
+		return
+	}
+	name := ReportName(p.cfg.Pod.UID, string(a.svcUID))
+	var r galacticv1alpha1.ExternalTailnetReport
+	err := p.cfg.Client.Get(ctx, client.ObjectKey{Namespace: p.cfg.Pod.Namespace, Name: name}, &r)
+	switch {
+	case apierrors.IsNotFound(err):
+		r = galacticv1alpha1.ExternalTailnetReport{
+			ObjectMeta: metav1.ObjectMeta{Namespace: p.cfg.Pod.Namespace, Name: name},
+			Spec:       spec,
+		}
+		err = p.cfg.Client.Create(ctx, &r)
+	case err != nil:
+	case r.Spec.PodUID != spec.PodUID || r.Spec.ServiceRef != spec.ServiceRef || r.Spec.InstanceRef != spec.InstanceRef:
+		err = fmt.Errorf("report %s names pod %q and service %q", name, r.Spec.PodUID, r.Spec.ServiceRef.UID)
+	default:
+		r.Spec = spec
+		err = p.cfg.Client.Update(ctx, &r)
+	}
+	if err != nil {
+		p.log.Warn("could not write report", "report", name, "error", err)
+		return
+	}
+	a.ext.reported = &spec
+	p.log.Debug("report written", "report", name, "registered", spec.Registered, "rejection", spec.Rejection,
+		"routesApproved", spec.RoutesApproved, "primary", spec.Primary)
+}
+
+// deleteReport deletes a's ExternalTailnetReport in external mode.
+func (p *Provider) deleteReport(ctx context.Context, a *attachment) error {
+	if p.cfg.Mode != ModeExternal {
+		return nil
+	}
+	r := &galacticv1alpha1.ExternalTailnetReport{ObjectMeta: metav1.ObjectMeta{
+		Namespace: p.cfg.Pod.Namespace, Name: ReportName(p.cfg.Pod.UID, string(a.svcUID))}}
+	if err := client.IgnoreNotFound(p.cfg.Client.Delete(ctx, r)); err != nil {
+		return fmt.Errorf("delete report %s: %w", r.Name, err)
+	}
+	a.ext.reported = nil
+	return nil
+}

@@ -7,23 +7,17 @@ package datapath
 import (
 	"context"
 	"errors"
-	"net/http/httptest"
 	"net/netip"
 	"slices"
-	"sync"
 	"testing"
 	"time"
 
-	"tailscale.com/envknob"
 	"tailscale.com/ipn"
-	"tailscale.com/net/netns"
 	"tailscale.com/net/tsaddr"
-	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
-	"tailscale.com/tstest/integration"
-	"tailscale.com/tstest/integration/testcontrol"
-	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+
+	"go.datum.net/galactic/internal/edge/tailnet/tailnettest"
 )
 
 // The external tests run the engine as a subnet router on a tailnet whose
@@ -31,8 +25,8 @@ import (
 // other engine tests, they use testcontrol's own map stream: it assigns
 // every node Tailscale-range addresses, requires an auth key, and grants the
 // tags a node requests. testcontrol does not approve routes or choose a
-// primary router, which Tailscale's control server does, so customerControl
-// adds both. The result is recorded in docs/edge/external-tailnet-routing.md.
+// primary router, which Tailscale's control server does, so
+// tailnettest.CustomerControl adds both. The result is recorded in docs/edge/external-tailnet-routing.md.
 
 // Synthetic values: the gVPC prefix an engine advertises, a workload in it,
 // the tag the engines' auth key carries and the keys themselves.
@@ -48,131 +42,22 @@ const (
 	unknownKey = "tskey-auth-kTEST-unknown"
 )
 
-// customerControl is testcontrol plus the route approval and primary
-// election a tailnet's control server does. A node is online while it has
-// a map stream open. For each approved prefix, the primary is the online
-// node advertising it that registered first, and it keeps the prefix until
-// it goes offline or stops advertising it, as Tailscale's default
-// active-passive route selection does.
+// customerControl is the customer's control server
+// (tailnettest.CustomerControl), with the engine helpers these tests use.
 type customerControl struct {
-	t   *testing.T
-	srv *testcontrol.Server
-
-	mu         sync.Mutex
-	approved   []netip.Prefix
-	advertised map[key.NodePublic][]netip.Prefix
-	streams    map[key.NodePublic]int
-	joined     map[key.NodePublic]int
-	primary    map[netip.Prefix]key.NodePublic
-	served     map[key.NodePublic][]netip.Prefix
+	*tailnettest.CustomerControl
+	t *testing.T
 }
 
 // newCustomerControl starts a control server that accepts only authKey.
 func newCustomerControl(t *testing.T, authKey string) *customerControl {
 	t.Helper()
-	netns.SetEnabled(false)
-	t.Cleanup(func() { netns.SetEnabled(true) })
-	envknob.SetenvForTest(t, "TS_DISABLE_PORTMAPPER", "true")
-	c := &customerControl{
-		t:          t,
-		advertised: map[key.NodePublic][]netip.Prefix{},
-		streams:    map[key.NodePublic]int{},
-		joined:     map[key.NodePublic]int{},
-		primary:    map[netip.Prefix]key.NodePublic{},
-		served:     map[key.NodePublic][]netip.Prefix{},
-	}
-	c.srv = &testcontrol.Server{
-		DERPMap:        integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1"),
-		Logf:           logger.Discard,
-		RequireAuthKey: authKey,
-		// A non-nil TagOwners grants the tags a node requests when it
-		// registers, as the tags an auth key carries are granted.
-		TagOwners:      map[string][]string{edgeTag: nil},
-		AllOnline:      true,
-		HoldMapRequest: c.mapRequest,
-	}
-	c.srv.HTTPTestServer = httptest.NewServer(c.srv)
-	t.Cleanup(c.srv.HTTPTestServer.Close)
-	return c
+	return &customerControl{CustomerControl: tailnettest.New(t, authKey, edgeTag), t: t}
 }
 
-func (c *customerControl) url() string { return c.srv.HTTPTestServer.URL }
+func (c *customerControl) url() string { return c.URL() }
 
-// mapRequest records what a map request says about its node, and whether
-// it opens a stream, then elects primaries again. It returns the hook
-// testcontrol calls when the request ends: for a stream, when the node
-// goes offline.
-func (c *customerControl) mapRequest(req *tailcfg.MapRequest) func() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	nk := req.NodeKey
-	if _, ok := c.joined[nk]; !ok {
-		c.joined[nk] = len(c.joined)
-	}
-	if req.Hostinfo != nil {
-		c.advertised[nk] = slices.Clone(req.Hostinfo.RoutableIPs)
-	}
-	if req.Stream {
-		c.streams[nk]++
-	}
-	c.electLocked()
-	if !req.Stream {
-		return nil
-	}
-	return func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		c.streams[nk]--
-		c.electLocked()
-	}
-}
-
-// approve approves prefix, as a tailnet admin or an autoApprovers rule
-// does.
-func (c *customerControl) approve(prefix netip.Prefix) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.approved = append(c.approved, prefix)
-	c.electLocked()
-}
-
-func (c *customerControl) eligibleLocked(nk key.NodePublic, p netip.Prefix) bool {
-	return c.streams[nk] > 0 && slices.Contains(c.advertised[nk], p)
-}
-
-// electLocked chooses the primary for every approved prefix and tells
-// testcontrol which routes each node serves. testcontrol puts a node's
-// served routes in its PrimaryRoutes and its peers' AllowedIPs.
-func (c *customerControl) electLocked() {
-	for _, p := range c.approved {
-		if cur, ok := c.primary[p]; ok && c.eligibleLocked(cur, p) {
-			continue
-		}
-		delete(c.primary, p)
-		var best key.NodePublic
-		found := false
-		for nk := range c.advertised {
-			if c.eligibleLocked(nk, p) && (!found || c.joined[nk] < c.joined[best]) {
-				best, found = nk, true
-			}
-		}
-		if found {
-			c.primary[p] = best
-		}
-	}
-	served := map[key.NodePublic][]netip.Prefix{}
-	for p, nk := range c.primary {
-		served[nk] = append(served[nk], p)
-	}
-	for nk := range c.advertised {
-		routes := served[nk]
-		slices.SortFunc(routes, netip.Prefix.Compare)
-		if !slices.Equal(routes, c.served[nk]) {
-			c.served[nk] = routes
-			c.srv.SetSubnetRoutes(nk, routes)
-		}
-	}
-}
+func (c *customerControl) approve(prefix netip.Prefix) { c.Approve(prefix) }
 
 // startExternal starts an engine as the node name, registering with
 // authKey and the edge tag, and advertising routes. It returns the engine,
@@ -370,6 +255,56 @@ func TestExternalPrimaryFailover(t *testing.T) {
 	waitPrimary(t, "standby after the primary stopped", standby, gvpcPrefix)
 }
 
+// TestExternalSelfAndLogout: an engine's netmap reports its own node ID,
+// tailnet addresses and approved routes, and Logout takes its node off the
+// tailnet.
+func TestExternalSelfAndLogout(t *testing.T) {
+	c := newCustomerControl(t, validKey)
+	e, _ := c.router("router-a", gvpcPrefix)
+	c.approve(gvpcPrefix)
+	waitPrimary(t, "router-a", e, gvpcPrefix)
+
+	ctx := context.Background()
+	nm, err := e.Netmap(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nm.NodeID == "" {
+		t.Error("netmap has no node ID")
+	}
+	if !slices.ContainsFunc(nm.Addresses, tsaddr.TailscaleULARange().Contains) {
+		t.Errorf("addresses %v hold no Tailscale IPv6 address", nm.Addresses)
+	}
+	if !slices.Equal(nm.ApprovedRoutes, []netip.Prefix{gvpcPrefix}) {
+		t.Errorf("approved routes %v, want %v", nm.ApprovedRoutes, gvpcPrefix)
+	}
+	if got := c.Members(); !slices.Equal(got, []string{"router-a"}) {
+		t.Fatalf("members before logout %v", got)
+	}
+
+	if err := e.Logout(ctx); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(timeout)
+	for len(c.Members()) > 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("members after logout %v", c.Members())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	lc, err := e.Server().LocalClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := lc.StatusWithoutPeers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.BackendState != ipn.NeedsLogin.String() {
+		t.Errorf("backend state after logout %q, want %q", st.BackendState, ipn.NeedsLogin)
+	}
+}
+
 // TestExternalRejectedCredentials: a control server that refuses the auth
 // key, because it is unknown or has expired, fails StartEngine with an
 // error that wraps ErrCredentialsRejected. The client receives either
@@ -396,7 +331,7 @@ func TestExternalRejectedCredentials(t *testing.T) {
 
 	t.Run("rate-limited registration", func(t *testing.T) {
 		c := newCustomerControl(t, validKey)
-		c.srv.MaybeRateLimitRegister = func() (bool, string, string) { return true, "60", "slow down" }
+		c.Server.MaybeRateLimitRegister =func() (bool, string, string) { return true, "60", "slow down" }
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		_, _, err := c.startExternal(ctx, "router-a", validKey, gvpcPrefix)
@@ -410,7 +345,7 @@ func TestExternalRejectedCredentials(t *testing.T) {
 
 	t.Run("unreachable control server", func(t *testing.T) {
 		c := newCustomerControl(t, validKey)
-		c.srv.HTTPTestServer.Close()
+		c.Server.HTTPTestServer.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_, _, err := c.startExternal(ctx, "router-a", validKey, gvpcPrefix)

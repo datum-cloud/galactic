@@ -6,11 +6,17 @@
 
 // Command tailnet-provider is the tailnet's Galactic Edge provider
 // (internal/edge/tailnet/edgeprovider). It requests one PacketAccess
-// attachment for each tailnet EdgeService of its provider, runs one
-// WireGuard engine per attachment over the attachment's packet device,
-// registered with tailnet-control as the tailnet's provider node, and
-// claims the EdgeRoute of each shard assigned to its StatefulSet slot. It
+// attachment for each tailnet EdgeService of its provider and runs one
+// WireGuard engine per attachment over the attachment's packet device. It
 // serves /healthz, /readyz and /metrics on --health-listen.
+//
+// With --mode=hosted, the default, it serves Tailnets: each engine
+// registers with tailnet-control as the tailnet's provider node, and the
+// pod claims the EdgeRoute of each shard assigned to its StatefulSet slot.
+// With --mode=external it serves ExternalTailnets: each engine joins the
+// customer's tailnet on Tailscale's service as an ephemeral tagged node,
+// with the auth key copy in the pod's namespace, advertises the gVPC
+// prefixes and reports its state in an ExternalTailnetReport.
 //
 // SIGTERM stops forwarding, then releases the routes, deletes the
 // attachments and releases the lease.
@@ -55,6 +61,7 @@ func main() {
 }
 
 type options struct {
+	mode                                                    string
 	provider, controlURL, tokenFile, stateDir, healthListen string
 	slot, slots, mtu                                        int
 	deviceLease                                             time.Duration
@@ -81,10 +88,12 @@ func newRootCommand() *cobra.Command {
 	}
 	logOpts.BindFlags(cmd.Flags())
 	f := cmd.Flags()
+	f.StringVar(&o.mode, "mode", string(edgeprovider.ModeHosted),
+		"Tailnets to serve: hosted (Tailnet, through tailnet-control) or external (ExternalTailnet, on Tailscale's service)")
 	f.StringVar(&o.provider, "provider", "", "EdgeProvider this pod runs as (required)")
-	f.StringVar(&o.controlURL, "control-url", "", "URL of tailnet-control (required)")
+	f.StringVar(&o.controlURL, "control-url", "", "URL of tailnet-control (required in hosted mode)")
 	f.StringVar(&o.tokenFile, "control-token", "/var/run/secrets/tailnet-control/token",
-		"Projected ServiceAccount token for tailnet-control's audience, reread on every registration")
+		"Projected ServiceAccount token for tailnet-control's audience, reread on every registration (hosted mode)")
 	f.StringVar(&o.stateDir, "state-dir", "/var/lib/tailnet-provider",
 		"Directory for each engine's scratch files; node state is kept in memory")
 	f.StringVar(&o.healthListen, "health-listen", ":9190", "TCP address serving /healthz, /readyz and /metrics")
@@ -103,15 +112,35 @@ func newRootCommand() *cobra.Command {
 }
 
 func (o *options) validate() error {
+	switch edgeprovider.Mode(o.mode) {
+	case edgeprovider.ModeHosted:
+		switch {
+		case o.controlURL == "":
+			return errors.New("--control-url is required in hosted mode")
+		case !strings.HasPrefix(o.controlURL, "https://") && !strings.HasPrefix(o.controlURL, "http://"):
+			return errors.New("--control-url must be an http:// or https:// URL")
+		case o.tokenFile == "":
+			return errors.New("--control-token must not be empty")
+		}
+	case edgeprovider.ModeExternal:
+		// The ExternalTailnet names the control server, and the engines
+		// dial out, so they take no slot listener.
+		switch {
+		case o.controlURL != "":
+			return errors.New("--control-url is for hosted mode; an ExternalTailnet names its control server")
+		case o.slotNamespace != "":
+			return errors.New("--slot-namespace is for hosted mode")
+		}
+	default:
+		return fmt.Errorf("--mode must be hosted or external, not %q", o.mode)
+	}
 	switch {
-	case o.provider == "" || o.controlURL == "":
-		return errors.New("--provider and --control-url are required")
-	case !strings.HasPrefix(o.controlURL, "https://") && !strings.HasPrefix(o.controlURL, "http://"):
-		return errors.New("--control-url must be an http:// or https:// URL")
+	case o.provider == "":
+		return errors.New("--provider is required")
 	case o.slots < 1 || o.slot < -1 || o.slot >= o.slots:
 		return fmt.Errorf("--slot %d must be below --slots %d", o.slot, o.slots)
-	case o.tokenFile == "" || o.stateDir == "":
-		return errors.New("--control-token and --state-dir must not be empty")
+	case o.stateDir == "":
+		return errors.New("--state-dir must not be empty")
 	case o.mtu < 1280:
 		return errors.New("--mtu must be at least 1280")
 	case o.deviceLease <= 0:
@@ -169,6 +198,27 @@ func authKey(tokenFile string, p edgeprovider.EngineParams) (string, error) {
 	return "provider:" + p.Tailnet.Namespace + "/" + p.Tailnet.Name + ":" + token, nil
 }
 
+// engineConfig is the engine configuration for an attachment's params. In
+// hosted mode the engine registers with tailnet-control as the tailnet's
+// provider node, named for its attachment; in external mode it registers
+// with what the ExternalTailnet and its key copy give it.
+func engineConfig(o *options, mode edgeprovider.Mode, p edgeprovider.EngineParams) (datapath.EngineConfig, error) {
+	cfg := datapath.EngineConfig{Dir: filepath.Join(o.stateDir, p.Attachment), TUN: p.TUN, Routes: p.Routes}
+	if mode == edgeprovider.ModeExternal {
+		if p.ControlURL == "" || p.AuthKey == "" {
+			return datapath.EngineConfig{}, errors.New("an external engine needs a control URL and an auth key")
+		}
+		cfg.ControlURL, cfg.AuthKey, cfg.Hostname, cfg.Tags = p.ControlURL, p.AuthKey, p.Hostname, p.Tags
+		return cfg, nil
+	}
+	key, err := authKey(o.tokenFile, p)
+	if err != nil {
+		return datapath.EngineConfig{}, err
+	}
+	cfg.ControlURL, cfg.AuthKey, cfg.Hostname = o.controlURL, key, p.Attachment
+	return cfg, nil
+}
+
 func run(parent context.Context, o *options) error {
 	if parent == nil {
 		parent = context.Background()
@@ -193,8 +243,9 @@ func run(parent context.Context, o *options) error {
 	}
 	log := slog.Default().With("podName", pod.Name)
 	engineLog := log.With("component", "engine")
+	mode := edgeprovider.Mode(o.mode)
 	p, err := edgeprovider.New(edgeprovider.Config{
-		Client: c, Provider: o.provider, Slot: o.slot, Slots: o.slots,
+		Client: c, Provider: o.provider, Mode: mode, Slot: o.slot, Slots: o.slots,
 		Pod: edgeprovider.Pod{Namespace: pod.Namespace, Name: pod.Name, UID: pod.UID, Node: pod.Node,
 			BootID: pod.BootID, RunAsUser: pod.RunAsUser, RunAsGroup: pod.RunAsGroup},
 		Claims: &claim.Instance{ID: rand.Text(),
@@ -202,21 +253,17 @@ func run(parent context.Context, o *options) error {
 			Store: provider.InstanceStore{Client: c, Namespace: pod.Namespace, Duration: timing.Params.Duration}},
 		OpenDevice: func(name string) (datapath.PacketDevice, error) { return masque.OpenTUN(name) },
 		StartEngine: func(ctx context.Context, p edgeprovider.EngineParams) (edgeprovider.Engine, error) {
-			key, err := authKey(o.tokenFile, p)
+			cfg, err := engineConfig(o, mode, p)
 			if err != nil {
 				return nil, err
 			}
-			dir := filepath.Join(o.stateDir, p.Attachment)
-			if err := os.MkdirAll(dir, 0o700); err != nil {
+			if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
 				return nil, err
 			}
-			e, err := datapath.StartEngine(ctx, datapath.EngineConfig{
-				ControlURL: o.controlURL, AuthKey: key, Hostname: p.Attachment, Dir: dir, TUN: p.TUN,
-				Routes: p.Routes,
-				Logf: func(format string, args ...any) {
-					engineLog.Debug(fmt.Sprintf(format, args...), "attachment", p.Attachment)
-				},
-			})
+			cfg.Logf = func(format string, args ...any) {
+				engineLog.Debug(fmt.Sprintf(format, args...), "attachment", p.Attachment)
+			}
+			e, err := datapath.StartEngine(ctx, cfg)
 			if err != nil {
 				return nil, err
 			}
@@ -234,8 +281,8 @@ func run(parent context.Context, o *options) error {
 		return err
 	}
 	defer health.close()
-	log.Info("serving tailnet devices", "provider", o.provider, "controlURL", o.controlURL, "slot", o.slot,
-		"slots", o.slots, "slotNamespace", o.slotNamespace)
+	log.Info("serving tailnet devices", "mode", o.mode, "provider", o.provider, "controlURL", o.controlURL,
+		"slot", o.slot, "slots", o.slots, "slotNamespace", o.slotNamespace)
 	runErr := make(chan error, 1)
 	go func() {
 		runErr <- p.Run(ctx, func() (context.Context, context.CancelFunc) {

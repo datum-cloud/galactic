@@ -30,6 +30,15 @@ type Netmap struct {
 	// this engine the primary router for. The control server, not the
 	// engine, chooses the primary among the nodes advertising a route.
 	PrimaryRoutes []netip.Prefix
+	// NodeID is the engine's stable node ID in the tailnet; empty before
+	// it registers.
+	NodeID string
+	// Addresses are the addresses the tailnet gave the engine's node.
+	Addresses []netip.Addr
+	// ApprovedRoutes are the advertised routes the control server routes
+	// to this engine: its own AllowedIPs other than its addresses. They
+	// include PrimaryRoutes.
+	ApprovedRoutes []netip.Prefix
 }
 
 // Peer is one peer in a netmap.
@@ -78,8 +87,9 @@ func classifyUpError(err error) error {
 type EngineConfig struct {
 	// ControlURL is the tailnet control server's URL.
 	ControlURL string
-	// AuthKey registers the engine as a provider node of one tailnet:
-	// provider:<namespace>/<tailnet>:<token>.
+	// AuthKey registers the engine: on a hosted tailnet, as a provider node
+	// with provider:<namespace>/<tailnet>:<token>; on an external tailnet,
+	// with the customer's auth key.
 	AuthKey string
 	// Hostname is the node's name in the tailnet.
 	Hostname string
@@ -174,8 +184,20 @@ func (e *Engine) Netmap(ctx context.Context) (Netmap, error) {
 		return Netmap{}, err
 	}
 	var nm Netmap
-	if st.Self != nil && st.Self.PrimaryRoutes != nil {
-		nm.PrimaryRoutes = st.Self.PrimaryRoutes.AsSlice()
+	if self := st.Self; self != nil {
+		if self.PrimaryRoutes != nil {
+			nm.PrimaryRoutes = self.PrimaryRoutes.AsSlice()
+		}
+		nm.NodeID = string(self.ID)
+		nm.Addresses = slices.Clone(self.TailscaleIPs)
+		if self.AllowedIPs != nil {
+			for _, a := range self.AllowedIPs.All() {
+				if !a.IsSingleIP() || !slices.Contains(nm.Addresses, a.Addr()) {
+					nm.ApprovedRoutes = append(nm.ApprovedRoutes, a)
+				}
+			}
+			slices.SortFunc(nm.ApprovedRoutes, netip.Prefix.Compare)
+		}
 	}
 	for _, p := range st.Peer {
 		peer := Peer{Key: p.PublicKey}
@@ -216,6 +238,21 @@ func (e *Engine) NodeKey(ctx context.Context) (key.NodePublic, error) {
 		return key.NodePublic{}, errors.New("engine has no node key")
 	}
 	return st.Self.PublicKey, nil
+}
+
+// Logout logs the engine's node out of the tailnet, so the control server
+// removes it at once rather than once it has been offline for a while.
+// The engine stops serving; Close must still be called.
+func (e *Engine) Logout(ctx context.Context) error {
+	e.tun.Table().SetForwarding(false)
+	lc, err := e.srv.LocalClient()
+	if err != nil {
+		return err
+	}
+	if err := lc.Logout(ctx); err != nil {
+		return fmt.Errorf("log out: %w", err)
+	}
+	return nil
 }
 
 // Server returns the engine's tsnet server, for tests.
