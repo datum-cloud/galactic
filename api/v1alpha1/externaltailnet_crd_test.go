@@ -47,7 +47,8 @@ func TestExternalTailnetSchema(t *testing.T) {
 
 	prefixes := make([]string, galacticv1alpha1.ExternalTailnetMaxAdvertisedPrefixes+1)
 	for i := range prefixes {
-		prefixes[i] = fmt.Sprintf("2001:db8:120:%x::/64", i)
+		// Start at 0x10: a zero group would print as "0::", not canonical.
+		prefixes[i] = fmt.Sprintf("2001:db8:120:%x::/64", i+0x10)
 	}
 	maxPrefixes := galacticv1alpha1.ExternalTailnetMaxAdvertisedPrefixes
 	advertise := func(p ...string) func(et) {
