@@ -118,28 +118,33 @@ func (f *fixture) get(key types.NamespacedName, obj client.Object) bool {
 	return true
 }
 
-func (f *fixture) newKey(name, value string) *corev1.Secret {
+// keySecret and keyName name the source auth key every test tailnet uses.
+const (
+	keySecret = "key"
+	keyName   = "authkey"
+)
+
+// newKey creates the source auth key Secret holding value.
+func (f *fixture) newKey(value string) *corev1.Secret {
 	f.t.Helper()
 	s := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Namespace: f.ns, Name: name},
-		Data:       map[string][]byte{"authkey": []byte(value)},
+		ObjectMeta: metav1.ObjectMeta{Namespace: f.ns, Name: keySecret},
+		Data:       map[string][]byte{keyName: []byte(value)},
 	}
 	f.create(s)
 	return s
 }
 
-func (f *fixture) newTailnet(name string, advertised ...string) *galacticv1alpha1.ExternalTailnet {
+// newTailnet creates an ExternalTailnet advertising one /64 of the gVPC.
+func (f *fixture) newTailnet(name string) *galacticv1alpha1.ExternalTailnet {
 	f.t.Helper()
-	if len(advertised) == 0 {
-		advertised = []string{"2001:db8:120:1::/64"}
-	}
 	et := &galacticv1alpha1.ExternalTailnet{
 		ObjectMeta: metav1.ObjectMeta{Namespace: f.ns, Name: name},
 		Spec: galacticv1alpha1.ExternalTailnetSpec{
 			VPCRef:             galacticv1alpha1.EdgeVPCReference{Name: f.vpc.Name, UID: string(f.vpc.UID)},
-			AuthKeySecretRef:   galacticv1alpha1.ExternalTailnetSecretKeyReference{Name: "key", Key: "authkey"},
+			AuthKeySecretRef:   galacticv1alpha1.ExternalTailnetSecretKeyReference{Name: keySecret, Key: keyName},
 			Tags:               []string{"tag:datum-test"},
-			AdvertisedPrefixes: advertised,
+			AdvertisedPrefixes: []string{"2001:db8:120:1::/64"},
 			TrafficPolicy: &galacticv1alpha1.TrafficPolicyBindingSpec{
 				IngressPolicyRef: &galacticv1alpha1.LocalPolicyReference{Name: "to-tailnet"},
 			},
@@ -192,7 +197,7 @@ func (f *fixture) condition(et *galacticv1alpha1.ExternalTailnet, typ string) me
 // policy change and deletion.
 func TestServiceAndKeyCopy(t *testing.T) {
 	f := newFixture(t)
-	f.newKey("key", "tskey-auth-1")
+	f.newKey("tskey-auth-1")
 	et := f.newTailnet("office")
 	f.reconcile(et)
 
@@ -204,7 +209,7 @@ func TestServiceAndKeyCopy(t *testing.T) {
 	if !metav1.IsControlledBy(svc, live) || svc.Spec.ProviderRef.Name != testProvider ||
 		svc.Spec.VPCRef.UID != string(f.vpc.UID) || svc.Spec.VPCRef.Name != f.vpc.Name ||
 		strings.Join(svc.Spec.Capabilities, ",") != "PacketAccess,PrefixReachability" ||
-		strings.Join(svc.Spec.Prefixes, ",") != "fd7a:115c:a1e0::/48" ||
+		strings.Join(svc.Spec.Prefixes, ",") != TailnetPrefix.String() ||
 		svc.Spec.ClientPool != "2001:db8:120:ffff:ffff:ffff:ffff:ff00/120" ||
 		svc.Spec.TrafficPolicy.IngressPolicyRef.Name != "to-tailnet" || svc.Spec.TrafficPolicy.EgressPolicyRef != nil {
 		t.Fatalf("unexpected EdgeService spec %+v", svc.Spec)
@@ -216,8 +221,8 @@ func TestServiceAndKeyCopy(t *testing.T) {
 	if !strings.Contains(strings.Join(live.Finalizers, ","), Finalizer) {
 		t.Fatalf("no finalizer: %v", live.Finalizers)
 	}
-	if live.Status.TailnetPrefix != "fd7a:115c:a1e0::/48" ||
-		f.condition(et, galacticv1alpha1.ExternalTailnetRegistered).Reason != "Pending" ||
+	if live.Status.TailnetPrefix != TailnetPrefix.String() ||
+		f.condition(et, galacticv1alpha1.ExternalTailnetRegistered).Reason != galacticv1alpha1.ExternalTailnetReasonPending ||
 		f.condition(et, galacticv1alpha1.ExternalTailnetReady).Reason != "NotReady" {
 		t.Fatalf("unexpected status %+v", live.Status)
 	}
@@ -262,9 +267,9 @@ func TestKeyRotation(t *testing.T) {
 		t.Fatal("copied a key that does not exist")
 	}
 
-	src := f.newKey("key", "tskey-auth-1")
+	src := f.newKey("tskey-auth-1")
 	f.reconcile(et)
-	src.Data["authkey"] = []byte("tskey-auth-2")
+	src.Data[keyName] = []byte("tskey-auth-2")
 	if err := f.c.Update(f.ctx, src); err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +277,8 @@ func TestKeyRotation(t *testing.T) {
 	if cp, ok := f.keyCopy(et); !ok || string(cp.Data[KeyCopyDataKey]) != "tskey-auth-2" {
 		t.Fatalf("rotated key not copied: %+v", cp)
 	}
-	if c := f.condition(et, galacticv1alpha1.ExternalTailnetRegistered); c.Reason != "Pending" {
+	if c := f.condition(et, galacticv1alpha1.ExternalTailnetRegistered); c.Reason !=
+		galacticv1alpha1.ExternalTailnetReasonPending {
 		t.Fatalf("Registered is %+v once the key exists", c)
 	}
 }
@@ -280,7 +286,7 @@ func TestKeyRotation(t *testing.T) {
 // TestPrefixOutsideVPC covers an advertised prefix outside the gVPC.
 func TestPrefixOutsideVPC(t *testing.T) {
 	f := newFixture(t)
-	f.newKey("key", "tskey-auth-1")
+	f.newKey("tskey-auth-1")
 	et := f.newTailnet("office")
 	f.reconcile(et)
 	if _, ok := f.service(et); !ok {
@@ -313,7 +319,7 @@ func TestPrefixOutsideVPC(t *testing.T) {
 // tailnet prefix route core refuses with PrefixConflict.
 func TestAddressOverlap(t *testing.T) {
 	f := newFixture(t)
-	f.newKey("key", "tskey-auth-1")
+	f.newKey("tskey-auth-1")
 	first := f.newTailnet("first")
 	f.reconcile(first)
 	second := f.newTailnet("second")
@@ -360,7 +366,8 @@ func TestAddressOverlap(t *testing.T) {
 		!strings.Contains(c.Message, "er-first") {
 		t.Fatalf("second RouteAccepted is %+v", c)
 	}
-	if got := f.condition(first, galacticv1alpha1.ExternalTailnetRouteAccepted); got.Reason != "Pending" {
+	if got := f.condition(first, galacticv1alpha1.ExternalTailnetRouteAccepted); got.Reason !=
+		galacticv1alpha1.ExternalTailnetReasonPending {
 		t.Fatalf("first RouteAccepted is %+v", got)
 	}
 	if v := f.tailnet(first).ResourceVersion; v != firstVersion {
@@ -375,7 +382,7 @@ func TestAddressOverlap(t *testing.T) {
 // ExternalTailnet does not control.
 func TestForeignService(t *testing.T) {
 	f := newFixture(t)
-	f.newKey("key", "tskey-auth-1")
+	f.newKey("tskey-auth-1")
 	foreign := &galacticv1alpha1.EdgeService{
 		ObjectMeta: metav1.ObjectMeta{Namespace: f.ns, Name: ServiceName("office")},
 		Spec: galacticv1alpha1.EdgeServiceSpec{

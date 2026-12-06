@@ -16,6 +16,22 @@ import (
 	"go.datum.net/galactic/internal/edge/admission"
 )
 
+const (
+	testNetwork   = "2001:db8:1::/48"
+	smallNetwork  = "2001:db8:1::100/120"
+	network112    = "2001:db8:1::/112"
+	testNamespace = "tenant"
+	testService   = "et-office"
+	egressPolicy  = "egress"
+	svcUID        = "svc-uid"
+	reasonPending = galacticv1alpha1.ExternalTailnetReasonPending
+
+	condRegistered = galacticv1alpha1.ExternalTailnetRegistered
+	condApproved   = galacticv1alpha1.ExternalTailnetRoutesApproved
+	condRoute      = galacticv1alpha1.ExternalTailnetRouteAccepted
+	condReady      = galacticv1alpha1.ExternalTailnetReady
+)
+
 func prefixes(s ...string) []netip.Prefix {
 	out := make([]netip.Prefix, len(s))
 	for i, p := range s {
@@ -30,17 +46,23 @@ func TestChoosePool(t *testing.T) {
 		taken         []string
 		want          string
 	}{
-		{name: "top of the network", network: "2001:db8:1::/48", want: "2001:db8:1:ffff:ffff:ffff:ffff:ff00/120"},
-		{name: "skips taken pools", network: "2001:db8:1::/48",
+		{name: "top of the network", network: testNetwork, want: "2001:db8:1:ffff:ffff:ffff:ffff:ff00/120"},
+		{name: "skips taken pools", network: testNetwork,
 			taken: []string{"2001:db8:1:ffff:ffff:ffff:ffff:ff00/120", "2001:db8:1:ffff:ffff:ffff:ffff:fe80/121"},
 			want:  "2001:db8:1:ffff:ffff:ffff:ffff:fd00/120"},
-		{name: "skips a subnet covering the top", network: "2001:db8:1::/48", taken: []string{"2001:db8:1:ffff::/64"},
+		{name: "skips a subnet covering the top", network: testNetwork, taken: []string{"2001:db8:1:ffff::/64"},
 			want: "2001:db8:1:fffe:ffff:ffff:ffff:ff00/120"},
 		{name: "a /64 network", network: "2001:db8:1:5::/64", want: "2001:db8:1:5:ffff:ffff:ffff:ff00/120"},
-		{name: "a /120 network is its own pool", network: "2001:db8:1::100/120", want: "2001:db8:1::100/120"},
-		{name: "a full /120 network", network: "2001:db8:1::100/120", taken: []string{"2001:db8:1::/112"}},
+		{name: "crosses the 64-bit boundary", network: "2001:db8:1:4::/63", taken: []string{"2001:db8:1:5::/64"},
+			want: "2001:db8:1:4:ffff:ffff:ffff:ff00/120"},
+		{name: "jumps several taken ranges", network: testNetwork,
+			taken: []string{"2001:db8:1:ffff::/64", "2001:db8:1:fffe:8000::/65", "2001:db8:1:fffe::/66"},
+			want:  "2001:db8:1:fffe:7fff:ffff:ffff:ff00/120"},
+		{name: "whole network taken", network: testNetwork, taken: []string{"2001:db8::/32"}},
+		{name: "a /120 network is its own pool", network: smallNetwork, want: smallNetwork},
+		{name: "a full /120 network", network: smallNetwork, taken: []string{network112}},
 		{name: "too small", network: "2001:db8:1::100/121"},
-		{name: "every candidate of a /112 taken", network: "2001:db8:1::/112", taken: []string{"2001:db8:1::/112"}},
+		{name: "every candidate of a /112 taken", network: network112, taken: []string{network112}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok := ChoosePool(netip.MustParsePrefix(tc.network), prefixes(tc.taken...))
@@ -59,10 +81,10 @@ func TestChoosePool(t *testing.T) {
 
 func testTailnet(advertised ...string) *galacticv1alpha1.ExternalTailnet {
 	return &galacticv1alpha1.ExternalTailnet{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "tenant", Name: "office", UID: "et-uid", Generation: 3},
+		ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: "office", UID: "et-uid", Generation: 3},
 		Spec: galacticv1alpha1.ExternalTailnetSpec{
 			VPCRef:             galacticv1alpha1.EdgeVPCReference{Name: "vpc", UID: "vpc-uid"},
-			AuthKeySecretRef:   galacticv1alpha1.ExternalTailnetSecretKeyReference{Name: "key", Key: "authkey"},
+			AuthKeySecretRef:   galacticv1alpha1.ExternalTailnetSecretKeyReference{Name: "key", Key: KeyCopyDataKey},
 			Tags:               []string{"tag:datum"},
 			AdvertisedPrefixes: advertised,
 		},
@@ -70,7 +92,7 @@ func testTailnet(advertised ...string) *galacticv1alpha1.ExternalTailnet {
 }
 
 func TestCheckPrefixes(t *testing.T) {
-	networks := prefixes("2001:db8:1::/48", "2001:db8:9::/64")
+	networks := prefixes(testNetwork, "2001:db8:9::/64")
 	if ref := CheckPrefixes(testTailnet("2001:db8:1:2::/64", "2001:db8:9::/64"), networks); ref != nil {
 		t.Fatalf("refused prefixes inside the networks: %v", ref)
 	}
@@ -84,7 +106,7 @@ func TestCheckPrefixes(t *testing.T) {
 }
 
 func TestServiceName(t *testing.T) {
-	if got := ServiceName("office"); got != "et-office" {
+	if got := ServiceName("office"); got != testService {
 		t.Fatalf("got %s", got)
 	}
 	long := strings.Repeat("a", 252)
@@ -97,15 +119,15 @@ func TestServiceName(t *testing.T) {
 func TestDesiredEdgeService(t *testing.T) {
 	et := testTailnet("2001:db8:1:2::/64")
 	et.Spec.TrafficPolicy = &galacticv1alpha1.TrafficPolicyBindingSpec{
-		EgressPolicyRef: &galacticv1alpha1.LocalPolicyReference{Name: "egress"},
+		EgressPolicyRef: &galacticv1alpha1.LocalPolicyReference{Name: egressPolicy},
 	}
 	svc := DesiredEdgeService(et, "tailnet-external", netip.MustParsePrefix("2001:db8:1:ffff:ffff:ffff:ffff:ff00/120"))
-	if svc.Name != "et-office" || svc.Namespace != "tenant" || !metav1.IsControlledBy(svc, et) ||
+	if svc.Name != testService || svc.Namespace != testNamespace || !metav1.IsControlledBy(svc, et) ||
 		svc.Spec.ProviderRef.Name != "tailnet-external" || svc.Spec.VPCRef != et.Spec.VPCRef ||
 		strings.Join(svc.Spec.Capabilities, ",") != "PacketAccess,PrefixReachability" ||
-		strings.Join(svc.Spec.Prefixes, ",") != "fd7a:115c:a1e0::/48" ||
+		strings.Join(svc.Spec.Prefixes, ",") != TailnetPrefix.String() ||
 		svc.Spec.ClientPool != "2001:db8:1:ffff:ffff:ffff:ffff:ff00/120" ||
-		svc.Spec.TrafficPolicy.EgressPolicyRef.Name != "egress" {
+		svc.Spec.TrafficPolicy.EgressPolicyRef.Name != egressPolicy {
 		t.Fatalf("unexpected EdgeService %+v", svc)
 	}
 
@@ -113,7 +135,7 @@ func TestDesiredEdgeService(t *testing.T) {
 	existing.Spec.ClientPool = ""
 	existing.Spec.TrafficPolicy = nil
 	if !UpdateEdgeService(existing, svc) || existing.Spec.ClientPool != svc.Spec.ClientPool ||
-		existing.Spec.TrafficPolicy.EgressPolicyRef.Name != "egress" {
+		existing.Spec.TrafficPolicy.EgressPolicyRef.Name != egressPolicy {
 		t.Fatalf("update did not copy the pool and policy: %+v", existing.Spec)
 	}
 	other := svc.DeepCopy()
@@ -140,17 +162,19 @@ func TestKeyCopy(t *testing.T) {
 	}
 }
 
-const svcUID = "svc-uid"
-
 func report(instance string,
 	mutate func(*galacticv1alpha1.ExternalTailnetReportSpec)) galacticv1alpha1.ExternalTailnetReport {
 	r := galacticv1alpha1.ExternalTailnetReport{Spec: galacticv1alpha1.ExternalTailnetReportSpec{
 		PodUID: instance, InstanceRef: galacticv1alpha1.EdgeInstanceReference{Name: instance},
-		ServiceRef: galacticv1alpha1.EdgeServiceReference{Namespace: "tenant", Name: "et-office", UID: svcUID},
+		ServiceRef: galacticv1alpha1.EdgeServiceReference{Namespace: testNamespace, Name: testService, UID: svcUID},
 	}}
 	if mutate != nil {
 		mutate(&r.Spec)
 	}
+	return r
+}
+
+func reports(r ...galacticv1alpha1.ExternalTailnetReport) []galacticv1alpha1.ExternalTailnetReport {
 	return r
 }
 
@@ -174,113 +198,112 @@ func condition(t *testing.T, st galacticv1alpha1.ExternalTailnetStatus, typ stri
 	return *c
 }
 
-func TestStatus(t *testing.T) {
-	et := testTailnet("2001:db8:1:2::/64")
-	t.Run("ready", func(t *testing.T) {
-		st := Status(et, Observed{
-			ServiceUID: svcUID,
-			Reports: []galacticv1alpha1.ExternalTailnetReport{
-				report("ei-b", func(s *galacticv1alpha1.ExternalTailnetReportSpec) {
-					s.Registered, s.RoutesApproved, s.Primary = true, true, true
-					s.TailnetAddresses = []string{"fd7a:115c:a1e0::2", "100.64.0.2"}
-				}),
-				report("ei-a", func(s *galacticv1alpha1.ExternalTailnetReportSpec) { s.Registered = true }),
-			},
-			Nodes: map[string]string{"ei-a": "node-a"},
-			Route: acceptedRoute("ea-pod-b-"+svcUID, "ei-b"),
-		})
-		for _, typ := range []string{"Registered", "RoutesApproved", "RouteAccepted", "Ready"} {
-			if c := condition(t, st, typ); c.Status != metav1.ConditionTrue || c.ObservedGeneration != 3 {
-				t.Errorf("%s: %+v", typ, c)
-			}
-		}
-		if st.ObservedGeneration != 3 || st.TailnetPrefix != "fd7a:115c:a1e0::/48" || len(st.Instances) != 2 {
-			t.Fatalf("unexpected status %+v", st)
-		}
-		a, b := st.Instances[0], st.Instances[1]
-		if a.Name != "ei-a" || a.Node != "node-a" || !a.Registered || a.RoutesApproved || a.Primary || a.RouteHolder {
-			t.Errorf("instance a: %+v", a)
-		}
-		if b.Name != "ei-b" || b.Node != "node-b" || !b.RoutesApproved || !b.Primary || !b.RouteHolder ||
-			strings.Join(b.TailnetAddresses, ",") != "100.64.0.2,fd7a:115c:a1e0::2" {
-			t.Errorf("instance b: %+v", b)
-		}
-	})
-	t.Run("pending", func(t *testing.T) {
-		st := Status(et, Observed{ServiceUID: svcUID})
-		for _, typ := range []string{"Registered", "RoutesApproved", "RouteAccepted"} {
-			if c := condition(t, st, typ); c.Status != metav1.ConditionFalse || c.Reason != "Pending" {
-				t.Errorf("%s: %+v", typ, c)
-			}
-		}
-		if c := condition(t, st, "Ready"); c.Reason != "NotReady" || !strings.HasPrefix(c.Message, "Registered is Pending") {
-			t.Errorf("Ready: %+v", c)
-		}
-	})
-	t.Run("rejected key", func(t *testing.T) {
-		st := Status(et, Observed{ServiceUID: svcUID, Reports: []galacticv1alpha1.ExternalTailnetReport{
-			report("ei-a", func(s *galacticv1alpha1.ExternalTailnetReportSpec) {
-				s.Rejection = galacticv1alpha1.ExternalTailnetReportCredentialsRejected
+// expectReason fails unless st's condition typ has reason and, when
+// contains is set, a message containing it.
+func expectReason(t *testing.T, st galacticv1alpha1.ExternalTailnetStatus, typ, reason, contains string) {
+	t.Helper()
+	if c := condition(t, st, typ); c.Reason != reason || !strings.Contains(c.Message, contains) {
+		t.Errorf("%s: got %+v, want reason %s with %q", typ, c, reason, contains)
+	}
+}
+
+func TestStatusReady(t *testing.T) {
+	st := Status(testTailnet(), Observed{
+		ServiceUID: svcUID,
+		Reports: reports(
+			report("ei-b", func(s *galacticv1alpha1.ExternalTailnetReportSpec) {
+				s.Registered, s.RoutesApproved, s.Primary = true, true, true
+				s.TailnetAddresses = []string{"fd7a:115c:a1e0::2", "100.64.0.2"}
 			}),
-		}})
-		if c := condition(t, st, "Registered"); c.Reason != "CredentialsRejected" || !strings.Contains(c.Message, "ei-a") {
-			t.Errorf("Registered: %+v", c)
-		}
-	})
-	t.Run("missing key", func(t *testing.T) {
-		st := Status(et, Observed{ServiceUID: svcUID, KeyMissing: "Secret key does not exist"})
-		if c := condition(t, st, "Registered"); c.Reason != "AuthKeyNotFound" || c.Message != "Secret key does not exist" {
-			t.Errorf("Registered: %+v", c)
-		}
-	})
-	t.Run("not approved", func(t *testing.T) {
-		st := Status(et, Observed{ServiceUID: svcUID, Reports: []galacticv1alpha1.ExternalTailnetReport{
 			report("ei-a", func(s *galacticv1alpha1.ExternalTailnetReportSpec) { s.Registered = true }),
-		}})
-		if c := condition(t, st, "RoutesApproved"); c.Reason != "NotApproved" {
-			t.Errorf("RoutesApproved: %+v", c)
-		}
+		),
+		Nodes: map[string]string{"ei-a": "node-a"},
+		Route: acceptedRoute("ea-pod-b-"+svcUID, "ei-b"),
 	})
-	t.Run("another service holds the route", func(t *testing.T) {
-		st := Status(et, Observed{ServiceUID: svcUID, Route: acceptedRoute("ea-pod-b-other", "ei-b")})
-		if c := condition(t, st, "RouteAccepted"); c.Status != metav1.ConditionFalse || c.Reason != "Pending" {
-			t.Errorf("RouteAccepted: %+v", c)
+	for _, typ := range []string{condRegistered, condApproved, condRoute, condReady} {
+		if c := condition(t, st, typ); c.Status != metav1.ConditionTrue || c.ObservedGeneration != 3 {
+			t.Errorf("%s: %+v", typ, c)
 		}
-		if len(st.Instances) != 0 {
-			t.Errorf("listed another service's holder: %+v", st.Instances)
+	}
+	if st.ObservedGeneration != 3 || st.TailnetPrefix != TailnetPrefix.String() || len(st.Instances) != 2 {
+		t.Fatalf("unexpected status %+v", st)
+	}
+	a, b := st.Instances[0], st.Instances[1]
+	if a.Name != "ei-a" || a.Node != "node-a" || !a.Registered || a.RoutesApproved || a.Primary || a.RouteHolder {
+		t.Errorf("instance a: %+v", a)
+	}
+	if b.Name != "ei-b" || b.Node != "node-b" || !b.RoutesApproved || !b.Primary || !b.RouteHolder ||
+		strings.Join(b.TailnetAddresses, ",") != "100.64.0.2,fd7a:115c:a1e0::2" {
+		t.Errorf("instance b: %+v", b)
+	}
+}
+
+func TestStatusPending(t *testing.T) {
+	st := Status(testTailnet(), Observed{ServiceUID: svcUID})
+	for _, typ := range []string{condRegistered, condApproved, condRoute} {
+		if c := condition(t, st, typ); c.Status != metav1.ConditionFalse || c.Reason != reasonPending {
+			t.Errorf("%s: %+v", typ, c)
 		}
-	})
-	t.Run("attachment refused for overlap", func(t *testing.T) {
-		st := Status(et, Observed{ServiceUID: svcUID, Attachments: []galacticv1alpha1.EdgeAttachment{{
-			ObjectMeta: metav1.ObjectMeta{Name: "ea-pod-a-" + svcUID},
-			Status: galacticv1alpha1.EdgeAttachmentStatus{Conditions: []metav1.Condition{{
-				Type: "Admitted", Status: metav1.ConditionFalse, Reason: string(admission.PrefixConflict),
-				Message: "granted prefix overlaps EdgeService et-first's fd7a:115c:a1e0::/48",
-			}}},
-		}}})
-		if c := condition(t, st, "RouteAccepted"); c.Reason != "AddressOverlap" || !strings.Contains(c.Message, "et-first") {
-			t.Errorf("RouteAccepted: %+v", c)
-		}
-	})
-	t.Run("refused", func(t *testing.T) {
-		st := Status(et, Observed{Refusal: refuse("PrefixOutsideVPC", "outside")})
-		if c := condition(t, st, "Ready"); c.Reason != "PrefixOutsideVPC" || c.Message != "outside" {
-			t.Errorf("Ready: %+v", c)
-		}
-		if st.TailnetPrefix != "" || st.Instances != nil {
-			t.Errorf("a refused link reported a prefix or instances: %+v", st)
-		}
-	})
-	t.Run("keeps transition times", func(t *testing.T) {
-		first := Status(et, Observed{ServiceUID: svcUID})
-		old := metav1.NewTime(condition(t, first, "Ready").LastTransitionTime.Add(-3600e9))
-		for i := range first.Conditions {
-			first.Conditions[i].LastTransitionTime = old
-		}
-		again := et.DeepCopy()
-		again.Status = first
-		if c := condition(t, Status(again, Observed{ServiceUID: svcUID}), "Ready"); !c.LastTransitionTime.Equal(&old) {
-			t.Errorf("transition time moved: %v", c.LastTransitionTime)
-		}
-	})
+	}
+	if c := condition(t, st, condReady); c.Reason != "NotReady" || !strings.HasPrefix(c.Message, "Registered is Pending") {
+		t.Errorf("Ready: %+v", c)
+	}
+}
+
+func TestStatusRegistration(t *testing.T) {
+	et := testTailnet()
+	rejected := Status(et, Observed{ServiceUID: svcUID, Reports: reports(
+		report("ei-a", func(s *galacticv1alpha1.ExternalTailnetReportSpec) {
+			s.Rejection = galacticv1alpha1.ExternalTailnetReportCredentialsRejected
+		}),
+	)})
+	expectReason(t, rejected, condRegistered, "CredentialsRejected", "ei-a")
+
+	missing := Status(et, Observed{ServiceUID: svcUID, KeyMissing: "Secret key does not exist"})
+	expectReason(t, missing, condRegistered, "AuthKeyNotFound", "Secret key does not exist")
+
+	unapproved := Status(et, Observed{ServiceUID: svcUID, Reports: reports(
+		report("ei-a", func(s *galacticv1alpha1.ExternalTailnetReportSpec) { s.Registered = true }),
+	)})
+	expectReason(t, unapproved, condApproved, "NotApproved", "")
+}
+
+func TestStatusRoute(t *testing.T) {
+	et := testTailnet()
+	other := Status(et, Observed{ServiceUID: svcUID, Route: acceptedRoute("ea-pod-b-other", "ei-b")})
+	expectReason(t, other, condRoute, reasonPending, "")
+	if len(other.Instances) != 0 {
+		t.Errorf("listed another service's holder: %+v", other.Instances)
+	}
+
+	overlap := Status(et, Observed{ServiceUID: svcUID, Attachments: []galacticv1alpha1.EdgeAttachment{{
+		ObjectMeta: metav1.ObjectMeta{Name: "ea-pod-a-" + svcUID},
+		Status: galacticv1alpha1.EdgeAttachmentStatus{Conditions: []metav1.Condition{{
+			Type: "Admitted", Status: metav1.ConditionFalse, Reason: string(admission.PrefixConflict),
+			Message: "granted prefix overlaps EdgeService et-first's fd7a:115c:a1e0::/48",
+		}}},
+	}}})
+	expectReason(t, overlap, condRoute, "AddressOverlap", "et-first")
+}
+
+func TestStatusRefused(t *testing.T) {
+	st := Status(testTailnet(), Observed{Refusal: refuse("PrefixOutsideVPC", "outside")})
+	expectReason(t, st, condReady, "PrefixOutsideVPC", "outside")
+	if st.TailnetPrefix != "" || st.Instances != nil {
+		t.Errorf("a refused link reported a prefix or instances: %+v", st)
+	}
+}
+
+func TestStatusKeepsTransitionTimes(t *testing.T) {
+	et := testTailnet()
+	first := Status(et, Observed{ServiceUID: svcUID})
+	old := metav1.NewTime(condition(t, first, condReady).LastTransitionTime.Add(-3600e9))
+	for i := range first.Conditions {
+		first.Conditions[i].LastTransitionTime = old
+	}
+	again := et.DeepCopy()
+	again.Status = first
+	if c := condition(t, Status(again, Observed{ServiceUID: svcUID}), condReady); !c.LastTransitionTime.Equal(&old) {
+		t.Errorf("transition time moved: %v", c.LastTransitionTime)
+	}
 }

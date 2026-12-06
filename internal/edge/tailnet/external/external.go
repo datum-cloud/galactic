@@ -140,47 +140,78 @@ func contains(outer, inner netip.Prefix) bool {
 }
 
 // ChoosePool returns the highest /120 of network that overlaps none of
-// taken, or false if none of the top maxPoolCandidates is free.
+// taken, or false if there is none. A candidate inside a taken prefix moves
+// to the /120 just below that prefix, so a large taken range costs one step,
+// not one per /120 it covers. It gives up after maxPoolCandidates steps.
 func ChoosePool(network netip.Prefix, taken []netip.Prefix) (netip.Prefix, bool) {
 	network = network.Masked()
 	if !network.Addr().Is6() || network.Bits() > poolBits {
 		return netip.Prefix{}, false
 	}
-	b := network.Addr().As16()
-	hi, lo := binary.BigEndian.Uint64(b[:8]), binary.BigEndian.Uint64(b[8:])
+	const step = 1 << (128 - poolBits)
+	first := toU128(network.Addr())
 	// Set every host bit, then clear the pool's own 8: the last /120.
-	hostBits := 128 - network.Bits()
-	hi, lo = setLowBits(hi, lo, hostBits)
-	lo &^= 1<<(128-poolBits) - 1
-	candidates := uint64(maxPoolCandidates)
-	if span := hostBits - (128 - poolBits); span < 16 {
-		candidates = 1 << span
-	}
-	for range candidates {
-		binary.BigEndian.PutUint64(b[:8], hi)
-		binary.BigEndian.PutUint64(b[8:], lo)
-		pool := netip.PrefixFrom(netip.AddrFrom16(b), poolBits)
-		if !slices.ContainsFunc(taken, pool.Overlaps) {
+	cand := first.setLowBits(128 - network.Bits())
+	cand.lo &^= step - 1
+	for range maxPoolCandidates {
+		pool := netip.PrefixFrom(cand.addr(), poolBits)
+		i := slices.IndexFunc(taken, pool.Overlaps)
+		if i < 0 {
 			return pool, true
 		}
-		// The scan starts with every low bit set and takes at most
-		// maxPoolCandidates steps, so it never borrows from hi.
-		lo -= 1 << (128 - poolBits)
+		next := cand
+		if t := taken[i].Masked(); t.Bits() <= poolBits {
+			// t holds the candidate: skip below t's first /120.
+			next = toU128(t.Addr())
+		}
+		var ok bool
+		if next, ok = next.sub(step); !ok || next.less(first) {
+			return netip.Prefix{}, false
+		}
+		cand = next
 	}
 	return netip.Prefix{}, false
 }
 
-// setLowBits sets the low n bits of the 128-bit value hi:lo.
-func setLowBits(hi, lo uint64, n int) (uint64, uint64) {
+// u128 is an IPv6 address as a 128-bit number.
+type u128 struct{ hi, lo uint64 }
+
+func toU128(a netip.Addr) u128 {
+	b := a.As16()
+	return u128{hi: binary.BigEndian.Uint64(b[:8]), lo: binary.BigEndian.Uint64(b[8:])}
+}
+
+func (u u128) addr() netip.Addr {
+	var b [16]byte
+	binary.BigEndian.PutUint64(b[:8], u.hi)
+	binary.BigEndian.PutUint64(b[8:], u.lo)
+	return netip.AddrFrom16(b)
+}
+
+// setLowBits returns u with its low n bits set.
+func (u u128) setLowBits(n int) u128 {
 	switch {
 	case n >= 128:
-		return ^uint64(0), ^uint64(0)
+		return u128{^uint64(0), ^uint64(0)}
 	case n >= 64:
-		return hi | (1<<(n-64) - 1), ^uint64(0)
+		return u128{u.hi | (1<<(n-64) - 1), ^uint64(0)}
 	default:
-		return hi, lo | (1<<n - 1)
+		return u128{u.hi, u.lo | (1<<n - 1)}
 	}
 }
+
+// sub returns u minus n, and false if that is below zero.
+func (u u128) sub(n uint64) (u128, bool) {
+	if u.lo >= n {
+		return u128{u.hi, u.lo - n}, true
+	}
+	if u.hi == 0 {
+		return u128{}, false
+	}
+	return u128{u.hi - 1, u.lo - n}, true
+}
+
+func (u u128) less(v u128) bool { return u.hi < v.hi || (u.hi == v.hi && u.lo < v.lo) }
 
 // DesiredEdgeService returns et's EdgeService: it grants provider the gVPC,
 // PacketAccess and PrefixReachability on the tailnet prefix, pool as the

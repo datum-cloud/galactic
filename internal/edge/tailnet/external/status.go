@@ -92,7 +92,7 @@ func Status(et *galacticv1alpha1.ExternalTailnet, obs Observed) galacticv1alpha1
 			obs.KeyMissing)
 	case rejected != nil:
 		set(galacticv1alpha1.ExternalTailnetRegistered, false, string(rejection),
-			fmt.Sprintf("the tailnet refused instance %s", rejected.Name))
+			"the tailnet refused instance "+rejected.Name)
 	default:
 		set(galacticv1alpha1.ExternalTailnetRegistered, false, galacticv1alpha1.ExternalTailnetReasonPending,
 			"no instance has registered")
