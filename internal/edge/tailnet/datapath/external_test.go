@@ -43,9 +43,9 @@ var (
 
 const (
 	edgeTag    = "tag:datum-edge"
-	validKey   = "tskey-auth-kTEST-valid"
-	expiredKey = "tskey-auth-kTEST-expired"
-	unknownKey = "tskey-auth-kTEST-unknown"
+	validKey   = "test-auth-key-valid"
+	expiredKey = "test-auth-key-expired"
+	unknownKey = "test-auth-key-unknown"
 )
 
 // customerControl is testcontrol plus the route approval and primary
