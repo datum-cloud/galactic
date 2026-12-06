@@ -332,23 +332,30 @@ func (h *harness) attachmentName() string {
 }
 
 // program writes the status galactic-controller and galactic-edge write
-// once they admit and program the attachment.
+// once they admit and program the attachment. The provider writes the
+// attachment's Ready condition concurrently, so a conflict rereads and
+// writes again.
 func (h *harness) program() {
 	h.t.Helper()
 	ctx := context.Background()
-	var att galacticv1alpha1.EdgeAttachment
-	h.eventually("the attachment", func() bool {
-		return h.c.Get(ctx, client.ObjectKey{Namespace: podNS, Name: h.attachmentName()}, &att) == nil
+	h.eventually("the attachment programmed", func() bool {
+		var att galacticv1alpha1.EdgeAttachment
+		if h.c.Get(ctx, client.ObjectKey{Namespace: podNS, Name: h.attachmentName()}, &att) != nil {
+			return false
+		}
+		for _, typ := range []string{galacticv1alpha1.EdgeAttachmentAdmitted,
+			galacticv1alpha1.EdgeAttachmentProgrammed} {
+			meta.SetStatusCondition(&att.Status.Conditions, metav1.Condition{Type: typ,
+				Status: metav1.ConditionTrue, Reason: testReason, ObservedGeneration: att.Generation})
+		}
+		att.Status.NodeName, att.Status.PacketDevice = nodeName, "tnl0"
+		att.Status.Address, att.Status.HostLink = "2001:db8:7:0:1:ffff:0:1", "host0"
+		err := h.c.Status().Update(ctx, &att)
+		if err != nil && !apierrors.IsConflict(err) {
+			h.t.Fatal(err)
+		}
+		return err == nil
 	})
-	for _, typ := range []string{galacticv1alpha1.EdgeAttachmentAdmitted, galacticv1alpha1.EdgeAttachmentProgrammed} {
-		meta.SetStatusCondition(&att.Status.Conditions, metav1.Condition{Type: typ, Status: metav1.ConditionTrue,
-			Reason: testReason, ObservedGeneration: att.Generation})
-	}
-	att.Status.NodeName, att.Status.PacketDevice = nodeName, "tnl0"
-	att.Status.Address, att.Status.HostLink = "2001:db8:7:0:1:ffff:0:1", "host0"
-	if err := h.c.Status().Update(ctx, &att); err != nil {
-		h.t.Fatal(err)
-	}
 }
 
 func (h *harness) route(shard netip.Prefix) (*galacticv1alpha1.EdgeRoute, error) {
