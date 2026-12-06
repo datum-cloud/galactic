@@ -116,7 +116,7 @@ type Config struct {
 	// Mode is the kind of tailnet the provider serves. Empty is
 	// ModeHosted.
 	Mode Mode
-	Pod      Pod
+	Pod  Pod
 	// Slot is this pod's ordinal among Slots provider pods. Slot i holds
 	// shard j of every tailnet when j mod Slots is i.
 	Slot, Slots int

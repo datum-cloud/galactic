@@ -331,7 +331,7 @@ func TestExternalRejectedCredentials(t *testing.T) {
 
 	t.Run("rate-limited registration", func(t *testing.T) {
 		c := newCustomerControl(t, validKey)
-		c.Server.MaybeRateLimitRegister =func() (bool, string, string) { return true, "60", "slow down" }
+		c.Server.MaybeRateLimitRegister = func() (bool, string, string) { return true, "60", "slow down" }
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		_, _, err := c.startExternal(ctx, "router-a", validKey, gvpcPrefix)

@@ -42,6 +42,7 @@ const (
 	podNS        = "edge"
 	providerName = "tailnet"
 	nodeName     = "edge-1"
+	testPodUID   = "pod-uid"
 )
 
 var params = claim.Params{Duration: 15 * time.Second, MaxDrift: 0.001, Margin: 500 * time.Millisecond}
@@ -255,7 +256,7 @@ func start(t *testing.T, opts ...func(*Config)) *harness {
 	h := &harness{t: t, c: c, clk: &clock{}, tn: tn, svc: svc, done: make(chan error, 1)}
 	cfg := Config{
 		Client: c, Provider: providerName, Slot: 0, Slots: 2, Claims: h.claims(),
-		Pod: Pod{Namespace: podNS, Name: "tailnet-provider-0", UID: "pod-uid", Node: nodeName, BootID: "boot"},
+		Pod: Pod{Namespace: podNS, Name: "tailnet-provider-0", UID: testPodUID, Node: nodeName, BootID: "boot"},
 		OpenDevice: func(name string) (datapath.PacketDevice, error) {
 			h.mu.Lock()
 			defer h.mu.Unlock()
@@ -306,7 +307,7 @@ func (h *harness) launch(cfg Config) {
 	// passes on the instance's clock.
 	h.eventually("the instance's lease object", func() bool {
 		var l coordinationv1.Lease
-		return c.Get(ctx, types.NamespacedName{Namespace: podNS, Name: provider.InstanceName("pod-uid")}, &l) == nil
+		return c.Get(ctx, types.NamespacedName{Namespace: podNS, Name: provider.InstanceName(testPodUID)}, &l) == nil
 	})
 	// The provider timestamps its observation of the new lease after its
 	// create returns, which can land after an advance; the wait then never
@@ -327,7 +328,7 @@ func (h *harness) launch(cfg Config) {
 }
 
 func (h *harness) attachmentName() string {
-	return provider.AttachmentName(string(h.svc.UID), "pod-uid")
+	return provider.AttachmentName(string(h.svc.UID), testPodUID)
 }
 
 // program writes the status galactic-controller and galactic-edge write
@@ -386,7 +387,7 @@ func TestProviderLifecycle(t *testing.T) {
 	ctx := context.Background()
 
 	var inst galacticv1alpha1.EdgeInstance
-	if err := h.c.Get(ctx, client.ObjectKey{Namespace: podNS, Name: provider.InstanceName("pod-uid")},
+	if err := h.c.Get(ctx, client.ObjectKey{Namespace: podNS, Name: provider.InstanceName(testPodUID)},
 		&inst); err != nil {
 		t.Fatalf("instance: %v", err)
 	}
@@ -522,7 +523,7 @@ func TestShutdownReleasesClaims(t *testing.T) {
 		}
 	}
 	var lease coordinationv1.Lease
-	if err := h.c.Get(ctx, types.NamespacedName{Namespace: podNS, Name: provider.InstanceName("pod-uid")},
+	if err := h.c.Get(ctx, types.NamespacedName{Namespace: podNS, Name: provider.InstanceName(testPodUID)},
 		&lease); err != nil {
 		t.Fatal(err)
 	}
@@ -551,7 +552,7 @@ func TestAttachmentsAreSeparate(t *testing.T) {
 	}
 	h.program()
 	var att galacticv1alpha1.EdgeAttachment
-	name := provider.AttachmentName(string(svc.UID), "pod-uid")
+	name := provider.AttachmentName(string(svc.UID), testPodUID)
 	h.eventually("the second attachment", func() bool {
 		return h.c.Get(ctx, client.ObjectKey{Namespace: podNS, Name: name}, &att) == nil
 	})

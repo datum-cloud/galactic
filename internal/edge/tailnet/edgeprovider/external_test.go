@@ -54,7 +54,7 @@ func TestModeConfig(t *testing.T) {
 	cfg := func(mode Mode, slot bool) Config {
 		c := Config{
 			Client: fake.NewClientBuilder().Build(), Provider: providerName, Mode: mode, Slots: 1,
-			Claims: &claim.Instance{}, Pod: Pod{Namespace: podNS, UID: "pod-uid", Node: nodeName},
+			Claims: &claim.Instance{}, Pod: Pod{Namespace: podNS, UID: testPodUID, Node: nodeName},
 			OpenDevice:  func(string) (datapath.PacketDevice, error) { return nil, nil },
 			StartEngine: func(context.Context, EngineParams) (Engine, error) { return nil, nil },
 		}
@@ -113,11 +113,11 @@ func TestExternalKeepsEngineOnReadError(t *testing.T) {
 		{name: "ExternalTailnet gone",
 			fail: func(o client.Object) bool { _, ok := o.(*galacticv1alpha1.ExternalTailnet); return ok },
 			err: apierrors.NewNotFound(schema.GroupResource{Group: galacticv1alpha1.GroupVersion.Group,
-				Resource: "externaltailnets"}, "corp"),
+				Resource: "externaltailnets"}, externalName),
 			stopped: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			et := &galacticv1alpha1.ExternalTailnet{ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: "corp",
+			et := &galacticv1alpha1.ExternalTailnet{ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: externalName,
 				UID: "et-uid"}}
 			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(et).WithInterceptorFuncs(interceptor.Funcs{
 				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object,
@@ -130,7 +130,7 @@ func TestExternalKeepsEngineOnReadError(t *testing.T) {
 			}).Build()
 			p, err := New(Config{
 				Client: c, Provider: providerName, Mode: ModeExternal, Slots: 1, Claims: &claim.Instance{},
-				Pod:         Pod{Namespace: podNS, UID: "pod-uid", Node: nodeName},
+				Pod:         Pod{Namespace: podNS, UID: testPodUID, Node: nodeName},
 				OpenDevice:  func(string) (datapath.PacketDevice, error) { return nil, nil },
 				StartEngine: func(context.Context, EngineParams) (Engine, error) { return nil, nil },
 				Log:         testLog(),
@@ -142,7 +142,7 @@ func TestExternalKeepsEngineOnReadError(t *testing.T) {
 			e := &logoutEngine{}
 			e.set(datapath.Netmap{NodeID: "node", ApprovedRoutes: []netip.Prefix{externalPrefix}}, true)
 			a := &attachment{svc: types.NamespacedName{Namespace: tenantNS, Name: "et-corp"}, svcUID: "svc-uid",
-				tailnet: types.NamespacedName{Namespace: tenantNS, Name: "corp"}, name: "ea-pod-uid-svc-uid",
+				tailnet: types.NamespacedName{Namespace: tenantNS, Name: externalName}, name: "ea-pod-uid-svc-uid",
 				engine: e, routes: []netip.Prefix{externalPrefix}}
 			if err := p.reconcileExternal(context.Background(), a, "et-uid"); err == nil {
 				t.Fatal("reconcile succeeded on a failed read")
@@ -155,7 +155,7 @@ func TestExternalKeepsEngineOnReadError(t *testing.T) {
 			}
 			var r galacticv1alpha1.ExternalTailnetReport
 			if err := c.Get(context.Background(), client.ObjectKey{Namespace: podNS,
-				Name: ReportName("pod-uid", "svc-uid")}, &r); err != nil {
+				Name: ReportName(testPodUID, "svc-uid")}, &r); err != nil {
 				t.Fatalf("no report written: %v", err)
 			}
 			if r.Spec.Registered == tc.stopped {
@@ -175,7 +175,7 @@ func TestReportResync(t *testing.T) {
 	now := time.Unix(1_000_000, 0)
 	p, err := New(Config{
 		Client: c, Provider: providerName, Mode: ModeExternal, Slots: 1, Claims: &claim.Instance{},
-		Pod:         Pod{Namespace: podNS, UID: "pod-uid", Node: nodeName},
+		Pod:         Pod{Namespace: podNS, UID: testPodUID, Node: nodeName},
 		OpenDevice:  func(string) (datapath.PacketDevice, error) { return nil, nil },
 		StartEngine: func(context.Context, EngineParams) (Engine, error) { return nil, nil },
 		Now:         func() time.Time { return now },
@@ -187,7 +187,7 @@ func TestReportResync(t *testing.T) {
 	p.inst = &galacticv1alpha1.EdgeInstance{ObjectMeta: metav1.ObjectMeta{Name: "ei-pod-uid"}}
 	a := &attachment{svc: types.NamespacedName{Namespace: tenantNS, Name: "et-corp"}, svcUID: "svc-uid"}
 	ctx := context.Background()
-	key := client.ObjectKey{Namespace: podNS, Name: ReportName("pod-uid", "svc-uid")}
+	key := client.ObjectKey{Namespace: podNS, Name: ReportName(testPodUID, "svc-uid")}
 	exists := func() bool {
 		var r galacticv1alpha1.ExternalTailnetReport
 		return c.Get(ctx, key, &r) == nil

@@ -37,11 +37,12 @@ const (
 	serviceUID = "33333333-3333-3333-3333-333333333333"
 )
 
-// TestExternalReportPolicy: with config/tailnet/components/external-reports
-// applied, a provider pod writes and deletes only the reports naming it,
-// creates one only under the name derived from its pod and service, and
-// reads the key copies in its namespace but no other namespace's Secrets.
-func TestExternalReportPolicy(t *testing.T) {
+// startReportPolicyAPI starts an API server with the CRDs and
+// config/tailnet/components/external-reports applied. It returns an admin
+// client and pod, which makes a client acting as the provider's
+// ServiceAccount with a token issued for the pod uid.
+func startReportPolicyAPI(t *testing.T) (client.Client, func(uid string) client.Client) {
+	t.Helper()
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		if os.Getenv("CI") != "" {
 			t.Fatal("KUBEBUILDER_ASSETS not set in CI")
@@ -60,8 +61,6 @@ func TestExternalReportPolicy(t *testing.T) {
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(galacticv1alpha1.AddToScheme(scheme))
-	// pod returns a client acting as the provider's ServiceAccount with a
-	// token issued for the pod uid.
 	pod := func(uid string) client.Client {
 		c := rest.CopyConfig(cfg)
 		c.Impersonate = rest.ImpersonationConfig{
@@ -104,7 +103,16 @@ func TestExternalReportPolicy(t *testing.T) {
 			}
 		}
 	}
+	return admin, pod
+}
 
+// TestExternalReportPolicy: with config/tailnet/components/external-reports
+// applied, a provider pod writes and deletes only the reports naming it,
+// creates one only under the name derived from its pod and service, and
+// reads the key copies in its namespace but no other namespace's Secrets.
+func TestExternalReportPolicy(t *testing.T) {
+	admin, pod := startReportPolicyAPI(t)
+	ctx := context.Background()
 	report := func(name, podUID string) *galacticv1alpha1.ExternalTailnetReport {
 		return &galacticv1alpha1.ExternalTailnetReport{
 			ObjectMeta: metav1.ObjectMeta{Namespace: externalNS, Name: name},
@@ -183,7 +191,8 @@ func TestExternalReportPolicy(t *testing.T) {
 	if err := a.Get(ctx, client.ObjectKey{Namespace: externalNS, Name: "etk-" + serviceUID}, &s); err != nil {
 		t.Errorf("the provider cannot read a key copy in its namespace: %v", err)
 	}
-	if err := a.Get(ctx, client.ObjectKey{Namespace: tenantNS, Name: "etk-" + serviceUID}, &s); !apierrors.IsForbidden(err) {
+	err := a.Get(ctx, client.ObjectKey{Namespace: tenantNS, Name: "etk-" + serviceUID}, &s)
+	if !apierrors.IsForbidden(err) {
 		t.Errorf("reading a Secret in another namespace: %v, want forbidden", err)
 	}
 }

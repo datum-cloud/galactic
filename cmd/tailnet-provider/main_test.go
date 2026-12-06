@@ -28,13 +28,19 @@ func TestMetricsScrape(t *testing.T) {
 	instrumenttest.Lint(t)
 }
 
+// Synthetic values for the option tests.
+const (
+	testControlURL = "https://control.example.test"
+	testStateDir   = "/state"
+)
+
 func TestValidate(t *testing.T) {
 	valid := func() *options {
-		return &options{mode: "hosted", provider: "tailnet", controlURL: "https://control.example.test",
-			tokenFile: "/token", stateDir: "/state", slot: -1, slots: 2, mtu: 1280, deviceLease: 1}
+		return &options{mode: "hosted", provider: "tailnet", controlURL: testControlURL,
+			tokenFile: "/token", stateDir: testStateDir, slot: -1, slots: 2, mtu: 1280, deviceLease: 1}
 	}
 	external := func() *options {
-		return &options{mode: "external", provider: "tailnet-external", stateDir: "/state", slot: -1, slots: 2,
+		return &options{mode: "external", provider: "tailnet-external", stateDir: testStateDir, slot: -1, slots: 2,
 			mtu: 1280, deviceLease: 1}
 	}
 	if err := valid().validate(); err != nil {
@@ -44,7 +50,7 @@ func TestValidate(t *testing.T) {
 		t.Fatalf("valid external options: %v", err)
 	}
 	for name, mutate := range map[string]func(*options){
-		"external with a control URL":    func(o *options) { o.controlURL = "https://control.example.test" },
+		"external with a control URL":    func(o *options) { o.controlURL = testControlURL },
 		"external with a slot namespace": func(o *options) { o.slotNamespace = "galactic-system" },
 		"external without a provider":    func(o *options) { o.provider = "" },
 	} {
@@ -120,7 +126,7 @@ func TestEngineConfig(t *testing.T) {
 	if err := os.WriteFile(file, []byte("abc.def"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	o := &options{controlURL: "https://control.example.test", tokenFile: file, stateDir: "/state"}
+	o := &options{controlURL: testControlURL, tokenFile: file, stateDir: testStateDir}
 	p := edgeprovider.EngineParams{Tailnet: types.NamespacedName{Namespace: "tenant", Name: "devices"},
 		Attachment: "ea-pod-svc"}
 	hosted, err := engineConfig(o, edgeprovider.ModeHosted, p)

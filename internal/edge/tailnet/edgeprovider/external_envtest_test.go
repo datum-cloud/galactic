@@ -31,6 +31,7 @@ const (
 	validKey     = "tskey-auth-kTEST-valid"
 	unknownKey   = "tskey-auth-kTEST-unknown"
 	externalHost = "datum-prod-0"
+	externalName = "corp"
 )
 
 var (
@@ -83,7 +84,7 @@ func startExternal(t *testing.T, o externalOptions) *externalHarness {
 	ctx := context.Background()
 	tc := tailnettest.New(t, validKey, externalTag)
 	et := &galacticv1alpha1.ExternalTailnet{
-		ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: "corp"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: externalName},
 		Spec: galacticv1alpha1.ExternalTailnetSpec{
 			VPCRef:             galacticv1alpha1.EdgeVPCReference{Name: "prod", UID: "vpc-uid"},
 			AuthKeySecretRef:   galacticv1alpha1.ExternalTailnetSecretKeyReference{Name: "tskey", Key: "key"},
@@ -113,7 +114,7 @@ func startExternal(t *testing.T, o externalOptions) *externalHarness {
 		tc: tc, et: et}
 	h.launch(Config{
 		Client: c, Provider: providerName, Mode: ModeExternal, Slot: 0, Slots: 1, Claims: h.claims(),
-		Pod: Pod{Namespace: podNS, Name: "tailnet-provider-0", UID: "pod-uid", Node: nodeName, BootID: "boot"},
+		Pod: Pod{Namespace: podNS, Name: "tailnet-provider-0", UID: testPodUID, Node: nodeName, BootID: "boot"},
 		OpenDevice: func(string) (datapath.PacketDevice, error) {
 			return &packetDevice{closed: make(chan struct{})}, nil
 		},
@@ -148,7 +149,7 @@ func (h *externalHarness) starts() []EngineParams {
 func (h *externalHarness) report() (*galacticv1alpha1.ExternalTailnetReport, error) {
 	var r galacticv1alpha1.ExternalTailnetReport
 	err := h.c.Get(context.Background(), client.ObjectKey{Namespace: podNS,
-		Name: ReportName("pod-uid", string(h.svc.UID))}, &r)
+		Name: ReportName(testPodUID, string(h.svc.UID))}, &r)
 	return &r, err
 }
 
@@ -197,7 +198,7 @@ func TestExternalRegisters(t *testing.T) {
 		t.Errorf("routes approved %v, primary %v before the tailnet approved them", r.Spec.RoutesApproved,
 			r.Spec.Primary)
 	}
-	if r.Spec.PodUID != "pod-uid" || r.Spec.ServiceRef.UID != string(h.svc.UID) ||
+	if r.Spec.PodUID != testPodUID || r.Spec.ServiceRef.UID != string(h.svc.UID) ||
 		r.Spec.InstanceRef.Name != h.p.inst.Name || r.Spec.Rejection != "" {
 		t.Errorf("report spec %+v", r.Spec)
 	}
