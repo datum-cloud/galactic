@@ -51,6 +51,7 @@ func addKnownTypes(s *runtime.Scheme) error {
 		&Tailnet{}, &TailnetList{},
 		&TailnetDevice{}, &TailnetDeviceList{},
 		&TailnetAuthKey{}, &TailnetAuthKeyList{},
+		&ExternalTailnet{}, &ExternalTailnetList{},
 	)
 	metav1.AddToGroupVersion(s, GroupVersion)
 	return nil

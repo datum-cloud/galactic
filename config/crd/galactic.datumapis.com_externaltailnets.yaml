@@ -1,0 +1,342 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: externaltailnets.galactic.datumapis.com
+spec:
+  group: galactic.datumapis.com
+  names:
+    categories:
+      - galactic
+    kind: ExternalTailnet
+    listKind: ExternalTailnetList
+    plural: externaltailnets
+    singular: externaltailnet
+  scope: Namespaced
+  versions:
+    - additionalPrinterColumns:
+        - jsonPath: .spec.vpcRef.name
+          name: VPC
+          type: string
+        - jsonPath: .spec.addressMode
+          name: Mode
+          type: string
+        - jsonPath: .status.conditions[?(@.type=="Ready")].status
+          name: Ready
+          type: string
+        - jsonPath: .metadata.creationTimestamp
+          name: Age
+          type: date
+      name: v1alpha1
+      schema:
+        openAPIV3Schema:
+          description: |-
+            ExternalTailnet links one gVPC to a tailnet the customer already runs on
+            Tailscale's service. tailnet-provider instances in external mode join the
+            tailnet as ephemeral tagged subnet routers, so tailnet devices and gVPC
+            workloads reach each other by their real addresses. The platform writes
+            the spec; galactic derives the link's EdgeService from it.
+          properties:
+            apiVersion:
+              description: |-
+                APIVersion defines the versioned schema of this representation of an object.
+                Servers should convert recognized schemas to the latest internal value, and
+                may reject unrecognized values.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+              type: string
+            kind:
+              description: |-
+                Kind is a string value representing the REST resource this object represents.
+                Servers may infer this from the endpoint the client submits requests to.
+                Cannot be updated.
+                In CamelCase.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+              type: string
+            metadata:
+              type: object
+            spec:
+              description: |-
+                ExternalTailnetSpec links one gVPC to a tailnet the customer runs on
+                Tailscale's service.
+              properties:
+                addressMode:
+                  default: Routed
+                  description: |-
+                    AddressMode is how tailnet device addresses appear in the gVPC. Only
+                    Routed is accepted: the tailnet prefix is routed into the gVPC
+                    unchanged.
+                  enum:
+                    - Routed
+                    - Translated
+                  type: string
+                  x-kubernetes-validations:
+                    - message: addressMode must be Routed
+                      rule: self == 'Routed'
+                advertisedPrefixes:
+                  description: |-
+                    AdvertisedPrefixes are the gVPC prefixes advertised into the tailnet
+                    as subnet routes: masked IPv6 CIDRs in canonical form, outside the
+                    tailnet prefix fd7a:115c:a1e0::/48.
+                  items:
+                    maxLength: 43
+                    type: string
+                  maxItems: 16
+                  minItems: 1
+                  type: array
+                  x-kubernetes-list-type: set
+                  x-kubernetes-validations:
+                    - message: each advertised prefix must be a masked IPv6 CIDR in canonical form
+                      rule: self.all(p, isCIDR(p) && cidr(p).ip().family() == 6 && cidr(p) == cidr(p).masked() && string(cidr(p)) == p)
+                    - message: advertised prefixes must not overlap the tailnet prefix fd7a:115c:a1e0::/48
+                      rule: self.all(p, !isCIDR(p) || cidr(p).ip().family() != 6 || (!cidr('fd7a:115c:a1e0::/48').containsCIDR(cidr(p)) && !cidr(p).containsCIDR(cidr('fd7a:115c:a1e0::/48'))))
+                authKeySecretRef:
+                  description: |-
+                    AuthKeySecretRef names the Secret key, in the ExternalTailnet's
+                    namespace, holding a reusable, pre-authorized, tagged Tailscale auth
+                    key. Provider instances register with it as ephemeral nodes.
+                  properties:
+                    key:
+                      description: Key is the key in the Secret's data that holds the value.
+                      maxLength: 253
+                      minLength: 1
+                      pattern: ^[-._a-zA-Z0-9]+$
+                      type: string
+                    name:
+                      description: Name is the Secret's name.
+                      maxLength: 253
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                      type: string
+                  required:
+                    - key
+                    - name
+                  type: object
+                controlURL:
+                  default: https://controlplane.tailscale.com
+                  description: |-
+                    ControlURL is the tailnet's coordination server. Only Tailscale's
+                    service, https://controlplane.tailscale.com, is accepted.
+                  maxLength: 2048
+                  type: string
+                  x-kubernetes-validations:
+                    - message: controlURL must be https://controlplane.tailscale.com
+                      rule: self == 'https://controlplane.tailscale.com'
+                tags:
+                  description: |-
+                    Tags are the ACL tags the provider's nodes request, such as
+                    tag:datum-prod. The auth key must carry them.
+                  items:
+                    maxLength: 64
+                    pattern: ^tag:[a-zA-Z][-a-zA-Z0-9]*$
+                    type: string
+                  maxItems: 16
+                  minItems: 1
+                  type: array
+                  x-kubernetes-list-type: set
+                trafficPolicy:
+                  description: |-
+                    TrafficPolicy names the TrafficPolicy, in the ExternalTailnet's
+                    namespace, for each direction of its EdgeService. Ingress is traffic
+                    from the gVPC to the tailnet; egress is traffic the tailnet sends
+                    into the gVPC. An omitted reference denies everything in that
+                    direction.
+                  properties:
+                    egressPolicyRef:
+                      description: EgressPolicyRef is the policy for traffic the workload sends.
+                      properties:
+                        name:
+                          description: Name is the TrafficPolicy's name.
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                      required:
+                        - name
+                      type: object
+                    ingressPolicyRef:
+                      description: IngressPolicyRef is the policy for traffic delivered to the workload.
+                      properties:
+                        name:
+                          description: Name is the TrafficPolicy's name.
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                      required:
+                        - name
+                      type: object
+                  type: object
+                vpcRef:
+                  description: |-
+                    VPCRef is the gVPC the tailnet is linked to. The VPC is in the
+                    ExternalTailnet's namespace.
+                  properties:
+                    name:
+                      description: Name is the VPC's name.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    uid:
+                      description: UID is the VPC's metadata.uid.
+                      maxLength: 36
+                      minLength: 1
+                      type: string
+                  required:
+                    - name
+                    - uid
+                  type: object
+              required:
+                - advertisedPrefixes
+                - authKeySecretRef
+                - tags
+                - vpcRef
+              type: object
+              x-kubernetes-validations:
+                - message: vpcRef is immutable
+                  rule: self.vpcRef == oldSelf.vpcRef
+                - message: addressMode is immutable
+                  rule: '(has(self.addressMode) ? self.addressMode : ''Routed'') == (has(oldSelf.addressMode) ? oldSelf.addressMode : ''Routed'')'
+            status:
+              description: |-
+                ExternalTailnetStatus reports the link's state. The external tailnet
+                reconciler writes it.
+              properties:
+                conditions:
+                  description: |-
+                    Conditions describe the link's state: Registered, RoutesApproved,
+                    RouteAccepted and Ready.
+                  items:
+                    description: Condition contains details for one aspect of the current state of this API Resource.
+                    properties:
+                      lastTransitionTime:
+                        description: |-
+                          lastTransitionTime is the last time the condition transitioned from one status to another.
+                          This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                        format: date-time
+                        type: string
+                      message:
+                        description: |-
+                          message is a human readable message indicating details about the transition.
+                          This may be an empty string.
+                        maxLength: 32768
+                        type: string
+                      observedGeneration:
+                        description: |-
+                          observedGeneration represents the .metadata.generation that the condition was set based upon.
+                          For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                          with respect to the current state of the instance.
+                        format: int64
+                        minimum: 0
+                        type: integer
+                      reason:
+                        description: |-
+                          reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                          Producers of specific condition types may define expected values and meanings for this field,
+                          and whether the values are considered a guaranteed API.
+                          The value should be a CamelCase string.
+                          This field may not be empty.
+                        maxLength: 1024
+                        minLength: 1
+                        pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                        type: string
+                      status:
+                        description: status of the condition, one of True, False, Unknown.
+                        enum:
+                          - "True"
+                          - "False"
+                          - Unknown
+                        type: string
+                      type:
+                        description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                        maxLength: 316
+                        pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                        type: string
+                    required:
+                      - lastTransitionTime
+                      - message
+                      - reason
+                      - status
+                      - type
+                    type: object
+                  maxItems: 8
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - type
+                  x-kubernetes-list-type: map
+                instances:
+                  description: Instances lists each provider instance serving the link.
+                  items:
+                    description: |-
+                      ExternalTailnetInstanceStatus is one provider instance's state in the
+                      tailnet, as the reconciler aggregated it.
+                    properties:
+                      name:
+                        description: Name is the instance's EdgeInstance name.
+                        maxLength: 253
+                        minLength: 1
+                        type: string
+                      node:
+                        description: Node is the Kubernetes node the instance runs on.
+                        maxLength: 253
+                        type: string
+                      primary:
+                        description: |-
+                          Primary is true while the tailnet has made the instance the primary
+                          subnet router for every advertised prefix.
+                        type: boolean
+                      registered:
+                        description: Registered is true while the instance is a node of the tailnet.
+                        type: boolean
+                      routeHolder:
+                        description: |-
+                          RouteHolder is true while Edge core has accepted the instance's claim
+                          on the EdgeRoute for the tailnet prefix.
+                        type: boolean
+                      routesApproved:
+                        description: |-
+                          RoutesApproved is true while the tailnet has approved every
+                          advertised prefix for the instance.
+                        type: boolean
+                      tailnetAddresses:
+                        description: |-
+                          TailnetAddresses are the addresses the tailnet gave the instance's
+                          node. They change each time the instance registers.
+                        items:
+                          maxLength: 39
+                          type: string
+                        maxItems: 4
+                        type: array
+                        x-kubernetes-list-type: set
+                        x-kubernetes-validations:
+                          - message: each tailnet address must be an IP address
+                            rule: self.all(a, isIP(a))
+                    required:
+                      - name
+                    type: object
+                  maxItems: 64
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - name
+                  x-kubernetes-list-type: map
+                observedGeneration:
+                  description: ObservedGeneration is the generation Conditions describe.
+                  format: int64
+                  type: integer
+                tailnetPrefix:
+                  description: |-
+                    TailnetPrefix is the tailnet's IPv6 prefix, routed into the gVPC:
+                    fd7a:115c:a1e0::/48 on Tailscale's service.
+                  maxLength: 43
+                  type: string
+                  x-kubernetes-validations:
+                    - message: tailnetPrefix must be a masked IPv6 CIDR
+                      rule: isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self) == cidr(self).masked()
+              type: object
+          required:
+            - spec
+          type: object
+      served: true
+      storage: true
+      subresources:
+        status: {}
