@@ -82,6 +82,20 @@ const (
 	// ExternalTailnetReasonNotReady: at least one of the other conditions
 	// is not True. The message names it.
 	ExternalTailnetReasonNotReady = "NotReady"
+	// ExternalTailnetReasonPrefixOutsideVPC: an advertised prefix is not
+	// inside any IPv6 network of the gVPC, so the reconciler refuses the
+	// link and issues no EdgeService. Set on Ready.
+	ExternalTailnetReasonPrefixOutsideVPC = "PrefixOutsideVPC"
+	// ExternalTailnetReasonVPCNotFound: the gVPC vpcRef names does not
+	// exist, has another UID, or has no IPv6 network. Set on Ready.
+	ExternalTailnetReasonVPCNotFound = "VPCNotFound"
+	// ExternalTailnetReasonServiceNameTaken: an EdgeService the reconciler
+	// does not control holds the link's derived EdgeService name. The
+	// reconciler leaves it unchanged. Set on Ready.
+	ExternalTailnetReasonServiceNameTaken = "ServiceNameTaken"
+	// ExternalTailnetReasonNoClientPool: no /120 of the gVPC's first IPv6
+	// network is free for the EdgeService's client pool. Set on Ready.
+	ExternalTailnetReasonNoClientPool = "NoClientPool"
 )
 
 // ExternalTailnetSecretKeyReference names one key of a Secret in the

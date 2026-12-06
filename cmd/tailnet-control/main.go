@@ -5,7 +5,9 @@
 // Command tailnet-control is the tailnet coordination server. "serve"
 // speaks the Tailscale control protocol to devices and tailnet provider
 // pods, registers devices as TailnetDevices, and issues each Tailnet's
-// EdgeService. One replica serves at a time, the leader; it serves its
+// EdgeService. With --external-provider it also reconciles each
+// ExternalTailnet into an EdgeService and an auth key copy for that
+// provider. One replica serves at a time, the leader; it serves its
 // metrics at /metrics on --metrics-listen. "generate-key" prints a new
 // Noise private key for --control-key-file.
 package main
@@ -44,6 +46,7 @@ import (
 	"go.datum.net/galactic/internal/edge/admission"
 	"go.datum.net/galactic/internal/edge/tailnet"
 	"go.datum.net/galactic/internal/edge/tailnet/control"
+	"go.datum.net/galactic/internal/edge/tailnet/external"
 	"go.datum.net/galactic/internal/logging"
 	"go.datum.net/galactic/internal/metadata"
 )
@@ -73,6 +76,7 @@ func newRootCommand() *cobra.Command {
 type serveOptions struct {
 	listen, metricsListen, healthListen, certFile, keyFile, controlKeyFile string
 	provider, providerNamespace, providerSA, audience, namespace           string
+	externalProvider, externalProviderNamespace                            string
 	minCapabilityVersion                                                   int
 	leaderElect                                                            bool
 	slots                                                                  slotOptions
@@ -152,6 +156,10 @@ func newServeCommand() *cobra.Command {
 		"Namespace of the provider's EdgeInstances and EdgeRoutes (required)")
 	f.StringVar(&o.providerSA, "provider-service-account", "",
 		"namespace/name of the ServiceAccount the provider pods run as (required)")
+	f.StringVar(&o.externalProvider, "external-provider", "",
+		"EdgeProvider the ExternalTailnets' EdgeServices grant; empty leaves ExternalTailnets unreconciled")
+	f.StringVar(&o.externalProviderNamespace, "external-provider-namespace", "",
+		"Namespace of the external provider's instances, reports and auth key copies")
 	f.StringVar(&o.audience, "audience", control.DefaultAudience, "Audience of the provider pods' tokens")
 	f.IntVar(&o.minCapabilityVersion, "min-capability-version", int(control.DefaultMinCapabilityVersion),
 		"Oldest Tailscale client capability version served")
@@ -172,6 +180,9 @@ func serve(ctx context.Context, o *serveOptions) error {
 	}
 	if (o.certFile == "") != (o.keyFile == "") {
 		return errors.New("--tls-cert and --tls-key are set together")
+	}
+	if (o.externalProvider == "") != (o.externalProviderNamespace == "") {
+		return errors.New("--external-provider and --external-provider-namespace are set together")
 	}
 	slots, err := o.slots.config(o.provider)
 	if err != nil {
@@ -224,6 +235,13 @@ func serve(ctx context.Context, o *serveOptions) error {
 	}
 	if err := srv.Setup(ctx, mgr); err != nil {
 		return err
+	}
+	if o.externalProvider != "" {
+		// Controllers run on the leader only, as the control server does.
+		if err := (&external.Reconciler{Client: direct, Reader: mgr.GetClient(), Provider: o.externalProvider,
+			ProviderNamespace: o.externalProviderNamespace}).SetupWithManager(mgr); err != nil {
+			return err
+		}
 	}
 	cs := &controlServer{listen: o.listen, handler: srv.Handler()}
 	if o.certFile != "" {

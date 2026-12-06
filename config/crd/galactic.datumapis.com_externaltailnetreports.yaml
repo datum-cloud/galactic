@@ -1,0 +1,163 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: externaltailnetreports.galactic.datumapis.com
+spec:
+  group: galactic.datumapis.com
+  names:
+    categories:
+      - galactic
+    kind: ExternalTailnetReport
+    listKind: ExternalTailnetReportList
+    plural: externaltailnetreports
+    singular: externaltailnetreport
+  scope: Namespaced
+  versions:
+    - additionalPrinterColumns:
+        - jsonPath: .spec.instanceRef.name
+          name: Instance
+          type: string
+        - jsonPath: .spec.serviceRef.name
+          name: Service
+          type: string
+        - jsonPath: .spec.registered
+          name: Registered
+          type: boolean
+        - jsonPath: .spec.primary
+          name: Primary
+          type: boolean
+        - jsonPath: .metadata.creationTimestamp
+          name: Age
+          type: date
+      name: v1alpha1
+      schema:
+        openAPIV3Schema:
+          description: |-
+            ExternalTailnetReport is one provider instance's report on one
+            ExternalTailnet EdgeService it serves. It lives in the provider's
+            namespace and is named etr-<podUID>-<serviceUID>. The instance writes it;
+            the external tailnet reconciler in tailnet-control aggregates the reports
+            into ExternalTailnet.status. It has no status.
+          properties:
+            apiVersion:
+              description: |-
+                APIVersion defines the versioned schema of this representation of an object.
+                Servers should convert recognized schemas to the latest internal value, and
+                may reject unrecognized values.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+              type: string
+            kind:
+              description: |-
+                Kind is a string value representing the REST resource this object represents.
+                Servers may infer this from the endpoint the client submits requests to.
+                Cannot be updated.
+                In CamelCase.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+              type: string
+            metadata:
+              type: object
+            spec:
+              description: |-
+                ExternalTailnetReportSpec is one provider instance's state in the tailnet
+                of one ExternalTailnet EdgeService, as the instance sees it in its own
+                netmap.
+              properties:
+                instanceRef:
+                  description: |-
+                    InstanceRef is the reporting pod's EdgeInstance, in the report's
+                    namespace.
+                  properties:
+                    name:
+                      description: Name is the EdgeInstance's name.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                  required:
+                    - name
+                  type: object
+                nodeID:
+                  description: NodeID is the instance's node ID in the tailnet.
+                  maxLength: 64
+                  type: string
+                podUID:
+                  description: PodUID is the reporting provider pod's metadata.uid.
+                  maxLength: 36
+                  minLength: 1
+                  type: string
+                primary:
+                  description: |-
+                    Primary is true while the tailnet has made the instance the primary
+                    subnet router for every advertised prefix.
+                  type: boolean
+                registered:
+                  description: Registered is true while the instance is a node of the tailnet.
+                  type: boolean
+                rejection:
+                  description: |-
+                    Rejection is why the tailnet last refused the instance's
+                    registration, while it is not registered.
+                  enum:
+                    - CredentialsRejected
+                    - AuthKeyNotFound
+                  type: string
+                routesApproved:
+                  description: |-
+                    RoutesApproved is true while the tailnet has approved every
+                    advertised prefix for the instance.
+                  type: boolean
+                serviceRef:
+                  description: ServiceRef is the ExternalTailnet EdgeService the instance serves.
+                  properties:
+                    name:
+                      description: Name is the EdgeService's name.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    namespace:
+                      description: Namespace is the EdgeService's namespace, its VPC's namespace.
+                      maxLength: 63
+                      minLength: 1
+                      type: string
+                    uid:
+                      description: UID is the EdgeService's metadata.uid.
+                      maxLength: 36
+                      minLength: 1
+                      type: string
+                  required:
+                    - name
+                    - namespace
+                    - uid
+                  type: object
+                tailnetAddresses:
+                  description: |-
+                    TailnetAddresses are the addresses the tailnet gave the instance's
+                    node.
+                  items:
+                    maxLength: 39
+                    type: string
+                  maxItems: 4
+                  type: array
+                  x-kubernetes-list-type: set
+                  x-kubernetes-validations:
+                    - message: each tailnet address must be an IP address
+                      rule: self.all(a, isIP(a))
+              required:
+                - instanceRef
+                - podUID
+                - serviceRef
+              type: object
+              x-kubernetes-validations:
+                - message: podUID is immutable
+                  rule: self.podUID == oldSelf.podUID
+                - message: instanceRef is immutable
+                  rule: self.instanceRef == oldSelf.instanceRef
+                - message: serviceRef is immutable
+                  rule: self.serviceRef == oldSelf.serviceRef
+          required:
+            - spec
+          type: object
+      served: true
+      storage: true
+      subresources: {}

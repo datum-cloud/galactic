@@ -90,6 +90,10 @@ func TestServeFlags(t *testing.T) {
 		"no lease namespace":  {provider: "p", providerNamespace: "p", providerSA: sa, leaderElect: true},
 		"half a TLS key pair": {provider: "p", providerNamespace: "p", providerSA: sa, certFile: "c"},
 		"missing control key": {provider: "p", providerNamespace: "p", providerSA: sa, controlKeyFile: "/nonexistent"},
+		"external provider without its namespace": {provider: "p", providerNamespace: "p", providerSA: sa,
+			externalProvider: "x"},
+		"external namespace without its provider": {provider: "p", providerNamespace: "p", providerSA: sa,
+			externalProviderNamespace: "x"},
 	} {
 		if err := serve(t.Context(), o); err == nil {
 			t.Errorf("%s: serve started", name)

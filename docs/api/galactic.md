@@ -32,6 +32,7 @@ docs/enhancements/networking/galactic-edge).
 - [EdgeRouteIndex](#edgerouteindex)
 - [EdgeService](#edgeservice)
 - [ExternalTailnet](#externaltailnet)
+- [ExternalTailnetReport](#externaltailnetreport)
 - [MASQUEAuthorizedKey](#masqueauthorizedkey)
 - [MASQUEEndpoint](#masqueendpoint)
 - [Tailnet](#tailnet)
@@ -266,6 +267,7 @@ EdgeInstanceReference names an EdgeInstance in the attachment's namespace.
 
 _Appears in:_
 - [EdgeAttachmentSpec](#edgeattachmentspec)
+- [ExternalTailnetReportSpec](#externaltailnetreportspec)
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
@@ -824,6 +826,7 @@ recreated under the same name does not inherit it.
 
 _Appears in:_
 - [EdgeAttachmentSpec](#edgeattachmentspec)
+- [ExternalTailnetReportSpec](#externaltailnetreportspec)
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
@@ -981,6 +984,75 @@ _Appears in:_
 | `routesApproved` _boolean_ | RoutesApproved is true while the tailnet has approved every<br />advertised prefix for the instance. |  |  |
 | `primary` _boolean_ | Primary is true while the tailnet has made the instance the primary<br />subnet router for every advertised prefix. |  |  |
 | `routeHolder` _boolean_ | RouteHolder is true while Edge core has accepted the instance's claim<br />on the EdgeRoute for the tailnet prefix. |  |  |
+
+
+#### ExternalTailnetReport
+
+
+
+ExternalTailnetReport is one provider instance's report on one
+ExternalTailnet EdgeService it serves. It lives in the provider's
+namespace and is named etr-<podUID>-<serviceUID>. The instance writes it;
+the external tailnet reconciler in tailnet-control aggregates the reports
+into ExternalTailnet.status. It has no status.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `galactic.datumapis.com/v1alpha1` | | |
+| `kind` _string_ | `ExternalTailnetReport` | | |
+| `kind` _string_ | Kind is a string value representing the REST resource this object represents.<br />Servers may infer this from the endpoint the client submits requests to.<br />Cannot be updated.<br />In CamelCase.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds |  |  |
+| `apiVersion` _string_ | APIVersion defines the versioned schema of this representation of an object.<br />Servers should convert recognized schemas to the latest internal value, and<br />may reject unrecognized values.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources |  |  |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[ExternalTailnetReportSpec](#externaltailnetreportspec)_ |  |  |  |
+
+
+#### ExternalTailnetReportRejection
+
+_Underlying type:_ _string_
+
+ExternalTailnetReportRejection is why the tailnet refused an instance's
+registration.
+
+_Validation:_
+- Enum: [CredentialsRejected AuthKeyNotFound]
+
+_Appears in:_
+- [ExternalTailnetReportSpec](#externaltailnetreportspec)
+
+| Field | Description |
+| --- | --- |
+| `CredentialsRejected` | ExternalTailnetReportCredentialsRejected: the tailnet refused the auth<br />key, because it expired, was revoked or lacks the requested tags.<br /> |
+| `AuthKeyNotFound` | ExternalTailnetReportAuthKeyNotFound: the instance found no auth key<br />copy to register with.<br /> |
+
+
+#### ExternalTailnetReportSpec
+
+
+
+ExternalTailnetReportSpec is one provider instance's state in the tailnet
+of one ExternalTailnet EdgeService, as the instance sees it in its own
+netmap.
+
+
+
+_Appears in:_
+- [ExternalTailnetReport](#externaltailnetreport)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `podUID` _string_ | PodUID is the reporting provider pod's metadata.uid. |  | MaxLength: 36 <br />MinLength: 1 <br /> |
+| `instanceRef` _[EdgeInstanceReference](#edgeinstancereference)_ | InstanceRef is the reporting pod's EdgeInstance, in the report's<br />namespace. |  |  |
+| `serviceRef` _[EdgeServiceReference](#edgeservicereference)_ | ServiceRef is the ExternalTailnet EdgeService the instance serves. |  |  |
+| `registered` _boolean_ | Registered is true while the instance is a node of the tailnet. |  |  |
+| `rejection` _[ExternalTailnetReportRejection](#externaltailnetreportrejection)_ | Rejection is why the tailnet last refused the instance's<br />registration, while it is not registered. |  | Enum: [CredentialsRejected AuthKeyNotFound] <br /> |
+| `nodeID` _string_ | NodeID is the instance's node ID in the tailnet. |  | MaxLength: 64 <br /> |
+| `tailnetAddresses` _string array_ | TailnetAddresses are the addresses the tailnet gave the instance's<br />node. |  | MaxItems: 4 <br />items:MaxLength: 39 <br /> |
+| `routesApproved` _boolean_ | RoutesApproved is true while the tailnet has approved every<br />advertised prefix for the instance. |  |  |
+| `primary` _boolean_ | Primary is true while the tailnet has made the instance the primary<br />subnet router for every advertised prefix. |  |  |
 
 
 #### ExternalTailnetSecretKeyReference
