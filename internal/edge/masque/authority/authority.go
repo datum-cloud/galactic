@@ -590,20 +590,22 @@ func (a *Authority) issue(ctx context.Context, id admission.Identity, r *Record,
 		return Grant{}, unavailable(outcomeWriteFailed,
 			fmt.Errorf("%w: create EdgeService %s/%s: %w", ErrUnavailable, s.Namespace, s.Name, err))
 	}
+	auth = receipt(s)
+	s.Annotations[AnnotationAuthorization] = auth
+	if err := a.Client.Update(ctx, s); err != nil {
+		return Grant{}, unavailable(outcomeWriteFailed, fmt.Errorf("%w: bind authorization receipt: %w", ErrUnavailable, err))
+	}
 	// A service created since the check above, for ranges this one shares,
-	// is seen now, and this one gives way. Two created at once may both
-	// give way, which is safe: each caller retries.
+	// is seen now, and this one gives way. The receipt is bound first, so core
+	// has no time to change the service between its create and that update.
+	// Two created at once may both give way, which is safe: each caller
+	// retries.
 	if err := a.exclusive(ctx, r, e); err != nil {
 		if rerr := a.retire(ctx, s, retireRangesInUse, ""); rerr != nil {
 			a.log().Warn("could not retire an authorization whose ranges are in use", "serviceName", s.Name,
 				"error", rerr)
 		}
 		return Grant{}, err
-	}
-	auth = receipt(s)
-	s.Annotations[AnnotationAuthorization] = auth
-	if err := a.Client.Update(ctx, s); err != nil {
-		return Grant{}, unavailable(outcomeWriteFailed, fmt.Errorf("%w: bind authorization receipt: %w", ErrUnavailable, err))
 	}
 	if err := a.unchanged(ctx, s, r); err != nil {
 		return Grant{}, err
