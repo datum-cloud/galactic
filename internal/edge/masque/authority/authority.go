@@ -493,6 +493,34 @@ func (a *Authority) allocation(ctx context.Context, r *Record) (Entry, error) {
 	return e, nil
 }
 
+// bind writes s's receipt, which makes the just-created s an authorization a
+// retry of its call may be granted, and returns it. The range check between
+// s's create and this write gives core time to change s, so a conflict is
+// retried from a fresh read. It is only called for a service that passed
+// that check: one that lost it never has a receipt, even if retiring it
+// failed.
+func (a *Authority) bind(ctx context.Context, s *galacticv1alpha1.EdgeService) (string, error) {
+	for range conflictRetries {
+		auth := receipt(s)
+		s.Annotations[AnnotationAuthorization] = auth
+		err := a.Client.Update(ctx, s)
+		if err == nil {
+			return auth, nil
+		}
+		if !apierrors.IsConflict(err) {
+			return "", unavailable(outcomeWriteFailed,
+				fmt.Errorf("%w: bind authorization receipt: %w", ErrUnavailable, err))
+		}
+		uid := s.UID
+		if err := a.Client.Get(ctx, client.ObjectKeyFromObject(s), s); err != nil || s.UID != uid || retired(s) {
+			return "", unavailable(outcomeServiceReadFailed, fmt.Errorf(
+				"%w: EdgeService %s/%s changed before its receipt was bound: %w", ErrUnavailable, s.Namespace, s.Name, err))
+		}
+	}
+	return "", unavailable(outcomeWriteFailed,
+		fmt.Errorf("%w: EdgeService %s/%s kept changing", ErrUnavailable, s.Namespace, s.Name))
+}
+
 // exclusive refuses to issue for r while another EdgeService of r's VPC
 // still carries a range overlapping e's. Assigned ranges are free for a new
 // key as soon as the key that held them is disabled, deleted or given other
@@ -590,21 +618,18 @@ func (a *Authority) issue(ctx context.Context, id admission.Identity, r *Record,
 		return Grant{}, unavailable(outcomeWriteFailed,
 			fmt.Errorf("%w: create EdgeService %s/%s: %w", ErrUnavailable, s.Namespace, s.Name, err))
 	}
-	auth = receipt(s)
-	s.Annotations[AnnotationAuthorization] = auth
-	if err := a.Client.Update(ctx, s); err != nil {
-		return Grant{}, unavailable(outcomeWriteFailed, fmt.Errorf("%w: bind authorization receipt: %w", ErrUnavailable, err))
-	}
 	// A service created since the check above, for ranges this one shares,
-	// is seen now, and this one gives way. The receipt is bound first, so core
-	// has no time to change the service between its create and that update.
-	// Two created at once may both give way, which is safe: each caller
-	// retries.
+	// is seen now, and this one gives way. Two created at once may both
+	// give way, which is safe: each caller retries.
 	if err := a.exclusive(ctx, r, e); err != nil {
 		if rerr := a.retire(ctx, s, retireRangesInUse, ""); rerr != nil {
 			a.log().Warn("could not retire an authorization whose ranges are in use", "serviceName", s.Name,
 				"error", rerr)
 		}
+		return Grant{}, err
+	}
+	auth, err := a.bind(ctx, s)
+	if err != nil {
 		return Grant{}, err
 	}
 	if err := a.unchanged(ctx, s, r); err != nil {
