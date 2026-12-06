@@ -937,7 +937,7 @@ _Appears in:_
 
 #### ICMPMatch
 
-_Underlying type:_ _[struct{Type int32 "json:\"type\""; Code *int32 "json:\"code,omitempty\""}](#struct{type-int32-"json:\"type\"";-code-*int32-"json:\"code,omitempty\""})_
+
 
 ICMPMatch matches an ICMP or ICMPv6 message type, and optionally its code.
 
@@ -946,6 +946,10 @@ ICMPMatch matches an ICMP or ICMPv6 message type, and optionally its code.
 _Appears in:_
 - [TrafficRuleMatch](#trafficrulematch)
 
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `type` _integer_ | Type is the ICMP or ICMPv6 message type. |  | Maximum: 255 <br />Minimum: 0 <br /> |
+| `code` _integer_ | Code is the message code. Omitted, any code matches. |  | Maximum: 255 <br />Minimum: 0 <br /> |
 
 
 #### IPFamily
@@ -1243,7 +1247,7 @@ _Appears in:_
 
 #### PortRange
 
-_Underlying type:_ _[struct{Start int32 "json:\"start\""; End int32 "json:\"end\""}](#struct{start-int32-"json:\"start\"";-end-int32-"json:\"end\""})_
+
 
 PortRange is an inclusive range of transport ports. A single port has equal
 endpoints. Port 0 is representable so a rule can match it.
@@ -1253,6 +1257,10 @@ endpoints. Port 0 is representable so a rule can match it.
 _Appears in:_
 - [TrafficRuleMatch](#trafficrulematch)
 
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `start` _integer_ | Start is the first port in the range. |  | Maximum: 65535 <br />Minimum: 0 <br /> |
+| `end` _integer_ | End is the last port in the range. |  | Maximum: 65535 <br />Minimum: 0 <br /> |
 
 
 #### Protocol
