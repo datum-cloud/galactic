@@ -45,12 +45,34 @@ type Peer struct {
 // server refusing the auth key: one that is unknown, expired or revoked.
 var ErrCredentialsRejected = errors.New("control server rejected the credentials")
 
-// upBackendError is how tsnet.Server.Up reports an error the control
-// server sent while the engine was logging in. With an auth key and no
-// interactive login, the register response's error, which refuses the
-// key, is the only one it reports this way. The client keeps the error
-// only as text, so this prefix is all there is to match.
+// upBackendError is how tsnet.Server.Up reports an error the client
+// shows the user while the engine is logging in. The client keeps the
+// error only as text, so its message is all there is to classify. In
+// tailscale.com v1.102.5 three errors arrive this way: the register
+// response's error, which refuses the key; a rate-limited registration;
+// and a tailnet that requires the logging the engine turns off. Only the
+// first is a rejected credential.
 const upBackendError = "tsnet.Up: backend: "
+
+// notCredentialErrors are the starts of the backend messages that are not
+// a refusal of the key.
+var notCredentialErrors = []string{
+	// control/controlclient: an HTTP 429 to the register request. The
+	// client retries after the delay it names.
+	"node registration rate limited",
+	// ipn/ipnlocal: the tailnet has network flow logs on, and the engine
+	// runs with no logs, so the client stops.
+	"tailnet requires logging to be enabled",
+}
+
+// classifyUpError maps tsnet.Server.Up's error to StartEngine's.
+func classifyUpError(err error) error {
+	msg, ok := strings.CutPrefix(err.Error(), upBackendError)
+	if !ok || slices.ContainsFunc(notCredentialErrors, func(p string) bool { return strings.HasPrefix(msg, p) }) {
+		return fmt.Errorf("start engine: %w", err)
+	}
+	return fmt.Errorf("start engine: %w: %s", ErrCredentialsRejected, msg)
+}
 
 // EngineConfig configures one attachment's engine.
 type EngineConfig struct {
@@ -111,10 +133,7 @@ func StartEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	e := &Engine{srv: srv, tun: cfg.TUN}
 	if _, err := srv.Up(ctx); err != nil {
 		_ = srv.Close()
-		if msg, ok := strings.CutPrefix(err.Error(), upBackendError); ok {
-			return nil, fmt.Errorf("start engine: %w: %s", ErrCredentialsRejected, msg)
-		}
-		return nil, fmt.Errorf("start engine: %w", err)
+		return nil, classifyUpError(err)
 	}
 	if err := e.SetRoutes(ctx, cfg.Routes); err != nil {
 		_ = srv.Close()

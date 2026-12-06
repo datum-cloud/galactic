@@ -32,7 +32,7 @@ import (
 // every node Tailscale-range addresses, requires an auth key, and grants the
 // tags a node requests. testcontrol does not approve routes or choose a
 // primary router, which Tailscale's control server does, so customerControl
-// adds both. The result is recorded in docs/edge/external-tailnet.md.
+// adds both. The result is recorded in docs/edge/external-tailnet-routing.md.
 
 // Synthetic values: the gVPC prefix an engine advertises, a workload in it,
 // the tag the engines' auth key carries and the keys themselves.
@@ -373,7 +373,7 @@ func TestExternalPrimaryFailover(t *testing.T) {
 // error that wraps ErrCredentialsRejected. The client receives either
 // refusal the same way, as the register response's error, so the expired
 // case is a key the server no longer accepts. A control server that cannot
-// be reached is not a rejection.
+// be reached, or that rate-limits registration, is not a rejection.
 func TestExternalRejectedCredentials(t *testing.T) {
 	for _, tc := range []struct {
 		name, accepts, presents string
@@ -392,6 +392,20 @@ func TestExternalRejectedCredentials(t *testing.T) {
 		})
 	}
 
+	t.Run("rate-limited registration", func(t *testing.T) {
+		c := newCustomerControl(t, validKey)
+		c.srv.MaybeRateLimitRegister = func() (bool, string, string) { return true, "60", "slow down" }
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		_, _, err := c.startExternal(ctx, "router-a", validKey, gvpcPrefix)
+		if err == nil {
+			t.Fatal("StartEngine succeeded while registration was rate limited")
+		}
+		if errors.Is(err, ErrCredentialsRejected) {
+			t.Fatalf("StartEngine error = %v, classified as rejected credentials", err)
+		}
+	})
+
 	t.Run("unreachable control server", func(t *testing.T) {
 		c := newCustomerControl(t, validKey)
 		c.srv.HTTPTestServer.Close()
@@ -405,4 +419,22 @@ func TestExternalRejectedCredentials(t *testing.T) {
 			t.Fatalf("StartEngine error = %v, classified as rejected credentials", err)
 		}
 	})
+}
+
+// TestClassifyUpError: of the messages tsnet.Server.Up reports from the
+// backend, only a refusal of the key is rejected credentials.
+func TestClassifyUpError(t *testing.T) {
+	for _, tc := range []struct {
+		err      string
+		rejected bool
+	}{
+		{err: "tsnet.Up: backend: invalid key: unable to validate API key", rejected: true},
+		{err: "tsnet.Up: backend: node registration rate limited; will retry after 1m0s"},
+		{err: "tsnet.Up: backend: tailnet requires logging to be enabled. Remove --no-logs-no-support from tailscaled command line."},
+		{err: "tsnet.Up: context deadline exceeded"},
+	} {
+		if got := errors.Is(classifyUpError(errors.New(tc.err)), ErrCredentialsRejected); got != tc.rejected {
+			t.Errorf("classifyUpError(%q) rejected = %v, want %v", tc.err, got, tc.rejected)
+		}
+	}
 }

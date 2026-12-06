@@ -18,7 +18,7 @@ Results are for `tailscale.com` v1.102.5, the version pinned in `go.mod`, agains
 | Two engines advertise the same approved prefix                                               | Exactly one reports itself primary; the other lists that engine as the prefix's primary peer |
 | The primary engine stops                                                                     | The other engine's netmap reports it primary                                                 |
 | Registration with an unknown or expired key                                                  | `StartEngine` fails with an error wrapping `datapath.ErrCredentialsRejected`                 |
-| Control server unreachable                                                                   | `StartEngine` fails, and the error does not wrap `ErrCredentialsRejected`                    |
+| Control server unreachable, or registration rate limited                                     | `StartEngine` fails, and the error does not wrap `ErrCredentialsRejected`                    |
 
 ### No address is rewritten, and no setting is needed
 
@@ -36,9 +36,18 @@ Tailscale's default route selection is active-passive. It "selects the eligible 
 
 ### Rejected credentials
 
-The client receives any refusal of its auth key as the register response's error. `tsnet.Server.Up` returns it as text, `tsnet.Up: backend: <message>` ([`tsnet/tsnet.go`](https://github.com/tailscale/tailscale/blob/v1.102.5/tsnet/tsnet.go#L552-L553)), and drops the error's type. `StartEngine` maps that prefix to `ErrCredentialsRejected`. The client cannot tell an unknown key from an expired or revoked one, so neither can `StartEngine`. `testcontrol` accepts a single key, so the expired case in the tests is a key the server no longer accepts.
+The client receives any refusal of its auth key as the register response's error ([`control/controlclient/direct.go`](https://github.com/tailscale/tailscale/blob/v1.102.5/control/controlclient/direct.go#L883-L884)). `tsnet.Server.Up` returns it as text, `tsnet.Up: backend: <message>` ([`tsnet/tsnet.go`](https://github.com/tailscale/tailscale/blob/v1.102.5/tsnet/tsnet.go#L552-L553)), and drops the error's type. The client cannot tell an unknown key from an expired or revoked one, so neither can `StartEngine`. `testcontrol` accepts a single key, so the expired case in the tests is a key the server no longer accepts.
 
-`TestExternalRejectedCredentials` pins the prefix. If it fails after a `tailscale.com` upgrade, `tsnet` has changed how `Up` reports login errors.
+The classification is a heuristic on that text. In v1.102.5, two other errors arrive through the same path:
+
+- An HTTP 429 to the register request: "node registration rate limited; will retry after …" ([`control/controlclient/direct.go`](https://github.com/tailscale/tailscale/blob/v1.102.5/control/controlclient/direct.go#L857-L861)). The client retries on its own.
+- A tailnet that requires logging, described in the next section.
+
+`StartEngine` wraps `ErrCredentialsRejected` for every backend message except those two. `TestExternalRejectedCredentials` and `TestClassifyUpError` pin the behaviour. If either fails after a `tailscale.com` upgrade, the client has changed how it reports login errors.
+
+### Tailnets with network flow logs refuse the engine
+
+The engine turns off log uploads to Tailscale (`envknob.SetNoLogsNoSupport`). When a tailnet has network flow logs on, its netmap carries the data-plane audit log capability, and a client with no logs stops itself: it sets `WantRunning` to false and reports "tailnet requires logging to be enabled" ([`ipn/ipnlocal/local.go`](https://github.com/tailscale/tailscale/blob/v1.102.5/ipn/ipnlocal/local.go#L2005-L2020)). External mode therefore cannot join a customer tailnet that has network flow logs on unless the engine uploads logs. #1632 should report this case as its own condition, not as rejected credentials. The tests don't cover it, because the capability arrives in a netmap after registration, which `Up` does not reliably observe before it returns.
 
 ## Limits of Tailscale's service
 
