@@ -22,6 +22,9 @@ const (
 	errAdvertisedOverlap  = "must not overlap the tailnet prefix"
 	errAddressModeRouted  = "addressMode must be Routed"
 	errControlURL         = "controlURL must be https://controlplane.tailscale.com"
+	errVPCRefImmutable    = "vpcRef is immutable"
+	fieldTags             = "spec.tags"
+	fieldPrefixes         = "spec.advertisedPrefixes"
 )
 
 func externalTailnet(name string) *galacticv1alpha1.ExternalTailnet {
@@ -47,13 +50,16 @@ func TestExternalTailnetSchema(t *testing.T) {
 		prefixes[i] = fmt.Sprintf("2001:db8:120:%x::/64", i)
 	}
 	maxPrefixes := galacticv1alpha1.ExternalTailnetMaxAdvertisedPrefixes
+	advertise := func(p ...string) func(et) {
+		return func(n et) { n.Spec.AdvertisedPrefixes = p }
+	}
 	creates := []schemaCase[et]{
-		{"Valid", func(et) {}, ""},
+		{"ValidExternalTailnet", func(et) {}, ""},
 		{"ExplicitDefaults", func(n et) {
 			n.Spec.ControlURL = galacticv1alpha1.ExternalTailnetControlURL
 			n.Spec.AddressMode = galacticv1alpha1.ExternalTailnetRouted
 		}, ""},
-		{"TrafficPolicy", func(n et) {
+		{"BothPolicies", func(n et) {
 			n.Spec.TrafficPolicy = &galacticv1alpha1.TrafficPolicyBindingSpec{
 				IngressPolicyRef: &galacticv1alpha1.LocalPolicyReference{Name: "ingress"},
 				EgressPolicyRef:  &galacticv1alpha1.LocalPolicyReference{Name: "egress"},
@@ -63,31 +69,35 @@ func TestExternalTailnetSchema(t *testing.T) {
 		{"UnknownMode", func(n et) { n.Spec.AddressMode = "Masquerade" }, "spec.addressMode"},
 		{"ControlURLHeadscale", func(n et) { n.Spec.ControlURL = "https://headscale.example.com" }, errControlURL},
 		{"ControlURLHTTP", func(n et) { n.Spec.ControlURL = "http://controlplane.tailscale.com" }, errControlURL},
-		{"ControlURLTrailingSlash", func(n et) { n.Spec.ControlURL = galacticv1alpha1.ExternalTailnetControlURL + "/" }, errControlURL},
+		{"ControlURLTrailingSlash", func(n et) {
+			n.Spec.ControlURL = galacticv1alpha1.ExternalTailnetControlURL + "/"
+		}, errControlURL},
 		{"NoAuthKeyName", func(n et) { n.Spec.AuthKeySecretRef.Name = "" }, "spec.authKeySecretRef.name"},
 		{"NoAuthKeyKey", func(n et) { n.Spec.AuthKeySecretRef.Key = "" }, "spec.authKeySecretRef.key"},
-		{"NoTags", func(n et) { n.Spec.Tags = nil }, "spec.tags"},
-		{"TagNoPrefix", func(n et) { n.Spec.Tags = []string{"datum-test"} }, "spec.tags"},
-		{"TagDigitFirst", func(n et) { n.Spec.Tags = []string{"tag:1datum"} }, "spec.tags"},
-		{"NoPrefixes", func(n et) { n.Spec.AdvertisedPrefixes = nil }, "spec.advertisedPrefixes"},
-		{"MaxPrefixes", func(n et) { n.Spec.AdvertisedPrefixes = prefixes[:maxPrefixes] }, ""},
-		{"TooManyPrefixes", func(n et) { n.Spec.AdvertisedPrefixes = prefixes }, "spec.advertisedPrefixes"},
-		{"PrefixIPv4", func(n et) { n.Spec.AdvertisedPrefixes = []string{ipv4Prefix} }, errAdvertisedForm},
-		{"PrefixMalformed", func(n et) { n.Spec.AdvertisedPrefixes = []string{"2001:db8:120:10::/129"} }, errAdvertisedForm},
-		{"PrefixNotCIDR", func(n et) { n.Spec.AdvertisedPrefixes = []string{"2001:db8:120:10::1"} }, errAdvertisedForm},
-		{"PrefixUnmasked", func(n et) { n.Spec.AdvertisedPrefixes = []string{"2001:db8:120:10::1/64"} }, errAdvertisedForm},
-		{"PrefixNotCanonical", func(n et) { n.Spec.AdvertisedPrefixes = []string{"2001:0db8:120:10::/64"} }, errAdvertisedForm},
-		{"PrefixInsideTailnet", func(n et) { n.Spec.AdvertisedPrefixes = []string{"fd7a:115c:a1e0:1::/64"} }, errAdvertisedOverlap},
-		{"PrefixIsTailnet", func(n et) { n.Spec.AdvertisedPrefixes = []string{galacticv1alpha1.TailscaleTailnetPrefix} }, errAdvertisedOverlap},
-		{"PrefixCoversTailnet", func(n et) { n.Spec.AdvertisedPrefixes = []string{"fd00::/8"} }, errAdvertisedOverlap},
+		{"NoTags", func(n et) { n.Spec.Tags = nil }, fieldTags},
+		{"TagNoPrefix", func(n et) { n.Spec.Tags = []string{"datum-test"} }, fieldTags},
+		{"TagDigitFirst", func(n et) { n.Spec.Tags = []string{"tag:1datum"} }, fieldTags},
+		{"NoPrefixes", advertise(), fieldPrefixes},
+		{"MaxPrefixes", advertise(prefixes[:maxPrefixes]...), ""},
+		{"TooManyPrefixes", advertise(prefixes...), fieldPrefixes},
+		{"PrefixIPv4", advertise(ipv4Prefix), errAdvertisedForm},
+		{"PrefixMalformed", advertise("2001:db8:120:10::/129"), errAdvertisedForm},
+		{"PrefixNotCIDR", advertise("2001:db8:120:10::1"), errAdvertisedForm},
+		{"PrefixUnmasked", advertise("2001:db8:120:10::1/64"), errAdvertisedForm},
+		{"PrefixNotCanonical", advertise("2001:0db8:120:10::/64"), errAdvertisedForm},
+		{"PrefixInsideTailnet", advertise("fd7a:115c:a1e0:1::/64"), errAdvertisedOverlap},
+		{"PrefixIsTailnet", advertise(galacticv1alpha1.TailscaleTailnetPrefix), errAdvertisedOverlap},
+		{"PrefixCoversTailnet", advertise("fd00::/8"), errAdvertisedOverlap},
 	}
 	updates := []schemaCase[et]{
-		{"AdvertisedPrefixes", func(n et) { n.Spec.AdvertisedPrefixes = []string{"2001:db8:120:11::/64"} }, ""},
+		{"AdvertisedPrefixes", advertise("2001:db8:120:11::/64"), ""},
 		{"Tags", func(n et) { n.Spec.Tags = []string{"tag:datum-test", "tag:datum-prod"} }, ""},
 		{"AuthKeySecretRef", func(n et) { n.Spec.AuthKeySecretRef.Name = otherValue }, ""},
-		{"VPCName", func(n et) { n.Spec.VPCRef.Name = otherValue }, "vpcRef is immutable"},
-		{"VPCUID", func(n et) { n.Spec.VPCRef.UID = "00000000-0000-0000-0000-000000000002" }, "vpcRef is immutable"},
-		{"AddressMode", func(n et) { n.Spec.AddressMode = galacticv1alpha1.ExternalTailnetTranslated }, "addressMode is immutable"},
+		{"VPCName", func(n et) { n.Spec.VPCRef.Name = otherValue }, errVPCRefImmutable},
+		{"VPCUID", func(n et) { n.Spec.VPCRef.UID = "00000000-0000-0000-0000-000000000002" }, errVPCRefImmutable},
+		{"AddressMode", func(n et) {
+			n.Spec.AddressMode = galacticv1alpha1.ExternalTailnetTranslated
+		}, "addressMode is immutable"},
 	}
 	runSchemaCases(t, c, "externaltailnet", externalTailnet, creates, updates)
 
