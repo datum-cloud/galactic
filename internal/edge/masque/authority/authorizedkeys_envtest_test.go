@@ -7,6 +7,7 @@ package authority
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"encoding/pem"
 	"errors"
@@ -447,7 +448,7 @@ func (f *keyFixture) keyRecords() []*Record {
 // TestAssignedRangesSession authorizes a key whose writer assigned its
 // ranges: the grant and its EdgeService carry them, and the API refuses a
 // prefix without a pool.
-func TestAssignedRangesSession(t *testing.T) {
+func TestAssignedRangesSession(t *testing.T) { //nolint:gocyclo // one ordered scenario over one API server
 	f := startKeyFixture(t)
 	ctx := context.Background()
 	key := vectorKey()
@@ -563,14 +564,86 @@ func TestAssignedRangesSession(t *testing.T) {
 			t.Fatalf("the later service stayed live beside its rival: %+v", s)
 		}
 	})
+	rivalOf := func(name, prefix, pool string) *galacticv1alpha1.EdgeService {
+		return &galacticv1alpha1.EdgeService{
+			ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: name},
+			Spec: galacticv1alpha1.EdgeServiceSpec{
+				ProviderRef:  galacticv1alpha1.EdgeProviderReference{Name: testProvider},
+				VPCRef:       galacticv1alpha1.EdgeVPCReference{Name: vpcName, UID: string(f.vpc.UID)},
+				Capabilities: []string{packetAccess, prefixReachability},
+				Prefixes:     []string{prefix}, ClientPool: pool,
+				ValidUntil: &metav1.Time{Time: f.clock().Add(time.Minute)},
+			}}
+	}
+	authorizeAs := func(key ed25519.PrivateKey, nonce string) (Grant, error) {
+		req := f.req(newToken(t, key, f.clock()), vpcSelector, nonce)
+		req.Authority, req.EndpointRef = gatewayAuthority, f.endpointRef
+		return f.auth.Authorize(ctx, podID(testPodA), req)
+	}
+	t.Run("a service that lost the check and could not be retired is never granted", func(t *testing.T) {
+		fourth := seededKey(14)
+		stuck := assign(authorizedKey("stuck", "", publicHex(fourth)), "fd20:a1b:2c3d:20:0:e::/96",
+			"fd20:a1b:2c3d:20:0:f::/96")
+		f.create(stuck)
+		f.sync()
+		f.wantReason(stuck, ReasonAuthorized)
+		whole := f.auth.Client
+		failing := &rivalClient{Client: whole, t: t, failRetire: true,
+			rival: rivalOf("rival-two", "fd20:a1b:2c3d:20:0:10::/96", "fd20:a1b:2c3d:20:0:f::/96")}
+		f.auth.Client = failing
+		defer func() { f.auth.Client = whole }()
+		if _, err := authorizeAs(fourth, "nonceD0000000001"); !errors.Is(err, connectip.ErrReleasePending) {
+			t.Fatalf("Authorize beside a rival created meanwhile = %v, want ErrReleasePending", err)
+		}
+		if failing.retireFails == 0 {
+			t.Fatal("the lost service's retirement was not attempted")
+		}
+		id := KeyGrantID(publicHex(fourth), string(f.vpc.UID), testCell, f.endpointRef.Name)
+		var s galacticv1alpha1.EdgeService
+		if err := f.admin.Get(ctx, client.ObjectKey{Namespace: tenantNS, Name: ServiceName(id)}, &s); err != nil {
+			t.Fatal(err)
+		}
+		if retired(&s) || validReceipt(&s) {
+			t.Fatalf("the lost service: retired %v, receipt bound %v; want neither", retired(&s), validReceipt(&s))
+		}
+		for _, nonce := range []string{"nonceD0000000001", "nonceD0000000002"} {
+			if g, err := authorizeAs(fourth, nonce); err == nil {
+				t.Fatalf("a retry with nonce %s was granted %+v beside the rival", nonce, g)
+			}
+		}
+	})
+	t.Run("a receipt write that meets a conflict is retried", func(t *testing.T) {
+		fifth := seededKey(15)
+		busy := assign(authorizedKey("busy", "", publicHex(fifth)), "fd20:a1b:2c3d:20:0:11::/96",
+			"fd20:a1b:2c3d:20:0:12::/96")
+		f.create(busy)
+		f.sync()
+		f.wantReason(busy, ReasonAuthorized)
+		whole := f.auth.Client
+		touching := &rivalClient{Client: whole, t: t, touch: true}
+		f.auth.Client = touching
+		defer func() { f.auth.Client = whole }()
+		g, err := authorizeAs(fifth, "nonceE0000000001")
+		if err != nil || touching.touch {
+			t.Fatalf("Authorize across a conflicting receipt write = %v (conflict forced: %v)", err, !touching.touch)
+		}
+		if s := f.service(g); s == nil || !activeReceipt(s) {
+			t.Fatalf("service after a retried receipt write %+v", s)
+		}
+	})
 }
 
 // rivalClient creates rival just before the first EdgeService it is asked to
-// create.
+// create. With failRetire it fails every update that retires an EdgeService,
+// and with touch it changes an EdgeService once, just before the first
+// update of it, so that update meets a conflict.
 type rivalClient struct {
 	client.Client
-	t     *testing.T
-	rival *galacticv1alpha1.EdgeService
+	t           *testing.T
+	rival       *galacticv1alpha1.EdgeService
+	failRetire  bool
+	touch       bool
+	retireFails int
 }
 
 func (c *rivalClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
@@ -581,4 +654,24 @@ func (c *rivalClient) Create(ctx context.Context, obj client.Object, opts ...cli
 		c.rival = nil
 	}
 	return c.Client.Create(ctx, obj, opts...)
+}
+
+func (c *rivalClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	s, ok := obj.(*galacticv1alpha1.EdgeService)
+	switch {
+	case ok && c.failRetire && retired(s):
+		c.retireFails++
+		return errors.New("retire refused")
+	case ok && c.touch:
+		c.touch = false
+		var cur galacticv1alpha1.EdgeService
+		if err := c.Get(ctx, client.ObjectKeyFromObject(s), &cur); err != nil {
+			c.t.Fatal(err)
+		}
+		cur.Labels["test.example.com/touched"] = yes
+		if err := c.Client.Update(ctx, &cur); err != nil {
+			c.t.Fatal(err)
+		}
+	}
+	return c.Client.Update(ctx, obj, opts...)
 }
