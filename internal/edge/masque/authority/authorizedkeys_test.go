@@ -716,6 +716,9 @@ func TestAssignedRanges(t *testing.T) { //nolint:gocyclo // one ordered scenario
 	})
 }
 
+// foreignRule names the rule of a policy the authority did not write.
+const foreignRule = "theirs"
+
 // allowPrivate is a one-rule policy allowing in-VPC traffic.
 func allowPrivate(name string) *galacticv1alpha1.TrafficPolicySpec {
 	path := galacticv1alpha1.PathPrivate
@@ -727,7 +730,7 @@ func allowPrivate(name string) *galacticv1alpha1.TrafficPolicySpec {
 // TestKeyTrafficPolicy covers a key that carries traffic rules: the
 // authority writes one TrafficPolicy per direction in the VPC's namespace,
 // the record names them, and they follow the key.
-func TestKeyTrafficPolicy(t *testing.T) {
+func TestKeyTrafficPolicy(t *testing.T) { //nolint:gocyclo // one ordered scenario over one fake API
 	e := newKeyEnv(t)
 	ctx := context.Background()
 	key := publicHex(vectorKey())
@@ -787,7 +790,7 @@ func TestKeyTrafficPolicy(t *testing.T) {
 		id := KeyGrantID(other, e.vpcUID, testCell, e.endpoint.Name)
 		foreign := &galacticv1alpha1.TrafficPolicy{
 			ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: PolicyName(id, policyIngress)},
-			Spec:       *allowPrivate("theirs")}
+			Spec:       *allowPrivate(foreignRule)}
 		e.create(foreign)
 		squatted := authorizedKey("squatted", "dddddddd-0000-4000-8000-00000000000b", other)
 		squatted.Spec.TrafficPolicy = &galacticv1alpha1.MASQUEAuthorizedKeyTrafficPolicy{Ingress: allowPrivate("mine")}
@@ -799,7 +802,7 @@ func TestKeyTrafficPolicy(t *testing.T) {
 			t.Fatal("a key was authorized over a policy the authority did not write")
 		}
 		var p galacticv1alpha1.TrafficPolicy
-		if err := e.c.Get(ctx, client.ObjectKeyFromObject(foreign), &p); err != nil || p.Spec.Rules[0].Name != "theirs" {
+		if err := e.c.Get(ctx, client.ObjectKeyFromObject(foreign), &p); err != nil || p.Spec.Rules[0].Name != foreignRule {
 			t.Fatalf("the foreign policy changed: %+v, %v", p, err)
 		}
 		if err := e.c.Delete(ctx, e.read(squatted)); err != nil {
@@ -808,6 +811,113 @@ func TestKeyTrafficPolicy(t *testing.T) {
 		if err := e.c.Delete(ctx, foreign); err != nil {
 			t.Fatal(err)
 		}
+	})
+	t.Run("a policy carrying the authority's labels is not adopted", func(t *testing.T) {
+		other := publicHex(seededKey(22))
+		id := KeyGrantID(other, e.vpcUID, testCell, e.endpoint.Name)
+		forged := &galacticv1alpha1.TrafficPolicy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: PolicyName(id, policyEgress),
+				Labels:      map[string]string{LabelConnector: id, LabelManagedBy: ManagedBy},
+				Annotations: map[string]string{AnnotationPolicyOwner: "not-the-key"}},
+			Spec: *allowPrivate(foreignRule)}
+		e.create(forged)
+		forgedKey := authorizedKey("forged", "dddddddd-0000-4000-8000-00000000000c", other)
+		forgedKey.Spec.TrafficPolicy = &galacticv1alpha1.MASQUEAuthorizedKeyTrafficPolicy{Egress: allowPrivate("mine")}
+		e.create(forgedKey)
+		if err := e.ctl.Sync(ctx); err == nil || !strings.Contains(err.Error(), "not the authority's") {
+			t.Fatalf("Sync over a labelled foreign policy = %v", err)
+		}
+		var p galacticv1alpha1.TrafficPolicy
+		if err := e.c.Get(ctx, client.ObjectKeyFromObject(forged), &p); err != nil || p.Spec.Rules[0].Name != foreignRule ||
+			e.record(other) != nil {
+			t.Fatalf("the labelled foreign policy was adopted: %+v, %v, record %+v", p, err, e.record(other))
+		}
+		if err := e.c.Delete(ctx, e.read(forgedKey)); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.c.Delete(ctx, forged); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("a policy the authority did not write cannot keep a revoked key's record", func(t *testing.T) {
+		// The ingress policy is replaced by one the authority did not
+		// write, and the egress one cannot be read at all.
+		if err := e.c.Delete(ctx, policy(policyIngress)); err != nil {
+			t.Fatal(err)
+		}
+		squat := &galacticv1alpha1.TrafficPolicy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: PolicyName(r.Connector, policyIngress),
+				Labels: map[string]string{LabelConnector: r.Connector, LabelManagedBy: ManagedBy}},
+			Spec: *allowPrivate(foreignRule)}
+		e.create(squat)
+		victim := publicHex(seededKey(23))
+		held := authorizedKey("held", "dddddddd-0000-4000-8000-00000000000d", victim)
+		held.Spec.TrafficPolicy = &galacticv1alpha1.MASQUEAuthorizedKeyTrafficPolicy{Egress: allowPrivate("out")}
+		e.create(held)
+		// The squat stops the first key being reconciled, not the second.
+		if err := e.ctl.Sync(ctx); err == nil || e.record(victim) == nil {
+			t.Fatalf("Sync beside a squatted policy = %v, record %+v", err, e.record(victim))
+		}
+		for _, k := range []*galacticv1alpha1.MASQUEAuthorizedKey{resource, held} {
+			e.update(k, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Enabled = false })
+		}
+		whole := e.ctl.Client
+		e.ctl.Client = interceptor.NewClient(whole.(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+				opts ...client.GetOption) error {
+				if _, ok := obj.(*galacticv1alpha1.TrafficPolicy); ok && strings.HasSuffix(key.Name, "-"+policyEgress) {
+					return errors.New("policies unavailable")
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+		err := e.ctl.Sync(ctx)
+		e.ctl.Client = whole
+		if err != nil || e.record(key) != nil || e.record(victim) != nil {
+			t.Fatalf("revoking beside foreign and unreadable policies: %v, records %+v %+v", err, e.record(key),
+				e.record(victim))
+		}
+		if p := policy(policyIngress); p == nil || p.Spec.Rules[0].Name != foreignRule {
+			t.Fatalf("the foreign policy was touched: %+v", p)
+		}
+		if err := e.c.Delete(ctx, squat); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.c.Delete(ctx, e.read(held)); err != nil {
+			t.Fatal(err)
+		}
+		e.update(resource, func(k *galacticv1alpha1.MASQUEAuthorizedKey) {
+			k.Spec.Enabled = true
+			k.Spec.TrafficPolicy = &galacticv1alpha1.MASQUEAuthorizedKeyTrafficPolicy{Ingress: allowPrivate("in")}
+		})
+		e.sync()
+		e.wantReason(resource, metav1.ConditionTrue, ReasonAuthorized)
+		r = e.record(key)
+	})
+	t.Run("a key without rules reads no policy", func(t *testing.T) {
+		plain := authorizedKey("plain", "dddddddd-0000-4000-8000-00000000000e", publicHex(seededKey(24)))
+		e.create(plain)
+		whole := e.ctl.Client
+		reads := 0
+		e.ctl.Client = interceptor.NewClient(whole.(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+				opts ...client.GetOption) error {
+				if _, ok := obj.(*galacticv1alpha1.TrafficPolicy); ok && !strings.Contains(key.Name, r.Connector) {
+					reads++
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+		err := e.ctl.Sync(ctx)
+		e.ctl.Client = whole
+		if err != nil || reads != 0 {
+			t.Fatalf("Sync = %v with %d policy reads for a key without rules", err, reads)
+		}
+		e.wantReason(plain, metav1.ConditionTrue, ReasonAuthorized)
+		if err := e.c.Delete(ctx, e.read(plain)); err != nil {
+			t.Fatal(err)
+		}
+		e.sync()
 	})
 	t.Run("deleting the key deletes its policies", func(t *testing.T) {
 		if err := e.c.Delete(ctx, e.read(resource)); err != nil {

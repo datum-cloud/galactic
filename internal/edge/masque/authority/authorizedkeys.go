@@ -209,11 +209,7 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 		if keep[name] {
 			continue
 		}
-		// The policies go first: a failure leaves the record to retry from.
-		if err := c.dropPolicies(ctx, records[name]); err != nil {
-			errs = append(errs, fmt.Errorf("grant record %s: %w", name, err))
-			continue
-		}
+		c.dropPolicies(ctx, records[name])
 		err := c.Client.Delete(ctx, s, client.Preconditions{UID: &s.UID, ResourceVersion: &s.ResourceVersion})
 		if err != nil && !apierrors.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("delete grant record %s: %w", name, err))
@@ -322,7 +318,7 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 	if refusal != nil {
 		return *refusal
 	}
-	if r.TrafficPolicy, err = c.policies(ctx, key, r); err != nil {
+	if r.TrafficPolicy, err = c.policies(ctx, key, r, existing); err != nil {
 		return transient(err)
 	}
 	if existing != nil && r.Revision == existing.Revision &&
@@ -390,23 +386,38 @@ const (
 // rules of the key-bound record connector, in its VPC's namespace.
 func PolicyName(connector, direction string) string { return "masque-" + connector + "-" + direction }
 
+// AnnotationPolicyOwner holds the UID of the MASQUEAuthorizedKey a
+// TrafficPolicy the authority wrote belongs to.
+const AnnotationPolicyOwner = annotationPrefix + "policy-owner"
+
 // policies writes key's traffic rules as TrafficPolicies in r's VPC's
 // namespace and returns the references r's EdgeServices carry, or nil when
-// the key has no rules. It deletes the policy of a direction the key no
-// longer has. Rules that change are updated in place, which
-// galactic-router applies to the key's live session.
+// the key has no rules. It deletes the policy of a direction existing named
+// and the key no longer has. Rules that change are updated in place, which
+// galactic-router applies to the key's live session. A key that has no
+// rules, and had none, reads nothing.
 func (c *AuthorizedKeyController) policies(ctx context.Context, key *galacticv1alpha1.MASQUEAuthorizedKey,
-	r *Record) (*galacticv1alpha1.TrafficPolicyBindingSpec, error) {
+	r, existing *Record) (*galacticv1alpha1.TrafficPolicyBindingSpec, error) {
 	var ingress, egress *galacticv1alpha1.TrafficPolicySpec
 	if key.Spec.TrafficPolicy != nil {
 		ingress, egress = key.Spec.TrafficPolicy.Ingress, key.Spec.TrafficPolicy.Egress
 	}
+	var had galacticv1alpha1.TrafficPolicyBindingSpec
+	owners := []string{r.Owner}
+	if existing != nil {
+		owners = append(owners, existing.Owner)
+		if existing.TrafficPolicy != nil {
+			had = *existing.TrafficPolicy
+		}
+	}
 	var refs galacticv1alpha1.TrafficPolicyBindingSpec
 	var err error
-	if refs.IngressPolicyRef, err = c.policy(ctx, r, policyIngress, ingress); err != nil {
+	refs.IngressPolicyRef, err = c.policy(ctx, r, policyIngress, ingress, had.IngressPolicyRef != nil, owners)
+	if err != nil {
 		return nil, err
 	}
-	if refs.EgressPolicyRef, err = c.policy(ctx, r, policyEgress, egress); err != nil {
+	refs.EgressPolicyRef, err = c.policy(ctx, r, policyEgress, egress, had.EgressPolicyRef != nil, owners)
+	if err != nil {
 		return nil, err
 	}
 	if refs.IngressPolicyRef == nil && refs.EgressPolicyRef == nil {
@@ -415,36 +426,55 @@ func (c *AuthorizedKeyController) policies(ctx context.Context, key *galacticv1a
 	return &refs, nil
 }
 
-// policy makes the TrafficPolicy of one direction of r hold spec, or
-// deletes it when spec is nil.
+// written reports whether the authority wrote p for connector on behalf of
+// one of owners. Labels alone do not show it: whoever can write
+// TrafficPolicies in the namespace can set them, so the policy must also
+// name the UID of the key, which that writer does not see.
+func written(p *galacticv1alpha1.TrafficPolicy, connector string, owners []string) bool {
+	return p.Labels[LabelConnector] == connector && p.Labels[LabelManagedBy] == ManagedBy &&
+		p.Annotations[AnnotationPolicyOwner] != "" && slices.Contains(owners, p.Annotations[AnnotationPolicyOwner])
+}
+
+// policy makes the TrafficPolicy of one direction of r hold spec. With a
+// nil spec it deletes the policy when had says r's record named it, and
+// otherwise reads nothing. It never adopts, changes or deletes a policy of
+// that name the authority did not write: holding rules is then an error, and
+// dropping them leaves the policy alone.
 func (c *AuthorizedKeyController) policy(ctx context.Context, r *Record, direction string,
-	spec *galacticv1alpha1.TrafficPolicySpec) (*galacticv1alpha1.LocalPolicyReference, error) {
+	spec *galacticv1alpha1.TrafficPolicySpec, had bool, owners []string) (*galacticv1alpha1.LocalPolicyReference,
+	error) {
+	if spec == nil && !had {
+		return nil, nil
+	}
 	name := PolicyName(r.Connector, direction)
 	var p galacticv1alpha1.TrafficPolicy
 	err := c.Client.Get(ctx, client.ObjectKey{Namespace: r.VPC.Namespace, Name: name}, &p)
+	missing := apierrors.IsNotFound(err)
 	switch {
-	case err != nil && !apierrors.IsNotFound(err):
+	case err != nil && !missing:
 		return nil, fmt.Errorf("read traffic policy %s/%s: %w", r.VPC.Namespace, name, err)
-	case err == nil && p.Labels[LabelConnector] != r.Connector:
-		return nil, fmt.Errorf("traffic policy %s/%s is not the authority's", r.VPC.Namespace, name)
-	case spec == nil && err != nil:
+	case spec == nil && (missing || !written(&p, r.Connector, owners)):
 		return nil, nil
 	case spec == nil:
-		if err := c.Client.Delete(ctx, &p); err != nil && !apierrors.IsNotFound(err) {
+		if err := c.Client.Delete(ctx, &p, client.Preconditions{UID: &p.UID}); err != nil && !apierrors.IsNotFound(err) {
 			return nil, fmt.Errorf("delete traffic policy %s/%s: %w", r.VPC.Namespace, name, err)
 		}
 		return nil, nil
-	case err != nil:
+	case missing:
 		p = galacticv1alpha1.TrafficPolicy{
 			ObjectMeta: metav1.ObjectMeta{Namespace: r.VPC.Namespace, Name: name,
-				Labels: map[string]string{LabelConnector: r.Connector, LabelManagedBy: ManagedBy}},
+				Labels:      map[string]string{LabelConnector: r.Connector, LabelManagedBy: ManagedBy},
+				Annotations: map[string]string{AnnotationPolicyOwner: r.Owner}},
 			Spec: *spec.DeepCopy(),
 		}
 		if err := c.Client.Create(ctx, &p); err != nil {
 			return nil, fmt.Errorf("create traffic policy %s/%s: %w", r.VPC.Namespace, name, err)
 		}
-	case !equality.Semantic.DeepEqual(p.Spec, *spec):
+	case !written(&p, r.Connector, owners):
+		return nil, fmt.Errorf("traffic policy %s/%s is not the authority's", r.VPC.Namespace, name)
+	case !equality.Semantic.DeepEqual(p.Spec, *spec) || p.Annotations[AnnotationPolicyOwner] != r.Owner:
 		p.Spec = *spec.DeepCopy()
+		p.Annotations[AnnotationPolicyOwner] = r.Owner
 		if err := c.Client.Update(ctx, &p); err != nil {
 			return nil, fmt.Errorf("update traffic policy %s/%s: %w", r.VPC.Namespace, name, err)
 		}
@@ -452,13 +482,22 @@ func (c *AuthorizedKeyController) policy(ctx context.Context, r *Record, directi
 	return &galacticv1alpha1.LocalPolicyReference{Name: name}, nil
 }
 
-// dropPolicies deletes the TrafficPolicies of key-bound record r.
-func (c *AuthorizedKeyController) dropPolicies(ctx context.Context, r *Record) error {
-	if _, err := c.policy(ctx, r, policyIngress, nil); err != nil {
-		return err
+// dropPolicies deletes the TrafficPolicies key-bound record r names. It
+// never fails: a policy that cannot be read or deleted, or that the
+// authority did not write, is left behind and logged, so nothing in a
+// tenant namespace can keep a revoked key's record.
+func (c *AuthorizedKeyController) dropPolicies(ctx context.Context, r *Record) {
+	if r.TrafficPolicy == nil {
+		return
 	}
-	_, err := c.policy(ctx, r, policyEgress, nil)
-	return err
+	for direction, had := range map[string]bool{
+		policyIngress: r.TrafficPolicy.IngressPolicyRef != nil, policyEgress: r.TrafficPolicy.EgressPolicyRef != nil,
+	} {
+		if _, err := c.policy(ctx, r, direction, nil, had, []string{r.Owner}); err != nil {
+			c.log().Warn("a revoked key's traffic policy was left behind", "connector", r.Connector,
+				"policy", r.VPC.Namespace+"/"+PolicyName(r.Connector, direction), "error", err)
+		}
+	}
 }
 
 // parseAssignment returns the ranges key's writer assigned, or nil when it
