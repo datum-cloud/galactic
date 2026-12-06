@@ -281,10 +281,26 @@ func TestKeyRotation(t *testing.T) {
 func TestPrefixOutsideVPC(t *testing.T) {
 	f := newFixture(t)
 	f.newKey("key", "tskey-auth-1")
-	et := f.newTailnet("office", "2001:db8:120:1::/64", "2001:db8:999::/64")
+	et := f.newTailnet("office")
+	f.reconcile(et)
+	if _, ok := f.service(et); !ok {
+		t.Fatal("no EdgeService for a valid ExternalTailnet")
+	}
+	if _, ok := f.keyCopy(et); !ok {
+		t.Fatal("no key copy for a valid ExternalTailnet")
+	}
+
+	cur := f.tailnet(et)
+	cur.Spec.AdvertisedPrefixes = []string{"2001:db8:120:1::/64", "2001:db8:999::/64"}
+	if err := f.r.Client.Update(f.ctx, cur); err != nil {
+		t.Fatal(err)
+	}
 	f.reconcile(et)
 	if _, ok := f.service(et); ok {
-		t.Fatal("issued an EdgeService for a prefix outside the gVPC")
+		t.Fatal("kept the EdgeService for a prefix outside the gVPC")
+	}
+	if _, ok := f.keyCopy(et); ok {
+		t.Fatal("kept the key copy for a prefix outside the gVPC")
 	}
 	c := f.condition(et, galacticv1alpha1.ExternalTailnetReady)
 	if c.Status != metav1.ConditionFalse || c.Reason != galacticv1alpha1.ExternalTailnetReasonPrefixOutsideVPC ||

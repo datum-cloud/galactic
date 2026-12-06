@@ -120,8 +120,11 @@ func (r *Reconciler) serve(ctx context.Context, et *galacticv1alpha1.ExternalTai
 	if ref := CheckPrefixes(et, networks); ref != nil {
 		// A link refused after it was served stops being served: its
 		// provider instances would otherwise advertise a prefix the gVPC
-		// does not hold.
+		// does not hold. Its key copy goes too.
 		if err := r.deleteService(ctx, et); err != nil {
+			return Observed{}, err
+		}
+		if err := r.deleteKeyCopy(ctx, et); err != nil {
 			return Observed{}, err
 		}
 		return Observed{Refusal: ref}, nil
@@ -322,20 +325,27 @@ func (r *Reconciler) finalize(ctx context.Context, et *galacticv1alpha1.External
 	if err := r.deleteService(ctx, et); err != nil {
 		return err
 	}
-	var cp corev1.Secret
-	err := r.Client.Get(ctx, types.NamespacedName{Namespace: r.ProviderNamespace, Name: KeyCopyName(et.UID)}, &cp)
-	switch {
-	case err == nil && cp.Labels[LabelUID] == string(et.UID):
-		pre := client.Preconditions{UID: &cp.UID, ResourceVersion: &cp.ResourceVersion}
-		if err := r.Client.Delete(ctx, &cp, pre); client.IgnoreNotFound(err) != nil {
-			return err
-		}
-	case err != nil && !apierrors.IsNotFound(err):
+	if err := r.deleteKeyCopy(ctx, et); err != nil {
 		return err
 	}
 	base := et.DeepCopy()
 	controllerutil.RemoveFinalizer(et, Finalizer)
 	return r.Client.Patch(ctx, et, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+}
+
+// deleteKeyCopy deletes et's auth key copy in the provider namespace if the
+// copy carries et's UID.
+func (r *Reconciler) deleteKeyCopy(ctx context.Context, et *galacticv1alpha1.ExternalTailnet) error {
+	var cp corev1.Secret
+	err := r.Client.Get(ctx, types.NamespacedName{Namespace: r.ProviderNamespace, Name: KeyCopyName(et.UID)}, &cp)
+	if err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if cp.Labels[LabelUID] != string(et.UID) {
+		return nil
+	}
+	pre := client.Preconditions{UID: &cp.UID, ResourceVersion: &cp.ResourceVersion}
+	return client.IgnoreNotFound(r.Client.Delete(ctx, &cp, pre))
 }
 
 // deleteService deletes et's EdgeService if et controls it.

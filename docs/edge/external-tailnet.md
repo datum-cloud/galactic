@@ -55,7 +55,7 @@ The reconciler writes the status through the status subresource, so a spec write
 
 When the reconciler refuses the link, `Ready` is False with the refusal's reason, and the other three conditions are `Pending`:
 
-- `PrefixOutsideVPC`: an advertised prefix is outside every IPv6 network of the gVPC. No `EdgeService` is issued, and one issued earlier is deleted.
+- `PrefixOutsideVPC`: an advertised prefix is outside every IPv6 network of the gVPC. No `EdgeService` is issued, and an `EdgeService` and key copy issued earlier are deleted.
 - `VPCNotFound`: the gVPC doesn't exist, has another UID, or has no IPv6 network.
 - `ServiceNameTaken`: an `EdgeService` the `ExternalTailnet` doesn't control holds the derived name. The reconciler doesn't change it or delete it.
 - `NoClientPool`: no `/120` near the top of the gVPC's first IPv6 network is free for the client pool.
