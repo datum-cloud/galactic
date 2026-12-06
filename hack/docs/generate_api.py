@@ -14,6 +14,10 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ".crd-ref-docs.yaml"
 GENERATOR = "github.com/elastic/crd-ref-docs@v0.2.0"
+# crd-ref-docs documents a type it first meets below this depth as an alias of
+# its underlying struct. The default of 10 is too shallow for a traffic rule
+# reached through a MASQUEAuthorizedKey.
+MAX_DEPTH = 16
 
 
 def load_references(root: Path) -> list[tuple[str, str, dict]]:
@@ -51,7 +55,7 @@ def generate(root: Path, check: bool) -> bool:
             config_path = Path(temporary) / f"{name}.yaml"
             config_path.write_text(yaml.safe_dump(config))
             subprocess.run(
-                ["go", "run", GENERATOR, "--renderer=markdown",
+                ["go", "run", GENERATOR, "--renderer=markdown", f"--max-depth={MAX_DEPTH}",
                  f"--source-path={source}", f"--output-path={generated}",
                  f"--config={config_path}"],
                 cwd=root, check=True,
