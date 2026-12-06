@@ -116,6 +116,9 @@ rules:
   - apiGroups: [galactic.datumapis.com]
     resources: [vpcs]
     verbs: [get]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [trafficpolicies]
+    verbs: [get, create, update, delete]
 ---
 # Reading the EdgeService and VPC an authorization names, in a tenant
 # namespace. Nothing binds it here: an operator binds it to

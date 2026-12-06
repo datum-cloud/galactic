@@ -359,6 +359,7 @@ func TestAuthorizedKeyAccess(t *testing.T) {
 	f.applyManifest("authorized-key-status-policy.yaml")
 	key := publicHex(vectorKey())
 	resource := authorizedKey("key", "", key)
+	resource.Spec.TrafficPolicy = &galacticv1alpha1.MASQUEAuthorizedKeyTrafficPolicy{Egress: allowPrivate("out")}
 	f.create(resource)
 
 	t.Run("only the authority writes status", func(t *testing.T) {
@@ -453,6 +454,8 @@ func TestAssignedRangesSession(t *testing.T) { //nolint:gocyclo // one ordered s
 	ctx := context.Background()
 	key := vectorKey()
 	resource := assign(authorizedKey("assigned", "", publicHex(key)), assignedPrefix, assignedPool)
+	resource.Spec.TrafficPolicy = &galacticv1alpha1.MASQUEAuthorizedKeyTrafficPolicy{
+		Ingress: allowPrivate("in"), Egress: allowPrivate("out")}
 	f.create(resource)
 	f.sync()
 	f.wantReason(resource, ReasonAuthorized)
@@ -466,6 +469,16 @@ func TestAssignedRangesSession(t *testing.T) { //nolint:gocyclo // one ordered s
 	if g.Prefix.String() != assignedPrefix || s == nil || len(s.Spec.Prefixes) != 1 ||
 		s.Spec.Prefixes[0] != assignedPrefix || s.Spec.ClientPool != assignedPool {
 		t.Fatalf("grant %+v, service %+v", g, s)
+	}
+	if p := s.Spec.TrafficPolicy; p == nil || p.IngressPolicyRef == nil || p.EgressPolicyRef == nil ||
+		p.IngressPolicyRef.Name != PolicyName(g.Connector, policyIngress) ||
+		p.EgressPolicyRef.Name != PolicyName(g.Connector, policyEgress) {
+		t.Fatalf("service traffic policy %+v", s.Spec.TrafficPolicy)
+	}
+	var written galacticv1alpha1.TrafficPolicy
+	if err := f.admin.Get(ctx, client.ObjectKey{Namespace: tenantNS, Name: PolicyName(g.Connector, policyEgress)},
+		&written); err != nil || written.Spec.Rules[0].Name != "out" {
+		t.Fatalf("egress policy %+v, %v", written, err)
 	}
 	if _, err := f.auth.Refresh(ctx, podID(testPodA), g.Authorization, g.Revision, g.Service); err != nil {
 		t.Fatalf("Refresh = %v", err)
