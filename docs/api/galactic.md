@@ -31,6 +31,7 @@ docs/enhancements/networking/galactic-edge).
 - [EdgeRoute](#edgeroute)
 - [EdgeRouteIndex](#edgerouteindex)
 - [EdgeService](#edgeservice)
+- [ExternalTailnet](#externaltailnet)
 - [MASQUEAuthorizedKey](#masqueauthorizedkey)
 - [MASQUEEndpoint](#masqueendpoint)
 - [Tailnet](#tailnet)
@@ -884,6 +885,7 @@ is not granted.
 
 _Appears in:_
 - [EdgeServiceSpec](#edgeservicespec)
+- [ExternalTailnetSpec](#externaltailnetspec)
 - [TailnetSpec](#tailnetspec)
 
 | Field | Description | Default | Validation |
@@ -912,6 +914,134 @@ _Appears in:_
 | `Enforce` | ModeEnforce means the node drops what policy denies.<br /> |
 | `Unsupported` | ModeUnsupported means the node is configured to audit or enforce, but<br />its kernel failed the traffic policy preflight, so it refuses new<br />interfaces and protects none.<br /> |
 | `Unknown` | ModeUnknown means galactic-router could not read the node's mode.<br /> |
+
+
+#### ExternalTailnet
+
+
+
+ExternalTailnet links one gVPC to a tailnet the customer already runs on
+Tailscale's service. tailnet-provider instances in external mode join the
+tailnet as ephemeral tagged subnet routers, so tailnet devices and gVPC
+workloads reach each other by their real addresses. The platform writes
+the spec; galactic derives the link's EdgeService from it.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `galactic.datumapis.com/v1alpha1` | | |
+| `kind` _string_ | `ExternalTailnet` | | |
+| `kind` _string_ | Kind is a string value representing the REST resource this object represents.<br />Servers may infer this from the endpoint the client submits requests to.<br />Cannot be updated.<br />In CamelCase.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds |  |  |
+| `apiVersion` _string_ | APIVersion defines the versioned schema of this representation of an object.<br />Servers should convert recognized schemas to the latest internal value, and<br />may reject unrecognized values.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources |  |  |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[ExternalTailnetSpec](#externaltailnetspec)_ |  |  |  |
+| `status` _[ExternalTailnetStatus](#externaltailnetstatus)_ |  |  |  |
+
+
+#### ExternalTailnetAddressMode
+
+_Underlying type:_ _string_
+
+ExternalTailnetAddressMode is how tailnet device addresses appear in the
+gVPC.
+
+_Validation:_
+- Enum: [Routed Translated]
+
+_Appears in:_
+- [ExternalTailnetSpec](#externaltailnetspec)
+
+| Field | Description |
+| --- | --- |
+| `Routed` | ExternalTailnetRouted routes the tailnet's prefix into the gVPC<br />unchanged: both sides see each other's real addresses.<br /> |
+| `Translated` | ExternalTailnetTranslated maps each tailnet peer to a stable /128 in a<br />prefix allocated from the gVPC, for tailnets whose prefix overlaps<br />another. The API refuses it until that mode is implemented.<br /> |
+
+
+#### ExternalTailnetInstanceStatus
+
+
+
+ExternalTailnetInstanceStatus is one provider instance's state in the
+tailnet, as the reconciler aggregated it.
+
+
+
+_Appears in:_
+- [ExternalTailnetStatus](#externaltailnetstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name is the instance's EdgeInstance name. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
+| `node` _string_ | Node is the Kubernetes node the instance runs on. |  | MaxLength: 253 <br /> |
+| `tailnetAddresses` _string array_ | TailnetAddresses are the addresses the tailnet gave the instance's<br />node. They change each time the instance registers. |  | MaxItems: 4 <br />items:MaxLength: 39 <br /> |
+| `registered` _boolean_ | Registered is true while the instance is a node of the tailnet. |  |  |
+| `routesApproved` _boolean_ | RoutesApproved is true while the tailnet has approved every<br />advertised prefix for the instance. |  |  |
+| `primary` _boolean_ | Primary is true while the tailnet has made the instance the primary<br />subnet router for every advertised prefix. |  |  |
+| `routeHolder` _boolean_ | RouteHolder is true while Edge core has accepted the instance's claim<br />on the EdgeRoute for the tailnet prefix. |  |  |
+
+
+#### ExternalTailnetSecretKeyReference
+
+
+
+ExternalTailnetSecretKeyReference names one key of a Secret in the
+referring object's namespace.
+
+
+
+_Appears in:_
+- [ExternalTailnetSpec](#externaltailnetspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name is the Secret's name. |  | MaxLength: 253 <br />MinLength: 1 <br />Pattern: `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` <br /> |
+| `key` _string_ | Key is the key in the Secret's data that holds the value. |  | MaxLength: 253 <br />MinLength: 1 <br />Pattern: `^[-._a-zA-Z0-9]+$` <br /> |
+
+
+#### ExternalTailnetSpec
+
+
+
+ExternalTailnetSpec links one gVPC to a tailnet the customer runs on
+Tailscale's service.
+
+
+
+_Appears in:_
+- [ExternalTailnet](#externaltailnet)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `vpcRef` _[EdgeVPCReference](#edgevpcreference)_ | VPCRef is the gVPC the tailnet is linked to. The VPC is in the<br />ExternalTailnet's namespace. |  |  |
+| `controlURL` _string_ | ControlURL is the tailnet's coordination server. Only Tailscale's<br />service, https://controlplane.tailscale.com, is accepted. | https://controlplane.tailscale.com | MaxLength: 2048 <br /> |
+| `authKeySecretRef` _[ExternalTailnetSecretKeyReference](#externaltailnetsecretkeyreference)_ | AuthKeySecretRef names the Secret key, in the ExternalTailnet's<br />namespace, holding a reusable, pre-authorized, tagged Tailscale auth<br />key. Provider instances register with it as ephemeral nodes. |  |  |
+| `tags` _string array_ | Tags are the ACL tags the provider's nodes request, such as<br />tag:datum-prod. The auth key must carry them. |  | MaxItems: 16 <br />MinItems: 1 <br />items:MaxLength: 64 <br />items:Pattern: `^tag:[a-zA-Z][-a-zA-Z0-9]*$` <br /> |
+| `advertisedPrefixes` _string array_ | AdvertisedPrefixes are the gVPC prefixes advertised into the tailnet<br />as subnet routes: masked IPv6 CIDRs in canonical form, outside the<br />tailnet prefix fd7a:115c:a1e0::/48. |  | MaxItems: 16 <br />MinItems: 1 <br />items:MaxLength: 43 <br /> |
+| `addressMode` _[ExternalTailnetAddressMode](#externaltailnetaddressmode)_ | AddressMode is how tailnet device addresses appear in the gVPC. Only<br />Routed is accepted: the tailnet prefix is routed into the gVPC<br />unchanged. | Routed | Enum: [Routed Translated] <br /> |
+| `trafficPolicy` _[TrafficPolicyBindingSpec](#trafficpolicybindingspec)_ | TrafficPolicy names the TrafficPolicy, in the ExternalTailnet's<br />namespace, for each direction of its EdgeService. Ingress is traffic<br />from the gVPC to the tailnet; egress is traffic the tailnet sends<br />into the gVPC. An omitted reference denies everything in that<br />direction. |  |  |
+
+
+#### ExternalTailnetStatus
+
+
+
+ExternalTailnetStatus reports the link's state. The external tailnet
+reconciler writes it.
+
+
+
+_Appears in:_
+- [ExternalTailnet](#externaltailnet)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `observedGeneration` _integer_ | ObservedGeneration is the generation Conditions describe. |  |  |
+| `tailnetPrefix` _string_ | TailnetPrefix is the tailnet's IPv6 prefix, routed into the gVPC:<br />fd7a:115c:a1e0::/48 on Tailscale's service. |  | MaxLength: 43 <br /> |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#condition-v1-meta) array_ | Conditions describe the link's state: Registered, RoutesApproved,<br />RouteAccepted and Ready. |  | MaxItems: 8 <br /> |
+| `instances` _[ExternalTailnetInstanceStatus](#externaltailnetinstancestatus) array_ | Instances lists each provider instance serving the link. |  | MaxItems: 64 <br /> |
 
 
 #### ForwardingPath
@@ -1561,6 +1691,7 @@ rule denies everything, for that direction alone.
 
 _Appears in:_
 - [EdgeServiceSpec](#edgeservicespec)
+- [ExternalTailnetSpec](#externaltailnetspec)
 - [TailnetSpec](#tailnetspec)
 - [TrafficPolicyBinding](#trafficpolicybinding)
 
