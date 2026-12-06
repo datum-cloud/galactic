@@ -165,6 +165,55 @@ func TestExternalKeepsEngineOnReadError(t *testing.T) {
 	}
 }
 
+// TestReportResync: an unchanged report is not written again within
+// reportResync, and one deleted by someone else is written again once
+// reportResync has passed.
+func TestReportResync(t *testing.T) {
+	scheme := runtime.NewScheme()
+	utilruntime.Must(galacticv1alpha1.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	now := time.Unix(1_000_000, 0)
+	p, err := New(Config{
+		Client: c, Provider: providerName, Mode: ModeExternal, Slots: 1, Claims: &claim.Instance{},
+		Pod:         Pod{Namespace: podNS, UID: "pod-uid", Node: nodeName},
+		OpenDevice:  func(string) (datapath.PacketDevice, error) { return nil, nil },
+		StartEngine: func(context.Context, EngineParams) (Engine, error) { return nil, nil },
+		Now:         func() time.Time { return now },
+		Log:         testLog(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.inst = &galacticv1alpha1.EdgeInstance{ObjectMeta: metav1.ObjectMeta{Name: "ei-pod-uid"}}
+	a := &attachment{svc: types.NamespacedName{Namespace: tenantNS, Name: "et-corp"}, svcUID: "svc-uid"}
+	ctx := context.Background()
+	key := client.ObjectKey{Namespace: podNS, Name: ReportName("pod-uid", "svc-uid")}
+	exists := func() bool {
+		var r galacticv1alpha1.ExternalTailnetReport
+		return c.Get(ctx, key, &r) == nil
+	}
+
+	p.writeReport(ctx, a)
+	if !exists() {
+		t.Fatal("no report written")
+	}
+	report := &galacticv1alpha1.ExternalTailnetReport{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace,
+		Name: key.Name}}
+	if err := c.Delete(ctx, report); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(reportResync - time.Second)
+	p.writeReport(ctx, a)
+	if exists() {
+		t.Fatal("an unchanged report was written again before reportResync")
+	}
+	now = now.Add(time.Second)
+	p.writeReport(ctx, a)
+	if !exists() {
+		t.Fatal("a deleted report was not written again after reportResync")
+	}
+}
+
 // TestStartBackoff: failed starts wait one second, doubling to a minute.
 func TestStartBackoff(t *testing.T) {
 	for n, want := range map[int]time.Duration{1: time.Second, 2: 2 * time.Second, 6: 32 * time.Second,
