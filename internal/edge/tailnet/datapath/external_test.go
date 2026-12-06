@@ -177,7 +177,9 @@ func (c *customerControl) electLocked() {
 // startExternal starts an engine as the node name, registering with
 // authKey and the edge tag, and advertising routes. It returns the engine,
 // its packet device, and StartEngine's error.
-func (c *customerControl) startExternal(ctx context.Context, name, authKey string, routes ...netip.Prefix) (*Engine, *fakeDevice, error) {
+func (c *customerControl) startExternal(
+	ctx context.Context, name, authKey string, routes ...netip.Prefix,
+) (*Engine, *fakeDevice, error) {
 	c.t.Helper()
 	dev := newFakeDevice()
 	clk := &fakeClock{}
@@ -430,7 +432,8 @@ func TestClassifyUpError(t *testing.T) {
 	}{
 		{err: "tsnet.Up: backend: invalid key: unable to validate API key", rejected: true},
 		{err: "tsnet.Up: backend: node registration rate limited; will retry after 1m0s"},
-		{err: "tsnet.Up: backend: tailnet requires logging to be enabled. Remove --no-logs-no-support from tailscaled command line."},
+		{err: "tsnet.Up: backend: tailnet requires logging to be enabled. " +
+			"Remove --no-logs-no-support from tailscaled command line."},
 		{err: "tsnet.Up: context deadline exceeded"},
 	} {
 		if got := errors.Is(classifyUpError(errors.New(tc.err)), ErrCredentialsRejected); got != tc.rejected {
