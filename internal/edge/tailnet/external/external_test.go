@@ -18,6 +18,7 @@ import (
 
 const (
 	testNetwork   = "2001:db8:1::/48"
+	topPool       = "2001:db8:1:ffff:ffff:ffff:ffff:ff00/120"
 	smallNetwork  = "2001:db8:1::100/120"
 	network112    = "2001:db8:1::/112"
 	testNamespace = "tenant"
@@ -46,9 +47,9 @@ func TestChoosePool(t *testing.T) {
 		taken         []string
 		want          string
 	}{
-		{name: "top of the network", network: testNetwork, want: "2001:db8:1:ffff:ffff:ffff:ffff:ff00/120"},
+		{name: "top of the network", network: testNetwork, want: topPool},
 		{name: "skips taken pools", network: testNetwork,
-			taken: []string{"2001:db8:1:ffff:ffff:ffff:ffff:ff00/120", "2001:db8:1:ffff:ffff:ffff:ffff:fe80/121"},
+			taken: []string{topPool, "2001:db8:1:ffff:ffff:ffff:ffff:fe80/121"},
 			want:  "2001:db8:1:ffff:ffff:ffff:ffff:fd00/120"},
 		{name: "skips a subnet covering the top", network: testNetwork, taken: []string{"2001:db8:1:ffff::/64"},
 			want: "2001:db8:1:fffe:ffff:ffff:ffff:ff00/120"},
@@ -121,12 +122,12 @@ func TestDesiredEdgeService(t *testing.T) {
 	et.Spec.TrafficPolicy = &galacticv1alpha1.TrafficPolicyBindingSpec{
 		EgressPolicyRef: &galacticv1alpha1.LocalPolicyReference{Name: egressPolicy},
 	}
-	svc := DesiredEdgeService(et, "tailnet-external", netip.MustParsePrefix("2001:db8:1:ffff:ffff:ffff:ffff:ff00/120"))
+	svc := DesiredEdgeService(et, "tailnet-external", netip.MustParsePrefix(topPool))
 	if svc.Name != testService || svc.Namespace != testNamespace || !metav1.IsControlledBy(svc, et) ||
 		svc.Spec.ProviderRef.Name != "tailnet-external" || svc.Spec.VPCRef != et.Spec.VPCRef ||
 		strings.Join(svc.Spec.Capabilities, ",") != "PacketAccess,PrefixReachability" ||
 		strings.Join(svc.Spec.Prefixes, ",") != TailnetPrefix.String() ||
-		svc.Spec.ClientPool != "2001:db8:1:ffff:ffff:ffff:ffff:ff00/120" ||
+		svc.Spec.ClientPool != topPool ||
 		svc.Spec.TrafficPolicy.EgressPolicyRef.Name != egressPolicy {
 		t.Fatalf("unexpected EdgeService %+v", svc)
 	}

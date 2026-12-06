@@ -124,12 +124,15 @@ const (
 	keyName   = "authkey"
 )
 
-// newKey creates the source auth key Secret holding value.
-func (f *fixture) newKey(value string) *corev1.Secret {
+// firstKey is the auth key the source Secret holds when created.
+const firstKey = "tskey-auth-1"
+
+// newKey creates the source auth key Secret holding firstKey.
+func (f *fixture) newKey() *corev1.Secret {
 	f.t.Helper()
 	s := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: f.ns, Name: keySecret},
-		Data:       map[string][]byte{keyName: []byte(value)},
+		Data:       map[string][]byte{keyName: []byte(firstKey)},
 	}
 	f.create(s)
 	return s
@@ -197,7 +200,7 @@ func (f *fixture) condition(et *galacticv1alpha1.ExternalTailnet, typ string) me
 // policy change and deletion.
 func TestServiceAndKeyCopy(t *testing.T) {
 	f := newFixture(t)
-	f.newKey("tskey-auth-1")
+	f.newKey()
 	et := f.newTailnet("office")
 	f.reconcile(et)
 
@@ -215,7 +218,7 @@ func TestServiceAndKeyCopy(t *testing.T) {
 		t.Fatalf("unexpected EdgeService spec %+v", svc.Spec)
 	}
 	cp, ok := f.keyCopy(et)
-	if !ok || string(cp.Data[KeyCopyDataKey]) != "tskey-auth-1" || cp.Labels[LabelUID] != string(live.UID) {
+	if !ok || string(cp.Data[KeyCopyDataKey]) != firstKey || cp.Labels[LabelUID] != string(live.UID) {
 		t.Fatalf("unexpected key copy %+v", cp)
 	}
 	if !strings.Contains(strings.Join(live.Finalizers, ","), Finalizer) {
@@ -267,7 +270,7 @@ func TestKeyRotation(t *testing.T) {
 		t.Fatal("copied a key that does not exist")
 	}
 
-	src := f.newKey("tskey-auth-1")
+	src := f.newKey()
 	f.reconcile(et)
 	src.Data[keyName] = []byte("tskey-auth-2")
 	if err := f.c.Update(f.ctx, src); err != nil {
@@ -286,7 +289,7 @@ func TestKeyRotation(t *testing.T) {
 // TestPrefixOutsideVPC covers an advertised prefix outside the gVPC.
 func TestPrefixOutsideVPC(t *testing.T) {
 	f := newFixture(t)
-	f.newKey("tskey-auth-1")
+	f.newKey()
 	et := f.newTailnet("office")
 	f.reconcile(et)
 	if _, ok := f.service(et); !ok {
@@ -319,7 +322,7 @@ func TestPrefixOutsideVPC(t *testing.T) {
 // tailnet prefix route core refuses with PrefixConflict.
 func TestAddressOverlap(t *testing.T) {
 	f := newFixture(t)
-	f.newKey("tskey-auth-1")
+	f.newKey()
 	first := f.newTailnet("first")
 	f.reconcile(first)
 	second := f.newTailnet("second")
@@ -382,7 +385,7 @@ func TestAddressOverlap(t *testing.T) {
 // ExternalTailnet does not control.
 func TestForeignService(t *testing.T) {
 	f := newFixture(t)
-	f.newKey("tskey-auth-1")
+	f.newKey()
 	foreign := &galacticv1alpha1.EdgeService{
 		ObjectMeta: metav1.ObjectMeta{Namespace: f.ns, Name: ServiceName("office")},
 		Spec: galacticv1alpha1.EdgeServiceSpec{
