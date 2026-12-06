@@ -119,7 +119,7 @@ Registration, route approval and primary state are facts only each provider inst
 1. Each instance writes one `ExternalTailnetReport` per `ExternalTailnet` it serves, in the provider's own namespace.
 2. The reconciler reads the reports and the tailnet prefix `EdgeRoute`, and writes `ExternalTailnet.status`. `routeHolder` comes from the route's accepted holder in core's status, not from the report.
 
-The report kind, its aggregation, the provider's reports, and the RBAC and admission policy below all exist. The RBAC and policy are in `config/tailnet/components/external-reports`, which the external bundle includes. A report holds the instance's pod UID and `EdgeInstance`, the `EdgeService` it serves, and the instance's registered flag, rejection reason, tailnet node ID and addresses, routes-approved flag and primary flag. It is named `etr-<podUID>-<serviceUID>`, as an attachment is named for its pod and service.
+The report kind, its aggregation, the provider's reports, and the RBAC and admission policy below all exist. The RBAC and policy are in `config/tailnet/components/external-reports`. Nothing includes that component yet. The external bundle will include it, along with the namespace, the ServiceAccount and the provider StatefulSet, when packaging lands ([#1635](https://github.com/datum-cloud/galactic/issues/1635)). A report holds the instance's pod UID and `EdgeInstance`, the `EdgeService` it serves, and the instance's registered flag, rejection reason, tailnet node ID and addresses, routes-approved flag and primary flag. It is named `etr-<podUID>-<serviceUID>`, as an attachment is named for its pod and service.
 
 It needs:
 

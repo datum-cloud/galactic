@@ -11,8 +11,19 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/claim"
 	"go.datum.net/galactic/internal/edge/tailnet/datapath"
 )
@@ -65,6 +76,92 @@ func TestModeConfig(t *testing.T) {
 	}
 	if _, err := New(cfg("headscale", false)); err == nil {
 		t.Error("an unknown mode was accepted")
+	}
+}
+
+// logoutEngine is a fake engine that counts logouts and closes.
+type logoutEngine struct {
+	fakeEngine
+	logouts int
+}
+
+func (e *logoutEngine) Logout(context.Context) error {
+	e.logouts++
+	return nil
+}
+
+// TestExternalKeepsEngineOnReadError: a failed read of the ExternalTailnet
+// or the key copy keeps a running engine and its node, and the report then
+// written still says it is registered. A missing ExternalTailnet stops the
+// engine and logs it out.
+func TestExternalKeepsEngineOnReadError(t *testing.T) {
+	scheme := runtime.NewScheme()
+	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+	utilruntime.Must(galacticv1alpha1.AddToScheme(scheme))
+	for _, tc := range []struct {
+		name    string
+		fail    func(client.Object) bool
+		err     error
+		stopped bool
+	}{
+		{name: "ExternalTailnet read fails",
+			fail: func(o client.Object) bool { _, ok := o.(*galacticv1alpha1.ExternalTailnet); return ok },
+			err:  apierrors.NewServiceUnavailable("etcd blip")},
+		{name: "key copy read fails",
+			fail: func(o client.Object) bool { _, ok := o.(*corev1.Secret); return ok },
+			err:  apierrors.NewServiceUnavailable("etcd blip")},
+		{name: "ExternalTailnet gone",
+			fail: func(o client.Object) bool { _, ok := o.(*galacticv1alpha1.ExternalTailnet); return ok },
+			err: apierrors.NewNotFound(schema.GroupResource{Group: galacticv1alpha1.GroupVersion.Group,
+				Resource: "externaltailnets"}, "corp"),
+			stopped: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			et := &galacticv1alpha1.ExternalTailnet{ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: "corp",
+				UID: "et-uid"}}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(et).WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object,
+					opts ...client.GetOption) error {
+					if tc.fail(obj) {
+						return tc.err
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+			p, err := New(Config{
+				Client: c, Provider: providerName, Mode: ModeExternal, Slots: 1, Claims: &claim.Instance{},
+				Pod:         Pod{Namespace: podNS, UID: "pod-uid", Node: nodeName},
+				OpenDevice:  func(string) (datapath.PacketDevice, error) { return nil, nil },
+				StartEngine: func(context.Context, EngineParams) (Engine, error) { return nil, nil },
+				Log:         testLog(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.inst = &galacticv1alpha1.EdgeInstance{ObjectMeta: metav1.ObjectMeta{Name: "ei-pod-uid"}}
+			e := &logoutEngine{}
+			e.set(datapath.Netmap{NodeID: "node", ApprovedRoutes: []netip.Prefix{externalPrefix}}, true)
+			a := &attachment{svc: types.NamespacedName{Namespace: tenantNS, Name: "et-corp"}, svcUID: "svc-uid",
+				tailnet: types.NamespacedName{Namespace: tenantNS, Name: "corp"}, name: "ea-pod-uid-svc-uid",
+				engine: e, routes: []netip.Prefix{externalPrefix}}
+			if err := p.reconcileExternal(context.Background(), a, "et-uid"); err == nil {
+				t.Fatal("reconcile succeeded on a failed read")
+			}
+			if stopped := a.engine == nil; stopped != tc.stopped {
+				t.Fatalf("engine stopped %v, want %v", stopped, tc.stopped)
+			}
+			if want := map[bool]int{true: 1, false: 0}[tc.stopped]; e.logouts != want || e.closed != tc.stopped {
+				t.Errorf("logouts %d, closed %v; want %d, %v", e.logouts, e.closed, want, tc.stopped)
+			}
+			var r galacticv1alpha1.ExternalTailnetReport
+			if err := c.Get(context.Background(), client.ObjectKey{Namespace: podNS,
+				Name: ReportName("pod-uid", "svc-uid")}, &r); err != nil {
+				t.Fatalf("no report written: %v", err)
+			}
+			if r.Spec.Registered == tc.stopped {
+				t.Errorf("report registered %v with the engine stopped %v", r.Spec.Registered, tc.stopped)
+			}
+		})
 	}
 }
 

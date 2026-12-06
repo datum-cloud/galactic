@@ -34,6 +34,10 @@ const logoutTimeout = 5 * time.Second
 // maxHostname is the longest hostname a tailnet node gets: one DNS label.
 const maxHostname = 63
 
+// reportResync is how often an unchanged report is checked against the
+// API.
+const reportResync = time.Minute
+
 // externalState is an attachment's state in external mode. The provider's
 // mutex guards rejection; the reconcile loop alone reads the rest.
 type externalState struct {
@@ -50,8 +54,10 @@ type externalState struct {
 	// failing start does not register with the tailnet every pass.
 	failures  int
 	nextStart time.Time
-	// reported is the report spec last written; nil before the first.
-	reported *galacticv1alpha1.ExternalTailnetReportSpec
+	// reported is the report spec last written, at reportedAt; nil before
+	// the first.
+	reported   *galacticv1alpha1.ExternalTailnetReportSpec
+	reportedAt time.Time
 }
 
 // ReportName is the name of the ExternalTailnetReport a pod writes for one
@@ -86,10 +92,19 @@ func externalHostname(vpc string, slot int) string {
 // the engine on the programmed attachment and reports the engine's state.
 // It neither forwards nor claims a route; the engine's table admits no
 // device.
+//
+// Stopping an external engine logs its node out of the customer's tailnet,
+// so only a decisive answer stops it: the ExternalTailnet or the key copy
+// is gone or names another owner, or the attachment is gone or refused. A
+// failed read keeps the engine running and is retried next pass. Every
+// path writes the report, so it never claims a node that stopped.
 func (p *Provider) reconcileExternal(ctx context.Context, a *attachment, ownerUID types.UID) error {
+	defer p.writeReport(ctx, a)
 	var et galacticv1alpha1.ExternalTailnet
 	if err := p.cfg.Client.Get(ctx, a.tailnet, &et); err != nil {
-		p.stopEngine(a)
+		if apierrors.IsNotFound(err) {
+			p.stopEngine(a)
+		}
 		return fmt.Errorf("read ExternalTailnet %s: %w", a.tailnet, err)
 	}
 	if et.UID != ownerUID {
@@ -98,13 +113,11 @@ func (p *Provider) reconcileExternal(ctx context.Context, a *attachment, ownerUI
 	}
 	key, digest, err := p.readKeyCopy(ctx, ownerUID)
 	if err != nil {
-		p.stopEngine(a)
 		return err
 	}
 	if key == "" {
 		p.stopEngine(a)
 		p.setRejection(a, galacticv1alpha1.ExternalTailnetReportAuthKeyNotFound, "")
-		p.writeReport(ctx, a)
 		return nil
 	}
 	if a.ext.rejection == galacticv1alpha1.ExternalTailnetReportAuthKeyNotFound {
@@ -112,18 +125,15 @@ func (p *Provider) reconcileExternal(ctx context.Context, a *attachment, ownerUI
 	}
 	att, err := p.ensureAttachment(ctx, a)
 	if err != nil || att == nil {
-		p.writeReport(ctx, a)
 		return err
 	}
 	if a.engine == nil && a.ext.rejection == galacticv1alpha1.ExternalTailnetReportCredentialsRejected &&
 		a.ext.rejectedKey == digest {
 		// The same key fails the same way; wait for it to change.
-		p.writeReport(ctx, a)
 		return nil
 	}
 	routes, err := advertisedPrefixes(&et)
 	if err != nil {
-		p.stopEngine(a)
 		return err
 	}
 	if a.engine != nil && a.ext.startedKey != digest && !a.engine.InPoll() {
@@ -139,7 +149,6 @@ func (p *Provider) reconcileExternal(ctx context.Context, a *attachment, ownerUI
 	}
 	started := a.engine == nil
 	if started && p.cfg.Now().Before(a.ext.nextStart) {
-		p.writeReport(ctx, a)
 		return nil
 	}
 	err = p.serve(ctx, a, att, EngineParams{
@@ -162,7 +171,6 @@ func (p *Provider) reconcileExternal(ctx context.Context, a *attachment, ownerUI
 			a.ext.startedKey, a.ext.failures = digest, 0
 		}
 	}
-	p.writeReport(ctx, a)
 	return err
 }
 
@@ -272,11 +280,14 @@ func (p *Provider) reportSpec(ctx context.Context, a *attachment) galacticv1alph
 	return spec
 }
 
-// writeReport writes a's ExternalTailnetReport when it changed. Failures
-// are logged; the next pass writes it again.
+// writeReport writes a's ExternalTailnetReport when it changed, and checks
+// it against the API every reportResync, so a report deleted or changed by
+// someone else is written again. Failures are logged; the next pass writes
+// it again.
 func (p *Provider) writeReport(ctx context.Context, a *attachment) {
 	spec := p.reportSpec(ctx, a)
-	if a.ext.reported != nil && reflect.DeepEqual(*a.ext.reported, spec) {
+	if a.ext.reported != nil && reflect.DeepEqual(*a.ext.reported, spec) &&
+		p.cfg.Now().Sub(a.ext.reportedAt) < reportResync {
 		return
 	}
 	name := ReportName(p.cfg.Pod.UID, string(a.svcUID))
@@ -292,6 +303,7 @@ func (p *Provider) writeReport(ctx context.Context, a *attachment) {
 	case err != nil:
 	case r.Spec.PodUID != spec.PodUID || r.Spec.ServiceRef != spec.ServiceRef || r.Spec.InstanceRef != spec.InstanceRef:
 		err = fmt.Errorf("report %s names pod %q and service %q", name, r.Spec.PodUID, r.Spec.ServiceRef.UID)
+	case reflect.DeepEqual(r.Spec, spec):
 	default:
 		r.Spec = spec
 		err = p.cfg.Client.Update(ctx, &r)
@@ -300,7 +312,7 @@ func (p *Provider) writeReport(ctx context.Context, a *attachment) {
 		p.log.Warn("could not write report", "report", name, "error", err)
 		return
 	}
-	a.ext.reported = &spec
+	a.ext.reported, a.ext.reportedAt = &spec, p.cfg.Now()
 	p.log.Debug("report written", "report", name, "registered", spec.Registered, "rejection", spec.Rejection,
 		"routesApproved", spec.RoutesApproved, "primary", spec.Primary)
 }
