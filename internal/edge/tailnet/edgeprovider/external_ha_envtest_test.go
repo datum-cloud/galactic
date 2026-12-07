@@ -29,6 +29,13 @@ import (
 // secondPrefix is a second gVPC prefix an ExternalTailnet advertises.
 var secondPrefix = netip.MustParsePrefix("2001:db8:7:1::/64")
 
+// The HA tests' gVPC and the boot ID of every instance.
+const (
+	haVPCName = "prod"
+	haVPCUID  = "vpc-uid"
+	haBootID  = "boot"
+)
+
 // haEngine is a fake engine that runs a hook when it logs out.
 type haEngine struct {
 	*fakeEngine
@@ -80,6 +87,15 @@ func (in *haInstance) setPrimary(routes ...netip.Prefix) {
 	}
 }
 
+// dropStream takes the instance's map stream down, keeping its last netmap.
+func (in *haInstance) dropStream() {
+	in.mu.Lock()
+	defer in.mu.Unlock()
+	if in.engine != nil {
+		in.engine.set(in.nm, false)
+	}
+}
+
 // haHarness runs instances of one ExternalTailnet's EdgeService on one API
 // server and one fake clock, and stands in for Edge core's route acceptance.
 type haHarness struct {
@@ -103,7 +119,7 @@ func startHA(t *testing.T, n int, prefixes ...netip.Prefix) *haHarness {
 	et := &galacticv1alpha1.ExternalTailnet{
 		ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: externalName},
 		Spec: galacticv1alpha1.ExternalTailnetSpec{
-			VPCRef:           galacticv1alpha1.EdgeVPCReference{Name: "prod", UID: "vpc-uid"},
+			VPCRef:           galacticv1alpha1.EdgeVPCReference{Name: haVPCName, UID: haVPCUID},
 			AuthKeySecretRef: galacticv1alpha1.ExternalTailnetSecretKeyReference{Name: "tskey", Key: "key"},
 			Tags:             []string{externalTag},
 		},
@@ -161,7 +177,7 @@ func (h *haHarness) newInstance(slot, slots int) *haInstance {
 		Slot: slot, Slots: slots,
 		Claims: &claim.Instance{ID: pod, Clock: h.clk.read, Params: params,
 			Store: provider.InstanceStore{Client: h.c, Namespace: podNS}},
-		Pod: Pod{Namespace: podNS, Name: "tailnet-provider-" + pod, UID: pod, Node: nodeName, BootID: "boot"},
+		Pod: Pod{Namespace: podNS, Name: "tailnet-provider-" + pod, UID: pod, Node: nodeName, BootID: haBootID},
 		OpenDevice: func(string) (datapath.PacketDevice, error) {
 			return &packetDevice{closed: make(chan struct{})}, nil
 		},
@@ -186,7 +202,7 @@ func (h *haHarness) newInstance(slot, slots int) *haInstance {
 		h.t.Fatal(err)
 	}
 	p.inst, err = provider.CreateInstance(context.Background(), h.c, provider.NewInstance(podNS, providerName,
-		"tailnet-provider-"+pod, pod, nodeName, "boot"))
+		"tailnet-provider-"+pod, pod, nodeName, haBootID))
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -488,6 +504,30 @@ func TestExternalShutdownReleasesBeforeLogout(t *testing.T) {
 	}
 	if !slices.Equal(releasedAtLogout, []bool{true}) {
 		t.Errorf("claim released at logout: %v, want one logout after the release", releasedAtLogout)
+	}
+}
+
+// TestExternalStreamDownReleases: while the map stream is down the last
+// netmap may be stale, so the instance stops forwarding and releases its
+// claim, and claims again at the next epoch once the stream is back.
+func TestExternalStreamDownReleases(t *testing.T) {
+	h := startHA(t, 1, externalPrefix)
+	in := h.insts[0]
+	epoch := h.holdAccepted(in)
+
+	in.dropStream()
+	h.pass(in)
+	if h.forwarding(in) {
+		t.Error("forwarding with the map stream down")
+	}
+	if cl := h.route().Spec.Claim; !cl.Released {
+		t.Errorf("claim not released: %+v", cl)
+	}
+
+	in.setPrimary(externalPrefix)
+	h.pass(in)
+	if cl := h.route().Spec.Claim; cl.Released || cl.Epoch <= epoch {
+		t.Errorf("claim after the stream came back: %+v, want one above epoch %d", cl, epoch)
 	}
 }
 
