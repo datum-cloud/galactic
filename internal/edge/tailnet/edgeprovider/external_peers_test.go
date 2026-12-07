@@ -313,4 +313,18 @@ func TestPrefixWithdrawalSurvivesNetmapError(t *testing.T) {
 	if !x.toTailnet(withdrawn, extPeerA) {
 		t.Error("the prefix added back does not forward after the netmap recovered")
 	}
+
+	// With the map stream down, a peer new to the netmap is not admitted,
+	// and the peer already admitted keeps forwarding.
+	e.set(datapath.Netmap{PrimaryRoutes: both, Peers: []datapath.Peer{netmapPeer([]netip.Addr{extPeerA}),
+		netmapPeer([]netip.Addr{extPeerC})}}, false)
+	if err := p.reconcilePeers(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	if x.toGVPC(t, extPeerC, extWorkload) {
+		t.Error("a peer from a netmap read while the stream is down was admitted")
+	}
+	if !x.toGVPC(t, extPeerA, extWorkload) {
+		t.Error("the admitted peer stopped forwarding while the stream is down")
+	}
 }
