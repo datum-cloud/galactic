@@ -322,6 +322,55 @@ func TestTranslatedMalformedDropped(t *testing.T) {
 	}
 }
 
+// authHeader returns an IPv6 Authentication Header with a 12-byte ICV,
+// followed by a transport header next.
+func authHeader(next byte) []byte {
+	h := make([]byte, 24)
+	h[0], h[1] = next, 24/4-2
+	return h
+}
+
+// TestTranslatedAuthHeaderDropped: a packet with an Authentication Header
+// is dropped both ways, also behind a first fragment header. Its
+// integrity check covers the addresses, so a rewritten packet would fail
+// it at the receiver.
+func TestTranslatedAuthHeaderDropped(t *testing.T) {
+	tn, dev := newTranslatedTUN(t)
+	tcp := func(src, dst netip.Addr) []byte { return segment(src, dst, protoTCP, nil) }
+	ah := func(src, dst netip.Addr) []byte {
+		return ipv6(src, dst, protoAH, append(authHeader(protoTCP), tcp(src, dst)...))
+	}
+	fragmented := ipv6(peerA, gvpcAddr, protoFragment,
+		append([]byte{protoAH, 0, 0, 1, 0, 0, 0, 9}, append(authHeader(protoTCP), tcp(peerA, gvpcAddr)...)...))
+	for _, tc := range []struct {
+		name string
+		pkt  []byte
+		vpc  bool
+	}{
+		{"toward the gVPC", ah(peerA, gvpcAddr), true},
+		{"first fragment toward the gVPC", fragmented, true},
+		{"toward the tailnet", ah(gvpcAddr, mappedA), false},
+	} {
+		dir := directionToDevices
+		if tc.vpc {
+			dir = directionToVPC
+		}
+		before := tn.Dropped(dir, dropUnsupportedHeader)
+		var got []byte
+		if tc.vpc {
+			got = toVPC(t, tn, dev, tc.pkt)
+		} else {
+			got = toTailnet(t, tn, dev, tc.pkt)
+		}
+		if got != nil {
+			t.Errorf("%s: forwarded", tc.name)
+		}
+		if tn.Dropped(dir, dropUnsupportedHeader) != before+1 {
+			t.Errorf("%s: not counted as %s", tc.name, dropUnsupportedHeader)
+		}
+	}
+}
+
 // TestTranslatedDrops: a peer without a mapping, a mapped address no peer
 // holds, and a peer's tailnet address used from the gVPC are all dropped
 // as unknown peers, and a peer that leaves the netmap stops at once both

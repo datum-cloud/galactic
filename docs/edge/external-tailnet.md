@@ -74,7 +74,7 @@ For these four, no `EdgeService` is issued, and the `EdgeService` and key copy i
 
 1. Adds the finalizer `tailnet.galactic.datumapis.com/external-tailnet`.
 2. Checks the gVPC, and that every advertised prefix is inside one of its IPv6 networks.
-3. For a `Translated` link, refuses a gVPC with an address inside the tailnet prefix, and allocates the link's `/96` once ([Translated mode](#translated-mode)).
+3. For a `Translated` link, refuses a gVPC with an address inside the tailnet prefix, and allocates the link's `/96` once ([Translated mode](#translated-mode)). It rechecks the link when a `VPCAttachment` of the gVPC changes, so a link refused for a workload subnet is served once that subnet goes.
 4. Issues the `EdgeService` `et-<name>` in the `ExternalTailnet`'s namespace, with the `ExternalTailnet` as its controlling owner:
    - it grants `PacketAccess` and `PrefixReachability`;
    - it grants the route prefix: `fd7a:115c:a1e0::/48` for `Routed`, the allocated `/96` for `Translated`;
@@ -155,6 +155,7 @@ Every dropped packet is counted in `galactic_tailnet_provider_dropped_packets_to
 | ------------------------- | ------------ | --------------------------------------------------------------------------------------- |
 | `not_forwarding`          | both         | the lease has lapsed, core doesn't accept the route claim, or the engine is stopping    |
 | `malformed`               | both         | the packet isn't IPv6, or `Translated` mode cannot rewrite it with a valid checksum     |
+| `unsupported_header`      | both         | `Translated` mode cannot rewrite a packet with an Authentication Header                 |
 | `not_primary`             | `to_vpc`     | the engine isn't primary for every advertised prefix                                    |
 | `unknown_peer`            | both         | the tailnet address is no peer in the current netmap, or no peer holds the gVPC address |
 | `destination_not_allowed` | `to_vpc`     | the destination is outside the `advertisedPrefixes`                                     |
@@ -190,7 +191,7 @@ The TUN rewrites each packet it passes:
 - toward the gVPC, the source from the peer's tailnet address to its gVPC address;
 - toward the tailnet, the destination from the peer's gVPC address to its tailnet address. A gVPC packet to an address no current peer holds is dropped as `unknown_peer`.
 
-It updates the TCP, UDP and ICMPv6 checksum incrementally (RFC 1624), past any extension headers; a non-first fragment, which has no transport header, has only its address rewritten. In an ICMPv6 error it also rewrites the address of the quoted packet, the other side of the original flow, updates the quoted transport checksum, and carries both changes into the error's checksum. [`translate_test.go`](../../internal/edge/tailnet/datapath/translate_test.go) checks each checksum against a full recomputation.
+It updates the TCP, UDP and ICMPv6 checksum incrementally (RFC 1624), past any extension headers; a non-first fragment, which has no transport header, has only its address rewritten. It drops a packet with an IPv6 Authentication Header as `unsupported_header`: the header's integrity check covers the addresses, so the receiver would discard the rewritten packet. In an ICMPv6 error it also rewrites the address of the quoted packet, the other side of the original flow, updates the quoted transport checksum, and carries both changes into the error's checksum. [`translate_test.go`](../../internal/edge/tailnet/datapath/translate_test.go) checks each checksum against a full recomputation.
 
 DNS names for gVPC addresses are not published; `status.peers` lists the mapping.
 

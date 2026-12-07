@@ -63,18 +63,18 @@ func translations(ms []Mapping, peers map[netip.Addr]struct{}) (toMapped, toTail
 // from the peer's tailnet address to its gVPC address. When the packet is
 // an ICMPv6 error about a packet the gVPC sent the peer, the quoted
 // packet's destination is rewritten the same way. It returns false, and
-// leaves pkt unchanged, for a packet it cannot rewrite with a valid
-// checksum (rewrite).
-func translateToVPC(pkt []byte, toMapped map[netip.Addr]netip.Addr) bool {
+// returns the drop reason, and leaves pkt unchanged, for a packet it
+// cannot rewrite validly (rewrite).
+func translateToVPC(pkt []byte, toMapped map[netip.Addr]netip.Addr) string {
 	return rewrite(pkt, srcOffset, dstOffset, toMapped)
 }
 
 // translateToTailnet rewrites a packet the gVPC sends a peer: its
 // destination from the peer's gVPC address to its tailnet address. When the
 // packet is an ICMPv6 error about a packet the peer sent, the quoted
-// packet's source is rewritten the same way. It returns false, and leaves
-// pkt unchanged, for a packet it cannot rewrite with a valid checksum.
-func translateToTailnet(pkt []byte, toTailnet map[netip.Addr]netip.Addr) bool {
+// packet's source is rewritten the same way. It returns the drop reason,
+// and leaves pkt unchanged, for a packet it cannot rewrite validly.
+func translateToTailnet(pkt []byte, toTailnet map[netip.Addr]netip.Addr) string {
 	return rewrite(pkt, dstOffset, srcOffset, toTailnet)
 }
 
@@ -89,6 +89,10 @@ const (
 	transportAbsent
 	// transportTruncated: the extension headers run past the packet.
 	transportTruncated
+	// transportUnsupported: the packet carries an Authentication Header,
+	// whose integrity check covers the addresses, so no rewrite can keep
+	// it valid.
+	transportUnsupported
 )
 
 // rewrite replaces the address at off in the IPv6 packet pkt by its value
@@ -97,41 +101,47 @@ const (
 // quotedOff, the other side, as the quoted packet travelled the other way.
 // A non-first fragment has no transport header, so only its address
 // changes; the first fragment's checksum covers the whole datagram, and the
-// address enters it once, so updating it there is enough. It returns false,
-// changing nothing, when the extension headers run past the packet, or a
-// TCP, UDP or ICMPv6 header is too short to hold its checksum: rewriting
-// the address alone would pass a packet whose checksum cannot verify.
-func rewrite(pkt []byte, off, quotedOff int, m map[netip.Addr]netip.Addr) bool {
+// address enters it once, so updating it there is enough. It returns
+// malformed, changing nothing, when the extension headers run past the
+// packet, or a TCP, UDP or ICMPv6 header is too short to hold its checksum:
+// rewriting the address alone would pass a packet whose checksum cannot
+// verify. It returns unsupported_header, changing nothing, for a packet
+// with an Authentication Header, whose integrity check the receiver would
+// fail once an address changed.
+func rewrite(pkt []byte, off, quotedOff int, m map[netip.Addr]netip.Addr) string {
 	if len(pkt) < ipv6HeaderLen {
-		return false
+		return dropMalformed
 	}
 	old := [16]byte(pkt[off : off+16])
 	to, ok := m[netip.AddrFrom16(old)]
 	if !ok {
-		return false
+		return dropMalformed
 	}
 	next := to.As16()
 	proto, l4, state := transport(pkt)
-	if state == transportTruncated {
-		return false
+	switch state {
+	case transportTruncated:
+		return dropMalformed
+	case transportUnsupported:
+		return dropUnsupportedHeader
 	}
 	field, hasChecksum := -1, false
 	if state == transportFound {
 		if _, known := checksumOffset(proto); known {
 			if field, hasChecksum = checksumField(pkt, proto, l4); !hasChecksum {
-				return false
+				return dropMalformed
 			}
 		}
 	}
 	copy(pkt[off:off+16], next[:])
 	if !hasChecksum {
-		return true
+		return ""
 	}
 	updateChecksum(pkt, field, proto, old[:], next[:])
 	if proto == protoICMPv6 && pkt[l4] <= icmpv6ErrorMax {
 		rewriteQuoted(pkt, l4, quotedOff, m)
 	}
-	return true
+	return ""
 }
 
 // rewriteQuoted replaces the address at quotedOff of the packet an ICMPv6
@@ -170,7 +180,8 @@ func rewriteQuoted(pkt []byte, icmp, quotedOff int, m map[netip.Addr]netip.Addr)
 }
 
 // transport walks pkt's extension headers and returns its transport
-// protocol and the offset of its header, or why there is none.
+// protocol and the offset of its header, or why there is none. It stops at
+// an Authentication Header: a packet carrying one cannot be rewritten.
 func transport(pkt []byte) (byte, int, transportState) {
 	if len(pkt) < ipv6HeaderLen {
 		return 0, 0, transportTruncated
@@ -192,10 +203,7 @@ func transport(pkt []byte) (byte, int, transportState) {
 			}
 			next, off = pkt[off], off+8
 		case protoAH:
-			if len(pkt) < off+2 {
-				return 0, 0, transportTruncated
-			}
-			next, off = pkt[off], off+(int(pkt[off+1])+2)*4
+			return 0, 0, transportUnsupported
 		default:
 			if off > len(pkt) {
 				return 0, 0, transportTruncated

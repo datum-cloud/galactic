@@ -238,26 +238,27 @@ func (t *Table) Has(addr netip.Addr, k key.NodePublic) bool {
 // Drop reasons, the reason label of droppedPackets. The device reasons are
 // a hosted tailnet's; the peer reasons an external tailnet's.
 const (
-	dropNotForwarding  = "not_forwarding"
-	dropMalformed      = "malformed"
-	dropUnknownDevice  = "unknown_device"
-	dropLeaseExpired   = "device_lease_expired"
-	dropNotAllowed     = "destination_not_allowed"
-	dropNotPrimary     = "not_primary"
-	dropUnknownPeer    = "unknown_peer"
-	dropNotAdvertised  = "source_not_advertised"
-	dropACLDenied      = "acl_denied"
-	directionToVPC     = "to_vpc"
-	directionToDevices = "to_devices"
+	dropNotForwarding     = "not_forwarding"
+	dropMalformed         = "malformed"
+	dropUnsupportedHeader = "unsupported_header"
+	dropUnknownDevice     = "unknown_device"
+	dropLeaseExpired      = "device_lease_expired"
+	dropNotAllowed        = "destination_not_allowed"
+	dropNotPrimary        = "not_primary"
+	dropUnknownPeer       = "unknown_peer"
+	dropNotAdvertised     = "source_not_advertised"
+	dropACLDenied         = "acl_denied"
+	directionToVPC        = "to_vpc"
+	directionToDevices    = "to_devices"
 )
 
 // dropReasons are the reasons a packet can be dropped for in each
 // direction. acl_denied is the engine's own filter's, toward the gVPC.
 var dropReasons = map[string][]string{
 	directionToVPC: {dropNotForwarding, dropMalformed, dropUnknownDevice, dropLeaseExpired, dropNotAllowed,
-		dropNotPrimary, dropUnknownPeer, dropACLDenied},
+		dropNotPrimary, dropUnknownPeer, dropACLDenied, dropUnsupportedHeader},
 	directionToDevices: {dropNotForwarding, dropMalformed, dropUnknownDevice, dropLeaseExpired, dropUnknownPeer,
-		dropNotAdvertised},
+		dropNotAdvertised, dropUnsupportedHeader},
 }
 
 // live returns the device at addr if it may forward at now, or the reason
@@ -287,8 +288,8 @@ func (t *Table) checkToVPC(pkt []byte) string {
 	}
 	if x := t.external.Load(); x != nil {
 		reason := x.checkToVPC(src, dst)
-		if reason == "" && x.translated && !translateToVPC(pkt, x.toMapped) {
-			return dropMalformed
+		if reason == "" && x.translated {
+			reason = translateToVPC(pkt, x.toMapped)
 		}
 		return reason
 	}
@@ -325,8 +326,8 @@ func (t *Table) checkToDevice(pkt []byte) string {
 			return dropUnknownPeer
 		}
 		reason := x.checkToTailnet(src, peer)
-		if reason == "" && !translateToTailnet(pkt, x.toTailnet) {
-			return dropMalformed
+		if reason == "" {
+			reason = translateToTailnet(pkt, x.toTailnet)
 		}
 		return reason
 	}
