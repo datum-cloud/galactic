@@ -15,13 +15,15 @@
 # beside this directory in the cell's overlay.
 #
 # Nothing serves until tailnet-control runs the ExternalTailnet reconciler:
-# add components/external-control to the overlay that deploys
-# config/tailnet/control (docs/edge/external-tailnet-operations.md).
+# add components/external-control to the overlay that deploys config/tailnet
+# and config/tailnet/control (docs/edge/external-tailnet-operations.md). It
+# also widens their tailnet-control-writes policy to admit this provider;
+# without it the hosted policy refuses the provider's EdgeServices.
 #
 # The objects name their namespace, tailnet-external, and the provider,
 # tailnet-external. An overlay that sets namespace: or renames either breaks
-# components/external-reports, components/external-control and the
-# tailnet-control-writes policy, which fix both names.
+# components/external-reports and components/external-control, whose RBAC
+# and policy patch fix both names.
 resources:
   - namespace.yaml
   - serviceaccount.yaml

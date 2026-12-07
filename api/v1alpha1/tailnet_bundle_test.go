@@ -76,7 +76,7 @@ func TestTailnetBundles(t *testing.T) {
 		}
 	}
 	providerAccounts := map[string][]string{}
-	var hostedPods, externalPods, externalControls int
+	var hostedPods, externalPods, externalControls, controlPolicies int
 	for _, b := range tailnetBundles {
 		objs := renderKustomization(t, filepath.Join(repo, b.dir), nil)
 		if len(objs) == 0 {
@@ -125,6 +125,11 @@ func TestTailnetBundles(t *testing.T) {
 					hostedPods++
 					checkProviderPod(t, id, s.Spec.Template.Spec)
 				}
+			case "ValidatingAdmissionPolicy":
+				if obj.GetName() == "tailnet-control-writes" {
+					controlPolicies++
+					checkControlWritesPolicy(t, id, obj, b.external)
+				}
 			case "EdgeProvider":
 				sas, _, _ := unstructured.NestedSlice(obj.Object, "spec", "serviceAccounts")
 				var accounts []string
@@ -147,6 +152,12 @@ func TestTailnetBundles(t *testing.T) {
 	if externalControls != 1 {
 		t.Errorf("tailnet-control rendered %d times with the external reconciler, want 1", externalControls)
 	}
+	// config/tailnet holds the hosted policy, and the external fixture the
+	// policy components/external-control widens.
+	if controlPolicies != 2 {
+		t.Errorf("tailnet-control-writes rendered %d times, want 2 (config/tailnet and the external fixture)",
+			controlPolicies)
+	}
 	// The provider pods run as the account the registration names, so the
 	// approval binds the provider role, and the provider policies, to them.
 	for provider, want := range map[string][]string{
@@ -155,6 +166,25 @@ func TestTailnetBundles(t *testing.T) {
 	} {
 		if got := providerAccounts[provider]; !slices.Equal(got, want) {
 			t.Errorf("EdgeProvider %s serviceAccounts = %v, want %v", provider, got, want)
+		}
+	}
+}
+
+// checkControlWritesPolicy checks that tailnet-control-writes admits the
+// external provider in every validation when external is set, and in none
+// otherwise: the hosted base must keep tailnet-control to the tailnet
+// provider, since its RBAC alone lets it write any EdgeService.
+func checkControlWritesPolicy(t *testing.T, id string, obj *unstructured.Unstructured, external bool) {
+	t.Helper()
+	validations, _, _ := unstructured.NestedSlice(obj.Object, "spec", "validations")
+	if len(validations) != 2 {
+		t.Fatalf("%s: %d validations, want 2", id, len(validations))
+	}
+	for i, v := range validations {
+		m, _ := v.(map[string]any)
+		expr, _ := m["expression"].(string)
+		if admits := strings.Contains(expr, "'"+tailnetExternalNS+"'"); admits != external {
+			t.Errorf("%s: validation %d admits the external provider = %t, want %t", id, i, admits, external)
 		}
 	}
 }

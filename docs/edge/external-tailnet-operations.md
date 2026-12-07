@@ -6,11 +6,11 @@ External mode uses the hosted service's images, `ghcr.io/datum-cloud/tailnet-con
 
 ## Deployment
 
-| Path                                         | Applies                                                                                                                                                                                                                                               | Needs from an overlay                                       |
-| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| `config/tailnet/external`                    | Namespace `tailnet-external`, ServiceAccount `tailnet-provider`, the `tailnet-provider` StatefulSet (2 replicas, `--mode=external`), its headless Service, the `EdgeProvider` `tailnet-external`, and the provider's report RBAC and admission policy | Nothing                                                     |
-| `config/tailnet/external/approval`           | The `EdgeProviderApproval` of `tailnet-external`                                                                                                                                                                                                      | Nothing. Include it once you decide to approve the provider |
-| `config/tailnet/components/external-control` | `--external-provider` and `--external-provider-namespace` on `tailnet-control`, and the reconciler's RBAC                                                                                                                                             | `config/tailnet/control` in the same overlay                |
+| Path                                         | Applies                                                                                                                                                                                                                                               | Needs from an overlay                                             |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `config/tailnet/external`                    | Namespace `tailnet-external`, ServiceAccount `tailnet-provider`, the `tailnet-provider` StatefulSet (2 replicas, `--mode=external`), its headless Service, the `EdgeProvider` `tailnet-external`, and the provider's report RBAC and admission policy | Nothing                                                           |
+| `config/tailnet/external/approval`           | The `EdgeProviderApproval` of `tailnet-external`                                                                                                                                                                                                      | Nothing. Include it once you decide to approve the provider       |
+| `config/tailnet/components/external-control` | `--external-provider` and `--external-provider-namespace` on `tailnet-control`, the reconciler's RBAC, and the widened `tailnet-control-writes` admission policy                                                                                      | `config/tailnet` and `config/tailnet/control` in the same overlay |
 
 Applying `config/tailnet/external` approves nothing: core refuses the provider's attachments until `config/tailnet/external/approval` is applied.
 
@@ -25,7 +25,9 @@ The provider pod needs nothing from its node. It has no host namespace, hostPath
 
 `tailnet-control` reads Secrets in every namespace because each `ExternalTailnet` names its auth key Secret in its own namespace, and the reconciler watches those Secrets for changes. The watch asks for metadata only, but RBAC cannot grant less than read.
 
-The `tailnet-control-writes` admission policy admits `tailnet-control`'s writes of `EdgeService`s whose `providerRef` is `tailnet-external`, outside `galactic-system`. The policy, `components/external-control` and `components/external-reports` fix the names `tailnet-external` for the namespace and the provider. A cell that renames either edits all three.
+RBAC lets `tailnet-control` write `EdgeService`s in every namespace, so the `tailnet-control-writes` admission policy is what holds it to its own provider's. In `config/tailnet` the policy admits only the hosted provider, `tailnet`. `components/external-control` patches the same policy where the overlay applies it, so it also admits `EdgeService`s whose `providerRef` is `tailnet-external`, outside `galactic-system`. A cell gets the external writes only by including the component. The component copies the base policy's other cases, so an edit to `config/tailnet/policies.yaml` is made in the component too.
+
+The component's policy patch, `components/external-reports` and `config/tailnet/external` fix the names `tailnet-external` for the namespace and the provider. A cell that renames either edits all three.
 
 ## Before you install
 

@@ -90,7 +90,7 @@ On deletion, it deletes the service, if the `ExternalTailnet` controls it, and t
 - get, list and watch on Secrets in every namespace (the watch is metadata only);
 - create, update and delete on Secrets in the provider namespace.
 
-The `tailnet-control-writes` admission policy admits `tailnet-control`'s writes of the external provider's `EdgeService`s outside `galactic-system`.
+The component also patches the `tailnet-control-writes` admission policy from `config/tailnet`, so it admits `tailnet-control`'s writes of the external provider's `EdgeService`s outside `galactic-system`. A cell without the component keeps the hosted policy, which refuses them.
 
 ## Provider in external mode
 
