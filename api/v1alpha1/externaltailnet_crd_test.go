@@ -200,7 +200,7 @@ func externalTailnetPeer(name string) *galacticv1alpha1.ExternalTailnetPeer {
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
 		Spec: galacticv1alpha1.ExternalTailnetPeerSpec{
 			ExternalTailnetRef: galacticv1alpha1.ExternalTailnetReference{
-				Namespace: "tenant", Name: "tailnet", UID: "00000000-0000-0000-0000-000000000003",
+				Namespace: "tenant", Name: tailnetName, UID: "00000000-0000-0000-0000-000000000003",
 			},
 			NodeID:         "nPEER1",
 			TailnetAddress: "fd7a:115c:a1e0::a",
@@ -222,7 +222,7 @@ func TestExternalTailnetPeerSchema(t *testing.T) {
 	updates := []schemaCase[pe]{
 		{"TailnetAddress", func(n pe) { n.Spec.TailnetAddress = "fd7a:115c:a1e0::b" }, ""},
 		{"NodeID", func(n pe) { n.Spec.NodeID = "nPEER2" }, "nodeID is immutable"},
-		{"TailnetRef", func(n pe) { n.Spec.ExternalTailnetRef.Name = otherValue }, "externalTailnetRef is immutable"},
+		{"ExternalTailnetRef", func(n pe) { n.Spec.ExternalTailnetRef.Name = otherValue }, "externalTailnetRef is immutable"},
 	}
 	runSchemaCases(t, c, "externaltailnetpeer", externalTailnetPeer, creates, updates)
 

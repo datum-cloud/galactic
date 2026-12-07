@@ -107,26 +107,27 @@ func testChecksumOffset(proto byte) int {
 // segment returns a transport segment of proto with payload, holding its
 // valid checksum between src and dst.
 func segment(src, dst netip.Addr, proto byte, payload []byte) []byte {
-	var l4 []byte
+	var hdr []byte
 	switch proto {
 	case protoTCP:
-		l4 = make([]byte, 20)
-		binary.BigEndian.PutUint16(l4[0:2], 40000)
-		binary.BigEndian.PutUint16(l4[2:4], 443)
-		binary.BigEndian.PutUint32(l4[4:8], 1)
-		l4[12] = 5 << 4
-		l4[13] = 0x02
-		binary.BigEndian.PutUint16(l4[14:16], 65535)
+		hdr = make([]byte, 20)
+		binary.BigEndian.PutUint16(hdr[0:2], 40000)
+		binary.BigEndian.PutUint16(hdr[2:4], 443)
+		binary.BigEndian.PutUint32(hdr[4:8], 1)
+		hdr[12] = 5 << 4
+		hdr[13] = 0x02
+		binary.BigEndian.PutUint16(hdr[14:16], 65535)
 	case protoUDP:
-		l4 = make([]byte, 8)
-		binary.BigEndian.PutUint16(l4[0:2], 40000)
-		binary.BigEndian.PutUint16(l4[2:4], 53)
-		binary.BigEndian.PutUint16(l4[4:6], uint16(8+len(payload)))
+		hdr = make([]byte, 8)
+		binary.BigEndian.PutUint16(hdr[0:2], 40000)
+		binary.BigEndian.PutUint16(hdr[2:4], 53)
+		binary.BigEndian.PutUint16(hdr[4:6], uint16(8+len(payload)))
 	case protoICMPv6:
 		// An echo request.
-		l4 = []byte{128, 0, 0, 0, 0x12, 0x34, 0, 1}
+		hdr = []byte{128, 0, 0, 0, 0x12, 0x34, 0, 1}
 	}
-	l4 = append(l4, payload...)
+	l4 := make([]byte, 0, len(hdr)+len(payload))
+	l4 = append(append(l4, hdr...), payload...)
 	binary.BigEndian.PutUint16(l4[testChecksumOffset(proto):], l4Checksum(src, dst, proto, l4))
 	return l4
 }
@@ -273,7 +274,8 @@ func TestTranslatedFragments(t *testing.T) {
 	}
 	udp := segment(peerA, gvpcAddr, protoUDP, payload)
 	frag := func(offset int, more bool, data []byte) []byte {
-		h := []byte{protoUDP, 0, 0, 0, 0, 0, 0, 7}
+		h := make([]byte, 8, 8+len(data))
+		h[0], h[7] = protoUDP, 7
 		v := uint16(offset/8) << 3
 		if more {
 			v |= 1

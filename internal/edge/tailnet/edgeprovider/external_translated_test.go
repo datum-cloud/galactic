@@ -37,7 +37,7 @@ var (
 func translatedNetmap(addrA netip.Addr, withB bool) datapath.Netmap {
 	a := netmapPeer([]netip.Addr{addrA})
 	a.NodeID = "nPEERA"
-	nm := datapath.Netmap{NodeID: "self", PrimaryRoutes: []netip.Prefix{extGVPC}, Peers: []datapath.Peer{a}}
+	nm := datapath.Netmap{NodeID: "nINSTANCE", PrimaryRoutes: []netip.Prefix{extGVPC}, Peers: []datapath.Peer{a}}
 	if withB {
 		b := netmapPeer([]netip.Addr{extPeerB})
 		b.NodeID = "nPEERB"

@@ -16,6 +16,9 @@ import (
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 )
 
+// translatedAdvertised is the gVPC prefix a Translated test link advertises.
+const translatedAdvertised = "2001:db8:120:1::/64"
+
 // newTranslated creates a Translated ExternalTailnet named name on vpc.
 func (f *fixture) newTranslated(name string, vpc *cloudv1alpha1.VPC) *galacticv1alpha1.ExternalTailnet {
 	f.t.Helper()
@@ -25,7 +28,7 @@ func (f *fixture) newTranslated(name string, vpc *cloudv1alpha1.VPC) *galacticv1
 			VPCRef:             galacticv1alpha1.EdgeVPCReference{Name: vpc.Name, UID: string(vpc.UID)},
 			AuthKeySecretRef:   galacticv1alpha1.ExternalTailnetSecretKeyReference{Name: keySecret, Key: keyName},
 			Tags:               []string{"tag:datum-test"},
-			AdvertisedPrefixes: []string{"2001:db8:120:1::/64"},
+			AdvertisedPrefixes: []string{translatedAdvertised},
 			AddressMode:        galacticv1alpha1.ExternalTailnetTranslated,
 		},
 	}
