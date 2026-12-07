@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/cluster"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
@@ -602,14 +603,24 @@ func (r *NetworkFabricIdentityReconciler) SetupWithManager(mgr ctrl.Manager) err
 	}
 
 	hubCache := r.HubCluster.GetCache()
+	resumed := make(chan event.GenericEvent)
 
 	// Once, on the leader, before anything is placed under the new scheme.
 	if err := mgr.Add(manager.RunnableFunc(r.sweepLegacyPlacements)); err != nil {
 		return fmt.Errorf("schedule the legacy placement sweep: %w", err)
 	}
 
+	// A hold lives only in this process. The claims are what outlast it, so a
+	// leader that takes over finds the releases its predecessor left pending
+	// from them, and not from an event that will never come for a network that
+	// is already gone.
+	if err := mgr.Add(manager.RunnableFunc(r.resumeReleases(resumed))); err != nil {
+		return fmt.Errorf("schedule the release resync: %w", err)
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("networkfabricidentity").
+		WatchesRawSource(source.Channel(resumed, &handler.EnqueueRequestForObject{})).
 		WatchesRawSource(source.Kind(hubCache, &networkingv1alpha.Network{},
 			&handler.TypedEnqueueRequestForObject[*networkingv1alpha.Network]{})).
 		WatchesRawSource(source.Kind(hubCache, &networkingv1alpha.NetworkContext{},

@@ -90,6 +90,16 @@ Use `config/galactic-controller/fabric/` as the deployment base and supply the p
 
 The allocator reads network intent from the hub, requests identities through platform IPAM, and writes NetworkFabricIdentity there for distribution to cells. Keep these central credentials out of cell deployments. Verify identity objects and their propagation before migrating attachment writers, following the [migration sequence](../operations/migrations/galactic-api-consolidation.md#cutover-sequence).
 
+### Releasing a gone network's identity
+
+When a network is gone, the allocator deletes its NetworkFabricIdentity and placement policy, then holds the identity claim until no member has Karmada `Work` for the identity left on the hub. A member that is offline or stuck keeps its `Work`, so the claim stays and the allocator checks again every 15 seconds. The hub credential needs read access to `work.karmada.io` `works`, which `hub-rbac.yaml` grants, and the platform IPAM credential needs `list` on `ipclaims` in `--identity-namespace`.
+
+The claim is the only record of a pending release. The leader lists the claims at start and every five minutes, and re-checks each whose network is gone, so a restart or a leader change loses no release. A claim whose name was shortened with a hash cannot be matched to a network and is never released this way; an operator releases it.
+
+`galactic_fabric_identity_release_pending{member}` is the age in seconds of the oldest hold that member is causing. A member with no hold has no series, so an alert can use the age against a threshold of its own. The age counts from when the current leader first saw the hold.
+
+This proves the identity left each member, not that the member removed the network's VRF; cells remove VRFs on the `GALACTIC_VRF_TEARDOWN_GRACE_PERIOD` timer after the identity goes.
+
 ## Further reading
 
 - [Cell traffic-policy behavior](../traffic-policy/controller.md)

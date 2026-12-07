@@ -30,9 +30,18 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+
+	"go.datum.net/galactic/internal/cloud/fabricidentity"
+	networkingv1alpha "go.datum.net/network-services-operator/api/v1alpha"
 )
 
 const (
+	// releaseResyncInterval is how often the claims are checked for gone
+	// networks whose release is still pending.
+	releaseResyncInterval = 5 * time.Minute
+
 	// memberExecutionNamespacePrefix prefixes the hub namespace Karmada keeps a
 	// member's Work objects in; the rest is the member's name.
 	memberExecutionNamespacePrefix = "karmada-es-"
@@ -54,7 +63,8 @@ var workGVK = schema.GroupVersionKind{
 // threshold is the operator's choice of how long a cell may take.
 //
 // The age is measured from when this process first saw the hold, so a leader
-// change restarts it.
+// change restarts it. The hold itself does not depend on this process: a new
+// leader finds it again from the claim; see resumeReleases.
 var releasePendingAge = metrics.NewGaugeVec(prometheus.GaugeOpts{
 	Name: "galactic_fabric_identity_release_pending",
 	Help: "Age in seconds of the oldest gone network's fabric identity whose claim is held " +
@@ -170,4 +180,63 @@ func workCarries(work *unstructured.Unstructured, namespace, networkName string)
 		}
 	}
 	return false
+}
+
+// resumeReleases returns a runnable that, on the leader, finds the gone
+// networks still holding a claim and hands each to the reconciler. It runs
+// once at start and then on a timer, so a hold survives a restart or a leader
+// change: the claim is the record, and nothing else has to be remembered.
+//
+// It never returns an error. As a manager runnable an error would stop the
+// manager, and a resync that cannot read the claims just tries again later.
+func (r *NetworkFabricIdentityReconciler) resumeReleases(events chan<- event.GenericEvent) func(context.Context) error {
+	return func(ctx context.Context) error {
+		logger := ctrl.LoggerFrom(ctx)
+		ticker := time.NewTicker(releaseResyncInterval)
+		defer ticker.Stop()
+		for {
+			err := r.resyncReleases(ctx, func(key types.NamespacedName) {
+				network := &networkingv1alpha.Network{}
+				network.Namespace = key.Namespace
+				network.Name = key.Name
+				select {
+				case events <- event.GenericEvent{Object: network}:
+				case <-ctx.Done():
+				}
+			})
+			if err != nil {
+				logger.Error(err, "could not resume pending fabric identity releases; will retry")
+			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-ticker.C:
+			}
+		}
+	}
+}
+
+// resyncReleases passes enqueue each network that holds a claim and is gone.
+// A network that lives keeps its claim, and one that cannot be read is left
+// for the next pass.
+func (r *NetworkFabricIdentityReconciler) resyncReleases(ctx context.Context, enqueue func(types.NamespacedName)) error {
+	ipamClient, err := r.IPAM.ClientForPlatform()
+	if err != nil {
+		return fmt.Errorf("reach the address service to list outstanding claims: %w", err)
+	}
+	outstanding, err := fabricidentity.OutstandingNetworks(ctx, ipamClient, r.IdentityNamespace)
+	if err != nil {
+		return err
+	}
+	for _, key := range outstanding {
+		gone, err := r.confirmedGone(ctx, key.Namespace, key.Name)
+		if err != nil {
+			ctrl.LoggerFrom(ctx).Error(err, "skipping a claim until its network can be read", "network", key.Name)
+			continue
+		}
+		if gone {
+			enqueue(key)
+		}
+	}
+	return nil
 }
