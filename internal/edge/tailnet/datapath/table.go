@@ -46,6 +46,55 @@ type Table struct {
 	// forwardUntil is the instant, on the table's clock, the attachment
 	// stops forwarding: the instance lease's deadline.
 	forwardUntil atomic.Int64
+	// external, once set, replaces the device checks with an external
+	// tailnet's (SetExternal).
+	external atomic.Pointer[externalTable]
+}
+
+// External is what the table of an external tailnet's attachment forwards
+// by. Packets pass between the tailnet's peers and the gVPC's advertised
+// prefixes, with neither address rewritten.
+type External struct {
+	// Peers are the tailnet addresses of the peers in the engine's current
+	// netmap.
+	Peers []netip.Addr
+	// Advertised are the gVPC prefixes the engine advertises.
+	Advertised []netip.Prefix
+	// Primary is set while the instance holds the tailnet's route to the
+	// gVPC: the tailnet has made its engine the primary router for every
+	// advertised prefix.
+	Primary bool
+}
+
+type externalTable struct {
+	peers      map[netip.Addr]struct{}
+	advertised []netip.Prefix
+	primary    bool
+}
+
+// SetExternal makes the table an external tailnet's and replaces what it
+// forwards by with x. A peer not in x stops forwarding at once. Peers have
+// no lease of their own: the instance lease bounds them all.
+func (t *Table) SetExternal(x External) {
+	e := &externalTable{peers: make(map[netip.Addr]struct{}, len(x.Peers)),
+		advertised: slices.Clone(x.Advertised), primary: x.Primary}
+	for _, a := range x.Peers {
+		if a.Is6() && !a.Is4In6() {
+			e.peers[a] = struct{}{}
+		}
+	}
+	t.external.Store(e)
+}
+
+// HasPeer reports whether the table is an external tailnet's and forwards
+// for the peer at addr.
+func (t *Table) HasPeer(addr netip.Addr) bool {
+	e := t.external.Load()
+	if e == nil {
+		return false
+	}
+	_, ok := e.peers[addr]
+	return ok
 }
 
 type entry struct {
@@ -131,16 +180,30 @@ func (t *Table) Has(addr netip.Addr, k key.NodePublic) bool {
 	return ok && e.key == k
 }
 
-// Drop reasons, the reason label of droppedPackets.
+// Drop reasons, the reason label of droppedPackets. The device reasons are
+// a hosted tailnet's; the peer reasons an external tailnet's.
 const (
 	dropNotForwarding  = "not_forwarding"
 	dropMalformed      = "malformed"
 	dropUnknownDevice  = "unknown_device"
 	dropLeaseExpired   = "device_lease_expired"
 	dropNotAllowed     = "destination_not_allowed"
+	dropNotPrimary     = "not_primary"
+	dropUnknownPeer    = "unknown_peer"
+	dropNotAdvertised  = "source_not_advertised"
+	dropACLDenied      = "acl_denied"
 	directionToVPC     = "to_vpc"
 	directionToDevices = "to_devices"
 )
+
+// dropReasons are the reasons a packet can be dropped for in each
+// direction. acl_denied is the engine's own filter's, toward the gVPC.
+var dropReasons = map[string][]string{
+	directionToVPC: {dropNotForwarding, dropMalformed, dropUnknownDevice, dropLeaseExpired, dropNotAllowed,
+		dropNotPrimary, dropUnknownPeer, dropACLDenied},
+	directionToDevices: {dropNotForwarding, dropMalformed, dropUnknownDevice, dropLeaseExpired, dropUnknownPeer,
+		dropNotAdvertised},
+}
 
 // live returns the device at addr if it may forward at now, or the reason
 // it may not.
@@ -166,6 +229,9 @@ func (t *Table) checkToVPC(pkt []byte) string {
 	if !ok {
 		return dropMalformed
 	}
+	if x := t.external.Load(); x != nil {
+		return x.checkToVPC(src, dst)
+	}
 	e, reason := t.live(src, now)
 	if e == nil {
 		return reason
@@ -185,12 +251,47 @@ func (t *Table) checkToDevice(pkt []byte) string {
 	if now >= t.forwardUntil.Load() {
 		return dropNotForwarding
 	}
-	_, dst, ok := addresses(pkt)
+	src, dst, ok := addresses(pkt)
 	if !ok {
 		return dropMalformed
 	}
+	if x := t.external.Load(); x != nil {
+		return x.checkToTailnet(src, dst)
+	}
 	_, reason := t.live(dst, now)
 	return reason
+}
+
+// checkToVPC checks a packet from a tailnet peer to the gVPC: the instance
+// must hold the route, the source must be a current peer, and the
+// destination must be advertised.
+func (x *externalTable) checkToVPC(src, dst netip.Addr) string {
+	if !x.primary {
+		return dropNotPrimary
+	}
+	if _, ok := x.peers[src]; !ok {
+		return dropUnknownPeer
+	}
+	if !containsAddr(x.advertised, dst) {
+		return dropNotAllowed
+	}
+	return ""
+}
+
+// checkToTailnet checks a packet from the gVPC to a tailnet peer: the
+// destination must be a current peer, and the source must be advertised.
+func (x *externalTable) checkToTailnet(src, dst netip.Addr) string {
+	if _, ok := x.peers[dst]; !ok {
+		return dropUnknownPeer
+	}
+	if !containsAddr(x.advertised, src) {
+		return dropNotAdvertised
+	}
+	return ""
+}
+
+func containsAddr(ps []netip.Prefix, a netip.Addr) bool {
+	return slices.ContainsFunc(ps, func(p netip.Prefix) bool { return p.Contains(a) })
 }
 
 // addresses returns an IPv6 packet's source and destination. Devices have

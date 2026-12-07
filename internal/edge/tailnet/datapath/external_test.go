@@ -14,6 +14,7 @@ import (
 
 	"tailscale.com/ipn"
 	"tailscale.com/net/tsaddr"
+	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 	"tailscale.com/types/logger"
 
@@ -185,14 +186,65 @@ func TestExternalSubnetRouting(t *testing.T) {
 	// routing decides which one the packet reaches.
 	for _, e := range []*Engine{routerA, routerB} {
 		waitNetmap(t, e, peerAddr)
-		e.TUN().Table().Update([]Device{{Address: peerAddr, Destinations: []netip.Prefix{gvpcPrefix}}}, true)
-		e.TUN().Table().SetForwarding(true)
+		forwardFor(e, peerAddr)
 	}
 
 	expect(t, "peer to the advertised prefix", peer.dev, devA, packet(peerAddr, gvpcWorkload))
 	expect(t, "reply from the advertised prefix", devA, peer.dev, packet(gvpcWorkload, peerAddr))
 	never(t, "peer to the router that does not advertise the prefix", peer.dev, devB,
 		packet(peerAddr, gvpcWorkload))
+}
+
+// forwardFor sets e's table to forward between the tailnet peer and the
+// gVPC prefix, as the provider does for a primary engine.
+func forwardFor(e *Engine, peer netip.Addr) {
+	e.TUN().Table().SetExternal(External{Peers: []netip.Addr{peer}, Advertised: []netip.Prefix{gvpcPrefix},
+		Primary: true})
+	e.TUN().Table().SetForwarding(true)
+}
+
+// TestExternalACLDenied: a packet the tailnet's ACL denies never reaches
+// the TUN, and the engine counts it. The control server here admits every
+// packet until the test sends the engine a packet filter that admits
+// only another source, as a tailnet policy without a grant for the peer
+// does.
+func TestExternalACLDenied(t *testing.T) {
+	c := newCustomerControl(t, validKey)
+	router, dev := c.router("router-a", gvpcPrefix)
+	c.approve(gvpcPrefix)
+	peer, peerAddr := c.tailnetPeer("laptop")
+	waitPrimary(t, "router-a", router, gvpcPrefix)
+	waitNetmap(t, router, peerAddr)
+	forwardFor(router, peerAddr)
+	expect(t, "peer to the advertised prefix before the policy", peer.dev, dev, packet(peerAddr, gvpcWorkload))
+	if n := router.ACLDenied(); n != 0 {
+		t.Fatalf("ACLDenied = %d before the policy, want 0", n)
+	}
+
+	nk, err := router.NodeKey(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A synthetic source that is no node of the tailnet.
+	deny := []tailcfg.FilterRule{{
+		SrcIPs:   []string{"fd7a:115c:a1e0::ffff/128"},
+		DstPorts: []tailcfg.NetPortRange{{IP: "*", Ports: tailcfg.PortRangeAny}},
+	}}
+	if !c.Server.AddRawMapResponse(nk, &tailcfg.MapResponse{PacketFilter: deny}) {
+		t.Fatal("the control server has no map stream to the engine")
+	}
+	deadline := time.Now().Add(timeout)
+	for router.ACLDenied() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the engine counted no ACL denial")
+		}
+		peer.dev.in <- packet(peerAddr, gvpcWorkload)
+		time.Sleep(50 * time.Millisecond)
+	}
+	never(t, "peer to the advertised prefix under the policy", peer.dev, dev, packet(peerAddr, gvpcWorkload))
+	if n := router.TUN().DroppedTotal(directionToVPC); n != 0 {
+		t.Errorf("the TUN dropped %d packets; the engine's filter should have dropped them first", n)
+	}
 }
 
 // TestExternalPrimaryFailover: with the same prefix approved on two

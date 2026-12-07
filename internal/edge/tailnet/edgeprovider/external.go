@@ -22,6 +22,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"tailscale.com/net/tsaddr"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/tailnet/datapath"
@@ -57,6 +58,9 @@ type externalState struct {
 	// failing start does not register with the tailnet every pass.
 	failures  int
 	nextStart time.Time
+	// aclDenied is the running engine's count of ACL denials already
+	// added to the TUN's acl_denied.
+	aclDenied uint64
 	// reported is the report spec last written, at reportedAt; nil before
 	// the first.
 	reported   *galacticv1alpha1.ExternalTailnetReportSpec
@@ -92,9 +96,9 @@ func externalHostname(vpc string, slot int) string {
 
 // reconcileExternal serves one ExternalTailnet EdgeService: it checks the
 // ExternalTailnet is the service's owner, reads the auth key copy, starts
-// the engine on the programmed attachment and reports the engine's state.
-// It neither forwards nor claims a route; the engine's table admits no
-// device.
+// the engine on the programmed attachment, sets what the engine's table
+// forwards (reconcilePeers) and reports the engine's state. It claims no
+// route.
 //
 // Stopping an external engine logs its node out of the customer's tailnet,
 // so only a decisive answer stops it: the ExternalTailnet or the key copy
@@ -184,7 +188,61 @@ func (p *Provider) reconcileExternal(ctx context.Context, a *attachment, ownerUI
 			a.ext.startedKey, a.ext.startedTags, a.ext.failures = digest, tags, 0
 		}
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return p.reconcilePeers(ctx, a)
+}
+
+// aclCounter is an engine that counts the packets its own filter drops
+// because the tailnet's ACL denies them.
+type aclCounter interface {
+	ACLDenied() uint64
+}
+
+// reconcilePeers sets what a's table forwards from its engine's netmap,
+// and adds the engine's new ACL denials to the TUN's drops.
+func (p *Provider) reconcilePeers(ctx context.Context, a *attachment) error {
+	p.mu.Lock()
+	engine, tun, routes := a.engine, a.tun, slices.Clone(a.routes)
+	p.mu.Unlock()
+	if engine == nil || tun == nil {
+		return nil
+	}
+	if c, ok := engine.(aclCounter); ok {
+		if n := c.ACLDenied(); n > a.ext.aclDenied {
+			tun.CountACLDenied(n - a.ext.aclDenied)
+			a.ext.aclDenied = n
+		}
+	}
+	nm, err := engine.Netmap(ctx)
+	if err != nil {
+		return fmt.Errorf("read netmap: %w", err)
+	}
+	tun.Table().SetExternal(externalPeers(nm, routes, engine.InPoll(), tun.Table()))
+	return nil
+}
+
+// externalPeers is what an external engine's table forwards by, given its
+// netmap nm and the advertised routes. A peer forwards from its own tailnet
+// IPv6 address: a single-address AllowedIP in Tailscale's IPv6 range, so a
+// /128 subnet route another peer advertises is never taken for a peer. The
+// instance holds the route while the netmap makes the engine primary for
+// every advertised prefix. While the map stream is down, live is false
+// and no peer is admitted that table does not already forward for, so a
+// stale netmap never adds one.
+func externalPeers(nm datapath.Netmap, routes []netip.Prefix, live bool, table *datapath.Table) datapath.External {
+	x := datapath.External{Advertised: routes, Primary: containsAll(nm.PrimaryRoutes, routes)}
+	for _, peer := range nm.Peers {
+		for _, pfx := range peer.Addresses {
+			addr := pfx.Addr()
+			if !pfx.IsSingleIP() || !tsaddr.TailscaleULARange().Contains(addr) || (!live && !table.HasPeer(addr)) {
+				continue
+			}
+			x.Peers = append(x.Peers, addr)
+		}
+	}
+	return x
 }
 
 // registrationDigest identifies a registration attempt: the key's digest

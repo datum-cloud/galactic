@@ -21,4 +21,14 @@
 // A packet from the packet device goes to the engine only when its
 // destination is such a device. Everything else is dropped and counted in
 // galactic_tailnet_provider_dropped_packets_total.
+//
+// On an external tailnet (Table.SetExternal) the engine is a subnet router
+// for the gVPC, and the filter checks peers instead of devices. A packet
+// from the tailnet forwards into the gVPC only while the instance holds its
+// lease and the route, its source is a peer in the current netmap, and its
+// destination is in the advertised prefixes. A packet from the gVPC goes to
+// the engine only while the lease holds, its destination is such a peer and
+// its source is in the advertised prefixes. Neither address is rewritten.
+// The engine's own packet filter enforces the tailnet's ACL first, and
+// Engine.ACLDenied counts what it drops.
 package datapath

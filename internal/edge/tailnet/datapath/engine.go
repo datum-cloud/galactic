@@ -7,6 +7,7 @@ package datapath
 import (
 	"context"
 	"errors"
+	"expvar"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"tailscale.com/tsnet"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+	"tailscale.com/util/usermetric"
 )
 
 // Netmap is what the control server's latest netmap says about the
@@ -222,6 +224,18 @@ func (e *Engine) Netmap(ctx context.Context) (Netmap, error) {
 // node.
 func (e *Engine) InPoll() bool {
 	return e.srv.Sys().HealthTracker.Get().GetInPollNetMap()
+}
+
+// ACLDenied returns how many packets from the tailnet the engine's packet
+// filter has dropped since it started because the tailnet's ACL denies
+// them. They never reach the TUN.
+func (e *Engine) ACLDenied() uint64 {
+	v := e.srv.Sys().UserMetricsRegistry().DroppedPacketsInbound().Get(
+		usermetric.DropLabels{Reason: usermetric.ReasonACL})
+	if n, ok := v.(*expvar.Int); ok && n.Value() > 0 {
+		return uint64(n.Value())
+	}
+	return 0
 }
 
 // NodeKey returns the engine's node key.
