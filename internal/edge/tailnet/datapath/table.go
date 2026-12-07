@@ -287,8 +287,8 @@ func (t *Table) checkToVPC(pkt []byte) string {
 	}
 	if x := t.external.Load(); x != nil {
 		reason := x.checkToVPC(src, dst)
-		if reason == "" && x.translated {
-			translateToVPC(pkt, x.toMapped)
+		if reason == "" && x.translated && !translateToVPC(pkt, x.toMapped) {
+			return dropMalformed
 		}
 		return reason
 	}
@@ -325,8 +325,8 @@ func (t *Table) checkToDevice(pkt []byte) string {
 			return dropUnknownPeer
 		}
 		reason := x.checkToTailnet(src, peer)
-		if reason == "" {
-			translateToTailnet(pkt, x.toTailnet)
+		if reason == "" && !translateToTailnet(pkt, x.toTailnet) {
+			return dropMalformed
 		}
 		return reason
 	}

@@ -151,15 +151,15 @@ The instance rereads the netmap on every reconcile, once a second by default (`T
 
 Every dropped packet is counted in `galactic_tailnet_provider_dropped_packets_total`, labelled `to_vpc` toward the gVPC and `to_devices` toward the tailnet:
 
-| `reason`                  | Direction    | Dropped because                                                                      |
-| ------------------------- | ------------ | ------------------------------------------------------------------------------------ |
-| `not_forwarding`          | both         | the lease has lapsed, core doesn't accept the route claim, or the engine is stopping |
-| `malformed`               | both         | the packet isn't IPv6                                                                |
-| `not_primary`             | `to_vpc`     | the engine isn't primary for every advertised prefix                                 |
-| `unknown_peer`            | both         | the tailnet address is no peer in the current netmap                                 |
-| `destination_not_allowed` | `to_vpc`     | the destination is outside the `advertisedPrefixes`                                  |
-| `source_not_advertised`   | `to_devices` | the gVPC source is outside the `advertisedPrefixes`                                  |
-| `acl_denied`              | `to_vpc`     | the engine's filter dropped it under the tailnet's ACL                               |
+| `reason`                  | Direction    | Dropped because                                                                         |
+| ------------------------- | ------------ | --------------------------------------------------------------------------------------- |
+| `not_forwarding`          | both         | the lease has lapsed, core doesn't accept the route claim, or the engine is stopping    |
+| `malformed`               | both         | the packet isn't IPv6, or `Translated` mode cannot rewrite it with a valid checksum     |
+| `not_primary`             | `to_vpc`     | the engine isn't primary for every advertised prefix                                    |
+| `unknown_peer`            | both         | the tailnet address is no peer in the current netmap, or no peer holds the gVPC address |
+| `destination_not_allowed` | `to_vpc`     | the destination is outside the `advertisedPrefixes`                                     |
+| `source_not_advertised`   | `to_devices` | the gVPC source is outside the `advertisedPrefixes`                                     |
+| `acl_denied`              | `to_vpc`     | the engine's filter dropped it under the tailnet's ACL                                  |
 
 [`external_table_test.go`](../../internal/edge/tailnet/datapath/external_table_test.go) and [`external_peers_test.go`](../../internal/edge/tailnet/edgeprovider/external_peers_test.go) feed packets through the TUN with a fake netmap and clock. `TestExternalSubnetRouting` and `TestExternalACLDenied` in [`external_test.go`](../../internal/edge/tailnet/datapath/external_test.go) run real engines against `testcontrol`.
 
@@ -180,6 +180,10 @@ Each peer's address is kept in an `ExternalTailnetPeer` in the provider namespac
 3. Each instance reads the addresses by node ID. It rereads them when the netmap's peers change, while a peer has no address, and once a minute.
 
 A peer forwards once it is in the current netmap and has an address. A restart, a failover to another instance and a new tailnet address all keep its gVPC address, which follows the node ID. A peer that leaves the netmap stops at the next reconcile, as in `Routed` mode, and its `ExternalTailnetPeer` stays until the `ExternalTailnet` is deleted.
+
+Nothing reclaims a departed peer's object or address yet. A tailnet whose nodes register again under new node IDs, such as ephemeral CI runners, adds one object and uses one address per registration, and `peerCount` and `peers` include departed peers. The `/96` holds 2<sup>32</sup> − 1 peer addresses; once they are spent, the reconciler issues no more and returns an error for each new peer.
+
+Peers are not held to the instance that wrote them, as reports are. Every provider pod already reads every link's auth key copy in the provider namespace, so a pod that wrote another link's peers would gain nothing it cannot already do. Such a peer would spend an address of that link and appear in its status. It would not change forwarding, which takes each peer's tailnet address from the instance's own netmap.
 
 The TUN rewrites each packet it passes:
 

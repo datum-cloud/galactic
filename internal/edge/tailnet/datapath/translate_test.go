@@ -93,7 +93,7 @@ func l4Checksum(src, dst netip.Addr, proto byte, l4 []byte) uint16 {
 }
 
 // checksumOffset is where proto keeps its checksum in its header.
-func checksumOffset(proto byte) int {
+func testChecksumOffset(proto byte) int {
 	switch proto {
 	case protoTCP:
 		return 16
@@ -127,7 +127,7 @@ func segment(src, dst netip.Addr, proto byte, payload []byte) []byte {
 		l4 = []byte{128, 0, 0, 0, 0x12, 0x34, 0, 1}
 	}
 	l4 = append(l4, payload...)
-	binary.BigEndian.PutUint16(l4[checksumOffset(proto):], l4Checksum(src, dst, proto, l4))
+	binary.BigEndian.PutUint16(l4[testChecksumOffset(proto):], l4Checksum(src, dst, proto, l4))
 	return l4
 }
 
@@ -297,6 +297,26 @@ func TestTranslatedFragments(t *testing.T) {
 	reassembled := append(append([]byte(nil), first[ipv6HeaderLen+8:]...), second[ipv6HeaderLen+8:]...)
 	if c := l4Checksum(mappedA, gvpcAddr, protoUDP, reassembled); c != 0 {
 		t.Errorf("reassembled UDP checksum does not verify (residue %#04x)", c)
+	}
+}
+
+// TestTranslatedMalformedDropped: a first fragment cut inside its TCP
+// header, before the checksum, and a packet whose extension header runs
+// past its end are dropped as malformed rather than passed with a checksum
+// that cannot verify.
+func TestTranslatedMalformedDropped(t *testing.T) {
+	tn, dev := newTranslatedTUN(t)
+	tcp := segment(peerA, gvpcAddr, protoTCP, nil)
+	short := ipv6(peerA, gvpcAddr, protoFragment, append([]byte{protoTCP, 0, 0, 1, 0, 0, 0, 9}, tcp[:12]...))
+	runover := ipv6(peerA, gvpcAddr, protoDestOpts, []byte{protoUDP, 4, 0, 0, 0, 0, 0, 0})
+	for name, pkt := range map[string][]byte{"short first fragment": short, "extension header past the end": runover} {
+		before := tn.Dropped(directionToVPC, dropMalformed)
+		if toVPC(t, tn, dev, pkt) != nil {
+			t.Errorf("%s: forwarded", name)
+		}
+		if tn.Dropped(directionToVPC, dropMalformed) != before+1 {
+			t.Errorf("%s: not counted as %s", name, dropMalformed)
+		}
 	}
 }
 
