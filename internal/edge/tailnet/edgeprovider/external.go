@@ -105,6 +105,14 @@ func externalHostname(vpc string, slot int) string {
 // claims a node that stopped.
 func (p *Provider) reconcileExternal(ctx context.Context, a *attachment, ownerUID types.UID) error {
 	defer p.writeReport(ctx, a)
+	// Every pass that ends with an engine running, an early return
+	// included, keeps the route in step with the netmap, so an instance
+	// that lost primary never forwards on a stale claim.
+	defer func() {
+		if a.engine != nil {
+			p.externalRoute(ctx, a)
+		}
+	}()
 	var et galacticv1alpha1.ExternalTailnet
 	if err := p.cfg.Client.Get(ctx, a.tailnet, &et); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -185,7 +193,6 @@ func (p *Provider) reconcileExternal(ctx context.Context, a *attachment, ownerUI
 		if started {
 			a.ext.startedKey, a.ext.startedTags, a.ext.failures = digest, tags, 0
 		}
-		p.externalRoute(ctx, a)
 	}
 	return err
 }
@@ -246,7 +253,10 @@ func (p *Provider) setHeld(a *attachment, l claim.Lease, held bool) {
 }
 
 // primary reports whether a's engine is a node of the tailnet whose netmap
-// shows it the primary subnet router for every prefix it advertises.
+// shows it the primary subnet router for every prefix it advertises. While
+// the map stream is down the netmap may be stale, so it reports false: the
+// instance releases its claim and claims again, at the next epoch, once
+// the stream is back and still shows it primary.
 func (p *Provider) primary(ctx context.Context, a *attachment) bool {
 	p.mu.Lock()
 	engine, routes := a.engine, slices.Clone(a.routes)

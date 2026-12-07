@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,6 +40,21 @@ func (e *haEngine) Logout(context.Context) error {
 		e.onLogout()
 	}
 	return nil
+}
+
+// flakyClient fails every read of an ExternalTailnet while fail is set, as
+// a blip of the API server does.
+type flakyClient struct {
+	client.Client
+	fail *atomic.Bool
+}
+
+func (c flakyClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object,
+	opts ...client.GetOption) error {
+	if _, ok := obj.(*galacticv1alpha1.ExternalTailnet); ok && c.fail.Load() {
+		return apierrors.NewServiceUnavailable("test blip")
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
 }
 
 // haInstance is one provider instance in external mode that the test runs
@@ -73,6 +89,8 @@ type haHarness struct {
 	et    *galacticv1alpha1.ExternalTailnet
 	svc   *galacticv1alpha1.EdgeService
 	insts []*haInstance
+	// failReads makes the instances' reads of the ExternalTailnet fail.
+	failReads atomic.Bool
 }
 
 // startHA creates an ExternalTailnet advertising prefixes, its EdgeService
@@ -139,7 +157,8 @@ func (h *haHarness) newInstance(slot, slots int) *haInstance {
 	in := &haInstance{pod: pod}
 	in.nm = datapath.Netmap{NodeID: "node-" + pod}
 	p, err := New(Config{
-		Client: h.c, Provider: providerName, Mode: ModeExternal, Slot: slot, Slots: slots,
+		Client: flakyClient{Client: h.c, fail: &h.failReads}, Provider: providerName, Mode: ModeExternal,
+		Slot: slot, Slots: slots,
 		Claims: &claim.Instance{ID: pod, Clock: h.clk.read, Params: params,
 			Store: provider.InstanceStore{Client: h.c, Namespace: podNS}},
 		Pod: Pod{Namespace: podNS, Name: "tailnet-provider-" + pod, UID: pod, Node: nodeName, BootID: "boot"},
@@ -469,5 +488,27 @@ func TestExternalShutdownReleasesBeforeLogout(t *testing.T) {
 	}
 	if !slices.Equal(releasedAtLogout, []bool{true}) {
 		t.Errorf("claim released at logout: %v, want one logout after the release", releasedAtLogout)
+	}
+}
+
+// TestExternalPrimaryLossOnFailedPass: a pass that ends early on a failed
+// read, with the engine still running, still stops forwarding and releases
+// the claim once the instance is no longer primary.
+func TestExternalPrimaryLossOnFailedPass(t *testing.T) {
+	h := startHA(t, 1, externalPrefix)
+	in := h.insts[0]
+	h.holdAccepted(in)
+
+	h.failReads.Store(true)
+	in.setPrimary()
+	h.pass(in)
+	if in.engine == nil || in.engine.closed {
+		t.Fatal("a failed read stopped the engine")
+	}
+	if h.forwarding(in) {
+		t.Error("forwarding after the instance stopped being primary")
+	}
+	if cl := h.route().Spec.Claim; !cl.Released {
+		t.Errorf("claim not released: %+v", cl)
 	}
 }
