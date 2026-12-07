@@ -49,11 +49,19 @@ func (e *haEngine) Logout(context.Context) error {
 	return nil
 }
 
-// flakyClient fails every read of an ExternalTailnet while fail is set, as
-// a blip of the API server does.
+// flakyClient fails every read of an ExternalTailnet while fail is set,
+// and every list of EdgeServices while failList is set, as a blip of the
+// API server does.
 type flakyClient struct {
 	client.Client
-	fail *atomic.Bool
+	fail, failList *atomic.Bool
+}
+
+func (c flakyClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if _, ok := list.(*galacticv1alpha1.EdgeServiceList); ok && c.failList.Load() {
+		return apierrors.NewServiceUnavailable("test blip")
+	}
+	return c.Client.List(ctx, list, opts...)
 }
 
 func (c flakyClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object,
@@ -105,8 +113,9 @@ type haHarness struct {
 	et    *galacticv1alpha1.ExternalTailnet
 	svc   *galacticv1alpha1.EdgeService
 	insts []*haInstance
-	// failReads makes the instances' reads of the ExternalTailnet fail.
-	failReads atomic.Bool
+	// failReads makes the instances' reads of the ExternalTailnet fail,
+	// and failLists their lists of EdgeServices.
+	failReads, failLists atomic.Bool
 }
 
 // startHA creates an ExternalTailnet advertising prefixes, its EdgeService
@@ -173,7 +182,8 @@ func (h *haHarness) newInstance(slot, slots int) *haInstance {
 	in := &haInstance{pod: pod}
 	in.nm = datapath.Netmap{NodeID: "node-" + pod}
 	p, err := New(Config{
-		Client: flakyClient{Client: h.c, fail: &h.failReads}, Provider: providerName, Mode: ModeExternal,
+		Client: flakyClient{Client: h.c, fail: &h.failReads, failList: &h.failLists}, Provider: providerName,
+		Mode: ModeExternal,
 		Slot: slot, Slots: slots,
 		Claims: &claim.Instance{ID: pod, Clock: h.clk.read, Params: params,
 			Store: provider.InstanceStore{Client: h.c, Namespace: podNS}},
@@ -528,6 +538,41 @@ func TestExternalStreamDownReleases(t *testing.T) {
 	h.pass(in)
 	if cl := h.route().Spec.Claim; cl.Released || cl.Epoch <= epoch {
 		t.Errorf("claim after the stream came back: %+v, want one above epoch %d", cl, epoch)
+	}
+}
+
+// TestExternalFailedListThenRenewal: while the EdgeServices cannot be
+// listed, a lease renewal never extends forwarding for an instance that
+// lost primary; it stops forwarding at once and releases its claim, and
+// stays off past its old deadline although its lease is renewed. An
+// instance still primary keeps forwarding through the blip.
+func TestExternalFailedListThenRenewal(t *testing.T) {
+	for _, stillPrimary := range []bool{false, true} {
+		t.Run(fmt.Sprintf("still primary %v", stillPrimary), func(t *testing.T) {
+			h := startHA(t, 1, externalPrefix)
+			in := h.insts[0]
+			h.holdAccepted(in)
+
+			h.failLists.Store(true)
+			if !stillPrimary {
+				in.setPrimary()
+			}
+			h.pass(in)
+			h.clk.advance(params.Duration / 2)
+			h.stepLease(in)
+			if l := in.p.currentLease(); l == nil || !l.Valid(h.clk.read()) {
+				t.Fatal("the lease renewal failed; the test needs it to succeed")
+			}
+			// Past the deadline the lease had before the renewal, inside the
+			// renewed one.
+			h.clk.advance(params.Duration/2 + time.Second)
+			if got := h.forwarding(in); got != stillPrimary {
+				t.Fatalf("forwarding %v after a failed list and a renewal, want %v", got, stillPrimary)
+			}
+			if cl := h.route().Spec.Claim; cl.Released == stillPrimary {
+				t.Errorf("claim released %v, want %v", cl.Released, !stillPrimary)
+			}
+		})
 	}
 }
 

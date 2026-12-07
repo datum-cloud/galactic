@@ -214,16 +214,7 @@ func (p *Provider) externalRoute(ctx context.Context, a *attachment) {
 		return
 	}
 	if !p.primary(ctx, a) {
-		p.setHeld(a, *l, false)
-		p.mu.Lock()
-		claimed := len(a.claimed) > 0
-		p.mu.Unlock()
-		if claimed {
-			p.log.Info("no longer the tailnet's primary subnet router; releasing the route", "attachment", a.name)
-			if err := p.releaseRoutes(ctx, a); err != nil {
-				p.log.Warn("could not release the route", "attachment", a.name, "error", err)
-			}
-		}
+		p.dropRoute(ctx, a, *l)
 		return
 	}
 	ok, err := p.claimShard(ctx, a, external.TailnetPrefix, *l)
@@ -231,6 +222,48 @@ func (p *Provider) externalRoute(ctx context.Context, a *attachment) {
 		p.log.Warn("route claim failed", "attachment", a.name, "prefix", external.TailnetPrefix, "error", err)
 	}
 	p.setHeld(a, *l, err == nil && ok)
+}
+
+// dropRoute stops a forwarding, then releases its claim if it has one.
+func (p *Provider) dropRoute(ctx context.Context, a *attachment, l claim.Lease) {
+	p.setHeld(a, l, false)
+	p.mu.Lock()
+	claimed := len(a.claimed) > 0
+	p.mu.Unlock()
+	if !claimed {
+		return
+	}
+	p.log.Info("no longer the tailnet's primary subnet router; releasing the route", "attachment", a.name)
+	if err := p.releaseRoutes(ctx, a); err != nil {
+		p.log.Warn("could not release the route", "attachment", a.name, "error", err)
+	}
+}
+
+// dropLostPrimaries rechecks, from each running engine's netmap alone,
+// that every attachment is still primary, and drops the route of each
+// that is not. A pass that cannot list the EdgeServices runs it in place of
+// externalRoute, so a lease renewal never extends forwarding on a claim
+// the instance should have released. An attachment still primary keeps
+// its gate: core moves the route only after fencing this instance's
+// lease, which closes the gate.
+func (p *Provider) dropLostPrimaries(ctx context.Context) {
+	l := p.currentLease()
+	if l == nil {
+		return
+	}
+	p.mu.Lock()
+	running := make([]*attachment, 0, len(p.attachments))
+	for _, a := range p.attachments {
+		if a.engine != nil {
+			running = append(running, a)
+		}
+	}
+	p.mu.Unlock()
+	for _, a := range running {
+		if !p.primary(ctx, a) {
+			p.dropRoute(ctx, a, *l)
+		}
+	}
 }
 
 // setHeld records whether core accepts a's claim on the tailnet prefix

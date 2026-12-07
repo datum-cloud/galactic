@@ -403,6 +403,11 @@ func (p *Provider) reconcile(ctx context.Context) {
 	var list galacticv1alpha1.EdgeServiceList
 	if err := p.cfg.Client.List(ctx, &list); err != nil {
 		p.log.Warn("could not list EdgeServices", "error", err)
+		if p.cfg.Mode == ModeExternal {
+			// Lease renewals go on while discovery fails, so an attachment
+			// that lost primary must not keep forwarding on its old claim.
+			p.dropLostPrimaries(ctx)
+		}
 		return
 	}
 	seen := map[types.UID]bool{}
