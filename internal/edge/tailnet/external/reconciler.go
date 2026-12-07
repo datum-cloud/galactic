@@ -1,0 +1,476 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package external
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"reflect"
+	"strings"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/provider"
+)
+
+// ErrKeyCopyTaken is returned when an object the reconciler did not make
+// holds the name of an ExternalTailnet's key copy.
+var ErrKeyCopyTaken = errors.New("key copy name held by a Secret of another ExternalTailnet")
+
+// Reconciler derives each ExternalTailnet's EdgeService and key copy, and
+// writes its status.
+type Reconciler struct {
+	// Client writes, and reads what a write depends on, without a cache.
+	Client client.Client
+	// Reader may read through a cache.
+	Reader client.Reader
+	// Provider is the EdgeProvider every EdgeService grants.
+	Provider string
+	// ProviderNamespace holds the provider's key copies, EdgeInstances,
+	// EdgeAttachments, EdgeRoutes and ExternalTailnetReports.
+	ProviderNamespace string
+}
+
+// SetupWithManager registers the reconciler with mgr. Besides its own
+// objects it watches the gVPCs, the source Secrets (metadata only), and the
+// provider's reports, attachments and tailnet prefix routes.
+func (r *Reconciler) SetupWithManager(mgr manager.Manager) error {
+	if r.Provider == "" || r.ProviderNamespace == "" {
+		return errors.New("external tailnet reconciler needs a provider and its namespace")
+	}
+	inProvider := predicate.NewPredicateFuncs(func(o client.Object) bool {
+		return o.GetNamespace() == r.ProviderNamespace
+	})
+	return ctrl.NewControllerManagedBy(mgr).
+		Named("external-tailnet").
+		For(&galacticv1alpha1.ExternalTailnet{}, builder.WithPredicates(tailnetChanged())).
+		Owns(&galacticv1alpha1.EdgeService{}).
+		Watches(&cloudv1alpha1.VPC{}, handler.EnqueueRequestsFromMapFunc(r.forVPC)).
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.forSecret), builder.OnlyMetadata).
+		Watches(&galacticv1alpha1.ExternalTailnetReport{}, handler.EnqueueRequestsFromMapFunc(r.forReport),
+			builder.WithPredicates(inProvider)).
+		Watches(&galacticv1alpha1.EdgeAttachment{}, handler.EnqueueRequestsFromMapFunc(r.forAttachment),
+			builder.WithPredicates(inProvider)).
+		Watches(&galacticv1alpha1.EdgeRoute{}, handler.EnqueueRequestsFromMapFunc(r.forRoute),
+			builder.WithPredicates(inProvider)).
+		Complete(r)
+}
+
+// tailnetChanged admits an ExternalTailnet event when its spec changed or
+// it is being deleted. The deletion is admitted explicitly, not left to the
+// API server raising generation when it sets the deletion timestamp.
+func tailnetChanged() predicate.Predicate {
+	deleting := predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return e.ObjectNew.GetDeletionTimestamp() != nil
+		},
+	}
+	return predicate.Or(predicate.GenerationChangedPredicate{}, deleting)
+}
+
+// Reconcile implements reconcile.Reconciler.
+func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var et galacticv1alpha1.ExternalTailnet
+	if err := r.Reader.Get(ctx, req.NamespacedName, &et); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !et.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, r.finalize(ctx, &et)
+	}
+	if !controllerutil.ContainsFinalizer(&et, Finalizer) {
+		base := et.DeepCopy()
+		controllerutil.AddFinalizer(&et, Finalizer)
+		patch := client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})
+		if err := r.Client.Patch(ctx, &et, patch); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	obs, err := r.serve(ctx, &et)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{}, r.writeStatus(ctx, &et, obs)
+}
+
+// serve brings et's EdgeService and key copy in line with its spec, and
+// returns what it saw of the link.
+func (r *Reconciler) serve(ctx context.Context, et *galacticv1alpha1.ExternalTailnet) (Observed, error) {
+	vpc, networks, ref, err := r.checkVPC(ctx, et)
+	if err != nil {
+		return Observed{}, err
+	}
+	if ref != nil {
+		// A link refused after it was served stops being served: its
+		// provider instances would otherwise keep a grant into a gVPC that
+		// is gone or does not hold what they advertise. Its key copy goes
+		// too.
+		if err := r.withdraw(ctx, et); err != nil {
+			return Observed{}, err
+		}
+		return Observed{Refusal: ref}, nil
+	}
+	svc, ref, err := r.ensureService(ctx, et, vpc, networks[0])
+	if err != nil || ref != nil {
+		return Observed{Refusal: ref}, err
+	}
+	obs := Observed{ServiceUID: svc.UID}
+	if obs.KeyMissing, err = r.ensureKeyCopy(ctx, et); err != nil {
+		return Observed{}, err
+	}
+	return obs, r.observe(ctx, et, svc, &obs)
+}
+
+// checkVPC reads et's gVPC and its IPv6 networks. It returns a refusal when
+// the gVPC definitively cannot serve et: it does not exist, has another UID,
+// has no IPv6 network, or does not hold every advertised prefix. A failed
+// read is returned as an error, never as a refusal, so a transient failure
+// withdraws nothing.
+func (r *Reconciler) checkVPC(ctx context.Context, et *galacticv1alpha1.ExternalTailnet) (
+	*cloudv1alpha1.VPC, []netip.Prefix, *Refusal, error) {
+	var vpc cloudv1alpha1.VPC
+	err := r.Client.Get(ctx, types.NamespacedName{Namespace: et.Namespace, Name: et.Spec.VPCRef.Name}, &vpc)
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil, nil, refuse(galacticv1alpha1.ExternalTailnetReasonVPCNotFound,
+			"VPC %s does not exist", et.Spec.VPCRef.Name), nil
+	case err != nil:
+		return nil, nil, nil, err
+	case string(vpc.UID) != et.Spec.VPCRef.UID:
+		return nil, nil, refuse(galacticv1alpha1.ExternalTailnetReasonVPCNotFound,
+			"VPC %s has UID %s, not %s", vpc.Name, vpc.UID, et.Spec.VPCRef.UID), nil
+	}
+	networks := IPv6Networks(&vpc)
+	if len(networks) == 0 {
+		return nil, nil, refuse(galacticv1alpha1.ExternalTailnetReasonVPCNotFound,
+			"VPC %s has no IPv6 network", vpc.Name), nil
+	}
+	if ref := CheckPrefixes(et, networks); ref != nil {
+		return nil, nil, ref, nil
+	}
+	return &vpc, networks, nil, nil
+}
+
+// withdraw deletes et's EdgeService and key copy, each only if it is et's.
+func (r *Reconciler) withdraw(ctx context.Context, et *galacticv1alpha1.ExternalTailnet) error {
+	if err := r.deleteService(ctx, et); err != nil {
+		return err
+	}
+	return r.deleteKeyCopy(ctx, et)
+}
+
+// ensureService creates or updates et's EdgeService. It refuses the link
+// when another object holds the name, or no pool is free.
+func (r *Reconciler) ensureService(ctx context.Context, et *galacticv1alpha1.ExternalTailnet,
+	vpc *cloudv1alpha1.VPC, network netip.Prefix) (*galacticv1alpha1.EdgeService, *Refusal, error) {
+	key := types.NamespacedName{Namespace: et.Namespace, Name: ServiceName(et.Name)}
+	var existing galacticv1alpha1.EdgeService
+	err := r.Client.Get(ctx, key, &existing)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return nil, nil, err
+	}
+	found := err == nil
+	if found && !metav1.IsControlledBy(&existing, et) {
+		return nil, refuse(galacticv1alpha1.ExternalTailnetReasonServiceNameTaken,
+			"EdgeService %s is not controlled by this ExternalTailnet", key.Name), nil
+	}
+	var pool netip.Prefix
+	if !found || existing.Spec.ClientPool == "" {
+		taken, err := r.taken(ctx, et, vpc)
+		if err != nil {
+			return nil, nil, err
+		}
+		var ok bool
+		if pool, ok = ChoosePool(network, taken); !ok {
+			return nil, refuse(galacticv1alpha1.ExternalTailnetReasonNoClientPool,
+				"no /%d of network %s is free for the client pool", poolBits, network), nil
+		}
+	}
+	desired := DesiredEdgeService(et, r.Provider, pool)
+	if !found {
+		if err := r.Client.Create(ctx, desired); err != nil {
+			return nil, nil, err
+		}
+		ctrl.LoggerFrom(ctx).Info("issued external tailnet EdgeService", "edgeService", desired.Name,
+			"clientPool", desired.Spec.ClientPool)
+		return desired, nil, nil
+	}
+	if UpdateEdgeService(&existing, desired) {
+		if err := r.Client.Update(ctx, &existing); err != nil {
+			return nil, nil, err
+		}
+	}
+	return &existing, nil, nil
+}
+
+// taken returns what a new client pool in vpc must not overlap: every other
+// EdgeService's grant and pool in the gVPC, its workload subnets, and et's
+// advertised prefixes.
+func (r *Reconciler) taken(ctx context.Context, et *galacticv1alpha1.ExternalTailnet,
+	vpc *cloudv1alpha1.VPC) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	add := func(s string) {
+		if p, err := netip.ParsePrefix(s); err == nil {
+			out = append(out, p.Masked())
+		}
+	}
+	for _, p := range et.Spec.AdvertisedPrefixes {
+		add(p)
+	}
+	var services galacticv1alpha1.EdgeServiceList
+	if err := r.Client.List(ctx, &services, client.InNamespace(et.Namespace)); err != nil {
+		return nil, err
+	}
+	for i := range services.Items {
+		s := &services.Items[i]
+		if s.Spec.VPCRef.UID != et.Spec.VPCRef.UID || s.Name == ServiceName(et.Name) {
+			continue
+		}
+		for _, p := range s.Spec.Prefixes {
+			add(p)
+		}
+		add(s.Spec.ClientPool)
+	}
+	var subnets cloudv1alpha1.VPCAttachmentList
+	if err := r.Client.List(ctx, &subnets, client.InNamespace(et.Namespace)); err != nil {
+		return nil, err
+	}
+	for i := range subnets.Items {
+		if va := &subnets.Items[i]; va.Spec.VPC.Name == vpc.Name {
+			add(va.Status.PodSubnet)
+		}
+	}
+	return out, nil
+}
+
+// ensureKeyCopy copies et's auth key into the provider namespace. It
+// returns why the key could not be read, leaving any copy as it is.
+func (r *Reconciler) ensureKeyCopy(ctx context.Context, et *galacticv1alpha1.ExternalTailnet) (string, error) {
+	ref := et.Spec.AuthKeySecretRef
+	var src corev1.Secret
+	if err := r.Client.Get(ctx, types.NamespacedName{Namespace: et.Namespace, Name: ref.Name}, &src); err != nil {
+		if apierrors.IsNotFound(err) {
+			return fmt.Sprintf("Secret %s does not exist", ref.Name), nil
+		}
+		return "", err
+	}
+	value := src.Data[ref.Key]
+	if len(value) == 0 {
+		return fmt.Sprintf("Secret %s has no key %s", ref.Name, ref.Key), nil
+	}
+	desired := DesiredKeyCopy(et, r.ProviderNamespace, value)
+	var existing corev1.Secret
+	err := r.Client.Get(ctx, client.ObjectKeyFromObject(desired), &existing)
+	switch {
+	case apierrors.IsNotFound(err):
+		if err := r.Client.Create(ctx, desired); err != nil {
+			return "", err
+		}
+		ctrl.LoggerFrom(ctx).Info("copied external tailnet auth key", "secret", desired.Namespace+"/"+desired.Name)
+		return "", nil
+	case err != nil:
+		return "", err
+	case existing.Labels[LabelUID] != string(et.UID):
+		return "", fmt.Errorf("%w: %s/%s", ErrKeyCopyTaken, existing.Namespace, existing.Name)
+	}
+	if UpdateKeyCopy(&existing, desired) {
+		if err := r.Client.Update(ctx, &existing); err != nil {
+			return "", err
+		}
+		ctrl.LoggerFrom(ctx).Info("updated external tailnet auth key copy",
+			"secret", existing.Namespace+"/"+existing.Name)
+	}
+	return "", nil
+}
+
+// observe reads the provider's reports and attachments for svc, and the
+// tailnet prefix route of the gVPC, into obs.
+func (r *Reconciler) observe(ctx context.Context, et *galacticv1alpha1.ExternalTailnet,
+	svc *galacticv1alpha1.EdgeService, obs *Observed) error {
+	in := client.InNamespace(r.ProviderNamespace)
+	var reports galacticv1alpha1.ExternalTailnetReportList
+	if err := r.Reader.List(ctx, &reports, in); err != nil {
+		return err
+	}
+	for _, rep := range reports.Items {
+		if rep.Spec.ServiceRef.UID == string(svc.UID) {
+			obs.Reports = append(obs.Reports, rep)
+		}
+	}
+	var atts galacticv1alpha1.EdgeAttachmentList
+	if err := r.Reader.List(ctx, &atts, in); err != nil {
+		return err
+	}
+	for _, a := range atts.Items {
+		if a.Spec.ServiceRef.UID == string(svc.UID) {
+			obs.Attachments = append(obs.Attachments, a)
+		}
+	}
+	var instances galacticv1alpha1.EdgeInstanceList
+	if err := r.Reader.List(ctx, &instances, in); err != nil {
+		return err
+	}
+	obs.Nodes = make(map[string]string, len(instances.Items))
+	for _, i := range instances.Items {
+		obs.Nodes[i.Name] = i.Spec.NodeName
+	}
+	var rt galacticv1alpha1.EdgeRoute
+	key := types.NamespacedName{Namespace: r.ProviderNamespace,
+		Name: provider.RouteName(et.Spec.VPCRef.UID, TailnetPrefix)}
+	switch err := r.Reader.Get(ctx, key, &rt); {
+	case err == nil:
+		obs.Route = &rt
+	case !apierrors.IsNotFound(err):
+		return err
+	}
+	return nil
+}
+
+// writeStatus writes et's status for obs, if it changed.
+func (r *Reconciler) writeStatus(ctx context.Context, et *galacticv1alpha1.ExternalTailnet, obs Observed) error {
+	st := Status(et, obs)
+	if reflect.DeepEqual(st, et.Status) {
+		return nil
+	}
+	et.Status = st
+	return r.Client.Status().Update(ctx, et)
+}
+
+// finalize deletes et's EdgeService and key copy, then releases et.
+func (r *Reconciler) finalize(ctx context.Context, et *galacticv1alpha1.ExternalTailnet) error {
+	if !controllerutil.ContainsFinalizer(et, Finalizer) {
+		return nil
+	}
+	if err := r.withdraw(ctx, et); err != nil {
+		return err
+	}
+	base := et.DeepCopy()
+	controllerutil.RemoveFinalizer(et, Finalizer)
+	return r.Client.Patch(ctx, et, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+}
+
+// deleteKeyCopy deletes et's auth key copy in the provider namespace if the
+// copy carries et's UID.
+func (r *Reconciler) deleteKeyCopy(ctx context.Context, et *galacticv1alpha1.ExternalTailnet) error {
+	var cp corev1.Secret
+	err := r.Client.Get(ctx, types.NamespacedName{Namespace: r.ProviderNamespace, Name: KeyCopyName(et.UID)}, &cp)
+	if err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if cp.Labels[LabelUID] != string(et.UID) {
+		return nil
+	}
+	pre := client.Preconditions{UID: &cp.UID, ResourceVersion: &cp.ResourceVersion}
+	return client.IgnoreNotFound(r.Client.Delete(ctx, &cp, pre))
+}
+
+// deleteService deletes et's EdgeService if et controls it.
+func (r *Reconciler) deleteService(ctx context.Context, et *galacticv1alpha1.ExternalTailnet) error {
+	var svc galacticv1alpha1.EdgeService
+	err := r.Client.Get(ctx, types.NamespacedName{Namespace: et.Namespace, Name: ServiceName(et.Name)}, &svc)
+	if err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !metav1.IsControlledBy(&svc, et) {
+		return nil
+	}
+	pre := client.Preconditions{UID: &svc.UID, ResourceVersion: &svc.ResourceVersion}
+	if err := r.Client.Delete(ctx, &svc, pre); client.IgnoreNotFound(err) != nil {
+		return err
+	}
+	ctrl.LoggerFrom(ctx).Info("deleted external tailnet EdgeService", "edgeService", svc.Name)
+	return nil
+}
+
+// list returns the ExternalTailnets in namespace ("" for all) that match.
+func (r *Reconciler) list(ctx context.Context, namespace string,
+	match func(*galacticv1alpha1.ExternalTailnet) bool) []reconcile.Request {
+	var l galacticv1alpha1.ExternalTailnetList
+	var opts []client.ListOption
+	if namespace != "" {
+		opts = append(opts, client.InNamespace(namespace))
+	}
+	if err := r.Reader.List(ctx, &l, opts...); err != nil {
+		ctrl.LoggerFrom(ctx).Error(err, "list ExternalTailnets")
+		return nil
+	}
+	var out []reconcile.Request
+	for i := range l.Items {
+		if et := &l.Items[i]; match(et) {
+			out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(et)})
+		}
+	}
+	return out
+}
+
+func (r *Reconciler) forVPC(ctx context.Context, o client.Object) []reconcile.Request {
+	return r.list(ctx, o.GetNamespace(), func(et *galacticv1alpha1.ExternalTailnet) bool {
+		return et.Spec.VPCRef.Name == o.GetName()
+	})
+}
+
+// forSecret maps a key copy to its ExternalTailnet, and any other Secret
+// to the ExternalTailnets whose key it holds.
+func (r *Reconciler) forSecret(ctx context.Context, o client.Object) []reconcile.Request {
+	if o.GetNamespace() == r.ProviderNamespace && o.GetLabels()[LabelUID] != "" {
+		ns, name, ok := strings.Cut(o.GetAnnotations()[AnnotationSource], "/")
+		if !ok {
+			return nil
+		}
+		return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: ns, Name: name}}}
+	}
+	return r.list(ctx, o.GetNamespace(), func(et *galacticv1alpha1.ExternalTailnet) bool {
+		return et.Spec.AuthKeySecretRef.Name == o.GetName()
+	})
+}
+
+func (r *Reconciler) forService(ctx context.Context, ref galacticv1alpha1.EdgeServiceReference) []reconcile.Request {
+	return r.list(ctx, ref.Namespace, func(et *galacticv1alpha1.ExternalTailnet) bool {
+		return ServiceName(et.Name) == ref.Name
+	})
+}
+
+func (r *Reconciler) forReport(ctx context.Context, o client.Object) []reconcile.Request {
+	rep, ok := o.(*galacticv1alpha1.ExternalTailnetReport)
+	if !ok {
+		return nil
+	}
+	return r.forService(ctx, rep.Spec.ServiceRef)
+}
+
+func (r *Reconciler) forAttachment(ctx context.Context, o client.Object) []reconcile.Request {
+	a, ok := o.(*galacticv1alpha1.EdgeAttachment)
+	if !ok {
+		return nil
+	}
+	return r.forService(ctx, a.Spec.ServiceRef)
+}
+
+// forRoute maps the tailnet prefix route of a gVPC to every ExternalTailnet
+// on that gVPC.
+func (r *Reconciler) forRoute(ctx context.Context, o client.Object) []reconcile.Request {
+	rt, ok := o.(*galacticv1alpha1.EdgeRoute)
+	if !ok || rt.Spec.Prefix != TailnetPrefix.String() {
+		return nil
+	}
+	return r.list(ctx, "", func(et *galacticv1alpha1.ExternalTailnet) bool {
+		return et.Spec.VPCRef.UID == rt.Spec.VPCUID
+	})
+}
