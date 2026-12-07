@@ -49,7 +49,8 @@ type Grant struct {
 	// Prefix is the connector's masked IPv6 /96.
 	Prefix netip.Prefix
 	// Routes are the destinations advertised to the client.
-	Routes []netip.Prefix
+	Routes        []netip.Prefix
+	ResolverRoute *galacticv1alpha1.MASQUEResolverRoute
 	// NotAfter is when the grant stops authorizing forwarding.
 	NotAfter time.Time
 	// Authorization identifies the authorization incarnation the authority

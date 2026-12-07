@@ -94,6 +94,23 @@ spec:
                   description: PublicKey is the Ed25519 public key, 32 bytes as lowercase hex.
                   pattern: ^[0-9a-f]{64}$
                   type: string
+                resolverRoute:
+                  description: ResolverRoute is never part of the baseline Routes or extended by grant renewal.
+                  properties:
+                    consumerVPCUID:
+                      type: string
+                    host:
+                      type: string
+                      x-kubernetes-validations:
+                        - message: host must be an IPv6 /128
+                          rule: isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self).prefixLength() == 128
+                    notAfter:
+                      format: date-time
+                      type: string
+                  required:
+                    - host
+                    - notAfter
+                  type: object
                 routes:
                   description: Routes are the masked IPv6 destinations advertised to the client.
                   items:

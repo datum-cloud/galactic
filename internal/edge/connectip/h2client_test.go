@@ -65,13 +65,14 @@ type h2Client struct {
 // h2Stream is one client request. Its response body is read from body;
 // while paused, the client grants the stream no more flow-control window.
 type h2Stream struct {
-	c       *h2Client
-	id      uint32
-	headers chan []hpack.HeaderField
-	body    *io.PipeReader
-	pw      *io.PipeWriter
-	once    sync.Once
-	paused  bool
+	receiptHost, receiptUntil string
+	c                         *h2Client
+	id                        uint32
+	headers                   chan []hpack.HeaderField
+	body                      *io.PipeReader
+	pw                        *io.PipeWriter
+	once                      sync.Once
+	paused                    bool
 	// queue carries DATA payloads in order to pw. Only the read loop sends
 	// on it and closes it; queueClosed, guarded by c.mu, records that.
 	queue       chan []byte
@@ -303,6 +304,14 @@ func (c *h2Client) tryRequest(ctx context.Context, authority string, headers htt
 	}
 	select {
 	case got := <-s.headers:
+		for _, f := range got {
+			switch f.Name {
+			case "galactic-resolver-host":
+				s.receiptHost = f.Value
+			case "galactic-resolver-not-after":
+				s.receiptUntil = f.Value
+			}
+		}
 		for _, f := range got {
 			if f.Name == ":status" {
 				var status int

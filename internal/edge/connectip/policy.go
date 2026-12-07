@@ -90,8 +90,9 @@ func deny(direction, reason string) {
 // packet toward the client must go to the /96 and come from a route, or be
 // an ICMPv6 error about a packet the client sent to a route.
 type packetPolicy struct {
-	prefix netip.Prefix
-	routes []netip.Prefix
+	prefix   netip.Prefix
+	routes   []netip.Prefix
+	resolver *ResolverGrant
 }
 
 func newPacketPolicy(prefix netip.Prefix, routes []netip.Prefix) *packetPolicy {
@@ -103,6 +104,12 @@ func newPacketPolicy(prefix netip.Prefix, routes []netip.Prefix) *packetPolicy {
 }
 
 func (p *packetPolicy) routed(a netip.Addr) bool {
+	if p.resolver != nil {
+		state := p.resolver.state.Load()
+		if state.host.Addr() == a {
+			return p.resolver.current(state)
+		}
+	}
 	return slices.ContainsFunc(p.routes, func(r netip.Prefix) bool { return r.Contains(a) })
 }
 

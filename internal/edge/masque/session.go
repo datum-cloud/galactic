@@ -29,9 +29,10 @@ var errStopped = fmt.Errorf("masque: forwarding stopped: %w", connectip.ErrLease
 // session is one admitted request: its connectip.Lease and the identities
 // its packets are bound to.
 type session struct {
-	a     *Adapter
-	grant Grant
-	info  connectip.SessionInfo
+	a        *Adapter
+	grant    Grant
+	resolver *connectip.ResolverGrant
+	info     connectip.SessionInfo
 	// att and rt are referenced until Close; attGen, rtGen and leaseEpoch
 	// are the generations the request was admitted on.
 	att        *attachment
@@ -97,6 +98,8 @@ func (a *Adapter) newSession(g *Grant, e *attachment, r *route, began uint64) (c
 		},
 	}
 	a.sessions[s.info.ID] = s
+	s.resolver = connectip.NewResolverGrant(a.cfg.Now)
+	s.resolver.Update(g.ResolverRoute, g.Routes)
 	s.setDeadline(g.NotAfter)
 	go s.refreshLoop()
 	a.log.Info("request admitted", "session", s.info.ID, "connector", g.Connector, "principal", g.Principal,
@@ -232,6 +235,7 @@ func (s *session) refresh() string {
 	case g.validate(s.grant.VPC, s.a.cfg.Now()) != nil:
 		return reasonGrantInvalid
 	}
+	s.resolver.Update(g.ResolverRoute, g.Routes)
 	s.setDeadline(g.NotAfter)
 	return ""
 }
@@ -312,6 +316,8 @@ type packetSession struct {
 	s     *session
 	inner connectip.BackendSession
 }
+
+func (p *packetSession) ResolverGrant() *connectip.ResolverGrant { return p.s.resolver }
 
 // WritePacket forwards a client packet. A full device drops the packet and
 // counts it rather than ending the request.

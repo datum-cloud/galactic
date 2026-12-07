@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/connectip"
 )
 
 const (
@@ -88,7 +89,8 @@ type Record struct {
 	Assigned *Assignment `json:"assigned,omitempty"`
 	// Routes are the gVPC destinations the connector may reach, advertised
 	// to the client.
-	Routes []netip.Prefix `json:"routes,omitempty"`
+	Routes        []netip.Prefix                        `json:"routes,omitempty"`
+	ResolverRoute *galacticv1alpha1.MASQUEResolverRoute `json:"resolverRoute,omitempty"`
 	// TrafficPolicy is copied into every EdgeService the record yields.
 	TrafficPolicy *galacticv1alpha1.TrafficPolicyBindingSpec `json:"trafficPolicy,omitempty"`
 }
@@ -166,6 +168,9 @@ func (r *Record) validate() error {
 		if !p.IsValid() || !p.Addr().Is6() || p.Addr().Is4In6() || p != p.Masked() {
 			return fmt.Errorf("route %s is not a masked IPv6 prefix", p)
 		}
+	}
+	if _, err := connectip.ResolverHost(r.ResolverRoute, r.Routes); err != nil {
+		return err
 	}
 	return r.validAssignment()
 }

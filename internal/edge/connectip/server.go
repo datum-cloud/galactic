@@ -481,6 +481,23 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeExpired, "admission expired during setup", err)
 		return
 	}
+	policy := newPacketPolicy(info.Prefix, lease.Routes())
+	var initial *resolverSnapshot
+	if supported, ok := sess.(interface{ ResolverGrant() *ResolverGrant }); ok {
+		policy.resolver = supported.ResolverGrant()
+	}
+	if policy.resolver != nil {
+		initial = policy.resolver.state.Load()
+		routes, err = routeRanges(policy.resolver.advertised(policy.routes, initial))
+		if err != nil {
+			s.reject(w, r, http.StatusServiceUnavailable, outcomeInvalidGrant, "invalid resolver route", err)
+			return
+		}
+		if policy.resolver.current(initial) {
+			w.Header().Set("Galactic-Resolver-Host", initial.host.String())
+			w.Header().Set("Galactic-Resolver-Not-After", initial.until.UTC().Format(time.RFC3339Nano))
+		}
+	}
 	conn, err := t.accept(w)
 	if err != nil {
 		requestsTotal.WithLabelValues(transport, outcomeAcceptFailed).Inc()
@@ -519,7 +536,27 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 		return
 	}
 	log.Info("CONNECT-IP request accepted")
-	cause = s.proxySession(ctx, log, conn, sess, newPacketPolicy(info.Prefix, lease.Routes()),
+	if initial != nil {
+		updatesDone := make(chan struct{})
+		go func() {
+			defer close(updatesDone)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-initial.changed:
+				}
+				initial = policy.resolver.state.Load()
+				updated, err := routeRanges(policy.resolver.advertised(policy.routes, initial))
+				if err != nil || conn.AdvertiseRoute(updated) != nil {
+					cancel()
+					return
+				}
+			}
+		}()
+		defer func() { cancel(); <-updatesDone }()
+	}
+	cause = s.proxySession(ctx, log, conn, sess, policy,
 		newForwardCounters(transport))
 }
 

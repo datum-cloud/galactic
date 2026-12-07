@@ -223,7 +223,7 @@ func toGrant(g *Grant) masque.Grant {
 		Connector:   g.Connector, Principal: g.Connector, VPC: g.VPC, VPCUID: g.VPCUID, VPCID: g.VPCID,
 		Service: masque.ServiceRef{Namespace: g.Service.Namespace, Name: g.Service.Name, UID: g.Service.UID},
 		Prefix:  g.Prefix, Routes: g.Routes, NotAfter: g.NotAfter, Authorization: g.Authorization,
-		Revision: g.Revision,
+		Revision: g.Revision, ResolverRoute: g.ResolverRoute,
 	}
 }
 

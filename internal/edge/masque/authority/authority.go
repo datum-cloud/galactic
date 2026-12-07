@@ -117,6 +117,7 @@ type Grant struct {
 	Service       ServiceRef                                `json:"service"`
 	Prefix        netip.Prefix                              `json:"prefix"`
 	Routes        []netip.Prefix                            `json:"routes"`
+	ResolverRoute *galacticv1alpha1.MASQUEResolverRoute     `json:"resolverRoute,omitempty"`
 	Revision      int64                                     `json:"revision"`
 	NotAfter      time.Time                                 `json:"notAfter"`
 }
@@ -653,8 +654,12 @@ func (a *Authority) grant(s *galacticv1alpha1.EdgeService, r *Record, e Entry, v
 		EndpointRef:   r.EndpointRef,
 		Authorization: s.Annotations[AnnotationAuthorization], Connector: r.Connector, Allocation: e.Allocation,
 		VPC: r.VPC.Selector(), VPCUID: r.VPC.UID, VPCID: vpcID,
-		Service: ServiceRef{Namespace: s.Namespace, Name: s.Name, UID: string(s.UID)},
-		Prefix:  e.Prefix, Routes: r.Routes, Revision: r.Revision, NotAfter: s.Spec.ValidUntil.Time,
+		Service:       ServiceRef{Namespace: s.Namespace, Name: s.Name, UID: string(s.UID)},
+		Prefix:        e.Prefix,
+		Routes:        r.Routes,
+		ResolverRoute: r.ResolverRoute,
+		Revision:      r.Revision,
+		NotAfter:      s.Spec.ValidUntil.Time,
 	}, nil
 }
 
@@ -753,6 +758,7 @@ func (a *Authority) unchanged(ctx context.Context, s *galacticv1alpha1.EdgeServi
 		sameEndpoint(cur.EndpointRef, r.EndpointRef) && cur.EndpointHostname == r.EndpointHostname &&
 		cur.VPC == r.VPC &&
 		a.endpoint(ctx, cur) == nil {
+		r.ResolverRoute = cur.ResolverRoute
 		return nil
 	}
 	if rerr := a.retire(ctx, s, retireGrantChanged, ""); rerr != nil {

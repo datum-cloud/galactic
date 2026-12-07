@@ -26,6 +26,7 @@ import (
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/connectip"
 	"go.datum.net/galactic/internal/edge/masque/endpoints"
 )
 
@@ -255,6 +256,9 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 		return refused(ReasonDisabled, "the key is disabled")
 	}
 	routes, err := parseRoutes(key.Spec.Routes)
+	if err == nil {
+		_, err = connectip.ResolverHost(key.Spec.ResolverRoute, routes)
+	}
 	if err != nil || !validPublicKey(key.Spec.PublicKey) {
 		return refused(ReasonInvalidSpec, fmt.Sprintf("invalid public key or routes: %v", err))
 	}
@@ -267,6 +271,10 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 		return transient(err)
 	case !vpc.DeletionTimestamp.IsZero():
 		return refused(ReasonVPCNotFound, "the VPC is being deleted")
+	}
+	resolverRoute := key.Spec.ResolverRoute
+	if resolverRoute != nil && (resolverRoute.ConsumerVPCUID == "" || resolverRoute.ConsumerVPCUID != string(vpc.UID)) {
+		resolverRoute = nil
 	}
 	assigned, err := parseAssignment(key, vpc.Spec.Networks)
 	if err != nil {
@@ -300,7 +308,7 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 	r := &Record{
 		EndpointHostname: resolved.Spec.Hostname, EndpointRevision: current, EndpointRef: ref,
 		Connector: id, Cell: c.Cell, Revision: c.firstRevision(), Enabled: true, PublicKey: key.Spec.PublicKey,
-		Owner: string(key.UID), Routes: routes, Assigned: assigned,
+		Owner: string(key.UID), Routes: routes, Assigned: assigned, ResolverRoute: resolverRoute,
 		VPC: VPCRef{Namespace: vpc.Namespace, Name: vpc.Name, UID: string(vpc.UID)},
 	}
 	if existing != nil {

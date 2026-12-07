@@ -25,6 +25,14 @@ type MASQUEAuthorizedKeyVPCReference struct {
 	Name string `json:"name"`
 }
 
+// MASQUEResolverRoute grants one additional IPv6 host until an absolute proof deadline.
+type MASQUEResolverRoute struct {
+	ConsumerVPCUID string `json:"consumerVPCUID,omitempty"`
+	// +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self).prefixLength() == 128",message="host must be an IPv6 /128"
+	Host     string      `json:"host"`
+	NotAfter metav1.Time `json:"notAfter"`
+}
+
 // MASQUEAuthorizedKeySpec authorizes one Ed25519 public key on one MASQUE
 // gateway endpoint for one VPC.
 //
@@ -44,6 +52,8 @@ type MASQUEAuthorizedKeySpec struct {
 	// +kubebuilder:validation:items:MaxLength=43
 	// +kubebuilder:validation:XValidation:rule="self.all(r, isCIDR(r) && cidr(r).ip().family() == 6 && cidr(r) == cidr(r).masked())",message="each route must be a masked IPv6 CIDR"
 	Routes []string `json:"routes,omitempty"`
+	// ResolverRoute is never part of the baseline Routes or extended by grant renewal.
+	ResolverRoute *MASQUEResolverRoute `json:"resolverRoute,omitempty"`
 	// Prefix is the IPv6 /96, inside the VPC, the writer assigns to the key
 	// on the endpoint. With it and ClientPool set, the authority uses them
 	// and allocates nothing from the VPC's ledger. Without them it

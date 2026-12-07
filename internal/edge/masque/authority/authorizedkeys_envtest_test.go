@@ -107,6 +107,10 @@ func TestAuthorizedKeySession(t *testing.T) { //nolint:gocyclo // one ordered sc
 	podA := podID(testPodA)
 	key := vectorKey()
 	resource := authorizedKey("key", "", publicHex(key))
+	resolver := &galacticv1alpha1.MASQUEResolverRoute{Host: "fd00:b::53/128",
+		NotAfter:       metav1.NewTime(f.clock().Add(time.Minute)),
+		ConsumerVPCUID: string(f.vpc.UID)}
+	resource.Spec.ResolverRoute = resolver
 	f.create(resource)
 	f.sync()
 	if err := f.admin.Get(ctx, client.ObjectKeyFromObject(resource), resource); err != nil {
@@ -123,6 +127,12 @@ func TestAuthorizedKeySession(t *testing.T) { //nolint:gocyclo // one ordered sc
 	g, err := authorize("nonceK0000000001")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if g.ResolverRoute == nil ||
+		g.ResolverRoute.ConsumerVPCUID != resolver.ConsumerVPCUID ||
+		g.ResolverRoute.Host != resolver.Host ||
+		!g.ResolverRoute.NotAfter.Equal(&resolver.NotAfter) {
+		t.Fatalf("resolver route missing from authorized grant: %+v", g.ResolverRoute)
 	}
 	if g.Prefix.String() != resource.Status.Prefix || !g.NotAfter.Equal(f.deadline()) || len(g.Routes) != 1 {
 		t.Fatalf("grant %+v for status %+v, want deadline %v", g, resource.Status, f.deadline())

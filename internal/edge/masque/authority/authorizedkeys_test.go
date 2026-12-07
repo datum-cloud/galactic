@@ -157,6 +157,34 @@ func (e *keyEnv) update(key *galacticv1alpha1.MASQUEAuthorizedKey, change func(*
 	}
 }
 
+func TestResolverProofDoesNotChangeBaselineKey(t *testing.T) {
+	env := newKeyEnv(t)
+	public := publicHex(vectorKey())
+	key := authorizedKey("resolver", "aaaaaaaa-0000-4000-8000-000000000001", public)
+	env.create(key)
+	env.sync()
+	original := env.record(public)
+	proof := &galacticv1alpha1.MASQUEResolverRoute{Host: "fd00:b::53/128",
+		NotAfter:       metav1.NewTime(time.Unix(1500, 0)),
+		ConsumerVPCUID: env.vpcUID}
+	wrong := *proof
+	wrong.ConsumerVPCUID = "replaced"
+	for _, route := range []*galacticv1alpha1.MASQUEResolverRoute{proof, &wrong, nil} {
+		env.update(key, func(cur *galacticv1alpha1.MASQUEAuthorizedKey) { cur.Spec.ResolverRoute = route })
+		env.sync()
+		current := env.record(public)
+		if current.Revision != original.Revision ||
+			!slices.Equal(current.Routes, original.Routes) ||
+			(current.ResolverRoute != nil) != (route == proof) {
+			t.Fatalf("record %+v", current)
+		}
+		if route == proof && (current.ResolverRoute.Host != route.Host ||
+			!current.ResolverRoute.NotAfter.Equal(&route.NotAfter)) {
+			t.Fatalf("resolver proof changed: %+v", current.ResolverRoute)
+		}
+	}
+}
+
 func TestAuthorizedKeyController(t *testing.T) { //nolint:gocyclo // one ordered scenario
 	e := newKeyEnv(t)
 	ctx := context.Background()

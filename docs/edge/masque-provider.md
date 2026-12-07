@@ -58,6 +58,10 @@ The CONNECT-IP proxy (`internal/edge/connectip`) checks every packet of a reques
 
 A grant that routes IPv4 is refused with 503, so the proxy never advertises IPv4. A route change at refresh ends the request ([Grant refresh and revocation](#grant-refresh-and-revocation)). gVPC traffic policy is enforced by the foundation on the attachment, not here.
 
+The optional authorized-key `resolverRoute` grants one additional IPv6 `/128` outside all baseline routes. Its `notAfter` is an absolute proof deadline, not the renewable session deadline. The HTTP/2 and HTTP/3 packet workers check it on each forwarding decision (including return traffic and quoted ICMP errors). After refresh observes a withdrawal or replacement it applies to open streams; if refresh stalls, access still stops at the last proof deadline. An advertisement cached by the client is not authority. Packets already handed to TUN or the transport cannot be recalled.
+
+Only a serving packet backend with resolver support can add this route to a stream. Its CONNECT success response may include `Galactic-Resolver-Host` and `Galactic-Resolver-Not-After`, a snapshot for that stream only. Neither key `Ready`, grant issuance nor this stream receipt attests other provider instances, kernel/offloaded forwarding, or a whole endpoint. There is no endpoint-wide plan-publication receipt. Do not publish a resolver plan from any of these signals.
+
 `galactic_connectip_packets_denied_total{direction, reason}` counts every refused packet. `direction` is `to_vpc` or `to_client`. `reason` is one of these:
 
 - `malformed`
