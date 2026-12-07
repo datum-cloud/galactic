@@ -152,6 +152,29 @@ func (c *CustomerControl) Advertised(hostname string) ([]netip.Prefix, bool) {
 	return nil, false
 }
 
+// Tags returns the ACL tags the control server granted the online node
+// named hostname, and whether such a node is online.
+func (c *CustomerControl) Tags(hostname string) ([]string, bool) {
+	c.mu.Lock()
+	var nk key.NodePublic
+	found := false
+	for k, name := range c.hostnames {
+		if name == hostname && c.streams[k] > 0 {
+			nk, found = k, true
+			break
+		}
+	}
+	c.mu.Unlock()
+	if !found {
+		return nil, false
+	}
+	n := c.Server.Node(nk)
+	if n == nil {
+		return nil, false
+	}
+	return slices.Clone(n.Tags), true
+}
+
 func (c *CustomerControl) eligibleLocked(nk key.NodePublic, p netip.Prefix) bool {
 	return c.streams[nk] > 0 && slices.Contains(c.advertised[nk], p)
 }

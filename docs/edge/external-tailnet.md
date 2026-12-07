@@ -100,7 +100,7 @@ The `tailnet-control-writes` admission policy also has to admit the external pro
 4. Advertises the `advertisedPrefixes`, and changes them when the spec does.
 5. Writes its [report](#instance-reports) whenever what it sees changes. `registered` is true while the engine's map stream is up. `routesApproved` is true while the tailnet routes every advertised prefix to the node, and `primary` while the node is primary for every one.
 
-When the tailnet refuses the key, the instance reports `CredentialsRejected` and doesn't try that key again. Once the key copy changes, it starts a new engine. A key rotation leaves a registered engine running. An engine that is no longer registered, such as one the tailnet expired, restarts with the new key. Other start failures retry after one second, doubling to a minute:
+When the tailnet refuses the key, the instance reports `CredentialsRejected` and doesn't try that key and tag set again. Once the key copy or the `tags` change, it starts a new engine. A node's tags are fixed when it registers. So when the `tags` change, a running engine logs out and registers again with the new tags, and never keeps a tag the spec dropped. A key rotation leaves a registered engine running. An engine that is no longer registered, such as one the tailnet expired, restarts with the new key. Other start failures retry after one second, doubling to a minute:
 
 - a rate-limited registration;
 - an unreachable control server;

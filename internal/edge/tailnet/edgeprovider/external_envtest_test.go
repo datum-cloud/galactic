@@ -28,6 +28,7 @@ import (
 // the gVPC prefix an ExternalTailnet advertises and its client pool.
 const (
 	externalTag  = "tag:datum-edge"
+	otherTag     = "tag:datum-prod"
 	validKey     = "tskey-auth-kTEST-valid"
 	unknownKey   = "tskey-auth-kTEST-unknown"
 	externalHost = "datum-prod-0"
@@ -82,7 +83,7 @@ func startExternal(t *testing.T, o externalOptions) *externalHarness {
 	t.Helper()
 	c := startAPI(t)
 	ctx := context.Background()
-	tc := tailnettest.New(t, validKey, externalTag)
+	tc := tailnettest.New(t, validKey, externalTag, otherTag)
 	et := &galacticv1alpha1.ExternalTailnet{
 		ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: externalName},
 		Spec: galacticv1alpha1.ExternalTailnetSpec{
@@ -248,6 +249,82 @@ func TestExternalRejectedKey(t *testing.T) {
 	if got := h.tc.Members(); !slices.Equal(got, []string{externalHost}) {
 		t.Errorf("tailnet members %v, want %s", got, externalHost)
 	}
+}
+
+// setTags replaces the ExternalTailnet's ACL tags, as the platform does.
+func (h *externalHarness) setTags(tags ...string) {
+	h.t.Helper()
+	ctx := context.Background()
+	h.eventually("the tags updated", func() bool {
+		var et galacticv1alpha1.ExternalTailnet
+		if err := h.c.Get(ctx, client.ObjectKeyFromObject(h.et), &et); err != nil {
+			h.t.Fatal(err)
+		}
+		et.Spec.Tags = tags
+		err := h.c.Update(ctx, &et)
+		if err != nil && !apierrors.IsConflict(err) {
+			h.t.Fatal(err)
+		}
+		return err == nil
+	})
+}
+
+// TestExternalTagsChange: a node's ACL tags are fixed when it registers,
+// so changing the ExternalTailnet's tags registers a running engine again
+// with the new tags, and retries a registration the tailnet refused even
+// though the key copy is unchanged.
+func TestExternalTagsChange(t *testing.T) {
+	t.Run("running", func(t *testing.T) {
+		h := startExternal(t, externalOptions{key: validKey})
+		h.program()
+		h.waitReport("the instance registered", func(s galacticv1alpha1.ExternalTailnetReportSpec) bool {
+			return s.Registered
+		})
+		if got, _ := h.tc.Tags(externalHost); !slices.Equal(got, []string{externalTag}) {
+			t.Fatalf("node tags %v, want %s", got, externalTag)
+		}
+
+		h.setTags(otherTag)
+		h.eventually("the engine registered again with the new tag", func() bool {
+			starts := h.starts()
+			if len(starts) < 2 || !slices.Equal(starts[len(starts)-1].Tags, []string{otherTag}) {
+				return false
+			}
+			got, ok := h.tc.Tags(externalHost)
+			return ok && slices.Equal(got, []string{otherTag})
+		})
+		h.waitReport("the instance registered with the new tag", func(s galacticv1alpha1.ExternalTailnetReportSpec) bool {
+			return s.Registered
+		})
+		h.mu.Lock()
+		logouts := h.logouts
+		h.mu.Unlock()
+		if logouts != 1 {
+			t.Errorf("%d logouts, want 1: the old node must leave the tailnet", logouts)
+		}
+		if got := h.tc.Members(); !slices.Equal(got, []string{externalHost}) {
+			t.Errorf("tailnet members %v, want one %s", got, externalHost)
+		}
+	})
+
+	t.Run("rejected", func(t *testing.T) {
+		h := startExternal(t, externalOptions{key: unknownKey})
+		h.program()
+		h.waitReport("the key rejected", func(s galacticv1alpha1.ExternalTailnetReportSpec) bool {
+			return s.Rejection == galacticv1alpha1.ExternalTailnetReportCredentialsRejected
+		})
+		tries := len(h.starts())
+		quiet()
+		if got := len(h.starts()); got != tries {
+			t.Fatalf("%d engine starts with the same key and tags, want %d", got, tries)
+		}
+
+		h.setTags(otherTag)
+		h.eventually("a registration with the new tag", func() bool {
+			starts := h.starts()
+			return len(starts) > tries && slices.Equal(starts[len(starts)-1].Tags, []string{otherTag})
+		})
+	})
 }
 
 // TestExternalServiceDeleted: deleting the EdgeService logs the engine out

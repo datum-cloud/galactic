@@ -44,11 +44,14 @@ type externalState struct {
 	// rejection is why the instance is not a node of the tailnet: the
 	// tailnet refused the key, or there is no key copy. Empty otherwise.
 	rejection galacticv1alpha1.ExternalTailnetReportRejection
-	// rejectedKey is the digest of the key the tailnet last refused. The
-	// engine is not started again until the key copy changes.
+	// rejectedKey is the digest of the registration the tailnet last
+	// refused: the key and the requested tags (registrationDigest). The
+	// engine is not started again until the key copy or the tags change.
 	rejectedKey string
-	// startedKey is the digest of the key the running engine started with.
-	startedKey string
+	// startedKey is the digest of the key the running engine started with,
+	// and startedTags the ACL tags it registered with, sorted.
+	startedKey  string
+	startedTags []string
 	// failures counts the engine starts that failed in a row for another
 	// reason than the key, and nextStart is when the next may begin, so a
 	// failing start does not register with the tailnet every pass.
@@ -127,9 +130,12 @@ func (p *Provider) reconcileExternal(ctx context.Context, a *attachment, ownerUI
 	if err != nil || att == nil {
 		return err
 	}
+	tags := slices.Sorted(slices.Values(et.Spec.Tags))
+	registration := registrationDigest(digest, tags)
 	if a.engine == nil && a.ext.rejection == galacticv1alpha1.ExternalTailnetReportCredentialsRejected &&
-		a.ext.rejectedKey == digest {
-		// The same key fails the same way; wait for it to change.
+		a.ext.rejectedKey == registration {
+		// The same key and tags fail the same way; wait for either to
+		// change. A tailnet also refuses a key that lacks a requested tag.
 		return nil
 	}
 	routes, err := advertisedPrefixes(&et)
@@ -143,6 +149,13 @@ func (p *Provider) reconcileExternal(ctx context.Context, a *attachment, ownerUI
 		p.log.Info("auth key changed while not registered; restarting the engine", "attachment", a.name)
 		p.stopEngine(a)
 	}
+	if a.engine != nil && !slices.Equal(a.ext.startedTags, tags) {
+		// A node's ACL tags are fixed when it registers, so a node keeping
+		// tags the spec dropped would keep their access. Register again.
+		p.log.Info("ACL tags changed; registering the engine again", "attachment", a.name,
+			"from", a.ext.startedTags, "to", tags)
+		p.stopEngine(a)
+	}
 	controlURL := et.Spec.ControlURL
 	if controlURL == "" {
 		controlURL = galacticv1alpha1.ExternalTailnetControlURL
@@ -153,12 +166,12 @@ func (p *Provider) reconcileExternal(ctx context.Context, a *attachment, ownerUI
 	}
 	err = p.serve(ctx, a, att, EngineParams{
 		Tailnet: a.tailnet, Attachment: a.name, Routes: routes,
-		ControlURL: controlURL, AuthKey: key, Tags: slices.Clone(et.Spec.Tags),
+		ControlURL: controlURL, AuthKey: key, Tags: slices.Clone(tags),
 		Hostname: externalHostname(et.Spec.VPCRef.Name, p.cfg.Slot),
 	})
 	switch {
 	case errors.Is(err, datapath.ErrCredentialsRejected):
-		p.setRejection(a, galacticv1alpha1.ExternalTailnetReportCredentialsRejected, digest)
+		p.setRejection(a, galacticv1alpha1.ExternalTailnetReportCredentialsRejected, registration)
 		a.ext.failures = 0
 	case err != nil && started:
 		// Such as a rate-limited registration, an unreachable control
@@ -168,10 +181,17 @@ func (p *Provider) reconcileExternal(ctx context.Context, a *attachment, ownerUI
 	case err == nil && a.engine != nil:
 		p.setRejection(a, "", "")
 		if started {
-			a.ext.startedKey, a.ext.failures = digest, 0
+			a.ext.startedKey, a.ext.startedTags, a.ext.failures = digest, tags, 0
 		}
 	}
 	return err
+}
+
+// registrationDigest identifies a registration attempt: the key's digest
+// and the sorted ACL tags the node requests.
+func registrationDigest(keyDigest string, tags []string) string {
+	sum := sha256.Sum256([]byte(keyDigest + "\x00" + strings.Join(tags, "\x00")))
+	return hex.EncodeToString(sum[:])
 }
 
 // startBackoff is how long to wait after the nth failed engine start in a
