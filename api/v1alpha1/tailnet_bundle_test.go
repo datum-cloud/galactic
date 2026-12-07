@@ -184,7 +184,7 @@ func (b *bundleTally) check(t *testing.T, id string, obj *unstructured.Unstructu
 		}
 	case "EdgeProvider":
 		sas, _, _ := unstructured.NestedSlice(obj.Object, "spec", "serviceAccounts")
-		var accounts []string
+		accounts := make([]string, 0, len(sas))
 		for _, sa := range sas {
 			m, _ := sa.(map[string]any)
 			accounts = append(accounts, m["namespace"].(string)+"/"+m["name"].(string))
