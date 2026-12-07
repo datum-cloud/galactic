@@ -21,6 +21,10 @@ import (
 	"context"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
 	ipamv1alpha1 "go.miloapis.com/ipam/pkg/apis/ipam/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -206,5 +210,85 @@ func TestALiveNetworkThatReadsGoneIsNotCollected(t *testing.T) {
 	}
 	if n := f.liveClaims(); n != 1 {
 		t.Fatalf("a network that lives must keep its claim, got %d claims", n)
+	}
+}
+
+// work builds the Karmada Work a member keeps for the identity until it has
+// applied the identity's deletion.
+func identityWork(member string) *unstructured.Unstructured {
+	work := &unstructured.Unstructured{Object: map[string]any{
+		"spec": map[string]any{"workload": map[string]any{"manifests": []any{
+			map[string]any{
+				"apiVersion": cloudv1alpha1.GroupVersion.String(),
+				"kind":       fabricIdentityKind,
+				"metadata":   map[string]any{"namespace": testNamespace, "name": testNetworkName},
+			},
+		}}},
+	}}
+	work.SetGroupVersionKind(workGVK)
+	work.SetNamespace(memberExecutionNamespacePrefix + member)
+	work.SetName("work-" + member)
+	return work
+}
+
+func (f *identityFixture) reconcileGone() ctrl.Result {
+	f.t.Helper()
+	result, err := f.reconciler.Reconcile(f.ctx, ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: testNamespace, Name: testNetworkName},
+	})
+	if err != nil {
+		f.t.Fatalf("reconcile: %v", err)
+	}
+	return result
+}
+
+// A cell that is unreachable when its network is deleted keeps its Work, so
+// the claim stays until the cell has dropped the identity, and the hold is
+// reported through the gauge.
+func TestTheClaimStaysUntilEveryMemberDropsTheIdentity(t *testing.T) {
+	f := newIdentityFixture(t, "us-central-1")
+	f.reconcile()
+	for _, member := range []string{"cell-a", "cell-b"} {
+		if err := f.hub.Create(f.ctx, identityWork(member)); err != nil {
+			t.Fatalf("create the work for %q: %v", member, err)
+		}
+	}
+
+	f.deleteNetwork()
+	result := f.reconcileGone()
+	if f.liveClaims() != 1 {
+		t.Fatal("members still carry the identity, so the claim must stay")
+	}
+	if result.RequeueAfter == 0 {
+		t.Fatal("a held release must be looked at again")
+	}
+	if got := testutil.CollectAndCount(releasePendingAge); got != 2 {
+		t.Fatalf("each holding member needs a series, got %d", got)
+	}
+
+	// cell-a applies the deletion; cell-b is still unreachable.
+	if err := f.hub.Delete(f.ctx, identityWork("cell-a")); err != nil {
+		t.Fatalf("delete the work: %v", err)
+	}
+	f.reconcileGone()
+	if f.liveClaims() != 1 {
+		t.Fatal("one member still carries the identity, so the claim must stay")
+	}
+	if got := testutil.CollectAndCount(releasePendingAge); got != 1 {
+		t.Fatalf("only cell-b still holds, got %d series", got)
+	}
+
+	// cell-b recovers.
+	if err := f.hub.Delete(f.ctx, identityWork("cell-b")); err != nil {
+		t.Fatalf("delete the work: %v", err)
+	}
+	if result := f.reconcileGone(); result.RequeueAfter != 0 {
+		t.Fatal("nothing is held any more")
+	}
+	if f.liveClaims() != 0 {
+		t.Fatal("every member has dropped the identity, so the claim must be released")
+	}
+	if got := testutil.CollectAndCount(releasePendingAge); got != 0 {
+		t.Fatalf("a released claim must leave no series, got %d", got)
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -134,6 +135,9 @@ type NetworkFabricIdentityReconciler struct {
 	// IdentityNamespace is the namespace in the platform's own tenancy that
 	// identity claims are written to.
 	IdentityNamespace string
+
+	// holds tracks the gone networks whose claim is waiting on a member.
+	holds releaseHolds
 }
 
 // Reconcile is keyed by a network. The network decides whether the identity
@@ -151,7 +155,7 @@ func (r *NetworkFabricIdentityReconciler) Reconcile(ctx context.Context, req ctr
 	switch {
 	case apierrors.IsNotFound(err):
 		// The one thing that collects an identity.
-		return ctrl.Result{}, r.collect(ctx, req.Namespace, req.Name)
+		return r.collect(ctx, req.Namespace, req.Name)
 	case err != nil:
 		// A read that failed says nothing about whether the network is still
 		// there. Changing nothing is the only safe answer.
@@ -340,12 +344,12 @@ func (r *NetworkFabricIdentityReconciler) collect(
 	ctx context.Context,
 	namespace string,
 	networkName string,
-) error {
+) (ctrl.Result, error) {
 	// The cache can read a network as gone while it lives, after a delete and a
 	// create under one name. Nothing is withdrawn until a read past it agrees.
 	gone, err := r.confirmedGone(ctx, namespace, networkName)
 	if err != nil || !gone {
-		return err
+		return ctrl.Result{}, err
 	}
 
 	object := &cloudv1alpha1.NetworkFabricIdentity{}
@@ -353,17 +357,35 @@ func (r *NetworkFabricIdentityReconciler) collect(
 	object.Name = networkName
 
 	if err := r.Hub.Delete(ctx, object); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("collect the fabric identity for network %q: %w", networkName, err)
+		return ctrl.Result{}, fmt.Errorf("collect the fabric identity for network %q: %w", networkName, err)
 	}
 	// The policy names this one identity, so nothing else can be left holding
 	// it and it would otherwise outlive the network forever.
 	if err := r.unplace(ctx, namespace, networkName); err != nil {
-		return err
+		return ctrl.Result{}, err
 	}
+
+	// The claim waits until Karmada has withdrawn the identity from every
+	// member. An offline or stuck member keeps its Work, so the identity can
+	// still be in use there, and handing the value out again would merge a new
+	// network into the old one's routes. The hold is reported, never timed out.
+	key := types.NamespacedName{Namespace: namespace, Name: networkName}
+	members, err := r.membersCarrying(ctx, namespace, networkName)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if len(members) > 0 {
+		r.holds.set(key, members, time.Now())
+		ctrl.LoggerFrom(ctx).Info("holding the fabric identity claim until members drop the identity",
+			"network", networkName, "members", members)
+		return ctrl.Result{RequeueAfter: releasePendingRequeue}, nil
+	}
+	r.holds.clear(key, time.Now())
+
 	// Every network claims in the platform's one project, under its quota, so
 	// a claim kept after its network would hold a unit until the quota is full
 	// and no new network anywhere gets an identity.
-	return r.release(ctx, namespace, networkName)
+	return ctrl.Result{}, r.release(ctx, namespace, networkName)
 }
 
 // confirmedGone reads the network past the cache. A network that lives, or a
@@ -550,6 +572,7 @@ func FabricIdentityPolicyName(namespace, networkName string) string {
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=networking.datumapis.com,resources=networks;networkcontexts,verbs=get;list;watch
 // +kubebuilder:rbac:groups=galactic.datumapis.com,resources=networkfabricidentities,verbs=create;delete;get;list;patch;update;watch
+// +kubebuilder:rbac:groups=work.karmada.io,resources=works,verbs=get;list;watch
 // +kubebuilder:rbac:groups=policy.karmada.io,resources=clusterpropagationpolicies,verbs=create;delete;get;list;patch;update;watch
 
 // SetupWithManager registers the reconciler.
