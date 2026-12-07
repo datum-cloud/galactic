@@ -261,7 +261,7 @@ func TestControlExternalAccess(t *testing.T) {
 			"externaltailnetpeers/status")...)
 	allowedCalls = append(allowedCalls,
 		rbaccheck.Each([]string{"deletecollection"}, group, externalNS, "externaltailnetpeers")...)
-	denied :=rbaccheck.Each([]string{rbaccheck.Create, rbaccheck.Update, rbaccheck.Delete}, "", tenantNS,
+	denied := rbaccheck.Each([]string{rbaccheck.Create, rbaccheck.Update, rbaccheck.Delete}, "", tenantNS,
 		"secrets")
 	denied = append(denied, rbaccheck.Each([]string{rbaccheck.Create, rbaccheck.Update, rbaccheck.Delete}, group,
 		tenantNS, "externaltailnetreports")...)
