@@ -173,3 +173,29 @@ func TestCountACLDenied(t *testing.T) {
 		t.Errorf("acl_denied drops = %d, want 3", got)
 	}
 }
+
+// TestNarrowAdvertised: narrowing withdraws prefixes and keeps peers and
+// primary state, never adds a prefix, and leaves a hosted table alone.
+func TestNarrowAdvertised(t *testing.T) {
+	tn, dev, _ := newExternalTUN(t)
+	tn.Table().NarrowAdvertised(nil)
+	if write(t, tn, dev, packet(peerA, gvpcAddr)) {
+		t.Error("a packet to a withdrawn prefix forwarded")
+	}
+	if got := read(t, tn, dev, packet(gvpcAddr, peerA)); got[0] {
+		t.Error("a packet from a withdrawn prefix reached the engine")
+	}
+	tn.Table().NarrowAdvertised([]netip.Prefix{advertised})
+	if write(t, tn, dev, packet(peerA, gvpcAddr)) {
+		t.Error("narrowing added a prefix back")
+	}
+	if !tn.Table().HasPeer(peerA) {
+		t.Error("narrowing dropped a peer")
+	}
+
+	hosted, hdev, _ := newTestTUN(t)
+	hosted.Table().NarrowAdvertised(nil)
+	if !write(t, hosted, hdev, packet(deviceA, workload)) || hosted.Table().HasPeer(deviceA) {
+		t.Error("narrowing changed a hosted table")
+	}
+}

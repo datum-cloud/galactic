@@ -22,7 +22,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"tailscale.com/net/tsaddr"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/tailnet/datapath"
@@ -205,7 +204,8 @@ type aclCounter interface {
 // reconcilePeers sets what a's table forwards from its engine's netmap,
 // and adds the engine's new ACL denials to the TUN's drops. It runs once
 // per reconcile, so a peer that leaves the netmap stops forwarding within
-// one Tick.
+// one Tick. A withdrawn prefix stops at once, even when the netmap cannot
+// be read; a new one waits for a netmap.
 func (p *Provider) reconcilePeers(ctx context.Context, a *attachment) error {
 	p.mu.Lock()
 	engine, tun, routes := a.engine, a.tun, slices.Clone(a.routes)
@@ -213,6 +213,9 @@ func (p *Provider) reconcilePeers(ctx context.Context, a *attachment) error {
 	if engine == nil || tun == nil {
 		return nil
 	}
+	// Withdraw any prefix the engine no longer advertises now, so a failed
+	// netmap read below cannot keep it forwarding.
+	tun.Table().NarrowAdvertised(routes)
 	if c, ok := engine.(aclCounter); ok {
 		if n := c.ACLDenied(); n > a.ext.aclDenied {
 			tun.CountACLDenied(n - a.ext.aclDenied)
@@ -228,9 +231,9 @@ func (p *Provider) reconcilePeers(ctx context.Context, a *attachment) error {
 }
 
 // externalPeers is what an external engine's table forwards by, given its
-// netmap nm and the advertised routes. A peer forwards from its own tailnet
-// IPv6 address: a single-address AllowedIP in Tailscale's IPv6 range, so a
-// /128 subnet route another peer advertises is never taken for a peer. The
+// netmap nm and the advertised routes. A peer forwards from the IPv6
+// address the tailnet assigned it, never from a /128 route in its
+// AllowedIPs, which another node's subnet route can be. The
 // instance holds the route while the netmap makes the engine primary for
 // every advertised prefix. While the map stream is down, live is false
 // and no peer is admitted that table does not already forward for, so a
@@ -238,9 +241,8 @@ func (p *Provider) reconcilePeers(ctx context.Context, a *attachment) error {
 func externalPeers(nm datapath.Netmap, routes []netip.Prefix, live bool, table *datapath.Table) datapath.External {
 	x := datapath.External{Advertised: routes, Primary: containsAll(nm.PrimaryRoutes, routes)}
 	for _, peer := range nm.Peers {
-		for _, pfx := range peer.Addresses {
-			addr := pfx.Addr()
-			if !pfx.IsSingleIP() || !tsaddr.TailscaleULARange().Contains(addr) || (!live && !table.HasPeer(addr)) {
+		for _, addr := range peer.TailnetAddresses {
+			if !addr.Is6() || addr.Is4In6() || (!live && !table.HasPeer(addr)) {
 				continue
 			}
 			x.Peers = append(x.Peers, addr)

@@ -83,7 +83,30 @@ func (t *Table) SetExternal(x External) {
 			e.peers[a] = struct{}{}
 		}
 	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.external.Store(e)
+}
+
+// NarrowAdvertised drops from an external table's advertised prefixes
+// every one not in advertised, keeping its peers and primary state. It
+// never adds a prefix, so it can withdraw a prefix before the netmap that
+// SetExternal needs has been read. A table that is not external is left
+// alone.
+func (t *Table) NarrowAdvertised(advertised []netip.Prefix) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	cur := t.external.Load()
+	if cur == nil {
+		return
+	}
+	kept := slices.DeleteFunc(slices.Clone(cur.advertised), func(p netip.Prefix) bool {
+		return !slices.Contains(advertised, p)
+	})
+	if len(kept) == len(cur.advertised) {
+		return
+	}
+	t.external.Store(&externalTable{peers: cur.peers, advertised: kept, primary: cur.primary})
 }
 
 // HasPeer reports whether the table is an external tailnet's and forwards
