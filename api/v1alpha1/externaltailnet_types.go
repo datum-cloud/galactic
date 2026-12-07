@@ -32,8 +32,8 @@ const (
 	// unchanged: both sides see each other's real addresses.
 	ExternalTailnetRouted ExternalTailnetAddressMode = "Routed"
 	// ExternalTailnetTranslated maps each tailnet peer to a stable /128 in a
-	// prefix allocated from the gVPC, for tailnets whose prefix overlaps
-	// another. The API refuses it until that mode is implemented.
+	// /96 allocated from the gVPC, for tailnets whose prefix overlaps
+	// another's. gVPC addresses are not rewritten.
 	ExternalTailnetTranslated ExternalTailnetAddressMode = "Translated"
 )
 
@@ -79,7 +79,9 @@ const (
 	ExternalTailnetReasonNoPrimary = "NoPrimary"
 	// ExternalTailnetReasonAddressOverlap: Edge core refused the route with
 	// PrefixConflict, because another route in the gVPC overlaps the
-	// tailnet prefix. The message names the conflicting route.
+	// tailnet prefix, and the message names the conflicting route. On a
+	// Translated link it is also set on Ready when the gVPC has a network
+	// or workload subnet inside the tailnet prefix.
 	ExternalTailnetReasonAddressOverlap = "AddressOverlap"
 	// ExternalTailnetReasonReady: Ready is True.
 	ExternalTailnetReasonReady = "Ready"
@@ -100,6 +102,19 @@ const (
 	// ExternalTailnetReasonNoClientPool: no /120 of the gVPC's first IPv6
 	// network is free for the EdgeService's client pool. Set on Ready.
 	ExternalTailnetReasonNoClientPool = "NoClientPool"
+	// ExternalTailnetReasonNoTranslatedPrefix: no /96 of the gVPC's first
+	// IPv6 network is free for a Translated link's peers. Set on Ready.
+	ExternalTailnetReasonNoTranslatedPrefix = "NoTranslatedPrefix"
+)
+
+const (
+	// ExternalTailnetTranslatedPrefixLength is the length of the gVPC prefix
+	// a Translated link maps its peers into.
+	ExternalTailnetTranslatedPrefixLength = 96
+
+	// ExternalTailnetMaxListedPeers is the most peer mappings
+	// ExternalTailnet.status lists.
+	ExternalTailnetMaxListedPeers = 256
 )
 
 // ExternalTailnetSecretKeyReference names one key of a Secret in the
@@ -166,12 +181,12 @@ type ExternalTailnetSpec struct {
 	// +kubebuilder:validation:XValidation:rule="self.all(p, !isCIDR(p) || cidr(p).ip().family() != 6 || (!cidr('fd7a:115c:a1e0::/48').containsCIDR(cidr(p)) && !cidr(p).containsCIDR(cidr('fd7a:115c:a1e0::/48'))))",message="advertised prefixes must not overlap the tailnet prefix fd7a:115c:a1e0::/48"
 	AdvertisedPrefixes []string `json:"advertisedPrefixes"`
 
-	// AddressMode is how tailnet device addresses appear in the gVPC. Only
-	// Routed is accepted: the tailnet prefix is routed into the gVPC
-	// unchanged.
+	// AddressMode is how tailnet device addresses appear in the gVPC.
+	// Routed routes the tailnet prefix into the gVPC unchanged. Translated
+	// gives each tailnet peer a stable /128 in a /96 allocated from the
+	// gVPC, so tailnets whose prefixes overlap can share one gVPC.
 	// +optional
 	// +kubebuilder:default=Routed
-	// +kubebuilder:validation:XValidation:rule="self == 'Routed'",message="addressMode must be Routed"
 	AddressMode ExternalTailnetAddressMode `json:"addressMode,omitempty"`
 
 	// TrafficPolicy names the TrafficPolicy, in the ExternalTailnet's
@@ -226,6 +241,27 @@ type ExternalTailnetInstanceStatus struct {
 	RouteHolder bool `json:"routeHolder,omitempty"`
 }
 
+// ExternalTailnetPeerMapping is one tailnet peer's address in a Translated
+// link's gVPC prefix.
+type ExternalTailnetPeerMapping struct {
+	// NodeID is the peer's stable node ID in the tailnet.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	NodeID string `json:"nodeID"`
+
+	// TailnetAddress is the IPv6 address the tailnet last gave the peer.
+	// +optional
+	// +kubebuilder:validation:MaxLength=39
+	TailnetAddress string `json:"tailnetAddress,omitempty"`
+
+	// Address is the peer's /128 in the gVPC: gVPC workloads see the peer
+	// at it and reach the peer by it.
+	// +required
+	// +kubebuilder:validation:MaxLength=39
+	Address string `json:"address"`
+}
+
 // ExternalTailnetStatus reports the link's state. The external tailnet
 // reconciler writes it.
 type ExternalTailnetStatus struct {
@@ -239,6 +275,34 @@ type ExternalTailnetStatus struct {
 	// +kubebuilder:validation:MaxLength=43
 	// +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self) == cidr(self).masked()",message="tailnetPrefix must be a masked IPv6 CIDR"
 	TailnetPrefix string `json:"tailnetPrefix,omitempty"`
+
+	// TranslatedPrefix is the /96 of the gVPC a Translated link maps its
+	// peers into, and its EdgeService grants. It is fixed once set.
+	// +optional
+	// +kubebuilder:validation:MaxLength=43
+	// +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self) == cidr(self).masked() && cidr(self).prefixLength() == 96",message="translatedPrefix must be a masked IPv6 /96"
+	// +kubebuilder:validation:XValidation:rule="oldSelf == '' || self == oldSelf",message="translatedPrefix is immutable once set"
+	TranslatedPrefix string `json:"translatedPrefix,omitempty"`
+
+	// NextPeerIndex is the index the last peer address was issued at in the
+	// TranslatedPrefix. It never goes back, so an address is never issued
+	// twice.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:XValidation:rule="self >= oldSelf",message="nextPeerIndex never goes back"
+	NextPeerIndex int64 `json:"nextPeerIndex,omitempty"`
+
+	// PeerCount is how many tailnet peers a Translated link has mapped.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	PeerCount int32 `json:"peerCount,omitempty"`
+
+	// Peers list the mapped peers, by gVPC address, up to 256 of them.
+	// +optional
+	// +listType=map
+	// +listMapKey=nodeID
+	// +kubebuilder:validation:MaxItems=256
+	Peers []ExternalTailnetPeerMapping `json:"peers,omitempty"`
 
 	// Conditions describe the link's state: Registered, RoutesApproved,
 	// RouteAccepted and Ready.
@@ -259,7 +323,8 @@ type ExternalTailnetStatus struct {
 // ExternalTailnet links one gVPC to a tailnet the customer already runs on
 // Tailscale's service. tailnet-provider instances in external mode join the
 // tailnet as ephemeral tagged subnet routers, so tailnet devices and gVPC
-// workloads reach each other by their real addresses. The platform writes
+// workloads reach each other: by their real addresses in Routed mode, or by
+// a stable per-peer gVPC address in Translated mode. The platform writes
 // the spec; galactic derives the link's EdgeService from it.
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status

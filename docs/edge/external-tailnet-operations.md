@@ -18,10 +18,10 @@ Applying `config/tailnet/external` approves nothing: core refuses the provider's
 
 The provider pod needs nothing from its node. It has no host namespace, hostPath, `NET_ADMIN` or BPF access, and drops every capability. Unlike the hosted provider it mounts no `tailnet-control` token or CA: its engines dial out to the tailnet's control server.
 
-| ServiceAccount                      | Reads                                                                                                                                       | Writes                                                                                                                                           |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `tailnet-external/tailnet-provider` | `EdgeService`s and `ExternalTailnet`s in every namespace; Secrets in `tailnet-external` only, which hold nothing but the auth key copies    | Its `ExternalTailnetReport`s, held to its own pod by the `tailnet-external-reports` policy, and what the core provider role grants once approved |
-| `tailnet-system/tailnet-control`    | Beyond the hosted grants: `ExternalTailnet`s, `ExternalTailnetReport`s, `EdgeAttachment`s, `VPCAttachment`s, and Secrets in every namespace | `ExternalTailnet` status and finalizers, each `ExternalTailnet`'s `EdgeService`, and the auth key copies in `tailnet-external` only              |
+| ServiceAccount                      | Reads                                                                                                                                                               | Writes                                                                                                                                                                                                     |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tailnet-external/tailnet-provider` | `EdgeService`s and `ExternalTailnet`s in every namespace; Secrets in `tailnet-external` only, which hold nothing but the auth key copies                            | Its `ExternalTailnetReport`s, held to its own pod by the `tailnet-external-reports` policy; the spec of `ExternalTailnetPeer`s in `tailnet-external`; and what the core provider role grants once approved |
+| `tailnet-system/tailnet-control`    | Beyond the hosted grants: `ExternalTailnet`s, `ExternalTailnetReport`s, `ExternalTailnetPeer`s, `EdgeAttachment`s, `VPCAttachment`s, and Secrets in every namespace | `ExternalTailnet` status and finalizers, each `ExternalTailnet`'s `EdgeService`; in `tailnet-external` only, the auth key copies, `ExternalTailnetPeer` status, and the deletion of a link's peers         |
 
 `tailnet-control` reads Secrets in every namespace because each `ExternalTailnet` names its auth key Secret in its own namespace, and the reconciler watches those Secrets for changes. The watch asks for metadata only, but RBAC cannot grant less than read.
 
@@ -141,7 +141,9 @@ spec:
       name: <policy for tailnet to gVPC>
 ```
 
-An omitted policy reference denies that direction. One gVPC takes one `ExternalTailnet`: every tailnet on Tailscale's service uses `fd7a:115c:a1e0::/48`.
+An omitted policy reference denies that direction.
+
+`addressMode` defaults to `Routed`, which routes `fd7a:115c:a1e0::/48` into the gVPC. Every tailnet on Tailscale's service uses that prefix, so a gVPC takes one `Routed` link. Set `addressMode: Translated` to give each tailnet device a stable address in a `/96` of the gVPC instead, so several tailnets can share it ([Translated mode](external-tailnet.md#translated-mode)). The mode can't change once set.
 
 Then watch the conditions until `Ready` is True:
 
@@ -162,7 +164,8 @@ The instances appear in the tailnet's machine list as `datum-<VPC name>-<slot>`,
 | `Pending`             | `Registered`     | No instance has registered yet. Check the provider pods, their egress to Tailscale, and that the tailnet has no flow logs                                      |
 | `NotApproved`         | `RoutesApproved` | Approve the prefixes in the admin console, or add `autoApprovers` and re-create the `ExternalTailnet`                                                          |
 | `NoPrimary`           | `RouteAccepted`  | The tailnet made no instance primary for every prefix. Tailscale picks the oldest router for a prefix, so check for another machine advertising one of them    |
-| `AddressOverlap`      | `RouteAccepted`  | Another route in the gVPC covers `fd7a:115c:a1e0::/48`, often a second `ExternalTailnet`. The message names it                                                 |
+| `AddressOverlap`      | `RouteAccepted`  | Another route in the gVPC covers `fd7a:115c:a1e0::/48`, often a second `Routed` link. The message names it. Use `Translated` for a second tailnet              |
+| `NoTranslatedPrefix`  | `Ready`          | A `Translated` link found no free `/96` in the gVPC's first IPv6 network. Free one, or add room                                                                |
 | `PrefixOutsideVPC`    | `Ready`          | Narrow `advertisedPrefixes` to the gVPC's IPv6 networks                                                                                                        |
 | `VPCNotFound`         | `Ready`          | Fix `vpcRef`: the name and UID must match a VPC with an IPv6 network in the same namespace                                                                     |
 | `ServiceNameTaken`    | `Ready`          | An `EdgeService` named `et-<name>` exists that the `ExternalTailnet` doesn't own. Rename the `ExternalTailnet`, or remove the other service                    |
@@ -190,7 +193,7 @@ Changing `tags` makes every instance log out and register again with the new tag
 
 ## Unlink a tailnet
 
-Delete the `ExternalTailnet`. The reconciler deletes its `EdgeService` and key copy. The instances stop forwarding, log their engines out so the tailnet drops the nodes at once, and delete their attachments and reports. Then delete the key Secret, and revoke the key in the admin console.
+Delete the `ExternalTailnet`. The reconciler deletes its `EdgeService`, its key copy and, for a `Translated` link, its `ExternalTailnetPeer`s. The instances stop forwarding, log their engines out so the tailnet drops the nodes at once, and delete their attachments and reports. Then delete the key Secret, and revoke the key in the admin console.
 
 ## Ports and metrics
 
@@ -203,7 +206,7 @@ In `galactic_tailnet_provider_dropped_packets_total`, a rising `acl_denied` mean
 
 ## Limits
 
-- `Routed` mode only. `Translated` mode, for gVPCs that overlap the tailnet range or need a second tailnet, is [#1636](https://github.com/datum-cloud/galactic/issues/1636).
+- A `Translated` link never reclaims a departed device's address ([Translated mode](external-tailnet.md#translated-mode)).
 - Tailscale's service only: `controlURL` accepts `https://controlplane.tailscale.com` alone.
 - No tailnet with network flow logs on.
 - Failover follows Tailscale's route selection, which takes about 15 seconds after the primary leaves ([routing findings](external-tailnet-routing.md#limits-of-tailscales-service)).

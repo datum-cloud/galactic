@@ -47,6 +47,9 @@ type Netmap struct {
 // Peer is one peer in a netmap.
 type Peer struct {
 	Key key.NodePublic
+	// NodeID is the peer's stable node ID in the tailnet. It outlives the
+	// peer's node key and its addresses.
+	NodeID string
 	// Addresses are the peer's single-address AllowedIPs: on a hosted
 	// tailnet, a device's gVPC /128. On a customer's tailnet they include
 	// any /32 or /128 subnet route the peer serves, so they do not
@@ -216,7 +219,7 @@ func NetmapFromStatus(st *ipnstate.Status) Netmap {
 		}
 	}
 	for _, p := range st.Peer {
-		peer := Peer{Key: p.PublicKey, TailnetAddresses: slices.Clone(p.TailscaleIPs)}
+		peer := Peer{Key: p.PublicKey, NodeID: string(p.ID), TailnetAddresses: slices.Clone(p.TailscaleIPs)}
 		if p.PrimaryRoutes != nil {
 			peer.PrimaryRoutes = p.PrimaryRoutes.AsSlice()
 		}

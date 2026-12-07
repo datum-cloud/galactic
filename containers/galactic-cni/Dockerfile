@@ -125,7 +125,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build \
 # runner), so let it install to its default (arch-suffixed when
 # cross-compiling) location under GOPATH/bin and copy it out from there.
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
-      go install github.com/containernetworking/plugins/plugins/main/host-device@v1.9.1 \
+      go install github.com/containernetworking/plugins/plugins/main/host-device@v1.10.0 \
     && find "$(go env GOPATH)/bin" -name host-device -exec cp {} /workspace/host-device \;
 
 # Create the IPAM state directory in the builder (where /bin/sh exists)

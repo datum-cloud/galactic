@@ -6,6 +6,7 @@ package external
 
 import (
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -32,8 +33,12 @@ type Observed struct {
 	Reports []galacticv1alpha1.ExternalTailnetReport
 	// Nodes maps an EdgeInstance name to its node.
 	Nodes map[string]string
-	// Route is the EdgeRoute for the tailnet prefix in the gVPC, if any.
+	// RoutePrefix is the prefix the link routes into the gVPC (RoutePrefix).
+	RoutePrefix netip.Prefix
+	// Route is the EdgeRoute for RoutePrefix in the gVPC, if any.
 	Route *galacticv1alpha1.EdgeRoute
+	// Peers are a Translated link's peers.
+	Peers []galacticv1alpha1.ExternalTailnetPeer
 	// Attachments are the provider's attachments to the EdgeService.
 	Attachments []galacticv1alpha1.EdgeAttachment
 }
@@ -50,6 +55,11 @@ func Status(et *galacticv1alpha1.ExternalTailnet, obs Observed) galacticv1alpha1
 	st := galacticv1alpha1.ExternalTailnetStatus{
 		ObservedGeneration: et.Generation,
 		Conditions:         slices.Clone(et.Status.Conditions),
+		// The reconciler alone sets these, and never takes them back.
+		TranslatedPrefix: et.Status.TranslatedPrefix,
+		NextPeerIndex:    et.Status.NextPeerIndex,
+		Peers:            slices.Clone(et.Status.Peers),
+		PeerCount:        et.Status.PeerCount,
 	}
 	set := func(typ string, ok bool, reason, msg string) {
 		status := metav1.ConditionFalse
@@ -70,6 +80,9 @@ func Status(et *galacticv1alpha1.ExternalTailnet, obs Observed) galacticv1alpha1
 	}
 	st.TailnetPrefix = TailnetPrefix.String()
 	st.Instances = instances(obs)
+	if Translated(et) {
+		st.Peers, st.PeerCount = peerStatus(obs.Peers)
+	}
 
 	registered, approved, primary := false, false, false
 	var rejected *galacticv1alpha1.ExternalTailnetInstanceStatus
@@ -109,9 +122,13 @@ func Status(et *galacticv1alpha1.ExternalTailnet, obs Observed) galacticv1alpha1
 		set(galacticv1alpha1.ExternalTailnetRoutesApproved, false, galacticv1alpha1.ExternalTailnetReasonPending,
 			"no instance has registered")
 	}
+	route := obs.RoutePrefix
+	if !route.IsValid() {
+		route, _ = RoutePrefix(et)
+	}
 	if holder := routeHolder(obs); holder != "" {
 		set(galacticv1alpha1.ExternalTailnetRouteAccepted, true, galacticv1alpha1.ExternalTailnetReasonAccepted,
-			fmt.Sprintf("instance %s holds the route for %s", holder, TailnetPrefix))
+			fmt.Sprintf("instance %s holds the route for %s", holder, route))
 	} else if msg := overlap(obs); msg != "" {
 		set(galacticv1alpha1.ExternalTailnetRouteAccepted, false, galacticv1alpha1.ExternalTailnetReasonAddressOverlap,
 			msg)
@@ -121,7 +138,7 @@ func Status(et *galacticv1alpha1.ExternalTailnet, obs Observed) galacticv1alpha1
 			"no instance is the tailnet's primary subnet router for every advertised prefix")
 	} else {
 		set(galacticv1alpha1.ExternalTailnetRouteAccepted, false, galacticv1alpha1.ExternalTailnetReasonPending,
-			fmt.Sprintf("no instance holds the route for %s", TailnetPrefix))
+			fmt.Sprintf("no instance holds the route for %s", route))
 	}
 
 	for _, typ := range []string{

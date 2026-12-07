@@ -43,9 +43,10 @@ const (
 	// KeyCopyDataKey is the data key of a key copy that holds the auth key.
 	KeyCopyDataKey = "authkey"
 
-	// servicePrefix and keyCopyPrefix start the derived names.
+	// servicePrefix, keyCopyPrefix and peerPrefix start the derived names.
 	servicePrefix = "et-"
 	keyCopyPrefix = "etk-"
+	peerPrefix    = "etp-"
 
 	// maxNameLength is the longest object name the API accepts.
 	maxNameLength = 253
@@ -53,9 +54,17 @@ const (
 	// poolBits is the size of the client pool: one /120, 256 addresses.
 	poolBits = 120
 
-	// maxPoolCandidates bounds the /120s ChoosePool tries, from the top of
-	// the network down.
+	// maxPoolCandidates bounds the prefixes ChooseFree tries, from the top
+	// of the network down.
 	maxPoolCandidates = 1 << 16
+
+	// translatedBits is the size of a Translated link's gVPC prefix.
+	translatedBits = galacticv1alpha1.ExternalTailnetTranslatedPrefixLength
+
+	// MaxPeerIndex is the last index a Translated link issues a peer
+	// address at: the /96 holds 2^32 addresses, and index 0, the prefix's
+	// first address, is never issued.
+	MaxPeerIndex = 1<<(128-translatedBits) - 1
 )
 
 // Capabilities are the capabilities an ExternalTailnet's EdgeService
@@ -80,6 +89,60 @@ func ServiceName(name string) string {
 // KeyCopyName is the name of the key copy of the ExternalTailnet with uid,
 // in the provider's namespace.
 func KeyCopyName(uid types.UID) string { return keyCopyPrefix + string(uid) }
+
+// PeerName is the name of the ExternalTailnetPeer of the tailnet node
+// nodeID in the ExternalTailnet with uid, in the provider's namespace. The
+// node ID is digested, as the tailnet chooses its characters.
+func PeerName(uid types.UID, nodeID string) string {
+	sum := sha256.Sum256([]byte(nodeID))
+	return peerPrefix + string(uid) + "-" + hex.EncodeToString(sum[:16])
+}
+
+// Translated reports whether et maps its peers into the gVPC.
+func Translated(et *galacticv1alpha1.ExternalTailnet) bool {
+	return et.Spec.AddressMode == galacticv1alpha1.ExternalTailnetTranslated
+}
+
+// RoutePrefix is the prefix et's EdgeService grants and its provider
+// instances route into the gVPC: the tailnet prefix in Routed mode, the
+// allocated /96 in Translated mode. It returns false for a Translated link
+// whose /96 is not allocated yet.
+func RoutePrefix(et *galacticv1alpha1.ExternalTailnet) (netip.Prefix, bool) {
+	if !Translated(et) {
+		return TailnetPrefix, true
+	}
+	p, err := netip.ParsePrefix(et.Status.TranslatedPrefix)
+	if err != nil || !p.Addr().Is6() || p.Addr().Is4In6() || p.Bits() != translatedBits || p != p.Masked() {
+		return netip.Prefix{}, false
+	}
+	return p, true
+}
+
+// PeerAddress is the address issued at index in the translated prefix p.
+func PeerAddress(p netip.Prefix, index int64) netip.Addr {
+	b := p.Masked().Addr().As16()
+	binary.BigEndian.PutUint32(b[12:], uint32(index))
+	return netip.AddrFrom16(b)
+}
+
+// CheckTailnetOverlap refuses a Translated link whose gVPC holds an address
+// inside the tailnet prefix: a network or a workload subnet. A peer sends
+// to every address in the tailnet prefix over the tailnet, so such a
+// workload could not be reached.
+func CheckTailnetOverlap(networks, subnets []netip.Prefix) *Refusal {
+	for _, group := range []struct {
+		what     string
+		prefixes []netip.Prefix
+	}{{"network", networks}, {"workload subnet", subnets}} {
+		for _, p := range group.prefixes {
+			if p.Overlaps(TailnetPrefix) {
+				return refuse(galacticv1alpha1.ExternalTailnetReasonAddressOverlap,
+					"gVPC %s %s overlaps the tailnet prefix %s", group.what, p, TailnetPrefix)
+			}
+		}
+	}
+	return nil
+}
 
 // OwnerReference makes et the controlling owner of its EdgeService.
 func OwnerReference(et *galacticv1alpha1.ExternalTailnet) metav1.OwnerReference {
@@ -140,28 +203,42 @@ func contains(outer, inner netip.Prefix) bool {
 }
 
 // ChoosePool returns the highest /120 of network that overlaps none of
-// taken, or false if there is none. A candidate inside a taken prefix moves
-// to the /120 just below that prefix, so a large taken range costs one step,
-// not one per /120 it covers. It gives up after maxPoolCandidates steps.
+// taken, or false if there is none.
 func ChoosePool(network netip.Prefix, taken []netip.Prefix) (netip.Prefix, bool) {
+	return ChooseFree(network, taken, poolBits)
+}
+
+// ChooseTranslatedPrefix returns the highest /96 of network that overlaps
+// none of taken, or false if there is none.
+func ChooseTranslatedPrefix(network netip.Prefix, taken []netip.Prefix) (netip.Prefix, bool) {
+	return ChooseFree(network, taken, translatedBits)
+}
+
+// ChooseFree returns the highest prefix of length bits in network that
+// overlaps none of taken, or false if there is none. A candidate inside a
+// taken prefix moves to the candidate just below that prefix, so a large
+// taken range costs one step, not one per candidate it covers. It gives up
+// after maxPoolCandidates steps. bits is at least 65, so a step fits in the
+// low 64 bits.
+func ChooseFree(network netip.Prefix, taken []netip.Prefix, bits int) (netip.Prefix, bool) {
 	network = network.Masked()
-	if !network.Addr().Is6() || network.Bits() > poolBits {
+	if !network.Addr().Is6() || network.Bits() > bits || bits <= 64 || bits > 128 {
 		return netip.Prefix{}, false
 	}
-	const step = 1 << (128 - poolBits)
+	step := uint64(1) << (128 - bits)
 	first := toU128(network.Addr())
-	// Set every host bit, then clear the pool's own 8: the last /120.
+	// Set every host bit, then clear the candidate's own: the last one.
 	cand := first.setLowBits(128 - network.Bits())
 	cand.lo &^= step - 1
 	for range maxPoolCandidates {
-		pool := netip.PrefixFrom(cand.addr(), poolBits)
+		pool := netip.PrefixFrom(cand.addr(), bits)
 		i := slices.IndexFunc(taken, pool.Overlaps)
 		if i < 0 {
 			return pool, true
 		}
 		next := cand
-		if t := taken[i].Masked(); t.Bits() <= poolBits {
-			// t holds the candidate: skip below t's first /120.
+		if t := taken[i].Masked(); t.Bits() <= bits {
+			// t holds the candidate: skip below t's first candidate.
 			next = toU128(t.Addr())
 		}
 		var ok bool
@@ -214,10 +291,10 @@ func (u u128) sub(n uint64) (u128, bool) {
 func (u u128) less(v u128) bool { return u.hi < v.hi || (u.hi == v.hi && u.lo < v.lo) }
 
 // DesiredEdgeService returns et's EdgeService: it grants provider the gVPC,
-// PacketAccess and PrefixReachability on the tailnet prefix, pool as the
+// PacketAccess and PrefixReachability on grant (RoutePrefix), pool as the
 // client pool, and et's traffic policy. et is its controlling owner.
 func DesiredEdgeService(et *galacticv1alpha1.ExternalTailnet, provider string,
-	pool netip.Prefix) *galacticv1alpha1.EdgeService {
+	pool, grant netip.Prefix) *galacticv1alpha1.EdgeService {
 	return &galacticv1alpha1.EdgeService{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            ServiceName(et.Name),
@@ -228,7 +305,7 @@ func DesiredEdgeService(et *galacticv1alpha1.ExternalTailnet, provider string,
 			ProviderRef:   galacticv1alpha1.EdgeProviderReference{Name: provider},
 			VPCRef:        et.Spec.VPCRef,
 			Capabilities:  slices.Clone(Capabilities),
-			Prefixes:      []string{TailnetPrefix.String()},
+			Prefixes:      []string{grant.String()},
 			ClientPool:    pool.String(),
 			TrafficPolicy: et.Spec.TrafficPolicy.DeepCopy(),
 		},

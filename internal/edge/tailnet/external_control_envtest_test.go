@@ -247,7 +247,7 @@ func TestControlExternalAccess(t *testing.T) {
 	const group = "galactic.datumapis.com"
 	allowedCalls := append(
 		rbaccheck.Each(rbaccheck.Read, group, "", "externaltailnets", "externaltailnetreports",
-			"edgeattachments", "edgeroutes", "edgeinstances", "edgeservices", "vpcs", "vpcattachments"),
+			"externaltailnetpeers", "edgeattachments", "edgeroutes", "edgeinstances", "edgeservices", "vpcs", "vpcattachments"),
 		rbaccheck.Each(rbaccheck.Read, "", "", "secrets")...)
 	allowedCalls = append(allowedCalls,
 		rbaccheck.Each([]string{rbaccheck.Patch, rbaccheck.Update}, group, tenantNS, "externaltailnets")...)
@@ -256,10 +256,19 @@ func TestControlExternalAccess(t *testing.T) {
 			"externaltailnets/finalizers")...)
 	allowedCalls = append(allowedCalls,
 		rbaccheck.Each([]string{rbaccheck.Create, rbaccheck.Update, rbaccheck.Delete}, "", externalNS, "secrets")...)
-	denied := rbaccheck.Each([]string{rbaccheck.Create, rbaccheck.Update, rbaccheck.Delete}, "", tenantNS,
+	allowedCalls = append(allowedCalls,
+		rbaccheck.Each([]string{rbaccheck.Patch, rbaccheck.Update}, group, externalNS,
+			"externaltailnetpeers/status")...)
+	allowedCalls = append(allowedCalls,
+		rbaccheck.Each([]string{"deletecollection"}, group, externalNS, "externaltailnetpeers")...)
+	denied :=rbaccheck.Each([]string{rbaccheck.Create, rbaccheck.Update, rbaccheck.Delete}, "", tenantNS,
 		"secrets")
 	denied = append(denied, rbaccheck.Each([]string{rbaccheck.Create, rbaccheck.Update, rbaccheck.Delete}, group,
 		tenantNS, "externaltailnetreports")...)
+	denied = append(denied, rbaccheck.Each([]string{rbaccheck.Create, rbaccheck.Update, rbaccheck.Delete}, group,
+		externalNS, "externaltailnetpeers")...)
+	denied = append(denied, rbaccheck.Each([]string{rbaccheck.Update}, group, tenantNS,
+		"externaltailnetpeers/status")...)
 	rbaccheck.Check(t, f.admin, user, groups, allowedCalls, denied)
 
 	gatewayService := f.slotService(0)
