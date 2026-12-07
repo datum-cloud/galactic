@@ -20,7 +20,6 @@ const (
 	externalTailnetPrefix = "2001:db8:120:10::/64"
 	errAdvertisedForm     = "masked IPv6 CIDR in canonical form"
 	errAdvertisedOverlap  = "must not overlap the tailnet prefix"
-	errAddressModeRouted  = "addressMode must be Routed"
 	errControlURL         = "controlURL must be https://controlplane.tailscale.com"
 	errVPCRefImmutable    = "vpcRef is immutable"
 	fieldTags             = "spec.tags"
@@ -66,7 +65,7 @@ func TestExternalTailnetSchema(t *testing.T) {
 				EgressPolicyRef:  &galacticv1alpha1.LocalPolicyReference{Name: "egress"},
 			}
 		}, ""},
-		{"Translated", func(n et) { n.Spec.AddressMode = galacticv1alpha1.ExternalTailnetTranslated }, errAddressModeRouted},
+		{"Translated", func(n et) { n.Spec.AddressMode = galacticv1alpha1.ExternalTailnetTranslated }, ""},
 		{"UnknownMode", func(n et) { n.Spec.AddressMode = "Masquerade" }, "spec.addressMode"},
 		{"ControlURLHeadscale", func(n et) { n.Spec.ControlURL = "https://headscale.example.com" }, errControlURL},
 		{"ControlURLHTTP", func(n et) { n.Spec.ControlURL = "http://controlplane.tailscale.com" }, errControlURL},
@@ -166,5 +165,78 @@ func TestExternalTailnetSchema(t *testing.T) {
 		got.Status.TailnetPrefix = galacticv1alpha1.TailscaleTailnetPrefix
 		got.Status.Instances[0].TailnetAddresses = []string{"not-an-address"}
 		checkWrite(t, "status update", c.Status().Update(ctx, &got), "each tailnet address must be an IP address")
+	})
+
+	// A Translated link's /96 is fixed once set and its peer counter never
+	// goes back, so no peer address is issued twice.
+	t.Run("TranslatedStatus", func(t *testing.T) {
+		ctx := context.Background()
+		n := externalTailnet("translated-status")
+		n.Spec.AddressMode = galacticv1alpha1.ExternalTailnetTranslated
+		if err := c.Create(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+		n.Status.TranslatedPrefix = "2001:db8:120:10::/64"
+		checkWrite(t, "status update", c.Status().Update(ctx, n), "translatedPrefix must be a masked IPv6 /96")
+		n.Status.TranslatedPrefix = "2001:db8:120:ff::/96"
+		n.Status.NextPeerIndex = 5
+		n.Status.PeerCount = 1
+		n.Status.Peers = []galacticv1alpha1.ExternalTailnetPeerMapping{{
+			NodeID: "nPEER1", TailnetAddress: "fd7a:115c:a1e0::a", Address: "2001:db8:120:ff::5",
+		}}
+		if err := c.Status().Update(ctx, n); err != nil {
+			t.Fatalf("status update: %v", err)
+		}
+		n.Status.TranslatedPrefix = "2001:db8:120:fe::/96"
+		checkWrite(t, "status update", c.Status().Update(ctx, n), "translatedPrefix is immutable once set")
+		n.Status.TranslatedPrefix = "2001:db8:120:ff::/96"
+		n.Status.NextPeerIndex = 4
+		checkWrite(t, "status update", c.Status().Update(ctx, n), "nextPeerIndex never goes back")
+	})
+}
+
+func externalTailnetPeer(name string) *galacticv1alpha1.ExternalTailnetPeer {
+	return &galacticv1alpha1.ExternalTailnetPeer{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace},
+		Spec: galacticv1alpha1.ExternalTailnetPeerSpec{
+			ExternalTailnetRef: galacticv1alpha1.ExternalTailnetReference{
+				Namespace: "tenant", Name: "tailnet", UID: "00000000-0000-0000-0000-000000000003",
+			},
+			NodeID:         "nPEER1",
+			TailnetAddress: "fd7a:115c:a1e0::a",
+		},
+	}
+}
+
+// TestExternalTailnetPeerSchema covers a peer's identity, which never
+// changes, its tailnet address, and its gVPC address, fixed once issued.
+func TestExternalTailnetPeerSchema(t *testing.T) {
+	c, _ := startAPIServer(t)
+	type pe = *galacticv1alpha1.ExternalTailnetPeer
+	creates := []schemaCase[pe]{
+		{"ValidPeer", func(pe) {}, ""},
+		{"NoNodeID", func(n pe) { n.Spec.NodeID = "" }, "spec.nodeID"},
+		{"NoTailnetRefUID", func(n pe) { n.Spec.ExternalTailnetRef.UID = "" }, "spec.externalTailnetRef.uid"},
+		{"TailnetAddressIPv4", func(n pe) { n.Spec.TailnetAddress = "100.64.0.1" }, "tailnetAddress must be an IPv6 address"},
+	}
+	updates := []schemaCase[pe]{
+		{"TailnetAddress", func(n pe) { n.Spec.TailnetAddress = "fd7a:115c:a1e0::b" }, ""},
+		{"NodeID", func(n pe) { n.Spec.NodeID = "nPEER2" }, "nodeID is immutable"},
+		{"TailnetRef", func(n pe) { n.Spec.ExternalTailnetRef.Name = otherValue }, "externalTailnetRef is immutable"},
+	}
+	runSchemaCases(t, c, "externaltailnetpeer", externalTailnetPeer, creates, updates)
+
+	t.Run("AddressFixedOnceIssued", func(t *testing.T) {
+		ctx := context.Background()
+		n := externalTailnetPeer("address")
+		if err := c.Create(ctx, n); err != nil {
+			t.Fatal(err)
+		}
+		n.Status.Address = "2001:db8:120:ff::1"
+		if err := c.Status().Update(ctx, n); err != nil {
+			t.Fatalf("status update: %v", err)
+		}
+		n.Status.Address = "2001:db8:120:ff::2"
+		checkWrite(t, "status update", c.Status().Update(ctx, n), "address is immutable once set")
 	})
 }

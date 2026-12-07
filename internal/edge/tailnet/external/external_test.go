@@ -123,7 +123,7 @@ func TestDesiredEdgeService(t *testing.T) {
 	et.Spec.TrafficPolicy = &galacticv1alpha1.TrafficPolicyBindingSpec{
 		EgressPolicyRef: &galacticv1alpha1.LocalPolicyReference{Name: egressPolicy},
 	}
-	svc := DesiredEdgeService(et, "tailnet-external", netip.MustParsePrefix(topPool))
+	svc := DesiredEdgeService(et, "tailnet-external", netip.MustParsePrefix(topPool), TailnetPrefix)
 	if svc.Name != testService || svc.Namespace != testNamespace || !metav1.IsControlledBy(svc, et) ||
 		svc.Spec.ProviderRef.Name != "tailnet-external" || svc.Spec.VPCRef != et.Spec.VPCRef ||
 		strings.Join(svc.Spec.Capabilities, ",") != "PacketAccess,PrefixReachability" ||

@@ -4,16 +4,17 @@ An external tailnet links one gVPC to a tailnet the customer already runs on Tai
 
 Datum controls neither the tailnet's control server nor its devices. `tailnet-provider` in external mode joins the tailnet as ephemeral, tagged subnet routers, one per provider instance, and attaches to the gVPC through the [Edge provider contract](provider-contract.md) with `PacketAccess` and `PrefixReachability`. External mode reuses the hosted [Tailnet](tailnet.md) engine and changes neither Edge core nor the contract.
 
-Status: the `ExternalTailnet` and `ExternalTailnetReport` APIs exist (`api/v1alpha1/externaltailnet_types.go`, `api/v1alpha1/externaltailnetreport_types.go`), and so does the [reconciler](#reconciler) (`internal/edge/tailnet/external`). So do [provider registration](#provider-in-external-mode) (`tailnet-provider --mode=external`, `internal/edge/tailnet/edgeprovider/external.go`) and [the route on the primary](#route-on-the-primary). The data path, packaging and `Translated` mode follow in epic [#1628](https://github.com/datum-cloud/galactic/issues/1628). This page is the design they implement.
+Status: the `ExternalTailnet` and `ExternalTailnetReport` APIs exist (`api/v1alpha1/externaltailnet_types.go`, `api/v1alpha1/externaltailnetreport_types.go`), and so does the [reconciler](#reconciler) (`internal/edge/tailnet/external`). So do [provider registration](#provider-in-external-mode) (`tailnet-provider --mode=external`, `internal/edge/tailnet/edgeprovider/external.go`), [the route on the primary](#route-on-the-primary), the [data path](#data-path) and [`Translated` mode](#translated-mode). Packaging follows in epic [#1628](https://github.com/datum-cloud/galactic/issues/1628).
 
 ## Resources and writers
 
-| Resource                      | Spec writer                 | Status writer               | Holds                                                                                                                              |
-| ----------------------------- | --------------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `ExternalTailnet`             | platform                    | external tailnet reconciler | gVPC, auth key Secret, tags, advertised prefixes, address mode, traffic policy; status aggregates the instances' reports           |
-| `EdgeService`                 | external tailnet reconciler | Edge core                   | one per `ExternalTailnet`: `PacketAccess` and `PrefixReachability`, the tailnet prefix as its grant, a client pool, traffic policy |
-| `ExternalTailnetReport`       | provider instance           | none                        | one instance's registration, route approval and primary state for one `ExternalTailnet`; see [Instance reports](#instance-reports) |
-| `EdgeAttachment`, `EdgeRoute` | provider instance           | core and node               | as in the [provider contract](provider-contract.md)                                                                                |
+| Resource                      | Spec writer                 | Status writer               | Holds                                                                                                                                    |
+| ----------------------------- | --------------------------- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `ExternalTailnet`             | platform                    | external tailnet reconciler | gVPC, auth key Secret, tags, advertised prefixes, address mode, traffic policy; status aggregates the instances' reports                 |
+| `EdgeService`                 | external tailnet reconciler | Edge core                   | one per `ExternalTailnet`: `PacketAccess` and `PrefixReachability`, its route prefix as its grant, a client pool, traffic policy         |
+| `ExternalTailnetReport`       | provider instance           | none                        | one instance's registration, route approval and primary state for one `ExternalTailnet`; see [Instance reports](#instance-reports)       |
+| `ExternalTailnetPeer`         | provider instance           | external tailnet reconciler | one peer of a `Translated` link: its node ID and tailnet address; status holds its gVPC address; see [Translated mode](#translated-mode) |
+| `EdgeAttachment`, `EdgeRoute` | provider instance           | core and node               | as in the [provider contract](provider-contract.md)                                                                                      |
 
 `ExternalTailnet` lives in the gVPC's namespace. The external tailnet reconciler runs in `tailnet-control`, which already holds the platform authority for tailnet `EdgeService`s.
 
@@ -28,10 +29,10 @@ The [generated API reference](../api/galactic.md#externaltailnet) lists the same
 | `authKeySecretRef`   | yes      | Secret name and key in the same namespace; the key is a reusable, pre-authorized, tagged Tailscale auth key                                                                         |
 | `tags`               | yes      | 1 to 16 ACL tags of the form `tag:<name>`, the name starting with a letter; the auth key must carry them                                                                            |
 | `advertisedPrefixes` | yes      | 1 to 16 masked IPv6 CIDRs in canonical form; none may overlap the tailnet prefix `fd7a:115c:a1e0::/48`                                                                              |
-| `addressMode`        | no       | `Routed` or `Translated`, default `Routed`; immutable; a CEL rule allows only `Routed` until `Translated` mode ships ([#1636](https://github.com/datum-cloud/galactic/issues/1636)) |
+| `addressMode`        | no       | `Routed` or `Translated`, default `Routed`; immutable                                                                                                                               |
 | `trafficPolicy`      | no       | `ingressPolicyRef` for gVPC to tailnet, `egressPolicyRef` for tailnet to gVPC; an omitted reference denies that direction                                                           |
 
-`Routed` routes the tailnet prefix into the gVPC unchanged. Every tailnet on Tailscale's service uses the same `/48`, so a second `ExternalTailnet` on one gVPC, or a gVPC subnet inside that `/48`, is refused by Edge core and reported as `AddressOverlap`.
+`Routed` routes the tailnet prefix into the gVPC unchanged. Every tailnet on Tailscale's service uses the same `/48`, so a second `Routed` `ExternalTailnet` on one gVPC, or a gVPC subnet inside that `/48`, is refused by Edge core and reported as `AddressOverlap`. `Translated` gives each peer its own address in a `/96` of the gVPC instead, so any number of `Translated` links can share a gVPC with each other and with one `Routed` link ([Translated mode](#translated-mode)).
 
 ## ExternalTailnet status
 
@@ -43,12 +44,15 @@ The reconciler writes the status through the status subresource, so a spec write
 | `tailnetPrefix`      | the tailnet's IPv6 prefix, `fd7a:115c:a1e0::/48` on Tailscale's service; a CEL rule requires a masked IPv6 CIDR                                   |
 | `conditions`         | `Registered`, `RoutesApproved`, `RouteAccepted` and `Ready`                                                                                       |
 | `instances`          | up to 64 entries keyed by `EdgeInstance` name: node, tailnet addresses, and the `registered`, `routesApproved`, `primary` and `routeHolder` flags |
+| `translatedPrefix`   | a `Translated` link's `/96`; fixed once set                                                                                                       |
+| `nextPeerIndex`      | the index the last peer address was issued at; it never goes back                                                                                 |
+| `peerCount`, `peers` | how many peers a `Translated` link has mapped, and up to 256 of them by gVPC address: node ID, tailnet address and gVPC address                   |
 
 | Condition        | True when                                                                | Reasons                                                           |
 | ---------------- | ------------------------------------------------------------------------ | ----------------------------------------------------------------- |
 | `Registered`     | at least one instance is a node of the tailnet                           | `Registered`, `Pending`, `CredentialsRejected`, `AuthKeyNotFound` |
 | `RoutesApproved` | the tailnet approved every advertised prefix for a registered instance   | `Approved`, `Pending`, `NotApproved`                              |
-| `RouteAccepted`  | Edge core accepted an instance's claim on the tailnet prefix `EdgeRoute` | `Accepted`, `Pending`, `NoPrimary`, `AddressOverlap`              |
+| `RouteAccepted`  | Edge core accepted an instance's claim on the route prefix `EdgeRoute`   | `Accepted`, `Pending`, `NoPrimary`, `AddressOverlap`              |
 | `Ready`          | the other three are True                                                 | `Ready`, `NotReady`                                               |
 
 `CredentialsRejected` means the tailnet refused the auth key because it expired, was revoked or lacks the tags. `NoPrimary` means instances have reported and the tailnet made none of them the primary subnet router for every advertised prefix. `AddressOverlap` means core refused the route with `PrefixConflict`; its message names the conflicting route.
@@ -57,8 +61,10 @@ When the reconciler refuses the link, `Ready` is False with the refusal's reason
 
 - `PrefixOutsideVPC`: an advertised prefix is outside every IPv6 network of the gVPC.
 - `VPCNotFound`: the gVPC doesn't exist, has another UID, or has no IPv6 network.
+- `AddressOverlap`: a `Translated` link's gVPC has a network or a workload subnet inside the tailnet prefix.
+- `NoTranslatedPrefix`: no `/96` near the top of the gVPC's first IPv6 network is free for a `Translated` link's peers.
 
-For these two, no `EdgeService` is issued, and the `EdgeService` and key copy issued earlier for the `ExternalTailnet` are deleted. A failed read of the gVPC is retried and deletes nothing.
+For these four, no `EdgeService` is issued, and the `EdgeService` and key copy issued earlier for the `ExternalTailnet` are deleted. A failed read of the gVPC is retried and deletes nothing.
 - `ServiceNameTaken`: an `EdgeService` the `ExternalTailnet` doesn't control holds the derived name. The reconciler doesn't change it or delete it.
 - `NoClientPool`: no `/120` near the top of the gVPC's first IPv6 network is free for the client pool.
 
@@ -68,25 +74,29 @@ For these two, no `EdgeService` is issued, and the `EdgeService` and key copy is
 
 1. Adds the finalizer `tailnet.galactic.datumapis.com/external-tailnet`.
 2. Checks the gVPC, and that every advertised prefix is inside one of its IPv6 networks.
-3. Issues the `EdgeService` `et-<name>` in the `ExternalTailnet`'s namespace, with the `ExternalTailnet` as its controlling owner:
+3. For a `Translated` link, refuses a gVPC with an address inside the tailnet prefix, and allocates the link's `/96` once ([Translated mode](#translated-mode)).
+4. Issues the `EdgeService` `et-<name>` in the `ExternalTailnet`'s namespace, with the `ExternalTailnet` as its controlling owner:
    - it grants `PacketAccess` and `PrefixReachability`;
-   - it grants the prefix `fd7a:115c:a1e0::/48`;
+   - it grants the route prefix: `fd7a:115c:a1e0::/48` for `Routed`, the allocated `/96` for `Translated`;
    - it carries the traffic policy, kept in step with the spec.
    A name too long for the prefix is replaced by its digest.
-4. Gives the service a client pool, fixed once set. The pool is the highest `/120` of the gVPC's first IPv6 network that overlaps none of these:
+5. Gives the service a client pool, fixed once set. The pool is the highest `/120` of the gVPC's first IPv6 network that overlaps none of these:
    - another service's grant or pool in the gVPC;
+   - another `Translated` link's `/96` in the gVPC, or this link's own;
    - a workload subnet (a `VPCAttachment`'s pod subnet);
    - an advertised prefix.
-5. Copies the auth key into the provider namespace as the Secret `etk-<ExternalTailnet UID>`, under the key `authkey`. The copy is labelled `tailnet.galactic.datumapis.com/external-tailnet-uid` with that UID, and is updated when the source changes. If the source Secret or key is missing, the copy stays as it is and `Registered` reports `AuthKeyNotFound`.
-6. Writes the status from the reports and the tailnet prefix `EdgeRoute`, which the next section describes. `AddressOverlap` also comes from an attachment to the service that core refused with `PrefixConflict`.
+6. Copies the auth key into the provider namespace as the Secret `etk-<ExternalTailnet UID>`, under the key `authkey`. The copy is labelled `tailnet.galactic.datumapis.com/external-tailnet-uid` with that UID, and is updated when the source changes. If the source Secret or key is missing, the copy stays as it is and `Registered` reports `AuthKeyNotFound`.
+7. For a `Translated` link, issues each new `ExternalTailnetPeer` its address.
+8. Writes the status from the reports, the peers and the route prefix `EdgeRoute`, which the next section describes. `AddressOverlap` also comes from an attachment to the service that core refused with `PrefixConflict`.
 
-On deletion, it deletes the service, if the `ExternalTailnet` controls it, and the key copy, then removes the finalizer. The copy is in another namespace, so an owner reference cannot garbage-collect it.
+On deletion, it deletes the service, if the `ExternalTailnet` controls it, the key copy and the peers, then removes the finalizer. The copy and the peers are in another namespace, so an owner reference cannot garbage-collect them.
 
 Turning the reconciler on in a cell is packaging ([#1635](https://github.com/datum-cloud/galactic/issues/1635)). It needs these grants for `tailnet-control`:
 
 - read, update and patch on `externaltailnets`;
 - update and patch on `externaltailnets/status` and `externaltailnets/finalizers`;
 - get, list and watch on `externaltailnetreports`, `edgeattachments` and `vpcattachments`;
+- get, list, watch and delete on `externaltailnetpeers`, and update on `externaltailnetpeers/status`, in the provider namespace;
 - get, list and watch on Secrets in every namespace (the watch is metadata only);
 - create, update and delete on Secrets in the provider namespace.
 
@@ -114,9 +124,9 @@ When an engine stops for any reason, such as the service or its attachment going
 
 ## Route on the primary
 
-Each instance advertises the same gVPC prefixes, and the tailnet sends their traffic to one of them, its primary subnet router. So the gVPC's route for the tailnet prefix must point at that instance. On every pass, an instance:
+Each instance advertises the same gVPC prefixes, and the tailnet sends their traffic to one of them, its primary subnet router. So the gVPC's route for the link's route prefix must point at that instance. The route prefix is the tailnet prefix `fd7a:115c:a1e0::/48` for `Routed`, and the link's `/96` for `Translated`; a `Translated` link claims no route until its `/96` is allocated. On every pass, an instance:
 
-1. Claims the `EdgeRoute` for `fd7a:115c:a1e0::/48` while it holds its lease and its netmap shows it primary for every advertised prefix. It uses the [provider contract](provider-contract.md)'s claim helpers, so a claim over another holder or a released claim takes the next epoch. A standby, or an instance primary for only some prefixes, writes no claim.
+1. Claims the `EdgeRoute` for the route prefix while it holds its lease and its netmap shows it primary for every advertised prefix. It uses the [provider contract](provider-contract.md)'s claim helpers, so a claim over another holder or a released claim takes the next epoch. A standby, or an instance primary for only some prefixes, writes no claim.
 2. Forwards only while core accepts its claim, and never past its lease deadline.
 3. When its netmap stops showing it primary, stops forwarding first, then releases the claim.
 
@@ -126,7 +136,7 @@ If an instance stops renewing its lease, its gate closes at the lease deadline e
 
 ## Data path
 
-The engine is a subnet router for the gVPC. Packets pass between the engine and the attachment's packet device through the filtering TUN, and neither address is rewritten. The tailnet's ACL applies first: the engine's own packet filter drops a packet the ACL denies before the TUN sees it. Then the TUN checks each packet against the engine's netmap, which the instance reads on every reconcile.
+The engine is a subnet router for the gVPC. Packets pass between the engine and the attachment's packet device through the filtering TUN. In `Routed` mode neither address is rewritten; [`Translated` mode](#translated-mode) rewrites the peer's. The tailnet's ACL applies first: the engine's own packet filter drops a packet the ACL denies before the TUN sees it. Then the TUN checks each packet against the engine's netmap, which the instance reads on every reconcile.
 
 Toward the gVPC, a packet forwards only while:
 
@@ -153,6 +163,33 @@ Every dropped packet is counted in `galactic_tailnet_provider_dropped_packets_to
 
 [`external_table_test.go`](../../internal/edge/tailnet/datapath/external_table_test.go) and [`external_peers_test.go`](../../internal/edge/tailnet/edgeprovider/external_peers_test.go) feed packets through the TUN with a fake netmap and clock. `TestExternalSubnetRouting` and `TestExternalACLDenied` in [`external_test.go`](../../internal/edge/tailnet/datapath/external_test.go) run real engines against `testcontrol`.
 
+## Translated mode
+
+`Translated` maps each tailnet peer to a stable `/128` in a `/96` of the gVPC, so tailnets whose prefixes overlap, such as two tailnets on Tailscale's service, can share a gVPC. gVPC workloads see each peer at its gVPC address and reach it by that address. gVPC addresses are not rewritten.
+
+The `/96`:
+
+- is the highest `/96` of the gVPC's first IPv6 network that overlaps none of the reconciler's [taken prefixes](#reconciler), recorded in `status.translatedPrefix` and fixed once set;
+- is the `EdgeService`'s grant and the prefix the primary instance routes;
+- is never allocated while the gVPC has a network or workload subnet inside the tailnet prefix: a peer sends every address in the tailnet prefix over the tailnet, so the link is refused with `AddressOverlap`.
+
+Each peer's address is kept in an `ExternalTailnetPeer` in the provider namespace, named `etp-<ExternalTailnet UID>-<digest of the node ID>` and labelled `tailnet.galactic.datumapis.com/external-tailnet-uid`:
+
+1. Every instance whose map stream is up writes one for each peer in its netmap, with the peer's stable node ID and its IPv6 tailnet address, and updates the tailnet address when it changes. The name is fixed by the node ID, so instances write the same object.
+2. The reconciler moves `status.nextPeerIndex` on by the number of new peers, under an optimistic lock, then writes each new peer's `status.address`: the `/96`'s address at the next index. The counter never goes back, and a peer's address is immutable once set, so no address is issued twice, even to a node that left the tailnet.
+3. Each instance reads the addresses by node ID. It rereads them when the netmap's peers change, while a peer has no address, and once a minute.
+
+A peer forwards once it is in the current netmap and has an address. A restart, a failover to another instance and a new tailnet address all keep its gVPC address, which follows the node ID. A peer that leaves the netmap stops at the next reconcile, as in `Routed` mode, and its `ExternalTailnetPeer` stays until the `ExternalTailnet` is deleted.
+
+The TUN rewrites each packet it passes:
+
+- toward the gVPC, the source from the peer's tailnet address to its gVPC address;
+- toward the tailnet, the destination from the peer's gVPC address to its tailnet address. A gVPC packet to an address no current peer holds is dropped as `unknown_peer`.
+
+It updates the TCP, UDP and ICMPv6 checksum incrementally (RFC 1624), past any extension headers; a non-first fragment, which has no transport header, has only its address rewritten. In an ICMPv6 error it also rewrites the address of the quoted packet, the other side of the original flow, updates the quoted transport checksum, and carries both changes into the error's checksum. [`translate_test.go`](../../internal/edge/tailnet/datapath/translate_test.go) checks each checksum against a full recomputation.
+
+DNS names for gVPC addresses are not published; `status.peers` lists the mapping.
+
 ## Instance reports
 
 Registration, route approval and primary state are facts only each provider instance sees, in its own netmap. They reach `ExternalTailnet.status` this way:
@@ -164,7 +201,7 @@ The report kind, its aggregation, the provider's reports, and the RBAC and admis
 
 It needs:
 
-- **RBAC.** The provider runs as `tailnet-provider` in its own namespace, `tailnet-external`, so the key copies are the only Secrets it can read. A Role there lets it get, create, update, patch and delete `externaltailnetreports` and get Secrets. A ClusterRole lets it get and list `edgeservices` and get `externaltailnets`. `tailnet-control` gets get, list and watch on them in the provider namespace, get, list and watch on `externaltailnets`, and update and patch on `externaltailnets/status` in every namespace.
+- **RBAC.** The provider runs as `tailnet-provider` in its own namespace, `tailnet-external`, so the key copies are the only Secrets it can read. A Role there lets it get, create, update, patch and delete `externaltailnetreports`, get, list, create, update and patch `externaltailnetpeers`, and get Secrets. A ClusterRole lets it get and list `edgeservices` and get `externaltailnets`. `tailnet-control` gets get, list and watch on them in the provider namespace, get, list and watch on `externaltailnets`, and update and patch on `externaltailnets/status` in every namespace.
 - **Admission policy.** The `ValidatingAdmissionPolicy` `tailnet-external-reports` holds every caller whose token was issued for a pod to reports naming that pod: on create, update and delete, `spec.podUID` must equal the `authentication.kubernetes.io/pod-uid` extra of the caller's bound token, and a created report must be named `etr-<that pod UID>-<spec.serviceRef.uid>`. This is the rule `galactic-edge-provider` applies to attachments, so one pod cannot write another pod's report.
 
 Two other designs were considered and rejected:

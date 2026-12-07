@@ -33,6 +33,8 @@ subjects:
 ---
 # In its own namespace it reads the auth key copies and writes its
 # ExternalTailnetReports. policies.yaml holds each pod to its own reports.
+# It writes the spec of the ExternalTailnetPeers of Translated links and
+# reads their addresses; tailnet-control alone writes their status.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -45,6 +47,9 @@ rules:
   - apiGroups: [galactic.datumapis.com]
     resources: [externaltailnetreports]
     verbs: [get, create, update, patch, delete]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [externaltailnetpeers]
+    verbs: [get, list, create, update, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

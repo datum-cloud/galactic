@@ -51,7 +51,7 @@ type Reconciler struct {
 
 // SetupWithManager registers the reconciler with mgr. Besides its own
 // objects it watches the gVPCs, the source Secrets (metadata only), and the
-// provider's reports, attachments and tailnet prefix routes.
+// provider's reports, attachments, routes and Translated links' peers.
 func (r *Reconciler) SetupWithManager(mgr manager.Manager) error {
 	if r.Provider == "" || r.ProviderNamespace == "" {
 		return errors.New("external tailnet reconciler needs a provider and its namespace")
@@ -70,6 +70,8 @@ func (r *Reconciler) SetupWithManager(mgr manager.Manager) error {
 		Watches(&galacticv1alpha1.EdgeAttachment{}, handler.EnqueueRequestsFromMapFunc(r.forAttachment),
 			builder.WithPredicates(inProvider)).
 		Watches(&galacticv1alpha1.EdgeRoute{}, handler.EnqueueRequestsFromMapFunc(r.forRoute),
+			builder.WithPredicates(inProvider)).
+		Watches(&galacticv1alpha1.ExternalTailnetPeer{}, handler.EnqueueRequestsFromMapFunc(r.forPeer),
 			builder.WithPredicates(inProvider)).
 		Complete(r)
 }
@@ -127,15 +129,84 @@ func (r *Reconciler) serve(ctx context.Context, et *galacticv1alpha1.ExternalTai
 		}
 		return Observed{Refusal: ref}, nil
 	}
-	svc, ref, err := r.ensureService(ctx, et, vpc, networks[0])
+	if Translated(et) {
+		if ref, err := r.ensureTranslatedPrefix(ctx, et, vpc, networks); err != nil || ref != nil {
+			if err == nil {
+				err = r.withdraw(ctx, et)
+			}
+			return Observed{Refusal: ref}, err
+		}
+	}
+	grant, _ := RoutePrefix(et)
+	svc, ref, err := r.ensureService(ctx, et, vpc, networks[0], grant)
 	if err != nil || ref != nil {
 		return Observed{Refusal: ref}, err
 	}
-	obs := Observed{ServiceUID: svc.UID}
+	obs := Observed{ServiceUID: svc.UID, RoutePrefix: grant}
 	if obs.KeyMissing, err = r.ensureKeyCopy(ctx, et); err != nil {
 		return Observed{}, err
 	}
+	if Translated(et) {
+		if obs.Peers, err = r.allocatePeers(ctx, et, grant); err != nil {
+			return Observed{}, err
+		}
+	}
 	return obs, r.observe(ctx, et, svc, &obs)
+}
+
+// ensureTranslatedPrefix refuses a Translated link whose gVPC holds an
+// address in the tailnet prefix, and allocates its /96 from the gVPC's first
+// IPv6 network once, recording it in et's status. It refuses the link when
+// no /96 is free.
+func (r *Reconciler) ensureTranslatedPrefix(ctx context.Context, et *galacticv1alpha1.ExternalTailnet,
+	vpc *cloudv1alpha1.VPC, networks []netip.Prefix) (*Refusal, error) {
+	subnets, err := r.workloadSubnets(ctx, et, vpc)
+	if err != nil {
+		return nil, err
+	}
+	if ref := CheckTailnetOverlap(networks, subnets); ref != nil {
+		return ref, nil
+	}
+	if _, ok := RoutePrefix(et); ok {
+		return nil, nil
+	}
+	taken, err := r.taken(ctx, et, vpc)
+	if err != nil {
+		return nil, err
+	}
+	if svcPool, err := r.servicePool(ctx, et); err != nil {
+		return nil, err
+	} else if svcPool.IsValid() {
+		taken = append(taken, svcPool)
+	}
+	prefix, ok := ChooseTranslatedPrefix(networks[0], taken)
+	if !ok {
+		return refuse(galacticv1alpha1.ExternalTailnetReasonNoTranslatedPrefix,
+			"no /%d of network %s is free for the tailnet's peers", translatedBits, networks[0]), nil
+	}
+	et.Status.TranslatedPrefix = prefix.String()
+	if err := r.Client.Status().Update(ctx, et); err != nil {
+		return nil, err
+	}
+	ctrl.LoggerFrom(ctx).Info("allocated external tailnet translated prefix", "prefix", prefix)
+	return nil, nil
+}
+
+// servicePool returns the client pool of et's EdgeService, if it has one.
+func (r *Reconciler) servicePool(ctx context.Context, et *galacticv1alpha1.ExternalTailnet) (netip.Prefix, error) {
+	var svc galacticv1alpha1.EdgeService
+	err := r.Client.Get(ctx, types.NamespacedName{Namespace: et.Namespace, Name: ServiceName(et.Name)}, &svc)
+	if err != nil {
+		return netip.Prefix{}, client.IgnoreNotFound(err)
+	}
+	if !metav1.IsControlledBy(&svc, et) {
+		return netip.Prefix{}, nil
+	}
+	p, err := netip.ParsePrefix(svc.Spec.ClientPool)
+	if err != nil {
+		return netip.Prefix{}, nil
+	}
+	return p.Masked(), nil
 }
 
 // checkVPC reads et's gVPC and its IPv6 networks. It returns a refusal when
@@ -179,7 +250,7 @@ func (r *Reconciler) withdraw(ctx context.Context, et *galacticv1alpha1.External
 // ensureService creates or updates et's EdgeService. It refuses the link
 // when another object holds the name, or no pool is free.
 func (r *Reconciler) ensureService(ctx context.Context, et *galacticv1alpha1.ExternalTailnet,
-	vpc *cloudv1alpha1.VPC, network netip.Prefix) (*galacticv1alpha1.EdgeService, *Refusal, error) {
+	vpc *cloudv1alpha1.VPC, network, grant netip.Prefix) (*galacticv1alpha1.EdgeService, *Refusal, error) {
 	key := types.NamespacedName{Namespace: et.Namespace, Name: ServiceName(et.Name)}
 	var existing galacticv1alpha1.EdgeService
 	err := r.Client.Get(ctx, key, &existing)
@@ -203,7 +274,7 @@ func (r *Reconciler) ensureService(ctx context.Context, et *galacticv1alpha1.Ext
 				"no /%d of network %s is free for the client pool", poolBits, network), nil
 		}
 	}
-	desired := DesiredEdgeService(et, r.Provider, pool)
+	desired := DesiredEdgeService(et, r.Provider, pool, grant)
 	if !found {
 		if err := r.Client.Create(ctx, desired); err != nil {
 			return nil, nil, err
@@ -220,9 +291,10 @@ func (r *Reconciler) ensureService(ctx context.Context, et *galacticv1alpha1.Ext
 	return &existing, nil, nil
 }
 
-// taken returns what a new client pool in vpc must not overlap: every other
-// EdgeService's grant and pool in the gVPC, its workload subnets, and et's
-// advertised prefixes.
+// taken returns what a new client pool or translated prefix in vpc must not
+// overlap: every other EdgeService's grant and pool in the gVPC, every other
+// Translated link's /96 there, its workload subnets, and et's advertised
+// prefixes and own /96.
 func (r *Reconciler) taken(ctx context.Context, et *galacticv1alpha1.ExternalTailnet,
 	vpc *cloudv1alpha1.VPC) ([]netip.Prefix, error) {
 	var out []netip.Prefix
@@ -233,6 +305,16 @@ func (r *Reconciler) taken(ctx context.Context, et *galacticv1alpha1.ExternalTai
 	}
 	for _, p := range et.Spec.AdvertisedPrefixes {
 		add(p)
+	}
+	add(et.Status.TranslatedPrefix)
+	var links galacticv1alpha1.ExternalTailnetList
+	if err := r.Client.List(ctx, &links, client.InNamespace(et.Namespace)); err != nil {
+		return nil, err
+	}
+	for i := range links.Items {
+		if l := &links.Items[i]; l.UID != et.UID && l.Spec.VPCRef.UID == et.Spec.VPCRef.UID {
+			add(l.Status.TranslatedPrefix)
+		}
 	}
 	var services galacticv1alpha1.EdgeServiceList
 	if err := r.Client.List(ctx, &services, client.InNamespace(et.Namespace)); err != nil {
@@ -248,13 +330,26 @@ func (r *Reconciler) taken(ctx context.Context, et *galacticv1alpha1.ExternalTai
 		}
 		add(s.Spec.ClientPool)
 	}
+	subnets, err := r.workloadSubnets(ctx, et, vpc)
+	if err != nil {
+		return nil, err
+	}
+	return append(out, subnets...), nil
+}
+
+// workloadSubnets returns the pod subnets of vpc's VPCAttachments.
+func (r *Reconciler) workloadSubnets(ctx context.Context, et *galacticv1alpha1.ExternalTailnet,
+	vpc *cloudv1alpha1.VPC) ([]netip.Prefix, error) {
 	var subnets cloudv1alpha1.VPCAttachmentList
 	if err := r.Client.List(ctx, &subnets, client.InNamespace(et.Namespace)); err != nil {
 		return nil, err
 	}
+	var out []netip.Prefix
 	for i := range subnets.Items {
 		if va := &subnets.Items[i]; va.Spec.VPC.Name == vpc.Name {
-			add(va.Status.PodSubnet)
+			if p, err := netip.ParsePrefix(va.Status.PodSubnet); err == nil {
+				out = append(out, p.Masked())
+			}
 		}
 	}
 	return out, nil
@@ -301,7 +396,7 @@ func (r *Reconciler) ensureKeyCopy(ctx context.Context, et *galacticv1alpha1.Ext
 }
 
 // observe reads the provider's reports and attachments for svc, and the
-// tailnet prefix route of the gVPC, into obs.
+// gVPC's route for obs.RoutePrefix, into obs.
 func (r *Reconciler) observe(ctx context.Context, et *galacticv1alpha1.ExternalTailnet,
 	svc *galacticv1alpha1.EdgeService, obs *Observed) error {
 	in := client.InNamespace(r.ProviderNamespace)
@@ -333,7 +428,7 @@ func (r *Reconciler) observe(ctx context.Context, et *galacticv1alpha1.ExternalT
 	}
 	var rt galacticv1alpha1.EdgeRoute
 	key := types.NamespacedName{Namespace: r.ProviderNamespace,
-		Name: provider.RouteName(et.Spec.VPCRef.UID, TailnetPrefix)}
+		Name: provider.RouteName(et.Spec.VPCRef.UID, obs.RoutePrefix)}
 	switch err := r.Reader.Get(ctx, key, &rt); {
 	case err == nil:
 		obs.Route = &rt
@@ -353,12 +448,15 @@ func (r *Reconciler) writeStatus(ctx context.Context, et *galacticv1alpha1.Exter
 	return r.Client.Status().Update(ctx, et)
 }
 
-// finalize deletes et's EdgeService and key copy, then releases et.
+// finalize deletes et's EdgeService, key copy and peers, then releases et.
 func (r *Reconciler) finalize(ctx context.Context, et *galacticv1alpha1.ExternalTailnet) error {
 	if !controllerutil.ContainsFinalizer(et, Finalizer) {
 		return nil
 	}
 	if err := r.withdraw(ctx, et); err != nil {
+		return err
+	}
+	if err := r.deletePeers(ctx, et); err != nil {
 		return err
 	}
 	base := et.DeepCopy()
@@ -463,11 +561,21 @@ func (r *Reconciler) forAttachment(ctx context.Context, o client.Object) []recon
 	return r.forService(ctx, a.Spec.ServiceRef)
 }
 
-// forRoute maps the tailnet prefix route of a gVPC to every ExternalTailnet
-// on that gVPC.
+// forPeer maps an ExternalTailnetPeer to the ExternalTailnet it names.
+func (r *Reconciler) forPeer(_ context.Context, o client.Object) []reconcile.Request {
+	p, ok := o.(*galacticv1alpha1.ExternalTailnetPeer)
+	if !ok {
+		return nil
+	}
+	ref := p.Spec.ExternalTailnetRef
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}}}
+}
+
+// forRoute maps a route of the provider in a gVPC, for the tailnet prefix
+// or a Translated link's /96, to every ExternalTailnet on that gVPC.
 func (r *Reconciler) forRoute(ctx context.Context, o client.Object) []reconcile.Request {
 	rt, ok := o.(*galacticv1alpha1.EdgeRoute)
-	if !ok || rt.Spec.Prefix != TailnetPrefix.String() {
+	if !ok {
 		return nil
 	}
 	return r.list(ctx, "", func(et *galacticv1alpha1.ExternalTailnet) bool {

@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -67,6 +68,20 @@ type externalState struct {
 	// the first.
 	reported   *galacticv1alpha1.ExternalTailnetReportSpec
 	reportedAt time.Time
+	// routePrefix is the prefix the link routes into the gVPC: the tailnet
+	// prefix, or a Translated link's /96. It is invalid while a Translated
+	// link has no /96. The provider's mutex guards it, as gateLocked reads
+	// it.
+	routePrefix netip.Prefix
+	// translated, ref and the fields below are a Translated link's: its
+	// ExternalTailnet, each peer's gVPC address by node ID as last read,
+	// the digest of the netmap peers last written as ExternalTailnetPeers,
+	// and when the peers were last read.
+	translated  bool
+	ref         galacticv1alpha1.ExternalTailnetReference
+	mapped      map[string]netip.Addr
+	peersDigest string
+	peersReadAt time.Time
 }
 
 // ReportName is the name of the ExternalTailnetReport a pod writes for one
@@ -129,6 +144,7 @@ func (p *Provider) reconcileExternal(ctx context.Context, a *attachment, ownerUI
 		p.stopEngine(a)
 		return fmt.Errorf("ExternalTailnet %s is not the EdgeService's owner", a.tailnet)
 	}
+	p.setRoutePrefix(ctx, a, &et)
 	key, digest, err := p.readKeyCopy(ctx, ownerUID)
 	if err != nil {
 		return err
@@ -211,11 +227,36 @@ type aclCounter interface {
 	ACLDenied() uint64
 }
 
+// setRoutePrefix records the prefix et routes into the gVPC, and the
+// Translated link's identity. A changed prefix, as when a Translated link's
+// /96 is first allocated, drops the route held for the old one first.
+func (p *Provider) setRoutePrefix(ctx context.Context, a *attachment, et *galacticv1alpha1.ExternalTailnet) {
+	prefix, ok := external.RoutePrefix(et)
+	if !ok {
+		prefix = netip.Prefix{}
+	}
+	p.mu.Lock()
+	old := a.ext.routePrefix
+	p.mu.Unlock()
+	if old != prefix {
+		if l := p.currentLease(); l != nil && old.IsValid() {
+			p.dropRoute(ctx, a, *l)
+		}
+		p.mu.Lock()
+		a.ext.routePrefix = prefix
+		p.mu.Unlock()
+	}
+	a.ext.translated = external.Translated(et)
+	a.ext.ref = galacticv1alpha1.ExternalTailnetReference{Namespace: et.Namespace, Name: et.Name, UID: string(et.UID)}
+}
+
 // reconcilePeers sets what a's table forwards from its engine's netmap,
 // and adds the engine's new ACL denials to the TUN's drops. It runs once
 // per reconcile, so a peer that leaves the netmap stops forwarding within
 // one Tick. A withdrawn prefix stops at once, even when the netmap cannot
-// be read; a new one waits for a netmap.
+// be read; a new one waits for a netmap. On a Translated link it also
+// writes the netmap's peers as ExternalTailnetPeers and reads their gVPC
+// addresses; a failure there keeps the addresses last read.
 func (p *Provider) reconcilePeers(ctx context.Context, a *attachment) error {
 	p.mu.Lock()
 	engine, tun, routes := a.engine, a.tun, slices.Clone(a.routes)
@@ -236,8 +277,12 @@ func (p *Provider) reconcilePeers(ctx context.Context, a *attachment) error {
 	if err != nil {
 		return fmt.Errorf("read netmap: %w", err)
 	}
+	var syncErr error
+	if a.ext.translated && engine.InPoll() {
+		syncErr = p.syncPeers(ctx, a, nm)
+	}
 	p.applyPeers(a, nm)
-	return nil
+	return syncErr
 }
 
 // applyPeers sets what a's table forwards from the netmap nm its engine
@@ -249,7 +294,130 @@ func (p *Provider) applyPeers(a *attachment, nm datapath.Netmap) {
 	if engine == nil || tun == nil {
 		return
 	}
-	tun.Table().SetExternal(externalPeers(nm, routes, engine.InPoll(), tun.Table()))
+	x := externalPeers(nm, routes, engine.InPoll(), tun.Table())
+	if a.ext.translated {
+		x = translatedPeers(nm, x, a.ext.mapped)
+	}
+	tun.Table().SetExternal(x)
+}
+
+// translatedPeers maps the peers x forwards for to their gVPC addresses by
+// node ID. A peer forwards from its first IPv6 tailnet address only, and
+// only once it has a gVPC address, so each mapping is one to one.
+func translatedPeers(nm datapath.Netmap, x datapath.External, mapped map[string]netip.Addr) datapath.External {
+	admitted := make(map[netip.Addr]bool, len(x.Peers))
+	for _, a := range x.Peers {
+		admitted[a] = true
+	}
+	out := datapath.External{Advertised: x.Advertised, Primary: x.Primary, Translated: true}
+	for _, peer := range nm.Peers {
+		to, ok := mapped[peer.NodeID]
+		if peer.NodeID == "" || !ok {
+			continue
+		}
+		addr, ok := peerAddress(peer)
+		if !ok || !admitted[addr] {
+			continue
+		}
+		out.Peers = append(out.Peers, addr)
+		out.Mappings = append(out.Mappings, datapath.Mapping{Tailnet: addr, Mapped: to})
+	}
+	return out
+}
+
+// peerAddress returns a peer's first IPv6 tailnet address.
+func peerAddress(peer datapath.Peer) (netip.Addr, bool) {
+	for _, a := range peer.TailnetAddresses {
+		if a.Is6() && !a.Is4In6() {
+			return a, true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+// syncPeers writes an ExternalTailnetPeer for each peer in the netmap nm of
+// a Translated link that lacks one or whose tailnet address changed, and
+// reads every peer's gVPC address into a.ext.mapped. It reads the API only
+// when the netmap's peers changed, a peer has no address yet, or
+// reportResync has passed, so a steady tailnet costs one list a minute.
+func (p *Provider) syncPeers(ctx context.Context, a *attachment, nm datapath.Netmap) error {
+	p.mu.Lock()
+	prefix := a.ext.routePrefix
+	p.mu.Unlock()
+	if !prefix.IsValid() {
+		return nil
+	}
+	want := map[string]netip.Addr{}
+	for _, peer := range nm.Peers {
+		if addr, ok := peerAddress(peer); ok && peer.NodeID != "" {
+			want[peer.NodeID] = addr
+		}
+	}
+	digest := peersDigest(want)
+	complete := true
+	for id := range want {
+		if _, ok := a.ext.mapped[id]; !ok {
+			complete = false
+			break
+		}
+	}
+	if complete && digest == a.ext.peersDigest && p.cfg.Now().Sub(a.ext.peersReadAt) < reportResync {
+		return nil
+	}
+	uid := types.UID(a.ext.ref.UID)
+	var list galacticv1alpha1.ExternalTailnetPeerList
+	if err := p.cfg.Client.List(ctx, &list, client.InNamespace(p.cfg.Pod.Namespace),
+		client.MatchingLabels{external.LabelUID: a.ext.ref.UID}); err != nil {
+		return fmt.Errorf("list peers: %w", err)
+	}
+	have := make(map[string]*galacticv1alpha1.ExternalTailnetPeer, len(list.Items))
+	mapped := make(map[string]netip.Addr, len(list.Items))
+	for i := range list.Items {
+		peer := &list.Items[i]
+		if peer.Spec.ExternalTailnetRef != a.ext.ref || peer.Name != external.PeerName(uid, peer.Spec.NodeID) {
+			continue
+		}
+		have[peer.Spec.NodeID] = peer
+		if addr, err := netip.ParseAddr(peer.Status.Address); err == nil && prefix.Contains(addr) {
+			mapped[peer.Spec.NodeID] = addr
+		}
+	}
+	var errs []error
+	for id, addr := range want {
+		peer, ok := have[id]
+		switch {
+		case !ok:
+			peer = &galacticv1alpha1.ExternalTailnetPeer{
+				ObjectMeta: metav1.ObjectMeta{Namespace: p.cfg.Pod.Namespace, Name: external.PeerName(uid, id),
+					Labels: map[string]string{external.LabelUID: a.ext.ref.UID}},
+				Spec: galacticv1alpha1.ExternalTailnetPeerSpec{ExternalTailnetRef: a.ext.ref, NodeID: id,
+					TailnetAddress: addr.String()},
+			}
+			if err := p.cfg.Client.Create(ctx, peer); err != nil && !apierrors.IsAlreadyExists(err) {
+				errs = append(errs, fmt.Errorf("create peer %s: %w", peer.Name, err))
+			}
+		case peer.Spec.TailnetAddress != addr.String():
+			peer.Spec.TailnetAddress = addr.String()
+			if err := p.cfg.Client.Update(ctx, peer); err != nil && !apierrors.IsConflict(err) {
+				errs = append(errs, fmt.Errorf("update peer %s: %w", peer.Name, err))
+			}
+		}
+	}
+	a.ext.mapped, a.ext.peersReadAt = mapped, p.cfg.Now()
+	if len(errs) == 0 {
+		a.ext.peersDigest = digest
+	}
+	return errors.Join(errs...)
+}
+
+// peersDigest identifies a netmap's peers: each node ID with its tailnet
+// address.
+func peersDigest(peers map[string]netip.Addr) string {
+	h := sha256.New()
+	for _, id := range slices.Sorted(maps.Keys(peers)) {
+		_, _ = fmt.Fprintf(h, "%s=%s\x00", id, peers[id])
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // externalPeers is what an external engine's table forwards by, given its
@@ -289,13 +457,16 @@ func (p *Provider) externalRoute(ctx context.Context, a *attachment) {
 	if l == nil {
 		return
 	}
-	if _, ok := p.primary(ctx, a); !ok {
+	p.mu.Lock()
+	prefix := a.ext.routePrefix
+	p.mu.Unlock()
+	if _, ok := p.primary(ctx, a); !ok || !prefix.IsValid() {
 		p.dropRoute(ctx, a, *l)
 		return
 	}
-	ok, err := p.claimShard(ctx, a, external.TailnetPrefix, *l)
+	ok, err := p.claimShard(ctx, a, prefix, *l)
 	if err != nil && !apierrors.IsConflict(err) && !apierrors.IsAlreadyExists(err) {
-		p.log.Warn("route claim failed", "attachment", a.name, "prefix", external.TailnetPrefix, "error", err)
+		p.log.Warn("route claim failed", "attachment", a.name, "prefix", prefix, "error", err)
 	}
 	p.setHeld(a, *l, err == nil && ok)
 }
@@ -358,12 +529,13 @@ func (p *Provider) setHeld(a *attachment, l claim.Lease, held bool) {
 	if p.lease == nil || p.lease.Epoch != l.Epoch {
 		return
 	}
-	if held != a.held[external.TailnetPrefix] {
-		p.log.Info("tailnet route holder changed", "attachment", a.name, "holder", held)
+	prefix := a.ext.routePrefix
+	if held != a.held[prefix] {
+		p.log.Info("tailnet route holder changed", "attachment", a.name, "prefix", prefix, "holder", held)
 	}
 	clear(a.held)
-	if held {
-		a.held[external.TailnetPrefix] = true
+	if held && prefix.IsValid() {
+		a.held[prefix] = true
 	}
 	p.gateLocked(a)
 }
