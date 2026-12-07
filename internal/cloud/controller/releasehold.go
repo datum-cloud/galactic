@@ -26,10 +26,10 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"go.miloapis.com/instrumentation/metrics"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
 const (
@@ -55,15 +55,11 @@ var workGVK = schema.GroupVersionKind{
 //
 // The age is measured from when this process first saw the hold, so a leader
 // change restarts it.
-var releasePendingAge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+var releasePendingAge = metrics.NewGaugeVec(prometheus.GaugeOpts{
 	Name: "galactic_fabric_identity_release_pending",
 	Help: "Age in seconds of the oldest gone network's fabric identity whose claim is held " +
 		"because the member still carries the identity.",
 }, []string{"member"})
-
-func init() {
-	metrics.Registry.MustRegister(releasePendingAge)
-}
 
 // releaseHolds remembers which members are holding each gone network's claim,
 // and since when, so the gauge can report an age.
