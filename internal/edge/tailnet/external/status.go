@@ -71,13 +71,14 @@ func Status(et *galacticv1alpha1.ExternalTailnet, obs Observed) galacticv1alpha1
 	st.TailnetPrefix = TailnetPrefix.String()
 	st.Instances = instances(obs)
 
-	registered, approved := false, false
+	registered, approved, primary := false, false, false
 	var rejected *galacticv1alpha1.ExternalTailnetInstanceStatus
 	var rejection galacticv1alpha1.ExternalTailnetReportRejection
 	for i := range obs.Reports {
 		r := &obs.Reports[i].Spec
 		registered = registered || r.Registered
 		approved = approved || (r.Registered && r.RoutesApproved)
+		primary = primary || (r.Registered && r.Primary)
 		if !r.Registered && r.Rejection != "" && rejection == "" {
 			rejection = r.Rejection
 			rejected = &galacticv1alpha1.ExternalTailnetInstanceStatus{Name: r.InstanceRef.Name}
@@ -114,6 +115,10 @@ func Status(et *galacticv1alpha1.ExternalTailnet, obs Observed) galacticv1alpha1
 	} else if msg := overlap(obs); msg != "" {
 		set(galacticv1alpha1.ExternalTailnetRouteAccepted, false, galacticv1alpha1.ExternalTailnetReasonAddressOverlap,
 			msg)
+	} else if len(obs.Reports) > 0 && !primary {
+		// Only the tailnet's primary subnet router claims the route.
+		set(galacticv1alpha1.ExternalTailnetRouteAccepted, false, galacticv1alpha1.ExternalTailnetReasonNoPrimary,
+			"no instance is the tailnet's primary subnet router for every advertised prefix")
 	} else {
 		set(galacticv1alpha1.ExternalTailnetRouteAccepted, false, galacticv1alpha1.ExternalTailnetReasonPending,
 			fmt.Sprintf("no instance holds the route for %s", TailnetPrefix))

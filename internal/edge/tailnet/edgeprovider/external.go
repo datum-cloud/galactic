@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/claim"
 	"go.datum.net/galactic/internal/edge/tailnet/datapath"
 	"go.datum.net/galactic/internal/edge/tailnet/external"
 )
@@ -97,17 +98,26 @@ func externalHostname(vpc string, slot int) string {
 
 // reconcileExternal serves one ExternalTailnet EdgeService: it checks the
 // ExternalTailnet is the service's owner, reads the auth key copy, starts
-// the engine on the programmed attachment, sets what the engine's table
-// forwards (reconcilePeers) and reports the engine's state. It claims no
-// route.
+// the engine on the programmed attachment, keeps the tailnet prefix route
+// on the tailnet's primary subnet router (externalRoute), sets what the
+// engine's table forwards (reconcilePeers) and reports the engine's state.
 //
-// Stopping an external engine logs its node out of the customer's tailnet,
-// so only a decisive answer stops it: the ExternalTailnet or the key copy
-// is gone or names another owner, or the attachment is gone or refused. A
-// failed read keeps the engine running and is retried next pass. Every
-// path writes the report, so it never claims a node that stopped.
+// Stopping an external engine releases its route claim and logs its node
+// out of the customer's tailnet, so only a decisive answer stops it: the
+// ExternalTailnet or the key copy is gone or names another owner, or the
+// attachment is gone or refused. A failed read keeps the engine running
+// and is retried next pass. Every path writes the report, so it never
+// claims a node that stopped.
 func (p *Provider) reconcileExternal(ctx context.Context, a *attachment, ownerUID types.UID) error {
 	defer p.writeReport(ctx, a)
+	// Every pass that ends with an engine running, an early return
+	// included, keeps the route in step with the netmap, so an instance
+	// that lost primary never forwards on a stale claim.
+	defer func() {
+		if a.engine != nil {
+			p.externalRoute(ctx, a)
+		}
+	}()
 	var et galacticv1alpha1.ExternalTailnet
 	if err := p.cfg.Client.Get(ctx, a.tailnet, &et); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -249,6 +259,110 @@ func externalPeers(nm datapath.Netmap, routes []netip.Prefix, live bool, table *
 		}
 	}
 	return x
+}
+
+// externalRoute keeps a's claim on the EdgeRoute for the tailnet prefix in
+// step with the tailnet: the instance claims the route while it holds its
+// lease and its netmap shows it primary for every advertised prefix, and
+// releases it as soon as either stops. The tailnet sends the gVPC's
+// traffic to its primary subnet router, so the gVPC's route follows it.
+//
+// The attachment forwards only while core accepts the claim (gateLocked).
+// When the instance stops being primary it stops forwarding before it
+// releases, so it never forwards once another instance's claim can be
+// accepted. A lease that lapses closes the gate at its deadline whatever
+// the netmap shows, and a lost lease closes it at once (setLease).
+func (p *Provider) externalRoute(ctx context.Context, a *attachment) {
+	l := p.currentLease()
+	if l == nil {
+		return
+	}
+	if !p.primary(ctx, a) {
+		p.dropRoute(ctx, a, *l)
+		return
+	}
+	ok, err := p.claimShard(ctx, a, external.TailnetPrefix, *l)
+	if err != nil && !apierrors.IsConflict(err) && !apierrors.IsAlreadyExists(err) {
+		p.log.Warn("route claim failed", "attachment", a.name, "prefix", external.TailnetPrefix, "error", err)
+	}
+	p.setHeld(a, *l, err == nil && ok)
+}
+
+// dropRoute stops a forwarding, then releases its claim if it has one.
+func (p *Provider) dropRoute(ctx context.Context, a *attachment, l claim.Lease) {
+	p.setHeld(a, l, false)
+	p.mu.Lock()
+	claimed := len(a.claimed) > 0
+	p.mu.Unlock()
+	if !claimed {
+		return
+	}
+	p.log.Info("no longer the tailnet's primary subnet router; releasing the route", "attachment", a.name)
+	if err := p.releaseRoutes(ctx, a); err != nil {
+		p.log.Warn("could not release the route", "attachment", a.name, "error", err)
+	}
+}
+
+// dropLostPrimaries rechecks, from each running engine's netmap alone,
+// that every attachment is still primary, and drops the route of each
+// that is not. A pass that cannot list the EdgeServices runs it in place of
+// externalRoute, so a lease renewal never extends forwarding on a claim
+// the instance should have released. An attachment still primary keeps
+// its gate: core moves the route only after fencing this instance's
+// lease, which closes the gate.
+func (p *Provider) dropLostPrimaries(ctx context.Context) {
+	l := p.currentLease()
+	if l == nil {
+		return
+	}
+	p.mu.Lock()
+	running := make([]*attachment, 0, len(p.attachments))
+	for _, a := range p.attachments {
+		if a.engine != nil {
+			running = append(running, a)
+		}
+	}
+	p.mu.Unlock()
+	for _, a := range running {
+		if !p.primary(ctx, a) {
+			p.dropRoute(ctx, a, *l)
+		}
+	}
+}
+
+// setHeld records whether core accepts a's claim on the tailnet prefix
+// route under l, and gates a's forwarding on it. A record made under a
+// lease since lost or renewed at another epoch is dropped.
+func (p *Provider) setHeld(a *attachment, l claim.Lease, held bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.lease == nil || p.lease.Epoch != l.Epoch {
+		return
+	}
+	if held != a.held[external.TailnetPrefix] {
+		p.log.Info("tailnet route holder changed", "attachment", a.name, "holder", held)
+	}
+	clear(a.held)
+	if held {
+		a.held[external.TailnetPrefix] = true
+	}
+	p.gateLocked(a)
+}
+
+// primary reports whether a's engine is a node of the tailnet whose netmap
+// shows it the primary subnet router for every prefix it advertises. While
+// the map stream is down the netmap may be stale, so it reports false: the
+// instance releases its claim and claims again, at the next epoch, once
+// the stream is back and still shows it primary.
+func (p *Provider) primary(ctx context.Context, a *attachment) bool {
+	p.mu.Lock()
+	engine, routes := a.engine, slices.Clone(a.routes)
+	p.mu.Unlock()
+	if engine == nil || !engine.InPoll() {
+		return false
+	}
+	nm, err := engine.Netmap(ctx)
+	return err == nil && nm.NodeID != "" && containsAll(nm.PrimaryRoutes, routes)
 }
 
 // registrationDigest identifies a registration attempt: the key's digest
