@@ -177,7 +177,7 @@ tasks:
       - go build -ldflags "{{.LDFLAGS}}" -o bin/fabric-api ./cmd/fabric-api
       - go build -ldflags "{{.LDFLAGS}}" -o bin/galactic-controller ./cmd/galactic-controller
       - go build -ldflags "{{.LDFLAGS}}" -o bin/galactic-usid ./cmd/galactic-usid
-      - GOBIN={{.LOCALBIN}} go install github.com/containernetworking/plugins/plugins/main/host-device@v1.9.1
+      - GOBIN={{.LOCALBIN}} go install github.com/containernetworking/plugins/plugins/main/host-device@v1.10.0
   ##
   ## CI
   ##
