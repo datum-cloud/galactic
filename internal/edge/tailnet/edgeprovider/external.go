@@ -59,7 +59,9 @@ type externalState struct {
 	failures  int
 	nextStart time.Time
 	// aclDenied is the running engine's count of ACL denials already
-	// added to the TUN's acl_denied.
+	// added to the TUN's acl_denied. Only the reconcile loop reads and
+	// writes it, as stopEngine runs there and in shutdown after the loop
+	// has stopped, so it needs no lock.
 	aclDenied uint64
 	// reported is the report spec last written, at reportedAt; nil before
 	// the first.
@@ -201,7 +203,9 @@ type aclCounter interface {
 }
 
 // reconcilePeers sets what a's table forwards from its engine's netmap,
-// and adds the engine's new ACL denials to the TUN's drops.
+// and adds the engine's new ACL denials to the TUN's drops. It runs once
+// per reconcile, so a peer that leaves the netmap stops forwarding within
+// one Tick.
 func (p *Provider) reconcilePeers(ctx context.Context, a *attachment) error {
 	p.mu.Lock()
 	engine, tun, routes := a.engine, a.tun, slices.Clone(a.routes)
