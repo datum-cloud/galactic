@@ -22,6 +22,7 @@ references:
         - "[.]EdgeRouteList$"
         - "[.]EdgeServiceList$"
         - "[.]ExternalTailnetList$"
+        - "[.]ExternalTailnetPeerList$"
         - "[.]ExternalTailnetReportList$"
         - "[.]MASQUEAuthorizedKeyList$"
         - "[.]MASQUEEndpointList$"

@@ -365,9 +365,9 @@ func (p *Provider) gateLocked(a *attachment) {
 		clear(a.held)
 		return
 	}
-	if p.cfg.Mode == ModeExternal && !a.held[external.TailnetPrefix] {
+	if p.cfg.Mode == ModeExternal && (!a.ext.routePrefix.IsValid() || !a.held[a.ext.routePrefix]) {
 		// An external attachment forwards only while core accepts its
-		// claim on the tailnet prefix route (externalRoute).
+		// claim on the route for its prefix (externalRoute).
 		a.tun.Table().SetForwarding(false)
 		return
 	}

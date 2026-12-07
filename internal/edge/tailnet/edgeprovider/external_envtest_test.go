@@ -97,7 +97,7 @@ func startExternal(t *testing.T, o externalOptions) *externalHarness {
 	if err := c.Create(ctx, et); err != nil {
 		t.Fatal(err)
 	}
-	svc := external.DesiredEdgeService(et, providerName, externalPool)
+	svc := external.DesiredEdgeService(et, providerName, externalPool, external.TailnetPrefix)
 	if o.ownerUID != "" {
 		svc.OwnerReferences[0].UID = o.ownerUID
 	}

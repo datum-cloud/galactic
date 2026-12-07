@@ -53,11 +53,18 @@ type Table struct {
 
 // External is what the table of an external tailnet's attachment forwards
 // by. Packets pass between the tailnet's peers and the gVPC's advertised
-// prefixes, with neither address rewritten.
+// prefixes. In Routed mode neither address is rewritten. In Translated mode
+// a peer's tailnet address is rewritten to its gVPC address and back, by
+// Mappings; gVPC addresses never are.
 type External struct {
 	// Peers are the tailnet addresses of the peers in the engine's current
-	// netmap.
+	// netmap. In Translated mode a peer forwards only with a mapping too.
 	Peers []netip.Addr
+	// Translated maps peers to their gVPC addresses by Mappings.
+	Translated bool
+	// Mappings are the gVPC address of each peer, by its current tailnet
+	// address, in Translated mode.
+	Mappings []Mapping
 	// Advertised are the gVPC prefixes the engine advertises.
 	Advertised []netip.Prefix
 	// Primary is set while the instance holds the tailnet's route to the
@@ -66,21 +73,44 @@ type External struct {
 	Primary bool
 }
 
+// Mapping is one tailnet peer's address in the gVPC.
+type Mapping struct {
+	// Tailnet is the peer's current tailnet address.
+	Tailnet netip.Addr
+	// Mapped is the peer's /128 in the gVPC.
+	Mapped netip.Addr
+}
+
 type externalTable struct {
 	peers      map[netip.Addr]struct{}
 	advertised []netip.Prefix
 	primary    bool
+	// translated tables rewrite by toMapped and toTailnet, which hold only
+	// peers.
+	translated bool
+	toMapped   map[netip.Addr]netip.Addr
+	toTailnet  map[netip.Addr]netip.Addr
 }
 
 // SetExternal makes the table an external tailnet's and replaces what it
 // forwards by with x. A peer not in x stops forwarding at once. Peers have
-// no lease of their own: the instance lease bounds them all.
+// no lease of their own: the instance lease bounds them all. In Translated
+// mode a peer without a mapping does not forward, and a mapping whose
+// tailnet or gVPC address another mapping also holds is dropped.
 func (t *Table) SetExternal(x External) {
 	e := &externalTable{peers: make(map[netip.Addr]struct{}, len(x.Peers)),
-		advertised: slices.Clone(x.Advertised), primary: x.Primary}
+		advertised: slices.Clone(x.Advertised), primary: x.Primary, translated: x.Translated}
 	for _, a := range x.Peers {
 		if a.Is6() && !a.Is4In6() {
 			e.peers[a] = struct{}{}
+		}
+	}
+	if x.Translated {
+		e.toMapped, e.toTailnet = translations(x.Mappings, e.peers)
+		for a := range e.peers {
+			if _, ok := e.toMapped[a]; !ok {
+				delete(e.peers, a)
+			}
 		}
 	}
 	t.mu.Lock()
@@ -106,7 +136,9 @@ func (t *Table) NarrowAdvertised(advertised []netip.Prefix) {
 	if len(kept) == len(cur.advertised) {
 		return
 	}
-	t.external.Store(&externalTable{peers: cur.peers, advertised: kept, primary: cur.primary})
+	next := *cur
+	next.advertised = kept
+	t.external.Store(&next)
 }
 
 // HasPeer reports whether the table is an external tailnet's and forwards
@@ -206,26 +238,27 @@ func (t *Table) Has(addr netip.Addr, k key.NodePublic) bool {
 // Drop reasons, the reason label of droppedPackets. The device reasons are
 // a hosted tailnet's; the peer reasons an external tailnet's.
 const (
-	dropNotForwarding  = "not_forwarding"
-	dropMalformed      = "malformed"
-	dropUnknownDevice  = "unknown_device"
-	dropLeaseExpired   = "device_lease_expired"
-	dropNotAllowed     = "destination_not_allowed"
-	dropNotPrimary     = "not_primary"
-	dropUnknownPeer    = "unknown_peer"
-	dropNotAdvertised  = "source_not_advertised"
-	dropACLDenied      = "acl_denied"
-	directionToVPC     = "to_vpc"
-	directionToDevices = "to_devices"
+	dropNotForwarding     = "not_forwarding"
+	dropMalformed         = "malformed"
+	dropUnsupportedHeader = "unsupported_header"
+	dropUnknownDevice     = "unknown_device"
+	dropLeaseExpired      = "device_lease_expired"
+	dropNotAllowed        = "destination_not_allowed"
+	dropNotPrimary        = "not_primary"
+	dropUnknownPeer       = "unknown_peer"
+	dropNotAdvertised     = "source_not_advertised"
+	dropACLDenied         = "acl_denied"
+	directionToVPC        = "to_vpc"
+	directionToDevices    = "to_devices"
 )
 
 // dropReasons are the reasons a packet can be dropped for in each
 // direction. acl_denied is the engine's own filter's, toward the gVPC.
 var dropReasons = map[string][]string{
 	directionToVPC: {dropNotForwarding, dropMalformed, dropUnknownDevice, dropLeaseExpired, dropNotAllowed,
-		dropNotPrimary, dropUnknownPeer, dropACLDenied},
+		dropNotPrimary, dropUnknownPeer, dropACLDenied, dropUnsupportedHeader},
 	directionToDevices: {dropNotForwarding, dropMalformed, dropUnknownDevice, dropLeaseExpired, dropUnknownPeer,
-		dropNotAdvertised},
+		dropNotAdvertised, dropUnsupportedHeader},
 }
 
 // live returns the device at addr if it may forward at now, or the reason
@@ -242,7 +275,8 @@ func (t *Table) live(addr netip.Addr, now int64) (*entry, string) {
 }
 
 // checkToVPC returns "" when pkt, which the engine decrypted from a
-// device, may go to the packet device, or the reason it may not.
+// device, may go to the packet device, or the reason it may not. In
+// Translated mode it rewrites a packet it passes to its gVPC addresses.
 func (t *Table) checkToVPC(pkt []byte) string {
 	now := int64(t.clock())
 	if now >= t.forwardUntil.Load() {
@@ -253,7 +287,11 @@ func (t *Table) checkToVPC(pkt []byte) string {
 		return dropMalformed
 	}
 	if x := t.external.Load(); x != nil {
-		return x.checkToVPC(src, dst)
+		reason := x.checkToVPC(src, dst)
+		if reason == "" && x.translated {
+			reason = translateToVPC(pkt, x.toMapped)
+		}
+		return reason
 	}
 	e, reason := t.live(src, now)
 	if e == nil {
@@ -268,7 +306,8 @@ func (t *Table) checkToVPC(pkt []byte) string {
 }
 
 // checkToDevice returns "" when pkt, read from the packet device, may go to
-// the engine, or the reason it may not.
+// the engine, or the reason it may not. In Translated mode it rewrites a
+// packet it passes to its tailnet addresses.
 func (t *Table) checkToDevice(pkt []byte) string {
 	now := int64(t.clock())
 	if now >= t.forwardUntil.Load() {
@@ -279,7 +318,18 @@ func (t *Table) checkToDevice(pkt []byte) string {
 		return dropMalformed
 	}
 	if x := t.external.Load(); x != nil {
-		return x.checkToTailnet(src, dst)
+		if !x.translated {
+			return x.checkToTailnet(src, dst)
+		}
+		peer, ok := x.toTailnet[dst]
+		if !ok {
+			return dropUnknownPeer
+		}
+		reason := x.checkToTailnet(src, peer)
+		if reason == "" {
+			reason = translateToTailnet(pkt, x.toTailnet)
+		}
+		return reason
 	}
 	_, reason := t.live(dst, now)
 	return reason

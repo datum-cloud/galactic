@@ -139,7 +139,7 @@ func startHA(t *testing.T, n int, prefixes ...netip.Prefix) *haHarness {
 	if err := c.Create(ctx, et); err != nil {
 		t.Fatal(err)
 	}
-	svc := external.DesiredEdgeService(et, providerName, externalPool)
+	svc := external.DesiredEdgeService(et, providerName, externalPool, external.TailnetPrefix)
 	if err := c.Create(ctx, svc); err != nil {
 		t.Fatal(err)
 	}

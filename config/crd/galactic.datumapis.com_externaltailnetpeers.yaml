@@ -1,0 +1,135 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: externaltailnetpeers.galactic.datumapis.com
+spec:
+  group: galactic.datumapis.com
+  names:
+    categories:
+      - galactic
+    kind: ExternalTailnetPeer
+    listKind: ExternalTailnetPeerList
+    plural: externaltailnetpeers
+    singular: externaltailnetpeer
+  scope: Namespaced
+  versions:
+    - additionalPrinterColumns:
+        - jsonPath: .spec.externalTailnetRef.name
+          name: Tailnet
+          type: string
+        - jsonPath: .spec.nodeID
+          name: Node
+          type: string
+        - jsonPath: .spec.tailnetAddress
+          name: Tailnet Address
+          type: string
+        - jsonPath: .status.address
+          name: Address
+          type: string
+        - jsonPath: .metadata.creationTimestamp
+          name: Age
+          type: date
+      name: v1alpha1
+      schema:
+        openAPIV3Schema:
+          description: |-
+            ExternalTailnetPeer maps one tailnet peer of a Translated ExternalTailnet
+            to a stable /128 in the gVPC. It lives in the provider's namespace and is
+            named etp-<ExternalTailnet UID>-<digest of the node ID>. A provider
+            instance writes the spec for each peer in its netmap; the external tailnet
+            reconciler in tailnet-control issues the address in the status.
+          properties:
+            apiVersion:
+              description: |-
+                APIVersion defines the versioned schema of this representation of an object.
+                Servers should convert recognized schemas to the latest internal value, and
+                may reject unrecognized values.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+              type: string
+            kind:
+              description: |-
+                Kind is a string value representing the REST resource this object represents.
+                Servers may infer this from the endpoint the client submits requests to.
+                Cannot be updated.
+                In CamelCase.
+                More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+              type: string
+            metadata:
+              type: object
+            spec:
+              description: |-
+                ExternalTailnetPeerSpec is one peer of a Translated ExternalTailnet's
+                tailnet, as a provider instance saw it in its netmap.
+              properties:
+                externalTailnetRef:
+                  description: ExternalTailnetRef is the Translated ExternalTailnet the peer is in.
+                  properties:
+                    name:
+                      description: Name is the ExternalTailnet's name.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    namespace:
+                      description: Namespace is the ExternalTailnet's namespace.
+                      maxLength: 63
+                      minLength: 1
+                      type: string
+                    uid:
+                      description: UID is the ExternalTailnet's metadata.uid.
+                      maxLength: 36
+                      minLength: 1
+                      type: string
+                  required:
+                    - name
+                    - namespace
+                    - uid
+                  type: object
+                nodeID:
+                  description: |-
+                    NodeID is the peer's stable node ID in the tailnet. Its gVPC address
+                    is kept for as long as the node ID is.
+                  maxLength: 64
+                  minLength: 1
+                  type: string
+                tailnetAddress:
+                  description: |-
+                    TailnetAddress is the IPv6 address the tailnet last gave the peer.
+                    Forwarding uses the netmap's current address, not this one.
+                  maxLength: 39
+                  type: string
+                  x-kubernetes-validations:
+                    - message: tailnetAddress must be an IPv6 address
+                      rule: isIP(self) && ip(self).family() == 6
+              required:
+                - externalTailnetRef
+                - nodeID
+              type: object
+              x-kubernetes-validations:
+                - message: externalTailnetRef is immutable
+                  rule: self.externalTailnetRef == oldSelf.externalTailnetRef
+                - message: nodeID is immutable
+                  rule: self.nodeID == oldSelf.nodeID
+            status:
+              description: ExternalTailnetPeerStatus is the peer's address in the gVPC.
+              properties:
+                address:
+                  description: |-
+                    Address is the peer's /128 in the ExternalTailnet's translated
+                    prefix. It is fixed once set and never issued to another peer.
+                  maxLength: 39
+                  type: string
+                  x-kubernetes-validations:
+                    - message: address must be an IPv6 address
+                      rule: isIP(self) && ip(self).family() == 6
+                    - message: address is immutable once set
+                      rule: oldSelf == '' || self == oldSelf
+              type: object
+          required:
+            - spec
+          type: object
+      served: true
+      storage: true
+      subresources:
+        status: {}

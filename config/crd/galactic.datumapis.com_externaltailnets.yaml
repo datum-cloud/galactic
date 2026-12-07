@@ -35,7 +35,8 @@ spec:
             ExternalTailnet links one gVPC to a tailnet the customer already runs on
             Tailscale's service. tailnet-provider instances in external mode join the
             tailnet as ephemeral tagged subnet routers, so tailnet devices and gVPC
-            workloads reach each other by their real addresses. The platform writes
+            workloads reach each other: by their real addresses in Routed mode, or by
+            a stable per-peer gVPC address in Translated mode. The platform writes
             the spec; galactic derives the link's EdgeService from it.
           properties:
             apiVersion:
@@ -63,16 +64,14 @@ spec:
                 addressMode:
                   default: Routed
                   description: |-
-                    AddressMode is how tailnet device addresses appear in the gVPC. Only
-                    Routed is accepted: the tailnet prefix is routed into the gVPC
-                    unchanged.
+                    AddressMode is how tailnet device addresses appear in the gVPC.
+                    Routed routes the tailnet prefix into the gVPC unchanged. Translated
+                    gives each tailnet peer a stable /128 in a /96 allocated from the
+                    gVPC, so tailnets whose prefixes overlap can share one gVPC.
                   enum:
                     - Routed
                     - Translated
                   type: string
-                  x-kubernetes-validations:
-                    - message: addressMode must be Routed
-                      rule: self == 'Routed'
                 advertisedPrefixes:
                   description: |-
                     AdvertisedPrefixes are the gVPC prefixes advertised into the tailnet
@@ -319,10 +318,57 @@ spec:
                   x-kubernetes-list-map-keys:
                     - name
                   x-kubernetes-list-type: map
+                nextPeerIndex:
+                  description: |-
+                    NextPeerIndex is the index the last peer address was issued at in the
+                    TranslatedPrefix. It never goes back, so an address is never issued
+                    twice.
+                  format: int64
+                  minimum: 0
+                  type: integer
+                  x-kubernetes-validations:
+                    - message: nextPeerIndex never goes back
+                      rule: self >= oldSelf
                 observedGeneration:
                   description: ObservedGeneration is the generation Conditions describe.
                   format: int64
                   type: integer
+                peerCount:
+                  description: PeerCount is how many tailnet peers a Translated link has mapped.
+                  format: int32
+                  minimum: 0
+                  type: integer
+                peers:
+                  description: Peers list the mapped peers, by gVPC address, up to 256 of them.
+                  items:
+                    description: |-
+                      ExternalTailnetPeerMapping is one tailnet peer's address in a Translated
+                      link's gVPC prefix.
+                    properties:
+                      address:
+                        description: |-
+                          Address is the peer's /128 in the gVPC: gVPC workloads see the peer
+                          at it and reach the peer by it.
+                        maxLength: 39
+                        type: string
+                      nodeID:
+                        description: NodeID is the peer's stable node ID in the tailnet.
+                        maxLength: 64
+                        minLength: 1
+                        type: string
+                      tailnetAddress:
+                        description: TailnetAddress is the IPv6 address the tailnet last gave the peer.
+                        maxLength: 39
+                        type: string
+                    required:
+                      - address
+                      - nodeID
+                    type: object
+                  maxItems: 256
+                  type: array
+                  x-kubernetes-list-map-keys:
+                    - nodeID
+                  x-kubernetes-list-type: map
                 tailnetPrefix:
                   description: |-
                     TailnetPrefix is the tailnet's IPv6 prefix, routed into the gVPC:
@@ -332,6 +378,17 @@ spec:
                   x-kubernetes-validations:
                     - message: tailnetPrefix must be a masked IPv6 CIDR
                       rule: isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self) == cidr(self).masked()
+                translatedPrefix:
+                  description: |-
+                    TranslatedPrefix is the /96 of the gVPC a Translated link maps its
+                    peers into, and its EdgeService grants. It is fixed once set.
+                  maxLength: 43
+                  type: string
+                  x-kubernetes-validations:
+                    - message: translatedPrefix must be a masked IPv6 /96
+                      rule: isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self) == cidr(self).masked() && cidr(self).prefixLength() == 96
+                    - message: translatedPrefix is immutable once set
+                      rule: oldSelf == '' || self == oldSelf
               type: object
           required:
             - spec
