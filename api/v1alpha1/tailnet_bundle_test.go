@@ -10,12 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
 	jsonpatch "github.com/evanphx/json-patch/v5"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -23,31 +25,46 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// tailnetGatewayNS is the gateway namespace the slot objects live in.
-const tailnetGatewayNS = "galactic-system"
+// Namespaces the tailnet bundles write to: the gateway namespace the slot
+// objects live in, and each provider's own.
+const (
+	tailnetGatewayNS  = "galactic-system"
+	tailnetHostedNS   = "tailnet-system"
+	tailnetExternalNS = "tailnet-external"
+)
 
 // tailnetBundles are the kustomizations config/tailnet ships, and the
-// render fixture that composes both workloads with the slot listeners.
-// Only approval may hold an EdgeProviderApproval.
+// render fixtures that compose the workloads: both hosted workloads with
+// the slot listeners, and the control server running the ExternalTailnet
+// reconciler beside the external provider. Only the approval bundles may
+// hold an EdgeProviderApproval, each for its own provider.
 var tailnetBundles = []struct {
-	dir      string
-	approval bool
+	dir string
+	// approves is the provider the bundle approves, if any.
+	approves string
+	// external is set when tailnet-control must run the ExternalTailnet
+	// reconciler.
+	external bool
 }{
 	{dir: "config/tailnet"},
-	{dir: "config/tailnet/approval", approval: true},
+	{dir: "config/tailnet/approval", approves: "tailnet"},
 	{dir: "config/tailnet/control"},
 	{dir: "config/tailnet/provider"},
+	{dir: "config/tailnet/external"},
+	{dir: "config/tailnet/external/approval", approves: "tailnet-external"},
 	{dir: "tests/manifests/tailnet/slot-listeners"},
+	{dir: "tests/manifests/tailnet/external", external: true},
 }
 
 // TestTailnetBundles renders each tailnet base, has the API server admit
 // every object it holds, and checks that the provider bundles never
-// approve the provider and that no workload pod reaches into its node.
+// approve a provider, that no workload pod reaches into its node, and that
+// the external provider reads Secrets only in its own namespace.
 func TestTailnetBundles(t *testing.T) {
 	c, _ := startAPIServer(t)
 	ctx := context.Background()
 	repo := filepath.Join("..", "..")
-	for _, ns := range []string{"tailnet-system", tailnetGatewayNS} {
+	for _, ns := range []string{tailnetHostedNS, tailnetExternalNS, tailnetGatewayNS} {
 		obj := &unstructured.Unstructured{}
 		obj.SetAPIVersion("v1")
 		obj.SetKind("Namespace")
@@ -56,20 +73,23 @@ func TestTailnetBundles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	var providerAccounts []string
-	var providerPods int
+	providerAccounts := map[string][]string{}
+	var hostedPods, externalPods, externalControls int
 	for _, b := range tailnetBundles {
 		objs := renderKustomization(t, filepath.Join(repo, b.dir), nil)
 		if len(objs) == 0 {
 			t.Fatalf("%s renders nothing", b.dir)
 		}
+		checkSecretsScope(t, b.dir, objs, tailnetExternalNS, "tailnet-provider")
 		for _, obj := range objs {
 			id := b.dir + ": " + obj.GetKind() + " " + obj.GetName()
 			isApproval := obj.GetKind() == "EdgeProviderApproval"
 			switch {
-			case isApproval && !b.approval:
-				t.Errorf("%s: only config/tailnet/approval may approve the provider", id)
-			case !isApproval && b.approval:
+			case isApproval && b.approves == "":
+				t.Errorf("%s: only an approval bundle may approve a provider", id)
+			case isApproval && obj.GetName() != b.approves:
+				t.Errorf("%s: the bundle approves %s, not %s", id, b.approves, obj.GetName())
+			case !isApproval && b.approves != "":
 				t.Errorf("%s: the approval bundle holds only the approval", id)
 			}
 			if obj.GetKind() == "Namespace" {
@@ -84,30 +104,155 @@ func TestTailnetBundles(t *testing.T) {
 				var d appsv1.Deployment
 				fromUnstructured(t, obj, &d)
 				checkIsolatedPod(t, id, d.Spec.Template.Spec)
+				if d.Name == "tailnet-control" && b.external {
+					externalControls++
+					checkArgs(t, id, d.Spec.Template.Spec.Containers[0].Args,
+						[]string{"--external-provider=tailnet-external", "--external-provider-namespace=" + tailnetExternalNS},
+						nil)
+				}
 			case "StatefulSet":
 				var s appsv1.StatefulSet
 				fromUnstructured(t, obj, &s)
 				checkIsolatedPod(t, id, s.Spec.Template.Spec)
-				if s.Name == "tailnet-provider" {
-					providerPods++
+				switch {
+				case s.Name != "tailnet-provider":
+				case s.Namespace == tailnetExternalNS:
+					externalPods++
+					checkExternalProviderPod(t, id, &s)
+				default:
+					hostedPods++
 					checkProviderPod(t, id, s.Spec.Template.Spec)
 				}
 			case "EdgeProvider":
 				sas, _, _ := unstructured.NestedSlice(obj.Object, "spec", "serviceAccounts")
+				var accounts []string
 				for _, sa := range sas {
 					m, _ := sa.(map[string]any)
-					providerAccounts = append(providerAccounts, m["namespace"].(string)+"/"+m["name"].(string))
+					accounts = append(accounts, m["namespace"].(string)+"/"+m["name"].(string))
 				}
+				providerAccounts[obj.GetName()] = accounts
 			}
 		}
 	}
-	if providerPods != 2 {
-		t.Errorf("tailnet-provider StatefulSet rendered %d times, want 2 (provider and slot-listeners)", providerPods)
+	if hostedPods != 2 {
+		t.Errorf("hosted tailnet-provider StatefulSet rendered %d times, want 2 (provider and slot-listeners)",
+			hostedPods)
+	}
+	if externalPods != 2 {
+		t.Errorf("external tailnet-provider StatefulSet rendered %d times, want 2 (external and its fixture)",
+			externalPods)
+	}
+	if externalControls != 1 {
+		t.Errorf("tailnet-control rendered %d times with the external reconciler, want 1", externalControls)
 	}
 	// The provider pods run as the account the registration names, so the
 	// approval binds the provider role, and the provider policies, to them.
-	if want := []string{"tailnet-system/tailnet-provider"}; !slices.Equal(providerAccounts, want) {
-		t.Errorf("EdgeProvider serviceAccounts = %v, want %v", providerAccounts, want)
+	for provider, want := range map[string][]string{
+		"tailnet":          {tailnetHostedNS + "/tailnet-provider"},
+		"tailnet-external": {tailnetExternalNS + "/tailnet-provider"},
+	} {
+		if got := providerAccounts[provider]; !slices.Equal(got, want) {
+			t.Errorf("EdgeProvider %s serviceAccounts = %v, want %v", provider, got, want)
+		}
+	}
+}
+
+// checkArgs fails when args lack any of want or hold an argument starting
+// with any of refused.
+func checkArgs(t *testing.T, id string, args, want, refused []string) {
+	t.Helper()
+	for _, w := range want {
+		if !slices.Contains(args, w) {
+			t.Errorf("%s: args %v lack %s", id, args, w)
+		}
+	}
+	for _, a := range args {
+		for _, r := range refused {
+			if strings.HasPrefix(a, r) {
+				t.Errorf("%s: args hold %s", id, a)
+			}
+		}
+	}
+}
+
+// checkExternalProviderPod checks the external provider pod: it runs
+// external mode as EdgeProvider/tailnet-external, with --slots equal to
+// replicas, gets /dev/net/tun from the device plugin, and holds no
+// tailnet-control token or Secret volume, since its auth keys are copies it
+// reads through the API in its own namespace.
+func checkExternalProviderPod(t *testing.T, id string, s *appsv1.StatefulSet) {
+	t.Helper()
+	spec := s.Spec.Template.Spec
+	if spec.ServiceAccountName != "tailnet-provider" {
+		t.Errorf("%s: runs as %q, want tailnet-provider", id, spec.ServiceAccountName)
+	}
+	replicas := int32(1)
+	if s.Spec.Replicas != nil {
+		replicas = *s.Spec.Replicas
+	}
+	checkArgs(t, id, spec.Containers[0].Args,
+		[]string{"--mode=external", "--provider=tailnet-external", "--slots=" + strconv.Itoa(int(replicas))},
+		[]string{"--control-url", "--control-token", "--slot-namespace"})
+	if _, ok := spec.Containers[0].Resources.Limits["devic.es/tun"]; !ok {
+		t.Errorf("%s: does not request the TUN device plugin's resource", id)
+	}
+	for _, v := range spec.Volumes {
+		if v.Secret != nil {
+			t.Errorf("%s: volume %s mounts Secret %s", id, v.Name, v.Secret.SecretName)
+		}
+		if v.Projected == nil {
+			continue
+		}
+		for _, src := range v.Projected.Sources {
+			if src.ServiceAccountToken != nil || src.Secret != nil {
+				t.Errorf("%s: volume %s projects a token or Secret", id, v.Name)
+			}
+		}
+	}
+}
+
+// checkSecretsScope fails when objs bind the ServiceAccount namespace/name
+// a role granting any access to Secrets outside namespace: a ClusterRole
+// bound cluster-wide, or a Role in another namespace.
+func checkSecretsScope(t *testing.T, dir string, objs []*unstructured.Unstructured, namespace, name string) {
+	t.Helper()
+	type roleKey struct{ kind, namespace, name string }
+	grantsSecrets := map[roleKey]bool{}
+	for _, obj := range objs {
+		if obj.GetKind() != "Role" && obj.GetKind() != "ClusterRole" {
+			continue
+		}
+		var role rbacv1.ClusterRole
+		fromUnstructured(t, obj, &role)
+		for _, r := range role.Rules {
+			if (slices.Contains(r.APIGroups, "") || slices.Contains(r.APIGroups, "*")) &&
+				(slices.Contains(r.Resources, "secrets") || slices.Contains(r.Resources, "*")) {
+				grantsSecrets[roleKey{obj.GetKind(), obj.GetNamespace(), obj.GetName()}] = true
+			}
+		}
+	}
+	for _, obj := range objs {
+		kind := obj.GetKind()
+		if kind != "RoleBinding" && kind != "ClusterRoleBinding" {
+			continue
+		}
+		var b rbacv1.RoleBinding
+		fromUnstructured(t, obj, &b)
+		if !slices.ContainsFunc(b.Subjects, func(s rbacv1.Subject) bool {
+			return s.Kind == rbacv1.ServiceAccountKind && s.Namespace == namespace && s.Name == name
+		}) {
+			continue
+		}
+		roleNS := ""
+		if b.RoleRef.Kind == "Role" {
+			roleNS = obj.GetNamespace()
+		}
+		if !grantsSecrets[roleKey{b.RoleRef.Kind, roleNS, b.RoleRef.Name}] {
+			continue
+		}
+		if kind == "ClusterRoleBinding" || obj.GetNamespace() != namespace {
+			t.Errorf("%s: %s %s gives %s/%s Secrets outside %s", dir, kind, obj.GetName(), namespace, name, namespace)
+		}
 	}
 }
 

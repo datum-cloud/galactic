@@ -1,0 +1,32 @@
+# Turns on tailnet-control's ExternalTailnet reconciler
+# (docs/edge/external-tailnet.md, "Reconciler"). Include it from the
+# overlay that deploys the control server, beside config/tailnet/external:
+#
+#   resources:
+#     - ../../config/tailnet/control
+#     - ../../config/tailnet/external
+#   components:
+#     - ../../config/tailnet/components/external-control
+#
+# It points tailnet-control at EdgeProvider/tailnet-external and its
+# namespace, and adds the reconciler's RBAC. config/tailnet/policies.yaml
+# already admits tailnet-control's writes of that provider's EdgeServices.
+#
+# The objects name the provider and its namespace, tailnet-external, as
+# config/tailnet/external does. The Role fails to apply without that
+# namespace.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - rbac.yaml
+patches:
+  - target:
+      kind: Deployment
+      name: tailnet-control
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --external-provider=tailnet-external
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --external-provider-namespace=tailnet-external

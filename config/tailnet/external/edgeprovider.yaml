@@ -1,0 +1,26 @@
+# The external provider's registration. It grants nothing until an
+# operator approves it with config/tailnet/external/approval; until then
+# core refuses its attachments. Its name is the --provider the StatefulSet
+# runs with and the --external-provider tailnet-control runs with, and
+# config/tailnet/policies.yaml names it too.
+apiVersion: galactic.datumapis.com/v1alpha1
+kind: EdgeProvider
+metadata:
+  name: tailnet-external
+spec:
+  contractVersions:
+    - v1alpha1
+  # What each ExternalTailnet's EdgeService grants. The engines dial out to
+  # the tailnet's control server and relays, so no listener is needed.
+  capabilities:
+    - name: PacketAccess
+      version: v1
+    - name: PrefixReachability
+      version: v1
+  serviceAccounts:
+    - namespace: tailnet-external
+      name: tailnet-provider
+  # A link's configuration is its ExternalTailnet object.
+  configuration:
+    group: galactic.datumapis.com
+    kind: ExternalTailnet

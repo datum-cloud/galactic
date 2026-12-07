@@ -13,6 +13,10 @@
 # the control server's TLS certificate, its CA and its Noise key, and
 # components/slot-listeners needs the cell's listener addresses.
 #
+# External mode, which links gVPCs to customers' tailnets on Tailscale's
+# service, is config/tailnet/external with its own namespace, registration
+# and approval, plus components/external-control on the control server.
+#
 # Not part of the root config/kustomization.yaml: the tailnet is opt-in.
 resources:
   - namespace.yaml

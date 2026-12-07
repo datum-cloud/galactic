@@ -1,0 +1,8 @@
+# The control server running the ExternalTailnet reconciler beside the
+# external provider, as a cell overlay composes them
+# (docs/edge/external-tailnet-operations.md).
+resources:
+  - ../../../../config/tailnet/control
+  - ../../../../config/tailnet/external
+components:
+  - ../../../../config/tailnet/components/external-control

@@ -1,0 +1,75 @@
+# What tailnet-control's ExternalTailnet reconciler needs beyond
+# config/tailnet/rbac.yaml. Its informers watch every namespace, so its
+# reads are cluster-wide. It writes:
+#   - each ExternalTailnet's finalizer and status;
+#   - each ExternalTailnet's EdgeService, which config/tailnet/rbac.yaml
+#     already grants and config/tailnet/policies.yaml holds to the tailnet
+#     providers;
+#   - each auth key copy, in tailnet-external alone.
+#
+# It reads each ExternalTailnet's auth key Secret in the ExternalTailnet's
+# namespace, and watches Secrets for changes to them. The watch asks for
+# metadata only, but RBAC cannot grant list and watch on metadata alone, so
+# the ClusterRole grants read on every Secret.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: tailnet-control-external
+rules:
+  - apiGroups: [galactic.datumapis.com]
+    resources: [externaltailnets]
+    verbs: [get, list, watch, update, patch]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [externaltailnets/status]
+    verbs: [get, update, patch]
+  # The EdgeService names its ExternalTailnet as an owner that blocks
+  # deletion.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [externaltailnets/finalizers]
+    verbs: [update]
+  # The provider's reports and attachments, for the status; workload
+  # subnets, for the client pool.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [externaltailnetreports, edgeattachments, vpcattachments]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: tailnet-control-external
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: tailnet-control-external
+subjects:
+  - kind: ServiceAccount
+    name: tailnet-control
+    namespace: tailnet-system
+---
+# The auth key copies, written only in the provider's namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tailnet-control-key-copies
+  namespace: tailnet-external
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create, update, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tailnet-control-key-copies
+  namespace: tailnet-external
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tailnet-control-key-copies
+subjects:
+  - kind: ServiceAccount
+    name: tailnet-control
+    namespace: tailnet-system

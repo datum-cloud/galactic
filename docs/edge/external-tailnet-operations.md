@@ -1,0 +1,207 @@
+# External tailnet operations
+
+This guide installs external mode in a cell and links a customer's tailnet to a gVPC. External mode runs `tailnet-provider --mode=external`, which joins tailnets that customers run on Tailscale's service, and the `ExternalTailnet` reconciler in `tailnet-control`. [External tailnet](external-tailnet.md) describes the design: the API, the reconciler, the route on the primary and the data path.
+
+External mode uses the hosted service's images, `ghcr.io/datum-cloud/tailnet-control` and `ghcr.io/datum-cloud/tailnet-provider`. CI stamps both into the `galactic-kustomize` bundle at the tag of the same build.
+
+## Deployment
+
+| Path                                         | Applies                                                                                                                                                                                                                                               | Needs from an overlay                                       |
+| -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| `config/tailnet/external`                    | Namespace `tailnet-external`, ServiceAccount `tailnet-provider`, the `tailnet-provider` StatefulSet (2 replicas, `--mode=external`), its headless Service, the `EdgeProvider` `tailnet-external`, and the provider's report RBAC and admission policy | Nothing                                                     |
+| `config/tailnet/external/approval`           | The `EdgeProviderApproval` of `tailnet-external`                                                                                                                                                                                                      | Nothing. Include it once you decide to approve the provider |
+| `config/tailnet/components/external-control` | `--external-provider` and `--external-provider-namespace` on `tailnet-control`, and the reconciler's RBAC                                                                                                                                             | `config/tailnet/control` in the same overlay                |
+
+Applying `config/tailnet/external` approves nothing: core refuses the provider's attachments until `config/tailnet/external/approval` is applied.
+
+### What each workload may do
+
+The provider pod needs nothing from its node. It has no host namespace, hostPath, `NET_ADMIN` or BPF access, and drops every capability. Unlike the hosted provider it mounts no `tailnet-control` token or CA: its engines dial out to the tailnet's control server.
+
+| ServiceAccount                      | Reads                                                                                                                                       | Writes                                                                                                                                           |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `tailnet-external/tailnet-provider` | `EdgeService`s and `ExternalTailnet`s in every namespace; Secrets in `tailnet-external` only, which hold nothing but the auth key copies    | Its `ExternalTailnetReport`s, held to its own pod by the `tailnet-external-reports` policy, and what the core provider role grants once approved |
+| `tailnet-system/tailnet-control`    | Beyond the hosted grants: `ExternalTailnet`s, `ExternalTailnetReport`s, `EdgeAttachment`s, `VPCAttachment`s, and Secrets in every namespace | `ExternalTailnet` status and finalizers, each `ExternalTailnet`'s `EdgeService`, and the auth key copies in `tailnet-external` only              |
+
+`tailnet-control` reads Secrets in every namespace because each `ExternalTailnet` names its auth key Secret in its own namespace, and the reconciler watches those Secrets for changes. The watch asks for metadata only, but RBAC cannot grant less than read.
+
+The `tailnet-control-writes` admission policy admits `tailnet-control`'s writes of `EdgeService`s whose `providerRef` is `tailnet-external`, outside `galactic-system`. The policy, `components/external-control` and `components/external-reports` fix the names `tailnet-external` for the namespace and the provider. A cell that renames either edits all three.
+
+## Before you install
+
+The cell needs:
+
+1. Galactic Edge: `config/galactic-edge`, and `galactic-controller` running with `--edge`.
+2. The TUN device plugin, `config/galactic-edge/tun-device-plugin`.
+3. `tailnet-control`, installed as [Tailnet service](tailnet-service.md#install) describes. External mode doesn't use its slot listeners or the hosted provider, but the reconciler runs in the control server.
+4. Egress from the provider's nodes to Tailscale's control server and DERP relays over HTTPS, and UDP for direct WireGuard paths.
+
+## Install
+
+1. Add the bundle, the control component and, once you approve the provider, the approval to the cell's overlay:
+
+   ```yaml
+   resources:
+     - ../../config/tailnet
+     - ../../config/tailnet/control
+     - ../../config/tailnet/external
+     - ../../config/tailnet/external/approval
+   components:
+     - ../../config/tailnet/components/external-control
+   ```
+
+2. Check that both provider pods are ready and each holds an `EdgeInstance`:
+
+   ```sh
+   kubectl -n tailnet-external get pods,edgeinstances
+   ```
+
+3. Check that `tailnet-control` logs no RBAC or admission errors for `external-tailnet`:
+
+   ```sh
+   kubectl -n tailnet-system logs deploy/tailnet-control | grep external-tailnet
+   ```
+
+To scale the provider, change `replicas` and `--slots` together. Every instance serves every `ExternalTailnet`, and the tailnet makes one of them the primary subnet router. The second replica is the standby the tailnet fails over to.
+
+## What the customer creates
+
+The customer prepares their tailnet in the Tailscale admin console. Examples use `tag:datum-gvpc` for the tag and `2001:db8:7:1::/64` for the advertised gVPC prefix.
+
+1. A tag the key can carry, in the tailnet policy file:
+
+   ```json
+   "tagOwners": {
+     "tag:datum-gvpc": ["autogroup:admin"]
+   }
+   ```
+
+2. An `autoApprovers` entry, so the tailnet approves the advertised prefixes when an instance first advertises them. Without it, each prefix waits for approval in the admin console and `RoutesApproved` stays `Pending`. Tailscale doesn't approve routes advertised before the entry existed.
+
+   ```json
+   "autoApprovers": {
+     "routes": {
+       "2001:db8:7:1::/64": ["tag:datum-gvpc"]
+     }
+   }
+   ```
+
+3. An auth key that is reusable, pre-authorized and tagged with `tag:datum-gvpc`. Each instance registers its own node, and a restarted instance registers again, so the key must be reusable. The key lives at most 90 days; see [Rotate the auth key](#rotate-the-auth-key).
+
+4. Access rules. The tailnet's policy applies on top of the gVPC's `TrafficPolicy`, and the provider's engine enforces it before forwarding. Allow devices to reach the gVPC prefix, and, for connections the gVPC starts, the gVPC prefix to reach devices:
+
+   ```json
+   "grants": [
+     {"src": ["group:eng"], "dst": ["2001:db8:7:1::/64"], "ip": ["*"]},
+     {"src": ["2001:db8:7:1::/64"], "dst": ["group:eng"], "ip": ["*"]}
+   ]
+   ```
+
+   Replies to an allowed connection need no rule of their own. A packet the policy denies toward the gVPC is counted as `acl_denied`.
+
+5. Route acceptance on each device that reaches the gVPC. Windows, iOS, Android and the sandboxed macOS app accept routes by default. Linux and macOS `tailscaled` don't, and need:
+
+   ```sh
+   tailscale set --accept-routes
+   ```
+
+   [Tailscale client addressing](tailnet-client.md#route-acceptance-is-required) explains why.
+
+The tailnet must not have network flow logs on. The engine doesn't upload logs, and a tailnet with flow logs stops it ([routing findings](external-tailnet-routing.md#tailnets-with-network-flow-logs-refuse-the-engine)).
+
+## Link a tailnet
+
+The platform creates the auth key Secret and the `ExternalTailnet` in the gVPC's namespace:
+
+```sh
+kubectl -n <namespace> create secret generic corp-tailnet-key --from-literal=authkey=<auth key>
+```
+
+```yaml
+apiVersion: galactic.datumapis.com/v1alpha1
+kind: ExternalTailnet
+metadata:
+  name: corp
+  namespace: <namespace>
+spec:
+  vpcRef:
+    name: <VPC name>
+    uid: <VPC UID>
+  authKeySecretRef:
+    name: corp-tailnet-key
+    key: authkey
+  tags: ["tag:datum-gvpc"]
+  advertisedPrefixes: ["2001:db8:7:1::/64"]
+  trafficPolicy:
+    ingressPolicyRef:
+      name: <policy for gVPC to tailnet>
+    egressPolicyRef:
+      name: <policy for tailnet to gVPC>
+```
+
+An omitted policy reference denies that direction. One gVPC takes one `ExternalTailnet`: every tailnet on Tailscale's service uses `fd7a:115c:a1e0::/48`.
+
+Then watch the conditions until `Ready` is True:
+
+```sh
+kubectl -n <namespace> get externaltailnet corp -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}{"\n"}{end}'
+```
+
+The instances appear in the tailnet's machine list as `datum-<VPC name>-<slot>`, tagged `tag:datum-gvpc`.
+
+## Status reasons
+
+[ExternalTailnet status](external-tailnet.md#externaltailnet-status) defines each condition. What to do for each reason that isn't True:
+
+| Reason                | Condition        | Do this                                                                                                                                                        |
+| --------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AuthKeyNotFound`     | `Registered`     | Create the Secret `authKeySecretRef` names, in the `ExternalTailnet`'s namespace, with a non-empty value under its key                                         |
+| `CredentialsRejected` | `Registered`     | The tailnet refused the key: it expired, was revoked, isn't reusable, or doesn't carry every tag in `tags`. Issue a new key and [rotate](#rotate-the-auth-key) |
+| `Pending`             | `Registered`     | No instance has registered yet. Check the provider pods, their egress to Tailscale, and that the tailnet has no flow logs                                      |
+| `NotApproved`         | `RoutesApproved` | Approve the prefixes in the admin console, or add `autoApprovers` and re-create the `ExternalTailnet`                                                          |
+| `NoPrimary`           | `RouteAccepted`  | The tailnet made no instance primary for every prefix. Tailscale picks the oldest router for a prefix, so check for another machine advertising one of them    |
+| `AddressOverlap`      | `RouteAccepted`  | Another route in the gVPC covers `fd7a:115c:a1e0::/48`, often a second `ExternalTailnet`. The message names it                                                 |
+| `PrefixOutsideVPC`    | `Ready`          | Narrow `advertisedPrefixes` to the gVPC's IPv6 networks                                                                                                        |
+| `VPCNotFound`         | `Ready`          | Fix `vpcRef`: the name and UID must match a VPC with an IPv6 network in the same namespace                                                                     |
+| `ServiceNameTaken`    | `Ready`          | An `EdgeService` named `et-<name>` exists that the `ExternalTailnet` doesn't own. Rename the `ExternalTailnet`, or remove the other service                    |
+| `NoClientPool`        | `Ready`          | The gVPC's first IPv6 network has no free `/120` near its top. Free one, or add room                                                                           |
+
+Each instance's state is in `status.instances`, and its `ExternalTailnetReport` in `tailnet-external` holds the rejection reason the instance saw.
+
+## Rotate the auth key
+
+The key copy follows the source Secret. To rotate:
+
+1. Issue a new key in the admin console with the same properties and tags.
+2. Replace the value in the source Secret:
+
+   ```sh
+   kubectl -n <namespace> create secret generic corp-tailnet-key --from-literal=authkey=<new key> \
+     --dry-run=client -o yaml | kubectl apply -f -
+   ```
+
+3. Revoke the old key once `Registered` is True.
+
+Rotation leaves registered instances running: tagged nodes don't expire, and a revoked auth key doesn't remove the nodes it registered. An instance that registers later, such as a restarted pod, uses the new key. Rotate before the old key expires, or a restarted instance can't register and reports `CredentialsRejected`.
+
+Changing `tags` makes every instance log out and register again with the new tags. The new key must carry them.
+
+## Unlink a tailnet
+
+Delete the `ExternalTailnet`. The reconciler deletes its `EdgeService` and key copy. The instances stop forwarding, log their engines out so the tailnet drops the nodes at once, and delete their attachments and reports. Then delete the key Secret, and revoke the key in the admin console.
+
+## Ports and metrics
+
+| Workload           | Port     | Serves                                                                                                                                                   |
+| ------------------ | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tailnet-provider` | 9190/TCP | `/healthz`, `/readyz` and `/metrics`: `galactic_tailnet_provider_dropped_packets_total`, with the [external mode reasons](external-tailnet.md#data-path) |
+| `tailnet-control`  | 9189/TCP | `/metrics`: `galactic_tailnet_control_*` ([Metrics](tailnet.md#metrics))                                                                                 |
+
+In `galactic_tailnet_provider_dropped_packets_total`, a rising `acl_denied` means the tailnet's policy denies the traffic. A rising `unknown_peer` toward the gVPC means a source isn't a device in the instance's netmap. `not_primary` and `not_forwarding` count packets that reach an instance while it doesn't forward, such as during a failover; a steady rise means the tailnet and core disagree on the primary.
+
+## Limits
+
+- `Routed` mode only. `Translated` mode, for gVPCs that overlap the tailnet range or need a second tailnet, is [#1636](https://github.com/datum-cloud/galactic/issues/1636).
+- Tailscale's service only: `controlURL` accepts `https://controlplane.tailscale.com` alone.
+- No tailnet with network flow logs on.
+- Failover follows Tailscale's route selection, which takes about 15 seconds after the primary leaves ([routing findings](external-tailnet-routing.md#limits-of-tailscales-service)).

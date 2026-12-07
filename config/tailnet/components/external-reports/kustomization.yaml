@@ -4,10 +4,10 @@
 # holds each pod to its own reports (docs/edge/external-tailnet.md,
 # "Instance reports").
 #
-# Nothing includes it yet: the external bundle that will, with the
-# tailnet-external namespace, the tailnet-provider ServiceAccount and the
-# StatefulSet running --mode=external, comes with packaging (#1635). The
-# Role and RoleBinding fail to apply without that namespace.
+# config/tailnet/external includes it, with the tailnet-external namespace,
+# the tailnet-provider ServiceAccount and the StatefulSet running
+# --mode=external. The Role and RoleBinding fail to apply without that
+# namespace.
 #
 # The objects name the provider's namespace, tailnet-external, and its
 # ServiceAccount, tailnet-provider. An overlay that renames either changes
