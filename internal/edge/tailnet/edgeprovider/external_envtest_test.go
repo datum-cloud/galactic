@@ -49,6 +49,7 @@ type externalHarness struct {
 
 	mu      sync.Mutex
 	params  []EngineParams
+	started int // engines that finished starting
 	logouts int
 }
 
@@ -132,6 +133,9 @@ func startExternal(t *testing.T, o externalOptions) *externalHarness {
 			if err != nil {
 				return nil, err
 			}
+			h.mu.Lock()
+			h.started++
+			h.mu.Unlock()
 			return loggingEngine{Engine: e, h: h}, nil
 		},
 		EngineTimeout: 20 * time.Second,
@@ -292,6 +296,13 @@ func TestExternalTagsChange(t *testing.T) {
 			}
 			got, ok := h.tc.Tags(externalHost)
 			return ok && slices.Equal(got, []string{otherTag})
+		})
+		// The report the first engine wrote still says Registered, so wait
+		// for the second engine to finish starting before checking it.
+		h.eventually("the second engine finished starting", func() bool {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return h.started == 2
 		})
 		h.waitReport("the instance registered with the new tag", func(s galacticv1alpha1.ExternalTailnetReportSpec) bool {
 			return s.Registered
