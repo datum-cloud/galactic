@@ -288,6 +288,34 @@ func TestStatusRoute(t *testing.T) {
 	expectReason(t, overlap, condRoute, "AddressOverlap", "et-first")
 }
 
+// TestStatusNoPrimary: RouteAccepted reports NoPrimary while instances have
+// reported and the tailnet made none of them primary, and Pending while one
+// is primary but core has not accepted its claim.
+func TestStatusNoPrimary(t *testing.T) {
+	et := testTailnet()
+	registered := func(primary bool) func(*galacticv1alpha1.ExternalTailnetReportSpec) {
+		return func(s *galacticv1alpha1.ExternalTailnetReportSpec) {
+			s.Registered, s.RoutesApproved, s.Primary = true, true, primary
+		}
+	}
+	none := Status(et, Observed{ServiceUID: svcUID, Reports: reports(
+		report("ei-a", registered(false)), report("ei-b", registered(false)),
+	)})
+	expectReason(t, none, condRoute, galacticv1alpha1.ExternalTailnetReasonNoPrimary, "primary subnet router")
+	expectReason(t, none, condReady, "NotReady", "RouteAccepted is NoPrimary")
+
+	// A report of primary from an instance that is not registered is stale.
+	stale := Status(et, Observed{ServiceUID: svcUID, Reports: reports(
+		report("ei-a", func(s *galacticv1alpha1.ExternalTailnetReportSpec) { s.Primary = true }),
+	)})
+	expectReason(t, stale, condRoute, galacticv1alpha1.ExternalTailnetReasonNoPrimary, "")
+
+	waiting := Status(et, Observed{ServiceUID: svcUID, Reports: reports(
+		report("ei-a", registered(false)), report("ei-b", registered(true)),
+	)})
+	expectReason(t, waiting, condRoute, reasonPending, "")
+}
+
 func TestStatusRefused(t *testing.T) {
 	st := Status(testTailnet(), Observed{Refusal: refuse("PrefixOutsideVPC", "outside")})
 	expectReason(t, st, condReady, "PrefixOutsideVPC", "outside")

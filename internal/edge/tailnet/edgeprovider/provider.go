@@ -12,8 +12,10 @@
 // In hosted mode it serves Tailnets: its engines register with
 // tailnet-control, and it claims the EdgeRoute of each shard assigned to
 // its slot. In external mode it serves ExternalTailnets: its engines join
-// the customer's tailnet with the copied auth key, and it reports each
-// engine's state in an ExternalTailnetReport (external.go).
+// the customer's tailnet with the copied auth key, it claims the EdgeRoute
+// for the tailnet prefix only while the tailnet makes its engine the
+// primary subnet router, and it reports each engine's state in an
+// ExternalTailnetReport (external.go).
 package edgeprovider
 
 import (
@@ -176,7 +178,8 @@ type attachment struct {
 	tun        *datapath.TUN
 	routes     []netip.Prefix
 	// claimed are the shards whose route this attachment claimed, and
-	// held those core accepted.
+	// held those core accepted. In external mode the only one is the
+	// tailnet prefix.
 	claimed map[netip.Prefix]bool
 	held    map[netip.Prefix]bool
 	// ext is the attachment's external mode state.
@@ -360,6 +363,12 @@ func (p *Provider) gateLocked(a *attachment) {
 		a.tun.Table().SetForwarding(false)
 		a.tun.Table().Update(nil, false)
 		clear(a.held)
+		return
+	}
+	if p.cfg.Mode == ModeExternal && !a.held[external.TailnetPrefix] {
+		// An external attachment forwards only while core accepts its
+		// claim on the tailnet prefix route (externalRoute).
+		a.tun.Table().SetForwarding(false)
 		return
 	}
 	a.tun.Table().ForwardUntil(p.lease.Deadline)
@@ -599,7 +608,9 @@ func (p *Provider) serve(ctx context.Context, a *attachment, att *galacticv1alph
 	return nil
 }
 
-// stopEngine stops a's engine, which stops its forwarding first.
+// stopEngine stops a's engine, which stops its forwarding first. In
+// external mode it then releases a's route claim before logging the node
+// out, so the gVPC route never names a node that has left the tailnet.
 func (p *Provider) stopEngine(a *attachment) {
 	p.mu.Lock()
 	e, tun := a.engine, a.tun
@@ -608,6 +619,14 @@ func (p *Provider) stopEngine(a *attachment) {
 	p.mu.Unlock()
 	if tun != nil {
 		tun.Table().SetForwarding(false)
+	}
+	if p.cfg.Mode == ModeExternal {
+		ctx, cancel := context.WithTimeout(context.Background(), logoutTimeout)
+		if err := p.releaseRoutes(ctx, a); err != nil {
+			p.log.Warn("could not release the route claim; it stands until another instance claims the route",
+				"attachment", a.name, "error", err)
+		}
+		cancel()
 	}
 	if lo, ok := e.(loggerOut); ok && p.cfg.Mode == ModeExternal {
 		ctx, cancel := context.WithTimeout(context.Background(), logoutTimeout)
