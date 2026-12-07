@@ -595,6 +595,11 @@ func (p *Provider) serve(ctx context.Context, a *attachment, att *galacticv1alph
 	}
 	tun := datapath.NewTUN(dev, att.Status.PacketDevice, p.cfg.MTU,
 		datapath.NewTable(datapath.Clock(p.cfg.Claims.Clock), p.cfg.DeviceLease))
+	if p.cfg.Mode == ModeExternal {
+		// Check peers, not devices, from the engine's first packet. No
+		// peer forwards until the netmap lists it.
+		tun.Table().SetExternal(datapath.External{Advertised: routes})
+	}
 	ectx, cancel := context.WithTimeout(ctx, p.cfg.EngineTimeout)
 	defer cancel()
 	ep.TUN = tun
@@ -620,6 +625,7 @@ func (p *Provider) stopEngine(a *attachment) {
 	p.mu.Lock()
 	e, tun := a.engine, a.tun
 	a.engine, a.tun, a.programmed, a.routes = nil, nil, "", nil
+	a.ext.aclDenied = 0
 	clear(a.held)
 	p.mu.Unlock()
 	if tun != nil {

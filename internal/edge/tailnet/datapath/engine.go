@@ -7,6 +7,7 @@ package datapath
 import (
 	"context"
 	"errors"
+	"expvar"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -15,11 +16,13 @@ import (
 
 	"tailscale.com/envknob"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/ipn/store/mem"
 	"tailscale.com/logtail"
 	"tailscale.com/tsnet"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+	"tailscale.com/util/usermetric"
 )
 
 // Netmap is what the control server's latest netmap says about the
@@ -43,8 +46,15 @@ type Netmap struct {
 
 // Peer is one peer in a netmap.
 type Peer struct {
-	Key       key.NodePublic
+	Key key.NodePublic
+	// Addresses are the peer's single-address AllowedIPs: on a hosted
+	// tailnet, a device's gVPC /128. On a customer's tailnet they include
+	// any /32 or /128 subnet route the peer serves, so they do not
+	// identify the peer.
 	Addresses []netip.Prefix
+	// TailnetAddresses are the addresses the tailnet's control server
+	// assigned the peer, its own identity on a customer's tailnet.
+	TailnetAddresses []netip.Addr
 	// PrimaryRoutes are the routes the control server has made the peer
 	// the primary router for.
 	PrimaryRoutes []netip.Prefix
@@ -171,8 +181,8 @@ func (e *Engine) SetRoutes(ctx context.Context, routes []netip.Prefix) error {
 
 // Netmap returns the engine's current netmap. A peer's Addresses are its
 // single-address AllowedIPs: for a device, exactly its /128. The client's
-// own address list for a peer keeps only Tailscale-range addresses, so it
-// cannot carry gVPC addresses. PrimaryRoutes, the engine's own and each
+// own address list for a peer, TailnetAddresses, keeps only Tailscale-range
+// addresses, so it cannot carry gVPC addresses. PrimaryRoutes, the engine's own and each
 // peer's, are as the control server last sent them.
 func (e *Engine) Netmap(ctx context.Context) (Netmap, error) {
 	lc, err := e.srv.LocalClient()
@@ -183,6 +193,12 @@ func (e *Engine) Netmap(ctx context.Context) (Netmap, error) {
 	if err != nil {
 		return Netmap{}, err
 	}
+	return NetmapFromStatus(st), nil
+}
+
+// NetmapFromStatus converts the engine's status to a Netmap, as Netmap
+// does.
+func NetmapFromStatus(st *ipnstate.Status) Netmap {
 	var nm Netmap
 	if self := st.Self; self != nil {
 		if self.PrimaryRoutes != nil {
@@ -200,7 +216,7 @@ func (e *Engine) Netmap(ctx context.Context) (Netmap, error) {
 		}
 	}
 	for _, p := range st.Peer {
-		peer := Peer{Key: p.PublicKey}
+		peer := Peer{Key: p.PublicKey, TailnetAddresses: slices.Clone(p.TailscaleIPs)}
 		if p.PrimaryRoutes != nil {
 			peer.PrimaryRoutes = p.PrimaryRoutes.AsSlice()
 		}
@@ -214,7 +230,7 @@ func (e *Engine) Netmap(ctx context.Context) (Netmap, error) {
 		nm.Peers = append(nm.Peers, peer)
 	}
 	slices.SortFunc(nm.Peers, func(a, b Peer) int { return a.Key.Compare(b.Key) })
-	return nm, nil
+	return nm
 }
 
 // InPoll reports whether the engine's map stream is up. The control server
@@ -222,6 +238,18 @@ func (e *Engine) Netmap(ctx context.Context) (Netmap, error) {
 // node.
 func (e *Engine) InPoll() bool {
 	return e.srv.Sys().HealthTracker.Get().GetInPollNetMap()
+}
+
+// ACLDenied returns how many packets from the tailnet the engine's packet
+// filter has dropped since it started because the tailnet's ACL denies
+// them. They never reach the TUN.
+func (e *Engine) ACLDenied() uint64 {
+	v := e.srv.Sys().UserMetricsRegistry().DroppedPacketsInbound().Get(
+		usermetric.DropLabels{Reason: usermetric.ReasonACL})
+	if n, ok := v.(*expvar.Int); ok && n.Value() > 0 {
+		return uint64(n.Value())
+	}
+	return 0
 }
 
 // NodeKey returns the engine's node key.

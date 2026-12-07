@@ -179,7 +179,7 @@ A device's lease is 10 minutes (`--device-lease`). A netmap that newly lists the
 | ------------------------------------------------- | ------- | -------------------- | ------------------------------------------------------------------------------------------------------ |
 | `galactic_tailnet_provider_dropped_packets_total` | counter | `direction`,`reason` | Packets dropped between a device (`to_vpc`) or the VPC (`to_devices`) and the packet device, by reason |
 
-`reason` is one of `not_forwarding`, `malformed`, `unknown_device`, `device_lease_expired` and `destination_not_allowed` (`to_vpc` only).
+`reason` is one of `not_forwarding`, `malformed`, `unknown_device`, `device_lease_expired` and `destination_not_allowed` (`to_vpc` only). An external tailnet's provider uses the [external mode reasons](external-tailnet.md#data-path) instead.
 
 ## Slot listeners
 

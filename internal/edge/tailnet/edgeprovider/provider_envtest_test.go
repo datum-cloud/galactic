@@ -580,15 +580,25 @@ func TestAttachmentsAreSeparate(t *testing.T) {
 		}
 		return n == 1
 	})
-	// Program the second attachment too.
-	for _, typ := range []string{galacticv1alpha1.EdgeAttachmentAdmitted, galacticv1alpha1.EdgeAttachmentProgrammed} {
-		meta.SetStatusCondition(&att.Status.Conditions, metav1.Condition{Type: typ, Status: metav1.ConditionTrue,
-			Reason: testReason, ObservedGeneration: att.Generation})
-	}
-	att.Status.NodeName, att.Status.PacketDevice, att.Status.HostLink = nodeName, "tnl1", "host1"
-	if err := h.c.Status().Update(ctx, &att); err != nil {
-		t.Fatal(err)
-	}
+	// Program the second attachment too. The provider writes its Ready
+	// condition concurrently, so read it fresh and write again on a
+	// conflict, as program does.
+	h.eventually("the second attachment programmed", func() bool {
+		if err := h.c.Get(ctx, client.ObjectKey{Namespace: podNS, Name: name}, &att); err != nil {
+			return false
+		}
+		for _, typ := range []string{galacticv1alpha1.EdgeAttachmentAdmitted,
+			galacticv1alpha1.EdgeAttachmentProgrammed} {
+			meta.SetStatusCondition(&att.Status.Conditions, metav1.Condition{Type: typ,
+				Status: metav1.ConditionTrue, Reason: testReason, ObservedGeneration: att.Generation})
+		}
+		att.Status.NodeName, att.Status.PacketDevice, att.Status.HostLink = nodeName, "tnl1", "host1"
+		err := h.c.Status().Update(ctx, &att)
+		if err != nil && !apierrors.IsConflict(err) {
+			t.Fatal(err)
+		}
+		return err == nil
+	})
 	h.eventually("two engines", func() bool {
 		h.mu.Lock()
 		defer h.mu.Unlock()

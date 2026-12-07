@@ -53,9 +53,8 @@ func NewTUN(dev PacketDevice, name string, mtu int, table *Table) *TUN {
 	}
 	t := &TUN{dev: dev, table: table, name: name, mtu: mtu, events: make(chan tun.Event, 1),
 		dropped: map[string]*atomic.Uint64{}}
-	for _, dir := range []string{directionToVPC, directionToDevices} {
-		for _, r := range []string{dropNotForwarding, dropMalformed, dropUnknownDevice, dropLeaseExpired,
-			dropNotAllowed} {
+	for dir, reasons := range dropReasons {
+		for _, r := range reasons {
 			t.dropped[dir+"/"+r] = new(atomic.Uint64)
 		}
 	}
@@ -66,8 +65,8 @@ func NewTUN(dev PacketDevice, name string, mtu int, table *Table) *TUN {
 // Table returns the table t filters by.
 func (t *TUN) Table() *Table { return t.table }
 
-// Dropped returns how many packets t dropped in direction ("to_vpc" or
-// "to_devices") for reason.
+// Dropped returns how many packets t dropped in direction ("to_vpc", or
+// "to_devices" toward the tailnet) for reason.
 func (t *TUN) Dropped(direction, reason string) uint64 {
 	if c, ok := t.dropped[direction+"/"+reason]; ok {
 		return c.Load()
@@ -90,6 +89,17 @@ func (t *TUN) DroppedTotal(direction string) uint64 {
 func (t *TUN) drop(direction, reason string) {
 	t.dropped[direction+"/"+reason].Add(1)
 	droppedPackets.WithLabelValues(direction, reason).Inc()
+}
+
+// CountACLDenied counts n packets toward the VPC that the engine's own
+// packet filter dropped, as the tailnet's ACL denies them, as acl_denied.
+// They never reach t.
+func (t *TUN) CountACLDenied(n uint64) {
+	if n == 0 {
+		return
+	}
+	t.dropped[directionToVPC+"/"+dropACLDenied].Add(n)
+	droppedPackets.WithLabelValues(directionToVPC, dropACLDenied).Add(float64(n))
 }
 
 // File implements tun.Device. There is no file to hand out: the engine

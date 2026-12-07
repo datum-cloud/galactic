@@ -58,6 +58,11 @@ type externalState struct {
 	// failing start does not register with the tailnet every pass.
 	failures  int
 	nextStart time.Time
+	// aclDenied is the running engine's count of ACL denials already
+	// added to the TUN's acl_denied. Only the reconcile loop reads and
+	// writes it, as stopEngine runs there and in shutdown after the loop
+	// has stopped, so it needs no lock.
+	aclDenied uint64
 	// reported is the report spec last written, at reportedAt; nil before
 	// the first.
 	reported   *galacticv1alpha1.ExternalTailnetReportSpec
@@ -94,8 +99,8 @@ func externalHostname(vpc string, slot int) string {
 // reconcileExternal serves one ExternalTailnet EdgeService: it checks the
 // ExternalTailnet is the service's owner, reads the auth key copy, starts
 // the engine on the programmed attachment, keeps the tailnet prefix route
-// on the tailnet's primary subnet router (externalRoute) and reports the
-// engine's state. The engine's table admits no device.
+// on the tailnet's primary subnet router (externalRoute), sets what the
+// engine's table forwards (reconcilePeers) and reports the engine's state.
 //
 // Stopping an external engine releases its route claim and logs its node
 // out of the customer's tailnet, so only a decisive answer stops it: the
@@ -194,7 +199,78 @@ func (p *Provider) reconcileExternal(ctx context.Context, a *attachment, ownerUI
 			a.ext.startedKey, a.ext.startedTags, a.ext.failures = digest, tags, 0
 		}
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return p.reconcilePeers(ctx, a)
+}
+
+// aclCounter is an engine that counts the packets its own filter drops
+// because the tailnet's ACL denies them.
+type aclCounter interface {
+	ACLDenied() uint64
+}
+
+// reconcilePeers sets what a's table forwards from its engine's netmap,
+// and adds the engine's new ACL denials to the TUN's drops. It runs once
+// per reconcile, so a peer that leaves the netmap stops forwarding within
+// one Tick. A withdrawn prefix stops at once, even when the netmap cannot
+// be read; a new one waits for a netmap.
+func (p *Provider) reconcilePeers(ctx context.Context, a *attachment) error {
+	p.mu.Lock()
+	engine, tun, routes := a.engine, a.tun, slices.Clone(a.routes)
+	p.mu.Unlock()
+	if engine == nil || tun == nil {
+		return nil
+	}
+	// Withdraw any prefix the engine no longer advertises now, so a failed
+	// netmap read below cannot keep it forwarding.
+	tun.Table().NarrowAdvertised(routes)
+	if c, ok := engine.(aclCounter); ok {
+		if n := c.ACLDenied(); n > a.ext.aclDenied {
+			tun.CountACLDenied(n - a.ext.aclDenied)
+			a.ext.aclDenied = n
+		}
+	}
+	nm, err := engine.Netmap(ctx)
+	if err != nil {
+		return fmt.Errorf("read netmap: %w", err)
+	}
+	p.applyPeers(a, nm)
+	return nil
+}
+
+// applyPeers sets what a's table forwards from the netmap nm its engine
+// returned.
+func (p *Provider) applyPeers(a *attachment, nm datapath.Netmap) {
+	p.mu.Lock()
+	engine, tun, routes := a.engine, a.tun, slices.Clone(a.routes)
+	p.mu.Unlock()
+	if engine == nil || tun == nil {
+		return
+	}
+	tun.Table().SetExternal(externalPeers(nm, routes, engine.InPoll(), tun.Table()))
+}
+
+// externalPeers is what an external engine's table forwards by, given its
+// netmap nm and the advertised routes. A peer forwards from the IPv6
+// address the tailnet assigned it, never from a /128 route in its
+// AllowedIPs, which another node's subnet route can be. The
+// instance holds the route while the netmap makes the engine primary for
+// every advertised prefix. While the map stream is down, live is false
+// and no peer is admitted that table does not already forward for, so a
+// stale netmap never adds one.
+func externalPeers(nm datapath.Netmap, routes []netip.Prefix, live bool, table *datapath.Table) datapath.External {
+	x := datapath.External{Advertised: routes, Primary: containsAll(nm.PrimaryRoutes, routes)}
+	for _, peer := range nm.Peers {
+		for _, addr := range peer.TailnetAddresses {
+			if !addr.Is6() || addr.Is4In6() || (!live && !table.HasPeer(addr)) {
+				continue
+			}
+			x.Peers = append(x.Peers, addr)
+		}
+	}
+	return x
 }
 
 // externalRoute keeps a's claim on the EdgeRoute for the tailnet prefix in
@@ -213,7 +289,7 @@ func (p *Provider) externalRoute(ctx context.Context, a *attachment) {
 	if l == nil {
 		return
 	}
-	if !p.primary(ctx, a) {
+	if _, ok := p.primary(ctx, a); !ok {
 		p.dropRoute(ctx, a, *l)
 		return
 	}
@@ -245,7 +321,8 @@ func (p *Provider) dropRoute(ctx context.Context, a *attachment, l claim.Lease) 
 // externalRoute, so a lease renewal never extends forwarding on a claim
 // the instance should have released. An attachment still primary keeps
 // its gate: core moves the route only after fencing this instance's
-// lease, which closes the gate.
+// lease, which closes the gate. It takes its peers from the same netmap,
+// so a peer that left stops forwarding while discovery fails.
 func (p *Provider) dropLostPrimaries(ctx context.Context) {
 	l := p.currentLease()
 	if l == nil {
@@ -260,9 +337,15 @@ func (p *Provider) dropLostPrimaries(ctx context.Context) {
 	}
 	p.mu.Unlock()
 	for _, a := range running {
-		if !p.primary(ctx, a) {
+		nm, ok := p.primary(ctx, a)
+		if !ok {
 			p.dropRoute(ctx, a, *l)
+			continue
 		}
+		// Still primary, so it keeps forwarding: apply the same netmap's
+		// peers, so a peer that left stops within one Tick even while
+		// discovery fails.
+		p.applyPeers(a, nm)
 	}
 }
 
@@ -289,16 +372,20 @@ func (p *Provider) setHeld(a *attachment, l claim.Lease, held bool) {
 // shows it the primary subnet router for every prefix it advertises. While
 // the map stream is down the netmap may be stale, so it reports false: the
 // instance releases its claim and claims again, at the next epoch, once
-// the stream is back and still shows it primary.
-func (p *Provider) primary(ctx context.Context, a *attachment) bool {
+// the stream is back and still shows it primary. It returns the netmap it
+// read, so the caller can apply the same snapshot's peers.
+func (p *Provider) primary(ctx context.Context, a *attachment) (datapath.Netmap, bool) {
 	p.mu.Lock()
 	engine, routes := a.engine, slices.Clone(a.routes)
 	p.mu.Unlock()
 	if engine == nil || !engine.InPoll() {
-		return false
+		return datapath.Netmap{}, false
 	}
 	nm, err := engine.Netmap(ctx)
-	return err == nil && nm.NodeID != "" && containsAll(nm.PrimaryRoutes, routes)
+	if err != nil {
+		return datapath.Netmap{}, false
+	}
+	return nm, nm.NodeID != "" && containsAll(nm.PrimaryRoutes, routes)
 }
 
 // registrationDigest identifies a registration attempt: the key's digest

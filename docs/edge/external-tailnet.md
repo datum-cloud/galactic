@@ -112,8 +112,6 @@ None of these is reported as a rejection.
 
 When an engine stops for any reason, such as the service or its attachment going away, a tag change or the pod shutting down, the instance stops forwarding, releases its route claim, and then logs the engine out before closing it, so the tailnet drops the node at once. On shutdown it then deletes its attachment and report.
 
-The engine's table admits no device yet. The data path ([#1633](https://github.com/datum-cloud/galactic/issues/1633)) adds that.
-
 ## Route on the primary
 
 Each instance advertises the same gVPC prefixes, and the tailnet sends their traffic to one of them, its primary subnet router. So the gVPC's route for the tailnet prefix must point at that instance. On every pass, an instance:
@@ -125,6 +123,35 @@ Each instance advertises the same gVPC prefixes, and the tailnet sends their tra
 If an instance stops renewing its lease, its gate closes at the lease deadline even when its netmap still shows it primary. Core then fences the lease and accepts the next primary's claim. If the tailnet moves the primary while two instances' netmaps disagree, both can claim in turn until the netmaps agree. Each claim stops the other's forwarding until core accepts it, so at most one instance forwards at a time.
 
 `tailnet-control` reports the accepted holder as the instance's `routeHolder` and `RouteAccepted`.
+
+## Data path
+
+The engine is a subnet router for the gVPC. Packets pass between the engine and the attachment's packet device through the filtering TUN, and neither address is rewritten. The tailnet's ACL applies first: the engine's own packet filter drops a packet the ACL denies before the TUN sees it. Then the TUN checks each packet against the engine's netmap, which the instance reads on every reconcile.
+
+Toward the gVPC, a packet forwards only while:
+
+- the instance holds its lease, and core accepts its claim on the tailnet prefix route ([route on the primary](#route-on-the-primary));
+- the netmap makes the engine primary for every advertised prefix;
+- its source is an IPv6 address the tailnet assigned to a peer in the current netmap. A `/128` subnet route a node serves is not its address, so it doesn't count, even inside Tailscale's range;
+- its destination is in the `advertisedPrefixes`.
+
+Toward the tailnet, a packet forwards only while the lease and the route claim hold, its destination is such a peer and its source is in the `advertisedPrefixes`.
+
+The instance rereads the netmap on every reconcile, once a second by default (`Tick`). A peer that leaves the netmap stops at the next reconcile, even one that can't list the `EdgeService`s, and the engine's ACL denials are counted then too. A prefix removed from the `advertisedPrefixes` stops forwarding at the next reconcile even if the netmap can't be read then. A prefix added waits for a netmap. Peers have no lease of their own: the instance lease bounds them all. While the engine's map stream is down, the instance admits no peer it doesn't already forward for, and it releases the route claim, which stops forwarding until the stream is back.
+
+Every dropped packet is counted in `galactic_tailnet_provider_dropped_packets_total`, labelled `to_vpc` toward the gVPC and `to_devices` toward the tailnet:
+
+| `reason`                  | Direction    | Dropped because                                                                      |
+| ------------------------- | ------------ | ------------------------------------------------------------------------------------ |
+| `not_forwarding`          | both         | the lease has lapsed, core doesn't accept the route claim, or the engine is stopping |
+| `malformed`               | both         | the packet isn't IPv6                                                                |
+| `not_primary`             | `to_vpc`     | the engine isn't primary for every advertised prefix                                 |
+| `unknown_peer`            | both         | the tailnet address is no peer in the current netmap                                 |
+| `destination_not_allowed` | `to_vpc`     | the destination is outside the `advertisedPrefixes`                                  |
+| `source_not_advertised`   | `to_devices` | the gVPC source is outside the `advertisedPrefixes`                                  |
+| `acl_denied`              | `to_vpc`     | the engine's filter dropped it under the tailnet's ACL                               |
+
+[`external_table_test.go`](../../internal/edge/tailnet/datapath/external_table_test.go) and [`external_peers_test.go`](../../internal/edge/tailnet/edgeprovider/external_peers_test.go) feed packets through the TUN with a fake netmap and clock. `TestExternalSubnetRouting` and `TestExternalACLDenied` in [`external_test.go`](../../internal/edge/tailnet/datapath/external_test.go) run real engines against `testcontrol`.
 
 ## Instance reports
 

@@ -83,6 +83,6 @@ Each engine's filtering TUN admits the peer's tailnet `/128` to the gVPC prefix,
 
 - Tailscale's real control server: its approval flow, its failover timing, and the text of its refusals.
 - Device approval. `testcontrol` doesn't tie machine authorization to the key, so the tests don't show a pre-approved key skipping it.
-- The tailnet ACL, which the tests leave open; #1633 covers ACL denials.
+- The tailnet ACL, which these tests leave open. `TestExternalACLDenied` covers ACL denials ([data path](external-tailnet.md#data-path)).
 - Removal of ephemeral nodes. `testcontrol` keeps a stopped node.
 - Client versions other than v1.102.5.
