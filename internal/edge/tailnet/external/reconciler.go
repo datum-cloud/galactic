@@ -50,8 +50,9 @@ type Reconciler struct {
 }
 
 // SetupWithManager registers the reconciler with mgr. Besides its own
-// objects it watches the gVPCs, the source Secrets (metadata only), and the
-// provider's reports, attachments, routes and Translated links' peers.
+// objects it watches the gVPCs and their VPCAttachments, the source Secrets
+// (metadata only), and the provider's reports, attachments, routes and
+// Translated links' peers.
 func (r *Reconciler) SetupWithManager(mgr manager.Manager) error {
 	if r.Provider == "" || r.ProviderNamespace == "" {
 		return errors.New("external tailnet reconciler needs a provider and its namespace")
@@ -64,6 +65,7 @@ func (r *Reconciler) SetupWithManager(mgr manager.Manager) error {
 		For(&galacticv1alpha1.ExternalTailnet{}, builder.WithPredicates(tailnetChanged())).
 		Owns(&galacticv1alpha1.EdgeService{}).
 		Watches(&cloudv1alpha1.VPC{}, handler.EnqueueRequestsFromMapFunc(r.forVPC)).
+		Watches(&cloudv1alpha1.VPCAttachment{}, handler.EnqueueRequestsFromMapFunc(r.forVPCAttachment)).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.forSecret), builder.OnlyMetadata).
 		Watches(&galacticv1alpha1.ExternalTailnetReport{}, handler.EnqueueRequestsFromMapFunc(r.forReport),
 			builder.WithPredicates(inProvider)).
@@ -521,6 +523,18 @@ func (r *Reconciler) list(ctx context.Context, namespace string,
 func (r *Reconciler) forVPC(ctx context.Context, o client.Object) []reconcile.Request {
 	return r.list(ctx, o.GetNamespace(), func(et *galacticv1alpha1.ExternalTailnet) bool {
 		return et.Spec.VPCRef.Name == o.GetName()
+	})
+}
+
+// forVPCAttachment maps a VPCAttachment to the Translated links on its
+// gVPC, whose AddressOverlap refusal its pod subnet can cause or clear.
+func (r *Reconciler) forVPCAttachment(ctx context.Context, o client.Object) []reconcile.Request {
+	va, ok := o.(*cloudv1alpha1.VPCAttachment)
+	if !ok {
+		return nil
+	}
+	return r.list(ctx, va.Namespace, func(et *galacticv1alpha1.ExternalTailnet) bool {
+		return Translated(et) && et.Spec.VPCRef.Name == va.Spec.VPC.Name
 	})
 }
 

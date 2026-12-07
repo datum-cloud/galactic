@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -209,4 +210,41 @@ func TestTranslatedRefusesTailnetSubnet(t *testing.T) {
 	if _, ok := f.service(et); ok {
 		t.Error("an EdgeService was issued for a gVPC with a subnet inside the tailnet prefix")
 	}
+}
+
+// TestTranslatedRecoversFromWorkloadSubnet: a Translated link refused for a
+// workload subnet inside the tailnet prefix is served once the subnet's
+// VPCAttachment goes. The manager runs the reconciler; no test code calls
+// Reconcile, so the attachment's deletion itself must reach the link.
+func TestTranslatedRecoversFromWorkloadSubnet(t *testing.T) {
+	f := newFixture(t)
+	f.startManager()
+	f.newKey()
+	va := &cloudv1alpha1.VPCAttachment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: f.ns, Name: "workload"},
+		Spec: cloudv1alpha1.VPCAttachmentSpec{
+			VPC:       cloudv1alpha1.VPCRef{Name: f.vpc.Name},
+			Interface: cloudv1alpha1.VPCAttachmentInterface{Name: "eth0"},
+		},
+	}
+	f.create(va)
+	va.Status.PodSubnet = "fd7a:115c:a1e0:5::/64"
+	if err := f.c.Status().Update(f.ctx, va); err != nil {
+		t.Fatal(err)
+	}
+	et := f.newTranslated("translated", f.vpc)
+	eventually(t, "AddressOverlap refusal", func() bool {
+		c := meta.FindStatusCondition(f.tailnet(et).Status.Conditions, galacticv1alpha1.ExternalTailnetReady)
+		return c != nil && c.Reason == galacticv1alpha1.ExternalTailnetReasonAddressOverlap
+	})
+	if _, ok := f.service(et); ok {
+		t.Fatal("an EdgeService was issued while a workload subnet is inside the tailnet prefix")
+	}
+	if err := f.c.Delete(f.ctx, va); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "EdgeService after the workload subnet went", func() bool {
+		_, ok := f.service(et)
+		return ok
+	})
 }
