@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -60,7 +61,7 @@ func (r *Reconciler) SetupWithManager(mgr manager.Manager) error {
 	})
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("external-tailnet").
-		For(&galacticv1alpha1.ExternalTailnet{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		For(&galacticv1alpha1.ExternalTailnet{}, builder.WithPredicates(tailnetChanged())).
 		Owns(&galacticv1alpha1.EdgeService{}).
 		Watches(&cloudv1alpha1.VPC{}, handler.EnqueueRequestsFromMapFunc(r.forVPC)).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.forSecret), builder.OnlyMetadata).
@@ -71,6 +72,18 @@ func (r *Reconciler) SetupWithManager(mgr manager.Manager) error {
 		Watches(&galacticv1alpha1.EdgeRoute{}, handler.EnqueueRequestsFromMapFunc(r.forRoute),
 			builder.WithPredicates(inProvider)).
 		Complete(r)
+}
+
+// tailnetChanged admits an ExternalTailnet event when its spec changed or
+// it is being deleted. The deletion is admitted explicitly, not left to the
+// API server raising generation when it sets the deletion timestamp.
+func tailnetChanged() predicate.Predicate {
+	deleting := predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return e.ObjectNew.GetDeletionTimestamp() != nil
+		},
+	}
+	return predicate.Or(predicate.GenerationChangedPredicate{}, deleting)
 }
 
 // Reconcile implements reconcile.Reconciler.
@@ -100,36 +113,21 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 // serve brings et's EdgeService and key copy in line with its spec, and
 // returns what it saw of the link.
 func (r *Reconciler) serve(ctx context.Context, et *galacticv1alpha1.ExternalTailnet) (Observed, error) {
-	var vpc cloudv1alpha1.VPC
-	err := r.Client.Get(ctx, types.NamespacedName{Namespace: et.Namespace, Name: et.Spec.VPCRef.Name}, &vpc)
-	switch {
-	case apierrors.IsNotFound(err):
-		return Observed{Refusal: refuse(galacticv1alpha1.ExternalTailnetReasonVPCNotFound,
-			"VPC %s does not exist", et.Spec.VPCRef.Name)}, nil
-	case err != nil:
+	vpc, networks, ref, err := r.checkVPC(ctx, et)
+	if err != nil {
 		return Observed{}, err
-	case string(vpc.UID) != et.Spec.VPCRef.UID:
-		return Observed{Refusal: refuse(galacticv1alpha1.ExternalTailnetReasonVPCNotFound,
-			"VPC %s has UID %s, not %s", vpc.Name, vpc.UID, et.Spec.VPCRef.UID)}, nil
 	}
-	networks := IPv6Networks(&vpc)
-	if len(networks) == 0 {
-		return Observed{Refusal: refuse(galacticv1alpha1.ExternalTailnetReasonVPCNotFound,
-			"VPC %s has no IPv6 network", vpc.Name)}, nil
-	}
-	if ref := CheckPrefixes(et, networks); ref != nil {
+	if ref != nil {
 		// A link refused after it was served stops being served: its
-		// provider instances would otherwise advertise a prefix the gVPC
-		// does not hold. Its key copy goes too.
-		if err := r.deleteService(ctx, et); err != nil {
-			return Observed{}, err
-		}
-		if err := r.deleteKeyCopy(ctx, et); err != nil {
+		// provider instances would otherwise keep a grant into a gVPC that
+		// is gone or does not hold what they advertise. Its key copy goes
+		// too.
+		if err := r.withdraw(ctx, et); err != nil {
 			return Observed{}, err
 		}
 		return Observed{Refusal: ref}, nil
 	}
-	svc, ref, err := r.ensureService(ctx, et, &vpc, networks[0])
+	svc, ref, err := r.ensureService(ctx, et, vpc, networks[0])
 	if err != nil || ref != nil {
 		return Observed{Refusal: ref}, err
 	}
@@ -138,6 +136,44 @@ func (r *Reconciler) serve(ctx context.Context, et *galacticv1alpha1.ExternalTai
 		return Observed{}, err
 	}
 	return obs, r.observe(ctx, et, svc, &obs)
+}
+
+// checkVPC reads et's gVPC and its IPv6 networks. It returns a refusal when
+// the gVPC definitively cannot serve et: it does not exist, has another UID,
+// has no IPv6 network, or does not hold every advertised prefix. A failed
+// read is returned as an error, never as a refusal, so a transient failure
+// withdraws nothing.
+func (r *Reconciler) checkVPC(ctx context.Context, et *galacticv1alpha1.ExternalTailnet) (
+	*cloudv1alpha1.VPC, []netip.Prefix, *Refusal, error) {
+	var vpc cloudv1alpha1.VPC
+	err := r.Client.Get(ctx, types.NamespacedName{Namespace: et.Namespace, Name: et.Spec.VPCRef.Name}, &vpc)
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil, nil, refuse(galacticv1alpha1.ExternalTailnetReasonVPCNotFound,
+			"VPC %s does not exist", et.Spec.VPCRef.Name), nil
+	case err != nil:
+		return nil, nil, nil, err
+	case string(vpc.UID) != et.Spec.VPCRef.UID:
+		return nil, nil, refuse(galacticv1alpha1.ExternalTailnetReasonVPCNotFound,
+			"VPC %s has UID %s, not %s", vpc.Name, vpc.UID, et.Spec.VPCRef.UID), nil
+	}
+	networks := IPv6Networks(&vpc)
+	if len(networks) == 0 {
+		return nil, nil, refuse(galacticv1alpha1.ExternalTailnetReasonVPCNotFound,
+			"VPC %s has no IPv6 network", vpc.Name), nil
+	}
+	if ref := CheckPrefixes(et, networks); ref != nil {
+		return nil, nil, ref, nil
+	}
+	return &vpc, networks, nil, nil
+}
+
+// withdraw deletes et's EdgeService and key copy, each only if it is et's.
+func (r *Reconciler) withdraw(ctx context.Context, et *galacticv1alpha1.ExternalTailnet) error {
+	if err := r.deleteService(ctx, et); err != nil {
+		return err
+	}
+	return r.deleteKeyCopy(ctx, et)
 }
 
 // ensureService creates or updates et's EdgeService. It refuses the link
@@ -322,10 +358,7 @@ func (r *Reconciler) finalize(ctx context.Context, et *galacticv1alpha1.External
 	if !controllerutil.ContainsFinalizer(et, Finalizer) {
 		return nil
 	}
-	if err := r.deleteService(ctx, et); err != nil {
-		return err
-	}
-	if err := r.deleteKeyCopy(ctx, et); err != nil {
+	if err := r.withdraw(ctx, et); err != nil {
 		return err
 	}
 	base := et.DeepCopy()

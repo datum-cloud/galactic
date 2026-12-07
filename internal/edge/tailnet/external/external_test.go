@@ -11,6 +11,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/admission"
@@ -306,5 +307,30 @@ func TestStatusKeepsTransitionTimes(t *testing.T) {
 	again.Status = first
 	if c := condition(t, Status(again, Observed{ServiceUID: svcUID}), condReady); !c.LastTransitionTime.Equal(&old) {
 		t.Errorf("transition time moved: %v", c.LastTransitionTime)
+	}
+}
+
+// TestTailnetChanged covers the events that reach the reconciler: a spec
+// change, and deletion even when generation is unchanged.
+func TestTailnetChanged(t *testing.T) {
+	old := &galacticv1alpha1.ExternalTailnet{ObjectMeta: metav1.ObjectMeta{Name: "office", Generation: 1}}
+	now := metav1.Now()
+	cases := []struct {
+		name   string
+		mutate func(*galacticv1alpha1.ExternalTailnet)
+		want   bool
+	}{
+		{"status only", func(et *galacticv1alpha1.ExternalTailnet) { et.ResourceVersion = "2" }, false},
+		{"spec change", func(et *galacticv1alpha1.ExternalTailnet) { et.Generation = 2 }, true},
+		{"deleting", func(et *galacticv1alpha1.ExternalTailnet) { et.DeletionTimestamp = &now }, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			next := old.DeepCopy()
+			tc.mutate(next)
+			if got := tailnetChanged().Update(event.UpdateEvent{ObjectOld: old, ObjectNew: next}); got != tc.want {
+				t.Fatalf("Update admitted = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

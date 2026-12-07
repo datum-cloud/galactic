@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	corev1 "k8s.io/api/core/v1"
@@ -24,7 +25,9 @@ import (
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
@@ -315,6 +318,102 @@ func TestPrefixOutsideVPC(t *testing.T) {
 	if c.Status != metav1.ConditionFalse || c.Reason != galacticv1alpha1.ExternalTailnetReasonPrefixOutsideVPC ||
 		!strings.Contains(c.Message, "2001:db8:999::/64") {
 		t.Fatalf("Ready is %+v", c)
+	}
+}
+
+// TestVPCGone covers a served ExternalTailnet whose gVPC is deleted: the
+// reconciler withdraws its EdgeService and key copy.
+func TestVPCGone(t *testing.T) {
+	f := newFixture(t)
+	f.newKey()
+	et := f.newTailnet("office")
+	f.reconcile(et)
+	if _, ok := f.service(et); !ok {
+		t.Fatal("no EdgeService for a valid ExternalTailnet")
+	}
+	if _, ok := f.keyCopy(et); !ok {
+		t.Fatal("no key copy for a valid ExternalTailnet")
+	}
+
+	if err := f.c.Delete(f.ctx, f.vpc); err != nil {
+		t.Fatal(err)
+	}
+	f.reconcile(et)
+	if _, ok := f.service(et); ok {
+		t.Fatal("kept the EdgeService after its gVPC was deleted")
+	}
+	if _, ok := f.keyCopy(et); ok {
+		t.Fatal("kept the key copy after its gVPC was deleted")
+	}
+	c := f.condition(et, galacticv1alpha1.ExternalTailnetReady)
+	if c.Status != metav1.ConditionFalse || c.Reason != galacticv1alpha1.ExternalTailnetReasonVPCNotFound {
+		t.Fatalf("Ready is %+v", c)
+	}
+}
+
+// TestDeletionByController covers deletion through a running controller:
+// no test code calls Reconcile, so the deletion event itself must reach
+// the reconciler.
+func TestDeletionByController(t *testing.T) {
+	f := newFixture(t)
+	f.startManager()
+	f.newKey()
+	et := f.newTailnet("office")
+
+	var uid types.UID
+	eventually(t, "EdgeService and key copy", func() bool {
+		_, svc := f.service(et)
+		_, cp := f.keyCopy(et)
+		uid = f.tailnet(et).UID
+		return svc && cp
+	})
+	if err := f.c.Delete(f.ctx, f.tailnet(et)); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "ExternalTailnet, EdgeService and key copy deleted", func() bool {
+		_, svc := f.service(et)
+		cp := f.get(types.NamespacedName{Namespace: f.provNS, Name: KeyCopyName(uid)}, &corev1.Secret{})
+		live := f.get(client.ObjectKeyFromObject(et), &galacticv1alpha1.ExternalTailnet{})
+		return !svc && !cp && !live
+	})
+}
+
+// startManager runs f's reconciler in a manager until the test ends.
+func (f *fixture) startManager() {
+	f.t.Helper()
+	mgr, err := ctrl.NewManager(testCfg, ctrl.Options{
+		Scheme:                 f.c.Scheme(),
+		Metrics:                metricsserver.Options{BindAddress: "0"},
+		HealthProbeBindAddress: "0",
+		Controller:             config.Controller{SkipNameValidation: new(true)},
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	r := &Reconciler{Client: f.c, Reader: mgr.GetClient(), Provider: testProvider, ProviderNamespace: f.provNS}
+	if err := r.SetupWithManager(mgr); err != nil {
+		f.t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(f.ctx)
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	f.t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			f.t.Errorf("manager: %v", err)
+		}
+	})
+}
+
+// eventually polls cond until it holds or the wait runs out.
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }
 
