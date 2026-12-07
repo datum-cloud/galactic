@@ -4,7 +4,7 @@ An external tailnet links one gVPC to a tailnet the customer already runs on Tai
 
 Datum controls neither the tailnet's control server nor its devices. `tailnet-provider` in external mode joins the tailnet as ephemeral, tagged subnet routers, one per provider instance, and attaches to the gVPC through the [Edge provider contract](provider-contract.md) with `PacketAccess` and `PrefixReachability`. External mode reuses the hosted [Tailnet](tailnet.md) engine and changes neither Edge core nor the contract.
 
-Status: the `ExternalTailnet` and `ExternalTailnetReport` APIs exist (`api/v1alpha1/externaltailnet_types.go`, `api/v1alpha1/externaltailnetreport_types.go`), and so does the [reconciler](#reconciler) (`internal/edge/tailnet/external`). So does [provider registration](#provider-in-external-mode) (`tailnet-provider --mode=external`, `internal/edge/tailnet/edgeprovider/external.go`). The data path, HA, packaging and `Translated` mode follow in epic [#1628](https://github.com/datum-cloud/galactic/issues/1628). This page is the design they implement.
+Status: the `ExternalTailnet` and `ExternalTailnetReport` APIs exist (`api/v1alpha1/externaltailnet_types.go`, `api/v1alpha1/externaltailnetreport_types.go`), and so does the [reconciler](#reconciler) (`internal/edge/tailnet/external`). So do [provider registration](#provider-in-external-mode) (`tailnet-provider --mode=external`, `internal/edge/tailnet/edgeprovider/external.go`) and [the route on the primary](#route-on-the-primary). The data path, packaging and `Translated` mode follow in epic [#1628](https://github.com/datum-cloud/galactic/issues/1628). This page is the design they implement.
 
 ## Resources and writers
 
@@ -48,10 +48,10 @@ The reconciler writes the status through the status subresource, so a spec write
 | ---------------- | ------------------------------------------------------------------------ | ----------------------------------------------------------------- |
 | `Registered`     | at least one instance is a node of the tailnet                           | `Registered`, `Pending`, `CredentialsRejected`, `AuthKeyNotFound` |
 | `RoutesApproved` | the tailnet approved every advertised prefix for a registered instance   | `Approved`, `Pending`, `NotApproved`                              |
-| `RouteAccepted`  | Edge core accepted an instance's claim on the tailnet prefix `EdgeRoute` | `Accepted`, `Pending`, `AddressOverlap`                           |
+| `RouteAccepted`  | Edge core accepted an instance's claim on the tailnet prefix `EdgeRoute` | `Accepted`, `Pending`, `NoPrimary`, `AddressOverlap`              |
 | `Ready`          | the other three are True                                                 | `Ready`, `NotReady`                                               |
 
-`CredentialsRejected` means the tailnet refused the auth key because it expired, was revoked or lacks the tags. `AddressOverlap` means core refused the route with `PrefixConflict`; its message names the conflicting route.
+`CredentialsRejected` means the tailnet refused the auth key because it expired, was revoked or lacks the tags. `NoPrimary` means instances have reported and the tailnet made none of them the primary subnet router for every advertised prefix. `AddressOverlap` means core refused the route with `PrefixConflict`; its message names the conflicting route.
 
 When the reconciler refuses the link, `Ready` is False with the refusal's reason, and the other three conditions are `Pending`:
 
@@ -110,9 +110,21 @@ When the tailnet refuses the key, the instance reports `CredentialsRejected` and
 
 None of these is reported as a rejection.
 
-When the service or its attachment goes away, or the pod shuts down, the instance logs the engine out before closing it, so the tailnet drops the node at once. It then deletes its attachment and report.
+When an engine stops for any reason, such as the service or its attachment going away, a tag change or the pod shutting down, the instance stops forwarding, releases its route claim, and then logs the engine out before closing it, so the tailnet drops the node at once. On shutdown it then deletes its attachment and report.
 
-External mode doesn't forward yet: the engine's table admits no device, and the instance claims no route. The data path ([#1633](https://github.com/datum-cloud/galactic/issues/1633)) and the primary's route claim ([#1634](https://github.com/datum-cloud/galactic/issues/1634)) add those.
+The engine's table admits no device yet. The data path ([#1633](https://github.com/datum-cloud/galactic/issues/1633)) adds that.
+
+## Route on the primary
+
+Each instance advertises the same gVPC prefixes, and the tailnet sends their traffic to one of them, its primary subnet router. So the gVPC's route for the tailnet prefix must point at that instance. On every pass, an instance:
+
+1. Claims the `EdgeRoute` for `fd7a:115c:a1e0::/48` while it holds its lease and its netmap shows it primary for every advertised prefix. It uses the [provider contract](provider-contract.md)'s claim helpers, so a claim over another holder or a released claim takes the next epoch. A standby, or an instance primary for only some prefixes, writes no claim.
+2. Forwards only while core accepts its claim, and never past its lease deadline.
+3. When its netmap stops showing it primary, stops forwarding first, then releases the claim.
+
+If an instance stops renewing its lease, its gate closes at the lease deadline even when its netmap still shows it primary. Core then fences the lease and accepts the next primary's claim. If the tailnet moves the primary while two instances' netmaps disagree, both can claim in turn until the netmaps agree. Each claim stops the other's forwarding until core accepts it, so at most one instance forwards at a time.
+
+`tailnet-control` reports the accepted holder as the instance's `routeHolder` and `RouteAccepted`.
 
 ## Instance reports
 

@@ -73,6 +73,10 @@ const (
 	ExternalTailnetReasonNotApproved = "NotApproved"
 	// ExternalTailnetReasonAccepted: RouteAccepted is True.
 	ExternalTailnetReasonAccepted = "Accepted"
+	// ExternalTailnetReasonNoPrimary: instances have reported, and the
+	// tailnet has made none of them the primary subnet router for every
+	// advertised prefix, so none claims the tailnet prefix route.
+	ExternalTailnetReasonNoPrimary = "NoPrimary"
 	// ExternalTailnetReasonAddressOverlap: Edge core refused the route with
 	// PrefixConflict, because another route in the gVPC overlaps the
 	// tailnet prefix. The message names the conflicting route.
