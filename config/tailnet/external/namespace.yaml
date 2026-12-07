@@ -1,0 +1,7 @@
+# The external provider's own namespace. tailnet-control copies each
+# ExternalTailnet's auth key here, so the key copies are the only Secrets
+# the provider pods can read.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tailnet-external

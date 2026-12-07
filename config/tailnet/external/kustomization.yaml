@@ -1,0 +1,34 @@
+# The tailnet provider in external mode: it links gVPCs to tailnets that
+# customers run on Tailscale's service (docs/edge/external-tailnet.md).
+# Safe to apply as-is in a cell that runs Galactic Edge: it needs no
+# certificate, key or address, since each ExternalTailnet names its control
+# server and the engines dial out.
+#
+# It holds the tailnet-external namespace, the tailnet-provider
+# ServiceAccount, the provider StatefulSet running --mode=external, its
+# governing Service, the EdgeProvider registration, and
+# components/external-reports: the provider's reads, its report writes and
+# the admission policy holding each pod to its own reports.
+#
+# Deliberately NOT included: approval/, the operator's approval of the
+# provider, so that applying the registration never approves it. Include it
+# beside this directory in the cell's overlay.
+#
+# Nothing serves until tailnet-control runs the ExternalTailnet reconciler:
+# add components/external-control to the overlay that deploys config/tailnet
+# and config/tailnet/control (docs/edge/external-tailnet-operations.md). It
+# also widens their tailnet-control-writes policy to admit this provider;
+# without it the hosted policy refuses the provider's EdgeServices.
+#
+# The objects name their namespace, tailnet-external, and the provider,
+# tailnet-external. An overlay that sets namespace: or renames either breaks
+# components/external-reports and components/external-control, whose RBAC
+# and policy patch fix both names.
+resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - edgeprovider.yaml
+  - statefulset.yaml
+  - service.yaml
+components:
+  - ../components/external-reports

@@ -4,7 +4,7 @@ An external tailnet links one gVPC to a tailnet the customer already runs on Tai
 
 Datum controls neither the tailnet's control server nor its devices. `tailnet-provider` in external mode joins the tailnet as ephemeral, tagged subnet routers, one per provider instance, and attaches to the gVPC through the [Edge provider contract](provider-contract.md) with `PacketAccess` and `PrefixReachability`. External mode reuses the hosted [Tailnet](tailnet.md) engine and changes neither Edge core nor the contract.
 
-Status: the `ExternalTailnet` and `ExternalTailnetReport` APIs exist (`api/v1alpha1/externaltailnet_types.go`, `api/v1alpha1/externaltailnetreport_types.go`), and so does the [reconciler](#reconciler) (`internal/edge/tailnet/external`). So do [provider registration](#provider-in-external-mode) (`tailnet-provider --mode=external`, `internal/edge/tailnet/edgeprovider/external.go`), [the route on the primary](#route-on-the-primary), the [data path](#data-path) and [`Translated` mode](#translated-mode). Packaging follows in epic [#1628](https://github.com/datum-cloud/galactic/issues/1628).
+Status: the `ExternalTailnet` and `ExternalTailnetReport` APIs exist (`api/v1alpha1/externaltailnet_types.go`, `api/v1alpha1/externaltailnetreport_types.go`), and so does the [reconciler](#reconciler) (`internal/edge/tailnet/external`). So do [provider registration](#provider-in-external-mode) (`tailnet-provider --mode=external`, `internal/edge/tailnet/edgeprovider/external.go`), [the route on the primary](#route-on-the-primary), the [data path](#data-path), [`Translated` mode](#translated-mode) and the packaging in `config/tailnet/external`. [External tailnet operations](external-tailnet-operations.md) installs it and links a tailnet. This page is the design.
 
 ## Resources and writers
 
@@ -91,16 +91,16 @@ For these four, no `EdgeService` is issued, and the `EdgeService` and key copy i
 
 On deletion, it deletes the service, if the `ExternalTailnet` controls it, the key copy and the peers, then removes the finalizer. The copy and the peers are in another namespace, so an owner reference cannot garbage-collect them.
 
-Turning the reconciler on in a cell is packaging ([#1635](https://github.com/datum-cloud/galactic/issues/1635)). It needs these grants for `tailnet-control`:
+`config/tailnet/components/external-control` turns the reconciler on, with the provider `tailnet-external` and its namespace `tailnet-external`. It grants `tailnet-control`:
 
 - read, update and patch on `externaltailnets`;
-- update and patch on `externaltailnets/status` and `externaltailnets/finalizers`;
-- get, list and watch on `externaltailnetreports`, `edgeattachments` and `vpcattachments`;
-- get, list, watch and delete on `externaltailnetpeers`, and update on `externaltailnetpeers/status`, in the provider namespace;
+- update and patch on `externaltailnets/status`, and update on `externaltailnets/finalizers`;
+- get, list and watch on `externaltailnetreports`, `externaltailnetpeers`, `edgeattachments` and `vpcattachments`;
+- deletecollection on `externaltailnetpeers`, and update and patch on `externaltailnetpeers/status`, in the provider namespace;
 - get, list and watch on Secrets in every namespace (the watch is metadata only);
 - create, update and delete on Secrets in the provider namespace.
 
-The `tailnet-control-writes` admission policy also has to admit the external provider's `EdgeService`s.
+The component also patches the `tailnet-control-writes` admission policy from `config/tailnet`, so it admits `tailnet-control`'s writes of the external provider's `EdgeService`s outside `galactic-system`. A cell without the component keeps the hosted policy, which refuses them.
 
 ## Provider in external mode
 
@@ -202,11 +202,11 @@ Registration, route approval and primary state are facts only each provider inst
 1. Each instance writes one `ExternalTailnetReport` per `ExternalTailnet` it serves, in the provider's own namespace.
 2. The reconciler reads the reports and the tailnet prefix `EdgeRoute`, and writes `ExternalTailnet.status`. `routeHolder` comes from the route's accepted holder in core's status, not from the report.
 
-The report kind, its aggregation, the provider's reports, and the RBAC and admission policy below all exist. The RBAC and policy are in `config/tailnet/components/external-reports`. Nothing includes that component yet. The external bundle will include it, along with the namespace, the ServiceAccount and the provider StatefulSet, when packaging lands ([#1635](https://github.com/datum-cloud/galactic/issues/1635)). A report holds the instance's pod UID and `EdgeInstance`, the `EdgeService` it serves, and the instance's registered flag, rejection reason, tailnet node ID and addresses, routes-approved flag and primary flag. It is named `etr-<podUID>-<serviceUID>`, as an attachment is named for its pod and service.
+The RBAC and policy below are in `config/tailnet/components/external-reports`, which `config/tailnet/external` includes with the namespace, the ServiceAccount and the provider StatefulSet. A report holds the instance's pod UID and `EdgeInstance`, the `EdgeService` it serves, and the instance's registered flag, rejection reason, tailnet node ID and addresses, routes-approved flag and primary flag. It is named `etr-<podUID>-<serviceUID>`, as an attachment is named for its pod and service.
 
 It needs:
 
-- **RBAC.** The provider runs as `tailnet-provider` in its own namespace, `tailnet-external`, so the key copies are the only Secrets it can read. A Role there lets it get, create, update, patch and delete `externaltailnetreports`, get, list, create, update and patch `externaltailnetpeers`, and get Secrets. A ClusterRole lets it get and list `edgeservices` and get `externaltailnets`. `tailnet-control` gets get, list and watch on them in the provider namespace, get, list and watch on `externaltailnets`, and update and patch on `externaltailnets/status` in every namespace.
+- **RBAC.** The provider runs as `tailnet-provider` in its own namespace, `tailnet-external`, so the key copies are the only Secrets it can read. A Role there lets it get, create, update, patch and delete `externaltailnetreports`, get, list, create, update and patch `externaltailnetpeers`, and get Secrets. A ClusterRole lets it get and list `edgeservices` and get `externaltailnets`. `tailnet-control` reads the reports and peers, and writes the peers' status, with the [reconciler's grants](#reconciler).
 - **Admission policy.** The `ValidatingAdmissionPolicy` `tailnet-external-reports` holds every caller whose token was issued for a pod to reports naming that pod: on create, update and delete, `spec.podUID` must equal the `authentication.kubernetes.io/pod-uid` extra of the caller's bound token, and a created report must be named `etr-<that pod UID>-<spec.serviceRef.uid>`. This is the rule `galactic-edge-provider` applies to attachments, so one pod cannot write another pod's report.
 
 Two other designs were considered and rejected:

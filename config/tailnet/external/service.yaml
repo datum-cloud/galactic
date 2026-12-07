@@ -1,0 +1,18 @@
+# The StatefulSet's governing Service. It gives each pod its stable name and
+# carries no traffic: the engines dial out to the customer's tailnet.
+apiVersion: v1
+kind: Service
+metadata:
+  name: tailnet-provider
+  namespace: tailnet-external
+  labels:
+    app.kubernetes.io/name: tailnet-provider
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: tailnet-provider
+  ports:
+    - name: health
+      port: 9190
+      targetPort: health
+      protocol: TCP

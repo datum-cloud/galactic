@@ -345,6 +345,9 @@ jobs:
         # config/masque/provider.
         - { path: config/tailnet/control, name: ghcr.io/datum-cloud/tailnet-control, tag: "${{ needs.publish-tailnet-control-image.outputs.tag }}" }
         - { path: config/tailnet/provider, name: ghcr.io/datum-cloud/tailnet-provider, tag: "${{ needs.publish-tailnet-provider-image.outputs.tag }}" }
+        # config/tailnet/external is opt-in: it runs the same image in
+        # external mode.
+        - { path: config/tailnet/external, name: ghcr.io/datum-cloud/tailnet-provider, tag: "${{ needs.publish-tailnet-provider-image.outputs.tag }}" }
     secrets: inherit
 
   # The Looking Glass service API (protobuf sources, a descriptor set with

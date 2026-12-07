@@ -1,0 +1,81 @@
+# Turns on tailnet-control's ExternalTailnet reconciler
+# (docs/edge/external-tailnet.md, "Reconciler"). Include it from the
+# overlay that deploys the tailnet base and the control server, beside
+# config/tailnet/external:
+#
+#   resources:
+#     - ../../config/tailnet
+#     - ../../config/tailnet/control
+#     - ../../config/tailnet/external
+#   components:
+#     - ../../config/tailnet/components/external-control
+#
+# It points tailnet-control at EdgeProvider/tailnet-external and its
+# namespace, adds the reconciler's RBAC, and widens the
+# tailnet-control-writes admission policy from config/tailnet so that it
+# also admits the external provider's EdgeServices outside
+# galactic-system. The hosted base keeps the narrow policy: RBAC already
+# lets tailnet-control write EdgeServices in every namespace, and the
+# policy is what limits it to its own provider's. A cell gains the
+# external writes only by including this component, which is why the
+# overlay above must hold config/tailnet: the policy patch fails to build
+# without it.
+#
+# The objects and expressions name the provider and its namespace,
+# tailnet-external, as config/tailnet/external does. The Role fails to
+# apply without that namespace.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - rbac.yaml
+patches:
+  - target:
+      kind: Deployment
+      name: tailnet-control
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --external-provider=tailnet-external
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --external-provider-namespace=tailnet-external
+  # The base policy's two validations, each with one more admitted case:
+  # an EdgeService of tailnet-external outside galactic-system. Its other
+  # cases are copied unchanged, so this replacement must follow any edit
+  # to config/tailnet/policies.yaml.
+  - target:
+      kind: ValidatingAdmissionPolicy
+      name: tailnet-control-writes
+    patch: |-
+      - op: replace
+        path: /spec/validations
+        value:
+          - expression: >-
+              request.operation == 'DELETE' ||
+              (object.spec.providerRef.name == 'tailnet-external' &&
+              request.resource.resource == 'edgeservices' &&
+              object.metadata.namespace != 'galactic-system') ||
+              (object.spec.providerRef.name == 'tailnet' &&
+              (object.metadata.namespace != 'galactic-system' ||
+              (has(object.metadata.labels) &&
+              'tailnet.galactic.datumapis.com/slot' in object.metadata.labels &&
+              object.metadata.name == 'tailnet-slot-' + object.metadata.labels['tailnet.galactic.datumapis.com/slot'])))
+            message: >-
+              tailnet-control writes only the tailnet provider's objects, the
+              tailnet-external provider's EdgeServices outside galactic-system,
+              and in galactic-system only tailnet-slot-<i> labelled with its slot
+          - expression: >-
+              request.operation == 'CREATE' ||
+              (oldObject.spec.providerRef.name == 'tailnet-external' &&
+              request.resource.resource == 'edgeservices' &&
+              oldObject.metadata.namespace != 'galactic-system') ||
+              (oldObject.spec.providerRef.name == 'tailnet' &&
+              (oldObject.metadata.namespace != 'galactic-system' ||
+              (has(oldObject.metadata.labels) &&
+              'tailnet.galactic.datumapis.com/slot' in oldObject.metadata.labels &&
+              oldObject.metadata.name == 'tailnet-slot-' + oldObject.metadata.labels['tailnet.galactic.datumapis.com/slot'])))
+            message: >-
+              tailnet-control changes or deletes only the tailnet provider's
+              objects, the tailnet-external provider's EdgeServices outside
+              galactic-system, and in galactic-system only tailnet-slot-<i>
+              labelled with its slot

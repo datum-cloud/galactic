@@ -1,0 +1,136 @@
+# The tailnet provider in external mode: one Edge provider instance per
+# pod. Every instance serves every ExternalTailnet and joins its tailnet as
+# a subnet router; the tailnet picks one primary, and only the primary
+# forwards (docs/edge/external-tailnet.md, "Route on the primary"). Two
+# replicas give the tailnet a standby to fail over to.
+#
+# A pod's slot is the ordinal ending its name. External mode uses it only
+# in the engine's hostname, datum-<VPC name>-<slot>, but the slot must stay
+# below --slots, so replicas and --slots change together.
+#
+# The pod needs nothing from its node: no host namespace, hostPath,
+# NET_ADMIN or BPF. galactic-edge creates its packet devices in the pod's
+# own network namespace, and a device plugin
+# (config/galactic-edge/tun-device-plugin) gives it /dev/net/tun. Unlike the
+# hosted provider it takes no tailnet-control token or CA: the engines
+# register with the auth key copy in this namespace.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: tailnet-provider
+  namespace: tailnet-external
+  labels:
+    app.kubernetes.io/name: tailnet-provider
+spec:
+  serviceName: tailnet-provider
+  replicas: 2
+  # A pod depends on no other pod, so all start and stop at once.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tailnet-provider
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tailnet-provider
+    spec:
+      serviceAccountName: tailnet-provider
+      # SIGTERM stops forwarding, releases the route claim, logs each
+      # engine out of its tailnet, then deletes the attachments, reports
+      # and Lease.
+      terminationGracePeriodSeconds: 30
+      # Only a node galactic-edge runs on can program the pod's attachments.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: galactic.datumapis.com/node
+                    operator: In
+                    values:
+                      - edge
+                  - key: galactic.datumapis.com/edge
+                    operator: In
+                    values:
+                      - enabled
+        # Spread the instances, so losing one node leaves a standby.
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: tailnet-provider
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: tailnet-provider
+          # ":latest" is a placeholder: CI stamps the published tag into the
+          # galactic-kustomize bundle (.github/workflows/publish.yaml).
+          image: ghcr.io/datum-cloud/tailnet-provider:latest
+          args:
+            - --mode=external
+            - --provider=tailnet-external
+            # Equal to replicas.
+            - --slots=2
+          env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          ports:
+            - name: health
+              containerPort: 9190
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "1"
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+              # The TUN device plugin's resource; an overlay may rename it.
+              devic.es/tun: "1"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: state
+              mountPath: /var/lib/tailnet-provider
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        # The engines' scratch files. Node state is in memory, and the nodes
+        # are ephemeral, so a restarted pod registers new nodes.
+        - name: state
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
