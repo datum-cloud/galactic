@@ -31,6 +31,8 @@ const (
 	tailnetGatewayNS  = "galactic-system"
 	tailnetHostedNS   = "tailnet-system"
 	tailnetExternalNS = "tailnet-external"
+	// tailnetProviderSA is the ServiceAccount both providers run as.
+	tailnetProviderSA = "tailnet-provider"
 )
 
 // tailnetBundles are the kustomizations config/tailnet ships, and the
@@ -47,7 +49,7 @@ var tailnetBundles = []struct {
 	external bool
 }{
 	{dir: "config/tailnet"},
-	{dir: "config/tailnet/approval", approves: "tailnet"},
+	{dir: "config/tailnet/approval", approves: tailnetName},
 	{dir: "config/tailnet/control"},
 	{dir: "config/tailnet/provider"},
 	{dir: "config/tailnet/external"},
@@ -80,7 +82,7 @@ func TestTailnetBundles(t *testing.T) {
 		if len(objs) == 0 {
 			t.Fatalf("%s renders nothing", b.dir)
 		}
-		checkSecretsScope(t, b.dir, objs, tailnetExternalNS, "tailnet-provider")
+		checkSecretsScope(t, b.dir, objs, tailnetExternalNS, tailnetProviderSA)
 		for _, obj := range objs {
 			id := b.dir + ": " + obj.GetKind() + " " + obj.GetName()
 			isApproval := obj.GetKind() == "EdgeProviderApproval"
@@ -115,7 +117,7 @@ func TestTailnetBundles(t *testing.T) {
 				fromUnstructured(t, obj, &s)
 				checkIsolatedPod(t, id, s.Spec.Template.Spec)
 				switch {
-				case s.Name != "tailnet-provider":
+				case s.Name != tailnetProviderSA:
 				case s.Namespace == tailnetExternalNS:
 					externalPods++
 					checkExternalProviderPod(t, id, &s)
@@ -148,7 +150,7 @@ func TestTailnetBundles(t *testing.T) {
 	// The provider pods run as the account the registration names, so the
 	// approval binds the provider role, and the provider policies, to them.
 	for provider, want := range map[string][]string{
-		"tailnet":          {tailnetHostedNS + "/tailnet-provider"},
+		tailnetName:        {tailnetHostedNS + "/tailnet-provider"},
 		"tailnet-external": {tailnetExternalNS + "/tailnet-provider"},
 	} {
 		if got := providerAccounts[provider]; !slices.Equal(got, want) {
@@ -183,7 +185,7 @@ func checkArgs(t *testing.T, id string, args, want, refused []string) {
 func checkExternalProviderPod(t *testing.T, id string, s *appsv1.StatefulSet) {
 	t.Helper()
 	spec := s.Spec.Template.Spec
-	if spec.ServiceAccountName != "tailnet-provider" {
+	if spec.ServiceAccountName != tailnetProviderSA {
 		t.Errorf("%s: runs as %q, want tailnet-provider", id, spec.ServiceAccountName)
 	}
 	replicas := int32(1)
@@ -302,7 +304,7 @@ func checkIsolatedPod(t *testing.T, id string, spec corev1.PodSpec) {
 // tailnet-control's audience.
 func checkProviderPod(t *testing.T, id string, spec corev1.PodSpec) {
 	t.Helper()
-	if spec.ServiceAccountName != "tailnet-provider" {
+	if spec.ServiceAccountName != tailnetProviderSA {
 		t.Errorf("%s: runs as %q, want tailnet-provider", id, spec.ServiceAccountName)
 	}
 	if _, ok := spec.Containers[0].Resources.Limits["devic.es/tun"]; !ok {

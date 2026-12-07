@@ -22,8 +22,13 @@ import (
 	"go.datum.net/galactic/internal/rbaccheck"
 )
 
-// externalProviderID is the EdgeProvider config/tailnet/external registers.
-const externalProviderID = "tailnet-external"
+const (
+	// externalProviderID is the EdgeProvider config/tailnet/external
+	// registers.
+	externalProviderID = "tailnet-external"
+	// authKeyField is the key of the auth key in its source Secret.
+	authKeyField = "authkey"
+)
 
 // startExternalControlFixture is startPolicyFixture with the external
 // provider's namespace and components/external-control's RBAC applied, as
@@ -52,14 +57,14 @@ func TestControlRunsExternalReconciler(t *testing.T) {
 
 	key := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: "corp-key"},
-		Data:       map[string][]byte{"authkey": []byte("tskey-auth-synthetic")},
+		Data:       map[string][]byte{authKeyField: []byte("tskey-auth-synthetic")},
 	}
 	f.create(key)
 	et := &galacticv1alpha1.ExternalTailnet{
 		ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: "office"},
 		Spec: galacticv1alpha1.ExternalTailnetSpec{
 			VPCRef:             f.tailnet.Spec.VPCRef,
-			AuthKeySecretRef:   galacticv1alpha1.ExternalTailnetSecretKeyReference{Name: key.Name, Key: "authkey"},
+			AuthKeySecretRef:   galacticv1alpha1.ExternalTailnetSecretKeyReference{Name: key.Name, Key: authKeyField},
 			Tags:               []string{"tag:datum-test"},
 			AdvertisedPrefixes: []string{"2001:db8:7:1::/64"},
 		},
