@@ -42,6 +42,7 @@ const (
 	podNS        = "edge"
 	providerName = "tailnet"
 	nodeName     = "edge-1"
+	testPodUID   = "pod-uid"
 )
 
 var params = claim.Params{Duration: 15 * time.Second, MaxDrift: 0.001, Margin: 500 * time.Millisecond}
@@ -223,6 +224,12 @@ func (h *harness) fence(ctx context.Context, name string) {
 	}
 }
 
+// claims is the instance's lease store, on the harness's clock.
+func (h *harness) claims() *claim.Instance {
+	return &claim.Instance{ID: "holder", Clock: h.clk.read, Params: params,
+		Store: provider.InstanceStore{Client: h.c, Namespace: podNS, Now: func() time.Time { return time.Now() }}}
+}
+
 // start creates a tailnet whose first three shards are in use, its
 // EdgeService, and a provider in slot 0 of 2, which holds shards 0 and 2.
 func start(t *testing.T, opts ...func(*Config)) *harness {
@@ -247,11 +254,9 @@ func start(t *testing.T, opts ...func(*Config)) *harness {
 	}
 
 	h := &harness{t: t, c: c, clk: &clock{}, tn: tn, svc: svc, done: make(chan error, 1)}
-	claims := &claim.Instance{ID: "holder", Clock: h.clk.read, Params: params,
-		Store: provider.InstanceStore{Client: c, Namespace: podNS, Now: func() time.Time { return time.Now() }}}
 	cfg := Config{
-		Client: c, Provider: providerName, Slot: 0, Slots: 2, Claims: claims,
-		Pod: Pod{Namespace: podNS, Name: "tailnet-provider-0", UID: "pod-uid", Node: nodeName, BootID: "boot"},
+		Client: c, Provider: providerName, Slot: 0, Slots: 2, Claims: h.claims(),
+		Pod: Pod{Namespace: podNS, Name: "tailnet-provider-0", UID: testPodUID, Node: nodeName, BootID: "boot"},
 		OpenDevice: func(name string) (datapath.PacketDevice, error) {
 			h.mu.Lock()
 			defer h.mu.Unlock()
@@ -272,6 +277,16 @@ func start(t *testing.T, opts ...func(*Config)) *harness {
 	for _, o := range opts {
 		o(&cfg)
 	}
+	h.launch(cfg)
+	return h
+}
+
+// launch runs a provider with cfg until the test ends, and waits until it
+// holds its lease.
+func (h *harness) launch(cfg Config) {
+	t, c, ctx := h.t, h.c, context.Background()
+	t.Helper()
+	var err error
 	h.p, err = New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -292,7 +307,7 @@ func start(t *testing.T, opts ...func(*Config)) *harness {
 	// passes on the instance's clock.
 	h.eventually("the instance's lease object", func() bool {
 		var l coordinationv1.Lease
-		return c.Get(ctx, types.NamespacedName{Namespace: podNS, Name: provider.InstanceName("pod-uid")}, &l) == nil
+		return c.Get(ctx, types.NamespacedName{Namespace: podNS, Name: provider.InstanceName(testPodUID)}, &l) == nil
 	})
 	// The provider timestamps its observation of the new lease after its
 	// create returns, which can land after an advance; the wait then never
@@ -313,31 +328,37 @@ func start(t *testing.T, opts ...func(*Config)) *harness {
 		}
 		return false
 	})
-	return h
 }
 
 func (h *harness) attachmentName() string {
-	return provider.AttachmentName(string(h.svc.UID), "pod-uid")
+	return provider.AttachmentName(string(h.svc.UID), testPodUID)
 }
 
 // program writes the status galactic-controller and galactic-edge write
-// once they admit and program the attachment.
+// once they admit and program the attachment. The provider writes the
+// attachment's Ready condition concurrently, so a conflict rereads and
+// writes again.
 func (h *harness) program() {
 	h.t.Helper()
 	ctx := context.Background()
-	var att galacticv1alpha1.EdgeAttachment
-	h.eventually("the attachment", func() bool {
-		return h.c.Get(ctx, client.ObjectKey{Namespace: podNS, Name: h.attachmentName()}, &att) == nil
+	h.eventually("the attachment programmed", func() bool {
+		var att galacticv1alpha1.EdgeAttachment
+		if h.c.Get(ctx, client.ObjectKey{Namespace: podNS, Name: h.attachmentName()}, &att) != nil {
+			return false
+		}
+		for _, typ := range []string{galacticv1alpha1.EdgeAttachmentAdmitted,
+			galacticv1alpha1.EdgeAttachmentProgrammed} {
+			meta.SetStatusCondition(&att.Status.Conditions, metav1.Condition{Type: typ,
+				Status: metav1.ConditionTrue, Reason: testReason, ObservedGeneration: att.Generation})
+		}
+		att.Status.NodeName, att.Status.PacketDevice = nodeName, "tnl0"
+		att.Status.Address, att.Status.HostLink = "2001:db8:7:0:1:ffff:0:1", "host0"
+		err := h.c.Status().Update(ctx, &att)
+		if err != nil && !apierrors.IsConflict(err) {
+			h.t.Fatal(err)
+		}
+		return err == nil
 	})
-	for _, typ := range []string{galacticv1alpha1.EdgeAttachmentAdmitted, galacticv1alpha1.EdgeAttachmentProgrammed} {
-		meta.SetStatusCondition(&att.Status.Conditions, metav1.Condition{Type: typ, Status: metav1.ConditionTrue,
-			Reason: testReason, ObservedGeneration: att.Generation})
-	}
-	att.Status.NodeName, att.Status.PacketDevice = nodeName, "tnl0"
-	att.Status.Address, att.Status.HostLink = "2001:db8:7:0:1:ffff:0:1", "host0"
-	if err := h.c.Status().Update(ctx, &att); err != nil {
-		h.t.Fatal(err)
-	}
 }
 
 func (h *harness) route(shard netip.Prefix) (*galacticv1alpha1.EdgeRoute, error) {
@@ -376,7 +397,7 @@ func TestProviderLifecycle(t *testing.T) {
 	ctx := context.Background()
 
 	var inst galacticv1alpha1.EdgeInstance
-	if err := h.c.Get(ctx, client.ObjectKey{Namespace: podNS, Name: provider.InstanceName("pod-uid")},
+	if err := h.c.Get(ctx, client.ObjectKey{Namespace: podNS, Name: provider.InstanceName(testPodUID)},
 		&inst); err != nil {
 		t.Fatalf("instance: %v", err)
 	}
@@ -512,7 +533,7 @@ func TestShutdownReleasesClaims(t *testing.T) {
 		}
 	}
 	var lease coordinationv1.Lease
-	if err := h.c.Get(ctx, types.NamespacedName{Namespace: podNS, Name: provider.InstanceName("pod-uid")},
+	if err := h.c.Get(ctx, types.NamespacedName{Namespace: podNS, Name: provider.InstanceName(testPodUID)},
 		&lease); err != nil {
 		t.Fatal(err)
 	}
@@ -541,7 +562,7 @@ func TestAttachmentsAreSeparate(t *testing.T) {
 	}
 	h.program()
 	var att galacticv1alpha1.EdgeAttachment
-	name := provider.AttachmentName(string(svc.UID), "pod-uid")
+	name := provider.AttachmentName(string(svc.UID), testPodUID)
 	h.eventually("the second attachment", func() bool {
 		return h.c.Get(ctx, client.ObjectKey{Namespace: podNS, Name: name}, &att) == nil
 	})

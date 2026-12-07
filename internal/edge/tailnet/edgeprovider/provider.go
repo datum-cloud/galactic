@@ -5,10 +5,15 @@
 // Package edgeprovider runs one tailnet provider instance on the Galactic
 // Edge provider contract. It registers the pod's EdgeInstance and holds its
 // lease, requests one PacketAccess attachment for each tailnet EdgeService
-// of its provider, runs one engine (internal/edge/tailnet/datapath) per
-// programmed attachment, and claims the EdgeRoute of each shard assigned to
-// its slot. On shutdown it stops forwarding, then releases its routes,
-// deletes its attachments and releases its lease.
+// of its provider, and runs one engine (internal/edge/tailnet/datapath) per
+// programmed attachment. On shutdown it stops forwarding, then releases its
+// routes, deletes its attachments and releases its lease.
+//
+// In hosted mode it serves Tailnets: its engines register with
+// tailnet-control, and it claims the EdgeRoute of each shard assigned to
+// its slot. In external mode it serves ExternalTailnets: its engines join
+// the customer's tailnet with the copied auth key, and it reports each
+// engine's state in an ExternalTailnetReport (external.go).
 package edgeprovider
 
 import (
@@ -32,6 +37,7 @@ import (
 	"go.datum.net/galactic/internal/edge/provider"
 	"go.datum.net/galactic/internal/edge/tailnet"
 	"go.datum.net/galactic/internal/edge/tailnet/datapath"
+	"go.datum.net/galactic/internal/edge/tailnet/external"
 )
 
 // ContractVersion is the provider contract version the attachments request.
@@ -60,16 +66,44 @@ type Engine interface {
 	Close() error
 }
 
+// loggerOut is an engine that can log its node out of the tailnet. In
+// external mode the provider logs an engine out before closing it, so the
+// customer's tailnet drops the node at once.
+type loggerOut interface {
+	Logout(ctx context.Context) error
+}
+
+// Mode is which kind of tailnet a provider serves.
+type Mode string
+
+const (
+	// ModeHosted serves Tailnets, whose control server is tailnet-control.
+	ModeHosted Mode = "hosted"
+	// ModeExternal serves ExternalTailnets, tailnets the customer runs on
+	// Tailscale's service.
+	ModeExternal Mode = "external"
+)
+
 // EngineParams are what an attachment's engine starts with.
 type EngineParams struct {
-	// Tailnet is the tailnet the engine registers into.
+	// Tailnet is the tailnet the engine registers into: a Tailnet in
+	// hosted mode, an ExternalTailnet in external mode.
 	Tailnet types.NamespacedName
-	// Attachment names the attachment, for the engine's hostname and
-	// state directory.
+	// Attachment names the attachment, for the engine's state directory
+	// and, in hosted mode, its hostname.
 	Attachment string
 	TUN        *datapath.TUN
-	// Routes are the tailnet's destinations.
+	// Routes are what the engine advertises: in hosted mode the tailnet's
+	// destinations, in external mode the gVPC prefixes.
 	Routes []netip.Prefix
+
+	// The rest are set in external mode only. ControlURL is the tailnet's
+	// control server, AuthKey the customer's auth key, Tags the ACL tags
+	// the node requests and Hostname its name in the tailnet.
+	ControlURL string
+	AuthKey    string
+	Tags       []string
+	Hostname   string
 }
 
 // Config configures a Provider.
@@ -79,7 +113,10 @@ type Config struct {
 	Client client.Client
 	// Provider is the EdgeProvider the pod runs as.
 	Provider string
-	Pod      Pod
+	// Mode is the kind of tailnet the provider serves. Empty is
+	// ModeHosted.
+	Mode Mode
+	Pod  Pod
 	// Slot is this pod's ordinal among Slots provider pods. Slot i holds
 	// shard j of every tailnet when j mod Slots is i.
 	Slot, Slots int
@@ -142,6 +179,8 @@ type attachment struct {
 	// held those core accepted.
 	claimed map[netip.Prefix]bool
 	held    map[netip.Prefix]bool
+	// ext is the attachment's external mode state.
+	ext externalState
 }
 
 // New checks cfg and returns a Provider.
@@ -155,6 +194,19 @@ func New(cfg Config) (*Provider, error) {
 		return nil, fmt.Errorf("edgeprovider: slot %d of %d", cfg.Slot, cfg.Slots)
 	case cfg.SlotListener.enabled() && (cfg.SlotListener.ListenHealth == nil || cfg.SlotListener.HealthPort == 0):
 		return nil, errors.New("edgeprovider: a slot listener needs ListenHealth and a health port")
+	}
+	switch cfg.Mode {
+	case "":
+		cfg.Mode = ModeHosted
+	case ModeHosted:
+	case ModeExternal:
+		// External engines dial out and traverse NAT through Tailscale's
+		// relays, so they take no public listener.
+		if cfg.SlotListener.enabled() {
+			return nil, errors.New("edgeprovider: external mode takes no slot listener")
+		}
+	default:
+		return nil, fmt.Errorf("edgeprovider: unknown mode %q", cfg.Mode)
 	}
 	if cfg.Tick <= 0 {
 		cfg.Tick = time.Second
@@ -214,7 +266,9 @@ loop:
 }
 
 // Ready reports whether the instance holds its lease and serves every
-// attachment it requested.
+// attachment it requested. In external mode an attachment whose tailnet
+// refused its key, or that has no key, does not count: only the customer
+// can fix that, and the instance's report says so.
 func (p *Provider) Ready() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -222,7 +276,7 @@ func (p *Provider) Ready() bool {
 		return false
 	}
 	for _, a := range p.attachments {
-		if a.engine == nil {
+		if a.engine == nil && a.ext.rejection == "" {
 			return false
 		}
 	}
@@ -321,6 +375,14 @@ func (p *Provider) currentLease() *claim.Lease {
 	return &l
 }
 
+// ownerKind is the kind that controls the EdgeServices the provider serves.
+func (p *Provider) ownerKind() string {
+	if p.cfg.Mode == ModeExternal {
+		return external.Kind
+	}
+	return tailnet.TailnetKind
+}
+
 // reconcile makes one pass over the pod's slot attachment and the
 // provider's tailnet EdgeServices.
 func (p *Provider) reconcile(ctx context.Context) {
@@ -338,7 +400,7 @@ func (p *Provider) reconcile(ctx context.Context) {
 	for i := range list.Items {
 		svc := &list.Items[i]
 		owner := metav1.GetControllerOf(svc)
-		if svc.Spec.ProviderRef.Name != p.cfg.Provider || owner == nil || owner.Kind != tailnet.TailnetKind ||
+		if svc.Spec.ProviderRef.Name != p.cfg.Provider || owner == nil || owner.Kind != p.ownerKind() ||
 			owner.APIVersion != galacticv1alpha1.GroupVersion.String() || svc.DeletionTimestamp != nil {
 			continue
 		}
@@ -355,7 +417,11 @@ func (p *Provider) reconcile(ctx context.Context) {
 			p.attachments[svc.UID] = a
 		}
 		p.mu.Unlock()
-		if err := p.reconcileAttachment(ctx, a, owner.UID); err != nil {
+		reconcile := p.reconcileAttachment
+		if p.cfg.Mode == ModeExternal {
+			reconcile = p.reconcileExternal
+		}
+		if err := reconcile(ctx, a, owner.UID); err != nil {
 			p.log.Warn("attachment reconcile failed", "attachment", a.name, "service", a.svc, "error", err)
 		}
 	}
@@ -375,6 +441,10 @@ func (p *Provider) reconcile(ctx context.Context) {
 		}
 		if err := p.deleteAttachment(ctx, a); err != nil {
 			p.log.Warn("could not delete attachment", "attachment", a.name, "error", err)
+			continue
+		}
+		if err := p.deleteReport(ctx, a); err != nil {
+			p.log.Warn("could not delete report", "attachment", a.name, "error", err)
 			continue
 		}
 		p.mu.Lock()
@@ -397,7 +467,8 @@ func (p *Provider) reconcileAttachment(ctx context.Context, a *attachment, tailn
 	if err != nil || att == nil {
 		return err
 	}
-	if err := p.serve(ctx, a, att, &tn); err != nil || a.engine == nil {
+	ep := EngineParams{Tailnet: a.tailnet, Attachment: a.name, Routes: destinations(&tn)}
+	if err := p.serve(ctx, a, att, ep); err != nil || a.engine == nil {
 		return err
 	}
 	p.reconcileRoutes(ctx, a, &tn)
@@ -475,11 +546,12 @@ func programmedKey(att *galacticv1alpha1.EdgeAttachment) string {
 	return att.Status.HostLink + "/" + att.Status.PacketDevice + "/" + att.Status.Address
 }
 
-// serve starts a's engine on the programmed attachment, restarting it when
-// galactic-edge reprograms the attachment, and keeps its routes current.
+// serve starts a's engine on the programmed attachment with ep, restarting
+// it when galactic-edge reprograms the attachment, and keeps its routes
+// at ep.Routes. serve sets ep.TUN.
 func (p *Provider) serve(ctx context.Context, a *attachment, att *galacticv1alpha1.EdgeAttachment,
-	tn *galacticv1alpha1.Tailnet) error {
-	routes := destinations(tn)
+	ep EngineParams) error {
+	routes := ep.Routes
 	key := programmedKey(att)
 	if a.engine != nil && a.programmed == key {
 		if !slices.Equal(routes, a.routes) {
@@ -511,8 +583,8 @@ func (p *Provider) serve(ctx context.Context, a *attachment, att *galacticv1alph
 		datapath.NewTable(datapath.Clock(p.cfg.Claims.Clock), p.cfg.DeviceLease))
 	ectx, cancel := context.WithTimeout(ctx, p.cfg.EngineTimeout)
 	defer cancel()
-	engine, err := p.cfg.StartEngine(ectx, EngineParams{Tailnet: a.tailnet, Attachment: a.name, TUN: tun,
-		Routes: routes})
+	ep.TUN = tun
+	engine, err := p.cfg.StartEngine(ectx, ep)
 	if err != nil {
 		_ = tun.Close()
 		p.setReady(ctx, att, false, "DataPlaneFailed", err.Error())
@@ -536,6 +608,14 @@ func (p *Provider) stopEngine(a *attachment) {
 	p.mu.Unlock()
 	if tun != nil {
 		tun.Table().SetForwarding(false)
+	}
+	if lo, ok := e.(loggerOut); ok && p.cfg.Mode == ModeExternal {
+		ctx, cancel := context.WithTimeout(context.Background(), logoutTimeout)
+		if err := lo.Logout(ctx); err != nil {
+			p.log.Warn("engine logout failed; the tailnet removes the node once it is offline",
+				"attachment", a.name, "error", err)
+		}
+		cancel()
 	}
 	if e != nil {
 		_ = e.Close()
@@ -759,6 +839,9 @@ func (p *Provider) shutdown(ctx context.Context) error {
 	for _, a := range all {
 		if err := p.deleteAttachment(ctx, a); err != nil {
 			errs = append(errs, fmt.Errorf("delete attachment %s: %w", a.name, err))
+		}
+		if err := p.deleteReport(ctx, a); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	if p.cfg.SlotListener.enabled() {

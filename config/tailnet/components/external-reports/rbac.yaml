@@ -1,0 +1,61 @@
+# What an external mode provider pod reads and writes beyond the core
+# provider role (docs/edge/external-tailnet.md, "Instance reports"). It
+# runs as tailnet-provider in tailnet-external, a namespace of its own:
+# the auth key copies tailnet-control writes there are the only Secrets
+# the pod can read.
+#
+# Cluster-wide it reads every EdgeService, to find its ExternalTailnets'
+# services, and each ExternalTailnet. It writes none of them.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: tailnet-external-provider
+rules:
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeservices]
+    verbs: [get, list]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [externaltailnets]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: tailnet-external-provider
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: tailnet-external-provider
+subjects:
+  - kind: ServiceAccount
+    name: tailnet-provider
+    namespace: tailnet-external
+---
+# In its own namespace it reads the auth key copies and writes its
+# ExternalTailnetReports. policies.yaml holds each pod to its own reports.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: tailnet-external-provider
+  namespace: tailnet-external
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [externaltailnetreports]
+    verbs: [get, create, update, patch, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: tailnet-external-provider
+  namespace: tailnet-external
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: tailnet-external-provider
+subjects:
+  - kind: ServiceAccount
+    name: tailnet-provider
+    namespace: tailnet-external

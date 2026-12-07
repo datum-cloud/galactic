@@ -91,7 +91,7 @@ func (h *harness) slotAttachment(slot int) (*galacticv1alpha1.EdgeAttachment, er
 		return nil, err
 	}
 	var att galacticv1alpha1.EdgeAttachment
-	err := h.c.Get(ctx, client.ObjectKey{Namespace: podNS, Name: provider.AttachmentName(string(svc.UID), "pod-uid")},
+	err := h.c.Get(ctx, client.ObjectKey{Namespace: podNS, Name: provider.AttachmentName(string(svc.UID), testPodUID)},
 		&att)
 	return &att, err
 }
@@ -149,7 +149,7 @@ func (h *harness) setBackend(slot int, att *galacticv1alpha1.EdgeAttachment, ser
 // this pod.
 func (h *harness) claimed(shard netip.Prefix) bool {
 	r, err := h.route(shard)
-	return err == nil && r.Spec.Claim != nil && !r.Spec.Claim.Released && r.Spec.Claim.HolderPodUID == "pod-uid"
+	return err == nil && r.Spec.Claim != nil && !r.Spec.Claim.Released && r.Spec.Claim.HolderPodUID == testPodUID
 }
 
 // TestSlotOrdinalRefused: a pod with ordinal 2 told to attach to slot 1's

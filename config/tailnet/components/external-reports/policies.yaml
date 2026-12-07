@@ -1,0 +1,48 @@
+# RBAC cannot scope a write by the writer's pod, so this policy holds each
+# provider pod to the ExternalTailnetReports naming it, as
+# galactic-edge-provider-objects does for attachments. A caller whose token
+# was issued for a pod may create, change or delete a report only when the
+# report's spec.podUID is that pod's UID, before and after the write, and
+# creates it only under the name etr-<pod UID>-<spec.serviceRef.uid>
+# (edgeprovider.ReportName). One pod cannot then write another pod's
+# report, or take its name first.
+#
+# Callers without a pod token, such as an operator or the namespace
+# controller, are RBAC's to decide.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: tailnet-external-reports
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [galactic.datumapis.com]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [externaltailnetreports]
+  matchConditions:
+    - name: pod-token
+      expression: "'authentication.kubernetes.io/pod-uid' in request.userInfo.extra"
+  variables:
+    - name: pod
+      expression: "request.userInfo.extra['authentication.kubernetes.io/pod-uid']"
+  validations:
+    - expression: "request.operation == 'CREATE' || variables.pod == [oldObject.spec.podUID]"
+      message: a provider pod changes or deletes only the reports naming it
+    - expression: "request.operation == 'DELETE' || variables.pod == [object.spec.podUID]"
+      message: a provider pod writes only reports naming it
+    - expression: >-
+        request.operation != 'CREATE' ||
+        object.metadata.name == 'etr-' + object.spec.podUID + '-' + object.spec.serviceRef.uid
+      messageExpression: >-
+        'a report must be named etr-' + object.spec.podUID + '-' + object.spec.serviceRef.uid +
+        ' for the pod and service it names, not ' + object.metadata.name
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: tailnet-external-reports
+spec:
+  policyName: tailnet-external-reports
+  validationActions: [Deny]
