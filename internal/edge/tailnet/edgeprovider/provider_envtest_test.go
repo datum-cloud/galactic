@@ -296,12 +296,15 @@ func start(t *testing.T, opts ...func(*Config)) *harness {
 	})
 	// The provider timestamps its observation of the new lease after its
 	// create returns, which can land after an advance; the wait then never
-	// passes on that advance. The lease is only taken just after an advance,
-	// so advancing again once a second has passed without it cannot race a
-	// takeover in progress.
+	// passes on that advance, so the clock advances again each second
+	// without the lease. Acquire dates the lease from the clock before its
+	// API calls, so on a slow API server an advance can land while a
+	// takeover is in flight and the lease arrives already expired. The
+	// provider then drops it and waits again, and nothing advances the
+	// clock after start returns, so only a lease valid now counts.
 	advanced := time.Time{}
 	h.eventually("the lease", func() bool {
-		if h.p.currentLease() != nil {
+		if l := h.p.currentLease(); l != nil && l.Valid(h.clk.read()) {
 			return true
 		}
 		if time.Since(advanced) > time.Second {
