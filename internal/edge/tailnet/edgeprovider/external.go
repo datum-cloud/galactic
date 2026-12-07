@@ -236,8 +236,20 @@ func (p *Provider) reconcilePeers(ctx context.Context, a *attachment) error {
 	if err != nil {
 		return fmt.Errorf("read netmap: %w", err)
 	}
-	tun.Table().SetExternal(externalPeers(nm, routes, engine.InPoll(), tun.Table()))
+	p.applyPeers(a, nm)
 	return nil
+}
+
+// applyPeers sets what a's table forwards from the netmap nm its engine
+// returned.
+func (p *Provider) applyPeers(a *attachment, nm datapath.Netmap) {
+	p.mu.Lock()
+	engine, tun, routes := a.engine, a.tun, slices.Clone(a.routes)
+	p.mu.Unlock()
+	if engine == nil || tun == nil {
+		return
+	}
+	tun.Table().SetExternal(externalPeers(nm, routes, engine.InPoll(), tun.Table()))
 }
 
 // externalPeers is what an external engine's table forwards by, given its
@@ -277,7 +289,7 @@ func (p *Provider) externalRoute(ctx context.Context, a *attachment) {
 	if l == nil {
 		return
 	}
-	if !p.primary(ctx, a) {
+	if _, ok := p.primary(ctx, a); !ok {
 		p.dropRoute(ctx, a, *l)
 		return
 	}
@@ -309,7 +321,8 @@ func (p *Provider) dropRoute(ctx context.Context, a *attachment, l claim.Lease) 
 // externalRoute, so a lease renewal never extends forwarding on a claim
 // the instance should have released. An attachment still primary keeps
 // its gate: core moves the route only after fencing this instance's
-// lease, which closes the gate.
+// lease, which closes the gate. It takes its peers from the same netmap,
+// so a peer that left stops forwarding while discovery fails.
 func (p *Provider) dropLostPrimaries(ctx context.Context) {
 	l := p.currentLease()
 	if l == nil {
@@ -324,9 +337,15 @@ func (p *Provider) dropLostPrimaries(ctx context.Context) {
 	}
 	p.mu.Unlock()
 	for _, a := range running {
-		if !p.primary(ctx, a) {
+		nm, ok := p.primary(ctx, a)
+		if !ok {
 			p.dropRoute(ctx, a, *l)
+			continue
 		}
+		// Still primary, so it keeps forwarding: apply the same netmap's
+		// peers, so a peer that left stops within one Tick even while
+		// discovery fails.
+		p.applyPeers(a, nm)
 	}
 }
 
@@ -353,16 +372,20 @@ func (p *Provider) setHeld(a *attachment, l claim.Lease, held bool) {
 // shows it the primary subnet router for every prefix it advertises. While
 // the map stream is down the netmap may be stale, so it reports false: the
 // instance releases its claim and claims again, at the next epoch, once
-// the stream is back and still shows it primary.
-func (p *Provider) primary(ctx context.Context, a *attachment) bool {
+// the stream is back and still shows it primary. It returns the netmap it
+// read, so the caller can apply the same snapshot's peers.
+func (p *Provider) primary(ctx context.Context, a *attachment) (datapath.Netmap, bool) {
 	p.mu.Lock()
 	engine, routes := a.engine, slices.Clone(a.routes)
 	p.mu.Unlock()
 	if engine == nil || !engine.InPoll() {
-		return false
+		return datapath.Netmap{}, false
 	}
 	nm, err := engine.Netmap(ctx)
-	return err == nil && nm.NodeID != "" && containsAll(nm.PrimaryRoutes, routes)
+	if err != nil {
+		return datapath.Netmap{}, false
+	}
+	return nm, nm.NodeID != "" && containsAll(nm.PrimaryRoutes, routes)
 }
 
 // registrationDigest identifies a registration attempt: the key's digest

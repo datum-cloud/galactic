@@ -8,16 +8,23 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/netip"
 	"sync"
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/types/key"
 	"tailscale.com/types/views"
 
+	"go.datum.net/galactic/internal/edge/claim"
 	"go.datum.net/galactic/internal/edge/tailnet/datapath"
+	"go.datum.net/galactic/internal/edge/tailnet/external"
 )
 
 // Synthetic addresses: tailnet peers in Tailscale's IPv6 range, /128
@@ -326,5 +333,62 @@ func TestPrefixWithdrawalSurvivesNetmapError(t *testing.T) {
 	}
 	if !x.toGVPC(t, extPeerA, extWorkload) {
 		t.Error("the admitted peer stopped forwarding while the stream is down")
+	}
+}
+
+// TestPeersFollowNetmapWhileDiscoveryFails: while the EdgeServices cannot
+// be listed, a pass still applies a still-primary attachment's netmap to
+// its peers. A peer that leaves stops at once, one that returns is
+// admitted again, and an attachment that stops being primary stops
+// forwarding.
+func TestPeersFollowNetmapWhileDiscoveryFails(t *testing.T) {
+	x := newExtTUN(t)
+	routes := []netip.Prefix{extGVPC}
+	e := &fakeEngine{}
+	both := datapath.Netmap{NodeID: "self", PrimaryRoutes: routes,
+		Peers: []datapath.Peer{netmapPeer([]netip.Addr{extPeerA}), netmapPeer([]netip.Addr{extPeerB})}}
+	e.set(both, true)
+	c := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return errors.New("API server unavailable")
+		},
+	}).Build()
+	a := &attachment{name: "ea-test", engine: e, tun: x.tun, routes: routes, claimed: map[netip.Prefix]bool{},
+		held: map[netip.Prefix]bool{external.TailnetPrefix: true}}
+	p := &Provider{cfg: Config{Client: c, Mode: ModeExternal}, log: slog.New(slog.DiscardHandler),
+		lease:       &claim.Lease{Epoch: 1, Deadline: time.Minute},
+		attachments: map[types.UID]*attachment{"svc": a}}
+	ctx := context.Background()
+	p.reconcile(ctx)
+	if !x.toGVPC(t, extPeerA, extWorkload) || !x.toGVPC(t, extPeerB, extWorkload) {
+		t.Fatal("the netmap's peers do not forward while discovery fails")
+	}
+
+	// Peer B leaves the netmap; the engine stays primary.
+	left := both
+	left.Peers = both.Peers[:1]
+	e.set(left, true)
+	p.reconcile(ctx)
+	if x.toGVPC(t, extPeerB, extWorkload) || x.toTailnet(extWorkload, extPeerB) {
+		t.Error("a peer that left the netmap still forwards while discovery fails")
+	}
+	if !x.toGVPC(t, extPeerA, extWorkload) {
+		t.Error("the peer still in the netmap stopped forwarding")
+	}
+
+	// Peer B returns.
+	e.set(both, true)
+	p.reconcile(ctx)
+	if !x.toGVPC(t, extPeerB, extWorkload) {
+		t.Error("a peer back in the netmap is not admitted again")
+	}
+
+	// The engine stops being primary: the gate closes.
+	lost := both
+	lost.PrimaryRoutes = nil
+	e.set(lost, true)
+	p.reconcile(ctx)
+	if x.toGVPC(t, extPeerA, extWorkload) {
+		t.Error("an attachment that lost primary still forwards while discovery fails")
 	}
 }

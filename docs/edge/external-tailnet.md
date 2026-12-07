@@ -137,7 +137,7 @@ Toward the gVPC, a packet forwards only while:
 
 Toward the tailnet, a packet forwards only while the lease and the route claim hold, its destination is such a peer and its source is in the `advertisedPrefixes`.
 
-The instance rereads the netmap on every reconcile, once a second by default (`Tick`). A peer that leaves the netmap stops at the next reconcile, and the engine's ACL denials are counted then too. A prefix removed from the `advertisedPrefixes` stops forwarding at the next reconcile even if the netmap can't be read then. A prefix added waits for a netmap. Peers have no lease of their own: the instance lease bounds them all. While the engine's map stream is down, the instance admits no peer it doesn't already forward for, and it releases the route claim, which stops forwarding until the stream is back.
+The instance rereads the netmap on every reconcile, once a second by default (`Tick`). A peer that leaves the netmap stops at the next reconcile, even one that can't list the `EdgeService`s, and the engine's ACL denials are counted then too. A prefix removed from the `advertisedPrefixes` stops forwarding at the next reconcile even if the netmap can't be read then. A prefix added waits for a netmap. Peers have no lease of their own: the instance lease bounds them all. While the engine's map stream is down, the instance admits no peer it doesn't already forward for, and it releases the route claim, which stops forwarding until the stream is back.
 
 Every dropped packet is counted in `galactic_tailnet_provider_dropped_packets_total`, labelled `to_vpc` toward the gVPC and `to_devices` toward the tailnet:
 
