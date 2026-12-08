@@ -15,13 +15,15 @@ Images:
 
 `config/masque` holds the manifests. None of them is in the root `config/kustomization.yaml`. CI stamps both images into the `galactic-kustomize` bundle at the tag of the same build, so an overlay of that bundle needs no image pin. The TUN device plugin's image is a third-party image pinned by digest, which CI does not stamp or mirror.
 
-| Path                                                | Applies                                                                                                                                                                      | Needs from an overlay                                                                                                                 |
-| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `config/galactic-edge/tun-device-plugin`            | DaemonSet `galactic-system/tun-device-plugin`, which serves `devic.es/tun` on the nodes labeled `galactic.datumapis.com/node=edge` and `galactic.datumapis.com/edge=enabled` | Nothing                                                                                                                               |
-| `config/masque`                                     | Namespace `masque-system`, both ServiceAccounts, the authority's RBAC, and the `EdgeProvider` named `masque`                                                                 | Nothing                                                                                                                               |
-| `config/masque/authority`                           | The `masque-authority` Deployment and Service                                                                                                                                | `--cell`, and Secret `masque-authority-tls` for `masque-authority.masque-system.svc`                                                  |
-| `config/masque/provider`                            | The `masque-provider` Deployment. It ships no Service                                                                                                                        | `--authority`, Secret `masque-provider-tls` for that name, ConfigMap `masque-authority-ca` (`ca.crt`), and how clients reach the pods |
-| `config/masque/provider/components/public-listener` | The `EdgeService` and `EdgeListener` of the public listener, the provider's read access to that `EdgeService`, and `--listener-service`                                      | The ingress gVPC's UID and `/64`, and the listener's addresses ([public listener](#public-listener))                                  |
+| Path                                                  | Applies                                                                                                                                                                      | Needs from an overlay                                                                                                                 |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `config/galactic-edge/tun-device-plugin`              | DaemonSet `galactic-system/tun-device-plugin`, which serves `devic.es/tun` on the nodes labeled `galactic.datumapis.com/node=edge` and `galactic.datumapis.com/edge=enabled` | Nothing                                                                                                                               |
+| `config/masque`                                       | Namespace `masque-system`, both ServiceAccounts, the authority's RBAC, and the `EdgeProvider` named `masque`                                                                 | Nothing                                                                                                                               |
+| `config/masque/authority`                             | The `masque-authority` Deployment and Service                                                                                                                                | `--cell`, and Secret `masque-authority-tls` for `masque-authority.masque-system.svc`                                                  |
+| `config/masque/provider`                              | The `masque-provider` Deployment. It ships no Service                                                                                                                        | `--authority`, Secret `masque-provider-tls` for that name, ConfigMap `masque-authority-ca` (`ca.crt`), and how clients reach the pods |
+| `config/masque/provider/components/public-listener`   | The `EdgeService` and `EdgeListener` of the public listener, the provider's read access to that `EdgeService`, and `--listener-service`                                      | The ingress gVPC's UID and `/64`, and the listener's addresses ([public listener](#public-listener))                                  |
+| `config/masque/provider/components/workload-identity` | `--workload-identity`, the namespace `masque-workload-identity`, and the provider's read access to the networks' configurations, `EdgeService`s and VPCs                     | Nothing. Each network then needs a pool and a configuration ([workload identity admission](#workload-identity-admission))             |
+| `config/masque/workload-identity-pool`                | One network's pool `EdgeService`                                                                                                                                             | The VPC's namespace, name and UID, the pool's prefix and client pool, and its traffic policies                                        |
 
 The [certificates](#certificates) section covers both Secrets and the CA.
 For shared logical gateway hostnames, use [managed endpoints](#managed-endpoints)
@@ -408,6 +410,21 @@ To keep the window to the DNS TTL:
 
 To roll back, remove the component from the overlay, add the Service back if it was removed, and apply. The pods roll back to the pod network. Then point the hostname at the Service's address again. The same window applies in reverse. Each pod deletes its listener attachment on shutdown, and pruning the overlay removes the listener's `EdgeService`, `EdgeListener` and policies.
 
+### Workload identity admission
+
+With `--workload-identity`, the provider also admits workloads by a token from an issuer the project registered, as the [workload identity design](../designs/masque/workload-identity.md) describes. A router sends a JWT to token admission and every other credential to the grant authority, unchanged, so operator grants and authorized keys keep their path. Without the flag, nothing changes.
+
+A network admits by identity while two objects exist for it in the cell:
+
+- its configuration: ConfigMap `workload-identity-<VPC UID>` in the configuration namespace (`--workload-identity-namespace`, default `masque-workload-identity`), labelled `masque.galactic.datumapis.com/workload-identity: config`, with the network's issuers, keys, audiences, rules and freshness stamp in `config.json`;
+- its pool: an `EdgeService` in the VPC's namespace, labelled `masque.galactic.datumapis.com/workload-identity: pool`, that core has admitted. Each session takes a `/96` from its one prefix.
+
+The provider lists and watches both, so a change to either takes effect without a restart. To serve a network:
+
+1. Include `config/masque/provider/components/workload-identity` in the provider overlay. It adds the flag, the configuration namespace and the provider's read access to its ConfigMaps, to `EdgeService`s and to VPCs.
+2. Apply `config/masque/workload-identity-pool` for the network, patching the VPC's namespace, name and UID, the pool's prefix, its client pool and its traffic policies. Keep the pool's ranges apart from every ledger's and every authorized key's.
+3. Write the network's configuration into its ConfigMap. The control plane renders it from the project's registered issuers.
+
 ### Certificates
 
 The provider pods need two certificates and one CA:
@@ -464,19 +481,21 @@ A `secret` source works the same way. Keep `path: ca.crt`, or set `--grant-autho
 
 ## Configuration
 
-| Flag                      | Default                                   | Meaning                                                                                                                     |
-| ------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `--provider`              | none, required                            | The `EdgeProvider` the pod runs as                                                                                          |
-| `--authority`             | none, required                            | The `host[:port]` clients send as `:authority`; a request naming another one gets 400. With a public listener, its hostname |
-| `--listen`                | `:8443`                                   | UDP address of the HTTP/3 server; only `:port` with a public listener                                                       |
-| `--listen-tcp`            | `:8443`                                   | TCP address of the HTTP/2 server; empty serves HTTP/3 only; only `:port` with a public listener                             |
-| `--listener-service`      | none                                      | `namespace/name` of the public listener's `EdgeService`; see [Public listener](#public-listener)                            |
-| `--health-listen`         | `:9188`                                   | TCP address of `/healthz`, `/readyz` and `/metrics`                                                                         |
-| `--tls-cert`, `--tls-key` | `/etc/masque-provider/tls/tls.{crt,key}`  | Server certificate and key, reread when either file changes                                                                 |
-| `--grant-authority-url`   | none, required                            | `https://` base URL of `masque-authority serve`                                                                             |
-| `--grant-authority-ca`    | `/etc/masque-provider/authority/ca.crt`   | PEM roots the authority's certificate must chain to, reread when the file changes                                           |
-| `--grant-authority-token` | `/var/run/secrets/masque-authority/token` | Projected ServiceAccount token with audience `masque-authority`, reread on every call                                       |
-| `--log-level`             | `LOG_LEVEL`, then `info`                  | Log level                                                                                                                   |
+| Flag                            | Default                                   | Meaning                                                                                                                     |
+| ------------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `--provider`                    | none, required                            | The `EdgeProvider` the pod runs as                                                                                          |
+| `--authority`                   | none, required                            | The `host[:port]` clients send as `:authority`; a request naming another one gets 400. With a public listener, its hostname |
+| `--listen`                      | `:8443`                                   | UDP address of the HTTP/3 server; only `:port` with a public listener                                                       |
+| `--listen-tcp`                  | `:8443`                                   | TCP address of the HTTP/2 server; empty serves HTTP/3 only; only `:port` with a public listener                             |
+| `--listener-service`            | none                                      | `namespace/name` of the public listener's `EdgeService`; see [Public listener](#public-listener)                            |
+| `--workload-identity`           | `false`                                   | Also admit workloads by a token from a registered issuer; see [Workload identity admission](#workload-identity-admission)   |
+| `--workload-identity-namespace` | `masque-workload-identity`                | Namespace of the networks' configurations; see [Workload identity admission](#workload-identity-admission)                  |
+| `--health-listen`               | `:9188`                                   | TCP address of `/healthz`, `/readyz` and `/metrics`                                                                         |
+| `--tls-cert`, `--tls-key`       | `/etc/masque-provider/tls/tls.{crt,key}`  | Server certificate and key, reread when either file changes                                                                 |
+| `--grant-authority-url`         | none, required                            | `https://` base URL of `masque-authority serve`                                                                             |
+| `--grant-authority-ca`          | `/etc/masque-provider/authority/ca.crt`   | PEM roots the authority's certificate must chain to, reread when the file changes                                           |
+| `--grant-authority-token`       | `/var/run/secrets/masque-authority/token` | Projected ServiceAccount token with audience `masque-authority`, reread on every call                                       |
+| `--log-level`                   | `LOG_LEVEL`, then `info`                  | Log level                                                                                                                   |
 
 The HTTP/2 server needs Extended CONNECT ([RFC 8441](https://www.rfc-editor.org/rfc/rfc8441)), which Go's `net/http` offers only when the process starts with `GODEBUG` containing `http2xconnect=1`. The image sets it. With `--listen-tcp` set and the variable missing, the provider exits at startup rather than serve a listener no client can use. An overlay that sets `GODEBUG` for another reason must keep `http2xconnect=1` in it.
 
