@@ -6,6 +6,8 @@ package workloadidentity
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/base64"
 	"maps"
 	"math/big"
@@ -66,6 +68,22 @@ func TestLoadConfigAcceptsRSAKeysUpTo8192Bits(t *testing.T) {
 			key := map[string]any{memberKeyType: keyTypeRSA, "n": enc(n.Bytes()), "e": enc([]byte{1, 0, 1})}
 			mustLoad(t, testConfigFile(key))
 		})
+	}
+}
+
+func TestVerifyAcceptsAnRSAKeyOver4096Bits(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 4608)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer := &testSigner{alg: algRS256, kid: testKID, rsaKey: key}
+	cfg := mustLoad(t, testConfigFile(signer.jwk()))
+	got, err := Verify(cfg, Request{Credential: signer.token(testClaims("one")), Now: at(testNow)})
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if got.Issuer != testIssuer || got.TokenID != "one" {
+		t.Fatalf("Verify = %+v", got)
 	}
 }
 

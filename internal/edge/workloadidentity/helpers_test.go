@@ -5,11 +5,13 @@
 package workloadidentity
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"maps"
@@ -85,6 +87,57 @@ func (s *testSigner) jwk() map[string]any {
 	return key
 }
 
+// sign returns a compact JWS of claims, with header.
+func (s *testSigner) sign(header, claims map[string]any) string {
+	return s.signBytes(mustJSON(header), mustJSON(claims))
+}
+
+// signBytes returns a compact JWS of a payload, with a header, both as given.
+func (s *testSigner) signBytes(header, payload []byte) string {
+	enc := base64.RawURLEncoding.EncodeToString
+	input := enc(header) + "." + enc(payload)
+	digest := sha256.Sum256([]byte(input))
+	var signature []byte
+	switch {
+	case s.edKey != nil:
+		signature = ed25519.Sign(s.edKey, []byte(input))
+	case s.ecKey != nil:
+		r, sv, err := ecdsa.Sign(rand.Reader, s.ecKey, digest[:])
+		if err != nil {
+			panic(err)
+		}
+		signature = append(r.FillBytes(make([]byte, 32)), sv.FillBytes(make([]byte, 32))...)
+	case s.rsaKey != nil:
+		var err error
+		if signature, err = rsa.SignPKCS1v15(rand.Reader, s.rsaKey, crypto.SHA256, digest[:]); err != nil {
+			panic(err)
+		}
+	}
+	return input + "." + enc(signature)
+}
+
+// token signs claims with the signer's own algorithm and key ID.
+func (s *testSigner) token(claims map[string]any) string {
+	return s.sign(s.header(), claims)
+}
+
+func (s *testSigner) header() map[string]any {
+	return map[string]any{memberAlgorithm: s.alg, memberKeyID: s.kid, "typ": "JWT"}
+}
+
+// testClaims returns claims that every check accepts, with token ID id.
+func testClaims(id string) map[string]any {
+	return map[string]any{
+		claimIssuer:   testIssuer,
+		claimSubject:  testSubject,
+		claimAudience: testAudience,
+		claimIssuedAt: testNow - 10,
+		claimExpiry:   testNow + 290,
+		claimTokenID:  id,
+		testClaim:     testProject,
+	}
+}
+
 // with returns a copy of m with name set to value, or deleted when value is
 // removed{}.
 func with(m map[string]any, name string, value any) map[string]any {
@@ -141,4 +194,8 @@ func mustJSON(v any) []byte {
 		panic(err)
 	}
 	return data
+}
+
+func at(seconds int64) time.Time {
+	return time.Unix(seconds, 0)
 }
