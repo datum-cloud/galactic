@@ -74,15 +74,15 @@ func servingProducers(endpoint *networkv1alpha1.ServiceEndpoint, consumer *cloud
 // changing. A caller should recompute it when a ServiceEndpointProducerReport
 // changes and at the time NextProducerReportExpiry returns.
 func ProgrammingPlan(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *networkv1alpha1.ServiceEndpoint,
-	attachments []*cloudv1alpha1.VPCAttachment, consumerVPCIdentity string,
+	attachments []*cloudv1alpha1.VPCAttachment, consumerVPCIdentity string, edge ...EdgeInputs,
 ) (ProgrammingRequirements, error) {
-	return ProgrammingPlanAt(policy, endpoint, attachments, consumerVPCIdentity, time.Now())
+	return ProgrammingPlanAt(policy, endpoint, attachments, consumerVPCIdentity, time.Now(), edge...)
 }
 
 // ProgrammingPlanAt is ProgrammingPlan with producer reports judged current
 // or expired as of now.
 func ProgrammingPlanAt(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *networkv1alpha1.ServiceEndpoint,
-	attachments []*cloudv1alpha1.VPCAttachment, consumerVPCIdentity string, now time.Time,
+	attachments []*cloudv1alpha1.VPCAttachment, consumerVPCIdentity string, now time.Time, edge ...EdgeInputs,
 ) (ProgrammingRequirements, error) {
 	plan := ProgrammingRequirements{}
 	if policy == nil || endpoint == nil {
@@ -114,8 +114,10 @@ func ProgrammingPlanAt(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *net
 	nodes := map[string]bool{}
 	selected, placed := 0, 0
 	sorted := sortedAttachments(attachments)
-	for _, a := range sorted {
-		if !selector.Matches(labels.Set(a.Labels)) {
+	workloads := len(sorted)
+	sorted = append(sorted, edgeConsumers(policy, endpoint, consumerVPCIdentity, now, edge)...)
+	for index, a := range sorted {
+		if index < workloads && !selector.Matches(labels.Set(a.Labels)) {
 			continue
 		}
 		if !consumerMatchesVPC(policy, a, consumerVPCIdentity) {
@@ -125,7 +127,7 @@ func ProgrammingPlanAt(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *net
 		if a.DeletionTimestamp == nil && a.Status.Node != "" {
 			placed++
 		}
-		if a.DeletionTimestamp != nil || !ready[types.NamespacedName{Namespace: a.Namespace, Name: a.Name}] {
+		if a.DeletionTimestamp != nil || (index < workloads && !ready[types.NamespacedName{Namespace: a.Namespace, Name: a.Name}]) {
 			continue
 		}
 		selected++

@@ -142,6 +142,34 @@ spec:
                 - name
                 - uid
                 type: object
+              edgeServiceRefs:
+                description: EdgeServiceRefs additionally select packet-access consumers
+                  of these immutable service grants.
+                items:
+                  properties:
+                    name:
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    namespace:
+                      maxLength: 63
+                      minLength: 1
+                      type: string
+                    uid:
+                      maxLength: 36
+                      minLength: 1
+                      type: string
+                  required:
+                  - name
+                  - namespace
+                  - uid
+                  type: object
+                maxItems: 64
+                type: array
+                x-kubernetes-list-map-keys:
+                - namespace
+                - name
+                x-kubernetes-list-type: map
               frontend:
                 description: |-
                   Frontend is the address presented inside the consumer VPC. When set,
@@ -209,6 +237,8 @@ spec:
               rule: '!has(self.frontend) || has(self.consumerVPCRef)'
             - message: frontend requires authorization
               rule: '!has(self.frontend) || has(self.authorization)'
+            - message: edgeServiceRefs require a translated frontend and consumerVPCRef
+              rule: '!has(self.edgeServiceRefs) || (has(self.frontend) && has(self.consumerVPCRef))'
           status:
             description: ServiceRoutePolicyStatus contains policy conditions and fenced
               node reports.

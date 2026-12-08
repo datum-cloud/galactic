@@ -336,6 +336,7 @@ type ServiceRoutePolicy struct {
 // ServiceRoutePolicySpec defines service selection and attachment eligibility.
 // +kubebuilder:validation:XValidation:rule="!has(self.frontend) || has(self.consumerVPCRef)",message="frontend requires consumerVPCRef"
 // +kubebuilder:validation:XValidation:rule="!has(self.frontend) || has(self.authorization)",message="frontend requires authorization"
+// +kubebuilder:validation:XValidation:rule="!has(self.edgeServiceRefs) || (has(self.frontend) && has(self.consumerVPCRef))",message="edgeServiceRefs require a translated frontend and consumerVPCRef"
 type ServiceRoutePolicySpec struct {
 	// ServiceRef identifies the ServiceEndpoint in this namespace.
 	// +kubebuilder:validation:Required
@@ -363,6 +364,14 @@ type ServiceRoutePolicySpec struct {
 	// +kubebuilder:validation:Required
 	AttachmentSelector metav1.LabelSelector `json:"attachmentSelector"`
 
+	// EdgeServiceRefs additionally select packet-access consumers of these immutable service grants.
+	// +optional
+	// +listType=map
+	// +listMapKey=namespace
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=64
+	EdgeServiceRefs []ServiceRouteEdgeServiceReference `json:"edgeServiceRefs,omitempty"`
+
 	// ProtocolPorts limits the traffic that the route is intended to carry.
 	// An empty list means the endpoint's declared port and protocol are used.
 	// +optional
@@ -373,6 +382,18 @@ type ServiceRoutePolicySpec struct {
 	// policy applies in every region where the endpoint is available.
 	// +optional
 	Region string `json:"region,omitempty"`
+}
+
+type ServiceRouteEdgeServiceReference struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Namespace string `json:"namespace"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Name string `json:"name"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=36
+	UID string `json:"uid"`
 }
 
 // ServiceRouteAuthorization defines persistent or time-bounded access.

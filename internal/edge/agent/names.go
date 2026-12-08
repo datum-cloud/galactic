@@ -5,8 +5,6 @@
 package agent
 
 import (
-	"crypto/sha256"
-	"encoding/binary"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -15,34 +13,16 @@ import (
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/hostattach"
 	"go.datum.net/galactic/internal/plumbing/intf"
+	"go.datum.net/galactic/pkg/edgelink"
 )
-
-const base62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-
-// handleLen is the length of the per-attachment handle in link names: the
-// host link name is E, nine characters of VPC and the handle, the 15
-// characters a Linux interface name allows.
-const handleLen = 5
 
 // Pod-local routing tables of attachment VRFs come from
 // [podTableBase, podTableBase+podTableSpan), clear of the kernel's reserved
 // tables and of the small IDs a pod's own VRFs usually take.
 const (
-	podTableBase = 0x10000000
-	podTableSpan = 0x01000000
+	podTableBase = edgelink.PodTableBase
+	podTableSpan = edgelink.PodTableSpan
 )
-
-// handle derives a short base62 handle and a pod table from the UID.
-func handle(uid string) (string, uint32) {
-	sum := sha256.Sum256([]byte(uid))
-	n := binary.BigEndian.Uint64(sum[:8])
-	var b strings.Builder
-	for range handleLen {
-		b.WriteByte(base62[n%62])
-		n /= 62
-	}
-	return b.String(), podTableBase + binary.BigEndian.Uint32(sum[8:12])%podTableSpan
-}
 
 // desired builds the host state of an admitted, allocated attachment. The
 // host link's name stays outside the CNI's G…H pattern, so datapath repair
@@ -52,11 +32,11 @@ func desired(att *galacticv1alpha1.EdgeAttachment, mtu int) (hostattach.Attachme
 	if err != nil {
 		return hostattach.Attachment{}, fmt.Errorf("address %q: %w", att.Status.Address, err)
 	}
-	h, table := handle(string(att.UID))
+	h, table := edgelink.Handle(string(att.UID))
 	a := hostattach.Attachment{
 		ID:       hostattach.LinkID(att.Status.VPC, string(att.UID)),
 		HostVRF:  intf.GenerateInterfaceNameVRF(att.Status.VPC),
-		HostLink: fmt.Sprintf("E%09s%s", att.Status.VPC, h),
+		HostLink: edgelink.HostName(att.Status.VPC, string(att.UID)),
 		PodVRF:   "gv" + h,
 		PodTable: table,
 		PodLink:  "ge" + h,

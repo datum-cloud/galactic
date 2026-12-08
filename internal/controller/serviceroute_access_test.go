@@ -16,6 +16,8 @@ import (
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	networkv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	edge "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/pkg/edgelink"
 )
 
 const (
@@ -153,6 +155,7 @@ func pscFixture(t *testing.T) (
 	scheme := runtime.NewScheme()
 	_ = cloudv1alpha1.AddToScheme(scheme)
 	_ = networkv1alpha1.AddToScheme(scheme)
+	_ = edge.AddToScheme(scheme)
 	now := time.Now()
 	p := &networkv1alpha1.ServiceRoutePolicy{
 		ObjectMeta: metav1.ObjectMeta{
@@ -257,6 +260,66 @@ func pscFixture(t *testing.T) (
 		Now:             func() time.Time { return now },
 	}
 	return r, p, e
+}
+
+func TestGatewayDNSRefWithdrawalRemovesOnlyEdgeConsumer(t *testing.T) {
+	reconciler, policy, _ := pscFixture(t)
+	ctx := context.Background()
+	pin := networkv1alpha1.ServiceRouteEdgeServiceReference{Namespace: policy.Namespace, Name: "gateway", UID: "grant"}
+	provider := edge.EdgeProviderReference{Name: "masque"}
+	conditions := func(names ...string) []metav1.Condition {
+		var result []metav1.Condition
+		for _, name := range names {
+			result = append(result, metav1.Condition{Type: name, Status: metav1.ConditionTrue, ObservedGeneration: 1})
+		}
+		return result
+	}
+	service := &edge.EdgeService{ObjectMeta: metav1.ObjectMeta{Namespace: pin.Namespace, Name: pin.Name, UID: "grant", Generation: 1},
+		Spec:   edge.EdgeServiceSpec{VPCRef: edge.EdgeVPCReference{Name: testPSCVPCName, UID: testPSCVPCName}, ProviderRef: provider, Capabilities: []string{"PacketAccess", "PrefixReachability"}, ClientPool: "fd01::/112"},
+		Status: edge.EdgeServiceStatus{ObservedGeneration: 1, Conditions: conditions("Admitted", "TrafficPolicyResolved"), Allocations: []edge.EdgeAllocation{{Address: "fd01::1", Attachment: "providers/ea-pod-grant", AttachmentUID: "attach"}}}}
+	handle, _ := edgelink.Handle("attach")
+	attachment := &edge.EdgeAttachment{ObjectMeta: metav1.ObjectMeta{Namespace: "providers", Name: "ea-pod-grant", UID: "attach", Generation: 1},
+		Spec:   edge.EdgeAttachmentSpec{PodUID: "pod", InstanceRef: edge.EdgeInstanceReference{Name: "ei-pod"}, ContractVersion: "v1alpha1", ProviderRef: provider, ServiceRef: edge.EdgeServiceReference(pin), Capabilities: []edge.EdgeCapability{{Name: "PacketAccess", Version: "v1"}}, PacketDevice: &edge.EdgePacketDevice{}},
+		Status: edge.EdgeAttachmentStatus{VPC: "vpc-identity", NodeName: reconciler.NodeName, HostLink: edgelink.HostName("vpc-identity", "attach"), PacketDevice: "gt" + handle, Address: "fd01::1", Conditions: conditions("Allocated", "Admitted", "Programmed", "Ready")}}
+	if err := reconciler.Create(ctx, service); err != nil {
+		t.Fatal(err)
+	}
+	if err := reconciler.Create(ctx, attachment); err != nil {
+		t.Fatal(err)
+	}
+	key := types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name}
+	if err := reconciler.Get(ctx, key, policy); err != nil {
+		t.Fatal(err)
+	}
+	policy.Spec.EdgeServiceRefs = []networkv1alpha1.ServiceRouteEdgeServiceReference{pin}
+	if err := reconciler.Update(ctx, policy); err != nil {
+		t.Fatal(err)
+	}
+	requests := reconciler.edgeServicePolicies(ctx, attachment)
+	if len(requests) != 1 || requests[0].NamespacedName != key {
+		t.Fatalf("watch targets: %v", requests)
+	}
+	check := func(want int) string {
+		t.Helper()
+		if _, err := reconciler.Reconcile(ctx, requests[0]); err != nil {
+			t.Fatal(err)
+		}
+		if err := reconciler.Get(ctx, key, policy); err != nil {
+			t.Fatal(err)
+		}
+		if len(reconciler.Applied[key]) != want || len(policy.Status.Nodes) != 1 || !policy.Status.Nodes[0].Ready {
+			t.Fatalf("applied %d, reports %+v", len(reconciler.Applied[key]), policy.Status.Nodes)
+		}
+		return policy.Status.Nodes[0].InputDigest
+	}
+	before := check(2)
+	if err := reconciler.Delete(ctx, service); err != nil {
+		t.Fatal(err)
+	}
+	after := check(1)
+	if after == before || reconciler.Programmer.(*retryRouteProgrammer).removeCalls == 0 {
+		t.Fatal("service deletion did not withdraw and re-acknowledge")
+	}
 }
 
 func TestConflictingPoliciesFailClosedAndRecover(t *testing.T) {

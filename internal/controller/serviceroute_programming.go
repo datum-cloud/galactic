@@ -93,9 +93,9 @@ func ackCurrent(published, report networkv1alpha1.ServiceRouteNodeStatus, now ti
 }
 
 func serviceProgrammingDigest(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *networkv1alpha1.ServiceEndpoint,
-	attachments []*cloudv1alpha1.VPCAttachment, vpcIdentity, nodeName string,
+	attachments []*cloudv1alpha1.VPCAttachment, vpcIdentity, nodeName string, edge ...serviceplan.EdgeInputs,
 ) string {
-	plan, err := serviceplan.ProgrammingPlan(policy, endpoint, attachments, vpcIdentity)
+	plan, err := serviceplan.ProgrammingPlan(policy, endpoint, attachments, vpcIdentity, edge...)
 	if err != nil || !slices.Contains(plan.Nodes, nodeName) {
 		return ""
 	}
