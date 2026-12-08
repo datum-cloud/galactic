@@ -122,7 +122,7 @@ func TestManagedPublicListenerTransports(t *testing.T) {
 	if !connectip.ExtendedConnectEnabled() {
 		t.Skip("HTTP/2 Extended CONNECT is unavailable in this process")
 	}
-	for _, address := range []string{"127.0.0.1:0", "[::1]:0"} {
+	for _, address := range []string{loopback4, loopback6} {
 		t.Run(address, func(t *testing.T) { testManagedPublicListener(t, address) })
 	}
 }
