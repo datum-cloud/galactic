@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"go.datum.net/galactic/internal/cloud/fabricidentity"
@@ -49,6 +50,12 @@ const (
 	// releasePendingRequeue is how often a held release is looked at again. The
 	// Work list is the only signal, and nothing watches it.
 	releasePendingRequeue = 15 * time.Second
+
+	// workListPageSize bounds how many Work objects one list request returns.
+	// Work carries its full manifests, so an unbounded list grows with
+	// everything the hub propagates, and decoding it whole exhausts the
+	// controller's memory long before the hub runs out of Work.
+	workListPageSize = 500
 )
 
 var workGVK = schema.GroupVersionKind{
@@ -134,26 +141,37 @@ func (h *releaseHolds) publish(now time.Time) {
 // deletion, so a member that is offline or unhealthy keeps its Work and shows
 // up here. Work is matched by the manifest it carries rather than by labels or
 // annotations, which differ across Karmada versions; the cost is one list of
-// Work per collected identity.
+// Work per collected identity. The list is read a page at a time and each page
+// is dropped once scanned, so memory stays bounded by the page size rather
+// than by how much the hub propagates.
 func (r *NetworkFabricIdentityReconciler) membersCarrying(
 	ctx context.Context,
 	namespace string,
 	networkName string,
 ) ([]string, error) {
-	works := &unstructured.UnstructuredList{}
-	works.SetGroupVersionKind(workGVK.GroupVersion().WithKind("WorkList"))
-	if err := r.Hub.List(ctx, works); err != nil {
-		return nil, fmt.Errorf("list the members still carrying the fabric identity for network %q: %w", networkName, err)
-	}
-
 	seen := map[string]struct{}{}
-	for i := range works.Items {
-		work := &works.Items[i]
-		member, ok := strings.CutPrefix(work.GetNamespace(), memberExecutionNamespacePrefix)
-		if !ok || !workCarries(work, namespace, networkName) {
-			continue
+	next := ""
+	for {
+		works := &unstructured.UnstructuredList{}
+		works.SetGroupVersionKind(workGVK.GroupVersion().WithKind("WorkList"))
+		opts := []client.ListOption{client.Limit(workListPageSize)}
+		if next != "" {
+			opts = append(opts, client.Continue(next))
 		}
-		seen[member] = struct{}{}
+		if err := r.Hub.List(ctx, works, opts...); err != nil {
+			return nil, fmt.Errorf("list the members still carrying the fabric identity for network %q: %w", networkName, err)
+		}
+		for i := range works.Items {
+			work := &works.Items[i]
+			member, ok := strings.CutPrefix(work.GetNamespace(), memberExecutionNamespacePrefix)
+			if !ok || !workCarries(work, namespace, networkName) {
+				continue
+			}
+			seen[member] = struct{}{}
+		}
+		if next = works.GetContinue(); next == "" {
+			break
+		}
 	}
 
 	members := make([]string, 0, len(seen))
