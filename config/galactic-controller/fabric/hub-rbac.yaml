@@ -14,3 +14,8 @@ rules:
   - apiGroups: [policy.karmada.io]
     resources: [clusterpropagationpolicies]
     verbs: [get, list, watch, create, update, patch, delete]
+  # Read-only: a gone network's claim is held while a member still has Work for
+  # its identity.
+  - apiGroups: [work.karmada.io]
+    resources: [works]
+    verbs: [get, list, watch]

@@ -305,3 +305,35 @@ func boundClaim(networkName string, policy ipamv1alpha1.ReclaimPolicy) []client.
 	allocation.Spec.ReclaimPolicy = policy
 	return []client.Object{ipClaim, allocation}
 }
+
+// A claim's name is all that records which network holds it, so it has to
+// read back as the network it was built from, dots in the name included.
+func TestAClaimNameReadsBackAsItsNetwork(t *testing.T) {
+	for _, tc := range []struct{ namespace, name string }{
+		{"project-a", "net"},
+		{"project-a", "net.with.dots"},
+		{"a-b", "c"},
+	} {
+		got, ok := NetworkFromClaimName(ClaimName(tc.namespace, tc.name))
+		if !ok || got.Namespace != tc.namespace || got.Name != tc.name {
+			t.Errorf("%s/%s read back as %v, %v", tc.namespace, tc.name, got, ok)
+		}
+	}
+}
+
+// A name that is not a claim's, or that was shortened by a hash and no longer
+// holds the network's name, is not a network.
+func TestANameThatIsNotANetworksClaimIsRefused(t *testing.T) {
+	for _, name := range []string{
+		"",
+		"fabric-identity.",
+		"fabric-identity.ns",
+		"fabric-identity..net",
+		"other.ns.net",
+		ClaimName("ns", strings.Repeat("n", 300)),
+	} {
+		if got, ok := NetworkFromClaimName(name); ok {
+			t.Errorf("%q must not read as a network, got %v", name, got)
+		}
+	}
+}

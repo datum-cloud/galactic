@@ -283,6 +283,8 @@ func newIdentityFixture(t *testing.T, presences ...string) *identityFixture {
 	scheme.AddKnownTypeWithName(clusterPropagationPolicyGVK, &unstructured.Unstructured{})
 	scheme.AddKnownTypeWithName(clusterPropagationPolicyGVK.GroupVersion().WithKind("ClusterPropagationPolicyList"),
 		&unstructured.UnstructuredList{})
+	scheme.AddKnownTypeWithName(workGVK, &unstructured.Unstructured{})
+	scheme.AddKnownTypeWithName(workGVK.GroupVersion().WithKind("WorkList"), &unstructured.UnstructuredList{})
 
 	network := &networkingv1alpha.Network{}
 	network.Namespace = testNamespace

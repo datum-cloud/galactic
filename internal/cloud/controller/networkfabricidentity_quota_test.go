@@ -21,12 +21,16 @@ import (
 	"context"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	ipamv1alpha1 "go.miloapis.com/ipam/pkg/apis/ipam/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 )
 
 // Every network claims its identity in the platform's one project, under that
@@ -206,5 +210,184 @@ func TestALiveNetworkThatReadsGoneIsNotCollected(t *testing.T) {
 	}
 	if n := f.liveClaims(); n != 1 {
 		t.Fatalf("a network that lives must keep its claim, got %d claims", n)
+	}
+}
+
+// work builds the Karmada Work a member keeps for the identity until it has
+// applied the identity's deletion.
+func identityWork(member string) *unstructured.Unstructured {
+	work := &unstructured.Unstructured{Object: map[string]any{
+		"spec": map[string]any{"workload": map[string]any{"manifests": []any{
+			map[string]any{
+				"apiVersion": cloudv1alpha1.GroupVersion.String(),
+				"kind":       fabricIdentityKind,
+				"metadata":   map[string]any{"namespace": testNamespace, "name": testNetworkName},
+			},
+		}}},
+	}}
+	work.SetGroupVersionKind(workGVK)
+	work.SetNamespace(memberExecutionNamespacePrefix + member)
+	work.SetName("work-" + member)
+	return work
+}
+
+func (f *identityFixture) reconcileGone() ctrl.Result {
+	f.t.Helper()
+	result, err := f.reconciler.Reconcile(f.ctx, ctrl.Request{
+		NamespacedName: types.NamespacedName{Namespace: testNamespace, Name: testNetworkName},
+	})
+	if err != nil {
+		f.t.Fatalf("reconcile: %v", err)
+	}
+	return result
+}
+
+// A cell that is unreachable when its network is deleted keeps its Work, so
+// the claim stays until the cell has dropped the identity, and the hold is
+// reported through the gauge.
+func TestTheClaimStaysUntilEveryMemberDropsTheIdentity(t *testing.T) {
+	f := newIdentityFixture(t, "us-central-1")
+	f.reconcile()
+	for _, member := range []string{"cell-a", "cell-b"} {
+		if err := f.hub.Create(f.ctx, identityWork(member)); err != nil {
+			t.Fatalf("create the work for %q: %v", member, err)
+		}
+	}
+
+	f.deleteNetwork()
+	result := f.reconcileGone()
+	if f.liveClaims() != 1 {
+		t.Fatal("members still carry the identity, so the claim must stay")
+	}
+	if result.RequeueAfter == 0 {
+		t.Fatal("a held release must be looked at again")
+	}
+	if got := testutil.CollectAndCount(releasePendingAge); got != 2 {
+		t.Fatalf("each holding member needs a series, got %d", got)
+	}
+
+	// cell-a applies the deletion; cell-b is still unreachable.
+	if err := f.hub.Delete(f.ctx, identityWork("cell-a")); err != nil {
+		t.Fatalf("delete the work: %v", err)
+	}
+	f.reconcileGone()
+	if f.liveClaims() != 1 {
+		t.Fatal("one member still carries the identity, so the claim must stay")
+	}
+	if got := testutil.CollectAndCount(releasePendingAge); got != 1 {
+		t.Fatalf("only cell-b still holds, got %d series", got)
+	}
+
+	// cell-b recovers.
+	if err := f.hub.Delete(f.ctx, identityWork("cell-b")); err != nil {
+		t.Fatalf("delete the work: %v", err)
+	}
+	if result := f.reconcileGone(); result.RequeueAfter != 0 {
+		t.Fatal("nothing is held any more")
+	}
+	if f.liveClaims() != 0 {
+		t.Fatal("every member has dropped the identity, so the claim must be released")
+	}
+	if got := testutil.CollectAndCount(releasePendingAge); got != 0 {
+		t.Fatalf("a released claim must leave no series, got %d", got)
+	}
+}
+
+// freshReconciler is what a restart or a leader change gives: the same hub and
+// address service, and none of the old process's memory, metrics included.
+func (f *identityFixture) freshReconciler() *NetworkFabricIdentityReconciler {
+	releasePendingAge.Reset()
+	old := f.reconciler
+	return &NetworkFabricIdentityReconciler{
+		Networks:          old.Networks,
+		NetworkReader:     old.NetworkReader,
+		Hub:               old.Hub,
+		IPAM:              old.IPAM,
+		IdentityClass:     old.IdentityClass,
+		IdentityNamespace: old.IdentityNamespace,
+	}
+}
+
+// resync returns what the reconciler would enqueue, as the controller would
+// receive it.
+func resync(t *testing.T, r *NetworkFabricIdentityReconciler) []types.NamespacedName {
+	t.Helper()
+	var keys []types.NamespacedName
+	if err := r.resyncReleases(context.Background(), func(key types.NamespacedName) {
+		keys = append(keys, key)
+	}); err != nil {
+		t.Fatalf("resync: %v", err)
+	}
+	return keys
+}
+
+// A hold is not remembered by the process that made it. A new leader, with no
+// delayed request and no hold map, must still find the gone network from its
+// claim and release it once the last member drops the identity, without
+// anything re-enqueuing the deleted network.
+func TestAHeldReleaseSurvivesARestart(t *testing.T) {
+	f := newIdentityFixture(t, "us-central-1")
+	f.reconcile()
+	if err := f.hub.Create(f.ctx, identityWork("cell-a")); err != nil {
+		t.Fatalf("create the work: %v", err)
+	}
+
+	f.deleteNetwork()
+	f.reconcileGone()
+	if f.liveClaims() != 1 {
+		t.Fatal("the member still carries the identity, so the claim must stay")
+	}
+
+	// The process that held it is gone. Its requeue and hold map go with it.
+	fresh := f.freshReconciler()
+	key := types.NamespacedName{Namespace: testNamespace, Name: testNetworkName}
+
+	// The member is still holding on: the new leader finds the claim, holds it
+	// again and reports it.
+	keys := resync(t, fresh)
+	if len(keys) != 1 || keys[0] != key {
+		t.Fatalf("the gone network's claim must be found from the claim alone, got %v", keys)
+	}
+	if result, err := fresh.Reconcile(f.ctx, ctrl.Request{NamespacedName: keys[0]}); err != nil || result.RequeueAfter == 0 {
+		t.Fatalf("the new leader must hold the claim and look again, got %+v, %v", result, err)
+	}
+	if f.liveClaims() != 1 {
+		t.Fatal("the claim must stay while the member still carries the identity")
+	}
+	if got := testutil.CollectAndCount(releasePendingAge); got != 1 {
+		t.Fatalf("the new leader must report the hold, got %d series", got)
+	}
+
+	// The member recovers while no process is waiting on it. The next resync
+	// is what notices.
+	if err := f.hub.Delete(f.ctx, identityWork("cell-a")); err != nil {
+		t.Fatalf("delete the work: %v", err)
+	}
+	other := f.freshReconciler()
+	keys = resync(t, other)
+	if len(keys) != 1 || keys[0] != key {
+		t.Fatalf("a claim still outstanding must be found again, got %v", keys)
+	}
+	if _, err := other.Reconcile(f.ctx, ctrl.Request{NamespacedName: keys[0]}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if f.liveClaims() != 0 {
+		t.Fatal("every member has dropped the identity, so the claim must be released")
+	}
+	if got := testutil.CollectAndCount(releasePendingAge); got != 0 {
+		t.Fatalf("a released claim must leave no series, got %d", got)
+	}
+	if keys := resync(t, other); len(keys) != 0 {
+		t.Fatalf("a released claim must not be found again, got %v", keys)
+	}
+}
+
+// A network that still exists keeps its claim, so the resync leaves it alone.
+func TestTheResyncLeavesALiveNetworksClaim(t *testing.T) {
+	f := newIdentityFixture(t, "us-central-1")
+	f.reconcile()
+
+	if keys := resync(t, f.freshReconciler()); len(keys) != 0 {
+		t.Fatalf("a live network's claim is not a pending release, got %v", keys)
 	}
 }
