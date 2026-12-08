@@ -192,6 +192,58 @@ jobs:
         # envtest-backed tests at the API server installed above.
         run: sudo env "PATH=$PATH" "HOME=$HOME" "BPF2GO_CC=$BPF2GO_CC" "KUBEBUILDER_ASSETS=$KUBEBUILDER_ASSETS" task test:unit-root
 
+  # Runs the CONNECT-IP server against Xray, an independent client, over
+  # HTTP/3 and HTTP/2 (docs/edge/connectip-interop.md). The suite builds
+  # network namespaces, a TUN device and nftables rules, so the task runs
+  # the test binary with sudo. It downloads the Xray release pinned by
+  # version and SHA-256 in Taskfile.yaml.
+  test-connectip-interop:
+    name: CONNECT-IP Interop
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - uses: arduino/setup-task@v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install nftables
+        timeout-minutes: 6
+        run: |
+          if ! command -v nft >/dev/null; then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 update -qq
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y --no-install-recommends nftables
+          fi
+
+      - name: Run the interop suite
+        # Every fixture-backed test skips without root or Xray, and go test
+        # still exits 0, so a skip fails the job.
+        run: |
+          set -o pipefail
+          task test:connectip-interop 2>&1 | tee "$RUNNER_TEMP/interop.log"
+          if grep -- '--- SKIP' "$RUNNER_TEMP/interop.log"; then
+            echo "::error::interop tests skipped"
+            exit 1
+          fi
+          if ! grep -q -- '--- PASS' "$RUNNER_TEMP/interop.log"; then
+            echo "::error::no interop test passed"
+            exit 1
+          fi
+
+      - name: Upload interop results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: connectip-interop
+          path: bin/connectip-interop/
+          if-no-files-found: ignore
+
   build:
     name: Build
     runs-on: ubuntu-latest
