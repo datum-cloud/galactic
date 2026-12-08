@@ -138,7 +138,13 @@ type Config struct {
 	Limits Limits
 	// Admission authenticates requests and supplies an authorized prefix lease.
 	Admission Admission
-	Backend   PacketBackend
+	// RequestContext is optional. Given a request, it returns the context
+	// the request is served and admitted with, derived from the request's
+	// own. It passes Admission what a request carries beyond its credential
+	// and VPC, such as a proof bound to the request's TLS connection. It
+	// runs after ResolveEndpoint, on the context that returns.
+	RequestContext func(*http.Request) context.Context
+	Backend        PacketBackend
 	// Logger is optional and defaults to slog.Default().
 	Logger *slog.Logger
 }
@@ -149,6 +155,7 @@ type Server struct {
 	authority       string
 	template        *uritemplate.Template
 	admission       Admission
+	requestContext  func(*http.Request) context.Context
 	backend         PacketBackend
 	log             *slog.Logger
 	h3              *http3.Server
@@ -231,6 +238,7 @@ func NewServer(cfg Config) (*Server, error) {
 		authority:       cfg.Authority,
 		template:        template,
 		admission:       cfg.Admission,
+		requestContext:  cfg.RequestContext,
 		backend:         cfg.Backend,
 		log:             log,
 		limits:          limits,
@@ -307,6 +315,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer release()
 		r = r.WithContext(ctx)
+	}
+	if s.requestContext != nil {
+		r = r.WithContext(s.requestContext(r))
 	}
 	switch r.ProtoMajor {
 	case 3:
