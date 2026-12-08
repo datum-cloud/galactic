@@ -34,6 +34,10 @@ const (
 	listenerName           = "masque-ingress"
 	listenerVRF            = "gv1"
 	listenerAddr           = "fd00:e1::101"
+	// loopback4 and loopback6 are the host:port a test binding listens on
+	// in place of the attachment address, for each family.
+	loopback4 = "127.0.0.1:0"
+	loopback6 = "[::1]:0"
 )
 
 // fakeServer serves each socket until it closes, and fails ServeTLS once
@@ -122,7 +126,7 @@ func newListenerHarness(t *testing.T) *listenerHarness {
 // with srv, or with the harness's fakeServer when srv is nil.
 func newListenerHarnessServing(t *testing.T, srv ListenerServer) *listenerHarness {
 	t.Helper()
-	return newListenerHarnessOn(t, srv, "127.0.0.1:0")
+	return newListenerHarnessOn(t, srv, loopback4)
 }
 
 // newListenerHarnessOn is newListenerHarnessServing whose bindings listen

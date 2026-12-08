@@ -65,7 +65,7 @@ var (
 // HTTP/2 and exchanges 1280-byte packets in both directions.
 func TestPublicListenerExchangesPackets(t *testing.T) {
 	requireExtendedConnect(t)
-	for _, address := range []string{"127.0.0.1:0", "[::1]:0"} {
+	for _, address := range []string{loopback4, loopback6} {
 		t.Run(address, func(t *testing.T) {
 			lt := newListenerTransport(t, address)
 			for _, transport := range []string{"h3", "h2"} {
@@ -86,7 +86,7 @@ func TestPublicListenerExchangesPackets(t *testing.T) {
 // fails after it, which shows the block took effect.
 func TestPublicListenerHTTP2WithUDPBlocked(t *testing.T) {
 	requireExtendedConnect(t)
-	for _, address := range []string{"127.0.0.1:0", "[::1]:0"} {
+	for _, address := range []string{loopback4, loopback6} {
 		t.Run(address, func(t *testing.T) {
 			lt := newListenerTransport(t, address)
 			relay := newUDPRelay(t, lt.udp)
@@ -248,10 +248,13 @@ func dialListenerH3(ctx context.Context, server string, cfg *tls.Config, header 
 		return nil, fmt.Errorf("status %d", rsp.StatusCode)
 	}
 	assigned, err := conn.ReceiveAddressAssignment(ctx)
-	if err != nil || len(assigned) != 1 || assigned[0].IPPrefix != ltPrefix {
+	if err == nil && (len(assigned) != 1 || assigned[0].IPPrefix != ltPrefix) {
+		err = fmt.Errorf("assigned %+v, want %s", assigned, ltPrefix)
+	}
+	if err != nil {
 		_ = conn.Close()
 		_ = qconn.CloseWithError(0, "")
-		return nil, fmt.Errorf("address assignment %+v, %v; want %s", assigned, err, ltPrefix)
+		return nil, fmt.Errorf("address assignment: %w", err)
 	}
 	return &h3PacketTunnel{conn: conn, qconn: qconn}, nil
 }
