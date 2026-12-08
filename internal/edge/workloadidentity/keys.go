@@ -224,6 +224,17 @@ func supportedKeyType(kty, crv string) bool {
 	}
 }
 
+// verify reports whether this key signed the compact JWS, with the key's own
+// algorithm. go-jose refuses any other algorithm the token names.
+func (k *verifyingKey) verify(compact string) bool {
+	jws, err := jose.ParseSignedCompact(compact, []jose.SignatureAlgorithm{jose.SignatureAlgorithm(k.alg)})
+	if err != nil {
+		return false
+	}
+	_, err = jws.Verify(k.public)
+	return err == nil
+}
+
 // stringMember returns a member that must be a JSON string when present.
 func stringMember(members map[string]json.RawMessage, name string) (string, bool, error) {
 	raw, ok := members[name]

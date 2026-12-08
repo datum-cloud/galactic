@@ -192,6 +192,21 @@ func loadAudiences(one string, list []string) ([]string, []string, error) {
 	return audiences, hosts, nil
 }
 
+// audiencesFor returns the audiences a token may carry on a request sent to
+// host: those that name host, or all of them when host is empty.
+func (c *Config) audiencesFor(host string) []string {
+	if host == "" {
+		return c.Audiences
+	}
+	var out []string
+	for i, h := range c.hosts {
+		if h == strings.ToLower(host) {
+			out = append(out, c.Audiences[i])
+		}
+	}
+	return out
+}
+
 func loadIssuer(f issuerFile) (*issuer, error) {
 	if f.Issuer == "" {
 		return nil, errors.New("the issuer is empty")
