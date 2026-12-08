@@ -210,12 +210,27 @@ func CompileWithOptions(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *ne
 	if err != nil {
 		return nil, err
 	}
-	return compile(policy, endpoint, attachments, localNode, resolveSID, options.ConsumerVPCIdentity, pairing, options.Edge)
+	return compile(
+		policy,
+		endpoint,
+		attachments,
+		localNode,
+		resolveSID,
+		options.ConsumerVPCIdentity,
+		pairing,
+		options.Edge,
+	)
 }
 
-func compile(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *networkv1alpha1.ServiceEndpoint,
-	attachments []*cloudv1alpha1.VPCAttachment, localNode string, resolveSID SIDResolver, consumerVPCIdentity string,
-	pairing SpreadPairing, edge EdgeInputs,
+func compile(
+	policy *networkv1alpha1.ServiceRoutePolicy,
+	endpoint *networkv1alpha1.ServiceEndpoint,
+	attachments []*cloudv1alpha1.VPCAttachment,
+	localNode string,
+	resolveSID SIDResolver,
+	consumerVPCIdentity string,
+	pairing SpreadPairing,
+	edge EdgeInputs,
 ) ([]RouteIntent, error) {
 	if policy == nil || endpoint == nil {
 		return nil, errors.New("service route policy and endpoint are required")
@@ -262,7 +277,8 @@ func compile(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *networkv1alph
 	consumers = append(consumers, edges...)
 	intents := make([]RouteIntent, 0, len(consumers))
 	for index, consumer := range consumers {
-		if consumer.Status.HostInterface == "" || (index < workloads && !consumerSelector.Matches(labels.Set(consumer.Labels))) {
+		if consumer.Status.HostInterface == "" ||
+			!selectedConsumer(consumer, consumerSelector, index >= workloads) {
 			continue
 		}
 		if !consumerMatchesVPC(policy, consumer, consumerVPCIdentity) {
@@ -270,16 +286,15 @@ func compile(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *networkv1alph
 		}
 		local, producer := selectProducers(endpoint, consumer, producers, health, pairing)
 		consumerKey := types.NamespacedName{Namespace: consumer.Namespace, Name: consumer.Name}
-		var alias string
-		if index >= workloads {
-			alias = edgeAlias(consumer)
-		}
+		alias := consumerAlias(consumer, index >= workloads)
 		if len(local) != 0 {
 			if consumer.Status.Node == localNode {
 				intents = append(intents, RouteIntent{
 					Attachment: consumerKey, Kind: RouteIntentLocalSet,
-					Service: cloneIPNet(service), Frontend: cloneIPNet(frontend), ConsumerDevice: consumer.Status.HostInterface,
-					Ports: clonePorts(ports), ConsumerNextHop: attachmentNextHop(consumer, service.IP), ConsumerEdgeAlias: alias,
+					Service:  cloneIPNet(service),
+					Frontend: cloneIPNet(frontend), ConsumerDevice: consumer.Status.HostInterface,
+					Ports:           clonePorts(ports),
+					ConsumerNextHop: attachmentNextHop(consumer, service.IP), ConsumerEdgeAlias: alias,
 					Producers: producerTargets(local, health, healthSince, service.IP),
 				})
 			}
@@ -869,6 +884,11 @@ func producerTargets(local []*cloudv1alpha1.VPCAttachment, health map[types.UID]
 func servicePorts(policy *networkv1alpha1.ServiceRoutePolicy,
 	endpoint *networkv1alpha1.ServiceEndpoint,
 ) ([]networkv1alpha1.ServiceRouteProtocolPort, error) {
+	if (endpoint.Spec.Protocol != networkv1alpha1.NetworkServiceProtocolTCP &&
+		endpoint.Spec.Protocol != networkv1alpha1.NetworkServiceProtocolUDP) ||
+		endpoint.Spec.Port < 1 || endpoint.Spec.Port > 65535 {
+		return nil, errors.New("endpoint requires an exact TCP or UDP port")
+	}
 	ports := clonePorts(policy.Spec.ProtocolPorts)
 	if len(ports) == 0 {
 		ports = []networkv1alpha1.ServiceRouteProtocolPort{{Protocol: endpoint.Spec.Protocol, Port: endpoint.Spec.Port}}

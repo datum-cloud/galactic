@@ -1,8 +1,8 @@
 # Private service routes
 
-## Gateway consumers of private DNS
+## Packet edge consumers of private services
 
-A translated IPv6 TCP/53 or UDP/53 policy can additionally grant its frontend to
+A translated IPv6 policy can grant its declared TCP or UDP frontend tuple to
 packet-access gateway attachments. Keep the required workload `attachmentSelector`
 even when it matches no workload. An empty selector matches **all** workloads.
 

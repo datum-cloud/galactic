@@ -126,7 +126,7 @@ func sendRequest(t *testing.T, objs *UsidObjects, protocol uint8, srcPort uint16
 	}
 }
 
-func TestGatewayDNSRequiresConnectorGate(t *testing.T) {
+func TestPacketEdgeRequiresConnectorGate(t *testing.T) {
 	requireRoot(t)
 	spec, err := LoadUsid()
 	if err != nil {
@@ -139,7 +139,7 @@ func TestGatewayDNSRequiresConnectorGate(t *testing.T) {
 	if err := spec.LoadAndAssign(&hook, nil); err != nil {
 		t.Fatalf("load service hook: %+v", err)
 	}
-	t.Cleanup(func() { _ = hook.Service.Close(); _ = hook.UsidMaps.Close() })
+	t.Cleanup(func() { _ = hook.Service.Close(); _ = hook.Close() })
 	objs := &UsidObjects{UsidMaps: hook.UsidMaps, UsidPrograms: UsidPrograms{UsidServiceEgress: hook.Service}}
 	setUpLocalSet(t, objs, 17, spreadLocalProducer)
 	const index = uint32(1)
@@ -155,7 +155,14 @@ func TestGatewayDNSRequiresConnectorGate(t *testing.T) {
 	}
 	verdict := func(address string, want uint32) {
 		t.Helper()
-		packet := spreadPacket(t, 17, netip.MustParseAddr(address), spreadService, spreadClientPort, spreadServicePort)
+		packet := spreadPacket(
+			t,
+			17,
+			netip.MustParseAddr(address),
+			spreadService,
+			spreadClientPort,
+			spreadServicePort,
+		)
 		got, _, err := objs.UsidServiceEgress.Test(packet)
 		if err != nil || got != want {
 			t.Fatalf("%s: verdict %d, want %d: %v", address, got, want, err)
@@ -164,7 +171,14 @@ func TestGatewayDNSRequiresConnectorGate(t *testing.T) {
 	verdict("fd02:7::1", tcActRedirect)
 	verdict("fd02:7::2", tcActRedirect)
 	for _, address := range []string{"fd02:7::1", "fd02:7::2"} {
-		reply := spreadPacket(t, 17, spreadService, netip.MustParseAddr(address), spreadServicePort, spreadClientPort)
+		reply := spreadPacket(
+			t,
+			17,
+			spreadService,
+			netip.MustParseAddr(address),
+			spreadServicePort,
+			spreadClientPort,
+		)
 		if got, _, err := objs.UsidServiceEgress.Test(reply); err != nil || got != tcActRedirect {
 			t.Fatalf("local reply to %s: verdict=%d error=%v", address, got, err)
 		}

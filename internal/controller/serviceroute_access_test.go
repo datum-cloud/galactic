@@ -211,7 +211,7 @@ func pscFixture(t *testing.T) (
 			UID:       testPSCVPCName,
 		},
 		Status: cloudv1alpha1.VPCStatus{
-			VPC: "vpc-identity",
+			VPC: testPolicyVPCIdentity,
 		},
 	}
 	attachment := func(ns, name, role, vpc string) *cloudv1alpha1.VPCAttachment {
@@ -249,7 +249,7 @@ func pscFixture(t *testing.T) (
 			},
 		}
 	}
-	c := attachment(testServiceRouteConsumerName, "client", testServiceRouteConsumerName, "vpc-identity")
+	c := attachment(testServiceRouteConsumerName, "client", testServiceRouteConsumerName, testPolicyVPCIdentity)
 	s := attachment("service", "server", testPSCProducerLabel, "service-vpc")
 	r := &ServiceRoutePolicyReconciler{
 		Client: fake.NewClientBuilder().WithScheme(scheme).
@@ -262,25 +262,64 @@ func pscFixture(t *testing.T) (
 	return r, p, e
 }
 
-func TestGatewayDNSRefWithdrawalRemovesOnlyEdgeConsumer(t *testing.T) {
+const testPolicyVPCIdentity = "vpc-identity"
+
+func TestPacketEdgeRefWithdrawalRemovesOnlyEdgeConsumer(t *testing.T) {
 	reconciler, policy, _ := pscFixture(t)
 	ctx := context.Background()
-	pin := networkv1alpha1.ServiceRouteEdgeServiceReference{Namespace: policy.Namespace, Name: "gateway", UID: "grant"}
-	provider := edge.EdgeProviderReference{Name: "masque"}
+	pin := networkv1alpha1.ServiceRouteEdgeServiceReference{
+		Namespace: policy.Namespace,
+		Name:      "gateway",
+		UID:       "grant",
+	}
+	provider := edge.EdgeProviderReference{Name: "packet-provider"}
 	conditions := func(names ...string) []metav1.Condition {
-		var result []metav1.Condition
+		result := make([]metav1.Condition, 0, len(names))
 		for _, name := range names {
-			result = append(result, metav1.Condition{Type: name, Status: metav1.ConditionTrue, ObservedGeneration: 1})
+			result = append(
+				result,
+				metav1.Condition{Type: name, Status: metav1.ConditionTrue, ObservedGeneration: 1},
+			)
 		}
 		return result
 	}
-	service := &edge.EdgeService{ObjectMeta: metav1.ObjectMeta{Namespace: pin.Namespace, Name: pin.Name, UID: "grant", Generation: 1},
-		Spec:   edge.EdgeServiceSpec{VPCRef: edge.EdgeVPCReference{Name: testPSCVPCName, UID: testPSCVPCName}, ProviderRef: provider, Capabilities: []string{"PacketAccess", "PrefixReachability"}, ClientPool: "fd01::/112"},
-		Status: edge.EdgeServiceStatus{ObservedGeneration: 1, Conditions: conditions("Admitted", "TrafficPolicyResolved"), Allocations: []edge.EdgeAllocation{{Address: "fd01::1", Attachment: "providers/ea-pod-grant", AttachmentUID: "attach"}}}}
+	service := &edge.EdgeService{
+		ObjectMeta: metav1.ObjectMeta{Namespace: pin.Namespace, Name: pin.Name, UID: "grant", Generation: 1},
+		Spec: edge.EdgeServiceSpec{
+			VPCRef:       edge.EdgeVPCReference{Name: testPSCVPCName, UID: testPSCVPCName},
+			ProviderRef:  provider,
+			Capabilities: []string{"PacketAccess", "PrefixReachability"},
+			ClientPool:   "fd01::/112",
+		},
+		Status: edge.EdgeServiceStatus{
+			ObservedGeneration: 1,
+			Conditions:         conditions("Admitted", "TrafficPolicyResolved"),
+			Allocations: []edge.EdgeAllocation{
+				{Address: "fd01::1", Attachment: "providers/ea-pod-grant", AttachmentUID: "attach"},
+			},
+		},
+	}
 	handle, _ := edgelink.Handle("attach")
-	attachment := &edge.EdgeAttachment{ObjectMeta: metav1.ObjectMeta{Namespace: "providers", Name: "ea-pod-grant", UID: "attach", Generation: 1},
-		Spec:   edge.EdgeAttachmentSpec{PodUID: "pod", InstanceRef: edge.EdgeInstanceReference{Name: "ei-pod"}, ContractVersion: "v1alpha1", ProviderRef: provider, ServiceRef: edge.EdgeServiceReference(pin), Capabilities: []edge.EdgeCapability{{Name: "PacketAccess", Version: "v1"}}, PacketDevice: &edge.EdgePacketDevice{}},
-		Status: edge.EdgeAttachmentStatus{VPC: "vpc-identity", NodeName: reconciler.NodeName, HostLink: edgelink.HostName("vpc-identity", "attach"), PacketDevice: "gt" + handle, Address: "fd01::1", Conditions: conditions("Allocated", "Admitted", "Programmed", "Ready")}}
+	attachment := &edge.EdgeAttachment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "providers", Name: "ea-pod-grant", UID: "attach", Generation: 1},
+		Spec: edge.EdgeAttachmentSpec{
+			PodUID:          "pod",
+			InstanceRef:     edge.EdgeInstanceReference{Name: "ei-pod"},
+			ContractVersion: "v1alpha1",
+			ProviderRef:     provider,
+			ServiceRef:      edge.EdgeServiceReference(pin),
+			Capabilities:    []edge.EdgeCapability{{Name: "PacketAccess", Version: "v1"}},
+			PacketDevice:    &edge.EdgePacketDevice{},
+		},
+		Status: edge.EdgeAttachmentStatus{
+			VPC:          testPolicyVPCIdentity,
+			NodeName:     reconciler.NodeName,
+			HostLink:     edgelink.HostName(testPolicyVPCIdentity, "attach"),
+			PacketDevice: "gt" + handle,
+			Address:      "fd01::1",
+			Conditions:   conditions("Allocated", "Admitted", "Programmed", "Ready"),
+		},
+	}
 	if err := reconciler.Create(ctx, service); err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +346,8 @@ func TestGatewayDNSRefWithdrawalRemovesOnlyEdgeConsumer(t *testing.T) {
 		if err := reconciler.Get(ctx, key, policy); err != nil {
 			t.Fatal(err)
 		}
-		if len(reconciler.Applied[key]) != want || len(policy.Status.Nodes) != 1 || !policy.Status.Nodes[0].Ready {
+		if len(reconciler.Applied[key]) != want || len(policy.Status.Nodes) != 1 ||
+			!policy.Status.Nodes[0].Ready {
 			t.Fatalf("applied %d, reports %+v", len(reconciler.Applied[key]), policy.Status.Nodes)
 		}
 		return policy.Status.Nodes[0].InputDigest

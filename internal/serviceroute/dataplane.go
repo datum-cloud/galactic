@@ -920,7 +920,8 @@ func (p *EBPFRouteProgrammer) entries(intent RouteIntent) ([]appliedEntry, error
 		if err != nil {
 			return nil, err
 		}
-		if link.Type() != "veth" || link.Attrs().Name != intent.ConsumerDevice || link.Attrs().Alias != intent.ConsumerEdgeAlias {
+		if link.Type() != "veth" || link.Attrs().Name != intent.ConsumerDevice ||
+			link.Attrs().Alias != intent.ConsumerEdgeAlias {
 			return nil, fmt.Errorf("edge link %q does not belong to expected attachment", intent.ConsumerDevice)
 		}
 	}

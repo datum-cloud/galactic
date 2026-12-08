@@ -117,7 +117,7 @@ func ProgrammingPlanAt(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *net
 	workloads := len(sorted)
 	sorted = append(sorted, edgeConsumers(policy, endpoint, consumerVPCIdentity, now, edge)...)
 	for index, a := range sorted {
-		if index < workloads && !selector.Matches(labels.Set(a.Labels)) {
+		if !selectedConsumer(a, selector, index >= workloads) {
 			continue
 		}
 		if !consumerMatchesVPC(policy, a, consumerVPCIdentity) {
@@ -127,7 +127,7 @@ func ProgrammingPlanAt(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *net
 		if a.DeletionTimestamp == nil && a.Status.Node != "" {
 			placed++
 		}
-		if a.DeletionTimestamp != nil || (index < workloads && !ready[types.NamespacedName{Namespace: a.Namespace, Name: a.Name}]) {
+		if !consumerReady(a, ready, index >= workloads) {
 			continue
 		}
 		selected++
@@ -158,6 +158,15 @@ func ProgrammingPlanAt(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *net
 	}
 	sort.Strings(plan.Nodes)
 	return plan, nil
+}
+
+func selectedConsumer(a *cloudv1alpha1.VPCAttachment, selector labels.Selector, edge bool) bool {
+	return edge || selector.Matches(labels.Set(a.Labels))
+}
+
+func consumerReady(a *cloudv1alpha1.VPCAttachment, ready map[types.NamespacedName]bool, edge bool) bool {
+	return a.DeletionTimestamp == nil &&
+		(edge || ready[types.NamespacedName{Namespace: a.Namespace, Name: a.Name}])
 }
 
 // sortedAttachments returns the attachments that are not nil, ordered by
