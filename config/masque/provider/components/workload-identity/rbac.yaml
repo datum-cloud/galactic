@@ -1,0 +1,52 @@
+# masque-provider lists and watches the networks' workload identity
+# configurations, in their own namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: masque-provider-workload-identity
+  namespace: masque-workload-identity
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: masque-provider-workload-identity
+  namespace: masque-workload-identity
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: masque-provider-workload-identity
+subjects:
+  - kind: ServiceAccount
+    name: masque-provider
+    namespace: masque-system
+---
+# It lists and watches the pools' EdgeServices, and reads each pool's VPC for
+# its fabric identifier, as the grant authority does.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: masque-provider-workload-identity
+rules:
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeservices]
+    verbs: [list, watch]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [vpcs]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: masque-provider-workload-identity
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: masque-provider-workload-identity
+subjects:
+  - kind: ServiceAccount
+    name: masque-provider
+    namespace: masque-system

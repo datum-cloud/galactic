@@ -1,0 +1,30 @@
+# One network's pool: masque grants each workload identity session a /96
+# from spec.prefixes, and its pods' attachments take their addresses from
+# spec.clientPool. Every value marked here is a placeholder an overlay
+# replaces before the first apply (kustomization.yaml).
+apiVersion: galactic.datumapis.com/v1alpha1
+kind: EdgeService
+metadata:
+  name: masque-workload-identity
+  # Placeholder: the VPC's namespace. One that doesn't exist makes an apply
+  # of this base fail rather than land elsewhere.
+  namespace: vpc-namespace
+  labels:
+    masque.galactic.datumapis.com/workload-identity: pool
+spec:
+  providerRef:
+    name: masque
+  vpcRef:
+    name: vpc-name # placeholder
+    uid: 00000000-0000-0000-0000-000000000000 # placeholder
+  capabilities:
+    - PacketAccess
+    - PrefixReachability
+  prefixes:
+    - fd00:ffff:0:1::/80 # placeholder: exactly one
+  clientPool: fd00:ffff:0:2::/120 # placeholder
+  trafficPolicy:
+    ingressPolicyRef:
+      name: workload-identity-ingress # placeholder
+    egressPolicyRef:
+      name: workload-identity-egress # placeholder

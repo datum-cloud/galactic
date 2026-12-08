@@ -20,17 +20,26 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 
 	"github.com/spf13/cobra"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/certreload"
 	"go.datum.net/galactic/internal/edge/connectip"
+	"go.datum.net/galactic/internal/edge/masque"
 	"go.datum.net/galactic/internal/edge/masque/authority"
 	"go.datum.net/galactic/internal/edge/masque/service"
+	"go.datum.net/galactic/internal/edge/masque/tokenauth"
 	"go.datum.net/galactic/internal/logging"
 	"go.datum.net/galactic/internal/metadata"
 )
@@ -49,6 +58,8 @@ type options struct {
 	healthListen, listenerService          string
 	certFile, keyFile                      string
 	authorityURL, authorityCA, tokenFile   string
+	workloadIdentity                       bool
+	workloadIdentityNamespace              string
 }
 
 func newRootCommand() *cobra.Command {
@@ -94,6 +105,11 @@ func newRootCommand() *cobra.Command {
 		"PEM roots the grant authority's certificate chains to, reread on change")
 	f.StringVar(&o.tokenFile, "grant-authority-token", "/var/run/secrets/masque-authority/token",
 		"Projected ServiceAccount token for the grant authority's audience, reread on every call")
+	f.BoolVar(&o.workloadIdentity, "workload-identity", false,
+		"Also admit workloads by their own identity token, against each network's configuration and pool "+
+			"(internal/edge/masque/tokenauth); other credentials still go to the grant authority")
+	f.StringVar(&o.workloadIdentityNamespace, "workload-identity-namespace", tokenauth.DefaultConfigNamespace,
+		"Namespace of the networks' workload identity configurations, with --workload-identity")
 	return cmd
 }
 
@@ -142,6 +158,51 @@ func run(parent context.Context, o *options) error {
 		Client:            c, Provider: o.provider, Authority: o.authority, Listen: o.listen, ListenTCP: o.listenTCP,
 		HealthListen: o.healthListen, ListenerService: o.listenerService,
 		Pod: pod, GetCertificate: certs.GetCertificate,
-		Authorizer: &authority.Client{Reader: c, URL: o.authorityURL, CAFile: o.authorityCA, TokenFile: o.tokenFile},
+		Authorizer: authorizer(ctx, o, c),
 	})
+}
+
+// authorizer is the grant authority's client, or, with --workload-identity, a
+// router that sends workload identity tokens to tokenauth and every other
+// credential to that client, unchanged.
+func authorizer(ctx context.Context, o *options, c client.Reader) masque.Authorizer {
+	grants := &authority.Client{Reader: c, URL: o.authorityURL, CAFile: o.authorityCA, TokenFile: o.tokenFile}
+	if !o.workloadIdentity {
+		return grants
+	}
+	tokens, err := workloadIdentity(ctx, o)
+	if err != nil {
+		slog.Error("workload identity admission unavailable; admitting grant credentials only", "error", err)
+		return grants
+	}
+	return tokenauth.Router{Tokens: tokens, Grants: grants}
+}
+
+// workloadIdentity returns an Authorizer whose networks and configurations
+// follow the cluster.
+func workloadIdentity(ctx context.Context, o *options) (*tokenauth.Authorizer, error) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		corev1.AddToScheme, galacticv1alpha1.AddToScheme, cloudv1alpha1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			return nil, err
+		}
+	}
+	rest, err := ctrl.GetConfig()
+	if err != nil {
+		return nil, err
+	}
+	c, err := client.NewWithWatch(rest, client.Options{Scheme: scheme})
+	if err != nil {
+		return nil, err
+	}
+	auth, err := tokenauth.New(nil, tokenauth.Options{Unsynced: true})
+	if err != nil {
+		return nil, err
+	}
+	src := &tokenauth.Source{Client: c, Auth: auth, Provider: o.provider, ConfigNamespace: o.workloadIdentityNamespace,
+		Log: slog.Default()}
+	go src.Run(ctx)
+	return auth, nil
 }
