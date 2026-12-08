@@ -105,6 +105,9 @@ type listenerHarness struct {
 	l   *Listener
 	srv *fakeServer
 	svc *galacticv1alpha1.EdgeService
+	// address is the loopback host:port each binding listens on, standing
+	// in for the attachment address in the pod VRF.
+	address string
 
 	bmu      sync.Mutex
 	bindings []binding
@@ -119,7 +122,14 @@ func newListenerHarness(t *testing.T) *listenerHarness {
 // with srv, or with the harness's fakeServer when srv is nil.
 func newListenerHarnessServing(t *testing.T, srv ListenerServer) *listenerHarness {
 	t.Helper()
-	lh := &listenerHarness{harness: newHarness(t), srv: &fakeServer{}}
+	return newListenerHarnessOn(t, srv, "127.0.0.1:0")
+}
+
+// newListenerHarnessOn is newListenerHarnessServing whose bindings listen
+// on address, such as "[::1]:0" for IPv6.
+func newListenerHarnessOn(t *testing.T, srv ListenerServer, address string) *listenerHarness {
+	t.Helper()
+	lh := &listenerHarness{harness: newHarness(t), srv: &fakeServer{}, address: address}
 	if srv == nil {
 		srv = lh.srv
 	}
@@ -154,11 +164,11 @@ func (lh *listenerHarness) createService() {
 func (lh *listenerHarness) listen(ctx context.Context, vrf string, addr netip.Addr, udp, tcp uint16,
 ) (net.PacketConn, net.Listener, error) {
 	var lc net.ListenConfig
-	pc, err := lc.ListenPacket(ctx, "udp", "127.0.0.1:0")
+	pc, err := lc.ListenPacket(ctx, "udp", lh.address)
 	if err != nil {
 		return nil, nil, err
 	}
-	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	ln, err := lc.Listen(ctx, "tcp", lh.address)
 	if err != nil {
 		_ = pc.Close()
 		return nil, nil, err
