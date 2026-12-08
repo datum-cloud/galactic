@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -38,6 +39,7 @@ import (
 	"go.datum.net/galactic/internal/edge/connectip"
 	"go.datum.net/galactic/internal/edge/masque"
 	"go.datum.net/galactic/internal/edge/masque/authority"
+	"go.datum.net/galactic/internal/edge/masque/concealed"
 	"go.datum.net/galactic/internal/edge/masque/service"
 	"go.datum.net/galactic/internal/edge/masque/tokenauth"
 	"go.datum.net/galactic/internal/logging"
@@ -158,8 +160,17 @@ func run(parent context.Context, o *options) error {
 		Client:            c, Provider: o.provider, Authority: o.authority, Listen: o.listen, ListenTCP: o.listenTCP,
 		HealthListen: o.healthListen, ListenerService: o.listenerService,
 		Pod: pod, GetCertificate: certs.GetCertificate,
-		Authorizer: authorizer(ctx, o, c),
+		Authorizer: authorizer(ctx, o, c), RequestContext: requestContext(o),
 	})
+}
+
+// requestContext is, with --workload-identity, the request step that finds
+// a device's RFC 9729 proof (concealed.Frontend), for tokenauth to check.
+func requestContext(o *options) func(*http.Request) context.Context {
+	if !o.workloadIdentity {
+		return nil
+	}
+	return concealed.Frontend
 }
 
 // authorizer is the grant authority's client, or, with --workload-identity, a
