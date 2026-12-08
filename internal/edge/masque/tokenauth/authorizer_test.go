@@ -1,0 +1,628 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package tokenauth
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/connectip"
+	"go.datum.net/galactic/internal/edge/masque"
+	"go.datum.net/galactic/internal/edge/workloadidentity"
+)
+
+func TestNewRefusesUnusableNetworks(t *testing.T) {
+	cases := map[string]func(*Network){
+		"NoNamespace":    func(n *Network) { n.VPC = "default" },
+		"NoVPCUID":       func(n *Network) { n.VPCUID = "" },
+		"NoServiceUID":   func(n *Network) { n.Service.UID = "" },
+		"AnIPv4Pool":     func(n *Network) { n.Pool = netip.MustParsePrefix("10.0.0.0/8") },
+		"APoolPastA96":   func(n *Network) { n.Pool = netip.MustParsePrefix("fd0d:1::/97") },
+		"AnUnmaskedPool": func(n *Network) { n.Pool = netip.MustParsePrefix("fd0d:1::1/64") },
+		"AnInvalidPool":  func(n *Network) { n.Pool = netip.Prefix{} },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			n := testNetwork()
+			mutate(&n)
+			if _, err := New([]Network{n}, Options{}); err == nil {
+				t.Fatal("New accepted an unusable network")
+			}
+		})
+	}
+	if _, err := New([]Network{testNetwork(), testNetwork()}, Options{}); err == nil {
+		t.Fatal("New accepted a network listed twice")
+	}
+}
+
+func TestAuthorizeIssuesAGrant(t *testing.T) {
+	f := newFixture(t)
+	g, err := f.a.Authorize(context.Background(), f.token("one"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	pool := netip.MustParsePrefix(testPool)
+	switch {
+	case !strings.HasPrefix(g.Connector, "wi-"):
+		t.Errorf("connector %q", g.Connector)
+	case g.Principal != testIssuer+" "+testSubject:
+		t.Errorf("principal %q", g.Principal)
+	case g.VPC != testVPC || g.VPCUID != testVPCUID || g.VPCID != testVPCID:
+		t.Errorf("VPC %q, %q, %q", g.VPC, g.VPCUID, g.VPCID)
+	case g.Service != testNetwork().Service:
+		t.Errorf("service %+v", g.Service)
+	case g.Prefix.Bits() != 96 || g.Prefix != g.Prefix.Masked() || !pool.Contains(g.Prefix.Addr()):
+		t.Errorf("prefix %s, want a /96 in %s", g.Prefix, pool)
+	case !reflect.DeepEqual(g.Routes, []netip.Prefix{netip.MustParsePrefix(testRoute)}):
+		t.Errorf("routes %v", g.Routes)
+	case !g.NotAfter.Equal(testNow.Add(testLifetime)):
+		t.Errorf("deadline %s, want the token's expiry", g.NotAfter)
+	case !Owns(g) || g.Revision != 1:
+		t.Errorf("authorization %q, revision %d", g.Authorization, g.Revision)
+	case g.EndpointRef != nil:
+		t.Errorf("endpoint %+v, want none for a request that came through none", *g.EndpointRef)
+	}
+	if Owns(masque.Grant{Authorization: "0123456789abcdef01234567"}) {
+		t.Error("Owns claimed a grant authority's grant")
+	}
+}
+
+// On a managed endpoint the adapter refuses a grant that doesn't name the
+// request's endpoint, so a grant names it, and keeps it at every refresh.
+func TestAGrantNamesTheRequestsManagedEndpoint(t *testing.T) {
+	f := newFixture(t)
+	endpoint := galacticv1alpha1.MASQUEEndpointReference{Namespace: "masque-system", Name: "shared"}
+	ctx := connectip.WithEndpoint(context.Background(), endpoint)
+	g, err := f.a.Authorize(ctx, f.token("one"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	if g.EndpointRef == nil || *g.EndpointRef != endpoint {
+		t.Fatalf("endpoint %v, want %+v", g.EndpointRef, endpoint)
+	}
+	if !masque.SameEndpoint(connectip.EndpointFromContext(ctx), g.EndpointRef) {
+		t.Fatal("the adapter would refuse the grant: its endpoint isn't the request's")
+	}
+	f.now = testNow.Add(time.Minute)
+	r, err := f.a.Refresh(context.Background(), g)
+	if err != nil || !reflect.DeepEqual(r, g) {
+		t.Fatalf("Refresh = %+v, %v; want the grant unchanged, its endpoint included", r, err)
+	}
+}
+
+func TestAuthorizeRefuses(t *testing.T) {
+	f := newFixture(t)
+	unconfigured, err := New([]Network{testNetwork()}, Options{Now: func() time.Time { return testNow }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsynced, err := New(nil, Options{Now: func() time.Time { return testNow }, Unsynced: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlisted := newFixture(t)
+	unlisted.setConfig(testNow.Add(-time.Minute), false)
+	noRule := newFixture(t)
+	noRule.setConfig(testNow.Add(-time.Minute), true)
+	spent := f.token("spent")
+	if _, err := f.a.Authorize(context.Background(), spent, testVPC); err != nil {
+		t.Fatalf("first Authorize: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		a      *Authorizer
+		token  string
+		vpc    string
+		want   error
+		reason string
+	}{
+		{"AnotherVPC", f.a, f.token("a"), testNamespace + "/other", connectip.ErrForbidden, ""},
+		{"NotAToken", f.a, "not-a-token", testVPC, connectip.ErrUnauthenticated, "malformed"},
+		{"AnUnlistedIssuer", unlisted.a, f.token("b"), testVPC, connectip.ErrUnauthenticated, "unknown_issuer"},
+		{"NoRuleForTheIssuer", noRule.a, noRule.token("d"), testVPC, connectip.ErrForbidden, "no_matching_rule"},
+		// Held by a live session: retryable, since the ID is released when
+		// that session ends.
+		{"ATokenUsedTwice", f.a, spent, testVPC, nil, reasonReused},
+		{"NoConfiguration", unconfigured, f.token("c"), testVPC, nil, reasonNoConfig},
+		{"NetworksNotKnownYet", unsynced, f.token("e"), testVPC, nil, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tc.a.Authorize(context.Background(), tc.token, tc.vpc)
+			if err == nil {
+				t.Fatal("Authorize admitted the request")
+			}
+			if tc.want != nil && !errors.Is(err, tc.want) {
+				t.Errorf("error = %v, want %v", err, tc.want)
+			}
+			if tc.want == nil && (errors.Is(err, connectip.ErrUnauthenticated) || errors.Is(err, connectip.ErrForbidden)) {
+				t.Errorf("error = %v, want a retryable error", err)
+			}
+			// A retryable refusal says when to retry; a refused credential never
+			// does.
+			retry, isRetry := errors.AsType[*connectip.RetryAfterError](err)
+			// A missing configuration, like a stale one, waits for a new render.
+			wantAfter := retryAfter
+			if tc.reason == reasonNoConfig {
+				wantAfter = retryAfterUnavailable
+			}
+			if tc.want == nil && (!isRetry || retry.After != wantAfter) {
+				t.Errorf("error = %v, want Retry-After %s", err, wantAfter)
+			}
+			if tc.want != nil && isRetry {
+				t.Errorf("error = %v carries Retry-After, want none for a refused credential", err)
+			}
+			var refusal workloadidentity.RefusalError
+			if tc.reason != "" && (!errors.As(err, &refusal) || refusal.Reason != tc.reason) {
+				t.Errorf("error = %v, want the reason %s in its chain", err, tc.reason)
+			}
+		})
+	}
+}
+
+func TestRefreshKeepsTheGrantUntilItsIssuerLeaves(t *testing.T) {
+	f := newFixture(t)
+	g, err := f.a.Authorize(context.Background(), f.token("one"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	f.now = testNow.Add(time.Minute)
+	r, err := f.a.Refresh(context.Background(), g)
+	if err != nil || !reflect.DeepEqual(r, g) {
+		t.Fatalf("Refresh = %+v, %v; want the grant unchanged", r, err)
+	}
+
+	// A stale configuration ends nothing: sessions run to their deadlines.
+	f.now = testNow.Add(90 * time.Minute)
+	if _, err := f.a.Refresh(context.Background(), g); err != nil {
+		t.Fatalf("Refresh against a stale configuration: %v", err)
+	}
+	if _, err := f.a.Authorize(context.Background(), f.token("late"), testVPC); err == nil ||
+		errors.Is(err, connectip.ErrUnauthenticated) || errors.Is(err, connectip.ErrForbidden) {
+		t.Fatalf("Authorize against a stale configuration: %v, want a retryable error", err)
+	}
+
+	f.setConfig(f.now, true, testRoute, testOther)
+	if _, err := f.a.Refresh(context.Background(), g); !errors.Is(err, connectip.ErrForbidden) {
+		t.Fatalf("Refresh after the routes changed: %v, want forbidden", err)
+	}
+	// That refusal retired the session, so another one sees its issuer leave.
+	other, err := f.a.Authorize(context.Background(), f.token("two"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	f.setConfig(f.now, false)
+	if _, err := f.a.Refresh(context.Background(), other); !errors.Is(err, connectip.ErrUnauthenticated) ||
+		strings.Contains(err.Error(), "retired") {
+		t.Fatalf("Refresh after the issuer left: %v, want unauthenticated for that reason", err)
+	}
+}
+
+func TestRefreshEndsAtTheTokensExpiry(t *testing.T) {
+	f := newFixture(t)
+	g, err := f.a.Authorize(context.Background(), f.token("one"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	f.setConfig(testNow.Add(testLifetime), true, testRoute)
+	f.now = g.NotAfter
+	if _, err := f.a.Refresh(context.Background(), g); !errors.Is(err, connectip.ErrUnauthenticated) {
+		t.Fatalf("Refresh at the deadline: %v, want unauthenticated", err)
+	}
+}
+
+func TestRetireQuarantinesThePrefix(t *testing.T) {
+	f := newFixture(t)
+	ids := []string{"a", "b", "c", "d"}
+	grants := make([]masque.Grant, 0, len(ids))
+	for _, id := range ids {
+		g, err := f.a.Authorize(context.Background(), f.token(id), testVPC)
+		if err != nil {
+			t.Fatalf("Authorize %s: %v", id, err)
+		}
+		grants = append(grants, g)
+	}
+	if _, err := f.a.Authorize(context.Background(), f.token("e"), testVPC); err == nil {
+		t.Fatal("Authorize admitted a fifth session into a pool of four")
+	}
+	if err := f.a.Retire(context.Background(), grants[0]); err != nil {
+		t.Fatalf("Retire: %v", err)
+	}
+	if err := f.a.Retire(context.Background(), grants[0]); err != nil {
+		t.Fatalf("a second Retire: %v", err)
+	}
+	if _, err := f.a.Refresh(context.Background(), grants[0]); !errors.Is(err, connectip.ErrUnauthenticated) {
+		t.Fatalf("Refresh of a retired grant: %v, want unauthenticated", err)
+	}
+	if _, err := f.a.Authorize(context.Background(), f.token("f"), testVPC); err == nil {
+		t.Fatal("Authorize reused a /96 still in quarantine")
+	}
+	f.now = f.now.Add(DefaultQuarantine + time.Second)
+	g, err := f.a.Authorize(context.Background(), f.token("g"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize after the quarantine: %v", err)
+	}
+	if g.Prefix != grants[0].Prefix {
+		t.Fatalf("prefix %s, want the retired %s", g.Prefix, grants[0].Prefix)
+	}
+}
+
+func TestSetConfigRefusesAnotherNetwork(t *testing.T) {
+	f := newFixture(t)
+	if err := f.a.SetConfig(nil); err == nil {
+		t.Fatal("SetConfig accepted nil")
+	}
+	other, err := New([]Network{{
+		VPC: testNamespace + "/" + testVPCName, VPCUID: "another-uid", VPCID: "vpc2",
+		Service: testNetwork().Service, Pool: netip.MustParsePrefix(testPool),
+	}}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.a.mu.Lock()
+	cfg := f.a.networks[testVPC].cfg
+	f.a.mu.Unlock()
+	if err := other.SetConfig(cfg); err == nil {
+		t.Fatal("SetConfig accepted a configuration for a network with another UID")
+	}
+}
+
+func TestNetworksComeAndGo(t *testing.T) {
+	f := newFixture(t)
+	empty, err := New(nil, Options{Now: func() time.Time { return testNow }})
+	if err != nil {
+		t.Fatalf("New with no networks: %v", err)
+	}
+	if _, err := empty.Authorize(context.Background(), f.token("a"), testVPC); !errors.Is(err, connectip.ErrForbidden) {
+		t.Fatalf("Authorize before any network: %v, want forbidden", err)
+	}
+
+	g, err := f.a.Authorize(context.Background(), f.token("b"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	// A new pool prefix keeps the /96s still in use.
+	moved := testNetwork()
+	moved.Pool = netip.MustParsePrefix("fd0d:1:0:1::/93")
+	if err := f.a.SetNetwork(moved); err != nil {
+		t.Fatalf("SetNetwork: %v", err)
+	}
+	other, err := f.a.Authorize(context.Background(), f.token("c"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize after the pool moved: %v", err)
+	}
+	if other.Prefix == g.Prefix || !moved.Pool.Contains(other.Prefix.Addr()) {
+		t.Fatalf("prefix %s after the pool moved; in use: %s", other.Prefix, g.Prefix)
+	}
+
+	f.a.RemoveNetwork(testVPC)
+	if _, err := f.a.Refresh(context.Background(), g); !errors.Is(err, connectip.ErrUnauthenticated) {
+		t.Fatalf("Refresh after the network was removed: %v, want unauthenticated (retired)", err)
+	}
+	if err := f.a.Retire(context.Background(), g); err != nil {
+		t.Fatalf("Retire after the network was removed: %v", err)
+	}
+	if _, err := f.a.Authorize(context.Background(), f.token("d"), testVPC); !errors.Is(err, connectip.ErrForbidden) {
+		t.Fatalf("Authorize after the network was removed: %v, want forbidden", err)
+	}
+	if err := f.a.SetNetwork(Network{VPC: "no-slash"}); err == nil {
+		t.Fatal("SetNetwork accepted an unusable network")
+	}
+}
+
+func TestARemovedNetworksSessionsNeverReachItsNextIncarnation(t *testing.T) {
+	f := newFixture(t)
+	old, err := f.a.Authorize(context.Background(), f.token("old"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	f.a.RemoveNetwork(testVPC)
+	if err := f.a.SetNetwork(testNetwork()); err != nil {
+		t.Fatalf("SetNetwork: %v", err)
+	}
+	f.setConfig(f.now, true, testRoute)
+	if _, err := f.a.Refresh(context.Background(), old); !errors.Is(err, connectip.ErrUnauthenticated) {
+		t.Fatalf("Refresh of the earlier incarnation's session: %v, want unauthenticated", err)
+	}
+	fresh, err := f.a.Authorize(context.Background(), f.token("fresh"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize in the new incarnation: %v", err)
+	}
+	if fresh.Prefix == old.Prefix {
+		t.Fatalf("the new incarnation handed out %s, still in quarantine", old.Prefix)
+	}
+	if err := f.a.Retire(context.Background(), old); err != nil {
+		t.Fatalf("Retire of the earlier session: %v", err)
+	}
+	if _, err := f.a.Refresh(context.Background(), fresh); err != nil {
+		t.Fatalf("Refresh of the new session after the old one's Retire: %v", err)
+	}
+	f.a.mu.Lock()
+	_, inUse := f.a.networks[testVPC].pool.inUse[fresh.Prefix]
+	f.a.mu.Unlock()
+	if !inUse {
+		t.Fatal("the earlier session's Retire freed the new session's /96")
+	}
+}
+
+func TestRefreshEndsTheSessionsOfARecreatedNetwork(t *testing.T) {
+	f := newFixture(t)
+	g, err := f.a.Authorize(context.Background(), f.token("one"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	recreated := testNetwork()
+	recreated.Service.UID = "service-uid-2"
+	if err := f.a.SetNetwork(recreated); err != nil {
+		t.Fatalf("SetNetwork: %v", err)
+	}
+	if _, err := f.a.Refresh(context.Background(), g); !errors.Is(err, connectip.ErrForbidden) {
+		t.Fatalf("Refresh after the EdgeService was re-created: %v, want forbidden", err)
+	}
+}
+
+func TestExpiredSessionsAreSweptIntoQuarantine(t *testing.T) {
+	f := newFixture(t)
+	for _, id := range []string{"a", "b", "c", "d"} {
+		if _, err := f.a.Authorize(context.Background(), f.token(id), testVPC); err != nil {
+			t.Fatalf("Authorize %s: %v", id, err)
+		}
+	}
+	// Nothing calls Retire: the tokens expire, and the next join sweeps them.
+	f.now = f.now.Add(testLifetime + time.Second)
+	f.setConfig(f.now, true, testRoute)
+	if _, err := f.a.Authorize(context.Background(), f.token("e"), testVPC); err == nil {
+		t.Fatal("Authorize reused a swept /96 before its quarantine ended")
+	}
+	f.a.mu.Lock()
+	left := len(f.a.sessions)
+	f.a.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d expired sessions are still recorded", left)
+	}
+	f.now = f.now.Add(DefaultQuarantine + time.Second)
+	if _, err := f.a.Authorize(context.Background(), f.token("f"), testVPC); err != nil {
+		t.Fatalf("Authorize after the quarantine: %v", err)
+	}
+}
+
+func TestPrincipalEndsOnACharacterBoundary(t *testing.T) {
+	long := workloadidentity.Decision{Issuer: strings.Repeat("i", maxPrincipalBytes-1) + "é"}
+	if p := principal(long); len(p) > maxPrincipalBytes || !utf8.ValidString(p) {
+		t.Fatalf("principal is %d bytes, valid UTF-8 %v", len(p), utf8.ValidString(p))
+	}
+}
+
+func TestARefusedRefreshRetiresItsSession(t *testing.T) {
+	f := newFixture(t)
+	ids := []string{"a", "b", "c", "d"}
+	grants := make([]masque.Grant, 0, len(ids))
+	for _, id := range ids {
+		g, err := f.a.Authorize(context.Background(), f.token(id), testVPC)
+		if err != nil {
+			t.Fatalf("Authorize %s: %v", id, err)
+		}
+		grants = append(grants, g)
+	}
+	// The pool is full. A refused Refresh frees its /96 into quarantine, with
+	// no Retire.
+	f.setConfig(f.now, true, testRoute, testOther)
+	if _, err := f.a.Refresh(context.Background(), grants[0]); !errors.Is(err, connectip.ErrForbidden) {
+		t.Fatalf("Refresh after the routes changed: %v, want forbidden", err)
+	}
+	f.a.mu.Lock()
+	_, recorded := f.a.sessions[grants[0].Authorization]
+	_, held := f.a.networks[testVPC].pool.held[grants[0].Prefix]
+	f.a.mu.Unlock()
+	if recorded || !held {
+		t.Fatalf("after the refusal: session recorded %v, /96 in quarantine %v", recorded, held)
+	}
+	f.now = f.now.Add(DefaultQuarantine + time.Second)
+	g, err := f.a.Authorize(context.Background(), f.token("e"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize after the quarantine: %v", err)
+	}
+	if g.Prefix != grants[0].Prefix {
+		t.Fatalf("prefix %s, want the refused session's %s", g.Prefix, grants[0].Prefix)
+	}
+}
+
+func TestARemovedPoolIsForgottenAfterItsQuarantine(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.a.Authorize(context.Background(), f.token("one"), testVPC); err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	f.a.RemoveNetwork(testVPC)
+	sweep := func() int {
+		f.a.mu.Lock()
+		defer f.a.mu.Unlock()
+		f.a.lastSweep = time.Time{}
+		f.a.sweep(f.now)
+		return len(f.a.removed)
+	}
+	if n := sweep(); n != 1 {
+		t.Fatalf("%d removed pools kept during the quarantine, want 1", n)
+	}
+	f.now = f.now.Add(DefaultQuarantine)
+	if n := sweep(); n != 0 {
+		t.Fatalf("%d removed pools kept after the quarantine, want 0", n)
+	}
+}
+
+func TestAPoolsValidUntilBoundsItsSessions(t *testing.T) {
+	f := newFixture(t)
+	network := testNetwork()
+	network.ValidUntil = testNow.Add(30 * time.Minute)
+	if err := f.a.SetNetwork(network); err != nil {
+		t.Fatalf("SetNetwork: %v", err)
+	}
+	g, err := f.a.Authorize(context.Background(), f.token("one"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	if !g.NotAfter.Equal(network.ValidUntil) {
+		t.Fatalf("NotAfter %s, want the pool's validUntil %s", g.NotAfter, network.ValidUntil)
+	}
+
+	// A renewal moves the deadline, never past the token's expiry.
+	network.ValidUntil = testNow.Add(3 * time.Hour)
+	if err := f.a.SetNetwork(network); err != nil {
+		t.Fatalf("SetNetwork: %v", err)
+	}
+	f.now = testNow.Add(time.Minute)
+	r, err := f.a.Refresh(context.Background(), g)
+	if err != nil || !r.NotAfter.Equal(testNow.Add(testLifetime)) {
+		t.Fatalf("Refresh after a renewal = %s, %v; want the token's expiry", r.NotAfter, err)
+	}
+
+	// Within the skew of a lapse, nothing new is admitted, and the session
+	// ends.
+	network.ValidUntil = f.now.Add(time.Second)
+	if err := f.a.SetNetwork(network); err != nil {
+		t.Fatalf("SetNetwork: %v", err)
+	}
+	if _, err := f.a.Authorize(context.Background(), f.token("two"), testVPC); err == nil ||
+		errors.Is(err, connectip.ErrUnauthenticated) || errors.Is(err, connectip.ErrForbidden) ||
+		!strings.Contains(err.Error(), "lapsed") {
+		t.Fatalf("Authorize as the pool lapses: %v, want a retryable refusal", err)
+	}
+	if _, err := f.a.Refresh(context.Background(), g); !errors.Is(err, connectip.ErrForbidden) {
+		t.Fatalf("Refresh as the pool lapses: %v, want forbidden", err)
+	}
+	if _, err := f.a.Refresh(context.Background(), g); err == nil || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("a second Refresh: %v, want the session retired", err)
+	}
+}
+
+// A token counts only on the host its audience names: the host each request
+// was sent to, as connectip passes it.
+func TestATokenCountsOnlyOnItsAudiencesHost(t *testing.T) {
+	f := newFixture(t)
+	own := connectip.WithRequestHost(context.Background(), "gateway.example:443")
+	if _, err := f.a.Authorize(own, f.token("own"), testVPC); err != nil {
+		t.Fatalf("Authorize on the audience's host: %v", err)
+	}
+	other := connectip.WithRequestHost(context.Background(), "other.example")
+	_, err := f.a.Authorize(other, f.token("other"), testVPC)
+	if !errors.Is(err, connectip.ErrUnauthenticated) || !strings.Contains(err.Error(), "wrong_audience") {
+		t.Fatalf("Authorize on another host: %v, want unauthenticated, wrong_audience", err)
+	}
+}
+
+// A bearer token's ID is spent while a session holds it, and released when
+// the session ends: when it is retired, or once it goes IdleAfter without a
+// refresh, as the adapter stops refreshing a request that ended. So a
+// workload that reuses its token, as a Kubernetes pod does until its token is
+// refreshed, can join again, but a copy can't displace a live session.
+func TestATokenJoinsAgainOnceItsSessionEnds(t *testing.T) {
+	f := newFixture(t)
+	token := f.token("again")
+	first, err := f.a.Authorize(context.Background(), token, testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	refusedWhileHeld := func(when string) {
+		t.Helper()
+		_, err := f.a.Authorize(context.Background(), token, testVPC)
+		var refusal workloadidentity.RefusalError
+		_, isRetry := errors.AsType[*connectip.RetryAfterError](err)
+		if err == nil || !isRetry || errors.Is(err, connectip.ErrUnauthenticated) ||
+			!errors.As(err, &refusal) || refusal.Reason != reasonReused {
+			t.Fatalf("Authorize %s: %v, want a retryable refusal, reused", when, err)
+		}
+	}
+	refusedWhileHeld("while the first session is live")
+
+	if err := f.a.Retire(context.Background(), first); err != nil {
+		t.Fatal(err)
+	}
+	second, err := f.a.Authorize(context.Background(), token, testVPC)
+	if err != nil {
+		t.Fatalf("Authorize after the first session was retired: %v", err)
+	}
+
+	// Refreshed within IdleAfter, the second session still holds the ID.
+	f.now = testNow.Add(DefaultIdleAfter - 5*time.Second)
+	if _, err := f.a.Refresh(context.Background(), second); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	f.now = f.now.Add(DefaultIdleAfter - time.Second)
+	refusedWhileHeld("while the second session is refreshed")
+
+	// Unrefreshed for IdleAfter, it has ended: the token joins again, and the
+	// ended session's grant is retired.
+	f.now = f.now.Add(2 * time.Second)
+	if _, err := f.a.Authorize(context.Background(), token, testVPC); err != nil {
+		t.Fatalf("Authorize after the second session went idle: %v", err)
+	}
+	if _, err := f.a.Refresh(context.Background(), second); !errors.Is(err, connectip.ErrUnauthenticated) {
+		t.Fatalf("Refresh of the idle session: %v, want unauthenticated", err)
+	}
+}
+
+// An expired token's ID stays spent when its session is swept at its deadline,
+// so it can't join again within the verifier's leeway after its expiry.
+func TestAnExpiredTokenStaysSpent(t *testing.T) {
+	f := newFixture(t)
+	short := f.tokenExpiring("short", testNow.Add(30*time.Second))
+	if _, err := f.a.Authorize(context.Background(), short, testVPC); err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	// Past its expiry, another admission sweeps the session.
+	f.now = testNow.Add(31 * time.Second)
+	if _, err := f.a.Authorize(context.Background(), f.token("other"), testVPC); err != nil {
+		t.Fatalf("Authorize another token: %v", err)
+	}
+	f.now = testNow.Add(40 * time.Second)
+	_, err := f.a.Authorize(context.Background(), short, testVPC)
+	var refusal workloadidentity.RefusalError
+	if !errors.As(err, &refusal) || refusal.Reason != reasonReused {
+		t.Fatalf("Authorize of the expired token within the leeway: %v, want reused", err)
+	}
+}
+
+// With several endpoints, a request whose host is unknown is refused rather
+// than checked against every endpoint's audience. With one, any host will do.
+func TestAnUnknownHostIsRefusedWhenSeveralEndpointsServeTheNetwork(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.a.Authorize(context.Background(), f.token("one-endpoint"), testVPC); err != nil {
+		t.Fatalf("Authorize with no host and one audience: %v", err)
+	}
+	var file map[string]any
+	if err := json.Unmarshal(f.configJSON(testNow.Add(-time.Minute), true, testRoute), &file); err != nil {
+		t.Fatal(err)
+	}
+	file["audiences"] = []string{"https://second.example/projects/project-1"}
+	data, err := json.Marshal(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := workloadidentity.LoadConfig(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.a.SetConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.a.Authorize(context.Background(), f.token("no-host"), testVPC)
+	retry, isRetry := errors.AsType[*connectip.RetryAfterError](err)
+	if !isRetry || retry.After != retryAfterUnavailable || errors.Is(err, connectip.ErrUnauthenticated) {
+		t.Fatalf("Authorize with no host and two audiences: %v, want unavailable, Retry-After %s", err,
+			retryAfterUnavailable)
+	}
+	withHost := connectip.WithRequestHost(context.Background(), "gateway.example")
+	if _, err := f.a.Authorize(withHost, f.token("with-host"), testVPC); err != nil {
+		t.Fatalf("Authorize with the first endpoint's host: %v", err)
+	}
+}

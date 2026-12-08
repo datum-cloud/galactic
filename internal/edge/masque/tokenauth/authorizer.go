@@ -1,0 +1,580 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Package tokenauth admits MASQUE requests by a workload's own identity
+// token. Its Authorizer checks the token with the workloadidentity package,
+// against the configuration of the network the request selects. It takes a
+// /96 for the session from that network's pool, and keeps the session's grant
+// current while the token's issuer and rules stay in the configuration.
+//
+// Nothing is registered per workload: the grant names a session, and its
+// deadline is the token's expiry.
+package tokenauth
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"go.datum.net/galactic/internal/edge/connectip"
+	"go.datum.net/galactic/internal/edge/masque"
+	"go.datum.net/galactic/internal/edge/timing"
+	"go.datum.net/galactic/internal/edge/workloadidentity"
+)
+
+// AuthorizationPrefix starts the Authorization of every grant this package
+// issues, so that a router can tell its grants from the grant authority's.
+const AuthorizationPrefix = "workload-identity-"
+
+// DefaultQuarantine is how long a /96 waits after its session ends before it
+// is handed out again, when Options sets none.
+const DefaultQuarantine = time.Minute
+
+// DefaultIdleAfter is three of the adapter's refresh intervals: a session
+// missing that many refreshes has ended.
+const DefaultIdleAfter = 3 * timing.RenewInterval
+
+// maxPrincipalBytes bounds a grant's principal, which is logged.
+const maxPrincipalBytes = 256
+
+// Network is one network that admits workloads by their identity: its VPC,
+// and the pool its sessions' /96s come from.
+type Network struct {
+	// VPC is the network's selector, "namespace/name", as requests name it.
+	VPC string
+	// VPCUID and VPCID identify the VPC, as grants report them.
+	VPCUID, VPCID string
+	// Service is the EdgeService that grants the pool.
+	Service masque.ServiceRef
+	// Pool is the IPv6 prefix that the sessions' /96s are taken from.
+	Pool netip.Prefix
+	// ValidUntil, when set, is the EdgeService's validUntil: no session is
+	// admitted once the pool has lapsed, and no grant lasts past it.
+	ValidUntil time.Time
+}
+
+// Options tune an Authorizer. The zero value is usable.
+type Options struct {
+	// Now returns the current time. It defaults to time.Now.
+	Now func() time.Time
+	// Quarantine defaults to DefaultQuarantine.
+	Quarantine time.Duration
+	// MaxSkew is the clock skew margin: a pool has lapsed once fewer than
+	// MaxSkew remain before its ValidUntil, as core judges a grant with the
+	// cell's maximum skew. It defaults to Galactic's default,
+	// timing.Params.MaxSkew; a cell that sets another maximum sets it too.
+	MaxSkew time.Duration
+	// IdleAfter is how long a session may go without a Refresh before it is
+	// treated as ended: its /96 goes into quarantine, and a bearer token's ID
+	// is released, so the token can join again. The adapter refreshes each
+	// request every timing.RenewInterval, and never retires a grant whose
+	// request ends normally. It defaults to DefaultIdleAfter.
+	IdleAfter time.Duration
+	// MaxSpentTokenIDs bounds the record of spent token IDs. It defaults to
+	// workloadidentity.DefaultMaxSpentTokenIDs.
+	MaxSpentTokenIDs int
+	// Unsynced makes a request for a network not yet added retryable, rather
+	// than forbidden, until MarkSynced is called: a Source calls it once it
+	// has listed the cluster, so a restart never answers "forbidden".
+	Unsynced bool
+}
+
+// Authorizer is a masque.Authorizer for workload identity tokens. It is safe
+// for concurrent use.
+type Authorizer struct {
+	now        func() time.Time
+	quarantine time.Duration
+	maxSkew    time.Duration
+	idleAfter  time.Duration
+	spent      *workloadidentity.SpentTokenIDs
+
+	mu       sync.Mutex
+	networks map[string]*network
+	sessions map[string]*session
+	// removed keeps a removed network's pool while any of its /96s is still in
+	// quarantine, for SetNetwork to adopt if the network is added again.
+	removed   map[string]*pool
+	lastSweep time.Time
+	synced    bool
+}
+
+type network struct {
+	Network
+	cfg  *workloadidentity.Config
+	pool *pool
+}
+
+// lapsed reports whether n's pool has stopped granting by now: core stops
+// an EdgeService once fewer than maxSkew remain before its validUntil.
+func (n *network) lapsed(now time.Time, maxSkew time.Duration) bool {
+	return !n.ValidUntil.IsZero() && !now.Before(n.ValidUntil.Add(-maxSkew))
+}
+
+// notAfter caps a session's deadline at n's pool's validUntil.
+func (n *network) notAfter(deadline time.Time) time.Time {
+	if !n.ValidUntil.IsZero() && n.ValidUntil.Before(deadline) {
+		return n.ValidUntil
+	}
+	return deadline
+}
+
+// session is what an issued grant needs to be refreshed and retired. It keeps
+// no token.
+type session struct {
+	vpc      string
+	issuer   string
+	routes   []netip.Prefix
+	prefix   netip.Prefix
+	deadline time.Time
+	// tokenID is a bearer token's ID, spent while the session holds it.
+	tokenID string
+	// seen is when the session was admitted or last refreshed.
+	seen time.Time
+}
+
+// New returns an Authorizer for networks, which may be empty: SetNetwork adds
+// networks later. Each network admits nothing until SetConfig gives it a
+// configuration.
+func New(networks []Network, opts Options) (*Authorizer, error) {
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if opts.Quarantine <= 0 {
+		opts.Quarantine = DefaultQuarantine
+	}
+	if opts.MaxSkew <= 0 {
+		opts.MaxSkew = timing.Params.MaxSkew
+	}
+	if opts.IdleAfter <= 0 {
+		opts.IdleAfter = DefaultIdleAfter
+	}
+	a := &Authorizer{
+		now:        opts.Now,
+		quarantine: opts.Quarantine,
+		maxSkew:    opts.MaxSkew,
+		idleAfter:  opts.IdleAfter,
+		spent:      workloadidentity.NewSpentTokenIDs(opts.MaxSpentTokenIDs),
+		networks:   make(map[string]*network, len(networks)),
+		sessions:   make(map[string]*session),
+		removed:    make(map[string]*pool),
+		synced:     !opts.Unsynced,
+	}
+	for _, n := range networks {
+		if _, ok := a.networks[n.VPC]; ok {
+			return nil, fmt.Errorf("add network %q: it is listed twice", n.VPC)
+		}
+		if err := a.SetNetwork(n); err != nil {
+			return nil, err
+		}
+	}
+	return a, nil
+}
+
+// SetNetwork adds a network, or updates one already added. A network whose
+// pool prefix changes gets a new pool: its sessions keep their /96s until
+// they end, and those /96s are not handed out again.
+func (a *Authorizer) SetNetwork(n Network) error {
+	if err := n.validate(); err != nil {
+		return fmt.Errorf("set network %q: %w", n.VPC, err)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	existing, ok := a.networks[n.VPC]
+	if ok && existing.Pool == n.Pool {
+		existing.Network = n
+		return nil
+	}
+	p, err := newPool(n.Pool, a.quarantine)
+	if err != nil {
+		return fmt.Errorf("set network %q: %w", n.VPC, err)
+	}
+	updated := &network{Network: n, pool: p}
+	if ok {
+		updated.cfg = existing.cfg
+		p.adopt(existing.pool)
+	} else if earlier, removed := a.removed[n.VPC]; removed {
+		p.adopt(earlier)
+	}
+	delete(a.removed, n.VPC)
+	a.networks[n.VPC] = updated
+	return nil
+}
+
+// RemoveNetwork stops admitting to the network vpc names, and retires its
+// sessions, so they end at their next Refresh. A network added again later
+// starts with none of them.
+func (a *Authorizer) RemoveNetwork(vpc string) {
+	now := a.now()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	n, ok := a.networks[vpc]
+	if !ok {
+		return
+	}
+	delete(a.networks, vpc)
+	// The network's /96s wait out a quarantine in case it is added again, so
+	// a session still ending never shares its /96 with a new one.
+	for authorization, s := range a.sessions {
+		if s.vpc == vpc {
+			delete(a.sessions, authorization)
+			n.pool.give(s.prefix, now)
+		}
+	}
+	for prefix := range n.pool.inUse {
+		n.pool.give(prefix, now)
+	}
+	a.removed[vpc] = n.pool
+}
+
+func (n Network) validate() error {
+	namespace, name, ok := strings.Cut(n.VPC, "/")
+	switch {
+	case !ok || namespace == "" || name == "":
+		return errors.New(`the VPC must be "namespace/name"`)
+	case n.VPCUID == "" || n.VPCID == "":
+		return errors.New("the VPC UID and identifier are required")
+	case n.Service.Namespace == "" || n.Service.Name == "" || n.Service.UID == "":
+		return errors.New("the pool's EdgeService must be named in full")
+	}
+	return nil
+}
+
+// SetConfig replaces the configuration of the network it names. Pass only a
+// configuration LoadConfig accepted, so that a refused render leaves the
+// last good one in place. Sessions already admitted are rechecked against it
+// at their next Refresh.
+func (a *Authorizer) SetConfig(cfg *workloadidentity.Config) error {
+	if cfg == nil {
+		return errors.New("set configuration: it is nil")
+	}
+	vpc := cfg.Network.Namespace + "/" + cfg.Network.Name
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	n, ok := a.networks[vpc]
+	if !ok {
+		return fmt.Errorf("set configuration: network %q admits no workloads by identity", vpc)
+	}
+	if cfg.Network.UID != "" && cfg.Network.UID != n.VPCUID {
+		return fmt.Errorf("set configuration: network %q has UID %s, not %s", vpc, n.VPCUID, cfg.Network.UID)
+	}
+	n.cfg = cfg
+	return nil
+}
+
+// ClearConfig removes the configuration of the network vpc names: it admits
+// nothing until SetConfig gives it another, and its sessions end at their
+// next Refresh.
+func (a *Authorizer) ClearConfig(vpc string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if n, ok := a.networks[vpc]; ok {
+		n.cfg = nil
+	}
+}
+
+// MarkSynced reports that every network has been added, so a request for one
+// that isn't is forbidden from now on.
+func (a *Authorizer) MarkSynced() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.synced = true
+}
+
+// Owns reports whether g is one of this package's grants.
+func Owns(g masque.Grant) bool {
+	return strings.HasPrefix(g.Authorization, AuthorizationPrefix)
+}
+
+// Authorize checks credential, a workload identity token, against the
+// configuration of the network vpc names, and issues a grant for a /96 from
+// its pool. The grant names the managed endpoint the request came through,
+// if any, as the adapter requires. The token's ID is spent last, once the
+// grant is certain.
+func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (masque.Grant, error) {
+	if err := ctx.Err(); err != nil {
+		return masque.Grant{}, err
+	}
+	now := a.now()
+	a.mu.Lock()
+	n, ok := a.networks[vpc]
+	synced := a.synced
+	var cfg *workloadidentity.Config
+	if ok {
+		cfg = n.cfg
+	}
+	a.mu.Unlock()
+	switch {
+	case !ok && !synced:
+		return masque.Grant{}, retryable(errors.New("the networks are not known yet"))
+	case !ok:
+		return masque.Grant{}, fmt.Errorf("%w: VPC %q admits no workloads by identity", connectip.ErrForbidden, vpc)
+	}
+	host := connectip.RequestHostFromContext(ctx)
+	// With several endpoints, the host is what tells their audiences apart:
+	// without it, refuse rather than accept a token meant for another one.
+	if host == "" && cfg != nil && len(cfg.Audiences) > 1 {
+		return masque.Grant{}, retryableAfter(fmt.Errorf(
+			"workload identity admission unavailable: VPC %q is served on several endpoints, and the request's host is unknown",
+			vpc), retryAfterUnavailable)
+	}
+	req := workloadidentity.Request{Credential: credential, Host: host, Now: now}
+	decision, err := workloadidentity.Verify(cfg, req)
+	if err != nil {
+		return masque.Grant{}, classify(err)
+	}
+	authorization, err := newAuthorization()
+	if err != nil {
+		return masque.Grant{}, err
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if current, ok := a.networks[vpc]; !ok || current != n {
+		return masque.Grant{}, retryable(fmt.Errorf("VPC %q changed during admission", vpc))
+	}
+	if n.lapsed(now, a.maxSkew) {
+		// Its pool may yet be renewed.
+		return masque.Grant{}, retryable(fmt.Errorf("the pool of VPC %q has lapsed", vpc))
+	}
+	a.sweep(now)
+	prefix, err := n.pool.take(now)
+	if err != nil {
+		return masque.Grant{}, retryable(fmt.Errorf("take a /96 for VPC %q: %w", vpc, err))
+	}
+	if decision.TokenID != "" {
+		if err := a.spent.Spend(decision.Issuer, decision.TokenID, decision.Deadline, now); err != nil {
+			n.pool.release(prefix)
+			// The ID is spent while a session holds it, and released when that
+			// session ends, so the token may join again later: not a bad
+			// credential.
+			return masque.Grant{}, retryable(err)
+		}
+	}
+	a.sessions[authorization] = &session{
+		vpc:      vpc,
+		issuer:   decision.Issuer,
+		routes:   decision.Routes,
+		prefix:   prefix,
+		deadline: decision.Deadline,
+		tokenID:  decision.TokenID,
+		seen:     now,
+	}
+	return masque.Grant{
+		EndpointRef:   connectip.EndpointFromContext(ctx),
+		Connector:     sessionName(decision, vpc, endpointName(ctx)),
+		Principal:     principal(decision),
+		VPC:           vpc,
+		VPCUID:        n.VPCUID,
+		VPCID:         n.VPCID,
+		Service:       n.Service,
+		Prefix:        prefix,
+		Routes:        decision.Routes,
+		NotAfter:      n.notAfter(decision.Deadline),
+		Authorization: authorization,
+		Revision:      cfg.Revision,
+	}, nil
+}
+
+// Refresh rechecks g against its network's current configuration, without
+// the token, which it never kept. A session whose issuer has left the
+// configuration is refused as unauthenticated, and one whose routes changed,
+// or whose pool has lapsed, as forbidden: either ends the request, and so
+// retires the session. A configuration that has gone stale ends nothing,
+// since sessions run to their deadlines. The deadline never moves past the
+// token's expiry, and follows the pool's validUntil as it is renewed.
+func (a *Authorizer) Refresh(ctx context.Context, g masque.Grant) (masque.Grant, error) {
+	if err := ctx.Err(); err != nil {
+		return masque.Grant{}, err
+	}
+	now := a.now()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	s, ok := a.sessions[g.Authorization]
+	if !ok {
+		return masque.Grant{}, fmt.Errorf("%w: the grant was retired", connectip.ErrUnauthenticated)
+	}
+	n, err := a.recheck(s, g, now)
+	if err != nil {
+		// The adapter ends the request, and may never call Retire.
+		a.retire(g.Authorization, s, now)
+		return masque.Grant{}, err
+	}
+	s.seen = now
+	g.NotAfter = n.notAfter(s.deadline)
+	return g, nil
+}
+
+// recheck returns the network session s still forwards in, or why it may
+// not. The caller holds a.mu.
+func (a *Authorizer) recheck(s *session, g masque.Grant, now time.Time) (*network, error) {
+	if !now.Before(s.deadline) {
+		return nil, fmt.Errorf("%w: the token has expired", connectip.ErrUnauthenticated)
+	}
+	n, ok := a.networks[s.vpc]
+	if !ok {
+		return nil, fmt.Errorf("%w: VPC %q no longer admits workloads by identity", connectip.ErrForbidden, s.vpc)
+	}
+	if g.Service.UID != n.Service.UID || g.VPCUID != n.VPCUID {
+		return nil, fmt.Errorf("%w: VPC %q was re-created", connectip.ErrForbidden, s.vpc)
+	}
+	if n.lapsed(now, a.maxSkew) {
+		return nil, fmt.Errorf("%w: the pool of VPC %q has lapsed", connectip.ErrForbidden, s.vpc)
+	}
+	routes, listed := n.cfg.IssuerRoutes(s.issuer)
+	if !listed {
+		return nil, fmt.Errorf("%w: the token's issuer is no longer listed", connectip.ErrUnauthenticated)
+	}
+	// Both come from Config's grant, which sorts and deduplicates them, so a
+	// reordering of rules never ends a session.
+	if !slices.Equal(routes, s.routes) {
+		return nil, fmt.Errorf("%w: the issuer's routes changed", connectip.ErrForbidden)
+	}
+	return n, nil
+}
+
+// sweep retires the sessions whose deadline has passed, or that haven't been
+// refreshed for idleAfter, and puts their /96s into quarantine. The MASQUE
+// adapter stops forwarding at a grant's deadline, stops refreshing a grant
+// when its request ends, and calls Retire only for some requests, so this is
+// what returns most /96s, and releases most token IDs.
+// It also forgets each removed network's pool once nothing in it is still in
+// quarantine. It runs at most once a second. The caller holds a.mu.
+func (a *Authorizer) sweep(now time.Time) {
+	if now.Sub(a.lastSweep) < time.Second {
+		return
+	}
+	a.lastSweep = now
+	for authorization, s := range a.sessions {
+		if !now.Before(s.deadline) || now.Sub(s.seen) >= a.idleAfter {
+			a.retire(authorization, s, now)
+		}
+	}
+	for vpc, p := range a.removed {
+		if p.idle(now) {
+			delete(a.removed, vpc)
+		}
+	}
+}
+
+// Retire ends g's session and returns its /96 to the pool's quarantine. It
+// is idempotent.
+func (a *Authorizer) Retire(_ context.Context, g masque.Grant) error {
+	now := a.now()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if s, ok := a.sessions[g.Authorization]; ok {
+		a.retire(g.Authorization, s, now)
+	}
+	return nil
+}
+
+// retire ends session s, which authorization names, and puts its /96 into
+// its network's quarantine. The caller holds a.mu.
+func (a *Authorizer) retire(authorization string, s *session, now time.Time) {
+	delete(a.sessions, authorization)
+	// The token may join again, once its session has ended. An expired one
+	// stays spent until it can no longer be verified, past Leeway.
+	if s.tokenID != "" && now.Before(s.deadline) {
+		a.spent.Release(s.issuer, s.tokenID)
+	}
+	if n, ok := a.networks[s.vpc]; ok {
+		n.pool.give(s.prefix, now)
+	}
+}
+
+// classify maps a refusal to the errors the adapter expects: 401 wraps
+// connectip.ErrUnauthenticated and 403 connectip.ErrForbidden, keeping the
+// refusal's fixed reason in the chain. Anything else is retryable.
+func classify(err error) error {
+	var refusal workloadidentity.RefusalError
+	if errors.As(err, &refusal) {
+		switch refusal.Status {
+		case http.StatusUnauthorized:
+			return fmt.Errorf("%w: %w", connectip.ErrUnauthenticated, err)
+		case http.StatusForbidden:
+			return fmt.Errorf("%w: %w", connectip.ErrForbidden, err)
+		}
+	}
+	return retryableAfter(fmt.Errorf("workload identity admission unavailable: %w", err), retryAfterUnavailable)
+}
+
+// retryAfter is how long a client is asked to wait after a transient
+// refusal: networks not yet known, a network changed during admission, a
+// pool lapsed or used up, a token held by a live session.
+const retryAfter = 5 * time.Second
+
+// retryAfterUnavailable is how long a client is asked to wait when
+// admission is unavailable, usually because the configuration has gone
+// stale. Only a new render clears that, so a longer wait spares the
+// provider a TLS handshake from every client every few seconds.
+const retryAfterUnavailable = 30 * time.Second
+
+// retryable marks err as a transient refusal the client may retry, answered
+// with Retry-After.
+func retryable(err error) error {
+	return retryableAfter(err, retryAfter)
+}
+
+// retryableAfter marks err as a refusal the client may retry after after.
+func retryableAfter(err error, after time.Duration) error {
+	return &connectip.RetryAfterError{Err: err, After: after}
+}
+
+// sessionName names a session's connector in network vpc, through managed
+// endpoint endpoint ("namespace/name", or empty for none), short enough for
+// logs and distinct for each bearer token. The adapter replaces and revokes
+// by connector name across networks and endpoints, so the name includes
+// both, as a grant authority's key gets one session on each endpoint.
+func sessionName(d workloadidentity.Decision, vpc, endpoint string) string {
+	id := "jti:" + d.TokenID
+	name := d.Issuer + "\x00" + d.Subject + "\x00" + vpc + "\x00" + id
+	if endpoint != "" {
+		name += "\x00" + endpoint
+	}
+	sum := sha256.Sum256([]byte(name))
+	return "wi-" + hex.EncodeToString(sum[:12])
+}
+
+// endpointName is a managed endpoint's "namespace/name", or empty for none.
+func endpointName(ctx context.Context) string {
+	ref := connectip.EndpointFromContext(ctx)
+	if ref == nil {
+		return ""
+	}
+	return ref.Namespace + "/" + ref.Name
+}
+
+// principal names the session's workload in logs: its issuer and subject,
+// never token content.
+func principal(d workloadidentity.Decision) string {
+	p := d.Issuer
+	if d.Subject != "" {
+		p += " " + d.Subject
+	}
+	if len(p) > maxPrincipalBytes {
+		p = p[:maxPrincipalBytes]
+		for !utf8.ValidString(p) {
+			p = p[:len(p)-1]
+		}
+	}
+	return p
+}
+
+func newAuthorization() (string, error) {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate an authorization ID: %w", err)
+	}
+	return AuthorizationPrefix + hex.EncodeToString(b[:]), nil
+}
