@@ -19,6 +19,9 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"sort"
+	"strconv"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -29,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 )
@@ -291,6 +295,88 @@ func TestTheClaimStaysUntilEveryMemberDropsTheIdentity(t *testing.T) {
 	if got := testutil.CollectAndCount(releasePendingAge); got != 0 {
 		t.Fatalf("a released claim must leave no series, got %d", got)
 	}
+}
+
+// The hub's Work grows with everything it propagates and each one carries its
+// manifests, so reading it in one response exhausts the controller's memory.
+// The hold must read Work a page at a time, and must keep reading until the
+// last page: the member still carrying the identity may be on any of them.
+func TestTheHoldReadsEveryPageOfWork(t *testing.T) {
+	f := newIdentityFixture(t, "us-central-1")
+	f.reconcile()
+	for i := range 5 {
+		other := identityWork(fmt.Sprintf("cell-%d", i))
+		other.SetName(fmt.Sprintf("other-%d", i))
+		unstructured.RemoveNestedField(other.Object, "spec")
+		if err := f.hub.Create(f.ctx, other); err != nil {
+			t.Fatalf("create an unrelated work: %v", err)
+		}
+	}
+	// Sorted by namespace, this lands after every unrelated Work.
+	if err := f.hub.Create(f.ctx, identityWork("cell-z")); err != nil {
+		t.Fatalf("create the work: %v", err)
+	}
+	pages := 0
+	f.reconciler.Hub = pagedWork(t, f.hub, 2, &pages)
+
+	f.deleteNetwork()
+	f.reconcileGone()
+	if f.liveClaims() != 1 {
+		t.Fatal("a member on the last page still carries the identity, so the claim must stay")
+	}
+	if pages < 3 {
+		t.Fatalf("every page of Work must be read, read %d", pages)
+	}
+
+	if err := f.hub.Delete(f.ctx, identityWork("cell-z")); err != nil {
+		t.Fatalf("delete the work: %v", err)
+	}
+	f.reconcileGone()
+	if f.liveClaims() != 0 {
+		t.Fatal("no member carries the identity, so the claim must be released")
+	}
+}
+
+// pagedWork serves Work the way an API server may: only to a bounded request,
+// and in pages no larger than pageSize whatever limit is asked for.
+func pagedWork(t *testing.T, hub client.Client, pageSize int, pages *int) client.Client {
+	t.Helper()
+	return interceptor.NewClient(hub.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			works, ok := list.(*unstructured.UnstructuredList)
+			if !ok || works.GroupVersionKind().Kind != "WorkList" {
+				return c.List(ctx, list, opts...)
+			}
+			options := (&client.ListOptions{}).ApplyOptions(opts)
+			if options.Limit <= 0 {
+				t.Errorf("Work must be listed with a limit")
+			}
+			all := &unstructured.UnstructuredList{}
+			all.SetGroupVersionKind(works.GroupVersionKind())
+			if err := c.List(ctx, all); err != nil {
+				return err
+			}
+			sort.Slice(all.Items, func(i, j int) bool {
+				a, b := all.Items[i], all.Items[j]
+				return a.GetNamespace()+"/"+a.GetName() < b.GetNamespace()+"/"+b.GetName()
+			})
+			start := 0
+			if options.Continue != "" {
+				var err error
+				if start, err = strconv.Atoi(options.Continue); err != nil {
+					return fmt.Errorf("bad continue token %q: %w", options.Continue, err)
+				}
+			}
+			end := min(start+pageSize, len(all.Items))
+			works.Items = all.Items[start:end]
+			works.SetContinue("")
+			if end < len(all.Items) {
+				works.SetContinue(strconv.Itoa(end))
+			}
+			*pages++
+			return nil
+		},
+	})
 }
 
 // freshReconciler is what a restart or a leader change gives: the same hub and
