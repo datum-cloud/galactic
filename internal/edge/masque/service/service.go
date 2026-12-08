@@ -90,6 +90,10 @@ type Config struct {
 	Pod masque.Pod
 	// Authorizer turns a request's credential into a grant.
 	Authorizer masque.Authorizer
+	// RequestContext is optional: the CONNECT-IP server's
+	// connectip.Config.RequestContext, which passes Authorizer what a request
+	// carries beyond its credential, such as a device's proof.
+	RequestContext func(*http.Request) context.Context
 	// GetCertificate returns the server certificate for each handshake.
 	GetCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 	// Limits bounds the CONNECT-IP server; zero fields take their defaults.
@@ -155,7 +159,7 @@ func Run(ctx context.Context, cfg Config) error {
 	serverConfig := connectip.Config{
 		Authority: cfg.Authority,
 		TLSConfig: &tls.Config{GetCertificate: cfg.GetCertificate, MinVersion: tls.VersionTLS13},
-		Limits:    cfg.Limits, Admission: a, Backend: a, Logger: log,
+		Limits:    cfg.Limits, Admission: a, Backend: a, Logger: log, RequestContext: cfg.RequestContext,
 	}
 	var endpointController *endpoints.Controller
 	if cfg.ManagedEndpoints {
