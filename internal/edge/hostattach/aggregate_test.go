@@ -36,7 +36,7 @@ func TestAggregatePrefixRoutesToClientSubdivisions(t *testing.T) {
 		netip.MustParseAddr("2001:db8:0:1::1"),
 	}
 	for _, a := range inside {
-		if !aggregate.Contains(a) || !(subdivisions[0].Contains(a) || subdivisions[1].Contains(a)) {
+		if !aggregate.Contains(a) || (!subdivisions[0].Contains(a) && !subdivisions[1].Contains(a)) {
 			t.Fatalf("test address %s is not in the aggregate and a subdivision", a)
 		}
 	}
