@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -451,6 +452,17 @@ type tunResponder struct {
 	f       *os.File
 	echoes  atomic.Uint64
 	largest atomic.Uint64
+
+	mu   sync.Mutex
+	dsts []netip.Addr
+}
+
+// destinations returns the destination of every echo request the device has
+// received, in arrival order.
+func (r *tunResponder) destinations() []netip.Addr {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]netip.Addr(nil), r.dsts...)
 }
 
 func newTUNResponder(t *testing.T, pod testNS) *tunResponder {
@@ -501,6 +513,11 @@ func (r *tunResponder) run() {
 		reply[40] = 129
 		binary.BigEndian.PutUint16(reply[42:44], 0)
 		binary.BigEndian.PutUint16(reply[42:44], icmp6Checksum(reply))
+		if dst, ok := netip.AddrFromSlice(pkt[24:40]); ok {
+			r.mu.Lock()
+			r.dsts = append(r.dsts, dst)
+			r.mu.Unlock()
+		}
 		// Counted before the reply is written: a test reads the count
 		// once its ping returns, which can be before this goroutine runs
 		// again after the write.
