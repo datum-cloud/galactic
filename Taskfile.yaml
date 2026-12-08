@@ -285,9 +285,10 @@ tasks:
       - docker run --rm -v {{.ALERTS_DIR}}:/t -w /t --entrypoint promtool prom/prometheus:{{.PROMETHEUS_VERSION}} test rules rules-test.yaml
   test:connectip-interop:
     desc: Prove CONNECT-IP over HTTP/3 and HTTP/2 against the pinned Xray client (linux/amd64, needs sudo and nftables)
-    # Not part of ci: the suite creates network namespaces and a TUN device
-    # as root. Results land in bin/connectip-interop (results.json and every
-    # client's log); see docs/edge/connectip-interop.md.
+    # Not part of `task ci`: the suite creates network namespaces and a TUN
+    # device as root. GitHub CI runs it in its own job (CONNECT-IP Interop).
+    # Results land in bin/connectip-interop (results.json and every client's
+    # log); see docs/edge/connectip-interop.md.
     vars:
       XRAY_DIR: '{{.LOCALBIN}}/xray-{{.XRAY_VERSION}}'
       ARTIFACTS: '{{.LOCALBIN}}/connectip-interop'
