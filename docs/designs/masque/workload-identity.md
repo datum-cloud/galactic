@@ -1,0 +1,132 @@
+# MASQUE workload identity admission
+
+Status: proposed. The implementation follows in stacked pull requests, opt-in behind `masque-provider --workload-identity`. None is merged, and its [acceptance rows](acceptance.md#workload-identity-admission) have not run.
+
+A workload joins a gVPC through the MASQUE provider with the identity its platform already gives it: a sandbox's short-lived token, or a credential that names a device's hardware key. Nothing is issued, stored or registered per workload. The provider checks the credential itself, opt-in, beside operator grants and authorized keys, which keep their path through the [grant authority](../../edge/masque-authority.md) unchanged. This is the gateway side of [datum-cloud/enhancements#961](https://github.com/datum-cloud/enhancements/issues/961), tracked in [#1588](https://github.com/datum-cloud/galactic/issues/1588).
+
+## Summary
+
+- **Nothing to register per workload.** A project registers the token issuers it trusts, once. A sandbox that lives for seconds joins, and nothing is registered for it: each session takes a `/96` from a pool the network is granted once.
+- **No call per join.** The provider checks each credential against per-network settings already in the cell, so joins stay fast and keep working while the control plane is unreachable, until the settings are an hour old.
+- **Devices prove their key on every connection.** A device's credential names its hardware key, and the device signs a value unique to its TLS connection ([RFC 9729](https://www.rfc-editor.org/rfc/rfc9729)), so a copied credential is useless.
+- **No change to the admission interfaces.** One `masque.Authorizer` sits behind a router, and devices add one optional field to `connectip.Config`. Nothing changes unless the flag is set.
+- **No client change for tokens.** A client that already sends a bearer credential sends its platform's token instead.
+
+## Motivation
+
+The grant authority admits clients an operator registered ahead of time ([contract](contract.md#authority-and-durable-allocations)), and an authorized key registers one client's key on an endpoint. Both suit long-lived connectors. For workloads that start and stop in seconds, or whose key never leaves hardware, they cost:
+
+- **a registration per client,** written before the client can connect;
+- **addresses:** a ledger holds at most 256 entries per VPC and cell, and a retired `/96` is never reused;
+- **refresh writes:** each connector's `EdgeService` is rewritten every 5 s. The contract budgets 25.6 writes/s for 128 connectors ([resource budgets](contract.md#resource-budgets-and-benchmark-contract)); a thousand sandboxes would need 200;
+- **a stored secret,** which the operator has to issue and rotate.
+
+These workloads already carry an identity. A sandbox platform or a Kubernetes cluster gives each workload a short-lived token, and a device maker can vouch for a device's hardware key.
+
+**Out of scope:** replacing operator grants or authorized keys; rendering the per-network settings, which the control plane does; revoking one workload at a time; IPv4.
+
+## How it fits
+
+```mermaid
+flowchart LR
+  subgraph CP["Control plane"]
+    REG["Registered issuers<br/>(WorkloadIdentityIssuer)"]
+  end
+  subgraph CELL["A Galactic cell"]
+    CFG["Per-network settings<br/>(ConfigMap: issuers, keys, rules)"]
+    POOL["Pool EdgeService<br/>(one per network)"]
+    subgraph PROV["MASQUE provider"]
+      RT{"Router"}
+      TOK["Token admission<br/>(new, opt-in)"]
+    end
+    AUTH["Grant authority<br/>(unchanged)"]
+    VPC(("gVPC"))
+  end
+  SB["Sandbox<br/>(bearer token)"]
+  DEV["Device<br/>(credential + key proof)"]
+  CON["Connector<br/>(operator credential<br/>or authorized key)"]
+
+  REG -->|"rendered ahead of time"| CFG
+  SB ==> RT
+  DEV ==> RT
+  CON ==> RT
+  RT -->|"a token"| TOK
+  RT -->|"anything else"| AUTH
+  CFG -.-> TOK
+  POOL -.->|"a /96 per session"| TOK
+  PROV ==> VPC
+```
+
+- **Issuers:** a project registers the token issuers it trusts with the control plane (`WorkloadIdentityIssuer`, proposed in [milo-os/milo#930](https://github.com/milo-os/milo/pull/930)), on a domain the project verified. Each network's settings are rendered from those issuers' public keys.
+- **The cell:** a network admits by identity while two objects exist for it:
+  - a ConfigMap with its issuers and their keys, the audience of each endpoint that serves it, rules that map an issuer to routes, and a freshness stamp;
+  - a pool `EdgeService`, applied by an operator as the public listener's is, and admitted by core.
+- **The provider:** a router sends a JWT to token admission, and every other credential, including authorized keys' `dck1` tokens, to the grant authority. Token admission verifies the credential, takes a `/96` from the pool, and issues a grant that names the managed endpoint the request came through. Every 5-second refresh rechecks the session against the current settings.
+
+## A sandbox joins
+
+1. The sandbox's platform gives it a short-lived token whose audience is the endpoint's host, such as a Kubernetes projected ServiceAccount token.
+2. The client sends it as its bearer credential on the CONNECT-IP request, as it would an operator's credential.
+3. The provider checks the token locally (signature, issuer, audience, lifetime and a rule), takes a `/96` from the pool, and makes the token's expiry the session's deadline.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant P as Sandbox platform
+    participant S as Sandbox
+    participant G as MASQUE provider
+    participant V as gVPC
+    P->>S: a short-lived token
+    S->>G: CONNECT-IP, Authorization: Bearer token, Galactic-VPC
+    G->>G: check the token against the cell's settings (no call out)
+    G-->>S: a /96 from the pool, and the rules' routes
+    S->>V: traffic
+```
+
+## A device joins
+
+1. The device maker's issuer, registered like any other, signs a credential that names the device's P-256 key (`cnf`, [RFC 7800](https://www.rfc-editor.org/rfc/rfc7800)), for at most a day.
+2. On each TLS connection, the device signs the connection's exporter value with that key, and sends the proof in `Proxy-Authorization: Concealed` beside its credential.
+3. The provider checks both. The same credential on another connection, without a fresh proof, is refused.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant I as Device maker's issuer
+    participant D as Device (TPM key)
+    participant G as MASQUE provider
+    I->>D: a credential naming the TPM key (up to a day)
+    D->>G: TLS, then CONNECT-IP: the credential, and a proof bound to this connection
+    G->>G: check the credential and the proof
+    G-->>D: a /96 and the routes
+```
+
+## Decisions
+
+| Decision               | Choice                                                                                                                                                                        | Why                                                                                                                                                                                                                                                                                                             |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Where the check runs   | In the provider                                                                                                                                                               | No call per join or per refresh. The provider decides which workload joins, never which addresses or networks it reaches: the pool was applied by an operator and admitted by core, and routes come only from the rendered rules. The verifier makes no network calls, so it can move into the grant authority. |
+| Addresses              | A `/96` per session from the network's pool, quarantined for a minute after its session ends                                                                                  | No ledger entry or registration per workload. Core's exclusive route claim settles a clash between provider pods. An authorized key's assigned `/96` must stay outside every pool, since core admits only the earlier of two overlapping services.                                                              |
+| Session deadline       | The credential's expiry, checked by the provider on every packet. The pool's deadline is the node's backstop                                                                  | This answers the [contract's objection](contract.md#alternatives-and-consequences) to a shared `EdgeService`. Packets pass through the provider, so a stalled provider forwards nothing, and a stalled control worker delays revocation, not expiry.                                                            |
+| Revocation             | Disable the issuer. Its sessions end at their next refresh after the change reaches the cell                                                                                  | Settings more than an hour old admit nothing new, so a stopped renderer can't keep a disabled issuer trusted. The credential's expiry is the backstop.                                                                                                                                                          |
+| A bearer token's reuse | Its token ID is held while its session lives, and released when the session ends                                                                                              | A copy can't join beside a live session through the same provider, and a workload that reuses its token can join again.                                                                                                                                                                                         |
+| Audiences              | One per endpoint. A token counts only on its audience's host                                                                                                                  | A token presented at one endpoint can't be replayed at another.                                                                                                                                                                                                                                                 |
+| Device proof           | RFC 9729 with ECDSA P-256 (`s=1027`), bound to the CONNECT-IP request's `:authority`, over TLS 1.3, as corrected by [erratum 8807](https://www.rfc-editor.org/errata/eid8807) | A TPM can sign it. The provider terminates TLS, including behind the [public listener](../edge-public-listener.md), so it computes the exporter value itself.                                                                                                                                                   |
+| Interfaces             | Opt-in with `--workload-identity`. One optional field, `connectip.Config.RequestContext`, carries the proof to admission                                                      | Operator grants and authorized keys keep their path, and a provider without the flag behaves as before.                                                                                                                                                                                                         |
+
+## Limits
+
+- **One deadline per pool in the kernel.** The node's gate enforces the pool's deadline, and the provider enforces each session's. A grant per route that expires on its own, a foundation extension, would add a kernel deadline per session.
+- **Spent token IDs are recorded per provider process.** A copy of a bearer token can join through another provider pod while its owner's session lives, and through any pod once that session ends, until the token expires. Short lifetimes and per-endpoint audiences bound it, and credentials bound to a key remove it.
+- **A second request with the same bearer token waits for the first session to end,** at most 15 s after that session's last refresh. This includes a client that moves between HTTP/3 and HTTP/2, where an operator grant's new request [replaces its predecessor](contract.md#same-instance-replacement). Replacing on a bearer token would let any holder of a copy end the owner's session.
+- **A route claim per session.** A gVPC's route index holds 1024 entries ([prefix conflicts](../../edge/provider-contract.md#prefix-conflicts)), which caps its concurrent token sessions near a thousand, less its other routes.
+
+## Later
+
+- **The tailnet.** Galactic's tailnet control server could accept the same credentials at [registration](../../edge/tailnet.md#registration), in place of an auth key, checked by the same verifier and rules.
+- **Device proofs in clients.** A client credential that signs each connection's exporter value would let client libraries present a device's proof as they present a bearer token today.
+- **Beyond the network.** Outside Galactic, the same registered issuers can let workloads call Datum's API with token exchange, so a workload holds no stored key there either.
+
+## Delivery
+
+The implementation follows in stacked pull requests, each building and passing its tests on its own: loading the settings, verifying tokens, token admission, the opt-in wiring, the RFC 9729 proof, devices, and then lab conformance. The [acceptance rows](acceptance.md#workload-identity-admission) list what each has to show.
