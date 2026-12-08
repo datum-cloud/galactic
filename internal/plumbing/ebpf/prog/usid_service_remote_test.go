@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cilium/ebpf"
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
 
@@ -90,26 +92,45 @@ func (lab *redirectLab) setUpRemoteProducer(t *testing.T, withTarget bool) {
 // returns the marker its payload carries.
 func (lab *redirectLab) sendServiceRequest(t *testing.T, label string) []byte {
 	t.Helper()
+	return lab.sendServiceDatagram(
+		t,
+		label,
+		1,
+		remoteServiceConsumer,
+		remoteServiceAddr,
+		remoteServiceClient,
+		remoteServicePort,
+	)
+}
+
+func (lab *redirectLab) sendServiceDatagram(
+	t *testing.T,
+	label string,
+	direction byte,
+	src, dest netip.Addr,
+	srcPort, destPort uint16,
+) []byte {
+	t.Helper()
 	marker := fmt.Appendf(nil, "galactic-remote-service:%s:%d", label, time.Now().UnixNano())
 	payload := make([]byte, 64)
 	copy(payload, marker)
 
 	udp := make([]byte, 8, 8+len(payload))
 	udpLen := uint16(8 + len(payload))
-	binary.BigEndian.PutUint16(udp[0:2], remoteServiceClient)
-	binary.BigEndian.PutUint16(udp[2:4], remoteServicePort)
+	binary.BigEndian.PutUint16(udp[0:2], srcPort)
+	binary.BigEndian.PutUint16(udp[2:4], destPort)
 	binary.BigEndian.PutUint16(udp[4:6], udpLen)
 	udp = append(udp, payload...)
 
 	inner := make([]byte, 0, ip6HeaderLen+len(udp))
 	inner = append(inner, 0x60, 0x00, 0x00, 0x00, byte(udpLen>>8), byte(udpLen), ipProtoUDP, 64)
-	inner = append(inner, remoteServiceConsumer.AsSlice()...)
-	inner = append(inner, remoteServiceAddr.AsSlice()...)
+	inner = append(inner, src.AsSlice()...)
+	inner = append(inner, dest.AsSlice()...)
 	inner = append(inner, udp...)
 
 	// version, inner next header, direction (request), reserved
 	tunnel := make([]byte, 0, 4+len(remoteServiceGrant)+16)
-	tunnel = append(tunnel, 1, 41, 1, 0)
+	tunnel = append(tunnel, 1, 41, direction, 0)
 	tunnel = append(tunnel, remoteServiceGrant[:]...)
 	tunnel = append(tunnel, remoteServiceFrontend.AsSlice()...)
 
@@ -128,6 +149,110 @@ func (lab *redirectLab) sendServiceRequest(t *testing.T, label string) []byte {
 		t.Fatalf("write frame into uplink tap: %v", err)
 	}
 	return marker
+}
+
+func TestPacketEdgeRemoteRepliesFollowConnectorPrefix(t *testing.T) {
+	lab := newRedirectLabWith(t, func(t *testing.T) *UsidObjects {
+		spec, err := LoadUsid()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var hook struct {
+			UsidMaps
+			Ingress *ebpf.Program `ebpf:"usid_ingress"`
+		}
+		if err := spec.LoadAndAssign(&hook, nil); err != nil {
+			t.Fatalf("load ingress: %+v", err)
+		}
+		t.Cleanup(func() { _ = hook.Ingress.Close(); _ = hook.Close() })
+		return &UsidObjects{UsidMaps: hook.UsidMaps, UsidPrograms: UsidPrograms{UsidIngress: hook.Ingress}}
+	})
+	lab.registerVeth(t)
+	maps := lab.objs
+	iface := lab.vethIfindex
+	peer := netip.MustParseAddr("fd00:7::4")
+	prefix := netip.MustParsePrefix("fd02:7::/96")
+	if err := netlink.RouteAdd(&netlink.Route{
+		LinkIndex: int(iface), Table: redirectLabTableID,
+		Dst:   &net.IPNet{IP: peer.AsSlice(), Mask: net.CIDRMask(128, 128)},
+		Scope: netlink.SCOPE_LINK,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.RouteAdd(&netlink.Route{
+		LinkIndex: int(iface), Table: redirectLabTableID,
+		Dst: &net.IPNet{IP: prefix.Addr().AsSlice(), Mask: net.CIDRMask(prefix.Bits(), 128)},
+		Gw:  peer.AsSlice(), Flags: int(unix.RTNH_F_ONLINK),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.NeighAdd(&netlink.Neigh{
+		LinkIndex: int(iface), Family: netlink.FAMILY_V6, State: netlink.NUD_PERMANENT,
+		IP: peer.AsSlice(), HardwareAddr: lab.vethPeerMAC,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	put := func(table *ebpf.Map, key, value any) {
+		t.Helper()
+		if err := table.Put(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(maps.ServicePolicyStateTable, uint32(0), UsidServicePolicyStateValue{Enabled: 1})
+	put(maps.EdgeLinkTable, iface, peer.As16())
+	put(maps.EdgeGateTable, struct {
+		Bits, Ifindex uint32
+		Address       [16]byte
+	}{128, iface, prefix.Addr().As16()}, [3]uint64{^uint64(0), 1, 1})
+	put(maps.AttachmentIdentityTable, iface, remoteServiceToken)
+	port := bits.ReverseBytes16(remoteServicePort)
+	put(
+		maps.ServiceRouteTable,
+		UsidServiceRouteKey{
+			IngressIfindex: iface,
+			Family:         egressRouteFamilyINET6,
+			Protocol:       ipProtoUDP,
+			Port:           port,
+			Addr:           remoteServiceFrontend.As16(),
+		},
+		UsidServiceRouteValue{
+			Mode:          2,
+			GrantId:       remoteServiceGrant,
+			ConsumerToken: remoteServiceToken,
+			TargetSid:     remoteServiceReturn.As16(),
+			BackendAddr:   remoteServiceAddr.As16(),
+		},
+	)
+	put(
+		maps.ServiceAccessTable,
+		UsidServiceAccessKey{
+			IngressIfindex: iface,
+			Family:         egressRouteFamilyINET6,
+			Protocol:       ipProtoUDP,
+			Port:           port,
+			Addr:           remoteServiceFrontend.As16(),
+		},
+		UsidServiceAccessValue{AttachmentToken: remoteServiceToken},
+	)
+	for _, dest := range []string{"fd02:7::1", "fd02:7::2"} {
+		marker := lab.sendServiceDatagram(
+			t,
+			dest,
+			2,
+			remoteServiceFrontend,
+			netip.MustParseAddr(dest),
+			remoteServicePort,
+			remoteServiceClient,
+		)
+		if !awaitMarker(t, lab.vethPeerCapture, marker, deliveryWait, readCapture(false)) {
+			t.Fatalf(
+				"reply not delivered to %s; service denied %d FIB unreachable %d",
+				dest,
+				sumPerCPU(t, maps.DropReasons, DropReasonServiceRouteDenied),
+				sumPerCPU(t, maps.DropReasons, DropReasonFibUnreachable),
+			)
+		}
+	}
 }
 
 // A request a consumer on another node sends to a producer here reaches the

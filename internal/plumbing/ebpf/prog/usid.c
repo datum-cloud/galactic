@@ -6238,6 +6238,8 @@ static USID_NOINLINE long service_path(struct __sk_buff *skb, __be16 h_proto, __
 	}
 	__u8 frontend_addr[16];
 	__builtin_memcpy(frontend_addr, s->dest_addr, 16);
+	if (listener_link(ifindex) || !edge_gate_skb(skb, ifindex, 0, EDGE_GATE_STAT_EGRESS_CLOSED))
+		return TC_ACT_SHOT;
 	if (tp_decide(ifindex, TP_DIR_EGRESS, TP_PATH_PRIVATE))
 		return TC_ACT_SHOT;
 	if (service_rewrite_address(skb, s, 0, route->backend_addr)) {

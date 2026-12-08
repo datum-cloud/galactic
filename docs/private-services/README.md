@@ -1,5 +1,37 @@
 # Private service routes
 
+## Packet edge consumers of private services
+
+A translated IPv6 policy can grant its declared TCP or UDP frontend tuple to
+packet-access gateway attachments. Keep the required workload `attachmentSelector`
+even when it matches no workload. An empty selector matches **all** workloads.
+
+```yaml
+edgeServiceRefs: # ServiceRoutePolicy.spec, alongside consumerVPCRef and frontend
+  - namespace: tenant-project
+    name: gateway-service
+    uid: 874a59d3-e821-440c-85b6-267691bda952
+```
+
+An absent or empty list opts in no gateway. A ref must resolve in the policy's
+namespace and pin the live service and the same VPC lifetime. Only ready,
+allocated packet links of that provider qualify. The gateway link never becomes
+a producer. Locally, the return next hop is the attachment's allocated address,
+not any one connector address. On remote replies the consumer VPC's accepted
+connector prefix routes select the link through that same next hop. A policy does
+not install, extend or replace those routes or their forwarding claims. Node
+reports cover the selected gateway and producer nodes; neither a programming
+report nor a live grant implies that a connector is online.
+
+Install the CRD and roll out the updated CNI service hook on **every potential
+gateway node**, reattaching existing links, before enabling refs. A pre-change
+service hook is not safe for an opted-in link. Then update router and readiness
+readers in every serving cell; only then enable the writer. Old readers ignore
+refs, and an old CRD may prune or reject them. Verify readback and matching
+node digests. To roll back, withdraw refs and verify map cleanup before
+downgrading the hook or router. Cells without edge CRDs still support workload
+policies; restart routers after first installing the edge CRDs to enable watches.
+
 `ServiceEndpoint` declares the producer destination. Its declared
 `spec.address`, `spec.protocol`, and `spec.port` are the exact destination tuple
 that the selected producer attachment must accept. Galactic does not interpret

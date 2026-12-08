@@ -34,6 +34,7 @@ import (
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	networkv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	edgeapi "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/crdnames"
 	"go.datum.net/galactic/internal/plumbing/srv6"
@@ -87,10 +88,10 @@ type ServiceRoutePolicyReconciler struct {
 // compile compiles policy for node with this router's options.
 func (r *ServiceRoutePolicyReconciler) compile(policy *networkv1alpha1.ServiceRoutePolicy,
 	endpoint *networkv1alpha1.ServiceEndpoint, attachments []*cloudv1alpha1.VPCAttachment, node string,
-	resolveSID serviceplan.SIDResolver, vpcIdentity string,
+	resolveSID serviceplan.SIDResolver, vpcIdentity string, edge serviceplan.EdgeInputs,
 ) ([]serviceroute.RouteIntent, error) {
 	return serviceplan.CompileWithOptions(policy, endpoint, attachments, node, resolveSID,
-		serviceplan.CompileOptions{ConsumerVPCIdentity: vpcIdentity, SpreadPairing: r.SpreadPairing})
+		serviceplan.CompileOptions{ConsumerVPCIdentity: vpcIdentity, SpreadPairing: r.SpreadPairing, Edge: edge})
 }
 
 const serviceRouteMapResyncInterval = 30 * time.Second
@@ -273,15 +274,15 @@ func (r *ServiceRoutePolicyReconciler) reconcilePolicy(
 	for i := range attachments.Items {
 		all = append(all, &attachments.Items[i])
 	}
-	if policy.Spec.Frontend != nil {
-		inputDigest = serviceProgrammingDigest(policy, endpoint, all, vpcIdentity, r.NodeName)
-	}
-	conflicts, conflictErr := r.conflictingPolicies(ctx, all)
+	conflicts, edge, conflictErr := r.conflictingPolicies(ctx, all)
 	if conflictErr != nil {
 		*errorReason = serviceroute.ReconcileConflictLookup
 		return ctrl.Result{}, errors.Join(conflictErr, r.removePolicyLocked(req.NamespacedName))
 	}
 	r.noteConflicts(req.NamespacedName, conflicts)
+	if policy.Spec.Frontend != nil {
+		inputDigest = serviceProgrammingDigest(policy, endpoint, all, vpcIdentity, r.NodeName, edge)
+	}
 	if conflicts[req.NamespacedName] {
 		var errs []error
 		for key := range conflicts {
@@ -291,7 +292,7 @@ func (r *ServiceRoutePolicyReconciler) reconcilePolicy(
 			"multiple policies claim a translated consumer tuple"))
 		return ctrl.Result{RequeueAfter: serviceRouteMapResyncInterval}, errors.Join(errs...)
 	}
-	intents, err := r.compile(policy, endpoint, all, r.NodeName, r.sidResolver(ctx), vpcIdentity)
+	intents, err := r.compile(policy, endpoint, all, r.NodeName, r.sidResolver(ctx), vpcIdentity, edge)
 	if err != nil {
 		var dependencyErr *serviceplan.DependencyNotReadyError
 		if errors.As(err, &dependencyErr) {
@@ -402,7 +403,7 @@ func (r *ServiceRoutePolicyReconciler) SetupWithManager(mgr ctrl.Manager) error 
 		return fmt.Errorf("add initial service route policy map sync: %w", err)
 	}
 	r.requeue = make(chan event.GenericEvent, 1024)
-	return ctrl.NewControllerManagedBy(mgr).
+	watch := ctrl.NewControllerManagedBy(mgr).
 		For(&networkv1alpha1.ServiceRoutePolicy{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		// A policy another policy's reconcile moved into or out of conflict.
 		WatchesRawSource(source.Channel(r.requeue, &handler.EnqueueRequestForObject{})).
@@ -429,8 +430,22 @@ func (r *ServiceRoutePolicyReconciler) SetupWithManager(mgr ctrl.Manager) error 
 		Watches(&networkv1alpha1.BGPRouter{}, handler.EnqueueRequestsFromMapFunc(r.routingDependencyPolicies),
 			builder.WithPredicates(routingDependencyChanged)).
 		Watches(&networkv1alpha1.BGPVRFInstance{}, handler.EnqueueRequestsFromMapFunc(r.routingDependencyPolicies),
-			builder.WithPredicates(routingDependencyChanged)).
-		Complete(r)
+			builder.WithPredicates(routingDependencyChanged))
+	for _, obj := range []client.Object{&edgeapi.EdgeService{}, &edgeapi.EdgeAttachment{}} {
+		kind, err := mgr.GetClient().GroupVersionKindFor(obj)
+		if err != nil {
+			return err
+		}
+		_, err = mgr.GetRESTMapper().RESTMapping(kind.GroupKind(), kind.Version)
+		if meta.IsNoMatchError(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		watch = watch.Watches(obj, handler.EnqueueRequestsFromMapFunc(r.edgeServicePolicies))
+	}
+	return watch.Complete(r)
 }
 
 func (r *ServiceRoutePolicyReconciler) runStartupSync(ctx context.Context) error {
@@ -507,7 +522,7 @@ func (r *ServiceRoutePolicyReconciler) syncAllPolicies(ctx context.Context) erro
 		allAttachments = append(allAttachments, &attachments.Items[index])
 	}
 
-	conflicts, err := r.conflictingPolicies(ctx, allAttachments)
+	conflicts, edge, err := r.conflictingPolicies(ctx, allAttachments)
 	if err != nil {
 		return startupSyncError(err, true)
 	}
@@ -549,7 +564,7 @@ func (r *ServiceRoutePolicyReconciler) syncAllPolicies(ctx context.Context) erro
 			continue
 		}
 		intents, err := r.compile(
-			policy, endpoint, allAttachments, r.NodeName, r.sidResolver(ctx), vpcIdentity)
+			policy, endpoint, allAttachments, r.NodeName, r.sidResolver(ctx), vpcIdentity, edge)
 		if err != nil {
 			// Invalid policies and node-local dependencies that are not ready
 			// both fail closed in the startup snapshot. Ordinary reconciliation
@@ -701,6 +716,29 @@ var routingDependencyChanged = predicate.GenerationChangedPredicate{}
 
 func (r *ServiceRoutePolicyReconciler) routingDependencyPolicies(ctx context.Context, _ client.Object) []ctrl.Request {
 	return r.allPolicies(ctx)
+}
+
+func (r *ServiceRoutePolicyReconciler) edgeServicePolicies(ctx context.Context, obj client.Object) []ctrl.Request {
+	ref := edgeapi.EdgeServiceReference{Namespace: obj.GetNamespace(), Name: obj.GetName(), UID: string(obj.GetUID())}
+	if att, ok := obj.(*edgeapi.EdgeAttachment); ok {
+		ref = att.Spec.ServiceRef
+	}
+	var policies networkv1alpha1.ServiceRoutePolicyList
+	if err := r.List(ctx, &policies, client.InNamespace(ref.Namespace)); err != nil {
+		log.FromContext(ctx).Error(err, "list policies for edge event")
+		return nil
+	}
+	var result []ctrl.Request
+	for index := range policies.Items {
+		policy := &policies.Items[index]
+		for _, pin := range policy.Spec.EdgeServiceRefs {
+			if edgeapi.EdgeServiceReference(pin) == ref {
+				result = append(result, policyRequest(policy))
+				break
+			}
+		}
+	}
+	return result
 }
 
 // sidResolver derives an attachment's End.DT46 SID from the same BGPRouter and

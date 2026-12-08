@@ -67,6 +67,7 @@ type RouteIntent struct {
 	Service                 *net.IPNet
 	Frontend                *net.IPNet
 	ConsumerDevice          string
+	ConsumerEdgeAlias       string
 	ServiceDevice           string
 	ConsumerNextHop         net.IP
 	ServiceNextHop          net.IP
@@ -170,6 +171,7 @@ func ParseSpreadPairing(value string) (SpreadPairing, error) {
 
 // CompileOptions carries the optional inputs of CompileWithOptions.
 type CompileOptions struct {
+	Edge EdgeInputs
 	// ConsumerVPCIdentity, when set, requires selected consumer attachments to
 	// carry the live provider VPC's allocated status identity.
 	ConsumerVPCIdentity string
@@ -208,12 +210,27 @@ func CompileWithOptions(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *ne
 	if err != nil {
 		return nil, err
 	}
-	return compile(policy, endpoint, attachments, localNode, resolveSID, options.ConsumerVPCIdentity, pairing)
+	return compile(
+		policy,
+		endpoint,
+		attachments,
+		localNode,
+		resolveSID,
+		options.ConsumerVPCIdentity,
+		pairing,
+		options.Edge,
+	)
 }
 
-func compile(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *networkv1alpha1.ServiceEndpoint,
-	attachments []*cloudv1alpha1.VPCAttachment, localNode string, resolveSID SIDResolver, consumerVPCIdentity string,
+func compile(
+	policy *networkv1alpha1.ServiceRoutePolicy,
+	endpoint *networkv1alpha1.ServiceEndpoint,
+	attachments []*cloudv1alpha1.VPCAttachment,
+	localNode string,
+	resolveSID SIDResolver,
+	consumerVPCIdentity string,
 	pairing SpreadPairing,
+	edge EdgeInputs,
 ) ([]RouteIntent, error) {
 	if policy == nil || endpoint == nil {
 		return nil, errors.New("service route policy and endpoint are required")
@@ -255,9 +272,13 @@ func compile(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *networkv1alph
 	healthSince := producersHealthSince(endpoint, producers, now)
 
 	consumers := readyAttachments(attachments)
+	edges := edgeConsumers(policy, endpoint, consumerVPCIdentity, now, []EdgeInputs{edge})
+	workloads := len(consumers)
+	consumers = append(consumers, edges...)
 	intents := make([]RouteIntent, 0, len(consumers))
-	for _, consumer := range consumers {
-		if consumer.Status.HostInterface == "" || !consumerSelector.Matches(labels.Set(consumer.Labels)) {
+	for index, consumer := range consumers {
+		if consumer.Status.HostInterface == "" ||
+			!selectedConsumer(consumer, consumerSelector, index >= workloads) {
 			continue
 		}
 		if !consumerMatchesVPC(policy, consumer, consumerVPCIdentity) {
@@ -265,12 +286,15 @@ func compile(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *networkv1alph
 		}
 		local, producer := selectProducers(endpoint, consumer, producers, health, pairing)
 		consumerKey := types.NamespacedName{Namespace: consumer.Namespace, Name: consumer.Name}
+		alias := consumerAlias(consumer, index >= workloads)
 		if len(local) != 0 {
 			if consumer.Status.Node == localNode {
 				intents = append(intents, RouteIntent{
 					Attachment: consumerKey, Kind: RouteIntentLocalSet,
-					Service: cloneIPNet(service), Frontend: cloneIPNet(frontend), ConsumerDevice: consumer.Status.HostInterface,
-					Ports: clonePorts(ports), ConsumerNextHop: attachmentNextHop(consumer, service.IP),
+					Service:  cloneIPNet(service),
+					Frontend: cloneIPNet(frontend), ConsumerDevice: consumer.Status.HostInterface,
+					Ports:           clonePorts(ports),
+					ConsumerNextHop: attachmentNextHop(consumer, service.IP), ConsumerEdgeAlias: alias,
 					Producers: producerTargets(local, health, healthSince, service.IP),
 				})
 			}
@@ -285,7 +309,7 @@ func compile(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *networkv1alph
 				intents = append(intents, RouteIntent{
 					Attachment: consumerKey, ProducerAttachment: producerKey, Kind: RouteIntentLocal,
 					Service: cloneIPNet(service), Frontend: cloneIPNet(frontend), ConsumerDevice: consumer.Status.HostInterface,
-					ServiceDevice: producer.Status.HostInterface, Ports: clonePorts(ports),
+					ServiceDevice: producer.Status.HostInterface, Ports: clonePorts(ports), ConsumerEdgeAlias: alias,
 					ConsumerNextHop: attachmentNextHop(consumer, service.IP), ServiceNextHop: attachmentNextHop(producer, service.IP),
 				})
 			}
@@ -308,7 +332,7 @@ func compile(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *networkv1alph
 				Attachment: consumerKey, ProducerAttachment: producerKey, Kind: RouteIntentRemoteConsumer,
 				Service: cloneIPNet(service), Frontend: cloneIPNet(frontend), ConsumerDevice: consumer.Status.HostInterface,
 				ServiceSID: cloneIP(serviceSID), GrantID: grantID, Ports: clonePorts(ports),
-				ConsumerNextHop: attachmentNextHop(consumer, service.IP),
+				ConsumerNextHop: attachmentNextHop(consumer, service.IP), ConsumerEdgeAlias: alias,
 			})
 		}
 		halves, err := producerHalves(policy, endpoint, consumer,
@@ -860,6 +884,11 @@ func producerTargets(local []*cloudv1alpha1.VPCAttachment, health map[types.UID]
 func servicePorts(policy *networkv1alpha1.ServiceRoutePolicy,
 	endpoint *networkv1alpha1.ServiceEndpoint,
 ) ([]networkv1alpha1.ServiceRouteProtocolPort, error) {
+	if (endpoint.Spec.Protocol != networkv1alpha1.NetworkServiceProtocolTCP &&
+		endpoint.Spec.Protocol != networkv1alpha1.NetworkServiceProtocolUDP) ||
+		endpoint.Spec.Port < 1 || endpoint.Spec.Port > 65535 {
+		return nil, errors.New("endpoint requires an exact TCP or UDP port")
+	}
 	ports := clonePorts(policy.Spec.ProtocolPorts)
 	if len(ports) == 0 {
 		ports = []networkv1alpha1.ServiceRouteProtocolPort{{Protocol: endpoint.Spec.Protocol, Port: endpoint.Spec.Port}}

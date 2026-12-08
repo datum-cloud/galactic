@@ -71,6 +71,11 @@ type redirectLab struct {
 
 func newRedirectLab(t *testing.T) *redirectLab {
 	t.Helper()
+	return newRedirectLabWith(t, loadObjects)
+}
+
+func newRedirectLabWith(t *testing.T, load func(*testing.T) *UsidObjects) *redirectLab {
+	t.Helper()
 	requireRoot(t)
 	if _, err := os.Stat("/dev/net/tun"); err != nil {
 		t.Skipf("test requires /dev/net/tun: %v", err)
@@ -103,7 +108,7 @@ func newRedirectLab(t *testing.T) *redirectLab {
 	t.Cleanup(func() { _ = unix.Close(peerNS) })
 	setNetns(t, labNS)
 
-	lab := &redirectLab{objs: loadObjects(t), labNS: labNS, peerNS: peerNS}
+	lab := &redirectLab{objs: load(t), labNS: labNS, peerNS: peerNS}
 
 	var uplink netlink.Link
 	lab.uplinkFd, uplink = openTap(t, "up0")

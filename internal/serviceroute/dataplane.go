@@ -915,6 +915,16 @@ func (p *EBPFRouteProgrammer) entries(intent RouteIntent) ([]appliedEntry, error
 	if err != nil {
 		return nil, err
 	}
+	if intent.ConsumerEdgeAlias != "" {
+		link, err := netlink.LinkByIndex(int(consumerIfindex))
+		if err != nil {
+			return nil, err
+		}
+		if link.Type() != "veth" || link.Attrs().Name != intent.ConsumerDevice ||
+			link.Attrs().Alias != intent.ConsumerEdgeAlias {
+			return nil, fmt.Errorf("edge link %q does not belong to expected attachment", intent.ConsumerDevice)
+		}
+	}
 	if err := p.tables.SetPeer(consumerIfindex, consumerToken, intent.ConsumerNextHop); err != nil {
 		return nil, err
 	}
@@ -1479,6 +1489,9 @@ func intentKey(intent RouteIntent) string {
 		intent.Attachment, intent.ProducerAttachment, intent.Kind, intent.Service, intent.Frontend, intent.ConsumerDevice,
 		intent.ServiceDevice, intent.ServiceSID, intent.ConsumerSID, intent.GrantID)
 	fmt.Fprintf(&builder, "|peers:%s,%s", intent.ConsumerNextHop, intent.ServiceNextHop)
+	if intent.ConsumerEdgeAlias != "" {
+		fmt.Fprintf(&builder, "|edge:%s", intent.ConsumerEdgeAlias)
+	}
 	fmt.Fprintf(&builder, "|lease:%d", authorizationUnixNano(intent.AuthorizationValidUntil))
 	for _, port := range intent.Ports {
 		fmt.Fprintf(&builder, "|%s:%d", port.Protocol, port.Port)

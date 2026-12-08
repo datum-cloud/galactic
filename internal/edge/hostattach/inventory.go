@@ -15,9 +15,10 @@ import (
 	"golang.org/x/sys/unix"
 
 	"go.datum.net/galactic/internal/plumbing/nldump"
+	"go.datum.net/galactic/pkg/edgelink"
 )
 
-const aliasPrefix = "galactic-edge:hostattach:"
+const aliasPrefix = edgelink.AliasPrefix
 const vethType = "veth"
 
 func ownerAlias(id string) string { return aliasPrefix + id }

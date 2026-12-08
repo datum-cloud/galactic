@@ -126,6 +126,74 @@ func sendRequest(t *testing.T, objs *UsidObjects, protocol uint8, srcPort uint16
 	}
 }
 
+func TestPacketEdgeRequiresConnectorGate(t *testing.T) {
+	requireRoot(t)
+	spec, err := LoadUsid()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hook struct {
+		UsidMaps
+		Service *ebpf.Program `ebpf:"usid_service_egress"`
+	}
+	if err := spec.LoadAndAssign(&hook, nil); err != nil {
+		t.Fatalf("load service hook: %+v", err)
+	}
+	t.Cleanup(func() { _ = hook.Service.Close(); _ = hook.Close() })
+	objs := &UsidObjects{UsidMaps: hook.UsidMaps, UsidPrograms: UsidPrograms{UsidServiceEgress: hook.Service}}
+	setUpLocalSet(t, objs, 17, spreadLocalProducer)
+	const index = uint32(1)
+	if err := objs.EdgeLinkTable.Put(index, netip.MustParseAddr("fd00:7::4").As16()); err != nil {
+		t.Fatal(err)
+	}
+	key := struct {
+		Prefixlen, Ifindex uint32
+		Addr               [16]byte
+	}{128, index, netip.MustParseAddr("fd02:7::").As16()}
+	if err := objs.EdgeGateTable.Put(key, [3]uint64{^uint64(0), 1, 1}); err != nil {
+		t.Fatal(err)
+	}
+	verdict := func(address string, want uint32) {
+		t.Helper()
+		packet := spreadPacket(
+			t,
+			17,
+			netip.MustParseAddr(address),
+			spreadService,
+			spreadClientPort,
+			spreadServicePort,
+		)
+		got, _, err := objs.UsidServiceEgress.Test(packet)
+		if err != nil || got != want {
+			t.Fatalf("%s: verdict %d, want %d: %v", address, got, want, err)
+		}
+	}
+	verdict("fd02:7::1", tcActRedirect)
+	verdict("fd02:7::2", tcActRedirect)
+	for _, address := range []string{"fd02:7::1", "fd02:7::2"} {
+		reply := spreadPacket(
+			t,
+			17,
+			spreadService,
+			netip.MustParseAddr(address),
+			spreadServicePort,
+			spreadClientPort,
+		)
+		if got, _, err := objs.UsidServiceEgress.Test(reply); err != nil || got != tcActRedirect {
+			t.Fatalf("local reply to %s: verdict=%d error=%v", address, got, err)
+		}
+	}
+	verdict("fd02:8::1", tcActShot)
+	if err := objs.EdgeGateTable.Delete(key); err != nil {
+		t.Fatal(err)
+	}
+	verdict("fd02:7::2", tcActShot)
+	if err := objs.EdgeListenerLinkTable.Put(index, uint8(1)); err != nil {
+		t.Fatal(err)
+	}
+	verdict("fd00:7::4", tcActShot)
+}
+
 // Requests of one UDP socket spread across every eligible producer.
 func TestUsidServiceEgress_LocalSetSpreadsUDPRequests(t *testing.T) {
 	requireRoot(t)
