@@ -231,6 +231,10 @@ jobs:
             echo "::error::interop tests skipped"
             exit 1
           fi
+          if ! grep -q -- '--- PASS' "$RUNNER_TEMP/interop.log"; then
+            echo "::error::no interop test passed"
+            exit 1
+          fi
 
       - name: Upload interop results
         if: always()

@@ -20,7 +20,7 @@ The task downloads Xray-core v26.10.21 (`Xray-linux-64.zip`) and checks it again
 
 Without `CONNECTIP_INTEROP_XRAY` or root, every fixture-backed test skips. Only the capsule codec's unit tests still run.
 
-GitHub CI runs the same task on every push in the `CONNECT-IP Interop` job and uploads `bin/connectip-interop/` as the `connectip-interop` artifact.
+GitHub CI runs the same task on every pull request and every push to `main` in the `CONNECT-IP Interop` job and uploads `bin/connectip-interop/` as the `connectip-interop` artifact.
 
 The fixture builds three network namespaces and removes them on exit:
 
