@@ -18,6 +18,11 @@ const (
 	masqueProviderAccount    = "masque-provider"
 	galacticAPIGroup         = "galactic.datumapis.com"
 	serviceRouteResourceBase = "serviceroute"
+	galacticSystemNamespace  = "galactic-system"
+	verbGet                  = "get"
+	kindRole                 = "Role"
+	kindClusterRole          = "ClusterRole"
+	kindClusterRoleBinding   = "ClusterRoleBinding"
 )
 
 // serviceRouteViolations lists what rule grants that a MASQUE provider must
@@ -61,16 +66,16 @@ func TestServiceRouteViolations(t *testing.T) {
 		rule rbacv1.PolicyRule
 		want bool
 	}{
-		{"masque endpoints read", rule([]string{"masqueendpoints"}, []string{"get", "list"}), false},
-		{"edgeservice get", rule([]string{"edgeservices", "vpcs"}, []string{"get"}), false},
-		{"core wildcard is not galactic", rule([]string{"*"}, []string{"get"}, ""), false},
-		{"serviceroutes", rule([]string{"serviceroutes"}, []string{"get"}), true},
+		{"masque endpoints read", rule([]string{"masqueendpoints"}, []string{verbGet, "list"}), false},
+		{"edgeservice get", rule([]string{"edgeservices", "vpcs"}, []string{verbGet}), false},
+		{"core wildcard is not galactic", rule([]string{"*"}, []string{verbGet}, ""), false},
+		{"serviceroutes", rule([]string{"serviceroutes"}, []string{verbGet}), true},
 		{"serviceroutepolicies", rule([]string{"serviceroutepolicies"}, []string{"create"}), true},
 		{"serviceroutesauthorizations", rule([]string{"serviceroutesauthorizations"}, []string{"update"}), true},
 		{"serviceroute status", rule([]string{"serviceroutes/status"}, []string{"patch"}), true},
-		{"wildcard resource", rule([]string{"*"}, []string{"get"}), true},
+		{"wildcard resource", rule([]string{"*"}, []string{verbGet}), true},
 		{"wildcard verb", rule([]string{"masqueendpoints"}, []string{"*"}), true},
-		{"wildcard group and resource", rule([]string{"*"}, []string{"get"}, "*"), true},
+		{"wildcard group and resource", rule([]string{"*"}, []string{verbGet}, "*"), true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -100,14 +105,14 @@ func TestMASQUEProviderCannotWriteServiceRoutes(t *testing.T) {
 	rules := map[roleKey][]rbacv1.PolicyRule{}
 	for _, obj := range objs {
 		switch obj.GetKind() {
-		case "Role":
+		case kindRole:
 			var r rbacv1.Role
 			fromUnstructured(t, obj, &r)
-			rules[roleKey{"Role", r.Namespace, r.Name}] = r.Rules
-		case "ClusterRole":
+			rules[roleKey{kindRole, r.Namespace, r.Name}] = r.Rules
+		case kindClusterRole:
 			var r rbacv1.ClusterRole
 			fromUnstructured(t, obj, &r)
-			rules[roleKey{"ClusterRole", "", r.Name}] = r.Rules
+			rules[roleKey{kindClusterRole, "", r.Name}] = r.Rules
 		}
 	}
 
@@ -131,7 +136,7 @@ func TestMASQUEProviderCannotWriteServiceRoutes(t *testing.T) {
 			var b rbacv1.RoleBinding
 			fromUnstructured(t, obj, &b)
 			ref, subjects, ns = b.RoleRef, b.Subjects, b.Namespace
-		case "ClusterRoleBinding":
+		case kindClusterRoleBinding:
 			var b rbacv1.ClusterRoleBinding
 			fromUnstructured(t, obj, &b)
 			ref, subjects = b.RoleRef, b.Subjects
@@ -142,7 +147,7 @@ func TestMASQUEProviderCannotWriteServiceRoutes(t *testing.T) {
 			continue
 		}
 		key := roleKey{ref.Kind, "", ref.Name}
-		if ref.Kind == "Role" {
+		if ref.Kind == kindRole {
 			key.namespace = ns
 		}
 		if _, ok := rules[key]; !ok {
@@ -157,8 +162,8 @@ func TestMASQUEProviderCannotWriteServiceRoutes(t *testing.T) {
 	// provider's own, and the listener role comes from the public-listener
 	// component's rbac.yaml.
 	for _, want := range []roleKey{
-		{"Role", masqueNamespace, "masque-endpoints"},
-		{"Role", "galactic-system", "masque-provider-listener"},
+		{kindRole, masqueNamespace, "masque-endpoints"},
+		{kindRole, galacticSystemNamespace, "masque-provider-listener"},
 	} {
 		if !bound[want] {
 			t.Errorf("%s %s/%s is not bound to the provider; the check would pass vacuously",

@@ -39,6 +39,7 @@ const (
 	bgpTestEdgeAddr  = "2001:db8:f::1"
 	bgpTestLocator   = "2001:db8:ff01::/48"
 	bgpTestIfindex   = 7
+	bgpTestLoopback  = "127.0.0.1"
 	// withdrawBudget is the contract's bound on local route withdrawal after a
 	// gate's deadline (docs/edge/provider-contract.md, timing).
 	withdrawBudget = time.Second
@@ -52,7 +53,7 @@ func peerEVPNPaths(t *testing.T, peer *gobgpserver.BgpServer) int {
 	n := 0
 	err := peer.ListPath(apiutil.ListPathRequest{
 		TableType: api.TableType_TABLE_TYPE_ADJ_IN,
-		Name:      "127.0.0.1",
+		Name:      bgpTestLoopback,
 		Family:    bgp.RF_EVPN,
 	}, func(_ bgp.NLRI, paths []*apiutil.Path) {
 		for _, p := range paths {
@@ -105,7 +106,8 @@ func TestEdgeGateClosureWithdrawsFromBGPPeerWithinOneSecond(t *testing.T) {
 	defer cancel()
 
 	// The peer: a passive in-process speaker on a loopback port.
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	l, err := lc.Listen(ctx, "tcp", net.JoinHostPort(bgpTestLoopback, "0"))
 	if err != nil {
 		t.Fatalf("pick a loopback port: %v", err)
 	}
@@ -118,12 +120,12 @@ func TestEdgeGateClosureWithdrawsFromBGPPeerWithinOneSecond(t *testing.T) {
 	t.Cleanup(peer.Stop)
 	if err := peer.StartBgp(ctx, &api.StartBgpRequest{Global: &api.Global{
 		Asn: bgpTestPeerASN, RouterId: bgpTestPeerID,
-		ListenPort: int32(port), ListenAddresses: []string{"127.0.0.1"},
+		ListenPort: int32(port), ListenAddresses: []string{bgpTestLoopback},
 	}}); err != nil {
 		t.Fatalf("start peer: %v", err)
 	}
 	if err := peer.AddPeer(ctx, &api.AddPeerRequest{Peer: &api.Peer{
-		Conf:      &api.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: bgpTestRouterASN},
+		Conf:      &api.PeerConf{NeighborAddress: bgpTestLoopback, PeerAsn: bgpTestRouterASN},
 		Transport: &api.Transport{PassiveMode: true},
 		AfiSafis: []*api.AfiSafi{{Config: &api.AfiSafiConfig{
 			Family: &api.Family{Afi: api.Family_AFI_L2VPN, Safi: api.Family_SAFI_EVPN},
@@ -204,7 +206,7 @@ func TestEdgeGateClosureWithdrawsFromBGPPeerWithinOneSecond(t *testing.T) {
 				// The router's peer is the test speaker, not a BGPPeer object.
 				desired.AddressFamilies = []model.AddressFamily{{AFI: bgpv1alpha1.AFIL2VPN, SAFI: bgpv1alpha1.SAFIEVPN}}
 				desired.Peers = []model.DesiredPeer{{
-					Name: "peer", PeerASN: bgpTestPeerASN, Address: "127.0.0.1", RemotePort: int32(port),
+					Name: "peer", PeerASN: bgpTestPeerASN, Address: bgpTestLoopback, RemotePort: int32(port),
 					AddressFamilies: desired.AddressFamilies,
 				}}
 				err = rt.Apply(ctx, *desired)
