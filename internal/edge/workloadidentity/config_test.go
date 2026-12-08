@@ -1,0 +1,182 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package workloadidentity
+
+import (
+	"bytes"
+	"encoding/base64"
+	"maps"
+	"math/big"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestLoadConfigAcceptsEachKeyType(t *testing.T) {
+	for _, alg := range []string{algEdDSA, algES256, algRS256} {
+		t.Run(alg, func(t *testing.T) {
+			signer := newSigner(t, alg, testKID)
+			cfg := mustLoad(t, testConfigFile(signer.jwk()))
+			iss := cfg.issuers[testIssuer]
+			if iss == nil || len(iss.keys) != 1 || iss.keys[0].alg != alg {
+				t.Fatalf("issuer = %+v, want one %s key", iss, alg)
+			}
+			if !slices.Equal(cfg.Audiences, []string{testAudience}) || cfg.Revision != 1 || len(cfg.rules) != 1 {
+				t.Fatalf("config = %+v", cfg)
+			}
+		})
+	}
+}
+
+func TestLoadConfigAcceptsKeysWithDistinctIDs(t *testing.T) {
+	cfg := mustLoad(t, testConfigFile(newSigner(t, algEdDSA, testKID).jwk(), newSigner(t, algES256, "k2").jwk()))
+	if got := len(cfg.issuers[testIssuer].keys); got != 2 {
+		t.Fatalf("loaded %d keys, want 2", got)
+	}
+}
+
+func TestLoadConfigAcceptsNoIssuers(t *testing.T) {
+	file := testConfigFile()
+	file.Issuers, file.Rules = nil, nil
+	cfg := mustLoad(t, file)
+	if len(cfg.issuers) != 0 || len(cfg.rules) != 0 {
+		t.Fatalf("config = %+v, want no issuers or rules", cfg)
+	}
+}
+
+func TestLoadConfigAcceptsADayForDeviceCredentials(t *testing.T) {
+	file := testConfigFile(newSigner(t, algEdDSA, testKID).jwk())
+	day := int64(24 * 60 * 60)
+	file.Issuers[0].DeviceCredentialMaxLifetimeSeconds = &day
+	mustLoad(t, file)
+}
+
+func TestLoadConfigAcceptsRSAKeysUpTo8192Bits(t *testing.T) {
+	enc := base64.RawURLEncoding.EncodeToString
+	for _, bits := range []int{minRSABits, 4097, maxRSABits} {
+		t.Run(strconv.Itoa(bits), func(t *testing.T) {
+			// An odd modulus of exactly this many bits: loading checks its
+			// size, not its factors.
+			n := new(big.Int).Lsh(big.NewInt(1), uint(bits-1))
+			n.SetBit(n, 0, 1)
+			key := map[string]any{memberKeyType: keyTypeRSA, "n": enc(n.Bytes()), "e": enc([]byte{1, 0, 1})}
+			mustLoad(t, testConfigFile(key))
+		})
+	}
+}
+
+func TestLoadConfigRefusesUnusableKeys(t *testing.T) {
+	signer := newSigner(t, algEdDSA, testKID)
+	enc := base64.RawURLEncoding.EncodeToString
+	// A 2040-bit modulus: 255 bytes with the top bit set.
+	shortModulus := append([]byte{0x80}, bytes.Repeat([]byte{0x01}, 254)...)
+	// A 2048-bit modulus, for the exponent cases.
+	modulus := append([]byte{0x80}, bytes.Repeat([]byte{0x01}, 255)...)
+	// An 8193-bit modulus: 1025 bytes, the first holding one bit.
+	longModulus := bytes.Repeat([]byte{0x01}, 1025)
+	rsaKey := func(n, e []byte) map[string]any {
+		return map[string]any{memberKeyType: keyTypeRSA, "n": enc(n), "e": enc(e)}
+	}
+	ecKey := func(crv string, x, y []byte) map[string]any {
+		return map[string]any{memberKeyType: keyTypeEC, memberCurve: crv, "x": enc(x), "y": enc(y)}
+	}
+	ones := bytes.Repeat([]byte{1}, 32)
+	cases := map[string][]map[string]any{
+		"NoKeys":              {},
+		"APrivateMember":      {with(signer.jwk(), "d", enc(make([]byte, 32)))},
+		"ASymmetricKey":       {{memberKeyType: "oct", "k": enc(make([]byte, 32))}},
+		"AnUnknownKeyType":    {{memberKeyType: "oct"}},
+		"AnotherCurve":        {with(signer.jwk(), memberCurve, "Ed448")},
+		"P384":                {ecKey("P-384", make([]byte, 48), make([]byte, 48))},
+		"APointOffTheCurve":   {ecKey(curveP256, ones, ones)},
+		"AnAlgForAnotherType": {with(signer.jwk(), memberAlgorithm, algRS256)},
+		"AnEncryptionKey":     {with(signer.jwk(), memberUse, "enc")},
+		"AShortEd25519Key":    {with(signer.jwk(), "x", enc(make([]byte, 31)))},
+		"PaddedBase64URL":     {with(signer.jwk(), "x", base64.URLEncoding.EncodeToString(make([]byte, 32)))},
+		"AKIDThatIsANumber":   {with(signer.jwk(), memberKeyID, 7)},
+		"ADuplicateKID":       {signer.jwk(), newSigner(t, algEdDSA, testKID).jwk()},
+		"NoKeyType":           {with(signer.jwk(), memberKeyType, removed{})},
+		"RSAOf2040Bits":       {rsaKey(shortModulus, []byte{1, 0, 1})},
+		"RSAOf8193Bits":       {rsaKey(longModulus, []byte{1, 0, 1})},
+		"AnEvenRSAExponent":   {rsaKey(modulus, []byte{1, 0, 0})},
+		"AnRSAExponentOf1":    {rsaKey(modulus, []byte{1})},
+		"A32BitRSAExponent":   {rsaKey(modulus, []byte{0x80, 0, 0, 1})},
+		"AnRSAKeyWithoutE":    {with(rsaKey(modulus, []byte{1, 0, 1}), "e", removed{})},
+		"AnRSAKeyWithoutN":    {with(rsaKey(modulus, []byte{1, 0, 1}), "n", removed{})},
+	}
+	for name, keys := range cases {
+		t.Run(name, func(t *testing.T) {
+			file := testConfigFile(keys...)
+			if _, err := LoadConfig(mustJSON(file)); err == nil {
+				t.Fatal("LoadConfig accepted an unusable key set")
+			}
+		})
+	}
+}
+
+func TestLoadConfigRefusesUnusableConfiguration(t *testing.T) {
+	key := newSigner(t, algEdDSA, testKID).jwk()
+	zero, overADay := int64(0), int64(24*60*60+1)
+	cases := map[string]func(*configFile){
+		"AnEmptyAudience":       func(f *configFile) { f.Audience = "" },
+		"AnAudienceThatIsNoURL": func(f *configFile) { f.Audiences = []string{"gateway.example"} },
+		"AnHTTPAudience":        func(f *configFile) { f.Audiences = []string{"http://gateway.example/projects/p"} },
+		"NoRenderedAt":          func(f *configFile) { f.RenderedAt = time.Time{} },
+		"AnEmptyIssuer":         func(f *configFile) { f.Issuers[0].Issuer = "" },
+		"AnIssuerListedTwice": func(f *configFile) {
+			f.Issuers = append(f.Issuers, f.Issuers[0])
+		},
+		"AZeroMaximumLifetime": func(f *configFile) { f.Issuers[0].MaxTokenLifetimeSeconds = 0 },
+		"AZeroDeviceCredentialLifetime": func(f *configFile) {
+			f.Issuers[0].DeviceCredentialMaxLifetimeSeconds = &zero
+		},
+		"ADeviceCredentialLifetimeOverADay": func(f *configFile) {
+			f.Issuers[0].DeviceCredentialMaxLifetimeSeconds = &overADay
+		},
+		"AKeySetWithAnUnknownMember": func(f *configFile) {
+			f.Issuers[0].Keys = mustJSON(map[string]any{"keys": []any{key}, "extra": true})
+		},
+		"ARuleWithoutAName": func(f *configFile) { f.Rules[0].Name = "" },
+		"ARuleListedTwice":  func(f *configFile) { f.Rules = append(f.Rules, f.Rules[0]) },
+		"ARuleOnClaims": func(f *configFile) {
+			f.Rules[0].Subject.Claims = append(f.Rules[0].Subject.Claims, mustJSON(map[string]any{"path": "/x"}))
+		},
+		"ARuleNamingNoIssuer":    func(f *configFile) { f.Rules[0].Subject.Issuer = "" },
+		"ARuleWithoutRoutes":     func(f *configFile) { f.Rules[0].Grant.Routes = nil },
+		"ARouteThatIsNotAPrefix": func(f *configFile) { f.Rules[0].Grant.Routes = []string{"fd20::1"} },
+		"ARouteWithHostBits":     func(f *configFile) { f.Rules[0].Grant.Routes = []string{"fd20:a1b:2c3d::1/48"} },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			file := testConfigFile(maps.Clone(key))
+			mutate(&file)
+			if _, err := LoadConfig(mustJSON(file)); err == nil {
+				t.Fatal("LoadConfig accepted an unusable configuration")
+			}
+		})
+	}
+}
+
+func TestLoadConfigRefusesMalformedInput(t *testing.T) {
+	valid := mustJSON(testConfigFile(newSigner(t, algEdDSA, testKID).jwk()))
+	if _, err := LoadConfig(valid); err != nil {
+		t.Fatalf("LoadConfig refused the valid configuration: %v", err)
+	}
+	cases := map[string][]byte{
+		"AnUnknownField": append([]byte(`{"unknown":1,`), valid[1:]...),
+		"TrailingData":   append(append([]byte{}, valid...), []byte(` {}`)...),
+		"NotJSON":        []byte("network: default"),
+		"OverTheSizeCap": append(append([]byte{}, valid...), []byte(strings.Repeat(" ", MaxConfigBytes))...),
+	}
+	for name, data := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := LoadConfig(data); err == nil {
+				t.Fatal("LoadConfig accepted malformed input")
+			}
+		})
+	}
+}
