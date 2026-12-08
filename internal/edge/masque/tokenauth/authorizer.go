@@ -13,7 +13,10 @@
 package tokenauth
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -29,6 +32,7 @@ import (
 
 	"go.datum.net/galactic/internal/edge/connectip"
 	"go.datum.net/galactic/internal/edge/masque"
+	"go.datum.net/galactic/internal/edge/masque/concealed"
 	"go.datum.net/galactic/internal/edge/timing"
 	"go.datum.net/galactic/internal/edge/workloadidentity"
 )
@@ -137,7 +141,8 @@ type session struct {
 	routes   []netip.Prefix
 	prefix   netip.Prefix
 	deadline time.Time
-	// tokenID is a bearer token's ID, spent while the session holds it.
+	// tokenID is a bearer token's ID, spent while the session holds it, and
+	// empty for a device credential.
 	tokenID string
 	// seen is when the session was admitted or last refreshed.
 	seen time.Time
@@ -329,6 +334,9 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 			vpc), retryAfterUnavailable)
 	}
 	req := workloadidentity.Request{Credential: credential, Host: host, Now: now}
+	if p, ok := concealed.FromContext(ctx); ok {
+		req.ProveKey = proves(p)
+	}
 	decision, err := workloadidentity.Verify(cfg, req)
 	if err != nil {
 		return masque.Grant{}, classify(err)
@@ -352,6 +360,8 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 	if err != nil {
 		return masque.Grant{}, retryable(fmt.Errorf("take a /96 for VPC %q: %w", vpc, err))
 	}
+	// A device credential's token ID is never spent: its proof binds each
+	// use to the connection.
 	if decision.TokenID != "" {
 		if err := a.spent.Spend(decision.Issuer, decision.TokenID, decision.Deadline, now); err != nil {
 			n.pool.release(prefix)
@@ -533,11 +543,16 @@ func retryableAfter(err error, after time.Duration) error {
 
 // sessionName names a session's connector in network vpc, through managed
 // endpoint endpoint ("namespace/name", or empty for none), short enough for
-// logs and distinct for each bearer token. The adapter replaces and revokes
-// by connector name across networks and endpoints, so the name includes
-// both, as a grant authority's key gets one session on each endpoint.
+// logs: distinct for each bearer token, and the same for each of a device's
+// sessions in one network through one endpoint, so a device that reconnects
+// replaces its earlier session there. The adapter replaces and revokes by
+// connector name across networks and endpoints, so the name includes both,
+// as a grant authority's key gets one session on each endpoint.
 func sessionName(d workloadidentity.Decision, vpc, endpoint string) string {
 	id := "jti:" + d.TokenID
+	if d.KeyThumbprint != "" {
+		id = "key:" + d.KeyThumbprint
+	}
 	name := d.Issuer + "\x00" + d.Subject + "\x00" + vpc + "\x00" + id
 	if endpoint != "" {
 		name += "\x00" + endpoint
@@ -556,11 +571,14 @@ func endpointName(ctx context.Context) string {
 }
 
 // principal names the session's workload in logs: its issuer and subject,
-// never token content.
+// and a device's key thumbprint, shortened, never token content.
 func principal(d workloadidentity.Decision) string {
 	p := d.Issuer
 	if d.Subject != "" {
 		p += " " + d.Subject
+	}
+	if d.KeyThumbprint != "" {
+		p += " key:" + d.KeyThumbprint[:min(len(d.KeyThumbprint), 12)]
 	}
 	if len(p) > maxPrincipalBytes {
 		p = p[:maxPrincipalBytes]
@@ -577,4 +595,25 @@ func newAuthorization() (string, error) {
 		return "", fmt.Errorf("generate an authorization ID: %w", err)
 	}
 	return AuthorizationPrefix + hex.EncodeToString(b[:]), nil
+}
+
+// proves returns the check that the RFC 9729 proof a request carried, p, is
+// for a device credential's key, and verifies on the request's connection:
+// its key ID must be the key's RFC 7638 thumbprint, and its public key the
+// key.
+func proves(p *concealed.Presented) func(workloadidentity.ConfirmedKey) error {
+	return func(k workloadidentity.ConfirmedKey) error {
+		public, ok := k.Public.(*ecdsa.PublicKey)
+		if !ok || public.Curve != elliptic.P256() {
+			return errors.New("the proof can be only for a P-256 key")
+		}
+		point, err := public.Bytes()
+		if err != nil {
+			return fmt.Errorf("encode the key: %w", err)
+		}
+		if !bytes.Equal(p.KeyID, k.Thumbprint) || !bytes.Equal(p.PublicKey, point) {
+			return errors.New("the proof is for another key")
+		}
+		return p.Verify()
+	}
 }
