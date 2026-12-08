@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -41,6 +42,7 @@ import (
 	"go.datum.net/galactic/internal/edge/connectip"
 	"go.datum.net/galactic/internal/edge/masque"
 	"go.datum.net/galactic/internal/edge/masque/authority"
+	"go.datum.net/galactic/internal/edge/masque/concealed"
 	"go.datum.net/galactic/internal/edge/masque/service"
 	"go.datum.net/galactic/internal/edge/masque/tokenauth"
 	"go.datum.net/galactic/internal/logging"
@@ -204,10 +206,19 @@ func (o *options) serviceConfig(c client.Client, pod masque.Pod,
 		LegacyServerName:  o.legacyServerName,
 		Client:            c, Provider: o.provider, Authority: o.authority, Listen: o.listen, ListenTCP: o.listenTCP,
 		HealthListen: o.healthListen, ListenerService: o.listenerService,
-		Pod: pod, GetCertificate: getCertificate,
+		Pod: pod, GetCertificate: getCertificate, RequestContext: requestContext(o),
 		Limits: o.limits(), RetireGrace: o.retireGrace, CertificateNamespace: o.certificateNamespace,
 		Authorizer: &authority.Client{Reader: c, URL: o.authorityURL, CAFile: o.authorityCA, TokenFile: o.tokenFile},
 	}
+}
+
+// requestContext is, with --workload-identity, the request step that finds
+// a device's RFC 9729 proof (concealed.Frontend), for tokenauth to check.
+func requestContext(o *options) func(*http.Request) context.Context {
+	if !o.workloadIdentity {
+		return nil
+	}
+	return concealed.Frontend
 }
 
 // authorizer is grants, the grant authority's client, or, with
