@@ -225,6 +225,7 @@ jobs:
         # Every fixture-backed test skips without root or Xray, and go test
         # still exits 0, so a skip fails the job.
         run: |
+          set -o pipefail
           task test:connectip-interop 2>&1 | tee "$RUNNER_TEMP/interop.log"
           if grep -- '--- SKIP' "$RUNNER_TEMP/interop.log"; then
             echo "::error::interop tests skipped"
