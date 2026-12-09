@@ -552,7 +552,20 @@ transport are ready. Before publishing attachment `Ready=True`, the listener
 checks a completed synchronization for that binding, compares the current desired
 registrations and verifies that each enabled certificate is still installed and
 fresh. Managed `/readyz` also requires a fresh completed synchronization and
-installed certificates. These checks do not mutate or wait for registry drains.
+installed certificates. A later synchronization that records the same
+registrations for the same epoch does not fail a check already in progress. A
+pass that fails only on API timeouts or throttling, with every registration
+unchanged and applied, keeps the previous synchronization, which stops counting
+10 s after it completed (`MaxStaleness`). When the endpoint list itself fails,
+the kept synchronization vouches for the previously listed registrations for
+up to that bound. A pass whose context expires, or whose fence or certificate
+read times out or is throttled, stops at that endpoint: it leaves the
+endpoints it has not reached installed and unacknowledged, still removes
+disabled and deleting ones, and each installed certificate stops serving 10 s
+after its last successful fence and certificate check, as it would if the
+list had failed. Any other failed pass, including a cancelled one, clears the
+previous synchronization at once. These checks do not mutate or wait for
+registry drains.
 Transport loss or a changed lease incarnation invalidates the local
 synchronization epoch immediately; rebinding, including
 service replacement, requires another completed synchronization. API acknowledgments

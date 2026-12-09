@@ -2,11 +2,17 @@ package endpoints
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 )
@@ -225,5 +231,544 @@ func TestDisableAcknowledgesWithoutReadyTransport(t *testing.T) {
 	}
 	if status := updated.Status.Instances[0]; status.State != stateDisabled || !status.ForwardingStopped {
 		t.Fatalf("unready transport blocked disable: %+v", status)
+	}
+}
+
+// duringPrepareList wraps the controller's client so that the next endpoint
+// List runs before or after the call it intercepts, once.
+func duringPrepareList(controller *Controller, before, after func()) {
+	var armed sync.Once
+	controller.Client = interceptor.NewClient(controller.Client.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, inner client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*galacticv1alpha1.MASQUEEndpointList); !ok {
+				return inner.List(ctx, list, opts...)
+			}
+			fired := false
+			armed.Do(func() { fired = true })
+			if fired && before != nil {
+				before()
+			}
+			err := inner.List(ctx, list, opts...)
+			if fired && after != nil {
+				after()
+			}
+			return err
+		},
+	})
+}
+
+// failingStatus wraps the controller's client so that endpoint status
+// writes fail with the error fail returns, when it returns one.
+func failingStatus(controller *Controller, fail func() error) {
+	controller.Client = interceptor.NewClient(controller.Client.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, inner client.Client, sub string, obj client.Object,
+			opts ...client.SubResourceUpdateOption) error {
+			if err := fail(); err != nil {
+				return err
+			}
+			return inner.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+}
+
+func TestPrepareSurvivesUnchangedSyncDuringList(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
+	controller := testController(t, endpoint, secret)
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	before := controller.prepared.Load()
+	duringPrepareList(controller, func() {
+		if err := syncBoth(t.Context(), controller); err != nil {
+			t.Fatal(err)
+		}
+	}, nil)
+	if err := controller.Prepare(t.Context()); err != nil {
+		t.Fatalf("an unchanged synchronization failed listener preparation: %v", err)
+	}
+	if controller.prepared.Load() == before {
+		t.Fatal("the synchronization during preparation did not replace the preparation")
+	}
+	if !controller.Prepared() {
+		t.Fatal("an unchanged synchronization cleared health")
+	}
+}
+
+func TestPrepareFailsOnChangeDuringList(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(t *testing.T, controller *Controller, secret client.Object)
+	}{{
+		name: "endpoint added",
+		change: func(t *testing.T, controller *Controller, _ client.Object) {
+			second, secondSecret := testEndpoint(t, "second", time.Now().Add(time.Hour))
+			for _, object := range []client.Object{secondSecret, second} {
+				if err := controller.Client.Create(t.Context(), object); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_ = syncBoth(t.Context(), controller)
+		},
+	}, {
+		name: "certificate removed",
+		change: func(t *testing.T, controller *Controller, secret client.Object) {
+			if err := controller.Client.Delete(t.Context(), secret); err != nil {
+				t.Fatal(err)
+			}
+			_ = syncBoth(t.Context(), controller)
+		},
+	}} {
+		t.Run(test.name, func(t *testing.T) {
+			endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
+			controller := testController(t, endpoint, secret)
+			if err := syncBoth(t.Context(), controller); err != nil {
+				t.Fatal(err)
+			}
+			// The change lands after Prepare listed the endpoints, so only
+			// the comparison with the latest preparation can catch it.
+			duringPrepareList(controller, nil, func() { test.change(t, controller, secret) })
+			if err := controller.Prepare(t.Context()); err == nil {
+				t.Fatal("listener published across an endpoint change")
+			}
+		})
+	}
+}
+
+func TestTimedOutSyncKeepsFreshPreparation(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
+	controller := testController(t, endpoint, secret)
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var statusErr error
+	failingStatus(controller, func() error { mu.Lock(); defer mu.Unlock(); return statusErr })
+	setStatusErr := func(err error) { mu.Lock(); defer mu.Unlock(); statusErr = err }
+	prepared := controller.prepared.Load()
+	prepared.checked = time.Now().Add(-MaxStaleness / 2)
+	setStatusErr(context.DeadlineExceeded)
+	if err := syncBoth(t.Context(), controller); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("synchronization did not time out: %v", err)
+	}
+	if controller.prepared.Load() != prepared {
+		t.Fatal("a timed-out synchronization replaced or cleared the fresh preparation")
+	}
+	if err := controller.Prepare(t.Context()); err != nil {
+		t.Fatalf("a timed-out synchronization failed listener preparation: %v", err)
+	}
+	if !controller.Prepared() {
+		t.Fatal("a timed-out synchronization cleared health")
+	}
+	setStatusErr(apierrors.NewServerTimeout(schema.GroupResource{Resource: "masqueendpoints"}, "update", 1))
+	_ = syncBoth(t.Context(), controller)
+	if controller.prepared.Load() != prepared {
+		t.Fatal("a server timeout cleared the fresh preparation")
+	}
+	prepared.checked = time.Now().Add(-MaxStaleness)
+	if err := controller.Prepare(t.Context()); err == nil {
+		t.Fatal("listener published from a preparation past the staleness bound")
+	}
+	if controller.Prepared() {
+		t.Fatal("health stayed ready past the staleness bound")
+	}
+}
+
+func TestTimedOutListKeepsFreshPreparation(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
+	controller := testController(t, endpoint, secret)
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	prepared := controller.prepared.Load()
+	inner := controller.Client.(client.WithWatch)
+	controller.Client = interceptor.NewClient(inner, interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return context.DeadlineExceeded
+		},
+	})
+	_ = controller.Sync(t.Context())
+	if controller.prepared.Load() != prepared {
+		t.Fatal("a timed-out endpoint list cleared the fresh preparation")
+	}
+}
+
+func TestFailedSyncClearsPreparation(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		status error
+		ready  bool
+		change func(t *testing.T, controller *Controller, endpoint, secret client.Object)
+	}{{
+		name:   "endpoint changed",
+		status: context.DeadlineExceeded,
+		ready:  true,
+		change: func(t *testing.T, controller *Controller, endpoint, _ client.Object) {
+			var updated galacticv1alpha1.MASQUEEndpoint
+			if err := controller.Client.Get(t.Context(), client.ObjectKeyFromObject(endpoint), &updated); err != nil {
+				t.Fatal(err)
+			}
+			updated.Spec.Revision++
+			if err := controller.Client.Update(t.Context(), &updated); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}, {
+		name:   "apply failed",
+		status: context.DeadlineExceeded,
+		ready:  true,
+		change: func(t *testing.T, controller *Controller, _, secret client.Object) {
+			if err := controller.Client.Delete(t.Context(), secret); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}, {
+		name:   "non-transient error",
+		status: errors.New("acknowledgment refused"),
+		ready:  true,
+	}, {
+		name:   "shutting down",
+		status: context.DeadlineExceeded,
+		ready:  false,
+	}} {
+		t.Run(test.name, func(t *testing.T) {
+			endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
+			controller := testController(t, endpoint, secret)
+			var mu sync.Mutex
+			ready := true
+			controller.Ready = func() bool { mu.Lock(); defer mu.Unlock(); return ready }
+			if err := syncBoth(t.Context(), controller); err != nil {
+				t.Fatal(err)
+			}
+			if test.change != nil {
+				test.change(t, controller, endpoint, secret)
+			}
+			mu.Lock()
+			ready = test.ready
+			mu.Unlock()
+			failingStatus(controller, func() error { return test.status })
+			_ = syncBoth(t.Context(), controller)
+			if controller.prepared.Load() != nil {
+				t.Fatal("a failed synchronization kept the previous preparation")
+			}
+			if err := controller.Prepare(t.Context()); err == nil {
+				t.Fatal("listener published after a failed synchronization")
+			}
+			if controller.Prepared() {
+				t.Fatal("health stayed ready after a failed synchronization")
+			}
+		})
+	}
+}
+
+// apiCall describes one API call a synchronization pass makes.
+type apiCall struct {
+	index int
+	get   client.Object
+	key   client.ObjectKey
+}
+
+// interceptCalls wraps the controller's client so that every API call is
+// numbered from zero and fails with the error fail returns, when it returns
+// one. It returns the wrapped client, which restore puts back.
+func interceptCalls(controller *Controller, fail func(call apiCall) error) (restore func()) {
+	inner := controller.Client.(client.WithWatch)
+	var mu sync.Mutex
+	next := 0
+	check := func(get client.Object, key client.ObjectKey) error {
+		mu.Lock()
+		call := apiCall{index: next, get: get, key: key}
+		next++
+		mu.Unlock()
+		return fail(call)
+	}
+	controller.Client = interceptor.NewClient(inner, interceptor.Funcs{
+		Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object,
+			opts ...client.GetOption) error {
+			if err := check(obj, key); err != nil {
+				return err
+			}
+			return inner.Get(ctx, key, obj, opts...)
+		},
+		List: func(ctx context.Context, inner client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := check(nil, client.ObjectKey{}); err != nil {
+				return err
+			}
+			return inner.List(ctx, list, opts...)
+		},
+		Create: func(ctx context.Context, inner client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if err := check(nil, client.ObjectKey{}); err != nil {
+				return err
+			}
+			return inner.Create(ctx, obj, opts...)
+		},
+		Update: func(ctx context.Context, inner client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if err := check(nil, client.ObjectKey{}); err != nil {
+				return err
+			}
+			return inner.Update(ctx, obj, opts...)
+		},
+		Patch: func(ctx context.Context, inner client.WithWatch, obj client.Object, patch client.Patch,
+			opts ...client.PatchOption) error {
+			if err := check(nil, client.ObjectKey{}); err != nil {
+				return err
+			}
+			return inner.Patch(ctx, obj, patch, opts...)
+		},
+		Delete: func(ctx context.Context, inner client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if err := check(nil, client.ObjectKey{}); err != nil {
+				return err
+			}
+			return inner.Delete(ctx, obj, opts...)
+		},
+		SubResourceUpdate: func(ctx context.Context, inner client.Client, sub string, obj client.Object,
+			opts ...client.SubResourceUpdateOption) error {
+			if err := check(nil, client.ObjectKey{}); err != nil {
+				return err
+			}
+			return inner.SubResource(sub).Update(ctx, obj, opts...)
+		},
+		SubResourcePatch: func(ctx context.Context, inner client.Client, sub string, obj client.Object,
+			patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if err := check(nil, client.ObjectKey{}); err != nil {
+				return err
+			}
+			return inner.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
+	})
+	return func() { controller.Client = inner }
+}
+
+// expiringContext is a context whose deadline passes when expire is called.
+type expiringContext struct {
+	context.Context
+	once sync.Once
+	done chan struct{}
+}
+
+func newExpiringContext(parent context.Context) *expiringContext {
+	return &expiringContext{Context: parent, done: make(chan struct{})}
+}
+
+func (ctx *expiringContext) expire() { ctx.once.Do(func() { close(ctx.done) }) }
+
+func (ctx *expiringContext) Done() <-chan struct{} { return ctx.done }
+
+func (ctx *expiringContext) Err() error {
+	select {
+	case <-ctx.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// preparedEndpoints returns a controller with three endpoints whose first
+// synchronization completed.
+func preparedEndpoints(t *testing.T) (*Controller, []*galacticv1alpha1.MASQUEEndpoint) {
+	t.Helper()
+	identities := []string{"first", "second", "third"}
+	objects := make([]client.Object, 0, 2*len(identities))
+	endpoints := make([]*galacticv1alpha1.MASQUEEndpoint, 0, len(identities))
+	for _, identity := range identities {
+		endpoint, secret := testEndpoint(t, identity, time.Now().Add(time.Hour))
+		objects = append(objects, endpoint, secret)
+		endpoints = append(endpoints, endpoint)
+	}
+	controller := testController(t, objects...)
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	if !controller.Prepared() {
+		t.Fatal("the first synchronization did not prepare the endpoints")
+	}
+	return controller, endpoints
+}
+
+// passCalls returns the number of API calls a successful synchronization
+// pass over the endpoints of preparedEndpoints makes.
+func passCalls(t *testing.T) int {
+	t.Helper()
+	controller, _ := preparedEndpoints(t)
+	calls := 0
+	restore := interceptCalls(controller, func(call apiCall) error { calls = call.index + 1; return nil })
+	defer restore()
+	if err := controller.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return calls
+}
+
+func TestExpiredSyncKeepsEveryEndpoint(t *testing.T) {
+	calls := passCalls(t)
+	if calls < 10 {
+		t.Fatalf("a pass over three endpoints made only %d API calls", calls)
+	}
+	for _, expires := range []bool{false, true} {
+		for k := 0; k <= calls; k++ {
+			name := fmt.Sprintf("calls time out after %d of %d", k, calls)
+			if expires {
+				name = fmt.Sprintf("context expires after %d of %d calls", k, calls)
+			}
+			t.Run(name, func(t *testing.T) {
+				controller, endpoints := preparedEndpoints(t)
+				prepared := controller.prepared.Load()
+				prepared.checked = time.Now().Add(-MaxStaleness / 2)
+				ctx := newExpiringContext(t.Context())
+				restore := interceptCalls(controller, func(call apiCall) error {
+					if call.index < k {
+						return nil
+					}
+					if expires {
+						ctx.expire()
+					}
+					return context.DeadlineExceeded
+				})
+				err := controller.Sync(ctx)
+				restore()
+				if k < calls {
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("synchronization did not time out: %v", err)
+					}
+					if controller.prepared.Load() != prepared {
+						t.Fatal("a timed-out synchronization replaced or cleared the fresh preparation")
+					}
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				for _, endpoint := range endpoints {
+					if !controller.Registry.Applied(endpoint.Spec) {
+						t.Fatalf("a timed-out synchronization removed %s", endpoint.Name)
+					}
+				}
+				if !controller.Prepared() {
+					t.Fatal("a timed-out synchronization cleared health")
+				}
+				if err := controller.Prepare(t.Context()); err != nil {
+					t.Fatalf("a timed-out synchronization failed listener preparation: %v", err)
+				}
+				controller.prepared.Load().checked = time.Now().Add(-MaxStaleness)
+				if controller.Prepared() {
+					t.Fatal("health stayed ready past the staleness bound")
+				}
+				if err := controller.Prepare(t.Context()); err == nil {
+					t.Fatal("listener published from a preparation past the staleness bound")
+				}
+			})
+		}
+	}
+}
+
+func TestRefusedCallClearsReadiness(t *testing.T) {
+	calls := passCalls(t)
+	refused := errors.New("request refused")
+	for k := range calls {
+		t.Run(fmt.Sprintf("call %d of %d refused", k, calls), func(t *testing.T) {
+			controller, endpoints := preparedEndpoints(t)
+			fenced := ""
+			restore := interceptCalls(controller, func(call apiCall) error {
+				if call.index != k {
+					return nil
+				}
+				if _, ok := call.get.(*corev1.ConfigMap); ok {
+					fenced = call.key.Name
+				}
+				return refused
+			})
+			// A refused fence or certificate read is reported in the
+			// endpoint's status, not returned.
+			_ = controller.Sync(t.Context())
+			restore()
+			if controller.prepared.Load() != nil {
+				t.Fatal("a refused call kept the previous preparation")
+			}
+			if controller.Prepared() {
+				t.Fatal("health stayed ready after a refused call")
+			}
+			for _, endpoint := range endpoints {
+				removed := FenceName(endpoint.Spec.Hostname) == fenced
+				if controller.Registry.Applied(endpoint.Spec) == removed {
+					t.Fatalf("%s applied %v after refused fence read of %q", endpoint.Name, !removed, fenced)
+				}
+			}
+		})
+	}
+}
+
+func TestExpiredSyncStillRemovesDisabledEndpoints(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		disabled string
+	}{
+		{name: "disabled endpoint whose fence read timed out", disabled: "first"},
+		{name: "disabled endpoint after the context expired", disabled: "third"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			controller, endpoints := preparedEndpoints(t)
+			var updated galacticv1alpha1.MASQUEEndpoint
+			key := client.ObjectKey{Namespace: testNamespace, Name: test.disabled}
+			if err := controller.Client.Get(t.Context(), key, &updated); err != nil {
+				t.Fatal(err)
+			}
+			updated.Spec.Enabled = false
+			updated.Spec.Revision++
+			if err := controller.Client.Update(t.Context(), &updated); err != nil {
+				t.Fatal(err)
+			}
+			// Every call after the List fails: the first endpoint's fence
+			// read times out and the context expires.
+			ctx := newExpiringContext(t.Context())
+			restore := interceptCalls(controller, func(call apiCall) error {
+				if call.index == 0 {
+					return nil
+				}
+				ctx.expire()
+				return context.DeadlineExceeded
+			})
+			_ = controller.Sync(ctx)
+			restore()
+			if _, ok := controller.Registry.Current(updated.Spec.Hostname); ok {
+				t.Fatal("a timed-out synchronization kept serving a disabled endpoint")
+			}
+			for _, endpoint := range endpoints {
+				if endpoint.Name != test.disabled && !controller.Registry.Applied(endpoint.Spec) {
+					t.Fatalf("a timed-out synchronization removed %s", endpoint.Name)
+				}
+			}
+			if controller.Prepared() {
+				t.Fatal("health stayed ready across a disabled endpoint")
+			}
+		})
+	}
+}
+
+func TestCancelledSyncClearsReadiness(t *testing.T) {
+	calls := passCalls(t)
+	// A call cut short by the cancellation may itself report a timeout or an
+	// unavailable server; the cancelled context still decides.
+	for _, callErr := range []error{context.Canceled, apierrors.NewServiceUnavailable("shutting down")} {
+		for k := range calls {
+			t.Run(fmt.Sprintf("%v after %d of %d calls", callErr, k, calls), func(t *testing.T) {
+				controller, endpoints := preparedEndpoints(t)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				restore := interceptCalls(controller, func(call apiCall) error {
+					if call.index < k {
+						return nil
+					}
+					cancel()
+					return callErr
+				})
+				_ = controller.Sync(ctx)
+				restore()
+				if controller.prepared.Load() != nil || controller.Prepared() {
+					t.Fatal("a cancelled synchronization kept readiness")
+				}
+				for _, endpoint := range endpoints {
+					if !controller.Registry.Applied(endpoint.Spec) {
+						t.Fatalf("a cancelled synchronization removed %s", endpoint.Name)
+					}
+				}
+			})
+		}
 	}
 }
