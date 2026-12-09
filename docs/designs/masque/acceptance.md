@@ -4,7 +4,7 @@ This index maps every [#970](https://github.com/datum-cloud/galactic/issues/970)
 
 ## Recorded run
 
-Every test cited below passed in [CI run 48135479524](https://github.com/datum-cloud/galactic/actions/runs/48135479524) on `main` at `1bfdbb164cf7df03af4a225c25dfdbfae9ecfeeb`. That run is the evidence for every row. A later failure or skip of a cited test reopens its row. `task test:edge-provider` runs without `-v`, so the `example/*` tests show in that run as passing packages, not by name.
+Every test cited below passed by name in [CI run 48347727245](https://github.com/datum-cloud/galactic/actions/runs/48347727245) at `61199667720d7fd42171765d4ef642d5a91b06ea`. That commit differs from the one that adds this sentence only in this file. That run is the evidence for every row. A later failure or skip of a cited test reopens its row. Root tests skip in the unprivileged `Unit Tests` job and pass in `Unit Tests (root)`.
 
 ## Evidence rules
 
