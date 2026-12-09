@@ -234,6 +234,16 @@ func TestPacketEdgeRemoteRepliesFollowConnectorPrefix(t *testing.T) {
 		},
 		UsidServiceAccessValue{AttachmentToken: remoteServiceToken},
 	)
+	// The table also routes the prefix next to the accepted one through the
+	// same peer, so only the edge gate can drop a reply addressed there.
+	outside := netip.MustParsePrefix("fd02:8::/96")
+	if err := netlink.RouteAdd(&netlink.Route{
+		LinkIndex: int(iface), Table: redirectLabTableID,
+		Dst: &net.IPNet{IP: outside.Addr().AsSlice(), Mask: net.CIDRMask(outside.Bits(), 128)},
+		Gw:  peer.AsSlice(), Flags: int(unix.RTNH_F_ONLINK),
+	}); err != nil {
+		t.Fatal(err)
+	}
 	for _, dest := range []string{"fd02:7::1", "fd02:7::2"} {
 		marker := lab.sendServiceDatagram(
 			t,
@@ -253,7 +263,29 @@ func TestPacketEdgeRemoteRepliesFollowConnectorPrefix(t *testing.T) {
 			)
 		}
 	}
+
+	closed := sumPerCPU(t, maps.EdgeGateStats, edgeGateStatIngressClosed)
+	marker := lab.sendServiceDatagram(
+		t,
+		"outside",
+		2,
+		remoteServiceFrontend,
+		netip.MustParseAddr("fd02:8::1"),
+		remoteServicePort,
+		remoteServiceClient,
+	)
+	if awaitMarker(t, lab.vethPeerCapture, marker, quietWait, readCapture(false)) {
+		t.Fatal("reply outside the accepted connector prefix was delivered")
+	}
+	if got := sumPerCPU(t, maps.EdgeGateStats, edgeGateStatIngressClosed); got != closed+1 {
+		t.Fatalf("edge gate ingress drops = %d, want %d", got, closed+1)
+	}
 }
+
+// edgeGateStatIngressClosed indexes edge_gate_stats with
+// EDGE_GATE_STAT_INGRESS_CLOSED: replies usid_ingress drops because no gate
+// on the edge link covers their destination.
+const edgeGateStatIngressClosed = uint32(0)
 
 // A request a consumer on another node sends to a producer here reaches the
 // producer through its next hop, though the producer's VPC has no route for
