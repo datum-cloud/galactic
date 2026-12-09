@@ -111,7 +111,9 @@ func (c *Client) Retire(ctx context.Context, g masque.Grant) error {
 // reports whether the server answered. A 401 wraps
 // connectip.ErrUnauthenticated, a 403 connectip.ErrForbidden, and a 503 for
 // a pending release connectip.ErrReleasePending in a
-// connectip.RetryAfterError; any other failure is retryable.
+// connectip.RetryAfterError; any other failure is retryable. Every refusal
+// passes the authority's reason on to the client in a connectip.CauseError,
+// and a 503's Retry-After in a connectip.RetryAfterError.
 func (c *Client) call(ctx context.Context, path string, body, out any) (bool, error) {
 	timeout := c.Timeout
 	if timeout == 0 {
@@ -144,43 +146,77 @@ func (c *Client) call(ctx context.Context, path string, body, out any) (bool, er
 	}
 	defer func() { _ = resp.Body.Close() }()
 	r := io.LimitReader(resp.Body, maxResponse)
-	switch resp.StatusCode {
-	case http.StatusOK:
+	if resp.StatusCode == http.StatusOK {
 		if err := json.NewDecoder(r).Decode(out); err != nil {
 			return true, fmt.Errorf("decode the authority's answer: %w", err)
 		}
 		return true, nil
-	case http.StatusUnauthorized:
-		return true, fmt.Errorf("authority: %w", connectip.ErrUnauthenticated)
-	case http.StatusForbidden:
-		return true, fmt.Errorf("authority: %w", connectip.ErrForbidden)
-	case http.StatusServiceUnavailable:
-		if err := pendingRelease(resp, r); err != nil {
-			return true, err
-		}
 	}
-	return true, fmt.Errorf("authority answered %s", resp.Status)
+	return true, refusal(resp, r)
 }
 
-// pendingRelease returns a connectip.RetryAfterError wrapping
-// connectip.ErrReleasePending when the 503 resp, whose body r holds, refuses
-// a call while the connector's previous authorization is released, and nil
-// for any other 503. An authority that sends no Retry-After is waited for
-// minReleaseWait, and the wait is kept within the bounds the authority
-// itself applies, so a faulty answer cannot stall connectors.
-func pendingRelease(resp *http.Response, r io.Reader) error {
+// refusal is the error of the authority's non-200 answer resp, whose body r
+// holds. It names the authority's reason, or else the status, in a
+// connectip.CauseError so the client learns why. A 503 for a pending
+// release wraps connectip.ErrReleasePending, and waits minReleaseWait when
+// the authority sends no Retry-After. Any 503's wait is kept within the
+// bounds the authority itself applies, so a faulty answer cannot stall
+// connectors.
+func refusal(resp *http.Response, r io.Reader) error {
 	var body errorBody
-	if err := json.NewDecoder(r).Decode(&body); err != nil || body.Reason != ReasonPendingRelease {
-		return nil
+	_ = json.NewDecoder(r).Decode(&body)
+	reason := body.Reason
+	if !validReason(reason) {
+		reason = ""
 	}
-	after, ok := connectip.ParseRetryAfter(resp.Header.Get("Retry-After"))
-	if !ok {
-		after = minReleaseWait
+	details := "authority: " + reason
+	if reason == "" {
+		details = fmt.Sprintf("authority answered %d", resp.StatusCode)
 	}
-	return &connectip.RetryAfterError{
-		Err:   fmt.Errorf("authority: %w", connectip.ErrReleasePending),
-		After: min(max(after, minReleaseWait), maxReleaseWait),
+	var err error
+	switch resp.StatusCode {
+	case http.StatusUnauthorized:
+		err = fmt.Errorf("authority: %w", connectip.ErrUnauthenticated)
+	case http.StatusForbidden:
+		err = fmt.Errorf("authority: %w", connectip.ErrForbidden)
+	case http.StatusServiceUnavailable:
+		if reason == ReasonPendingRelease {
+			err = fmt.Errorf("authority: %w", connectip.ErrReleasePending)
+		} else {
+			err = fmt.Errorf("authority answered %s", resp.Status)
+		}
+	default:
+		err = fmt.Errorf("authority answered %s", resp.Status)
 	}
+	if reason != "" {
+		err = fmt.Errorf("%w: %s", err, reason)
+	}
+	var after time.Duration
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		var ok bool
+		after, ok = connectip.ParseRetryAfter(resp.Header.Get("Retry-After"))
+		switch {
+		case ok:
+			after = min(max(after, minReleaseWait), maxReleaseWait)
+		case reason == ReasonPendingRelease:
+			after = minReleaseWait
+		}
+	}
+	return connectip.WithCause(err, details, after)
+}
+
+// validReason reports whether reason is a short snake_case word, as every
+// reason the authority sends is, so it is safe to pass on to a client.
+func validReason(reason string) bool {
+	if reason == "" || len(reason) > 64 {
+		return false
+	}
+	for _, c := range reason {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 // currentTransport returns a TLS 1.3 transport trusting the roots in CAFile,

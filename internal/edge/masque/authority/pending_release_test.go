@@ -29,7 +29,8 @@ import (
 
 // TestPendingReleaseResponse refuses a connector's second pod while the
 // first pod's authorization is released, with reason pending_release and a
-// Retry-After for the rest of its retry window. Another 503 carries neither.
+// Retry-After for the rest of its retry window. Another 503 names its own
+// outcome as the reason, without Retry-After.
 func TestPendingReleaseResponse(t *testing.T) {
 	f := newMetricFixture(t, testVPCID)
 	if code, _ := f.authorize(testPodA); code != http.StatusOK {
@@ -65,8 +66,8 @@ func TestPendingReleaseResponse(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &other); err != nil {
 		t.Fatal(err)
 	}
-	if other.Reason != "" {
-		t.Errorf("reason = %q, want none", other.Reason)
+	if other.Reason != outcomeVPCNoFabricID {
+		t.Errorf("reason = %q, want %q", other.Reason, outcomeVPCNoFabricID)
 	}
 }
 
@@ -98,8 +99,8 @@ func TestReapFailureIsNotPendingRelease(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	if body.Reason != "" {
-		t.Errorf("reason = %q, want none", body.Reason)
+	if body.Reason != outcomeWriteFailed {
+		t.Errorf("reason = %q, want %q", body.Reason, outcomeWriteFailed)
 	}
 	assertDelta(t, "authorize/write_failed", before, decisions(callAuthorize, outcomeWriteFailed), 1)
 }
@@ -175,23 +176,36 @@ func TestClientPendingRelease(t *testing.T) {
 
 // TestClientOtherUnavailable keeps every other 503, including one from an
 // authority that sends no reason, a generic error, and waits minReleaseWait
-// for a pending release without Retry-After.
+// for a pending release without Retry-After. Every 503 passes the
+// authority's reason and Retry-After on to the client.
 func TestClientOtherUnavailable(t *testing.T) {
-	const pending = `{"reason":"pending_release"}`
+	const (
+		pending        = `{"reason":"pending_release"}`
+		answered503    = "authority answered 503"
+		pendingDetails = "authority: pending_release"
+	)
 	for name, tc := range map[string]struct {
 		body, retryAfter string
 		pending          bool
 		after            time.Duration
+		details          string
 	}{
-		"no reason":               {body: `{"error":"Service Unavailable"}`, retryAfter: "7"},
-		"other reason":            {body: `{"error":"Service Unavailable","reason":"other"}`},
-		"no body":                 {},
-		"pending, Retry-After":    {body: pending, retryAfter: "7", pending: true, after: 7 * time.Second},
-		"pending, no Retry-After": {body: pending, pending: true, after: minReleaseWait},
+		"no reason": {body: `{"error":"Service Unavailable"}`, retryAfter: "7", after: 7 * time.Second,
+			details: answered503},
+		"other reason": {body: `{"error":"Service Unavailable","reason":"vpc_read_failed"}`,
+			details: "authority: vpc_read_failed"},
+		"unsafe reason": {body: `{"reason":"VPC tenant/prod"}`, details: answered503},
+		"no body":       {details: answered503},
+		"pending, Retry-After": {body: pending, retryAfter: "7", pending: true, after: 7 * time.Second,
+			details: pendingDetails},
+		"pending, no Retry-After": {body: pending, pending: true, after: minReleaseWait,
+			details: pendingDetails},
 		"pending, HTTP-date retry": {body: pending, retryAfter: "Wed, 21 Oct 2026 07:28:00 GMT",
-			pending: true, after: minReleaseWait},
-		"pending, Retry-After too long": {body: pending, retryAfter: "86400", pending: true, after: maxReleaseWait},
-		"pending, Retry-After zero":     {body: pending, retryAfter: "0", pending: true, after: minReleaseWait},
+			pending: true, after: minReleaseWait, details: pendingDetails},
+		"pending, Retry-After too long": {body: pending, retryAfter: "86400", pending: true, after: maxReleaseWait,
+			details: pendingDetails},
+		"pending, Retry-After zero": {body: pending, retryAfter: "0", pending: true, after: minReleaseWait,
+			details: pendingDetails},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := tlsClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -208,11 +222,15 @@ func TestClientOtherUnavailable(t *testing.T) {
 			if got := errors.Is(err, connectip.ErrReleasePending); got != tc.pending {
 				t.Fatalf("Authorize = %v, pending release %v, want %v", err, got, tc.pending)
 			}
-			if !tc.pending {
-				return
+			if c, ok := errors.AsType[*connectip.CauseError](err); !ok || c.Details != tc.details {
+				t.Errorf("Authorize = %v, want cause %q", err, tc.details)
 			}
-			if retry, ok := errors.AsType[*connectip.RetryAfterError](err); !ok || retry.After != tc.after {
-				t.Fatalf("Authorize = %#v, want a RetryAfterError of %v", err, tc.after)
+			var after time.Duration
+			if retry, ok := errors.AsType[*connectip.RetryAfterError](err); ok {
+				after = retry.After
+			}
+			if after != tc.after {
+				t.Fatalf("Authorize = %#v, Retry-After %v, want %v", err, after, tc.after)
 			}
 		})
 	}
@@ -239,4 +257,38 @@ func tlsClient(t *testing.T, h http.Handler, token string) *Client {
 		t.Fatal(err)
 	}
 	return &Client{URL: ts.URL, TokenFile: tokenFile, CAFile: caFile, Timeout: 5 * time.Second}
+}
+
+// TestClientRefusalReason passes the authority's reason for a 401 or 403 on
+// to the client while keeping the error the provider maps to the status.
+func TestClientRefusalReason(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status  int
+		body    string
+		want    error
+		details string
+	}{
+		"unauthenticated": {http.StatusUnauthorized, `{"error":"Unauthorized","reason":"unauthenticated"}`,
+			connectip.ErrUnauthenticated, "authority: unauthenticated"},
+		"forbidden": {http.StatusForbidden, `{"error":"Forbidden","reason":"forbidden"}`,
+			connectip.ErrForbidden, "authority: forbidden"},
+		"forbidden, no reason": {http.StatusForbidden, ``, connectip.ErrForbidden, "authority answered 403"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := tlsClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}), testPodA)
+			_, err := c.Authorize(t.Context(), "credential", "vpc")
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("Authorize = %v, want %v", err, tc.want)
+			}
+			if c, ok := errors.AsType[*connectip.CauseError](err); !ok || c.Details != tc.details {
+				t.Errorf("Authorize = %v, want cause %q", err, tc.details)
+			}
+			if _, ok := errors.AsType[*connectip.RetryAfterError](err); ok {
+				t.Errorf("Authorize = %v carries a Retry-After", err)
+			}
+		})
+	}
 }

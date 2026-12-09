@@ -125,6 +125,13 @@ func TestAdmissionLimit(t *testing.T) {
 	if rsp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", rsp.StatusCode)
 	}
+	const wantStatus = `galactic-connectip; error=connection_limit_reached; details="too many admissions in progress"`
+	if got := rsp.Header.Get("Proxy-Status"); got != wantStatus {
+		t.Errorf("Proxy-Status = %q, want %q", got, wantStatus)
+	}
+	if got := rsp.Header.Get("Retry-After"); got != "1" {
+		t.Errorf("Retry-After = %q, want 1", got)
+	}
 	if n := adm.calls.Load(); n != 1 {
 		t.Fatalf("Admit ran %d times, want 1", n)
 	}
