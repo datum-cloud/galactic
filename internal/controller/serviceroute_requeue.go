@@ -6,6 +6,7 @@ package controller
 
 import (
 	"context"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -13,6 +14,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/priorityqueue"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -25,6 +27,54 @@ import (
 
 // requestQueue is the controller's work queue.
 type requestQueue = workqueue.TypedRateLimitingInterface[reconcile.Request]
+
+// resyncPriority is the queue priority of work that no event aims at one
+// policy: the periodic recheck of every programmed policy, and the requeue of
+// every policy that a policy or routing dependency change fans out to. An
+// event that targets a policy, such as its own spec change or a change to one
+// of its consumers, adds it at the default priority, which is higher. The
+// queue then reconciles that policy next instead of in its old place behind
+// every other policy, so a new consumer's route does not wait a whole pass.
+const resyncPriority = handler.LowPriority
+
+// defaultPriority is the queue priority of every other requeue, including
+// error and held-consumer retries (withDefaultPriority, retryHeld).
+const defaultPriority = 0
+
+// resyncResult requeues a policy after d at resyncPriority.
+func resyncResult(d time.Duration) ctrl.Result {
+	return ctrl.Result{RequeueAfter: d, Priority: new(resyncPriority)}
+}
+
+// fanOutAtResyncPriority enqueues the requests fn maps an event to at
+// resyncPriority. It is for mappers that return every policy.
+func fanOutAtResyncPriority(fn handler.MapFunc) handler.EventHandler {
+	enqueue := func(ctx context.Context, q requestQueue, obj client.Object) {
+		requests := fn(ctx, obj)
+		if pq, ok := q.(priorityqueue.PriorityQueue[reconcile.Request]); ok {
+			pq.AddWithOpts(priorityqueue.AddOpts{Priority: new(resyncPriority)}, requests...)
+			return
+		}
+		for _, req := range requests {
+			q.Add(req)
+		}
+	}
+	return handler.Funcs{
+		CreateFunc: func(ctx context.Context, e event.CreateEvent, q requestQueue) {
+			enqueue(ctx, q, e.Object)
+		},
+		// Only the new object is mapped; the mappers this wraps ignore it.
+		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q requestQueue) {
+			enqueue(ctx, q, e.ObjectNew)
+		},
+		DeleteFunc: func(ctx context.Context, e event.DeleteEvent, q requestQueue) {
+			enqueue(ctx, q, e.Object)
+		},
+		GenericFunc: func(ctx context.Context, e event.GenericEvent, q requestQueue) {
+			enqueue(ctx, q, e.Object)
+		},
+	}
+}
 
 // The service route controller has one worker, and every reconcile reads every
 // attachment. Requeueing every policy for each attachment, endpoint or VPC
