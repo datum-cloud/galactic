@@ -1,6 +1,9 @@
-# The tailnet coordination server. Two replicas; the one holding the
-# tailnet-control Lease serves and is ready, the other waits, so the
-# Service sends every client to the leader.
+# The tailnet coordination server. Only the replica holding the
+# tailnet-control Lease serves and reports ready, so a second replica
+# would never become available: the Deployment would stay short of its
+# replica count, and a surged pod could never turn ready while the old
+# one holds the Lease. One replica, updated with no surge, so the old
+# pod stops and releases the Lease before the new one starts.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -9,7 +12,15 @@ metadata:
   labels:
     app.kubernetes.io/name: tailnet-control
 spec:
-  replicas: 2
+  replicas: 1
+  # RollingUpdate with no surge behaves as Recreate for one replica. Recreate
+  # itself is rejected on a Deployment first applied without a strategy:
+  # server-side apply keeps the defaulted rollingUpdate, which Recreate forbids.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: tailnet-control
