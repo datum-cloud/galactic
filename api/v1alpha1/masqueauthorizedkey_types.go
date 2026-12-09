@@ -127,9 +127,10 @@ type MASQUEAuthorizedKeyStatus struct {
 	// authority writes it within about a second of an admission, retirement
 	// or change of instance or transport, renews its heartbeat at most every
 	// 30 s, and removes it at its next sweep once LastHeartbeatTime is more
-	// than 90 s (MASQUEAuthorizedKeySessionTTL) in the past. A reader treats a session past that TTL as disconnected.
-	// Writing it changes only this field: the authority's other status
-	// fields are written separately and keep their values.
+	// than 90 s (MASQUEAuthorizedKeySessionTTL) in the past. A reader treats
+	// a session past that TTL as disconnected. Writing it changes only this
+	// field: the authority's other status fields are written separately and
+	// keep their values.
 	// +optional
 	Session *MASQUEAuthorizedKeySession `json:"session,omitempty"`
 	// Prefix is the IPv6 /96 the key has on the endpoint in the VPC: the
