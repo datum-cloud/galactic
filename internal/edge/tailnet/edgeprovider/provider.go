@@ -720,12 +720,15 @@ func (p *Provider) claimShard(ctx context.Context, a *attachment, shard netip.Pr
 	if r.Spec.ProviderRef.Name != p.cfg.Provider || r.Spec.VPCUID != a.vpcUID || r.Spec.Prefix != shard.String() {
 		return false, fmt.Errorf("route %s names another provider, VPC or prefix", r.Name)
 	}
-	if err := provider.Claim(ctx, p.cfg.Client, &r, a.name, p.cfg.Pod.UID, l); err != nil {
-		return false, err
-	}
+	// Recorded before the write: a write cut by cancellation may still have
+	// been stored, and shutdown releases only what is recorded. Releasing a
+	// route this instance does not hold is a no-op.
 	p.mu.Lock()
 	a.claimed[shard] = true
 	p.mu.Unlock()
+	if err := provider.Claim(ctx, p.cfg.Client, &r, a.name, p.cfg.Pod.UID, l); err != nil {
+		return false, err
+	}
 	return accepted(&r, a.name, l), nil
 }
 
