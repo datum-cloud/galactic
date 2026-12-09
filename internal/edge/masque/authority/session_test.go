@@ -245,6 +245,87 @@ func TestSweepClearsStaleSessions(t *testing.T) {
 	}
 }
 
+// duringPatch returns interceptor funcs that run *hook, when set, before
+// each status patch.
+func duringPatch(hook *func()) interceptor.Funcs {
+	return interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch,
+			opts ...client.SubResourcePatchOption) error {
+			if *hook != nil {
+				(*hook)()
+			}
+			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
+	}
+}
+
+// TestHeartbeatDuringWrite checks a heartbeat recorded while its session
+// is being written neither changes the write nor counts as written.
+func TestHeartbeatDuringWrite(t *testing.T) {
+	var hook func()
+	e := newSessionEnv(t, duringPatch(&hook))
+	e.a.startSession(sessionKeyUID, session{instance: instanceA, transport: transportH3})
+	e.flush()
+	written := sessionStart.Add(sessionHeartbeatWrite)
+	e.now = written
+	e.a.heartbeat(sessionKeyUID, session{instance: instanceA})
+	hook = func() {
+		hook = nil
+		e.now = written.Add(5 * time.Second)
+		e.a.heartbeat(sessionKeyUID, session{instance: instanceA})
+	}
+	e.flush()
+	if s := e.read().Status.Session; !s.LastHeartbeatTime.Equal(new(at(written))) {
+		t.Fatalf("written heartbeat = %v, want %v", s.LastHeartbeatTime, written)
+	}
+	t.Run("recorded", func(t *testing.T) {
+		got := e.a.sessionTable().entries[sessionKeyUID]
+		if !got.written.Equal(written) {
+			t.Fatalf("recorded written heartbeat = %v, want %v, the one patched", got.written, written)
+		}
+	})
+}
+
+// TestRetireDuringWrite checks a retirement recorded while its session's
+// start is being written stays due, so the next flush removes the session.
+func TestRetireDuringWrite(t *testing.T) {
+	var hook func()
+	e := newSessionEnv(t, duringPatch(&hook))
+	e.a.startSession(sessionKeyUID, session{instance: instanceA, transport: transportH3})
+	hook = func() {
+		hook = nil
+		e.a.endSession(sessionKeyUID, session{instance: instanceA})
+	}
+	e.flush()
+	if e.read().Status.Session == nil {
+		t.Fatal("the start was not written")
+	}
+	e.flush()
+	if s := e.read().Status.Session; s != nil {
+		t.Fatalf("session after the retirement's flush = %+v, want none", s)
+	}
+}
+
+// TestConcurrentHeartbeats runs renewals while sessions are written, for
+// the race detector.
+func TestConcurrentHeartbeats(t *testing.T) {
+	e := newSessionEnv(t, interceptor.Funcs{})
+	e.a.Now = time.Now
+	e.a.startSession(sessionKeyUID, session{instance: instanceA, transport: transportH3})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 200 {
+			e.a.heartbeat(sessionKeyUID, session{instance: instanceA, transport: transportH3})
+		}
+	}()
+	for range 20 {
+		e.a.startSession(sessionKeyUID, session{instance: instanceA, transport: transportH3})
+		e.flush()
+	}
+	<-done
+}
+
 // TestSessionWritesRateLimited checks a flush writes no faster than its
 // limiter admits, urgent changes first, and leaves the rest due.
 func TestSessionWritesRateLimited(t *testing.T) {

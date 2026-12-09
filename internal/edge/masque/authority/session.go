@@ -219,7 +219,11 @@ func (a *Authority) flushSessions(ctx context.Context) {
 	var due []pendingSession
 	for owner, e := range t.entries {
 		if e.due() {
-			due = append(due, pendingSession{owner: owner, entry: *e})
+			// The decisions change e.want under t.mu while the write
+			// reads this copy without it.
+			c := *e
+			c.want = e.want.DeepCopy()
+			due = append(due, pendingSession{owner: owner, entry: c})
 		}
 	}
 	t.mu.Unlock()
