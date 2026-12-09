@@ -3,6 +3,13 @@
 # overlay sets one IPv6 and one IPv4 address from the cell's gateway VIP
 # prefixes (galactic-controller --edge-listener-vip-prefixes). The gateway
 # health check probes TCP 8443 on each listener attachment.
+#
+# Affinity is ClientIP, not the default ClientIPAndProtocol, so a client's
+# HTTP/3 and HTTP/2 connections reach the same provider instance. A client
+# that falls back from one to the other, or returns to HTTP/3 afterwards,
+# then renews the session it had. Under ClientIPAndProtocol the two can land
+# on different instances, and the second refuses the client with 503 until
+# the first instance's address allocation is released.
 apiVersion: galactic.datumapis.com/v1alpha1
 kind: EdgeListener
 metadata:
@@ -24,5 +31,5 @@ spec:
     - protocol: tcp
       port: 443
       backendPort: 8443
-  sessionAffinity: ClientIPAndProtocol
+  sessionAffinity: ClientIP
   failurePolicy: FailClosed
