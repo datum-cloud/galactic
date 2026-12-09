@@ -167,6 +167,7 @@ func serve(parent context.Context, namespace string, o *serveOptions) error {
 	metricsSrv := newMetricsServer(o.metricsListen)
 	go (&endpoints.FenceController{Client: c, Namespace: namespace, Provider: o.provider}).Run(ctx)
 	go a.RunSweeps(ctx, o.sweep)
+	go a.RunSessions(ctx, authority.SessionFlushInterval)
 	go (&authority.AuthorizedKeyController{Client: c, Namespace: namespace, Provider: o.provider, Cell: o.cell,
 		Log: slog.Default()}).Run(ctx, authorizedKeyInterval)
 	errc := make(chan error, 2)

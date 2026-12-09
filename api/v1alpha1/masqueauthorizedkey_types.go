@@ -88,10 +88,11 @@ type MASQUEAuthorizedKeyTrafficPolicy struct {
 }
 
 // MASQUEAuthorizedKeySessionTTL is how long after its LastHeartbeatTime a
-// MASQUEAuthorizedKeySession still counts as connected. The authority
-// renews the heartbeat each time the provider refreshes the session's
-// grant, every 5 s, so the TTL spans three missed refreshes.
-const MASQUEAuthorizedKeySessionTTL = 15 * time.Second
+// MASQUEAuthorizedKeySession still counts as connected. The provider
+// refreshes the session's grant every 5 s, and the authority writes the
+// renewed heartbeat once the written one is 30 s old, so the TTL spans
+// three missed writes.
+const MASQUEAuthorizedKeySessionTTL = 90 * time.Second
 
 // MASQUEAuthorizedKeySession is the key's forwarding session on its
 // endpoint. A key has at most one: a new session replaces the previous one.
@@ -112,20 +113,21 @@ type MASQUEAuthorizedKeySession struct {
 	// the status was cleared while the session was still open.
 	// +optional
 	Since *metav1.Time `json:"since,omitempty"`
-	// LastHeartbeatTime is when the authority last renewed the session's
-	// grant. A session whose LastHeartbeatTime is more than 15 s
-	// (MASQUEAuthorizedKeySessionTTL) in the past is disconnected, whether
-	// or not the authority has removed it yet.
+	// LastHeartbeatTime is when the authority renewed the session's grant.
+	// The authority rewrites it at most every 30 s, so it may lag the last
+	// renewal by that much. A session whose LastHeartbeatTime is more than
+	// 90 s (MASQUEAuthorizedKeySessionTTL) in the past is disconnected,
+	// whether or not the authority has removed it yet.
 	LastHeartbeatTime metav1.Time `json:"lastHeartbeatTime"`
 }
 
 // MASQUEAuthorizedKeyStatus reports the key's grant.
 type MASQUEAuthorizedKeyStatus struct {
 	// Session is the key's live forwarding session, if any. The grant
-	// authority writes it on each admission and grant renewal, and removes
-	// it when the provider retires the session or, at its next sweep, once
-	// LastHeartbeatTime is more than 15 s (MASQUEAuthorizedKeySessionTTL) in
-	// the past. A reader treats a session past that TTL as disconnected.
+	// authority writes it within about a second of an admission, retirement
+	// or change of instance or transport, renews its heartbeat at most every
+	// 30 s, and removes it at its next sweep once LastHeartbeatTime is more
+	// than 90 s (MASQUEAuthorizedKeySessionTTL) in the past. A reader treats a session past that TTL as disconnected.
 	// Writing it changes only this field: the authority's other status
 	// fields are written separately and keep their values.
 	// +optional
