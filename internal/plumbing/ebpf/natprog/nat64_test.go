@@ -250,7 +250,7 @@ func TestNat64Forward_CopiesInnerTrafficClassToTOS(t *testing.T) {
 		{name: "AF11", tc: 0x28},
 		{name: "EF", tc: 0xB8},
 		{name: "CS6", tc: 0xC0},
-		{name: "AF11 with ECT(0)", tc: 0x2A},
+		{name: "AF11 with ECN capable", tc: 0x2A},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -265,7 +265,7 @@ func TestNat64Forward_CopiesInnerTrafficClassToTOS(t *testing.T) {
 
 			pkt := buildEncappedUDPPacket(t, sidWithArgument(shardSID, 0x123),
 				netip.MustParseAddr("fc00:3:4::a1b2"), netip.MustParseAddr("fd20:60::5"),
-				synthesize(nat64Prefix, netip.MustParseAddr("198.51.100.7")), []byte("tos"))
+				synthesize(nat64Prefix, netip.MustParseAddr("1.1.1.1")), []byte("tos"))
 			setTrafficClass(pkt, ethLen, outerTC)
 			setTrafficClass(pkt, ethLen+ip6Len, tc.tc)
 

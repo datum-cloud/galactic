@@ -250,10 +250,9 @@ func setInnerHopLimit(pkt []byte, hopLimit uint8) []byte {
 // nibble of the first byte and the high nibble of the second.
 //
 // No checksum covers the IPv6 Traffic Class, so nothing has to be recomputed.
-func setTrafficClass(pkt []byte, off int, tc uint8) []byte {
+func setTrafficClass(pkt []byte, off int, tc uint8) {
 	pkt[off] = pkt[off]&0xF0 | tc>>4
 	pkt[off+1] = tc<<4 | pkt[off+1]&0x0F
-	return pkt
 }
 
 // TestNatIngress_UnclaimedTrafficPassesThrough covers the common case:
