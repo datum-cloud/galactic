@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -83,6 +84,7 @@ func (controller *Controller) Sync(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	previous := controller.prepared.Load()
 	prepared := &preparation{epoch: controller.transportEpoch.Load(), endpoints: map[string]endpointVersion{}}
 	ready := controller.Ready == nil || controller.Ready()
 	completed := false
@@ -93,6 +95,7 @@ func (controller *Controller) Sync(ctx context.Context) error {
 	}()
 	var endpoints galacticv1alpha1.MASQUEEndpointList
 	if err := controller.Client.List(ctx, &endpoints, client.InNamespace(controller.Namespace)); err != nil {
+		completed = controller.keeps(previous, prepared.epoch, nil, ready, []error{err})
 		return err
 	}
 	seen := map[string]bool{}
@@ -133,8 +136,31 @@ func (controller *Controller) Sync(ctx context.Context) error {
 		prepared.checked = time.Now()
 		controller.prepared.Store(prepared)
 		completed = true
+	} else if len(failures) > 0 {
+		completed = controller.keeps(previous, prepared.epoch, prepared.endpoints, ready, failures)
 	}
 	return errors.Join(failures...)
+}
+
+// keeps reports whether a synchronization pass that failed should leave the
+// previous preparation in place. It does when the pass failed only on API
+// timeouts, every endpoint applied, the transport is ready and unchanged,
+// and the endpoints it listed, if it listed any, are those the previous
+// preparation recorded. The previous preparation then ages out through
+// MaxStaleness instead of clearing readiness at once.
+func (controller *Controller) keeps(previous *preparation, epoch uint64, observed map[string]endpointVersion,
+	ready bool, failures []error) bool {
+	if previous == nil || previous.epoch != epoch || epoch != controller.transportEpoch.Load() ||
+		!ready || controller.Ready != nil && !controller.Ready() ||
+		observed != nil && !maps.Equal(observed, previous.endpoints) {
+		return false
+	}
+	for _, err := range failures {
+		if !transient(err) {
+			return false
+		}
+	}
+	return true
 }
 
 func (controller *Controller) Invalidate() {
@@ -153,7 +179,25 @@ func (controller *Controller) Prepared() bool {
 			return false
 		}
 	}
-	return controller.prepared.Load() == prepared && prepared.epoch == controller.transportEpoch.Load()
+	return controller.current(prepared) && prepared.epoch == controller.transportEpoch.Load()
+}
+
+// current reports whether prepared is still the latest preparation, or was
+// replaced only by a later synchronization of the same transport epoch that
+// saw the same endpoint versions. A routine Sync stores a new preparation
+// every pass, and that must not fail a check that started against the
+// previous one.
+func (controller *Controller) current(prepared *preparation) bool {
+	latest := controller.prepared.Load()
+	return latest == prepared || latest != nil && latest.epoch == prepared.epoch &&
+		maps.Equal(latest.endpoints, prepared.endpoints)
+}
+
+// transient reports whether err is a timeout or throttling of an API call,
+// which says nothing about the endpoints themselves.
+func transient(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || apierrors.IsTimeout(err) ||
+		apierrors.IsServerTimeout(err) || apierrors.IsTooManyRequests(err) || apierrors.IsServiceUnavailable(err)
 }
 
 func (controller *Controller) Prepare(ctx context.Context) error {
@@ -181,7 +225,7 @@ func (controller *Controller) Prepare(ctx context.Context) error {
 			return errors.New("endpoint certificate is not installed or is stale")
 		}
 	}
-	if count != len(prepared.endpoints) || controller.prepared.Load() != prepared ||
+	if count != len(prepared.endpoints) || !controller.current(prepared) ||
 		prepared.epoch != controller.transportEpoch.Load() || controller.Ready != nil && !controller.Ready() {
 		return errors.New("endpoint synchronization changed before listener publication")
 	}
