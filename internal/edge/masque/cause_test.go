@@ -144,6 +144,11 @@ func TestWithCauseBusyAndShutdown(t *testing.T) {
 	if details != "another session of this connector is being prepared" || after != retryBusy {
 		t.Errorf("busy cause = %q, %v", details, after)
 	}
+	// A sub-call's own deadline is not the preparation running out.
+	details, _ = cause(t, a.withCause(admitAttachmentFailed, fmt.Errorf("%w: %w", unavailable, context.DeadlineExceeded)))
+	if details != "edge attachment refused" {
+		t.Errorf("sub-call deadline cause = %q", details)
+	}
 	a.cancelStop()
 	details, after = cause(t, a.withCause(admitAttachmentFailed, fmt.Errorf("%w: %w", unavailable, context.Canceled)))
 	if details != "provider shutting down" || after != retrySoon {
@@ -151,5 +156,46 @@ func TestWithCauseBusyAndShutdown(t *testing.T) {
 	}
 	if !errors.Is(a.withCause(admitBusy, unavailable), ErrUnavailable) {
 		t.Error("the cause hides ErrUnavailable")
+	}
+}
+
+// TestPreparationFailed tells a client that went away, including one whose
+// own deadline passed, from a preparation that ran out of time, and leaves
+// any other error alone, so the cause and the metric agree.
+func TestPreparationFailed(t *testing.T) {
+	live := context.Background()
+	gone, cancel := context.WithCancel(live)
+	cancel()
+	late, cancelLate := context.WithDeadline(live, time.Now().Add(-time.Second))
+	defer cancelLate()
+	failed := errors.New("failed")
+	for _, tc := range []struct {
+		name         string
+		caller, prep context.Context
+		want         error
+		prepOutcome  string
+	}{
+		{"client cancelled", gone, gone, errClientGone, prepCancelled},
+		{"client deadline", late, late, errClientGone, prepCancelled},
+		{"preparation timed out", live, late, errPreparationTimedOut, prepTimedOut},
+		{"other", live, live, nil, prepFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := preparationFailed(tc.caller, tc.prep, failed)
+			if !errors.Is(err, failed) {
+				t.Fatalf("preparationFailed = %v, lost the error", err)
+			}
+			if tc.want != nil && !errors.Is(err, tc.want) {
+				t.Fatalf("preparationFailed = %v, want %v", err, tc.want)
+			}
+			if tc.want == nil && err != failed {
+				t.Fatalf("preparationFailed = %v, want it unchanged", err)
+			}
+			before := preparations(t, tc.prepOutcome)
+			observePreparation(time.Now(), err)
+			if got := preparations(t, tc.prepOutcome) - before; got != 1 {
+				t.Errorf("%s preparations rose by %d, want 1", tc.prepOutcome, got)
+			}
+		})
 	}
 }

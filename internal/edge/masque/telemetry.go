@@ -72,17 +72,18 @@ const (
 )
 
 // observePreparation records a preparation that began at start and ended
-// with err. caller is the request's context, before the preparation bound.
-func observePreparation(start time.Time, caller context.Context, err error) {
+// with err, as preparationFailed marked it.
+func observePreparation(start time.Time, err error) {
 	outcome := prepFailed
 	switch {
 	case err == nil:
 		outcome = prepReady
-	case caller.Err() != nil:
+	case errors.Is(err, errClientGone):
 		outcome = prepCancelled
-	case errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(err, errPreparationTimedOut):
 		outcome = prepTimedOut
 	case errors.Is(err, context.Canceled):
+		// Shutdown stopped it.
 		outcome = prepCancelled
 	}
 	preparationSeconds.WithLabelValues(outcome).Observe(time.Since(start).Seconds())

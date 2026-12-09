@@ -448,14 +448,18 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 	prepStart := time.Now()
 	att, err := a.acquireAttachment(ctx, &g)
 	if err != nil {
-		observePreparation(prepStart, caller, err)
+		err = preparationFailed(caller, ctx, err)
+		observePreparation(prepStart, err)
 		if errors.Is(caller.Err(), context.Canceled) {
 			return nil, admitCancelled, fmt.Errorf("%w: connector %s: %w", ErrUnavailable, g.Connector, err)
 		}
 		return nil, admitAttachmentFailed, fmt.Errorf("%w: connector %s: %w", ErrUnavailable, g.Connector, err)
 	}
 	rt, err := a.acquireRoute(ctx, &g, att)
-	observePreparation(prepStart, caller, err)
+	if err != nil {
+		err = preparationFailed(caller, ctx, err)
+	}
+	observePreparation(prepStart, err)
 	if err != nil {
 		a.releaseAttachment(att)
 		outcome := admitRouteFailed
@@ -481,6 +485,31 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 	return l, admitAdmitted, nil
 }
 
+// Causes of a failed preparation that preparationFailed adds.
+var (
+	// errClientGone is a client that went away, or whose own deadline
+	// passed, during preparation.
+	errClientGone = errors.New("the client went away during preparation")
+	// errPreparationTimedOut is a preparation that ran out of
+	// Config.Prepare.
+	errPreparationTimedOut = errors.New("preparation timed out")
+)
+
+// preparationFailed marks err, from a preparation bounded by ctx for a
+// request whose context is caller, as errClientGone or
+// errPreparationTimedOut when either ended it, so the client's cause and
+// the preparation metric agree. An error of a sub-call's own deadline is
+// neither.
+func preparationFailed(caller, ctx context.Context, err error) error {
+	switch {
+	case caller.Err() != nil:
+		return fmt.Errorf("%w: %w", errClientGone, err)
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return fmt.Errorf("%w: %w", errPreparationTimedOut, err)
+	}
+	return err
+}
+
 // Retry-After of the refusals Admit expects to clear on their own.
 const (
 	// retrySoon is a refusal that clears within moments, such as a
@@ -496,7 +525,6 @@ const (
 // Authorizer named, such as the authority's reason, is kept. No detail
 // names the connector, VPC or attachment.
 func (a *Adapter) withCause(outcome string, err error) error {
-	timedOut := errors.Is(err, context.DeadlineExceeded)
 	stopping := a.stop.Err() != nil
 	switch outcome {
 	case admitUnauthenticated:
@@ -519,9 +547,11 @@ func (a *Adapter) withCause(outcome string, err error) error {
 		return connectip.WithCause(err, "request cancelled", 0)
 	case admitAttachmentFailed, admitRouteFailed:
 		switch {
+		case errors.Is(err, errClientGone):
+			return connectip.WithCause(err, "request cancelled", 0)
 		case stopping:
 			return connectip.WithCause(err, "provider shutting down", retrySoon)
-		case timedOut:
+		case errors.Is(err, errPreparationTimedOut):
 			return connectip.WithCause(err, "edge path still being prepared", retrySoon)
 		case outcome == admitRouteFailed:
 			return connectip.WithCause(err, "connector route unavailable", retrySoon)
