@@ -149,6 +149,11 @@ type Authority struct {
 	MaxSkew time.Duration
 	Now     func() time.Time
 	Log     *slog.Logger
+
+	// sessions holds the key sessions the decisions recorded, which
+	// RunSessions writes. It is set on first use, and a copy of the
+	// Authority made after that shares it.
+	sessions *sessionTable
 }
 
 func (a *Authority) now() time.Time {
@@ -244,7 +249,7 @@ func (a *Authority) caller(id admission.Identity) error {
 func (a *Authority) Authorize(ctx context.Context, id admission.Identity, req AuthorizeRequest) (Grant, error) {
 	g, err := a.authorize(ctx, id, req)
 	if err == nil {
-		a.startSession(ctx, g.owner, sessionOf(ctx, id))
+		a.startSession(g.owner, sessionOf(ctx, id))
 	}
 	return g, err
 }
@@ -685,7 +690,7 @@ func (a *Authority) Refresh(ctx context.Context, id admission.Identity, auth str
 	ref ServiceRef) (Grant, error) {
 	g, err := a.refresh(ctx, id, auth, revision, ref)
 	if err == nil {
-		a.heartbeat(ctx, g.owner, sessionOf(ctx, id))
+		a.heartbeat(g.owner, sessionOf(ctx, id))
 	}
 	return g, err
 }
@@ -878,7 +883,7 @@ func (a *Authority) Retire(ctx context.Context, id admission.Identity, auth stri
 		return err
 	}
 	if r, _, err := readRecord(ctx, a.Client, a.Namespace, s.Labels[LabelConnector]); err == nil {
-		a.endSession(ctx, r.Owner, sessionOf(ctx, id))
+		a.endSession(r.Owner, sessionOf(ctx, id))
 	}
 	return nil
 }

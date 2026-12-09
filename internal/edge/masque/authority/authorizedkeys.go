@@ -634,7 +634,10 @@ func (c *AuthorizedKeyController) write(ctx context.Context, r, existing *Record
 	return nil
 }
 
-// report writes out into key's status when it changed.
+// report writes out into key's status when it changed. The merge patch
+// holds only the fields it changed and no resourceVersion, so a session the
+// authority wrote since key was listed neither conflicts with it nor is
+// overwritten.
 func (c *AuthorizedKeyController) report(ctx context.Context, key *galacticv1alpha1.MASQUEAuthorizedKey,
 	out keyOutcome) error {
 	status := *key.Status.DeepCopy()
@@ -651,8 +654,9 @@ func (c *AuthorizedKeyController) report(ctx context.Context, key *galacticv1alp
 	if equality.Semantic.DeepEqual(status, key.Status) {
 		return nil
 	}
+	base := key.DeepCopy()
 	key.Status = status
-	return c.Client.Status().Update(ctx, key)
+	return c.Client.Status().Patch(ctx, key, client.MergeFrom(base))
 }
 
 // parseRoutes parses masked IPv6 prefixes, as a record holds them.

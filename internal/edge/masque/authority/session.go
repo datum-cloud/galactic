@@ -5,12 +5,15 @@
 package authority
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
+	"golang.org/x/time/rate"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -28,20 +31,28 @@ const (
 	transportH2 = "h2"
 )
 
+const (
+	// SessionFlushInterval is how often RunSessions writes the sessions
+	// the decisions recorded.
+	SessionFlushInterval = time.Second
+	// sessionHeartbeatWrite is the least age of a written heartbeat before
+	// a renewal rewrites it. MASQUEAuthorizedKeySessionTTL spans three of
+	// them.
+	sessionHeartbeatWrite = 30 * time.Second
+	// sessionWriteRate and sessionWriteBurst bound the session writes per
+	// second, whatever the number of sessions.
+	sessionWriteRate  = 20
+	sessionWriteBurst = 50
+)
+
 type keySession = galacticv1alpha1.MASQUEAuthorizedKeySession
 
 // sessionChange returns the session to write in place of the current one,
 // which it may modify, or nil to remove it.
 type sessionChange func(cur *keySession) *keySession
 
-// keyNames maps namespace/UID of a MASQUEAuthorizedKey to its name, so a
-// session write reads the key it names without listing the namespace. It is
-// shared by the process's authorities, which are copied by value, and an
-// entry is only a hint: key checks the UID it reads.
-var keyNames sync.Map
-
 // session is a key's session as a decision sees it: the EdgeInstance of the
-// calling pod and, for an admission, the request's transport.
+// calling pod and the request's transport.
 type session struct {
 	instance, transport string
 }
@@ -50,40 +61,213 @@ func sessionOf(ctx context.Context, id admission.Identity) session {
 	return session{instance: provider.InstanceName(id.PodUID), transport: transportFrom(ctx)}
 }
 
+// sessionEntry is the session the decisions recorded for one key, which
+// RunSessions has yet to write or keeps renewing.
+type sessionEntry struct {
+	// want is the session to write, or nil once instance ended retired
+	// it.
+	want  *keySession
+	ended string
+	// urgent marks a change other than a heartbeat, written on the next
+	// pass. seq counts those changes, so a write that raced one leaves it
+	// urgent.
+	urgent bool
+	seq    uint64
+	// written is the heartbeat last written.
+	written time.Time
+}
+
+// due reports whether e is written on a pass at now.
+func (e *sessionEntry) due() bool {
+	return e.urgent || (e.want != nil && e.want.LastHeartbeatTime.Sub(e.written) >= sessionHeartbeatWrite)
+}
+
+// change merges e into the stored session. A session of the same instance
+// keeps the start and transport the store holds when e does not know them.
+func (e *sessionEntry) change(cur *keySession) *keySession {
+	if e.want == nil {
+		if cur != nil && cur.Instance == e.ended {
+			return nil
+		}
+		return cur
+	}
+	next := e.want.DeepCopy()
+	if cur != nil && cur.Instance == next.Instance {
+		if next.Since == nil {
+			next.Since = cur.Since
+		}
+		if next.Transport == "" {
+			next.Transport = cur.Transport
+		}
+	}
+	return next
+}
+
+// sessionTable holds the sessions the decisions recorded, by owner UID, and
+// the names of the keys they belong to, by namespace/UID. The decisions
+// write only here: RunSessions writes the statuses.
+type sessionTable struct {
+	mu      sync.Mutex
+	entries map[string]*sessionEntry
+	names   map[string]string
+	limiter *rate.Limiter
+}
+
+// sessionTablesMu guards setting Authority.sessions.
+var sessionTablesMu sync.Mutex
+
+func (a *Authority) sessionTable() *sessionTable {
+	sessionTablesMu.Lock()
+	defer sessionTablesMu.Unlock()
+	if a.sessions == nil {
+		a.sessions = &sessionTable{entries: map[string]*sessionEntry{}, names: map[string]string{},
+			limiter: rate.NewLimiter(sessionWriteRate, sessionWriteBurst)}
+	}
+	return a.sessions
+}
+
+// record applies update to owner's entry, creating it, unless owner is
+// empty: a credential-bound grant has no key.
+func (a *Authority) record(owner string, update func(e *sessionEntry)) {
+	if owner == "" {
+		return
+	}
+	t := a.sessionTable()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e := t.entries[owner]
+	if e == nil {
+		e = &sessionEntry{}
+		t.entries[owner] = e
+	}
+	update(e)
+}
+
+func (a *Authority) heartbeatNow() metav1.Time {
+	return metav1.NewTime(a.now().UTC().Truncate(time.Second))
+}
+
 // startSession records that the key owner of a grant was just admitted by
 // the calling pod. It replaces any earlier session, which the admission
 // superseded.
-func (a *Authority) startSession(ctx context.Context, owner string, s session) {
-	now := metav1.NewTime(a.now().UTC().Truncate(time.Second))
-	a.writeSession(ctx, owner, "start", func(*keySession) *keySession {
-		return &keySession{Instance: s.instance, Transport: s.transport,
-			Since: &now, LastHeartbeatTime: now}
+func (a *Authority) startSession(owner string, s session) {
+	now := a.heartbeatNow()
+	a.record(owner, func(e *sessionEntry) {
+		e.want = &keySession{Instance: s.instance, Transport: s.transport, Since: &now, LastHeartbeatTime: now}
+		e.urgent, e.seq = true, e.seq+1
 	})
 }
 
 // heartbeat renews the session of owner after the calling pod renewed its
-// grant. A session of another instance, or none, is replaced by one without
-// a start or transport, which the renewal does not know.
-func (a *Authority) heartbeat(ctx context.Context, owner string, s session) {
-	now := metav1.NewTime(a.now().UTC().Truncate(time.Second))
-	a.writeSession(ctx, owner, "heartbeat", func(cur *keySession) *keySession {
-		if cur == nil || cur.Instance != s.instance {
-			cur = &keySession{Instance: s.instance}
+// grant. A session of another instance, or none, is replaced by one with
+// the renewal's transport and no start, which the renewal does not know.
+// Only a replacement is urgent: a renewed heartbeat is written once the
+// written one is sessionHeartbeatWrite old.
+func (a *Authority) heartbeat(owner string, s session) {
+	now := a.heartbeatNow()
+	a.record(owner, func(e *sessionEntry) {
+		if e.want == nil || e.want.Instance != s.instance {
+			e.want = &keySession{Instance: s.instance, Transport: s.transport}
+			e.urgent, e.seq = true, e.seq+1
+		} else if e.want.Transport == "" && s.transport != "" {
+			e.want.Transport = s.transport
+			e.urgent, e.seq = true, e.seq+1
 		}
-		cur.LastHeartbeatTime = now
-		return cur
+		e.want.LastHeartbeatTime = now
 	})
 }
 
 // endSession removes owner's session once the calling pod retired it, unless
 // the session now belongs to another instance.
-func (a *Authority) endSession(ctx context.Context, owner string, s session) {
-	a.writeSession(ctx, owner, "end", func(cur *keySession) *keySession {
-		if cur != nil && cur.Instance == s.instance {
-			return nil
+func (a *Authority) endSession(owner string, s session) {
+	a.record(owner, func(e *sessionEntry) {
+		if e.want != nil && e.want.Instance != s.instance {
+			return
 		}
-		return cur
+		e.want, e.ended = nil, s.instance
+		e.urgent, e.seq = true, e.seq+1
 	})
+}
+
+// RunSessions writes the recorded sessions every interval until ctx ends.
+func (a *Authority) RunSessions(ctx context.Context, interval time.Duration) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		a.flushSessions(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// pendingSession is a due entry as a pass writes it.
+type pendingSession struct {
+	owner string
+	entry sessionEntry
+}
+
+// flushSessions writes every due session once, paced by the table's
+// limiter: urgent changes first, then the oldest written heartbeat. It
+// stops when ctx ends or the limiter cannot admit a write before ctx's
+// deadline. A failed write is logged and stays due.
+func (a *Authority) flushSessions(ctx context.Context) {
+	t := a.sessionTable()
+	t.mu.Lock()
+	var due []pendingSession
+	for owner, e := range t.entries {
+		if e.due() {
+			// The decisions change e.want under t.mu while the write
+			// reads this copy without it.
+			c := *e
+			c.want = e.want.DeepCopy()
+			due = append(due, pendingSession{owner: owner, entry: c})
+		}
+	}
+	t.mu.Unlock()
+	slices.SortFunc(due, func(x, y pendingSession) int {
+		if x.entry.urgent != y.entry.urgent {
+			if x.entry.urgent {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(x.entry.written.Compare(y.entry.written), cmp.Compare(x.owner, y.owner))
+	})
+	for _, p := range due {
+		if err := t.limiter.Wait(ctx); err != nil {
+			return
+		}
+		key, err := a.key(ctx, p.owner)
+		if err == nil && key != nil {
+			err = a.patchSession(ctx, key, p.entry.change)
+		}
+		if err != nil {
+			a.log().Warn("could not write an authorized key's session", "owner", p.owner, "error", err)
+			continue
+		}
+		t.mu.Lock()
+		e := t.entries[p.owner]
+		switch {
+		case e == nil:
+		case key == nil:
+			// The key is gone, and with it the session.
+			delete(t.entries, p.owner)
+		case e.seq == p.entry.seq:
+			e.urgent = false
+			if e.want == nil {
+				delete(t.entries, p.owner)
+			}
+			fallthrough
+		default:
+			if p.entry.want != nil {
+				e.written = p.entry.want.LastHeartbeatTime.Time
+			}
+		}
+		t.mu.Unlock()
+	}
 }
 
 // stale reports whether s's heartbeat is more than the session TTL before
@@ -94,17 +278,27 @@ func stale(s *keySession, now time.Time) bool {
 
 // sweepSessions removes every session of the namespace's keys whose
 // heartbeat is older than the session TTL. Removing a stale session is
-// right whoever wrote it, so the keys of every endpoint are swept.
+// right whoever wrote it, so the keys of every endpoint are swept. It also
+// forgets the recorded sessions whose heartbeat is stale and the names of
+// keys that are gone.
 func (a *Authority) sweepSessions(ctx context.Context) error {
 	var keys galacticv1alpha1.MASQUEAuthorizedKeyList
 	if err := a.Client.List(ctx, &keys, client.InNamespace(a.Namespace)); err != nil {
 		return fmt.Errorf("list authorized keys: %w", err)
 	}
 	now := a.now()
+	a.rememberKeys(keys.Items)
+	t := a.sessionTable()
+	t.mu.Lock()
+	for owner, e := range t.entries {
+		if e.want != nil && !e.urgent && stale(e.want, now) {
+			delete(t.entries, owner)
+		}
+	}
+	t.mu.Unlock()
 	var errs []error
 	for i := range keys.Items {
 		key := &keys.Items[i]
-		keyNames.Store(a.Namespace+"/"+string(key.UID), key.Name)
 		if !stale(key.Status.Session, now) {
 			continue
 		}
@@ -122,22 +316,17 @@ func (a *Authority) sweepSessions(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// writeSession sets owner's session to what change returns for the current
-// one. owner is empty for a credential-bound grant, which has no key. The
-// session is status only: a failure to write it is logged and never fails
-// the decision that wrote it.
-func (a *Authority) writeSession(ctx context.Context, owner, op string,
-	change sessionChange) {
-	if owner == "" {
-		return
+// rememberKeys replaces the remembered key names with those of keys, the
+// namespace's full list.
+func (a *Authority) rememberKeys(keys []galacticv1alpha1.MASQUEAuthorizedKey) {
+	names := make(map[string]string, len(keys))
+	for i := range keys {
+		names[string(keys[i].UID)] = keys[i].Name
 	}
-	key, err := a.key(ctx, owner)
-	if err == nil && key != nil {
-		err = a.patchSession(ctx, key, change)
-	}
-	if err != nil {
-		a.log().Warn("could not write an authorized key's session", "owner", owner, "op", op, "error", err)
-	}
+	t := a.sessionTable()
+	t.mu.Lock()
+	t.names = names
+	t.mu.Unlock()
 }
 
 // patchSession writes change's session into key's status with a merge patch
@@ -173,29 +362,31 @@ func (a *Authority) patchSession(ctx context.Context, key *galacticv1alpha1.MASQ
 // or nil when there is none. A key's name never changes, so names are
 // remembered by UID and the namespace is listed only for an unknown UID.
 func (a *Authority) key(ctx context.Context, owner string) (*galacticv1alpha1.MASQUEAuthorizedKey, error) {
-	if name, ok := keyNames.Load(a.Namespace + "/" + owner); ok {
+	t := a.sessionTable()
+	t.mu.Lock()
+	name, ok := t.names[owner]
+	t.mu.Unlock()
+	if ok {
 		var key galacticv1alpha1.MASQUEAuthorizedKey
-		err := a.Client.Get(ctx, client.ObjectKey{Namespace: a.Namespace, Name: name.(string)}, &key)
+		err := a.Client.Get(ctx, client.ObjectKey{Namespace: a.Namespace, Name: name}, &key)
 		switch {
 		case err == nil && string(key.UID) == owner:
 			return &key, nil
 		case err != nil && !apierrors.IsNotFound(err):
 			return nil, err
 		}
-		keyNames.Delete(a.Namespace + "/" + owner)
 	}
 	var keys galacticv1alpha1.MASQUEAuthorizedKeyList
 	if err := a.Client.List(ctx, &keys, client.InNamespace(a.Namespace)); err != nil {
 		return nil, err
 	}
-	var found *galacticv1alpha1.MASQUEAuthorizedKey
+	a.rememberKeys(keys.Items)
 	for i := range keys.Items {
-		keyNames.Store(a.Namespace+"/"+string(keys.Items[i].UID), keys.Items[i].Name)
 		if string(keys.Items[i].UID) == owner {
-			found = &keys.Items[i]
+			return &keys.Items[i], nil
 		}
 	}
-	return found, nil
+	return nil, nil
 }
 
 // transportFrom returns the transport the provider reported for the call in

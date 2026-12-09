@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/time/rate"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -81,13 +82,42 @@ func (e *sessionEnv) wantGrantStatus(key *galacticv1alpha1.MASQUEAuthorizedKey) 
 
 func at(t time.Time) metav1.Time { return metav1.NewTime(t) }
 
+// flush writes the sessions the authority recorded.
+func (e *sessionEnv) flush() {
+	e.a.flushSessions(context.Background())
+}
+
+// addKey creates another reported key named name with UID uid.
+func (e *sessionEnv) addKey(name, uid string) {
+	e.t.Helper()
+	key := authorizedKey(name, uid, publicHex(vectorKey()))
+	if err := e.c.Create(context.Background(), key); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// countPatches returns interceptor funcs that count status patches in n.
+func countPatches(n *int) interceptor.Funcs {
+	return interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch,
+			opts ...client.SubResourcePatchOption) error {
+			*n++
+			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
+	}
+}
+
 // TestSessionLifecycle covers a session from admission to retirement: it
-// shows the instance, transport and start, renews its heartbeat, and never
-// changes the grant status beside it.
+// shows the instance, transport and start, renews its heartbeat once the
+// written one is sessionHeartbeatWrite old, and never changes the grant
+// status beside it.
 func TestSessionLifecycle(t *testing.T) {
 	e := newSessionEnv(t, interceptor.Funcs{})
-	ctx := context.Background()
-	e.a.startSession(ctx, sessionKeyUID, session{instance: instanceA, transport: transportH3})
+	e.a.startSession(sessionKeyUID, session{instance: instanceA, transport: transportH3})
+	if e.read().Status.Session != nil {
+		t.Fatal("an admission wrote the session before the flush")
+	}
+	e.flush()
 	got := e.read()
 	want := &galacticv1alpha1.MASQUEAuthorizedKeySession{Instance: instanceA, Transport: transportH3,
 		Since: new(at(sessionStart)), LastHeartbeatTime: at(sessionStart)}
@@ -98,8 +128,9 @@ func TestSessionLifecycle(t *testing.T) {
 	}
 	e.wantGrantStatus(got)
 
-	e.now = sessionStart.Add(5 * time.Second)
-	e.a.heartbeat(ctx, sessionKeyUID, session{instance: instanceA})
+	e.now = sessionStart.Add(sessionHeartbeatWrite)
+	e.a.heartbeat(sessionKeyUID, session{instance: instanceA})
+	e.flush()
 	got = e.read()
 	if s := got.Status.Session; s.Transport != transportH3 || !s.Since.Equal(new(at(sessionStart))) ||
 		!s.LastHeartbeatTime.Equal(new(at(e.now))) {
@@ -108,44 +139,91 @@ func TestSessionLifecycle(t *testing.T) {
 	e.wantGrantStatus(got)
 
 	// A retirement by an instance that no longer holds the session keeps it.
-	e.a.endSession(ctx, sessionKeyUID, session{instance: instanceB})
+	e.a.endSession(sessionKeyUID, session{instance: instanceB})
+	e.flush()
 	if got = e.read(); got.Status.Session == nil || got.Status.Session.Instance != instanceA {
 		t.Fatalf("another instance's retirement changed the session: %+v", got.Status.Session)
 	}
-	e.a.endSession(ctx, sessionKeyUID, session{instance: instanceA})
+	e.a.endSession(sessionKeyUID, session{instance: instanceA})
+	e.flush()
 	if got = e.read(); got.Status.Session != nil {
 		t.Fatalf("session after retirement = %+v, want none", got.Status.Session)
 	}
 	e.wantGrantStatus(got)
+	if n := len(e.a.sessionTable().entries); n != 0 {
+		t.Fatalf("%d sessions still recorded after the retirement was written", n)
+	}
+}
+
+// TestHeartbeatsCoalesce is the regression test for #1691: renewals every
+// 5 s write the session once per sessionHeartbeatWrite, not once each.
+func TestHeartbeatsCoalesce(t *testing.T) {
+	patches := 0
+	e := newSessionEnv(t, countPatches(&patches))
+	e.a.startSession(sessionKeyUID, session{instance: instanceA, transport: transportH3})
+	e.flush()
+	for range 2 * sessionHeartbeatWrite / (5 * time.Second) {
+		e.now = e.now.Add(5 * time.Second)
+		e.a.heartbeat(sessionKeyUID, session{instance: instanceA, transport: transportH3})
+		e.flush()
+	}
+	if want := 3; patches != want {
+		t.Fatalf("%d status patches for an admission and %v of renewals, want %d",
+			patches, 2*sessionHeartbeatWrite, want)
+	}
+	if s := e.read().Status.Session; !s.LastHeartbeatTime.Equal(new(at(e.now))) {
+		t.Fatalf("heartbeat = %v, want %v", s.LastHeartbeatTime, e.now)
+	}
 }
 
 // TestSessionReplaced covers a new session of the key on another instance
 // and a heartbeat the authority sees without the admission.
 func TestSessionReplaced(t *testing.T) {
 	e := newSessionEnv(t, interceptor.Funcs{})
-	ctx := context.Background()
-	e.a.startSession(ctx, sessionKeyUID, session{instance: instanceA, transport: transportH3})
+	e.a.startSession(sessionKeyUID, session{instance: instanceA, transport: transportH3})
+	e.flush()
 	e.now = sessionStart.Add(time.Minute)
-	e.a.startSession(ctx, sessionKeyUID, session{instance: instanceB, transport: transportH2})
+	e.a.startSession(sessionKeyUID, session{instance: instanceB, transport: transportH2})
+	e.flush()
 	if s := e.read().Status.Session; s.Instance != instanceB || s.Transport != transportH2 ||
 		!s.Since.Equal(new(at(e.now))) {
 		t.Fatalf("session after a new admission = %+v, want instance %s over h2 since %v", s, instanceB, e.now)
 	}
 	// A heartbeat of an instance the status does not name replaces the
-	// session with one whose start and transport are unknown.
-	e.a.heartbeat(ctx, sessionKeyUID, session{instance: instanceA})
-	if s := e.read().Status.Session; s.Instance != instanceA || s.Transport != "" || s.Since != nil {
+	// session at once, with the renewal's transport and an unknown start.
+	e.a.heartbeat(sessionKeyUID, session{instance: instanceA, transport: transportH3})
+	e.flush()
+	if s := e.read().Status.Session; s.Instance != instanceA || s.Transport != transportH3 || s.Since != nil {
 		t.Fatalf("session after another instance's heartbeat = %+v", s)
+	}
+}
+
+// TestSessionAfterRestart covers an authority that sees a session's
+// heartbeat without its admission, as after a restart: it keeps the start
+// and transport the status holds.
+func TestSessionAfterRestart(t *testing.T) {
+	e := newSessionEnv(t, interceptor.Funcs{})
+	e.a.startSession(sessionKeyUID, session{instance: instanceA, transport: transportH2})
+	e.flush()
+	e.a = &Authority{Client: e.c, Namespace: testNS, Provider: testProvider, Cell: testCell,
+		Now: func() time.Time { return e.now }}
+	e.now = sessionStart.Add(5 * time.Second)
+	e.a.heartbeat(sessionKeyUID, session{instance: instanceA})
+	e.flush()
+	if s := e.read().Status.Session; s.Transport != transportH2 || !s.Since.Equal(new(at(sessionStart))) ||
+		!s.LastHeartbeatTime.Equal(new(at(e.now))) {
+		t.Fatalf("session after a restarted authority's heartbeat = %+v", s)
 	}
 }
 
 // TestSweepClearsStaleSessions covers the TTL: a session is kept while its
 // heartbeat is at most MASQUEAuthorizedKeySessionTTL old and removed once
-// it is older.
+// it is older, with the authority's record of it.
 func TestSweepClearsStaleSessions(t *testing.T) {
 	e := newSessionEnv(t, interceptor.Funcs{})
 	ctx := context.Background()
-	e.a.startSession(ctx, sessionKeyUID, session{instance: instanceA, transport: transportH2})
+	e.a.startSession(sessionKeyUID, session{instance: instanceA, transport: transportH2})
+	e.flush()
 	e.now = sessionStart.Add(galacticv1alpha1.MASQUEAuthorizedKeySessionTTL)
 	if err := e.a.Sweep(ctx); err != nil {
 		t.Fatal(err)
@@ -162,6 +240,146 @@ func TestSweepClearsStaleSessions(t *testing.T) {
 		t.Fatalf("session past its TTL = %+v, want none", got.Status.Session)
 	}
 	e.wantGrantStatus(got)
+	if n := len(e.a.sessionTable().entries); n != 0 {
+		t.Fatalf("%d stale sessions still recorded", n)
+	}
+}
+
+// duringPatch returns interceptor funcs that run *hook, when set, before
+// each status patch.
+func duringPatch(hook *func()) interceptor.Funcs {
+	return interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch,
+			opts ...client.SubResourcePatchOption) error {
+			if *hook != nil {
+				(*hook)()
+			}
+			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
+	}
+}
+
+// TestHeartbeatDuringWrite checks a heartbeat recorded while its session
+// is being written neither changes the write nor counts as written.
+func TestHeartbeatDuringWrite(t *testing.T) {
+	var hook func()
+	e := newSessionEnv(t, duringPatch(&hook))
+	e.a.startSession(sessionKeyUID, session{instance: instanceA, transport: transportH3})
+	e.flush()
+	written := sessionStart.Add(sessionHeartbeatWrite)
+	e.now = written
+	e.a.heartbeat(sessionKeyUID, session{instance: instanceA})
+	hook = func() {
+		hook = nil
+		e.now = written.Add(5 * time.Second)
+		e.a.heartbeat(sessionKeyUID, session{instance: instanceA})
+	}
+	e.flush()
+	if s := e.read().Status.Session; !s.LastHeartbeatTime.Equal(new(at(written))) {
+		t.Fatalf("written heartbeat = %v, want %v", s.LastHeartbeatTime, written)
+	}
+	t.Run("recorded", func(t *testing.T) {
+		got := e.a.sessionTable().entries[sessionKeyUID]
+		if !got.written.Equal(written) {
+			t.Fatalf("recorded written heartbeat = %v, want %v, the one patched", got.written, written)
+		}
+	})
+}
+
+// TestRetireDuringWrite checks a retirement recorded while its session's
+// start is being written stays due, so the next flush removes the session.
+func TestRetireDuringWrite(t *testing.T) {
+	var hook func()
+	e := newSessionEnv(t, duringPatch(&hook))
+	e.a.startSession(sessionKeyUID, session{instance: instanceA, transport: transportH3})
+	hook = func() {
+		hook = nil
+		e.a.endSession(sessionKeyUID, session{instance: instanceA})
+	}
+	e.flush()
+	if e.read().Status.Session == nil {
+		t.Fatal("the start was not written")
+	}
+	e.flush()
+	if s := e.read().Status.Session; s != nil {
+		t.Fatalf("session after the retirement's flush = %+v, want none", s)
+	}
+}
+
+// TestConcurrentHeartbeats runs renewals while sessions are written, for
+// the race detector.
+func TestConcurrentHeartbeats(t *testing.T) {
+	e := newSessionEnv(t, interceptor.Funcs{})
+	e.a.Now = time.Now
+	e.a.startSession(sessionKeyUID, session{instance: instanceA, transport: transportH3})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 200 {
+			e.a.heartbeat(sessionKeyUID, session{instance: instanceA, transport: transportH3})
+		}
+	}()
+	for range 20 {
+		e.a.startSession(sessionKeyUID, session{instance: instanceA, transport: transportH3})
+		e.flush()
+	}
+	<-done
+}
+
+// TestSessionWritesRateLimited checks a flush writes no faster than its
+// limiter admits, urgent changes first, and leaves the rest due.
+func TestSessionWritesRateLimited(t *testing.T) {
+	patches := 0
+	e := newSessionEnv(t, countPatches(&patches))
+	const second, third = "eeeeeeee-0000-4000-8000-000000000002", "eeeeeeee-0000-4000-8000-000000000003"
+	e.addKey("second-key", second)
+	e.addKey("third-key", third)
+	e.a.sessionTable().limiter = rate.NewLimiter(rate.Every(time.Hour), 2)
+	for _, uid := range []string{sessionKeyUID, second, third} {
+		e.a.startSession(uid, session{instance: instanceA})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	e.a.flushSessions(ctx)
+	if patches != 2 {
+		t.Fatalf("%d status patches, want the limiter's burst of 2", patches)
+	}
+	due := 0
+	for _, entry := range e.a.sessionTable().entries {
+		if entry.due() {
+			due++
+		}
+	}
+	if due != 1 {
+		t.Fatalf("%d sessions due after the flush, want 1", due)
+	}
+}
+
+// TestKeyNamesForgotten checks the authority forgets a deleted key's name
+// at its next sweep, and its session at the next flush.
+func TestKeyNamesForgotten(t *testing.T) {
+	e := newSessionEnv(t, interceptor.Funcs{})
+	ctx := context.Background()
+	e.a.startSession(sessionKeyUID, session{instance: instanceA})
+	e.flush()
+	if _, ok := e.a.sessionTable().names[sessionKeyUID]; !ok {
+		t.Fatal("the key's name was not remembered")
+	}
+	if err := e.c.Delete(ctx, e.read()); err != nil {
+		t.Fatal(err)
+	}
+	e.now = e.now.Add(sessionHeartbeatWrite)
+	e.a.heartbeat(sessionKeyUID, session{instance: instanceA})
+	e.flush()
+	if n := len(e.a.sessionTable().entries); n != 0 {
+		t.Fatalf("%d sessions recorded for a deleted key", n)
+	}
+	if err := e.a.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := e.a.sessionTable().names[sessionKeyUID]; ok {
+		t.Fatal("the deleted key's name is still remembered")
+	}
 }
 
 // TestSessionPatchHoldsOnlySession checks the session write's patch names
@@ -196,7 +414,8 @@ func TestSessionPatchHoldsOnlySession(t *testing.T) {
 			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
 		},
 	})
-	e.a.startSession(context.Background(), sessionKeyUID, session{instance: instanceA, transport: transportH3})
+	e.a.startSession(sessionKeyUID, session{instance: instanceA, transport: transportH3})
+	e.flush()
 	if len(patches) != 2 {
 		t.Fatalf("patches = %q, want one conflicting and one retried", patches)
 	}
@@ -221,11 +440,11 @@ func TestSessionPatchHoldsOnlySession(t *testing.T) {
 // keeps a session the authority wrote.
 func TestKeyControllerKeepsSession(t *testing.T) {
 	e := newKeyEnv(t)
-	ctx := context.Background()
 	key := authorizedKey("key", "ffffffff-0000-4000-8000-000000000001", publicHex(vectorKey()))
 	e.create(key)
 	a := &Authority{Client: e.c, Namespace: testNS, Provider: testProvider, Cell: testCell}
-	a.startSession(ctx, string(key.UID), session{instance: instanceA, transport: transportH3})
+	a.startSession(string(key.UID), session{instance: instanceA, transport: transportH3})
+	a.flushSessions(context.Background())
 	e.sync()
 	e.wantReason(key, metav1.ConditionTrue, ReasonAuthorized)
 	if s := e.read(key).Status.Session; s == nil || s.Instance != instanceA || s.Transport != transportH3 {
@@ -233,21 +452,37 @@ func TestKeyControllerKeepsSession(t *testing.T) {
 	}
 }
 
+// TestKeyReportAfterSessionWrite is the regression test for the key
+// controller's conflict in #1691: a session written between the
+// controller's read of a key and its report neither fails the report nor
+// is lost.
+func TestKeyReportAfterSessionWrite(t *testing.T) {
+	e := newSessionEnv(t, interceptor.Funcs{})
+	listed := e.read()
+	e.a.startSession(sessionKeyUID, session{instance: instanceA, transport: transportH3})
+	e.flush()
+	kc := &AuthorizedKeyController{Client: e.c, Namespace: testNS, Provider: testProvider, Cell: testCell}
+	out := keyOutcome{report: true, reason: "Disabled", detail: "the key is disabled"}
+	if err := kc.report(context.Background(), listed, out); err != nil {
+		t.Fatalf("report after a session write: %v", err)
+	}
+	got := e.read()
+	ready := meta.FindStatusCondition(got.Status.Conditions, galacticv1alpha1.MASQUEAuthorizedKeyReadyCondition)
+	if ready == nil || ready.Reason != "Disabled" || got.Status.Session == nil ||
+		got.Status.Session.Instance != instanceA {
+		t.Fatalf("status after the report = %+v, want the report and the session", got.Status)
+	}
+}
+
 // TestCredentialGrantWritesNoSession checks a grant with no key writes no
 // status.
 func TestCredentialGrantWritesNoSession(t *testing.T) {
 	writes := 0
-	e := newSessionEnv(t, interceptor.Funcs{
-		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch,
-			opts ...client.SubResourcePatchOption) error {
-			writes++
-			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
-		},
-	})
-	ctx := context.Background()
-	e.a.startSession(ctx, "", session{instance: instanceA})
-	e.a.heartbeat(ctx, "", session{instance: instanceA})
-	e.a.endSession(ctx, "", session{instance: instanceA})
+	e := newSessionEnv(t, countPatches(&writes))
+	e.a.startSession("", session{instance: instanceA})
+	e.a.heartbeat("", session{instance: instanceA})
+	e.a.endSession("", session{instance: instanceA})
+	e.flush()
 	if writes != 0 {
 		t.Fatalf("%d status writes for a grant without a key", writes)
 	}
