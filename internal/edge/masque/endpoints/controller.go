@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -95,40 +96,56 @@ func (controller *Controller) Sync(ctx context.Context) error {
 	}()
 	var endpoints galacticv1alpha1.MASQUEEndpointList
 	if err := controller.Client.List(ctx, &endpoints, client.InNamespace(controller.Namespace)); err != nil {
-		completed = controller.keeps(previous, prepared.epoch, nil, ready, []error{err})
+		completed = controller.keeps(ctx, previous, prepared.epoch, nil, ready, []error{err})
 		return err
 	}
 	seen := map[string]bool{}
 	hostnames := map[string]int{}
 
+	// The pass records every listed endpoint before touching any of them, so
+	// a pass abandoned part way still compares the whole listed set with the
+	// previous preparation.
 	for _, endpoint := range endpoints.Items {
 		hostnames[endpoint.Spec.Hostname]++
+		if endpoint.Spec.Provider == controller.Provider {
+			seen[endpoint.Spec.Hostname] = true
+			prepared.endpoints[endpoint.Name] = endpointVersion{uid: endpoint.UID, spec: endpoint.Spec,
+				deleting: !endpoint.DeletionTimestamp.IsZero()}
+		}
 	}
 	var failures []error
+	// stopped is set once the pass's context has ended or an API call timed
+	// out, was throttled or was cancelled. None of these says anything about
+	// the endpoints not yet reached, so the pass neither removes nor
+	// acknowledges them: their registry entries keep the state of their last
+	// successful check and expire MaxStaleness after it, like the entries of a
+	// pass whose List failed. Disabled and deleting endpoints still leave the
+	// registry, which is the safe direction and needs no API call.
+	stopped := false
 	for _, endpoint := range endpoints.Items {
 		spec := endpoint.Spec
 		if spec.Provider != controller.Provider {
 			continue
 		}
-		seen[spec.Hostname] = true
-		prepared.endpoints[endpoint.Name] = endpointVersion{uid: endpoint.UID, spec: spec,
-			deleting: !endpoint.DeletionTimestamp.IsZero()}
-		applyErr := ValidateSpec(spec)
-		if hostnames[spec.Hostname] > 1 {
-			applyErr = errors.New("duplicate endpoint identity or hostname")
+		if !stopped {
+			if err := ctx.Err(); err != nil {
+				failures, stopped = append(failures, err), true
+			}
 		}
-		if applyErr == nil {
-			applyErr = acceptedFence(ctx, controller.Client, &endpoint)
+		if !stopped {
+			applyErr, reportErr, stop := controller.syncEndpoint(ctx, &endpoint, hostnames[spec.Hostname] > 1)
+			if !stop {
+				if reportErr != nil {
+					failures = append(failures, reportErr)
+				}
+				ready = ready && applyErr == nil
+				continue
+			}
+			failures, stopped = append(failures, applyErr), true
 		}
-		if applyErr != nil || !spec.Enabled || !endpoint.DeletionTimestamp.IsZero() {
+		if !spec.Enabled || !endpoint.DeletionTimestamp.IsZero() {
 			controller.Registry.Remove(spec.Hostname)
-		} else {
-			applyErr = controller.activate(ctx, &endpoint)
 		}
-		if err := controller.report(ctx, &endpoint, applyErr); err != nil {
-			failures = append(failures, err)
-		}
-		ready = ready && applyErr == nil
 	}
 	controller.Registry.removeAbsent(seen)
 	if ready && len(failures) == 0 && prepared.epoch == controller.transportEpoch.Load() &&
@@ -137,19 +154,50 @@ func (controller *Controller) Sync(ctx context.Context) error {
 		controller.prepared.Store(prepared)
 		completed = true
 	} else if len(failures) > 0 {
-		completed = controller.keeps(previous, prepared.epoch, prepared.endpoints, ready, failures)
+		completed = controller.keeps(ctx, previous, prepared.epoch, prepared.endpoints, ready, failures)
 	}
 	return errors.Join(failures...)
 }
 
+// syncEndpoint applies one listed endpoint and acknowledges it. It returns the
+// endpoint's apply error and the acknowledgment's error. When a fence or
+// certificate read fails without evidence about the endpoint, it returns that
+// error with stop set and leaves the endpoint's registry entry and status as
+// they were: activate either keeps the previous entry or replaces it whole.
+func (controller *Controller) syncEndpoint(ctx context.Context, endpoint *galacticv1alpha1.MASQUEEndpoint,
+	duplicate bool) (applyErr, reportErr error, stop bool) {
+	spec := endpoint.Spec
+	applyErr = ValidateSpec(spec)
+	if duplicate {
+		applyErr = errors.New("duplicate endpoint identity or hostname")
+	}
+	if applyErr == nil {
+		if applyErr = acceptedFence(ctx, controller.Client, endpoint); abandoned(applyErr) {
+			return applyErr, nil, true
+		}
+	}
+	if applyErr != nil || !spec.Enabled || !endpoint.DeletionTimestamp.IsZero() {
+		controller.Registry.Remove(spec.Hostname)
+	} else if applyErr = controller.activate(ctx, endpoint); abandoned(applyErr) {
+		return applyErr, nil, true
+	}
+	return applyErr, controller.report(ctx, endpoint, applyErr), false
+}
+
 // keeps reports whether a synchronization pass that failed should leave the
 // previous preparation in place. It does when the pass failed only on API
-// timeouts, every endpoint applied, the transport is ready and unchanged,
-// and the endpoints it listed, if it listed any, are those the previous
-// preparation recorded. The previous preparation then ages out through
-// MaxStaleness instead of clearing readiness at once.
-func (controller *Controller) keeps(previous *preparation, epoch uint64, observed map[string]endpointVersion,
-	ready bool, failures []error) bool {
+// timeouts or throttling, every endpoint it reached applied, the transport is
+// ready and unchanged, and the endpoints it listed, if it listed any, are
+// those the previous preparation recorded. The previous preparation then ages
+// out through MaxStaleness instead of clearing readiness at once, and Prepared
+// still requires each of its enabled endpoints to be applied and fresh. The
+// pass's context counts as a failure once it ended, so a cancelled pass never
+// keeps the previous preparation, whatever error its calls returned.
+func (controller *Controller) keeps(ctx context.Context, previous *preparation, epoch uint64,
+	observed map[string]endpointVersion, ready bool, failures []error) bool {
+	if err := ctx.Err(); err != nil {
+		failures = append(slices.Clip(failures), err)
+	}
 	if previous == nil || previous.epoch != epoch || epoch != controller.transportEpoch.Load() ||
 		!ready || controller.Ready != nil && !controller.Ready() ||
 		observed != nil && !maps.Equal(observed, previous.endpoints) {
@@ -191,6 +239,14 @@ func (controller *Controller) current(prepared *preparation) bool {
 	latest := controller.prepared.Load()
 	return latest == prepared || latest != nil && latest.epoch == prepared.epoch &&
 		maps.Equal(latest.endpoints, prepared.endpoints)
+}
+
+// abandoned reports whether err ends a synchronization pass without evidence
+// about the endpoint: the API call timed out, was throttled or was cancelled.
+// An answer the API server did give, such as a missing or rejected fence,
+// remains evidence even when the pass's context ended right after it.
+func abandoned(err error) bool {
+	return transient(err) || errors.Is(err, context.Canceled)
 }
 
 // transient reports whether err is a timeout or throttling of an API call,
