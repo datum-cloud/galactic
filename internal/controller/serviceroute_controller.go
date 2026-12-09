@@ -96,6 +96,20 @@ func (r *ServiceRoutePolicyReconciler) compile(policy *networkv1alpha1.ServiceRo
 
 const serviceRouteMapResyncInterval = 30 * time.Second
 
+// The periodic map resync is queued at handler.LowPriority. Every programmed
+// policy resyncs, so at the resync's priority they would fill the single
+// worker's queue, and a policy an event queued, such as one gaining a new
+// consumer, would wait behind resyncs that change nothing. An event raises a
+// waiting policy to eventPriority and makes it ready at once. Requeues that
+// move routes, a producer report's expiry and a held consumer's retry, stay at
+// eventPriority.
+const eventPriority = 0
+
+// resync returns the result that rechecks a policy at the map resync interval.
+func resync() ctrl.Result {
+	return ctrl.Result{RequeueAfter: serviceRouteMapResyncInterval, Priority: new(handler.LowPriority)}
+}
+
 // retryHeld rechecks a policy sooner while the programmer holds one of its
 // consumers for an interface that is not ready, backing off from
 // heldInterfaceRetry to serviceRouteMapResyncInterval so a consumer whose
@@ -122,6 +136,7 @@ func (r *ServiceRoutePolicyReconciler) retryHeld(logger logr.Logger, key types.N
 	r.heldBackoff[key] = min(2*wait, serviceRouteMapResyncInterval)
 	if result.RequeueAfter == 0 || result.RequeueAfter > wait {
 		result.RequeueAfter = wait
+		result.Priority = new(eventPriority)
 	}
 	return result
 }
@@ -260,7 +275,7 @@ func (r *ServiceRoutePolicyReconciler) reconcilePolicy(
 		return ctrl.Result{}, joined
 	}
 	if err := r.validateAuthorization(policy); err != nil {
-		return ctrl.Result{RequeueAfter: serviceRouteMapResyncInterval},
+		return resync(),
 			errors.Join(r.removePolicyLocked(req.NamespacedName), r.setAccepted(ctx, policy, metav1.ConditionFalse,
 				"InvalidAuthorization", err.Error()))
 	}
@@ -290,7 +305,7 @@ func (r *ServiceRoutePolicyReconciler) reconcilePolicy(
 		}
 		errs = append(errs, r.setAccepted(ctx, policy, metav1.ConditionFalse, "ConflictingPolicies",
 			"multiple policies claim a translated consumer tuple"))
-		return ctrl.Result{RequeueAfter: serviceRouteMapResyncInterval}, errors.Join(errs...)
+		return resync(), errors.Join(errs...)
 	}
 	intents, err := r.compile(policy, endpoint, all, r.NodeName, r.sidResolver(ctx), vpcIdentity, edge)
 	if err != nil {
@@ -351,17 +366,19 @@ func (r *ServiceRoutePolicyReconciler) reconcilePolicy(
 // map resync interval while it has intents or a frontend, and no later than
 // the next expiry of one of endpoint's producer reports, which can move
 // consumers to another node's producer without any event, including onto a
-// node with no intents yet.
+// node with no intents yet. The resync is queued at low priority and the
+// expiry at eventPriority.
 func serviceRouteRequeue(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *networkv1alpha1.ServiceEndpoint,
 	intents []serviceroute.RouteIntent, now time.Time,
 ) ctrl.Result {
 	requeue := ctrl.Result{}
 	if len(intents) != 0 || policy.Spec.Frontend != nil {
-		requeue.RequeueAfter = serviceRouteMapResyncInterval
+		requeue = resync()
 	}
 	if left, ok := serviceplan.NextProducerReportExpiry(endpoint, now); ok &&
 		(requeue.RequeueAfter == 0 || left < requeue.RequeueAfter) {
 		requeue.RequeueAfter = left
+		requeue.Priority = new(eventPriority)
 	}
 	return requeue
 }
