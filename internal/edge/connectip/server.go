@@ -395,6 +395,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 		return
 	}
 	if !s.startSession() {
+		setRetryAfter(w.Header(), retrySoon)
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeUnavailable, "server is closing", nil)
 		return
 	}
@@ -403,11 +404,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 	// queue work behind them. The global caps come first, so a flood of
 	// credentials spends no digest work.
 	if !tryAcquire(s.active) {
+		setRetryAfter(w.Header(), retrySoon)
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeLimited, "too many sessions", nil)
 		return
 	}
 	defer release(s.active)
 	if !tryAcquire(s.admitting) {
+		setRetryAfter(w.Header(), retrySoon)
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeLimited, "too many admissions in progress", nil)
 		return
 	}
@@ -415,6 +418,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 	lease, admitted, err := s.admit(WithRequestHost(WithRemote(r.Context(), r.RemoteAddr), r.Host), transport,
 		token, vpcName)
 	if !admitted {
+		setRetryAfter(w.Header(), retrySoon)
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeLimited,
 			"too many admissions in progress for one credential", nil)
 		return
@@ -441,6 +445,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 	}
 	select {
 	case <-lease.Done():
+		setRetryAfter(w.Header(), retrySoon)
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeExpired, "admission expired", nil)
 		return
 	default:
@@ -468,6 +473,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 		"claim", info.Claim, "epoch", info.Epoch)
 	sess, err := s.backend.Open(ctx, info)
 	if err != nil {
+		setRetryAfter(w.Header(), retrySoon)
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeBackendUnavailable, "backend unavailable", err)
 		return
 	}
@@ -478,6 +484,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 	}()
 
 	if err := ctx.Err(); err != nil {
+		setRetryAfter(w.Header(), retrySoon)
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeExpired, "admission expired during setup", err)
 		return
 	}
@@ -983,7 +990,7 @@ func answerAddressRequests(ctx context.Context, log *slog.Logger, conn tunnel, a
 // sets Retry-After when it carries a RetryAfterError.
 func admissionStatus(w http.ResponseWriter, err error) (int, string) {
 	if retry, ok := errors.AsType[*RetryAfterError](err); ok {
-		w.Header().Set("Retry-After", FormatRetryAfter(retry.After))
+		setRetryAfter(w.Header(), retry.After)
 	}
 	switch {
 	case errors.Is(err, ErrUnauthenticated):
@@ -998,9 +1005,13 @@ func admissionStatus(w http.ResponseWriter, err error) (int, string) {
 	}
 }
 
-// reject answers r with status and counts it under outcome. reason is the
-// log's free text; err may carry identities and stays out of every metric.
+// reject answers r with status and counts it under outcome. Its
+// Proxy-Status header names the cause: the details of a CauseError in err,
+// or else reason. reason is also the log's free text, so it names no
+// identity; err may carry identities and stays out of every metric and
+// header.
 func (s *Server) reject(w http.ResponseWriter, r *http.Request, status int, outcome, reason string, err error) {
+	setProxyStatus(w.Header(), status, outcome, reason, err)
 	transport := transportOf(r)
 	requestsTotal.WithLabelValues(transport, outcome).Inc()
 	s.log.Info("CONNECT-IP request rejected", "transport", transport, "remote", r.RemoteAddr,

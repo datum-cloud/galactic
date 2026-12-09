@@ -7,7 +7,10 @@
 package masque
 
 import (
+	"context"
+	"errors"
 	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"go.miloapis.com/instrumentation/labels"
@@ -55,6 +58,35 @@ const (
 	// or Shutdown, between preparation and registration.
 	admitChanged = "changed"
 )
+
+// Preparation outcomes, the outcome label of preparationSeconds.
+const (
+	// prepReady is an attachment programmed and route accepted.
+	prepReady = "ready"
+	// prepTimedOut is a preparation that ran out of Config.Prepare.
+	prepTimedOut = "timed_out"
+	// prepFailed is a refusal or any other failure.
+	prepFailed = "failed"
+	// prepCancelled is a client that went away, or Shutdown.
+	prepCancelled = "cancelled"
+)
+
+// observePreparation records a preparation that began at start and ended
+// with err. caller is the request's context, before the preparation bound.
+func observePreparation(start time.Time, caller context.Context, err error) {
+	outcome := prepFailed
+	switch {
+	case err == nil:
+		outcome = prepReady
+	case caller.Err() != nil:
+		outcome = prepCancelled
+	case errors.Is(err, context.DeadlineExceeded):
+		outcome = prepTimedOut
+	case errors.Is(err, context.Canceled):
+		outcome = prepCancelled
+	}
+	preparationSeconds.WithLabelValues(outcome).Observe(time.Since(start).Seconds())
+}
 
 // Request end reasons, the reason label of requestEnds. endReason maps the
 // reason a request ended with to one of them.
@@ -188,6 +220,12 @@ var (
 		Name: "galactic_masque_device_drops_total",
 		Help: "Client packets dropped because the attachment's packet device was full.",
 	})
+	preparationSeconds = metrics.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "galactic_masque_preparation_duration_seconds",
+		Help: "Time an admission spent preparing its attachment and route, by outcome: ready, timed_out, " +
+			"failed or cancelled.",
+		Buckets: []float64{.01, .05, .1, .25, .5, 1, 2, 3, 5, 10, 15, 20, 30, 45},
+	}, []string{labels.Outcome})
 	leaseLosses = metrics.NewCounter(prometheus.CounterOpts{
 		Name: "galactic_masque_lease_losses_total",
 		Help: "Times the provider instance lost its lease, ending every request.",

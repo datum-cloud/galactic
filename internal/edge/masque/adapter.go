@@ -364,7 +364,9 @@ const quiesceTimeout = time.Second
 
 // Admit implements connectip.Admission. It returns the Authorizer's
 // connectip.ErrUnauthenticated or connectip.ErrForbidden, and ErrUnavailable
-// when the grant is valid but the connector cannot forward now.
+// when the grant is valid but the connector cannot forward now. Every error
+// names its cause for the client in a connectip.CauseError, and a temporary
+// cause also says when to retry in a connectip.RetryAfterError.
 //
 // A request of a connector that already has one open replaces it once
 // authorized and prepared: the open request ends, and the new one is
@@ -377,6 +379,7 @@ func (a *Adapter) Admit(ctx context.Context, credential, vpc string) (connectip.
 	l, outcome, err := a.admit(ctx, credential, vpc)
 	admissionsTotal.WithLabelValues(outcome).Inc()
 	if err != nil {
+		err = a.withCause(outcome, err)
 		// The error names the connector but never the credential.
 		// A client's bad credential, and a reconnect waiting on its previous
 		// authorization's release, are routine, so they are logged below Info.
@@ -442,14 +445,17 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 	ctx, cancel := context.WithTimeout(ctx, a.cfg.Prepare)
 	defer cancel()
 	defer context.AfterFunc(a.stop, cancel)()
+	prepStart := time.Now()
 	att, err := a.acquireAttachment(ctx, &g)
 	if err != nil {
+		observePreparation(prepStart, caller, err)
 		if errors.Is(caller.Err(), context.Canceled) {
 			return nil, admitCancelled, fmt.Errorf("%w: connector %s: %w", ErrUnavailable, g.Connector, err)
 		}
 		return nil, admitAttachmentFailed, fmt.Errorf("%w: connector %s: %w", ErrUnavailable, g.Connector, err)
 	}
 	rt, err := a.acquireRoute(ctx, &g, att)
+	observePreparation(prepStart, caller, err)
 	if err != nil {
 		a.releaseAttachment(att)
 		outcome := admitRouteFailed
@@ -473,6 +479,62 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 		return nil, admitChanged, err
 	}
 	return l, admitAdmitted, nil
+}
+
+// Retry-After of the refusals Admit expects to clear on their own.
+const (
+	// retrySoon is a refusal that clears within moments, such as a
+	// preparation that ran out of time while galactic-edge still programs
+	// the attachment.
+	retrySoon = time.Second
+	// retryBusy is a connector whose other request is being prepared.
+	retryBusy = 2 * time.Second
+)
+
+// withCause names the cause of an admission refused with outcome for the
+// client, and says when to retry if the cause is temporary. A cause the
+// Authorizer named, such as the authority's reason, is kept. No detail
+// names the connector, VPC or attachment.
+func (a *Adapter) withCause(outcome string, err error) error {
+	timedOut := errors.Is(err, context.DeadlineExceeded)
+	stopping := a.stop.Err() != nil
+	switch outcome {
+	case admitUnauthenticated:
+		return connectip.WithCause(err, "credential not accepted", 0)
+	case admitForbidden:
+		return connectip.WithCause(err, "access not granted", 0)
+	case admitReleasePending:
+		return connectip.WithCause(err, "previous session still being released", retrySoon)
+	case admitAuthorizerFailed:
+		return connectip.WithCause(err, "authority unavailable", retrySoon)
+	case admitInvalidGrant:
+		return connectip.WithCause(err, "invalid grant", 0)
+	case admitNoLease:
+		return connectip.WithCause(err, "provider instance not ready", retrySoon)
+	case admitShuttingDown:
+		return connectip.WithCause(err, "provider shutting down", retrySoon)
+	case admitBusy:
+		return connectip.WithCause(err, "another session of this connector is being prepared", retryBusy)
+	case admitCancelled:
+		return connectip.WithCause(err, "request cancelled", 0)
+	case admitAttachmentFailed, admitRouteFailed:
+		switch {
+		case stopping:
+			return connectip.WithCause(err, "provider shutting down", retrySoon)
+		case timedOut:
+			return connectip.WithCause(err, "edge path still being prepared", retrySoon)
+		case outcome == admitRouteFailed:
+			return connectip.WithCause(err, "connector route unavailable", retrySoon)
+		}
+		return connectip.WithCause(err, "edge attachment refused", 0)
+	case admitRouteRefused:
+		return connectip.WithCause(err, "connector route refused", 0)
+	case admitReplaceFailed:
+		return connectip.WithCause(err, "previous session did not stop", retrySoon)
+	case admitChanged:
+		return connectip.WithCause(err, "admission interrupted", retrySoon)
+	}
+	return connectip.WithCause(err, "admission refused", 0)
 }
 
 // replace ends the open requests of g's connector and waits, up to

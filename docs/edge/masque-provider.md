@@ -24,6 +24,25 @@ The adapter registers its instance at start and admits nothing until it holds th
 
 Only then does the request get its packet path. The request waits up to 30 seconds for these steps (`Config.Prepare`), including any wait behind another request preparing the same attachment or route, and is answered 503 if they do not complete. It fails at once, also with 503, when core refuses the attachment, the attachment is draining, galactic-edge reports it not programmed with reason `HostVRFMissing` (galactic-edge could not create the VPC's host VRF on this node, and retries within a minute) or `MTUExceedsUnderlay`, its status names another VPC or node or no packet device, the device cannot be opened, or core refuses the route outright (for example `CapabilityNotGranted`, `PrefixNotGranted` or `PrefixConflict`). On a refusal after the device is known, the attachment reports `Ready=False` with reason `DataPlaneFailed`.
 
+Every refusal names its cause for the client in a `Proxy-Status` header ([RFC 9209](https://www.rfc-editor.org/rfc/rfc9209)), and a temporary cause also carries `Retry-After`. For example, a request whose preparation runs out of time gets `Proxy-Status: galactic-connectip; error=destination_unavailable; details="edge path still being prepared"` and `Retry-After: 1`: galactic-edge keeps programming the attachment, and a retry finds it in place. A request refused by the authority gets the authority's reason, such as `details="authority: pending_release"`, with the authority's `Retry-After`. The details never name a connector, VPC, attachment or address. `galactic_masque_preparation_duration_seconds` records how long preparation takes ([MASQUE metrics](../observability/masque.md#provider-adapter)).
+
+| Admission outcome                              | `details`                                                                    | `Retry-After`           |
+| ---------------------------------------------- | ---------------------------------------------------------------------------- | ----------------------- |
+| `unauthenticated`, `forbidden`                 | the authority's reason, or `credential not accepted` or `access not granted` | none                    |
+| `authorizer_failed`                            | the authority's reason, or `authority unavailable`                           | the authority's, or 1 s |
+| `release_pending`                              | `authority: pending_release`                                                 | the authority's         |
+| `no_lease`                                     | `provider instance not ready`                                                | 1 s                     |
+| `shutting_down`                                | `provider shutting down`                                                     | 1 s                     |
+| `busy`                                         | `another session of this connector is being prepared`                        | 2 s                     |
+| `attachment_failed`, `route_failed`, timed out | `edge path still being prepared`                                             | 1 s                     |
+| `attachment_failed`, refused                   | `edge attachment refused`                                                    | none                    |
+| `route_failed`, not timed out                  | `connector route unavailable`                                                | 1 s                     |
+| `route_refused`                                | `connector route refused`                                                    | none                    |
+| `replace_failed`                               | `previous session did not stop`                                              | 1 s                     |
+| `changed`                                      | `admission interrupted`                                                      | 1 s                     |
+
+The CONNECT-IP server's own refusals carry `Proxy-Status` too, naming the cap or check that refused, and a cap or closing server adds `Retry-After: 1`.
+
 Connectors of one service share its attachment and device.
 
 The route is the connector's whole /96, and it is the only route the connector gets. The client numbers addresses and longer subprefixes inside the /96 itself. The device delivers a packet for any address inside the /96 to that connector's request, so no subdivision needs its own route or allocation.
@@ -37,7 +56,7 @@ A connector forwards through at most one request. A new request for a connector 
 3. The adapter waits up to 1 second for the old request to close: its packet I/O stopped, its device registration and any packets queued for it discarded, and its references dropped. Only then is the new request registered and given its packet path.
 4. If the old request does not close within that second, the new request is answered 503 and the adapter retires the connector's grant through `Authorizer.Retire`, so neither request forwards.
 
-A request arriving while another request for the same connector is being admitted is answered 503 and can be retried. Each request carries a new `SessionInfo.ID`. A replaced request's late `Close` releases only its own references and never the claim its successor holds.
+A request arriving while another request for the same connector is being admitted is answered 503 with `Retry-After: 2` and can be retried. Each request carries a new `SessionInfo.ID`. A replaced request's late `Close` releases only its own references and never the claim its successor holds.
 
 A replacement on another provider pod is not done by the adapter. The grant authority retires the old pod's service before granting the new one, and core then moves the route only after the old holder's gate is closed ([MASQUE connector design](../designs/masque/contract.md#cross-instance-replacement-and-stale-cleanup)).
 

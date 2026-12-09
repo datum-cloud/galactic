@@ -73,9 +73,12 @@ type RetireRequest struct {
 // errorBody is the body of a refused or failed call.
 type errorBody struct {
 	Error string `json:"error"`
-	// Reason is ReasonPendingRelease for a refusal that waits on the
-	// release of the connector's previous authorization, and empty
-	// otherwise. Such a refusal also carries Retry-After.
+	// Reason is the refusal's outcome label, such as unauthenticated,
+	// forbidden or vpc_no_fabric_id. It is ReasonPendingRelease for a
+	// refusal that waits on the release of the connector's previous
+	// authorization; such a refusal also carries Retry-After. It never
+	// names a connector, credential or VPC, so the provider passes it on to
+	// its client.
 	Reason string `json:"reason,omitempty"`
 }
 
@@ -163,7 +166,7 @@ func (s *Server) handle(name string,
 		if err != nil {
 			code := status(err)
 			s.log().Info("call refused", "path", r.URL.Path, "status", code, "error", err)
-			body := errorBody{Error: http.StatusText(code)}
+			body := errorBody{Error: http.StatusText(code), Reason: outcome(err)}
 			if retry, ok := errors.AsType[*connectip.RetryAfterError](err); ok {
 				w.Header().Set("Retry-After", connectip.FormatRetryAfter(retry.After))
 			}
