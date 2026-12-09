@@ -178,7 +178,7 @@ func TestH2EnforcesPacketPolicy(t *testing.T) {
 	type count struct{ direction, reason string }
 	want := map[count]float64{}
 	for _, c := range []count{
-		{toVPC, reasonSource}, {toVPC, reasonDestination}, {toVPC, reasonTooLarge}, {toVPC, reasonFragment},
+		{toVPC, reasonSource}, {toVPC, reasonDestination}, {toVPC, reasonTooLarge},
 		{toClient, reasonDestination}, {toClient, reasonHopLimit},
 	} {
 		want[c] = counted(c.direction, c.reason) + 1
@@ -188,7 +188,8 @@ func TestH2EnforcesPacketPolicy(t *testing.T) {
 	outside := netip.MustParseAddr("fd00:b::1")
 	s.sendDatagram(t, echoRequest(t, spoofed, testTarget, 10, 100))
 	s.sendDatagram(t, echoRequest(t, firstClient, outside, 11, 100))
-	s.sendDatagram(t, withExtension(echoRequest(t, firstClient, testTarget, 12, 100), protoFragment, make([]byte, 8)))
+	// A fragment passes on its fixed header alone.
+	s.sendDatagram(t, fragment(echoRequest(t, firstClient, testTarget, 12, 1408), 12, 1232, 1232))
 	// Over maxH2Packet: discarded without ending the request.
 	s.sendDatagram(t, echoRequest(t, firstClient, testTarget, 13, maxH2Packet+8))
 	// A datagram in an unregistered context is ignored.
@@ -219,10 +220,10 @@ func TestH2EnforcesPacketPolicy(t *testing.T) {
 	pkts := sess.packets()
 	ids := make([]int, 0, len(pkts))
 	for _, p := range pkts {
-		ids = append(ids, echoID(t, parseICMPv6(t, p)))
+		ids = append(ids, packetID(t, p))
 	}
-	if !slices.Equal(ids, []int{15, 16}) {
-		t.Fatalf("backend received echo ids %v, want 15 and 16", ids)
+	if !slices.Equal(ids, []int{12, 15, 16}) {
+		t.Fatalf("backend received packet ids %v, want 12, 15 and 16", ids)
 	}
 	for c, n := range want {
 		pollUntil(t, c.direction+"/"+c.reason+" is counted", func() bool { return counted(c.direction, c.reason) == n })
