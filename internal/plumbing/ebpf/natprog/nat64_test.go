@@ -234,6 +234,64 @@ func TestNat64Forward_TranslatesIPv6ToIPv4(t *testing.T) {
 	}
 }
 
+// TestNat64Forward_CopiesInnerTrafficClassToTOS pins RFC 7915 section 5.1 on
+// the forward leg: the IPv4 TOS byte is the tenant's inner IPv6 Traffic Class,
+// DSCP and ECN bits both, and never the outer header's. The outer header here
+// carries CS1 so that reading the wrong header fails every case but one.
+func TestNat64Forward_CopiesInnerTrafficClassToTOS(t *testing.T) {
+	requireRoot(t)
+
+	const outerTC = 0x20 // CS1
+	cases := []struct {
+		name string
+		tc   uint8
+	}{
+		{name: "default", tc: 0x00},
+		{name: "AF11", tc: 0x28},
+		{name: "EF", tc: 0xB8},
+		{name: "CS6", tc: 0xC0},
+		{name: "AF11 with ECT(0)", tc: 0x2A},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := loadObjects(t)
+
+			shardSID := netip.MustParseAddr("fc00:1:2::1")
+			shardPub := netip.MustParseAddr("2001:db8:9999::1")
+			shardPub4 := netip.MustParseAddr("192.0.2.10")
+			if err := objs.ShardConfigTable.Put(uint32(0), nat64ShardConfig(shardSID, shardPub, shardPub4)); err != nil {
+				t.Fatalf("populate shard_config_table: %v", err)
+			}
+
+			pkt := buildEncappedUDPPacket(t, sidWithArgument(shardSID, 0x123),
+				netip.MustParseAddr("fc00:3:4::a1b2"), netip.MustParseAddr("fd20:60::5"),
+				synthesize(nat64Prefix, netip.MustParseAddr("198.51.100.7")), []byte("tos"))
+			setTrafficClass(pkt, ethLen, outerTC)
+			setTrafficClass(pkt, ethLen+ip6Len, tc.tc)
+
+			ret, out, err := objs.NatIngress.Test(pkt)
+			if err != nil {
+				t.Fatalf("program test-run: %v", err)
+			}
+			assertLeftFromDatapath(t, ret)
+			if len(out) < ethLen+ip4Len || binary.BigEndian.Uint16(out[12:14]) != 0x0800 {
+				t.Fatalf("output is not an IPv4 frame: % x", out)
+			}
+
+			ip := out[ethLen : ethLen+ip4Len]
+			if ip[1] != tc.tc {
+				t.Errorf("TOS = %#02x, want %#02x (the inner Traffic Class; the outer carried %#02x)",
+					ip[1], tc.tc, outerTC)
+			}
+			hdr := append([]byte{}, ip...)
+			hdr[10], hdr[11] = 0, 0
+			if got, want := binary.BigEndian.Uint16(ip[10:12]), ipv4HeaderChecksum(hdr); got != want {
+				t.Errorf("IPv4 header checksum = %#04x, want %#04x -- it must cover the TOS written", got, want)
+			}
+		})
+	}
+}
+
 // TestNat64Return_TranslatesIPv4BackAndReencapsulates covers nat64_return: an
 // IPv4 reply must become the IPv6 packet the tenant is expecting -- sourced
 // from the synthesized address it originally sent to, not from anything
