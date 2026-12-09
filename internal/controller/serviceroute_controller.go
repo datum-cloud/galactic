@@ -260,7 +260,7 @@ func (r *ServiceRoutePolicyReconciler) reconcilePolicy(
 		return ctrl.Result{}, joined
 	}
 	if err := r.validateAuthorization(policy); err != nil {
-		return ctrl.Result{RequeueAfter: serviceRouteMapResyncInterval},
+		return resyncResult(serviceRouteMapResyncInterval),
 			errors.Join(r.removePolicyLocked(req.NamespacedName), r.setAccepted(ctx, policy, metav1.ConditionFalse,
 				"InvalidAuthorization", err.Error()))
 	}
@@ -290,7 +290,7 @@ func (r *ServiceRoutePolicyReconciler) reconcilePolicy(
 		}
 		errs = append(errs, r.setAccepted(ctx, policy, metav1.ConditionFalse, "ConflictingPolicies",
 			"multiple policies claim a translated consumer tuple"))
-		return ctrl.Result{RequeueAfter: serviceRouteMapResyncInterval}, errors.Join(errs...)
+		return resyncResult(serviceRouteMapResyncInterval), errors.Join(errs...)
 	}
 	intents, err := r.compile(policy, endpoint, all, r.NodeName, r.sidResolver(ctx), vpcIdentity, edge)
 	if err != nil {
@@ -351,7 +351,7 @@ func (r *ServiceRoutePolicyReconciler) reconcilePolicy(
 // map resync interval while it has intents or a frontend, and no later than
 // the next expiry of one of endpoint's producer reports, which can move
 // consumers to another node's producer without any event, including onto a
-// node with no intents yet.
+// node with no intents yet. The recheck runs at resyncPriority.
 func serviceRouteRequeue(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *networkv1alpha1.ServiceEndpoint,
 	intents []serviceroute.RouteIntent, now time.Time,
 ) ctrl.Result {
@@ -363,7 +363,10 @@ func serviceRouteRequeue(policy *networkv1alpha1.ServiceRoutePolicy, endpoint *n
 		(requeue.RequeueAfter == 0 || left < requeue.RequeueAfter) {
 		requeue.RequeueAfter = left
 	}
-	return requeue
+	if requeue.RequeueAfter == 0 {
+		return requeue
+	}
+	return resyncResult(requeue.RequeueAfter)
 }
 
 func (r *ServiceRoutePolicyReconciler) setAccepted(
@@ -407,7 +410,9 @@ func (r *ServiceRoutePolicyReconciler) SetupWithManager(mgr ctrl.Manager) error 
 		For(&networkv1alpha1.ServiceRoutePolicy{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		// A policy another policy's reconcile moved into or out of conflict.
 		WatchesRawSource(source.Channel(r.requeue, &handler.EnqueueRequestForObject{})).
-		Watches(&networkv1alpha1.ServiceRoutePolicy{}, handler.EnqueueRequestsFromMapFunc(r.policyEventPolicies),
+		// A policy's spec change requeues every policy at resyncPriority; the
+		// For watch above requeues the changed policy itself ahead of them.
+		Watches(&networkv1alpha1.ServiceRoutePolicy{}, fanOutAtResyncPriority(r.policyEventPolicies),
 			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		// A renewal of producer entries that are still current changes no
 		// route; expiry is handled by requeueing.
@@ -427,9 +432,9 @@ func (r *ServiceRoutePolicyReconciler) SetupWithManager(mgr ctrl.Manager) error 
 		// SID. Their status, and the router's config-hash annotation, change
 		// on nearly every BGPRouter reconcile, and each change would requeue
 		// every policy on every node.
-		Watches(&networkv1alpha1.BGPRouter{}, handler.EnqueueRequestsFromMapFunc(r.routingDependencyPolicies),
+		Watches(&networkv1alpha1.BGPRouter{}, fanOutAtResyncPriority(r.routingDependencyPolicies),
 			builder.WithPredicates(routingDependencyChanged)).
-		Watches(&networkv1alpha1.BGPVRFInstance{}, handler.EnqueueRequestsFromMapFunc(r.routingDependencyPolicies),
+		Watches(&networkv1alpha1.BGPVRFInstance{}, fanOutAtResyncPriority(r.routingDependencyPolicies),
 			builder.WithPredicates(routingDependencyChanged))
 	for _, obj := range []client.Object{&edgeapi.EdgeService{}, &edgeapi.EdgeAttachment{}} {
 		kind, err := mgr.GetClient().GroupVersionKindFor(obj)
