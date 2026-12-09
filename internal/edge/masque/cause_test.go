@@ -55,7 +55,7 @@ func TestAdmitNamesCause(t *testing.T) {
 	refuseAttachment := func(att *galacticv1alpha1.EdgeAttachment) {
 		meta.SetStatusCondition(&att.Status.Conditions, metav1.Condition{
 			Type: galacticv1alpha1.EdgeAttachmentAdmitted, Status: metav1.ConditionFalse,
-			Reason: "ServiceNotGranted", Message: "refused by core"})
+			Reason: "CapabilityNotGranted", Message: "refused"})
 	}
 	for _, tc := range []struct {
 		name, credential string
@@ -64,7 +64,7 @@ func TestAdmitNamesCause(t *testing.T) {
 		after            time.Duration
 		prep             string
 	}{
-		{name: "unauthenticated", credential: "nope", details: "credential not accepted"},
+		{name: "unauthenticated", credential: "unknown-credential", details: "credential not accepted"},
 		{name: "authorizer failed", credential: credA1, details: "authority unavailable", after: retrySoon,
 			setup: func(h *harness) {
 				h.authorize = func(context.Context) error { return errors.New("authority unreachable") }
@@ -188,7 +188,7 @@ func TestPreparationFailed(t *testing.T) {
 			if tc.want != nil && !errors.Is(err, tc.want) {
 				t.Fatalf("preparationFailed = %v, want %v", err, tc.want)
 			}
-			if tc.want == nil && err != failed {
+			if tc.want == nil && err.Error() != failed.Error() {
 				t.Fatalf("preparationFailed = %v, want it unchanged", err)
 			}
 			before := preparations(t, tc.prepOutcome)

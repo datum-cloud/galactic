@@ -65,7 +65,8 @@ func TestAdmissionRefusalNamesCause(t *testing.T) {
 func TestProxyStatusFormat(t *testing.T) {
 	for _, tt := range []struct{ errorType, details, want string }{
 		{"", "", "galactic-connectip"},
-		{ProxyErrorLimit, "too many sessions", `galactic-connectip; error=connection_limit_reached; details="too many sessions"`},
+		{ProxyErrorLimit, "too many sessions",
+			`galactic-connectip; error=connection_limit_reached; details="too many sessions"`},
 		{"", `a "quoted" \ value`, `galactic-connectip; details="a \"quoted\" \\ value"`},
 		{"", "tab\there é", `galactic-connectip; details="tab?here ?"`},
 	} {

@@ -179,7 +179,11 @@ func TestClientPendingRelease(t *testing.T) {
 // for a pending release without Retry-After. Every 503 passes the
 // authority's reason and Retry-After on to the client.
 func TestClientOtherUnavailable(t *testing.T) {
-	const pending = `{"reason":"pending_release"}`
+	const (
+		pending        = `{"reason":"pending_release"}`
+		answered503    = "authority answered 503"
+		pendingDetails = "authority: pending_release"
+	)
 	for name, tc := range map[string]struct {
 		body, retryAfter string
 		pending          bool
@@ -187,21 +191,21 @@ func TestClientOtherUnavailable(t *testing.T) {
 		details          string
 	}{
 		"no reason": {body: `{"error":"Service Unavailable"}`, retryAfter: "7", after: 7 * time.Second,
-			details: "authority answered 503"},
+			details: answered503},
 		"other reason": {body: `{"error":"Service Unavailable","reason":"vpc_read_failed"}`,
 			details: "authority: vpc_read_failed"},
-		"unsafe reason": {body: `{"reason":"VPC tenant/prod"}`, details: "authority answered 503"},
-		"no body":       {details: "authority answered 503"},
+		"unsafe reason": {body: `{"reason":"VPC tenant/prod"}`, details: answered503},
+		"no body":       {details: answered503},
 		"pending, Retry-After": {body: pending, retryAfter: "7", pending: true, after: 7 * time.Second,
-			details: "authority: pending_release"},
+			details: pendingDetails},
 		"pending, no Retry-After": {body: pending, pending: true, after: minReleaseWait,
-			details: "authority: pending_release"},
+			details: pendingDetails},
 		"pending, HTTP-date retry": {body: pending, retryAfter: "Wed, 21 Oct 2026 07:28:00 GMT",
-			pending: true, after: minReleaseWait, details: "authority: pending_release"},
+			pending: true, after: minReleaseWait, details: pendingDetails},
 		"pending, Retry-After too long": {body: pending, retryAfter: "86400", pending: true, after: maxReleaseWait,
-			details: "authority: pending_release"},
+			details: pendingDetails},
 		"pending, Retry-After zero": {body: pending, retryAfter: "0", pending: true, after: minReleaseWait,
-			details: "authority: pending_release"},
+			details: pendingDetails},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := tlsClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
