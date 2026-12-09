@@ -171,8 +171,7 @@ func TestSweepClearsStaleSessions(t *testing.T) {
 func TestSessionPatchHoldsOnlySession(t *testing.T) {
 	var patches []string
 	raced := false
-	var e *sessionEnv
-	e = newSessionEnv(t, interceptor.Funcs{
+	e := newSessionEnv(t, interceptor.Funcs{
 		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch,
 			opts ...client.SubResourcePatchOption) error {
 			data, err := patch.Data(obj)
@@ -270,7 +269,7 @@ func TestGrantCarriesOwner(t *testing.T) {
 // a call to the decision, and drops a value the API does not accept.
 func TestServerPassesTransport(t *testing.T) {
 	srv := &Server{Reviewer: staticReviewer{authenticationv1.UserInfo{
-		Username: "system:serviceaccount:edge:masque",
+		Username: providerUser,
 		Extra:    map[string]authenticationv1.ExtraValue{admission.PodUIDExtra: {"pod-a"}},
 	}}}
 	for header, want := range map[string]string{transportH3: transportH3, transportH2: transportH2,
