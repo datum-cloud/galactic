@@ -42,8 +42,6 @@ const (
 	reasonMalformed = "malformed"
 	// reasonIPv4 is an IPv4 packet; only IPv6 is carried.
 	reasonIPv4 = "ipv4_unsupported"
-	// reasonFragment is any packet with a Fragment header, atomic ones too.
-	reasonFragment = "fragment"
 	// reasonExtensionHeaders is a chain longer than the policy walks, or an
 	// extension header it cannot evaluate.
 	reasonExtensionHeaders = "extension_headers"
@@ -125,7 +123,8 @@ func (p *packetPolicy) fromClient(pkt []byte) string {
 // toClient returns why a packet from the gVPC may not reach the client, or
 // "" when it may. A router on the path may send an ICMPv6 error (types 1 to
 // 4) from an address outside the routes, so such an error passes when the
-// packet it quotes went from the client's address to a route.
+// packet it quotes went from the client's address to a route. A fragment
+// never passes that way: a later fragment has no ICMPv6 header to read.
 func (p *packetPolicy) toClient(pkt []byte) string {
 	h, reason := parsePacket(pkt)
 	switch {
@@ -135,7 +134,7 @@ func (p *packetPolicy) toClient(pkt []byte) string {
 		return reasonDestination
 	case p.routed(h.src):
 		return ""
-	case h.proto != protoICMPv6 || h.upper[0] < 1 || h.upper[0] > 4:
+	case h.fragment || h.proto != protoICMPv6 || h.upper[0] < 1 || h.upper[0] > 4:
 		// Only Destination Unreachable, Packet Too Big, Time Exceeded and
 		// Parameter Problem quote the packet that caused them.
 		return reasonSource
@@ -158,13 +157,22 @@ func (p *packetPolicy) toClient(pkt []byte) string {
 type packetHeader struct {
 	src, dst netip.Addr
 	// proto is the upper-layer protocol and upper its header and payload.
+	// A fragment at a non-zero offset has no upper-layer header: its proto
+	// is protoFragment and its upper is nil.
 	proto uint8
 	upper []byte
+	// fragment is set when the packet has a Fragment header.
+	fragment bool
 }
 
 // parsePacket parses a complete IPv6 packet and walks its extension
 // headers to the upper layer. It returns the reason the packet cannot be
 // evaluated, or "".
+//
+// A fragment is evaluated on its fixed header, which holds the addresses the
+// policy checks. The first fragment must still carry the whole header chain
+// (RFC 7112), so a Routing header cannot hide in a later fragment; the
+// receiver discards overlapping fragments (RFC 5722).
 func parsePacket(pkt []byte) (packetHeader, string) {
 	if len(pkt) == 0 {
 		return packetHeader{}, reasonMalformed
@@ -199,7 +207,10 @@ func parsePacket(pkt []byte) (packetHeader, string) {
 				n = (int(pkt[off+1]) + 1) * 8
 			}
 		case protoFragment:
-			return packetHeader{}, reasonFragment
+			if h.fragment || len(pkt)-off < 8 {
+				return packetHeader{}, reasonMalformed
+			}
+			h.fragment, n = true, 8
 		case 135, 139, 140, 253, 254:
 			// Mobility, HIP, Shim6 and experimental headers.
 			return packetHeader{}, reasonExtensionHeaders
@@ -222,6 +233,10 @@ func parsePacket(pkt []byte) (packetHeader, string) {
 		}
 		if next == protoRouting && pkt[off+3] != 0 {
 			return packetHeader{}, reasonRoutingHeader
+		}
+		if next == protoFragment && binary.BigEndian.Uint16(pkt[off+2:off+4])>>3 != 0 {
+			h.proto = protoFragment
+			return h, ""
 		}
 		next, off = pkt[off], off+n
 	}

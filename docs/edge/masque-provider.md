@@ -70,7 +70,8 @@ The CONNECT-IP proxy (`internal/edge/connectip`) checks every packet of a reques
 
 - Only complete IPv6 packets pass. The payload length must match the packet, so jumbograms are refused.
 - The proxy walks at most 8 extension headers and 256 extension header bytes. Hop-by-Hop must come first.
-- Any Fragment header is refused, atomic fragments included, as is a Routing header with segments left, a Mobility, HIP or Shim6 header, or an experimental one.
+- A Routing header with segments left is refused, as is a Mobility, HIP or Shim6 header, or an experimental one.
+- A fragment passes on its fixed header: the source and destination checks below apply to it, and the receiver reassembles it. The first fragment must hold the whole header chain, so a Routing header cannot hide in a later fragment, and a packet with two Fragment headers is `malformed`. A fragment never qualifies for the ICMPv6 error exception toward the client.
 - A packet toward the gVPC must come from the connector's /96, ICMPv6 errors included, and go to an advertised route.
 - A packet toward the client must go to the /96 and come from an advertised route. The one exception is an ICMPv6 error (types 1 to 4), such as Packet Too Big from a gVPC router, that quotes a packet sent from the /96 to a route.
 - The Packet Too Big that connect-ip-go builds for a packet the tunnel cannot carry goes through the same checks as the client's own packets.
@@ -81,7 +82,6 @@ A grant that routes IPv4 is refused with 503, so the proxy never advertises IPv4
 
 - `malformed`
 - `ipv4_unsupported`
-- `fragment`
 - `extension_headers`
 - `routing_header`
 - `source`

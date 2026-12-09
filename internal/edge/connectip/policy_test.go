@@ -54,6 +54,36 @@ func routingHeader(segmentsLeft byte) []byte {
 	return h
 }
 
+// fragment returns the fragment of pkt's payload that starts offset bytes
+// in, a multiple of 8, and holds at most size bytes, behind a Fragment header
+// with identification id. The fragment of a whole payload at offset 0 is
+// atomic.
+func fragment(pkt []byte, id uint32, offset, size int) []byte {
+	payload := pkt[ipv6HeaderLen:]
+	end := min(offset+size, len(payload))
+	hdr := make([]byte, 8)
+	hdr[0] = pkt[6]
+	field := uint16(offset)
+	if end < len(payload) {
+		field |= 1
+	}
+	binary.BigEndian.PutUint16(hdr[2:4], field)
+	binary.BigEndian.PutUint32(hdr[4:8], id)
+	out := append(append(append([]byte(nil), pkt[:ipv6HeaderLen]...), hdr...), payload[offset:end]...)
+	out[6] = protoFragment
+	binary.BigEndian.PutUint16(out[4:6], uint16(len(out)-ipv6HeaderLen))
+	return out
+}
+
+// packetID returns a fragment's identification or an echo's identifier.
+func packetID(t *testing.T, pkt []byte) int {
+	t.Helper()
+	if len(pkt) >= ipv6HeaderLen+8 && pkt[6] == protoFragment {
+		return int(binary.BigEndian.Uint32(pkt[ipv6HeaderLen+4 : ipv6HeaderLen+8]))
+	}
+	return echoID(t, parseICMPv6(t, pkt))
+}
+
 // icmpError returns an ICMPv6 error of type typ from src to dst quoting
 // invoking.
 func icmpError(t *testing.T, typ ipv6.ICMPType, src, dst netip.Addr, invoking []byte) []byte {
@@ -96,6 +126,14 @@ func TestPacketPolicyFromClient(t *testing.T) {
 	// tunnel could not carry: from the client's address to the sender.
 	ptb := icmpError(t, ipv6.ICMPTypePacketTooBig, firstClient, policyTarget,
 		echoRequest(t, policyTarget, firstClient, 2, 1400))
+	// A 1408-byte echo in two fragments, as a host with a 1280-byte MTU
+	// sends it.
+	big := echoRequest(t, firstClient, policyTarget, 7, 1408)
+	atomic := fragment(echo, 1, 0, len(echo))
+	twoFragmentHeaders := withExtension(atomic, protoFragment, make([]byte, 8))
+	shortFragmentHeader := append([]byte(nil), echo[:ipv6HeaderLen]...)
+	shortFragmentHeader[6] = protoFragment
+	shortFragmentHeader = withLength(append(shortFragmentHeader, protoICMPv6, 0, 0, 0))
 
 	for _, tc := range []struct {
 		name string
@@ -120,9 +158,20 @@ func TestPacketPolicyFromClient(t *testing.T) {
 			protoDestOptions, options(8)), reasonMalformed},
 		{"extension header past the packet", truncatedExt, reasonMalformed},
 		{"IPv4", ipv4Packet(), reasonIPv4},
-		{"atomic fragment", withExtension(echo, protoFragment, make([]byte, 8)), reasonFragment},
-		{"fragment behind another header", withExtension(withExtension(echo, protoFragment, make([]byte, 8)),
-			protoDestOptions, options(8)), reasonFragment},
+		{"atomic fragment", atomic, ""},
+		{"fragment behind another header", withExtension(atomic, protoDestOptions, options(8)), ""},
+		{"first fragment", fragment(big, 2, 0, 1232), ""},
+		{"later fragment", fragment(big, 2, 1232, 1232), ""},
+		{"later fragment from outside the /96", fragment(echoRequest(t, router, policyTarget, 8, 1408), 3,
+			1232, 1232), reasonSource},
+		{"later fragment to outside the routes", fragment(echoRequest(t, firstClient, router, 9, 1408), 4,
+			1232, 1232), reasonDestination},
+		{"two fragment headers", twoFragmentHeaders, reasonMalformed},
+		{"fragment header past the packet", shortFragmentHeader, reasonMalformed},
+		{"first fragment ending inside the header chain", fragment(withExtension(echo, protoDestOptions,
+			options(16)), 5, 0, 8), reasonMalformed},
+		{"routing header with segments left behind a fragment header", fragment(withExtension(echo,
+			protoRouting, routingHeader(1)), 6, 0, 1232), reasonRoutingHeader},
 		{"nine extension headers", nine, reasonExtensionHeaders},
 		{"264 extension header bytes", withExtension(withExtension(echo, protoDestOptions, options(256)),
 			protoDestOptions, options(8)), reasonExtensionHeaders},
@@ -155,8 +204,15 @@ func TestPacketPolicyToClient(t *testing.T) {
 		{"error from a route", icmpError(t, ipv6.ICMPTypeDestinationUnreachable, policyTarget, firstClient, sent), ""},
 		{"packet too big from a router", icmpError(t, ipv6.ICMPTypePacketTooBig, router, firstClient, sent), ""},
 		{"IPv4", ipv4Packet(), reasonIPv4},
-		{"fragment", withExtension(echoRequest(t, policyTarget, firstClient, 2, 100), protoFragment,
-			make([]byte, 8)), reasonFragment},
+		{"atomic fragment", fragment(echoRequest(t, policyTarget, firstClient, 2, 100), 1, 0, 100), ""},
+		{"later fragment from a route", fragment(echoRequest(t, policyTarget, firstClient, 8, 1408), 2, 1232,
+			1232), ""},
+		{"later fragment from outside the routes", fragment(echoRequest(t, router, firstClient, 9, 1408), 3,
+			1232, 1232), reasonSource},
+		{"fragment to another connector's /96", fragment(echoRequest(t, policyTarget, sibling, 10, 1408), 4,
+			1232, 1232), reasonDestination},
+		{"fragmented error from a router", fragment(icmpError(t, ipv6.ICMPTypePacketTooBig, router,
+			firstClient, sent), 5, 0, 1232), reasonSource},
 		{"destination in another connector's /96", echoRequest(t, policyTarget, sibling, 3, 100),
 			reasonDestination},
 		{"source outside the routes", echoRequest(t, router, firstClient, 4, 100), reasonSource},
@@ -225,8 +281,8 @@ func TestProxyRefusesPacketsOutsidePolicy(t *testing.T) {
 	type count struct{ direction, reason string }
 	want := map[count]float64{}
 	for _, c := range []count{
-		{toVPC, reasonFragment}, {toVPC, reasonSource},
-		{toClient, reasonFragment}, {toClient, reasonDestination}, {toClient, reasonSource},
+		{toVPC, reasonSource},
+		{toClient, reasonDestination}, {toClient, reasonSource},
 	} {
 		want[c] = counted(c.direction, c.reason) + 1
 	}
@@ -237,20 +293,21 @@ func TestProxyRefusesPacketsOutsidePolicy(t *testing.T) {
 			t.Fatalf("SendDatagram: %v", err)
 		}
 	}
-	send(withExtension(echoRequest(t, firstClient, testTarget, 10, 100), protoFragment, make([]byte, 8)))
+	// A fragment passes on its fixed header alone.
+	send(fragment(echoRequest(t, firstClient, testTarget, 10, 1408), 10, 1232, 1232))
 	// connect-ip-go passes an ICMP error from any source when the packet it
 	// quotes could have crossed the tunnel.
 	send(icmpError(t, ipv6.ICMPTypeDestinationUnreachable, netip.MustParseAddr("fd00:a::dead"), testTarget,
 		echoRequest(t, testTarget, firstClient, 11, 100)))
 	send(echoRequest(t, firstClient, testTarget, 12, 100))
 
-	sess.inject(withExtension(echoRequest(t, testTarget, firstClient, 20, 100), protoFragment, make([]byte, 8)))
+	sess.inject(fragment(echoRequest(t, testTarget, firstClient, 20, 1408), 20, 1232, 1232))
 	sess.inject(echoRequest(t, testTarget, sibling, 21, 100))
 	sess.inject(echoRequest(t, router, firstClient, 22, 100))
 	sess.inject(echoRequest(t, testTarget, firstClient, 23, 100))
 
 	var got []int
-	for len(got) < 2 {
+	for len(got) < 3 {
 		data, err := rstr.ReceiveDatagram(ctx)
 		if err != nil {
 			t.Fatalf("ReceiveDatagram after %v: %v", got, err)
@@ -259,17 +316,21 @@ func TestProxyRefusesPacketsOutsidePolicy(t *testing.T) {
 		if data[0] != 0 {
 			continue
 		}
-		got = append(got, echoID(t, parseICMPv6(t, data[1:])))
+		got = append(got, packetID(t, data[1:]))
 	}
-	// The reply to 12 and the injected 23 are the only packets the client
-	// may receive, in either order.
+	// The reply to 12 and the injected 20 and 23 are the only packets the
+	// client may receive, in any order.
 	slices.Sort(got)
-	if !slices.Equal(got, []int{12, 23}) {
-		t.Fatalf("client received echo ids %v, want 12 and 23", got)
+	if !slices.Equal(got, []int{12, 20, 23}) {
+		t.Fatalf("client received packet ids %v, want 12, 20 and 23", got)
 	}
-	pkts := sess.packets()
-	if len(pkts) != 1 || echoID(t, parseICMPv6(t, pkts[0])) != 12 {
-		t.Fatalf("backend received %d packets, want only echo id 12", len(pkts))
+	var ids []int
+	for _, p := range sess.packets() {
+		ids = append(ids, packetID(t, p))
+	}
+	slices.Sort(ids)
+	if !slices.Equal(ids, []int{10, 12}) {
+		t.Fatalf("backend received packet ids %v, want 10 and 12", ids)
 	}
 	deadline := time.Now().Add(testTimeout)
 	for c, n := range want {
