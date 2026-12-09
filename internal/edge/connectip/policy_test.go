@@ -324,8 +324,9 @@ func TestProxyRefusesPacketsOutsidePolicy(t *testing.T) {
 	if !slices.Equal(got, []int{12, 20, 23}) {
 		t.Fatalf("client received packet ids %v, want 12, 20 and 23", got)
 	}
-	var ids []int
-	for _, p := range sess.packets() {
+	pkts := sess.packets()
+	ids := make([]int, 0, len(pkts))
+	for _, p := range pkts {
 		ids = append(ids, packetID(t, p))
 	}
 	slices.Sort(ids)
