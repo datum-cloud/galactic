@@ -27,17 +27,14 @@ Install the CRD and roll out the updated CNI service hook on **every potential
 gateway node**, reattaching existing links, before enabling refs. A pre-change
 service hook is not safe for an opted-in link, so the router refuses one: it
 grants a gateway link only while the `usid_service_egress` program on that link
-is one the node daemon recorded in `service_guard_prog_table`. A link still
-running an older program gets no grant until it is reattached. The router logs
-a warning, holds the grant as it holds one for a missing interface, and grants
-it on the next check after the reattach. The node's programming report does not
-show the held grant, so check the router log after a partial rollout. Roll out
-the node daemon, which carries the new datapath and loader, on every gateway
-node before the router. A router that runs first finds no
-`service_guard_prog_table` and withholds every edge grant until the daemon is
-updated and the links are reattached. This is intended fail-closed behavior.
-Then update router and readiness
-readers in every serving cell; only then enable the writer. Old readers ignore
+is one the node daemon recorded in `service_guard_prog_table`. A router that
+runs before the daemon finds no such table and withholds every edge grant, by
+design. A link still running an older program gets no grant until it is
+reattached. The router logs a warning, holds the grant as it holds one for a
+missing interface, and grants it on the next check after the reattach. The
+node's programming report does not show a held grant, so check the router log
+after a partial rollout. Then update router and readiness readers in every
+serving cell; only then enable the writer. Old readers ignore
 refs, and an old CRD may prune or reject them. Verify readback and matching
 node digests. To roll back, withdraw refs and verify map cleanup before
 downgrading the hook or router. Cells without edge CRDs still support workload
