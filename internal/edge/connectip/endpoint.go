@@ -61,3 +61,17 @@ func RequestHost(authority string) string {
 	}
 	return strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(host, "["), "]"))
 }
+
+type transportContextKey struct{}
+
+// WithTransport returns ctx carrying the transport a request arrived over,
+// h3 or h2, so an Authorizer can report it with the session it admits.
+func WithTransport(ctx context.Context, transport string) context.Context {
+	return context.WithValue(ctx, transportContextKey{}, transport)
+}
+
+// TransportFromContext returns the transport WithTransport stored, or "".
+func TransportFromContext(ctx context.Context) string {
+	transport, _ := ctx.Value(transportContextKey{}).(string)
+	return transport
+}

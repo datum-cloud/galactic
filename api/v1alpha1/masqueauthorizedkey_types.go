@@ -4,7 +4,11 @@
 
 package v1alpha1
 
-import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+import (
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
 
 // MASQUEAuthorizedKeyReadyCondition reports whether a MASQUEAuthorizedKey's
 // key may authenticate now.
@@ -83,8 +87,49 @@ type MASQUEAuthorizedKeyTrafficPolicy struct {
 	Egress *TrafficPolicySpec `json:"egress,omitempty"`
 }
 
+// MASQUEAuthorizedKeySessionTTL is how long after its LastHeartbeatTime a
+// MASQUEAuthorizedKeySession still counts as connected. The authority
+// renews the heartbeat each time the provider refreshes the session's
+// grant, every 5 s, so the TTL spans three missed refreshes.
+const MASQUEAuthorizedKeySessionTTL = 15 * time.Second
+
+// MASQUEAuthorizedKeySession is the key's forwarding session on its
+// endpoint. A key has at most one: a new session replaces the previous one.
+type MASQUEAuthorizedKeySession struct {
+	// Instance is the EdgeInstance of the provider pod serving the session,
+	// as MASQUEEndpoint status.instances[].instanceName names it.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Instance string `json:"instance"`
+	// Transport is the HTTP version the client's CONNECT-IP request uses:
+	// h3 (QUIC) or h2 (TCP). It is omitted when the provider did not report
+	// it, as an older provider does not.
+	// +optional
+	// +kubebuilder:validation:Enum=h3;h2
+	Transport string `json:"transport,omitempty"`
+	// Since is when the authority admitted the session. It is omitted when
+	// the authority saw only the session's heartbeats, for example after
+	// the status was cleared while the session was still open.
+	// +optional
+	Since *metav1.Time `json:"since,omitempty"`
+	// LastHeartbeatTime is when the authority last renewed the session's
+	// grant. A session whose LastHeartbeatTime is more than 15 s
+	// (MASQUEAuthorizedKeySessionTTL) in the past is disconnected, whether
+	// or not the authority has removed it yet.
+	LastHeartbeatTime metav1.Time `json:"lastHeartbeatTime"`
+}
+
 // MASQUEAuthorizedKeyStatus reports the key's grant.
 type MASQUEAuthorizedKeyStatus struct {
+	// Session is the key's live forwarding session, if any. The grant
+	// authority writes it on each admission and grant renewal, and removes
+	// it when the provider retires the session or, at its next sweep, once
+	// LastHeartbeatTime is more than 15 s (MASQUEAuthorizedKeySessionTTL) in
+	// the past. A reader treats a session past that TTL as disconnected.
+	// Writing it changes only this field: the authority's other status
+	// fields are written separately and keep their values.
+	// +optional
+	Session *MASQUEAuthorizedKeySession `json:"session,omitempty"`
 	// Prefix is the IPv6 /96 the key has on the endpoint in the VPC: the
 	// spec's when one is assigned, otherwise the ledger's, which stays the
 	// same for the same key, endpoint and VPC, also after disable or
@@ -110,6 +155,8 @@ type MASQUEAuthorizedKeyStatus struct {
 // +kubebuilder:printcolumn:name="Endpoint",type=string,JSONPath=`.spec.endpointRef.name`
 // +kubebuilder:printcolumn:name="Prefix",type=string,JSONPath=`.status.prefix`
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Transport",type=string,JSONPath=`.status.session.transport`
+// +kubebuilder:printcolumn:name="Heartbeat",type=date,JSONPath=`.status.session.lastHeartbeatTime`
 type MASQUEAuthorizedKey struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

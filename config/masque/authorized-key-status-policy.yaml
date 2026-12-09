@@ -1,6 +1,6 @@
-# Only the grant authority reports a MASQUEAuthorizedKey's /96 and
-# readiness. A writer that may edit the resource therefore cannot claim a
-# prefix or readiness the authority did not grant. Adapt the username if
+# Only the grant authority reports a MASQUEAuthorizedKey's /96, readiness
+# and session. A writer that may edit the resource therefore cannot claim a
+# prefix, readiness or session the authority did not grant. Adapt the username if
 # renaming the namespace or ServiceAccount.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
