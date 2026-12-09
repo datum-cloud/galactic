@@ -339,8 +339,12 @@ max_over_time(galactic_ingress_sidecar_node_source_address_status{status=~"unres
 `galactic-cni` installs the host side of each sidecar's return path: for every
 gateway address a sidecar on the node advertises, a traffic policy `infra` row
 for the pod's host interface, then a route, a permanent neighbor and a
-`vrf_table` entry that point a decapsulated reply at the sidecar's pod. It
-runs one pass each tick, and these series report it. A
+`vrf_table` entry that point a decapsulated reply at the sidecar's pod. The
+entry is keyed by the VPC's Argument on the node, which a host VRF for the
+same VPC also uses, so when the node has that host VRF the route goes into
+the host VRF's table (marked `proto 251`) and the entry keeps naming that
+table. Only a VPC with no host VRF on the node gets a dedicated table from
+`0xF000` up. It runs one pass each tick, and these series report it. A
 published advertisement only shows the sidecar's half; these show whether
 replies can reach the pod.
 

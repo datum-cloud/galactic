@@ -29,7 +29,9 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/tpmap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/uformat"
 	"go.datum.net/galactic/internal/plumbing/ebpf/usidmap"
+	"go.datum.net/galactic/internal/plumbing/intf"
 	"go.datum.net/galactic/internal/plumbing/nldump"
+	"go.datum.net/galactic/internal/plumbing/vrf"
 )
 
 // The ingress sidecar's return path, host side.
@@ -59,8 +61,8 @@ import (
 //     stack with no tunnel device to hand it to. A node hosting only sidecars
 //     has no CNI attachment, so nothing else writes these.
 //  2. A vrf_table entry under this node's real Block, keyed on the Argument the
-//     advertisement was published with, pointing at a routing table this file
-//     owns, with EgressKindVeth so the redirect crosses into the pod's netns.
+//     advertisement was published with, pointing at the return table (see
+//     below).
 //  3. In that table, a route for the gateway address out the host side of the
 //     pod's veth, so bpf_fib_lookup resolves to an interface
 //     bpf_redirect_peer can cross.
@@ -71,9 +73,23 @@ import (
 //     traffic policy on the interface it delivers to, and denies one without
 //     a row. One gateway serves many tenants' VPCs, so no tenant policy can
 //     govern it; the backend's own interface already decides both directions
-//     of the flow. The exemption is exact because this file's tables hold
-//     only gateway /128 routes, and no tenant VRF table routes to a
-//     cluster-CNI interface, so usid_ingress delivers nothing else there.
+//     of the flow. The exemption is exact because the only routes any table
+//     holds to such an interface are the gateway /128s this file installs, so
+//     usid_ingress delivers nothing else there.
+//
+// The return table is the one the Argument's vrf_table entry has to name, and
+// that entry has one value for every packet arriving with the Argument, the
+// gateway's replies and the VPC's own traffic alike. The Argument belongs to
+// the VPC's BGPVRFInstance on this node, which the sidecar shares with any CNI
+// workload or edge attachment of the same VPC here. So when this node has a
+// host VRF for the VPC, the return table is that VRF's table: CNI ADD, the
+// edge agent and the eBPF GC sweep all point the entry there, and a second
+// value from this file would flip the entry back and forth and drop whichever
+// side's traffic the entry did not name at the time. The gateway's /128 goes
+// into the host table instead, which leaks nothing across VPCs, since the
+// table is the gateway's own VPC's. Only with no host VRF for the VPC does
+// this file use a dedicated table of its own, and the entry moves between the
+// two as the host VRF comes and goes.
 //
 // The Argument is the subtlety worth stating, because getting it wrong is
 // invisible. The sidecar keys its own vrf_table registrations on its pod-netns
@@ -93,6 +109,13 @@ const (
 	// have.
 	sidecarReturnTableBase = 0xF000
 	sidecarReturnTableMax  = sidecarReturnTableBase + uformat.ArgumentMax
+
+	// sidecarReturnRouteProtocol marks every return route this file installs.
+	// Inside the dedicated range the table alone says a route is this file's;
+	// in a host VRF table, which other components write too, this mark is
+	// what lets the prune find this file's routes and nothing else. One above
+	// srv6.PlainRouteProtocol.
+	sidecarReturnRouteProtocol netlink.RouteProtocol = 251
 )
 
 // sidecarReturnTableID maps an advertised Argument to the routing table holding
@@ -106,6 +129,56 @@ func sidecarReturnTableID(vrfID uint16) (uint32, error) {
 	return uint32(sidecarReturnTableBase) + uint32(vrfID), nil
 }
 
+// errHostVRFLookup marks a failure to tell whether the endpoint's VPC has a
+// host VRF on this node. The pass then cannot know which table holds a route
+// it must keep, so it skips the route prune.
+var errHostVRFLookup = errors.New("look up the VPC's host VRF")
+
+// hostVRFTableFn returns the routing table of vpc's host VRF, and false when
+// this node has none. A variable so tests can stand in for the kernel.
+var hostVRFTableFn = func(vpc string) (uint32, bool, error) {
+	table, err := vrf.TableID(vpc)
+	switch {
+	case errors.Is(err, vrf.ErrNotFound):
+		return 0, false, nil
+	case err != nil:
+		return 0, false, err
+	}
+	return table, true, nil
+}
+
+// sidecarReturnTable returns the table e's return route belongs in, and so
+// the table its vrf_table entry must name: the host VRF's table when the node
+// has a host VRF for e's VPC, and otherwise this file's own table for e's
+// Argument.
+func sidecarReturnTable(e sidecarEndpoint) (uint32, error) {
+	if e.vpc != "" {
+		table, ok, err := hostVRFTableFn(e.vpc)
+		if err != nil {
+			return 0, fmt.Errorf("%w for gateway address %s: %w", errHostVRFLookup, e.addr, err)
+		}
+		if ok {
+			// The prune only looks for this file's routes in host VRF
+			// tables, so a route anywhere else could never be removed.
+			if !isHostVRFTable(table) {
+				return 0, fmt.Errorf("host VRF table %d for gateway address %s is not a table vrf.Add allocates",
+					table, e.addr)
+			}
+			return table, nil
+		}
+	}
+	return sidecarReturnTableID(e.vrfID)
+}
+
+// isHostVRFTable reports whether table is one vrf.Add can give a host VRF: in
+// its range, and not one of the kernel's own tables inside it.
+func isHostVRFTable(table uint32) bool {
+	if table < vrf.HostTableIDMin || table > vrf.HostTableIDMax {
+		return false
+	}
+	return table != unix.RT_TABLE_DEFAULT && table != unix.RT_TABLE_MAIN && table != unix.RT_TABLE_LOCAL
+}
+
 // sidecarEndpoint is one gateway address this node's sidecar has advertised:
 // the Argument a remote node encodes into the SID it encapsulates replies
 // toward, plus where on this node that pod can be reached.
@@ -113,6 +186,13 @@ type sidecarEndpoint struct {
 	advName string
 	addr    netip.Addr
 	vrfID   uint16
+	// vpc is the VPC the advertisement serves, set only when this node's
+	// BGPVRFInstance for that VPC holds vrfID, which proves the Argument is
+	// that VPC's. Empty otherwise, and then the endpoint never shares a host
+	// VRF's table.
+	vpc string
+	// table is the return table sidecarReturnTable chose for this pass.
+	table uint32
 	// hostIfindex is the ifindex, in the host namespace, of the peer of the
 	// pod's primary interface, which is what bpf_redirect_peer must target to
 	// enter that pod. hostMAC is the pod-side end's hardware address.
@@ -170,17 +250,34 @@ func ensureSidecarReturnPath(
 	// Prune first and unconditionally: a withdrawn advertisement must stop
 	// being routed here even on a node whose identity has gone away, and
 	// pruning is the only step that is correct with an empty endpoint set.
+	// It also removes the route from whichever table an endpoint just moved
+	// away from, as its host VRF came or went.
 	live := make(map[uint32]netip.Addr, len(endpoints))
-	for _, e := range endpoints {
-		if table, terr := sidecarReturnTableID(e.vrfID); terr == nil {
-			live[table] = e.addr
+	tableErrs := make([]error, len(endpoints))
+	var lookupErr error
+	for i := range endpoints {
+		table, terr := sidecarReturnTable(endpoints[i])
+		if terr != nil {
+			tableErrs[i] = terr
+			if errors.Is(terr, errHostVRFLookup) {
+				lookupErr = errors.Join(lookupErr, terr)
+			}
+			continue
 		}
+		endpoints[i].table = table
+		live[table] = endpoints[i].addr
 	}
 	liveIfindexes := make(map[uint32]bool, len(endpoints))
 	for _, e := range endpoints {
 		liveIfindexes[uint32(e.hostIfindex)] = true //nolint:gosec // a kernel ifindex
 	}
-	perr := errors.Join(pruneSidecarReturnRoutesFn(live), pruneSidecarReturnInfraFn(liveIfindexes))
+	routePrune := lookupErr
+	if routePrune == nil {
+		routePrune = pruneSidecarReturnRoutesFn(live)
+	} else {
+		routePrune = fmt.Errorf("skip pruning return routes: %w", lookupErr)
+	}
+	perr := errors.Join(routePrune, pruneSidecarReturnInfraFn(liveIfindexes))
 	rec.Operation(metrics.SidecarReturnOpPrune, perr)
 	if perr != nil {
 		slog.Warn("Could not prune stale sidecar return routes or traffic policy rows", "err", perr)
@@ -220,8 +317,11 @@ func ensureSidecarReturnPath(
 
 	var errs []error
 	applied := 0
-	for _, e := range endpoints {
-		err := dp.install(block, e)
+	for i, e := range endpoints {
+		err := tableErrs[i]
+		if err == nil {
+			err = dp.install(block, e)
+		}
 		rec.Operation(metrics.SidecarReturnOpInstall, err)
 		if err != nil {
 			// Per-endpoint and never fatal to the sweep: one Envoy pod still
@@ -319,8 +419,9 @@ var (
 
 // installSidecarReturn wires up one endpoint: the route, the neighbor, the
 // traffic policy infra row, and the vrf_table entry that together point a
-// decapsulated reply at the pod holding that gateway address. policy may be
-// nil on a node without traffic policy maps.
+// decapsulated reply at the pod holding that gateway address. e.table is the
+// return table sidecarReturnTable chose. policy may be nil on a node without
+// traffic policy maps.
 func installSidecarReturn(registry *usidmap.Registry, policy *tpmap.Maps, block uint64, e sidecarEndpoint) error {
 	// The interface the annotation names must still exist. The advertisement
 	// outlives any single Envoy pod, so between a pod being replaced and its
@@ -332,9 +433,9 @@ func installSidecarReturn(registry *usidmap.Registry, policy *tpmap.Maps, block 
 			e.hostIfindex, e.addr, err)
 	}
 
-	table, err := sidecarReturnTableID(e.vrfID)
-	if err != nil {
-		return err
+	table := e.table
+	if table == 0 {
+		return fmt.Errorf("gateway address %s: no return table chosen", e.addr)
 	}
 
 	// First, so that an ifindex a tenant interface holds, which a stale
@@ -353,26 +454,54 @@ func installSidecarReturn(registry *usidmap.Registry, policy *tpmap.Maps, block 
 		return err
 	}
 
-	// EgressKindVeth is a real claim here, not a don't-care: the interface the
-	// route resolves to is one end of a veth pair whose peer is in the pod's
-	// netns, so the redirect must be bpf_redirect_peer. Plain bpf_redirect
-	// would hand the packet to that interface's egress in this netns and never
-	// reach the sidecar.
-	if err := registry.VRF.Register(block, e.vrfID, table, usidmap.EgressKindVeth); err != nil {
-		return fmt.Errorf("register vrf_table entry (block %#x, argument %d): %w", block, e.vrfID, err)
+	return ensureSidecarReturnRow(registry.VRF, block, e.vrfID, table)
+}
+
+// vrfRows is the part of usidmap.VRFTable ensureSidecarReturnRow uses, so
+// tests can drive it without pinned maps.
+type vrfRows interface {
+	Get(block uint64, argument uint16) (usidmap.VRFEntry, bool, error)
+	Register(block uint64, argument uint16, vrfTableID uint32, egressKind uint32) error
+}
+
+// ensureSidecarReturnRow makes the vrf_table entry for (block, argument) name
+// table, and writes nothing when it already does. Reading first is what keeps
+// this file from rewriting an entry the host VRF's writers hold on the same
+// table on every pass.
+//
+// A missing entry is written with EgressKindVeth, as the other writers do,
+// and a rewritten one keeps its egress kind. usid_ingress picks its redirect
+// from the interface the route resolves to rather than from this field.
+func ensureSidecarReturnRow(rows vrfRows, block uint64, argument uint16, table uint32) error {
+	row, ok, err := rows.Get(block, argument)
+	if err != nil {
+		return fmt.Errorf("read vrf_table entry (block %#x, argument %d): %w", block, argument, err)
+	}
+	if ok && row.VRFTableID == table {
+		return nil
+	}
+	kind := usidmap.EgressKindVeth
+	if ok {
+		kind = row.EgressKind
+		slog.Info("Moving the sidecar return path's vrf_table entry to its return table",
+			"block", block, "argument", argument, "from", row.VRFTableID, "to", table)
+	}
+	if err := rows.Register(block, argument, table, kind); err != nil {
+		return fmt.Errorf("register vrf_table entry (block %#x, argument %d): %w", block, argument, err)
 	}
 	return nil
 }
 
 // ensureSidecarReturnRoute installs the /128 device route bpf_fib_lookup
-// resolves against, in this file's table for that Argument. Replaced rather
-// than added, so a pod that came back on a different host-side veth is followed
+// resolves against, in the endpoint's return table. Replaced rather than
+// added, so a pod that came back on a different host-side veth is followed
 // rather than duplicated.
 func ensureSidecarReturnRoute(table uint32, addr netip.Addr, hostIfindex int) error {
 	route := &netlink.Route{
 		Dst:       &net.IPNet{IP: addr.AsSlice(), Mask: net.CIDRMask(addr.BitLen(), addr.BitLen())},
 		LinkIndex: hostIfindex,
 		Table:     int(table),
+		Protocol:  sidecarReturnRouteProtocol,
 	}
 	if err := netlink.RouteReplace(route); err != nil {
 		return fmt.Errorf("install return route %s dev %d table %d: %w", addr, hostIfindex, table, err)
@@ -472,12 +601,17 @@ func staleSidecarReturnInfra(rows []uint32, live map[uint32]bool) []uint32 {
 // staleSidecarReturnRoute reports whether r is a route this file installed for
 // an endpoint live no longer accounts for.
 //
-// Every condition guards against deleting something else. The table range
-// confines this to tables this file allocates from, and a route with no
-// destination, or whose table holds an address live still wants, is left
-// alone.
+// Every condition guards against deleting something else. A route is only
+// ever this file's when it sits in a table this file allocates from, or in a
+// host VRF table carrying sidecarReturnRouteProtocol, which marks the gateway
+// routes this file puts there and nothing else. A route with no destination,
+// or whose table holds an address live still wants, is left alone. In a host
+// VRF table only the marked route for the live address is kept, since the
+// table itself belongs to the VPC, not to this file.
 func staleSidecarReturnRoute(r netlink.Route, live map[uint32]netip.Addr) bool {
-	if r.Table < sidecarReturnTableBase || r.Table > sidecarReturnTableMax {
+	ownTable := r.Table >= sidecarReturnTableBase && r.Table <= sidecarReturnTableMax
+	hostTable := r.Table > 0 && isHostVRFTable(uint32(r.Table)) && r.Protocol == sidecarReturnRouteProtocol
+	if !ownTable && !hostTable {
 		return false
 	}
 	if r.Dst == nil {
@@ -515,6 +649,20 @@ func sidecarGatewayEndpoints(
 	if err != nil {
 		return nil, err
 	}
+	instances := &bgpv1alpha1.BGPVRFInstanceList{}
+	if err := k8s.List(ctx, instances, client.InNamespace(namespace)); err != nil {
+		return nil, fmt.Errorf("list BGPVRFInstances in namespace %s: %w", namespace, err)
+	}
+	argumentOf := make(map[string]int32, len(instances.Items))
+	for i := range instances.Items {
+		inst := &instances.Items[i]
+		if inst.Spec.RouterRef == nil {
+			continue
+		}
+		if _, mine := routerNames[inst.Spec.RouterRef.Name]; mine {
+			argumentOf[inst.Name] = inst.Spec.VRFID
+		}
+	}
 
 	segment := crdnames.IngressAdvertisementSegment()
 	var out []sidecarEndpoint
@@ -550,12 +698,38 @@ func sidecarGatewayEndpoints(
 				advName:     a.Name,
 				addr:        pref.Addr().Unmap(),
 				vrfID:       uint16(*a.Spec.VRFID),
+				vpc:         advertisedVPC(a.Name, nodeName, *a.Spec.VRFID, argumentOf),
 				hostIfindex: hostIfindex,
 				hostMAC:     hostMAC,
 			})
 		}
 	}
 	return out, nil
+}
+
+// advertisedVPC returns the VPC the sidecar advertisement named advName
+// serves, or "" when that cannot be confirmed. argumentOf maps the names of
+// this node's BGPVRFInstances to their Arguments.
+//
+// The name's leading segment encodes the VPC, but a name can also decode to
+// a VPC it was never written for, such as one written before the encoding.
+// Sharing the wrong VPC's host table would deliver this Argument's traffic
+// into another tenant's VRF, so the VPC counts only when the advertisement's
+// name is exactly what crdnames renders for it and the node's BGPVRFInstance
+// for it holds the advertised Argument.
+func advertisedVPC(advName, nodeName string, argument int32, argumentOf map[string]int32) string {
+	head, _, _ := strings.Cut(advName, "-")
+	vpc, err := intf.HexToBase62(head)
+	if err != nil || vpc == "" {
+		return ""
+	}
+	if crdnames.BGPAdvertisementName(vpc, crdnames.IngressAttachment, nodeName) != advName {
+		return ""
+	}
+	if held, ok := argumentOf[crdnames.BGPVRFInstanceName(vpc, nodeName)]; !ok || held != argument {
+		return ""
+	}
+	return vpc
 }
 
 // isIngressAdvertisementName reports whether name is what
