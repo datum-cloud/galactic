@@ -693,9 +693,11 @@ func (p *EBPFRouteProgrammer) checkEdgeLink(ifindex uint32, intent RouteIntent) 
 	if guarded == nil {
 		guarded = attach.ServiceEgressGuarded
 	}
+	// A guard that cannot be read is not a guard: withhold the grant, and
+	// withdraw one already in place, rather than fail the repair and keep it.
 	ok, err := guarded(p.pinDir(), intent.ConsumerDevice)
 	if err != nil {
-		return fmt.Errorf("check edge link %q service classifier: %w", intent.ConsumerDevice, err)
+		return fmt.Errorf("%w: %q: read its service classifier: %w", errEdgeServiceUnguarded, intent.ConsumerDevice, err)
 	}
 	if !ok {
 		return fmt.Errorf("%w: %q", errEdgeServiceUnguarded, intent.ConsumerDevice)

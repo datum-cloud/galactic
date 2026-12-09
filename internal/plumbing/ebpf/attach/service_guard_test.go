@@ -6,11 +6,16 @@ package attach
 
 import (
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/vishvananda/netlink"
+
+	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
 )
 
 func serviceFilter(name string, id int) *netlink.BpfFilter {
@@ -112,18 +117,28 @@ func TestRecordServiceGuardKeepsOnlyLivePrograms(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const gone, kept = uint32(1), uint32(2)
-	for _, stale := range []uint32{gone, kept} {
+	const gone, kept, unreadable = uint32(1), uint32(2), uint32(3)
+	for _, stale := range []uint32{gone, kept, unreadable} {
 		if err := guards.Put(stale, serviceGuarded); err != nil {
 			t.Fatal(err)
 		}
 	}
 	oldLive := liveProgramFn
 	t.Cleanup(func() { liveProgramFn = oldLive })
-	liveProgramFn = func(candidate uint32) (bool, error) { return candidate != gone, nil }
+	unreadableErr := errors.New("program lookup failed")
+	liveProgramFn = func(candidate uint32) (bool, error) {
+		if candidate == unreadable {
+			return false, unreadableErr
+		}
+		return candidate != gone, nil
+	}
 
-	if err := recordServiceGuard(guards, program); err != nil {
-		t.Fatalf("recordServiceGuard: %v", err)
+	// One row it cannot judge must not stop the loaded program's row.
+	if err := recordServiceGuard(guards, program); !errors.Is(err, unreadableErr) {
+		t.Fatalf("recordServiceGuard error = %v, want %v", err, unreadableErr)
+	}
+	if err := guards.Lookup(unreadable, new(uint8)); err != nil {
+		t.Fatalf("row it could not judge was removed: %v", err)
 	}
 	var value uint8
 	if err := guards.Lookup(id, &value); err != nil || value != serviceGuarded {
@@ -134,5 +149,81 @@ func TestRecordServiceGuardKeepsOnlyLivePrograms(t *testing.T) {
 	}
 	if err := guards.Lookup(gone, &value); !errors.Is(err, ebpf.ErrKeyNotExist) {
 		t.Fatalf("gone program's row lookup = %v, want ErrKeyNotExist", err)
+	}
+}
+
+// serviceGuardLookupFn is what keeps an edge link on an older hook from a
+// grant, so it is checked against a real pinned table.
+func TestServiceGuardLookupReadsPinnedTable(t *testing.T) {
+	requireRoot(t)
+	pinDir := filepath.Join("/sys/fs/bpf", fmt.Sprintf("galactic-test-guard-%d", os.Getpid()))
+	t.Cleanup(func() { _ = os.RemoveAll(pinDir) })
+	if err := os.MkdirAll(pinDir, 0o755); err != nil {
+		t.Fatalf("create pin dir: %v", err)
+	}
+	const guardedID, zeroID, absentID = uint32(7), uint32(8), uint32(9)
+
+	if ok, err := serviceGuardLookupFn(pinDir, guardedID); err != nil || ok {
+		t.Fatalf("no table: lookup = %t, %v; want false, nil", ok, err)
+	}
+
+	guards, err := ebpf.NewMap(&ebpf.MapSpec{
+		Name: "service_guard", Type: ebpf.Hash, KeySize: 4, ValueSize: 1, MaxEntries: 8,
+	})
+	if err != nil {
+		t.Fatalf("create guard map: %v", err)
+	}
+	defer func() { _ = guards.Close() }()
+	if err := guards.Pin(filepath.Join(pinDir, prog.UsidMapServiceGuardProgTable)); err != nil {
+		t.Fatalf("pin guard map: %v", err)
+	}
+	if err := guards.Put(guardedID, serviceGuarded); err != nil {
+		t.Fatal(err)
+	}
+	if err := guards.Put(zeroID, uint8(0)); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tt := range []struct {
+		name string
+		id   uint32
+		want bool
+	}{
+		{"guarded row", guardedID, true},
+		{"zero row", zeroID, false},
+		{"no row", absentID, false},
+	} {
+		if ok, err := serviceGuardLookupFn(pinDir, tt.id); err != nil || ok != tt.want {
+			t.Errorf("%s: lookup = %t, %v; want %t, nil", tt.name, ok, err, tt.want)
+		}
+	}
+}
+
+// Load records the usid_service_egress program it pins, so a link attached
+// from that pin is guarded.
+func TestLoad_RecordsPinnedServiceEgressProgram(t *testing.T) {
+	requireRoot(t)
+	pinDir := filepath.Join("/sys/fs/bpf", fmt.Sprintf("galactic-test-guard-load-%d", os.Getpid()))
+	t.Cleanup(func() { _ = os.RemoveAll(pinDir) })
+	if err := os.MkdirAll(pinDir, 0o755); err != nil {
+		t.Fatalf("create pin dir: %v", err)
+	}
+	objs, err := Load(pinDir)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	defer func() { _ = objs.Close() }()
+
+	pinned, err := ebpf.LoadPinnedProgram(filepath.Join(pinDir, UsidServiceEgressPinName), nil)
+	if err != nil {
+		t.Fatalf("load pinned usid_service_egress: %v", err)
+	}
+	defer func() { _ = pinned.Close() }()
+	id, err := egressProgramID(pinned, "usid_service_egress")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := serviceGuardLookupFn(pinDir, id); err != nil || !ok {
+		t.Fatalf("pinned program %d: lookup = %t, %v; want true, nil", id, ok, err)
 	}
 }

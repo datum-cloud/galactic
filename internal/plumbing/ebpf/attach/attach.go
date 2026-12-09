@@ -271,9 +271,10 @@ func Load(pinDir string) (objs *prog.UsidObjects, err error) {
 	}
 	// Without the row the router refuses edge links a private service and
 	// serves everything else, so a failure here is not worth stopping the node.
+	// A prune failure alone still leaves the row written.
 	if guardErr := recordServiceGuard(loaded.ServiceGuardProgTable, loaded.UsidServiceEgress); guardErr != nil {
-		slog.Error("attach: edge links running this usid_service_egress get no private service grant",
-			"err", guardErr)
+		slog.Error("attach: could not fully record usid_service_egress as guarded; "+
+			"without its row, edge links running it get no private service grant", "err", guardErr)
 	}
 	deliverPinPath := filepath.Join(pinDir, TpDeliverPinName)
 	if rmErr := os.Remove(deliverPinPath); rmErr != nil && !os.IsNotExist(rmErr) {

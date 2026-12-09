@@ -24,7 +24,9 @@ const serviceGuarded = uint8(1)
 // service_guard_prog_table this build's usid_service_egress came with, so the
 // router may grant edge links running program a private service. It first
 // deletes the rows of programs the kernel no longer holds, which every link
-// running them has given up, so the table holds only live programs.
+// running them has given up, so the table holds only live programs. Pruning is
+// best effort: a row it cannot judge stays, and its error is returned with the
+// record's, but never stops program's row from being written.
 func recordServiceGuard(guards *ebpf.Map, program *ebpf.Program) error {
 	if guards == nil {
 		return errors.New("attach: service guard map is nil")
@@ -33,13 +35,12 @@ func recordServiceGuard(guards *ebpf.Map, program *ebpf.Program) error {
 	if err != nil {
 		return err
 	}
-	if err := pruneServiceGuards(guards, liveProgramFn); err != nil {
-		return err
-	}
+	pruneErr := pruneServiceGuards(guards, liveProgramFn)
 	if err := guards.Put(id, serviceGuarded); err != nil {
-		return fmt.Errorf("attach: record usid_service_egress program %d as guarded: %w", id, err)
+		return errors.Join(fmt.Errorf("attach: record usid_service_egress program %d as guarded: %w", id, err),
+			pruneErr)
 	}
-	return nil
+	return pruneErr
 }
 
 // liveProgramFn reports whether the kernel still holds the program with id.
@@ -55,31 +56,36 @@ var liveProgramFn = func(id uint32) (bool, error) {
 	return true, nil
 }
 
+// pruneServiceGuards deletes the rows of programs live reports gone. A row it
+// cannot judge or delete stays, and pruning goes on with the next one; the
+// errors come back together.
 func pruneServiceGuards(guards *ebpf.Map, live func(uint32) (bool, error)) error {
 	var (
 		id    uint32
 		value uint8
 		gone  []uint32
+		errs  []error
 	)
 	entries := guards.Iterate()
 	for entries.Next(&id, &value) {
 		ok, err := live(id)
 		if err != nil {
-			return fmt.Errorf("attach: look up guarded program %d: %w", id, err)
+			errs = append(errs, fmt.Errorf("attach: look up guarded program %d: %w", id, err))
+			continue
 		}
 		if !ok {
 			gone = append(gone, id)
 		}
 	}
 	if err := entries.Err(); err != nil {
-		return fmt.Errorf("attach: list guarded programs: %w", err)
+		errs = append(errs, fmt.Errorf("attach: list guarded programs: %w", err))
 	}
 	for _, id := range gone {
 		if err := guards.Delete(id); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-			return fmt.Errorf("attach: forget gone program %d: %w", id, err)
+			errs = append(errs, fmt.Errorf("attach: forget gone program %d: %w", id, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // ServiceEgressGuarded reports whether the usid_service_egress program on

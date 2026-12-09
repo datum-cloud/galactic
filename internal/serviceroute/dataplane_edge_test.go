@@ -151,7 +151,35 @@ func TestCheckEdgeLinkErrors(t *testing.T) {
 	lookupFailure := errors.New("filter list failed")
 	programmer.serviceGuardedFn = func(string, string) (bool, error) { return false, lookupFailure }
 	if err := programmer.checkEdgeLink(10, edgeTestIntent()); !errors.Is(err, lookupFailure) ||
-		errors.Is(err, errEdgeServiceUnguarded) {
-		t.Fatalf("guard lookup error = %v, want %v", err, lookupFailure)
+		!errors.Is(err, errEdgeServiceUnguarded) {
+		t.Fatalf("guard lookup error = %v, want %v reported as unguarded", err, lookupFailure)
+	}
+}
+
+// A guard that stops being readable withdraws a grant already in place, and
+// the repair still succeeds, so the grant cannot outlive its proof.
+func TestUnreadableGuardWithdrawsEdgeGrant(t *testing.T) {
+	routes := &recordingTable{}
+	guarded := true
+	programmer := edgeTestProgrammer(routes, &guarded)
+	edge := edgeTestIntent()
+	if err := programmer.Apply(edge); err != nil {
+		t.Fatalf("Apply guarded edge intent: %v", err)
+	}
+	if sets := programmer.appliedRefs[intentKey(edge)]; len(sets) != 1 || len(sets[0]) == 0 {
+		t.Fatalf("guarded edge entries = %#v, want the grant programmed", sets)
+	}
+
+	programmer.serviceGuardedFn = func(string, string) (bool, error) {
+		return false, errors.New("filter list failed")
+	}
+	if err := programmer.Initialize(); err != nil {
+		t.Fatalf("repair with an unreadable guard: %v", err)
+	}
+	if sets := programmer.appliedRefs[intentKey(edge)]; len(sets) != 1 || len(sets[0]) != 0 {
+		t.Fatalf("edge entries with an unreadable guard = %#v, want none", sets)
+	}
+	if routes.deletes != 1 {
+		t.Fatalf("route deletes = %d, want 1", routes.deletes)
 	}
 }
