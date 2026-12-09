@@ -77,7 +77,6 @@ var _ WorkerClient = (*workerclient.Client)(nil)
 // Worker registers the links (forwardgatemap).
 type LinkGates interface {
 	SetLink(ifindex uint32, addr netip.Addr) error
-	SetListener(ifindex uint32, listener bool) error
 	DeleteGates(ifindex uint32) error
 	DeleteLink(ifindex uint32) error
 }
@@ -94,16 +93,6 @@ func (g PinnedLinkGates) SetLink(ifindex uint32, addr netip.Addr) error {
 	}
 	defer func() { _ = t.Close() }()
 	return t.SetLink(ifindex, addr)
-}
-
-// SetListener implements LinkGates.
-func (g PinnedLinkGates) SetListener(ifindex uint32, listener bool) error {
-	t, err := forwardgatemap.OpenPinned(g.PinDir)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = t.Close() }()
-	return t.SetListener(ifindex, listener)
 }
 
 // DeleteGates implements LinkGates.
@@ -435,16 +424,12 @@ func (d *WorkerDatapath) isProgrammed(uid string) bool {
 	return p != nil && p.GetStatus() == workerv1alpha1.ConditionStatus_CONDITION_STATUS_TRUE
 }
 
-// Register implements Datapath: the link's gate row and listener mark first,
-// then the claim,
+// Register implements Datapath: the link's gate row first, then the claim,
 // which Worker programs once it finds the gated link. It returns once Worker
 // reports the link Programmed. A claim not yet Programmed is sent again at a
 // new generation, so Worker looks at a link it found ungated once more.
 func (d *WorkerDatapath) Register(l Link) error {
 	if err := d.Gates.SetLink(l.Index, l.Addr); err != nil {
-		return err
-	}
-	if err := d.Gates.SetListener(l.Index, l.Listener); err != nil {
 		return err
 	}
 	ctx := context.Background()
