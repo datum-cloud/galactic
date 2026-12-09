@@ -111,7 +111,6 @@ func (s *scriptedWorker) takeCalls() []string {
 type nopGates struct{}
 
 func (nopGates) SetLink(uint32, netip.Addr) error { return nil }
-func (nopGates) SetListener(uint32, bool) error   { return nil }
 func (nopGates) DeleteGates(uint32) error         { return nil }
 func (nopGates) DeleteLink(uint32) error          { return nil }
 

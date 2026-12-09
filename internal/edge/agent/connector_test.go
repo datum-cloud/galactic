@@ -54,12 +54,8 @@ func (edgeCaller) Authenticate(context.Context) (auth.Caller, error) {
 type fixtureLinkGates struct{ g *gates }
 
 func (f fixtureLinkGates) SetLink(i uint32, a netip.Addr) error { f.g.setLink(i, a); return nil }
-
-// SetListener implements LinkGates: the fixture's gates keep no listener marks.
-func (f fixtureLinkGates) SetListener(uint32, bool) error { return nil }
-
-func (f fixtureLinkGates) DeleteGates(i uint32) error { f.g.deleteGates(i); return nil }
-func (f fixtureLinkGates) DeleteLink(i uint32) error  { return f.g.DeleteLink(i) }
+func (f fixtureLinkGates) DeleteGates(i uint32) error           { f.g.deleteGates(i); return nil }
+func (f fixtureLinkGates) DeleteLink(i uint32) error            { return f.g.DeleteLink(i) }
 
 // workerFixture is a running Worker over the fixture's ownership directory.
 type workerFixture struct {
