@@ -36,6 +36,8 @@ const (
 type fakeSidecarReturn struct {
 	failAddrs map[string]bool
 	installed []string
+	// tables records the return table each installed address was given.
+	tables map[string]uint32
 }
 
 func (f *fakeSidecarReturn) install(_ uint64, e sidecarEndpoint) error {
@@ -43,6 +45,10 @@ func (f *fakeSidecarReturn) install(_ uint64, e sidecarEndpoint) error {
 		return errSidecarReturnTest
 	}
 	f.installed = append(f.installed, e.addr.String())
+	if f.tables == nil {
+		f.tables = map[string]uint32{}
+	}
+	f.tables[e.addr.String()] = e.table
 	return nil
 }
 
@@ -55,22 +61,43 @@ type sidecarReturnHarness struct {
 	pruneErr    error
 	// infraLive is the host ifindex set the pass's infra prune was given.
 	infraLive map[uint32]bool
+	// routeLive is the table set the pass's route prune was given, and
+	// routePrunes how many passes ran it.
+	routeLive   map[uint32]netip.Addr
+	routePrunes int
+	// hostVRFs maps a VPC to its host VRF's table; a VPC not in it has none.
+	// hostVRFErr, when set, fails every lookup.
+	hostVRFs   map[string]uint32
+	hostVRFErr error
 }
 
 func newSidecarReturnHarness(t *testing.T) *sidecarReturnHarness {
 	t.Helper()
-	h := &sidecarReturnHarness{dp: &fakeSidecarReturn{failAddrs: map[string]bool{}}}
+	h := &sidecarReturnHarness{dp: &fakeSidecarReturn{failAddrs: map[string]bool{}}, hostVRFs: map[string]uint32{}}
 	open, prune, pruneInfra := openSidecarReturnDatapath, pruneSidecarReturnRoutesFn, pruneSidecarReturnInfraFn
+	hostVRF := hostVRFTableFn
 	t.Cleanup(func() {
 		openSidecarReturnDatapath, pruneSidecarReturnRoutesFn, pruneSidecarReturnInfraFn = open, prune, pruneInfra
+		hostVRFTableFn = hostVRF
 	})
+	hostVRFTableFn = func(vpc string) (uint32, bool, error) {
+		if h.hostVRFErr != nil {
+			return 0, false, h.hostVRFErr
+		}
+		table, ok := h.hostVRFs[vpc]
+		return table, ok, nil
+	}
 	openSidecarReturnDatapath = func(uint64, uint16) (sidecarReturnDatapath, error) {
 		if h.registerErr != nil {
 			return nil, h.registerErr
 		}
 		return h.dp, nil
 	}
-	pruneSidecarReturnRoutesFn = func(map[uint32]netip.Addr) error { return h.pruneErr }
+	pruneSidecarReturnRoutesFn = func(live map[uint32]netip.Addr) error {
+		h.routeLive = live
+		h.routePrunes++
+		return h.pruneErr
+	}
 	pruneSidecarReturnInfraFn = func(live map[uint32]bool) error {
 		h.infraLive = live
 		return nil
