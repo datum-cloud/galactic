@@ -269,6 +269,12 @@ func Load(pinDir string) (objs *prog.UsidObjects, err error) {
 		err = fmt.Errorf("attach: pin usid_service_egress program: %w", pinErr)
 		return nil, err
 	}
+	// Without the row the router refuses edge links a private service and
+	// serves everything else, so a failure here is not worth stopping the node.
+	if guardErr := recordServiceGuard(loaded.ServiceGuardProgTable, loaded.UsidServiceEgress); guardErr != nil {
+		slog.Error("attach: edge links running this usid_service_egress get no private service grant",
+			"err", guardErr)
+	}
 	deliverPinPath := filepath.Join(pinDir, TpDeliverPinName)
 	if rmErr := os.Remove(deliverPinPath); rmErr != nil && !os.IsNotExist(rmErr) {
 		err = fmt.Errorf("attach: remove stale tp_deliver pin: %w", rmErr)

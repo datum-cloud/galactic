@@ -9,6 +9,7 @@ package serviceroute
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -162,6 +163,13 @@ type EBPFRouteProgrammer struct {
 	readMapIDsFn  func(string) (mapSetIDs, error)
 	targetIndexFn func(string) (uint32, error)
 	nowFn         func() time.Time
+	// edgeLinkFn and serviceGuardedFn read an edge link and whether its
+	// service classifier enforces the edge checks; nil uses the kernel.
+	edgeLinkFn       func(int) (netlink.Link, error)
+	serviceGuardedFn func(pinDir, ifaceName string) (bool, error)
+	// unguardedEdgeLinks names the edge links already logged as refused, so
+	// each repair pass does not log them again.
+	unguardedEdgeLinks map[string]struct{}
 }
 
 // producerIncarnation is one producer interface's current identity token,
@@ -635,7 +643,65 @@ func (p *EBPFRouteProgrammer) recoverableEntries(intent RouteIntent) ([]appliedE
 		errors.Is(err, serviceroutemap.ErrNoAttachmentIdentity) {
 		return []appliedEntry{}, nil
 	}
+	if intent.ConsumerEdgeAlias != "" {
+		// An unguarded edge link withdraws only its own grant, like a missing
+		// link, so the node's other routes keep programming. Repair grants it
+		// once the link runs a guarded classifier.
+		if errors.Is(err, errEdgeServiceUnguarded) {
+			p.noteUnguardedEdgeLink(intent.ConsumerDevice, err)
+			return []appliedEntry{}, nil
+		}
+		if err == nil {
+			delete(p.unguardedEdgeLinks, intent.ConsumerDevice)
+		}
+	}
 	return entries, err
+}
+
+// errEdgeServiceUnguarded reports an edge link whose usid_service_egress
+// program does not enforce the edge source and public listener checks.
+var errEdgeServiceUnguarded = errors.New("edge link's service classifier does not enforce the edge checks")
+
+// checkEdgeLink confirms that the link at ifindex is the edge attachment
+// intent names, and that its service classifier refuses requests from a public
+// listener link or through a closed edge gate. A classifier older than those
+// checks would let the grant through without them.
+func (p *EBPFRouteProgrammer) checkEdgeLink(ifindex uint32, intent RouteIntent) error {
+	linkByIndex := p.edgeLinkFn
+	if linkByIndex == nil {
+		linkByIndex = netlink.LinkByIndex
+	}
+	link, err := linkByIndex(int(ifindex))
+	if err != nil {
+		return err
+	}
+	if link.Type() != "veth" || link.Attrs().Name != intent.ConsumerDevice ||
+		link.Attrs().Alias != intent.ConsumerEdgeAlias {
+		return fmt.Errorf("edge link %q does not belong to expected attachment", intent.ConsumerDevice)
+	}
+	guarded := p.serviceGuardedFn
+	if guarded == nil {
+		guarded = attach.ServiceEgressGuarded
+	}
+	ok, err := guarded(p.pinDir(), intent.ConsumerDevice)
+	if err != nil {
+		return fmt.Errorf("check edge link %q service classifier: %w", intent.ConsumerDevice, err)
+	}
+	if !ok {
+		return fmt.Errorf("%w: %q", errEdgeServiceUnguarded, intent.ConsumerDevice)
+	}
+	return nil
+}
+
+func (p *EBPFRouteProgrammer) noteUnguardedEdgeLink(device string, err error) {
+	if _, logged := p.unguardedEdgeLinks[device]; logged {
+		return
+	}
+	if p.unguardedEdgeLinks == nil {
+		p.unguardedEdgeLinks = make(map[string]struct{})
+	}
+	p.unguardedEdgeLinks[device] = struct{}{}
+	slog.Warn("serviceroute: withholding a private service grant until the edge link is reattached", "err", err)
 }
 
 // errNoProducerInterface reports a LocalSet intent none of whose producers has
@@ -916,13 +982,8 @@ func (p *EBPFRouteProgrammer) entries(intent RouteIntent) ([]appliedEntry, error
 		return nil, err
 	}
 	if intent.ConsumerEdgeAlias != "" {
-		link, err := netlink.LinkByIndex(int(consumerIfindex))
-		if err != nil {
+		if err := p.checkEdgeLink(consumerIfindex, intent); err != nil {
 			return nil, err
-		}
-		if link.Type() != "veth" || link.Attrs().Name != intent.ConsumerDevice ||
-			link.Attrs().Alias != intent.ConsumerEdgeAlias {
-			return nil, fmt.Errorf("edge link %q does not belong to expected attachment", intent.ConsumerDevice)
 		}
 	}
 	if err := p.tables.SetPeer(consumerIfindex, consumerToken, intent.ConsumerNextHop); err != nil {

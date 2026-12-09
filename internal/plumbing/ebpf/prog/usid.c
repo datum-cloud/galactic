@@ -1483,6 +1483,20 @@ struct {
 	__type(value, __u8); // 1; the key's presence is the flag
 } edge_listener_link_table SEC(".maps");
 
+// service_guard_prog_table holds the kernel IDs of the usid_service_egress
+// programs whose service_path refuses an edge link's private service request
+// when the link is a public listener's or its edge gate is closed. The node
+// daemon writes the ID of each program it pins. galactic-router grants an
+// edge link a private service only while the program on that link has a row.
+// A datapath older than these checks has no such map, and its loader writes
+// no row, so the router refuses the grant on either. No program reads it.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 256);
+	__type(key, __u32); // usid_service_egress program ID
+	__type(value, __u8); // 1; the key's presence is the flag
+} service_guard_prog_table SEC(".maps");
+
 // listener_link reports whether ifindex is an Edge public listener's host
 // link.
 static USID_ALWAYS_INLINE int listener_link(__u32 ifindex)
