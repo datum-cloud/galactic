@@ -139,6 +139,9 @@ func (c *Client) call(ctx context.Context, path string, body, out any) (bool, er
 		return false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if transport := connectip.TransportFromContext(ctx); transport != "" {
+		req.Header.Set(HeaderTransport, transport)
+	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
 	resp, err := (&http.Client{Transport: transport}).Do(req)
 	if err != nil {

@@ -415,8 +415,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 		return
 	}
 	transport := transportOf(r)
-	lease, admitted, err := s.admit(WithRequestHost(WithRemote(r.Context(), r.RemoteAddr), r.Host), transport,
-		token, vpcName)
+	actx := WithTransport(WithRequestHost(WithRemote(r.Context(), r.RemoteAddr), r.Host), transport)
+	lease, admitted, err := s.admit(actx, transport, token, vpcName)
 	if !admitted {
 		setRetryAfter(w.Header(), retrySoon)
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeLimited,

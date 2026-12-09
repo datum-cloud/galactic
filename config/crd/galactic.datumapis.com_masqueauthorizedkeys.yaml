@@ -25,6 +25,12 @@ spec:
         - jsonPath: .status.conditions[?(@.type=="Ready")].status
           name: Ready
           type: string
+        - jsonPath: .status.session.transport
+          name: Transport
+          type: string
+        - jsonPath: .status.session.lastHeartbeatTime
+          name: Heartbeat
+          type: date
       name: v1alpha1
       schema:
         openAPIV3Schema:
@@ -703,6 +709,51 @@ spec:
                     same for the same key, endpoint and VPC, also after disable or
                     deletion.
                   type: string
+                session:
+                  description: |-
+                    Session is the key's live forwarding session, if any. The grant
+                    authority writes it on each admission and grant renewal, and removes
+                    it when the provider retires the session or, at its next sweep, once
+                    LastHeartbeatTime is more than 15 s (MASQUEAuthorizedKeySessionTTL) in
+                    the past. A reader treats a session past that TTL as disconnected.
+                    Writing it changes only this field: the authority's other status
+                    fields are written separately and keep their values.
+                  properties:
+                    instance:
+                      description: |-
+                        Instance is the EdgeInstance of the provider pod serving the session,
+                        as MASQUEEndpoint status.instances[].instanceName names it.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    lastHeartbeatTime:
+                      description: |-
+                        LastHeartbeatTime is when the authority last renewed the session's
+                        grant. A session whose LastHeartbeatTime is more than 15 s
+                        (MASQUEAuthorizedKeySessionTTL) in the past is disconnected, whether
+                        or not the authority has removed it yet.
+                      format: date-time
+                      type: string
+                    since:
+                      description: |-
+                        Since is when the authority admitted the session. It is omitted when
+                        the authority saw only the session's heartbeats, for example after
+                        the status was cleared while the session was still open.
+                      format: date-time
+                      type: string
+                    transport:
+                      description: |-
+                        Transport is the HTTP version the client's CONNECT-IP request uses:
+                        h3 (QUIC) or h2 (TCP). It is omitted when the provider did not report
+                        it, as an older provider does not.
+                      enum:
+                        - h3
+                        - h2
+                      type: string
+                  required:
+                    - instance
+                    - lastHeartbeatTime
+                  type: object
               type: object
           required:
             - spec

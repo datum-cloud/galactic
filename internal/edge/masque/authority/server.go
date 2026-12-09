@@ -70,6 +70,12 @@ type RetireRequest struct {
 	Service       ServiceRef `json:"service"`
 }
 
+// HeaderTransport carries the transport of the CONNECT-IP request an
+// Authorize call admits, h3 or h2. It is a header rather than a field of
+// AuthorizeRequest because the server refuses unknown fields: an authority
+// that predates it ignores the header instead of refusing the call.
+const HeaderTransport = "Masque-Transport"
+
 // errorBody is the body of a refused or failed call.
 type errorBody struct {
 	Error string `json:"error"`
@@ -193,6 +199,10 @@ func (s *Server) call(ctx context.Context, r *http.Request,
 	id, err := admission.IdentityFromUserInfo(user)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", connectip.ErrUnauthenticated, err)
+	}
+	switch transport := r.Header.Get(HeaderTransport); transport {
+	case transportH3, transportH2:
+		ctx = connectip.WithTransport(ctx, transport)
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, maxBody))
 	dec.DisallowUnknownFields()

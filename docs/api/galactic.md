@@ -1332,6 +1332,26 @@ _Appears in:_
 | `name` _string_ |  |  | MinLength: 1 <br /> |
 
 
+#### MASQUEAuthorizedKeySession
+
+
+
+MASQUEAuthorizedKeySession is the key's forwarding session on its
+endpoint. A key has at most one: a new session replaces the previous one.
+
+
+
+_Appears in:_
+- [MASQUEAuthorizedKeyStatus](#masqueauthorizedkeystatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `instance` _string_ | Instance is the EdgeInstance of the provider pod serving the session,<br />as MASQUEEndpoint status.instances[].instanceName names it. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
+| `transport` _string_ | Transport is the HTTP version the client's CONNECT-IP request uses:<br />h3 (QUIC) or h2 (TCP). It is omitted when the provider did not report<br />it, as an older provider does not. |  | Enum: [h3 h2] <br /> |
+| `since` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#time-v1-meta)_ | Since is when the authority admitted the session. It is omitted when<br />the authority saw only the session's heartbeats, for example after<br />the status was cleared while the session was still open. |  |  |
+| `lastHeartbeatTime` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#time-v1-meta)_ | LastHeartbeatTime is when the authority last renewed the session's<br />grant. A session whose LastHeartbeatTime is more than 15 s<br />(MASQUEAuthorizedKeySessionTTL) in the past is disconnected, whether<br />or not the authority has removed it yet. |  |  |
+
+
 #### MASQUEAuthorizedKeySpec
 
 
@@ -1369,6 +1389,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
+| `session` _[MASQUEAuthorizedKeySession](#masqueauthorizedkeysession)_ | Session is the key's live forwarding session, if any. The grant<br />authority writes it on each admission and grant renewal, and removes<br />it when the provider retires the session or, at its next sweep, once<br />LastHeartbeatTime is more than 15 s (MASQUEAuthorizedKeySessionTTL) in<br />the past. A reader treats a session past that TTL as disconnected.<br />Writing it changes only this field: the authority's other status<br />fields are written separately and keep their values. |  |  |
 | `prefix` _string_ | Prefix is the IPv6 /96 the key has on the endpoint in the VPC: the<br />spec's when one is assigned, otherwise the ledger's, which stays the<br />same for the same key, endpoint and VPC, also after disable or<br />deletion. |  |  |
 | `observedGeneration` _integer_ | ObservedGeneration is the generation the status describes. |  |  |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#condition-v1-meta) array_ | Conditions holds Ready. |  |  |

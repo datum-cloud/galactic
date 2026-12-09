@@ -119,6 +119,10 @@ type Grant struct {
 	Routes        []netip.Prefix                            `json:"routes"`
 	Revision      int64                                     `json:"revision"`
 	NotAfter      time.Time                                 `json:"notAfter"`
+
+	// owner is the UID of the MASQUEAuthorizedKey of a key-bound grant,
+	// whose session status the authority writes, and empty otherwise.
+	owner string
 }
 
 // Authority decides Authorize, Refresh and Retire calls of the provider pods
@@ -234,7 +238,18 @@ func (a *Authority) caller(id admission.Identity) error {
 // connectip.ErrForbidden for a disabled connector, another VPC or cell, a
 // recreated VPC or a retired allocation or authorization, ErrInvalid for a
 // malformed request, and ErrUnavailable when it cannot decide now.
+//
+// A grant of a MASQUEAuthorizedKey starts the key's status.session, with the
+// transport the provider reported for the call.
 func (a *Authority) Authorize(ctx context.Context, id admission.Identity, req AuthorizeRequest) (Grant, error) {
+	g, err := a.authorize(ctx, id, req)
+	if err == nil {
+		a.startSession(ctx, g.owner, sessionOf(ctx, id))
+	}
+	return g, err
+}
+
+func (a *Authority) authorize(ctx context.Context, id admission.Identity, req AuthorizeRequest) (Grant, error) {
 	if err := a.caller(id); err != nil {
 		return Grant{}, err
 	}
@@ -655,6 +670,7 @@ func (a *Authority) grant(s *galacticv1alpha1.EdgeService, r *Record, e Entry, v
 		VPC: r.VPC.Selector(), VPCUID: r.VPC.UID, VPCID: vpcID,
 		Service: ServiceRef{Namespace: s.Namespace, Name: s.Name, UID: string(s.UID)},
 		Prefix:  e.Prefix, Routes: r.Routes, Revision: r.Revision, NotAfter: s.Spec.ValidUntil.Time,
+		owner: r.Owner,
 	}, nil
 }
 
@@ -663,8 +679,18 @@ func (a *Authority) grant(s *galacticv1alpha1.EdgeService, r *Record, e Entry, v
 // validUntil from this call's grant read. It never accepts a new credential
 // revision and never renews an authorization that expired or was retired.
 // A refusal retires the authorization. It returns the errors Authorize
-// does.
+// does. A renewed grant of a MASQUEAuthorizedKey renews the heartbeat of the
+// key's status.session.
 func (a *Authority) Refresh(ctx context.Context, id admission.Identity, auth string, revision int64,
+	ref ServiceRef) (Grant, error) {
+	g, err := a.refresh(ctx, id, auth, revision, ref)
+	if err == nil {
+		a.heartbeat(ctx, g.owner, sessionOf(ctx, id))
+	}
+	return g, err
+}
+
+func (a *Authority) refresh(ctx context.Context, id admission.Identity, auth string, revision int64,
 	ref ServiceRef) (Grant, error) {
 	if err := a.caller(id); err != nil {
 		return Grant{}, err
@@ -832,7 +858,8 @@ func (a *Authority) renew(ctx context.Context, s *galacticv1alpha1.EdgeService, 
 // Retire ends the authorization auth of the calling pod, issued as
 // EdgeService ref: it is never renewed again, and its validUntil is set in
 // the past so core revokes what it admitted. Retiring a retired or deleted
-// authorization succeeds.
+// authorization succeeds. Retiring the grant of a MASQUEAuthorizedKey also
+// removes the key's status.session, if the calling pod's instance holds it.
 func (a *Authority) Retire(ctx context.Context, id admission.Identity, auth string, ref ServiceRef) error {
 	if err := a.caller(id); err != nil {
 		return err
@@ -847,7 +874,13 @@ func (a *Authority) Retire(ctx context.Context, id admission.Identity, auth stri
 	if err != nil {
 		return err
 	}
-	return a.retire(ctx, s, retireProvider, "")
+	if err := a.retire(ctx, s, retireProvider, ""); err != nil {
+		return err
+	}
+	if r, _, err := readRecord(ctx, a.Client, a.Namespace, s.Labels[LabelConnector]); err == nil {
+		a.endSession(ctx, r.Owner, sessionOf(ctx, id))
+	}
+	return nil
 }
 
 // retire marks s retired and moves its validUntil into the past, retrying
@@ -952,8 +985,9 @@ func retryDeadline(s *galacticv1alpha1.EdgeService) time.Time {
 
 // Sweep retires every issued authorization whose grant record is gone,
 // disabled, expired or at another revision, or that reached validUntil less
-// MaxSkew unrenewed, and deletes retired ones core has released. It returns
-// the errors it met.
+// MaxSkew unrenewed, and deletes retired ones core has released. It also
+// removes every MASQUEAuthorizedKey session whose heartbeat is older than
+// the session TTL. It returns the errors it met.
 func (a *Authority) Sweep(ctx context.Context) error {
 	var records corev1.SecretList
 	if err := a.Client.List(ctx, &records, client.InNamespace(a.Namespace),
@@ -1001,6 +1035,9 @@ func (a *Authority) Sweep(ctx context.Context) error {
 		if _, err := a.reap(ctx, s); err != nil {
 			errs = append(errs, fmt.Errorf("delete EdgeService %s/%s: %w", s.Namespace, s.Name, err))
 		}
+	}
+	if err := a.sweepSessions(ctx); err != nil {
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }
