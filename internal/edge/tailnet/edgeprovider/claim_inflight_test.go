@@ -77,7 +77,8 @@ func TestShutdownReleasesAClaimWhoseWriteWasCut(t *testing.T) {
 	}
 
 	var route galacticv1alpha1.EdgeRoute
-	if err := c.Get(ctx, client.ObjectKey{Namespace: podNS, Name: provider.RouteName(a.vpcUID, shard)}, &route); err != nil {
+	key := client.ObjectKey{Namespace: podNS, Name: provider.RouteName(a.vpcUID, shard)}
+	if err := c.Get(ctx, key, &route); err != nil {
 		t.Fatal(err)
 	}
 	if route.Spec.Claim == nil || !route.Spec.Claim.Released {
