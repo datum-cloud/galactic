@@ -121,7 +121,10 @@ func (r *ServiceRoutePolicyReconciler) retryHeld(logger logr.Logger, key types.N
 	}
 	r.heldBackoff[key] = min(2*wait, serviceRouteMapResyncInterval)
 	if result.RequeueAfter == 0 || result.RequeueAfter > wait {
+		// A held consumer's retry is not a periodic recheck, so it must not
+		// keep the resyncPriority of the result it replaces.
 		result.RequeueAfter = wait
+		result.Priority = new(defaultPriority)
 	}
 	return result
 }
@@ -181,7 +184,22 @@ func (r *ServiceRoutePolicyReconciler) Reconcile(ctx context.Context, req ctrl.R
 		errorReason = serviceroute.ReconcileOther
 	}
 	r.Metrics.ObserveReconcile(errorReason, time.Since(start))
-	return result, err
+	return withDefaultPriority(result, err), err
+}
+
+// withDefaultPriority sets the default queue priority on result unless it is
+// a periodic recheck at resyncPriority with no error. controller-runtime
+// requeues an error, a RequeueAfter and a Requeue at result.Priority, and
+// when that is nil at the priority the request was dequeued at, so without
+// this a policy reached by a low-priority recheck or fan-out would retry a
+// failure or a held consumer behind every other policy. An error ignores
+// RequeueAfter and retries with backoff, so it always gets the default
+// priority, even from a result that carries resyncPriority.
+func withDefaultPriority(result ctrl.Result, err error) ctrl.Result {
+	if err != nil || result.Priority == nil {
+		result.Priority = new(defaultPriority)
+	}
+	return result
 }
 
 // reconcilePolicy is Reconcile without its metric. It sets *errorReason to

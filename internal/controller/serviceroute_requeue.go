@@ -28,7 +28,7 @@ import (
 // requestQueue is the controller's work queue.
 type requestQueue = workqueue.TypedRateLimitingInterface[reconcile.Request]
 
-// resyncPriority is the queue priority of work that no event aimed at one
+// resyncPriority is the queue priority of work that no event aims at one
 // policy: the periodic recheck of every programmed policy, and the requeue of
 // every policy that a policy or routing dependency change fans out to. An
 // event that targets a policy, such as its own spec change or a change to one
@@ -36,6 +36,10 @@ type requestQueue = workqueue.TypedRateLimitingInterface[reconcile.Request]
 // queue then reconciles that policy next instead of in its old place behind
 // every other policy, so a new consumer's route does not wait a whole pass.
 const resyncPriority = handler.LowPriority
+
+// defaultPriority is the queue priority of every other requeue, including
+// error and held-consumer retries (withDefaultPriority, retryHeld).
+const defaultPriority = 0
 
 // resyncResult requeues a policy after d at resyncPriority.
 func resyncResult(d time.Duration) ctrl.Result {
@@ -59,6 +63,7 @@ func fanOutAtResyncPriority(fn handler.MapFunc) handler.EventHandler {
 		CreateFunc: func(ctx context.Context, e event.CreateEvent, q requestQueue) {
 			enqueue(ctx, q, e.Object)
 		},
+		// Only the new object is mapped; the mappers this wraps ignore it.
 		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q requestQueue) {
 			enqueue(ctx, q, e.ObjectNew)
 		},
