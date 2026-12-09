@@ -31,7 +31,11 @@ is one the node daemon recorded in `service_guard_prog_table`. A link still
 running an older program gets no grant until it is reattached. The router logs
 a warning, holds the grant as it holds one for a missing interface, and grants
 it on the next check after the reattach. The node's programming report does not
-show the held grant, so check the router log after a partial rollout.
+show the held grant, so check the router log after a partial rollout. Roll out
+the node daemon, which carries the new datapath and loader, on every gateway
+node before the router. A router that runs first finds no
+`service_guard_prog_table` and withholds every edge grant until the daemon is
+updated and the links are reattached. This is intended fail-closed behavior.
 Then update router and readiness
 readers in every serving cell; only then enable the writer. Old readers ignore
 refs, and an old CRD may prune or reject them. Verify readback and matching

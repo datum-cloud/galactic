@@ -93,6 +93,15 @@ func TestUnguardedEdgeLinkWithholdsOnlyItsGrant(t *testing.T) {
 	if sets := programmer.appliedRefs[intentKey(edge)]; len(sets) != 1 || len(sets[0]) != 0 {
 		t.Fatalf("repair granted the unguarded edge link: %#v", sets)
 	}
+	if _, logged := programmer.unguardedEdgeLinks[edge.ConsumerDevice]; !logged {
+		t.Fatal("unguarded edge link was not noted")
+	}
+	if err := programmer.Remove(edge); err != nil {
+		t.Fatalf("Remove unguarded edge intent: %v", err)
+	}
+	if _, logged := programmer.unguardedEdgeLinks[edge.ConsumerDevice]; logged {
+		t.Fatal("removed edge intent left its unguarded mark")
+	}
 }
 
 // Repair grants an edge link once it runs a guarded classifier, and withdraws

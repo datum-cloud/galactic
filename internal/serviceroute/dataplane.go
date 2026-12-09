@@ -293,6 +293,7 @@ func (p *EBPFRouteProgrammer) Remove(intent RouteIntent) error {
 	if err := p.ensureOpen(); err != nil {
 		return err
 	}
+	p.forgetUnguardedEdgeLink(intent)
 	key := intentKey(intent)
 	if err := p.retryRollback(key); err != nil {
 		p.markSyncFailure(key)
@@ -329,12 +330,21 @@ func (p *EBPFRouteProgrammer) Remove(intent RouteIntent) error {
 	return errors.Join(errs...)
 }
 
+// forgetUnguardedEdgeLink drops the logged-once mark for a removed edge
+// intent, so a later unguarded state on the same device logs again.
+func (p *EBPFRouteProgrammer) forgetUnguardedEdgeLink(intent RouteIntent) {
+	if intent.ConsumerEdgeAlias != "" {
+		delete(p.unguardedEdgeLinks, intent.ConsumerDevice)
+	}
+}
+
 func (p *EBPFRouteProgrammer) Cleanup(intent RouteIntent) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if err := p.ensureOpen(); err != nil {
 		return err
 	}
+	p.forgetUnguardedEdgeLink(intent)
 	if err := p.retryRollback(intentKey(intent)); err != nil {
 		return fmt.Errorf("retry prior service route rollback: %w", err)
 	}
