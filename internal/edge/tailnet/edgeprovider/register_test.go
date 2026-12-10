@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	coordinationv1 "k8s.io/api/coordination/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -34,9 +33,11 @@ type registerHarness struct {
 	c       client.Client
 	creates atomic.Int32
 	allowed atomic.Bool
-	// skew moves the lease clock forward, past a new lease's takeover wait.
-	skew atomic.Int64
 }
+
+// registerParams are short lease parameters, so a new lease's takeover
+// wait passes on the real clock within the test.
+var registerParams = claim.Params{Duration: 2 * time.Second, MaxDrift: 0.001}
 
 func newRegisterHarness(t *testing.T, mode Mode, createErr error) *registerHarness {
 	t.Helper()
@@ -56,11 +57,11 @@ func newRegisterHarness(t *testing.T, mode Mode, createErr error) *registerHarne
 		},
 	}).Build()
 	start := time.Now()
-	clock := func() time.Duration { return time.Since(start) + time.Duration(h.skew.Load()) }
+	clock := func() time.Duration { return time.Since(start) }
 	p, err := New(Config{
 		Client: h.c, Provider: providerName, Mode: mode, Slots: 1,
 		Pod: Pod{Namespace: podNS, Name: "provider-0", UID: testPodUID, Node: nodeName},
-		Claims: &claim.Instance{ID: "holder", Clock: clock, Params: params,
+		Claims: &claim.Instance{ID: "holder", Clock: clock, Params: registerParams,
 			Store: provider.InstanceStore{Client: h.c, Namespace: podNS}},
 		OpenDevice:  func(string) (datapath.PacketDevice, error) { return nil, nil },
 		StartEngine: func(context.Context, EngineParams) (Engine, error) { return nil, nil },
@@ -73,10 +74,6 @@ func newRegisterHarness(t *testing.T, mode Mode, createErr error) *registerHarne
 	p.registerWait = func(int) time.Duration { return time.Millisecond }
 	h.p = p
 	return h
-}
-
-func (h *registerHarness) instanceName() string {
-	return provider.NewInstance(podNS, providerName, "provider-0", testPodUID, nodeName, "").Name
 }
 
 func (h *registerHarness) run(ctx context.Context) <-chan error {
@@ -128,12 +125,7 @@ func TestRunWaitsForApproval(t *testing.T) {
 			}
 
 			h.allowed.Store(true)
-			waitFor(t, "the lease record", func() bool {
-				var l coordinationv1.Lease
-				return h.c.Get(ctx, client.ObjectKey{Namespace: podNS, Name: h.instanceName()}, &l) == nil
-			})
 			// A new lease is taken only after its takeover wait.
-			h.skew.Store(int64(params.TakeoverWait() + time.Second))
 			waitFor(t, "ready", h.p.Ready)
 			var inst galacticv1alpha1.EdgeInstanceList
 			if err := h.c.List(ctx, &inst, client.InNamespace(podNS)); err != nil || len(inst.Items) != 1 {
