@@ -30,6 +30,12 @@ import (
 	"go.datum.net/galactic/internal/edge/tailnet/external"
 )
 
+// The EdgeInstance and EdgeService names the external unit tests use.
+const (
+	testInstanceName = "ei-pod-uid"
+	testServiceName  = "et-corp"
+)
+
 // TestExternalHostname: the hostname is datum-<vpc>-<slot>, one DNS label.
 func TestExternalHostname(t *testing.T) {
 	long := "a-very-long-vpc-name-that-will-not-fit-in-one-dns-label-with-its-prefix"
@@ -140,10 +146,10 @@ func TestExternalKeepsEngineOnReadError(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			p.inst = &galacticv1alpha1.EdgeInstance{ObjectMeta: metav1.ObjectMeta{Name: "ei-pod-uid"}}
+			p.inst = &galacticv1alpha1.EdgeInstance{ObjectMeta: metav1.ObjectMeta{Name: testInstanceName}}
 			e := &logoutEngine{}
 			e.set(datapath.Netmap{NodeID: "node", ApprovedRoutes: []netip.Prefix{externalPrefix}}, true)
-			a := &attachment{svc: types.NamespacedName{Namespace: tenantNS, Name: "et-corp"}, svcUID: "svc-uid",
+			a := &attachment{svc: types.NamespacedName{Namespace: tenantNS, Name: testServiceName}, svcUID: "svc-uid",
 				tailnet: types.NamespacedName{Namespace: tenantNS, Name: externalName}, name: "ea-pod-uid-svc-uid",
 				engine: e, routes: []netip.Prefix{externalPrefix}}
 			if err := p.reconcileExternal(context.Background(), a, "et-uid"); err == nil {
@@ -186,8 +192,8 @@ func TestReportResync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.inst = &galacticv1alpha1.EdgeInstance{ObjectMeta: metav1.ObjectMeta{Name: "ei-pod-uid"}}
-	a := &attachment{svc: types.NamespacedName{Namespace: tenantNS, Name: "et-corp"}, svcUID: "svc-uid"}
+	p.inst = &galacticv1alpha1.EdgeInstance{ObjectMeta: metav1.ObjectMeta{Name: testInstanceName}}
+	a := &attachment{svc: types.NamespacedName{Namespace: tenantNS, Name: testServiceName}, svcUID: "svc-uid"}
 	ctx := context.Background()
 	key := client.ObjectKey{Namespace: podNS, Name: ReportName(testPodUID, "svc-uid")}
 	exists := func() bool {
@@ -269,18 +275,18 @@ func TestExternalRetriesRejected(t *testing.T) {
 			ctx := context.Background()
 			et := &galacticv1alpha1.ExternalTailnet{
 				ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: externalName, UID: "et-uid"},
-				Spec: galacticv1alpha1.ExternalTailnetSpec{VPCRef: galacticv1alpha1.EdgeVPCReference{Name: "prod"},
+				Spec: galacticv1alpha1.ExternalTailnetSpec{VPCRef: galacticv1alpha1.EdgeVPCReference{Name: haVPCName},
 					Tags: []string{externalTag}, AdvertisedPrefixes: []string{externalPrefix.String()}},
 			}
-			a := &attachment{svc: types.NamespacedName{Namespace: tenantNS, Name: "et-corp"}, svcUID: "svc-uid",
+			a := &attachment{svc: types.NamespacedName{Namespace: tenantNS, Name: testServiceName}, svcUID: "svc-uid",
 				tailnet: types.NamespacedName{Namespace: tenantNS, Name: externalName}, name: "ea-pod-uid-svc-uid"}
 			att := &galacticv1alpha1.EdgeAttachment{
 				ObjectMeta: metav1.ObjectMeta{Namespace: podNS, Name: a.name},
 				Spec: galacticv1alpha1.EdgeAttachmentSpec{
 					ProviderRef: galacticv1alpha1.EdgeProviderReference{Name: providerName},
-					ServiceRef: galacticv1alpha1.EdgeServiceReference{Namespace: tenantNS, Name: "et-corp",
+					ServiceRef: galacticv1alpha1.EdgeServiceReference{Namespace: tenantNS, Name: testServiceName,
 						UID: "svc-uid"},
-					InstanceRef: galacticv1alpha1.EdgeInstanceReference{Name: "ei-pod-uid"}, PodUID: testPodUID,
+					InstanceRef: galacticv1alpha1.EdgeInstanceReference{Name: testInstanceName}, PodUID: testPodUID,
 				},
 				Status: galacticv1alpha1.EdgeAttachmentStatus{PacketDevice: "edge0", NodeName: nodeName,
 					Conditions: []metav1.Condition{{Type: galacticv1alpha1.EdgeAttachmentProgrammed,
@@ -312,7 +318,7 @@ func TestExternalRetriesRejected(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			p.inst = &galacticv1alpha1.EdgeInstance{ObjectMeta: metav1.ObjectMeta{Name: "ei-pod-uid"}}
+			p.inst = &galacticv1alpha1.EdgeInstance{ObjectMeta: metav1.ObjectMeta{Name: testInstanceName}}
 
 			if err := p.reconcileExternal(ctx, a, "et-uid"); err == nil {
 				t.Fatal("reconcile succeeded on a rejected registration")
