@@ -45,6 +45,9 @@ type session struct {
 	done    chan struct{}
 	ended   atomic.Bool
 	endOnce sync.Once
+	// endReason is what the client is told when the request ends. It is
+	// set before done closes.
+	endReason connectip.EndReason
 	// notAfter is the grant's current deadline in Unix nanoseconds on
 	// cfg.Now; every packet reads it.
 	notAfter atomic.Int64
@@ -114,6 +117,31 @@ func (s *session) Routes() []netip.Prefix { return s.grant.Routes }
 // Done implements connectip.Lease.
 func (s *session) Done() <-chan struct{} { return s.done }
 
+// EndReason implements connectip.EndReasoner. It is only meaningful once
+// Done is closed.
+func (s *session) EndReason() connectip.EndReason {
+	select {
+	case <-s.done:
+		return s.endReason
+	default:
+		return connectip.EndReasonNone
+	}
+}
+
+// clientEndReason returns the SESSION_END reason for a request that ends
+// with reason: replaced, or revoked when its grant was revoked, refused on
+// refresh or expired. Any other end gives the client no reason, and it
+// reconnects.
+func clientEndReason(reason string) connectip.EndReason {
+	switch reason {
+	case reasonReplaced:
+		return connectip.EndReasonReplaced
+	case reasonRevoked, reasonGrantRevoked, reasonGrantExpired:
+		return connectip.EndReasonRevoked
+	}
+	return connectip.EndReasonNone
+}
+
 // end stops the request's forwarding and signals Done. The end is counted
 // before Done closes, so anyone who sees Done also sees the count. It may be
 // called with Adapter.mu held.
@@ -122,6 +150,7 @@ func (s *session) end(reason string) {
 		s.ended.Store(true)
 		label := endReason(reason)
 		requestEnds.WithLabelValues(label).Inc()
+		s.endReason = clientEndReason(reason)
 		close(s.done)
 		s.a.log.Info("request ended", "session", s.info.ID, "connector", s.info.Connector, "reason", reason,
 			"endReason", label, "serviceUID", s.grant.Service.UID, "attachment", s.info.Attachment,

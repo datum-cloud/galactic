@@ -22,6 +22,9 @@ const (
 	capsuleAddressAssign      = 0x01
 	capsuleAddressRequest     = 0x02
 	capsuleRouteAdvertisement = 0x03
+	// capsuleSessionEnd is Datum's SESSION_END: its value is one
+	// variable-length integer, the EndReason.
+	capsuleSessionEnd = 0x67616c02
 )
 
 const (
@@ -115,6 +118,13 @@ func appendDatagram(b, pkt []byte) []byte {
 	b = appendCapsuleHeader(b, capsuleDatagram, 1+len(pkt))
 	b = quicvarint.Append(b, 0)
 	return append(b, pkt...)
+}
+
+// appendSessionEnd appends a SESSION_END capsule carrying reason.
+func appendSessionEnd(b []byte, reason EndReason) []byte {
+	v := quicvarint.Append(nil, uint64(reason))
+	b = appendCapsuleHeader(b, capsuleSessionEnd, len(v))
+	return append(b, v...)
 }
 
 // assignment is one Assigned Address entry; request ID 0 is unsolicited.

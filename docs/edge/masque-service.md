@@ -529,6 +529,19 @@ A client whose UDP/443 is blocked sends the same request over HTTP/2 with TLS on
 - **Slow readers.** A capsule write that cannot finish in 5 seconds ends its request. Another request on the same connection keeps forwarding. Over HTTP/3, every request on a QUIC connection shares one datagram send queue, so a blocked packet write closes the client's whole QUIC connection.
 - **Moving between transports.** A connector that reconnects over HTTP/2 while its HTTP/3 tunnel still exists is admitted again through the adapter. The adapter treats the new request as a [replacement](masque-provider.md#replacing-a-connectors-request): the old session ends before the new one forwards, so the connector never has two forwarding owners. A replacement on another pod goes through the grant authority's [cross-instance replacement](../designs/masque/contract.md#cross-instance-replacement-and-stale-cleanup).
 
+## Ending a session
+
+When the provider ends an accepted request on purpose, it first sends the client a `SESSION_END` capsule on the request stream, then closes the stream cleanly, over HTTP/3 and HTTP/2 alike. It never resets the stream after sending one. The capsule type is `0x67616c02`, sent as an 8-byte variable-length integer. Its value is one variable-length integer, the reason. [Replacement](masque-provider.md#replacing-a-connectors-request) and [grant refresh](masque-provider.md#grant-refresh-and-revocation) describe when each applies.
+
+| Reason | Sent when                                                      | Client action                                    |
+| ------ | -------------------------------------------------------------- | ------------------------------------------------ |
+| 1      | Another request of the same connector replaced this one        | Stops; another client holds the connector        |
+| 2      | The grant was revoked, refused on refresh or past its deadline | Fetches the credential again before reconnecting |
+
+For example, a `SESSION_END` with reason 1 is the bytes `c0 00 00 00 67 61 6c 02 01 01`. A request that ends any other way, such as a lost Lease, a closed attachment, a changed grant or a transport failure, gets no capsule, and the client reconnects with backoff.
+
+The capsule never delays the end. Over HTTP/3 it is sent only if the stream can take it at once. Over HTTP/2 its write gets 250 ms, since a replacement waits at most 1 second for the request it replaces to close.
+
 ## Startup and readiness
 
 At start the service registers the pod's `EdgeInstance`, opens its UDP and TCP listeners and starts renewing the instance's Lease. `/readyz` answers 200 only while the listeners are open and the pod holds the Lease at a valid epoch. A pod without its Lease admits no request, so a readiness gate keeps it out of a Service's endpoints until then. `/healthz` answers 200 while the process runs.

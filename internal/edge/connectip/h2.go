@@ -195,7 +195,7 @@ func (h *h2Request) accept(w http.ResponseWriter) (tunnel, error) {
 }
 
 // h2Tunnel carries one request's capsules on its HTTP/2 stream. It applies
-// the checks connect-ip-go applies to HTTP/3 datagrams that the session's
+// the checks h3Tunnel applies to HTTP/3 datagrams that the session's
 // packetPolicy does not: toward the client it drops a packet whose hop
 // limit would reach zero and decrements the rest (RFC 9484, Section 4.3),
 // and it answers a packet over maxH2Packet with Packet Too Big.
@@ -279,7 +279,7 @@ func (t *h2Tunnel) WritePacket(b []byte) ([]byte, error) {
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
 	t.out = appendDatagram(t.out[:0], b)
-	return nil, t.writeLocked(t.out, false)
+	return nil, t.writeLocked(t.out, 0)
 }
 
 // AssignAddresses sends an unsolicited ADDRESS_ASSIGN of prefixes.
@@ -306,6 +306,12 @@ func (t *h2Tunnel) receiveAddressRequest(ctx context.Context) (addressRequest, e
 	case <-t.closed:
 		return addressRequest{}, net.ErrClosed
 	}
+	return addressRequestOf(reqs, t.write), nil
+}
+
+// addressRequestOf returns the addressRequest for reqs, whose answer write
+// sends as one ADDRESS_ASSIGN.
+func addressRequestOf(reqs []assignment, write func([]byte) error) addressRequest {
 	prefixes := make([]netip.Prefix, len(reqs))
 	for i, r := range reqs {
 		prefixes[i] = r.prefix
@@ -324,9 +330,9 @@ func (t *h2Tunnel) receiveAddressRequest(ctx context.Context) (addressRequest, e
 		for _, p := range additional {
 			entries = append(entries, assignment{prefix: p})
 		}
-		return t.write(appendAddressAssign(nil, entries))
+		return write(appendAddressAssign(nil, entries))
 	}
-	return addressRequest{prefixes: prefixes, respond: respond}, nil
+	return addressRequest{prefixes: prefixes, respond: respond}
 }
 
 // rejectedPrefix is the assignment that rejects a request for p: the
@@ -342,17 +348,26 @@ func rejectedPrefix(p netip.Prefix) netip.Prefix {
 func (t *h2Tunnel) write(b []byte) error {
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
-	return t.writeLocked(b, true)
+	return t.writeLocked(b, deliveryTimeout)
 }
 
-// writeLocked writes b, within deliveryTimeout when timed. Packet writes are
-// untimed because proxySession's watchdog bounds them. A timed write sets
+// sendSessionEnd writes a SESSION_END within sessionEndTimeout, so a client
+// that stopped reading cannot delay the request's end.
+func (t *h2Tunnel) sendSessionEnd(reason EndReason) error {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
+	return t.writeLocked(appendSessionEnd(nil, reason), sessionEndTimeout)
+}
+
+// writeLocked writes b within timeout, or untimed when timeout is 0. Packet
+// writes are untimed because proxySession's watchdog bounds them. A timed write sets
 // its deadline before checking for Close, so Close's own deadline wins over
 // a write in progress. HTTP/2 resets a stream whose write deadline passes
 // even with no write pending, so a completed write clears it.
-func (t *h2Tunnel) writeLocked(b []byte, timed bool) error {
+func (t *h2Tunnel) writeLocked(b []byte, timeout time.Duration) error {
+	timed := timeout > 0
 	if timed {
-		_ = t.rc.SetWriteDeadline(time.Now().Add(deliveryTimeout))
+		_ = t.rc.SetWriteDeadline(time.Now().Add(timeout))
 	}
 	select {
 	case <-t.closed:
@@ -390,7 +405,7 @@ func (t *h2Tunnel) Close() error {
 
 // packetTooBig returns an ICMPv6 Packet Too Big for pkt, from pkt's
 // destination to its source, quoting as much of pkt as fits in a 1280-byte
-// packet. It is what connect-ip-go returns over HTTP/3.
+// packet.
 func packetTooBig(pkt []byte, mtu int) ([]byte, error) {
 	src, dst := pkt[24:40], pkt[8:24]
 	const maxQuote = MinInnerMTU - ipv6HeaderLen - 8

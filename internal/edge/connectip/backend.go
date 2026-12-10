@@ -87,3 +87,26 @@ type Lease interface {
 	Done() <-chan struct{}
 	Close() error
 }
+
+// EndReason is why the provider ended a request on purpose. The server
+// sends it to the client in a SESSION_END capsule before closing the
+// request stream, so the client can stop reconnecting.
+type EndReason uint64
+
+// End reasons, the values of the SESSION_END capsule.
+const (
+	// EndReasonNone gives no reason; the server sends no capsule.
+	EndReasonNone EndReason = 0
+	// EndReasonReplaced means another request of the same connector took
+	// over.
+	EndReasonReplaced EndReason = 1
+	// EndReasonRevoked means the request's grant was revoked, refused on
+	// refresh or expired.
+	EndReasonRevoked EndReason = 2
+)
+
+// EndReasoner is implemented by a Lease that can say why it ended. The
+// server reads EndReason once Done is closed.
+type EndReasoner interface {
+	EndReason() EndReason
+}
