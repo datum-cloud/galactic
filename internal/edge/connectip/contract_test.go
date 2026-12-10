@@ -11,6 +11,9 @@ import (
 	"testing"
 )
 
+// latestContract is the newest supported contract version.
+const latestContract = "0.3"
+
 func TestSupportedContract(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
@@ -18,7 +21,7 @@ func TestSupportedContract(t *testing.T) {
 		want   bool
 	}{
 		{"Missing", nil, true},
-		{"Supported", []string{"0.3"}, true},
+		{"Supported", []string{latestContract}, true},
 		{"OlderSupported", []string{"0.1"}, true},
 		{"PatchOfSupported", []string{"0.2.4"}, true},
 		{"Whitespace", []string{" 0.2 "}, true},
@@ -29,7 +32,7 @@ func TestSupportedContract(t *testing.T) {
 		{"NotANumber", []string{"0.x"}, false},
 		{"LeadingZero", []string{"0.03"}, false},
 		{"List", []string{"0.2, 0.3"}, false},
-		{"Repeated", []string{"0.2", "0.3"}, false},
+		{"Repeated", []string{"0.2", latestContract}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			r, _ := http.NewRequestWithContext(t.Context(), http.MethodConnect, "https://example.test"+TemplatePath, nil)
@@ -90,7 +93,7 @@ func TestRefusesUnsupportedContract(t *testing.T) {
 		t.Errorf("Admit ran %d times for a refused version", n)
 	}
 
-	h.Set(ContractVersionHeader, "0.3")
+	h.Set(ContractVersionHeader, latestContract)
 	s := open(t, cc, env.newRequest(t, h))
 	_ = s.conn.Close()
 }
