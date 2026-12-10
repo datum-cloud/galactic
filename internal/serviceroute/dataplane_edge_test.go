@@ -183,3 +183,51 @@ func TestUnreadableGuardWithdrawsEdgeGrant(t *testing.T) {
 		t.Fatalf("route deletes = %d, want 1", routes.deletes)
 	}
 }
+
+// HeldEdgeGrants counts a desired edge intent while its grant is withheld for
+// an unguarded classifier, and stops counting it once repair grants it or it
+// is removed. A workload intent never counts.
+func TestHeldEdgeGrantsFollowsTheGuard(t *testing.T) {
+	routes := &recordingTable{}
+	guarded := false
+	programmer := edgeTestProgrammer(routes, &guarded)
+	edge := edgeTestIntent()
+	workload := localTestIntent()
+	workload.ConsumerDevice = testOtherConsumerDevice
+
+	if got := programmer.HeldEdgeGrants(); got != 0 {
+		t.Fatalf("held edge grants before any intent = %d, want 0", got)
+	}
+	if err := programmer.Apply(edge); err != nil {
+		t.Fatalf("Apply unguarded edge intent: %v", err)
+	}
+	if err := programmer.Apply(workload); err != nil {
+		t.Fatalf("Apply workload intent: %v", err)
+	}
+	if got := programmer.HeldEdgeGrants(); got != 1 {
+		t.Fatalf("held edge grants with an unguarded link = %d, want 1", got)
+	}
+
+	guarded = true
+	if err := programmer.Initialize(); err != nil {
+		t.Fatalf("repair after reattach: %v", err)
+	}
+	if got := programmer.HeldEdgeGrants(); got != 0 {
+		t.Fatalf("held edge grants after reattach = %d, want 0", got)
+	}
+
+	guarded = false
+	if err := programmer.Initialize(); err != nil {
+		t.Fatalf("repair after downgrade: %v", err)
+	}
+	if got := programmer.HeldEdgeGrants(); got != 1 {
+		t.Fatalf("held edge grants after losing the guard = %d, want 1", got)
+	}
+
+	if err := programmer.Remove(edge); err != nil {
+		t.Fatalf("Remove edge intent: %v", err)
+	}
+	if got := programmer.HeldEdgeGrants(); got != 0 {
+		t.Fatalf("held edge grants after Remove = %d, want 0", got)
+	}
+}

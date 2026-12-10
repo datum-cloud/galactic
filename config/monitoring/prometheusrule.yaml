@@ -631,6 +631,22 @@ spec:
               attachment, because its PodSubnet is missing or of the other address family from the service.
               They forward to the destination address instead, which IPv4 services and attachments with
               several subnets cannot use. The router's "no consumer next hop" log lines name each attachment.
+        - alert: GalacticServiceRouteEdgeGrantHeld
+          expr: galactic_service_route_held_edge_grants{job="galactic-router"} > 0
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $value }} private service grants on {{ $labels.node }}'s edge links are withheld"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticservicerouteedgegrantheld"
+            description: >-
+              {{ $value }} private service grants on {{ $labels.node }}'s edge links are withheld because the
+              link's service classifier does not enforce the edge source and public listener checks. The node's
+              programming report still reads programmed, but these consumers get no traffic. Roll out the node
+              daemon on the node, then reattach each link the router's "withholding a private service grant" log
+              lines name.
         - alert: GalacticRouterMetricsDown
           expr: up{job=~"galactic-router|galactic-router-rr"} == 0
           for: 5m

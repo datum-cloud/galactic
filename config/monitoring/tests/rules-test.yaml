@@ -2948,6 +2948,39 @@ tests:
         alertname: GalacticServiceRouteProgrammingFailing
         exp_alerts: []
 
+  # Edge grants withheld for an unguarded service classifier alert while they
+  # persist; one granted after a prompt reattach does not.
+  - interval: 30s
+    input_series:
+      - series: 'galactic_service_route_held_edge_grants{job="galactic-router",node="held"}'
+        values: "2x60"
+      - series: 'galactic_service_route_held_edge_grants{job="galactic-router",node="reattached"}'
+        values: "1x10 0x50"
+      - series: 'galactic_service_route_held_edge_grants{job="galactic-router",node="guarded"}'
+        values: "0x60"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GalacticServiceRouteEdgeGrantHeld
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: GalacticServiceRouteEdgeGrantHeld
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              job: galactic-router
+              node: held
+            exp_annotations:
+              summary: "2 private service grants on held's edge links are withheld"
+              runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticservicerouteedgegrantheld"
+              description: >-
+                2 private service grants on held's edge links are withheld because the
+                link's service classifier does not enforce the edge source and public listener checks. The node's
+                programming report still reads programmed, but these consumers get no traffic. Roll out the node
+                daemon on the node, then reattach each link the router's "withholding a private service grant" log
+                lines name.
+
   # Attachments stuck in Programming fire per provider and reason, the max of
   # both replicas; a short Pending blip and Active attachments do not.
   - interval: 30s

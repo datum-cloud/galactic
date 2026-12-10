@@ -62,6 +62,7 @@ type Metrics struct {
 	operations      *prometheus.CounterVec
 	programmed      prometheus.Gauge
 	unresolved      prometheus.Gauge
+	heldEdge        prometheus.Gauge
 	producers       *prometheus.GaugeVec
 }
 
@@ -97,6 +98,13 @@ func NewMetrics() *Metrics {
 			Name:      "unresolved_next_hops",
 			Help: "Tracked service paths with no next hop for their consumer attachment, " +
 				"which forward to the destination address instead.",
+		}),
+		heldEdge: metrics.NewGauge(prometheus.GaugeOpts{
+			Namespace: metricsNamespace,
+			Name:      "held_edge_grants",
+			Help: "Tracked edge service paths whose grant is withheld because the edge link's " +
+				"service classifier does not enforce the edge checks. Reattach the link after " +
+				"rolling out the node daemon.",
 		}),
 		producers: metrics.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: metricsNamespace,
@@ -147,6 +155,14 @@ func (m *Metrics) SetProgrammedRoutes(count int) {
 func (m *Metrics) SetUnresolvedNextHops(count int) {
 	if m != nil {
 		m.unresolved.Set(float64(count))
+	}
+}
+
+// SetHeldEdgeGrants records how many tracked edge paths have their grant
+// withheld for an unguarded service classifier.
+func (m *Metrics) SetHeldEdgeGrants(count int) {
+	if m != nil {
+		m.heldEdge.Set(float64(count))
 	}
 }
 
