@@ -47,9 +47,13 @@ type externalState struct {
 	// tailnet refused the key, or there is no key copy. Empty otherwise.
 	rejection galacticv1alpha1.ExternalTailnetReportRejection
 	// rejectedKey is the digest of the registration the tailnet last
-	// refused: the key and the requested tags (registrationDigest). The
-	// engine is not started again until the key copy or the tags change.
-	rejectedKey string
+	// refused: the key and the requested tags (registrationDigest).
+	// rejections counts the refusals of that registration in a row, and
+	// retryRejected is when it may be tried again (rejectBackoff). A
+	// changed key copy or changed tags are tried at once.
+	rejectedKey   string
+	rejections    int
+	retryRejected time.Time
 	// startedKey is the digest of the key the running engine started with,
 	// and startedTags the ACL tags it registered with, sorted.
 	startedKey  string
@@ -163,10 +167,7 @@ func (p *Provider) reconcileExternal(ctx context.Context, a *attachment, ownerUI
 	}
 	tags := slices.Sorted(slices.Values(et.Spec.Tags))
 	registration := registrationDigest(digest, tags)
-	if a.engine == nil && a.ext.rejection == galacticv1alpha1.ExternalTailnetReportCredentialsRejected &&
-		a.ext.rejectedKey == registration {
-		// The same key and tags fail the same way; wait for either to
-		// change. A tailnet also refuses a key that lacks a requested tag.
+	if a.engine == nil && p.backingOff(a, registration) {
 		return nil
 	}
 	routes, err := advertisedPrefixes(&et)
@@ -202,8 +203,7 @@ func (p *Provider) reconcileExternal(ctx context.Context, a *attachment, ownerUI
 	})
 	switch {
 	case errors.Is(err, datapath.ErrCredentialsRejected):
-		p.setRejection(a, galacticv1alpha1.ExternalTailnetReportCredentialsRejected, registration)
-		a.ext.failures = 0
+		p.rejected(a, registration)
 	case err != nil && started:
 		// Such as a rate-limited registration, an unreachable control
 		// server, or a tailnet that requires logging.
@@ -213,6 +213,7 @@ func (p *Provider) reconcileExternal(ctx context.Context, a *attachment, ownerUI
 		p.setRejection(a, "", "")
 		if started {
 			a.ext.startedKey, a.ext.startedTags, a.ext.failures = digest, tags, 0
+			a.ext.rejections = 0
 		}
 	}
 	if err != nil {
@@ -575,6 +576,39 @@ func startBackoff(n int) time.Duration {
 		d *= 2
 	}
 	return min(d, time.Minute)
+}
+
+// backingOff reports whether the tailnet last refused registration, the
+// digest of a key and its tags, and rejectBackoff has not yet passed since.
+// The same key and tags usually fail the same way, but a change to the
+// tailnet's policy, such as a tag owner for a requested tag, can make them
+// valid.
+func (p *Provider) backingOff(a *attachment, registration string) bool {
+	return a.ext.rejection == galacticv1alpha1.ExternalTailnetReportCredentialsRejected &&
+		a.ext.rejectedKey == registration && p.cfg.Now().Before(a.ext.retryRejected)
+}
+
+// rejected records that the tailnet refused registration, and when it may be
+// tried again. Refusals of one registration in a row lengthen the wait.
+func (p *Provider) rejected(a *attachment, registration string) {
+	if a.ext.rejectedKey != registration {
+		a.ext.rejections = 0
+	}
+	a.ext.rejections++
+	a.ext.retryRejected = p.cfg.Now().Add(rejectBackoff(a.ext.rejections))
+	p.setRejection(a, galacticv1alpha1.ExternalTailnetReportCredentialsRejected, registration)
+	a.ext.failures = 0
+}
+
+// rejectBackoff is how long to wait before trying a registration the
+// tailnet refused n times in a row again: one minute, doubling to 30
+// minutes.
+func rejectBackoff(n int) time.Duration {
+	d := time.Minute
+	for i := 1; i < n && d < 30*time.Minute; i++ {
+		d *= 2
+	}
+	return min(d, 30*time.Minute)
 }
 
 // setRejection records why a is not registered, logging a change.
