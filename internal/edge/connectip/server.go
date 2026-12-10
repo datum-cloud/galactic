@@ -161,7 +161,6 @@ type Server struct {
 	log             *slog.Logger
 	h3              *http3.Server
 	h2              *http.Server
-	proxy           connectip.Proxy
 
 	// limits has every default applied. conns counts open QUIC
 	// connections; admitting and active hold one token per request in Admit
@@ -336,7 +335,7 @@ func (s *Server) serveH3(w http.ResponseWriter, r *http.Request) {
 	if s.resolveEndpoint != nil {
 		template = uritemplate.MustNew("https://" + r.Host + TemplatePath)
 	}
-	preq, err := connectip.ParseProxyRequest(r, template)
+	_, err := connectip.ParseProxyRequest(r, template)
 	if err != nil {
 		status := http.StatusBadRequest
 		if perr, ok := errors.AsType[*connectip.ProxyRequestParseError](err); ok {
@@ -349,7 +348,7 @@ func (s *Server) serveH3(w http.ResponseWriter, r *http.Request) {
 		s.reject(w, r, http.StatusNotFound, outcomeBadRequest, "unknown path", nil)
 		return
 	}
-	s.serve(w, r, &h3Request{r: r, preq: preq, proxy: &s.proxy})
+	s.serve(w, r, &h3Request{r: r})
 }
 
 // transport is what one request's HTTP version supplies to serve.
@@ -1133,9 +1132,7 @@ func requestedVPC(r *http.Request) (string, bool) {
 // h3Request is a CONNECT-IP request over HTTP/3. connect-ip-go parses it;
 // h3Tunnel serves it once accepted.
 type h3Request struct {
-	r     *http.Request
-	preq  *connectip.ProxyRequest
-	proxy *connectip.Proxy
+	r *http.Request
 }
 
 // probe sends the client MinInnerMTU probes on the request's stream and

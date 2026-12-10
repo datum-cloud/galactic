@@ -10,9 +10,10 @@ import (
 	"time"
 )
 
-// sessionEndTimeout bounds an HTTP/2 SESSION_END write. A replacement waits
-// at most 1 second for the request it replaces to close, so a client that
-// stopped reading must not hold the end for long. HTTP/3 does not wait.
+// sessionEndTimeout bounds how long a SESSION_END may hold up a request's
+// end, waiting for a write in progress included. A replacement waits at
+// most 1 second for the request it replaces to close, so a client that
+// stopped reading must not hold the end for long.
 var sessionEndTimeout = 250 * time.Millisecond
 
 // sessionEnder sends an accepted request's client a SESSION_END once its
@@ -62,10 +63,22 @@ func (e *sessionEnder) send(conn tunnel, log *slog.Logger) {
 		if reason == EndReasonNone {
 			return
 		}
-		if err := conn.sendSessionEnd(reason); err != nil {
-			log.Debug("could not send SESSION_END", "endReason", uint64(reason), "error", err)
-			return
+		// The send waits for any write in progress, which a client that
+		// stopped reading can hold for seconds. The end goes ahead after
+		// sessionEndTimeout; Close then makes a late send give up.
+		sent := make(chan error, 1)
+		go func() { sent <- conn.sendSessionEnd(reason) }()
+		timer := time.NewTimer(sessionEndTimeout)
+		defer timer.Stop()
+		select {
+		case err := <-sent:
+			if err != nil {
+				log.Debug("could not send SESSION_END", "endReason", uint64(reason), "error", err)
+				return
+			}
+			log.Debug("sent SESSION_END", "endReason", uint64(reason))
+		case <-timer.C:
+			log.Debug("SESSION_END not sent in time", "endReason", uint64(reason), "timeout", sessionEndTimeout)
 		}
-		log.Debug("sent SESSION_END", "endReason", uint64(reason))
 	})
 }

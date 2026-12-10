@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"testing"
 	"time"
@@ -157,4 +159,27 @@ func (e *testEnv) openRawH3(t *testing.T) func() (capsule, error) {
 		}
 	}
 	return next
+}
+
+// stuckTunnel's SESSION_END waits until the tunnel closes, as one behind a
+// write to a client that stopped reading does.
+type stuckTunnel struct{ *narrowTunnel }
+
+func (t stuckTunnel) sendSessionEnd(EndReason) error {
+	<-t.closed
+	return net.ErrClosed
+}
+
+// TestSessionEndDoesNotWait ends a lease whose SESSION_END cannot be sent
+// and checks that the end goes ahead after sessionEndTimeout.
+func TestSessionEndDoesNotWait(t *testing.T) {
+	tun := stuckTunnel{newNarrowTunnel(MinInnerMTU)}
+	defer func() { _ = tun.Close() }()
+	e := &sessionEnder{lease: reasonLease{reason: EndReasonReplaced}}
+	e.accepted(tun, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	start := time.Now()
+	e.leaseEnded()
+	if took := time.Since(start); took > sessionEndTimeout+time.Second {
+		t.Fatalf("the lease's end waited %v for SESSION_END, want about %v", took, sessionEndTimeout)
+	}
 }
