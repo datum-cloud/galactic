@@ -700,9 +700,9 @@ func (s *Server) startSession() bool {
 // proxySession forwards the packets policy allows in both directions and
 // answers address requests until any of them stops, which happens when the
 // request stream or its connection ends. A refused packet is dropped and
-// counted. It returns the cause of the first
-// direction to stop: causeLeaseEnded, causePathMTU, causeSlowClient,
-// causeBackendError or causeClientClosed.
+// counted. It returns the cause of the first direction to stop:
+// causeLeaseEnded, causePathMTU, causeSlowClient, causeBackendError or
+// causeClientClosed.
 func (s *Server) proxySession(
 	ctx context.Context, log *slog.Logger, conn tunnel, sess BackendSession, policy *packetPolicy,
 	fwd forwardCounters,

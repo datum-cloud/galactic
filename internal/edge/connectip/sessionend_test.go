@@ -179,7 +179,8 @@ func TestSessionEndDoesNotWait(t *testing.T) {
 	e.accepted(tun, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	start := time.Now()
 	e.leaseEnded()
-	if took := time.Since(start); took > sessionEndTimeout+time.Second {
+	// A replacement waits 1 s for the request it replaces to close.
+	if took := time.Since(start); took > time.Second {
 		t.Fatalf("the lease's end waited %v for SESSION_END, want about %v", took, sessionEndTimeout)
 	}
 }
