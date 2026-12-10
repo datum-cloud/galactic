@@ -237,6 +237,43 @@ func TestConnectionsPerSourceLimit(t *testing.T) {
 	}
 }
 
+// TestConnectionsPerSourceSharedNAT opens more than eight connections from
+// one source address, as connectors behind one NAT do, each admitting a
+// distinct connector, and shows the server serves them up to the per-source
+// limit and refuses the next.
+func TestConnectionsPerSourceSharedNAT(t *testing.T) {
+	tests := []struct {
+		name  string
+		limit int
+	}{
+		{"Default", 0},
+		{"Configured", 12},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := startServer(t, func(c *Config) { c.Limits.MaxConnectionsPerSource = tt.limit })
+			want := env.server.limits.MaxConnectionsPerSource
+			if want <= 8 {
+				t.Fatalf("per-source limit = %d, want more than 8", want)
+			}
+			connectors := make(map[string]bool, want)
+			for i := range want {
+				token, vpc := tokenAlice, vpcBlue
+				if i%2 == 1 {
+					token, vpc = tokenBob, vpcGreen
+				}
+				cc := newClientConn(t, env.dialQUIC(t))
+				open(t, cc, env.newRequest(t, authHeaders(token, vpc)))
+				connectors[env.backend.nextOpened(t).info.Connector] = true
+			}
+			if len(connectors) != want {
+				t.Fatalf("admitted %d distinct connectors, want %d", len(connectors), want)
+			}
+			wantRefusedConnection(t, env)
+		})
+	}
+}
+
 // TestUnverifiedSourceNotCounted shows that a handshake that never
 // completes, as from a spoofed source address, does not take that source's
 // slot.

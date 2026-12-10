@@ -8,7 +8,7 @@ The [MASQUE contract](../designs/masque/contract.md#resource-budgets-and-benchma
 
 The harness runs the production `connectip.Server` with its default limits on loopback, with HTTP/3 on UDP and HTTP/2 on TLS. Clients run in the same process:
 
-- Each connector dials from its own loopback source address, so the 8-per-source cap applies as it would to separate hosts.
+- Each connector dials from its own loopback source address, so the per-source cap applies as it would to separate hosts.
 - Connectors alternate between two tenants whose gVPCs hand out the same /96 values. Every packet carries its connector's number, and a packet delivered to the wrong connector fails the run.
 - A reflecting backend stands in for the gVPC. It returns each client packet to the session that sent it, through a queue with the TUN backend's limits of 128 packets and 256 KiB.
 - Each connector keeps at most 32 packets unanswered and writes off a window that stays unanswered for 200 ms.

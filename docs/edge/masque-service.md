@@ -464,19 +464,20 @@ A `secret` source works the same way. Keep `path: ca.crt`, or set `--grant-autho
 
 ## Configuration
 
-| Flag                      | Default                                   | Meaning                                                                                                                     |
-| ------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `--provider`              | none, required                            | The `EdgeProvider` the pod runs as                                                                                          |
-| `--authority`             | none, required                            | The `host[:port]` clients send as `:authority`; a request naming another one gets 400. With a public listener, its hostname |
-| `--listen`                | `:8443`                                   | UDP address of the HTTP/3 server; only `:port` with a public listener                                                       |
-| `--listen-tcp`            | `:8443`                                   | TCP address of the HTTP/2 server; empty serves HTTP/3 only; only `:port` with a public listener                             |
-| `--listener-service`      | none                                      | `namespace/name` of the public listener's `EdgeService`; see [Public listener](#public-listener)                            |
-| `--health-listen`         | `:9188`                                   | TCP address of `/healthz`, `/readyz` and `/metrics`                                                                         |
-| `--tls-cert`, `--tls-key` | `/etc/masque-provider/tls/tls.{crt,key}`  | Server certificate and key, reread when either file changes                                                                 |
-| `--grant-authority-url`   | none, required                            | `https://` base URL of `masque-authority serve`                                                                             |
-| `--grant-authority-ca`    | `/etc/masque-provider/authority/ca.crt`   | PEM roots the authority's certificate must chain to, reread when the file changes                                           |
-| `--grant-authority-token` | `/var/run/secrets/masque-authority/token` | Projected ServiceAccount token with audience `masque-authority`, reread on every call                                       |
-| `--log-level`             | `LOG_LEVEL`, then `info`                  | Log level                                                                                                                   |
+| Flag                           | Default                                   | Meaning                                                                                                                          |
+| ------------------------------ | ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `--provider`                   | none, required                            | The `EdgeProvider` the pod runs as                                                                                               |
+| `--authority`                  | none, required                            | The `host[:port]` clients send as `:authority`; a request naming another one gets 400. With a public listener, its hostname      |
+| `--listen`                     | `:8443`                                   | UDP address of the HTTP/3 server; only `:port` with a public listener                                                            |
+| `--listen-tcp`                 | `:8443`                                   | TCP address of the HTTP/2 server; empty serves HTTP/3 only; only `:port` with a public listener                                  |
+| `--listener-service`           | none                                      | `namespace/name` of the public listener's `EdgeService`; see [Public listener](#public-listener)                                 |
+| `--health-listen`              | `:9188`                                   | TCP address of `/healthz`, `/readyz` and `/metrics`                                                                              |
+| `--tls-cert`, `--tls-key`      | `/etc/masque-provider/tls/tls.{crt,key}`  | Server certificate and key, reread when either file changes                                                                      |
+| `--grant-authority-url`        | none, required                            | `https://` base URL of `masque-authority serve`                                                                                  |
+| `--grant-authority-ca`         | `/etc/masque-provider/authority/ca.crt`   | PEM roots the authority's certificate must chain to, reread when the file changes                                                |
+| `--grant-authority-token`      | `/var/run/secrets/masque-authority/token` | Projected ServiceAccount token with audience `masque-authority`, reread on every call                                            |
+| `--max-connections-per-source` | `32`                                      | Open QUIC and TCP connections allowed from one source IP address, from 1 to 128; see [Limits](#connection-limits-and-shared-nat) |
+| `--log-level`                  | `LOG_LEVEL`, then `info`                  | Log level                                                                                                                        |
 
 The HTTP/2 server needs Extended CONNECT ([RFC 8441](https://www.rfc-editor.org/rfc/rfc8441)), which Go's `net/http` offers only when the process starts with `GODEBUG` containing `http2xconnect=1`. The image sets it. With `--listen-tcp` set and the variable missing, the provider exits at startup rather than serve a listener no client can use. An overlay that sets `GODEBUG` for another reason must keep `http2xconnect=1` in it.
 
@@ -487,7 +488,7 @@ The server applies the per-pod limits of the [MASQUE contract](../designs/masque
 | Limit                                    | Value                  | Over the limit                                                       |
 | ---------------------------------------- | ---------------------- | -------------------------------------------------------------------- |
 | Open QUIC and TCP connections            | 128                    | QUIC closed with `H3_EXCESSIVE_LOAD`; TCP closed when accepted       |
-| Open QUIC and TCP connections per source | 8                      | QUIC closed with `H3_EXCESSIVE_LOAD`; TCP closed when accepted       |
+| Open QUIC and TCP connections per source | 32                     | QUIC closed with `H3_EXCESSIVE_LOAD`; TCP closed when accepted       |
 | QUIC or TLS handshake                    | 5 s                    | Connection dropped                                                   |
 | Request streams per connection           | 2                      | QUIC refuses the stream; HTTP/2 advertises it and refuses the excess |
 | Request header section                   | 8 KiB                  | Request refused                                                      |
@@ -502,6 +503,10 @@ The server applies the per-pod limits of the [MASQUE contract](../designs/masque
 Delivery is stuck when one write toward the client blocks for 5 s, or when writes that each take over 1.25 s keep recurring for 5 s, with fewer than 16 prompt writes in a row between them. The second case catches an HTTP/3 client that stopped reading, whose QUIC connection still sends two datagrams per probe timeout.
 
 Both transports share every limit from the connection caps down: an HTTP/3 session and an HTTP/2 session each take one of the 64 admitted requests. A QUIC connection counts toward its source IP once its handshake completes, so spoofed packets cannot use up another client's slots. A TCP connection counts once it is accepted, because TCP's own handshake proves the address. The source-IP limit counts every client behind one NAT as one source.
+
+### Connection limits and shared NAT
+
+The public listener uses client-IP session affinity, so every client behind one NAT address reaches the same pod and counts against one source. The per-source default of 32 lets one NAT address hold as many connections as the pod's 32 active connectors, and still leaves 96 of the 128 connections to other sources. A client moving from HTTP/2 back to HTTP/3 briefly holds two connections. Set `--max-connections-per-source` (1 to 128) to change it: raise it where many connectors share one NAT address, or lower it where a single source should get a smaller share of the pod.
 
 ## Packet size
 

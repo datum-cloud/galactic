@@ -13,6 +13,7 @@ import (
 	"go.miloapis.com/instrumentation/instrumenttest"
 	"go.miloapis.com/instrumentation/metrics"
 
+	"go.datum.net/galactic/internal/edge/connectip"
 	"go.datum.net/galactic/internal/edge/masque/service"
 )
 
@@ -57,7 +58,7 @@ func TestFlagsRequireGrantAuthority(t *testing.T) {
 func TestManagedFlagsDoNotRequirePlacement(t *testing.T) {
 	options := &options{managedEndpoints: true, provider: testProviderName,
 		authorityURL: "https://authority.example.test", authorityCA: "ca", tokenFile: "token",
-		certFile: "unused", keyFile: "unused"}
+		certFile: "unused", keyFile: "unused", maxConnectionsPerSource: connectip.DefaultMaxConnectionsPerSource}
 	if err := options.validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +70,7 @@ func TestManagedFlagsDoNotRequirePlacement(t *testing.T) {
 func TestLegacyCoexistenceRequiresExplicitAuthority(t *testing.T) {
 	options := &options{legacyCoexistence: true, provider: testProviderName,
 		authorityURL: "https://authority.example.test", authorityCA: "ca", tokenFile: "token",
-		certFile: "cert", keyFile: "key"}
+		certFile: "cert", keyFile: "key", maxConnectionsPerSource: connectip.DefaultMaxConnectionsPerSource}
 	if err := options.validate(); err == nil {
 		t.Fatal("coexistence without managed mode allowed")
 	}
@@ -88,5 +89,42 @@ func TestLegacyCoexistenceRequiresExplicitAuthority(t *testing.T) {
 	options.legacyCoexistence = false
 	if err := options.validate(); err == nil {
 		t.Fatal("legacy server name without coexistence allowed")
+	}
+}
+
+func TestMaxConnectionsPerSourceFlag(t *testing.T) {
+	base := []string{"--provider", testProviderName, "--authority", "masque.example.test",
+		"--grant-authority-url", "https://authority.example.test", "--listen-tcp", ""}
+	parse :=func(t *testing.T, args ...string) *options {
+		t.Helper()
+		cmd, o := newRootCommandOptions()
+		if err := cmd.ParseFlags(append(append([]string{}, base...), args...)); err != nil {
+			t.Fatalf("ParseFlags: %v", err)
+		}
+		return o
+	}
+
+	t.Run("Default", func(t *testing.T) {
+		o := parse(t)
+		if got := o.limits().MaxConnectionsPerSource; got != connectip.DefaultMaxConnectionsPerSource {
+			t.Fatalf("MaxConnectionsPerSource = %d, want %d", got, connectip.DefaultMaxConnectionsPerSource)
+		}
+	})
+	t.Run("Set", func(t *testing.T) {
+		o := parse(t, "--max-connections-per-source", "48")
+		if err := o.validate(); err != nil {
+			t.Fatal(err)
+		}
+		if got := o.limits().MaxConnectionsPerSource; got != 48 {
+			t.Fatalf("MaxConnectionsPerSource = %d, want 48", got)
+		}
+	})
+	for _, v := range []string{"0", "-1", "129"} {
+		t.Run("Reject"+v, func(t *testing.T) {
+			o := parse(t, "--max-connections-per-source", v)
+			if err := o.validate(); err == nil || !strings.Contains(err.Error(), "--max-connections-per-source") {
+				t.Fatalf("validate = %v, want an error naming --max-connections-per-source", err)
+			}
+		})
 	}
 }
