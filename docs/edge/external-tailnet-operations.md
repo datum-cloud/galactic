@@ -68,7 +68,9 @@ To scale the provider, change `replicas` and `--slots` together. Every instance 
 
 ## What the customer creates
 
-The customer prepares their tailnet in the Tailscale admin console. Examples use `tag:datum-gvpc` for the tag and `2001:db8:7:1::/64` for the advertised gVPC prefix.
+The customer prepares their tailnet in the Tailscale admin console. Examples use `tag:datum-gvpc` for the tag, a gVPC whose first IPv6 network is `2001:db8:7:1::/64`, and `2001:db8:7:1::/80` for the advertised prefix.
+
+Advertise prefixes narrower than the gVPC's network, covering only the workload subnets the tailnet reaches. The reconciler places the link's client pool in the highest free `/120` of the gVPC's first IPv6 network, and counts the advertised prefixes as taken. A prefix that covers the whole network leaves no `/120` free, and the link fails with `NoClientPool`. A `Translated` link first takes a free `/96` there the same way, so it fails earlier, with `NoTranslatedPrefix`. A gVPC in a cell holds its location's `/64`, not the network's `/48`, so advertising the `/48` fails with `PrefixOutsideVPC`. In the example, if nothing else in the gVPC holds it, the pool lands at `2001:db8:7:1:ffff:ffff:ffff:ff00/120`, outside the advertised `/80`.
 
 1. A tag the key can carry, in the tailnet policy file:
 
@@ -83,7 +85,7 @@ The customer prepares their tailnet in the Tailscale admin console. Examples use
    ```json
    "autoApprovers": {
      "routes": {
-       "2001:db8:7:1::/64": ["tag:datum-gvpc"]
+       "2001:db8:7:1::/80": ["tag:datum-gvpc"]
      }
    }
    ```
@@ -94,8 +96,8 @@ The customer prepares their tailnet in the Tailscale admin console. Examples use
 
    ```json
    "grants": [
-     {"src": ["group:eng"], "dst": ["2001:db8:7:1::/64"], "ip": ["*"]},
-     {"src": ["2001:db8:7:1::/64"], "dst": ["group:eng"], "ip": ["*"]}
+     {"src": ["group:eng"], "dst": ["2001:db8:7:1::/80"], "ip": ["*"]},
+     {"src": ["2001:db8:7:1::/80"], "dst": ["group:eng"], "ip": ["*"]}
    ]
    ```
 
@@ -133,7 +135,7 @@ spec:
     name: corp-tailnet-key
     key: authkey
   tags: ["tag:datum-gvpc"]
-  advertisedPrefixes: ["2001:db8:7:1::/64"]
+  advertisedPrefixes: ["2001:db8:7:1::/80"]
   trafficPolicy:
     ingressPolicyRef:
       name: <policy for gVPC to tailnet>
@@ -169,7 +171,7 @@ The instances appear in the tailnet's machine list as `datum-<VPC name>-<slot>`,
 | `PrefixOutsideVPC`    | `Ready`          | Narrow `advertisedPrefixes` to the gVPC's IPv6 networks                                                                                                        |
 | `VPCNotFound`         | `Ready`          | Fix `vpcRef`: the name and UID must match a VPC with an IPv6 network in the same namespace                                                                     |
 | `ServiceNameTaken`    | `Ready`          | An `EdgeService` named `et-<name>` exists that the `ExternalTailnet` doesn't own. Rename the `ExternalTailnet`, or remove the other service                    |
-| `NoClientPool`        | `Ready`          | The gVPC's first IPv6 network has no free `/120` near its top. Free one, or add room                                                                           |
+| `NoClientPool`        | `Ready`          | No `/120` is free near the top of the gVPC's first IPv6 network, often because `advertisedPrefixes` covers it. Narrow them to the workload subnets             |
 
 Each instance's state is in `status.instances`, and its `ExternalTailnetReport` in `tailnet-external` holds the rejection reason the instance saw.
 
