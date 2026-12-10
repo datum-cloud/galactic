@@ -100,7 +100,7 @@ The cell needs:
 
    `tests/manifests/tailnet/slot-listeners` renders the same composition in CI.
 
-6. Once both workloads are ready, add `config/tailnet/approval` to the overlay.
+6. Once `tailnet-control` is ready, add `config/tailnet/approval` to the overlay. Until the approval is applied, the provider pods can't create their `EdgeInstance`s: they keep running, log that the create is forbidden, retry with backoff and report not ready. They register at their next retry, at most 30 seconds after the approval, and become ready without restarting.
 
 7. Check that it runs. One `tailnet-control` pod is ready, the leader. Each provider pod has an `EdgeInstance` in `tailnet-system`. With slot listeners, each slot has an `EdgeService` and an `EdgeListener` named `tailnet-slot-<i>` in `galactic-system`:
 
