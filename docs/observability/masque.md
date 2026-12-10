@@ -87,7 +87,7 @@ sum by (reason) (rate(galactic_masque_authority_retirements_total[5m]))
 
 The `masque-provider` group in `config/monitoring/prometheusrule.yaml` alerts on these metrics, per provider pod, through the `masque-provider` PodMonitor. [Shipped alerts](alerts.md) gives each condition and [the troubleshooting guide](../edge/troubleshooting.md#alerts) the response.
 
-- `GalacticMasqueRequestsFailing`: requests refused as `unavailable` or `backend_unavailable`, or tunnels ended by `backend_error` or `setup_failed`. It leaves `release_pending` refusals out of both the failures and the total, as it does `bad_request`.
+- `GalacticMasqueRequestsFailing`: requests refused as `unavailable` or `backend_unavailable`, or tunnels ended by `backend_error` or `setup_failed`. It leaves `release_pending` and `incompatible` refusals out of both the failures and the total, as it does `bad_request`.
 - `GalacticMasqueRouteClaimsFailing`: route claims `refused` or `failed`.
 - `GalacticMasqueLeaseNotHeld` and `GalacticMasqueLeaseLost`: `galactic_masque_lease_held` and `galactic_masque_lease_losses_total`.
 - `GalacticMasquePathMTUTooSmall`: requests refused with `mtu` and tunnels ended with `path_mtu`.
