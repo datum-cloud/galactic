@@ -248,16 +248,17 @@ func TestConnectionsPerSourceSharedNAT(t *testing.T) {
 	tests := []struct {
 		name  string
 		limit int
+		want  int
 	}{
-		{"Default", 0},
-		{"Configured", 12},
+		{"Default", 0, 40},
+		{"Configured", 12, 12},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			env := startServer(t, func(c *Config) { c.Limits.MaxConnectionsPerSource = tt.limit })
 			want := env.server.limits.MaxConnectionsPerSource
-			if want <= 8 {
-				t.Fatalf("per-source limit = %d, want more than 8", want)
+			if want != tt.want {
+				t.Fatalf("per-source limit = %d, want %d", want, tt.want)
 			}
 			connectors := make(map[string]bool, want)
 			for i := range want {

@@ -41,7 +41,7 @@ After every scenario the harness closes all clients. It then waits up to 40 s fo
 
 Host: Intel Core i7-10710U, 12 CPUs, Linux 7.1, Go 1.26.5. Server code at `f7008a48` ([#1210](https://github.com/datum-cloud/galactic/pull/1210)); later #1210 commits change only tests and comments. Warm-up 2 s, measured 10 s, 3 runs of each scenario, every run passed. The tables give the median of the three runs, except peak RSS, which is the largest. The slow reader rows come from nine later runs per transport with the revised watchdog.
 
-These numbers come from one host with clients and server sharing its CPUs. They show how the server behaves under load and that it holds its limits. They do not show capacity on an edge node. The run predates the change of the per-source cap from 8 to 40 ([#1723](https://github.com/datum-cloud/galactic/issues/1723)), so the overload scenario's refusal counts reflect the old cap.
+These numbers come from one host with clients and server sharing its CPUs. They show how the server behaves under load and that it holds its limits. They do not show capacity on an edge node. The run predates the change of the per-source cap from 8 to 32 ([#1723](https://github.com/datum-cloud/galactic/issues/1723)) and then 40, so the overload scenario's refusal counts reflect the old cap.
 
 ### Throughput
 

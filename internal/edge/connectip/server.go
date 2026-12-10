@@ -96,8 +96,9 @@ type Limits struct {
 	// MaxConnectionsPerSource caps the open QUIC and TCP connections from
 	// one source, an IPv4 address or an IPv6 /64, closing the rest the same
 	// way. A QUIC connection counts once its handshake completes, a TCP
-	// connection once it is accepted. Clients behind one NAT share it, and a client moving
-	// from HTTP/2 back to HTTP/3 briefly holds two connections.
+	// connection once it is accepted. Clients behind one NAT share it, and
+	// a client moving from HTTP/2 back to HTTP/3 briefly holds two
+	// connections.
 	MaxConnectionsPerSource int
 	// MaxStreamsPerConn caps the concurrent request streams of one
 	// connection. It is QUIC's MaxIncomingStreams and HTTP/2's
