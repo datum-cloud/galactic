@@ -160,7 +160,7 @@ The instances appear in the tailnet's machine list as `datum-<VPC name>-<slot>`,
 | Reason                | Condition        | Do this                                                                                                                                                        |
 | --------------------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `AuthKeyNotFound`     | `Registered`     | Create the Secret `authKeySecretRef` names, in the `ExternalTailnet`'s namespace, with a non-empty value under its key                                         |
-| `CredentialsRejected` | `Registered`     | The tailnet refused the key: it expired, was revoked, isn't reusable, or doesn't carry every tag in `tags`. Issue a new key and [rotate](#rotate-the-auth-key) |
+| `CredentialsRejected` | `Registered`     | The key expired, was revoked, isn't reusable or lacks a tag in `tags`, or no `tagOwners` entry covers a tag. Fix the policy, or [rotate](#rotate-the-auth-key) |
 | `Pending`             | `Registered`     | No instance has registered yet. Check the provider pods, their egress to Tailscale, and that the tailnet has no flow logs                                      |
 | `NotApproved`         | `RoutesApproved` | Approve the prefixes in the admin console, or add `autoApprovers` and re-create the `ExternalTailnet`                                                          |
 | `NoPrimary`           | `RouteAccepted`  | The tailnet made no instance primary for every prefix. Tailscale picks the oldest router for a prefix, so check for another machine advertising one of them    |

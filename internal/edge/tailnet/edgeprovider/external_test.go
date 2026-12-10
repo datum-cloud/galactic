@@ -6,6 +6,7 @@ package edgeprovider
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
 	"testing"
@@ -26,6 +27,7 @@ import (
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/claim"
 	"go.datum.net/galactic/internal/edge/tailnet/datapath"
+	"go.datum.net/galactic/internal/edge/tailnet/external"
 )
 
 // TestExternalHostname: the hostname is datum-<vpc>-<slot>, one DNS label.
@@ -221,6 +223,122 @@ func TestStartBackoff(t *testing.T) {
 		if got := startBackoff(n); got != want {
 			t.Errorf("startBackoff(%d) = %v, want %v", n, got, want)
 		}
+	}
+}
+
+// TestRejectBackoff: a refused registration waits one minute, doubling to
+// 30 minutes.
+func TestRejectBackoff(t *testing.T) {
+	for n, want := range map[int]time.Duration{1: time.Minute, 2: 2 * time.Minute, 5: 16 * time.Minute,
+		6: 30 * time.Minute, 50: 30 * time.Minute} {
+		if got := rejectBackoff(n); got != want {
+			t.Errorf("rejectBackoff(%d) = %v, want %v", n, got, want)
+		}
+	}
+}
+
+// TestExternalRetriesRejected: a registration the tailnet refused is tried
+// again with the same key and tags once rejectBackoff has passed, as a fix
+// to the tailnet's policy can make it valid, and it registers then. A
+// changed key or changed tags are tried at once.
+func TestExternalRetriesRejected(t *testing.T) {
+	scheme := runtime.NewScheme()
+	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+	utilruntime.Must(galacticv1alpha1.AddToScheme(scheme))
+	for _, tc := range []struct {
+		name   string
+		change func(t *testing.T, c client.Client, et *galacticv1alpha1.ExternalTailnet)
+		// advance moves the clock on from just inside the backoff before
+		// the next pass.
+		advance time.Duration
+	}{
+		{name: "UnchangedAfterBackoff", advance: time.Second},
+		{name: "ChangedKey", change: func(t *testing.T, c client.Client, et *galacticv1alpha1.ExternalTailnet) {
+			if err := c.Update(context.Background(), external.DesiredKeyCopy(et, podNS, []byte(validKey))); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "ChangedTags", change: func(t *testing.T, c client.Client, et *galacticv1alpha1.ExternalTailnet) {
+			et.Spec.Tags = []string{otherTag}
+			if err := c.Update(context.Background(), et); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			et := &galacticv1alpha1.ExternalTailnet{
+				ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: externalName, UID: "et-uid"},
+				Spec: galacticv1alpha1.ExternalTailnetSpec{VPCRef: galacticv1alpha1.EdgeVPCReference{Name: "prod"},
+					Tags: []string{externalTag}, AdvertisedPrefixes: []string{externalPrefix.String()}},
+			}
+			a := &attachment{svc: types.NamespacedName{Namespace: tenantNS, Name: "et-corp"}, svcUID: "svc-uid",
+				tailnet: types.NamespacedName{Namespace: tenantNS, Name: externalName}, name: "ea-pod-uid-svc-uid"}
+			att := &galacticv1alpha1.EdgeAttachment{
+				ObjectMeta: metav1.ObjectMeta{Namespace: podNS, Name: a.name},
+				Spec: galacticv1alpha1.EdgeAttachmentSpec{
+					ProviderRef: galacticv1alpha1.EdgeProviderReference{Name: providerName},
+					ServiceRef: galacticv1alpha1.EdgeServiceReference{Namespace: tenantNS, Name: "et-corp",
+						UID: "svc-uid"},
+					InstanceRef: galacticv1alpha1.EdgeInstanceReference{Name: "ei-pod-uid"}, PodUID: testPodUID,
+				},
+				Status: galacticv1alpha1.EdgeAttachmentStatus{PacketDevice: "edge0", NodeName: nodeName,
+					Conditions: []metav1.Condition{{Type: galacticv1alpha1.EdgeAttachmentProgrammed,
+						Status: metav1.ConditionTrue, Reason: testReason}}},
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(et, external.DesiredKeyCopy(et, podNS, []byte(unknownKey)), att).
+				WithStatusSubresource(&galacticv1alpha1.EdgeAttachment{}).Build()
+			now := time.Unix(1_000_000, 0)
+			var starts []EngineParams
+			p, err := New(Config{
+				Client: c, Provider: providerName, Mode: ModeExternal, Slots: 1,
+				Claims: &claim.Instance{Clock: (&clock{}).read},
+				Pod:    Pod{Namespace: podNS, UID: testPodUID, Node: nodeName},
+				OpenDevice: func(string) (datapath.PacketDevice, error) {
+					return &packetDevice{closed: make(chan struct{})}, nil
+				},
+				StartEngine: func(_ context.Context, ep EngineParams) (Engine, error) {
+					starts = append(starts, ep)
+					if len(starts) == 1 {
+						return nil, fmt.Errorf("start engine: %w: requested tags are invalid or not permitted",
+							datapath.ErrCredentialsRejected)
+					}
+					return &fakeEngine{params: ep, routes: ep.Routes}, nil
+				},
+				Now: func() time.Time { return now },
+				Log: testLog(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.inst = &galacticv1alpha1.EdgeInstance{ObjectMeta: metav1.ObjectMeta{Name: "ei-pod-uid"}}
+
+			if err := p.reconcileExternal(ctx, a, "et-uid"); err == nil {
+				t.Fatal("reconcile succeeded on a rejected registration")
+			}
+			if a.ext.rejection != galacticv1alpha1.ExternalTailnetReportCredentialsRejected {
+				t.Fatalf("rejection %q, want CredentialsRejected", a.ext.rejection)
+			}
+			now = now.Add(rejectBackoff(1) - time.Second)
+			if err := p.reconcileExternal(ctx, a, "et-uid"); err != nil || len(starts) != 1 {
+				t.Fatalf("%d engine starts (error %v) before the backoff with the same key and tags, want 1",
+					len(starts), err)
+			}
+			if tc.change != nil {
+				tc.change(t, c, et)
+			}
+			now = now.Add(tc.advance)
+			if err := p.reconcileExternal(ctx, a, "et-uid"); err != nil {
+				t.Fatal(err)
+			}
+			if len(starts) != 2 {
+				t.Fatalf("%d engine starts, want 2: the registration was not tried again", len(starts))
+			}
+			if a.engine == nil || a.ext.rejection != "" {
+				t.Errorf("engine %v, rejection %q after a successful retry", a.engine, a.ext.rejection)
+			}
+		})
 	}
 }
 
