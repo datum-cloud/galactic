@@ -49,9 +49,17 @@ type options struct {
 	healthListen, listenerService          string
 	certFile, keyFile                      string
 	authorityURL, authorityCA, tokenFile   string
+	maxConnectionsPerSource                int
 }
 
 func newRootCommand() *cobra.Command {
+	cmd, _ := newRootCommandOptions()
+	return cmd
+}
+
+// newRootCommandOptions returns the root command and the options its flags
+// set.
+func newRootCommandOptions() (*cobra.Command, *options) {
 	var logOpts logging.Options
 	o := &options{}
 	cmd := &cobra.Command{
@@ -94,7 +102,9 @@ func newRootCommand() *cobra.Command {
 		"PEM roots the grant authority's certificate chains to, reread on change")
 	f.StringVar(&o.tokenFile, "grant-authority-token", "/var/run/secrets/masque-authority/token",
 		"Projected ServiceAccount token for the grant authority's audience, reread on every call")
-	return cmd
+	f.IntVar(&o.maxConnectionsPerSource, "max-connections-per-source", connectip.DefaultMaxConnectionsPerSource,
+		"Open QUIC and TCP connections allowed from one source IP address; clients behind one NAT share it")
+	return cmd, o
 }
 
 func (o *options) validate() error {
@@ -109,10 +119,18 @@ func (o *options) validate() error {
 		return errors.New("--grant-authority-url must be an https:// URL")
 	case o.authorityCA == "" || o.tokenFile == "" || o.certFile == "" || o.keyFile == "":
 		return errors.New("--grant-authority-ca, --grant-authority-token, --tls-cert and --tls-key must not be empty")
+	case o.maxConnectionsPerSource < 1 || o.maxConnectionsPerSource > connectip.DefaultMaxConnections:
+		return fmt.Errorf("--max-connections-per-source must be between 1 and %d", connectip.DefaultMaxConnections)
 	case o.listenTCP != "" && !connectip.ExtendedConnectEnabled():
 		return fmt.Errorf("--listen-tcp: %w", connectip.ErrExtendedConnectDisabled)
 	}
 	return nil
+}
+
+// limits returns the connection limits the flags set; every other limit
+// takes its connectip default.
+func (o *options) limits() connectip.Limits {
+	return connectip.Limits{MaxConnectionsPerSource: o.maxConnectionsPerSource}
 }
 
 func run(parent context.Context, o *options) error {
@@ -142,6 +160,7 @@ func run(parent context.Context, o *options) error {
 		Client:            c, Provider: o.provider, Authority: o.authority, Listen: o.listen, ListenTCP: o.listenTCP,
 		HealthListen: o.healthListen, ListenerService: o.listenerService,
 		Pod: pod, GetCertificate: certs.GetCertificate,
+		Limits:     o.limits(),
 		Authorizer: &authority.Client{Reader: c, URL: o.authorityURL, CAFile: o.authorityCA, TokenFile: o.tokenFile},
 	})
 }

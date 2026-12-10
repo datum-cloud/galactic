@@ -8,7 +8,7 @@ The [MASQUE contract](../designs/masque/contract.md#resource-budgets-and-benchma
 
 The harness runs the production `connectip.Server` with its default limits on loopback, with HTTP/3 on UDP and HTTP/2 on TLS. Clients run in the same process:
 
-- Each connector dials from its own loopback source address, so the 8-per-source cap applies as it would to separate hosts.
+- Each connector dials from its own loopback source address, so the per-source cap applies as it would to separate hosts.
 - Connectors alternate between two tenants whose gVPCs hand out the same /96 values. Every packet carries its connector's number, and a packet delivered to the wrong connector fails the run.
 - A reflecting backend stands in for the gVPC. It returns each client packet to the session that sent it, through a queue with the TUN backend's limits of 128 packets and 256 KiB.
 - Each connector keeps at most 32 packets unanswered and writes off a window that stays unanswered for 200 ms.
@@ -41,7 +41,7 @@ After every scenario the harness closes all clients. It then waits up to 40 s fo
 
 Host: Intel Core i7-10710U, 12 CPUs, Linux 7.1, Go 1.26.5. Server code at `f7008a48` ([#1210](https://github.com/datum-cloud/galactic/pull/1210)); later #1210 commits change only tests and comments. Warm-up 2 s, measured 10 s, 3 runs of each scenario, every run passed. The tables give the median of the three runs, except peak RSS, which is the largest. The slow reader rows come from nine later runs per transport with the revised watchdog.
 
-These numbers come from one host with clients and server sharing its CPUs. They show how the server behaves under load and that it holds its limits. They do not show capacity on an edge node.
+These numbers come from one host with clients and server sharing its CPUs. They show how the server behaves under load and that it holds its limits. They do not show capacity on an edge node. The run predates the change of the per-source cap from 8 to 32 ([#1723](https://github.com/datum-cloud/galactic/issues/1723)), so the overload scenario's refusal counts reflect the old cap.
 
 ### Throughput
 

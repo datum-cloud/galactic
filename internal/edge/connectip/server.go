@@ -70,10 +70,11 @@ var deliveryTimeout = 5 * time.Second
 
 // Default limits apply to each zero field of Limits. They are the initial
 // per-pod targets in docs/designs/masque/contract.md; MaxSessions covers 32
-// active connectors plus 32 replacements.
+// active connectors plus 32 replacements, and DefaultMaxConnectionsPerSource
+// fits those 32 connectors behind one NAT address.
 const (
 	DefaultMaxConnections             = 128
-	DefaultMaxConnectionsPerSource    = 8
+	DefaultMaxConnectionsPerSource    = 32
 	DefaultMaxStreamsPerConn          = 2
 	DefaultMaxHeaderBytes             = 8 << 10
 	DefaultHandshakeTimeout           = 5 * time.Second
@@ -92,7 +93,8 @@ type Limits struct {
 	// MaxConnectionsPerSource caps the open QUIC and TCP connections from
 	// one source IP address, closing the rest the same way. A QUIC
 	// connection counts once its handshake completes, a TCP connection once
-	// it is accepted. Clients behind one NAT share it.
+	// it is accepted. Clients behind one NAT share it, and a client moving
+	// from HTTP/2 back to HTTP/3 briefly holds two connections.
 	MaxConnectionsPerSource int
 	// MaxStreamsPerConn caps the concurrent request streams of one
 	// connection. It is QUIC's MaxIncomingStreams and HTTP/2's
