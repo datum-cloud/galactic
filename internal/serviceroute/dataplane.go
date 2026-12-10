@@ -712,6 +712,8 @@ func (p *EBPFRouteProgrammer) checkEdgeLink(ifindex uint32, intent RouteIntent) 
 	return nil
 }
 
+// trackHeldEdgeGrant marks or clears the held-grant mark of the edge intent at
+// key.
 func (p *EBPFRouteProgrammer) trackHeldEdgeGrant(key string, held bool) {
 	if !held {
 		delete(p.heldEdgeGrants, key)

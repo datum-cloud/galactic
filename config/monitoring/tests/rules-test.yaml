@@ -2973,7 +2973,7 @@ tests:
               node: held
             exp_annotations:
               summary: "2 private service grants on held's edge links are withheld"
-              runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticservicerouteedgegrantheld"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/private-services/README.md#packet-edge-consumers-of-private-services"
               description: >-
                 2 private service grants on held's edge links are withheld because the
                 link's service classifier does not enforce the edge source and public listener checks. The node's

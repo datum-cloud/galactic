@@ -35,8 +35,8 @@ missing interface, and grants it on the next check after the reattach. The
 node's programming report does not show a held grant. The router's
 `galactic_service_route_held_edge_grants` gauge counts them, and
 `GalacticServiceRouteEdgeGrantHeld` fires while one persists for 15 minutes,
-so check both after a partial rollout. Then update router and readiness readers in every
-serving cell; only then enable the writer. Old readers ignore
+so check both after a partial rollout. Then update router and readiness
+readers in every serving cell; only then enable the writer. Old readers ignore
 refs, and an old CRD may prune or reject them. Verify readback and matching
 node digests. To roll back, withdraw refs and verify map cleanup before
 downgrading the hook or router. Cells without edge CRDs still support workload

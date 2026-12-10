@@ -640,7 +640,7 @@ spec:
             team: connect
           annotations:
             summary: "{{ $value }} private service grants on {{ $labels.node }}'s edge links are withheld"
-            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticservicerouteedgegrantheld"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/private-services/README.md#packet-edge-consumers-of-private-services"
             description: >-
               {{ $value }} private service grants on {{ $labels.node }}'s edge links are withheld because the
               link's service classifier does not enforce the edge source and public listener checks. The node's
