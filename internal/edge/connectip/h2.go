@@ -15,6 +15,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	connectip "github.com/quic-go/connect-ip-go"
@@ -217,6 +218,10 @@ type h2Tunnel struct {
 	closed    chan struct{}
 	closeOnce sync.Once
 	closeErr  error
+	// writing is set while a write is in progress, so Close sets a write
+	// deadline only to unblock one. A deadline that passes resets the
+	// stream, which would discard a SESSION_END written before Close.
+	writing atomic.Bool
 }
 
 // ReadPacket returns the next IP packet the client sends in context 0. It
@@ -360,15 +365,18 @@ func (t *h2Tunnel) sendSessionEnd(reason EndReason) error {
 }
 
 // writeLocked writes b within timeout, or untimed when timeout is 0. Packet
-// writes are untimed because proxySession's watchdog bounds them. A timed write sets
-// its deadline before checking for Close, so Close's own deadline wins over
-// a write in progress. HTTP/2 resets a stream whose write deadline passes
-// even with no write pending, so a completed write clears it.
+// writes are untimed because proxySession's watchdog bounds them. A write
+// marks itself in progress before checking for Close, so Close's own
+// deadline wins over a write in progress. HTTP/2 resets a stream whose
+// write deadline passes even with no write pending, so a completed timed
+// write clears it.
 func (t *h2Tunnel) writeLocked(b []byte, timeout time.Duration) error {
 	timed := timeout > 0
 	if timed {
 		_ = t.rc.SetWriteDeadline(time.Now().Add(timeout))
 	}
+	t.writing.Store(true)
+	defer t.writing.Store(false)
 	select {
 	case <-t.closed:
 		return net.ErrClosed
@@ -393,11 +401,14 @@ func (t *h2Tunnel) abort() { _ = t.Close() }
 func (*h2Tunnel) pathLost() <-chan struct{} { return nil }
 
 // Close stops every read and write on the stream. The handler's return
-// then ends the stream.
+// then ends the stream, cleanly unless a write was in progress.
 func (t *h2Tunnel) Close() error {
 	t.closeOnce.Do(func() {
 		close(t.closed)
-		_ = t.rc.SetWriteDeadline(time.Now())
+		// A write that starts after this sees closed and returns.
+		if t.writing.Load() {
+			_ = t.rc.SetWriteDeadline(time.Now())
+		}
 		t.closeErr = t.body.Close()
 	})
 	return t.closeErr

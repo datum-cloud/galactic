@@ -50,9 +50,8 @@ func TestAppendSessionEnd(t *testing.T) {
 
 // TestSessionEndCapsule ends an accepted request's lease and checks what
 // the client reads before the stream ends: a SESSION_END with the lease's
-// reason, or nothing when it gives none. Over HTTP/3 the stream must then
-// end cleanly, since a reset may discard the capsule; TCP delivers it before
-// any reset.
+// reason, or nothing when it gives none. The stream must then end cleanly,
+// since a reset may discard the capsule.
 func TestSessionEndCapsule(t *testing.T) {
 	for _, transport := range []string{transportH3, transportH2} {
 		for _, reason := range []EndReason{EndReasonReplaced, EndReasonRevoked, EndReasonNone} {
@@ -74,7 +73,7 @@ func TestSessionEndCapsule(t *testing.T) {
 				for {
 					c, err := next()
 					if err != nil {
-						if transport == transportH3 && !errors.Is(err, io.EOF) {
+						if !errors.Is(err, io.EOF) {
 							t.Fatalf("stream ended with %v, want a clean end", err)
 						}
 						break
