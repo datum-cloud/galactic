@@ -3442,8 +3442,9 @@ tests:
 
   # Refusals of clients on an unsupported contract version are not provider
   # failures and stay out of the total. A burst of them cannot hide
-  # masque-h's half unavailable share, nor lift masque-i's six failures over
-  # the 10-request floor.
+  # masque-h's half unavailable share, nor lift masque-i's nine failures
+  # over the 10-request floor. Counted in the total, masque-i's refusals
+  # would cross the floor at 8m with a 29% failure share and fire by 25m.
   - interval: 30s
     input_series:
       - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-h",node="edge-h",transport="h3",outcome="incompatible"}'
@@ -3453,9 +3454,9 @@ tests:
       - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-h",node="edge-h",transport="h3",outcome="accepted"}'
         values: "0+1x60"
       - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-i",node="edge-i",transport="h3",outcome="incompatible"}'
-        values: "0+0.15x60"
+        values: "0+0.45x60"
       - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-i",node="edge-i",transport="h3",outcome="unavailable"}'
-        values: "0+0.1x60"
+        values: "0+0.18x60"
     alert_rule_test:
       - eval_time: 25m
         alertname: GalacticMasqueRequestsFailing
