@@ -54,11 +54,11 @@ The `details` are free text for people. A client decides what to do from the sta
 | `galactic_path_mtu`        | 503      | the HTTP/3 path cannot carry a 1280-byte inner packet ([Packet size](masque-service.md#packet-size)); no `Retry-After` |
 | `proxy_internal_response`  | other    | any other status                                                                                                       |
 
-`galactic_path_mtu` is Galactic's own error type, since RFC 9209 registers none for it. It is the only refusal after which HTTP/2 may succeed where HTTP/3 cannot, so a client that falls back to HTTP/2 does so on it, not on any 503.
+`galactic_path_mtu` is Galactic's own error type, since RFC 9209 registers none for it. No other refusal uses it, so a client can tell a path too small for HTTP/3 apart from every other 503 without reading `details`.
 
 ### Contract version
 
-A request may carry `Galactic-Contract-Version`, the Datum Connect contract version its client meets. The server supports versions `0.1`, `0.2` and `0.3`. Below version 1 each minor version is its own major version, so `0.3.1` is compatible with `0.3` and `0.4` with none of them. A request with an unsupported version, a malformed one, or more than one gets 400 with `Galactic-Contract-Versions: 0.1, 0.2, 0.3` and `Proxy-Status: galactic-connectip; error=http_request_error; details="unsupported contract version"`, before its credential is checked, and is counted as `incompatible`. A request without the header is a generic RFC 9484 client and is served as before.
+A request may carry `Galactic-Contract-Version`, the Datum Connect contract version its client meets. The server supports versions `0.1`, `0.2` and `0.3`. Below version 1 each minor version is its own major version, so `0.3.1` is compatible with `0.3` and `0.4` with none of them. A request with an unsupported version, a malformed one, or more than one gets 400 with `Galactic-Contract-Versions: 0.1, 0.2, 0.3` and `Proxy-Status: galactic-connectip; error=http_request_error; details="unsupported contract version"`, before its credential is checked, and is counted as `incompatible`. A request without the header is served as before. The Datum Connect contract lets a provider refuse it, but generic RFC 9484 clients never send the header.
 
 Connectors of one service share its attachment and device.
 
