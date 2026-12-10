@@ -426,12 +426,20 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 		return
 	}
 	transport := transportOf(r)
+	// The Admission runs the probe through ProbePath before it replaces the
+	// connector's open request, so a path that fails it ends nothing.
+	probe := &pathProbe{probe: t.probe}
 	actx := WithTransport(WithRequestHost(WithRemote(r.Context(), r.RemoteAddr), r.Host), transport)
+	actx = withPathProbe(actx, probe)
 	lease, admitted, err := s.admit(actx, transport, token, vpcName)
 	if !admitted {
 		setRetryAfter(w.Header(), retrySoon)
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeLimited,
 			"too many admissions in progress for one credential", nil)
+		return
+	}
+	if errors.Is(err, ErrPathMTU) {
+		s.reject(w, r, http.StatusServiceUnavailable, outcomeMTU, "path cannot carry the minimum inner MTU", err)
 		return
 	}
 	if err != nil {
@@ -461,8 +469,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 		return
 	default:
 	}
-	// Only an admitted client may receive the probe datagram.
-	if err := t.probe(r.Context()); err != nil {
+	// Only an admitted client may receive the probe datagram. An Admission
+	// that already ran the probe through ProbePath returns its result here.
+	if err := probe.run(r.Context()); err != nil {
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeMTU, "path cannot carry the minimum inner MTU", err)
 		return
 	}

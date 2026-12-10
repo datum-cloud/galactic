@@ -369,12 +369,13 @@ const quiesceTimeout = time.Second
 // cause also says when to retry in a connectip.RetryAfterError.
 //
 // A request of a connector that already has one open replaces it once
-// authorized and prepared: the open request ends, and the new one is
-// registered only after the old one closed, so the connector never has two
-// forwarding requests. The attachment and route stay held across the
-// handoff when the grant names the same service. A request arriving while
-// another of the same connector is being admitted is refused as
-// unavailable.
+// authorized, prepared and past connectip.ProbePath, whose error it
+// returns, so a request whose path fails the probe ends nothing. The open
+// request ends, and the new one is registered only after the old one
+// closed, so the connector never has two forwarding requests. The
+// attachment and route stay held across the handoff when the grant names
+// the same service. A request arriving while another of the same connector
+// is being admitted is refused as unavailable.
 func (a *Adapter) Admit(ctx context.Context, credential, vpc string) (connectip.Lease, error) {
 	l, outcome, err := a.admit(ctx, credential, vpc)
 	admissionsTotal.WithLabelValues(outcome).Inc()
@@ -471,6 +472,28 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 		}
 		return nil, outcome, fmt.Errorf("%w: connector %s: %w", ErrUnavailable, g.Connector, err)
 	}
+	// The path probe runs before the connector's open request is replaced,
+	// so a request whose path cannot carry MinInnerMTU leaves it forwarding.
+	pctx, stopProbe := context.WithCancel(caller)
+	stopProbeOnStop := context.AfterFunc(a.stop, stopProbe)
+	err = connectip.ProbePath(pctx)
+	stopProbeOnStop()
+	stopProbe()
+	if err != nil {
+		rctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+		defer cancel()
+		a.releaseRoute(rctx, rt)
+		a.releaseAttachment(att)
+		outcome := admitPathMTU
+		switch {
+		case errors.Is(err, connectip.ErrPathMTU):
+		case caller.Err() != nil:
+			outcome = admitCancelled
+		case a.stop.Err() != nil:
+			outcome = admitShuttingDown
+		}
+		return nil, outcome, fmt.Errorf("%w: connector %s: %w", ErrUnavailable, g.Connector, err)
+	}
 	if err := a.replace(&g); err != nil {
 		rctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 		defer cancel()
@@ -559,6 +582,8 @@ func (a *Adapter) withCause(outcome string, err error) error {
 		return connectip.WithCause(err, "edge attachment refused", 0)
 	case admitRouteRefused:
 		return connectip.WithCause(err, "connector route refused", 0)
+	case admitPathMTU:
+		return connectip.WithCause(err, "path cannot carry the minimum inner MTU", 0)
 	case admitReplaceFailed:
 		return connectip.WithCause(err, "previous session did not stop", retrySoon)
 	case admitChanged:

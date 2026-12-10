@@ -24,7 +24,9 @@
 // authority or a path that does not acknowledge an inner MTU probe 503. The
 // MTU refusal's Proxy-Status error type is ProxyErrorPathMTU, which no other
 // refusal uses. Only an admitted HTTP/3 request receives the inner MTU probe
-// datagrams. A request whose Galactic-Contract-Version is not compatible with
+// datagrams. An Admission that replaces a connector's open request runs the
+// probe through ProbePath first, so a request whose path fails it ends
+// nothing. A request whose Galactic-Contract-Version is not compatible with
 // SupportedContractVersions gets 400 with Galactic-Contract-Versions; one
 // without the header is served.
 //

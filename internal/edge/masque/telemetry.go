@@ -51,6 +51,9 @@ const (
 	// admitRouteFailed is a route claim not accepted within the preparation
 	// time, or lost to a lease or attachment change while it was made.
 	admitRouteFailed = "route_failed"
+	// admitPathMTU is a path toward the client that failed the minimum
+	// inner MTU probe. The connector's open request keeps forwarding.
+	admitPathMTU = "path_mtu"
 	// admitReplaceFailed is a connector's earlier request that did not stop
 	// in time.
 	admitReplaceFailed = "replace_failed"
