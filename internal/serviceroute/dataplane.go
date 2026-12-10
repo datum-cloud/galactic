@@ -170,6 +170,10 @@ type EBPFRouteProgrammer struct {
 	// unguardedEdgeLinks names the edge links already logged as refused, so
 	// each repair pass does not log them again.
 	unguardedEdgeLinks map[string]struct{}
+	// heldEdgeGrants names, by intent key, the edge intents whose grant is
+	// withheld because their link's service classifier is unguarded. A key
+	// counts only while it is still desired.
+	heldEdgeGrants map[string]struct{}
 }
 
 // producerIncarnation is one producer interface's current identity token,
@@ -648,6 +652,9 @@ func (p *EBPFRouteProgrammer) closeHandles() {
 // an interface has disappeared.
 func (p *EBPFRouteProgrammer) recoverableEntries(intent RouteIntent) ([]appliedEntry, error) {
 	entries, err := p.entries(intent)
+	if intent.ConsumerEdgeAlias != "" {
+		p.trackHeldEdgeGrant(intentKey(intent), errors.Is(err, errEdgeServiceUnguarded))
+	}
 	var missing netlink.LinkNotFoundError
 	if errors.As(err, &missing) || errors.Is(err, errNoProducerInterface) ||
 		errors.Is(err, serviceroutemap.ErrNoAttachmentIdentity) {
@@ -703,6 +710,34 @@ func (p *EBPFRouteProgrammer) checkEdgeLink(ifindex uint32, intent RouteIntent) 
 		return fmt.Errorf("%w: %q", errEdgeServiceUnguarded, intent.ConsumerDevice)
 	}
 	return nil
+}
+
+// trackHeldEdgeGrant marks or clears the held-grant mark of the edge intent at
+// key.
+func (p *EBPFRouteProgrammer) trackHeldEdgeGrant(key string, held bool) {
+	if !held {
+		delete(p.heldEdgeGrants, key)
+		return
+	}
+	if p.heldEdgeGrants == nil {
+		p.heldEdgeGrants = make(map[string]struct{})
+	}
+	p.heldEdgeGrants[key] = struct{}{}
+}
+
+// HeldEdgeGrants returns how many desired edge intents have their grant
+// withheld because their link's service classifier does not enforce the edge
+// checks. It drops marks of intents that are no longer desired, such as one
+// removed or one whose Apply failed.
+func (p *EBPFRouteProgrammer) HeldEdgeGrants() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for key := range p.heldEdgeGrants {
+		if len(p.desiredIntents[key]) == 0 {
+			delete(p.heldEdgeGrants, key)
+		}
+	}
+	return len(p.heldEdgeGrants)
 }
 
 func (p *EBPFRouteProgrammer) noteUnguardedEdgeLink(device string, err error) {

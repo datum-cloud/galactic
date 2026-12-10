@@ -22,6 +22,16 @@ func TestUnresolvedNextHopsGauge(t *testing.T) {
 	}
 }
 
+func TestHeldEdgeGrantsGauge(t *testing.T) {
+	metrics := NewMetrics()
+	metrics.SetHeldEdgeGrants(3)
+	if got := testutil.ToFloat64(metrics.heldEdge); got != 3 {
+		t.Fatalf("held_edge_grants = %v, want 3", got)
+	}
+	var unset *Metrics
+	unset.SetHeldEdgeGrants(1)
+}
+
 func TestObserveReconcile(t *testing.T) {
 	metrics := &Metrics{
 		reconciliations: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "reconciliations_total"},

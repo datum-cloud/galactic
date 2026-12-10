@@ -94,6 +94,7 @@ labels, so the series stay bounded.
 | `galactic_service_route_route_operations_total`     | counter   | `operation` (`apply`, `remove`), `result` (`success`, `error`) | Datapath writes and removals                              |
 | `galactic_service_route_programmed_routes`          | gauge     | none                                                           | Attachment-scoped service paths the controller now tracks |
 | `galactic_service_route_unresolved_next_hops`       | gauge     | none                                                           | Tracked paths with no consumer next hop                   |
+| `galactic_service_route_held_edge_grants`           | gauge     | none                                                           | Tracked edge paths whose grant the router withholds       |
 | `galactic_service_route_producers`                  | gauge     | `state` (`Healthy`, `Unhealthy`, `Unknown`)                    | Producers of `Spread` endpoints this node probes          |
 
 A failed reconcile's `reason` names the step that failed: `get_policy`,
@@ -122,6 +123,17 @@ forwards to the destination address, which IPv4 services and attachments with
 several subnets cannot use. The router logs each such path with its
 attachment, and `GalacticServiceRouteNextHopUnresolved` fires while any
 persists for 15 minutes.
+
+The router withholds an edge path's grant while the edge link's
+`usid_service_egress` program is not one the node daemon recorded as
+enforcing the edge source and public listener checks. That happens when the
+router rolls out before the node daemon, or before the link is reattached.
+The router logs one warning per link and the node's programming report still
+reads programmed, so `galactic_service_route_held_edge_grants` is the signal:
+it counts the held paths, and `GalacticServiceRouteEdgeGrantHeld` fires while
+any persists for 15 minutes. Roll out the node daemon on that node and
+reattach the link; the next repair grants it. See the
+[private services rollout](../private-services/README.md).
 
 ```promql
 sum by (node, operation) (rate(galactic_service_route_route_operations_total{result="error"}[10m])) > 0

@@ -974,4 +974,9 @@ func (r *ServiceRoutePolicyReconciler) updateProgrammedGauge() {
 	}
 	r.Metrics.SetProgrammedRoutes(count)
 	r.Metrics.SetUnresolvedNextHops(unresolved)
+	held := 0
+	if counter, ok := r.Programmer.(interface{ HeldEdgeGrants() int }); ok {
+		held = counter.HeldEdgeGrants()
+	}
+	r.Metrics.SetHeldEdgeGrants(held)
 }
