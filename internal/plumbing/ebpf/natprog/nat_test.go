@@ -245,6 +245,16 @@ func setInnerHopLimit(pkt []byte, hopLimit uint8) []byte {
 	return pkt
 }
 
+// setTrafficClass rewrites the Traffic Class of the IPv6 header that starts at
+// off in pkt, leaving the version and flow label alone. The field spans the low
+// nibble of the first byte and the high nibble of the second.
+//
+// No checksum covers the IPv6 Traffic Class, so nothing has to be recomputed.
+func setTrafficClass(pkt []byte, off int, tc uint8) {
+	pkt[off] = pkt[off]&0xF0 | tc>>4
+	pkt[off+1] = tc<<4 | pkt[off+1]&0x0F
+}
+
 // TestNatIngress_UnclaimedTrafficPassesThrough covers the common case:
 // traffic addressed to neither shard_pub_addr6 nor this shard's own
 // shard_sid locator must pass through completely unmodified.
