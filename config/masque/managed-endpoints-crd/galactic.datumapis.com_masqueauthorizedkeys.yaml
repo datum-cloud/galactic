@@ -640,7 +640,10 @@ spec:
               description: MASQUEAuthorizedKeyStatus reports the key's grant.
               properties:
                 conditions:
-                  description: Conditions holds Ready.
+                  description: |-
+                    Conditions holds Ready. Only the grant authority serving the
+                    endpoint's provider writes status: a key whose endpoint belongs to a
+                    provider no authority serves gets none.
                   items:
                     description: Condition contains details for one aspect of the current state of this API Resource.
                     properties:
@@ -699,7 +702,11 @@ spec:
                     - type
                   x-kubernetes-list-type: map
                 observedGeneration:
-                  description: ObservedGeneration is the generation the status describes.
+                  description: |-
+                    ObservedGeneration is the generation Prefix describes. A failure the
+                    authority reports while it retries, such as a forbidden VPC read,
+                    leaves it and Prefix as they were and sets only the Ready condition,
+                    whose observedGeneration is the current one.
                   format: int64
                   type: integer
                 prefix:

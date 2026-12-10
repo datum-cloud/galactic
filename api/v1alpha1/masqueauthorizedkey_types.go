@@ -139,10 +139,15 @@ type MASQUEAuthorizedKeyStatus struct {
 	// deletion.
 	// +optional
 	Prefix string `json:"prefix,omitempty"`
-	// ObservedGeneration is the generation the status describes.
+	// ObservedGeneration is the generation Prefix describes. A failure the
+	// authority reports while it retries, such as a forbidden VPC read,
+	// leaves it and Prefix as they were and sets only the Ready condition,
+	// whose observedGeneration is the current one.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
-	// Conditions holds Ready.
+	// Conditions holds Ready. Only the grant authority serving the
+	// endpoint's provider writes status: a key whose endpoint belongs to a
+	// provider no authority serves gets none.
 	// +optional
 	// +listType=map
 	// +listMapKey=type

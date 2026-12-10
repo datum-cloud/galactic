@@ -351,7 +351,8 @@ func eventually(t *testing.T, what string, check func() error) {
 // TestAuthorizedKeyAccess runs the controller as the authority's
 // ServiceAccount under config/masque's RBAC and status admission policy. A
 // VPC in a namespace without the authority's tenant binding yields no
-// grant, and only the authority may write the resource's status.
+// grant and reports VPCUnreadable, and only the authority may write the
+// resource's status.
 func TestAuthorizedKeyAccess(t *testing.T) {
 	f := startKeyFixture(t)
 	ctx := context.Background()
@@ -392,7 +393,7 @@ func TestAuthorizedKeyAccess(t *testing.T) {
 
 	authority := f.as(authorityUser)
 	f.ctl.Client = authority
-	t.Run("an unbound tenant namespace yields no grant", func(t *testing.T) {
+	t.Run("an unbound tenant namespace yields no grant and says why", func(t *testing.T) {
 		// Wait for the authority's own Role, so the refusal below is the
 		// tenant namespace's.
 		eventually(t, "the authority's Role", func() error {
@@ -410,9 +411,11 @@ func TestAuthorizedKeyAccess(t *testing.T) {
 		if err := f.admin.Get(ctx, client.ObjectKeyFromObject(resource), &cur); err != nil {
 			t.Fatal(err)
 		}
-		if meta.IsStatusConditionTrue(cur.Status.Conditions, galacticv1alpha1.MASQUEAuthorizedKeyReadyCondition) ||
-			cur.Status.Prefix != "" {
-			t.Fatalf("status without a tenant binding %+v", cur.Status)
+		ready := meta.FindStatusCondition(cur.Status.Conditions, galacticv1alpha1.MASQUEAuthorizedKeyReadyCondition)
+		if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != ReasonVPCUnreadable ||
+			ready.Message != msgVPCForbidden || ready.ObservedGeneration != cur.Generation ||
+			cur.Status.ObservedGeneration != 0 || cur.Status.Prefix != "" {
+			t.Fatalf("status without a tenant binding %+v, want Ready=False %s", cur.Status, ReasonVPCUnreadable)
 		}
 	})
 	t.Run("the tenant binding admits it and the authority writes status", func(t *testing.T) {
