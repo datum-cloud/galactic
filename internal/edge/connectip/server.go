@@ -34,6 +34,12 @@ const (
 	TemplatePath = "/.well-known/masque/ip/*/*/"
 	// VPCHeader names the request header that selects the request's VPC.
 	VPCHeader = "Galactic-VPC"
+	// ContractVersionHeader names the request header carrying the Datum
+	// Connect contract version the client meets, such as 0.3.
+	ContractVersionHeader = "Galactic-Contract-Version"
+	// ContractVersionsHeader names the response header of a refused
+	// contract version. It lists SupportedContractVersions.
+	ContractVersionsHeader = "Galactic-Contract-Versions"
 
 	// MinInnerMTU is the smallest inner packet every accepted request must be
 	// able to carry toward the client.
@@ -383,6 +389,11 @@ type addressRequest struct {
 
 // serve runs the transport-neutral part of a parsed request.
 func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
+	if !supportedContract(r) {
+		w.Header().Set(ContractVersionsHeader, strings.Join(SupportedContractVersions, ", "))
+		s.reject(w, r, http.StatusBadRequest, outcomeIncompatible, "unsupported contract version", nil)
+		return
+	}
 	token, ok := bearerToken(r)
 	if !ok {
 		w.Header().Set("WWW-Authenticate", "Bearer")
@@ -1045,6 +1056,52 @@ func validGrant(info SessionInfo, routes []netip.Prefix, vpc string) bool {
 	return info.VPC == vpc && info.Principal != "" && info.Connector != "" && info.Attachment != "" &&
 		info.Claim != "" && info.Epoch != 0 && p.IsValid() && p.Addr().Is6() && !p.Addr().Is4In6() &&
 		p.Bits() == 96 && p == p.Masked()
+}
+
+// SupportedContractVersions are the Datum Connect contract versions the
+// server admits. Below version 1 each minor version is incompatible with
+// the others, so each is listed.
+var SupportedContractVersions = []string{"0.1", "0.2", "0.3"}
+
+// supportedContract reports whether r may proceed under its contract
+// version. A request without ContractVersionHeader is a generic CONNECT-IP
+// client and proceeds. One with several values, or a version that is not
+// compatible with SupportedContractVersions, does not.
+func supportedContract(r *http.Request) bool {
+	values := r.Header.Values(ContractVersionHeader)
+	switch {
+	case len(values) == 0:
+		return true
+	case len(values) > 1 || strings.Contains(values[0], ","):
+		return false
+	}
+	want, ok := contractLine(strings.TrimSpace(values[0]))
+	if !ok {
+		return false
+	}
+	return slices.ContainsFunc(SupportedContractVersions, func(v string) bool {
+		have, _ := contractLine(v)
+		return have == want
+	})
+}
+
+// contractLine returns the part of contract version v that decides
+// compatibility: its major version, or below version 1 its major and minor
+// versions, since there each minor version is incompatible with the others.
+func contractLine(v string) (string, bool) {
+	parts := strings.Split(v, ".")
+	if len(parts) < 2 || len(parts) > 3 {
+		return "", false
+	}
+	for _, p := range parts {
+		if p == "" || strings.TrimLeft(p, "0123456789") != "" || (len(p) > 1 && p[0] == '0') {
+			return "", false
+		}
+	}
+	if parts[0] == "0" {
+		return parts[0] + "." + parts[1], true
+	}
+	return parts[0], true
 }
 
 // requestedVPC returns the single VPC named by the request.

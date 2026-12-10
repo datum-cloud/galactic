@@ -391,6 +391,15 @@ func TestRejectsPathBelowMinimumInnerMTU(t *testing.T) {
 	if rsp == nil || rsp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("response = %v (err %v), want 503", rsp, err)
 	}
+	// The client tells this refusal apart from every other 503 by its
+	// error type alone.
+	if got, want := rsp.Header.Get("Proxy-Status"),
+		`galactic-connectip; error=galactic_path_mtu; details="path cannot carry the minimum inner MTU"`; got != want {
+		t.Errorf("Proxy-Status = %q, want %q", got, want)
+	}
+	if got := rsp.Header.Get("Retry-After"); got != "" {
+		t.Errorf("Retry-After = %q, want none", got)
+	}
 	if n := len(env.backend.all()); n != 0 {
 		t.Fatalf("backend opened %d sessions", n)
 	}

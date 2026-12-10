@@ -21,8 +21,12 @@
 // exclusive connector /96 lease on a programmed gVPC attachment. The server
 // validates the grant before opening its packet backend or accepting the tunnel.
 // Invalid credentials produce 401, denied gVPC access 403, and unavailable
-// authority or a path that does not acknowledge an inner MTU probe 503. Only
-// an admitted HTTP/3 request receives the inner MTU probe datagrams.
+// authority or a path that does not acknowledge an inner MTU probe 503. The
+// MTU refusal's Proxy-Status error type is ProxyErrorPathMTU, which no other
+// refusal uses. Only an admitted HTTP/3 request receives the inner MTU probe
+// datagrams. A request whose Galactic-Contract-Version is not compatible with
+// SupportedContractVersions gets 400 with Galactic-Contract-Versions; one
+// without the header is served.
 //
 // Config.Limits bounds the work before admission: open QUIC and TCP
 // connections, in total and per source address, the handshake time, request

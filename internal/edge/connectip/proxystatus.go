@@ -29,6 +29,11 @@ const (
 	ProxyErrorUnavailable = "destination_unavailable"
 	// ProxyErrorInternal is any other refusal the proxy answers itself.
 	ProxyErrorInternal = "proxy_internal_response"
+	// ProxyErrorPathMTU is an HTTP/3 request refused because its path
+	// cannot carry a MinInnerMTU packet. RFC 9209 registers no type for
+	// it, so this one is Galactic's own. It is the only refusal that tells a
+	// client another transport may succeed where HTTP/3 cannot.
+	ProxyErrorPathMTU = "galactic_path_mtu"
 )
 
 // retrySoon is the Retry-After of a refusal the server expects to clear on
@@ -102,6 +107,8 @@ func proxyStatus(errorType, details string) string {
 // outcome that names none itself.
 func defaultErrorType(status int, outcome string) string {
 	switch {
+	case outcome == outcomeMTU:
+		return ProxyErrorPathMTU
 	case outcome == outcomeLimited:
 		return ProxyErrorLimit
 	case status == http.StatusUnauthorized || status == http.StatusForbidden:

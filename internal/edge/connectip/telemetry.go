@@ -41,6 +41,9 @@ const (
 	// for this server: wrong method, protocol, authority, path, headers or
 	// HTTP version.
 	outcomeBadRequest = "bad_request"
+	// outcomeIncompatible is a request whose Galactic-Contract-Version the
+	// server does not support.
+	outcomeIncompatible = "incompatible"
 	// outcomeUnauthenticated is a missing credential or one Admission does
 	// not recognize.
 	outcomeUnauthenticated = "unauthenticated"

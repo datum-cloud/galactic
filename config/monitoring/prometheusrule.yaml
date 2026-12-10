@@ -1547,7 +1547,8 @@ spec:
     # the CONNECT-IP server's galactic_connectip_* and the adapter's
     # galactic_masque_*. Every rule is per pod, since each pod is one provider
     # instance with its own Lease. A request the client or its grant gets
-    # wrong (bad_request, unauthenticated, forbidden, invalid_grant, busy) is
+    # wrong (bad_request, incompatible, unauthenticated, forbidden,
+    # invalid_grant, busy) is
     # not the provider's failure and alerts nothing. The runbooks are in
     # docs/edge/troubleshooting.md in this repository.
     - name: masque-provider

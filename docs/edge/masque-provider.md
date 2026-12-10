@@ -43,6 +43,23 @@ Every refusal names its cause for the client in a `Proxy-Status` header ([RFC 92
 
 The CONNECT-IP server's own refusals carry `Proxy-Status` too, naming the cap or check that refused, and a cap or closing server adds `Retry-After: 1`.
 
+The `details` are free text for people. A client decides what to do from the status, `Retry-After` and the `error` parameter, which is always one of these:
+
+| `error`                    | Status   | Refusal                                                                                                                |
+| -------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `http_request_error`       | 400, 404 | not a CONNECT-IP request for this server, or an unsupported contract version                                           |
+| `http_request_denied`      | 401, 403 | credential not accepted, or access not granted                                                                         |
+| `connection_limit_reached` | 503      | a session or admission cap; carries `Retry-After`                                                                      |
+| `destination_unavailable`  | 503      | every other refusal of admission or of the grant, with or without `Retry-After`                                        |
+| `galactic_path_mtu`        | 503      | the HTTP/3 path cannot carry a 1280-byte inner packet ([Packet size](masque-service.md#packet-size)); no `Retry-After` |
+| `proxy_internal_response`  | other    | any other status                                                                                                       |
+
+`galactic_path_mtu` is Galactic's own error type, since RFC 9209 registers none for it. It is the only refusal after which HTTP/2 may succeed where HTTP/3 cannot, so a client that falls back to HTTP/2 does so on it, not on any 503.
+
+### Contract version
+
+A request may carry `Galactic-Contract-Version`, the Datum Connect contract version its client meets. The server supports versions `0.1`, `0.2` and `0.3`. Below version 1 each minor version is its own major version, so `0.3.1` is compatible with `0.3` and `0.4` with none of them. A request with an unsupported version, a malformed one, or more than one gets 400 with `Galactic-Contract-Versions: 0.1, 0.2, 0.3` and `Proxy-Status: galactic-connectip; error=http_request_error; details="unsupported contract version"`, before its credential is checked, and is counted as `incompatible`. A request without the header is a generic RFC 9484 client and is served as before.
+
 Connectors of one service share its attachment and device.
 
 The route is the connector's whole /96, and it is the only route the connector gets. The client numbers addresses and longer subprefixes inside the /96 itself. The device delivers a packet for any address inside the /96 to that connector's request, so no subdivision needs its own route or allocation.
