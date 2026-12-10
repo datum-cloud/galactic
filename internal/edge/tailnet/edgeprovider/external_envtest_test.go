@@ -218,7 +218,8 @@ func TestExternalRegisters(t *testing.T) {
 }
 
 // TestExternalRejectedKey: a key the tailnet refuses reports
-// CredentialsRejected, and the instance does not try the same key again.
+// CredentialsRejected, and the instance does not try the same key again
+// within rejectBackoff.
 // Once the key copy changes, the instance registers.
 func TestExternalRejectedKey(t *testing.T) {
 	h := startExternal(t, externalOptions{key: unknownKey})
