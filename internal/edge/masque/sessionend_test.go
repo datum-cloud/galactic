@@ -8,6 +8,7 @@ package masque
 
 import (
 	"context"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -87,7 +88,7 @@ func TestSessionEndReason(t *testing.T) {
 			refresh: true,
 			end: func(_ *testing.T, h *harness, _ connectip.Lease) {
 				setRefresh(h, func(g Grant) (Grant, error) {
-					g.Routes, g.NotAfter = nil, g.NotAfter.Add(time.Hour)
+					g.Prefix, g.NotAfter = netip.MustParsePrefix("fd00:10:0:1:9::/96"), g.NotAfter.Add(time.Hour)
 					return g, nil
 				})
 			},
