@@ -12,7 +12,7 @@ External mode uses the hosted service's images, `ghcr.io/datum-cloud/tailnet-con
 | `config/tailnet/external/approval`           | The `EdgeProviderApproval` of `tailnet-external`                                                                                                                                                                                                      | Nothing. Include it once you decide to approve the provider       |
 | `config/tailnet/components/external-control` | `--external-provider` and `--external-provider-namespace` on `tailnet-control`, the reconciler's RBAC, and the widened `tailnet-control-writes` admission policy                                                                                      | `config/tailnet` and `config/tailnet/control` in the same overlay |
 
-Applying `config/tailnet/external` approves nothing: core refuses the provider's attachments until `config/tailnet/external/approval` is applied.
+Applying `config/tailnet/external` approves nothing: core refuses the provider's attachments until `config/tailnet/external/approval` is applied. Until then the provider pods can't create their `EdgeInstance`s: they keep running, log that the create is forbidden, retry with backoff and report not ready. They register at their next retry, at most 30 seconds after the approval, and become ready without restarting.
 
 ### What each workload may do
 

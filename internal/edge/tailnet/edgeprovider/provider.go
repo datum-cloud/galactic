@@ -157,6 +157,10 @@ type Provider struct {
 	log  *slog.Logger
 	inst *galacticv1alpha1.EdgeInstance
 
+	// registerWait is how long register waits after the nth forbidden
+	// EdgeInstance create in a row. Tests shorten it.
+	registerWait func(n int) time.Duration
+
 	mu          sync.Mutex
 	lease       *claim.Lease
 	attachments map[types.UID]*attachment
@@ -226,17 +230,23 @@ func New(cfg Config) (*Provider, error) {
 	if cfg.Log == nil {
 		cfg.Log = slog.Default()
 	}
-	return &Provider{cfg: cfg, log: cfg.Log, attachments: map[types.UID]*attachment{}}, nil
+	return &Provider{cfg: cfg, log: cfg.Log, registerWait: registerBackoff,
+		attachments: map[types.UID]*attachment{}}, nil
 }
 
 // Run registers the instance and serves until ctx ends, then shuts down
-// within shutdown's context. It returns early only when the instance can
-// never hold its lease.
+// within shutdown's context. While the provider is not yet approved, so
+// creating its EdgeInstance is forbidden, it retries the create and
+// reports not ready. It returns early only when the instance can never
+// register or hold its lease.
 func (p *Provider) Run(ctx context.Context, shutdown func() (context.Context, context.CancelFunc)) error {
-	inst, err := provider.CreateInstance(ctx, p.cfg.Client, provider.NewInstance(p.cfg.Pod.Namespace, p.cfg.Provider,
-		p.cfg.Pod.Name, p.cfg.Pod.UID, p.cfg.Pod.Node, p.cfg.Pod.BootID))
+	inst, err := p.register(ctx)
 	if err != nil {
 		return fmt.Errorf("register EdgeInstance: %w", err)
+	}
+	if inst == nil {
+		// ctx ended before the instance registered: nothing to release.
+		return nil
 	}
 	p.inst = inst
 	p.log.Info("instance registered", "instance", inst.Name, "slot", p.cfg.Slot, "slots", p.cfg.Slots)
@@ -268,8 +278,53 @@ loop:
 	return errors.Join(runErr, p.shutdown(sctx))
 }
 
+// register creates the instance's EdgeInstance. Until the operator applies
+// the provider's EdgeProviderApproval, the pod's ServiceAccount has no
+// provider role, so the create is forbidden: register then retries after
+// registerWait, rather than exiting and restarting the pod. Any other
+// error is returned. It returns nil and no error when ctx ends first.
+func (p *Provider) register(ctx context.Context) (*galacticv1alpha1.EdgeInstance, error) {
+	for n := 1; ; n++ {
+		inst, err := provider.CreateInstance(ctx, p.cfg.Client, provider.NewInstance(p.cfg.Pod.Namespace,
+			p.cfg.Provider, p.cfg.Pod.Name, p.cfg.Pod.UID, p.cfg.Pod.Node, p.cfg.Pod.BootID))
+		switch {
+		case err == nil:
+			return inst, nil
+		case ctx.Err() != nil:
+			return nil, nil
+		case !apierrors.IsForbidden(err):
+			return nil, err
+		}
+		wait := p.registerWait(n)
+		if n == 1 {
+			p.log.Warn("EdgeInstance create forbidden; waiting for the provider's approval",
+				"provider", p.cfg.Provider, "retry", wait, "error", err)
+		} else {
+			p.log.Debug("EdgeInstance create still forbidden", "attempt", n, "retry", wait, "error", err)
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, nil
+		case <-t.C:
+		}
+	}
+}
+
+// registerBackoff is how long to wait after the nth forbidden EdgeInstance
+// create in a row: one second, doubling to 30 seconds.
+func registerBackoff(n int) time.Duration {
+	d := time.Second
+	for i := 1; i < n && d < 30*time.Second; i++ {
+		d *= 2
+	}
+	return min(d, 30*time.Second)
+}
+
 // Ready reports whether the instance holds its lease and serves every
-// attachment it requested. In external mode an attachment whose tailnet
+// attachment it requested. An instance still waiting to register holds no
+// lease, so it is not ready. In external mode an attachment whose tailnet
 // refused its key, or that has no key, does not count: only the customer
 // can fix that, and the instance's report says so.
 func (p *Provider) Ready() bool {
