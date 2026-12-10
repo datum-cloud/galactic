@@ -95,7 +95,7 @@ func TestLegacyCoexistenceRequiresExplicitAuthority(t *testing.T) {
 func TestMaxConnectionsPerSourceFlag(t *testing.T) {
 	base := []string{"--provider", testProviderName, "--authority", "masque.example.test",
 		"--grant-authority-url", "https://authority.example.test", "--listen-tcp", ""}
-	parse :=func(t *testing.T, args ...string) *options {
+	parse := func(t *testing.T, args ...string) *options {
 		t.Helper()
 		cmd, o := newRootCommandOptions()
 		if err := cmd.ParseFlags(append(append([]string{}, base...), args...)); err != nil {

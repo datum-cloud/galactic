@@ -64,10 +64,8 @@ var deliveryTimeout = 5 * time.Second
 
 // Default limits apply to each zero field of Limits. They are the initial
 // per-pod targets in docs/designs/masque/contract.md; MaxSessions covers 32
-// active connectors plus 32 replacements. DefaultMaxConnectionsPerSource
-// lets one NAT address, which session affinity sends to one pod, hold as
-// many connections as the pod's 32 active connectors, and still leaves 96
-// of the 128 connections to other sources.
+// active connectors plus 32 replacements, and DefaultMaxConnectionsPerSource
+// fits those 32 connectors behind one NAT address.
 const (
 	DefaultMaxConnections             = 128
 	DefaultMaxConnectionsPerSource    = 32
