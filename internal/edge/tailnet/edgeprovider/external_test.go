@@ -30,10 +30,12 @@ import (
 	"go.datum.net/galactic/internal/edge/tailnet/external"
 )
 
-// The EdgeInstance and EdgeService names the external unit tests use.
+// The names and UIDs the external unit tests use.
 const (
 	testInstanceName = "ei-pod-uid"
 	testServiceName  = "et-corp"
+	testServiceUID   = "svc-uid"
+	testExternalUID  = "et-uid"
 )
 
 // TestExternalHostname: the hostname is datum-<vpc>-<slot>, one DNS label.
@@ -126,7 +128,7 @@ func TestExternalKeepsEngineOnReadError(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			et := &galacticv1alpha1.ExternalTailnet{ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: externalName,
-				UID: "et-uid"}}
+				UID: testExternalUID}}
 			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(et).WithInterceptorFuncs(interceptor.Funcs{
 				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object,
 					opts ...client.GetOption) error {
@@ -149,10 +151,10 @@ func TestExternalKeepsEngineOnReadError(t *testing.T) {
 			p.inst = &galacticv1alpha1.EdgeInstance{ObjectMeta: metav1.ObjectMeta{Name: testInstanceName}}
 			e := &logoutEngine{}
 			e.set(datapath.Netmap{NodeID: "node", ApprovedRoutes: []netip.Prefix{externalPrefix}}, true)
-			a := &attachment{svc: types.NamespacedName{Namespace: tenantNS, Name: testServiceName}, svcUID: "svc-uid",
+			a := &attachment{svc: types.NamespacedName{Namespace: tenantNS, Name: testServiceName}, svcUID: testServiceUID,
 				tailnet: types.NamespacedName{Namespace: tenantNS, Name: externalName}, name: "ea-pod-uid-svc-uid",
 				engine: e, routes: []netip.Prefix{externalPrefix}}
-			if err := p.reconcileExternal(context.Background(), a, "et-uid"); err == nil {
+			if err := p.reconcileExternal(context.Background(), a, testExternalUID); err == nil {
 				t.Fatal("reconcile succeeded on a failed read")
 			}
 			if stopped := a.engine == nil; stopped != tc.stopped {
@@ -163,7 +165,7 @@ func TestExternalKeepsEngineOnReadError(t *testing.T) {
 			}
 			var r galacticv1alpha1.ExternalTailnetReport
 			if err := c.Get(context.Background(), client.ObjectKey{Namespace: podNS,
-				Name: ReportName(testPodUID, "svc-uid")}, &r); err != nil {
+				Name: ReportName(testPodUID, testServiceUID)}, &r); err != nil {
 				t.Fatalf("no report written: %v", err)
 			}
 			if r.Spec.Registered == tc.stopped {
@@ -193,9 +195,9 @@ func TestReportResync(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.inst = &galacticv1alpha1.EdgeInstance{ObjectMeta: metav1.ObjectMeta{Name: testInstanceName}}
-	a := &attachment{svc: types.NamespacedName{Namespace: tenantNS, Name: testServiceName}, svcUID: "svc-uid"}
+	a := &attachment{svc: types.NamespacedName{Namespace: tenantNS, Name: testServiceName}, svcUID: testServiceUID}
 	ctx := context.Background()
-	key := client.ObjectKey{Namespace: podNS, Name: ReportName(testPodUID, "svc-uid")}
+	key := client.ObjectKey{Namespace: podNS, Name: ReportName(testPodUID, testServiceUID)}
 	exists := func() bool {
 		var r galacticv1alpha1.ExternalTailnetReport
 		return c.Get(ctx, key, &r) == nil
@@ -274,18 +276,18 @@ func TestExternalRetriesRejected(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			et := &galacticv1alpha1.ExternalTailnet{
-				ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: externalName, UID: "et-uid"},
+				ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: externalName, UID: testExternalUID},
 				Spec: galacticv1alpha1.ExternalTailnetSpec{VPCRef: galacticv1alpha1.EdgeVPCReference{Name: haVPCName},
 					Tags: []string{externalTag}, AdvertisedPrefixes: []string{externalPrefix.String()}},
 			}
-			a := &attachment{svc: types.NamespacedName{Namespace: tenantNS, Name: testServiceName}, svcUID: "svc-uid",
+			a := &attachment{svc: types.NamespacedName{Namespace: tenantNS, Name: testServiceName}, svcUID: testServiceUID,
 				tailnet: types.NamespacedName{Namespace: tenantNS, Name: externalName}, name: "ea-pod-uid-svc-uid"}
 			att := &galacticv1alpha1.EdgeAttachment{
 				ObjectMeta: metav1.ObjectMeta{Namespace: podNS, Name: a.name},
 				Spec: galacticv1alpha1.EdgeAttachmentSpec{
 					ProviderRef: galacticv1alpha1.EdgeProviderReference{Name: providerName},
 					ServiceRef: galacticv1alpha1.EdgeServiceReference{Namespace: tenantNS, Name: testServiceName,
-						UID: "svc-uid"},
+						UID: testServiceUID},
 					InstanceRef: galacticv1alpha1.EdgeInstanceReference{Name: testInstanceName}, PodUID: testPodUID,
 				},
 				Status: galacticv1alpha1.EdgeAttachmentStatus{PacketDevice: "edge0", NodeName: nodeName,
@@ -320,14 +322,14 @@ func TestExternalRetriesRejected(t *testing.T) {
 			}
 			p.inst = &galacticv1alpha1.EdgeInstance{ObjectMeta: metav1.ObjectMeta{Name: testInstanceName}}
 
-			if err := p.reconcileExternal(ctx, a, "et-uid"); err == nil {
+			if err := p.reconcileExternal(ctx, a, testExternalUID); err == nil {
 				t.Fatal("reconcile succeeded on a rejected registration")
 			}
 			if a.ext.rejection != galacticv1alpha1.ExternalTailnetReportCredentialsRejected {
 				t.Fatalf("rejection %q, want CredentialsRejected", a.ext.rejection)
 			}
 			now = now.Add(rejectBackoff(1) - time.Second)
-			if err := p.reconcileExternal(ctx, a, "et-uid"); err != nil || len(starts) != 1 {
+			if err := p.reconcileExternal(ctx, a, testExternalUID); err != nil || len(starts) != 1 {
 				t.Fatalf("%d engine starts (error %v) before the backoff with the same key and tags, want 1",
 					len(starts), err)
 			}
@@ -335,7 +337,7 @@ func TestExternalRetriesRejected(t *testing.T) {
 				tc.change(t, c, et)
 			}
 			now = now.Add(tc.advance)
-			if err := p.reconcileExternal(ctx, a, "et-uid"); err != nil {
+			if err := p.reconcileExternal(ctx, a, testExternalUID); err != nil {
 				t.Fatal(err)
 			}
 			if len(starts) != 2 {
