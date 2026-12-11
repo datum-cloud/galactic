@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -150,8 +151,11 @@ func KeyGrantID(publicKey, vpcUID, cell, endpoint string) string {
 // only for its owner while the owner is present, enabled and valid; another
 // resource for the same key, endpoint and VPC then takes it over under a new
 // revision. It
-// checks only that the named VPC exists; nothing ties the VPC to the
-// resource's writer. Client must read without a cache.
+// checks that the named VPC exists and that the key's assigned ranges lie
+// inside the VPC's networks. It logs a key with a route that neither lies
+// inside the VPC's networks nor is the /128 of one of ResolverAddresses, and
+// still authorizes it. Nothing ties the VPC to the resource's writer. Client
+// must read without a cache.
 type AuthorizedKeyController struct {
 	Client    client.Client
 	Namespace string
@@ -161,12 +165,20 @@ type AuthorizedKeyController struct {
 	// before its status reports it; zero means DefaultFailureGrace. A key
 	// that is not Ready reports at once.
 	FailureGrace time.Duration
-	Now          func() time.Time
-	Log          *slog.Logger
+	// ResolverAddresses are the platform's private DNS resolver addresses,
+	// which every VPC presents outside its own networks. A key's route may
+	// be one of them as a /128, and nothing wider. The operator sets them;
+	// a key's writer cannot.
+	ResolverAddresses []netip.Addr
+	Now               func() time.Time
+	Log               *slog.Logger
 
 	// failing holds, for each key whose last sync failed, when its failure
 	// began. It lives in memory: a restart starts every grace again.
 	failing map[types.UID]time.Time
+	// outside holds, by key UID, the route error last logged for each key,
+	// so a key is logged when its routes change rather than on every sync.
+	outside map[string]string
 }
 
 // keyOutcome is what one resource's reconcile decided.
@@ -298,6 +310,8 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 			held.live[string(keys.Items[i].UID)] = true
 		}
 	}
+	// A key that is gone or disabled is logged again if it comes back.
+	maps.DeleteFunc(c.outside, func(uid, _ string) bool { return !held.live[uid] })
 	// A failed read stops assigned keys from being authorized anew, not the
 	// rest of the sync: records nothing needs are still deleted.
 	held.ledgers, held.unread, held.err = c.vpcLedgers(ctx)
@@ -413,6 +427,7 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 	case !vpc.DeletionTimestamp.IsZero():
 		return refused(ReasonVPCNotFound, "the VPC is being deleted")
 	}
+	c.noteOutsideRoutes(key, routesInNetworks(routes, vpc.Spec.Networks, c.ResolverAddresses))
 	assigned, err := parseAssignment(key, vpc.Spec.Networks)
 	if err != nil {
 		return refused(ReasonInvalidSpec, "invalid assigned ranges: "+err.Error())
@@ -698,6 +713,69 @@ func parseAssignment(key *galacticv1alpha1.MASQUEAuthorizedKey, networks []cloud
 		}
 	}
 	return a, nil
+}
+
+// routesInNetworks returns an error naming every one of routes that neither
+// lies inside one of networks nor is the /128 of one of resolvers. A route
+// outside the VPC would let the key's writer advertise and admit
+// destinations of another VPC.
+func routesInNetworks(routes []netip.Prefix, networks []cloudv1alpha1.Network, resolvers []netip.Addr) error {
+	var outside []string
+	for _, p := range routes {
+		if !inNetworks(networks, p) && (p.Bits() != 128 || !slices.Contains(resolvers, p.Addr())) {
+			outside = append(outside, p.String())
+		}
+	}
+	if len(outside) == 0 {
+		return nil
+	}
+	return fmt.Errorf("routes %s are outside the VPC's networks and the resolver addresses",
+		strings.Join(outside, ", "))
+}
+
+// noteOutsideRoutes logs err, a route of key outside its VPC and the resolver
+// addresses, once for each key and error. The key is still authorized.
+func (c *AuthorizedKeyController) noteOutsideRoutes(key *galacticv1alpha1.MASQUEAuthorizedKey, err error) {
+	uid := string(key.UID)
+	if err == nil {
+		delete(c.outside, uid)
+		return
+	}
+	if c.outside[uid] == err.Error() {
+		return
+	}
+	if c.outside == nil {
+		c.outside = map[string]string{}
+	}
+	c.outside[uid] = err.Error()
+	c.log().Warn("authorized key route outside its VPC; authorized for now, refused once enforcement lands",
+		"authorizedKey", key.Namespace+"/"+key.Name, "vpc", key.Spec.VPCRef.Namespace+"/"+key.Spec.VPCRef.Name,
+		"error", err)
+}
+
+// ParseResolverAddresses parses the platform's private DNS resolver
+// addresses: global unicast IPv6 addresses, bare or as a /128. A wider
+// range is refused, since a key's route anywhere inside it would be
+// admitted for every VPC.
+func ParseResolverAddresses(in []string) ([]netip.Addr, error) {
+	out := make([]netip.Addr, 0, len(in))
+	for _, s := range in {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			var a netip.Addr
+			if a, err = netip.ParseAddr(s); err == nil && a.Zone() != "" {
+				err = errors.New("zoned address")
+			}
+			p = netip.PrefixFrom(a, 128)
+		}
+		if err != nil || !p.Addr().Is6() || p.Addr().Is4In6() || !p.Addr().IsGlobalUnicast() || p.Bits() != 128 {
+			return nil, fmt.Errorf("resolver address %q is not an IPv6 address or /128", s)
+		}
+		if !slices.Contains(out, p.Addr()) {
+			out = append(out, p.Addr())
+		}
+	}
+	return out, nil
 }
 
 func sameAssignment(a, b *Assignment) bool {

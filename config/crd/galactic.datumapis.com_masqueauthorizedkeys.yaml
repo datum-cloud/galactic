@@ -101,7 +101,12 @@ spec:
                   pattern: ^[0-9a-f]{64}$
                   type: string
                 routes:
-                  description: Routes are the masked IPv6 destinations advertised to the client.
+                  description: |-
+                    Routes are the masked IPv6 destinations advertised to the client.
+                    Each should lie inside one of the VPC's networks or be the /128 of
+                    one of the authority's private DNS resolver addresses. The authority
+                    logs a key with any other route and still authorizes it; a later
+                    release refuses it.
                   items:
                     maxLength: 43
                     type: string
