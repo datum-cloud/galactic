@@ -83,7 +83,7 @@ func (l *limitListener) Accept() (net.Conn, error) {
 // countTCP counts c until it is closed. It closes c and returns false when c
 // would exceed a connection cap.
 func (s *Server) countTCP(c net.Conn) (net.Conn, bool) {
-	src := sourceAddr(c.RemoteAddr())
+	src := sourceKey(c.RemoteAddr())
 	n := s.conns.Add(1)
 	open := openConnections.WithLabelValues(transportH2)
 	open.Inc()

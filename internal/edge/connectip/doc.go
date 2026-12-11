@@ -31,8 +31,8 @@
 // without the header is served.
 //
 // Config.Limits bounds the work before admission: open QUIC and TCP
-// connections, in total and per source address, the handshake time, request
-// streams per connection, the header section size, requests inside Admit, in
+// connections, in total and per source (an IPv4 address or IPv6 /64), the
+// handshake time, request streams per connection, the header section size, requests inside Admit, in
 // total and per credential, and admitted requests. A QUIC connection over a
 // cap is closed with H3_EXCESSIVE_LOAD and a TCP one when accepted, and a
 // request over a request cap gets 503 before Admit runs. A TUNBackend session

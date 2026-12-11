@@ -41,6 +41,11 @@ func main() {
 	}
 }
 
+// maxConnectionsPerSourceCeiling is the highest --max-connections-per-source
+// accepted: half the pod's connection cap, so at least two sources are
+// needed to fill the pod and the per-source limit can never be turned off.
+const maxConnectionsPerSourceCeiling = connectip.DefaultMaxConnections / 2
+
 type options struct {
 	managedEndpoints                       bool
 	legacyCoexistence                      bool
@@ -103,7 +108,8 @@ func newRootCommandOptions() (*cobra.Command, *options) {
 	f.StringVar(&o.tokenFile, "grant-authority-token", "/var/run/secrets/masque-authority/token",
 		"Projected ServiceAccount token for the grant authority's audience, reread on every call")
 	f.IntVar(&o.maxConnectionsPerSource, "max-connections-per-source", connectip.DefaultMaxConnectionsPerSource,
-		"Open QUIC and TCP connections allowed from one source IP address; clients behind one NAT share it")
+		"Open QUIC and TCP connections allowed from one IPv4 address or IPv6 /64, at most 64; "+
+			"clients behind one NAT share it")
 	return cmd, o
 }
 
@@ -119,8 +125,8 @@ func (o *options) validate() error {
 		return errors.New("--grant-authority-url must be an https:// URL")
 	case o.authorityCA == "" || o.tokenFile == "" || o.certFile == "" || o.keyFile == "":
 		return errors.New("--grant-authority-ca, --grant-authority-token, --tls-cert and --tls-key must not be empty")
-	case o.maxConnectionsPerSource < 1 || o.maxConnectionsPerSource > connectip.DefaultMaxConnections:
-		return fmt.Errorf("--max-connections-per-source must be between 1 and %d", connectip.DefaultMaxConnections)
+	case o.maxConnectionsPerSource < 1 || o.maxConnectionsPerSource > maxConnectionsPerSourceCeiling:
+		return fmt.Errorf("--max-connections-per-source must be between 1 and %d", maxConnectionsPerSourceCeiling)
 	case o.listenTCP != "" && !connectip.ExtendedConnectEnabled():
 		return fmt.Errorf("--listen-tcp: %w", connectip.ErrExtendedConnectDisabled)
 	}

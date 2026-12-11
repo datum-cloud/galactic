@@ -8,7 +8,10 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -245,16 +248,17 @@ func TestConnectionsPerSourceSharedNAT(t *testing.T) {
 	tests := []struct {
 		name  string
 		limit int
+		want  int
 	}{
-		{"Default", 0},
-		{"Configured", 12},
+		{"Default", 0, 40},
+		{"Configured", 12, 12},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			env := startServer(t, func(c *Config) { c.Limits.MaxConnectionsPerSource = tt.limit })
 			want := env.server.limits.MaxConnectionsPerSource
-			if want <= 8 {
-				t.Fatalf("per-source limit = %d, want more than 8", want)
+			if want != tt.want {
+				t.Fatalf("per-source limit = %d, want %d", want, tt.want)
 			}
 			connectors := make(map[string]bool, want)
 			for i := range want {
@@ -271,6 +275,67 @@ func TestConnectionsPerSourceSharedNAT(t *testing.T) {
 			}
 			wantRefusedConnection(t, env)
 		})
+	}
+}
+
+func TestSourceKey(t *testing.T) {
+	tests := []struct {
+		name string
+		addr net.Addr
+		want string
+	}{
+		{"V4", &net.UDPAddr{IP: net.ParseIP("192.0.2.10"), Port: 1}, "192.0.2.10/32"},
+		{"V4Mapped", &net.TCPAddr{IP: net.ParseIP("::ffff:192.0.2.10"), Port: 1}, "192.0.2.10/32"},
+		{"V6", &net.UDPAddr{IP: net.ParseIP("2001:db8:1:2:aaaa::1"), Port: 1}, "2001:db8:1:2::/64"},
+		{"V6SamePrefix", &net.TCPAddr{IP: net.ParseIP("2001:db8:1:2:ffff:ffff:ffff:ffff"), Port: 1},
+			"2001:db8:1:2::/64"},
+		{"V6Zone", &net.UDPAddr{IP: net.ParseIP("fe80::1"), Port: 1, Zone: "eth0"}, "fe80::/64"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := sourceKey(tt.addr); got != netip.MustParsePrefix(tt.want) {
+				t.Fatalf("sourceKey(%v) = %v, want %s", tt.addr, got, tt.want)
+			}
+		})
+	}
+}
+
+// remoteConn is a net.Conn that reports remote as its peer address.
+type remoteConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c remoteConn) RemoteAddr() net.Addr { return c.remote }
+
+// TestConnectionsPerSourceIPv6Prefix shows that addresses in one IPv6 /64
+// share one source's limit, and that another /64 has its own.
+func TestConnectionsPerSourceIPv6Prefix(t *testing.T) {
+	const limit = 3
+	env := startServer(t, func(c *Config) { c.Limits.MaxConnectionsPerSource = limit })
+	accept := func(addr string) bool {
+		t.Helper()
+		local, peer := net.Pipe()
+		t.Cleanup(func() { _ = peer.Close() })
+		c := remoteConn{Conn: local, remote: &net.TCPAddr{IP: net.ParseIP(addr), Port: 443}}
+		counted, ok := env.server.countTCP(c)
+		if ok {
+			t.Cleanup(func() { _ = counted.Close() })
+		}
+		return ok
+	}
+	for i := range limit {
+		if addr := fmt.Sprintf("2001:db8:0:1::%x", i+1); !accept(addr) {
+			t.Fatalf("connection %d from %s refused under the limit", i+1, addr)
+		}
+	}
+	if accept("2001:db8:0:1:ffff::1") {
+		t.Fatal("another address in the same /64 was accepted over the limit")
+	}
+	for i := range limit {
+		if addr := fmt.Sprintf("2001:db8:0:2::%x", i+1); !accept(addr) {
+			t.Fatalf("connection %d from another /64 (%s) refused", i+1, addr)
+		}
 	}
 }
 

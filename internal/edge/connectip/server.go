@@ -70,11 +70,14 @@ var deliveryTimeout = 5 * time.Second
 
 // Default limits apply to each zero field of Limits. They are the initial
 // per-pod targets in docs/designs/masque/contract.md; MaxSessions covers 32
-// active connectors plus 32 replacements, and DefaultMaxConnectionsPerSource
-// fits those 32 connectors behind one NAT address.
+// active connectors plus 32 replacements. DefaultMaxConnectionsPerSource
+// fits those 32 connectors behind one NAT address plus 8 more, so a quarter
+// of them can hold a second connection while moving from HTTP/2 back to
+// HTTP/3. At 40, four sources are still needed to fill the 128 connections,
+// as at 32; 43 would let three do it.
 const (
 	DefaultMaxConnections             = 128
-	DefaultMaxConnectionsPerSource    = 32
+	DefaultMaxConnectionsPerSource    = 40
 	DefaultMaxStreamsPerConn          = 2
 	DefaultMaxHeaderBytes             = 8 << 10
 	DefaultHandshakeTimeout           = 5 * time.Second
@@ -91,10 +94,11 @@ type Limits struct {
 	// and a TCP connection as soon as it is accepted.
 	MaxConnections int
 	// MaxConnectionsPerSource caps the open QUIC and TCP connections from
-	// one source IP address, closing the rest the same way. A QUIC
-	// connection counts once its handshake completes, a TCP connection once
-	// it is accepted. Clients behind one NAT share it, and a client moving
-	// from HTTP/2 back to HTTP/3 briefly holds two connections.
+	// one source, an IPv4 address or an IPv6 /64, closing the rest the same
+	// way. A QUIC connection counts once its handshake completes, a TCP
+	// connection once it is accepted. Clients behind one NAT share it, and
+	// a client moving from HTTP/2 back to HTTP/3 briefly holds two
+	// connections.
 	MaxConnectionsPerSource int
 	// MaxStreamsPerConn caps the concurrent request streams of one
 	// connection. It is QUIC's MaxIncomingStreams and HTTP/2's
@@ -171,10 +175,10 @@ type Server struct {
 	admitting chan struct{}
 	active    chan struct{}
 
-	// countMu guards the open connections of each source address and the
-	// requests in Admit of each credential digest.
+	// countMu guards the open connections of each source, keyed by
+	// sourceKey, and the requests in Admit of each credential digest.
 	countMu    sync.Mutex
-	sources    map[netip.Addr]int
+	sources    map[netip.Prefix]int
 	credential map[[sha256.Size]byte]int
 
 	mu       sync.Mutex
@@ -244,7 +248,7 @@ func NewServer(cfg Config) (*Server, error) {
 		limits:          limits,
 		admitting:       make(chan struct{}, limits.MaxAdmissions),
 		active:          make(chan struct{}, limits.MaxSessions),
-		sources:         map[netip.Addr]int{},
+		sources:         map[netip.Prefix]int{},
 		credential:      map[[sha256.Size]byte]int{},
 	}
 	s.h3 = &http3.Server{
@@ -592,7 +596,7 @@ func (s *Server) countConn(c *quic.Conn) {
 		case <-c.Context().Done():
 			return
 		}
-		src := sourceAddr(c.RemoteAddr())
+		src := sourceKey(c.RemoteAddr())
 		s.countMu.Lock()
 		s.sources[src]++
 		fromSrc := s.sources[src]
@@ -636,16 +640,26 @@ func (s *Server) admit(ctx context.Context, transport, token, vpc string) (lease
 	return lease, true, err
 }
 
-// sourceAddr returns the IP address a connection comes from, with an
-// IPv4-mapped IPv6 address unmapped, so one client counts once.
-func sourceAddr(a net.Addr) netip.Addr {
+// sourceKey returns the source a connection counts against for
+// MaxConnectionsPerSource: the IPv4 address, or the /64 of an IPv6 address.
+// One IPv6 host is routinely given a whole /64, so counting each address
+// separately would let it open unlimited sources. An IPv4-mapped IPv6
+// address is unmapped first, so one client counts once.
+func sourceKey(a net.Addr) netip.Prefix {
+	var addr netip.Addr
 	switch a := a.(type) {
 	case *net.UDPAddr:
-		return a.AddrPort().Addr().Unmap()
+		addr = a.AddrPort().Addr().Unmap()
 	case *net.TCPAddr:
-		return a.AddrPort().Addr().Unmap()
+		addr = a.AddrPort().Addr().Unmap()
+	default:
+		return netip.Prefix{}
 	}
-	return netip.Addr{}
+	bits := 32
+	if addr.Is6() {
+		bits = 64
+	}
+	return netip.PrefixFrom(addr.WithZone(""), bits).Masked()
 }
 
 // acquireCredential takes one of digest's admission slots without waiting.

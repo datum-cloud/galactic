@@ -119,7 +119,13 @@ func TestMaxConnectionsPerSourceFlag(t *testing.T) {
 			t.Fatalf("MaxConnectionsPerSource = %d, want 48", got)
 		}
 	})
-	for _, v := range []string{"0", "-1", "129"} {
+	t.Run("Ceiling", func(t *testing.T) {
+		o := parse(t, "--max-connections-per-source", "64")
+		if err := o.validate(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	for _, v := range []string{"0", "-1", "65", "128"} {
 		t.Run("Reject"+v, func(t *testing.T) {
 			o := parse(t, "--max-connections-per-source", v)
 			if err := o.validate(); err == nil || !strings.Contains(err.Error(), "--max-connections-per-source") {
