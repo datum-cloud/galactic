@@ -64,6 +64,9 @@ const (
 	outcomeExpired = "expired"
 	// outcomeMTU is a path that cannot carry MinInnerMTU.
 	outcomeMTU = "mtu"
+	// outcomeMTUBackoff is an HTTP/3 request refused without a probe
+	// because its credential's path recently failed one.
+	outcomeMTUBackoff = "mtu_backoff"
 	// outcomeBackendUnavailable is a PacketBackend that would not open the
 	// request's session.
 	outcomeBackendUnavailable = "backend_unavailable"

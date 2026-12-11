@@ -107,7 +107,7 @@ func proxyStatus(errorType, details string) string {
 // outcome that names none itself.
 func defaultErrorType(status int, outcome string) string {
 	switch {
-	case outcome == outcomeMTU:
+	case outcome == outcomeMTU || outcome == outcomeMTUBackoff:
 		return ProxyErrorPathMTU
 	case outcome == outcomeLimited:
 		return ProxyErrorLimit

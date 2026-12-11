@@ -486,6 +486,8 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 		a.releaseAttachment(att)
 		outcome := admitPathMTU
 		switch {
+		case errors.Is(err, connectip.ErrProbeLimited):
+			outcome = admitProbeLimited
 		case errors.Is(err, connectip.ErrPathMTU):
 		case caller.Err() != nil:
 			outcome = admitCancelled
@@ -584,6 +586,8 @@ func (a *Adapter) withCause(outcome string, err error) error {
 		return connectip.WithCause(err, "connector route refused", 0)
 	case admitPathMTU:
 		return connectip.WithCause(err, "path cannot carry the minimum inner MTU", 0)
+	case admitProbeLimited:
+		return connectip.WithCause(err, "too many path probes in progress", retrySoon)
 	case admitReplaceFailed:
 		return connectip.WithCause(err, "previous session did not stop", retrySoon)
 	case admitChanged:

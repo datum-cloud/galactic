@@ -33,9 +33,13 @@
 // Config.Limits bounds the work before admission: open QUIC and TCP
 // connections, in total and per source (an IPv4 address or IPv6 /64), the
 // handshake time, request streams per connection, the header section size, requests inside Admit, in
-// total and per credential, and admitted requests. A QUIC connection over a
-// cap is closed with H3_EXCESSIVE_LOAD and a TCP one when accepted, and a
-// request over a request cap gets 503 before Admit runs. A TUNBackend session
+// total and per credential, HTTP/3 path probes, in total and per
+// credential, and admitted requests. A QUIC connection over a cap is closed
+// with H3_EXCESSIVE_LOAD and a TCP one when accepted, and a request over a
+// request cap gets 503 before Admit runs. A request leaves the admission caps
+// when its probe starts, and one over a probe cap gets 503 with Retry-After.
+// After a failed probe, the credential's HTTP/3 requests get the MTU refusal
+// without Admit or a probe for a growing interval. A TUNBackend session
 // queues at most 128 packets or 256 KiB toward its client.
 //
 // Over HTTP/2 the server parses capsules incrementally and holds at most one

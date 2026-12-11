@@ -494,6 +494,8 @@ The server applies the per-pod limits of the [MASQUE contract](../designs/masque
 | Request header section                   | 8 KiB                  | Request refused                                                      |
 | Requests in admission                    | 16                     | 503                                                                  |
 | Requests in admission per credential     | 2                      | 503                                                                  |
+| HTTP/3 path probes                       | 32                     | 503 with `Retry-After: 1`                                            |
+| HTTP/3 path probes per credential        | 2                      | 503 with `Retry-After: 1`                                            |
 | Authorization of one request             | 3 s                    | 503                                                                  |
 | Admitted requests                        | 64                     | 503                                                                  |
 | Queued packets toward one client         | 128 packets or 256 KiB | Packet dropped, counted as `queue_full`                              |
@@ -502,7 +504,9 @@ The server applies the per-pod limits of the [MASQUE contract](../designs/masque
 
 Delivery is stuck when one write toward the client blocks for 5 s, or when writes that each take over 1.25 s keep recurring for 5 s, with fewer than 16 prompt writes in a row between them. The second case catches an HTTP/3 client that stopped reading, whose QUIC connection still sends two datagrams per probe timeout.
 
-Both transports share every limit from the connection caps down: an HTTP/3 session and an HTTP/2 session each take one of the 64 admitted requests. A QUIC connection counts toward its source once its handshake completes, so spoofed packets cannot use up another client's slots. A TCP connection counts once it is accepted, because TCP's own handshake proves the address. A source is one IPv4 address or one IPv6 /64; an IPv4-mapped IPv6 address counts as its IPv4 address. The per-source limit counts every client behind one NAT as one source.
+A request leaves its admission slots when its path probe starts, so probes over paths that never answer cannot keep healthy connectors out of admission. The probe caps bound those probes instead, and only over HTTP/3.
+
+Both transports share every limit from the connection caps down, except the probe caps: an HTTP/3 session and an HTTP/2 session each take one of the 64 admitted requests. A QUIC connection counts toward its source once its handshake completes, so spoofed packets cannot use up another client's slots. A TCP connection counts once it is accepted, because TCP's own handshake proves the address. A source is one IPv4 address or one IPv6 /64; an IPv4-mapped IPv6 address counts as its IPv4 address. The per-source limit counts every client behind one NAT as one source.
 
 ### Connection limits and shared NAT
 
@@ -517,6 +521,8 @@ Set `--max-connections-per-source` to change the limit: raise it where many conn
 ## Packet size
 
 Every admitted request carries 1280-byte inner IPv6 packets in both directions. Over HTTP/3, admission sends a 1280-byte probe datagram after authorization and waits for the client's QUIC stack to acknowledge it. It sends up to three such probes 200 ms apart, and answers 503 with `Proxy-Status: galactic-connectip; error=galactic_path_mtu` and no `Retry-After` when three 1280-byte packets sent on the QUIC connection after the first probe are lost, its own probes or another request's traffic, or when none is acknowledged within 3 seconds. A request over a path that answers nothing therefore holds its session slot and address lease for up to 3 seconds before it is refused. The MASQUE provider runs this probe after preparing the request and before it replaces the connector's open request, so a refused request leaves the open one forwarding.
+
+After a failed probe, the server refuses that credential's HTTP/3 requests for 5 seconds with the same 503 and `error=galactic_path_mtu`, without calling the authority or probing again, so a client on HTTP/2 that keeps retrying HTTP/3 stays on HTTP/2. Each further failure doubles the interval, up to 5 minutes. A passed probe clears it, and an interval idle for 5 minutes starts over at 5 seconds. HTTP/2 requests are never refused this way. The server remembers at most 4096 credentials and forgets the one whose interval ends first when full. These refusals are counted as `mtu_backoff`.
 
 - The server sends QUIC packets of a fixed 1350 bytes and does not run path MTU discovery. quic-go never shrinks a size that discovery found, so a path that shrank later would drop the larger packets without an error. A 1350-byte QUIC packet carries an inner packet of about 1310 bytes.
 - A gVPC packet larger than that gets an ICMPv6 Packet Too Big with MTU 1280, which passes the [packet policy](masque-provider.md#packet-policy) and goes to the sender. This holds on any path that carries 1280-byte inner packets, however its MTU changes.

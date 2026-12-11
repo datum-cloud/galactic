@@ -84,6 +84,8 @@ const (
 	DefaultMaxAdmissions              = 16
 	DefaultMaxAdmissionsPerCredential = 2
 	DefaultMaxSessions                = 64
+	DefaultMaxProbes                  = 32
+	DefaultMaxProbesPerCredential     = 2
 )
 
 // Limits bound the work any client can make the server do before and after
@@ -113,7 +115,11 @@ type Limits struct {
 	// packet, and a TLS handshake on TCP. quic-go allows a handshake twice
 	// its HandshakeIdleTimeout, so that is set to half of HandshakeTimeout.
 	HandshakeTimeout time.Duration
-	// MaxAdmissions caps the requests waiting on Admission.Admit at once.
+	// MaxAdmissions caps the requests waiting on Admission.Admit at once. A
+	// request leaves it, and MaxAdmissionsPerCredential, when it starts its
+	// path probe, so probes over paths that never answer cannot hold every
+	// admission slot. What Admit does after the probe, such as replacing the
+	// connector's open request, is then bounded by MaxSessions alone.
 	MaxAdmissions int
 	// MaxAdmissionsPerCredential caps the requests waiting on
 	// Admission.Admit at once with one bearer credential. It is checked
@@ -121,6 +127,12 @@ type Limits struct {
 	MaxAdmissionsPerCredential int
 	// MaxSessions caps the requests admitted at once.
 	MaxSessions int
+	// MaxProbes caps the HTTP/3 path probes running at once. A probe over
+	// the cap is refused with 503 and Retry-After.
+	MaxProbes int
+	// MaxProbesPerCredential caps the HTTP/3 path probes running at once
+	// for one bearer credential, refusing the rest the same way.
+	MaxProbesPerCredential int
 }
 
 // withDefaults fills each zero field with its default. The default
@@ -138,6 +150,8 @@ func (l Limits) withDefaults() Limits {
 		MaxAdmissions:              cmp.Or(l.MaxAdmissions, DefaultMaxAdmissions),
 		MaxAdmissionsPerCredential: cmp.Or(l.MaxAdmissionsPerCredential, DefaultMaxAdmissionsPerCredential),
 		MaxSessions:                cmp.Or(l.MaxSessions, DefaultMaxSessions),
+		MaxProbes:                  cmp.Or(l.MaxProbes, DefaultMaxProbes),
+		MaxProbesPerCredential:     cmp.Or(l.MaxProbesPerCredential, DefaultMaxProbesPerCredential),
 	}
 }
 
@@ -182,18 +196,25 @@ type Server struct {
 	h2              *http.Server
 
 	// limits has every default applied. conns counts open QUIC
-	// connections; admitting and active hold one token per request in Admit
-	// and per admitted request.
+	// connections; admitting, probing and active hold one token per request
+	// in Admit before its probe, per running probe and per admitted request.
 	limits    Limits
 	conns     atomic.Int64
 	admitting chan struct{}
+	probing   chan struct{}
 	active    chan struct{}
 
 	// countMu guards the open connections of each source, keyed by
-	// sourceKey, and the requests in Admit of each credential digest.
+	// sourceKey, and the requests in Admit and the running probes of each
+	// credential digest.
 	countMu    sync.Mutex
 	sources    map[netip.Prefix]int
 	credential map[[sha256.Size]byte]int
+	probes     map[[sha256.Size]byte]int
+
+	// backoff refuses the HTTP/3 requests of credentials whose path
+	// recently failed the probe.
+	backoff *probeBackoff
 
 	mu       sync.Mutex
 	closed   bool
@@ -268,9 +289,12 @@ func NewServer(cfg Config) (*Server, error) {
 		log:             log,
 		limits:          limits,
 		admitting:       make(chan struct{}, limits.MaxAdmissions),
+		probing:         make(chan struct{}, limits.MaxProbes),
 		active:          make(chan struct{}, limits.MaxSessions),
 		sources:         map[netip.Prefix]int{},
 		credential:      map[[sha256.Size]byte]int{},
+		probes:          map[[sha256.Size]byte]int{},
+		backoff:         newProbeBackoff(),
 	}
 	s.h3 = &http3.Server{
 		Handler:         s,
@@ -462,15 +486,19 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 	actx := WithTransport(WithRequestHost(WithRemote(r.Context(), r.RemoteAddr), r.Host), transport)
 	actx = WithClientID(actx, requestClientID(r))
 	actx = withPathProbe(actx, probe)
-	lease, admitted, err := s.admit(actx, transport, token, vpcName)
+	lease, admitted, err := s.admit(actx, transport, token, vpcName, probe)
+	if errors.Is(err, errProbeBackoff) {
+		s.reject(w, r, http.StatusServiceUnavailable, outcomeMTUBackoff,
+			"path recently failed the minimum inner MTU probe", nil)
+		return
+	}
 	if !admitted {
 		setRetryAfter(w.Header(), retrySoon)
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeLimited,
 			"too many admissions in progress for one credential", nil)
 		return
 	}
-	if errors.Is(err, ErrPathMTU) {
-		s.reject(w, r, http.StatusServiceUnavailable, outcomeMTU, "path cannot carry the minimum inner MTU", err)
+	if s.rejectProbe(w, r, err) {
 		return
 	}
 	if err != nil {
@@ -503,7 +531,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 	// Only an admitted client may receive the probe datagram. An Admission
 	// that already ran the probe through ProbePath returns its result here.
 	if err := probe.run(r.Context()); err != nil {
-		s.reject(w, r, http.StatusServiceUnavailable, outcomeMTU, "path cannot carry the minimum inner MTU", err)
+		if !s.rejectProbe(w, r, err) {
+			s.reject(w, r, http.StatusServiceUnavailable, outcomeMTU, "path cannot carry the minimum inner MTU", err)
+		}
 		return
 	}
 	ctx, cancel := context.WithCancel(r.Context())
@@ -649,17 +679,46 @@ func (s *Server) closeConn(c *quic.Conn, reason string) {
 	_ = c.CloseWithError(errExcessiveLoad, reason)
 }
 
+// errProbeBackoff is an HTTP/3 request refused because its credential's
+// path recently failed the probe; see probeBackoff.
+var errProbeBackoff = errors.New("path recently failed the minimum inner MTU probe")
+
 // admit calls Admission.Admit while holding one of the credential's
 // admission slots, and releases it and the global admission slot the caller
-// took, even if Admit panics. admitted is false when the credential has no
-// slot free; Admit then did not run.
-func (s *Server) admit(ctx context.Context, transport, token, vpc string) (lease Lease, admitted bool, err error) {
-	defer release(s.admitting)
+// took, even if Admit panics. Over HTTP/3 the slots are released instead
+// when probe starts, which then holds a probe slot of the server and of the
+// credential, and probe's result feeds the credential's backoff. admitted
+// is false when the credential has no slot free; Admit then did not run.
+// err is errProbeBackoff when the credential's HTTP/3 requests are refused
+// for now; Admit did not run either.
+func (s *Server) admit(
+	ctx context.Context, transport, token, vpc string, probe *pathProbe,
+) (lease Lease, admitted bool, err error) {
 	digest := sha256.Sum256([]byte(token))
+	h3 := transport == transportH3
+	if h3 && s.backoff.refused(digest) {
+		release(s.admitting)
+		return nil, true, errProbeBackoff
+	}
 	if !s.acquireCredential(digest) {
+		release(s.admitting)
 		return nil, false, nil
 	}
-	defer s.releaseCredential(digest)
+	var leave sync.Once
+	leaveAdmission := func() {
+		leave.Do(func() {
+			s.releaseCredential(digest)
+			release(s.admitting)
+		})
+	}
+	defer leaveAdmission()
+	if h3 {
+		probe.start = func() (func(), error) {
+			leaveAdmission()
+			return s.acquireProbe(digest)
+		}
+		probe.done = func(err error) { s.backoff.record(digest, err) }
+	}
 	inProgress := admissionsInProgress.WithLabelValues(transport)
 	inProgress.Inc()
 	defer inProgress.Dec()
@@ -699,6 +758,46 @@ func (s *Server) acquireCredential(digest [sha256.Size]byte) bool {
 		return false
 	}
 	s.credential[digest]++
+	return true
+}
+
+// acquireProbe takes a probe slot of the server and of digest without
+// waiting, and returns the function that releases both. It returns an
+// error wrapping ErrProbeLimited when either has none free.
+func (s *Server) acquireProbe(digest [sha256.Size]byte) (func(), error) {
+	limited := WithCause(ErrProbeLimited, "too many path probes in progress", retrySoon)
+	if !tryAcquire(s.probing) {
+		return nil, limited
+	}
+	s.countMu.Lock()
+	defer s.countMu.Unlock()
+	if s.probes[digest] >= s.limits.MaxProbesPerCredential {
+		release(s.probing)
+		return nil, limited
+	}
+	s.probes[digest]++
+	return func() {
+		s.countMu.Lock()
+		if s.probes[digest]--; s.probes[digest] == 0 {
+			delete(s.probes, digest)
+		}
+		s.countMu.Unlock()
+		release(s.probing)
+	}, nil
+}
+
+// rejectProbe answers a request whose path probe failed or was refused,
+// and reports whether err was one. Any other error is left to the caller.
+func (s *Server) rejectProbe(w http.ResponseWriter, r *http.Request, err error) bool {
+	switch {
+	case errors.Is(err, ErrProbeLimited):
+		setRetryAfter(w.Header(), retrySoon)
+		s.reject(w, r, http.StatusServiceUnavailable, outcomeLimited, "too many path probes in progress", err)
+	case errors.Is(err, ErrPathMTU):
+		s.reject(w, r, http.StatusServiceUnavailable, outcomeMTU, "path cannot carry the minimum inner MTU", err)
+	default:
+		return false
+	}
 	return true
 }
 
