@@ -300,6 +300,7 @@ sum by (outcome) (increase(galactic_masque_admissions_total{pod="<pod>"}[30m]))
 - `attachment_failed`: follow [the workflow](#workflow) from the attachment in the `admission refused` log line.
 - `route_refused`, `route_failed`: see [GalacticMasqueRouteClaimsFailing](#galacticmasquerouteclaimsfailing).
 - `replace_failed`: the connector's previous request did not stop in time. Read that request's log lines by its session ID.
+- `path_mtu` does not count toward this alert. The client's path cannot carry a 1280-byte packet, so the request is refused under the `mtu` request outcome and the connector's open request keeps forwarding. See [GalacticMasquePathMTUTooSmall](#galacticmasquepathmtutoosmall).
 
 When admissions succeed, `galactic_connectip_tunnel_ends_total` with `cause` `backend_error` or `setup_failed` points at the packet device or address assignment. Read the `CONNECT-IP request ended` lines and check the node as in [step 5](#5-check-the-node).
 

@@ -863,6 +863,97 @@ func TestReplaceRequest(t *testing.T) {
 	}
 }
 
+// TestReplacementFailingPathProbe admits an HTTP/2 request of a connector,
+// then an HTTP/3 request of the same connector whose path probe fails, as
+// when a client that fell back to HTTP/2 retries HTTP/3 over a path that
+// cannot carry MinInnerMTU. The HTTP/3 request is refused with
+// connectip.ErrPathMTU, and the HTTP/2 request keeps its claim and keeps
+// forwarding. A later request whose probe passes sees the first request
+// still open when it probes, and then replaces it.
+func TestReplacementFailingPathProbe(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	h2ctx := connectip.WithTransport(context.Background(), "h2")
+	l1, err := h.a.Admit(h2ctx, credA1, testVPCName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, err := h.a.Open(context.Background(), l1.Info())
+	if err != nil {
+		t.Fatal(err)
+	}
+	serve(l1, s1)
+	epoch := h.route(credA1).Spec.Claim.Epoch
+	dev := h.host(deviceName(h.attachment(svcA)))
+
+	refusedBefore := admissions(admitPathMTU)
+	lost := errors.New("no probe acknowledged")
+	h3ctx := connectip.WithPathProbe(connectip.WithTransport(context.Background(), "h3"),
+		func(context.Context) error { return lost })
+	if l2, err := h.a.Admit(h3ctx, credA1, testVPCName); !errors.Is(err, connectip.ErrPathMTU) ||
+		!errors.Is(err, lost) {
+		t.Fatalf("a request whose path probe fails = %v, %v; want %v", l2, err, connectip.ErrPathMTU)
+	}
+	if got := admissions(admitPathMTU) - refusedBefore; got != 1 {
+		t.Fatalf("%s admissions = %v, want 1", admitPathMTU, got)
+	}
+	expectLive(t, l1, "a request whose path probe failed")
+	if !l1.(*session).forwarding() {
+		t.Fatal("the HTTP/2 request stopped forwarding")
+	}
+	if rt := h.route(credA1); rt.Spec.Claim.Released || rt.Spec.Claim.Epoch != epoch {
+		t.Fatalf("claim after the refused request: %+v, want epoch %d held", rt.Spec.Claim, epoch)
+	}
+	if err := s1.WritePacket(packet("fd00:10::5")); err != nil {
+		t.Fatalf("the HTTP/2 request's WritePacket = %v", err)
+	}
+	if _, err := dev.Write(packet("fd00:10:0:1:1::7")); err != nil {
+		t.Fatal(err)
+	}
+	expectRead(t, s1, "fd00:10:0:1:1::7")
+
+	// A client that leaves during the probe is counted as cancelled, not
+	// as a path that cannot carry MinInnerMTU, and also ends nothing.
+	cancelledBefore, mtuBefore := admissions(admitCancelled), admissions(admitPathMTU)
+	gone, leave := context.WithCancel(connectip.WithTransport(context.Background(), "h3"))
+	gone = connectip.WithPathProbe(gone, func(ctx context.Context) error {
+		leave()
+		return ctx.Err()
+	})
+	if l2, err := h.a.Admit(gone, credA1, testVPCName); err == nil || errors.Is(err, connectip.ErrPathMTU) {
+		t.Fatalf("a request whose client left during the probe = %v, %v; want a refusal without %v",
+			l2, err, connectip.ErrPathMTU)
+	}
+	if got := admissions(admitCancelled) - cancelledBefore; got != 1 {
+		t.Fatalf("%s admissions = %v, want 1", admitCancelled, got)
+	}
+	if got := admissions(admitPathMTU) - mtuBefore; got != 0 {
+		t.Fatalf("%s admissions = %v after a cancelled probe, want 0", admitPathMTU, got)
+	}
+	expectLive(t, l1, "a request whose client left during the probe")
+
+	var openWhenProbed bool
+	okctx := connectip.WithPathProbe(connectip.WithTransport(context.Background(), "h3"),
+		func(context.Context) error {
+			openWhenProbed = l1.(*session).forwarding()
+			return nil
+		})
+	l3, err := h.a.Admit(okctx, credA1, testVPCName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l3.Close() }()
+	if !openWhenProbed {
+		t.Fatal("the HTTP/2 request was replaced before the new request's path probe")
+	}
+	expectDone(t, l1, "the replacement whose probe passed")
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.calls) != 0 {
+		t.Fatalf("the refused request did %q, want nothing released or retired", h.calls)
+	}
+}
+
 // TestReplaceStalledRequest admits a second request of a connector whose
 // first never closes: the first stops forwarding, the second is refused
 // after the quiesce timeout and the connector's grant is retired.

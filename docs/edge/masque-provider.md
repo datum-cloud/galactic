@@ -38,6 +38,7 @@ Every refusal names its cause for the client in a `Proxy-Status` header ([RFC 92
 | `attachment_failed`, refused                   | `edge attachment refused`                                                    | none                    |
 | `route_failed`, not timed out                  | `connector route unavailable`                                                | 1 s                     |
 | `route_refused`                                | `connector route refused`                                                    | none                    |
+| `path_mtu`                                     | `path cannot carry the minimum inner MTU`                                    | none                    |
 | `replace_failed`                               | `previous session did not stop`                                              | 1 s                     |
 | `changed`                                      | `admission interrupted`                                                      | 1 s                     |
 
@@ -69,9 +70,10 @@ The route is the connector's whole /96, and it is the only route the connector g
 A connector forwards through at most one request. A new request for a connector that already has one open, such as a reconnect or an HTTP/3 to HTTP/2 fallback, replaces it:
 
 1. The new request is authorized and prepared as above while the open request keeps forwarding. When both name the same service, they share its attachment and route claim, so the claim is neither released nor written again.
-2. The open request ends. Its packets stop at once, and its transport closes it.
-3. The adapter waits up to 1 second for the old request to close: its packet I/O stopped, its device registration and any packets queued for it discarded, and its references dropped. Only then is the new request registered and given its packet path.
-4. If the old request does not close within that second, the new request is answered 503 and the adapter retires the connector's grant through `Authorizer.Retire`, so neither request forwards.
+2. The new request's path must carry a 1280-byte packet ([packet size](masque-service.md#packet-size)). Over HTTP/3, a request whose path fails this probe is answered 503 with `error=galactic_path_mtu`, counted under admission outcome `path_mtu`, and the open request keeps forwarding. This stops a client that fell back to HTTP/2 from losing its session each time it retries HTTP/3 over a path that cannot carry the probe.
+3. The open request ends. Its packets stop at once, and its transport closes it.
+4. The adapter waits up to 1 second for the old request to close: its packet I/O stopped, its device registration and any packets queued for it discarded, and its references dropped. Only then is the new request registered and given its packet path.
+5. If the old request does not close within that second, the new request is answered 503 and the adapter retires the connector's grant through `Authorizer.Retire`, so neither request forwards.
 
 A request arriving while another request for the same connector is being admitted is answered 503 with `Retry-After: 2` and can be retried. Each request carries a new `SessionInfo.ID`. A replaced request's late `Close` releases only its own references and never the claim its successor holds.
 
