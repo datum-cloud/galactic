@@ -43,6 +43,10 @@ type MASQUEAuthorizedKeySpec struct {
 	// VPCRef is the VPC the key may reach.
 	VPCRef MASQUEAuthorizedKeyVPCReference `json:"vpcRef"`
 	// Routes are the masked IPv6 destinations advertised to the client.
+	// Each should lie inside one of the VPC's networks or be the /128 of
+	// one of the authority's private DNS resolver addresses. The authority
+	// logs a key with any other route and still authorizes it; a later
+	// release refuses it.
 	// +optional
 	// +kubebuilder:validation:MaxItems=64
 	// +kubebuilder:validation:items:MaxLength=43

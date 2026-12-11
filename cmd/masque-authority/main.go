@@ -96,6 +96,7 @@ func requireNamespace(ns string) error {
 type serveOptions struct {
 	provider, providerSA, cell, listen, metricsListen, certFile, keyFile, audience string
 	sweep, maxSkew                                                                 time.Duration
+	resolverAddresses                                                              []string
 }
 
 func newServeCommand(namespace *string) *cobra.Command {
@@ -119,6 +120,8 @@ func newServeCommand(namespace *string) *cobra.Command {
 	f.DurationVar(&o.sweep, "sweep-interval", time.Second, "How often revoked authorizations are swept")
 	f.DurationVar(&o.maxSkew, "max-skew", timing.Params.MaxSkew,
 		"The cell's maximum wall-clock error; must match galactic-controller's and galactic-edge's")
+	f.StringSliceVar(&o.resolverAddresses, "resolver-address", nil,
+		"Private DNS resolver IPv6 address an authorized key's routes may include as a /128 outside its VPC; repeatable")
 	return cmd
 }
 
@@ -136,6 +139,10 @@ func serve(parent context.Context, namespace string, o *serveOptions) error {
 	}
 	if o.maxSkew <= 0 {
 		return errors.New("--max-skew must be positive")
+	}
+	resolvers, err := authority.ParseResolverAddresses(o.resolverAddresses)
+	if err != nil {
+		return fmt.Errorf("--resolver-address: %w", err)
 	}
 	if parent == nil {
 		parent = context.Background()
@@ -169,7 +176,7 @@ func serve(parent context.Context, namespace string, o *serveOptions) error {
 	go a.RunSweeps(ctx, o.sweep)
 	go a.RunSessions(ctx, authority.SessionFlushInterval)
 	go (&authority.AuthorizedKeyController{Client: c, Namespace: namespace, Provider: o.provider, Cell: o.cell,
-		Log: slog.Default()}).Run(ctx, authorizedKeyInterval)
+		ResolverAddresses: resolvers, Log: slog.Default()}).Run(ctx, authorizedKeyInterval)
 	errc := make(chan error, 2)
 	go func() { errc <- srv.ListenAndServeTLS("", "") }()
 	go func() { errc <- metricsSrv.ListenAndServe() }()
