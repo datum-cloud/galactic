@@ -131,6 +131,7 @@ const (
 	reasonGrantChanged           = "grant changed"
 	reasonGrantInvalid           = "refreshed grant is invalid"
 	reasonReplaced               = "replaced"
+	reasonNewerSession           = "replaced by the same client"
 	reasonRevoked                = "revoked"
 	reasonLeaseLost              = "lease lost"
 	reasonRouteMoved             = "route claimed again"
@@ -155,6 +156,7 @@ var endReasons = map[string]string{
 	reasonGrantChanged:           endGrantChanged,
 	reasonGrantInvalid:           endGrantInvalid,
 	reasonReplaced:               endReplaced,
+	reasonNewerSession:           endReplaced,
 	reasonRevoked:                endRevoked,
 	reasonLeaseLost:              endLeaseLost,
 	reasonRouteMoved:             endRouteMoved,

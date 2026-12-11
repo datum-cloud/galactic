@@ -229,7 +229,15 @@ func (c *h2Client) readLoop() {
 			}
 		case *http2.RSTStreamFrame:
 			if s := c.get(f.StreamID); s != nil {
-				s.end(fmt.Errorf("stream reset: %v", f.ErrCode))
+				// A reset after END_STREAM, such as the server's NO_ERROR
+				// once its handler returns, leaves the complete response
+				// to be read.
+				c.mu.Lock()
+				complete := s.queueClosed
+				c.mu.Unlock()
+				if !complete {
+					s.end(fmt.Errorf("stream reset: %v", f.ErrCode))
+				}
 			}
 		}
 	}

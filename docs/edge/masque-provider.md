@@ -71,7 +71,7 @@ A connector forwards through at most one request. A new request for a connector 
 
 1. The new request is authorized and prepared as above while the open request keeps forwarding. When both name the same service, they share its attachment and route claim, so the claim is neither released nor written again.
 2. The new request's path must carry a 1280-byte packet ([packet size](masque-service.md#packet-size)). Over HTTP/3, a request whose path fails this probe is answered 503 with `error=galactic_path_mtu`, counted under admission outcome `path_mtu`, and the open request keeps forwarding. This stops a client that fell back to HTTP/2 from losing its session each time it retries HTTP/3 over a path that cannot carry the probe.
-3. The open request ends. Its packets stop at once, and its transport closes it.
+3. The open request ends. Its packets stop at once, and its transport sends the client a `SESSION_END` and closes it: reason 3 when both requests carry the same `Galactic-Client-Id`, as when a client moves from HTTP/2 back to HTTP/3, and reason 1 otherwise ([Ending a session](masque-service.md#ending-a-session)).
 4. The adapter waits up to 1 second for the old request to close: its packet I/O stopped, its device registration and any packets queued for it discarded, and its references dropped. Only then is the new request registered and given its packet path.
 5. If the old request does not close within that second, the new request is answered 503 and the adapter retires the connector's grant through `Authorizer.Retire`, so neither request forwards.
 
@@ -93,7 +93,7 @@ The CONNECT-IP proxy (`internal/edge/connectip`) checks every packet of a reques
 - A fragment passes on its fixed header: the source and destination checks below apply to it, and the receiver reassembles it. The first fragment must hold the whole header chain, so a Routing header cannot hide in a later fragment, and a packet with two Fragment headers is `malformed`. A fragment never qualifies for the ICMPv6 error exception toward the client.
 - A packet toward the gVPC must come from the connector's /96, ICMPv6 errors included, and go to an advertised route.
 - A packet toward the client must go to the /96 and come from an advertised route. The one exception is an ICMPv6 error (types 1 to 4), such as Packet Too Big from a gVPC router, that quotes a packet sent from the /96 to a route.
-- The Packet Too Big that connect-ip-go builds for a packet the tunnel cannot carry goes through the same checks as the client's own packets.
+- The Packet Too Big the proxy builds for a packet the tunnel cannot carry goes through the same checks as the client's own packets.
 
 A grant that routes IPv4 is refused with 503, so the proxy never advertises IPv4. A route change at refresh ends the request ([Grant refresh and revocation](#grant-refresh-and-revocation)). gVPC traffic policy is enforced by the foundation on the attachment, not here.
 
@@ -109,8 +109,8 @@ A grant that routes IPv4 is refused with 503, so the proxy never advertises IPv4
 - `no_session`, a device packet for a /96 with no open request. The kernel's own multicast and link-local packets on the device are dropped without being counted
 - `queue_full`, a device packet dropped because its request's queue toward the client already holds 128 packets or 256 KiB
 - `slow_client`, a packet toward the client whose write stayed blocked for 5 seconds. The request ends, as the [service limits](masque-service.md#configuration) describe
-
-connect-ip-go runs its own address checks first on client packets and drops what it refuses with a log line. Those drops are not counted.
+- `hop_limit`, a packet toward the client whose hop limit would reach zero when the proxy decrements it (RFC 9484, Section 4.3)
+- `too_large`, an HTTP/2 DATAGRAM capsule from the client over the 1500-byte packet limit
 
 ## Grant refresh and revocation
 
@@ -120,7 +120,7 @@ Every 5 seconds (`Config.Refresh`) the adapter calls `Authorizer.Refresh` for ea
 - A changed grant: the request ends.
 - Any other error, or an answer after the 2 second deadline: the request keeps the deadline it had and ends at it unless a later refresh succeeds.
 
-`Adapter.Revoke(connector)` ends a connector's request at once, for an authority that notifies revocations. Neither path is the backstop. Each connector has its own `EdgeService`, and galactic-edge closes the connector's route gate at that service's `validUntil`, even while other connectors keep the shared instance's Lease renewing.
+`Adapter.Revoke(connector)` ends a connector's request at once, for an authority that notifies revocations. A request that ends because its grant was revoked, refused on refresh or expired tells its client with a `SESSION_END` of reason 2 ([Ending a session](masque-service.md#ending-a-session)). Neither path is the backstop. Each connector has its own `EdgeService`, and galactic-edge closes the connector's route gate at that service's `validUntil`, even while other connectors keep the shared instance's Lease renewing.
 
 ## Drain and shutdown
 

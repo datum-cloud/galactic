@@ -494,14 +494,14 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 		}
 		return nil, outcome, fmt.Errorf("%w: connector %s: %w", ErrUnavailable, g.Connector, err)
 	}
-	if err := a.replace(&g); err != nil {
+	if err := a.replace(&g, connectip.ClientIDFromContext(ctx)); err != nil {
 		rctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 		defer cancel()
 		a.releaseRoute(rctx, rt)
 		a.releaseAttachment(att)
 		return nil, admitReplaceFailed, fmt.Errorf("%w: connector %s: %w", ErrUnavailable, g.Connector, err)
 	}
-	l, err := a.newSession(&g, att, rt, began)
+	l, err := a.newSession(&g, att, rt, began, connectip.ClientIDFromContext(ctx))
 	if err != nil {
 		return nil, admitChanged, err
 	}
@@ -601,7 +601,7 @@ func (a *Adapter) withCause(outcome string, err error) error {
 // The wait has its own bound rather than the request's, so a request that
 // spent most of its preparation time still gives the old one the full
 // quiesce period.
-func (a *Adapter) replace(g *Grant) error {
+func (a *Adapter) replace(g *Grant, clientID string) error {
 	a.mu.Lock()
 	var old []*session
 	for _, s := range a.sessions {
@@ -616,7 +616,14 @@ func (a *Adapter) replace(g *Grant) error {
 	t := time.NewTimer(quiesceTimeout)
 	defer t.Stop()
 	for _, s := range old {
-		s.end(reasonReplaced)
+		// A newer request of the same client, such as its move from
+		// HTTP/2 back to HTTP/3, tells the old one it is not another
+		// client's takeover.
+		if clientID != "" && s.clientID == clientID {
+			s.end(reasonNewerSession)
+		} else {
+			s.end(reasonReplaced)
+		}
 		a.log.Info("replacing request", "session", s.info.ID, "connector", g.Connector)
 	}
 	for _, s := range old {

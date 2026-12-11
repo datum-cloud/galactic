@@ -165,7 +165,6 @@ type Server struct {
 	log             *slog.Logger
 	h3              *http3.Server
 	h2              *http.Server
-	proxy           connectip.Proxy
 
 	// limits has every default applied. conns counts open QUIC
 	// connections; admitting and active hold one token per request in Admit
@@ -340,7 +339,7 @@ func (s *Server) serveH3(w http.ResponseWriter, r *http.Request) {
 	if s.resolveEndpoint != nil {
 		template = uritemplate.MustNew("https://" + r.Host + TemplatePath)
 	}
-	preq, err := connectip.ParseProxyRequest(r, template)
+	_, err := connectip.ParseProxyRequest(r, template)
 	if err != nil {
 		status := http.StatusBadRequest
 		if perr, ok := errors.AsType[*connectip.ProxyRequestParseError](err); ok {
@@ -353,7 +352,7 @@ func (s *Server) serveH3(w http.ResponseWriter, r *http.Request) {
 		s.reject(w, r, http.StatusNotFound, outcomeBadRequest, "unknown path", nil)
 		return
 	}
-	s.serve(w, r, &h3Request{r: r, preq: preq, proxy: &s.proxy})
+	s.serve(w, r, &h3Request{r: r})
 }
 
 // transport is what one request's HTTP version supplies to serve.
@@ -379,6 +378,9 @@ type tunnel interface {
 	// stops carrying MinInnerMTU packets, or nil when the transport cannot
 	// lose them silently.
 	pathLost() <-chan struct{}
+	// sendSessionEnd sends a SESSION_END carrying reason, without waiting
+	// long for a client that stopped reading.
+	sendSessionEnd(reason EndReason) error
 	Close() error
 	// abort closes whatever must close to unblock a WritePacket that the
 	// client has stopped draining.
@@ -436,6 +438,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 	// connector's open request, so a path that fails it ends nothing.
 	probe := &pathProbe{probe: t.probe}
 	actx := WithTransport(WithRequestHost(WithRemote(r.Context(), r.RemoteAddr), r.Host), transport)
+	actx = WithClientID(actx, requestClientID(r))
 	actx = withPathProbe(actx, probe)
 	lease, admitted, err := s.admit(actx, transport, token, vpcName)
 	if !admitted {
@@ -483,11 +486,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	ender := &sessionEnder{lease: lease}
 	watchDone := make(chan struct{})
 	go func() {
 		defer close(watchDone)
 		select {
 		case <-lease.Done():
+			// The client learns why before the tunnel closes.
+			ender.leaseEnded()
 			cancel()
 		case <-ctx.Done():
 		}
@@ -521,6 +527,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 		return
 	}
 	requestsTotal.WithLabelValues(transport, outcomeAccepted).Inc()
+	ender.accepted(conn, log)
 	tunnels := openTunnels.WithLabelValues(transport)
 	tunnels.Inc()
 	defer tunnels.Dec()
@@ -708,11 +715,9 @@ func (s *Server) startSession() bool {
 // proxySession forwards the packets policy allows in both directions and
 // answers address requests until any of them stops, which happens when the
 // request stream or its connection ends. A refused packet is dropped and
-// counted. connect-ip-go checks a packet's addresses as well, before this
-// policy sees a client packet and after it passes a gVPC one; it drops
-// what it refuses without counting it. It returns the cause of the first
-// direction to stop: causeLeaseEnded, causePathMTU, causeSlowClient,
-// causeBackendError or causeClientClosed.
+// counted. It returns the cause of the first direction to stop:
+// causeLeaseEnded, causePathMTU, causeSlowClient, causeBackendError or
+// causeClientClosed.
 func (s *Server) proxySession(
 	ctx context.Context, log *slog.Logger, conn tunnel, sess BackendSession, policy *packetPolicy,
 	fwd forwardCounters,
@@ -1139,11 +1144,10 @@ func requestedVPC(r *http.Request) (string, bool) {
 	return name, name != ""
 }
 
-// h3Request is a CONNECT-IP request over HTTP/3, served by connect-ip-go.
+// h3Request is a CONNECT-IP request over HTTP/3. connect-ip-go parses it;
+// h3Tunnel serves it once accepted.
 type h3Request struct {
-	r     *http.Request
-	preq  *connectip.ProxyRequest
-	proxy *connectip.Proxy
+	r *http.Request
 }
 
 // probe sends the client MinInnerMTU probes on the request's stream and
@@ -1158,45 +1162,6 @@ func (h *h3Request) probe(ctx context.Context) error {
 		return err
 	}
 	return w.confirm(ctx, id)
-}
-
-func (h *h3Request) accept(w http.ResponseWriter) (tunnel, error) {
-	conn, err := h.proxy.Proxy(w, h.preq)
-	if err != nil {
-		return nil, err
-	}
-	t := h3Tunnel{Conn: conn}
-	t.qconn, _ = h.r.Context().Value(quicConnKey{}).(*quic.Conn)
-	if watch, ok := h.r.Context().Value(pathWatchKey{}).(*pathWatch); ok {
-		if id, err := requestStreamID(h.r); err == nil {
-			watch.useStream(id)
-		}
-		t.lost = watch.pathLost()
-	}
-	return t, nil
-}
-
-type h3Tunnel struct {
-	*connectip.Conn
-	qconn *quic.Conn
-	lost  <-chan struct{}
-}
-
-func (t h3Tunnel) pathLost() <-chan struct{} { return t.lost }
-
-func (t h3Tunnel) abort() {
-	_ = t.Close()
-	if t.qconn != nil {
-		_ = t.qconn.CloseWithError(errExcessiveLoad, "client stopped receiving")
-	}
-}
-
-func (t h3Tunnel) receiveAddressRequest(ctx context.Context) (addressRequest, error) {
-	req, err := t.ReceiveAddressRequest(ctx)
-	if err != nil {
-		return addressRequest{}, err
-	}
-	return addressRequest{prefixes: req.Prefixes, respond: req.Respond}, nil
 }
 
 // requestStreamID returns the QUIC stream ID of an HTTP/3 request.

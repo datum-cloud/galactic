@@ -2,9 +2,11 @@ package connectip
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 
@@ -134,4 +136,38 @@ func ProbePath(ctx context.Context) error {
 		return nil
 	}
 	return p.run(ctx)
+}
+
+// ClientIDHeader names the request header carrying the client's identifier,
+// the same on every session of one client: 16 random bytes in unpadded
+// base64url, 22 characters.
+const ClientIDHeader = "Galactic-Client-Id"
+
+type clientIDContextKey struct{}
+
+// WithClientID returns ctx carrying the client ID of a request, so the
+// Admission can tell a client's own new session from another client's. The
+// ID is the client's claim alone: it decides only which SESSION_END reason
+// a replaced session gets, never whether a request is admitted.
+func WithClientID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, clientIDContextKey{}, id)
+}
+
+// ClientIDFromContext returns the client ID WithClientID stored, or "".
+func ClientIDFromContext(ctx context.Context) string {
+	id, _ := ctx.Value(clientIDContextKey{}).(string)
+	return id
+}
+
+// requestClientID returns r's ClientIDHeader when it is exactly one
+// well-formed ID, and "" otherwise.
+func requestClientID(r *http.Request) string {
+	values := r.Header.Values(ClientIDHeader)
+	if len(values) != 1 || len(values[0]) != 22 {
+		return ""
+	}
+	if b, err := base64.RawURLEncoding.Strict().DecodeString(values[0]); err != nil || len(b) != 16 {
+		return ""
+	}
+	return values[0]
 }
