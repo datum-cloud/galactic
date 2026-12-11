@@ -1043,6 +1043,12 @@ func TestKeyStatusOnFailure(t *testing.T) {
 		syncHeld("first sync")
 		clock = clock.Add(DefaultFailureGrace - time.Second)
 		syncHeld("just inside the grace")
+		// A passing error between the failures leaves the grace running.
+		restore := through(e, failGet(isVPC, apierrors.NewServiceUnavailable("leader changed")))
+		if err := e.ctl.Sync(ctx); err == nil {
+			t.Fatal("Sync reported no error for an unavailable VPC read")
+		}
+		restore()
 		clock = clock.Add(time.Second)
 		wantFailure(t, e, k, ReasonVPCUnreadable, msgVPCForbidden, forbidden)
 		if e.record(key) == nil {
@@ -1058,6 +1064,43 @@ func TestKeyStatusOnFailure(t *testing.T) {
 		}
 		// The grace starts again with the next failure.
 		syncHeld("first sync of a new failure")
+		if err := e.c.Delete(ctx, e.read(k)); err != nil {
+			t.Fatal(err)
+		}
+		e.sync()
+		if len(e.ctl.failing) != 0 {
+			t.Fatalf("a deleted key's failure is still tracked: %v", e.ctl.failing)
+		}
+	})
+	t.Run("a retired ledger entry waits out the grace on a ready key", func(t *testing.T) {
+		e := newKeyEnv(t)
+		clock := time.Now()
+		e.ctl.Now = func() time.Time { return clock }
+		key := publicHex(seededKey(35))
+		k := authorizedKey("retired", "eeeeeeee-0000-4000-8000-000000000006", key)
+		k.Generation = 1
+		e.create(k)
+		e.sync()
+		e.wantReason(k, metav1.ConditionTrue, ReasonAuthorized)
+		connector := KeyGrantID(key, e.vpcUID, testCell, e.endpoint.Name)
+		if err := e.ctl.ledgers().Retire(ctx, e.vpcUID, testCell, connector); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.ctl.Sync(ctx); err == nil {
+			t.Fatal("Sync reported no error for a retired ledger entry")
+		}
+		e.wantReason(k, metav1.ConditionTrue, ReasonAuthorized)
+		clock = clock.Add(DefaultFailureGrace)
+		wantFailure(t, e, k, ReasonAllocationFailed, msgLedgerRefused, interceptor.Funcs{})
+	})
+	t.Run("a forbidden endpoint read", func(t *testing.T) {
+		e := newKeyEnv(t)
+		k := authorizedKey("fenced", "eeeeeeee-0000-4000-8000-000000000007", publicHex(seededKey(36)))
+		k.Generation = 1
+		e.create(k)
+		wantFailure(t, e, k, ReasonEndpointUnavailable, msgEndpointDenied,
+			failGet(isFence, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "f",
+				errors.New("no role"))))
 	})
 	t.Run("a forbidden traffic policy write", func(t *testing.T) {
 		e := newKeyEnv(t)

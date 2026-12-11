@@ -70,12 +70,6 @@ type Refusal string
 
 func (r Refusal) Error() string { return string(r) }
 
-// Refused reports whether err is, or wraps, a Refusal.
-func Refused(err error) bool {
-	var r Refusal
-	return errors.As(err, &r)
-}
-
 func GrantRevision(ctx context.Context, reader client.Reader, namespace, hostname string) (int64, int64, error) {
 	var config corev1.ConfigMap
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: FenceName(hostname)}, &config); err != nil {

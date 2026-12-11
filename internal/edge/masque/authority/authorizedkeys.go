@@ -57,7 +57,7 @@ const (
 	msgPolicyTaken     = "a traffic policy with the key's name exists and was not written by the authority"
 	msgPolicyInvalid   = "the API server refuses the key's traffic policies as invalid"
 	msgEndpointDenied  = "the authority is not allowed to read the endpoint's registration"
-	msgEndpointFence   = "the endpoint has no grant fence yet"
+	msgEndpointFence   = "the endpoint or its grant fence does not exist"
 	msgLedgerMissing   = "the VPC has no allocation ledger in this cell; create it with ledger init"
 	msgLedgerDenied    = "the authority is not allowed to read or write the VPC's allocation ledger"
 	msgLedgerRefused   = "the VPC's allocation ledger cannot allocate for the key"
@@ -200,13 +200,18 @@ func (c *AuthorizedKeyController) now() time.Time {
 }
 
 // inGrace reports whether out, a failure of key, waits out the grace instead of
-// reaching key's status, and notes in failing when the failure began.
+// reaching key's status, and notes in failing when the failure began. A
+// transient outcome between failures leaves the grace running, so a lasting
+// failure interleaved with passing errors still reports once it is due.
 func (c *AuthorizedKeyController) inGrace(key *galacticv1alpha1.MASQUEAuthorizedKey, out keyOutcome,
 	failing map[types.UID]time.Time) bool {
+	since, ok := c.failing[key.UID]
 	if !out.failed {
+		if ok && !out.report && out.err != nil {
+			failing[key.UID] = since
+		}
 		return false
 	}
-	since, ok := c.failing[key.UID]
 	if !ok {
 		since = c.now()
 	}
@@ -326,7 +331,7 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 		if out.err != nil {
 			errs = append(errs, fmt.Errorf("authorized key %s: %w", key.Name, out.err))
 		}
-		if out.report && !c.inGrace(key, out, failing) {
+		if !c.inGrace(key, out, failing) && out.report {
 			if err := c.report(ctx, key, out); err != nil {
 				errs = append(errs, fmt.Errorf("status of authorized key %s: %w", key.Name, err))
 			}
