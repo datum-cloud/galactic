@@ -16,11 +16,13 @@ import (
 )
 
 // TestClientEndReason maps every way a request ends to what its client is
-// told: replaced, revoked for a grant that is revoked, refused on refresh or
+// told: replaced by another client or by a newer request of its own,
+// revoked for a grant that is revoked, refused on refresh or
 // expired, and no reason otherwise.
 func TestClientEndReason(t *testing.T) {
 	want := map[string]connectip.EndReason{
 		reasonReplaced:     connectip.EndReasonReplaced,
+		reasonNewerSession: connectip.EndReasonNewerSession,
 		reasonRevoked:      connectip.EndReasonRevoked,
 		reasonGrantRevoked: connectip.EndReasonRevoked,
 		reasonGrantExpired: connectip.EndReasonRevoked,
@@ -118,6 +120,55 @@ func TestSessionEndReason(t *testing.T) {
 			if got := r.EndReason(); got != tc.want {
 				t.Fatalf("end reason = %d, want %d", got, tc.want)
 			}
+		})
+	}
+}
+
+// TestReplacementEndReason replaces a connector's request and checks the
+// old request's end reason: a newer request of the same client gives
+// reason 3, whatever the transports, and another client's, or one where
+// either side sent no client ID, gives reason 1.
+func TestReplacementEndReason(t *testing.T) {
+	const (
+		clientA = "AAAAAAAAAAAAAAAAAAAAAA"
+		clientB = "BBBBBBBBBBBBBBBBBBBBBA"
+	)
+	for _, tc := range []struct {
+		name                 string
+		oldTransport         string
+		newTransport         string
+		oldClient, newClient string
+		want                 connectip.EndReason
+	}{
+		{"same client, h2 to h3", "h2", "h3", clientA, clientA, connectip.EndReasonNewerSession},
+		{"same client, h3 to h3", "h3", "h3", clientA, clientA, connectip.EndReasonNewerSession},
+		{"another client", "h3", "h3", clientA, clientB, connectip.EndReasonReplaced},
+		{"old request sent no ID", "h2", "h3", "", clientA, connectip.EndReasonReplaced},
+		{"new request sent no ID", "h2", "h3", clientA, "", connectip.EndReasonReplaced},
+		{"neither sent an ID", "h3", "h3", "", "", connectip.EndReasonReplaced},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.start()
+			admit := func(transport, clientID string) connectip.Lease {
+				t.Helper()
+				ctx := connectip.WithClientID(connectip.WithTransport(context.Background(), transport), clientID)
+				l, err := h.a.Admit(ctx, credA1, testVPCName)
+				if err != nil {
+					t.Fatalf("admit: %v", err)
+				}
+				return l
+			}
+			l1 := admit(tc.oldTransport, tc.oldClient)
+			serve(l1, nil)
+			t.Cleanup(func() { _ = l1.Close() })
+			l2 := admit(tc.newTransport, tc.newClient)
+			t.Cleanup(func() { _ = l2.Close() })
+			expectDone(t, l1, "the replacement")
+			if got := l1.(connectip.EndReasoner).EndReason(); got != tc.want {
+				t.Fatalf("replaced request's end reason = %d, want %d", got, tc.want)
+			}
+			expectLive(t, l2, "the replacement")
 		})
 	}
 }

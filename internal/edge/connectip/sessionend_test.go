@@ -183,3 +183,58 @@ func TestSessionEndDoesNotWait(t *testing.T) {
 		t.Fatalf("the lease's end waited %v for SESSION_END, want about %v", took, sessionEndTimeout)
 	}
 }
+
+func TestRequestClientID(t *testing.T) {
+	const valid = "AAECAwQFBgcICQoLDA0ODw"
+	for _, tc := range []struct {
+		name   string
+		values []string
+		want   string
+	}{
+		{"valid", []string{valid}, valid},
+		{"missing", nil, ""},
+		{"two values", []string{valid, valid}, ""},
+		{"too short", []string{valid[:21]}, ""},
+		{"padded", []string{valid + "=="}, ""},
+		{"standard base64", []string{"AAECAwQFBgcICQoLDA0OD+"}, ""},
+		{"unused bits set", []string{"AAECAwQFBgcICQoLDA0ODx"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &http.Request{Header: http.Header{}}
+			for _, v := range tc.values {
+				r.Header.Add(ClientIDHeader, v)
+			}
+			if got := requestClientID(r); got != tc.want {
+				t.Fatalf("requestClientID = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestClientIDReachesAdmission checks that both transports hand the
+// request's client ID to the Admission.
+func TestClientIDReachesAdmission(t *testing.T) {
+	const id = "AAECAwQFBgcICQoLDA0ODw"
+	for _, transport := range []string{transportH3, transportH2} {
+		t.Run(transport, func(t *testing.T) {
+			got := make(chan string, 1)
+			inner := newTestAdmission()
+			env := startServer(t, func(c *Config) {
+				c.Admission = admissionFunc(func(ctx context.Context, token, vpc string) (Lease, error) {
+					got <- ClientIDFromContext(ctx)
+					return inner.Admit(ctx, token, vpc)
+				})
+			})
+			headers := authHeaders(tokenAlice, vpcBlue)
+			headers.Set(ClientIDHeader, id)
+			if transport == transportH3 {
+				open(t, newClientConn(t, env.dialQUIC(t)), env.newRequest(t, headers))
+			} else if _, status := env.dialH2(t).request(t, env.addr, headers); status != http.StatusOK {
+				t.Fatalf("status = %d, want 200", status)
+			}
+			if g := <-got; g != id {
+				t.Fatalf("Admission saw client ID %q, want %q", g, id)
+			}
+		})
+	}
+}

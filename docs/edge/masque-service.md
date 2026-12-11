@@ -533,10 +533,13 @@ A client whose UDP/443 is blocked sends the same request over HTTP/2 with TLS on
 
 When the provider ends an accepted request on purpose, it first sends the client a `SESSION_END` capsule on the request stream, then closes the stream cleanly, over HTTP/3 and HTTP/2 alike. It never resets the stream after sending one. The capsule type is `0x67616c02`, sent as an 8-byte variable-length integer. Its value is one variable-length integer, the reason. [Replacement](masque-provider.md#replacing-a-connectors-request) and [grant refresh](masque-provider.md#grant-refresh-and-revocation) describe when each applies.
 
-| Reason | Sent when                                                      | Client action                                    |
-| ------ | -------------------------------------------------------------- | ------------------------------------------------ |
-| 1      | Another request of the same connector replaced this one        | Stops; another client holds the connector        |
-| 2      | The grant was revoked, refused on refresh or past its deadline | Fetches the credential again before reconnecting |
+| Reason | Sent when                                                        | Client action                                                       |
+| ------ | ---------------------------------------------------------------- | ------------------------------------------------------------------- |
+| 1      | Another client's request of the same connector replaced this one | Stops; another client holds the connector                           |
+| 2      | The grant was revoked, refused on refresh or past its deadline   | Fetches the credential again before reconnecting                    |
+| 3      | A newer request of the same client replaced this one             | Goes on with its newer session, such as after a move back to HTTP/3 |
+
+A client names itself with the `Galactic-Client-Id` request header: 16 random bytes in unpadded base64url, 22 characters, the same on every request of one client. The provider sends reason 3 only when the replaced and the replacing request carry the same well-formed ID. A missing or malformed ID counts as no ID, so its replacement gets reason 1. The ID never affects admission.
 
 For example, a `SESSION_END` with reason 1 is the bytes `c0 00 00 00 67 61 6c 02 01 01`. A request that ends any other way, such as a lost Lease, a closed attachment, a changed grant or a transport failure, gets no capsule, and the client reconnects with backoff.
 

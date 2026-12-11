@@ -434,6 +434,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 	// connector's open request, so a path that fails it ends nothing.
 	probe := &pathProbe{probe: t.probe}
 	actx := WithTransport(WithRequestHost(WithRemote(r.Context(), r.RemoteAddr), r.Host), transport)
+	actx = WithClientID(actx, requestClientID(r))
 	actx = withPathProbe(actx, probe)
 	lease, admitted, err := s.admit(actx, transport, token, vpcName)
 	if !admitted {

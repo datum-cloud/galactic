@@ -97,12 +97,16 @@ type EndReason uint64
 const (
 	// EndReasonNone gives no reason; the server sends no capsule.
 	EndReasonNone EndReason = 0
-	// EndReasonReplaced means another request of the same connector took
-	// over.
+	// EndReasonReplaced means another client's request of the same
+	// connector took over.
 	EndReasonReplaced EndReason = 1
 	// EndReasonRevoked means the request's grant was revoked, refused on
 	// refresh or expired.
 	EndReasonRevoked EndReason = 2
+	// EndReasonNewerSession means a newer request of the same client, one
+	// with the same ClientIDHeader, took over, as when the client moves
+	// from HTTP/2 back to HTTP/3.
+	EndReasonNewerSession EndReason = 3
 )
 
 // EndReasoner is implemented by a Lease that can say why it ended. The
