@@ -54,6 +54,10 @@ const (
 	// admitPathMTU is a path toward the client that failed the minimum
 	// inner MTU probe. The connector's open request keeps forwarding.
 	admitPathMTU = "path_mtu"
+	// admitProbeLimited is a path probe refused because the CONNECT-IP
+	// server's probe budget is in use. The connector's open request keeps
+	// forwarding.
+	admitProbeLimited = "probe_limited"
 	// admitReplaceFailed is a connector's earlier request that did not stop
 	// in time.
 	admitReplaceFailed = "replace_failed"

@@ -334,6 +334,12 @@ When it affects most clients, the cut is in front of the pod: check the
 MTU of the load balancer, any tunnel and the node's uplink. Clients can
 still connect over HTTP/2.
 
+The alert counts probe failures only. A client whose probe failed is then
+refused HTTP/3 for a growing interval without a probe, counted as
+`mtu_backoff`, which the alert leaves out. Many `limited` refusals with
+admission outcome `probe_limited` mean the probe cap is full of probes over
+paths that do not answer.
+
 ### GalacticMasqueMetricsDown
 
 Prometheus cannot scrape the pod's `health` port (9188). Check that the

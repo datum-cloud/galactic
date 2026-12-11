@@ -39,6 +39,7 @@ Every refusal names its cause for the client in a `Proxy-Status` header ([RFC 92
 | `route_failed`, not timed out                  | `connector route unavailable`                                                | 1 s                     |
 | `route_refused`                                | `connector route refused`                                                    | none                    |
 | `path_mtu`                                     | `path cannot carry the minimum inner MTU`                                    | none                    |
+| `probe_limited`                                | `too many path probes in progress`                                           | 1 s                     |
 | `replace_failed`                               | `previous session did not stop`                                              | 1 s                     |
 | `changed`                                      | `admission interrupted`                                                      | 1 s                     |
 
@@ -50,7 +51,7 @@ The `details` are free text for people. A client decides what to do from the sta
 | -------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------- |
 | `http_request_error`       | 400, 404 | not a CONNECT-IP request for this server, or an unsupported contract version                                           |
 | `http_request_denied`      | 401, 403 | credential not accepted, or access not granted                                                                         |
-| `connection_limit_reached` | 503      | a session or admission cap; carries `Retry-After`                                                                      |
+| `connection_limit_reached` | 503      | a session, admission or path probe cap; carries `Retry-After`                                                          |
 | `destination_unavailable`  | 503      | every other refusal of admission or of the grant, with or without `Retry-After`                                        |
 | `galactic_path_mtu`        | 503      | the HTTP/3 path cannot carry a 1280-byte inner packet ([Packet size](masque-service.md#packet-size)); no `Retry-After` |
 | `proxy_internal_response`  | other    | any other status                                                                                                       |
@@ -70,7 +71,7 @@ The route is the connector's whole /96, and it is the only route the connector g
 A connector forwards through at most one request. A new request for a connector that already has one open, such as a reconnect or an HTTP/3 to HTTP/2 fallback, replaces it:
 
 1. The new request is authorized and prepared as above while the open request keeps forwarding. When both name the same service, they share its attachment and route claim, so the claim is neither released nor written again.
-2. The new request's path must carry a 1280-byte packet ([packet size](masque-service.md#packet-size)). Over HTTP/3, a request whose path fails this probe is answered 503 with `error=galactic_path_mtu`, counted under admission outcome `path_mtu`, and the open request keeps forwarding. This stops a client that fell back to HTTP/2 from losing its session each time it retries HTTP/3 over a path that cannot carry the probe.
+2. The new request's path must carry a 1280-byte packet ([packet size](masque-service.md#packet-size)). Over HTTP/3, a request whose path fails this probe is answered 503 with `error=galactic_path_mtu`, counted under admission outcome `path_mtu`, and the open request keeps forwarding. This stops a client that fell back to HTTP/2 from losing its session each time it retries HTTP/3 over a path that cannot carry the probe. Its next HTTP/3 retries are refused at once for a growing interval, without a call to the authority ([packet size](masque-service.md#packet-size)). A probe refused because the server's probe cap is full counts as `probe_limited` and also leaves the open request forwarding.
 3. The open request ends. Its packets stop at once, and its transport sends the client a `SESSION_END` and closes it: reason 3 when both requests carry the same `Galactic-Client-Id`, as when a client moves from HTTP/2 back to HTTP/3, and reason 1 otherwise ([Ending a session](masque-service.md#ending-a-session)).
 4. The adapter waits up to 1 second for the old request to close: its packet I/O stopped, its device registration and any packets queued for it discarded, and its references dropped. Only then is the new request registered and given its packet path.
 5. If the old request does not close within that second, the new request is answered 503 and the adapter retires the connector's grant through `Authorizer.Retire`, so neither request forwards.

@@ -264,6 +264,8 @@ func testPathShrinkBelowFloor(t *testing.T, interval time.Duration) {
 
 	// New variables, not s and sess, which the pinging goroutine still reads.
 	path.shrink(0)
+	// The refusal started the credential's probe backoff; let it lapse.
+	env.server.backoff.advance(probeBackoffMin)
 	recovered := open(t, cc, env.newRequest(t, authHeaders(tokenAlice, vpcBlue)))
 	recoveredSess := env.backend.nextOpened(t)
 	recoveredSess.inject(echoRequest(t, testTarget, recovered.address, 2, MinInnerMTU))

@@ -932,6 +932,19 @@ func TestReplacementFailingPathProbe(t *testing.T) {
 	}
 	expectLive(t, l1, "a request whose client left during the probe")
 
+	// A probe the server's budget refuses is retryable and also ends nothing.
+	limitedBefore := admissions(admitProbeLimited)
+	busy := connectip.WithPathProbe(connectip.WithTransport(context.Background(), "h3"),
+		func(context.Context) error { return connectip.ErrProbeLimited })
+	_, err = h.a.Admit(busy, credA1, testVPCName)
+	if _, retry := errors.AsType[*connectip.RetryAfterError](err); !errors.Is(err, connectip.ErrProbeLimited) || !retry {
+		t.Fatalf("a request refused a probe = %v; want %v with Retry-After", err, connectip.ErrProbeLimited)
+	}
+	if got := admissions(admitProbeLimited) - limitedBefore; got != 1 {
+		t.Fatalf("%s admissions = %v, want 1", admitProbeLimited, got)
+	}
+	expectLive(t, l1, "a request refused a probe")
+
 	var openWhenProbed bool
 	okctx := connectip.WithPathProbe(connectip.WithTransport(context.Background(), "h3"),
 		func(context.Context) error {

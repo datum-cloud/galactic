@@ -85,13 +85,25 @@ func TransportFromContext(ctx context.Context) string {
 // MinInnerMTU packet.
 var ErrPathMTU = errors.New("path cannot carry the minimum inner MTU")
 
+// ErrProbeLimited indicates that the server's budget of path probes, its
+// own or the credential's, is in use. The refusal is temporary and carries
+// a RetryAfterError.
+var ErrProbeLimited = errors.New("too many path probes in progress")
+
 type pathProbeContextKey struct{}
 
 // pathProbe runs a request's path probe at most once and keeps its result.
 type pathProbe struct {
 	once  sync.Once
 	probe func(context.Context) error
-	err   error
+	// start, when set, runs before the probe. It returns the function that
+	// ends what it took, or an error that refuses the probe without
+	// running it.
+	start func() (func(), error)
+	// done, when set, receives the probe's result once the probe has run
+	// to a conclusion about the path: nil or an error wrapping ErrPathMTU.
+	done func(error)
+	err  error
 }
 
 // run probes the path once; later calls return the first result. A probe
@@ -99,13 +111,25 @@ type pathProbe struct {
 // nothing about the path.
 func (p *pathProbe) run(ctx context.Context) error {
 	p.once.Do(func() {
+		if p.start != nil {
+			end, err := p.start()
+			if err != nil {
+				p.err = err
+				return
+			}
+			defer end()
+		}
 		err := p.probe(ctx)
 		switch {
 		case err == nil:
 		case ctx.Err() != nil:
 			p.err = fmt.Errorf("path probe stopped: %w", context.Cause(ctx))
+			return
 		default:
 			p.err = fmt.Errorf("%w: %w", ErrPathMTU, err)
+		}
+		if p.done != nil {
+			p.done(p.err)
 		}
 	})
 	return p.err
@@ -125,7 +149,8 @@ func WithPathProbe(ctx context.Context, probe func(context.Context) error) conte
 
 // ProbePath checks that the path toward the client of the request ctx
 // belongs to can carry a MinInnerMTU packet, and returns an error wrapping
-// ErrPathMTU when it cannot. An Admission calls it once the client is
+// ErrPathMTU when it cannot, or ErrProbeLimited when the server has no
+// probe budget free. An Admission calls it once the client is
 // authorized and before the admission ends another request, so a request
 // whose path fails the probe leaves the connector's open request
 // forwarding. The server probes a request whose Admission did not call it
