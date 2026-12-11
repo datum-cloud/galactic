@@ -510,7 +510,7 @@ The public listener uses client-IP session affinity, so every client behind one 
 
 The default also bounds how few sources can fill the pod's 128 connections. At 40 it takes four sources, the same as at 32; at 43 or more, three would do. An IPv6 source is a whole /64, because one host is routinely given a /64 and could otherwise open a new source per address.
 
-An IPv6 LAN therefore counts like one NAT address. Hosts that pick their own addresses in one /64 with SLAAC share one source's limit on each pod they reach. Session affinity follows each host's full address, so those hosts can spread across pods, but a site with more than 40 connectors in one /64 can still reach the limit on one pod. Size such a site with `--max-connections-per-source` as you would a large NAT.
+An IPv6 LAN therefore counts like one NAT address. Hosts that pick their own addresses in one /64 with SLAAC share one source's limit on each pod they reach. Session affinity is keyed on the client address rather than its /64, so those hosts can spread across pods, but a site with more than 40 connectors in one /64 can still reach the limit on one pod. Size such a site with `--max-connections-per-source` as you would a large NAT.
 
 Set `--max-connections-per-source` to change the limit: raise it where many connectors share one NAT address, or lower it where a single source should get a smaller share of the pod. It accepts 1 to 64, half the pod's connection cap, so at least two sources are always needed to fill the pod. The server enforces the same bound on its own configuration: a per-source limit over half its connection cap is rejected at startup.
 

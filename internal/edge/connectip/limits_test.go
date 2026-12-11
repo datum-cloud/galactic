@@ -309,7 +309,8 @@ type remoteConn struct {
 func (c remoteConn) RemoteAddr() net.Addr { return c.remote }
 
 // TestMaxConnectionsPerSourceBound shows that NewServer accepts a per-source
-// limit of at most half of MaxConnections, and 0 for the default.
+// limit of at most half of MaxConnections, and 0 for the default, which is
+// lowered to that bound when MaxConnections is small.
 func TestMaxConnectionsPerSourceBound(t *testing.T) {
 	cert, _ := selfSignedCert(t)
 	tests := []struct {
@@ -325,6 +326,9 @@ func TestMaxConnectionsPerSourceBound(t *testing.T) {
 		{"Negative", Limits{MaxConnectionsPerSource: -1}, true, 0},
 		{"CeilingFollowsMaxConnections", Limits{MaxConnections: 10, MaxConnectionsPerSource: 5}, false, 5},
 		{"OverLowerCeiling", Limits{MaxConnections: 10, MaxConnectionsPerSource: 6}, true, 0},
+		{"DefaultFollowsMaxConnections", Limits{MaxConnections: 10}, false, 5},
+		{"SingleConnection", Limits{MaxConnections: 1}, false, 1},
+		{"SingleConnectionExplicit", Limits{MaxConnections: 1, MaxConnectionsPerSource: 1}, false, 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
