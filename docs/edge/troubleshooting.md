@@ -296,6 +296,7 @@ sum by (outcome) (increase(galactic_masque_admissions_total{pod="<pod>"}[30m]))
 ```
 
 - `authorizer_failed`: the pod cannot reach the grant authority, or it times out. Check the `masque-authority` pods and the provider's projected token.
+- `incompatible` does not count toward this alert. It is a client on a contract version the provider does not support, refused with 400 before admission, so it never appears in `galactic_masque_admissions_total`.
 - `release_pending` does not count toward this alert. It is a connector that reconnected before the authority released its previous authorization, which takes up to about 30 s. The provider answers 503 with `Retry-After`. A steady stream of them points to a client that reconnects in a loop, not to a provider fault.
 - `attachment_failed`: follow [the workflow](#workflow) from the attachment in the `admission refused` log line.
 - `route_refused`, `route_failed`: see [GalacticMasqueRouteClaimsFailing](#galacticmasquerouteclaimsfailing).

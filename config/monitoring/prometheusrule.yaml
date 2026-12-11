@@ -1559,7 +1559,10 @@ spec:
         # device error or a failed setup after being accepted. A
         # release_pending refusal, a connector reconnecting before its
         # previous authorization is released, counts as neither a failure nor
-        # a request, so a reconnect loop cannot fire or mask the alert.
+        # a request, so a reconnect loop cannot fire or mask the alert. Nor
+        # does an incompatible refusal, a client on an unsupported contract
+        # version, so a burst of old clients cannot dilute the failure share
+        # or count toward the 10-request floor.
         - alert: GalacticMasqueRequestsFailing
           expr: >-
             (
@@ -1569,10 +1572,10 @@ spec:
                 increase(galactic_connectip_tunnel_ends_total{job="masque-provider",cause=~"backend_error|setup_failed"}[30m])
               )
               /
-              sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome!~"bad_request|release_pending"}[30m]))
+              sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome!~"bad_request|incompatible|release_pending"}[30m]))
             ) > 0.25
             and
-            sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome!~"bad_request|release_pending"}[30m])) >= 10
+            sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome!~"bad_request|incompatible|release_pending"}[30m])) >= 10
           for: 15m
           labels:
             severity: warning
