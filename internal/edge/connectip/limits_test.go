@@ -284,12 +284,12 @@ func TestSourceKey(t *testing.T) {
 		addr net.Addr
 		want string
 	}{
-		{"IPv4", &net.UDPAddr{IP: net.ParseIP("192.0.2.10"), Port: 1}, "192.0.2.10/32"},
-		{"IPv4Mapped", &net.TCPAddr{IP: net.ParseIP("::ffff:192.0.2.10"), Port: 1}, "192.0.2.10/32"},
-		{"IPv6", &net.UDPAddr{IP: net.ParseIP("2001:db8:1:2:aaaa::1"), Port: 1}, "2001:db8:1:2::/64"},
-		{"IPv6SamePrefix", &net.TCPAddr{IP: net.ParseIP("2001:db8:1:2:ffff:ffff:ffff:ffff"), Port: 1},
+		{"V4", &net.UDPAddr{IP: net.ParseIP("192.0.2.10"), Port: 1}, "192.0.2.10/32"},
+		{"V4Mapped", &net.TCPAddr{IP: net.ParseIP("::ffff:192.0.2.10"), Port: 1}, "192.0.2.10/32"},
+		{"V6", &net.UDPAddr{IP: net.ParseIP("2001:db8:1:2:aaaa::1"), Port: 1}, "2001:db8:1:2::/64"},
+		{"V6SamePrefix", &net.TCPAddr{IP: net.ParseIP("2001:db8:1:2:ffff:ffff:ffff:ffff"), Port: 1},
 			"2001:db8:1:2::/64"},
-		{"IPv6Zone", &net.UDPAddr{IP: net.ParseIP("fe80::1"), Port: 1, Zone: "eth0"}, "fe80::/64"},
+		{"V6Zone", &net.UDPAddr{IP: net.ParseIP("fe80::1"), Port: 1, Zone: "eth0"}, "fe80::/64"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

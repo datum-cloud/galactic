@@ -108,7 +108,8 @@ func newRootCommandOptions() (*cobra.Command, *options) {
 	f.StringVar(&o.tokenFile, "grant-authority-token", "/var/run/secrets/masque-authority/token",
 		"Projected ServiceAccount token for the grant authority's audience, reread on every call")
 	f.IntVar(&o.maxConnectionsPerSource, "max-connections-per-source", connectip.DefaultMaxConnectionsPerSource,
-		"Open QUIC and TCP connections allowed from one IPv4 address or IPv6 /64, at most 64; clients behind one NAT share it")
+		"Open QUIC and TCP connections allowed from one IPv4 address or IPv6 /64, at most 64; "+
+			"clients behind one NAT share it")
 	return cmd, o
 }
 
