@@ -99,6 +99,9 @@ type Limits struct {
 	// connection once it is accepted. Clients behind one NAT share it, and
 	// a client moving from HTTP/2 back to HTTP/3 briefly holds two
 	// connections.
+	// A value set here must be at most half of MaxConnections, so at least
+	// two sources are needed to fill the server and the limit never turns
+	// off.
 	MaxConnectionsPerSource int
 	// MaxStreamsPerConn caps the concurrent request streams of one
 	// connection. It is QUIC's MaxIncomingStreams and HTTP/2's
@@ -192,7 +195,9 @@ type quicConnKey struct{}
 type pathWatchKey struct{}
 
 // NewServer validates cfg and returns a Server. It returns an error when the
-// authority, TLS config, admission authority or backend is missing.
+// authority, TLS config, admission authority or backend is missing, or when
+// Limits.MaxConnectionsPerSource is negative or over half of
+// MaxConnections.
 func NewServer(cfg Config) (*Server, error) {
 	if cfg.Authority == "" && cfg.ResolveEndpoint == nil {
 		return nil, errors.New("authority is required")
@@ -210,6 +215,11 @@ func NewServer(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("could not parse URI template: %w", err)
 	}
+	limits := cfg.Limits.withDefaults()
+	if n, ceiling := cfg.Limits.MaxConnectionsPerSource, limits.MaxConnections/2; n < 0 || n > ceiling {
+		return nil, fmt.Errorf("MaxConnectionsPerSource %d must be between 1 and %d, half of MaxConnections, "+
+			"or 0 for the default", n, ceiling)
+	}
 
 	log := cfg.Logger
 	if log == nil {
@@ -222,7 +232,6 @@ func NewServer(cfg Config) (*Server, error) {
 	if quicConf.InitialPacketSize == 0 {
 		quicConf.InitialPacketSize = DefaultInitialPacketSize
 	}
-	limits := cfg.Limits.withDefaults()
 	quicConf.EnableDatagrams = true
 	// quic-go never shrinks a size it discovered, so a path that shrank
 	// would drop packets the Packet Too Big check let through.
