@@ -42,7 +42,7 @@ No label names a connector, principal, VPC, prefix, service, attachment or addre
 - Admission `outcome`: `admitted`; `unauthenticated`, `forbidden` or `authorizer_failed` from the authority; `release_pending` (the authority's `pending_release` refusal: the connector reconnected before its previous authorization was released); `invalid_grant`; `no_lease`; `shutting_down`; `busy` (the connector already has a request being admitted); `attachment_failed` (core refused the attachment, or it was not programmed and served in time); `route_refused` (core refuses the /96 for good, such as a prefix conflict); `route_failed` (the claim was not accepted in time); `cancelled` (the client disconnected during admission); `path_mtu` (the request's path failed the 1280-byte probe, and the connector's open request kept forwarding); `replace_failed` (the connector's previous request did not stop); `changed` (the lease, attachment or route changed, or the connector was revoked, during admission).
 - Preparation `outcome`: `ready` (the attachment is programmed and the route accepted); `timed_out` (the 30 s `Config.Prepare` ran out); `failed` (core or galactic-edge refused, or another error); `cancelled` (the client disconnected, or the provider is shutting down). A request whose attachment and route are already in place records a near-zero `ready`. Compare the upper quantiles with client connect timeouts: a client that gives up sooner sees no answer at all.
 - `state`: `forwarding` may carry a packet now. `programmed` has its attachment serving and its route claim accepted, but its packet path is not open, or its grant or lease ended. `admitted` is registered, but its attachment or route claim is no longer current.
-- End `reason`: `closed` (the transport ended it); `grant_expired`, `grant_revoked`, `grant_changed`, `grant_invalid` (refresh results); `replaced` (a newer request of the same connector); `revoked` (`Adapter.Revoke`); `lease_lost`; `route_moved`, `route_released`, `route_revoked` (core no longer accepts the claim); `attachment_gone`, `attachment_draining`, `attachment_unprogrammed`, `attachment_closed`.
+- End `reason`: `closed` (the transport ended it); `grant_expired`, `grant_revoked`, `grant_changed`, `grant_invalid` (refresh results); `replaced` (a newer request of the same connector from another client, or from one that sent no client ID); `replaced_same_client` (a newer request carrying the same `Galactic-Client-Id`, as when a client moves from HTTP/2 back to HTTP/3); `revoked` (`Adapter.Revoke`); `lease_lost`; `route_moved`, `route_released`, `route_revoked` (core no longer accepts the claim); `attachment_gone`, `attachment_draining`, `attachment_unprogrammed`, `attachment_closed`.
 - Route claim `revoked` counts an accepted claim that core stopped accepting. `refused` and `failed` count claims that never were. `failed` excludes a claim cancelled because the client disconnected.
 
 ```promql
@@ -57,6 +57,14 @@ histogram_quantile(0.95, sum by (le) (rate(galactic_masque_preparation_duration_
 
 # Why requests stopped forwarding in the last hour
 sum by (reason) (increase(galactic_masque_request_ends_total[1h]))
+
+# Same-client replacements per pod, next to its HTTP/2 tunnels. A genuine
+# client replaces its own request only when it falls back to HTTP/2 or
+# moves back to HTTP/3, so a sustained rate the HTTP/2 tunnels cannot
+# explain suggests two holders of one connector's credential sharing a
+# client ID. The "request ended" log names the connector.
+sum by (pod) (rate(galactic_masque_request_ends_total{reason="replaced_same_client"}[15m]))
+sum by (pod) (galactic_connectip_tunnels{transport="h2"})
 
 # Throughput per transport and direction, for capacity runs
 sum by (transport, direction) (rate(galactic_connectip_bytes_total[1m]))

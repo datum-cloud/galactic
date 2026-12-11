@@ -101,8 +101,13 @@ const (
 	endGrantChanged = "grant_changed"
 	endGrantInvalid = "grant_invalid"
 	endReplaced     = "replaced"
-	endRevoked      = "revoked"
-	endLeaseLost    = "lease_lost"
+	// endReplacedSameClient is a newer request with the same client ID.
+	// The ID is the client's own claim, so a steady rate of these on one
+	// provider can mean two holders of one connector's credential sharing
+	// an ID, each replacing the other.
+	endReplacedSameClient = "replaced_same_client"
+	endRevoked            = "revoked"
+	endLeaseLost          = "lease_lost"
 	// endRouteMoved is the connector's route claimed again for another
 	// attachment or lease epoch.
 	endRouteMoved    = "route_moved"
@@ -156,7 +161,7 @@ var endReasons = map[string]string{
 	reasonGrantChanged:           endGrantChanged,
 	reasonGrantInvalid:           endGrantInvalid,
 	reasonReplaced:               endReplaced,
-	reasonNewerSession:           endReplaced,
+	reasonNewerSession:           endReplacedSameClient,
 	reasonRevoked:                endRevoked,
 	reasonLeaseLost:              endLeaseLost,
 	reasonRouteMoved:             endRouteMoved,

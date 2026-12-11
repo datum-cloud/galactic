@@ -228,7 +228,8 @@ Their ends are `request ended` (with `endReason`) and `CONNECT-IP request ended`
    | `cause`         | `endReason`                                                                   | Meaning                                                              |
    | --------------- | ----------------------------------------------------------------------------- | -------------------------------------------------------------------- |
    | `lease_ended`   | `grant_expired`, `grant_revoked`, `grant_changed`, `grant_invalid`, `revoked` | The client's authority ended                                         |
-   | `lease_ended`   | `replaced`                                                                    | The connector reconnected, possibly over the other transport         |
+   | `lease_ended`   | `replaced`                                                                    | Another client, or one with no client ID, took over the connector    |
+   | `lease_ended`   | `replaced_same_client`                                                        | The same client reconnected, possibly over the other transport       |
    | `lease_ended`   | `lease_lost`                                                                  | The provider instance lost its Lease; every request on the pod ended |
    | `lease_ended`   | `route_revoked`, `route_moved`                                                | Core stopped accepting the /96 claim; see the route's `Route` Event  |
    | `lease_ended`   | `attachment_*`                                                                | The attachment was drained, deleted or reprogrammed                  |

@@ -125,9 +125,10 @@ func TestSessionEndReason(t *testing.T) {
 }
 
 // TestReplacementEndReason replaces a connector's request and checks the
-// old request's end reason: a newer request of the same client gives
-// reason 3, whatever the transports, and another client's, or one where
-// either side sent no client ID, gives reason 1.
+// old request's end reason and how it is counted: a newer request of the
+// same client gives reason 3, counted as replaced_same_client, whatever the
+// transports, and another client's, or one where either side sent no
+// client ID, gives reason 1, counted as replaced.
 func TestReplacementEndReason(t *testing.T) {
 	const (
 		clientA = "AAAAAAAAAAAAAAAAAAAAAA"
@@ -162,11 +163,19 @@ func TestReplacementEndReason(t *testing.T) {
 			l1 := admit(tc.oldTransport, tc.oldClient)
 			serve(l1, nil)
 			t.Cleanup(func() { _ = l1.Close() })
+			label := endReplaced
+			if tc.want == connectip.EndReasonNewerSession {
+				label = endReplacedSameClient
+			}
+			before := ends(label)
 			l2 := admit(tc.newTransport, tc.newClient)
 			t.Cleanup(func() { _ = l2.Close() })
 			expectDone(t, l1, "the replacement")
 			if got := l1.(connectip.EndReasoner).EndReason(); got != tc.want {
 				t.Fatalf("replaced request's end reason = %d, want %d", got, tc.want)
+			}
+			if got := ends(label) - before; got != 1 {
+				t.Errorf("%s request ends rose by %v, want 1", label, got)
 			}
 			expectLive(t, l2, "the replacement")
 		})
