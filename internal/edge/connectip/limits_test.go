@@ -308,6 +308,50 @@ type remoteConn struct {
 
 func (c remoteConn) RemoteAddr() net.Addr { return c.remote }
 
+// TestMaxConnectionsPerSourceBound shows that NewServer accepts a per-source
+// limit of at most half of MaxConnections, and 0 for the default, which is
+// lowered to that bound when MaxConnections is small.
+func TestMaxConnectionsPerSourceBound(t *testing.T) {
+	cert, _ := selfSignedCert(t)
+	tests := []struct {
+		name          string
+		limits        Limits
+		wantErr       bool
+		wantEffective int
+	}{
+		{"Default", Limits{}, false, DefaultMaxConnectionsPerSource},
+		{"Ceiling", Limits{MaxConnectionsPerSource: 64}, false, 64},
+		{"OverCeiling", Limits{MaxConnectionsPerSource: 65}, true, 0},
+		{"WholeServer", Limits{MaxConnectionsPerSource: 128}, true, 0},
+		{"Negative", Limits{MaxConnectionsPerSource: -1}, true, 0},
+		{"CeilingFollowsMaxConnections", Limits{MaxConnections: 10, MaxConnectionsPerSource: 5}, false, 5},
+		{"OverLowerCeiling", Limits{MaxConnections: 10, MaxConnectionsPerSource: 6}, true, 0},
+		{"DefaultFollowsMaxConnections", Limits{MaxConnections: 10}, false, 5},
+		{"SingleConnection", Limits{MaxConnections: 1}, false, 1},
+		{"SingleConnectionExplicit", Limits{MaxConnections: 1, MaxConnectionsPerSource: 1}, false, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, err := NewServer(Config{
+				Authority: "proxy.example", TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
+				Admission: newTestAdmission(), Backend: newMemoryBackend(), Limits: tt.limits,
+			})
+			if tt.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "MaxConnectionsPerSource") {
+					t.Fatalf("NewServer = %v, want an error naming MaxConnectionsPerSource", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := srv.limits.MaxConnectionsPerSource; got != tt.wantEffective {
+				t.Fatalf("MaxConnectionsPerSource = %d, want %d", got, tt.wantEffective)
+			}
+		})
+	}
+}
+
 // TestConnectionsPerSourceIPv6Prefix shows that addresses in one IPv6 /64
 // share one source's limit, and that another /64 has its own.
 func TestConnectionsPerSourceIPv6Prefix(t *testing.T) {

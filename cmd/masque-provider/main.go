@@ -44,6 +44,8 @@ func main() {
 // maxConnectionsPerSourceCeiling is the highest --max-connections-per-source
 // accepted: half the pod's connection cap, so at least two sources are
 // needed to fill the pod and the per-source limit can never be turned off.
+// connectip.NewServer enforces the same bound; this flag check reports it
+// before startup with the flag's name.
 const maxConnectionsPerSourceCeiling = connectip.DefaultMaxConnections / 2
 
 type options struct {

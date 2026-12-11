@@ -99,6 +99,9 @@ type Limits struct {
 	// connection once it is accepted. Clients behind one NAT share it, and
 	// a client moving from HTTP/2 back to HTTP/3 briefly holds two
 	// connections.
+	// It must be at most half of MaxConnections, so at least two sources
+	// are needed to fill the server and the limit never turns off; the
+	// default is lowered to that bound when MaxConnections is small.
 	MaxConnectionsPerSource int
 	// MaxStreamsPerConn caps the concurrent request streams of one
 	// connection. It is QUIC's MaxIncomingStreams and HTTP/2's
@@ -120,10 +123,15 @@ type Limits struct {
 	MaxSessions int
 }
 
+// withDefaults fills each zero field with its default. The default
+// MaxConnectionsPerSource is lowered to the ceiling when a small
+// MaxConnections puts the ceiling under it.
 func (l Limits) withDefaults() Limits {
+	maxConns := cmp.Or(l.MaxConnections, DefaultMaxConnections)
 	return Limits{
-		MaxConnections:             cmp.Or(l.MaxConnections, DefaultMaxConnections),
-		MaxConnectionsPerSource:    cmp.Or(l.MaxConnectionsPerSource, DefaultMaxConnectionsPerSource),
+		MaxConnections: maxConns,
+		MaxConnectionsPerSource: cmp.Or(l.MaxConnectionsPerSource,
+			min(DefaultMaxConnectionsPerSource, Limits{MaxConnections: maxConns}.perSourceCeiling())),
 		MaxStreamsPerConn:          cmp.Or(l.MaxStreamsPerConn, DefaultMaxStreamsPerConn),
 		MaxHeaderBytes:             cmp.Or(l.MaxHeaderBytes, DefaultMaxHeaderBytes),
 		HandshakeTimeout:           cmp.Or(l.HandshakeTimeout, DefaultHandshakeTimeout),
@@ -131,6 +139,13 @@ func (l Limits) withDefaults() Limits {
 		MaxAdmissionsPerCredential: cmp.Or(l.MaxAdmissionsPerCredential, DefaultMaxAdmissionsPerCredential),
 		MaxSessions:                cmp.Or(l.MaxSessions, DefaultMaxSessions),
 	}
+}
+
+// perSourceCeiling is the highest MaxConnectionsPerSource allowed: half of
+// MaxConnections, so at least two sources are needed to fill the server and
+// the per-source limit never turns off, and at least 1.
+func (l Limits) perSourceCeiling() int {
+	return max(1, l.MaxConnections/2)
 }
 
 // Config configures a Server.
@@ -191,7 +206,9 @@ type quicConnKey struct{}
 type pathWatchKey struct{}
 
 // NewServer validates cfg and returns a Server. It returns an error when the
-// authority, TLS config, admission authority or backend is missing.
+// authority, TLS config, admission authority or backend is missing, or when
+// Limits.MaxConnectionsPerSource is negative or over half of
+// MaxConnections.
 func NewServer(cfg Config) (*Server, error) {
 	if cfg.Authority == "" && cfg.ResolveEndpoint == nil {
 		return nil, errors.New("authority is required")
@@ -208,6 +225,11 @@ func NewServer(cfg Config) (*Server, error) {
 	template, err := uritemplate.New("https://" + cfg.Authority + TemplatePath)
 	if err != nil {
 		return nil, fmt.Errorf("could not parse URI template: %w", err)
+	}
+	ceiling := cfg.Limits.withDefaults().perSourceCeiling()
+	if n := cfg.Limits.MaxConnectionsPerSource; n < 0 || n > ceiling {
+		return nil, fmt.Errorf("MaxConnectionsPerSource %d must be between 1 and %d, half of MaxConnections, "+
+			"or 0 for the default", n, ceiling)
 	}
 
 	log := cfg.Logger
