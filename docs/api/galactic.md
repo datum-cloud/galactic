@@ -1391,8 +1391,8 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `session` _[MASQUEAuthorizedKeySession](#masqueauthorizedkeysession)_ | Session is the key's live forwarding session, if any. The grant<br />authority writes it within about a second of an admission, retirement<br />or change of instance or transport, renews its heartbeat at most every<br />30 s, and removes it at its next sweep once LastHeartbeatTime is more<br />than 90 s (MASQUEAuthorizedKeySessionTTL) in the past. A reader treats<br />a session past that TTL as disconnected. Writing it changes only this<br />field: the authority's other status fields are written separately and<br />keep their values. |  |  |
 | `prefix` _string_ | Prefix is the IPv6 /96 the key has on the endpoint in the VPC: the<br />spec's when one is assigned, otherwise the ledger's, which stays the<br />same for the same key, endpoint and VPC, also after disable or<br />deletion. |  |  |
-| `observedGeneration` _integer_ | ObservedGeneration is the generation the status describes. |  |  |
-| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#condition-v1-meta) array_ | Conditions holds Ready. |  |  |
+| `observedGeneration` _integer_ | ObservedGeneration is the generation Prefix describes. A failure the<br />authority reports while it retries, such as a forbidden VPC read,<br />leaves it and Prefix as they were and sets only the Ready condition,<br />whose observedGeneration is the current one. |  |  |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#condition-v1-meta) array_ | Conditions holds Ready. Only the grant authority serving the<br />endpoint's provider writes status: a key whose endpoint belongs to a<br />provider no authority serves gets none. |  |  |
 
 
 #### MASQUEAuthorizedKeyTrafficPolicy

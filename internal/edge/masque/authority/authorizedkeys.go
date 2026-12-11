@@ -10,10 +10,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -40,7 +43,80 @@ const (
 	ReasonKeyConflict         = "KeyConflict"
 	ReasonAllocationFailed    = "AllocationFailed"
 	ReasonPrefixConflict      = "PrefixConflict"
+	// ReasonVPCUnreadable reports that the authority may not read the VPC,
+	// as when it has no tenant binding in the VPC's namespace.
+	ReasonVPCUnreadable = "VPCUnreadable"
+	// ReasonTrafficPolicyFailed reports that the authority may not write the
+	// key's TrafficPolicies, or that the API server refuses them.
+	ReasonTrafficPolicyFailed = "TrafficPolicyFailed"
 )
+
+// Fixed messages of the failures a key's status reports. They name no
+// identity or namespace, and stay the same from one sync to the next.
+const (
+	msgVPCForbidden    = "the authority is not allowed to read the VPC; bind its tenant role in the VPC's namespace"
+	msgPolicyForbidden = "the authority is not allowed to write the key's traffic policies"
+	msgPolicyTaken     = "a traffic policy with the key's name exists and was not written by the authority"
+	msgPolicyInvalid   = "the API server refuses the key's traffic policies as invalid"
+)
+
+// errPolicyTaken is a TrafficPolicy of a key's name that the authority did
+// not write.
+var errPolicyTaken = errors.New("the traffic policy is not the authority's")
+
+// msgAPIRefused is the message of a definite failure the API server
+// answered, whose own text can name the authority's identity.
+const msgAPIRefused = "the API server refused the authority's request"
+
+// denied reports whether err is an API refusal that stays until an operator
+// changes RBAC, unlike a timeout, throttling, an unavailable server, a
+// conflict or a rejected credential, which the next sync may not meet.
+func denied(err error) bool {
+	return apierrors.IsForbidden(err)
+}
+
+// passing reports whether err is a failure of the API call itself, which
+// the next sync may not meet: a timeout, throttling, an unavailable or
+// failing server, a conflict, a rejected credential, or a broken
+// connection. A definite answer, such as NotFound, Forbidden or Invalid,
+// and a failure the authority itself decided, are not.
+func passing(err error) bool {
+	var status apierrors.APIStatus
+	if errors.As(err, &status) {
+		return !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) &&
+			!apierrors.IsBadRequest(err)
+	}
+	var netErr net.Error
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.As(err, &netErr) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNREFUSED)
+}
+
+// message is the condition message of a definite failure: err's own text
+// when the authority decided it, which stays the same from one sync to the
+// next, or msgAPIRefused when the API server answered.
+func message(err error) string {
+	var status apierrors.APIStatus
+	if errors.As(err, &status) {
+		return msgAPIRefused
+	}
+	return err.Error()
+}
+
+// policyFailure returns the message of a TrafficPolicy failure that stays
+// until someone changes RBAC or the namespace, or "" for one the next sync
+// may not meet.
+func policyFailure(err error) string {
+	switch {
+	case denied(err):
+		return msgPolicyForbidden
+	case errors.Is(err, errPolicyTaken):
+		return msgPolicyTaken
+	case apierrors.IsInvalid(err):
+		return msgPolicyInvalid
+	}
+	return ""
+}
 
 // keyGrantSpace is the UUID namespace of KeyGrantID.
 var keyGrantSpace = uuid.MustParse("6c0e4f35-3f5b-4d0a-9a43-2f1f6b0f8a51")
@@ -85,6 +161,10 @@ type keyOutcome struct {
 	reason, detail string
 	prefix         netip.Prefix
 	err            error
+	// failed is set for a failure the sync retries but reports: only the
+	// Ready condition changes, and the rest of the status still describes
+	// the generation last authorized or refused.
+	failed bool
 }
 
 func (c *AuthorizedKeyController) log() *slog.Logger {
@@ -241,6 +321,15 @@ func refused(reason, detail string) keyOutcome {
 func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1alpha1.MASQUEAuthorizedKey,
 	records map[string]*Record, stored map[string]*corev1.Secret, kept map[string]bool, held *heldRanges) keyOutcome {
 	transient := func(err error) keyOutcome { return keyOutcome{keep: owned(key, records), err: err} }
+	// failed is a failure that stays until an operator acts, which the
+	// key's status reports so its writer sees why the key is not authorized.
+	// The key's records stay and the next sync retries. A failure the next
+	// sync may not meet is transient and leaves the status alone.
+	failed := func(reason, detail string, err error) keyOutcome {
+		out := transient(err)
+		out.report, out.failed, out.reason, out.detail = true, true, reason, detail
+		return out
+	}
 	var endpoint galacticv1alpha1.MASQUEEndpoint
 	switch err := c.Client.Get(ctx, client.ObjectKey{Namespace: c.Namespace, Name: key.Spec.EndpointRef.Name},
 		&endpoint); {
@@ -249,6 +338,8 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 	case err != nil:
 		return transient(err)
 	case endpoint.Spec.Provider != c.Provider:
+		// The authority of the endpoint's provider reports the key; writing
+		// status here too would contend with it.
 		return keyOutcome{}
 	}
 	if !key.Spec.Enabled || !key.DeletionTimestamp.IsZero() {
@@ -263,6 +354,8 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 		Name: key.Spec.VPCRef.Name}, &vpc); {
 	case apierrors.IsNotFound(err):
 		return refused(ReasonVPCNotFound, "VPC "+key.Spec.VPCRef.Namespace+"/"+key.Spec.VPCRef.Name+" does not exist")
+	case denied(err):
+		return failed(ReasonVPCUnreadable, msgVPCForbidden, err)
 	case err != nil:
 		return transient(err)
 	case !vpc.DeletionTimestamp.IsZero():
@@ -283,19 +376,14 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 			"another MASQUEAuthorizedKey already authorizes this key on this endpoint for this VPC")
 	}
 	ref := &galacticv1alpha1.MASQUEEndpointReference{Namespace: c.Namespace, Name: endpoint.Name}
-	resolved, err := endpoints.Resolve(ctx, c.Client, c.Namespace, c.Provider, ref)
-	var current, revoked int64
-	if err == nil {
-		current, revoked, err = endpoints.GrantRevision(ctx, c.Client, c.Namespace, resolved.Spec.Hostname)
-	}
-	if err != nil {
+	resolved, current, revoked, err := c.grantEndpoint(ctx, ref)
+	switch {
+	case err != nil && passing(err):
+		return transient(err)
+	case err != nil:
 		// The authority refuses the key while its endpoint is unavailable;
 		// the record and its revision stay for when the endpoint returns.
-		out := refused(ReasonEndpointUnavailable, err.Error())
-		if existing != nil && existing.Owner == string(key.UID) {
-			out.keep = []string{name}
-		}
-		return out
+		return endpointUnavailable(key, existing, name, err)
 	}
 	r := &Record{
 		EndpointHostname: resolved.Spec.Hostname, EndpointRevision: current, EndpointRef: ref,
@@ -319,6 +407,9 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 		return *refusal
 	}
 	if r.TrafficPolicy, err = c.policies(ctx, key, r, existing); err != nil {
+		if detail := policyFailure(err); detail != "" {
+			return failed(ReasonTrafficPolicyFailed, detail, err)
+		}
 		return transient(err)
 	}
 	if existing != nil && r.Revision == existing.Revision &&
@@ -335,6 +426,30 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 		detail: "the key may authenticate to " + r.EndpointHostname, prefix: prefix}
 }
 
+// grantEndpoint resolves the endpoint ref names and returns it with its
+// current and revoked grant revisions.
+func (c *AuthorizedKeyController) grantEndpoint(ctx context.Context,
+	ref *galacticv1alpha1.MASQUEEndpointReference) (*galacticv1alpha1.MASQUEEndpoint, int64, int64, error) {
+	resolved, err := endpoints.Resolve(ctx, c.Client, c.Namespace, c.Provider, ref)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	current, revoked, err := endpoints.GrantRevision(ctx, c.Client, c.Namespace, resolved.Spec.Hostname)
+	return resolved, current, revoked, err
+}
+
+// endpointUnavailable refuses key while its endpoint is unavailable for err.
+// The record named name stays when key owns it, with its revision, for when
+// the endpoint returns.
+func endpointUnavailable(key *galacticv1alpha1.MASQUEAuthorizedKey, existing *Record, name string,
+	err error) keyOutcome {
+	out := refused(ReasonEndpointUnavailable, message(err))
+	if existing != nil && existing.Owner == string(key.UID) {
+		out.keep = []string{name}
+	}
+	return out
+}
+
 // ranges settles the /96 of r: its assigned one, checked against what else
 // holds ranges in the VPC, or else its ledger entry's. It moves r to a new
 // revision when the ranges differ from existing's, so nothing issued for
@@ -349,9 +464,11 @@ func (c *AuthorizedKeyController) ranges(ctx context.Context, key *galacticv1alp
 		case errors.Is(err, ErrLedgerMissing):
 			out := refused(ReasonAllocationFailed, err.Error())
 			return netip.Prefix{}, &out
+		case passing(err):
+			return netip.Prefix{}, transient(err)
 		case err != nil:
 			out := transient(err)
-			out.report, out.reason, out.detail = true, ReasonAllocationFailed, err.Error()
+			out.report, out.failed, out.reason, out.detail = true, true, ReasonAllocationFailed, message(err)
 			return netip.Prefix{}, out
 		}
 		if moved {
@@ -471,7 +588,7 @@ func (c *AuthorizedKeyController) policy(ctx context.Context, r *Record, directi
 			return nil, fmt.Errorf("create traffic policy %s/%s: %w", r.VPC.Namespace, name, err)
 		}
 	case !written(&p, r.Connector, owners):
-		return nil, fmt.Errorf("traffic policy %s/%s is not the authority's", r.VPC.Namespace, name)
+		return nil, fmt.Errorf("traffic policy %s/%s: %w", r.VPC.Namespace, name, errPolicyTaken)
 	case !equality.Semantic.DeepEqual(p.Spec, *spec) || p.Annotations[AnnotationPolicyOwner] != r.Owner:
 		p.Spec = *spec.DeepCopy()
 		p.Annotations[AnnotationPolicyOwner] = r.Owner
@@ -634,7 +751,9 @@ func (c *AuthorizedKeyController) write(ctx context.Context, r, existing *Record
 	return nil
 }
 
-// report writes out into key's status when it changed. The merge patch
+// report writes out into key's status when it changed. A failed outcome
+// changes only the Ready condition, at the key's generation, and leaves the
+// prefix and status.observedGeneration as they were. The merge patch
 // holds only the fields it changed and no resourceVersion, so a session the
 // authority wrote since key was listed neither conflicts with it nor is
 // overwritten.
@@ -644,7 +763,9 @@ func (c *AuthorizedKeyController) report(ctx context.Context, key *galacticv1alp
 	if out.ready {
 		status.Prefix = out.prefix.String()
 	}
-	status.ObservedGeneration = key.Generation
+	if !out.failed {
+		status.ObservedGeneration = key.Generation
+	}
 	condition := metav1.Condition{Type: galacticv1alpha1.MASQUEAuthorizedKeyReadyCondition,
 		Status: metav1.ConditionFalse, Reason: out.reason, Message: out.detail, ObservedGeneration: key.Generation}
 	if out.ready {

@@ -15,14 +15,17 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/connectip"
 	"go.datum.net/galactic/internal/edge/masque/endpoints"
@@ -289,7 +292,7 @@ func TestAuthorizedKeyController(t *testing.T) { //nolint:gocyclo // one ordered
 			}
 		}
 	})
-	t.Run("another provider's endpoint is not this controller's", func(t *testing.T) {
+	t.Run("another provider's endpoint gets no record and no status here", func(t *testing.T) {
 		other := scopedEndpoint()
 		other.Name, other.Spec.Hostname, other.Spec.Provider = "other", otherHost, "other-provider"
 		e.create(other)
@@ -926,6 +929,179 @@ func TestKeyTrafficPolicy(t *testing.T) { //nolint:gocyclo // one ordered scenar
 		e.sync()
 		if policy(policyIngress) != nil || policy(policyEgress) != nil || e.record(key) != nil {
 			t.Fatal("a deleted key left a policy or its record")
+		}
+	})
+}
+
+// TestKeyStatusOnFailure covers the failures a sync retries. One that
+// stays until an operator acts, such as a forbidden read, is reported in the
+// Ready condition with a fixed message at the key's current generation, and
+// leaves the prefix and status.observedGeneration as they were. One the next
+// sync may not meet, such as a timeout, leaves the status alone. Either way
+// the key's record stays.
+func TestKeyStatusOnFailure(t *testing.T) {
+	ctx := context.Background()
+	vpcs := schema.GroupResource{Group: cloudv1alpha1.GroupVersion.Group, Resource: "vpcs"}
+	policies := schema.GroupResource{Group: galacticv1alpha1.GroupVersion.Group, Resource: "trafficpolicies"}
+	// through sets e's client to one that fails as fail does, until the
+	// returned function restores it.
+	through := func(e *keyEnv, fail interceptor.Funcs) func() {
+		whole := e.ctl.Client
+		e.ctl.Client = interceptor.NewClient(whole.(client.WithWatch), fail)
+		return func() { e.ctl.Client = whole }
+	}
+	failGet := func(match func(client.Object) bool, err error) interceptor.Funcs {
+		return interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey,
+			obj client.Object, opts ...client.GetOption) error {
+			// obj is empty until read, so match sees it under the name asked for.
+			probe := obj.DeepCopyObject().(client.Object)
+			probe.SetName(key.Name)
+			if match(probe) {
+				return err
+			}
+			return c.Get(ctx, key, obj, opts...)
+		}}
+	}
+	isVPC := func(o client.Object) bool { _, ok := o.(*cloudv1alpha1.VPC); return ok }
+	isPolicy := func(o client.Object) bool { _, ok := o.(*galacticv1alpha1.TrafficPolicy); return ok }
+	configMap := func(prefix string) func(client.Object) bool {
+		return func(o client.Object) bool {
+			_, ok := o.(*corev1.ConfigMap)
+			return ok && strings.HasPrefix(o.GetName(), prefix)
+		}
+	}
+	isFence := configMap("masque-endpoint-")
+	isLedger := configMap("masque-ledger-")
+	failCreate := func(err error) interceptor.Funcs {
+		return interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object,
+			opts ...client.CreateOption) error {
+			if isPolicy(obj) {
+				return err
+			}
+			return c.Create(ctx, obj, opts...)
+		}}
+	}
+	// wantFailure syncs twice through fail and checks that the first sync
+	// reports reason with message at the key's generation, leaving the rest
+	// of the status, and that the second writes nothing.
+	wantFailure := func(t *testing.T, e *keyEnv, k *galacticv1alpha1.MASQUEAuthorizedKey, reason, message string,
+		fail interceptor.Funcs) {
+		t.Helper()
+		before := e.read(k)
+		restore := through(e, fail)
+		defer restore()
+		var version string
+		for i := range 2 {
+			if err := e.ctl.Sync(ctx); err == nil {
+				t.Fatal("Sync reported no error for a failed key")
+			}
+			cur := e.read(k)
+			c := meta.FindStatusCondition(cur.Status.Conditions, galacticv1alpha1.MASQUEAuthorizedKeyReadyCondition)
+			if c == nil || c.Status != metav1.ConditionFalse || c.Reason != reason || c.Message != message ||
+				cur.Generation == 0 || c.ObservedGeneration != cur.Generation {
+				t.Fatalf("%s Ready %+v, want False %s %q at generation %d", k.Name, c, reason, message, cur.Generation)
+			}
+			if cur.Status.ObservedGeneration != before.Status.ObservedGeneration || cur.Status.Prefix != before.Status.Prefix {
+				t.Fatalf("%s status %+v moved past %+v on a failure", k.Name, cur.Status, before.Status)
+			}
+			if i == 1 && cur.ResourceVersion != version {
+				t.Fatalf("%s status was written again for the same failure", k.Name)
+			}
+			version = cur.ResourceVersion
+		}
+	}
+
+	t.Run("a forbidden VPC read", func(t *testing.T) {
+		e := newKeyEnv(t)
+		key := publicHex(seededKey(30))
+		k := authorizedKey("forbidden", "eeeeeeee-0000-4000-8000-000000000001", key)
+		// The fake client keeps the generation it is given and never bumps it.
+		k.Generation = 1
+		e.create(k)
+		e.sync()
+		e.wantReason(k, metav1.ConditionTrue, ReasonAuthorized)
+		e.update(k, func(k *galacticv1alpha1.MASQUEAuthorizedKey) {
+			k.Spec.Routes, k.Generation = []string{changedRoute}, 2
+		})
+		wantFailure(t, e, k, ReasonVPCUnreadable, msgVPCForbidden,
+			failGet(isVPC, apierrors.NewForbidden(vpcs, vpcName, errors.New("no tenant binding"))))
+		if e.record(key) == nil {
+			t.Fatal("a VPC read failure dropped the key's record")
+		}
+		e.sync()
+		e.wantReason(k, metav1.ConditionTrue, ReasonAuthorized)
+		if cur := e.read(k); cur.Status.ObservedGeneration != 2 {
+			t.Fatalf("observedGeneration %d after recovery, want 2", cur.Status.ObservedGeneration)
+		}
+	})
+	t.Run("a forbidden traffic policy write", func(t *testing.T) {
+		e := newKeyEnv(t)
+		key := publicHex(seededKey(31))
+		k := authorizedKey("unwritable", "eeeeeeee-0000-4000-8000-000000000002", key)
+		k.Spec.TrafficPolicy = &galacticv1alpha1.MASQUEAuthorizedKeyTrafficPolicy{Egress: allowPrivate("out")}
+		k.Generation = 1
+		e.create(k)
+		wantFailure(t, e, k, ReasonTrafficPolicyFailed, msgPolicyForbidden,
+			failCreate(apierrors.NewForbidden(policies, "p", errors.New("no tenant binding"))))
+		wantFailure(t, e, k, ReasonTrafficPolicyFailed, msgPolicyInvalid,
+			failCreate(apierrors.NewInvalid(galacticv1alpha1.GroupVersion.WithKind("TrafficPolicy").GroupKind(), "p",
+				nil)))
+		if e.record(key) != nil {
+			t.Fatal("a key whose policies were never written got a record")
+		}
+		e.sync()
+		e.wantReason(k, metav1.ConditionTrue, ReasonAuthorized)
+	})
+	t.Run("a forbidden ledger write", func(t *testing.T) {
+		e := newKeyEnv(t)
+		k := authorizedKey("unallocated", "eeeeeeee-0000-4000-8000-000000000004", publicHex(seededKey(33)))
+		k.Generation = 1
+		e.create(k)
+		wantFailure(t, e, k, ReasonAllocationFailed, msgAPIRefused,
+			failGet(isLedger, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "l",
+				errors.New("no role"))))
+	})
+	t.Run("a transient error leaves a ready key's status alone", func(t *testing.T) {
+		e := newKeyEnv(t)
+		key := publicHex(seededKey(32))
+		k := authorizedKey("steady", "eeeeeeee-0000-4000-8000-000000000003", key)
+		k.Spec.TrafficPolicy = &galacticv1alpha1.MASQUEAuthorizedKeyTrafficPolicy{Egress: allowPrivate("out")}
+		k.Generation = 1
+		e.create(k)
+		e.sync()
+		e.wantReason(k, metav1.ConditionTrue, ReasonAuthorized)
+		before := e.read(k)
+		for name, fail := range map[string]interceptor.Funcs{
+			"VPC read unavailable":   failGet(isVPC, apierrors.NewServiceUnavailable("leader changed")),
+			"VPC read timeout":       failGet(isVPC, apierrors.NewTimeoutError("slow", 1)),
+			"VPC read throttled":     failGet(isVPC, apierrors.NewTooManyRequests("throttled", 1)),
+			"VPC read cut":           failGet(isVPC, errors.New("connection reset by peer")),
+			"policy read timeout":    failGet(isPolicy, apierrors.NewServerTimeout(policies, "get", 1)),
+			"policy read internal":   failGet(isPolicy, apierrors.NewInternalError(errors.New("etcd"))),
+			"VPC read unauthorized":  failGet(isVPC, apierrors.NewUnauthorized("token rotated")),
+			"fence read unavailable": failGet(isFence, apierrors.NewServiceUnavailable("leader changed")),
+			"ledger read conflict": failGet(isLedger,
+				apierrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, "l", errors.New("changed"))),
+			"endpoint list timeout": {List: func(ctx context.Context, c client.WithWatch, list client.ObjectList,
+				opts ...client.ListOption) error {
+				if _, ok := list.(*galacticv1alpha1.MASQUEEndpointList); ok {
+					return context.DeadlineExceeded
+				}
+				return c.List(ctx, list, opts...)
+			}},
+		} {
+			restore := through(e, fail)
+			err := e.ctl.Sync(ctx)
+			restore()
+			if err == nil {
+				t.Fatalf("%s: Sync reported no error", name)
+			}
+			if cur := e.read(k); !equality.Semantic.DeepEqual(cur.Status, before.Status) {
+				t.Fatalf("%s changed the status %+v, want %+v", name, cur.Status, before.Status)
+			}
+			if e.record(key) == nil {
+				t.Fatalf("%s dropped the key's record", name)
+			}
 		}
 	})
 }
