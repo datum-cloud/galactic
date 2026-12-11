@@ -545,7 +545,9 @@ When the provider ends an accepted request on purpose, it first sends the client
 | 2      | The grant was revoked, refused on refresh or past its deadline   | Fetches the credential again before reconnecting                    |
 | 3      | A newer request of the same client replaced this one             | Goes on with its newer session, such as after a move back to HTTP/3 |
 
-A client names itself with the `Galactic-Client-Id` request header: 16 random bytes in unpadded base64url, 22 characters, the same on every request of one client. The provider sends reason 3 only when the replaced and the replacing request carry the same well-formed ID. A missing or malformed ID counts as no ID, so its replacement gets reason 1. The ID never affects admission.
+A client names itself with the `Galactic-Client-Id` request header: 16 random bytes in unpadded base64url, 22 characters, the same on every request of one client. The provider sends reason 3 only when the replaced and the replacing request carry the same well-formed ID. A missing or malformed ID counts as no ID, so its replacement gets reason 1.
+
+The client ID is unauthenticated: it is the client's own claim. The provider compares it only between requests of one connector, which both had to pass admission with that connector's credential, and it only changes which reason the replaced request receives. It never affects admission and is not logged. A holder of the same credential who copies another client's ID makes that client's replaced session read reason 3 and reconnect with backoff instead of stopping. Anyone holding the credential can take over the connector anyway, so the credential, not the ID, is the trust boundary. The provider counts these replacements as `reason="replaced_same_client"` in `galactic_masque_request_ends_total` ([MASQUE metrics](../observability/masque.md)).
 
 For example, a `SESSION_END` with reason 1 is the bytes `c0 00 00 00 67 61 6c 02 01 01`. A request that ends any other way, such as a lost Lease, a closed attachment, a changed grant or a transport failure, gets no capsule, and the client reconnects with backoff.
 
