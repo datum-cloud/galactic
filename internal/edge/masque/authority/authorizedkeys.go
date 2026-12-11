@@ -10,13 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"net"
 	"net/netip"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,6 +22,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
@@ -58,49 +56,61 @@ const (
 	msgPolicyForbidden = "the authority is not allowed to write the key's traffic policies"
 	msgPolicyTaken     = "a traffic policy with the key's name exists and was not written by the authority"
 	msgPolicyInvalid   = "the API server refuses the key's traffic policies as invalid"
+	msgEndpointDenied  = "the authority is not allowed to read the endpoint's registration"
+	msgEndpointFence   = "the endpoint has no grant fence yet"
+	msgLedgerMissing   = "the VPC has no allocation ledger in this cell; create it with ledger init"
+	msgLedgerDenied    = "the authority is not allowed to read or write the VPC's allocation ledger"
+	msgLedgerRefused   = "the VPC's allocation ledger cannot allocate for the key"
 )
+
+// DefaultFailureGrace is how long a lasting failure must persist before a
+// key that is Ready reports it. At the 2 s sync interval that is 15 syncs:
+// long enough for an API server's RBAC cache to catch up, or for a tenant
+// binding that a rollout deletes and recreates to return, and short enough
+// that a real misconfiguration shows within a minute.
+const DefaultFailureGrace = 30 * time.Second
 
 // errPolicyTaken is a TrafficPolicy of a key's name that the authority did
 // not write.
 var errPolicyTaken = errors.New("the traffic policy is not the authority's")
 
-// msgAPIRefused is the message of a definite failure the API server
-// answered, whose own text can name the authority's identity.
-const msgAPIRefused = "the API server refused the authority's request"
-
 // denied reports whether err is an API refusal that stays until an operator
-// changes RBAC, unlike a timeout, throttling, an unavailable server, a
-// conflict or a rejected credential, which the next sync may not meet.
+// changes RBAC. Any other API error, such as a timeout, throttling, an
+// unavailable server, a conflict, a rejected credential, a lost connection
+// or a cache that is not ready, is one the next sync may not meet.
 func denied(err error) bool {
 	return apierrors.IsForbidden(err)
 }
 
-// passing reports whether err is a failure of the API call itself, which
-// the next sync may not meet: a timeout, throttling, an unavailable or
-// failing server, a conflict, a rejected credential, or a broken
-// connection. A definite answer, such as NotFound, Forbidden or Invalid,
-// and a failure the authority itself decided, are not.
-func passing(err error) bool {
-	var status apierrors.APIStatus
-	if errors.As(err, &status) {
-		return !apierrors.IsNotFound(err) && !apierrors.IsForbidden(err) && !apierrors.IsInvalid(err) &&
-			!apierrors.IsBadRequest(err)
+// endpointFailure classifies a failure to resolve a key's endpoint. It
+// returns the message of one that stays until someone acts, and whether that
+// one is an outright refusal rather than a denied read; it returns "" for any
+// other error, which the next sync may not meet.
+func endpointFailure(err error) (string, bool) {
+	var r endpoints.Refusal
+	switch {
+	case errors.As(err, &r):
+		return string(r), true
+	case apierrors.IsNotFound(err):
+		return msgEndpointFence, true
+	case denied(err):
+		return msgEndpointDenied, false
 	}
-	var netErr net.Error
-	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.As(err, &netErr) ||
-		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.ECONNREFUSED)
+	return "", false
 }
 
-// message is the condition message of a definite failure: err's own text
-// when the authority decided it, which stays the same from one sync to the
-// next, or msgAPIRefused when the API server answered.
-func message(err error) string {
-	var status apierrors.APIStatus
-	if errors.As(err, &status) {
-		return msgAPIRefused
+// ledgerFailure returns the message of an allocation failure that stays
+// until someone acts on the ledger or RBAC, or "" for any other error, which
+// the next sync may not meet. ErrLedgerMissing is not one: it refuses the
+// key outright.
+func ledgerFailure(err error) string {
+	switch {
+	case denied(err):
+		return msgLedgerDenied
+	case allocationRefused(err):
+		return msgLedgerRefused
 	}
-	return err.Error()
+	return ""
 }
 
 // policyFailure returns the message of a TrafficPolicy failure that stays
@@ -147,8 +157,16 @@ type AuthorizedKeyController struct {
 	Namespace string
 	Provider  string
 	Cell      string
-	Now       func() time.Time
-	Log       *slog.Logger
+	// FailureGrace is how long a lasting failure of a Ready key must persist
+	// before its status reports it; zero means DefaultFailureGrace. A key
+	// that is not Ready reports at once.
+	FailureGrace time.Duration
+	Now          func() time.Time
+	Log          *slog.Logger
+
+	// failing holds, for each key whose last sync failed, when its failure
+	// began. It lives in memory: a restart starts every grace again.
+	failing map[types.UID]time.Time
 }
 
 // keyOutcome is what one resource's reconcile decided.
@@ -172,6 +190,33 @@ func (c *AuthorizedKeyController) log() *slog.Logger {
 		return c.Log
 	}
 	return slog.Default()
+}
+
+func (c *AuthorizedKeyController) now() time.Time {
+	if c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
+}
+
+// inGrace reports whether out, a failure of key, waits out the grace instead of
+// reaching key's status, and notes in failing when the failure began.
+func (c *AuthorizedKeyController) inGrace(key *galacticv1alpha1.MASQUEAuthorizedKey, out keyOutcome,
+	failing map[types.UID]time.Time) bool {
+	if !out.failed {
+		return false
+	}
+	since, ok := c.failing[key.UID]
+	if !ok {
+		since = c.now()
+	}
+	failing[key.UID] = since
+	grace := c.FailureGrace
+	if grace == 0 {
+		grace = DefaultFailureGrace
+	}
+	return meta.IsStatusConditionTrue(key.Status.Conditions, galacticv1alpha1.MASQUEAuthorizedKeyReadyCondition) &&
+		c.now().Sub(since) < grace
 }
 
 // firstRevision is the revision of a new record: the current time in
@@ -269,6 +314,8 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 		return 0
 	})
 	keep := map[string]bool{}
+	failing := map[types.UID]time.Time{}
+	defer func() { c.failing = failing }()
 	var errs []error
 	for i := range keys.Items {
 		key := &keys.Items[i]
@@ -279,7 +326,7 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 		if out.err != nil {
 			errs = append(errs, fmt.Errorf("authorized key %s: %w", key.Name, out.err))
 		}
-		if out.report {
+		if out.report && !c.inGrace(key, out, failing) {
 			if err := c.report(ctx, key, out); err != nil {
 				errs = append(errs, fmt.Errorf("status of authorized key %s: %w", key.Name, err))
 			}
@@ -377,13 +424,18 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 	}
 	ref := &galacticv1alpha1.MASQUEEndpointReference{Namespace: c.Namespace, Name: endpoint.Name}
 	resolved, current, revoked, err := c.grantEndpoint(ctx, ref)
-	switch {
-	case err != nil && passing(err):
-		return transient(err)
-	case err != nil:
-		// The authority refuses the key while its endpoint is unavailable;
-		// the record and its revision stay for when the endpoint returns.
-		return endpointUnavailable(key, existing, name, err)
+	if err != nil {
+		switch detail, refusal := endpointFailure(err); {
+		case detail == "":
+			return transient(err)
+		case refusal:
+			// The authority refuses the key while its endpoint is
+			// unavailable; the record and its revision stay for when the
+			// endpoint returns.
+			return endpointUnavailable(key, existing, name, detail)
+		default:
+			return failed(ReasonEndpointUnavailable, detail, err)
+		}
 	}
 	r := &Record{
 		EndpointHostname: resolved.Spec.Hostname, EndpointRevision: current, EndpointRef: ref,
@@ -438,12 +490,12 @@ func (c *AuthorizedKeyController) grantEndpoint(ctx context.Context,
 	return resolved, current, revoked, err
 }
 
-// endpointUnavailable refuses key while its endpoint is unavailable for err.
-// The record named name stays when key owns it, with its revision, for when
-// the endpoint returns.
+// endpointUnavailable refuses key while its endpoint is unavailable, for
+// the reason detail gives. The record named name stays when key owns it,
+// with its revision, for when the endpoint returns.
 func endpointUnavailable(key *galacticv1alpha1.MASQUEAuthorizedKey, existing *Record, name string,
-	err error) keyOutcome {
-	out := refused(ReasonEndpointUnavailable, message(err))
+	detail string) keyOutcome {
+	out := refused(ReasonEndpointUnavailable, detail)
 	if existing != nil && existing.Owner == string(key.UID) {
 		out.keep = []string{name}
 	}
@@ -462,13 +514,13 @@ func (c *AuthorizedKeyController) ranges(ctx context.Context, key *galacticv1alp
 		e, err := c.ledgers().Allocate(ctx, r.VPC.UID, r.Cell, r.Connector)
 		switch {
 		case errors.Is(err, ErrLedgerMissing):
-			out := refused(ReasonAllocationFailed, err.Error())
+			out := refused(ReasonAllocationFailed, msgLedgerMissing)
 			return netip.Prefix{}, &out
-		case passing(err):
+		case err != nil && ledgerFailure(err) == "":
 			return netip.Prefix{}, transient(err)
 		case err != nil:
 			out := transient(err)
-			out.report, out.failed, out.reason, out.detail = true, true, ReasonAllocationFailed, message(err)
+			out.report, out.failed, out.reason, out.detail = true, true, ReasonAllocationFailed, ledgerFailure(err)
 			return netip.Prefix{}, out
 		}
 		if moved {

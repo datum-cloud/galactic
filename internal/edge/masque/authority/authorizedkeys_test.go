@@ -1011,8 +1011,10 @@ func TestKeyStatusOnFailure(t *testing.T) {
 		}
 	}
 
-	t.Run("a forbidden VPC read", func(t *testing.T) {
+	t.Run("a forbidden VPC read waits out the grace on a ready key", func(t *testing.T) {
 		e := newKeyEnv(t)
+		clock := time.Now()
+		e.ctl.Now = func() time.Time { return clock }
 		key := publicHex(seededKey(30))
 		k := authorizedKey("forbidden", "eeeeeeee-0000-4000-8000-000000000001", key)
 		// The fake client keeps the generation it is given and never bumps it.
@@ -1023,8 +1025,26 @@ func TestKeyStatusOnFailure(t *testing.T) {
 		e.update(k, func(k *galacticv1alpha1.MASQUEAuthorizedKey) {
 			k.Spec.Routes, k.Generation = []string{changedRoute}, 2
 		})
-		wantFailure(t, e, k, ReasonVPCUnreadable, msgVPCForbidden,
-			failGet(isVPC, apierrors.NewForbidden(vpcs, vpcName, errors.New("no tenant binding"))))
+		forbidden := failGet(isVPC, apierrors.NewForbidden(vpcs, vpcName, errors.New("no tenant binding")))
+		// syncHeld syncs through forbidden and requires the status unchanged.
+		syncHeld := func(when string) {
+			t.Helper()
+			before := e.read(k)
+			restore := through(e, forbidden)
+			err := e.ctl.Sync(ctx)
+			restore()
+			if !apierrors.IsForbidden(err) {
+				t.Fatalf("%s: Sync = %v, want the forbidden read", when, err)
+			}
+			if cur := e.read(k); !equality.Semantic.DeepEqual(cur.Status, before.Status) {
+				t.Fatalf("%s: status %+v changed within the grace", when, cur.Status)
+			}
+		}
+		syncHeld("first sync")
+		clock = clock.Add(DefaultFailureGrace - time.Second)
+		syncHeld("just inside the grace")
+		clock = clock.Add(time.Second)
+		wantFailure(t, e, k, ReasonVPCUnreadable, msgVPCForbidden, forbidden)
 		if e.record(key) == nil {
 			t.Fatal("a VPC read failure dropped the key's record")
 		}
@@ -1033,6 +1053,11 @@ func TestKeyStatusOnFailure(t *testing.T) {
 		if cur := e.read(k); cur.Status.ObservedGeneration != 2 {
 			t.Fatalf("observedGeneration %d after recovery, want 2", cur.Status.ObservedGeneration)
 		}
+		if len(e.ctl.failing) != 0 {
+			t.Fatalf("recovery left failures tracked: %v", e.ctl.failing)
+		}
+		// The grace starts again with the next failure.
+		syncHeld("first sync of a new failure")
 	})
 	t.Run("a forbidden traffic policy write", func(t *testing.T) {
 		e := newKeyEnv(t)
@@ -1057,9 +1082,21 @@ func TestKeyStatusOnFailure(t *testing.T) {
 		k := authorizedKey("unallocated", "eeeeeeee-0000-4000-8000-000000000004", publicHex(seededKey(33)))
 		k.Generation = 1
 		e.create(k)
-		wantFailure(t, e, k, ReasonAllocationFailed, msgAPIRefused,
+		wantFailure(t, e, k, ReasonAllocationFailed, msgLedgerDenied,
 			failGet(isLedger, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "l",
 				errors.New("no role"))))
+	})
+	t.Run("a missing ledger refuses with a fixed message", func(t *testing.T) {
+		e := newKeyEnv(t)
+		k := authorizedKey("ledgerless", "eeeeeeee-0000-4000-8000-000000000005", publicHex(seededKey(34)))
+		e.create(k)
+		restore := through(e, failGet(isLedger, apierrors.NewNotFound(schema.GroupResource{Resource: "configmaps"},
+			"l")))
+		e.sync()
+		restore()
+		if c := e.ready(k); c == nil || c.Reason != ReasonAllocationFailed || c.Message != msgLedgerMissing {
+			t.Fatalf("Ready without a ledger %+v, want %s %q", c, ReasonAllocationFailed, msgLedgerMissing)
+		}
 	})
 	t.Run("a transient error leaves a ready key's status alone", func(t *testing.T) {
 		e := newKeyEnv(t)
@@ -1082,6 +1119,8 @@ func TestKeyStatusOnFailure(t *testing.T) {
 			"fence read unavailable": failGet(isFence, apierrors.NewServiceUnavailable("leader changed")),
 			"ledger read conflict": failGet(isLedger,
 				apierrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, "l", errors.New("changed"))),
+			"fence read lost":     failGet(isFence, errors.New("http2: client connection lost")),
+			"ledger read unready": failGet(isLedger, errors.New("the cache is not started")),
 			"endpoint list timeout": {List: func(ctx context.Context, c client.WithWatch, list client.ObjectList,
 				opts ...client.ListOption) error {
 				if _, ok := list.(*galacticv1alpha1.MASQUEEndpointList); ok {
