@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -62,6 +63,13 @@ func SameIdentity(first, second galacticv1alpha1.MASQUEEndpointSpec) bool {
 	return first.Hostname == second.Hostname && first.Provider == second.Provider
 }
 
+// RefusalError is an error that says an endpoint may not be granted on, as
+// decided from what the API returned, unlike an error that says the
+// endpoint could not be read.
+type RefusalError string
+
+func (r RefusalError) Error() string { return string(r) }
+
 func GrantRevision(ctx context.Context, reader client.Reader, namespace, hostname string) (int64, int64, error) {
 	var config corev1.ConfigMap
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: FenceName(hostname)}, &config); err != nil {
@@ -69,10 +77,10 @@ func GrantRevision(ctx context.Context, reader client.Reader, namespace, hostnam
 	}
 	var fence Fence
 	if err := json.Unmarshal([]byte(config.Data["fence.json"]), &fence); err != nil {
-		return 0, 0, err
+		return 0, 0, fmt.Errorf("%w: %w", RefusalError("endpoint fence does not decode"), err)
 	}
 	if fence.Removed || !fence.Spec.Enabled {
-		return 0, 0, errors.New("endpoint is revoked")
+		return 0, 0, RefusalError("endpoint is revoked")
 	}
 	return fence.Spec.Revision, fence.RevokedRevision, nil
 }
@@ -415,7 +423,7 @@ func Resolve(ctx context.Context, reader client.Reader, namespace, provider stri
 		return nil, nil
 	}
 	if ref.Namespace != namespace || ref.Name == "" {
-		return nil, errors.New("endpoint reference outside authority namespace")
+		return nil, RefusalError("endpoint reference outside authority namespace")
 	}
 	var endpoint galacticv1alpha1.MASQUEEndpoint
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}, &endpoint); err != nil {
@@ -423,7 +431,7 @@ func Resolve(ctx context.Context, reader client.Reader, namespace, provider stri
 	}
 	if !endpoint.Spec.Enabled || !endpoint.DeletionTimestamp.IsZero() ||
 		provider != "" && endpoint.Spec.Provider != provider {
-		return nil, errors.New("endpoint disabled or provider mismatched")
+		return nil, RefusalError("endpoint disabled or provider mismatched")
 	}
 	var registrations galacticv1alpha1.MASQUEEndpointList
 	if err := reader.List(ctx, &registrations, client.InNamespace(namespace)); err != nil {
@@ -431,7 +439,7 @@ func Resolve(ctx context.Context, reader client.Reader, namespace, provider stri
 	}
 	for _, other := range registrations.Items {
 		if other.Name != endpoint.Name && other.Spec.Hostname == endpoint.Spec.Hostname {
-			return nil, errors.New("duplicate hostname")
+			return nil, RefusalError("duplicate hostname")
 		}
 	}
 	if err := acceptedFence(ctx, reader, &endpoint); err != nil {
@@ -448,11 +456,11 @@ func acceptedFence(ctx context.Context, reader client.Reader, endpoint *galactic
 	}
 	var fence Fence
 	if err := json.Unmarshal([]byte(config.Data["fence.json"]), &fence); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", RefusalError("endpoint fence does not decode"), err)
 	}
 	if fence.Removed != !endpoint.DeletionTimestamp.IsZero() || fence.Name != endpoint.Name ||
 		fence.ObjectUID != string(endpoint.UID) || fence.Spec != endpoint.Spec {
-		return errors.New("endpoint revision not accepted")
+		return RefusalError("endpoint revision not accepted")
 	}
 	return nil
 }

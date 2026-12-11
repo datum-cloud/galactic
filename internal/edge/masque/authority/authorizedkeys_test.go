@@ -939,10 +939,11 @@ func TestKeyTrafficPolicy(t *testing.T) { //nolint:gocyclo // one ordered scenar
 // leaves the prefix and status.observedGeneration as they were. One the next
 // sync may not meet, such as a timeout, leaves the status alone. Either way
 // the key's record stays.
-func TestKeyStatusOnFailure(t *testing.T) {
+func TestKeyStatusOnFailure(t *testing.T) { //nolint:gocyclo // one ordered scenario per failure over one fake API
 	ctx := context.Background()
 	vpcs := schema.GroupResource{Group: cloudv1alpha1.GroupVersion.Group, Resource: "vpcs"}
 	policies := schema.GroupResource{Group: galacticv1alpha1.GroupVersion.Group, Resource: "trafficpolicies"}
+	configMaps := corev1.Resource("configmaps")
 	// through sets e's client to one that fails as fail does, until the
 	// returned function restores it.
 	through := func(e *keyEnv, fail interceptor.Funcs) func() {
@@ -1011,8 +1012,10 @@ func TestKeyStatusOnFailure(t *testing.T) {
 		}
 	}
 
-	t.Run("a forbidden VPC read", func(t *testing.T) {
+	t.Run("a forbidden VPC read waits out the grace on a ready key", func(t *testing.T) {
 		e := newKeyEnv(t)
+		clock := time.Now()
+		e.ctl.Now = func() time.Time { return clock }
 		key := publicHex(seededKey(30))
 		k := authorizedKey("forbidden", "eeeeeeee-0000-4000-8000-000000000001", key)
 		// The fake client keeps the generation it is given and never bumps it.
@@ -1023,8 +1026,32 @@ func TestKeyStatusOnFailure(t *testing.T) {
 		e.update(k, func(k *galacticv1alpha1.MASQUEAuthorizedKey) {
 			k.Spec.Routes, k.Generation = []string{changedRoute}, 2
 		})
-		wantFailure(t, e, k, ReasonVPCUnreadable, msgVPCForbidden,
-			failGet(isVPC, apierrors.NewForbidden(vpcs, vpcName, errors.New("no tenant binding"))))
+		forbidden := failGet(isVPC, apierrors.NewForbidden(vpcs, vpcName, errors.New("no tenant binding")))
+		// syncHeld syncs through forbidden and requires the status unchanged.
+		syncHeld := func(when string) {
+			t.Helper()
+			before := e.read(k)
+			restore := through(e, forbidden)
+			err := e.ctl.Sync(ctx)
+			restore()
+			if !apierrors.IsForbidden(err) {
+				t.Fatalf("%s: Sync = %v, want the forbidden read", when, err)
+			}
+			if cur := e.read(k); !equality.Semantic.DeepEqual(cur.Status, before.Status) {
+				t.Fatalf("%s: status %+v changed within the grace", when, cur.Status)
+			}
+		}
+		syncHeld("first sync")
+		clock = clock.Add(DefaultFailureGrace - time.Second)
+		syncHeld("just inside the grace")
+		// A passing error between the failures leaves the grace running.
+		restore := through(e, failGet(isVPC, apierrors.NewServiceUnavailable("leader changed")))
+		if err := e.ctl.Sync(ctx); err == nil {
+			t.Fatal("Sync reported no error for an unavailable VPC read")
+		}
+		restore()
+		clock = clock.Add(time.Second)
+		wantFailure(t, e, k, ReasonVPCUnreadable, msgVPCForbidden, forbidden)
 		if e.record(key) == nil {
 			t.Fatal("a VPC read failure dropped the key's record")
 		}
@@ -1033,6 +1060,48 @@ func TestKeyStatusOnFailure(t *testing.T) {
 		if cur := e.read(k); cur.Status.ObservedGeneration != 2 {
 			t.Fatalf("observedGeneration %d after recovery, want 2", cur.Status.ObservedGeneration)
 		}
+		if len(e.ctl.failing) != 0 {
+			t.Fatalf("recovery left failures tracked: %v", e.ctl.failing)
+		}
+		// The grace starts again with the next failure.
+		syncHeld("first sync of a new failure")
+		if err := e.c.Delete(ctx, e.read(k)); err != nil {
+			t.Fatal(err)
+		}
+		e.sync()
+		if len(e.ctl.failing) != 0 {
+			t.Fatalf("a deleted key's failure is still tracked: %v", e.ctl.failing)
+		}
+	})
+	t.Run("a retired ledger entry waits out the grace on a ready key", func(t *testing.T) {
+		e := newKeyEnv(t)
+		clock := time.Now()
+		e.ctl.Now = func() time.Time { return clock }
+		key := publicHex(seededKey(35))
+		k := authorizedKey("retired", "eeeeeeee-0000-4000-8000-000000000006", key)
+		k.Generation = 1
+		e.create(k)
+		e.sync()
+		e.wantReason(k, metav1.ConditionTrue, ReasonAuthorized)
+		connector := KeyGrantID(key, e.vpcUID, testCell, e.endpoint.Name)
+		if err := e.ctl.ledgers().Retire(ctx, e.vpcUID, testCell, connector); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.ctl.Sync(ctx); err == nil {
+			t.Fatal("Sync reported no error for a retired ledger entry")
+		}
+		e.wantReason(k, metav1.ConditionTrue, ReasonAuthorized)
+		clock = clock.Add(DefaultFailureGrace)
+		wantFailure(t, e, k, ReasonAllocationFailed, msgLedgerRefused, interceptor.Funcs{})
+	})
+	t.Run("a forbidden endpoint read", func(t *testing.T) {
+		e := newKeyEnv(t)
+		k := authorizedKey("fenced", "eeeeeeee-0000-4000-8000-000000000007", publicHex(seededKey(36)))
+		k.Generation = 1
+		e.create(k)
+		wantFailure(t, e, k, ReasonEndpointUnavailable, msgEndpointDenied,
+			failGet(isFence, apierrors.NewForbidden(configMaps, "f",
+				errors.New("no role"))))
 	})
 	t.Run("a forbidden traffic policy write", func(t *testing.T) {
 		e := newKeyEnv(t)
@@ -1057,9 +1126,21 @@ func TestKeyStatusOnFailure(t *testing.T) {
 		k := authorizedKey("unallocated", "eeeeeeee-0000-4000-8000-000000000004", publicHex(seededKey(33)))
 		k.Generation = 1
 		e.create(k)
-		wantFailure(t, e, k, ReasonAllocationFailed, msgAPIRefused,
-			failGet(isLedger, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "l",
+		wantFailure(t, e, k, ReasonAllocationFailed, msgLedgerDenied,
+			failGet(isLedger, apierrors.NewForbidden(configMaps, "l",
 				errors.New("no role"))))
+	})
+	t.Run("a missing ledger refuses with a fixed message", func(t *testing.T) {
+		e := newKeyEnv(t)
+		k := authorizedKey("ledgerless", "eeeeeeee-0000-4000-8000-000000000005", publicHex(seededKey(34)))
+		e.create(k)
+		restore := through(e, failGet(isLedger, apierrors.NewNotFound(configMaps,
+			"l")))
+		e.sync()
+		restore()
+		if c := e.ready(k); c == nil || c.Reason != ReasonAllocationFailed || c.Message != msgLedgerMissing {
+			t.Fatalf("Ready without a ledger %+v, want %s %q", c, ReasonAllocationFailed, msgLedgerMissing)
+		}
 	})
 	t.Run("a transient error leaves a ready key's status alone", func(t *testing.T) {
 		e := newKeyEnv(t)
@@ -1081,7 +1162,9 @@ func TestKeyStatusOnFailure(t *testing.T) {
 			"VPC read unauthorized":  failGet(isVPC, apierrors.NewUnauthorized("token rotated")),
 			"fence read unavailable": failGet(isFence, apierrors.NewServiceUnavailable("leader changed")),
 			"ledger read conflict": failGet(isLedger,
-				apierrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, "l", errors.New("changed"))),
+				apierrors.NewConflict(configMaps, "l", errors.New("changed"))),
+			"fence read lost":     failGet(isFence, errors.New("http2: client connection lost")),
+			"ledger read unready": failGet(isLedger, errors.New("the cache is not started")),
 			"endpoint list timeout": {List: func(ctx context.Context, c client.WithWatch, list client.ObjectList,
 				opts ...client.ListOption) error {
 				if _, ok := list.(*galacticv1alpha1.MASQUEEndpointList); ok {
