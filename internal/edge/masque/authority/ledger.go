@@ -47,16 +47,16 @@ const (
 // restored.
 var ErrLedgerMissing = errors.New("allocation ledger does not exist")
 
-// allocationRefusal is an error that says the ledger cannot allocate for a
+// allocationRefusalError is an error that says the ledger cannot allocate for a
 // connector as it stands, unlike one that says it could not be read or
 // written.
-type allocationRefusal struct{ error }
+type allocationRefusalError struct{ error }
 
-func (r allocationRefusal) Unwrap() error { return r.error }
+func (r allocationRefusalError) Unwrap() error { return r.error }
 
-// allocationRefused reports whether err is, or wraps, an allocationRefusal.
+// allocationRefused reports whether err is, or wraps, an allocationRefusalError.
 func allocationRefused(err error) bool {
-	var r allocationRefusal
+	var r allocationRefusalError
 	return errors.As(err, &r)
 }
 
@@ -255,10 +255,10 @@ func (s Ledgers) Read(ctx context.Context, vpcUID, cell string) (*Ledger, *corev
 	}
 	var l Ledger
 	if err := json.Unmarshal([]byte(cm.Data[ledgerKey]), &l); err != nil {
-		return nil, nil, allocationRefusal{fmt.Errorf("decode ledger %s: %w", cm.Name, err)}
+		return nil, nil, allocationRefusalError{fmt.Errorf("decode ledger %s: %w", cm.Name, err)}
 	}
 	if l.VPC.UID != vpcUID || l.Cell != cell {
-		return nil, nil, allocationRefusal{fmt.Errorf("ledger %s is for VPC %s in cell %s", cm.Name, l.VPC.UID,
+		return nil, nil, allocationRefusalError{fmt.Errorf("ledger %s is for VPC %s in cell %s", cm.Name, l.VPC.UID,
 			l.Cell)}
 	}
 	return &l, &cm, nil
@@ -273,13 +273,13 @@ func (s Ledgers) Allocate(ctx context.Context, vpcUID, cell, connector string) (
 	err := s.update(ctx, vpcUID, cell, func(l *Ledger) (bool, error) {
 		if e, ok := l.Lookup(connector); ok {
 			if e.Retired {
-				return false, allocationRefusal{fmt.Errorf("connector %s is retired", connector)}
+				return false, allocationRefusalError{fmt.Errorf("connector %s is retired", connector)}
 			}
 			out = e
 			return false, nil
 		}
 		if len(l.Entries) >= MaxEntries {
-			return false, allocationRefusal{fmt.Errorf("ledger is full at %d entries", MaxEntries)}
+			return false, allocationRefusalError{fmt.Errorf("ledger is full at %d entries", MaxEntries)}
 		}
 		n := uint64(len(l.Entries) + 1)
 		out = Entry{
@@ -356,7 +356,7 @@ func encodeLedger(cm *corev1.ConfigMap, l *Ledger) error {
 		return err
 	}
 	if len(b) > maxLedgerBytes {
-		return allocationRefusal{fmt.Errorf("ledger would be %d bytes, over the %d limit", len(b), maxLedgerBytes)}
+		return allocationRefusalError{fmt.Errorf("ledger would be %d bytes, over the %d limit", len(b), maxLedgerBytes)}
 	}
 	cm.Data = map[string]string{ledgerKey: string(b)}
 	return nil

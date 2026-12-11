@@ -87,7 +87,7 @@ func denied(err error) bool {
 // one is an outright refusal rather than a denied read; it returns "" for any
 // other error, which the next sync may not meet.
 func endpointFailure(err error) (string, bool) {
-	var r endpoints.Refusal
+	var r endpoints.RefusalError
 	switch {
 	case errors.As(err, &r):
 		return string(r), true

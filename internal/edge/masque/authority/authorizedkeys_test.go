@@ -939,10 +939,11 @@ func TestKeyTrafficPolicy(t *testing.T) { //nolint:gocyclo // one ordered scenar
 // leaves the prefix and status.observedGeneration as they were. One the next
 // sync may not meet, such as a timeout, leaves the status alone. Either way
 // the key's record stays.
-func TestKeyStatusOnFailure(t *testing.T) {
+func TestKeyStatusOnFailure(t *testing.T) { //nolint:gocyclo // one ordered scenario per failure over one fake API
 	ctx := context.Background()
 	vpcs := schema.GroupResource{Group: cloudv1alpha1.GroupVersion.Group, Resource: "vpcs"}
 	policies := schema.GroupResource{Group: galacticv1alpha1.GroupVersion.Group, Resource: "trafficpolicies"}
+	configMaps := corev1.Resource("configmaps")
 	// through sets e's client to one that fails as fail does, until the
 	// returned function restores it.
 	through := func(e *keyEnv, fail interceptor.Funcs) func() {
@@ -1099,7 +1100,7 @@ func TestKeyStatusOnFailure(t *testing.T) {
 		k.Generation = 1
 		e.create(k)
 		wantFailure(t, e, k, ReasonEndpointUnavailable, msgEndpointDenied,
-			failGet(isFence, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "f",
+			failGet(isFence, apierrors.NewForbidden(configMaps, "f",
 				errors.New("no role"))))
 	})
 	t.Run("a forbidden traffic policy write", func(t *testing.T) {
@@ -1126,14 +1127,14 @@ func TestKeyStatusOnFailure(t *testing.T) {
 		k.Generation = 1
 		e.create(k)
 		wantFailure(t, e, k, ReasonAllocationFailed, msgLedgerDenied,
-			failGet(isLedger, apierrors.NewForbidden(schema.GroupResource{Resource: "configmaps"}, "l",
+			failGet(isLedger, apierrors.NewForbidden(configMaps, "l",
 				errors.New("no role"))))
 	})
 	t.Run("a missing ledger refuses with a fixed message", func(t *testing.T) {
 		e := newKeyEnv(t)
 		k := authorizedKey("ledgerless", "eeeeeeee-0000-4000-8000-000000000005", publicHex(seededKey(34)))
 		e.create(k)
-		restore := through(e, failGet(isLedger, apierrors.NewNotFound(schema.GroupResource{Resource: "configmaps"},
+		restore := through(e, failGet(isLedger, apierrors.NewNotFound(configMaps,
 			"l")))
 		e.sync()
 		restore()
@@ -1161,7 +1162,7 @@ func TestKeyStatusOnFailure(t *testing.T) {
 			"VPC read unauthorized":  failGet(isVPC, apierrors.NewUnauthorized("token rotated")),
 			"fence read unavailable": failGet(isFence, apierrors.NewServiceUnavailable("leader changed")),
 			"ledger read conflict": failGet(isLedger,
-				apierrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, "l", errors.New("changed"))),
+				apierrors.NewConflict(configMaps, "l", errors.New("changed"))),
 			"fence read lost":     failGet(isFence, errors.New("http2: client connection lost")),
 			"ledger read unready": failGet(isLedger, errors.New("the cache is not started")),
 			"endpoint list timeout": {List: func(ctx context.Context, c client.WithWatch, list client.ObjectList,
