@@ -376,22 +376,14 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 			"another MASQUEAuthorizedKey already authorizes this key on this endpoint for this VPC")
 	}
 	ref := &galacticv1alpha1.MASQUEEndpointReference{Namespace: c.Namespace, Name: endpoint.Name}
-	resolved, err := endpoints.Resolve(ctx, c.Client, c.Namespace, c.Provider, ref)
-	var current, revoked int64
-	if err == nil {
-		current, revoked, err = endpoints.GrantRevision(ctx, c.Client, c.Namespace, resolved.Spec.Hostname)
-	}
-	if err != nil && passing(err) {
+	resolved, current, revoked, err := c.grantEndpoint(ctx, ref)
+	switch {
+	case err != nil && passing(err):
 		return transient(err)
-	}
-	if err != nil {
+	case err != nil:
 		// The authority refuses the key while its endpoint is unavailable;
 		// the record and its revision stay for when the endpoint returns.
-		out := refused(ReasonEndpointUnavailable, message(err))
-		if existing != nil && existing.Owner == string(key.UID) {
-			out.keep = []string{name}
-		}
-		return out
+		return endpointUnavailable(key, existing, name, err)
 	}
 	r := &Record{
 		EndpointHostname: resolved.Spec.Hostname, EndpointRevision: current, EndpointRef: ref,
@@ -432,6 +424,30 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 	records[name] = r
 	return keyOutcome{keep: []string{name}, report: true, ready: true, reason: ReasonAuthorized,
 		detail: "the key may authenticate to " + r.EndpointHostname, prefix: prefix}
+}
+
+// grantEndpoint resolves the endpoint ref names and returns it with its
+// current and revoked grant revisions.
+func (c *AuthorizedKeyController) grantEndpoint(ctx context.Context,
+	ref *galacticv1alpha1.MASQUEEndpointReference) (*galacticv1alpha1.MASQUEEndpoint, int64, int64, error) {
+	resolved, err := endpoints.Resolve(ctx, c.Client, c.Namespace, c.Provider, ref)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	current, revoked, err := endpoints.GrantRevision(ctx, c.Client, c.Namespace, resolved.Spec.Hostname)
+	return resolved, current, revoked, err
+}
+
+// endpointUnavailable refuses key while its endpoint is unavailable for err.
+// The record named name stays when key owns it, with its revision, for when
+// the endpoint returns.
+func endpointUnavailable(key *galacticv1alpha1.MASQUEAuthorizedKey, existing *Record, name string,
+	err error) keyOutcome {
+	out := refused(ReasonEndpointUnavailable, message(err))
+	if existing != nil && existing.Owner == string(key.UID) {
+		out.keep = []string{name}
+	}
+	return out
 }
 
 // ranges settles the /96 of r: its assigned one, checked against what else

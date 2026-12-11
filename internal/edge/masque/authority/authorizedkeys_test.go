@@ -939,7 +939,7 @@ func TestKeyTrafficPolicy(t *testing.T) { //nolint:gocyclo // one ordered scenar
 // leaves the prefix and status.observedGeneration as they were. One the next
 // sync may not meet, such as a timeout, leaves the status alone. Either way
 // the key's record stays.
-func TestKeyStatusOnFailure(t *testing.T) { //nolint:gocyclo // one table of failures over one fake API
+func TestKeyStatusOnFailure(t *testing.T) {
 	ctx := context.Background()
 	vpcs := schema.GroupResource{Group: cloudv1alpha1.GroupVersion.Group, Resource: "vpcs"}
 	policies := schema.GroupResource{Group: galacticv1alpha1.GroupVersion.Group, Resource: "trafficpolicies"}
