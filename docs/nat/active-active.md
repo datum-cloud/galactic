@@ -112,6 +112,19 @@ hashed mode with more than three NAT64 prefixes in
   route or neighbor change that can affect a candidate, and every 30 seconds
   as a backstop, so failover takes as long as BGP takes to withdraw the
   route, plus a fraction of a second.
+- **A lost neighbor entry is not a lost shard.** Tenant traffic to a shard is
+  forwarded in eBPF, so the kernel never sees its next hop in use. The entry
+  goes stale, and the kernel's neighbor GC may delete it whenever the table
+  holds more than `net.ipv6.neigh.default.gc_thresh1` entries. When a member
+  that was serving has a route over the same uplink but no neighbor entry,
+  `galactic-cni` keeps it in the group on the MAC it last published, sweeps
+  again 1 second after each attempt to solicit the next hop, and logs
+  `Egress shard's next hop did not resolve; it keeps serving on its last known next hop`.
+  A member whose next hop stops answering while its route stays advertised
+  leaves the group within about 16 seconds of losing its entry: the first
+  sweep's 2 second solicit, a 10 second grace, and one more sweep (1 second
+  retry, 250 ms debounce, 2 second solicit). Each further unresolved member
+  adds 2 seconds to every sweep.
 - **The datapath picks per packet.** `usid_egress` hashes the packet and looks
   the hash up in the group's 1021-slot Maglev table. When a shard joins or
   leaves, about `1/N` of tenant addresses move.

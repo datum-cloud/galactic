@@ -35,6 +35,12 @@ const (
 	neighborResolvePollInterval = 100 * time.Millisecond
 )
 
+// ErrNeighborUnresolved reports that a SID's route leaves through an SRv6
+// uplink but its next hop's neighbor entry did not resolve after soliciting
+// it. A route that is withdrawn, or reaches the SID only through a default
+// route, never wraps it.
+var ErrNeighborUnresolved = errors.New("no resolved neighbor entry")
+
 // neighborSolicitDialTimeout bounds solicitNeighbor's Dial. A UDP dial does not
 // block on the network, but this guards the pathological case of an unreachable
 // or filtered link.
@@ -200,7 +206,7 @@ func resolveLinkAndL2(sid net.IP) (linkIndex int, dmac, smac net.HardwareAddr, e
 
 	dmac, err = resolveNeighbor(linkIndex, nextHop)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("%w (next-hop for sid %s)", err, sid)
+		return linkIndex, nil, smac, fmt.Errorf("%w (next-hop for sid %s)", err, sid)
 	}
 	return linkIndex, dmac, smac, nil
 }
@@ -285,7 +291,7 @@ func resolveNeighbor(linkIndex int, nextHop net.IP) (net.HardwareAddr, error) {
 			return mac, nil
 		}
 		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("no resolved neighbor entry for %s on link %d after soliciting it", nextHop, linkIndex)
+			return nil, fmt.Errorf("%w for %s on link %d after soliciting it", ErrNeighborUnresolved, nextHop, linkIndex)
 		}
 		time.Sleep(neighborResolvePollInterval)
 	}
