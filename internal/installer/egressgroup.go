@@ -39,6 +39,13 @@ import (
 // sweep for each would only repeat the work.
 var egressGroupDebounce = 250 * time.Millisecond
 
+// egressGroupStaleRetry is how soon another sweep follows one that left a
+// shard serving on its last published next hop. Each sweep solicits the next
+// hop again, and the shard leaves its group once
+// egressroutemap.ShardNeighborGrace has passed, so the retry is what bounds
+// how long a next hop that stopped answering keeps tenants.
+var egressGroupStaleRetry = time.Second
+
 // egressGroup keeps egress_route_table and the egress shard groups in line
 // with the configured egress mode.
 //
@@ -110,14 +117,19 @@ type egressGroup struct {
 	// ctl reports the control loop's state. Nil in tests.
 	ctl *metrics.EgressControl
 
+	// grace tracks group members whose neighbor entry stopped resolving,
+	// across sweeps, each of which reopens the shard group map.
+	grace *egressroutemap.NeighborGrace
+
 	// locators is the set of /64 locators the groups' candidates live in,
 	// for the netlink filter. Written by the sweep goroutine.
 	locators atomic.Pointer[[]netip.Prefix]
 
 	mu sync.Mutex
-	// active and ineligible are each class's last applied counts, for
-	// logging a change once rather than every sweep.
+	// active, stale and ineligible are each class's last applied counts,
+	// for logging a change once rather than every sweep.
 	active     map[string]int
+	stale      map[string]int
 	ineligible map[string]string
 }
 
@@ -142,7 +154,8 @@ func newEgressGroup(
 	}
 	return &egressGroup{
 		cfg: cfg, staticSIDs: staticSIDs, pinDir: pinDir, classes: classes, trigger: make(chan struct{}, 1),
-		active: map[string]int{}, ineligible: map[string]string{},
+		grace: egressroutemap.NewNeighborGrace(), active: map[string]int{}, stale: map[string]int{},
+		ineligible: map[string]string{},
 	}
 }
 
@@ -249,6 +262,7 @@ func (g *egressGroup) sweepWith(
 		_, err := g.refresh(table, foreignTableIDs, g.staticSIDs, nil)
 		return err
 	}
+	groups.UseNeighborGrace(g.grace)
 	if g.cfg.Mode == config.EgressModeHashed {
 		return g.sweepHashed(ctx, table, groups, foreignTableIDs)
 	}
@@ -577,7 +591,8 @@ func (g *egressGroup) applyClasses(
 }
 
 // applyGroup publishes one group and resets the counters of every slot it
-// handed to a new shard.
+// handed to a new shard. When a shard is left serving on its last published
+// next hop, it schedules another sweep after egressGroupStaleRetry.
 func (g *egressGroup) applyGroup(
 	groups *egressroutemap.ShardGroupTable, id uint32, policy egressroutemap.GroupPolicy,
 	eligible []egressroutemap.ShardCandidate,
@@ -593,6 +608,9 @@ func (g *egressGroup) applyGroup(
 		if s.Assigned {
 			g.resetCounter(id, s.Slot)
 		}
+	}
+	if result.Stale() > 0 {
+		time.AfterFunc(egressGroupStaleRetry, g.kick)
 	}
 	return result, nil
 }
@@ -650,9 +668,11 @@ func (g *egressGroup) reportIneligible(class egressroutemap.TranslationClass, in
 func (g *egressGroup) logApplied(class egressroutemap.TranslationClass, result egressroutemap.GroupResult) {
 	g.mu.Lock()
 	previous, seen := g.active[class.String()]
+	previousStale := g.stale[class.String()]
 	g.active[class.String()] = result.Active()
+	g.stale[class.String()] = result.Stale()
 	g.mu.Unlock()
-	if !result.Changed && seen && previous == result.Active() {
+	if !result.Changed && seen && previous == result.Active() && previousStale == result.Stale() {
 		return
 	}
 	for _, s := range result.Shards {
@@ -662,6 +682,10 @@ func (g *egressGroup) logApplied(class egressroutemap.TranslationClass, result e
 		} else if s.Held {
 			slog.Info("NAT64 standby egress shard held out while a sibling serves this class",
 				"class", class.String(), "sid", s.SID, "slot", s.Slot)
+		} else if s.Stale {
+			slog.Warn("Egress shard's next hop did not resolve; it keeps serving on its last known next hop",
+				"class", class.String(), "sid", s.SID, "slot", s.Slot, "grace", egressroutemap.ShardNeighborGrace,
+				"err", s.Err)
 		} else if s.Err != nil {
 			slog.Warn("Egress shard unreachable; it takes no tenant until its SID resolves",
 				"class", class.String(), "sid", s.SID, "slot", s.Slot, "err", s.Err)

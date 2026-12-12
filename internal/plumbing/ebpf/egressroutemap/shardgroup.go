@@ -211,6 +211,10 @@ type ShardState struct {
 	// shard without Standby is alive to serve it. A held shard resolves but
 	// is not alive: it takes no new tenant and no pin to it is honoured.
 	Held bool
+	// Stale reports that the shard's neighbor entry did not resolve and it
+	// stays alive on the next hop the group last published for it, for up to
+	// ShardNeighborGrace. Err says why it did not resolve.
+	Stale bool
 	// Err is why the SID did not resolve, when it did not.
 	Err error
 	// Assigned reports that this Apply gave the shard its slot, so nothing
@@ -237,6 +241,18 @@ func (r GroupResult) Active() int {
 	n := 0
 	for _, s := range r.Shards {
 		if s.Active() {
+			n++
+		}
+	}
+	return n
+}
+
+// Stale counts the shards serving on their last published next hop; see
+// ShardState.Stale.
+func (r GroupResult) Stale() int {
+	n := 0
+	for _, s := range r.Shards {
+		if s.Stale {
 			n++
 		}
 	}
@@ -298,6 +314,16 @@ type ShardGroupTable struct {
 
 	mu        sync.Mutex
 	highWater [MaxShardGroups]uint32
+	grace     *NeighborGrace
+}
+
+// UseNeighborGrace makes Apply keep a member whose neighbor entry stops
+// resolving alive on its last published next hop, for ShardNeighborGrace as
+// tracked by grace. Without it, such a member stops being alive at once.
+func (g *ShardGroupTable) UseNeighborGrace(grace *NeighborGrace) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.grace = grace
 }
 
 // NewShardGroupTable wraps store. Production callers use
@@ -456,7 +482,10 @@ func (a *allocator) take() uint32 {
 // result as one snapshot.
 //
 // Every candidate's SID is resolved to an uplink next hop here, as Register
-// does for a single shard, and only a shard that resolves is alive. A local
+// does for a single shard, and only a shard that resolves is alive. With a
+// NeighborGrace in use, a shard that was alive and whose route still leaves
+// through the same link stays alive on its published next hop while only its
+// neighbor entry fails to resolve, for up to ShardNeighborGrace. A local
 // candidate is not resolved and is never alive. The Maglev
 // table spreads tenant addresses over the alive shards that are not draining.
 // Every node computes the same table from the same set, whatever slots the
@@ -501,6 +530,7 @@ func (g *ShardGroupTable) Apply(groupID uint32, policy GroupPolicy, candidates [
 
 	assignment := assignSlots(previous, wanted)
 	resolved := resolveShards(wanted)
+	stale := g.grace.hold(groupID, previous, assignment, wanted, resolved)
 	hold := policy.Class.NAT64 && anyPrimaryAlive(wanted, resolved)
 
 	var (
@@ -543,6 +573,9 @@ func (g *ShardGroupTable) Apply(groupID uint32, policy GroupPolicy, candidates [
 			SID: c.sid, Slot: slot, Generation: member.Generation, Alive: alive,
 			Draining: c.draining, Local: c.local, Standby: member.Flags&shardFlagStandby != 0, Held: held,
 			Err: hop.err, Assigned: assigned,
+		}
+		if err, ok := stale[c.sid]; ok {
+			state.Stale, state.Err = true, err
 		}
 		result.Shards = append(result.Shards, state)
 		if state.Active() {
