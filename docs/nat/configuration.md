@@ -12,19 +12,20 @@ flags, or a combination of both (CLI flags take precedence), with the
 
 Logging takes `--log-level` (`LOG_LEVEL`), without the `GALACTIC_NAT` prefix and the standard `--zap-*` flags; see [Logging](../observability/logging.md).
 
-| Option             | Environment Variable              | CLI Flag                  | Default                                  | Required |
-| ------------------ | --------------------------------- | ------------------------- | ---------------------------------------- | -------- |
-| Node name          | `GALACTIC_NAT_NODE_NAME`          | `--node-name`             | —                                        | Yes      |
-| Uplink interfaces  | `GALACTIC_NAT_UPLINK_INTERFACES`  | `--nat-uplink-interfaces` | auto-detected                            | No       |
-| XDP attach mode    | `GALACTIC_NAT_XDP_ATTACH`         | `--nat-xdp-attach`        | `direct`                                 | No       |
-| Datapath enabled   | `GALACTIC_NAT_DATAPATH_ENABLED`   | `--nat-datapath-enabled`  | `true`                                   | No       |
-| SRv6 source filter | `GALACTIC_NAT_SRV6_SOURCE_FILTER` | —                         | `off`                                    | No       |
-| Echo responder     | `GALACTIC_NAT_ECHO_RESPONDER`     | `--nat-echo-responder`    | `false`                                  | No       |
-| Procfs sysctl root | `GALACTIC_NAT_PROC_SYS_PATH`      | `--nat-proc-sys-path`     | `/proc/sys`                              | No       |
-| Worker socket      | `GALACTIC_NAT_WORKER_SOCKET`      | `--worker-socket`         | empty (off)                              | No       |
-| Worker token       | `GALACTIC_NAT_WORKER_TOKEN_FILE`  | `--worker-token-file`     | `/var/run/secrets/galactic-worker/token` | No       |
-| Metrics port       | `GALACTIC_NAT_METRICS_PORT`       | `--metrics-port`          | `9182`                                   | No       |
-| gRPC health port   | `GALACTIC_NAT_GRPC_HEALTH_PORT`   | `--grpc-health-port`      | `5182`                                   | No       |
+| Option                | Environment Variable              | CLI Flag                  | Default                                  | Required |
+| --------------------- | --------------------------------- | ------------------------- | ---------------------------------------- | -------- |
+| Node name             | `GALACTIC_NAT_NODE_NAME`          | `--node-name`             | —                                        | Yes      |
+| Uplink interfaces     | `GALACTIC_NAT_UPLINK_INTERFACES`  | `--nat-uplink-interfaces` | auto-detected                            | No       |
+| XDP attach mode       | `GALACTIC_NAT_XDP_ATTACH`         | `--nat-xdp-attach`        | `direct`                                 | No       |
+| XDP native or generic | `GALACTIC_XDP_MODE`               | `--xdp-mode`              | `auto`                                   | No       |
+| Datapath enabled      | `GALACTIC_NAT_DATAPATH_ENABLED`   | `--nat-datapath-enabled`  | `true`                                   | No       |
+| SRv6 source filter    | `GALACTIC_NAT_SRV6_SOURCE_FILTER` | —                         | `off`                                    | No       |
+| Echo responder        | `GALACTIC_NAT_ECHO_RESPONDER`     | `--nat-echo-responder`    | `false`                                  | No       |
+| Procfs sysctl root    | `GALACTIC_NAT_PROC_SYS_PATH`      | `--nat-proc-sys-path`     | `/proc/sys`                              | No       |
+| Worker socket         | `GALACTIC_NAT_WORKER_SOCKET`      | `--worker-socket`         | empty (off)                              | No       |
+| Worker token          | `GALACTIC_NAT_WORKER_TOKEN_FILE`  | `--worker-token-file`     | `/var/run/secrets/galactic-worker/token` | No       |
+| Metrics port          | `GALACTIC_NAT_METRICS_PORT`       | `--metrics-port`          | `9182`                                   | No       |
+| gRPC health port      | `GALACTIC_NAT_GRPC_HEALTH_PORT`   | `--grpc-health-port`      | `5182`                                   | No       |
 
 `config/galactic-nat/base/daemonset.yaml` leaves `GALACTIC_NAT_XDP_ATTACH`
 at the binary's default, `direct`. `dispatch` is the mode to move to: it is
@@ -55,6 +56,28 @@ default route or a BGP-learned route, skipping tunnels, VRF slaves and
 loopback (`attach.DetectUplinks`). Either way a bonding master resolves to
 its slaves, never to itself, since native XDP on a master is unreliable
 (`natattach.ResolveUplinks`).
+
+A tagged (802.1Q) uplink is named by its VLAN netdevice, such as `bond0.101`.
+The XDP program runs on that VLAN netdevice in generic mode, whatever
+`GALACTIC_XDP_MODE` selects for the rest of the host, and a translated packet
+routed through it leaves through the VLAN's parent with exactly that uplink's
+tag. See the
+[XDP attach mode guide](../operations/xdp-attach-mode.md#vlan-netdevices-always-use-generic-mode).
+
+Every uplink, named or detected, is checked against the
+[transport contract](../designs/vlan-transport/contract.md#validation) before
+its bond is expanded or anything is attached. `galactic-nat` refuses to start
+on an uplink that does not exist, a VLAN with ID 0, an 802.1ad VLAN, a VLAN
+stacked on another VLAN, a VLAN whose parent is missing, is a bond member or
+is not a NIC or bond, or an uplink named twice (`sides_overlap`). The error
+and the log name the interface and the rule. The shard re-checks on every link
+or route change; a failure then turns readiness off, keeps the current
+attachments, and is logged once until it changes or clears.
+
+The shard reports each uplink as the interface it was given, such as `bond0`,
+never as the bond's members, in `galactic_transport_side_info` and the
+`transport: resolved side` log line. Refusals are counted in
+`galactic_transport_validation_failures_total` by rule.
 
 Set it on a node where detection is ambiguous — typically one whose
 management NIC carries the IPv6 default route, as Kind's `eth0` does in the
@@ -109,6 +132,15 @@ used for the forwarding sysctls and to check coverage. An uplink
 whose traffic does not reach the shard's program is reported missing the
 same way.
 
+**`--xdp-mode` / `GALACTIC_XDP_MODE`**
+Whether every XDP attachment on the host runs in native or generic mode:
+`auto` (the default) decides from the host's NIC drivers, and `native` or
+`generic` forces that mode. It has no `GALACTIC_NAT` prefix: `galactic-gateway`
+reads the same name, and both must resolve the same mode on a host. A shard
+that resolves a different mode from a live `galactic-gateway` on the same host
+fails at startup. Any other value fails validation. See
+[Forcing a mode](../operations/xdp-attach-mode.md#forcing-a-mode).
+
 **`--nat-xdp-attach` / `GALACTIC_NAT_XDP_ATTACH`**
 How the datapath reaches its uplinks' XDP hook: `direct` or `dispatch`. The
 retired `chain` is read as `dispatch`, with a warning. Any other value fails
@@ -159,6 +191,10 @@ the gateway joins the dispatcher.
   other mode, such as a native link on a host that now selects generic mode,
   counts as uncovered until it is migrated, one bond member at a time under
   the same lock, keeping every slot, lease and role.
+
+  A restarted shard takes its role, and the dispatcher where no other
+  datapath uses it, off every interface it no longer selects. See
+  [interfaces a component no longer selects](../operations/xdp-attach-mode.md#interfaces-a-component-no-longer-selects).
 
   The dispatcher stays attached after the shard is removed from a node.
   [Detach it](../operations/xdp-attach-mode.md#detaching-the-dispatcher)

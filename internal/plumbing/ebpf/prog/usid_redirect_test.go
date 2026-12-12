@@ -578,8 +578,17 @@ func neighborValid(t *testing.T, ifindex uint32, dst net.IP) bool {
 // on the far side. The inner packet is IPv4 or IPv6 to match innerDst.
 func (lab *redirectLab) send(t *testing.T, innerDst net.IP, label string) []byte {
 	t.Helper()
+	return lab.sendTagged(t, innerDst, label)
+}
+
+// sendTagged is send with each tag, a TPID and a TCI, inserted after the
+// source MAC, outermost first.
+func (lab *redirectLab) sendTagged(t *testing.T, innerDst net.IP, label string, tags ...[2]uint16) []byte {
+	t.Helper()
 	marker := fmt.Appendf(nil, "galactic-egress-kind:%s:%d", label, time.Now().UnixNano())
-	payload := make([]byte, 64)
+	// At least 64 bytes, and never shorter than the marker: a truncated
+	// marker is never found on the far side.
+	payload := make([]byte, max(64, len(marker)))
 	copy(payload, marker)
 
 	var inner []byte
@@ -603,7 +612,12 @@ func (lab *redirectLab) send(t *testing.T, innerDst net.IP, label string) []byte
 
 	frame := make([]byte, 0, ethHeaderLen+ip6HeaderLen+len(inner))
 	frame = append(frame, lab.uplinkMAC...)
-	frame = append(frame, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x86, 0xDD)
+	frame = append(frame, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01)
+	for _, tag := range tags {
+		frame = binary.BigEndian.AppendUint16(frame, tag[0])
+		frame = binary.BigEndian.AppendUint16(frame, tag[1])
+	}
+	frame = append(frame, 0x86, 0xDD)
 	frame = append(frame, 0x60, 0x00, 0x00, 0x00, byte(len(inner)>>8), byte(len(inner)), outerNextHdr, 64)
 	src := [16]byte{0x20, 0x01, 0x0d, 0xb8, 15: 0x01}
 	frame = append(frame, src[:]...)

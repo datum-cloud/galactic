@@ -17,6 +17,7 @@ import (
 	"github.com/cilium/ebpf/link"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/safchain/ethtool"
+	"go.miloapis.com/instrumentation/labels"
 	"go.miloapis.com/instrumentation/metrics"
 
 	"go.datum.net/galactic/internal/config"
@@ -25,12 +26,14 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/natmap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natprog"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natsrcfiltermap"
+	"go.datum.net/galactic/internal/plumbing/ebpf/vlanegress"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpattach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xmitdrops"
 	"go.datum.net/galactic/internal/plumbing/nicstats"
 	"go.datum.net/galactic/internal/plumbing/sysctl"
+	"go.datum.net/galactic/internal/plumbing/transport"
 )
 
 // natDatapathKeepAlive holds the loaded objects and the attached link for the
@@ -49,7 +52,14 @@ var natDatapathKeepAlive struct {
 	set       *xdpattach.Set
 	dispatch  *xdpdispatch.Dispatcher
 	xmitDrops *xmitdrops.Counter
+	// modeClaim holds this host's XDP attach mode for the shard until the
+	// process exits.
+	modeClaim *xdpmode.HostClaim
 }
+
+// xdpModeComponent names the shard in this host's XDP attach mode claims
+// (xdpmode.Claim).
+const xdpModeComponent = "galactic-nat"
 
 // natDatapath is this node's attached egress translation datapath, as
 // controller.EgressShardReconciler drives it (controller.EgressDatapath).
@@ -81,6 +91,14 @@ type natDatapath struct {
 	// resolveErrors counts watchUplinks' failed re-resolutions, which keep
 	// the previous coverage. Nil counts nothing.
 	resolveErrors prometheus.Counter
+
+	// vlanEgress is nat.c's vlan_egress, which syncVLANEgress keeps in step
+	// with the resolved uplinks. Nil skips it.
+	vlanEgress *ebpf.Map
+
+	// retire takes the datapath off every interface outside the resolved
+	// uplinks once they are all covered (retireFor). Nil retires nothing.
+	retire *uplinkRetirer
 }
 
 // Attached reports whether startup completed its load and attach pass. It is
@@ -253,8 +271,13 @@ func (d *natDatapath) Programmed() (controller.EgressShardIdentity, bool) {
 // one of this node's uplinks and registers this shard's metrics. It returns
 // the datapath the reconciler programs from the node's EgressShard.
 //
-// Uplinks come from natattach.ResolveUplinks: the override when one is
+// Uplinks come from natattach.SelectUplinks: the override when one is
 // configured, otherwise the same auto-detection the CNI's SRv6 datapath uses.
+// Those logical uplinks are the shard's transport sides. Each must pass the
+// transport contract (checkUplinkTransport) before anything is attached: one
+// that breaks a rule, including one that does not exist, fails startup naming
+// the interface and the rule. Only then is each bond expanded to its members
+// (natattach.UplinkTargets), which are what the program attaches to.
 // Every one is attached, not only the one this node's traffic uses today: a
 // packet arriving on an uplink with no program reaches no translation at all
 // and leaves untranslated and uncounted, so a multi-homed shard node that
@@ -273,7 +296,9 @@ func (d *natDatapath) Programmed() (controller.EgressShardIdentity, bool) {
 // either. It fills this shard's slot in the node's shared XDP dispatcher, whose
 // pinned root holds every uplink, and the slot's lease is renewed for the life
 // of the process. The root and the slot outlive the process, so a restart
-// never detaches anything; the next process swaps its program into the slot.
+// never detaches a selected uplink; the next process swaps its program into
+// the slot, and takes its role, and the root where no datapath uses it any
+// more, off every interface it no longer selects.
 // Nothing here is all-or-nothing: an uplink the dispatcher cannot hold yet is
 // reported missing and retried.
 //
@@ -285,7 +310,7 @@ func (d *natDatapath) Programmed() (controller.EgressShardIdentity, bool) {
 // itself, must survive for the life of this process.
 func setupNatDatapath(ctx context.Context, cfg *config.NATConfig,
 	onCoverage func()) (*natDatapath, error) {
-	uplinks, err := waitForUplinks(ctx, cfg.UplinkInterfaces)
+	logical, uplinks, err := waitForUplinks(ctx, cfg.UplinkInterfaces)
 	if err != nil {
 		return nil, err
 	}
@@ -293,16 +318,19 @@ func setupNatDatapath(ctx context.Context, cfg *config.NATConfig,
 	// One attach mode for every XDP attachment on the host, shared with the
 	// edge gateway's (xdpmode). An uplink that does not exist, or a NIC whose
 	// driver cannot be read, fails startup rather than settling the mode
-	// without it.
-	modeDecision, err := xdpmode.Select(uplinks...)
+	// without it, and so does the edge gateway on this host attaching in the
+	// other mode.
+	modeDecision, err := xdpmode.Select(cfg.XDPModeSetting, uplinks...)
 	if err != nil {
 		return nil, fmt.Errorf("select the XDP attach mode for this host: %w", err)
 	}
-	mode := modeDecision.Mode
-	slog.Info("Selected the XDP attach mode for this host", "mode", mode.String(), "reason", modeDecision.Reason)
-	for _, skipped := range modeDecision.Skipped {
-		slog.Warn("Left a NIC with no driver out of the XDP attach mode decision", "reason", skipped)
+	modeDecision.Log()
+	claim, err := xdpmode.Claim(ctx, xdpmode.ClaimDir, xdpModeComponent, modeDecision)
+	if err != nil {
+		return nil, fmt.Errorf("claim the XDP attach mode for this host: %w", err)
 	}
+	natDatapathKeepAlive.modeClaim = claim
+	mode := modeDecision.Mode
 
 	// Required for the FIB lookup in both the forward and return paths to
 	// succeed on the interface the program actually runs on. The lookup uses
@@ -342,6 +370,10 @@ func setupNatDatapath(ctx context.Context, cfg *config.NATConfig,
 	// translating established flows until the first reconcile re-derives it
 	// from the EgressShard spec -- or clears it, if that shard is gone.
 	d.shardConfig = natmap.NewShardConfigTable(natmap.KernelTable{Map: objs.ShardConfigTable})
+	d.vlanEgress = objs.VlanEgress
+	// waitForUplinks refused a broken rule already. One that appeared since
+	// is kept in natTransport, which readiness reads (TransportInvalid).
+	_, _ = d.syncVLANEgress(logical)
 
 	var (
 		set         *xdpattach.Set
@@ -364,6 +396,13 @@ func setupNatDatapath(ctx context.Context, cfg *config.NATConfig,
 		if err := releaseIdleDispatcher(ctx, xdpdispatch.PinDir, mode, uplinks); err != nil {
 			_ = objs.Close()
 			return nil, err
+		}
+		// In direct mode the shard uses the dispatcher nowhere, so its role
+		// comes off every interface a dispatch-mode predecessor gave it to.
+		if pending, err := xdpattach.ReleaseDispatcherRoles(ctx, xdpdispatch.PinDir, mode,
+			xdpdispatch.RoleEgress); err != nil || len(pending) > 0 {
+			slog.Warn("Cannot take the XDP dispatcher off every interface the egress shard left it on",
+				"pending", pending, "err", err)
 		}
 		xdpLinks, err = natattach.Attach(objs.NatIngress, uplinks, mode)
 		if err != nil {
@@ -394,9 +433,97 @@ func setupNatDatapath(ctx context.Context, cfg *config.NATConfig,
 	)
 
 	d.attached = true
+	// The dispatcher's links outlive the process, so a role an earlier
+	// process gave an interface this one does not select, such as a bond
+	// member after the uplink moved to a VLAN netdevice, or an interface an
+	// earlier auto-detection picked, comes off once every selected uplink is
+	// covered: here, or on the first watchUplinks pass that covers them.
+	d.retire = retireFor(ctx, cfg.UplinkInterfaces, set, dispatchSet)
+	d.retire.afterCoverage(uplinks, d.missing)
 	go d.watchUplinks(ctx, cfg.UplinkInterfaces, coverageFor(ctx, set, dispatchSet), onCoverage)
 	return d, nil
 }
+
+// TransportInvalid reports the transport contract rule the shard's logical
+// uplinks broke at their latest re-resolution, nil while they pass. Readiness
+// is NOT_SERVING while it is non-nil (followCoverage).
+func (d *natDatapath) TransportInvalid() *transport.ValidationError {
+	return natTransport.Invalid()
+}
+
+// syncVLANEgress resolves the shard's logical uplinks through the transport
+// contract, publishes them through natTransport, and fills nat.c's
+// vlan_egress from them: every one that is a VLAN netdevice, a tagged uplink,
+// gets a row naming its lower device and VLAN ID. A translated packet whose
+// route leaves through it is then sent through the lower device with that tag
+// pushed in XDP, since a native redirect to a VLAN netdevice transmits
+// nothing. A nil vlan_egress map skips the map and only resolves and reports.
+//
+// uplinks are the logical uplinks (natattach.SelectUplinks), never the bond
+// members the program attaches to: a member is not a side, and the contract
+// reports the interface the shard was pointed at. The list can hold both
+// sides, so each uplink is reported as unassigned. The first call logs each
+// uplink's mode, VLAN ID, parent and members, later ones log and count what
+// changed. A failure is logged and counted once while it persists.
+//
+// It returns the contract rule the uplinks broke, nil when none, and whether
+// that changed since the previous call.
+func (d *natDatapath) syncVLANEgress(uplinks []string) (*transport.ValidationError, bool) {
+	set, ifindexes, err := resolveUplinkSides(uplinks)
+	invalid, changed := natTransport.Record(set, err)
+	if err != nil {
+		slog.Warn("Cannot resolve every uplink for VLAN egress; routes through the ones left out are "+
+			"redirected to the VLAN device as the FIB names it", "err", err)
+	}
+	if d.vlanEgress != nil {
+		if err := vlanegress.Sync(d.vlanEgress, set, ifindexes); err != nil {
+			slog.Warn("Cannot update the egress translation VLAN egress map", "err", err)
+		}
+	}
+	return invalid, changed
+}
+
+// resolveUplinkSides resolves uplinks through the transport contract
+// (vlanegress.Resolve). An uplink listed twice is refused as
+// transport.RuleSidesOverlap: whichever side each entry was meant for, one
+// netdevice cannot be two of them (contract section 1, rule 2). The first entry
+// of a repeated name is still resolved, so its vlan_egress row stays.
+func resolveUplinkSides(uplinks []string) (*transport.Set, []int, error) {
+	var (
+		unique []string
+		errs   []error
+	)
+	for _, name := range uplinks {
+		if slices.Contains(unique, name) {
+			errs = append(errs, &transport.ValidationError{
+				Side: transport.SideUnassigned, Interface: name, Rule: transport.RuleSidesOverlap,
+				Detail: "listed more than once in the uplink interfaces",
+			})
+			continue
+		}
+		unique = append(unique, name)
+	}
+	set, ifindexes, err := vlanegress.ResolveWith(transportLinks,
+		vlanegress.Side{Side: transport.SideUnassigned, Names: unique})
+	return set, ifindexes, errors.Join(append(errs, err)...)
+}
+
+// checkUplinkTransport resolves and reports the logical uplinks, before
+// anything is attached, and returns the contract rule they break, nil when
+// none. A netlink failure that is not a contract rule is reported and returns
+// nil: the attach path meets it again and fails on its own.
+func checkUplinkTransport(uplinks []string) *transport.ValidationError {
+	set, _, err := resolveUplinkSides(uplinks)
+	invalid, _ := natTransport.Record(set, err)
+	return invalid
+}
+
+// natTransport publishes the shard's derived uplink transport state.
+var natTransport = transport.NewTracker("galactic-nat")
+
+// transportLinks is the netlink view the uplinks are resolved through; tests
+// substitute a fake.
+var transportLinks = transport.Netlink
 
 // registerUplinkQueueStats exports the per-queue receive counters of every
 // uplink d currently resolves. A single stalled NIC receive queue drops packets
@@ -501,24 +628,75 @@ func coverageFor(ctx context.Context, set *xdpattach.Set, dispatchSet *xdpattach
 	}
 }
 
+// uplinkRetirer takes the datapath off the interfaces it no longer selects,
+// only on a pass that covers every selected uplink, so an old hook never comes
+// off while the new selection still lacks one.
+type uplinkRetirer struct {
+	retire func(uplinks []string)
+	// always retires on every covered pass. Otherwise only the first covered
+	// pass retires, which clears what an earlier process left behind.
+	always bool
+	done   bool
+}
+
+// afterCoverage retires against uplinks when missing is empty and r is due.
+// Calls are serialized: startup makes the first, watchUplinks' goroutine the
+// rest.
+func (r *uplinkRetirer) afterCoverage(uplinks, missing []string) {
+	if r == nil || len(missing) > 0 || (r.done && !r.always) {
+		return
+	}
+	r.retire(uplinks)
+	r.done = true
+}
+
+// retireFor returns how the datapath is taken off interfaces it no longer
+// selects: through set in direct mode, and dispatchSet in dispatch mode.
+//
+// The first covered pass always retires. Later ones retire only with an
+// explicit override. An auto-detected uplink set follows routes, and a route
+// flap that briefly drops an uplink would bounce it twice, so while the
+// process runs an auto-detected uplink keeps its hook until a restart selects
+// without it.
+func retireFor(ctx context.Context, override []string, set *xdpattach.Set,
+	dispatchSet *xdpattach.DispatchSet,
+) *uplinkRetirer {
+	r := &uplinkRetirer{always: len(override) > 0}
+	if set != nil {
+		r.retire = func(uplinks []string) { set.Retire(uplinks) }
+	} else {
+		r.retire = func(uplinks []string) { dispatchSet.Retire(ctx, uplinks) }
+	}
+	return r
+}
+
 // uplinkRetryInterval is how often waitForUplinks resolves again while none
 // resolve.
 const uplinkRetryInterval = 2 * time.Second
 
-// waitForUplinks resolves this node's uplinks, waiting while auto-detection
-// finds none: a shard that starts before its node has learned any fabric
-// route is ordinary, and the startup probe bounds the wait. Any other failure,
-// and every failure of an override, is returned at once: retrying cannot fix a
-// configuration error.
-func waitForUplinks(ctx context.Context, override []string) ([]string, error) {
+// waitForUplinks selects this node's logical uplinks and expands them to the
+// interfaces the program attaches to, waiting while auto-detection finds none:
+// a shard that starts before its node has learned any fabric route is
+// ordinary, and the startup probe bounds the wait. The logical uplinks are
+// checked against the transport contract first (checkUplinkTransport), and a
+// broken rule is returned at once, naming the interface and the rule. Any
+// other failure, and every failure of an override, is returned at once too:
+// retrying cannot fix a configuration error.
+func waitForUplinks(ctx context.Context, override []string) (logical, targets []string, err error) {
 	logged := false
 	for {
-		uplinks, err := natattach.ResolveUplinks(override)
+		logical, err = natattach.SelectUplinks(override)
 		if err == nil {
-			return uplinks, nil
+			if invalid := checkUplinkTransport(logical); invalid != nil {
+				return nil, nil, fmt.Errorf("uplink interfaces break the transport contract: %w", invalid)
+			}
+			targets, err = natattach.UplinkTargets(logical)
+		}
+		if err == nil {
+			return logical, targets, nil
 		}
 		if len(override) != 0 || !errors.Is(err, natattach.ErrNoUplinks) {
-			return nil, fmt.Errorf("resolve uplink interfaces: %w", err)
+			return nil, nil, fmt.Errorf("resolve uplink interfaces: %w", err)
 		}
 		if !logged {
 			slog.Info("Waiting for a fabric route to auto-detect an uplink from")
@@ -526,7 +704,7 @@ func waitForUplinks(ctx context.Context, override []string) ([]string, error) {
 		}
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("waiting for an uplink to auto-detect: %w", ctx.Err())
+			return nil, nil, fmt.Errorf("waiting for an uplink to auto-detect: %w", ctx.Err())
 		case <-time.After(uplinkRetryInterval):
 		}
 	}
@@ -535,37 +713,66 @@ func waitForUplinks(ctx context.Context, override []string) ([]string, error) {
 // watchUplinks keeps the datapath on every uplink ResolveUplinks returns, for
 // the life of ctx, re-resolving on every netlink link or route change. cover
 // brings the ready uplinks under the datapath and returns the ones it covers
-// (coverageFor). onCoverage is called whenever the missing uplinks change.
+// (coverageFor). onCoverage is called whenever the missing uplinks change, or
+// the logical uplinks start or stop breaking the transport contract
+// (TransportInvalid). A broken rule keeps the current attachments.
 func (d *natDatapath) watchUplinks(ctx context.Context, override []string, cover func([]string) []string,
 	onCoverage func(),
 ) {
 	xdpattach.OnNetlinkChange(ctx, func() {
-		uplinks, err := natattach.ResolveUplinks(override)
-		if err != nil {
-			slog.Warn("Re-resolve uplink interfaces failed; keeping current coverage", "err", err)
-			if d.resolveErrors != nil {
-				d.resolveErrors.Inc()
-			}
-			return
-		}
-		ready := d.adoptUplinks(uplinks)
-
-		missing := uncovered(uplinks, cover(ready))
-
-		if !d.setCoverage(uplinks, missing) {
-			return
-		}
-		switch {
-		case len(missing) == 0:
-			slog.Info("Egress translation datapath covers every uplink", "uplinks", uplinks)
-		default:
-			slog.Warn("Egress translation datapath does not cover every uplink; traffic arriving on these "+
-				"leaves untranslated", "missing", missing)
-		}
-		if onCoverage != nil {
-			onCoverage()
-		}
+		d.resyncUplinks(override, cover, onCoverage)
 	})
+}
+
+// resyncUplinks is one watchUplinks pass.
+func (d *natDatapath) resyncUplinks(override []string, cover func([]string) []string, onCoverage func()) {
+	logical, err := natattach.SelectUplinks(override)
+	if err == nil {
+		invalid, changed := d.syncVLANEgress(logical)
+		if changed {
+			if invalid != nil {
+				slog.Error("Egress translation uplinks break the transport contract; reporting not ready",
+					"side", string(invalid.Side), "interface", invalid.Interface, labels.Reason, string(invalid.Rule))
+			} else {
+				slog.Info("Egress translation uplinks pass the transport contract again")
+			}
+			if onCoverage != nil {
+				onCoverage()
+			}
+		}
+		if invalid != nil {
+			return
+		}
+	}
+	var uplinks []string
+	if err == nil {
+		uplinks, err = natattach.UplinkTargets(logical)
+	}
+	if err != nil {
+		slog.Warn("Re-resolve uplink interfaces failed; keeping current coverage", "err", err)
+		if d.resolveErrors != nil {
+			d.resolveErrors.Inc()
+		}
+		return
+	}
+	ready := d.adoptUplinks(uplinks)
+
+	missing := uncovered(uplinks, cover(ready))
+	d.retire.afterCoverage(uplinks, missing)
+
+	if !d.setCoverage(uplinks, missing) {
+		return
+	}
+	switch {
+	case len(missing) == 0:
+		slog.Info("Egress translation datapath covers every uplink", "uplinks", uplinks)
+	default:
+		slog.Warn("Egress translation datapath does not cover every uplink; traffic arriving on these "+
+			"leaves untranslated", "missing", missing)
+	}
+	if onCoverage != nil {
+		onCoverage()
+	}
 }
 
 // uncovered returns every one of uplinks not in covered, in uplinks' order.
