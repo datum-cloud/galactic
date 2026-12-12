@@ -11,25 +11,26 @@ flags, or a combination of both (CLI flags take precedence), with the
 
 Logging takes `--log-level` (`LOG_LEVEL`), without the `GALACTIC_GATEWAY` prefix and the standard `--zap-*` flags; see [Logging](../observability/logging.md).
 
-| Option               | Environment Variable                    | CLI Flag                         | Default              | Required              |
-| -------------------- | --------------------------------------- | -------------------------------- | -------------------- | --------------------- |
-| Node name            | `GALACTIC_GATEWAY_NODE_NAME`            | `--node-name`, `-n`              | —                    | Yes                   |
-| Public interface     | `GALACTIC_GATEWAY_PUBLIC_INTERFACE`     | `--gateway-public-interface`     | —                    | While enabled         |
-| SRv6 address         | `GALACTIC_GATEWAY_SRV6_ADDRESS`         | `--gateway-srv6-address`         | Derived              | No                    |
-| Internal interfaces  | `GALACTIC_GATEWAY_INTERNAL_INTERFACES`  | `--gateway-internal-interfaces`  | —                    | No                    |
-| XDP attach mode      | `GALACTIC_GATEWAY_XDP_ATTACH`           | `--gateway-xdp-attach`           | `dispatch`           | No                    |
-| Datapath enabled     | `GALACTIC_GATEWAY_DATAPATH_ENABLED`     | `--gateway-datapath-enabled`     | `true`               | No                    |
-| IPv4 VIPs            | `GALACTIC_GATEWAY_IPV4_VIPS`            | `--gateway-ipv4-vips`            | `false`              | No                    |
-| Backend health       | `GALACTIC_GATEWAY_BACKEND_HEALTH`       | `--gateway-backend-health`       | `false`              | No                    |
-| Local delivery       | `GALACTIC_GATEWAY_LOCAL_DELIVERY`       | `--gateway-local-delivery`       | `false`              | No                    |
-| Procfs sysctl root   | `GALACTIC_GATEWAY_PROC_SYS_PATH`        | `--gateway-proc-sys-path`        | `/proc/sys`          | No                    |
-| Project services     | `GALACTIC_GATEWAY_PROJECT_SERVICES`     | `--gateway-project-services`     | `false`              | No                    |
-| Gateway namespace    | `GALACTIC_GATEWAY_NAMESPACE`            | `--gateway-namespace`            | —                    | With project services |
-| Project VIP prefixes | `GALACTIC_GATEWAY_PROJECT_VIP_PREFIXES` | `--gateway-project-vip-prefixes` | —                    | With project services |
-| Worker socket        | `GALACTIC_GATEWAY_WORKER_SOCKET`        | `--gateway-worker-socket`        | —                    | No                    |
-| Worker token file    | `GALACTIC_GATEWAY_WORKER_TOKEN_FILE`    | `--gateway-worker-token-file`    | workerclient default | No                    |
-| Metrics port         | `GALACTIC_GATEWAY_METRICS_PORT`         | `--metrics-port`                 | `8081`               | No                    |
-| gRPC health port     | `GALACTIC_GATEWAY_GRPC_HEALTH_PORT`     | `--grpc-health-port`             | `5181`               | No                    |
+| Option                | Environment Variable                    | CLI Flag                         | Default              | Required              |
+| --------------------- | --------------------------------------- | -------------------------------- | -------------------- | --------------------- |
+| Node name             | `GALACTIC_GATEWAY_NODE_NAME`            | `--node-name`, `-n`              | —                    | Yes                   |
+| Public interface      | `GALACTIC_GATEWAY_PUBLIC_INTERFACE`     | `--gateway-public-interface`     | —                    | While enabled         |
+| SRv6 address          | `GALACTIC_GATEWAY_SRV6_ADDRESS`         | `--gateway-srv6-address`         | Derived              | No                    |
+| Internal interfaces   | `GALACTIC_GATEWAY_INTERNAL_INTERFACES`  | `--gateway-internal-interfaces`  | —                    | No                    |
+| XDP attach mode       | `GALACTIC_GATEWAY_XDP_ATTACH`           | `--gateway-xdp-attach`           | `dispatch`           | No                    |
+| XDP native or generic | `GALACTIC_XDP_MODE`                     | `--xdp-mode`                     | `auto`               | No                    |
+| Datapath enabled      | `GALACTIC_GATEWAY_DATAPATH_ENABLED`     | `--gateway-datapath-enabled`     | `true`               | No                    |
+| IPv4 VIPs             | `GALACTIC_GATEWAY_IPV4_VIPS`            | `--gateway-ipv4-vips`            | `false`              | No                    |
+| Backend health        | `GALACTIC_GATEWAY_BACKEND_HEALTH`       | `--gateway-backend-health`       | `false`              | No                    |
+| Local delivery        | `GALACTIC_GATEWAY_LOCAL_DELIVERY`       | `--gateway-local-delivery`       | `false`              | No                    |
+| Procfs sysctl root    | `GALACTIC_GATEWAY_PROC_SYS_PATH`        | `--gateway-proc-sys-path`        | `/proc/sys`          | No                    |
+| Project services      | `GALACTIC_GATEWAY_PROJECT_SERVICES`     | `--gateway-project-services`     | `false`              | No                    |
+| Gateway namespace     | `GALACTIC_GATEWAY_NAMESPACE`            | `--gateway-namespace`            | —                    | With project services |
+| Project VIP prefixes  | `GALACTIC_GATEWAY_PROJECT_VIP_PREFIXES` | `--gateway-project-vip-prefixes` | —                    | With project services |
+| Worker socket         | `GALACTIC_GATEWAY_WORKER_SOCKET`        | `--gateway-worker-socket`        | —                    | No                    |
+| Worker token file     | `GALACTIC_GATEWAY_WORKER_TOKEN_FILE`    | `--gateway-worker-token-file`    | workerclient default | No                    |
+| Metrics port          | `GALACTIC_GATEWAY_METRICS_PORT`         | `--metrics-port`                 | `8081`               | No                    |
+| gRPC health port      | `GALACTIC_GATEWAY_GRPC_HEALTH_PORT`     | `--grpc-health-port`             | `5181`               | No                    |
 
 `GALACTIC_GATEWAY_XDP_ATTACH` is `dispatch` or `direct`. `dispatch` runs
 `edge_lb` and `edge_return` from the gateway slots of the node's shared,
@@ -39,6 +40,35 @@ attaches the programs themselves, unpinned, so they detach when the process
 exits. It first detaches an idle dispatcher from its interfaces, and refuses
 to start while another datapath's slot is live there. See
 [Sharing the XDP hook](packet-paths.md#sharing-the-xdp-hook-xdpdispatch).
+
+A tagged (802.1Q) transport side is configured by naming its VLAN netdevice,
+such as `bond0.101`, in `GALACTIC_GATEWAY_PUBLIC_INTERFACE` or
+`GALACTIC_GATEWAY_INTERNAL_INTERFACES`. Its XDP hook then runs on that VLAN
+netdevice in generic mode, whatever `GALACTIC_XDP_MODE` selects for the rest
+of the host, and a reply or encapsulated packet routed through it leaves
+through the VLAN's parent with exactly that side's tag. The
+[XDP attach mode guide](../operations/xdp-attach-mode.md#vlan-netdevices-always-use-generic-mode)
+and the [transport contract](../designs/vlan-transport/contract.md#logical-interface-to-hook-targets)
+give the details. Name the parent instead and the side runs untagged.
+
+Both settings are checked against the
+[transport contract](../designs/vlan-transport/contract.md#validation) before
+anything is attached. `galactic-gateway` refuses to start on an interface that
+does not exist, a VLAN with ID 0, an 802.1ad VLAN, a VLAN stacked on another
+VLAN, a VLAN whose parent is missing, is a bond member or is not a NIC or bond,
+or an internal interface that is also the public one (`sides_overlap`). The
+error and the log name the side, the interface and the rule. The gateway
+re-checks on every link or route change; a failure then turns readiness off,
+keeps the current attachments, and is logged once until it changes or clears.
+`galactic_transport_side_info` and `galactic_transport_validation_failures_total`
+report each side and each refusal.
+
+`GALACTIC_XDP_MODE` has no `GALACTIC_GATEWAY` prefix. `galactic-nat` reads the
+same name, and both must resolve the same mode on a host. `auto` decides native
+or generic from the host's NIC drivers, and `native` or `generic` forces that
+mode. A process that resolves a different mode from a live `galactic-nat` on
+the same host fails at startup. See
+[Forcing a mode](../operations/xdp-attach-mode.md#forcing-a-mode).
 
 ### Local backends
 
@@ -185,6 +215,10 @@ the gateway never reports it, and core leaves this node's backends out of its
 listeners, as it does for a gateway that predates the switch. On, the gateway
 reports it once the checks below pass. To roll back, turn it off: the status
 clears on the next write and core stops serving this node's backends.
+
+Local delivery is not qualified on a tagged (802.1Q) public interface. The
+[tagged and untagged transport contract](../designs/vlan-transport/contract.md#3-same-node-gateway-delivery)
+defines its required tag handling, and its acceptance rows have not run.
 
 With the switch on, the gateway delivers a flow whose backend is on its own
 node only while its SRv6 address is the node's locator address, since it recognizes the node's

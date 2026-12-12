@@ -516,6 +516,27 @@ cd deploy/containerlab
 task deploy   # build all images, apply host sysctls, deploy lab end-to-end
 ```
 
+### Generic XDP mode
+
+The lab's veths select native XDP, so by default Galactic's programs never run
+in generic mode here. `XDP_MODE` forces a mode on every edge node by setting
+`GALACTIC_XDP_MODE` on every `galactic-nat` and `galactic-gateway` DaemonSet
+(see [XDP attach mode](../../docs/operations/xdp-attach-mode.md#forcing-a-mode)):
+
+```bash
+task deploy XDP_MODE=generic          # deploy the lab in generic mode
+task lab:xdp-mode XDP_MODE=generic    # switch a running lab
+task verify:xdp-mode EXPECT=generic   # every Galactic attachment shows xdpgeneric
+task lab:xdp-mode                     # back to the drivers' choice, native here
+task verify:xdp-mode EXPECT=native
+```
+
+`lab:xdp-mode` sets the gateways and the shard in each site together, since
+the two refuse to start beside each other in different modes, and dispatch
+links migrate in place, bouncing each uplink once. `deploy:galactic-nat` and
+`deploy:galactic-gateway` apply `XDP_MODE` too, and remove the variable when
+it is unset, so pass the same value on a redeploy to stay in generic mode.
+
 To tear down and start fresh:
 
 ```bash
@@ -555,6 +576,7 @@ task deploy
 | `deploy:bmp-collector`           | Install the BMP collector on iad-worker3, where the route reflector streams to it                                                           |
 | `deploy:galactic-router`         | Apply galactic-router DaemonSets and BGP CRs                                                                                                |
 | `deploy:galactic-gateway`        | Install galactic-gateway on every edge node, with each site's VIP rules (after `deploy:scenarios`)                                          |
+| `lab:xdp-mode`                   | Set every edge node's Galactic XDP attach mode to `XDP_MODE` (`generic`, `native`, or empty for the drivers' choice)                        |
 | `deploy:scenarios`               | Deploy all VPC test scenarios                                                                                                               |
 | `deploy:ns10`                    | Deploy ns10 test VPC (IPv6-only, fd20 ULA)                                                                                                  |
 | `deploy:ns20`                    | Deploy ns20 test VPC (dual-stack, fd20 ULA + IPv4)                                                                                          |
@@ -570,6 +592,7 @@ task deploy
 | `verify:gateway-ingress-ipv4`    | IPv4 TCP and UDP to each site's IPv4 VIP through every gateway node, translated to the IPv6-only backends                                   |
 | `verify:gateway-backend-health`  | Stops a dfw backend's listener; both gateways must drop it, keep it out across restarts, and take it back once it listens                   |
 | `verify:gateway-node-loss`       | Take dfw-worker2's fabric links down: ingress through dfw-worker3 must pass, then through dfw-worker2 once restored (not in `verify`)       |
+| `verify:xdp-mode`                | Check every Galactic XDP attachment on every edge node, and every pod's logged decision, is in `EXPECT` mode (not in `verify`)              |
 | `verify:gateway-restart`         | Restart dfw-worker2's gateway and shard in turn while the other carries traffic (#710)                                                      |
 | `verify:gateway-detach`          | Turn dfw-worker2's gateway datapath off: ingress through it must fail and through dfw-worker3 pass, then through it pass (not in `verify`)  |
 | `verify:gateway-local`           | Local and Fabric VIP backends through each dfw gateway, then local_rx, TAP and public-path failures (needs a redeploy; not in `verify`)     |
@@ -700,6 +723,51 @@ what lived in its network namespace: its gvpc.clab.yaml links (through
 sysctls and exec commands, its peers' bonds, the pass-through XDP programs and
 its addresses. The script works for any Kind worker of the topology. It
 refuses a control-plane node, whose etcd data is on tmpfs (see Notes).
+
+### Tagged transport variant
+
+The [VLAN transport contract](../../docs/designs/vlan-transport/contract.md) needs each side of an edge node to run tagged (802.1Q) or untagged. The topology above builds untagged bonds only. `scripts/vlan-transport.sh` re-plumbs sjc at run time, without changing a manifest. It changes the public side (sjc-worker2 `bond0` to tr2 `bond1`) and the fabric side (sjc-worker2 `bond1` to sjc-worker `bond0`).
+
+- `resources/vlan-transport/cells.env` defines cells C1 to C6 of the [acceptance matrix](../../docs/designs/vlan-transport/acceptance.md), plus C1AB and C4AB on active-backup bonds. `PUB_VID` and `FAB_VID` override a cell's IDs, `PUB_PARENT` and `FAB_PARENT` its parent per side (`bond`, `nic` or `shared`), and `BOND_MODE` its bond mode. A later `apply` changes only the side whose ID or parent differs.
+- C5 needs one parent that reaches both tr2 and sjc-worker, which point-to-point links cannot give. `scripts/vlan-transport-switch.sh` adds a bridge node, `clab-gvpc-vtsw`, on the transit routers' image, with four new veths. The edge's new bond `bondsw` trunks both VLANs to the bridge, which passes the public VLAN to tr2 and the fabric VLAN to sjc-worker. `apply C5` builds it and `revert` removes it. Creating the veths needs passwordless `sudo` for `containerlab tools veth create`, as `restart-node.sh` does.
+- `apply` creates the VLAN netdevices on both ends of each tagged side and moves the link's addresses onto them: with `ip` on the Kind nodes and in vtysh's running configuration on tr2. It then points `galactic-gateway`, `galactic-nat` and `galactic-cni` at the new interfaces with `kubectl set env`. `SELECT=logical` names the VLAN netdevice, as the contract requires. `SELECT=parent` names the parent instead.
+- sjc's single `galactic-cni` DaemonSet needs a different interface on each node once a side is tagged. By default `apply` gives sjc-worker2 its own copy, `galactic-cni-vt-edge`, and excludes that node from the original. `CNI_SELECT=by-node` instead sets `GALACTIC_CNI_EBPF_INTERFACES_BY_NODE` on the one DaemonSet, which needs a `galactic-cni` that reads it ([#1539](https://github.com/datum-cloud/galactic/pull/1539), for [#1404](https://github.com/datum-cloud/galactic/issues/1404)).
+- `apply` saves the deployed settings on sjc-worker2 in `/galactic/vlan-transport.state`. `revert` uses it to restore C1. `offload on|off` toggles VLAN offloads on every transport member. `csum on|off` toggles their transmit checksum offload: a veth sender with it on hands a natively redirected frame on with a partial checksum, which the far end counts as a checksum error.
+- `VT_SITE=dfw-worker3` re-plumbs only dfw-worker3's public side. It exists for the same-node delivery row, which `verify:edge-listener` runs on dfw. Set `EDGE_CONFORMANCE_UPLINK_DEV=dfw-worker3=bond2.101` so the test pins its VIP through the VLAN.
+
+```bash
+task variant:vlan-transport:plan CELL=C4 SELECT=logical     # no lab needed
+task variant:vlan-transport:apply CELL=C4 SELECT=parent PUB_VID=1234 FAB_VID=3456
+task baseline:vlan-transport CELL=C4 SELECT=parent OUT=/tmp/c4 ROWS="V06 V01 V03 V05"
+task variant:vlan-transport:revert
+```
+
+`baseline:vlan-transport` (`scripts/vlan-transport-baseline.sh`) records the cell's rows. It captures on the receiving end of every transport link, on bond members, so the tag shows whether it travels in the frame or in skb metadata. It also records the gateway and NAT counters that moved and the components' interface log lines. Isolation (`vlan-transport-inject.sh`, with `vlan-inject.py` for raw frames) and interruption timing (`vlan-transport-interrupt.sh`) have their own scripts.
+
+`verify-gateway-ingress*.sh` take `UPLINK_DEV="sjc-worker2=bond1.101"` to pin through a tagged transit-side device.
+
+#### Acceptance run
+
+`task verify:vlan-transport` runs the matrix's lab rows, V01 to V28, over the cells, the host XDP modes (`lab:xdp-mode`) and both VLAN offload states, and writes a row-by-row report:
+
+```bash
+task verify:vlan-transport DRY_RUN=1 CELL=C4                 # print every step; no lab needed
+task verify:vlan-transport CELL="C1 C4" ROWS="V01-V08 V11" OUT=/tmp/vt
+task verify:vlan-transport                                   # every cell, row, mode and offload state
+task report:vlan-transport OUT=/tmp/vt                       # re-render the report
+```
+
+- `CELL` takes cell names, or `all`: C1 to C6, C4ALT (C4 with the IDs in `ALT_PUB_VID` and `ALT_FAB_VID`, default 1234 and 3456), C1AB and C4AB. Untagged cells run first, since each tagged cell's throughput, latency and recovery are compared with C1 (C1AB for C4AB) in the same XDP mode and offload state.
+- `ROWS` takes row IDs, ranges such as `V01-V08`, or `all`. `XM` checks every XDP hook's mode, `NAA` reproduces the `verify:nat-active-active` finding from #1401 once, and `POST` runs sjc's untagged checks after the final revert.
+- `XDP_MODES` (default `native generic`), `OFFLOADS` (default `on off`), `SELECT`, `CSUM` (default `off`) and `CNI_SELECT` set the run's configuration. `BASELINE` names a pre-change run's output for V20.
+- V10 and V17 to V28 run once per cell and XDP mode, in the first offload state: they test configuration and lifecycle, or run on dfw-worker3, which the offload toggle leaves alone. V18's invalid configurations run in C1 and C4 only (`V18_CELLS`).
+- Recovery probes start 10 s before each event and stop 10 s after it returns. The Kind nodes have no `ping`, so probes from them run the netshoot image `galactic-debug` builds on, in the node's network namespace.
+
+`OUT` holds `report.md` (pinned revisions, configuration, expected against observed for every check, skips, captures and counters, commands), `results.tsv`, and a directory per cell, mode and offload state with each step's output and captures. A check is PASS, FAIL, SKIP (did not run, with the reason), BASELINE (an untagged measurement), N/A (excluded by the contract for that cell) or PLANNED (dry run). A skip is never a pass: the task exits 1 when a check failed and 3 when none failed but some were skipped. An interrupted live run still reverts sjc to C1, restores the XDP mode and writes the report.
+
+The rows reuse the variant's scripts: `vlan-transport.sh` for cells, offloads and captures (with the tenant attachment's own capture), `vlan-transport-inject.sh` for V11 to V13, `vlan-transport-interrupt.sh` for V21 to V28 with a public, a fabric and an end-to-end probe every 20 ms, and `vlan-transport-perf.sh` for V09 (iperf3 and ping between tenants and through NAT66). Rows that call the `verify-*` scripts and tasks run them unchanged.
+
+Hold a containerlab-manager reservation for everything except `plan`, and end with `revert` and the sjc checks: `verify-gateway-ingress*.sh --node sjc-worker2`, `verify:nat-datapath SENDER_SITE=sjc SHARD_NODE=sjc-worker2 SHARD_SITE=sjc`, `verify-ns20.sh` and `verify:bonds`. The [baseline report](../../docs/archive/benchmarks/vlan-transport-baseline-2026-11-30.md) lists which rows have run.
 
 ## Notes
 

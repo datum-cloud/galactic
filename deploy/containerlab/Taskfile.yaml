@@ -6,6 +6,13 @@ vars:
   TOPO:
     sh: echo *.clab.yaml
   FABRIC_ROUTER_IMAGE: fabric-router:latest
+  # XDP_MODE sets GALACTIC_XDP_MODE on every galactic-nat and galactic-gateway
+  # DaemonSet: "generic" or "native" forces that XDP attach mode on every edge
+  # node, and empty (the default) or "auto" leaves it to the NIC drivers,
+  # native on the lab's veths. deploy, deploy:galactic-nat,
+  # deploy:galactic-gateway and lab:xdp-mode read it, as in
+  # `task deploy XDP_MODE=generic`.
+  XDP_MODE: ''
 
 tasks:
   default:
@@ -369,12 +376,17 @@ tasks:
   "deploy:galactic-nat":
     desc: Install the NAT egress DaemonSet and shards
     cmds:
-      - ./scripts/deploy-galactic-nat.sh
+      - LAB_XDP_MODE={{.XDP_MODE}} ./scripts/deploy-galactic-nat.sh
 
   "deploy:galactic-gateway":
     desc: Install galactic-gateway on every edge node, with each site's VIP rules
     cmds:
-      - ./scripts/deploy-galactic-gateway.sh
+      - LAB_XDP_MODE={{.XDP_MODE}} ./scripts/deploy-galactic-gateway.sh
+
+  "lab:xdp-mode":
+    desc: Switch every edge node's Galactic XDP attach mode to XDP_MODE (generic, native, or empty for auto)
+    cmds:
+      - LAB_XDP_MODE={{.XDP_MODE}} ./scripts/xdp-mode.sh
 
   "deploy:galactic-edge":
     desc: Run Galactic Edge on dfw's edge nodes (node agent, galactic-controller --edge, VPC objects)
@@ -705,6 +717,14 @@ tasks:
   # #710: the gateway and the egress shard share each edge node's uplinks
   # through its XDP dispatcher, so restarting either must leave the other's
   # traffic flowing.
+  # Not part of `verify`: it needs the mode the lab was deployed in.
+  "verify:xdp-mode":
+    desc: Check every Galactic XDP attachment on every edge node runs in EXPECT mode (native or generic)
+    requires:
+      vars: [EXPECT]
+    cmds:
+      - ./scripts/verify-xdp-mode.sh {{.EXPECT}}
+
   "verify:gateway-restart":
     desc: Restart dfw-worker2's gateway and shard in turn while the other carries traffic
     cmds:
@@ -1536,6 +1556,84 @@ tasks:
       vars: [PROFILE]
     cmds:
       - LAB={{.LAB}} ./scripts/verify-worker.sh {{.PROFILE}} {{.CLI_ARGS}}
+
+  # Run every vlan-transport target except plan inside a containerlab-manager
+  # reservation, and end with variant:vlan-transport:revert (README).
+  "variant:vlan-transport:plan":
+    desc: Print what applying a transport cell would change, without touching the lab (CELL=, SELECT=)
+    requires:
+      vars: [CELL]
+    cmds:
+      - >-
+        {{if .PUB_VID}}PUB_VID={{.PUB_VID}} {{end}}{{if .FAB_VID}}FAB_VID={{.FAB_VID}} {{end}}
+        ./scripts/vlan-transport.sh plan {{.CELL}} {{.SELECT | default "logical"}}
+
+  "variant:vlan-transport:apply":
+    desc: Apply a transport cell to sjc (CELL=, SELECT=, PUB_VID=, FAB_VID=)
+    requires:
+      vars: [CELL]
+    cmds:
+      - >-
+        LAB={{.LAB}} {{if .PUB_VID}}PUB_VID={{.PUB_VID}} {{end}}{{if .FAB_VID}}FAB_VID={{.FAB_VID}} {{end}}
+        ./scripts/vlan-transport.sh apply {{.CELL}} {{.SELECT | default "logical"}}
+
+  "variant:vlan-transport:revert":
+    desc: Return sjc to untagged transport (C1) with its deployed Galactic settings
+    cmds:
+      - LAB={{.LAB}} ./scripts/vlan-transport.sh revert
+
+  "variant:vlan-transport:offload":
+    desc: Turn VLAN receive and transmit offload on or off on every sjc transport member (STATE=on|off)
+    requires:
+      vars: [STATE]
+    cmds:
+      - LAB={{.LAB}} ./scripts/vlan-transport.sh offload {{.STATE}}
+
+  "variant:vlan-transport:csum":
+    desc: Turn transmit checksum offload on or off on every sjc transport member (STATE=on|off)
+    requires:
+      vars: [STATE]
+    cmds:
+      - LAB={{.LAB}} ./scripts/vlan-transport.sh csum {{.STATE}}
+
+  "variant:vlan-transport:status":
+    desc: Show the applied transport cell and sjc's transport interfaces
+    cmds:
+      - LAB={{.LAB}} ./scripts/vlan-transport.sh status
+
+  "baseline:vlan-transport":
+    desc: Apply a transport cell and record its traffic rows with captures (CELL=, SELECT=, OUT=, ROWS=); does not revert
+    requires:
+      vars: [CELL, OUT]
+    cmds:
+      - >-
+        LAB={{.LAB}} {{if .PUB_VID}}PUB_VID={{.PUB_VID}} {{end}}{{if .FAB_VID}}FAB_VID={{.FAB_VID}} {{end}}
+        ./scripts/vlan-transport-baseline.sh {{.CELL}} {{.SELECT | default "logical"}} {{.OUT}} {{.ROWS | default "V06 V01 V03 V05 V07"}}
+
+  # The acceptance matrix's lab rows (docs/designs/vlan-transport/
+  # acceptance.md, #1405), over the cells in resources/vlan-transport/
+  # cells.env, with a row-by-row report in OUT. DRY_RUN=1 prints every step
+  # and writes the report skeleton without the lab. Anything else needs the
+  # containerlab-manager reservation and ends with sjc back at C1.
+  "verify:vlan-transport":
+    desc: Run the VLAN transport acceptance rows with a row-by-row report (CELL=, ROWS=, XDP_MODES=, OFFLOADS=, OUT=, DRY_RUN=1)
+    cmds:
+      - >-
+        LAB={{.LAB}} ./scripts/verify-vlan-transport.sh
+        {{if .DRY_RUN}}--dry-run{{end}}
+        --cells "{{.CELL | default "all"}}" --rows "{{.ROWS | default "all"}}"
+        --xdp-modes "{{.XDP_MODES | default "native generic"}}" --offloads "{{.OFFLOADS | default "on off"}}"
+        --select {{.SELECT | default "logical"}} --csum {{.CSUM | default "off"}}
+        --cni-select {{.CNI_SELECT | default "copy"}}
+        {{if .BASELINE}}--baseline {{.BASELINE}}{{end}}
+        {{if .OUT}}--out {{.OUT}}{{end}}
+
+  "report:vlan-transport":
+    desc: Re-render OUT/report.md from a verify:vlan-transport run's results (OUT=)
+    requires:
+      vars: [OUT]
+    cmds:
+      - ./scripts/vlan-transport-report.sh {{.OUT}}
 
   clean:
     desc: Destroy the lab and delete artifacts
