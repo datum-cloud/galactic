@@ -186,6 +186,8 @@ func parseConf(data []byte) (*PluginConf, error) {
 		NAT64Prefix:     hostConf.NAT64Prefix,
 		EBPFInterfaces:  hostConf.EBPFInterfaces,
 		DANDir:          hostConf.DANDir,
+
+		EBPFPublicInterface: hostConf.EBPFPublicInterface,
 	})
 
 	if cniConfig.NodeName == "" {
@@ -214,6 +216,10 @@ func parseConf(data []byte) (*PluginConf, error) {
 	// so an operator who does set it directly is never overridden.
 	if os.Getenv(config.EnvCNIEBPFInterfaces) == "" && cniConfig.EBPFInterfaces != "" {
 		_ = os.Setenv(config.EnvCNIEBPFInterfaces, cniConfig.EBPFInterfaces)
+	}
+	// The public side the DSR reply leaves through, bridged the same way.
+	if os.Getenv(config.EnvCNIEBPFPublicInterface) == "" && cniConfig.EBPFPublicInterface != "" {
+		_ = os.Setenv(config.EnvCNIEBPFPublicInterface, cniConfig.EBPFPublicInterface)
 	}
 
 	namespace := conf.Namespace

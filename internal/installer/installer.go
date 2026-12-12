@@ -369,6 +369,9 @@ func Bootstrap(ctx context.Context, nodeName string) error {
 	logLevel := resolveLogLevel()
 	egressShardSIDs := resolveEgressShardSIDs()
 	nat64Prefix := resolveNAT64Prefix()
+	if err := applyNodeInterfaces(nodeName); err != nil {
+		return err
+	}
 	ebpfInterfaces := resolveEBPFInterfaces()
 	danDir := os.Getenv(config.EnvCNIDANDir)
 	conflistContent := renderConflist(&hostconf.HostConf{
@@ -381,6 +384,8 @@ func Bootstrap(ctx context.Context, nodeName string) error {
 		NAT64Prefix:     nat64Prefix,
 		EBPFInterfaces:  ebpfInterfaces,
 		DANDir:          danDir,
+		// applyNodeInterfaces has resolved this node's value to a bare name.
+		EBPFPublicInterface: os.Getenv(config.EnvCNIEBPFPublicInterface),
 	})
 
 	if err := atomicWriteFile(HostConflist, []byte(conflistContent), 0644); err != nil {
@@ -409,12 +414,13 @@ func renderConflist(hc *hostconf.HostConf) string {
       "egress_shard_sids": %q,
       "nat64_prefix": %q,
       "ebpf_interfaces": %q,
+      "ebpf_public_interface": %q,
       "dan_dir": %q
     }
   ]
 }
 `, hc.NodeName, hc.Kubeconfig, hc.Namespace, hc.LogFile, hc.LogLevel,
-		hc.EgressShardSIDs, hc.NAT64Prefix, hc.EBPFInterfaces, hc.DANDir)
+		hc.EgressShardSIDs, hc.NAT64Prefix, hc.EBPFInterfaces, hc.EBPFPublicInterface, hc.DANDir)
 }
 
 // rewriteEBPFInterfaces rewrites the host conflist's ebpf_interfaces field to
@@ -540,6 +546,13 @@ func startEBPFDatapath(ctx context.Context, m *metrics.Metrics) (ebpfDatapathSta
 
 	attach.SetHooks(m.Events.Hooks())
 
+	if err := applyNodeInterfaces(""); err != nil {
+		return ebpfDatapathState{}, nil, err
+	}
+	if err := checkTransport(); err != nil {
+		return ebpfDatapathState{}, nil, fmt.Errorf("eBPF datapath interface selection: %w", err)
+	}
+
 	datapath, ifaces, watcher, err := ebpfStartFn(ctx, attach.PinDir)
 	if err != nil {
 		return ebpfDatapathState{}, nil, fmt.Errorf("start eBPF uSID datapath: %w", err)
@@ -553,7 +566,7 @@ func startEBPFDatapath(ctx context.Context, m *metrics.Metrics) (ebpfDatapathSta
 	state.egressGroup.ctl = m.Egress
 	state.endpointSliceRepair = m.EndpointSliceRepair
 	m.Egress.SetMode(string(egressCfg.Mode), string(config.EgressModeOrdered), string(config.EgressModeHashed))
-	watcher.OnChange(rewriteEBPFInterfaces)
+	watcher.OnChange(onAttachedSetChange)
 
 	// The closer is the loaded objects in production. A test fake stands in a
 	// plain mock closer, which correctly leaves the metrics, health, and GC
@@ -1397,6 +1410,9 @@ func reportEBPFHealth(st ebpfDatapathState, healthSrv *health.Server, lastHealth
 	if st.objs == nil {
 		return
 	}
+	// The watcher reports only a changed set of names; a VLAN recreated under
+	// the same name, a new VLAN ID or a replaced bond member shows up here.
+	recheckTransport()
 	h := attach.Handle{Objs: st.objs, Watcher: st.watcher}
 	healthErr := h.Healthy()
 	healthy := healthErr == nil

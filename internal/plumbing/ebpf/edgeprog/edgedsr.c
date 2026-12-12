@@ -113,6 +113,10 @@ static __s64 (*bpf_csum_diff)(__be32 *from, __u32 from_size, __be32 *to, __u32 t
 // bpf_redirect, not bpf_redirect_peer: the latter is TC-only, and every egress
 // interface here is in this node's own namespace anyway.
 static long (*bpf_redirect)(__u32 ifindex, __u64 flags) = (void *) BPF_FUNC_redirect;
+// edge_return_neigh's two, TC-only: see that program.
+static long (*bpf_redirect_neigh)(__u32 ifindex, struct bpf_redir_neigh *params, int plen,
+				  __u64 flags) = (void *) BPF_FUNC_redirect_neigh;
+static long (*bpf_skb_pull_data)(struct __sk_buff *skb, __u32 len) = (void *) BPF_FUNC_skb_pull_data;
 
 // ---------------------------------------------------------------------
 // Constants.
@@ -122,6 +126,8 @@ static long (*bpf_redirect)(__u32 ifindex, __u64 flags) = (void *) BPF_FUNC_redi
 #define EDGE_AF_INET6 10
 #define EDGE_ETH_P_IP 0x0800
 #define EDGE_ETH_P_IPV6 0x86DD
+#define EDGE_ETH_P_8021Q 0x8100
+#define EDGE_VLAN_HLEN 4
 #define EDGE_IPPROTO_ICMP 1
 #define EDGE_IPPROTO_IPIP 4 // the pushed outer header's Next Header for an IPv4 packet
 #define EDGE_IPPROTO_TCP 6
@@ -473,9 +479,11 @@ struct {
 	__type(value, __u64);
 } local_handoffs SEC(".maps");
 
-// neigh_fallbacks counts the encapsulated packets edge_lb passed to the kernel
-// because their next hop had no neighbor entry; see push_outer_header. They
-// are not drops, so they have their own map rather than a drop_reasons bucket.
+// neigh_fallbacks counts the packets passed to the kernel because their next
+// hop had no neighbor entry: encapsulated requests from edge_lb (see
+// push_outer_header) and replies from edge_return (see return_neigh_fallback).
+// They are not drops, so they have their own map rather than a drop_reasons
+// bucket.
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
 	__uint(max_entries, 1);
@@ -514,6 +522,30 @@ struct {
 	__type(key, __u32);
 	__type(value, struct icmp_bucket);
 } icmp_rate_bucket SEC(".maps");
+
+// struct vlan_egress_value is vlan_egress's value: the device a VLAN
+// netdevice sits on and its 802.1Q VLAN ID, host order.
+struct vlan_egress_value {
+	__u32 lower_ifindex;
+	__u16 vid;
+	__u16 pad;
+};
+
+// vlan_egress maps the VLAN netdevice of each tagged transport side this
+// gateway uses to its lower device and VLAN ID. The control plane fills it
+// from netlink (internal/plumbing/ebpf/vlanegress); nothing here writes it.
+//
+// bpf_fib_lookup names the VLAN netdevice for a route through it, and a native
+// XDP redirect to a VLAN netdevice drops every frame, since a VLAN netdevice
+// has no ndo_xdp_xmit. leave_via therefore pushes the tag itself and leaves
+// through the lower device. A VLAN netdevice missing here is redirected to as
+// the FIB named it, as before.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 64);
+	__type(key, __u32);
+	__type(value, struct vlan_egress_value);
+} vlan_egress SEC(".maps");
 
 // The node's XDP dispatcher (internal/plumbing/ebpf/xdpdispatch). edge_lb and
 // edge_return run from its gateway slots, and a packet either does not claim
@@ -737,6 +769,43 @@ static EDGE_ALWAYS_INLINE long resolve_fib_and_write_eth(void *ctx, __u32 ifinde
 	return BPF_FIB_LKUP_RET_SUCCESS;
 }
 
+static EDGE_ALWAYS_INLINE void count_neigh_fallback(void)
+{
+	__u32 key = 0;
+	__u64 *counter = bpf_map_lookup_elem(&neigh_fallbacks, &key);
+	if (counter)
+		*counter += 1;
+}
+
+// return_neigh_fallback is edge_return's verdict for a reply whose next hop has
+// no neighbor entry, as after a neighbor table flush, a link flap or a gateway
+// restart. XDP cannot start neighbor resolution, so dropping the reply would
+// repeat for every reply until something else resolved the neighbor. The reply
+// goes to the kernel instead, unmodified: the FIB lookup wrote nothing on
+// failure, and the hop limit or TTL is still the one it arrived with, for the
+// kernel's own forwarding to decrement. The kernel continues it on the
+// interface it arrived on, a tagged side's VLAN netdevice included, solicits
+// the neighbor while it queues the reply, and transmits it through the route's
+// interface, which tags it for a tagged side. Later replies find the entry and
+// stay in XDP. It is counted in neigh_fallbacks, not as a drop, and returns
+// XDP_PASS directly rather than through the dispatcher's later slots, as
+// edge_lb's fallback does: the packet is claimed.
+//
+// The kernel's own forwarding would take the reply through netfilter, where
+// connection tracking has no entry for the flow. It judges a TCP SYN-ACK, FIN
+// or RST INVALID, and a FORWARD rule that drops INVALID packets, kube-proxy's
+// KUBE-FORWARD among them, drops it before it reaches the neighbor layer: the
+// reply is lost and starts no resolution either, so every later one falls
+// back and is dropped the same way. edge_return_neigh, on the same interfaces'
+// TC ingress hook, which runs before netfilter, takes the reply first and
+// hands it to the neighbor layer itself. Where it is not attached, the reply
+// takes the kernel's forwarding path and meets that drop.
+static EDGE_ALWAYS_INLINE int return_neigh_fallback(void)
+{
+	count_neigh_fallback();
+	return XDP_PASS;
+}
+
 static EDGE_ALWAYS_INLINE void count_fib_drop(long fib_rc, struct vip_stats_value *stats)
 {
 	if (fib_rc == BPF_FIB_LKUP_RET_NO_NEIGH)
@@ -863,16 +932,34 @@ static EDGE_ALWAYS_INLINE int push_outer_header(struct xdp_md *ctx, const __u8 s
 		__builtin_memcpy(eth->h_dest, orig_eth.h_dest, sizeof(eth->h_dest));
 		__builtin_memcpy(eth->h_source, orig_eth.h_source, sizeof(eth->h_source));
 		eth->h_proto = __builtin_bswap16(EDGE_ETH_P_IPV6);
-		__u32 key = 0;
-		__u64 *counter = bpf_map_lookup_elem(&neigh_fallbacks, &key);
-		if (counter)
-			*counter += 1;
+		count_neigh_fallback();
 		return EDGE_PUSH_TO_KERNEL;
 	}
 	if (fib_rc != BPF_FIB_LKUP_RET_SUCCESS) {
 		count_fib_drop(fib_rc, stats);
 		return -1;
 	}
+	return 0;
+}
+
+// push_vlan_tag inserts one 802.1Q header carrying vid between the Ethernet
+// addresses and the EtherType, which then describes the payload as before.
+static EDGE_ALWAYS_INLINE int push_vlan_tag(struct xdp_md *ctx, __u16 vid)
+{
+	if (bpf_xdp_adjust_head(ctx, -EDGE_VLAN_HLEN) != 0)
+		return -1;
+	void *data = (void *) (long) ctx->data;
+	void *data_end = (void *) (long) ctx->data_end;
+	if (data + sizeof(struct edge_ethhdr) + EDGE_VLAN_HLEN > data_end)
+		return -1;
+	// Move both MAC addresses forward over the new four bytes; the old
+	// EtherType stays where it is and becomes the tag's encapsulated type.
+	__builtin_memmove(data, data + EDGE_VLAN_HLEN, 12);
+	__u8 *tag = (__u8 *) data + 12;
+	tag[0] = EDGE_ETH_P_8021Q >> 8;
+	tag[1] = EDGE_ETH_P_8021Q & 0xff;
+	tag[2] = (vid >> 8) & 0x0f;
+	tag[3] = vid & 0xff;
 	return 0;
 }
 
@@ -888,6 +975,15 @@ static EDGE_ALWAYS_INLINE int push_outer_header(struct xdp_md *ctx, const __u8 s
 // counts that as a failure. XDP_TX is kept for the case where it is actually
 // correct, the route egressing the ingress interface, where it is also the
 // cheaper verdict.
+//
+// An egress interface in vlan_egress is a tagged side's VLAN netdevice: the
+// packet leaves through its lower device carrying exactly that side's tag,
+// pushed here (push_vlan_tag). The frame has no tag of its own at this point:
+// every hook sees untagged data, a tagged side's hook running on the VLAN
+// netdevice after the kernel removed the tag. Where the route egresses the
+// ingress interface itself, XDP_TX needs no tag push: only a generic hook on
+// a VLAN netdevice can see that, and its transmit goes through the VLAN
+// netdevice, which inserts the tag.
 static EDGE_ALWAYS_INLINE int leave_via(struct xdp_md *ctx, __u32 egress_ifindex,
 					 struct vip_stats_value *stats)
 {
@@ -897,6 +993,18 @@ static EDGE_ALWAYS_INLINE int leave_via(struct xdp_md *ctx, __u32 egress_ifindex
 	}
 	if (egress_ifindex == ctx->ingress_ifindex)
 		return XDP_TX;
+
+	struct vlan_egress_value *vlan = bpf_map_lookup_elem(&vlan_egress, &egress_ifindex);
+	if (vlan) {
+		__u32 lower = vlan->lower_ifindex;
+		if (push_vlan_tag(ctx, vlan->vid) != 0) {
+			count_claimed_drop(DROP_REASON_ADJUST_HEAD_FAILED, stats);
+			return XDP_DROP;
+		}
+		if (lower == ctx->ingress_ifindex)
+			return XDP_TX;
+		egress_ifindex = lower;
+	}
 
 	if (bpf_redirect(egress_ifindex, 0) != XDP_REDIRECT) {
 		count_claimed_drop(DROP_REASON_REDIRECT_FAILED, stats);
@@ -1463,6 +1571,7 @@ static EDGE_ALWAYS_INLINE int edge_return_v6(struct xdp_md *ctx, struct edge_eth
 	// Claimed past this point: this node owns the source address, so every
 	// subsequent failure is a counted drop rather than a pass-through that
 	// would meet the connection-tracking drop this program exists to avoid.
+	// An unresolved next hop is not a failure; see return_neigh_fallback.
 	int has_ports = 0;
 	__be16 sport = 0;
 	struct edge_l4ports *ports = (void *) (ip6 + 1);
@@ -1490,6 +1599,8 @@ static EDGE_ALWAYS_INLINE int edge_return_v6(struct xdp_md *ctx, struct edge_eth
 	long fib_rc = resolve_fib_and_write_eth(ctx, ctx->ingress_ifindex, ip6->saddr, ip6->daddr,
 						 (__u16) (sizeof(*ip6) + __builtin_bswap16(ip6->payload_len)),
 						 eth, &egress_ifindex, 0);
+	if (fib_rc == BPF_FIB_LKUP_RET_NO_NEIGH)
+		return return_neigh_fallback();
 	if (fib_rc != BPF_FIB_LKUP_RET_SUCCESS) {
 		// Including BPF_FIB_LKUP_RET_NOT_FWDED, which covers both a
 		// locally destined reply and forwarding being disabled on this
@@ -1557,6 +1668,8 @@ static EDGE_ALWAYS_INLINE int edge_return_v4(struct xdp_md *ctx, struct edge_eth
 	__u32 egress_ifindex = 0;
 	long fib_rc = resolve_fib4_and_write_eth(ctx, ctx->ingress_ifindex, ip4->saddr, ip4->daddr,
 						  (__u16) tot_len, eth, &egress_ifindex);
+	if (fib_rc == BPF_FIB_LKUP_RET_NO_NEIGH)
+		return return_neigh_fallback();
 	if (fib_rc != BPF_FIB_LKUP_RET_SUCCESS) {
 		count_fib_drop(fib_rc, stats);
 		return XDP_DROP;
@@ -1583,6 +1696,142 @@ int edge_return(struct xdp_md *ctx)
 	if (eth->h_proto == __builtin_bswap16(EDGE_ETH_P_IP))
 		return edge_return_v4(ctx, eth, data_end);
 	return pass_unclaimed_return(ctx);
+}
+
+// TC verdicts, reproduced to avoid a second header dependency. TC_ACT_UNSPEC
+// is TCX_NEXT under TCX: the next program or classifier on the hook decides.
+#define EDGE_TC_ACT_UNSPEC (-1)
+
+// edge_return_neigh_v6 is edge_return_neigh for an IPv6 reply, whose headers
+// start at data.
+static EDGE_ALWAYS_INLINE int edge_return_neigh_v6(struct __sk_buff *skb, void *data, void *data_end)
+{
+	struct edge_ip6hdr *ip6 = data + sizeof(struct edge_ethhdr);
+	if ((void *) (ip6 + 1) > data_end || is_v4_mapped(ip6->saddr) || ip6->hop_limit <= 1)
+		return EDGE_TC_ACT_UNSPEC;
+	struct vip_addr_key ak;
+	__builtin_memset(&ak, 0, sizeof(ak));
+	__builtin_memcpy(ak.vip, ip6->saddr, 16);
+	if (!bpf_map_lookup_elem(&vip_addr_table, &ak))
+		return EDGE_TC_ACT_UNSPEC;
+
+	// tot_len 0 has the lookup check the route's MTU against the sk_buff,
+	// a GRO-merged one included, and only where the neighbor is resolved;
+	// either way this program forwards only what the kernel would.
+	struct bpf_fib_lookup fib;
+	__builtin_memset(&fib, 0, sizeof(fib));
+	fib.family = EDGE_AF_INET6;
+	__builtin_memcpy(&fib.ipv6_src, ip6->saddr, 16);
+	__builtin_memcpy(&fib.ipv6_dst, ip6->daddr, 16);
+	fib.ifindex = skb->ingress_ifindex;
+	long rc = bpf_fib_lookup(skb, &fib, sizeof(fib), BPF_FIB_LOOKUP_DIRECT);
+	if (rc != BPF_FIB_LKUP_RET_SUCCESS && rc != BPF_FIB_LKUP_RET_NO_NEIGH)
+		return EDGE_TC_ACT_UNSPEC;
+
+	ip6->hop_limit -= 1;
+	// The lookup left the next hop in ipv6_dst, and its family in family.
+	struct bpf_redir_neigh nh;
+	__builtin_memset(&nh, 0, sizeof(nh));
+	nh.nh_family = fib.family;
+	__builtin_memcpy(nh.ipv6_nh, fib.ipv6_dst, 16);
+	return bpf_redirect_neigh(fib.ifindex, &nh, sizeof(nh), 0);
+}
+
+// edge_return_neigh_v4 is edge_return_neigh for an IPv4 reply.
+static EDGE_ALWAYS_INLINE int edge_return_neigh_v4(struct __sk_buff *skb, void *data, void *data_end)
+{
+	struct edge_iphdr *ip4 = data + sizeof(struct edge_ethhdr);
+	if ((void *) (ip4 + 1) > data_end || (ip4->ver_ihl >> 4) != 4 || ip4->ttl <= 1)
+		return EDGE_TC_ACT_UNSPEC;
+	// The header checks edge_return_v4 makes before it claims anything: a
+	// header it passed unclaimed is not passed on here either.
+	__u32 hlen = (ip4->ver_ihl & 0x0f) << 2;
+	__u32 tot_len = __builtin_bswap16(ip4->tot_len);
+	if (hlen < EDGE_IP4HDR_LEN || tot_len < hlen || tot_len > skb->len - sizeof(struct edge_ethhdr))
+		return EDGE_TC_ACT_UNSPEC;
+	struct vip_addr_key ak;
+	map_v4(ak.vip, ip4->saddr);
+	if (!bpf_map_lookup_elem(&vip_addr_table, &ak))
+		return EDGE_TC_ACT_UNSPEC;
+
+	struct bpf_fib_lookup fib;
+	__builtin_memset(&fib, 0, sizeof(fib));
+	fib.family = EDGE_AF_INET;
+	__builtin_memcpy(&fib.ipv4_src, ip4->saddr, 4);
+	__builtin_memcpy(&fib.ipv4_dst, ip4->daddr, 4);
+	fib.ifindex = skb->ingress_ifindex;
+	long rc = bpf_fib_lookup(skb, &fib, sizeof(fib), BPF_FIB_LOOKUP_DIRECT);
+	if (rc != BPF_FIB_LKUP_RET_SUCCESS && rc != BPF_FIB_LKUP_RET_NO_NEIGH)
+		return EDGE_TC_ACT_UNSPEC;
+
+	// As edge_return_v4 decrements it (RFC 1624).
+	__u32 check = ip4->check;
+	check += __builtin_bswap16(0x0100);
+	ip4->check = (__be16) (check + (check >= 0xFFFF));
+	ip4->ttl -= 1;
+	// An IPv4 route through an IPv6 next hop (RFC 5549) reports family
+	// AF_INET6 and the next hop in ipv6_dst.
+	struct bpf_redir_neigh nh;
+	__builtin_memset(&nh, 0, sizeof(nh));
+	nh.nh_family = fib.family;
+	if (fib.family == EDGE_AF_INET6)
+		__builtin_memcpy(nh.ipv6_nh, fib.ipv6_dst, 16);
+	else
+		nh.ipv4_nh = fib.ipv4_dst;
+	return bpf_redirect_neigh(fib.ifindex, &nh, sizeof(nh), 0);
+}
+
+// edge_return_neigh delivers the replies edge_return hands to the kernel for
+// an unresolved next hop (return_neigh_fallback). It runs on TC ingress of the
+// interfaces edge_return runs on, so it sees a frame only once edge_return has
+// passed it, and before netfilter, which would drop a TCP SYN-ACK, FIN or RST
+// there as INVALID: DSR leaves connection tracking no entry for the flow.
+//
+// It does not ask why the frame was passed. edge_return claims every reply
+// from a VIP and forwards or drops it itself, except one whose next hop is
+// unresolved, so a VIP-sourced frame arriving here is that fallback, or one
+// edge_return never saw, as when its dispatcher slot's lease has lapsed.
+// Either way the reply is forwarded the way edge_return would forward it.
+//
+// A reply sourced from one of this node's VIPs is forwarded as the kernel
+// would: route lookup from the ingress interface, hop limit or TTL decremented,
+// then bpf_redirect_neigh to the route's interface and next hop. The neighbor
+// layer queues the reply while it solicits the next hop, and a tagged side's
+// VLAN netdevice tags it on transmit. Later replies find the entry and stay in
+// edge_return.
+//
+// Everything else goes on to the hook's next program unchanged: traffic not
+// from a VIP, a hop limit or TTL that would expire, and any route the lookup
+// does not resolve or refuses for size, which the kernel then answers or
+// drops as before.
+SEC("tc")
+int edge_return_neigh(struct __sk_buff *skb)
+{
+	// A frame tagged for a VLAN this interface does not terminate reaches
+	// the hook with its tag already moved out of the frame, so its headers
+	// read as untagged. It belongs to that VLAN's netdevice, not to this
+	// side, and edge_return never claimed it.
+	if (skb->vlan_present)
+		return EDGE_TC_ACT_UNSPEC;
+	// The headers this reads, Ethernet then a fixed IPv6 header, must sit in
+	// the sk_buff's linear part for direct access.
+	const __u32 need = sizeof(struct edge_ethhdr) + sizeof(struct edge_ip6hdr);
+	void *data = (void *) (long) skb->data;
+	void *data_end = (void *) (long) skb->data_end;
+	if (data + need > data_end && skb->len >= need) {
+		if (bpf_skb_pull_data(skb, need) != 0)
+			return EDGE_TC_ACT_UNSPEC;
+		data = (void *) (long) skb->data;
+		data_end = (void *) (long) skb->data_end;
+	}
+	struct edge_ethhdr *eth = data;
+	if ((void *) (eth + 1) > data_end)
+		return EDGE_TC_ACT_UNSPEC;
+	if (eth->h_proto == __builtin_bswap16(EDGE_ETH_P_IPV6))
+		return edge_return_neigh_v6(skb, data, data_end);
+	if (eth->h_proto == __builtin_bswap16(EDGE_ETH_P_IP))
+		return edge_return_neigh_v4(skb, data, data_end);
+	return EDGE_TC_ACT_UNSPEC;
 }
 
 char _license[] SEC("license") = "GPL";
