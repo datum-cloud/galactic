@@ -135,9 +135,15 @@ func (f *fixture) token(id string) string {
 // tokenExpiring returns a token from the test issuer with ID id, issued now
 // and expiring at exp.
 func (f *fixture) tokenExpiring(id string, exp time.Time) string {
+	return f.tokenIssued(id, f.now, exp)
+}
+
+// tokenIssued returns a token from the test issuer with ID id, issued at iat
+// and expiring at exp.
+func (f *fixture) tokenIssued(id string, iat, exp time.Time) string {
 	return f.sign(map[string]any{
 		"iss": testIssuer, "sub": testSubject, "aud": testAudience, "jti": id,
-		"iat": f.now.Unix(), "exp": exp.Unix(),
+		"iat": iat.Unix(), "exp": exp.Unix(),
 	})
 }
 

@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net/netip"
 	"time"
 )
@@ -49,8 +50,11 @@ func newPool(base netip.Prefix, quarantine time.Duration) (*pool, error) {
 		size = uint64(1) << free
 	}
 	return &pool{
-		base:       base,
-		size:       size,
+		base: base,
+		size: size,
+		// Each pool starts at a random /96, so provider pods taking from one
+		// pool rarely pick the same /96s; core accepts one claim for each.
+		next:       randomIndex(size),
 		quarantine: quarantine,
 		inUse:      make(map[netip.Prefix]struct{}),
 		held:       make(map[netip.Prefix]time.Time),
@@ -83,6 +87,16 @@ func (p *pool) give(prefix netip.Prefix, now time.Time) {
 	delete(p.inUse, prefix)
 	if p.base.Contains(prefix.Addr()) {
 		p.held[prefix] = now.Add(p.quarantine)
+	}
+}
+
+// prune forgets the /96s whose quarantine has ended by now, so the record
+// holds only about one quarantine's worth of ended sessions.
+func (p *pool) prune(now time.Time) {
+	for prefix, until := range p.held {
+		if !now.Before(until) {
+			delete(p.held, prefix)
+		}
 	}
 }
 
@@ -134,3 +148,6 @@ func (p *pool) nth(i uint64) netip.Prefix {
 	binary.BigEndian.PutUint64(a[8:], sum)
 	return netip.PrefixFrom(netip.AddrFrom16(a), sessionBits)
 }
+
+// randomIndex returns a random index below n. Tests replace it.
+var randomIndex = func(n uint64) uint64 { return rand.Uint64N(n) }

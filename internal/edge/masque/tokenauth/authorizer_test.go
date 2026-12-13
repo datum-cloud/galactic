@@ -476,6 +476,100 @@ func TestAdmissionNeverMixesVPCIncarnations(t *testing.T) {
 	}
 }
 
+// TestASessionStillBeingPreparedIsNotSwept checks that a session the adapter
+// hasn't refreshed yet, as while it prepares the attachment and route, outlives
+// the idle bound until its setup allowance has passed too.
+func TestASessionStillBeingPreparedIsNotSwept(t *testing.T) {
+	f := newFixture(t)
+	g, err := f.a.Authorize(hostContext(), f.token("preparing"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	f.now = f.now.Add(DefaultIdleAfter + time.Second)
+	if _, err := f.a.Authorize(hostContext(), f.token("other"), testVPC); err != nil {
+		t.Fatalf("Authorize, which sweeps: %v", err)
+	}
+	if _, err := f.a.Refresh(hostContext(), g); err != nil {
+		t.Fatalf("first Refresh of a session still within its setup allowance: %v", err)
+	}
+}
+
+func TestANeverRefreshedSessionEndsAfterItsSetupAllowance(t *testing.T) {
+	f := newFixture(t)
+	g, err := f.a.Authorize(hostContext(), f.token("abandoned"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	f.now = f.now.Add(DefaultPrepare + DefaultIdleAfter)
+	if _, err := f.a.Authorize(hostContext(), f.token("other"), testVPC); err != nil {
+		t.Fatalf("Authorize, which sweeps: %v", err)
+	}
+	if _, err := f.a.Refresh(hostContext(), g); !errors.Is(err, connectip.ErrUnauthenticated) {
+		t.Fatalf("Refresh after the setup allowance: %v, want unauthenticated (retired)", err)
+	}
+	if _, err := f.a.Authorize(hostContext(), f.token("abandoned"), testVPC); err != nil {
+		t.Fatalf("the abandoned session's token after it was swept: %v", err)
+	}
+}
+
+// TestAGrantNeverStartsPastItsDeadline checks a token inside the verifier's
+// clock skew allowance after its expiry: valid, but too late for a grant.
+func TestAGrantNeverStartsPastItsDeadline(t *testing.T) {
+	f := newFixture(t)
+	late := f.tokenIssued("late", f.now.Add(-time.Minute), f.now.Add(-10*time.Second))
+	_, err := f.a.Authorize(hostContext(), late, testVPC)
+	if !errors.Is(err, connectip.ErrUnauthenticated) {
+		t.Fatalf("Authorize of a token 10 s past its expiry: %v, want unauthenticated", err)
+	}
+}
+
+func TestRemovingANetworkReleasesItsTokenIDs(t *testing.T) {
+	f := newFixture(t)
+	token := f.token("held")
+	if _, err := f.a.Authorize(hostContext(), token, testVPC); err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	f.a.RemoveNetwork(testVPC)
+	if err := f.a.SetNetwork(testNetwork()); err != nil {
+		t.Fatalf("SetNetwork: %v", err)
+	}
+	f.setConfig(testNow.Add(-time.Minute), true, testRoute)
+	if _, err := f.a.Authorize(hostContext(), token, testVPC); err != nil {
+		t.Fatalf("the token after its network was removed and added again: %v", err)
+	}
+}
+
+// TestQuarantineIsForgottenOnceItEnds checks that ended sessions' /96s don't
+// pile up in a live network's quarantine.
+func TestQuarantineIsForgottenOnceItEnds(t *testing.T) {
+	f := newFixture(t)
+	for _, id := range []string{"a", "b", "c", "d"} {
+		g, err := f.a.Authorize(hostContext(), f.token(id), testVPC)
+		if err != nil {
+			t.Fatalf("Authorize %s: %v", id, err)
+		}
+		if err := f.a.Retire(hostContext(), g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	held := func() int {
+		f.a.mu.Lock()
+		defer f.a.mu.Unlock()
+		return len(f.a.networks[testVPC].pool.held)
+	}
+	if n := held(); n != 4 {
+		t.Fatalf("%d /96s in quarantine, want 4", n)
+	}
+	f.now = f.now.Add(DefaultQuarantine + time.Second)
+	f.setConfig(f.now, true, testRoute)
+	if _, err := f.a.Authorize(hostContext(), f.token("e"), testVPC); err != nil {
+		t.Fatalf("Authorize after the quarantine: %v", err)
+	}
+	if n := held(); n != 0 {
+		t.Fatalf("%d /96s still held after their quarantine, want 0", n)
+	}
+}
+
 func TestExpiredSessionsAreSweptIntoQuarantine(t *testing.T) {
 	f := newFixture(t)
 	for _, id := range []string{"a", "b", "c", "d"} {
@@ -677,7 +771,9 @@ func TestATokenJoinsAgainOnceItsSessionEnds(t *testing.T) {
 
 // An expired token's ID stays spent when its session is swept at its deadline,
 // so it can't join again within the verifier's leeway after its expiry.
-func TestAnExpiredTokenStaysSpent(t *testing.T) {
+// TestAnExpiredTokenNeverJoinsAgain checks that a token whose session ended at
+// its expiry is refused within the verifier's clock skew allowance too.
+func TestAnExpiredTokenNeverJoinsAgain(t *testing.T) {
 	f := newFixture(t)
 	short := f.tokenExpiring("short", testNow.Add(30*time.Second))
 	if _, err := f.a.Authorize(hostContext(), short, testVPC); err != nil {
@@ -690,9 +786,8 @@ func TestAnExpiredTokenStaysSpent(t *testing.T) {
 	}
 	f.now = testNow.Add(40 * time.Second)
 	_, err := f.a.Authorize(hostContext(), short, testVPC)
-	var refusal workloadidentity.RefusalError
-	if !errors.As(err, &refusal) || refusal.Reason != reasonReused {
-		t.Fatalf("Authorize of the expired token within the leeway: %v, want reused", err)
+	if !errors.Is(err, connectip.ErrUnauthenticated) {
+		t.Fatalf("Authorize of the expired token within the leeway: %v, want unauthenticated", err)
 	}
 }
 

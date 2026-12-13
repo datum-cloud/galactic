@@ -45,6 +45,11 @@ const DefaultQuarantine = time.Minute
 // missing that many refreshes has ended.
 const DefaultIdleAfter = 3 * timing.RenewInterval
 
+// DefaultPrepare is how long the adapter may take, by default, between
+// authorizing a request and first refreshing its grant: its 30 s to prepare
+// the attachment and route, and 5 s for its path probe and a replacement.
+const DefaultPrepare = 35 * time.Second
+
 // maxPrincipalBytes bounds a grant's principal, which is logged.
 const maxPrincipalBytes = 256
 
@@ -81,6 +86,11 @@ type Options struct {
 	// request every timing.RenewInterval, and never retires a grant whose
 	// request ends normally. It defaults to DefaultIdleAfter.
 	IdleAfter time.Duration
+	// Prepare is how long the adapter may take between authorizing a request
+	// and first refreshing its grant: a session not yet refreshed is treated
+	// as ended only after Prepare plus IdleAfter, so one still being prepared
+	// keeps its /96 and token ID. It defaults to DefaultPrepare.
+	Prepare time.Duration
 	// MaxSpentTokenIDs bounds the record of spent token IDs. It defaults to
 	// workloadidentity.DefaultMaxSpentTokenIDs.
 	MaxSpentTokenIDs int
@@ -97,6 +107,7 @@ type Authorizer struct {
 	quarantine time.Duration
 	maxSkew    time.Duration
 	idleAfter  time.Duration
+	prepare    time.Duration
 	spent      *workloadidentity.SpentTokenIDs
 
 	mu       sync.Mutex
@@ -141,6 +152,9 @@ type session struct {
 	tokenID string
 	// seen is when the session was admitted or last refreshed.
 	seen time.Time
+	// refreshed is whether the adapter has refreshed the session: until then,
+	// it may still be preparing the request.
+	refreshed bool
 }
 
 // New returns an Authorizer for networks, which may be empty: SetNetwork adds
@@ -159,11 +173,15 @@ func New(networks []Network, opts Options) (*Authorizer, error) {
 	if opts.IdleAfter <= 0 {
 		opts.IdleAfter = DefaultIdleAfter
 	}
+	if opts.Prepare <= 0 {
+		opts.Prepare = DefaultPrepare
+	}
 	a := &Authorizer{
 		now:        opts.Now,
 		quarantine: opts.Quarantine,
 		maxSkew:    opts.MaxSkew,
 		idleAfter:  opts.IdleAfter,
+		prepare:    opts.Prepare,
 		spent:      workloadidentity.NewSpentTokenIDs(opts.MaxSpentTokenIDs),
 		networks:   make(map[string]*network, len(networks)),
 		sessions:   make(map[string]*session),
@@ -240,6 +258,7 @@ func (a *Authorizer) removeNetwork(vpc string, n *network, now time.Time) {
 	for authorization, s := range a.sessions {
 		if s.vpc == vpc {
 			delete(a.sessions, authorization)
+			a.release(s, now)
 			n.pool.give(s.prefix, now)
 		}
 	}
@@ -354,6 +373,11 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 	if err != nil {
 		return masque.Grant{}, classify(err)
 	}
+	// Verify allows clock skew past a token's expiry, but a grant must not
+	// start already past its deadline.
+	if !now.Before(decision.Deadline) {
+		return masque.Grant{}, fmt.Errorf("%w: the token has expired", connectip.ErrUnauthenticated)
+	}
 	authorization, err := newAuthorization()
 	if err != nil {
 		return masque.Grant{}, err
@@ -436,7 +460,7 @@ func (a *Authorizer) Refresh(ctx context.Context, g masque.Grant) (masque.Grant,
 		a.retire(g.Authorization, s, now)
 		return masque.Grant{}, err
 	}
-	s.seen = now
+	s.seen, s.refreshed = now, true
 	g.NotAfter = n.notAfter(s.deadline)
 	return g, nil
 }
@@ -482,9 +506,16 @@ func (a *Authorizer) sweep(now time.Time) {
 	}
 	a.lastSweep = now
 	for authorization, s := range a.sessions {
-		if !now.Before(s.deadline) || now.Sub(s.seen) >= a.idleAfter {
+		idle := a.idleAfter
+		if !s.refreshed {
+			idle += a.prepare
+		}
+		if !now.Before(s.deadline) || now.Sub(s.seen) >= idle {
 			a.retire(authorization, s, now)
 		}
+	}
+	for _, n := range a.networks {
+		n.pool.prune(now)
 	}
 	for vpc, p := range a.removed {
 		if p.idle(now) {
@@ -509,13 +540,18 @@ func (a *Authorizer) Retire(_ context.Context, g masque.Grant) error {
 // its network's quarantine. The caller holds a.mu.
 func (a *Authorizer) retire(authorization string, s *session, now time.Time) {
 	delete(a.sessions, authorization)
-	// The token may join again, once its session has ended. An expired one
-	// stays spent until it can no longer be verified, past Leeway.
-	if s.tokenID != "" && now.Before(s.deadline) {
-		a.spent.Release(s.issuer, s.tokenID)
-	}
+	a.release(s, now)
 	if n, ok := a.networks[s.vpc]; ok {
 		n.pool.give(s.prefix, now)
+	}
+}
+
+// release lets an ended session's bearer token join again. An expired one
+// stays spent until it can no longer be verified, past Leeway. The caller
+// holds a.mu.
+func (a *Authorizer) release(s *session, now time.Time) {
+	if s.tokenID != "" && now.Before(s.deadline) {
+		a.spent.Release(s.issuer, s.tokenID)
 	}
 }
 

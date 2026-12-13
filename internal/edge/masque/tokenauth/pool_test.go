@@ -76,3 +76,37 @@ func TestNewPoolRefusesUnusablePrefixes(t *testing.T) {
 		})
 	}
 }
+
+// TestPoolsStartAtRandom checks that two pools on one prefix, as two provider
+// pods hold, start at different /96s.
+func TestPoolsStartAtRandom(t *testing.T) {
+	starts := []uint64{1, 3}
+	defer func(saved func(uint64) uint64) { randomIndex = saved }(randomIndex)
+	randomIndex = func(n uint64) uint64 {
+		i := starts[0] % n
+		starts = starts[1:]
+		return i
+	}
+	base := netip.MustParsePrefix("fd0d:1:0:1::/94")
+	first, second := mustPool(t, base), mustPool(t, base)
+	a, errA := first.take(testNow)
+	b, errB := second.take(testNow)
+	if errA != nil || errB != nil {
+		t.Fatalf("take: %v, %v", errA, errB)
+	}
+	if a == b {
+		t.Fatalf("both pools started at %s", a)
+	}
+	if a != first.nth(1) || b != second.nth(3) {
+		t.Fatalf("pools started at %s and %s, want the 1st and 3rd /96s", a, b)
+	}
+}
+
+func mustPool(t *testing.T, base netip.Prefix) *pool {
+	t.Helper()
+	p, err := newPool(base, DefaultQuarantine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
