@@ -322,3 +322,44 @@ func TestVerifyAcceptsAnyAudienceOnlyWhenAsked(t *testing.T) {
 		t.Fatalf("Verify with no host and AnyAudience: %v", err)
 	}
 }
+
+// TestVerifyReadsADuplicatedMember pins how a member that appears twice is
+// read, as RFC 7515 and RFC 7519 allow either way: in the header it refuses
+// the token, since the JWS library refuses such a header; in the claims the
+// last one counts.
+func TestVerifyReadsADuplicatedMember(t *testing.T) {
+	signer := newSigner(t, algEdDSA, testKID)
+	cfg := mustLoad(t, testConfigFile(signer.jwk()))
+	claims := mustJSON(testClaims("dup"))
+	header := []byte(`{"alg":"EdDSA","kid":"another","kid":"` + testKID + `","typ":"JWT"}`)
+	_, err := Verify(cfg, Request{Host: testHost, Credential: signer.signBytes(header, claims), Now: at(testNow)})
+	if !errors.Is(err, errBadSignature) {
+		t.Fatalf("Verify with a duplicated header member: %v, want %v", err, errBadSignature)
+	}
+	payload := append([]byte(`{"sub":"another",`), claims[1:]...)
+	token := signer.signBytes(mustJSON(signer.header()), payload)
+	got, err := Verify(cfg, Request{Host: testHost, Credential: token, Now: at(testNow)})
+	if err != nil {
+		t.Fatalf("Verify with a duplicated claim: %v", err)
+	}
+	if got.Subject != testSubject {
+		t.Fatalf("subject = %q, want the last one, %q", got.Subject, testSubject)
+	}
+}
+
+// TestVerifyUsesOnlyTheConfiguredKeys checks that a key, or a link to one,
+// carried in a token's own header is never used: the token is checked with
+// the configured key its kid names, and fails.
+func TestVerifyUsesOnlyTheConfiguredKeys(t *testing.T) {
+	signer := newSigner(t, algEdDSA, testKID)
+	cfg := mustLoad(t, testConfigFile(signer.jwk()))
+	forger := newSigner(t, algEdDSA, testKID)
+	header := forger.header()
+	header["jwk"] = forger.jwk()
+	header["jku"] = "https://forger.example/keys"
+	token := forger.sign(header, testClaims("forged"))
+	_, err := Verify(cfg, Request{Host: testHost, Credential: token, Now: at(testNow)})
+	if !errors.Is(err, errBadSignature) {
+		t.Fatalf("Verify of a token carrying its own key: %v, want %v", err, errBadSignature)
+	}
+}
