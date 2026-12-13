@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -41,7 +42,7 @@ func TestAProofHoldsOnlyOnItsConnection(t *testing.T) {
 		return cred
 	}
 	header := func(c Credential) http.Header {
-		return http.Header{"Proxy-Authorization": {c.Header()}}
+		return http.Header{ProxyAuthorization: {c.Header()}}
 	}
 	for _, transport := range []string{transportH3, transportH2} {
 		t.Run(transport, func(t *testing.T) {
@@ -64,9 +65,14 @@ func TestAProofHoldsOnlyOnItsConnection(t *testing.T) {
 				"ReplayedOnAnotherConnection": {other, header(cred), http.StatusForbidden},
 				"TamperedSignature":           {conn, header(tampered), http.StatusForbidden},
 				"BoundToAnotherHost":          {conn, header(present(conn, "other.example")), http.StatusForbidden},
-				"AnotherKey":                  {conn, header(swapped), http.StatusForbidden},
-				"NoCredential":                {conn, http.Header{}, http.StatusUnauthorized},
-				"Malformed": {conn, http.Header{"Proxy-Authorization": {"Concealed k=x"}},
+				"BoundToTheHostInAnotherCase": {conn, header(present(conn, strings.ToUpper(testHost))), http.StatusOK},
+				"InASecondField": {conn, http.Header{ProxyAuthorization: {"Basic Zm9vOmJhcg==", cred.Header()}},
+					http.StatusOK},
+				"TwoCredentials": {conn, http.Header{ProxyAuthorization: {cred.Header(), cred.Header()}},
+					http.StatusUnauthorized},
+				"AnotherKey":   {conn, header(swapped), http.StatusForbidden},
+				"NoCredential": {conn, http.Header{}, http.StatusUnauthorized},
+				"Malformed": {conn, http.Header{ProxyAuthorization: {"Concealed k=x"}},
 					http.StatusUnauthorized},
 			} {
 				if status, body := c.conn.do(t, c.header); status != c.status {
@@ -92,12 +98,14 @@ func TestOrigin(t *testing.T) {
 		port uint16
 		ok   bool
 	}{
-		testHost:            {testHost, 443, true},
-		testHost + ":8443":  {testHost, 8443, true},
-		"[fd00::1]:443":     {"[fd00::1]", 443, true},
-		"gateway.example:x": {"", 0, false},
-		":443":              {"", 0, false},
-		"":                  {"", 0, false},
+		testHost:               {testHost, 443, true},
+		testHost + ":8443":     {testHost, 8443, true},
+		"Gateway.EXAMPLE:8443": {"gateway.example", 8443, true},
+		"[FD00::1]":            {"[fd00::1]", 443, true},
+		"[fd00::1]:443":        {"[fd00::1]", 443, true},
+		"gateway.example:x":    {"", 0, false},
+		":443":                 {"", 0, false},
+		"":                     {"", 0, false},
 	} {
 		host, port, ok := origin(authority)
 		if host != want.host || port != want.port || ok != want.ok {

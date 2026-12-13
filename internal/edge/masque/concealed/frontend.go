@@ -28,6 +28,8 @@ const (
 	// requestScheme is every CONNECT-IP request's scheme.
 	requestScheme = "https"
 	defaultPort   = 443
+	// ProxyAuthorization is the request field a Concealed proof travels in.
+	ProxyAuthorization = "Proxy-Authorization"
 )
 
 // signedPrefix comes before the signature input in what a proof signs (RFC
@@ -45,13 +47,14 @@ type Presented struct {
 type presentedKey struct{}
 
 // Frontend is RFC 9729's frontend (section 6.1), for
-// connectip.Config.RequestContext. When the request's Proxy-Authorization
-// is a well-formed Concealed credential on a TLS 1.3 connection, it adds the
-// credential and its exporter output to the request's context, bound to the
-// request's :authority. Otherwise it returns the request's context.
+// connectip.Config.RequestContext. When exactly one of the request's
+// Proxy-Authorization fields is a well-formed Concealed credential, on a
+// TLS 1.3 connection, it adds the credential and its exporter output to the
+// request's context, bound to the request's :authority with its host in
+// lowercase. Otherwise it returns the request's context.
 func Frontend(r *http.Request) context.Context {
 	ctx := r.Context()
-	c, ok := Parse(r.Header.Get("Proxy-Authorization"))
+	c, ok := oneCredential(r.Header.Values(ProxyAuthorization))
 	if !ok {
 		return ctx
 	}
@@ -64,6 +67,21 @@ func Frontend(r *http.Request) context.Context {
 		return ctx
 	}
 	return WithPresented(ctx, &Presented{Credential: c, Exporter: out})
+}
+
+// oneCredential returns the one Concealed credential among values, a
+// request's Proxy-Authorization fields. None, or more than one, is no
+// credential: which one would count is ambiguous.
+func oneCredential(values []string) (Credential, bool) {
+	var found Credential
+	n := 0
+	for _, value := range values {
+		if c, ok := Parse(value); ok {
+			found = c
+			n++
+		}
+	}
+	return found, n == 1
 }
 
 // WithPresented puts a credential and its exporter output in a context, as
@@ -140,8 +158,10 @@ func signedDigest(out []byte) []byte {
 	return sum[:]
 }
 
-// origin splits a request's :authority into its host, as a URI writes it,
-// and its port, which defaults to 443.
+// origin splits a request's :authority into its host, as a URI writes it, in
+// lowercase, and its port, which defaults to 443. URI hosts are
+// case-insensitive (RFC 3986, section 3.2.2), and RFC 9729's Host is a URI
+// host, so a client and a frontend always bind to the same one.
 func origin(authority string) (string, uint16, bool) {
 	if authority == "" {
 		return "", 0, false
@@ -149,7 +169,7 @@ func origin(authority string) (string, uint16, bool) {
 	host, port, err := net.SplitHostPort(authority)
 	if err != nil {
 		// No port.
-		return authority, defaultPort, true
+		return strings.ToLower(authority), defaultPort, true
 	}
 	n, err := strconv.ParseUint(port, 10, 16)
 	if err != nil || host == "" {
@@ -158,5 +178,5 @@ func origin(authority string) (string, uint16, bool) {
 	if strings.Contains(host, ":") {
 		host = "[" + host + "]" // an IPv6 literal, as a URI's host writes it
 	}
-	return host, uint16(n), true
+	return strings.ToLower(host), uint16(n), true
 }

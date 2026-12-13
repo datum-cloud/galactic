@@ -6,6 +6,7 @@ package concealed
 
 import (
 	"bytes"
+	"encoding/base64"
 	"reflect"
 	"strings"
 	"testing"
@@ -47,7 +48,12 @@ func TestACredentialRoundTrips(t *testing.T) {
 
 func TestParseRefusesMalformedCredentials(t *testing.T) {
 	good := testCredential().Header()
+	keyID := "k=" + base64.RawURLEncoding.EncodeToString(testCredential().KeyID)
 	for name, value := range map[string]string{
+		"NonZeroPaddingBits":  strings.Replace(good, keyID, "k=AB", 1),
+		"QuotedByteSequence":  strings.Replace(good, keyID, `k="`+keyID[2:]+`"`, 1),
+		"QuoteInRealm":        good + `, realm="a\"b"`,
+		"BackslashInRealm":    good + `, realm="a\\b"`,
 		"AnotherScheme":       strings.Replace(good, "Concealed", "Bearer", 1),
 		"Empty":               "",
 		"MissingParameter":    strings.Replace(good, ", s=1027", "", 1),

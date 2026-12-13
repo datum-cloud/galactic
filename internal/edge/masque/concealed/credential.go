@@ -35,7 +35,8 @@ func (c Credential) Binding(scheme, host string, port uint16) Binding {
 		Host: host, Port: port, Realm: c.Realm}
 }
 
-// Header returns c as an Authorization or Proxy-Authorization value.
+// Header returns c as an Authorization or Proxy-Authorization value. Its
+// realm, if any, must hold no quote, backslash or comma, which Parse refuses.
 func (c Credential) Header() string {
 	enc := base64.RawURLEncoding.EncodeToString
 	h := Scheme + " k=" + enc(c.KeyID) + ", a=" + enc(c.PublicKey) + ", p=" + enc(c.Proof) +
@@ -49,7 +50,9 @@ func (c Credential) Header() string {
 // Parse reads a Concealed credential from an Authorization or
 // Proxy-Authorization value. It reports false unless every required
 // parameter is present once and well formed (RFC 9729, section 6.1: the
-// field is then ignored). A realm containing a comma is not supported.
+// field is then ignored). Byte sequences are base64url without quotes or
+// padding, so a quoted value is malformed (section 4). A realm holding a
+// quote, backslash or comma is not supported.
 func Parse(value string) (Credential, bool) {
 	scheme, params, _ := strings.Cut(strings.TrimSpace(value), " ")
 	if !strings.EqualFold(scheme, Scheme) {
@@ -85,6 +88,9 @@ func Parse(value string) (Credential, bool) {
 			return Credential{}, false
 		}
 		c.Realm = realm[1 : len(realm)-1]
+		if strings.ContainsAny(c.Realm, `"\,`) {
+			return Credential{}, false
+		}
 	}
 	return c, true
 }
@@ -95,7 +101,7 @@ func byteSequence(value string) ([]byte, bool) {
 	if value == "" || strings.TrimLeft(value, base64URLAlphabet) != "" {
 		return nil, false
 	}
-	b, err := base64.RawURLEncoding.DecodeString(value)
+	b, err := base64.RawURLEncoding.Strict().DecodeString(value)
 	return b, err == nil
 }
 
