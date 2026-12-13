@@ -4,7 +4,12 @@
 
 package controller
 
-import "testing"
+import (
+	"context"
+	"testing"
+
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+)
 
 // TestReportsLocalDelivery covers the status.localDelivery every status write
 // of the gateway carries: what LocalDelivery answers now, never while the
@@ -39,5 +44,34 @@ func TestReportsLocalDelivery(t *testing.T) {
 	attached = true
 	if !r.reportsLocalDelivery() {
 		t.Error("did not report local delivery once usid_ingress was attached")
+	}
+}
+
+// TestReconcileWritesLocalDelivery: a reconcile writes status.localDelivery
+// from what LocalDelivery answers, and a later pass clears it once the
+// answer turns false.
+func TestReconcileWritesLocalDelivery(t *testing.T) {
+	c, _, r := reconcileHealthGateway(t, true, healthFixtureObjects()...)
+	delivers := true
+	r.LocalDelivery = func() bool { return delivers }
+
+	read := func() bool {
+		t.Helper()
+		gw := &bgpv1alpha1.NetworkGateway{}
+		if err := c.Get(context.Background(), testRuleKey(testNodeGWA), gw); err != nil {
+			t.Fatal(err)
+		}
+		return gw.Status.LocalDelivery
+	}
+
+	runGatewayPass(t, r)
+	if !read() {
+		t.Error("status.localDelivery is false while LocalDelivery reports true")
+	}
+
+	delivers = false
+	runGatewayPass(t, r)
+	if read() {
+		t.Error("status.localDelivery is true while LocalDelivery reports false")
 	}
 }
