@@ -27,18 +27,18 @@ const MaxConfigBytes = 1 << 20
 // revocation, so a configuration that allows longer is refused.
 const maxIssuerLifetime = 24 * 60 * 60
 
-// reservedClaims are the claims Verify checks on their own, which an issuer
-// can't also require, as the issuer API refuses them.
+// reservedClaims are the registered claims a token is checked against on
+// their own, which an issuer can't also require, as the issuer API refuses
+// them.
 var reservedClaims = map[string]bool{"iss": true, "aud": true, "exp": true, "nbf": true, "iat": true, "jti": true}
 
 // Config is one network's admission configuration. Only LoadConfig builds a
-// usable Config, and Verify refuses every credential against any other.
+// usable Config.
 type Config struct {
 	// Network names the network the configuration admits to.
 	Network NetworkRef
 	// Audiences are the values a token may carry in "aud": one for each
 	// endpoint the network is served on, each naming that endpoint's host.
-	// Verify accepts only those on the host a request was sent to.
 	Audiences []string
 	// Revision increases with each change the renderer makes.
 	Revision int64
@@ -186,7 +186,7 @@ func LoadConfig(data []byte) (*Config, error) {
 
 // loadAudiences checks a configuration's audiences, one and a list together,
 // and returns them with each one's host. Each must be an https URL with a
-// host, since Verify matches it to the host a request was sent to.
+// host, since a token counts only on the host its audience names.
 func loadAudiences(one string, list []string) ([]string, []string, error) {
 	var audiences, hosts []string
 	if one != "" {
