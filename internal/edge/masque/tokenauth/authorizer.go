@@ -183,14 +183,22 @@ func New(networks []Network, opts Options) (*Authorizer, error) {
 
 // SetNetwork adds a network, or updates one already added. A network whose
 // pool prefix changes gets a new pool: its sessions keep their /96s until
-// they end, and those /96s are not handed out again.
+// they end, and those /96s are not handed out again. A VPC re-created under
+// the same name, with another UID, is another network: the earlier one is
+// removed, with its configuration and sessions, and the new one admits
+// nothing until SetConfig gives it its own configuration.
 func (a *Authorizer) SetNetwork(n Network) error {
 	if err := n.validate(); err != nil {
 		return fmt.Errorf("set network %q: %w", n.VPC, err)
 	}
+	now := a.now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	existing, ok := a.networks[n.VPC]
+	if ok && existing.VPCUID != n.VPCUID {
+		a.removeNetwork(n.VPC, existing, now)
+		existing, ok = nil, false
+	}
 	if ok && existing.Pool == n.Pool {
 		existing.Network = n
 		return nil
@@ -218,10 +226,14 @@ func (a *Authorizer) RemoveNetwork(vpc string) {
 	now := a.now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	n, ok := a.networks[vpc]
-	if !ok {
-		return
+	if n, ok := a.networks[vpc]; ok {
+		a.removeNetwork(vpc, n, now)
 	}
+}
+
+// removeNetwork removes network n, which vpc names, and retires its
+// sessions. The caller holds a.mu.
+func (a *Authorizer) removeNetwork(vpc string, n *network, now time.Time) {
 	delete(a.networks, vpc)
 	// The network's /96s wait out a quarantine in case it is added again, so
 	// a session still ending never shares its /96 with a new one.
@@ -258,6 +270,9 @@ func (a *Authorizer) SetConfig(cfg *workloadidentity.Config) error {
 	if cfg == nil {
 		return errors.New("set configuration: it is nil")
 	}
+	if cfg.Network.UID == "" {
+		return errors.New("set configuration: it names no network UID")
+	}
 	vpc := cfg.Network.Namespace + "/" + cfg.Network.Name
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -265,7 +280,7 @@ func (a *Authorizer) SetConfig(cfg *workloadidentity.Config) error {
 	if !ok {
 		return fmt.Errorf("set configuration: network %q admits no workloads by identity", vpc)
 	}
-	if cfg.Network.UID != "" && cfg.Network.UID != n.VPCUID {
+	if cfg.Network.UID != n.VPCUID {
 		return fmt.Errorf("set configuration: network %q has UID %s, not %s", vpc, n.VPCUID, cfg.Network.UID)
 	}
 	n.cfg = cfg
@@ -310,8 +325,9 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 	n, ok := a.networks[vpc]
 	synced := a.synced
 	var cfg *workloadidentity.Config
+	var vpcUID string
 	if ok {
-		cfg = n.cfg
+		cfg, vpcUID = n.cfg, n.VPCUID
 	}
 	a.mu.Unlock()
 	switch {
@@ -319,6 +335,11 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 		return masque.Grant{}, retryable(errors.New("the networks are not known yet"))
 	case !ok:
 		return masque.Grant{}, fmt.Errorf("%w: VPC %q admits no workloads by identity", connectip.ErrForbidden, vpc)
+	}
+	// SetNetwork and SetConfig keep a network's configuration its own; never
+	// admit by one that names another incarnation of the VPC.
+	if cfg != nil && cfg.Network.UID != vpcUID {
+		cfg = nil
 	}
 	host := connectip.RequestHostFromContext(ctx)
 	// With several endpoints, the host is what tells their audiences apart:
@@ -340,9 +361,14 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if current, ok := a.networks[vpc]; !ok || current != n {
+	// The token was checked against this incarnation of the VPC; a VPC
+	// re-created meanwhile is another network. A pool that changed meanwhile
+	// is fine: the network as it is now grants the session.
+	current, ok := a.networks[vpc]
+	if !ok || current.VPCUID != vpcUID {
 		return masque.Grant{}, retryable(fmt.Errorf("VPC %q changed during admission", vpc))
 	}
+	n = current
 	if n.lapsed(now, a.maxSkew) {
 		// Its pool may yet be renewed.
 		return masque.Grant{}, retryable(fmt.Errorf("the pool of VPC %q has lapsed", vpc))

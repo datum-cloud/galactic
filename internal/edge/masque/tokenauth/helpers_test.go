@@ -164,3 +164,30 @@ const testHost = "gateway.example"
 func hostContext() context.Context {
 	return connectip.WithRequestHost(context.Background(), testHost)
 }
+
+// configFor returns the fixture's configuration for the VPC incarnation with
+// UID uid, at revision.
+func (f *fixture) configFor(uid string, revision int) *workloadidentity.Config {
+	f.t.Helper()
+	var file map[string]any
+	if err := json.Unmarshal(f.configJSON(f.now.Add(-time.Minute), true, testRoute), &file); err != nil {
+		f.t.Fatal(err)
+	}
+	file["network"].(map[string]any)["uid"] = uid
+	file["revision"] = revision
+	data, err := json.Marshal(file)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	cfg, err := workloadidentity.LoadConfig(data)
+	if err != nil {
+		f.t.Fatalf("LoadConfig: %v", err)
+	}
+	return cfg
+}
+
+// A VPC re-created under testVPC's name, and its pool's EdgeService.
+const (
+	testRecreatedVPCUID     = "vpc-uid-2"
+	testRecreatedServiceUID = "service-uid-2"
+)

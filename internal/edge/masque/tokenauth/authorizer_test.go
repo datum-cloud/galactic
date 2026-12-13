@@ -8,9 +8,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -363,12 +366,113 @@ func TestRefreshEndsTheSessionsOfARecreatedNetwork(t *testing.T) {
 		t.Fatalf("Authorize: %v", err)
 	}
 	recreated := testNetwork()
-	recreated.Service.UID = "service-uid-2"
+	recreated.Service.UID = testRecreatedServiceUID
 	if err := f.a.SetNetwork(recreated); err != nil {
 		t.Fatalf("SetNetwork: %v", err)
 	}
 	if _, err := f.a.Refresh(hostContext(), g); !errors.Is(err, connectip.ErrForbidden) {
 		t.Fatalf("Refresh after the EdgeService was re-created: %v, want forbidden", err)
+	}
+}
+
+// TestARecreatedVPCAdmitsNothingUntilItsOwnConfigurationArrives checks that a
+// VPC deleted and re-created under the same name never inherits its
+// predecessor's configuration or sessions.
+func TestARecreatedVPCAdmitsNothingUntilItsOwnConfigurationArrives(t *testing.T) {
+	f := newFixture(t)
+	before, err := f.a.Authorize(hostContext(), f.token("before"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	recreated := testNetwork()
+	recreated.VPCUID, recreated.Service.UID = testRecreatedVPCUID, testRecreatedServiceUID
+	if err := f.a.SetNetwork(recreated); err != nil {
+		t.Fatalf("SetNetwork: %v", err)
+	}
+	if _, err := f.a.Refresh(hostContext(), before); err == nil {
+		t.Fatal("the earlier VPC's session was refreshed after the VPC was re-created")
+	}
+	_, err = f.a.Authorize(hostContext(), f.token("early"), testVPC)
+	_, retry := errors.AsType[*connectip.RetryAfterError](err)
+	if !retry || !strings.Contains(err.Error(), reasonNoConfig) {
+		t.Fatalf("Authorize before the new VPC's configuration: %v, want retryable %s", err, reasonNoConfig)
+	}
+	if err := f.a.SetConfig(f.configFor(testVPCUID, 1)); err == nil {
+		t.Fatal("SetConfig accepted the earlier VPC's configuration for the re-created one")
+	}
+	if err := f.a.SetConfig(f.configFor(testRecreatedVPCUID, 2)); err != nil {
+		t.Fatalf("SetConfig of the new VPC's configuration: %v", err)
+	}
+	g, err := f.a.Authorize(hostContext(), f.token("after"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize with the new VPC's configuration: %v", err)
+	}
+	if g.VPCUID != testRecreatedVPCUID || g.Revision != 2 {
+		t.Fatalf("grant for VPC UID %s at revision %d, want %s at 2", g.VPCUID, g.Revision, testRecreatedVPCUID)
+	}
+}
+
+func TestSetConfigRefusesAConfigurationWithoutANetworkUID(t *testing.T) {
+	f := newFixture(t)
+	cfg := f.configFor(testVPCUID, 1)
+	cfg.Network.UID = ""
+	if err := f.a.SetConfig(cfg); err == nil {
+		t.Fatal("SetConfig accepted a configuration that names no network UID")
+	}
+}
+
+// TestAdmissionNeverMixesVPCIncarnations re-creates a VPC over and over while
+// requests are admitted: every grant pairs an incarnation with that
+// incarnation's own configuration.
+func TestAdmissionNeverMixesVPCIncarnations(t *testing.T) {
+	f := newFixture(t)
+	incarnations := []struct {
+		network  Network
+		revision int
+	}{{testNetwork(), 1}, {testNetwork(), 2}}
+	incarnations[1].network.VPCUID, incarnations[1].network.Service.UID = testRecreatedVPCUID, testRecreatedServiceUID
+	configs := []*workloadidentity.Config{
+		f.configFor(incarnations[0].network.VPCUID, 1), f.configFor(incarnations[1].network.VPCUID, 2),
+	}
+	for i := range incarnations {
+		incarnations[i].network.Pool = netip.MustParsePrefix("fd0d:1:0:1::/80")
+	}
+	done := make(chan struct{})
+	var admitted atomic.Int64
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Go(func() {
+			for i := 0; ; i++ {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				g, err := f.a.Authorize(hostContext(), f.token(fmt.Sprintf("w%d-%d", w, i)), testVPC)
+				if err != nil {
+					continue
+				}
+				admitted.Add(1)
+				want := map[string]int64{incarnations[0].network.VPCUID: 1, incarnations[1].network.VPCUID: 2}
+				if rev, ok := want[g.VPCUID]; !ok || g.Revision != rev {
+					t.Errorf("grant for VPC UID %s at revision %d mixes incarnations", g.VPCUID, g.Revision)
+				}
+			}
+		})
+	}
+	for i := range 400 {
+		k := i % 2
+		if err := f.a.SetNetwork(incarnations[k].network); err != nil {
+			t.Fatalf("SetNetwork: %v", err)
+		}
+		if err := f.a.SetConfig(configs[k]); err != nil {
+			t.Fatalf("SetConfig: %v", err)
+		}
+	}
+	close(done)
+	wg.Wait()
+	if admitted.Load() == 0 {
+		t.Fatal("no request was admitted while the VPC was re-created")
 	}
 }
 
