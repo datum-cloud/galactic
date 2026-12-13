@@ -30,6 +30,9 @@ type xdpMD struct {
 const (
 	vlanPub = 101
 	vlanFab = 202
+	// parentUplink is the shard's uplink: the VLANs' parent in the VLAN
+	// tests, the plain uplink in the others.
+	parentUplink = "up0"
 )
 
 var (
@@ -63,7 +66,7 @@ func vlanUplinks() (map[string]vlanLink, error) {
 			return nil, err
 		}
 	}
-	for _, pair := range [][2]string{{"up0", "up1"}, {"in0", "in1"}} {
+	for _, pair := range [][2]string{{parentUplink, "up1"}, {"in0", "in1"}} {
 		veth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: pair[0]}, PeerName: pair[1]}
 		if err := netlink.LinkAdd(veth); err != nil {
 			return nil, err
@@ -75,7 +78,7 @@ func vlanUplinks() (map[string]vlanLink, error) {
 			}
 		}
 	}
-	up0, err := netlink.LinkByName("up0")
+	up0, err := netlink.LinkByName(parentUplink)
 	if err != nil {
 		return nil, err
 	}
@@ -89,7 +92,7 @@ func vlanUplinks() (map[string]vlanLink, error) {
 		{vlanFab, netip.MustParseAddr("fd00:b::1"), vlanFabHop, vlanFabMAC, vlanTenant},
 	}
 	for _, s := range sides {
-		name := fmt.Sprintf("up0.%d", s.vid)
+		name := fmt.Sprintf(parentUplink+".%d", s.vid)
 		vlan := &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Name: name, ParentIndex: up0.Attrs().Index},
 			VlanId: s.vid, VlanProtocol: netlink.VLAN_PROTOCOL_8021Q}
 		if err := netlink.LinkAdd(vlan); err != nil {
@@ -102,7 +105,7 @@ func vlanUplinks() (map[string]vlanLink, error) {
 			return nil, err
 		}
 	}
-	pub, err := netlink.LinkByName(fmt.Sprintf("up0.%d", vlanPub))
+	pub, err := netlink.LinkByName(fmt.Sprintf(parentUplink+".%d", vlanPub))
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +115,7 @@ func vlanUplinks() (map[string]vlanLink, error) {
 	}
 
 	out := map[string]vlanLink{}
-	for _, name := range []string{"up0", "in0", fmt.Sprintf("up0.%d", vlanPub), fmt.Sprintf("up0.%d", vlanFab)} {
+	for _, name := range []string{parentUplink, "in0", fmt.Sprintf(parentUplink+".%d", vlanPub), fmt.Sprintf(parentUplink+".%d", vlanFab)} {
 		l, err := netlink.LinkByName(name)
 		if err != nil {
 			return nil, err
@@ -202,8 +205,8 @@ func TestNatIngress_TaggedUplinksPushTheirTag(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		up0 := links["up0"]
-		pub, fab := links[fmt.Sprintf("up0.%d", vlanPub)], links[fmt.Sprintf("up0.%d", vlanFab)]
+		up0 := links[parentUplink]
+		pub, fab := links[fmt.Sprintf(parentUplink+".%d", vlanPub)], links[fmt.Sprintf(parentUplink+".%d", vlanFab)]
 
 		objs := loadObjects(t)
 		populateProgArray(t, objs)
@@ -226,7 +229,7 @@ func TestNatIngress_TaggedUplinksPushTheirTag(t *testing.T) {
 }
 
 func vlanNAT66Outbound(t *testing.T, objs *NatObjects, links map[string]vlanLink) {
-	pub, fab := links[fmt.Sprintf("up0.%d", vlanPub)], links[fmt.Sprintf("up0.%d", vlanFab)]
+	pub, fab := links[fmt.Sprintf(parentUplink+".%d", vlanPub)], links[fmt.Sprintf(parentUplink+".%d", vlanFab)]
 	for _, tt := range []struct {
 		name    string
 		ingress int
@@ -234,7 +237,7 @@ func vlanNAT66Outbound(t *testing.T, objs *NatObjects, links map[string]vlanLink
 	}{
 		{"from the fabric VLAN", fab.index, xdpRedirect},
 		{"from another interface", links["in0"].index, xdpRedirect},
-		{"from the parent", links["up0"].index, xdpTx},
+		{"from the parent", links[parentUplink].index, xdpTx},
 	} {
 		ret, out, err := vlanRun(objs, vlanTenantPacket(t, vlanDest6, "nat66 outbound"), tt.ingress)
 		if err != nil || ret != tt.want {
