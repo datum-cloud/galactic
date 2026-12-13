@@ -6,6 +6,7 @@ package local
 
 import (
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 
@@ -139,11 +140,30 @@ func TestLocalShardRowRoot(t *testing.T) {
 		t.Fatal("two VPCs share a tenant SID")
 	}
 
+	// An attachment of the second VPC records no address: the pair cannot
+	// return its replies, so the VPC's row goes until it records one.
+	v1 := r.vpcs[1]
+	unaddressed := shardClaim(v1)
+	unaddressed.Destinations[0].Shard.Tenants = append(unaddressed.Destinations[0].Shard.Tenants,
+		module.ShardTenant{UID: "bare-metal", HostInterface: v1.tap})
+	st := r.reconcile(v1.vpc, []module.Claim{unaddressed})
+	if got := st[unaddressed.Key]["shard/s"]; got.Ready || got.Reason != workerv1alpha1.ReasonLocalShardIneligible ||
+		!strings.Contains(got.Message, "bare-metal") {
+		t.Fatalf("%s with an unaddressed attachment: %+v, want LocalShardIneligible naming it", v1.vpc, got)
+	}
+	if _, have, _ := shards.Get(v1.table); have {
+		t.Fatalf("%s keeps its row while an attachment records no address", v1.vpc)
+	}
+	r.reconcile(v1.vpc, []module.Claim{shardClaim(v1)})
+	if _, have, _ := shards.Get(v1.table); !have {
+		t.Fatalf("%s has no row once every attachment records an address", v1.vpc)
+	}
+
 	// NAT's program leaves the first VPC's pair: only that VPC's row goes.
-	v0, v1 := r.vpcs[0], r.vpcs[1]
+	v0 := r.vpcs[0]
 	nat0, _ := natEnd(v0)
 	r.in(r.node, func() error { return netlink.LinkSetXdpFdWithFlags(nat0, -1, xdpDrvMode) })
-	st := r.reconcile(v0.vpc, []module.Claim{shardClaim(v0)})
+	st = r.reconcile(v0.vpc, []module.Claim{shardClaim(v0)})
 	if got := shardState(st, v0); got.Ready || got.Reason != workerv1alpha1.ReasonHandoffHookMissing {
 		t.Fatalf("%s after NAT detaches: %+v, want HandoffHookMissing", v0.vpc, got)
 	}

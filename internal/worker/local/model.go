@@ -171,7 +171,8 @@ func desire(vpc string, claims []module.Claim) *model {
 			for _, d := range expandShards(c.Destinations) {
 				if d.Shard != nil {
 					if m.shard == nil {
-						m.shard = &shardWant{key: c.Key, sid: d.Shard.SID, pair: p.tenant}
+						m.shard = &shardWant{key: c.Key, sid: d.Shard.SID, pair: p.tenant,
+							unaddressed: unaddressedTenants(d.Shard.Tenants)}
 					}
 					continue
 				}
@@ -223,5 +224,19 @@ func expandShards(dests []module.Destination) []module.Destination {
 				Addresses: t.Addresses, HostInterface: t.HostInterface})
 		}
 	}
+	return out
+}
+
+// unaddressedTenants returns, sorted, the UIDs of the tenants that are
+// attached on this node but record no IPv6 address. A tenant not attached
+// yet has no flows to steer and is left out.
+func unaddressedTenants(tenants []module.ShardTenant) []string {
+	var out []string
+	for _, t := range tenants {
+		if t.HostInterface != "" && len(ipv6(t.Addresses)) == 0 {
+			out = append(out, t.UID)
+		}
+	}
+	sort.Strings(out)
 	return out
 }

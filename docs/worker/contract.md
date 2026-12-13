@@ -487,7 +487,12 @@ returns into it, unencapsulated; any other is encapsulated as before.
 The Local module writes the VPC's `egress_local_shard` row, keyed by its VRF
 table, only while the pair has carrier, runs Local's return programs, and runs
 the shard's program natively on the NAT end; the destination reports
-`LocalShardIneligible` until then. The row gates both egress modes:
+`LocalShardIneligible` until then. The pair returns replies only to the IPv6
+addresses the VPC's attachments record, so the row is also withheld while any
+attachment of the VPC on this node records none, such as one whose guest
+manages its own addressing. The destination then reports
+`LocalShardIneligible` naming those attachments, and every tenant of the VPC
+on this node keeps the remote shards. The row gates both egress modes:
 
 - **Hashed (D33, amending D28).** Each shard group carries a second snapshot,
   `egress_shard_local_groups`, in which a ready local shard is alive. Only for
