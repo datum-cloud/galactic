@@ -743,6 +743,58 @@ func TestWorkerReclaimsOrphanedVRF(t *testing.T) {
 	}
 }
 
+// TestWorkerReclaimsVPCAfterLastAttachment is #1749's acceptance: the last
+// attachment of a VPC whose scope Worker owns leaves the node, and once the
+// grace passes Worker's reclaim, through the real Kernel and gc.ReclaimVPC,
+// removes the VRF and the BGPVRFInstance. galactic-cni's vrf_table sweep then
+// finds no instance for the VPC's row and removes it.
+func TestWorkerReclaimsVPCAfterLastAttachment(t *testing.T) {
+	ctx := context.Background()
+	f := newHostFixture(t)
+	e := f.e
+	e.start()
+	e.mustOK(f.cniAdd(vpcA, "c1-"+vpcA, true))
+	e.w.HostChanged(vpcA)
+	e.idle()
+	if r := e.fenceOwner(vpcA); r.Owner != e.w.Owner() {
+		t.Fatalf("scope owner = %q, want this Worker", r.Owner)
+	}
+	argument := f.state(vpcA).argument // requires the vrf_table row
+
+	if !f.cniDel(vpcA, "c1-"+vpcA) {
+		t.Fatal("DEL of the tap's own container found it owned by another")
+	}
+	e.w.HostChanged(vpcA)
+	e.idle()
+	e.clock.Advance(time.Hour)
+	vrfGone := func() bool {
+		var gone bool
+		_ = f.netns.Do(func(ns.NetNS) error {
+			_, err := vrf.TableID(vpcA)
+			gone = errors.Is(err, vrf.ErrNotFound)
+			return nil
+		})
+		return gone
+	}
+	e.eventually("VPC A reclaimed", func() bool { return vrfGone() && f.instances(vpcA) == 0 })
+	e.idle()
+
+	f.in(func() error {
+		if res := gc.SweepEBPFVRFTable(ctx, f.k8s, hsNamespace, node, f.pinDir, gc.Unfenced); res.Errors != 0 {
+			return fmt.Errorf("vrf_table sweep = %+v", res)
+		}
+		return nil
+	})
+	block, err := f.node.Block()
+	e.mustOK(err)
+	reg, closer, err := usidmap.OpenPinnedRegistry(f.pinDir)
+	e.mustOK(err)
+	defer func() { _ = closer.Close() }()
+	if row, ok, err := reg.VRF.Get(block, argument); err != nil || ok {
+		t.Fatalf("vrf_table row of the reclaimed VPC = %+v (present %t, %v), want it gone", row, ok, err)
+	}
+}
+
 // TestAttachWithWorkerDown attaches a workload while no Worker runs, first on
 // a scope an earlier incarnation owned and then on one it left between Fence
 // and Adopt. Both ADDs succeed, the second once a Worker takes the scope

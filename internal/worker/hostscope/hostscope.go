@@ -24,8 +24,11 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	"go.datum.net/galactic/internal/crdnames"
 	"go.datum.net/galactic/internal/gc"
 	"go.datum.net/galactic/internal/nodevpc"
 	"go.datum.net/galactic/internal/plumbing/intf"
@@ -42,6 +45,11 @@ type Plan struct {
 	Links []string
 	// EdgeUsed is true when a Galactic Edge attachment uses the VPC.
 	EdgeUsed bool
+	// Leftover is true when the VRF is gone but the VPC's BGPVRFInstance on
+	// this node is not, as a reclaim that failed after removing the VRF
+	// leaves it. The instance keeps the VPC's vrf_table row, so it must be
+	// reclaimed rather than forgotten.
+	Leftover bool
 	// Ensure is true when the VPC has claims and some of its canonical state
 	// is missing or wrong.
 	Ensure bool
@@ -150,6 +158,16 @@ func (k *Kernel) Plan(ctx context.Context, vpc string, claimed bool) (Plan, erro
 			return p, fmt.Errorf("find VPCs edge attachments use: %w", err)
 		}
 		_, p.EdgeUsed = vpcs[vpc]
+	}
+	if !p.Present {
+		var inst bgpv1alpha1.BGPVRFInstance
+		key := client.ObjectKey{Namespace: k.Namespace, Name: crdnames.BGPVRFInstanceName(vpc, k.Node)}
+		switch err := k.K8s.Get(ctx, key, &inst); {
+		case err == nil:
+			p.Leftover = true
+		case !apierrors.IsNotFound(err):
+			return p, fmt.Errorf("read BGPVRFInstance %s: %w", key.Name, err)
+		}
 	}
 	if claimed {
 		ok, err := nodevpc.InPlace(ctx, k.cfg(), vpc)

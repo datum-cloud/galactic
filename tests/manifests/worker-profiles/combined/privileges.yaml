@@ -250,6 +250,7 @@ roles:
     - galactic.datumapis.com/vpcs:watch
   ClusterRole/galactic-worker:
     - authentication.k8s.io/tokenreviews:create
+    - discovery.k8s.io/endpointslices:list
     - galactic.datumapis.com/bgprouters:get
     - galactic.datumapis.com/bgprouters:list
     - galactic.datumapis.com/bgprouters:watch

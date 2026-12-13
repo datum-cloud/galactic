@@ -21,6 +21,13 @@ import (
 // EndpointSlices, edge attachments and links enslaved to the VRF. It deletes
 // under the VRF lock, so a link enslaved since collection keeps both. It
 // never takes the fence itself. BGPAdvertisements are left to RunGC.
+//
+// Both collections finish before anything is deleted, and the VRF goes
+// before its BGPVRFInstance, which is deleted only once no VRF of the VPC is
+// left. A reclaim that fails part way, such as on a list the caller may not
+// make, therefore never leaves a VRF without its instance: it leaves either
+// everything, or an instance whose VRF is gone, which the caller's next
+// reclaim removes.
 func ReclaimVPC(ctx context.Context, k8s client.Client, namespace, nodeName, vpc string, edge EdgeUsers) (
 	CleanupResult, error) {
 	var result CleanupResult
@@ -40,9 +47,6 @@ func ReclaimVPC(ctx context.Context, k8s client.Client, namespace, nodeName, vpc
 			instances = append(instances, o)
 		}
 	}
-	r := RemoveOrphanedCRDs(ctx, k8s, instances, held)
-	result.OrphanedCRDsRemoved, result.Errors = r.OrphanedCRDsRemoved, r.Errors
-
 	names, err := CollectOrphanedVRFs(ctx, k8s, namespace, nodeName, held)
 	if err != nil {
 		return result, fmt.Errorf("collect orphaned VRFs: %w", err)
@@ -53,10 +57,28 @@ func ReclaimVPC(ctx context.Context, k8s client.Client, namespace, nodeName, vpc
 			vrfs = append(vrfs, name)
 		}
 	}
-	r = RemoveOrphanedVRFs(ctx, vrfs, held)
-	result.OrphanedVRFsRemoved, result.Errors = r.OrphanedVRFsRemoved, result.Errors+r.Errors
+
+	r := RemoveOrphanedVRFs(ctx, vrfs, held)
+	result.OrphanedVRFsRemoved, result.Errors = r.OrphanedVRFsRemoved, r.Errors
 	if result.Errors > 0 {
-		return result, errors.New("reclaim VPC: some deletions failed")
+		return result, errors.New("reclaim VPC: some VRF deletions failed")
+	}
+	// A VRF still standing, one a link joined or an ingress sidecar claims,
+	// keeps the instance that carries its SID Argument.
+	standing, err := listVRFLinksFn()
+	if err != nil {
+		return result, fmt.Errorf("list VRF links: %w", err)
+	}
+	for _, l := range standing {
+		if v, ok := vpcFromVRFName(l.Name); ok && vpcInSet(want, v) {
+			return result, nil
+		}
+	}
+
+	r = RemoveOrphanedCRDs(ctx, k8s, instances, held)
+	result.OrphanedCRDsRemoved, result.Errors = r.OrphanedCRDsRemoved, r.Errors
+	if result.Errors > 0 {
+		return result, errors.New("reclaim VPC: some BGPVRFInstance deletions failed")
 	}
 	return result, nil
 }
