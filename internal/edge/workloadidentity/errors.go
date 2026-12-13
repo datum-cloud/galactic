@@ -10,8 +10,9 @@ import "net/http"
 // string and never holds token content, so it is safe to log and to return.
 type RefusalError struct {
 	// Status is the HTTP status to answer with: 401 for a bad credential,
-	// 403 when no rule grants it anything, and 503 when no decision can be
-	// made.
+	// 403 when no rule grants it anything, and 503 when it can't be admitted
+	// now: no decision can be made, or its token ID is held by a live
+	// session.
 	Status int
 	// Reason is a fixed, machine-readable reason.
 	Reason string
@@ -46,8 +47,8 @@ var (
 	errProofInvalid        = unauthorized("proof_invalid")
 	errNoDeviceCredentials = unauthorized("device_credentials_not_allowed")
 	errWrongType           = unauthorized("wrong_type")
-	errReused              = unauthorized("reused")
 	errNoMatchingRule      = RefusalError{Status: http.StatusForbidden, Reason: "no_matching_rule"}
+	errReused              = unavailable("reused")
 	errNoConfiguration     = unavailable("no_configuration")
 	errStaleConfiguration  = unavailable("stale_configuration")
 	errTooManySpentIDs     = unavailable("too_many_spent_token_ids")

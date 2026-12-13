@@ -6,6 +6,7 @@ package workloadidentity
 
 import (
 	"errors"
+	"net/http"
 	"testing"
 	"time"
 )
@@ -71,5 +72,21 @@ func TestSpentTokenIDsFreeALapsedID(t *testing.T) {
 	later := deadline.Add(Leeway + time.Second)
 	if err := spent.Spend(testIssuer, "a", later.Add(time.Minute), later); err != nil {
 		t.Fatalf("Spend of a lapsed ID: %v", err)
+	}
+}
+
+// TestAReusedTokenIDIsUnavailable checks that a token ID held by a live
+// session is refused as unavailable, not as a bad credential: the token is
+// valid, and is accepted again once the session ends.
+func TestAReusedTokenIDIsUnavailable(t *testing.T) {
+	spent := NewSpentTokenIDs(0)
+	now, deadline := at(testNow), at(testNow+290)
+	if err := spent.Spend(testIssuer, "a", deadline, now); err != nil {
+		t.Fatalf("first Spend: %v", err)
+	}
+	var refusal RefusalError
+	err := spent.Spend(testIssuer, "a", deadline, now)
+	if !errors.As(err, &refusal) || refusal.Status != http.StatusServiceUnavailable || refusal.Reason != "reused" {
+		t.Fatalf("second Spend = %v, want 503 reused", err)
 	}
 }
