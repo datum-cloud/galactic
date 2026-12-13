@@ -206,8 +206,10 @@ func (s *Source) configEvent(_ context.Context, ev watch.Event) {
 	s.applyConfig(cm)
 }
 
-// applyConfig loads a network's configuration. One that fails to load, or
-// whose name doesn't match its network, leaves the last good one in place.
+// applyConfig loads a network's configuration. One that fails to load, whose
+// name doesn't match its network, or that the Authorizer refuses for its pool,
+// leaves the last good one in place. A configuration whose pool hasn't been
+// seen yet waits for it, unchecked by the Authorizer until then.
 func (s *Source) applyConfig(cm *corev1.ConfigMap) {
 	if cm.Namespace != s.ConfigNamespace || cm.Labels[LabelKey] != LabelConfig {
 		s.dropConfig(cm.Name)
@@ -226,20 +228,24 @@ func (s *Source) applyConfig(cm *corev1.ConfigMap) {
 	vpc, uid := cfg.Network.Namespace+"/"+cfg.Network.Name, cfg.Network.UID
 	s.mu.Lock()
 	previous := s.configs[uid]
-	s.configUID[cm.Name] = uid
-	s.configs[uid] = cfg
 	pool, pooled := s.poolFor(uid)
-	s.mu.Unlock()
 	if !pooled {
 		// Its pool hasn't been seen yet; applyPool installs it then.
+		s.configUID[cm.Name], s.configs[uid] = uid, cfg
+	}
+	s.mu.Unlock()
+	if !pooled {
 		s.Log.Debug("workload identity: configuration waits for its pool", "vpc", vpc)
 		return
 	}
-	if err := s.Auth.SetConfig(cfg); err != nil || pool.VPC != vpc {
-		s.Log.Warn("workload identity: configuration refused: it names another network than its pool's",
-			"configMap", cm.Name, "vpc", vpc, "pool", pool.VPC, "error", err)
+	if err := s.Auth.SetConfig(cfg); err != nil {
+		s.Log.Warn("workload identity: configuration refused; the last good one stays", "configMap", cm.Name,
+			"vpc", vpc, "pool", pool.VPC, "error", err)
 		return
 	}
+	s.mu.Lock()
+	s.configUID[cm.Name], s.configs[uid] = uid, cfg
+	s.mu.Unlock()
 	if previous == nil || previous.Revision != cfg.Revision || !previous.RenderedAt.Equal(cfg.RenderedAt) {
 		s.Log.Info("workload identity: configuration loaded", "vpc", vpc, "revision", cfg.Revision,
 			"renderedAt", cfg.RenderedAt.Format(time.RFC3339))
@@ -362,7 +368,14 @@ func (s *Source) applyPool(ctx context.Context, es *galacticv1alpha1.EdgeService
 	s.mu.Unlock()
 	if cfg != nil {
 		if err := s.Auth.SetConfig(cfg); err != nil {
+			// One that waited for this pool, unchecked: forget it, so it is never
+			// installed later.
 			s.Log.Warn("workload identity: configuration refused", "vpc", vpc, "error", err)
+			s.mu.Lock()
+			if s.configs[n.VPCUID] == cfg {
+				delete(s.configs, n.VPCUID)
+			}
+			s.mu.Unlock()
 		}
 	}
 	// A renewed validUntil alone isn't news.
@@ -445,6 +458,8 @@ func (s *Source) dropPool(key string) {
 		}
 	}
 	if vpc != "" {
+		// A fabric identifier is read again when the pool comes back.
+		delete(s.vpcIDs, s.pools[vpc].VPCUID)
 		delete(s.holder, vpc)
 		delete(s.pools, vpc)
 	}

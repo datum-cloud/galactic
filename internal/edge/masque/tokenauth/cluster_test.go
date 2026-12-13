@@ -273,6 +273,72 @@ func TestAPoolThatFailsToApplyStaysRetryable(t *testing.T) {
 	})
 }
 
+// TestARefusedConfigurationNeverReturns replaces a network's configuration
+// with one its pool's network refuses, then removes the pool and adds it back:
+// the last good configuration is the one installed, never the refused one.
+func TestARefusedConfigurationNeverReturns(t *testing.T) {
+	f := newFixture(t)
+	auth, err := New(nil, Options{Now: func() time.Time { return f.now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := &Source{Client: fakeCluster(t), Auth: auth, Provider: testProvider, ConfigNamespace: testConfigNamespace,
+		Log: slog.Default()}
+	src.configs, src.configUID = map[string]*workloadidentity.Config{}, map[string]string{}
+	src.holder, src.pools, src.vpcIDs = map[string]string{}, map[string]Network{}, map[string]string{}
+	configMap := func(revision int, network string) *corev1.ConfigMap {
+		var content map[string]any
+		if err := json.Unmarshal(f.configJSON(testNow.Add(-time.Minute), true, testRoute), &content); err != nil {
+			t.Fatal(err)
+		}
+		content["revision"] = revision
+		content["network"].(map[string]any)["name"] = network
+		return &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: testConfigNamespace, Name: ConfigMapName(testVPCUID),
+				Labels: map[string]string{LabelKey: LabelConfig},
+			},
+			Data: map[string]string{ConfigKey: string(mustMarshal(t, content))},
+		}
+	}
+	pool := &galacticv1alpha1.EdgeService{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: testNamespace, Name: testPoolName, UID: testServiceUID,
+			Labels: map[string]string{LabelKey: LabelPool},
+		},
+		Spec: galacticv1alpha1.EdgeServiceSpec{
+			ProviderRef: galacticv1alpha1.EdgeProviderReference{Name: testProvider},
+			VPCRef:      galacticv1alpha1.EdgeVPCReference{Name: testVPCName, UID: testVPCUID},
+			Prefixes:    []string{testPool},
+		},
+		Status: admitted(metav1.ConditionTrue),
+	}
+	ctx := hostContext()
+	revision := func(id string) int64 {
+		t.Helper()
+		g, err := auth.Authorize(ctx, f.token(id), testVPC)
+		if err != nil {
+			t.Fatalf("Authorize %s: %v", id, err)
+		}
+		return g.Revision
+	}
+	src.applyPool(ctx, pool)
+	src.applyConfig(configMap(1, testVPCName))
+	if got := revision("good"); got != 1 {
+		t.Fatalf("revision %d, want 1", got)
+	}
+	// The same VPC UID, but another network's name: the Authorizer refuses it.
+	src.applyConfig(configMap(2, "another-network"))
+	if got := revision("after-refused"); got != 1 {
+		t.Fatalf("revision %d after a refused configuration, want the last good one, 1", got)
+	}
+	src.dropPool(testNamespace + "/" + testPoolName)
+	src.applyPool(ctx, pool)
+	if got := revision("re-added"); got != 1 {
+		t.Fatalf("revision %d once the pool is back, want the last good one, 1", got)
+	}
+}
+
 // TestThePoolBundleMakesANetwork reads the EdgeService that
 // config/masque/workload-identity-pool ships, fills in its placeholders as an
 // overlay does, and admits a token through the network it makes.

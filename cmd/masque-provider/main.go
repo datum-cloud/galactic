@@ -72,7 +72,6 @@ type options struct {
 	retireGrace                            time.Duration
 	certificateNamespace                   string
 	workloadIdentity                       bool
-	workloadIdentityNamespace              string
 }
 
 func newRootCommand() *cobra.Command {
@@ -136,8 +135,6 @@ func newRootCommandOptions() (*cobra.Command, *options) {
 	f.BoolVar(&o.workloadIdentity, "workload-identity", false,
 		"Also admit workloads by their own identity token, against each network's configuration and pool "+
 			"(internal/edge/masque/tokenauth); other credentials still go to the grant authority")
-	f.StringVar(&o.workloadIdentityNamespace, "workload-identity-namespace", tokenauth.DefaultConfigNamespace,
-		"Namespace of the networks' workload identity configurations, with --workload-identity")
 	return cmd, o
 }
 
@@ -252,8 +249,7 @@ func workloadIdentity(ctx context.Context, o *options) (*tokenauth.Authorizer, e
 	if err != nil {
 		return nil, err
 	}
-	src := &tokenauth.Source{Client: c, Auth: auth, Provider: o.provider, ConfigNamespace: o.workloadIdentityNamespace,
-		Log: slog.Default()}
+	src := &tokenauth.Source{Client: c, Auth: auth, Provider: o.provider, Log: slog.Default()}
 	go src.Run(ctx)
 	return auth, nil
 }
