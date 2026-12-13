@@ -98,10 +98,10 @@ func newLocalNet(t *testing.T) *localNet {
 	})
 
 	setLinkUp(t, "lo")
-	if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "up0"}}); err != nil {
+	if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: parentUplink}}); err != nil {
 		t.Fatalf("add up0: %v", err)
 	}
-	up0 := setLinkUp(t, "up0")
+	up0 := setLinkUp(t, parentUplink)
 	addLinkAddr(t, up0, netip.MustParseAddr("2001:db8:ff::2"), 64)
 	addLinkAddr(t, up0, netip.MustParseAddr("10.99.0.2"), 24)
 	gw6 := netip.MustParseAddr("fe80::1")
