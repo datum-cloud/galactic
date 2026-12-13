@@ -170,10 +170,10 @@ func TestDesireRecordsUnaddressedShardTenants(t *testing.T) {
 	key := module.ClaimKey{Node: "n", VPC: "vpc1", AttachmentUID: "uid-shard"}
 	claim := func(tenants ...module.ShardTenant) []module.Claim {
 		return []module.Claim{{Key: key, Handoff: workerv1alpha1.Handoff_HANDOFF_VETH_PAIR,
-			Destinations: []module.Destination{{ID: "shard/s", Shard: &module.ShardTarget{Name: "s",
+			Destinations: []module.Destination{{ID: "shard/unaddressed", Shard: &module.ShardTarget{Name: "s",
 				SID: netip.MustParseAddr("2001:db8:9::"), Tenants: tenants}}}}}
 	}
-	addressed := module.ShardTenant{UID: "pod", HostInterface: "hostA",
+	addressed := module.ShardTenant{UID: "addressed", HostInterface: "hostA",
 		Addresses: []netip.Addr{netip.MustParseAddr("fd20::1")}}
 
 	m := desire("vpc1", claim(addressed))

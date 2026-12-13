@@ -147,7 +147,7 @@ func TestLocalShardRowRoot(t *testing.T) {
 	unaddressed.Destinations[0].Shard.Tenants = append(unaddressed.Destinations[0].Shard.Tenants,
 		module.ShardTenant{UID: "bare-metal", HostInterface: v1.tap})
 	st := r.reconcile(v1.vpc, []module.Claim{unaddressed})
-	if got := st[unaddressed.Key]["shard/s"]; got.Ready || got.Reason != workerv1alpha1.ReasonLocalShardIneligible ||
+	if got := shardState(st, v1); got.Ready || got.Reason != workerv1alpha1.ReasonLocalShardIneligible ||
 		!strings.Contains(got.Message, "bare-metal") {
 		t.Fatalf("%s with an unaddressed attachment: %+v, want LocalShardIneligible naming it", v1.vpc, got)
 	}

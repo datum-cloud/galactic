@@ -14,6 +14,12 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/edgepreflight"
 )
 
+const (
+	gateUplink  = "up0"
+	gateUplink2 = "up1"
+	gateVLAN    = "up0.100"
+)
+
 // fakeGate is a gate over fixed uplinks, redirect targets and support.
 func fakeGate(uplinks []string, targets map[string]string, accepts map[string]bool,
 	unknown map[string]bool) *egressXmitGate {
@@ -41,19 +47,19 @@ func TestEgressXmitGate(t *testing.T) {
 		blocked string
 	}{
 		{name: "every uplink accepts",
-			gate: fakeGate([]string{"eth0", "eth1"}, nil, map[string]bool{"eth0": true, "eth1": true}, nil)},
+			gate: fakeGate([]string{gateUplink, gateUplink2}, nil, map[string]bool{gateUplink: true, gateUplink2: true}, nil)},
 		{name: "a veth whose peer has no NAPI",
-			gate:    fakeGate([]string{"eth0", "eth1"}, nil, map[string]bool{"eth0": true}, nil),
-			blocked: "uplink eth1 does not accept"},
+			gate:    fakeGate([]string{gateUplink, gateUplink2}, nil, map[string]bool{gateUplink: true}, nil),
+			blocked: "uplink " + gateUplink2 + " does not accept"},
 		{name: "a VLAN uplink is judged by its lower device",
-			gate: fakeGate([]string{"vlan100"}, map[string]string{"vlan100": "eth0"},
-				map[string]bool{"eth0": false, "vlan100": true}, nil),
-			blocked: "uplink vlan100's lower device eth0 does not accept"},
+			gate: fakeGate([]string{gateVLAN}, map[string]string{gateVLAN: gateUplink},
+				map[string]bool{gateUplink: false, gateVLAN: true}, nil),
+			blocked: "uplink " + gateVLAN + "'s lower device " + gateUplink + " does not accept"},
 		{name: "a VLAN uplink whose lower device accepts",
-			gate: fakeGate([]string{"vlan100"}, map[string]string{"vlan100": "eth0"},
-				map[string]bool{"eth0": true}, nil)},
+			gate: fakeGate([]string{gateVLAN}, map[string]string{gateVLAN: gateUplink},
+				map[string]bool{gateUplink: true}, nil)},
 		{name: "features the kernel cannot report do not block",
-			gate: fakeGate([]string{"eth0"}, nil, nil, map[string]bool{"eth0": true})},
+			gate: fakeGate([]string{gateUplink}, nil, nil, map[string]bool{gateUplink: true})},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got := tt.gate.blocked()
@@ -85,7 +91,7 @@ func TestNATWorker_EgressBlockedReleasesClaims(t *testing.T) {
 		t.Fatalf("readiness = %+v, want ready before the uplink check fails", r)
 	}
 
-	blocked = "uplink eth1 does not accept native XDP redirects"
+	blocked = "uplink " + gateUplink2 + " does not accept native XDP redirects"
 	w.reconcile(context.Background(), claims)
 	if len(claims.released) != 1 || claims.released[0].GetVpc() != vpcA {
 		t.Fatalf("released %v, want vpcA's claim", claims.released)
