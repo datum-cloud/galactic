@@ -97,6 +97,8 @@ func TestLoadConfigRefusesUnusableKeys(t *testing.T) {
 	modulus2047 := append([]byte{0x40}, bytes.Repeat([]byte{0x01}, 255)...)
 	// A 2048-bit modulus, for the exponent cases.
 	modulus := append([]byte{0x80}, bytes.Repeat([]byte{0x01}, 255)...)
+	// The same, made even.
+	evenModulus := append(append([]byte{0x80}, bytes.Repeat([]byte{0x01}, 254)...), 0x00)
 	// An 8193-bit modulus: 1025 bytes, the first holding one bit.
 	longModulus := bytes.Repeat([]byte{0x01}, 1025)
 	rsaKey := func(n, e []byte) map[string]any {
@@ -125,6 +127,7 @@ func TestLoadConfigRefusesUnusableKeys(t *testing.T) {
 		"RSAOf2040Bits":       {rsaKey(shortModulus, []byte{1, 0, 1})},
 		"RSAOf2047Bits":       {rsaKey(modulus2047, []byte{1, 0, 1})},
 		"RSAOf8193Bits":       {rsaKey(longModulus, []byte{1, 0, 1})},
+		"AnEvenRSAModulus":    {rsaKey(evenModulus, []byte{1, 0, 1})},
 		"AnEvenRSAExponent":   {rsaKey(modulus, []byte{1, 0, 0})},
 		"AnRSAExponentOf1":    {rsaKey(modulus, []byte{1})},
 		"A32BitRSAExponent":   {rsaKey(modulus, []byte{0x80, 0, 0, 1})},

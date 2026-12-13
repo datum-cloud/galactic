@@ -161,8 +161,10 @@ func parseKey(data json.RawMessage) (verifyingKey, error) {
 }
 
 // rsaPublicKey builds an RSA key from its "n" and "e" members, which are
-// unpadded base64url when present: a modulus of minRSABits to maxRSABits
-// bits, and an odd exponent of at least 3 that fits in 31 bits.
+// unpadded base64url when present: an odd modulus of minRSABits to
+// maxRSABits bits, and an odd exponent of at least 3 that fits in 31 bits.
+// crypto/rsa refuses an even modulus when it verifies, so such a key could
+// never verify a token.
 func rsaPublicKey(members map[string]json.RawMessage) (*rsa.PublicKey, error) {
 	encodedN, hasN, err := stringMember(members, memberModulus)
 	if err != nil || !hasN {
@@ -183,6 +185,9 @@ func rsaPublicKey(members map[string]json.RawMessage) (*rsa.PublicKey, error) {
 	n := new(big.Int).SetBytes(nBytes)
 	if bits := n.BitLen(); bits < minRSABits || bits > maxRSABits {
 		return nil, fmt.Errorf("an RSA key must have %d to %d bits", minRSABits, maxRSABits)
+	}
+	if n.Bit(0) == 0 {
+		return nil, errors.New("an RSA key's modulus must be odd")
 	}
 	e := new(big.Int).SetBytes(eBytes)
 	if e.BitLen() > 31 || e.Cmp(big.NewInt(3)) < 0 || e.Bit(0) == 0 {
