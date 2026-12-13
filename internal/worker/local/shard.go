@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/cilium/ebpf"
 
@@ -46,6 +47,20 @@ type shardWant struct {
 	sid netip.Addr
 	// pair is the tenant end of the claim's pair.
 	pair string
+	// unaddressed are the UIDs of the shard's attached tenants that record
+	// no IPv6 address. The pair returns replies only to recorded addresses,
+	// so while any exists the VPC keeps its remote shards.
+	unaddressed []string
+}
+
+// ineligible returns why the VPC's tenants cannot take the shard although
+// its pair may be serving, or "" when nothing beyond the pair stops them.
+func (s *shardWant) ineligible() string {
+	if len(s.unaddressed) == 0 {
+		return ""
+	}
+	return "attachments " + strings.Join(s.unaddressed, ", ") + " record no IPv6 address the pair can " +
+		"return replies to; the VPC's tenants on this node keep the remote shards"
 }
 
 // pairServing returns why the pair p cannot carry a VPC's flows to its NAT
@@ -106,7 +121,7 @@ func (p *pass) ensureLocalShard() error {
 	cur, have := rows[p.table]
 	var want *LocalShardRow
 	if s := p.m.shard; s != nil {
-		if pr, ok := p.pairs[s.pair]; ok && p.k.pairServing(pr) == "" {
+		if pr, ok := p.pairs[s.pair]; ok && s.ineligible() == "" && p.k.pairServing(pr) == "" {
 			want = &LocalShardRow{ShardSID: s.sid, PairIfindex: uint32(pr.tenant.Attrs().Index)}
 		}
 	}
@@ -144,6 +159,10 @@ func (k *Kernel) shardCheck(ck *check, table uint32, m *model, c module.Claim, d
 	if m.shard == nil || m.shard.key != c.Key {
 		ck.unprogrammed(workerv1alpha1.ReasonProgrammingFailed,
 			"another claim's pair serves the VPC's Local shard")
+		return
+	}
+	if msg := m.shard.ineligible(); msg != "" {
+		ck.notReady(true, false, workerv1alpha1.ReasonLocalShardIneligible, msg)
 		return
 	}
 	row, have, err := k.Shards.Get(table)
