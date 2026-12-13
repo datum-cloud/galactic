@@ -115,7 +115,8 @@ func vlanUplinks() (map[string]vlanLink, error) {
 	}
 
 	out := map[string]vlanLink{}
-	for _, name := range []string{parentUplink, "in0", fmt.Sprintf(parentUplink+".%d", vlanPub), fmt.Sprintf(parentUplink+".%d", vlanFab)} {
+	for _, name := range []string{parentUplink, "in0",
+		fmt.Sprintf("%s.%d", parentUplink, vlanPub), fmt.Sprintf("%s.%d", parentUplink, vlanFab)} {
 		l, err := netlink.LinkByName(name)
 		if err != nil {
 			return nil, err
