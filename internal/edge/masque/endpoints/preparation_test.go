@@ -920,6 +920,18 @@ func TestPrepareFailsOnRevocationOfSynchronizedEndpoint(t *testing.T) {
 			}
 		},
 	}, {
+		name: "recreated with a new UID",
+		change: func(t *testing.T, controller *Controller, endpoint *galacticv1alpha1.MASQUEEndpoint) {
+			recreated := endpoint.DeepCopy()
+			if err := controller.Client.Delete(t.Context(), endpoint); err != nil {
+				t.Fatal(err)
+			}
+			recreated.UID, recreated.ResourceVersion = "registration-recreated", ""
+			if err := controller.Client.Create(t.Context(), recreated); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}, {
 		name: "removed",
 		change: func(t *testing.T, controller *Controller, endpoint *galacticv1alpha1.MASQUEEndpoint) {
 			if err := controller.Client.Delete(t.Context(), endpoint); err != nil {
