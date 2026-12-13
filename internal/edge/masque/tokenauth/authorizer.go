@@ -714,6 +714,11 @@ func newAuthorization() (string, error) {
 // for a device credential's key, and verifies on the request's connection:
 // its key ID must be the key's RFC 7638 thumbprint, and its public key the
 // key.
+//
+// A device whose proof fails is answered as if it had sent none, as RFC 9729
+// requires (section 6.3): 401 with WWW-Authenticate: Bearer, as for every
+// refused credential. No Concealed challenge is sent, since a device sends
+// its proof unprompted (section 1).
 func proves(p *concealed.Presented) func(workloadidentity.ConfirmedKey) error {
 	return func(k workloadidentity.ConfirmedKey) error {
 		public, ok := k.Public.(*ecdsa.PublicKey)

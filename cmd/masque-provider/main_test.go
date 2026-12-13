@@ -7,7 +7,15 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +27,7 @@ import (
 	"go.datum.net/galactic/internal/edge/connectip"
 	"go.datum.net/galactic/internal/edge/masque"
 	"go.datum.net/galactic/internal/edge/masque/authority"
+	"go.datum.net/galactic/internal/edge/masque/concealed"
 	"go.datum.net/galactic/internal/edge/masque/service"
 	"go.datum.net/galactic/internal/edge/masque/tokenauth"
 )
@@ -248,5 +257,66 @@ current-context: c
 	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "missing"))
 	if a, err := authorizer(ctx, &options{workloadIdentity: true}, grants); err == nil {
 		t.Fatalf("authorizer with the flag and no cluster to follow = %T, want an error", a)
+	}
+}
+
+// TestRequestContext checks the request step the provider runs: with
+// --workload-identity, one that finds a device's RFC 9729 proof and its
+// connection's exporter output, so the proof verifies; without, none.
+func TestRequestContext(t *testing.T) {
+	if step := requestContext(&options{}); step != nil {
+		t.Fatal("without --workload-identity, the provider runs a request step")
+	}
+	step := requestContext(&options{workloadIdentity: true})
+	if step == nil {
+		t.Fatal("with --workload-identity, the provider runs no request step")
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, found := concealed.FromContext(step(r))
+		switch {
+		case !found:
+			w.WriteHeader(http.StatusUnauthorized)
+		case p.Verify() != nil:
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
+	srv.StartTLS()
+	defer srv.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	addr := srv.Listener.Addr().String()
+	raw, err := (&tls.Dialer{Config: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}}).DialContext(
+		t.Context(), "tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := raw.(*tls.Conn)
+	defer func() { _ = conn.Close() }()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := conn.ConnectionState()
+	credential, err := concealed.Present(&state, key, []byte("device key"), addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+addr+"/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(concealed.ProxyAuthorization, credential.Header())
+	if err := req.Write(conn); err != nil {
+		t.Fatal(err)
+	}
+	rsp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rsp.Body.Close()
+	if rsp.StatusCode != http.StatusOK {
+		t.Fatalf("a request with a proof made on its connection: status %d, want 200", rsp.StatusCode)
 	}
 }
