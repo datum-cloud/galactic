@@ -281,6 +281,18 @@ service-internal veth pair instead of only over the fabric
 4. A reply for such a session goes back into its pair unencapsulated; every
    other reply is encapsulated toward its tenant's node as before.
 
+A translated packet leaves the pair's NAT end through a native
+`XDP_REDIRECT` to an uplink. Before every claim pass, which runs at least
+every 5 seconds, the shard reads each uplink's XDP features from the kernel.
+For a VLAN uplink it reads the lower device, where `nat.c` sends tagged
+frames. While any of them does not accept native redirects, the shard
+releases every claim and requests none, so this node's tenants keep reaching
+a shard over the fabric. `galactic_nat_local_handoff_ready` is then 0 for
+every VPC with reason `EgressXDPTransmitUnsupported`, and the log names the
+uplink. A veth uplink accepts native redirects only while its peer runs an
+XDP program or has GRO on. When the kernel cannot report an uplink's
+features, the shard logs a warning and claims its pairs anyway.
+
 Empty, the default, leaves all of this off. The shard then claims no pair and
 behaves exactly as without Worker. The pinned links and rows survive a
 restart, so a pair keeps translating while the process is down; the next
