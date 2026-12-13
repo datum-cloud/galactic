@@ -438,7 +438,9 @@ A network admits by identity while two objects exist for it in the cell:
 - its configuration: ConfigMap `workload-identity-<VPC UID>` in the namespace `masque-workload-identity`, labelled `masque.galactic.datumapis.com/workload-identity: config`, with the network's issuers, keys, audiences, rules and freshness stamp in `config.json`;
 - its pool: an `EdgeService` in the VPC's namespace, labelled `masque.galactic.datumapis.com/workload-identity: pool`, that core has admitted. Each session takes a `/96` from its one prefix.
 
-The provider lists and watches both, so a change to either takes effect without a restart. To serve a network:
+The provider lists and watches both, so a change to either takes effect without a restart. Until it has listed both, it refuses a request for a network it doesn't know yet as retryable, never as forbidden, and so it does for a network whose admitted pool it can't add yet. A provider whose token admission can't start exits rather than admit grant credentials alone. Its [metrics](../observability/masque.md#workload-identity-admission) show whether it follows the cluster.
+
+To serve a network:
 
 1. Include `config/masque/provider/components/workload-identity` in the provider overlay. It adds the flag, the configuration namespace and the provider's read access to its ConfigMaps, to `EdgeService`s and to VPCs.
 2. Apply `config/masque/workload-identity-pool` for the network, patching the VPC's namespace, name and UID, the pool's prefix, its client pool and its traffic policies. Keep the pool's ranges apart from every ledger's and every authorized key's.
