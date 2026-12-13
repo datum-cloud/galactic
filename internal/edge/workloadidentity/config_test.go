@@ -55,6 +55,25 @@ func TestLoadConfigAcceptsADayForDeviceCredentials(t *testing.T) {
 	mustLoad(t, file)
 }
 
+func TestLoadConfigAcceptsADayForTokens(t *testing.T) {
+	file := testConfigFile(newSigner(t, algEdDSA, testKID).jwk())
+	file.Issuers[0].MaxTokenLifetimeSeconds = 24 * 60 * 60
+	mustLoad(t, file)
+}
+
+// A required subject is a legitimate pin, which the issuer API allows.
+func TestLoadConfigAcceptsARequiredSubject(t *testing.T) {
+	file := testConfigFile(newSigner(t, algEdDSA, testKID).jwk())
+	file.Issuers[0].RequiredClaims = map[string]string{"sub": testSubject}
+	mustLoad(t, file)
+}
+
+func TestLoadConfigAcceptsADefaultRoute(t *testing.T) {
+	file := testConfigFile(newSigner(t, algEdDSA, testKID).jwk())
+	file.Rules[0].Grant.Routes = []string{"::/0"}
+	mustLoad(t, file)
+}
+
 func TestLoadConfigAcceptsRSAKeysUpTo8192Bits(t *testing.T) {
 	enc := base64.RawURLEncoding.EncodeToString
 	for _, bits := range []int{minRSABits, 4097, maxRSABits} {
@@ -74,6 +93,8 @@ func TestLoadConfigRefusesUnusableKeys(t *testing.T) {
 	enc := base64.RawURLEncoding.EncodeToString
 	// A 2040-bit modulus: 255 bytes with the top bit set.
 	shortModulus := append([]byte{0x80}, bytes.Repeat([]byte{0x01}, 254)...)
+	// A 2047-bit modulus: 256 bytes, the first holding seven bits.
+	modulus2047 := append([]byte{0x40}, bytes.Repeat([]byte{0x01}, 255)...)
 	// A 2048-bit modulus, for the exponent cases.
 	modulus := append([]byte{0x80}, bytes.Repeat([]byte{0x01}, 255)...)
 	// An 8193-bit modulus: 1025 bytes, the first holding one bit.
@@ -98,9 +119,11 @@ func TestLoadConfigRefusesUnusableKeys(t *testing.T) {
 		"AShortEd25519Key":    {with(signer.jwk(), "x", enc(make([]byte, 31)))},
 		"PaddedBase64URL":     {with(signer.jwk(), "x", base64.URLEncoding.EncodeToString(make([]byte, 32)))},
 		"AKIDThatIsANumber":   {with(signer.jwk(), memberKeyID, 7)},
+		"AnEmptyKID":          {with(signer.jwk(), memberKeyID, "")},
 		"ADuplicateKID":       {signer.jwk(), newSigner(t, algEdDSA, testKID).jwk()},
 		"NoKeyType":           {with(signer.jwk(), memberKeyType, removed{})},
 		"RSAOf2040Bits":       {rsaKey(shortModulus, []byte{1, 0, 1})},
+		"RSAOf2047Bits":       {rsaKey(modulus2047, []byte{1, 0, 1})},
 		"RSAOf8193Bits":       {rsaKey(longModulus, []byte{1, 0, 1})},
 		"AnEvenRSAExponent":   {rsaKey(modulus, []byte{1, 0, 0})},
 		"AnRSAExponentOf1":    {rsaKey(modulus, []byte{1})},
@@ -122,11 +145,24 @@ func TestLoadConfigRefusesUnusableConfiguration(t *testing.T) {
 	key := newSigner(t, algEdDSA, testKID).jwk()
 	zero, overADay := int64(0), int64(24*60*60+1)
 	cases := map[string]func(*configFile){
+		"NoNetworkNamespace":    func(f *configFile) { f.Network.Namespace = "" },
+		"NoNetworkName":         func(f *configFile) { f.Network.Name = "" },
+		"NoNetworkUID":          func(f *configFile) { f.Network.UID = "" },
+		"ANegativeRevision":     func(f *configFile) { f.Revision = -1 },
 		"AnEmptyAudience":       func(f *configFile) { f.Audience = "" },
 		"AnAudienceThatIsNoURL": func(f *configFile) { f.Audiences = []string{"gateway.example"} },
 		"AnHTTPAudience":        func(f *configFile) { f.Audiences = []string{"http://gateway.example/projects/p"} },
+		"AnAudienceListedTwice": func(f *configFile) { f.Audiences = []string{testAudience} },
 		"NoRenderedAt":          func(f *configFile) { f.RenderedAt = time.Time{} },
 		"AnEmptyIssuer":         func(f *configFile) { f.Issuers[0].Issuer = "" },
+		"AnIssuerThatIsNoURL":   func(f *configFile) { f.Issuers[0].Issuer = "issuer.example" },
+		"AnHTTPIssuer":          func(f *configFile) { f.Issuers[0].Issuer = "http://issuer.example" },
+		"ATokenLifetimeOverADay": func(f *configFile) {
+			f.Issuers[0].MaxTokenLifetimeSeconds = overADay
+		},
+		"ARequiredClaimWithoutAName": func(f *configFile) {
+			f.Issuers[0].RequiredClaims = map[string]string{"": testProject}
+		},
 		"AnIssuerListedTwice": func(f *configFile) {
 			f.Issuers = append(f.Issuers, f.Issuers[0])
 		},
@@ -149,6 +185,13 @@ func TestLoadConfigRefusesUnusableConfiguration(t *testing.T) {
 		"ARuleWithoutRoutes":     func(f *configFile) { f.Rules[0].Grant.Routes = nil },
 		"ARouteThatIsNotAPrefix": func(f *configFile) { f.Rules[0].Grant.Routes = []string{"fd20::1"} },
 		"ARouteWithHostBits":     func(f *configFile) { f.Rules[0].Grant.Routes = []string{"fd20:a1b:2c3d::1/48"} },
+		"AnIPv4Route":            func(f *configFile) { f.Rules[0].Grant.Routes = []string{"10.0.0.0/8"} },
+		"AnIPv4MappedRoute":      func(f *configFile) { f.Rules[0].Grant.Routes = []string{"::ffff:10.0.0.0/104"} },
+	}
+	for name := range reservedClaims {
+		cases["ARequiredClaimOn_"+name] = func(f *configFile) {
+			f.Issuers[0].RequiredClaims = map[string]string{name: "x"}
+		}
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {

@@ -139,6 +139,9 @@ func parseKey(data json.RawMessage) (verifyingKey, error) {
 	if key.kid, key.hasKID, err = stringMember(members, memberKeyID); err != nil {
 		return verifyingKey{}, err
 	}
+	if key.hasKID && key.kid == "" {
+		return verifyingKey{}, errors.New(`the key's "kid" is empty`)
+	}
 
 	if kty == keyTypeRSA {
 		// go-jose's parser caps RSA moduli at 4096 bits, through a

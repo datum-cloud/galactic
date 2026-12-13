@@ -21,9 +21,15 @@ import (
 // limit of the ConfigMap that carries it.
 const MaxConfigBytes = 1 << 20
 
-// maxDeviceCredentialLifetime is the longest device-credential lifetime, in
-// seconds, an issuer may allow: one day, the issuer API's own limit.
-const maxDeviceCredentialLifetime = 24 * 60 * 60
+// maxIssuerLifetime is the longest lifetime, in seconds, an issuer may
+// allow its tokens or its device credentials: one day, the issuer API's own
+// limit. Token expiry bounds how long a session outlives its issuer's
+// revocation, so a configuration that allows longer is refused.
+const maxIssuerLifetime = 24 * 60 * 60
+
+// reservedClaims are the claims Verify checks on their own, which an issuer
+// can't also require, as the issuer API refuses them.
+var reservedClaims = map[string]bool{"iss": true, "aud": true, "exp": true, "nbf": true, "iat": true, "jti": true}
 
 // Config is one network's admission configuration. Only LoadConfig builds a
 // usable Config, and Verify refuses every credential against any other.
@@ -93,6 +99,8 @@ type configFile struct {
 }
 
 type issuerFile struct {
+	// UID tells a re-created issuer apart from an earlier one of the same
+	// name. Admission doesn't use it yet.
 	UID                                string            `json:"uid"`
 	Issuer                             string            `json:"issuer"`
 	Keys                               json.RawMessage   `json:"keys"`
@@ -127,6 +135,12 @@ func LoadConfig(data []byte) (*Config, error) {
 	var file configFile
 	if err := decodeStrict(data, &file); err != nil {
 		return nil, fmt.Errorf("decode configuration: %w", err)
+	}
+	if n := file.Network; n.Namespace == "" || n.Name == "" || n.UID == "" {
+		return nil, errors.New("load configuration: the network's namespace, name and UID are required")
+	}
+	if file.Revision < 0 {
+		return nil, errors.New("load configuration: the revision is negative")
 	}
 	audiences, hosts, err := loadAudiences(file.Audience, file.Audiences)
 	if err != nil {
@@ -178,11 +192,16 @@ func loadAudiences(one string, list []string) ([]string, []string, error) {
 	if one != "" {
 		list = append([]string{one}, list...)
 	}
+	seen := make(map[string]bool, len(list))
 	for _, audience := range list {
 		u, err := url.Parse(audience)
 		if err != nil || u.Scheme != "https" || u.Hostname() == "" {
 			return nil, nil, fmt.Errorf("the audience %q is not an https URL with a host", audience)
 		}
+		if seen[audience] {
+			return nil, nil, fmt.Errorf("the audience %q is listed twice", audience)
+		}
+		seen[audience] = true
 		audiences = append(audiences, audience)
 		hosts = append(hosts, strings.ToLower(u.Hostname()))
 	}
@@ -196,13 +215,15 @@ func loadIssuer(f issuerFile) (*issuer, error) {
 	if f.Issuer == "" {
 		return nil, errors.New("the issuer is empty")
 	}
-	if f.MaxTokenLifetimeSeconds <= 0 {
-		return nil, errors.New("maxTokenLifetimeSeconds must be positive")
+	if u, err := url.Parse(f.Issuer); err != nil || u.Scheme != "https" || u.Hostname() == "" {
+		return nil, errors.New("the issuer is not an https URL with a host")
+	}
+	if f.MaxTokenLifetimeSeconds <= 0 || f.MaxTokenLifetimeSeconds > maxIssuerLifetime {
+		return nil, fmt.Errorf("maxTokenLifetimeSeconds must be from 1 to %d", maxIssuerLifetime)
 	}
 	// Without the setting, the issuer's device credentials are refused.
-	if life := f.DeviceCredentialMaxLifetimeSeconds; life != nil && (*life <= 0 || *life > maxDeviceCredentialLifetime) {
-		return nil, fmt.Errorf("deviceCredentialMaxLifetimeSeconds must be from 1 to %d when set",
-			maxDeviceCredentialLifetime)
+	if life := f.DeviceCredentialMaxLifetimeSeconds; life != nil && (*life <= 0 || *life > maxIssuerLifetime) {
+		return nil, fmt.Errorf("deviceCredentialMaxLifetimeSeconds must be from 1 to %d when set", maxIssuerLifetime)
 	}
 	iss := &issuer{name: f.Issuer, maxTokenLifetime: f.MaxTokenLifetimeSeconds}
 	if life := f.DeviceCredentialMaxLifetimeSeconds; life != nil {
@@ -215,6 +236,12 @@ func loadIssuer(f issuerFile) (*issuer, error) {
 	iss.keys = keys
 	iss.requiredClaims = make([]requiredClaim, 0, len(f.RequiredClaims))
 	for name, value := range f.RequiredClaims {
+		switch {
+		case name == "":
+			return nil, errors.New("a required claim has no name")
+		case reservedClaims[name]:
+			return nil, fmt.Errorf("the claim %q is checked on its own, and can't also be required", name)
+		}
 		iss.requiredClaims = append(iss.requiredClaims, requiredClaim{name: name, value: value})
 	}
 	sort.Slice(iss.requiredClaims, func(i, j int) bool {
@@ -247,6 +274,9 @@ func loadRule(f ruleFile) (rule, error) {
 		}
 		if prefix != prefix.Masked() {
 			return rule{}, fmt.Errorf("parse route %q: host bits are set", route)
+		}
+		if !prefix.Addr().Is6() || prefix.Addr().Is4In6() {
+			return rule{}, fmt.Errorf("parse route %q: only IPv6 routes are granted", route)
 		}
 		r.routes = append(r.routes, prefix)
 	}
