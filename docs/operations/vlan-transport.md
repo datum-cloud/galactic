@@ -241,6 +241,8 @@ A Galactic hook anywhere else is stale.
   rm /host/sys/fs/bpf/galactic/links/usid_ingress/<netns-inode>_bondpub
   ```
 
+  bpffs does not allow a dot in a pin name, so in the pin name each `.` in an interface name becomes `%2E` and each `%` becomes `%25`. For example, `bondpub.101` is pinned as `<netns-inode>_bondpub%2E101`.
+
   On a kernel without tcx, check that `galactic_usid_ingress` is the only filter at its priority (`GALACTIC_CNI_EBPF_FILTER_PRIORITY`, default 1), then delete it:
 
   ```sh
