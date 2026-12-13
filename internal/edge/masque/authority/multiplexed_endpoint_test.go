@@ -204,7 +204,12 @@ func managedTransport(t *testing.T, protocol string, server *connectip.Server, h
 		t.Fatal(err)
 	}
 	go func() { _ = server.ServeTLS(listener) }()
+	// The server allows two streams per connection, and the client counts a
+	// rejected request's stream until its reset arrives, after RoundTrip
+	// returns. A strict limit makes the next request wait for that slot
+	// instead of dialing a second connection, as HTTP/3 does.
 	return &http2.Transport{TLSClientConfig: tlsConfig, //nolint:staticcheck // net/http rejects :protocol.
+		StrictMaxConcurrentStreams: true,
 		DialTLSContext: func(ctx context.Context, _, _ string, config *tls.Config) (net.Conn, error) {
 			connections.Add(1)
 			connection, err := (&tls.Dialer{Config: config}).DialContext(ctx, "tcp", listener.Addr().String())
@@ -293,9 +298,9 @@ func sharedHostnameTransport(t *testing.T, base http.RoundTripper, hostname stri
 		t.Cleanup(func() { _ = shared.Close() })
 		return shared
 	}
-	transport := base.(*http2.Transport)                                                          //nolint:staticcheck
-	shared := &http2.Transport{TLSClientConfig: config, DialTLSContext: transport.DialTLSContext} //nolint:staticcheck
-	return shared
+	transport := base.(*http2.Transport)                                                       //nolint:staticcheck
+	return &http2.Transport{TLSClientConfig: config, DialTLSContext: transport.DialTLSContext, //nolint:staticcheck
+		StrictMaxConcurrentStreams: true}
 }
 
 func TestLegacyManagedCoexistenceAuthority(t *testing.T) {
