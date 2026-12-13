@@ -46,7 +46,8 @@ import (
 // Each link is pinned, so it outlives the process that created it the way a
 // classic filter does, and so galactic-gateway can find it from its own
 // process. The pin name carries the network namespace's inode as well as the
-// interface name, because one bpffs serves every namespace on a host.
+// interface name, because one bpffs serves every namespace on a host. The
+// interface name is escaped (ingressPinName), since bpffs refuses dots.
 
 // IngressLinkDir is the bpffs directory usid_ingress's tcx links are pinned in.
 const IngressLinkDir = PinDir + "/links/usid_ingress"
@@ -155,7 +156,23 @@ func ingressLinkPath(name string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read network namespace: %w", err)
 	}
-	return filepath.Join(ingressLinkDir, fmt.Sprintf("%d_%s", ino, name)), nil
+	return filepath.Join(ingressLinkDir, fmt.Sprintf("%d_%s", ino, ingressPinName(name))), nil
+}
+
+// ingressPinEscaper encodes an interface name for use in a bpffs pin name.
+// bpffs refuses any name containing a dot (bpf_lookup returns EPERM, the dot
+// being reserved for the kernel), and a VLAN device is usually named
+// <parent>.<vid>. A dot becomes %2E, and % becomes %25 so the encoding stays
+// one-to-one. Names with neither character, every name pinned before this
+// encoding existed, are unchanged, so their pins are still found where they
+// are. A pin from before the encoding for a device literally named with %2E,
+// such as x%2Ey, sits where x.y now pins; the two can collide only with both
+// devices in one namespace, which is accepted.
+var ingressPinEscaper = strings.NewReplacer("%", "%25", ".", "%2E")
+
+// ingressPinName returns the pin name component for interface name.
+func ingressPinName(name string) string {
+	return ingressPinEscaper.Replace(name)
 }
 
 var tcxFallbackOnce sync.Once
