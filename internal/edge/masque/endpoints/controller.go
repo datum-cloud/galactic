@@ -176,10 +176,11 @@ func (controller *Controller) Sync(ctx context.Context) error {
 }
 
 // unserved reports whether an endpoint that failed to apply is one the
-// listener never served: the previous preparation of this transport epoch did
-// not list it and the registry holds nothing for its hostname. An endpoint
-// that was listed before, or whose hostname still has an installed
-// certificate, keeps failing the pass.
+// listener never served. What decides it is that the previous preparation of
+// this transport epoch does not list the endpoint, so no earlier pass vouched
+// for it. The registry check is a backstop: the validation, duplicate and
+// fence paths already leave the hostname with no entry, so it only guards an
+// entry that another endpoint installed for the same hostname.
 func (controller *Controller) unserved(previous, prepared *preparation,
 	endpoint *galacticv1alpha1.MASQUEEndpoint) bool {
 	if previous == nil || previous.epoch != prepared.epoch {
@@ -301,9 +302,10 @@ func (controller *Controller) Prepare(ctx context.Context) error {
 	}
 	// The registry serves a hostname only while it holds a current certificate
 	// for it, so an endpoint the last synchronization did not record has no
-	// path and cannot be published by mistake. Only endpoints that were
-	// synchronized are held to their certificates, so adding one never
-	// withdraws the listener for the rest.
+	// path and cannot be published by mistake. Adding one never withdraws the
+	// listener for the rest. Every other change fails the check, as does a
+	// removal, because the next synchronization is what revokes them.
+	matched := 0
 	for _, endpoint := range list.Items {
 		if endpoint.Spec.Provider != controller.Provider {
 			continue
@@ -312,6 +314,7 @@ func (controller *Controller) Prepare(ctx context.Context) error {
 		if !ok {
 			continue
 		}
+		matched++
 		version := endpointVersion{uid: endpoint.UID, spec: endpoint.Spec,
 			deleting: !endpoint.DeletionTimestamp.IsZero()}
 		if previous == version {
@@ -320,15 +323,22 @@ func (controller *Controller) Prepare(ctx context.Context) error {
 			}
 			continue
 		}
-		// A changed endpoint keeps the certificate of its last synchronized
-		// version until the next pass replaces or removes it, and the pass
-		// that revokes it also stops its requests. Either version being
-		// installed is enough, so a pass that lands during this check does
-		// not fail it.
-		if previous.spec.Enabled && !previous.deleting &&
+		// Only a change that keeps the same identity, hostname and
+		// certificate reference of an enabled endpoint is tolerated, and only
+		// while the old or the new version is installed, so a pass that lands
+		// during this check does not fail it. Disabling, deleting, renaming
+		// the hostname or rotating the certificate fail until the pass that
+		// applies them completes.
+		if previous.uid != version.uid || !previous.spec.Enabled || previous.deleting ||
+			!endpoint.Spec.Enabled || version.deleting ||
+			previous.spec.Hostname != endpoint.Spec.Hostname ||
+			previous.spec.CertificateRef != endpoint.Spec.CertificateRef ||
 			!controller.Registry.Applied(previous.spec) && !controller.Registry.Applied(endpoint.Spec) {
-			return errors.New("endpoint certificate is not installed or is stale")
+			return errors.New("endpoint registration changed since synchronization")
 		}
+	}
+	if matched != len(prepared.endpoints) {
+		return errors.New("endpoint registration changed since synchronization")
 	}
 	if !controller.current(prepared) || prepared.epoch != controller.transportEpoch.Load() ||
 		controller.Ready != nil && !controller.Ready() {

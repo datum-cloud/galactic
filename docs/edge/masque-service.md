@@ -588,13 +588,19 @@ checks a completed synchronization for that binding and verifies that each
 enabled certificate it synchronized is still installed and fresh. Managed
 `/readyz` also requires a fresh completed synchronization and installed
 certificates. The registry serves a hostname only while it holds a current
-certificate for it, so an added registration that is not yet synchronized is
-not served and does not fail the check, and neither does a changed or removed
-one while its last synchronized certificate is installed. A synchronization
-pass that cannot apply an added registration, and whose hostname has nothing
-installed, leaves that registration out of the synchronization instead of
-clearing it. A later synchronization of the same epoch does not fail a check
-already in progress. A
+certificate for it, so a registration added after the last synchronization has
+no path and does not fail the check. The check fails, and the attachment
+reports `EndpointsNotReady`, when a synchronized registration is disabled,
+deleting, removed, or has a different hostname or certificate reference, and
+when an enabled one has no installed, fresh certificate. A change that keeps the
+hostname and certificate reference of an enabled registration, such as a
+revision bump, passes while the old or the new version is installed. A
+synchronization pass that cannot apply an added registration, with nothing
+installed for its hostname, leaves it out of the synchronization instead of
+clearing it. Any other failed apply, including a pass that runs before the
+fence accepts a changed revision, clears the synchronization and withdraws the
+listener for every registration until a pass completes. A later synchronization
+of the same epoch does not fail a check already in progress. A
 pass that fails only on API timeouts or throttling, with every registration
 unchanged and applied, keeps the previous synchronization, which stops counting
 10 s after it completed (`MaxStaleness`). When the endpoint list itself fails,

@@ -227,8 +227,11 @@ func testManagedPublicListener(t *testing.T, address string) {
 	if err := cell.Update(t.Context(), firstSecret); err != nil {
 		t.Fatal(err)
 	}
-	// A changed registration and a new one, both waiting for the next
-	// synchronization, leave the listener Ready for the endpoints it serves.
+	lh.settle("EndpointsNotReady")
+	synchronize()
+	lh.settle("Serving")
+	// A new registration waiting for the next synchronization leaves the
+	// listener Ready for the endpoints it serves.
 	added, addedSecret := listenerEndpoint(t, "added", time.Now().Add(time.Hour))
 	for _, object := range []client.Object{addedSecret, added} {
 		if err := cell.Create(t.Context(), object); err != nil {
