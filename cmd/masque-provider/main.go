@@ -192,7 +192,9 @@ func run(parent context.Context, o *options) error {
 		return err
 	}
 	cfg := o.serviceConfig(c, pod, certs.GetCertificate)
-	cfg.Authorizer = authorizer(ctx, o, cfg.Authorizer)
+	if cfg.Authorizer, err = authorizer(ctx, o, cfg.Authorizer); err != nil {
+		return err
+	}
 	return service.Run(ctx, cfg)
 }
 
@@ -213,17 +215,18 @@ func (o *options) serviceConfig(c client.Client, pod masque.Pod,
 
 // authorizer is grants, the grant authority's client, or, with
 // --workload-identity, a router that sends workload identity tokens to
-// tokenauth and every other credential to grants, unchanged.
-func authorizer(ctx context.Context, o *options, grants masque.Authorizer) masque.Authorizer {
+// tokenauth and every other credential to grants, unchanged. It fails when
+// token admission can't start, rather than run without what the operator
+// asked for.
+func authorizer(ctx context.Context, o *options, grants masque.Authorizer) (masque.Authorizer, error) {
 	if !o.workloadIdentity {
-		return grants
+		return grants, nil
 	}
 	tokens, err := workloadIdentity(ctx, o)
 	if err != nil {
-		slog.Error("workload identity admission unavailable; admitting grant credentials only", "error", err)
-		return grants
+		return nil, fmt.Errorf("start workload identity admission: %w", err)
 	}
-	return tokenauth.Router{Tokens: tokens, Grants: grants}
+	return tokenauth.Router{Tokens: tokens, Grants: grants}, nil
 }
 
 // workloadIdentity returns an Authorizer whose networks and configurations

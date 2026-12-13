@@ -577,6 +577,23 @@ func TestQuarantineIsForgottenOnceItEnds(t *testing.T) {
 	}
 }
 
+// TestAPendingNetworkIsRetryable checks that a network whose pool core
+// admitted, but that couldn't be added yet, is refused as retryable, not
+// forbidden, until it is added or no longer pending.
+func TestAPendingNetworkIsRetryable(t *testing.T) {
+	f := newFixture(t)
+	other := "project-1/other"
+	f.a.MarkPending(other)
+	_, err := f.a.Authorize(hostContext(), f.token("pending"), other)
+	if _, retry := errors.AsType[*connectip.RetryAfterError](err); !retry || errors.Is(err, connectip.ErrForbidden) {
+		t.Fatalf("Authorize for a pending network: %v, want retryable", err)
+	}
+	f.a.SetPending(nil)
+	if _, err := f.a.Authorize(hostContext(), f.token("gone"), other); !errors.Is(err, connectip.ErrForbidden) {
+		t.Fatalf("Authorize once no longer pending: %v, want forbidden", err)
+	}
+}
+
 func TestExpiredSessionsAreSweptIntoQuarantine(t *testing.T) {
 	f := newFixture(t)
 	for _, id := range []string{"a", "b", "c", "d"} {

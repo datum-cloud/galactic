@@ -213,6 +213,66 @@ func recreatedConfig(t *testing.T, f *fixture) map[string]any {
 	return content
 }
 
+// TestAPoolThatFailsToApplyStaysRetryable checks a pool core admitted whose
+// VPC has no fabric identifier yet: once synced, its network is retryable, not
+// forbidden, and admits once the identifier appears.
+func TestAPoolThatFailsToApplyStaysRetryable(t *testing.T) {
+	f := newFixture(t)
+	auth, err := New(nil, Options{Now: func() time.Time { return f.now }, Unsynced: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := fakeCluster(t)
+	ctx, cancel := context.WithCancel(hostContext())
+	defer cancel()
+	vpc := &cloudv1alpha1.VPC{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: testNamespace, Name: testVPCName}, vpc); err != nil {
+		t.Fatal(err)
+	}
+	vpc.Status.VPC = ""
+	if err := c.Update(ctx, vpc); err != nil {
+		t.Fatal(err)
+	}
+	mustCreate(t, c, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: testConfigNamespace, Name: ConfigMapName(testVPCUID),
+			Labels: map[string]string{LabelKey: LabelConfig},
+		},
+		Data: map[string]string{ConfigKey: string(f.configJSON(testNow.Add(-time.Minute), true, testRoute))},
+	})
+	mustCreate(t, c, &galacticv1alpha1.EdgeService{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: testNamespace, Name: testPoolName, UID: testServiceUID,
+			Labels: map[string]string{LabelKey: LabelPool},
+		},
+		Spec: galacticv1alpha1.EdgeServiceSpec{
+			ProviderRef: galacticv1alpha1.EdgeProviderReference{Name: testProvider},
+			VPCRef:      galacticv1alpha1.EdgeVPCReference{Name: testVPCName, UID: testVPCUID},
+			Prefixes:    []string{testPool},
+		},
+		Status: admitted(metav1.ConditionTrue),
+	})
+	src := &Source{Client: c, Auth: auth, Provider: testProvider, ConfigNamespace: testConfigNamespace,
+		Resync: time.Second}
+	go src.Run(ctx)
+	eventually(t, "synced: another network forbidden", func() bool {
+		_, err := auth.Authorize(ctx, f.token("other"), "project-1/other")
+		return errors.Is(err, connectip.ErrForbidden)
+	})
+	_, err = auth.Authorize(ctx, f.token("early"), testVPC)
+	if _, retry := errors.AsType[*connectip.RetryAfterError](err); !retry || errors.Is(err, connectip.ErrForbidden) {
+		t.Fatalf("Authorize while the pool can't be added: %v, want retryable", err)
+	}
+	vpc.Status.VPC = testVPCID
+	if err := c.Update(ctx, vpc); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "a join once the VPC has its fabric identifier", func() bool {
+		_, err := auth.Authorize(ctx, f.token("late"), testVPC)
+		return err == nil
+	})
+}
+
 // TestThePoolBundleMakesANetwork reads the EdgeService that
 // config/masque/workload-identity-pool ships, fills in its placeholders as an
 // overlay does, and admits a token through the network it makes.

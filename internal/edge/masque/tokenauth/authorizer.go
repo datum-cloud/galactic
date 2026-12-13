@@ -120,6 +120,10 @@ type Authorizer struct {
 	removed   map[string]*pool
 	lastSweep time.Time
 	synced    bool
+	// pending holds the VPCs whose pool core admitted but that couldn't be
+	// added yet, such as while their VPC can't be read: a request for one is
+	// retryable, never forbidden.
+	pending map[string]bool
 }
 
 type network struct {
@@ -189,6 +193,7 @@ func New(networks []Network, opts Options) (*Authorizer, error) {
 		sessions:   make(map[string]*session),
 		removed:    make(map[string]*pool),
 		synced:     !opts.Unsynced,
+		pending:    make(map[string]bool),
 	}
 	for _, n := range networks {
 		if _, ok := a.networks[n.VPC]; ok {
@@ -214,6 +219,7 @@ func (a *Authorizer) SetNetwork(n Network) error {
 	now := a.now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	delete(a.pending, n.VPC)
 	existing, ok := a.networks[n.VPC]
 	if ok && existing.VPCUID != n.VPCUID {
 		a.removeNetwork(n.VPC, existing, now)
@@ -320,11 +326,29 @@ func (a *Authorizer) ClearConfig(vpc string) {
 }
 
 // MarkSynced reports that every network has been added, so a request for one
-// that isn't is forbidden from now on.
+// that isn't, and isn't pending, is forbidden from now on.
 func (a *Authorizer) MarkSynced() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.synced = true
+}
+
+// SetPending replaces the VPCs whose pool core admitted but that couldn't be
+// added yet: until SetNetwork adds one, a request for it is retryable.
+func (a *Authorizer) SetPending(vpcs []string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	clear(a.pending)
+	for _, vpc := range vpcs {
+		a.pending[vpc] = true
+	}
+}
+
+// MarkPending adds a VPC to those SetPending names.
+func (a *Authorizer) MarkPending(vpc string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.pending[vpc] = true
 }
 
 // Owns reports whether g is one of this package's grants.
@@ -344,7 +368,7 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 	now := a.now()
 	a.mu.Lock()
 	n, ok := a.networks[vpc]
-	synced := a.synced
+	synced, pending := a.synced, a.pending[vpc]
 	var cfg *workloadidentity.Config
 	var vpcUID string
 	if ok {
@@ -352,8 +376,8 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 	}
 	a.mu.Unlock()
 	switch {
-	case !ok && !synced:
-		return masque.Grant{}, retryable(errors.New("the networks are not known yet"))
+	case !ok && (!synced || pending):
+		return masque.Grant{}, retryable(fmt.Errorf("VPC %q is not known yet", vpc))
 	case !ok:
 		return masque.Grant{}, fmt.Errorf("%w: VPC %q admits no workloads by identity", connectip.ErrForbidden, vpc)
 	}

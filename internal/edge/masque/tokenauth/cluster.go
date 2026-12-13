@@ -68,7 +68,9 @@ func ConfigMapName(vpcUID string) string {
 //     is refused.
 //
 // It lists both kinds, then watches them, and lists again after any error and
-// every Resync. After its first list of pools, it marks the Authorizer synced.
+// every Resync. Once it has listed both, it marks the Authorizer synced. A
+// network whose pool core admitted but that it can't add yet, as while its
+// VPC can't be read, stays retryable until a later pass adds it.
 type Source struct {
 	Client          client.WithWatch
 	Auth            *Authorizer
@@ -83,6 +85,9 @@ type Source struct {
 	holder    map[string]string                   // VPC selector to the EdgeService holding its pool
 	pools     map[string]Network                  // by VPC selector, as last added
 	vpcIDs    map[string]string                   // VPC UID to its fabric identifier
+	// poolsListed and configsListed say each kind has been listed once: the
+	// Authorizer is synced once both have.
+	poolsListed, configsListed bool
 }
 
 // Run follows the cluster until ctx ends.
@@ -174,6 +179,19 @@ func (s *Source) resyncConfigs(_ context.Context, list client.ObjectList) {
 	for _, name := range gone {
 		s.dropConfig(name)
 	}
+	s.listed(&s.configsListed)
+}
+
+// listed records that one kind has been listed, and marks the Authorizer
+// synced once both have.
+func (s *Source) listed(kind *bool) {
+	s.mu.Lock()
+	*kind = true
+	both := s.poolsListed && s.configsListed
+	s.mu.Unlock()
+	if both {
+		s.Auth.MarkSynced()
+	}
 }
 
 func (s *Source) configEvent(_ context.Context, ev watch.Event) {
@@ -259,9 +277,12 @@ func (s *Source) poolFor(uid string) (Network, bool) {
 func (s *Source) resyncPools(ctx context.Context, list client.ObjectList) {
 	items := list.(*galacticv1alpha1.EdgeServiceList).Items
 	seen := map[string]bool{}
+	var pending []string
 	for i := range items {
 		seen[items[i].Namespace+"/"+items[i].Name] = true
-		s.applyPool(ctx, &items[i])
+		if vpc := s.applyPool(ctx, &items[i]); vpc != "" {
+			pending = append(pending, vpc)
+		}
 	}
 	s.mu.Lock()
 	var gone []string
@@ -274,7 +295,8 @@ func (s *Source) resyncPools(ctx context.Context, list client.ObjectList) {
 	for _, key := range gone {
 		s.dropPool(key)
 	}
-	s.Auth.MarkSynced()
+	s.Auth.SetPending(pending)
+	s.listed(&s.poolsListed)
 }
 
 func (s *Source) poolEvent(ctx context.Context, ev watch.Event) {
@@ -286,19 +308,22 @@ func (s *Source) poolEvent(ctx context.Context, ev watch.Event) {
 		s.dropPool(es.Namespace + "/" + es.Name)
 		return
 	}
-	s.applyPool(ctx, es)
+	if vpc := s.applyPool(ctx, es); vpc != "" {
+		s.Auth.MarkPending(vpc)
+	}
 }
 
 // applyPool adds or updates the network an EdgeService grants a pool for,
 // and installs that network's configuration if it came first. A pool offers
 // its network only while core admits it, and one that core stops admitting
 // drops it: core has revoked the pool. A second pool for a VPC that another
-// already holds is refused.
-func (s *Source) applyPool(ctx context.Context, es *galacticv1alpha1.EdgeService) {
+// already holds is refused. It returns the VPC of a pool core admitted but
+// that couldn't be added, or "".
+func (s *Source) applyPool(ctx context.Context, es *galacticv1alpha1.EdgeService) string {
 	key := es.Namespace + "/" + es.Name
 	if es.Labels[LabelKey] != LabelPool || es.Spec.ProviderRef.Name != s.Provider || !es.DeletionTimestamp.IsZero() {
 		s.dropPool(key)
-		return
+		return ""
 	}
 	if why := notAdmitted(es); why != "" {
 		s.dropPool(key)
@@ -309,7 +334,7 @@ func (s *Source) applyPool(ctx context.Context, es *galacticv1alpha1.EdgeService
 		} else {
 			s.Log.Debug("workload identity: pool waits for core to admit it", "edgeService", key)
 		}
-		return
+		return ""
 	}
 	vpc := es.Namespace + "/" + es.Spec.VPCRef.Name
 	s.mu.Lock()
@@ -318,16 +343,16 @@ func (s *Source) applyPool(ctx context.Context, es *galacticv1alpha1.EdgeService
 	if held && holder != key {
 		s.Log.Warn("workload identity: a second pool for a VPC is refused", "vpc", vpc, "edgeService", key,
 			"holder", holder)
-		return
+		return ""
 	}
 	n, err := s.network(ctx, es)
 	if err != nil {
 		s.Log.Warn("workload identity: pool not usable yet", "edgeService", key, "error", err)
-		return
+		return vpc
 	}
 	if err := s.Auth.SetNetwork(n); err != nil {
 		s.Log.Warn("workload identity: pool refused", "edgeService", key, "error", err)
-		return
+		return vpc
 	}
 	s.mu.Lock()
 	s.holder[vpc] = key
@@ -346,6 +371,7 @@ func (s *Source) applyPool(ctx context.Context, es *galacticv1alpha1.EdgeService
 	if !existed || renewed != n {
 		s.Log.Info("workload identity: pool ready", "vpc", vpc, "pool", n.Pool, "edgeService", key)
 	}
+	return ""
 }
 
 // network reads the Network an EdgeService grants a pool for. The VPC's
