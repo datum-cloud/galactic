@@ -584,11 +584,23 @@ sockets. A rejected status write or exhausted conflict retry prevents binding;
 shutdown still reports not Ready on a best-effort basis. The independent endpoint controller loads all registrations and
 certificates and acknowledges them only while the instance lease and the actual
 transport are ready. Before publishing attachment `Ready=True`, the listener
-checks a completed synchronization for that binding, compares the current desired
-registrations and verifies that each enabled certificate is still installed and
-fresh. Managed `/readyz` also requires a fresh completed synchronization and
-installed certificates. A later synchronization that records the same
-registrations for the same epoch does not fail a check already in progress. A
+checks a completed synchronization for that binding and verifies that each
+enabled certificate it synchronized is still installed and fresh. Managed
+`/readyz` also requires a fresh completed synchronization and installed
+certificates. The registry serves a hostname only while it holds a current
+certificate for it, so a registration added after the last synchronization has
+no path and does not fail the check. The check fails, and the attachment
+reports `EndpointsNotReady`, when a synchronized registration is disabled,
+deleting, removed, or has a different hostname or certificate reference, and
+when an enabled one has no installed, fresh certificate. A change that keeps the
+hostname and certificate reference of an enabled registration, such as a
+revision bump, passes while the old or the new version is installed. A
+synchronization pass that cannot apply an added registration, with nothing
+installed for its hostname, leaves it out of the synchronization instead of
+clearing it. Any other failed apply, including a pass that runs before the
+fence accepts a changed revision, clears the synchronization and withdraws the
+listener for every registration until a pass completes. A later synchronization
+of the same epoch does not fail a check already in progress. A
 pass that fails only on API timeouts or throttling, with every registration
 unchanged and applied, keeps the previous synchronization, which stops counting
 10 s after it completed (`MaxStaleness`). When the endpoint list itself fails,
