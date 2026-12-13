@@ -75,7 +75,7 @@ func TestAuthorizeIssuesAGrant(t *testing.T) {
 	case g.EndpointRef != nil:
 		t.Errorf("endpoint %+v, want none for a request that came through none", *g.EndpointRef)
 	}
-	if Owns(masque.Grant{Authorization: "0123456789abcdef01234567"}) {
+	if Owns(masque.Grant{Authorization: testAuthorizationID}) {
 		t.Error("Owns claimed a grant authority's grant")
 	}
 }
@@ -591,6 +591,24 @@ func TestAPendingNetworkIsRetryable(t *testing.T) {
 	f.a.SetPending(nil)
 	if _, err := f.a.Authorize(hostContext(), f.token("gone"), other); !errors.Is(err, connectip.ErrForbidden) {
 		t.Fatalf("Authorize once no longer pending: %v, want forbidden", err)
+	}
+}
+
+// TestAReleasedGrantsTokenJoinsAgainAtOnce checks that a grant the adapter
+// never admitted frees its token at once, rather than when the session would
+// have gone idle.
+func TestAReleasedGrantsTokenJoinsAgainAtOnce(t *testing.T) {
+	f := newFixture(t)
+	token := f.token("released")
+	g, err := f.a.Authorize(hostContext(), token, testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	if err := f.a.Release(hostContext(), g); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if _, err := f.a.Authorize(hostContext(), token, testVPC); err != nil {
+		t.Fatalf("the released grant's token: %v", err)
 	}
 }
 

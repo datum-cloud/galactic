@@ -558,6 +558,13 @@ func (a *Authorizer) Retire(_ context.Context, g masque.Grant) error {
 	return nil
 }
 
+// Release ends g, a grant the adapter never admitted, as Retire does: its
+// token may join again at once, rather than once the session would have gone
+// idle. It is idempotent.
+func (a *Authorizer) Release(ctx context.Context, g masque.Grant) error {
+	return a.Retire(ctx, g)
+}
+
 // retire ends session s, which authorization names, and puts its /96 into
 // its network's quarantine. The caller holds a.mu.
 func (a *Authorizer) retire(authorization string, s *session, now time.Time) {

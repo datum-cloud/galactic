@@ -12,6 +12,10 @@ import (
 	"go.datum.net/galactic/internal/edge/masque"
 )
 
+// testAuthorizationID is an authorization incarnation's ID, without this
+// package's prefix.
+const testAuthorizationID = "0123456789abcdef01234567"
+
 // recorder is a masque.Authorizer that records which calls reached it.
 type recorder struct{ calls []string }
 
@@ -40,8 +44,8 @@ func TestRouterSendsEachCredentialToItsAuthorizer(t *testing.T) {
 	// The grant authority's key tokens have three parts too, but no JWS
 	// header.
 	keyToken := "dck1.eyJrZXkiOiJhYiIsInZwYyI6InRlbmFudC9kZW1vIn0.c2lnbmF0dXJl"
-	ours := masque.Grant{Authorization: AuthorizationPrefix + "0123456789abcdef01234567"}
-	theirs := masque.Grant{Authorization: "0123456789abcdef01234567"}
+	ours := masque.Grant{Authorization: AuthorizationPrefix + testAuthorizationID}
+	theirs := masque.Grant{Authorization: testAuthorizationID}
 
 	_, _ = r.Authorize(ctx, token, testVPC)
 	_, _ = r.Authorize(ctx, grantCredential, testVPC)
@@ -62,5 +66,35 @@ func TestRouterSendsEachCredentialToItsAuthorizer(t *testing.T) {
 	}
 	if !slices.Equal(grants.calls, wantGrants) {
 		t.Errorf("Grants got %q, want %q", grants.calls, wantGrants)
+	}
+}
+
+// releasingRecorder is a recorder that is also a masque.Releaser.
+type releasingRecorder struct{ recorder }
+
+func (r *releasingRecorder) Release(_ context.Context, g masque.Grant) error {
+	r.calls = append(r.calls, "Release "+g.Authorization)
+	return nil
+}
+
+// TestRouterReleasesToTheAuthorizerThatIssued checks that a grant that was
+// never admitted goes back to the Authorizer that issued it, and only to one
+// that implements masque.Releaser.
+func TestRouterReleasesToTheAuthorizerThatIssued(t *testing.T) {
+	tokens, grants := &releasingRecorder{}, &recorder{}
+	r := Router{Tokens: tokens, Grants: grants}
+	ours := masque.Grant{Authorization: AuthorizationPrefix + testAuthorizationID}
+	theirs := masque.Grant{Authorization: testAuthorizationID}
+	if err := r.Release(hostContext(), ours); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Release(hostContext(), theirs); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"Release " + ours.Authorization}; !slices.Equal(tokens.calls, want) {
+		t.Errorf("Tokens got %q, want %q", tokens.calls, want)
+	}
+	if len(grants.calls) != 0 {
+		t.Errorf("Grants, which isn't a Releaser, got %q", grants.calls)
 	}
 }
