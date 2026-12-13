@@ -460,13 +460,20 @@ func TestAdmissionNeverMixesVPCIncarnations(t *testing.T) {
 			}
 		})
 	}
-	for i := range 400 {
+	// Re-create the VPC at least 400 times, and until requests have been
+	// admitted on both sides of re-creations, pausing now and then so they get
+	// through.
+	deadline := time.Now().Add(10 * time.Second)
+	for i := 0; (i < 400 || admitted.Load() < 50) && time.Now().Before(deadline); i++ {
 		k := i % 2
 		if err := f.a.SetNetwork(incarnations[k].network); err != nil {
 			t.Fatalf("SetNetwork: %v", err)
 		}
 		if err := f.a.SetConfig(configs[k]); err != nil {
 			t.Fatalf("SetConfig: %v", err)
+		}
+		if i%8 == 0 {
+			time.Sleep(time.Millisecond)
 		}
 	}
 	close(done)
