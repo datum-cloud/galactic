@@ -66,3 +66,11 @@ func TestXDPFeaturesFrom(t *testing.T) {
 		})
 	}
 }
+
+// TestNDOXmitBit pins the redirect-target bit to the kernel's
+// NETDEV_XDP_ACT_NDO_XMIT, distinct from the attach bit.
+func TestNDOXmitBit(t *testing.T) {
+	if netdevXDPActNDOXmit != 1<<2 || netdevXDPActNDOXmit&netdevXDPActBasic != 0 {
+		t.Fatalf("netdevXDPActNDOXmit = %d, want NETDEV_XDP_ACT_NDO_XMIT (1 << 2)", netdevXDPActNDOXmit)
+	}
+}
