@@ -9,7 +9,7 @@ A workload joins a gVPC through the MASQUE provider with the identity its platfo
 - **Nothing to register per workload.** A project registers the token issuers it trusts, once. A sandbox that lives for seconds joins, and nothing is registered for it: each session takes a `/96` from a pool the network is granted once.
 - **No call per join.** The provider checks each credential against per-network settings already in the cell, so joins stay fast and keep working while the control plane is unreachable, until the settings are an hour old.
 - **Devices prove their key on every connection.** A device's credential names its hardware key, and the device signs a value unique to its TLS connection ([RFC 9729](https://www.rfc-editor.org/rfc/rfc9729)), so a copied credential is useless.
-- **The admission interfaces stay as they are.** One `masque.Authorizer` sits behind a router. Devices add one optional field to `connectip.Config`, and an authorizer may implement one optional interface so the adapter releases a grant whose admission failed. Nothing changes unless the flag is set.
+- **The existing admission interfaces don't change.** One `masque.Authorizer` sits behind a router. Devices add one optional field to `connectip.Config`, and an authorizer may implement one optional interface so the adapter releases a grant whose admission failed. Nothing changes unless the flag is set.
 - **No client change for tokens.** A client that already sends a bearer credential sends its platform's token instead.
 
 ## Motivation
