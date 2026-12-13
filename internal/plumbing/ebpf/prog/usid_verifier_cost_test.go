@@ -33,7 +33,12 @@ import (
 //
 // Kernel 7.0's verifier raised it from 24,000 to 28,000. With the same source
 // and clang 18, usid_ingress costs 21,840 on kernel 6.17 and 24,292 on 7.0.
-const verifierCostBudget = 28000
+//
+// VLAN transport together with Galactic Worker's Local handoffs raised it from
+// 28,000 to 32,000. In CI, usid_ingress costs 27,718 with VLAN transport alone,
+// 27,573 with the Worker handoffs alone, and 28,238 with both. Each adds a
+// fixed number of instructions rather than multiplying verifier states.
+const verifierCostBudget = 32000
 
 var processedInsns = regexp.MustCompile(`processed (\d+) insns`)
 
