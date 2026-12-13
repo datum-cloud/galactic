@@ -360,15 +360,9 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 	if cfg != nil && cfg.Network.UID != vpcUID {
 		cfg = nil
 	}
-	host := connectip.RequestHostFromContext(ctx)
-	// With several endpoints, the host is what tells their audiences apart:
-	// without it, refuse rather than accept a token meant for another one.
-	if host == "" && cfg != nil && len(cfg.Audiences) > 1 {
-		return masque.Grant{}, retryableAfter(fmt.Errorf(
-			"workload identity admission unavailable: VPC %q is served on several endpoints, and the request's host is unknown",
-			vpc), retryAfterUnavailable)
-	}
-	req := workloadidentity.Request{Credential: credential, Host: host, Now: now}
+	// The CONNECT-IP server gives every request the host it was sent to, and
+	// the verifier refuses one without: AnyAudience is never set here.
+	req := workloadidentity.Request{Credential: credential, Host: connectip.RequestHostFromContext(ctx), Now: now}
 	decision, err := workloadidentity.Verify(cfg, req)
 	if err != nil {
 		return masque.Grant{}, classify(err)

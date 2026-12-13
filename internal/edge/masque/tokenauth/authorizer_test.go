@@ -791,14 +791,19 @@ func TestAnExpiredTokenNeverJoinsAgain(t *testing.T) {
 	}
 }
 
-// With several endpoints, a request whose host is unknown is refused rather
-// than checked against every endpoint's audience. With one, any host will do.
-func TestAnUnknownHostIsRefusedWhenSeveralEndpointsServeTheNetwork(t *testing.T) {
+// TestARequestWithNoHostIsRefused checks that token admission never accepts a
+// token without the host it was sent to, whether one endpoint serves the
+// network or several: it never asks the verifier for any audience.
+func TestARequestWithNoHostIsRefused(t *testing.T) {
 	f := newFixture(t)
-	_, err := f.a.Authorize(context.Background(), f.token("one-endpoint"), testVPC)
-	if !errors.Is(err, connectip.ErrUnauthenticated) || !strings.Contains(err.Error(), "wrong_audience") {
-		t.Fatalf("Authorize with no host and one audience: %v, want unauthenticated, wrong_audience", err)
+	check := func(what, id string) {
+		t.Helper()
+		_, err := f.a.Authorize(context.Background(), f.token(id), testVPC)
+		if !errors.Is(err, connectip.ErrUnauthenticated) || !strings.Contains(err.Error(), "wrong_audience") {
+			t.Fatalf("Authorize with no host and %s: %v, want unauthenticated, wrong_audience", what, err)
+		}
 	}
+	check("one audience", "one-endpoint")
 	var file map[string]any
 	if err := json.Unmarshal(f.configJSON(testNow.Add(-time.Minute), true, testRoute), &file); err != nil {
 		t.Fatal(err)
@@ -815,14 +820,8 @@ func TestAnUnknownHostIsRefusedWhenSeveralEndpointsServeTheNetwork(t *testing.T)
 	if err := f.a.SetConfig(cfg); err != nil {
 		t.Fatal(err)
 	}
-	_, err = f.a.Authorize(context.Background(), f.token("no-host"), testVPC)
-	retry, isRetry := errors.AsType[*connectip.RetryAfterError](err)
-	if !isRetry || retry.After != retryAfterUnavailable || errors.Is(err, connectip.ErrUnauthenticated) {
-		t.Fatalf("Authorize with no host and two audiences: %v, want unavailable, Retry-After %s", err,
-			retryAfterUnavailable)
-	}
-	withHost := connectip.WithRequestHost(hostContext(), "gateway.example")
-	if _, err := f.a.Authorize(withHost, f.token("with-host"), testVPC); err != nil {
+	check("two audiences", "two-endpoints")
+	if _, err := f.a.Authorize(hostContext(), f.token("with-host"), testVPC); err != nil {
 		t.Fatalf("Authorize with the first endpoint's host: %v", err)
 	}
 }
