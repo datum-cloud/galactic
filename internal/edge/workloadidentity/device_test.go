@@ -66,8 +66,10 @@ func TestVerifyAcceptsADeviceCredentialWithItsProof(t *testing.T) {
 	s := newSigner(t, "ES256", "kid-1")
 	d := newDeviceKey(t)
 	var proved ConfirmedKey
-	decision, err := Verify(deviceConfig(t, s), Request{Credential: s.token(deviceClaims(d)), Now: at(testNow),
-		ProveKey: func(k ConfirmedKey) error { proved = k; return nil }})
+	decision, err := Verify(deviceConfig(t, s), Request{
+		Host: testHost, Credential: s.token(deviceClaims(d)), Now: at(testNow),
+		ProveKey: func(k ConfirmedKey) error { proved = k; return nil },
+	})
 	if err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
@@ -113,7 +115,7 @@ func TestVerifyRefusesDeviceCredentialsThatFailAnyCheck(t *testing.T) {
 			with(deviceClaims(d), claimConfirm, map[string]any{memberConfirmedKey: private}), prove, errMalformed},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, err := Verify(c.cfg, Request{Credential: s.token(c.claims), Now: at(testNow), ProveKey: c.prove})
+			_, err := Verify(c.cfg, Request{Host: testHost, Credential: s.token(c.claims), Now: at(testNow), ProveKey: c.prove})
 			if !errors.Is(err, c.want) {
 				t.Fatalf("Verify: %v, want %v", err, c.want)
 			}
@@ -123,8 +125,10 @@ func TestVerifyRefusesDeviceCredentialsThatFailAnyCheck(t *testing.T) {
 
 func TestABearerTokenNeverAsksForAProof(t *testing.T) {
 	s := newSigner(t, "ES256", "kid-1")
-	decision, err := Verify(deviceConfig(t, s), Request{Credential: s.token(testClaims("id-1")), Now: at(testNow),
-		ProveKey: func(ConfirmedKey) error { t.Fatal("ProveKey called for a bearer token"); return nil }})
+	decision, err := Verify(deviceConfig(t, s), Request{
+		Host: testHost, Credential: s.token(testClaims("id-1")), Now: at(testNow),
+		ProveKey: func(ConfirmedKey) error { t.Fatal("ProveKey called for a bearer token"); return nil },
+	})
 	if err != nil || decision.TokenID != "id-1" || decision.KeyThumbprint != "" {
 		t.Fatalf("Verify = %+v, %v", decision, err)
 	}

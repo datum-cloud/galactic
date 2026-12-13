@@ -37,12 +37,16 @@ type Request struct {
 	// Credential is the token from the request's Authorization: Bearer
 	// header.
 	Credential string
-	// Host is the host the request was sent to, without its port. When set,
-	// a token must name one of the configuration's audiences on that host,
-	// so a token for one endpoint isn't accepted on another, nor on a host
-	// the configuration doesn't list. When empty, any of its audiences will
-	// do.
+	// Host is the host the request was sent to, without its port. A token
+	// must name one of the configuration's audiences on that host, so a token
+	// for one endpoint isn't accepted on another, nor on a host the
+	// configuration doesn't list. An empty Host is refused unless AnyAudience
+	// is set.
 	Host string
+	// AnyAudience accepts a token for any of the configuration's audiences
+	// when Host is empty. It is for conformance runners whose cases name no
+	// host; the provider never sets it. Without it, an empty Host is refused.
+	AnyAudience bool
 	// Now is the time to check the credential at.
 	Now time.Time
 	// ProveKey checks that the request proved possession of the key a
@@ -128,6 +132,9 @@ func Verify(cfg *Config, req Request) (Decision, error) {
 			return Decision{}, errNoDeviceCredentials
 		}
 		maxLifetime = iss.maxDeviceCredentialLifetime
+	}
+	if req.Host == "" && !req.AnyAudience {
+		return Decision{}, errWrongAudience
 	}
 	expiry, err := checkClaims(tok.claims, cfg.audiencesFor(req.Host), iss, maxLifetime, req.Now.Unix())
 	if err != nil {

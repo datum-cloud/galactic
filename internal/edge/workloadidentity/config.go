@@ -212,7 +212,8 @@ func loadAudiences(one string, list []string) ([]string, []string, error) {
 }
 
 // audiencesFor returns the audiences a token may carry on a request sent to
-// host: those that name host, or all of them when host is empty.
+// host: those that name host, or all of them when host is empty, which Verify
+// allows only with Request.AnyAudience.
 func (c *Config) audiencesFor(host string) []string {
 	if host == "" {
 		return c.Audiences

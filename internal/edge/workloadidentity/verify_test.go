@@ -21,7 +21,7 @@ func TestVerifyAcceptsEachAlgorithm(t *testing.T) {
 		t.Run(alg, func(t *testing.T) {
 			signer := newSigner(t, alg, testKID)
 			cfg := mustLoad(t, testConfigFile(signer.jwk()))
-			got, err := Verify(cfg, Request{Credential: signer.token(testClaims("one")), Now: at(testNow)})
+			got, err := Verify(cfg, Request{Host: testHost, Credential: signer.token(testClaims("one")), Now: at(testNow)})
 			if err != nil {
 				t.Fatalf("Verify: %v", err)
 			}
@@ -97,7 +97,7 @@ func TestVerifyRefusesTokensThatFailAnyCheck(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := Verify(cfg, Request{Credential: tc.token, Now: at(testNow)})
+			_, err := Verify(cfg, Request{Host: testHost, Credential: tc.token, Now: at(testNow)})
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("Verify error = %v, want %v", err, tc.want)
 			}
@@ -120,7 +120,7 @@ func TestVerifyAcceptsEachVariation(t *testing.T) {
 		"NoType":                 signer.sign(with(signer.header(), memberType, removed{}), claims),
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := Verify(cfg, Request{Credential: token, Now: at(testNow)}); err != nil {
+			if _, err := Verify(cfg, Request{Host: testHost, Credential: token, Now: at(testNow)}); err != nil {
 				t.Fatalf("Verify: %v", err)
 			}
 		})
@@ -131,16 +131,18 @@ func TestVerifySelectsTheKeyByKID(t *testing.T) {
 	first := newSigner(t, algEdDSA, "k1")
 	second := newSigner(t, algES256, "k2")
 	cfg := mustLoad(t, testConfigFile(first.jwk(), second.jwk()))
-	if _, err := Verify(cfg, Request{Credential: second.token(testClaims("a")), Now: at(testNow)}); err != nil {
+	req := Request{Host: testHost, Credential: second.token(testClaims("a")), Now: at(testNow)}
+	if _, err := Verify(cfg, req); err != nil {
 		t.Fatalf("Verify with the second key: %v", err)
 	}
 	withoutKID := first.sign(with(first.header(), memberKeyID, removed{}), testClaims("b"))
-	if _, err := Verify(cfg, Request{Credential: withoutKID, Now: at(testNow)}); !errors.Is(err, errUnknownKey) {
+	req = Request{Host: testHost, Credential: withoutKID, Now: at(testNow)}
+	if _, err := Verify(cfg, req); !errors.Is(err, errUnknownKey) {
 		t.Fatalf("Verify without a kid among two keys: %v, want %v", err, errUnknownKey)
 	}
 
 	single := mustLoad(t, testConfigFile(first.jwk()))
-	if _, err := Verify(single, Request{Credential: withoutKID, Now: at(testNow)}); err != nil {
+	if _, err := Verify(single, Request{Host: testHost, Credential: withoutKID, Now: at(testNow)}); err != nil {
 		t.Fatalf("Verify without a kid and a single key: %v", err)
 	}
 }
@@ -154,7 +156,9 @@ func TestVerifyGrantsTheUnionOfMatchingRules(t *testing.T) {
 		testRuleFile("WorkloadIdentityIssuer/other", "https://other.example", "fd99::/64"),
 		testRuleFile("WorkloadIdentityIssuer/a", testIssuer, testRoute),
 	}
-	got, err := Verify(mustLoad(t, file), Request{Credential: signer.token(testClaims("id")), Now: at(testNow)})
+	got, err := Verify(mustLoad(t, file), Request{
+		Host: testHost, Credential: signer.token(testClaims("id")), Now: at(testNow),
+	})
 	if err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
@@ -190,14 +194,14 @@ func TestVerifyRefusesWithoutAUsableConfiguration(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := Verify(tc.cfg, Request{Credential: token, Now: tc.now}); !errors.Is(err, tc.want) {
+			if _, err := Verify(tc.cfg, Request{Host: testHost, Credential: token, Now: tc.now}); !errors.Is(err, tc.want) {
 				t.Fatalf("Verify error = %v, want %v", err, tc.want)
 			}
 		})
 	}
 	last := cfg.RenderedAt.Add(MaxConfigAge)
 	late := signer.token(with(with(testClaims("late"), claimIssuedAt, last.Unix()-10), claimExpiry, last.Unix()+290))
-	if _, err := Verify(cfg, Request{Credential: late, Now: last}); err != nil {
+	if _, err := Verify(cfg, Request{Host: testHost, Credential: late, Now: last}); err != nil {
 		t.Fatalf("Verify at the configuration's last usable moment: %v", err)
 	}
 }
@@ -215,7 +219,7 @@ func TestRefusalsCarryFixedReasonsOnly(t *testing.T) {
 		secret,
 	}
 	for _, token := range tokens {
-		_, err := Verify(cfg, Request{Credential: token, Now: at(testNow)})
+		_, err := Verify(cfg, Request{Host: testHost, Credential: token, Now: at(testNow)})
 		var refusal RefusalError
 		if !errors.As(err, &refusal) {
 			t.Fatalf("Verify error = %v, want a RefusalError", err)
@@ -271,7 +275,7 @@ func TestIsToken(t *testing.T) {
 
 // TestVerifyChecksTheAudienceOnTheRequestsHost checks a network served on two
 // endpoints: a token counts only on the host its audience names, and a host
-// the configuration doesn't list admits nothing.
+// the configuration doesn't list, or no host at all, admits nothing.
 func TestVerifyChecksTheAudienceOnTheRequestsHost(t *testing.T) {
 	signer := newSigner(t, algEdDSA, testKID)
 	second := "https://second.example/projects/project-1"
@@ -289,7 +293,7 @@ func TestVerifyChecksTheAudienceOnTheRequestsHost(t *testing.T) {
 	}{
 		{"OnItsOwnHost", first, "gateway.example", nil},
 		{"OnItsOwnHostInAnotherCase", first, "Gateway.Example", nil},
-		{"WithNoHostAnyAudienceCounts", first, "", nil},
+		{"WithNoHost", first, "", errWrongAudience},
 		{"OnTheOtherEndpoint", first, "second.example", errWrongAudience},
 		{"OnAHostTheConfigurationDoesNotList", first, "unlisted.example", errWrongAudience},
 		{"NamingBothOnTheOtherEndpoint", both, "second.example", nil},
@@ -301,5 +305,20 @@ func TestVerifyChecksTheAudienceOnTheRequestsHost(t *testing.T) {
 				t.Fatalf("Verify error = %v, want %v", err, tc.want)
 			}
 		})
+	}
+}
+
+// TestVerifyAcceptsAnyAudienceOnlyWhenAsked checks that a request with no host
+// is refused unless the caller explicitly accepts any audience, as conformance
+// runners do for cases that name no host.
+func TestVerifyAcceptsAnyAudienceOnlyWhenAsked(t *testing.T) {
+	signer := newSigner(t, algEdDSA, testKID)
+	cfg := mustLoad(t, testConfigFile(signer.jwk()))
+	token := signer.token(testClaims("no-host"))
+	if _, err := Verify(cfg, Request{Credential: token, Now: at(testNow)}); !errors.Is(err, errWrongAudience) {
+		t.Fatalf("Verify with no host: %v, want %v", err, errWrongAudience)
+	}
+	if _, err := Verify(cfg, Request{Credential: token, AnyAudience: true, Now: at(testNow)}); err != nil {
+		t.Fatalf("Verify with no host and AnyAudience: %v", err)
 	}
 }

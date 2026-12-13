@@ -97,7 +97,7 @@ func TestVerifyAcceptsAnRSAKeyOver4096Bits(t *testing.T) {
 	}
 	signer := &testSigner{alg: algRS256, kid: testKID, rsaKey: key}
 	cfg := mustLoad(t, testConfigFile(signer.jwk()))
-	got, err := Verify(cfg, Request{Credential: signer.token(testClaims("one")), Now: at(testNow)})
+	got, err := Verify(cfg, Request{Host: testHost, Credential: signer.token(testClaims("one")), Now: at(testNow)})
 	if err != nil {
 		t.Fatalf("Verify: %v", err)
 	}

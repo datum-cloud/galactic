@@ -22,12 +22,14 @@ import (
 const (
 	testIssuer   = "https://issuer.example"
 	testAudience = "https://gateway.example/projects/project-1"
-	testSubject  = "workload-a"
-	testRoute    = "fd20:a1b:2c3d::/48"
-	testRule     = "WorkloadIdentityIssuer/test-issuer"
-	testKID      = "k1"
-	testProject  = "project-1"
-	testClaim    = "project"
+	// testHost is testAudience's host, which test requests are sent to.
+	testHost    = "gateway.example"
+	testSubject = "workload-a"
+	testRoute   = "fd20:a1b:2c3d::/48"
+	testRule    = "WorkloadIdentityIssuer/test-issuer"
+	testKID     = "k1"
+	testProject = "project-1"
+	testClaim   = "project"
 	// testNow is the time every test checks tokens at.
 	testNow = 1_800_000_000
 )
