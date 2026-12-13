@@ -85,7 +85,7 @@ func TestWatch_WritesTransportRowsBeforeReattaching(t *testing.T) {
 
 // TestStart_WritesTransportRowsBeforeAttaching checks on a real kernel that
 // Start writes transport_vlan_table while the selected interface still has no
-// usid_ingress filter, and attaches it afterwards.
+// usid_ingress program, and attaches it afterwards.
 func TestStart_WritesTransportRowsBeforeAttaching(t *testing.T) {
 	requireRoot(t)
 	const uplink = "order-uplink"
@@ -112,13 +112,27 @@ func TestStart_WritesTransportRowsBeforeAttaching(t *testing.T) {
 			return err
 		}
 
-		var filtersAtSync = -1
-		syncTransportFn = func(table *ebpf.Map, attached []string) (map[string]string, error) {
+		// usid_ingress attaches through tcx where the kernel supports it
+		// and as a tc filter otherwise, so both chains are counted.
+		ingressPrograms := func() (int, error) {
 			filters, err := netlink.FilterList(link, netlink.HANDLE_MIN_INGRESS)
+			if err != nil {
+				return 0, err
+			}
+			ids, err := tcxIngressIDs(uplink)
+			if err != nil {
+				return 0, err
+			}
+			return len(filters) + len(ids), nil
+		}
+
+		var programsAtSync = -1
+		syncTransportFn = func(table *ebpf.Map, attached []string) (map[string]string, error) {
+			n, err := ingressPrograms()
 			if err != nil {
 				return nil, err
 			}
-			filtersAtSync = len(filters)
+			programsAtSync = n
 			return SyncTransport(table, attached)
 		}
 
@@ -128,16 +142,16 @@ func TestStart_WritesTransportRowsBeforeAttaching(t *testing.T) {
 		}
 		defer func() { _ = objs.Close() }()
 
-		if filtersAtSync != 0 {
-			return fmt.Errorf("transport_vlan_table written with %d ingress filters already on %s, want 0",
-				filtersAtSync, uplink)
+		if programsAtSync != 0 {
+			return fmt.Errorf("transport_vlan_table written with %d ingress programs already on %s, want 0",
+				programsAtSync, uplink)
 		}
-		filters, err := netlink.FilterList(link, netlink.HANDLE_MIN_INGRESS)
+		n, err := ingressPrograms()
 		if err != nil {
 			return err
 		}
-		if len(filters) == 0 {
-			return fmt.Errorf("no usid_ingress filter on %s after Start", uplink)
+		if n == 0 {
+			return fmt.Errorf("no usid_ingress program on %s after Start", uplink)
 		}
 		return nil
 	})
