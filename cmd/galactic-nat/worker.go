@@ -118,6 +118,12 @@ type natWorker struct {
 	vpcs       map[string]*vpcState
 	pruned     bool
 	lastErrors map[string]string
+
+	// egress, when set, returns why the node's uplinks cannot carry what a
+	// local pair translates, or "". While it returns a reason the shard
+	// holds no claim. egressBlocked is its latest answer.
+	egress        func() string
+	egressBlocked string
 }
 
 func newNATWorker(node string, dial dialFunc, plumb localPlumbing) *natWorker {
@@ -268,7 +274,20 @@ func claimSpec(shard shardIdentity) *workerv1alpha1.ClaimSpec {
 // longer wanted, or made for another shard, and prunes rows a previous
 // process left once every claim has reported.
 func (w *natWorker) reconcile(ctx context.Context, c claimAPI) {
+	blocked := ""
+	if w.egress != nil {
+		blocked = w.egress()
+	}
 	w.mu.Lock()
+	if blocked != w.egressBlocked {
+		if blocked != "" {
+			slog.Warn("Releasing every local pair: the uplinks cannot carry what they translate; this node's "+
+				"tenants keep the fabric path", "reason", reasonEgressXDPTransmitUnsupported, "detail", blocked)
+		} else {
+			slog.Info("Every uplink accepts native XDP redirects; claiming local pairs again")
+		}
+	}
+	w.egressBlocked = blocked
 	shard := w.shard
 	type op struct {
 		vpc     string
@@ -278,12 +297,12 @@ func (w *natWorker) reconcile(ctx context.Context, c claimAPI) {
 	}
 	var ops []op
 	for vpc, s := range w.vpcs {
-		wanted := w.wantVPCs[vpc] && shard.valid() && s.key.GetAttachmentUid() == shard.UID
+		wanted := w.wantVPCs[vpc] && shard.valid() && blocked == "" && s.key.GetAttachmentUid() == shard.UID
 		if !wanted {
 			ops = append(ops, op{vpc: vpc, key: s.key, release: true, target: s.programmed})
 		}
 	}
-	if shard.valid() {
+	if shard.valid() && blocked == "" {
 		for vpc := range w.wantVPCs {
 			s := w.vpcs[vpc]
 			switch {
@@ -518,6 +537,9 @@ func (w *natWorker) snapshot() workerSnapshot {
 			if r.Reason == "" && !r.Ready {
 				r.Reason = workerv1alpha1.ReasonPending
 			}
+		}
+		if w.egressBlocked != "" {
+			r = vpcReadiness{Reason: reasonEgressXDPTransmitUnsupported}
 		}
 		snap.VPCs[vpc] = r
 	}

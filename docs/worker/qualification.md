@@ -48,10 +48,18 @@ mechanisms it adopted, and their requirements, are in the
 | `local.tap`                         | VLAN device                                              | `HookUnsupported`: native XDP does not attach. Use its lower device.                                                   | Supported                                                              |
 | `local.tap`                         | VLAN's lower device, tc on the VLAN                      | Supported                                                                                                              | Not needed                                                             |
 | `local.veth_pair`                   | NAT end of the pair                                      | Supported                                                                                                              | `HookUnsupported`: never sees tc-redirected packets. Attach it native. |
-| `local.veth_pair`                   | Peer's `XDP_REDIRECT` to a plain or bond egress          | Supported                                                                                                              | Supported                                                              |
+| `local.veth_pair`                   | Peer's `XDP_REDIRECT` to a plain or bond egress          | Supported where the egress accepts native redirects, otherwise `EgressXDPTransmitUnsupported`                          | As native                                                              |
 | `local.veth_pair`                   | Peer's `XDP_REDIRECT` to a VLAN egress                   | `HookUnsupported`: no XDP transmit. Push the tag and redirect to the lower device.                                     | `HookUnsupported`: as native                                           |
 | `local.tap`, `local.veth_pair`      | A veth receiving interface above about 3500 bytes of MTU | `HookUnsupported`: the dispatcher's programs are not multi-buffer, so native XDP does not attach (MTU 9000 in the lab) | Supported                                                              |
 | `local.routed_link`, `local.socket` | Any                                                      | No XDP hook                                                                                                            | No XDP hook                                                            |
+
+The NAT end's program always runs native, so its redirect to the egress is
+native whatever mode the uplinks use. An egress accepts it only when the
+kernel reports `ndo_xdp_xmit` support for it. A veth reports it only while its
+peer runs an XDP program or has GRO on, so a lab whose uplinks are veths needs
+one of those on each uplink's far end. galactic-nat claims no pair while an
+uplink does not accept native redirects
+([NAT configuration](../nat/configuration.md)).
 
 Measured in the lab ([handoff measurements](../../deploy/containerlab/docs/handoffs.md#measurements)):
 a 1500-byte packet (the largest unfragmented at MTU 1500) reaches a TAP guest in

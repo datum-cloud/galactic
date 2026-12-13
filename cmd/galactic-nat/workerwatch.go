@@ -201,6 +201,7 @@ func startLocalDelivery(ctx context.Context, cfg *config.NATConfig, mgr ctrl.Man
 		return err
 	}
 	w := newNATWorker(cfg.NodeName, workerclientDial(cfg.WorkerSocket, cfg.WorkerTokenFile), plumb)
+	w.egress = newEgressXmitGate(cfg.UplinkInterfaces).blocked
 	metrics.MustRegister(&workerCollector{worker: w, stats: natDatapathKeepAlive.objs.NatLocalStats})
 	if err := watchWorkerSources(ctx, mgr.GetCache(), mgr.GetClient(), cfg.NodeName, w); err != nil {
 		return err
