@@ -63,7 +63,11 @@ func TestPrepareRequiresCurrentTransportAndRegistrations(t *testing.T) {
 	if err := controller.Client.Update(t.Context(), &updated); err != nil {
 		t.Fatal(err)
 	}
-	requirePending()
+	// The changed registration still has its synchronized certificate
+	// installed, so the listener stays published until the next pass.
+	if err := controller.Prepare(t.Context()); err != nil {
+		t.Fatalf("a changed endpoint withdrew the listener: %v", err)
+	}
 	synchronize()
 	if err := controller.Prepare(t.Context()); err != nil {
 		t.Fatal(err)
@@ -74,7 +78,6 @@ func TestPrepareRequiresCurrentTransportAndRegistrations(t *testing.T) {
 	if err := controller.Client.Delete(t.Context(), &updated); err != nil {
 		t.Fatal(err)
 	}
-	requirePending()
 	synchronize()
 	if err := controller.Prepare(t.Context()); err != nil {
 		t.Fatal(err)
@@ -299,17 +302,6 @@ func TestPrepareFailsOnChangeDuringList(t *testing.T) {
 		name   string
 		change func(t *testing.T, controller *Controller, secret client.Object)
 	}{{
-		name: "endpoint added",
-		change: func(t *testing.T, controller *Controller, _ client.Object) {
-			second, secondSecret := testEndpoint(t, "second", time.Now().Add(time.Hour))
-			for _, object := range []client.Object{secondSecret, second} {
-				if err := controller.Client.Create(t.Context(), object); err != nil {
-					t.Fatal(err)
-				}
-			}
-			_ = syncBoth(t.Context(), controller)
-		},
-	}, {
 		name: "certificate removed",
 		change: func(t *testing.T, controller *Controller, secret client.Object) {
 			if err := controller.Client.Delete(t.Context(), secret); err != nil {
@@ -770,5 +762,145 @@ func TestCancelledSyncClearsReadiness(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func addEndpoint(t *testing.T, controller *Controller, identity string, withCertificate bool,
+) (*galacticv1alpha1.MASQUEEndpoint, *corev1.Secret) {
+	t.Helper()
+	endpoint, secret := testEndpoint(t, identity, time.Now().Add(time.Hour))
+	objects := []client.Object{endpoint}
+	if withCertificate {
+		objects = []client.Object{secret, endpoint}
+	}
+	for _, object := range objects {
+		if err := controller.Client.Create(t.Context(), object); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return endpoint, secret
+}
+
+func TestAddedEndpointKeepsListenerPrepared(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
+	controller := testController(t, endpoint, secret)
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	second, _ := addEndpoint(t, controller, "second", true)
+	// Registered but not yet synchronized: not served, listener unaffected.
+	if err := controller.Prepare(t.Context()); err != nil {
+		t.Fatalf("an unsynchronized new endpoint withdrew the listener: %v", err)
+	}
+	if controller.Registry.Applied(second.Spec) {
+		t.Fatal("an unsynchronized endpoint is installed")
+	}
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Prepare(t.Context()); err != nil || !controller.Prepared() {
+		t.Fatalf("the listener is not prepared after the endpoint synchronized: %v", err)
+	}
+	if !controller.Registry.Applied(second.Spec) {
+		t.Fatal("the added endpoint was not installed")
+	}
+}
+
+func TestAddedEndpointWithoutCertificateStaysUnserved(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
+	controller := testController(t, endpoint, secret)
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	second, secondSecret := addEndpoint(t, controller, "second", false)
+	_ = syncBoth(t.Context(), controller)
+	if controller.prepared.Load() == nil {
+		t.Fatal("a new endpoint without a certificate cleared the preparation")
+	}
+	if err := controller.Prepare(t.Context()); err != nil {
+		t.Fatalf("a new endpoint without a certificate withdrew the listener: %v", err)
+	}
+	if !controller.Prepared() {
+		t.Fatal("a new endpoint without a certificate cleared health")
+	}
+	if controller.Registry.Applied(second.Spec) {
+		t.Fatal("an endpoint without a certificate is served")
+	}
+	if _, ok := controller.Registry.Current(second.Spec.Hostname); ok {
+		t.Fatal("an endpoint without a certificate has a registry entry")
+	}
+	if !controller.Registry.Applied(endpoint.Spec) {
+		t.Fatal("the synchronized endpoint stopped being served")
+	}
+	// Once the certificate arrives, the endpoint is served.
+	if err := controller.Client.Create(t.Context(), secondSecret); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	if !controller.Registry.Applied(second.Spec) || controller.Prepare(t.Context()) != nil {
+		t.Fatal("the endpoint was not served once its certificate arrived")
+	}
+}
+
+func TestChangedEndpointWithoutCertificateStillFails(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
+	controller := testController(t, endpoint, secret)
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Client.Delete(t.Context(), secret); err != nil {
+		t.Fatal(err)
+	}
+	_ = syncBoth(t.Context(), controller)
+	if err := controller.Prepare(t.Context()); err == nil {
+		t.Fatal("listener published with a synchronized endpoint's certificate missing")
+	}
+}
+
+func TestPrepareStillFailsOnEpochChangeWithAddedEndpoint(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
+	controller := testController(t, endpoint, secret)
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = addEndpoint(t, controller, "second", true)
+	controller.Invalidate()
+	if err := controller.Prepare(t.Context()); err == nil {
+		t.Fatal("listener published after a transport epoch change")
+	}
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Prepare(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRemovedEndpointKeepsRemainingEndpointsPrepared(t *testing.T) {
+	first, firstSecret := testEndpoint(t, "first", time.Now().Add(time.Hour))
+	second, secondSecret := testEndpoint(t, "second", time.Now().Add(time.Hour))
+	controller := testController(t, first, firstSecret, second, secondSecret)
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Prepare(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Client.Delete(t.Context(), second); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Prepare(t.Context()); err != nil {
+		t.Fatalf("a removed endpoint withdrew the listener: %v", err)
+	}
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Prepare(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if controller.Registry.Applied(second.Spec) || !controller.Registry.Applied(first.Spec) {
+		t.Fatal("removal did not stop exactly the removed endpoint")
 	}
 }

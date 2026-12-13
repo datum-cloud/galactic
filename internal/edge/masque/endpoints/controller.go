@@ -146,6 +146,14 @@ func (controller *Controller) Sync(ctx context.Context) error {
 				if reportErr != nil {
 					failures = append(failures, reportErr)
 				}
+				if applyErr != nil && controller.unserved(previous, prepared, &endpoint) {
+					// Nothing of this endpoint is installed, so no request
+					// reaches it. Leaving it out of the preparation keeps the
+					// listener Ready for the endpoints already served, and the
+					// next pass that applies it records it.
+					delete(prepared.endpoints, endpoint.Name)
+					continue
+				}
 				ready = ready && applyErr == nil
 				continue
 			}
@@ -165,6 +173,23 @@ func (controller *Controller) Sync(ctx context.Context) error {
 		completed = controller.keeps(ctx, previous, prepared.epoch, prepared.endpoints, ready, failures)
 	}
 	return errors.Join(failures...)
+}
+
+// unserved reports whether an endpoint that failed to apply is one the
+// listener never served: the previous preparation of this transport epoch did
+// not list it and the registry holds nothing for its hostname. An endpoint
+// that was listed before, or whose hostname still has an installed
+// certificate, keeps failing the pass.
+func (controller *Controller) unserved(previous, prepared *preparation,
+	endpoint *galacticv1alpha1.MASQUEEndpoint) bool {
+	if previous == nil || previous.epoch != prepared.epoch {
+		return false
+	}
+	if _, listed := previous.endpoints[endpoint.Name]; listed {
+		return false
+	}
+	_, installed := controller.Registry.Current(endpoint.Spec.Hostname)
+	return !installed
 }
 
 // syncEndpoint applies one listed endpoint and acknowledges it. It returns the
@@ -239,14 +264,14 @@ func (controller *Controller) Prepared() bool {
 }
 
 // current reports whether prepared is still the latest preparation, or was
-// replaced only by a later synchronization of the same transport epoch that
-// saw the same endpoint versions. A routine Sync stores a new preparation
-// every pass, and that must not fail a check that started against the
-// previous one.
+// replaced by a later synchronization of the same transport epoch. A routine
+// Sync stores a new preparation every pass, and that must not fail a check
+// that started against the previous one, even when the pass recorded an added
+// or changed endpoint. A pass that failed clears the preparation instead, so
+// a replacement that exists completed with every endpoint it listed applied.
 func (controller *Controller) current(prepared *preparation) bool {
 	latest := controller.prepared.Load()
-	return latest == prepared || latest != nil && latest.epoch == prepared.epoch &&
-		maps.Equal(latest.endpoints, prepared.endpoints)
+	return latest == prepared || latest != nil && latest.epoch == prepared.epoch
 }
 
 // abandoned reports whether err ends a synchronization pass without evidence
@@ -274,23 +299,39 @@ func (controller *Controller) Prepare(ctx context.Context) error {
 	if err := controller.Client.List(ctx, &list, client.InNamespace(controller.Namespace)); err != nil {
 		return err
 	}
-	count := 0
+	// The registry serves a hostname only while it holds a current certificate
+	// for it, so an endpoint the last synchronization did not record has no
+	// path and cannot be published by mistake. Only endpoints that were
+	// synchronized are held to their certificates, so adding one never
+	// withdraws the listener for the rest.
 	for _, endpoint := range list.Items {
 		if endpoint.Spec.Provider != controller.Provider {
 			continue
 		}
-		count++
+		previous, ok := prepared.endpoints[endpoint.Name]
+		if !ok {
+			continue
+		}
 		version := endpointVersion{uid: endpoint.UID, spec: endpoint.Spec,
 			deleting: !endpoint.DeletionTimestamp.IsZero()}
-		if previous, ok := prepared.endpoints[endpoint.Name]; !ok || previous != version {
-			return errors.New("endpoint registration changed since synchronization")
+		if previous == version {
+			if endpoint.Spec.Enabled && endpoint.DeletionTimestamp.IsZero() && !controller.Registry.Applied(endpoint.Spec) {
+				return errors.New("endpoint certificate is not installed or is stale")
+			}
+			continue
 		}
-		if endpoint.Spec.Enabled && endpoint.DeletionTimestamp.IsZero() && !controller.Registry.Applied(endpoint.Spec) {
+		// A changed endpoint keeps the certificate of its last synchronized
+		// version until the next pass replaces or removes it, and the pass
+		// that revokes it also stops its requests. Either version being
+		// installed is enough, so a pass that lands during this check does
+		// not fail it.
+		if previous.spec.Enabled && !previous.deleting &&
+			!controller.Registry.Applied(previous.spec) && !controller.Registry.Applied(endpoint.Spec) {
 			return errors.New("endpoint certificate is not installed or is stale")
 		}
 	}
-	if count != len(prepared.endpoints) || !controller.current(prepared) ||
-		prepared.epoch != controller.transportEpoch.Load() || controller.Ready != nil && !controller.Ready() {
+	if !controller.current(prepared) || prepared.epoch != controller.transportEpoch.Load() ||
+		controller.Ready != nil && !controller.Ready() {
 		return errors.New("endpoint synchronization changed before listener publication")
 	}
 	return nil

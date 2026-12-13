@@ -584,11 +584,17 @@ sockets. A rejected status write or exhausted conflict retry prevents binding;
 shutdown still reports not Ready on a best-effort basis. The independent endpoint controller loads all registrations and
 certificates and acknowledges them only while the instance lease and the actual
 transport are ready. Before publishing attachment `Ready=True`, the listener
-checks a completed synchronization for that binding, compares the current desired
-registrations and verifies that each enabled certificate is still installed and
-fresh. Managed `/readyz` also requires a fresh completed synchronization and
-installed certificates. A later synchronization that records the same
-registrations for the same epoch does not fail a check already in progress. A
+checks a completed synchronization for that binding and verifies that each
+enabled certificate it synchronized is still installed and fresh. Managed
+`/readyz` also requires a fresh completed synchronization and installed
+certificates. The registry serves a hostname only while it holds a current
+certificate for it, so an added registration that is not yet synchronized is
+not served and does not fail the check, and neither does a changed or removed
+one while its last synchronized certificate is installed. A synchronization
+pass that cannot apply an added registration, and whose hostname has nothing
+installed, leaves that registration out of the synchronization instead of
+clearing it. A later synchronization of the same epoch does not fail a check
+already in progress. A
 pass that fails only on API timeouts or throttling, with every registration
 unchanged and applied, keeps the previous synchronization, which stops counting
 10 s after it completed (`MaxStaleness`). When the endpoint list itself fails,
