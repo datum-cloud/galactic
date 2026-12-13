@@ -678,7 +678,7 @@ func RemoveOrphanedVRFs(ctx context.Context, vrfNames []string, edge EdgeUsers) 
 		var removed bool
 		err := edge.Reclaim(ctx, vpc, func() error {
 			var err error
-			removed, err = removeVRF(name)
+			removed, err = removeVRFFn(name)
 			return err
 		})
 		switch {
@@ -707,6 +707,10 @@ func RemoveOrphanedVRFs(ctx context.Context, vrfNames []string, edge EdgeUsers) 
 func removeVRF(name string) (removed bool, err error) {
 	return vrf.DeleteIfUnused(name)
 }
+
+// removeVRFFn is removeVRF, a variable so unprivileged tests delete fake
+// VRFs.
+var removeVRFFn = removeVRF
 
 // SweepEBPFVRFTable removes eBPF vrf_table entries whose (Block, Argument) key
 // no longer matches a live BGPVRFInstance CRD owned by nodeName's BGPRouters,
