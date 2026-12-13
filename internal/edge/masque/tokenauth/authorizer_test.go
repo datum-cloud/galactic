@@ -267,7 +267,7 @@ func TestSetConfigRefusesAnotherNetwork(t *testing.T) {
 		t.Fatal("SetConfig accepted nil")
 	}
 	other, err := New([]Network{{
-		VPC: testNamespace + "/" + testVPCName, VPCUID: "another-uid", VPCID: "vpc2",
+		VPC: testNamespace + "/" + testVPCName, VPCUID: "another-uid", VPCID: testRecreatedVPCID,
 		Service: testNetwork().Service, Pool: netip.MustParsePrefix(testPool),
 	}}, Options{})
 	if err != nil {

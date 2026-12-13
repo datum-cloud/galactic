@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -131,6 +132,87 @@ func TestSourceFollowsTheCluster(t *testing.T) {
 	})
 }
 
+// TestSourceForgetsARecreatedVPCsConfiguration re-creates a VPC and its pool
+// under the same names, as the Source sees it when it misses the deletion: the
+// new VPC admits nothing until its own configuration arrives.
+func TestSourceForgetsARecreatedVPCsConfiguration(t *testing.T) {
+	f := newFixture(t)
+	auth, err := New(nil, Options{Now: func() time.Time { return f.now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := fakeCluster(t)
+	src := &Source{Client: c, Auth: auth, Provider: testProvider, ConfigNamespace: testConfigNamespace,
+		Log: slog.Default()}
+	src.configs, src.configUID = map[string]*workloadidentity.Config{}, map[string]string{}
+	src.holder, src.pools, src.vpcIDs = map[string]string{}, map[string]Network{}, map[string]string{}
+	configMap := func(cfg []byte, uid string) *corev1.ConfigMap {
+		return &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: testConfigNamespace, Name: ConfigMapName(uid),
+				Labels: map[string]string{LabelKey: LabelConfig},
+			},
+			Data: map[string]string{ConfigKey: string(cfg)},
+		}
+	}
+	pool := func(serviceUID, vpcUID string) *galacticv1alpha1.EdgeService {
+		return &galacticv1alpha1.EdgeService{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: testNamespace, Name: testPoolName, UID: types.UID(serviceUID),
+				Labels: map[string]string{LabelKey: LabelPool},
+			},
+			Spec: galacticv1alpha1.EdgeServiceSpec{
+				ProviderRef: galacticv1alpha1.EdgeProviderReference{Name: testProvider},
+				VPCRef:      galacticv1alpha1.EdgeVPCReference{Name: testVPCName, UID: vpcUID},
+				Prefixes:    []string{testPool},
+			},
+			Status: admitted(metav1.ConditionTrue),
+		}
+	}
+	ctx := hostContext()
+	src.applyConfig(configMap(f.configJSON(testNow.Add(-time.Minute), true, testRoute), testVPCUID))
+	src.applyPool(ctx, pool(testServiceUID, testVPCUID))
+	before, err := auth.Authorize(ctx, f.token("before"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+
+	mustDelete(t, c, &cloudv1alpha1.VPC{ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testVPCName}})
+	mustCreate(t, c, &cloudv1alpha1.VPC{
+		ObjectMeta: metav1.ObjectMeta{Namespace: testNamespace, Name: testVPCName, UID: testRecreatedVPCUID},
+		Status:     cloudv1alpha1.VPCStatus{VPC: testRecreatedVPCID},
+	})
+	src.applyPool(ctx, pool(testRecreatedServiceUID, testRecreatedVPCUID))
+	if _, err := auth.Refresh(ctx, before); err == nil {
+		t.Fatal("the earlier VPC's session was refreshed after the VPC was re-created")
+	}
+	_, err = auth.Authorize(ctx, f.token("early"), testVPC)
+	var refusal workloadidentity.RefusalError
+	if !errors.As(err, &refusal) || refusal.Reason != reasonNoConfig {
+		t.Fatalf("Authorize before the new VPC's configuration: %v, want %s", err, reasonNoConfig)
+	}
+
+	src.applyConfig(configMap(mustMarshal(t, recreatedConfig(t, f)), testRecreatedVPCUID))
+	g, err := auth.Authorize(ctx, f.token("after"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize with the new VPC's configuration: %v", err)
+	}
+	if g.VPCUID != testRecreatedVPCUID || g.VPCID != testRecreatedVPCID {
+		t.Fatalf("grant for VPC %s (%s), want %s (%s)", g.VPCUID, g.VPCID, testRecreatedVPCUID, testRecreatedVPCID)
+	}
+}
+
+// recreatedConfig is the fixture's configuration, for the re-created VPC.
+func recreatedConfig(t *testing.T, f *fixture) map[string]any {
+	t.Helper()
+	var content map[string]any
+	if err := json.Unmarshal(f.configJSON(testNow.Add(-time.Minute), true, testRoute), &content); err != nil {
+		t.Fatal(err)
+	}
+	content["network"].(map[string]any)["uid"] = testRecreatedVPCUID
+	return content
+}
+
 // TestThePoolBundleMakesANetwork reads the EdgeService that
 // config/masque/workload-identity-pool ships, fills in its placeholders as an
 // overlay does, and admits a token through the network it makes.
@@ -187,7 +269,7 @@ func TestSourceUsesOnlyAdmittedPools(t *testing.T) {
 	validUntil := metav1.NewTime(testNow.Add(30 * time.Minute).Truncate(time.Second))
 	pool := &galacticv1alpha1.EdgeService{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: testNamespace, Name: "masque-pool", UID: "service-uid-1",
+			Namespace: testNamespace, Name: testPoolName, UID: testServiceUID,
 			Labels: map[string]string{LabelKey: LabelPool},
 		},
 		Spec: galacticv1alpha1.EdgeServiceSpec{

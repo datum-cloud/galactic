@@ -56,7 +56,7 @@ func testNetwork() Network {
 		VPC:     testVPC,
 		VPCUID:  testVPCUID,
 		VPCID:   testVPCID,
-		Service: masque.ServiceRef{Namespace: testNamespace, Name: "masque-pool", UID: "service-uid-1"},
+		Service: masque.ServiceRef{Namespace: testNamespace, Name: testPoolName, UID: testServiceUID},
 		Pool:    netip.MustParsePrefix(testPool),
 	}
 }
@@ -192,8 +192,15 @@ func (f *fixture) configFor(uid string, revision int) *workloadidentity.Config {
 	return cfg
 }
 
+// The pool's EdgeService.
+const (
+	testPoolName   = "masque-pool"
+	testServiceUID = "service-uid-1"
+)
+
 // A VPC re-created under testVPC's name, and its pool's EdgeService.
 const (
 	testRecreatedVPCUID     = "vpc-uid-2"
+	testRecreatedVPCID      = "vpc2"
 	testRecreatedServiceUID = "service-uid-2"
 )
