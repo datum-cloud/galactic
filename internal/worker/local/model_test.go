@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 
 	workerv1alpha1 "go.datum.net/galactic/api/galactic/worker/v1alpha1"
@@ -159,5 +160,36 @@ func TestDesireExpandsALocalShard(t *testing.T) {
 		if tw == nil || tw.pair != m.shard.pair || len(tw.guests) != 1 || tw.guests[0] != want {
 			t.Fatalf("tenant %s = %+v, want steered into %s with guest %s", name, tw, m.shard.pair, want)
 		}
+	}
+}
+
+// TestDesireRecordsUnaddressedShardTenants: a Local shard records the
+// attached tenants that record no IPv6 address, which keep the VPC off the
+// shard, and leaves out tenants not attached yet.
+func TestDesireRecordsUnaddressedShardTenants(t *testing.T) {
+	key := module.ClaimKey{Node: "n", VPC: "vpc1", AttachmentUID: "uid-shard"}
+	claim := func(tenants ...module.ShardTenant) []module.Claim {
+		return []module.Claim{{Key: key, Handoff: workerv1alpha1.Handoff_HANDOFF_VETH_PAIR,
+			Destinations: []module.Destination{{ID: "shard/s", Shard: &module.ShardTarget{Name: "s",
+				SID: netip.MustParseAddr("2001:db8:9::"), Tenants: tenants}}}}}
+	}
+	addressed := module.ShardTenant{UID: "pod", HostInterface: "hostA",
+		Addresses: []netip.Addr{netip.MustParseAddr("fd20::1")}}
+
+	m := desire("vpc1", claim(addressed))
+	if m.shard == nil || len(m.shard.unaddressed) != 0 || m.shard.ineligible() != "" {
+		t.Fatalf("shard = %+v, want every tenant addressed", m.shard)
+	}
+
+	m = desire("vpc1", claim(addressed,
+		module.ShardTenant{UID: "self-managed", HostInterface: "hostB"},
+		module.ShardTenant{UID: "ipv4-only", HostInterface: "hostC",
+			Addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")}},
+		module.ShardTenant{UID: "not-attached"}))
+	if want := []string{"ipv4-only", "self-managed"}; !reflect.DeepEqual(m.shard.unaddressed, want) {
+		t.Fatalf("unaddressed = %v, want %v", m.shard.unaddressed, want)
+	}
+	if msg := m.shard.ineligible(); !strings.Contains(msg, "ipv4-only, self-managed") {
+		t.Errorf("ineligible = %q, want both attachments named", msg)
 	}
 }
