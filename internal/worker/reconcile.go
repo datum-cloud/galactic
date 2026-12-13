@@ -231,13 +231,15 @@ func (w *Worker) planClaimedHost(ctx context.Context, vpc string) (bool, error) 
 // scope, adopting with a snapshot commit that writes nothing whatever host
 // state CNI or an earlier writer left, and reclaims the VPC's host state once
 // nothing has used it for HostGrace. A scope another writer owns is left
-// alone. A scope whose VRF is gone is forgotten.
+// alone. A scope whose VRF is gone is forgotten, unless the VPC's
+// BGPVRFInstance outlived the VRF: router GC leaves a scope Worker owns
+// alone, so Worker reclaims the instance itself first.
 func (w *Worker) reconcileHost(ctx context.Context, vpc string) error {
 	hp, err := w.d.Host.Plan(ctx, vpc, false)
 	if err != nil {
 		return fmt.Errorf("plan host state of VPC %s: %w", vpc, err)
 	}
-	if !hp.Present {
+	if !hp.Present && !hp.Leftover {
 		// A transfer an earlier incarnation left open refuses every CNI
 		// write, including the ADD that would create the VRF, so it is
 		// completed even with nothing on the host.
