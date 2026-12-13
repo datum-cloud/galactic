@@ -7,6 +7,7 @@ package connectip
 import (
 	"context"
 	"net/http"
+	"sync/atomic"
 	"testing"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
@@ -88,5 +89,32 @@ func TestRequestContextRunsOnTheResolvedEndpoint(t *testing.T) {
 	h2 := env.dialH2(t)
 	if _, status := h2.request(t, env.addr, withProof); status != http.StatusOK {
 		t.Fatalf("over HTTP/2: status %d, want 200", status)
+	}
+}
+
+// TestRequestContextMustDeriveFromTheRequest checks that a RequestContext
+// hook returning a context not derived from the request's, which would drop
+// its cancellation and what endpoint resolution added, refuses the request
+// before admission.
+func TestRequestContextMustDeriveFromTheRequest(t *testing.T) {
+	var admitted atomic.Bool
+	env := startServer(t, func(c *Config) {
+		c.RequestContext = func(*http.Request) context.Context { return context.Background() }
+		c.Admission = admissionFunc(func(context.Context, string, string) (Lease, error) {
+			admitted.Store(true)
+			return nil, ErrUnauthenticated
+		})
+	})
+	cc := newClientConn(t, env.dialQUIC(t))
+	conn, rsp, err := cc.Dial(env.newRequest(t, authHeaders(tokenAlice, vpcBlue)))
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("a request whose context the hook replaced was admitted")
+	}
+	if rsp == nil || rsp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("response = %v, %v; want 503", rsp, err)
+	}
+	if admitted.Load() {
+		t.Fatal("admission ran on a context not derived from the request")
 	}
 }

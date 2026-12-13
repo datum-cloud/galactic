@@ -228,6 +228,11 @@ type Server struct {
 	sessions sync.WaitGroup
 }
 
+// requestContextMark marks a request's context before Config.RequestContext
+// runs, so that ServeHTTP can tell the hook returned a context derived from
+// it.
+type requestContextMark struct{}
+
 type quicConnKey struct{}
 
 // pathWatchKey is the request context key of its connection's pathWatch.
@@ -374,7 +379,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(ctx)
 	}
 	if s.requestContext != nil {
-		r = r.WithContext(s.requestContext(r))
+		// The hook must derive its context from the request's, keeping the
+		// request's cancellation and what endpoint resolution added: a
+		// marker put in first must come back.
+		ctx := s.requestContext(r.WithContext(context.WithValue(r.Context(), requestContextMark{}, true)))
+		if marked, _ := ctx.Value(requestContextMark{}).(bool); !marked {
+			s.reject(w, r, http.StatusServiceUnavailable, outcomeUnavailable,
+				"request context not derived from the request", nil)
+			return
+		}
+		r = r.WithContext(ctx)
 	}
 	switch r.ProtoMajor {
 	case 3:
