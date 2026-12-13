@@ -39,6 +39,12 @@ import (
 // vip_icmp_ingress and vip_siit_icmp_ingress, once each: on the same CI
 // runner it went from 22,615 to 28,703 instructions, and usid_egress stayed
 // at 25,967.
+//
+// VLAN transport together with Galactic Worker's Local handoffs, measured
+// before the ICMP translation, cost usid_ingress 27,718 with VLAN transport
+// alone, 27,573 with the Worker handoffs alone, and 28,238 with both. Each
+// adds a fixed number of instructions rather than multiplying verifier
+// states.
 const verifierCostBudget = 32000
 
 var processedInsns = regexp.MustCompile(`processed (\d+) insns`)
