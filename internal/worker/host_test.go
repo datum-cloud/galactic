@@ -6,6 +6,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"testing"
@@ -17,7 +18,8 @@ import (
 )
 
 // fakeHostState is an in-memory hostscope.Host: a VPC is present while it
-// has a VRF, and referenced while it has links.
+// has a VRF, and referenced while it has links. A VPC has a BGPVRFInstance
+// from its first VRF until a reclaim succeeds.
 type fakeHostState struct {
 	mu        sync.Mutex
 	vrfs      map[string]bool
@@ -26,11 +28,17 @@ type fakeHostState struct {
 	ensures   map[string]int
 	reclaims  map[string]int
 	reclaimed []string
+	instances map[string]bool
+	// reclaimErr, while set, fails every Reclaim, after removing the VRF
+	// when dropVRF is set too, as a reclaim failing between the two
+	// deletions does.
+	reclaimErr error
+	dropVRF    bool
 }
 
 func newFakeHostState() *fakeHostState {
 	return &fakeHostState{vrfs: map[string]bool{}, links: map[string]int{}, inPlace: map[string]bool{},
-		ensures: map[string]int{}, reclaims: map[string]int{}}
+		ensures: map[string]int{}, reclaims: map[string]int{}, instances: map[string]bool{}}
 }
 
 func (f *fakeHostState) Discover(context.Context) ([]string, error) {
@@ -47,7 +55,8 @@ func (f *fakeHostState) Discover(context.Context) ([]string, error) {
 func (f *fakeHostState) Plan(_ context.Context, vpc string, claimed bool) (hostscope.Plan, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	p := hostscope.Plan{Present: f.vrfs[vpc], Ensure: claimed && !f.inPlace[vpc]}
+	p := hostscope.Plan{Present: f.vrfs[vpc], Ensure: claimed && !f.inPlace[vpc],
+		Leftover: !f.vrfs[vpc] && f.instances[vpc]}
 	for i := range f.links[vpc] {
 		p.Links = append(p.Links, vpc+"-link"+string(rune('0'+i)))
 	}
@@ -58,7 +67,7 @@ func (f *fakeHostState) Ensure(_ context.Context, vpc string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.ensures[vpc]++
-	f.vrfs[vpc], f.inPlace[vpc] = true, true
+	f.vrfs[vpc], f.inPlace[vpc], f.instances[vpc] = true, true, true
 	return nil
 }
 
@@ -69,8 +78,16 @@ func (f *fakeHostState) Reclaim(_ context.Context, vpc string) (bool, error) {
 	if f.links[vpc] > 0 {
 		return false, nil
 	}
+	if f.reclaimErr != nil {
+		if f.dropVRF {
+			delete(f.vrfs, vpc)
+			delete(f.inPlace, vpc)
+		}
+		return false, f.reclaimErr
+	}
 	delete(f.vrfs, vpc)
 	delete(f.inPlace, vpc)
+	delete(f.instances, vpc)
 	f.reclaimed = append(f.reclaimed, vpc)
 	return true, nil
 }
@@ -82,7 +99,7 @@ func (f *fakeHostState) Attachments(context.Context, string) ([]hostscope.Attach
 func (f *fakeHostState) set(vpc string, links int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.vrfs[vpc], f.links[vpc], f.inPlace[vpc] = true, links, true
+	f.vrfs[vpc], f.links[vpc], f.inPlace[vpc], f.instances[vpc] = true, links, true, true
 }
 
 func (f *fakeHostState) counts(vpc string) (ensures, reclaims int, present bool) {
@@ -185,6 +202,76 @@ func TestHostReclaimsAfterGrace(t *testing.T) {
 	if tracked {
 		t.Fatal("scope still tracked after its VRF was reclaimed")
 	}
+}
+
+// failReclaims makes every Reclaim fail with err, after removing the VRF when
+// dropVRF is set, until it is called again with a nil err.
+func (f *fakeHostState) failReclaims(err error, dropVRF bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reclaimErr, f.dropVRF = err, dropVRF
+}
+
+// TestHostRetriesFailedReclaim is #1749. A reclaim that fails, as one did on
+// a forbidden EndpointSlice list, is retried while the VPC keeps its state;
+// one that fails after removing the VRF leaves the BGPVRFInstance, which
+// Worker still reclaims rather than forgetting the scope, since router GC
+// leaves a scope Worker owns alone.
+func TestHostRetriesFailedReclaim(t *testing.T) {
+	e, h := hostEnv(t)
+	hasInstance := func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.instances[vpcA]
+	}
+	h.set(vpcA, 1)
+	e.start()
+	e.idle()
+
+	// The last attachment leaves; every reclaim fails before deleting.
+	h.failReclaims(errors.New("list tenant EndpointSlices: forbidden"), false)
+	h.set(vpcA, 0)
+	e.w.HostChanged(vpcA)
+	e.idle()
+	e.clock.Advance(time.Hour)
+	e.eventually("the failed reclaim retried", func() bool {
+		_, rec, _ := h.counts(vpcA)
+		return rec >= 2
+	})
+	if _, _, present := h.counts(vpcA); !present || !hasInstance() {
+		t.Fatalf("present %t, instance %t after failed reclaims; want both kept", present, hasInstance())
+	}
+
+	// A reclaim now removes the VRF and fails on the instance. The next
+	// pass finds the VRF gone and the instance left.
+	h.failReclaims(errors.New("delete BGPVRFInstance: unavailable"), true)
+	e.eventually("the VRF removed", func() bool {
+		_, _, present := h.counts(vpcA)
+		return !present
+	})
+	_, before, _ := h.counts(vpcA)
+	e.eventually("the reclaim of the leftover instance retried", func() bool {
+		_, rec, _ := h.counts(vpcA)
+		return rec > before
+	})
+	e.w.mu.Lock()
+	_, tracked := e.w.scopes[vpcA]
+	e.w.mu.Unlock()
+	if !tracked || !hasInstance() {
+		t.Fatalf("tracked %t, instance %t; want the scope kept while its instance is left", tracked, hasInstance())
+	}
+
+	// Once the reclaim succeeds, the instance goes and the scope is forgotten.
+	h.failReclaims(nil, false)
+	e.eventually("the leftover instance reclaimed", func() bool { return !hasInstance() })
+	// The scope is forgotten once the commit that reclaimed the instance
+	// returns, a moment after the reclaim itself.
+	e.eventually("the scope forgotten", func() bool {
+		e.w.mu.Lock()
+		defer e.w.mu.Unlock()
+		_, tracked := e.w.scopes[vpcA]
+		return !tracked
+	})
 }
 
 // TestHostEnsuredForClaims ensures the VPC's canonical state for a claim when

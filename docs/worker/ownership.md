@@ -174,7 +174,14 @@ CNI and garbage collection.
   Worker reclaims the VRF and BGPVRFInstance once the VPC has gone unused for
   `--host-grace` (60 s), on the same evidence galactic-router's GC uses
   (`gc.ReclaimVPC`). The grace keeps the state across an attachment's
-  replacement.
+  replacement. A reclaim reads everything it judges by before it deletes
+  anything, and deletes the VRF before the BGPVRFInstance, so a failed one
+  leaves either all of the state or only the instance. Worker retries it, and
+  keeps a scope whose VRF is gone while its instance is left, so the instance
+  and its `vrf_table` row do not leak. A BGPAdvertisement whose liveness GC
+  cannot tell still keeps the instance after Worker forgets the scope, as
+  before this change. The EndpointSlice list it reads needs
+  `list` on `discovery.k8s.io` EndpointSlices in Worker's ClusterRole.
 - **GC transfer.** galactic-router's GC (`maintenance.Guard.Reclaim`) and the
   installer's `vrf_table` repair refuse a scope a Worker incarnation owns
   (`ownership.ErrWorkerOwned`) and keep doing their work everywhere else. A
