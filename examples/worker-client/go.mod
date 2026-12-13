@@ -1,6 +1,6 @@
 module github.com/datum-cloud/galactic/examples/worker-client
 
-go 1.26.6
+go 1.26.8
 
 // The client is built against the Worker API in this checkout. It imports
 // only go.datum.net/galactic/api/galactic/worker/v1alpha1 and
@@ -17,7 +17,7 @@ require (
 )
 
 require (
-	golang.org/x/net v0.62.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 )
