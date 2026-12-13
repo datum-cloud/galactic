@@ -107,13 +107,13 @@ func (s *Source) Run(ctx context.Context) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		s.follow(ctx, "configurations", &corev1.ConfigMapList{},
+		s.follow(ctx, "configurations", "ConfigMap", &corev1.ConfigMapList{},
 			[]client.ListOption{client.InNamespace(s.ConfigNamespace), client.MatchingLabels{LabelKey: LabelConfig}},
 			s.resyncConfigs, s.configEvent)
 	}()
 	go func() {
 		defer wg.Done()
-		s.follow(ctx, "pools", &galacticv1alpha1.EdgeServiceList{},
+		s.follow(ctx, "pools", "EdgeService", &galacticv1alpha1.EdgeServiceList{},
 			[]client.ListOption{client.MatchingLabels{LabelKey: LabelPool}}, s.resyncPools, s.poolEvent)
 	}()
 	wg.Wait()
@@ -122,10 +122,11 @@ func (s *Source) Run(ctx context.Context) {
 // follow lists, applies the list, then applies each event of a watch from the
 // list's resource version, until the watch ends, an error arrives or Resync
 // passes; then it starts again.
-func (s *Source) follow(ctx context.Context, kind string, list client.ObjectList, opts []client.ListOption,
-	resync func(context.Context, client.ObjectList), event func(context.Context, watch.Event)) {
+func (s *Source) follow(ctx context.Context, kind, resourceKind string, list client.ObjectList,
+	opts []client.ListOption, resync func(context.Context, client.ObjectList), event func(context.Context, watch.Event)) {
 	for ctx.Err() == nil {
 		if err := s.Client.List(ctx, list, opts...); err != nil {
+			listErrors.WithLabelValues(resourceKind).Inc()
 			s.Log.Warn("workload identity: list failed", "kind", kind, "error", err)
 			sleep(ctx, retryDelay)
 			continue
@@ -134,6 +135,7 @@ func (s *Source) follow(ctx context.Context, kind string, list client.ObjectList
 		raw := &metav1.ListOptions{ResourceVersion: list.GetResourceVersion()}
 		w, err := s.Client.Watch(ctx, list, append(opts, &client.ListOptions{Raw: raw})...)
 		if err != nil {
+			listErrors.WithLabelValues(resourceKind).Inc()
 			s.Log.Warn("workload identity: watch failed", "kind", kind, "error", err)
 			sleep(ctx, retryDelay)
 			continue
@@ -221,6 +223,7 @@ func (s *Source) applyConfig(cm *corev1.ConfigMap) {
 			ConfigMapName(cfg.Network.UID))
 	}
 	if err != nil {
+		configurationsRefused.WithLabelValues(refusedInvalid).Inc()
 		s.Log.Warn("workload identity: configuration refused; the last good one stays", "configMap", cm.Name,
 			"error", err)
 		return
@@ -239,6 +242,7 @@ func (s *Source) applyConfig(cm *corev1.ConfigMap) {
 		return
 	}
 	if err := s.Auth.SetConfig(cfg); err != nil {
+		configurationsRefused.WithLabelValues(refusedNetwork).Inc()
 		s.Log.Warn("workload identity: configuration refused; the last good one stays", "configMap", cm.Name,
 			"vpc", vpc, "pool", pool.VPC, "error", err)
 		return
@@ -370,6 +374,7 @@ func (s *Source) applyPool(ctx context.Context, es *galacticv1alpha1.EdgeService
 		if err := s.Auth.SetConfig(cfg); err != nil {
 			// One that waited for this pool, unchecked: forget it, so it is never
 			// installed later.
+			configurationsRefused.WithLabelValues(refusedNetwork).Inc()
 			s.Log.Warn("workload identity: configuration refused", "vpc", vpc, "error", err)
 			s.mu.Lock()
 			if s.configs[n.VPCUID] == cfg {

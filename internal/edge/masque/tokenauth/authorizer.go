@@ -195,6 +195,11 @@ func New(networks []Network, opts Options) (*Authorizer, error) {
 		synced:     !opts.Unsynced,
 		pending:    make(map[string]bool),
 	}
+	if a.synced {
+		syncedGauge.Set(1)
+	} else {
+		syncedGauge.Set(0)
+	}
 	for _, n := range networks {
 		if _, ok := a.networks[n.VPC]; ok {
 			return nil, fmt.Errorf("add network %q: it is listed twice", n.VPC)
@@ -242,6 +247,7 @@ func (a *Authorizer) SetNetwork(n Network) error {
 	}
 	delete(a.removed, n.VPC)
 	a.networks[n.VPC] = updated
+	a.countConfigured()
 	return nil
 }
 
@@ -274,6 +280,7 @@ func (a *Authorizer) removeNetwork(vpc string, n *network, now time.Time) {
 		n.pool.give(prefix, now)
 	}
 	a.removed[vpc] = n.pool
+	a.countConfigured()
 }
 
 func (n Network) validate() error {
@@ -311,6 +318,7 @@ func (a *Authorizer) SetConfig(cfg *workloadidentity.Config) error {
 		return fmt.Errorf("set configuration: network %q has UID %s, not %s", vpc, n.VPCUID, cfg.Network.UID)
 	}
 	n.cfg = cfg
+	a.countConfigured()
 	return nil
 }
 
@@ -323,6 +331,7 @@ func (a *Authorizer) ClearConfig(vpc string) {
 	if n, ok := a.networks[vpc]; ok {
 		n.cfg = nil
 	}
+	a.countConfigured()
 }
 
 // MarkSynced reports that every network has been added, so a request for one
@@ -331,6 +340,19 @@ func (a *Authorizer) MarkSynced() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.synced = true
+	syncedGauge.Set(1)
+}
+
+// countConfigured reports how many networks have a configuration in force.
+// The caller holds a.mu.
+func (a *Authorizer) countConfigured() {
+	configured := 0
+	for _, n := range a.networks {
+		if n.cfg != nil {
+			configured++
+		}
+	}
+	configuredNetworks.Set(float64(configured))
 }
 
 // SetPending replaces the VPCs whose pool core admitted but that couldn't be
