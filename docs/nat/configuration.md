@@ -228,11 +228,11 @@ bind to. Nothing populates the allow-list yet, so today `audit` and
 
 `galactic-nat` runs `hostNetwork: true` and needs:
 
-| Capability  | Why                                                                                                                                                                                  |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `NET_ADMIN` | netlink XDP attach                                                                                                                                                                   |
-| `BPF`       | eBPF program/map creation                                                                                                                                                            |
-| `PERFMON`   | the verifier only allows pointer+scalar arithmetic on packet data (the SNAT/un-SNAT and NAT64 header rewrites) when the loading process is `perfmon_capable()`, even running as root |
+| Capability  | Why                                                                                                                                                                                                                                                                     |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `NET_ADMIN` | netlink XDP attach                                                                                                                                                                                                                                                      |
+| `BPF`       | eBPF program/map creation                                                                                                                                                                                                                                               |
+| `PERFMON`   | the verifier only allows pointer+scalar arithmetic on packet data (the SNAT/un-SNAT and NAT64 header rewrites) when the loading process is `perfmon_capable()`, even running as root, and attaching the raw tracepoints behind `galactic_nat_redirect_xmit_drops_total` |
 
 It also needs a real bpffs already mounted at `/sys/fs/bpf` on the host
 (`type: Directory`, not `DirectoryOrCreate` — a missing mount must fail

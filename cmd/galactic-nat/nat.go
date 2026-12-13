@@ -28,6 +28,7 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpattach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
+	"go.datum.net/galactic/internal/plumbing/ebpf/xmitdrops"
 	"go.datum.net/galactic/internal/plumbing/nicstats"
 	"go.datum.net/galactic/internal/plumbing/sysctl"
 )
@@ -44,9 +45,10 @@ import (
 // shard's XDP attachment live on the wire, would eventually be collected and
 // silently detached while the shard's Ready condition still reported healthy.
 var natDatapathKeepAlive struct {
-	objs     *natprog.NatObjects
-	set      *xdpattach.Set
-	dispatch *xdpdispatch.Dispatcher
+	objs      *natprog.NatObjects
+	set       *xdpattach.Set
+	dispatch  *xdpdispatch.Dispatcher
+	xmitDrops *xmitdrops.Counter
 }
 
 // natDatapath is this node's attached egress translation datapath, as
@@ -377,6 +379,7 @@ func setupNatDatapath(ctx context.Context, cfg *config.NATConfig,
 
 	metrics.MustRegister(newNatCollector(objs))
 	registerUplinkQueueStats(d)
+	registerXmitDrops()
 	d.resolveErrors = natattach.NewUplinkResolveErrors(metricsNamespace)
 
 	natDatapathKeepAlive.objs = objs
@@ -407,6 +410,23 @@ func registerUplinkQueueStats(d *natDatapath) {
 		return
 	}
 	metrics.MustRegister(nicstats.NewCollector(metricsNamespace, et, d.Uplinks))
+}
+
+// registerXmitDrops counts the XDP redirects the kernel drops after the
+// shard's program returned XDP_REDIRECT: a translated packet redirected to an
+// uplink, or a local pair's NAT end, that cannot take it. The program counts
+// such a packet as translated and redirected, so these tracepoint counters
+// are the only record of the loss. The shard runs without them, so a failure
+// to attach is logged rather than failing it.
+func registerXmitDrops() {
+	c, err := xmitdrops.Attach()
+	if err != nil {
+		slog.Warn("Cannot count the XDP redirects the kernel drops; "+
+			metricsNamespace+"_redirect_xmit_drops_total will be absent", "err", err)
+		return
+	}
+	metrics.MustRegister(xmitdrops.NewCollector(metricsNamespace, "egress translation shard", c))
+	natDatapathKeepAlive.xmitDrops = c
 }
 
 // joinDispatcher opens the node's XDP dispatcher, fills this shard's slot with

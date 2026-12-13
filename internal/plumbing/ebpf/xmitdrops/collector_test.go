@@ -46,7 +46,7 @@ func TestCollector(t *testing.T) {
 		// Two ifindexes resolving to the same name sum into one series.
 		{Ifindex: 4, Stage: StageRedirect, Errno: uint32(unix.EOPNOTSUPP)}: 4,
 	}}
-	c := NewCollector("galactic_edge", reader)
+	c := NewCollector("galactic_edge", "gateway", reader)
 	c.ifname = func(ifindex uint32) string {
 		switch ifindex {
 		case 3, 4:
@@ -57,7 +57,7 @@ func TestCollector(t *testing.T) {
 	}
 
 	want := `
-# HELP galactic_edge_redirect_xmit_drops_total ` + help + `
+# HELP galactic_edge_redirect_xmit_drops_total ` + help("gateway") + `
 # TYPE galactic_edge_redirect_xmit_drops_total counter
 galactic_edge_redirect_xmit_drops_total{interface="9",reason="redirect_eopnotsupp"} 1
 galactic_edge_redirect_xmit_drops_total{interface="mgmt0",reason="redirect_eopnotsupp"} 9
@@ -69,8 +69,31 @@ galactic_edge_redirect_xmit_drops_total{interface="mgmt0",reason="xmit_dropped"}
 }
 
 func TestCollectorReadError(t *testing.T) {
-	c := NewCollector("galactic_edge", fakeReader{err: errors.New("map gone")})
+	c := NewCollector("galactic_edge", "gateway", fakeReader{err: errors.New("map gone")})
 	if n := testutil.CollectAndCount(c); n != 0 {
 		t.Errorf("collected %d series after a read error, want 0", n)
+	}
+}
+
+// TestCollectorNamesItsComponent: each process exports the counter under its
+// own namespace, and the help text names that process.
+func TestCollectorNamesItsComponent(t *testing.T) {
+	reader := fakeReader{counts: map[Key]uint64{
+		{Ifindex: 7, Stage: StageRedirect, Errno: uint32(unix.EOPNOTSUPP)}: 12,
+	}}
+	c := NewCollector("galactic_nat", "egress translation shard", reader)
+	c.ifname = func(uint32) string { return "uplink0" }
+
+	want := `
+# HELP galactic_nat_redirect_xmit_drops_total ` + help("egress translation shard") + `
+# TYPE galactic_nat_redirect_xmit_drops_total counter
+galactic_nat_redirect_xmit_drops_total{interface="uplink0",reason="redirect_eopnotsupp"} 12
+`
+	if err := testutil.CollectAndCompare(c, strings.NewReader(want)); err != nil {
+		t.Error(err)
+	}
+	if h := help("egress translation shard"); !strings.Contains(h, "the egress translation shard's network namespace") ||
+		strings.Contains(h, "gateway") {
+		t.Errorf("help = %q, want it to name only the egress translation shard", h)
 	}
 }

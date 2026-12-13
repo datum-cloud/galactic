@@ -256,7 +256,7 @@ func installGateway(
 		slog.Warn("Cannot count the XDP redirects the kernel drops; "+
 			edgemetrics.Namespace+"_redirect_xmit_drops_total will be absent", "err", err)
 	} else {
-		metrics.MustRegister(xmitdrops.NewCollector(edgemetrics.Namespace, xmitDrops))
+		metrics.MustRegister(xmitdrops.NewCollector(edgemetrics.Namespace, "gateway", xmitDrops))
 		gatewayDatapathKeepAlive.xmitDrops = xmitDrops
 	}
 
