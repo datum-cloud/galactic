@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -83,6 +84,10 @@ type coreFixture struct {
 	hosts map[string]*os.File
 	// grants are the test authority's connectors, keyed by credential.
 	grants map[string]Grant
+	// issued counts the authorizations the test authority has issued per
+	// connector: Retire ends the current one and the next Authorize issues
+	// a successor, as the production authority does once core releases.
+	issued map[string]int
 }
 
 func startCore(t *testing.T) *coreFixture {
@@ -112,7 +117,7 @@ func startCore(t *testing.T) *coreFixture {
 		t.Fatal(err)
 	}
 	f := &coreFixture{t: t, cfg: cfg, scheme: scheme, admin: admin, hosts: map[string]*os.File{},
-		grants: map[string]Grant{}}
+		grants: map[string]Grant{}, issued: map[string]int{}}
 	t.Cleanup(func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -349,7 +354,13 @@ func (f *coreFixture) Authorize(_ context.Context, credential, vpc string) (Gran
 		return Grant{}, connectip.ErrForbidden
 	}
 	g.NotAfter = time.Now().Add(time.Hour)
+	g.Authorization = f.authorization(g.Connector)
 	return g, nil
+}
+
+// authorization names connector's current authorization. f.mu must be held.
+func (f *coreFixture) authorization(connector string) string {
+	return fmt.Sprintf("auth-%s-%d", connector, f.issued[connector])
 }
 
 // Refresh renews g for another hour while its credential is still granted.
@@ -357,6 +368,7 @@ func (f *coreFixture) Refresh(_ context.Context, g Grant) (Grant, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, cur := range f.grants {
+		cur.Authorization = f.authorization(cur.Connector)
 		if cur.Connector == g.Connector && cur.sameAuthority(&g) {
 			g.NotAfter = time.Now().Add(time.Hour)
 			return g, nil
@@ -365,14 +377,13 @@ func (f *coreFixture) Refresh(_ context.Context, g Grant) (Grant, error) {
 	return Grant{}, connectip.ErrForbidden
 }
 
-// Retire removes g's connector from the fixture's grants.
+// Retire ends g's authorization. The connector's credential stays granted,
+// and its next Authorize issues a successor; a Refresh of g is refused.
 func (f *coreFixture) Retire(_ context.Context, g Grant) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for cred, cur := range f.grants {
-		if cur.Connector == g.Connector {
-			delete(f.grants, cred)
-		}
+	if g.Authorization == f.authorization(g.Connector) {
+		f.issued[g.Connector]++
 	}
 	return nil
 }

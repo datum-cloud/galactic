@@ -429,7 +429,7 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 	}
 	a.mu.Lock()
 	closing, busy := a.closing, a.pending[g.Connector]
-	_, gone := a.retiredAt[retireKey(g)]
+	gone := a.retiredRecentlyLocked(g)
 	if !closing && !busy && !gone {
 		a.pending[g.Connector] = true
 		a.admitting.Add(1)
@@ -816,11 +816,19 @@ func (a *Adapter) retireMemory() time.Duration { return a.cfg.AuthorizeTimeout +
 
 func retireKey(g Grant) string { return g.Connector + "\x00" + g.Authorization }
 
+// retiredRecentlyLocked reports whether g was retired within retireMemory,
+// so an Authorize answer that names it predates the retirement. a.mu must
+// be held.
+func (a *Adapter) retiredRecentlyLocked(g Grant) bool {
+	at, ok := a.retiredAt[retireKey(g)]
+	return ok && a.cfg.Now().Sub(at) <= a.retireMemory()
+}
+
 // markRetiredLocked records that g is being retired, and forgets the
 // retirements old enough that no admission can still hold their grant.
 // a.mu must be held.
 func (a *Adapter) markRetiredLocked(g Grant) {
-	now := time.Now()
+	now := a.cfg.Now()
 	for k, at := range a.retiredAt {
 		if now.Sub(at) > a.retireMemory() {
 			delete(a.retiredAt, k)
@@ -845,6 +853,10 @@ func (a *Adapter) retire(ctx context.Context, g Grant) {
 	}
 	a.log.Warn("could not retire a grant", "connector", g.Connector, "serviceUID", g.Service.UID,
 		"error", err)
+	// Nothing was retired, so a reconnect on g is not stale.
+	a.mu.Lock()
+	delete(a.retiredAt, retireKey(g))
+	a.mu.Unlock()
 	if !a.retiring.Load() {
 		return
 	}

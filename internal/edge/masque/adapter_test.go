@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"strings"
@@ -105,6 +106,9 @@ type harness struct {
 	// authority does when it renewed the authorization before the
 	// retirement landed.
 	staleAuthorize bool
+	// successors counts the authorizations issued after a retirement, per
+	// connector: Authorize names the latest in the grant it returns.
+	successors map[string]int
 	// beforeStart, when set, runs on the adapter before it starts.
 	beforeStart func(*Adapter)
 	// stallRoutes, while set, holds every EdgeRoute create and update until
@@ -322,7 +326,24 @@ func (h *harness) Authorize(ctx context.Context, credential, vpc string) (Grant,
 		return Grant{}, connectip.ErrForbidden
 	}
 	g.NotAfter = h.wall().Add(time.Hour)
+	h.mu.Lock()
+	if n := h.successors[g.Connector]; n > 0 {
+		g.Authorization = fmt.Sprintf("successor-%d", n)
+	}
+	h.mu.Unlock()
 	return g, nil
+}
+
+// issueSuccessor makes the authority issue connector a new authorization
+// after it retired the last, as it does once core releases the connector.
+func (h *harness) issueSuccessor(connector string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.retired, connector)
+	if h.successors == nil {
+		h.successors = map[string]int{}
+	}
+	h.successors[connector]++
 }
 
 // Refresh implements Authorizer with h.refresh, refusing retired grants.
@@ -1176,12 +1197,7 @@ func TestLeaseChangeEndsRequests(t *testing.T) {
 	_ = l1.Close()
 	// Closing l1 retired its grant; the authority issues the reconnect a
 	// new authorization.
-	h.mu.Lock()
-	delete(h.retired, "a1")
-	h.mu.Unlock()
-	h.a.mu.Lock()
-	clear(h.a.retiredAt)
-	h.a.mu.Unlock()
+	h.issueSuccessor("a1")
 	l2 := h.admit(credA1)
 	defer func() { _ = l2.Close() }()
 	if cl := h.route(credA1).Spec.Claim; cl.InstanceEpoch != 4 || cl.Released {
@@ -1732,10 +1748,33 @@ func TestReconnectBeforeAdmissionReservedIsRefused(t *testing.T) {
 	delete(h.retired, "a1")
 	h.mu.Unlock()
 	h.authorize = nil
-	h.a.mu.Lock()
-	clear(h.a.retiredAt)
-	h.a.mu.Unlock()
+	// The memory lapses with the clock, without the test clearing it: an
+	// authorization the authority renewed before the retirement is
+	// admitted once no earlier Authorize can still be in flight.
+	h.mu.Lock()
+	h.staleAuthorize = true
+	h.now = h.now.Add(h.a.retireMemory() + time.Second)
+	h.mu.Unlock()
 	h.admit(credA1)
+}
+
+// TestFailedRetireDoesNotRefuseReconnects fails the authority's Retire. The
+// grant was not retired, so the reconnect is admitted on it at once.
+func TestFailedRetireDoesNotRefuseReconnects(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	old := h.admit(credA1)
+	h.mu.Lock()
+	h.retireErr = errors.New("authority unreachable")
+	h.mu.Unlock()
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if retired := h.retiredCounts(); retired["a1"] != 1 {
+		t.Fatalf("the disconnect tried to retire %v, want a1 once", retired)
+	}
+	l := h.admit(credA1)
+	_ = l.Close()
 }
 
 // TestShutdownSparesReplacedRequest checks that a request replaced by a
