@@ -931,8 +931,12 @@ func (a *Adapter) graceElapsed(t *graceTimer) {
 }
 
 // retryRetire schedules another retirement of t's grant after its backoff.
-// It gives up when the grant is held again, another timer owns the
-// connector, or shutdown began, whose flush and report take over.
+// It gives up when shutdown began, whose flush and report take over, or when
+// a request holds the grant again. While another timer owns the connector
+// the grant waits in no timer of its own: if the owner's authorization is
+// the same, the owner retires it; if it differs, nothing else would, so it
+// is retired once more at once, and lapses at its validUntil if that fails
+// too.
 func (a *Adapter) retryRetire(t *graceTimer) {
 	if t.attempt >= maxRetireRetries {
 		a.log.Warn("giving up retiring a grant; it lapses at its validUntil", "connector", t.grant.Connector,
@@ -940,11 +944,22 @@ func (a *Adapter) retryRetire(t *graceTimer) {
 		return
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	c := t.grant.Connector
-	if a.retiring.Load() || a.closing || a.graced[c] != nil || a.holdsLocked(t.grant) {
+	if a.retiring.Load() || a.closing || a.holdsLocked(t.grant) {
+		a.mu.Unlock()
 		return
 	}
+	if owner := a.graced[c]; owner != nil {
+		differs := owner.grant.Authorization != t.grant.Authorization
+		a.mu.Unlock()
+		if differs {
+			ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+			a.retireEnded(ctx, t.grant)
+			cancel()
+		}
+		return
+	}
+	defer a.mu.Unlock()
 	next := &graceTimer{grant: t.grant, attempt: t.attempt + 1}
 	wait := min(retireRetryMin<<t.attempt, retireRetryMax)
 	next.stop = a.after(wait, func() { a.graceElapsed(next) })

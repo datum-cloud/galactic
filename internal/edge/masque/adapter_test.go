@@ -103,6 +103,8 @@ type harness struct {
 	retired map[string]bool
 	// retireErr, when set, fails every Retire after recording it.
 	retireErr error
+	// onRetire, when set, runs inside each Retire, before it answers.
+	onRetire func(Grant)
 	// staleAuthorize makes Authorize answer retired connectors as the
 	// authority does when it renewed the authorization before the
 	// retirement landed.
@@ -373,6 +375,12 @@ func (h *harness) Refresh(_ context.Context, g Grant) (Grant, error) {
 // Retire implements Authorizer and records the retirement.
 func (h *harness) Retire(_ context.Context, g Grant) error {
 	h.record("retired " + g.Connector)
+	h.mu.Lock()
+	hook := h.onRetire
+	h.mu.Unlock()
+	if hook != nil {
+		hook(g)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.retireErr != nil {
@@ -2551,5 +2559,117 @@ func TestFailedGraceRetireYieldsToAReconnect(t *testing.T) {
 	h.timers.advance(time.Hour)
 	if got := h.retiredCounts()["a1"]; got != 1 {
 		t.Fatalf("%d retirements, want 1", got)
+	}
+}
+
+// failFirstRetire admits and closes credA1, lets the grace pass with the
+// authority failing, and runs during runs inside that first retirement.
+// It returns the timer count after it: the retry timer is index 1.
+func failFirstRetire(t *testing.T, during func(h *harness, g Grant)) *harness {
+	t.Helper()
+	h := newHarness(t)
+	h.grace = 10 * time.Second
+	h.retireErr = errors.New("authority unavailable")
+	h.start()
+	if err := h.admit(credA1).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if during != nil {
+		h.mu.Lock()
+		h.onRetire = func(g Grant) {
+			h.mu.Lock()
+			h.onRetire = nil
+			h.mu.Unlock()
+			during(h, g)
+		}
+		h.mu.Unlock()
+	}
+	h.timers.advance(10 * time.Second)
+	return h
+}
+
+// TestRetryCallbackAfterShutdownBeganSchedulesNothing runs a retry that
+// fires once shutdown began, and once the adapter is closing: neither
+// schedules another, since Shutdown's flush and report own the grant.
+func TestRetryCallbackAfterShutdownBeganSchedulesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		begin func(*harness)
+	}{
+		{"BeginShutdown", func(h *harness) { h.a.BeginShutdown() }},
+		{"closing", func(h *harness) {
+			h.a.mu.Lock()
+			h.a.closing = true
+			h.a.mu.Unlock()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := failFirstRetire(t, nil)
+			retry := h.timers.callback(1)
+			if n := h.timers.live(); n != 1 {
+				t.Fatalf("%d timers live after the failure, want the retry", n)
+			}
+			tc.begin(h)
+			retry()
+			if got := h.retiredCounts()["a1"]; got != 2 {
+				t.Fatalf("%d retirements, want 2", got)
+			}
+			if n := h.timers.live(); n != 1 {
+				t.Fatalf("%d timers live after the retry, want only the one that fired (1)", n)
+			}
+		})
+	}
+}
+
+// TestRetryCallbackWhileASessionHoldsTheGrantSchedulesNothing: a request
+// holds the grant when the failed retirement returns, so the retry stops.
+func TestRetryCallbackWhileASessionHoldsTheGrantSchedulesNothing(t *testing.T) {
+	h := failFirstRetire(t, func(h *harness, g Grant) {
+		h.a.mu.Lock()
+		h.a.sessions[1<<40] = &session{grant: g}
+		h.a.mu.Unlock()
+	})
+	if n := h.timers.live(); n != 0 {
+		t.Fatalf("%d timers live while a session holds the grant, want 0", n)
+	}
+	h.timers.advance(time.Hour)
+	if got := h.retiredCounts()["a1"]; got != 1 {
+		t.Fatalf("%d retirements, want 1", got)
+	}
+}
+
+// TestRetryYieldsToATimerOfTheSameAuthorization leaves the grant to the
+// timer that owns the connector.
+func TestRetryYieldsToATimerOfTheSameAuthorization(t *testing.T) {
+	h := failFirstRetire(t, func(h *harness, g Grant) {
+		h.a.mu.Lock()
+		h.a.graced[g.Connector] = &graceTimer{grant: g, stop: func() bool { return true }}
+		h.a.mu.Unlock()
+	})
+	if got := h.retiredCounts()["a1"]; got != 1 {
+		t.Fatalf("%d retirements, want 1: the owning timer retires the grant", got)
+	}
+	if n := h.timers.live(); n != 0 {
+		t.Fatalf("%d retry timers scheduled, want 0", n)
+	}
+}
+
+// TestRetryRetiresADroppedGrantOfAnotherAuthorization: a close on another
+// authorization takes the connector's timer while the first retirement is in
+// flight and fails. Nothing else would retire the first grant, so it is
+// retired again at once.
+func TestRetryRetiresADroppedGrantOfAnotherAuthorization(t *testing.T) {
+	h := failFirstRetire(t, func(h *harness, g Grant) {
+		other := g
+		other.Authorization = g.Authorization + "-next"
+		h.a.mu.Lock()
+		h.a.graced[g.Connector] = &graceTimer{grant: other, stop: func() bool { return true }}
+		h.a.mu.Unlock()
+	})
+	if got := h.retiredCounts()["a1"]; got != 2 {
+		t.Fatalf("%d retirements, want the failed one and one more", got)
+	}
+	if n := h.timers.live(); n != 0 {
+		t.Fatalf("%d retry timers scheduled, want 0", n)
 	}
 }

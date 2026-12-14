@@ -243,7 +243,7 @@ var (
 	}, []string{labels.Outcome})
 	retireFailures = metrics.NewCounter(prometheus.CounterOpts{
 		Name: "galactic_masque_retire_failures_total",
-		Help: "Grant retirements the authority did not accept; a grace retirement is retried with backoff.",
+		Help: "Grant retirements that failed.",
 	})
 	leaseLosses = metrics.NewCounter(prometheus.CounterOpts{
 		Name: "galactic_masque_lease_losses_total",
