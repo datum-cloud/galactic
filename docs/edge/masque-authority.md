@@ -84,7 +84,7 @@ Until then, `authorize` answers 503 with body `{"error":"Service Unavailable","r
 - its record is at another revision; or
 - it reached `validUntil` less MaxSkew without renewal.
 
-Retired incarnations that core has released are deleted as the retry rule above allows. A provider retires the grants of the requests it ends at shutdown, so a connector it served can be admitted elsewhere without waiting for the sweep. The provider learns of a revocation from its next `refresh` (403), at most 5 s later. The service's `validUntil` is the backstop if the provider, the authority or the API stalls: no packets 31 s after a committed revocation, or 1 s after credential expiry. Revocation push notifications are not built. Revoking one connector never touches another connector's incarnation, and the shared instance Lease keeps renewing.
+Retired incarnations that core has released are deleted as the retry rule above allows. A provider retires the grant of every request it ends, on a client's disconnect as well as at shutdown, so the client's authorization ends at once and a connector it served can be admitted elsewhere without waiting for the sweep. The provider learns of a revocation from its next `refresh` (403), at most 5 s later. The service's `validUntil` is the backstop if the provider, the authority or the API stalls: no packets 31 s after a committed revocation, or 1 s after credential expiry. Revocation push notifications are not built. Revoking one connector never touches another connector's incarnation, and the shared instance Lease keeps renewing.
 
 ## Authorized keys
 
