@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/vishvananda/netlink"
-	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -530,45 +529,17 @@ func deleteInstanceIfUnoccupied(o OrphanedCRD, del func() error) error {
 	})
 }
 
-// activeVPCsFromEndpointSlices returns every VPC named by an EndpointSlice
-// carrying crdnames.LabelTenantID, cluster-wide. It is the same label the
-// ingress sidecar watches to decide it needs a local VRF for that VPC,
-// independent of any BGPAdvertisement or BGPVRFInstance CRD.
-//
-// Without this, a VRF the sidecar created for its own outbound routing, which
-// no CNI attachment ever advertises, is reaped as orphaned on the next sweep
-// and every later reconcile fails to find a VRF interface. SweepEBPFVRFTable
-// makes the equivalent exemption one layer down, at the eBPF map, by reserving
-// a block; this is the kernel-interface layer, which needs its own because
-// CollectOrphanedVRFs runs inside galactic-router, which has neither the
-// /sys/fs/bpf mount nor CAP_BPF to read that map.
-//
-// Not scoped to this node, unlike the BGPAdvertisement check above: an
-// EndpointSlice carries no node affinity to filter on, so the conservative
-// direction is to err away from reaping. A cross-node BGPAdvertisement is
-// excluded to avoid a false "still alive"; a cross-node EndpointSlice is
-// included to avoid a false "orphaned".
-func activeVPCsFromEndpointSlices(ctx context.Context, k8s client.Client) (map[string]struct{}, error) {
-	sliceList := &discoveryv1.EndpointSliceList{}
-	if err := k8s.List(ctx, sliceList, client.HasLabels{crdnames.LabelTenantID}); err != nil {
-		return nil, fmt.Errorf("list tenant EndpointSlices: %w", err)
-	}
-
-	vpcs := make(map[string]struct{}, len(sliceList.Items))
-	for _, slice := range sliceList.Items {
-		vpc, _, ok := crdnames.ParseTenantIdentifier(slice.Labels[crdnames.LabelTenantID])
-		if !ok {
-			continue
-		}
-		addVPC(vpcs, vpc)
-	}
-	return vpcs, nil
+// sidecarOwnedVRF reports whether v carries a routing table from the ingress
+// sidecar's range, vrf.SidecarTableIDBase and above. The host allocates its
+// tables below that base, so such a VRF is the sidecar's, in a namespace it
+// shares with GC, and GC never collects it. The sidecar removes its own VRFs.
+func sidecarOwnedVRF(v *netlink.Vrf) bool {
+	return v.Table >= vrf.SidecarTableIDBase
 }
 
 // CollectOrphanedVRFs scans the VRF interfaces on this node and returns those
 // whose VPC has no surviving BGPAdvertisement owned by nodeName's BGPRouters in
-// namespace, no ingress-sidecar EndpointSlice claiming it, and no edge
-// attachment using it.
+// namespace and no edge attachment using it.
 //
 // A VRF is orphaned when:
 //   - Its name matches the current per-VPC pattern or the legacy pattern that
@@ -581,7 +552,10 @@ func activeVPCsFromEndpointSlices(ctx context.Context, k8s client.Client) (map[s
 //     attachment it names. Only this node's own advertisements can vouch for
 //     a local VRF, since another node may reuse the same VPC for an unrelated
 //     attachment.
-//   - No EndpointSlice claims the VPC, per activeVPCsFromEndpointSlices.
+//   - Its table is not in the ingress sidecar's range, per sidecarOwnedVRF.
+//     An ingress sidecar on this node vouches for a VPC on the host side
+//     through its gateway BGPAdvertisement, like any attachment. Pods of the
+//     VPC on other nodes do not count: they need no VRF here.
 //   - No edge attachment uses the VPC on this node, per edge.VPCs. An edge
 //     attachment's host link is enslaved to this same VRF.
 //   - No link is enslaved to it. A VPC's first ADD enslaves its host link
@@ -616,13 +590,6 @@ func CollectOrphanedVRFs(
 		addVPC(activeVPCs, vpcFromName(adv.Name))
 	}
 
-	sidecarVPCs, err := activeVPCsFromEndpointSlices(ctx, k8s)
-	if err != nil {
-		return nil, err
-	}
-	for vpc := range sidecarVPCs {
-		addVPC(activeVPCs, vpc)
-	}
 	edgeVPCs, err := edge.VPCs(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("find VPCs edge attachments use: %w", err)
@@ -643,7 +610,7 @@ func CollectOrphanedVRFs(
 			// Not a Galactic VRF — skip.
 			continue
 		}
-		if vpcInSet(activeVPCs, vpc) {
+		if vpcInSet(activeVPCs, vpc) || sidecarOwnedVRF(v) {
 			continue
 		}
 		if slaves, ok := occupied[vpc]; ok {
