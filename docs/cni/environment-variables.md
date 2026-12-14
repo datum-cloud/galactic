@@ -333,7 +333,9 @@ writes it where the datapath and the CNI plugins read it. See the
 
 The skb mark `usid_ingress` sets on a packet whose ingress policy it already
 decided and delivers through the host interface (a tap, or a neighbor not yet
-resolved), so `tp_deliver` passes it without deciding it twice. It must not
+resolved), so `tp_deliver` passes it without deciding it twice. `tp_deliver`
+honors it only on a packet received on an interface Galactic does not manage,
+so a host-originated packet carrying it is still decided. It must not
 collide with a mark another component on the node uses, such as the primary
 CNI's or kube-proxy's; check the node's netfilter and routing rules before
 changing it. `0` disables it, which counts such packets twice. Read by
