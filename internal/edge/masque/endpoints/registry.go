@@ -77,8 +77,7 @@ type Registry struct {
 	legacyCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 
 	// watches, when set, replaces the time since a pass reached an entry as
-	// the proof that the entry is current. eventAt is when a watch last
-	// reported a change; both are guarded by mu.
+	// the proof that the entry is current. Both are guarded by mu.
 	watches Liveness
 	secrets SecretLiveness
 	// events are the times watches reported a change, oldest first, and
@@ -411,13 +410,10 @@ func (registry *Registry) nextInvalid() time.Time {
 	}
 	for _, current := range registry.entries {
 		soonest(current.expires)
-		switch {
-		case registry.watches == nil:
+		if registry.watches == nil {
 			soonest(current.checked.Add(MaxStaleness))
-		default:
-			if pending := registry.pendingSince(current.checked); !pending.IsZero() {
-				soonest(pending.Add(MaxStaleness))
-			}
+		} else if pending := registry.pendingSince(current.checked); !pending.IsZero() {
+			soonest(pending.Add(MaxStaleness))
 		}
 	}
 	return next

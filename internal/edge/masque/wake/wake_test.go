@@ -275,7 +275,8 @@ func TestSetResumesAClosedWatchWithoutANewRun(t *testing.T) {
 	set.Start(ctx)
 	eventually(t, "the watch", set.Live)
 	<-tr.C()
-	if err := c.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "first"}}); err != nil {
+	first := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: firstConfigMap}}
+	if err := c.Create(ctx, first); err != nil {
 		t.Fatal(err)
 	}
 	receive(t, tr.C(), "an event that gives the watch its resource version")
@@ -316,7 +317,8 @@ func TestSetFailsClosedWhenAClosedWatchDoesNotReopen(t *testing.T) {
 	set.Start(ctx)
 	eventually(t, "the watch", set.Live)
 	<-tr.C()
-	if err := c.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "first"}}); err != nil {
+	first := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: firstConfigMap}}
+	if err := c.Create(ctx, first); err != nil {
 		t.Fatal(err)
 	}
 	receive(t, tr.C(), "an event that gives the watch its resource version")
@@ -363,7 +365,8 @@ func TestSetIsLiveAgainAfterAQuickRefusedReopen(t *testing.T) {
 	set.Start(ctx)
 	eventually(t, "the watch", set.Live)
 	<-tr.C()
-	if err := c.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "first"}}); err != nil {
+	first := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: firstConfigMap}}
+	if err := c.Create(ctx, first); err != nil {
 		t.Fatal(err)
 	}
 	receive(t, tr.C(), "an event that gives the watch its resource version")
@@ -587,3 +590,5 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 	defer l.mu.Unlock()
 	return l.w.Write(p)
 }
+
+const firstConfigMap = "first"

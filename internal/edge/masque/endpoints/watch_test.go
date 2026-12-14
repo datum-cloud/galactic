@@ -704,7 +704,9 @@ func (s *secretLiveness) SecretGen(string) uint64 { s.mu.Lock(); defer s.mu.Unlo
 
 // registryAt is a registry whose clock the test moves, with one endpoint
 // applied by a check that began at the clock's start.
-func registryAt(t *testing.T) (*Registry, *galacticv1alpha1.MASQUEEndpoint, *corev1.Secret, *liveness, *secretLiveness, *time.Time) {
+func registryAt(t *testing.T) (
+	*Registry, *galacticv1alpha1.MASQUEEndpoint, *corev1.Secret, *liveness, *secretLiveness, *time.Time,
+) {
 	t.Helper()
 	endpoint, secret := testEndpoint(t, "window", time.Now().Add(time.Hour))
 	registry := NewRegistry()
