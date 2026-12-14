@@ -73,10 +73,11 @@ listening() {
 stop_listener() {
   kc -n ns60 exec deploy/backend-a -- sh -c 'pkill -f "TCP6-LISTE[N]"'
 }
+# start_listener restarts backend-a's TCP responder as backend.yaml runs it.
 start_listener() {
   kc -n ns60 exec -i deploy/backend-a -- sh -s <<'EOF'
 reply='echo "$POD_NAME $SOCAT_PEERADDR"'
-setsid socat TCP6-LISTEN:80,reuseaddr,fork SYSTEM:"$reply" </dev/null >/dev/null 2>&1 &
+setsid socat TCP6-LISTEN:80,reuseaddr,fork SYSTEM:"$reply",nofork </dev/null >/dev/null 2>&1 &
 EOF
 }
 
