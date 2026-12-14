@@ -115,6 +115,8 @@ type listenerHarness struct {
 
 	bmu      sync.Mutex
 	bindings []binding
+	// bound counts ListenerConfig.Bound calls.
+	bound atomic.Int64
 }
 
 func newListenerHarness(t *testing.T) *listenerHarness {
@@ -133,7 +135,16 @@ func newListenerHarnessServing(t *testing.T, srv ListenerServer) *listenerHarnes
 // on address, such as "[::1]:0" for IPv6.
 func newListenerHarnessOn(t *testing.T, srv ListenerServer, address string) *listenerHarness {
 	t.Helper()
+	return newListenerHarnessRetrying(t, srv, address, 0)
+}
+
+// newListenerHarnessRetrying is newListenerHarnessOn whose adapter waits
+// retry before it repeats a failed pass; zero is the harness's 2 ms.
+func newListenerHarnessRetrying(t *testing.T, srv ListenerServer, address string, retry time.Duration,
+) *listenerHarness {
+	t.Helper()
 	lh := &listenerHarness{harness: newHarness(t), srv: &fakeServer{}, address: address}
+	lh.retry = retry
 	if srv == nil {
 		srv = lh.srv
 	}
@@ -146,7 +157,8 @@ func newListenerHarnessOn(t *testing.T, srv ListenerServer, address string) *lis
 	}, lh.accepted)
 	lh.beforeStart = func(a *Adapter) {
 		l, err := NewListener(a, ListenerConfig{Namespace: listenerNS, Name: listenerName, UDPPort: 8443,
-			TCPPort: 8443, Server: srv, Listen: lh.listen})
+			TCPPort: 8443, Server: srv, Listen: lh.listen,
+			Bound: func() { lh.bound.Add(1) }})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -207,7 +219,7 @@ func (lh *listenerHarness) settle(reason string) *galacticv1alpha1.EdgeAttachmen
 	lh.t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		lh.l.reconcile(context.Background())
+		_ = lh.l.reconcile(context.Background())
 		if att := lh.listenerAttachment(); att != nil {
 			if c := meta.FindStatusCondition(att.Status.Conditions, galacticv1alpha1.EdgeAttachmentReady); c != nil &&
 				c.Reason == reason {
@@ -256,7 +268,7 @@ func TestListenerServesProgrammedAttachment(t *testing.T) {
 		t.Fatal("not serving once Ready")
 	}
 	// Further passes keep the binding.
-	lh.l.reconcile(context.Background())
+	_ = lh.l.reconcile(context.Background())
 	if n := len(lh.binds()); n != 1 {
 		t.Fatalf("an unchanged attachment was bound %d times", n)
 	}
@@ -286,7 +298,7 @@ func TestListenerRebindsReprogrammedAttachment(t *testing.T) {
 	if err := lh.c.Status().Update(context.Background(), att); err != nil {
 		t.Fatal(err)
 	}
-	lh.l.reconcile(context.Background())
+	_ = lh.l.reconcile(context.Background())
 	b := lh.binds()
 	if len(b) != 2 || b[1].addr != netip.MustParseAddr("fd00:e1::202") {
 		t.Fatalf("bindings after re-programming: %+v", b)
@@ -308,7 +320,7 @@ func TestListenerRebindsStoppedServer(t *testing.T) {
 	waitFor(t, "the failed HTTP/2 server to take the listener out of service", func() bool {
 		return !lh.l.Serving()
 	})
-	lh.l.reconcile(context.Background())
+	_ = lh.l.reconcile(context.Background())
 	if n := len(lh.binds()); n != 2 {
 		t.Fatalf("bound %d times, want a rebind after the server stopped", n)
 	}
@@ -337,7 +349,7 @@ func TestAdapterLeavesListenerAttachment(t *testing.T) {
 		t.Fatal("the adapter served a grant naming the listener's service")
 	}
 	lh.clock.advance(2 * time.Minute)
-	lh.a.check(context.Background())
+	_ = lh.a.check(context.Background())
 	if lh.listenerAttachment() == nil {
 		t.Fatal("the adapter deleted the listener attachment as idle")
 	}
@@ -369,7 +381,7 @@ func TestListenerStopAndDelete(t *testing.T) {
 	if lh.l.Serving() {
 		t.Fatal("still serving after Stop")
 	}
-	lh.l.reconcile(context.Background())
+	_ = lh.l.reconcile(context.Background())
 	if n := len(lh.binds()); n != 1 {
 		t.Fatal("a pass after Stop bound the listener again")
 	}
@@ -410,7 +422,7 @@ func TestListenerDraining(t *testing.T) {
 	if err := lh.c.Status().Update(context.Background(), att); err != nil {
 		t.Fatal(err)
 	}
-	lh.l.reconcile(context.Background())
+	_ = lh.l.reconcile(context.Background())
 	if !lh.l.Serving() || len(lh.binds()) != 1 {
 		t.Fatal("a draining attachment stopped serving its open connections")
 	}

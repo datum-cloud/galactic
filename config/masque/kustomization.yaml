@@ -21,5 +21,6 @@ resources:
   - serviceaccount.yaml
   - rbac.yaml
   - endpoint-status-policy.yaml
+  - endpoint-fence-policy.yaml
   - authorized-key-status-policy.yaml
   - edgeprovider.yaml

@@ -408,7 +408,7 @@ func TestControllerDuplicateRegistrationsFailClosed(t *testing.T) {
 		duplicate, _ := testEndpoint(t, "duplicate", time.Now().Add(time.Hour))
 		duplicate.Spec.Hostname = endpoint.Spec.Hostname
 		if foreignProvider {
-			duplicate.Spec.Provider = "other"
+			duplicate.Spec.Provider = otherName
 		}
 		controller := testController(t, endpoint, secret)
 		if err := syncBoth(t.Context(), controller); err != nil {

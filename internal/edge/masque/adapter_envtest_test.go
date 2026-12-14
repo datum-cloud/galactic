@@ -196,11 +196,11 @@ func (f *coreFixture) apply(path string) {
 
 // as is a client for user whose token carries extra, holding only the
 // permissions RBAC grants it.
-func (f *coreFixture) as(t testing.TB, user string, groups []string, extra map[string][]string) client.Client {
+func (f *coreFixture) as(t testing.TB, user string, groups []string, extra map[string][]string) client.WithWatch {
 	t.Helper()
 	cfg := rest.CopyConfig(f.cfg)
 	cfg.Impersonate = rest.ImpersonationConfig{UserName: user, Groups: groups, Extra: extra}
-	c, err := client.New(cfg, client.Options{Scheme: f.scheme})
+	c, err := client.NewWithWatch(cfg, client.Options{Scheme: f.scheme})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -457,7 +457,7 @@ func (f *coreFixture) adapter(t testing.TB, pod, tokenPod *corev1.Pod) *Adapter 
 			RunAsUser: 65532, RunAsGroup: 65532},
 		Claims: &claim.Instance{ID: rand.Text(), Clock: timing.BootClock, Params: shortParams,
 			Store: provider.InstanceStore{Client: c, Namespace: coreProviderNS, Duration: shortParams.Duration}},
-		Renew: 300 * time.Millisecond, Poll: 50 * time.Millisecond, Prepare: 20 * time.Second, Idle: time.Hour,
+		Renew: 300 * time.Millisecond, Retry: 50 * time.Millisecond, Prepare: 20 * time.Second, Idle: time.Hour,
 	})
 	if err != nil {
 		t.Fatal(err)

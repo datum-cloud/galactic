@@ -237,7 +237,7 @@ func TestTelemetryRequestEnds(t *testing.T) {
 			if err := h.c.Status().Update(context.Background(), rt); err != nil {
 				h.t.Fatal(err)
 			}
-			h.a.check(context.Background())
+			_ = h.a.check(context.Background())
 			if got := claims(claimRevoked) - before; got != 1 {
 				h.t.Fatalf("revoked route claims rose by %v, want 1", got)
 			}
@@ -250,7 +250,7 @@ func TestTelemetryRequestEnds(t *testing.T) {
 			if err := h.c.Status().Update(context.Background(), att); err != nil {
 				h.t.Fatal(err)
 			}
-			h.a.check(context.Background())
+			_ = h.a.check(context.Background())
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

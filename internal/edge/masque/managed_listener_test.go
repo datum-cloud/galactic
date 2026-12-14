@@ -258,7 +258,7 @@ func testManagedPublicListener(t *testing.T, address string) {
 		t.Fatal(err)
 	}
 	synchronize()
-	lh.l.reconcile(t.Context())
+	_ = lh.l.reconcile(t.Context())
 	check(first, firstSecret, false)
 	check(second, secondSecret, true)
 	check(legacy, legacySecret, true)

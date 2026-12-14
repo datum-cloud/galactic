@@ -21,6 +21,7 @@ import (
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/claim"
 	"go.datum.net/galactic/internal/edge/connectip"
+	"go.datum.net/galactic/internal/edge/masque/wake"
 	"go.datum.net/galactic/internal/edge/provider"
 	"go.datum.net/galactic/internal/edge/timing"
 )
@@ -73,10 +74,13 @@ type Config struct {
 	// Renew is how often the lease is renewed. Zero means
 	// timing.RenewInterval.
 	Renew time.Duration
-	// Poll is how often the adapter rechecks its attachments and routes,
-	// and how often a request waits between reads while they are prepared.
-	// Zero means one second.
-	Poll time.Duration
+	// Retry is the wait before a check, read or write that failed is tried
+	// again, and the first wait of a backoff that grows to five times it. It
+	// is also how long a request waits between reads while the adapter has
+	// no watch established. Nothing else repeats: the adapter checks its
+	// attachments and routes when a watch reports a change. Zero means one
+	// second.
+	Retry time.Duration
 	// AuthorizeTimeout bounds each Authorizer.Authorize call, the part of
 	// admission an unauthenticated client can start. Zero means 3 seconds.
 	AuthorizeTimeout time.Duration
@@ -94,6 +98,9 @@ type Config struct {
 	// renews the grant in place. When it passes, the grant is retired. Zero
 	// means DefaultRetireGrace; negative retires at once.
 	RetireGrace time.Duration
+	// LeaseChanged, when set, runs when the instance gains, loses or
+	// changes its lease, which is when Ready changes.
+	LeaseChanged func()
 }
 
 // DefaultRetireGrace is the default Config.RetireGrace.
@@ -159,6 +166,14 @@ type Adapter struct {
 	sessions    map[uint64]*session
 	// listener is the public listener, or nil. Its attachment is its own.
 	listener *Listener
+
+	// events wakes the requests waiting on their attachment or route, and
+	// checks wakes the check loop, whenever a watch reports a change of an
+	// object of this pod.
+	events wake.Broadcast
+	checks *wake.Trigger
+	// watches is the set of watches Run started, or nil before it.
+	watches atomic.Pointer[wake.Set]
 }
 
 // New validates cfg and returns an Adapter.
@@ -179,8 +194,8 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.Renew == 0 {
 		cfg.Renew = timing.RenewInterval
 	}
-	if cfg.Poll == 0 {
-		cfg.Poll = time.Second
+	if cfg.Retry == 0 {
+		cfg.Retry = time.Second
 	}
 	if cfg.AuthorizeTimeout == 0 {
 		cfg.AuthorizeTimeout = 3 * time.Second
@@ -205,7 +220,8 @@ func New(cfg Config) (*Adapter, error) {
 		cfg: cfg, log: log, attachments: map[string]*attachment{}, routes: map[string]*route{},
 		sessions: map[uint64]*session{}, pending: map[string]bool{}, deferred: map[string]Grant{},
 		revokedAt: map[string]uint64{}, retiredAt: map[string]time.Time{}, graced: map[string]*graceTimer{},
-		after: func(d time.Duration, f func()) func() bool { return time.AfterFunc(d, f).Stop },
+		after:  func(d time.Duration, f func()) func() bool { return time.AfterFunc(d, f).Stop },
+		checks: wake.NewTrigger(),
 	}
 	a.stop, a.cancelStop = context.WithCancel(context.Background())
 	return a, nil
@@ -260,11 +276,18 @@ func (a *Adapter) Start(ctx context.Context) error {
 	return nil
 }
 
-// Run renews the instance's lease and rechecks the adapter's attachments and
-// routes until ctx ends. Renewal runs on its own worker, so a slow check
-// never delays it. Run returns early only when the instance's lease can
-// never be held, as when its name is taken.
+// Run renews the instance's lease and checks the adapter's attachments and
+// routes until ctx ends. The checks run when a watch of this pod's
+// attachments and routes reports a change, when an attachment's idle time
+// ends, and, while a watch is down or a check failed, after a backoff.
+// Renewal runs on its own worker, so a slow check never delays it. Run
+// returns early only when the instance's lease can never be held, as when
+// its name is taken.
 func (a *Adapter) Run(ctx context.Context) error {
+	watcher, ok := a.cfg.Client.(client.WithWatch)
+	if !ok {
+		return errors.New("masque: Config.Client cannot watch")
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	renewErr := make(chan error, 1)
@@ -273,16 +296,96 @@ func (a *Adapter) Run(ctx context.Context) error {
 		cancel()
 		renewErr <- err
 	}()
-	t := time.NewTicker(a.cfg.Poll)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return <-renewErr
-		case <-t.C:
-			a.check(ctx)
+	set := wake.NewSet(watcher, a.wakeAll, a.watchList()...)
+	set.Changed = a.wakeAll
+	a.watches.Store(set)
+	set.Start(ctx)
+	checked := make(chan struct{})
+	go func() {
+		defer close(checked)
+		(&wake.Loop{Trigger: a.checks, Backoff: wake.Backoff{Min: a.cfg.Retry, Max: 5 * a.cfg.Retry},
+			Deadline: a.nextIdle, Pass: func(ctx context.Context) error {
+				// A watch that is down reports nothing, so the checks go on
+				// by backoff until it is back.
+				set.Reopen()
+				err := a.check(ctx)
+				if !set.Live() && err == nil {
+					err = errNoWatch
+				}
+				return err
+			}}).Run(ctx)
+	}()
+	<-ctx.Done()
+	<-checked
+	return <-renewErr
+}
+
+var errNoWatch = errors.New("masque: a watch is not established")
+
+// watching reports whether Run's watches are all established.
+func (a *Adapter) watching() bool {
+	set := a.watches.Load()
+	return set != nil && set.Live()
+}
+
+// wakeAll runs everything that waits on a change of this pod's objects.
+func (a *Adapter) wakeAll() {
+	a.events.Fire()
+	a.checks.Fire()
+	a.listener.poke()
+}
+
+// watchList is what Run watches: the pod's attachments, the routes it
+// holds or has claimed, and the listener's EdgeService.
+func (a *Adapter) watchList() []*wake.Watch {
+	in := client.InNamespace(a.cfg.Pod.Namespace)
+	watches := []*wake.Watch{
+		{List: &galacticv1alpha1.EdgeAttachmentList{}, Options: []client.ListOption{in},
+			Match: func(obj client.Object) bool {
+				att, ok := obj.(*galacticv1alpha1.EdgeAttachment)
+				return ok && att.Spec.PodUID == a.cfg.Pod.UID
+			}},
+		{List: &galacticv1alpha1.EdgeRouteList{}, Options: []client.ListOption{in},
+			Match: func(obj client.Object) bool {
+				rt, ok := obj.(*galacticv1alpha1.EdgeRoute)
+				if !ok {
+					return false
+				}
+				if rt.Spec.Claim != nil && rt.Spec.Claim.HolderPodUID == a.cfg.Pod.UID {
+					return true
+				}
+				a.mu.Lock()
+				defer a.mu.Unlock()
+				_, known := a.routes[rt.Name]
+				return known
+			}},
+	}
+	if l := a.listener; l != nil {
+		watches = append(watches, &wake.Watch{List: &galacticv1alpha1.EdgeServiceList{},
+			Options: []client.ListOption{client.InNamespace(l.cfg.Namespace),
+				client.MatchingFields{"metadata.name": l.cfg.Name}},
+			Match: func(obj client.Object) bool { return obj.GetName() == l.cfg.Name }})
+	}
+	return watches
+}
+
+// nextIdle is when the first attachment no request holds has been idle for
+// cfg.Idle, or the zero time when there is none. It is a deadline the
+// adapter knows of: nothing reports an attachment's idleness.
+func (a *Adapter) nextIdle() time.Time {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var next time.Time
+	now, clock := time.Now(), a.cfg.Claims.Clock()
+	for _, e := range a.attachments {
+		if e.refs != 0 {
+			continue
+		}
+		if at := now.Add(e.idleSince + a.cfg.Idle - clock); next.IsZero() || at.Before(next) {
+			next = at
 		}
 	}
+	return next
 }
 
 func (a *Adapter) renewLoop(ctx context.Context) error {
@@ -357,6 +460,12 @@ func (a *Adapter) setLease(l *claim.Lease) {
 		previous.Epoch != l.Epoch || previous.Incarnation != l.Incarnation
 	if changed && a.listener != nil && a.listener.cfg.Invalidate != nil {
 		a.listener.cfg.Invalidate()
+	}
+	if changed {
+		a.listener.poke()
+		if a.cfg.LeaseChanged != nil {
+			a.cfg.LeaseChanged()
+		}
 	}
 }
 
@@ -1136,8 +1245,9 @@ func (a *Adapter) retireDeferred(ctx context.Context) {
 }
 
 // check ends the requests whose attachment or route is no longer current
-// and deletes attachments idle for longer than cfg.Idle.
-func (a *Adapter) check(ctx context.Context) {
+// and deletes attachments idle for longer than cfg.Idle. It returns an error
+// when it could not read an object it needed, so that it is tried again.
+func (a *Adapter) check(ctx context.Context) error {
 	a.mu.Lock()
 	atts := make([]*attachment, 0, len(a.attachments))
 	for _, e := range a.attachments {
@@ -1150,30 +1260,50 @@ func (a *Adapter) check(ctx context.Context) {
 		}
 	}
 	a.mu.Unlock()
+	errs := make([]error, 0, len(atts)+len(routes))
 	for _, e := range atts {
 		cctx, cancel := context.WithTimeout(ctx, checkTimeout)
-		a.checkAttachment(cctx, e)
+		errs = append(errs, a.checkAttachment(cctx, e))
 		cancel()
 	}
 	for _, r := range routes {
 		cctx, cancel := context.WithTimeout(ctx, checkTimeout)
-		a.checkRoute(cctx, r)
+		errs = append(errs, a.checkRoute(cctx, r))
 		cancel()
 	}
+	return errors.Join(errs...)
 }
 
 // checkTimeout bounds the API calls of one attachment's or route's check,
 // so a stalled call delays the others by at most that long.
 const checkTimeout = 5 * time.Second
 
-// wait sleeps for one poll interval or until ctx ends.
-func (a *Adapter) wait(ctx context.Context, state string) error {
-	t := time.NewTimer(a.cfg.Poll)
-	defer t.Stop()
+// waiting is what a preparation pass waits on after it made no progress.
+type waiting struct {
+	// state names it for the request's error.
+	state string
+	// retry is set when a read or write failed, so the pass is repeated
+	// after cfg.Retry whether or not a watch reports anything.
+	retry bool
+}
+
+// wait returns once next is closed, which a watch of this pod's objects does
+// when one changes, once cfg.Retry has passed when w says to retry or no
+// watch is established, or when ctx ends. The caller takes next before the
+// pass that returned w, so a change during the pass is not missed.
+func (a *Adapter) wait(ctx context.Context, w waiting, next <-chan struct{}) error {
+	var retry <-chan time.Time
+	if w.retry || !a.watching() {
+		t := time.NewTimer(a.cfg.Retry)
+		defer t.Stop()
+		retry = t.C
+	}
 	select {
 	case <-ctx.Done():
-		return fmt.Errorf("%s: %w", state, context.Cause(ctx))
-	case <-t.C:
+		return fmt.Errorf("%s: %w", w.state, context.Cause(ctx))
+	case <-next:
+		return nil
+	case <-retry:
 		return nil
 	}
 }
