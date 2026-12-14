@@ -39,13 +39,14 @@ const (
 	DropReasonVIPTTLExceeded             uint32 = 46
 	DropReasonListenerUnmatchedEgress    uint32 = 47
 	DropReasonRSRateLimited              uint32 = 48
+	DropReasonServiceRouteFragment       uint32 = 49
 )
 
 // DropReasonMetricIndices lists stable production counters. Diagnostic trace
 // slots between DropReasonCount and the service-route counters are deliberately
 // excluded from metrics.
 var DropReasonMetricIndices = func() []uint32 {
-	indices := make([]uint32, 0, DropReasonCount+8)
+	indices := make([]uint32, 0, DropReasonCount+9)
 	for index := range DropReasonCount {
 		indices = append(indices, index)
 	}
@@ -53,7 +54,7 @@ var DropReasonMetricIndices = func() []uint32 {
 		DropReasonServiceRouteDenied, DropReasonServiceRouteRedirectFailed,
 		DropReasonVIPXlatFailed, DropReasonVIPIPv4Fragment, DropReasonVIPUDPNoChecksum,
 		DropReasonVIPIPv4Backend, DropReasonVIPTTLExceeded, DropReasonListenerUnmatchedEgress,
-		DropReasonRSRateLimited)
+		DropReasonRSRateLimited, DropReasonServiceRouteFragment)
 }()
 
 // DropReasonNames maps each index to a short, stable, metrics-friendly name,
@@ -85,4 +86,5 @@ var DropReasonNames = map[uint32]string{
 	DropReasonVIPTTLExceeded:             "vip_ttl_exceeded",
 	DropReasonListenerUnmatchedEgress:    "listener_unmatched_egress",
 	DropReasonRSRateLimited:              "router_solicitation_rate_limited",
+	DropReasonServiceRouteFragment:       "service_route_fragment",
 }
