@@ -155,14 +155,17 @@ func (r *GoBGPRuntime) processEVPNPath(path *apiutil.Path, logPrefix string) {
 
 	prefix := addrToIPNet(ipPrefix.IPPrefix, int(ipPrefix.IPPrefixLength))
 	routePrefix := netip.PrefixFrom(ipPrefix.IPPrefix, int(ipPrefix.IPPrefixLength)).Masked()
+	// The EVPN route key: every originator advertises the prefix under its own
+	// route distinguisher, and the watch reports and withdraws each separately.
+	origin := evpnNLRI.String()
 
 	if path.Withdrawal {
 		slog.Info(logPrefix+": withdrawing route", "prefix", prefix, "table", tableID, "plain", install.plain)
 		if install.plain {
-			r.plain.withdraw(routePrefix)
+			r.plain.withdraw(routePrefix, origin)
 			return
 		}
-		if delErr := r.vrf.withdraw(vrfRouteKey{tableID: tableID, prefix: routePrefix}); delErr != nil {
+		if delErr := r.vrf.withdraw(vrfRouteKey{tableID: tableID, prefix: routePrefix}, origin); delErr != nil {
 			slog.Error(logPrefix+": route delete failed", "prefix", prefix, "table", tableID, "err", delErr)
 		}
 		return
@@ -173,12 +176,12 @@ func (r *GoBGPRuntime) processEVPNPath(path *apiutil.Path, logPrefix string) {
 	slog.Info(logPrefix+": installing route", "prefix", prefix, "gw", gw, "table", tableID, "plain", install.plain)
 	if install.plain {
 		// The reconciler installs it, and keeps its next hop current.
-		r.plain.set(routePrefix, gw)
+		r.plain.set(routePrefix, origin, gw)
 		return
 	}
 	// Retried by r.vrf until it installs or is withdrawn, since BGP will not
 	// deliver this path again unless it changes.
-	r.vrf.install(vrfRouteKey{tableID: tableID, prefix: routePrefix}, gw)
+	r.vrf.install(vrfRouteKey{tableID: tableID, prefix: routePrefix}, origin, gw)
 }
 
 // evpnGateway returns the SID an EVPN Type 5 path's route encapsulates toward.

@@ -81,6 +81,9 @@ var (
 	tenantSID   = net.ParseIP("fc00:0:a:42::")
 )
 
+// testOrigin names the single originator of a route in tests that have one.
+const testOrigin = "rd-a"
+
 // TestVRFRoutes_RetriesFailedInstall is the regression test for #676: a route
 // whose install failed while its uplink was unusable must be installed once
 // it is, with no new BGP event.
@@ -89,7 +92,7 @@ func TestVRFRoutes_RetriesFailedInstall(t *testing.T) {
 	var failing int
 	v := newVRFRoutes(func(n int) { failing = n })
 
-	v.install(tenantRoute, tenantSID)
+	v.install(tenantRoute, testOrigin, tenantSID)
 	if _, ok := f.entry(tenantRoute); ok {
 		t.Fatalf("route installed with no usable uplink")
 	}
@@ -126,8 +129,8 @@ func TestVRFRoutes_WithdrawStopsRetry(t *testing.T) {
 	var failing int
 	v := newVRFRoutes(func(n int) { failing = n })
 
-	v.install(tenantRoute, tenantSID)
-	if err := v.withdraw(tenantRoute); err != nil {
+	v.install(tenantRoute, testOrigin, tenantSID)
+	if err := v.withdraw(tenantRoute, testOrigin); err != nil {
 		t.Fatalf("withdraw: %v", err)
 	}
 	if failing != 0 {
@@ -148,8 +151,8 @@ func TestVRFRoutes_RetryUsesLatestGateway(t *testing.T) {
 	v := newVRFRoutes(nil)
 	otherSID := net.ParseIP("fc00:0:b:42::")
 
-	v.install(tenantRoute, tenantSID)
-	v.install(tenantRoute, otherSID)
+	v.install(tenantRoute, testOrigin, tenantSID)
+	v.install(tenantRoute, testOrigin, otherSID)
 	f.setUsable(tenantSID)
 	f.setUsable(otherSID)
 	v.retryPending()
@@ -166,8 +169,8 @@ func TestVRFRoutes_ForgetTable(t *testing.T) {
 	v := newVRFRoutes(func(n int) { failing = n })
 	otherVRF := vrfRouteKey{tableID: 43, prefix: tenantRoute.prefix}
 
-	v.install(tenantRoute, tenantSID)
-	v.install(otherVRF, tenantSID)
+	v.install(tenantRoute, testOrigin, tenantSID)
+	v.install(otherVRF, testOrigin, tenantSID)
 	v.forgetTable(tenantRoute.tableID)
 	if failing != 1 {
 		t.Errorf("failing = %d after forgetting one of two VRFs, want 1", failing)
@@ -193,7 +196,7 @@ func TestVRFRoutes_RunRetriesOnRouteChange(t *testing.T) {
 	v := newVRFRoutes(nil)
 	v.retry = time.Hour
 	v.debounce = time.Millisecond
-	v.install(tenantRoute, tenantSID)
+	v.install(tenantRoute, testOrigin, tenantSID)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
