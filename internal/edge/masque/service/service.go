@@ -96,6 +96,9 @@ type Config struct {
 	Limits connectip.Limits
 	// ShutdownTimeout is optional; see DefaultShutdownTimeout.
 	ShutdownTimeout time.Duration
+	// RetireGrace is how long a grant is kept after its client's last
+	// request ends; see masque.Config.RetireGrace.
+	RetireGrace time.Duration
 	// Log is optional and defaults to slog.Default().
 	Log *slog.Logger
 }
@@ -147,7 +150,7 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	a, err := masque.New(masque.Config{
 		Client: cfg.Client, Provider: cfg.Provider, Pod: cfg.Pod, Authorizer: cfg.Authorizer, Claims: claims,
-		OpenDevice: masque.OpenTUN, Log: log,
+		OpenDevice: masque.OpenTUN, Log: log, RetireGrace: cfg.RetireGrace,
 	})
 	if err != nil {
 		return err

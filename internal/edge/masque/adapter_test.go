@@ -7,6 +7,7 @@
 package masque
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -109,6 +110,10 @@ type harness struct {
 	// successors counts the authorizations issued after a retirement, per
 	// connector: Authorize names the latest in the grant it returns.
 	successors map[string]int
+	// grace is Config.RetireGrace; zero retires at once, as most tests
+	// expect. With it set the adapter's grace timers run on timers.
+	grace  time.Duration
+	timers fakeTimers
 	// beforeStart, when set, runs on the adapter before it starts.
 	beforeStart func(*Adapter)
 	// stallRoutes, while set, holds every EdgeRoute create and update until
@@ -252,7 +257,8 @@ func (h *harness) start() {
 	h.t.Helper()
 	a, err := New(Config{
 		Client: h.c, Provider: coreProvider, Authorizer: h, OpenDevice: h.open,
-		Pod: Pod{Namespace: testNS, Name: "masque-0", UID: testPod, Node: testNode, BootID: "boot"},
+		Pod:         Pod{Namespace: testNS, Name: "masque-0", UID: testPod, Node: testNode, BootID: "boot"},
+		RetireGrace: cmp.Or(h.grace, -time.Second),
 		Claims: &claim.Instance{ID: testHolder, Clock: h.clock.read, Store: &leaseStore{h: h, r: claim.Record{
 			Key: provider.InstanceName(testPod), Holder: testHolder, Incarnation: testIncarnation, Epoch: h.epoch(),
 			Version: "1"}}}, Now: h.wall,
@@ -260,6 +266,9 @@ func (h *harness) start() {
 	})
 	if err != nil {
 		h.t.Fatal(err)
+	}
+	if h.grace > 0 {
+		a.after = h.timers.after
 	}
 	if h.beforeStart != nil {
 		h.beforeStart(a)
@@ -1683,6 +1692,7 @@ func TestQuickReconnectKeepsGrant(t *testing.T) {
 	serve(old, nil)
 	cur := h.admit(credA1)
 	<-old.(*session).closed
+	h.a.ending.Wait()
 	if retired := h.retiredCounts(); len(retired) != 0 {
 		t.Fatalf("the replaced request retired %v while the reconnect holds the grant", retired)
 	}
@@ -1788,6 +1798,7 @@ func TestShutdownSparesReplacedRequest(t *testing.T) {
 	h.a.BeginShutdown()
 	cur := h.admit(credA1)
 	<-old.(*session).closed
+	h.a.ending.Wait()
 	if retired := h.retiredCounts(); len(retired) != 0 {
 		t.Fatalf("the replaced request retired %v", retired)
 	}
@@ -2263,4 +2274,153 @@ func TestRevokeDuringAdmission(t *testing.T) {
 	}
 	l := h.admit(credA1)
 	defer func() { _ = l.Close() }()
+}
+
+// fakeTimers is a clock that moves only when a test advances it.
+type fakeTimers struct {
+	mu     sync.Mutex
+	now    time.Duration
+	timers []*fakeTimer
+}
+
+type fakeTimer struct {
+	at      time.Duration
+	f       func()
+	stopped bool
+}
+
+func (c *fakeTimers) after(d time.Duration, f func()) func() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := &fakeTimer{at: c.now + d, f: f}
+	c.timers = append(c.timers, t)
+	return func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		was := !t.stopped
+		t.stopped = true
+		return was
+	}
+}
+
+// advance moves the clock by d and runs the timers that fall due.
+func (c *fakeTimers) advance(d time.Duration) {
+	c.mu.Lock()
+	c.now += d
+	var due []*fakeTimer
+	for _, t := range c.timers {
+		if !t.stopped && t.at <= c.now {
+			t.stopped = true
+			due = append(due, t)
+		}
+	}
+	c.mu.Unlock()
+	for _, t := range due {
+		t.f()
+	}
+}
+
+// TestReconnectWithinGraceRenewsInPlace reconnects before the grace passes:
+// the grant is never retired, and it is retired once after the reconnect's
+// own request ends and the grace passes.
+func TestReconnectWithinGraceRenewsInPlace(t *testing.T) {
+	h := newHarness(t)
+	h.grace = 10 * time.Second
+	h.start()
+	old := h.admit(credA1)
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.timers.advance(9 * time.Second)
+	if retired := h.retiredCounts(); len(retired) != 0 {
+		t.Fatalf("retired %v inside the grace", retired)
+	}
+	l := h.admit(credA1)
+	h.timers.advance(time.Minute)
+	if retired := h.retiredCounts(); len(retired) != 0 {
+		t.Fatalf("the reconnect's grant was retired while its request was open: %v", retired)
+	}
+	expectLive(t, l, "the grace passing")
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.timers.advance(10 * time.Second)
+	if retired := h.retiredCounts(); retired["a1"] != 1 || len(retired) != 1 {
+		t.Fatalf("retired %v, want a1 once", retired)
+	}
+}
+
+// TestNoReconnectRetiresAtGrace retires the grant when the grace passes
+// and not before.
+func TestNoReconnectRetiresAtGrace(t *testing.T) {
+	h := newHarness(t)
+	h.grace = 10 * time.Second
+	h.start()
+	if err := h.admit(credA1).Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.timers.advance(10*time.Second - time.Nanosecond)
+	if retired := h.retiredCounts(); len(retired) != 0 {
+		t.Fatalf("retired %v before the grace passed", retired)
+	}
+	h.timers.advance(time.Nanosecond)
+	if retired := h.retiredCounts(); retired["a1"] != 1 || len(retired) != 1 {
+		t.Fatalf("retired %v, want a1 once", retired)
+	}
+	h.timers.advance(time.Hour)
+	if retired := h.retiredCounts(); retired["a1"] != 1 {
+		t.Fatalf("retired %v, want a1 once", retired)
+	}
+}
+
+// TestShutdownRetiresGracedGrantAtOnce does not wait out the grace.
+func TestShutdownRetiresGracedGrantAtOnce(t *testing.T) {
+	h := newHarness(t)
+	h.grace = 10 * time.Second
+	h.start()
+	if err := h.admit(credA1).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if retired := h.retiredCounts(); len(retired) != 0 {
+		t.Fatalf("retired %v inside the grace", retired)
+	}
+	if err := h.a.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if retired := h.retiredCounts(); retired["a1"] != 1 || len(retired) != 1 {
+		t.Fatalf("shutdown retired %v, want a1 once", retired)
+	}
+	h.timers.advance(time.Hour)
+	if retired := h.retiredCounts(); retired["a1"] != 1 {
+		t.Fatalf("the stopped timer retired again: %v", retired)
+	}
+}
+
+// TestParallelStreamHoldsGrant keeps the grant while another request of the
+// connector holds its authorization: the replaced request ending schedules
+// nothing, and the grace starts only when the last one ends.
+func TestParallelStreamHoldsGrant(t *testing.T) {
+	h := newHarness(t)
+	h.grace = 10 * time.Second
+	h.start()
+	old := h.admit(credA1)
+	serve(old, nil)
+	cur := h.admit(credA1)
+	<-old.(*session).closed
+	h.a.ending.Wait()
+	h.timers.advance(time.Hour)
+	if retired := h.retiredCounts(); len(retired) != 0 {
+		t.Fatalf("retired %v while a request held the grant", retired)
+	}
+	if err := cur.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.timers.advance(9 * time.Second)
+	if retired := h.retiredCounts(); len(retired) != 0 {
+		t.Fatalf("retired %v inside the grace", retired)
+	}
+	h.timers.advance(time.Second)
+	if retired := h.retiredCounts(); retired["a1"] != 1 || len(retired) != 1 {
+		t.Fatalf("retired %v, want a1 once", retired)
+	}
 }

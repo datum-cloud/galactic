@@ -180,9 +180,9 @@ func (s *session) Close() error {
 // close is Close with the release of the route claim bounded by ctx. It
 // closes the request's packet registration before dropping its references,
 // so packets the device queued for this request are discarded with it. It
-// then retires the request's grant, unless a newer request of the connector
-// on this pod may hold it, so a client that disconnected does not stay
-// authorized until its grant lapses.
+// then retires the request's grant after RetireGrace, unless a newer request
+// of the connector on this pod holds it, so a client that disconnected does
+// not stay authorized until its grant lapses.
 func (s *session) close(ctx context.Context) {
 	s.closeOnce.Do(func() {
 		s.end(reasonClosed)
@@ -197,18 +197,21 @@ func (s *session) close(ctx context.Context) {
 		s.a.mu.Unlock()
 		s.a.releaseRoute(ctx, s.rt)
 		s.a.releaseAttachment(s.att)
+		s.a.ending.Add(1)
+		defer s.a.ending.Done()
 		if s.a.retiring.Load() {
 			// Shutdown releases the attachments and the lease once every
 			// request is closed, and the grants go first.
-			s.a.retireEnded(ctx, s.grant)
+			s.a.retireAfterGrace(ctx, s.grant)
 			close(s.closed)
 			return
 		}
 		close(s.closed)
 		// In service the retirement follows closed, so a replacement
 		// waiting for this request to stop does not wait on the authority
-		// too.
-		s.a.retireEnded(ctx, s.grant)
+		// too, and waits out RetireGrace so that a reconnect keeps the
+		// grant.
+		s.a.retireAfterGrace(ctx, s.grant)
 	})
 }
 
