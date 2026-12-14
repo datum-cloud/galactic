@@ -25,6 +25,11 @@ import (
 
 const FenceLabel = "masque.galactic.datumapis.com/endpoint-fence"
 
+// FenceAnnotation is set on a MASQUEEndpoint by the fence's writer to the
+// revision the endpoint's fence accepts. The provider cannot watch fences, so
+// this change of the endpoint is what tells it to read the fence again.
+const FenceAnnotation = "masque.galactic.datumapis.com/fence-revision"
+
 const stateApplied = "Applied"
 const stateDisabled = "Disabled"
 const stateError = "Error"
@@ -67,9 +72,8 @@ type Controller struct {
 	wakeOnce sync.Once
 	wakeup   *wake.Trigger
 	// awaiting is set by a pass that left an enabled endpoint unserved only
-	// because its fence or certificate Secret did not exist yet. The
-	// provider cannot list or watch either, so Run repeats such a pass by
-	// backoff. Sync sets it while it holds syncGate.
+	// because its certificate Secret did not exist yet. The provider cannot
+	// list or watch Secrets, so Run repeats such a pass by backoff. Sync sets it while it holds syncGate.
 	awaiting atomic.Bool
 
 	// passAt and passGen are when and in which run of the watches the
@@ -263,6 +267,7 @@ func (controller *Controller) syncEndpoint(ctx context.Context, endpoint *galact
 	duplicate bool) (applyErr, reportErr error, stop bool) {
 	spec := endpoint.Spec
 	applyErr = ValidateSpec(spec)
+	awaitsSecret := false
 	if duplicate {
 		applyErr = errors.New("duplicate endpoint identity or hostname")
 	}
@@ -275,24 +280,16 @@ func (controller *Controller) syncEndpoint(ctx context.Context, endpoint *galact
 		controller.Registry.Remove(spec.Hostname)
 	} else if applyErr = controller.activate(ctx, endpoint); abandoned(applyErr) {
 		return applyErr, nil, true
+	} else {
+		// The fence accepted the endpoint, so a missing Secret is the one
+		// thing left to wait for, and nothing reports it.
+		awaitsSecret = apierrors.IsNotFound(applyErr)
 	}
-	if applyErr != nil && spec.Enabled && endpoint.DeletionTimestamp.IsZero() && waitsForDependency(applyErr) {
+	if applyErr != nil && spec.Enabled && endpoint.DeletionTimestamp.IsZero() && awaitsSecret {
 		controller.awaiting.Store(true)
 	}
 	return applyErr, controller.report(ctx, endpoint, applyErr), false
 }
-
-// waitsForDependency reports whether err says the endpoint's fence or
-// certificate Secret does not exist yet, or that its fence has not accepted
-// the endpoint's revision yet: states that end when another process writes
-// the object, not when the endpoint changes.
-func waitsForDependency(err error) bool {
-	return apierrors.IsNotFound(err) || errors.Is(err, RefusalError(errNotAccepted))
-}
-
-// errNotAccepted is the refusal of an endpoint whose fence is at another
-// revision.
-const errNotAccepted = "endpoint revision not accepted"
 
 // keeps reports whether a synchronization pass that failed should leave the
 // previous preparation in place. It does when the pass failed only on API
@@ -341,7 +338,7 @@ func (controller *Controller) Poke() { controller.trigger().Fire() }
 
 // errAwaiting is the error of a pass that must be repeated by backoff
 // because an endpoint waits on an object the provider has no watch for.
-var errAwaiting = errors.New("endpoints: an endpoint waits for its fence or certificate")
+var errAwaiting = errors.New("endpoints: an endpoint waits for its certificate Secret")
 
 func (controller *Controller) Prepared() bool {
 	prepared := controller.prepared.Load()
@@ -559,10 +556,13 @@ const syncTimeout = 3 * time.Second
 
 // Run synchronizes when a watch of the endpoints reports a change, when
 // Poke is called, and again after a pass that failed, or that left an endpoint
-// waiting for its fence or Secret, has waited out its backoff. It does not
-// poll. The provider may not list or watch Secrets or ConfigMaps, so what it
-// reads of them it reads by name, and the pass that finds one missing repeats
-// by backoff. While the endpoint watch is down the registry confirms nothing,
+// waiting for its Secret, has waited out its backoff. It does not poll. The
+// provider may not list or watch Secrets or ConfigMaps, so it reads them by
+// name. The fence's writer annotates the endpoint when its fence accepts a
+// revision (FenceAnnotation), which the endpoint watch reports. A Secret has
+// no such signal: a new Secret revision arrives with a change of the
+// endpoint's certificateRef, and only a Secret that does not exist yet when
+// its reference is first set is waited for, by backoff. While the endpoint watch is down the registry confirms nothing,
 // so its entries stop being served within MaxStaleness.
 func (controller *Controller) Run(ctx context.Context) {
 	watcher, ok := controller.Client.(client.WithWatch)
@@ -679,7 +679,7 @@ func acceptedFence(ctx context.Context, reader client.Reader, endpoint *galactic
 	}
 	if fence.Removed != !endpoint.DeletionTimestamp.IsZero() || fence.Name != endpoint.Name ||
 		fence.ObjectUID != string(endpoint.UID) || fence.Spec != endpoint.Spec {
-		return RefusalError(errNotAccepted)
+		return RefusalError("endpoint revision not accepted")
 	}
 	return nil
 }

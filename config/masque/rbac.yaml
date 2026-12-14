@@ -13,6 +13,12 @@ rules:
   - apiGroups: [galactic.datumapis.com]
     resources: [masqueendpoints, masqueauthorizedkeys]
     verbs: [get, list, watch]
+  # Recording on an endpoint the revision its fence accepts, so the provider,
+  # which cannot watch fences, learns of it. RBAC cannot narrow a patch to
+  # one annotation; the authority patches only that one.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [masqueendpoints]
+    verbs: [patch]
   - apiGroups: [galactic.datumapis.com]
     resources: [masqueauthorizedkeys/status]
     verbs: [get, update, patch]

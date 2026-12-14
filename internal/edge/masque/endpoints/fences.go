@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -24,8 +25,8 @@ type FenceController struct {
 	Retry wake.Backoff
 }
 
-// Run writes the fences when a watch of the endpoints or of the fences
-// reports a change, and again after a pass that failed has waited out its
+// Run writes the fences, and signals each on its endpoint, when a watch of
+// the endpoints or of the fences reports a change, and again after a pass that failed has waited out its
 // backoff. It does not poll.
 func (controller *FenceController) Run(ctx context.Context) {
 	watcher, ok := controller.Client.(client.WithWatch)
@@ -69,8 +70,13 @@ func (controller *FenceController) Sync(ctx context.Context) error {
 		if counts[endpoint.Spec.Hostname] != 1 || ValidateSpec(endpoint.Spec) != nil {
 			continue
 		}
-		if err := controller.fence(ctx, &endpoint, !endpoint.DeletionTimestamp.IsZero()); err != nil {
+		removed := !endpoint.DeletionTimestamp.IsZero()
+		if err := controller.fence(ctx, &endpoint, removed); err != nil {
 			failures = append(failures, err)
+		} else if !removed {
+			if err := controller.signal(ctx, &endpoint); err != nil {
+				failures = append(failures, err)
+			}
 		}
 	}
 	for _, config := range fences.Items {
@@ -88,6 +94,27 @@ func (controller *FenceController) Sync(ctx context.Context) error {
 		}
 	}
 	return errors.Join(failures...)
+}
+
+// signal records on endpoint the revision its fence now accepts. The
+// provider may not list or watch ConfigMaps, so it learns that the fence
+// exists, or moved to a new revision, from this change of the endpoint, which
+// its watch of the endpoints reports. Nothing is written when the annotation
+// already holds the revision.
+func (controller *FenceController) signal(ctx context.Context, endpoint *galacticv1alpha1.MASQUEEndpoint) error {
+	revision := strconv.FormatInt(endpoint.Spec.Revision, 10)
+	if endpoint.Annotations[FenceAnnotation] == revision {
+		return nil
+	}
+	patch := client.MergeFrom(endpoint.DeepCopy())
+	if endpoint.Annotations == nil {
+		endpoint.Annotations = map[string]string{}
+	}
+	endpoint.Annotations[FenceAnnotation] = revision
+	if err := controller.Client.Patch(ctx, endpoint, patch); err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	return nil
 }
 
 func (controller *FenceController) fence(

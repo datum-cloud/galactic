@@ -174,7 +174,7 @@ func runFences(t *testing.T, controller *Controller) {
 }
 
 func TestEndpointIsServedWithoutWaitingForATick(t *testing.T) {
-	controller, _ := runControllerWith(t, waiting, nil, nil)
+	controller, _ := runController(t)
 	runFences(t, controller)
 	endpoint, secret := testEndpoint(t, "added", time.Now().Add(time.Hour))
 	ctx := context.Background()
@@ -203,11 +203,11 @@ var waiting = wake.Backoff{Min: 50 * time.Millisecond, Max: 200 * time.Milliseco
 
 // TestFenceCreatedAfterEndpointIsServed covers the ordering race of two
 // processes: the provider sees the endpoint before the authority writes its
-// fence. The provider cannot list or watch ConfigMaps, so the pass that finds
-// the fence missing repeats by backoff, and nothing runs while the fence is
-// absent but those retries.
+// fence. The provider cannot list or watch ConfigMaps and never retries on a
+// timer for a fence, so the authority's annotation of the endpoint, which the
+// endpoint watch reports, is what brings the endpoint back.
 func TestFenceCreatedAfterEndpointIsServed(t *testing.T) {
-	controller, _ := runControllerWith(t, waiting, nil, nil)
+	controller, _ := runController(t)
 	endpoint, secret := testEndpoint(t, "late", time.Now().Add(time.Hour))
 	ctx := context.Background()
 	if err := controller.Client.Create(ctx, secret); err != nil {
@@ -228,6 +228,34 @@ func TestFenceCreatedAfterEndpointIsServed(t *testing.T) {
 		func() bool { return controller.Registry.Applied(endpoint.Spec) })
 	if elapsed := time.Since(start); elapsed >= time.Second {
 		t.Fatalf("the endpoint took %v to be served after its fence", elapsed)
+	}
+}
+
+// TestFenceAcceptingANewRevisionIsServed: a revision the fence has not
+// accepted yet is refused, and the annotation that follows the fence serves it.
+func TestFenceAcceptingANewRevisionIsServed(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "bump", time.Now().Add(time.Hour))
+	controller, _ := runController(t, endpoint, secret)
+	runFences(t, controller)
+	eventually(t, "the endpoint to be served", func() bool { return controller.Registry.Applied(endpoint.Spec) })
+	ctx := context.Background()
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current galacticv1alpha1.MASQUEEndpoint
+		if err := controller.Client.Get(ctx, client.ObjectKeyFromObject(endpoint), &current); err != nil {
+			return err
+		}
+		current.Spec.Revision = 2
+		return controller.Client.Update(ctx, &current)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	eventually(t, "the new revision to be served", func() bool {
+		current, ok := controller.Registry.Current(endpoint.Spec.Hostname)
+		return ok && current.Revision == 2
+	})
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("the new revision took %v to be served", elapsed)
 	}
 }
 
@@ -461,3 +489,33 @@ type liveness struct {
 
 func (l *liveness) Live() bool  { l.mu.Lock(); defer l.mu.Unlock(); return l.live }
 func (l *liveness) Gen() uint64 { l.mu.Lock(); defer l.mu.Unlock(); return l.gen }
+
+// TestFenceControllerAnnotatesTheEndpointOnce: the revision the fence accepts
+// is recorded on the endpoint, and a second pass writes nothing.
+func TestFenceControllerAnnotatesTheEndpointOnce(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "annotated", time.Now().Add(time.Hour))
+	controller := testController(t, endpoint, secret)
+	fences := &FenceController{Client: controller.Client, Namespace: testNamespace, Provider: testProvider}
+	ctx := context.Background()
+	if err := fences.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var first galacticv1alpha1.MASQUEEndpoint
+	if err := controller.Client.Get(ctx, client.ObjectKeyFromObject(endpoint), &first); err != nil {
+		t.Fatal(err)
+	}
+	if got := first.Annotations[FenceAnnotation]; got != "1" {
+		t.Fatalf("fence annotation = %q, want the endpoint's revision 1", got)
+	}
+	if err := fences.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var second galacticv1alpha1.MASQUEEndpoint
+	if err := controller.Client.Get(ctx, client.ObjectKeyFromObject(endpoint), &second); err != nil {
+		t.Fatal(err)
+	}
+	if second.ResourceVersion != first.ResourceVersion {
+		t.Fatalf("a second pass wrote the endpoint: resource version %s, then %s",
+			first.ResourceVersion, second.ResourceVersion)
+	}
+}
