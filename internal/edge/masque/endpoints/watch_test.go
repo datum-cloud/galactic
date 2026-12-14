@@ -792,7 +792,7 @@ func TestAcknowledgmentFollowsAListenerAttachmentCreatedAfterIt(t *testing.T) {
 	if err := controller.Client.Get(t.Context(), client.ObjectKeyFromObject(endpoint), &current); err != nil {
 		t.Fatal(err)
 	}
-	current.Status.Instances[0].LastHeartbeatTime = metav1.NewTime(first.Add(-10*time.Second))
+	current.Status.Instances[0].LastHeartbeatTime = metav1.NewTime(first.Add(-10 * time.Second))
 	if err := controller.Client.Status().Update(t.Context(), &current); err != nil {
 		t.Fatal(err)
 	}
