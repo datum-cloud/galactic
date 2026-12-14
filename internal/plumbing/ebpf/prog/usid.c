@@ -1276,6 +1276,11 @@ enum drop_reason {
 	// translation row. A listener carries only replies to its VIPs' clients,
 	// so anything else it sends is dropped rather than routed.
 	DROP_REASON_LISTENER_UNMATCHED_EGRESS = 47,
+	// A Router Solicitation from a workload link over its per-link allowance.
+	// The host answers solicitations in its own stack, behind a node-wide
+	// ICMPv6 budget that every link shares, so one guest that re-solicits
+	// without end must not be allowed to spend it.
+	DROP_REASON_RS_RATE_LIMITED = 48,
 	__DROP_REASON_MAX,
 };
 
@@ -1950,6 +1955,31 @@ struct {
 	__type(value, struct tenant_gw_value);
 } tenant_gw_table SEC(".maps");
 
+// RFC 4861 section 6.3.7 has a host send at most MAX_RTR_SOLICITATIONS (3),
+// RTR_SOLICITATION_INTERVAL (4 s) apart, and stop at the first advertisement.
+// The allowance is well above that, so a conforming guest never meets it.
+#define USID_RS_BURST 3
+#define USID_RS_INTERVAL_NS 1000000000ULL
+
+// rs_limit_value is one workload link's Router Solicitation token bucket, kept
+// in nanoseconds of credit: each solicitation costs USID_RS_INTERVAL_NS, and
+// credit accrues with time up to USID_RS_BURST solicitations. dropped counts the
+// link's solicitations over the allowance, so a flooding guest can be named.
+struct rs_limit_value {
+	__u64 last_ns;
+	__u64 credit_ns;
+	__u64 dropped;
+};
+
+// rs_limit_table: keyed by host-side ifindex. LRU, so links that come and go
+// need no cleanup; an evicted link just starts again with a full allowance.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u32); // ifindex
+	__type(value, struct rs_limit_value);
+} rs_limit_table SEC(".maps");
+
 #define HOST_ONLY_PORTS_MAX 4
 
 // struct host_only_ports_value lists the TCP ports, in host byte order, that
@@ -2160,6 +2190,43 @@ static USID_ALWAYS_INLINE void count_drop(__u32 reason)
 
 	if (count)
 		__sync_fetch_and_add(count, 1);
+}
+
+// rs_over_limit charges one Router Solicitation to ifindex's bucket and reports
+// whether the link has spent its allowance. Concurrent updates from several CPUs
+// can lose a refill or a charge; the bucket is a guard against floods, not an
+// exact meter, so that is accepted.
+static USID_NOINLINE int rs_over_limit(__u32 ifindex)
+{
+	const __u64 cap = USID_RS_BURST * USID_RS_INTERVAL_NS;
+	__u64 now = bpf_ktime_get_ns();
+	struct rs_limit_value *b = bpf_map_lookup_elem(&rs_limit_table, &ifindex);
+
+	if (!b) {
+		struct rs_limit_value fresh = {
+			.last_ns = now,
+			.credit_ns = cap - USID_RS_INTERVAL_NS,
+		};
+
+		bpf_map_update_elem(&rs_limit_table, &ifindex, &fresh, BPF_NOEXIST);
+		return 0;
+	}
+
+	__u64 credit = b->credit_ns;
+
+	if (now > b->last_ns) {
+		__u64 elapsed = now - b->last_ns;
+
+		credit = elapsed >= cap || credit + elapsed >= cap ? cap : credit + elapsed;
+	}
+	b->last_ns = now;
+	if (credit < USID_RS_INTERVAL_NS) {
+		b->credit_ns = credit;
+		__sync_fetch_and_add(&b->dropped, 1);
+		return 1;
+	}
+	b->credit_ns = credit - USID_RS_INTERVAL_NS;
+	return 0;
 }
 
 // record_value overwrites a drop_reasons slot instead of incrementing it, for
@@ -6707,6 +6774,23 @@ int usid_egress(struct __sk_buff *skb)
 
 		if ((void *) (ip6 + 1) > data_end)
 			return tp_decide(skb->ifindex, TP_DIR_EGRESS, TP_PATH_PRIVATE) ? TC_ACT_SHOT : TC_ACT_UNSPEC;
+
+		// A workload's Router Solicitations are answered by the host stack,
+		// whose firewall may admit ICMPv6 against one budget for the whole
+		// node. Cap each link before the kernel sees them, so a guest that
+		// never accepts an advertisement cannot starve every other link's
+		// Neighbor Discovery. Only type 133 is limited: Neighbor
+		// Solicitations and Advertisements, which address resolution for the
+		// gateway depends on, always pass.
+		if (ip6->nexthdr == USID_IPPROTO_ICMPV6 && ip6->hop_limit == 255) {
+			struct usid_icmp6hdr *rs = (void *) (ip6 + 1);
+
+			if ((void *) (rs + 1) <= data_end && rs->type == USID_ICMPV6_TYPE_RS && rs->code == 0 &&
+			    rs_over_limit(ifindex)) {
+				count_drop(DROP_REASON_RS_RATE_LIMITED);
+				return TC_ACT_SHOT;
+			}
+		}
 
 		// Multicast and link-local destinations go to the kernel untouched,
 		// before the VIP rewrite and NPTv6 as well as egress_route_table. A

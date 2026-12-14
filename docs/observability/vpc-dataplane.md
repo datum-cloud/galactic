@@ -132,6 +132,7 @@ has no name for.
 | Service routes     | `service_route_denied`, `service_route_redirect_failed`                                                                          | A private service route refused the sender, or its redirect to the target failed                  |
 | IPv4 VIP           | `vip_xlat_failed`, `vip_ipv4_fragment`, `vip_udp_no_checksum`, `vip_ipv4_backend`, `vip_ttl_exceeded`                            | An IPv4 VIP packet was untranslatable; `vip_ipv4_backend` means a pre-translation router          |
 | Edge listener      | `listener_unmatched_egress`                                                                                                      | An Edge public listener sent traffic other than a VIP reply or a translatable error about one     |
+| Neighbor Discovery | `router_solicitation_rate_limited`                                                                                               | A workload link sent Router Solicitations faster than its allowance; see `rs_limit_table`         |
 
 ```promql
 sum by (node, reason) (rate(galactic_usid_drops_total[5m])) > 0
