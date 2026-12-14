@@ -1,17 +1,11 @@
 resources:
   - ../../../../config/masque
+  - certificates.yaml
 patches:
   - target:
       kind: Role
       name: masque-endpoints
     patch: |-
-      - op: add
-        path: /rules/-
-        value:
-          apiGroups: [""]
-          resources: [secrets]
-          resourceNames: [first-tls]
-          verbs: [get]
       - op: add
         path: /rules/-
         value:

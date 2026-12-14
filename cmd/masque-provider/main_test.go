@@ -139,8 +139,7 @@ func TestMaxConnectionsPerSourceFlag(t *testing.T) {
 }
 
 func TestRetireGraceFlag(t *testing.T) {
-	base := []string{"--provider=" + testProviderName, "--authority=masque.example.test",
-		"--grant-authority-url=https://authority.example.test", "--listen-tcp="}
+	base := requiredFlags()
 	parse := func(t *testing.T, args ...string) *options {
 		t.Helper()
 		cmd, o := newRootCommandOptions()
@@ -163,5 +162,49 @@ func TestRetireGraceFlag(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "--retire-grace") {
 			t.Fatalf("validate with --retire-grace=%s = %v, want an error naming --retire-grace", v, err)
 		}
+	}
+}
+
+func TestCertificateNamespaceFlag(t *testing.T) {
+	base := requiredFlags()
+	parse := func(t *testing.T, args ...string) *options {
+		t.Helper()
+		cmd, o := newRootCommandOptions()
+		if err := cmd.ParseFlags(append(append([]string{}, base...), args...)); err != nil {
+			t.Fatalf("ParseFlags: %v", err)
+		}
+		return o
+	}
+	if o := parse(t); o.certificateNamespace != "" || o.validate() != nil {
+		t.Fatalf("the default is %q, want empty and valid", o.certificateNamespace)
+	}
+	if o := parse(t, "--certificate-namespace=masque-certificates"); o.validate() != nil ||
+		o.certificateNamespace != "masque-certificates" {
+		t.Fatalf("a namespace name was refused: %q", o.certificateNamespace)
+	}
+	for _, v := range []string{"Not_A_Namespace", "a/b", "-x"} {
+		err := parse(t, "--certificate-namespace="+v).validate()
+		if err == nil || !strings.Contains(err.Error(), "--certificate-namespace") {
+			t.Fatalf("validate with %q = %v, want an error naming --certificate-namespace", v, err)
+		}
+	}
+}
+
+// requiredFlags are the flags a valid configuration needs.
+func requiredFlags() []string {
+	return []string{"--provider=" + testProviderName, "--authority=masque.example.test",
+		"--grant-authority-url=https://authority.example.test", "--listen-tcp="}
+}
+
+// TestCertificateNamespaceReachesTheServiceConfig: the flag's value is what
+// the service is configured with.
+func TestCertificateNamespaceReachesTheServiceConfig(t *testing.T) {
+	cmd, o := newRootCommandOptions()
+	if err := cmd.ParseFlags(append(requiredFlags(), "--certificate-namespace=masque-certificates")); err != nil {
+		t.Fatal(err)
+	}
+	cfg := o.serviceConfig(nil, masque.Pod{}, nil)
+	if cfg.CertificateNamespace != "masque-certificates" {
+		t.Fatalf("service.Config.CertificateNamespace = %q, want the flag's value", cfg.CertificateNamespace)
 	}
 }

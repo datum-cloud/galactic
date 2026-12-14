@@ -99,8 +99,19 @@ type Config struct {
 	// RetireGrace is how long a grant is kept after its client's last
 	// request ends; see masque.Config.RetireGrace.
 	RetireGrace time.Duration
+	// CertificateNamespace is the namespace the managed endpoints'
+	// certificate Secrets are read from. Empty means the pod's own, where
+	// the endpoints are.
+	CertificateNamespace string
 	// Log is optional and defaults to slog.Default().
 	Log *slog.Logger
+}
+
+// newEndpointController returns the controller of the managed endpoints cfg
+// describes.
+func newEndpointController(cfg Config, registry *endpoints.Registry) *endpoints.Controller {
+	return &endpoints.Controller{Client: cfg.Client, Registry: registry, Namespace: cfg.Pod.Namespace,
+		Provider: cfg.Provider, PodUID: cfg.Pod.UID, CertificateNamespace: cfg.CertificateNamespace}
 }
 
 func validateConfig(cfg Config) error {
@@ -172,8 +183,7 @@ func Run(ctx context.Context, cfg Config) error {
 		serverConfig.TLSConfig.SessionTicketsDisabled = true
 		serverConfig.TLSConfig.GetCertificate = registry.GetCertificate
 		serverConfig.ResolveEndpoint = registry.Resolve
-		endpointController = &endpoints.Controller{Client: cfg.Client, Registry: registry, Namespace: cfg.Pod.Namespace,
-			Provider: cfg.Provider, PodUID: cfg.Pod.UID}
+		endpointController = newEndpointController(cfg, registry)
 		if lcfg != nil {
 			lcfg.Prepare = endpointController.Prepare
 			lcfg.Invalidate = endpointController.Invalidate
