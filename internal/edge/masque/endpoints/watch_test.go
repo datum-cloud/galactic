@@ -841,6 +841,21 @@ func TestAcknowledgmentTyingTheAttachmentSecondIsWrittenLater(t *testing.T) {
 	}
 }
 
+// TestAcknowledgmentIsWrittenWhileTheListenerAttachmentIsMissing: with no
+// attachment there is nothing to follow, so the acknowledgment is written;
+// the attachment's creation wakes the controller to write it again.
+func TestAcknowledgmentIsWrittenWhileTheListenerAttachmentIsMissing(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "unattached", time.Now().Add(time.Hour))
+	controller := testController(t, endpoint, secret)
+	controller.ListenerAttachment = func() string { return "not-created-yet" }
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatalf("a missing listener attachment failed the pass: %v", err)
+	}
+	if heartbeatOf(t, controller, endpoint).IsZero() {
+		t.Fatal("no acknowledgment was written without a listener attachment")
+	}
+}
+
 // TestAcknowledgmentIsRewrittenWhenTheLeaseWasAcquiredAfterIt: an
 // acknowledgment older than the floor is rejected by the readiness
 // consumers, so it is written again though its state is the same.

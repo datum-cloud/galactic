@@ -609,9 +609,9 @@ func (controller *Controller) acknowledgmentFloor(ctx context.Context, instance 
 // status says, so writing it would only move the heartbeat. The recorded
 // heartbeat must still be strictly after floor, the latest of the instance's
 // creation, its Lease's acquisition and its listener attachment's creation,
-// since the readiness consumers reject an acknowledgment that does not follow
-// each; a takeover or a new attachment therefore rewrites it. Liveness is the Lease's
-// renewal, not this timestamp.
+// since the readiness consumers reject an acknowledgment that does not
+// follow each. A takeover or a new attachment therefore rewrites it.
+// Liveness is the Lease's renewal, not this timestamp.
 func unchanged(recorded, status galacticv1alpha1.MASQUEEndpointInstanceStatus, floor time.Time) bool {
 	at := recorded.LastHeartbeatTime
 	recorded.LastHeartbeatTime, status.LastHeartbeatTime = metav1.Time{}, metav1.Time{}

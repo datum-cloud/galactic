@@ -239,6 +239,31 @@ func TestListenerAttachmentReadPokesItsOwner(t *testing.T) {
 	}
 }
 
+// TestListenerReplacedAttachmentPokesItsOwner: an attachment deleted and
+// recreated under its name has another UID, and its creation is after what
+// was acknowledged, so the owner is told again.
+func TestListenerReplacedAttachmentPokesItsOwner(t *testing.T) {
+	lh := newListenerHarness(t)
+	old := lh.settle("Serving")
+	before := lh.attached.Load()
+	replacement := &galacticv1alpha1.EdgeAttachment{ObjectMeta: metav1.ObjectMeta{Namespace: old.Namespace,
+		Name: old.Name, UID: "replacement"}, Spec: old.Spec}
+	if err := lh.c.Delete(context.Background(), old); err != nil {
+		t.Fatal(err)
+	}
+	if err := lh.c.Create(context.Background(), replacement); err != nil {
+		t.Fatal(err)
+	}
+	_ = lh.l.reconcile(context.Background())
+	if got := lh.attached.Load() - before; got != 1 {
+		t.Fatalf("Attached ran %d times for a replaced attachment, want 1", got)
+	}
+	_ = lh.l.reconcile(context.Background())
+	if got := lh.attached.Load() - before; got != 1 {
+		t.Fatalf("Attached ran %d times with the replacement unchanged, want 1", got)
+	}
+}
+
 // TestLeaseChangesPokeTheirOwner: Config.LeaseChanged runs when the lease is
 // gained or changed, which is when Ready changes, and not when it renews
 // unchanged.
