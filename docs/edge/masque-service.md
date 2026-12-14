@@ -91,12 +91,14 @@ external probes must verify public WebPKI trust and packet reachability.
 
 The base provider Role cannot read any Secrets or ConfigMaps. Give the
 certificates a namespace of their own that holds nothing else, set the
-provider's `--certificate-namespace` to it, and grant the provider `get`,
-`list` and `watch` on Secrets in that namespace and nowhere else. The endpoints'
+provider's `--certificate-namespace` to it, and grant the provider `get` on
+Secrets in that namespace and no Secret rights anywhere else. The endpoints'
 namespace holds the grant records and the authority's key, so the provider
-reads no Secret there. Limit the grant to the delivered TLS Secrets by exact
-`resourceNames`, and grant `get` on the hostname fences in the endpoints'
-namespace the same way, as in the [rendered overlay fixture](../../tests/manifests/masque/endpoint-access/kustomization.yaml).
+reads no Secret there. Because the certificate namespace holds only endpoint
+certificates, a grant on the whole namespace is fine, and a grant scoped to
+the delivered Secrets by exact `resourceNames` works too. Grant `get` on the
+hostname fences in the endpoints' namespace by exact `resourceNames`, as in the
+[rendered overlay fixture](../../tests/manifests/masque/endpoint-access/kustomization.yaml).
 Use a separately bound Role per provider. Derive this allowlist from trusted
 delivery inventory, not a registration's requested Secret name. Never grant
 collection reads or ConfigMap writes. During rotation authorize both Secret

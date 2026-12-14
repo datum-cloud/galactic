@@ -107,6 +107,13 @@ type Config struct {
 	Log *slog.Logger
 }
 
+// newEndpointController returns the controller of the managed endpoints cfg
+// describes.
+func newEndpointController(cfg Config, registry *endpoints.Registry) *endpoints.Controller {
+	return &endpoints.Controller{Client: cfg.Client, Registry: registry, Namespace: cfg.Pod.Namespace,
+		Provider: cfg.Provider, PodUID: cfg.Pod.UID, CertificateNamespace: cfg.CertificateNamespace}
+}
+
 func validateConfig(cfg Config) error {
 	switch {
 	case cfg.LegacyCoexistence && (!cfg.ManagedEndpoints || cfg.Authority == "" || cfg.GetCertificate == nil):
@@ -176,8 +183,7 @@ func Run(ctx context.Context, cfg Config) error {
 		serverConfig.TLSConfig.SessionTicketsDisabled = true
 		serverConfig.TLSConfig.GetCertificate = registry.GetCertificate
 		serverConfig.ResolveEndpoint = registry.Resolve
-		endpointController = &endpoints.Controller{Client: cfg.Client, Registry: registry, Namespace: cfg.Pod.Namespace,
-			Provider: cfg.Provider, PodUID: cfg.Pod.UID, CertificateNamespace: cfg.CertificateNamespace}
+		endpointController = newEndpointController(cfg, registry)
 		if lcfg != nil {
 			lcfg.Prepare = endpointController.Prepare
 			lcfg.Invalidate = endpointController.Invalidate

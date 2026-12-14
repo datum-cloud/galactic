@@ -195,3 +195,16 @@ func requiredFlags() []string {
 	return []string{"--provider=" + testProviderName, "--authority=masque.example.test",
 		"--grant-authority-url=https://authority.example.test", "--listen-tcp="}
 }
+
+// TestCertificateNamespaceReachesTheServiceConfig: the flag's value is what
+// the service is configured with.
+func TestCertificateNamespaceReachesTheServiceConfig(t *testing.T) {
+	cmd, o := newRootCommandOptions()
+	if err := cmd.ParseFlags(append(requiredFlags(), "--certificate-namespace=masque-certificates")); err != nil {
+		t.Fatal(err)
+	}
+	cfg := o.serviceConfig(nil, masque.Pod{}, nil)
+	if cfg.CertificateNamespace != "masque-certificates" {
+		t.Fatalf("service.Config.CertificateNamespace = %q, want the flag's value", cfg.CertificateNamespace)
+	}
+}

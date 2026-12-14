@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"os"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"go.datum.net/galactic/internal/certreload"
 	"go.datum.net/galactic/internal/edge/connectip"
@@ -175,14 +177,20 @@ func run(parent context.Context, o *options) error {
 	if err != nil {
 		return err
 	}
-	return service.Run(ctx, service.Config{
+	return service.Run(ctx, o.serviceConfig(c, pod, certs.GetCertificate))
+}
+
+// serviceConfig is the service configuration the flags describe.
+func (o *options) serviceConfig(c client.Client, pod masque.Pod,
+	getCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)) service.Config {
+	return service.Config{
 		ManagedEndpoints:  o.managedEndpoints,
 		LegacyCoexistence: o.legacyCoexistence,
 		LegacyServerName:  o.legacyServerName,
 		Client:            c, Provider: o.provider, Authority: o.authority, Listen: o.listen, ListenTCP: o.listenTCP,
 		HealthListen: o.healthListen, ListenerService: o.listenerService,
-		Pod: pod, GetCertificate: certs.GetCertificate,
+		Pod: pod, GetCertificate: getCertificate,
 		Limits: o.limits(), RetireGrace: o.retireGrace, CertificateNamespace: o.certificateNamespace,
 		Authorizer: &authority.Client{Reader: c, URL: o.authorityURL, CAFile: o.authorityCA, TokenFile: o.tokenFile},
-	})
+	}
 }
