@@ -34,13 +34,34 @@ import (
 
 const prefixA = "fd00:10:0:f::/80"
 
-// TestFirstClaimWaitsForNewIndex: the VPC's index is created rebuilt, so
-// the first claim is accepted only after the takeover interval, then
-// committed to the index before the route's status.
-func TestFirstClaimWaitsForNewIndex(t *testing.T) {
+// TestFirstClaimInNewVPCIsAcceptedAtOnce: nothing else exists for the VPC,
+// so its index is created without the rebuilt mark and the first claim is
+// accepted on the first pass, with no takeover wait. The wait exists to fence
+// a holder of a route deleted while an index was missing, and no holder can
+// exist before the VPC's first attachment.
+func TestFirstClaimInNewVPCIsAcceptedAtOnce(t *testing.T) {
 	t.Parallel()
 	f := startAPI(t)
 	a := f.newHolder("a", nodeA, "fd00:10:0:e::1")
+	f.newRoute("r", prefixA)
+	f.claim("r", a)
+	f.reconcile("r")
+	f.expectAccepted("r", a, 1)
+	entries := f.indexEntries()
+	if len(entries) != 1 || entries[0].Epoch != 1 || entries[0].AttachmentUID != string(a.att.UID) {
+		t.Fatalf("index %+v", entries)
+	}
+}
+
+// TestFirstClaimWaitsForRebuiltIndex: another attachment of the VPC exists,
+// so a holder it fenced could be forwarding and the index is created
+// rebuilt: the first claim is accepted only after the takeover interval,
+// then committed to the index before the route's status.
+func TestFirstClaimWaitsForRebuiltIndex(t *testing.T) {
+	t.Parallel()
+	f := startAPI(t)
+	a := f.newHolder("a", nodeA, "fd00:10:0:e::1")
+	f.newHolder("b", nodeB, "fd00:10:0:e::2")
 	f.newRoute("r", prefixA)
 	f.claim("r", a)
 	f.reconcile("r")

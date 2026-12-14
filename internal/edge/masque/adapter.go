@@ -491,6 +491,7 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 	if err != nil {
 		err = preparationFailed(caller, ctx, err)
 		observePreparation(prepStart, err)
+		a.abandon(&g, nil)
 		if errors.Is(caller.Err(), context.Canceled) {
 			return nil, admitCancelled, fmt.Errorf("%w: connector %s: %w", ErrUnavailable, g.Connector, err)
 		}
@@ -502,7 +503,7 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 	}
 	observePreparation(prepStart, err)
 	if err != nil {
-		a.releaseAttachment(att)
+		a.abandon(&g, att)
 		outcome := admitRouteFailed
 		switch {
 		case errors.Is(caller.Err(), context.Canceled):
@@ -523,7 +524,7 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 		rctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 		defer cancel()
 		a.releaseRoute(rctx, rt)
-		a.releaseAttachment(att)
+		a.abandon(&g, att)
 		outcome := admitPathMTU
 		switch {
 		case errors.Is(err, connectip.ErrProbeLimited):
@@ -540,7 +541,7 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 		rctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 		defer cancel()
 		a.releaseRoute(rctx, rt)
-		a.releaseAttachment(att)
+		a.abandon(&g, att)
 		return nil, admitReplaceFailed, fmt.Errorf("%w: connector %s: %w", ErrUnavailable, g.Connector, err)
 	}
 	l, err := a.newSession(&g, att, rt, began, connectip.ClientIDFromContext(ctx))
@@ -548,6 +549,49 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 		return nil, admitChanged, err
 	}
 	return l, admitAdmitted, nil
+}
+
+// abandon ends an admission that failed after Authorize issued g: it drops
+// the request's reference to att, if any, retires g, and deletes g's
+// attachment when nothing else uses it. Without it the authorization would
+// live until its validUntil and the attachment until Config.Idle, and the
+// authority answers every new Authorize of the connector as pending release
+// until they are gone, so a client that retries is refused for that long.
+// An authorization an open request of the connector still holds is kept:
+// retireEnded leaves it, and its attachment still has a reference.
+func (a *Adapter) abandon(g *Grant, att *attachment) {
+	if att != nil {
+		a.releaseAttachment(att)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+	defer cancel()
+	// The connector's reservation is still held, so this defers the
+	// retirement to admissionDone, which runs as admit returns.
+	a.retireEnded(ctx, *g)
+	a.deleteUnused(ctx, g.Service.UID)
+}
+
+// deleteUnused closes and deletes the attachment of service uid when no
+// request holds or prepares it, without waiting for Config.Idle. It leaves
+// the attachment to checkAttachment when another call holds its lock.
+func (a *Adapter) deleteUnused(ctx context.Context, uid string) {
+	a.mu.Lock()
+	e := a.attachments[uid]
+	a.mu.Unlock()
+	if e == nil || !e.prep.tryLock() {
+		return
+	}
+	defer e.prep.unlock()
+	a.mu.Lock()
+	used := e.refs > 0
+	a.mu.Unlock()
+	if used {
+		return
+	}
+	a.closeAttachment(e, reasonAbandoned)
+	if err := a.deleteAttachment(ctx, e); err != nil {
+		a.log.Warn("could not delete abandoned attachment", "attachment", e.name, "error", err)
+	}
 }
 
 // Causes of a failed preparation that preparationFailed adds.

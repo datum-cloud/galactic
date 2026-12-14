@@ -743,7 +743,15 @@ func TestAdmitFailsClosed(t *testing.T) {
 			if !errors.Is(tc.want, ErrUnavailable) || tc.noLease {
 				return
 			}
-			if got := ready(h.attachment(svcA)); got != tc.wantReady {
+			// A refused request's attachment is deleted when nothing else
+			// uses it; until then it must not report Ready.
+			var att galacticv1alpha1.EdgeAttachment
+			err = h.c.Get(context.Background(), client.ObjectKey{Namespace: testNS,
+				Name: provider.AttachmentName(svcA.UID, testPod)}, &att)
+			if apierrors.IsNotFound(err) {
+				return
+			}
+			if got := ready(&att); got != tc.wantReady {
 				t.Fatalf("attachment Ready = %q, want %q", got, tc.wantReady)
 			}
 		})
@@ -2248,6 +2256,9 @@ func TestAdoptTerminatingAttachment(t *testing.T) {
 	if err := h.c.Update(ctx, cur); err != nil {
 		t.Fatal(err)
 	}
+	// The refused request's authorization was retired; the authority issues
+	// the connector a new one once core releases the old.
+	h.issueSuccessor("a1")
 	h.a.cfg.Prepare = 2 * time.Second
 	l := h.admit(credA1)
 	defer func() { _ = l.Close() }()
