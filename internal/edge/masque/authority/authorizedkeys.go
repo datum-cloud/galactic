@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -192,12 +193,20 @@ type AuthorizedKeyController struct {
 	// tenants watches the VPCs and TrafficPolicies of each namespace a key
 	// names a VPC in, started when the first key does and stopped when the
 	// last stops. Only Run's goroutine touches them.
-	runCtx  context.Context
-	wakeup  *wake.Trigger
-	static  *wake.Set
-	tenants map[string]*tenantWatch
-	// seen holds the tenant namespaces whose VPC the sync just read.
-	seen map[string]bool
+	runCtx    context.Context
+	wakeup    *wake.Trigger
+	static    *wake.Set
+	tenantsMu sync.Mutex
+	tenants   map[string]*tenantWatch
+	// seen holds the tenant namespaces whose VPC the sync just read, and
+	// complete whether that sync read every key and ran to its end. Only a
+	// complete sync stops a tenant watch.
+	seen     map[string]bool
+	complete bool
+	// incomplete is set by a key's transient failure, which leaves its
+	// tenant namespace unread: the sync is then not complete, whatever else
+	// it did.
+	incomplete bool
 	// down is set while a watch is not established, so that the loss is
 	// logged once.
 	down bool
@@ -303,7 +312,9 @@ func (c *AuthorizedKeyController) Run(ctx context.Context) {
 	if !ok {
 		panic("authority: AuthorizedKeyController.Client cannot watch")
 	}
+	c.tenantsMu.Lock()
 	c.runCtx, c.wakeup, c.tenants = ctx, wake.NewTrigger(), map[string]*tenantWatch{}
+	c.tenantsMu.Unlock()
 	in := client.InNamespace(c.Namespace)
 	c.static = wake.NewSet(watcher, c.wakeup.Fire,
 		&wake.Watch{List: &galacticv1alpha1.MASQUEAuthorizedKeyList{}, Options: []client.ListOption{in},
@@ -317,6 +328,13 @@ func (c *AuthorizedKeyController) Run(ctx context.Context) {
 	(&wake.Loop{Trigger: c.wakeup, Backoff: c.Retry, Pass: func(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(ctx, syncTimeout)
 		defer cancel()
+		// A kind whose CRD was missing at start is watched once it exists.
+		c.static.Reopen()
+		c.tenantsMu.Lock()
+		for _, t := range c.tenants {
+			t.set.Reopen()
+		}
+		c.tenantsMu.Unlock()
 		err := c.Sync(ctx)
 		// A cell without the MASQUEAuthorizedKey API has nothing to sync.
 		if err != nil && ctx.Err() == nil && !meta.IsNoMatchError(err) {
@@ -349,6 +367,8 @@ func (c *AuthorizedKeyController) live() bool {
 	if !c.static.Live() {
 		return false
 	}
+	c.tenantsMu.Lock()
+	defer c.tenantsMu.Unlock()
 	for _, t := range c.tenants {
 		if !t.set.Live() {
 			return false
@@ -357,18 +377,32 @@ func (c *AuthorizedKeyController) live() bool {
 	return true
 }
 
+// tenantWatching reports whether the watches of the tenant namespace ns run.
+func (c *AuthorizedKeyController) tenantWatching(ns string) bool { //nolint:unparam // tests ask about one namespace
+	c.tenantsMu.Lock()
+	defer c.tenantsMu.Unlock()
+	_, ok := c.tenants[ns]
+	return ok
+}
+
 // watchTenants starts the watches of the tenant namespaces the last sync read
-// a VPC in, and stops those no key names any more. A namespace whose VPC the
+// a VPC in, and, when that sync was complete, stops those no key names any
+// more. A sync that failed early or ran out of time has not seen every key, so
+// it stops nothing. A namespace whose VPC the
 // sync was not allowed to read is not watched, since the watch would be
 // refused as well.
 func (c *AuthorizedKeyController) watchTenants(watcher client.WithWatch) {
 	if c.runCtx == nil {
 		return
 	}
-	for ns, t := range c.tenants {
-		if !c.seen[ns] {
-			t.cancel()
-			delete(c.tenants, ns)
+	c.tenantsMu.Lock()
+	defer c.tenantsMu.Unlock()
+	if c.complete {
+		for ns, t := range c.tenants {
+			if !c.seen[ns] {
+				t.cancel()
+				delete(c.tenants, ns)
+			}
 		}
 	}
 	for ns := range c.seen {
@@ -395,7 +429,7 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 	if c.Cell == "" || c.Provider == "" {
 		return errors.New("cell and provider are required")
 	}
-	c.seen = map[string]bool{}
+	c.seen, c.complete, c.incomplete = map[string]bool{}, false, false
 	var keys galacticv1alpha1.MASQUEAuthorizedKeyList
 	if err := c.Client.List(ctx, &keys, client.InNamespace(c.Namespace)); err != nil {
 		return fmt.Errorf("list authorized keys: %w", err)
@@ -485,6 +519,7 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 			"vpc", records[name].VPC.Selector())
 	}
 	c.waiting = pending
+	c.complete = ctx.Err() == nil && !c.incomplete
 	return errors.Join(errs...)
 }
 
@@ -507,13 +542,18 @@ func refused(reason, detail string) keyOutcome {
 // kept names the records already kept this sync, by their owners.
 func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1alpha1.MASQUEAuthorizedKey,
 	records map[string]*Record, stored map[string]*corev1.Secret, kept map[string]bool, held *heldRanges) keyOutcome {
-	transient := func(err error) keyOutcome { return keyOutcome{keep: owned(key, records), err: err} }
+	transient := func(err error) keyOutcome {
+		c.incomplete = true
+		return keyOutcome{keep: owned(key, records), err: err}
+	}
 	// failed is a failure that stays until an operator acts, which the
 	// key's status reports so its writer sees why the key is not authorized.
 	// The key's records stay and the next sync retries. A failure the next
 	// sync may not meet is transient and leaves the status alone.
 	failed := func(reason, detail string, err error) keyOutcome {
-		out := transient(err)
+		// A failure that stays does not leave the sync incomplete: the
+		// namespace is not watchable either.
+		out := keyOutcome{keep: owned(key, records), err: err}
 		out.report, out.failed, out.reason, out.detail = true, true, reason, detail
 		return out
 	}

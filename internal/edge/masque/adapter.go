@@ -307,6 +307,7 @@ func (a *Adapter) Run(ctx context.Context) error {
 			Deadline: a.nextIdle, Pass: func(ctx context.Context) error {
 				// A watch that is down reports nothing, so the checks go on
 				// by backoff until it is back.
+				set.Reopen()
 				err := a.check(ctx)
 				if !set.Live() && err == nil {
 					err = errNoWatch

@@ -8,6 +8,7 @@ package masque
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -199,4 +200,54 @@ func TestListenerServesOnWatchEvents(t *testing.T) {
 		c := meta.FindStatusCondition(att.Status.Conditions, galacticv1alpha1.EdgeAttachmentReady)
 		return c != nil && c.Status == metav1.ConditionFalse && c.Reason == "AwaitingLease"
 	})
+}
+
+// TestListenerBindingPokesWhatReadsServing: the listener tells its owner each
+// time it binds, which is when Serving becomes true, and not when a pass
+// leaves the binding as it was.
+func TestListenerBindingPokesWhatReadsServing(t *testing.T) {
+	lh := newListenerHarness(t)
+	lh.settle("Serving")
+	if got := lh.bound.Load(); got != 1 {
+		t.Fatalf("Bound ran %d times after the first binding, want 1", got)
+	}
+	if err := lh.l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := lh.bound.Load(); got != 1 {
+		t.Fatalf("Bound ran %d times with the binding unchanged, want 1", got)
+	}
+}
+
+// TestLeaseChangesPokeTheirOwner: Config.LeaseChanged runs when the lease is
+// gained or changed, which is when Ready changes, and not when it renews
+// unchanged.
+func TestLeaseChangesPokeTheirOwner(t *testing.T) {
+	h := newHarness(t)
+	var changed atomic.Int64
+	h.beforeStart = func(a *Adapter) { a.cfg.LeaseChanged = func() { changed.Add(1) } }
+	h.start()
+	if got := changed.Load(); got != 1 {
+		t.Fatalf("LeaseChanged ran %d times when the lease was first held, want 1", got)
+	}
+	l, ok := h.a.heldLease()
+	if !ok {
+		t.Fatal("no lease held")
+	}
+	renewed := l
+	renewed.Deadline += time.Minute
+	h.a.setLease(&renewed)
+	if got := changed.Load(); got != 1 {
+		t.Fatalf("LeaseChanged ran for a renewal of the same lease: %d times", got)
+	}
+	next := l
+	next.Epoch++
+	h.a.setLease(&next)
+	if got := changed.Load(); got != 2 {
+		t.Fatalf("LeaseChanged ran %d times after a new epoch, want 2", got)
+	}
+	h.a.setLease(nil)
+	if got := changed.Load(); got != 3 {
+		t.Fatalf("LeaseChanged ran %d times after the lease was lost, want 3", got)
+	}
 }

@@ -38,6 +38,14 @@ type Watch struct {
 	Match func(client.Object) bool
 
 	live atomic.Bool
+	// unserved is set while the API has no such kind, as when its CRD is not
+	// installed yet. The watch then retries by backoff, and Set.Reopen asks
+	// it to try now. served is set once it has opened, so that a kind that
+	// goes missing again is a change, and a kind that stays missing is not.
+	unserved atomic.Bool
+	served   atomic.Bool
+	logged   atomic.Bool
+	nudge    chan struct{}
 	// gen counts the times the watch started from the current state, which
 	// is the first time and each time after it broke, so that a change made
 	// while it was down is seen as a state to re-read, not an event.
@@ -67,12 +75,16 @@ type Set struct {
 
 	mu      sync.Mutex
 	watches []*Watch
+	ctx     context.Context
 }
 
 // NewSet returns a Set that reads through c and calls notify for every
 // event that matches one of its watches, and whenever a watch is established
 // again: the pass it wakes then reads what the dead watch did not report.
 func NewSet(c client.WithWatch, notify func(), watches ...*Watch) *Set {
+	for _, w := range watches {
+		w.nudge = make(chan struct{}, 1)
+	}
 	return &Set{client: c, trigger: notify, watches: watches}
 }
 
@@ -105,8 +117,28 @@ func (s *Set) Gen() uint64 {
 
 // Start runs every watch until ctx ends.
 func (s *Set) Start(ctx context.Context) {
+	s.mu.Lock()
+	s.ctx = ctx
+	s.mu.Unlock()
 	for _, w := range s.watches {
 		go s.run(ctx, w)
+	}
+}
+
+// Reopen asks each watch of a kind the API did not serve when it last tried
+// to try again now, in case its CRD has been installed since. It does not
+// wake the caller's passes while the kind stays missing: a missing kind
+// changes nothing until it appears, which wakes them, and each watch also
+// retries by its own capped backoff, so installing the CRD needs no poll
+// from the caller.
+func (s *Set) Reopen() {
+	for _, w := range s.watches {
+		if w.unserved.Load() {
+			select {
+			case w.nudge <- struct{}{}:
+			default:
+			}
+		}
 	}
 }
 
@@ -130,6 +162,8 @@ func (s *Set) run(ctx context.Context, w *Watch) {
 		gap = 250 * time.Millisecond
 	}
 	version := ""
+	var missing time.Duration
+	var refused uint
 	var opened time.Time
 	for ctx.Err() == nil {
 		if wait := gap - time.Since(opened); !opened.IsZero() && wait > 0 && !sleep(ctx, wait) {
@@ -155,25 +189,49 @@ func (s *Set) run(ctx context.Context, w *Watch) {
 		if meta.IsNoMatchError(err) {
 			// The API has no such kind, as when a CRD is not installed.
 			// Nothing exists to be watched, so the watch has nothing to
-			// miss, and retrying would fail every second without a word.
-			slog.Info("not watching a kind the API does not serve", "list", fmt.Sprintf("%T", w.List), "error", err)
-			w.gen.Add(1)
-			w.live.Store(true)
-			s.trigger()
-			s.changed()
-			return
+			// miss. Only the first miss, or the kind going away, is a
+			// change; a kind that stays missing wakes nothing, however
+			// often it is tried.
+			first := w.logged.CompareAndSwap(false, true)
+			if first {
+				slog.Info("not watching a kind the API does not serve", "list", fmt.Sprintf("%T", w.List), "error", err)
+			}
+			w.unserved.Store(true)
+			if w.served.Swap(false) || first {
+				w.gen.Add(1)
+				w.live.Store(true)
+				s.trigger()
+				s.changed()
+			}
+			if missing == 0 {
+				missing = retry
+			}
+			if !sleepOrNudge(ctx, missing, w.nudge) {
+				return
+			}
+			missing = min(missing*2, maxMissingRetry)
+			version = ""
+			continue
 		}
+		missing = 0
+		w.unserved.Store(false)
+		w.served.Store(true)
 		if err != nil {
 			w.live.Store(false)
 			s.changed()
 			if apierrors.IsResourceExpired(err) || apierrors.IsGone(err) {
 				version = ""
 			}
-			if !sleep(ctx, retry) {
+			// An open the API refuses again and again, as for a Secret the
+			// provider may not watch, backs off: Retry, doubling to
+			// maxErrorRetries times Retry.
+			if !sleep(ctx, min(retry<<min(refused, 3), retry*maxErrorRetries)) {
 				return
 			}
+			refused++
 			continue
 		}
+		refused = 0
 		if fresh || lapsed.Load() {
 			// Down for longer than its grace, the watch reports the state
 			// from where it resumed, but what a pass confirmed in between
@@ -267,6 +325,28 @@ func withoutStatus(obj client.Object) map[string]any {
 		delete(metadata, "managedFields")
 	}
 	return fields
+}
+
+// maxErrorRetries is the most Retry is multiplied by after repeated refusals.
+const maxErrorRetries = 8
+
+// maxMissingRetry caps the wait between opens of a kind the API does not
+// serve.
+const maxMissingRetry = 30 * time.Second
+
+// sleepOrNudge waits d, or until nudge fires, and reports whether ctx is
+// still live.
+func sleepOrNudge(ctx context.Context, d time.Duration, nudge <-chan struct{}) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-nudge:
+		return true
+	case <-t.C:
+		return true
+	}
 }
 
 func sleep(ctx context.Context, d time.Duration) bool {

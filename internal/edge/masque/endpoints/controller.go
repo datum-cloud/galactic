@@ -71,10 +71,11 @@ type Controller struct {
 	// wakeup runs a pass; Run waits on it and Poke fires it.
 	wakeOnce sync.Once
 	wakeup   *wake.Trigger
-	// awaiting is set by a pass that left an enabled endpoint unserved only
-	// because its certificate Secret did not exist yet. The provider cannot
-	// list or watch Secrets, so Run repeats such a pass by backoff. Sync sets it while it holds syncGate.
-	awaiting atomic.Bool
+	// secrets watches the Secrets the endpoints reference, one watch each.
+	// watcher and runCtx are Run's, for starting them.
+	secrets secretWatches
+	watcher client.WithWatch
+	runCtx  context.Context
 
 	// passAt and passGen are when and in which run of the watches the
 	// current pass began. Sync holds syncGate while it sets and reads them.
@@ -152,7 +153,6 @@ func (controller *Controller) Sync(ctx context.Context) error {
 		return ctx.Err()
 	}
 	defer controller.changed()
-	controller.awaiting.Store(false)
 	controller.passAt, controller.passGen = controller.Registry.now(), controller.Registry.Gen()
 	previous := controller.prepared.Load()
 	prepared := &preparation{epoch: controller.transportEpoch.Load(), gen: controller.passGen,
@@ -171,6 +171,7 @@ func (controller *Controller) Sync(ctx context.Context) error {
 	}
 	seen := map[string]bool{}
 	hostnames := map[string]int{}
+	secrets := map[string]bool{}
 
 	// The pass records every listed endpoint before touching any of them, so
 	// a pass abandoned part way still compares the whole listed set with the
@@ -179,6 +180,9 @@ func (controller *Controller) Sync(ctx context.Context) error {
 		hostnames[endpoint.Spec.Hostname]++
 		if endpoint.Spec.Provider == controller.Provider {
 			seen[endpoint.Spec.Hostname] = true
+			if endpoint.Spec.Enabled && endpoint.DeletionTimestamp.IsZero() && endpoint.Spec.CertificateRef.Name != "" {
+				secrets[endpoint.Spec.CertificateRef.Name] = true
+			}
 			prepared.endpoints[endpoint.Name] = endpointVersion{uid: endpoint.UID, spec: endpoint.Spec,
 				deleting: !endpoint.DeletionTimestamp.IsZero()}
 		}
@@ -226,6 +230,9 @@ func (controller *Controller) Sync(ctx context.Context) error {
 		}
 	}
 	controller.Registry.removeAbsent(seen)
+	// A pass that stopped early has not seen every endpoint, so it may start
+	// watches but not stop them.
+	controller.followSecrets(secrets, !stopped)
 	if ready && len(failures) == 0 && prepared.epoch == controller.transportEpoch.Load() &&
 		(controller.Ready == nil || controller.Ready()) {
 		prepared.checked = time.Now()
@@ -238,6 +245,23 @@ func (controller *Controller) Sync(ctx context.Context) error {
 		completed = controller.keeps(ctx, previous, prepared.epoch, prepared.endpoints, ready, failures)
 	}
 	return errors.Join(failures...)
+}
+
+// followSecrets starts the watch of each Secret the pass saw referenced, and,
+// when the pass saw every endpoint, stops those no endpoint references. It
+// does nothing before Run.
+func (controller *Controller) followSecrets(names map[string]bool, complete bool) {
+	if controller.runCtx == nil {
+		return
+	}
+	controller.secrets.follow(controller.runCtx, controller.watcher, controller.certificateNamespace(), names, complete,
+		func() {
+			controller.Registry.Noted()
+			controller.Poke()
+		}, func() {
+			controller.Registry.Wake()
+			controller.changed()
+		})
 }
 
 // unserved reports whether an endpoint that failed to apply is one the
@@ -267,7 +291,6 @@ func (controller *Controller) syncEndpoint(ctx context.Context, endpoint *galact
 	duplicate bool) (applyErr, reportErr error, stop bool) {
 	spec := endpoint.Spec
 	applyErr = ValidateSpec(spec)
-	awaitsSecret := false
 	if duplicate {
 		applyErr = errors.New("duplicate endpoint identity or hostname")
 	}
@@ -280,13 +303,6 @@ func (controller *Controller) syncEndpoint(ctx context.Context, endpoint *galact
 		controller.Registry.Remove(spec.Hostname)
 	} else if applyErr = controller.activate(ctx, endpoint); abandoned(applyErr) {
 		return applyErr, nil, true
-	} else {
-		// The fence accepted the endpoint, so a missing Secret is the one
-		// thing left to wait for, and nothing reports it.
-		awaitsSecret = apierrors.IsNotFound(applyErr)
-	}
-	if applyErr != nil && spec.Enabled && endpoint.DeletionTimestamp.IsZero() && awaitsSecret {
-		controller.awaiting.Store(true)
 	}
 	return applyErr, controller.report(ctx, endpoint, applyErr), false
 }
@@ -335,10 +351,6 @@ func (controller *Controller) trigger() *wake.Trigger {
 // reports changes: the provider becoming Ready, the listener binding, the
 // transport epoch.
 func (controller *Controller) Poke() { controller.trigger().Fire() }
-
-// errAwaiting is the error of a pass that must be repeated by backoff
-// because an endpoint waits on an object the provider has no watch for.
-var errAwaiting = errors.New("endpoints: an endpoint waits for its certificate Secret")
 
 func (controller *Controller) Prepared() bool {
 	prepared := controller.prepared.Load()
@@ -449,9 +461,10 @@ func (controller *Controller) activate(ctx context.Context, endpoint *galacticv1
 	spec := endpoint.Spec
 	var secret corev1.Secret
 	key := client.ObjectKey{Namespace: controller.certificateNamespace(), Name: spec.CertificateRef.Name}
+	sgen := controller.secrets.SecretGen(key.Name)
 	err := controller.Client.Get(ctx, key, &secret)
 	if err == nil {
-		err = controller.Registry.ApplyAt(endpoint, &secret, controller.passAt, controller.passGen)
+		err = controller.Registry.ApplyWith(endpoint, &secret, controller.passAt, controller.passGen, sgen)
 	}
 	if err == nil {
 		return nil
@@ -471,7 +484,8 @@ func (controller *Controller) activate(ctx context.Context, endpoint *galacticv1
 	if previousErr := controller.Client.Get(ctx, key, &previous); previousErr == nil {
 		old := endpoint.DeepCopy()
 		old.Spec = current
-		_ = controller.Registry.ApplyAt(old, &previous, controller.passAt, controller.passGen)
+		_ = controller.Registry.ApplyWith(old, &previous, controller.passAt, controller.passGen,
+			controller.secrets.SecretGen(key.Name))
 	} else if apierrors.IsNotFound(previousErr) {
 		controller.Registry.Remove(spec.Hostname)
 	}
@@ -554,21 +568,23 @@ func (controller *Controller) report(
 // syncTimeout bounds one synchronization pass.
 const syncTimeout = 3 * time.Second
 
-// Run synchronizes when a watch of the endpoints reports a change, when
-// Poke is called, and again after a pass that failed, or that left an endpoint
-// waiting for its Secret, has waited out its backoff. It does not poll. The
-// provider may not list or watch Secrets or ConfigMaps, so it reads them by
-// name. The fence's writer annotates the endpoint when its fence accepts a
-// revision (FenceAnnotation), which the endpoint watch reports. A Secret has
-// no such signal: a new Secret revision arrives with a change of the
-// endpoint's certificateRef, and only a Secret that does not exist yet when
-// its reference is first set is waited for, by backoff. While the endpoint watch is down the registry confirms nothing,
-// so its entries stop being served within MaxStaleness.
+// Run synchronizes when a watch of the endpoints or of a Secret they reference
+// reports a change, when Poke is called, and again after a pass that failed
+// has waited out its backoff. It does not poll. The provider may not list or
+// watch Secrets or ConfigMaps as a whole, so it reads them by name, and
+// watches each referenced Secret by name, which its operator authorizes with
+// the names it grants get on. The fence's writer annotates the endpoint when
+// its fence accepts a revision (FenceAnnotation), which the endpoint watch
+// reports. While a watch is down, the registry stops serving what rests on
+// it: the endpoint watch takes every entry down, a Secret's only the entries
+// whose certificate came from it, within MaxStaleness.
 func (controller *Controller) Run(ctx context.Context) {
 	watcher, ok := controller.Client.(client.WithWatch)
 	if !ok {
 		panic("endpoints: Controller.Client cannot watch")
 	}
+	controller.watcher, controller.runCtx = watcher, ctx
+	controller.Registry.UseSecretWatches(&controller.secrets)
 	trigger := controller.trigger()
 	set := wake.NewSet(watcher, func() {
 		controller.Registry.Noted()
@@ -585,13 +601,9 @@ func (controller *Controller) Run(ctx context.Context) {
 	(&wake.Loop{Trigger: trigger, Backoff: controller.Retry, Pass: func(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(ctx, syncTimeout)
 		defer cancel()
-		if err := controller.Sync(ctx); err != nil {
-			return err
-		}
-		if controller.awaiting.Load() {
-			return errAwaiting
-		}
-		return nil
+		// A kind whose CRD was missing at start is watched once it exists.
+		set.Reopen()
+		return controller.Sync(ctx)
 	}}).Run(ctx)
 }
 

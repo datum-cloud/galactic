@@ -115,6 +115,8 @@ type listenerHarness struct {
 
 	bmu      sync.Mutex
 	bindings []binding
+	// bound counts ListenerConfig.Bound calls.
+	bound atomic.Int64
 }
 
 func newListenerHarness(t *testing.T) *listenerHarness {
@@ -155,7 +157,8 @@ func newListenerHarnessRetrying(t *testing.T, srv ListenerServer, address string
 	}, lh.accepted)
 	lh.beforeStart = func(a *Adapter) {
 		l, err := NewListener(a, ListenerConfig{Namespace: listenerNS, Name: listenerName, UDPPort: 8443,
-			TCPPort: 8443, Server: srv, Listen: lh.listen})
+			TCPPort: 8443, Server: srv, Listen: lh.listen,
+			Bound: func() { lh.bound.Add(1) }})
 		if err != nil {
 			t.Fatal(err)
 		}

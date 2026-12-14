@@ -26,6 +26,13 @@ import (
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 )
 
+const (
+	firstTLS  = "first-tls"
+	verbList  = "list"
+	verbWatch = "watch"
+	otherName = "other"
+)
+
 func TestEndpointSchemaAndPodAcknowledgments(t *testing.T) {
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Skip("KUBEBUILDER_ASSETS not set")
@@ -118,6 +125,7 @@ func TestEndpointSchemaAndPodAcknowledgments(t *testing.T) {
 	if err := provider.Status().Update(ctx, endpoint); err != nil {
 		t.Fatal(err)
 	}
+	checkAuthorityMayOnlyAnnotate(t, ctx, config, scheme, endpoint)
 	for _, mutate := range []func(*galacticv1alpha1.MASQUEEndpoint){
 		func(endpoint *galacticv1alpha1.MASQUEEndpoint) {
 			endpoint.Status.Instances[0].InstanceName = "ei-pod-b"
@@ -183,18 +191,28 @@ func checkEndpointAccess(t *testing.T, ctx context.Context, admin client.Client,
 	// the grant records and the authority's key, and only the named ones in
 	// the namespace the certificates have to themselves.
 	for _, name := range []string{
-		"first-tls", "other-provider-tls", "masque-authority-tls", "masque-authority-root", "grant-record",
+		firstTLS, "other-provider-tls", "masque-authority-tls", "masque-authority-root", "grant-record",
 	} {
 		check("masque-provider", "get", "secrets", name, false)
-		checkIn(certificateNamespace, "masque-provider", "get", "secrets", name, name == "first-tls")
+		checkIn(certificateNamespace, "masque-provider", "get", "secrets", name, name == firstTLS)
 	}
-	for _, verb := range []string{"list", "watch"} {
-		checkIn(certificateNamespace, "masque-provider", verb, "secrets", "", false)
+	// The provider watches each Secret its endpoints name by name, with a
+	// metadata.name field selector, which RBAC authorizes against the same
+	// names it grants get on. It may list or watch neither collection, and
+	// reads no Secret in the endpoints' namespace.
+	for _, name := range []string{firstTLS, "other-provider-tls", "masque-authority-tls", "grant-record"} {
+		for _, verb := range []string{verbList, verbWatch} {
+			check("masque-provider", verb, "secrets", name, false)
+			checkIn(certificateNamespace, "masque-provider", verb, "secrets", name, name == firstTLS)
+		}
 	}
 	for _, resource := range []string{"secrets", "configmaps"} {
-		for _, verb := range []string{"list", "watch"} {
+		for _, verb := range []string{verbList, verbWatch} {
 			check("masque-provider", verb, resource, "", false)
 		}
+	}
+	for _, verb := range []string{verbList, verbWatch} {
+		check("masque-provider", verb, "configmaps", FenceName("first.connect.example"), false)
 	}
 	for _, name := range []string{FenceName("first.connect.example"), FenceName("other.connect.example"), "ledger"} {
 		check("masque-provider", "get", "configmaps", name, name == FenceName("first.connect.example"))
@@ -203,6 +221,61 @@ func checkEndpointAccess(t *testing.T, ctx context.Context, admin client.Client,
 		}
 		for _, verb := range []string{"get", "create", "update"} {
 			check("masque-authority", verb, "configmaps", name, true)
+		}
+	}
+}
+
+// checkAuthorityMayOnlyAnnotate patches an endpoint as the grant authority:
+// RBAC lets it patch, and the admission policy lets it change the fence
+// revision annotation and nothing else.
+func checkAuthorityMayOnlyAnnotate(t *testing.T, ctx context.Context, config *rest.Config, scheme *runtime.Scheme,
+	endpoint *galacticv1alpha1.MASQUEEndpoint) {
+	t.Helper()
+	authorityConfig := rest.CopyConfig(config)
+	authorityConfig.Impersonate = rest.ImpersonationConfig{
+		UserName: "system:serviceaccount:masque-system:masque-authority"}
+	authority, err := client.New(authorityConfig, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch := func(change func(*galacticv1alpha1.MASQUEEndpoint)) error {
+		var current galacticv1alpha1.MASQUEEndpoint
+		if err := authority.Get(ctx, client.ObjectKeyFromObject(endpoint), &current); err != nil {
+			return err
+		}
+		base := client.MergeFrom(current.DeepCopy())
+		change(&current)
+		return authority.Patch(ctx, &current, base, client.DryRunAll)
+	}
+	// The policy applies once the API server has loaded it.
+	deadline := time.After(10 * time.Second)
+	for {
+		err := patch(func(e *galacticv1alpha1.MASQUEEndpoint) { e.Spec.Revision++ })
+		if err != nil && strings.Contains(err.Error(), "the authority may not change an endpoint's spec") {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("the authority's spec patch was not refused by the policy: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if err := patch(func(e *galacticv1alpha1.MASQUEEndpoint) {
+		e.Annotations = map[string]string{FenceAnnotation: "7"}
+	}); err != nil {
+		t.Fatalf("the authority could not set the fence annotation: %v", err)
+	}
+	for name, change := range map[string]func(*galacticv1alpha1.MASQUEEndpoint){
+		"another annotation": func(e *galacticv1alpha1.MASQUEEndpoint) { e.Annotations = map[string]string{otherName: "x"} },
+		"a label":            func(e *galacticv1alpha1.MASQUEEndpoint) { e.Labels = map[string]string{otherName: "x"} },
+		"a finalizer":        func(e *galacticv1alpha1.MASQUEEndpoint) { e.Finalizers = []string{"example.com/hold"} },
+		"the certificate": func(e *galacticv1alpha1.MASQUEEndpoint) {
+			e.Spec.Revision++
+			e.Spec.CertificateRef.Name = otherName
+		},
+	} {
+		if err := patch(change); err == nil {
+			t.Errorf("the authority could change %s", name)
 		}
 	}
 }

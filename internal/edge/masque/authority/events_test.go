@@ -17,6 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/masque/endpoints"
 	"go.datum.net/galactic/internal/edge/masque/wake"
@@ -226,4 +227,141 @@ func TestKeyControllerSyncsByBackoffWhileAWatchIsDown(t *testing.T) {
 	e.update(key, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Enabled = false })
 	awaitEvent(t, "the disabled key's record to be removed while the watches are down",
 		func() bool { return e.record(key.Spec.PublicKey) == nil })
+}
+
+// awaitWithin is awaitEvent with a bound far under the two seconds the old
+// polls took: with backoff off, only an event can meet it.
+func awaitWithin(t *testing.T, d time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(d)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s took longer than %v; the controller runs on events only", what, d)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestKeyEventsAreHandledInUnderASecond(t *testing.T) {
+	e := newKeyEnv(t)
+	runKeys(t, e, neverRetry)
+	// The first key starts the controller's watches; the rest is event for
+	// event.
+	first := authorizedKey("first-key", "eeeeeeee-0000-4000-8000-0000000000aa", publicHex(vectorKey()))
+	e.create(first)
+	awaitEvent(t, "the first key to be authorized", func() bool {
+		c := e.ready(first)
+		return c != nil && c.Reason == ReasonAuthorized
+	})
+	key := authorizedKey("fast-key", "eeeeeeee-0000-4000-8000-0000000000a6", publicHex(otherKey()))
+	e.create(key)
+	awaitWithin(t, time.Second, "authorizing a new key", func() bool {
+		c := e.ready(key)
+		return c != nil && c.Reason == ReasonAuthorized
+	})
+	e.update(key, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Enabled = false })
+	awaitWithin(t, time.Second, "removing the record of a disabled key",
+		func() bool { return e.record(key.Spec.PublicKey) == nil })
+}
+
+// TestKeyControllerIsQuietWithNothingToDo counts the controller's reads over
+// a window longer than any poll it once had: with nothing changing and
+// nothing waiting, it makes none.
+func TestKeyControllerIsQuietWithNothingToDo(t *testing.T) {
+	e := newKeyEnv(t)
+	var reads atomic.Int64
+	e.ctl.Client = interceptor.NewClient(e.c.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			reads.Add(1)
+			return c.List(ctx, list, opts...)
+		}})
+	runKeys(t, e, neverRetry)
+	key := authorizedKey("quiet-key", "eeeeeeee-0000-4000-8000-0000000000a7", publicHex(vectorKey()))
+	e.create(key)
+	awaitEvent(t, "the key to be authorized", func() bool {
+		c := e.ready(key)
+		return c != nil && c.Reason == ReasonAuthorized
+	})
+	time.Sleep(500 * time.Millisecond)
+	before := reads.Load()
+	time.Sleep(3 * time.Second)
+	if n := reads.Load() - before; n != 0 {
+		t.Fatalf("the controller listed %d times in 3s with nothing changing", n)
+	}
+}
+
+// TestTenantWatchesStopAndRestart: a tenant namespace is watched while a key
+// names a VPC in it, survives a sync that did not complete, stops when a
+// complete sync shows no key needs it, and starts again with the next key.
+// The controller is driven by hand, so nothing else runs beside the test.
+func TestTenantWatchesStopAndRestart(t *testing.T) {
+	e := newKeyEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := e.ctl
+	c.runCtx, c.wakeup, c.tenants = ctx, wake.NewTrigger(), map[string]*tenantWatch{}
+	watcher := e.c.(client.WithWatch)
+	step := func(ctx context.Context) {
+		t.Helper()
+		_ = c.Sync(ctx)
+		c.watchTenants(watcher)
+	}
+	key := authorizedKey("tenant-key", "eeeeeeee-0000-4000-8000-0000000000a8", publicHex(vectorKey()))
+	e.create(key)
+	step(ctx)
+	if !c.tenantWatching(tenantNS) {
+		t.Fatal("the tenant namespace of a key's VPC is not watched")
+	}
+	// A sync that ran out of time saw no keys, and stops nothing.
+	expired, stop := context.WithCancel(ctx)
+	stop()
+	step(expired)
+	if !c.tenantWatching(tenantNS) {
+		t.Fatal("an incomplete sync stopped a tenant watch")
+	}
+	if err := e.c.Delete(ctx, e.read(key)); err != nil {
+		t.Fatal(err)
+	}
+	step(ctx)
+	if c.tenantWatching(tenantNS) {
+		t.Fatal("a complete sync that found no key left the tenant watch running")
+	}
+	e.create(authorizedKey("tenant-key-2", "eeeeeeee-0000-4000-8000-0000000000a9", publicHex(vectorKey())))
+	step(ctx)
+	if !c.tenantWatching(tenantNS) {
+		t.Fatal("the tenant watch did not start again with the next key")
+	}
+}
+
+// TestFailedVPCReadKeepsItsTenantWatch: a key whose VPC could not be read
+// this sync leaves its namespace out of what the sync saw, but the sync did
+// not see every key's namespace, so it must not stop that namespace's watch.
+func TestFailedVPCReadKeepsItsTenantWatch(t *testing.T) {
+	e := newKeyEnv(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := e.ctl
+	c.runCtx, c.wakeup, c.tenants = ctx, wake.NewTrigger(), map[string]*tenantWatch{}
+	watcher := e.c.(client.WithWatch)
+	e.create(authorizedKey("tenant-key", "eeeeeeee-0000-4000-8000-0000000000b1", publicHex(vectorKey())))
+	_ = c.Sync(ctx)
+	c.watchTenants(watcher)
+	if !c.tenantWatching(tenantNS) {
+		t.Fatal("the tenant namespace of a key's VPC is not watched")
+	}
+	c.Client = interceptor.NewClient(watcher, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object,
+			opts ...client.GetOption) error {
+			if _, ok := obj.(*cloudv1alpha1.VPC); ok {
+				return apierrors.NewServiceUnavailable("the API is busy")
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		}})
+	if err := c.Sync(ctx); err == nil {
+		t.Fatal("a sync that could not read a VPC reported success")
+	}
+	c.watchTenants(watcher)
+	if !c.tenantWatching(tenantNS) {
+		t.Fatal("a sync that failed to read a VPC stopped its tenant watch")
+	}
 }

@@ -387,8 +387,7 @@ func TestSetSkipsAKindTheAPIDoesNotServe(t *testing.T) {
 				mu.Lock()
 				opens++
 				mu.Unlock()
-				return nil, &meta.NoKindMatchError{
-					GroupKind: schema.GroupKind{Group: "galactic.datumapis.com", Kind: "MASQUEEndpoint"}}
+				return nil, noKind()
 			}
 			return c.Watch(ctx, list, opts...)
 		}})
@@ -400,7 +399,109 @@ func TestSetSkipsAKindTheAPIDoesNotServe(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	mu.Lock()
 	defer mu.Unlock()
-	if opens != 1 {
-		t.Fatalf("the unserved kind was opened %d times, want once", opens)
+	// The opens are spaced by MinOpenInterval and back off: far fewer than
+	// the one per 10 ms an unbounded retry would make.
+	if opens < 1 || opens > 3 {
+		t.Fatalf("the unserved kind was opened %d times in 100ms, want a few", opens)
 	}
+}
+
+// TestReopenOfAMissingKindDoesNotSpin: a pass that calls Reopen, and is woken
+// by the trigger, must not be woken again by a kind that stays missing, or
+// the passes and the opens would loop as fast as the API answers.
+func TestReopenOfAMissingKindDoesNotSpin(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var opens atomic.Int64
+	c := interceptor.NewClient(fake.NewClientBuilder().WithScheme(testScheme(t)).Build(), interceptor.Funcs{
+		Watch: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) (watch.Interface, error) {
+			opens.Add(1)
+			return nil, noKind()
+		}})
+	tr := NewTrigger()
+	var passes atomic.Int64
+	set := NewSet(c, tr.Fire, &Watch{List: &galacticv1alpha1.MASQUEEndpointList{}})
+	set.Start(ctx)
+	// The loop of a component: reopen, then wait to be woken.
+	go (&Loop{Trigger: tr, Backoff: Backoff{Min: time.Millisecond, Max: time.Millisecond},
+		Pass: func(context.Context) error {
+			passes.Add(1)
+			set.Reopen()
+			return nil
+		}}).Run(ctx)
+	time.Sleep(time.Second)
+	if n := opens.Load(); n > 8 {
+		t.Fatalf("%d opens of a missing kind in 1s, want a bounded few", n)
+	}
+	if n := passes.Load(); n > 8 {
+		t.Fatalf("%d passes in 1s with nothing changing", n)
+	}
+}
+
+// TestSetWatchesAKindOnceItsCRDIsInstalled: a watch of a kind the API did not
+// serve starts when a pass reopens it after the CRD appears, and not before.
+func TestSetWatchesAKindOnceItsCRDIsInstalled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var installed atomic.Bool
+	c := interceptor.NewClient(fake.NewClientBuilder().WithScheme(testScheme(t)).Build(), interceptor.Funcs{
+		Watch: func(ctx context.Context, c client.WithWatch, list client.ObjectList,
+			opts ...client.ListOption) (watch.Interface, error) {
+			if !installed.Load() {
+				return nil, noKind()
+			}
+			return c.Watch(ctx, list, opts...)
+		}})
+	tr := NewTrigger()
+	set := NewSet(c, tr.Fire, &Watch{List: &galacticv1alpha1.MASQUEEndpointList{}})
+	set.Start(ctx)
+	eventually(t, "the set to be live without the kind", set.Live)
+	<-tr.C()
+	gen := set.Gen()
+	set.Reopen()
+	time.Sleep(50 * time.Millisecond)
+	installed.Store(true)
+	set.Reopen()
+	eventually(t, "a new run once the kind exists", func() bool { return set.Gen() != gen })
+	eventually(t, "the watch", set.Live)
+	endpoint := &galacticv1alpha1.MASQUEEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "e"}}
+	if err := c.Create(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		receive(t, tr.C(), "an event of the kind that was installed late")
+		var list galacticv1alpha1.MASQUEEndpointList
+		if err := c.List(ctx, &list); err == nil && len(list.Items) == 1 {
+			return
+		}
+	}
+}
+
+// TestRefusedOpenBacksOff: an open the API keeps refusing is retried after a
+// growing wait, not at a flat interval.
+func TestRefusedOpenBacksOff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var opens atomic.Int64
+	c := interceptor.NewClient(fake.NewClientBuilder().WithScheme(testScheme(t)).Build(), interceptor.Funcs{
+		Watch: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) (watch.Interface, error) {
+			opens.Add(1)
+			return nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "s", errors.New("no"))
+		}})
+	set := NewSet(c, func() {}, &Watch{List: &corev1.SecretList{}})
+	set.Retry, set.MinOpenInterval = 10*time.Millisecond, time.Millisecond
+	set.Start(ctx)
+	time.Sleep(500 * time.Millisecond)
+	// 10, 20, 40, 80, 80, ... ms: about 9 opens; a flat 10 ms makes about 50.
+	if n := opens.Load(); n < 4 || n > 15 {
+		t.Fatalf("%d opens in 500ms of a refused watch, want a growing wait", n)
+	}
+	if set.Live() {
+		t.Fatal("a refused watch counts as live")
+	}
+}
+
+// noKind is the error of a watch of a kind whose CRD is not installed.
+func noKind() error {
+	return &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "galactic.datumapis.com", Kind: "MASQUEEndpoint"}}
 }

@@ -3,13 +3,17 @@ package endpoints
 import (
 	"context"
 	"crypto/tls"
+	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -197,10 +201,6 @@ func TestEndpointIsServedWithoutWaitingForATick(t *testing.T) {
 	})
 }
 
-// waiting is the backoff of a pass that waits for an object another process
-// writes. Its first retry is well under the two seconds the old poll took.
-var waiting = wake.Backoff{Min: 50 * time.Millisecond, Max: 200 * time.Millisecond}
-
 // TestFenceCreatedAfterEndpointIsServed covers the ordering race of two
 // processes: the provider sees the endpoint before the authority writes its
 // fence. The provider cannot list or watch ConfigMaps and never retries on a
@@ -259,8 +259,11 @@ func TestFenceAcceptingANewRevisionIsServed(t *testing.T) {
 	}
 }
 
+// TestCertificateSecretCreatedAfterEndpointIsServed: the Secret an endpoint
+// names is watched by name, so creating it serves the endpoint on that event,
+// with no retry.
 func TestCertificateSecretCreatedAfterEndpointIsServed(t *testing.T) {
-	controller, _ := runControllerWith(t, waiting, nil, nil)
+	controller, _ := runController(t)
 	runFences(t, controller)
 	endpoint, secret := testEndpoint(t, "early", time.Now().Add(time.Hour))
 	ctx := context.Background()
@@ -270,6 +273,7 @@ func TestCertificateSecretCreatedAfterEndpointIsServed(t *testing.T) {
 	consistently(t, "an endpoint without its Secret was served", func() bool {
 		return !controller.Registry.Applied(endpoint.Spec)
 	})
+	eventually(t, "the Secret to be watched", func() bool { return controller.secrets.SecretLive(secret.Name) })
 	if err := controller.Client.Create(ctx, secret); err != nil {
 		t.Fatal(err)
 	}
@@ -281,11 +285,112 @@ func TestCertificateSecretCreatedAfterEndpointIsServed(t *testing.T) {
 	}
 }
 
-// TestRetriesStopOnceNothingWaits shows the backoff is not a poll: with the
-// fence and Secret in place the controller passes only on events.
-func TestRetriesStopOnceNothingWaits(t *testing.T) {
+// TestDeletedSecretStopsTheEndpoint: a served endpoint stops when the Secret
+// its certificate came from is deleted, on the Secret's event.
+func TestDeletedSecretStopsTheEndpoint(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "gone", time.Now().Add(time.Hour))
+	controller, _ := runController(t, endpoint, secret)
+	runFences(t, controller)
+	eventually(t, "the endpoint to be served", func() bool { return controller.Registry.Applied(endpoint.Spec) })
+	if err := controller.Client.Delete(context.Background(), secret); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	eventually(t, "the endpoint to stop being served", func() bool { return !controller.Registry.Applied(endpoint.Spec) })
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("the endpoint took %v to stop after its Secret was deleted", elapsed)
+	}
+}
+
+// TestSecretAtAnotherRevisionIsServedWhenItIsUpdated: a Secret that does not
+// match the endpoint's certificate revision is refused, and updating it in
+// place serves the endpoint on the Secret's event.
+func TestSecretAtAnotherRevisionIsServedWhenItIsUpdated(t *testing.T) {
+	controller, _ := runController(t)
+	runFences(t, controller)
+	endpoint, secret := testEndpoint(t, "mismatch", time.Now().Add(time.Hour))
+	_, wrong := testEndpoint(t, "mismatch-other", time.Now().Add(2*time.Hour))
+	wrong.Name = secret.Name
+	ctx := context.Background()
+	if err := controller.Client.Create(ctx, wrong); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Client.Create(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	consistently(t, "an endpoint was served from a Secret at another revision", func() bool {
+		return !controller.Registry.Applied(endpoint.Spec)
+	})
+	eventually(t, "the Secret to be watched", func() bool { return controller.secrets.SecretLive(secret.Name) })
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current corev1.Secret
+		if err := controller.Client.Get(ctx, client.ObjectKeyFromObject(wrong), &current); err != nil {
+			return err
+		}
+		current.Data, current.Annotations = secret.Data, secret.Annotations
+		return controller.Client.Update(ctx, &current)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	eventually(t, "the endpoint to be served once its Secret matches",
+		func() bool { return controller.Registry.Applied(endpoint.Spec) })
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("the endpoint took %v to be served after its Secret was updated", elapsed)
+	}
+}
+
+// TestSecretWatchesFollowTheEndpoints: a watch starts with the first endpoint
+// that names its Secret, survives a pass that stopped early, and stops when a
+// complete pass shows that no endpoint names it. A new endpoint's Secret does
+// not take the others down.
+func TestSecretWatchesFollowTheEndpoints(t *testing.T) {
+	first, firstSecret := testEndpoint(t, "first", time.Now().Add(time.Hour))
+	controller, _ := runController(t, first, firstSecret)
+	runFences(t, controller)
+	eventually(t, "the first endpoint to be served", func() bool { return controller.Registry.Applied(first.Spec) })
+	eventually(t, "the first Secret to be watched", func() bool { return controller.secrets.SecretLive(firstSecret.Name) })
+	ctx := context.Background()
+	second, secondSecret := testEndpoint(t, "second", time.Now().Add(time.Hour))
+	if err := controller.Client.Create(ctx, secondSecret); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Client.Create(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the second endpoint to be served", func() bool { return controller.Registry.Applied(second.Spec) })
+	if !controller.Registry.Applied(first.Spec) {
+		t.Fatal("a new endpoint's Secret watch took the first endpoint down")
+	}
+	// A pass that stopped early does not stop a watch it did not reach.
+	controller.followSecrets(map[string]bool{}, false)
+	if !controller.secrets.SecretLive(firstSecret.Name) || !controller.secrets.SecretLive(secondSecret.Name) {
+		t.Fatal("an incomplete pass stopped a Secret watch")
+	}
+	if err := controller.Client.Delete(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the second Secret's watch to stop", func() bool {
+		return !slices.Contains(controller.secrets.names(), secondSecret.Name)
+	})
+	if !slices.Contains(controller.secrets.names(), firstSecret.Name) {
+		t.Fatal("the first Secret's watch stopped with the second endpoint")
+	}
+	// Referenced again, at the next revision its retained fence requires, its
+	// watch starts again.
+	second.ResourceVersion, second.Spec.Revision = "", 2
+	if err := controller.Client.Create(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the second endpoint to be served again",
+		func() bool { return controller.Registry.Applied(second.Spec) })
+}
+
+// TestControllerIsQuietWithNothingToDo counts passes over a window longer than
+// any poll the controller once had: with nothing changing, it makes none.
+func TestControllerIsQuietWithNothingToDo(t *testing.T) {
 	passes := make(chan struct{}, 1000)
-	controller, _ := runControllerWith(t, waiting, nil, func() {
+	controller, _ := runControllerWith(t, neverRetry, nil, func() {
 		select {
 		case passes <- struct{}{}:
 		default:
@@ -305,9 +410,9 @@ func TestRetriesStopOnceNothingWaits(t *testing.T) {
 	for len(passes) > 0 {
 		<-passes
 	}
-	time.Sleep(time.Second)
+	time.Sleep(3 * time.Second)
 	if n := len(passes); n != 0 {
-		t.Fatalf("%d passes ran in a second with nothing changing and nothing waiting", n)
+		t.Fatalf("%d passes ran in 3s with nothing changing", n)
 	}
 }
 
@@ -518,4 +623,72 @@ func TestFenceControllerAnnotatesTheEndpointOnce(t *testing.T) {
 		t.Fatalf("a second pass wrote the endpoint: resource version %s, then %s",
 			first.ResourceVersion, second.ResourceVersion)
 	}
+}
+
+// TestUngrantedSecretLeavesOnlyItsEndpointUnserved: the provider may watch
+// only the Secrets its operator names. A Secret it was not granted has its
+// watch refused, which fails closed for the endpoints whose certificate comes
+// from it and for no other.
+func TestUngrantedSecretLeavesOnlyItsEndpointUnserved(t *testing.T) {
+	granted, grantedSecret := testEndpoint(t, "granted", time.Now().Add(time.Hour))
+	ungranted, ungrantedSecret := testEndpoint(t, "ungranted", time.Now().Add(time.Hour))
+	controller, _ := runControllerWith(t, neverRetry, func(c *Controller) {
+		c.Client = interceptor.NewClient(c.Client.(client.WithWatch), interceptor.Funcs{Watch: func(ctx context.Context,
+			cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) (watch.Interface, error) {
+			if _, ok := list.(*corev1.SecretList); ok {
+				var o client.ListOptions
+				o.ApplyOptions(opts)
+				if o.FieldSelector != nil && o.FieldSelector.String() == "metadata.name="+ungrantedSecret.Name {
+					return nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, ungrantedSecret.Name,
+						errors.New("not granted"))
+				}
+			}
+			return cl.Watch(ctx, list, opts...)
+		}})
+	}, nil, granted, grantedSecret, ungranted, ungrantedSecret)
+	runFences(t, controller)
+	eventually(t, "the granted endpoint to be served", func() bool { return controller.Registry.Applied(granted.Spec) })
+	consistently(t, "an endpoint whose Secret watch is refused was served", func() bool {
+		return !controller.Registry.Applied(ungranted.Spec) && controller.Registry.Applied(granted.Spec)
+	})
+}
+
+// TestSecretWatchFollowsTheCertificateNamespace: with CertificateNamespace
+// set, each Secret is watched there by name. A pass that runs once the watch
+// is up fails on the missing Secret, so what serves the endpoint after the
+// Secret is created is the watch's event, not a pass that reads it anyway.
+func TestSecretWatchFollowsTheCertificateNamespace(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "apart", time.Now().Add(time.Hour))
+	secret.Namespace = otherNamespace
+	passes := make(chan struct{}, 1000)
+	controller, _ := runControllerWith(t, neverRetry, func(c *Controller) { c.CertificateNamespace = otherNamespace },
+		func() {
+			select {
+			case passes <- struct{}{}:
+			default:
+			}
+		}, endpoint)
+	runFences(t, controller)
+	eventually(t, "the Secret to be watched in the certificate namespace",
+		func() bool { return controller.secrets.SecretLive(secret.Name) })
+	// Passes run for the endpoint, then for the fence's annotation of it,
+	// and each fails on the missing Secret. Let them all finish, so that no
+	// pass is left to read the Secret once it exists.
+	controller.Poke()
+settled:
+	for {
+		select {
+		case <-passes:
+		case <-time.After(500 * time.Millisecond):
+			break settled
+		}
+	}
+	if controller.Registry.Applied(endpoint.Spec) {
+		t.Fatal("the endpoint was served without its Secret")
+	}
+	if err := controller.Client.Create(t.Context(), secret); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the endpoint to be served on its Secret's event in the certificate namespace",
+		func() bool { return controller.Registry.Applied(endpoint.Spec) })
 }
