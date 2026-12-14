@@ -58,7 +58,10 @@ spec:
           spec:
             description: |-
               BGPAdvertisementSpec defines the desired advertisement state.
-              At least one of prefixes, redistribute, or originateFrom must be specified.
+              At least one of prefixes, redistribute, originateFrom, or aggregation must
+              be specified, except on an EVPN advertisement bound to a VRF by vrfID. Such
+              an advertisement records a VPC attachment whose guest may manage its own
+              addressing, so it can hold no prefixes and originate nothing.
             properties:
               addressFamily:
                 description: AddressFamily defines the AFI/SAFI for this advertisement.
@@ -190,7 +193,8 @@ spec:
               prefixes:
                 description: |-
                   Prefixes is the list of CIDR prefixes to advertise.
-                  At least one of Prefixes, Redistribute, or OriginateFrom must be specified.
+                  At least one of Prefixes, Redistribute, OriginateFrom, or Aggregation must
+                  be specified, unless an EVPN advertisement sets VRFID.
                 items:
                   description: Prefix is an IPv4 or IPv6 CIDR prefix.
                   maxLength: 64
@@ -243,9 +247,11 @@ spec:
             type: object
             x-kubernetes-validations:
             - message: at least one of prefixes, redistribute, originateFrom, or aggregation
-                must be specified
+                must be specified, unless an EVPN advertisement sets vrfID
               rule: (has(self.prefixes) && self.prefixes.size() > 0) || (has(self.redistribute)
                 && self.redistribute.size() > 0) || has(self.originateFrom) || has(self.aggregation)
+                || (self.addressFamily.afi == 'l2vpn' && self.addressFamily.safi ==
+                'evpn' && has(self.vrfID))
             - message: aggregation cannot be combined with prefixes, redistribute,
                 or originateFrom
               rule: '!has(self.aggregation) || ((!has(self.prefixes) || self.prefixes.size()

@@ -258,7 +258,10 @@ supported to avoid ambiguous prefix attribution across multiple routers.
 
 
 BGPAdvertisementSpec defines the desired advertisement state.
-At least one of prefixes, redistribute, or originateFrom must be specified.
+At least one of prefixes, redistribute, originateFrom, or aggregation must
+be specified, except on an EVPN advertisement bound to a VRF by vrfID. Such
+an advertisement records a VPC attachment whose guest may manage its own
+addressing, so it can hold no prefixes and originate nothing.
 
 
 
@@ -270,7 +273,7 @@ _Appears in:_
 | `expiresAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#time-v1-meta)_ | ExpiresAt is the serving lease deadline. The router withdraws the advertisement<br />at or after this time unless the producer renews it. Unset preserves unleased behavior. |  |  |
 | `routerRef` _[RouterRef](#routerref)_ | RouterRef targets a single BGPRouter by name. |  | Required: \{\} <br /> |
 | `addressFamily` _[AddressFamily](#addressfamily)_ | AddressFamily defines the AFI/SAFI for this advertisement. |  | Required: \{\} <br /> |
-| `prefixes` _[Prefix](#prefix) array_ | Prefixes is the list of CIDR prefixes to advertise.<br />At least one of Prefixes, Redistribute, or OriginateFrom must be specified. |  | MaxItems: 256 <br />MaxLength: 64 <br /> |
+| `prefixes` _[Prefix](#prefix) array_ | Prefixes is the list of CIDR prefixes to advertise.<br />At least one of Prefixes, Redistribute, OriginateFrom, or Aggregation must<br />be specified, unless an EVPN advertisement sets VRFID. |  | MaxItems: 256 <br />MaxLength: 64 <br /> |
 | `redistribute` _[RedistributeSource](#redistributesource) array_ | Redistribute defines routing table sources to redistribute into BGP.<br />Routes matching the source type are originated without requiring explicit CIDR entries.<br />At least one of Prefixes, Redistribute, or OriginateFrom must be specified. |  | Enum: [static connected kernel] <br />MaxItems: 3 <br /> |
 | `originateFrom` _[AdvertisementOriginateFrom](#advertisementoriginatefrom)_ | OriginateFrom defines how routes are sourced from a local interface or kernel table.<br />When set, routes are originated from the specified source in addition to any static Prefixes.<br />At least one of Prefixes, Redistribute, or OriginateFrom must be specified. |  |  |
 | `aggregation` _[BGPAggregation](#bgpaggregation)_ | Aggregation originates an aggregate of contributing routes already in<br />the BGP table. It never installs a discard route; pair it with a<br />BGPStaticRoute where one is wanted. Honored by the fabric router<br />implementation only. |  |  |
