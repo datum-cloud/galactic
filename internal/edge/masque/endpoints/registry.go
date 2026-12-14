@@ -419,6 +419,19 @@ func (registry *Registry) nextInvalid() time.Time {
 	return next
 }
 
+// servedSecrets returns the names of the Secrets the entries rest on.
+func (registry *Registry) servedSecrets() []string {
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	var names []string
+	for _, current := range registry.entries {
+		if current.secret != "" {
+			names = append(names, current.secret)
+		}
+	}
+	return names
+}
+
 func (registry *Registry) Applied(spec galacticv1alpha1.MASQUEEndpointSpec) bool {
 	registry.mu.Lock()
 	defer registry.mu.Unlock()

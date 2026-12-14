@@ -254,6 +254,12 @@ func (controller *Controller) followSecrets(names map[string]bool, complete bool
 	if controller.runCtx == nil {
 		return
 	}
+	// An endpoint whose new Secret cannot be read yet keeps serving from the
+	// Secret its entry rests on, so that Secret stays watched until the
+	// entry moves off it.
+	for _, name := range controller.Registry.servedSecrets() {
+		names[name] = true
+	}
 	controller.secrets.follow(controller.runCtx, controller.watcher, controller.certificateNamespace(), names, complete,
 		func() {
 			controller.Registry.Noted()

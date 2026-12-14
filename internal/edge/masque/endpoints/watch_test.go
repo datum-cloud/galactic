@@ -3,8 +3,10 @@ package endpoints
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -27,7 +29,11 @@ import (
 // event, not on a retry.
 var neverRetry = wake.Backoff{Min: time.Hour, Max: time.Hour}
 
-const within = 10 * time.Second
+const (
+	within          = 10 * time.Second
+	secretsResource = "secrets"
+	fenceKey        = "fence.json"
+)
 
 func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
@@ -639,7 +645,7 @@ func TestUngrantedSecretLeavesOnlyItsEndpointUnserved(t *testing.T) {
 				var o client.ListOptions
 				o.ApplyOptions(opts)
 				if o.FieldSelector != nil && o.FieldSelector.String() == "metadata.name="+ungrantedSecret.Name {
-					return nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, ungrantedSecret.Name,
+					return nil, apierrors.NewForbidden(schema.GroupResource{Resource: secretsResource}, ungrantedSecret.Name,
 						errors.New("not granted"))
 				}
 			}
@@ -819,4 +825,127 @@ func TestRestartedSecretWatchVoidsTheConfirmation(t *testing.T) {
 	if registry.Applied(endpoint.Spec) {
 		t.Fatal("an entry was served on a Secret watch that is down")
 	}
+}
+
+// switchCertificate serves an endpoint from one Secret, then points it at a
+// new revision in another that cannot be read yet: missing, or forbidden to
+// the provider. The old certificate stays served, and its Secret stays
+// watched, until the new Secret is readable. Then the endpoint switches and
+// the old Secret's watch is dropped.
+func switchCertificate(t *testing.T, forbidden bool) {
+	t.Helper()
+	endpoint, oldSecret := testEndpoint(t, "switch", time.Now().Add(time.Hour))
+	next, nextSecret := testEndpoint(t, "switch", time.Now().Add(2*time.Hour))
+	nextSecret.Name = "switch-next-tls"
+	next.Spec.CertificateRef.Name, next.Spec.Revision = nextSecret.Name, 2
+	var open atomic.Bool
+	var listedSpec atomic.Pointer[galacticv1alpha1.MASQUEEndpointSpec]
+	passes := make(chan struct{}, 1000)
+	denied := func(name string) bool { return forbidden && !open.Load() && name == nextSecret.Name }
+	controller, _ := runControllerWith(t, neverRetry, func(c *Controller) {
+		c.Client = interceptor.NewClient(c.Client.(client.WithWatch), interceptor.Funcs{
+			List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList,
+				opts ...client.ListOption) error {
+				err := cl.List(ctx, list, opts...)
+				if endpoints, ok := list.(*galacticv1alpha1.MASQUEEndpointList); ok && err == nil &&
+					len(endpoints.Items) == 1 {
+					listedSpec.Store(&endpoints.Items[0].Spec)
+				}
+				return err
+			},
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object,
+				opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Secret); ok && denied(key.Name) {
+					return apierrors.NewForbidden(schema.GroupResource{Resource: secretsResource}, key.Name,
+						errors.New("not granted"))
+				}
+				if config, ok := obj.(*corev1.ConfigMap); ok && key.Name == FenceName(endpoint.Spec.Hostname) {
+					// The fence accepts whatever revision the pass listed, so
+					// the pass for a change reaches its Secret.
+					listed := listedSpec.Load()
+					if listed == nil {
+						return apierrors.NewNotFound(schema.GroupResource{Resource: "configmaps"}, key.Name)
+					}
+					fence, err := json.Marshal(Fence{Name: endpoint.Name, ObjectUID: string(endpoint.UID), Spec: *listed})
+					if err != nil {
+						return err
+					}
+					config.Namespace, config.Name = key.Namespace, key.Name
+					config.Data = map[string]string{fenceKey: string(fence)}
+					return nil
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+			Watch: func(ctx context.Context, cl client.WithWatch, list client.ObjectList,
+				opts ...client.ListOption) (watch.Interface, error) {
+				if _, ok := list.(*corev1.SecretList); ok {
+					var o client.ListOptions
+					o.ApplyOptions(opts)
+					if o.FieldSelector != nil && denied(strings.TrimPrefix(o.FieldSelector.String(), "metadata.name=")) {
+						return nil, apierrors.NewForbidden(schema.GroupResource{Resource: secretsResource}, nextSecret.Name,
+							errors.New("not granted"))
+					}
+				}
+				return cl.Watch(ctx, list, opts...)
+			}})
+	}, func() {
+		select {
+		case passes <- struct{}{}:
+		default:
+		}
+	}, endpoint, oldSecret)
+	eventually(t, "the endpoint to be served", func() bool { return controller.Registry.Applied(endpoint.Spec) })
+	// Let the passes for the first serving finish, so that none is left
+	// reading the endpoint as it changes.
+settled:
+	for {
+		select {
+		case <-passes:
+		case <-time.After(300 * time.Millisecond):
+			break settled
+		}
+	}
+	ctx := context.Background()
+	if forbidden {
+		if err := controller.Client.Create(ctx, nextSecret); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current galacticv1alpha1.MASQUEEndpoint
+		if err := controller.Client.Get(ctx, client.ObjectKeyFromObject(endpoint), &current); err != nil {
+			return err
+		}
+		current.Spec = next.Spec
+		return controller.Client.Update(ctx, &current)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The pass for the change falls back to the old certificate, which
+	// keeps its entry, so its Secret must keep its watch.
+	consistently(t, "the old certificate stopped being served before the new Secret was readable", func() bool {
+		current, ok := controller.Registry.Current(endpoint.Spec.Hostname)
+		return ok && current.CertificateRef.Name == oldSecret.Name && controller.secrets.SecretLive(oldSecret.Name) &&
+			controller.Registry.Applied(current)
+	})
+	if forbidden {
+		open.Store(true)
+		controller.Poke()
+	} else if err := controller.Client.Create(ctx, nextSecret); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the new certificate to be served once its Secret is readable",
+		func() bool { return controller.Registry.Applied(next.Spec) })
+	eventually(t, "the old Secret's watch to be dropped", func() bool {
+		return !slices.Contains(controller.secrets.names(), oldSecret.Name)
+	})
+	if !slices.Contains(controller.secrets.names(), nextSecret.Name) {
+		t.Fatal("the new Secret is not watched")
+	}
+}
+
+func TestOldCertificateStaysServedUntilTheNewSecretExists(t *testing.T) { switchCertificate(t, false) }
+
+func TestOldCertificateStaysServedWhileTheNewSecretIsForbidden(t *testing.T) {
+	switchCertificate(t, true)
 }
