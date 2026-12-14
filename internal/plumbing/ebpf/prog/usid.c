@@ -1054,6 +1054,27 @@ struct service_flow_value {
 	__u64 last_seen_ns;
 };
 
+// A fragmented datagram's identity: the fragment ID with the addresses and
+// protocol every fragment repeats. scope keeps two attachments, or two VRFs,
+// whose overlapping addresses happen to pick one ID apart.
+struct service_fragment_key {
+	__u64 scope;
+	__u32 id;
+	__u8 family;
+	__u8 protocol;
+	__u8 pad[2];
+	__u8 source_addr[16];
+	__u8 dest_addr[16];
+};
+
+// The ports a first fragment carried, which its later fragments lack.
+struct service_fragment_value {
+	__u64 last_seen_ns;
+	__be16 source_port;
+	__be16 dest_port;
+	__u8 pad[4];
+};
+
 struct service_remote_grant_key {
 	__u32 producer_ifindex;
 	__u8 family;
@@ -1119,6 +1140,8 @@ struct service_fib_scratch_value {
 	__u8 tunnel_frontend_addr[16];
 	__u8 tunnel_direction;
 	struct bpf_redir_neigh neigh;
+	__u32 fragment_id;
+	__u8 fragment;
 };
 
 _Static_assert(__builtin_offsetof(struct service_fib_scratch_value, l4_offset) == sizeof(struct bpf_fib_lookup),
@@ -1281,6 +1304,9 @@ enum drop_reason {
 	// ICMPv6 budget that every link shares, so one guest that re-solicits
 	// without end must not be allowed to spend it.
 	DROP_REASON_RS_RATE_LIMITED = 48,
+	// A later fragment to or from a service address whose first fragment was
+	// not seen, so its ports, and with them its service route, are unknown.
+	DROP_REASON_SERVICE_ROUTE_FRAGMENT = 49,
 	__DROP_REASON_MAX,
 };
 
@@ -1662,6 +1688,17 @@ struct {
 	__type(key, struct service_reverse_key);
 	__type(value, struct service_flow_value);
 } service_flow_table SEC(".maps");
+
+// The ports of fragmented service datagrams, recorded from each first
+// fragment so its later fragments take the same service route. A row grants
+// nothing: every fragment is authorized like an unfragmented packet with those
+// ports. Rows expire with the kernel's default reassembly timeout.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct service_fragment_key);
+	__type(value, struct service_fragment_value);
+} service_fragment_table SEC(".maps");
 
 // attachment_identity_table binds service authorization to an interface
 // incarnation, not merely its recyclable kernel ifindex. CNI ADD overwrites
@@ -4826,8 +4863,9 @@ __attribute__((noinline)) int listener_icmp_error(struct __sk_buff *skb, __u64 b
 	return USID_LISTENER_ICMP_SENT;
 }
 
-static USID_ALWAYS_INLINE int parse_service_packet(struct __sk_buff *skb, __be16 h_proto,
-						    struct service_fib_scratch_value *scratch);
+__attribute__((noinline)) int parse_service_packet(struct __sk_buff *skb, __u32 h_proto,
+						   struct service_fib_scratch_value *scratch, __u64 scope, __u32 record);
+__attribute__((noinline)) int service_fragment_ports(struct service_fib_scratch_value *s, __u64 scope);
 static USID_NOINLINE int service_install_reverse(struct service_fib_scratch_value *s);
 static USID_NOINLINE int service_select_producer(struct service_fib_scratch_value *s, __u32 ifindex,
 						 __u32 *target_ifindex, __u64 *producer_token, int opening);
@@ -4859,7 +4897,7 @@ __attribute__((noinline)) __u32 service_remote_target(struct __sk_buff *skb, __u
 {
 	__u32 scratch_key = 0;
 	struct service_fib_scratch_value *s = bpf_map_lookup_elem(&service_fib_scratch, &scratch_key);
-	if (!skb || !nh || !s || parse_service_packet(skb, (__be16) h_proto, s))
+	if (!skb || !nh || !s || parse_service_packet(skb, h_proto, s, vrf_key, 1))
 		return 0;
 	__builtin_memset(&s->remote_grant, 0, sizeof(s->remote_grant));
 	s->remote_grant.family = s->meta_family;
@@ -4899,7 +4937,7 @@ __attribute__((noinline)) __u32 service_remote_target(struct __sk_buff *skb, __u
 static USID_NOINLINE int service_ingress_authorize(struct __sk_buff *skb, __be16 h_proto,
 						    __u32 ifindex, struct service_fib_scratch_value *s)
 {
-	if (!s || parse_service_packet(skb, h_proto, s))
+	if (!s || parse_service_packet(skb, h_proto, s, ifindex, 1))
 		return -1;
 	if (s->tunnel_direction == SERVICE_TUNNEL_REQUEST) {
 		__builtin_memset(&s->remote_grant, 0, sizeof(s->remote_grant));
@@ -5617,13 +5655,76 @@ int usid_ingress(struct __sk_buff *skb)
 #define SERVICE_PARSE_NOT_L4 1
 #define SERVICE_PARSE_FRAGMENT 2
 #define SERVICE_PARSE_INVALID (-1)
+#define SERVICE_FRAGMENT_NONE 0
+#define SERVICE_FRAGMENT_FIRST 1
+#define SERVICE_FRAGMENT_LATER 2
+// Linux's default reassembly timeout, net.ipv6.ip6frag_time and
+// net.ipv4.ipfrag_time: a receiver has discarded a datagram older than this.
+#define SERVICE_FRAGMENT_TIMEOUT_NS (30ULL * 1000000000ULL)
+
+struct service_ip6_fragment {
+	__u8 nexthdr;
+	__u8 reserved;
+	__be16 frag_off;
+	__be32 id;
+};
+
+// service_fragment_ports records the ports of the first fragment s describes,
+// or fills in a later fragment's ports from that record. scope is the
+// attachment or VRF the caller looks the datagram up in. Returns 0 on success
+// and -1 for a later fragment with no current record. A global function, so
+// the verifier checks it once rather than at every parse.
+__attribute__((noinline)) int service_fragment_ports(struct service_fib_scratch_value *s, __u64 scope)
+{
+	struct service_fragment_key key;
+
+	if (!s)
+		return -1;
+	__builtin_memset(&key, 0, sizeof(key));
+	key.scope = scope;
+	key.id = s->fragment_id;
+	key.family = s->meta_family;
+	key.protocol = s->protocol;
+	__builtin_memcpy(key.source_addr, s->source_addr, 16);
+	__builtin_memcpy(key.dest_addr, s->dest_addr, 16);
+	__u64 now = bpf_ktime_get_ns();
+	if (s->fragment == SERVICE_FRAGMENT_FIRST) {
+		struct service_fragment_value value = {
+			.last_seen_ns = now,
+			.source_port = s->source_port,
+			.dest_port = s->dest_port,
+		};
+		bpf_map_update_elem(&service_fragment_table, &key, &value, BPF_ANY);
+		return 0;
+	}
+	struct service_fragment_value *value = bpf_map_lookup_elem(&service_fragment_table, &key);
+	if (!value || now - value->last_seen_ns > SERVICE_FRAGMENT_TIMEOUT_NS)
+		return -1;
+	s->source_port = value->source_port;
+	s->dest_port = value->dest_port;
+	return 0;
+}
 
 // parse_service_packet extracts a TCP/UDP tuple before any NPT or VIP rewrite.
-// IPv6 extension headers are walked to a verifier-bounded depth; fragmented
-// service traffic is rejected because non-first fragments do not carry ports.
-static USID_ALWAYS_INLINE int parse_service_packet(struct __sk_buff *skb, __be16 h_proto,
-						    struct service_fib_scratch_value *scratch)
+// IPv6 extension headers are walked to a verifier-bounded depth.
+//
+// A fragment carries the tuple of its datagram. An atomic IPv6 fragment is
+// parsed as the whole datagram it is. A first fragment carries the ports and
+// is marked SERVICE_FRAGMENT_FIRST; with record set, they are recorded under
+// scope for its later fragments, and without it the caller records them once
+// it knows the packet is service traffic. A later fragment of a TCP or UDP
+// datagram takes the recorded ports and is marked SERVICE_FRAGMENT_LATER. One
+// with no record, or whose fragmentable part opens with an extension header,
+// returns SERVICE_PARSE_FRAGMENT. A later fragment of any other protocol is
+// SERVICE_PARSE_NOT_L4, like the unfragmented packet. A global function, so
+// the verifier checks it once rather than at each of its callers.
+__attribute__((noinline)) int parse_service_packet(struct __sk_buff *skb, __u32 h_proto,
+						   struct service_fib_scratch_value *scratch, __u64 scope, __u32 record)
 {
+	if (!skb || !scratch)
+		return SERVICE_PARSE_INVALID;
+	scratch->fragment = SERVICE_FRAGMENT_NONE;
+	scratch->fragment_id = 0;
 	void *data = (void *) (long) skb->data;
 	void *data_end = (void *) (long) skb->data_end;
 	struct usid_ethhdr *eth = data;
@@ -5635,7 +5736,7 @@ static USID_ALWAYS_INLINE int parse_service_packet(struct __sk_buff *skb, __be16
 
 	__builtin_memset(scratch->source_addr, 0, sizeof(scratch->source_addr));
 	__builtin_memset(scratch->dest_addr, 0, sizeof(scratch->dest_addr));
-	if (h_proto == __builtin_bswap16(USID_ETH_P_IPV6)) {
+	if (h_proto == (__u32) __builtin_bswap16(USID_ETH_P_IPV6)) {
 		struct usid_ip6hdr *ip6 = (void *) (eth + 1);
 
 		if ((void *) (ip6 + 1) > data_end)
@@ -5650,8 +5751,24 @@ static USID_ALWAYS_INLINE int parse_service_packet(struct __sk_buff *skb, __be16
 		for (int i = 0; i < 6; i++) {
 			if (protocol == USID_IPPROTO_TCP || protocol == USID_IPPROTO_UDP)
 				goto found_l4;
-			if (protocol == USID_IPPROTO_FRAGMENT)
-				return SERVICE_PARSE_FRAGMENT;
+			if (protocol == USID_IPPROTO_FRAGMENT) {
+				struct service_ip6_fragment frag;
+
+				if (scratch->fragment != SERVICE_FRAGMENT_NONE ||
+				    bpf_skb_load_bytes(skb, l4_offset, &frag, sizeof(frag)))
+					return SERVICE_PARSE_INVALID;
+				__u16 frag_off = __builtin_bswap16(frag.frag_off);
+				protocol = frag.nexthdr;
+				l4_offset += sizeof(frag);
+				scratch->fragment_id = frag.id;
+				if (frag_off & 0xFFF8) {
+					scratch->fragment = SERVICE_FRAGMENT_LATER;
+					goto later_fragment;
+				}
+				if (frag_off & 1)
+					scratch->fragment = SERVICE_FRAGMENT_FIRST;
+				continue;
+			}
 			__u8 ext[2];
 			if (bpf_skb_load_bytes(skb, l4_offset, ext, sizeof(ext)))
 				return SERVICE_PARSE_INVALID;
@@ -5677,12 +5794,19 @@ static USID_ALWAYS_INLINE int parse_service_packet(struct __sk_buff *skb, __be16
 		scratch->meta_family = USID_EGRESS_ROUTE_FAMILY_INET4;
 		__builtin_memcpy(scratch->source_addr, ip4->saddr, 4);
 		__builtin_memcpy(scratch->dest_addr, ip4->daddr, 4);
-		if (__builtin_bswap16(ip4->frag_off) & (USID_IPV4_FRAG_OFFSET_MASK | USID_IPV4_MORE_FRAGMENTS))
-			return SERVICE_PARSE_FRAGMENT;
 		protocol = ip4->protocol;
+		l4_offset = USID_L3_OFFSET + (__u32) (ip4->ver_ihl & 0x0F) * 4;
+		__u16 frag_off = __builtin_bswap16(ip4->frag_off);
+		if (frag_off & (USID_IPV4_FRAG_OFFSET_MASK | USID_IPV4_MORE_FRAGMENTS)) {
+			scratch->fragment_id = ip4->id;
+			scratch->fragment = SERVICE_FRAGMENT_FIRST;
+			if (frag_off & USID_IPV4_FRAG_OFFSET_MASK) {
+				scratch->fragment = SERVICE_FRAGMENT_LATER;
+				goto later_fragment;
+			}
+		}
 		if (protocol != USID_IPPROTO_TCP && protocol != USID_IPPROTO_UDP)
 			return SERVICE_PARSE_NOT_L4;
-		l4_offset = USID_L3_OFFSET + (__u32) (ip4->ver_ihl & 0x0F) * 4;
 	}
 
 found_l4:
@@ -5694,6 +5818,22 @@ found_l4:
 	scratch->l4_offset = l4_offset;
 	scratch->source_port = ports.source;
 	scratch->dest_port = ports.dest;
+	if (record && scratch->fragment == SERVICE_FRAGMENT_FIRST)
+		service_fragment_ports(scratch, scope);
+	return 0;
+
+later_fragment:
+	scratch->protocol = protocol;
+	scratch->l4_offset = l4_offset;
+	if (protocol != USID_IPPROTO_TCP && protocol != USID_IPPROTO_UDP) {
+		if (protocol == USID_IPPROTO_HOPOPTS || protocol == USID_IPPROTO_ROUTING ||
+		    protocol == USID_IPPROTO_DSTOPTS || protocol == USID_IPPROTO_AH ||
+		    protocol == USID_IPPROTO_FRAGMENT)
+			return SERVICE_PARSE_FRAGMENT;
+		return SERVICE_PARSE_NOT_L4;
+	}
+	if (service_fragment_ports(scratch, scope))
+		return SERVICE_PARSE_FRAGMENT;
 	return 0;
 }
 
@@ -6018,7 +6158,15 @@ place:
 		__u32 eligible = set->eligible_count;
 		if (eligible == 0 || eligible > count)
 			return -1;
-		__u32 hash = tcp ? service_flow_hash(&s->reverse) : bpf_get_prandom_u32();
+		// Every fragment of a UDP datagram must reach one producer, so a
+		// fragment is placed by its datagram rather than at random.
+		__u32 hash;
+		if (tcp)
+			hash = service_flow_hash(&s->reverse);
+		else if (s->fragment != SERVICE_FRAGMENT_NONE)
+			hash = s->fragment_id ^ ((__u32) s->source_port << 16 | s->dest_port);
+		else
+			hash = bpf_get_prandom_u32();
 		__u64 best = 0;
 #pragma unroll
 		for (int i = 0; i < SERVICE_PRODUCER_SET_MAX; i++) {
@@ -6086,6 +6234,9 @@ static USID_ALWAYS_INLINE int service_rewrite_address(struct __sk_buff *skb,
 	__u64 flags = USID_BPF_F_PSEUDO_HDR | 4;
 	if (s->protocol == USID_IPPROTO_UDP)
 		flags |= USID_BPF_F_MARK_MANGLED_0;
+	// A later fragment carries no transport header. The first fragment's
+	// checksum update covers the whole datagram.
+	int l4 = s->fragment != SERVICE_FRAGMENT_LATER;
 	if (s->meta_family == USID_EGRESS_ROUTE_FAMILY_INET6) {
 		addr_off = USID_L3_OFFSET + (source ? USID_OFFSETOF(struct usid_ip6hdr, saddr) :
 			USID_OFFSETOF(struct usid_ip6hdr, daddr));
@@ -6094,7 +6245,7 @@ static USID_ALWAYS_INLINE int service_rewrite_address(struct __sk_buff *skb,
 			__u32 from, to;
 			__builtin_memcpy(&from, current + i * 4, 4);
 			__builtin_memcpy(&to, replacement + i * 4, 4);
-			if (bpf_l4_csum_replace(skb, csum_off, from, to, flags))
+			if (l4 && bpf_l4_csum_replace(skb, csum_off, from, to, flags))
 				return -1;
 		}
 		if (bpf_skb_store_bytes(skb, addr_off, replacement, 16, 0))
@@ -6107,7 +6258,7 @@ static USID_ALWAYS_INLINE int service_rewrite_address(struct __sk_buff *skb,
 	__u32 from, to;
 	__builtin_memcpy(&from, current, 4);
 	__builtin_memcpy(&to, replacement, 4);
-	if (bpf_l4_csum_replace(skb, csum_off, from, to, flags) ||
+	if ((l4 && bpf_l4_csum_replace(skb, csum_off, from, to, flags)) ||
 	    bpf_l3_csum_replace(skb, USID_L3_OFFSET + USID_OFFSETOF(struct usid_iphdr, check), from, to, 4) ||
 	    bpf_skb_store_bytes(skb, addr_off, replacement, 4, 0))
 		return -1;
@@ -6136,12 +6287,16 @@ static USID_NOINLINE long service_path(struct __sk_buff *skb, __be16 h_proto, __
 	struct service_fib_scratch_value *s = bpf_map_lookup_elem(&service_fib_scratch, &scratch_key);
 	if (!s)
 		return TC_ACT_UNSPEC;
-	int parsed = parse_service_packet(skb, h_proto, s);
+	int parsed = parse_service_packet(skb, h_proto, s, ifindex, 0);
+	// A first fragment too short for its headers is refused like a later
+	// fragment, rather than passed on unauthorized.
+	if (parsed == SERVICE_PARSE_INVALID && s->fragment != SERVICE_FRAGMENT_NONE)
+		parsed = SERVICE_PARSE_FRAGMENT;
 	if (parsed != 0) {
 		// Neighbor discovery and other non-TCP/UDP control traffic must reach
-		// the legacy attachment path. Only fragments are denied by address
-		// markers because their missing transport tuple is intrinsically
-		// unauthorizable.
+		// the legacy attachment path. A later fragment whose ports are unknown
+		// cannot be authorized, so one to or from a service address is denied
+		// by its address markers.
 		if (parsed != SERVICE_PARSE_FRAGMENT)
 			return TC_ACT_UNSPEC;
 		if (s->meta_family != USID_EGRESS_ROUTE_FAMILY_INET6 &&
@@ -6153,7 +6308,7 @@ static USID_NOINLINE long service_path(struct __sk_buff *skb, __be16 h_proto, __
 		__builtin_memcpy(s->deny.addr, s->dest_addr, 16);
 		struct service_deny_value *deny = bpf_map_lookup_elem(&service_deny_table, &s->deny);
 		if (deny && (deny->directions & SERVICE_MARKER_REQUEST)) {
-			count_drop(DROP_REASON_SERVICE_ROUTE_DENIED);
+			count_drop(DROP_REASON_SERVICE_ROUTE_FRAGMENT);
 			return TC_ACT_SHOT;
 		}
 		// A request marker is keyed by its service destination on the
@@ -6164,7 +6319,7 @@ static USID_NOINLINE long service_path(struct __sk_buff *skb, __be16 h_proto, __
 		__builtin_memcpy(s->deny.addr, s->source_addr, 16);
 		deny = bpf_map_lookup_elem(&service_deny_table, &s->deny);
 		if (deny && (deny->directions & SERVICE_MARKER_REPLY)) {
-			count_drop(DROP_REASON_SERVICE_ROUTE_DENIED);
+			count_drop(DROP_REASON_SERVICE_ROUTE_FRAGMENT);
 			return TC_ACT_SHOT;
 		}
 		return TC_ACT_UNSPEC;
@@ -6180,6 +6335,8 @@ static USID_NOINLINE long service_path(struct __sk_buff *skb, __be16 h_proto, __
 	__builtin_memcpy(s->reverse.dest_addr, s->dest_addr, 16);
 	struct service_reverse_value *reverse = bpf_map_lookup_elem(&service_reverse_table, &s->reverse);
 	if (reverse) {
+		if (s->fragment == SERVICE_FRAGMENT_FIRST)
+			service_fragment_ports(s, ifindex);
 		if (!service_policy_enabled()) {
 			count_drop(DROP_REASON_SERVICE_ROUTE_DENIED);
 			return TC_ACT_SHOT;
@@ -6276,6 +6433,8 @@ static USID_NOINLINE long service_path(struct __sk_buff *skb, __be16 h_proto, __
 	s->route.port = s->dest_port;
 	__builtin_memcpy(s->route.addr, s->dest_addr, 16);
 	struct service_route_value *route = bpf_map_lookup_elem(&service_route_table, &s->route);
+	if (route && s->fragment == SERVICE_FRAGMENT_FIRST)
+		service_fragment_ports(s, ifindex);
 	if (!route) {
 		__builtin_memset(&s->deny, 0, sizeof(s->deny));
 		s->deny.ingress_ifindex = ifindex;
@@ -6341,7 +6500,7 @@ static USID_NOINLINE long service_path(struct __sk_buff *skb, __be16 h_proto, __
 	__u64 producer_token = route->producer_token;
 	if (route->mode == SERVICE_ROUTE_MODE_LOCAL_SET) {
 		__u8 flags = 0;
-		if (s->protocol == USID_IPPROTO_TCP &&
+		if (s->protocol == USID_IPPROTO_TCP && s->fragment != SERVICE_FRAGMENT_LATER &&
 		    bpf_skb_load_bytes(skb, s->l4_offset + USID_TCP_FLAGS_OFFSET, &flags, 1)) {
 			count_drop(DROP_REASON_SERVICE_ROUTE_DENIED);
 			return TC_ACT_SHOT;
