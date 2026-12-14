@@ -18,11 +18,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// xdpMD is struct xdp_md, the context a program test run takes.
-type xdpMD struct {
-	Data, DataEnd, DataMeta, IngressIfindex, RxQueueIndex, EgressIfindex uint32
-}
-
 // The VLAN tests below give the shard one parent, up0, carrying a tagged
 // public uplink (VLAN vlanPub) and a tagged fabric uplink (VLAN vlanFab), as
 // two VLANs on one parent. All addresses are documentation or unique local

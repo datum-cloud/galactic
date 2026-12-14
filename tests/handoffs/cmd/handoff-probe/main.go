@@ -305,7 +305,7 @@ func (c Config) linkDir() string     { return filepath.Join(c.PinDir, "links") }
 // selectMode prints what xdpmode.Select decides for the interfaces, for the
 // run's record.
 func selectMode(ifaces []string) error {
-	d, err := xdpmode.Select(ifaces...)
+	d, err := xdpmode.Select(xdpmode.SettingAuto, ifaces...)
 	if err != nil {
 		return err
 	}
