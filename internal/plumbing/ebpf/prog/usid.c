@@ -7282,12 +7282,31 @@ static USID_ALWAYS_INLINE int host_only_port_drop(struct __sk_buff *skb, __u32 i
 	return 0;
 }
 
+// tp_ingress_decided reports whether skb is a packet usid_ingress decided:
+// it carries mark and arrived the way usid_ingress sends it, received on an
+// interface Galactic does not manage and redirected here. The mark alone is
+// not enough, since any sender with CAP_NET_ADMIN can set it through SO_MARK
+// or netfilter. A packet the host originates has no ingress interface, and
+// one the host forwards from a managed interface was never seen by
+// usid_ingress, so both are decided here whatever mark they carry.
+static USID_ALWAYS_INLINE int tp_ingress_decided(struct __sk_buff *skb, __u32 mark)
+{
+	if (!mark || (skb->mark & mark) != mark)
+		return 0;
+	__u32 iif = skb->ingress_ifindex;
+
+	if (!iif || iif == skb->ifindex)
+		return 0;
+	return !bpf_map_lookup_elem(&tp_iface_table, &iif);
+}
+
 // tp_deliver is a managed interface's ingress traffic policy check, and an
 // edge host link's forwarding gate, for everything the host transmits to it: same-node delivery through the kernel
 // VRF, local private service delivery, a Packet Too Big usid_egress sends
 // back, host-generated traffic, and the ingress sidecar. Attached at the
 // host-side interface's tc egress. A packet usid_ingress already decided
-// carries its mark and is passed once, with the mark cleared.
+// carries its mark and is passed once, with the mark cleared; any other
+// packet is decided here, whatever mark it carries.
 SEC("tc")
 int tp_deliver(struct __sk_buff *skb)
 {
@@ -7311,7 +7330,7 @@ int tp_deliver(struct __sk_buff *skb)
 
 	__u32 mark = tp_ingress_mark();
 
-	if (mark && (skb->mark & mark) == mark) {
+	if (tp_ingress_decided(skb, mark)) {
 		skb->mark &= ~mark;
 		return TC_ACT_UNSPEC;
 	}
