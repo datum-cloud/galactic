@@ -89,7 +89,15 @@ type Config struct {
 	// Refresh is how often each open request's grant is refreshed. Zero
 	// means timing.RenewInterval.
 	Refresh time.Duration
+	// RetireGrace is how long a grant is kept after its connector's last
+	// request on this pod ends, so a client that reconnects within it
+	// renews the grant in place. When it passes, the grant is retired. Zero
+	// means DefaultRetireGrace; negative retires at once.
+	RetireGrace time.Duration
 }
+
+// DefaultRetireGrace is the default Config.RetireGrace.
+const DefaultRetireGrace = 10 * time.Second
 
 // Adapter is one provider pod's connectip.Admission and
 // connectip.PacketBackend. Start it, run Run until shutdown, then call
@@ -112,9 +120,13 @@ type Adapter struct {
 	cancelStop context.CancelFunc
 	admitting  sync.WaitGroup
 
-	// retiring is set once shutdown begins: every request that ends from
-	// then on retires its grant.
+	// retiring is set once shutdown begins. Every request that ends retires
+	// its grant, as it does in service, but a failed retirement is then
+	// reported by Shutdown.
 	retiring atomic.Bool
+	// ending counts the closed requests whose grant is still being retired
+	// or scheduled, which follows their closed channel. Tests wait on it.
+	ending sync.WaitGroup
 
 	mu      sync.Mutex
 	closing bool
@@ -127,6 +139,17 @@ type Adapter struct {
 	// That admission retires it when it ends, unless the request it
 	// registered holds the grant's authorization.
 	deferred map[string]Grant
+	// retiredAt holds when each authorization was last retired, by connector
+	// and authorization. An admission whose Authorize call returned one of
+	// them is refused: the authority may have renewed it before the
+	// retirement landed, and the retirement would end the new request too.
+	retiredAt map[string]time.Time
+	// graced holds, by connector, the grant of the connector's last request
+	// to end, kept until its timer retires it. A new admission of the
+	// connector, or an open request holding the grant, stops the timer.
+	graced map[string]*graceTimer
+	// after starts a timer; tests replace it with a fake clock's.
+	after func(d time.Duration, f func()) (stop func() bool)
 	// revokeSeq counts Revoke calls and revokedAt holds each connector's
 	// latest, so an admission that began before it is refused.
 	revokeSeq   uint64
@@ -168,6 +191,9 @@ func New(cfg Config) (*Adapter, error) {
 	if cfg.Idle == 0 {
 		cfg.Idle = 30 * time.Second
 	}
+	if cfg.RetireGrace == 0 {
+		cfg.RetireGrace = DefaultRetireGrace
+	}
 	if cfg.Refresh == 0 {
 		cfg.Refresh = timing.RenewInterval
 	}
@@ -178,7 +204,8 @@ func New(cfg Config) (*Adapter, error) {
 	a := &Adapter{
 		cfg: cfg, log: log, attachments: map[string]*attachment{}, routes: map[string]*route{},
 		sessions: map[uint64]*session{}, pending: map[string]bool{}, deferred: map[string]Grant{},
-		revokedAt: map[string]uint64{},
+		revokedAt: map[string]uint64{}, retiredAt: map[string]time.Time{}, graced: map[string]*graceTimer{},
+		after: func(d time.Duration, f func()) func() bool { return time.AfterFunc(d, f).Stop },
 	}
 	a.stop, a.cancelStop = context.WithCancel(context.Background())
 	return a, nil
@@ -423,12 +450,25 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 	}
 	a.mu.Lock()
 	closing, busy := a.closing, a.pending[g.Connector]
-	if !closing && !busy {
+	gone := a.retiredRecentlyLocked(g)
+	var stale *Grant
+	if !closing && !busy && !gone {
 		a.pending[g.Connector] = true
 		a.admitting.Add(1)
+		stale = a.endGraceLocked(g)
 	}
 	a.mu.Unlock()
+	if stale != nil {
+		// The connector's last request ended on an authorization this
+		// admission replaces: nothing else will retire it.
+		sctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+		a.retireEnded(sctx, *stale)
+		cancel()
+	}
 	switch {
+	case gone:
+		return nil, admitReleasePending, fmt.Errorf("%w: connector %s: its authorization %s was just retired",
+			connectip.ErrReleasePending, g.Connector, g.Authorization)
 	case closing:
 		return nil, admitShuttingDown, fmt.Errorf("%w: the provider is shutting down", ErrUnavailable)
 	case busy:
@@ -695,6 +735,7 @@ func (a *Adapter) Shutdown(ctx context.Context) error {
 	a.mu.Lock()
 	a.closing = true
 	a.mu.Unlock()
+	a.flushGrace(ctx)
 	// Requests still being prepared stop, so that what they created is in
 	// the snapshot below.
 	a.cancelStop()
@@ -768,26 +809,29 @@ func (a *Adapter) Shutdown(ctx context.Context) error {
 
 // BeginShutdown marks the adapter as shutting down. Call it before the
 // transports stop: every request that ends from then on, as the server
-// closes its connections, retires its grant, so the authority releases the
-// connector at once rather than when its sweep finds the authorization
-// unrenewed, and another pod can admit the connector as soon as core
-// revokes what this pod held. Shutdown calls it too.
+// closes its connections, has a failed retirement reported by Shutdown.
+// Shutdown calls it too.
 func (a *Adapter) BeginShutdown() { a.retiring.Store(true) }
 
-// retireAtShutdown retires the grant g of a request that ended once
-// shutdown has begun, bounded by ctx and refreshTimeout, and records a
-// failure for Shutdown to report. It leaves g alone while a request of the
-// connector on this pod is open with the same authorization, which retires
-// it as it ends: the authority renews a pod's authorization in place. While
-// a newer request of the connector is being admitted, it defers g to that
-// admission, which retires g when it ends unless the request it registered
-// holds g's authorization.
-func (a *Adapter) retireAtShutdown(ctx context.Context, g Grant) {
+// retireEnded retires the grant g of a request that ended, bounded by ctx
+// and refreshTimeout, so the authority releases the connector at once rather
+// than when its sweep finds the authorization unrenewed, and another pod can
+// admit the connector as soon as core revokes what this pod held. A failure
+// is logged, and recorded for Shutdown to report once shutdown has begun.
+// It leaves g alone while a request of the connector on this pod is open
+// with the same authorization, which retires it as it ends: the authority
+// renews a pod's authorization in place. While a newer request of the
+// connector is being admitted, it defers g to that admission, which retires
+// g when it ends unless the request it registered holds g's authorization.
+func (a *Adapter) retireEnded(ctx context.Context, g Grant) {
 	a.mu.Lock()
 	held := a.holdsLocked(g)
 	pending := !held && a.pending[g.Connector]
-	if pending {
+	switch {
+	case pending:
 		a.deferred[g.Connector] = g
+	case !held:
+		a.markRetiredLocked(g)
 	}
 	a.mu.Unlock()
 	if held || pending {
@@ -796,9 +840,124 @@ func (a *Adapter) retireAtShutdown(ctx context.Context, g Grant) {
 	a.retire(ctx, g)
 }
 
-// retire retires g, bounded by ctx and refreshTimeout, and records a failure
-// for Shutdown to report. With ctx already done it records the failure
-// without calling the authority, and g lapses at its validUntil instead.
+// graceTimer is the pending retirement of a connector's grant.
+type graceTimer struct {
+	grant Grant
+	stop  func() bool
+}
+
+// retireAfterGrace retires g, the grant of a request that ended, once
+// RetireGrace passes without a request of its connector taking it over. An
+// open request holding g retires it as it ends, so nothing is scheduled
+// then. Without a grace, or during shutdown, it retires at once.
+func (a *Adapter) retireAfterGrace(ctx context.Context, g Grant) {
+	if a.cfg.RetireGrace < 0 || a.retiring.Load() {
+		a.retireEnded(ctx, g)
+		return
+	}
+	a.mu.Lock()
+	if a.holdsLocked(g) {
+		a.mu.Unlock()
+		return
+	}
+	if a.pending[g.Connector] {
+		// Decided under the same lock as the check: the admission in
+		// flight retires g as it ends, unless its request holds it.
+		a.deferred[g.Connector] = g
+		a.mu.Unlock()
+		return
+	}
+	if a.closing {
+		a.mu.Unlock()
+		a.retireEnded(ctx, g)
+		return
+	}
+	stale := a.endGraceLocked(g)
+	t := &graceTimer{grant: g}
+	t.stop = a.after(a.cfg.RetireGrace, func() { a.graceElapsed(t) })
+	a.graced[g.Connector] = t
+	a.mu.Unlock()
+	if stale != nil {
+		a.retireEnded(ctx, *stale)
+	}
+}
+
+// endGraceLocked stops the connector's grace timer, if any. It returns the
+// grant the timer held when that is not g's authorization, since no one
+// else will retire it. a.mu must be held.
+func (a *Adapter) endGraceLocked(g Grant) *Grant {
+	t, ok := a.graced[g.Connector]
+	if !ok {
+		return nil
+	}
+	t.stop()
+	delete(a.graced, g.Connector)
+	if t.grant.Authorization == g.Authorization {
+		return nil
+	}
+	return &t.grant
+}
+
+// graceElapsed retires t's grant unless t was stopped or replaced first.
+func (a *Adapter) graceElapsed(t *graceTimer) {
+	a.mu.Lock()
+	if a.graced[t.grant.Connector] != t {
+		a.mu.Unlock()
+		return
+	}
+	delete(a.graced, t.grant.Connector)
+	a.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
+	defer cancel()
+	a.retireEnded(ctx, t.grant)
+}
+
+// flushGrace retires every grant waiting out its grace now.
+func (a *Adapter) flushGrace(ctx context.Context) {
+	a.mu.Lock()
+	grants := make([]Grant, 0, len(a.graced))
+	for c, t := range a.graced {
+		t.stop()
+		grants = append(grants, t.grant)
+		delete(a.graced, c)
+	}
+	a.mu.Unlock()
+	for _, g := range grants {
+		a.retireEnded(ctx, g)
+	}
+}
+
+// retireMemory is how long a retirement is remembered. An Authorize call
+// that began before the retirement returns within AuthorizeTimeout of its
+// start, so no later answer can name the retired authorization.
+func (a *Adapter) retireMemory() time.Duration { return a.cfg.AuthorizeTimeout + refreshTimeout }
+
+func retireKey(g Grant) string { return g.Connector + "\x00" + g.Authorization }
+
+// retiredRecentlyLocked reports whether g was retired within retireMemory,
+// so an Authorize answer that names it predates the retirement. a.mu must
+// be held.
+func (a *Adapter) retiredRecentlyLocked(g Grant) bool {
+	at, ok := a.retiredAt[retireKey(g)]
+	return ok && a.cfg.Now().Sub(at) <= a.retireMemory()
+}
+
+// markRetiredLocked records that g is being retired, and forgets the
+// retirements old enough that no admission can still hold their grant.
+// a.mu must be held.
+func (a *Adapter) markRetiredLocked(g Grant) {
+	now := a.cfg.Now()
+	for k, at := range a.retiredAt {
+		if now.Sub(at) > a.retireMemory() {
+			delete(a.retiredAt, k)
+		}
+	}
+	a.retiredAt[retireKey(g)] = now
+}
+
+// retire retires g, bounded by ctx and refreshTimeout. With ctx already
+// done it fails without calling the authority, and g lapses at its
+// validUntil instead.
 func (a *Adapter) retire(ctx context.Context, g Grant) {
 	err := ctx.Err()
 	if err == nil {
@@ -807,10 +966,18 @@ func (a *Adapter) retire(ctx context.Context, g Grant) {
 		cancel()
 	}
 	if err == nil {
+		a.log.Info("grant retired", "connector", g.Connector, "serviceUID", g.Service.UID)
 		return
 	}
-	a.log.Warn("could not retire a grant at shutdown", "connector", g.Connector, "serviceUID", g.Service.UID,
+	a.log.Warn("could not retire a grant", "connector", g.Connector, "serviceUID", g.Service.UID,
 		"error", err)
+	// Nothing was retired, so a reconnect on g is not stale.
+	a.mu.Lock()
+	delete(a.retiredAt, retireKey(g))
+	a.mu.Unlock()
+	if !a.retiring.Load() {
+		return
+	}
 	a.mu.Lock()
 	a.retireErrs = append(a.retireErrs, fmt.Errorf("retire the grant of connector %s: %w", g.Connector, err))
 	a.mu.Unlock()
@@ -842,7 +1009,7 @@ func (a *Adapter) admissionDone(connector string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
 	defer cancel()
-	a.retireAtShutdown(ctx, g)
+	a.retireEnded(ctx, g)
 }
 
 // retireDeferred retires every grant still deferred to an admission, as

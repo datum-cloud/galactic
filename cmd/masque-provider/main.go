@@ -24,11 +24,13 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"go.datum.net/galactic/internal/certreload"
 	"go.datum.net/galactic/internal/edge/connectip"
+	"go.datum.net/galactic/internal/edge/masque"
 	"go.datum.net/galactic/internal/edge/masque/authority"
 	"go.datum.net/galactic/internal/edge/masque/service"
 	"go.datum.net/galactic/internal/logging"
@@ -57,6 +59,7 @@ type options struct {
 	certFile, keyFile                      string
 	authorityURL, authorityCA, tokenFile   string
 	maxConnectionsPerSource                int
+	retireGrace                            time.Duration
 }
 
 func newRootCommand() *cobra.Command {
@@ -112,6 +115,9 @@ func newRootCommandOptions() (*cobra.Command, *options) {
 	f.IntVar(&o.maxConnectionsPerSource, "max-connections-per-source", connectip.DefaultMaxConnectionsPerSource,
 		"Open QUIC and TCP connections allowed from one IPv4 address or IPv6 /64, at most 64; "+
 			"clients behind one NAT share it")
+	f.DurationVar(&o.retireGrace, "retire-grace", masque.DefaultRetireGrace,
+		"How long after a client's last request ends its grant is kept for a reconnect before it is retired; "+
+			"negative retires at once")
 	return cmd, o
 }
 
@@ -168,7 +174,7 @@ func run(parent context.Context, o *options) error {
 		Client:            c, Provider: o.provider, Authority: o.authority, Listen: o.listen, ListenTCP: o.listenTCP,
 		HealthListen: o.healthListen, ListenerService: o.listenerService,
 		Pod: pod, GetCertificate: certs.GetCertificate,
-		Limits:     o.limits(),
+		Limits: o.limits(), RetireGrace: o.retireGrace,
 		Authorizer: &authority.Client{Reader: c, URL: o.authorityURL, CAFile: o.authorityCA, TokenFile: o.tokenFile},
 	})
 }
