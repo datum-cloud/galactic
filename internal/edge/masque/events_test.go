@@ -219,6 +219,26 @@ func TestListenerBindingPokesWhatReadsServing(t *testing.T) {
 	}
 }
 
+// TestListenerAttachmentReadPokesItsOwner: the listener tells its owner when
+// it creates its attachment, which is when the attachment exists to be
+// compared with an acknowledgment, and names it once the service resolves.
+func TestListenerAttachmentReadPokesItsOwner(t *testing.T) {
+	lh := newListenerHarness(t)
+	lh.settle("Serving")
+	if got := lh.attached.Load(); got != 1 {
+		t.Fatalf("Attached ran %d times after the attachment was created, want 1", got)
+	}
+	if lh.l.AttachmentName() == "" {
+		t.Fatal("the listener names no attachment once it resolved its service")
+	}
+	if err := lh.l.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := lh.attached.Load(); got != 1 {
+		t.Fatalf("Attached ran %d times with the attachment unchanged, want 1", got)
+	}
+}
+
 // TestLeaseChangesPokeTheirOwner: Config.LeaseChanged runs when the lease is
 // gained or changed, which is when Ready changes, and not when it renews
 // unchanged.

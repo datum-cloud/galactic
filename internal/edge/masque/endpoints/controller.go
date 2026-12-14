@@ -61,6 +61,11 @@ type Controller struct {
 	// Retry is the wait before a failed pass is retried. Zero means
 	// wake.DefaultBackoff.
 	Retry wake.Backoff
+	// ListenerAttachment, when set, names the pod's attachment to the public
+	// listener's EdgeService, empty until known. The readiness consumers
+	// reject an acknowledgment that does not follow the attachment's
+	// creation, so one is written again when it does not.
+	ListenerAttachment func() string
 
 	// wakeup runs a pass; Run waits on it and Poke fires it.
 	wakeOnce sync.Once
@@ -537,6 +542,10 @@ func (controller *Controller) report(
 		if currentInstance.UID != instance.UID || !sameLease(&currentLease, &lease) {
 			return errors.New("instance or lease changed before acknowledgment")
 		}
+		floor, err := controller.acknowledgmentFloor(ctx, &currentInstance, &currentLease)
+		if err != nil {
+			return err
+		}
 		var latest galacticv1alpha1.MASQUEEndpoint
 		if err := controller.Client.Get(ctx, client.ObjectKeyFromObject(endpoint), &latest); err != nil {
 			return err
@@ -547,7 +556,7 @@ func (controller *Controller) report(
 		found := false
 		for index := range latest.Status.Instances {
 			if latest.Status.Instances[index].InstanceName == name {
-				if unchanged(latest.Status.Instances[index], status, &instance, &lease) {
+				if unchanged(latest.Status.Instances[index], status, floor) {
 					return nil
 				}
 				latest.Status.Instances[index] = status
@@ -558,21 +567,55 @@ func (controller *Controller) report(
 		if !found {
 			latest.Status.Instances = append(latest.Status.Instances, status)
 		}
+		if !heartbeat.After(floor) {
+			return errors.New("acknowledgment does not follow the instance, its lease or its listener attachment")
+		}
 		return controller.Client.Status().Update(ctx, &latest)
 	})
 }
 
+// acknowledgmentFloor is the latest of the instance's creation, the Lease's
+// acquisition and the listener attachment's creation, which a readiness
+// consumer requires an acknowledgment to follow strictly. A missing
+// attachment sets no floor: its creation wakes the controller.
+func (controller *Controller) acknowledgmentFloor(ctx context.Context, instance *galacticv1alpha1.EdgeInstance,
+	lease *coordinationv1.Lease) (time.Time, error) {
+	floor := instance.CreationTimestamp.Time
+	if at := lease.Spec.AcquireTime.Time; at.After(floor) {
+		floor = at
+	}
+	if controller.ListenerAttachment == nil {
+		return floor, nil
+	}
+	name := controller.ListenerAttachment()
+	if name == "" {
+		return floor, nil
+	}
+	var attachment galacticv1alpha1.EdgeAttachment
+	err := controller.Client.Get(ctx, client.ObjectKey{Namespace: controller.Namespace, Name: name}, &attachment)
+	switch {
+	case apierrors.IsNotFound(err):
+		return floor, nil
+	case err != nil:
+		return time.Time{}, err
+	}
+	if at := attachment.CreationTimestamp.Time; at.After(floor) {
+		floor = at
+	}
+	return floor, nil
+}
+
 // unchanged reports whether the acknowledgment on record already says what
 // status says, so writing it would only move the heartbeat. The recorded
-// heartbeat must still follow the instance's creation and its Lease's
-// acquisition, since the readiness consumers reject an acknowledgment that
-// predates either; a takeover therefore rewrites it. Liveness is the Lease's
+// heartbeat must still be strictly after floor, the latest of the instance's
+// creation, its Lease's acquisition and its listener attachment's creation,
+// since the readiness consumers reject an acknowledgment that does not follow
+// each; a takeover or a new attachment therefore rewrites it. Liveness is the Lease's
 // renewal, not this timestamp.
-func unchanged(recorded, status galacticv1alpha1.MASQUEEndpointInstanceStatus,
-	instance *galacticv1alpha1.EdgeInstance, lease *coordinationv1.Lease) bool {
+func unchanged(recorded, status galacticv1alpha1.MASQUEEndpointInstanceStatus, floor time.Time) bool {
 	at := recorded.LastHeartbeatTime
 	recorded.LastHeartbeatTime, status.LastHeartbeatTime = metav1.Time{}, metav1.Time{}
-	return recorded == status && at.After(instance.CreationTimestamp.Time) && at.After(lease.Spec.AcquireTime.Time)
+	return recorded == status && at.After(floor)
 }
 
 // syncTimeout bounds one synchronization pass.

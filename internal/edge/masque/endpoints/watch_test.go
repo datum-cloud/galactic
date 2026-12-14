@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -696,9 +695,12 @@ settled:
 
 // TestServedEndpointWritesNoStatusWithoutAChange: once an endpoint's
 // acknowledgment is written, repeated passes over it write nothing, so the
-// status is not a heartbeat. Liveness is the provider Lease's renewal.
+// status is not a heartbeat. Liveness is the provider Lease's renewal. Each
+// poke is followed by the pass it runs, which Changed announces, and a last
+// pass run here waits for any other still in flight.
 func TestServedEndpointWritesNoStatusWithoutAChange(t *testing.T) {
 	var writes atomic.Int64
+	changed := make(chan struct{}, 1000)
 	controller, _ := runControllerWith(t, neverRetry, func(c *Controller) {
 		c.Client = interceptor.NewClient(c.Client.(client.WithWatch), interceptor.Funcs{
 			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object,
@@ -708,7 +710,12 @@ func TestServedEndpointWritesNoStatusWithoutAChange(t *testing.T) {
 				}
 				return cl.SubResource(sub).Update(ctx, obj, opts...)
 			}})
-	}, nil)
+	}, func() {
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	})
 	runFences(t, controller)
 	endpoint, secret := testEndpoint(t, "unchanging", time.Now().Add(time.Hour))
 	ctx := context.Background()
@@ -723,43 +730,135 @@ func TestServedEndpointWritesNoStatusWithoutAChange(t *testing.T) {
 		return controller.Client.Get(ctx, client.ObjectKeyFromObject(endpoint), &observed) == nil &&
 			len(observed.Status.Instances) == 1 && observed.Status.Instances[0].State == stateApplied
 	})
-	time.Sleep(200 * time.Millisecond)
+	if err := controller.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
 	before := writes.Load()
-	// Nothing is left to renew the acknowledgment, as the 5s heartbeat once
-	// did, so wait out a window longer than it and force passes besides.
-	for range 14 {
+	for range 20 {
+		for len(changed) > 0 {
+			<-changed
+		}
 		controller.Poke()
-		time.Sleep(500 * time.Millisecond)
+		select {
+		case <-changed:
+		case <-time.After(within):
+			t.Fatal("a poke ran no pass")
+		}
+	}
+	if err := controller.Sync(ctx); err != nil {
+		t.Fatal(err)
 	}
 	if got := writes.Load() - before; got != 0 {
-		t.Fatalf("%d status writes over 7s with no state change", got)
+		t.Fatalf("%d status writes over 21 passes with no state change", got)
+	}
+}
+
+// withListenerAttachment gives the controller a listener attachment created
+// at created.
+func withListenerAttachment(t *testing.T, controller *Controller, created time.Time) {
+	t.Helper()
+	controller.ListenerAttachment = func() string { return "listener" }
+	attachment := &galacticv1alpha1.EdgeAttachment{ObjectMeta: metav1.ObjectMeta{Name: "listener",
+		Namespace: testNamespace, CreationTimestamp: metav1.NewTime(created)}}
+	if err := controller.Client.Create(t.Context(), attachment); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func heartbeatOf(t *testing.T, controller *Controller, endpoint client.Object) time.Time {
+	t.Helper()
+	var current galacticv1alpha1.MASQUEEndpoint
+	if err := controller.Client.Get(t.Context(), client.ObjectKeyFromObject(endpoint), &current); err != nil {
+		t.Fatal(err)
+	}
+	return current.Status.Instances[0].LastHeartbeatTime.Time
+}
+
+// TestAcknowledgmentFollowsAListenerAttachmentCreatedAfterIt: an attachment
+// created after the last write leaves the state unchanged, but the readiness
+// consumers reject an acknowledgment that does not follow it, so the next
+// pass writes again.
+func TestAcknowledgmentFollowsAListenerAttachmentCreatedAfterIt(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "attached", time.Now().Add(time.Hour))
+	controller := testController(t, endpoint, secret)
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	first := heartbeatOf(t, controller, endpoint)
+	// Make the recorded write 10 s old, then create the attachment 5 s before
+	// the first write: after the write, and in an earlier second than now, so a new stamp
+	// follows it.
+	var current galacticv1alpha1.MASQUEEndpoint
+	if err := controller.Client.Get(t.Context(), client.ObjectKeyFromObject(endpoint), &current); err != nil {
+		t.Fatal(err)
+	}
+	current.Status.Instances[0].LastHeartbeatTime = metav1.NewTime(first.Add(-10*time.Second))
+	if err := controller.Client.Status().Update(t.Context(), &current); err != nil {
+		t.Fatal(err)
+	}
+	attached := first.Add(-5 * time.Second)
+	withListenerAttachment(t, controller, attached)
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	if got := heartbeatOf(t, controller, endpoint); !got.After(attached) {
+		t.Fatalf("acknowledgment at %v not rewritten after the attachment's creation at %v", got, attached)
+	}
+	// An acknowledgment that follows the attachment is left alone.
+	written := heartbeatOf(t, controller, endpoint)
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	if got := heartbeatOf(t, controller, endpoint); !got.Equal(written) {
+		t.Fatalf("an acknowledgment after the attachment was rewritten: %v, then %v", written, got)
+	}
+}
+
+// TestAcknowledgmentTyingTheAttachmentSecondIsWrittenLater: the stamps and
+// the consumer's comparison are truncated to the second, so a write in the
+// attachment's own second would be rejected. The pass fails, and a later one
+// writes once the clock has moved on.
+func TestAcknowledgmentTyingTheAttachmentSecondIsWrittenLater(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "tied", time.Now().Add(time.Hour))
+	controller := testController(t, endpoint, secret)
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	created := time.Now().Truncate(time.Second).Add(time.Second)
+	withListenerAttachment(t, controller, created)
+	if err := syncBoth(t.Context(), controller); err == nil {
+		t.Fatal("an acknowledgment that cannot follow the attachment was written")
+	}
+	before := heartbeatOf(t, controller, endpoint)
+	if !before.Before(created) {
+		t.Fatalf("the failed pass moved the acknowledgment to %v", before)
+	}
+	eventually(t, "a pass after the attachment's second", func() bool {
+		return syncBoth(t.Context(), controller) == nil
+	})
+	if got := heartbeatOf(t, controller, endpoint); !got.After(created) {
+		t.Fatalf("acknowledgment at %v does not follow the attachment's creation at %v", got, created)
 	}
 }
 
 // TestAcknowledgmentIsRewrittenWhenTheLeaseWasAcquiredAfterIt: an
-// acknowledgment older than the Lease's acquisition is rejected by the
-// readiness consumers, so it is written again though its state is the same.
+// acknowledgment older than the floor is rejected by the readiness
+// consumers, so it is written again though its state is the same.
 func TestAcknowledgmentIsRewrittenWhenTheLeaseWasAcquiredAfterIt(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
-	instance := &galacticv1alpha1.EdgeInstance{}
-	instance.CreationTimestamp = metav1.NewTime(now.Add(-time.Hour))
-	acquired := metav1.NewMicroTime(now.Add(-time.Minute))
-	lease := &coordinationv1.Lease{Spec: coordinationv1.LeaseSpec{AcquireTime: &acquired}}
 	status := galacticv1alpha1.MASQUEEndpointInstanceStatus{InstanceName: "ei", State: stateApplied,
 		LastHeartbeatTime: metav1.NewTime(now.Add(-time.Second))}
 	later := status
 	later.LastHeartbeatTime = metav1.NewTime(now)
-	if !unchanged(status, later, instance, lease) {
-		t.Fatal("an acknowledgment after the acquisition was written again for a newer timestamp")
+	if !unchanged(status, later, now.Add(-time.Minute)) {
+		t.Fatal("an acknowledgment after the floor was written again for a newer timestamp")
 	}
-	acquired = metav1.NewMicroTime(now)
-	if unchanged(status, later, instance, lease) {
-		t.Fatal("an acknowledgment before the Lease's acquisition was kept")
+	if unchanged(status, later, now) {
+		t.Fatal("an acknowledgment before the floor was kept")
 	}
 	changed := later
 	changed.State = stateError
-	acquired = metav1.NewMicroTime(now.Add(-time.Minute))
-	if unchanged(status, changed, instance, lease) {
+	if unchanged(status, changed, now.Add(-time.Minute)) {
 		t.Fatal("a changed state was not written")
 	}
 }

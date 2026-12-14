@@ -206,6 +206,7 @@ func Run(ctx context.Context, cfg Config) error {
 			lcfg.Prepare = endpointController.Prepare
 			lcfg.Invalidate = endpointController.Invalidate
 			lcfg.Bound = endpointController.Poke
+			lcfg.Attached = endpointController.Poke
 		}
 		pokeEndpoints = endpointController.Poke
 	}
@@ -221,6 +222,7 @@ func Run(ctx context.Context, cfg Config) error {
 		// The listener is Ready only while the endpoints are prepared, so
 		// it looks again whenever the controller's state changes.
 		endpointController.Changed = t.l.Poke
+		endpointController.ListenerAttachment = t.l.AttachmentName
 	}
 	// Every socket opens before the instance is registered, so a port that
 	// cannot be bound leaves nothing behind in the API. A listener's sockets
