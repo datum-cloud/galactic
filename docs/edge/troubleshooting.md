@@ -33,7 +33,9 @@ deadline and holds it with its finalizer until its node reports `Released`.
 Each failure records one Event when it starts, not one per retry, and adds
 one to `galactic_edge_foundation_failures_total{stage, reason}`. A claim waiting to
 fence the previous holder (`WaitingForFencing`, `IndexRebuilt`) is the
-claim's normal path and records nothing.
+claim's normal path and records nothing. `IndexRebuilt` appears only when the
+gVPC already has another attachment; a gVPC's first claim skips it (see the
+prefix conflict rules in the provider contract).
 
 ## Correlation fields
 

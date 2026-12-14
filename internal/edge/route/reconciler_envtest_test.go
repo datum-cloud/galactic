@@ -34,13 +34,71 @@ import (
 
 const prefixA = "fd00:10:0:f::/80"
 
-// TestFirstClaimWaitsForNewIndex: the VPC's index is created rebuilt, so
-// the first claim is accepted only after the takeover interval, then
-// committed to the index before the route's status.
-func TestFirstClaimWaitsForNewIndex(t *testing.T) {
+// TestFirstClaimInNewVPCIsAcceptedAtOnce: nothing else exists for the VPC,
+// so its index is created without the rebuilt mark and the first claim is
+// accepted on the first pass, with no takeover wait. The wait exists to fence
+// a holder of a route deleted while an index was missing, and no holder can
+// exist before the VPC's first attachment.
+func TestFirstClaimInNewVPCIsAcceptedAtOnce(t *testing.T) {
 	t.Parallel()
 	f := startAPI(t)
 	a := f.newHolder("a", nodeA, "fd00:10:0:e::1")
+	f.newRoute("r", prefixA)
+	f.claim("r", a)
+	f.reconcile("r")
+	f.expectAccepted("r", a, 1)
+	entries := f.indexEntries()
+	if len(entries) != 1 || entries[0].Epoch != 1 || entries[0].AttachmentUID != string(a.att.UID) {
+		t.Fatalf("index %+v", entries)
+	}
+}
+
+// TestFirstClaimIgnoresAttachmentsOfOtherVPCs: a namespace can hold several
+// VPCs, each with its own index. An attachment of another VPC in the same
+// namespace cannot be forwarding for this one, so it does not force the
+// wait; one of the same VPC, under another service, does.
+func TestFirstClaimIgnoresAttachmentsOfOtherVPCs(t *testing.T) {
+	t.Parallel()
+	f := startAPI(t)
+	a := f.newHolder("a", nodeA, "fd00:10:0:e::1")
+	other := f.laterService("other", func(s *galacticv1alpha1.EdgeService) {
+		s.Spec.VPCRef = galacticv1alpha1.EdgeVPCReference{Name: "elsewhere", UID: "other-vpc-uid"}
+		s.Spec.ClientPool = "fd00:10:0:c::/120"
+	})
+	f.newHolderIn(other, "o", nodeB, "fd00:10:0:c::1")
+	f.newRoute("r", prefixA)
+	f.claim("r", a)
+	f.reconcile("r")
+	f.expectAccepted("r", a, 1)
+}
+
+// TestFirstClaimWaitsForSameVPCOtherService: an attachment of the same VPC
+// under another service keeps the wait.
+func TestFirstClaimWaitsForSameVPCOtherService(t *testing.T) {
+	t.Parallel()
+	f := startAPI(t)
+	a := f.newHolder("a", nodeA, "fd00:10:0:e::1")
+	same := f.laterService("same", func(s *galacticv1alpha1.EdgeService) {
+		s.Spec.ClientPool = "fd00:10:0:c::/120"
+	})
+	f.newHolderIn(same, "o", nodeB, "fd00:10:0:c::1")
+	f.newRoute("r", prefixA)
+	f.claim("r", a)
+	f.reconcile("r")
+	if got := f.claimReason("r"); got != ReasonIndexRebuilt {
+		t.Fatalf("first claim: %s, want %s", got, ReasonIndexRebuilt)
+	}
+}
+
+// TestFirstClaimWaitsForRebuiltIndex: another attachment of the VPC exists,
+// so a holder it fenced could be forwarding and the index is created
+// rebuilt: the first claim is accepted only after the takeover interval,
+// then committed to the index before the route's status.
+func TestFirstClaimWaitsForRebuiltIndex(t *testing.T) {
+	t.Parallel()
+	f := startAPI(t)
+	a := f.newHolder("a", nodeA, "fd00:10:0:e::1")
+	f.newHolder("b", nodeB, "fd00:10:0:e::2")
 	f.newRoute("r", prefixA)
 	f.claim("r", a)
 	f.reconcile("r")

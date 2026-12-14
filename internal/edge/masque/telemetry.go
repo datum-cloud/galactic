@@ -153,6 +153,7 @@ const (
 	reasonAttachmentReprogrammed = "attachment reprogrammed"
 	reasonNotReady               = "Ready not reported"
 	reasonIdle                   = "idle"
+	reasonAbandoned              = "admission abandoned"
 	reasonShuttingDown           = "shutting down"
 )
 
@@ -178,6 +179,7 @@ var endReasons = map[string]string{
 	reasonAttachmentReprogrammed: endAttachmentUnprogrammed,
 	reasonNotReady:               endAttachmentClosed,
 	reasonIdle:                   endAttachmentClosed,
+	reasonAbandoned:              endAttachmentClosed,
 	reasonShuttingDown:           endAttachmentClosed,
 }
 

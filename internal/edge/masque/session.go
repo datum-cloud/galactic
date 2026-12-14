@@ -97,6 +97,7 @@ func (a *Adapter) newSession(
 		return nil, fmt.Errorf("%w: connector %s: %w", ErrUnavailable, g.Connector, err)
 	}
 	defer a.mu.Unlock()
+	e.fresh = false
 	s := &session{
 		a: a, grant: *g, att: e, attGen: r.attGen, attUID: e.uid, rt: r, rtGen: r.gen, leaseKey: l.Key, leaseEpoch: l.Epoch,
 		done: make(chan struct{}), closed: make(chan struct{}), clientID: clientID,
