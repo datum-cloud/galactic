@@ -90,10 +90,13 @@ func TestLoopRunsOnWakeupRetryAndDeadline(t *testing.T) {
 		Deadline: func() time.Time { mu.Lock(); defer mu.Unlock(); return deadline },
 		Pass: func(context.Context) error {
 			passes.Add(1)
-			ran <- struct{}{}
+			// Read the error before announcing the pass: the test changes it
+			// as soon as it receives the announcement.
 			mu.Lock()
-			defer mu.Unlock()
-			return fail
+			err := fail
+			mu.Unlock()
+			ran <- struct{}{}
+			return err
 		}}).Run(ctx)
 	receive(t, ran, "the first pass")
 	quiet(t, ran, "a pass with nothing to wake it")

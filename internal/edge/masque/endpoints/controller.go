@@ -42,12 +42,6 @@ type Fence struct {
 	Removed         bool                                `json:"removed"`
 }
 
-// HeartbeatInterval is how often an applied endpoint's acknowledgment is
-// renewed while nothing else changes. The readiness consumers of an endpoint
-// accept an acknowledgment at most ten seconds old, so this renews it twice
-// within that.
-const HeartbeatInterval = 5 * time.Second
-
 type Controller struct {
 	syncOnce                    sync.Once
 	syncGate                    chan struct{}
@@ -67,6 +61,11 @@ type Controller struct {
 	// Retry is the wait before a failed pass is retried. Zero means
 	// wake.DefaultBackoff.
 	Retry wake.Backoff
+	// ListenerAttachment, when set, names the pod's attachment to the public
+	// listener's EdgeService, empty until known. The readiness consumers
+	// reject an acknowledgment that does not follow the attachment's
+	// creation, so one is written again when it does not.
+	ListenerAttachment func() string
 
 	// wakeup runs a pass; Run waits on it and Poke fires it.
 	wakeOnce sync.Once
@@ -543,6 +542,10 @@ func (controller *Controller) report(
 		if currentInstance.UID != instance.UID || !sameLease(&currentLease, &lease) {
 			return errors.New("instance or lease changed before acknowledgment")
 		}
+		floor, err := controller.acknowledgmentFloor(ctx, &currentInstance, &currentLease)
+		if err != nil {
+			return err
+		}
 		var latest galacticv1alpha1.MASQUEEndpoint
 		if err := controller.Client.Get(ctx, client.ObjectKeyFromObject(endpoint), &latest); err != nil {
 			return err
@@ -553,6 +556,9 @@ func (controller *Controller) report(
 		found := false
 		for index := range latest.Status.Instances {
 			if latest.Status.Instances[index].InstanceName == name {
+				if unchanged(latest.Status.Instances[index], status, floor) {
+					return nil
+				}
 				latest.Status.Instances[index] = status
 				found = true
 				break
@@ -561,8 +567,55 @@ func (controller *Controller) report(
 		if !found {
 			latest.Status.Instances = append(latest.Status.Instances, status)
 		}
+		if !heartbeat.After(floor) {
+			return errors.New("acknowledgment does not follow the instance, its lease or its listener attachment")
+		}
 		return controller.Client.Status().Update(ctx, &latest)
 	})
+}
+
+// acknowledgmentFloor is the latest of the instance's creation, the Lease's
+// acquisition and the listener attachment's creation, which a readiness
+// consumer requires an acknowledgment to follow strictly. A missing
+// attachment sets no floor: its creation wakes the controller.
+func (controller *Controller) acknowledgmentFloor(ctx context.Context, instance *galacticv1alpha1.EdgeInstance,
+	lease *coordinationv1.Lease) (time.Time, error) {
+	floor := instance.CreationTimestamp.Time
+	if at := lease.Spec.AcquireTime.Time; at.After(floor) {
+		floor = at
+	}
+	if controller.ListenerAttachment == nil {
+		return floor, nil
+	}
+	name := controller.ListenerAttachment()
+	if name == "" {
+		return floor, nil
+	}
+	var attachment galacticv1alpha1.EdgeAttachment
+	err := controller.Client.Get(ctx, client.ObjectKey{Namespace: controller.Namespace, Name: name}, &attachment)
+	switch {
+	case apierrors.IsNotFound(err):
+		return floor, nil
+	case err != nil:
+		return time.Time{}, err
+	}
+	if at := attachment.CreationTimestamp.Time; at.After(floor) {
+		floor = at
+	}
+	return floor, nil
+}
+
+// unchanged reports whether the acknowledgment on record already says what
+// status says, so writing it would only move the heartbeat. The recorded
+// heartbeat must still be strictly after floor, the latest of the instance's
+// creation, its Lease's acquisition and its listener attachment's creation,
+// since the readiness consumers reject an acknowledgment that does not
+// follow each. A takeover or a new attachment therefore rewrites it.
+// Liveness is the Lease's renewal, not this timestamp.
+func unchanged(recorded, status galacticv1alpha1.MASQUEEndpointInstanceStatus, floor time.Time) bool {
+	at := recorded.LastHeartbeatTime
+	recorded.LastHeartbeatTime, status.LastHeartbeatTime = metav1.Time{}, metav1.Time{}
+	return recorded == status && at.After(floor)
 }
 
 // syncTimeout bounds one synchronization pass.
@@ -597,7 +650,6 @@ func (controller *Controller) Run(ctx context.Context) {
 	controller.Registry.UseWatches(set)
 	controller.Registry.SetOnChange(controller.changed)
 	set.Start(ctx)
-	go controller.heartbeats(ctx)
 	(&wake.Loop{Trigger: trigger, Backoff: controller.Retry, Pass: func(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(ctx, syncTimeout)
 		defer cancel()
@@ -611,41 +663,6 @@ func (controller *Controller) Run(ctx context.Context) {
 func (controller *Controller) watches() []*wake.Watch {
 	return []*wake.Watch{{List: &galacticv1alpha1.MASQUEEndpointList{},
 		Options: []client.ListOption{client.InNamespace(controller.Namespace)}, IgnoreStatus: true}}
-}
-
-// heartbeats renews the acknowledgments of the applied endpoints every
-// HeartbeatInterval, as the readiness consumers of an endpoint require. It
-// only renews what the last pass confirmed: it checks nothing itself.
-func (controller *Controller) heartbeats(ctx context.Context) {
-	t := time.NewTicker(HeartbeatInterval)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			cctx, cancel := context.WithTimeout(ctx, syncTimeout)
-			controller.Heartbeat(cctx)
-			cancel()
-		}
-	}
-}
-
-// Heartbeat renews the acknowledgment of every endpoint the last pass
-// confirmed and the registry still serves.
-func (controller *Controller) Heartbeat(ctx context.Context) {
-	prepared := controller.prepared.Load()
-	if prepared == nil {
-		return
-	}
-	for name, version := range prepared.endpoints {
-		if version.deleting || !version.spec.Enabled || !controller.Registry.Applied(version.spec) {
-			continue
-		}
-		endpoint := &galacticv1alpha1.MASQUEEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: controller.Namespace,
-			Name: name, UID: version.uid}, Spec: version.spec}
-		_ = controller.report(ctx, endpoint, nil)
-	}
 }
 
 func Resolve(ctx context.Context, reader client.Reader, namespace, provider string,

@@ -185,9 +185,15 @@ acknowledgment does not certify that every kernel route has been removed.
 Readiness consumers enumerate **all** matching EdgeInstances in the provider
 namespace using `spec.providerRef.name`, not only instances already in the
 acknowledgment list. Require an exact desired revision/certificate revision, a
-fresh heartbeat (at most ten seconds) strictly after both instance creation and
-Lease `spec.acquireTime`, and a live same-name Lease owned by that instance.
-The provider preserves acquisition time on renewal and changes it on takeover.
+`lastHeartbeatTime` strictly after both instance creation and Lease
+`spec.acquireTime`, and a live same-name Lease owned by that instance, whose
+`spec.renewTime` plus `spec.leaseDurationSeconds` has not passed. The provider
+writes an instance's entry when what it reports changes, or when the entry
+does not follow the instance's creation, the Lease's acquisition or the
+creation of the pod's listener attachment, and does not renew it on a timer, so
+`lastHeartbeatTime` is the time of the last write and says nothing about
+liveness: the Lease's renewal does. The provider preserves acquisition time on
+renewal and changes it on takeover.
 `instanceName` is the EdgeInstance object name, `ei-<pod UID>`, so status
 exposes each provider pod's UID. This is an accepted exposure: the name matches
 the EdgeInstance and its same-name Lease that readiness consumers check, and a
@@ -211,9 +217,12 @@ the assignment; backend ports must match the provider's `--listen` and
 Resolve every `status.backends[].attachment` and require the exact reported
 attachment UID, provider, service UID, node and ingress address. Map its
 `spec.instanceRef.name` to an EdgeInstance in the attachment namespace, with
-matching pod UID and node and a live owned Lease. Require its endpoint heartbeat
-strictly after the current attachment's creation as well as instance creation
-and Lease acquisition. Keep the all-provider-instance acknowledgment requirement;
+matching pod UID and node and a live owned Lease. Require its endpoint
+`lastHeartbeatTime` strictly after the current attachment's creation as well
+as instance creation and Lease acquisition. The provider writes the entry
+again when its listener attachment is created or recreated after it. Both
+stamps are truncated to the second, so it writes only once the clock is past
+the attachment's creation second. Keep the all-provider-instance acknowledgment requirement;
 neither `serving=false` nor `Draining=True` proves that old connections have
 ended. Never omit draining instances from disable or certificate acknowledgments.
 These API reads and status writes are not atomic with transport shutdown or
@@ -703,5 +712,5 @@ The [lab README](../../deploy/containerlab/README.md#masque-service) lists what 
 
 - each hostname presents its own certificate by SNI and refuses the other hostname's grants with 403 over HTTP/3 and HTTP/2, and an `:authority` that differs from the SNI gets 421;
 - one HTTP/3 connection carries two CONNECT-IP requests to two VPCs, each reaches only its own VPC, and revoking one grant ends only its request;
-- with one instance's process stopped, `status.instances` shows the running instance at the new revision and the stopped one at the old revision with a stale heartbeat;
+- with one instance's process stopped, `status.instances` shows the running instance at the new revision and the stopped one at the old revision with its Lease past `renewTime` plus its duration;
 - a certificate replacement and then a disable reach both instances, the endpoint's requests end before both acknowledge, the other hostname keeps forwarding, and a disabled hostname fails the TLS handshake.
