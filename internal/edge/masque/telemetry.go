@@ -241,6 +241,10 @@ var (
 			"failed or cancelled.",
 		Buckets: []float64{.01, .05, .1, .25, .5, 1, 2, 3, 5, 10, 15, 20, 30, 45},
 	}, []string{labels.Outcome})
+	retireFailures = metrics.NewCounter(prometheus.CounterOpts{
+		Name: "galactic_masque_retire_failures_total",
+		Help: "Grant retirements the authority did not accept; a grace retirement is retried with backoff.",
+	})
 	leaseLosses = metrics.NewCounter(prometheus.CounterOpts{
 		Name: "galactic_masque_lease_losses_total",
 		Help: "Times the provider instance lost its lease, ending every request.",

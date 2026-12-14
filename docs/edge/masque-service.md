@@ -477,7 +477,7 @@ A `secret` source works the same way. Keep `path: ca.crt`, or set `--grant-autho
 | `--grant-authority-ca`         | `/etc/masque-provider/authority/ca.crt`   | PEM roots the authority's certificate must chain to, reread when the file changes                                                |
 | `--grant-authority-token`      | `/var/run/secrets/masque-authority/token` | Projected ServiceAccount token with audience `masque-authority`, reread on every call                                            |
 | `--max-connections-per-source` | `40`                                      | Connections from one IPv4 address or IPv6 /64, from 1 to 64; see [Limits](#connection-limits-and-shared-nat)                     |
-| `--retire-grace` | `10s` | How long a client's grant is kept after its last request ends, so a reconnect within it keeps the grant; negative retires at once. |
+| `--retire-grace`               | `10s`                                     | Wait after a client's last request ends before its grant is retired; negative retires at once, 0 is rejected                     |
 | `--log-level`                  | `LOG_LEVEL`, then `info`                  | Log level                                                                                                                        |
 
 The HTTP/2 server needs Extended CONNECT ([RFC 8441](https://www.rfc-editor.org/rfc/rfc8441)), which Go's `net/http` offers only when the process starts with `GODEBUG` containing `http2xconnect=1`. The image sets it. With `--listen-tcp` set and the variable missing, the provider exits at startup rather than serve a listener no client can use. An overlay that sets `GODEBUG` for another reason must keep `http2xconnect=1` in it.

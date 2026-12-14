@@ -823,7 +823,11 @@ func (a *Adapter) BeginShutdown() { a.retiring.Store(true) }
 // renews a pod's authorization in place. While a newer request of the
 // connector is being admitted, it defers g to that admission, which retires
 // g when it ends unless the request it registered holds g's authorization.
-func (a *Adapter) retireEnded(ctx context.Context, g Grant) {
+func (a *Adapter) retireEnded(ctx context.Context, g Grant) { _ = a.retireEndedErr(ctx, g) }
+
+// retireEndedErr is retireEnded, returning the error of a retirement that
+// failed so the grace timer can retry it.
+func (a *Adapter) retireEndedErr(ctx context.Context, g Grant) error {
 	a.mu.Lock()
 	held := a.holdsLocked(g)
 	pending := !held && a.pending[g.Connector]
@@ -835,15 +839,26 @@ func (a *Adapter) retireEnded(ctx context.Context, g Grant) {
 	}
 	a.mu.Unlock()
 	if held || pending {
-		return
+		return nil
 	}
-	a.retire(ctx, g)
+	return a.retire(ctx, g)
 }
+
+// Retries of a retirement that failed after its grace: the first waits
+// retireRetryMin, each next one doubles the wait up to retireRetryMax, and
+// after maxRetireRetries the grant lapses at its validUntil.
+const (
+	retireRetryMin   = time.Second
+	retireRetryMax   = 8 * time.Second
+	maxRetireRetries = 5
+)
 
 // graceTimer is the pending retirement of a connector's grant.
 type graceTimer struct {
 	grant Grant
 	stop  func() bool
+	// attempt counts the retirements of grant that already failed.
+	attempt int
 }
 
 // retireAfterGrace retires g, the grant of a request that ended, once
@@ -908,8 +923,32 @@ func (a *Adapter) graceElapsed(t *graceTimer) {
 	delete(a.graced, t.grant.Connector)
 	a.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), releaseTimeout)
-	defer cancel()
-	a.retireEnded(ctx, t.grant)
+	err := a.retireEndedErr(ctx, t.grant)
+	cancel()
+	if err != nil {
+		a.retryRetire(t)
+	}
+}
+
+// retryRetire schedules another retirement of t's grant after its backoff.
+// It gives up when the grant is held again, another timer owns the
+// connector, or shutdown began, whose flush and report take over.
+func (a *Adapter) retryRetire(t *graceTimer) {
+	if t.attempt >= maxRetireRetries {
+		a.log.Warn("giving up retiring a grant; it lapses at its validUntil", "connector", t.grant.Connector,
+			"attempts", t.attempt+1)
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	c := t.grant.Connector
+	if a.retiring.Load() || a.closing || a.graced[c] != nil || a.holdsLocked(t.grant) {
+		return
+	}
+	next := &graceTimer{grant: t.grant, attempt: t.attempt + 1}
+	wait := min(retireRetryMin<<t.attempt, retireRetryMax)
+	next.stop = a.after(wait, func() { a.graceElapsed(next) })
+	a.graced[c] = next
 }
 
 // flushGrace retires every grant waiting out its grace now.
@@ -958,7 +997,7 @@ func (a *Adapter) markRetiredLocked(g Grant) {
 // retire retires g, bounded by ctx and refreshTimeout. With ctx already
 // done it fails without calling the authority, and g lapses at its
 // validUntil instead.
-func (a *Adapter) retire(ctx context.Context, g Grant) {
+func (a *Adapter) retire(ctx context.Context, g Grant) error {
 	err := ctx.Err()
 	if err == nil {
 		rctx, cancel := context.WithTimeout(ctx, refreshTimeout)
@@ -967,8 +1006,9 @@ func (a *Adapter) retire(ctx context.Context, g Grant) {
 	}
 	if err == nil {
 		a.log.Info("grant retired", "connector", g.Connector, "serviceUID", g.Service.UID)
-		return
+		return nil
 	}
+	retireFailures.Inc()
 	a.log.Warn("could not retire a grant", "connector", g.Connector, "serviceUID", g.Service.UID,
 		"error", err)
 	// Nothing was retired, so a reconnect on g is not stale.
@@ -976,11 +1016,12 @@ func (a *Adapter) retire(ctx context.Context, g Grant) {
 	delete(a.retiredAt, retireKey(g))
 	a.mu.Unlock()
 	if !a.retiring.Load() {
-		return
+		return err
 	}
 	a.mu.Lock()
 	a.retireErrs = append(a.retireErrs, fmt.Errorf("retire the grant of connector %s: %w", g.Connector, err))
 	a.mu.Unlock()
+	return err
 }
 
 // holdsLocked reports whether an open request holds g's authorization. a.mu
@@ -1025,7 +1066,7 @@ func (a *Adapter) retireDeferred(ctx context.Context) {
 	}
 	a.mu.Unlock()
 	for _, g := range grants {
-		a.retire(ctx, g)
+		_ = a.retire(ctx, g)
 	}
 }
 
