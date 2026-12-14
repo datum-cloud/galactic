@@ -546,6 +546,7 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 	}
 	l, err := a.newSession(&g, att, rt, began, connectip.ClientIDFromContext(ctx))
 	if err != nil {
+		a.abandon(&g, nil)
 		return nil, admitChanged, err
 	}
 	return l, admitAdmitted, nil
@@ -553,7 +554,7 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.
 
 // abandon ends an admission that failed after Authorize issued g: it drops
 // the request's reference to att, if any, retires g, and deletes g's
-// attachment when nothing else uses it. Without it the authorization would
+// attachment when this admission created it and nothing else uses it. Without it the authorization would
 // live until its validUntil and the attachment until Config.Idle, and the
 // authority answers every new Authorize of the connector as pending release
 // until they are gone, so a client that retries is refused for that long.
@@ -571,9 +572,14 @@ func (a *Adapter) abandon(g *Grant, att *attachment) {
 	a.deleteUnused(ctx, g.Service.UID)
 }
 
-// deleteUnused closes and deletes the attachment of service uid when no
-// request holds or prepares it, without waiting for Config.Idle. It leaves
-// the attachment to checkAttachment when another call holds its lock.
+// deleteUnused closes and deletes the attachment of service uid when an
+// admission created it, no request has been admitted on it and none holds or
+// prepares it, without waiting for Config.Idle. A warm attachment is left to
+// checkAttachment, as is one whose lock another call holds. When the path
+// probe fails after the route was accepted, a retry gets a new attachment and
+// pays the takeover wait unless the old gate's closure is already confirmed;
+// that is rare, and keeping the attachment would hold the authority's
+// release.
 func (a *Adapter) deleteUnused(ctx context.Context, uid string) {
 	a.mu.Lock()
 	e := a.attachments[uid]
@@ -583,9 +589,9 @@ func (a *Adapter) deleteUnused(ctx context.Context, uid string) {
 	}
 	defer e.prep.unlock()
 	a.mu.Lock()
-	used := e.refs > 0
+	keep := e.refs > 0 || !e.fresh
 	a.mu.Unlock()
-	if used {
+	if keep {
 		return
 	}
 	a.closeAttachment(e, reasonAbandoned)

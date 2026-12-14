@@ -82,6 +82,10 @@ type harness struct {
 	hosts map[string]*os.File
 	// openErr fails OpenDevice.
 	openErr error
+	// finalizeAttachments gives every EdgeAttachment the adapter requests a
+	// finalizer, so a deleted one lingers as Terminating, as core's does
+	// until its node releases it.
+	finalizeAttachments bool
 	// programAttachment sets an attachment's status as core and its node
 	// would; nil leaves it untouched.
 	programAttachment func(*galacticv1alpha1.EdgeAttachment)
@@ -212,6 +216,9 @@ func newHarness(t *testing.T) *harness {
 					return err
 				}
 				obj.SetUID(types.UID(rand.Text()))
+				if _, ok := obj.(*galacticv1alpha1.EdgeAttachment); ok && h.finalizeAttachments {
+					obj.SetFinalizers([]string{galacticv1alpha1.EdgeAttachmentFinalizer})
+				}
 				return c.Create(ctx, obj, opts...)
 			},
 			Update: func(ctx context.Context, c client.WithWatch, obj client.Object,
@@ -347,7 +354,7 @@ func (h *harness) Authorize(ctx context.Context, credential, vpc string) (Grant,
 
 // issueSuccessor makes the authority issue connector a new authorization
 // after it retired the last, as it does once core releases the connector.
-func (h *harness) issueSuccessor(connector string) {
+func (h *harness) issueSuccessor(connector string) { //nolint:unparam // the tests share one connector
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	delete(h.retired, connector)
@@ -716,6 +723,7 @@ func TestAdmitFailsClosed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
+			h.finalizeAttachments = true
 			if tc.program != nil {
 				h.programAttachment = tc.program(h)
 			}
@@ -743,16 +751,14 @@ func TestAdmitFailsClosed(t *testing.T) {
 			if !errors.Is(tc.want, ErrUnavailable) || tc.noLease {
 				return
 			}
-			// A refused request's attachment is deleted when nothing else
-			// uses it; until then it must not report Ready.
-			var att galacticv1alpha1.EdgeAttachment
-			err = h.c.Get(context.Background(), client.ObjectKey{Namespace: testNS,
-				Name: provider.AttachmentName(svcA.UID, testPod)}, &att)
-			if apierrors.IsNotFound(err) {
-				return
-			}
-			if got := ready(&att); got != tc.wantReady {
+			// The refused request created the attachment, so it is deleted and
+			// lingers as Terminating, reporting the Ready state of the refusal.
+			att := h.attachment(svcA)
+			if got := ready(att); got != tc.wantReady {
 				t.Fatalf("attachment Ready = %q, want %q", got, tc.wantReady)
+			}
+			if att.DeletionTimestamp == nil {
+				t.Fatal("the refused request's attachment was not deleted")
 			}
 		})
 	}
@@ -948,6 +954,9 @@ func TestReplacementFailingPathProbe(t *testing.T) {
 		t.Fatalf("%s admissions = %v, want 1", admitPathMTU, got)
 	}
 	expectLive(t, l1, "a request whose path probe failed")
+	if att := h.attachment(svcA); att.DeletionTimestamp != nil {
+		t.Fatal("a failed probe deleted the attachment an open request holds")
+	}
 	if !l1.(*session).forwarding() {
 		t.Fatal("the HTTP/2 request stopped forwarding")
 	}
@@ -2291,6 +2300,9 @@ func TestRevokeDuringAdmission(t *testing.T) {
 	if err := <-done; !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "revoked") {
 		t.Fatalf("a request revoked during admission = %v, want a refusal", err)
 	}
+	// The refused request's authorization was retired; the authority issues
+	// the connector a new one.
+	h.issueSuccessor("a1")
 	l := h.admit(credA1)
 	defer func() { _ = l.Close() }()
 }

@@ -78,3 +78,30 @@ func TestAbandonedAdmissionFreesTheConnector(t *testing.T) {
 		})
 	}
 }
+
+// TestAbandonedAdmissionKeepsWarmAttachment fails an admission on an
+// attachment an earlier request created and left warm, as a sibling
+// connector or a reconnect would reuse it. The authorization is retired; the
+// attachment stays.
+func TestAbandonedAdmissionKeepsWarmAttachment(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	l1 := h.admit(credA1)
+	_ = l1.Close()
+	waitFor(t, "the first request's authorization to be retired", func() bool { return h.retiredCounts()["a1"] == 1 })
+	// The authority issues the connector a new authorization.
+	h.issueSuccessor("a1")
+	h.a.cfg.Prepare = 300 * time.Millisecond
+	h.setCore(h.programmed, nil)
+	retiredBefore := h.retiredCounts()["a1"]
+	if l, err := h.a.Admit(context.Background(), credA1, testVPCName); err == nil {
+		_ = l.Close()
+		t.Fatal("the admission succeeded, want it refused")
+	}
+	if got := h.retiredCounts()["a1"] - retiredBefore; got != 1 {
+		t.Fatalf("the failed admission retired its authorization %d times, want 1", got)
+	}
+	if att := h.attachment(svcA); att.DeletionTimestamp != nil {
+		t.Fatal("the failed admission deleted a warm attachment")
+	}
+}

@@ -458,9 +458,9 @@ func (r *Reconciler) reap(ctx context.Context, rt *galacticv1alpha1.EdgeRoute) (
 // gone, so no first claim may be accepted until the takeover interval has
 // passed.
 //
-// The exception is a VPC whose only attachment is the claimant's own, with
-// no accepted route: nothing can be forwarding there, so there is nothing to
-// wait out. See firstInVPC.
+// The exception is a VPC with no accepted route whose only attachment is the
+// claimant's own: nothing can be forwarding there, so the index is created
+// without the mark. See firstInVPC.
 func (r *Reconciler) index(ctx context.Context, namespace, vpcUID string,
 	claimant *galacticv1alpha1.EdgeAttachment) (*galacticv1alpha1.EdgeRouteIndex, error) {
 	key := client.ObjectKey{Namespace: namespace, Name: vpcUID}
@@ -499,7 +499,7 @@ func (r *Reconciler) index(ctx context.Context, namespace, vpcUID string,
 		idx.Spec.Routes = append(idx.Spec.Routes, e)
 	}
 	if len(idx.Spec.Routes) == 0 {
-		first, err := r.firstInVPC(ctx, namespace, claimant)
+		first, err := r.firstInVPC(ctx, namespace, vpcUID, claimant)
 		if err != nil {
 			return nil, err
 		}
@@ -516,23 +516,43 @@ func (r *Reconciler) index(ctx context.Context, namespace, vpcUID string,
 }
 
 // firstInVPC reports whether claimant is the only EdgeAttachment that exists
-// for the VPC in namespace. Rebuilt protects against a holder whose route,
-// and with it the index entry that fenced the next claim, was deleted while
-// the index was missing: that holder may still forward until its lease
-// lapses. A holder forwards only through an EdgeAttachment, and core keeps an
-// attachment until its node has released it and its gate is closed, so when
-// no attachment but the claimant's exists, no other holder can be
-// forwarding, and the index was never lost; it was never created. Any other
-// attachment, even one being deleted, keeps the wait.
-func (r *Reconciler) firstInVPC(ctx context.Context, namespace string,
+// for the VPC vpcUID in namespace; a namespace can hold several VPCs, each
+// with its own index. Rebuilt protects against a holder whose route, and with
+// it the index entry that fenced the next claim, was deleted while the index
+// was missing: that holder may still forward until its lease lapses. A holder
+// forwards only through an EdgeAttachment, and core keeps an attachment until
+// its node has released it and its gate is closed, so when no attachment but
+// the claimant's exists for the VPC, no other holder can be forwarding, and
+// the index was never lost; it was never created. Any other attachment of
+// the VPC, even one being deleted, keeps the wait, as does one whose service
+// is gone, since its VPC cannot be told.
+//
+// Residual: the node can also release an attachment when its Node object is
+// gone, and a finalizer removed by hand releases it too, without the gate
+// having closed. With the index lost as well (only by a manual delete or an
+// etcd restore) a partitioned node could keep forwarding for a route of the
+// VPC until its lease lapses, overlapping the first claim. The overlap is
+// within one VPC and bounded by the lease. This is accepted.
+func (r *Reconciler) firstInVPC(ctx context.Context, namespace, vpcUID string,
 	claimant *galacticv1alpha1.EdgeAttachment) (bool, error) {
+	var svcs galacticv1alpha1.EdgeServiceList
+	if err := r.APIReader.List(ctx, &svcs, client.InNamespace(namespace)); err != nil {
+		return false, err
+	}
+	other := map[string]bool{}
+	for i := range svcs.Items {
+		if svcs.Items[i].Spec.VPCRef.UID != vpcUID {
+			other[string(svcs.Items[i].UID)] = true
+		}
+	}
 	var atts galacticv1alpha1.EdgeAttachmentList
 	if err := r.APIReader.List(ctx, &atts); err != nil {
 		return false, err
 	}
 	for i := range atts.Items {
 		a := &atts.Items[i]
-		if a.Spec.ServiceRef.Namespace == namespace && a.UID != claimant.UID {
+		ref := a.Spec.ServiceRef
+		if ref.Namespace == namespace && a.UID != claimant.UID && !other[ref.UID] {
 			return false, nil
 		}
 	}
