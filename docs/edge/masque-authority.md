@@ -153,13 +153,13 @@ It rereads the certificate and key when either file changes. `authority.Client` 
 
 The authority's ServiceAccount needs these permissions:
 
-- get, list, create and update on Secrets and ConfigMaps, and delete on Secrets, in its namespace;
+- get, list, watch, create and update on Secrets and ConfigMaps, and delete on Secrets, in its namespace;
 - get, list and watch on `masqueendpoints` and `masqueauthorizedkeys`, and update and patch on `masqueauthorizedkeys/status`, in its namespace;
-- get, list, create, update and delete on `edgeservices`, and get on `vpcs`, in each tenant namespace it serves;
+- get, list, create, update and delete on `edgeservices`, get, list and watch on `vpcs`, and get, list, watch, create, update and delete on `trafficpolicies`, in each tenant namespace it serves;
 - list on `edgeservices` across the cluster, for the sweep;
 - create on `tokenreviews`.
 
-The provider's ServiceAccount needs none of these.
+The key controller runs a pass when a watch of the keys, grant records, endpoints, endpoint fences, or the VPCs and TrafficPolicies of the tenant namespaces its keys name reports a change. While any watch is down it passes after each backoff (250 ms growing to 5 s), since a down watch reports nothing. A key that waits for its allocation ledger, which nothing watches, is retried the same way. The provider's ServiceAccount needs none of these. It may list and watch only its endpoints and the EdgeService of its listener, and read its endpoints' Secrets and fences by name.
 
 The conformance fixture uses the authority when its configuration sets `grantAuthority` (`url`, `caFile`, `tokenFile`) in place of `services` and `connectors`.
 

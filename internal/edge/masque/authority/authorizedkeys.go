@@ -29,6 +29,7 @@ import (
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/masque/endpoints"
+	"go.datum.net/galactic/internal/edge/masque/wake"
 )
 
 // Ready condition reasons of a MASQUEAuthorizedKey.
@@ -65,10 +66,11 @@ const (
 )
 
 // DefaultFailureGrace is how long a lasting failure must persist before a
-// key that is Ready reports it. At the 2 s sync interval that is 15 syncs:
-// long enough for an API server's RBAC cache to catch up, or for a tenant
-// binding that a rollout deletes and recreates to return, and short enough
-// that a real misconfiguration shows within a minute.
+// key that is Ready reports it. A failing sync is retried within seconds, so
+// this is several retries: long enough for an API server's RBAC cache to
+// catch up, or for a tenant binding that a rollout deletes and recreates to
+// return, and short enough that a real misconfiguration shows within a
+// minute.
 const DefaultFailureGrace = 30 * time.Second
 
 // errPolicyTaken is a TrafficPolicy of a key's name that the authority did
@@ -172,13 +174,39 @@ type AuthorizedKeyController struct {
 	ResolverAddresses []netip.Addr
 	Now               func() time.Time
 	Log               *slog.Logger
+	// Retry is the wait before a failed sync is retried. Zero means
+	// wake.DefaultBackoff.
+	Retry wake.Backoff
 
 	// failing holds, for each key whose last sync failed, when its failure
 	// began. It lives in memory: a restart starts every grace again.
 	failing map[types.UID]time.Time
+	// waiting is set by a sync that left a key waiting on an object no watch
+	// reports, which Run retries after a backoff.
+	waiting bool
 	// outside holds, by key UID, the route error last logged for each key,
 	// so a key is logged when its routes change rather than on every sync.
 	outside map[string]string
+
+	// Run's state. static watches what lives in the authority's namespace;
+	// tenants watches the VPCs and TrafficPolicies of each namespace a key
+	// names a VPC in, started when the first key does and stopped when the
+	// last stops. Only Run's goroutine touches them.
+	runCtx  context.Context
+	wakeup  *wake.Trigger
+	static  *wake.Set
+	tenants map[string]*tenantWatch
+	// seen holds the tenant namespaces whose VPC the sync just read.
+	seen map[string]bool
+	// down is set while a watch is not established, so that the loss is
+	// logged once.
+	down bool
+}
+
+// tenantWatch is the watches of one tenant namespace.
+type tenantWatch struct {
+	set    *wake.Set
+	cancel context.CancelFunc
 }
 
 // keyOutcome is what one resource's reconcile decided.
@@ -255,24 +283,111 @@ func (c *AuthorizedKeyController) ledgers() Ledgers {
 	return Ledgers{Client: c.Client, Namespace: c.Namespace, Now: now}
 }
 
-// Run syncs every interval until ctx ends.
-func (c *AuthorizedKeyController) Run(ctx context.Context, interval time.Duration) {
-	t := time.NewTicker(interval)
-	defer t.Stop()
-	for {
-		callCtx, cancel := context.WithTimeout(ctx, max(interval, 5*time.Second))
+// errDependencyPending is the error of a sync that left a key waiting on an
+// object nothing watches, such as the allocation ledger of its VPC: the
+// retry after a backoff finds it when it appears.
+var errDependencyPending = errors.New("an authorized key waits on an object that does not exist yet")
+
+// errWatchDown is the error of a sync that ran while a watch was down.
+var errWatchDown = errors.New("a watch of the authorized key controller is not established")
+
+// Run syncs when a watch of the keys, their grant records, their endpoints,
+// the endpoints' fences, or the VPCs and TrafficPolicies of the namespaces the
+// keys name reports a change. It syncs again after a sync that failed has
+// waited out its backoff, and, while any watch is down, after every backoff,
+// since a down watch reports nothing: each sync reads everything, so a change
+// made while the watch was down is found by the next one. It does not poll
+// otherwise. Client must be able to watch.
+func (c *AuthorizedKeyController) Run(ctx context.Context) {
+	watcher, ok := c.Client.(client.WithWatch)
+	if !ok {
+		panic("authority: AuthorizedKeyController.Client cannot watch")
+	}
+	c.runCtx, c.wakeup, c.tenants = ctx, wake.NewTrigger(), map[string]*tenantWatch{}
+	in := client.InNamespace(c.Namespace)
+	c.static = wake.NewSet(watcher, c.wakeup.Fire,
+		&wake.Watch{List: &galacticv1alpha1.MASQUEAuthorizedKeyList{}, Options: []client.ListOption{in},
+			IgnoreStatus: true},
+		&wake.Watch{List: &corev1.SecretList{}, Options: []client.ListOption{in, client.MatchingLabels{LabelGrant: yes}},
+			Match: func(obj client.Object) bool { return obj.GetLabels()[LabelGrant] == yes }},
+		&wake.Watch{List: &galacticv1alpha1.MASQUEEndpointList{}, Options: []client.ListOption{in}, IgnoreStatus: true},
+		&wake.Watch{List: &corev1.ConfigMapList{}, Options: []client.ListOption{in, client.HasLabels{endpoints.FenceLabel}}},
+	)
+	c.static.Start(ctx)
+	(&wake.Loop{Trigger: c.wakeup, Backoff: c.Retry, Pass: func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, syncTimeout)
+		defer cancel()
+		err := c.Sync(ctx)
 		// A cell without the MASQUEAuthorizedKey API has nothing to sync.
-		if err := c.Sync(callCtx); err != nil && ctx.Err() == nil && !meta.IsNoMatchError(err) {
+		if err != nil && ctx.Err() == nil && !meta.IsNoMatchError(err) {
 			c.log().Warn("authorized key sync failed", "error", err)
 		}
-		cancel()
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
+		c.watchTenants(watcher)
+		if err == nil && c.waiting {
+			err = errDependencyPending
+		}
+		if live := c.live(); !live {
+			if !c.down {
+				c.log().Warn("a watch of the authorized key controller is down; syncing by backoff until it is back")
+			}
+			c.down = true
+			if err == nil {
+				err = errWatchDown
+			}
+		} else {
+			c.down = false
+		}
+		return err
+	}}).Run(ctx)
+}
+
+// live reports whether every watch is established.
+func (c *AuthorizedKeyController) live() bool {
+	if c.static == nil {
+		return true
+	}
+	if !c.static.Live() {
+		return false
+	}
+	for _, t := range c.tenants {
+		if !t.set.Live() {
+			return false
 		}
 	}
+	return true
 }
+
+// watchTenants starts the watches of the tenant namespaces the last sync read
+// a VPC in, and stops those no key names any more. A namespace whose VPC the
+// sync was not allowed to read is not watched, since the watch would be
+// refused as well.
+func (c *AuthorizedKeyController) watchTenants(watcher client.WithWatch) {
+	if c.runCtx == nil {
+		return
+	}
+	for ns, t := range c.tenants {
+		if !c.seen[ns] {
+			t.cancel()
+			delete(c.tenants, ns)
+		}
+	}
+	for ns := range c.seen {
+		if _, ok := c.tenants[ns]; ok {
+			continue
+		}
+		ctx, cancel := context.WithCancel(c.runCtx)
+		in := client.InNamespace(ns)
+		set := wake.NewSet(watcher, c.wakeup.Fire,
+			&wake.Watch{List: &cloudv1alpha1.VPCList{}, Options: []client.ListOption{in}},
+			&wake.Watch{List: &galacticv1alpha1.TrafficPolicyList{}, Options: []client.ListOption{in}, IgnoreStatus: true},
+		)
+		set.Start(ctx)
+		c.tenants[ns] = &tenantWatch{set: set, cancel: cancel}
+	}
+}
+
+// syncTimeout bounds one sync.
+const syncTimeout = 5 * time.Second
 
 // Sync reconciles every MASQUEAuthorizedKey of the namespace and deletes
 // the key-bound records of this cell that none needs.
@@ -280,6 +395,7 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 	if c.Cell == "" || c.Provider == "" {
 		return errors.New("cell and provider are required")
 	}
+	c.seen = map[string]bool{}
 	var keys galacticv1alpha1.MASQUEAuthorizedKeyList
 	if err := c.Client.List(ctx, &keys, client.InNamespace(c.Namespace)); err != nil {
 		return fmt.Errorf("list authorized keys: %w", err)
@@ -336,9 +452,13 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 	failing := map[types.UID]time.Time{}
 	defer func() { c.failing = failing }()
 	var errs []error
+	pending := false
 	for i := range keys.Items {
 		key := &keys.Items[i]
 		out := c.reconcile(ctx, key, records, stored, keep, held)
+		// A key refused for its ledger waits on an object no watch reports,
+		// so the sync is retried after a backoff. Its VPC is watched.
+		pending = pending || out.reason == ReasonAllocationFailed && !out.ready
 		for _, name := range out.keep {
 			keep[name] = true
 		}
@@ -364,6 +484,7 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 		c.log().Info("authorized key grant removed", "record", name, "publicKey", records[name].PublicKey,
 			"vpc", records[name].VPC.Selector())
 	}
+	c.waiting = pending
 	return errors.Join(errs...)
 }
 
@@ -419,14 +540,17 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 	switch err := c.Client.Get(ctx, client.ObjectKey{Namespace: key.Spec.VPCRef.Namespace,
 		Name: key.Spec.VPCRef.Name}, &vpc); {
 	case apierrors.IsNotFound(err):
+		c.seen[key.Spec.VPCRef.Namespace] = true
 		return refused(ReasonVPCNotFound, "VPC "+key.Spec.VPCRef.Namespace+"/"+key.Spec.VPCRef.Name+" does not exist")
 	case denied(err):
 		return failed(ReasonVPCUnreadable, msgVPCForbidden, err)
 	case err != nil:
 		return transient(err)
 	case !vpc.DeletionTimestamp.IsZero():
+		c.seen[key.Spec.VPCRef.Namespace] = true
 		return refused(ReasonVPCNotFound, "the VPC is being deleted")
 	}
+	c.seen[key.Spec.VPCRef.Namespace] = true
 	c.noteOutsideRoutes(key, routesInNetworks(routes, vpc.Spec.Networks, c.ResolverAddresses))
 	assigned, err := parseAssignment(key, vpc.Spec.Networks)
 	if err != nil {

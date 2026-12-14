@@ -116,6 +116,10 @@ type harness struct {
 	// expect. With it set the adapter's grace timers run on timers.
 	grace  time.Duration
 	timers fakeTimers
+	// retry is cfg.Retry of the adapter start creates; zero means 2 ms.
+	retry time.Duration
+	// coreMu serializes core passes with setCore.
+	coreMu sync.Mutex
 	// beforeStart, when set, runs on the adapter before it starts.
 	beforeStart func(*Adapter)
 	// stallRoutes, while set, holds every EdgeRoute create and update until
@@ -264,7 +268,7 @@ func (h *harness) start() {
 		Claims: &claim.Instance{ID: testHolder, Clock: h.clock.read, Store: &leaseStore{h: h, r: claim.Record{
 			Key: provider.InstanceName(testPod), Holder: testHolder, Incarnation: testIncarnation, Epoch: h.epoch(),
 			Version: "1"}}}, Now: h.wall,
-		Poll: 2 * time.Millisecond, Prepare: 2 * time.Second, Idle: time.Minute,
+		Retry: cmp.Or(h.retry, 2*time.Millisecond), Prepare: 2 * time.Second, Idle: time.Minute,
 	})
 	if err != nil {
 		h.t.Fatal(err)
@@ -454,6 +458,10 @@ func (h *harness) accepted(rt *galacticv1alpha1.EdgeRoute) {
 // core applies programAttachment and acceptRoute once to every object.
 func (h *harness) core() {
 	ctx := context.Background()
+	// A pass holds coreMu from reading what to apply to its last write, so
+	// setCore returns only when no pass still applies the old behaviour.
+	h.coreMu.Lock()
+	defer h.coreMu.Unlock()
 	h.mu.Lock()
 	program, accept := h.programAttachment, h.acceptRoute
 	h.mu.Unlock()
@@ -482,6 +490,8 @@ func (h *harness) core() {
 }
 
 func (h *harness) setCore(program func(*galacticv1alpha1.EdgeAttachment), accept func(*galacticv1alpha1.EdgeRoute)) {
+	h.coreMu.Lock()
+	defer h.coreMu.Unlock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.programAttachment, h.acceptRoute = program, accept
@@ -1382,7 +1392,7 @@ func TestForwardingStops(t *testing.T) {
 			h.setCore(nil, nil)
 			tc.stop(h)
 			if tc.check {
-				h.a.check(context.Background())
+				_ = h.a.check(context.Background())
 				expectDone(t, l, tc.name)
 			}
 			if err := s.WritePacket(packet("fd00:10::5")); !errors.Is(err, errStopped) {
@@ -1503,7 +1513,7 @@ func TestIdleAttachmentDeleted(t *testing.T) {
 	defer func() { _ = lb.Close() }()
 	_ = la.Close()
 	h.clock.advance(2 * time.Minute)
-	h.a.check(context.Background())
+	_ = h.a.check(context.Background())
 	var att galacticv1alpha1.EdgeAttachment
 	err := h.c.Get(context.Background(), client.ObjectKey{Namespace: testNS,
 		Name: provider.AttachmentName(svcA.UID, testPod)}, &att)
@@ -1555,7 +1565,7 @@ func TestRestartAdoptsOwnAttachments(t *testing.T) {
 		t.Fatalf("the adopted attachment served again reports Ready=%q", got)
 	}
 	h2.clock.advance(2 * time.Minute)
-	h2.a.check(context.Background())
+	_ = h2.a.check(context.Background())
 	var att galacticv1alpha1.EdgeAttachment
 	err := h.c.Get(context.Background(), client.ObjectKey{Namespace: testNS,
 		Name: provider.AttachmentName(svcB.UID, testPod)}, &att)

@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -40,6 +41,7 @@ import (
 	"go.datum.net/galactic/internal/edge/admission"
 	"go.datum.net/galactic/internal/edge/masque/authority"
 	"go.datum.net/galactic/internal/edge/masque/endpoints"
+	"go.datum.net/galactic/internal/edge/masque/wake"
 	"go.datum.net/galactic/internal/edge/timing"
 	"go.datum.net/galactic/internal/logging"
 	"go.datum.net/galactic/internal/metadata"
@@ -70,8 +72,8 @@ func newRootCommand() *cobra.Command {
 	return cmd
 }
 
-// newClient returns an uncached API client.
-func newClient() (client.Client, error) {
+// newClient returns an uncached API client that can also watch.
+func newClient() (client.WithWatch, error) {
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(galacticv1alpha1.AddToScheme(scheme))
@@ -82,8 +84,17 @@ func newClient() (client.Client, error) {
 	}
 	// Every call gives up well before its two-second budget would let a
 	// stale answer through.
+	watcher, err := client.NewWithWatch(rest.CopyConfig(cfg), client.Options{Scheme: scheme})
+	if err != nil {
+		return nil, err
+	}
 	cfg.Timeout = 2 * time.Second
-	return client.New(cfg, client.Options{Scheme: scheme})
+	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		return nil, err
+	}
+	// The timeout would end every watch, so they have a client without it.
+	return wake.Watching(c, watcher), nil
 }
 
 func requireNamespace(ns string) error {
@@ -124,10 +135,6 @@ func newServeCommand(namespace *string) *cobra.Command {
 		"Private DNS resolver IPv6 address an authorized key's routes may include as a /128 outside its VPC; repeatable")
 	return cmd
 }
-
-// authorizedKeyInterval is how often MASQUEAuthorizedKeys are reconciled
-// into grant records.
-const authorizedKeyInterval = 2 * time.Second
 
 func serve(parent context.Context, namespace string, o *serveOptions) error {
 	if err := requireNamespace(namespace); err != nil {
@@ -174,9 +181,9 @@ func serve(parent context.Context, namespace string, o *serveOptions) error {
 	metricsSrv := newMetricsServer(o.metricsListen)
 	go (&endpoints.FenceController{Client: c, Namespace: namespace, Provider: o.provider}).Run(ctx)
 	go a.RunSweeps(ctx, o.sweep)
-	go a.RunSessions(ctx, authority.SessionFlushInterval)
+	go a.RunSessions(ctx)
 	go (&authority.AuthorizedKeyController{Client: c, Namespace: namespace, Provider: o.provider, Cell: o.cell,
-		ResolverAddresses: resolvers, Log: slog.Default()}).Run(ctx, authorizedKeyInterval)
+		ResolverAddresses: resolvers, Log: slog.Default()}).Run(ctx)
 	errc := make(chan error, 2)
 	go func() { errc <- srv.ListenAndServeTLS("", "") }()
 	go func() { errc <- metricsSrv.ListenAndServe() }()

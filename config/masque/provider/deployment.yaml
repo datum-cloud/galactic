@@ -70,6 +70,15 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            # A watch that goes silent, as when a network path drops it
+            # without closing the connection, is found by the HTTP/2 ping
+            # of its connection: 5 s idle and 3 s to answer. The provider
+            # stops serving a hostname whose watch is down, so this bounds
+            # how long a dead watch is trusted by less than MaxStaleness.
+            - name: HTTP2_READ_IDLE_TIMEOUT_SECONDS
+              value: "5"
+            - name: HTTP2_PING_TIMEOUT_SECONDS
+              value: "3"
           ports:
             - name: connect-ip
               containerPort: 8443

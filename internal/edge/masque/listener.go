@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/masque/wake"
 	"go.datum.net/galactic/internal/edge/provider"
 )
 
@@ -66,6 +67,9 @@ type ListenerConfig struct {
 	StopDelay  time.Duration
 	Prepare    func(context.Context) error
 	Invalidate func()
+	// Bound, when set, runs after the listener binds its sockets, so what
+	// reads Serving looks again.
+	Bound func()
 }
 
 // Listener serves the provider's public listener (PublicListener/v1). It
@@ -98,6 +102,10 @@ type Listener struct {
 	attUID  types.UID
 	refusal string
 	closing bool
+	// trigger wakes Run. failed is set by a pass that must be repeated after
+	// a backoff, as when a read or write failed; rec guards it.
+	trigger *wake.Trigger
+	failed  bool
 
 	// mu guards bound, which Serving reads from the readiness probe.
 	mu    sync.Mutex
@@ -218,7 +226,7 @@ func NewListener(a *Adapter, cfg ListenerConfig) (*Listener, error) {
 	if a.inst != nil {
 		return nil, errors.New("the listener must be created before the adapter starts")
 	}
-	l := &Listener{a: a, cfg: cfg, log: a.log.With("listener", cfg.Namespace+"/"+cfg.Name)}
+	l := &Listener{a: a, cfg: cfg, log: a.log.With("listener", cfg.Namespace+"/"+cfg.Name), trigger: wake.NewTrigger()}
 	a.listener = l
 	return l, nil
 }
@@ -236,28 +244,51 @@ func (l *Listener) Serving() bool {
 	return l.bound != nil && l.bound.serving()
 }
 
-// Run reconciles the listener every poll interval until ctx ends.
+// Run reconciles the listener until ctx ends: when a watch of the pod's
+// attachments or the listener's EdgeService reports a change, when the
+// instance's lease or the endpoints' readiness changes, when its sockets stop
+// serving, and after a backoff when a pass failed. Nothing polls.
 func (l *Listener) Run(ctx context.Context) {
-	t := time.NewTicker(l.a.cfg.Poll)
-	defer t.Stop()
-	for {
-		cctx, cancel := context.WithTimeout(ctx, checkTimeout)
-		l.reconcile(cctx)
-		cancel()
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
+	(&wake.Loop{Trigger: l.trigger, Backoff: wake.Backoff{Min: l.a.cfg.Retry, Max: 5 * l.a.cfg.Retry},
+		Pass: func(ctx context.Context) error {
+			ctx, cancel := context.WithTimeout(ctx, checkTimeout)
+			defer cancel()
+			return l.reconcile(ctx)
+		}}).Run(ctx)
+}
+
+// poke wakes Run. It does nothing for a nil Listener.
+func (l *Listener) poke() {
+	if l != nil {
+		l.trigger.Fire()
 	}
 }
+
+// Poke wakes Run, as when what Config.Prepare reports changed.
+func (l *Listener) Poke() { l.poke() }
+
+// errListenerRetry is the error of a pass that must be repeated.
+var errListenerRetry = errors.New("masque: the listener reconciliation must be repeated")
+
+// retry marks the pass in progress as one to repeat after a backoff. rec must
+// be held.
+func (l *Listener) retry() { l.failed = true }
 
 // reconcile makes one pass: it resolves the EdgeService, creates the
 // attachment when it is missing, binds the sockets to the programmed
 // attachment and reports its Ready condition.
-func (l *Listener) reconcile(ctx context.Context) {
+func (l *Listener) reconcile(ctx context.Context) error {
 	l.rec.Lock()
 	defer l.rec.Unlock()
+	l.failed = false
+	l.reconcileLocked(ctx)
+	if l.failed {
+		return errListenerRetry
+	}
+	return nil
+}
+
+func (l *Listener) reconcileLocked(ctx context.Context) {
 	if l.closing {
 		return
 	}
@@ -275,6 +306,7 @@ func (l *Listener) reconcile(ctx context.Context) {
 		return
 	case err != nil:
 		l.log.Debug("listener attachment not read", "attachment", name, "error", err)
+		l.retry()
 		return
 	}
 	if err := l.verify(&att); err != nil {
@@ -327,6 +359,7 @@ func (l *Listener) reconcile(ctx context.Context) {
 	if err := l.bind(ctx, &att, addr); err != nil {
 		l.log.Error("listener sockets not bound", "attachment", name, "error", err)
 		_ = l.a.setReady(ctx, &att, false, "DataPlaneFailed", err.Error())
+		l.retry()
 		return
 	}
 	if !l.a.Ready() {
@@ -336,6 +369,9 @@ func (l *Listener) reconcile(ctx context.Context) {
 	if l.cfg.Prepare != nil {
 		if err := l.cfg.Prepare(ctx); err != nil {
 			_ = l.a.setReady(ctx, &att, false, "EndpointsNotReady", err.Error())
+			// The endpoint controller wakes the listener when it is ready;
+			// the retry covers a pass whose wakeup nothing sent.
+			l.retry()
 			return
 		}
 	}
@@ -344,6 +380,7 @@ func (l *Listener) reconcile(ctx context.Context) {
 	}
 	if err := l.a.setReady(ctx, &att, true, "Serving", "the provider is serving the public listener"); err != nil {
 		l.log.Warn("could not report the listener attachment Ready", "attachment", name, "error", err)
+		l.retry()
 	}
 }
 
@@ -358,6 +395,7 @@ func (l *Listener) resolveService(ctx context.Context) bool {
 	case apierrors.IsNotFound(err):
 	case err != nil:
 		l.log.Debug("listener EdgeService not read", "error", err)
+		l.retry()
 		return l.svcUID != ""
 	default:
 		uid = string(svc.UID)
@@ -372,6 +410,7 @@ func (l *Listener) resolveService(ctx context.Context) bool {
 	l.svcUID, l.attUID, l.refusal = uid, "", ""
 	if err := l.deleteStale(ctx); err != nil {
 		l.log.Warn("could not delete listener attachments of an earlier EdgeService", "error", err)
+		l.retry()
 	}
 	if uid == "" {
 		l.log.Warn("listener EdgeService not found")
@@ -436,6 +475,7 @@ func (l *Listener) request(ctx context.Context, name string) {
 	created, err := provider.CreateAttachment(ctx, l.a.cfg.Client, att)
 	if err != nil {
 		l.log.Warn("listener attachment not created", "attachment", name, "error", err)
+		l.retry()
 		return
 	}
 	l.attUID = created.UID
@@ -478,7 +518,7 @@ func (l *Listener) bind(ctx context.Context, att *galacticv1alpha1.EdgeAttachmen
 	if err != nil {
 		return err
 	}
-	b = &boundSockets{key: key, pc: pc, done: make(chan struct{}), stopped: l.cfg.Invalidate}
+	b = &boundSockets{key: key, pc: pc, done: make(chan struct{}), stopped: l.stoppedServing}
 	if ln != nil {
 		b.ln = &trackingListener{Listener: ln, conns: map[*trackedConn]struct{}{}}
 	}
@@ -501,9 +541,21 @@ func (l *Listener) bind(ctx context.Context, att *galacticv1alpha1.EdgeAttachmen
 	l.mu.Lock()
 	l.bound = b
 	l.mu.Unlock()
+	if l.cfg.Bound != nil {
+		l.cfg.Bound()
+	}
 	l.log.Info("serving listener", "vrf", vrf, "address", address, "udpPort", l.cfg.UDPPort,
 		"tcpPort", l.cfg.TCPPort)
 	return nil
+}
+
+// stoppedServing runs when a binding's serve loops end: the listener
+// invalidates the endpoints' preparation, if it asked to, and looks again.
+func (l *Listener) stoppedServing() {
+	if l.cfg.Invalidate != nil {
+		l.cfg.Invalidate()
+	}
+	l.poke()
 }
 
 // unbind closes the listener's sockets, if any.

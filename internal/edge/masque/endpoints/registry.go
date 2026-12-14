@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -20,10 +21,25 @@ import (
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/connectip"
+	"go.datum.net/galactic/internal/edge/masque/wake"
 )
 
 const CertificateRevisionAnnotation = "masque.galactic.datumapis.com/certificate-revision"
+
+// MaxStaleness is how long a registration serves without a check that
+// confirms it. Without watches that is the time since the last
+// synchronization pass reached it. With watches, a pass confirms what it read
+// for as long as every watch stays established, and a change the watches
+// reported but no pass has confirmed is served for at most MaxStaleness. A
+// watch that goes down stops confirmation at once.
 const MaxStaleness = 10 * time.Second
+
+// Liveness reports whether the watches that wake a registry's controller are
+// established. Gen changes whenever one restarts from the current state.
+type Liveness interface {
+	Live() bool
+	Gen() uint64
+}
 
 type entry struct {
 	ref         galacticv1alpha1.MASQUEEndpointReference
@@ -31,9 +47,11 @@ type entry struct {
 	certificate *tls.Certificate
 	expires     time.Time
 	checked     time.Time
-	ctx         context.Context
-	cancel      context.CancelFunc
-	requests    sync.WaitGroup
+	// gen is the watches' run the confirming pass began in.
+	gen      uint64
+	ctx      context.Context
+	cancel   context.CancelFunc
+	requests sync.WaitGroup
 }
 
 type Registry struct {
@@ -44,10 +62,71 @@ type Registry struct {
 	legacyAuthority   string
 	legacyHostname    string
 	legacyCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
+
+	// watches, when set, replaces the time since a pass reached an entry as
+	// the proof that the entry is current. eventAt is when a watch last
+	// reported a change; both are guarded by mu.
+	watches Liveness
+	eventAt time.Time
+	// changed wakes RunExpiry when an entry may have become invalid sooner
+	// than it was going to. onChange, when set, runs whenever RunExpiry
+	// removes an entry, so what depends on the registry can look again.
+	changed  *wake.Trigger
+	onChange atomic.Pointer[func()]
 }
 
+// SetOnChange sets what runs whenever RunExpiry removes an entry. It may be
+// called while RunExpiry runs.
+func (registry *Registry) SetOnChange(f func()) { registry.onChange.Store(&f) }
+
 func NewRegistry() *Registry {
-	return &Registry{entries: map[string]*entry{}, now: time.Now}
+	return &Registry{entries: map[string]*entry{}, now: time.Now, changed: wake.NewTrigger()}
+}
+
+// UseWatches makes liveness the proof that an entry is current, as the
+// documentation of MaxStaleness describes. Call it before the registry
+// serves.
+func (registry *Registry) UseWatches(liveness Liveness) {
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	registry.watches = liveness
+}
+
+// Noted records that a watch reported a change now. A registration that a
+// pass does not confirm within MaxStaleness of it stops being served.
+func (registry *Registry) Noted() {
+	registry.mu.Lock()
+	registry.eventAt = registry.now()
+	registry.mu.Unlock()
+	registry.changed.Fire()
+}
+
+// Wake makes RunExpiry look at the entries again, as after a watch went
+// down.
+func (registry *Registry) Wake() { registry.changed.Fire() }
+
+// Gen is the run of the watches a pass that starts now is in, or zero
+// without watches.
+func (registry *Registry) Gen() uint64 {
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	if registry.watches == nil {
+		return 0
+	}
+	return registry.watches.Gen()
+}
+
+// confirmed reports whether a check that began at at, in the watches' run
+// gen, still vouches for what it read. registry.mu must be held.
+func (registry *Registry) confirmed(at time.Time, gen uint64) bool {
+	now := registry.now()
+	if registry.watches == nil {
+		return now.Sub(at) < MaxStaleness
+	}
+	if !registry.watches.Live() || gen != registry.watches.Gen() {
+		return false
+	}
+	return !at.Before(registry.eventAt) || now.Sub(registry.eventAt) < MaxStaleness
 }
 
 // NewRegistryWithLegacy also serves one legacy authority with the file
@@ -132,6 +211,13 @@ func certificate(spec galacticv1alpha1.MASQUEEndpointSpec, secret *corev1.Secret
 }
 
 func (registry *Registry) Apply(endpoint *galacticv1alpha1.MASQUEEndpoint, secret *corev1.Secret) error {
+	return registry.ApplyAt(endpoint, secret, registry.now(), registry.Gen())
+}
+
+// ApplyAt is Apply for a check that began at at, in the watches' run gen:
+// the registration is current only as far as that check can vouch for it.
+func (registry *Registry) ApplyAt(endpoint *galacticv1alpha1.MASQUEEndpoint, secret *corev1.Secret,
+	at time.Time, gen uint64) error {
 	spec := endpoint.Spec
 	if spec.Hostname == registry.legacyHostname {
 		return errors.New("hostname is reserved for the configured legacy authority")
@@ -165,8 +251,9 @@ func (registry *Registry) Apply(endpoint *galacticv1alpha1.MASQUEEndpoint, secre
 		return errors.New("hostname already registered")
 	}
 	if previous != nil && previous.spec == spec {
-		previous.checked = registry.now()
+		previous.checked, previous.gen = at, gen
 		registry.mu.Unlock()
+		registry.changed.Fire()
 		return nil
 	}
 	if previous != nil {
@@ -181,7 +268,8 @@ func (registry *Registry) Apply(endpoint *galacticv1alpha1.MASQUEEndpoint, secre
 	defer registry.mu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
 	registry.entries[spec.Hostname] = &entry{ref: ref, spec: spec, certificate: pair, expires: pair.Leaf.NotAfter,
-		checked: registry.now(), ctx: ctx, cancel: cancel}
+		checked: at, gen: gen, ctx: ctx, cancel: cancel}
+	registry.changed.Fire()
 	return nil
 }
 
@@ -236,8 +324,33 @@ func (registry *Registry) Current(hostname string) (galacticv1alpha1.MASQUEEndpo
 	return galacticv1alpha1.MASQUEEndpointSpec{}, false
 }
 
+// valid reports whether current may serve now. registry.mu must be held.
 func (registry *Registry) valid(current *entry) bool {
-	return current != nil && registry.now().Before(current.expires) && registry.now().Sub(current.checked) < MaxStaleness
+	return current != nil && registry.now().Before(current.expires) && registry.confirmed(current.checked, current.gen)
+}
+
+// nextInvalid returns when the first entry that is valid now stops being, if
+// nothing is reported before then: a certificate's expiry, or MaxStaleness
+// after the last change the watches reported, for an entry no pass confirmed
+// since. It is the zero time without entries or when an entry is invalid
+// already. registry.mu must be held.
+func (registry *Registry) nextInvalid() time.Time {
+	var next time.Time
+	soonest := func(at time.Time) {
+		if next.IsZero() || at.Before(next) {
+			next = at
+		}
+	}
+	for _, current := range registry.entries {
+		soonest(current.expires)
+		switch {
+		case registry.watches == nil:
+			soonest(current.checked.Add(MaxStaleness))
+		case current.checked.Before(registry.eventAt):
+			soonest(registry.eventAt.Add(MaxStaleness))
+		}
+	}
+	return next
 }
 
 func (registry *Registry) Applied(spec galacticv1alpha1.MASQUEEndpointSpec) bool {
@@ -290,7 +403,10 @@ func (registry *Registry) Resolve(request *http.Request) (context.Context, func(
 	return ctx, func() { stop(); cancel(); current.requests.Done() }, nil
 }
 
-func (registry *Registry) Expire() {
+func (registry *Registry) Expire() { registry.expire() }
+
+// expire removes the invalid entries and reports whether there were any.
+func (registry *Registry) expire() bool {
 	registry.mutation.Lock()
 	defer registry.mutation.Unlock()
 	registry.mu.Lock()
@@ -304,17 +420,36 @@ func (registry *Registry) Expire() {
 	for _, hostname := range expired {
 		registry.remove(hostname)
 	}
+	return len(expired) > 0
 }
 
+// RunExpiry removes the entries that stop being valid, and so ends their
+// requests, until ctx ends. It wakes when an entry or a watch changes, and
+// at the time the next entry stops being valid.
 func (registry *Registry) RunExpiry(ctx context.Context) {
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
 	for {
+		if registry.expire() {
+			if f := registry.onChange.Load(); f != nil && *f != nil {
+				(*f)()
+			}
+		}
+		registry.mu.Lock()
+		next := registry.nextInvalid()
+		registry.mu.Unlock()
+		var deadline <-chan time.Time
+		var timer *time.Timer
+		if !next.IsZero() {
+			timer = time.NewTimer(next.Sub(registry.now()))
+			deadline = timer.C
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			registry.Expire()
+		case <-registry.changed.C():
+		case <-deadline:
+		}
+		if timer != nil {
+			timer.Stop()
 		}
 	}
 }

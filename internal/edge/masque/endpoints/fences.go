@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -14,26 +13,36 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/masque/wake"
 )
 
 type FenceController struct {
 	Client              client.Client
 	Namespace, Provider string
+	// Retry is the wait before a failed pass is retried. Zero means
+	// wake.DefaultBackoff.
+	Retry wake.Backoff
 }
 
+// Run writes the fences when a watch of the endpoints or of the fences
+// reports a change, and again after a pass that failed has waited out its
+// backoff. It does not poll.
 func (controller *FenceController) Run(ctx context.Context) {
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-	for {
-		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		_ = controller.Sync(callCtx)
-		cancel()
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
+	watcher, ok := controller.Client.(client.WithWatch)
+	if !ok {
+		panic("endpoints: FenceController.Client cannot watch")
 	}
+	trigger := wake.NewTrigger()
+	in := client.InNamespace(controller.Namespace)
+	wake.NewSet(watcher, trigger.Fire,
+		&wake.Watch{List: &galacticv1alpha1.MASQUEEndpointList{}, Options: []client.ListOption{in}, IgnoreStatus: true},
+		&wake.Watch{List: &corev1.ConfigMapList{}, Options: []client.ListOption{in, client.HasLabels{FenceLabel}}},
+	).Start(ctx)
+	(&wake.Loop{Trigger: trigger, Backoff: controller.Retry, Pass: func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, syncTimeout)
+		defer cancel()
+		return controller.Sync(ctx)
+	}}).Run(ctx)
 }
 
 func (controller *FenceController) Sync(ctx context.Context) error {

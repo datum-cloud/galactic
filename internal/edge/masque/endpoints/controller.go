@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/masque/wake"
 )
 
 const FenceLabel = "masque.galactic.datumapis.com/endpoint-fence"
@@ -36,6 +37,12 @@ type Fence struct {
 	Removed         bool                                `json:"removed"`
 }
 
+// HeartbeatInterval is how often an applied endpoint's acknowledgment is
+// renewed while nothing else changes. The readiness consumers of an endpoint
+// accept an acknowledgment at most ten seconds old, so this renews it twice
+// within that.
+const HeartbeatInterval = 5 * time.Second
+
 type Controller struct {
 	syncOnce                    sync.Once
 	syncGate                    chan struct{}
@@ -48,6 +55,27 @@ type Controller struct {
 	// CertificateNamespace is the namespace the endpoints' certificate
 	// Secrets are read from. Empty means Namespace, the endpoints' own.
 	CertificateNamespace string
+	// Changed, when set, runs after every pass and whenever the registry
+	// drops an entry or a watch changes state, so that what publishes the
+	// controller's Prepared state can look at it again.
+	Changed func()
+	// Retry is the wait before a failed pass is retried. Zero means
+	// wake.DefaultBackoff.
+	Retry wake.Backoff
+
+	// wakeup runs a pass; Run waits on it and Poke fires it.
+	wakeOnce sync.Once
+	wakeup   *wake.Trigger
+	// awaiting is set by a pass that left an enabled endpoint unserved only
+	// because its fence or certificate Secret did not exist yet. The
+	// provider cannot list or watch either, so Run repeats such a pass by
+	// backoff. Sync sets it while it holds syncGate.
+	awaiting atomic.Bool
+
+	// passAt and passGen are when and in which run of the watches the
+	// current pass began. Sync holds syncGate while it sets and reads them.
+	passAt  time.Time
+	passGen uint64
 }
 
 type endpointVersion struct {
@@ -57,9 +85,32 @@ type endpointVersion struct {
 }
 
 type preparation struct {
-	epoch     uint64
+	epoch uint64
+	// checked is when the pass that made the preparation began, and gen the
+	// run of the watches it began in.
 	checked   time.Time
+	gen       uint64
 	endpoints map[string]endpointVersion
+}
+
+// fresh reports whether p is still vouched for: without watches, it is
+// younger than MaxStaleness; with them, every watch is established and
+// unchanged since the pass, and no change they reported has waited
+// MaxStaleness for a pass.
+func (controller *Controller) fresh(p *preparation) bool {
+	registry := controller.Registry
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	if registry.watches == nil {
+		return time.Since(p.checked) < MaxStaleness
+	}
+	return registry.confirmed(p.checked, p.gen)
+}
+
+func (controller *Controller) changed() {
+	if controller.Changed != nil {
+		controller.Changed()
+	}
 }
 
 func SameIdentity(first, second galacticv1alpha1.MASQUEEndpointSpec) bool {
@@ -96,8 +147,12 @@ func (controller *Controller) Sync(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	defer controller.changed()
+	controller.awaiting.Store(false)
+	controller.passAt, controller.passGen = controller.Registry.now(), controller.Registry.Gen()
 	previous := controller.prepared.Load()
-	prepared := &preparation{epoch: controller.transportEpoch.Load(), endpoints: map[string]endpointVersion{}}
+	prepared := &preparation{epoch: controller.transportEpoch.Load(), gen: controller.passGen,
+		endpoints: map[string]endpointVersion{}}
 	ready := controller.Ready == nil || controller.Ready()
 	completed := false
 	defer func() {
@@ -170,6 +225,9 @@ func (controller *Controller) Sync(ctx context.Context) error {
 	if ready && len(failures) == 0 && prepared.epoch == controller.transportEpoch.Load() &&
 		(controller.Ready == nil || controller.Ready()) {
 		prepared.checked = time.Now()
+		if controller.Registry.watches != nil {
+			prepared.checked = controller.passAt
+		}
 		controller.prepared.Store(prepared)
 		completed = true
 	} else if len(failures) > 0 {
@@ -218,8 +276,23 @@ func (controller *Controller) syncEndpoint(ctx context.Context, endpoint *galact
 	} else if applyErr = controller.activate(ctx, endpoint); abandoned(applyErr) {
 		return applyErr, nil, true
 	}
+	if applyErr != nil && spec.Enabled && endpoint.DeletionTimestamp.IsZero() && waitsForDependency(applyErr) {
+		controller.awaiting.Store(true)
+	}
 	return applyErr, controller.report(ctx, endpoint, applyErr), false
 }
+
+// waitsForDependency reports whether err says the endpoint's fence or
+// certificate Secret does not exist yet, or that its fence has not accepted
+// the endpoint's revision yet: states that end when another process writes
+// the object, not when the endpoint changes.
+func waitsForDependency(err error) bool {
+	return apierrors.IsNotFound(err) || errors.Is(err, RefusalError(errNotAccepted))
+}
+
+// errNotAccepted is the refusal of an endpoint whose fence is at another
+// revision.
+const errNotAccepted = "endpoint revision not accepted"
 
 // keeps reports whether a synchronization pass that failed should leave the
 // previous preparation in place. It does when the pass failed only on API
@@ -251,12 +324,29 @@ func (controller *Controller) keeps(ctx context.Context, previous *preparation, 
 func (controller *Controller) Invalidate() {
 	controller.transportEpoch.Add(1)
 	controller.prepared.Store(nil)
+	// The preparation of the new epoch needs a pass of its own.
+	controller.Poke()
 }
+
+// trigger returns the trigger Run waits on.
+func (controller *Controller) trigger() *wake.Trigger {
+	controller.wakeOnce.Do(func() { controller.wakeup = wake.NewTrigger() })
+	return controller.wakeup
+}
+
+// Poke runs a pass. Call it when something a pass reads and no watch
+// reports changes: the provider becoming Ready, the listener binding, the
+// transport epoch.
+func (controller *Controller) Poke() { controller.trigger().Fire() }
+
+// errAwaiting is the error of a pass that must be repeated by backoff
+// because an endpoint waits on an object the provider has no watch for.
+var errAwaiting = errors.New("endpoints: an endpoint waits for its fence or certificate")
 
 func (controller *Controller) Prepared() bool {
 	prepared := controller.prepared.Load()
 	if prepared == nil || prepared.epoch != controller.transportEpoch.Load() ||
-		time.Since(prepared.checked) >= MaxStaleness || controller.Ready != nil && !controller.Ready() {
+		!controller.fresh(prepared) || controller.Ready != nil && !controller.Ready() {
 		return false
 	}
 	for _, version := range prepared.endpoints {
@@ -296,7 +386,7 @@ func transient(err error) bool {
 func (controller *Controller) Prepare(ctx context.Context) error {
 	prepared := controller.prepared.Load()
 	if prepared == nil || prepared.epoch != controller.transportEpoch.Load() ||
-		time.Since(prepared.checked) >= MaxStaleness || controller.Ready != nil && !controller.Ready() {
+		!controller.fresh(prepared) || controller.Ready != nil && !controller.Ready() {
 		return errors.New("endpoint synchronization for the current transport is pending")
 	}
 	var list galacticv1alpha1.MASQUEEndpointList
@@ -364,7 +454,7 @@ func (controller *Controller) activate(ctx context.Context, endpoint *galacticv1
 	key := client.ObjectKey{Namespace: controller.certificateNamespace(), Name: spec.CertificateRef.Name}
 	err := controller.Client.Get(ctx, key, &secret)
 	if err == nil {
-		err = controller.Registry.Apply(endpoint, &secret)
+		err = controller.Registry.ApplyAt(endpoint, &secret, controller.passAt, controller.passGen)
 	}
 	if err == nil {
 		return nil
@@ -384,7 +474,7 @@ func (controller *Controller) activate(ctx context.Context, endpoint *galacticv1
 	if previousErr := controller.Client.Get(ctx, key, &previous); previousErr == nil {
 		old := endpoint.DeepCopy()
 		old.Spec = current
-		_ = controller.Registry.Apply(old, &previous)
+		_ = controller.Registry.ApplyAt(old, &previous, controller.passAt, controller.passGen)
 	} else if apierrors.IsNotFound(previousErr) {
 		controller.Registry.Remove(spec.Hostname)
 	}
@@ -464,18 +554,85 @@ func (controller *Controller) report(
 	})
 }
 
+// syncTimeout bounds one synchronization pass.
+const syncTimeout = 3 * time.Second
+
+// Run synchronizes when a watch of the endpoints reports a change, when
+// Poke is called, and again after a pass that failed, or that left an endpoint
+// waiting for its fence or Secret, has waited out its backoff. It does not
+// poll. The provider may not list or watch Secrets or ConfigMaps, so what it
+// reads of them it reads by name, and the pass that finds one missing repeats
+// by backoff. While the endpoint watch is down the registry confirms nothing,
+// so its entries stop being served within MaxStaleness.
 func (controller *Controller) Run(ctx context.Context) {
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
+	watcher, ok := controller.Client.(client.WithWatch)
+	if !ok {
+		panic("endpoints: Controller.Client cannot watch")
+	}
+	trigger := controller.trigger()
+	set := wake.NewSet(watcher, func() {
+		controller.Registry.Noted()
+		trigger.Fire()
+	}, controller.watches()...)
+	set.Changed = func() {
+		controller.Registry.Wake()
+		controller.changed()
+	}
+	controller.Registry.UseWatches(set)
+	controller.Registry.SetOnChange(controller.changed)
+	set.Start(ctx)
+	go controller.heartbeats(ctx)
+	(&wake.Loop{Trigger: trigger, Backoff: controller.Retry, Pass: func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, syncTimeout)
+		defer cancel()
+		if err := controller.Sync(ctx); err != nil {
+			return err
+		}
+		if controller.awaiting.Load() {
+			return errAwaiting
+		}
+		return nil
+	}}).Run(ctx)
+}
+
+// watches are the objects whose changes a pass reads: the endpoints only.
+func (controller *Controller) watches() []*wake.Watch {
+	return []*wake.Watch{{List: &galacticv1alpha1.MASQUEEndpointList{},
+		Options: []client.ListOption{client.InNamespace(controller.Namespace)}, IgnoreStatus: true}}
+}
+
+// heartbeats renews the acknowledgments of the applied endpoints every
+// HeartbeatInterval, as the readiness consumers of an endpoint require. It
+// only renews what the last pass confirmed: it checks nothing itself.
+func (controller *Controller) heartbeats(ctx context.Context) {
+	t := time.NewTicker(HeartbeatInterval)
+	defer t.Stop()
 	for {
-		callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		_ = controller.Sync(callCtx)
-		cancel()
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-t.C:
+			cctx, cancel := context.WithTimeout(ctx, syncTimeout)
+			controller.Heartbeat(cctx)
+			cancel()
 		}
+	}
+}
+
+// Heartbeat renews the acknowledgment of every endpoint the last pass
+// confirmed and the registry still serves.
+func (controller *Controller) Heartbeat(ctx context.Context) {
+	prepared := controller.prepared.Load()
+	if prepared == nil {
+		return
+	}
+	for name, version := range prepared.endpoints {
+		if version.deleting || !version.spec.Enabled || !controller.Registry.Applied(version.spec) {
+			continue
+		}
+		endpoint := &galacticv1alpha1.MASQUEEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: controller.Namespace,
+			Name: name, UID: version.uid}, Spec: version.spec}
+		_ = controller.report(ctx, endpoint, nil)
 	}
 }
 
@@ -522,7 +679,7 @@ func acceptedFence(ctx context.Context, reader client.Reader, endpoint *galactic
 	}
 	if fence.Removed != !endpoint.DeletionTimestamp.IsZero() || fence.Name != endpoint.Name ||
 		fence.ObjectUID != string(endpoint.UID) || fence.Spec != endpoint.Spec {
-		return RefusalError("endpoint revision not accepted")
+		return RefusalError(errNotAccepted)
 	}
 	return nil
 }

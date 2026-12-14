@@ -1,0 +1,463 @@
+package endpoints
+
+import (
+	"context"
+	"crypto/tls"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/util/retry"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/masque/wake"
+)
+
+// An hour of backoff means a pass that runs again within the test ran on an
+// event, not on a retry.
+var neverRetry = wake.Backoff{Min: time.Hour, Max: time.Hour}
+
+const within = 10 * time.Second
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func consistently(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if !cond() {
+			t.Fatalf("%s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// stream is a watch the test can end with an error.
+type stream struct {
+	mu     sync.Mutex
+	closed bool
+	events chan watch.Event
+	inner  watch.Interface
+}
+
+func newStream(inner watch.Interface) *stream {
+	s := &stream{events: make(chan watch.Event, 100), inner: inner}
+	go func() {
+		for ev := range inner.ResultChan() {
+			if !s.send(ev) {
+				return
+			}
+		}
+		s.Stop()
+	}()
+	return s
+}
+
+func (s *stream) send(ev watch.Event) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.events <- ev
+	return true
+}
+
+func (s *stream) ResultChan() <-chan watch.Event { return s.events }
+
+func (s *stream) Stop() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
+		s.closed = true
+		close(s.events)
+		s.inner.Stop()
+	}
+}
+
+// brokenWatches lets a test end the controller's watches with an error and
+// have the API refuse new ones.
+type brokenWatches struct {
+	mu      sync.Mutex
+	streams []*stream
+	down    bool
+}
+
+func (b *brokenWatches) wrap(c client.WithWatch) client.WithWatch {
+	return interceptor.NewClient(c, interceptor.Funcs{Watch: func(ctx context.Context, c client.WithWatch,
+		list client.ObjectList, opts ...client.ListOption) (watch.Interface, error) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.down {
+			return nil, apierrors.NewServiceUnavailable("watch refused")
+		}
+		inner, err := c.Watch(ctx, list, opts...)
+		if err != nil {
+			return nil, err
+		}
+		s := newStream(inner)
+		b.streams = append(b.streams, s)
+		return s, nil
+	}})
+}
+
+func (b *brokenWatches) breakAll() {
+	b.mu.Lock()
+	b.down = true
+	streams := b.streams
+	b.mu.Unlock()
+	for _, s := range streams {
+		s.send(watch.Event{Type: watch.Error, Object: &metav1.Status{Status: metav1.StatusFailure, Message: "watch broke"}})
+	}
+}
+
+func (b *brokenWatches) restore() {
+	b.mu.Lock()
+	b.down = false
+	b.mu.Unlock()
+}
+
+// runController runs the controller's watch loop on a cell client the test
+// can break, with a retry too long to matter.
+func runController(t *testing.T, objects ...client.Object) (*Controller, *brokenWatches) {
+	t.Helper()
+	return runControllerNotifying(t, nil, objects...)
+}
+
+// runControllerNotifying is runController with the controller's Changed hook.
+func runControllerNotifying(t *testing.T, changed func(), objects ...client.Object) (*Controller, *brokenWatches) {
+	t.Helper()
+	return runControllerWith(t, neverRetry, nil, changed, objects...)
+}
+
+// runControllerWith is runController with the backoff of a pass that waits
+// for another process, and a hook that sets the controller up before it runs.
+func runControllerWith(t *testing.T, backoff wake.Backoff, setup func(*Controller), changed func(),
+	objects ...client.Object) (*Controller, *brokenWatches) {
+	t.Helper()
+	controller := testController(t, objects...)
+	controller.Changed = changed
+	broken := &brokenWatches{}
+	controller.Client = broken.wrap(controller.Client.(client.WithWatch))
+	controller.Retry = backoff
+	if setup != nil {
+		setup(controller)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go controller.Run(ctx)
+	go controller.Registry.RunExpiry(ctx)
+	return controller, broken
+}
+
+func runFences(t *testing.T, controller *Controller) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go (&FenceController{Client: controller.Client, Namespace: controller.Namespace, Provider: controller.Provider,
+		Retry: neverRetry}).Run(ctx)
+}
+
+func TestEndpointIsServedWithoutWaitingForATick(t *testing.T) {
+	controller, _ := runControllerWith(t, waiting, nil, nil)
+	runFences(t, controller)
+	endpoint, secret := testEndpoint(t, "added", time.Now().Add(time.Hour))
+	ctx := context.Background()
+	if err := controller.Client.Create(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := controller.Client.Create(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the endpoint to be served", func() bool { return controller.Registry.Applied(endpoint.Spec) })
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("the endpoint took %v to be served; the loops no longer poll", elapsed)
+	}
+	eventually(t, "the listener to be prepared", controller.Prepared)
+	eventually(t, "the acknowledgment", func() bool {
+		var observed galacticv1alpha1.MASQUEEndpoint
+		return controller.Client.Get(ctx, client.ObjectKeyFromObject(endpoint), &observed) == nil &&
+			len(observed.Status.Instances) == 1 && observed.Status.Instances[0].State == stateApplied
+	})
+}
+
+// waiting is the backoff of a pass that waits for an object another process
+// writes. Its first retry is well under the two seconds the old poll took.
+var waiting = wake.Backoff{Min: 50 * time.Millisecond, Max: 200 * time.Millisecond}
+
+// TestFenceCreatedAfterEndpointIsServed covers the ordering race of two
+// processes: the provider sees the endpoint before the authority writes its
+// fence. The provider cannot list or watch ConfigMaps, so the pass that finds
+// the fence missing repeats by backoff, and nothing runs while the fence is
+// absent but those retries.
+func TestFenceCreatedAfterEndpointIsServed(t *testing.T) {
+	controller, _ := runControllerWith(t, waiting, nil, nil)
+	endpoint, secret := testEndpoint(t, "late", time.Now().Add(time.Hour))
+	ctx := context.Background()
+	if err := controller.Client.Create(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Client.Create(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	consistently(t, "an endpoint without a fence was served", func() bool {
+		return !controller.Registry.Applied(endpoint.Spec)
+	})
+	if err := (&FenceController{Client: controller.Client, Namespace: testNamespace, Provider: testProvider}).
+		Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	eventually(t, "the endpoint to be served once its fence exists",
+		func() bool { return controller.Registry.Applied(endpoint.Spec) })
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("the endpoint took %v to be served after its fence", elapsed)
+	}
+}
+
+func TestCertificateSecretCreatedAfterEndpointIsServed(t *testing.T) {
+	controller, _ := runControllerWith(t, waiting, nil, nil)
+	runFences(t, controller)
+	endpoint, secret := testEndpoint(t, "early", time.Now().Add(time.Hour))
+	ctx := context.Background()
+	if err := controller.Client.Create(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	consistently(t, "an endpoint without its Secret was served", func() bool {
+		return !controller.Registry.Applied(endpoint.Spec)
+	})
+	if err := controller.Client.Create(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	eventually(t, "the endpoint to be served once its Secret exists",
+		func() bool { return controller.Registry.Applied(endpoint.Spec) })
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("the endpoint took %v to be served after its Secret", elapsed)
+	}
+}
+
+// TestRetriesStopOnceNothingWaits shows the backoff is not a poll: with the
+// fence and Secret in place the controller passes only on events.
+func TestRetriesStopOnceNothingWaits(t *testing.T) {
+	passes := make(chan struct{}, 1000)
+	controller, _ := runControllerWith(t, waiting, nil, func() {
+		select {
+		case passes <- struct{}{}:
+		default:
+		}
+	})
+	runFences(t, controller)
+	endpoint, secret := testEndpoint(t, "settled", time.Now().Add(time.Hour))
+	ctx := context.Background()
+	if err := controller.Client.Create(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Client.Create(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the endpoint to be served", func() bool { return controller.Registry.Applied(endpoint.Spec) })
+	time.Sleep(100 * time.Millisecond)
+	for len(passes) > 0 {
+		<-passes
+	}
+	time.Sleep(time.Second)
+	if n := len(passes); n != 0 {
+		t.Fatalf("%d passes ran in a second with nothing changing and nothing waiting", n)
+	}
+}
+
+// TestInvalidateRepreparesTheTransport: a new transport epoch needs a
+// preparation of its own, and nothing but Invalidate says so.
+func TestInvalidateRepreparesTheTransport(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "epoch", time.Now().Add(time.Hour))
+	controller, _ := runController(t, endpoint, secret)
+	runFences(t, controller)
+	eventually(t, "the listener to be prepared", controller.Prepared)
+	controller.Invalidate()
+	if controller.Prepared() {
+		t.Fatal("the listener stayed prepared across a new transport epoch")
+	}
+	eventually(t, "the listener to be prepared again", controller.Prepared)
+}
+
+// TestReadyFlippingLateIsPrepared: a pass that runs while the provider is not
+// Ready completes nothing, and nothing watched changes when Ready flips, so
+// the flip itself says so through Poke.
+func TestReadyFlippingLateIsPrepared(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "ready", time.Now().Add(time.Hour))
+	var ready atomic.Bool
+	controller, _ := runControllerWith(t, neverRetry, func(c *Controller) { c.Ready = ready.Load }, nil, endpoint, secret)
+	runFences(t, controller)
+	consistently(t, "the listener was prepared while the provider was not Ready",
+		func() bool { return !controller.Prepared() })
+	ready.Store(true)
+	controller.Poke()
+	eventually(t, "the listener to be prepared once Ready", controller.Prepared)
+}
+
+func TestDisabledEndpointStopsServingOnItsEvent(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "disabled", time.Now().Add(time.Hour))
+	controller, _ := runController(t, endpoint, secret)
+	runFences(t, controller)
+	ctx := context.Background()
+	eventually(t, "the endpoint to be served", func() bool { return controller.Registry.Applied(endpoint.Spec) })
+	// The controller writes the endpoint's status as it serves it, so the
+	// update retries on a conflict.
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current galacticv1alpha1.MASQUEEndpoint
+		if err := controller.Client.Get(ctx, client.ObjectKeyFromObject(endpoint), &current); err != nil {
+			return err
+		}
+		current.Spec.Enabled, current.Spec.Revision = false, 2
+		return controller.Client.Update(ctx, &current)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	eventually(t, "the endpoint to stop being served", func() bool {
+		_, ok := controller.Registry.Current(endpoint.Spec.Hostname)
+		return !ok
+	})
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("the endpoint took %v to stop being served; the controller runs on events only", elapsed)
+	}
+}
+
+// TestStalledWatchFailsClosed breaks the watches the registry's entries rest
+// on. The entries stop being served at once, which is within MaxStaleness,
+// the listener stops being prepared, and a restarted watch re-reads the
+// state before anything serves again.
+func TestStalledWatchFailsClosed(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "stalled", time.Now().Add(time.Hour))
+	changes := make(chan struct{}, 100)
+	controller, broken := runControllerNotifying(t, func() {
+		select {
+		case changes <- struct{}{}:
+		default:
+		}
+	}, endpoint, secret)
+	runFences(t, controller)
+	eventually(t, "the endpoint to be served", func() bool { return controller.Registry.Applied(endpoint.Spec) })
+	eventually(t, "the listener to be prepared", controller.Prepared)
+	for len(changes) > 0 {
+		<-changes
+	}
+	open, release, err := controller.Registry.Resolve(request(endpoint.Spec))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A request's handler ends when its context does, and releases it.
+	ended := make(chan struct{})
+	go func() {
+		<-open.Done()
+		release()
+		close(ended)
+	}()
+
+	broken.breakAll()
+	eventually(t, "the endpoint to stop being served", func() bool { return !controller.Registry.Applied(endpoint.Spec) })
+	if _, err := controller.Registry.GetCertificate(helloFor(endpoint.Spec)); err == nil {
+		t.Fatal("a handshake was served on a dead watch")
+	}
+	if _, _, err := controller.Registry.Resolve(request(endpoint.Spec)); err == nil {
+		t.Fatal("a request was admitted on a dead watch")
+	}
+	if controller.Prepared() {
+		t.Fatal("the listener stayed prepared on a dead watch")
+	}
+	eventually(t, "the entry and its requests to be removed", func() bool {
+		_, ok := controller.Registry.Current(endpoint.Spec.Hostname)
+		return !ok
+	})
+	select {
+	case <-ended:
+	case <-time.After(within):
+		t.Fatal("an open request kept running on a dead watch")
+	}
+	select {
+	case <-changes:
+	case <-time.After(within):
+		t.Fatal("the listener was not told the controller's state changed")
+	}
+
+	broken.restore()
+	eventually(t, "the endpoint to be served again", func() bool { return controller.Registry.Applied(endpoint.Spec) })
+	eventually(t, "the listener to be prepared again", controller.Prepared)
+}
+
+// TestChangeNoPassConfirmedExpires keeps the watches up but lets a change
+// they reported go unconfirmed, as when every pass fails: the entry stops
+// being served MaxStaleness after the change.
+func TestChangeNoPassConfirmedExpires(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "unconfirmed", time.Now().Add(time.Hour))
+	controller := testController(t, endpoint, secret)
+	live := &liveness{live: true, gen: 1}
+	controller.Registry.UseWatches(live)
+	now := time.Now()
+	controller.Registry.now = func() time.Time { return now }
+	ctx := context.Background()
+	if err := syncBoth(ctx, controller); err != nil {
+		t.Fatal(err)
+	}
+	if !controller.Registry.Applied(endpoint.Spec) || !controller.Prepared() {
+		t.Fatal("a confirmed endpoint is not served")
+	}
+	// A quiet hour does not age what the watches keep confirming.
+	now = now.Add(30 * time.Minute)
+	if !controller.Registry.Applied(endpoint.Spec) {
+		t.Fatal("a confirmed endpoint aged without any change")
+	}
+	controller.Registry.Noted()
+	now = now.Add(MaxStaleness - time.Second)
+	if !controller.Registry.Applied(endpoint.Spec) {
+		t.Fatal("an endpoint stopped being served before MaxStaleness")
+	}
+	now = now.Add(time.Second)
+	if controller.Registry.Applied(endpoint.Spec) {
+		t.Fatal("an endpoint with an unconfirmed change was served for MaxStaleness")
+	}
+	// A pass that began after the change confirms it.
+	if err := controller.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !controller.Registry.Applied(endpoint.Spec) {
+		t.Fatal("a pass did not confirm the endpoint")
+	}
+	// A watch that restarted makes every earlier confirmation void.
+	live.mu.Lock()
+	live.gen++
+	live.mu.Unlock()
+	if controller.Registry.Applied(endpoint.Spec) {
+		t.Fatal("an endpoint confirmed before the watches restarted was served")
+	}
+}
+
+func helloFor(spec galacticv1alpha1.MASQUEEndpointSpec) *tls.ClientHelloInfo {
+	return &tls.ClientHelloInfo{ServerName: spec.Hostname}
+}
+
+type liveness struct {
+	mu   sync.Mutex
+	live bool
+	gen  uint64
+}
+
+func (l *liveness) Live() bool  { l.mu.Lock(); defer l.mu.Unlock(); return l.live }
+func (l *liveness) Gen() uint64 { l.mu.Lock(); defer l.mu.Unlock(); return l.gen }

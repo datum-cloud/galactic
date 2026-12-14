@@ -1,6 +1,7 @@
 # The grant authority's permissions, as docs/edge/masque-authority.md lists
 # them. It reads and writes its grant records (Secrets) and allocation
-# ledgers (ConfigMaps) in its own namespace, turns MASQUEAuthorizedKeys into
+# ledgers (ConfigMaps) in its own namespace, watches them and the endpoint
+# fences to know when to act, turns MASQUEAuthorizedKeys into
 # grant records and reports their status, reviews the provider pods'
 # tokens, and lists every EdgeService for its revocation sweep.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -17,7 +18,7 @@ rules:
     verbs: [get, update, patch]
   - apiGroups: [""]
     resources: [secrets, configmaps]
-    verbs: [get, list, create, update]
+    verbs: [get, list, watch, create, update]
   # Removing the grant record of a disabled or deleted authorized key.
   - apiGroups: [""]
     resources: [secrets]
@@ -115,10 +116,10 @@ rules:
     verbs: [get, list, create, update, delete]
   - apiGroups: [galactic.datumapis.com]
     resources: [vpcs]
-    verbs: [get]
+    verbs: [get, list, watch]
   - apiGroups: [galactic.datumapis.com]
     resources: [trafficpolicies]
-    verbs: [get, create, update, delete]
+    verbs: [get, list, watch, create, update, delete]
 ---
 # Reading the EdgeService and VPC an authorization names, in a tenant
 # namespace. Nothing binds it here: an operator binds it to

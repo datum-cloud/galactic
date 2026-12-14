@@ -31,6 +31,7 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	restclient "k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -40,6 +41,7 @@ import (
 	"go.datum.net/galactic/internal/edge/connectip"
 	"go.datum.net/galactic/internal/edge/masque"
 	"go.datum.net/galactic/internal/edge/masque/endpoints"
+	"go.datum.net/galactic/internal/edge/masque/wake"
 	"go.datum.net/galactic/internal/edge/provider"
 	"go.datum.net/galactic/internal/edge/timing"
 )
@@ -122,12 +124,19 @@ func validateConfig(cfg Config) error {
 		return errors.New("legacy server name requires legacy coexistence")
 	case cfg.Client == nil || cfg.Authorizer == nil || !cfg.ManagedEndpoints && cfg.GetCertificate == nil:
 		return errors.New("client, authorizer and certificate source are required")
+	case !canWatch(cfg.Client):
+		return errors.New("the client must be able to watch")
 	case cfg.Listen == "":
 		return errors.New("listen address is required")
 	case cfg.ListenTCP != "" && !connectip.ExtendedConnectEnabled():
 		return connectip.ErrExtendedConnectDisabled
 	}
 	return nil
+}
+
+func canWatch(c client.Client) bool {
+	_, ok := c.(client.WithWatch)
+	return ok
 }
 
 // Run serves until ctx is done or a component fails. It holds the pod's
@@ -159,9 +168,18 @@ func Run(ctx context.Context, cfg Config) error {
 		ID: rand.Text(), Clock: timing.BootClock, Params: timing.Params,
 		Store: provider.InstanceStore{Client: cfg.Client, Namespace: cfg.Pod.Namespace, Duration: timing.Params.Duration},
 	}
+	// The endpoint controller, when there is one, passes again whenever the
+	// instance's Ready changes. It is created after the adapter, and set
+	// before the adapter starts.
+	var pokeEndpoints func()
 	a, err := masque.New(masque.Config{
 		Client: cfg.Client, Provider: cfg.Provider, Pod: cfg.Pod, Authorizer: cfg.Authorizer, Claims: claims,
 		OpenDevice: masque.OpenTUN, Log: log, RetireGrace: cfg.RetireGrace,
+		LeaseChanged: func() {
+			if pokeEndpoints != nil {
+				pokeEndpoints()
+			}
+		},
 	})
 	if err != nil {
 		return err
@@ -187,7 +205,9 @@ func Run(ctx context.Context, cfg Config) error {
 		if lcfg != nil {
 			lcfg.Prepare = endpointController.Prepare
 			lcfg.Invalidate = endpointController.Invalidate
+			lcfg.Bound = endpointController.Poke
 		}
+		pokeEndpoints = endpointController.Poke
 	}
 	srv, err := connectip.NewServer(serverConfig)
 	if err != nil {
@@ -196,6 +216,11 @@ func Run(ctx context.Context, cfg Config) error {
 	t, err := newTransports(srv, a, lcfg)
 	if err != nil {
 		return err
+	}
+	if endpointController != nil && t.l != nil {
+		// The listener is Ready only while the endpoints are prepared, so
+		// it looks again whenever the controller's state changes.
+		endpointController.Changed = t.l.Poke
 	}
 	// Every socket opens before the instance is registered, so a port that
 	// cannot be bound leaves nothing behind in the API. A listener's sockets
@@ -458,8 +483,8 @@ func HealthHandler(ready func() bool) http.Handler {
 }
 
 // NewClient returns an uncached API client for the in-cluster or kubeconfig
-// configuration, able to read and write what the adapter uses.
-func NewClient() (client.Client, error) {
+// configuration, able to read, write and watch what the adapter uses.
+func NewClient() (client.WithWatch, error) {
 	scheme := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{
 		galacticv1alpha1.AddToScheme, cloudv1alpha1.AddToScheme, coordinationv1.AddToScheme, corev1.AddToScheme,
@@ -472,9 +497,18 @@ func NewClient() (client.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Every request gives up well before the next renewal is due.
+	watcher, err := client.NewWithWatch(restclient.CopyConfig(rest), client.Options{Scheme: scheme})
+	if err != nil {
+		return nil, err
+	}
+	// Every request gives up well before the next renewal is due. The
+	// timeout would end every watch too, so they have a client without it.
 	rest.Timeout = 3 * time.Second
-	return client.New(rest, client.Options{Scheme: scheme})
+	c, err := client.New(rest, client.Options{Scheme: scheme})
+	if err != nil {
+		return nil, err
+	}
+	return wake.Watching(c, watcher), nil
 }
 
 // PodFromEnv reads the pod's identity from the downward API variables
