@@ -257,6 +257,10 @@ requests on its own side. A request the client or its grant gets wrong
 alerts nothing. Each alert names the pod; start from its logs as in
 [Diagnose a MASQUE connector](#diagnose-a-masque-connector).
 
+The `masque-authority` alert group fires on the grant authority's
+allocation ledgers, by cell. Its metrics carry no VPC, so find the VPC from
+the keys that report `AllocationFailed` and from `ledger show`.
+
 ### GalacticEdgeMTUExceedsUnderlay
 
 The node's `--mtu` is larger than the largest packet the fabric underlay
@@ -340,6 +344,44 @@ refused HTTP/3 for a growing interval without a probe, counted as
 `mtu_backoff`, which the alert leaves out. Many `limited` refusals with
 admission outcome `probe_limited` mean the probe cap is full of probes over
 paths that do not answer.
+
+### GalacticMasqueLedgerFull
+
+A VPC's allocation ledger in the alert's cell is full, so the authority
+refuses every key or connector of that VPC that needs a new /96. Keys and
+connectors that already have an entry keep working. Find the refused keys:
+
+```sh
+kubectl get masqueauthorizedkeys -n masque-system -o json | jq -r '.items[]
+  | select(any(.status.conditions[]?; .type == "Ready" and .reason == "AllocationFailed"))
+  | "\(.metadata.name) \(.spec.vpcRef.namespace)/\(.spec.vpcRef.name)"'
+```
+
+Then run `masque-authority ledger show --vpc <namespace/name> --cell <cell>`
+for each VPC listed, and follow
+[A key reports AllocationFailed](masque-authority.md#a-key-reports-allocationfailed).
+No entry is ever freed: the only recovery is a new ledger on fresh /80s,
+which renumbers the VPC
+([Ledger limit and recovery](masque-authority.md#ledger-limit-and-recovery)).
+
+### GalacticMasqueLedgerNearlyFull
+
+The fullest ledger in the alert's cell holds at least 90% of its entry
+limit, counting retired entries. The alert names no VPC. List the ledgers
+of the cell by size to find it:
+
+```sh
+kubectl get configmaps -n masque-system -l masque.galactic.datumapis.com/ledger=true -o json \
+  | jq -r '.items[] | .data["ledger.json"] | fromjson
+      | "\(.entries | length) \(.vpc.namespace)/\(.vpc.name) \(.cell)"' | sort -rn
+```
+
+`ledger show` tells entries that still serve a key or connector from
+retired ones and from ones with neither a record nor a key. Look for churn
+that takes entries: keys created anew rather than re-enabled, endpoints
+renamed, or connectors retired and created again. Plan the
+[recovery](masque-authority.md#ledger-limit-and-recovery) before the ledger
+is full.
 
 ### GalacticMasqueMetricsDown
 

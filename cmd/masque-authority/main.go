@@ -8,7 +8,8 @@
 // /metrics on --metrics-listen. The "ledger" and "grant" commands are
 // the operator's internal provisioning path: they create allocation ledgers
 // and connector grants, print a new credential exactly once, and rotate,
-// disable or retire connectors.
+// disable or retire connectors; "ledger show" lists a ledger's entries and
+// writes nothing.
 package main
 
 import (
@@ -17,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/netip"
@@ -24,6 +26,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -244,8 +247,87 @@ func newLedgerCommand(namespace *string) *cobra.Command {
 	f.StringVar(&cell, "cell", "", "Cell name (required)")
 	f.StringVar(&connectors, "connectors", "", "Reserved IPv6 /80 the connector /96s come from (required)")
 	f.StringVar(&pools, "pools", "", "Reserved IPv6 /80 the attachment /120 pools come from (required)")
-	cmd.AddCommand(initCmd)
+	cmd.AddCommand(initCmd, newLedgerShowCommand(namespace))
 	return cmd
+}
+
+func newLedgerShowCommand(namespace *string) *cobra.Command {
+	var vpc, cell, output string
+	cmd := &cobra.Command{
+		Use:   "show",
+		Short: "List the entries of a VPC's allocation ledger in a cell, and what refers to each; writes nothing",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := requireNamespace(*namespace); err != nil {
+				return err
+			}
+			ref, err := parseVPC(vpc)
+			if err != nil {
+				return err
+			}
+			if cell == "" {
+				return errors.New("--cell is required")
+			}
+			if output != "table" && output != "json" {
+				return fmt.Errorf("--output %q is not table or json", output)
+			}
+			c, err := newClient()
+			if err != nil {
+				return err
+			}
+			r, err := authority.Ledgers{Client: c, Namespace: *namespace, Now: time.Now}.Show(cmd.Context(), ref, cell)
+			if err != nil {
+				return err
+			}
+			if output == "json" {
+				return printJSON(cmd, r)
+			}
+			return printLedger(cmd.OutOrStdout(), r)
+		},
+	}
+	f := cmd.Flags()
+	f.StringVar(&vpc, "vpc", "", "VPC as namespace/name (required)")
+	f.StringVar(&cell, "cell", "", "Cell name (required)")
+	f.StringVarP(&output, "output", "o", "table", "Output format: table or json")
+	return cmd
+}
+
+// printLedger writes r as a summary line and a table of its entries. KEYS
+// names each MASQUEAuthorizedKey mapping to an entry, marking a disabled one,
+// or "-" when none does.
+func printLedger(w io.Writer, r *authority.LedgerReport) error {
+	retired := 0
+	for _, e := range r.Entries {
+		if e.Retired {
+			retired++
+		}
+	}
+	if _, err := fmt.Fprintf(w, "%s: VPC %s (%s) in cell %s, %d of %d entries, %d retired\n", r.Name,
+		r.VPC.Selector(), r.VPC.UID, r.Cell, len(r.Entries), r.Limit, retired); err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "CONNECTOR\tPREFIX\tPOOL\tCREATED\tRETIRED\tRECORD\tKEYS"); err != nil {
+		return err
+	}
+	for _, e := range r.Entries {
+		keys := make([]string, 0, len(e.Keys))
+		for _, k := range e.Keys {
+			if k.Enabled {
+				keys = append(keys, k.Name)
+			} else {
+				keys = append(keys, k.Name+" (disabled)")
+			}
+		}
+		if len(keys) == 0 {
+			keys = append(keys, "-")
+		}
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%t\t%t\t%s\n", e.Connector, e.Prefix, e.Pool,
+			e.Created.UTC().Format(time.RFC3339), e.Retired, e.Record, strings.Join(keys, ",")); err != nil {
+			return err
+		}
+	}
+	return tw.Flush()
 }
 
 func newGrantCommand(namespace *string) *cobra.Command {
