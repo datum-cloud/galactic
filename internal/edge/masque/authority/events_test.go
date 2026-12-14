@@ -365,3 +365,41 @@ func TestFailedVPCReadKeepsItsTenantWatch(t *testing.T) {
 		t.Fatal("a sync that failed to read a VPC stopped its tenant watch")
 	}
 }
+
+// TestKeyControllerIsNotLiveWhileOnlyItsStaticWatchIsDown refuses the watch
+// of the keys alone: the tenants' watches are established, yet the controller
+// must not count as live, since a change to a key would go unreported.
+func TestKeyControllerIsNotLiveWhileOnlyItsStaticWatchIsDown(t *testing.T) {
+	e := newKeyEnv(t)
+	e.ctl.Client = interceptor.NewClient(e.c.(client.WithWatch), interceptor.Funcs{
+		Watch: func(ctx context.Context, c client.WithWatch, list client.ObjectList,
+			opts ...client.ListOption) (watch.Interface, error) {
+			if _, keys := list.(*galacticv1alpha1.MASQUEAuthorizedKeyList); keys {
+				return nil, apierrors.NewServiceUnavailable("watch refused")
+			}
+			return c.Watch(ctx, list, opts...)
+		}})
+	runKeys(t, e, wake.Backoff{Min: 20 * time.Millisecond, Max: 20 * time.Millisecond})
+	key := authorizedKey("static-down-key", "eeeeeeee-0000-4000-8000-0000000000a6", publicHex(vectorKey()))
+	e.create(key)
+	// The keys are synced by backoff, which starts the tenant's watches.
+	awaitEvent(t, "the tenant's watches to be established", func() bool {
+		e.ctl.tenantsMu.Lock()
+		defer e.ctl.tenantsMu.Unlock()
+		if len(e.ctl.tenants) == 0 {
+			return false
+		}
+		for _, tenant := range e.ctl.tenants {
+			if !tenant.set.Live() {
+				return false
+			}
+		}
+		return true
+	})
+	if e.ctl.static.Live() {
+		t.Fatal("the refused static watch counts as live")
+	}
+	if e.ctl.live() {
+		t.Fatal("the controller counted as live with its static watch down")
+	}
+}

@@ -89,6 +89,13 @@ checks the named registration certificate reference, exact fingerprint, matching
 key, SAN hostname and validity. Runtime trusts the authorized delivery writer;
 external probes must verify public WebPKI trust and packet reachability.
 
+Before the provider image that watches rolls out, any Role you render yourself
+that grants only `get` on the TLS Secrets, or only `get` on the listener's
+`EdgeService`, must gain `list` and `watch` on the same Secrets and the same
+`EdgeService`. Until it does, a Secret the provider cannot watch leaves every
+endpoint unserved, and an `EdgeService` it cannot watch leaves the listener
+adapter on backoff checks.
+
 The base provider Role cannot read any Secrets or ConfigMaps. Give the
 certificates a namespace of their own that holds nothing else, set the
 provider's `--certificate-namespace` to it, and grant the provider `get`,
@@ -155,7 +162,7 @@ live route/VRF correctness or certify a particular staging client's continuity.
 
 ### Activation, readiness and revocation
 
-The runtime watches `MASQUEEndpoint` objects, and each TLS Secret they name by that Secret's name, and acts on each change as it arrives; it does not poll. It reads a Secret and a fence by name, since the provider may not list or watch Secrets or ConfigMaps as a whole. A Secret that is created, updated in place or deleted runs a pass, so a served endpoint whose Secret is deleted stops serving on that event, and an endpoint whose Secret does not exist yet or does not match its certificate revision is served when the Secret does. The grant authority's fence controller records the revision a fence accepts in the endpoint's `masque.galactic.datumapis.com/fence-revision` annotation, and the endpoint watch reports that change, so a fence written after its endpoint, or at a new revision, is picked up on an event. The runtime also runs a pass when the provider becomes Ready, when the listener binds or stops, and when the transport epoch changes. A broken watch stops serving what rests on it at once, which is within the staleness bound: the endpoint watch takes every endpoint down, and a Secret's watch only the endpoints whose certificate came from that Secret. Serving resumes after the watch re-reads the state. A watch the server closed counts as broken if it is not open again within 2 seconds. Each endpoint switches certificate and
+The runtime watches `MASQUEEndpoint` objects, and each TLS Secret they name by that Secret's name, and acts on each change as it arrives; it does not poll. It reads a Secret and a fence by name, since the provider may not list or watch Secrets or ConfigMaps as a whole. A Secret that is created, updated in place or deleted runs a pass, so a served endpoint whose Secret is deleted stops serving on that event, and an endpoint whose Secret does not exist yet or does not match its certificate revision is served when the Secret does. The grant authority's fence controller records the revision a fence accepts in the endpoint's `masque.galactic.datumapis.com/fence-revision` annotation, and the endpoint watch reports that change, so a fence written after its endpoint, or at a new revision, is picked up on an event. The runtime also runs a pass when the provider becomes Ready, when the listener binds or stops, and when the transport epoch changes. A broken watch stops serving what rests on it at once, which is within the staleness bound: the endpoint watch takes every endpoint down, and a Secret's watch only the endpoints whose certificate came from that Secret. Serving resumes after the watch re-reads the state. A watch the server closed counts as broken if it is not open again within 2 seconds. A change the watches reported that no pass has yet confirmed is served for at most `MaxStaleness` (10 seconds) after the first such change, however many others follow it. A watch the API refuses, as for a missing grant, is logged once with the API's error and retried with a capped backoff. Each endpoint switches certificate and
 registration together after validation. Same-expiry and shorter-lived rekeys
 are supported. Replacements cancel and drain that endpoint's active requests
 before activation, including emergency rekeys; clients reconnect. Other
@@ -658,7 +665,7 @@ translation, VRF forwarding, real WebPKI issuance, UDP-blocked client fallback
 or a Connect broker process. The real-authority multiplexing test above covers
 authenticated CONNECT-IP separately, not as one end-to-end public-listener test.
 
-The pod needs `get` on that one `EdgeService`. The adapter neither admits a grant that names the listener's service nor reuses or deletes the listener attachment as idle.
+The pod needs `get`, `list` and `watch` on that one `EdgeService`, by exact `resourceNames`: it watches the service by name and acts when it changes. The adapter neither admits a grant that names the listener's service nor reuses or deletes the listener attachment as idle.
 
 A request is admitted only after the authority authorizes its credential and the adapter's attachment and route are ready ([readiness](masque-provider.md#readiness)). The first request of a connector on a pod can take several seconds while galactic-edge programs the attachment.
 

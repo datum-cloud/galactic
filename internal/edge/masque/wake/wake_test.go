@@ -7,6 +7,8 @@ package wake
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -345,6 +347,41 @@ func TestSetFailsClosedWhenAClosedWatchDoesNotReopen(t *testing.T) {
 	receive(t, tr.C(), "a wakeup for the state after the watch came back")
 }
 
+// TestSetIsLiveAgainAfterAQuickRefusedReopen closes a watch after an event,
+// as a server does, refuses its reopen for a moment, as an apiserver restart
+// does, and then lets it open: the watch resumes and must be live as a new
+// run, though it never hung and its version was kept.
+func TestSetIsLiveAgainAfterAQuickRefusedReopen(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b := &breakable{}
+	c := interceptor.NewClient(fake.NewClientBuilder().WithScheme(testScheme(t)).Build(), b.funcs())
+	tr := NewTrigger()
+	set := NewSet(c, tr.Fire, &Watch{List: &corev1.ConfigMapList{}})
+	set.Retry = 10 * time.Millisecond
+	set.MinOpenInterval = 10 * time.Millisecond
+	set.Start(ctx)
+	eventually(t, "the watch", set.Live)
+	<-tr.C()
+	if err := c.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "first"}}); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, tr.C(), "an event that gives the watch its resource version")
+	gen := set.Gen()
+	b.mu.Lock()
+	b.down = true
+	b.streams[0].Stop()
+	b.mu.Unlock()
+	eventually(t, "the refused watch to be down", func() bool { return !set.Live() })
+	time.Sleep(100 * time.Millisecond)
+	b.restore()
+	eventually(t, "the watch to be live again", set.Live)
+	if set.Gen() == gen {
+		t.Fatal("a watch that was down kept its run")
+	}
+	receive(t, tr.C(), "a wakeup for the state after the watch came back")
+}
+
 // TestSetSpacesOpens closes every stream at once: the watch opens at most
 // once per MinOpenInterval.
 func TestSetSpacesOpens(t *testing.T) {
@@ -504,4 +541,49 @@ func TestRefusedOpenBacksOff(t *testing.T) {
 // noKind is the error of a watch of a kind whose CRD is not installed.
 func noKind() error {
 	return &meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "galactic.datumapis.com", Kind: "MASQUEEndpoint"}}
+}
+
+// TestRefusedOpenIsLoggedOncePerRun refuses a watch repeatedly, as a
+// missing grant does: the first refusal is logged with its error and the
+// retries are not; once the watch opens, a later refusal is logged again.
+func TestRefusedOpenIsLoggedOncePerRun(t *testing.T) {
+	var mu sync.Mutex
+	var buf strings.Builder
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&lockedWriter{mu: &mu, w: &buf}, nil)))
+	defer slog.SetDefault(previous)
+	count := func() int { mu.Lock(); defer mu.Unlock(); return strings.Count(buf.String(), "a watch was refused") }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b := &breakable{down: true}
+	c := interceptor.NewClient(fake.NewClientBuilder().WithScheme(testScheme(t)).Build(), b.funcs())
+	set := NewSet(c, func() {}, &Watch{List: &corev1.ConfigMapList{}})
+	set.Retry = 5 * time.Millisecond
+	set.Start(ctx)
+	time.Sleep(200 * time.Millisecond)
+	if n := count(); n != 1 {
+		t.Fatalf("logged %d refusals over many retries, want 1", n)
+	}
+	mu.Lock()
+	if !strings.Contains(buf.String(), "watch refused") {
+		t.Fatalf("the log does not say why: %s", buf.String())
+	}
+	mu.Unlock()
+	b.restore()
+	eventually(t, "the watch", set.Live)
+	b.fail()
+	eventually(t, "the watch to be down", func() bool { return !set.Live() })
+	eventually(t, "the second run of refusals to be logged", func() bool { return count() == 2 })
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  *strings.Builder
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }

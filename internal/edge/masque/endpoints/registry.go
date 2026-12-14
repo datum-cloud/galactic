@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,7 +81,12 @@ type Registry struct {
 	// reported a change; both are guarded by mu.
 	watches Liveness
 	secrets SecretLiveness
-	eventAt time.Time
+	// events are the times watches reported a change, oldest first, and
+	// dropped is the latest one forgotten. An event older than MaxStaleness
+	// is forgotten at the next one: every entry it left unconfirmed is
+	// invalid by then, which dropped keeps true.
+	events  []time.Time
+	dropped time.Time
 	// changed wakes RunExpiry when an entry may have become invalid sooner
 	// than it was going to. onChange, when set, runs whenever RunExpiry
 	// removes an entry, so what depends on the registry can look again.
@@ -113,11 +119,19 @@ func (registry *Registry) UseSecretWatches(secrets SecretLiveness) {
 	registry.secrets = secrets
 }
 
-// Noted records that a watch reported a change now. A registration that a
-// pass does not confirm within MaxStaleness of it stops being served.
+// Noted records that a watch reported a change now. A registration that no
+// pass confirms within MaxStaleness of the first change after its check
+// stops being served, however many changes follow.
 func (registry *Registry) Noted() {
 	registry.mu.Lock()
-	registry.eventAt = registry.now()
+	now := registry.now()
+	keep := 0
+	for keep < len(registry.events) && now.Sub(registry.events[keep]) >= MaxStaleness {
+		registry.dropped = registry.events[keep]
+		keep++
+	}
+	registry.events = append(registry.events[:0], registry.events[keep:]...)
+	registry.events = append(registry.events, now)
 	registry.mu.Unlock()
 	registry.changed.Fire()
 }
@@ -147,7 +161,22 @@ func (registry *Registry) confirmed(at time.Time, gen uint64) bool {
 	if !registry.watches.Live() || gen != registry.watches.Gen() {
 		return false
 	}
-	return !at.Before(registry.eventAt) || now.Sub(registry.eventAt) < MaxStaleness
+	pending := registry.pendingSince(at)
+	return pending.IsZero() || now.Sub(pending) < MaxStaleness
+}
+
+// pendingSince is when the first change a watch reported after a check that
+// began at at was reported: the change that check does not vouch for. It is
+// the zero time when there is none. registry.mu must be held.
+func (registry *Registry) pendingSince(at time.Time) time.Time {
+	if at.Before(registry.dropped) {
+		return registry.dropped
+	}
+	i := sort.Search(len(registry.events), func(i int) bool { return registry.events[i].After(at) })
+	if i == len(registry.events) {
+		return time.Time{}
+	}
+	return registry.events[i]
 }
 
 // NewRegistryWithLegacy also serves one legacy authority with the file
@@ -385,8 +414,10 @@ func (registry *Registry) nextInvalid() time.Time {
 		switch {
 		case registry.watches == nil:
 			soonest(current.checked.Add(MaxStaleness))
-		case current.checked.Before(registry.eventAt):
-			soonest(registry.eventAt.Add(MaxStaleness))
+		default:
+			if pending := registry.pendingSince(current.checked); !pending.IsZero() {
+				soonest(pending.Add(MaxStaleness))
+			}
 		}
 	}
 	return next

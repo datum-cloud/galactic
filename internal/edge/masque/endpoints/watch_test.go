@@ -692,3 +692,129 @@ settled:
 	eventually(t, "the endpoint to be served on its Secret's event in the certificate namespace",
 		func() bool { return controller.Registry.Applied(endpoint.Spec) })
 }
+
+type secretLiveness struct {
+	mu   sync.Mutex
+	live bool
+	gen  uint64
+}
+
+func (s *secretLiveness) SecretLive(string) bool  { s.mu.Lock(); defer s.mu.Unlock(); return s.live }
+func (s *secretLiveness) SecretGen(string) uint64 { s.mu.Lock(); defer s.mu.Unlock(); return s.gen }
+
+// registryAt is a registry whose clock the test moves, with one endpoint
+// applied by a check that began at the clock's start.
+func registryAt(t *testing.T) (*Registry, *galacticv1alpha1.MASQUEEndpoint, *corev1.Secret, *liveness, *secretLiveness, *time.Time) {
+	t.Helper()
+	endpoint, secret := testEndpoint(t, "window", time.Now().Add(time.Hour))
+	registry := NewRegistry()
+	live := &liveness{live: true, gen: 1}
+	secrets := &secretLiveness{live: true, gen: 1}
+	registry.UseWatches(live)
+	registry.UseSecretWatches(secrets)
+	now := time.Now()
+	registry.now = func() time.Time { return now }
+	if err := registry.ApplyWith(endpoint, secret, now, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if !registry.Applied(endpoint.Spec) {
+		t.Fatal("a confirmed endpoint is not served")
+	}
+	// A change is after the check that began a moment before it.
+	now = now.Add(time.Second)
+	return registry, endpoint, secret, live, secrets, &now
+}
+
+// TestRepeatedChangesDoNotExtendAnUnconfirmedEntry reports a change every
+// 5 seconds for a minute while no pass confirms the entry: it is served for
+// MaxStaleness after the first change, not the last.
+func TestRepeatedChangesDoNotExtendAnUnconfirmedEntry(t *testing.T) {
+	registry, endpoint, secret, _, _, now := registryAt(t)
+	registry.Noted()
+	start := *now
+	for *now = start.Add(5 * time.Second); now.Sub(start) < MaxStaleness; *now = now.Add(5 * time.Second) {
+		if !registry.Applied(endpoint.Spec) {
+			t.Fatalf("an entry stopped being served %v after the change, before MaxStaleness", now.Sub(start))
+		}
+		registry.Noted()
+	}
+	if registry.Applied(endpoint.Spec) {
+		t.Fatal("churn kept an unconfirmed entry served past MaxStaleness")
+	}
+	for ; now.Sub(start) <= time.Minute; *now = now.Add(5 * time.Second) {
+		registry.Noted()
+		if registry.Applied(endpoint.Spec) {
+			t.Fatalf("an unconfirmed entry was served again %v after the change", now.Sub(start))
+		}
+	}
+	registry.mu.Lock()
+	next := registry.nextInvalid()
+	registry.mu.Unlock()
+	if next.After(*now) {
+		t.Fatalf("the entry's deadline is %v ahead, though it is past MaxStaleness from the first change", next.Sub(*now))
+	}
+	// A pass that began after the churn confirms it again.
+	if err := registry.ApplyWith(endpoint, secret, *now, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if !registry.Applied(endpoint.Spec) {
+		t.Fatal("a pass did not confirm the entry")
+	}
+}
+
+// TestChangeAfterACheckIsStillMeasuredFromItsOwnEvent: a pass confirms the
+// changes before it began, not one reported after.
+func TestChangeAfterACheckIsStillMeasuredFromItsOwnEvent(t *testing.T) {
+	registry, endpoint, _, _, _, now := registryAt(t)
+	registry.Noted()
+	*now = now.Add(6 * time.Second)
+	registry.mu.Lock()
+	registry.entries[endpoint.Spec.Hostname].checked = *now
+	registry.mu.Unlock()
+	*now = now.Add(time.Second)
+	registry.Noted()
+	*now = now.Add(MaxStaleness - time.Second)
+	if !registry.Applied(endpoint.Spec) {
+		t.Fatal("an entry stopped being served before MaxStaleness from the change its check did not cover")
+	}
+	*now = now.Add(time.Second)
+	if registry.Applied(endpoint.Spec) {
+		t.Fatal("an entry was served past MaxStaleness from the change its check did not cover")
+	}
+}
+
+// TestDownEndpointWatchFailsClosedInTheRegistry: with every other proof
+// intact, a watch that is not established stops the entry being served.
+func TestDownEndpointWatchFailsClosedInTheRegistry(t *testing.T) {
+	registry, endpoint, _, live, _, _ := registryAt(t)
+	live.mu.Lock()
+	live.live = false
+	live.mu.Unlock()
+	if registry.Applied(endpoint.Spec) {
+		t.Fatal("an entry was served on a watch that is down")
+	}
+	live.mu.Lock()
+	live.live = true
+	live.mu.Unlock()
+	if !registry.Applied(endpoint.Spec) {
+		t.Fatal("an entry was not served once its watch was back in the same run")
+	}
+}
+
+// TestRestartedSecretWatchVoidsTheConfirmation: the Secret's watch is live
+// again but in a later run than the check that confirmed the entry.
+func TestRestartedSecretWatchVoidsTheConfirmation(t *testing.T) {
+	registry, endpoint, _, _, secrets, _ := registryAt(t)
+	secrets.mu.Lock()
+	secrets.gen++
+	secrets.mu.Unlock()
+	if registry.Applied(endpoint.Spec) {
+		t.Fatal("an entry confirmed before its Secret's watch restarted was served")
+	}
+	secrets.mu.Lock()
+	secrets.live = false
+	secrets.mu.Unlock()
+	if registry.Applied(endpoint.Spec) {
+		t.Fatal("an entry was served on a Secret watch that is down")
+	}
+}

@@ -273,9 +273,27 @@ func checkAuthorityMayOnlyAnnotate(t *testing.T, ctx context.Context, config *re
 			e.Spec.Revision++
 			e.Spec.CertificateRef.Name = otherName
 		},
+		"the hostname": func(e *galacticv1alpha1.MASQUEEndpoint) {
+			e.Spec.Revision++
+			e.Spec.Hostname = "hijacked.connect.example"
+		},
+		"the fence annotation and the hostname": func(e *galacticv1alpha1.MASQUEEndpoint) {
+			e.Annotations = map[string]string{FenceAnnotation: "8"}
+			e.Spec.Revision++
+			e.Spec.Hostname = "hijacked.connect.example"
+		},
 	} {
-		if err := patch(change); err == nil {
+		// The refusal must be the policy's: RBAC lets the authority patch,
+		// so any other error means the policy was not what stopped it.
+		// The fence annotation stays allowed in the combined case only if
+		// the spec change is the sole reason for the refusal.
+		err := patch(change)
+		if err == nil {
 			t.Errorf("the authority could change %s", name)
+		} else if !strings.Contains(name, "hostname") && !strings.Contains(err.Error(), "masque-endpoint-fence") {
+			// The CRD makes the hostname immutable as well, so a hostname
+			// change is refused twice over.
+			t.Errorf("the authority's change of %s was refused, but not by the policy: %v", name, err)
 		}
 	}
 }
