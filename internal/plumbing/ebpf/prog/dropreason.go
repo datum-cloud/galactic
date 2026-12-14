@@ -38,6 +38,7 @@ const (
 	DropReasonVIPIPv4Backend             uint32 = 45
 	DropReasonVIPTTLExceeded             uint32 = 46
 	DropReasonListenerUnmatchedEgress    uint32 = 47
+	DropReasonRSRateLimited              uint32 = 48
 )
 
 // DropReasonMetricIndices lists stable production counters. Diagnostic trace
@@ -51,7 +52,8 @@ var DropReasonMetricIndices = func() []uint32 {
 	return append(indices,
 		DropReasonServiceRouteDenied, DropReasonServiceRouteRedirectFailed,
 		DropReasonVIPXlatFailed, DropReasonVIPIPv4Fragment, DropReasonVIPUDPNoChecksum,
-		DropReasonVIPIPv4Backend, DropReasonVIPTTLExceeded, DropReasonListenerUnmatchedEgress)
+		DropReasonVIPIPv4Backend, DropReasonVIPTTLExceeded, DropReasonListenerUnmatchedEgress,
+		DropReasonRSRateLimited)
 }()
 
 // DropReasonNames maps each index to a short, stable, metrics-friendly name,
@@ -82,4 +84,5 @@ var DropReasonNames = map[uint32]string{
 	DropReasonVIPIPv4Backend:             "vip_ipv4_backend",
 	DropReasonVIPTTLExceeded:             "vip_ttl_exceeded",
 	DropReasonListenerUnmatchedEgress:    "listener_unmatched_egress",
+	DropReasonRSRateLimited:              "router_solicitation_rate_limited",
 }
