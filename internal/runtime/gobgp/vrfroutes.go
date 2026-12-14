@@ -81,6 +81,8 @@ type vrfRoutes struct {
 	mu sync.Mutex
 	// pending maps each route whose last install failed to its gateway.
 	pending map[vrfRouteKey]net.IP
+	// origins holds every live originator's gateway for each route.
+	origins routeOrigins[vrfRouteKey]
 
 	// report, when non-nil, is given len(pending) after every change.
 	report func(int)
@@ -94,23 +96,33 @@ type vrfRoutes struct {
 func newVRFRoutes(report func(int)) *vrfRoutes {
 	return &vrfRoutes{
 		pending:  make(map[vrfRouteKey]net.IP),
+		origins:  newRouteOrigins[vrfRouteKey](),
 		report:   report,
 		retry:    vrfRouteRetry,
 		debounce: vrfRouteDebounce,
 	}
 }
 
-// install writes key's route toward gw, recording it for retry on failure.
-func (v *vrfRoutes) install(key vrfRouteKey, gw net.IP) {
+// install records origin's path toward gw for key and writes key's route
+// toward it, recording it for retry on failure.
+func (v *vrfRoutes) install(key vrfRouteKey, origin string, gw net.IP) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.installLocked(key, gw)
+	v.installLocked(key, v.origins.add(key, origin, gw))
 }
 
-// withdraw stops retrying key and removes its route.
-func (v *vrfRoutes) withdraw(key vrfRouteKey) error {
+// withdraw drops origin's path for key. While another originator still
+// advertises key, its route moves to that originator's gateway if it was
+// using origin's; otherwise retrying stops and the route is removed.
+func (v *vrfRoutes) withdraw(key vrfRouteKey, origin string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if gw, changed, remaining := v.origins.remove(key, origin); remaining {
+		if changed {
+			v.installLocked(key, gw)
+		}
+		return nil
+	}
 	if _, ok := v.pending[key]; ok {
 		delete(v.pending, key)
 		v.reportLocked()
@@ -118,10 +130,12 @@ func (v *vrfRoutes) withdraw(key vrfRouteKey) error {
 	return vrfRouteDel(prefixToIPNet(key.prefix), key.tableID)
 }
 
-// forgetTable stops retrying every route in tableID, for a VRF being removed.
+// forgetTable stops retrying every route in tableID and forgets its
+// originators, for a VRF being removed.
 func (v *vrfRoutes) forgetTable(tableID uint32) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	v.origins.forget(func(key vrfRouteKey) bool { return key.tableID == tableID })
 	changed := false
 	for key := range v.pending {
 		if key.tableID == tableID {
