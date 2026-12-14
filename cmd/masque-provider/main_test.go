@@ -14,6 +14,7 @@ import (
 	"go.miloapis.com/instrumentation/metrics"
 
 	"go.datum.net/galactic/internal/edge/connectip"
+	"go.datum.net/galactic/internal/edge/masque"
 	"go.datum.net/galactic/internal/edge/masque/service"
 )
 
@@ -58,7 +59,8 @@ func TestFlagsRequireGrantAuthority(t *testing.T) {
 func TestManagedFlagsDoNotRequirePlacement(t *testing.T) {
 	options := &options{managedEndpoints: true, provider: testProviderName,
 		authorityURL: "https://authority.example.test", authorityCA: "ca", tokenFile: "token",
-		certFile: "unused", keyFile: "unused", maxConnectionsPerSource: connectip.DefaultMaxConnectionsPerSource}
+		certFile: "unused", keyFile: "unused", maxConnectionsPerSource: connectip.DefaultMaxConnectionsPerSource,
+		retireGrace: masque.DefaultRetireGrace}
 	if err := options.validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +72,8 @@ func TestManagedFlagsDoNotRequirePlacement(t *testing.T) {
 func TestLegacyCoexistenceRequiresExplicitAuthority(t *testing.T) {
 	options := &options{legacyCoexistence: true, provider: testProviderName,
 		authorityURL: "https://authority.example.test", authorityCA: "ca", tokenFile: "token",
-		certFile: "cert", keyFile: "key", maxConnectionsPerSource: connectip.DefaultMaxConnectionsPerSource}
+		certFile: "cert", keyFile: "key", maxConnectionsPerSource: connectip.DefaultMaxConnectionsPerSource,
+		retireGrace: masque.DefaultRetireGrace}
 	if err := options.validate(); err == nil {
 		t.Fatal("coexistence without managed mode allowed")
 	}
@@ -132,5 +135,33 @@ func TestMaxConnectionsPerSourceFlag(t *testing.T) {
 				t.Fatalf("validate = %v, want an error naming --max-connections-per-source", err)
 			}
 		})
+	}
+}
+
+func TestRetireGraceFlag(t *testing.T) {
+	base := []string{"--provider=" + testProviderName, "--authority=masque.example.test",
+		"--grant-authority-url=https://authority.example.test", "--listen-tcp="}
+	parse := func(t *testing.T, args ...string) *options {
+		t.Helper()
+		cmd, o := newRootCommandOptions()
+		if err := cmd.ParseFlags(append(append([]string{}, base...), args...)); err != nil {
+			t.Fatalf("ParseFlags: %v", err)
+		}
+		return o
+	}
+	for _, v := range []string{"", "--retire-grace=30s", "--retire-grace=-1s"} {
+		args := []string{}
+		if v != "" {
+			args = append(args, v)
+		}
+		if err := parse(t, args...).validate(); err != nil {
+			t.Fatalf("validate with %q = %v", v, err)
+		}
+	}
+	for _, v := range []string{"0", "0s"} {
+		err := parse(t, "--retire-grace="+v).validate()
+		if err == nil || !strings.Contains(err.Error(), "--retire-grace") {
+			t.Fatalf("validate with --retire-grace=%s = %v, want an error naming --retire-grace", v, err)
+		}
 	}
 }

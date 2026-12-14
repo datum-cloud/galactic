@@ -117,7 +117,7 @@ func newRootCommandOptions() (*cobra.Command, *options) {
 			"clients behind one NAT share it")
 	f.DurationVar(&o.retireGrace, "retire-grace", masque.DefaultRetireGrace,
 		"How long after a client's last request ends its grant is kept for a reconnect before it is retired; "+
-			"negative retires at once")
+			"negative retires at once, and 0 is rejected")
 	return cmd, o
 }
 
@@ -135,6 +135,8 @@ func (o *options) validate() error {
 		return errors.New("--grant-authority-ca, --grant-authority-token, --tls-cert and --tls-key must not be empty")
 	case o.maxConnectionsPerSource < 1 || o.maxConnectionsPerSource > maxConnectionsPerSourceCeiling:
 		return fmt.Errorf("--max-connections-per-source must be between 1 and %d", maxConnectionsPerSourceCeiling)
+	case o.retireGrace == 0:
+		return errors.New("--retire-grace must not be 0; use a negative value to retire at once")
 	case o.listenTCP != "" && !connectip.ExtendedConnectEnabled():
 		return fmt.Errorf("--listen-tcp: %w", connectip.ErrExtendedConnectDisabled)
 	}

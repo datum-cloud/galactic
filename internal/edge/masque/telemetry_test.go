@@ -310,7 +310,7 @@ func TestTelemetryLabelsAreBounded(t *testing.T) {
 	routeClaims.WithLabelValues(claimAccepted)
 	for name, c := range map[string]prometheus.Collector{
 		"admissions": admissionsTotal, "ends": requestEnds, "claims": routeClaims, "drops": deviceDrops,
-		"losses": leaseLosses, "collector": collector{},
+		"losses": leaseLosses, "retire failures": retireFailures, "collector": collector{},
 	} {
 		ch := make(chan prometheus.Metric, 64)
 		go func() { c.Collect(ch); close(ch) }()
