@@ -4,8 +4,9 @@
 # events: the agent raises Applied/Rejected/ReloadFailed/RestartRequired
 # events on the node's ConfigMap and ConfigMissing/DeprecatedConfigSource
 # on its own Pod, and the sidecar's next-hop check raises
-# MappedNextHopReset on its own Pod, via the events.k8s.io/v1 API. The Pod
-# events remain once the ConfigMap path is retired, so this Role stays.
+# MappedNextHopReset and UnboundSessionReset on its own Pod, via the
+# events.k8s.io/v1 API. The Pod events remain once the ConfigMap path is
+# retired, so this Role stays.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

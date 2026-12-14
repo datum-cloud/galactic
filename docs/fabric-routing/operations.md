@@ -223,9 +223,9 @@ fails. It sets `FABRIC_CONFIGMAPS=false` on `frr-init` and `config-agent`, and
 deletes the `fabric-router-configmaps` Role and RoleBinding, so the agent
 neither reads, watches nor raises events on any ConfigMap, the node's own or the
 legacy shared `fabric-config`, and could not if it tried. It keeps the events
-permission, for the `MappedNextHopReset` events on the agent's own Pod. The
-opt-in fabric-api sidecar's `fabric-api` ConfigMap (the cell's site and name)
-is not routing configuration and stays.
+permission, for the `MappedNextHopReset` and `UnboundSessionReset` events on
+the agent's own Pod. The opt-in fabric-api sidecar's `fabric-api` ConfigMap
+(the cell's site and name) is not routing configuration and stays.
 
 With it, `frr-init` starts FRR as follows, and never from a ConfigMap:
 
