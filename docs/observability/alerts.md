@@ -7,8 +7,8 @@ unit-tested with `task test:alerts`) covers routing, fabric routing through
 the API, the NAT session table
 and ports, the egress shards' state, drop ratio and uplinks, the compute
 nodes' egress shard groups, the fabric-api looking glass, the Galactic
-Edge foundation, the MASQUE connector's provider pods and running
-instances' VPC attachments. Every alert
+Edge foundation, the MASQUE connector's provider pods and grant
+authority, and running instances' VPC attachments. Every alert
 carries `service: galactic`, `team: connect` and a `runbook_url`.
 
 | Alert                                     | Fires when                                                                  | For   | Severity   |
@@ -96,3 +96,5 @@ carries `service: galactic`, `team: connect` and a `runbook_url`.
 | GalacticMasqueLeaseLost                   | the instance lost its Lease twice or more in an hour                        | 0     | warning    |
 | GalacticMasquePathMTUTooSmall             | over a quarter of 10+ probed requests in 30m cannot carry 1280 bytes        | 15m   | warning    |
 | GalacticMasqueMetricsDown                 | `masque-provider` scrape down                                               | 5m    | warning    |
+| GalacticMasqueLedgerFull                  | a cell's ledger allocations refused as full in every 5m window              | 15m   | warning    |
+| GalacticMasqueLedgerNearlyFull            | a cell's fullest ledger at 90% or more of its entry limit                   | 1h    | warning    |

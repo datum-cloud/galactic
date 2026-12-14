@@ -12,7 +12,8 @@
 // connector's bearer credential, never the credential, with its revision,
 // expiry, enabled flag, VPC and allowed destinations. One ledger ConfigMap
 // per VPC and cell holds every connector's /96 and attachment pool; retired
-// entries stay as tombstones, so no /96 or pool is ever reassigned.
+// entries stay as tombstones, so no /96 or pool is ever reassigned, and
+// count toward the ledger's MaxEntries.
 //
 // AuthorizedKeyController turns each enabled MASQUEAuthorizedKey of the
 // namespace into a key-bound record: an Ed25519 public key authorized on

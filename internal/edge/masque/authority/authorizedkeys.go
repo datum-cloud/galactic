@@ -465,6 +465,9 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 	// A failed read stops assigned keys from being authorized anew, not the
 	// rest of the sync: records nothing needs are still deleted.
 	held.ledgers, held.unread, held.err = c.vpcLedgers(ctx)
+	if held.err == nil {
+		ledgerFillRatio.WithLabelValues(c.Cell).Set(fullest(held.ledgers, c.Cell))
+	}
 	// A record's owner is reconciled before any other resource naming the
 	// same key, endpoint and VPC, so the others see whether the owner kept it: a
 	// record is kept for a rival only while its owner is present, enabled
@@ -984,6 +987,18 @@ func (c *AuthorizedKeyController) vpcLedgers(ctx context.Context) ([]Ledger, []s
 		out = append(out, l)
 	}
 	return out, unread, nil
+}
+
+// fullest returns the entries of the fullest of ledgers in cell, retired
+// ones included, as a share of MaxEntries, or 0 when cell has none.
+func fullest(ledgers []Ledger, cell string) float64 {
+	n := 0
+	for i := range ledgers {
+		if ledgers[i].Cell == cell {
+			n = max(n, len(ledgers[i].Entries))
+		}
+	}
+	return float64(n) / MaxEntries
 }
 
 // holder names what already holds a range overlapping r's assigned ranges

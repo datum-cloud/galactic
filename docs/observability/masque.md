@@ -75,14 +75,19 @@ sum by (transport, direction) (rate(galactic_connectip_bytes_total[1m]))
 
 `masque-authority serve` serves `galactic_masque_authority_*` on `--metrics-listen` (port 9188, plain HTTP), apart from its HTTPS listener. The `masque-authority` PodMonitor scrapes it. These counters explain a provider admission that ended as `authorizer_failed` without the authority's logs.
 
-| Metric                                        | Type    | Labels            | Meaning                                                  |
-| --------------------------------------------- | ------- | ----------------- | -------------------------------------------------------- |
-| `galactic_masque_authority_decisions_total`   | counter | `call`, `outcome` | Calls from provider pods, by call and outcome            |
-| `galactic_masque_authority_retirements_total` | counter | `reason`          | Authorizations retired, by reason, each counted once     |
+| Metric                                            | Type    | Labels            | Meaning                                                                     |
+| ------------------------------------------------- | ------- | ----------------- | --------------------------------------------------------------------------- |
+| `galactic_masque_authority_decisions_total`       | counter | `call`, `outcome` | Calls from provider pods, by call and outcome                               |
+| `galactic_masque_authority_retirements_total`     | counter | `reason`          | Authorizations retired, by reason, each counted once                        |
+| `galactic_masque_authority_ledger_refusals_total` | counter | `cell`, `reason`  | Connector allocations a ledger refused, by cell and reason                  |
+| `galactic_masque_authority_ledger_fill_ratio`     | gauge   | `cell`            | Entries of the cell's fullest ledger, retired ones included, over the limit |
 
 - `call`: `authorize`, `refresh` or `retire`. The label is not `endpoint`, which the collection pipeline reserves for the scrape port.
 - `outcome`: `ok`; `unauthenticated` (401); `forbidden` (403); `invalid` (400). Every 503 names its cause: `pending_release` (the connector's previous authorization is not released yet); `grant_record_list_failed`; `grant_record_read_failed`; `vpc_read_failed`; `vpc_no_fabric_id` (the VPC has no fabric identifier yet); `ledger_read_failed`; `service_read_failed` (reading or listing the connector's EdgeServices); `service_invalid` (an issued EdgeService has no `validUntil`); `token_review_failed`; `write_failed` (creating, renewing or retiring an EdgeService); `unavailable_other`.
 - `reason`: `superseded` (a new `authorize` of the same connector); `expired` (a `refresh` past the cutoff); `refused` (a `refresh` the authority refused); `ranges_in_use` (it was issued at the same moment as another service of the VPC carrying its assigned ranges); `grant_changed` (the grant record changed while the authorization was issued or renewed); `provider` (the provider's `retire`); and, from the sweep, `grant_record_deleted`, `grant_disabled_or_expired`, `credential_rotated` and `not_renewed`. Retiring an authorization that is already retired counts nothing.
+- `cell`: the cell of the allocation, which is the authority's `--cell`. No ledger metric names a VPC; [`ledger show`](../edge/masque-authority.md#ledger-limit-and-recovery) and the key's status do.
+- Ledger refusal `reason`: `full` (the ledger holds its 1,024 entries, retired ones included); `too_large` (the next entry would take the ledger over 256 KiB); `retired` (the connector's entry is retired); `missing` (the VPC has no ledger in the cell); `malformed` (the ledger does not decode, or names another VPC or cell); `forbidden` (the API server forbids the ledger read or write). Each is a cause of the key condition `AllocationFailed`. The key sync retries every 2 s, so a refused key adds one every 2 s. A passing API error counts nothing. `grant create` refuses in its own process, which nothing scrapes.
+- `galactic_masque_authority_ledger_fill_ratio` is set at each key sync, every 2 s, from the ledgers of the authority's cell; 0 when the cell has none. A cell without the `MASQUEAuthorizedKey` API exports no value.
 
 ```promql
 # Why the authority answered 503 in the last hour
@@ -90,6 +95,9 @@ sum by (call, outcome) (increase(galactic_masque_authority_decisions_total{outco
 
 # Retirements by reason
 sum by (reason) (rate(galactic_masque_authority_retirements_total[5m]))
+
+# Refused ledger allocations by cell and reason
+sum by (cell, reason) (rate(galactic_masque_authority_ledger_refusals_total[5m]))
 ```
 
 ## Alerts
@@ -101,5 +109,10 @@ The `masque-provider` group in `config/monitoring/prometheusrule.yaml` alerts on
 - `GalacticMasqueLeaseNotHeld` and `GalacticMasqueLeaseLost`: `galactic_masque_lease_held` and `galactic_masque_lease_losses_total`.
 - `GalacticMasquePathMTUTooSmall`: requests refused with `mtu` and tunnels ended with `path_mtu`.
 - `GalacticMasqueMetricsDown`: the scrape itself.
+
+The `masque-authority` group alerts on the grant authority's ledgers, by cell:
+
+- `GalacticMasqueLedgerFull`: allocations refused as `full` or `too_large` in every 5-minute window for 15 minutes.
+- `GalacticMasqueLedgerNearlyFull`: `galactic_masque_authority_ledger_fill_ratio` at 0.9 or more for an hour.
 
 Requests refused for the client's or grant's own reasons, `slow_client` and `queue_full` drops, `galactic_masque_device_drops_total` and `galactic_masque_retire_failures_total` alert nothing. None of them carries a connector label, so a rule cannot tell one misbehaving client from a provider fault. A failed grace retirement is retried and the grant lapses at its `validUntil`, so one failure harms nothing; a rule on a sustained rise can be added if the authority needs one.
