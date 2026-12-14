@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -691,4 +692,74 @@ settled:
 	}
 	eventually(t, "the endpoint to be served on its Secret's event in the certificate namespace",
 		func() bool { return controller.Registry.Applied(endpoint.Spec) })
+}
+
+// TestServedEndpointWritesNoStatusWithoutAChange: once an endpoint's
+// acknowledgment is written, repeated passes over it write nothing, so the
+// status is not a heartbeat. Liveness is the provider Lease's renewal.
+func TestServedEndpointWritesNoStatusWithoutAChange(t *testing.T) {
+	var writes atomic.Int64
+	controller, _ := runControllerWith(t, neverRetry, func(c *Controller) {
+		c.Client = interceptor.NewClient(c.Client.(client.WithWatch), interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object,
+				opts ...client.SubResourceUpdateOption) error {
+				if _, ok := obj.(*galacticv1alpha1.MASQUEEndpoint); ok {
+					writes.Add(1)
+				}
+				return cl.SubResource(sub).Update(ctx, obj, opts...)
+			}})
+	}, nil)
+	runFences(t, controller)
+	endpoint, secret := testEndpoint(t, "unchanging", time.Now().Add(time.Hour))
+	ctx := context.Background()
+	if err := controller.Client.Create(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Client.Create(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the acknowledgment", func() bool {
+		var observed galacticv1alpha1.MASQUEEndpoint
+		return controller.Client.Get(ctx, client.ObjectKeyFromObject(endpoint), &observed) == nil &&
+			len(observed.Status.Instances) == 1 && observed.Status.Instances[0].State == stateApplied
+	})
+	time.Sleep(200 * time.Millisecond)
+	before := writes.Load()
+	// Nothing is left to renew the acknowledgment, as the 5s heartbeat once
+	// did, so wait out a window longer than it and force passes besides.
+	for range 14 {
+		controller.Poke()
+		time.Sleep(500 * time.Millisecond)
+	}
+	if got := writes.Load() - before; got != 0 {
+		t.Fatalf("%d status writes over 7s with no state change", got)
+	}
+}
+
+// TestAcknowledgmentIsRewrittenWhenTheLeaseWasAcquiredAfterIt: an
+// acknowledgment older than the Lease's acquisition is rejected by the
+// readiness consumers, so it is written again though its state is the same.
+func TestAcknowledgmentIsRewrittenWhenTheLeaseWasAcquiredAfterIt(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	instance := &galacticv1alpha1.EdgeInstance{}
+	instance.CreationTimestamp = metav1.NewTime(now.Add(-time.Hour))
+	acquired := metav1.NewMicroTime(now.Add(-time.Minute))
+	lease := &coordinationv1.Lease{Spec: coordinationv1.LeaseSpec{AcquireTime: &acquired}}
+	status := galacticv1alpha1.MASQUEEndpointInstanceStatus{InstanceName: "ei", State: stateApplied,
+		LastHeartbeatTime: metav1.NewTime(now.Add(-time.Second))}
+	later := status
+	later.LastHeartbeatTime = metav1.NewTime(now)
+	if !unchanged(status, later, instance, lease) {
+		t.Fatal("an acknowledgment after the acquisition was written again for a newer timestamp")
+	}
+	acquired = metav1.NewMicroTime(now)
+	if unchanged(status, later, instance, lease) {
+		t.Fatal("an acknowledgment before the Lease's acquisition was kept")
+	}
+	changed := later
+	changed.State = stateError
+	acquired = metav1.NewMicroTime(now.Add(-time.Minute))
+	if unchanged(status, changed, instance, lease) {
+		t.Fatal("a changed state was not written")
+	}
 }

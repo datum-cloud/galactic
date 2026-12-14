@@ -42,12 +42,6 @@ type Fence struct {
 	Removed         bool                                `json:"removed"`
 }
 
-// HeartbeatInterval is how often an applied endpoint's acknowledgment is
-// renewed while nothing else changes. The readiness consumers of an endpoint
-// accept an acknowledgment at most ten seconds old, so this renews it twice
-// within that.
-const HeartbeatInterval = 5 * time.Second
-
 type Controller struct {
 	syncOnce                    sync.Once
 	syncGate                    chan struct{}
@@ -553,6 +547,9 @@ func (controller *Controller) report(
 		found := false
 		for index := range latest.Status.Instances {
 			if latest.Status.Instances[index].InstanceName == name {
+				if unchanged(latest.Status.Instances[index], status, &instance, &lease) {
+					return nil
+				}
 				latest.Status.Instances[index] = status
 				found = true
 				break
@@ -563,6 +560,19 @@ func (controller *Controller) report(
 		}
 		return controller.Client.Status().Update(ctx, &latest)
 	})
+}
+
+// unchanged reports whether the acknowledgment on record already says what
+// status says, so writing it would only move the heartbeat. The recorded
+// heartbeat must still follow the instance's creation and its Lease's
+// acquisition, since the readiness consumers reject an acknowledgment that
+// predates either; a takeover therefore rewrites it. Liveness is the Lease's
+// renewal, not this timestamp.
+func unchanged(recorded, status galacticv1alpha1.MASQUEEndpointInstanceStatus,
+	instance *galacticv1alpha1.EdgeInstance, lease *coordinationv1.Lease) bool {
+	at := recorded.LastHeartbeatTime
+	recorded.LastHeartbeatTime, status.LastHeartbeatTime = metav1.Time{}, metav1.Time{}
+	return recorded == status && at.After(instance.CreationTimestamp.Time) && at.After(lease.Spec.AcquireTime.Time)
 }
 
 // syncTimeout bounds one synchronization pass.
@@ -597,7 +607,6 @@ func (controller *Controller) Run(ctx context.Context) {
 	controller.Registry.UseWatches(set)
 	controller.Registry.SetOnChange(controller.changed)
 	set.Start(ctx)
-	go controller.heartbeats(ctx)
 	(&wake.Loop{Trigger: trigger, Backoff: controller.Retry, Pass: func(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(ctx, syncTimeout)
 		defer cancel()
@@ -611,41 +620,6 @@ func (controller *Controller) Run(ctx context.Context) {
 func (controller *Controller) watches() []*wake.Watch {
 	return []*wake.Watch{{List: &galacticv1alpha1.MASQUEEndpointList{},
 		Options: []client.ListOption{client.InNamespace(controller.Namespace)}, IgnoreStatus: true}}
-}
-
-// heartbeats renews the acknowledgments of the applied endpoints every
-// HeartbeatInterval, as the readiness consumers of an endpoint require. It
-// only renews what the last pass confirmed: it checks nothing itself.
-func (controller *Controller) heartbeats(ctx context.Context) {
-	t := time.NewTicker(HeartbeatInterval)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			cctx, cancel := context.WithTimeout(ctx, syncTimeout)
-			controller.Heartbeat(cctx)
-			cancel()
-		}
-	}
-}
-
-// Heartbeat renews the acknowledgment of every endpoint the last pass
-// confirmed and the registry still serves.
-func (controller *Controller) Heartbeat(ctx context.Context) {
-	prepared := controller.prepared.Load()
-	if prepared == nil {
-		return
-	}
-	for name, version := range prepared.endpoints {
-		if version.deleting || !version.spec.Enabled || !controller.Registry.Applied(version.spec) {
-			continue
-		}
-		endpoint := &galacticv1alpha1.MASQUEEndpoint{ObjectMeta: metav1.ObjectMeta{Namespace: controller.Namespace,
-			Name: name, UID: version.uid}, Spec: version.spec}
-		_ = controller.report(ctx, endpoint, nil)
-	}
 }
 
 func Resolve(ctx context.Context, reader client.Reader, namespace, provider string,
