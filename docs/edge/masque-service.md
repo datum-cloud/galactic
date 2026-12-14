@@ -73,7 +73,7 @@ other providers' registrations. Each EdgeProvider has its own approval and
 ServiceAccount identities. The default bundle instantiates `masque`, but does
 not impose a singleton provider API.
 
-`certificateRef.name` identifies a same-namespace `kubernetes.io/tls` Secret.
+`certificateRef.name` identifies a `kubernetes.io/tls` Secret in the provider's certificate namespace: the endpoint's own namespace by default, or the one `--certificate-namespace` names.
 `certificateRef.revision` is lowercase SHA-256 of the leaf certificate DER,
 matching `TLSCertificate.status.certificateRevision`, never an expiry ordering.
 The Secret contains `tls.crt` and `tls.key` and this annotation:
@@ -89,9 +89,14 @@ checks the named registration certificate reference, exact fingerprint, matching
 key, SAN hostname and validity. Runtime trusts the authorized delivery writer;
 external probes must verify public WebPKI trust and packet reachability.
 
-The base provider Role cannot read any Secrets or ConfigMaps. For each provider,
-trusted provisioning grants `get` by exact `resourceNames` for its delivered
-TLS Secrets and hostname fences only, as in the [rendered overlay fixture](../../tests/manifests/masque/endpoint-access/kustomization.yaml).
+The base provider Role cannot read any Secrets or ConfigMaps. Give the
+certificates a namespace of their own that holds nothing else, set the
+provider's `--certificate-namespace` to it, and grant the provider `get`,
+`list` and `watch` on Secrets in that namespace and nowhere else. The endpoints'
+namespace holds the grant records and the authority's key, so the provider
+reads no Secret there. Limit the grant to the delivered TLS Secrets by exact
+`resourceNames`, and grant `get` on the hostname fences in the endpoints'
+namespace the same way, as in the [rendered overlay fixture](../../tests/manifests/masque/endpoint-access/kustomization.yaml).
 Use a separately bound Role per provider. Derive this allowlist from trusted
 delivery inventory, not a registration's requested Secret name. Never grant
 collection reads or ConfigMap writes. During rotation authorize both Secret
@@ -477,6 +482,7 @@ A `secret` source works the same way. Keep `path: ca.crt`, or set `--grant-autho
 | `--grant-authority-ca`         | `/etc/masque-provider/authority/ca.crt`   | PEM roots the authority's certificate must chain to, reread when the file changes                                                |
 | `--grant-authority-token`      | `/var/run/secrets/masque-authority/token` | Projected ServiceAccount token with audience `masque-authority`, reread on every call                                            |
 | `--max-connections-per-source` | `40`                                      | Connections from one IPv4 address or IPv6 /64, from 1 to 64; see [Limits](#connection-limits-and-shared-nat)                     |
+| `--certificate-namespace`      | none                                      | Namespace the endpoints' certificate Secrets are read from; empty reads each from the endpoint's own namespace                   |
 | `--retire-grace`               | `10s`                                     | Wait after a client's last request ends before its grant is retired; negative retires at once, 0 is rejected                     |
 | `--log-level`                  | `LOG_LEVEL`, then `info`                  | Log level                                                                                                                        |
 

@@ -54,8 +54,10 @@ func TestEndpointSchemaAndPodAcknowledgments(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if err := admin.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: testNamespace}}); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{testNamespace, certificateNamespace} {
+		if err := admin.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	endpoint, _ := testEndpoint(t, "registered", time.Now().Add(time.Hour))
 	endpoint.UID = ""
@@ -129,6 +131,9 @@ func TestEndpointSchemaAndPodAcknowledgments(t *testing.T) {
 	}
 }
 
+// certificateNamespace is where the access overlay puts the certificates.
+const certificateNamespace = "masque-certificates"
+
 func checkEndpointAccess(t *testing.T, ctx context.Context, admin client.Client, root string) {
 	t.Helper()
 	manifest := filepath.Join(root, "tests/manifests/masque/endpoint-access")
@@ -154,25 +159,37 @@ func checkEndpointAccess(t *testing.T, ctx context.Context, admin client.Client,
 			t.Fatal(err)
 		}
 	}
-	check := func(identity, verb, resource, name string, allowed bool) {
+	checkIn := func(namespace, identity, verb, resource, name string, allowed bool) {
 		t.Helper()
 		review := authv1.SubjectAccessReview{Spec: authv1.SubjectAccessReviewSpec{
 			User: "system:serviceaccount:masque-system:" + identity,
 			ResourceAttributes: &authv1.ResourceAttributes{
-				Namespace: testNamespace, Verb: verb, Resource: resource, Name: name,
+				Namespace: namespace, Verb: verb, Resource: resource, Name: name,
 			},
 		}}
 		if err := admin.Create(ctx, &review); err != nil {
 			t.Fatal(err)
 		}
 		if review.Status.Allowed != allowed {
-			t.Errorf("%s %s %s/%s: allowed=%v, want %v", identity, verb, resource, name, review.Status.Allowed, allowed)
+			t.Errorf("%s %s %s/%s in %s: allowed=%v, want %v", identity, verb, resource, name, namespace,
+				review.Status.Allowed, allowed)
 		}
 	}
+	check := func(identity, verb, resource, name string, allowed bool) {
+		t.Helper()
+		checkIn(testNamespace, identity, verb, resource, name, allowed)
+	}
+	// The provider reads no Secret in the endpoints' namespace, which holds
+	// the grant records and the authority's key, and only the named ones in
+	// the namespace the certificates have to themselves.
 	for _, name := range []string{
 		"first-tls", "other-provider-tls", "masque-authority-tls", "masque-authority-root", "grant-record",
 	} {
-		check("masque-provider", "get", "secrets", name, name == "first-tls")
+		check("masque-provider", "get", "secrets", name, false)
+		checkIn(certificateNamespace, "masque-provider", "get", "secrets", name, name == "first-tls")
+	}
+	for _, verb := range []string{"list", "watch"} {
+		checkIn(certificateNamespace, "masque-provider", verb, "secrets", "", false)
 	}
 	for _, resource := range []string{"secrets", "configmaps"} {
 		for _, verb := range []string{"list", "watch"} {

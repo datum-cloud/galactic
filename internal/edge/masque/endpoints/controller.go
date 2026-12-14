@@ -45,6 +45,9 @@ type Controller struct {
 	Client                      client.Client
 	Registry                    *Registry
 	Namespace, Provider, PodUID string
+	// CertificateNamespace is the namespace the endpoints' certificate
+	// Secrets are read from. Empty means Namespace, the endpoints' own.
+	CertificateNamespace string
 }
 
 type endpointVersion struct {
@@ -347,10 +350,18 @@ func (controller *Controller) Prepare(ctx context.Context) error {
 	return nil
 }
 
+// certificateNamespace is the namespace certificate Secrets are read from.
+func (controller *Controller) certificateNamespace() string {
+	if controller.CertificateNamespace != "" {
+		return controller.CertificateNamespace
+	}
+	return controller.Namespace
+}
+
 func (controller *Controller) activate(ctx context.Context, endpoint *galacticv1alpha1.MASQUEEndpoint) error {
 	spec := endpoint.Spec
 	var secret corev1.Secret
-	key := client.ObjectKey{Namespace: controller.Namespace, Name: spec.CertificateRef.Name}
+	key := client.ObjectKey{Namespace: controller.certificateNamespace(), Name: spec.CertificateRef.Name}
 	err := controller.Client.Get(ctx, key, &secret)
 	if err == nil {
 		err = controller.Registry.Apply(endpoint, &secret)

@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"go.datum.net/galactic/internal/certreload"
 	"go.datum.net/galactic/internal/edge/connectip"
@@ -60,6 +61,7 @@ type options struct {
 	authorityURL, authorityCA, tokenFile   string
 	maxConnectionsPerSource                int
 	retireGrace                            time.Duration
+	certificateNamespace                   string
 }
 
 func newRootCommand() *cobra.Command {
@@ -118,6 +120,8 @@ func newRootCommandOptions() (*cobra.Command, *options) {
 	f.DurationVar(&o.retireGrace, "retire-grace", masque.DefaultRetireGrace,
 		"How long after a client's last request ends its grant is kept for a reconnect before it is retired; "+
 			"negative retires at once, and 0 is rejected")
+	f.StringVar(&o.certificateNamespace, "certificate-namespace", "",
+		"Namespace the endpoints' certificate Secrets are read from; empty reads them from the endpoint's own")
 	return cmd, o
 }
 
@@ -137,6 +141,8 @@ func (o *options) validate() error {
 		return fmt.Errorf("--max-connections-per-source must be between 1 and %d", maxConnectionsPerSourceCeiling)
 	case o.retireGrace == 0:
 		return errors.New("--retire-grace must not be 0; use a negative value to retire at once")
+	case o.certificateNamespace != "" && len(validation.IsDNS1123Label(o.certificateNamespace)) > 0:
+		return fmt.Errorf("--certificate-namespace %q is not a namespace name", o.certificateNamespace)
 	case o.listenTCP != "" && !connectip.ExtendedConnectEnabled():
 		return fmt.Errorf("--listen-tcp: %w", connectip.ErrExtendedConnectDisabled)
 	}
@@ -176,7 +182,7 @@ func run(parent context.Context, o *options) error {
 		Client:            c, Provider: o.provider, Authority: o.authority, Listen: o.listen, ListenTCP: o.listenTCP,
 		HealthListen: o.healthListen, ListenerService: o.listenerService,
 		Pod: pod, GetCertificate: certs.GetCertificate,
-		Limits: o.limits(), RetireGrace: o.retireGrace,
+		Limits: o.limits(), RetireGrace: o.retireGrace, CertificateNamespace: o.certificateNamespace,
 		Authorizer: &authority.Client{Reader: c, URL: o.authorityURL, CAFile: o.authorityCA, TokenFile: o.tokenFile},
 	})
 }
