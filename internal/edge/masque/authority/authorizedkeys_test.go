@@ -5,11 +5,9 @@
 package authority
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"net/netip"
 	"slices"
 	"strings"
@@ -36,7 +34,9 @@ import (
 const (
 	testRoute    = "fd20:a1b:2c3d::/48"
 	changedRoute = "fd20:a1b:2c3d:1::/64"
-	otherHost    = "other.example.com"
+	// resolverRoute is the /128 of the test private DNS resolver, fd53::35.
+	resolverRoute = "fd53::35/128"
+	otherHost     = "other.example.com"
 	// fenceKey is the ConfigMap key of an endpoint fence.
 	fenceKey = "fence.json"
 )
@@ -294,17 +294,15 @@ func TestAuthorizedKeyController(t *testing.T) { //nolint:gocyclo // one ordered
 			}
 		}
 	})
-	t.Run("routes outside the VPC and the resolver addresses are logged and still granted", func(t *testing.T) {
-		var logs bytes.Buffer
-		e.ctl.Log = slog.New(slog.NewTextHandler(&logs, nil))
+	t.Run("routes outside the VPC and the resolver addresses are refused", func(t *testing.T) {
 		e.ctl.ResolverAddresses = []netip.Addr{netip.MustParseAddr("fd53::35")}
-		t.Cleanup(func() { e.ctl.Log, e.ctl.ResolverAddresses = nil, nil })
+		t.Cleanup(func() { e.ctl.ResolverAddresses = nil })
 		// The VPC's network is testRoute, a /48. fd53::35 is the resolver.
 		// The other routes lie outside the VPC: one elsewhere, one covering
 		// the VPC's network and more, the resolver's neighbouring /128, and
 		// a range holding the resolver and a stray /128.
 		resolver := authorizedKey("resolver-route", "aaaaaaaa-0000-4000-8000-000000000009", publicHex(seededKey(9)))
-		resolver.Spec.Routes = []string{testRoute, "fd53::35/128"}
+		resolver.Spec.Routes = []string{testRoute, resolverRoute}
 		outside := authorizedKey("outside-route", "aaaaaaaa-0000-4000-8000-000000000007", publicHex(seededKey(7)))
 		outside.Spec.Routes = []string{changedRoute, "fd99:a1b:2c3d::/48"}
 		overlapping := authorizedKey("overlapping-route", "aaaaaaaa-0000-4000-8000-000000000008",
@@ -314,42 +312,55 @@ func TestAuthorizedKeyController(t *testing.T) { //nolint:gocyclo // one ordered
 		stray.Spec.Routes = []string{testRoute, "fd53::36/128"}
 		wide := authorizedKey("wide-resolver-route", "aaaaaaaa-0000-4000-8000-00000000000b", publicHex(seededKey(11)))
 		wide.Spec.Routes = []string{"fd53::/112", "fd99::36/128"}
-		keys := []*galacticv1alpha1.MASQUEAuthorizedKey{resolver, outside, overlapping, stray, wide}
-		for _, k := range keys {
+		refusedKeys := []*galacticv1alpha1.MASQUEAuthorizedKey{outside, overlapping, stray, wide}
+		for _, k := range append([]*galacticv1alpha1.MASQUEAuthorizedKey{resolver}, refusedKeys...) {
 			e.create(k)
 		}
 		e.sync()
-		for _, k := range keys {
-			e.wantReason(k, metav1.ConditionTrue, ReasonAuthorized)
-			logged := strings.Contains(logs.String(), "authorizedKey="+testNS+"/"+k.Name+" ")
-			if logged == (k == resolver) {
-				t.Errorf("%s logged = %v", k.Name, logged)
+		e.wantReason(resolver, metav1.ConditionTrue, ReasonAuthorized)
+		if r := e.record(publicHex(seededKey(9))); r == nil || !slices.Equal(r.Routes,
+			[]netip.Prefix{netip.MustParsePrefix(testRoute), netip.MustParsePrefix(resolverRoute)}) {
+			t.Fatalf("resolver key record %+v", r)
+		}
+		for _, k := range refusedKeys {
+			e.wantReason(k, metav1.ConditionFalse, ReasonInvalidSpec)
+			if e.record(k.Spec.PublicKey) != nil {
+				t.Fatalf("%s was refused but got a record", k.Name)
 			}
 		}
 		// Every route outside is named, not only the first.
-		if !strings.Contains(logs.String(), "fd53::/112, fd99::36/128") {
-			t.Errorf("the log does not name every route outside the VPC:\n%s", logs.String())
+		if c := e.ready(wide); c == nil || !strings.Contains(c.Message, "fd53::/112, fd99::36/128") {
+			t.Fatalf("wide Ready = %+v", c)
 		}
-		if r := e.record(publicHex(seededKey(9))); r == nil || !slices.Equal(r.Routes,
-			[]netip.Prefix{netip.MustParsePrefix(testRoute), netip.MustParsePrefix("fd53::35/128")}) {
-			t.Fatalf("resolver key record %+v", r)
-		}
-		for _, k := range []string{publicHex(seededKey(7)), publicHex(seededKey(8)), publicHex(seededKey(10)),
-			publicHex(seededKey(11))} {
-			if e.record(k) == nil {
-				t.Fatal("a key with a route outside its VPC got no record")
-			}
-		}
-		// A key is logged once, not on every sync.
-		count := strings.Count(logs.String(), "route outside its VPC")
+		// A spec refusal takes no failure grace: a Ready key given a route
+		// outside its VPC is refused at once and loses its record.
+		e.update(resolver, func(k *galacticv1alpha1.MASQUEAuthorizedKey) {
+			k.Spec.Routes = append(k.Spec.Routes, "fd53::36/128")
+		})
 		e.sync()
-		if again := strings.Count(logs.String(), "route outside its VPC"); again != count {
-			t.Fatalf("logged %d times after a second sync, want %d", again, count)
+		e.wantReason(resolver, metav1.ConditionFalse, ReasonInvalidSpec)
+		if e.record(resolver.Spec.PublicKey) != nil {
+			t.Fatal("a Ready key refused for its routes kept its record")
 		}
-		for _, k := range keys {
+		for _, k := range append([]*galacticv1alpha1.MASQUEAuthorizedKey{resolver}, refusedKeys...) {
 			if err := e.c.Delete(ctx, e.read(k)); err != nil {
 				t.Fatal(err)
 			}
+		}
+		e.sync()
+	})
+	t.Run("without resolver addresses a resolver route is refused", func(t *testing.T) {
+		e.ctl.ResolverAddresses = nil
+		k := authorizedKey("unset-resolver", "aaaaaaaa-0000-4000-8000-00000000000c", publicHex(seededKey(12)))
+		k.Spec.Routes = []string{testRoute, resolverRoute}
+		e.create(k)
+		e.sync()
+		e.wantReason(k, metav1.ConditionFalse, ReasonInvalidSpec)
+		if e.record(k.Spec.PublicKey) != nil {
+			t.Fatal("a key refused for its resolver route got a record")
+		}
+		if err := e.c.Delete(ctx, e.read(k)); err != nil {
+			t.Fatal(err)
 		}
 		e.sync()
 	})
@@ -1253,7 +1264,7 @@ func TestKeyStatusOnFailure(t *testing.T) { //nolint:gocyclo // one ordered scen
 // TestParseResolverAddresses keeps the resolver allowance to single
 // addresses: an IPv6 address, bare or as a /128, and nothing wider.
 func TestParseResolverAddresses(t *testing.T) {
-	got, err := ParseResolverAddresses([]string{"fd53::35", "fd53::36/128", "fd53::35/128"})
+	got, err := ParseResolverAddresses([]string{"fd53::35", "fd53::36/128", resolverRoute})
 	if want := []netip.Addr{netip.MustParseAddr("fd53::35"), netip.MustParseAddr("fd53::36")}; err != nil ||
 		!slices.Equal(got, want) {
 		t.Fatalf("ParseResolverAddresses = %v, %v, want %v", got, err, want)
