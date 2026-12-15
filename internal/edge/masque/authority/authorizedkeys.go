@@ -420,6 +420,29 @@ func (c *AuthorizedKeyController) watchTenants(watcher client.WithWatch) {
 	}
 }
 
+// splitRecords decodes the grant record Secrets and returns this cell's
+// records and their Secrets, both by Secret name, and the records of other
+// cells. Another cell's authority sharing the namespace owns those, but their
+// assigned ranges are still taken. Secrets that do not decode, or name no
+// public key, are skipped.
+func (c *AuthorizedKeyController) splitRecords(secrets []corev1.Secret) (
+	records map[string]*Record, stored map[string]*corev1.Secret, foreign []*Record,
+) {
+	records, stored = map[string]*Record{}, map[string]*corev1.Secret{}
+	for i := range secrets {
+		r, err := decodeRecord(&secrets[i])
+		if err != nil || r.PublicKey == "" {
+			continue
+		}
+		if r.Cell != c.Cell {
+			foreign = append(foreign, r)
+			continue
+		}
+		records[secrets[i].Name], stored[secrets[i].Name] = r, &secrets[i]
+	}
+	return records, stored, foreign
+}
+
 // syncTimeout bounds one sync.
 const syncTimeout = 5 * time.Second
 
@@ -439,22 +462,9 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 		client.MatchingLabels{LabelGrant: yes}); err != nil {
 		return fmt.Errorf("list grant records: %w", err)
 	}
-	records := map[string]*Record{}
-	stored := map[string]*corev1.Secret{}
 	held := &heldRanges{live: map[string]bool{}}
-	for i := range secrets.Items {
-		r, err := decodeRecord(&secrets.Items[i])
-		if err != nil || r.PublicKey == "" {
-			continue
-		}
-		if r.Cell != c.Cell {
-			// Another cell's authority sharing the namespace owns the
-			// record; its assigned ranges are still taken.
-			held.foreign = append(held.foreign, r)
-			continue
-		}
-		records[secrets.Items[i].Name], stored[secrets.Items[i].Name] = r, &secrets.Items[i]
-	}
+	records, stored, foreign := c.splitRecords(secrets.Items)
+	held.foreign = foreign
 	for i := range keys.Items {
 		if keys.Items[i].Spec.Enabled && keys.Items[i].DeletionTimestamp.IsZero() {
 			held.live[string(keys.Items[i].UID)] = true
