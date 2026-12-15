@@ -308,10 +308,8 @@ func defaultRouteGateways(linkIndex int) ([]net.IP, error) {
 	}
 	var gateways []net.IP
 	for _, r := range routes {
-		if r.Dst != nil {
-			if ones, _ := r.Dst.Mask.Size(); ones != 0 {
-				continue
-			}
+		if !IsUplinkDefaultRoute(r) {
+			continue
 		}
 		if r.Gw != nil && r.LinkIndex == linkIndex {
 			gateways = append(gateways, r.Gw)
@@ -323,4 +321,18 @@ func defaultRouteGateways(linkIndex int) ([]net.IP, error) {
 		}
 	}
 	return gateways, nil
+}
+
+// IsUplinkDefaultRoute reports whether r is an IPv6 default route in the main
+// table, the kind whose gateway resolveUplinkNeighbor picks as the uplink's
+// router. A route change matching it can move public_uplink_table's next hop.
+func IsUplinkDefaultRoute(r netlink.Route) bool {
+	if r.Family != netlink.FAMILY_V6 || (r.Table != 0 && r.Table != unix.RT_TABLE_MAIN) {
+		return false
+	}
+	if r.Dst == nil {
+		return true
+	}
+	ones, _ := r.Dst.Mask.Size()
+	return ones == 0
 }

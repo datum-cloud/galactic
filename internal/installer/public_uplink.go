@@ -18,12 +18,13 @@ import (
 	"go.datum.net/galactic/internal/plumbing/srv6"
 )
 
-// publicUplinkLinkSubscribe and publicUplinkNeighSubscribe are the netlink
-// subscriptions watchPublicUplink reads. Vars so tests can feed them
-// synthetic updates.
+// publicUplinkLinkSubscribe, publicUplinkNeighSubscribe and
+// publicUplinkRouteSubscribe are the netlink subscriptions watchPublicUplink
+// reads. Vars so tests can feed them synthetic updates.
 var (
 	publicUplinkLinkSubscribe  = netlink.LinkSubscribeWithOptions
 	publicUplinkNeighSubscribe = netlink.NeighSubscribeWithOptions
+	publicUplinkRouteSubscribe = netlink.RouteSubscribeWithOptions
 )
 
 // publicUplinkDebounce coalesces a burst of link and neighbor changes, such as
@@ -49,8 +50,9 @@ func startPublicUplinkWatch(ctx context.Context, st ebpfDatapathState) {
 // that one next hop, so on a node with several uplinks, such as a compute node
 // dual-homed to two edge nodes, the row must move the moment its uplink loses
 // carrier or its neighbor, or every reply from this node's backends is lost
-// with the edge node behind it. Every link change and IPv6 neighbor change
-// refreshes the row (refreshPublicUplink), debounced. A failed or ended
+// with the edge node behind it. The row follows the uplink's IPv6 default
+// gateway, so every link change, IPv6 neighbor change and IPv6 default route
+// change refreshes it (refreshPublicUplink), debounced. A failed or ended
 // subscription is retried after publicUplinkResubscribeDelay; until then the
 // datapath repair's GC tick still refreshes it, only less promptly.
 func watchPublicUplink(ctx context.Context, pinDir string) {
@@ -94,9 +96,10 @@ func watchPublicUplink(ctx context.Context, pinDir string) {
 	}
 }
 
-// watchPublicUplinkOnce runs one link and neighbor subscription until ctx is
-// done or either ends, signalling trigger on every link change and every IPv6
-// neighbor change. It returns an error only if subscribing failed.
+// watchPublicUplinkOnce runs one link, neighbor and route subscription until
+// ctx is done or any ends, signalling trigger on every link change, every IPv6
+// neighbor change and every IPv6 default route change. It returns an error
+// only if subscribing failed.
 func watchPublicUplinkOnce(ctx context.Context, trigger chan<- struct{}) error {
 	done := make(chan struct{})
 	defer close(done)
@@ -112,6 +115,12 @@ func watchPublicUplinkOnce(ctx context.Context, trigger chan<- struct{}) error {
 		ErrorCallback: func(err error) { slog.Debug("Uplink neighbor subscription error", "err", err) },
 	}); err != nil {
 		return fmt.Errorf("subscribe to neighbor updates: %w", err)
+	}
+	routes := make(chan netlink.RouteUpdate, 64)
+	if err := publicUplinkRouteSubscribe(routes, done, netlink.RouteSubscribeOptions{
+		ErrorCallback: func(err error) { slog.Debug("Uplink route subscription error", "err", err) },
+	}); err != nil {
+		return fmt.Errorf("subscribe to route updates: %w", err)
 	}
 
 	signal := func() {
@@ -136,6 +145,14 @@ func watchPublicUplinkOnce(ctx context.Context, trigger chan<- struct{}) error {
 				return nil
 			}
 			if u.Family == netlink.FAMILY_V6 {
+				signal()
+			}
+		case u, ok := <-routes:
+			if !ok {
+				slog.Warn("Uplink route subscription ended, will resubscribe")
+				return nil
+			}
+			if srv6.IsUplinkDefaultRoute(u.Route) {
 				signal()
 			}
 		}
