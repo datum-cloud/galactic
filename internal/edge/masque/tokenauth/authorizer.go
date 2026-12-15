@@ -83,8 +83,10 @@ type Options struct {
 	// IdleAfter is how long a session may go without a Refresh before it is
 	// treated as ended: its /96 goes into quarantine, and a bearer token's ID
 	// is released, so the token can join again. The adapter refreshes each
-	// request every timing.RenewInterval, and never retires a grant whose
-	// request ends normally. It defaults to DefaultIdleAfter.
+	// request every timing.RenewInterval, and retires a grant its retire grace
+	// after the grant's request ends, so this ends a session whose retirement
+	// never comes, as when its provider stops within that grace. It defaults
+	// to DefaultIdleAfter.
 	IdleAfter time.Duration
 	// Prepare is how long the adapter may take between authorizing a request
 	// and first refreshing its grant: a session not yet refreshed is treated
@@ -450,7 +452,8 @@ func (a *Authorizer) Refresh(ctx context.Context, g masque.Grant) (masque.Grant,
 	}
 	n, err := a.recheck(s, g, now)
 	if err != nil {
-		// The adapter ends the request, and may never call Retire.
+		// The adapter ends the request, and retires the grant only after its
+		// retire grace.
 		a.retire(g.Authorization, s, now)
 		return masque.Grant{}, err
 	}
@@ -489,9 +492,10 @@ func (a *Authorizer) recheck(s *session, g masque.Grant, now time.Time) (*networ
 
 // sweep retires the sessions whose deadline has passed, or that haven't been
 // refreshed for idleAfter, and puts their /96s into quarantine. The MASQUE
-// adapter stops forwarding at a grant's deadline, stops refreshing a grant
-// when its request ends, and calls Retire only for some requests, so this is
-// what returns most /96s, and releases most token IDs.
+// adapter stops forwarding at a grant's deadline, and retires a grant its
+// retire grace after the grant's request ends, unless its provider stops
+// first or the retirement keeps failing, so this returns the /96s and token
+// IDs of the grants it never retires.
 // It also forgets each removed network's pool once nothing in it is still in
 // quarantine. It runs at most once a second. The caller holds a.mu.
 func (a *Authorizer) sweep(now time.Time) {
