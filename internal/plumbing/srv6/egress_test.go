@@ -801,8 +801,10 @@ func TestResolvePublicUplink_MultipathDefaultRoute(t *testing.T) {
 		{"2001:db8:f::10", net.HardwareAddr{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0x10}},
 		{"2001:db8:f::3", gwMAC},
 	}
+	// netlink refuses a multipath route with no Dst, so name ::/0 explicitly.
+	_, defaultDst, _ := net.ParseCIDR("::/0")
 	routes := func(linkIndex int) []*netlink.Route {
-		return []*netlink.Route{{Family: netlink.FAMILY_V6, MultiPath: []*netlink.NexthopInfo{
+		return []*netlink.Route{{Family: netlink.FAMILY_V6, Dst: defaultDst, MultiPath: []*netlink.NexthopInfo{
 			{LinkIndex: linkIndex, Gw: net.ParseIP("2001:db8:f::1")},
 			{LinkIndex: linkIndex, Gw: net.ParseIP("2001:db8:f::3")},
 		}}}
