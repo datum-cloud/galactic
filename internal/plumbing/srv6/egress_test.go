@@ -9,10 +9,12 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
@@ -629,5 +631,187 @@ func TestResolvePublicUplink_SkipsAnUplinkWithoutCarrier(t *testing.T) {
 	if gotIndex != wantIndex || gotDmac.String() != upMAC.String() {
 		t.Errorf("ResolvePublicUplink() = %d %s, want %d %s (the uplink with carrier)", gotIndex, gotDmac,
 			wantIndex, upMAC)
+	}
+}
+
+// uplinkNeigh is one neighbor entry resolveUplinkCase installs.
+type uplinkNeigh struct {
+	ip  string
+	mac net.HardwareAddr
+}
+
+// resolveUplinkCase creates a dummy uplink named name with address addr in a
+// fresh netns, adds neighs in order, then the routes returned by routes for
+// the uplink's link index, and runs ResolvePublicUplink there.
+func resolveUplinkCase(
+	t *testing.T, name, addr string, neighs []uplinkNeigh, routes func(linkIndex int) []*netlink.Route,
+) (net.HardwareAddr, error) {
+	t.Helper()
+	requireRoot(t)
+	t.Setenv(config.EnvCNIEBPFInterfaces, name)
+
+	nsObj, err := ns.TempNetNS()
+	if err != nil {
+		t.Fatalf("create test netns: %v", err)
+	}
+	t.Cleanup(func() { _ = nsObj.Close() })
+
+	err = nsObj.Do(func(_ ns.NetNS) error {
+		if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}); err != nil {
+			return fmt.Errorf("add dummy link: %w", err)
+		}
+		link, err := netlink.LinkByName(name)
+		if err != nil {
+			return fmt.Errorf("look up link: %w", err)
+		}
+		if err := netlink.LinkSetUp(link); err != nil {
+			return fmt.Errorf("set link up: %w", err)
+		}
+		a, err := netlink.ParseAddr(addr)
+		if err != nil {
+			return fmt.Errorf("parse addr: %w", err)
+		}
+		a.Flags = unix.IFA_F_NODAD
+		if err := netlink.AddrAdd(link, a); err != nil {
+			return fmt.Errorf("add addr: %w", err)
+		}
+		for _, n := range neighs {
+			if err := netlink.NeighAdd(&netlink.Neigh{
+				LinkIndex:    link.Attrs().Index,
+				Family:       netlink.FAMILY_V6,
+				State:        netlink.NUD_PERMANENT,
+				IP:           net.ParseIP(n.ip),
+				HardwareAddr: n.mac,
+			}); err != nil {
+				return fmt.Errorf("add neighbor %s: %w", n.ip, err)
+			}
+		}
+		if routes == nil {
+			return nil
+		}
+		for _, r := range routes(link.Attrs().Index) {
+			if err := netlink.RouteAdd(r); err != nil {
+				return fmt.Errorf("add route %+v: %w", r, err)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+
+	var dmac net.HardwareAddr
+	err = nsObj.Do(func(_ ns.NetNS) error {
+		var doErr error
+		_, dmac, _, doErr = ResolvePublicUplink()
+		return doErr
+	})
+	return dmac, err
+}
+
+// defaultVia returns a resolveUplinkCase routes func installing an IPv6
+// default route through the uplink via gw.
+func defaultVia(gw string) func(int) []*netlink.Route {
+	return func(linkIndex int) []*netlink.Route {
+		return []*netlink.Route{{LinkIndex: linkIndex, Family: netlink.FAMILY_V6, Gw: net.ParseIP(gw)}}
+	}
+}
+
+// TestResolvePublicUplink_PicksDefaultGatewayOnSharedSubnet covers an uplink
+// on a shared subnet: other hosts' neighbor entries sit next to the router's,
+// and the default route's gateway must win whatever order they are listed in.
+func TestResolvePublicUplink_PicksDefaultGatewayOnSharedSubnet(t *testing.T) {
+	gwMAC := net.HardwareAddr{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0x01}
+	gateway := uplinkNeigh{"2001:db8:b::1", gwMAC}
+	others := []uplinkNeigh{
+		{"2001:db8:b::10", net.HardwareAddr{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0x10}},
+		{"2001:db8:b::11", net.HardwareAddr{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0x11}},
+	}
+	for _, tc := range []struct {
+		name   string
+		neighs []uplinkNeigh
+	}{
+		{"gateway listed first", append([]uplinkNeigh{gateway}, others...)},
+		{"gateway listed last", append(append([]uplinkNeigh{}, others...), gateway)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dmac, err := resolveUplinkCase(t, "srv6puptest4", "2001:db8:b::2/64", tc.neighs, defaultVia(gateway.ip))
+			if err != nil {
+				t.Fatalf("ResolvePublicUplink: %v", err)
+			}
+			if dmac.String() != gwMAC.String() {
+				t.Errorf("ResolvePublicUplink() dmac = %s, want %s (the default gateway's)", dmac, gwMAC)
+			}
+		})
+	}
+}
+
+// TestResolvePublicUplink_UnresolvedDefaultGatewayFails covers a default
+// gateway with no neighbor entry yet: another host's resolved entry must not
+// be used in its place.
+func TestResolvePublicUplink_UnresolvedDefaultGatewayFails(t *testing.T) {
+	neighs := []uplinkNeigh{{"2001:db8:c::10", net.HardwareAddr{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0x10}}}
+	dmac, err := resolveUplinkCase(t, "srv6puptest5", "2001:db8:c::2/64", neighs, defaultVia("2001:db8:c::1"))
+	if err == nil {
+		t.Fatalf("ResolvePublicUplink() dmac = %s, nil error; want an error for the unresolved gateway", dmac)
+	}
+	if !strings.Contains(err.Error(), "hasn't converged") {
+		t.Errorf("ResolvePublicUplink() error = %q, want the not-converged error", err)
+	}
+}
+
+// TestResolvePublicUplink_NoDefaultRouteOneRouter covers today's
+// point-to-point uplink with no default route: one router listed under both a
+// link-local and a global address is still one router.
+func TestResolvePublicUplink_NoDefaultRouteOneRouter(t *testing.T) {
+	mac := net.HardwareAddr{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0x01}
+	neighs := []uplinkNeigh{{"fe80::1", mac}, {"2001:db8:d::1", mac}}
+	dmac, err := resolveUplinkCase(t, "srv6puptest6", "2001:db8:d::2/64", neighs, nil)
+	if err != nil {
+		t.Fatalf("ResolvePublicUplink: %v", err)
+	}
+	if dmac.String() != mac.String() {
+		t.Errorf("ResolvePublicUplink() dmac = %s, want %s", dmac, mac)
+	}
+}
+
+// TestResolvePublicUplink_NoDefaultRouteAmbiguousNeighborsFails covers a
+// shared subnet with no default route: the router cannot be told apart from
+// the other hosts, so it must fail and name the interface.
+func TestResolvePublicUplink_NoDefaultRouteAmbiguousNeighborsFails(t *testing.T) {
+	const name = "srv6puptest7"
+	neighs := []uplinkNeigh{
+		{"2001:db8:e::1", net.HardwareAddr{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0x01}},
+		{"2001:db8:e::10", net.HardwareAddr{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0x10}},
+	}
+	dmac, err := resolveUplinkCase(t, name, "2001:db8:e::2/64", neighs, nil)
+	if err == nil {
+		t.Fatalf("ResolvePublicUplink() dmac = %s, nil error; want an ambiguity error", dmac)
+	}
+	if !strings.Contains(err.Error(), name) {
+		t.Errorf("ResolvePublicUplink() error = %q, want it to name %s", err, name)
+	}
+}
+
+// TestResolvePublicUplink_MultipathDefaultRoute covers a multipath default
+// route: the first of its gateways on the uplink with a resolved entry wins.
+func TestResolvePublicUplink_MultipathDefaultRoute(t *testing.T) {
+	gwMAC := net.HardwareAddr{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0x02}
+	neighs := []uplinkNeigh{
+		{"2001:db8:f::10", net.HardwareAddr{0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0x10}},
+		{"2001:db8:f::3", gwMAC},
+	}
+	routes := func(linkIndex int) []*netlink.Route {
+		return []*netlink.Route{{Family: netlink.FAMILY_V6, MultiPath: []*netlink.NexthopInfo{
+			{LinkIndex: linkIndex, Gw: net.ParseIP("2001:db8:f::1")},
+			{LinkIndex: linkIndex, Gw: net.ParseIP("2001:db8:f::3")},
+		}}}
+	}
+	dmac, err := resolveUplinkCase(t, "srv6puptest8", "2001:db8:f::2/64", neighs, routes)
+	if err != nil {
+		t.Fatalf("ResolvePublicUplink: %v", err)
+	}
+	if dmac.String() != gwMAC.String() {
+		t.Errorf("ResolvePublicUplink() dmac = %s, want %s (the resolved multipath gateway's)", dmac, gwMAC)
 	}
 }

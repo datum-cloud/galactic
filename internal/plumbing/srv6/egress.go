@@ -191,13 +191,15 @@ func EgressDefaultRouteDel(tableID uint32) error {
 // public_uplink_value in usid.c for how the datapath uses them.
 //
 // The interfaces come from attach.ResolveInterfaces, so this cannot disagree
-// with where the datapath is attached. A fabric uplink is point to point and
-// has exactly one real neighbor, so this takes the first resolved IPv6
-// neighbor on it instead of doing a destination-specific route lookup. On a
-// node with several uplinks, such as a compute node dual-homed to two edge
-// nodes, it takes the first in that order that has carrier and a resolved
-// neighbor, so a reply is never sent toward an edge node that is gone.
-// Returns an error when no uplink qualifies.
+// with where the datapath is attached. The datapath needs one next hop for
+// every reply, so this picks the uplink's router instead of doing a
+// destination-specific route lookup: the gateway of the IPv6 default route
+// through the uplink, or, with no default route there, the uplink's only
+// neighbor. See resolveUplinkNeighbor for the exact rule. On a node with
+// several uplinks, such as a compute node dual-homed to two edge nodes, it
+// takes the first in that order that has carrier and a resolved router, so a
+// reply is never sent toward an edge node that is gone. Returns an error when
+// no uplink qualifies.
 func ResolvePublicUplink() (linkIndex int, dmac, smac net.HardwareAddr, err error) {
 	names, err := attach.ResolveInterfaces()
 	if err != nil {
@@ -218,9 +220,22 @@ func ResolvePublicUplink() (linkIndex int, dmac, smac net.HardwareAddr, err erro
 	return 0, nil, nil, errors.Join(errs...)
 }
 
-// resolveUplinkNeighbor returns name's link index, its first resolved
-// non-multicast IPv6 neighbor's MAC and its own MAC, or an error when the link
-// has no carrier or no such neighbor.
+// resolveUplinkNeighbor returns name's link index, its router's MAC and its
+// own MAC. The router is chosen as follows:
+//
+//  1. When an IPv6 default route in the main table leaves through name, the
+//     router is the first of that route's gateways on name, in route order,
+//     whose neighbor entry is resolved. Other neighbors on the link are never
+//     used, so a shared subnet's other hosts cannot be picked.
+//  2. When that route exists but none of its gateways on name is resolved yet,
+//     it returns the "not converged" error, even if other neighbors are.
+//  3. With no default route through name, it returns the MAC every resolved
+//     neighbor entry shares, which covers a point-to-point uplink whose one
+//     router has both a link-local and a global entry.
+//  4. With no default route and resolved entries with different MACs, it
+//     returns an error naming name rather than guess.
+//
+// It also returns an error when the link has no carrier.
 func resolveUplinkNeighbor(name string) (linkIndex int, dmac, smac net.HardwareAddr, err error) {
 	link, err := netlink.LinkByName(name)
 	if err != nil {
@@ -236,16 +251,76 @@ func resolveUplinkNeighbor(name string) (linkIndex int, dmac, smac net.HardwareA
 	if err != nil {
 		return 0, nil, nil, fmt.Errorf("list neighbors on %s: %w", name, err)
 	}
+	var usable []netlink.Neigh
 	for _, n := range neighs {
-		// Every IPv6 interface auto-populates a permanent, already-resolved
-		// multicast neighbor entry for its group memberships, whether or not
-		// any real next hop was ever discovered. Skipping multicast leaves
-		// only the genuine neighbor.
-		if len(n.HardwareAddr) == 6 && n.IP != nil && !n.IP.IsMulticast() && n.State&netlink.NUD_FAILED == 0 {
-			return linkIndex, n.HardwareAddr, smac, nil
+		if usableUplinkNeighbor(n) {
+			usable = append(usable, n)
 		}
 	}
-	return 0, nil, nil, fmt.Errorf(
+	notConverged := fmt.Errorf(
 		"no resolved neighbor found on %s (an SRv6/underlay-facing interface) -- the underlay hasn't converged yet",
 		name)
+
+	gateways, err := defaultRouteGateways(linkIndex)
+	if err != nil {
+		return 0, nil, nil, fmt.Errorf("list IPv6 default routes through %s: %w", name, err)
+	}
+	if len(gateways) > 0 {
+		for _, gw := range gateways {
+			for _, n := range usable {
+				if n.IP.Equal(gw) {
+					return linkIndex, n.HardwareAddr, smac, nil
+				}
+			}
+		}
+		return 0, nil, nil, notConverged
+	}
+
+	if len(usable) == 0 {
+		return 0, nil, nil, notConverged
+	}
+	dmac = usable[0].HardwareAddr
+	for _, n := range usable[1:] {
+		if n.HardwareAddr.String() != dmac.String() {
+			return 0, nil, nil, fmt.Errorf(
+				"%s (an SRv6/underlay-facing interface) has no IPv6 default route and resolved neighbors with "+
+					"different MAC addresses (%s, %s), so its router is ambiguous", name, dmac, n.HardwareAddr)
+		}
+	}
+	return linkIndex, dmac, smac, nil
+}
+
+// usableUplinkNeighbor reports whether n is a resolved unicast IPv6 neighbor.
+// Every IPv6 interface auto-populates a permanent, already-resolved multicast
+// neighbor entry for its group memberships, whether or not any real next hop
+// was ever discovered, so multicast entries are skipped.
+func usableUplinkNeighbor(n netlink.Neigh) bool {
+	return len(n.HardwareAddr) == 6 && n.IP != nil && !n.IP.IsMulticast() && n.State&netlink.NUD_FAILED == 0
+}
+
+// defaultRouteGateways returns, in route order, the gateways of the main
+// table's IPv6 default routes that leave through the link with index
+// linkIndex, including the next hops of a multipath default route.
+func defaultRouteGateways(linkIndex int) ([]net.IP, error) {
+	routes, err := nldump.RouteList(nil, netlink.FAMILY_V6)
+	if err != nil {
+		return nil, err
+	}
+	var gateways []net.IP
+	for _, r := range routes {
+		if r.Dst != nil {
+			if ones, _ := r.Dst.Mask.Size(); ones != 0 {
+				continue
+			}
+		}
+		if r.Gw != nil && r.LinkIndex == linkIndex {
+			gateways = append(gateways, r.Gw)
+		}
+		for _, hop := range r.MultiPath {
+			if hop != nil && hop.Gw != nil && hop.LinkIndex == linkIndex {
+				gateways = append(gateways, hop.Gw)
+			}
+		}
+	}
+	return gateways, nil
 }
