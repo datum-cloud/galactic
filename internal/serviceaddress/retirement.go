@@ -37,6 +37,11 @@ const (
 type RetirementReconciler struct {
 	client.Client
 	APIReader client.Reader
+
+	// now reads the clock for the retirement backoff. Nil means time.Now;
+	// tests set it so the measured wait does not depend on how long a
+	// reconcile takes.
+	now func() time.Time
 }
 
 type pendingRetirement struct {
@@ -103,7 +108,14 @@ func (r *RetirementReconciler) awaitRetirement(
 		}
 	}
 	condition := meta.FindStatusCondition(address.Status.Conditions, api.ConditionTypeAddressRetired)
-	return ctrl.Result{RequeueAfter: retirementBackoff(time.Since(condition.LastTransitionTime.Time))}, nil
+	return ctrl.Result{RequeueAfter: retirementBackoff(r.clock().Sub(condition.LastTransitionTime.Time))}, nil
+}
+
+func (r *RetirementReconciler) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
 }
 
 func retirementBackoff(waited time.Duration) time.Duration {
