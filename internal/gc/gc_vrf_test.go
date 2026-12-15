@@ -53,16 +53,17 @@ func TestRemotePodDoesNotKeepVRF(t *testing.T) {
 	}
 }
 
-// TestIngressSidecarOnNodeKeepsVRF publishes the ingress sidecar's gateway
-// advertisement for VPC c on this node's router. c's host VRF carries the
-// sidecar's return path, so it is kept, while b's, which nothing on this node
-// uses, is collected.
+// TestIngressSidecarOnNodeKeepsVRF publishes the advertisement Worker writes
+// for the ingress sidecar's claim in VPC c, named for the proxy's own
+// VPCAttachment, on this node's router. c's host VRF carries the sidecar's
+// return path, so it is kept, while b's, which nothing on this node uses, is
+// collected.
 func TestIngressSidecarOnNodeKeepsVRF(t *testing.T) {
 	withFakeLinks(t, vrfLinks("a", "b", "c"), nil)
 	k8s := edgeTestClient(t, "a", "b", "c")
 	adv := &bgpv1alpha1.BGPAdvertisement{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      crdnames.BGPAdvertisementName("c", crdnames.IngressAttachment, edgeTestNode),
+			Name:      crdnames.BGPAdvertisementName("c", "ingress-proxy", edgeTestNode),
 			Namespace: edgeTestNamespace,
 		},
 		Spec: bgpv1alpha1.BGPAdvertisementSpec{RouterRef: bgpv1alpha1.RouterRef{Name: edgeTestRouter}},
