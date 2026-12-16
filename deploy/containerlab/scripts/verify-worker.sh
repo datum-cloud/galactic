@@ -188,13 +188,10 @@ fixture_state() {
 }
 
 # fixture_restored puts dfw-worker2 back as it was before the combined
-# fixture and checks it. galactic-bgp publishes an EndpointSlice for every
-# attached pod, labelled with its VPC, and GC counts a VPC active on every
-# node while any such slice names it (internal/gc, activeVPCsFromEndpointSlices).
-# ns80's standing guests on dfw-worker and dfw-worker4 keep VPC 80 and 81
-# active cluster-wide by design, so GC never reclaims the VRFs the fixture
-# created on dfw-worker2. Its teardown therefore removes each VRF it created,
-# once no link is enslaved to it, under that VPC's fence lock as GC would.
+# fixture and checks it. GC reclaims a VPC's VRF only once nothing on the
+# node uses it, and only on its own schedule, so rather than wait for a pass
+# the teardown removes each VRF the fixture created on dfw-worker2, once no
+# link is enslaved to it, under that VPC's fence lock as GC would.
 # dfw-worker2's VRFs must then match those before the fixture, the fixture's
 # tables must hold no route, and its fences must be neither Worker-owned nor
 # moving. The fence records stay, as they do for every VPC a node has served.
