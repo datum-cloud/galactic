@@ -80,6 +80,17 @@ type Authorizer interface {
 	Retire(ctx context.Context, g Grant) error
 }
 
+// Releaser is optional for an Authorizer. One that implements it is told when
+// a grant it issued is never admitted, as when the attachment, the route or
+// the path probe fails, so it can free what the grant held at once. One that
+// doesn't, such as the grant authority's client, renews the grant in place on
+// the next Authorize instead.
+type Releaser interface {
+	// Release ends g, which Authorize issued and the adapter never admitted.
+	// It is idempotent.
+	Release(ctx context.Context, g Grant) error
+}
+
 // sameAuthority reports whether a refreshed grant r still authorizes what g
 // did: the same connector, principal, VPC, service, /96, routes,
 // authorization incarnation and credential revision. Only the deadline may

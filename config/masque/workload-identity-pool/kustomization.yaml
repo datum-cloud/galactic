@@ -1,0 +1,59 @@
+# One network's pool for workload identity admission
+# (internal/edge/masque/tokenauth): the EdgeService that grants the masque
+# provider a prefix in the network's VPC, from which each session takes a
+# /96. An operator applies one per network and cell, with an overlay of its
+# own. The provider admits by identity only with
+# config/masque/provider/components/workload-identity.
+#
+#   namespace: <the VPC's namespace>
+#   resources:
+#     - ../../config/masque/workload-identity-pool
+#   patches:
+#     - target: {kind: EdgeService, name: masque-workload-identity}
+#       patch: |
+#         - {op: replace, path: /spec/vpcRef/name, value: <the VPC's name>}
+#         - {op: replace, path: /spec/vpcRef/uid, value: <the VPC's UID>}
+#         - {op: replace, path: /spec/prefixes, value: [<a /80>]}
+#         - {op: replace, path: /spec/clientPool, value: <a /120>}
+#         - {op: replace, path: /spec/trafficPolicy/ingressPolicyRef/name, value: <a policy>}
+#         - {op: replace, path: /spec/trafficPolicy/egressPolicyRef/name, value: <a policy>}
+#
+# Before the first apply:
+#   - Read the VPC's UID with
+#       kubectl -n <namespace> get vpc <name> -o jsonpath='{.metadata.uid}'
+#   - Take the prefix and the client pool from the VPC's networks, apart from
+#     each other, from the ranges of the VPC's grant authority ledgers
+#     (masque-authority ledger init --connectors, --pools), and from the
+#     pools of other cells. Core refuses the later of two EdgeServices whose
+#     prefixes or client pools overlap in a VPC, and the ledger doesn't know
+#     this pool. A /80 holds 65,536 /96s, one per session; a /120 gives the
+#     provider pods' attachments 256 addresses.
+#   - Name the network's TrafficPolicies, in the VPC's namespace. A missing
+#     policy denies everything in its direction.
+#   - A namespace that holds more than one VPC needs a nameSuffix per pool.
+#
+# vpcRef.uid, the capabilities and the client pool are immutable, so a pool
+# created with a wrong value has to be deleted and created again. As for any
+# EdgeService, changing the spec revokes what core issued under the earlier
+# one, and deleting the pool ends its sessions. It has no validUntil: an
+# operator's pool doesn't expire.
+#
+# The provider follows the pool by its label, and admits nothing until the
+# network's configuration also exists. That is a ConfigMap the configuration
+# renderer writes and keeps fresh, never part of this bundle:
+#
+#   apiVersion: v1
+#   kind: ConfigMap
+#   metadata:
+#     name: workload-identity-<the VPC's UID>
+#     namespace: masque-workload-identity
+#     labels:
+#       masque.galactic.datumapis.com/workload-identity: config
+#   data:
+#     config.json: <the network's configuration: its issuers and rules>
+#
+# A configuration rendered more than an hour ago admits no new session. Apply
+# it server-side (kubectl apply --server-side): a client-side apply copies it
+# into an annotation, and annotations are capped at 256 KiB.
+resources:
+  - edgeservice.yaml

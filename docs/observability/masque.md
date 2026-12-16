@@ -2,7 +2,7 @@
 
 See [scraping and component ports](README.md#where-the-metrics-come-from) and [the MASQUE service](../edge/masque-service.md#metrics).
 
-`masque-provider` serves both families on `--health-listen`. `galactic_connectip_*` comes from the CONNECT-IP server (`internal/edge/connectip`) and covers each request and tunnel by transport. `galactic_masque_*` comes from the provider adapter (`internal/edge/masque`) and covers admission, route claims and whether admitted requests forward. The foundation's own view of the same attachments and routes is [`galactic_edge_foundation_*`](edge.md).
+`masque-provider` serves both families on `--health-listen`. `galactic_connectip_*` comes from the CONNECT-IP server (`internal/edge/connectip`) and covers each request and tunnel by transport. `galactic_masque_*` comes from the provider adapter (`internal/edge/masque`) and covers admission, route claims and whether admitted requests forward. With workload identity admission, `galactic_masque_workload_identity_*` comes from its follower (`internal/edge/masque/tokenauth`). The foundation's own view of the same attachments and routes is [`galactic_edge_foundation_*`](edge.md).
 
 No label names a connector, principal, VPC, prefix, service, attachment or address. `transport` is `h3` (HTTP/3 over QUIC) or `h2` (HTTP/2 over TLS), and `http1` only for a request the server refuses as the wrong HTTP version. Every other label is one of the fixed values below. Find the request behind a series in the logs, as [the troubleshooting guide](../edge/troubleshooting.md#diagnose-a-masque-connector) shows.
 
@@ -70,6 +70,20 @@ sum by (pod) (galactic_connectip_tunnels{transport="h2"})
 # Throughput per transport and direction, for capacity runs
 sum by (transport, direction) (rate(galactic_connectip_bytes_total[1m]))
 ```
+
+## Workload identity admission
+
+With `--workload-identity`, `masque-provider` follows the networks' configurations and pools ([workload identity admission](../edge/masque-service.md#workload-identity-admission)), and these report whether it can. Without the flag they stay at 0.
+
+| Metric                                                           | Type    | Labels          | Meaning                                                                      |
+| ---------------------------------------------------------------- | ------- | --------------- | ---------------------------------------------------------------------------- |
+| `galactic_masque_workload_identity_synced`                       | gauge   | none            | 1 once the provider has listed both the pools and the configurations, else 0 |
+| `galactic_masque_workload_identity_configured_networks`          | gauge   | none            | Networks that admit workloads by identity with a configuration in force      |
+| `galactic_masque_workload_identity_list_errors_total`            | counter | `resource_kind` | Failed lists and watches, by `resource_kind`: `ConfigMap` or `EdgeService`   |
+| `galactic_masque_workload_identity_configurations_refused_total` | counter | `reason`        | Configurations refused, by reason                                            |
+
+- `reason`: `invalid` (the configuration fails to load, or its name doesn't match its network); `network` (the network its pool grants refuses it, such as one for another VPC UID). Either way the last good configuration stays in force.
+- Until it is synced, the provider answers a request for a network it doesn't know yet as retryable, never as forbidden. A provider that stays at 0, or whose list errors keep growing, usually lacks read access: check that the `workload-identity` component is applied.
 
 ## Grant authority
 

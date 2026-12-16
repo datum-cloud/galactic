@@ -179,7 +179,13 @@ type Config struct {
 	Limits Limits
 	// Admission authenticates requests and supplies an authorized prefix lease.
 	Admission Admission
-	Backend   PacketBackend
+	// RequestContext is optional. Given a request, it returns the context
+	// the request is served and admitted with, derived from the request's
+	// own. It passes Admission what a request carries beyond its credential
+	// and VPC, such as a proof bound to the request's TLS connection. It
+	// runs after ResolveEndpoint, on the context that returns.
+	RequestContext func(*http.Request) context.Context
+	Backend        PacketBackend
 	// Logger is optional and defaults to slog.Default().
 	Logger *slog.Logger
 }
@@ -190,6 +196,7 @@ type Server struct {
 	authority       string
 	template        *uritemplate.Template
 	admission       Admission
+	requestContext  func(*http.Request) context.Context
 	backend         PacketBackend
 	log             *slog.Logger
 	h3              *http3.Server
@@ -220,6 +227,11 @@ type Server struct {
 	closed   bool
 	sessions sync.WaitGroup
 }
+
+// requestContextMark marks a request's context before Config.RequestContext
+// runs, so that ServeHTTP can tell the hook returned a context derived from
+// it.
+type requestContextMark struct{}
 
 type quicConnKey struct{}
 
@@ -285,6 +297,7 @@ func NewServer(cfg Config) (*Server, error) {
 		authority:       cfg.Authority,
 		template:        template,
 		admission:       cfg.Admission,
+		requestContext:  cfg.RequestContext,
 		backend:         cfg.Backend,
 		log:             log,
 		limits:          limits,
@@ -363,6 +376,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer release()
+		r = r.WithContext(ctx)
+	}
+	if s.requestContext != nil {
+		// The hook must derive its context from the request's, keeping the
+		// request's cancellation and what endpoint resolution added: a
+		// marker put in first must come back.
+		ctx := s.requestContext(r.WithContext(context.WithValue(r.Context(), requestContextMark{}, true)))
+		if marked, _ := ctx.Value(requestContextMark{}).(bool); !marked {
+			s.reject(w, r, http.StatusServiceUnavailable, outcomeUnavailable,
+				"request context not derived from the request", nil)
+			return
+		}
 		r = r.WithContext(ctx)
 	}
 	switch r.ProtoMajor {

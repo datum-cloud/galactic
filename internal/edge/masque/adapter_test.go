@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -771,6 +772,62 @@ func TestAdmitFailsClosed(t *testing.T) {
 				t.Fatal("the refused request's attachment was not deleted")
 			}
 		})
+	}
+}
+
+// releasingAuthorizer is the harness's Authorizer, also told of the grants
+// that were never admitted.
+type releasingAuthorizer struct {
+	*harness
+	mu       sync.Mutex
+	released []string
+}
+
+func (r *releasingAuthorizer) Release(_ context.Context, g Grant) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.released = append(r.released, g.Connector)
+	return nil
+}
+
+func (r *releasingAuthorizer) releases() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.released)
+}
+
+// TestAFailedAdmissionReleasesItsGrant checks that an Authorizer that
+// implements Releaser is told once of a grant it issued that was never
+// admitted, and never of one that was.
+func TestAFailedAdmissionReleasesItsGrant(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	r := &releasingAuthorizer{harness: h}
+	h.a.cfg.Authorizer = r
+	h.a.setLease(nil)
+	if _, err := h.a.Admit(context.Background(), credA1, testVPCName); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Admit with no lease: %v, want unavailable", err)
+	}
+	if got := r.releases(); !slices.Equal(got, []string{"a1"}) {
+		t.Fatalf("released %q, want the refused request's grant once", got)
+	}
+	if _, err := h.a.Admit(context.Background(), "nope", testVPCName); !errors.Is(err, connectip.ErrUnauthenticated) {
+		t.Fatalf("Admit with an unknown credential: %v, want unauthenticated", err)
+	}
+	if got := r.releases(); len(got) != 1 {
+		t.Fatalf("released %q, want nothing more for a credential Authorize refused", got)
+	}
+}
+
+func TestASuccessfulAdmissionReleasesNothing(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	r := &releasingAuthorizer{harness: h}
+	h.a.cfg.Authorizer = r
+	l := h.admit(credA1)
+	defer func() { _ = l.Close() }()
+	if got := r.releases(); len(got) != 0 {
+		t.Fatalf("released %q after a successful admission", got)
 	}
 }
 

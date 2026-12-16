@@ -21,6 +21,8 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -28,14 +30,21 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/certreload"
 	"go.datum.net/galactic/internal/edge/connectip"
 	"go.datum.net/galactic/internal/edge/masque"
 	"go.datum.net/galactic/internal/edge/masque/authority"
+	"go.datum.net/galactic/internal/edge/masque/concealed"
 	"go.datum.net/galactic/internal/edge/masque/service"
+	"go.datum.net/galactic/internal/edge/masque/tokenauth"
 	"go.datum.net/galactic/internal/logging"
 	"go.datum.net/galactic/internal/metadata"
 )
@@ -64,6 +73,7 @@ type options struct {
 	maxConnectionsPerSource                int
 	retireGrace                            time.Duration
 	certificateNamespace                   string
+	workloadIdentity                       bool
 }
 
 func newRootCommand() *cobra.Command {
@@ -124,6 +134,9 @@ func newRootCommandOptions() (*cobra.Command, *options) {
 			"negative retires at once, and 0 is rejected")
 	f.StringVar(&o.certificateNamespace, "certificate-namespace", "",
 		"Namespace the endpoints' certificate Secrets are read from; empty reads them from the endpoint's own")
+	f.BoolVar(&o.workloadIdentity, "workload-identity", false,
+		"Also admit workloads by their own identity token, against each network's configuration and pool "+
+			"(internal/edge/masque/tokenauth); other credentials still go to the grant authority")
 	return cmd, o
 }
 
@@ -177,7 +190,11 @@ func run(parent context.Context, o *options) error {
 	if err != nil {
 		return err
 	}
-	return service.Run(ctx, o.serviceConfig(c, pod, certs.GetCertificate))
+	cfg := o.serviceConfig(c, pod, certs.GetCertificate)
+	if cfg.Authorizer, err = authorizer(ctx, o, cfg.Authorizer); err != nil {
+		return err
+	}
+	return service.Run(ctx, cfg)
 }
 
 // serviceConfig is the service configuration the flags describe.
@@ -189,8 +206,61 @@ func (o *options) serviceConfig(c client.Client, pod masque.Pod,
 		LegacyServerName:  o.legacyServerName,
 		Client:            c, Provider: o.provider, Authority: o.authority, Listen: o.listen, ListenTCP: o.listenTCP,
 		HealthListen: o.healthListen, ListenerService: o.listenerService,
-		Pod: pod, GetCertificate: getCertificate,
+		Pod: pod, GetCertificate: getCertificate, RequestContext: requestContext(o),
 		Limits: o.limits(), RetireGrace: o.retireGrace, CertificateNamespace: o.certificateNamespace,
 		Authorizer: &authority.Client{Reader: c, URL: o.authorityURL, CAFile: o.authorityCA, TokenFile: o.tokenFile},
 	}
+}
+
+// requestContext is, with --workload-identity, the request step that finds
+// a device's RFC 9729 proof (concealed.Frontend), for tokenauth to check.
+func requestContext(o *options) func(*http.Request) context.Context {
+	if !o.workloadIdentity {
+		return nil
+	}
+	return concealed.Frontend
+}
+
+// authorizer is grants, the grant authority's client, or, with
+// --workload-identity, a router that sends workload identity tokens to
+// tokenauth and every other credential to grants, unchanged. It fails when
+// token admission can't start, rather than run without what the operator
+// asked for.
+func authorizer(ctx context.Context, o *options, grants masque.Authorizer) (masque.Authorizer, error) {
+	if !o.workloadIdentity {
+		return grants, nil
+	}
+	tokens, err := workloadIdentity(ctx, o)
+	if err != nil {
+		return nil, fmt.Errorf("start workload identity admission: %w", err)
+	}
+	return tokenauth.Router{Tokens: tokens, Grants: grants}, nil
+}
+
+// workloadIdentity returns an Authorizer whose networks and configurations
+// follow the cluster.
+func workloadIdentity(ctx context.Context, o *options) (*tokenauth.Authorizer, error) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		corev1.AddToScheme, galacticv1alpha1.AddToScheme, cloudv1alpha1.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			return nil, err
+		}
+	}
+	rest, err := ctrl.GetConfig()
+	if err != nil {
+		return nil, err
+	}
+	c, err := client.NewWithWatch(rest, client.Options{Scheme: scheme})
+	if err != nil {
+		return nil, err
+	}
+	auth, err := tokenauth.New(nil, tokenauth.Options{Unsynced: true})
+	if err != nil {
+		return nil, err
+	}
+	src := &tokenauth.Source{Client: c, Auth: auth, Provider: o.provider, Log: slog.Default()}
+	go src.Run(ctx)
+	return auth, nil
 }

@@ -531,13 +531,14 @@ func (a *Adapter) Admit(ctx context.Context, credential, vpc string) (connectip.
 }
 
 // admit is Admit, returning the outcome it is counted under.
-func (a *Adapter) admit(ctx context.Context, credential, vpc string) (connectip.Lease, string, error) {
+func (a *Adapter) admit(ctx context.Context, credential, vpc string) (_ connectip.Lease, _ string, err error) {
 	a.mu.Lock()
 	began := a.revokeSeq
 	a.mu.Unlock()
 	actx, stopAuthorize := context.WithTimeout(ctx, a.cfg.AuthorizeTimeout)
 	g, err := a.cfg.Authorizer.Authorize(actx, credential, vpc)
 	stopAuthorize()
+	defer a.release(&g, err == nil, &err)
 	if err == nil && !SameEndpoint(connectip.EndpointFromContext(ctx), g.EndpointRef) {
 		return nil, admitForbidden, connectip.ErrForbidden
 	}
@@ -1166,6 +1167,22 @@ func (a *Adapter) markRetiredLocked(g Grant) {
 		}
 	}
 	a.retiredAt[retireKey(g)] = now
+}
+
+// release runs as admit returns. When Authorize issued *g (issued) and admit
+// then refused the request (*err), it tells an Authorizer that implements
+// Releaser that g was never admitted. A failure is logged: g's deadline
+// still bounds it.
+func (a *Adapter) release(g *Grant, issued bool, err *error) {
+	r, ok := a.cfg.Authorizer.(Releaser)
+	if !ok || !issued || *err == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), refreshTimeout)
+	defer cancel()
+	if rerr := r.Release(ctx, *g); rerr != nil {
+		a.log.Warn("could not release a grant that was never admitted", "connector", g.Connector, "error", rerr)
+	}
 }
 
 // retire retires g, bounded by ctx and refreshTimeout. With ctx already

@@ -7,6 +7,17 @@
 package main
 
 import (
+	"bufio"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -15,7 +26,10 @@ import (
 
 	"go.datum.net/galactic/internal/edge/connectip"
 	"go.datum.net/galactic/internal/edge/masque"
+	"go.datum.net/galactic/internal/edge/masque/authority"
+	"go.datum.net/galactic/internal/edge/masque/concealed"
 	"go.datum.net/galactic/internal/edge/masque/service"
+	"go.datum.net/galactic/internal/edge/masque/tokenauth"
 )
 
 // TestMetricsScrape scrapes what --health-listen serves at /metrics, the
@@ -206,5 +220,103 @@ func TestCertificateNamespaceReachesTheServiceConfig(t *testing.T) {
 	cfg := o.serviceConfig(nil, masque.Pod{}, nil)
 	if cfg.CertificateNamespace != "masque-certificates" {
 		t.Fatalf("service.Config.CertificateNamespace = %q, want the flag's value", cfg.CertificateNamespace)
+	}
+}
+
+// TestAuthorizer checks which Authorizer the provider admits with: the grant
+// authority's client alone without --workload-identity, a router with it, and
+// an error when token admission can't start, so the provider never runs
+// without what the operator asked for.
+func TestAuthorizer(t *testing.T) {
+	t.Setenv("KUBERNETES_SERVICE_HOST", "")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	grants := &authority.Client{}
+
+	a, err := authorizer(ctx, &options{}, grants)
+	if err != nil || a != grants {
+		t.Fatalf("authorizer without the flag = %T, %v, want the grant authority's client", a, err)
+	}
+
+	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
+	if err := os.WriteFile(kubeconfig, []byte(`apiVersion: v1
+kind: Config
+clusters: [{name: c, cluster: {server: "https://127.0.0.1:1"}}]
+users: [{name: u, user: {token: t}}]
+contexts: [{name: c, context: {cluster: c, user: u}}]
+current-context: c
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KUBECONFIG", kubeconfig)
+	a, err = authorizer(ctx, &options{workloadIdentity: true}, grants)
+	if router, ok := a.(tokenauth.Router); err != nil || !ok || router.Grants != grants {
+		t.Fatalf("authorizer with the flag = %T, %v, want a router to the grant authority's client", a, err)
+	}
+
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "missing"))
+	if a, err := authorizer(ctx, &options{workloadIdentity: true}, grants); err == nil {
+		t.Fatalf("authorizer with the flag and no cluster to follow = %T, want an error", a)
+	}
+}
+
+// TestRequestContext checks the request step the provider runs: with
+// --workload-identity, one that finds a device's RFC 9729 proof and its
+// connection's exporter output, so the proof verifies; without, none.
+func TestRequestContext(t *testing.T) {
+	if step := requestContext(&options{}); step != nil {
+		t.Fatal("without --workload-identity, the provider runs a request step")
+	}
+	step := requestContext(&options{workloadIdentity: true})
+	if step == nil {
+		t.Fatal("with --workload-identity, the provider runs no request step")
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, found := concealed.FromContext(step(r))
+		switch {
+		case !found:
+			w.WriteHeader(http.StatusUnauthorized)
+		case p.Verify() != nil:
+			w.WriteHeader(http.StatusForbidden)
+		}
+	}))
+	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
+	srv.StartTLS()
+	defer srv.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	addr := srv.Listener.Addr().String()
+	raw, err := (&tls.Dialer{Config: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS13}}).DialContext(
+		t.Context(), "tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := raw.(*tls.Conn)
+	defer func() { _ = conn.Close() }()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := conn.ConnectionState()
+	credential, err := concealed.Present(&state, key, []byte("device key"), addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+addr+"/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(concealed.ProxyAuthorization, credential.Header())
+	if err := req.Write(conn); err != nil {
+		t.Fatal(err)
+	}
+	rsp, err := http.ReadResponse(bufio.NewReader(conn), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rsp.Body.Close()
+	if rsp.StatusCode != http.StatusOK {
+		t.Fatalf("a request with a proof made on its connection: status %d, want 200", rsp.StatusCode)
 	}
 }
