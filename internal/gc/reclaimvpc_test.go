@@ -12,10 +12,7 @@ import (
 	"testing"
 
 	"github.com/vishvananda/netlink"
-	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -61,8 +58,8 @@ func newReclaimHost(t *testing.T, vpcs ...string) *reclaimHost {
 const reclaimTestVPC = "b"
 
 // reclaimClient is edgeTestClient for "a" and reclaimTestVPC, whose
-// EndpointSlice list fails with listErr and whose BGPVRFInstance delete fails
-// with deleteErr while they are set, as for a caller missing the RBAC.
+// BGPAdvertisement list fails with listErr and whose BGPVRFInstance delete
+// fails with deleteErr while they are set, as for a caller missing the RBAC.
 type reclaimClient struct {
 	client.Client
 	listErr, deleteErr error
@@ -73,7 +70,7 @@ func newReclaimClient(t *testing.T) *reclaimClient {
 	c := &reclaimClient{}
 	c.Client = interceptor.NewClient(edgeTestClient(t, "a", reclaimTestVPC).(client.WithWatch), interceptor.Funcs{
 		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-			if _, ok := list.(*discoveryv1.EndpointSliceList); ok && c.listErr != nil {
+			if _, ok := list.(*bgpv1alpha1.BGPAdvertisementList); ok && c.listErr != nil {
 				return c.listErr
 			}
 			return cl.List(ctx, list, opts...)
@@ -102,22 +99,22 @@ func (c *reclaimClient) hasInstance(t *testing.T) bool {
 	return true
 }
 
-var errForbiddenSlices = apierrors.NewForbidden(
-	schema.GroupResource{Group: "discovery.k8s.io", Resource: "endpointslices"}, "",
-	errors.New("galactic-worker cannot list endpointslices"))
+var errForbiddenAdvertisements = apierrors.NewForbidden(
+	bgpv1alpha1.GroupVersion.WithResource("bgpadvertisements").GroupResource(), "",
+	errors.New("galactic-worker cannot list bgpadvertisements"))
 
 // TestReclaimVPCListFailureDeletesNothing is #1749: a reclaim whose
-// EndpointSlice list fails must fail before deleting anything, so the VPC
+// BGPAdvertisement list fails must fail before deleting anything, so the VPC
 // keeps both its VRF and its BGPVRFInstance and the next reclaim starts from
 // whole state. Once the list succeeds, the reclaim removes both.
 func TestReclaimVPCListFailureDeletesNothing(t *testing.T) {
 	ctx := context.Background()
 	h := newReclaimHost(t, reclaimTestVPC)
 	k8s := newReclaimClient(t)
-	k8s.listErr = errForbiddenSlices
+	k8s.listErr = errForbiddenAdvertisements
 
 	if _, err := ReclaimVPC(ctx, k8s, edgeTestNamespace, edgeTestNode, reclaimTestVPC, using()); err == nil {
-		t.Fatal("ReclaimVPC with a forbidden EndpointSlice list = nil, want an error")
+		t.Fatal("ReclaimVPC with a forbidden BGPAdvertisement list = nil, want an error")
 	}
 	if len(h.removed) != 0 || !k8s.hasInstance(t) {
 		t.Fatalf("after a failed reclaim: VRFs removed %v, instance kept %t; want nothing deleted",
@@ -154,20 +151,14 @@ func TestReclaimVPCKeepsInstanceOfStandingVRF(t *testing.T) {
 	}
 }
 
-// TestReclaimVPCKeepsInstanceOfSidecarVRF covers a VRF an ingress sidecar
-// claims through a tenant EndpointSlice: the VRF is not collected, so it
+// TestReclaimVPCKeepsInstanceOfSidecarVRF covers an ingress sidecar's VRF,
+// whose table sits in the sidecar's range: the VRF is never collected, so it
 // stands, and its BGPVRFInstance is kept with it.
 func TestReclaimVPCKeepsInstanceOfSidecarVRF(t *testing.T) {
 	ctx := context.Background()
 	h := newReclaimHost(t, reclaimTestVPC)
+	h.links[0].Table = vrf.SidecarTableIDBase + 1
 	k8s := newReclaimClient(t)
-	if err := k8s.Create(ctx, &discoveryv1.EndpointSlice{
-		ObjectMeta: metav1.ObjectMeta{Name: "tenant-slice", Namespace: "tenant",
-			Labels: map[string]string{crdnames.LabelTenantID: reclaimTestVPC + "-att"}},
-		AddressType: discoveryv1.AddressTypeIPv6,
-	}); err != nil {
-		t.Fatal(err)
-	}
 
 	if _, err := ReclaimVPC(ctx, k8s, edgeTestNamespace, edgeTestNode, reclaimTestVPC, using()); err != nil {
 		t.Fatalf("ReclaimVPC = %v", err)

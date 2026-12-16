@@ -142,9 +142,6 @@ roles:
     - core/secrets:get
     - core/secrets:list
     - core/secrets:watch
-    - discovery.k8s.io/endpointslices:get
-    - discovery.k8s.io/endpointslices:list
-    - discovery.k8s.io/endpointslices:watch
     - events.k8s.io/events:create
     - events.k8s.io/events:patch
     - galactic.datumapis.com/bgpadvertisements/status:get
@@ -251,7 +248,6 @@ roles:
     - galactic.datumapis.com/vpcs:watch
   ClusterRole/galactic-worker:
     - authentication.k8s.io/tokenreviews:create
-    - discovery.k8s.io/endpointslices:list
     - galactic.datumapis.com/bgprouters:get
     - galactic.datumapis.com/bgprouters:list
     - galactic.datumapis.com/bgprouters:watch

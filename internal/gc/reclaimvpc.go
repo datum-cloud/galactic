@@ -17,8 +17,10 @@ import (
 // ReclaimVPC is RunGC's reclamation of one VPC's orphaned BGPVRFInstance and
 // host VRF on nodeName, for the process that owns the VPC's write fence and
 // calls it with the fence held, inside its own commit. It judges the VPC on
-// the same evidence RunGC does: live or unknown BGPAdvertisements, sidecar
-// EndpointSlices, edge attachments and links enslaved to the VRF. It deletes
+// the same evidence RunGC does: live or unknown BGPAdvertisements on this
+// node, the ingress sidecar's gateway advertisement included, edge
+// attachments, links enslaved to the VRF, and a table in the sidecar's range,
+// which it never collects. It deletes
 // under the VRF lock, so a link enslaved since collection keeps both. It
 // never takes the fence itself. BGPAdvertisements are left to RunGC.
 //
