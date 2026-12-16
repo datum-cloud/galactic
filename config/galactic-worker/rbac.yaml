@@ -37,12 +37,6 @@ rules:
   - apiGroups: ["galactic.datumapis.com"]
     resources: ["servicevipbindings"]
     verbs: ["get", "list", "watch"]
-  # A VPC reclaim (internal/gc.ReclaimVPC) keeps a VRF an ingress sidecar
-  # claims, which it finds by listing the EndpointSlices carrying the
-  # tenant-id label, cluster-wide and uncached (#1749).
-  - apiGroups: ["discovery.k8s.io"]
-    resources: ["endpointslices"]
-    verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

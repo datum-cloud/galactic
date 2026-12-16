@@ -213,7 +213,7 @@ func (f *fakeHostState) failReclaims(err error, dropVRF bool) {
 }
 
 // TestHostRetriesFailedReclaim is #1749. A reclaim that fails, as one did on
-// a forbidden EndpointSlice list, is retried while the VPC keeps its state;
+// a forbidden BGPAdvertisement list, is retried while the VPC keeps its state;
 // one that fails after removing the VRF leaves the BGPVRFInstance, which
 // Worker still reclaims rather than forgetting the scope, since router GC
 // leaves a scope Worker owns alone.
@@ -229,7 +229,7 @@ func TestHostRetriesFailedReclaim(t *testing.T) {
 	e.idle()
 
 	// The last attachment leaves; every reclaim fails before deleting.
-	h.failReclaims(errors.New("list tenant EndpointSlices: forbidden"), false)
+	h.failReclaims(errors.New("list BGPAdvertisements: forbidden"), false)
 	h.set(vpcA, 0)
 	e.w.HostChanged(vpcA)
 	e.idle()

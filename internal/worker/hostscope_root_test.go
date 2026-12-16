@@ -677,9 +677,10 @@ func TestHostScopeTwoVPCsSameGuestIP(t *testing.T) {
 	f.probeSockets("reclaim the unused VPC")
 }
 
-// TestWorkerReclaimsOrphanedVRF plants a bare VRF in the host namespace, as
-// the MASQUE conformance row's canary does: no claim, no BGPVRFInstance, no
-// link and a table Galactic never allocates. Worker takes its scope, so
+// TestWorkerReclaimsOrphanedVRF plants a bare VRF in the host namespace: no
+// claim, no BGPVRFInstance, no link, and a table in the reserved band between
+// vrf.HostTableIDMax and vrf.SidecarTableIDBase, which the host never
+// allocates and GC does not take for a sidecar's. Worker takes its scope, so
 // galactic-router's GC leaves it to Worker, and Worker removes it through
 // the real Kernel.Reclaim once it has gone unused for HostGrace.
 func TestWorkerReclaimsOrphanedVRF(t *testing.T) {
@@ -691,7 +692,7 @@ func TestWorkerReclaimsOrphanedVRF(t *testing.T) {
 
 	name := intf.GenerateInterfaceNameVRF(vpc)
 	f.in(func() error {
-		l := &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: name}, Table: 0xffff0}
+		l := &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: name}, Table: vrf.SidecarTableIDBase - 0x10}
 		if err := netlink.LinkAdd(l); err != nil {
 			return err
 		}
