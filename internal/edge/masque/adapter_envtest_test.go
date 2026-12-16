@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/watch"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
@@ -74,11 +75,12 @@ var shortParams = claim.Params{Duration: time.Second, MaxDrift: 0.001, Margin: 1
 // programs and releases attachments as the node agent would. The adapter
 // runs as the provider pod's ServiceAccount with its pod-bound token.
 type coreFixture struct {
-	t      *testing.T
-	cfg    *rest.Config
-	scheme *runtime.Scheme
-	admin  client.Client
-	vpc    *cloudv1alpha1.VPC
+	t       *testing.T
+	cfg     *rest.Config
+	scheme  *runtime.Scheme
+	admin   client.Client
+	watcher client.WithWatch
+	vpc     *cloudv1alpha1.VPC
 
 	mu    sync.Mutex
 	hosts map[string]*os.File
@@ -112,11 +114,11 @@ func startCore(t *testing.T) *coreFixture {
 	utilruntime.Must(galacticv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(cloudv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(bgpv1alpha1.AddToScheme(scheme))
-	admin, err := client.New(cfg, client.Options{Scheme: scheme})
+	admin, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &coreFixture{t: t, cfg: cfg, scheme: scheme, admin: admin, hosts: map[string]*os.File{},
+	f := &coreFixture{t: t, cfg: cfg, scheme: scheme, admin: admin, watcher: admin, hosts: map[string]*os.File{},
 		grants: map[string]Grant{}, issued: map[string]int{}}
 	t.Cleanup(func() {
 		f.mu.Lock()
@@ -749,29 +751,53 @@ func (f *coreFixture) checkCapabilityNotGranted(t *testing.T, a *Adapter) {
 func (f *coreFixture) checkPrefixNotGranted(t *testing.T, a *Adapter, credential string,
 	svc *galacticv1alpha1.EdgeService, prefix string) {
 	t.Helper()
+	name := provider.RouteName(string(f.vpc.UID), netip.MustParsePrefix(prefix))
+	stream, err := f.watcher.Watch(context.Background(), &galacticv1alpha1.EdgeRouteList{},
+		client.InNamespace(coreProviderNS), client.MatchingFields{"metadata.name": name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Stop()
 	f.connector(credential, svc, prefix)
-	_, err := a.Admit(context.Background(), credential, f.vpc.Name)
+	_, err = a.Admit(context.Background(), credential, f.vpc.Name)
 	if !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), string(admission.PrefixNotGranted)) {
 		t.Fatalf("Admit = %v, want a PrefixNotGranted refusal for %s", err, prefix)
 	}
-	var routes galacticv1alpha1.EdgeRouteList
-	if err := f.admin.List(context.Background(), &routes); err != nil {
-		t.Fatal(err)
-	}
-	// Core refuses the claim on the route the adapter wrote, so the route
-	// exists: finding none would make the checks below vacuous.
-	found := 0
-	for _, rt := range routes.Items {
-		if rt.Spec.Prefix != prefix {
-			continue
+	// Core can delete the released route as soon as its attachment goes. Keep
+	// its watch history instead of racing that deletion with a fresh list.
+	refused := false
+	released := false
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	for !refused || !released {
+		select {
+		case <-deadline.C:
+			t.Fatalf("route history for %s has refused=%t and released=%t, want both", prefix, refused, released)
+		case event, ok := <-stream.ResultChan():
+			if !ok {
+				t.Fatalf("route watch for %s ended before its refusal and release", prefix)
+			}
+			if event.Type == watch.Error {
+				t.Fatalf("route watch for %s failed: %v", prefix, event.Object)
+			}
+			rt, ok := event.Object.(*galacticv1alpha1.EdgeRoute)
+			if !ok {
+				t.Fatalf("route watch for %s returned %T", prefix, event.Object)
+			}
+			if rt.Spec.Prefix != prefix {
+				t.Fatalf("route %s has prefix %s, want %s", rt.Name, rt.Spec.Prefix, prefix)
+			}
+			if rt.Status.Accepted != nil {
+				t.Fatalf("ungranted route for %s was accepted: %+v", prefix, rt.Status.Accepted)
+			}
+			if cond := meta.FindStatusCondition(rt.Status.Conditions, galacticv1alpha1.EdgeRouteClaimed); cond != nil &&
+				cond.Status == metav1.ConditionFalse && cond.Reason == string(admission.PrefixNotGranted) {
+				refused = true
+			}
+			if rt.Spec.Claim != nil && rt.Spec.Claim.Released {
+				released = true
+			}
 		}
-		found++
-		if rt.Status.Accepted != nil || rt.Spec.Claim == nil || !rt.Spec.Claim.Released {
-			t.Fatalf("a refused route is accepted or still claimed: %+v %+v", rt.Spec.Claim, rt.Status.Accepted)
-		}
-	}
-	if found != 1 {
-		t.Fatalf("found %d routes for %s, want the 1 refused claim", found, prefix)
 	}
 }
 
