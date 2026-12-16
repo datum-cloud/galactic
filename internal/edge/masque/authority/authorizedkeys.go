@@ -324,6 +324,7 @@ func (c *AuthorizedKeyController) Run(ctx context.Context) {
 		&wake.Watch{List: &galacticv1alpha1.MASQUEEndpointList{}, Options: []client.ListOption{in}, IgnoreStatus: true},
 		&wake.Watch{List: &corev1.ConfigMapList{}, Options: []client.ListOption{in, client.HasLabels{endpoints.FenceLabel}}},
 	)
+	c.static.Changed = c.wakeup.Fire
 	c.static.Start(ctx)
 	(&wake.Loop{Trigger: c.wakeup, Backoff: c.Retry, Pass: func(ctx context.Context) error {
 		ctx, cancel := context.WithTimeout(ctx, syncTimeout)
@@ -415,6 +416,7 @@ func (c *AuthorizedKeyController) watchTenants(watcher client.WithWatch) {
 			&wake.Watch{List: &cloudv1alpha1.VPCList{}, Options: []client.ListOption{in}},
 			&wake.Watch{List: &galacticv1alpha1.TrafficPolicyList{}, Options: []client.ListOption{in}, IgnoreStatus: true},
 		)
+		set.Changed = c.wakeup.Fire
 		set.Start(ctx)
 		c.tenants[ns] = &tenantWatch{set: set, cancel: cancel}
 	}

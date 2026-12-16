@@ -216,6 +216,9 @@ func TestKeyControllerSyncsByBackoffWhileAWatchIsDown(t *testing.T) {
 		c := e.ready(key)
 		return c != nil && c.Reason == ReasonAuthorized
 	})
+	// Let the authorization event and every Sync caused by its writes settle.
+	// The subsequent watch closure must start the retry without an object event.
+	time.Sleep(500 * time.Millisecond)
 	down.Store(true)
 	mu.Lock()
 	for _, w := range streams {
