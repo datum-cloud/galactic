@@ -6,6 +6,7 @@ package gobgp
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"maps"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.miloapis.com/instrumentation/metrics"
 
+	"go.datum.net/galactic/internal/plumbing/ebpf/egressroutemap"
 	"go.datum.net/galactic/internal/plumbing/srv6"
 )
 
@@ -31,8 +33,9 @@ const (
 // Kernel-facing steps of the VRF route installer. Package vars so tests can
 // drive it without root or a pinned egress_route_table.
 var (
-	vrfRouteAdd = srv6.RouteEgressAdd
-	vrfRouteDel = srv6.RouteEgressDel
+	vrfRouteAdd   = srv6.RouteEgressAddECMP
+	vrfRouteDel   = srv6.RouteEgressDel
+	vrfRoutePrune = srv6.PruneEgressECMPGroups
 )
 
 // labelRouter is the log attribute and metric label naming a BGPRouter by its
@@ -72,6 +75,13 @@ type vrfRouteKey struct {
 // whenever the main table changes, and on a timer, until it installs or its
 // path is withdrawn.
 //
+// A route several originators advertise is installed toward all of their SIDs,
+// as an ECMP group in the datapath. One installed without every SID, because
+// some did not resolve yet, stays pending until all of them do. A route with
+// several SIDs is also reinstalled on every retry pass, so its paths follow
+// next-hop changes in the main table: galactic-cni's neighbor refresh leaves
+// ECMP groups to this runtime.
+//
 // mu serializes every write this runtime makes to egress_route_table, so a
 // retry can never reinstall a route the watcher has withdrawn meanwhile.
 // A retry takes it per route rather than for the whole pass, since an
@@ -79,8 +89,12 @@ type vrfRouteKey struct {
 // wait for all of them.
 type vrfRoutes struct {
 	mu sync.Mutex
-	// pending maps each route whose last install failed to its gateway.
-	pending map[vrfRouteKey]net.IP
+	// pending maps each route whose last install failed, or left out a
+	// gateway, to its gateways.
+	pending map[vrfRouteKey][]net.IP
+	// multi maps each route installed toward more than one gateway to its
+	// gateways.
+	multi map[vrfRouteKey][]net.IP
 	// origins holds every live originator's gateway for each route.
 	origins routeOrigins[vrfRouteKey]
 
@@ -95,7 +109,8 @@ type vrfRoutes struct {
 
 func newVRFRoutes(report func(int)) *vrfRoutes {
 	return &vrfRoutes{
-		pending:  make(map[vrfRouteKey]net.IP),
+		pending:  make(map[vrfRouteKey][]net.IP),
+		multi:    make(map[vrfRouteKey][]net.IP),
 		origins:  newRouteOrigins[vrfRouteKey](),
 		report:   report,
 		retry:    vrfRouteRetry,
@@ -104,7 +119,7 @@ func newVRFRoutes(report func(int)) *vrfRoutes {
 }
 
 // install records origin's path toward gw for key and writes key's route
-// toward it, recording it for retry on failure.
+// toward every live originator's gateway, recording it for retry on failure.
 func (v *vrfRoutes) install(key vrfRouteKey, origin string, gw net.IP) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -112,17 +127,18 @@ func (v *vrfRoutes) install(key vrfRouteKey, origin string, gw net.IP) {
 }
 
 // withdraw drops origin's path for key. While another originator still
-// advertises key, its route moves to that originator's gateway if it was
-// using origin's; otherwise retrying stops and the route is removed.
+// advertises key, its route keeps the remaining originators' gateways;
+// otherwise retrying stops and the route is removed.
 func (v *vrfRoutes) withdraw(key vrfRouteKey, origin string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if gw, changed, remaining := v.origins.remove(key, origin); remaining {
+	if gws, changed, remaining := v.origins.remove(key, origin); remaining {
 		if changed {
-			v.installLocked(key, gw)
+			v.installLocked(key, gws)
 		}
 		return nil
 	}
+	delete(v.multi, key)
 	if _, ok := v.pending[key]; ok {
 		delete(v.pending, key)
 		v.reportLocked()
@@ -136,6 +152,11 @@ func (v *vrfRoutes) forgetTable(tableID uint32) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.origins.forget(func(key vrfRouteKey) bool { return key.tableID == tableID })
+	for key := range v.multi {
+		if key.tableID == tableID {
+			delete(v.multi, key)
+		}
+	}
 	changed := false
 	for key := range v.pending {
 		if key.tableID == tableID {
@@ -149,14 +170,24 @@ func (v *vrfRoutes) forgetTable(tableID uint32) {
 }
 
 // installLocked logs the start and end of a failure rather than every attempt.
-func (v *vrfRoutes) installLocked(key vrfRouteKey, gw net.IP) {
+func (v *vrfRoutes) installLocked(key vrfRouteKey, gws []net.IP) {
 	_, wasFailing := v.pending[key]
-	if err := vrfRouteAdd(prefixToIPNet(key.prefix), gw, key.tableID); err != nil {
+	err := vrfRouteAdd(prefixToIPNet(key.prefix), gws, key.tableID)
+	partial := errors.Is(err, egressroutemap.ErrECMPPathsUnresolved)
+	if len(gws) > 1 && (err == nil || partial) {
+		v.multi[key] = gws
+	} else {
+		delete(v.multi, key)
+	}
+	if err != nil {
 		if !wasFailing {
-			slog.Warn("vrfRoutes: route install failed; retrying as the underlay changes",
-				"prefix", key.prefix, "gw", gw, "table", key.tableID, "err", err)
+			msg := "vrfRoutes: route install failed; retrying as the underlay changes"
+			if partial {
+				msg = "vrfRoutes: route installed without every gateway; retrying the rest as the underlay changes"
+			}
+			slog.Warn(msg, "prefix", key.prefix, "gateways", gws, "table", key.tableID, "err", err)
 		}
-		v.pending[key] = gw
+		v.pending[key] = gws
 		if !wasFailing {
 			v.reportLocked()
 		}
@@ -166,7 +197,7 @@ func (v *vrfRoutes) installLocked(key vrfRouteKey, gw net.IP) {
 		delete(v.pending, key)
 		v.reportLocked()
 		slog.Info("vrfRoutes: route installed after earlier failures",
-			"prefix", key.prefix, "gw", gw, "table", key.tableID)
+			"prefix", key.prefix, "gateways", gws, "table", key.tableID)
 	}
 }
 
@@ -176,25 +207,47 @@ func (v *vrfRoutes) reportLocked() {
 	}
 }
 
-// retryPending makes one attempt at every pending route. A route withdrawn,
-// installed or given a new gateway since the snapshot was taken is left to
-// whoever changed it.
+// retryPending makes one attempt at every pending route, and reinstalls every
+// route with more than one gateway so its paths' next hops stay current. A
+// route withdrawn, installed or given new gateways since the snapshot was
+// taken is left to whoever changed it.
 func (v *vrfRoutes) retryPending() {
 	v.mu.Lock()
-	snapshot := maps.Clone(v.pending)
+	snapshot := maps.Clone(v.multi)
+	maps.Copy(snapshot, v.pending)
 	v.mu.Unlock()
 
-	for key, gw := range snapshot {
+	for key, gws := range snapshot {
 		v.mu.Lock()
-		if current, ok := v.pending[key]; ok && current.Equal(gw) {
-			v.installLocked(key, gw)
+		current, ok := v.pending[key]
+		if !ok {
+			current, ok = v.multi[key]
+		}
+		if ok && sameGateways(current, gws) {
+			v.installLocked(key, gws)
 		}
 		v.mu.Unlock()
 	}
 }
 
+// prune deletes the ECMP groups no route names, such as one left behind when
+// an earlier run exited between publishing a group and deleting the one it
+// replaced. It holds mu, so none of this runtime's own writes is in flight.
+func (v *vrfRoutes) prune() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	n, err := vrfRoutePrune()
+	switch {
+	case err != nil:
+		slog.Warn("vrfRoutes: could not prune unused ECMP groups", "err", err)
+	case n > 0:
+		slog.Info("vrfRoutes: pruned unused ECMP groups", "count", n)
+	}
+}
+
 // run retries pending routes until ctx is done.
 func (v *vrfRoutes) run(ctx context.Context) {
+	v.prune()
 	ticker := time.NewTicker(v.retry)
 	defer ticker.Stop()
 	debounce := time.NewTimer(0)
@@ -220,6 +273,10 @@ func (v *vrfRoutes) run(ctx context.Context) {
 				changes = v.subscribe(ctx)
 			}
 			v.retryPending()
+			// A group can also be orphaned by another writer replacing
+			// its route, as galactic-edge does with a pass-through entry
+			// when a prefix moves to this node.
+			v.prune()
 		}
 	}
 }

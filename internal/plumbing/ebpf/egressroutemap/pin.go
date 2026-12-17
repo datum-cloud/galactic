@@ -5,8 +5,10 @@
 package egressroutemap
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 
 	"github.com/cilium/ebpf"
@@ -21,14 +23,40 @@ import (
 //
 // The returned closer should be closed once at process shutdown for a long-lived
 // caller, or immediately after use for a short-lived one. Either way it releases
-// only this process's own descriptor, never the map's pinned lifetime.
+// only this process's own descriptors, never the maps' pinned lifetime.
+//
+// egress_ecmp_groups is opened alongside when it is pinned. A datapath older
+// than it has no such pin, and the table then has no ECMP group store; see
+// WithECMPGroups.
 func OpenPinnedEgressRouteTable(pinDir string) (*EgressRouteTable, io.Closer, error) {
 	m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, prog.UsidMapEgressRouteTable), nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("egressroutemap: open pinned map %q under %q: %w",
 			prog.UsidMapEgressRouteTable, pinDir, err)
 	}
-	return NewEgressRouteTable(usidmap.KernelTable{Map: m}), m, nil
+	table := NewEgressRouteTable(usidmap.KernelTable{Map: m})
+	groups, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, prog.UsidMapEgressEcmpGroups), nil)
+	switch {
+	case err == nil:
+		return table.WithECMPGroups(KernelECMPGroupStore{Map: groups}), closers{m, groups}, nil
+	case errors.Is(err, os.ErrNotExist):
+		return table, m, nil
+	default:
+		_ = m.Close()
+		return nil, nil, fmt.Errorf("egressroutemap: open pinned map %q under %q: %w",
+			prog.UsidMapEgressEcmpGroups, pinDir, err)
+	}
+}
+
+// closers closes each of its members, returning every error.
+type closers []io.Closer
+
+func (c closers) Close() error {
+	var errs []error
+	for _, closer := range c {
+		errs = append(errs, closer.Close())
+	}
+	return errors.Join(errs...)
 }
 
 // OpenPinnedNodeSourceAddress opens node_src_addr_table from its pinned path

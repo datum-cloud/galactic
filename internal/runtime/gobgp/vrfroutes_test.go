@@ -9,11 +9,14 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"go.datum.net/galactic/internal/plumbing/ebpf/egressroutemap"
 )
 
 // fakeEgressTable stands in for egress_route_table. A gateway installs only
@@ -30,21 +33,33 @@ func newFakeEgressTable(t *testing.T) *fakeEgressTable {
 	t.Helper()
 	f := &fakeEgressTable{usable: make(map[string]bool), entries: make(map[vrfRouteKey]string)}
 
-	prevAdd, prevDel, prevWatch := vrfRouteAdd, vrfRouteDel, watchMainRouteChanges
+	prevAdd, prevDel, prevWatch, prevPrune := vrfRouteAdd, vrfRouteDel, watchMainRouteChanges, vrfRoutePrune
 	t.Cleanup(func() {
-		vrfRouteAdd, vrfRouteDel, watchMainRouteChanges = prevAdd, prevDel, prevWatch
+		vrfRouteAdd, vrfRouteDel, watchMainRouteChanges, vrfRoutePrune = prevAdd, prevDel, prevWatch, prevPrune
 	})
 
-	vrfRouteAdd = func(prefix *net.IPNet, gw net.IP, tableID uint32) error {
+	// As RegisterECMP: a gateway that is not usable is left out, the entry
+	// is written toward the rest, and with none usable nothing is written.
+	vrfRouteAdd = func(prefix *net.IPNet, gws []net.IP, tableID uint32) error {
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		f.adds++
-		if !f.usable[gw.String()] {
+		var installed []string
+		for _, gw := range gws {
+			if f.usable[gw.String()] {
+				installed = append(installed, gw.String())
+			}
+		}
+		if len(installed) == 0 {
 			return errors.New("no route to sid over an SRv6 uplink")
 		}
-		f.entries[vrfRouteKey{tableID: tableID, prefix: mustPrefixFromIPNet(t, prefix)}] = gw.String()
+		f.entries[vrfRouteKey{tableID: tableID, prefix: mustPrefixFromIPNet(t, prefix)}] = strings.Join(installed, ",")
+		if len(installed) < len(gws) {
+			return egressroutemap.ErrECMPPathsUnresolved
+		}
 		return nil
 	}
+	vrfRoutePrune = func() (int, error) { return 0, nil }
 	vrfRouteDel = func(prefix *net.IPNet, tableID uint32) error {
 		f.mu.Lock()
 		defer f.mu.Unlock()

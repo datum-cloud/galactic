@@ -70,6 +70,9 @@ var DefaultPrefix = &net.IPNet{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)}
 // the more specific entry priority.
 type EgressRouteTable struct {
 	table usidmap.Table
+	// ecmp is egress_ecmp_groups, or nil against a datapath without it. See
+	// WithECMPGroups.
+	ecmp ECMPGroupStore
 }
 
 // NewEgressRouteTable wraps table as an EgressRouteTable. Production callers
@@ -574,19 +577,53 @@ func (t *EgressRouteTable) UnregisterUnlessPassThroughAs(tableID uint32, prefix 
 
 // Unregister removes egress_route_table's entry for (tableID, prefix). An entry
 // that is already absent is not an error, matching the other map writers in
-// this codebase.
+// this codebase. An entry naming an ECMP group takes its group with it.
 func (t *EgressRouteTable) Unregister(tableID uint32, prefix *net.IPNet) error {
 	key, err := buildKey(tableID, prefix)
 	if err != nil {
 		return fmt.Errorf("egressroutemap: egress_route_table: unregister: %w", err)
 	}
+	groupID, hadGroup := t.ownedECMPGroup(key)
 	if err := t.table.Delete(key); err != nil {
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
 			return nil
 		}
 		return fmt.Errorf("egressroutemap: egress_route_table: unregister table=%d prefix=%s: %w", tableID, prefix, err)
 	}
+	t.deleteECMPGroup(groupID, hadGroup)
 	return nil
+}
+
+// UnregisterIfSID removes the entry for (tableID, prefix) only while it
+// encapsulates toward sid, alone or as one path of its ECMP group, and keeps a
+// pass-through entry owner owns. It reads the entry just before deleting it,
+// as the map offers no compare-and-delete.
+func (t *EgressRouteTable) UnregisterIfSID(tableID uint32, prefix *net.IPNet, sid net.IP,
+	owner PassThroughOwner) error {
+	key, err := buildKey(tableID, prefix)
+	if err != nil {
+		return fmt.Errorf("egressroutemap: egress_route_table: unregister: %w", err)
+	}
+	rawSID, err := sidTo16(sid)
+	if err != nil {
+		return fmt.Errorf("egressroutemap: egress_route_table: unregister: %w", err)
+	}
+	var value prog.UsidEgressRouteValue
+	switch err := t.table.Lookup(key, &value); {
+	case errors.Is(err, ebpf.ErrKeyNotExist):
+		return nil
+	case err != nil:
+		return fmt.Errorf("egressroutemap: egress_route_table: unregister table=%d prefix=%s: %w", tableID, prefix, err)
+	case isECMPSentinel(value):
+		if !t.ecmpGroupHasSID(key, rawSID) {
+			return nil
+		}
+	case value.Sid != rawSID:
+		return nil
+	case value.LinkIfindex == 0 && PassThroughOwner(value.Sid[0]) == owner:
+		return nil
+	}
+	return t.Unregister(tableID, prefix)
 }
 
 // NodeSourceAddress is the read/write API for node_src_addr_table: this node's
@@ -913,6 +950,11 @@ func (t *EgressRouteTable) Refresh(
 		result.Scanned++
 		if value.LinkIfindex == 0 {
 			continue // pass-through: nothing was resolved, nothing to refresh
+		}
+		if isECMPSentinel(value) {
+			// galactic-router owns ECMP groups and re-resolves their
+			// paths itself whenever the main table changes.
+			continue
 		}
 		if _, foreign := foreignTableIDs[key.TableId]; foreign {
 			result.Skipped++
