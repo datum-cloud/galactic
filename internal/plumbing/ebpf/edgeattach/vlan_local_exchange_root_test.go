@@ -324,6 +324,69 @@ func vxServe(t *testing.T, be ns.NetNS) {
 	}()
 }
 
+// vtAwaitOperUp waits until each named link in n reports IF_OPER_UP. A veth
+// brought up before its peer gets its carrier later, from the peer's open, and
+// the kernel attaches its TX qdisc only when the linkwatch work handles that
+// carrier event, asynchronously and under RTNL. Until then the link transmits
+// through noop_qdisc, which drops every packet, while it still receives.
+// Linkwatch sets the operational state and activates the qdisc in one
+// RTNL-held step and announces the change after both, so a link that reports
+// IF_OPER_UP can send.
+func vtAwaitOperUp(t *testing.T, n ns.NetNS, names ...string) {
+	t.Helper()
+	const wait = 10 * time.Second
+	updates := make(chan netlink.LinkUpdate, 64)
+	done := make(chan struct{})
+	defer close(done)
+	pending := map[int]string{}
+	in(t, n, func() error {
+		// Subscribe before reading each link, so a change between the two
+		// still arrives as an update.
+		if err := netlink.LinkSubscribeWithOptions(updates, done, netlink.LinkSubscribeOptions{}); err != nil {
+			return fmt.Errorf("subscribe to link updates: %w", err)
+		}
+		for _, name := range names {
+			l, err := netlink.LinkByName(name)
+			if err != nil {
+				return err
+			}
+			if l.Attrs().OperState != netlink.OperUp {
+				pending[l.Attrs().Index] = name
+			}
+		}
+		return nil
+	})
+	deadline := time.After(wait)
+	for len(pending) > 0 {
+		select {
+		case u, ok := <-updates:
+			if !ok {
+				t.Fatalf("link updates ended while waiting for %v to come up", pending)
+			}
+			if u.Attrs().OperState == netlink.OperUp {
+				delete(pending, u.Attrs().Index)
+			}
+		case <-deadline:
+			t.Fatalf("links %v not operationally up after %s", pending, wait)
+		}
+	}
+}
+
+// vxAwaitPath waits for every link the exchange's packets cross to be able to
+// send: the gateway's public side and the backend's host link in gw, the pod
+// link in be, and the client's links in rtr. The reply is the first packet the
+// lab sends through the public side's qdisc.
+func (l *vtLab) vxAwaitPath(be ns.NetNS, topo vtTopo) {
+	l.t.Helper()
+	gw := []string{vtPub, l.pubLogical, vxHostLink}
+	if topo.pubBond {
+		gw = append(gw, vtPubMember)
+	}
+	vtAwaitOperUp(l.t, l.gw, gw...)
+	vtAwaitOperUp(l.t, be, vxPodLink)
+	vtAwaitOperUp(l.t, l.rtrNS, vtRtr, l.rtrLogical)
+}
+
 // vxExchange sends payload from the client in rtr to f's VIP over proto and
 // returns the reply.
 func (l *vtLab) vxExchange(f vxFamily, proto string, payload []byte) ([]byte, error) {
@@ -456,6 +519,7 @@ func TestVLANTransport_SameNodeExchange(t *testing.T) {
 				})
 				l.vxClient()
 				vxServe(t, be)
+				l.vxAwaitPath(be, topo)
 
 				for _, f := range vxFamilies() {
 					for _, proto := range []string{"udp", "tcp"} {
