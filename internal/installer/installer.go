@@ -222,11 +222,21 @@ func resolveLogLevel() string {
 	return config.NormalizeLogLevel(os.Getenv(config.EnvLogLevel))
 }
 
-// resolveEgressShardSIDs reads the fabric-wide egress shard membership list
-// from the environment. An unset or empty value means no shard is configured
-// yet and is written into the conflist verbatim, with no default substituted.
-func resolveEgressShardSIDs() string {
-	return os.Getenv(config.EnvCNIEgressShardSIDs)
+// resolveEgressShardSIDs reads node's egress shard list from the environment:
+// its GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE entry when it has one, otherwise
+// the shared GALACTIC_CNI_EGRESS_SHARD_SIDS. An unset or empty value means no
+// shard is configured yet and is written into the conflist verbatim, with no
+// default substituted. A malformed per-node value is an error.
+func resolveEgressShardSIDs(node string) (string, error) {
+	sids, own, err := config.ResolveEgressShardSIDs(os.Getenv, node)
+	if err != nil {
+		return "", fmt.Errorf("per-node egress shard order: %w", err)
+	}
+	if own {
+		slog.Info("Using this node's own egress shard order", "shardSIDs", sids,
+			"shared", os.Getenv(config.EnvCNIEgressShardSIDs))
+	}
+	return sids, nil
 }
 
 // resolveNAT64Prefix reads the fabric-wide NAT64 prefix list from the
@@ -367,7 +377,10 @@ func Bootstrap(ctx context.Context, nodeName string) error {
 
 	// 4. Write static conflist to /host/etc/cni/net.d/10-galactic.conflist
 	logLevel := resolveLogLevel()
-	egressShardSIDs := resolveEgressShardSIDs()
+	egressShardSIDs, err := resolveEgressShardSIDs(nodeName)
+	if err != nil {
+		return err
+	}
 	nat64Prefix := resolveNAT64Prefix()
 	if err := applyNodeInterfaces(nodeName); err != nil {
 		return err

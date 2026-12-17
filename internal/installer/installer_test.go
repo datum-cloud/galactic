@@ -78,14 +78,30 @@ func TestResolveLogLevel(t *testing.T) {
 func TestResolveEgressShardSIDs(t *testing.T) {
 	// Unset: no default to normalize to, unlike resolveLogLevel -- empty
 	// means "no shard configured yet," written into the conflist verbatim.
-	if got := resolveEgressShardSIDs(); got != "" {
-		t.Errorf("resolveEgressShardSIDs() = %q, want empty when unset", got)
+	if got, err := resolveEgressShardSIDs("test-node"); err != nil || got != "" {
+		t.Errorf("resolveEgressShardSIDs() = %q, %v; want empty when unset", got, err)
 	}
 
 	const want = "2001:db8:ff01:1:e001::,2001:db8:ff03:1:e001::"
 	t.Setenv(config.EnvCNIEgressShardSIDs, want)
-	if got := resolveEgressShardSIDs(); got != want {
-		t.Errorf("resolveEgressShardSIDs() = %q, want %q", got, want)
+	if got, err := resolveEgressShardSIDs("test-node"); err != nil || got != want {
+		t.Errorf("resolveEgressShardSIDs() = %q, %v; want %q", got, err, want)
+	}
+
+	// This node's own entry puts its local shard first; another node's entry
+	// leaves it on the shared list.
+	t.Setenv(config.EnvCNIEgressShardSIDsByNode,
+		"test-node=2001:db8:ff03:1:e001::,2001:db8:ff01:1:e001::;other-node=2001:db8:ff01:1:e001::")
+	if got, err := resolveEgressShardSIDs("test-node"); err != nil || got != "2001:db8:ff03:1:e001::,2001:db8:ff01:1:e001::" {
+		t.Errorf("resolveEgressShardSIDs(test-node) = %q, %v; want this node's own order", got, err)
+	}
+	if got, err := resolveEgressShardSIDs("third-node"); err != nil || got != want {
+		t.Errorf("resolveEgressShardSIDs(third-node) = %q, %v; want the shared list %q", got, err, want)
+	}
+
+	t.Setenv(config.EnvCNIEgressShardSIDsByNode, "test-node")
+	if got, err := resolveEgressShardSIDs("test-node"); err == nil {
+		t.Errorf("resolveEgressShardSIDs() = %q, want an error for a malformed entry", got)
 	}
 }
 
@@ -296,6 +312,48 @@ func TestBootstrap(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "node identity check failed") {
 			t.Fatalf("expected node identity check failure, got: %v", err)
+		}
+	})
+
+	t.Run("per-node egress shard order goes into the conflist", func(t *testing.T) {
+		addrListFn = func(family int) ([]netlink.Addr, error) {
+			if family == netlink.FAMILY_V4 {
+				return []netlink.Addr{
+					{IPNet: &net.IPNet{IP: net.ParseIP("192.168.1.10"), Mask: net.CIDRMask(24, 32)}},
+				}, nil
+			}
+			return nil, nil
+		}
+		const shared = "2001:db8:ff01:1:e001::,2001:db8:ff03:1:e001::"
+		t.Setenv(config.EnvCNIEgressShardSIDs, shared)
+
+		for _, tc := range []struct {
+			byNode, want string
+		}{
+			// This node runs the second shard, so its own entry puts it first.
+			{"test-node=2001:db8:ff03:1:e001::,2001:db8:ff01:1:e001::", "2001:db8:ff03:1:e001::,2001:db8:ff01:1:e001::"},
+			// No entry for this node: the shared list is written unchanged.
+			{"other-node=2001:db8:ff03:1:e001::", shared},
+		} {
+			t.Setenv(config.EnvCNIEgressShardSIDsByNode, tc.byNode)
+			if err := Bootstrap(context.Background(), "test-node"); err != nil {
+				t.Fatalf("Bootstrap(%s=%q) failed: %v", config.EnvCNIEgressShardSIDsByNode, tc.byNode, err)
+			}
+			conflist, err := hostconf.Load(HostConflist, hostconf.PluginType)
+			if err != nil {
+				t.Fatalf("failed to read conflist: %v", err)
+			}
+			if conflist.EgressShardSIDs != tc.want {
+				t.Errorf("%s=%q: conflist egress_shard_sids = %q, want %q",
+					config.EnvCNIEgressShardSIDsByNode, tc.byNode, conflist.EgressShardSIDs, tc.want)
+			}
+		}
+
+		t.Setenv(config.EnvCNIEgressShardSIDsByNode, "test-node=not-an-ip")
+		err := Bootstrap(context.Background(), "test-node")
+		if err == nil || !strings.Contains(err.Error(), config.EnvCNIEgressShardSIDsByNode) {
+			t.Fatalf("Bootstrap with a malformed entry: error = %v, want one naming %s",
+				err, config.EnvCNIEgressShardSIDsByNode)
 		}
 	})
 
