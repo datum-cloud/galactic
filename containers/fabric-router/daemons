@@ -12,12 +12,13 @@ eigrpd=no
 babeld=no
 sharpd=no
 pbrd=no
-bfdd=no
+bfdd=yes
 fabricd=no
 vrrpd=no
 pathd=no
 
 vtysh_enable=yes
+# bfdd holds no sessions until a peer's transport names a BFD profile.
 zebra_options="  -A 127.0.0.1 -s 90000000"
 # -M bmp loads the BMP module (bgpd_bmp.so, shipped in the FRR image), so a
 # node's frr.conf can stream to a BMP collector with "bmp targets". Loading it

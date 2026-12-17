@@ -77,6 +77,8 @@ const (
 	ctxAddressFamily
 	ctxBMP
 	ctxRouteMap
+	ctxBFD
+	ctxBFDProfile
 )
 
 type parser struct {
@@ -89,6 +91,7 @@ type parser struct {
 
 	family    networkv1alpha1.AddressFamily
 	bmp       *networkv1alpha1.BMPTarget
+	bfd       *networkv1alpha1.FRRBFDProfile
 	routeMap  *networkv1alpha1.BGPPolicy
 	term      *networkv1alpha1.BGPPolicyTerm
 	hostname  string
@@ -113,6 +116,10 @@ type parser struct {
 	// settings is every neighbor setting seen, as who|verb or
 	// who|afi|verb.
 	settings map[string]bool
+
+	// bfdBare is the neighbors with a bare `neighbor X bfd` line, in
+	// first-seen order.
+	bfdBare []string
 }
 
 func newParser(opts Options) *parser {
@@ -165,6 +172,24 @@ func (p *parser) line(raw string) error {
 			return p.routeMapLine(f, trimmed)
 		}
 		p.ctx = ctxTop
+	case ctxBFDProfile:
+		if trimmed == kwExit {
+			p.ctx = ctxBFD
+			return nil
+		}
+		if indented {
+			return p.bfdProfileLine(f)
+		}
+		p.ctx = ctxTop
+	case ctxBFD:
+		if trimmed == kwExit {
+			p.ctx = ctxTop
+			return nil
+		}
+		if indented {
+			return p.bfdLine(f)
+		}
+		p.ctx = ctxTop
 	case ctxBMP:
 		if trimmed == kwExit {
 			p.ctx = ctxBGP
@@ -211,6 +236,8 @@ func (p *parser) topLine(f []string, line string) error {
 		return p.routerBGP(f[2])
 	case len(f) == 4 && f[0] == "route-map":
 		return p.routeMapHeader(f)
+	case line == "bfd":
+		p.ctx = ctxBFD
 	default:
 		return errUnsupported
 	}
@@ -248,6 +275,7 @@ const (
 	kwNeighbor  = "neighbor"
 	kwStandard  = "standard"
 	kwPermit    = "permit"
+	kwProfile   = "profile"
 	kwRouteMap  = "route-map"
 	kwSet       = "set"
 )
@@ -302,6 +330,8 @@ func (p *parser) bgpLine(f []string, line string) error {
 			Name: networkv1alpha1.FRRObjectName(f[2]),
 		})
 		p.bmp, p.ctx = &p.params.BMPTargets[len(p.params.BMPTargets)-1], ctxBMP
+	case len(f) >= 3 && f[0] == kwNeighbor && f[2] == "bfd":
+		return p.neighborBFD(f[1], f)
 	case len(f) >= 3 && f[0] == kwNeighbor:
 		return p.neighborSession(f, line)
 	default:
@@ -406,6 +436,84 @@ func (p *parser) neighborSession(f []string, line string) error {
 	default:
 		return errUnsupported
 	}
+	return nil
+}
+
+// neighborBFD handles `neighbor X bfd` and `neighbor X bfd profile NAME`.
+// FRR displays the bare line beside a profile; the bare line alone, BFD
+// with the daemon's defaults and no profile, has no API equivalent.
+func (p *parser) neighborBFD(who string, f []string) error {
+	var transport **networkv1alpha1.BGPPeerTransport
+	if p.isGroup(who) {
+		transport = &p.profiles[who].Spec.Transport
+	} else {
+		pe, err := p.peer(who)
+		if err != nil {
+			return err
+		}
+		transport = &pe.Spec.Transport
+	}
+	switch {
+	case len(f) == 3:
+		if err := p.once(who + "|bfd"); err != nil {
+			return err
+		}
+		p.bfdBare = append(p.bfdBare, who)
+	case len(f) == 5 && f[3] == kwProfile:
+		if err := p.once(who + "|bfd profile"); err != nil {
+			return err
+		}
+		ensure(transport).BFDProfile = ptr.To(networkv1alpha1.FRRObjectName(f[4]))
+	default:
+		return errUnsupported
+	}
+	return nil
+}
+
+// bfdLine handles a line in the top-level bfd block. Only profiles are
+// covered; peers, echo and passive settings are not.
+func (p *parser) bfdLine(f []string) error {
+	if len(f) != 2 || f[0] != kwProfile {
+		return errUnsupported
+	}
+	for _, bp := range p.params.BFDProfiles {
+		if string(bp.Name) == f[1] {
+			return fmt.Errorf("BFD profile %s defined twice", f[1])
+		}
+	}
+	p.params.BFDProfiles = append(p.params.BFDProfiles, networkv1alpha1.FRRBFDProfile{
+		Name: networkv1alpha1.FRRObjectName(f[1]),
+	})
+	p.bfd, p.ctx = &p.params.BFDProfiles[len(p.params.BFDProfiles)-1], ctxBFDProfile
+	return nil
+}
+
+func (p *parser) bfdProfileLine(f []string) error {
+	if len(f) == 2 && f[0] == kwProfile {
+		return p.bfdLine(f)
+	}
+	if len(f) != 2 {
+		return errUnsupported
+	}
+	var field **int32
+	switch f[0] {
+	case "detect-multiplier":
+		field = &p.bfd.DetectMultiplier
+	case "receive-interval":
+		field = &p.bfd.ReceiveIntervalMilliseconds
+	case "transmit-interval":
+		field = &p.bfd.TransmitIntervalMilliseconds
+	default:
+		return errUnsupported
+	}
+	if *field != nil {
+		return fmt.Errorf("BFD profile %s sets %s twice", p.bfd.Name, f[0])
+	}
+	n, err := strconv.ParseInt(f[1], 10, 32)
+	if err != nil {
+		return err
+	}
+	*field = ptr.To(int32(n))
 	return nil
 }
 
@@ -963,8 +1071,13 @@ func (p *parser) finish() (*Objects, error) {
 	if p.router == nil {
 		return nil, errors.New("no router bgp")
 	}
-	if p.ctx != ctxTop && p.ctx != ctxBGP {
+	if p.ctx != ctxTop && p.ctx != ctxBGP && p.ctx != ctxBFD && p.ctx != ctxBFDProfile {
 		return nil, errors.New("the configuration ends inside a block")
+	}
+	for _, who := range p.bfdBare {
+		if !p.settings[who+"|bfd profile"] {
+			return nil, fmt.Errorf("neighbor %s runs BFD without a profile, which the API cannot express", who)
+		}
 	}
 	if err := p.applyWithheld(); err != nil {
 		return nil, err

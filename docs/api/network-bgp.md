@@ -749,6 +749,7 @@ _Appears in:_
 | `ebgpMultihopTTL` _integer_ | EBGPMultihopTTL allows an eBGP session over up to this many hops.<br />Unset renders no multihop line. |  | Maximum: 255 <br />Minimum: 1 <br /> |
 | `advertisementIntervalSeconds` _integer_ | AdvertisementIntervalSeconds is the minimum interval between UPDATE<br />messages. Unset leaves the implementation's default. |  | Maximum: 600 <br />Minimum: 0 <br /> |
 | `connectRetrySeconds` _integer_ | ConnectRetrySeconds is how long the router waits between attempts to<br />open the session while it is down. Unset leaves the implementation's<br />default (120 s under FRR's traditional profile, 10 s under<br />datacenter); a long retry can keep a session to a peer that refused<br />the first attempt after a restart down for minutes. |  | Maximum: 65535 <br />Minimum: 1 <br /> |
+| `bfdProfile` _[FRRObjectName](#frrobjectname)_ | BFDProfile turns BFD on for the session with the named profile from<br />the class's FRRRouterParameters spec.bfdProfiles. BFD detects a dead<br />neighbor in detectMultiplier × the negotiated interval instead of<br />the BGP hold time. Unset runs no BFD session. |  | MaxLength: 63 <br />MinLength: 1 <br />Pattern: `^[A-Za-z0-9][A-Za-z0-9_.-]*$` <br /> |
 
 
 #### BGPPolicy
@@ -1629,6 +1630,26 @@ _Appears in:_
 | `remove` _string array_ | Remove is a list of extended communities to strip. |  | MaxItems: 32 <br />items:MaxLength: 64 <br /> |
 
 
+#### FRRBFDProfile
+
+
+
+FRRBFDProfile is a named set of BFD session timers. An unset field keeps
+FRR's default: detect multiplier 3, intervals 300 ms.
+
+
+
+_Appears in:_
+- [FRRRouterParametersSpec](#frrrouterparametersspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _[FRRObjectName](#frrobjectname)_ | Name is the profile's FRR name. |  | MaxLength: 63 <br />MinLength: 1 <br />Pattern: `^[A-Za-z0-9][A-Za-z0-9_.-]*$` <br /> |
+| `detectMultiplier` _integer_ | DetectMultiplier is how many intervals may pass without a packet<br />before the session is declared down. |  | Maximum: 255 <br />Minimum: 2 <br /> |
+| `receiveIntervalMilliseconds` _integer_ | ReceiveIntervalMilliseconds is the minimum interval between control<br />packets this router is willing to receive. |  | Maximum: 60000 <br />Minimum: 10 <br /> |
+| `transmitIntervalMilliseconds` _integer_ | TransmitIntervalMilliseconds is the minimum interval between control<br />packets this router sends. |  | Maximum: 60000 <br />Minimum: 10 <br /> |
+
+
 #### FRRDefaultsProfile
 
 _Underlying type:_ _string_
@@ -1715,8 +1736,10 @@ _Validation:_
 
 _Appears in:_
 - [BGPPeerProfileFRR](#bgppeerprofilefrr)
+- [BGPPeerTransport](#bgppeertransport)
 - [BGPPolicyFRR](#bgppolicyfrr)
 - [BMPTarget](#bmptarget)
+- [FRRBFDProfile](#frrbfdprofile)
 - [FRRNameOverride](#frrnameoverride)
 
 
@@ -1785,6 +1808,7 @@ _Appears in:_
 | `allowMartianNexthop` _boolean_ | AllowMartianNexthop accepts next hops FRR otherwise treats as<br />martian. |  |  |
 | `ebgpRequiresPolicy` _boolean_ | EBGPRequiresPolicy is FRR's RFC 8212 behavior: an eBGP session with<br />no policy in a direction exchanges no routes in it. Unset or true<br />keeps FRR's default, which is on; false renders<br />`no bgp ebgp-requires-policy`. False also lets the routers' peer<br />families, iBGP and eBGP alike, leave exportPolicyRef unset, which<br />exports every route the router selects to that peer; any other class<br />refuses a peer family with no export policy. Either way an eBGP peer<br />family with no importPolicyRef accepts every route the peer sends<br />once this is false. |  |  |
 | `bmpTargets` _[BMPTarget](#bmptarget) array_ | BMPTargets lists the BMP collectors every router of the class streams<br />to. The router image must load bgpd's BMP module. |  | MaxItems: 4 <br /> |
+| `bfdProfiles` _[FRRBFDProfile](#frrbfdprofile) array_ | BFDProfiles lists the BFD profiles a peer's transport.bfdProfile may<br />name. Each renders as a profile in FRR's `bfd` block. |  | MaxItems: 16 <br /> |
 
 
 #### FRRRouterParametersStatus

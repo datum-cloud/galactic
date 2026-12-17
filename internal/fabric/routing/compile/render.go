@@ -25,6 +25,7 @@ func (c *compiler) render() string {
 	c.renderPrefixLists(w)
 	c.renderCommunitySets(w)
 	c.renderPolicies(w)
+	c.renderBFD(w)
 	return w.String()
 }
 
@@ -162,6 +163,42 @@ func renderTransport(w *writer, who string, t *networkv1alpha1.BGPPeerTransport)
 	if t.ConnectRetrySeconds != nil {
 		w.line(" neighbor %s timers connect %d", who, *t.ConnectRetrySeconds)
 	}
+	if t.BFDProfile != nil {
+		// FRR displays the bare line beside the profile it names.
+		w.line(" neighbor %s bfd", who)
+		w.line(" neighbor %s bfd profile %s", who, *t.BFDProfile)
+	}
+}
+
+// FRR's BFD session defaults, which it leaves out of a profile it displays.
+const (
+	bfdDefaultDetectMultiplier = 3
+	bfdDefaultInterval         = 300
+)
+
+// renderBFD writes bfdd's profile block.
+func (c *compiler) renderBFD(w *writer) {
+	profiles := c.in.Parameters.Spec.BFDProfiles
+	if len(profiles) == 0 {
+		return
+	}
+	w.line("bfd")
+	for _, bp := range profiles {
+		w.line(" profile %s", bp.Name)
+		if bp.DetectMultiplier != nil && *bp.DetectMultiplier != bfdDefaultDetectMultiplier {
+			w.line("  detect-multiplier %d", *bp.DetectMultiplier)
+		}
+		if bp.ReceiveIntervalMilliseconds != nil && *bp.ReceiveIntervalMilliseconds != bfdDefaultInterval {
+			w.line("  receive-interval %d", *bp.ReceiveIntervalMilliseconds)
+		}
+		if bp.TransmitIntervalMilliseconds != nil && *bp.TransmitIntervalMilliseconds != bfdDefaultInterval {
+			w.line("  transmit-interval %d", *bp.TransmitIntervalMilliseconds)
+		}
+		w.line(" exit")
+		w.line(" !")
+	}
+	w.line("exit")
+	w.line("!")
 }
 
 // overriddenTransport is the part of a peer's transport that differs from
@@ -184,6 +221,9 @@ func overriddenTransport(own, inherited *networkv1alpha1.BGPPeerTransport) *netw
 	if own.ConnectRetrySeconds != nil &&
 		!equalInt32(own.ConnectRetrySeconds, inherited.ConnectRetrySeconds) {
 		out.ConnectRetrySeconds = own.ConnectRetrySeconds
+	}
+	if own.BFDProfile != nil && (inherited.BFDProfile == nil || *own.BFDProfile != *inherited.BFDProfile) {
+		out.BFDProfile = own.BFDProfile
 	}
 	return out
 }

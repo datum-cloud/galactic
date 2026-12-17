@@ -55,6 +55,13 @@ type BGPPeerTransport struct {
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=65535
 	ConnectRetrySeconds *int32 `json:"connectRetrySeconds,omitempty"`
+
+	// BFDProfile turns BFD on for the session with the named profile from
+	// the class's FRRRouterParameters spec.bfdProfiles. BFD detects a dead
+	// neighbor in detectMultiplier × the negotiated interval instead of
+	// the BGP hold time. Unset runs no BFD session.
+	// +optional
+	BFDProfile *FRRObjectName `json:"bfdProfile,omitempty"`
 }
 
 // BGPPrefixLimitAction is what a session does once a family's received

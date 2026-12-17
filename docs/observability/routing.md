@@ -7,8 +7,10 @@ routers, and GoBGP (`galactic-router`) carries tenant EVPN/VPN routes.
 
 ### Underlay — `frr_*`
 
-Exported by the `frr-exporter` sidecar with the `bgp`, `bgp6` and
-`bgp.advertised-prefixes` collectors on; OSPF and BFD are off.
+Exported by the `frr-exporter` sidecar with the `bgp`, `bgp6`,
+`bgp.advertised-prefixes` and `bfd` collectors on; OSPF is off. BFD
+sessions exist only for peers whose transport names a BFD profile (see
+[fabric routing](../fabric-routing/topology.md)).
 
 | Metric                                           | Use                                                                                          |
 | ------------------------------------------------ | -------------------------------------------------------------------------------------------- |
@@ -16,6 +18,8 @@ Exported by the `frr-exporter` sidecar with the `bgp`, `bgp6` and
 | `frr_bgp_peer_uptime_seconds`                    | Resets on every session drop, so `resets()` counts flaps                                     |
 | `frr_bgp_peer_prefixes_received_count_total`     | Prefixes received per peer; a gauge despite the `_total` suffix                              |
 | `frr_bgp_peer_prefixes_advertised_count_total`   | Prefixes advertised per peer                                                                 |
+| `frr_bfd_peer_state`                             | `1` up, `0` down, per BFD session; only peers naming a BFD profile have one                  |
+| `frr_bfd_peer_uptime`                            | Seconds since the BFD session came up; resets on every BFD drop                              |
 | `frr_collector_up`                               | `0` means the exporter can't read FRR, so every other `frr_*` on that node is stale          |
 
 ```promql

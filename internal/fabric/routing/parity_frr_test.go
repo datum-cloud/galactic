@@ -23,7 +23,7 @@ const gateScript = `#!/bin/sh
 # For every <name>.conf in /orig: load it into fresh daemons, capture the
 # running configuration FRR displays, and ask frr-reload.py what turning it
 # into /out/<name>.conf would change. Any line to add or delete fails.
-sed -i 's/^bgpd=no/bgpd=yes/; s/^staticd=no/staticd=yes/' /etc/frr/daemons
+sed -i 's/^bgpd=no/bgpd=yes/; s/^staticd=no/staticd=yes/; s/^bfdd=no/bfdd=yes/' /etc/frr/daemons
 sed -i 's/^bgpd_options="\(.*\)"/bgpd_options="\1 -M bmp"/' /etc/frr/daemons
 touch /etc/frr/vtysh.conf
 status=0
