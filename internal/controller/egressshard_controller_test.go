@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -15,9 +16,11 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 )
@@ -709,6 +712,123 @@ func staleShardAdvertisement() *bgpv1alpha1.BGPAdvertisement {
 			AddressFamily: bgpv1alpha1.AddressFamily{AFI: bgpv1alpha1.AFIL2VPN, SAFI: bgpv1alpha1.SAFIEVPN},
 			Prefixes:      []bgpv1alpha1.Prefix{bgpv1alpha1.Prefix(testNAT66ShardSIDLocator)},
 		},
+	}
+}
+
+// currentShardAdvertisement is the BGPAdvertisement applyShardAdvertisement
+// builds for newEgressShard(testNAT66NodeA): both prefixes on its router.
+func currentShardAdvertisement() *bgpv1alpha1.BGPAdvertisement {
+	adv := staleShardAdvertisement()
+	adv.Spec.Prefixes = []bgpv1alpha1.Prefix{
+		bgpv1alpha1.Prefix(testNAT66ShardSIDLocator),
+		bgpv1alpha1.Prefix(testNAT66ShardAddr + "/128"),
+	}
+	return adv
+}
+
+// publishedEgressShard is newEgressShard(testNAT66NodeA) with the identity its
+// datapath programmed published in status, which is what
+// applyShardAdvertisement advertises.
+func publishedEgressShard() *bgpv1alpha1.EgressShard {
+	shard := newEgressShard(testNAT66NodeA)
+	shard.Status.ShardSID = shard.Spec.ShardSID
+	shard.Status.ShardAddressIPv6 = shard.Spec.ShardAddressIPv6
+	return shard
+}
+
+// countAdvertisementUpdates returns interceptor funcs that count Update calls
+// on BGPAdvertisements into *updates, and return onUpdate's error instead of
+// updating when onUpdate is set and returns one.
+func countAdvertisementUpdates(updates *int,
+	onUpdate func(context.Context, client.WithWatch, int) error,
+) interceptor.Funcs {
+	return interceptor.Funcs{
+		Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if _, ok := obj.(*bgpv1alpha1.BGPAdvertisement); ok {
+				*updates++
+				if onUpdate != nil {
+					if err := onUpdate(ctx, cl, *updates); err != nil {
+						return err
+					}
+				}
+			}
+			return cl.Update(ctx, obj, opts...)
+		},
+	}
+}
+
+// TestApplyShardAdvertisement_SkipsUpdateWhenSpecMatches: an advertisement
+// that already carries the shard's router, address family and prefixes is not
+// written again. An unconditional write on every reconcile is what kept the
+// conflict window with galactic-router's status writes open.
+func TestApplyShardAdvertisement_SkipsUpdateWhenSpecMatches(t *testing.T) {
+	scheme := nat66TestScheme(t)
+	shard := publishedEgressShard()
+	var updates int
+	c := newIndexedClientBuilder(scheme).
+		WithObjects(shard, newTestNAT66Router(), currentShardAdvertisement()).
+		WithInterceptorFuncs(countAdvertisementUpdates(&updates, nil)).Build()
+	r := newNAT66Reconciler(c, scheme, &fakeEgressDatapath{attached: true})
+
+	if err := r.applyShardAdvertisement(context.Background(), shard); err != nil {
+		t.Fatalf("applyShardAdvertisement() error = %v", err)
+	}
+	if updates != 0 {
+		t.Errorf("BGPAdvertisement updates = %d, want 0 when the spec already matches", updates)
+	}
+	got := &bgpv1alpha1.BGPAdvertisement{}
+	advKey := client.ObjectKey{Namespace: testNAT66Namespace, Name: shardAdvertisementName(testNAT66ShardName)}
+	if err := c.Get(context.Background(), advKey, got); err != nil {
+		t.Fatalf("get shard BGPAdvertisement: %v, want it kept", err)
+	}
+}
+
+// TestApplyShardAdvertisement_RetriesConflictAgainstLatest: when another
+// writer changes the advertisement between the read and the update, the
+// conflict is retried against the latest object rather than returned, and
+// the other writer's change survives.
+func TestApplyShardAdvertisement_RetriesConflictAgainstLatest(t *testing.T) {
+	scheme := nat66TestScheme(t)
+	shard := publishedEgressShard()
+	advKey := client.ObjectKey{Namespace: testNAT66Namespace, Name: shardAdvertisementName(testNAT66ShardName)}
+	const writerLabel = "test.datum.net/concurrent-writer"
+	var updates int
+	concurrentWrite := func(ctx context.Context, cl client.WithWatch, attempt int) error {
+		if attempt != 1 {
+			return nil
+		}
+		latest := &bgpv1alpha1.BGPAdvertisement{}
+		if err := cl.Get(ctx, advKey, latest); err != nil {
+			return err
+		}
+		latest.Labels = map[string]string{writerLabel: "true"}
+		if err := cl.Update(ctx, latest); err != nil {
+			return err
+		}
+		gr := schema.GroupResource{Group: bgpv1alpha1.GroupVersion.Group, Resource: "bgpadvertisements"}
+		return apierrors.NewConflict(gr, advKey.Name, errors.New("the object has been modified"))
+	}
+	c := newIndexedClientBuilder(scheme).
+		WithObjects(shard, newTestNAT66Router(), staleShardAdvertisement()).
+		WithInterceptorFuncs(countAdvertisementUpdates(&updates, concurrentWrite)).Build()
+	r := newNAT66Reconciler(c, scheme, &fakeEgressDatapath{attached: true})
+
+	if err := r.applyShardAdvertisement(context.Background(), shard); err != nil {
+		t.Fatalf("applyShardAdvertisement() error = %v, want the conflict retried", err)
+	}
+	if updates != 2 {
+		t.Errorf("BGPAdvertisement updates = %d, want 2: one conflict, one retry", updates)
+	}
+	got := &bgpv1alpha1.BGPAdvertisement{}
+	if err := c.Get(context.Background(), advKey, got); err != nil {
+		t.Fatalf("get shard BGPAdvertisement: %v", err)
+	}
+	if got.Labels[writerLabel] != "true" {
+		t.Errorf("Labels = %v, want the concurrent writer's label kept by a retry from the latest object",
+			got.Labels)
+	}
+	if want := currentShardAdvertisement().Spec.Prefixes; !slices.Equal(got.Spec.Prefixes, want) {
+		t.Errorf("Spec.Prefixes = %v, want %v", got.Spec.Prefixes, want)
 	}
 }
 
