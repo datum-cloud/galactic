@@ -329,9 +329,13 @@ func vxServe(t *testing.T, be ns.NetNS) {
 // the kernel attaches its TX qdisc only when the linkwatch work handles that
 // carrier event, asynchronously and under RTNL. Until then the link transmits
 // through noop_qdisc, which drops every packet, while it still receives.
-// Linkwatch sets the operational state and activates the qdisc in one
-// RTNL-held step and announces the change after both, so a link that reports
-// IF_OPER_UP can send.
+// Linkwatch sets the operational state and then activates the qdisc, both
+// under one hold of RTNL, and announces the change after both. A read can see
+// IF_OPER_UP between the two, so once every link reports it, a no-op
+// LinkSetUp on each, which takes RTNL, waits out any linkwatch step still in
+// progress. Each named link must be one that reports IF_OPER_UP when up, such
+// as a veth, a VLAN or a bond: one that reports IF_OPER_UNKNOWN, such as lo,
+// never satisfies the wait.
 func vtAwaitOperUp(t *testing.T, n ns.NetNS, names ...string) {
 	t.Helper()
 	const wait = 10 * time.Second
@@ -370,6 +374,14 @@ func vtAwaitOperUp(t *testing.T, n ns.NetNS, names ...string) {
 			t.Fatalf("links %v not operationally up after %s", pending, wait)
 		}
 	}
+	in(t, n, func() error {
+		for _, name := range names {
+			if err := vtUp(name); err != nil {
+				return fmt.Errorf("wait for %s's activation under RTNL: %w", name, err)
+			}
+		}
+		return nil
+	})
 }
 
 // vxAwaitPath waits for every link the exchange's packets cross to be able to
