@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 
@@ -16,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -547,35 +549,53 @@ func (r *EgressShardReconciler) applyShardAdvertisement(ctx context.Context, sha
 
 	name := shardAdvertisementName(shard.Name)
 	key := types.NamespacedName{Namespace: shard.Namespace, Name: name}
+	want := bgpv1alpha1.BGPAdvertisementSpec{
+		RouterRef:     bgpv1alpha1.RouterRef{Name: routerName},
+		AddressFamily: bgpv1alpha1.AddressFamily{AFI: bgpv1alpha1.AFIL2VPN, SAFI: bgpv1alpha1.SAFIEVPN},
+		Prefixes:      prefixes,
+	}
 
-	adv := &bgpv1alpha1.BGPAdvertisement{}
-	err = r.Get(ctx, key, adv)
-	switch {
-	case apierrors.IsNotFound(err):
-		adv = &bgpv1alpha1.BGPAdvertisement{
-			ObjectMeta: metav1.ObjectMeta{Namespace: shard.Namespace, Name: name},
-			Spec: bgpv1alpha1.BGPAdvertisementSpec{
-				RouterRef:     bgpv1alpha1.RouterRef{Name: routerName},
-				AddressFamily: bgpv1alpha1.AddressFamily{AFI: bgpv1alpha1.AFIL2VPN, SAFI: bgpv1alpha1.SAFIEVPN},
-				Prefixes:      prefixes,
-			},
+	// galactic-router writes this object's status, so a read can be stale by
+	// the time it is updated. Retry a conflict against the latest object, and
+	// skip the write when the spec already matches.
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		adv := &bgpv1alpha1.BGPAdvertisement{}
+		err := r.Get(ctx, key, adv)
+		switch {
+		case apierrors.IsNotFound(err):
+			adv = &bgpv1alpha1.BGPAdvertisement{
+				ObjectMeta: metav1.ObjectMeta{Namespace: shard.Namespace, Name: name},
+				Spec:       want,
+			}
+			if err := r.Create(ctx, adv); err != nil {
+				return fmt.Errorf("create BGPAdvertisement %s: %w", name, err)
+			}
+			return nil
+		case err != nil:
+			return fmt.Errorf("get BGPAdvertisement %s: %w", name, err)
 		}
-		if err := r.Create(ctx, adv); err != nil {
-			return fmt.Errorf("create BGPAdvertisement %s: %w", name, err)
+
+		if shardAdvertisementSpecMatches(adv.Spec, want) {
+			return nil
+		}
+		advCopy := adv.DeepCopy()
+		advCopy.Spec.RouterRef = want.RouterRef
+		advCopy.Spec.AddressFamily = want.AddressFamily
+		advCopy.Spec.Prefixes = want.Prefixes
+		if err := r.Update(ctx, advCopy); err != nil {
+			return fmt.Errorf("update BGPAdvertisement %s: %w", name, err)
 		}
 		return nil
-	case err != nil:
-		return fmt.Errorf("get BGPAdvertisement %s: %w", name, err)
-	}
+	})
+}
 
-	advCopy := adv.DeepCopy()
-	advCopy.Spec.RouterRef = bgpv1alpha1.RouterRef{Name: routerName}
-	advCopy.Spec.AddressFamily = bgpv1alpha1.AddressFamily{AFI: bgpv1alpha1.AFIL2VPN, SAFI: bgpv1alpha1.SAFIEVPN}
-	advCopy.Spec.Prefixes = prefixes
-	if err := r.Update(ctx, advCopy); err != nil {
-		return fmt.Errorf("update BGPAdvertisement %s: %w", name, err)
-	}
-	return nil
+// shardAdvertisementSpecMatches reports whether got already carries the router
+// reference, address family and prefixes applyShardAdvertisement sets. Other
+// spec fields are not applyShardAdvertisement's to manage and are ignored.
+func shardAdvertisementSpecMatches(got, want bgpv1alpha1.BGPAdvertisementSpec) bool {
+	return got.RouterRef == want.RouterRef &&
+		got.AddressFamily == want.AddressFamily &&
+		slices.Equal(got.Prefixes, want.Prefixes)
 }
 
 // withdrawShardAdvertisement deletes the BGPAdvertisement
