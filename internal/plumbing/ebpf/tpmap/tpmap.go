@@ -29,8 +29,10 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/cilium/ebpf"
+	"golang.org/x/sys/unix"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
@@ -279,7 +281,8 @@ func (m *Maps) PutInterface(ifindex uint32, token uint64, kind uint32) error {
 	zero := make([]prog.UsidTpCounter, ebpf.MustPossibleCPU())
 	for _, dir := range []uint32{DirIngress, DirEgress} {
 		for reason := range uint8(reasonCount) {
-			err := m.FallbackCounters.Update(FallbackKey(ifindex, token, dir, reason), zero, ebpf.UpdateNoExist)
+			key := FallbackKey(ifindex, token, dir, reason)
+			err := retryNoMem(func() error { return m.FallbackCounters.Update(key, zero, ebpf.UpdateNoExist) })
 			if err != nil && !errors.Is(err, ebpf.ErrKeyExist) {
 				return fmt.Errorf("create fallback counters for ifindex %d: %w", ifindex, err)
 			}
@@ -289,6 +292,28 @@ func (m *Maps) PutInterface(ifindex uint32, token uint64, kind uint32) error {
 		return fmt.Errorf("write tp_iface_table[%d]: %w", ifindex, err)
 	}
 	return nil
+}
+
+// noMemRetries bounds how often retryNoMem repeats an update the kernel
+// refused with ENOMEM, sleeping 1ms and doubling between tries, 31ms at most.
+const noMemRetries = 5
+
+// retryNoMem runs update, repeating it while the kernel refuses it with
+// ENOMEM. tp_fallback_counters is a per-CPU hash without preallocation, so
+// every insert takes a fresh element from the kernel's BPF memory allocator,
+// whose per-CPU caches refill asynchronously: a burst of inserts from user
+// space can find a cache empty and fail with ENOMEM though memory is free.
+// Any other error, or ENOMEM that outlasts the retries, is returned.
+func retryNoMem(update func() error) error {
+	delay := time.Millisecond
+	for attempt := 0; ; attempt++ {
+		err := update()
+		if err == nil || !errors.Is(err, unix.ENOMEM) || attempt == noMemRetries {
+			return err
+		}
+		time.Sleep(delay)
+		delay *= 2
+	}
 }
 
 // ErrTenantInterface is returned by PutInfra for an ifindex that already has a
