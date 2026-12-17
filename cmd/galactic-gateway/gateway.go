@@ -657,6 +657,7 @@ type datapathCoverage struct {
 	// publicMissing is the public targets among missing: those running
 	// without the load balancer, which withdraw the VIP families (D44).
 	publicMissing []string
+
 	// invalid is the rule a side broke at the latest re-resolution, nil
 	// while every side passes.
 	invalid *transport.ValidationError
@@ -814,12 +815,12 @@ func resyncTargets(ctx context.Context, publicInterface string, internalInterfac
 	if publicSet != nil {
 		ready := coverage.configure(targets)
 		publicMissing = append(publicSet.reconcile(ctx, ready), uncovered(targets, ready)...)
+		coverage.setPublic(dedupe(publicMissing))
 	}
 	if returnSet != nil {
 		ready := coverage.configure(returnTargets)
 		returnMissing = append(returnSet.reconcile(ctx, ready), uncovered(returnTargets, ready)...)
 	}
-	coverage.setPublic(dedupe(publicMissing))
 	coverage.set(dedupe(append(slices.Clone(publicMissing), returnMissing...)))
 	retireCovered(ctx, publicSet, targets, publicMissing)
 	retireCovered(ctx, returnSet, returnTargets, returnMissing)
