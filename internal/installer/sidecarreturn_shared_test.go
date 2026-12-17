@@ -399,7 +399,7 @@ func TestStaleSidecarReturnRoute_HostTables(t *testing.T) {
 		{"a marked route in the local table", marked(testReturnAddr3+"/128", unix.RT_TABLE_LOCAL), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := staleSidecarReturnRoute(tc.route, live); got != tc.want {
+			if got := staleSidecarReturnRoute(tc.route, live, nil); got != tc.want {
 				t.Errorf("staleSidecarReturnRoute(%v, table %d) = %v, want %v",
 					tc.route.Dst, tc.route.Table, got, tc.want)
 			}

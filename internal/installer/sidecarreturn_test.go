@@ -5,10 +5,13 @@
 package installer
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,6 +26,7 @@ import (
 	"go.datum.net/galactic/internal/crdnames"
 	"go.datum.net/galactic/internal/plumbing/ebpf/ifindexvrfmap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/uformat"
+	"go.datum.net/galactic/internal/plumbing/srv6"
 	"go.datum.net/galactic/internal/plumbing/vrf"
 )
 
@@ -199,21 +203,42 @@ func TestSidecarReturnTableID_RejectsOutOfRange(t *testing.T) {
 	}
 }
 
-// returnRoute builds a route the way the kernel reports one from this file's
-// own table range, so the cases below differ only in the field under test.
+// testReturnIfindex is the host-side interface the routes below point out of.
+const testReturnIfindex = 7
+
+// returnRoute builds a unicast device route the way the kernel reports one,
+// with no protocol set, so the cases below differ only in the field under
+// test.
 func returnRoute(dst string, table int) netlink.Route {
 	_, n, err := net.ParseCIDR(dst)
 	if err != nil {
 		panic(err)
 	}
-	return netlink.Route{Dst: n, Table: table}
+	return netlink.Route{Dst: n, Table: table, Type: unix.RTN_UNICAST, LinkIndex: testReturnIfindex}
+}
+
+// withProtocol returns r with its protocol set to p.
+func withProtocol(r netlink.Route, p netlink.RouteProtocol) netlink.Route {
+	r.Protocol = p
+	return r
+}
+
+// markedReturnRoute is a return route as this release installs it.
+func markedReturnRoute(dst string, table int) netlink.Route {
+	return withProtocol(returnRoute(dst, table), sidecarReturnRouteProtocol)
+}
+
+// legacyReturnRoute is a return route as a release before v0.12.0 installed
+// it: no protocol set, which the kernel reports as proto boot.
+func legacyReturnRoute(dst string, table int) netlink.Route {
+	return withProtocol(returnRoute(dst, table), unix.RTPROT_BOOT)
 }
 
 // TestStaleSidecarReturnRoute is the safety argument for pruning, written
 // as the cases that must NOT be deleted. This predicate deletes routes, so
-// every "want false" is a route that has to survive -- most importantly
-// anything outside the reserved table range, which is every route the
-// kernel and every other component on the node own.
+// every "want false" is a route that has to survive: anything outside the
+// reserved table range, and anything inside it this file did not install,
+// such as the kernel's own routes for a VRF someone else put there.
 func TestStaleSidecarReturnRoute(t *testing.T) {
 	const vrfID = 1
 	table, err := sidecarReturnTableID(vrfID)
@@ -222,24 +247,67 @@ func TestStaleSidecarReturnRoute(t *testing.T) {
 	}
 	keep := netip.MustParseAddr(testSidecarAddr)
 	live := map[uint32]netip.Addr{table: keep}
+	// foreign is a table in the range that another agent bound a VRF to.
+	foreign := sidecarReturnTableBase + 0x123
+	vrfTables := map[uint32]bool{uint32(foreign): true}
+	// bare is a table in the range with no VRF and no live endpoint.
+	bare := sidecarReturnTableBase + 9
 
 	for _, tc := range []struct {
 		name  string
 		route netlink.Route
 		want  bool
 	}{
-		{"the route we want to keep", returnRoute(testSidecarAddr+"/128", int(table)), false},
+		{"the route we want to keep", markedReturnRoute(testSidecarAddr+"/128", int(table)), false},
+		{"the route we want to keep, from an older release",
+			legacyReturnRoute(testSidecarAddr+"/128", int(table)), false},
 
 		// The bug this prunes: the advertisement moved to a different
 		// address, or was withdrawn and another took its table.
-		{"a different address in a live table", returnRoute("fd30:e2e:1::1/128", int(table)), true},
-		{"a table no live endpoint maps to", returnRoute(testSidecarAddr+"/128", sidecarReturnTableBase+9), true},
+		{"a different address in a live table", markedReturnRoute("fd30:e2e:1::1/128", int(table)), true},
+		{"a table no live endpoint maps to", markedReturnRoute(testSidecarAddr+"/128", bare), true},
+		// An older release installed it without a mark, and its endpoint was
+		// withdrawn before the upgrade, so no install ever marked it.
+		{"an older release's route no endpoint wants", legacyReturnRoute(testSidecarAddr+"/128", bare), true},
+
+		// Routes in the range that this file did not install (#1744).
+		{"the kernel's local route in a foreign VRF's table", func() netlink.Route {
+			r := withProtocol(returnRoute(testSidecarAddr+"/128", foreign), unix.RTPROT_KERNEL)
+			r.Type = unix.RTN_LOCAL
+			return r
+		}(), false},
+		{"the kernel's connected route in a foreign VRF's table",
+			withProtocol(returnRoute("fd30:e2e:1::/64", foreign), unix.RTPROT_KERNEL), false},
+		{"a kernel route in a bare table",
+			withProtocol(returnRoute(testSidecarAddr+"/128", bare), unix.RTPROT_KERNEL), false},
+		{"a static route in a bare table",
+			withProtocol(returnRoute(testSidecarAddr+"/128", bare), unix.RTPROT_STATIC), false},
+		{"another agent's protocol in a bare table",
+			withProtocol(returnRoute(testSidecarAddr+"/128", bare), srv6.PlainRouteProtocol), false},
+		{"an unset protocol in a bare table", returnRoute(testSidecarAddr+"/128", bare), false},
+		{"an unmarked /128 in a foreign VRF's table", legacyReturnRoute(testSidecarAddr+"/128", foreign), false},
+		{"an unmarked prefix wider than /128", legacyReturnRoute("fd30:e2e:1::/64", bare), false},
+		{"an unmarked route through a gateway", func() netlink.Route {
+			r := legacyReturnRoute(testSidecarAddr+"/128", bare)
+			r.Gw = net.ParseIP("fe80::1")
+			return r
+		}(), false},
+		{"an unmarked route with no device", func() netlink.Route {
+			r := legacyReturnRoute(testSidecarAddr+"/128", bare)
+			r.LinkIndex = 0
+			return r
+		}(), false},
+		{"an unmarked blackhole route", func() netlink.Route {
+			r := legacyReturnRoute(testSidecarAddr+"/128", bare)
+			r.Type = unix.RTN_BLACKHOLE
+			return r
+		}(), false},
 
 		// Everything outside the range belongs to somebody else.
-		{"the main table", returnRoute(testSidecarAddr+"/128", 254), false},
-		{"a tenant VRF table", returnRoute(testSidecarAddr+"/128", 1), false},
-		{"just below the range", returnRoute(testSidecarAddr+"/128", sidecarReturnTableBase-1), false},
-		{"just above the range", returnRoute(testSidecarAddr+"/128", sidecarReturnTableMax+1), false},
+		{"the main table", legacyReturnRoute(testSidecarAddr+"/128", 254), false},
+		{"a tenant VRF table", legacyReturnRoute(testSidecarAddr+"/128", 1), false},
+		{"just below the range", legacyReturnRoute(testSidecarAddr+"/128", sidecarReturnTableBase-1), false},
+		{"just above the range", markedReturnRoute(testSidecarAddr+"/128", sidecarReturnTableMax+1), false},
 		// vrf.Add's catch-all, which stops tenant traffic falling through to
 		// the main table. Deleting it would reopen that leak.
 		{"a tenant VRF's unreachable default", netlink.Route{
@@ -249,14 +317,60 @@ func TestStaleSidecarReturnRoute(t *testing.T) {
 			Priority: vrf.UnreachableDefaultMetric,
 		}, false},
 
-		{"no destination", netlink.Route{Table: int(table)}, false},
+		{"no destination", netlink.Route{Table: int(table), Protocol: sidecarReturnRouteProtocol}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := staleSidecarReturnRoute(tc.route, live); got != tc.want {
-				t.Errorf("staleSidecarReturnRoute(%v, table %d) = %v, want %v",
-					tc.route.Dst, tc.route.Table, got, tc.want)
+			if got := staleSidecarReturnRoute(tc.route, live, vrfTables); got != tc.want {
+				t.Errorf("staleSidecarReturnRoute(%v, table %d, proto %d) = %v, want %v",
+					tc.route.Dst, tc.route.Table, tc.route.Protocol, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestDeleteStaleSidecarReturnRoutes: a pass deletes only the stale return
+// routes, leaves a foreign VRF's kernel routes alone, and logs the removals
+// with their count at Info.
+func TestDeleteStaleSidecarReturnRoutes(t *testing.T) {
+	foreign := sidecarReturnTableBase + 0x123
+	bare := sidecarReturnTableBase + 9
+	routes := []netlink.Route{
+		withProtocol(returnRoute(testSidecarAddr+"/128", foreign), unix.RTPROT_KERNEL),
+		withProtocol(returnRoute("fd30:e2e:1::/64", foreign), unix.RTPROT_KERNEL),
+		markedReturnRoute(testSidecarAddr+"/128", bare),
+		legacyReturnRoute("fd30:e2e:1::1/128", bare+1),
+	}
+	var deleted []netlink.Route
+	del := func(r *netlink.Route) error {
+		deleted = append(deleted, *r)
+		return nil
+	}
+	var buf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	err := deleteStaleSidecarReturnRoutes(routes, map[uint32]netip.Addr{},
+		map[uint32]bool{uint32(foreign): true}, del, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deleted) != 2 || deleted[0].Table != bare || deleted[1].Table != bare+1 {
+		t.Errorf("deleted = %v, want the marked and the legacy return route", deleted)
+	}
+	out := buf.String()
+	for _, want := range []string{"level=INFO", "Removed stale sidecar return routes", "count=2"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log %q lacks %q", out, want)
+		}
+	}
+
+	buf.Reset()
+	deleted = nil
+	if err := deleteStaleSidecarReturnRoutes(routes[:2], map[uint32]netip.Addr{},
+		map[uint32]bool{uint32(foreign): true}, del, log); err != nil {
+		t.Fatal(err)
+	}
+	if len(deleted) != 0 || buf.Len() != 0 {
+		t.Errorf("a pass with nothing stale deleted %v and logged %q, want neither", deleted, buf.String())
 	}
 }
 

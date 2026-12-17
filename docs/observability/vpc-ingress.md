@@ -344,9 +344,12 @@ entry is keyed by the VPC's Argument on the node, which a host VRF for the
 same VPC also uses, so when the node has that host VRF the route goes into
 the host VRF's table (marked `proto 251`) and the entry keeps naming that
 table. Only a VPC with no host VRF on the node gets a dedicated table from
-`0xF000` up. It runs one pass each tick, and these series report it. A
-published advertisement only shows the sidecar's half; these show whether
-replies can reach the pod.
+`0xF000` up (see
+[Reserved routing table IDs](../operations/routing-table-ids.md)).
+`galactic-cni` runs one pass each tick, and these series report it. A pass
+that removes stale return routes also logs them at Info. A published
+advertisement only shows the sidecar's half; these show whether replies can
+reach the pod.
 
 | Metric                                                     | Type    | Labels                | Meaning                                                                                   |
 | ---------------------------------------------------------- | ------- | --------------------- | ----------------------------------------------------------------------------------------- |
