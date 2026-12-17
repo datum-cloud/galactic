@@ -321,8 +321,18 @@ and Time Exceeded that is not itself fragmented, when the destination is in
    request. An error the fabric refuses for size is dropped, and no error is
    sent about it.
 
-The backend's node must still translate the error from the VIP to the
-backend's own address before the backend's stack can match it.
+The backend's node translates the error to the backend with the VIP's
+ingress row, found through the quote's protocol and source port, so the
+backend's stack matches it to its socket. For an IPv6 VIP, the error's
+destination and the quote's source become the backend's address and the
+quoted source port the backend's port. For an IPv4 VIP, the error becomes
+ICMPv6 as RFC 7915 section 4.2 specifies, from the router's `64:ff9b::`
+address: Fragmentation Needed becomes Packet Too Big with 20 more bytes of
+MTU, and the quote the backend's IPv6 reply to the client's `64:ff9b::`
+address. An error that matches no row, or that RFC 7915 does not translate,
+is delivered unchanged. The backend's interface traffic policy judges the
+translated error, so a default-deny ingress policy must allow ICMPv6 type 2
+for path MTU discovery to work, for an IPv4 VIP too.
 
 ### Sharing the XDP hook (`xdpdispatch`)
 
