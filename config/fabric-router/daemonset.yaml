@@ -281,14 +281,15 @@ spec:
             - --frr.socket.dir-path=/run/frr
             - --web.listen-address=:9342
             # The underlay is dual-stack, so both unicast families are
-            # collected. OSPF and BFD are off because no node runs ospfd or
-            # bfdd (see containers/fabric-router/daemons); collecting them
-            # would only log a socket error on every scrape.
+            # collected. BFD is collected because every node runs bfdd
+            # (see containers/fabric-router/daemons). OSPF is off because no
+            # node runs ospfd; collecting it would only log a socket error on
+            # every scrape.
             - --collector.bgp
             - --collector.bgp6
             - --collector.bgp.advertised-prefixes
+            - --collector.bfd
             - --no-collector.ospf
-            - --no-collector.bfd
           ports:
             - name: frr-metrics
               containerPort: 9342

@@ -130,11 +130,32 @@ func (c *compiler) validateParameters() {
 			c.token(obj, "spec.bmpTargets.connect.sourceInterface", *t.Connect.SourceInterface)
 		}
 	}
+	for _, bp := range p.BFDProfiles {
+		c.token(obj, "spec.bfdProfiles.name", string(bp.Name))
+	}
+}
+
+// checkBFDProfile refuses a transport naming a BFD profile the class
+// parameters do not define.
+func (c *compiler) checkBFDProfile(obj string, t *networkv1alpha1.BGPPeerTransport) {
+	if t == nil || t.BFDProfile == nil {
+		return
+	}
+	for _, bp := range c.in.Parameters.Spec.BFDProfiles {
+		if bp.Name == *t.BFDProfile {
+			return
+		}
+	}
+	c.problems.add(ReasonUnresolvedRef, obj, "spec.transport.bfdProfile",
+		"BFD profile %q is not in the class's FRRRouterParameters spec.bfdProfiles", *t.BFDProfile)
 }
 
 func unicastFamily(afi networkv1alpha1.AFI, safi networkv1alpha1.SAFI) bool {
 	return (afi == networkv1alpha1.AFIIPv4 || afi == networkv1alpha1.AFIIPv6) && safi == networkv1alpha1.SAFIUnicast
 }
+
+// fieldLegacyBFD is the BGPPeer field the typed bfdProfile replaces.
+const fieldLegacyBFD = "spec.bfd"
 
 func (c *compiler) validatePeer(p *networkv1alpha1.BGPPeer) {
 	obj := objectName("BGPPeer", p.Name)
@@ -142,7 +163,7 @@ func (c *compiler) validatePeer(p *networkv1alpha1.BGPPeer) {
 	rejected := map[string]bool{
 		"spec.routerSelector":     s.RouterSelector != nil,
 		"spec.ebgpMultiHop":       s.EbgpMultiHop,
-		"spec.bfd":                s.BFD != nil,
+		fieldLegacyBFD:            s.BFD != nil,
 		"spec.gracefulRestart":    s.GracefulRestart != nil,
 		"spec.multiSession":       s.MultiSession,
 		"spec.routeMapIn":         s.RouteMapIn != "",
@@ -160,9 +181,15 @@ func (c *compiler) validatePeer(p *networkv1alpha1.BGPPeer) {
 		"spec.remotePort":         s.RemotePort != nil,
 	}
 	for field, set := range rejected {
-		if set {
-			c.problems.unsupported(obj, field, "not implemented by the FRR fabric router; use the typed equivalent")
+		if !set {
+			continue
 		}
+		reason := "not implemented by the FRR fabric router; use the typed equivalent"
+		if field == fieldLegacyBFD {
+			reason = "not implemented by the FRR fabric router; set spec.transport.bfdProfile to a profile " +
+				"from the class's FRRRouterParameters spec.bfdProfiles"
+		}
+		c.problems.unsupported(obj, field, reason)
 	}
 	if addr, err := netip.ParseAddr(s.Address); err != nil {
 		c.problems.add(ReasonInvalid, obj, "spec.address", "%q is not an address", s.Address)
@@ -175,6 +202,7 @@ func (c *compiler) validatePeer(p *networkv1alpha1.BGPPeer) {
 	if s.UpdateSource != nil {
 		c.token(obj, "spec.updateSource", *s.UpdateSource)
 	}
+	c.checkBFDProfile(obj, s.Transport)
 
 	var profile *networkv1alpha1.BGPPeerProfile
 	if s.PeerProfileRef != nil {
@@ -325,6 +353,7 @@ func (c *compiler) resolveProfile(obj, field, name string) *networkv1alpha1.BGPP
 func (c *compiler) validateProfile(profile *networkv1alpha1.BGPPeerProfile) {
 	obj := objectName("BGPPeerProfile", profile.Name)
 	c.token(obj, "spec.frr.peerGroupName", profileName(profile))
+	c.checkBFDProfile(obj, profile.Spec.Transport)
 	for i := range profile.Spec.AddressFamilies {
 		fs := &profile.Spec.AddressFamilies[i]
 		if !unicastFamily(fs.AFI, fs.SAFI) {

@@ -205,6 +205,19 @@ func TestCompileRefuses(t *testing.T) {
 		{"legacy peer route map", func(in *Input) {
 			in.Peers[0].Spec.RouteMapOut = "x"
 		}, ReasonUnsupportedField, "spec.routeMapOut"},
+		{"legacy peer bfd", func(in *Input) {
+			in.Peers[0].Spec.BFD = &networkv1alpha1.BGPPeerBFD{Enabled: true}
+		}, ReasonUnsupportedField, fieldLegacyBFD},
+		{"undefined peer bfd profile", func(in *Input) {
+			in.Peers[0].Spec.Transport = &networkv1alpha1.BGPPeerTransport{
+				BFDProfile: ptr.To[networkv1alpha1.FRRObjectName]("nope"),
+			}
+		}, ReasonUnresolvedRef, "spec.transport.bfdProfile"},
+		{"undefined profile bfd profile", func(in *Input) {
+			in.Profiles["upstream"].Spec.Transport = &networkv1alpha1.BGPPeerTransport{
+				BFDProfile: ptr.To[networkv1alpha1.FRRObjectName]("nope"),
+			}
+		}, ReasonUnresolvedRef, "spec.transport.bfdProfile"},
 		{"peer password", func(in *Input) {
 			in.Peers[0].Spec.AuthSecretRef = &networkv1alpha1.LocalSecretRef{Name: "s"}
 		}, ReasonUnsupportedField, "spec.authSecretRef"},
@@ -594,5 +607,66 @@ func TestCompileConnectRetry(t *testing.T) {
 	if !strings.Contains(res.Config, " neighbor 2001:db8::1 timers connect 5\n") ||
 		strings.Contains(res.Config, " neighbor upstream timers connect") {
 		t.Errorf("peer-only connect retry rendered wrongly:\n%s", res.Config)
+	}
+}
+
+func TestCompileBFD(t *testing.T) {
+	in := baseline()
+	in.Parameters.Spec.BFDProfiles = []networkv1alpha1.FRRBFDProfile{
+		{
+			Name: "fabric", DetectMultiplier: ptr.To[int32](4),
+			ReceiveIntervalMilliseconds: ptr.To[int32](150), TransmitIntervalMilliseconds: ptr.To[int32](200),
+		},
+		// FRR leaves its defaults out of the profiles it displays.
+		{
+			Name: "defaults", DetectMultiplier: ptr.To[int32](3),
+			ReceiveIntervalMilliseconds: ptr.To[int32](300), TransmitIntervalMilliseconds: ptr.To[int32](300),
+		},
+	}
+	fabric := ptr.To[networkv1alpha1.FRRObjectName]("fabric")
+	in.Profiles["upstream"].Spec.Transport = &networkv1alpha1.BGPPeerTransport{BFDProfile: fabric}
+	same := baselinePeer()
+	same.Spec.Transport = &networkv1alpha1.BGPPeerTransport{BFDProfile: fabric}
+	in.Peers = []networkv1alpha1.BGPPeer{same}
+	res, err := Compile(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := "bfd\n profile fabric\n  detect-multiplier 4\n  receive-interval 150\n  transmit-interval 200\n" +
+		" exit\n !\n profile defaults\n exit\n !\nexit\n"
+	if !strings.Contains(res.Config, block) {
+		t.Errorf("bfd block not rendered as\n%s\ngot:\n%s", block, res.Config)
+	}
+	if !strings.Contains(res.Config, " neighbor upstream bfd\n neighbor upstream bfd profile fabric\n") {
+		t.Errorf("profile BFD lines not rendered:\n%s", res.Config)
+	}
+	if strings.Contains(res.Config, " neighbor 2001:db8::1 bfd") {
+		t.Errorf("peer repeated the inherited BFD profile:\n%s", res.Config)
+	}
+
+	in.Peers[0].Spec.Transport.BFDProfile = ptr.To[networkv1alpha1.FRRObjectName]("defaults")
+	if res, err = Compile(in); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Config, " neighbor 2001:db8::1 bfd\n neighbor 2001:db8::1 bfd profile defaults\n") {
+		t.Errorf("peer override not rendered:\n%s", res.Config)
+	}
+
+	// No profiles, no block.
+	if res, err = Compile(baseline()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(res.Config, "bfd") {
+		t.Errorf("BFD rendered with no profiles:\n%s", res.Config)
+	}
+
+	// The legacy field's refusal names the field that replaces it.
+	in = baseline()
+	in.Peers[0].Spec.BFD = &networkv1alpha1.BGPPeerBFD{Enabled: true}
+	if _, err = Compile(in); err == nil || !strings.Contains(err.Error(), "spec.transport.bfdProfile") {
+		t.Errorf("legacy bfd error = %v, want it to name spec.transport.bfdProfile", err)
+	}
+	if strings.Contains(err.Error(), "typed equivalent") {
+		t.Errorf("legacy bfd error still points at a typed equivalent: %v", err)
 	}
 }

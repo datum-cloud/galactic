@@ -473,6 +473,16 @@ spec:
                               maximum: 600
                               minimum: 0
                               type: integer
+                            bfdProfile:
+                              description: |-
+                                BFDProfile turns BFD on for the session with the named profile from
+                                the class's FRRRouterParameters spec.bfdProfiles. BFD detects a dead
+                                neighbor in detectMultiplier × the negotiated interval instead of
+                                the BGP hold time. Unset runs no BFD session.
+                              maxLength: 63
+                              minLength: 1
+                              pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]*$
+                              type: string
                             connectRetrySeconds:
                               description: |-
                                 ConnectRetrySeconds is how long the router waits between attempts to
@@ -892,6 +902,16 @@ spec:
                               maximum: 600
                               minimum: 0
                               type: integer
+                            bfdProfile:
+                              description: |-
+                                BFDProfile turns BFD on for the session with the named profile from
+                                the class's FRRRouterParameters spec.bfdProfiles. BFD detects a dead
+                                neighbor in detectMultiplier × the negotiated interval instead of
+                                the BGP hold time. Unset runs no BFD session.
+                              maxLength: 63
+                              minLength: 1
+                              pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]*$
+                              type: string
                             connectRetrySeconds:
                               description: |-
                                 ConnectRetrySeconds is how long the router waits between attempts to
@@ -1151,6 +1171,16 @@ spec:
                               maximum: 600
                               minimum: 0
                               type: integer
+                            bfdProfile:
+                              description: |-
+                                BFDProfile turns BFD on for the session with the named profile from
+                                the class's FRRRouterParameters spec.bfdProfiles. BFD detects a dead
+                                neighbor in detectMultiplier × the negotiated interval instead of
+                                the BGP hold time. Unset runs no BFD session.
+                              maxLength: 63
+                              minLength: 1
+                              pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]*$
+                              type: string
                             connectRetrySeconds:
                               description: |-
                                 ConnectRetrySeconds is how long the router waits between attempts to
@@ -1440,6 +1470,16 @@ spec:
                               maximum: 600
                               minimum: 0
                               type: integer
+                            bfdProfile:
+                              description: |-
+                                BFDProfile turns BFD on for the session with the named profile from
+                                the class's FRRRouterParameters spec.bfdProfiles. BFD detects a dead
+                                neighbor in detectMultiplier × the negotiated interval instead of
+                                the BGP hold time. Unset runs no BFD session.
+                              maxLength: 63
+                              minLength: 1
+                              pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]*$
+                              type: string
                             connectRetrySeconds:
                               description: |-
                                 ConnectRetrySeconds is how long the router waits between attempts to
