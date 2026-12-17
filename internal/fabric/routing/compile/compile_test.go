@@ -205,6 +205,19 @@ func TestCompileRefuses(t *testing.T) {
 		{"legacy peer route map", func(in *Input) {
 			in.Peers[0].Spec.RouteMapOut = "x"
 		}, ReasonUnsupportedField, "spec.routeMapOut"},
+		{"legacy peer bfd", func(in *Input) {
+			in.Peers[0].Spec.BFD = &networkv1alpha1.BGPPeerBFD{Enabled: true}
+		}, ReasonUnsupportedField, fieldLegacyBFD},
+		{"undefined peer bfd profile", func(in *Input) {
+			in.Peers[0].Spec.Transport = &networkv1alpha1.BGPPeerTransport{
+				BFDProfile: ptr.To[networkv1alpha1.FRRObjectName]("nope"),
+			}
+		}, ReasonUnresolvedRef, "spec.transport.bfdProfile"},
+		{"undefined profile bfd profile", func(in *Input) {
+			in.Profiles["upstream"].Spec.Transport = &networkv1alpha1.BGPPeerTransport{
+				BFDProfile: ptr.To[networkv1alpha1.FRRObjectName]("nope"),
+			}
+		}, ReasonUnresolvedRef, "spec.transport.bfdProfile"},
 		{"peer password", func(in *Input) {
 			in.Peers[0].Spec.AuthSecretRef = &networkv1alpha1.LocalSecretRef{Name: "s"}
 		}, ReasonUnsupportedField, "spec.authSecretRef"},
@@ -594,5 +607,222 @@ func TestCompileConnectRetry(t *testing.T) {
 	if !strings.Contains(res.Config, " neighbor 2001:db8::1 timers connect 5\n") ||
 		strings.Contains(res.Config, " neighbor upstream timers connect") {
 		t.Errorf("peer-only connect retry rendered wrongly:\n%s", res.Config)
+	}
+}
+
+func TestCompileBFD(t *testing.T) {
+	in := baseline()
+	in.Parameters.Spec.BFDProfiles = []networkv1alpha1.FRRBFDProfile{
+		{
+			Name: "fabric", DetectMultiplier: ptr.To[int32](4),
+			ReceiveIntervalMilliseconds: ptr.To[int32](150), TransmitIntervalMilliseconds: ptr.To[int32](200),
+		},
+		// FRR leaves its defaults out of the profiles it displays.
+		{
+			Name: "defaults", DetectMultiplier: ptr.To[int32](3),
+			ReceiveIntervalMilliseconds: ptr.To[int32](300), TransmitIntervalMilliseconds: ptr.To[int32](300),
+		},
+	}
+	fabric := ptr.To[networkv1alpha1.FRRObjectName]("fabric")
+	in.Profiles["upstream"].Spec.Transport = &networkv1alpha1.BGPPeerTransport{BFDProfile: fabric}
+	same := baselinePeer()
+	same.Spec.Transport = &networkv1alpha1.BGPPeerTransport{BFDProfile: fabric}
+	in.Peers = []networkv1alpha1.BGPPeer{same}
+	res, err := Compile(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := "bfd\n profile fabric\n  detect-multiplier 4\n  receive-interval 150\n  transmit-interval 200\n" +
+		" exit\n !\n profile defaults\n exit\n !\nexit\n"
+	if !strings.Contains(res.Config, block) {
+		t.Errorf("bfd block not rendered as\n%s\ngot:\n%s", block, res.Config)
+	}
+	if !strings.Contains(res.Config, " neighbor upstream bfd\n neighbor upstream bfd profile fabric\n") {
+		t.Errorf("profile BFD lines not rendered:\n%s", res.Config)
+	}
+	if strings.Contains(res.Config, " neighbor 2001:db8::1 bfd") {
+		t.Errorf("peer repeated the inherited BFD profile:\n%s", res.Config)
+	}
+
+	in.Peers[0].Spec.Transport.BFDProfile = ptr.To[networkv1alpha1.FRRObjectName]("defaults")
+	if res, err = Compile(in); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Config, " neighbor 2001:db8::1 bfd\n neighbor 2001:db8::1 bfd profile defaults\n") {
+		t.Errorf("peer override not rendered:\n%s", res.Config)
+	}
+
+	// No profiles, no block.
+	if res, err = Compile(baseline()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(res.Config, "bfd") {
+		t.Errorf("BFD rendered with no profiles:\n%s", res.Config)
+	}
+
+	// The legacy field's refusal names the field that replaces it.
+	in = baseline()
+	in.Peers[0].Spec.BFD = &networkv1alpha1.BGPPeerBFD{Enabled: true}
+	if _, err = Compile(in); err == nil || !strings.Contains(err.Error(), "spec.transport.bfdProfile") {
+		t.Errorf("legacy bfd error = %v, want it to name spec.transport.bfdProfile", err)
+	}
+	if strings.Contains(err.Error(), "typed equivalent") {
+		t.Errorf("legacy bfd error still points at a typed equivalent: %v", err)
+	}
+}
+
+var ipv4Unicast = networkv1alpha1.AddressFamily{AFI: networkv1alpha1.AFIIPv4, SAFI: networkv1alpha1.SAFIUnicast}
+
+// withIPv4 activates IPv4 unicast on the router and the baseline profile,
+// so the baseline's IPv6 peer carries IPv4 routes.
+func withIPv4(in *Input) {
+	in.Router.Spec.AddressFamilies = append(in.Router.Spec.AddressFamilies, ipv4Unicast)
+	profile := in.Profiles["upstream"]
+	profile.Spec.AddressFamilies = append(profile.Spec.AddressFamilies, networkv1alpha1.BGPPeerFamilySettings{
+		AFI: networkv1alpha1.AFIIPv4, SAFI: networkv1alpha1.SAFIUnicast, ExportPolicyRef: ref("deny"),
+	})
+}
+
+// TestCompileExtendedNextHop: an IPv6 peer carries IPv4 unicast with the
+// extended next hop capability, rendered on the group and on a standalone
+// peer, and a member does not repeat its group's.
+func TestCompileExtendedNextHop(t *testing.T) {
+	in := baseline()
+	withIPv4(&in)
+	in.Profiles["upstream"].Spec.Transport = &networkv1alpha1.BGPPeerTransport{
+		ConnectRetrySeconds: ptr.To[int32](10), ExtendedNextHop: ptr.To(true),
+	}
+	in.Peers[0].Spec.Transport = &networkv1alpha1.BGPPeerTransport{ExtendedNextHop: ptr.To(true)}
+	standalone := networkv1alpha1.BGPPeer{ObjectMeta: om("node-a-spine"), Spec: networkv1alpha1.BGPPeerSpec{
+		RouterTarget:    networkv1alpha1.RouterTarget{RouterRef: &networkv1alpha1.RouterRef{Name: testNode}},
+		PeerASN:         64497,
+		Address:         "2001:db8:0:1::1",
+		AddressFamilies: []networkv1alpha1.AddressFamily{ipv4Unicast, ipv6Unicast},
+		Transport:       &networkv1alpha1.BGPPeerTransport{ExtendedNextHop: ptr.To(true)},
+		FamilySettings: []networkv1alpha1.BGPPeerFamilySettings{
+			{AFI: networkv1alpha1.AFIIPv4, SAFI: networkv1alpha1.SAFIUnicast, ExportPolicyRef: ref("deny")},
+			{AFI: networkv1alpha1.AFIIPv6, SAFI: networkv1alpha1.SAFIUnicast, ExportPolicyRef: ref("export")},
+		},
+	}}
+	in.Peers = append(in.Peers, standalone)
+	res, err := Compile(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		" neighbor upstream timers connect 10\n neighbor upstream capability extended-nexthop\n",
+		" neighbor 2001:db8:0:1::1 remote-as 64497\n neighbor 2001:db8:0:1::1 capability extended-nexthop\n",
+		" address-family ipv4 unicast\n  neighbor upstream activate\n",
+		"  neighbor 2001:db8:0:1::1 activate\n  neighbor 2001:db8:0:1::1 route-map deny out\n",
+	} {
+		if !strings.Contains(res.Config, want) {
+			t.Errorf("config lacks %q:\n%s", want, res.Config)
+		}
+	}
+	if strings.Contains(res.Config, " neighbor 2001:db8::1 capability") {
+		t.Errorf("a member repeated its group's capability:\n%s", res.Config)
+	}
+
+	// A member of a group without the capability renders its own.
+	in.Profiles["upstream"].Spec.Transport = nil
+	if res, err = Compile(in); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Config, " neighbor 2001:db8::1 capability extended-nexthop\n") ||
+		strings.Contains(res.Config, " neighbor upstream capability") {
+		t.Errorf("member capability rendered wrongly:\n%s", res.Config)
+	}
+
+	// False renders nothing.
+	in.Peers[1].Spec.AddressFamilies = []networkv1alpha1.AddressFamily{ipv6Unicast}
+	in.Peers[1].Spec.FamilySettings = in.Peers[1].Spec.FamilySettings[1:]
+	in.Peers[1].Spec.Transport.ExtendedNextHop = ptr.To(false)
+	if res, err = Compile(in); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(res.Config, " neighbor 2001:db8:0:1::1 capability") {
+		t.Errorf("extendedNextHop false rendered a capability:\n%s", res.Config)
+	}
+}
+
+// TestCompileMultipath: as-path multipath relaxation renders in the router
+// block and maximum-paths last in its family, except FRR's hidden default.
+func TestCompileMultipath(t *testing.T) {
+	in := baseline()
+	withIPv4(&in)
+	in.Profiles["upstream"].Spec.Transport = &networkv1alpha1.BGPPeerTransport{ExtendedNextHop: ptr.To(true)}
+	in.Parameters.Spec.ASPathMultipathRelax = true
+	in.Router.Spec.FamilySettings = []networkv1alpha1.BGPRouterFamilySettings{
+		{AFI: networkv1alpha1.AFIIPv6, SAFI: networkv1alpha1.SAFIUnicast, MaximumPaths: ptr.To[int32](8)},
+		{AFI: networkv1alpha1.AFIIPv4, SAFI: networkv1alpha1.SAFIUnicast, MaximumPaths: ptr.To[int32](64)},
+	}
+	res, err := Compile(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		" no bgp default ipv4-unicast\n bgp bestpath as-path multipath-relax\n",
+		"  neighbor 2001:db8::1 weight 100\n  maximum-paths 8\n exit-address-family\n",
+	} {
+		if !strings.Contains(res.Config, want) {
+			t.Errorf("config lacks %q:\n%s", want, res.Config)
+		}
+	}
+	if strings.Contains(res.Config, "maximum-paths 64") {
+		t.Errorf("FRR's default maximum-paths rendered:\n%s", res.Config)
+	}
+
+	base, err := Compile(baseline())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(base.Config, "multipath") || strings.Contains(base.Config, "maximum-paths") {
+		t.Errorf("unset multipath settings rendered:\n%s", base.Config)
+	}
+}
+
+// TestCompileRefusesMultipathAndNextHop: the new settings' refusals.
+func TestCompileRefusesMultipathAndNextHop(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(*Input)
+		reason Reason
+		field  string
+	}{
+		{"IPv6 peer in ipv4 unicast without extended next hop", withIPv4, ReasonInvalid,
+			"spec.transport.extendedNextHop"},
+		{"member turns off the group's extended next hop", func(in *Input) {
+			in.Profiles["upstream"].Spec.Transport = &networkv1alpha1.BGPPeerTransport{ExtendedNextHop: ptr.To(true)}
+			in.Peers[0].Spec.Transport = &networkv1alpha1.BGPPeerTransport{ExtendedNextHop: ptr.To(false)}
+		}, ReasonUnsupportedField, "spec.transport.extendedNextHop"},
+		{"maximum paths beyond FRR's limit", func(in *Input) {
+			in.Router.Spec.FamilySettings = []networkv1alpha1.BGPRouterFamilySettings{
+				{AFI: networkv1alpha1.AFIIPv6, SAFI: networkv1alpha1.SAFIUnicast, MaximumPaths: ptr.To[int32](65)},
+			}
+		}, ReasonUnsupportedField, "spec.familySettings.maximumPaths"},
+		{"family settings for a family the router lacks", func(in *Input) {
+			in.Router.Spec.FamilySettings = []networkv1alpha1.BGPRouterFamilySettings{
+				{AFI: networkv1alpha1.AFIIPv4, SAFI: networkv1alpha1.SAFIUnicast, MaximumPaths: ptr.To[int32](8)},
+			}
+		}, ReasonInvalid, "spec.familySettings"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := baseline()
+			tc.mutate(&in)
+			res, err := Compile(in)
+			if res.Config != "" {
+				t.Error("a refused compile produced a configuration")
+			}
+			var ps RefusalError
+			if !errors.As(err, &ps) {
+				t.Fatalf("Compile error = %v, want RefusalError", err)
+			}
+			for _, p := range ps {
+				if p.Reason == tc.reason && strings.Contains(p.Field, tc.field) {
+					return
+				}
+			}
+			t.Errorf("problems = %v, want %s on a field containing %q", ps, tc.reason, tc.field)
+		})
 	}
 }

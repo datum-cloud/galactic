@@ -100,7 +100,7 @@ type memMaps struct {
 func newMemMaps() *memMaps {
 	t := map[string]*memTable{}
 	for _, name := range []string{"vrf", "locator", "function", "attribution", "ifindex", "kind", "gateway",
-		"route", "nodesrc", "uplink"} {
+		"route", "nodesrc", "uplink", "uplinkslots"} {
 		t[name] = newMemTable()
 	}
 	m := &memMaps{tables: t}
@@ -124,7 +124,7 @@ func (m *memMaps) open() *attachreg.Maps {
 		Gateway:      ifindexvrfmap.NewGatewayTable(t["gateway"]),
 		EgressRoute:  egressroutemap.NewEgressRouteTable(t["route"]),
 		NodeSource:   egressroutemap.NewNodeSourceAddress(t["nodesrc"]),
-		PublicUplink: egressroutemap.NewPublicUplink(t["uplink"]),
+		PublicUplink: egressroutemap.NewPublicUplink(t["uplink"], t["uplinkslots"]),
 	}
 }
 
@@ -303,13 +303,20 @@ func (f *repairFixture) run() (DatapathRepairResult, error) {
 		}
 		return nil, errors.New("link not found")
 	}
-	resolvePublicUplinkFn = func() (int, net.HardwareAddr, net.HardwareAddr, error) {
+	resolvePublicUplinkFn = func() ([]egressroutemap.UplinkRow, error) {
+		if f.uplinkErr != nil {
+			return nil, f.uplinkErr
+		}
+		return []egressroutemap.UplinkRow{{
+			LinkIndex: 2, DMAC: net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}, SMAC: net.HardwareAddr{0xbb, 0, 0, 0, 0, 2},
+		}}, nil
+	}
+	resolveFabricUplinkFn = func() (int, net.HardwareAddr, net.HardwareAddr, error) {
 		if f.uplinkErr != nil {
 			return 0, nil, nil, f.uplinkErr
 		}
 		return 2, net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}, net.HardwareAddr{0xbb, 0, 0, 0, 0, 2}, nil
 	}
-	resolveFabricUplinkFn = resolvePublicUplinkFn
 
 	k8s := fake.NewClientBuilder().WithScheme(gcTestScheme(f.t)).WithObjects(f.objects...).Build()
 	ctx := f.ctx
@@ -474,8 +481,8 @@ func checkNodeRows(t *testing.T, m *attachreg.Maps, block uint64) {
 	if got, ok, err := m.NodeSource.Get(); err != nil || !ok || !got.Equal(wantSrc) {
 		t.Errorf("node_src_addr_table = %v ok %v err %v, want %v", got, ok, err, wantSrc)
 	}
-	if idx, _, _, ok, err := m.PublicUplink.Get(); err != nil || !ok || idx != 2 {
-		t.Errorf("public_uplink_table link %d ok %v err %v, want link 2", idx, ok, err)
+	if rows, ok, err := m.PublicUplink.Rows(); err != nil || !ok || rows[0].LinkIndex != 2 {
+		t.Errorf("public_uplink_table rows %+v ok %v err %v, want row 0 on link 2", rows, ok, err)
 	}
 }
 

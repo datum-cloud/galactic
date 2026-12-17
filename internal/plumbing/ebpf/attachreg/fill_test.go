@@ -84,7 +84,7 @@ func newMemMaps(withOptional bool) *Maps {
 		IfindexVRF:   ifindexvrfmap.NewIfindexVRFTable(memTable{}),
 		EgressRoute:  egressroutemap.NewEgressRouteTable(memTable{}),
 		NodeSource:   egressroutemap.NewNodeSourceAddress(memTable{}),
-		PublicUplink: egressroutemap.NewPublicUplink(memTable{}),
+		PublicUplink: egressroutemap.NewPublicUplink(memTable{}, memTable{}),
 	}
 	if withOptional {
 		m.EgressKind = ifindexvrfmap.NewEgressKindTable(memTable{})
@@ -232,43 +232,57 @@ func TestFillVRF_UnresolvableShardsTriedOncePerPass(t *testing.T) {
 
 func TestFillNode_NotConfiguredWritesNothing(t *testing.T) {
 	m := newMemMaps(true)
-	resolve := func() (int, net.HardwareAddr, net.HardwareAddr, error) {
+	resolve := func() ([]egressroutemap.UplinkRow, error) {
 		t.Fatal("resolver called for a node with no SRv6 identity")
+		return nil, nil
+	}
+	resolveFabric := func() (int, net.HardwareAddr, net.HardwareAddr, error) {
+		t.Fatal("fabric resolver called for a node with no SRv6 identity")
 		return 0, nil, nil, nil
 	}
-	written, uplinkErr, err := m.FillNode(Node{}, UplinkResolvers{Public: resolve, Fabric: resolve})
+	written, uplinkErr, err := m.FillNode(Node{}, UplinkResolvers{Public: resolve, Fabric: resolveFabric})
 	if written.Total() != 0 || uplinkErr != nil || err != nil {
 		t.Errorf("FillNode(zero) = %+v, %v, %v; want nothing", written, uplinkErr, err)
 	}
 }
 
 // TestFillNode_PublicUplinkFollowsTheResolvedUplink checks a backend node's
-// reply next hop moves when its uplink changes, such as a dual-homed node
-// losing the edge node behind its first uplink, is left alone while it
-// matches, and survives a pass that resolves nothing.
+// reply next hops follow its uplinks: a second uplink gets its own row, a row
+// whose uplink is lost goes down while the other stays, rows are left alone
+// while they match, and a pass that resolves nothing keeps them.
 func TestFillNode_PublicUplinkFollowsTheResolvedUplink(t *testing.T) {
 	m := newMemMaps(true)
 	node := Node{Locator: "2001:db8:1::/48", NodeID: 5}
-	first := net.HardwareAddr{0xaa, 0, 0, 0, 0, 0x01}
-	second := net.HardwareAddr{0xaa, 0, 0, 0, 0, 0x02}
 	smac := net.HardwareAddr{0xbb, 0, 0, 0, 0, 0x01}
-	resolveTo := func(index int, dmac net.HardwareAddr, err error) UplinkResolver {
-		return func() (int, net.HardwareAddr, net.HardwareAddr, error) { return index, dmac, smac, err }
+	first := egressroutemap.UplinkRow{LinkIndex: 3, DMAC: net.HardwareAddr{0xaa, 0, 0, 0, 0, 0x01}, SMAC: smac}
+	second := egressroutemap.UplinkRow{LinkIndex: 4, DMAC: net.HardwareAddr{0xaa, 0, 0, 0, 0, 0x02}, SMAC: smac}
+	down := egressroutemap.UplinkRow{}
+	resolveTo := func(rows ...egressroutemap.UplinkRow) UplinkResolver {
+		return func() ([]egressroutemap.UplinkRow, error) { return rows, nil }
 	}
 	steps := []struct {
 		name        string
 		resolve     UplinkResolver
 		wantWritten int
-		wantIndex   int
-		wantDmac    net.HardwareAddr
+		wantRows    []egressroutemap.UplinkRow
 		wantErr     bool
 	}{
-		{name: "first uplink", resolve: resolveTo(3, first, nil), wantWritten: 1, wantIndex: 3, wantDmac: first},
-		{name: "unchanged", resolve: resolveTo(3, first, nil), wantIndex: 3, wantDmac: first},
-		{name: "first uplink lost", resolve: resolveTo(4, second, nil), wantWritten: 1, wantIndex: 4, wantDmac: second},
+		{name: "first uplink", resolve: resolveTo(first), wantWritten: 1, wantRows: []egressroutemap.UplinkRow{first}},
+		{name: "unchanged", resolve: resolveTo(first), wantRows: []egressroutemap.UplinkRow{first}},
 		{
-			name: "nothing resolves", resolve: resolveTo(0, nil, errors.New("no carrier")),
-			wantIndex: 4, wantDmac: second, wantErr: true,
+			name: "second uplink", resolve: resolveTo(first, second), wantWritten: 1,
+			wantRows: []egressroutemap.UplinkRow{first, second},
+		},
+		{
+			name: "first uplink lost", resolve: resolveTo(down, second), wantWritten: 1,
+			wantRows: []egressroutemap.UplinkRow{down, second},
+		},
+		{
+			name: "nothing resolves",
+			resolve: func() ([]egressroutemap.UplinkRow, error) {
+				return nil, errors.New("no carrier")
+			},
+			wantRows: []egressroutemap.UplinkRow{down, second}, wantErr: true,
 		},
 	}
 	for _, step := range steps {
@@ -283,13 +297,19 @@ func TestFillNode_PublicUplinkFollowsTheResolvedUplink(t *testing.T) {
 			t.Errorf("%s: wrote public_uplink_table %d times, want %d", step.name, written.PublicUplink,
 				step.wantWritten)
 		}
-		index, dmac, _, ok, err := m.PublicUplink.Get()
-		if err != nil || !ok {
-			t.Fatalf("%s: public_uplink_table Get = ok %v, err %v", step.name, ok, err)
+		rows, _, err := m.PublicUplink.Rows()
+		if err != nil {
+			t.Fatalf("%s: public_uplink_table Rows: %v", step.name, err)
 		}
-		if index != step.wantIndex || dmac.String() != step.wantDmac.String() {
-			t.Errorf("%s: public_uplink_table = %d %s, want %d %s", step.name, index, dmac, step.wantIndex,
-				step.wantDmac)
+		for i, got := range rows {
+			want := down
+			if i < len(step.wantRows) {
+				want = step.wantRows[i]
+			}
+			if got.LinkIndex != want.LinkIndex || got.DMAC.String() != want.DMAC.String() {
+				t.Errorf("%s: row %d = %d %s, want %d %s", step.name, i, got.LinkIndex, got.DMAC, want.LinkIndex,
+					want.DMAC)
+			}
 		}
 	}
 }
@@ -304,13 +324,18 @@ func TestFillNode_FabricUplinkIsItsOwnRow(t *testing.T) {
 	smac := net.HardwareAddr{0xbb, 0, 0, 0, 0, 0x01}
 	public := net.HardwareAddr{0xaa, 0, 0, 0, 0, 0x01}
 	fabric := net.HardwareAddr{0xaa, 0, 0, 0, 0, 0x02}
-	resolveTo := func(index int, dmac net.HardwareAddr, err error) UplinkResolver {
+	resolveTo := func(index int, dmac net.HardwareAddr, err error) FabricUplinkResolver {
 		return func() (int, net.HardwareAddr, net.HardwareAddr, error) { return index, dmac, smac, err }
+	}
+	resolvePublic := func(index int, dmac net.HardwareAddr) UplinkResolver {
+		return func() ([]egressroutemap.UplinkRow, error) {
+			return []egressroutemap.UplinkRow{{LinkIndex: index, DMAC: dmac, SMAC: smac}}, nil
+		}
 	}
 
 	m := newMemMaps(true)
 	written, uplinkErr, err := m.FillNode(node, UplinkResolvers{
-		Public: resolveTo(7, public, nil), Fabric: resolveTo(3, fabric, nil),
+		Public: resolvePublic(7, public), Fabric: resolveTo(3, fabric, nil),
 	})
 	if err != nil || uplinkErr != nil {
 		t.Fatalf("FillNode: uplinkErr %v, err %v", uplinkErr, err)
@@ -318,15 +343,15 @@ func TestFillNode_FabricUplinkIsItsOwnRow(t *testing.T) {
 	if written.PublicUplink != 1 || written.FabricUplink != 1 {
 		t.Errorf("wrote public %d, fabric %d; want 1 each", written.PublicUplink, written.FabricUplink)
 	}
-	if index, dmac, _, _, _ := m.PublicUplink.Get(); index != 7 || dmac.String() != public.String() {
-		t.Errorf("public_uplink_table = %d %s, want 7 %s", index, dmac, public)
+	if rows, _, _ := m.PublicUplink.Rows(); rows[0].LinkIndex != 7 || rows[0].DMAC.String() != public.String() {
+		t.Errorf("public_uplink_table row 0 = %d %s, want 7 %s", rows[0].LinkIndex, rows[0].DMAC, public)
 	}
 	if index, dmac, _, _, _ := m.FabricUplink.Get(); index != 3 || dmac.String() != fabric.String() {
 		t.Errorf("fabric_uplink_table = %d %s, want 3 %s", index, dmac, fabric)
 	}
 
 	written, uplinkErr, err = m.FillNode(node, UplinkResolvers{
-		Public: resolveTo(7, public, nil), Fabric: resolveTo(0, nil, errors.New("no neighbor")),
+		Public: resolvePublic(7, public), Fabric: resolveTo(0, nil, errors.New("no neighbor")),
 	})
 	if err != nil || uplinkErr == nil || !strings.Contains(uplinkErr.Error(), "fabric uplink") {
 		t.Errorf("fabric failure: uplinkErr %v, err %v; want the fabric uplink reported", uplinkErr, err)
@@ -351,7 +376,7 @@ func TestFillNode_FabricUplinkIsItsOwnRow(t *testing.T) {
 
 	old := newMemMaps(false)
 	if _, uplinkErr, err := old.FillNode(node, UplinkResolvers{
-		Public: resolveTo(7, public, nil), Fabric: resolveTo(3, fabric, nil),
+		Public: resolvePublic(7, public), Fabric: resolveTo(3, fabric, nil),
 	}); err != nil || uplinkErr != nil {
 		t.Errorf("datapath without fabric_uplink_table: uplinkErr %v, err %v", uplinkErr, err)
 	}

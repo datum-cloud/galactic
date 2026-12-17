@@ -2057,13 +2057,14 @@ struct {
 	__type(value, __u8[16]);
 } node_src_addr_table SEC(".maps");
 
-// struct public_uplink_value is public_uplink_table's value: the next hop a
-// DSR reply leaves through, the link index to redirect out plus the destination
-// and source MAC needed to reach it. Resolved Go-side, the same
-// resolve-at-registration, redirect-blindly-at-packet-time pattern
-// egress_route_value uses and for the same reason: a live FIB lookup from this
-// program's attach point unconditionally blackholes, so there is no way to
-// resolve this per packet from inside usid_egress.
+// struct public_uplink_value is public_uplink_table's value: one of the next
+// hops a DSR reply leaves through, the link index to redirect out plus the
+// destination and source MAC needed to reach it. A zero link_ifindex marks the
+// row down. Resolved Go-side, the same resolve-at-registration,
+// redirect-blindly-at-packet-time pattern egress_route_value uses and for the
+// same reason: a live FIB lookup from this program's attach point
+// unconditionally blackholes, so there is no way to resolve this per packet
+// from inside usid_egress.
 //
 // Used by usid_egress's VIP-sourced-reply handling. Once apply_vip_xlat has
 // rewritten a packet's source from a DSR backend's real address to its
@@ -2073,26 +2074,33 @@ struct {
 // ULA-sourced tenant packet and re-translate it through a shard, and the client
 // discards the reply as unrecognised.
 //
-// It is redirected here instead, whatever its own destination. The single
-// neighbor one hop off the chosen uplink is always a correct next hop for a
-// plainly routable packet, the same property a host's default gateway has, and
-// ordinary routing takes over from there. Go-side, the row is the node's
-// public side when galactic-cni names one, which a tagged public side reaches
-// by redirecting to its VLAN netdevice so the kernel adds its tag, and
-// otherwise the first fabric uplink that has a neighbor.
+// It is redirected here instead, whatever its own destination. The neighbor
+// one hop off the chosen uplink is a correct next hop for a plainly routable
+// packet, the same property a host's default gateway has, and ordinary routing
+// takes over from there. Go-side, when galactic-cni names a public side, the
+// only live row is that side, which a tagged public side reaches by
+// redirecting to its VLAN netdevice so the kernel adds its tag. Otherwise
+// there is one row per fabric interface, and which live row a packet takes is
+// chosen per flow (public_uplink_slot_table), so a node with a routed uplink
+// to each of several routers spreads its replies across them.
 struct public_uplink_value {
 	__u32 link_ifindex;
 	__u8 dmac[6];
 	__u8 smac[6];
 };
 
-// public_uplink_table: see struct public_uplink_value. A single-entry array
-// matching node_src_addr_table's per-node lifecycle and key convention. A
-// separate map rather than a field on that one, since the value shape differs
-// entirely and the two are read at different points for different reasons.
+// USID_PUBLIC_UPLINK_ROWS is public_uplink_table's row count, the most uplinks
+// replies are spread across. egressroutemap.PublicUplinkRows must match it.
+#define USID_PUBLIC_UPLINK_ROWS 8
+
+// public_uplink_table: see struct public_uplink_value. One row per
+// SRv6/underlay-facing interface, in the order galactic-cni resolves them, with
+// node_src_addr_table's per-node lifecycle. A separate map rather than a field
+// on that one, since the value shape differs entirely and the two are read at
+// different points for different reasons.
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, 1);
+	__uint(max_entries, USID_PUBLIC_UPLINK_ROWS);
 	__type(key, __u32);
 	__type(value, struct public_uplink_value);
 } public_uplink_table SEC(".maps");
@@ -2113,6 +2121,22 @@ struct {
 	__type(key, __u32);
 	__type(value, struct public_uplink_value);
 } fabric_uplink_table SEC(".maps");
+// USID_PUBLIC_UPLINK_SLOTS is public_uplink_slot_table's slot count, a power
+// of two. egressroutemap's slot writer must match it.
+#define USID_PUBLIC_UPLINK_SLOTS 64
+
+// public_uplink_slot_table spreads flows across public_uplink_table's live
+// rows: a flow hash picks a slot, and the slot holds the row the flow leaves
+// through. Go fills every slot with the live row that rendezvous hashing ranks
+// first for it (prog.AssignPublicUplinkSlots), so a row going down moves only
+// the flows of the slots it held. A slot never written holds row 0, so an
+// empty table sends every flow to row 0, as the single row did.
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, USID_PUBLIC_UPLINK_SLOTS);
+	__type(key, __u32);
+	__type(value, __u32);
+} public_uplink_slot_table SEC(".maps");
 
 // struct mss_clamp_value is mss_clamp_table's value: the largest TCP MSS a SYN
 // crossing the fabric may advertise, per tenant address family, in host byte
@@ -6616,6 +6640,22 @@ static USID_ALWAYS_INLINE long service_redirect(struct __sk_buff *skb,
 	return bpf_redirect_neigh(target_ifindex, &scratch->neigh, sizeof(scratch->neigh), 0);
 }
 
+// public_uplink_lookup returns the public_uplink_table row skb's flow leaves
+// through. Every caller treats NULL or a row with a zero link_ifindex as this
+// node's uplink not being configured yet. The flow hash is the kernel's own
+// (bpf_get_hash_recalc), so every packet of a flow reads one
+// public_uplink_slot_table slot and takes one uplink. The slots hold a choice
+// made in Go rather than here: a loop over the rows costs the verifier more
+// than usid_egress has left.
+static USID_ALWAYS_INLINE struct public_uplink_value *public_uplink_lookup(struct __sk_buff *skb)
+{
+	__u32 slot = bpf_get_hash_recalc(skb) & (USID_PUBLIC_UPLINK_SLOTS - 1);
+	__u32 *row = bpf_map_lookup_elem(&public_uplink_slot_table, &slot);
+	__u32 key = row ? *row & (USID_PUBLIC_UPLINK_ROWS - 1) : 0;
+
+	return bpf_map_lookup_elem(&public_uplink_table, &key);
+}
+
 static USID_NOINLINE long service_remote_encap(struct __sk_buff *skb,
 						struct service_fib_scratch_value *scratch)
 {
@@ -6625,7 +6665,7 @@ static USID_NOINLINE long service_remote_encap(struct __sk_buff *skb,
 	__u8 *base = bpf_map_lookup_elem(&node_src_addr_table, &zero);
 	struct public_uplink_value *uplink = bpf_map_lookup_elem(&fabric_uplink_table, &zero);
 	if (!uplink || !uplink->link_ifindex)
-		uplink = bpf_map_lookup_elem(&public_uplink_table, &zero);
+		uplink = public_uplink_lookup(skb);
 	else if (uplink->link_ifindex == FABRIC_UPLINK_NONE)
 		return TC_ACT_SHOT;
 	if (!iv || !base || !uplink || !uplink->link_ifindex)
@@ -7582,8 +7622,7 @@ static USID_ALWAYS_INLINE long listener_public_send(struct __sk_buff *skb, __u64
 	if ((void *) (eth + 1) > data_end)
 		return TC_ACT_SHOT;
 
-	__u32 pu_key = 0;
-	struct public_uplink_value *pu = bpf_map_lookup_elem(&public_uplink_table, &pu_key);
+	struct public_uplink_value *pu = public_uplink_lookup(skb);
 
 	if (!pu || pu->link_ifindex == 0)
 		return -1;
@@ -7861,8 +7900,7 @@ int usid_egress(struct __sk_buff *skb)
 					if ((void *) (ip6 + 1) > data_end)
 						return TC_ACT_SHOT;
 
-					__u32 pu_key = 0;
-					struct public_uplink_value *pu = bpf_map_lookup_elem(&public_uplink_table, &pu_key);
+					struct public_uplink_value *pu = public_uplink_lookup(skb);
 
 					if (pu && pu->link_ifindex != 0) {
 						__builtin_memcpy(eth->h_dest, pu->dmac, sizeof(eth->h_dest));
@@ -7977,8 +8015,7 @@ int usid_egress(struct __sk_buff *skb)
 			if ((void *) (eth + 1) > data_end)
 				return TC_ACT_SHOT;
 
-			__u32 pu_key = 0;
-			struct public_uplink_value *pu = bpf_map_lookup_elem(&public_uplink_table, &pu_key);
+			struct public_uplink_value *pu = public_uplink_lookup(skb);
 
 			if (pu && pu->link_ifindex != 0) {
 				__builtin_memcpy(eth->h_dest, pu->dmac, sizeof(eth->h_dest));

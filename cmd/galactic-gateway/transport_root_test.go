@@ -120,7 +120,7 @@ func TestInstallGatewayKernelTransport(t *testing.T) {
 			{kBond, []string{kBond}, transport.SideFabric, transport.RuleSidesOverlap},
 		} {
 			gatewayTransport = transport.NewTracker("galactic-gateway")
-			err := installGateway(context.Background(), tt.public, tt.internal, xdpConfig{}, nil,
+			err := installGateway(context.Background(), publicList(tt.public), tt.internal, xdpConfig{}, nil,
 				newDatapathCoverage(nil), nil)
 			var ve *transport.ValidationError
 			if !errors.As(err, &ve) || ve.Rule != tt.rule || ve.Side != tt.side {

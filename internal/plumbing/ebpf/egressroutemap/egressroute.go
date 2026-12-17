@@ -783,90 +783,259 @@ func (n *NodeSourceAddress) Get() (addr net.IP, ok bool, err error) {
 	return net.IP(raw[:]), true, nil
 }
 
-// PublicUplink is the read/write API for a one-row uplink map: the next hop
-// usid_egress redirects to, as a link index and Ethernet addressing.
-//
-// public_uplink_table holds where a DSR backend's VIP-sourced reply leaves:
-// usid_egress redirects it there unconditionally, right after apply_vip_xlat
-// rewrites its source, bypassing egress_route_table's NAT66 default. Without it
-// such a reply is re-translated through a shard and the client discards it.
-// fabric_uplink_table, in the same shape, holds this node's fabric next hop,
-// where a private-service tunnel packet leaves. The two differ only on a node
-// with a public side.
+// PublicUplink is the read/write API for public_uplink_table: this node's
+// fabric-uplink next hops, one row per SRv6/underlay-facing interface.
+// usid_egress redirects a DSR backend's VIP-sourced reply to one of the live
+// rows, chosen per flow, right after apply_vip_xlat rewrites its source,
+// bypassing egress_route_table's NAT66 default. Without it such a reply is
+// re-translated through a shard and the client discards it. Which row a flow
+// takes is public_uplink_slot_table's, which PublicUplink rewrites with the
+// rows.
 type PublicUplink struct {
-	table usidmap.Table
-	name  string
+	table, slots usidmap.Table
 }
 
-// NewPublicUplink wraps table as public_uplink_table. Production callers use
-// OpenPinnedPublicUplink; tests pass a fake.
-func NewPublicUplink(table usidmap.Table) *PublicUplink {
-	return &PublicUplink{table: table, name: prog.UsidMapPublicUplinkTable}
+// NewPublicUplink wraps table (public_uplink_table) and slots
+// (public_uplink_slot_table) as a PublicUplink. Production callers use
+// OpenPinnedPublicUplink; tests pass fakes.
+func NewPublicUplink(table, slots usidmap.Table) *PublicUplink {
+	return &PublicUplink{table: table, slots: slots}
 }
 
-// NewFabricUplink wraps table as fabric_uplink_table. Production callers use
-// OpenPinnedFabricUplink; tests pass a fake.
-func NewFabricUplink(table usidmap.Table) *PublicUplink {
-	return &PublicUplink{table: table, name: prog.UsidMapFabricUplinkTable}
+// PublicUplinkRows is public_uplink_table's row count, USID_PUBLIC_UPLINK_ROWS
+// in usid.c: the most uplinks a node's replies are spread across.
+const PublicUplinkRows = 8
+
+// UplinkRow is one public_uplink_table row: the interface to redirect out of,
+// and the destination and source MAC that reach its next hop. A zero LinkIndex
+// marks the row down, and usid_egress never picks it.
+type UplinkRow struct {
+	LinkIndex  int
+	DMAC, SMAC net.HardwareAddr
 }
 
-// publicUplinkKey is public_uplink_table's only valid key. The map is a
-// one-entry array, matching node_src_addr_table.
-const publicUplinkKey = uint32(0)
+// Live reports whether usid_egress may pick r.
+func (r UplinkRow) Live() bool { return r.LinkIndex != 0 }
 
-// Set writes the next hop. linkIndex is the interface to
-// redirect out of, and dmac and smac the Ethernet addressing to reach that next
-// hop, both exactly 6 bytes. Called at datapath registration time, the same
-// lifecycle as NodeSourceAddress.Set; Update rewrites it as the uplink
-// changes.
-//
-// linkIndex 0 is rejected: usid_egress reads it as "not configured yet" and
-// falls through to egress_route_table rather than redirect out a nonexistent
-// interface.
-func (p *PublicUplink) Set(linkIndex int, dmac, smac net.HardwareAddr) error {
-	if linkIndex == 0 {
-		return fmt.Errorf("egressroutemap: %s: set: linkIndex must not be 0", p.name)
+// equal reports whether r and o write the same row.
+func (r UplinkRow) equal(o UplinkRow) bool {
+	if !r.Live() || !o.Live() {
+		return r.Live() == o.Live()
 	}
-	if len(dmac) != 6 || len(smac) != 6 {
-		return fmt.Errorf("egressroutemap: %s: set: dmac and smac must both be 6 bytes, got %d and %d",
-			p.name, len(dmac), len(smac))
+	return r.LinkIndex == o.LinkIndex && bytes.Equal(r.DMAC, o.DMAC) && bytes.Equal(r.SMAC, o.SMAC)
+}
+
+// value is r as public_uplink_table holds it.
+func (r UplinkRow) value() prog.UsidPublicUplinkValue {
+	if !r.Live() {
+		return prog.UsidPublicUplinkValue{}
 	}
-	value := prog.UsidPublicUplinkValue{LinkIfindex: uint32(linkIndex)}
-	copy(value.Dmac[:], dmac)
-	copy(value.Smac[:], smac)
-	if err := p.table.Put(publicUplinkKey, value); err != nil {
-		return fmt.Errorf("egressroutemap: %s: set: %w", p.name, err)
+	value := prog.UsidPublicUplinkValue{LinkIfindex: uint32(r.LinkIndex)}
+	copy(value.Dmac[:], r.DMAC)
+	copy(value.Smac[:], r.SMAC)
+	return value
+}
+
+// validateRows checks rows fit the table and every live row has 6-byte MACs.
+func validateRows(rows []UplinkRow) error {
+	if len(rows) > PublicUplinkRows {
+		return fmt.Errorf("egressroutemap: public_uplink_table: %d rows, at most %d fit", len(rows), PublicUplinkRows)
+	}
+	for i, r := range rows {
+		if r.LinkIndex < 0 {
+			return fmt.Errorf("egressroutemap: public_uplink_table: row %d: negative link index %d", i, r.LinkIndex)
+		}
+		if r.Live() && (len(r.DMAC) != 6 || len(r.SMAC) != 6) {
+			return fmt.Errorf("egressroutemap: public_uplink_table: row %d: dmac and smac must both be 6 bytes, "+
+				"got %d and %d", i, len(r.DMAC), len(r.SMAC))
+		}
 	}
 	return nil
 }
 
-// Update writes the next hop as Set does, unless it
-// already holds exactly that, and reports whether it wrote. A node whose
-// uplink loses its carrier or neighbor calls it with the next hop it resolves
-// now.
-func (p *PublicUplink) Update(linkIndex int, dmac, smac net.HardwareAddr) (changed bool, err error) {
-	cur, curDmac, curSmac, ok, err := p.Get()
+// SetRows writes every row of the table: rows[i] into row i, and a down row
+// into each row past len(rows). It also writes every slot of
+// public_uplink_slot_table to the live row prog.AssignPublicUplinkSlots picks.
+// Called at datapath registration time, the same lifecycle as
+// NodeSourceAddress.Set; UpdateRows rewrites the rows as the uplinks change.
+// Live rows are written first, then the slots, then the down rows, so a slot
+// never points at a row that is down or not yet written.
+func (p *PublicUplink) SetRows(rows []UplinkRow) error {
+	if err := validateRows(rows); err != nil {
+		return err
+	}
+	_, err := p.writeRows(rows, nil)
+	return err
+}
+
+// UpdateRows writes rows as SetRows does, but only the rows and slots that
+// differ from what the tables hold, and reports whether it wrote any. A node
+// whose uplink loses its carrier or neighbor calls it with the rows it
+// resolves now.
+func (p *PublicUplink) UpdateRows(rows []UplinkRow) (changed bool, err error) {
+	if err := validateRows(rows); err != nil {
+		return false, err
+	}
+	current, _, err := p.Rows()
+	if err != nil {
+		return false, err
+	}
+	return p.writeRows(rows, current)
+}
+
+// writeRows writes each row of rows (padded with down rows) that differs from
+// current, and each slot that differs from what public_uplink_slot_table
+// holds: live rows, then slots, then down rows. A nil current writes every row
+// and every slot.
+func (p *PublicUplink) writeRows(rows, current []UplinkRow) (bool, error) {
+	want := make([]UplinkRow, PublicUplinkRows)
+	copy(want, rows)
+	live := make([]bool, PublicUplinkRows)
+	for i, r := range want {
+		live[i] = r.Live()
+	}
+	changed := false
+	writeRows := func(wantLive bool) error {
+		for i, r := range want {
+			if r.Live() != wantLive || (current != nil && r.equal(current[i])) {
+				continue
+			}
+			if err := p.table.Put(uint32(i), r.value()); err != nil {
+				return fmt.Errorf("egressroutemap: public_uplink_table: write row %d: %w", i, err)
+			}
+			changed = true
+		}
+		return nil
+	}
+	if err := writeRows(true); err != nil {
+		return changed, err
+	}
+	for slot, row := range prog.AssignPublicUplinkSlots(live) {
+		if current != nil {
+			var have uint32
+			err := p.slots.Lookup(uint32(slot), &have)
+			if err == nil && have == row {
+				continue
+			}
+			if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+				return changed, fmt.Errorf("egressroutemap: public_uplink_slot_table: read slot %d: %w", slot, err)
+			}
+			if errors.Is(err, ebpf.ErrKeyNotExist) && row == 0 {
+				continue
+			}
+		}
+		if err := p.slots.Put(uint32(slot), row); err != nil {
+			return changed, fmt.Errorf("egressroutemap: public_uplink_slot_table: write slot %d: %w", slot, err)
+		}
+		changed = true
+	}
+	return changed, writeRows(false)
+}
+
+// Rows reads every row of the table, PublicUplinkRows of them, and reports
+// whether any is live. A row never written reads as down.
+func (p *PublicUplink) Rows() (rows []UplinkRow, anyLive bool, err error) {
+	rows = make([]UplinkRow, PublicUplinkRows)
+	for i := range rows {
+		var value prog.UsidPublicUplinkValue
+		if err := p.table.Lookup(uint32(i), &value); err != nil {
+			if errors.Is(err, ebpf.ErrKeyNotExist) {
+				continue
+			}
+			return nil, false, fmt.Errorf("egressroutemap: public_uplink_table: read row %d: %w", i, err)
+		}
+		if value.LinkIfindex == 0 {
+			continue
+		}
+		rows[i] = UplinkRow{
+			LinkIndex: int(value.LinkIfindex),
+			DMAC:      append(net.HardwareAddr{}, value.Dmac[:]...),
+			SMAC:      append(net.HardwareAddr{}, value.Smac[:]...),
+		}
+		anyLive = true
+	}
+	return rows, anyLive, nil
+}
+
+// NoUplink is the link index fabric_uplink_table holds when the node has a
+// public side and no usable fabric next hop: usid_egress then drops a
+// private-service tunnel packet instead of falling back to the public side.
+// It matches FABRIC_UPLINK_NONE in usid.c.
+const NoUplink = uint32(0xFFFFFFFF)
+
+// FabricUplink is the read/write API for fabric_uplink_table, a one-row map in
+// public_uplink_table's row shape: this node's fabric next hop, where
+// service_remote_encap sends a private-service tunnel packet. It differs from
+// public_uplink_table's rows only on a node with a public side, whose DSR
+// replies leave through that side while tunnel packets must stay on the
+// fabric.
+type FabricUplink struct {
+	table usidmap.Table
+}
+
+// NewFabricUplink wraps table as fabric_uplink_table. Production callers use
+// OpenPinnedFabricUplink; tests pass a fake.
+func NewFabricUplink(table usidmap.Table) *FabricUplink {
+	return &FabricUplink{table: table}
+}
+
+// fabricUplinkKey is fabric_uplink_table's only valid key. The map is a
+// one-entry array, matching node_src_addr_table.
+const fabricUplinkKey = uint32(0)
+
+// Set writes the next hop. linkIndex is the interface to redirect out of, and
+// dmac and smac the Ethernet addressing to reach that next hop, both exactly 6
+// bytes. Called at datapath registration time; Update rewrites it as the
+// uplink changes.
+//
+// linkIndex 0 is rejected: service_remote_encap reads it as "not configured
+// yet" and falls back to public_uplink_table rather than redirect out a
+// nonexistent interface.
+func (f *FabricUplink) Set(linkIndex int, dmac, smac net.HardwareAddr) error {
+	if linkIndex == 0 {
+		return fmt.Errorf("egressroutemap: %s: set: linkIndex must not be 0", prog.UsidMapFabricUplinkTable)
+	}
+	if len(dmac) != 6 || len(smac) != 6 {
+		return fmt.Errorf("egressroutemap: %s: set: dmac and smac must both be 6 bytes, got %d and %d",
+			prog.UsidMapFabricUplinkTable, len(dmac), len(smac))
+	}
+	value := prog.UsidPublicUplinkValue{LinkIfindex: uint32(linkIndex)}
+	copy(value.Dmac[:], dmac)
+	copy(value.Smac[:], smac)
+	if err := f.table.Put(fabricUplinkKey, value); err != nil {
+		return fmt.Errorf("egressroutemap: %s: set: %w", prog.UsidMapFabricUplinkTable, err)
+	}
+	return nil
+}
+
+// Update writes the next hop as Set does, unless it already holds exactly
+// that, and reports whether it wrote. A node whose uplink loses its carrier or
+// neighbor calls it with the next hop it resolves now.
+func (f *FabricUplink) Update(linkIndex int, dmac, smac net.HardwareAddr) (changed bool, err error) {
+	cur, curDmac, curSmac, ok, err := f.Get()
 	if err != nil {
 		return false, err
 	}
 	if ok && cur == linkIndex && bytes.Equal(curDmac, dmac) && bytes.Equal(curSmac, smac) {
 		return false, nil
 	}
-	if err := p.Set(linkIndex, dmac, smac); err != nil {
+	if err := f.Set(linkIndex, dmac, smac); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-// Get reads the registered next hop and reports whether
-// one has ever been Set. An unset entry reports ok false.
-func (p *PublicUplink) Get() (linkIndex int, dmac, smac net.HardwareAddr, ok bool, err error) {
+// Get reads the registered next hop and reports whether one has ever been Set.
+// An unset entry reports ok false; one holding NoUplink reports ok true with
+// linkIndex NoUplink, so a refresh rewrites it once a fabric next hop
+// resolves.
+func (f *FabricUplink) Get() (linkIndex int, dmac, smac net.HardwareAddr, ok bool, err error) {
 	var value prog.UsidPublicUplinkValue
-	if err := p.table.Lookup(publicUplinkKey, &value); err != nil {
+	if err := f.table.Lookup(fabricUplinkKey, &value); err != nil {
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
 			return 0, nil, nil, false, nil
 		}
-		return 0, nil, nil, false, fmt.Errorf("egressroutemap: %s: get: %w", p.name, err)
+		return 0, nil, nil, false, fmt.Errorf("egressroutemap: %s: get: %w", prog.UsidMapFabricUplinkTable, err)
 	}
 	if value.LinkIfindex == 0 {
 		return 0, nil, nil, false, nil
@@ -876,21 +1045,15 @@ func (p *PublicUplink) Get() (linkIndex int, dmac, smac net.HardwareAddr, ok boo
 	return int(value.LinkIfindex), dmac, smac, true, nil
 }
 
-// NoUplink is the link index fabric_uplink_table holds when the node has a
-// public side and no usable fabric next hop: usid_egress then drops a
-// private-service tunnel packet instead of falling back to the public side.
-// It matches FABRIC_UPLINK_NONE in usid.c.
-const NoUplink = uint32(0xFFFFFFFF)
-
 // SetNone writes NoUplink unless the row already holds it, and reports
 // whether it wrote.
-func (p *PublicUplink) SetNone() (changed bool, err error) {
+func (f *FabricUplink) SetNone() (changed bool, err error) {
 	var value prog.UsidPublicUplinkValue
-	if err := p.table.Lookup(publicUplinkKey, &value); err == nil && value.LinkIfindex == NoUplink {
+	if err := f.table.Lookup(fabricUplinkKey, &value); err == nil && value.LinkIfindex == NoUplink {
 		return false, nil
 	}
-	if err := p.table.Put(publicUplinkKey, prog.UsidPublicUplinkValue{LinkIfindex: NoUplink}); err != nil {
-		return false, fmt.Errorf("egressroutemap: %s: set none: %w", p.name, err)
+	if err := f.table.Put(fabricUplinkKey, prog.UsidPublicUplinkValue{LinkIfindex: NoUplink}); err != nil {
+		return false, fmt.Errorf("egressroutemap: %s: set none: %w", prog.UsidMapFabricUplinkTable, err)
 	}
 	return true, nil
 }

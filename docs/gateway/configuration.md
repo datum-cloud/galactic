@@ -14,7 +14,8 @@ Logging takes `--log-level` (`LOG_LEVEL`), without the `GALACTIC_GATEWAY` prefix
 | Option                | Environment Variable                    | CLI Flag                         | Default              | Required              |
 | --------------------- | --------------------------------------- | -------------------------------- | -------------------- | --------------------- |
 | Node name             | `GALACTIC_GATEWAY_NODE_NAME`            | `--node-name`, `-n`              | —                    | Yes                   |
-| Public interface      | `GALACTIC_GATEWAY_PUBLIC_INTERFACE`     | `--gateway-public-interface`     | —                    | While enabled         |
+| Public interfaces     | `GALACTIC_GATEWAY_PUBLIC_INTERFACES`    | `--gateway-public-interfaces`    | —                    | While enabled         |
+| Public interface      | `GALACTIC_GATEWAY_PUBLIC_INTERFACE`     | `--gateway-public-interface`     | —                    | Alias, one entry      |
 | SRv6 address          | `GALACTIC_GATEWAY_SRV6_ADDRESS`         | `--gateway-srv6-address`         | Derived              | No                    |
 | Internal interfaces   | `GALACTIC_GATEWAY_INTERNAL_INTERFACES`  | `--gateway-internal-interfaces`  | —                    | No                    |
 | XDP attach mode       | `GALACTIC_GATEWAY_XDP_ATTACH`           | `--gateway-xdp-attach`           | `dispatch`           | No                    |
@@ -32,6 +33,33 @@ Logging takes `--log-level` (`LOG_LEVEL`), without the `GALACTIC_GATEWAY` prefix
 | Metrics port          | `GALACTIC_GATEWAY_METRICS_PORT`         | `--metrics-port`                 | `8081`               | No                    |
 | gRPC health port      | `GALACTIC_GATEWAY_GRPC_HEALTH_PORT`     | `--grpc-health-port`             | `5181`               | No                    |
 
+`GALACTIC_GATEWAY_PUBLIC_INTERFACES` is a comma-separated list of this
+node's public, underlay-facing uplinks, where VIP traffic arrives. `edge_lb`
+runs on every one, so an edge node with a routed uplink to each of two
+upstream routers, with eBGP and ECMP on both, load-balances the VIP traffic
+either router sends it. A bond is expanded to its members, as for one
+interface. `GALACTIC_GATEWAY_PUBLIC_INTERFACE` is the one-entry form, kept
+for existing deployments. Setting both, or a list with an empty or repeated
+entry, stops the gateway at startup. An interface that cannot be resolved
+after startup keeps its attachment, and the others are reconciled without
+it; an interface left without `edge_lb` fails readiness, as for a single
+uplink. Local delivery needs `usid_ingress` on every one of them, since a
+flow for a backend on this node can arrive on any.
+
+Replies do not follow this setting. A DSR backend's reply leaves its node
+through `public_uplink_table`, which `galactic-cni` fills with one row per
+interface it resolves (`GALACTIC_CNI_EBPF_INTERFACES`, or its auto-detected
+uplinks), up to 8. A row is live while its interface has carrier and a
+resolved router, and goes down, then up again, as they change. While any
+interface resolves through an IPv6 default route, the interfaces without one
+stay down. `usid_egress`
+picks a row by the kernel's flow hash, through `public_uplink_slot_table`,
+which maps 64 hash slots to live rows by rendezvous hashing. Every packet of a
+flow takes one uplink, and a row going down moves only the flows that were on
+it. With no live row the reply falls through to the ordinary
+egress path, as on a node whose uplink is not configured yet. See
+[the CNI architecture](../cni/architecture.md).
+
 `GALACTIC_GATEWAY_XDP_ATTACH` is `dispatch` or `direct`. `dispatch` runs
 `edge_lb` and `edge_return` from the gateway slots of the node's shared,
 pinned XDP dispatcher, so a restart swaps the programs in place without
@@ -42,7 +70,7 @@ to start while another datapath's slot is live there. See
 [Sharing the XDP hook](packet-paths.md#sharing-the-xdp-hook-xdpdispatch).
 
 A tagged (802.1Q) transport side is configured by naming its VLAN netdevice,
-such as `bond0.101`, in `GALACTIC_GATEWAY_PUBLIC_INTERFACE` or
+such as `bond0.101`, in `GALACTIC_GATEWAY_PUBLIC_INTERFACES` or
 `GALACTIC_GATEWAY_INTERNAL_INTERFACES`. Its XDP hook then runs on that VLAN
 netdevice in generic mode, whatever `GALACTIC_XDP_MODE` selects for the rest
 of the host, and a reply or encapsulated packet routed through it leaves

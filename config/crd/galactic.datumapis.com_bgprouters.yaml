@@ -95,6 +95,54 @@ spec:
                     rule: 'self.afi == ''l2vpn'' ? self.safi == ''evpn'' : true'
                 minItems: 1
                 type: array
+              familySettings:
+                description: |-
+                  FamilySettings holds router-wide settings for families listed in
+                  addressFamilies; the fabric router controller refuses an entry for
+                  any other family. Honored by the fabric router implementation only;
+                  the Galactic EVPN router ignores it.
+                items:
+                  description: BGPRouterFamilySettings holds one unicast family's
+                    router-wide settings.
+                  properties:
+                    afi:
+                      description: AFI is the address family indicator.
+                      enum:
+                      - ipv4
+                      - ipv6
+                      - l2vpn
+                      type: string
+                    maximumPaths:
+                      description: |-
+                        MaximumPaths is the most eBGP-learned paths to one prefix the router
+                        installs as equal-cost multipath. Paths from different neighbor ASNs
+                        also need the class's asPathMultipathRelax. Unset leaves the
+                        implementation's default, which is 64 for the pinned FRR build, also
+                        its limit.
+                      format: int32
+                      maximum: 64
+                      minimum: 1
+                      type: integer
+                    safi:
+                      description: SAFI is the subsequent address family indicator.
+                      enum:
+                      - unicast
+                      - evpn
+                      type: string
+                  required:
+                  - afi
+                  - safi
+                  type: object
+                  x-kubernetes-validations:
+                  - message: family settings cover ipv4 or ipv6 unicast
+                    rule: (self.afi == 'ipv4' || self.afi == 'ipv6') && self.safi
+                      == 'unicast'
+                maxItems: 2
+                type: array
+                x-kubernetes-list-map-keys:
+                - afi
+                - safi
+                x-kubernetes-list-type: map
               frr:
                 description: FRR holds settings for routers whose class is implemented
                   with FRR.

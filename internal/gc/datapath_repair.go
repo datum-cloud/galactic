@@ -34,10 +34,10 @@ var (
 	listRoutesFn       = func(tableID uint32, family int) ([]netlink.Route, error) {
 		return nldump.RouteListFiltered(family, &netlink.Route{Table: int(tableID)}, netlink.RT_FILTER_TABLE)
 	}
-	listAddrsFn                                    = nldump.AddrList
-	linkByIndexFn                                  = netlink.LinkByIndex
-	resolvePublicUplinkFn attachreg.UplinkResolver = srv6.ResolvePublicUplink
-	resolveFabricUplinkFn attachreg.UplinkResolver = srv6.ResolveFabricUplink
+	listAddrsFn                                          = nldump.AddrList
+	linkByIndexFn                                        = netlink.LinkByIndex
+	resolvePublicUplinkFn attachreg.UplinkResolver       = srv6.ResolvePublicUplinks
+	resolveFabricUplinkFn attachreg.FabricUplinkResolver = srv6.ResolveFabricUplink
 )
 
 // DatapathRepairConfig is RepairAttachmentDatapath's input beyond the

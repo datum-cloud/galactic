@@ -135,7 +135,7 @@ func TestInstallGatewayRefusesInvalidTransport(t *testing.T) {
 			useTransport(t, topology(100))
 			log := captureLog(t)
 
-			err := installGateway(context.Background(), tt.public, tt.internal, xdpConfig{}, nil,
+			err := installGateway(context.Background(), publicList(tt.public), tt.internal, xdpConfig{}, nil,
 				newDatapathCoverage(nil), nil)
 			var ve *transport.ValidationError
 			if !errors.As(err, &ve) {
@@ -182,7 +182,7 @@ func TestResyncTargetsReportsNotReadyOnInvalidTransport(t *testing.T) {
 	}
 	// No program sets: a pass only resolves and reports the sides.
 	resync := func() {
-		resyncTargets(context.Background(), tVLAN, []string{tBond}, nil, nil, coverage, nil, nil)
+		resyncTargets(context.Background(), []string{tVLAN}, nil, []string{tBond}, nil, nil, coverage, nil, nil)
 	}
 
 	resync()
@@ -222,4 +222,13 @@ func TestResyncTargetsReportsNotReadyOnInvalidTransport(t *testing.T) {
 	if got := readiness(); got != grpc_health_v1.HealthCheckResponse_SERVING {
 		t.Errorf("readiness once the side passes = %v, want SERVING", got)
 	}
+}
+
+// publicList is the gateway's public interface list for a test case naming at
+// most one: none for "", otherwise just that one.
+func publicList(public string) []string {
+	if public == "" {
+		return nil
+	}
+	return []string{public}
 }

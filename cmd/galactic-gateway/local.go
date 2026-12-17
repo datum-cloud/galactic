@@ -61,15 +61,15 @@ func newPublicPath(coverage *datapathCoverage, local *localhandoff.Manager) *pub
 }
 
 // pinnedUplinkPresent reports whether galactic-cni's public_uplink_table on
-// this node holds a next hop.
+// this node holds a live next hop in any of its rows.
 func pinnedUplinkPresent() (bool, error) {
 	pu, closer, err := egressroutemap.OpenPinnedPublicUplink(attach.PinDir)
 	if err != nil {
 		return false, err
 	}
 	defer closer.Close() //nolint:errcheck // read-only handle
-	_, _, _, ok, err := pu.Get()
-	return ok, err
+	_, anyLive, err := pu.Rows()
+	return anyLive, err
 }
 
 // State computes the current PublicPathState.

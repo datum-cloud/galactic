@@ -469,8 +469,8 @@ The reply reaches this node already addressed from the VIP. The backend's own
 node rewrites its source from the backend's address to the VIP in
 `usid_egress`, translating an IPv4 VIP's IPv6 reply back to IPv4 from the VIP
 to the client, and sends it unencapsulated
-to its fabric uplink neighbor, bypassing the tenant VRF's egress routes, so no
-egress shard ever sees or translates it (see
+to one of its fabric uplink neighbors, bypassing the tenant VRF's egress
+routes, so no egress shard ever sees or translates it (see
 [ARCHITECTURE-CNI.md](../cni/architecture.md#key-design-decisions)). An IPv4 VIP's
 address is in `vip_addr_table` only on a node that loads IPv4 VIPs, so only
 such a node forwards its replies.
@@ -484,24 +484,33 @@ then forwards it by its VIP source like any reply (see the
 
 Whether a reply crosses an edge node at all depends on the site:
 
-| Topology             | Compute node's first uplink neighbor           | Reply path                                             |
+| Topology             | Compute node's uplink routers                  | Reply path                                             |
 |----------------------|------------------------------------------------|--------------------------------------------------------|
-| containerlab         | A site edge node (compute links only to edges) | The edge node's `edge_return` forwards it              |
-| Provider-routed site | The hosting provider's ToR/VRRP gateway        | Leaves for the provider's gateway, not through an edge |
+| containerlab         | Site edge nodes (compute links only to edges)  | The edge node's `edge_return` forwards it              |
+| Provider-routed site | The hosting provider's ToR/VRRP gateways       | Leaves for the provider's gateway, not through an edge |
 
-`usid_egress` rewrites the MACs and `bpf_redirect`s with no FIB lookup, so the
-reply goes to whichever neighbor `srv6.ResolvePublicUplink` resolved first on
-the first interface from `attach.ResolveInterfaces`, which lists default-route
-interfaces first. On a provider-routed site the reply leaves the node as
+`usid_egress` rewrites the MACs and `bpf_redirect`s with no FIB lookup, to one
+of the live `public_uplink_table` rows `srv6.ResolvePublicUplinks` resolved,
+one per interface from `attach.ResolveInterfaces`. It picks the row per flow:
+the kernel's flow hash selects one of `public_uplink_slot_table`'s 64 slots,
+which `galactic-cni` assigns to the live rows by rendezvous hashing. A flow
+keeps one uplink, and replies spread across all live ones.
+
+An interface whose router is its IPv6 default gateway outranks one whose router
+is only its sole neighbor: while any default-route interface resolves, the
+others get down rows, since on a private segment found through BGP-learned
+routes the sole neighbor is another node, not a router. On a provider-routed
+site the reply leaves the node as
 ordinary routed traffic with the VIP as its source, so the site depends on the
 provider accepting VIP-sourced packets from compute ports and routing the
 replies to the client.
 
-Where the first uplink is the provider's gateway, the reply path needs no edge
-state. `edge_return` and `vip_addr_table` apply only if the resolved uplink is
-an edge. If that interface loses its neighbor and another listed interface
-has one, `ResolvePublicUplink` falls back to it; if none does, the row keeps
-its last value. Both edges still need IPv4 VIPs on for the forward path.
+Where the uplinks are the provider's gateways, the reply path needs no edge
+state. `edge_return` and `vip_addr_table` apply only to the flows of a row
+whose router is an edge. A row whose interface loses carrier or its router goes
+down, and only its flows move. When no default-route interface resolves, the
+sole-neighbor interfaces take over. If no interface resolves at all, the rows
+keep their last values. Both edges still need IPv4 VIPs on for the forward path.
 
 A backend on a gateway node that Worker's Local handoff serves replies the
 same way (D43). Its guest replies from its own address, and `usid_egress` on

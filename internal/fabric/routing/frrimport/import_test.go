@@ -23,6 +23,12 @@ route-map OUT permit 10
 exit
 `
 
+// remoteASLine is the line neighbor insertions follow.
+const remoteASLine = " neighbor 2001:db8::1 remote-as 64496\n"
+
+// bfdName is the BFD profile the BFD tests use.
+const bfdName = "fabric"
+
 // hostnameLine is the line most insertions follow.
 const hostnameLine = "hostname node-a-fabric\n"
 
@@ -56,7 +62,8 @@ func TestImportMinimal(t *testing.T) {
 // cannot represent; it names it.
 func TestImportRefusesUnknownConstructs(t *testing.T) {
 	for _, tc := range []struct{ name, insert, after string }{
-		{"bfd", " neighbor 2001:db8::1 bfd\n", " neighbor 2001:db8::1 remote-as 64496\n"},
+		{"bfd without a profile", " neighbor 2001:db8::1 bfd\n", remoteASLine},
+		{"bfd with inline timers", " neighbor 2001:db8::1 bfd 3 300 300\n", remoteASLine},
 		{"vrf", "vrf blue\n", hostnameLine},
 		{"expanded community list", "bgp community-list expanded X permit _64500_\n", hostnameLine},
 		{"route-map call", " call OTHER\n", "route-map OUT permit 10\n"},
@@ -68,10 +75,21 @@ func TestImportRefusesUnknownConstructs(t *testing.T) {
 		{
 			"repeated description",
 			" neighbor 2001:db8::1 description first\n neighbor 2001:db8::1 description second\n",
-			" neighbor 2001:db8::1 remote-as 64496\n",
+			remoteASLine,
 		},
 		{"repeated family setting", "  neighbor 2001:db8::1 route-map OUT out\n", activateLine},
 		{"evpn family", " address-family l2vpn evpn\n exit-address-family\n", " bgp router-id 192.0.2.1\n"},
+		{"iBGP maximum paths", "  maximum-paths ibgp 4\n", activateLine},
+		{"maximum paths beyond FRR's limit", "  maximum-paths 65\n", activateLine},
+		{"zero maximum paths", "  maximum-paths 0\n", activateLine},
+		{"repeated maximum paths", "  maximum-paths 4\n  maximum-paths 8\n", activateLine},
+		{"multipath relaxation with as-set", " bgp bestpath as-path multipath-relax as-set\n", " bgp router-id 192.0.2.1\n"},
+		{"another capability", " neighbor 2001:db8::1 capability dynamic\n", remoteASLine},
+		{
+			"repeated extended next hop",
+			" neighbor 2001:db8::1 capability extended-nexthop\n neighbor 2001:db8::1 capability extended-nexthop\n",
+			remoteASLine,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			text := strings.Replace(minimal, tc.after, tc.after+tc.insert, 1)
@@ -217,7 +235,7 @@ func TestObjectName(t *testing.T) {
 }
 
 func TestImportConnectRetry(t *testing.T) {
-	text := strings.Replace(minimal, " neighbor 2001:db8::1 remote-as 64496\n",
+	text := strings.Replace(minimal, remoteASLine,
 		" neighbor 2001:db8::1 remote-as 64496\n neighbor 2001:db8::1 timers connect 10\n", 1)
 	o, err := importText(text)
 	if err != nil {
@@ -252,9 +270,175 @@ exit
 		t.Errorf("profiles = %+v, want connect retry 15 on the group", o.Profiles)
 	}
 	// Keepalive and hold timers have no field: the importer names them.
-	text = strings.Replace(minimal, " neighbor 2001:db8::1 remote-as 64496\n",
+	text = strings.Replace(minimal, remoteASLine,
 		" neighbor 2001:db8::1 remote-as 64496\n neighbor 2001:db8::1 timers 3 9\n", 1)
 	if _, err := importText(text); err == nil {
 		t.Error("imported keepalive/hold timers without error")
+	}
+}
+
+// bfdConfig is the issue's example: a BFD profile and a neighbor naming it.
+const bfdConfig = `frr defaults traditional
+hostname node-a-fabric
+bfd
+ profile fabric
+  detect-multiplier 3
+  receive-interval 300
+  transmit-interval 300
+!
+router bgp 64496
+ bgp router-id 192.0.2.1
+ neighbor 2001:db8:0:1::1 remote-as 64497
+ neighbor 2001:db8:0:1::1 bfd profile fabric
+ address-family ipv6 unicast
+  neighbor 2001:db8:0:1::1 activate
+  neighbor 2001:db8:0:1::1 route-map OUT out
+ exit-address-family
+route-map OUT permit 10
+exit
+`
+
+func TestImportBFD(t *testing.T) {
+	o, err := importText(bfdConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Parameters.BFDProfiles) != 1 {
+		t.Fatalf("BFD profiles = %+v, want one", o.Parameters.BFDProfiles)
+	}
+	bp := o.Parameters.BFDProfiles[0]
+	if bp.Name != bfdName || bp.DetectMultiplier == nil || *bp.DetectMultiplier != 3 ||
+		bp.ReceiveIntervalMilliseconds == nil || *bp.ReceiveIntervalMilliseconds != 300 ||
+		bp.TransmitIntervalMilliseconds == nil || *bp.TransmitIntervalMilliseconds != 300 {
+		t.Errorf("BFD profile = %+v", bp)
+	}
+	tr := o.Peers[0].Spec.Transport
+	if tr == nil || tr.BFDProfile == nil || *tr.BFDProfile != bfdName {
+		t.Errorf("transport = %+v, want BFD profile fabric", tr)
+	}
+
+	// FRR's display form: exit lines, and the bare neighbor line beside the
+	// profile one.
+	displayed := strings.NewReplacer(
+		"  transmit-interval 300\n!\n", "  transmit-interval 300\n exit\n !\nexit\n!\n",
+		" neighbor 2001:db8:0:1::1 bfd profile fabric\n",
+		" neighbor 2001:db8:0:1::1 bfd\n neighbor 2001:db8:0:1::1 bfd profile fabric\n",
+	).Replace(bfdConfig)
+	if displayed == bfdConfig {
+		t.Fatal("replacement did not apply")
+	}
+	if o, err = importText(displayed); err != nil {
+		t.Fatal(err)
+	}
+	if len(o.Parameters.BFDProfiles) != 1 || o.Peers[0].Spec.Transport.BFDProfile == nil {
+		t.Errorf("display form: profiles %+v, transport %+v", o.Parameters.BFDProfiles, o.Peers[0].Spec.Transport)
+	}
+
+	// A peer group's profile lands on the BGPPeerProfile.
+	grouped := strings.Replace(bfdConfig,
+		" neighbor 2001:db8:0:1::1 remote-as 64497\n neighbor 2001:db8:0:1::1 bfd profile fabric\n",
+		" neighbor UP peer-group\n neighbor UP remote-as 64497\n neighbor UP bfd profile fabric\n"+
+			" neighbor 2001:db8:0:1::1 peer-group UP\n", 1)
+	grouped = strings.ReplaceAll(grouped, "  neighbor 2001:db8:0:1::1 ", "  neighbor UP ")
+	if o, err = importText(grouped); err != nil {
+		t.Fatal(err)
+	}
+	if pt := o.Profiles[0].Spec.Transport; pt == nil || pt.BFDProfile == nil || *pt.BFDProfile != bfdName {
+		t.Errorf("profile transport = %+v, want BFD profile fabric", pt)
+	}
+	if o.Peers[0].Spec.Transport != nil {
+		t.Errorf("grouped peer transport = %+v, want none", o.Peers[0].Spec.Transport)
+	}
+
+	for name, text := range map[string]string{
+		"bfd peer block": strings.Replace(bfdConfig, " profile fabric\n", " peer 2001:db8:0:1::1\n profile fabric\n", 1),
+		"echo mode":      strings.Replace(bfdConfig, "  detect-multiplier 3\n", "  echo-mode\n", 1),
+		"repeated timer": strings.Replace(bfdConfig, "  detect-multiplier 3\n",
+			"  detect-multiplier 3\n  detect-multiplier 4\n", 1),
+		"repeated profile": strings.Replace(bfdConfig, "  transmit-interval 300\n",
+			"  transmit-interval 300\n profile fabric\n", 1),
+		"repeated neighbor profile": strings.Replace(bfdConfig, " neighbor 2001:db8:0:1::1 bfd profile fabric\n",
+			" neighbor 2001:db8:0:1::1 bfd profile fabric\n neighbor 2001:db8:0:1::1 bfd profile other\n", 1),
+	} {
+		if text == bfdConfig {
+			t.Fatalf("%s: replacement did not apply", name)
+		}
+		if _, err := importText(text); err == nil {
+			t.Errorf("%s: imported without error", name)
+		}
+	}
+}
+
+// underlay is the IPv6-only eBGP underlay the extended next hop and
+// multipath constructs serve: a standalone peer and a peer group with the
+// capability, active in both families.
+const underlay = `frr defaults traditional
+hostname node-a-fabric
+router bgp 64496
+ bgp router-id 192.0.2.1
+ no bgp default ipv4-unicast
+ bgp bestpath as-path multipath-relax
+ neighbor SPINES peer-group
+ neighbor SPINES capability extended-nexthop
+ neighbor 2001:db8:0:1::1 remote-as 64497
+ neighbor 2001:db8:0:1::1 capability extended-nexthop
+ neighbor 2001:db8:0:2::1 remote-as 64498
+ neighbor 2001:db8:0:2::1 peer-group SPINES
+ address-family ipv4 unicast
+  neighbor SPINES activate
+  neighbor SPINES route-map OUT out
+  neighbor 2001:db8:0:1::1 activate
+  neighbor 2001:db8:0:1::1 route-map OUT out
+  maximum-paths 8
+ exit-address-family
+ address-family ipv6 unicast
+  neighbor SPINES activate
+  neighbor SPINES route-map OUT out
+  neighbor 2001:db8:0:1::1 activate
+  neighbor 2001:db8:0:1::1 route-map OUT out
+  maximum-paths 4
+ exit-address-family
+route-map OUT permit 10
+exit
+`
+
+func TestImportExtendedNextHopAndMultipath(t *testing.T) {
+	o, err := importText(underlay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !o.Parameters.ASPathMultipathRelax {
+		t.Error("as-path multipath-relax not imported")
+	}
+	paths := map[networkv1alpha1.AFI]int32{}
+	for _, fs := range o.Router.Spec.FamilySettings {
+		if fs.SAFI != networkv1alpha1.SAFIUnicast || fs.MaximumPaths == nil {
+			t.Fatalf("router family settings = %+v", o.Router.Spec.FamilySettings)
+		}
+		paths[fs.AFI] = *fs.MaximumPaths
+	}
+	if paths[networkv1alpha1.AFIIPv4] != 8 || paths[networkv1alpha1.AFIIPv6] != 4 || len(paths) != 2 {
+		t.Errorf("maximum paths = %v, want ipv4 8 and ipv6 4", paths)
+	}
+	enhe := func(tr *networkv1alpha1.BGPPeerTransport) bool {
+		return tr != nil && tr.ExtendedNextHop != nil && *tr.ExtendedNextHop
+	}
+	if len(o.Profiles) != 1 || !enhe(o.Profiles[0].Spec.Transport) {
+		t.Errorf("profiles = %+v, want the capability on the group", o.Profiles)
+	}
+	if len(o.Peers) != 2 {
+		t.Fatalf("peers = %+v", o.Peers)
+	}
+	for _, pe := range o.Peers {
+		switch pe.Spec.Address {
+		case "2001:db8:0:1::1":
+			if !enhe(pe.Spec.Transport) || len(pe.Spec.AddressFamilies) != 2 {
+				t.Errorf("standalone peer = %+v, want the capability and both families", pe.Spec)
+			}
+		case "2001:db8:0:2::1":
+			if pe.Spec.Transport != nil || pe.Spec.PeerASN != 64498 {
+				t.Errorf("member = %+v, want its own ASN and the group's capability only", pe.Spec)
+			}
+		}
 	}
 }

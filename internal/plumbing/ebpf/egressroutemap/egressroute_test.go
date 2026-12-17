@@ -5,9 +5,12 @@
 package egressroutemap
 
 import (
+	"fmt"
 	"net"
 	"net/netip"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
 	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
@@ -324,62 +327,238 @@ func TestNodeSourceAddress_SetRejectsUnspecifiedAddress(t *testing.T) {
 	}
 }
 
-func TestPublicUplink_SetThenGetRoundTrips(t *testing.T) {
-	p := &PublicUplink{table: newFakeTable()}
-	dmac := net.HardwareAddr{0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC}
-	smac := net.HardwareAddr{0xDD, 0xDD, 0xDD, 0xDD, 0xDD, 0xDD}
-
-	if err := p.Set(7, dmac, smac); err != nil {
-		t.Fatalf("Set(7, %v, %v) = %v, want success", dmac, smac, err)
+func testUplinkRow(index int, b byte) UplinkRow {
+	return UplinkRow{
+		LinkIndex: index,
+		DMAC:      net.HardwareAddr{b, b, b, b, b, b},
+		SMAC:      net.HardwareAddr{0xDD, 0xDD, 0xDD, 0xDD, 0xDD, b},
 	}
-	gotIndex, gotDmac, gotSmac, ok, err := p.Get()
+}
+
+func TestPublicUplink_SetRowsThenRowsRoundTrips(t *testing.T) {
+	p := NewPublicUplink(newFakeTable(), newFakeTable())
+	rows := []UplinkRow{testUplinkRow(7, 0xCC), {}, testUplinkRow(9, 0xEE)}
+
+	if err := p.SetRows(rows); err != nil {
+		t.Fatalf("SetRows = %v, want success", err)
+	}
+	got, anyLive, err := p.Rows()
 	if err != nil {
-		t.Fatalf("Get() = %v, want success", err)
+		t.Fatalf("Rows() = %v, want success", err)
 	}
-	if !ok {
-		t.Fatal("Get() ok = false, want true after Set")
+	if !anyLive {
+		t.Fatal("Rows() anyLive = false, want true after SetRows")
 	}
-	if gotIndex != 7 {
-		t.Errorf("Get() linkIndex = %d, want 7", gotIndex)
+	if len(got) != PublicUplinkRows {
+		t.Fatalf("Rows() returned %d rows, want %d", len(got), PublicUplinkRows)
 	}
-	if gotDmac.String() != dmac.String() {
-		t.Errorf("Get() dmac = %s, want %s", gotDmac, dmac)
-	}
-	if gotSmac.String() != smac.String() {
-		t.Errorf("Get() smac = %s, want %s", gotSmac, smac)
+	for i := range got {
+		want := UplinkRow{}
+		if i < len(rows) {
+			want = rows[i]
+		}
+		if !got[i].equal(want) {
+			t.Errorf("row %d = %+v, want %+v", i, got[i], want)
+		}
 	}
 }
 
-func TestPublicUplink_GetBeforeSetReportsNotOK(t *testing.T) {
-	p := &PublicUplink{table: newFakeTable()}
-	_, _, _, ok, err := p.Get()
+func TestPublicUplink_RowsBeforeSetReportsNoneLive(t *testing.T) {
+	p := NewPublicUplink(newFakeTable(), newFakeTable())
+	rows, anyLive, err := p.Rows()
 	if err != nil {
-		t.Fatalf("Get() = %v, want success", err)
+		t.Fatalf("Rows() = %v, want success", err)
 	}
-	if ok {
-		t.Error("Get() ok = true before any Set, want false")
+	if anyLive {
+		t.Error("Rows() anyLive = true before any SetRows, want false")
 	}
-}
-
-func TestPublicUplink_SetRejectsZeroLinkIndex(t *testing.T) {
-	p := &PublicUplink{table: newFakeTable()}
-	dmac := net.HardwareAddr{0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC}
-	smac := net.HardwareAddr{0xDD, 0xDD, 0xDD, 0xDD, 0xDD, 0xDD}
-	if err := p.Set(0, dmac, smac); err == nil {
-		t.Error("Set(0, ...) = nil error, want an error -- usid_egress treats link_ifindex == 0 as \"not configured\"")
+	for i, r := range rows {
+		if r.Live() {
+			t.Errorf("row %d live before any write: %+v", i, r)
+		}
 	}
 }
 
-func TestPublicUplink_SetRejectsWrongLengthMAC(t *testing.T) {
-	p := &PublicUplink{table: newFakeTable()}
+func TestPublicUplink_SetRowsRejectsBadRows(t *testing.T) {
+	p := NewPublicUplink(newFakeTable(), newFakeTable())
 	valid := net.HardwareAddr{0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC}
 	short := net.HardwareAddr{0xCC, 0xCC, 0xCC}
-	if err := p.Set(7, short, valid); err == nil {
-		t.Error("Set with a 3-byte dmac = nil error, want an error")
+	if err := p.SetRows([]UplinkRow{{LinkIndex: 7, DMAC: short, SMAC: valid}}); err == nil {
+		t.Error("SetRows with a 3-byte dmac = nil error, want an error")
 	}
-	if err := p.Set(7, valid, short); err == nil {
-		t.Error("Set with a 3-byte smac = nil error, want an error")
+	if err := p.SetRows([]UplinkRow{{LinkIndex: 7, DMAC: valid, SMAC: short}}); err == nil {
+		t.Error("SetRows with a 3-byte smac = nil error, want an error")
 	}
+	if err := p.SetRows(make([]UplinkRow, PublicUplinkRows+1)); err == nil {
+		t.Errorf("SetRows with %d rows = nil error, want an error", PublicUplinkRows+1)
+	}
+	// A down row needs no MACs: usid_egress never reads them.
+	if err := p.SetRows([]UplinkRow{{}}); err != nil {
+		t.Errorf("SetRows with a down row = %v, want success", err)
+	}
+}
+
+// TestPublicUplink_UpdateRowsWritesOnlyChangedRows: an unchanged set writes
+// nothing, a row going down or up rewrites only that row, and live rows are
+// written before down ones.
+func TestPublicUplink_UpdateRowsWritesOnlyChangedRows(t *testing.T) {
+	table := newFakeTable()
+	p := NewPublicUplink(table, newFakeTable())
+	up0, up1 := testUplinkRow(3, 0xAA), testUplinkRow(4, 0xBB)
+	if err := p.SetRows([]UplinkRow{up0, up1}); err != nil {
+		t.Fatal(err)
+	}
+
+	if changed, err := p.UpdateRows([]UplinkRow{up0, up1}); changed || err != nil {
+		t.Fatalf("UpdateRows(same) = %t, %v; want false, nil", changed, err)
+	}
+
+	recorder := &putRecorder{fakeTable: table}
+	p.table = recorder
+	if changed, err := p.UpdateRows([]UplinkRow{up0, {}}); !changed || err != nil {
+		t.Fatalf("UpdateRows(row 1 down) = %t, %v; want true, nil", changed, err)
+	}
+	if want := []uint32{1}; !slices.Equal(recorder.keys, want) {
+		t.Errorf("row 1 down wrote rows %v, want %v", recorder.keys, want)
+	}
+
+	// Row 0 moves to a new next hop while row 1 comes back: both live, and
+	// both written.
+	recorder.keys = nil
+	moved := testUplinkRow(3, 0xCD)
+	if changed, err := p.UpdateRows([]UplinkRow{moved, up1}); !changed || err != nil {
+		t.Fatalf("UpdateRows(recover) = %t, %v; want true, nil", changed, err)
+	}
+	if want := []uint32{0, 1}; !slices.Equal(recorder.keys, want) {
+		t.Errorf("recovery wrote rows %v, want %v", recorder.keys, want)
+	}
+
+	// Row 0 going down while row 1 moves: the live row is written first.
+	recorder.keys = nil
+	if _, err := p.UpdateRows([]UplinkRow{{}, testUplinkRow(4, 0xBC)}); err != nil {
+		t.Fatal(err)
+	}
+	if want := []uint32{1, 0}; !slices.Equal(recorder.keys, want) {
+		t.Errorf("wrote rows %v, want %v (live before down)", recorder.keys, want)
+	}
+}
+
+// TestPublicUplinkRowsMatchesTheCompiledMap guards PublicUplinkRows against
+// USID_PUBLIC_UPLINK_ROWS: a writer that knew fewer rows would leave a stale
+// row live, and one that knew more would fail every write past the end.
+func TestPublicUplinkRowsMatchesTheCompiledMap(t *testing.T) {
+	spec, err := prog.LoadUsid()
+	if err != nil {
+		t.Fatalf("LoadUsid: %v", err)
+	}
+	if got := spec.Maps[prog.UsidMapPublicUplinkTable].MaxEntries; got != PublicUplinkRows {
+		t.Errorf("public_uplink_table max_entries = %d, PublicUplinkRows = %d", got, PublicUplinkRows)
+	}
+}
+
+// TestPublicUplink_SlotsFollowTheLiveRows covers public_uplink_slot_table: every
+// slot names a live row, the live rows share the slots, a row going down moves
+// only the slots it held, and the writes go live rows, then slots, then down
+// rows, so no slot ever names a row that is down.
+func TestPublicUplink_SlotsFollowTheLiveRows(t *testing.T) {
+	var log []string
+	rows := &orderRecorder{fakeTable: newFakeTable(), name: "row", log: &log}
+	slots := &orderRecorder{fakeTable: newFakeTable(), name: "slot", log: &log}
+	p := NewPublicUplink(rows, slots)
+	readSlots := func() []uint32 {
+		t.Helper()
+		out := make([]uint32, prog.PublicUplinkSlots)
+		for i := range out {
+			if err := slots.Lookup(uint32(i), &out[i]); err != nil {
+				t.Fatalf("read slot %d: %v", i, err)
+			}
+		}
+		return out
+	}
+
+	if err := p.SetRows([]UplinkRow{testUplinkRow(3, 0xAA), testUplinkRow(4, 0xBB), testUplinkRow(5, 0xCC)}); err != nil {
+		t.Fatal(err)
+	}
+	before := readSlots()
+	held := map[uint32]int{}
+	for _, row := range before {
+		held[row]++
+	}
+	for row := range uint32(3) {
+		if held[row] == 0 {
+			t.Errorf("row %d holds no slot of %d: %v", row, prog.PublicUplinkSlots, held)
+		}
+	}
+	if len(held) != 3 {
+		t.Errorf("slots name rows %v, want only rows 0-2", held)
+	}
+
+	log = nil
+	if _, err := p.UpdateRows([]UplinkRow{testUplinkRow(3, 0xAA), {}, testUplinkRow(5, 0xCC)}); err != nil {
+		t.Fatal(err)
+	}
+	after := readSlots()
+	for i := range after {
+		switch {
+		case after[i] == 1:
+			t.Errorf("slot %d still names row 1, which is down", i)
+		case before[i] != 1 && after[i] != before[i]:
+			t.Errorf("slot %d moved from row %d to row %d; only row 1's slots may move", i, before[i], after[i])
+		}
+	}
+	if len(log) == 0 || log[len(log)-1] != "row 1" {
+		t.Errorf("writes %v, want row 1 written down last", log)
+	}
+	for _, w := range log[:len(log)-1] {
+		if !strings.HasPrefix(w, "slot ") {
+			t.Errorf("writes %v, want only slots before row 1 goes down", log)
+			break
+		}
+	}
+
+	log = nil
+	if changed, err := p.UpdateRows([]UplinkRow{testUplinkRow(3, 0xAA), {}, testUplinkRow(5, 0xCC)}); changed ||
+		err != nil || len(log) != 0 {
+		t.Errorf("UpdateRows(same) = %t, %v, writes %v; want false, nil, none", changed, err, log)
+	}
+}
+
+// TestPublicUplinkSlotsMatchesTheCompiledMap guards prog.PublicUplinkSlots
+// against USID_PUBLIC_UPLINK_SLOTS: usid_egress masks the flow hash to the
+// compiled count, so a writer that knew fewer slots would leave some at row 0.
+func TestPublicUplinkSlotsMatchesTheCompiledMap(t *testing.T) {
+	spec, err := prog.LoadUsid()
+	if err != nil {
+		t.Fatalf("LoadUsid: %v", err)
+	}
+	if got := spec.Maps[prog.UsidMapPublicUplinkSlotTable].MaxEntries; got != prog.PublicUplinkSlots {
+		t.Errorf("public_uplink_slot_table max_entries = %d, prog.PublicUplinkSlots = %d", got,
+			prog.PublicUplinkSlots)
+	}
+}
+
+// orderRecorder logs each key written through it, by table name, into a log
+// shared across tables.
+type orderRecorder struct {
+	*fakeTable
+	name string
+	log  *[]string
+}
+
+func (r *orderRecorder) Put(key, value any) error {
+	*r.log = append(*r.log, fmt.Sprintf("%s %d", r.name, key.(uint32)))
+	return r.fakeTable.Put(key, value)
+}
+
+// putRecorder records the keys written through it.
+type putRecorder struct {
+	*fakeTable
+	keys []uint32
+}
+
+func (r *putRecorder) Put(key, value any) error {
+	r.keys = append(r.keys, key.(uint32))
+	return r.fakeTable.Put(key, value)
 }
 
 // TestEgressRouteTable_PrefixesListsExactEntriesByTable covers the

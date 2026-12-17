@@ -37,7 +37,7 @@ type Maps struct {
 	PublicUplink *egressroutemap.PublicUplink
 	// FabricUplink is nil when the running datapath predates
 	// fabric_uplink_table.
-	FabricUplink *egressroutemap.PublicUplink
+	FabricUplink *egressroutemap.FabricUplink
 	// ShardGroups is nil on a datapath older than the shard group maps,
 	// which runs in ordered mode.
 	ShardGroups *egressroutemap.ShardGroupTable
@@ -218,30 +218,34 @@ func (c Counts) LogAttrs() []any {
 	}
 }
 
-// UplinkResolver resolves one of this node's uplink next hops: the link index
-// and the destination and source MACs public_uplink_table or
-// fabric_uplink_table holds.
-type UplinkResolver func() (linkIndex int, dmac, smac net.HardwareAddr, err error)
+// UplinkResolver resolves this node's public_uplink_table rows: one per
+// uplink, a down row for one that has lost its carrier or router. It returns
+// an error when no uplink resolves.
+type UplinkResolver func() ([]egressroutemap.UplinkRow, error)
+
+// FabricUplinkResolver resolves this node's fabric next hop: the link index
+// and the destination and source MACs fabric_uplink_table holds.
+type FabricUplinkResolver func() (linkIndex int, dmac, smac net.HardwareAddr, err error)
 
 // UplinkResolvers resolves the next hops FillNode keeps current. Public is
-// where a DSR reply leaves (srv6.ResolvePublicUplink) and Fabric where a
+// where a DSR reply leaves (srv6.ResolvePublicUplinks) and Fabric where a
 // private-service tunnel packet leaves (srv6.ResolveFabricUplink). A nil
-// resolver leaves its row alone.
+// resolver leaves its rows alone.
 type UplinkResolvers struct {
 	Public UplinkResolver
-	Fabric UplinkResolver
+	Fabric FabricUplinkResolver
 }
 
 // FillNode writes this node's own rows that are missing: locator_table and
 // function_table for node's Block, and node_src_addr_table. It also rewrites
-// public_uplink_table and fabric_uplink_table whenever the uplink resolved for
-// either differs from the one stored, so traffic never stays pinned to an
-// uplink that lost its carrier or neighbor. A node with no SRv6 identity
-// writes nothing.
+// each public_uplink_table row whose resolved uplink differs from the one stored,
+// and fabric_uplink_table whenever its resolved next hop differs, so traffic
+// never stays pinned to an uplink that lost its carrier or neighbor. A node
+// with no SRv6 identity writes nothing.
 //
 // uplinkErr reports an uplink that could not be resolved, which needs a
 // converged neighbor and is retried by the next fill rather than treated as a
-// failure; the stored row is kept. err reports every other failure; each row
+// failure; the stored rows are kept. err reports every other failure; each row
 // is attempted regardless.
 func (m *Maps) FillNode(node Node, uplinks UplinkResolvers) (written Counts, uplinkErr, err error) {
 	if !node.Configured() {
@@ -285,29 +289,33 @@ func (m *Maps) FillNode(node Node, uplinks UplinkResolvers) (written Counts, upl
 	}
 
 	var uplinkErrs []error
-	fill := func(name string, resolve UplinkResolver, row *egressroutemap.PublicUplink, count *int) {
-		if resolve == nil || row == nil {
-			return
+	if uplinks.Public != nil && m.PublicUplink != nil {
+		if rows, err := uplinks.Public(); err != nil {
+			uplinkErrs = append(uplinkErrs, fmt.Errorf("resolve public uplink: %w", err))
+		} else if changed, err := m.PublicUplink.UpdateRows(rows); err != nil {
+			errs = append(errs, err)
+		} else if changed {
+			written.PublicUplink++
 		}
-		if linkIndex, dmac, smac, err := resolve(); err != nil {
-			uplinkErrs = append(uplinkErrs, fmt.Errorf("resolve %s uplink: %w", name, err))
+	}
+	if uplinks.Fabric != nil && m.FabricUplink != nil {
+		if linkIndex, dmac, smac, err := uplinks.Fabric(); err != nil {
+			uplinkErrs = append(uplinkErrs, fmt.Errorf("resolve fabric uplink: %w", err))
 			// A node with a public side and no fabric next hop drops tunnel
 			// packets rather than let them fall back to the public side.
 			if errors.Is(err, srv6.ErrNoFabricUplink) {
-				if changed, err := row.SetNone(); err != nil {
+				if changed, err := m.FabricUplink.SetNone(); err != nil {
 					errs = append(errs, err)
 				} else if changed {
-					*count++
+					written.FabricUplink++
 				}
 			}
-		} else if changed, err := row.Update(linkIndex, dmac, smac); err != nil {
+		} else if changed, err := m.FabricUplink.Update(linkIndex, dmac, smac); err != nil {
 			errs = append(errs, err)
 		} else if changed {
-			*count++
+			written.FabricUplink++
 		}
 	}
-	fill("public", uplinks.Public, m.PublicUplink, &written.PublicUplink)
-	fill("fabric", uplinks.Fabric, m.FabricUplink, &written.FabricUplink)
 
 	return written, errors.Join(uplinkErrs...), errors.Join(errs...)
 }

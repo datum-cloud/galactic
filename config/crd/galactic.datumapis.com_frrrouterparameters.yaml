@@ -57,6 +57,61 @@ spec:
                   AllowMartianNexthop accepts next hops FRR otherwise treats as
                   martian.
                 type: boolean
+              asPathMultipathRelax:
+                description: |-
+                  ASPathMultipathRelax lets equal-length AS paths learned from
+                  different neighbor ASNs share a multipath set, which an eBGP underlay
+                  giving each neighbor its own ASN needs for ECMP. It renders
+                  `bgp bestpath as-path multipath-relax`; the router's
+                  familySettings.maximumPaths sets how many paths a set may hold.
+                type: boolean
+              bfdProfiles:
+                description: |-
+                  BFDProfiles lists the BFD profiles a peer's transport.bfdProfile may
+                  name. Each renders as a profile in FRR's `bfd` block.
+                items:
+                  description: |-
+                    FRRBFDProfile is a named set of BFD session timers. An unset field keeps
+                    FRR's default: detect multiplier 3, intervals 300 ms.
+                  properties:
+                    detectMultiplier:
+                      description: |-
+                        DetectMultiplier is how many intervals may pass without a packet
+                        before the session is declared down.
+                      format: int32
+                      maximum: 255
+                      minimum: 2
+                      type: integer
+                    name:
+                      description: Name is the profile's FRR name.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[A-Za-z0-9][A-Za-z0-9_.-]*$
+                      type: string
+                    receiveIntervalMilliseconds:
+                      description: |-
+                        ReceiveIntervalMilliseconds is the minimum interval between control
+                        packets this router is willing to receive.
+                      format: int32
+                      maximum: 60000
+                      minimum: 10
+                      type: integer
+                    transmitIntervalMilliseconds:
+                      description: |-
+                        TransmitIntervalMilliseconds is the minimum interval between control
+                        packets this router sends.
+                      format: int32
+                      maximum: 60000
+                      minimum: 10
+                      type: integer
+                  required:
+                  - name
+                  type: object
+                maxItems: 16
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               bmpTargets:
                 description: |-
                   BMPTargets lists the BMP collectors every router of the class streams
