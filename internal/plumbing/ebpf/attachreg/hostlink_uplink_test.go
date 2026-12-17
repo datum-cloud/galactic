@@ -78,28 +78,29 @@ func TestRegisterHostLinkRecordsPublicUplink(t *testing.T) {
 	t.Cleanup(func() { resolvePublicUplink = origResolve })
 	addr := netip.MustParseAddr("fd00:10::7")
 
-	resolvePublicUplink = func() (int, net.HardwareAddr, net.HardwareAddr, error) {
-		return 0, nil, nil, errors.New("no IPv6 neighbor on the uplink yet")
+	resolvePublicUplink = func() ([]egressroutemap.UplinkRow, error) {
+		return nil, errors.New("no IPv6 neighbor on the uplink yet")
 	}
 	if err := RegisterHostLink(pinDir, table, ifindex, "edge-h", addr); err != nil {
 		t.Fatalf("register with an unresolvable uplink = %v, want success", err)
 	}
-	if _, _, _, ok, err := uplink.Get(); err != nil || ok {
-		t.Fatalf("public uplink row after an unresolvable uplink = %v, %v, want unset", ok, err)
+	if _, anyLive, err := uplink.Rows(); err != nil || anyLive {
+		t.Fatalf("public uplink rows after an unresolvable uplink = %v, %v, want unset", anyLive, err)
 	}
 
 	wantDmac := net.HardwareAddr{0x02, 0, 0, 0, 0, 0x01}
 	wantSmac := net.HardwareAddr{0x02, 0, 0, 0, 0, 0x02}
-	resolvePublicUplink = func() (int, net.HardwareAddr, net.HardwareAddr, error) {
-		return int(ifindex), wantDmac, wantSmac, nil
+	resolvePublicUplink = func() ([]egressroutemap.UplinkRow, error) {
+		return []egressroutemap.UplinkRow{{LinkIndex: int(ifindex), DMAC: wantDmac, SMAC: wantSmac}}, nil
 	}
 	if err := RegisterHostLink(pinDir, table, ifindex, "edge-h", addr); err != nil {
 		t.Fatal(err)
 	}
-	gotIndex, gotDmac, gotSmac, ok, err := uplink.Get()
-	if err != nil || !ok {
-		t.Fatalf("public uplink row after registration = %v, %v, want set", ok, err)
+	rows, anyLive, err := uplink.Rows()
+	if err != nil || !anyLive {
+		t.Fatalf("public uplink rows after registration = %v, %v, want set", anyLive, err)
 	}
+	gotIndex, gotDmac, gotSmac := rows[0].LinkIndex, rows[0].DMAC, rows[0].SMAC
 	if gotIndex != int(ifindex) || !bytes.Equal(gotDmac, wantDmac) || !bytes.Equal(gotSmac, wantSmac) {
 		t.Errorf("public uplink row = %d %s %s, want %d %s %s",
 			gotIndex, gotDmac, gotSmac, ifindex, wantDmac, wantSmac)

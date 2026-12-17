@@ -164,7 +164,7 @@ func runCmd(cfg *config.GatewayConfig) error {
 	// locator answers whether edge_lb recognizes this node's own backends
 	// (encapSourceIsNodeLocator); it stays nil, never, with no datapath.
 	var locator *nodeLocatorCheck
-	publicInterface := cfg.PublicInterface
+	publicInterfaces := cfg.PublicInterfaces
 	// localDeliveryOn is GALACTIC_GATEWAY_LOCAL_DELIVERY: off, the gateway
 	// never reports local delivery, whatever the checks below answer.
 	localDeliveryOn := cfg.LocalDelivery
@@ -186,7 +186,7 @@ func runCmd(cfg *config.GatewayConfig) error {
 				return encapSourceIsNodeLocator(checkCtx, reader, nodeName, configured, encapSrc)
 			},
 		}
-		gwDatapath, err = setupGatewayDatapath(ctx, cfg.PublicInterface, cfg.InternalInterfaces, encapSrc,
+		gwDatapath, err = setupGatewayDatapath(ctx, cfg.PublicInterfaces, cfg.InternalInterfaces, encapSrc,
 			cfg.XDPAttach, ipv4, coverage)
 		if err != nil {
 			return fmt.Errorf("setup edge gateway eBPF datapath: %w", err)
@@ -231,7 +231,8 @@ func runCmd(cfg *config.GatewayConfig) error {
 		IPv4VIPs:      ipv4VIPs,
 		BackendHealth: backendHealth,
 		LocalDelivery: func() bool {
-			return localDeliveryOn && locator != nil && locator.holds() && usidIngressAttached(publicInterface)
+			return localDeliveryOn && locator != nil && locator.holds() &&
+				usidIngressAttachedToAll(publicInterfaces, usidIngressAttached)
 		},
 		// Forwarding follows need: on only once an IPv4 VIP is about to load.
 		EnsureIPv4Forwarding: ipv4.enable,
@@ -317,8 +318,11 @@ func newRootCommand() *cobra.Command {
 	cmd.Flags().IntP("grpc-health-port", "",
 		config.DefaultGatewayGRPCHealthPort,
 		"gRPC health check port")
+	cmd.Flags().StringP("gateway-public-interfaces", "", "",
+		"Comma-separated public/underlay-facing uplink interfaces for the edge DSR load-balancer datapath "+
+			"(this or --gateway-public-interface is required)")
 	cmd.Flags().StringP("gateway-public-interface", "", "",
-		"Public/underlay-facing uplink interface for the edge DSR load-balancer datapath (required)")
+		"One public/underlay-facing uplink interface; the one-entry form of --gateway-public-interfaces")
 	cmd.Flags().StringP("gateway-internal-interfaces", "", "",
 		"Comma-separated compute-facing interfaces whose VIP-sourced return traffic this node "+
 			"forwards before netfilter (optional; empty means this node carries no return traffic)")

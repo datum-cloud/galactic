@@ -20,7 +20,7 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/usidmap"
 )
 
-// uplinkTable is an in-memory public_uplink_table.
+// uplinkTable is an in-memory public_uplink_table or public_uplink_slot_table.
 type uplinkTable map[any]any
 
 func (m uplinkTable) Put(key, value any) error { m[key] = value; return nil }
@@ -38,43 +38,101 @@ func (m uplinkTable) Delete(key any) error { delete(m, key); return nil }
 
 func (m uplinkTable) Iterate() usidmap.Iterator { panic("not used") }
 
-// TestRefreshPublicUplink: a row never written stays unwritten, a row whose
-// uplink lost its carrier moves to the uplink resolved now, and a pass that
-// resolves nothing keeps the row it has.
+// TestRefreshPublicUplink: a table never written stays unwritten; with two
+// uplinks, the row of one that lost its carrier or router goes down while the
+// other stays, and comes back up on recovery; a pass that resolves nothing
+// keeps the rows it has.
 func TestRefreshPublicUplink(t *testing.T) {
-	uplink := egressroutemap.NewPublicUplink(uplinkTable{})
+	uplink := egressroutemap.NewPublicUplink(uplinkTable{}, uplinkTable{})
 	smac := net.HardwareAddr{0xbb, 0, 0, 0, 0, 1}
-	first := net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}
-	second := net.HardwareAddr{0xaa, 0, 0, 0, 0, 2}
-	resolveTo := func(index int, dmac net.HardwareAddr, err error) func() (int, net.HardwareAddr,
-		net.HardwareAddr, error,
-	) {
-		return func() (int, net.HardwareAddr, net.HardwareAddr, error) { return index, dmac, smac, err }
+	row := func(index int, last byte) egressroutemap.UplinkRow {
+		return egressroutemap.UplinkRow{LinkIndex: index, DMAC: net.HardwareAddr{0xaa, 0, 0, 0, 0, last}, SMAC: smac}
+	}
+	up0, up1 := row(3, 1), row(4, 2)
+	resolveTo := func(rows ...egressroutemap.UplinkRow) func() ([]egressroutemap.UplinkRow, error) {
+		return func() ([]egressroutemap.UplinkRow, error) { return rows, nil }
+	}
+	nothing := func() ([]egressroutemap.UplinkRow, error) { return nil, errors.New("no carrier") }
+	wantRows := func(step string, want ...egressroutemap.UplinkRow) {
+		t.Helper()
+		got, _, err := uplink.Rows()
+		if err != nil {
+			t.Fatalf("%s: Rows: %v", step, err)
+		}
+		for i := range got {
+			w := egressroutemap.UplinkRow{}
+			if i < len(want) {
+				w = want[i]
+			}
+			if got[i].Live() != w.Live() || got[i].LinkIndex != w.LinkIndex || got[i].DMAC.String() != w.DMAC.String() {
+				t.Errorf("%s: row %d = %+v, want %+v", step, i, got[i], w)
+			}
+		}
 	}
 
-	if changed, err := refreshPublicUplink(uplink, resolveTo(4, second, nil)); changed || err != nil {
-		t.Fatalf("refresh of an unwritten row = %v, %v; want no write", changed, err)
+	if changed, err := refreshPublicUplink(uplink, resolveTo(up0, up1)); changed || err != nil {
+		t.Fatalf("refresh of an unwritten table = %v, %v; want no write", changed, err)
 	}
-	if _, _, _, ok, _ := uplink.Get(); ok {
-		t.Fatal("refresh wrote a row CNI ADD never wrote")
+	if _, anyLive, _ := uplink.Rows(); anyLive {
+		t.Fatal("refresh wrote rows CNI ADD never wrote")
 	}
 
-	if err := uplink.Set(3, first, smac); err != nil {
-		t.Fatalf("Set: %v", err)
+	if err := uplink.SetRows([]egressroutemap.UplinkRow{up0, up1}); err != nil {
+		t.Fatalf("SetRows: %v", err)
 	}
-	if changed, err := refreshPublicUplink(uplink, resolveTo(3, first, nil)); changed || err != nil {
-		t.Errorf("refresh with the same uplink = %v, %v; want no write", changed, err)
+	if changed, err := refreshPublicUplink(uplink, resolveTo(up0, up1)); changed || err != nil {
+		t.Errorf("refresh with the same uplinks = %v, %v; want no write", changed, err)
 	}
-	if changed, err := refreshPublicUplink(uplink, resolveTo(4, second, nil)); !changed || err != nil {
+
+	// The first uplink loses its carrier or router: its row goes down and the
+	// second's stays.
+	if changed, err := refreshPublicUplink(uplink, resolveTo(egressroutemap.UplinkRow{}, up1)); !changed || err != nil {
 		t.Errorf("refresh after the first uplink went = %v, %v; want a write", changed, err)
 	}
-	if changed, err := refreshPublicUplink(uplink, resolveTo(0, nil, errors.New("no carrier"))); changed ||
-		err == nil {
+	wantRows("first uplink down", egressroutemap.UplinkRow{}, up1)
+
+	// It recovers: its row is live again.
+	if changed, err := refreshPublicUplink(uplink, resolveTo(up0, up1)); !changed || err != nil {
+		t.Errorf("refresh after the first uplink recovered = %v, %v; want a write", changed, err)
+	}
+	wantRows("first uplink recovered", up0, up1)
+
+	if changed, err := refreshPublicUplink(uplink, nothing); changed || err == nil {
 		t.Errorf("refresh with nothing resolvable = %v, %v; want an error and no write", changed, err)
 	}
-	index, dmac, _, _, err := uplink.Get()
-	if err != nil || index != 4 || dmac.String() != second.String() {
-		t.Errorf("public_uplink_table = %d %s (err %v), want 4 %s", index, dmac, err, second)
+	wantRows("nothing resolvable", up0, up1)
+}
+
+// TestRefreshPublicUplink_OneUplinkUnchanged: with one uplink, row 0 follows
+// it as the single row did, and nothing resolvable keeps it.
+func TestRefreshPublicUplink_OneUplinkUnchanged(t *testing.T) {
+	uplink := egressroutemap.NewPublicUplink(uplinkTable{}, uplinkTable{})
+	smac := net.HardwareAddr{0xbb, 0, 0, 0, 0, 1}
+	first := egressroutemap.UplinkRow{LinkIndex: 3, DMAC: net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}, SMAC: smac}
+	moved := egressroutemap.UplinkRow{LinkIndex: 3, DMAC: net.HardwareAddr{0xaa, 0, 0, 0, 0, 2}, SMAC: smac}
+	if err := uplink.SetRows([]egressroutemap.UplinkRow{first}); err != nil {
+		t.Fatal(err)
+	}
+	resolve := func() ([]egressroutemap.UplinkRow, error) { return []egressroutemap.UplinkRow{moved}, nil }
+	if changed, err := refreshPublicUplink(uplink, resolve); !changed || err != nil {
+		t.Fatalf("refresh to a new router = %v, %v; want a write", changed, err)
+	}
+	if _, err := refreshPublicUplink(uplink, func() ([]egressroutemap.UplinkRow, error) {
+		return nil, errors.New("no carrier")
+	}); err == nil {
+		t.Fatal("refresh with nothing resolvable = nil error")
+	}
+	rows, _, err := uplink.Rows()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows[0].LinkIndex != 3 || rows[0].DMAC.String() != moved.DMAC.String() {
+		t.Errorf("row 0 = %+v, want %+v", rows[0], moved)
+	}
+	for i, r := range rows[1:] {
+		if r.Live() {
+			t.Errorf("row %d live with one uplink: %+v", i+1, r)
+		}
 	}
 }
 

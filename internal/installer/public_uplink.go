@@ -45,14 +45,15 @@ func startPublicUplinkWatch(ctx context.Context, st ebpfDatapathState) {
 	go watchPublicUplink(ctx, attach.PinDir)
 }
 
-// watchPublicUplink keeps public_uplink_table on an uplink that can still
-// reach the fabric, until ctx is done. usid_egress sends every DSR reply to
-// that one next hop, so on a node with several uplinks, such as a compute node
-// dual-homed to two edge nodes, the row must move the moment its uplink loses
-// carrier or its neighbor, or every reply from this node's backends is lost
-// with the edge node behind it. The row follows the uplink's IPv6 default
+// watchPublicUplink keeps public_uplink_table's rows in step with the uplinks
+// that can still reach the fabric, until ctx is done. usid_egress spreads DSR
+// replies across the live rows by flow, so on a node with several uplinks,
+// such as a compute node dual-homed to two edge nodes or an edge node with a
+// routed uplink to each of two routers, a row must go down the moment its
+// uplink loses carrier or its neighbor, or the replies hashed to it are lost
+// with the router behind it. Each row follows its uplink's IPv6 default
 // gateway, so every link change, IPv6 neighbor change and IPv6 default route
-// change refreshes it (refreshPublicUplink), debounced. A failed or ended
+// change refreshes them (refreshPublicUplink), debounced. A failed or ended
 // subscription is retried after publicUplinkResubscribeDelay; until then the
 // datapath repair's GC tick still refreshes it, only less promptly.
 func watchPublicUplink(ctx context.Context, pinDir string) {
@@ -167,20 +168,22 @@ func refreshPinnedPublicUplink(pinDir string) (bool, error) {
 		return false, err
 	}
 	defer func() { _ = closer.Close() }()
-	return refreshPublicUplink(uplink, srv6.ResolvePublicUplink)
+	return refreshPublicUplink(uplink, srv6.ResolvePublicUplinks)
 }
 
-// refreshPublicUplink rewrites uplink with the next hop resolve returns now,
-// if it differs, and reports whether it did. A row never written is left for
-// CNI ADD or the datapath repair to write: a node with no attachment sends no
-// DSR reply. A resolve failure keeps the current row.
+// refreshPublicUplink rewrites each row of uplink whose next hop differs from
+// what resolve returns now, and reports whether it wrote any. A row whose
+// uplink lost its carrier or router is marked down, and marked up again once
+// it recovers. A table never written is left for CNI ADD or the datapath
+// repair to write: a node with no attachment sends no DSR reply. A resolve
+// failure, with no uplink resolved, keeps the current rows.
 func refreshPublicUplink(uplink *egressroutemap.PublicUplink, resolve attachreg.UplinkResolver) (bool, error) {
-	if _, _, _, ok, err := uplink.Get(); err != nil || !ok {
+	if _, anyLive, err := uplink.Rows(); err != nil || !anyLive {
 		return false, err
 	}
-	linkIndex, dmac, smac, err := resolve()
+	rows, err := resolve()
 	if err != nil {
 		return false, fmt.Errorf("resolve public uplink: %w", err)
 	}
-	return uplink.Update(linkIndex, dmac, smac)
+	return uplink.UpdateRows(rows)
 }

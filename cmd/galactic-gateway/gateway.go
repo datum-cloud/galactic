@@ -52,9 +52,9 @@ var gatewayDatapathKeepAlive struct {
 }
 
 // setupGatewayDatapath loads and attaches the edge Maglev datapath to
-// publicInterface and returns the Datapath this node's engine should use.
+// publicInterfaces and returns the Datapath this node's engine should use.
 //
-// publicInterface and srv6Address are both required: configuration validation
+// publicInterfaces and srv6Address are both required: configuration validation
 // rejects either being empty before this runs, since this binary exists only to
 // run the gateway role.
 //
@@ -64,7 +64,7 @@ var gatewayDatapathKeepAlive struct {
 //
 // See installGateway for the attachment itself.
 func setupGatewayDatapath(
-	ctx context.Context, publicInterface string, internalInterfaces []string, srv6Address, attachMode string,
+	ctx context.Context, publicInterfaces, internalInterfaces []string, srv6Address, attachMode string,
 	ipv4 *ipv4Forwarding, coverage *datapathCoverage,
 ) (gateway.Datapath, error) {
 	encapSrc, err := netip.ParseAddr(srv6Address)
@@ -72,7 +72,7 @@ func setupGatewayDatapath(
 		return nil, fmt.Errorf("parse gateway SRv6 address %q: %w", srv6Address, err)
 	}
 	var datapath *gateway.KernelDatapath
-	err = installGateway(ctx, publicInterface, internalInterfaces, attachMode, ipv4, coverage,
+	err = installGateway(ctx, publicInterfaces, internalInterfaces, attachMode, ipv4, coverage,
 		func(objs *edgeprog.EdgedsrObjects) (edgemetrics.VPCAttribution, error) {
 			dp, err := gateway.NewKernelDatapath(objs, encapSrc)
 			if err != nil {
@@ -99,7 +99,7 @@ func setupReturnPath(
 	coverage *datapathCoverage,
 ) (*gateway.KernelReturnPath, error) {
 	var returnPath *gateway.KernelReturnPath
-	err := installGateway(ctx, "", internalInterfaces, attachMode, ipv4, coverage,
+	err := installGateway(ctx, nil, internalInterfaces, attachMode, ipv4, coverage,
 		func(objs *edgeprog.EdgedsrObjects) (edgemetrics.VPCAttribution, error) {
 			returnPath = gateway.NewKernelReturnPath(objs)
 			return nil, nil
@@ -110,14 +110,14 @@ func setupReturnPath(
 	return returnPath, nil
 }
 
-// installGateway loads the edge program, attaches edge_lb to publicInterface
-// and edge_return to internalInterfaces, and calls build with the loaded
-// objects. An empty publicInterface attaches edge_return alone. build's
+// installGateway loads the edge program, attaches edge_lb to every one of
+// publicInterfaces and edge_return to internalInterfaces, and calls build with
+// the loaded objects. No publicInterfaces attaches edge_return alone. build's
 // attribution labels the metrics collector registered on metricsReg, which
 // reads the maps live at every scrape; nil leaves the vpc label empty. A
 // failure in build undoes the attachment.
 //
-// publicInterface is usually attached to directly, but one naming a Linux
+// A public interface is usually attached to directly, but one naming a Linux
 // bonding master is expanded to that bond's slaves instead, native-mode XDP
 // being unable to attach to a bonding master. Every sysctl and every attachment
 // then targets the resolved set rather than the named interface.
@@ -131,24 +131,31 @@ func setupReturnPath(
 // records which resolved targets are still without it.
 //
 // internalInterfaces name this node's compute-facing links, if any. Each is
-// resolved and attached the same way as publicInterface, but with the
+// resolved and attached the same way as publicInterfaces, but with the
 // edge_return program: where the compute tier routes through this node, a
 // backend's reply to a VIP crosses it as ordinary forwarded traffic, and
 // connection tracking has no record of the forward half to judge it against
 // (see edgedsr.c's edge_return comment). An empty list attaches nothing and
 // leaves the packet path unchanged.
 func installGateway(
-	ctx context.Context, publicInterface string, internalInterfaces []string, attachMode string,
+	ctx context.Context, publicInterfaces, internalInterfaces []string, attachMode string,
 	ipv4 *ipv4Forwarding, coverage *datapathCoverage,
 	build func(*edgeprog.EdgedsrObjects) (edgemetrics.VPCAttribution, error),
 ) error {
-	withLB := publicInterface != ""
-	var targets []string
+	withLB := len(publicInterfaces) > 0
+	var (
+		targets   []string
+		perPublic map[string][]string
+	)
 	if withLB {
-		var err error
-		if targets, err = edgeattach.ResolveTargets(publicInterface); err != nil {
-			return fmt.Errorf("resolve edge gateway public interface %q: %w", publicInterface, err)
+		var errs map[string]error
+		perPublic, errs = resolvePublicTargets(publicInterfaces, nil)
+		for _, iface := range publicInterfaces {
+			if err := errs[iface]; err != nil {
+				return fmt.Errorf("resolve edge gateway public interface %q: %w", iface, err)
+			}
 		}
+		targets = joinPublicTargets(publicInterfaces, perPublic)
 	}
 
 	returnTargets, err := resolveReturnTargets(internalInterfaces)
@@ -159,9 +166,9 @@ func installGateway(
 	// external client could source a packet from a VIP and have it forwarded
 	// unexamined, so an internal interface may never resolve to a public one.
 	if overlap := publicReturnOverlap(targets, returnTargets); len(overlap) > 0 {
-		return fmt.Errorf("edge gateway internal interfaces %v resolve to %v, which the public interface %q "+
-			"also resolves to; the return program must never run on a public uplink", internalInterfaces,
-			overlap, publicInterface)
+		return fmt.Errorf("edge gateway internal interfaces %v resolve to %v, which the public interfaces %v "+
+			"also resolve to; the return program must never run on a public uplink", internalInterfaces,
+			overlap, publicInterfaces)
 	}
 
 	// One attach mode for every XDP attachment on the host, the public and
@@ -276,7 +283,7 @@ func installGateway(
 		missing = append(missing, returnSet.reconcile(ctx, returnTargets)...)
 	}
 	coverage.set(missing)
-	go watchTargets(ctx, publicInterface, internalInterfaces, publicSet, returnSet, coverage, ipv4)
+	go watchTargets(ctx, publicInterfaces, perPublic, internalInterfaces, publicSet, returnSet, coverage, ipv4)
 
 	return nil
 }
@@ -547,8 +554,8 @@ func (c *datapathCoverage) configure(targets []string) []string {
 // any resolved target it does not hold yet. A nil set is skipped. A
 // resolution failure, such as a bond in the moment between losing a member and
 // enslaving its replacement, keeps every attachment and skips that pass.
-func watchTargets(ctx context.Context, publicInterface string, internalInterfaces []string,
-	publicSet, returnSet targetSet, coverage *datapathCoverage, ipv4 *ipv4Forwarding,
+func watchTargets(ctx context.Context, publicInterfaces []string, perPublic map[string][]string,
+	internalInterfaces []string, publicSet, returnSet targetSet, coverage *datapathCoverage, ipv4 *ipv4Forwarding,
 ) {
 	xdpattach.OnNetlinkChange(ctx, func() {
 		var (
@@ -556,11 +563,18 @@ func watchTargets(ctx context.Context, publicInterface string, internalInterface
 			err     error
 		)
 		if publicSet != nil {
-			if targets, err = edgeattach.ResolveTargets(publicInterface); err != nil {
-				slog.Warn("Re-resolve edge gateway public interface failed; keeping current attachments",
-					"interface", publicInterface, "err", err)
-				return
+			// A public interface that cannot be resolved now keeps the
+			// targets it last resolved to, so one uplink's trouble never
+			// detaches edge_lb from another's.
+			var errs map[string]error
+			perPublic, errs = resolvePublicTargets(publicInterfaces, perPublic)
+			for _, iface := range publicInterfaces {
+				if err := errs[iface]; err != nil {
+					slog.Warn("Re-resolve edge gateway public interface failed; keeping its current attachments",
+						"interface", iface, "err", err)
+				}
 			}
+			targets = joinPublicTargets(publicInterfaces, perPublic)
 		}
 		var returnTargets []string
 		if returnSet != nil {
@@ -615,12 +629,55 @@ func uncovered(targets, covered []string) []string {
 	return out
 }
 
+// resolvePublicTargets resolves each of publicInterfaces to the interfaces
+// edge_lb attaches to (edgeattach.ResolveTargets), keyed by the public
+// interface. One that fails to resolve keeps its entry in previous, if any, and
+// its error is returned under its name; the others resolve regardless.
+func resolvePublicTargets(publicInterfaces []string, previous map[string][]string) (
+	map[string][]string, map[string]error,
+) {
+	resolved := make(map[string][]string, len(publicInterfaces))
+	var errs map[string]error
+	for _, iface := range publicInterfaces {
+		targets, err := resolveTargetsFn(iface)
+		if err != nil {
+			if errs == nil {
+				errs = make(map[string]error)
+			}
+			errs[iface] = err
+			if prev, ok := previous[iface]; ok {
+				resolved[iface] = prev
+			}
+			continue
+		}
+		resolved[iface] = targets
+	}
+	return resolved, errs
+}
+
+// joinPublicTargets lists every target in perPublic once, in the order of
+// publicInterfaces and then of each one's targets.
+func joinPublicTargets(publicInterfaces []string, perPublic map[string][]string) []string {
+	var targets []string
+	for _, iface := range publicInterfaces {
+		for _, t := range perPublic[iface] {
+			if !slices.Contains(targets, t) {
+				targets = append(targets, t)
+			}
+		}
+	}
+	return targets
+}
+
+// resolveTargetsFn is edgeattach.ResolveTargets, a variable so tests can stand
+// in for the netlink lookup.
+var resolveTargetsFn = edgeattach.ResolveTargets
+
 // resolveReturnTargets expands every configured internal interface the way the
-// public interface is expanded, a bonding master resolving to its slaves. The
-// result is flattened across all of them, since unlike the public interface
-// there can legitimately be several: a compute node dual-homed to two edge
-// nodes puts one internal link on each, and an edge node fronting several
-// compute racks has one per rack.
+// public interfaces are, a bonding master resolving to its slaves. The result
+// is flattened across all of them, since there can legitimately be several: a
+// compute node dual-homed to two edge nodes puts one internal link on each, and
+// an edge node fronting several compute racks has one per rack.
 func resolveReturnTargets(internalInterfaces []string) ([]string, error) {
 	var targets []string
 	for _, iface := range internalInterfaces {
