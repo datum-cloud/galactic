@@ -102,7 +102,7 @@ func (f *ecmpFixture) paths(t *testing.T, prefix *net.IPNet) ([]string, uint32) 
 	if group.Owner != key {
 		t.Errorf("group %d owner = %+v, want the route's key %+v", id, group.Owner, key)
 	}
-	var sids []string
+	sids := make([]string, 0, int(group.Count))
 	for i := range int(group.Count) {
 		sids = append(sids, net.IP(group.Paths[i].Sid[:]).String())
 	}

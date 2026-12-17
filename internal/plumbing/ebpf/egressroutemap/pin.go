@@ -52,7 +52,7 @@ func OpenPinnedEgressRouteTable(pinDir string) (*EgressRouteTable, io.Closer, er
 type closers []io.Closer
 
 func (c closers) Close() error {
-	var errs []error
+	errs := make([]error, 0, len(c))
 	for _, closer := range c {
 		errs = append(errs, closer.Close())
 	}
