@@ -694,6 +694,43 @@ struct egress_route_value {
 } __attribute__((packed));
 
 // ---------------------------------------------------------------------
+// ECMP groups: one tenant route toward several SIDs.
+//
+// Several nodes can advertise one prefix into a VPC, each with its own SID.
+// galactic-router then writes the route as an ECMP sentinel: an
+// egress_route_table entry whose link_ifindex is USID_EGRESS_ECMP_SENTINEL and
+// whose sid carries, in its first four bytes in host byte order, the ID of an
+// egress_ecmp_groups entry. usid_egress picks one of that group's paths per
+// flow, by a hash of the 5-tuple and the VRF table ID, and encapsulates toward
+// it exactly as toward an ordinary entry.
+//
+// A group is never written once published. galactic-router writes a new group
+// under a fresh ID, points the route at it in one update, and then deletes the
+// old one, so a packet sees either the old path set or the new one. The map is
+// BPF_F_NO_PREALLOC, so a deleted group is freed only after every program
+// still reading it has finished.
+//
+// owner is the route the group was written for. A lookup in egress_route_table
+// can answer with a shorter prefix's entry, so the control plane checks owner
+// before it frees a group, and the datapath never reads it.
+//
+// The sentinel cannot collide with a real registration: no interface has
+// ifindex 0xFFFFFFFE.
+// ---------------------------------------------------------------------
+
+#define USID_EGRESS_ECMP_SENTINEL 0xFFFFFFFEu
+
+// USID_EGRESS_ECMP_MAX_PATHS is a power of two so a path index can be masked
+// into range for the verifier.
+#define USID_EGRESS_ECMP_MAX_PATHS 8
+
+struct egress_ecmp_group_value {
+	__u32 count;
+	struct egress_route_key owner;
+	struct egress_route_value paths[USID_EGRESS_ECMP_MAX_PATHS];
+} __attribute__((packed));
+
+// ---------------------------------------------------------------------
 // Egress shard groups: active/active egress across a cluster's shards.
 //
 // An egress_route_table entry whose link_ifindex is
@@ -1307,6 +1344,11 @@ enum drop_reason {
 	// A later fragment to or from a service address whose first fragment was
 	// not seen, so its ports, and with them its service route, are unknown.
 	DROP_REASON_SERVICE_ROUTE_FRAGMENT = 49,
+	// An ECMP sentinel named a group that is missing or has no path, or the
+	// packet's flow could not be read to pick a path. galactic-router
+	// publishes a group before pointing a route at it, so this is not
+	// expected to fire.
+	DROP_REASON_EGRESS_ECMP_GROUP_MISSING = 50,
 	__DROP_REASON_MAX,
 };
 
@@ -1588,6 +1630,17 @@ struct {
 	__type(key, struct egress_route_key);
 	__type(value, struct egress_route_value);
 } egress_route_table SEC(".maps");
+
+// egress_ecmp_groups: see struct egress_ecmp_group_value. Only galactic-router
+// writes it, so it is BPF_F_NO_PREALLOC and an empty one costs only its
+// buckets.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(max_entries, 16384);
+	__type(key, __u32);
+	__type(value, struct egress_ecmp_group_value);
+} egress_ecmp_groups SEC(".maps");
 
 // egress_shard_group_inner describes one egress_shard_groups inner map: a
 // single immutable struct egress_shard_group_value. galactic-cni creates a new
@@ -3111,7 +3164,9 @@ static USID_ALWAYS_INLINE __u32 tp_route_path(const struct egress_route_value *r
 {
 	if (rv->link_ifindex == USID_EGRESS_GROUP_SENTINEL)
 		return TP_PATH_PUBLIC_NAT;
-	if (rv->link_ifindex == 0)
+	// An ECMP group is one VPC route toward the nodes advertising it, never a
+	// NAT shard.
+	if (rv->link_ifindex == 0 || rv->link_ifindex == USID_EGRESS_ECMP_SENTINEL)
 		return TP_PATH_PRIVATE;
 	__u32 key = 0;
 	struct tp_state_value *st = bpf_map_lookup_elem(&tp_state, &key);
@@ -6771,6 +6826,44 @@ static USID_NOINLINE int resolve_egress_group(struct __sk_buff *skb, __u32 table
 	return 0;
 }
 
+// resolve_egress_ecmp picks the path a packet matching an ECMP sentinel takes,
+// and writes it into egress_shard_scratch's route, which usid_egress then
+// encapsulates from. The path is chosen by egress_shard_hash over the packet's
+// 5-tuple and table_id, so every packet of one flow takes one path. See struct
+// egress_ecmp_group_value.
+//
+// Returns 0 when the route is ready and -1 when the packet must be dropped.
+// Not inlined, for the reason resolve_egress_group is not.
+static USID_NOINLINE int resolve_egress_ecmp(struct __sk_buff *skb, __u32 table_id, __u32 family, __u32 group_id)
+{
+	__u32 zero = 0;
+	struct egress_shard_scratch_value *s = bpf_map_lookup_elem(&egress_shard_scratch, &zero);
+
+	if (!s)
+		return -1;
+
+	struct egress_ecmp_group_value *g = bpf_map_lookup_elem(&egress_ecmp_groups, &group_id);
+
+	if (!g)
+		return -1;
+
+	__u32 count = g->count;
+
+	if (count == 0 || count > USID_EGRESS_ECMP_MAX_PATHS)
+		return -1;
+	if (load_egress_shard_key(skb, &s->key, table_id, (__u8) family, 0, 1))
+		return -1;
+
+	__u32 index = egress_shard_hash(&s->key) % count;
+
+	// The mask is the range check; the barrier keeps clang from dropping it.
+	USID_BARRIER_VAR(index);
+	index &= USID_EGRESS_ECMP_MAX_PATHS - 1;
+
+	__builtin_memcpy(&s->route, &g->paths[index], sizeof(s->route));
+	return 0;
+}
+
 // listener_public_send sends a listener's translated ICMP error out the public
 // uplink, as usid_egress sends a VIP reply. It returns the program's verdict,
 // or -1 when this node's uplink is not configured yet, which leaves the error
@@ -7310,6 +7403,25 @@ int usid_egress(struct __sk_buff *skb)
 		// Keep field-pointer arithmetic after the verifier-visible null check.
 		asm volatile("" : "+r"(shard_scratch));
 		rv = &shard_scratch->route;
+	} else if (rv->link_ifindex == USID_EGRESS_ECMP_SENTINEL) {
+		// An ECMP group: pick this flow's path, then carry on from it as
+		// from an ordinary entry, as for a shard group above.
+		__u32 ecmp_group;
+
+		__builtin_memcpy(&ecmp_group, rv->sid, sizeof(ecmp_group));
+		if (resolve_egress_ecmp(skb, vrf->vrf_table_id, route_family, ecmp_group)) {
+			count_drop(DROP_REASON_EGRESS_ECMP_GROUP_MISSING);
+			return TC_ACT_SHOT;
+		}
+
+		__u32 ecmp_scratch_key = 0;
+		struct egress_shard_scratch_value *ecmp_scratch =
+			bpf_map_lookup_elem(&egress_shard_scratch, &ecmp_scratch_key);
+
+		if (!ecmp_scratch)
+			return TC_ACT_SHOT;
+		asm volatile("" : "+r"(ecmp_scratch));
+		rv = &ecmp_scratch->route;
 	}
 
 	// Clamp the MSS of a SYN about to be encapsulated: past the last fail-open

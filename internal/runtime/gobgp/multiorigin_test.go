@@ -166,3 +166,115 @@ func TestVRFRoutes_ForgetTableForgetsOriginators(t *testing.T) {
 		t.Errorf("route toward %s kept by an originator of the removed VRF", gw)
 	}
 }
+
+// TestProcessEVPNPath_VRFRouteUsesEveryOriginator is the ECMP regression test
+// for #1751: a tenant prefix two originators advertise is installed toward
+// both SIDs, most recently advertised first, rather than toward the last one
+// alone. Withdrawing one leaves the other, and withdrawing both removes the
+// route.
+func TestProcessEVPNPath_VRFRouteUsesEveryOriginator(t *testing.T) {
+	f := newFakeEgressTable(t)
+	f.setUsable(addrToNetIP(sidA))
+	f.setUsable(addrToNetIP(sidB))
+	r := &GoBGPRuntime{rtIndex: map[string]uint32{testRT100: tenantRoute.tableID}, vrf: newVRFRoutes(nil)}
+	rts := []string{testRT100}
+
+	r.processEVPNPath(remoteEVPNPath(t, originA, tenantRoute.prefix, sidA, rts, false), "test")
+	r.processEVPNPath(remoteEVPNPath(t, originB, tenantRoute.prefix, sidB, rts, false), "test")
+	want := addrToNetIP(sidB).String() + "," + addrToNetIP(sidA).String()
+	if gw, _ := f.entry(tenantRoute); gw != want {
+		t.Fatalf("route gateways = %q, want both originators' SIDs %q", gw, want)
+	}
+
+	r.processEVPNPath(remoteEVPNPath(t, originB, tenantRoute.prefix, sidB, rts, true), "test")
+	if gw, _ := f.entry(tenantRoute); gw != addrToNetIP(sidA).String() {
+		t.Fatalf("route gateways = %q after B withdrew, want only A's SID %s", gw, sidA)
+	}
+
+	r.processEVPNPath(remoteEVPNPath(t, originA, tenantRoute.prefix, sidA, rts, true), "test")
+	if gw, ok := f.entry(tenantRoute); ok {
+		t.Errorf("route toward %s kept after its last originator withdrew", gw)
+	}
+}
+
+// TestVRFRoutes_PartialInstallRetriesMissingGateway checks a route installed
+// without one originator's SID, because it did not resolve yet, stays pending
+// and gains that SID once it resolves, and is not counted as failing while it
+// forwards. A route no SID of which resolves is counted.
+func TestVRFRoutes_PartialInstallRetriesMissingGateway(t *testing.T) {
+	f := newFakeEgressTable(t)
+	a, b := addrToNetIP(sidA), addrToNetIP(sidB)
+	f.setUsable(a)
+	var failing int
+	v := newVRFRoutes(func(n int) { failing = n })
+
+	v.install(tenantRoute, "rd-a", a)
+	v.install(tenantRoute, "rd-b", b)
+	if gw, _ := f.entry(tenantRoute); gw != a.String() {
+		t.Fatalf("route gateways = %q, want only the resolved %s", gw, a)
+	}
+	if failing != 0 {
+		t.Errorf("failing = %d, want 0 while a gateway is missing but the route forwards", failing)
+	}
+
+	f.setUsable(b)
+	v.retryPending()
+	if gw, _ := f.entry(tenantRoute); gw != b.String()+","+a.String() {
+		t.Errorf("route gateways = %q after retry, want both", gw)
+	}
+	if failing != 0 {
+		t.Errorf("failing = %d after every gateway installed, want 0", failing)
+	}
+
+	// A route none of whose SIDs resolves forwards nothing and counts.
+	dead := vrfRouteKey{tableID: tenantRoute.tableID, prefix: netip.MustParsePrefix("2001:db8:300::/64")}
+	v.install(dead, "rd-c", addrToNetIP(netip.MustParseAddr("fc00:0:c:42::")))
+	if failing != 1 {
+		t.Errorf("failing = %d with an unresolvable route, want 1", failing)
+	}
+}
+
+// TestVRFRoutes_RetryReinstallsMultiGatewayRoutes checks a route with several
+// gateways is reinstalled on every retry pass, so its paths' next hops follow
+// the main table, while a single-gateway route is left to the CNI refresh.
+func TestVRFRoutes_RetryReinstallsMultiGatewayRoutes(t *testing.T) {
+	f := newFakeEgressTable(t)
+	a, b := addrToNetIP(sidA), addrToNetIP(sidB)
+	f.setUsable(a)
+	f.setUsable(b)
+	v := newVRFRoutes(nil)
+	single := vrfRouteKey{tableID: tenantRoute.tableID, prefix: netip.MustParsePrefix("2001:db8:200::/64")}
+
+	v.install(tenantRoute, "rd-a", a)
+	v.install(tenantRoute, "rd-b", b)
+	v.install(single, "rd-a", a)
+	before := f.addCount()
+	v.retryPending()
+	if got := f.addCount() - before; got != 1 {
+		t.Errorf("retry pass made %d installs, want 1, for the two-gateway route only", got)
+	}
+}
+
+func TestRouteOrigins_GatewaysNewestFirstWithoutRepeats(t *testing.T) {
+	o := newRouteOrigins[string]()
+	a, b := addrToNetIP(sidA), addrToNetIP(sidB)
+
+	o.add("k", "rd-a", a)
+	o.add("k", "rd-b", b)
+	if got := o.add("k", "rd-c", a); !sameGateways(got, []net.IP{a, b}) {
+		t.Errorf("gateways = %v, want [%s %s]", got, a, b)
+	}
+	gws, changed, remaining := o.remove("k", "rd-a")
+	if !remaining || changed || !sameGateways(gws, []net.IP{a, b}) {
+		t.Errorf("remove(rd-a) = %v, changed %v, remaining %v; want [%s %s], unchanged, remaining",
+			gws, changed, remaining, a, b)
+	}
+	gws, changed, remaining = o.remove("k", "rd-c")
+	if !remaining || !changed || !sameGateways(gws, []net.IP{b}) {
+		t.Errorf("remove(rd-c) = %v, changed %v, remaining %v; want [%s], changed, remaining",
+			gws, changed, remaining, b)
+	}
+	if _, _, remaining = o.remove("k", "rd-b"); remaining {
+		t.Errorf("remove(rd-b) reports another originator remaining")
+	}
+}

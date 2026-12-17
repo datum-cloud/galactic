@@ -55,6 +55,42 @@ func RouteEgressAdd(prefix *net.IPNet, gateway net.IP, tableID uint32) error {
 	return table.Register(tableID, prefix, gateway)
 }
 
+// RouteEgressAddECMP installs an egress_route_table entry for prefix in Linux
+// VRF table tableID that spreads flows across every SID in gateways whose next
+// hop resolves, as RouteEgressAdd does for one. gateways is in the caller's
+// order of preference: a datapath without ECMP groups uses the first that
+// resolves. See egressroutemap.EgressRouteTable.RegisterECMP, including its
+// ErrECMPPathsUnresolved for an entry written without every gateway.
+func RouteEgressAddECMP(prefix *net.IPNet, gateways []net.IP, tableID uint32) error {
+	if len(gateways) == 0 {
+		return fmt.Errorf("refusing to install egress route for %s: no gateway", prefix)
+	}
+	for _, gateway := range gateways {
+		if gateway == nil || gateway.IsUnspecified() {
+			return fmt.Errorf("refusing to install egress route for %s: gateway %s is not a usable SRv6 SID",
+				prefix, gateway)
+		}
+	}
+	table, closer, err := egressroutemap.OpenPinnedEgressRouteTable(pinDir)
+	if err != nil {
+		return fmt.Errorf("srv6: RouteEgressAddECMP: %w", err)
+	}
+	defer closer.Close() //nolint:errcheck // best-effort close of our own fd, immediately after use
+	return table.RegisterECMP(tableID, prefix, gateways)
+}
+
+// PruneEgressECMPGroups deletes every ECMP group no egress_route_table entry
+// names, and returns how many it deleted. See
+// egressroutemap.EgressRouteTable.PruneECMPGroups for the caller's duty.
+func PruneEgressECMPGroups() (int, error) {
+	table, closer, err := egressroutemap.OpenPinnedEgressRouteTable(pinDir)
+	if err != nil {
+		return 0, fmt.Errorf("srv6: PruneEgressECMPGroups: %w", err)
+	}
+	defer closer.Close() //nolint:errcheck // best-effort close of our own fd, immediately after use
+	return table.PruneECMPGroups()
+}
+
 // RouteEgressDel removes the egress_route_table entry for prefix from Linux
 // VRF table tableID. The counterpart to RouteEgressAdd.
 //
@@ -72,10 +108,11 @@ func RouteEgressDel(prefix *net.IPNet, tableID uint32) error {
 }
 
 // RouteEgressDelIfSID is RouteEgressDel for an entry that still encapsulates
-// toward sid, and leaves any other entry for prefix in tableID alone. A caller
-// removing routes from a table it no longer owns uses it, so that an entry
-// another writer has since installed there is kept. The entry is read just
-// before it is deleted, as the map offers no compare-and-delete.
+// toward sid, alone or as one path of an ECMP group, and leaves any other entry
+// for prefix in tableID alone. A caller removing routes from a table it no
+// longer owns uses it, so that an entry another writer has since installed
+// there is kept. The entry is read just before it is deleted, as the map
+// offers no compare-and-delete.
 func RouteEgressDelIfSID(prefix *net.IPNet, tableID uint32, sid net.IP) error {
 	if sid == nil || sid.IsUnspecified() {
 		return nil // no SID was ever installed toward, so no entry is this caller's
@@ -85,11 +122,7 @@ func RouteEgressDelIfSID(prefix *net.IPNet, tableID uint32, sid net.IP) error {
 		return fmt.Errorf("srv6: RouteEgressDelIfSID: %w", err)
 	}
 	defer closer.Close() //nolint:errcheck // best-effort close of our own fd, immediately after use
-	current, ok, err := table.Lookup(tableID, prefix)
-	if err != nil || !ok || !current.Equal(sid) {
-		return err
-	}
-	return table.UnregisterUnlessPassThroughAs(tableID, prefix, egressroutemap.PassThroughEdge)
+	return table.UnregisterIfSID(tableID, prefix, sid, egressroutemap.PassThroughEdge)
 }
 
 // EgressDefaultRouteAdd installs egress_route_table's default (::/0) entry for

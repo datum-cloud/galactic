@@ -114,7 +114,8 @@ func newPlainRoutes(report func(int)) *plainRoutes {
 // wakes run.
 func (p *plainRoutes) set(prefix netip.Prefix, origin string, gateway net.IP) {
 	p.mu.Lock()
-	p.desired[prefix] = p.origins.add(prefix, origin, gateway)
+	// A plain route takes one next hop: the most recently advertised.
+	p.desired[prefix] = p.origins.add(prefix, origin, gateway)[0]
 	delete(p.withdrawn, prefix)
 	p.mu.Unlock()
 	p.wake()
@@ -126,8 +127,8 @@ func (p *plainRoutes) set(prefix netip.Prefix, origin string, gateway net.IP) {
 // is woken.
 func (p *plainRoutes) withdraw(prefix netip.Prefix, origin string) {
 	p.mu.Lock()
-	if gw, _, remaining := p.origins.remove(prefix, origin); remaining {
-		p.desired[prefix] = gw
+	if gws, _, remaining := p.origins.remove(prefix, origin); remaining {
+		p.desired[prefix] = gws[0]
 	} else {
 		delete(p.desired, prefix)
 		p.withdrawn[prefix] = struct{}{}
