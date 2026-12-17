@@ -809,7 +809,8 @@ func TestApplyShardAdvertisement_RetriesConflictAgainstLatest(t *testing.T) {
 		t.Fatalf("get shard BGPAdvertisement: %v", err)
 	}
 	if got.Labels[writerLabel] != "true" {
-		t.Errorf("Labels = %v, want the concurrent writer's label kept: the retry must start from the latest object", got.Labels)
+		t.Errorf("Labels = %v, want the concurrent writer's label kept by a retry from the latest object",
+			got.Labels)
 	}
 	if want := currentShardAdvertisement().Spec.Prefixes; !slices.Equal(got.Spec.Prefixes, want) {
 		t.Errorf("Spec.Prefixes = %v, want %v", got.Spec.Prefixes, want)
