@@ -74,7 +74,7 @@ func watchScheme() *runtime.Scheme {
 // watchVPC on it.
 func watchObjects() (*bgpv1alpha1.EgressShard, *cloudv1alpha1.VPCAttachment) {
 	shard := &bgpv1alpha1.EgressShard{
-		ObjectMeta: metav1.ObjectMeta{Name: "shard-a", Namespace: "default", UID: "shard-a-uid"},
+		ObjectMeta: metav1.ObjectMeta{Name: "watch-shard", Namespace: "default", UID: "watch-shard-uid"},
 		Spec: bgpv1alpha1.EgressShardSpec{
 			TargetRef: bgpv1alpha1.TargetRef{Kind: "Node", Name: watchNode},
 		},
