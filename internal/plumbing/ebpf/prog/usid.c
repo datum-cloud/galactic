@@ -287,6 +287,11 @@ static long (*bpf_skb_change_head)(struct __sk_buff *skb, __u32 len, __u64 flags
 // leaves the packet changed.
 #define USID_SIIT_TRANSLATED 1
 #define USID_SIIT_PASS 0
+// USID_SIIT_ICMP is vip_siit_ingress's answer for an unfragmented ICMPv4
+// packet, unchanged, which its caller hands to vip_siit_icmp_ingress. The
+// caller makes that call, not vip_siit_ingress, because the BPF stack cannot
+// hold all three frames at once.
+#define USID_SIIT_ICMP 2
 #define USID_SIIT_FAILED (-1)
 #define USID_SIIT_FRAGMENT (-2)
 #define USID_SIIT_UDP_NO_CHECKSUM (-3)
@@ -3639,7 +3644,8 @@ __attribute__((noinline)) int vip_siit_icmp_ingress(struct __sk_buff *skb, __u64
 // global function, so the verifier checks it once.
 //
 // Returns USID_SIIT_TRANSLATED, USID_SIIT_PASS when no row applies and the
-// packet is unchanged, USID_SIIT_FRAGMENT, USID_SIIT_UDP_NO_CHECKSUM,
+// packet is unchanged, USID_SIIT_ICMP for an unfragmented ICMPv4 packet, also
+// unchanged, USID_SIIT_FRAGMENT, USID_SIIT_UDP_NO_CHECKSUM,
 // USID_SIIT_IPV4_BACKEND, USID_SIIT_TTL_EXCEEDED, or USID_SIIT_FAILED when a
 // helper failed and the packet may be half-translated. Every caller re-derives
 // its packet pointers afterwards.
@@ -3656,9 +3662,10 @@ __attribute__((noinline)) int vip_siit_ingress(struct __sk_buff *skb, __u64 bloc
 		return USID_SIIT_PASS;
 	if (__builtin_bswap16(ip4.frag_off) & (USID_IPV4_MORE_FRAGMENTS | USID_IPV4_FRAG_OFFSET_MASK))
 		return USID_SIIT_FRAGMENT;
-	// An ICMP error about one of the VIP's flows: see vip_siit_icmp_ingress.
+	// An ICMP error about one of the VIP's flows: the caller passes it to
+	// vip_siit_icmp_ingress.
 	if (ip4.protocol == USID_IPPROTO_ICMP)
-		return vip_siit_icmp_ingress(skb, block, argument, slot);
+		return USID_SIIT_ICMP;
 	if (ip4.protocol != USID_IPPROTO_TCP && ip4.protocol != USID_IPPROTO_UDP)
 		return USID_SIIT_PASS;
 
@@ -4944,13 +4951,26 @@ __attribute__((noinline)) int listener_icmp_error(struct __sk_buff *skb, __u64 b
 // the quoted source port. Only an error whose quote is TCP or UDP from that
 // VIP, with at least its first 8 transport bytes, can match.
 
-// struct vip_icmp_scratch holds vip_siit_icmp_ingress's buffers, which together
-// outgrow the BPF stack: the IPv4 error's front as read, its IPv6 translation,
-// and the IPv6 pseudo-header and message front a checksum diff puts in.
+// struct vip_icmp_scratch holds the buffers of vip_siit_icmp_ingress and
+// vip_icmp_ingress, which on top of usid_ingress's frame outgrow the BPF
+// stack. vip_siit_icmp_ingress uses v4, v6 and to: the IPv4 error's front as
+// read, its IPv6 translation, and the IPv6 pseudo-header and message front a
+// checksum diff puts in. vip_icmp_ingress uses v6 for the error's front as
+// read and d6 for the backend's address and its two checksum diffs;
+// vip_siit_icmp_ingress also uses d4 for its lookup key and quote diff.
 struct vip_icmp_scratch {
 	union listener_icmp4_buf v4;
 	struct listener_icmp_front v6;
 	__be32 to[10 + (sizeof(struct listener_icmp_front) - sizeof(struct usid_ip6hdr)) / 4];
+	struct {
+		__u8 backend[16];
+		__be32 from[5], to[5];
+		__be32 ifrom[10], ito[10];
+	} d6;
+	struct {
+		__u8 key[16];
+		__be32 qfrom[3], qto[9];
+	} d4;
 };
 
 struct {
@@ -5039,45 +5059,52 @@ static USID_ALWAYS_INLINE int icmp4_err_to_icmp6(const __u8 *in, __u8 *out)
 // A global function, so the verifier checks it once.
 __attribute__((noinline)) int vip_icmp_ingress(struct __sk_buff *skb, __u64 block, __u32 argument, __u32 slot)
 {
-	struct listener_icmp_front f;
+	__u32 zero = 0;
+	struct vip_icmp_scratch *s = bpf_map_lookup_elem(&vip_icmp_scratch, &zero);
 
-	if (bpf_skb_load_bytes(skb, USID_L3_OFFSET, &f, sizeof(f)))
-		return USID_SIIT_PASS;
-	if ((f.ip6.vtc_flow[0] >> 4) != 6 || f.ip6.nexthdr != USID_IPPROTO_ICMPV6 ||
-	    f.icmp[0] < USID_ICMPV6_DEST_UNREACH || f.icmp[0] > USID_ICMPV6_TIME_EXCEEDED)
-		return USID_SIIT_PASS;
-	if ((f.q6.vtc_flow[0] >> 4) != 6 || (f.q6.nexthdr != USID_IPPROTO_TCP && f.q6.nexthdr != USID_IPPROTO_UDP) ||
-	    !usid_addr_eq(f.q6.saddr, f.ip6.daddr))
+	if (!s)
 		return USID_SIIT_PASS;
 
-	__u32 payload_len = __builtin_bswap16(f.ip6.payload_len);
+	struct listener_icmp_front *f = &s->v6;
 
-	if (payload_len < sizeof(f) - sizeof(f.ip6) ||
+	if (bpf_skb_load_bytes(skb, USID_L3_OFFSET, f, sizeof(*f)))
+		return USID_SIIT_PASS;
+	if ((f->ip6.vtc_flow[0] >> 4) != 6 || f->ip6.nexthdr != USID_IPPROTO_ICMPV6 ||
+	    f->icmp[0] < USID_ICMPV6_DEST_UNREACH || f->icmp[0] > USID_ICMPV6_TIME_EXCEEDED)
+		return USID_SIIT_PASS;
+	if ((f->q6.vtc_flow[0] >> 4) != 6 || (f->q6.nexthdr != USID_IPPROTO_TCP && f->q6.nexthdr != USID_IPPROTO_UDP) ||
+	    !usid_addr_eq(f->q6.saddr, f->ip6.daddr))
+		return USID_SIIT_PASS;
+
+	__u32 payload_len = __builtin_bswap16(f->ip6.payload_len);
+
+	if (payload_len < sizeof(*f) - sizeof(f->ip6) ||
 	    payload_len > skb->len - USID_L3_OFFSET - (__u32) sizeof(struct usid_ip6hdr))
 		return USID_SIIT_PASS;
 
 	__be16 qsport;
 
-	__builtin_memcpy(&qsport, &f.ql4[0], sizeof(qsport));
+	__builtin_memcpy(&qsport, &f->ql4[0], sizeof(qsport));
 
-	struct vip_xlat_value *vv = lookup_vip_xlat(block, (__u16) argument, (__u16) slot, f.q6.nexthdr,
-						    USID_VIP_XLAT_DIR_INGRESS, qsport, f.ip6.daddr);
+	__u8 qproto = f->q6.nexthdr;
+	struct vip_xlat_value *vv = lookup_vip_xlat(block, (__u16) argument, (__u16) slot, qproto,
+						    USID_VIP_XLAT_DIR_INGRESS, qsport, f->ip6.daddr);
 
 	if (!vv || usid_is_v4_mapped(vv->addr))
 		return USID_SIIT_PASS;
 
-	__u8 backend[16];
+	__u8 *backend = s->d6.backend;
 	__be16 bport = vv->port ? vv->port : qsport;
 
-	__builtin_memcpy(backend, vv->addr, sizeof(backend));
+	__builtin_memcpy(backend, vv->addr, 16);
 
-	__u32 is_udp = f.q6.nexthdr == USID_IPPROTO_UDP;
+	__u32 is_udp = qproto == USID_IPPROTO_UDP;
 	__u32 qcsum_off = USID_L3_OFFSET + USID_LISTENER_ICMP_QL4_OFF + (is_udp ? USID_UDP_CSUM_OFFSET : USID_TCP_CSUM_OFFSET);
 	__u16 qcsum = 0;
 	int have_qcsum = 0;
 
 	if (is_udp) {
-		__builtin_memcpy(&qcsum, &f.ql4[USID_UDP_CSUM_OFFSET], sizeof(qcsum));
+		__builtin_memcpy(&qcsum, &f->ql4[USID_UDP_CSUM_OFFSET], sizeof(qcsum));
 		have_qcsum = qcsum != 0;
 	} else if (payload_len >= USID_LISTENER_ICMP_QL4_OFF - sizeof(struct usid_ip6hdr) + USID_TCP_CSUM_OFFSET + 2 &&
 		   !bpf_skb_load_bytes(skb, qcsum_off, &qcsum, sizeof(qcsum))) {
@@ -5086,17 +5113,19 @@ __attribute__((noinline)) int vip_icmp_ingress(struct __sk_buff *skb, __u64 bloc
 
 	__u16 icsum;
 
-	__builtin_memcpy(&icsum, &f.icmp[2], sizeof(icsum));
+	__builtin_memcpy(&icsum, &f->icmp[2], sizeof(icsum));
 
 	// The quoted pseudo-header's source and the source port.
-	__be32 from[5] = {0}, to[5] = {0};
+	__be32 *from = s->d6.from, *to = s->d6.to;
 
-	__builtin_memcpy(from, f.q6.saddr, 16);
+	__builtin_memset(from, 0, sizeof(s->d6.from));
+	__builtin_memset(to, 0, sizeof(s->d6.to));
+	__builtin_memcpy(from, f->q6.saddr, 16);
 	__builtin_memcpy(&from[4], &qsport, 2);
 	__builtin_memcpy(to, backend, 16);
 	__builtin_memcpy(&to[4], &bport, 2);
 
-	__s64 qdiff = bpf_csum_diff(from, sizeof(from), to, sizeof(to), 0);
+	__s64 qdiff = bpf_csum_diff(from, sizeof(s->d6.from), to, sizeof(s->d6.to), 0);
 
 	if (qdiff < 0)
 		return USID_SIIT_PASS;
@@ -5106,16 +5135,18 @@ __attribute__((noinline)) int vip_icmp_ingress(struct __sk_buff *skb, __u64 bloc
 	// The ICMPv6 checksum covers the pseudo-header's destination and the
 	// whole quote, so it moves by the same fields plus the outer destination
 	// and the quoted checksum.
-	__be32 ifrom[10] = {0}, ito[10] = {0};
+	__be32 *ifrom = s->d6.ifrom, *ito = s->d6.ito;
 
-	__builtin_memcpy(ifrom, f.ip6.daddr, 16);
+	__builtin_memset(ifrom, 0, sizeof(s->d6.ifrom));
+	__builtin_memset(ito, 0, sizeof(s->d6.ito));
+	__builtin_memcpy(ifrom, f->ip6.daddr, 16);
 	__builtin_memcpy(&ifrom[4], from, 20);
 	__builtin_memcpy(&ifrom[9], &qcsum, 2);
 	__builtin_memcpy(ito, backend, 16);
 	__builtin_memcpy(&ito[4], to, 20);
 	__builtin_memcpy(&ito[9], &new_qcsum, 2);
 
-	__s64 idiff = bpf_csum_diff(ifrom, sizeof(ifrom), ito, sizeof(ito), 0);
+	__s64 idiff = bpf_csum_diff(ifrom, sizeof(s->d6.ifrom), ito, sizeof(s->d6.ito), 0);
 
 	if (idiff < 0)
 		return USID_SIIT_PASS;
@@ -5195,9 +5226,10 @@ __attribute__((noinline)) int vip_siit_icmp_ingress(struct __sk_buff *skb, __u64
 	if (icmp4_err_to_icmp6(o->icmp, n->icmp))
 		return USID_SIIT_PASS;
 
-	__u8 key_addr[16] = {0};
+	__u8 *key_addr = s->d4.key;
 	__be16 qsport;
 
+	__builtin_memset(key_addr, 0, sizeof(s->d4.key));
 	key_addr[10] = 0xFF;
 	key_addr[11] = 0xFF;
 	__builtin_memcpy(&key_addr[12], o->ip4.daddr, 4);
@@ -5248,15 +5280,17 @@ __attribute__((noinline)) int vip_siit_icmp_ingress(struct __sk_buff *skb, __u64
 	// source port becomes the backend's.
 	__u16 new_qcsum = qcsum;
 	{
-		__be32 from[3] = {0}, to[9] = {0};
+		__be32 *from = s->d4.qfrom, *to = s->d4.qto;
 
+		__builtin_memset(from, 0, sizeof(s->d4.qfrom));
+		__builtin_memset(to, 0, sizeof(s->d4.qto));
 		__builtin_memcpy(&from[0], o->q4.saddr, 4);
 		__builtin_memcpy(&from[1], o->q4.daddr, 4);
 		__builtin_memcpy(&from[2], &qsport, 2);
 		__builtin_memcpy(to, n->q6.saddr, 32);
 		__builtin_memcpy(&to[8], &bport, 2);
 
-		__s64 qdiff = bpf_csum_diff(from, sizeof(from), to, sizeof(to), 0);
+		__s64 qdiff = bpf_csum_diff(from, sizeof(s->d4.qfrom), to, sizeof(s->d4.qto), 0);
 
 		if (qdiff < 0)
 			return USID_SIIT_PASS;
@@ -5775,6 +5809,8 @@ int usid_ingress(struct __sk_buff *skb)
 	if (inner_version == 4 && !service_tunnel && backend_slot != 0) {
 		int siit_rc = vip_siit_ingress(skb, block, argument, backend_slot);
 
+		if (siit_rc == USID_SIIT_ICMP)
+			siit_rc = vip_siit_icmp_ingress(skb, block, argument, backend_slot);
 		if (siit_rc == USID_SIIT_FRAGMENT) {
 			count_claimed_drop(DROP_REASON_VIP_IPV4_FRAGMENT, vrf, vrf_key, VRF_DIRECTION_INGRESS);
 			return TC_ACT_SHOT;
