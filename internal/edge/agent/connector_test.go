@@ -268,9 +268,13 @@ func TestConnectorReplacement(t *testing.T) {
 	if got := wf.rows(); !slices.Equal(got, []string{"uid-2"}) {
 		t.Fatalf("Worker rows after replacement = %v", got)
 	}
-	// A replay of the replaced attachment's claim is refused.
+	// Worker refuses a replay of the replaced attachment's claim. The replay
+	// goes through a datapath with no record of the claim, as after a
+	// restart, since the agent's own datapath refuses a claim it saw Worker
+	// revoke without asking Worker.
 	dp := a.Datapath.(*WorkerDatapath)
-	err := dp.Prepare(Link{VPC: vpcA, AttachmentUID: uid1, Name: "Ereplayed"})
+	replay := &WorkerDatapath{Client: dp.Client, Node: dp.Node, Gates: dp.Gates}
+	err := replay.Prepare(Link{VPC: vpcA, AttachmentUID: uid1, Name: "Ereplayed"})
 	var we *WorkerError
 	if !errors.As(err, &we) || we.WorkerReason != workerv1alpha1.ReasonVPCNotAuthorized {
 		t.Fatalf("replayed claim = %v, want refused with VPCNotAuthorized", err)
