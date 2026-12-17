@@ -29,8 +29,9 @@ const (
 	gpEdgeProv   = "gedgep0"
 	gpTable      = 88
 
-	gpAcceptDAD = "net/ipv6/conf/all/accept_dad"
-	gpClsact    = "clsact"
+	gpAcceptDAD        = "net/ipv6/conf/all/accept_dad"
+	gpAcceptDADDefault = "net/ipv6/conf/default/accept_dad"
+	gpClsact           = "clsact"
 )
 
 var (
@@ -78,7 +79,7 @@ func newGuestPrefixRig(t *testing.T) *guestPrefixRig {
 	}
 	t.Cleanup(func() { _ = g.n.Close() })
 	g.in(func() error {
-		for _, k := range []string{gpAcceptDAD, "net/ipv6/conf/default/accept_dad"} {
+		for _, k := range []string{gpAcceptDAD, gpAcceptDADDefault} {
 			if err := os.WriteFile(filepath.Join("/proc/sys", k), []byte("0"), 0o644); err != nil {
 				return err
 			}
