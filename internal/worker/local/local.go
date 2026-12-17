@@ -154,9 +154,11 @@ type change struct {
 	// planned is set when the difference follows from desired state, such
 	// as another scope's TAP claim changing the receiving devices.
 	planned bool
-	// keepEdge leaves the scope's edge links as they are: a handback
-	// returns them to galactic-edge, which registers them again with the
-	// same rows (docs/worker/connector.md#rollback).
+	// keepEdge leaves the scope's edge links registered with the uSID
+	// datapath: a handback returns them to galactic-edge, which registers
+	// them again with the same rows (docs/worker/connector.md#rollback).
+	// The Local state the pass gave them for the VPC's Local shard still
+	// goes, as the pair it names does.
 	keepEdge bool
 }
 

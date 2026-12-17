@@ -525,8 +525,11 @@ each of its prefixes, and `local_pair_rx`, finding no exact guest row for a
 reply, returns it through the link with the longest matching prefix, toward
 the link's address, the gateway galactic-edge routes those prefixes through.
 When the pair, the claim or the link goes, the row, the filter and the prefix
-rows go with it. Edge links never block the VPC's row: their addresses come
-from their claims.
+rows go with it, and a handback removes them as well, leaving the link's
+uSID registration to galactic-edge. Edge links never block the VPC's row:
+their addresses come from their claims. `lt_guest_prefix` holds 4096 rows
+for the node, one for each edge link's address and one for each prefix it
+carries; a pass that cannot write one fails and retries.
 
 Drain, pins and NAT64 standby keep their rules: a draining local shard keeps
 its pins and takes no new tenants, and a local NAT64 standby is held while a
