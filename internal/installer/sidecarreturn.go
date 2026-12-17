@@ -100,20 +100,20 @@ import (
 
 const (
 	// sidecarReturnTableBase and sidecarReturnTableMax bound the Linux routing
-	// table IDs this file allocates from. A dedicated range matters twice:
-	// tenant VRF table IDs are handed out up to vrf.HostTableIDMax, so anything
-	// at or below it would collide, and pruning deletes whole tables, which
-	// must never reach one this file did not create.
+	// table IDs this file allocates from. Tenant VRF table IDs are handed out
+	// up to vrf.HostTableIDMax, so anything at or below it would collide.
+	//
+	// Nothing in the kernel reserves the range, so other software on the node
+	// may put a VRF or routes here too. The prune therefore never treats a
+	// table in it as this file's by its ID alone; see ownSidecarReturnRoute.
 	//
 	// Sized to hold one table per Argument, the most sidecar VRFs a node can
 	// have.
 	sidecarReturnTableBase = 0xF000
 	sidecarReturnTableMax  = sidecarReturnTableBase + uformat.ArgumentMax
 
-	// sidecarReturnRouteProtocol marks every return route this file installs.
-	// Inside the dedicated range the table alone says a route is this file's;
-	// in a host VRF table, which other components write too, this mark is
-	// what lets the prune find this file's routes and nothing else. One above
+	// sidecarReturnRouteProtocol marks every return route this file installs,
+	// in its own range and in host VRF tables alike. One above
 	// srv6.PlainRouteProtocol.
 	sidecarReturnRouteProtocol netlink.RouteProtocol = 251
 )
@@ -527,35 +527,66 @@ func ensureSidecarReturnNeighbor(addr netip.Addr, hostIfindex int, mac net.Hardw
 	return nil
 }
 
-// pruneSidecarReturnRoutes removes every route in this file's table range that
+// pruneSidecarReturnRoutes removes every return route this file installed that
 // live does not account for, so a withdrawn VPC stops being routed into a pod
 // that may since have been replaced by an unrelated one.
 //
-// One listing across all tables, filtered to the reserved range, rather than one
-// per table: the range spans every possible Argument, so per-table would be
-// thousands of netlink round trips per tick to find a handful of routes.
+// One listing across all tables rather than one per table: the range spans
+// every possible Argument, so per-table would be thousands of netlink round
+// trips per tick to find a handful of routes.
 //
 // staleSidecarReturnRoute carries the safety argument, and is a pure predicate
-// so the cases it must not match can be enumerated in a test. This deletes
-// routes, and a range check that drifted from the constants would delete
-// someone else's.
+// so the cases it must not match can be enumerated in a test.
 func pruneSidecarReturnRoutes(live map[uint32]netip.Addr) error {
 	routes, err := nldump.RouteListFiltered(netlink.FAMILY_V6,
 		&netlink.Route{Table: unix.RT_TABLE_UNSPEC}, netlink.RT_FILTER_TABLE)
 	if err != nil {
 		return fmt.Errorf("list routes to prune the sidecar return path: %w", err)
 	}
+	vrfTables, err := vrfBoundTablesFn()
+	if err != nil {
+		return fmt.Errorf("list VRFs to prune the sidecar return path: %w", err)
+	}
+	return deleteStaleSidecarReturnRoutes(routes, live, vrfTables, netlink.RouteDel, slog.Default())
+}
 
+// vrfBoundTablesFn returns the routing tables a VRF device on this node is
+// bound to. A variable so tests can stand in for the kernel.
+var vrfBoundTablesFn = func() (map[uint32]bool, error) {
+	links, err := vrf.ListVRFLinks()
+	if err != nil {
+		return nil, err
+	}
+	tables := make(map[uint32]bool, len(links))
+	for _, l := range links {
+		tables[l.Table] = true
+	}
+	return tables, nil
+}
+
+// deleteStaleSidecarReturnRoutes deletes, through del, each of routes that
+// staleSidecarReturnRoute selects, and logs what it removed on log at Info.
+// Every deletion is attempted; the error joins every failure.
+func deleteStaleSidecarReturnRoutes(
+	routes []netlink.Route, live map[uint32]netip.Addr, vrfTables map[uint32]bool,
+	del func(*netlink.Route) error, log *slog.Logger,
+) error {
 	var errs []error
+	var removed []string
 	for i := range routes {
 		r := routes[i]
-		if !staleSidecarReturnRoute(r, live) {
+		if !staleSidecarReturnRoute(r, live, vrfTables) {
 			continue
 		}
-		if err := netlink.RouteDel(&r); err != nil {
+		if err := del(&r); err != nil {
 			errs = append(errs, fmt.Errorf("delete stale return route %v from table %d: %w",
 				r.Dst, r.Table, err))
+			continue
 		}
+		removed = append(removed, fmt.Sprintf("%s table %d proto %d", r.Dst, r.Table, r.Protocol))
+	}
+	if len(removed) > 0 {
+		log.Info("Removed stale sidecar return routes", "count", len(removed), "routes", removed)
 	}
 	return errors.Join(errs...)
 }
@@ -599,22 +630,16 @@ func staleSidecarReturnInfra(rows []uint32, live map[uint32]bool) []uint32 {
 }
 
 // staleSidecarReturnRoute reports whether r is a route this file installed for
-// an endpoint live no longer accounts for.
+// an endpoint live no longer accounts for. vrfTables holds the tables a VRF
+// device on the node is bound to.
 //
-// Every condition guards against deleting something else. A route is only
-// ever this file's when it sits in a table this file allocates from, or in a
-// host VRF table carrying sidecarReturnRouteProtocol, which marks the gateway
-// routes this file puts there and nothing else. A route with no destination,
-// or whose table holds an address live still wants, is left alone. In a host
-// VRF table only the marked route for the live address is kept, since the
-// table itself belongs to the VPC, not to this file.
-func staleSidecarReturnRoute(r netlink.Route, live map[uint32]netip.Addr) bool {
-	ownTable := r.Table >= sidecarReturnTableBase && r.Table <= sidecarReturnTableMax
-	hostTable := r.Table > 0 && isHostVRFTable(uint32(r.Table)) && r.Protocol == sidecarReturnRouteProtocol
-	if !ownTable && !hostTable {
-		return false
-	}
-	if r.Dst == nil {
+// Every condition guards against deleting something else; see
+// ownSidecarReturnRoute for which routes count as this file's. A route whose
+// table holds an address live still wants is left alone. In a host VRF table
+// only the marked route for the live address is kept, since the table itself
+// belongs to the VPC, not to this file.
+func staleSidecarReturnRoute(r netlink.Route, live map[uint32]netip.Addr, vrfTables map[uint32]bool) bool {
+	if !ownSidecarReturnRoute(r, vrfTables) {
 		return false
 	}
 	keep, wanted := live[uint32(r.Table)]
@@ -626,6 +651,52 @@ func staleSidecarReturnRoute(r netlink.Route, live map[uint32]netip.Addr) bool {
 		return false
 	}
 	return got.Unmap() != keep
+}
+
+// ownSidecarReturnRoute reports whether r is a return route this file
+// installed. vrfTables holds the tables a VRF device on the node is bound to.
+//
+// The table range alone does not decide it, because nothing outside this file
+// reserves the range. The kernel's own local and connected routes, and any
+// route another agent writes, can sit in it. So a route counts as this file's
+// when it carries sidecarReturnRouteProtocol, in this file's range or in a
+// host VRF table, or when it is a legacy route (see legacySidecarReturnRoute)
+// in this file's range.
+func ownSidecarReturnRoute(r netlink.Route, vrfTables map[uint32]bool) bool {
+	if r.Dst == nil || r.Table <= 0 {
+		return false
+	}
+	table := uint32(r.Table) //nolint:gosec // a kernel table ID, checked positive
+	ownRange := table >= sidecarReturnTableBase && table <= sidecarReturnTableMax
+	switch {
+	case r.Protocol == sidecarReturnRouteProtocol:
+		return ownRange || isHostVRFTable(table)
+	case ownRange:
+		return legacySidecarReturnRoute(r, vrfTables)
+	}
+	return false
+}
+
+// legacySidecarReturnRoute reports whether r has the exact shape of a return
+// route a release before v0.12.0 installed. Those releases set no protocol,
+// so the kernel reports their routes as proto boot. Installing replaces a live
+// endpoint's route with a marked one, but a route whose endpoint was withdrawn
+// before the upgrade keeps the old shape, and only this check removes it.
+//
+// Every such route was an IPv6 /128 unicast route out one device, with no
+// gateway, in a table no VRF is bound to. A table a VRF is bound to is someone
+// else's, since this file never created a VRF in its range.
+func legacySidecarReturnRoute(r netlink.Route, vrfTables map[uint32]bool) bool {
+	if r.Protocol != unix.RTPROT_BOOT || r.Type != unix.RTN_UNICAST {
+		return false
+	}
+	if r.LinkIndex <= 0 || r.Gw != nil || len(r.MultiPath) > 0 {
+		return false
+	}
+	if ones, bits := r.Dst.Mask.Size(); bits != 128 || ones != 128 {
+		return false
+	}
+	return !vrfTables[uint32(r.Table)] //nolint:gosec // a kernel table ID, checked positive
 }
 
 // sidecarGatewayEndpoints returns every gateway advertisement the ingress
