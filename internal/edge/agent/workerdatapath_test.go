@@ -227,11 +227,11 @@ func TestWorkerDatapathRefusal(t *testing.T) {
 	}
 }
 
-// claimStatus is a status of testLink's claim at gen with the given
-// conditions.
-func claimStatus(gen uint64, released bool, conds ...*workerv1alpha1.Condition) *workerv1alpha1.ClaimStatus {
+// claimStatus is a status of testLink's claim at generation 1, the one its
+// first Prepare sends, with the given conditions.
+func claimStatus(released bool, conds ...*workerv1alpha1.Condition) *workerv1alpha1.ClaimStatus {
 	return &workerv1alpha1.ClaimStatus{Key: &workerv1alpha1.ClaimKey{Node: node, Vpc: vpcA, AttachmentUid: uid1},
-		Generation: gen, ObservedGeneration: gen, Released: released, Conditions: conds}
+		Generation: 1, ObservedGeneration: 1, Released: released, Conditions: conds}
 }
 
 func condition(t string, ok bool, reason string) *workerv1alpha1.Condition {
@@ -258,15 +258,15 @@ func TestWorkerDatapathRevokedClaim(t *testing.T) {
 		if err := d.Prepare(testLink); err != nil {
 			t.Fatal(err)
 		}
-		d.record(claimStatus(1, false, programmed...))
+		d.record(claimStatus(false, programmed...))
 		if !d.isProgrammed(uid1) {
 			t.Fatal("the claim is not programmed before the revocation")
 		}
-		d.record(claimStatus(1, false, revoked,
+		d.record(claimStatus(false, revoked,
 			condition(workerv1alpha1.ConditionWithdrawing, true, workerv1alpha1.ReasonAuthorizationRevoked)))
 		if released {
 			delete(w.gen, uid1)
-			d.record(claimStatus(1, true, revoked,
+			d.record(claimStatus(true, revoked,
 				condition(workerv1alpha1.ConditionProgrammed, false, workerv1alpha1.ReasonReleased)))
 		}
 		w.takeCalls()
@@ -323,7 +323,7 @@ func TestWorkerDatapathClaimsNewAttachmentAfterRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(w.gen, uid1)
-	d.record(claimStatus(1, true,
+	d.record(claimStatus(true,
 		condition(workerv1alpha1.ConditionAdmitted, false, workerv1alpha1.ReasonAuthorizationRevoked)))
 	w.takeCalls()
 
@@ -346,7 +346,7 @@ func TestWorkerDatapathReclaimsReleasedClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(w.gen, uid1)
-	d.record(claimStatus(1, true,
+	d.record(claimStatus(true,
 		condition(workerv1alpha1.ConditionAdmitted, true, workerv1alpha1.ReasonAsExpected),
 		condition(workerv1alpha1.ConditionProgrammed, false, workerv1alpha1.ReasonReleased)))
 	w.takeCalls()
