@@ -348,6 +348,11 @@ func TestParseEgressGroupConfig(t *testing.T) {
 	}
 }
 
+const (
+	testNodeA = "node-a"
+	testNodeB = "node-b"
+)
+
 func TestParseEgressShardSIDsByNode(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -359,12 +364,12 @@ func TestParseEgressShardSIDsByNode(t *testing.T) {
 			name: "semicolons, newlines and blank entries",
 			raw:  " node-a = 2001:db8:a::, 2001:db8:b:: ;\nnode-b=2001:db8:b::,2001:db8:a::\n\n",
 			want: map[string]string{
-				"node-a": "2001:db8:a::,2001:db8:b::",
-				"node-b": "2001:db8:b::,2001:db8:a::",
+				testNodeA: "2001:db8:a::,2001:db8:b::",
+				testNodeB: "2001:db8:b::,2001:db8:a::",
 			},
 		},
 		{name: "empty", raw: "", want: map[string]string{}},
-		{name: "no equals", raw: "node-a", wantErr: "is not node=sid"},
+		{name: "no equals", raw: testNodeA, wantErr: "is not node=sid"},
 		{name: "empty node", raw: "=2001:db8:a::", wantErr: "is not node=sid"},
 		{name: "node twice", raw: "node-a=2001:db8:a::;node-a=2001:db8:b::", wantErr: `lists node "node-a" twice`},
 		{name: "no SIDs", raw: "node-a= , ", wantErr: `node "node-a" names no shard SIDs`},
@@ -402,15 +407,15 @@ func TestResolveEgressShardSIDs(t *testing.T) {
 		wantOwn bool
 		wantErr bool
 	}{
-		{name: "nothing set", node: "node-a"},
-		{name: "shared only", env: map[string]string{EnvCNIEgressShardSIDs: shared}, node: "node-a", want: shared},
+		{name: "nothing set", node: testNodeA},
+		{name: "shared only", env: map[string]string{EnvCNIEgressShardSIDs: shared}, node: testNodeA, want: shared},
 		{
 			name: "node entry replaces the shared list",
 			env: map[string]string{
 				EnvCNIEgressShardSIDs:       shared,
 				EnvCNIEgressShardSIDsByNode: "node-b=2001:db8:b::,2001:db8:a::",
 			},
-			node: "node-b", want: "2001:db8:b::,2001:db8:a::", wantOwn: true,
+			node: testNodeB, want: "2001:db8:b::,2001:db8:a::", wantOwn: true,
 		},
 		{
 			name: "node without an entry keeps the shared list",
@@ -418,17 +423,17 @@ func TestResolveEgressShardSIDs(t *testing.T) {
 				EnvCNIEgressShardSIDs:       shared,
 				EnvCNIEgressShardSIDsByNode: "node-b=2001:db8:b::,2001:db8:a::",
 			},
-			node: "node-a", want: shared,
+			node: testNodeA, want: shared,
 		},
 		{
 			name: "node entry without a shared list",
 			env:  map[string]string{EnvCNIEgressShardSIDsByNode: "node-a=2001:db8:a::"},
-			node: "node-a", want: "2001:db8:a::", wantOwn: true,
+			node: testNodeA, want: "2001:db8:a::", wantOwn: true,
 		},
 		{
 			name:    "malformed entry fails even for another node",
 			env:     map[string]string{EnvCNIEgressShardSIDs: shared, EnvCNIEgressShardSIDsByNode: "node-b=bogus"},
-			node:    "node-a",
+			node:    testNodeA,
 			wantErr: true,
 		},
 		{
