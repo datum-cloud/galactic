@@ -28,6 +28,9 @@ const (
 	gpEdgeHost   = "gedgeh0"
 	gpEdgeProv   = "gedgep0"
 	gpTable      = 88
+
+	gpAcceptDAD = "net/ipv6/conf/all/accept_dad"
+	gpClsact    = "clsact"
 )
 
 var (
@@ -75,7 +78,7 @@ func newGuestPrefixRig(t *testing.T) *guestPrefixRig {
 	}
 	t.Cleanup(func() { _ = g.n.Close() })
 	g.in(func() error {
-		for _, k := range []string{"net/ipv6/conf/all/accept_dad", "net/ipv6/conf/default/accept_dad"} {
+		for _, k := range []string{gpAcceptDAD, "net/ipv6/conf/default/accept_dad"} {
 			if err := os.WriteFile(filepath.Join("/proc/sys", k), []byte("0"), 0o644); err != nil {
 				return err
 			}
@@ -102,7 +105,7 @@ func newGuestPrefixRig(t *testing.T) *guestPrefixRig {
 		}
 		if err := netlink.QdiscAdd(&netlink.GenericQdisc{QdiscAttrs: netlink.QdiscAttrs{
 			LinkIndex: g.pairT.Attrs().Index, Handle: netlink.MakeHandle(0xffff, 0), Parent: netlink.HANDLE_CLSACT,
-		}, QdiscType: "clsact"}); err != nil {
+		}, QdiscType: gpClsact}); err != nil {
 			return err
 		}
 		if err := netlink.FilterAdd(&netlink.BpfFilter{
@@ -146,7 +149,8 @@ func (g *guestPrefixRig) putPrefix(table uint32, pfx netip.Prefix) {
 	g.t.Helper()
 	k := LocalLtGuestPrefixKey{Prefixlen: 32 + uint32(pfx.Bits()), TableId: table, //nolint:gosec // 0-128
 		Addr: pfx.Masked().Addr().As16()}
-	v := LocalLtGuestPrefixValue{LinkIfindex: uint32(g.edge.Attrs().Index), Nh: gpLinkAddr.As16()} //nolint:gosec // ifindex
+	edge := uint32(g.edge.Attrs().Index) //nolint:gosec // a kernel ifindex
+	v := LocalLtGuestPrefixValue{LinkIfindex: edge, Nh: gpLinkAddr.As16()}
 	if err := g.local.Maps.GuestPrefix.Put(k, v); err != nil {
 		g.t.Fatal(err)
 	}

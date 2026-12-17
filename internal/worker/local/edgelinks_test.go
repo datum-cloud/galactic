@@ -333,14 +333,15 @@ func TestEdgeLinkWithoutVRF(t *testing.T) {
 // plan refused is left out.
 func TestEdgeLinkWants(t *testing.T) {
 	withVRF(t, true)
+	const refused = "ge2"
 	h := newFakeEdgeHost(edgeLinkObs{Name: link0, Index: 10, UID: "a", Up: true},
-		edgeLinkObs{Name: "ge1", Index: 11, UID: "b", Up: true})
+		edgeLinkObs{Name: refused, Index: 11, UID: "b", Up: true})
 	h.gates[10] = addrA
 	// The second link's gate names another address: its claim is refused.
 	h.gates[11] = addrA
 	unmasked := netip.MustParsePrefix("2001:db8:300::1:0:0/96")
 	claims := []module.Claim{edgeClaim("a", link0, 1, addrA, pfxA, unmasked),
-		edgeClaim("b", "ge1", 1, addrB)}
+		edgeClaim("b", refused, 1, addrB)}
 	p, err := planEdge(h, testVPC, testTable, true, claims)
 	if err != nil {
 		t.Fatal(err)

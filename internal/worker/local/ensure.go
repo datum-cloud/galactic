@@ -242,7 +242,8 @@ func (p *pass) ensureEdgeLinks() error {
 		if l == nil || l.Attrs().MasterIndex != p.vrfIdx || uint32(l.Attrs().Index) != e.index { //nolint:gosec // ifindex
 			continue
 		}
-		lv := localprog.LocalLtLinkValue{TableId: p.table, PairIfindex: uint32(pr.tenant.Attrs().Index)} //nolint:gosec // ifindex
+		pairIdx := uint32(pr.tenant.Attrs().Index) //nolint:gosec // a kernel ifindex
+		lv := localprog.LocalLtLinkValue{TableId: p.table, PairIfindex: pairIdx}
 		copy(lv.PairSmac[:], pr.tenant.Attrs().HardwareAddr)
 		copy(lv.PairDmac[:], pr.nat.Attrs().HardwareAddr)
 		if err := putRow(p.objs.Maps.Link, e.index, lv, p.dry, "link row of "+name); err != nil {

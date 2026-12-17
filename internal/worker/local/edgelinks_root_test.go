@@ -317,7 +317,8 @@ func TestEdgeLinkTakesLocalShardRoot(t *testing.T) {
 			return err
 		})
 		st := r.edgeLocal(v.table, idx)
-		if !st.hasLink || st.link.TableId != v.table || st.link.PairIfindex != uint32(tenant.Attrs().Index) || //nolint:gosec // ifindex
+		pairIdx := uint32(tenant.Attrs().Index) //nolint:gosec // a kernel ifindex
+		if !st.hasLink || st.link.TableId != v.table || st.link.PairIfindex != pairIdx ||
 			!slices.Equal(st.link.PairSmac[:], tenant.Attrs().HardwareAddr) ||
 			!slices.Equal(st.link.PairDmac[:], nat.Attrs().HardwareAddr) {
 			t.Fatalf("%s: lt_link row of the edge link = %+v (%t), want table %d toward pair %d",
