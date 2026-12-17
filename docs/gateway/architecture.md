@@ -31,7 +31,7 @@ The router owns each backend's `ServiceVIPBinding` and reports `Bound` after pro
 
 ## Datapath
 
-The gateway parses supported TCP/UDP packets, looks up the VIP tuple and deterministic backend, encapsulates the original packet toward its SRv6 SID, and forwards through the selected uplink. A packet that is not a gateway VIP remains available to another dispatcher slot or the host stack. The gateway's own XDP path preserves the inner addresses; the backend TC-BPF program translates them to the selected backend and translates replies to the VIP.
+The gateway parses supported TCP/UDP packets, looks up the VIP tuple and deterministic backend, encapsulates the original packet toward its SRv6 SID, and forwards through the selected uplink. The outer header's flow label is a hash of the client's 5-tuple, so a fabric that hashes the label spreads one gateway's traffic to one backend node over parallel links; see [flow label](../cni/architecture.md#srv6-sid-encoding). A packet that is not a gateway VIP remains available to another dispatcher slot or the host stack. The gateway's own XDP path preserves the inner addresses; the backend TC-BPF program translates them to the selected backend and translates replies to the VIP.
 
 IPv4 VIPs use IPv6 backends. The backend sees the IPv4 client's synthesized IPv6 source in `64:ff9b::/96`, so its traffic policy must permit that form and its reply path must route IPv4 after translation. IPv6 extension headers, fragments and ICMP translation limitations are described in [configuration](configuration.md#what-an-ipv4-vip-needs). The public service API admits TCP and UDP only; other transport protocols are not implemented.
 
