@@ -6,6 +6,7 @@ package compile
 import (
 	"net/netip"
 	"reflect"
+	"strconv"
 
 	networkv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 )
@@ -100,8 +101,22 @@ func (c *compiler) validateRouter() bool {
 		}
 		c.families[family{af.AFI, af.SAFI}] = true
 	}
+	for _, fs := range r.Spec.FamilySettings {
+		if !c.families[family{fs.AFI, fs.SAFI}] {
+			c.problems.add(ReasonInvalid, obj, "spec.familySettings", "%s %s is not one of the router's families",
+				fs.AFI, fs.SAFI)
+		}
+		if fs.MaximumPaths != nil && *fs.MaximumPaths > frrMaxPaths {
+			c.problems.unsupported(obj, "spec.familySettings.maximumPaths",
+				"the pinned FRR installs at most "+strconv.Itoa(frrMaxPaths)+" paths")
+		}
+	}
 	return true
 }
+
+// frrMaxPaths is the pinned FRR build's multipath limit, which is also its
+// default maximum-paths.
+const frrMaxPaths = 64
 
 // validateParameters checks the class parameters' rendered strings.
 func (c *compiler) validateParameters() {
@@ -260,6 +275,39 @@ func (c *compiler) validatePeer(p *networkv1alpha1.BGPPeer) {
 			c.problems.add(ReasonInvalid, obj, fieldFamilySettings, "%s %s is not one of the peer's families",
 				f.afi, f.safi)
 		}
+	}
+	c.checkExtendedNextHop(obj, p, profile)
+}
+
+// checkExtendedNextHop refuses an IPv6 peer active in IPv4 unicast without
+// the extended next hop capability: its IPv4 routes would carry no usable
+// next hop over an IPv6-only link. It also refuses a peer-group member
+// turning off its group's capability, which needs a negated line this
+// renderer does not write.
+func (c *compiler) checkExtendedNextHop(
+	obj string, p *networkv1alpha1.BGPPeer, profile *networkv1alpha1.BGPPeerProfile,
+) {
+	const field = "spec.transport.extendedNextHop"
+	var own, group *bool
+	if p.Spec.Transport != nil {
+		own = p.Spec.Transport.ExtendedNextHop
+	}
+	if profile != nil && profile.Spec.Transport != nil {
+		group = profile.Spec.Transport.ExtendedNextHop
+	}
+	groupOn := group != nil && *group
+	if own != nil && !*own && groupOn {
+		c.problems.unsupported(obj, field, "a peer-group member cannot turn off its group's extended next hop capability")
+		return
+	}
+	enabled := groupOn || (own != nil && *own)
+	addr, err := netip.ParseAddr(p.Spec.Address)
+	if err != nil || addr.Unmap().Is4() || enabled {
+		return
+	}
+	if containsFamilyKey(peerFamilies(p, profile), family{networkv1alpha1.AFIIPv4, networkv1alpha1.SAFIUnicast}) {
+		c.problems.add(ReasonInvalid, obj, field,
+			"IPv6 peer %s activates ipv4 unicast without the extended next hop capability", addr)
 	}
 }
 

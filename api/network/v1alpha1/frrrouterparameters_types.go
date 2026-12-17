@@ -185,6 +185,14 @@ type FRRRouterParametersSpec struct {
 	// +optional
 	AllowMartianNexthop bool `json:"allowMartianNexthop,omitempty"`
 
+	// ASPathMultipathRelax lets equal-length AS paths learned from
+	// different neighbor ASNs share a multipath set, which an eBGP underlay
+	// giving each neighbor its own ASN needs for ECMP. It renders
+	// `bgp bestpath as-path multipath-relax`; the router's
+	// familySettings.maximumPaths sets how many paths a set may hold.
+	// +optional
+	ASPathMultipathRelax bool `json:"asPathMultipathRelax,omitempty"`
+
 	// EBGPRequiresPolicy is FRR's RFC 8212 behavior: an eBGP session with
 	// no policy in a direction exchanges no routes in it. Unset or true
 	// keeps FRR's default, which is on; false renders

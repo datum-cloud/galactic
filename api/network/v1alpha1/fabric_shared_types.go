@@ -62,6 +62,15 @@ type BGPPeerTransport struct {
 	// the BGP hold time. Unset runs no BFD session.
 	// +optional
 	BFDProfile *FRRObjectName `json:"bfdProfile,omitempty"`
+
+	// ExtendedNextHop advertises the extended next hop capability (RFC
+	// 8950), so a session over IPv6 can carry IPv4 unicast routes with IPv6
+	// next hops. A peer whose address is IPv6 needs it to activate IPv4
+	// unicast; without it the routes would carry no usable next hop on an
+	// IPv6-only link. A peer-group member cannot turn off its group's
+	// capability. Unset or false renders nothing.
+	// +optional
+	ExtendedNextHop *bool `json:"extendedNextHop,omitempty"`
 }
 
 // BGPPrefixLimitAction is what a session does once a family's received
