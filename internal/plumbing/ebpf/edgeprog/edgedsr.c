@@ -601,6 +601,46 @@ static EDGE_ALWAYS_INLINE __u32 flow_hash(const __u8 addr[16], __u8 affinity, __
 	return h;
 }
 
+// flow_label is the flow label of the outer header push_outer_header wraps a
+// client's packet in (RFC 6438). Without it every flow from this gateway to
+// one backend node shares one outer address pair and a zero label, and a
+// fabric hash sends all of it down one link.
+//
+// It hashes the whole 5-tuple with flow_hash's steps: FNV-1a over the
+// client's 16 address bytes, the VIP's 16, the protocol and both ports in wire
+// order, then the fmix32 finalizer. The low 20 bits are the label, and a zero
+// result, which means "no label" (RFC 6437), becomes 1. Unlike flow_hash, no
+// other node has to agree with it: a label only has to stay the same for one
+// flow from one gateway.
+static EDGE_ALWAYS_INLINE __u32 flow_label(const __u8 client[16], const struct vip_key *vk,
+					   __be16 sport)
+{
+	__u32 h = 2166136261u;
+	for (int i = 0; i < 16; i++) {
+		h ^= client[i];
+		h *= 16777619u;
+	}
+	for (int i = 0; i < 16; i++) {
+		h ^= vk->vip[i];
+		h *= 16777619u;
+	}
+	const __u8 *sp = (const __u8 *) &sport;
+	const __u8 *dp = (const __u8 *) &vk->port;
+	__u8 tail[5] = {vk->proto, sp[0], sp[1], dp[0], dp[1]};
+	for (int i = 0; i < 5; i++) {
+		h ^= tail[i];
+		h *= 16777619u;
+	}
+
+	h ^= h >> 16;
+	h *= 0x85ebca6bu;
+	h ^= h >> 13;
+	h *= 0xc2b2ae35u;
+	h ^= h >> 16;
+	h &= 0xFFFFF;
+	return h ? h : 1;
+}
+
 // map_v4 writes addr's IPv4-mapped IPv6 form (::ffff:a.b.c.d) into out, the
 // form every map here keys an IPv4 address by.
 static EDGE_ALWAYS_INLINE void map_v4(__u8 out[16], const __u8 addr[4])
@@ -742,8 +782,8 @@ static EDGE_ALWAYS_INLINE long resolve_fib4_and_write_eth(void *ctx, __u32 ifind
 
 static EDGE_ALWAYS_INLINE int push_outer_header(struct xdp_md *ctx, const __u8 src[16],
 						 const __u8 dst[16], __be16 outer_payload_len, __u8 nexthdr,
-						 struct vip_stats_value *stats, __u32 *egress_ifindex,
-						 __u16 *frag_mtu, int local)
+						 __u32 label, struct vip_stats_value *stats,
+						 __u32 *egress_ifindex, __u16 *frag_mtu, int local)
 {
 	struct edge_ethhdr orig_eth;
 	void *orig = (void *) (long) ctx->data;
@@ -773,9 +813,12 @@ static EDGE_ALWAYS_INLINE int push_outer_header(struct xdp_md *ctx, const __u8 s
 	// receiver downstream parses such a header as invalid IPv6 with version 0.
 	// usid_ingress's decap reads fields at fixed offsets and never checks the
 	// version, so this is invisible on that path, while any version-checking
-	// hop or receiver would reject every packet pushed.
-	__builtin_memset(outer->vtc_flow, 0, sizeof(outer->vtc_flow));
+	// hop or receiver would reject every packet pushed. The traffic class is
+	// 0, and the low 20 bits carry the flow's label (flow_label).
 	outer->vtc_flow[0] = 0x60;
+	outer->vtc_flow[1] = (__u8) ((label >> 16) & 0x0F);
+	outer->vtc_flow[2] = (__u8) (label >> 8);
+	outer->vtc_flow[3] = (__u8) label;
 	outer->payload_len = outer_payload_len;
 	outer->nexthdr = nexthdr;
 	outer->hop_limit = 64;
@@ -1031,13 +1074,15 @@ static EDGE_ALWAYS_INLINE int backend_is_local(const __u8 usid[16], const __u8 e
 // the client's address and source port, by pushing the outer header and
 // leaving over the interface its route selects. client is 16 bytes, an IPv4
 // address in its IPv4-mapped form, and is read before the push, which
-// invalidates every pointer into the packet. outer_payload_len is the inner
+// invalidates every pointer into the packet. vk is the key the rule was found
+// by, giving the protocol, VIP and destination port the flow label hashes
+// with client and sport. outer_payload_len is the inner
 // packet's whole length and nexthdr its family, as push_outer_header takes
 // them. It returns the verdict, or -1 with frag_mtu set when the route refused
 // the packet for size, for the caller to answer.
 static EDGE_ALWAYS_INLINE int lb_forward(struct xdp_md *ctx, struct vip_value *rule,
 					  struct vip_stats_value *stats, const __u8 client[16],
-					  __u8 proto, __be16 sport, __be16 outer_payload_len,
+					  const struct vip_key *vk, __be16 sport, __be16 outer_payload_len,
 					  __u8 nexthdr, __u16 *frag_mtu)
 {
 	if (rule->backend_count == 0) {
@@ -1052,7 +1097,7 @@ static EDGE_ALWAYS_INLINE int lb_forward(struct xdp_md *ctx, struct vip_value *r
 	// rejected as unbounded without help. The same barrier-then-clamp technique
 	// the backend index needs is applied here, as an explicit range clamp
 	// rather than a mask, since no bitmask bounds a prime.
-	__u32 slot = flow_hash(client, rule->affinity, proto, sport) % EDGE_MAGLEV_TABLE_SIZE;
+	__u32 slot = flow_hash(client, rule->affinity, vk->proto, sport) % EDGE_MAGLEV_TABLE_SIZE;
 	EDGE_BARRIER_VAR(slot);
 	if (slot >= EDGE_MAGLEV_TABLE_SIZE)
 		slot = EDGE_MAGLEV_TABLE_SIZE - 1;
@@ -1079,8 +1124,10 @@ static EDGE_ALWAYS_INLINE int lb_forward(struct xdp_md *ctx, struct vip_value *r
 	// backend, which replies to the client directly. A backend on this node is
 	// delivered through the kernel instead of the FIB (backend_is_local).
 	__u32 egress_ifindex = 0;
-	int pushed = push_outer_header(ctx, cfg->encap_src, b->usid, outer_payload_len, nexthdr, stats,
-				       &egress_ifindex, frag_mtu, backend_is_local(b->usid, cfg->encap_src));
+	__u32 label = flow_label(client, vk, sport);
+	int pushed = push_outer_header(ctx, cfg->encap_src, b->usid, outer_payload_len, nexthdr, label,
+				       stats, &egress_ifindex, frag_mtu,
+				       backend_is_local(b->usid, cfg->encap_src));
 	if (pushed == EDGE_PUSH_TO_KERNEL)
 		return XDP_PASS;
 	if (pushed != 0)
@@ -1194,7 +1241,7 @@ static EDGE_ALWAYS_INLINE int edge_lb_v6(struct xdp_md *ctx, struct edge_ethhdr 
 		__builtin_bswap16((__u16) sizeof(struct edge_ip6hdr) + __builtin_bswap16(ip6->payload_len));
 
 	__u16 frag_mtu = 0;
-	int verdict = lb_forward(ctx, rule, stats, ip6->saddr, vk.proto, ports->source, outer_payload_len,
+	int verdict = lb_forward(ctx, rule, stats, ip6->saddr, &vk, ports->source, outer_payload_len,
 				 EDGE_IPPROTO_IPV6, &frag_mtu);
 	if (verdict >= 0)
 		return verdict;
@@ -1285,7 +1332,7 @@ static EDGE_ALWAYS_INLINE int edge_lb_v4(struct xdp_md *ctx, struct edge_ethhdr 
 	}
 
 	__u16 frag_mtu = 0;
-	int verdict = lb_forward(ctx, rule, stats, client, vk.proto, sport, __builtin_bswap16((__u16) tot_len),
+	int verdict = lb_forward(ctx, rule, stats, client, &vk, sport, __builtin_bswap16((__u16) tot_len),
 				 EDGE_IPPROTO_IPIP, &frag_mtu);
 	if (verdict >= 0)
 		return verdict;

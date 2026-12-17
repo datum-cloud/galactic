@@ -60,6 +60,24 @@ Routing Header (SRH). A private service route puts Galactic's service tunnel
 header between the two, with Next Header 253; see
 [private service routes](../private-services/README.md).
 
+**Flow label.** The outer header carries a nonzero flow label taken from the
+inner flow (RFC 6438), and its traffic class is 0. Every packet between two
+nodes has the same outer addresses, and the outer Next Header has no ports, so
+the label is the only outer field that tells flows apart. `usid_egress` and the
+service tunnel use the low 20 bits of the kernel's flow-dissector hash of the
+inner packet: addresses, protocol and ports, or addresses and protocol when it
+has no ports. The skb's stored hash is cleared first, so a TCP socket's
+`sk_txhash`, which changes after a retransmission timeout, never moves a flow.
+`galactic-gateway` hashes the client's 5-tuple itself (`flow_label` in
+`edgedsr.c`). One flow keeps one label, so it is never reordered across links.
+
+Spreading node-to-node traffic over parallel links needs a hash that includes
+the flow label. Configure fabric switches and routers to hash the IPv6 flow
+label for ECMP and LAG member selection. Linux bonding can't do this: no
+`xmit_hash_policy` reads the flow label, and `layer3+4` sees only the two node
+addresses. `encap3+4` hashes the inner flow of Next Header 41 and 4, but not of
+the service tunnel (253).
+
 **Transit.** Fabric routers forward on the destination address with ordinary
 IPv6 longest-prefix match toward the node's locator. No router on the path
 reads, shifts or rewrites the SID.

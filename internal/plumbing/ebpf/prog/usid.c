@@ -168,6 +168,11 @@ static __s64 (*bpf_csum_diff)(__be32 *from, __u32 from_size, __be32 *to, __u32 t
 static long (*bpf_skb_change_tail)(struct __sk_buff *skb, __u32 len, __u64 flags) = (void *) BPF_FUNC_skb_change_tail;
 static long (*bpf_skb_change_head)(struct __sk_buff *skb, __u32 len, __u64 flags) = (void *) BPF_FUNC_skb_change_head;
 
+// outer_flow_label clears the skb's hash and recomputes it, so the outer
+// header's flow label comes from the inner packet; see outer_flow_label below.
+static void (*bpf_set_hash_invalid)(struct __sk_buff *skb) = (void *) BPF_FUNC_set_hash_invalid;
+static __u32 (*bpf_get_hash_recalc)(struct __sk_buff *skb) = (void *) BPF_FUNC_get_hash_recalc;
+
 // Two checksum flags reproduced as plain constants, for the same reason as the
 // TC verdict and address-family constants below: avoiding a second header
 // dependency.
@@ -337,6 +342,38 @@ struct usid_ip6hdr {
 	__u8 saddr[16];
 	__u8 daddr[16];
 } __attribute__((packed));
+
+// outer_flow_label returns the flow label for the outer header about to wrap
+// skb's packet, read before the header is pushed (RFC 6438). Without it every
+// flow between two nodes shares one outer address pair and a zero label, and
+// a fabric hash sends all of it down one link.
+//
+// The label is the low 20 bits of the kernel's flow-dissector hash of the
+// inner packet: its addresses, protocol and ports, or addresses and protocol
+// when it has no ports. The stored hash is cleared first. A pod socket's
+// packet otherwise carries sk_txhash, which TCP re-randomizes after a
+// retransmission timeout, and the label would move the flow to another path
+// mid-connection. The hash this leaves on the skb is the inner flow's, which
+// later picks the uplink's transmit queue.
+//
+// A zero label means "no label" (RFC 6437), so a hash whose low bits are zero
+// becomes 1.
+static USID_ALWAYS_INLINE __u32 outer_flow_label(struct __sk_buff *skb)
+{
+	bpf_set_hash_invalid(skb);
+	__u32 label = bpf_get_hash_recalc(skb) & 0xFFFFF;
+	return label ? label : 1;
+}
+
+// write_outer_vtc_flow writes version 6, traffic class 0 and label into an
+// outer header's first 4 bytes.
+static USID_ALWAYS_INLINE void write_outer_vtc_flow(__u8 vtc_flow[4], __u32 label)
+{
+	vtc_flow[0] = 0x60;
+	vtc_flow[1] = (__u8) ((label >> 16) & 0x0F);
+	vtc_flow[2] = (__u8) (label >> 8);
+	vtc_flow[3] = (__u8) label;
+}
 
 // struct usid_l4ports mirrors the first 4 bytes a TCP and a UDP header share,
 // the source and destination ports, which are the only L4 fields the rewrite
@@ -5976,6 +6013,7 @@ static USID_NOINLINE long service_remote_encap(struct __sk_buff *skb,
 	scratch->source_addr[8] = (__u8) ((scratch->source_addr[8] & 0xF0) | ((iv->argument >> 8) & 0x0F));
 	scratch->source_addr[9] = (__u8) iv->argument;
 
+	__u32 flow_label = outer_flow_label(skb);
 	__s32 grow = sizeof(struct usid_ip6hdr) + sizeof(struct service_tunnel_header);
 	if (bpf_skb_adjust_room(skb, grow, BPF_ADJ_ROOM_MAC, USID_BPF_F_ADJ_ROOM_ENCAP_L3_IPV6) &&
 	    bpf_skb_adjust_room(skb, grow, BPF_ADJ_ROOM_MAC, 0))
@@ -5988,7 +6026,7 @@ static USID_NOINLINE long service_remote_encap(struct __sk_buff *skb,
 	if ((void *) (tunnel + 1) > data_end)
 		return TC_ACT_SHOT;
 	__builtin_memset(outer, 0, sizeof(*outer));
-	outer->vtc_flow[0] = 0x60;
+	write_outer_vtc_flow(outer->vtc_flow, flow_label);
 	outer->payload_len = __builtin_bswap16((__u16) (skb->len - sizeof(*eth) - sizeof(*outer)));
 	outer->nexthdr = USID_IPPROTO_SERVICE;
 	outer->hop_limit = USID_EGRESS_HOP_LIMIT;
@@ -7481,6 +7519,7 @@ int usid_egress(struct __sk_buff *skb)
 	// on single-segment retransmissions. The kernel refuses the flag for a
 	// packet already marked encapsulated, which keeps the unmarked push.
 	__s32 outer_len = (__s32) sizeof(struct usid_ip6hdr);
+	__u32 flow_label = outer_flow_label(skb);
 
 	if (bpf_skb_adjust_room(skb, outer_len, BPF_ADJ_ROOM_MAC, USID_BPF_F_ADJ_ROOM_ENCAP_L3_IPV6) &&
 	    bpf_skb_adjust_room(skb, outer_len, BPF_ADJ_ROOM_MAC, 0)) {
@@ -7506,8 +7545,7 @@ int usid_egress(struct __sk_buff *skb)
 		return TC_ACT_SHOT;
 	}
 
-	__builtin_memset(outer->vtc_flow, 0, sizeof(outer->vtc_flow));
-	outer->vtc_flow[0] = 0x60; // version 6, traffic class/flow label left zero
+	write_outer_vtc_flow(outer->vtc_flow, flow_label);
 	// skb->len is now the full grown frame, Ethernet plus new outer header plus
 	// the original inner packet, so the payload length this header must carry
 	// is that minus the Ethernet and outer-header bytes just added.
