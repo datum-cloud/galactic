@@ -191,7 +191,9 @@ forward half, so it has exactly one branch, not two. Replies are
    UDP only). An IPv4 header is checked before anything is claimed: version
    4, a header of at least 20 bytes, a total length that covers it and fits
    the frame, and a whole TCP or UDP header inside that length; options are
-   skipped and carried unchanged. Not IP, unparseable, malformed, or not
+   skipped and carried unchanged. An ICMP error to a VIP address takes its
+   own path; see [ICMP errors about a reply](#icmp-errors-about-a-reply).
+   Not IP, unparseable, malformed, or not
    TCP/UDP — unclaimed: handed to
    the dispatcher's later slots, in practice the egress shard's, if the
    interface carries their role (see
@@ -285,6 +287,42 @@ validating either field) but would have caused any version- or
 length-validating intermediate hop or receiver to reject every packet this
 datapath ever pushed — found via live-kernel investigation, not
 `BPF_PROG_TEST_RUN`, and covered by regression tests in `edgedsr_test.go`.
+
+### ICMP errors about a reply
+
+A backend replies from the VIP, so an error a router sends about that reply,
+such as a Packet Too Big from a link narrower than the client's, is addressed
+to the VIP and arrives at a gateway. `edge_lb` sends it to the backend that
+owns the flow instead of the gateway node's kernel, which has no socket for
+it.
+
+It claims ICMPv6 Destination Unreachable, Packet Too Big and Time Exceeded,
+and ICMPv4 Destination Unreachable (any code, Fragmentation Needed included)
+and Time Exceeded that is not itself fragmented, when the destination is in
+`vip_addr_table`. Other ICMP, and errors to any other address, are unclaimed.
+
+1. **Read the quote.** The error carries no ports, so the flow comes from the
+   reply it quotes: an IPv6 header, or IPv4 with or without options, then TCP
+   or UDP. The quoted source must be the VIP. Its source port names the
+   listener, and its destination address and port are the client's.
+2. **Match** the listener in `vip_table` by protocol, quoted source port and
+   VIP, port ranges included. A quote too short to hold the ports is dropped
+   as `icmp_error_truncated`. One that is not TCP or UDP, isn't from the VIP,
+   or matches no listener is dropped as `icmp_error_no_listener`.
+3. **Rate limit.** The error spends a token from its own per-CPU bucket,
+   `icmp_fwd_rate_bucket`, at the same rate and burst as the errors the
+   gateway sends, so a flood of forged errors cannot starve those. A refusal
+   counts as `icmp_rate_limited`.
+   A forwarded error counts in the listener's `vip_stats_table` row.
+4. **Pick the backend** by hashing the client's address and port the way a
+   request is hashed, so the error reaches the backend the flow's requests
+   reach, statelessly and from any gateway node.
+5. **Push** the outer header and forward the error unmodified, as for a
+   request. An error the fabric refuses for size is dropped, and no error is
+   sent about it.
+
+The backend's node must still translate the error from the VIP to the
+backend's own address before the backend's stack can match it.
 
 ### Sharing the XDP hook (`xdpdispatch`)
 

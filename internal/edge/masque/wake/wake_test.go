@@ -79,46 +79,79 @@ func TestBroadcastWakesEveryWaiter(t *testing.T) {
 	receive(t, third, "the next Fire")
 }
 
+// TestLoopRunsOnWakeupRetryAndDeadline drives a Loop through a wakeup, a
+// failing pass and its retries, the retry that succeeds, and a deadline. Each
+// pass reads its outcome before it reports, and reports that outcome, so the
+// test knows which passes failed: a retry already under way when the test
+// clears the failure still fails, and the test skips it rather than counting
+// it as the one that succeeds.
 func TestLoopRunsOnWakeupRetryAndDeadline(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	tr := NewTrigger()
-	var passes atomic.Int32
 	var mu sync.Mutex
 	var fail error
 	var deadline time.Time
-	ran := make(chan struct{}, 100)
+	ran := make(chan error, 100)
 	go (&Loop{Trigger: tr, Backoff: Backoff{Min: 10 * time.Millisecond, Max: 20 * time.Millisecond},
 		Deadline: func() time.Time { mu.Lock(); defer mu.Unlock(); return deadline },
 		Pass: func(context.Context) error {
-			passes.Add(1)
-			ran <- struct{}{}
 			mu.Lock()
-			defer mu.Unlock()
-			return fail
+			err := fail
+			mu.Unlock()
+			ran <- err
+			return err
 		}}).Run(ctx)
-	receive(t, ran, "the first pass")
-	quiet(t, ran, "a pass with nothing to wake it")
+	outcome := func(what string) error {
+		t.Helper()
+		select {
+		case err := <-ran:
+			return err
+		case <-time.After(within):
+			t.Fatalf("timed out waiting for %s", what)
+			return nil
+		}
+	}
+	next := func(what string) {
+		t.Helper()
+		_ = outcome(what)
+	}
+	none := func(what string) {
+		t.Helper()
+		select {
+		case <-ran:
+			t.Fatalf("unexpected %s", what)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+
+	next("the first pass")
+	none("a pass with nothing to wake it")
 	tr.Fire()
-	receive(t, ran, "the pass for a wakeup")
+	next("the pass for a wakeup")
 	mu.Lock()
 	fail = errors.New("not yet")
 	mu.Unlock()
 	tr.Fire()
-	receive(t, ran, "the failing pass")
-	receive(t, ran, "the first retry")
-	receive(t, ran, "the second retry")
+	if outcome("the failing pass") == nil {
+		t.Fatal("the pass after the failure was set succeeded")
+	}
+	if outcome("the first retry") == nil {
+		t.Fatal("the first retry succeeded while the failure was set")
+	}
+	next("the second retry")
 	mu.Lock()
 	fail = nil
 	mu.Unlock()
-	receive(t, ran, "the retry that succeeds")
-	quiet(t, ran, "a retry after success")
+	for outcome("the retry that succeeds") != nil {
+	}
+	none("a retry after success")
 	mu.Lock()
 	deadline = time.Now().Add(30 * time.Millisecond)
 	mu.Unlock()
 	tr.Fire()
-	receive(t, ran, "the pass for the new deadline")
-	receive(t, ran, "the pass at the deadline")
+	next("the pass for the new deadline")
+	next("the pass at the deadline")
 }
 
 func testScheme(t *testing.T) *runtime.Scheme {
