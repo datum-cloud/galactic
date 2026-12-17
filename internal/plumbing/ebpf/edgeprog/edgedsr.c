@@ -1323,7 +1323,7 @@ static EDGE_ALWAYS_INLINE int edge_lb_icmp6_error(struct xdp_md *ctx, struct edg
 	}
 
 	__u16 frag_mtu = 0;
-	int verdict = lb_forward(ctx, rule, stats, q->daddr, vk.proto, qports->dest,
+	int verdict = lb_forward(ctx, rule, stats, q->daddr, &vk, qports->dest,
 				 __builtin_bswap16((__u16) (EDGE_IP6HDR_LEN + payload_len)), EDGE_IPPROTO_IPV6,
 				 &frag_mtu);
 	return verdict >= 0 ? verdict : XDP_DROP;
@@ -1406,7 +1406,7 @@ static EDGE_ALWAYS_INLINE int edge_lb_icmp4_error(struct xdp_md *ctx, struct edg
 	}
 
 	__u16 frag_mtu = 0;
-	int verdict = lb_forward(ctx, rule, stats, client, vk.proto, cport, __builtin_bswap16((__u16) tot_len),
+	int verdict = lb_forward(ctx, rule, stats, client, &vk, cport, __builtin_bswap16((__u16) tot_len),
 				 EDGE_IPPROTO_IPIP, &frag_mtu);
 	return verdict >= 0 ? verdict : XDP_DROP;
 }
