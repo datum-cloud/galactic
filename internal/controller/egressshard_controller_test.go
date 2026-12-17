@@ -726,6 +726,16 @@ func currentShardAdvertisement() *bgpv1alpha1.BGPAdvertisement {
 	return adv
 }
 
+// publishedEgressShard is newEgressShard(testNAT66NodeA) with the identity its
+// datapath programmed published in status, which is what
+// applyShardAdvertisement advertises.
+func publishedEgressShard() *bgpv1alpha1.EgressShard {
+	shard := newEgressShard(testNAT66NodeA)
+	shard.Status.ShardSID = shard.Spec.ShardSID
+	shard.Status.ShardAddressIPv6 = shard.Spec.ShardAddressIPv6
+	return shard
+}
+
 // countAdvertisementUpdates returns interceptor funcs that count Update calls
 // on BGPAdvertisements into *updates, and return onUpdate's error instead of
 // updating when onUpdate is set and returns one.
@@ -753,7 +763,7 @@ func countAdvertisementUpdates(updates *int,
 // conflict window with galactic-router's status writes open.
 func TestApplyShardAdvertisement_SkipsUpdateWhenSpecMatches(t *testing.T) {
 	scheme := nat66TestScheme(t)
-	shard := newEgressShard(testNAT66NodeA)
+	shard := publishedEgressShard()
 	var updates int
 	c := newIndexedClientBuilder(scheme).
 		WithObjects(shard, newTestNAT66Router(), currentShardAdvertisement()).
@@ -766,6 +776,11 @@ func TestApplyShardAdvertisement_SkipsUpdateWhenSpecMatches(t *testing.T) {
 	if updates != 0 {
 		t.Errorf("BGPAdvertisement updates = %d, want 0 when the spec already matches", updates)
 	}
+	got := &bgpv1alpha1.BGPAdvertisement{}
+	advKey := client.ObjectKey{Namespace: testNAT66Namespace, Name: shardAdvertisementName(testNAT66ShardName)}
+	if err := c.Get(context.Background(), advKey, got); err != nil {
+		t.Fatalf("get shard BGPAdvertisement: %v, want it kept", err)
+	}
 }
 
 // TestApplyShardAdvertisement_RetriesConflictAgainstLatest: when another
@@ -774,7 +789,7 @@ func TestApplyShardAdvertisement_SkipsUpdateWhenSpecMatches(t *testing.T) {
 // the other writer's change survives.
 func TestApplyShardAdvertisement_RetriesConflictAgainstLatest(t *testing.T) {
 	scheme := nat66TestScheme(t)
-	shard := newEgressShard(testNAT66NodeA)
+	shard := publishedEgressShard()
 	advKey := client.ObjectKey{Namespace: testNAT66Namespace, Name: shardAdvertisementName(testNAT66ShardName)}
 	const writerLabel = "test.datum.net/concurrent-writer"
 	var updates int
