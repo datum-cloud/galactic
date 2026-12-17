@@ -735,13 +735,14 @@ func TestWorkerReclaimsOrphanedVRF(t *testing.T) {
 	// Past the grace, Worker reclaims it.
 	e.clock.Advance(time.Hour)
 	e.eventually("Worker reclaimed the orphaned VRF", func() bool { return !present() })
-	e.idle()
-	e.w.mu.Lock()
-	_, tracked := e.w.scopes[vpc]
-	e.w.mu.Unlock()
-	if tracked {
-		t.Fatal("scope still tracked after Worker reclaimed its VRF")
-	}
+	// The VRF goes inside Reclaim, and Worker drops the scope only after
+	// Reclaim returns, while its queue already reads empty, so wait for it.
+	e.eventually("Worker dropped the reclaimed scope", func() bool {
+		e.w.mu.Lock()
+		defer e.w.mu.Unlock()
+		_, tracked := e.w.scopes[vpc]
+		return !tracked
+	})
 }
 
 // TestWorkerReclaimsVPCAfterLastAttachment is #1749's acceptance: the last
