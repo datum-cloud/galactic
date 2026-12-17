@@ -46,7 +46,8 @@ so there is no connection table to report. See
 - `galactic_edge_drops_total` reasons: `empty_backend_list`,
   `no_encap_config`, `fib_no_neigh`, `fib_unreachable`, `fib_frag_needed`,
   `fib_lookup_failed`, `adjust_head_failed`, `no_egress_ifindex`,
-  `redirect_failed`, `return_hop_limit`, `icmp_rate_limited`, plus
+  `redirect_failed`, `return_hop_limit`, `icmp_rate_limited`,
+  `ipv4_fragment`, `icmp_error_truncated`, `icmp_error_no_listener`, plus
   `unknown_<n>` for an index the binary has no name for.
 - `fib_no_neigh` counts only replies `edge_return` forwards and ICMP errors
   the gateway sends. A load-balanced packet whose next hop has no neighbor

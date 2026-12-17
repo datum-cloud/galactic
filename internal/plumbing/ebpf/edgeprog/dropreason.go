@@ -27,23 +27,31 @@ const (
 	DropReasonReturnHopLimit   uint32 = 9
 	DropReasonICMPRateLimited  uint32 = 10
 	DropReasonIPv4Fragment     uint32 = 11
-	DropReasonCount            uint32 = 12
+	// DropReasonICMPErrorTruncated is an ICMP error to a VIP whose quote is
+	// too short to carry the reply's ports.
+	DropReasonICMPErrorTruncated uint32 = 12
+	// DropReasonICMPErrorNoListener is an ICMP error to a VIP whose quote is
+	// not a TCP or UDP reply from that VIP to one of its listeners.
+	DropReasonICMPErrorNoListener uint32 = 13
+	DropReasonCount               uint32 = 14
 )
 
 // DropReasonNames maps each index to a short, stable, metrics-friendly name,
 // decoupling label values and any other external representation from the C
 // identifier spelling.
 var DropReasonNames = map[uint32]string{
-	DropReasonEmptyBackendList: "empty_backend_list",
-	DropReasonNoEncapConfig:    "no_encap_config",
-	DropReasonFibNoNeigh:       "fib_no_neigh",
-	DropReasonFibUnreachable:   "fib_unreachable",
-	DropReasonFibFragNeeded:    "fib_frag_needed",
-	DropReasonFibLookupFailed:  "fib_lookup_failed",
-	DropReasonAdjustHeadFailed: "adjust_head_failed",
-	DropReasonNoEgressIfindex:  "no_egress_ifindex",
-	DropReasonRedirectFailed:   "redirect_failed",
-	DropReasonReturnHopLimit:   "return_hop_limit",
-	DropReasonICMPRateLimited:  "icmp_rate_limited",
-	DropReasonIPv4Fragment:     "ipv4_fragment",
+	DropReasonEmptyBackendList:    "empty_backend_list",
+	DropReasonNoEncapConfig:       "no_encap_config",
+	DropReasonFibNoNeigh:          "fib_no_neigh",
+	DropReasonFibUnreachable:      "fib_unreachable",
+	DropReasonFibFragNeeded:       "fib_frag_needed",
+	DropReasonFibLookupFailed:     "fib_lookup_failed",
+	DropReasonAdjustHeadFailed:    "adjust_head_failed",
+	DropReasonNoEgressIfindex:     "no_egress_ifindex",
+	DropReasonRedirectFailed:      "redirect_failed",
+	DropReasonReturnHopLimit:      "return_hop_limit",
+	DropReasonICMPRateLimited:     "icmp_rate_limited",
+	DropReasonIPv4Fragment:        "ipv4_fragment",
+	DropReasonICMPErrorTruncated:  "icmp_error_truncated",
+	DropReasonICMPErrorNoListener: "icmp_error_no_listener",
 }

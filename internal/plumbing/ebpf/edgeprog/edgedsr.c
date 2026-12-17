@@ -66,6 +66,10 @@
 //     on, is answered with an ICMPv6 Packet Too Big, or for an IPv4 packet
 //     with Don't Fragment set an ICMPv4 Fragmentation Needed, to the client
 //     instead of vanishing; see send_too_big6 and send_frag_needed4.
+//  8. An ICMP error addressed to a VIP, from a router on the way to a client,
+//     is about a backend's reply and is sent unmodified to that backend, found
+//     from the reply the error quotes; see edge_lb_icmp6_error. Other ICMP is
+//     unclaimed, as in step 1.
 //
 // The verifier's bounds-narrowing behavior described at EDGE_BARRIER_VAR
 // applies to the backend-index lookup below, a plain byte read from a map
@@ -117,7 +121,14 @@ static long (*bpf_redirect)(__u32 ifindex, __u64 flags) = (void *) BPF_FUNC_redi
 #define EDGE_IPPROTO_UDP 17
 #define EDGE_IPPROTO_IPV6 41 // the pushed outer header's Next Header for an IPv6 packet
 #define EDGE_IPPROTO_ICMPV6 58
+#define EDGE_ICMPV6_DEST_UNREACH 1
 #define EDGE_ICMPV6_PACKET_TOO_BIG 2
+#define EDGE_ICMPV6_TIME_EXCEEDED 3
+#define EDGE_ICMP_TIME_EXCEEDED 11
+
+// EDGE_ICMP_HDR_LEN is an ICMP or ICMPv6 error's fixed header: type, code,
+// checksum and four bytes the type defines. The quoted packet follows it.
+#define EDGE_ICMP_HDR_LEN 8
 
 // EDGE_IP6HDR_LEN is the IPv6 fixed header size, and also exactly what
 // push_outer_header adds to every packet.
@@ -317,19 +328,21 @@ struct encap_config {
 // no connection table, no port allocation, and no return/decap branch to fail
 // in.
 enum edge_drop_reason {
-	DROP_REASON_EMPTY_BACKEND_LIST = 0,
-	DROP_REASON_NO_ENCAP_CONFIG    = 1,
-	DROP_REASON_FIB_NO_NEIGH       = 2,
-	DROP_REASON_FIB_UNREACHABLE    = 3,
-	DROP_REASON_FIB_FRAG_NEEDED    = 4,
-	DROP_REASON_FIB_LOOKUP_FAILED  = 5,
-	DROP_REASON_ADJUST_HEAD_FAILED = 6,
-	DROP_REASON_NO_EGRESS_IFINDEX  = 7,
-	DROP_REASON_REDIRECT_FAILED    = 8,
-	DROP_REASON_RETURN_HOP_LIMIT   = 9,
-	DROP_REASON_ICMP_RATE_LIMITED  = 10,
-	DROP_REASON_IPV4_FRAGMENT      = 11,
-	DROP_REASON_COUNT              = 12,
+	DROP_REASON_EMPTY_BACKEND_LIST     = 0,
+	DROP_REASON_NO_ENCAP_CONFIG        = 1,
+	DROP_REASON_FIB_NO_NEIGH           = 2,
+	DROP_REASON_FIB_UNREACHABLE        = 3,
+	DROP_REASON_FIB_FRAG_NEEDED        = 4,
+	DROP_REASON_FIB_LOOKUP_FAILED      = 5,
+	DROP_REASON_ADJUST_HEAD_FAILED     = 6,
+	DROP_REASON_NO_EGRESS_IFINDEX      = 7,
+	DROP_REASON_REDIRECT_FAILED        = 8,
+	DROP_REASON_RETURN_HOP_LIMIT       = 9,
+	DROP_REASON_ICMP_RATE_LIMITED      = 10,
+	DROP_REASON_IPV4_FRAGMENT          = 11,
+	DROP_REASON_ICMP_ERROR_TRUNCATED   = 12,
+	DROP_REASON_ICMP_ERROR_NO_LISTENER = 13,
+	DROP_REASON_COUNT                  = 14,
 };
 
 // ---------------------------------------------------------------------
@@ -460,6 +473,18 @@ struct {
 	__type(value, struct icmp_bucket);
 } icmp_rate_bucket SEC(".maps");
 
+// icmp_fwd_rate_bucket limits the ICMP errors edge_lb forwards to backends
+// (edge_lb_icmp6_error), with the same rate and burst as icmp_rate_bucket but
+// its own credit: anyone can send errors to a VIP, and a flood of them must
+// not starve the Packet Too Big this program sends to clients. Every refusal
+// is counted as icmp_rate_limited.
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct icmp_bucket);
+} icmp_fwd_rate_bucket SEC(".maps");
+
 // The node's XDP dispatcher (internal/plumbing/ebpf/xdpdispatch). edge_lb and
 // edge_return run from its gateway slots, and a packet either does not claim
 // goes on to the later slots, in practice the egress translation shard, which
@@ -496,13 +521,14 @@ static EDGE_ALWAYS_INLINE void count_claimed_drop(__u32 reason, struct vip_stats
 		__sync_fetch_and_add(&stats->dropped_packets, 1);
 }
 
-// take_icmp_token reports whether this CPU's bucket can pay for one more
-// message, and spends it if so. A clock reading behind last_ns earns nothing
-// rather than underflowing into a full bucket.
-static EDGE_ALWAYS_INLINE int take_icmp_token(void)
+// take_token reports whether this CPU's bucket in map, icmp_rate_bucket or
+// icmp_fwd_rate_bucket, can pay for one more message, and spends it if so. A
+// clock reading behind last_ns earns nothing rather than underflowing into a
+// full bucket.
+static EDGE_ALWAYS_INLINE int take_token(void *map)
 {
 	__u32 key = 0;
-	struct icmp_bucket *b = bpf_map_lookup_elem(&icmp_rate_bucket, &key);
+	struct icmp_bucket *b = bpf_map_lookup_elem(map, &key);
 	if (!b)
 		return 0;
 
@@ -519,6 +545,11 @@ static EDGE_ALWAYS_INLINE int take_icmp_token(void)
 	}
 	b->credit_ns = credit - EDGE_ICMP_COST_NS;
 	return 1;
+}
+
+static EDGE_ALWAYS_INLINE int take_icmp_token(void)
+{
+	return take_token(&icmp_rate_bucket);
 }
 
 // csum_fold_add folds a bpf_csum_diff result into a ones'-complement checksum.
@@ -856,8 +887,8 @@ static EDGE_ALWAYS_INLINE int leave_via(struct xdp_md *ctx, __u32 egress_ifindex
 //
 // The packet itself is already counted as a fib_frag_needed drop against the
 // VIP, so nothing here counts against the VIP's dropped_packets again; a
-// failure only moves its reason bucket. edge_lb claims only TCP and UDP, so
-// this never answers an ICMP error with another.
+// failure only moves its reason bucket. It answers only TCP and UDP: an ICMP
+// error edge_lb claims is forwarded or dropped, never answered with another.
 static EDGE_ALWAYS_INLINE int send_too_big6(struct xdp_md *ctx, __u32 mtu)
 {
 	void *data = (void *) (long) ctx->data;
@@ -1145,6 +1176,194 @@ static EDGE_ALWAYS_INLINE void return_stats_key(struct vip_key *key, const __u8 
 		key->port = 0;
 }
 
+static EDGE_ALWAYS_INLINE int addr16_eq(const __u8 a[16], const __u8 b[16])
+{
+	__u64 a0, a1, b0, b1;
+	__builtin_memcpy(&a0, a, 8);
+	__builtin_memcpy(&a1, &a[8], 8);
+	__builtin_memcpy(&b0, b, 8);
+	__builtin_memcpy(&b1, &b[8], 8);
+	return a0 == b0 && a1 == b1;
+}
+
+static EDGE_ALWAYS_INLINE int addr4_eq(const __u8 a[4], const __u8 b[4])
+{
+	__u32 x, y;
+	__builtin_memcpy(&x, a, 4);
+	__builtin_memcpy(&y, b, 4);
+	return x == y;
+}
+
+// Forwarding ICMP errors to the backend.
+//
+// With direct server return a backend replies from the VIP, so an error about
+// that reply, from a router on the way to the client, is addressed to the VIP
+// and arrives here rather than at the backend. This node's kernel has no
+// socket for the flow and discards it; the backend never hears, so a smaller
+// path MTU mid-path stalls the connection after its handshake.
+//
+// edge_lb_icmp6_error and edge_lb_icmp4_error claim Destination Unreachable,
+// Packet Too Big (IPv6) and Time Exceeded addressed to an address with
+// listeners, and send the error, unmodified, to the backend that owns the
+// flow. The error's own header carries no ports, so the flow comes from the
+// quote: a reply from the VIP, so the quoted source port names the listener
+// and the quoted destination is the client, the address and port a request
+// hashes on. Hashing those the way edge_lb hashes a request picks the same
+// backend, statelessly and on any gateway node.
+//
+// Once the destination is a VIP address the error is claimed: a quote too short
+// to carry the ports counts as icmp_error_truncated, and one that is not a TCP
+// or UDP reply from that VIP to one of its listeners as icmp_error_no_listener.
+// Neither has a listener to count against. A forwarded error counts in the
+// listener's vip_stats, spends a token from icmp_fwd_rate_bucket, and is
+// dropped rather than answered if the fabric refuses it for size: no error is
+// ever sent about an error.
+//
+// An error to a VIP that matches no listener used to reach this node's kernel
+// and is now dropped. The kernel holds no socket for a VIP flow; such an error
+// could only be about something the kernel itself sent from the VIP, such as an
+// echo reply, and dropping it costs only the path MTU the kernel would have
+// cached for that.
+static EDGE_ALWAYS_INLINE int edge_lb_icmp6_error(struct xdp_md *ctx, struct edge_ethhdr *eth,
+						  struct edge_ip6hdr *ip6, void *data_end, int owned)
+{
+	__u8 *icmp = (void *) (ip6 + 1);
+	if ((void *) (icmp + 1) > data_end)
+		return pass_unclaimed_lb(ctx);
+	__u8 type = icmp[0];
+	if (type != EDGE_ICMPV6_DEST_UNREACH && type != EDGE_ICMPV6_PACKET_TOO_BIG &&
+	    type != EDGE_ICMPV6_TIME_EXCEEDED)
+		return pass_unclaimed_lb(ctx);
+	if (is_v4_mapped(ip6->daddr))
+		return pass_unclaimed_lb(ctx);
+	struct vip_addr_key ak;
+	__builtin_memcpy(ak.vip, ip6->daddr, 16);
+	if (!bpf_map_lookup_elem(&vip_addr_table, &ak))
+		return pass_unclaimed_lb(ctx);
+	if (owned == 2)
+		return XDP_DROP;
+
+	__u32 payload_len = __builtin_bswap16(ip6->payload_len);
+	struct edge_ip6hdr *q = (void *) (icmp + EDGE_ICMP_HDR_LEN);
+	struct edge_l4ports *qports = (void *) (q + 1);
+	if ((void *) (qports + 1) > data_end ||
+	    payload_len < EDGE_ICMP_HDR_LEN + EDGE_IP6HDR_LEN + sizeof(*qports)) {
+		count_drop(DROP_REASON_ICMP_ERROR_TRUNCATED);
+		return XDP_DROP;
+	}
+	if ((q->nexthdr != EDGE_IPPROTO_TCP && q->nexthdr != EDGE_IPPROTO_UDP) ||
+	    !addr16_eq(q->saddr, ip6->daddr) || is_v4_mapped(q->daddr)) {
+		count_drop(DROP_REASON_ICMP_ERROR_NO_LISTENER);
+		return XDP_DROP;
+	}
+
+	struct vip_key vk;
+	__builtin_memset(&vk, 0, sizeof(vk));
+	vk.proto = q->nexthdr;
+	vk.port = qports->source;
+	__builtin_memcpy(vk.vip, ip6->daddr, 16);
+	struct vip_value *rule = lookup_vip_rule(&vk);
+	if (!rule) {
+		count_drop(DROP_REASON_ICMP_ERROR_NO_LISTENER);
+		return XDP_DROP;
+	}
+
+	struct vip_stats_value *stats = stats_row(&vip_stats_table, &vk);
+	count_match(stats, (__u64) ((char *) data_end - (char *) eth));
+	if (!take_token(&icmp_fwd_rate_bucket)) {
+		count_claimed_drop(DROP_REASON_ICMP_RATE_LIMITED, stats);
+		return XDP_DROP;
+	}
+
+	__u16 frag_mtu = 0;
+	int verdict = lb_forward(ctx, rule, stats, q->daddr, vk.proto, qports->dest,
+				 __builtin_bswap16((__u16) (EDGE_IP6HDR_LEN + payload_len)), EDGE_IPPROTO_IPV6,
+				 &frag_mtu);
+	return verdict >= 0 ? verdict : XDP_DROP;
+}
+
+// edge_lb_icmp4_error is edge_lb_icmp6_error for IPv4: Destination Unreachable,
+// any code, Fragmentation Needed included, and Time Exceeded. The caller has
+// validated the outer header as edge_lb_v4 does; hlen and tot_len are its. A
+// fragmented error is not claimed, as no fragment to a VIP is forwarded. The
+// quoted header may carry options, and only a first or unfragmented quote
+// carries ports. Padding past tot_len is trimmed before the outer header goes
+// on, as edge_lb_v4 does.
+static EDGE_ALWAYS_INLINE int edge_lb_icmp4_error(struct xdp_md *ctx, struct edge_ethhdr *eth,
+						  struct edge_iphdr *ip4, __u32 hlen, __u32 tot_len,
+						  void *data_end)
+{
+	if (__builtin_bswap16(ip4->frag_off) & EDGE_IP_FRAGMENT)
+		return pass_unclaimed_lb(ctx);
+	__u8 *icmp = (__u8 *) ip4 + hlen;
+	if ((void *) (icmp + 1) > data_end || hlen + EDGE_ICMP_HDR_LEN > tot_len)
+		return pass_unclaimed_lb(ctx);
+	__u8 type = icmp[0];
+	if (type != EDGE_ICMP_DEST_UNREACH && type != EDGE_ICMP_TIME_EXCEEDED)
+		return pass_unclaimed_lb(ctx);
+
+	struct vip_addr_key ak;
+	map_v4(ak.vip, ip4->daddr);
+	if (!bpf_map_lookup_elem(&vip_addr_table, &ak))
+		return pass_unclaimed_lb(ctx);
+
+	struct edge_iphdr *q = (void *) (icmp + EDGE_ICMP_HDR_LEN);
+	if ((void *) (q + 1) > data_end || hlen + EDGE_ICMP_HDR_LEN + EDGE_IP4HDR_LEN > tot_len) {
+		count_drop(DROP_REASON_ICMP_ERROR_TRUNCATED);
+		return XDP_DROP;
+	}
+	__u32 qhlen = (q->ver_ihl & 0x0f) << 2;
+	if ((q->ver_ihl >> 4) != 4 || qhlen < EDGE_IP4HDR_LEN ||
+	    (q->protocol != EDGE_IPPROTO_TCP && q->protocol != EDGE_IPPROTO_UDP) ||
+	    (__builtin_bswap16(q->frag_off) & EDGE_IP_OFFSET) || !addr4_eq(q->saddr, ip4->daddr)) {
+		count_drop(DROP_REASON_ICMP_ERROR_NO_LISTENER);
+		return XDP_DROP;
+	}
+	struct edge_l4ports *qports = (void *) ((__u8 *) q + qhlen);
+	if ((void *) (qports + 1) > data_end ||
+	    hlen + EDGE_ICMP_HDR_LEN + qhlen + sizeof(*qports) > tot_len) {
+		count_drop(DROP_REASON_ICMP_ERROR_TRUNCATED);
+		return XDP_DROP;
+	}
+
+	struct vip_key vk;
+	__builtin_memset(&vk, 0, sizeof(vk));
+	vk.proto = q->protocol;
+	vk.port = qports->source;
+	__builtin_memcpy(vk.vip, ak.vip, 16);
+	struct vip_value *rule = lookup_vip_rule(&vk);
+	if (!rule) {
+		count_drop(DROP_REASON_ICMP_ERROR_NO_LISTENER);
+		return XDP_DROP;
+	}
+
+	struct vip_stats_value *stats = stats_row(&vip_stats_table, &vk);
+	count_match(stats, (__u64) ((char *) data_end - (char *) eth));
+	if (!take_token(&icmp_fwd_rate_bucket)) {
+		count_claimed_drop(DROP_REASON_ICMP_RATE_LIMITED, stats);
+		return XDP_DROP;
+	}
+
+	// Everything the forward needs is copied out before the trim, which
+	// invalidates every pointer into the packet.
+	__u8 client[16];
+	map_v4(client, q->daddr);
+	__be16 cport = qports->dest;
+
+	__u32 frame_l3 = (__u32) ((long) data_end - (long) ip4);
+	if (frame_l3 > tot_len) {
+		if (bpf_xdp_adjust_tail(ctx, -(int) (frame_l3 - tot_len)) != 0) {
+			count_claimed_drop(DROP_REASON_ADJUST_HEAD_FAILED, stats);
+			return XDP_DROP;
+		}
+	}
+
+	__u16 frag_mtu = 0;
+	int verdict = lb_forward(ctx, rule, stats, client, vk.proto, cport, __builtin_bswap16((__u16) tot_len),
+				 EDGE_IPPROTO_IPIP, &frag_mtu);
+	return verdict >= 0 ? verdict : XDP_DROP;
+}
+
 static EDGE_ALWAYS_INLINE int edge_lb_v6(struct xdp_md *ctx, struct edge_ethhdr *eth, void *data_end)
 {
 	struct edge_ip6hdr *ip6 = (void *) (eth + 1);
@@ -1152,8 +1371,10 @@ static EDGE_ALWAYS_INLINE int edge_lb_v6(struct xdp_md *ctx, struct edge_ethhdr 
 		return pass_unclaimed_lb(ctx);
 
 	int owned = vip_owned(ip6->daddr);
+	if (ip6->nexthdr == EDGE_IPPROTO_ICMPV6)
+		return edge_lb_icmp6_error(ctx, eth, ip6, data_end, owned);
 	if (ip6->nexthdr != EDGE_IPPROTO_TCP && ip6->nexthdr != EDGE_IPPROTO_UDP) {
-		if (owned && ip6->nexthdr != 58)
+		if (owned)
 			return XDP_DROP;
 		return pass_unclaimed_lb(ctx);
 	}
@@ -1235,6 +1456,8 @@ static EDGE_ALWAYS_INLINE int edge_lb_v4(struct xdp_md *ctx, struct edge_ethhdr 
 		return pass_unclaimed_lb(ctx);
 
 	__u8 proto = ip4->protocol;
+	if (proto == EDGE_IPPROTO_ICMP)
+		return edge_lb_icmp4_error(ctx, eth, ip4, hlen, tot_len, data_end);
 	if (proto != EDGE_IPPROTO_TCP && proto != EDGE_IPPROTO_UDP)
 		return pass_unclaimed_lb(ctx);
 

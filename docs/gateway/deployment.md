@@ -523,7 +523,11 @@ Relevant series: `galactic_edge_rule_packets_total`,
 by `reason`; `ipv4_fragment` counts IPv4 fragments addressed to a VIP, which
 are dropped because a later fragment has no ports to pick a backend by;
 the drop applies to any TCP or UDP port on a VIP address, and it is not
-counted in a VIP's own dropped packets because the port is unknown),
+counted in a VIP's own dropped packets because the port is unknown;
+`icmp_error_truncated` and `icmp_error_no_listener` count ICMP errors to a
+VIP address that the gateway cannot send to a backend, because the quoted
+reply is too short to carry its ports or matches no listener; see
+[ICMP errors about a reply](packet-paths.md#icmp-errors-about-a-reply)),
 `galactic_edge_neigh_fallbacks_total` (load-balanced packets handed to the
 kernel because the next hop toward the backend had no neighbor entry, for it
 to resolve the neighbor and forward them; not counted as drops),
