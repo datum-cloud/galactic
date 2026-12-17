@@ -77,7 +77,9 @@ type vrfRouteKey struct {
 //
 // A route several originators advertise is installed toward all of their SIDs,
 // as an ECMP group in the datapath. One installed without every SID, because
-// some did not resolve yet, stays pending until all of them do. A route with
+// some did not resolve yet, stays pending until all of them do, but is not
+// counted in routeInstallFailing, since it forwards over the SIDs that
+// resolved. A route none of whose SIDs installed is counted. A route with
 // several SIDs is also reinstalled on every retry pass, so its paths follow
 // next-hop changes in the main table: galactic-cni's neighbor refresh leaves
 // ECMP groups to this runtime.
@@ -92,13 +94,18 @@ type vrfRoutes struct {
 	// pending maps each route whose last install failed, or left out a
 	// gateway, to its gateways.
 	pending map[vrfRouteKey][]net.IP
+	// partial holds the keys of pending whose route is installed toward some
+	// of its gateways. They are retried but not reported as failing, because
+	// they forward.
+	partial map[vrfRouteKey]struct{}
 	// multi maps each route installed toward more than one gateway to its
 	// gateways.
 	multi map[vrfRouteKey][]net.IP
 	// origins holds every live originator's gateway for each route.
 	origins routeOrigins[vrfRouteKey]
 
-	// report, when non-nil, is given len(pending) after every change.
+	// report, when non-nil, is given the number of pending routes that are not
+	// partial installs after every change.
 	report func(int)
 
 	// retry and debounce default to vrfRouteRetry and vrfRouteDebounce, and
@@ -110,6 +117,7 @@ type vrfRoutes struct {
 func newVRFRoutes(report func(int)) *vrfRoutes {
 	return &vrfRoutes{
 		pending:  make(map[vrfRouteKey][]net.IP),
+		partial:  make(map[vrfRouteKey]struct{}),
 		multi:    make(map[vrfRouteKey][]net.IP),
 		origins:  newRouteOrigins[vrfRouteKey](),
 		report:   report,
@@ -140,8 +148,12 @@ func (v *vrfRoutes) withdraw(key vrfRouteKey, origin string) error {
 	}
 	delete(v.multi, key)
 	if _, ok := v.pending[key]; ok {
+		failing := v.failingLocked()
 		delete(v.pending, key)
-		v.reportLocked()
+		delete(v.partial, key)
+		if v.failingLocked() != failing {
+			v.reportLocked()
+		}
 	}
 	return vrfRouteDel(prefixToIPNet(key.prefix), key.tableID)
 }
@@ -157,14 +169,14 @@ func (v *vrfRoutes) forgetTable(tableID uint32) {
 			delete(v.multi, key)
 		}
 	}
-	changed := false
+	failing := v.failingLocked()
 	for key := range v.pending {
 		if key.tableID == tableID {
 			delete(v.pending, key)
-			changed = true
+			delete(v.partial, key)
 		}
 	}
-	if changed {
+	if v.failingLocked() != failing {
 		v.reportLocked()
 	}
 }
@@ -172,6 +184,7 @@ func (v *vrfRoutes) forgetTable(tableID uint32) {
 // installLocked logs the start and end of a failure rather than every attempt.
 func (v *vrfRoutes) installLocked(key vrfRouteKey, gws []net.IP) {
 	_, wasFailing := v.pending[key]
+	failing := v.failingLocked()
 	err := vrfRouteAdd(prefixToIPNet(key.prefix), gws, key.tableID)
 	partial := errors.Is(err, egressroutemap.ErrECMPPathsUnresolved)
 	if len(gws) > 1 && (err == nil || partial) {
@@ -188,22 +201,36 @@ func (v *vrfRoutes) installLocked(key vrfRouteKey, gws []net.IP) {
 			slog.Warn(msg, "prefix", key.prefix, "gateways", gws, "table", key.tableID, "err", err)
 		}
 		v.pending[key] = gws
-		if !wasFailing {
+		if partial {
+			v.partial[key] = struct{}{}
+		} else {
+			delete(v.partial, key)
+		}
+		if v.failingLocked() != failing {
 			v.reportLocked()
 		}
 		return
 	}
 	if wasFailing {
 		delete(v.pending, key)
-		v.reportLocked()
+		delete(v.partial, key)
+		if v.failingLocked() != failing {
+			v.reportLocked()
+		}
 		slog.Info("vrfRoutes: route installed after earlier failures",
 			"prefix", key.prefix, "gateways", gws, "table", key.tableID)
 	}
 }
 
+// failingLocked counts the pending routes that forward nothing: every pending
+// route except the partial installs.
+func (v *vrfRoutes) failingLocked() int {
+	return len(v.pending) - len(v.partial)
+}
+
 func (v *vrfRoutes) reportLocked() {
 	if v.report != nil {
-		v.report(len(v.pending))
+		v.report(v.failingLocked())
 	}
 }
 

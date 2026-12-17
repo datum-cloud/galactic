@@ -199,7 +199,8 @@ func TestProcessEVPNPath_VRFRouteUsesEveryOriginator(t *testing.T) {
 
 // TestVRFRoutes_PartialInstallRetriesMissingGateway checks a route installed
 // without one originator's SID, because it did not resolve yet, stays pending
-// and gains that SID once it resolves.
+// and gains that SID once it resolves, and is not counted as failing while it
+// forwards. A route no SID of which resolves is counted.
 func TestVRFRoutes_PartialInstallRetriesMissingGateway(t *testing.T) {
 	f := newFakeEgressTable(t)
 	a, b := addrToNetIP(sidA), addrToNetIP(sidB)
@@ -212,8 +213,8 @@ func TestVRFRoutes_PartialInstallRetriesMissingGateway(t *testing.T) {
 	if gw, _ := f.entry(tenantRoute); gw != a.String() {
 		t.Fatalf("route gateways = %q, want only the resolved %s", gw, a)
 	}
-	if failing != 1 {
-		t.Errorf("failing = %d, want 1 while a gateway is missing", failing)
+	if failing != 0 {
+		t.Errorf("failing = %d, want 0 while a gateway is missing but the route forwards", failing)
 	}
 
 	f.setUsable(b)
@@ -223,6 +224,13 @@ func TestVRFRoutes_PartialInstallRetriesMissingGateway(t *testing.T) {
 	}
 	if failing != 0 {
 		t.Errorf("failing = %d after every gateway installed, want 0", failing)
+	}
+
+	// A route none of whose SIDs resolves forwards nothing and counts.
+	dead := vrfRouteKey{tableID: tenantRoute.tableID, prefix: netip.MustParsePrefix("2001:db8:300::/64")}
+	v.install(dead, "rd-c", addrToNetIP(netip.MustParseAddr("fc00:0:c:42::")))
+	if failing != 1 {
+		t.Errorf("failing = %d with an unresolvable route, want 1", failing)
 	}
 }
 
