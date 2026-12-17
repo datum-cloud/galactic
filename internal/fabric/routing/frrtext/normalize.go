@@ -208,6 +208,9 @@ func hidden(line string) bool {
 	case line == "bgp ebgp-requires-policy":
 		// On by default in the traditional profile.
 		return true
+	case line == "maximum-paths 64":
+		// The pinned build's multipath limit, which is also its default.
+		return true
 	case len(f) >= 3 && len(f) <= 4 && f[0] == kwNeighbor && f[2] == "send-community":
 		return true
 	case line == "detect-multiplier 3", line == "receive-interval 300", line == "transmit-interval 300":

@@ -502,6 +502,15 @@ spec:
                               maximum: 255
                               minimum: 1
                               type: integer
+                            extendedNextHop:
+                              description: |-
+                                ExtendedNextHop advertises the extended next hop capability (RFC
+                                8950), so a session over IPv6 can carry IPv4 unicast routes with IPv6
+                                next hops. A peer whose address is IPv6 needs it to activate IPv4
+                                unicast; without it the routes would carry no usable next hop on an
+                                IPv6-only link. A peer-group member cannot turn off its group's
+                                capability. Unset or false renders nothing.
+                              type: boolean
                           type: object
                       type: object
                     transport:
@@ -931,6 +940,15 @@ spec:
                               maximum: 255
                               minimum: 1
                               type: integer
+                            extendedNextHop:
+                              description: |-
+                                ExtendedNextHop advertises the extended next hop capability (RFC
+                                8950), so a session over IPv6 can carry IPv4 unicast routes with IPv6
+                                next hops. A peer whose address is IPv6 needs it to activate IPv4
+                                unicast; without it the routes would carry no usable next hop on an
+                                IPv6-only link. A peer-group member cannot turn off its group's
+                                capability. Unset or false renders nothing.
+                              type: boolean
                           type: object
                       type: object
                     transports:
@@ -1200,6 +1218,15 @@ spec:
                               maximum: 255
                               minimum: 1
                               type: integer
+                            extendedNextHop:
+                              description: |-
+                                ExtendedNextHop advertises the extended next hop capability (RFC
+                                8950), so a session over IPv6 can carry IPv4 unicast routes with IPv6
+                                next hops. A peer whose address is IPv6 needs it to activate IPv4
+                                unicast; without it the routes would carry no usable next hop on an
+                                IPv6-only link. A peer-group member cannot turn off its group's
+                                capability. Unset or false renders nothing.
+                              type: boolean
                           type: object
                       type: object
                     clientSelector:
@@ -1499,6 +1526,15 @@ spec:
                               maximum: 255
                               minimum: 1
                               type: integer
+                            extendedNextHop:
+                              description: |-
+                                ExtendedNextHop advertises the extended next hop capability (RFC
+                                8950), so a session over IPv6 can carry IPv4 unicast routes with IPv6
+                                next hops. A peer whose address is IPv6 needs it to activate IPv4
+                                unicast; without it the routes would carry no usable next hop on an
+                                IPv6-only link. A peer-group member cannot turn off its group's
+                                capability. Unset or false renders nothing.
+                              type: boolean
                           type: object
                       type: object
                     reflectorSelector:

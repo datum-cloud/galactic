@@ -317,6 +317,8 @@ func (p *parser) bgpLine(f []string, line string) error {
 		p.params.EBGPRequiresPolicy = ptr.To(true)
 	case line == "bgp allow-martian-nexthop":
 		p.params.AllowMartianNexthop = true
+	case line == "bgp bestpath as-path multipath-relax":
+		p.params.ASPathMultipathRelax = true
 	case len(f) == 3 && f[0] == "address-family":
 		af := networkv1alpha1.AddressFamily{AFI: networkv1alpha1.AFI(f[1]), SAFI: networkv1alpha1.SAFI(f[2])}
 		unicast := af.SAFI == networkv1alpha1.SAFIUnicast
@@ -378,7 +380,11 @@ func (p *parser) neighborSession(f []string, line string) error {
 		return nil
 	}
 
-	if err := p.once(who + "|" + verb); err != nil {
+	setting := who + "|" + verb
+	if verb == "capability" && len(f) == 4 {
+		setting += "|" + f[3]
+	}
+	if err := p.once(setting); err != nil {
 		return err
 	}
 	var transport **networkv1alpha1.BGPPeerTransport
@@ -415,28 +421,33 @@ func (p *parser) neighborSession(f []string, line string) error {
 		pe.Spec.Description = strings.TrimSpace(strings.SplitN(line, " description ", 2)[1])
 	case verb == "update-source" && len(f) == 4 && pe != nil:
 		pe.Spec.UpdateSource = ptr.To(f[3])
-	case verb == "ebgp-multihop" && len(f) == 4:
-		n, err := strconv.ParseInt(f[3], 10, 32)
-		if err != nil {
-			return err
-		}
-		ensure(transport).EBGPMultihopTTL = ptr.To(int32(n))
-	case verb == "advertisement-interval" && len(f) == 4:
-		n, err := strconv.ParseInt(f[3], 10, 32)
-		if err != nil {
-			return err
-		}
-		ensure(transport).AdvertisementIntervalSeconds = ptr.To(int32(n))
-	case verb == "timers" && len(f) == 5 && f[3] == "connect":
-		n, err := strconv.ParseInt(f[4], 10, 32)
-		if err != nil {
-			return err
-		}
-		ensure(transport).ConnectRetrySeconds = ptr.To(int32(n))
+	default:
+		return transportSetting(transport, verb, f[3:])
+	}
+	return nil
+}
+
+// transportSetting applies one `neighbor X <verb> <args>` session transport
+// line to a peer's or peer group's transport.
+func transportSetting(transport **networkv1alpha1.BGPPeerTransport, verb string, args []string) error {
+	number := func(s string) (*int32, error) {
+		n, err := strconv.ParseInt(s, 10, 32)
+		return ptr.To(int32(n)), err
+	}
+	var err error
+	switch {
+	case verb == "ebgp-multihop" && len(args) == 1:
+		ensure(transport).EBGPMultihopTTL, err = number(args[0])
+	case verb == "advertisement-interval" && len(args) == 1:
+		ensure(transport).AdvertisementIntervalSeconds, err = number(args[0])
+	case verb == "timers" && len(args) == 2 && args[0] == "connect":
+		ensure(transport).ConnectRetrySeconds, err = number(args[1])
+	case verb == "capability" && len(args) == 1 && args[0] == "extended-nexthop":
+		ensure(transport).ExtendedNextHop = ptr.To(true)
 	default:
 		return errUnsupported
 	}
-	return nil
+	return err
 }
 
 // neighborBFD handles `neighbor X bfd` and `neighbor X bfd profile NAME`.
@@ -559,6 +570,8 @@ func (p *parser) addressFamilyLine(f []string) error {
 		}
 		a := p.advertisement("redistribute", f[3], "")
 		a.Spec.Redistribute = append(a.Spec.Redistribute, src)
+	case len(f) == 2 && f[0] == "maximum-paths":
+		return p.maximumPaths(f[1])
 	case len(f) >= 3 && f[0] == kwNeighbor:
 		return p.neighborFamily(f)
 	case len(f) == 5 && f[0] == "no" && f[1] == kwNeighbor && f[3] == "send-community":
@@ -570,6 +583,27 @@ func (p *parser) addressFamilyLine(f []string) error {
 	default:
 		return errUnsupported
 	}
+	return nil
+}
+
+// maximumPaths reads a family's eBGP `maximum-paths N` into the router's
+// settings for the current family.
+func (p *parser) maximumPaths(arg string) error {
+	if err := p.once("router|" + string(p.family.AFI) + "|maximum-paths"); err != nil {
+		return err
+	}
+	n, err := strconv.ParseInt(arg, 10, 32)
+	if err != nil {
+		return err
+	}
+	if n < 1 || n > 64 {
+		// The pinned FRR's range; the API admits the same.
+		return errUnsupported
+	}
+	settings := &p.router.Spec.FamilySettings
+	*settings = append(*settings, networkv1alpha1.BGPRouterFamilySettings{
+		AFI: p.family.AFI, SAFI: p.family.SAFI, MaximumPaths: ptr.To(int32(n)),
+	})
 	return nil
 }
 
@@ -1023,11 +1057,11 @@ func (p *parser) prepend(asns []string) (*networkv1alpha1.AsPathSet, error) {
 	return ap, nil
 }
 
-// once refuses a neighbor setting given twice: FRR keeps the last value,
-// and importing it would silently drop the first.
+// once refuses a setting given twice: FRR keeps the last value, and
+// importing it would silently drop the first.
 func (p *parser) once(setting string) error {
 	if p.settings[setting] {
-		return errors.New("the same neighbor setting appears twice")
+		return errors.New("the same setting appears twice")
 	}
 	p.settings[setting] = true
 	return nil

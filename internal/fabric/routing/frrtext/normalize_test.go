@@ -63,6 +63,20 @@ func TestNormalizeAppliesDisplayRules(t *testing.T) {
 	}
 }
 
+// TestNormalizeHidesDefaultMaximumPaths: FRR hides maximum-paths at its
+// default of 64, and displays every other value.
+func TestNormalizeHidesDefaultMaximumPaths(t *testing.T) {
+	withPaths := func(n string) string {
+		return strings.Replace(config, "  neighbor PG activate\n", "  neighbor PG activate\n  maximum-paths "+n+"\n", 1)
+	}
+	if diff := Diff(Normalize(withPaths("64")), Normalize(config)); len(diff) > 0 {
+		t.Errorf("maximum-paths 64 is not hidden:\n%s", strings.Join(diff, "\n"))
+	}
+	if diff := Diff(Normalize(withPaths("8")), Normalize(config)); len(diff) == 0 {
+		t.Error("maximum-paths 8 compares equal to the default")
+	}
+}
+
 // TestNormalizeKeepsContexts: the same line in a different context, or a
 // changed line, is a difference.
 func TestNormalizeKeepsContexts(t *testing.T) {

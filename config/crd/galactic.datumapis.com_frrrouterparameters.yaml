@@ -57,6 +57,14 @@ spec:
                   AllowMartianNexthop accepts next hops FRR otherwise treats as
                   martian.
                 type: boolean
+              asPathMultipathRelax:
+                description: |-
+                  ASPathMultipathRelax lets equal-length AS paths learned from
+                  different neighbor ASNs share a multipath set, which an eBGP underlay
+                  giving each neighbor its own ASN needs for ECMP. It renders
+                  `bgp bestpath as-path multipath-relax`; the router's
+                  familySettings.maximumPaths sets how many paths a set may hold.
+                type: boolean
               bfdProfiles:
                 description: |-
                   BFDProfiles lists the BFD profiles a peer's transport.bfdProfile may

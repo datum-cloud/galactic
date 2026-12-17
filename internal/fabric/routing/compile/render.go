@@ -86,6 +86,9 @@ func (c *compiler) renderRouterBGP(w *writer) {
 	if !p.IPv4UnicastDefault {
 		w.line(" no bgp default ipv4-unicast")
 	}
+	if p.ASPathMultipathRelax {
+		w.line(" bgp bestpath as-path multipath-relax")
+	}
 	if p.AllowMartianNexthop {
 		w.line(" bgp allow-martian-nexthop")
 	}
@@ -168,6 +171,9 @@ func renderTransport(w *writer, who string, t *networkv1alpha1.BGPPeerTransport)
 		w.line(" neighbor %s bfd", who)
 		w.line(" neighbor %s bfd profile %s", who, *t.BFDProfile)
 	}
+	if t.ExtendedNextHop != nil && *t.ExtendedNextHop {
+		w.line(" neighbor %s capability extended-nexthop", who)
+	}
 }
 
 // FRR's BFD session defaults, which it leaves out of a profile it displays.
@@ -224,6 +230,10 @@ func overriddenTransport(own, inherited *networkv1alpha1.BGPPeerTransport) *netw
 	}
 	if own.BFDProfile != nil && (inherited.BFDProfile == nil || *own.BFDProfile != *inherited.BFDProfile) {
 		out.BFDProfile = own.BFDProfile
+	}
+	if own.ExtendedNextHop != nil && *own.ExtendedNextHop &&
+		(inherited.ExtendedNextHop == nil || !*inherited.ExtendedNextHop) {
+		out.ExtendedNextHop = own.ExtendedNextHop
 	}
 	return out
 }
@@ -293,7 +303,21 @@ func (c *compiler) renderAddressFamily(w *writer, f family, peers []networkv1alp
 			c.renderFamilySettings(w, p.Spec.Address, overriddenFamily(own, profileFamily(profile, f)), false)
 		}
 	}
+	// FRR displays maximum-paths after the neighbors and hides its default.
+	if n := c.maximumPaths(f); n != nil && *n != frrMaxPaths {
+		w.line("  maximum-paths %d", *n)
+	}
 	w.line(" exit-address-family")
+}
+
+// maximumPaths is the router's maximum-paths for f, or nil when unset.
+func (c *compiler) maximumPaths(f family) *int32 {
+	for _, fs := range c.in.Router.Spec.FamilySettings {
+		if fs.AFI == f.afi && fs.SAFI == f.safi {
+			return fs.MaximumPaths
+		}
+	}
+	return nil
 }
 
 func ownFamilySettings(p *networkv1alpha1.BGPPeer, f family) *networkv1alpha1.BGPPeerFamilySettings {
