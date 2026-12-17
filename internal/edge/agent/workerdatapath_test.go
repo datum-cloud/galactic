@@ -228,7 +228,8 @@ func TestWorkerDatapathRefusal(t *testing.T) {
 }
 
 // claimStatus is a status of uid's claim at gen with the given conditions.
-func claimStatus(uid string, gen uint64, released bool, conds ...*workerv1alpha1.Condition) *workerv1alpha1.ClaimStatus {
+func claimStatus(uid string, gen uint64, released bool,
+	conds ...*workerv1alpha1.Condition) *workerv1alpha1.ClaimStatus {
 	return &workerv1alpha1.ClaimStatus{Key: &workerv1alpha1.ClaimKey{Node: node, Vpc: vpcA, AttachmentUid: uid},
 		Generation: gen, ObservedGeneration: gen, Released: released, Conditions: conds}
 }

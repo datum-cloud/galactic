@@ -179,7 +179,7 @@ func revokedStatus(st *workerv1alpha1.ClaimStatus) bool {
 // errRevoked is the refusal of a claim Worker revoked.
 func errRevoked() error {
 	return &WorkerError{Reason: ReasonWorkerRefused, WorkerReason: workerv1alpha1.ReasonAuthorizationRevoked,
-		Err: errors.New("Worker revoked the link's claim; its attachment is no longer authorized")}
+		Err: errors.New("the link's claim was revoked: its attachment is no longer authorized")}
 }
 
 func (d *WorkerDatapath) init() {
