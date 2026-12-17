@@ -5894,16 +5894,17 @@ int usid_ingress(struct __sk_buff *skb)
 				count_claimed_drop(DROP_REASON_VIP_XLAT_FAILED, vrf, vrf_key, VRF_DIRECTION_INGRESS);
 				return TC_ACT_SHOT;
 			}
-			if (icmp_rc == USID_SIIT_TRANSLATED) {
+			if (icmp_rc == USID_SIIT_TRANSLATED)
 				vip_hit = 1;
-				data = (void *) (long) skb->data;
-				data_end = (void *) (long) skb->data_end;
-				new_eth = data;
-				inner6 = (void *) (new_eth + 1);
-				if ((void *) (inner6 + 1) > data_end) {
-					count_claimed_drop(DROP_REASON_MALFORMED_INNER, vrf, vrf_key, VRF_DIRECTION_INGRESS);
-					return TC_ACT_SHOT;
-				}
+			// The call invalidates every packet pointer, whatever it
+			// returned, so re-derive the inner header on every path.
+			data = (void *) (long) skb->data;
+			data_end = (void *) (long) skb->data_end;
+			new_eth = data;
+			inner6 = (void *) (new_eth + 1);
+			if ((void *) (inner6 + 1) > data_end) {
+				count_claimed_drop(DROP_REASON_MALFORMED_INNER, vrf, vrf_key, VRF_DIRECTION_INGRESS);
+				return TC_ACT_SHOT;
 			}
 		}
 
