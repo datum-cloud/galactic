@@ -215,6 +215,7 @@ func (m *Module) plan(_ context.Context, scope module.Scope, desired []module.Cl
 	if ep.dirty() {
 		ch.dirty, ch.detail = true, "an edge link's registration or pass-through entries differ from its claim"
 	}
+	want.edge = ep.wants()
 	_, err := m.cfg.Kernel.ensure(want, true)
 	if err == nil {
 		err = m.cfg.Kernel.ensureReceivers(anyTap, true)
@@ -235,17 +236,22 @@ func (m *Module) Apply(_ context.Context, scope module.Scope, c module.Change) e
 	if !ok || ch.vpc != scope.VPC {
 		return fmt.Errorf("local: change for another scope than %s", scope.VPC)
 	}
+	// The edge plan is made again under the commit's lock, from the host as
+	// it stands now. The Local pass programs the links it finds claimed for
+	// the VPC's Local shard; ensure changes nothing the plan checked.
+	ep := &edgePlan{}
+	if !ch.keepEdge {
+		var err error
+		if ep, err = m.planEdge(ch.vpc, ch.edge); err != nil {
+			return fmt.Errorf("local: plan edge links of %s: %w", ch.vpc, err)
+		}
+	}
+	ch.m.edge = ep.wants()
 	res, err := m.cfg.Kernel.ensure(ch.m, false)
 	if err != nil {
 		return err
 	}
-	// The edge plan is made again under the commit's lock, from the host as
-	// it stands now.
 	if !ch.keepEdge {
-		ep, err := m.planEdge(ch.vpc, ch.edge)
-		if err != nil {
-			return fmt.Errorf("local: plan edge links of %s: %w", ch.vpc, err)
-		}
 		if err := applyEdge(m.cfg.Kernel.edgeHost(), ep); err != nil {
 			return err
 		}

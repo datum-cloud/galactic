@@ -138,6 +138,28 @@ struct lt_guest_value {
 	__u32 pad;
 };
 
+// LT_GUEST_PREFIX_FIXED_BITS is the part of lt_guest_prefix_key every match
+// covers whole: its table_id.
+#define LT_GUEST_PREFIX_FIXED_BITS 32
+
+// lt_guest_prefix_key is a prefix of destinations the pair may deliver to, in
+// one VPC's table: a connector's edge link address or a prefix the link
+// carries. prefixlen counts table_id's bits, so a match never crosses VPCs.
+struct lt_guest_prefix_key {
+	__u32 prefixlen;
+	__u32 table_id;
+	__u8 addr[16];
+};
+
+// lt_guest_prefix_value is the edge link a prefix's replies leave through,
+// toward nh: the link's own address, the gateway galactic-edge routes the
+// link's prefixes through.
+struct lt_guest_prefix_value {
+	__u32 link_ifindex;
+	__u32 pad;
+	__u8 nh[16];
+};
+
 // lt_pair_value is a service-internal veth pair's tenant end. Keyed by its
 // ifindex.
 struct lt_pair_value {
@@ -193,6 +215,14 @@ struct {
 	__type(key, struct lt_guest_key);
 	__type(value, struct lt_guest_value);
 } lt_guest SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(max_entries, 4096);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, struct lt_guest_prefix_key);
+	__type(value, struct lt_guest_prefix_value);
+} lt_guest_prefix SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -744,7 +774,9 @@ int local_link_rx(struct __sk_buff *skb)
 // local_pair_rx runs on the tenant end of a service-internal veth pair. The
 // NAT end sends it the return half of a tenant's flow; it delivers to the
 // tenant the destination address names in the pair's VPC, and drops a packet
-// for any address no claim authorizes.
+// for any address no claim authorizes. A guest address is matched exactly;
+// failing that, the longest prefix of a connector's edge link delivers it
+// through the link toward the link's own address.
 SEC("tc")
 int local_pair_rx(struct __sk_buff *skb)
 {
@@ -789,13 +821,29 @@ int local_pair_rx(struct __sk_buff *skb)
 	__builtin_memcpy(gk.addr, ip6->daddr, 16);
 
 	struct lt_guest_value *gv = bpf_map_lookup_elem(&lt_guest, &gk);
+	struct bpf_redir_neigh p = {};
+	__u32 link;
 
-	if (!gv) {
-		lt_count(LT_STAT_PAIR_UNCLAIMED);
-		return TC_ACT_SHOT;
+	p.nh_family = USID_AF_INET6;
+	if (gv) {
+		link = gv->link_ifindex;
+		__builtin_memcpy(p.ipv6_nh, gk.addr, 16);
+	} else {
+		struct lt_guest_prefix_key pk = {};
+
+		pk.prefixlen = LT_GUEST_PREFIX_FIXED_BITS + 128;
+		pk.table_id = gk.table_id;
+		__builtin_memcpy(pk.addr, gk.addr, 16);
+
+		struct lt_guest_prefix_value *pv = bpf_map_lookup_elem(&lt_guest_prefix, &pk);
+
+		if (!pv) {
+			lt_count(LT_STAT_PAIR_UNCLAIMED);
+			return TC_ACT_SHOT;
+		}
+		link = pv->link_ifindex;
+		__builtin_memcpy(p.ipv6_nh, pv->nh, 16);
 	}
-
-	__u32 link = gv->link_ifindex;
 
 	if (!lt_fits(skb, link)) {
 		lt_count(LT_STAT_PAIR_TOO_BIG);
@@ -808,11 +856,6 @@ int local_pair_rx(struct __sk_buff *skb)
 	}
 	skb->mark |= tp_ingress_mark();
 	lt_count(LT_STAT_PAIR_DELIVER);
-
-	struct bpf_redir_neigh p = {};
-
-	p.nh_family = USID_AF_INET6;
-	__builtin_memcpy(p.ipv6_nh, gk.addr, 16);
 	return bpf_redirect_neigh(link, &p, sizeof(p), 0);
 }
 

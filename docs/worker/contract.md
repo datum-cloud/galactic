@@ -512,6 +512,22 @@ link-local or multicast address, to the host, as `usid_egress` does: a class
 route such as ordered mode's `::/0` must not take a guest's solicitation for
 its gateway into the pair.
 
+A connector's edge link takes the local shard as a tenant interface does
+([#1821](https://github.com/datum-cloud/galactic/issues/1821)). galactic-edge
+registers the link with the uSID datapath, so `usid_egress` on it can place
+the connector's flows on this node's shard. While the VPC has a Local shard
+whose pair exists, the Local module gives each claimed edge link an `lt_link`
+row naming that pair and attaches `local_link_rx`, which hands those flows
+into the pair. Edge attachments are not the shard's tenants, and a connector
+sends from any address of the prefixes it carries, not one recorded address.
+So the module also writes an `lt_guest_prefix` row for the link's address and
+each of its prefixes, and `local_pair_rx`, finding no exact guest row for a
+reply, returns it through the link with the longest matching prefix, toward
+the link's address, the gateway galactic-edge routes those prefixes through.
+When the pair, the claim or the link goes, the row, the filter and the prefix
+rows go with it. Edge links never block the VPC's row: their addresses come
+from their claims.
+
 Drain, pins and NAT64 standby keep their rules: a draining local shard keeps
 its pins and takes no new tenants, and a local NAT64 standby is held while a
 primary is alive. A pin to the local shard holds only while the VPC keeps its

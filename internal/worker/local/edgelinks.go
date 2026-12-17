@@ -32,6 +32,14 @@ import (
 // the addresses and prefixes of the VPC's claimed edge links. It never
 // creates or deletes an edge link, and never writes a forwarding gate: the
 // gates stay with galactic-edge, under the edge gate scope.
+//
+// While the VPC has a Local NAT shard on this node, usid_egress on a claimed
+// edge link can place the connector's flows on that shard, as it does for a
+// tenant interface. The pass then gives the link what a tenant interface has
+// (ensureEdgeLinks): an lt_link row naming the shard's pair and
+// local_link_rx, which hands those flows into the pair, and lt_guest_prefix
+// rows for the link's address and prefixes, through which the pair returns
+// replies to any address the connector uses.
 
 // edgeLinkObs is one stamped edge host link of a VPC.
 type edgeLinkObs struct {
@@ -75,7 +83,48 @@ type edgeOutcome struct {
 	msg    string
 	// link is the claimed link, when the checks found it the claim's.
 	link edgeLinkObs
-	ok   bool
+	// addr and prefixes are the claim's link address and what the link
+	// carries beyond it, when ok.
+	addr     netip.Addr
+	prefixes []netip.Prefix
+	ok       bool
+}
+
+// edgeWant is a claimed edge link, as the Local pass programs it for the
+// VPC's Local NAT shard.
+type edgeWant struct {
+	name  string
+	index uint32
+	// nh is the link's own address, the gateway of its prefixes.
+	nh netip.Addr
+	// prefixes are nh's /128 and every prefix the link carries.
+	prefixes []netip.Prefix
+}
+
+// wants returns the plan's claimed links, by name.
+func (p *edgePlan) wants() map[string]edgeWant {
+	out := map[string]edgeWant{}
+	for _, o := range p.claims {
+		if !o.ok {
+			continue
+		}
+		pfx := []netip.Prefix{netip.PrefixFrom(o.addr, o.addr.BitLen())}
+		for _, q := range o.prefixes {
+			pfx = append(pfx, q.Masked())
+		}
+		slices.SortFunc(pfx, comparePrefix)
+		out[o.link.Name] = edgeWant{name: o.link.Name, index: o.link.Index, nh: o.addr,
+			prefixes: slices.Compact(pfx)}
+	}
+	return out
+}
+
+// comparePrefix orders prefixes by address, then length.
+func comparePrefix(a, b netip.Prefix) int {
+	if c := a.Addr().Compare(b.Addr()); c != 0 {
+		return c
+	}
+	return a.Bits() - b.Bits()
 }
 
 // edgePlan is the edge-link state of one VPC scope.
@@ -173,6 +222,7 @@ func planEdge(h edgeHost, vpc string, table uint32, haveVRF bool, claims []modul
 			continue
 		}
 		o.link, o.ok = l, true
+		o.addr, o.prefixes = c.EdgeLink.Address, c.EdgeLink.Prefixes
 		p.claims[c.Key] = o
 		kept[l.Index] = true
 		reg, err := h.Registered(table, l.Index, l.Name, c.EdgeLink.Address)
@@ -199,12 +249,7 @@ func planEdge(h edgeHost, vpc string, table uint32, haveVRF bool, claims []modul
 			p.stale = append(p.stale, l)
 		}
 	}
-	p.passWant = slices.SortedFunc(maps.Keys(pass), func(a, b netip.Prefix) int {
-		if c := a.Addr().Compare(b.Addr()); c != 0 {
-			return c
-		}
-		return a.Bits() - b.Bits()
-	})
+	p.passWant = slices.SortedFunc(maps.Keys(pass), comparePrefix)
 	have, err := h.PassThrough(table)
 	if err != nil {
 		return nil, err

@@ -53,10 +53,13 @@ type Maps struct {
 	Tap   *ebpf.Map `ebpf:"lt_tap"`
 	Link  *ebpf.Map `ebpf:"lt_link"`
 	Guest *ebpf.Map `ebpf:"lt_guest"`
-	Pair  *ebpf.Map `ebpf:"lt_pair"`
-	Guard *ebpf.Map `ebpf:"lt_guard"`
-	Flow  *ebpf.Map `ebpf:"lt_flow"`
-	Stats *ebpf.Map `ebpf:"lt_stats"`
+	// GuestPrefix maps the prefixes of connectors' edge links to the link
+	// the pair returns their replies through.
+	GuestPrefix *ebpf.Map `ebpf:"lt_guest_prefix"`
+	Pair        *ebpf.Map `ebpf:"lt_pair"`
+	Guard       *ebpf.Map `ebpf:"lt_guard"`
+	Flow        *ebpf.Map `ebpf:"lt_flow"`
+	Stats       *ebpf.Map `ebpf:"lt_stats"`
 	// Rx maps each receiving device to the device its flows' replies leave
 	// through.
 	Rx *ebpf.Map `ebpf:"lt_rx"`
@@ -65,7 +68,7 @@ type Maps struct {
 // Close closes every map descriptor.
 func (m *Maps) Close() error {
 	var errs []error
-	for _, mp := range []*ebpf.Map{m.Tap, m.Link, m.Guest, m.Pair, m.Guard, m.Flow, m.Stats, m.Rx} {
+	for _, mp := range []*ebpf.Map{m.Tap, m.Link, m.Guest, m.GuestPrefix, m.Pair, m.Guard, m.Flow, m.Stats, m.Rx} {
 		if mp != nil {
 			errs = append(errs, mp.Close())
 		}

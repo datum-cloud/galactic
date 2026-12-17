@@ -118,6 +118,9 @@ func (k *Kernel) ensure(m *model, dry bool) (applied, error) {
 			return p.res, err
 		}
 	}
+	if err := p.ensureEdgeLinks(); err != nil {
+		return p.res, err
+	}
 	if err := p.removeStale(); err != nil {
 		return p.res, err
 	}
@@ -208,10 +211,71 @@ func (p *pass) ensureTenant(t *tenantWant) error {
 	return p.k.ensureFilter(l, filterLinkRx, p.dry)
 }
 
+// edgeLinks returns the edge links the pass programs: the model's claimed
+// links while the VPC has a Local shard whose pair exists, and none
+// otherwise. Without the pair, usid_egress never places the links' flows on
+// this node's shard and the pair returns nothing to them, so they keep no
+// Local state.
+func (p *pass) edgeLinks() map[string]edgeWant {
+	if p.m.shard == nil {
+		return nil
+	}
+	if _, ok := p.pairs[p.m.shard.pair]; !ok {
+		return nil
+	}
+	return p.m.edge
+}
+
+// ensureEdgeLinks programs each edge link the pass wants: its lt_link row
+// naming the shard's pair, local_link_rx, and an lt_guest_prefix row for
+// each of its prefixes. A link that is gone or left the VPC's VRF since the
+// edge plan checked it is skipped; a link event requeues.
+func (p *pass) ensureEdgeLinks() error {
+	edge := p.edgeLinks()
+	if len(edge) == 0 {
+		return nil
+	}
+	pr := p.pairs[p.m.shard.pair]
+	for _, name := range sortedKeys(edge) {
+		e := edge[name]
+		l := p.h.byName[name]
+		if l == nil || l.Attrs().MasterIndex != p.vrfIdx || uint32(l.Attrs().Index) != e.index { //nolint:gosec // ifindex
+			continue
+		}
+		lv := localprog.LocalLtLinkValue{TableId: p.table, PairIfindex: uint32(pr.tenant.Attrs().Index)} //nolint:gosec // ifindex
+		copy(lv.PairSmac[:], pr.tenant.Attrs().HardwareAddr)
+		copy(lv.PairDmac[:], pr.nat.Attrs().HardwareAddr)
+		if err := putRow(p.objs.Maps.Link, e.index, lv, p.dry, "link row of "+name); err != nil {
+			return err
+		}
+		gv := localprog.LocalLtGuestPrefixValue{LinkIfindex: e.index, Nh: e.nh.As16()}
+		for _, pfx := range e.prefixes {
+			if err := putRow(p.objs.Maps.GuestPrefix, guestPrefixKey(p.table, pfx), gv, p.dry,
+				"guest prefix row "+pfx.String()); err != nil {
+				return err
+			}
+		}
+		if err := p.k.ensureFilter(l, filterLinkRx, p.dry); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// guestPrefixKey is pfx's lt_guest_prefix key in table.
+func guestPrefixKey(table uint32, pfx netip.Prefix) localprog.LocalLtGuestPrefixKey {
+	return localprog.LocalLtGuestPrefixKey{Prefixlen: guestPrefixFixedBits + uint32(pfx.Bits()), //nolint:gosec // 0-128
+		TableId: table, Addr: pfx.Masked().Addr().As16()}
+}
+
+// guestPrefixFixedBits is local.c's LT_GUEST_PREFIX_FIXED_BITS: the
+// table_id every lt_guest_prefix key matches whole.
+const guestPrefixFixedBits = 32
+
 // removeStale removes the Local state of the VPC that the pass's model does
 // not want: its Local links, the Local filters and rows of its tenant
-// interfaces, its guest rows and pass-through entries, and every Local row
-// whose interface is gone.
+// interfaces and edge links, its guest and guest prefix rows and
+// pass-through entries, and every Local row whose interface is gone.
 func (p *pass) removeStale() error {
 	if err := p.removeLinks(); err != nil {
 		return err
@@ -224,6 +288,9 @@ func (p *pass) removeStale() error {
 		return err
 	}
 	if err := p.removeGuests(); err != nil {
+		return err
+	}
+	if err := p.removeGuestPrefixes(); err != nil {
 		return err
 	}
 	return p.removePassThrough()
@@ -275,10 +342,12 @@ func (p *pass) removeLinks() error {
 // VRF the model does not want, and returns the ifindexes it does want.
 func (p *pass) removeFilters() (map[int]bool, error) {
 	wanted := map[int]bool{}
+	edge := p.edgeLinks()
 	for _, l := range p.h.enslaved(p.vrfIdx) {
 		name := l.Attrs().Name
 		_, tenant := p.m.tenants[name]
-		if tenant || p.wantsLink(name) {
+		_, edgeLink := edge[name]
+		if tenant || edgeLink || p.wantsLink(name) {
 			wanted[l.Attrs().Index] = true
 			continue
 		}
@@ -359,6 +428,40 @@ func (p *pass) removeGuests() error {
 	}
 	for _, key := range stale {
 		if err := fix(p.dry, true, func() error { return ignoreMissing(p.objs.Maps.Guest.Delete(key)) }); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// removeGuestPrefixes deletes the VPC's guest prefix rows no edge link the
+// pass programs wants, and every guest prefix row whose link is gone.
+func (p *pass) removeGuestPrefixes() error {
+	want := map[localprog.LocalLtGuestPrefixKey]bool{}
+	for _, e := range p.edgeLinks() {
+		for _, pfx := range e.prefixes {
+			want[guestPrefixKey(p.table, pfx)] = true
+		}
+	}
+	var (
+		key   localprog.LocalLtGuestPrefixKey
+		val   localprog.LocalLtGuestPrefixValue
+		stale []localprog.LocalLtGuestPrefixKey
+	)
+	it := p.objs.Maps.GuestPrefix.Iterate()
+	for it.Next(&key, &val) {
+		mine := p.table != 0 && key.TableId == p.table && !want[key]
+		if mine || p.h.byIdx[int(val.LinkIfindex)] == nil {
+			stale = append(stale, key)
+		}
+	}
+	if err := it.Err(); err != nil {
+		return fmt.Errorf("local: read guest prefix rows: %w", err)
+	}
+	for _, key := range stale {
+		if err := fix(p.dry, true, func() error {
+			return ignoreMissing(p.objs.Maps.GuestPrefix.Delete(key))
+		}); err != nil {
 			return err
 		}
 	}
