@@ -67,7 +67,11 @@ func nodeVPCs(attachments []cloudv1alpha1.VPCAttachment, node string) []string {
 
 // watchWorkerSources feeds w its shard and VPCs from the manager's cache,
 // on every EgressShard or VPCAttachment change and every minute.
-func watchWorkerSources(ctx context.Context, c cache.Cache, reader client.Reader, node string, w *natWorker) error {
+//
+// It runs before the manager starts the cache, so its loop waits for the
+// cache to sync before the first List. Until then a List fails only because
+// the cache has not started, which is no reason to warn.
+func watchWorkerSources(ctx context.Context, c cache.Informers, reader client.Reader, node string, w *natWorker) error {
 	changed := make(chan struct{}, 1)
 	poke := func(any) {
 		select {
@@ -87,6 +91,11 @@ func watchWorkerSources(ctx context.Context, c cache.Cache, reader client.Reader
 		}
 	}
 	go func() {
+		// The pending poke below, or an informer's initial add, runs the
+		// first List once the cache has synced.
+		if !c.WaitForCacheSync(ctx) {
+			return
+		}
 		t := time.NewTicker(time.Minute)
 		defer t.Stop()
 		for {
