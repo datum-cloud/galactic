@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -567,4 +568,139 @@ func TestAPoolIsUsedWhileCoreAdmitsIt(t *testing.T) {
 	if notAdmitted(&galacticv1alpha1.EdgeService{}) == "" {
 		t.Fatal("a pool with no Admitted condition counts as admitted")
 	}
+}
+
+// TestAPoolEventNeverInstallsAnOlderConfiguration races a pool event, which
+// installs the network's recorded configuration, against a configuration event
+// that installs a newer one. Once both are done, the newer one is in force.
+func TestAPoolEventNeverInstallsAnOlderConfiguration(t *testing.T) {
+	r := newRaceFixture(t)
+	r.src.applyPool(r.ctx, r.pool)
+	r.src.applyConfig(r.configMap(1))
+	for revision := 2; revision <= raceRounds; revision++ {
+		next := r.configMap(revision)
+		r.race(func() { r.src.applyPool(r.ctx, r.pool) }, func() { r.src.applyConfig(next) })
+		if got := r.inForce(); got != int64(revision) {
+			t.Fatalf("revision %d in force after a pool event raced revision %d's configuration", got, revision)
+		}
+	}
+}
+
+// TestAPoolEventNeverInstallsARemovedConfiguration races a pool event against
+// the removal of the network's configuration. Once both are done, the network
+// has none. The order that would install it again, a removal between the pool
+// event's read and its install, needs the pool event preempted between two
+// statements, so this checks the outcome rather than forcing that order.
+func TestAPoolEventNeverInstallsARemovedConfiguration(t *testing.T) {
+	r := newRaceFixture(t)
+	r.src.applyPool(r.ctx, r.pool)
+	for revision := 1; revision <= raceRounds; revision++ {
+		r.src.applyConfig(r.configMap(revision))
+		r.race(func() { r.src.applyPool(r.ctx, r.pool) }, func() { r.src.dropConfig(ConfigMapName(testVPCUID)) })
+		if got := r.inForce(); got != -1 {
+			t.Fatalf("revision %d in force after its configuration was removed", got)
+		}
+	}
+}
+
+// raceRounds is how many races each race test runs.
+const raceRounds = 200
+
+// raceFixture is a Source whose events a test calls directly, from two
+// goroutines at once.
+type raceFixture struct {
+	t    *testing.T
+	f    *fixture
+	auth *Authorizer
+	src  *Source
+	ctx  context.Context
+	pool *galacticv1alpha1.EdgeService
+}
+
+func newRaceFixture(t *testing.T) *raceFixture {
+	t.Helper()
+	f := newFixture(t)
+	auth, err := New(nil, Options{Now: func() time.Time { return f.now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := &Source{Client: fakeCluster(t), Auth: auth, Provider: testProvider, ConfigNamespace: testConfigNamespace,
+		Log: slog.New(slog.DiscardHandler)}
+	src.configs, src.configUID = map[string]*workloadidentity.Config{}, map[string]string{}
+	src.holder, src.pools, src.vpcIDs = map[string]string{}, map[string]Network{}, map[string]string{}
+	pool := &galacticv1alpha1.EdgeService{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: testNamespace, Name: testPoolName, UID: testServiceUID,
+			Labels: map[string]string{LabelKey: LabelPool},
+		},
+		Spec: galacticv1alpha1.EdgeServiceSpec{
+			ProviderRef: galacticv1alpha1.EdgeProviderReference{Name: testProvider},
+			VPCRef:      galacticv1alpha1.EdgeVPCReference{Name: testVPCName, UID: testVPCUID},
+			Prefixes:    []string{testPool},
+		},
+		Status: admitted(metav1.ConditionTrue),
+	}
+	return &raceFixture{t: t, f: f, auth: auth, src: src, ctx: hostContext(), pool: pool}
+}
+
+// configMap returns the test network's configuration at revision.
+func (r *raceFixture) configMap(revision int) *corev1.ConfigMap {
+	r.t.Helper()
+	var content map[string]any
+	if err := json.Unmarshal(r.f.configJSON(testNow.Add(-time.Minute), true, testRoute), &content); err != nil {
+		r.t.Fatal(err)
+	}
+	content["revision"] = revision
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: testConfigNamespace, Name: ConfigMapName(testVPCUID),
+			Labels: map[string]string{LabelKey: LabelConfig},
+		},
+		Data: map[string]string{ConfigKey: string(mustMarshal(r.t, content))},
+	}
+}
+
+// inForce returns the revision of the configuration the Authorizer holds for
+// the test network, or -1 when it holds none.
+func (r *raceFixture) inForce() int64 {
+	r.auth.mu.Lock()
+	defer r.auth.mu.Unlock()
+	n := r.auth.networks[testVPC]
+	if n == nil || n.cfg == nil {
+		return -1
+	}
+	return n.cfg.Revision
+}
+
+// race runs a and b at once, while another goroutine keeps taking the
+// Authorizer's lock for a moment, as admissions and refreshes do. So each of a
+// and b often waits between reading the Source's state and changing the
+// Authorizer's, which is where the two events' order could be lost.
+func (r *raceFixture) race(a, b func()) {
+	stop := make(chan struct{})
+	var load sync.WaitGroup
+	load.Go(func() {
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			r.auth.mu.Lock()
+			time.Sleep(50 * time.Microsecond)
+			r.auth.mu.Unlock()
+		}
+	})
+	start := make(chan struct{})
+	var both sync.WaitGroup
+	for _, event := range []func(){a, b} {
+		both.Go(func() {
+			<-start
+			event()
+		})
+	}
+	close(start)
+	both.Wait()
+	close(stop)
+	load.Wait()
 }

@@ -79,6 +79,11 @@ type Source struct {
 	Log             *slog.Logger
 	Resync          time.Duration
 
+	// mu guards the fields below. It is also held while a configuration is
+	// installed in or cleared from Auth, so that Auth's configurations follow
+	// the order of the Source's events: a pool event never installs one that
+	// a configuration event replaced or removed meanwhile. Auth never calls
+	// back into the Source.
 	mu        sync.Mutex
 	configs   map[string]*workloadidentity.Config // by VPC UID, which the ConfigMap's name binds
 	configUID map[string]string                   // ConfigMap name to VPC UID
@@ -235,21 +240,22 @@ func (s *Source) applyConfig(cm *corev1.ConfigMap) {
 	if !pooled {
 		// Its pool hasn't been seen yet; applyPool installs it then.
 		s.configUID[cm.Name], s.configs[uid] = uid, cfg
-	}
-	s.mu.Unlock()
-	if !pooled {
+		s.mu.Unlock()
 		s.Log.Debug("workload identity: configuration waits for its pool", "vpc", vpc)
 		return
 	}
-	if err := s.Auth.SetConfig(cfg); err != nil {
+	// Installed and recorded under one hold of s.mu (see Source.mu).
+	err = s.Auth.SetConfig(cfg)
+	if err == nil {
+		s.configUID[cm.Name], s.configs[uid] = uid, cfg
+	}
+	s.mu.Unlock()
+	if err != nil {
 		configurationsRefused.WithLabelValues(refusedNetwork).Inc()
 		s.Log.Warn("workload identity: configuration refused; the last good one stays", "configMap", cm.Name,
 			"vpc", vpc, "pool", pool.VPC, "error", err)
 		return
 	}
-	s.mu.Lock()
-	s.configUID[cm.Name], s.configs[uid] = uid, cfg
-	s.mu.Unlock()
 	if previous == nil || previous.Revision != cfg.Revision || !previous.RenderedAt.Equal(cfg.RenderedAt) {
 		s.Log.Info("workload identity: configuration loaded", "vpc", vpc, "revision", cfg.Revision,
 			"renderedAt", cfg.RenderedAt.Format(time.RFC3339))
@@ -266,9 +272,12 @@ func (s *Source) dropConfig(name string) {
 		delete(s.configs, uid)
 	}
 	pool, pooled := s.poolFor(uid)
+	if ok && pooled {
+		// Cleared under the same hold of s.mu (see Source.mu).
+		s.Auth.ClearConfig(pool.VPC)
+	}
 	s.mu.Unlock()
 	if ok && pooled {
-		s.Auth.ClearConfig(pool.VPC)
 		s.Log.Info("workload identity: configuration removed", "vpc", pool.VPC)
 	}
 }
@@ -368,20 +377,20 @@ func (s *Source) applyPool(ctx context.Context, es *galacticv1alpha1.EdgeService
 	s.holder[vpc] = key
 	previous, existed := s.pools[vpc]
 	s.pools[vpc] = n
-	cfg := s.configs[n.VPCUID]
-	s.mu.Unlock()
-	if cfg != nil {
-		if err := s.Auth.SetConfig(cfg); err != nil {
+	// The configuration is installed under the same hold of s.mu that read
+	// it (see Source.mu).
+	var refused error
+	if cfg := s.configs[n.VPCUID]; cfg != nil {
+		if refused = s.Auth.SetConfig(cfg); refused != nil {
 			// One that waited for this pool, unchecked: forget it, so it is never
 			// installed later.
-			configurationsRefused.WithLabelValues(refusedNetwork).Inc()
-			s.Log.Warn("workload identity: configuration refused", "vpc", vpc, "error", err)
-			s.mu.Lock()
-			if s.configs[n.VPCUID] == cfg {
-				delete(s.configs, n.VPCUID)
-			}
-			s.mu.Unlock()
+			delete(s.configs, n.VPCUID)
 		}
+	}
+	s.mu.Unlock()
+	if refused != nil {
+		configurationsRefused.WithLabelValues(refusedNetwork).Inc()
+		s.Log.Warn("workload identity: configuration refused", "vpc", vpc, "error", refused)
 	}
 	// A renewed validUntil alone isn't news.
 	renewed := previous

@@ -1,6 +1,6 @@
 # MASQUE workload identity admission
 
-Status: proposed. The implementation follows in stacked pull requests, opt-in behind `masque-provider --workload-identity`. None is merged, so its [acceptance rows](acceptance.md#workload-identity-admission) are not evidence yet.
+Status: implemented design, opt-in behind `masque-provider --workload-identity`. The [MASQUE service guide](../../edge/masque-service.md#workload-identity-admission) is the operating reference. Its [acceptance rows](acceptance.md#workload-identity-admission) become evidence once their tests pass by name in a CI run on `main`.
 
 A workload joins a gVPC through the MASQUE provider with the identity its platform already gives it: a sandbox's short-lived token, or a credential that names a device's hardware key. Nothing is issued, stored or registered per workload. The provider checks the credential itself, opt-in, beside operator grants and authorized keys, which keep their path through the [grant authority](../../edge/masque-authority.md) unchanged. This is the gateway side of [datum-cloud/enhancements#961](https://github.com/datum-cloud/enhancements/issues/961), tracked in [#1588](https://github.com/datum-cloud/galactic/issues/1588).
 
