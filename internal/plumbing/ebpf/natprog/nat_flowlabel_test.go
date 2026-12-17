@@ -68,7 +68,9 @@ func TestNatIngress_ReturnLegFlowLabelFollowsInnerFlow(t *testing.T) {
 	shardPub := netip.MustParseAddr("2001:db8:9999::1")
 	shardPub4 := netip.MustParseAddr("192.0.2.10")
 	backendUSID := netip.MustParseAddr("fc00:3:4::a1b2")
-	peer4 := netip.MustParseAddr("198.51.100.1")
+	// NAT64 refuses a non-global IPv4 destination (v4_non_global), so the
+	// peer is a global address, as in the NAT64 return-leg test.
+	peer4 := netip.MustParseAddr("1.1.1.1")
 
 	tests := []struct {
 		name  string
