@@ -349,12 +349,19 @@ struct usid_ip6hdr {
 // a fabric hash sends all of it down one link.
 //
 // The label is the low 20 bits of the kernel's flow-dissector hash of the
-// inner packet: its addresses, protocol and ports, or addresses and protocol
-// when it has no ports. The stored hash is cleared first. A pod socket's
-// packet otherwise carries sk_txhash, which TCP re-randomizes after a
-// retransmission timeout, and the label would move the flow to another path
-// mid-connection. The hash this leaves on the skb is the inner flow's, which
-// later picks the uplink's transmit queue.
+// inner packet's headers. For IPv4, and for IPv6 with a zero flow label, that
+// is the addresses, protocol and ports, or addresses and protocol when there
+// are no ports. For IPv6 with a nonzero label the dissector stops at the label
+// and hashes addresses, protocol and that label instead of the ports. A Linux
+// socket derives its IPv6 label from sk_txhash, which TCP re-randomizes after
+// a retransmission timeout, so such a flow's outer label changes when its
+// inner one does, the same path move the sender asked of the fabric.
+//
+// The stored hash is cleared first so the label depends only on the packet's
+// headers. A pod socket's skb otherwise carries sk_txhash itself, and an
+// IPv4 flow would move after every retransmission timeout. The hash this leaves
+// on the skb is the inner flow's, which later picks the uplink's transmit
+// queue.
 //
 // A zero label means "no label" (RFC 6437), so a hash whose low bits are zero
 // becomes 1.

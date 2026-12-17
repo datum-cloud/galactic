@@ -65,11 +65,18 @@ inner flow (RFC 6438), and its traffic class is 0. Every packet between two
 nodes has the same outer addresses, and the outer Next Header has no ports, so
 the label is the only outer field that tells flows apart. `usid_egress` and the
 service tunnel use the low 20 bits of the kernel's flow-dissector hash of the
-inner packet: addresses, protocol and ports, or addresses and protocol when it
-has no ports. The skb's stored hash is cleared first, so a TCP socket's
-`sk_txhash`, which changes after a retransmission timeout, never moves a flow.
-`galactic-gateway` hashes the client's 5-tuple itself (`flow_label` in
-`edgedsr.c`). One flow keeps one label, so it is never reordered across links.
+inner packet's headers, after clearing the skb's stored hash so the label
+depends on nothing else. For IPv4, and IPv6 with a zero flow label, the hash
+covers addresses, protocol and ports, or addresses and protocol when there are
+no ports. For IPv6 with a nonzero flow label it covers addresses, protocol and
+that label, not the ports. A Linux socket derives its IPv6 label from
+`sk_txhash`, which TCP re-randomizes after a retransmission timeout, so such a
+flow's outer label changes when its inner one does. That is the path change
+the sender asked for, and it happens only after a timeout, so it does not
+reorder a flow in steady state. `galactic-gateway` (`flow_label` in
+`edgedsr.c`) and the NAT shard's return leg (`flow_label` in `nat.c`) hash the
+inner 5-tuple themselves, or addresses and protocol without ports, and keep one
+label per flow.
 
 Spreading node-to-node traffic over parallel links needs a hash that includes
 the flow label. Configure fabric switches and routers to hash the IPv6 flow

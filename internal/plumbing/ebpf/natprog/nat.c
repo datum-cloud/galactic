@@ -1483,6 +1483,52 @@ static NAT_ALWAYS_INLINE int leave_translated(struct xdp_md *ctx, __u32 egress_i
 // NAT_PUSH_TO_KERNEL and is counted in neigh_fallbacks, not as a drop.
 #define NAT_PUSH_TO_KERNEL 1
 
+// flow_label is the outer flow label for the return leg's packet, the IPv6
+// packet each caller has already rewritten at L3 (RFC 6438). Without it every
+// reply from this shard to one tenant node shares one outer address pair and a
+// zero label, and a fabric hash sends all of it down one link.
+//
+// It is FNV-1a over the inner source and destination addresses and the next
+// header, then the four port bytes in wire order when TCP or UDP follows the
+// header directly, then the fmix32 finalizer. ICMPv6 and anything else hash
+// addresses and protocol only. The low 20 bits are the label, and a zero
+// result, which means "no label" (RFC 6437), becomes 1. A shard's label only
+// has to stay the same for one flow from that shard.
+static NAT_ALWAYS_INLINE __u32 flow_label(void *data, void *data_end)
+{
+	struct nat_ip6hdr *ip6 = data + sizeof(struct nat_ethhdr);
+	if ((void *) (ip6 + 1) > data_end)
+		return 1;
+
+	__u32 h = 2166136261u;
+	for (int i = 0; i < 16; i++) {
+		h ^= ip6->saddr[i];
+		h *= 16777619u;
+	}
+	for (int i = 0; i < 16; i++) {
+		h ^= ip6->daddr[i];
+		h *= 16777619u;
+	}
+	h ^= ip6->nexthdr;
+	h *= 16777619u;
+	const __u8 *ports = (const __u8 *) (ip6 + 1);
+	if ((ip6->nexthdr == NAT_IPPROTO_TCP || ip6->nexthdr == NAT_IPPROTO_UDP) &&
+	    (void *) (ports + 4) <= data_end) {
+		for (int i = 0; i < 4; i++) {
+			h ^= ports[i];
+			h *= 16777619u;
+		}
+	}
+
+	h ^= h >> 16;
+	h *= 0x85ebca6bu;
+	h ^= h >> 13;
+	h *= 0xc2b2ae35u;
+	h ^= h >> 16;
+	h &= 0xFFFFF;
+	return h ? h : 1;
+}
+
 static NAT_ALWAYS_INLINE int push_outer_header(struct xdp_md *ctx, const __u8 src[16], const __u8 dst[16],
 						__be16 inner_payload_len_plus_ip6hdr,
 						__u32 *egress_ifindex, __u16 *frag_mtu)
@@ -1494,6 +1540,7 @@ static NAT_ALWAYS_INLINE int push_outer_header(struct xdp_md *ctx, const __u8 sr
 		return -1;
 	}
 	__builtin_memcpy(&orig_eth, orig, sizeof(orig_eth));
+	__u32 label = flow_label(orig, (void *) (long) ctx->data_end);
 
 	if (bpf_xdp_adjust_head(ctx, -NAT_IP6HDR_LEN) != 0) {
 		count_drop(DROP_REASON_NAT_ADJUST_HEAD_FAILED);
@@ -1512,9 +1559,12 @@ static NAT_ALWAYS_INLINE int push_outer_header(struct xdp_md *ctx, const __u8 sr
 
 	// The high nibble of vtc_flow[0] is the IPv6 version and must be set: a
 	// zeroed default produces a header receivers parse as invalid IPv6, which a
-	// synthetic program run never validates.
-	__builtin_memset(outer->vtc_flow, 0, sizeof(outer->vtc_flow));
+	// synthetic program run never validates. The traffic class is 0, and the
+	// low 20 bits carry the flow's label (flow_label).
 	outer->vtc_flow[0] = 0x60;
+	outer->vtc_flow[1] = (__u8) ((label >> 16) & 0x0F);
+	outer->vtc_flow[2] = (__u8) (label >> 8);
+	outer->vtc_flow[3] = (__u8) label;
 	outer->payload_len = inner_payload_len_plus_ip6hdr;
 	outer->nexthdr = NAT_IPPROTO_IPV6;
 	outer->hop_limit = 64;
