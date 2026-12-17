@@ -91,15 +91,16 @@ type Decision struct {
 // Verify checks a bearer token against one network's configuration.
 //
 // The token must be signed by a key of a listed issuer, with the algorithm
-// that key fixes, and must name one of the configuration's audiences, on
-// req.Host when it is set. Its "exp" and
-// "iat" are required, with Leeway on each time, and its lifetime must be
-// within its issuer's maximum. It must carry its issuer's required claims and
-// a token ID. A device credential, a token that names a key in "cnf", needs
-// no token ID: its issuer must allow device credentials, its lifetime must be
-// within that maximum, and req.ProveKey must find the request proved the key.
-// A token that matches no rule is refused. A configuration rendered more than MaxConfigAge ago, or stamped
-// more than Leeway in the future, refuses every token.
+// that key fixes, and must name one of the configuration's audiences on
+// req.Host, or any of them only when req.AnyAudience is set and Host is
+// empty. Its "exp" and "iat" are required, with Leeway on each time, and its
+// lifetime must be within its issuer's maximum. It must carry its issuer's
+// required claims and a token ID. A device credential, a token that names a
+// key in "cnf", needs no token ID: its issuer must allow device credentials,
+// its lifetime must be within that maximum, and req.ProveKey must find the
+// request proved the key. A token that matches no rule is refused. A
+// configuration rendered more than MaxConfigAge ago, or stamped more than
+// Leeway in the future, refuses every token.
 //
 // On refusal, the error is a RefusalError with a fixed reason.
 func Verify(cfg *Config, req Request) (Decision, error) {
