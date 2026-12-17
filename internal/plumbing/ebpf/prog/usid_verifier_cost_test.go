@@ -33,7 +33,13 @@ import (
 //
 // Kernel 7.0's verifier raised it from 24,000 to 28,000. With the same source
 // and clang 18, usid_ingress costs 21,840 on kernel 6.17 and 24,292 on 7.0.
-const verifierCostBudget = 28000
+//
+// Translating ICMP errors about VIP flows for their backends raised it from
+// 28,000 to 32,000. usid_ingress verifies two more global functions,
+// vip_icmp_ingress and vip_siit_icmp_ingress, once each: on the same CI
+// runner it went from 22,615 to 28,703 instructions, and usid_egress stayed
+// at 25,967.
+const verifierCostBudget = 32000
 
 var processedInsns = regexp.MustCompile(`processed (\d+) insns`)
 
