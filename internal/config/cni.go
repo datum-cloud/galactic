@@ -123,6 +123,20 @@ const (
 	// route, which is no egress capability rather than an error.
 	EnvCNIEgressShardSIDs = "GALACTIC_CNI_EGRESS_SHARD_SIDS"
 
+	// EnvCNIEgressShardSIDsByNode gives individual nodes their own
+	// EnvCNIEgressShardSIDs list: entries separated by semicolons or newlines,
+	// each "node=sid[,sid...]", the syntax of EnvCNIEBPFInterfacesByNode. A
+	// listed node's entry replaces the shared list; other nodes keep it.
+	//
+	// Ordered mode picks the first shard in the list that resolves, so this is
+	// how a node that runs a shard of its own puts that shard first while
+	// every other node keeps its own order: local-first ordering from one
+	// DaemonSet. Hashed mode reads neither list.
+	//
+	// Read only by galactic-cni init, which writes the node's resolved list
+	// into the conflist in place of the shared one; see ResolveEgressShardSIDs.
+	EnvCNIEgressShardSIDsByNode = "GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE"
+
 	// EnvCNIDANDir overrides where Directly Attachable Network files are
 	// written, for a node whose shim reads somewhere other than the default.
 	//
@@ -462,6 +476,71 @@ func ParseEgressShardSIDs(raw string) ([]net.IP, error) {
 		sids = append(sids, sid)
 	}
 	return sids, nil
+}
+
+// ResolveEgressShardSIDs returns node's egress shard list: its entry in
+// EnvCNIEgressShardSIDsByNode when it has one, otherwise EnvCNIEgressShardSIDs
+// verbatim. It reads both through getenv.
+//
+// A malformed EnvCNIEgressShardSIDsByNode, or one set where node is empty, is
+// an error, so a typo stops galactic-cni init instead of quietly giving the
+// node the shared order. own reports whether the list came from node's own
+// entry.
+func ResolveEgressShardSIDs(getenv func(string) string, node string) (sids string, own bool, err error) {
+	shared := getenv(EnvCNIEgressShardSIDs)
+	raw := getenv(EnvCNIEgressShardSIDsByNode)
+	if strings.TrimSpace(raw) == "" {
+		return shared, false, nil
+	}
+	byNode, err := ParseEgressShardSIDsByNode(raw)
+	if err != nil {
+		return "", false, err
+	}
+	if node == "" {
+		return "", false, fmt.Errorf("%s is set but the node name is unknown", EnvCNIEgressShardSIDsByNode)
+	}
+	list, ok := byNode[node]
+	if !ok {
+		return shared, false, nil
+	}
+	return list, true, nil
+}
+
+// ParseEgressShardSIDsByNode parses EnvCNIEgressShardSIDsByNode into each
+// node's comma-separated SID list, in the order given. Entries are separated
+// by semicolons or newlines, and blank entries are skipped, so a YAML block
+// scalar with a trailing newline works. An entry without "=", an empty node
+// name, a node listed twice, an entry with no SIDs or an entry that
+// ParseEgressShardSIDs rejects is an error.
+func ParseEgressShardSIDsByNode(raw string) (map[string]string, error) {
+	out := make(map[string]string)
+	for entry := range strings.FieldsFuncSeq(raw, func(r rune) bool { return r == ';' || r == '\n' }) {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		node, list, ok := strings.Cut(entry, "=")
+		node = strings.TrimSpace(node)
+		if !ok || node == "" {
+			return nil, fmt.Errorf("%s entry %q is not node=sid[,sid...]", EnvCNIEgressShardSIDsByNode, entry)
+		}
+		if _, dup := out[node]; dup {
+			return nil, fmt.Errorf("%s lists node %q twice", EnvCNIEgressShardSIDsByNode, node)
+		}
+		sids, err := ParseEgressShardSIDs(list)
+		if err != nil {
+			return nil, fmt.Errorf("%s entry for node %q: %w", EnvCNIEgressShardSIDsByNode, node, err)
+		}
+		if len(sids) == 0 {
+			return nil, fmt.Errorf("%s entry for node %q names no shard SIDs", EnvCNIEgressShardSIDsByNode, node)
+		}
+		parts := make([]string, len(sids))
+		for i, sid := range sids {
+			parts[i] = sid.String()
+		}
+		out[node] = strings.Join(parts, ",")
+	}
+	return out, nil
 }
 
 // nat64PrefixLen is the only NAT64 prefix length the shard datapath supports.

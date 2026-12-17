@@ -298,7 +298,10 @@ shard is ready takes the shard without crossing the underlay
 ([Local NAT shards](../worker/contract.md#local-nat-shards)). Its tenants
 choose from a second view of each group in which the local shard is alive,
 and ordered mode places its routes on the local shard when that shard comes
-first among the usable shards of the list. Every other VPC, and every node
+first among the usable shards of the list; give each such node its own
+order with
+[`GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE`](configuration.md#per-node-shard-order).
+Every other VPC, and every node
 without galactic-worker, behaves as described above. An edge node running
 the cluster's only shard therefore has no active member for a VPC that does
 not take the local shard. It also has no tenant, so

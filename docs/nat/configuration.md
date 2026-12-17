@@ -485,10 +485,11 @@ tenant VRFs' egress routes toward — in practice its own site's edge shards, an
 install a route toward IPv4 reachability. Both are separate from anything
 on the shard nodes themselves.
 
-| Option               | Environment Variable              | Set on                                            | Default                         | Required |
-| -------------------- | --------------------------------- | ------------------------------------------------- | ------------------------------- | -------- |
-| Live shard SID list  | `GALACTIC_CNI_EGRESS_SHARD_SIDS`  | `galactic-cni`'s `install-cni` **init** container | _(empty — no shard configured)_ | No       |
-| NAT64 prefixes       | `GALACTIC_CNI_NAT64_PREFIX`       | `galactic-cni`'s `install-cni` **init** container | _(empty — no NAT64)_            | No       |
+| Option               | Environment Variable                     | Set on                                            | Default                                     | Required |
+| -------------------- | ---------------------------------------- | ------------------------------------------------- | ------------------------------------------- | -------- |
+| Live shard SID list  | `GALACTIC_CNI_EGRESS_SHARD_SIDS`         | `galactic-cni`'s `install-cni` **init** container | _(empty — no shard configured)_             | No       |
+| Per-node shard order | `GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE` | `galactic-cni`'s `install-cni` **init** container | _(unset — every node uses the shared list)_ | No       |
+| NAT64 prefixes       | `GALACTIC_CNI_NAT64_PREFIX`              | `galactic-cni`'s `install-cni` **init** container | _(empty — no NAT64)_                        | No       |
 
 One SID per shard covers both address families, so enabling NAT64 adds no
 entry to the SID list — only the prefixes.
@@ -529,6 +530,34 @@ lab, dfw's two edge shards; sjc and iad list their single edge shard):
 - name: GALACTIC_CNI_EGRESS_SHARD_SIDS
   value: "2001:db8:ff01:2002:e001::,2001:db8:ff01:2003:e001::"
 ```
+
+### Per-node shard order
+
+Ordered mode takes the first usable shard in the list, and every node reads
+the same list. A node that runs a shard of its own uses it first only when
+that shard comes first ([Local NAT shards](../worker/contract.md#local-nat-shards)),
+so local-first ordering needs a different order on each such node.
+`GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE` gives a node its own list, in the
+syntax of `GALACTIC_CNI_EBPF_INTERFACES_BY_NODE`: entries separated by
+semicolons or newlines, each `node=sid[,sid...]`. A listed node's entry
+replaces `GALACTIC_CNI_EGRESS_SHARD_SIDS` in its conflist; a node without an
+entry keeps the shared list. For two combined nodes that each run a shard:
+
+```yaml
+- name: GALACTIC_CNI_EGRESS_SHARD_SIDS
+  value: "2001:db8:ff01:2002:e001::,2001:db8:ff01:2003:e001::"
+- name: GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE
+  value: |
+    edge-a=2001:db8:ff01:2002:e001::,2001:db8:ff01:2003:e001::
+    edge-b=2001:db8:ff01:2003:e001::,2001:db8:ff01:2002:e001::
+```
+
+Each node's tenants use their own shard, fall back to the other while it is
+down, and return when it recovers. Compute nodes without an entry use the
+shared list. `galactic-cni init` matches entries against `NODE_NAME` and
+fails on an entry without `=`, an empty node name, a node listed twice, an
+entry with no SIDs or a SID that does not parse. Hashed mode reads neither
+list for placement.
 
 **Must be set on the init container specifically, not the long-running
 `credential-refresh` container** — env vars don't propagate across

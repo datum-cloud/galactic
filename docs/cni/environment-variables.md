@@ -54,7 +54,7 @@ they resolve only `LogFile`/`LogLevel` from `HostConf` — never `NodeName` or
 | Namespace             | `namespace` field in the CNI config JSON → `GALACTIC_CNI_NAMESPACE` env → `HostConf.Namespace`                                                                                                                                   | `galactic-system`                    | `galactic-veth`, `galactic-tap`, `galactic-bgp` |
 | Log file              | `GALACTIC_CNI_LOG_FILE` env → `HostConf.LogFile`                                                                                                                                                                                 | `/var/log/galactic/galactic-cni.log` | every binary in the chain                       |
 | Log level             | `GALACTIC_CNI_LOG_LEVEL` env → `HostConf.LogLevel`                                                                                                                                                                               | `info`                               | every binary in the chain                       |
-| Egress shard SIDs     | `GALACTIC_CNI_EGRESS_SHARD_SIDS` env (`galactic-cni init`/`run` only) → `HostConf.EgressShardSIDs`                                                                                                                               | _(empty: no shard configured)_       | `galactic-cni init`, `galactic-bgp`             |
+| Egress shard SIDs     | this node's `GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE` entry, else `GALACTIC_CNI_EGRESS_SHARD_SIDS` env (`galactic-cni init`/`run` only) → `HostConf.EgressShardSIDs`                                                              | _(empty: no shard configured)_       | `galactic-cni init`, `galactic-bgp`             |
 | NAT64 prefix          | `GALACTIC_CNI_NAT64_PREFIX` env (`galactic-cni init`/`run` only) → `HostConf.NAT64Prefix`                                                                                                                                        | _(empty: no NAT64)_                  | `galactic-cni init`, `galactic-bgp`             |
 | eBPF interfaces       | `GALACTIC_CNI_EBPF_INTERFACES` env → `HostConf.EBPFInterfaces` (bridged back into the env var for `galactic-bgp`'s own process, see below) → auto-detect (interface(s) carrying the default IPv6 route)                          | _(auto-detected)_                    | `galactic-cni init`/`run`, `galactic-bgp`       |
 | eBPF public interface | `GALACTIC_CNI_EBPF_PUBLIC_INTERFACE` env, this node's entry or the bare name (`galactic-cni init`/`run` only) → `HostConf.EBPFPublicInterface` (bridged into the env var for `galactic-bgp`)                                     | _(empty: no public side)_            | `galactic-cni init`/`run`, `galactic-bgp`       |
@@ -346,6 +346,31 @@ read only to move VRFs back onto it when switching to ordered mode.
 
 **Type:** comma-separated string · **Default:** _(empty — no shard
 configured)_
+
+## `GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE`
+
+Gives individual nodes their own `GALACTIC_CNI_EGRESS_SHARD_SIDS` list, so
+one DaemonSet can put each combined node's own shard first (local-first
+ordering). Entries are separated by semicolons or newlines, each
+`node=sid[,sid...]`, the syntax of `GALACTIC_CNI_EBPF_INTERFACES_BY_NODE`:
+
+```yaml
+- name: GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE
+  value: |
+    edge-a=2001:db8:ff01:2002:e001::,2001:db8:ff01:2003:e001::
+    edge-b=2001:db8:ff01:2003:e001::,2001:db8:ff01:2002:e001::
+```
+
+`galactic-cni init` matches the entry against its node name and writes it
+into `HostConf.EgressShardSIDs` in place of the shared list, so CNI ADD and
+`galactic-cni run` read the node's own order. A node without an entry keeps
+the shared list. A malformed value, a node listed twice, an entry with no
+SIDs, a SID that does not parse, or a value set where the node name is
+unknown fails `init`. Set it on the `install-cni` init container, beside
+`GALACTIC_CNI_EGRESS_SHARD_SIDS`. See
+[Per-node shard order](../nat/configuration.md#per-node-shard-order).
+
+**Type:** string · **Default:** _(unset)_
 
 ## `GALACTIC_CNI_EGRESS_MODE`
 
