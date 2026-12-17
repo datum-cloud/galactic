@@ -185,8 +185,8 @@ field; as of this writing it is still env-only.
   fabric. Private-service tunnel packets keep to the fabric through
   `fabric_uplink_table`, and are dropped while no fabric uplink has carrier
   and a neighbor. Unset, or on a node with no entry and no bare name, every
-  selected interface is unassigned and replies take the first one with
-  carrier and a neighbor, as before. Set it on both the `install-cni` and
+  selected interface is unassigned and replies spread across every uplink
+  with carrier and a neighbor. Set it on both the `install-cni` and
   `credential-refresh` containers, like the per-node list.
 
   **Type:** string · **Default:** _(unset)_

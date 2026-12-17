@@ -86,7 +86,7 @@ A successful engine update, BGP advertisement and backend binding are distinct s
 - `edge_return` drops oversized replies without generating ICMP. TCP MSS clamping reduces that risk; large UDP replies and client ICMP do not gain transparent end-to-end PMTU translation.
 - An IPv4 VIP must not also be a shard's IPv4 masquerade address: the earlier gateway dispatcher slot would claim that address's NAT64 replies.
 - The Local handoff needs `GALACTIC_GATEWAY_XDP_ATTACH=dispatch`: `local_rx` reads the metadata a dispatcher slot sets, and its readiness waits for that slot. The gateway refuses to start with the Worker socket and `direct`.
-- A local backend's replies need `public_uplink_table` on the gateway node. They leave through that table's link, which need not be the device the request arrived on.
+- A local backend's replies need `public_uplink_table` on the gateway node. They leave through one of that table's live rows, which need not be the device the request arrived on.
 
 ## Implementation entry points
 

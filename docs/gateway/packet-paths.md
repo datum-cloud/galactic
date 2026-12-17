@@ -491,7 +491,8 @@ Whether a reply crosses an edge node at all depends on the site:
 
 `usid_egress` rewrites the MACs and `bpf_redirect`s with no FIB lookup, to one
 of the live `public_uplink_table` rows `srv6.ResolvePublicUplinks` resolved,
-one per interface from `attach.ResolveInterfaces`. It picks the row per flow:
+one per interface from `attach.ResolveInterfaces`, or only the public side's
+when `GALACTIC_CNI_EBPF_PUBLIC_INTERFACE` names one. It picks the row per flow:
 the kernel's flow hash selects one of `public_uplink_slot_table`'s 64 slots,
 which `galactic-cni` assigns to the live rows by rendezvous hashing. A flow
 keeps one uplink, and replies spread across all live ones.

@@ -49,7 +49,9 @@ flow for a backend on this node can arrive on any.
 Replies do not follow this setting. A DSR backend's reply leaves its node
 through `public_uplink_table`, which `galactic-cni` fills with one row per
 interface it resolves (`GALACTIC_CNI_EBPF_INTERFACES`, or its auto-detected
-uplinks), up to 8. A row is live while its interface has carrier and a
+uplinks), up to 8, or with only the public side's row when
+`GALACTIC_CNI_EBPF_PUBLIC_INTERFACE` names one. A private-service tunnel
+packet leaves through `fabric_uplink_table` instead. A row is live while its interface has carrier and a
 resolved router, and goes down, then up again, as they change. While any
 interface resolves through an IPv6 default route, the interfaces without one
 stay down. `usid_egress`
