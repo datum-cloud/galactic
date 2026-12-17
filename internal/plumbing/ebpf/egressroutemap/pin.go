@@ -71,16 +71,24 @@ func OpenPinnedNodeSourceAddress(pinDir string) (*NodeSourceAddress, io.Closer, 
 	return NewNodeSourceAddress(usidmap.KernelTable{Map: m}), m, nil
 }
 
-// OpenPinnedPublicUplink opens public_uplink_table from its pinned path under
-// pinDir and returns a wrapper. See OpenPinnedEgressRouteTable for the pinning
-// convention and close contract.
+// OpenPinnedPublicUplink opens public_uplink_table and
+// public_uplink_slot_table from their pinned paths under pinDir and returns a
+// wrapper. See OpenPinnedEgressRouteTable for the pinning convention and close
+// contract.
 func OpenPinnedPublicUplink(pinDir string) (*PublicUplink, io.Closer, error) {
 	m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, prog.UsidMapPublicUplinkTable), nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("egressroutemap: open pinned map %q under %q: %w",
 			prog.UsidMapPublicUplinkTable, pinDir, err)
 	}
-	return NewPublicUplink(usidmap.KernelTable{Map: m}), m, nil
+	slots, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, prog.UsidMapPublicUplinkSlotTable), nil)
+	if err != nil {
+		_ = m.Close()
+		return nil, nil, fmt.Errorf("egressroutemap: open pinned map %q under %q: %w",
+			prog.UsidMapPublicUplinkSlotTable, pinDir, err)
+	}
+	return NewPublicUplink(usidmap.KernelTable{Map: m}, usidmap.KernelTable{Map: slots}),
+		closers{m, slots}, nil
 }
 
 // OpenPinnedShardGroupTable opens egress_shard_groups from its pinned path

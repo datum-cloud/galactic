@@ -203,19 +203,20 @@ func (c Counts) LogAttrs() []any {
 	}
 }
 
-// UplinkResolver resolves this node's fabric-uplink next hop: the link index
-// and the destination and source MACs public_uplink_table holds.
-type UplinkResolver func() (linkIndex int, dmac, smac net.HardwareAddr, err error)
+// UplinkResolver resolves this node's fabric-uplink next hops: one
+// public_uplink_table row per uplink, a down row for one that has lost its
+// carrier or router. It returns an error when no uplink resolves.
+type UplinkResolver func() ([]egressroutemap.UplinkRow, error)
 
 // FillNode writes this node's own rows that are missing: locator_table and
 // function_table for node's Block, and node_src_addr_table. It also rewrites
-// public_uplink_table whenever the uplink it resolves differs from the one
+// each public_uplink_table row whose resolved uplink differs from the one
 // stored, so a reply never stays pinned to an uplink that lost its carrier or
 // neighbor. A node with no SRv6 identity writes nothing.
 //
-// uplinkErr reports a public uplink that could not be resolved, which needs a
-// converged underlay neighbor and is retried by the next fill rather than
-// treated as a failure; the stored row is kept. err reports every other
+// uplinkErr reports public uplinks none of which could be resolved, which
+// needs a converged underlay neighbor and is retried by the next fill rather
+// than treated as a failure; the stored rows are kept. err reports every other
 // failure; each row is attempted regardless.
 func (m *Maps) FillNode(node Node, resolveUplink UplinkResolver) (written Counts, uplinkErr, err error) {
 	if !node.Configured() {
@@ -258,9 +259,9 @@ func (m *Maps) FillNode(node Node, resolveUplink UplinkResolver) (written Counts
 		}
 	}
 
-	if linkIndex, dmac, smac, err := resolveUplink(); err != nil {
+	if rows, err := resolveUplink(); err != nil {
 		uplinkErr = fmt.Errorf("resolve public uplink: %w", err)
-	} else if changed, err := m.PublicUplink.Update(linkIndex, dmac, smac); err != nil {
+	} else if changed, err := m.PublicUplink.UpdateRows(rows); err != nil {
 		errs = append(errs, err)
 	} else if changed {
 		written.PublicUplink++

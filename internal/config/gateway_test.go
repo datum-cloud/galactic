@@ -5,6 +5,7 @@
 package config
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -345,5 +346,86 @@ func TestGatewayConfigProjectServices(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Interface names and an error fragment for the public interface tests.
+const (
+	testPublicA   = "up0"
+	testPublicB   = "up1"
+	errEmptyEntry = "empty entry"
+)
+
+// TestGatewayConfigPublicInterfaces covers the list setting, its one-entry
+// alias, and the forms Validate rejects.
+func TestGatewayConfigPublicInterfaces(t *testing.T) {
+	tests := []struct {
+		name    string
+		env     map[string]string
+		want    []string
+		wantErr string
+	}{
+		{
+			name: "list", env: map[string]string{EnvGatewayPublicInterfaces: "up0, up1"},
+			want: []string{testPublicA, testPublicB},
+		},
+		{
+			name: "one-entry list", env: map[string]string{EnvGatewayPublicInterfaces: testPublicA},
+			want: []string{testPublicA},
+		},
+		{name: "singular alias", env: map[string]string{EnvGatewayPublicInterface: testPublicA}, want: []string{testPublicA}},
+		{
+			name:    "both set",
+			env:     map[string]string{EnvGatewayPublicInterface: testPublicA, EnvGatewayPublicInterfaces: "up0,up1"},
+			wantErr: "not both",
+		},
+		{name: errEmptyEntry, env: map[string]string{EnvGatewayPublicInterfaces: "up0,,up1"}, wantErr: errEmptyEntry},
+		{name: "trailing comma", env: map[string]string{EnvGatewayPublicInterfaces: "up0,"}, wantErr: errEmptyEntry},
+		{
+			name:    "duplicate entry",
+			env:     map[string]string{EnvGatewayPublicInterfaces: "up0,up1, up0"},
+			wantErr: "more than once",
+		},
+		{name: "neither set", env: map[string]string{}, wantErr: "public interface is required"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(EnvGatewayNodeName, testGatewayNodeName)
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
+			cfg := NewGatewayConfig()
+			err := cfg.Validate()
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Validate() = %v, want an error containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Validate() = %v", err)
+			}
+			if !slices.Equal(cfg.PublicInterfaces, tt.want) {
+				t.Errorf("PublicInterfaces = %v, want %v", cfg.PublicInterfaces, tt.want)
+			}
+		})
+	}
+}
+
+// TestGatewayConfigPublicInterfacesFlag: the list flag sets PublicInterfaces.
+func TestGatewayConfigPublicInterfacesFlag(t *testing.T) {
+	t.Setenv(EnvGatewayNodeName, testGatewayNodeName)
+	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	flags.String("gateway-public-interfaces", "", "")
+	if err := flags.Set("gateway-public-interfaces", "up0,up1"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := NewGatewayConfig()
+	cfg.BindFlags(flags)
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() = %v", err)
+	}
+	if want := []string{testPublicA, testPublicB}; !slices.Equal(cfg.PublicInterfaces, want) {
+		t.Errorf("PublicInterfaces = %v, want %v", cfg.PublicInterfaces, want)
 	}
 }

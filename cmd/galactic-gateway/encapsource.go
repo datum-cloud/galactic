@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -179,6 +180,16 @@ func encapSourceIsNodeLocator(
 		return false
 	}
 	return true
+}
+
+// usidIngressAttachedToAll reports whether attached holds for every one of
+// ifaces, and there is at least one. edge_lb runs on every public uplink, so a
+// flow for a backend on this node can arrive on any of them, and one arriving
+// where usid_ingress is not receiving meets the discard route for the node's
+// own locator. Local delivery is reported only once every uplink hands such a
+// flow up.
+func usidIngressAttachedToAll(ifaces []string, attached func(string) bool) bool {
+	return len(ifaces) > 0 && !slices.ContainsFunc(ifaces, func(iface string) bool { return !attached(iface) })
 }
 
 // usidIngressAttached reports whether usid_ingress receives the traffic on

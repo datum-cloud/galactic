@@ -634,6 +634,211 @@ func TestResolvePublicUplink_SkipsAnUplinkWithoutCarrier(t *testing.T) {
 	}
 }
 
+// TestResolvePublicUplinks_OneRowPerUplink covers an edge node with routed
+// uplinks to several upstream routers: every uplink gets its own row, in
+// attach.ResolveInterfaces order, and one without carrier gets a down row
+// rather than being dropped, so the rows after it keep their positions.
+func TestResolvePublicUplinks_OneRowPerUplink(t *testing.T) {
+	requireRoot(t)
+
+	names := []string{"srv6pups0", "srv6pups1", "srv6pups2"}
+	macs := []net.HardwareAddr{
+		{0xAA, 0xAA, 0xAA, 0xAA, 0xAB, 0x00},
+		{0xAA, 0xAA, 0xAA, 0xAA, 0xAB, 0x01},
+		{0xAA, 0xAA, 0xAA, 0xAA, 0xAB, 0x02},
+	}
+	const downIndex = 1
+	t.Setenv(config.EnvCNIEBPFInterfaces, strings.Join(names, ","))
+
+	nsObj, err := ns.TempNetNS()
+	if err != nil {
+		t.Fatalf("create test netns: %v", err)
+	}
+	defer func() { _ = nsObj.Close() }()
+
+	wantIndex := make([]int, len(names))
+	err = nsObj.Do(func(_ ns.NetNS) error {
+		for i, name := range names {
+			if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}); err != nil {
+				return fmt.Errorf("add dummy link: %w", err)
+			}
+			link, err := netlink.LinkByName(name)
+			if err != nil {
+				return fmt.Errorf("look up link: %w", err)
+			}
+			if err := netlink.NeighAdd(&netlink.Neigh{
+				LinkIndex:    link.Attrs().Index,
+				Family:       netlink.FAMILY_V6,
+				State:        netlink.NUD_PERMANENT,
+				IP:           net.ParseIP(fmt.Sprintf("2001:db8:b:%d::1", i)),
+				HardwareAddr: macs[i],
+			}); err != nil {
+				return fmt.Errorf("add neighbor: %w", err)
+			}
+			if i == downIndex {
+				continue
+			}
+			if err := netlink.LinkSetUp(link); err != nil {
+				return fmt.Errorf("set link up: %w", err)
+			}
+			wantIndex[i] = link.Attrs().Index
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+
+	var rows []egressroutemap.UplinkRow
+	err = nsObj.Do(func(_ ns.NetNS) error {
+		var doErr error
+		rows, doErr = ResolvePublicUplinks()
+		return doErr
+	})
+	if err != nil {
+		t.Fatalf("ResolvePublicUplinks: %v", err)
+	}
+	if len(rows) != len(names) {
+		t.Fatalf("ResolvePublicUplinks() = %d rows, want %d", len(rows), len(names))
+	}
+	for i, r := range rows {
+		if i == downIndex {
+			if r.Live() {
+				t.Errorf("row %d = %+v, want down (no carrier)", i, r)
+			}
+			continue
+		}
+		if r.LinkIndex != wantIndex[i] || r.DMAC.String() != macs[i].String() {
+			t.Errorf("row %d = %d %s, want %d %s", i, r.LinkIndex, r.DMAC, wantIndex[i], macs[i])
+		}
+	}
+}
+
+// TestResolvePublicUplinks_DefaultRouteUplinkOutranksSoleNeighbor covers a
+// node with one public uplink, whose router is its IPv6 default gateway, and
+// one private segment found through BGP-learned routes, with a single peer
+// node resolved on it. The peer is not a router, so its row stays down while
+// the public uplink resolves. Once the public uplink's gateway is unresolved,
+// the private segment takes over, the failover a single row gave before.
+func TestResolvePublicUplinks_DefaultRouteUplinkOutranksSoleNeighbor(t *testing.T) {
+	requireRoot(t)
+
+	const (
+		publicName  = "srv6pubdef0"
+		privateName = "srv6privsole0"
+		gateway     = "2001:db8:c::1"
+	)
+	gwMAC := net.HardwareAddr{0xAA, 0xAA, 0xAA, 0xAA, 0xAC, 0x01}
+	peerMAC := net.HardwareAddr{0xAA, 0xAA, 0xAA, 0xAA, 0xAC, 0x02}
+	t.Setenv(config.EnvCNIEBPFInterfaces, publicName+","+privateName)
+
+	nsObj, err := ns.TempNetNS()
+	if err != nil {
+		t.Fatalf("create test netns: %v", err)
+	}
+	defer func() { _ = nsObj.Close() }()
+
+	var publicIndex, privateIndex int
+	addLink := func(name, addr string) (netlink.Link, error) {
+		if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}); err != nil {
+			return nil, fmt.Errorf("add dummy link: %w", err)
+		}
+		link, err := netlink.LinkByName(name)
+		if err != nil {
+			return nil, fmt.Errorf("look up link: %w", err)
+		}
+		if err := netlink.LinkSetUp(link); err != nil {
+			return nil, fmt.Errorf("set link up: %w", err)
+		}
+		a, err := netlink.ParseAddr(addr)
+		if err != nil {
+			return nil, fmt.Errorf("parse addr: %w", err)
+		}
+		a.Flags = unix.IFA_F_NODAD
+		if err := netlink.AddrAdd(link, a); err != nil {
+			return nil, fmt.Errorf("add addr: %w", err)
+		}
+		return link, nil
+	}
+	err = nsObj.Do(func(_ ns.NetNS) error {
+		public, err := addLink(publicName, "2001:db8:c::2/64")
+		if err != nil {
+			return err
+		}
+		publicIndex = public.Attrs().Index
+		if err := netlink.NeighAdd(&netlink.Neigh{
+			LinkIndex: publicIndex, Family: netlink.FAMILY_V6, State: netlink.NUD_PERMANENT,
+			IP: net.ParseIP(gateway), HardwareAddr: gwMAC,
+		}); err != nil {
+			return fmt.Errorf("add gateway neighbor: %w", err)
+		}
+		if err := netlink.RouteAdd(&netlink.Route{
+			LinkIndex: publicIndex, Family: netlink.FAMILY_V6, Gw: net.ParseIP(gateway),
+		}); err != nil {
+			return fmt.Errorf("add default route: %w", err)
+		}
+
+		private, err := addLink(privateName, "2001:db8:d::2/64")
+		if err != nil {
+			return err
+		}
+		privateIndex = private.Attrs().Index
+		if err := netlink.NeighAdd(&netlink.Neigh{
+			LinkIndex: privateIndex, Family: netlink.FAMILY_V6, State: netlink.NUD_PERMANENT,
+			IP: net.ParseIP("2001:db8:d::3"), HardwareAddr: peerMAC,
+		}); err != nil {
+			return fmt.Errorf("add peer neighbor: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("setup: %v", err)
+	}
+
+	resolve := func() []egressroutemap.UplinkRow {
+		t.Helper()
+		var rows []egressroutemap.UplinkRow
+		if err := nsObj.Do(func(_ ns.NetNS) error {
+			var doErr error
+			rows, doErr = ResolvePublicUplinks()
+			return doErr
+		}); err != nil {
+			t.Fatalf("ResolvePublicUplinks: %v", err)
+		}
+		if len(rows) != 2 {
+			t.Fatalf("ResolvePublicUplinks() = %d rows, want 2", len(rows))
+		}
+		return rows
+	}
+
+	rows := resolve()
+	if rows[0].LinkIndex != publicIndex || rows[0].DMAC.String() != gwMAC.String() {
+		t.Errorf("public row = %d %s, want %d %s (its default gateway)", rows[0].LinkIndex, rows[0].DMAC,
+			publicIndex, gwMAC)
+	}
+	if rows[1].Live() {
+		t.Errorf("private row = %+v, want down while the public uplink resolves through its default route", rows[1])
+	}
+
+	// The public uplink's gateway goes unresolved: the private segment is the
+	// only uplink left and takes the replies.
+	if err := nsObj.Do(func(_ ns.NetNS) error {
+		return netlink.NeighDel(&netlink.Neigh{
+			LinkIndex: publicIndex, Family: netlink.FAMILY_V6, IP: net.ParseIP(gateway),
+		})
+	}); err != nil {
+		t.Fatalf("delete gateway neighbor: %v", err)
+	}
+	rows = resolve()
+	if rows[0].Live() {
+		t.Errorf("public row = %+v, want down with its gateway unresolved", rows[0])
+	}
+	if rows[1].LinkIndex != privateIndex || rows[1].DMAC.String() != peerMAC.String() {
+		t.Errorf("private row = %d %s, want %d %s (the fallback)", rows[1].LinkIndex, rows[1].DMAC, privateIndex,
+			peerMAC)
+	}
+}
+
 // uplinkNeigh is one neighbor entry resolveUplinkCase installs.
 type uplinkNeigh struct {
 	ip  string

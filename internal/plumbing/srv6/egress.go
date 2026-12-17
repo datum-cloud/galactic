@@ -218,39 +218,96 @@ func EgressDefaultRouteDel(tableID uint32) error {
 	return table.Unregister(tableID, egressroutemap.DefaultPrefix)
 }
 
-// ResolvePublicUplink returns the fabric uplink's link index and the
-// destination and source MACs a DSR backend's VIP-sourced reply is redirected
-// toward, regardless of that reply's own destination. See struct
-// public_uplink_value in usid.c for how the datapath uses them.
+// ResolvePublicUplinks returns this node's public_uplink_table rows: one per
+// SRv6/underlay-facing interface, in attach.ResolveInterfaces order, each the
+// interface's link index and the destination and source MACs a DSR backend's
+// VIP-sourced reply is redirected toward, regardless of that reply's own
+// destination. See struct public_uplink_value in usid.c for how the datapath
+// picks among them.
 //
 // The interfaces come from attach.ResolveInterfaces, so this cannot disagree
-// with where the datapath is attached. The datapath needs one next hop for
-// every reply, so this picks the uplink's router instead of doing a
-// destination-specific route lookup: the gateway of the IPv6 default route
+// with where the datapath is attached. The datapath needs one next hop per
+// uplink for every reply, so this picks each uplink's router instead of doing
+// a destination-specific route lookup: the gateway of the IPv6 default route
 // through the uplink, or, with no default route there, the uplink's only
-// neighbor. See resolveUplinkNeighbor for the exact rule. On a node with
-// several uplinks, such as a compute node dual-homed to two edge nodes, it
-// takes the first in that order that has carrier and a resolved router, so a
-// reply is never sent toward an edge node that is gone. Returns an error when
-// no uplink qualifies.
-func ResolvePublicUplink() (linkIndex int, dmac, smac net.HardwareAddr, err error) {
+// neighbor. See resolveUplinkNeighbor for the exact rule. An uplink without
+// carrier or a resolved router gets a down row, so a reply is never sent
+// toward an edge node that is gone while another uplink still reaches one.
+// Interfaces past egressroutemap.PublicUplinkRows get no row.
+//
+// An uplink whose router comes from an IPv6 default route outranks one whose
+// router is only its sole resolved neighbor: while any uplink resolves through
+// a default route, an uplink without one gets a down row. The interfaces
+// include those found only through BGP-learned routes, and on such a private
+// segment the sole neighbor is another node in the site, not a router. One
+// that does not run the return program for the VIP drops the reply. The sole
+// neighbor rule is used only when no default-route uplink resolves, the same
+// failover a single row gave before.
+//
+// Returns an error, and no rows, when no uplink qualifies: a caller then keeps
+// the rows it holds, as it did before more than one uplink was used.
+func ResolvePublicUplinks() ([]egressroutemap.UplinkRow, error) {
 	names, err := attach.ResolveInterfaces()
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("resolve SRv6/underlay-facing interface: %w", err)
+		return nil, fmt.Errorf("resolve SRv6/underlay-facing interface: %w", err)
 	}
 	if len(names) == 0 {
-		return 0, nil, nil, errors.New("attach.ResolveInterfaces returned no interfaces")
+		return nil, errors.New("attach.ResolveInterfaces returned no interfaces")
+	}
+	if len(names) > egressroutemap.PublicUplinkRows {
+		names = names[:egressroutemap.PublicUplinkRows]
 	}
 
-	var errs []error
-	for _, name := range names {
-		linkIndex, dmac, smac, err := resolveUplinkNeighbor(name)
-		if err == nil {
-			return linkIndex, dmac, smac, nil
-		}
-		errs = append(errs, err)
+	type candidate struct {
+		row        egressroutemap.UplinkRow
+		viaDefault bool
 	}
-	return 0, nil, nil, errors.Join(errs...)
+	candidates := make([]*candidate, len(names))
+	anyDefault := false
+	var errs []error
+	for i, name := range names {
+		linkIndex, dmac, smac, viaDefault, err := resolveUplinkNeighbor(name)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		candidates[i] = &candidate{
+			row:        egressroutemap.UplinkRow{LinkIndex: linkIndex, DMAC: dmac, SMAC: smac},
+			viaDefault: viaDefault,
+		}
+		anyDefault = anyDefault || viaDefault
+	}
+
+	rows := make([]egressroutemap.UplinkRow, len(names))
+	live := false
+	for i, c := range candidates {
+		if c == nil || (anyDefault && !c.viaDefault) {
+			continue
+		}
+		rows[i] = c.row
+		live = true
+	}
+	if !live {
+		return nil, errors.Join(errs...)
+	}
+	return rows, nil
+}
+
+// ResolvePublicUplink returns the first live row ResolvePublicUplinks
+// resolves: the first uplink, in attach.ResolveInterfaces order, that has
+// carrier and a resolved router, preferring one whose router is its IPv6
+// default gateway. Returns an error when no uplink qualifies.
+func ResolvePublicUplink() (linkIndex int, dmac, smac net.HardwareAddr, err error) {
+	rows, err := ResolvePublicUplinks()
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	for _, r := range rows {
+		if r.Live() {
+			return r.LinkIndex, r.DMAC, r.SMAC, nil
+		}
+	}
+	return 0, nil, nil, errors.New("no public uplink resolved")
 }
 
 // resolveUplinkNeighbor returns name's link index, its router's MAC and its
@@ -268,21 +325,23 @@ func ResolvePublicUplink() (linkIndex int, dmac, smac net.HardwareAddr, err erro
 //  4. With no default route and resolved entries with different MACs, it
 //     returns an error naming name rather than guess.
 //
-// It also returns an error when the link has no carrier.
-func resolveUplinkNeighbor(name string) (linkIndex int, dmac, smac net.HardwareAddr, err error) {
+// It also returns an error when the link has no carrier. viaDefault reports
+// whether the router came from an IPv6 default route (rule 1), rather than
+// from the link's only neighbor (rule 3).
+func resolveUplinkNeighbor(name string) (linkIndex int, dmac, smac net.HardwareAddr, viaDefault bool, err error) {
 	link, err := netlink.LinkByName(name)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("look up interface %q: %w", name, err)
+		return 0, nil, nil, false, fmt.Errorf("look up interface %q: %w", name, err)
 	}
 	if link.Attrs().RawFlags&unix.IFF_LOWER_UP == 0 {
-		return 0, nil, nil, fmt.Errorf("%s (an SRv6/underlay-facing interface) has no carrier", name)
+		return 0, nil, nil, false, fmt.Errorf("%s (an SRv6/underlay-facing interface) has no carrier", name)
 	}
 	smac = link.Attrs().HardwareAddr
 	linkIndex = link.Attrs().Index
 
 	neighs, err := nldump.NeighList(linkIndex, netlink.FAMILY_V6)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("list neighbors on %s: %w", name, err)
+		return 0, nil, nil, false, fmt.Errorf("list neighbors on %s: %w", name, err)
 	}
 	var usable []netlink.Neigh
 	for _, n := range neighs {
@@ -296,31 +355,31 @@ func resolveUplinkNeighbor(name string) (linkIndex int, dmac, smac net.HardwareA
 
 	gateways, err := defaultRouteGateways(linkIndex)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("list IPv6 default routes through %s: %w", name, err)
+		return 0, nil, nil, false, fmt.Errorf("list IPv6 default routes through %s: %w", name, err)
 	}
 	if len(gateways) > 0 {
 		for _, gw := range gateways {
 			for _, n := range usable {
 				if n.IP.Equal(gw) {
-					return linkIndex, n.HardwareAddr, smac, nil
+					return linkIndex, n.HardwareAddr, smac, true, nil
 				}
 			}
 		}
-		return 0, nil, nil, notConverged
+		return 0, nil, nil, false, notConverged
 	}
 
 	if len(usable) == 0 {
-		return 0, nil, nil, notConverged
+		return 0, nil, nil, false, notConverged
 	}
 	dmac = usable[0].HardwareAddr
 	for _, n := range usable[1:] {
 		if n.HardwareAddr.String() != dmac.String() {
-			return 0, nil, nil, fmt.Errorf(
+			return 0, nil, nil, false, fmt.Errorf(
 				"%s (an SRv6/underlay-facing interface) has no IPv6 default route and resolved neighbors with "+
 					"different MAC addresses (%s, %s), so its router is ambiguous", name, dmac, n.HardwareAddr)
 		}
 	}
-	return linkIndex, dmac, smac, nil
+	return linkIndex, dmac, smac, false, nil
 }
 
 // usableUplinkNeighbor reports whether n is a resolved unicast IPv6 neighbor.

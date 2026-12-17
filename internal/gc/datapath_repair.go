@@ -36,7 +36,7 @@ var (
 	}
 	listAddrsFn                                    = nldump.AddrList
 	linkByIndexFn                                  = netlink.LinkByIndex
-	resolvePublicUplinkFn attachreg.UplinkResolver = srv6.ResolvePublicUplink
+	resolvePublicUplinkFn attachreg.UplinkResolver = srv6.ResolvePublicUplinks
 )
 
 // DatapathRepairConfig is RepairAttachmentDatapath's input beyond the
