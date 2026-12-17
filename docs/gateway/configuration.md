@@ -447,8 +447,12 @@ VIPs at once. The node drops and counts an IPv4 UDP datagram with no
 checksum (`vip_udp_no_checksum`), since IPv6 requires one, and an IPv4
 fragment (`vip_ipv4_fragment`), which the gateway never sends. TCP's MSS is
 clamped so a client's segments fit the fabric once the gateway encapsulates
-them. A reply too big for the client's path is not fragmented; the ICMPv4
-error it draws goes to the VIP and the backend never learns of it. The node
+them. A reply too big for the client's path is not fragmented. The ICMPv4
+Fragmentation Needed it draws goes to the VIP, and the gateway and the
+backend's node turn it into an ICMPv6 Packet Too Big from `64:ff9b::` plus
+the router's address, quoting the backend's own reply, so the backend lowers
+its path MTU; see
+[ICMP errors about a reply](packet-paths.md#icmp-errors-about-a-reply). The node
 translates as a router does, decrementing the TTL or hop limit, and drops and
 counts a packet that would reach zero (`vip_ttl_exceeded`).
 
