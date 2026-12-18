@@ -8,6 +8,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/containernetworking/plugins/pkg/ns"
@@ -15,7 +16,9 @@ import (
 
 	workerv1alpha1 "go.datum.net/galactic/api/galactic/worker/v1alpha1"
 	"go.datum.net/galactic/internal/edge/hostattach"
+	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/forwardgatemap"
+	"go.datum.net/galactic/internal/plumbing/ebpf/localprog"
 	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
 	"go.datum.net/galactic/internal/plumbing/ebpf/tpmap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
@@ -238,4 +241,127 @@ func TestEdgeLinkSurvivesReleaseRoot(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+// edgeLocalState is what the Local pass programmed on an edge link for the
+// VPC's Local shard.
+type edgeLocalState struct {
+	link     localprog.LocalLtLinkValue
+	hasLink  bool
+	filter   string
+	prefixes []netip.Prefix
+}
+
+// edgeLocal reads the edge link ifindex's lt_link row and Local filter, and
+// the lt_guest_prefix rows of table that name it.
+func (r *rig) edgeLocal(table, ifindex uint32) edgeLocalState {
+	r.t.Helper()
+	var st edgeLocalState
+	objs := r.kernel.objs
+	st.hasLink = objs.Maps.Link.Lookup(ifindex, &st.link) == nil
+	r.in(r.node, func() error {
+		name, _, ok, err := attach.LocalFilter(int(ifindex))
+		if ok {
+			st.filter = name
+		}
+		return err
+	})
+	var (
+		k localprog.LocalLtGuestPrefixKey
+		v localprog.LocalLtGuestPrefixValue
+	)
+	it := objs.Maps.GuestPrefix.Iterate()
+	for it.Next(&k, &v) {
+		if k.TableId != table || v.LinkIfindex != ifindex {
+			continue
+		}
+		if v.Nh != edgeLinkAddr.As16() {
+			r.t.Errorf("guest prefix row of ifindex %d resolves %s", ifindex, netip.AddrFrom16(v.Nh))
+		}
+		st.prefixes = append(st.prefixes, netip.PrefixFrom(netip.AddrFrom16(k.Addr), int(k.Prefixlen)-guestPrefixFixedBits))
+	}
+	if err := it.Err(); err != nil {
+		r.t.Fatal(err)
+	}
+	slices.SortFunc(st.prefixes, comparePrefix)
+	return st
+}
+
+// TestEdgeLinkTakesLocalShardRoot gives a connector's edge link what a tenant
+// interface has while its VPC has a Local NAT shard on the node: an lt_link
+// row naming the shard's pair, local_link_rx, which hands the flows
+// usid_egress places on the shard into the pair, and a guest prefix row for
+// its address and the /96 it carries, which return replies to any address
+// the connector uses. Withdrawing the pair, the claim or the link leaves none
+// of it behind.
+func TestEdgeLinkTakesLocalShardRoot(t *testing.T) {
+	r := newRig(t, "edge-shard", xdpmode.Native)
+	v := r.vpcs[0]
+	_, idx := r.edgeRig(v)
+	connector := netip.MustParsePrefix("2001:db8:4135:c0::1:0:0/96")
+	edge := edgeClaimOf(v, 1)
+	edge.EdgeLink.Prefixes = []netip.Prefix{connector}
+	pair, edgeOnly, both := []module.Claim{shardClaim(v)}, []module.Claim{edge}, []module.Claim{shardClaim(v), edge}
+	wantPrefixes := []netip.Prefix{netip.PrefixFrom(edgeLinkAddr, 128), connector}
+	slices.SortFunc(wantPrefixes, comparePrefix)
+
+	present := func(when string) {
+		t.Helper()
+		var tenant, nat netlink.Link
+		r.in(r.node, func() error {
+			var err error
+			if tenant, err = netlink.LinkByName(linkName(v.vpc, v.natUID, intf.LocalRolePairTenant)); err != nil {
+				return err
+			}
+			nat, err = netlink.LinkByName(linkName(v.vpc, v.natUID, intf.LocalRolePairNAT))
+			return err
+		})
+		st := r.edgeLocal(v.table, idx)
+		pairIdx := uint32(tenant.Attrs().Index) //nolint:gosec // a kernel ifindex
+		if !st.hasLink || st.link.TableId != v.table || st.link.PairIfindex != pairIdx ||
+			!slices.Equal(st.link.PairSmac[:], tenant.Attrs().HardwareAddr) ||
+			!slices.Equal(st.link.PairDmac[:], nat.Attrs().HardwareAddr) {
+			t.Fatalf("%s: lt_link row of the edge link = %+v (%t), want table %d toward pair %d",
+				when, st.link, st.hasLink, v.table, tenant.Attrs().Index)
+		}
+		if st.filter != filterLinkRx {
+			t.Fatalf("%s: the edge link's Local filter is %q, want %q", when, st.filter, filterLinkRx)
+		}
+		if !slices.Equal(st.prefixes, wantPrefixes) {
+			t.Fatalf("%s: guest prefix rows of the edge link = %v, want %v", when, st.prefixes, wantPrefixes)
+		}
+	}
+	absent := func(when string) {
+		t.Helper()
+		if st := r.edgeLocal(v.table, idx); st.hasLink || st.filter != "" || len(st.prefixes) > 0 {
+			t.Fatalf("%s: the edge link keeps Local state %+v", when, st)
+		}
+	}
+
+	r.reconcile(v.vpc, edgeOnly)
+	absent("with no Local shard")
+	r.reconcile(v.vpc, both)
+	present("with the Local shard")
+	if !r.planEmpty(v.vpc, both) {
+		t.Fatal("a programmed edge link plans another change")
+	}
+
+	r.reconcile(v.vpc, edgeOnly)
+	absent("after the pair is withdrawn")
+	r.reconcile(v.vpc, both)
+	present("with the pair back")
+	r.reconcile(v.vpc, pair)
+	absent("after the connector's claim is withdrawn")
+	r.reconcile(v.vpc, both)
+	present("with the claim back")
+
+	r.in(r.node, func() error {
+		l, err := netlink.LinkByName(edgeHostEnd)
+		if err != nil {
+			return err
+		}
+		return netlink.LinkDel(l)
+	})
+	r.reconcile(v.vpc, both)
+	absent("after the edge link is deleted")
 }

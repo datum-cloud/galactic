@@ -326,3 +326,34 @@ func TestEdgeLinkWithoutVRF(t *testing.T) {
 		t.Fatalf("state = %+v", got)
 	}
 }
+
+// TestEdgeLinkWants hands the Local pass each claimed link the plan found
+// its claim's, with the link's address as the next hop and its address and
+// prefixes, masked, as the prefixes the pair returns replies to. A link the
+// plan refused is left out.
+func TestEdgeLinkWants(t *testing.T) {
+	withVRF(t, true)
+	const refused = "ge2"
+	h := newFakeEdgeHost(edgeLinkObs{Name: link0, Index: 10, UID: "a", Up: true},
+		edgeLinkObs{Name: refused, Index: 11, UID: "b", Up: true})
+	h.gates[10] = addrA
+	// The second link's gate names another address: its claim is refused.
+	h.gates[11] = addrA
+	unmasked := netip.MustParsePrefix("2001:db8:300::1:0:0/96")
+	claims := []module.Claim{edgeClaim("a", link0, 1, addrA, pfxA, unmasked),
+		edgeClaim("b", refused, 1, addrB)}
+	p, err := planEdge(h, testVPC, testTable, true, claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := p.wants()
+	if len(got) != 1 {
+		t.Fatalf("wants = %+v, want only %s", got, link0)
+	}
+	w := got[link0]
+	want := []netip.Prefix{netip.PrefixFrom(addrA, 128), pfxA, unmasked.Masked()}
+	slices.SortFunc(want, comparePrefix)
+	if w.index != 10 || w.nh != addrA || !slices.Equal(w.prefixes, want) {
+		t.Fatalf("want of %s = %+v, want ifindex 10 toward %s with %v", link0, w, addrA, want)
+	}
+}

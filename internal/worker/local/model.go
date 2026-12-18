@@ -109,6 +109,10 @@ type model struct {
 	// shard is the Local NAT shard the VPC's tenants may take, through the
 	// pair of the first claim in key order that names one.
 	shard *shardWant
+	// edge are the VPC's claimed edge links, by name, which take the
+	// shard as tenant interfaces do. desire leaves it empty: the edge plan,
+	// which checks each link against the host, fills it.
+	edge map[string]edgeWant
 }
 
 // Empty reports whether the scope wants no Local state.
