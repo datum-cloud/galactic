@@ -161,6 +161,9 @@ type session struct {
 	// tokenID is a bearer token's ID, spent while the session holds it, and
 	// empty for a device credential.
 	tokenID string
+	// signingKey is the thumbprint of the issuer's key that verified the
+	// credential: the session ends once its issuer no longer lists that key.
+	signingKey string
 	// seen is when the session was admitted or last refreshed.
 	seen time.Time
 	// refreshed is whether the adapter has refreshed the session: until then,
@@ -464,13 +467,14 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 		}
 	}
 	a.sessions[authorization] = &session{
-		vpc:      vpc,
-		issuer:   decision.Issuer,
-		routes:   decision.Routes,
-		prefix:   prefix,
-		deadline: decision.Deadline,
-		tokenID:  decision.TokenID,
-		seen:     now,
+		vpc:        vpc,
+		issuer:     decision.Issuer,
+		routes:     decision.Routes,
+		prefix:     prefix,
+		deadline:   decision.Deadline,
+		tokenID:    decision.TokenID,
+		signingKey: decision.SigningKey,
+		seen:       now,
 	}
 	return masque.Grant{
 		EndpointRef:   connectip.EndpointFromContext(ctx),
@@ -490,7 +494,8 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 
 // Refresh rechecks g against its network's current configuration, without
 // the token, which it never kept. A session whose issuer has left the
-// configuration is refused as unauthenticated, and one whose routes changed,
+// configuration, or whose credential's signing key has left its issuer's key
+// set, is refused as unauthenticated, and one whose routes changed,
 // or whose pool has lapsed, as forbidden: either ends the request, and so
 // retires the session. A configuration that has gone stale ends nothing,
 // since sessions run to their deadlines. The deadline never moves past the
@@ -537,6 +542,10 @@ func (a *Authorizer) recheck(s *session, g masque.Grant, now time.Time) (*networ
 	routes, listed := n.cfg.IssuerRoutes(s.issuer)
 	if !listed {
 		return nil, fmt.Errorf("%w: the token's issuer is no longer listed", connectip.ErrUnauthenticated)
+	}
+	if !n.cfg.IssuerKeyListed(s.issuer, s.signingKey) {
+		return nil, fmt.Errorf("%w: the key that signed the credential has left its issuer's key set",
+			connectip.ErrUnauthenticated)
 	}
 	// Both come from Config's grant, which sorts and deduplicates them, so a
 	// reordering of rules never ends a session.

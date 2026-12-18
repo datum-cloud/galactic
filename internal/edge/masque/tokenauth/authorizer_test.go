@@ -6,6 +6,8 @@ package tokenauth
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -865,5 +867,39 @@ func TestARequestWithNoHostIsRefused(t *testing.T) {
 	check("two audiences", "two-endpoints")
 	if _, err := f.a.Authorize(hostContext(), f.token("with-host"), testVPC); err != nil {
 		t.Fatalf("Authorize with the first endpoint's host: %v", err)
+	}
+}
+
+// A session ends at its next refresh once the key that signed its token has
+// left its issuer's key set, while the issuer stays listed. The key is what's
+// rechecked, not its kid: the same key published again under another kid
+// keeps the session.
+func TestRefreshEndsASessionWhoseSigningKeyLeaves(t *testing.T) {
+	f := newFixture(t)
+	g, err := f.a.Authorize(hostContext(), f.token("one"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	_, newKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signing := f.key.Public().(ed25519.PublicKey)
+	replacement := newKey.Public().(ed25519.PublicKey)
+
+	f.keys = []any{publicJWK("k2", signing), publicJWK("k1", replacement)}
+	f.setConfig(f.now, true, testRoute)
+	if _, err := f.a.Refresh(hostContext(), g); err != nil {
+		t.Fatalf("Refresh with the signing key under another kid, beside a new key: %v", err)
+	}
+
+	f.keys = []any{publicJWK("k1", replacement)}
+	f.setConfig(f.now, true, testRoute)
+	if _, err := f.a.Refresh(hostContext(), g); !errors.Is(err, connectip.ErrUnauthenticated) ||
+		!strings.Contains(err.Error(), "key set") {
+		t.Fatalf("Refresh after the signing key left: %v, want unauthenticated for that reason", err)
+	}
+	if _, err := f.a.Authorize(hostContext(), f.token("two"), testVPC); !errors.Is(err, connectip.ErrUnauthenticated) {
+		t.Fatalf("Authorize with a token from the removed key: %v, want unauthenticated", err)
 	}
 }
