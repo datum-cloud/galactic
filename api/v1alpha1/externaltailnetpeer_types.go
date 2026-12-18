@@ -51,6 +51,14 @@ type ExternalTailnetPeerSpec struct {
 	// +kubebuilder:validation:MaxLength=39
 	// +kubebuilder:validation:XValidation:rule="isIP(self) && ip(self).family() == 6",message="tailnetAddress must be an IPv6 address"
 	TailnetAddress string `json:"tailnetAddress,omitempty"`
+
+	// LastSeen is when a provider instance last saw the peer in its
+	// netmap. Instances refresh it about once an hour, not on every pass.
+	// The external tailnet reconciler deletes a peer not seen for a day,
+	// and its address is never issued again. Unset, the peer's creation
+	// time stands in.
+	// +optional
+	LastSeen *metav1.Time `json:"lastSeen,omitempty"`
 }
 
 // ExternalTailnetPeerStatus is the peer's address in the gVPC.

@@ -334,7 +334,9 @@ spec:
                   format: int64
                   type: integer
                 peerCount:
-                  description: PeerCount is how many tailnet peers a Translated link has mapped.
+                  description: |-
+                    PeerCount is how many tailnet peers a Translated link has mapped,
+                    leaving out peers deleted for a day's absence from every netmap.
                   format: int32
                   minimum: 0
                   type: integer

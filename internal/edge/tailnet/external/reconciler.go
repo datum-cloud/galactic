@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"reflect"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -47,6 +48,8 @@ type Reconciler struct {
 	// ProviderNamespace holds the provider's key copies, EdgeInstances,
 	// EdgeAttachments, EdgeRoutes and ExternalTailnetReports.
 	ProviderNamespace string
+	// Now is the clock peers expire by. Nil uses time.Now.
+	Now func() time.Time
 }
 
 // SetupWithManager registers the reconciler with mgr. Besides its own
@@ -111,7 +114,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{}, r.writeStatus(ctx, &et, obs)
+	// A departed peer raises no event: come back when the next one expires.
+	return ctrl.Result{RequeueAfter: obs.PeersExpireIn}, r.writeStatus(ctx, &et, obs)
 }
 
 // serve brings et's EdgeService and key copy in line with its spec, and
@@ -149,9 +153,14 @@ func (r *Reconciler) serve(ctx context.Context, et *galacticv1alpha1.ExternalTai
 		return Observed{}, err
 	}
 	if Translated(et) {
-		if obs.Peers, err = r.allocatePeers(ctx, et, grant); err != nil {
+		peers, next, err := r.expirePeers(ctx, et)
+		if err != nil {
 			return Observed{}, err
 		}
+		if obs.Peers, err = r.allocatePeers(ctx, et, grant, peers); err != nil {
+			return Observed{}, err
+		}
+		obs.PeersExpireIn = next
 	}
 	return obs, r.observe(ctx, et, svc, &obs)
 }

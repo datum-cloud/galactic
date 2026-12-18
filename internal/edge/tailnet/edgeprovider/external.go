@@ -337,7 +337,8 @@ func peerAddress(peer datapath.Peer) (netip.Addr, bool) {
 }
 
 // syncPeers writes an ExternalTailnetPeer for each peer in the netmap nm of
-// a Translated link that lacks one or whose tailnet address changed, and
+// a Translated link that lacks one, whose tailnet address changed, or whose
+// lastSeen is external.PeerSeenRefresh old, and
 // reads every peer's gVPC address into a.ext.mapped. It reads the API only
 // when the netmap's peers changed, a peer has no address yet, or
 // reportResync has passed, so a steady tailnet costs one list a minute.
@@ -384,6 +385,8 @@ func (p *Provider) syncPeers(ctx context.Context, a *attachment, nm datapath.Net
 		}
 	}
 	var errs []error
+	now := p.cfg.Now()
+	seen := &metav1.Time{Time: now}
 	for id, addr := range want {
 		peer, ok := have[id]
 		switch {
@@ -392,13 +395,16 @@ func (p *Provider) syncPeers(ctx context.Context, a *attachment, nm datapath.Net
 				ObjectMeta: metav1.ObjectMeta{Namespace: p.cfg.Pod.Namespace, Name: external.PeerName(uid, id),
 					Labels: map[string]string{external.LabelUID: a.ext.ref.UID}},
 				Spec: galacticv1alpha1.ExternalTailnetPeerSpec{ExternalTailnetRef: a.ext.ref, NodeID: id,
-					TailnetAddress: addr.String()},
+					TailnetAddress: addr.String(), LastSeen: seen},
 			}
 			if err := p.cfg.Client.Create(ctx, peer); err != nil && !apierrors.IsAlreadyExists(err) {
 				errs = append(errs, fmt.Errorf("create peer %s: %w", peer.Name, err))
 			}
-		case peer.Spec.TailnetAddress != addr.String():
-			peer.Spec.TailnetAddress = addr.String()
+		case peer.Spec.TailnetAddress != addr.String() || peer.Spec.LastSeen == nil ||
+			now.Sub(peer.Spec.LastSeen.Time) >= external.PeerSeenRefresh:
+			// lastSeen is refreshed once it is PeerSeenRefresh old, not on
+			// every pass, so a steady peer costs one write an hour.
+			peer.Spec.TailnetAddress, peer.Spec.LastSeen = addr.String(), seen
 			if err := p.cfg.Client.Update(ctx, peer); err != nil && !apierrors.IsConflict(err) {
 				errs = append(errs, fmt.Errorf("update peer %s: %w", peer.Name, err))
 			}

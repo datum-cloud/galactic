@@ -1049,6 +1049,7 @@ _Appears in:_
 | `externalTailnetRef` _[ExternalTailnetReference](#externaltailnetreference)_ | ExternalTailnetRef is the Translated ExternalTailnet the peer is in. |  |  |
 | `nodeID` _string_ | NodeID is the peer's stable node ID in the tailnet. Its gVPC address<br />is kept for as long as the node ID is. |  | MaxLength: 64 <br />MinLength: 1 <br /> |
 | `tailnetAddress` _string_ | TailnetAddress is the IPv6 address the tailnet last gave the peer.<br />Forwarding uses the netmap's current address, not this one. |  | MaxLength: 39 <br /> |
+| `lastSeen` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#time-v1-meta)_ | LastSeen is when a provider instance last saw the peer in its<br />netmap. Instances refresh it about once an hour, not on every pass.<br />The external tailnet reconciler deletes a peer not seen for a day,<br />and its address is never issued again. Unset, the peer's creation<br />time stands in. |  |  |
 
 
 #### ExternalTailnetPeerStatus
@@ -1213,7 +1214,7 @@ _Appears in:_
 | `tailnetPrefix` _string_ | TailnetPrefix is the tailnet's IPv6 prefix, routed into the gVPC:<br />fd7a:115c:a1e0::/48 on Tailscale's service. |  | MaxLength: 43 <br /> |
 | `translatedPrefix` _string_ | TranslatedPrefix is the /96 of the gVPC a Translated link maps its<br />peers into, and its EdgeService grants. It is fixed once set. |  | MaxLength: 43 <br /> |
 | `nextPeerIndex` _integer_ | NextPeerIndex is the index the last peer address was issued at in the<br />TranslatedPrefix. It never goes back, so an address is never issued<br />twice. |  | Minimum: 0 <br /> |
-| `peerCount` _integer_ | PeerCount is how many tailnet peers a Translated link has mapped. |  | Minimum: 0 <br /> |
+| `peerCount` _integer_ | PeerCount is how many tailnet peers a Translated link has mapped,<br />leaving out peers deleted for a day's absence from every netmap. |  | Minimum: 0 <br /> |
 | `peers` _[ExternalTailnetPeerMapping](#externaltailnetpeermapping) array_ | Peers list the mapped peers, by gVPC address, up to 256 of them. |  | MaxItems: 256 <br /> |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#condition-v1-meta) array_ | Conditions describe the link's state: Registered, RoutesApproved,<br />RouteAccepted and Ready. |  | MaxItems: 8 <br /> |
 | `instances` _[ExternalTailnetInstanceStatus](#externaltailnetinstancestatus) array_ | Instances lists each provider instance serving the link. |  | MaxItems: 64 <br /> |
