@@ -22,6 +22,12 @@ import (
 	"go.datum.net/galactic/internal/edge/tailnet/external"
 )
 
+// transNodeA and transNodeB are the stable node IDs of peers A and B.
+const (
+	transNodeA = "nPEERA"
+	transNodeB = "nPEERB"
+)
+
 // Synthetic values of a Translated link: its ExternalTailnet, its /96, and
 // the gVPC addresses tailnet-control issues peers A and B in it.
 var (
@@ -36,11 +42,11 @@ var (
 // with peer A at addrA and peer B, each with its stable node ID.
 func translatedNetmap(addrA netip.Addr, withB bool) datapath.Netmap {
 	a := netmapPeer([]netip.Addr{addrA})
-	a.NodeID = "nPEERA"
+	a.NodeID = transNodeA
 	nm := datapath.Netmap{NodeID: "nINSTANCE", PrimaryRoutes: []netip.Prefix{extGVPC}, Peers: []datapath.Peer{a}}
 	if withB {
 		b := netmapPeer([]netip.Addr{extPeerB})
-		b.NodeID = "nPEERB"
+		b.NodeID = transNodeB
 		nm.Peers = append(nm.Peers, b)
 	}
 	return nm
@@ -165,8 +171,8 @@ func TestTranslatedPeersKeepTheirAddress(t *testing.T) {
 		t.Fatal("a peer with no gVPC address forwarded")
 	}
 
-	issue(t, c, "nPEERA", transMappedA)
-	issue(t, c, "nPEERB", transMappedB)
+	issue(t, c, transNodeA, transMappedA)
+	issue(t, c, transNodeB, transMappedB)
 	first.pass(t, translatedNetmap(extPeerA, true))
 	first.checkMapped(t, "first instance, peer A", extPeerA, transMappedA)
 	first.checkMapped(t, "first instance, peer B", extPeerB, transMappedB)
@@ -189,7 +195,7 @@ func TestTranslatedPeersKeepTheirAddress(t *testing.T) {
 		t.Error("peer A's old tailnet address still forwards")
 	}
 	var a galacticv1alpha1.ExternalTailnetPeer
-	key := client.ObjectKey{Namespace: podNS, Name: external.PeerName(types.UID(transRef.UID), "nPEERA")}
+	key := client.ObjectKey{Namespace: podNS, Name: external.PeerName(types.UID(transRef.UID), transNodeA)}
 	if err := c.Get(context.Background(), key, &a); err != nil {
 		t.Fatal(err)
 	}
@@ -240,18 +246,18 @@ func TestTranslatedPeersLastSeen(t *testing.T) {
 	withB, withoutB := newTranslatedInstance(t, c, "pod-1"), newTranslatedInstance(t, c, "pod-2")
 	withB.p.cfg.Now, withoutB.p.cfg.Now = clock, clock
 	withB.pass(t, translatedNetmap(extPeerA, true))
-	for _, id := range []string{"nPEERA", "nPEERB"} {
+	for _, id := range []string{transNodeA, transNodeB} {
 		if got := seen(id); !got.Equal(start) {
 			t.Errorf("peer %s lastSeen = %s, want %s", id, got, start)
 		}
 	}
 
 	// Within the refresh interval, passes write nothing.
-	rv := peer("nPEERB").ResourceVersion
+	rv := peer(transNodeB).ResourceVersion
 	now = start.Add(external.PeerSeenRefresh - time.Minute)
 	withB.pass(t, translatedNetmap(extPeerA, true))
 	withoutB.pass(t, translatedNetmap(extPeerA, false))
-	if got := peer("nPEERB").ResourceVersion; got != rv {
+	if got := peer(transNodeB).ResourceVersion; got != rv {
 		t.Errorf("peer B was written within the refresh interval: resourceVersion %s -> %s", rv, got)
 	}
 
@@ -259,11 +265,11 @@ func TestTranslatedPeersLastSeen(t *testing.T) {
 	// instance's netmap lacks.
 	now = start.Add(external.PeerSeenRefresh + time.Minute)
 	withoutB.pass(t, translatedNetmap(extPeerA, false))
-	if got := seen("nPEERB"); !got.Equal(start) {
+	if got := seen(transNodeB); !got.Equal(start) {
 		t.Errorf("an instance that does not see B refreshed it to %s", got)
 	}
 	withB.pass(t, translatedNetmap(extPeerA, true))
-	for _, id := range []string{"nPEERA", "nPEERB"} {
+	for _, id := range []string{transNodeA, transNodeB} {
 		if got := seen(id); !got.Equal(now) {
 			t.Errorf("peer %s lastSeen = %s, want %s", id, got, now)
 		}
@@ -275,10 +281,10 @@ func TestTranslatedPeersLastSeen(t *testing.T) {
 	now = now.Add(3 * external.PeerSeenRefresh)
 	withB.pass(t, translatedNetmap(extPeerA, false))
 	withoutB.pass(t, translatedNetmap(extPeerA, false))
-	if got := seen("nPEERB"); !got.Equal(last) {
+	if got := seen(transNodeB); !got.Equal(last) {
 		t.Errorf("absent peer B lastSeen = %s, want %s", got, last)
 	}
-	if got := seen("nPEERA"); !got.Equal(now) {
+	if got := seen(transNodeA); !got.Equal(now) {
 		t.Errorf("peer A lastSeen = %s, want %s", got, now)
 	}
 }
