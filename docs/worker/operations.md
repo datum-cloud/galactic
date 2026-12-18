@@ -83,6 +83,13 @@ while its gateway advertisement and primary veth still describe a live
 endpoint. You can upgrade Worker and the node installer before rolling the
 cluster's sidecar image and controller.
 
+Roll the new sidecar image only to proxies whose nodes all run Worker. The
+new sidecar depends on Worker with or without `--in-pod-encapsulation`: it no
+longer writes the BGPVRFInstance or the return-path BGPAdvertisement, and its
+`/readyz` fails until Worker holds every claim. On a node without Worker the
+replacement pod never becomes ready, and the rollout stops after taking that
+replica out of service.
+
 The installer keeps a fallback route in the VPC's host table while the legacy
 sidecar runs. If Worker, CNI ADD, or garbage collection repoints the shared
 SRv6 entry first, it carries the active legacy route into the VPC table before

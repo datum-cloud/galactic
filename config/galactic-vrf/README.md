@@ -66,6 +66,15 @@ Worker's allowlist, using the Deployment's namespace:
 
 ## Prerequisites outside this Component
 
+- Galactic Worker running on every node that runs the proxy, before this
+  sidecar's image reaches the proxy, whether or not `--in-pod-encapsulation`
+  is set. The sidecar no longer writes the BGPVRFInstance or the return-path
+  BGPAdvertisement; Worker writes both. Without Worker the sidecar holds no
+  claim and stays not ready, and the proxy pod it replaced is already gone
+  under this Component's rollout strategy. Keep the previous sidecar release
+  on proxies whose nodes do not run Worker yet; the installer keeps that
+  release's return path
+  ([Worker operations](../../docs/worker/operations.md#roll-out-ingress-sidecars-separately)).
 - Galactic Worker on every node that runs the proxy must be deployed with the
   `config/galactic-worker/profiles/routed-link` Component. The sidecar's
   `local.socket` claims need a routed link, and Worker can set up the link's

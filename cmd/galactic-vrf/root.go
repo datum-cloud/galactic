@@ -316,7 +316,7 @@ func newRootCommand() *cobra.Command {
 	cmd.Flags().Bool(config.FlagVRFInPodEncapsulation, config.DefaultVRFInPodEncapsulation,
 		"Encapsulate traffic to backends on other nodes inside the pod, watching EndpointSlices, and route only "+
 			"backends on this node over Worker's routed link (env "+config.EnvVRFInPodEncapsulation+"). Only for "+
-			"nodes whose CNI forwards pod-sourced SRv6; slated for removal")
+			"nodes whose CNI forwards pod-sourced SRv6. Galactic Worker is still required; slated for removal")
 	cmd.Flags().Bool("build-info", false, "Print build information and exit")
 	cmd.Flags().BoolP("version", "V", false, "Print version and exit")
 	logOpts.BindFlags(cmd.PersistentFlags())

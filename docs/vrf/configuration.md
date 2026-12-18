@@ -74,6 +74,13 @@ whose primary CNI forwards SRv6 packets a pod encapsulated; a CNI that checks
 a pod's source address, such as Cilium, drops them. The setting is slated for
 removal, together with the in-pod datapath.
 
+Neither setting runs without Galactic Worker. In both, the claim runner holds
+the Worker claims, `/readyz` reports them, and Worker writes the VPC's
+BGPVRFInstance and the return-path BGPAdvertisement, which the sidecar no
+longer writes. In-pod encapsulation is not a fallback for a node without
+Worker: keep the previous sidecar release there
+([Worker operations](../worker/operations.md#roll-out-ingress-sidecars-separately)).
+
 With in-pod encapsulation off, the sidecar does not serve its startup, sweep,
 datapath and node source metrics
 ([VPC ingress observability](../observability/vpc-ingress.md)); readiness and
