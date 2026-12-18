@@ -195,13 +195,14 @@ func TestHostReclaimsAfterGrace(t *testing.T) {
 		_, _, present := h.counts(vpcA)
 		return !present
 	})
-	e.idle()
-	e.w.mu.Lock()
-	_, tracked := e.w.scopes[vpcA]
-	e.w.mu.Unlock()
-	if tracked {
-		t.Fatal("scope still tracked after its VRF was reclaimed")
-	}
+	// The worker drops the scope after Reclaim returns, while its item is
+	// still in flight and the queue already reads empty: wait for it.
+	e.eventually("vpcA's scope untracked after its VRF was reclaimed", func() bool {
+		e.w.mu.Lock()
+		defer e.w.mu.Unlock()
+		_, tracked := e.w.scopes[vpcA]
+		return !tracked
+	})
 }
 
 // failReclaims makes every Reclaim fail with err, after removing the VRF when
