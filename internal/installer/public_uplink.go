@@ -6,8 +6,10 @@ package installer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"time"
 
 	"github.com/vishvananda/netlink"
@@ -80,6 +82,13 @@ func watchPublicUplink(ctx context.Context, pinDir string) {
 					"err", err)
 			} else if changed {
 				slog.Info("Moved this node's DSR replies to another public uplink")
+			}
+			changed, err = refreshPinnedFabricUplink(pinDir)
+			if err != nil {
+				slog.Warn("Cannot refresh this node's fabric uplink; private-service tunnels keep their current next hop",
+					"err", err)
+			} else if changed {
+				slog.Info("Moved this node's private-service tunnels to another fabric uplink")
 			}
 		}
 	}()
@@ -169,6 +178,46 @@ func refreshPinnedPublicUplink(pinDir string) (bool, error) {
 	}
 	defer func() { _ = closer.Close() }()
 	return refreshPublicUplink(uplink, srv6.ResolvePublicUplinks)
+}
+
+// refreshPinnedFabricUplink runs refreshFabricUplink on the
+// fabric_uplink_table pinned under pinDir, with this node's fabric next hop. A
+// datapath that predates the map has nothing to refresh.
+func refreshPinnedFabricUplink(pinDir string) (bool, error) {
+	uplink, closer, err := egressroutemap.OpenPinnedFabricUplink(pinDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = closer.Close() }()
+	changed, err := refreshFabricUplink(uplink, srv6.ResolveFabricUplink)
+	if errors.Is(err, srv6.ErrNoFabricUplink) {
+		// Written even if the row never was, so a tunnel packet never falls
+		// back to the public side.
+		if none, noneErr := uplink.SetNone(); noneErr != nil {
+			return false, errors.Join(err, noneErr)
+		} else if none {
+			return true, err
+		}
+	}
+	return changed, err
+}
+
+// refreshFabricUplink rewrites uplink with the next hop resolve returns now,
+// if it differs, and reports whether it did. A row never written is left for
+// CNI ADD or the datapath repair to write: a node with no attachment sends no
+// private-service tunnel packet. A resolve failure keeps the current row.
+func refreshFabricUplink(uplink *egressroutemap.FabricUplink, resolve attachreg.FabricUplinkResolver) (bool, error) {
+	if _, _, _, ok, err := uplink.Get(); err != nil || !ok {
+		return false, err
+	}
+	linkIndex, dmac, smac, err := resolve()
+	if err != nil {
+		return false, fmt.Errorf("resolve fabric uplink: %w", err)
+	}
+	return uplink.Update(linkIndex, dmac, smac)
 }
 
 // refreshPublicUplink rewrites each row of uplink whose next hop differs from

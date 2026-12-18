@@ -198,6 +198,7 @@ static __u32 (*bpf_get_hash_recalc)(struct __sk_buff *skb) = (void *) BPF_FUNC_g
 
 #define USID_ETH_P_IP 0x0800
 #define USID_ETH_P_IPV6 0x86DD
+#define USID_ETH_P_8021Q 0x8100
 
 // IPv6 Next Header values naming an inner IPv4 or IPv6 packet directly, that
 // is, with no extension header between the outer uSID header and the real inner
@@ -997,6 +998,10 @@ enum egress_shard_stat {
 	EGRESS_SHARD_STAT_SHARD_DEAD = 4,
 	// Reading the tenant's addresses out of the packet failed. Dropped.
 	EGRESS_SHARD_STAT_PARSE_FAILED = 5,
+	// The packet was placed on this node's own shard, from the group's local
+	// view, and handed on unencapsulated for the Local module's tc program
+	// to send into the VPC's service-internal veth pair.
+	EGRESS_SHARD_STAT_LOCAL = 6,
 	__EGRESS_SHARD_STAT_COUNT,
 };
 
@@ -1278,7 +1283,7 @@ enum drop_reason {
 	// The redirect out the resolved physical interface failed.
 	DROP_REASON_EGRESS_ROUTE_REDIRECT_FAILED = 14,
 	// public_uplink_table matched, but the redirect to the resolved
-	// fabric-uplink interface failed. See struct public_uplink_value.
+	// uplink interface failed. See struct public_uplink_value.
 	DROP_REASON_PUBLIC_UPLINK_REDIRECT_FAILED = 15,
 	// TEMPORARY diagnostic checkpoints, not counted drops: markers of how far
 	// usid_egress's egress-routing extension got. Remove once resolved.
@@ -1335,11 +1340,15 @@ enum drop_reason {
 	// "never invoked" from "always took an uninstrumented path".
 	//
 	// Two of the five are live hypotheses rather than completeness for its own
-	// sake. ETHERTYPE_MISMATCH is where a VLAN tag left in packet data by a NIC
-	// that does not strip it would land, silently. LOCATOR_MISS is where a
-	// Block or Node-ID not matching this node's registration would land,
-	// equally silently, and it is the one miss in the lookup chain with no
-	// counter of its own.
+	// sake. ETHERTYPE_MISMATCH is where a tag still in packet data lands. A
+	// single 802.1Q tag never does: the kernel moves it into skb->vlan_tci
+	// before tc ingress whatever the NIC's offload settings (measured in the
+	// 2026-11-30 VLAN transport baseline). Only a second tag, or the inner
+	// tag under an 802.1ad outer tag, stays in the frame, and the transport
+	// contract leaves both unclaimed, which is what this exit does.
+	// LOCATOR_MISS is where a Block or Node-ID not matching this node's
+	// registration would land, equally silently, and it is the one miss in
+	// the lookup chain with no counter of its own.
 	//
 	// drop_reasons is a per-CPU array, so the unconditional entry counter is a
 	// per-CPU increment with no cross-CPU contention, on a program that already
@@ -1515,6 +1524,75 @@ struct {
 	__type(key, __u32); // host-side ifindex
 	__type(value, __u32); // enum egress_kind
 } ifindex_egress_kind_table SEC(".maps");
+
+// struct transport_vlan_value is transport_vlan_table's value: the transport
+// VLAN context usid_ingress accepts on one interface it is attached to.
+//
+// A fabric or public side is either untagged or carries exactly one 802.1Q
+// tag (docs/designs/vlan-transport/contract.md). By the time tc ingress runs,
+// the kernel has moved a single 802.1Q tag out of the frame into
+// skb->vlan_tci, on the parent and on every bond member, whatever the NIC's
+// receive offload. A hook there therefore sees every VLAN of the parent, and
+// without this check would claim a local SID arriving on any of them. A hook
+// on the VLAN netdevice itself sees the frame after the kernel removed the tag.
+//
+// allowed is a bitmap over VLAN IDs. Bit n is VLAN ID n for 1 to 4094. Bit 0
+// stands for a frame with no tag at all, which is safe because VLAN ID 0
+// (priority-tagged) is never a transport VLAN and is never accepted. Bit 4095
+// is never set: that ID is reserved.
+//
+// unclaimed_packets counts SRv6 frames for one of this node's locators that
+// this interface's row turned away, the per-interface "unclaimed tagged
+// frames" counter the contract asks for. Userspace only reads it.
+struct transport_vlan_value {
+	__u64 allowed[64];
+	__u64 unclaimed_packets;
+};
+
+// transport_vlan_table: see struct transport_vlan_value. Keyed by the ifindex
+// usid_ingress is attached to, written by the process that attaches it
+// (internal/plumbing/ebpf/attach, SyncTransport) from the selected interfaces'
+// netlink state, and rewritten on every start and re-evaluation. It holds no
+// state worth keeping across a layout change.
+//
+// A miss accepts untagged frames only. That is the behaviour of a hook on an
+// untagged interface or on a VLAN netdevice, so a deployment with no VLAN, or
+// an interface whose row has not been written yet, keeps forwarding untagged
+// traffic exactly as before this map existed.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 256);
+	__type(key, __u32); // ifindex usid_ingress is attached to
+	__type(value, struct transport_vlan_value);
+} transport_vlan_table SEC(".maps");
+
+// transport_vlan_accepts reports whether the frame's transport VLAN context,
+// read from skb metadata, is one the receiving interface accepts. See struct
+// transport_vlan_value. An 802.1ad tag, a priority tag (VLAN ID 0) and any ID
+// outside the row are refused, and the frame is left to the kernel.
+static __always_inline int transport_vlan_accepts(struct __sk_buff *skb)
+{
+	__u32 ifindex = skb->ifindex;
+	__u32 vid = 0;
+	int usable = 1;
+
+	if (skb->vlan_present) {
+		vid = skb->vlan_tci & 0x0fff;
+		usable = skb->vlan_proto == __builtin_bswap16(USID_ETH_P_8021Q) && vid != 0;
+	}
+
+	struct transport_vlan_value *row = bpf_map_lookup_elem(&transport_vlan_table, &ifindex);
+
+	if (usable) {
+		if (!row)
+			return !skb->vlan_present;
+		if (row->allowed[(vid >> 6) & 63] & (1ULL << (vid & 63)))
+			return 1;
+	}
+	if (row)
+		__sync_fetch_and_add(&row->unclaimed_packets, 1);
+	return 0;
+}
 
 // The Galactic Edge forwarding gate. An edge attachment's host link carries
 // traffic only for the attachment's own address, which it holds for its
@@ -1719,6 +1797,48 @@ struct {
 	__type(key, __u32);
 	__array(values, struct egress_shard_group_inner);
 } egress_shard_groups SEC(".maps");
+
+// egress_shard_local_groups holds each group's local view: the same members,
+// slots and generations as its egress_shard_groups snapshot, built as if this
+// node's own shard resolved, so a LOCAL member is also ALIVE and has a share
+// of the Maglev table. galactic-cni publishes one only while the group has a
+// local member. A packet reads it only when its VRF table has an
+// egress_local_shard row; every other packet reads egress_shard_groups and
+// takes the path it took before local views existed.
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
+	__uint(max_entries, USID_EGRESS_MAX_GROUPS);
+	__type(key, __u32);
+	__array(values, struct egress_shard_group_inner);
+} egress_shard_local_groups SEC(".maps");
+
+// struct egress_local_shard_value is one egress_local_shard row: the VPC whose
+// VRF table keys it has a ready service-internal veth pair into this node's own
+// NAT shard. shard_sid is that shard's base SID, pair_ifindex the pair's tenant
+// end. flags is reserved and zero.
+struct egress_local_shard_value {
+	__u8 shard_sid[16];
+	__u32 pair_ifindex;
+	__u32 flags;
+};
+
+// egress_local_shard: one row per VRF table whose tenants may use this node's
+// own NAT shard. Galactic Worker writes a row while the VPC's pair is ready
+// and removes it when it is not; usid_egress and galactic-cni's egress sweep
+// only read it.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u32);
+	__type(value, struct egress_local_shard_value);
+} egress_local_shard SEC(".maps");
+
+// USID_CB_LOCAL_SHARD is the marker usid_egress writes to skb->cb[0], with the
+// VRF table ID in skb->cb[1], when a group placed the packet on this node's own
+// shard. local_link_rx, the next filter on the same tc ingress, reads both and
+// sends the packet into the VPC's pair. Nothing else in either program uses
+// skb->cb.
+#define USID_CB_LOCAL_SHARD 0x4c534844
 
 // egress_shard_pin: see struct egress_shard_pin_key. An LRU, so a pin is
 // evicted under pressure rather than refusing a new one. An evicted pin falls
@@ -1937,10 +2057,10 @@ struct {
 	__type(value, __u8[16]);
 } node_src_addr_table SEC(".maps");
 
-// struct public_uplink_value is public_uplink_table's value: one of this node's
-// fabric-uplink next hops, the link index to redirect out plus the destination
-// and source MAC needed to reach it. A zero link_ifindex marks the row down.
-// Resolved Go-side, the same resolve-at-registration,
+// struct public_uplink_value is public_uplink_table's value: one of the next
+// hops a DSR reply leaves through, the link index to redirect out plus the
+// destination and source MAC needed to reach it. A zero link_ifindex marks the
+// row down. Resolved Go-side, the same resolve-at-registration,
 // redirect-blindly-at-packet-time pattern egress_route_value uses and for the
 // same reason: a live FIB lookup from this program's attach point
 // unconditionally blackholes, so there is no way to resolve this per packet
@@ -1955,9 +2075,12 @@ struct {
 // discards the reply as unrecognised.
 //
 // It is redirected here instead, whatever its own destination. The neighbor
-// one hop off any of this node's fabric interfaces is a correct next hop for a
-// plainly routable packet, the same property a host's default gateway has, and
-// ordinary routing takes over from there. Which live row a packet takes is
+// one hop off the chosen uplink is a correct next hop for a plainly routable
+// packet, the same property a host's default gateway has, and ordinary routing
+// takes over from there. Go-side, when galactic-cni names a public side, the
+// only live row is that side, which a tagged public side reaches by
+// redirecting to its VLAN netdevice so the kernel adds its tag. Otherwise
+// there is one row per fabric interface, and which live row a packet takes is
 // chosen per flow (public_uplink_slot_table), so a node with a routed uplink
 // to each of several routers spreads its replies across them.
 struct public_uplink_value {
@@ -1982,6 +2105,22 @@ struct {
 	__type(value, struct public_uplink_value);
 } public_uplink_table SEC(".maps");
 
+// fabric_uplink_table holds this node's fabric next hop, in the same shape as
+// public_uplink_table. service_remote_encap sends a private-service tunnel
+// packet there: it is SRv6, so it must reach the fabric even on an edge node
+// whose public_uplink_table row is the public side. While its row is empty,
+// as on a node whose control plane predates it, service_remote_encap falls
+// back to public_uplink_table, which is the fabric next hop on every node
+// without a public side. A node with a public side and no usable fabric next
+// hop writes FABRIC_UPLINK_NONE instead, and the packet is dropped rather
+// than sent out the public side.
+#define FABRIC_UPLINK_NONE 0xFFFFFFFFu
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct public_uplink_value);
+} fabric_uplink_table SEC(".maps");
 // USID_PUBLIC_UPLINK_SLOTS is public_uplink_slot_table's slot count, a power
 // of two. egressroutemap's slot writer must match it.
 #define USID_PUBLIC_UPLINK_SLOTS 64
@@ -2235,7 +2374,7 @@ struct {
 } pmtu_icmp_bucket SEC(".maps");
 
 // ---------------------------------------------------------------------
-// SRv6 ingress source filter, step 2a. Every map here is new rather than a
+// SRv6 ingress source filter, step 2b. Every map here is new rather than a
 // field on an existing one, so the loader never treats an upgrade as an
 // incompatible pin and recreates the uSID decode maps.
 // ---------------------------------------------------------------------
@@ -5639,9 +5778,18 @@ int usid_ingress(struct __sk_buff *skb)
 		return TC_ACT_UNSPEC;
 	}
 
-	// Step 2a: source filter. Only packets already claimed by step 2 reach
-	// it, so traffic for any other destination is untouched. With the filter
-	// off this is a single array read.
+	// Step 2a: claim only frames that arrived in this interface's transport
+	// VLAN context. On a parent or bond member the kernel has already moved a
+	// single 802.1Q tag into skb->vlan_tci, so the checks above see every VLAN
+	// of that parent alike; see struct transport_vlan_value. Placed after the
+	// locator match so traffic for other destinations pays no extra lookup,
+	// and still before the claim: a refused frame goes to the kernel unchanged.
+	if (!transport_vlan_accepts(skb))
+		return TC_ACT_UNSPEC;
+
+	// Step 2b: source filter. Only packets already claimed by step 2 and
+	// accepted by step 2a reach it, so traffic for any other destination or
+	// VLAN is untouched. With the filter off this is a single array read.
 	if (src_filter_drops(skb))
 		return TC_ACT_SHOT;
 
@@ -5811,10 +5959,10 @@ int usid_ingress(struct __sk_buff *skb)
 	// Drop the outer transit VLAN, which the decapsulated inner packet must not
 	// inherit.
 	//
-	// When the packet arrives on a VLAN whose tag the NIC strips into skb
-	// metadata, the ordinary case, the tag lives in skb->vlan_tci rather than
-	// packet data, so the ethertype check above sees IPv6 and the carve never
-	// touches it. Stripping the outer header then leaves the tag on a packet it
+	// When the packet arrives on a parent or bond member of a tagged side, the
+	// kernel has moved the tag into skb->vlan_tci before tc runs, so the
+	// ethertype check above sees IPv6 and the carve never touches it. Step 2a
+	// already checked that the tag is this side's. Stripping the outer header then leaves the tag on a packet it
 	// has nothing to do with: it describes the segment the outer packet
 	// crossed, while the inner packet is addressed inside a tenant VRF and
 	// never belonged to that segment.
@@ -6515,7 +6663,11 @@ static USID_NOINLINE long service_remote_encap(struct __sk_buff *skb,
 	struct ifindex_vrf_value *iv = bpf_map_lookup_elem(&ifindex_vrf_table, &ifindex);
 	__u32 zero = 0;
 	__u8 *base = bpf_map_lookup_elem(&node_src_addr_table, &zero);
-	struct public_uplink_value *uplink = public_uplink_lookup(skb);
+	struct public_uplink_value *uplink = bpf_map_lookup_elem(&fabric_uplink_table, &zero);
+	if (!uplink || !uplink->link_ifindex)
+		uplink = public_uplink_lookup(skb);
+	else if (uplink->link_ifindex == FABRIC_UPLINK_NONE)
+		return TC_ACT_SHOT;
 	if (!iv || !base || !uplink || !uplink->link_ifindex)
 		return TC_ACT_SHOT;
 	__u8 source_or = 0;
@@ -7264,9 +7416,16 @@ static USID_ALWAYS_INLINE int load_egress_shard_key(struct __sk_buff *skb, struc
 // group's pin_idle_sec; a draining shard keeps its pins. Otherwise the Maglev
 // table chooses, and with pins on, the choice is pinned.
 //
-// Returns 0 when the route is ready and -1 when the packet must be dropped,
-// already counted in egress_shard_stats. Not inlined: usid_egress is already
-// close to the verifier's per-function stack and complexity budgets.
+// A packet whose VRF table has an egress_local_shard row reads the group's
+// local view from egress_shard_local_groups when one is published, so this
+// node's own shard takes its share of the VPC's tenants. Every other packet
+// reads egress_shard_groups, whose LOCAL members are never ALIVE.
+//
+// Returns 0 when the route is ready, 1 when the packet was placed on this
+// node's own shard (a member that is both LOCAL and ALIVE, which only a local
+// view holds) and goes on unencapsulated, and -1 when the packet must be
+// dropped, already counted in egress_shard_stats. Not inlined: usid_egress is
+// already close to the verifier's per-function stack and complexity budgets.
 static USID_NOINLINE int resolve_egress_group(struct __sk_buff *skb, __u32 table_id, __u32 family, __u32 group_id,
 					      __u32 function_argument)
 {
@@ -7280,14 +7439,26 @@ static USID_NOINLINE int resolve_egress_group(struct __sk_buff *skb, __u32 table
 		return -1;
 	}
 
-	void *snapshot = bpf_map_lookup_elem(&egress_shard_groups, &group_id);
+	struct egress_shard_group_value *g = (void *) 0;
 
-	if (!snapshot) {
-		count_egress_shard_stat(EGRESS_SHARD_STAT_GROUP_EMPTY);
-		return -1;
+	if (bpf_map_lookup_elem(&egress_local_shard, &table_id)) {
+		void *local = bpf_map_lookup_elem(&egress_shard_local_groups, &group_id);
+
+		if (local) {
+			g = bpf_map_lookup_elem(local, &zero);
+			if (g && !(g->flags & USID_EGRESS_GROUP_ENABLED))
+				g = (void *) 0;
+		}
 	}
+	if (!g) {
+		void *snapshot = bpf_map_lookup_elem(&egress_shard_groups, &group_id);
 
-	struct egress_shard_group_value *g = bpf_map_lookup_elem(snapshot, &zero);
+		if (!snapshot) {
+			count_egress_shard_stat(EGRESS_SHARD_STAT_GROUP_EMPTY);
+			return -1;
+		}
+		g = bpf_map_lookup_elem(snapshot, &zero);
+	}
 
 	if (!g || !(g->flags & USID_EGRESS_GROUP_ENABLED)) {
 		count_egress_shard_stat(EGRESS_SHARD_STAT_GROUP_EMPTY);
@@ -7370,6 +7541,19 @@ static USID_NOINLINE int resolve_egress_group(struct __sk_buff *skb, __u32 table
 	index &= USID_EGRESS_MAX_SHARDS - 1;
 
 	struct egress_shard_member *shard = &g->shards[index];
+	__u32 counter_key = group_id * USID_EGRESS_MAX_SHARDS + index;
+
+	if ((shard->flags & (USID_EGRESS_SHARD_LOCAL | USID_EGRESS_SHARD_ALIVE)) ==
+	    (USID_EGRESS_SHARD_LOCAL | USID_EGRESS_SHARD_ALIVE)) {
+		struct egress_shard_counter *lc = bpf_map_lookup_elem(&egress_shard_counters, &counter_key);
+
+		if (lc) {
+			lc->packets += 1;
+			lc->bytes += skb->len;
+		}
+		count_egress_shard_stat(EGRESS_SHARD_STAT_LOCAL);
+		return 1;
+	}
 
 	__builtin_memcpy(s->route.sid, shard->sid, sizeof(s->route.sid));
 	s->route.sid[8] = (__u8) ((s->route.sid[8] & 0xF0) | ((function_argument >> 8) & 0x0F));
@@ -7378,7 +7562,6 @@ static USID_NOINLINE int resolve_egress_group(struct __sk_buff *skb, __u32 table
 	__builtin_memcpy(s->route.dmac, shard->dmac, sizeof(s->route.dmac));
 	__builtin_memcpy(s->route.smac, shard->smac, sizeof(s->route.smac));
 
-	__u32 counter_key = group_id * USID_EGRESS_MAX_SHARDS + index;
 	struct egress_shard_counter *counter = bpf_map_lookup_elem(&egress_shard_counters, &counter_key);
 
 	if (counter) {
@@ -7685,7 +7868,7 @@ int usid_egress(struct __sk_buff *skb)
 
 					// This packet's source is now a binding's VIP rather
 					// than the backend's real address, so it must be
-					// redirected out the fabric uplink immediately and
+					// redirected out the public uplink immediately and
 					// unconditionally, rather than reach the
 					// egress_route_table lookup below. In a VRF with NAT66
 					// configured, that lookup re-translates an
@@ -7817,7 +8000,7 @@ int usid_egress(struct __sk_buff *skb)
 
 		// A reply vip_siit_egress translated to come from an IPv4 VIP, the
 		// IPv6 branch's VIP handling for IPv4: it leaves straight out the
-		// fabric uplink, never reaching egress_route_table, whose IPv4
+		// public uplink, never reaching egress_route_table, whose IPv4
 		// entries would encapsulate it toward a NAT64 shard or another node.
 		// Its SYN-ACK is clamped to the IPv4 limit less the 20 bytes
 		// vip_siit_ingress adds: the client's segments cross the fabric as
@@ -7950,8 +8133,19 @@ int usid_egress(struct __sk_buff *skb)
 		__builtin_memcpy(&group_id, rv->sid, sizeof(group_id));
 		__u32 function_argument = ((__u32) rv->sid[8] << 8) | rv->sid[9];
 
-		if (resolve_egress_group(skb, vrf->vrf_table_id, route_family, group_id, function_argument))
+		int placed = resolve_egress_group(skb, vrf->vrf_table_id, route_family, group_id, function_argument);
+
+		if (placed < 0)
 			return TC_ACT_SHOT;
+		if (placed > 0) {
+			// This node's own shard: no encapsulation. The Local module's
+			// tc program, next on this ingress, sends the packet into the
+			// VPC's service-internal veth pair. The egress decision above
+			// already ran on the route's path.
+			skb->cb[0] = USID_CB_LOCAL_SHARD;
+			skb->cb[1] = vrf->vrf_table_id;
+			return TC_ACT_UNSPEC;
+		}
 
 		__u32 shard_scratch_key = 0;
 		struct egress_shard_scratch_value *shard_scratch =

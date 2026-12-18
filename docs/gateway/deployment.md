@@ -528,8 +528,8 @@ counted in a VIP's own dropped packets because the port is unknown;
 VIP address that the gateway cannot send to a backend, because the quoted
 reply is too short to carry its ports or matches no listener; see
 [ICMP errors about a reply](packet-paths.md#icmp-errors-about-a-reply)),
-`galactic_edge_neigh_fallbacks_total` (load-balanced packets handed to the
-kernel because the next hop toward the backend had no neighbor entry, for it
+`galactic_edge_neigh_fallbacks_total` (load-balanced packets and DSR replies
+handed to the kernel because their next hop had no neighbor entry, for it
 to resolve the neighbor and forward them; not counted as drops),
 `galactic_edge_local_deliveries_total` (load-balanced packets handed to the
 kernel because the backend is on this node, for the uplink's `usid_ingress`

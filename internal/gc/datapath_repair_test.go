@@ -262,11 +262,12 @@ func (f *repairFixture) addAdvertisement(router, vpc, vpcAttachment string, noAd
 // pass.
 func (f *repairFixture) run() (DatapathRepairResult, error) {
 	f.t.Helper()
-	origOpen, origAll, origRoutes, origAddrs, origByIndex, origUplink :=
-		openDatapathMapsFn, listAllLinksFn, listRoutesFn, listAddrsFn, linkByIndexFn, resolvePublicUplinkFn
+	origOpen, origAll, origRoutes, origAddrs, origByIndex, origUplink, origFabric :=
+		openDatapathMapsFn, listAllLinksFn, listRoutesFn, listAddrsFn, linkByIndexFn, resolvePublicUplinkFn,
+		resolveFabricUplinkFn
 	f.t.Cleanup(func() {
-		openDatapathMapsFn, listAllLinksFn, listRoutesFn, listAddrsFn, linkByIndexFn, resolvePublicUplinkFn =
-			origOpen, origAll, origRoutes, origAddrs, origByIndex, origUplink
+		openDatapathMapsFn, listAllLinksFn, listRoutesFn, listAddrsFn, linkByIndexFn, resolvePublicUplinkFn,
+			resolveFabricUplinkFn = origOpen, origAll, origRoutes, origAddrs, origByIndex, origUplink, origFabric
 	})
 
 	openDatapathMapsFn = func(string) (*attachreg.Maps, io.Closer, error) {
@@ -309,6 +310,12 @@ func (f *repairFixture) run() (DatapathRepairResult, error) {
 		return []egressroutemap.UplinkRow{{
 			LinkIndex: 2, DMAC: net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}, SMAC: net.HardwareAddr{0xbb, 0, 0, 0, 0, 2},
 		}}, nil
+	}
+	resolveFabricUplinkFn = func() (int, net.HardwareAddr, net.HardwareAddr, error) {
+		if f.uplinkErr != nil {
+			return 0, nil, nil, f.uplinkErr
+		}
+		return 2, net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}, net.HardwareAddr{0xbb, 0, 0, 0, 0, 2}, nil
 	}
 
 	k8s := fake.NewClientBuilder().WithScheme(gcTestScheme(f.t)).WithObjects(f.objects...).Build()

@@ -36,9 +36,9 @@ const (
 )
 
 // ErrNeighborUnresolved reports that a SID's route leaves through an SRv6
-// uplink but its next hop's neighbor entry did not resolve after soliciting
-// it. A route that is withdrawn, or reaches the SID only through a default
-// route, never wraps it.
+// uplink but its next hop's neighbor entry did not resolve, after soliciting
+// it or, for ResolveNextHop, in the neighbor cache. A route that is withdrawn,
+// or reaches the SID only through a default route, never wraps it.
 var ErrNeighborUnresolved = errors.New("no resolved neighbor entry")
 
 // neighborSolicitDialTimeout bounds solicitNeighbor's Dial. A UDP dial does not
@@ -174,27 +174,61 @@ var uplinkIndexesFn = attach.UplinkIndexes
 // unreachable one to fail: with a default route in place, all of them
 // "resolve".
 func resolveLinkAndL2(sid net.IP) (linkIndex int, dmac, smac net.HardwareAddr, err error) {
+	hop, err := resolveNextHop(sid, true)
+	if err != nil {
+		// An unresolved neighbor still names the link and its MAC, so a caller
+		// can keep the entry it already has (see neighborGrace).
+		return hop.LinkIndex, nil, hop.SMAC, err
+	}
+	return hop.LinkIndex, hop.DMAC, hop.SMAC, nil
+}
+
+// ErrNoUplinkRoute is a SID with no specific route over an SRv6 uplink.
+var ErrNoUplinkRoute = errors.New("no route over an SRv6 uplink")
+
+// NextHop is where a packet encapsulated toward a SID leaves the node.
+type NextHop struct {
+	// LinkIndex is the SRv6 uplink the route to the SID leaves through.
+	LinkIndex int
+	// Gateway is the underlay next hop, the SID itself when it is on-link.
+	Gateway net.IP
+	// DMAC and SMAC are the next hop's and the uplink's MAC addresses.
+	DMAC, SMAC net.HardwareAddr
+}
+
+// ResolveNextHop resolves sid's underlay next hop from the kernel's routes and
+// neighbor cache, as Register does, without soliciting the neighbor. The error
+// wraps ErrNoUplinkRoute when no specific route over an SRv6 uplink reaches
+// sid, and ErrNeighborUnresolved when the next hop has no resolved neighbor;
+// with the latter, the returned NextHop still names the link and gateway.
+func ResolveNextHop(sid net.IP) (NextHop, error) {
+	return resolveNextHop(sid, false)
+}
+
+// resolveNextHop resolves sid's next hop, soliciting the neighbor when solicit
+// is set.
+func resolveNextHop(sid net.IP, solicit bool) (NextHop, error) {
 	uplinks, err := uplinkIndexesFn()
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("resolve SRv6 uplinks to validate the route to %s: %w", sid, err)
+		return NextHop{}, fmt.Errorf("resolve SRv6 uplinks to validate the route to %s: %w", sid, err)
 	}
 
 	routes, err := netlink.RouteGet(sid)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("no route to %s: %w", sid, err)
+		return NextHop{}, fmt.Errorf("%w: no route to %s: %w", ErrNoUplinkRoute, sid, err)
 	}
 	if len(routes) == 0 {
-		return 0, nil, nil, fmt.Errorf("no route to %s", sid)
+		return NextHop{}, fmt.Errorf("%w: no route to %s", ErrNoUplinkRoute, sid)
 	}
-	linkIndex = routes[0].LinkIndex
+	linkIndex := routes[0].LinkIndex
 	if _, ok := uplinks[linkIndex]; !ok {
-		return 0, nil, nil, fmt.Errorf(
-			"no route to %s over an SRv6 uplink: it resolves out link %d, which the datapath is not attached to "+
-				"(the fabric has most likely not advertised this SID yet and the lookup fell through to a "+
-				"default route)", sid, linkIndex)
+		return NextHop{}, fmt.Errorf(
+			"%w: no route to %s over an SRv6 uplink: it resolves out link %d, which the datapath is not "+
+				"attached to (the fabric has most likely not advertised this SID yet and the lookup fell "+
+				"through to a default route)", ErrNoUplinkRoute, sid, linkIndex)
 	}
 	if err := rejectDefaultRoute(sid); err != nil {
-		return 0, nil, nil, err
+		return NextHop{}, fmt.Errorf("%w: %w", ErrNoUplinkRoute, err)
 	}
 	nextHop := routes[0].Gw
 	if nextHop == nil {
@@ -203,15 +237,27 @@ func resolveLinkAndL2(sid net.IP) (linkIndex int, dmac, smac net.HardwareAddr, e
 
 	link, err := netlink.LinkByIndex(linkIndex)
 	if err != nil {
-		return 0, nil, nil, fmt.Errorf("look up link %d: %w", linkIndex, err)
+		return NextHop{}, fmt.Errorf("look up link %d: %w", linkIndex, err)
 	}
-	smac = link.Attrs().HardwareAddr
+	hop := NextHop{LinkIndex: linkIndex, Gateway: nextHop, SMAC: link.Attrs().HardwareAddr}
 
-	dmac, err = resolveNeighbor(linkIndex, nextHop)
-	if err != nil {
-		return linkIndex, nil, smac, fmt.Errorf("%w (next-hop for sid %s)", err, sid)
+	if solicit {
+		// resolveNeighbor wraps ErrNeighborUnresolved itself, only when
+		// soliciting the neighbor did not resolve it.
+		hop.DMAC, err = resolveNeighbor(linkIndex, nextHop)
+	} else {
+		hop.DMAC, err = lookupNeighbor(linkIndex, nextHop)
+		if err == nil && hop.DMAC == nil {
+			err = fmt.Errorf("%w for %s on link %d", ErrNeighborUnresolved, nextHop, linkIndex)
+		} else if err != nil {
+			err = fmt.Errorf("%w: %w", ErrNeighborUnresolved, err)
+		}
 	}
-	return linkIndex, dmac, smac, nil
+	if err != nil {
+		hop.DMAC = nil
+		return hop, fmt.Errorf("%w (next-hop for sid %s)", err, sid)
+	}
+	return hop, nil
 }
 
 // rejectDefaultRoute fails when the route sid matches is a default route,
@@ -412,6 +458,16 @@ const (
 	// holds. galactic-router's withdrawals keep them
 	// (UnregisterUnlessPassThroughAs).
 	PassThroughEdge PassThroughOwner = 1
+	// PassThroughLocal owns the entries Worker's Local module writes for the
+	// prefixes its own handoffs serve, such as a routed link's pod address.
+	// usid_egress passes them to the kernel like any pass-through.
+	PassThroughLocal PassThroughOwner = 2
+	// PassThroughLocalNAT owns the entries that steer a VPC's traffic into
+	// its service-internal veth pair: a tenant's packet that usid_egress
+	// passes through one of them is redirected into the pair by the Local
+	// tc program on the tenant's interface (internal/plumbing/ebpf/localprog).
+	// The resolver that selects a Local NAT shard writes them.
+	PassThroughLocalNAT PassThroughOwner = 3
 )
 
 // RegisterPassThroughAs is RegisterPassThrough for an entry owner owns.
@@ -528,6 +584,47 @@ func (t *EgressRouteTable) Lookup(tableID uint32, prefix *net.IPNet) (sid net.IP
 	return sid, true, nil
 }
 
+// Row is the egress_route_table entry a lookup answered with.
+type Row struct {
+	// SID is the entry's SID: the destination of an encapsulating entry.
+	SID net.IP
+	// LinkIndex, DMAC and SMAC are the next hop stored with an encapsulating
+	// entry.
+	LinkIndex  int
+	DMAC, SMAC net.HardwareAddr
+	// PassThrough is an entry usid_egress defers to the kernel.
+	PassThrough bool
+	// Sentinel is an entry naming an egress shard group.
+	Sentinel bool
+}
+
+// LookupRow is Lookup returning the whole entry: the entry egress_route_table
+// resolves (tableID, prefix) to with a longest-prefix match bounded by
+// prefix's length, as usid_egress does for a packet to prefix's address.
+func (t *EgressRouteTable) LookupRow(tableID uint32, prefix *net.IPNet) (Row, bool, error) {
+	key, err := buildKey(tableID, prefix)
+	if err != nil {
+		return Row{}, false, fmt.Errorf("egressroutemap: egress_route_table: lookup: %w", err)
+	}
+	var value prog.UsidEgressRouteValue
+	if err := t.table.Lookup(key, &value); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return Row{}, false, nil
+		}
+		return Row{}, false, fmt.Errorf("egressroutemap: egress_route_table: lookup table=%d prefix=%s: %w",
+			tableID, prefix, err)
+	}
+	row := Row{
+		SID:         append(net.IP(nil), value.Sid[:]...),
+		LinkIndex:   int(value.LinkIfindex),
+		DMAC:        append(net.HardwareAddr(nil), value.Dmac[:]...),
+		SMAC:        append(net.HardwareAddr(nil), value.Smac[:]...),
+		PassThrough: value.LinkIfindex == 0,
+		Sentinel:    isGroupSentinel(value),
+	}
+	return row, true, nil
+}
+
 // Prefixes returns every prefix egress_route_table holds an entry of its own
 // for, in CIDR string form, keyed by Linux VRF table ID. It walks the whole
 // map once. Unlike Lookup it never answers for one prefix with a shorter one.
@@ -595,18 +692,21 @@ func (t *EgressRouteTable) Unregister(tableID uint32, prefix *net.IPNet) error {
 }
 
 // UnregisterIfSID removes the entry for (tableID, prefix) only while it
-// encapsulates toward sid, alone or as one path of its ECMP group, and keeps a
-// pass-through entry owner owns. It reads the entry just before deleting it,
-// as the map offers no compare-and-delete.
+// encapsulates toward sid, alone or as one path of its ECMP group, or toward
+// any SID when sid is nil. It keeps a shard group sentinel, a pass-through
+// entry owner owns, and every pass-through entry when sid is nil. It reads the
+// entry just before deleting it, as the map offers no compare-and-delete.
 func (t *EgressRouteTable) UnregisterIfSID(tableID uint32, prefix *net.IPNet, sid net.IP,
 	owner PassThroughOwner) error {
 	key, err := buildKey(tableID, prefix)
 	if err != nil {
 		return fmt.Errorf("egressroutemap: egress_route_table: unregister: %w", err)
 	}
-	rawSID, err := sidTo16(sid)
-	if err != nil {
-		return fmt.Errorf("egressroutemap: egress_route_table: unregister: %w", err)
+	var rawSID [16]byte
+	if sid != nil {
+		if rawSID, err = sidTo16(sid); err != nil {
+			return fmt.Errorf("egressroutemap: egress_route_table: unregister: %w", err)
+		}
 	}
 	var value prog.UsidEgressRouteValue
 	switch err := t.table.Lookup(key, &value); {
@@ -614,15 +714,19 @@ func (t *EgressRouteTable) UnregisterIfSID(tableID uint32, prefix *net.IPNet, si
 		return nil
 	case err != nil:
 		return fmt.Errorf("egressroutemap: egress_route_table: unregister table=%d prefix=%s: %w", tableID, prefix, err)
+	case isGroupSentinel(value):
+		return nil
+	case value.LinkIfindex == 0 && (sid == nil || PassThroughOwner(value.Sid[0]) == owner):
+		return nil
 	case isECMPSentinel(value):
-		if !t.ecmpGroupHasSID(key, rawSID) {
+		if sid != nil && !t.ecmpGroupHasSID(key, rawSID) {
 			return nil
 		}
-	case value.Sid != rawSID:
-		return nil
-	case value.LinkIfindex == 0 && PassThroughOwner(value.Sid[0]) == owner:
+	case sid != nil && value.Sid != rawSID:
 		return nil
 	}
+	// The lookup is longest-prefix, so the entry read may be a shorter one
+	// covering prefix; deleting the exact key then finds nothing.
 	return t.Unregister(tableID, prefix)
 }
 
@@ -853,6 +957,107 @@ func (p *PublicUplink) Rows() (rows []UplinkRow, anyLive bool, err error) {
 	return rows, anyLive, nil
 }
 
+// NoUplink is the link index fabric_uplink_table holds when the node has a
+// public side and no usable fabric next hop: usid_egress then drops a
+// private-service tunnel packet instead of falling back to the public side.
+// It matches FABRIC_UPLINK_NONE in usid.c.
+const NoUplink = uint32(0xFFFFFFFF)
+
+// FabricUplink is the read/write API for fabric_uplink_table, a one-row map in
+// public_uplink_table's row shape: this node's fabric next hop, where
+// service_remote_encap sends a private-service tunnel packet. It differs from
+// public_uplink_table's rows only on a node with a public side, whose DSR
+// replies leave through that side while tunnel packets must stay on the
+// fabric.
+type FabricUplink struct {
+	table usidmap.Table
+}
+
+// NewFabricUplink wraps table as fabric_uplink_table. Production callers use
+// OpenPinnedFabricUplink; tests pass a fake.
+func NewFabricUplink(table usidmap.Table) *FabricUplink {
+	return &FabricUplink{table: table}
+}
+
+// fabricUplinkKey is fabric_uplink_table's only valid key. The map is a
+// one-entry array, matching node_src_addr_table.
+const fabricUplinkKey = uint32(0)
+
+// Set writes the next hop. linkIndex is the interface to redirect out of, and
+// dmac and smac the Ethernet addressing to reach that next hop, both exactly 6
+// bytes. Called at datapath registration time; Update rewrites it as the
+// uplink changes.
+//
+// linkIndex 0 is rejected: service_remote_encap reads it as "not configured
+// yet" and falls back to public_uplink_table rather than redirect out a
+// nonexistent interface.
+func (f *FabricUplink) Set(linkIndex int, dmac, smac net.HardwareAddr) error {
+	if linkIndex == 0 {
+		return fmt.Errorf("egressroutemap: %s: set: linkIndex must not be 0", prog.UsidMapFabricUplinkTable)
+	}
+	if len(dmac) != 6 || len(smac) != 6 {
+		return fmt.Errorf("egressroutemap: %s: set: dmac and smac must both be 6 bytes, got %d and %d",
+			prog.UsidMapFabricUplinkTable, len(dmac), len(smac))
+	}
+	value := prog.UsidPublicUplinkValue{LinkIfindex: uint32(linkIndex)}
+	copy(value.Dmac[:], dmac)
+	copy(value.Smac[:], smac)
+	if err := f.table.Put(fabricUplinkKey, value); err != nil {
+		return fmt.Errorf("egressroutemap: %s: set: %w", prog.UsidMapFabricUplinkTable, err)
+	}
+	return nil
+}
+
+// Update writes the next hop as Set does, unless it already holds exactly
+// that, and reports whether it wrote. A node whose uplink loses its carrier or
+// neighbor calls it with the next hop it resolves now.
+func (f *FabricUplink) Update(linkIndex int, dmac, smac net.HardwareAddr) (changed bool, err error) {
+	cur, curDmac, curSmac, ok, err := f.Get()
+	if err != nil {
+		return false, err
+	}
+	if ok && cur == linkIndex && bytes.Equal(curDmac, dmac) && bytes.Equal(curSmac, smac) {
+		return false, nil
+	}
+	if err := f.Set(linkIndex, dmac, smac); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// Get reads the registered next hop and reports whether one has ever been Set.
+// An unset entry reports ok false; one holding NoUplink reports ok true with
+// linkIndex NoUplink, so a refresh rewrites it once a fabric next hop
+// resolves.
+func (f *FabricUplink) Get() (linkIndex int, dmac, smac net.HardwareAddr, ok bool, err error) {
+	var value prog.UsidPublicUplinkValue
+	if err := f.table.Lookup(fabricUplinkKey, &value); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return 0, nil, nil, false, nil
+		}
+		return 0, nil, nil, false, fmt.Errorf("egressroutemap: %s: get: %w", prog.UsidMapFabricUplinkTable, err)
+	}
+	if value.LinkIfindex == 0 {
+		return 0, nil, nil, false, nil
+	}
+	dmac = append(net.HardwareAddr{}, value.Dmac[:]...)
+	smac = append(net.HardwareAddr{}, value.Smac[:]...)
+	return int(value.LinkIfindex), dmac, smac, true, nil
+}
+
+// SetNone writes NoUplink unless the row already holds it, and reports
+// whether it wrote.
+func (f *FabricUplink) SetNone() (changed bool, err error) {
+	var value prog.UsidPublicUplinkValue
+	if err := f.table.Lookup(fabricUplinkKey, &value); err == nil && value.LinkIfindex == NoUplink {
+		return false, nil
+	}
+	if err := f.table.Put(fabricUplinkKey, prog.UsidPublicUplinkValue{LinkIfindex: NoUplink}); err != nil {
+		return false, fmt.Errorf("egressroutemap: %s: set none: %w", prog.UsidMapFabricUplinkTable, err)
+	}
+	return true, nil
+}
+
 // RefreshResult reports what one Refresh sweep saw and did.
 type RefreshResult struct {
 	// Scanned is every entry the sweep read, pass-through entries included.
@@ -885,6 +1090,14 @@ type RefreshResult struct {
 	// Removed is the shard group sentinels deleted in hashed mode because
 	// their route's class is no longer configured.
 	Removed int
+	// LocalNAT is the class routes rewritten to a PassThroughLocalNAT entry,
+	// in ordered mode, because their table's egress_local_shard row makes
+	// this node's own shard the first usable one.
+	LocalNAT int
+	// LocalRestored is the PassThroughLocalNAT class routes rewritten back
+	// to a shard SID or a group sentinel, because their table lost its row
+	// or a shard ahead of the local one resolves.
+	LocalRestored int
 	// GroupRoutes counts, by group ID, the sentinels egress_route_table holds
 	// once the sweep's writes are done: those left in place and those just
 	// written. Valid only when Refresh returns no error.
@@ -907,6 +1120,69 @@ type RefreshOption func(*refreshConfig)
 type refreshConfig struct {
 	groupFor func(prefix *net.IPNet) (uint32, bool)
 	layout   *ClassLayout
+	// tenantRouteTables are tables whose tenant routes another writer
+	// re-resolves.
+	tenantRouteTables map[uint32]struct{}
+	// localShards, when set, is egress_local_shard's rows by VRF table. Nil
+	// leaves every PassThroughLocalNAT entry alone and places nothing on
+	// this node's own shard.
+	localShards map[uint32]uformat.LocatorKey
+}
+
+// WithLocalShards hands the sweep egress_local_shard's rows. In ordered
+// mode, a class route in a table with a row goes to the first configured
+// shard that is usable, where the row's shard counts as usable; when that is
+// the row's shard, the route becomes a PassThroughLocalNAT entry carrying the
+// tenant's Argument, which local_link_rx sends into the VPC's pair. A
+// PassThroughLocalNAT class route carrying an Argument is the sweep's own: it
+// is rewritten back to a shard SID once its table has no row, or a shard
+// ahead of the local one resolves, and onto the class's group in hashed
+// mode. A row whose shard SID is not a well-formed uSID is ignored. A table
+// with no row is swept exactly as without this option.
+func WithLocalShards(rows map[uint32]LocalShard) RefreshOption {
+	return func(c *refreshConfig) {
+		c.localShards = make(map[uint32]uformat.LocatorKey, len(rows))
+		for table, row := range rows {
+			if key, err := uformat.LocatorKeyFromAddr(row.ShardSID); err == nil {
+				c.localShards[table] = key
+			}
+		}
+	}
+}
+
+// localClassRoute builds the PassThroughLocalNAT entry for a class route,
+// with the tenant's Argument where a sentinel keeps it, in SID bytes 8 and 9.
+// usid_egress and local_link_rx read neither for a pass-through.
+func localClassRoute(argument uint16) prog.UsidEgressRouteValue {
+	var value prog.UsidEgressRouteValue
+	value.Sid[0] = byte(PassThroughLocalNAT)
+	value.Sid[8] = byte(argument>>8) & 0x0F
+	value.Sid[9] = byte(argument)
+	return value
+}
+
+// localClassArgument returns the Argument a PassThroughLocalNAT class route
+// the sweep wrote carries, and false for any other entry: another owner's, or
+// one with no Argument, such as an entry Galactic Worker wrote itself.
+func localClassArgument(key prog.UsidEgressRouteKey, value prog.UsidEgressRouteValue) (uint16, bool) {
+	if value.LinkIfindex != 0 || PassThroughOwner(value.Sid[0]) != PassThroughLocalNAT {
+		return 0, false
+	}
+	if _, ok := ClassForRoute(keyPrefix(key)); !ok {
+		return 0, false
+	}
+	argument := uint16(value.Sid[8]&0x0F)<<8 | uint16(value.Sid[9])
+	return argument, argument != 0
+}
+
+// WithoutTenantRoutes leaves the tenant routes of tables alone: in each, the
+// sweep refreshes only egress shard entries and sentinels, and skips every
+// other encapsulating entry. Galactic Worker's Fabric module writes and
+// re-resolves the tenant routes of the VPCs it owns.
+func WithoutTenantRoutes(tables map[uint32]struct{}) RefreshOption {
+	return func(c *refreshConfig) {
+		c.tenantRouteTables = tables
+	}
 }
 
 // ClassLayout is the hashed-mode assignment of translation classes to shard
@@ -1042,7 +1318,12 @@ func (t *EgressRouteTable) Refresh(
 	for iter.Next(&key, &value) {
 		result.Scanned++
 		if value.LinkIfindex == 0 {
-			continue // pass-through: nothing was resolved, nothing to refresh
+			// A pass-through: nothing was resolved, nothing to refresh,
+			// unless it is one of the sweep's own local class routes.
+			if update, ok := t.refreshPassThrough(key, value, foreignTableIDs, cfg, shards, &result); ok {
+				updates = append(updates, pending{key: key, value: update})
+			}
+			continue
 		}
 		if isECMPSentinel(value) {
 			// galactic-router owns ECMP groups and re-resolves their
@@ -1079,17 +1360,21 @@ func (t *EgressRouteTable) Refresh(
 		sid := make(net.IP, 16)
 		copy(sid, value.Sid[:])
 
-		if cfg.groupFor != nil {
-			if fields, err := decodeSID(sid); err == nil && shards.isShard(fields) {
-				if groupID, ok := cfg.groupFor(keyPrefix(key)); ok {
-					updates = append(updates, pending{key: key, value: groupSentinel(groupID, fields.Argument)})
-					result.Grouped++
-					result.GroupRoutes[groupID]++
-					slog.Info("egressroutemap: refresh: egress route moved onto an egress shard group",
-						"table", key.TableId, "fromSid", sid, "group", groupID)
-					continue
-				}
+		if _, tenant := cfg.tenantRouteTables[key.TableId]; tenant {
+			if fields, err := decodeSID(sid); err != nil || !shards.isShard(fields) {
+				result.Skipped++
+				continue // a tenant route its owner keeps current
 			}
+		}
+
+		if update, ok := grouped(key, sid, cfg, shards, &result); ok {
+			updates = append(updates, pending{key: key, value: update})
+			continue
+		}
+
+		if update, ok := orderedLocal(key, sid, cfg, shards, &result); ok {
+			updates = append(updates, pending{key: key, value: update})
+			continue
 		}
 
 		target, next, err := shards.resolve(sid)
@@ -1196,6 +1481,14 @@ func (t *EgressRouteTable) refreshSentinel(
 		return groupSentinel(target, argument), true
 	}
 
+	if _, class := ClassForRoute(keyPrefix(key)); class && argument != 0 &&
+		shards.localFirst(cfg.localShards, key.TableId) {
+		result.Ungrouped++
+		result.LocalNAT++
+		slog.Info("egressroutemap: refresh: egress route moved off the egress shard group onto this node's own shard",
+			"table", key.TableId, "group", groupID)
+		return localClassRoute(argument), true
+	}
 	target, next, err := shards.resolveArgument(argument)
 	if err != nil {
 		result.Unresolved++
@@ -1213,6 +1506,141 @@ func (t *EgressRouteTable) refreshSentinel(
 	slog.Info("egressroutemap: refresh: egress route moved off the egress shard group onto one shard",
 		"table", key.TableId, "group", groupID, "toSid", target, "toLink", next.link)
 	return updated, true
+}
+
+// refreshPassThrough decides what a pass-through entry becomes: nothing,
+// unless it is one of the sweep's own PassThroughLocalNAT class routes in a
+// table this namespace owns, which refreshLocalClassRoute decides.
+func (t *EgressRouteTable) refreshPassThrough(
+	key prog.UsidEgressRouteKey, value prog.UsidEgressRouteValue, foreignTableIDs map[uint32]struct{},
+	cfg refreshConfig, shards *shardSelector, result *RefreshResult,
+) (prog.UsidEgressRouteValue, bool) {
+	if cfg.localShards == nil {
+		return prog.UsidEgressRouteValue{}, false
+	}
+	argument, ours := localClassArgument(key, value)
+	if !ours {
+		return prog.UsidEgressRouteValue{}, false // another writer's pass-through
+	}
+	if _, foreign := foreignTableIDs[key.TableId]; foreign {
+		result.Skipped++
+		return prog.UsidEgressRouteValue{}, false
+	}
+	return t.refreshLocalClassRoute(key, argument, cfg, shards, result)
+}
+
+// grouped returns the sentinel a hashed-mode entry toward a configured shard
+// becomes when its prefix's class has a group.
+func grouped(
+	key prog.UsidEgressRouteKey, sid net.IP, cfg refreshConfig, shards *shardSelector, result *RefreshResult,
+) (prog.UsidEgressRouteValue, bool) {
+	if cfg.groupFor == nil {
+		return prog.UsidEgressRouteValue{}, false
+	}
+	fields, err := decodeSID(sid)
+	if err != nil || !shards.isShard(fields) {
+		return prog.UsidEgressRouteValue{}, false
+	}
+	groupID, ok := cfg.groupFor(keyPrefix(key))
+	if !ok {
+		return prog.UsidEgressRouteValue{}, false
+	}
+	result.Grouped++
+	result.GroupRoutes[groupID]++
+	slog.Info("egressroutemap: refresh: egress route moved onto an egress shard group",
+		"table", key.TableId, "fromSid", sid, "group", groupID)
+	return groupSentinel(groupID, fields.Argument), true
+}
+
+// orderedLocal returns the PassThroughLocalNAT entry an ordered-mode class
+// route toward a configured shard becomes when its table's row makes this
+// node's own shard the first usable one. Only a route carrying a tenant
+// Argument moves: the Argument is all that brings it back to a shard SID
+// later.
+func orderedLocal(
+	key prog.UsidEgressRouteKey, sid net.IP, cfg refreshConfig, shards *shardSelector, result *RefreshResult,
+) (prog.UsidEgressRouteValue, bool) {
+	if cfg.groupFor != nil {
+		return prog.UsidEgressRouteValue{}, false
+	}
+	fields, err := decodeSID(sid)
+	if err != nil || !shards.isShard(fields) || fields.Argument == 0 {
+		return prog.UsidEgressRouteValue{}, false
+	}
+	if _, class := ClassForRoute(keyPrefix(key)); !class || !shards.localFirst(cfg.localShards, key.TableId) {
+		return prog.UsidEgressRouteValue{}, false
+	}
+	result.LocalNAT++
+	slog.Info("egressroutemap: refresh: egress route moved onto this node's own shard",
+		"table", key.TableId, "fromSid", sid)
+	return localClassRoute(fields.Argument), true
+}
+
+// refreshLocalClassRoute decides what one of the sweep's PassThroughLocalNAT
+// class routes becomes. In hashed mode it moves onto its class's group when
+// one serves it, and is left alone otherwise. In ordered mode it stays while
+// its table's row makes the local shard the first usable one, and otherwise
+// goes back to the first configured shard that resolves; when none does it is
+// counted unresolved and left alone, still steering into the pair.
+func (t *EgressRouteTable) refreshLocalClassRoute(
+	key prog.UsidEgressRouteKey, argument uint16, cfg refreshConfig, shards *shardSelector, result *RefreshResult,
+) (prog.UsidEgressRouteValue, bool) {
+	if cfg.groupFor != nil {
+		groupID, ok := cfg.groupFor(keyPrefix(key))
+		if !ok {
+			return prog.UsidEgressRouteValue{}, false
+		}
+		result.Grouped++
+		result.LocalRestored++
+		result.GroupRoutes[groupID]++
+		slog.Info("egressroutemap: refresh: egress route moved off this node's own shard onto an egress shard group",
+			"table", key.TableId, "group", groupID)
+		return groupSentinel(groupID, argument), true
+	}
+	if shards.localFirst(cfg.localShards, key.TableId) {
+		return prog.UsidEgressRouteValue{}, false
+	}
+	target, next, err := shards.resolveArgument(argument)
+	if err != nil {
+		result.Unresolved++
+		slog.Warn("egressroutemap: refresh: leaving egress route on this node's own shard, no configured shard resolves",
+			"table", key.TableId, "err", err)
+		return prog.UsidEgressRouteValue{}, false
+	}
+	updated := prog.UsidEgressRouteValue{LinkIfindex: uint32(next.link)} //nolint:gosec // a kernel ifindex
+	copy(updated.Sid[:], target.To16())
+	copy(updated.Dmac[:], next.dmac)
+	copy(updated.Smac[:], next.smac)
+	result.LocalRestored++
+	result.Reselected++
+	slog.Info("egressroutemap: refresh: egress route moved off this node's own shard",
+		"table", key.TableId, "toSid", target, "toLink", next.link)
+	return updated, true
+}
+
+// localFirst reports whether tableID has an egress_local_shard row whose
+// shard comes before every configured shard that resolves, in preference
+// order. A table with no row, or whose row names no configured shard, is
+// false.
+func (s *shardSelector) localFirst(rows map[uint32]uformat.LocatorKey, tableID uint32) bool {
+	local, ok := rows[tableID]
+	if !ok {
+		return false
+	}
+	for _, shard := range s.shards {
+		key, err := uformat.NewLocatorKey(shard.Block, shard.NodeID)
+		if err == nil && key == local {
+			return true
+		}
+		addr, err := uformat.Encode(shard)
+		if err != nil {
+			continue
+		}
+		if s.lookup(addr, net.IP(addr.AsSlice())).err == nil {
+			return false
+		}
+	}
+	return false
 }
 
 // nextHop is one resolveLinkAndL2Fn answer.

@@ -7,28 +7,32 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
-	"net"
+	"log/slog"
+	"net/http"
 	"strings"
 
 	"github.com/spf13/cobra"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
+	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/ingresssidecar"
 	"go.datum.net/galactic/internal/logging"
 	"go.datum.net/galactic/internal/metadata"
+	"go.datum.net/galactic/pkg/workerclient"
 )
 
 const (
 	appName = "galactic-vrf"
 
-	appDesc = `Galactic ingress sidecar: per-pod VPC backend VRF/SRv6 route lifecycle
+	appDesc = `Galactic ingress sidecar: per-pod VPC backend VRF and route lifecycle
 
  Find more information at: https://www.datum.net/docs`
 )
@@ -42,7 +46,7 @@ type sidecarMetrics struct {
 	inputs      *ingresssidecar.InputMetrics
 	datapath    *ingresssidecar.DatapathMetrics
 	nodeSource  *ingresssidecar.NodeSourceMetrics
-	gateway     *ingresssidecar.GatewayMetrics
+	claims      *ingresssidecar.ClaimMetrics
 }
 
 // newSidecarMetrics creates every metric the sidecar serves, configured from
@@ -55,26 +59,86 @@ func newSidecarMetrics(cfg *config.VRFConfig) sidecarMetrics {
 		inputs:      ingresssidecar.NewInputMetrics(),
 		datapath:    ingresssidecar.NewDatapathMetrics(),
 		nodeSource:  ingresssidecar.NewNodeSourceMetrics(),
-		gateway: ingresssidecar.NewGatewayMetrics(cfg.NodeName != "",
-			cfg.NodeName != "" && cfg.GatewayPrefix != ""),
+		claims:      ingresssidecar.NewClaimMetrics(),
 	}
-	m.lifecycle.MustRegister()
-	m.datapath.MustRegister()
-	m.nodeSource.MustRegister()
+	// The startup, sweep, datapath and node source collectors describe the
+	// in-pod encapsulation's Store. Without it they would sit at their
+	// initial values, which the documented queries read as a stalled
+	// sidecar, so they are served only when it runs.
+	if cfg.InPodEncapsulation {
+		m.lifecycle.MustRegister()
+		m.datapath.MustRegister()
+		m.nodeSource.MustRegister()
+	}
 	return m
 }
 
-// runCmd is the application startup: it registers the ingress sidecar's
-// reconciler against a cluster-scoped EndpointSlice watch, then seeds the store
-// from live API state and runs its startup inventory and periodic sweep.
-//
-// There is no BGP runtime here. The BGP types are on the scheme solely so the
-// optional gateway publisher below can read routers and instances and write
-// advertisements, which stays off while no node name is configured.
+// sidecarParts is what runCmd wires, as the configuration selects it.
+type sidecarParts struct {
+	// store runs the in-pod encapsulation: the EndpointSlice Store, its
+	// reconciler, its startup and sweep, and the node source address
+	// resolver.
+	store bool
+	// pruneInPodEncapsulation removes, once at start, the in-pod
+	// encapsulation an earlier sidecar left in the pod and the node's maps.
+	pruneInPodEncapsulation bool
+	// podLink configures the pod end of each claim's routed link.
+	podLink ingresssidecar.PodLink
+}
+
+// partsFor returns the parts cfg selects. With in-pod encapsulation the Store
+// creates each VPC's VRF and encapsulates traffic to backends on other nodes,
+// and the routed link carries only Local backends. Without it, the claims
+// path creates each VRF and sends all of its traffic over the routed link.
+func partsFor(cfg *config.VRFConfig) sidecarParts {
+	if cfg.InPodEncapsulation {
+		return sidecarParts{store: true, podLink: ingresssidecar.NewKernelPodLink()}
+	}
+	return sidecarParts{pruneInPodEncapsulation: true, podLink: ingresssidecar.NewRoutedPodLink()}
+}
+
+// setupStore registers the in-pod encapsulation's EndpointSlice reconciler
+// and node source address resolver with mgr, and returns the Store.
+func setupStore(mgr ctrl.Manager, cfg *config.VRFConfig, m sidecarMetrics) (*ingresssidecar.Store, error) {
+	backend := ingresssidecar.NewKernelBackend()
+	store := ingresssidecar.NewStore(backend, cfg.TeardownGracePeriod, m.store)
+	store.SetConvergenceMetrics(m.convergence)
+	store.SetInputMetrics(m.inputs)
+	store.SetDatapathMetrics(m.datapath)
+	store.SetNodeSourceMetrics(m.nodeSource)
+
+	// This node's own SRv6 SID, the source usid_egress stamps into every
+	// outer header it pushes for a backend on another node. It is read from
+	// this node's BGPRouter: nothing visible inside Envoy's pod namespace,
+	// which is where this sidecar always runs, identifies the node's SID.
+	ingresssidecar.SetNodeSourceAddressResolver(
+		ingresssidecar.NewK8sNodeSourceAddressResolver(mgr.GetClient(), cfg.NodeName, cfg.Namespace),
+	)
+
+	if err := (&ingresssidecar.Reconciler{Store: store}).SetupWithManager(mgr); err != nil {
+		return nil, fmt.Errorf("setup EndpointSlice controller: %w", err)
+	}
+	return store, nil
+}
+
+// runCmd is the application startup. The Worker claim runner holds one
+// socket claim per VPC with Galactic Worker and configures the routed link
+// Worker gives each claim. With in-pod encapsulation, it also registers the
+// ingress sidecar's reconciler against a cluster-scoped EndpointSlice watch,
+// then seeds the store from live API state and runs its startup inventory and
+// periodic sweep. Without, it first prunes what an in-pod encapsulating
+// sidecar left behind.
 func runCmd(cfg *config.VRFConfig) error {
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(bgpv1alpha1.AddToScheme(scheme))
+	utilruntime.Must(cloudv1alpha1.AddToScheme(scheme))
+
+	selector, err := labels.Parse(cfg.AttachmentSelector)
+	if err != nil {
+		// Validate already parsed it.
+		return fmt.Errorf("parse attachment selector: %w", err)
+	}
 
 	restCfg := ctrl.GetConfigOrDie()
 	if cfg.APISocket != "" {
@@ -82,12 +146,12 @@ func runCmd(cfg *config.VRFConfig) error {
 		// uncached reader, the RBAC pre-flight, the gateway publisher and the
 		// node-source resolver.
 		dialAPIThroughSocket(restCfg, cfg.APISocket)
-		log.Printf("reaching the Kubernetes API through unix socket %s", cfg.APISocket)
+		slog.Info("reaching the Kubernetes API through unix socket", "socket", cfg.APISocket)
 	}
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 scheme,
-		HealthProbeBindAddress: "0",
+		HealthProbeBindAddress: fmt.Sprintf(":%d", cfg.HealthPort),
 		Metrics: metricsserver.Options{
 			BindAddress: fmt.Sprintf(":%d", cfg.MetricsPort),
 		},
@@ -103,62 +167,46 @@ func runCmd(cfg *config.VRFConfig) error {
 	checkWatchPermissions(mgr)
 
 	m := newSidecarMetrics(cfg)
+	parts := partsFor(cfg)
 
-	backend := ingresssidecar.NewKernelBackend()
-	store := ingresssidecar.NewStore(backend, cfg.TeardownGracePeriod, m.store)
-	store.SetConvergenceMetrics(m.convergence)
-	store.SetInputMetrics(m.inputs)
-	store.SetDatapathMetrics(m.datapath)
-	store.SetNodeSourceMetrics(m.nodeSource)
-
-	// Return-path gateway advertisement is opt-in on the node name alone,
-	// and leaving it unset is fully inert. The cached client is fine here:
-	// unlike the reconcile hot path, publishing runs once per VRF
-	// lifetime.
-	if cfg.NodeName != "" {
-		store.SetGatewayPublisher(
-			ingresssidecar.NewK8sGatewayPublisher(mgr.GetClient(), cfg.NodeName, cfg.Namespace),
-			ingresssidecar.NetlinkGatewayAddressResolver{},
-		)
-
-		// This node's own SRv6 SID, the source usid_egress stamps into every
-		// outer header it pushes and the address an egress shard sends a
-		// translated reply back to. It is read from this node's BGPRouter:
-		// nothing visible inside Envoy's pod namespace, which is where this
-		// sidecar always runs, identifies the node's SID. Gated on the node
-		// name like the publisher above, both needing this node's identity,
-		// and the cached client is fine for the same reason.
-		ingresssidecar.SetNodeSourceAddressResolver(
-			ingresssidecar.NewK8sNodeSourceAddressResolver(mgr.GetClient(), cfg.NodeName, cfg.Namespace),
-		)
-
-		// Gateway address provisioning is a second, independent opt-in on
-		// top of the publisher: it needs its own explicit platform
-		// addressing decision rather than a default. Without it the
-		// publisher stays idle, the resolver having nothing to find.
-		if cfg.GatewayPrefix != "" {
-			_, network, err := net.ParseCIDR(cfg.GatewayPrefix)
-			if err != nil {
-				// Validation already checked this parses, so a failure here
-				// means the two disagree. Fail loudly rather than run
-				// silently with no provisioning.
-				return fmt.Errorf("parse gateway prefix %q: %w", cfg.GatewayPrefix, err)
-			}
-			ingresssidecar.SetGatewayAddressAssignment(network, cfg.NodeName)
-		} else {
-			log.Printf("no gateway prefix configured (%s) -- "+
-				"return-path gateway address provisioning is disabled; PublishGateway will never fire",
-				config.EnvVRFGatewayPrefix)
+	var store *ingresssidecar.Store
+	if parts.store {
+		if store, err = setupStore(mgr, cfg, m); err != nil {
+			return err
 		}
-	} else {
-		log.Printf("no node name configured (%s / legacy NODE_NAME) -- "+
-			"return-path gateway advertisement publishing is disabled", config.EnvVRFNodeName)
+	}
+	if parts.pruneInPodEncapsulation {
+		pruneInPodEncapsulation()
 	}
 
-	store.SetGatewayMetrics(m.gateway)
-
-	if err := (&ingresssidecar.Reconciler{Store: store}).SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("setup EndpointSlice controller: %w", err)
+	if err := ingresssidecar.RegisterClaimIndexes(ctx, mgr.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("index VPCAttachments: %w", err)
+	}
+	claimLog := slog.Default().With("component", "worker-claims")
+	inputs := &ingresssidecar.KubeClaimInputs{Reader: mgr.GetClient(), Namespace: cfg.PodNamespace,
+		Selector: selector, Node: cfg.NodeName, Log: claimLog}
+	podLink := parts.podLink
+	runner := &ingresssidecar.ClaimsRunner{
+		Dial: func(ctx context.Context) (*workerclient.Client, error) {
+			return workerclient.Dial(ctx, workerclient.Options{SocketPath: cfg.WorkerSocket,
+				TokenFile: cfg.WorkerTokenFile})
+		},
+		Build: func(c ingresssidecar.ClaimClient) *ingresssidecar.Claims {
+			return ingresssidecar.NewClaims(c, inputs, podLink, cfg.NodeName, m.claims)
+		},
+		Cache:    mgr.GetCache(),
+		Interval: cfg.SweepInterval,
+		Metrics:  m.claims,
+		Log:      claimLog,
+	}
+	if err := mgr.Add(runner); err != nil {
+		return fmt.Errorf("add the Worker claim runner: %w", err)
+	}
+	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
+		return fmt.Errorf("add health check: %w", err)
+	}
+	if err := mgr.AddReadyzCheck("worker-claims", func(*http.Request) error { return runner.Ready() }); err != nil {
+		return fmt.Errorf("add readiness check: %w", err)
 	}
 
 	// Startup seed, then inventory, then the periodic sweep. Every
@@ -171,7 +219,9 @@ func runCmd(cfg *config.VRFConfig) error {
 	// controller's own reconciles have drained the workqueue that list
 	// fed, so on a busy node at boot the two race. Seeding uses the
 	// manager's uncached reader, which depends on neither.
-	go ingresssidecar.RunStartup(ctx, mgr.GetAPIReader(), store, cfg.SweepInterval, m.lifecycle)
+	if store != nil {
+		go ingresssidecar.RunStartup(ctx, mgr.GetAPIReader(), store, cfg.SweepInterval, m.lifecycle)
+	}
 
 	if err := mgr.Start(ctx); err != nil {
 		return fmt.Errorf("manager exited: %w", err)
@@ -180,10 +230,28 @@ func runCmd(cfg *config.VRFConfig) error {
 	// The manager returns nil only once the context is done, which here means
 	// a signal-triggered shutdown; there is no other source of cancellation.
 	//
-	// No proactive teardown on exit: kernel state is left for the next instance
-	// to reconcile from scratch, since a live Envoy container beside a dying
-	// sidecar mid-rollout would otherwise blackhole in-flight connections.
+	// No kernel teardown on exit: the pod's state is left for the next
+	// container to reconcile from scratch, since a live Envoy container beside
+	// a dying sidecar mid-rollout would otherwise blackhole in-flight
+	// connections. The claim runner releases the Worker claims, so the
+	// proxy's next pod takes the routed links over at once.
 	return nil
+}
+
+// pruneInPodEncapsulation runs ingresssidecar.PruneInPodEncapsulation and
+// logs its outcome. A failure is not fatal: the routed link's default route,
+// which the claims path installs, is what carries the traffic.
+func pruneInPodEncapsulation() {
+	log := slog.Default().With("component", "in-pod-prune")
+	res, err := ingresssidecar.PruneInPodEncapsulation()
+	if res.Total() > 0 {
+		log.Info("removed the in-pod encapsulation an earlier sidecar left", "vethLinks", res.VethLinks,
+			"redirectRoutes", res.RedirectRoutes, "seg6Routes", res.Seg6Routes, "mapRows", res.MapRows)
+	}
+	if err != nil {
+		log.Warn("could not remove all of the in-pod encapsulation an earlier sidecar left; continuing",
+			"error", err)
+	}
 }
 
 // newRootCommand builds the root cobra command with all flags and the
@@ -225,20 +293,30 @@ func newRootCommand() *cobra.Command {
 	cmd.Flags().DurationP("sweep-interval", "",
 		config.DefaultVRFSweepInterval,
 		"How often to re-check pending teardowns")
+	cmd.Flags().Int("health-port", config.DefaultVRFHealthPort,
+		"Port serving /healthz and /readyz; ready once every VPC's Worker claim is held and configured")
 	cmd.Flags().StringP("node-name", "", "",
-		"This node's name, as it appears in a BGPRouter's spec.targetRef.name -- "+
-			"enables return-path gateway advertisement publishing when set (env "+config.EnvVRFNodeName+" or legacy NODE_NAME)")
+		"This node's name, as Worker, the proxy's VPCAttachments and the node's BGPRouter record it "+
+			"(env "+config.EnvVRFNodeName+" or legacy NODE_NAME); required")
 	cmd.Flags().StringP("namespace", "", config.DefaultNamespace,
-		"Namespace to read BGPRouter/BGPVRFInstance and write BGPAdvertisement CRDs in")
-	cmd.Flags().StringP("gateway-prefix", "", "",
-		"Reserved, byte-aligned IPv6 CIDR (e.g. a /80 or /96) this sidecar derives its own per-VPC "+
-			"return-path gateway address from -- must be address space no tenant IPAM (this repo's own or "+
-			"external) ever allocates from; only takes effect when --node-name is also set (env "+
-			config.EnvVRFGatewayPrefix+")")
+		"Namespace of the node's BGPRouter")
+	cmd.Flags().String("pod-namespace", "",
+		"The proxy pod's namespace, which holds its VPCAttachments (env "+config.EnvVRFPodNamespace+"); required")
+	cmd.Flags().String("attachment-selector", "",
+		"Label selector of the proxy's own VPCAttachments, one per VPC and node, which NSO creates (env "+
+			config.EnvVRFAttachmentSelector+"); required")
+	cmd.Flags().String("worker-socket", "",
+		"Galactic Worker's unix socket (env "+config.EnvVRFWorkerSocket+")")
+	cmd.Flags().String("worker-token-file", "",
+		"The pod's projected token for Galactic Worker (env "+config.EnvVRFWorkerTokenFile+")")
 	cmd.Flags().StringP("api-socket", "", "",
 		"Absolute path to a unix socket served by a per-node proxy that forwards bytes to the Kubernetes API "+
 			"server; when set, every API connection is dialed through it while TLS and credentials stay "+
 			"end to end (env "+config.EnvVRFAPISocket+")")
+	cmd.Flags().Bool(config.FlagVRFInPodEncapsulation, config.DefaultVRFInPodEncapsulation,
+		"Encapsulate traffic to backends on other nodes inside the pod, watching EndpointSlices, and route only "+
+			"backends on this node over Worker's routed link (env "+config.EnvVRFInPodEncapsulation+"). Only for "+
+			"nodes whose CNI forwards pod-sourced SRv6. Galactic Worker is still required; slated for removal")
 	cmd.Flags().Bool("build-info", false, "Print build information and exit")
 	cmd.Flags().BoolP("version", "V", false, "Print version and exit")
 	logOpts.BindFlags(cmd.PersistentFlags())

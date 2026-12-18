@@ -17,6 +17,7 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 )
 
 // TestMain points tcx link pins at a directory of this run's own, so no test
@@ -55,6 +56,9 @@ type fakeTCXLink struct {
 func (l *fakeTCXLink) Update(p *ebpf.Program) error { l.program = p; return nil }
 
 func (l *fakeTCXLink) Pin(path string) error {
+	if err := bpffsName(path); err != nil {
+		return err
+	}
 	l.c.pins[path] = l
 	l.path = path
 	return nil
@@ -75,6 +79,15 @@ func (l *fakeTCXLink) Close() error { return nil }
 
 func (l *fakeTCXLink) target() (link.ID, int, error) { return l.id, l.ifindex, nil }
 
+// bpffsName fails the way bpffs does for a path whose last component contains
+// a dot: bpf_lookup returns EPERM, so neither a lookup nor a pin succeeds.
+func bpffsName(path string) error {
+	if strings.Contains(filepath.Base(path), ".") {
+		return &fs.PathError{Op: "lstat", Path: path, Err: unix.EPERM}
+	}
+	return nil
+}
+
 // newFakeChain installs the tcx fakes for one test.
 func newFakeChain(t *testing.T) *fakeChain {
 	c := &fakeChain{t: t, nextID: 100, chain: map[int][]link.ID{}, pins: map[string]*fakeTCXLink{}}
@@ -86,6 +99,9 @@ func newFakeChain(t *testing.T) *fakeChain {
 		readIngressLinkDirFn, ingressLinkDir, renameIngressPinFn = prevReadDir, prevDir, prevRename
 	})
 	renameIngressPinFn = func(from, to string) error {
+		if err := errors.Join(bpffsName(from), bpffsName(to)); err != nil {
+			return err
+		}
 		l, ok := c.pins[from]
 		if !ok {
 			return os.ErrNotExist
@@ -106,6 +122,9 @@ func newFakeChain(t *testing.T) *fakeChain {
 		return l, nil
 	}
 	loadIngressLinkFn = func(path string) (ingressLink, error) {
+		if err := bpffsName(path); err != nil {
+			return nil, err
+		}
 		if l, ok := c.pins[path]; ok {
 			return l, nil
 		}
@@ -538,5 +557,157 @@ func TestSweepIngressLinks_DropsOnlyDefunctPins(t *testing.T) {
 	}
 	if _, ok := c.pins[filepath.Join(ingressLinkDir, "1_gone")]; ok {
 		t.Error("sweep kept the pin of a link whose device is gone")
+	}
+}
+
+// TestAttachIngressTCX_DottedVLANName covers a VLAN device named
+// <parent>.<vid>: bpffs refuses a dot in a pin name, so the attach, the
+// re-attach that finds the pin again, and the detach must all work through
+// the escaped name.
+func TestAttachIngressTCX_DottedVLANName(t *testing.T) {
+	const name = "bond0.100"
+	c := newFakeChain(t)
+	installFakeFilters(t, &fakeFilters{}, &netlink.Vlan{
+		LinkAttrs: netlink.LinkAttrs{Name: name, Index: tcxTestIfindex}, VlanId: 100,
+	})
+
+	if err := attachIngressTCX(&ebpf.Program{}, name); err != nil {
+		t.Fatalf("attachIngressTCX(%q) = %v", name, err)
+	}
+	path, err := ingressLinkPath(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "4026531840_bond0%2E100"; filepath.Base(path) != want {
+		t.Errorf("pin name = %q, want %q", filepath.Base(path), want)
+	}
+	first, ok := c.pins[path]
+	if !ok {
+		t.Fatalf("no tcx link pinned at %s", path)
+	}
+
+	next := &ebpf.Program{}
+	if err := attachIngressTCX(next, name); err != nil {
+		t.Fatalf("second attachIngressTCX(%q) = %v", name, err)
+	}
+	if c.pins[path] != first || first.program != next || len(c.attached) != 1 {
+		t.Error("second attach did not find and update the pinned link in place")
+	}
+	if attached, err := tcxIngressAttached(name, tcxTestIfindex); err != nil || !attached {
+		t.Errorf("tcxIngressAttached(%q) = %v, %v; want true, nil", name, attached, err)
+	}
+
+	if err := detachIngressLink(name); err != nil {
+		t.Fatalf("detachIngressLink(%q) = %v", name, err)
+	}
+	if len(c.chain[tcxTestIfindex]) != 0 || len(c.pins) != 0 {
+		t.Errorf("after detach: chain %v, %d pins, want both empty", c.chain[tcxTestIfindex], len(c.pins))
+	}
+}
+
+// unescapeIngressPinName inverts ingressPinName, to show it loses nothing.
+func unescapeIngressPinName(s string) string {
+	return strings.NewReplacer("%25", "%", "%2E", ".").Replace(s)
+}
+
+// validIfnameBytes returns every byte the kernel accepts in an interface
+// name: dev_valid_name refuses NUL, '/', ':' and whitespace.
+func validIfnameBytes() []byte {
+	var out []byte
+	for b := 1; b < 256; b++ {
+		switch b {
+		case '/', ':', ' ', '\t', '\n', '\v', '\f', '\r':
+			continue
+		}
+		out = append(out, byte(b))
+	}
+	return out
+}
+
+// TestIngressPinName_RoundTrips covers the pin-name encoding: for every
+// interface name the kernel accepts, up to IFNAMSIZ-1 bytes, the encoded name
+// has no dot or slash, fits a bpffs name, decodes back to the original, and
+// collides with no other; names without '.' or '%' are unchanged, so pins
+// from before the encoding are found where they are.
+func TestIngressPinName_RoundTrips(t *testing.T) {
+	const maxIfname = unix.IFNAMSIZ - 1
+	names := []string{
+		"eth0", attachedBond, "bondpub", "bond0.100", "bondpub.101", "eth0.4094",
+		"a.b.c", "...", strings.Repeat(".", maxIfname), strings.Repeat("%", maxIfname),
+		"%", "%2E", "%25", "%2e", ".%", "%.", "a_b", "vlan-7", "ens1f0np0.12",
+		strings.Repeat("x", maxIfname),
+	}
+	for _, b := range validIfnameBytes() {
+		s := string([]byte{b})
+		names = append(names, "a"+s+"b", strings.Repeat(s, maxIfname))
+		if s != "." { // "." alone is refused
+			names = append(names, s)
+		}
+	}
+	const longestPrefix = len("18446744073709551615_") // max uint64 inode
+	seen := map[string]string{}
+	for _, name := range names {
+		got := ingressPinName(name)
+		if strings.ContainsAny(got, "./") {
+			t.Errorf("ingressPinName(%q) = %q, contains '.' or '/'", name, got)
+		}
+		if longestPrefix+len(got) > unix.NAME_MAX {
+			t.Errorf("ingressPinName(%q) = %q, too long for a bpffs name", name, got)
+		}
+		if back := unescapeIngressPinName(got); back != name {
+			t.Errorf("ingressPinName(%q) = %q, decodes to %q", name, got, back)
+		}
+		if prev, ok := seen[got]; ok && prev != name {
+			t.Errorf("ingressPinName(%q) = ingressPinName(%q) = %q", name, prev, got)
+		}
+		seen[got] = name
+		if !strings.ContainsAny(name, ".%") && got != name {
+			t.Errorf("ingressPinName(%q) = %q, want it unchanged", name, got)
+		}
+	}
+}
+
+// TestAttachIngressTCX_MigratesUnescapedPin is a migration check rather than
+// a regression test: a pin written before the encoding for a name containing
+// '%', whose pin path has changed, is adopted under the escaped name rather
+// than attached a second time, which the kernel would refuse.
+func TestAttachIngressTCX_MigratesUnescapedPin(t *testing.T) {
+	const name = "pub%1"
+	c := newFakeChain(t)
+	installFakeFilters(t, &fakeFilters{}, &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name, Index: tcxTestIfindex}})
+	ino, _ := netnsInodeFn()
+	legacy := &fakeTCXLink{c: c, id: 9, ifindex: tcxTestIfindex}
+	c.chain[tcxTestIfindex] = []link.ID{legacy.id}
+	if err := legacy.Pin(filepath.Join(ingressLinkDir, fmt.Sprintf("%d_%s", ino, name))); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := attachIngressTCX(&ebpf.Program{}, name); err != nil {
+		t.Fatalf("attachIngressTCX(%q) = %v", name, err)
+	}
+	path, err := ingressLinkPath(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.pins[path] != legacy || len(c.pins) != 1 || len(c.attached) != 0 {
+		t.Errorf("%d pins, %d attaches; want only the legacy link, moved to %s", len(c.pins), len(c.attached), path)
+	}
+}
+
+// TestSweepIngressLinks_DropsEscapedPin covers the sweep over a pin whose
+// name carries an escaped dot: it is read like any other, and dropped once its
+// device is gone.
+func TestSweepIngressLinks_DropsEscapedPin(t *testing.T) {
+	c := newFakeChain(t)
+	gone := &fakeTCXLink{c: c, id: 2, ifindex: 0}
+	path := filepath.Join(ingressLinkDir, "1_"+ingressPinName("bond0.100"))
+	if err := gone.Pin(path); err != nil {
+		t.Fatal(err)
+	}
+
+	sweepIngressLinks()
+
+	if _, ok := c.pins[path]; ok {
+		t.Error("sweep kept an escaped pin whose device is gone")
 	}
 }

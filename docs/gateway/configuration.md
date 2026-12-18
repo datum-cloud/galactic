@@ -11,24 +11,27 @@ flags, or a combination of both (CLI flags take precedence), with the
 
 Logging takes `--log-level` (`LOG_LEVEL`), without the `GALACTIC_GATEWAY` prefix and the standard `--zap-*` flags; see [Logging](../observability/logging.md).
 
-| Option               | Environment Variable                    | CLI Flag                         | Default     | Required              |
-| -------------------- | --------------------------------------- | -------------------------------- | ----------- | --------------------- |
-| Node name            | `GALACTIC_GATEWAY_NODE_NAME`            | `--node-name`, `-n`              | —           | Yes                   |
-| Public interfaces    | `GALACTIC_GATEWAY_PUBLIC_INTERFACES`    | `--gateway-public-interfaces`    | —           | While enabled         |
-| Public interface     | `GALACTIC_GATEWAY_PUBLIC_INTERFACE`     | `--gateway-public-interface`     | —           | Alias, one entry      |
-| SRv6 address         | `GALACTIC_GATEWAY_SRV6_ADDRESS`         | `--gateway-srv6-address`         | Derived     | No                    |
-| Internal interfaces  | `GALACTIC_GATEWAY_INTERNAL_INTERFACES`  | `--gateway-internal-interfaces`  | —           | No                    |
-| XDP attach mode      | `GALACTIC_GATEWAY_XDP_ATTACH`           | `--gateway-xdp-attach`           | `dispatch`  | No                    |
-| Datapath enabled     | `GALACTIC_GATEWAY_DATAPATH_ENABLED`     | `--gateway-datapath-enabled`     | `true`      | No                    |
-| IPv4 VIPs            | `GALACTIC_GATEWAY_IPV4_VIPS`            | `--gateway-ipv4-vips`            | `false`     | No                    |
-| Backend health       | `GALACTIC_GATEWAY_BACKEND_HEALTH`       | `--gateway-backend-health`       | `false`     | No                    |
-| Local delivery       | `GALACTIC_GATEWAY_LOCAL_DELIVERY`       | `--gateway-local-delivery`       | `false`     | No                    |
-| Procfs sysctl root   | `GALACTIC_GATEWAY_PROC_SYS_PATH`        | `--gateway-proc-sys-path`        | `/proc/sys` | No                    |
-| Project services     | `GALACTIC_GATEWAY_PROJECT_SERVICES`     | `--gateway-project-services`     | `false`     | No                    |
-| Gateway namespace    | `GALACTIC_GATEWAY_NAMESPACE`            | `--gateway-namespace`            | —           | With project services |
-| Project VIP prefixes | `GALACTIC_GATEWAY_PROJECT_VIP_PREFIXES` | `--gateway-project-vip-prefixes` | —           | With project services |
-| Metrics port         | `GALACTIC_GATEWAY_METRICS_PORT`         | `--metrics-port`                 | `8081`      | No                    |
-| gRPC health port     | `GALACTIC_GATEWAY_GRPC_HEALTH_PORT`     | `--grpc-health-port`             | `5181`      | No                    |
+| Option                | Environment Variable                    | CLI Flag                         | Default              | Required              |
+| --------------------- | --------------------------------------- | -------------------------------- | -------------------- | --------------------- |
+| Node name             | `GALACTIC_GATEWAY_NODE_NAME`            | `--node-name`, `-n`              | —                    | Yes                   |
+| Public interfaces     | `GALACTIC_GATEWAY_PUBLIC_INTERFACES`    | `--gateway-public-interfaces`    | —                    | While enabled         |
+| Public interface      | `GALACTIC_GATEWAY_PUBLIC_INTERFACE`     | `--gateway-public-interface`     | —                    | Alias, one entry      |
+| SRv6 address          | `GALACTIC_GATEWAY_SRV6_ADDRESS`         | `--gateway-srv6-address`         | Derived              | No                    |
+| Internal interfaces   | `GALACTIC_GATEWAY_INTERNAL_INTERFACES`  | `--gateway-internal-interfaces`  | —                    | No                    |
+| XDP attach mode       | `GALACTIC_GATEWAY_XDP_ATTACH`           | `--gateway-xdp-attach`           | `dispatch`           | No                    |
+| XDP native or generic | `GALACTIC_XDP_MODE`                     | `--xdp-mode`                     | `auto`               | No                    |
+| Datapath enabled      | `GALACTIC_GATEWAY_DATAPATH_ENABLED`     | `--gateway-datapath-enabled`     | `true`               | No                    |
+| IPv4 VIPs             | `GALACTIC_GATEWAY_IPV4_VIPS`            | `--gateway-ipv4-vips`            | `false`              | No                    |
+| Backend health        | `GALACTIC_GATEWAY_BACKEND_HEALTH`       | `--gateway-backend-health`       | `false`              | No                    |
+| Local delivery        | `GALACTIC_GATEWAY_LOCAL_DELIVERY`       | `--gateway-local-delivery`       | `false`              | No                    |
+| Procfs sysctl root    | `GALACTIC_GATEWAY_PROC_SYS_PATH`        | `--gateway-proc-sys-path`        | `/proc/sys`          | No                    |
+| Project services      | `GALACTIC_GATEWAY_PROJECT_SERVICES`     | `--gateway-project-services`     | `false`              | No                    |
+| Gateway namespace     | `GALACTIC_GATEWAY_NAMESPACE`            | `--gateway-namespace`            | —                    | With project services |
+| Project VIP prefixes  | `GALACTIC_GATEWAY_PROJECT_VIP_PREFIXES` | `--gateway-project-vip-prefixes` | —                    | With project services |
+| Worker socket         | `GALACTIC_GATEWAY_WORKER_SOCKET`        | `--gateway-worker-socket`        | —                    | No                    |
+| Worker token file     | `GALACTIC_GATEWAY_WORKER_TOKEN_FILE`    | `--gateway-worker-token-file`    | workerclient default | No                    |
+| Metrics port          | `GALACTIC_GATEWAY_METRICS_PORT`         | `--metrics-port`                 | `8081`               | No                    |
+| gRPC health port      | `GALACTIC_GATEWAY_GRPC_HEALTH_PORT`     | `--grpc-health-port`             | `5181`               | No                    |
 
 `GALACTIC_GATEWAY_PUBLIC_INTERFACES` is a comma-separated list of this
 node's public, underlay-facing uplinks, where VIP traffic arrives. `edge_lb`
@@ -46,7 +49,9 @@ flow for a backend on this node can arrive on any.
 Replies do not follow this setting. A DSR backend's reply leaves its node
 through `public_uplink_table`, which `galactic-cni` fills with one row per
 interface it resolves (`GALACTIC_CNI_EBPF_INTERFACES`, or its auto-detected
-uplinks), up to 8. A row is live while its interface has carrier and a
+uplinks), up to 8, or with only the public side's row when
+`GALACTIC_CNI_EBPF_PUBLIC_INTERFACE` names one. A private-service tunnel
+packet leaves through `fabric_uplink_table` instead. A row is live while its interface has carrier and a
 resolved router, and goes down, then up again, as they change. While any
 interface resolves through an IPv6 default route, the interfaces without one
 stay down. `usid_egress`
@@ -65,6 +70,57 @@ attaches the programs themselves, unpinned, so they detach when the process
 exits. It first detaches an idle dispatcher from its interfaces, and refuses
 to start while another datapath's slot is live there. See
 [Sharing the XDP hook](packet-paths.md#sharing-the-xdp-hook-xdpdispatch).
+
+A tagged (802.1Q) transport side is configured by naming its VLAN netdevice,
+such as `bond0.101`, in `GALACTIC_GATEWAY_PUBLIC_INTERFACES` or
+`GALACTIC_GATEWAY_INTERNAL_INTERFACES`. Its XDP hook then runs on that VLAN
+netdevice in generic mode, whatever `GALACTIC_XDP_MODE` selects for the rest
+of the host, and a reply or encapsulated packet routed through it leaves
+through the VLAN's parent with exactly that side's tag. The
+[XDP attach mode guide](../operations/xdp-attach-mode.md#vlan-netdevices-always-use-generic-mode)
+and the [transport contract](../designs/vlan-transport/contract.md#logical-interface-to-hook-targets)
+give the details. Name the parent instead and the side runs untagged.
+
+Both settings are checked against the
+[transport contract](../designs/vlan-transport/contract.md#validation) before
+anything is attached. `galactic-gateway` refuses to start on an interface that
+does not exist, a VLAN with ID 0, an 802.1ad VLAN, a VLAN stacked on another
+VLAN, a VLAN whose parent is missing, is a bond member or is not a NIC or bond,
+or an internal interface that is also the public one (`sides_overlap`). The
+error and the log name the side, the interface and the rule. The gateway
+re-checks on every link or route change; a failure then turns readiness off,
+keeps the current attachments, and is logged once until it changes or clears.
+`galactic_transport_side_info` and `galactic_transport_validation_failures_total`
+report each side and each refusal.
+
+`GALACTIC_XDP_MODE` has no `GALACTIC_GATEWAY` prefix. `galactic-nat` reads the
+same name, and both must resolve the same mode on a host. `auto` decides native
+or generic from the host's NIC drivers, and `native` or `generic` forces that
+mode. A process that resolves a different mode from a live `galactic-nat` on
+the same host fails at startup. See
+[Forcing a mode](../operations/xdp-attach-mode.md#forcing-a-mode).
+
+### Local backends
+
+`GALACTIC_GATEWAY_WORKER_SOCKET` is galactic-worker's socket. Set, the gateway
+hands each backend on its own node to the backend's TAP through Worker's
+`local.tap` handoff instead of encapsulating toward it
+([Local handoff](architecture.md#local-handoff)).
+`GALACTIC_GATEWAY_WORKER_TOKEN_FILE` is the projected ServiceAccount token the
+gateway presents to Worker; empty means the workerclient default.
+
+- The socket needs `GALACTIC_GATEWAY_XDP_ATTACH=dispatch`. With `direct`,
+  `Validate` fails at startup.
+- Every backend on this node is then handed off or dropped, never
+  encapsulated. While Worker does not report a backend's handoff ready, the
+  gateway drops its flows and reports it in `status.localBackends`, and
+  galactic-router reports it `Unhealthy`
+  ([backend health](backend-health.md#local-handoff-not-ready)).
+- The backends' replies leave through `public_uplink_table`. Without a row
+  there, the node withdraws both VIP families from BGP and its `PublicPath`
+  condition says why.
+- Unset, the gateway deletes every `edge_local_table` row at startup and
+  encapsulates toward every backend, its own node's included.
 
 `GALACTIC_GATEWAY_IPV4_VIPS=true` serves IPv4 VIPs on this node. It is off by
 default and is set per gateway node. It does three things:
@@ -120,9 +176,10 @@ unloads them, and leaves IPv6 untouched. See
 [Rolling out and rolling back IPv4 VIPs](#rolling-out-and-rolling-back-ipv4-vips).
 
 `GALACTIC_GATEWAY_BACKEND_HEALTH=true` lets this node take a backend its node
-reports `Unhealthy` out of a `NetworkService`'s Maglev table. It applies only
-to a service with `spec.healthCheck`, and only while every `NetworkGateway` in
-the namespace reports `status.backendHealthFiltering: true`, which each node
+reports `Unhealthy` out of a `NetworkService`'s Maglev table. A probe result
+applies only to a service with `spec.healthCheck`; a `LocalHandoffNotReady`
+decision applies to every service. Either applies only while every
+`NetworkGateway` in the namespace reports `status.backendHealthFiltering: true`, which each node
 sets when the switch is on. A single node without it, not yet upgraded, rolled
 back or with the switch off, turns health off on every node, so they keep
 building the same table. Health is read from `ServiceVIPBinding`s, so the
@@ -189,6 +246,10 @@ listeners, as it does for a gateway that predates the switch. On, the gateway
 reports it once the checks below pass. To roll back, turn it off: the status
 clears on the next write and core stops serving this node's backends.
 
+Local delivery is not qualified on a tagged (802.1Q) public interface. The
+[tagged and untagged transport contract](../designs/vlan-transport/contract.md#3-same-node-gateway-delivery)
+defines its required tag handling, and its acceptance rows have not run.
+
 With the switch on, the gateway delivers a flow whose backend is on its own
 node only while its SRv6 address is the node's locator address, since it recognizes the node's
 own backends by that address's first 64 bits. A derived address always is.
@@ -203,10 +264,10 @@ node both run as separate `hostNetwork: true` pods — every port either one
 binds shares that node's network namespace and must not collide, even
 though the two are no longer co-located in the same pod:
 
-| Pod                                                                                           | Metrics | gRPC health |
-| --------------------------------------------------------------------------------------------- | ------- | ----------- |
-| `galactic-router` (this node's tenant-BGP side, `config/galactic-router/overlays/router/`)    | `9179`  | `5179`      |
-| `galactic-gateway`                                                                            | `8081`  | `5181`      |
+| Pod                                                                                        | Metrics | gRPC health |
+| ------------------------------------------------------------------------------------------ | ------- | ----------- |
+| `galactic-router` (this node's tenant-BGP side, `config/galactic-router/overlays/router/`) | `9179`  | `5179`      |
+| `galactic-gateway`                                                                         | `8081`  | `5181`      |
 
 The `galactic-router` pod on a gateway node is the exact same DaemonSet as
 `galactic-router`'s default role on a `compute` node — it carries no
@@ -223,11 +284,14 @@ listener on this role). See
 
 ### `NetworkGateway` — one per gateway node
 
-| Field                           | Required | Type     | Description                                                                                                                                                                                                                                                                                                                                                |
-| ------------------------------- | -------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `spec.targetRef.name`           | Yes      | `string` | Kubernetes node name this gateway engine executes on.                                                                                                                                                                                                                                                                                                      |
-| `status.conditions`             | —        | —        | `Ready` condition, reason `EngineHealthy` (converged and fully advertised), `AdvertisementFailed` (converged but couldn't publish one or more rule routes), `DatapathDisabled`, `IPv4ForwardingFailed` (an IPv4 VIP is due to load but the node's IPv4 forwarding could not be turned on, so IPv4 VIPs are left out and IPv6 is served), or `Terminating`. |
-| `status.backendHealthFiltering` | —        | `bool`   | `true` while this node can take `Unhealthy` backends out of a rule's Maglev table (`GALACTIC_GATEWAY_BACKEND_HEALTH`). Health applies only while every `NetworkGateway` in the namespace reports it.                                                                                                                                                       |
+| Field                           | Required | Type     | Description                                                                                                                                                                                                                                                                                                                                                     |
+| ------------------------------- | -------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `spec.targetRef.name`           | Yes      | `string` | Kubernetes node name this gateway engine executes on.                                                                                                                                                                                                                                                                                                           |
+| `status.conditions`             | —        | —        | `Ready` condition, reason `EngineHealthy` (converged and fully advertised), `AdvertisementFailed` (converged but couldn't publish one or more rule routes), `DatapathDisabled`, `IPv4ForwardingFailed` (an IPv4 VIP is due to load but the node's IPv4 forwarding could not be turned on, so IPv4 VIPs are left out and IPv6 is served), or `Terminating`.      |
+| `status.backendHealthFiltering` | —        | `bool`   | `true` while this node can take `Unhealthy` backends out of a rule's Maglev table (`GALACTIC_GATEWAY_BACKEND_HEALTH`). Health applies only while every `NetworkGateway` in the namespace reports it.                                                                                                                                                            |
+| `status.localBackends`          | —        | `list`   | Set only with `GALACTIC_GATEWAY_WORKER_SOCKET`. One entry per backend VPCAttachment on this node: `attachmentUID`, `ready`, and `reason` (`Ready`, `WorkerUnavailable` while the gateway has no Worker session, `PublicUplinkMissing` while this node's `public_uplink_table` has no next hop, or Worker's reason for the first destination that is not ready). |
+| `LocalHandoff` condition        | —        | —        | Set only with `GALACTIC_GATEWAY_WORKER_SOCKET`. `True` with `Ready` or `NoLocalBackends`; `False` with `LocalHandoffNotReady`, or `WorkerUnavailable` when that is the first not-ready backend's reason. The message names the backends that are not ready.                                                                                                     |
+| `PublicPath` condition          | —        | —        | `True` with `Covered` while the public path covers both VIP families; `False` with `FamilyWithdrawn` while a family is withdrawn from BGP on this node, with the reason in the message. See [Health and failures](architecture.md#health-and-failures).                                                                                                         |
 
 There is deliberately **no** self-address or primary-node field on this
 status — DSR has nothing analogous to publish. Create one object per
@@ -235,19 +299,19 @@ gateway node, named after that node (see the worked example above).
 
 ### `NetworkService` — internal ingress load-balancing spec
 
-| Field                  | Required | Type                   | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| ---------------------- | -------- | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `spec.vpcRef`          | Yes      | `string`               | Opaque VPC identifier (owned by the Galactic cell controller, not validated here beyond non-emptiness). Only attachments whose `status.vpc` equals it can be backends.                                                                                                                                                                                                                                                                                                                        |
-| `spec.vipAddresses`    | Yes      | `[]string` (1–8)       | Ingress VIP addresses this rule provisions: at most one IPv6 and at most one IPv4 address, an IPv4 address in dotted form. See below.                                                                                                                                                                                                                                                                                                                                                         |
-| `spec.protocol`        | Yes      | `tcp` \| `udp`         | IP protocol load-balanced on `vipAddresses`. The API also accepts `sctp`, `esp`, `gre` and `icmp`, but refuses them as not served yet; see below.                                                                                                                                                                                                                                                                                                                                             |
-| `spec.port`            | tcp, udp | `int32` (1–65535)      | Ingress port on `vipAddresses` this rule load-balances. Required for a protocol with ports, refused for one without.                                                                                                                                                                                                                                                                                                                                                                          |
-| `spec.backendSelector` | No       | `metav1.LabelSelector` | Selects eligible VPCAttachments by label. A service using attachment backends needs a nonempty selector or an explicit address list. A project service selects only attachments in its namespace and VPC.                                                                                                                                                                                                                                                                                     |
-| `spec.backendAddresses` | No       | `[]string`             | Selects up to 64 IPv6 addresses from eligible attachments. With a selector, both filters apply. An explicit empty list withdraws every backend.                                                                                                                                                                                                                                                                                                                                               |
-| `spec.edgeListenerRef` | No       | object                 | A service in the gateway namespace can use a named EdgeListener as its backend source. This field is mutually exclusive with the attachment selector and address list.                                                                                                                                                                                                                                                                                                                        |
-| `spec.backendPort`     | tcp, udp | `int32` (1–65535)      | Destination port on every selected backend. Required for a protocol with ports, refused for one without.                                                                                                                                                                                                                                                                                                                                                                                      |
-| `spec.sessionAffinity` | No       | `string` enum          | `None` (default), `ClientIP` or `ClientIPAndProtocol`: which connections from one client share a backend. See [Session affinity](#session-affinity).                                                                                                                                                                                                                                                                                                                                          |
-| `spec.healthCheck`     | No       | object                 | Turns on TCP health checks of the backends: `port` (default `backendPort`, required for `udp`), `intervalSeconds` (5), `timeoutSeconds` (2), `unhealthyThreshold` (3), `healthyThreshold` (3). See [Backend health checks](backend-health.md).                                                                                                                                                                                                                                                |
-| `status.conditions`    | —        | —                      | `Accepted` (set `True` once gateway nodes serve the rule; for a rule in a project namespace, also an ownership check, see [Services in a project namespace](#services-in-a-project-namespace)); the rule-wide `Programmed`, `Advertised`, `BackendsReady`, `Ready` and, with an IPv4 VIP, `IPv4Served` (see [Reading a rule's status](#reading-a-rules-status)); `<gateway-node>/Programmed` and `<gateway-node>/Advertised` per gateway node, `<gateway-node>/IPv4Served` per gateway node for a rule with an IPv4 VIP, and `<backend-node>/BackendsBound` per node hosting a backend. |
+| Field                   | Required | Type                   | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| ----------------------- | -------- | ---------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `spec.vpcRef`           | Yes      | `string`               | Opaque VPC identifier (owned by the Galactic cell controller, not validated here beyond non-emptiness). Only attachments whose `status.vpc` equals it can be backends.                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `spec.vipAddresses`     | Yes      | `[]string` (1–8)       | Ingress VIP addresses this rule provisions: at most one IPv6 and at most one IPv4 address, an IPv4 address in dotted form. See below.                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `spec.protocol`         | Yes      | `tcp` \| `udp`         | IP protocol load-balanced on `vipAddresses`. The API also accepts `sctp`, `esp`, `gre` and `icmp`, but refuses them as not served yet; see below.                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `spec.port`             | tcp, udp | `int32` (1–65535)      | Ingress port on `vipAddresses` this rule load-balances. Required for a protocol with ports, refused for one without.                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `spec.backendSelector`  | No       | `metav1.LabelSelector` | Selects eligible VPCAttachments by label. A service using attachment backends needs a nonempty selector or an explicit address list. A project service selects only attachments in its namespace and VPC.                                                                                                                                                                                                                                                                                                                                                                               |
+| `spec.backendAddresses` | No       | `[]string`             | Selects up to 64 IPv6 addresses from eligible attachments. With a selector, both filters apply. An explicit empty list withdraws every backend.                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `spec.edgeListenerRef`  | No       | object                 | A service in the gateway namespace can use a named EdgeListener as its backend source. This field is mutually exclusive with the attachment selector and address list.                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `spec.backendPort`      | tcp, udp | `int32` (1–65535)      | Destination port on every selected backend. Required for a protocol with ports, refused for one without.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `spec.sessionAffinity`  | No       | `string` enum          | `None` (default), `ClientIP` or `ClientIPAndProtocol`: which connections from one client share a backend. See [Session affinity](#session-affinity).                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `spec.healthCheck`      | No       | object                 | Turns on TCP health checks of the backends: `port` (default `backendPort`, required for `udp`), `intervalSeconds` (5), `timeoutSeconds` (2), `unhealthyThreshold` (3), `healthyThreshold` (3). See [Backend health checks](backend-health.md).                                                                                                                                                                                                                                                                                                                                          |
+| `status.conditions`     | —        | —                      | `Accepted` (set `True` once gateway nodes serve the rule; for a rule in a project namespace, also an ownership check, see [Services in a project namespace](#services-in-a-project-namespace)); the rule-wide `Programmed`, `Advertised`, `BackendsReady`, `Ready` and, with an IPv4 VIP, `IPv4Served` (see [Reading a rule's status](#reading-a-rules-status)); `<gateway-node>/Programmed` and `<gateway-node>/Advertised` per gateway node, `<gateway-node>/IPv4Served` per gateway node for a rule with an IPv4 VIP, and `<backend-node>/BackendsBound` per node hosting a backend. |
 
 Example, the TCP rule from `deploy/containerlab/resources/galactic-gateway/iad/networkservices.yaml`:
 

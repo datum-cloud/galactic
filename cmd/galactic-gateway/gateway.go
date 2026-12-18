@@ -13,7 +13,9 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
+	"go.miloapis.com/instrumentation/labels"
 	"go.miloapis.com/instrumentation/metrics"
 
 	"go.datum.net/galactic/internal/config"
@@ -21,11 +23,13 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/edgeattach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/edgemetrics"
 	"go.datum.net/galactic/internal/plumbing/ebpf/edgeprog"
+	"go.datum.net/galactic/internal/plumbing/ebpf/vlanegress"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpattach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xmitdrops"
 	"go.datum.net/galactic/internal/plumbing/sysctl"
+	"go.datum.net/galactic/internal/plumbing/transport"
 )
 
 // gatewayDatapathKeepAlive holds the loaded objects and every attached link for
@@ -49,6 +53,21 @@ var gatewayDatapathKeepAlive struct {
 	returnSet  targetSet
 	dispatcher *xdpdispatch.Dispatcher
 	xmitDrops  *xmitdrops.Counter
+	// modeClaim holds this host's XDP attach mode for the gateway until the
+	// process exits.
+	modeClaim *xdpmode.HostClaim
+}
+
+// xdpModeComponent names the gateway in this host's XDP attach mode claims
+// (xdpmode.Claim).
+const xdpModeComponent = "galactic-gateway"
+
+// xdpConfig is how the gateway attaches its XDP programs: attach is one of
+// the config.GatewayXDPAttach values, and mode is config.EnvXDPMode's
+// setting.
+type xdpConfig struct {
+	attach string
+	mode   xdpmode.Setting
 }
 
 // setupGatewayDatapath loads and attaches the edge Maglev datapath to
@@ -64,7 +83,7 @@ var gatewayDatapathKeepAlive struct {
 //
 // See installGateway for the attachment itself.
 func setupGatewayDatapath(
-	ctx context.Context, publicInterfaces, internalInterfaces []string, srv6Address, attachMode string,
+	ctx context.Context, publicInterfaces, internalInterfaces []string, srv6Address string, xdp xdpConfig,
 	ipv4 *ipv4Forwarding, coverage *datapathCoverage,
 ) (gateway.Datapath, error) {
 	encapSrc, err := netip.ParseAddr(srv6Address)
@@ -72,7 +91,7 @@ func setupGatewayDatapath(
 		return nil, fmt.Errorf("parse gateway SRv6 address %q: %w", srv6Address, err)
 	}
 	var datapath *gateway.KernelDatapath
-	err = installGateway(ctx, publicInterfaces, internalInterfaces, attachMode, ipv4, coverage,
+	err = installGateway(ctx, publicInterfaces, internalInterfaces, xdp, ipv4, coverage,
 		func(objs *edgeprog.EdgedsrObjects) (edgemetrics.VPCAttribution, error) {
 			dp, err := gateway.NewKernelDatapath(objs, encapSrc)
 			if err != nil {
@@ -95,11 +114,11 @@ func setupGatewayDatapath(
 // load-balancing slot is emptied and only the return slot is filled and
 // leased. See installGateway for the attachment itself.
 func setupReturnPath(
-	ctx context.Context, internalInterfaces []string, attachMode string, ipv4 *ipv4Forwarding,
+	ctx context.Context, internalInterfaces []string, xdp xdpConfig, ipv4 *ipv4Forwarding,
 	coverage *datapathCoverage,
 ) (*gateway.KernelReturnPath, error) {
 	var returnPath *gateway.KernelReturnPath
-	err := installGateway(ctx, nil, internalInterfaces, attachMode, ipv4, coverage,
+	err := installGateway(ctx, nil, internalInterfaces, xdp, ipv4, coverage,
 		func(objs *edgeprog.EdgedsrObjects) (edgemetrics.VPCAttribution, error) {
 			returnPath = gateway.NewKernelReturnPath(objs)
 			return nil, nil
@@ -138,10 +157,18 @@ func setupReturnPath(
 // (see edgedsr.c's edge_return comment). An empty list attaches nothing and
 // leaves the packet path unchanged.
 func installGateway(
-	ctx context.Context, publicInterfaces, internalInterfaces []string, attachMode string,
+	ctx context.Context, publicInterfaces, internalInterfaces []string, xdp xdpConfig,
 	ipv4 *ipv4Forwarding, coverage *datapathCoverage,
 	build func(*edgeprog.EdgedsrObjects) (edgemetrics.VPCAttribution, error),
 ) error {
+	// Each side's logical interface must pass the transport contract before
+	// anything is resolved to hook targets or attached. A side that breaks a
+	// rule, including one that does not exist, fails startup naming the side,
+	// the interface and the rule.
+	if invalid, _ := syncVLANEgress(nil, publicInterfaces, internalInterfaces); invalid != nil {
+		return fmt.Errorf("edge gateway interfaces break the transport contract: %w", invalid)
+	}
+
 	withLB := len(publicInterfaces) > 0
 	var (
 		targets   []string
@@ -174,16 +201,19 @@ func installGateway(
 	// One attach mode for every XDP attachment on the host, the public and
 	// internal targets alike (xdpmode). A target that does not exist, or a
 	// NIC whose driver cannot be read, fails startup rather than settling the
-	// mode without it.
-	modeDecision, err := xdpmode.Select(append(slices.Clone(targets), returnTargets...)...)
+	// mode without it, and so does the egress shard on this host attaching in
+	// the other mode.
+	modeDecision, err := xdpmode.Select(xdp.mode, append(slices.Clone(targets), returnTargets...)...)
 	if err != nil {
 		return fmt.Errorf("select the XDP attach mode for this host: %w", err)
 	}
-	mode := modeDecision.Mode
-	slog.Info("Selected the XDP attach mode for this host", "mode", mode.String(), "reason", modeDecision.Reason)
-	for _, skipped := range modeDecision.Skipped {
-		slog.Warn("Left a NIC with no driver out of the XDP attach mode decision", "reason", skipped)
+	modeDecision.Log()
+	claim, err := xdpmode.Claim(ctx, xdpmode.ClaimDir, xdpModeComponent, modeDecision)
+	if err != nil {
+		return fmt.Errorf("claim the XDP attach mode for this host: %w", err)
 	}
+	gatewayDatapathKeepAlive.modeClaim = claim
+	mode := modeDecision.Mode
 
 	// Required for the FIB lookup in the datapath's header push to succeed
 	// on the interface the program actually runs on. The lookup uses the
@@ -222,7 +252,7 @@ func installGateway(
 	// leases stop and the slots are emptied, so a half-set-up gateway never
 	// claims packets while the process exits.
 	abandon := func() {}
-	if attachMode == config.GatewayXDPAttachDispatch {
+	if xdp.attach == config.GatewayXDPAttachDispatch {
 		leaseCtx, stopLeases := context.WithCancel(ctx)
 		var leaseDone <-chan struct{}
 		lease := xdpdispatch.NewLeaseMetrics(edgemetrics.Namespace)
@@ -253,6 +283,9 @@ func installGateway(
 		abandon()
 		return err
 	}
+	if returnSet != nil {
+		returnSet = &neighFallbackSet{targetSet: returnSet, neigh: edgeattach.NewNeighSet(objs.EdgeReturnNeigh)}
+	}
 	metrics.MustRegister(edgemetrics.NewCollectorFromObjects(objs, attribution))
 
 	// A redirect the kernel fails after edge_lb or edge_return has returned
@@ -275,24 +308,82 @@ func installGateway(
 	for _, target := range append(slices.Clone(targets), returnTargets...) {
 		coverage.configured[target] = true
 	}
-	var missing []string
+	var publicMissing, returnMissing []string
 	if publicSet != nil {
-		missing = publicSet.reconcile(ctx, targets)
+		publicMissing = publicSet.reconcile(ctx, targets)
 	}
 	if returnSet != nil {
-		missing = append(missing, returnSet.reconcile(ctx, returnTargets)...)
+		returnMissing = returnSet.reconcile(ctx, returnTargets)
 	}
-	coverage.set(missing)
-	go watchTargets(ctx, publicInterfaces, perPublic, internalInterfaces, publicSet, returnSet, coverage, ipv4)
+	coverage.setPublic(publicMissing)
+	coverage.set(append(slices.Clone(publicMissing), returnMissing...))
+	// A hook an earlier process left on an interface this one no longer
+	// selects, such as a bond member after the side moved to a VLAN
+	// netdevice, comes off once the side's new targets are all covered.
+	retireCovered(ctx, publicSet, targets, publicMissing)
+	retireCovered(ctx, returnSet, returnTargets, returnMissing)
+	// A side that broke a rule since the check above turns readiness off, as
+	// a later re-resolution would.
+	if invalid, _ := syncVLANEgress(objs.VlanEgress, publicInterfaces, internalInterfaces); invalid != nil {
+		coverage.setTransport(invalid)
+	}
+	go watchTargets(ctx, publicInterfaces, perPublic, internalInterfaces, publicSet, returnSet, coverage, ipv4,
+		objs.VlanEgress)
 
 	return nil
 }
 
+// syncVLANEgress resolves the gateway's configured sides through the
+// transport contract, publishes them through gatewayTransport, and fills
+// edgedsr.c's vlan_egress from them: every public interface and every internal
+// interface that is a VLAN netdevice. A route the datapath resolves through
+// one of them leaves through its lower device with that side's tag pushed in
+// XDP, since a native redirect to a VLAN netdevice transmits nothing. A side
+// that cannot be resolved keeps no row. A nil map skips it and only resolves
+// and reports.
+//
+// The first call logs each side's mode, VLAN ID, parent and members, later
+// ones log and count what changed, such as a VLAN recreated with a new
+// ifindex. A failure is logged and counted once while it persists.
+//
+// It returns the contract rule a side broke, nil when none, and whether that
+// changed since the previous call.
+func syncVLANEgress(m *ebpf.Map, publicInterfaces, internalInterfaces []string,
+) (*transport.ValidationError, bool) {
+	set, ifindexes, err := vlanegress.ResolveWith(transportLinks,
+		vlanegress.Side{Side: transport.SidePublic, Names: publicInterfaces},
+		vlanegress.Side{Side: transport.SideFabric, Names: internalInterfaces},
+	)
+	invalid, changed := gatewayTransport.Record(set, err)
+	if err != nil {
+		slog.Warn("Cannot resolve every edge gateway interface for VLAN egress; routes through the ones "+
+			"left out are redirected to the VLAN device as the FIB names it", "err", err)
+	}
+	if m != nil {
+		if err := vlanegress.Sync(m, set, ifindexes); err != nil {
+			slog.Warn("Cannot update the edge gateway's VLAN egress map", "err", err)
+		}
+	}
+	return invalid, changed
+}
+
+// gatewayTransport publishes the gateway's derived transport sides.
+var gatewayTransport = transport.NewTracker("galactic-gateway")
+
+// transportLinks is the netlink view the sides are resolved through; tests
+// substitute a fake.
+var transportLinks = transport.Netlink
+
 // targetSet keeps one of the gateway's programs on a set of interfaces and
 // reports the ones it does not cover: xdpattach.Set in direct mode,
 // xdpattach.DispatchSet in dispatch mode.
+//
+// retire takes the program off every interface outside targets that an
+// earlier resolution, or an earlier process, put it on, and
+// returns the ones still holding a hook it could not detach yet.
 type targetSet interface {
 	reconcile(ctx context.Context, targets []string) (missing []string)
+	retire(ctx context.Context, targets []string) (pending []string)
 }
 
 type directSet struct{ *xdpattach.Set }
@@ -302,10 +393,64 @@ func (s directSet) reconcile(_ context.Context, targets []string) []string {
 	return uncovered(targets, s.Attached())
 }
 
+func (s directSet) retire(_ context.Context, targets []string) []string { return s.Retire(targets) }
+
+// neighFallbackSet is the return set with edge_return_neigh kept on TC ingress
+// of the same targets, in either attach mode: edge_return hands a reply whose
+// next hop is unresolved to the kernel, and edge_return_neigh delivers it
+// before netfilter can drop it as INVALID (see edgedsr.c). A target it cannot
+// attach to is not reported missing, since edge_return still runs there and
+// only those replies take the kernel's forwarding path. It is logged instead,
+// once for each change in the failure.
+type neighFallbackSet struct {
+	targetSet
+	neigh *edgeattach.NeighSet
+
+	mu      sync.Mutex
+	lastErr string
+}
+
+func (s *neighFallbackSet) reconcile(ctx context.Context, targets []string) []string {
+	missing := s.targetSet.reconcile(ctx, targets)
+	s.follow(targets)
+	return missing
+}
+
+func (s *neighFallbackSet) retire(ctx context.Context, targets []string) []string {
+	pending := s.targetSet.retire(ctx, targets)
+	s.follow(targets)
+	return pending
+}
+
+func (s *neighFallbackSet) follow(targets []string) {
+	failed, err := s.neigh.Reconcile(targets)
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if msg == s.lastErr {
+		return
+	}
+	s.lastErr = msg
+	if err != nil {
+		slog.Warn("Cannot attach the edge gateway's cold-neighbor return path; a reply to a client whose "+
+			"next hop is unresolved takes the kernel's forwarding path there, where a rule dropping "+
+			"conntrack INVALID packets drops TCP SYN-ACK, FIN and RST replies", "interfaces", failed, "err", err)
+		return
+	}
+	slog.Info("Edge gateway cold-neighbor return path attached", "interfaces", targets)
+}
+
 type dispatchSet struct{ *xdpattach.DispatchSet }
 
 func (s dispatchSet) reconcile(ctx context.Context, targets []string) []string {
 	return s.Reconcile(ctx, targets)
+}
+
+func (s dispatchSet) retire(ctx context.Context, targets []string) []string {
+	return s.Retire(ctx, targets)
 }
 
 // attachDirect loads the programs with their own dispatcher maps and attaches
@@ -324,6 +469,15 @@ func attachDirect(ctx context.Context, dispatchDir, edgeDir string, mode xdpmode
 		xdpdispatch.SlotGatewayLB, xdpdispatch.SlotGatewayReturn); err != nil {
 		return nil, nil, nil, fmt.Errorf("%w; set %s=%s", err, config.EnvGatewayXDPAttach,
 			config.GatewayXDPAttachDispatch)
+	}
+	// A dispatch-mode predecessor may have left the gateway's roles on
+	// interfaces other than today's targets. In direct mode the gateway uses
+	// the dispatcher nowhere, so its roles come off everywhere, and the
+	// dispatcher with them wherever no other datapath uses it.
+	if pending, err := xdpattach.ReleaseDispatcherRoles(ctx, dispatchDir, mode,
+		xdpdispatch.RolePublicLB|xdpdispatch.RoleInternalReturn); err != nil || len(pending) > 0 {
+		slog.Warn("Cannot take the XDP dispatcher off every interface the edge gateway left it on",
+			"pending", pending, "err", err)
 	}
 
 	objs, err := edgeattach.Load(edgeDir, nil)
@@ -438,6 +592,20 @@ func joinDispatcher(ctx context.Context, dispatchDir, edgeDir string, mode xdpmo
 		}
 		ret = dispatchSet{rs}
 	}
+	// A role this process does not run comes off every interface an earlier
+	// process gave it to; the sets retire the others once they cover their
+	// targets.
+	for role, runs := range map[xdpdispatch.Role]bool{
+		xdpdispatch.RolePublicLB: withLB, xdpdispatch.RoleInternalReturn: withReturn,
+	} {
+		if runs {
+			continue
+		}
+		if pending, err := xdpattach.RetireRole(ctx, dispatcher, role, nil); err != nil || len(pending) > 0 {
+			slog.Warn("Cannot take an edge gateway role this node no longer runs off every interface",
+				"role", uint32(role), "pending", pending, "err", err)
+		}
+	}
 
 	// A lapsed lease shows as missing interfaces within one coverage resync,
 	// since every Reconcile reads the lease back.
@@ -486,14 +654,21 @@ func turnOffDatapath(ctx context.Context, pinDir string, slots ...xdpdispatch.Sl
 }
 
 // datapathCoverage is which of the datapath's resolved targets it is not
-// attached to, kept by watchTargets and read by the readiness reporter. Its
-// onChange, when set, is called whenever that changes, from watchTargets'
-// goroutine.
+// attached to, and the transport contract rule a configured side breaks, kept
+// by watchTargets and read by the readiness reporter. Its onChange, when set,
+// is called whenever either changes, from watchTargets' goroutine.
 type datapathCoverage struct {
 	onChange func()
 
 	mu      sync.Mutex
 	missing []string
+	// publicMissing is the public targets among missing: those running
+	// without the load balancer, which withdraw the VIP families (D44).
+	publicMissing []string
+
+	// invalid is the rule a side broke at the latest re-resolution, nil
+	// while every side passes.
+	invalid *transport.ValidationError
 	// configured is the targets whose forwarding sysctls have been applied.
 	// Only watchTargets touches it once setup returns.
 	configured map[string]bool
@@ -508,6 +683,47 @@ func (c *datapathCoverage) Missing() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return slices.Clone(c.missing)
+}
+
+// PublicMissing reports the public targets the load balancer is not
+// attached to.
+func (c *datapathCoverage) PublicMissing() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.publicMissing)
+}
+
+// setPublic records the public targets among the missing ones. set, which
+// follows it, calls onChange.
+func (c *datapathCoverage) setPublic(missing []string) {
+	c.mu.Lock()
+	c.publicMissing = slices.Clone(missing)
+	c.mu.Unlock()
+}
+
+// TransportInvalid reports the transport contract rule a configured side
+// broke at the latest re-resolution, nil while every side passes.
+func (c *datapathCoverage) TransportInvalid() *transport.ValidationError {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.invalid
+}
+
+// setTransport records invalid as the rule a side breaks, nil for none, and
+// calls onChange.
+func (c *datapathCoverage) setTransport(invalid *transport.ValidationError) {
+	c.mu.Lock()
+	c.invalid = invalid
+	c.mu.Unlock()
+	if invalid != nil {
+		slog.Error("Edge gateway interfaces break the transport contract; reporting not ready",
+			"side", string(invalid.Side), "interface", invalid.Interface, labels.Reason, string(invalid.Rule))
+	} else {
+		slog.Info("Edge gateway interfaces pass the transport contract again")
+	}
+	if c.onChange != nil {
+		c.onChange()
+	}
 }
 
 func (c *datapathCoverage) set(missing []string) {
@@ -550,61 +766,99 @@ func (c *datapathCoverage) configure(targets []string) []string {
 }
 
 // watchTargets re-resolves the public and internal interfaces on every netlink
-// link or route change, until ctx is done, and attaches each set's program to
-// any resolved target it does not hold yet. A nil set is skipped. A
+// link or route change, until ctx is done, attaches each set's program to any
+// resolved target it does not hold yet, and takes it off every interface no
+// longer resolved, such as a member that left its bond. A nil set is skipped. A
 // resolution failure, such as a bond in the moment between losing a member and
-// enslaving its replacement, keeps every attachment and skips that pass.
+// enslaving its replacement, keeps every attachment and skips that pass. So
+// does a side that breaks the transport contract, which coverage then reports
+// as not ready until the side passes again. A public interface that cannot be
+// resolved keeps the targets it last resolved to, so one uplink's trouble
+// never detaches edge_lb from another's.
 func watchTargets(ctx context.Context, publicInterfaces []string, perPublic map[string][]string,
 	internalInterfaces []string, publicSet, returnSet targetSet, coverage *datapathCoverage, ipv4 *ipv4Forwarding,
+	vlanEgress *ebpf.Map,
 ) {
 	xdpattach.OnNetlinkChange(ctx, func() {
-		var (
-			targets []string
-			err     error
-		)
-		if publicSet != nil {
-			// A public interface that cannot be resolved now keeps the
-			// targets it last resolved to, so one uplink's trouble never
-			// detaches edge_lb from another's.
-			var errs map[string]error
-			perPublic, errs = resolvePublicTargets(publicInterfaces, perPublic)
-			for _, iface := range publicInterfaces {
-				if err := errs[iface]; err != nil {
-					slog.Warn("Re-resolve edge gateway public interface failed; keeping its current attachments",
-						"interface", iface, "err", err)
-				}
-			}
-			targets = joinPublicTargets(publicInterfaces, perPublic)
-		}
-		var returnTargets []string
-		if returnSet != nil {
-			if returnTargets, err = resolveReturnTargets(internalInterfaces); err != nil {
-				slog.Warn("Re-resolve edge gateway internal interfaces failed; keeping current attachments",
-					"err", err)
-				return
-			}
-			if overlap := publicReturnOverlap(targets, returnTargets); len(overlap) > 0 {
-				slog.Warn("Internal interfaces now resolve to public ones; keeping the return program off them",
-					"interfaces", overlap)
-				returnTargets = slices.DeleteFunc(returnTargets, func(t string) bool { return slices.Contains(overlap, t) })
-			}
-		}
-
-		// A target whose forwarding sysctls failed is left out of the set and
-		// counted missing; configure retries it on the next pass.
-		var missing []string
-		if publicSet != nil {
-			ready := coverage.configure(targets)
-			missing = append(publicSet.reconcile(ctx, ready), uncovered(targets, ready)...)
-		}
-		if returnSet != nil {
-			ready := coverage.configure(returnTargets)
-			missing = append(missing, returnSet.reconcile(ctx, ready)...)
-			missing = append(missing, uncovered(returnTargets, ready)...)
-		}
-		coverage.set(dedupe(missing))
-		ipv4.track(append(slices.Clone(targets), returnTargets...))
+		perPublic = resyncTargets(ctx, publicInterfaces, perPublic, internalInterfaces, publicSet, returnSet,
+			coverage, ipv4, vlanEgress)
 	})
+}
+
+// resyncTargets is one watchTargets pass. It returns the public targets it
+// resolved, keyed by public interface, which the next pass falls back to for
+// an interface that then fails to resolve.
+func resyncTargets(ctx context.Context, publicInterfaces []string, perPublic map[string][]string,
+	internalInterfaces []string, publicSet, returnSet targetSet, coverage *datapathCoverage, ipv4 *ipv4Forwarding,
+	vlanEgress *ebpf.Map,
+) map[string][]string {
+	invalid, changed := syncVLANEgress(vlanEgress, publicInterfaces, internalInterfaces)
+	if changed {
+		coverage.setTransport(invalid)
+	}
+	if invalid != nil {
+		return perPublic
+	}
+	var (
+		targets []string
+		err     error
+	)
+	if publicSet != nil {
+		// A public interface that cannot be resolved now keeps the targets it
+		// last resolved to, so one uplink's trouble never detaches edge_lb
+		// from another's.
+		var errs map[string]error
+		perPublic, errs = resolvePublicTargets(publicInterfaces, perPublic)
+		for _, iface := range publicInterfaces {
+			if err := errs[iface]; err != nil {
+				slog.Warn("Re-resolve edge gateway public interface failed; keeping its current attachments",
+					"interface", iface, "err", err)
+			}
+		}
+		targets = joinPublicTargets(publicInterfaces, perPublic)
+	}
+	var returnTargets []string
+	if returnSet != nil {
+		if returnTargets, err = resolveReturnTargets(internalInterfaces); err != nil {
+			slog.Warn("Re-resolve edge gateway internal interfaces failed; keeping current attachments",
+				"err", err)
+			return perPublic
+		}
+		if overlap := publicReturnOverlap(targets, returnTargets); len(overlap) > 0 {
+			slog.Warn("Internal interfaces now resolve to public ones; keeping the return program off them",
+				"interfaces", overlap)
+			returnTargets = slices.DeleteFunc(returnTargets, func(t string) bool { return slices.Contains(overlap, t) })
+		}
+	}
+
+	// A target whose forwarding sysctls failed is left out of the set and
+	// counted missing; configure retries it on the next pass.
+	var publicMissing, returnMissing []string
+	if publicSet != nil {
+		ready := coverage.configure(targets)
+		publicMissing = append(publicSet.reconcile(ctx, ready), uncovered(targets, ready)...)
+		coverage.setPublic(dedupe(publicMissing))
+	}
+	if returnSet != nil {
+		ready := coverage.configure(returnTargets)
+		returnMissing = append(returnSet.reconcile(ctx, ready), uncovered(returnTargets, ready)...)
+	}
+	coverage.set(dedupe(append(slices.Clone(publicMissing), returnMissing...)))
+	retireCovered(ctx, publicSet, targets, publicMissing)
+	retireCovered(ctx, returnSet, returnTargets, returnMissing)
+	ipv4.track(append(slices.Clone(targets), returnTargets...))
+	return perPublic
+}
+
+// retireCovered takes set's program off every interface outside targets, but
+// only once missing, the targets set does not cover, is empty, so an old hook
+// never comes off while the new selection still lacks one. A nil set is
+// skipped.
+func retireCovered(ctx context.Context, set targetSet, targets, missing []string) {
+	if set == nil || len(missing) > 0 {
+		return
+	}
+	set.retire(ctx, targets)
 }
 
 // dedupe drops repeated names, keeping the first of each.

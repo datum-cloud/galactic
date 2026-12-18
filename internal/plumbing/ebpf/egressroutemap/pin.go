@@ -91,6 +91,19 @@ func OpenPinnedPublicUplink(pinDir string) (*PublicUplink, io.Closer, error) {
 		closers{m, slots}, nil
 }
 
+// OpenPinnedFabricUplink opens fabric_uplink_table from its pinned path under
+// pinDir and returns a wrapper. The error wraps os.ErrNotExist on a datapath
+// that predates the map. See OpenPinnedEgressRouteTable for the pinning
+// convention and close contract.
+func OpenPinnedFabricUplink(pinDir string) (*FabricUplink, io.Closer, error) {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, prog.UsidMapFabricUplinkTable), nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("egressroutemap: open pinned map %q under %q: %w",
+			prog.UsidMapFabricUplinkTable, pinDir, err)
+	}
+	return NewFabricUplink(usidmap.KernelTable{Map: m}), m, nil
+}
+
 // OpenPinnedShardGroupTable opens egress_shard_groups from its pinned path
 // under pinDir and returns a table over it. See OpenPinnedEgressRouteTable for
 // the pinning convention and close contract.
@@ -103,5 +116,20 @@ func OpenPinnedShardGroupTable(pinDir string) (*ShardGroupTable, io.Closer, erro
 		return nil, nil, fmt.Errorf("egressroutemap: open pinned map %q under %q: %w",
 			prog.UsidMapEgressShardGroups, pinDir, err)
 	}
-	return NewShardGroupTable(NewKernelGroupStore(outer)), outer, nil
+	table := NewShardGroupTable(NewKernelGroupStore(outer))
+	// A datapath older than the local views has no egress_shard_local_groups:
+	// the table then publishes the base view alone, which is all that
+	// datapath reads.
+	local, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, prog.UsidMapEgressShardLocalGroups), nil)
+	switch {
+	case err == nil:
+		table.WithLocalView(NewKernelGroupStore(local))
+		return table, closers{outer, local}, nil
+	case errors.Is(err, os.ErrNotExist):
+		return table, outer, nil
+	default:
+		_ = outer.Close()
+		return nil, nil, fmt.Errorf("egressroutemap: open pinned map %q under %q: %w",
+			prog.UsidMapEgressShardLocalGroups, pinDir, err)
+	}
 }

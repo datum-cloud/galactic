@@ -6,6 +6,13 @@ vars:
   TOPO:
     sh: echo *.clab.yaml
   FABRIC_ROUTER_IMAGE: fabric-router:latest
+  # XDP_MODE sets GALACTIC_XDP_MODE on every galactic-nat and galactic-gateway
+  # DaemonSet: "generic" or "native" forces that XDP attach mode on every edge
+  # node, and empty (the default) or "auto" leaves it to the NIC drivers,
+  # native on the lab's veths. deploy, deploy:galactic-nat,
+  # deploy:galactic-gateway and lab:xdp-mode read it, as in
+  # `task deploy XDP_MODE=generic`.
+  XDP_MODE: ''
 
 tasks:
   default:
@@ -123,52 +130,35 @@ tasks:
       - docker build --network=host -t remote-host:latest -f ../../containers/remote-host/Dockerfile ../..
 
   deploy:
-    desc: Build images and deploy the full lab
-    deps: [build, host-setup]
+    desc: Build images and deploy the full lab, recording step timings
     cmds:
-      - task: "deploy:clusters"
-      # No rename step: Kind's own sequential worker names are used verbatim
-      # everywhere, so the containers already carry the names gvpc.clab.yaml
-      # and every manifest refer to them by.
-      - task: "deploy:topology"
-      - task: "deploy:lab-xdp-passthrough"
-      - task: "deploy:images"
-      - task: "deploy:system"
-      - task: "deploy:cni"
-      - task: "deploy:lab-xdp-passthrough-compute"
-      # Before deploy:fabric: the fabric-router pods' fabric-api sidecar
-      # mounts a csi-driver volume, and without the driver the pod (FRR
-      # included) cannot start.
-      - task: "deploy:cert-manager"
-      # After cert-manager, which issues its webhook's certificate, and
-      # before deploy:galactic-router, whose traffic policy reconciler
-      # watches the CRDs it installs.
-      - task: "deploy:traffic-policy"
-      - task: "deploy:node-addresses"
-      - task: "deploy:fabric"
-      - task: "deploy:fabric-routing"
-      - task: "deploy:bmp-collector"
-      - task: "deploy:galactic-router"
-      - task: "deploy:galactic-nat"
-      - task: "deploy:scenarios"
-      # After the scenarios: the gateway's NetworkServices select ns60's
-      # backends, which deploy:scenarios creates.
-      - task: "deploy:galactic-gateway"
-      - task: "deploy:fabric-api"
-      # After deploy:galactic-router, whose edge-ownership mount keeps GC
-      # off the VRFs edge attachments join, and the scenarios, whose
-      # tenants the edge services grant.
-      - task: "deploy:galactic-edge"
+      - ./scripts/lab-lifecycle.py deploy {{.CLI_ARGS}}
+
+  reset:
+    desc: Restore a deploy checkpoint without rebuilding images or clusters
+    cmds:
+      - ./scripts/lab-lifecycle.py reset {{.CLI_ARGS}}
+
+  "tools:crane":
+    internal: true
+    status:
+      - test -x ../../bin/crane && ../../bin/crane version | grep -qx v0.20.6
+    cmds:
+      - mkdir -p ../../bin
+      - GOBIN="$(cd ../../bin && pwd)" go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+
+  "images:publish":
+    desc: Publish local images and prefetch external images into the lab registry
+    deps: ['tools:crane']
+    cmds:
+      - ./scripts/lab-images.py publish
 
   "deploy:clusters":
     desc: Create Kind clusters
     cmds:
-      - kind create cluster --name dfw --config node_files/dfw/config.yaml --image kindest/node:galactic
-      - kind create cluster --name sjc --config node_files/sjc/config.yaml --image kindest/node:galactic
-      - kind create cluster --name iad --config node_files/iad/config.yaml --image kindest/node:galactic
-      - kind export kubeconfig --name dfw --kubeconfig dfw.kubeconfig
-      - kind export kubeconfig --name sjc --kubeconfig sjc.kubeconfig
-      - kind export kubeconfig --name iad --kubeconfig iad.kubeconfig
+      - ./scripts/lab-node-cache.py prepare
+      - ./scripts/deploy-clusters.sh
+      - ./scripts/lab-node-cache.py activate
 
   "deploy:topology":
     desc: Deploy the ContainerLab topology
@@ -254,8 +244,9 @@ tasks:
   # reuses it, so the guard below refuses to run on a node without one
   # rather than create the private mount.
   #
-  # Each port is a bond member, as on the transit side. dfw-worker's
-  # eth1/eth3 (bond0) face dfw-worker2 and eth2/eth4 (bond1) dfw-worker3;
+  # Each port is a bond member, as on the transit side. dfw-worker's and
+  # dfw-worker4's eth1/eth3 (bond0) face dfw-worker2 and eth2/eth4 (bond1)
+  # dfw-worker3;
   # sjc-worker's and iad-worker's eth1/eth2 (bond0) face their site's edge
   # node -- keep this in step with gvpc.clab.yaml's site-internal links.
   # Kind nodes' containers carry bare names.
@@ -265,7 +256,7 @@ tasks:
     cmds:
       - |
         set -e
-        for node in dfw-worker sjc-worker iad-worker; do
+        for node in dfw-worker dfw-worker4 sjc-worker iad-worker; do
           if ! docker exec "${node}" sh -c '[ "$(stat -f -c %T /sys/fs/bpf)" = bpf_fs ]'; then
             echo "ERROR: ${node} has no bpffs on /sys/fs/bpf yet; run deploy:cni first." >&2
             echo "       Loading an XDP object now would mount a private one and break Cilium." >&2
@@ -273,6 +264,7 @@ tasks:
           fi
         done
         for pair in dfw-worker:eth1 dfw-worker:eth3 dfw-worker:eth2 dfw-worker:eth4 \
+            dfw-worker4:eth1 dfw-worker4:eth3 dfw-worker4:eth2 dfw-worker4:eth4 \
             sjc-worker:eth1 sjc-worker:eth2 iad-worker:eth1 iad-worker:eth2; do
           container=${pair%%:*}; iface=${pair##*:}
           docker cp node_files/common/xdp-passthrough.o "${container}:/xdp-passthrough.o"
@@ -280,57 +272,25 @@ tasks:
         done
 
   "deploy:images":
-    desc: Load all container images into Kind
-    vars:
-      # Every worker in every cluster runs fabric-router (the underlay eBGP
-      # session everything else depends on) and galactic-router (EVPN --
-      # plain mode on compute/edge, reflector mode on iad-worker3).
-      FABRIC_NODES: >-
-        dfw-worker dfw-worker2 dfw-worker3
-        sjc-worker sjc-worker2
-        iad-worker iad-worker2 iad-worker3
-      # galactic-cni goes everywhere galactic.datumapis.com/galactic=router
-      # is set -- compute and edge alike, but never the reflector, whose
-      # galactic=control value is mutually exclusive with it.
-      CNI_NODES: >-
-        dfw-worker dfw-worker2 dfw-worker3
-        sjc-worker sjc-worker2
-        iad-worker iad-worker2
-      # Egress shards and gateways: one each per edge node.
-      NAT_NODES: "dfw-worker2 dfw-worker3 sjc-worker2 iad-worker2"
-      GATEWAY_NODES: "dfw-worker2 dfw-worker3 sjc-worker2 iad-worker2"
-      # Galactic Edge runs on dfw's edge nodes (deploy:galactic-edge).
-      EDGE_NODES: "dfw-worker2 dfw-worker3"
-      MASQUE_AUTHORITY_NODES: "dfw-worker"
+    desc: Publish current images and pull them from the lab registry into Kind
     cmds:
-      - |
-        set -e
-        load() {
-          image="$1"; shift
-          for node in "$@"; do
-            echo "--- ${image} -> ${node} ---"
-            docker save "${image}" | docker exec -i "${node}" \
-              ctr --namespace k8s.io images import -
-          done
-        }
-        load {{.FABRIC_ROUTER_IMAGE}} {{.FABRIC_NODES}}
-        # The fabric-api sidecar rides in every fabric-router pod, and the
-        # cell gateway and janitor schedule on any worker.
-        load fabric-api:latest {{.FABRIC_NODES}}
-        load galactic-router:latest {{.FABRIC_NODES}}
-        load galactic-cni:latest {{.CNI_NODES}}
-        load galactic-nat:latest {{.NAT_NODES}}
-        load galactic-gateway:latest {{.GATEWAY_NODES}}
-        # The cell controller schedules on any untainted worker.
-        load galactic-controller:latest {{.FABRIC_NODES}}
-        load fabric-router-controller:latest {{.FABRIC_NODES}}
-        load galactic-edge:latest {{.EDGE_NODES}}
-        load edge-provider:latest {{.EDGE_NODES}}
-        load masque-provider:latest {{.EDGE_NODES}}
-        load masque-service:latest {{.EDGE_NODES}}
-        # The grant authority tolerates no edge taint, so it schedules on
-        # dfw's compute node.
-        load masque-authority:latest {{.MASQUE_AUTHORITY_NODES}}
+      - task: images:publish
+      - task: images:load
+
+  "images:clean":
+    desc: Remove the lab-owned registry container and cached layers
+    cmds:
+      - ./scripts/lab-images.py clean
+
+  "images:load":
+    desc: Pull the recorded immutable image inventory into Kind
+    cmds:
+      - ./scripts/lab-images.py load
+
+  "test:lifecycle":
+    desc: Test lifecycle ordering, failure propagation, reset guards and image references offline
+    cmds:
+      - python3 -B -m unittest discover -s scripts/tests -v
 
   "deploy:system":
     desc: Install CRDs, namespace, and RBAC
@@ -346,9 +306,12 @@ tasks:
     desc: Destroy the lab
     cmds:
       - sudo containerlab destroy -t {{.TOPO}} --cleanup
-      - kind delete cluster --name dfw || true
-      - kind delete cluster --name sjc || true
-      - kind delete cluster --name iad || true
+      - ./scripts/destroy-clusters.sh
+
+  "node-cache:clean":
+    desc: Remove unused lab-owned node image caches
+    cmds:
+      - ./scripts/lab-node-cache.py clean
 
   inspect:
     desc: List deployed nodes and mgmt addresses
@@ -413,12 +376,17 @@ tasks:
   "deploy:galactic-nat":
     desc: Install the NAT egress DaemonSet and shards
     cmds:
-      - ./scripts/deploy-galactic-nat.sh
+      - LAB_XDP_MODE={{.XDP_MODE}} ./scripts/deploy-galactic-nat.sh
 
   "deploy:galactic-gateway":
     desc: Install galactic-gateway on every edge node, with each site's VIP rules
     cmds:
-      - ./scripts/deploy-galactic-gateway.sh
+      - LAB_XDP_MODE={{.XDP_MODE}} ./scripts/deploy-galactic-gateway.sh
+
+  "lab:xdp-mode":
+    desc: Switch every edge node's Galactic XDP attach mode to XDP_MODE (generic, native, or empty for auto)
+    cmds:
+      - LAB_XDP_MODE={{.XDP_MODE}} ./scripts/xdp-mode.sh
 
   "deploy:galactic-edge":
     desc: Run Galactic Edge on dfw's edge nodes (node agent, galactic-controller --edge, VPC objects)
@@ -434,6 +402,7 @@ tasks:
       - task: "deploy:ns40"
       - task: "deploy:ns60"
       - task: "deploy:ns71"
+      - task: "deploy:ns80"
 
   "deploy:ns10":
     desc: Deploy ns10 test VPC (IPv6-only, fd20 ULA)
@@ -476,6 +445,15 @@ tasks:
       - ./scripts/deploy-tenant-policy.sh ns71 sjc
       - ./scripts/deploy-ns.sh ns71 sjc
       - ./scripts/publish-attachments.sh ns71 sjc
+
+  # The dedicated-placement baseline fixture (docs/baseline.md): two VPCs
+  # with identical guest addresses on dfw's and sjc's compute workers.
+  "deploy:ns80":
+    desc: Deploy ns80 test VPCs (overlapping guests on two workers; baseline fixture)
+    cmds:
+      - ./scripts/deploy-tenant-policy.sh ns80 dfw sjc
+      - ./scripts/deploy-ns.sh ns80 dfw sjc
+      - ./scripts/publish-attachments.sh ns80 dfw sjc
 
   verify:
     desc: Run all verification checks
@@ -574,7 +552,7 @@ tasks:
     cmds:
       - |
         set -e
-        for node in dfw-worker dfw-worker2 dfw-worker3; do
+        for node in dfw-worker dfw-worker2 dfw-worker3 dfw-worker4; do
           docker save fabric-api:latest | docker exec -i "${node}" ctr --namespace k8s.io images import -
         done
       - ./scripts/deploy-looking-glass.sh
@@ -637,7 +615,7 @@ tasks:
       - |
         fail=0
         for lo in 10.255.255.1 10.255.255.2 10.255.255.3 10.255.255.4 \
-                  10.255.255.5 10.255.255.6 10.255.255.7 10.255.255.8 \
+                  10.255.255.5 10.255.255.6 10.255.255.7 10.255.255.8 10.255.255.9 \
                   10.255.255.101 10.255.255.102 10.255.255.103; do
           if docker exec clab-gvpc-tr1 ping -c1 -W2 -I 10.255.255.100 "$lo" >/dev/null 2>&1; then
             echo "ok    ipv4 tr1 -> $lo"
@@ -646,7 +624,7 @@ tasks:
           fi
         done
         for lo in fc00:0:2::1 fc00:0:3::1 fc00:0:4::1 fc00:0:8::1 fc00:0:9::1 \
-                  fc00:0:a::1 fc00:0:b::1 fc00:0:c::1 \
+                  fc00:0:a::1 fc00:0:b::1 fc00:0:c::1 fc00:0:d::1 \
                   fc00:0:5::1 fc00:0:6::1 fc00:0:7::1; do
           if docker exec clab-gvpc-tr1 ping -6 -c1 -W2 -I fc00:0:1::1 "$lo" >/dev/null 2>&1; then
             echo "ok    ipv6 tr1 -> $lo"
@@ -660,6 +638,8 @@ tasks:
     desc: Verify each site's SRv6 locator prefix
     cmds:
       - docker exec clab-gvpc-tr1 vtysh -c "show bgp ipv6 unicast 2001:db8:ff01::/48"
+      # dfw's second compute node originates its own /64 inside the site /48.
+      - docker exec clab-gvpc-tr1 vtysh -c "show bgp ipv6 unicast 2001:db8:ff01:1004::/64"
       - docker exec clab-gvpc-tr1 vtysh -c "show bgp ipv6 unicast 2001:db8:ff02::/48"
       - docker exec clab-gvpc-tr1 vtysh -c "show bgp ipv6 unicast 2001:db8:ff03::/48"
 
@@ -737,6 +717,14 @@ tasks:
   # #710: the gateway and the egress shard share each edge node's uplinks
   # through its XDP dispatcher, so restarting either must leave the other's
   # traffic flowing.
+  # Not part of `verify`: it needs the mode the lab was deployed in.
+  "verify:xdp-mode":
+    desc: Check every Galactic XDP attachment on every edge node runs in EXPECT mode (native or generic)
+    requires:
+      vars: [EXPECT]
+    cmds:
+      - ./scripts/verify-xdp-mode.sh {{.EXPECT}}
+
   "verify:gateway-restart":
     desc: Restart dfw-worker2's gateway and shard in turn while the other carries traffic
     cmds:
@@ -760,6 +748,21 @@ tasks:
     cmds:
       - LAB={{.LAB}} ./scripts/verify-gateway-node-loss.sh
 
+  # Not part of `verify` (#1438, resources/gateway-local/): runs
+  # galactic-worker on dfw-worker2 and dfw-worker3, which takes over every
+  # VPC scope there and never hands one back, so the lab needs task destroy,
+  # task deploy and task baseline:twice after, as after
+  # verify:nat-local-shard. Through each dfw gateway in turn, a Local backend
+  # on the gateway's node and Fabric backends elsewhere answer IPv4 and IPv6
+  # VIPs over TCP and UDP; then local_rx removal, a TAP losing its reader and
+  # the public uplink losing its next hop on dfw-worker2. It stops with a
+  # PRECONDITION line, changing nothing, when the harness or the lab is not
+  # this branch's. The script's header lists every assertion.
+  "verify:gateway-local":
+    desc: Local and Fabric VIP backends through each dfw gateway, with local_rx, TAP and public-path failures; needs task destroy, task deploy and task baseline:twice after (resources/gateway-local/)
+    cmds:
+      - LAB={{.LAB}} ./scripts/verify-gateway-local.sh
+
   # Switches dfw's galactic-cni to hashed egress mode for its duration and
   # back to ordered mode at the end, so the NAT checks around it, which expect
   # dfw-worker2 to carry dfw's egress, see the lab as they left it. dfw is the
@@ -768,6 +771,11 @@ tasks:
     desc: Verify dfw spreads egress across both shards in hashed mode, survives a shard failure and a drain, and returns to ordered mode
     cmds:
       - LAB={{.LAB}} ./scripts/verify-nat-active-active.sh
+
+  "verify:nat-local-shard":
+    desc: NAT66/NAT64 through dfw-worker2's own shard (Local) and dfw-worker3's (Fabric) for the same VPC; needs task destroy and task deploy after (resources/nat-local/)
+    cmds:
+      - ./scripts/verify-nat-local.sh
 
   "verify:nat-sharding":
     desc: Verify every edge node's EgressShard is programmed and advertised
@@ -1296,6 +1304,7 @@ tasks:
       - task: "verify:ns20"
       - task: "verify:ns30"
       - task: "verify:ns40"
+      - task: "verify:ns80"
 
   # Not idempotent while it runs: it edits ns60's dfw policy and unbinds
   # ns30/private-b's ingress for a moment, and restores both on exit.
@@ -1427,10 +1436,211 @@ tasks:
     cmds:
       - ./scripts/verify-ns40.sh
 
+  "verify:ns80":
+    desc: Verify ns80 placement, overlapping addresses and cross-site ping in both VPCs
+    cmds:
+      - ./scripts/verify-ns80.sh
+
+  # The dedicated-placement baseline (docs/baseline.md). Not part of verify:
+  # each observation takes a few minutes and runs the gateway ingress checks
+  # again under capture. Evidence lands in bin/baseline/ at the repository
+  # root.
+  "baseline:versions":
+    desc: Check baseline/pins.yaml against the host, the Dockerfiles and the running lab, and record versions
+    cmds:
+      - LAB={{.LAB}} ./scripts/baseline-versions.sh {{.CLI_ARGS | default "../../bin/baseline/versions.yaml"}}
+
+  "baseline:observe":
+    desc: Observe today's remote paths on ns80 once, with captures (OUTDIR via task baseline:observe -- DIR)
+    cmds:
+      - LAB={{.LAB}} ./scripts/baseline-observe.sh {{.CLI_ARGS | default "../../bin/baseline/observe"}}
+
+  "baseline:twice":
+    desc: Record versions, observe twice, and require identical results matching baseline/reference-results.json
+    cmds:
+      - LAB={{.LAB}} ./scripts/baseline-twice.sh {{.CLI_ARGS}}
+
+  # The Local handoff checks (docs/handoffs.md). Not part of deploy or
+  # verify: handoff:twice deploys ns80-tap, observes twice, measures and
+  # removes ns80-tap again.
+  "deploy:ns80-tap":
+    desc: Deploy the Local handoff fixture (TAP guests in both ns80 VPCs and an Envoy stand-in) on dfw
+    cmds:
+      - ./scripts/handoff-fixture.sh up
+
+  "delete:ns80-tap":
+    desc: Remove the Local handoff fixture from dfw
+    cmds:
+      - ./scripts/handoff-fixture.sh down
+
+  "handoff:probe":
+    desc: Build handoff-probe (tests/handoffs) for the Local handoff checks
+    dir: ../..
+    cmds:
+      - task build:ebpf
+      - CGO_ENABLED=0 go build -o bin/handoff-probe ./tests/handoffs/cmd/handoff-probe
+
+  "handoff:observe":
+    desc: Prove the Local handoffs once, with captures (needs ns80-tap; OUTDIR via task handoff:observe -- DIR)
+    deps: ["handoff:probe"]
+    cmds:
+      - LAB={{.LAB}} ./scripts/handoff-observe.sh {{.CLI_ARGS | default "../../bin/handoffs/observe"}}
+
+  "handoff:measure":
+    desc: Measure the Local handoffs' MTU limits and offload behavior (needs ns80-tap)
+    deps: ["handoff:probe"]
+    cmds:
+      - LAB={{.LAB}} ./scripts/handoff-measure.sh {{.CLI_ARGS | default "../../bin/handoffs/measure"}}
+
+  "handoff:twice":
+    desc: Deploy ns80-tap, observe twice, measure, remove ns80-tap, and compare with handoffs/expected-results.json
+    deps: ["handoff:probe"]
+    cmds:
+      - LAB={{.LAB}} ./scripts/handoff-twice.sh {{.CLI_ARGS}}
+
+  # The Envoy socket checks (docs/envoy-socket.md). Not part of deploy or
+  # verify. They run Worker on dfw-worker and hand its VPC scopes back at the
+  # end; run task verify:ns80 and task verify afterwards on the same deploy.
+  # REMOTE=dfw-worker4|sjc picks the remote backends.
+  "deploy:ns80-envoy":
+    desc: Deploy the Envoy socket fixture (Envoy with galactic-vrf, Worker, backends) on dfw
+    cmds:
+      - ./scripts/envoy-socket.sh up {{.CLI_ARGS | default "../../bin/envoy-socket/up"}}
+
+  "delete:ns80-envoy":
+    desc: Remove the Envoy socket fixture from dfw and stop Worker on dfw-worker
+    cmds:
+      - ./scripts/envoy-socket.sh down {{.CLI_ARGS | default "../../bin/envoy-socket/down"}}
+
+  "envoy:socket":
+    desc: Prove Envoy's VRF-bound sockets through Worker socket claims, with captures (OUTDIR via task envoy:socket -- DIR)
+    cmds:
+      - ./scripts/envoy-socket.sh {{.CLI_ARGS | default "../../bin/envoy-socket/run"}}
+
+  # galactic-worker from this checkout's manifests (docs/worker/operations.md).
+  # Not part of deploy or verify: worker:verify installs Worker on dfw in one
+  # placement profile, injects failures, and removes it with the handback.
+  "build:galactic-worker":
+    desc: Build the galactic-worker image
+    cmds:
+      - docker build --network=host -t galactic-worker:latest -f ../../containers/galactic-worker/Dockerfile ../..
+
+  "build:worker-claim":
+    desc: Build the lab's Worker claim client image (tests/handoffs/cmd/worker-claim)
+    dir: ../..
+    cmds:
+      - mkdir -p bin/worker-claim-image
+      - CGO_ENABLED=0 go build -o bin/worker-claim-image/worker-claim ./tests/handoffs/cmd/worker-claim
+      # The client runs as an unprivileged user, so the binary must be
+      # executable by anyone whatever mode the build left it with.
+      - printf 'FROM scratch\nCOPY --chmod=0755 worker-claim /worker-claim\nENTRYPOINT ["/worker-claim"]\n' > bin/worker-claim-image/Dockerfile
+      - docker build -t worker-claim:latest bin/worker-claim-image
+
+  "worker:images":
+    desc: Build galactic-worker and the claim client, and load both on dfw's nodes
+    deps: ["build:galactic-worker", "build:worker-claim"]
+    cmds:
+      - |
+        set -e
+        for node in $(docker exec dfw-control-plane kubectl get nodes \
+            -l '!node-role.kubernetes.io/control-plane' -o jsonpath='{.items[*].metadata.name}'); do
+          for image in galactic-worker:latest worker-claim:latest; do
+            echo "--- ${image} -> ${node} ---"
+            docker save "${image}" | docker exec -i "${node}" ctr --namespace k8s.io images import -
+          done
+        done
+
+  "worker:verify":
+    desc: Install Worker on dfw in PROFILE (dedicated or combined), inject failures, remove it (OUTDIR via -- DIR)
+    requires:
+      vars: [PROFILE]
+    cmds:
+      - LAB={{.LAB}} ./scripts/verify-worker.sh {{.PROFILE}} {{.CLI_ARGS}}
+
+  # Run every vlan-transport target except plan inside a containerlab-manager
+  # reservation, and end with variant:vlan-transport:revert (README).
+  "variant:vlan-transport:plan":
+    desc: Print what applying a transport cell would change, without touching the lab (CELL=, SELECT=)
+    requires:
+      vars: [CELL]
+    cmds:
+      - >-
+        {{if .PUB_VID}}PUB_VID={{.PUB_VID}} {{end}}{{if .FAB_VID}}FAB_VID={{.FAB_VID}} {{end}}
+        ./scripts/vlan-transport.sh plan {{.CELL}} {{.SELECT | default "logical"}}
+
+  "variant:vlan-transport:apply":
+    desc: Apply a transport cell to sjc (CELL=, SELECT=, PUB_VID=, FAB_VID=)
+    requires:
+      vars: [CELL]
+    cmds:
+      - >-
+        LAB={{.LAB}} {{if .PUB_VID}}PUB_VID={{.PUB_VID}} {{end}}{{if .FAB_VID}}FAB_VID={{.FAB_VID}} {{end}}
+        ./scripts/vlan-transport.sh apply {{.CELL}} {{.SELECT | default "logical"}}
+
+  "variant:vlan-transport:revert":
+    desc: Return sjc to untagged transport (C1) with its deployed Galactic settings
+    cmds:
+      - LAB={{.LAB}} ./scripts/vlan-transport.sh revert
+
+  "variant:vlan-transport:offload":
+    desc: Turn VLAN receive and transmit offload on or off on every sjc transport member (STATE=on|off)
+    requires:
+      vars: [STATE]
+    cmds:
+      - LAB={{.LAB}} ./scripts/vlan-transport.sh offload {{.STATE}}
+
+  "variant:vlan-transport:csum":
+    desc: Turn transmit checksum offload on or off on every sjc transport member (STATE=on|off)
+    requires:
+      vars: [STATE]
+    cmds:
+      - LAB={{.LAB}} ./scripts/vlan-transport.sh csum {{.STATE}}
+
+  "variant:vlan-transport:status":
+    desc: Show the applied transport cell and sjc's transport interfaces
+    cmds:
+      - LAB={{.LAB}} ./scripts/vlan-transport.sh status
+
+  "baseline:vlan-transport":
+    desc: Apply a transport cell and record its traffic rows with captures (CELL=, SELECT=, OUT=, ROWS=); does not revert
+    requires:
+      vars: [CELL, OUT]
+    cmds:
+      - >-
+        LAB={{.LAB}} {{if .PUB_VID}}PUB_VID={{.PUB_VID}} {{end}}{{if .FAB_VID}}FAB_VID={{.FAB_VID}} {{end}}
+        ./scripts/vlan-transport-baseline.sh {{.CELL}} {{.SELECT | default "logical"}} {{.OUT}} {{.ROWS | default "V06 V01 V03 V05 V07"}}
+
+  # The acceptance matrix's lab rows (docs/designs/vlan-transport/
+  # acceptance.md, #1405), over the cells in resources/vlan-transport/
+  # cells.env, with a row-by-row report in OUT. DRY_RUN=1 prints every step
+  # and writes the report skeleton without the lab. Anything else needs the
+  # containerlab-manager reservation and ends with sjc back at C1.
+  "verify:vlan-transport":
+    desc: Run the VLAN transport acceptance rows with a row-by-row report (CELL=, ROWS=, XDP_MODES=, OFFLOADS=, OUT=, DRY_RUN=1)
+    cmds:
+      - >-
+        LAB={{.LAB}} ./scripts/verify-vlan-transport.sh
+        {{if .DRY_RUN}}--dry-run{{end}}
+        --cells "{{.CELL | default "all"}}" --rows "{{.ROWS | default "all"}}"
+        --xdp-modes "{{.XDP_MODES | default "native generic"}}" --offloads "{{.OFFLOADS | default "on off"}}"
+        --select {{.SELECT | default "logical"}} --csum {{.CSUM | default "off"}}
+        --cni-select {{.CNI_SELECT | default "copy"}}
+        {{if .BASELINE}}--baseline {{.BASELINE}}{{end}}
+        {{if .OUT}}--out {{.OUT}}{{end}}
+
+  "report:vlan-transport":
+    desc: Re-render OUT/report.md from a verify:vlan-transport run's results (OUT=)
+    requires:
+      vars: [OUT]
+    cmds:
+      - ./scripts/vlan-transport-report.sh {{.OUT}}
+
   clean:
     desc: Destroy the lab and delete artifacts
     cmds:
       - task: destroy
+      - task: images:clean
+      - task: node-cache:clean
       - docker rmi kindest/node:galactic || true
       - docker rmi galactic-router:latest || true
       - docker rmi galactic-nat:latest || true

@@ -33,7 +33,14 @@ const (
 	// DropReasonICMPErrorNoListener is an ICMP error to a VIP whose quote is
 	// not a TCP or UDP reply from that VIP to one of its listeners.
 	DropReasonICMPErrorNoListener uint32 = 13
-	DropReasonCount               uint32 = 14
+	// DropReasonLocalUnavailable is a packet whose selected backend is Local
+	// on this node (edge_local_table) while its handoff is not Ready. A
+	// Local backend is never encapsulated instead.
+	DropReasonLocalUnavailable uint32 = 14
+	// DropReasonAdjustMetaFailed is a Local handoff the kernel refused room
+	// for its metadata.
+	DropReasonAdjustMetaFailed uint32 = 15
+	DropReasonCount            uint32 = 16
 )
 
 // DropReasonNames maps each index to a short, stable, metrics-friendly name,
@@ -54,4 +61,6 @@ var DropReasonNames = map[uint32]string{
 	DropReasonIPv4Fragment:        "ipv4_fragment",
 	DropReasonICMPErrorTruncated:  "icmp_error_truncated",
 	DropReasonICMPErrorNoListener: "icmp_error_no_listener",
+	DropReasonLocalUnavailable:    "local_unavailable",
+	DropReasonAdjustMetaFailed:    "adjust_meta_failed",
 }

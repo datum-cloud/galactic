@@ -24,13 +24,16 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
+	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/controller"
 	"go.datum.net/galactic/internal/logging"
 	"go.datum.net/galactic/internal/metadata"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
+	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
 	"go.datum.net/galactic/internal/plumbing/sysctl"
+	"go.datum.net/galactic/internal/plumbing/transport"
 )
 
 const (
@@ -53,6 +56,7 @@ func runCmd(cfg *config.NATConfig) error {
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(bgpv1alpha1.AddToScheme(scheme))
+	utilruntime.Must(cloudv1alpha1.AddToScheme(scheme))
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
@@ -154,6 +158,13 @@ func runCmd(cfg *config.NATConfig) error {
 	// EgressShard's Programmed condition reports that instead.
 	healthSrv.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
 
+	if err := settleLocalDelivery(cfg,
+		func() error { return startLocalDelivery(ctx, cfg, mgr) },
+		func() (localPlumbing, func(), error) { return openLocalPlumbing(cfg) },
+	); err != nil {
+		return fmt.Errorf("start local shard delivery: %w", err)
+	}
+
 	// Register EgressShard controller.
 	if err := (&controller.EgressShardReconciler{
 		Client:         mgr.GetClient(),
@@ -181,7 +192,8 @@ func runCmd(cfg *config.NATConfig) error {
 
 // followCoverage publishes datapath's uplink coverage until ctx is done: once
 // at the start, then on every nudge from changed. Readiness is SERVING only
-// while no uplink is missing, and each change also sends on events, which
+// while no uplink is missing and the uplinks pass the transport contract
+// (transportInvalid), and each change also sends on events, which
 // re-publishes the EgressShard's Ready condition. Both sends coalesce, since
 // either consumer reads the current state rather than the event.
 func followCoverage(ctx context.Context, datapath controller.EgressDatapath, healthSrv *grpchealth.Server,
@@ -189,7 +201,7 @@ func followCoverage(ctx context.Context, datapath controller.EgressDatapath, hea
 ) {
 	for {
 		status := grpc_health_v1.HealthCheckResponse_SERVING
-		if len(datapath.MissingUplinks()) > 0 {
+		if len(datapath.MissingUplinks()) > 0 || transportInvalid(datapath) != nil {
 			status = grpc_health_v1.HealthCheckResponse_NOT_SERVING
 		}
 		healthSrv.SetServingStatus(config.GRPCReadinessService, status)
@@ -204,6 +216,22 @@ func followCoverage(ctx context.Context, datapath controller.EgressDatapath, hea
 		default:
 		}
 	}
+}
+
+// transportValidity is the datapath's view of whether its logical uplinks
+// pass the transport contract. natDatapath implements it; a turned-off
+// datapath has no uplinks and does not.
+type transportValidity interface {
+	TransportInvalid() *transport.ValidationError
+}
+
+// transportInvalid returns the transport contract rule datapath's uplinks
+// break, nil when they pass or datapath has no uplinks.
+func transportInvalid(datapath controller.EgressDatapath) *transport.ValidationError {
+	if v, ok := datapath.(transportValidity); ok {
+		return v.TransportInvalid()
+	}
+	return nil
 }
 
 // newRootCommand builds the root cobra command with all flags and the
@@ -253,6 +281,9 @@ func newRootCommand() *cobra.Command {
 	cmd.Flags().StringP("nat-xdp-attach", "", config.NATXDPAttachDirect,
 		"How the datapath reaches its uplinks' XDP hook: \"direct\" attaches it, \"dispatch\" runs it "+
 			"from the node's shared, pinned XDP dispatcher (\"chain\" is read as dispatch)")
+	cmd.Flags().String(config.FlagXDPMode, xdpmode.SettingAutoValue,
+		"XDP attach mode for every Galactic XDP attachment on this host: \"auto\" decides from the NIC "+
+			"drivers, \"native\" or \"generic\" forces that mode; galactic-gateway on the host must resolve the same")
 	cmd.Flags().Bool("nat-datapath-enabled", true,
 		"Run the egress translation datapath; false keeps the process up but attaches nothing, "+
 			"clears the shard's identity and withdraws its advertisement")
@@ -262,6 +293,12 @@ func newRootCommand() *cobra.Command {
 	cmd.Flags().String("nat-proc-sys-path", config.DefaultProcSysPath,
 		"Procfs sysctl root to write the datapath's forwarding sysctls under, such as a writable mount "+
 			"of the host's /proc/sys/net at <path>/net")
+	cmd.Flags().String("worker-socket", "",
+		"Galactic Worker's socket. When set, this shard serves the tenants on its own node through each "+
+			"VPC's local veth pair, which it claims from Worker; empty serves them over the fabric only")
+	cmd.Flags().String("worker-token-file", "",
+		"The projected ServiceAccount token presented to Galactic Worker (default "+
+			"/var/run/secrets/galactic-worker/token)")
 	cmd.Flags().Bool("build-info", false, "Print build information and exit")
 	cmd.Flags().BoolP("version", "V", false, "Print version and exit")
 	logOpts.BindFlags(cmd.PersistentFlags())

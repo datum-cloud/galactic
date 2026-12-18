@@ -95,6 +95,7 @@ func attachOne(program *ebpf.Program, ifaceName string, mode xdpmode.Mode) (link
 	if err != nil {
 		return nil, fmt.Errorf("xdpattach: find link %q: %w", ifaceName, err)
 	}
+	mode = xdpmode.ForLink(mode, iface)
 
 	xdpLink, err := link.AttachXDP(link.XDPOptions{
 		Program:   program,
@@ -108,23 +109,32 @@ func attachOne(program *ebpf.Program, ifaceName string, mode xdpmode.Mode) (link
 	return xdpLink, nil
 }
 
-// checkModeSupport is the pre-attach support check for mode. Only native mode
-// needs the driver's support; generic mode runs on any interface.
+// checkModeSupport is the pre-attach support check for mode, the host's mode.
+// Only native mode needs the driver's support; generic mode runs on any
+// interface. A VLAN netdevice always attaches in generic mode
+// (xdpmode.ForLink), so it is never checked.
 func checkModeSupport(ifaceNames []string, mode xdpmode.Mode) error {
 	if mode != xdpmode.Native {
 		return nil
 	}
-	return checkNativeXDPSupport(ifaceNames)
+	native := make([]string, 0, len(ifaceNames))
+	for _, name := range ifaceNames {
+		if l, err := linkByNameFn(name); err == nil && xdpmode.IsVLAN(l) {
+			continue
+		}
+		native = append(native, name)
+	}
+	return checkNativeXDPSupport(native)
 }
 
 // attachedInMode reports whether ifaceName's XDP hook holds a program attached
-// in mode, read back from the kernel rather than assumed from how it was
-// attached.
+// in the mode xdpmode.ForLink gives it on a host in mode, read back from the
+// kernel rather than assumed from how it was attached.
 func attachedInMode(ifaceName string, mode xdpmode.Mode) (bool, error) {
 	l, err := linkByNameFn(ifaceName)
 	if err != nil {
 		return false, fmt.Errorf("xdpattach: find link %q: %w", ifaceName, err)
 	}
 	xdp := l.Attrs().Xdp
-	return xdp != nil && xdp.Attached && mode.Matches(xdp.AttachMode), nil
+	return xdp != nil && xdp.Attached && xdpmode.ForLink(mode, l).Matches(xdp.AttachMode), nil
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.miloapis.com/instrumentation/metrics"
 
+	"go.datum.net/galactic/internal/ownership"
 	"go.datum.net/galactic/internal/plumbing/ebpf/egressroutemap"
 	"go.datum.net/galactic/internal/plumbing/srv6"
 )
@@ -58,6 +59,29 @@ func installFailingReporter(router, kind string) func(int) {
 	gauge := routeInstallFailing.WithLabelValues(router, kind)
 	gauge.Set(0)
 	return func(n int) { gauge.Set(float64(n)) }
+}
+
+// TenantRouteSink receives every tenant route the router installs or
+// withdraws, by VPC. galactic-worker's route handoff implements it.
+type TenantRouteSink interface {
+	Upsert(vpc string, tableID uint32, prefix netip.Prefix, sid net.IP)
+	Withdraw(vpc string, prefix netip.Prefix)
+	// ForgetTable withdraws every route of vpc it holds in tableID, for a VRF
+	// removed or moved to another table.
+	ForgetTable(vpc string, tableID uint32)
+}
+
+// VPCFence runs mutate under vpc's write fence. It returns an error wrapping
+// ownership.ErrWorkerOwned, and runs nothing, when a galactic-worker
+// incarnation owns vpc's scope; Worker then writes the VPC's tenant routes
+// from what the sink handed it.
+type VPCFence func(vpc string, mutate func() error) error
+
+// OwnershipFence returns the VPCFence of auth, the node's VPC write fence.
+func OwnershipFence(auth *ownership.Authority) VPCFence {
+	return func(vpc string, mutate func() error) error {
+		return auth.ExclusiveIf(ownership.VPCScope(vpc), ownership.RefuseWorkerOwned, mutate)
+	}
 }
 
 // vrfRouteKey names one tenant route: its prefix in one VRF's table.
@@ -103,6 +127,17 @@ type vrfRoutes struct {
 	multi map[vrfRouteKey][]net.IP
 	// origins holds every live originator's gateway for each route.
 	origins routeOrigins[vrfRouteKey]
+	// pendingDel holds each route whose last removal failed.
+	pendingDel map[vrfRouteKey]struct{}
+
+	// vpcOf names the VPC whose VRF uses a table, or "" when it is unknown.
+	// sink, when set, is handed every route installed or withdrawn. fence,
+	// when set, guards every write; a write it refuses because Worker owns
+	// the VPC is Worker's to make. Each is nil when the router runs without
+	// Worker or the fence.
+	vpcOf func(tableID uint32) string
+	sink  TenantRouteSink
+	fence VPCFence
 
 	// report, when non-nil, is given the number of pending routes that are not
 	// partial installs after every change.
@@ -116,13 +151,14 @@ type vrfRoutes struct {
 
 func newVRFRoutes(report func(int)) *vrfRoutes {
 	return &vrfRoutes{
-		pending:  make(map[vrfRouteKey][]net.IP),
-		partial:  make(map[vrfRouteKey]struct{}),
-		multi:    make(map[vrfRouteKey][]net.IP),
-		origins:  newRouteOrigins[vrfRouteKey](),
-		report:   report,
-		retry:    vrfRouteRetry,
-		debounce: vrfRouteDebounce,
+		pending:    make(map[vrfRouteKey][]net.IP),
+		partial:    make(map[vrfRouteKey]struct{}),
+		multi:      make(map[vrfRouteKey][]net.IP),
+		pendingDel: make(map[vrfRouteKey]struct{}),
+		origins:    newRouteOrigins[vrfRouteKey](),
+		report:     report,
+		retry:      vrfRouteRetry,
+		debounce:   vrfRouteDebounce,
 	}
 }
 
@@ -136,7 +172,8 @@ func (v *vrfRoutes) install(key vrfRouteKey, origin string, gw net.IP) {
 
 // withdraw drops origin's path for key. While another originator still
 // advertises key, its route keeps the remaining originators' gateways;
-// otherwise retrying stops and the route is removed.
+// otherwise retrying stops and the route is removed. A removal that fails is
+// retried with the pending installs.
 func (v *vrfRoutes) withdraw(key vrfRouteKey, origin string) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -155,15 +192,52 @@ func (v *vrfRoutes) withdraw(key vrfRouteKey, origin string) error {
 			v.reportLocked()
 		}
 	}
-	return vrfRouteDel(prefixToIPNet(key.prefix), key.tableID)
+	vpc := v.vpc(key.tableID)
+	if v.sink != nil && vpc != "" {
+		v.sink.Withdraw(vpc, key.prefix)
+	}
+	err := v.write(vpc, func() error { return vrfRouteDel(prefixToIPNet(key.prefix), key.tableID) })
+	if err != nil {
+		v.pendingDel[key] = struct{}{}
+		return err
+	}
+	delete(v.pendingDel, key)
+	return nil
+}
+
+// vpc returns the VPC of tableID, or "".
+func (v *vrfRoutes) vpc(tableID uint32) string {
+	if v.vpcOf == nil {
+		return ""
+	}
+	return v.vpcOf(tableID)
+}
+
+// write runs mutate under vpc's fence. A write the fence refuses because
+// Worker owns the VPC succeeds without running, since Worker writes it from
+// what the sink was handed.
+func (v *vrfRoutes) write(vpc string, mutate func() error) error {
+	if v.fence == nil || vpc == "" {
+		return mutate()
+	}
+	err := v.fence(vpc, mutate)
+	if errors.Is(err, ownership.ErrWorkerOwned) {
+		slog.Debug("vrfRoutes: galactic-worker owns the VPC; leaving the route to it", "vpc", vpc)
+		return nil
+	}
+	return err
 }
 
 // forgetTable stops retrying every route in tableID and forgets its
-// originators, for a VRF being removed.
-func (v *vrfRoutes) forgetTable(tableID uint32) {
+// originators, for a VRF of vpc being removed or moved, and withdraws the
+// routes handed to the sink for it.
+func (v *vrfRoutes) forgetTable(vpc string, tableID uint32) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.origins.forget(func(key vrfRouteKey) bool { return key.tableID == tableID })
+	if v.sink != nil && vpc != "" {
+		v.sink.ForgetTable(vpc, tableID)
+	}
 	for key := range v.multi {
 		if key.tableID == tableID {
 			delete(v.multi, key)
@@ -176,6 +250,11 @@ func (v *vrfRoutes) forgetTable(tableID uint32) {
 			delete(v.partial, key)
 		}
 	}
+	for key := range v.pendingDel {
+		if key.tableID == tableID {
+			delete(v.pendingDel, key)
+		}
+	}
 	if v.failingLocked() != failing {
 		v.reportLocked()
 	}
@@ -185,7 +264,16 @@ func (v *vrfRoutes) forgetTable(tableID uint32) {
 func (v *vrfRoutes) installLocked(key vrfRouteKey, gws []net.IP) {
 	_, wasFailing := v.pending[key]
 	failing := v.failingLocked()
-	err := vrfRouteAdd(prefixToIPNet(key.prefix), gws, key.tableID)
+	delete(v.pendingDel, key)
+	vpc := v.vpc(key.tableID)
+	if v.sink != nil && vpc != "" && len(gws) > 0 {
+		// The Worker route contract carries one SID per route, so a
+		// Worker-owned VPC gets the most recently advertised originator's.
+		v.sink.Upsert(vpc, key.tableID, key.prefix, gws[0])
+	}
+	err := v.write(vpc, func() error {
+		return vrfRouteAdd(prefixToIPNet(key.prefix), gws, key.tableID)
+	})
 	partial := errors.Is(err, egressroutemap.ErrECMPPathsUnresolved)
 	if len(gws) > 1 && (err == nil || partial) {
 		v.multi[key] = gws
@@ -252,6 +340,21 @@ func (v *vrfRoutes) retryPending() {
 		}
 		if ok && sameGateways(current, gws) {
 			v.installLocked(key, gws)
+		}
+		v.mu.Unlock()
+	}
+
+	v.mu.Lock()
+	deletes := maps.Clone(v.pendingDel)
+	v.mu.Unlock()
+	for key := range deletes {
+		v.mu.Lock()
+		if _, ok := v.pendingDel[key]; ok {
+			if err := v.write(v.vpc(key.tableID), func() error {
+				return vrfRouteDel(prefixToIPNet(key.prefix), key.tableID)
+			}); err == nil {
+				delete(v.pendingDel, key)
+			}
 		}
 		v.mu.Unlock()
 	}
