@@ -227,6 +227,138 @@ func TestWorkerDatapathRefusal(t *testing.T) {
 	}
 }
 
+// claimStatus is a status of testLink's claim at generation 1, the one its
+// first Prepare sends, with the given conditions.
+func claimStatus(released bool, conds ...*workerv1alpha1.Condition) *workerv1alpha1.ClaimStatus {
+	return &workerv1alpha1.ClaimStatus{Key: &workerv1alpha1.ClaimKey{Node: node, Vpc: vpcA, AttachmentUid: uid1},
+		Generation: 1, ObservedGeneration: 1, Released: released, Conditions: conds}
+}
+
+func condition(t string, ok bool, reason string) *workerv1alpha1.Condition {
+	s := workerv1alpha1.ConditionStatus_CONDITION_STATUS_FALSE
+	if ok {
+		s = workerv1alpha1.ConditionStatus_CONDITION_STATUS_TRUE
+	}
+	return &workerv1alpha1.Condition{Type: t, Status: s, Reason: reason}
+}
+
+// TestWorkerDatapathRevokedClaim sends no claim again for a link whose claim
+// Worker revoked, refuses its Register at once rather than waiting for it to
+// be programmed, and never reports it programmed. Worker is still
+// withdrawing the claim in the first pass and has released it in the second.
+func TestWorkerDatapathRevokedClaim(t *testing.T) {
+	programmed := []*workerv1alpha1.Condition{
+		condition(workerv1alpha1.ConditionAdmitted, true, workerv1alpha1.ReasonAsExpected),
+		condition(workerv1alpha1.ConditionProgrammed, true, workerv1alpha1.ReasonAsExpected),
+	}
+	revoked := condition(workerv1alpha1.ConditionAdmitted, false, workerv1alpha1.ReasonAuthorizationRevoked)
+	for _, released := range []bool{false, true} {
+		w := newScriptedWorker()
+		d := &WorkerDatapath{Client: w, Node: node, Gates: nopGates{}, Wait: 5 * time.Second}
+		if err := d.Prepare(testLink); err != nil {
+			t.Fatal(err)
+		}
+		d.record(claimStatus(false, programmed...))
+		if !d.isProgrammed(uid1) {
+			t.Fatal("the claim is not programmed before the revocation")
+		}
+		d.record(claimStatus(false, revoked,
+			condition(workerv1alpha1.ConditionWithdrawing, true, workerv1alpha1.ReasonAuthorizationRevoked)))
+		if released {
+			delete(w.gen, uid1)
+			d.record(claimStatus(true, revoked,
+				condition(workerv1alpha1.ConditionProgrammed, false, workerv1alpha1.ReasonReleased)))
+		}
+		w.takeCalls()
+
+		var we *WorkerError
+		if err := d.Prepare(testLink); !errors.As(err, &we) || we.Reason != ReasonWorkerRefused ||
+			we.WorkerReason != workerv1alpha1.ReasonAuthorizationRevoked {
+			t.Fatalf("released=%v: Prepare = %v, want WorkerRefused/AuthorizationRevoked", released, err)
+		}
+		start := time.Now()
+		if err := d.Register(testLink); !errors.As(err, &we) ||
+			we.WorkerReason != workerv1alpha1.ReasonAuthorizationRevoked {
+			t.Fatalf("released=%v: Register = %v, want AuthorizationRevoked", released, err)
+		}
+		if took := time.Since(start); took > time.Second {
+			t.Fatalf("released=%v: Register waited %s for a revoked claim", released, took)
+		}
+		if err := d.SyncRoutes(0, []LinkRoutes{{Link: testLink,
+			Prefixes: []netip.Prefix{netip.MustParsePrefix("2001:db8:200::/48")}}}); err != nil {
+			t.Fatalf("released=%v: SyncRoutes = %v", released, err)
+		}
+		if err := d.Nudge(vpcA); err != nil {
+			t.Fatalf("released=%v: Nudge = %v", released, err)
+		}
+		if got := w.takeCalls(); len(got) != 0 {
+			t.Fatalf("released=%v: a revoked claim was sent again: %v", released, got)
+		}
+		if d.isProgrammed(uid1) {
+			t.Fatalf("released=%v: a revoked claim is reported programmed", released)
+		}
+		if st := d.ClaimStates(); st["programmed"] != 0 || st["ready"] != 0 {
+			t.Fatalf("released=%v: claim states = %v, want none programmed or ready", released, st)
+		}
+		if released {
+			// The release Worker already reported finishes Unregister with no
+			// call.
+			if err := d.Unregister(testLink); err != nil {
+				t.Fatal(err)
+			}
+			if got := w.takeCalls(); len(got) != 0 {
+				t.Fatalf("Unregister of a released revoked claim called Worker: %v", got)
+			}
+		}
+	}
+}
+
+// TestWorkerDatapathClaimsNewAttachmentAfterRevocation requests the claim of
+// a new attachment of the same link name as usual after Worker revoked the
+// old attachment's claim.
+func TestWorkerDatapathClaimsNewAttachmentAfterRevocation(t *testing.T) {
+	w := newScriptedWorker()
+	d := &WorkerDatapath{Client: w, Node: node, Gates: nopGates{}}
+	if err := d.Prepare(testLink); err != nil {
+		t.Fatal(err)
+	}
+	delete(w.gen, uid1)
+	d.record(claimStatus(true,
+		condition(workerv1alpha1.ConditionAdmitted, false, workerv1alpha1.ReasonAuthorizationRevoked)))
+	w.takeCalls()
+
+	next := testLink
+	next.AttachmentUID = "uid-2"
+	if err := d.Prepare(next); err != nil {
+		t.Fatalf("Prepare of the new attachment = %v", err)
+	}
+	if got := strings.Join(w.takeCalls(), ","); got != "request/1" {
+		t.Fatalf("calls = %s, want request/1", got)
+	}
+}
+
+// TestWorkerDatapathReclaimsReleasedClaim requests a claim released for any
+// reason but revocation again, at the next generation.
+func TestWorkerDatapathReclaimsReleasedClaim(t *testing.T) {
+	w := newScriptedWorker()
+	d := &WorkerDatapath{Client: w, Node: node, Gates: nopGates{}}
+	if err := d.Prepare(testLink); err != nil {
+		t.Fatal(err)
+	}
+	delete(w.gen, uid1)
+	d.record(claimStatus(true,
+		condition(workerv1alpha1.ConditionAdmitted, true, workerv1alpha1.ReasonAsExpected),
+		condition(workerv1alpha1.ConditionProgrammed, false, workerv1alpha1.ReasonReleased)))
+	w.takeCalls()
+
+	if err := d.Prepare(testLink); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(w.takeCalls(), ","); got != "request/2" {
+		t.Fatalf("calls = %s, want request/2", got)
+	}
+}
+
 // TestCollectorWorker exports Worker's capability state and the claims by
 // state.
 func TestCollectorWorker(t *testing.T) {

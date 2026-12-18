@@ -159,7 +159,27 @@ type edgeClaim struct {
 	spec *workerv1alpha1.ClaimSpec
 	// released is set once the claim is gone.
 	released bool
-	status   *workerv1alpha1.ClaimStatus
+	// revoked is set once Worker withdraws the claim because its attachment
+	// is no longer authorized. The attachment's authority does not come
+	// back, so the claim is never sent again: a new attachment is a new
+	// claim.
+	revoked bool
+	status  *workerv1alpha1.ClaimStatus
+}
+
+// revokedStatus reports whether st withdraws its claim for want of
+// authority, as Worker reports while it withdraws the claim and once it has
+// released it.
+func revokedStatus(st *workerv1alpha1.ClaimStatus) bool {
+	a := statusCondition(st, workerv1alpha1.ConditionAdmitted)
+	return a != nil && a.GetStatus() == workerv1alpha1.ConditionStatus_CONDITION_STATUS_FALSE &&
+		a.GetReason() == workerv1alpha1.ReasonAuthorizationRevoked
+}
+
+// errRevoked is the refusal of a claim Worker revoked.
+func errRevoked() error {
+	return &WorkerError{Reason: ReasonWorkerRefused, WorkerReason: workerv1alpha1.ReasonAuthorizationRevoked,
+		Err: errors.New("the link's claim was revoked: its attachment is no longer authorized")}
 }
 
 func (d *WorkerDatapath) init() {
@@ -221,11 +241,12 @@ func (d *WorkerDatapath) record(st *workerv1alpha1.ClaimStatus) {
 	if st.GetGeneration() > c.gen {
 		// A generation this process did not send, such as one before a
 		// restart: its spec is unknown until the next change sends one.
-		c.gen, c.spec = st.GetGeneration(), nil
+		c.gen, c.spec, c.revoked = st.GetGeneration(), nil, false
 	}
 	if st.GetGeneration() == c.gen {
 		c.status = st
 		c.released = st.GetReleased()
+		c.revoked = c.revoked || revokedStatus(st)
 	}
 	close(d.changed)
 	d.changed = make(chan struct{})
@@ -284,7 +305,8 @@ func workerError(err error) error {
 // hold and Update otherwise, and returns the generation Worker accepted.
 // Unless force is set, a claim already accepted with spec is left alone. A
 // generation from before a restart, which a refusal reports, is taken up and
-// the call made again.
+// the call made again. A claim Worker revoked is refused without calling
+// Worker, which would refuse it too.
 func (d *WorkerDatapath) put(ctx context.Context, l Link, force bool) (uint64, error) {
 	if l.AttachmentUID == "" {
 		return 0, errors.New("galactic-worker: a link without an attachment cannot be claimed")
@@ -296,6 +318,10 @@ func (d *WorkerDatapath) put(ctx context.Context, l Link, force bool) (uint64, e
 	if c == nil {
 		c = &edgeClaim{key: &workerv1alpha1.ClaimKey{Node: d.Node, Vpc: l.VPC, AttachmentUid: l.AttachmentUID}}
 		d.claims[l.AttachmentUID] = c
+	}
+	if c.revoked {
+		d.mu.Unlock()
+		return 0, errRevoked()
 	}
 	if !force && !c.released && c.gen > 0 && c.spec != nil && proto.Equal(c.spec, spec) {
 		gen := c.gen
@@ -417,7 +443,7 @@ func (d *WorkerDatapath) isProgrammed(uid string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	c := d.claims[uid]
-	if c == nil || c.released || c.status == nil || c.status.GetObservedGeneration() != c.gen {
+	if c == nil || c.released || c.revoked || c.status == nil || c.status.GetObservedGeneration() != c.gen {
 		return false
 	}
 	p := statusCondition(c.status, workerv1alpha1.ConditionProgrammed)
@@ -534,7 +560,7 @@ func (d *WorkerDatapath) SyncRoutes(_ uint32, links []LinkRoutes) error {
 		d.init()
 		d.prefixes[uid] = slices.Clone(lr.Prefixes)
 		c := d.claims[uid]
-		live := c != nil && !c.released && c.gen > 0
+		live := c != nil && !c.released && !c.revoked && c.gen > 0
 		d.mu.Unlock()
 		if !live {
 			continue
@@ -551,7 +577,7 @@ func (d *WorkerDatapath) Nudge(vpc string) error {
 	d.mu.Lock()
 	var links []Link
 	for uid, c := range d.claims {
-		if c.key.GetVpc() == vpc && !c.released && c.gen > 0 && c.spec != nil {
+		if c.key.GetVpc() == vpc && !c.released && !c.revoked && c.gen > 0 && c.spec != nil {
 			links = append(links, Link{VPC: vpc, AttachmentUID: uid, Name: c.spec.GetEdgeLink().GetName()})
 		}
 	}
