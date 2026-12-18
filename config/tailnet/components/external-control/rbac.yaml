@@ -75,9 +75,9 @@ subjects:
     namespace: tailnet-system
 ---
 # The status of each Translated mode peer, which tailnet-control alone
-# writes, and the deletion of an ExternalTailnet's peers with it. Peers
-# live only in the provider's namespace, and the provider writes their
-# spec.
+# writes; the deletion of a peer no netmap has shown for a day; and the
+# deletion of an ExternalTailnet's peers with it. Peers live only in the
+# provider's namespace, and the provider writes their spec.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -86,7 +86,7 @@ metadata:
 rules:
   - apiGroups: [galactic.datumapis.com]
     resources: [externaltailnetpeers]
-    verbs: [deletecollection]
+    verbs: [delete, deletecollection]
   - apiGroups: [galactic.datumapis.com]
     resources: [externaltailnetpeers/status]
     verbs: [update, patch]
