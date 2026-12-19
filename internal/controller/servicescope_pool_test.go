@@ -129,7 +129,16 @@ func TestTenantService_GatewaysWithDisjointPools(t *testing.T) {
 	if len(advs.Items) != 1 {
 		t.Fatalf("advertisements = %d, want 1 from %s", len(advs.Items), testNodeGWA)
 	}
-	markAdvertised(t, c, advs.Items[0].Name)
+	// newTenantClient gives BGPAdvertisement no status subresource, so the
+	// condition is written with a plain update.
+	adv := advs.Items[0]
+	meta.SetStatusCondition(&adv.Status.Conditions, metav1.Condition{
+		Type: ConditionAdvertised, Status: metav1.ConditionTrue, Reason: reasonAdvertised,
+		ObservedGeneration: adv.Generation,
+	})
+	if err := c.Update(ctx, &adv); err != nil {
+		t.Fatalf("report %s advertised: %v", adv.Name, err)
+	}
 	reconcileGatewayAs(t, c, testNodeGWA, scopeA)
 	got = getRule(t, c, key)
 	meta.SetStatusCondition(&got.Status.Conditions, metav1.Condition{
