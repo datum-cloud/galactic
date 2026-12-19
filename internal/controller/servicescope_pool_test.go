@@ -24,6 +24,9 @@ import (
 const (
 	testPoolA = "2001:db8:5::/64"
 	testPoolB = "2001:db8:7::/64"
+
+	// testVIPB is a VIP only testPoolB holds.
+	testVIPB = "2001:db8:7::5"
 )
 
 // poolScope is testProjectScope allocating from pool.
@@ -130,7 +133,7 @@ func TestTenantService_GatewaysWithDisjointPools(t *testing.T) {
 	reconcileGatewayAs(t, c, testNodeGWA, scopeA)
 	got = getRule(t, c, key)
 	meta.SetStatusCondition(&got.Status.Conditions, metav1.Condition{
-		Type: "worker-1/" + conditionTypeBackendsBound, Status: metav1.ConditionTrue, Reason: "Bound",
+		Type: "worker-1/" + conditionTypeBackendsBound, Status: metav1.ConditionTrue, Reason: reasonBindingsBound,
 		ObservedGeneration: got.Generation,
 	})
 	if err := c.Status().Update(ctx, got); err != nil {
@@ -188,11 +191,11 @@ func TestPoolAccepts(t *testing.T) {
 		wantVIP  string
 		gateways []bgpv1alpha1.NetworkGateway
 	}{
-		{"OwnPool", poolScope(testPoolA), []string{"2001:db8:5::5"}, true, "", gws},
-		{"OtherGatewaysPool", poolScope(testPoolA), []string{"2001:db8:7::5"}, true, "", gws},
+		{"OwnPool", poolScope(testPoolA), []string{testVIP}, true, "", gws},
+		{"OtherGatewaysPool", poolScope(testPoolA), []string{testVIPB}, true, "", gws},
 		{"OutsideEveryPool", poolScope(testPoolA), []string{"2001:db8:9::5"}, false, "2001:db8:9::5", gws},
-		{"SpansTwoPools", poolScope(testPoolA), []string{"2001:db8:5::5", "2001:db8:7::5"}, false, "2001:db8:7::5", gws},
-		{"UnpublishedPoolAddsNothing", poolScope(testPoolA), []string{"2001:db8:7::5"}, false, "2001:db8:7::5",
+		{"SpansTwoPools", poolScope(testPoolA), []string{testVIP, testVIPB}, false, testVIPB, gws},
+		{"UnpublishedPoolAddsNothing", poolScope(testPoolA), []string{testVIPB}, false, testVIPB,
 			gws[2:]},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -215,11 +218,11 @@ func TestRuleNodeNames(t *testing.T) {
 		*newPoolGateway("gw-old", ""),
 	}
 	scope := poolScope(testPoolA)
-	project := newTenantRule(testRuleName, "2001:db8:7::5")
+	project := newTenantRule(testRuleName, testVIPB)
 	if got, want := scope.ruleNodeNames(gws, project), []string{testNodeGWB, "gw-old"}; !slices.Equal(got, want) {
 		t.Errorf("project service nodes = %v, want %v", got, want)
 	}
-	platform := newTestRule(testRuleName, testVPCRef, "2001:db8:7::5")
+	platform := newTestRule(testRuleName, testVPCRef, testVIPB)
 	if got, want := scope.ruleNodeNames(gws, platform), []string{testNodeGWA, testNodeGWB, "gw-old"}; !slices.Equal(
 		got, want) {
 		t.Errorf("gateway-namespace service nodes = %v, want %v", got, want)
