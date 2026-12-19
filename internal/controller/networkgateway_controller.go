@@ -818,9 +818,13 @@ func (r *NetworkGatewayReconciler) gatherRules(
 	if err != nil {
 		return desired, nil, 0, err
 	}
+	// The namespace's NetworkGateways matter only to the health gate and to
+	// project services' pools, so they are listed only when one is on.
 	gws := &bgpv1alpha1.NetworkGatewayList{}
-	if err := r.List(ctx, gws, client.InNamespace(namespace)); err != nil {
-		return desired, nil, 0, fmt.Errorf("list NetworkGateways in %s: %w", namespace, err)
+	if r.BackendHealth || r.Scope.ProjectServices {
+		if err := r.List(ctx, gws, client.InNamespace(namespace)); err != nil {
+			return desired, nil, 0, fmt.Errorf("list NetworkGateways in %s: %w", namespace, err)
+		}
 	}
 	health := r.passHealth(gws.Items)
 
