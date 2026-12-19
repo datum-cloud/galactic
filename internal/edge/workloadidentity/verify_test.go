@@ -69,6 +69,7 @@ func TestVerifyRefusesTokensThatFailAnyCheck(t *testing.T) {
 		{"NoIssuer", signer.token(with(claims, claimIssuer, removed{})), errUnknownIssuer},
 		{"AnotherAudience", signer.token(with(claims, claimAudience, "https://other.example")), errWrongAudience},
 		{"AnAudienceListWithoutOurs", signer.token(with(claims, claimAudience, []string{"a", "b"})), errWrongAudience},
+		{"AnAudienceListWithANonString", signer.token(with(claims, claimAudience, []any{7, testAudience})), errWrongAudience},
 		{"NoAudience", signer.token(with(claims, claimAudience, removed{})), errWrongAudience},
 		{"Expired", signer.token(with(with(claims, claimIssuedAt, testNow-100), claimExpiry, testNow-31)), errExpired},
 		{"IssuedInTheFuture", signer.token(with(claims, claimIssuedAt, testNow+31)), errNotYetValid},

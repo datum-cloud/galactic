@@ -377,17 +377,22 @@ func checkClaims(claims map[string]any, audiences []string, iss *issuer, maxLife
 }
 
 // audienceMatches reports whether "aud", a string or a list of strings, names
-// one of audiences.
+// one of audiences. A list holding anything but strings names none: RFC 7519,
+// section 4.1.3, allows only strings there.
 func audienceMatches(value any, audiences []string) bool {
 	switch aud := value.(type) {
 	case string:
 		return slices.Contains(audiences, aud)
 	case []any:
+		named := false
 		for _, entry := range aud {
-			if s, ok := entry.(string); ok && slices.Contains(audiences, s) {
-				return true
+			s, ok := entry.(string)
+			if !ok {
+				return false
 			}
+			named = named || slices.Contains(audiences, s)
 		}
+		return named
 	}
 	return false
 }
