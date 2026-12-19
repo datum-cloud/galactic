@@ -18,7 +18,7 @@ Images:
 | Path                                                  | Applies                                                                                                                                                                      | Needs from an overlay                                                                                                                 |
 | ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
 | `config/galactic-edge/tun-device-plugin`              | DaemonSet `galactic-system/tun-device-plugin`, which serves `devic.es/tun` on the nodes labeled `galactic.datumapis.com/node=edge` and `galactic.datumapis.com/edge=enabled` | Nothing                                                                                                                               |
-| `config/masque`                                       | Namespace `masque-system`, both ServiceAccounts, the authority's RBAC, and the `EdgeProvider` named `masque`                                                                 | Nothing                                                                                                                               |
+| `config/masque`                                       | The admission policies and shared ClusterRoles, plus `stack/` and `registration/`: Namespace `masque-system`, both ServiceAccounts, their RBAC and `EdgeProvider/masque`     | Nothing                                                                                                                               |
 | `config/masque/authority`                             | The `masque-authority` Deployment and Service                                                                                                                                | `--cell`, and Secret `masque-authority-tls` for `masque-authority.masque-system.svc`                                                  |
 | `config/masque/provider`                              | The `masque-provider` Deployment. It ships no Service                                                                                                                        | `--authority`, Secret `masque-provider-tls` for that name, ConfigMap `masque-authority-ca` (`ca.crt`), and how clients reach the pods |
 | `config/masque/provider/components/public-listener`   | The `EdgeService` and `EdgeListener` of the public listener, the provider's read access to that `EdgeService`, and `--listener-service`                                      | The ingress gVPC's UID and `/64`, and the listener's addresses ([public listener](#public-listener))                                  |
@@ -298,10 +298,11 @@ by a stack's provider, the ServiceAccount `masque-provider` of any namespace,
 to endpoints in its own namespace and to the authenticated pod's
 `ei-<podUID>` entry, and preserves every other entry. Install the policy and
 binding with runtime RBAC. The policies match the ServiceAccount names
-`masque-provider` and `masque-authority`, so keep those names; give a stack
-its own namespace instead. Providers need pod-bound tokens with the
-Kubernetes pod UID authentication extra. Managed listeners disable TLS session tickets so a new
-connection cannot bypass certificate selection through session resumption.
+`masque-provider` and `masque-authority`, so keep those names and give each
+stack its own namespace. Providers need pod-bound tokens with the Kubernetes
+pod UID authentication extra. Managed listeners disable TLS session tickets
+so a new connection cannot bypass certificate selection through session
+resumption.
 
 Providers include the locally resolved named endpoint reference in `/v1/authorize`; the authority compares
 it to the credential record and rechecks registration/fences during refresh.
