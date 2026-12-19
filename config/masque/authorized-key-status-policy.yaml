@@ -1,7 +1,10 @@
 # Only the grant authority reports a MASQUEAuthorizedKey's /96, readiness
 # and session. A writer that may edit the resource therefore cannot claim a
-# prefix, readiness or session the authority did not grant. Adapt the username if
-# renaming the namespace or ServiceAccount.
+# prefix, readiness or session the authority did not grant. Each MASQUE stack
+# runs in its own namespace and keeps its keys there (config/masque/stack),
+# so a key's status may be written only by the ServiceAccount
+# masque-authority of the key's own namespace. One stack's authority cannot
+# write another stack's key status.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -15,7 +18,7 @@ spec:
         operations: [UPDATE]
         resources: [masqueauthorizedkeys/status]
   validations:
-    - expression: request.userInfo.username == 'system:serviceaccount:masque-system:masque-authority'
+    - expression: request.userInfo.username == 'system:serviceaccount:' + request.namespace + ':masque-authority'
       message: only the MASQUE grant authority writes authorized key status
 ---
 apiVersion: admissionregistration.k8s.io/v1
