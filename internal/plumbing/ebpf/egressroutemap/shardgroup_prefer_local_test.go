@@ -161,3 +161,21 @@ func TestApplyPreferLocalWithoutALocalCandidate(t *testing.T) {
 		t.Error("a local view was published with no local candidate")
 	}
 }
+
+// TestApplyPreferLocalSharesTheSlotsAmongLocalMembers checks that with two
+// active local members both hold Maglev slots and no remote member does.
+func TestApplyPreferLocalSharesTheSlotsAmongLocalMembers(t *testing.T) {
+	l1, l2, remote := shardSID(0x10), shardSID(0x13), shardSID(0x11)
+	reachable(t, remote)
+	baseStore, localStore := newFakeGroupStore(), newFakeGroupStore()
+	g := NewShardGroupTable(baseStore).WithLocalView(localStore)
+	in := localCandidates(l1, remote)
+	in = append(in, localCandidates(l2)...)
+	result := applyOK(t, g, GroupPolicy{PreferLocal: true}, in)
+
+	seen := maglevSpread(published(t, localStore))
+	s1, s2 := uint8(slotOf(t, result, l1).Slot), uint8(slotOf(t, result, l2).Slot) //nolint:gosec // < 32
+	if len(seen) != 2 || seen[s1] == 0 || seen[s2] == 0 {
+		t.Errorf("local view Maglev spread %v, want both local members %d and %d and nothing else", seen, s1, s2)
+	}
+}

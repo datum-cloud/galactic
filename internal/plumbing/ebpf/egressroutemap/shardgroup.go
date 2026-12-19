@@ -737,12 +737,12 @@ func (g *ShardGroupTable) applyLocalView(
 	return true, true, nil
 }
 
-// preferLocalBackends returns the local member's backend alone when it is
-// among backends, the alive and not draining members, so it takes every
-// Maglev slot; otherwise it returns the remote members, the base view's
-// set. The remote members keep their flags and next hops, so their pins stay
-// live. The local view's Active is then 1, not the pool size; Status reads
-// the base view for that.
+// preferLocalBackends returns the local members among backends, the alive
+// and not draining members, so they take every Maglev slot, and returns
+// backends unchanged, the remote members alone, when there are none. The
+// remote members keep their flags and next hops, so their pins stay live.
+// The local view's Active then counts the local members, not the pool;
+// Status reads the base view for that.
 func preferLocalBackends(backends []maglev.Backend, wanted []candidate) []maglev.Backend {
 	local := map[netip.Addr]bool{}
 	for _, c := range wanted {
@@ -750,12 +750,16 @@ func preferLocalBackends(backends []maglev.Backend, wanted []candidate) []maglev
 			local[c.sid] = true
 		}
 	}
+	var preferred []maglev.Backend
 	for _, b := range backends {
-		if local[b.(shardBackend).sid] {
-			return []maglev.Backend{b}
+		if sb, ok := b.(shardBackend); ok && local[sb.sid] {
+			preferred = append(preferred, b)
 		}
 	}
-	return backends
+	if len(preferred) == 0 {
+		return backends
+	}
+	return preferred
 }
 
 // disabledValue is current with no members and traffic off, keeping its
