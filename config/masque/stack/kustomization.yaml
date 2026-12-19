@@ -1,0 +1,17 @@
+# One MASQUE stack's namespaced prerequisites: its namespace, the authority's
+# and provider's ServiceAccounts, their Roles and RoleBindings, and the
+# ClusterRoleBinding that grants the authority the shared ClusterRole.
+#
+# A stack is identified by its namespace: the admission policies in
+# config/masque accept <namespace>/masque-authority and
+# <namespace>/masque-provider only for objects in <namespace>. A second stack
+# renders this with Kustomize's namespace field and renames the
+# ClusterRoleBinding (tests/manifests/masque/second-stack). It keeps the
+# ServiceAccount names, which the policies match on.
+#
+# The EdgeProvider is cluster-scoped, so it lives in ../registration, outside
+# any namespace transformer.
+resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - rbac.yaml

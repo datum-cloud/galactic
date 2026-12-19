@@ -68,12 +68,14 @@ its retained fence contain no copied cell/metro fields. The provider has no
 per-VPC/cell ledgers retain their existing cell scope; a grant from another
 cell remains unauthorized.
 
-`provider` selects a local named `EdgeProvider`, not placement. The runtime
-supports independently selectable providers in one API/namespace: `--provider`
+`provider` selects a local named `EdgeProvider`, not placement. `--provider`
 selects registrations and EdgeInstance membership, and the authority rejects
 other providers' registrations. Each EdgeProvider has its own approval and
-ServiceAccount identities. The default bundle instantiates `masque`, but does
-not impose a singleton provider API.
+ServiceAccount identities. The default bundle instantiates `masque` in
+`masque-system`. A cell can run more providers, each as its own stack in its
+own namespace ([more than one provider stack](#more-than-one-provider-stack)):
+the authority keeps its ledgers and grant records in its namespace, so two
+stacks can't share one.
 
 `certificateRef.name` identifies a `kubernetes.io/tls` Secret in the provider's certificate namespace: the endpoint's own namespace by default, or the one `--certificate-namespace` names.
 `certificateRef.revision` is lowercase SHA-256 of the leaf certificate DER,
@@ -292,11 +294,13 @@ administrative bootstrap API, including `Init`. Provision ledgers explicitly;
 the broker must never initialize them as a side effect of a grant request.
 
 The upstream `config/masque/endpoint-status-policy.yaml` restricts status writes
-by `system:serviceaccount:masque-system:masque-provider` to the authenticated
-pod's `ei-<podUID>` entry and preserves every other entry. Install the policy
-and binding with runtime RBAC; adapt its username if renaming the namespace or
-ServiceAccount. Providers need pod-bound tokens with the Kubernetes pod UID
-authentication extra. Managed listeners disable TLS session tickets so a new
+by a stack's provider, the ServiceAccount `masque-provider` of any namespace,
+to endpoints in its own namespace and to the authenticated pod's
+`ei-<podUID>` entry, and preserves every other entry. Install the policy and
+binding with runtime RBAC. The policies match the ServiceAccount names
+`masque-provider` and `masque-authority`, so keep those names; give a stack
+its own namespace instead. Providers need pod-bound tokens with the
+Kubernetes pod UID authentication extra. Managed listeners disable TLS session tickets so a new
 connection cannot bypass certificate selection through session resumption.
 
 Providers include the locally resolved named endpoint reference in `/v1/authorize`; the authority compares
@@ -371,6 +375,42 @@ To bring up a cell:
 The provider Deployment uses a rolling update. A connector that moves to a new pod gets a new authorization: the authority retires the old pod's incarnation and core releases its route before the new pod forwards ([cross-instance replacement](../designs/masque/contract.md#cross-instance-replacement-and-stale-cleanup)). The resource requests are starting values; [#984](https://github.com/datum-cloud/galactic/issues/984) qualifies the pod's size.
 
 To take MASQUE out of a cell, delete the provider overlay first so its pods release their routes, then the authority overlay, then `config/masque`. Delete `config/galactic-edge/tun-device-plugin` last, and only once no other `PacketAccess` provider in the cell requests `devic.es/tun`. Pods already running keep their device, but new ones stay Pending.
+
+### More than one provider stack
+
+A stack is one authority and its provider pods, with their endpoints,
+authorized keys, ledgers and grant records. Each stack runs in its own
+namespace and is identified by it: its ServiceAccounts are
+`<namespace>/masque-authority` and `<namespace>/masque-provider`.
+`config/masque` installs the default stack, `masque` in `masque-system`.
+
+`config/masque` splits into the parts every stack shares and the parts each
+stack has:
+
+| Path | Holds | Per stack |
+|---|---|---|
+| `config/masque` | the three admission policies and their bindings, and the ClusterRoles `masque-authority`, `masque-authority-tenant` and `masque-provider-tenant` | no, applied once |
+| `config/masque/stack` | the Namespace, both ServiceAccounts, the Roles and RoleBindings, and the ClusterRoleBinding `masque-authority` | yes |
+| `config/masque/registration` | `EdgeProvider/masque`, listing the provider's ServiceAccount | yes |
+| `config/masque/approval` | `EdgeProviderApproval/masque` | yes |
+
+To add a stack, for example `masque-b` in `masque-b-system`:
+
+1. Render `config/masque/stack` with `namespace: masque-b-system`. Kustomize moves the Namespace, the ServiceAccounts, the Roles and the binding subjects. Rename the cluster-scoped ClusterRoleBinding, for example to `masque-b-authority`. Keep the ServiceAccount names: the admission policies match on them.
+2. Render `config/masque/registration` and `config/masque/approval` in a separate kustomization without a namespace field, and patch the EdgeProvider's and the approval's names to `masque-b` and `spec.serviceAccounts[0].namespace` to `masque-b-system`. Kustomize doesn't know `EdgeProvider` is cluster-scoped, so a namespace field would stamp one on it. Approval works as for the default stack: galactic-controller binds the provider role and admission policy to `masque-b-system/masque-provider`.
+3. In each tenant namespace the stack serves, bind `masque-authority-tenant` to `masque-b-system/masque-authority` and `masque-provider-tenant` to `masque-b-system/masque-provider`.
+4. Render the `authority` and `provider` overlays with `namespace: masque-b-system`, and set `--provider=masque-b` on both and `--provider-service-account=masque-b-system/masque-provider` on the authority.
+5. Create the stack's MASQUEEndpoints with `spec.provider: masque-b`, and its MASQUEAuthorizedKeys and ledgers, in `masque-b-system`.
+
+[`tests/manifests/masque/second-stack`](../../tests/manifests/masque/second-stack) composes steps 1 and 2.
+
+The admission policies cover every stack without a copy per stack:
+
+- `masque-endpoint-status` holds the ServiceAccount `masque-provider` of any namespace to endpoints in its own namespace, a pod-bound token and its own pod's `ei-<podUID>` acknowledgment.
+- `masque-endpoint-fence` holds the ServiceAccount `masque-authority` of any namespace to endpoints in its own namespace, and to changing only the fence-revision annotation.
+- `masque-authorized-key-status` lets only the ServiceAccount `masque-authority` of a key's own namespace write the key's status.
+
+One stack therefore can't write another stack's endpoint status, fence annotations or key status, even where RBAC would let it. A ServiceAccount named `masque-authority` in any namespace may write key status in that namespace if RBAC also grants it `masqueauthorizedkeys/status` there, so grant that only to a stack's authority. The envtests `TestEndpointPoliciesPerStack` and `TestAuthorizedKeyStatusPerStack` check both stacks.
 
 ### Public listener
 

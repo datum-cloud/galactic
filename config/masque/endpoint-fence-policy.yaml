@@ -3,7 +3,10 @@
 # narrow a patch to one annotation, so this policy does: the authority's
 # ServiceAccount may change only the fence-revision annotation. The endpoint's
 # spec, labels, finalizers, owners and every other annotation stay as they
-# were.
+# were. It holds every stack's authority, the ServiceAccount
+# masque-authority of any namespace, and lets it patch only endpoints in its
+# own namespace, so one stack's authority cannot touch another stack's
+# endpoints.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -18,13 +21,17 @@ spec:
         resources: [masqueendpoints]
   matchConditions:
     - name: authority
-      expression: request.userInfo.username == 'system:serviceaccount:masque-system:masque-authority'
+      expression: >-
+        request.userInfo.username.startsWith('system:serviceaccount:') &&
+        request.userInfo.username.endsWith(':masque-authority')
   variables:
     - name: previous
       expression: oldObject.metadata.?annotations.orValue({})
     - name: current
       expression: object.metadata.?annotations.orValue({})
   validations:
+    - expression: request.userInfo.username == 'system:serviceaccount:' + request.namespace + ':masque-authority'
+      message: the authority may patch only endpoints in its own namespace
     - expression: object.spec == oldObject.spec
       message: the authority may not change an endpoint's spec
     - expression: >-
