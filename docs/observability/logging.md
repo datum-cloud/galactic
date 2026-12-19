@@ -98,7 +98,8 @@ Two kinds of command are exempt. The CNI plugins (`galactic-veth`,
 per CNI call and write the same JSON lines to their own log file, through
 `internal/logging.SetupFile`; see the
 [CNI environment variables](../cni/environment-variables.md).
-`galactic-usid` is a one-shot codec command in the debug image.
+`galactic-usid` and `galactic-connectip` are one-shot commands in the debug
+image.
 
 ## Changes from the slog format
 

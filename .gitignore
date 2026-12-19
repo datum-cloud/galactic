@@ -23,6 +23,7 @@ coverage.html
 /galactic-gateway
 /galactic-nat
 /galactic-usid
+/galactic-connectip
 /galactic-vrf
 /fabric-config-agent
 

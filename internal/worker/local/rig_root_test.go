@@ -544,6 +544,15 @@ func (r *rig) reconcile(vpc string, claims []module.Claim) module.State {
 // planEmpty reports whether a Plan of vpc's claims would write nothing.
 func (r *rig) planEmpty(vpc string, claims []module.Claim) bool {
 	r.t.Helper()
+	_, empty := r.plan(vpc, claims)
+	return empty
+}
+
+// plan plans claims for vpc and returns the change a non-empty plan would
+// make, as its drift detail, and whether the plan is empty.
+func (r *rig) plan(vpc string, claims []module.Claim) (string, bool) {
+	r.t.Helper()
+	var detail string
 	empty := false
 	r.in(r.node, func() error {
 		ch, err := r.mod.Plan(context.Background(), module.Scope{VPC: vpc}, claims)
@@ -551,9 +560,12 @@ func (r *rig) planEmpty(vpc string, claims []module.Claim) bool {
 			return err
 		}
 		empty = ch.Empty()
+		if d, ok := ch.(module.DriftDescriber); ok {
+			detail, _ = d.Drift()
+		}
 		return nil
 	})
-	return empty
+	return detail, empty
 }
 
 // natStandIn plays NAT for v: the client's prefix steers into v's pair, the

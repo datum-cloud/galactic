@@ -86,9 +86,10 @@ func TestLintLinksEveryMetric(t *testing.T) {
 
 // noMetricsEndpoint lists the commands that serve no metrics: the CNI
 // plugins, exec'd once per call by the container runtime, and the one-shot
-// galactic-usid codec.
+// galactic-usid codec and galactic-connectip client.
 var noMetricsEndpoint = []string{
 	"galactic-bgp",
+	"galactic-connectip",
 	"galactic-ipam",
 	"galactic-route",
 	"galactic-tap",
