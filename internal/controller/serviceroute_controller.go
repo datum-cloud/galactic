@@ -73,6 +73,13 @@ type ServiceRoutePolicyReconciler struct {
 	conflicted map[types.NamespacedName]bool
 	requeue    chan event.GenericEvent
 
+	// conflictClaims caches each policy's claims across conflict scans
+	// (conflictingPolicies), so a scan compiles only the policies whose
+	// inputs changed. compileHook, when set, is called on every compile;
+	// tests count compiles with it.
+	conflictClaims map[types.NamespacedName]conflictEntry
+	compileHook    func()
+
 	// devices maps each interface name an applied intent uses to the
 	// policies using it, so an interface event requeues them
 	// (InterfaceChanged). It has its own lock so the interface watch never
@@ -90,6 +97,9 @@ func (r *ServiceRoutePolicyReconciler) compile(policy *networkv1alpha1.ServiceRo
 	endpoint *networkv1alpha1.ServiceEndpoint, attachments []*cloudv1alpha1.VPCAttachment, node string,
 	resolveSID serviceplan.SIDResolver, vpcIdentity string, edge serviceplan.EdgeInputs,
 ) ([]serviceroute.RouteIntent, error) {
+	if r.compileHook != nil {
+		r.compileHook()
+	}
 	return serviceplan.CompileWithOptions(policy, endpoint, attachments, node, resolveSID,
 		serviceplan.CompileOptions{ConsumerVPCIdentity: vpcIdentity, SpreadPairing: r.SpreadPairing, Edge: edge})
 }
@@ -652,6 +662,18 @@ func (r *ServiceRoutePolicyReconciler) syncAllPolicies(ctx context.Context) erro
 func (r *ServiceRoutePolicyReconciler) consumerVPCIdentity(
 	ctx context.Context, policy *networkv1alpha1.ServiceRoutePolicy,
 ) (string, error) {
+	return resolveConsumerVPCIdentity(policy, func(key types.NamespacedName) (*cloudv1alpha1.VPC, error) {
+		vpc := &cloudv1alpha1.VPC{}
+		return vpc, r.Get(ctx, key, vpc)
+	})
+}
+
+// resolveConsumerVPCIdentity returns the allocated identity of the VPC policy
+// pins, reading it through lookup. Every caller gets the same validation
+// whether lookup reads one object or an indexed list.
+func resolveConsumerVPCIdentity(policy *networkv1alpha1.ServiceRoutePolicy,
+	lookup func(types.NamespacedName) (*cloudv1alpha1.VPC, error),
+) (string, error) {
 	if policy.Spec.ConsumerVPCRef == nil {
 		if policy.Spec.Frontend != nil {
 			return "", errors.New("frontend translation requires consumerVPCRef")
@@ -662,9 +684,9 @@ func (r *ServiceRoutePolicyReconciler) consumerVPCIdentity(
 		return "", errors.New("consumerVPCRef requires name and UID")
 	}
 	ref := policy.Spec.ConsumerVPCRef
-	vpc := &cloudv1alpha1.VPC{}
 	key := types.NamespacedName{Namespace: policy.Namespace, Name: ref.Name}
-	if err := r.Get(ctx, key, vpc); err != nil {
+	vpc, err := lookup(key)
+	if err != nil {
 		return "", fmt.Errorf("resolve consumer VPC %s: %w", key, err)
 	}
 	if vpc.DeletionTimestamp != nil {
