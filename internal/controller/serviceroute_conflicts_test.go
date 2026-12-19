@@ -49,6 +49,40 @@ func pscPolicies(t *testing.T, count int) (*ServiceRoutePolicyReconciler, []type
 	return r, keys
 }
 
+// reasonConflicting is the Accepted reason of a policy that fails closed on
+// a conflict.
+const reasonConflicting = "ConflictingPolicies"
+
+// createCompetingPolicy creates a copy of p, named testPSCCompetingName, with
+// its own ServiceEndpoint at another address but the same frontend, after
+// edit adjusts them, and returns its key.
+func createCompetingPolicy(t *testing.T, r *ServiceRoutePolicyReconciler, p *networkv1alpha1.ServiceRoutePolicy,
+	e *networkv1alpha1.ServiceEndpoint, edit func(*networkv1alpha1.ServiceRoutePolicy, *networkv1alpha1.ServiceEndpoint),
+) types.NamespacedName {
+	t.Helper()
+	endpoint := e.DeepCopy()
+	endpoint.Name = testPSCCompetingName
+	endpoint.UID = "other-endpoint"
+	endpoint.ResourceVersion = ""
+	endpoint.Spec.Address = "fd70::20"
+	policy := p.DeepCopy()
+	policy.Name = testPSCCompetingName
+	policy.UID = testPSCCompetingName
+	policy.ResourceVersion = ""
+	policy.Spec.ServiceRef.Name = endpoint.Name
+	if edit != nil {
+		edit(policy, endpoint)
+	}
+	ctx := context.Background()
+	if err := r.Create(ctx, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Create(ctx, policy); err != nil {
+		t.Fatal(err)
+	}
+	return types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name}
+}
+
 // reconcileCounting reconciles each key once and returns how many policies
 // were compiled.
 func reconcileCounting(t *testing.T, r *ServiceRoutePolicyReconciler, keys ...types.NamespacedName) int {
@@ -93,25 +127,13 @@ func TestConflictScanFollowsAttachmentChange(t *testing.T) {
 	const otherLabel = "other-consumer"
 	// The competing policy claims the same frontend tuple, but only for
 	// consumers labeled otherLabel, which the consumer starts without.
-	other := p.DeepCopy()
-	other.Name = testPSCCompetingName
-	other.UID = testPSCCompetingName
-	other.ResourceVersion = ""
-	other.Spec.AttachmentSelector = metav1.LabelSelector{MatchLabels: map[string]string{otherLabel: testPSCEligibleLabel}}
-	otherEndpoint := e.DeepCopy()
-	otherEndpoint.Name = testPSCCompetingName
-	otherEndpoint.UID = "other-endpoint"
-	otherEndpoint.ResourceVersion = ""
-	otherEndpoint.Spec.Address = "fd70::20"
-	other.Spec.ServiceRef.Name = otherEndpoint.Name
-	if err := r.Create(ctx, otherEndpoint); err != nil {
-		t.Fatal(err)
+	selectLabeled := func(policy *networkv1alpha1.ServiceRoutePolicy, _ *networkv1alpha1.ServiceEndpoint) {
+		policy.Spec.AttachmentSelector = metav1.LabelSelector{
+			MatchLabels: map[string]string{otherLabel: testPSCEligibleLabel},
+		}
 	}
-	if err := r.Create(ctx, other); err != nil {
-		t.Fatal(err)
-	}
+	otherKey := createCompetingPolicy(t, r, p, e, selectLabeled)
 	key := types.NamespacedName{Namespace: p.Namespace, Name: p.Name}
-	otherKey := types.NamespacedName{Namespace: other.Namespace, Name: other.Name}
 	consumerKey := types.NamespacedName{Namespace: testServiceRouteConsumerName, Name: "client"}
 	reason := func() string {
 		t.Helper()
@@ -141,19 +163,19 @@ func TestConflictScanFollowsAttachmentChange(t *testing.T) {
 	}
 	// Warm the cache with both policies before any change.
 	reconcileCounting(t, r, key, otherKey, key, otherKey)
-	if got := reason(); got != "Accepted" || len(r.Applied[key]) == 0 {
+	if got := reason(); got != reasonAccepted || len(r.Applied[key]) == 0 {
 		t.Fatalf("before overlap: reason %q, applied %d", got, len(r.Applied[key]))
 	}
 
 	label(true)
 	reconcileCounting(t, r, key)
-	if got := reason(); got != "ConflictingPolicies" || len(r.Applied) != 0 {
+	if got := reason(); got != reasonConflicting || len(r.Applied) != 0 {
 		t.Fatalf("after overlap: reason %q, applied %v", got, r.Applied)
 	}
 
 	label(false)
 	reconcileCounting(t, r, key)
-	if got := reason(); got != "Accepted" || len(r.Applied[key]) == 0 {
+	if got := reason(); got != reasonAccepted || len(r.Applied[key]) == 0 {
 		t.Fatalf("after overlap cleared: reason %q, applied %d", got, len(r.Applied[key]))
 	}
 }
@@ -163,27 +185,14 @@ func TestConflictScanFollowsEndpointChange(t *testing.T) {
 	ctx := context.Background()
 	// The competing policy shares the frontend but starts on another port,
 	// so the two claim different tuples.
-	otherEndpoint := e.DeepCopy()
-	otherEndpoint.Name = testPSCCompetingName
-	otherEndpoint.UID = "other-endpoint"
-	otherEndpoint.ResourceVersion = ""
-	otherEndpoint.Spec.Address = "fd70::20"
-	otherEndpoint.Spec.Port = 54
-	other := p.DeepCopy()
-	other.Name = testPSCCompetingName
-	other.UID = testPSCCompetingName
-	other.ResourceVersion = ""
-	other.Spec.ServiceRef.Name = otherEndpoint.Name
-	recreated := otherEndpoint.DeepCopy()
-	if err := r.Create(ctx, otherEndpoint); err != nil {
-		t.Fatal(err)
+	var recreated *networkv1alpha1.ServiceEndpoint
+	otherPort := func(_ *networkv1alpha1.ServiceRoutePolicy, endpoint *networkv1alpha1.ServiceEndpoint) {
+		endpoint.Spec.Port = 54
+		recreated = endpoint.DeepCopy()
 	}
-	if err := r.Create(ctx, other); err != nil {
-		t.Fatal(err)
-	}
+	otherKey := createCompetingPolicy(t, r, p, e, otherPort)
 	key := types.NamespacedName{Namespace: p.Namespace, Name: p.Name}
-	otherKey := types.NamespacedName{Namespace: other.Namespace, Name: other.Name}
-	endpointKey := types.NamespacedName{Namespace: otherEndpoint.Namespace, Name: otherEndpoint.Name}
+	endpointKey := types.NamespacedName{Namespace: recreated.Namespace, Name: recreated.Name}
 	expect := func(when, want string) {
 		t.Helper()
 		reconcileCounting(t, r, key)
@@ -194,7 +203,7 @@ func TestConflictScanFollowsEndpointChange(t *testing.T) {
 		if len(got.Status.Conditions) == 0 || got.Status.Conditions[0].Reason != want {
 			t.Fatalf("%s: status %+v, want reason %s", when, got.Status, want)
 		}
-		if conflicted := want == "ConflictingPolicies"; conflicted != (len(r.Applied[key]) == 0) {
+		if conflicted := want == reasonConflicting; conflicted != (len(r.Applied[key]) == 0) {
 			t.Fatalf("%s: applied %d intents", when, len(r.Applied[key]))
 		}
 	}
@@ -210,23 +219,23 @@ func TestConflictScanFollowsEndpointChange(t *testing.T) {
 		}
 	}
 	reconcileCounting(t, r, key, otherKey, key, otherKey)
-	expect("distinct ports", "Accepted")
+	expect("distinct ports", reasonAccepted)
 
 	setPort(53)
-	expect("endpoint moved onto the same port", "ConflictingPolicies")
+	expect("endpoint moved onto the same port", reasonConflicting)
 
 	// Without its endpoint the competing policy drops out of the scan.
-	if err := r.Delete(ctx, otherEndpoint); err != nil {
+	if err := r.Delete(ctx, recreated.DeepCopy()); err != nil {
 		t.Fatal(err)
 	}
-	expect("competing endpoint deleted", "Accepted")
+	expect("competing endpoint deleted", reasonAccepted)
 
 	// When it returns, its claims are compiled again rather than forgotten.
 	recreated.Spec.Port = 53
 	if err := r.Create(ctx, recreated); err != nil {
 		t.Fatal(err)
 	}
-	expect("competing endpoint recreated", "ConflictingPolicies")
+	expect("competing endpoint recreated", reasonConflicting)
 }
 
 func TestConflictEntryExpiry(t *testing.T) {
