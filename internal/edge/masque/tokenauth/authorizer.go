@@ -164,6 +164,11 @@ type session struct {
 	// signingKey is the thumbprint of the issuer's key that verified the
 	// credential: the session ends once its issuer no longer lists that key.
 	signingKey string
+	// claims is the digest of the required claims its issuer had in the
+	// configuration that admitted it, and rules the names of the rules that
+	// admitted it, sorted: the session ends once either changes.
+	claims string
+	rules  []string
 	// seen is when the session was admitted or last refreshed.
 	seen time.Time
 	// refreshed is whether the adapter has refreshed the session: until then,
@@ -435,6 +440,9 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 	if err != nil {
 		return masque.Grant{}, err
 	}
+	// From the configuration that admitted the token, for its rechecks.
+	claims, _ := cfg.IssuerClaimsDigest(decision.Issuer)
+	rules := slices.Sorted(slices.Values(decision.Rules))
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -474,6 +482,8 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 		deadline:   decision.Deadline,
 		tokenID:    decision.TokenID,
 		signingKey: decision.SigningKey,
+		claims:     claims,
+		rules:      rules,
 		seen:       now,
 	}
 	return masque.Grant{
@@ -495,9 +505,11 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 // Refresh rechecks g against its network's current configuration, without
 // the token, which it never kept. A session whose issuer has left the
 // configuration, or whose credential's signing key has left its issuer's key
-// set, is refused as unauthenticated, and one whose routes changed,
-// or whose pool has lapsed, as forbidden: either ends the request, and so
-// retires the session. A configuration that has gone stale ends nothing,
+// set, is refused as unauthenticated. One whose issuer's required claims
+// changed, whose admitting rules are no longer all listed, whose routes
+// changed, or whose pool has lapsed, is refused as forbidden. Either ends the
+// request, and so retires the session; its client joins again under the
+// current configuration. A configuration that has gone stale ends nothing,
 // since sessions run to their deadlines. The deadline never moves past the
 // token's expiry, and follows the pool's validUntil as it is renewed.
 func (a *Authorizer) Refresh(ctx context.Context, g masque.Grant) (masque.Grant, error) {
@@ -546,6 +558,20 @@ func (a *Authorizer) recheck(s *session, g masque.Grant, now time.Time) (*networ
 	if !n.cfg.IssuerKeyListed(s.issuer, s.signingKey) {
 		return nil, fmt.Errorf("%w: the key that signed the credential has left its issuer's key set",
 			connectip.ErrUnauthenticated)
+	}
+	// The session was admitted under the claims its issuer then required, and
+	// the token is gone, so other claims end it rather than being assumed met.
+	if claims, _ := n.cfg.IssuerClaimsDigest(s.issuer); claims != s.claims {
+		return nil, fmt.Errorf("%w: the claims the token's issuer requires changed", connectip.ErrForbidden)
+	}
+	// A rule removed, or replaced under another name, ends the sessions it
+	// admitted. A rule added never widens a session: its routes must be the
+	// same, below.
+	current, _ := n.cfg.IssuerRules(s.issuer)
+	for _, name := range s.rules {
+		if !slices.Contains(current, name) {
+			return nil, fmt.Errorf("%w: a rule that admitted the session is no longer listed", connectip.ErrForbidden)
+		}
 	}
 	// Both come from Config's grant, which sorts and deduplicates them, so a
 	// reordering of rules never ends a session.

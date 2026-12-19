@@ -6,6 +6,8 @@ package workloadidentity
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"net/netip"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -70,6 +73,9 @@ type issuer struct {
 	// credentials are refused.
 	maxDeviceCredentialLifetime int64
 	requiredClaims              []requiredClaim
+	// claimsDigest is a digest of requiredClaims, which a session admitted
+	// under them keeps (IssuerClaimsDigest).
+	claimsDigest string
 }
 
 // requiredClaim is a top-level claim a token must carry, with exactly this
@@ -263,7 +269,21 @@ func loadIssuer(f issuerFile) (*issuer, error) {
 	sort.Slice(iss.requiredClaims, func(i, j int) bool {
 		return iss.requiredClaims[i].name < iss.requiredClaims[j].name
 	})
+	iss.claimsDigest = digestClaims(iss.requiredClaims)
 	return iss, nil
+}
+
+// digestClaims returns the SHA-256 digest, base64url, of claims, which are
+// sorted by name. Each name and value is hashed as a netstring ("5:hello,"),
+// so two lists share a digest only when they hold the same claims.
+func digestClaims(claims []requiredClaim) string {
+	h := sha256.New()
+	for _, c := range claims {
+		for _, s := range []string{c.name, c.value} {
+			h.Write([]byte(strconv.Itoa(len(s)) + ":" + s + ","))
+		}
+	}
+	return base64.RawURLEncoding.EncodeToString(h.Sum(nil))
 }
 
 // loadRule parses one rule. A rule may name an issuer the configuration

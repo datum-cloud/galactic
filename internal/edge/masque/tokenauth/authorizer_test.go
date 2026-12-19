@@ -903,3 +903,73 @@ func TestRefreshEndsASessionWhoseSigningKeyLeaves(t *testing.T) {
 		t.Fatalf("Authorize with a token from the removed key: %v, want unauthenticated", err)
 	}
 }
+
+// A session ends at its next refresh once the claims its issuer requires
+// change: its token, which they were checked against, is gone. The same
+// claims rendered again keep it.
+func TestRefreshEndsASessionWhoseRequiredClaimsChange(t *testing.T) {
+	const claimTenant, claimEnv, envProd = "tenant_id", "env", "prod"
+	f := newFixture(t)
+	tenant := func(id, value string) string {
+		return f.tokenWith(id, f.now, f.now.Add(testLifetime), map[string]any{claimTenant: value, claimEnv: envProd})
+	}
+	f.claims = map[string]string{claimTenant: "cust-1", claimEnv: envProd}
+	f.setConfig(f.now, true, testRoute)
+	g, err := f.a.Authorize(hostContext(), tenant("one", "cust-1"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	f.now = f.now.Add(time.Minute)
+	f.setConfig(f.now, true, testRoute)
+	if _, err := f.a.Refresh(hostContext(), g); err != nil {
+		t.Fatalf("Refresh with the same required claims, rendered again: %v", err)
+	}
+
+	f.claims = map[string]string{claimTenant: "cust-2", claimEnv: envProd}
+	f.setConfig(f.now, true, testRoute)
+	if _, err := f.a.Refresh(hostContext(), g); !errors.Is(err, connectip.ErrForbidden) ||
+		!strings.Contains(err.Error(), "requires changed") {
+		t.Fatalf("Refresh after a required claim's value changed: %v, want forbidden for that reason", err)
+	}
+
+	// Requiring one claim fewer ends a session too: the digest is all that's
+	// kept, so a change either way is a change.
+	other, err := f.a.Authorize(hostContext(), tenant("two", "cust-2"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	f.claims = map[string]string{claimTenant: "cust-2"}
+	f.setConfig(f.now, true, testRoute)
+	if _, err := f.a.Refresh(hostContext(), other); !errors.Is(err, connectip.ErrForbidden) {
+		t.Fatalf("Refresh after a required claim was dropped: %v, want forbidden", err)
+	}
+}
+
+// A session ends at its next refresh once a rule that admitted it is no
+// longer listed, as when a rule is deleted and created again under another
+// name with the same routes. The same rules in another order keep it, and so
+// does a rule added with the same routes.
+func TestRefreshEndsASessionWhoseRuleLeaves(t *testing.T) {
+	f := newFixture(t)
+	const first, second = "rule/a/uid-a", "rule/b/uid-b"
+	f.rules = []string{first, second}
+	f.setConfig(f.now, true, testRoute)
+	g, err := f.a.Authorize(hostContext(), f.token("one"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	for _, rules := range [][]string{{second, first}, {first, second, "rule/c/uid-c"}} {
+		f.rules = rules
+		f.setConfig(f.now, true, testRoute)
+		if _, err := f.a.Refresh(hostContext(), g); err != nil {
+			t.Fatalf("Refresh with rules %v: %v", rules, err)
+		}
+	}
+
+	f.rules = []string{first, "rule/b/uid-b2"}
+	f.setConfig(f.now, true, testRoute)
+	if _, err := f.a.Refresh(hostContext(), g); !errors.Is(err, connectip.ErrForbidden) ||
+		!strings.Contains(err.Error(), "no longer listed") {
+		t.Fatalf("Refresh after an admitting rule was replaced: %v, want forbidden for that reason", err)
+	}
+}
