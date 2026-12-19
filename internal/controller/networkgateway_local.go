@@ -110,6 +110,11 @@ func (r *NetworkGatewayReconciler) syncLocalBackends(desired gateway.EngineState
 // stampStatus sets the status fields the gateway writes on every status
 // write: BackendHealthFiltering, LocalDelivery, VIPPrefixes, the Local
 // handoff's backends and condition, and the public path's condition.
+//
+// Every NetworkGateway status write this reconciler makes calls it and sets
+// the Ready condition. The other gateways rely on both: a NetworkGateway
+// without Ready is still joining (gatewayJoining), and one with Ready reports
+// BackendHealthFiltering as stamped here.
 func (r *NetworkGatewayReconciler) stampStatus(gw *bgpv1alpha1.NetworkGateway) {
 	gw.Status.BackendHealthFiltering = r.BackendHealth
 	gw.Status.LocalDelivery = r.reportsLocalDelivery()

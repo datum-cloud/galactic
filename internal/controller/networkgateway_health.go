@@ -12,6 +12,7 @@ import (
 	"sort"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
@@ -62,6 +63,9 @@ type passHealthGates struct {
 	// off says why health is off on this node, when it is.
 	off string
 
+	// node is this gateway's node.
+	node string
+
 	// lacking holds the namespace's NetworkGateways that do not report
 	// BackendHealthFiltering.
 	lacking []bgpv1alpha1.NetworkGateway
@@ -73,7 +77,7 @@ func (r *NetworkGatewayReconciler) passHealth(gws []bgpv1alpha1.NetworkGateway) 
 	if !r.BackendHealth {
 		return passHealthGates{off: "backend health is off on gateway node " + r.NodeName}
 	}
-	var p passHealthGates
+	p := passHealthGates{node: r.NodeName}
 	for i := range gws {
 		if !gws[i].Status.BackendHealthFiltering {
 			p.lacking = append(p.lacking, gws[i])
@@ -87,23 +91,46 @@ func (r *NetworkGatewayReconciler) passHealth(gws []bgpv1alpha1.NetworkGateway) 
 // every gateway whose VIP pool holds it (gatewayHolds); for any other, every
 // gateway in the namespace. A gateway at another site, whose pool cannot hold
 // rule, never builds a table for it, so it does not turn health off here.
+//
+// For a FailClosed rule, another gateway that is still joining
+// (gatewayJoining) does not turn health off either. Its own gate counts it
+// as lacking until it reports BackendHealthFiltering, so it does not load the
+// rule, and takes none of its traffic, until it applies health too. Every
+// gateway serving the rule meanwhile keeps the same health decisions, so
+// adding a gateway does not take the rule down. A FailOpen rule has no such
+// guard: a joining gateway would serve it without health, so health stays
+// off on all of them until the joining gateway reports, and every table
+// matches.
 func (p passHealthGates) gate(scope ServiceScope, rule *bgpv1alpha1.NetworkService) healthGate {
 	if p.off != "" {
 		return healthGate{why: p.off}
 	}
 	pooled := scope.isPooledService(rule)
+	failClosed := failClosedHealth(rule)
 	var missing []string
 	for i := range p.lacking {
-		if pooled && !gatewayHolds(&p.lacking[i], rule) {
+		gw := &p.lacking[i]
+		if pooled && !gatewayHolds(gw, rule) {
 			continue
 		}
-		missing = append(missing, p.lacking[i].Spec.TargetRef.Name)
+		if failClosed && gw.Spec.TargetRef.Name != p.node && gatewayJoining(gw) {
+			continue
+		}
+		missing = append(missing, gw.Spec.TargetRef.Name)
 	}
 	if len(missing) > 0 {
 		sort.Strings(missing)
 		return healthGate{why: "backend health is not applied by gateway nodes " + cappedList(missing)}
 	}
 	return healthGate{apply: true}
+}
+
+// gatewayJoining reports whether gw's gateway has not written its status yet:
+// it carries no Ready condition, which every status write a gateway makes
+// sets, an older gateway's included. Such a gateway serves nothing so far,
+// and whether it applies health is not known until its first write.
+func gatewayJoining(gw *bgpv1alpha1.NetworkGateway) bool {
+	return meta.FindStatusCondition(gw.Status.Conditions, bgpv1alpha1.ConditionTypeReady) == nil
 }
 
 // heldByOtherGateway reports whether a NetworkGateway among gws other than
@@ -184,14 +211,16 @@ type ruleHealth struct {
 
 // gatewayHealthFilteringChanged passes NetworkGateway events that can change
 // what another gateway in the namespace builds: a create or delete, and an
-// update of BackendHealthFiltering, which decides whether health applies, or
-// of VIPPrefixes, which decides which gateways serve a project service.
+// update of BackendHealthFiltering or of whether the gateway is still joining
+// (gatewayJoining), which decide whether health applies, or of VIPPrefixes,
+// which decides which gateways serve a project service.
 func gatewayHealthFilteringChanged() predicate.Predicate {
 	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			oldGW, okOld := e.ObjectOld.(*bgpv1alpha1.NetworkGateway)
 			newGW, okNew := e.ObjectNew.(*bgpv1alpha1.NetworkGateway)
 			return !okOld || !okNew || oldGW.Status.BackendHealthFiltering != newGW.Status.BackendHealthFiltering ||
+				gatewayJoining(oldGW) != gatewayJoining(newGW) ||
 				!slices.Equal(oldGW.Status.VIPPrefixes, newGW.Status.VIPPrefixes)
 		},
 	}
