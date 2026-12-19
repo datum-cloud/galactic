@@ -22,6 +22,10 @@ import (
 // tests/manifests/masque/second-stack renders it.
 const secondNS = "masque-b-system"
 
+// keyStatusWriter is the ClusterRole and binding that let both authorities
+// write every key's status.
+const keyStatusWriter = "key-status-writer"
+
 // msgKeyStatusDenied is masque-authorized-key-status's refusal.
 const msgKeyStatusDenied = "only the MASQUE grant authority writes authorized key status"
 
@@ -35,11 +39,11 @@ func TestAuthorizedKeyStatusPerStack(t *testing.T) {
 	ctx := context.Background()
 	f.applyManifest("authorized-key-status-policy.yaml")
 	f.create(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: secondNS}})
-	f.create(&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "key-status-writer"},
+	f.create(&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: keyStatusWriter},
 		Rules: []rbacv1.PolicyRule{{APIGroups: []string{galacticv1alpha1.GroupVersion.Group},
 			Resources: []string{"masqueauthorizedkeys/status"}, Verbs: []string{"get", "update"}}}})
-	binding := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "key-status-writer"},
-		RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "key-status-writer"}}
+	binding := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: keyStatusWriter},
+		RoleRef: rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: keyStatusWriter}}
 	keys := map[string]*galacticv1alpha1.MASQUEAuthorizedKey{}
 	for i, ns := range []string{testNS, secondNS} {
 		key := authorizedKey("key", "", fmt.Sprintf("%064x", i+1))

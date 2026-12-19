@@ -31,6 +31,10 @@ import (
 const (
 	secondNamespace = "masque-b-system"
 	secondProvider  = "masque-b"
+	// endpointWriter is the ClusterRole and binding that let every
+	// identity write every endpoint.
+	endpointWriter = "endpoint-writer"
+	verbUpdate     = "update"
 )
 
 // stack is one MASQUE stack: its namespace, its provider and one endpoint of
@@ -76,7 +80,10 @@ func TestEndpointPoliciesPerStack(t *testing.T) {
 	ctx := context.Background()
 	applyEndpointPolicies(t, ctx, admin, root)
 
-	stacks := []stack{{namespace: testNamespace, provider: testProvider}, {namespace: secondNamespace, provider: secondProvider}}
+	stacks := []stack{
+		{namespace: testNamespace, provider: testProvider},
+		{namespace: secondNamespace, provider: secondProvider},
+	}
 	subjects := make([]rbacv1.Subject, 0, 2*len(stacks))
 	for i := range stacks {
 		s := &stacks[i]
@@ -97,14 +104,14 @@ func TestEndpointPoliciesPerStack(t *testing.T) {
 	}
 	// RBAC lets every identity write every endpoint, so only the policies
 	// stand between a stack and the other stack's endpoints.
-	if err := admin.Create(ctx, &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: "endpoint-writer"},
+	if err := admin.Create(ctx, &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: endpointWriter},
 		Rules: []rbacv1.PolicyRule{{APIGroups: []string{galacticv1alpha1.GroupVersion.Group},
 			Resources: []string{"masqueendpoints", "masqueendpoints/status"},
-			Verbs:     []string{"get", "list", "update", "patch"}}}}); err != nil {
+			Verbs:     []string{"get", verbList, verbUpdate, "patch"}}}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := admin.Create(ctx, &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: "endpoint-writer"},
-		RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "endpoint-writer"},
+	if err := admin.Create(ctx, &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: endpointWriter},
+		RoleRef:  rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: endpointWriter},
 		Subjects: subjects}); err != nil {
 		t.Fatal(err)
 	}
