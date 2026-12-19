@@ -424,9 +424,19 @@ func (r *NetworkGatewayReconciler) finalizeAddress(
 	}
 	nodes := map[string]bool{}
 	currentNodes := map[string]bool{}
-	for _, gw := range gateways {
-		nodes[gw.Spec.TargetRef.Name] = true
+	// A project address waits only for the gateways whose VIP pool holds it
+	// (gatewayHolds): a gateway at another site never serves it, so never
+	// reports on it. One that reported on it before still counts, through
+	// its conditions below.
+	probe := addressPoolRule(current)
+	pooled := r.Scope.isPooledService(probe)
+	for i := range gateways {
+		gw := &gateways[i]
 		currentNodes[gw.Spec.TargetRef.Name] = true
+		if pooled && !gatewayHolds(gw, probe) {
+			continue
+		}
+		nodes[gw.Spec.TargetRef.Name] = true
 	}
 	for _, condition := range current.Status.Conditions {
 		if node, ok := gatewayNodeConditionNode(condition.Type); ok {
@@ -907,11 +917,7 @@ func (r *NetworkGatewayReconciler) addressInScope(
 	if !r.Scope.ProjectServices {
 		return false, nil
 	}
-	rule := &bgpv1alpha1.NetworkService{ObjectMeta: metav1.ObjectMeta{Namespace: address.Namespace},
-		Spec: bgpv1alpha1.NetworkServiceSpec{
-			VPCRef:       address.Spec.VPCRef,
-			VIPAddresses: []string{address.Spec.VIPAddress},
-		}}
+	rule := addressPoolRule(address)
 	if allowed, _ := r.Scope.vipsInPool(rule); !allowed {
 		return false, nil
 	}
@@ -947,6 +953,17 @@ func projectAddressUnclaimed(ctx context.Context, reader client.Reader, namespac
 		}
 	}
 	return true, nil
+}
+
+// addressPoolRule returns a NetworkService standing in for address in the
+// pool and ownership checks a project service gets: its namespace, VPC and
+// VIP address.
+func addressPoolRule(address *bgpv1alpha1.NetworkServiceAddress) *bgpv1alpha1.NetworkService {
+	return &bgpv1alpha1.NetworkService{ObjectMeta: metav1.ObjectMeta{Namespace: address.Namespace},
+		Spec: bgpv1alpha1.NetworkServiceSpec{
+			VPCRef:       address.Spec.VPCRef,
+			VIPAddresses: []string{address.Spec.VIPAddress},
+		}}
 }
 
 func hasAddressNodeHistory(address *bgpv1alpha1.NetworkServiceAddress, node string) bool {

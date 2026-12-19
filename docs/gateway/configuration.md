@@ -711,6 +711,17 @@ runs a version that publishes its pool. Until then an older gateway still
 refuses every VIP outside its own pool, and its `Accepted` writes conflict with
 the others'.
 
+A new gateway at a site with its own pool publishes it on its first status
+write. Until then the other gateways do not know its pool, so a service only
+that pool holds reads `Accepted=False` with `VIPOutsidePool` for that one pass.
+A `NetworkGateway` left behind for a removed node keeps its published pool, and
+services in that pool stay accepted with no gateway to load them. Delete the
+`NetworkGateway` when you remove its node.
+
+Deleting a shared address (`NetworkServiceAddress`) in a project namespace
+waits for the gateways whose pool holds its VIP to stop serving it, and for any
+other gateway that reported on it before.
+
 Services in the gateway namespace are not affected by pools: every gateway
 serves them.
 

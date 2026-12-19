@@ -10,10 +10,12 @@ import (
 	"slices"
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
@@ -297,5 +299,62 @@ func TestStampStatus_VIPPrefixes(t *testing.T) {
 	r.stampStatus(gw)
 	if gw.Status.VIPPrefixes != nil {
 		t.Errorf("vipPrefixes with project services off = %v, want none", gw.Status.VIPPrefixes)
+	}
+}
+
+// deletingProjectAddress returns a project NetworkServiceAddress being
+// deleted, whose VIP only testPoolA holds, after testNodeGWA reported it no
+// longer loaded or advertised.
+func deletingProjectAddress() *bgpv1alpha1.NetworkServiceAddress {
+	now := metav1.Now()
+	address := &bgpv1alpha1.NetworkServiceAddress{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "address-1", Namespace: testTenantNamespace, UID: "anchor-1", Generation: 1,
+			Finalizers: []string{serviceAddressFinalizer}, DeletionTimestamp: &now,
+		},
+		Spec: bgpv1alpha1.NetworkServiceAddressSpec{
+			VIPAddress: testVIP, VPCRef: testVPCRef,
+			Group: bgpv1alpha1.NetworkServiceAddressGroup{UID: "allocation-1", Generation: 1, Revision: "inventory-1"},
+		},
+	}
+	for _, condType := range []string{programmedConditionType(testNodeGWA), advertisedConditionType(testNodeGWA)} {
+		address.Status.Conditions = append(address.Status.Conditions, metav1.Condition{
+			Type: condType, Status: metav1.ConditionFalse, Reason: "Withdrawn", ObservedGeneration: 1,
+			LastTransitionTime: now,
+		})
+	}
+	return address
+}
+
+// TestFinalizeAddress_GatewaysWithDisjointPools covers deleting a project
+// shared address with gateways at two sites: it waits only for the gateway
+// whose pool holds its VIP, and still waits for one that publishes no pool.
+func TestFinalizeAddress_GatewaysWithDisjointPools(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		poolB    string
+		wantGone bool
+	}{
+		{"OtherSitesPool", testPoolB, true},
+		{"UnpublishedPool", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := newRuleTestScheme(t)
+			address := deletingProjectAddress()
+			c := fake.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&bgpv1alpha1.NetworkServiceAddress{}, &bgpv1alpha1.NetworkGateway{}).
+				WithObjects(address, newPoolGateway(testNodeGWA, testPoolA), newPoolGateway(testNodeGWB, tc.poolB)).
+				Build()
+			r := newGatewayReconciler(c, scheme, newFakeGatewayEngine(), testNodeGWA)
+			r.Scope = poolScope(testPoolA)
+			if err := r.finalizeAddress(ctx, address); err != nil {
+				t.Fatalf("finalizeAddress: %v", err)
+			}
+			err := c.Get(ctx, client.ObjectKeyFromObject(address), &bgpv1alpha1.NetworkServiceAddress{})
+			if gone := apierrors.IsNotFound(err); gone != tc.wantGone {
+				t.Errorf("address deleted = %v (get: %v), want %v", gone, err, tc.wantGone)
+			}
+		})
 	}
 }
