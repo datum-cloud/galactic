@@ -13,6 +13,7 @@ and rollback, follow
 | Egress mode           | `GALACTIC_CNI_EGRESS_MODE`            | `galactic-cni`'s `credential-refresh` container | `ordered` |
 | Hash                  | `GALACTIC_CNI_EGRESS_HASH`            | `galactic-cni`'s `credential-refresh` container | `source`  |
 | Pin idle timeout      | `GALACTIC_CNI_EGRESS_PIN_IDLE`        | `galactic-cni`'s `credential-refresh` container | `2h4m`    |
+| Prefer local shard    | `GALACTIC_CNI_EGRESS_PREFER_LOCAL`    | `galactic-cni`'s `credential-refresh` container | `false`   |
 | Pool minimum (alerts) | `GALACTIC_CNI_EGRESS_POOL_MIN_ACTIVE` | `galactic-cni`'s `credential-refresh` container | `1`       |
 
 Unlike the shard list, these are read by `galactic-cni run`, the long-running
@@ -316,6 +317,42 @@ deployment that evaluates its own copy elsewhere has to install them there
 before they take effect.
 To compare shards' load from their own side, compare `galactic_nat_sessions`
 across the cluster's shard nodes.
+
+### Preferring the local shard
+
+In the second view a VPC with a ready local shard chooses from, the local
+shard is one Maglev member among N, so it takes about 1/N of the VPC's tenant
+addresses and the rest cross the underlay to remote shards.
+`GALACTIC_CNI_EGRESS_PREFER_LOCAL=true` gives the local shard every Maglev
+slot of that view while it is alive and not draining, so every new tenant
+address of the VPC stays on the node. When the local shard cannot take new
+tenants, the VPC's tenants hash across the remote shards, the same table the
+base view uses:
+
+| Local shard                                            | New tenant addresses                                                        |
+| ------------------------------------------------------ | --------------------------------------------------------------------------- |
+| Alive, not draining                                    | The local shard.                                                            |
+| Draining                                               | The remote shards. Tenants pinned to the local shard stay on it.            |
+| Not ready (the Worker removed the VPC's row)           | The remote shards, through the base view. Pins to the local shard go stale. |
+| A NAT64 standby held behind an alive primary           | The remote shards.                                                          |
+| Cannot translate the class (not a member of the group) | The remote shards: the group has no local view.                             |
+
+A live pin still wins. A tenant pinned to a remote shard, because the local
+one was draining or not ready, or because it was placed before the setting
+was turned on, stays on that shard until its pin idles out after
+`GALACTIC_CNI_EGRESS_PIN_IDLE` without a packet. Its next packet then goes to
+the local shard.
+
+The setting changes only the local view. The base view, and so every VPC
+without an `egress_local_shard` row and every node without a local shard,
+hashes exactly as before, and with the setting off nothing changes. Unlike
+ordered mode's per-node order, it keeps the rest of the cluster active/active.
+The local shard then carries all of its node's new tenant addresses for those
+VPCs, so its NAT capacity has to fit them.
+
+galactic-cni records the setting in the local view's flags
+(`USID_EGRESS_GROUP_PREFER_LOCAL`), which the datapath ignores, so a group
+closing for the move back to ordered mode keeps the same local view.
 
 ## Rollout
 

@@ -46,9 +46,10 @@ const (
 	// shardSlotNone marks a Maglev slot with no shard.
 	shardSlotNone uint8 = 0xFF
 
-	groupFlagEnabled  uint32 = 1 << 0
-	groupFlagHashFlow uint32 = 1 << 1
-	groupFlagClosing  uint32 = 1 << 2
+	groupFlagEnabled     uint32 = 1 << 0
+	groupFlagHashFlow    uint32 = 1 << 1
+	groupFlagClosing     uint32 = 1 << 2
+	groupFlagPreferLocal uint32 = 1 << 3
 
 	shardFlagAlive    uint32 = 1 << 0
 	shardFlagDraining uint32 = 1 << 1
@@ -167,6 +168,12 @@ type GroupPolicy struct {
 	// Ineligible is how many of the cluster's shards cannot translate Class.
 	// Recorded for the metrics only.
 	Ineligible int
+	// PreferLocal makes the local view send every new tenant address to the
+	// local member while it is alive and not draining, instead of giving it
+	// one Maglev share. Otherwise the local view's Maglev table spreads
+	// tenants over the remote members alone, as the base view does. The base
+	// view is the same either way, and a live pin still wins.
+	PreferLocal bool
 }
 
 // ShardCandidate is one shard a group may use. SID's Argument is ignored: the
@@ -634,9 +641,12 @@ func (g *ShardGroupTable) Apply(groupID uint32, policy GroupPolicy, candidates [
 // generations Apply just gave the base view, with each local candidate
 // resolved as alive. It has no link or L2 addresses, since the datapath
 // never encapsulates toward it, and the NAT64 standby hold counts it as a
-// primary that resolved. With no local candidate the local view is disabled,
-// so the datapath reads the base view. It reports whether a local view is
-// published and whether anything changed. Called with g.mu held.
+// primary that resolved. Under policy.PreferLocal, a local member that is
+// alive and not draining takes every Maglev slot, and when it is not, the
+// slots go to the remote members alone. With no local candidate the local
+// view is disabled, so the datapath reads the base view. It reports whether
+// a local view is published and whether anything changed. Called with g.mu
+// held.
 func (g *ShardGroupTable) applyLocalView(
 	groupID uint32, policy GroupPolicy, wanted []candidate, assignment map[netip.Addr]int,
 	generations map[netip.Addr]uint32, resolved map[netip.Addr]resolution, nextGeneration uint32,
@@ -705,8 +715,15 @@ func (g *ShardGroupTable) applyLocalView(
 			backends = append(backends, shardBackend{sid: c.sid, slot: slot})
 		}
 	}
+	if policy.PreferLocal {
+		backends = preferLocalBackends(backends, wanted)
+	}
 	if err := fillGroupValue(&value, policy, len(wanted), backends); err != nil {
 		return true, false, err
+	}
+	if policy.PreferLocal {
+		// Recorded so Close can rebuild the same local view.
+		value.Flags |= groupFlagPreferLocal
 	}
 	value.NextSlotGeneration = nextGeneration
 	value.Generation = current.Generation
@@ -718,6 +735,31 @@ func (g *ShardGroupTable) applyLocalView(
 		return true, false, fmt.Errorf("egressroutemap: publish local view of shard group %d: %w", groupID, err)
 	}
 	return true, true, nil
+}
+
+// preferLocalBackends returns the local members among backends, the alive
+// and not draining members, so they take every Maglev slot, and returns
+// backends unchanged, the remote members alone, when there are none. The
+// remote members keep their flags and next hops, so their pins stay live.
+// The local view's Active then counts the local members, not the pool;
+// Status reads the base view for that.
+func preferLocalBackends(backends []maglev.Backend, wanted []candidate) []maglev.Backend {
+	local := map[netip.Addr]bool{}
+	for _, c := range wanted {
+		if c.local {
+			local[c.sid] = true
+		}
+	}
+	var preferred []maglev.Backend
+	for _, b := range backends {
+		if sb, ok := b.(shardBackend); ok && local[sb.sid] {
+			preferred = append(preferred, b)
+		}
+	}
+	if len(preferred) == 0 {
+		return backends
+	}
+	return preferred
 }
 
 // disabledValue is current with no members and traffic off, keeping its
@@ -754,6 +796,15 @@ func (g *ShardGroupTable) Close(groupID uint32) (bool, error) {
 	}
 	if value.Flags&groupFlagHashFlow != 0 {
 		policy.Hash = HashFlow
+	}
+	if g.local != nil {
+		// Only the local view records PreferLocal; the base view is the
+		// same either way.
+		lv, _, err := g.local.Load(groupID)
+		if err != nil {
+			return false, fmt.Errorf("egressroutemap: read local view of shard group %d: %w", groupID, err)
+		}
+		policy.PreferLocal = lv.Flags&groupFlagEnabled != 0 && lv.Flags&groupFlagPreferLocal != 0
 	}
 	var candidates []ShardCandidate
 	for _, s := range value.Shards {

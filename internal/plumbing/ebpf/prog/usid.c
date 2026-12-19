@@ -855,9 +855,13 @@ struct egress_ecmp_group_value {
 // back to ordered mode, so CNI ADD writes no new sentinel, while sentinels
 // already written keep forwarding until galactic-cni has moved every one of
 // them off the group.
+//
+// PREFER_LOCAL is control-plane state the datapath ignores: galactic-cni built
+// this local view with the local member on every Maglev slot.
 #define USID_EGRESS_GROUP_ENABLED (1u << 0)
 #define USID_EGRESS_GROUP_HASH_FLOW (1u << 1)
 #define USID_EGRESS_GROUP_CLOSING (1u << 2)
+#define USID_EGRESS_GROUP_PREFER_LOCAL (1u << 3)
 
 // egress_shard_group_value.class_kind: the translation the group serves.
 #define USID_EGRESS_CLASS_NAT66 1
