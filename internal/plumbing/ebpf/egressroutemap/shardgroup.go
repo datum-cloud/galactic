@@ -683,9 +683,6 @@ func (g *ShardGroupTable) applyLocalView(
 	var (
 		value    prog.UsidEgressShardGroupValue
 		backends []maglev.Backend
-		// preferred is the local member's backend under PreferLocal, set
-		// only while that member is alive and not draining.
-		preferred []maglev.Backend
 	)
 	for _, c := range wanted {
 		slot := assignment[c.sid]
@@ -714,21 +711,12 @@ func (g *ShardGroupTable) applyLocalView(
 			member.Flags |= shardFlagHeld
 		}
 		value.Shards[slot] = member
-		if !alive || c.draining {
-			continue
-		}
-		if policy.PreferLocal && c.local {
-			preferred = append(preferred, shardBackend{sid: c.sid, slot: slot})
-		} else {
+		if alive && !c.draining {
 			backends = append(backends, shardBackend{sid: c.sid, slot: slot})
 		}
 	}
-	if len(preferred) > 0 {
-		// The local member takes every slot. The remote members keep
-		// their flags and next hops, so their pins stay live. The local
-		// view's Active is then 1, not the pool size; Status reads the
-		// base view for that.
-		backends = preferred
+	if policy.PreferLocal {
+		backends = preferLocalBackends(backends, wanted)
 	}
 	if err := fillGroupValue(&value, policy, len(wanted), backends); err != nil {
 		return true, false, err
@@ -747,6 +735,27 @@ func (g *ShardGroupTable) applyLocalView(
 		return true, false, fmt.Errorf("egressroutemap: publish local view of shard group %d: %w", groupID, err)
 	}
 	return true, true, nil
+}
+
+// preferLocalBackends returns the local member's backend alone when it is
+// among backends, the alive and not draining members, so it takes every
+// Maglev slot; otherwise it returns the remote members, the base view's
+// set. The remote members keep their flags and next hops, so their pins stay
+// live. The local view's Active is then 1, not the pool size; Status reads
+// the base view for that.
+func preferLocalBackends(backends []maglev.Backend, wanted []candidate) []maglev.Backend {
+	local := map[netip.Addr]bool{}
+	for _, c := range wanted {
+		if c.local {
+			local[c.sid] = true
+		}
+	}
+	for _, b := range backends {
+		if local[b.(shardBackend).sid] {
+			return []maglev.Backend{b}
+		}
+	}
+	return backends
 }
 
 // disabledValue is current with no members and traffic off, keeping its

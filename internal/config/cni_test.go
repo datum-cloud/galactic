@@ -337,7 +337,7 @@ func TestParseEgressGroupConfig(t *testing.T) {
 		},
 		{
 			name: "PreferLocalOff",
-			env:  map[string]string{EnvCNIEgressPreferLocal: "false"},
+			env:  map[string]string{EnvCNIEgressPreferLocal: testBoolFalse},
 			want: EgressGroupConfig{
 				Mode: EgressModeOrdered, Hash: EgressHashSource, PinIdle: DefaultEgressPinIdle, MinActive: 1,
 			},
