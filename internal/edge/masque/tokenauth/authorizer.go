@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -104,6 +105,11 @@ type Options struct {
 	// than forbidden, until MarkSynced is called: a Source calls it once it
 	// has listed the cluster, so a restart never answers "forbidden".
 	Unsynced bool
+	// Log receives one line for each token authorized, naming the rules that
+	// admitted it and the configuration's revision, never token content. The
+	// adapter's own line, for the same connector, confirms the session once
+	// it is prepared. It defaults to slog.Default().
+	Log *slog.Logger
 }
 
 // Authorizer is a masque.Authorizer for workload identity tokens. It is safe
@@ -115,6 +121,7 @@ type Authorizer struct {
 	idleAfter  time.Duration
 	prepare    time.Duration
 	spent      *workloadidentity.SpentTokenIDs
+	log        *slog.Logger
 
 	mu       sync.Mutex
 	networks map[string]*network
@@ -195,6 +202,9 @@ func New(networks []Network, opts Options) (*Authorizer, error) {
 	if opts.Prepare <= 0 {
 		opts.Prepare = DefaultPrepare
 	}
+	if opts.Log == nil {
+		opts.Log = slog.Default()
+	}
 	a := &Authorizer{
 		now:        opts.Now,
 		quarantine: opts.Quarantine,
@@ -202,6 +212,7 @@ func New(networks []Network, opts Options) (*Authorizer, error) {
 		idleAfter:  opts.IdleAfter,
 		prepare:    opts.Prepare,
 		spent:      workloadidentity.NewSpentTokenIDs(opts.MaxSpentTokenIDs),
+		log:        opts.Log,
 		networks:   make(map[string]*network, len(networks)),
 		sessions:   make(map[string]*session),
 		removed:    make(map[string]*pool),
@@ -444,6 +455,15 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 	claims, _ := cfg.IssuerClaimsDigest(decision.Issuer)
 	rules := slices.Sorted(slices.Values(decision.Rules))
 
+	// Logged once a.mu is released: this deferred call runs after the unlock
+	// deferred below.
+	var admitted masque.Grant
+	defer func() {
+		if admitted.Authorization != "" {
+			a.log.Info("workload identity token authorized", "connector", admitted.Connector, "vpc", vpc,
+				"prefix", admitted.Prefix, "rules", rules, "revision", admitted.Revision)
+		}
+	}()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	// The token was checked against this incarnation of the VPC; a VPC
@@ -486,7 +506,7 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 		rules:      rules,
 		seen:       now,
 	}
-	return masque.Grant{
+	admitted = masque.Grant{
 		EndpointRef:   connectip.EndpointFromContext(ctx),
 		Connector:     sessionName(decision, vpc, endpointName(ctx)),
 		Principal:     principal(decision),
@@ -499,7 +519,8 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 		NotAfter:      n.notAfter(decision.Deadline),
 		Authorization: authorization,
 		Revision:      cfg.Revision,
-	}, nil
+	}
+	return admitted, nil
 }
 
 // Refresh rechecks g against its network's current configuration, without

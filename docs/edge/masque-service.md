@@ -481,6 +481,8 @@ A network admits by identity while two objects exist for it in the cell:
 
 The provider lists and watches both, so a change to either takes effect without a restart. Until it has listed both, it refuses a request for a network it doesn't know yet as retryable, never as forbidden, and so it does for a network whose admitted pool it can't add yet. A provider whose token admission can't start exits rather than admit grant credentials alone. Its [metrics](../observability/masque.md#workload-identity-admission) show whether it follows the cluster.
 
+Each token authorized is logged once, as `workload identity token authorized`, with its connector, the rules that admitted it and the configuration's revision. The adapter's `request admitted` line, for the same connector, follows once the session is prepared. The token itself is never logged.
+
 To serve a network:
 
 1. Include `config/masque/provider/components/workload-identity` in the provider overlay. It adds the flag, the configuration namespace and the provider's read access to its ConfigMaps, to `EdgeService`s and to VPCs.

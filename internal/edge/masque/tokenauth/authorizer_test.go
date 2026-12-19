@@ -5,12 +5,14 @@
 package tokenauth
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"reflect"
 	"strings"
@@ -971,5 +973,52 @@ func TestRefreshEndsASessionWhoseRuleLeaves(t *testing.T) {
 	if _, err := f.a.Refresh(hostContext(), g); !errors.Is(err, connectip.ErrForbidden) ||
 		!strings.Contains(err.Error(), "no longer listed") {
 		t.Fatalf("Refresh after an admitting rule was replaced: %v, want forbidden for that reason", err)
+	}
+}
+
+// Each authorized token is logged once, with the rules that admitted it,
+// sorted, and the configuration's revision, under the connector the adapter
+// logs too; a refusal logs nothing here, and no line carries the token.
+func TestAnAdmissionIsLoggedWithItsRules(t *testing.T) {
+	f := newFixture(t)
+	var buf bytes.Buffer
+	var err error
+	if f.a, err = New([]Network{testNetwork()}, Options{Now: func() time.Time { return f.now },
+		Log: slog.New(slog.NewJSONHandler(&buf, nil))}); err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	f.rules = []string{"rule/b/uid-b", "rule/a/uid-a"}
+	f.setConfig(f.now, true, testRoute)
+	token := f.token("one")
+	g, err := f.a.Authorize(hostContext(), token, testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	if _, err := f.a.Authorize(hostContext(), token, testVPC); err == nil {
+		t.Fatal("Authorize with a live session's token succeeded")
+	}
+
+	raw := bytes.Split(bytes.TrimSpace(buf.Bytes()), []byte("\n"))
+	lines := make([]map[string]any, 0, len(raw))
+	for _, line := range raw {
+		var entry map[string]any
+		if err := json.Unmarshal(line, &entry); err != nil {
+			t.Fatalf("log line %q: %v", line, err)
+		}
+		lines = append(lines, entry)
+	}
+	if len(lines) != 1 {
+		t.Fatalf("got %d log lines, want 1: %s", len(lines), buf.String())
+	}
+	want := map[string]any{"msg": "workload identity token authorized", "connector": g.Connector, "vpc": testVPC,
+		"prefix": g.Prefix.String(), "revision": float64(1),
+		"rules": []any{"rule/a/uid-a", "rule/b/uid-b"}}
+	for key, value := range want {
+		if !reflect.DeepEqual(lines[0][key], value) {
+			t.Errorf("log %s = %v, want %v", key, lines[0][key], value)
+		}
+	}
+	if signature := token[strings.LastIndex(token, ".")+1:]; strings.Contains(buf.String(), signature) {
+		t.Fatal("the log carries the token")
 	}
 }
