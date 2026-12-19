@@ -62,8 +62,9 @@ type NetworkGatewayStatus struct {
 
 	// BackendHealthFiltering reports that this node's gateway can leave a
 	// backend reported Unhealthy out of a NetworkService's Maglev table.
-	// Every gateway in the namespace applies health only while every
-	// NetworkGateway there reports it, so all of them build the same table.
+	// A gateway applies health to a NetworkService only while every
+	// NetworkGateway serving that service reports it, so all of them build
+	// the same table.
 	// The gateway sets it on every status write; a gateway that cannot apply
 	// health, an older one included, writes its status without it.
 	// +optional
@@ -94,6 +95,20 @@ type NetworkGatewayStatus struct {
 	// +listMapKey=attachmentUID
 	// +kubebuilder:validation:MaxItems=1024
 	LocalBackends []NetworkGatewayLocalBackend `json:"localBackends,omitempty"`
+
+	// VIPPrefixes lists the prefixes this node's gateway allocates project
+	// service VIP addresses from (GALACTIC_GATEWAY_PROJECT_VIP_PREFIXES),
+	// written while it serves project services. Gateways at different sites
+	// in one cluster can own different pools. A project NetworkService is
+	// accepted when one gateway's pool holds every VIP address it has, and
+	// only gateways whose pool holds them load it and report on it. A
+	// gateway that lists none, an older one included, counts as holding
+	// every VIP address. The gateway sets it on every status write.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MaxLength=43
+	VIPPrefixes []string `json:"vipPrefixes,omitempty"`
 }
 
 // NetworkGatewayLocalBackend is the Local handoff state of one backend

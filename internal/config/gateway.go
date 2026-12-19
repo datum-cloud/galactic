@@ -162,10 +162,14 @@ const (
 	// namespace.
 	EnvGatewayNamespace = "GALACTIC_GATEWAY_NAMESPACE"
 
-	// EnvGatewayProjectVIPPrefixes lists, comma-separated, the prefixes the
-	// platform allocates load balancer addresses from. A NetworkService in a
-	// project namespace with a VIP address outside them is refused. Required
-	// with EnvGatewayProjectServices.
+	// EnvGatewayProjectVIPPrefixes lists, comma-separated, the prefixes this
+	// gateway's site allocates load balancer addresses from: its VIP pool,
+	// which it publishes in its NetworkGateway's status.vipPrefixes. Gateways
+	// at different sites in one cluster can have different pools. This
+	// gateway serves a NetworkService in a project namespace only when its
+	// pool holds every VIP address of the service, and the service is
+	// refused when no gateway's pool does. Required with
+	// EnvGatewayProjectServices.
 	EnvGatewayProjectVIPPrefixes = "GALACTIC_GATEWAY_PROJECT_VIP_PREFIXES"
 )
 

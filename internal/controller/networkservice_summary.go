@@ -397,7 +397,7 @@ func updateSummaryConditions(
 		if !current.DeletionTimestamp.IsZero() {
 			return nil
 		}
-		nodes, err := scope.servingGatewayNodeNames(ctx, c, current.Namespace)
+		nodes, err := scope.ruleGatewayNodeNames(ctx, c, current)
 		if err != nil {
 			return err
 		}

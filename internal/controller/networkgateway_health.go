@@ -5,15 +5,13 @@
 package controller
 
 import (
-	"context"
 	"errors"
-	"fmt"
 	"net/netip"
 	"reflect"
+	"slices"
 	"sort"
 	"time"
 
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
@@ -42,13 +40,14 @@ const (
 // backend lacks a current Healthy probe result.
 var errNoHealthyBackends = errors.New("no backend has a current Healthy probe result")
 
-// healthGate is whether one pass applies backend health, and why not.
+// healthGate is whether one pass applies backend health to a rule, and why
+// not.
 //
 // Health changes a rule's Maglev table, so a gateway applies it only while
-// every NetworkGateway in its namespace reports BackendHealthFiltering: every
-// gateway then reads the same decisions, and a gateway that does not apply
-// health, an older one included, turns it off for all of them instead of
-// building a different table.
+// every NetworkGateway serving the rule reports BackendHealthFiltering
+// (passHealthGates.gate): every gateway then reads the same decisions, and a
+// gateway that does not apply health, an older one included, turns it off
+// for all of them instead of building a different table.
 type healthGate struct {
 	// apply is set when this pass applies health.
 	apply bool
@@ -57,26 +56,76 @@ type healthGate struct {
 	why string
 }
 
-// passHealthGate returns this pass's healthGate for namespace.
-func (r *NetworkGatewayReconciler) passHealthGate(ctx context.Context, namespace string) (healthGate, error) {
+// passHealthGates is what one pass knows about backend health across the
+// namespace's gateways, from which each rule gets its healthGate (gate).
+type passHealthGates struct {
+	// off says why health is off on this node, when it is.
+	off string
+
+	// lacking holds the namespace's NetworkGateways that do not report
+	// BackendHealthFiltering.
+	lacking []bgpv1alpha1.NetworkGateway
+}
+
+// passHealth returns this pass's passHealthGates over gws, the
+// NetworkGateways in this node's namespace.
+func (r *NetworkGatewayReconciler) passHealth(gws []bgpv1alpha1.NetworkGateway) passHealthGates {
 	if !r.BackendHealth {
-		return healthGate{why: "backend health is off on gateway node " + r.NodeName}, nil
+		return passHealthGates{off: "backend health is off on gateway node " + r.NodeName}
 	}
-	list := &bgpv1alpha1.NetworkGatewayList{}
-	if err := r.List(ctx, list, client.InNamespace(namespace)); err != nil {
-		return healthGate{}, fmt.Errorf("list NetworkGateways in %s: %w", namespace, err)
-	}
-	var missing []string
-	for i := range list.Items {
-		if !list.Items[i].Status.BackendHealthFiltering {
-			missing = append(missing, list.Items[i].Spec.TargetRef.Name)
+	var p passHealthGates
+	for i := range gws {
+		if !gws[i].Status.BackendHealthFiltering {
+			p.lacking = append(p.lacking, gws[i])
 		}
+	}
+	return p
+}
+
+// gate returns rule's healthGate. Health applies to rule only while every
+// gateway serving it reports BackendHealthFiltering: for a project service,
+// every gateway whose VIP pool holds it (gatewayHolds); for any other, every
+// gateway in the namespace. A gateway at another site, whose pool cannot hold
+// rule, never builds a table for it, so it does not turn health off here.
+func (p passHealthGates) gate(scope ServiceScope, rule *bgpv1alpha1.NetworkService) healthGate {
+	if p.off != "" {
+		return healthGate{why: p.off}
+	}
+	pooled := scope.isPooledService(rule)
+	var missing []string
+	for i := range p.lacking {
+		if pooled && !gatewayHolds(&p.lacking[i], rule) {
+			continue
+		}
+		missing = append(missing, p.lacking[i].Spec.TargetRef.Name)
 	}
 	if len(missing) > 0 {
 		sort.Strings(missing)
-		return healthGate{why: "backend health is not applied by gateway nodes " + cappedList(missing)}, nil
+		return healthGate{why: "backend health is not applied by gateway nodes " + cappedList(missing)}
 	}
-	return healthGate{apply: true}, nil
+	return healthGate{apply: true}
+}
+
+// heldByOtherGateway reports whether a NetworkGateway among gws other than
+// this node's publishes a VIP pool that holds every VIP address of rule, a
+// project service. Such a gateway, at another site, serves the rule; this
+// node leaves it alone rather than report it not loaded.
+func (r *NetworkGatewayReconciler) heldByOtherGateway(
+	gws []bgpv1alpha1.NetworkGateway, rule *bgpv1alpha1.NetworkService,
+) bool {
+	for i := range gws {
+		if gws[i].Spec.TargetRef.Name == r.NodeName {
+			continue
+		}
+		pool, ok := publishedPool(&gws[i])
+		if !ok {
+			continue
+		}
+		if in, _ := poolHolds(pool, rule); in {
+			return true
+		}
+	}
+	return false
 }
 
 // unhealthy reports whether b's node reports b Unhealthy for rule's VIP vip:
@@ -134,14 +183,16 @@ type ruleHealth struct {
 }
 
 // gatewayHealthFilteringChanged passes NetworkGateway events that can change
-// whether every gateway in a namespace applies health: a create or delete, and
-// an update of BackendHealthFiltering.
+// what another gateway in the namespace builds: a create or delete, and an
+// update of BackendHealthFiltering, which decides whether health applies, or
+// of VIPPrefixes, which decides which gateways serve a project service.
 func gatewayHealthFilteringChanged() predicate.Predicate {
 	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			oldGW, okOld := e.ObjectOld.(*bgpv1alpha1.NetworkGateway)
 			newGW, okNew := e.ObjectNew.(*bgpv1alpha1.NetworkGateway)
-			return !okOld || !okNew || oldGW.Status.BackendHealthFiltering != newGW.Status.BackendHealthFiltering
+			return !okOld || !okNew || oldGW.Status.BackendHealthFiltering != newGW.Status.BackendHealthFiltering ||
+				!slices.Equal(oldGW.Status.VIPPrefixes, newGW.Status.VIPPrefixes)
 		},
 	}
 }

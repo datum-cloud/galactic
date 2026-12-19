@@ -174,8 +174,8 @@ backend's bindings. The message names the gateway and its reason.
   the binding is the current generated binding and that `attachmentUID` is
   the attachment holding the address.
 - **Gating.** Gateways leave the backend out of the Maglev table only while
-  backend health filtering applies, that is while every `NetworkGateway` in
-  the namespace reports `backendHealthFiltering`. Otherwise the backend stays
+  backend health filtering applies, that is while every `NetworkGateway`
+  serving the service reports `backendHealthFiltering`. Otherwise the backend stays
   in every table, and the flows the gateway on its node selects for it are
   dropped there (`local_unavailable`).
 - **Every backend unhealthy.** The [rules below](#every-backend-unhealthy)
@@ -228,17 +228,21 @@ leaves:
 
 ## Consistency
 
-The consistency domain is one namespace of one cluster: the gateway nodes
-whose `NetworkGateway`s live in the namespace of the service. Each cluster's
-gateways read only their own cluster's objects. A backend in another cluster
-is outside this design.
+The consistency domain is one service in one cluster: the gateway nodes
+serving it. For a service in the gateway namespace that is every gateway there.
+For a project service it is the gateways whose VIP pool holds its VIP
+addresses, so gateways at several sites in one cluster, each with its own pool,
+form one domain per site
+([Gateways at several sites](configuration.md#gateways-at-several-sites)).
+Each cluster's gateways read only their own cluster's objects. A backend in
+another cluster is outside this design.
 
 - **Decision version.** A gateway's input is the bindings' `status.health` as
   its informer cache holds them. Two gateways with the same cache contents
   build the same table.
 - **Disagreement window.** After a decision changes, gateways disagree until
   each has seen the write and finished a pass: normally the watch latency plus
-  one reconcile. The target is every gateway in the namespace serving the new
+  one reconcile. The target is every gateway serving the service using the new
   table within 5 seconds of the write, measured in the lab.
 - **Delayed watch, failed reconcile or partition.** A gateway that has not seen
   the write keeps its last table and converges when it does. There is no bound
@@ -258,10 +262,12 @@ A gateway that predates health checks would ignore `status.health` and keep
 an unhealthy backend that the other gateways drop. To prevent that, a gateway
 with `GALACTIC_GATEWAY_BACKEND_HEALTH` on reports
 `status.backendHealthFiltering: true` on its own `NetworkGateway`, and applies
-health only while every `NetworkGateway` in the namespace reports it. An older
-gateway never writes the field, and its status update removes it, so a single
-gateway that does not filter, whether not yet upgraded, rolled back or with the
-switch off, turns filtering off on all of them.
+health to a service only while every `NetworkGateway` serving it reports it. An
+older gateway never writes the field, and its status update removes it, so a
+single gateway that does not filter, whether not yet upgraded, rolled back or
+with the switch off, turns filtering off on every gateway serving the same
+services. A gateway at another site, whose VIP pool holds none of a project
+service's VIP addresses, does not turn it off for that service.
 
 The rule's status says when filtering is off for this reason
 (`HealthChecksNotApplied`).
@@ -288,11 +294,11 @@ Per backend, `status.health` on each `ServiceVIPBinding`, as above.
 Per rule, each gateway node's `<node>/Programmed` condition, which stays
 `True` while the rule is loaded, takes one of these reasons:
 
-| Reason                   | Meaning                                                                     |
-| ------------------------ | --------------------------------------------------------------------------- |
-| `BackendsUnhealthy`      | Loaded without the unhealthy backends; the message names them               |
-| `NoHealthyBackends`      | Every backend is unhealthy, so all of them are kept                         |
-| `HealthChecksNotApplied` | A gateway node in the namespace does not apply health, so none of them does |
+| Reason                   | Meaning                                                                        |
+| ------------------------ | ------------------------------------------------------------------------------ |
+| `BackendsUnhealthy`      | Loaded without the unhealthy backends; the message names them                  |
+| `NoHealthyBackends`      | Every backend is unhealthy, so all of them are kept                            |
+| `HealthChecksNotApplied` | A gateway node serving the service does not apply health, so none of them does |
 
 The rule-wide `BackendsReady` condition reports each of them as a backend
 problem, as it reports `BackendsUnresolved`.
