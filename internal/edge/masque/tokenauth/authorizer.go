@@ -122,6 +122,9 @@ type Authorizer struct {
 	prepare    time.Duration
 	spent      *workloadidentity.SpentTokenIDs
 	log        *slog.Logger
+	// beforeGrant, set only by tests, runs after a token is verified and
+	// before its grant is recorded: where a configuration can be replaced.
+	beforeGrant func()
 
 	mu       sync.Mutex
 	networks map[string]*network
@@ -455,6 +458,9 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 	claims, _ := cfg.IssuerClaimsDigest(decision.Issuer)
 	rules := slices.Sorted(slices.Values(decision.Rules))
 
+	if a.beforeGrant != nil {
+		a.beforeGrant()
+	}
 	// Logged once a.mu is released: this deferred call runs after the unlock
 	// deferred below.
 	var admitted masque.Grant
@@ -472,6 +478,12 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 	current, ok := a.networks[vpc]
 	if !ok || current.VPCUID != vpcUID {
 		return masque.Grant{}, retryable(fmt.Errorf("VPC %q changed during admission", vpc))
+	}
+	// A configuration replaced meanwhile may no longer admit the token, so the
+	// request retries rather than being admitted under settings no longer in
+	// force.
+	if current.cfg != cfg {
+		return masque.Grant{}, retryable(fmt.Errorf("the configuration of VPC %q changed during admission", vpc))
 	}
 	n = current
 	if n.lapsed(now, a.maxSkew) {

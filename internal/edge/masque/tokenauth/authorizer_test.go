@@ -1022,3 +1022,24 @@ func TestAnAdmissionIsLoggedWithItsRules(t *testing.T) {
 		t.Fatal("the log carries the token")
 	}
 }
+
+// A configuration replaced while a token is verified isn't the one the token
+// was verified against: the admission is asked to retry, never admitted under
+// settings no longer in force, and the retry is judged against the new ones.
+func TestAnAdmissionRetriesWhenItsConfigurationChangesMeanwhile(t *testing.T) {
+	f := newFixture(t)
+	f.setConfig(f.now, true, testRoute)
+	f.a.beforeGrant = func() {
+		f.a.beforeGrant = nil
+		f.setConfig(f.now, false, testRoute)
+	}
+	token := f.token("one")
+	_, err := f.a.Authorize(hostContext(), token, testVPC)
+	if _, retry := errors.AsType[*connectip.RetryAfterError](err); !retry ||
+		!strings.Contains(err.Error(), "configuration") {
+		t.Fatalf("Authorize as its issuer was removed: %v, want a retry because the configuration changed", err)
+	}
+	if _, err := f.a.Authorize(hostContext(), token, testVPC); !errors.Is(err, connectip.ErrUnauthenticated) {
+		t.Fatalf("Authorize again: %v, want refused under the configuration in force", err)
+	}
+}
