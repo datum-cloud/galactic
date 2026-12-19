@@ -422,17 +422,7 @@ func (r *NetworkGatewayReconciler) finalizeAddress(
 	if err != nil {
 		return err
 	}
-	nodes := map[string]bool{}
-	currentNodes := map[string]bool{}
-	for _, gw := range gateways {
-		nodes[gw.Spec.TargetRef.Name] = true
-		currentNodes[gw.Spec.TargetRef.Name] = true
-	}
-	for _, condition := range current.Status.Conditions {
-		if node, ok := gatewayNodeConditionNode(condition.Type); ok {
-			nodes[node] = true
-		}
-	}
+	nodes, currentNodes := r.addressWaitNodes(current, gateways)
 	if len(nodes) == 0 {
 		return nil
 	}
@@ -489,6 +479,34 @@ func (r *NetworkGatewayReconciler) finalizeAddress(
 	base := current.DeepCopy()
 	controllerutil.RemoveFinalizer(current, serviceAddressFinalizer)
 	return r.Patch(ctx, current, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+}
+
+// addressWaitNodes returns the gateway nodes whose withdrawal of address
+// finalizeAddress waits for, and the nodes of gateways that still exist. A
+// project address waits only for the gateways whose VIP pool holds it
+// (gatewayHolds): a gateway at another site never serves it, so never reports
+// on it. Any node that reported on it before counts too, through its
+// conditions.
+func (r *NetworkGatewayReconciler) addressWaitNodes(
+	address *bgpv1alpha1.NetworkServiceAddress, gateways []bgpv1alpha1.NetworkGateway,
+) (nodes, currentNodes map[string]bool) {
+	nodes, currentNodes = map[string]bool{}, map[string]bool{}
+	probe := addressPoolRule(address)
+	pooled := r.Scope.isPooledService(probe)
+	for i := range gateways {
+		gw := &gateways[i]
+		currentNodes[gw.Spec.TargetRef.Name] = true
+		if pooled && !gatewayHolds(gw, probe) {
+			continue
+		}
+		nodes[gw.Spec.TargetRef.Name] = true
+	}
+	for _, condition := range address.Status.Conditions {
+		if node, ok := gatewayNodeConditionNode(condition.Type); ok {
+			nodes[node] = true
+		}
+	}
+	return nodes, currentNodes
 }
 
 func groupedRuleWithdrawn(rule *bgpv1alpha1.NetworkService, nodes []string) bool {
@@ -907,11 +925,7 @@ func (r *NetworkGatewayReconciler) addressInScope(
 	if !r.Scope.ProjectServices {
 		return false, nil
 	}
-	rule := &bgpv1alpha1.NetworkService{ObjectMeta: metav1.ObjectMeta{Namespace: address.Namespace},
-		Spec: bgpv1alpha1.NetworkServiceSpec{
-			VPCRef:       address.Spec.VPCRef,
-			VIPAddresses: []string{address.Spec.VIPAddress},
-		}}
+	rule := addressPoolRule(address)
 	if allowed, _ := r.Scope.vipsInPool(rule); !allowed {
 		return false, nil
 	}
@@ -947,6 +961,17 @@ func projectAddressUnclaimed(ctx context.Context, reader client.Reader, namespac
 		}
 	}
 	return true, nil
+}
+
+// addressPoolRule returns a NetworkService standing in for address in the
+// pool and ownership checks a project service gets: its namespace, VPC and
+// VIP address.
+func addressPoolRule(address *bgpv1alpha1.NetworkServiceAddress) *bgpv1alpha1.NetworkService {
+	return &bgpv1alpha1.NetworkService{ObjectMeta: metav1.ObjectMeta{Namespace: address.Namespace},
+		Spec: bgpv1alpha1.NetworkServiceSpec{
+			VPCRef:       address.Spec.VPCRef,
+			VIPAddresses: []string{address.Spec.VIPAddress},
+		}}
 }
 
 func hasAddressNodeHistory(address *bgpv1alpha1.NetworkServiceAddress, node string) bool {

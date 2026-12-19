@@ -122,8 +122,8 @@ type NetworkGatewayReconciler struct {
 
 	// BackendHealth leaves a backend its node reports Unhealthy out of a rule
 	// with a healthCheck (config.EnvGatewayBackendHealth), while every
-	// NetworkGateway in the namespace reports BackendHealthFiltering, which
-	// this node then reports too; see passHealthGate.
+	// NetworkGateway serving the rule reports BackendHealthFiltering, which
+	// this node then reports too; see passHealthGates.gate.
 	BackendHealth bool
 
 	// LocalDelivery reports whether this node's datapath delivers a flow
@@ -803,7 +803,9 @@ func (r *NetworkGatewayReconciler) passBindings(
 // advertisements for it, so a tenant rule that loses its acceptance stops
 // drawing traffic here. It reads the namespace's
 // generated bindings once, while IPv4VIPs or BackendHealth is on
-// (passBindings), and whether health applies (passHealthGate). It returns how
+// (passBindings), and whether health applies to each rule (passHealth). A
+// project rule only another gateway's VIP pool holds (heldByOtherGateway)
+// gets an unaccepted outcome, as nothing is loaded for it here. It returns how
 // long until a held rule's drain delay ends, or zero.
 func (r *NetworkGatewayReconciler) gatherRules(
 	ctx context.Context, namespace string, rules, allRules []bgpv1alpha1.NetworkService,
@@ -816,10 +818,15 @@ func (r *NetworkGatewayReconciler) gatherRules(
 	if err != nil {
 		return desired, nil, 0, err
 	}
-	health, err := r.passHealthGate(ctx, namespace)
-	if err != nil {
-		return desired, nil, 0, err
+	// The namespace's NetworkGateways matter only to the health gate and to
+	// project services' pools, so they are listed only when one is on.
+	gws := &bgpv1alpha1.NetworkGatewayList{}
+	if r.BackendHealth || r.Scope.ProjectServices {
+		if err := r.List(ctx, gws, client.InNamespace(namespace)); err != nil {
+			return desired, nil, 0, fmt.Errorf("list NetworkGateways in %s: %w", namespace, err)
+		}
 	}
+	health := r.passHealth(gws.Items)
 
 	// Every accepted, non-deleting rule gets an outcome, including one that
 	// failed to build: the engine drops it from the datapath, so the outcome
@@ -853,7 +860,7 @@ func (r *NetworkGatewayReconciler) gatherRules(
 			// tracker keeps it for ruleDrainDelay so the withdrawal can reach
 			// every peer before the datapath drops it.
 			o, draining, err := r.drainingOutcome(ctx, namespace, rule, byVPC[rule.Spec.VPCRef], listeners, sidIndex, owners,
-				bindings, health)
+				bindings, health.gate(r.Scope, rule))
 			if err != nil {
 				return desired, nil, 0, err
 			}
@@ -873,6 +880,13 @@ func (r *NetworkGatewayReconciler) gatherRules(
 		}
 		if ruleIsTenant(rule, namespace) {
 			if ok, vip := r.Scope.vipsInPool(rule); !ok {
+				if r.heldByOtherGateway(gws.Items, rule) {
+					// Another site's gateway owns this VIP pool and serves the
+					// rule. This node neither loads it nor reports on it, and
+					// withdraws whatever it advertised or wrote for it before.
+					outcomes = append(outcomes, ruleOutcome{rule: rule, unaccepted: true})
+					continue
+				}
 				err := fmt.Errorf("%w: %s", errVIPOutsidePool, vip)
 				outcomes = append(outcomes, ruleOutcome{rule: rule, buildErr: err, ipv4: ipv4Off})
 				continue
@@ -886,7 +900,7 @@ func (r *NetworkGatewayReconciler) gatherRules(
 		}
 
 		dr, unresolved, ipv4, rh, err := buildDesiredRule(rule, byVPC[rule.Spec.VPCRef], listeners, sidIndex, owners,
-			r.IPv4VIPs, bindings, health, namespace)
+			r.IPv4VIPs, bindings, health.gate(r.Scope, rule), namespace)
 		if err != nil {
 			logger.Error(err, "build desired rule; skipping", "networkRule", rule.Name)
 			outcomes = append(outcomes, ruleOutcome{rule: rule, buildErr: err, ipv4: ipv4})
@@ -979,9 +993,10 @@ type ruleOutcome struct {
 	// withdrawn. Nothing is advertised or written to its status.
 	draining bool
 
-	// unaccepted marks a rule that is not accepted: nothing is loaded for
-	// it, this node's advertisements for it are withdrawn, and nothing is
-	// written to its status.
+	// unaccepted marks a rule that is not accepted, or a project rule only
+	// another gateway's VIP pool holds: nothing is loaded for it, this
+	// node's advertisements for it are withdrawn, and this node's own
+	// conditions are removed from its status.
 	unaccepted bool
 }
 
@@ -1546,14 +1561,17 @@ func clearNodeRuleConditions(ctx context.Context, c client.Client, scope Service
 	if err != nil {
 		return fmt.Errorf("list NetworkServices to clear node %s conditions: %w", node, err)
 	}
-	nodes, err := gatewayNodeNames(ctx, c, namespace)
-	if err != nil {
+	gws := &bgpv1alpha1.NetworkGatewayList{}
+	if err := c.List(ctx, gws, client.InNamespace(namespace)); err != nil {
 		return fmt.Errorf("list gateway nodes to clear node %s conditions: %w", node, err)
+	}
+	nodesFor := func(rule *bgpv1alpha1.NetworkService) ([]string, error) {
+		return scope.ruleNodeNames(gws.Items, rule), nil
 	}
 	var errs []error
 	for i := range rules {
 		key := client.ObjectKeyFromObject(&rules[i])
-		if err := clearNodeConditions(ctx, c, key, node, nodes); err != nil {
+		if err := clearNodeConditions(ctx, c, key, node, nodesFor); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -1562,23 +1580,28 @@ func clearNodeRuleConditions(ctx context.Context, c client.Client, scope Service
 
 // clearRuleNodeConditions removes node's Programmed, Advertised and IPv4Served
 // conditions from the rule known by key, which node no longer serves, and
-// recomputes its summary conditions over the gateway nodes serving it.
+// recomputes its summary conditions over the gateway nodes serving it
+// (ServiceScope.ruleGatewayNodeNames).
 func clearRuleNodeConditions(
 	ctx context.Context, c client.Client, scope ServiceScope, key client.ObjectKey, node string,
 ) error {
-	nodes, err := scope.servingGatewayNodeNames(ctx, c, key.Namespace)
-	if err != nil {
-		return fmt.Errorf("list gateway nodes to clear node %s conditions: %w", node, err)
-	}
-	return clearNodeConditions(ctx, c, key, node, nodes)
+	return clearNodeConditions(ctx, c, key, node, func(rule *bgpv1alpha1.NetworkService) ([]string, error) {
+		nodes, err := scope.ruleGatewayNodeNames(ctx, c, rule)
+		if err != nil {
+			return nil, fmt.Errorf("list gateway nodes to clear node %s conditions: %w", node, err)
+		}
+		return nodes, nil
+	})
 }
 
 // clearNodeConditions removes node's Programmed, Advertised and IPv4Served
 // conditions from the rule known by key and recomputes its summary conditions
-// over nodes in the same write. A write retries on conflict against a fresh
-// read, and a rule deleted mid-pass counts as cleared.
+// over the nodes nodesFor returns for it, in the same write. A write retries
+// on conflict against a fresh read, and a rule deleted mid-pass counts as
+// cleared.
 func clearNodeConditions(
-	ctx context.Context, c client.Client, key client.ObjectKey, node string, nodes []string,
+	ctx context.Context, c client.Client, key client.ObjectKey, node string,
+	nodesFor func(*bgpv1alpha1.NetworkService) ([]string, error),
 ) error {
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		current := &bgpv1alpha1.NetworkService{}
@@ -1592,6 +1615,10 @@ func clearNodeConditions(
 			return nil
 		}
 		if current.DeletionTimestamp.IsZero() {
+			nodes, err := nodesFor(current)
+			if err != nil {
+				return err
+			}
 			applySummaryConditions(current, nodes)
 		}
 		return c.Status().Update(ctx, current)
@@ -2385,11 +2412,12 @@ func (r *NetworkGatewayReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(edgeListenerBackendsChanged()),
 		)
 	}
-	if r.BackendHealth {
-		// Health applies only while every NetworkGateway in the namespace
-		// reports BackendHealthFiltering, so a gateway appearing, going, or
-		// changing that report re-queues every gateway in the namespace, not
-		// only its own node's.
+	if r.BackendHealth || r.Scope.ProjectServices {
+		// Health applies only while every NetworkGateway serving a rule
+		// reports BackendHealthFiltering, and a project rule is served only
+		// by the gateways whose published VIP pool holds it, so a gateway
+		// appearing, going, or changing either report re-queues every
+		// gateway in the namespace, not only its own node's.
 		b = b.Watches(&bgpv1alpha1.NetworkGateway{}, handler.EnqueueRequestsFromMapFunc(
 			func(ctx context.Context, obj client.Object) []ctrlreconcile.Request {
 				return broadcastToGatewayRequests(ctx, r.Client, obj.GetNamespace(), "NetworkGateway", obj.GetName())

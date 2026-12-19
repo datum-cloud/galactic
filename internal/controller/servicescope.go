@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -54,9 +55,13 @@ type ServiceScope struct {
 	// ProjectServices.
 	GatewayNamespace string
 
-	// VIPPrefixes are the prefixes the platform allocates load balancer
-	// addresses from. A project service with a VIP address outside them is
-	// refused (reasonVIPOutsidePool).
+	// VIPPrefixes are the prefixes this gateway allocates project service
+	// VIP addresses from: its own pool, which it publishes in its
+	// NetworkGateway's status.vipPrefixes. Gateways at different sites in one
+	// cluster can own different pools. A project service is refused
+	// (reasonVIPOutsidePool) only when neither this pool nor any pool another
+	// gateway publishes holds every VIP address it has, and this gateway
+	// loads it only when this pool does (gatewayPools).
 	VIPPrefixes []netip.Prefix
 }
 
@@ -75,6 +80,12 @@ func (s ServiceScope) isProjectService(rule *bgpv1alpha1.NetworkService) bool {
 // vipsInPool reports whether every VIP address of rule falls in one of
 // s.VIPPrefixes, and names the first that does not.
 func (s ServiceScope) vipsInPool(rule *bgpv1alpha1.NetworkService) (bool, string) {
+	return poolHolds(s.VIPPrefixes, rule)
+}
+
+// poolHolds reports whether every VIP address of rule falls in one of
+// prefixes, and names the first that does not.
+func poolHolds(prefixes []netip.Prefix, rule *bgpv1alpha1.NetworkService) (bool, string) {
 	for _, v := range rule.Spec.VIPAddresses {
 		addr, err := netip.ParseAddr(v)
 		if err != nil {
@@ -82,7 +93,7 @@ func (s ServiceScope) vipsInPool(rule *bgpv1alpha1.NetworkService) (bool, string
 		}
 		addr = addr.Unmap()
 		in := false
-		for _, p := range s.VIPPrefixes {
+		for _, p := range prefixes {
 			if p.Contains(addr) {
 				in = true
 				break
@@ -93,6 +104,115 @@ func (s ServiceScope) vipsInPool(rule *bgpv1alpha1.NetworkService) (bool, string
 		}
 	}
 	return true, ""
+}
+
+// publishedPool returns the VIP pool gw publishes in status.vipPrefixes, and
+// false when it publishes none: an older gateway, one that has not written
+// its status yet, or one not serving project services. An entry that does
+// not parse is skipped.
+func publishedPool(gw *bgpv1alpha1.NetworkGateway) ([]netip.Prefix, bool) {
+	if len(gw.Status.VIPPrefixes) == 0 {
+		return nil, false
+	}
+	pool := make([]netip.Prefix, 0, len(gw.Status.VIPPrefixes))
+	for _, raw := range gw.Status.VIPPrefixes {
+		if p, err := netip.ParsePrefix(raw); err == nil {
+			pool = append(pool, p.Masked())
+		}
+	}
+	return pool, true
+}
+
+// publishPool returns prefixes as status.vipPrefixes lists them.
+func publishPool(prefixes []netip.Prefix) []string {
+	if len(prefixes) == 0 {
+		return nil
+	}
+	out := make([]string, len(prefixes))
+	for i, p := range prefixes {
+		out[i] = p.String()
+	}
+	return out
+}
+
+// gatewayHolds reports whether gw serves rule, a project service, by its
+// pool: every VIP address of rule falls in the pool gw publishes. A gateway
+// that publishes no pool holds every service.
+func gatewayHolds(gw *bgpv1alpha1.NetworkGateway, rule *bgpv1alpha1.NetworkService) bool {
+	pool, ok := publishedPool(gw)
+	if !ok {
+		return true
+	}
+	in, _ := poolHolds(pool, rule)
+	return in
+}
+
+// poolAccepts reports whether some gateway's pool holds every VIP address of
+// rule, a project service, and names the first VIP address outside them all
+// when none does. The pools are s.VIPPrefixes, this gateway's own, and the
+// pool each of gws publishes. A gateway that publishes no pool adds none
+// here: counting it as holding everything would accept a VIP its own process
+// refuses, and gateways would again write conflicting Accepted values.
+func (s ServiceScope) poolAccepts(gws []bgpv1alpha1.NetworkGateway, rule *bgpv1alpha1.NetworkService) (bool, string) {
+	ok, vip := s.vipsInPool(rule)
+	if ok {
+		return true, ""
+	}
+	union := slices.Clone(s.VIPPrefixes)
+	for i := range gws {
+		pool, published := publishedPool(&gws[i])
+		if !published {
+			continue
+		}
+		if in, _ := poolHolds(pool, rule); in {
+			return true, ""
+		}
+		union = append(union, pool...)
+	}
+	if in, outside := poolHolds(union, rule); !in {
+		return false, outside
+	}
+	// Every VIP address falls in some pool, but no single gateway holds
+	// them all, so none can load the service. Name the first this gateway
+	// does not hold.
+	return false, vip
+}
+
+// isPooledService reports whether rule is a project service whose gateways
+// are chosen by pool (gatewayHolds): one in a project namespace while
+// project services are on.
+func (s ServiceScope) isPooledService(rule *bgpv1alpha1.NetworkService) bool {
+	return s.ProjectServices && s.isProjectService(rule)
+}
+
+// ruleGatewayNodeNames returns the target node of every NetworkGateway that
+// serves rule: for a project service, every one serving its namespace whose
+// pool holds its VIP addresses (gatewayHolds); for any other, every one
+// serving its namespace (servingGateways). Summary conditions count only
+// these nodes, so a gateway at a site that cannot carry the VIP neither
+// reports on it nor holds it back.
+func (s ServiceScope) ruleGatewayNodeNames(
+	ctx context.Context, c client.Reader, rule *bgpv1alpha1.NetworkService,
+) ([]string, error) {
+	gws, err := s.servingGateways(ctx, c, rule.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	return s.ruleNodeNames(gws, rule), nil
+}
+
+// ruleNodeNames returns the target node of each of gws, the NetworkGateways
+// serving rule's namespace, that serves rule (ruleGatewayNodeNames).
+func (s ServiceScope) ruleNodeNames(gws []bgpv1alpha1.NetworkGateway, rule *bgpv1alpha1.NetworkService) []string {
+	pooled := s.isPooledService(rule)
+	names := make([]string, 0, len(gws))
+	for i := range gws {
+		if pooled && !gatewayHolds(&gws[i], rule) {
+			continue
+		}
+		names = append(names, gws[i].Spec.TargetRef.Name)
+	}
+	return names
 }
 
 // networkRuleNamespaceLabel is set, beside networkRuleLabel, on every object

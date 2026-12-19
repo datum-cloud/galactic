@@ -173,8 +173,8 @@ func (r *NetworkServiceReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 // the namespace decides who else may write it.
 //
 // A rule in a tenant namespace, one holding no NetworkGateway, is checked
-// here instead. It is accepted only when every VIP address falls in
-// Scope.VIPPrefixes (VIPOutsidePool when one does not), a VPC in its own
+// here instead. It is accepted only when one gateway's VIP pool holds every
+// VIP address (VIPOutsidePool when none does, see poolAccepts), a VPC in its own
 // namespace carries its vpcRef (OwnershipVerified, or OwnershipDenied when
 // none does) and no
 // other rule already serves one of its VIP addresses on its protocol and port
@@ -208,11 +208,11 @@ func (r *NetworkServiceReconciler) acceptedCondition(
 	ctx context.Context, rule *bgpv1alpha1.NetworkService, gwNamespace string,
 ) (metav1.Condition, error) {
 	cond := metav1.Condition{Type: bgpv1alpha1.ConditionTypeAccepted, Status: metav1.ConditionFalse}
-	nodes, err := r.Scope.servingGatewayNodeNames(ctx, r.Client, rule.Namespace)
+	gws, err := r.Scope.servingGateways(ctx, r.Client, rule.Namespace)
 	if err != nil {
 		return cond, err
 	}
-	if len(nodes) == 0 {
+	if len(gws) == 0 {
 		// No gateway nodes registered for this PoP yet. Surfaced on the
 		// Accepted condition rather than silently skipped. The NetworkGateway
 		// watch re-queues this rule as soon as a node registers, so it is not
@@ -228,7 +228,10 @@ func (r *NetworkServiceReconciler) acceptedCondition(
 		return cond, nil
 	}
 
-	if ok, vip := r.Scope.vipsInPool(rule); !ok {
+	// Every gateway computes the same answer from the pools the gateways
+	// publish, whichever pool its own process has, so gateways at sites
+	// with different pools never overwrite each other's Accepted.
+	if ok, vip := r.Scope.poolAccepts(gws, rule); !ok {
 		cond.Reason = reasonVIPOutsidePool
 		cond.Message = fmt.Sprintf("VIP address %q is outside the load balancer prefixes this location allocates", vip)
 		return cond, nil

@@ -178,11 +178,13 @@ unloads them, and leaves IPv6 untouched. See
 `GALACTIC_GATEWAY_BACKEND_HEALTH=true` lets this node take a backend its node
 reports `Unhealthy` out of a `NetworkService`'s Maglev table. A probe result
 applies only to a service with `spec.healthCheck`; a `LocalHandoffNotReady`
-decision applies to every service. Either applies only while every
-`NetworkGateway` in the namespace reports `status.backendHealthFiltering: true`, which each node
+decision applies to every service. Either applies to a service only while every
+`NetworkGateway` serving it reports `status.backendHealthFiltering: true`, which each node
 sets when the switch is on. A single node without it, not yet upgraded, rolled
-back or with the switch off, turns health off on every node, so they keep
-building the same table. Health is read from `ServiceVIPBinding`s, so the
+back or with the switch off, turns health off for that service on every node,
+so they keep building the same table. A gateway serves every service in the
+gateway namespace, and a project service only when its VIP pool holds the
+service's VIP addresses ([Gateways at several sites](#gateways-at-several-sites)). Health is read from `ServiceVIPBinding`s, so the
 switch needs the same `servicevipbindings` access, and the same startup check,
 as IPv4 VIPs above: without the access the node runs with the switch off and
 logs why. See [Backend health checks](backend-health.md).
@@ -288,8 +290,9 @@ listener on this role). See
 | ------------------------------- | -------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `spec.targetRef.name`           | Yes      | `string` | Kubernetes node name this gateway engine executes on.                                                                                                                                                                                                                                                                                                           |
 | `status.conditions`             | —        | —        | `Ready` condition, reason `EngineHealthy` (converged and fully advertised), `AdvertisementFailed` (converged but couldn't publish one or more rule routes), `DatapathDisabled`, `IPv4ForwardingFailed` (an IPv4 VIP is due to load but the node's IPv4 forwarding could not be turned on, so IPv4 VIPs are left out and IPv6 is served), or `Terminating`.      |
-| `status.backendHealthFiltering` | —        | `bool`   | `true` while this node can take `Unhealthy` backends out of a rule's Maglev table (`GALACTIC_GATEWAY_BACKEND_HEALTH`). Health applies only while every `NetworkGateway` in the namespace reports it.                                                                                                                                                            |
+| `status.backendHealthFiltering` | —        | `bool`   | `true` while this node can take `Unhealthy` backends out of a rule's Maglev table (`GALACTIC_GATEWAY_BACKEND_HEALTH`). Health applies to a service only while every `NetworkGateway` serving it reports it.                                                                                                                                                     |
 | `status.localBackends`          | —        | `list`   | Set only with `GALACTIC_GATEWAY_WORKER_SOCKET`. One entry per backend VPCAttachment on this node: `attachmentUID`, `ready`, and `reason` (`Ready`, `WorkerUnavailable` while the gateway has no Worker session, `PublicUplinkMissing` while this node's `public_uplink_table` has no next hop, or Worker's reason for the first destination that is not ready). |
+| `status.vipPrefixes`            | —        | `list`   | Set only with `GALACTIC_GATEWAY_PROJECT_SERVICES`: this node's `GALACTIC_GATEWAY_PROJECT_VIP_PREFIXES`. Decides which project services this gateway serves; see [Gateways at several sites](#gateways-at-several-sites).                                                                                                                                        |
 | `LocalHandoff` condition        | —        | —        | Set only with `GALACTIC_GATEWAY_WORKER_SOCKET`. `True` with `Ready` or `NoLocalBackends`; `False` with `LocalHandoffNotReady`, or `WorkerUnavailable` when that is the first not-ready backend's reason. The message names the backends that are not ready.                                                                                                     |
 | `PublicPath` condition          | —        | —        | `True` with `Covered` while the public path covers both VIP families; `False` with `FamilyWithdrawn` while a family is withdrawn from BGP on this node, with the reason in the message. See [Health and failures](architecture.md#health-and-failures).                                                                                                         |
 
@@ -602,7 +605,9 @@ runs none of these controllers, so
 `status.vpc` and `status.node` in by hand.
 
 Every accepted, non-deleting `NetworkService` in the namespace is served by
-**every** `NetworkGateway` node identically — there is no
+**every** `NetworkGateway` node identically, except that a project service is
+served only by the nodes whose VIP pool holds its VIP addresses
+([Gateways at several sites](#gateways-at-several-sites)). There is no
 `status.primaryNode`/placement field to set, and no per-node subset to
 target. `galactic-gateway` resolves each backend to the SRv6 uSID of the
 node its attachment reports, through that node's
@@ -643,7 +648,9 @@ them:
   namespace is ignored, so it neither serves anything nor makes its
   namespace's services trusted.
 - `GALACTIC_GATEWAY_PROJECT_VIP_PREFIXES` lists, comma-separated, the prefixes
-  the platform allocates load balancer addresses from.
+  this gateway's site allocates load balancer addresses from: its VIP pool.
+  Gateways at different sites in one cluster can have different pools; see
+  [Gateways at several sites](#gateways-at-several-sites).
 
 With the switch on, the gateway's role also needs `watch` on `vpcs`. A watch
 the role denies stops the gateway at startup. With the switch off, a gateway
@@ -663,7 +670,7 @@ check it themselves:
 
 | Check                                                                                                                                       | Outcome when it fails                               |
 | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
-| Every VIP address falls in `GALACTIC_GATEWAY_PROJECT_VIP_PREFIXES`                                                                          | `Accepted=False`, reason `VIPOutsidePool`           |
+| One gateway's VIP pool holds every VIP address ([Gateways at several sites](#gateways-at-several-sites))                                    | `Accepted=False`, reason `VIPOutsidePool`           |
 | A `VPC` in the service's namespace has `status.vpc` equal to `vpcRef`                                                                       | `Accepted=False`, reason `OwnershipDenied`          |
 | No other service serves one of its VIP addresses on its protocol and port (a service in the gateway namespace always wins, then the oldest) | `Accepted=False`, reason `VIPClaimed`               |
 | Its backends are `VPCAttachment`s in its own namespace                                                                                      | Attachments elsewhere are never selected or claimed |
@@ -676,6 +683,47 @@ namespaces: the service's finalizer and each gateway's sweep remove its
 advertisements, and each backend node removes its bindings. A service deleted
 when no `NetworkGateway` is left to serve it is torn down by any running
 gateway process, so its namespace does not stay `Terminating`.
+
+#### Gateways at several sites
+
+One cluster can run gateways at several physical sites, each announcing only
+its own load balancer prefixes. Give each site's gateways that site's prefixes
+in `GALACTIC_GATEWAY_PROJECT_VIP_PREFIXES`. Each gateway publishes its pool in
+its `NetworkGateway`'s `status.vipPrefixes`, and every gateway reads the others'
+pools from there:
+
+- A project service is accepted when one gateway's pool holds every one of its
+  VIP addresses. Every gateway computes this from the same published pools, so
+  gateways with different pools write the same `Accepted`. A service whose VIP
+  addresses span two pools is refused with `VIPOutsidePool`, since no single
+  gateway can serve it.
+- Only the gateways whose pool holds the service load it, advertise it and
+  write its per-node `Programmed`, `Advertised` and `IPv4Served` conditions.
+  The others leave it alone.
+- The service's summary `Programmed` and `Ready` count only those gateways.
+- Backend health applies to the service while those gateways report
+  `backendHealthFiltering`. A gateway at another site does not turn it off.
+
+A gateway that publishes no pool counts as holding every VIP address, which is
+how every gateway behaved before pools were published. When every gateway has
+the same pool, nothing changes. Different pools work only once every gateway
+runs a version that publishes its pool. Until then an older gateway still
+refuses every VIP outside its own pool, and its `Accepted` writes conflict with
+the others'.
+
+A new gateway at a site with its own pool publishes it on its first status
+write. Until then the other gateways do not know its pool, so a service only
+that pool holds reads `Accepted=False` with `VIPOutsidePool` for that one pass.
+A `NetworkGateway` left behind for a removed node keeps its published pool, and
+services in that pool stay accepted with no gateway to load them. Delete the
+`NetworkGateway` when you remove its node.
+
+Deleting a shared address (`NetworkServiceAddress`) in a project namespace
+waits for the gateways whose pool holds its VIP to stop serving it, and for any
+other gateway that reported on it before.
+
+Services in the gateway namespace are not affected by pools: every gateway
+serves them.
 
 ### `ServiceVIPBinding` — the backend-side half, generated by `galactic-router`
 

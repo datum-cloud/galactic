@@ -162,10 +162,14 @@ const (
 	// namespace.
 	EnvGatewayNamespace = "GALACTIC_GATEWAY_NAMESPACE"
 
-	// EnvGatewayProjectVIPPrefixes lists, comma-separated, the prefixes the
-	// platform allocates load balancer addresses from. A NetworkService in a
-	// project namespace with a VIP address outside them is refused. Required
-	// with EnvGatewayProjectServices.
+	// EnvGatewayProjectVIPPrefixes lists, comma-separated, the prefixes this
+	// gateway's site allocates load balancer addresses from: its VIP pool,
+	// which it publishes in its NetworkGateway's status.vipPrefixes. Gateways
+	// at different sites in one cluster can have different pools. This
+	// gateway serves a NetworkService in a project namespace only when its
+	// pool holds every VIP address of the service, and the service is
+	// refused when no gateway's pool does. Required with
+	// EnvGatewayProjectServices.
 	EnvGatewayProjectVIPPrefixes = "GALACTIC_GATEWAY_PROJECT_VIP_PREFIXES"
 )
 
@@ -480,5 +484,15 @@ func (c *GatewayConfig) validateProjectServices() error {
 	if len(c.ProjectVIPPrefixes) == 0 {
 		return fmt.Errorf("%s is required with %s", EnvGatewayProjectVIPPrefixes, EnvGatewayProjectServices)
 	}
+	if len(c.ProjectVIPPrefixes) > MaxGatewayProjectVIPPrefixes {
+		return fmt.Errorf("%s lists %d prefixes, more than the %d a NetworkGateway's status.vipPrefixes holds",
+			EnvGatewayProjectVIPPrefixes, len(c.ProjectVIPPrefixes), MaxGatewayProjectVIPPrefixes)
+	}
 	return nil
 }
+
+// MaxGatewayProjectVIPPrefixes is the most prefixes EnvGatewayProjectVIPPrefixes
+// may list: the gateway publishes them in its NetworkGateway's
+// status.vipPrefixes, which holds at most this many, and a longer list would
+// fail every status write.
+const MaxGatewayProjectVIPPrefixes = 16

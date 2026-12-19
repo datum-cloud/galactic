@@ -5,6 +5,7 @@
 package config
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -369,6 +370,31 @@ func TestGatewayConfigProjectServices(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestGatewayConfigProjectVIPPrefixesLimit: the pool fits the
+// NetworkGateway status field it is published in.
+func TestGatewayConfigProjectVIPPrefixesLimit(t *testing.T) {
+	t.Setenv(EnvGatewayNodeName, testGatewayNodeName)
+	t.Setenv(EnvGatewayDatapathEnabled, "false")
+	t.Setenv(EnvGatewayProjectServices, "true")
+	t.Setenv(EnvGatewayNamespace, DefaultNamespace)
+	prefixes := func(n int) string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("2001:db8:%x::/48", i+1)
+		}
+		return strings.Join(out, ",")
+	}
+
+	t.Setenv(EnvGatewayProjectVIPPrefixes, prefixes(MaxGatewayProjectVIPPrefixes))
+	if err := NewGatewayConfig().Validate(); err != nil {
+		t.Fatalf("Validate with %d prefixes: %v", MaxGatewayProjectVIPPrefixes, err)
+	}
+	t.Setenv(EnvGatewayProjectVIPPrefixes, prefixes(MaxGatewayProjectVIPPrefixes+1))
+	if err := NewGatewayConfig().Validate(); err == nil || !strings.Contains(err.Error(), "more than the 16") {
+		t.Fatalf("Validate with %d prefixes = %v, want an error naming the limit", MaxGatewayProjectVIPPrefixes+1, err)
 	}
 }
 
