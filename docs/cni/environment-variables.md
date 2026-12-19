@@ -413,6 +413,19 @@ way for a drain to preserve sessions. Pins are per compute node, at most
 **Type:** duration (zero, or at least `1s`) · **Default:** `2h4m`, the egress
 shard's established-TCP idle timeout
 
+## `GALACTIC_CNI_EGRESS_PREFER_LOCAL`
+
+Whether hashed mode sends every new tenant address of a VPC with a ready local
+NAT shard to that shard, instead of giving it one Maglev share. Applies only
+to VPCs with an `egress_local_shard` row. While the local shard is draining,
+not ready, a held NAT64 standby or not a member of the class's group, those
+tenants hash across the remote shards; a live pin still wins. See
+[Preferring the local shard](../nat/active-active.md#preferring-the-local-shard).
+Read by `galactic-cni run` only.
+
+**Type:** boolean (`true` or `false`, as Go's `strconv.ParseBool` reads it) ·
+**Default:** `false`
+
 ## `GALACTIC_CNI_EGRESS_POOL_MIN_ACTIVE`
 
 The fewest active egress shards the cluster should have. Exported as

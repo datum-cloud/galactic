@@ -183,6 +183,13 @@ const (
 	// DefaultEgressPinIdle, is the egress shard's longest idle timeout.
 	EnvCNIEgressPinIdle = "GALACTIC_CNI_EGRESS_PIN_IDLE"
 
+	// EnvCNIEgressPreferLocal, when true, makes hashed mode send every new
+	// tenant address of a VPC with a local NAT shard to that shard while it is
+	// alive and not draining, instead of giving it one Maglev share. Otherwise
+	// the VPC's tenants hash across the remote shards. A live pin still wins.
+	// Accepts strconv.ParseBool values; default false.
+	EnvCNIEgressPreferLocal = "GALACTIC_CNI_EGRESS_PREFER_LOCAL"
+
 	// EnvCNIEgressPoolMinActive is the fewest active egress shards the cluster
 	// is expected to have. It is exported as a metric for the pool alert to
 	// compare against, and does not change forwarding. A NAT64 standby held
@@ -284,6 +291,8 @@ type EgressGroupConfig struct {
 	Mode    EgressMode
 	Hash    string
 	PinIdle time.Duration
+	// PreferLocal is EnvCNIEgressPreferLocal.
+	PreferLocal bool
 	// MinActive is EnvCNIEgressPoolMinActive.
 	MinActive int
 }
@@ -324,6 +333,14 @@ func ParseEgressGroupConfig(getenv func(string) string) (EgressGroupConfig, erro
 			errs = append(errs, fmt.Errorf("%s=%q: want 0 or at least 1s", EnvCNIEgressPinIdle, raw))
 		default:
 			cfg.PinIdle = idle
+		}
+	}
+	if raw := strings.TrimSpace(getenv(EnvCNIEgressPreferLocal)); raw != "" {
+		on, err := strconv.ParseBool(raw)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s=%q: want true or false", EnvCNIEgressPreferLocal, raw))
+		} else {
+			cfg.PreferLocal = on
 		}
 	}
 	if raw := strings.TrimSpace(getenv(EnvCNIEgressPoolMinActive)); raw != "" {

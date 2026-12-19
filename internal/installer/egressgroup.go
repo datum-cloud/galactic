@@ -204,7 +204,9 @@ func (g *egressGroup) run(ctx context.Context) {
 
 // policy is the group policy cfg asks for, for class.
 func (g *egressGroup) policy(class egressroutemap.TranslationClass, ineligible int) egressroutemap.GroupPolicy {
-	policy := egressroutemap.GroupPolicy{Class: class, PinIdle: g.cfg.PinIdle, Ineligible: ineligible}
+	policy := egressroutemap.GroupPolicy{
+		Class: class, PinIdle: g.cfg.PinIdle, Ineligible: ineligible, PreferLocal: g.cfg.PreferLocal,
+	}
 	if g.cfg.Hash == config.EgressHashFlow {
 		policy.Hash = egressroutemap.HashFlow
 	}
@@ -757,7 +759,7 @@ func (g *egressGroup) logApplied(class egressroutemap.TranslationClass, result e
 	}
 	slog.Info("Egress shard group updated", "class", class.String(),
 		"generation", result.Generation, "candidates", len(result.Shards), "active", result.Active(),
-		"hash", g.cfg.Hash, "pinIdle", g.cfg.PinIdle)
+		"hash", g.cfg.Hash, "pinIdle", g.cfg.PinIdle, "preferLocal", g.cfg.PreferLocal)
 }
 
 // resetCounter zeroes a slot's per-CPU packet and byte counters, so a shard

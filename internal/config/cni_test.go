@@ -328,6 +328,21 @@ func TestParseEgressGroupConfig(t *testing.T) {
 			env:  map[string]string{EnvCNIEgressPinIdle: "0m"},
 			want: EgressGroupConfig{Mode: EgressModeOrdered, Hash: EgressHashSource, PinIdle: 0, MinActive: 1},
 		},
+		{
+			name: "PreferLocalOn",
+			env:  map[string]string{EnvCNIEgressMode: "hashed", EnvCNIEgressPreferLocal: "true"},
+			want: EgressGroupConfig{
+				Mode: EgressModeHashed, Hash: EgressHashSource, PinIdle: DefaultEgressPinIdle, PreferLocal: true, MinActive: 1,
+			},
+		},
+		{
+			name: "PreferLocalOff",
+			env:  map[string]string{EnvCNIEgressPreferLocal: "false"},
+			want: EgressGroupConfig{
+				Mode: EgressModeOrdered, Hash: EgressHashSource, PinIdle: DefaultEgressPinIdle, MinActive: 1,
+			},
+		},
+		{name: "BadPreferLocalFails", env: map[string]string{EnvCNIEgressPreferLocal: "local"}, wantErr: true},
 		{name: "UnknownModeFails", env: map[string]string{EnvCNIEgressMode: "anycast"}, wantErr: true},
 		{name: "UnknownHashFails", env: map[string]string{EnvCNIEgressHash: "5tuple"}, wantErr: true},
 		{name: "BadPinIdleFails", env: map[string]string{EnvCNIEgressPinIdle: "forever"}, wantErr: true},

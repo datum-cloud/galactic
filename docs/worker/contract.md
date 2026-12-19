@@ -499,7 +499,12 @@ on this node keeps the remote shards. The row gates both egress modes:
   a VPC with a row does `usid_egress` choose from it, and when it picks the
   local member it hands the packet, unencapsulated, to `local_link_rx` through
   `skb->cb`, which sends it into the pair on the PublicNAT path. A VPC with no
-  row chooses from the unchanged snapshot, exactly as before.
+  row chooses from the unchanged snapshot, exactly as before. The local shard
+  is one Maglev member of the second snapshot unless galactic-cni runs with
+  `GALACTIC_CNI_EGRESS_PREFER_LOCAL=true`, which gives it every slot while it
+  is alive and not draining and otherwise hashes across the remote shards; a
+  live pin to a remote shard holds until it idles out
+  ([Preferring the local shard](../nat/active-active.md#preferring-the-local-shard)).
 - **Ordered.** galactic-cni's egress sweep writes a `PassThroughLocalNAT`
   class route in a VPC with a row when the row's shard comes first among the
   usable shards of its static list, and restores the shard's SID entry once

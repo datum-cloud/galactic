@@ -102,7 +102,8 @@ spec:
             # sends each VRF to the first reachable shard in
             # GALACTIC_CNI_EGRESS_SHARD_SIDS. "hashed" spreads tenants across
             # every EgressShard in this namespace, and also reads
-            # GALACTIC_CNI_EGRESS_HASH, GALACTIC_CNI_EGRESS_PIN_IDLE and
+            # GALACTIC_CNI_EGRESS_HASH, GALACTIC_CNI_EGRESS_PIN_IDLE,
+            # GALACTIC_CNI_EGRESS_PREFER_LOCAL and
             # GALACTIC_CNI_EGRESS_POOL_MIN_ACTIVE. See
             # docs/nat/configuration.md#active-active-egress.
             - name: GALACTIC_CNI_EGRESS_MODE
