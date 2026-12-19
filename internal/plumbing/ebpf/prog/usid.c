@@ -856,10 +856,8 @@ struct egress_ecmp_group_value {
 // already written keep forwarding until galactic-cni has moved every one of
 // them off the group.
 //
-// PREFER_LOCAL is control-plane state the datapath ignores, set only on a
-// local view: galactic-cni built it with the local member holding every Maglev
-// slot while that member is alive and not draining, and records the choice so
-// it can rebuild the same view.
+// PREFER_LOCAL is control-plane state the datapath ignores: galactic-cni built
+// this local view with the local member on every Maglev slot.
 #define USID_EGRESS_GROUP_ENABLED (1u << 0)
 #define USID_EGRESS_GROUP_HASH_FLOW (1u << 1)
 #define USID_EGRESS_GROUP_CLOSING (1u << 2)

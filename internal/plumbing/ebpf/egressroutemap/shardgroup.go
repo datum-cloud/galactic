@@ -725,7 +725,9 @@ func (g *ShardGroupTable) applyLocalView(
 	}
 	if len(preferred) > 0 {
 		// The local member takes every slot. The remote members keep
-		// their flags and next hops, so their pins stay live.
+		// their flags and next hops, so their pins stay live. The local
+		// view's Active is then 1, not the pool size; Status reads the
+		// base view for that.
 		backends = preferred
 	}
 	if err := fillGroupValue(&value, policy, len(wanted), backends); err != nil {
