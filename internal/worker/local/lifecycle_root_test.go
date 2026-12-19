@@ -64,8 +64,8 @@ func TestSteadyStateRoot(t *testing.T) {
 		for _, v := range r.vpcs {
 			claims := r.claims(v)
 			wantReady(t, r.read(v.vpc), claims)
-			if !r.planEmpty(v.vpc, claims) {
-				t.Fatalf("pass %d: VPC %s: a plan would write again", i, v.vpc)
+			if detail, empty := r.plan(v.vpc, claims); !empty {
+				t.Fatalf("pass %d: VPC %s: a plan would write again: %q", i, v.vpc, detail)
 			}
 		}
 	}
