@@ -181,7 +181,12 @@ tasks:
       - go build -ldflags "{{.LDFLAGS}}" -o bin/fabric-api ./cmd/fabric-api
       - go build -ldflags "{{.LDFLAGS}}" -o bin/galactic-controller ./cmd/galactic-controller
       - go build -ldflags "{{.LDFLAGS}}" -o bin/galactic-usid ./cmd/galactic-usid
+      - go build -ldflags "{{.LDFLAGS}}" -o bin/galactic-connectip ./cmd/galactic-connectip
       - GOBIN={{.LOCALBIN}} go install github.com/containernetworking/plugins/plugins/main/host-device@v1.10.0
+  build:debug-image:
+    desc: Build the galactic-debug image for this host's platform; the build fails unless its curl supports HTTP/3
+    cmds:
+      - docker build -f containers/galactic-debug/Dockerfile -t galactic-debug:dev .
   ##
   ## CI
   ##

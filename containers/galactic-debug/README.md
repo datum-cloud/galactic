@@ -3,8 +3,9 @@
 An incident-response toolbox image, built on `nicolaka/netshoot` plus the
 tools that debugging Galactic's datapath and routing needs and netshoot
 doesn't already have: `bpftool`, `vtysh` (FRR client), the `gobgp` CLI,
-`crictl`, `yq`, and `galactic-usid` (this repo's base62/hex uSID codec,
-`cmd/galactic-usid`).
+`crictl`, `yq`, a `curl` built with HTTP/3, `galactic-usid` (this repo's
+base62/hex uSID codec, `cmd/galactic-usid`) and `galactic-connectip` (a
+CONNECT-IP client, `cmd/galactic-connectip`).
 
 The image has no `kubectl`: a node debug pod runs as its namespace's
 `default` service account, which has no RBAC. It has no `bpftrace` either,
@@ -121,6 +122,44 @@ without changing the target pod. Some workloads (Kata, Unikraft) sit
 behind a tap interface: from the host you see the host-side interface,
 never the guest.
 
+## Test a MASQUE provider
+
+**HTTP/3 with curl.** The image's `curl` is built with HTTP/3, so it can
+send a QUIC request to a provider's UDP/443 listener. `--http3-only`
+fails instead of falling back to TCP. Add `-6` or `-4` to pick the address
+family:
+
+```
+curl --http3-only -6 -sv -o /dev/null https://<provider-host>/
+```
+
+Any HTTP status means the QUIC handshake and the HTTP/3 request worked.
+
+**CONNECT-IP with galactic-connectip.** `galactic-connectip` joins a VPC
+through a provider with one CONNECT-IP request over HTTP/3, the way a
+connector does. Then `ping` sends ICMPv6 echo requests, and `tcp` opens a
+TCP connection and copies stdin and stdout over it, like `nc`. Packets go
+through a userspace network stack, so it needs no TUN device and no
+`CAP_NET_ADMIN`, and works from an unprivileged pod too.
+
+The credential file holds the bearer credential: a grant from the MASQUE
+grant authority, or a `dck1.` device key token. The tool sends from the
+first address of the /96 the provider assigns, unless `--src` picks
+another.
+
+```
+galactic-connectip ping --endpoint <provider-host>:443 \
+  --credential-file /tmp/credential --vpc <vpc> <ipv6-address-in-vpc>
+echo hello | galactic-connectip tcp --endpoint <provider-host>:443 \
+  --credential-file /tmp/credential --vpc <vpc> '[<ipv6-address-in-vpc>]:<port>'
+```
+
+`--server [address]:port` dials an address other than the endpoint's, such
+as one listener of several behind the same name. `--ca` takes the CA
+that signed the provider's certificate when the system roots don't cover
+it. A refused request prints the response status and any `Proxy-Status`.
+The client speaks HTTP/3 only.
+
 ## Known caveats to re-check every time
 
 - **A service reachable through more than one region needs testing in
@@ -151,6 +190,12 @@ Renovate bumps both in the same pull request.
 
 The `nicolaka/netshoot` base is pinned by tag and digest, so every build of
 a commit gets the same base. Renovate proposes base updates.
+
+`curl` is built from the release that `CURL_VERSION` and `CURL_SHA256`
+pin, on an `alpine` stage that must stay on the same Alpine release as the
+netshoot base, since the final image installs that release's ngtcp2,
+nghttp3 and GnuTLS libraries for it. Bump the curl version and its
+checksum together. The image build fails unless this curl supports HTTP/3.
 
 `CRICTL_VERSION`/`YQ_VERSION` build args pin the rest; bump periodically,
 roughly tracking the Kubernetes minor version of the Galactic edge clusters

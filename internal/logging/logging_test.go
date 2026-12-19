@@ -297,15 +297,17 @@ func TestBinariesUseThisPackage(t *testing.T) {
 }
 
 // unmanagedBinaries are the commands under cmd/ that don't install the shared
-// handler. The CNI plugins are exec'd per call by the container runtime, and
-// galactic-usid is a one-shot codec command.
+// handler. The CNI plugins are exec'd per call by the container runtime,
+// galactic-usid is a one-shot codec command, and galactic-connectip is a
+// one-shot client in the debug image that prints its results.
 var unmanagedBinaries = map[string]bool{
-	"galactic-bgp":   true,
-	"galactic-ipam":  true,
-	"galactic-route": true,
-	"galactic-tap":   true,
-	"galactic-veth":  true,
-	"galactic-usid":  true,
+	"galactic-bgp":       true,
+	"galactic-ipam":      true,
+	"galactic-route":     true,
+	"galactic-tap":       true,
+	"galactic-veth":      true,
+	"galactic-usid":      true,
+	"galactic-connectip": true,
 }
 
 // TestLongRunningBinariesInstallTheHandler fails when a command under cmd/
