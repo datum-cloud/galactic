@@ -40,8 +40,7 @@ type conflictEntry struct {
 //
 // A policy's claims are compiled again only when its input digest changes or
 // its entry expires (conflictInputs). Every other policy reuses its cached
-// claims, so a reconcile in which nothing changed compiles no policy here.
-// The caller holds r.mu.
+// claims. The caller holds r.mu.
 func (r *ServiceRoutePolicyReconciler) conflictingPolicies(
 	ctx context.Context, attachments []*cloudv1alpha1.VPCAttachment,
 ) (map[types.NamespacedName]bool, serviceplan.EdgeInputs, error) {
@@ -153,8 +152,14 @@ func (r *ServiceRoutePolicyReconciler) compileConflictEntry(ctx context.Context,
 		claims:     serviceroute.Claims(intents),
 		translated: policy.Spec.Frontend != nil,
 	}
-	if left, ok := serviceplan.NextProducerReportExpiry(view, inputs.now); ok {
-		entry.expires = inputs.now.Add(left)
+	// Producer health only shapes a Spread endpoint's intents. inputs.now
+	// comes from r.now, while the planner reads time.Now; they differ only
+	// in tests that fake r.Now, and an entry that expires between the two
+	// reads is compiled again on the next scan.
+	if endpoint.Spec.Distribution == networkv1alpha1.ServiceEndpointDistributionSpread {
+		if left, ok := serviceplan.NextProducerReportExpiry(view, inputs.now); ok {
+			entry.expires = inputs.now.Add(left)
+		}
 	}
 	if len(policy.Spec.EdgeServiceRefs) > 0 && !inputs.edgeExpiry.IsZero() &&
 		(entry.expires.IsZero() || inputs.edgeExpiry.Before(entry.expires)) {
@@ -250,7 +255,7 @@ func (in *conflictInputs) policyDigest(ctx context.Context, policy *networkv1alp
 		"vpc=" + identity,
 	}
 	if endpoint.Spec.Distribution == networkv1alpha1.ServiceEndpointDistributionSpread {
-		reports, err := in.reportKey(ctx, endpoint.Namespace)
+		reports, err := in.reportKey(ctx, endpoint)
 		if err != nil {
 			return "", err
 		}
@@ -259,16 +264,35 @@ func (in *conflictInputs) policyDigest(ctx context.Context, policy *networkv1alp
 	return strings.Join(parts, "|"), nil
 }
 
-// reportKey digests the producer reports in namespace, which a Spread
-// endpoint there merges.
-func (in *conflictInputs) reportKey(ctx context.Context, namespace string) (string, error) {
-	if key, ok := in.reportKeys[namespace]; ok {
+// reportKey digests the producer reports that serviceplan.WithProducerReports
+// merges into endpoint: those in its namespace that name it by name and UID.
+// A renewal for another endpoint leaves the key unchanged.
+func (in *conflictInputs) reportKey(ctx context.Context, endpoint *networkv1alpha1.ServiceEndpoint) (string, error) {
+	if err := in.listReports(ctx); err != nil {
+		return "", err
+	}
+	id := endpoint.Namespace + "/" + endpoint.Name + "=" + string(endpoint.UID)
+	if key, ok := in.reportKeys[id]; ok {
 		return key, nil
 	}
+	var versions []string
+	for _, report := range in.reports[endpoint.Namespace] {
+		if report.Spec.EndpointName == endpoint.Name && report.Spec.EndpointUID == endpoint.UID {
+			versions = append(versions, report.Name+"="+string(report.UID)+"@"+report.ResourceVersion)
+		}
+	}
+	key := digestOf(versions)
+	in.reportKeys[id] = key
+	return key, nil
+}
+
+// listReports reads every producer report once per scan, grouped by
+// namespace.
+func (in *conflictInputs) listReports(ctx context.Context) error {
 	if in.reports == nil {
 		list := &networkv1alpha1.ServiceEndpointProducerReportList{}
 		if err := in.r.List(ctx, list, client.UnsafeDisableDeepCopy); err != nil {
-			return "", fmt.Errorf("list ServiceEndpointProducerReports for conflicts: %w", err)
+			return fmt.Errorf("list ServiceEndpointProducerReports for conflicts: %w", err)
 		}
 		in.reports = map[string][]networkv1alpha1.ServiceEndpointProducerReport{}
 		for _, report := range list.Items {
@@ -276,13 +300,7 @@ func (in *conflictInputs) reportKey(ctx context.Context, namespace string) (stri
 		}
 		in.reportKeys = map[string]string{}
 	}
-	versions := make([]string, 0, len(in.reports[namespace]))
-	for _, report := range in.reports[namespace] {
-		versions = append(versions, report.Name+"="+string(report.UID)+"@"+report.ResourceVersion)
-	}
-	key := digestOf(versions)
-	in.reportKeys[namespace] = key
-	return key, nil
+	return nil
 }
 
 // withProducerReports returns a copy of endpoint with its namespace's
@@ -293,7 +311,7 @@ func (in *conflictInputs) withProducerReports(ctx context.Context,
 	if endpoint.Spec.Distribution != networkv1alpha1.ServiceEndpointDistributionSpread {
 		return endpoint.DeepCopy(), nil
 	}
-	if _, err := in.reportKey(ctx, endpoint.Namespace); err != nil {
+	if err := in.listReports(ctx); err != nil {
 		return nil, err
 	}
 	return serviceplan.WithProducerReports(endpoint, in.reports[endpoint.Namespace]), nil

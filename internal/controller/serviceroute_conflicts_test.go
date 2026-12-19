@@ -158,6 +158,77 @@ func TestConflictScanFollowsAttachmentChange(t *testing.T) {
 	}
 }
 
+func TestConflictScanFollowsEndpointChange(t *testing.T) {
+	r, p, e := pscFixture(t)
+	ctx := context.Background()
+	// The competing policy shares the frontend but starts on another port,
+	// so the two claim different tuples.
+	otherEndpoint := e.DeepCopy()
+	otherEndpoint.Name = testPSCCompetingName
+	otherEndpoint.UID = "other-endpoint"
+	otherEndpoint.ResourceVersion = ""
+	otherEndpoint.Spec.Address = "fd70::20"
+	otherEndpoint.Spec.Port = 54
+	other := p.DeepCopy()
+	other.Name = testPSCCompetingName
+	other.UID = testPSCCompetingName
+	other.ResourceVersion = ""
+	other.Spec.ServiceRef.Name = otherEndpoint.Name
+	recreated := otherEndpoint.DeepCopy()
+	if err := r.Create(ctx, otherEndpoint); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Create(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	key := types.NamespacedName{Namespace: p.Namespace, Name: p.Name}
+	otherKey := types.NamespacedName{Namespace: other.Namespace, Name: other.Name}
+	endpointKey := types.NamespacedName{Namespace: otherEndpoint.Namespace, Name: otherEndpoint.Name}
+	expect := func(when, want string) {
+		t.Helper()
+		reconcileCounting(t, r, key)
+		got := &networkv1alpha1.ServiceRoutePolicy{}
+		if err := r.Get(ctx, key, got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Status.Conditions) == 0 || got.Status.Conditions[0].Reason != want {
+			t.Fatalf("%s: status %+v, want reason %s", when, got.Status, want)
+		}
+		if conflicted := want == "ConflictingPolicies"; conflicted != (len(r.Applied[key]) == 0) {
+			t.Fatalf("%s: applied %d intents", when, len(r.Applied[key]))
+		}
+	}
+	setPort := func(port int32) {
+		t.Helper()
+		endpoint := &networkv1alpha1.ServiceEndpoint{}
+		if err := r.Get(ctx, endpointKey, endpoint); err != nil {
+			t.Fatal(err)
+		}
+		endpoint.Spec.Port = port
+		if err := r.Update(ctx, endpoint); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconcileCounting(t, r, key, otherKey, key, otherKey)
+	expect("distinct ports", "Accepted")
+
+	setPort(53)
+	expect("endpoint moved onto the same port", "ConflictingPolicies")
+
+	// Without its endpoint the competing policy drops out of the scan.
+	if err := r.Delete(ctx, otherEndpoint); err != nil {
+		t.Fatal(err)
+	}
+	expect("competing endpoint deleted", "Accepted")
+
+	// When it returns, its claims are compiled again rather than forgotten.
+	recreated.Spec.Port = 53
+	if err := r.Create(ctx, recreated); err != nil {
+		t.Fatal(err)
+	}
+	expect("competing endpoint recreated", "ConflictingPolicies")
+}
+
 func TestConflictEntryExpiry(t *testing.T) {
 	r, keys := pscPolicies(t, 2)
 	reconcileCounting(t, r, keys[0], keys[1], keys[0], keys[1])
