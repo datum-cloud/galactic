@@ -16,12 +16,15 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/gateway"
+	"go.datum.net/galactic/internal/maglev"
+	"go.datum.net/galactic/internal/plumbing/ebpf/edgemap"
 )
 
 const (
@@ -31,6 +34,9 @@ const (
 	testSickAddr    = "fd00:10::2"
 
 	testGatewayHealthUID = types.UID("health-attachment-uid")
+
+	// testNodeGWC is a third gateway node, which joins the namespace.
+	testNodeGWC = "gw-c"
 )
 
 // newHealthRule returns an accepted rule on testVIP with a healthCheck that
@@ -446,26 +452,212 @@ func TestBindingReadinessChanged_Health(t *testing.T) {
 }
 
 // TestGatewayHealthFilteringChanged: only a change in BackendHealthFiltering,
-// a create or a delete re-queues the namespace's gateways.
+// a gateway's first status write, a create or a delete re-queues the
+// namespace's gateways.
 func TestGatewayHealthFilteringChanged(t *testing.T) {
 	p := gatewayHealthFilteringChanged()
-	off := newTestGateway(testNodeGWB)
+	joining := newTestGateway(testNodeGWB)
+	off := joining.DeepCopy()
+	off.Status.Conditions = []metav1.Condition{
+		{Type: bgpv1alpha1.ConditionTypeReady, Status: metav1.ConditionFalse},
+	}
 	on := off.DeepCopy()
 	on.Status.BackendHealthFiltering = true
 	conditioned := on.DeepCopy()
-	conditioned.Status.Conditions = []metav1.Condition{
-		{Type: bgpv1alpha1.ConditionTypeReady, Status: metav1.ConditionTrue},
-	}
+	conditioned.Status.Conditions[0].Status = metav1.ConditionTrue
 
 	if !p.Update(event.UpdateEvent{ObjectOld: off, ObjectNew: on}) {
 		t.Error("BackendHealthFiltering turning on did not pass")
 	}
+	if !p.Update(event.UpdateEvent{ObjectOld: joining, ObjectNew: off}) {
+		t.Error("a joining gateway's first status write did not pass")
+	}
 	if p.Update(event.UpdateEvent{ObjectOld: on, ObjectNew: conditioned}) {
 		t.Error("a condition-only update passed")
 	}
-	if !p.Create(event.CreateEvent{Object: off}) || !p.Delete(event.DeleteEvent{Object: off}) {
+	if !p.Create(event.CreateEvent{Object: joining}) || !p.Delete(event.DeleteEvent{Object: joining}) {
 		t.Error("a create or delete did not pass")
 	}
+}
+
+// TestPassHealthGates_JoiningGateway: a gateway that has not written its
+// status yet does not turn health off for a FailClosed rule on the other
+// gateways, but does for a FailOpen rule, and a joining gateway's own gate
+// counts it as lacking until it reports BackendHealthFiltering.
+func TestPassHealthGates_JoiningGateway(t *testing.T) {
+	filtering := newTestGateway(testNodeGWA)
+	filtering.Status.BackendHealthFiltering = true
+	filtering.Status.Conditions = []metav1.Condition{
+		{Type: bgpv1alpha1.ConditionTypeReady, Status: metav1.ConditionTrue},
+	}
+	joining := newTestGateway(testNodeGWC)
+	reported := joining.DeepCopy()
+	reported.Status.Conditions = []metav1.Condition{
+		{Type: bgpv1alpha1.ConditionTypeReady, Status: metav1.ConditionFalse},
+	}
+	failOpen := newHealthRule()
+	failClosed := newHealthRule()
+	failClosed.Spec.HealthCheck.FailurePolicy = bgpv1alpha1.NetworkServiceHealthFailClosed
+	var scope ServiceScope
+
+	existing := &NetworkGatewayReconciler{NodeName: testNodeGWA, BackendHealth: true}
+	p := existing.passHealth([]bgpv1alpha1.NetworkGateway{*filtering, *joining})
+	if g := p.gate(scope, failClosed); !g.apply {
+		t.Errorf("FailClosed gate on %s = %+v, want applied while %s joins", testNodeGWA, g, testNodeGWC)
+	}
+	if g := p.gate(scope, failOpen); g.apply || !strings.Contains(g.why, testNodeGWC) {
+		t.Errorf("FailOpen gate on %s = %+v, want not applied, naming %s", testNodeGWA, g, testNodeGWC)
+	}
+
+	// A gateway that wrote its status without BackendHealthFiltering, an
+	// older one or one with health off, turns health off for every rule.
+	p = existing.passHealth([]bgpv1alpha1.NetworkGateway{*filtering, *reported})
+	if g := p.gate(scope, failClosed); g.apply || !strings.Contains(g.why, testNodeGWC) {
+		t.Errorf("FailClosed gate on %s = %+v, want not applied once %s reported without filtering",
+			testNodeGWA, g, testNodeGWC)
+	}
+
+	joiner := &NetworkGatewayReconciler{NodeName: testNodeGWC, BackendHealth: true}
+	if g := joiner.passHealth([]bgpv1alpha1.NetworkGateway{*filtering, *joining}).gate(scope, failClosed); g.apply {
+		t.Errorf("FailClosed gate on joining %s = %+v, want not applied before it reports", testNodeGWC, g)
+	}
+}
+
+// TestGatewayHealthFailClosedSurvivesGatewayJoin: a NetworkGateway created
+// in the namespace, which has not reported BackendHealthFiltering yet, does
+// not stop the gateways already serving a FailClosed rule: they keep it
+// loaded with health applied and advertised. The new gateway loads none of
+// it until it reports BackendHealthFiltering, and then builds the same Maglev
+// table as the others.
+func TestGatewayHealthFailClosedSurvivesGatewayJoin(t *testing.T) {
+	backendRouter, backendAdv, backendVRF := newBackendFixtures("vpc-1")
+	rule := newHealthRule()
+	rule.Spec.HealthCheck.FailurePolicy = bgpv1alpha1.NetworkServiceHealthFailClosed
+	objs := []client.Object{
+		newTestRouter(), backendRouter, backendAdv, backendVRF, newHealthAttachment(), rule,
+		healthBinding(rule, testHealthyAddr, freshDecision(rule, bgpv1alpha1.BackendHealthHealthy)),
+		healthBinding(rule, testSickAddr, freshDecision(rule, bgpv1alpha1.BackendHealthUnhealthy)),
+	}
+	c, engineA, rA := reconcileHealthGateway(t, true, objs...)
+	runGatewayPass(t, rA)
+	runGatewayPass(t, rA)
+	want := []string{testHealthyAddr}
+	if got := engineBackends(engineA); !slices.Equal(got, want) {
+		t.Fatalf("gw-a backends before the join = %v, want %v", got, want)
+	}
+	before := ruleMaglev(t, engineA)
+
+	if err := c.Create(context.Background(), newTestGateway(testNodeGWC)); err != nil {
+		t.Fatalf("create NetworkGateway %s: %v", testNodeGWC, err)
+	}
+	runGatewayPass(t, rA)
+	if got := engineBackends(engineA); !slices.Equal(got, want) {
+		t.Errorf("gw-a backends while %s joins = %v, want %v", testNodeGWC, got, want)
+	}
+	if cond := programmedFor(t, c); cond.Status != metav1.ConditionTrue || cond.Reason != reasonBackendsUnhealthy {
+		t.Errorf("gw-a Programmed while %s joins = %s/%s %q, want True/%s",
+			testNodeGWC, cond.Status, cond.Reason, cond.Message, reasonBackendsUnhealthy)
+	}
+	if _, ok := advertisedPrefixes(t, c, testRuleAdv); !ok {
+		t.Errorf("gw-a withdrew the rule's VIP while %s joins", testNodeGWC)
+	}
+
+	// The new gateway's first pass reads its own NetworkGateway before it
+	// reports BackendHealthFiltering, so it does not load the rule.
+	engineC := newFakeGatewayEngine()
+	rC := newGatewayReconciler(c, rA.Scheme, engineC, testNodeGWC)
+	rC.BackendHealth = true
+	reconcileNode(t, rC, testNodeGWC)
+	if dr, ok := lastDesiredRule(engineC); ok {
+		t.Errorf("%s loaded the FailClosed rule before reporting BackendHealthFiltering: %v",
+			testNodeGWC, backendAddrs(dr.Backends))
+	}
+	gwC := &bgpv1alpha1.NetworkGateway{}
+	if err := c.Get(context.Background(), testRuleKey(testNodeGWC), gwC); err != nil {
+		t.Fatal(err)
+	}
+	if !gwC.Status.BackendHealthFiltering {
+		t.Fatalf("%s does not report BackendHealthFiltering after its first pass", testNodeGWC)
+	}
+
+	// Once it reports, both gateways apply the same decisions.
+	reconcileNode(t, rC, testNodeGWC)
+	runGatewayPass(t, rA)
+	if got := engineBackends(engineA); !slices.Equal(got, want) {
+		t.Errorf("gw-a backends after %s joined = %v, want %v", testNodeGWC, got, want)
+	}
+	dr, ok := lastDesiredRule(engineC)
+	if !ok {
+		t.Fatalf("%s did not load the rule after reporting BackendHealthFiltering", testNodeGWC)
+	}
+	if got := backendAddrs(dr.Backends); !slices.Equal(got, want) {
+		t.Errorf("%s backends = %v, want %v", testNodeGWC, got, want)
+	}
+	after := ruleMaglev(t, engineA)
+	if joined := ruleMaglev(t, engineC); !slices.Equal(after, joined) || !slices.Equal(before, after) {
+		t.Error("the rule's Maglev table differs between gateways, or changed across the join")
+	}
+}
+
+// TestGatewayOrphanCleanupFailureReportsHealthFiltering: a gateway whose
+// first status write reports a failed orphan cleanup still reports
+// BackendHealthFiltering, so it does not turn health off on the other
+// gateways once it stops counting as joining.
+func TestGatewayOrphanCleanupFailureReportsHealthFiltering(t *testing.T) {
+	c, engine, r := reconcileHealthGateway(t, true, healthFixtureObjects()...)
+	engine.orphansErr = errors.New("orphan cleanup failed")
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: testRuleKey(testNodeGWA)}); err == nil {
+		t.Fatal("Reconcile succeeded, want the orphan cleanup error")
+	}
+	gw := &bgpv1alpha1.NetworkGateway{}
+	if err := c.Get(context.Background(), testRuleKey(testNodeGWA), gw); err != nil {
+		t.Fatal(err)
+	}
+	if gatewayJoining(gw) {
+		t.Fatal("gw-a wrote no Ready condition")
+	}
+	if !gw.Status.BackendHealthFiltering {
+		t.Error("gw-a's orphan cleanup failure status does not report BackendHealthFiltering")
+	}
+}
+
+// reconcileNode runs one reconcile of node's NetworkGateway through r.
+func reconcileNode(t *testing.T, r *NetworkGatewayReconciler, node string) {
+	t.Helper()
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: testRuleKey(node)}); err != nil {
+		t.Fatalf("Reconcile %s: %v", node, err)
+	}
+}
+
+// lastDesiredRule returns the test rule from engine's last desired state.
+func lastDesiredRule(engine *fakeGatewayEngine) (gateway.DesiredRule, bool) {
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	dr, ok := engine.lastDesired.Rules[testNamespace+"/"+testRuleName]
+	return dr, ok
+}
+
+// ruleMaglev returns the key of the backend each slot of the test rule's
+// Maglev table holds, as engine last built it.
+func ruleMaglev(t *testing.T, engine *fakeGatewayEngine) []string {
+	t.Helper()
+	dr, ok := lastDesiredRule(engine)
+	if !ok {
+		t.Fatal("the rule is not loaded")
+	}
+	backends := make([]maglev.Backend, 0, len(dr.Backends))
+	for _, b := range dr.Backends {
+		backends = append(backends, b)
+	}
+	table, err := maglev.New(backends, edgemap.MaglevTableSize)
+	if err != nil {
+		t.Fatalf("build Maglev table: %v", err)
+	}
+	slots := make([]string, edgemap.MaglevTableSize)
+	for i := range slots {
+		slots[i] = table.Lookup(uint64(i)).Key()
+	}
+	return slots
 }
 
 func TestBuildDesiredRuleFailClosedHealth(t *testing.T) {

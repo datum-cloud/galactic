@@ -272,6 +272,39 @@ service's VIP addresses, does not turn it off for that service.
 The rule's status says when filtering is off for this reason
 (`HealthChecksNotApplied`).
 
+### Adding a gateway
+
+A new `NetworkGateway` has no status until its gateway's first status write,
+so it does not report `backendHealthFiltering` yet. A gateway counts as
+joining until that write sets its `Ready` condition. Every status write a
+gateway makes sets `Ready`, whatever its version.
+
+- **`FailClosed` services.** A joining gateway does not turn filtering off on
+  the other gateways. They keep the rule loaded with the same health decisions
+  and keep advertising its VIPs, so the join takes nothing down. The joining
+  gateway counts itself as not filtering until its own `NetworkGateway`
+  reports `backendHealthFiltering`, so it leaves the rule unloaded and
+  advertises none of its VIPs until then. Its `<node>/Programmed` condition
+  is `False` with reason `InvalidRule` meanwhile. Once it reports, it builds
+  the rule from the same objects as the others, so every gateway has the same
+  Maglev table.
+- **`FailOpen` services and services without `failurePolicy`.** A joining
+  gateway would serve the rule without health while it waits. To keep every
+  table the same, it turns filtering off on all of them until it reports, as
+  under [Mixed versions](#mixed-versions). The rule keeps serving over every
+  backend meanwhile, with reason `HealthChecksNotApplied`.
+- **A joining gateway that does not filter.** When its first status write
+  lacks `backendHealthFiltering`, because it is an older gateway or has the
+  switch off, it stops counting as joining and turns filtering off as usual,
+  `FailClosed` services included.
+
+While filtering is off on every gateway serving a `FailClosed` rule, no
+gateway reports its IPv4 VIP loaded, so the backend nodes delete the rule's
+IPv4 `ServiceVIPBinding`s and the health results they carry. When filtering
+returns, the bindings are written again and probed from `Unknown`, so the
+IPv4 VIP serves only after `healthyThreshold` successful probes, later than
+the IPv6 VIPs.
+
 ## API
 
 ```yaml

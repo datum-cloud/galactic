@@ -2812,6 +2812,7 @@ func (r *NetworkGatewayReconciler) finishAddressConvergence(ctx context.Context,
 	desired gateway.EngineState, status *gateway.EngineStatus, cutoff uint64, snapshots ...addressInventory) error {
 	if err := r.Engine.ReconcileOrphans(ctx, desired, cutoff); err != nil {
 		copy := gw.DeepCopy()
+		r.stampStatus(copy)
 		copy.Status.ObservedGeneration = gw.Generation
 		setGatewayCondition(copy, metav1.Condition{Type: bgpv1alpha1.ConditionTypeReady,
 			Status: metav1.ConditionFalse, Reason: "OrphanCleanupFailed", Message: err.Error()})
