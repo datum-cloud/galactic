@@ -53,10 +53,12 @@ func newRootCommand() *cobra.Command {
 	f.StringVar(&opts.server, "server", "", "[address]:port to dial instead of --endpoint's")
 	f.StringVar(&opts.credentialFile, "credential-file", "", "file holding the bearer credential")
 	f.StringVar(&opts.vpc, "vpc", "", "VPC to join, sent as the Galactic-VPC header")
-	f.StringVar(&opts.caFile, "ca", "", "PEM file of the CA that signed the provider's certificate (default: system roots)")
+	f.StringVar(&opts.caFile, "ca", "",
+		"PEM file of the CA that signed the provider's certificate (default: system roots)")
 	f.StringVar(&opts.src, "src", "", "source address inside the assigned prefix (default: its first address)")
 	f.Uint32Var(&opts.mtu, "mtu", 1280, "largest IPv6 packet the userspace stack sends")
-	f.DurationVar(&opts.connectTimeout, "connect-timeout", 15*time.Second, "time allowed to dial and be assigned an address")
+	f.DurationVar(&opts.connectTimeout, "connect-timeout", 15*time.Second,
+		"time allowed to join the VPC, and then to open a TCP connection")
 	f.Bool("build-info", false, "Print build information and exit")
 	f.BoolP("version", "V", false, "Print version and exit")
 	cmd.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
@@ -81,12 +83,17 @@ func newPingCommand(opts *options) *cobra.Command {
 		Short: "Send ICMPv6 echo requests through the tunnel",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			dst, err := netip.ParseAddr(args[0])
+			dst, err := parseIPv6(args[0])
 			if err != nil {
 				return err
 			}
-			if p.count < 1 {
+			switch {
+			case p.count < 1:
 				return fmt.Errorf("--count %d: want at least 1", p.count)
+			case p.interval <= 0:
+				return fmt.Errorf("--interval %s: want more than 0", p.interval)
+			case p.size < minEchoSize:
+				return fmt.Errorf("--size %d: want at least %d", p.size, minEchoSize)
 			}
 			s, err := opts.open(cmd.Context(), cmd.ErrOrStderr())
 			if err != nil {
@@ -114,13 +121,35 @@ func newTCPCommand(opts *options) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if _, err := parseIPv6(dst.Addr().String()); err != nil {
+				return err
+			}
 			s, err := opts.open(cmd.Context(), cmd.ErrOrStderr())
 			if err != nil {
 				return err
 			}
-			return tcpConnect(cmd.Context(), s, dst, opts.mtu, cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
+			defer s.close()
+			return tcpConnect(cmd.Context(), s, dst, opts.mtu, opts.connectTimeout,
+				cmd.InOrStdin(), cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
 	}
+}
+
+// minEchoSize is the smallest echo request: the IPv6 and ICMPv6 echo
+// headers.
+const minEchoSize = 48
+
+// parseIPv6 parses s as an IPv6 address, refusing IPv4 and IPv4-mapped
+// addresses.
+func parseIPv6(s string) (netip.Addr, error) {
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	if !addr.Is6() || addr.Is4In6() {
+		return netip.Addr{}, fmt.Errorf("destination %s is not IPv6", addr)
+	}
+	return addr, nil
 }
 
 func main() {

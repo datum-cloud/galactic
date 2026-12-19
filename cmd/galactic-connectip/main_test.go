@@ -56,10 +56,11 @@ func TestTemplatePath(t *testing.T) {
 }
 
 // TestPing pings an address in the VPC through the production CONNECT-IP
-// server and expects a reply to every request.
+// server and expects replies. HTTP datagrams are unreliable, so it allows
+// one of the five to be lost.
 func TestPing(t *testing.T) {
 	env := startServer(t)
-	out, errOut, err := env.run(t, nil, "ping", testTarget.String(), "--count", "3", "--interval", "50ms",
+	out, errOut, err := env.run(t, nil, "ping", testTarget.String(), "--count", "5", "--interval", "50ms",
 		"--wait", "5s", "--id", "9")
 	if err != nil {
 		t.Fatalf("ping: %v\nstdout:\n%s\nstderr:\n%s", err, out, errOut)
@@ -67,13 +68,17 @@ func TestPing(t *testing.T) {
 	if !strings.Contains(errOut, "assigned "+testPrefix.String()) {
 		t.Errorf("stderr %q does not report the assignment of %s", errOut, testPrefix)
 	}
-	if !strings.Contains(out, "3 sent, 3 received") {
-		t.Errorf("stdout %q, want 3 replies to 3 requests", out)
-	}
-	for seq := range 3 {
-		if !strings.Contains(out, fmt.Sprintf("from %s: icmp_seq=%d ", testTarget, seq)) {
-			t.Errorf("stdout %q has no reply to icmp_seq=%d", out, seq)
+	var sent, received int
+	for line := range strings.Lines(out) {
+		if _, err := fmt.Sscanf(line, "%d sent, %d received", &sent, &received); err == nil {
+			break
 		}
+	}
+	if sent != 5 || received < 4 {
+		t.Errorf("stdout %q: %d replies to %d requests, want at least 4 to 5", out, received, sent)
+	}
+	if got := strings.Count(out, "bytes from "+testTarget.String()+": icmp_seq="); got != received {
+		t.Errorf("stdout %q: %d reply lines from %s, want %d", out, got, testTarget, received)
 	}
 }
 

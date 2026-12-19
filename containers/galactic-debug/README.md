@@ -194,8 +194,10 @@ a commit gets the same base. Renovate proposes base updates.
 `curl` is built from the release that `CURL_VERSION` and `CURL_SHA256`
 pin, on an `alpine` stage that must stay on the same Alpine release as the
 netshoot base, since the final image installs that release's ngtcp2,
-nghttp3 and GnuTLS libraries for it. Bump the curl version and its
-checksum together. The image build fails unless this curl supports HTTP/3.
+nghttp3 and GnuTLS libraries for it. Renovate updates that stage's digest
+but not its Alpine release: move it by hand when the base moves. Bump the
+curl version and its checksum together. The image build fails unless this
+curl supports HTTP/3.
 
 `CRICTL_VERSION`/`YQ_VERSION` build args pin the rest; bump periodically,
 roughly tracking the Kubernetes minor version of the Galactic edge clusters

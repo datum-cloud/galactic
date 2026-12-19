@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/netip"
 	"sync"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -19,13 +20,13 @@ import (
 
 // tcpConnect opens a TCP connection from s.src to dst through a userspace
 // netstack on the tunnel, reports it on log, then copies in to the
-// connection and the connection to out. When in ends it half-closes the
-// connection and returns once the peer closes its side. It closes s before
-// returning.
-func tcpConnect(ctx context.Context, s *session, dst netip.AddrPort, mtu uint32, in io.Reader, out, log io.Writer) error {
-	if !dst.Addr().Is6() || dst.Addr().Is4In6() {
-		return fmt.Errorf("destination %s is not IPv6", dst)
-	}
+// connection and the connection to out. The TCP handshake may take at most
+// dialTimeout. When in ends it half-closes the connection and returns once
+// the peer closes its side. Once its netstack runs, it closes s before
+// returning. The goroutine
+// copying in may outlive it while a read from in is blocked.
+func tcpConnect(ctx context.Context, s *session, dst netip.AddrPort, mtu uint32, dialTimeout time.Duration,
+	in io.Reader, out, log io.Writer) error {
 	ns, err := newNetstack(s.src, mtu)
 	if err != nil {
 		return err
@@ -41,9 +42,11 @@ func tcpConnect(ctx context.Context, s *session, dst netip.AddrPort, mtu uint32,
 	}()
 	pump(ctx, cancel, &pumps, ns, s)
 
-	conn, err := gonet.DialContextTCP(ctx, ns.stack, tcpip.FullAddress{
+	dialCtx, dialCancel := context.WithTimeout(ctx, dialTimeout)
+	conn, err := gonet.DialContextTCP(dialCtx, ns.stack, tcpip.FullAddress{
 		NIC: nicID, Addr: tcpip.AddrFrom16(dst.Addr().As16()), Port: dst.Port(),
 	}, ipv6.ProtocolNumber)
+	dialCancel()
 	if err != nil {
 		return fmt.Errorf("could not connect to %s: %w", dst, err)
 	}

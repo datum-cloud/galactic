@@ -33,9 +33,6 @@ type pingOptions struct {
 // tunnel delivers to out. After the last request it waits p.wait for late
 // replies, then prints a summary. It returns an error when no reply arrived.
 func ping(ctx context.Context, s *session, dst netip.Addr, p pingOptions, out io.Writer) error {
-	if !dst.Is6() || dst.Is4In6() {
-		return fmt.Errorf("destination %s is not IPv6", dst)
-	}
 	// reply is an echo reply, or, with note set, another ICMPv6 message
 	// to print.
 	type reply struct {
@@ -102,7 +99,7 @@ send:
 		if err != nil {
 			return err
 		}
-		sentAt[sent] = time.Now()
+		sentAt[sent&0xffff] = time.Now()
 		icmpErr, err := s.conn.WritePacket(pkt)
 		if err != nil {
 			return fmt.Errorf("could not send echo request %d: %w", sent, err)

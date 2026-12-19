@@ -33,6 +33,8 @@ const (
 	// initialPacketSize is the QUIC packet size, large enough to carry a
 	// 1280-byte IPv6 packet in one HTTP datagram.
 	initialPacketSize = 1350
+	// minMTU is IPv6's minimum link MTU.
+	minMTU = 1280
 )
 
 // options are the flags every subcommand shares.
@@ -104,11 +106,15 @@ func (o *options) tlsConfig(host string) (*tls.Config, error) {
 }
 
 // open sends one CONNECT-IP request over HTTP/3 and waits for its address
-// assignment. It reports the outcome on log. A refused request returns an
-// error naming the response status.
+// assignment, for at most o.connectTimeout or until ctx is done. It reports
+// the outcome on log. A refused request returns an error naming the
+// response status.
 func (o *options) open(ctx context.Context, log io.Writer) (*session, error) {
 	if o.endpoint == "" || o.vpc == "" {
 		return nil, errors.New("--endpoint and --vpc are required")
+	}
+	if o.mtu < minMTU {
+		return nil, fmt.Errorf("--mtu %d: want at least %d", o.mtu, minMTU)
 	}
 	cred, err := readCredential(o.credentialFile)
 	if err != nil {
@@ -138,6 +144,10 @@ func (o *options) open(ctx context.Context, log io.Writer) (*session, error) {
 	if err != nil {
 		return nil, fmt.Errorf("could not dial %s: %w", server, err)
 	}
+	// The request's response wait ignores ctx, so closing the connection
+	// is what ends it on timeout or interrupt.
+	stopClose := context.AfterFunc(ctx, func() { _ = qconn.CloseWithError(0, "") })
+	defer stopClose()
 	cc, err := (&connectip.Transport{}).NewClientConn(qconn)
 	if err != nil {
 		_ = qconn.CloseWithError(0, "")
@@ -166,6 +176,10 @@ func (o *options) open(ctx context.Context, log io.Writer) (*session, error) {
 	if err := o.assign(ctx, s); err != nil {
 		s.close()
 		return nil, err
+	}
+	if !stopClose() {
+		s.close()
+		return nil, fmt.Errorf("could not open the CONNECT-IP request: %w", ctx.Err())
 	}
 	_, _ = fmt.Fprintf(log, "connected to %s over HTTP/3: assigned %s, source %s\n", o.endpoint, s.prefix, s.src)
 	return s, nil

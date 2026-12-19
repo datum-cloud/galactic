@@ -134,13 +134,14 @@ COPY --from=builder /workspace/galactic-connectip /usr/local/bin/galactic-connec
 COPY --from=builder /workspace/gobgp /usr/local/bin/gobgp
 
 # /usr/local/bin comes before /usr/bin on PATH, so this curl replaces the
-# base's. The check fails the build unless it was built with HTTP/3: a curl
-# without it refuses --http3-only and exits 2, while this one tries the
-# QUIC handshake and exits 7, as nothing listens on the port.
+# base's. The check fails the build unless it was built with HTTP/3: curl -V
+# must list HTTP3, and --http3-only must be accepted. A curl without HTTP/3
+# refuses that option and exits 2; this one tries a QUIC handshake with a
+# port nothing listens on, which fails with another code.
 COPY --from=curl /usr/local/bin/curl /usr/local/bin/curl
 RUN [ "$(command -v curl)" = /usr/local/bin/curl ] \
     && curl -V | grep -qw HTTP3 \
-    && { curl --http3-only -sS -o /dev/null --max-time 5 https://127.0.0.1:9/; rc=$?; [ "$rc" -eq 7 ]; } \
+    && { curl --http3-only -sS -o /dev/null --max-time 5 https://127.0.0.1:9/; [ "$?" -ne 2 ]; } \
     && galactic-connectip --version
 
 COPY containers/galactic-debug/README.md /README.md
