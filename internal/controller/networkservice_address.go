@@ -422,27 +422,7 @@ func (r *NetworkGatewayReconciler) finalizeAddress(
 	if err != nil {
 		return err
 	}
-	nodes := map[string]bool{}
-	currentNodes := map[string]bool{}
-	// A project address waits only for the gateways whose VIP pool holds it
-	// (gatewayHolds): a gateway at another site never serves it, so never
-	// reports on it. One that reported on it before still counts, through
-	// its conditions below.
-	probe := addressPoolRule(current)
-	pooled := r.Scope.isPooledService(probe)
-	for i := range gateways {
-		gw := &gateways[i]
-		currentNodes[gw.Spec.TargetRef.Name] = true
-		if pooled && !gatewayHolds(gw, probe) {
-			continue
-		}
-		nodes[gw.Spec.TargetRef.Name] = true
-	}
-	for _, condition := range current.Status.Conditions {
-		if node, ok := gatewayNodeConditionNode(condition.Type); ok {
-			nodes[node] = true
-		}
-	}
+	nodes, currentNodes := r.addressWaitNodes(current, gateways)
 	if len(nodes) == 0 {
 		return nil
 	}
@@ -499,6 +479,34 @@ func (r *NetworkGatewayReconciler) finalizeAddress(
 	base := current.DeepCopy()
 	controllerutil.RemoveFinalizer(current, serviceAddressFinalizer)
 	return r.Patch(ctx, current, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+}
+
+// addressWaitNodes returns the gateway nodes whose withdrawal of address
+// finalizeAddress waits for, and the nodes of gateways that still exist. A
+// project address waits only for the gateways whose VIP pool holds it
+// (gatewayHolds): a gateway at another site never serves it, so never reports
+// on it. Any node that reported on it before counts too, through its
+// conditions.
+func (r *NetworkGatewayReconciler) addressWaitNodes(
+	address *bgpv1alpha1.NetworkServiceAddress, gateways []bgpv1alpha1.NetworkGateway,
+) (nodes, currentNodes map[string]bool) {
+	nodes, currentNodes = map[string]bool{}, map[string]bool{}
+	probe := addressPoolRule(address)
+	pooled := r.Scope.isPooledService(probe)
+	for i := range gateways {
+		gw := &gateways[i]
+		currentNodes[gw.Spec.TargetRef.Name] = true
+		if pooled && !gatewayHolds(gw, probe) {
+			continue
+		}
+		nodes[gw.Spec.TargetRef.Name] = true
+	}
+	for _, condition := range address.Status.Conditions {
+		if node, ok := gatewayNodeConditionNode(condition.Type); ok {
+			nodes[node] = true
+		}
+	}
+	return nodes, currentNodes
 }
 
 func groupedRuleWithdrawn(rule *bgpv1alpha1.NetworkService, nodes []string) bool {
