@@ -484,5 +484,15 @@ func (c *GatewayConfig) validateProjectServices() error {
 	if len(c.ProjectVIPPrefixes) == 0 {
 		return fmt.Errorf("%s is required with %s", EnvGatewayProjectVIPPrefixes, EnvGatewayProjectServices)
 	}
+	if len(c.ProjectVIPPrefixes) > MaxGatewayProjectVIPPrefixes {
+		return fmt.Errorf("%s lists %d prefixes, more than the %d a NetworkGateway's status.vipPrefixes holds",
+			EnvGatewayProjectVIPPrefixes, len(c.ProjectVIPPrefixes), MaxGatewayProjectVIPPrefixes)
+	}
 	return nil
 }
+
+// MaxGatewayProjectVIPPrefixes is the most prefixes EnvGatewayProjectVIPPrefixes
+// may list: the gateway publishes them in its NetworkGateway's
+// status.vipPrefixes, which holds at most this many, and a longer list would
+// fail every status write.
+const MaxGatewayProjectVIPPrefixes = 16

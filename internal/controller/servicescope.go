@@ -137,9 +137,7 @@ func publishPool(prefixes []netip.Prefix) []string {
 
 // gatewayHolds reports whether gw serves rule, a project service, by its
 // pool: every VIP address of rule falls in the pool gw publishes. A gateway
-// that publishes no pool holds every service, as every gateway did before
-// gateways published their pools, so a cluster whose gateways share one pool
-// counts every gateway, as it always has.
+// that publishes no pool holds every service.
 func gatewayHolds(gw *bgpv1alpha1.NetworkGateway, rule *bgpv1alpha1.NetworkService) bool {
 	pool, ok := publishedPool(gw)
 	if !ok {
