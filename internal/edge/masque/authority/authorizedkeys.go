@@ -175,6 +175,12 @@ type AuthorizedKeyController struct {
 	ResolverAddresses []netip.Addr
 	Now               func() time.Time
 	Log               *slog.Logger
+	// waitOnDeletingPolicies makes policy refuse to reuse or update a
+	// TrafficPolicy it must hold rules in that is being deleted, with
+	// errPolicyDeleting, so nothing names a policy about to go. Only the
+	// workload identity controller sets it; a key's policies keep their
+	// behavior.
+	waitOnDeletingPolicies bool
 	// Retry is the wait before a failed sync is retried. Zero means
 	// wake.DefaultBackoff.
 	Retry wake.Backoff
@@ -838,6 +844,8 @@ func (c *AuthorizedKeyController) policy(ctx context.Context, r *Record, directi
 		if err := c.Client.Create(ctx, &p); err != nil {
 			return nil, fmt.Errorf("create traffic policy %s/%s: %w", r.VPC.Namespace, name, err)
 		}
+	case c.waitOnDeletingPolicies && !p.DeletionTimestamp.IsZero():
+		return nil, fmt.Errorf("traffic policy %s/%s: %w", r.VPC.Namespace, name, errPolicyDeleting)
 	case !written(&p, r.Connector, owners):
 		return nil, fmt.Errorf("traffic policy %s/%s: %w", r.VPC.Namespace, name, errPolicyTaken)
 	case !equality.Semantic.DeepEqual(p.Spec, *spec) || p.Annotations[AnnotationPolicyOwner] != r.Owner:

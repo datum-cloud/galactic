@@ -10,19 +10,20 @@ The authority runs under its own ServiceAccount. It holds no provider token and 
 [shared logging](../observability/logging.md). The global `--namespace`
 selects the authority namespace and defaults to `POD_NAMESPACE`; one must be set.
 
-| Flag                         | Default                             | Meaning                                          |
-| ---------------------------- | ----------------------------------- | ------------------------------------------------ |
-| `--provider`                 | required                            | EdgeProvider named in issued EdgeServices.       |
-| `--provider-service-account` | required                            | Provider pod ServiceAccount as `namespace/name`. |
-| `--cell`                     | required                            | Cell whose grant records are honored.            |
-| `--listen`                   | `:8443`                             | HTTPS listener.                                  |
-| `--metrics-listen`           | `:9188`                             | Plain HTTP listener serving `/metrics`.          |
-| `--tls-cert`                 | `/etc/masque-authority/tls/tls.crt` | Server certificate, reread on change.            |
-| `--tls-key`                  | `/etc/masque-authority/tls/tls.key` | Server key, reread on change.                    |
-| `--audience`                 | `masque-authority`                  | Audience required on provider pod tokens.        |
-| `--sweep-interval`           | `1s`                                | Interval for sweeping revoked authorizations.    |
-| `--max-skew`                 | `2s`                                | Cell MaxSkew. See below.                         |
-| `--resolver-address`         | none                                | Private DNS resolver address. See below.         |
+| Flag                         | Default                             | Meaning                                                |
+| ---------------------------- | ----------------------------------- | ------------------------------------------------------ |
+| `--provider`                 | required                            | EdgeProvider named in issued EdgeServices.             |
+| `--provider-service-account` | required                            | Provider pod ServiceAccount as `namespace/name`.       |
+| `--cell`                     | required                            | Cell whose grant records are honored.                  |
+| `--listen`                   | `:8443`                             | HTTPS listener.                                        |
+| `--metrics-listen`           | `:9188`                             | Plain HTTP listener serving `/metrics`.                |
+| `--tls-cert`                 | `/etc/masque-authority/tls/tls.crt` | Server certificate, reread on change.                  |
+| `--tls-key`                  | `/etc/masque-authority/tls/tls.key` | Server key, reread on change.                          |
+| `--audience`                 | `masque-authority`                  | Audience required on provider pod tokens.              |
+| `--sweep-interval`           | `1s`                                | Interval for sweeping revoked authorizations.          |
+| `--max-skew`                 | `2s`                                | Cell MaxSkew. See below.                               |
+| `--resolver-address`         | none                                | Private DNS resolver address. See below.               |
+| `--workload-identity`        | `false`                             | Write networks' workload identity settings. See below. |
 
 Administrative commands also use the global namespace and Kubernetes client
 credentials. `ledger init` takes `--vpc` (`namespace/name`), `--cell`,
@@ -121,6 +122,19 @@ Only the authority whose `--provider` serves the key's endpoint writes its statu
 The client authenticates with a token it signs with its key, sent as `Authorization: Bearer dck1.<P>.<S>`. `dck1` is an opaque version tag. `P` is base64url without padding of a JSON object with exactly the members `key` (lowercase hex public key), `vpc` (the `Galactic-VPC` value), `aud` (the gateway hostname dialed, lowercase, no port), `iat` and `exp` (Unix seconds, `exp - iat` at most 300) and `nonce` (base64url of at least 16 random bytes). `S` is base64url without padding of the Ed25519 signature over the ASCII bytes `dck1.<P>`. `authorize` finds this cell's records holding `key` and verifies the signature with the record's key. It requires `vpc` to match the request and the call to fall within `iat` less 60 s and `exp` plus 60 s. It also requires `aud` to equal the host the request was sent to, which the provider sends in the call as `authority`, and uses the record whose endpoint has that hostname. A malformed, unknown, badly signed, expired or misaddressed token is 401; a key authorized only for another VPC is 403. Only providers serving managed endpoints admit these tokens, since the record names an endpoint. A token can be replayed against the same gateway until it expires; TLS keeps it from third parties.
 
 The token only opens the authorization. `refresh` never sees it, so the authorization is renewed while the record exists at the same revision. Disabling or deleting the resource ends it at the provider's next refresh, at most about 7 s later (2 s reconcile plus 5 s refresh). A route change ends the provider's request at its next refresh, and the client reconnects with the new routes. `internal/edge/masque/authority/keytoken_test.go` carries a fixed test vector for client implementations.
+
+## Workload identity settings
+
+With `--workload-identity` (`config/masque/authority/components/workload-identity`), `serve` makes each `NetworkWorkloadIdentity` of its namespace whose `providerRef` names its `--provider` real in the cell, for the provider's [workload identity admission](masque-service.md#workload-identity-admission). For the VPC the resource names, it:
+
+1. checks that the network context controlling the VPC carries the resource's `networkUID` in its `networking.datumapis.com/network-uid` label, so a network re-created under the same name never inherits the settings;
+2. checks that one of the configuration's audiences names the host of an enabled `MASQUEEndpoint` of its provider, and otherwise writes nothing (`NotServed`);
+3. checks the pool as it checks an authorized key's assigned ranges: inside the VPC's networks, and clear of the VPC's ledgers and of authorized keys' assigned ranges;
+4. writes the pool `EdgeService` `workload-identity-<VPC UID>` and its TrafficPolicies in the VPC's namespace, and the configuration, with `network` added and its other bytes unchanged, as the ConfigMap the provider follows.
+
+It reports the outcome in the resource's `Ready` condition, with the VPC's UID and the `revision` and `renderedAt` it wrote. Once it has removed what it wrote, it clears all three, so a reader tells a removal by `Ready`'s reason at the resource's generation, not by a missing revision. A removal that waits on finalizers is reported only once the objects are gone. A refused configuration leaves the last one written in place, and the status naming it. A changed client pool replaces the pool, since an `EdgeService`'s client pool can't change once set: its attachments drain and clients must reconnect. Choose the new client pool apart from the old one, since a draining attachment can still hold an address in the old range. Nothing is written, or reported as written, while the pool, its configuration or a traffic policy the pool needs is being deleted: it is written once they are gone. A traffic policy of the pool is taken over only from a resource of the provider that names the VPC, in any state, such as one disabled after a failed write. A policy that names any other owner is left untouched and blocks the pool (`TrafficPolicyFailed`). A deleted resource's policies are removed with its pool; if an unrecognized policy remains without its pool, an operator must remove it. Each pass also deletes the pools, policies and configurations it wrote that no present, enabled resource needs, conditioned on the UID and resourceVersion it read, as it deletes authorized keys' records. It never takes over or deletes a pool or configuration it did not write. Of two resources that name one VPC, the one that wrote its pool and configuration keeps them while it is enabled, even while its own configuration is refused, and otherwise the earlier one takes the VPC. The other reports `VPCHeld` once it is checked in full, its ranges and the traffic policies it needs included, and takes the VPC over once the holder is disabled or deleted. `PoolConflict` means a pool or configuration the authority didn't write holds the VPC, which retiring another resource doesn't clear, or that another resource took the VPC in this pass. It syncs when the resources, endpoints, grant records, pools or configurations change, and every 30 s for what it does not watch.
+
+A writer of the resource can check its configuration first with `pkg/workloadidentity`, which runs the same checks as the cell: each issuer alone, so the writer can leave out one the cell would refuse rather than have the whole configuration refused, and then the whole configuration, without `network`.
 
 ## Operator tasks
 

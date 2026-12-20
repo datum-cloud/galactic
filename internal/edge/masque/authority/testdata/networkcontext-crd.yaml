@@ -1,0 +1,22 @@
+# A stand-in for network-services-operator's NetworkContext, the kind that
+# controls a tenant VPC: the authority reads only its metadata.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: networkcontexts.networking.datumapis.com
+spec:
+  group: networking.datumapis.com
+  names:
+    kind: NetworkContext
+    listKind: NetworkContextList
+    plural: networkcontexts
+    singular: networkcontext
+  scope: Namespaced
+  versions:
+    - name: v1alpha
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          x-kubernetes-preserve-unknown-fields: true

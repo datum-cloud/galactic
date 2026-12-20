@@ -1,0 +1,75 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: masque-authority-workload-identity
+  namespace: masque-system
+rules:
+  - apiGroups: [galactic.datumapis.com]
+    resources: [networkworkloadidentities]
+    verbs: [get, list, watch]
+  - apiGroups: [galactic.datumapis.com]
+    resources: [networkworkloadidentities/status]
+    verbs: [get, update, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: masque-authority-workload-identity
+  namespace: masque-system
+subjects:
+  - kind: ServiceAccount
+    name: masque-authority
+    namespace: masque-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: masque-authority-workload-identity
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: masque-authority-workload-identity
+  namespace: masque-workload-identity
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, watch, create, update, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: masque-authority-workload-identity
+  namespace: masque-workload-identity
+subjects:
+  - kind: ServiceAccount
+    name: masque-authority
+    namespace: masque-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: masque-authority-workload-identity
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: masque-authority-workload-identity
+rules:
+  - apiGroups: [galactic.datumapis.com]
+    resources: [edgeservices]
+    verbs: [list, watch]
+  - apiGroups: [networking.datumapis.com]
+    resources: [networkcontexts]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: masque-authority-workload-identity
+subjects:
+  - kind: ServiceAccount
+    name: masque-authority
+    namespace: masque-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: masque-authority-workload-identity

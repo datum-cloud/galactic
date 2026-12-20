@@ -111,6 +111,7 @@ type serveOptions struct {
 	provider, providerSA, cell, listen, metricsListen, certFile, keyFile, audience string
 	sweep, maxSkew                                                                 time.Duration
 	resolverAddresses                                                              []string
+	workloadIdentity                                                               bool
 }
 
 func newServeCommand(namespace *string) *cobra.Command {
@@ -136,6 +137,8 @@ func newServeCommand(namespace *string) *cobra.Command {
 		"The cell's maximum wall-clock error; must match galactic-controller's and galactic-edge's")
 	f.StringSliceVar(&o.resolverAddresses, "resolver-address", nil,
 		"Private DNS resolver IPv6 address an authorized key's routes may include as a /128 outside its VPC; repeatable")
+	f.BoolVar(&o.workloadIdentity, "workload-identity", false,
+		"Write each NetworkWorkloadIdentity's pool and configuration in this cell, for the provider's token admission")
 	return cmd
 }
 
@@ -187,6 +190,10 @@ func serve(parent context.Context, namespace string, o *serveOptions) error {
 	go a.RunSessions(ctx)
 	go (&authority.AuthorizedKeyController{Client: c, Namespace: namespace, Provider: o.provider, Cell: o.cell,
 		ResolverAddresses: resolvers, Log: slog.Default()}).Run(ctx)
+	if o.workloadIdentity {
+		go (&authority.WorkloadIdentityController{Client: c, Namespace: namespace, Provider: o.provider, Cell: o.cell,
+			Log: slog.Default()}).Run(ctx)
+	}
 	errc := make(chan error, 2)
 	go func() { errc <- srv.ListenAndServeTLS("", "") }()
 	go func() { errc <- metricsSrv.ListenAndServe() }()
