@@ -26,6 +26,7 @@ references:
         - "[.]ExternalTailnetReportList$"
         - "[.]MASQUEAuthorizedKeyList$"
         - "[.]MASQUEEndpointList$"
+        - "[.]NetworkWorkloadIdentityList$"
         - "[.]TailnetAuthKeyList$"
         - "[.]TailnetDeviceList$"
         - "[.]TailnetList$"

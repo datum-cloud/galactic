@@ -3,6 +3,7 @@ kind: Kustomization
 resources:
   - galactic.datumapis.com_masqueendpoints.yaml
   - galactic.datumapis.com_masqueauthorizedkeys.yaml
+  - galactic.datumapis.com_networkworkloadidentities.yaml
   - galactic.datumapis.com_bgpadvertisements.yaml
   - galactic.datumapis.com_bgpcommunitysets.yaml
   - galactic.datumapis.com_bgppeerprofiles.yaml

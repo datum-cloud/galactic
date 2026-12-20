@@ -36,6 +36,7 @@ docs/enhancements/networking/galactic-edge).
 - [ExternalTailnetReport](#externaltailnetreport)
 - [MASQUEAuthorizedKey](#masqueauthorizedkey)
 - [MASQUEEndpoint](#masqueendpoint)
+- [NetworkWorkloadIdentity](#networkworkloadidentity)
 - [Tailnet](#tailnet)
 - [TailnetAuthKey](#tailnetauthkey)
 - [TailnetDevice](#tailnetdevice)
@@ -564,6 +565,7 @@ _Appears in:_
 - [EdgeListenerSpec](#edgelistenerspec)
 - [EdgeRouteSpec](#edgeroutespec)
 - [EdgeServiceSpec](#edgeservicespec)
+- [NetworkWorkloadIdentitySpec](#networkworkloadidentityspec)
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
@@ -1530,6 +1532,128 @@ _Appears in:_
 | `instances` _[MASQUEEndpointInstanceStatus](#masqueendpointinstancestatus) array_ |  |  |  |
 
 
+#### NetworkWorkloadIdentity
+
+
+
+NetworkWorkloadIdentity lets workloads join one network with the identity
+their platform gives them: it carries the network's workload identity
+configuration and address pool to the cells that serve the network.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `galactic.datumapis.com/v1alpha1` | | |
+| `kind` _string_ | `NetworkWorkloadIdentity` | | |
+| `kind` _string_ | Kind is a string value representing the REST resource this object represents.<br />Servers may infer this from the endpoint the client submits requests to.<br />Cannot be updated.<br />In CamelCase.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds |  |  |
+| `apiVersion` _string_ | APIVersion defines the versioned schema of this representation of an object.<br />Servers should convert recognized schemas to the latest internal value, and<br />may reject unrecognized values.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources |  |  |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[NetworkWorkloadIdentitySpec](#networkworkloadidentityspec)_ |  |  |  |
+| `status` _[NetworkWorkloadIdentityStatus](#networkworkloadidentitystatus)_ |  |  |  |
+
+
+#### NetworkWorkloadIdentityPool
+
+
+
+NetworkWorkloadIdentityPool is the address pool of a network's workload
+identity sessions in the cell. Its ranges must be disjoint and inside the
+VPC's networks, and must not overlap the ranges of the VPC's authorized
+keys or allocation ledgers.
+
+
+
+_Appears in:_
+- [NetworkWorkloadIdentitySpec](#networkworkloadidentityspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `prefix` _string_ | Prefix is the IPv6 range, inside the VPC, each session takes a /96<br />from: a masked CIDR from /64 to /96. |  | MaxLength: 43 <br /> |
+| `clientPool` _string_ | ClientPool is the IPv6 range, inside the VPC, the provider's<br />attachments to the pool take their addresses from: a masked CIDR from<br />/64 to /120. |  | MaxLength: 43 <br /> |
+
+
+#### NetworkWorkloadIdentitySpec
+
+
+
+NetworkWorkloadIdentitySpec lets workloads join one network with the
+identity their platform gives them, in each cell it is delivered to.
+
+
+
+_Appears in:_
+- [NetworkWorkloadIdentity](#networkworkloadidentity)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `providerRef` _[EdgeProviderReference](#edgeproviderreference)_ | ProviderRef is the EdgeProvider that admits the network's workloads, and<br />that the pool grants. |  |  |
+| `vpcRef` _[NetworkWorkloadIdentityVPCReference](#networkworkloadidentityvpcreference)_ | VPCRef is the network's VPC in the cell. |  |  |
+| `networkUID` _string_ | NetworkUID is the UID of the network the VPC belongs to in the<br />control plane. The VPC is used only while the network context that<br />controls it carries this UID, so a network re-created under the same<br />name never inherits these settings. |  | MaxLength: 128 <br />MinLength: 1 <br /> |
+| `pool` _[NetworkWorkloadIdentityPool](#networkworkloadidentitypool)_ | Pool is the network's address pool in the cell. |  |  |
+| `trafficPolicy` _[NetworkWorkloadIdentityTrafficPolicy](#networkworkloadidentitytrafficpolicy)_ | TrafficPolicy holds the rules for the sessions' traffic. An omitted<br />direction, or no TrafficPolicy at all, denies that direction. |  |  |
+| `configuration` _string_ | Configuration is the network's workload identity configuration, as<br />JSON: its audiences, revision, renderedAt, issuers and rules, without<br />network, which the cell adds. It is a string so that it reaches the<br />cell byte for byte. |  | MaxLength: 524288 <br />MinLength: 2 <br /> |
+| `enabled` _boolean_ | Enabled false requests the removal of the network's settings and pool<br />from the cell, without deleting the resource. |  |  |
+
+
+#### NetworkWorkloadIdentityStatus
+
+
+
+NetworkWorkloadIdentityStatus reports what the grant authority wrote in
+the cell.
+
+
+
+_Appears in:_
+- [NetworkWorkloadIdentity](#networkworkloadidentity)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `observedGeneration` _integer_ | ObservedGeneration is the generation the rest of the status describes. |  |  |
+| `vpcUID` _string_ | VPCUID is the UID of the VPC the settings and pool were written for. |  |  |
+| `revision` _integer_ | Revision is the revision of the configuration written to the cell. |  |  |
+| `renderedAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#time-v1-meta)_ | RenderedAt is the configuration's renderedAt written to the cell. |  |  |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#condition-v1-meta) array_ | Conditions holds Ready. A writer counts Ready only while the Ready<br />condition's own observedGeneration equals metadata.generation. |  |  |
+
+
+#### NetworkWorkloadIdentityTrafficPolicy
+
+
+
+NetworkWorkloadIdentityTrafficPolicy is the traffic policy of a network's
+workload identity sessions, one rule list for each direction.
+
+
+
+_Appears in:_
+- [NetworkWorkloadIdentitySpec](#networkworkloadidentityspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `ingress` _[TrafficPolicySpec](#trafficpolicyspec)_ | Ingress decides traffic delivered to the sessions from the VPC. |  |  |
+| `egress` _[TrafficPolicySpec](#trafficpolicyspec)_ | Egress decides traffic the sessions send into the VPC. |  |  |
+
+
+#### NetworkWorkloadIdentityVPCReference
+
+
+
+NetworkWorkloadIdentityVPCReference names a VPC.
+
+
+
+_Appears in:_
+- [NetworkWorkloadIdentitySpec](#networkworkloadidentityspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `namespace` _string_ |  |  | MaxLength: 63 <br />MinLength: 1 <br /> |
+| `name` _string_ |  |  | MaxLength: 253 <br />MinLength: 1 <br /> |
+
+
 #### NodeBindingStatus
 
 
@@ -1930,6 +2054,7 @@ a packet, and a packet no rule matches is denied.
 
 _Appears in:_
 - [MASQUEAuthorizedKeyTrafficPolicy](#masqueauthorizedkeytrafficpolicy)
+- [NetworkWorkloadIdentityTrafficPolicy](#networkworkloadidentitytrafficpolicy)
 - [TrafficPolicy](#trafficpolicy)
 
 | Field | Description | Default | Validation |
