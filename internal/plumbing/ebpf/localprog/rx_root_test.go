@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -45,6 +46,7 @@ const (
 	rxDenied    = 9 // the backend port the guest's policy denies on PublicService
 	rxTPToken   = 0x4138
 	rxTPMark    = 0x0de10000
+	rxXDPSKB    = 1 << 1
 	rxXDPDrv    = 1 << 2
 )
 
@@ -280,6 +282,11 @@ func (r *rxRig) gateway(proto uint8, vip netip.Addr, port uint16, sid netip.Addr
 // on pub0, with a correct checksum.
 func (r *rxRig) send(proto uint8, src, dst netip.Addr, sport, dport uint16, payload string) {
 	r.t.Helper()
+	r.transmit(r.tx, r.frame(proto, src, dst, sport, dport, payload))
+}
+
+// frame builds the frame send writes.
+func (r *rxRig) frame(proto uint8, src, dst netip.Addr, sport, dport uint16, payload string) []byte {
 	l4 := l4Segment(proto, sport, dport, payload)
 	frame := append([]byte{}, r.pub.Attrs().HardwareAddr...)
 	frame = append(frame, r.cli.Attrs().HardwareAddr...)
@@ -303,8 +310,13 @@ func (r *rxRig) send(proto uint8, src, dst netip.Addr, sport, dport uint16, payl
 		frame = append(frame, 0x08, 0x00)
 		frame = append(frame, hdr...)
 	}
-	frame = append(frame, l4...)
-	if err := unix.Sendto(r.tx, frame, 0, &unix.SockaddrLinklayer{Ifindex: r.cli.Attrs().Index,
+	return append(frame, l4...)
+}
+
+// transmit writes b from the client to pub0 through the packet socket fd.
+func (r *rxRig) transmit(fd int, b []byte) {
+	r.t.Helper()
+	if err := unix.Sendto(fd, b, 0, &unix.SockaddrLinklayer{Ifindex: r.cli.Attrs().Index,
 		Halen: 6, Addr: [8]byte(append(append([]byte{}, r.pub.Attrs().HardwareAddr...), 0, 0))}); err != nil {
 		r.t.Fatal(err)
 	}
@@ -519,5 +531,149 @@ func TestLocalRxRoot_GLM1Unchanged(t *testing.T) {
 	r.wantDelivered(frame, unix.IPPROTO_UDP, rxClient6, 41000, 53)
 	if got := r.stat("rx_deliver"); got != 1 {
 		t.Errorf("lt_stats[rx_deliver] = %d, want 1", got)
+	}
+}
+
+// rxTapMTU is a guest's MTU below pub0's 1500.
+const rxTapMTU = 1440
+
+// smallTap gives the guest's TAP MTU rxTapMTU.
+func (r *rxRig) smallTap() {
+	r.t.Helper()
+	r.in(func() error { return netlink.LinkSetMTU(r.tap, rxTapMTU) })
+}
+
+// fabric makes pub0 receive from the fabric too: usid_ingress runs after
+// local_rx, and the VPC's table routes the guest to its TAP.
+func (r *rxRig) fabric() {
+	r.t.Helper()
+	r.in(func() error {
+		if err := os.WriteFile("/proc/sys/net/ipv6/conf/all/forwarding", []byte("1"), 0o644); err != nil {
+			return err
+		}
+		if err := netlink.RouteAdd(&netlink.Route{LinkIndex: r.tap.Attrs().Index, Table: rxTable,
+			Dst: &net.IPNet{IP: net.IP(rxGuest.AsSlice()), Mask: net.CIDRMask(128, 128)}}); err != nil {
+			return err
+		}
+		return netlink.FilterAdd(&netlink.BpfFilter{
+			FilterAttrs: netlink.FilterAttrs{LinkIndex: r.pub.Attrs().Index, Parent: netlink.HANDLE_MIN_INGRESS,
+				Priority: 2, Protocol: unix.ETH_P_ALL},
+			Fd: r.usid.UsidIngress.FD(), Name: "usid-ingress", DirectAction: true,
+		})
+	})
+}
+
+// sendEncapsulated sends the packet send would, inside the outer IPv6 header
+// another node's gateway puts on it for the backend sid.
+func (r *rxRig) sendEncapsulated(sid, src, dst netip.Addr, sport, dport uint16, payload string) {
+	r.t.Helper()
+	inner := r.frame(unix.IPPROTO_UDP, src, dst, sport, dport, payload)
+	outer := append(append([]byte{}, inner[:14]...), 0x60, 0, 0, 0)
+	outer = binary.BigEndian.AppendUint16(outer, uint16(len(inner)-14)) //nolint:gosec // small
+	outer = append(outer, unix.IPPROTO_IPV6, 64)
+	s, d := rxSID(rxNode+1, rxArgument, 0).As16(), sid.As16()
+	outer = append(append(outer, s[:]...), d[:]...)
+	r.transmit(r.tx, append(outer, inner[14:]...))
+}
+
+// TestLocalRxRoot_OversizeMatchesTheFabricPath sends the same VIP packet to
+// one guest, whose TAP's MTU is below the uplink's, through the gateway on its
+// node and encapsulated from another node. Both paths deliver a packet of the
+// TAP's MTU, and drop and count one a byte longer.
+func TestLocalRxRoot_OversizeMatchesTheFabricPath(t *testing.T) {
+	r := newRxRig(t)
+	r.smallTap()
+	r.fabric()
+	sid := rxSID(rxNode, rxArgument, rxSlot)
+	r.gateway(unix.IPPROTO_UDP, rxVIP6, rxPort, sid)
+	paths := []struct {
+		name    string
+		send    func(payload string)
+		dropped func() uint64
+	}{
+		{"local", func(p string) { r.send(unix.IPPROTO_UDP, rxClient6, rxVIP6, 41000, rxPort, p) },
+			func() uint64 { return r.stat("rx_too_big") }},
+		{"fabric", func(p string) { r.sendEncapsulated(sid, rxClient6, rxVIP6, 41000, rxPort, p) },
+			func() uint64 { return shardStat(r.t, r.usid.DropReasons, prog.DropReasonFibFragNeeded) }},
+	}
+	for _, path := range paths {
+		for _, tc := range []struct {
+			name    string
+			size    int
+			deliver bool
+		}{{"fits", rxTapMTU, true}, {"one byte over", rxTapMTU + 1, false}} {
+			t.Run(path.name+"/"+tc.name, func(t *testing.T) {
+				r.t = t
+				marker := path.name + "-" + tc.name
+				before := path.dropped()
+				path.send(marker + strings.Repeat(".", tc.size-40-8-len(marker)))
+				frame, ok := r.arrived(marker, 500*time.Millisecond)
+				if ok != tc.deliver {
+					t.Fatalf("delivered %t, want %t", ok, tc.deliver)
+				}
+				want := before + 1
+				if tc.deliver {
+					want = before
+					r.wantDelivered(frame, unix.IPPROTO_UDP, rxClient6, 41000, rxBackend)
+				}
+				if got := path.dropped(); got != want {
+					t.Errorf("packets counted too big = %d, want %d", got, want)
+				}
+			})
+		}
+	}
+}
+
+// TestLocalRxRoot_MergedPacketJudgedPerSegment covers a TCP packet the
+// receiving device merged, which generic XDP hands on whole: it is delivered
+// while each of its segments fits the TAP, and dropped when one does not.
+func TestLocalRxRoot_MergedPacketJudgedPerSegment(t *testing.T) {
+	const headers = 40 + 20
+	r := newRxRig(t)
+	r.smallTap()
+	r.gateway(unix.IPPROTO_TCP, rxVIP6, rxPort, rxSID(rxNode, rxArgument, rxSlot))
+	var tx int
+	r.in(func() error {
+		if err := netlink.LinkSetXdpFdWithFlags(r.pub, -1, rxXDPDrv); err != nil {
+			return err
+		}
+		if err := netlink.LinkSetXdpFdWithFlags(r.pub, r.edge.EdgeLb.FD(), rxXDPSKB); err != nil {
+			return err
+		}
+		var err error
+		if tx, err = packetSocket(r.cli.Attrs().Index); err != nil {
+			return err
+		}
+		return unix.SetsockoptInt(tx, unix.SOL_PACKET, unix.PACKET_VNET_HDR, 1)
+	})
+	t.Cleanup(func() { _ = unix.Close(tx) })
+	for _, tc := range []struct {
+		name    string
+		segment int
+		deliver bool
+	}{{"fits", rxTapMTU - headers, true}, {"one byte over", rxTapMTU - headers + 1, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r.t = t
+			marker := "merged-" + tc.name
+			payload := marker + strings.Repeat(".", 3*tc.segment-len(marker))
+			frame := r.frame(unix.IPPROTO_TCP, rxClient6, rxVIP6, 42000, rxPort, payload)
+			frame[14+40+13] = 0x10 // ACK: a SYN is never merged.
+			vnet := []byte{unix.VIRTIO_NET_HDR_F_NEEDS_CSUM, unix.VIRTIO_NET_HDR_GSO_TCPV6}
+			for _, n := range []int{14 + headers, tc.segment, 14 + 40, csumOffset(unix.IPPROTO_TCP)} {
+				vnet = binary.NativeEndian.AppendUint16(vnet, uint16(n)) //nolint:gosec // small
+			}
+			before := mustStats(t, r.local.Maps.Stats)
+			r.transmit(tx, append(vnet, frame...))
+			if _, ok := r.arrived(marker, 500*time.Millisecond); ok != tc.deliver {
+				t.Fatalf("delivered %t, want %t; Local stats %v", ok, tc.deliver, mustStats(t, r.local.Maps.Stats))
+			}
+			stat := "rx_too_big"
+			if tc.deliver {
+				stat = "rx_deliver"
+			}
+			if got := r.stat(stat); got != before[stat]+1 {
+				t.Errorf("lt_stats[%s] = %d, want %d", stat, got, before[stat]+1)
+			}
+		})
 	}
 }

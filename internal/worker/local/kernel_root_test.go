@@ -6,6 +6,7 @@ package local
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/vishvananda/netlink"
@@ -153,6 +154,53 @@ func TestEntryPathsRoot(t *testing.T) {
 				s["link_reply"] == 0 || s["link_reply_deny"] == 0 || s["link_nat"] == 0 || s["link_nat_deny"] == 0 {
 				t.Fatalf("counters %v: a path was never taken", s)
 			}
+		})
+	}
+}
+
+// TestTAPBelowUplinkMTURoot covers a guest at MTU 1440 behind a 1500-byte
+// receiving device: the destination is Ready, a 1440-byte packet and its reply
+// cross, and a packet one byte longer is dropped and counted without taking
+// the destination out.
+func TestTAPBelowUplinkMTURoot(t *testing.T) {
+	const tapMTU, headers = 1440, 40 + 8
+	for _, cell := range cells {
+		t.Run(fmt.Sprintf("%s-%s", cell.name, cell.mode), func(t *testing.T) {
+			r := newRig(t, cell.name, cell.mode)
+			v := r.vpcs[0]
+			claims := r.claims(v)[:1]
+			r.in(r.node, func() error {
+				rx, err := netlink.LinkByName(r.rx)
+				if err != nil {
+					return err
+				}
+				if rx.Attrs().MTU != 1500 {
+					return fmt.Errorf("the receiving device's MTU is %d, want 1500", rx.Attrs().MTU)
+				}
+				tap, err := netlink.LinkByName(v.tap)
+				if err != nil {
+					return err
+				}
+				return netlink.LinkSetMTU(tap, tapMTU)
+			})
+			wantReady(t, r.reconcile(v.vpc, claims), claims)
+
+			sock := r.clientSocket(40000)
+			before := r.stats()
+			fits := strings.Repeat("f", tapMTU-headers)
+			sock.send(t, v.vip, 7, fits)
+			v.guest.expect(t, fits)
+			v.guest.send(t, v.vip, client, 7, 40000, fits, false)
+			sock.expect(t, v.vip, fits)
+
+			oversize := strings.Repeat("o", tapMTU-headers+1)
+			sock.send(t, v.vip, 7, oversize)
+			v.guest.absent(t, oversize)
+			after := r.stats()
+			if after["rx_too_big"] != before["rx_too_big"]+1 || after["rx_deliver"] != before["rx_deliver"]+1 {
+				t.Fatalf("counters before %v after %v: want one packet delivered and one too big", before, after)
+			}
+			wantReady(t, r.reconcile(v.vpc, claims), claims)
 		})
 	}
 }

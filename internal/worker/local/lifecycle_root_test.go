@@ -255,8 +255,8 @@ func TestHookWithdrawalAndRepairRoot(t *testing.T) {
 	r.in(r.node, func() error { return attach.AttachDeliver(r.usid.TpDeliver, a.tap) })
 	wantReady(t, r.reconcile(a.vpc, claims), claims)
 
-	// A TAP whose MTU is below the receiving device's would lose what the
-	// redirect does not check.
+	// A TAP's MTU may be below the receiving device's, which local_rx
+	// enforces packet by packet, but not below the pair's.
 	r.in(r.node, func() error {
 		l, err := netlink.LinkByName(a.tap)
 		if err != nil {
@@ -264,7 +264,9 @@ func TestHookWithdrawalAndRepairRoot(t *testing.T) {
 		}
 		return netlink.LinkSetMTU(l, 1280)
 	})
-	wantState(t, r.reconcile(a.vpc, claims), tapClaim, true, false, true, workerv1alpha1.ReasonHandoffMTUTooSmall)
+	st = r.reconcile(a.vpc, claims)
+	wantReady(t, st, claims[:1])
+	wantState(t, st, natClaim, true, false, true, workerv1alpha1.ReasonHandoffMTUTooSmall)
 	r.in(r.node, func() error {
 		l, err := netlink.LinkByName(a.tap)
 		if err != nil {
