@@ -21,9 +21,9 @@ Pick a placement profile:
 
 [Node labels](../operations/node-labels.md#combined-placement) defines both
 placements. The allowlist is the same in both: `galactic-router` may use
-`fabric.routes`, `galactic-nat` `local.veth_pair` and `fabric.srv6`, and
-`galactic-gateway` `local.tap` and `fabric.srv6`. A caller needs its handoff's
-capability for every claim, Local or Fabric
+`fabric.routes`, `galactic-nat` `local.veth_pair` and `fabric.srv6` with
+`egressShardClaims`, and `galactic-gateway` `local.tap` and `fabric.srv6`. A
+caller needs its handoff's capability for every claim, Local or Fabric
 ([contract](contract.md#capabilities)). `tests/manifests/worker-profiles/`
 composes each placement with the namespace, CNI, router, NAT and gateway, and
 is the rendered example:

@@ -148,3 +148,89 @@ func TestInstallOrderedEgress_OwnShardNotServing(t *testing.T) {
 		})
 	}
 }
+
+// installFirst runs a VPC's first ordered-mode ADD on this node, before any
+// egress_local_shard row exists, with ownShard answering for the node.
+func installFirst(t *testing.T, shardSIDs string, ownShard OwnShardFn) (*egressroutemap.EgressRouteTable, error) {
+	t.Helper()
+	table := egressroutemap.NewEgressRouteTable(memTable{})
+	return table, installFirstEgress(nil, table, 7, 0x21, netip.Addr{},
+		EgressConfig{ShardSIDs: shardSIDs, NAT64Prefix: testNAT64Prefix}, ownShard)
+}
+
+func ownShardIs(sid string) OwnShardFn {
+	return func() (netip.Addr, error) { return netip.MustParseAddr(sid), nil }
+}
+
+// TestInstallFirstEgress_OwnShardOnlyWithoutRow is a VPC's first attachment
+// on a node whose list holds only its own shard. The row needs the attachment
+// to exist, so ADD must succeed without it, and the sweep must keep the
+// routes while the row is missing.
+func TestInstallFirstEgress_OwnShardOnlyWithoutRow(t *testing.T) {
+	onlyRemoteResolves(t)
+	table, err := installFirst(t, ownShardSID, ownShardIs(ownShardSID))
+	if err != nil {
+		t.Fatalf("first ADD = %v, want success", err)
+	}
+	requireLocalEntries(t, table, defaultPrefix, testNAT64Prefix)
+
+	if _, err := table.Refresh(nil, []net.IP{net.ParseIP(ownShardSID)},
+		egressroutemap.WithLocalShards(map[uint32]egressroutemap.LocalShard{})); err != nil {
+		t.Fatal(err)
+	}
+	requireLocalEntries(t, table, defaultPrefix, testNAT64Prefix)
+}
+
+// TestInstallFirstEgress_RemoteShardWins checks that a reachable remote shard
+// carries a first attachment, whose own shard is not serving yet, and that
+// the node's own shard is not looked up.
+func TestInstallFirstEgress_RemoteShardWins(t *testing.T) {
+	onlyRemoteResolves(t)
+	table, err := installFirst(t, ownShardSID+","+remoteShardSID, func() (netip.Addr, error) {
+		t.Error("looked up the node's own shard although a remote one is usable")
+		return netip.Addr{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := ShardSIDsForTenant([]net.IP{net.ParseIP(remoteShardSID)}, 0x21)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sid, ok, err := table.Lookup(7, egressroutemap.DefaultPrefix); err != nil || !ok || !sid.Equal(want[0]) {
+		t.Errorf("::/0 = %s (present %t, err %v), want the remote shard %s", sid, ok, err, want[0])
+	}
+}
+
+// TestInstallFirstEgress_StillFails checks that ADD keeps failing with the
+// existing error, and writes nothing, when the node's own shard cannot stand
+// in for the configured ones.
+func TestInstallFirstEgress_StillFails(t *testing.T) {
+	const unreachableSID = "2001:db8:ff01:b:e001::"
+	errLookup := errors.New("API server unreachable")
+	answer := func(err error) OwnShardFn {
+		return func() (netip.Addr, error) { return netip.Addr{}, err }
+	}
+	for name, tc := range map[string]struct {
+		shards   string
+		ownShard OwnShardFn
+		wantErr  error
+	}{
+		"no lookup":              {shards: ownShardSID},
+		"no shard on the node":   {shards: ownShardSID, ownShard: answer(nil)},
+		"own shard not in list":  {shards: unreachableSID, ownShard: ownShardIs(ownShardSID)},
+		"own shard lookup fails": {shards: ownShardSID, ownShard: answer(errLookup), wantErr: errLookup},
+	} {
+		t.Run(name, func(t *testing.T) {
+			onlyRemoteResolves(t)
+			table, err := installFirst(t, tc.shards, tc.ownShard)
+			if !errors.Is(err, srv6.ErrNoShardResolvable) {
+				t.Errorf("err = %v, want %v", err, srv6.ErrNoShardResolvable)
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Errorf("err = %v, want it to wrap %v", err, tc.wantErr)
+			}
+			requireLocalEntries(t, table)
+		})
+	}
+}

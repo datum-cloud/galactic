@@ -89,6 +89,9 @@ type Registration struct {
 	// the VRF's ::/0 NAT66 default. Empty is valid and registers nothing.
 	LocalPrefixes []string
 	Egress        EgressConfig
+	// OwnShard is called only when no configured shard is usable, and may be
+	// nil. See installFirstEgress.
+	OwnShard OwnShardFn
 	// PreserveLegacyReturn prepares an existing legacy path before changing
 	// the VPC's shared vrf_table row. The CNI caller holds the VPC fence.
 	PreserveLegacyReturn func(usidmap.VRFEntry, uint32) error
@@ -122,7 +125,7 @@ func RegisterDatapath(pinDir string, r Registration) (registered bool, err error
 	// optional routing plugin in this chain may be absent from a given
 	// conflist, and this route must exist wherever a shard is configured, so
 	// it is written here.
-	if err := installEgressRoutes(pinDir, vrfTableID, r.Argument, r.Egress); err != nil {
+	if err := installEgressRoutes(pinDir, vrfTableID, r.Argument, r.Egress, r.OwnShard); err != nil {
 		return false, fmt.Errorf("install NAT66 default egress route: %w", err)
 	}
 
@@ -492,12 +495,15 @@ func registerLocalEgressRoutesIn(
 // the inner destination.
 //
 // No shard configured is not an error and installs nothing. A shard SID that
-// is invalid, or that has no reachable route yet, is an error.
+// is invalid is an error, and so is a list with no usable shard, unless it
+// names the shard ownShard returns; see installFirstEgress.
 //
 // Where the installer runs the cluster's shards as groups (hashed mode), the
 // routes name the group serving each route's class instead of one shard, and
 // the static shard list is not read; see installVRFEgress.
-func installEgressRoutes(pinDir string, vrfTableID uint32, argument uint16, cfg EgressConfig) error {
+func installEgressRoutes(
+	pinDir string, vrfTableID uint32, argument uint16, cfg EgressConfig, ownShard OwnShardFn,
+) error {
 	groups, groupsCloser, err := openShardGroupsFn(pinDir)
 	if err != nil {
 		return err
@@ -519,8 +525,7 @@ func installEgressRoutes(pinDir string, vrfTableID uint32, argument uint16, cfg 
 	if err != nil {
 		return err
 	}
-	_, err = installVRFEgress(groups, table, vrfTableID, argument, local, cfg, nil)
-	return err
+	return installFirstEgress(groups, table, vrfTableID, argument, local, cfg, ownShard)
 }
 
 // pinnedLocalShardSID returns the shard SID of vrfTableID's row in the

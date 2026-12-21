@@ -53,7 +53,8 @@ type Summary struct {
 	// Bindings are keyed Kind/namespace/name, each subject as
 	// Kind/namespace/name -> role Kind/name.
 	Bindings map[string][]string `json:"bindings"`
-	// WorkerAllowlist is each ServiceAccount's Worker capabilities.
+	// WorkerAllowlist is each ServiceAccount's Worker capabilities, plus
+	// egressShardClaims for one the allowlist lets claim EgressShards.
 	WorkerAllowlist map[string][]string `json:"workerAllowlist,omitempty"`
 }
 
@@ -246,8 +247,9 @@ func (s *Summary) add(kind string, doc []byte) error {
 		}
 		var f struct {
 			ServiceAccounts []struct {
-				ServiceAccount string   `json:"serviceAccount"`
-				Capabilities   []string `json:"capabilities"`
+				ServiceAccount    string   `json:"serviceAccount"`
+				Capabilities      []string `json:"capabilities"`
+				EgressShardClaims bool     `json:"egressShardClaims"`
 			} `json:"serviceAccounts"`
 		}
 		if err := yaml.UnmarshalStrict([]byte(o.Data["allowlist.yaml"]), &f); err != nil {
@@ -256,6 +258,9 @@ func (s *Summary) add(kind string, doc []byte) error {
 		s.WorkerAllowlist = map[string][]string{}
 		for _, sa := range f.ServiceAccounts {
 			caps := slices.Clone(sa.Capabilities)
+			if sa.EgressShardClaims {
+				caps = append(caps, "egressShardClaims")
+			}
 			slices.Sort(caps)
 			s.WorkerAllowlist[sa.ServiceAccount] = caps
 		}

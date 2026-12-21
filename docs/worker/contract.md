@@ -512,7 +512,9 @@ on this node keeps the remote shards. The row gates both egress modes:
   about a second. CNI ADD reads the row too: it writes the same
   `PassThroughLocalNAT` class route when the row's shard comes before every
   shard that resolves, and otherwise points the route at the first shard that
-  resolves
+  resolves. When none resolves and the list names the node's own programmed
+  shard, ADD writes the class route ahead of the row, because the row needs
+  the attachment that ADD is creating
   ([Per-node shard order](../nat/configuration.md#per-node-shard-order)).
 
 In either mode `local_link_rx` leaves Neighbor Discovery, and anything to a

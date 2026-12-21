@@ -129,6 +129,48 @@ func installOrderedEgress(
 	return installEgressRoutesIn(table, vrfTableID, tenantSIDs, local, cfg.NAT64Prefix, exists)
 }
 
+// OwnShardFn returns the SID of the EgressShard running on this node, or the
+// zero Addr when it runs none that is translating.
+type OwnShardFn func() (netip.Addr, error)
+
+// installFirstEgress is installVRFEgress for CNI ADD, which may run before the
+// VRF has an egress_local_shard row.
+//
+// Galactic Worker writes that row only for a VPC with an admitted attachment
+// on this node whose interface is registered, and ADD publishes both after
+// these routes. So when no shard is usable, failing the ADD of the VPC's first
+// attachment would keep the row from ever being written. If the static list
+// names this node's own shard, ADD writes the PassThroughLocalNAT routes ahead
+// of the row instead. Until the row and the VPC's pair exist, translated
+// destinations are dropped by the VRF's unreachable default. The sweep moves
+// the routes to a remote shard if one resolves first.
+//
+// A usable remote shard still wins, since it carries traffic at once. In
+// hashed mode the routes name shard groups, which ownShard does not change, so
+// the error stands.
+func installFirstEgress(
+	groups shardGroupReader, table *egressroutemap.EgressRouteTable, vrfTableID uint32, argument uint16,
+	local netip.Addr, cfg EgressConfig, ownShard OwnShardFn,
+) error {
+	_, err := installVRFEgress(groups, table, vrfTableID, argument, local, cfg, nil)
+	if !errors.Is(err, srv6.ErrNoShardResolvable) || ownShard == nil {
+		return err
+	}
+	own, ownErr := ownShard()
+	if ownErr != nil {
+		return errors.Join(err, fmt.Errorf("look up this node's own egress shard: %w", ownErr))
+	}
+	if !own.IsValid() {
+		return err
+	}
+	if _, err := installVRFEgress(groups, table, vrfTableID, argument, own, cfg, nil); err != nil {
+		return err
+	}
+	slog.Info("No egress shard is usable yet; installed this VRF's routes onto this node's own shard, "+
+		"which carries them once Galactic Worker serves the VPC", "vrfTable", vrfTableID, "shardSID", own)
+	return nil
+}
+
 // localShardReader is what installing a VRF's egress routes needs from
 // egress_local_shard. *egressroutemap.LocalShardTable implements it.
 type localShardReader interface {

@@ -265,3 +265,25 @@ func TestAllowlistEgressShardClaims(t *testing.T) {
 		t.Error("a nil allowlist grants EgressShard claims")
 	}
 }
+
+// TestShippedAllowlistLetsNATClaimEgressShards checks the allowlist that
+// deployments compose. galactic-nat's claims name its own EgressShard, so
+// without the grant the Worker refuses them and no VPC's NAT pair is served.
+func TestShippedAllowlistLetsNATClaimEgressShards(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "config", "galactic-worker", "base", "allowlist.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := ParseAllowlist(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !a.EgressShardClaims("galactic-system/galactic-nat") {
+		t.Error("the shipped allowlist does not let galactic-nat claim EgressShards")
+	}
+	for _, sa := range []string{"galactic-system/galactic-gateway", "galactic-system/galactic-router"} {
+		if a.EgressShardClaims(sa) {
+			t.Errorf("the shipped allowlist lets %s claim EgressShards", sa)
+		}
+	}
+}

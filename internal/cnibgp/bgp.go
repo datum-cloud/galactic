@@ -35,6 +35,7 @@ import (
 
 	"github.com/containernetworking/cni/pkg/skel"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -152,6 +153,8 @@ type bgpConfig struct {
 	routerName  string
 	srv6Locator string
 	nodeID      int32
+	// ownShard looks up this node's own egress shard; nil looks up none.
+	ownShard attachreg.OwnShardFn
 }
 
 // routeTarget returns the route target in "ASN:NN" form; see
@@ -367,6 +370,7 @@ func publishFenced(
 	// Not tracked for rollback: the vrf_table entry is shared by every
 	// attachment on this VPC and node, like the BGPVRFInstance above.
 	scope := sidecarreturn.Scope{K8s: k8s, Namespace: namespace, Node: nodeName, VPC: cfg.vpc, Router: bgp.routerName}
+	bgp.ownShard = func() (netip.Addr, error) { return ownEgressShard(ctx, k8s, nodeName, namespace) }
 	registered, err := registerEBPFDatapath(
 		bgp, cfg.vpc, cfg.vpcAttachment, cfg.ifaceType, uint16(vrfID), ebpfPinDir, localEgressPrefixes(ipamResult),
 		func(row usidmap.VRFEntry, table uint32) error { return scope.Preserve(ctx, row, table) },
@@ -586,8 +590,40 @@ func registerEBPFDatapath(
 		Argument:             argument,
 		LocalPrefixes:        prefixes,
 		Egress:               egressConfig(),
+		OwnShard:             bgp.ownShard,
 		PreserveLegacyReturn: preserveLegacyReturn,
 	})
+}
+
+// ownEgressShard returns the SID of the EgressShard running on node, or the
+// zero Addr when this node's tenants could use none. It applies the rule
+// galactic-nat does before it claims a VPC's pair: exactly one shard not being
+// deleted targets the node, and it reports a SID and Programmed=True.
+func ownEgressShard(ctx context.Context, k8s client.Client, node, namespace string) (netip.Addr, error) {
+	var shards bgpv1alpha1.EgressShardList
+	if err := k8s.List(ctx, &shards, client.InNamespace(namespace)); err != nil {
+		return netip.Addr{}, fmt.Errorf("list EgressShards: %w", err)
+	}
+	var own *bgpv1alpha1.EgressShard
+	for i := range shards.Items {
+		s := &shards.Items[i]
+		if s.Spec.TargetRef.Name != node || !s.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if own != nil {
+			return netip.Addr{}, nil
+		}
+		own = s
+	}
+	if own == nil || own.Status.ShardSID == "" ||
+		!meta.IsStatusConditionTrue(own.Status.Conditions, bgpv1alpha1.ConditionTypeProgrammed) {
+		return netip.Addr{}, nil
+	}
+	sid, err := netip.ParseAddr(own.Status.ShardSID)
+	if err != nil {
+		return netip.Addr{}, fmt.Errorf("EgressShard %s status.shardSID: %w", own.Name, err)
+	}
+	return sid, nil
 }
 
 // registerTenantGateway records this attachment's IPAM gateways in

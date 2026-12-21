@@ -279,6 +279,7 @@ workerAllowlist:
     - fabric.srv6
     - local.tap
   galactic-system/galactic-nat:
+    - egressShardClaims
     - fabric.srv6
     - local.veth_pair
   galactic-system/galactic-router:

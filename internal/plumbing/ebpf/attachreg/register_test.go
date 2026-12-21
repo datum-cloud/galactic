@@ -110,7 +110,7 @@ func TestDecodeVPCIdentifiers_IgnoresZeroPadding(t *testing.T) {
 // TestInstallEgressRoutes_NoShardIsANoop covers the zero EgressConfig, which
 // must install nothing and never open a pinned map.
 func TestInstallEgressRoutes_NoShardIsANoop(t *testing.T) {
-	if err := installEgressRoutes("/nonexistent/galactic-pin-dir", 1, 0x005, EgressConfig{}); err != nil {
+	if err := installEgressRoutes("/nonexistent/galactic-pin-dir", 1, 0x005, EgressConfig{}, nil); err != nil {
 		t.Errorf("installEgressRoutes with no shard = %v, want nil", err)
 	}
 }
