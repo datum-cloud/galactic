@@ -318,7 +318,9 @@ These amend the mechanisms the qualification plan first named:
   `TC_ACT_UNSPEC` for the rest, so the next program and then `local_rx` see
   a client's packet to a VIP. Worker's readiness check therefore skips them,
   by kernel program name, and reports the first other tcx program on a
-  receiving device (D52). Found by #1859: with both on every bond member,
+  receiving device (D52). Recognition is by kernel program name only, so a
+  foreign program carrying either name would not be reported. Found by
+  #1859: with both on every bond member,
   no `local.tap` handoff on a Worker node ever read ready, and the gateway
   dropped the traffic for its Local backends.
 - **Each handoff decides the receiver's policy on its own path and marks the
