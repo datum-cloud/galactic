@@ -948,7 +948,7 @@ func resolveShards(wanted []candidate) map[netip.Addr]resolution {
 		if c.local {
 			continue
 		}
-		link, dmac, smac, err := resolveLinkAndL2Fn(net.IP(c.sid.AsSlice()))
+		link, dmac, smac, err := resolveLinkAndL2Fn(net.IP(c.sid.AsSlice()), rejectDefault)
 		out[c.sid] = resolution{hop: nextHop{link: link, dmac: dmac, smac: smac}, err: err}
 	}
 	return out

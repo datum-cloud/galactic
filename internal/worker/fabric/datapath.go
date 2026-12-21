@@ -141,7 +141,7 @@ func (k *Kernel) Write(table uint32, prefix netip.Prefix, sid netip.Addr) error 
 	if err != nil {
 		return err
 	}
-	return t.Register(table, ipNet(prefix), net.IP(sid.AsSlice()))
+	return t.Register(table, ipNet(prefix), net.IP(sid.AsSlice()), egressroutemap.AllowDefaultRoute())
 }
 
 // Remove implements Datapath.
@@ -157,9 +157,9 @@ func (k *Kernel) Remove(table uint32, prefix netip.Prefix, sid netip.Addr) error
 	return t.UnregisterIfSID(table, ipNet(prefix), want, egressroutemap.PassThroughEdge)
 }
 
-// NextHop implements Datapath.
+// NextHop implements Datapath. A default route over an SRv6 uplink reaches sid.
 func (k *Kernel) NextHop(sid netip.Addr) (egressroutemap.NextHop, error) {
-	return egressroutemap.ResolveNextHop(net.IP(sid.AsSlice()))
+	return egressroutemap.ResolveNextHop(net.IP(sid.AsSlice()), egressroutemap.AllowDefaultRoute())
 }
 
 // ReturnPath implements Datapath.

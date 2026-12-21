@@ -104,7 +104,13 @@ func sentinelECMPGroup(value prog.UsidEgressRouteValue) uint32 {
 //
 // When it wrote the entry but left out a SID, the error wraps
 // ErrECMPPathsUnresolved.
-func (t *EgressRouteTable) RegisterECMP(tableID uint32, prefix *net.IPNet, sids []net.IP) error {
+//
+// A SID matching only a default route is left out unless opts include
+// AllowDefaultRoute.
+func (t *EgressRouteTable) RegisterECMP(
+	tableID uint32, prefix *net.IPNet, sids []net.IP, opts ...ResolveOption,
+) error {
+	policy := newResolveConfig(opts).policy
 	key, err := buildKey(tableID, prefix)
 	if err != nil {
 		return fmt.Errorf("egressroutemap: egress_route_table: register ecmp: %w", err)
@@ -128,7 +134,7 @@ func (t *EgressRouteTable) RegisterECMP(tableID uint32, prefix *net.IPNet, sids 
 			continue
 		}
 		seen[rawSID] = true
-		linkIndex, dmac, smac, err := resolveLinkAndL2Fn(sid)
+		linkIndex, dmac, smac, err := resolveLinkAndL2Fn(sid, policy)
 		if err != nil {
 			unresolved = append(unresolved, fmt.Errorf("sid %s: %w", sid, err))
 			continue

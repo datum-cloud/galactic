@@ -45,7 +45,7 @@ func resolvable(t *testing.T, ok ...net.IP) {
 		links[sid.String()] = 10 + i
 	}
 	prev := resolveLinkAndL2Fn
-	resolveLinkAndL2Fn = func(sid net.IP) (int, net.HardwareAddr, net.HardwareAddr, error) {
+	resolveLinkAndL2Fn = func(sid net.IP, _ defaultRoutePolicy) (int, net.HardwareAddr, net.HardwareAddr, error) {
 		link, found := links[sid.String()]
 		if !found {
 			return 0, nil, nil, errors.New("unreachable in this test")

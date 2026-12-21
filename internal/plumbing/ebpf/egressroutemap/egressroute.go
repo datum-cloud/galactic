@@ -129,6 +129,40 @@ func sidTo16(sid net.IP) ([16]byte, error) {
 	return a.As16(), nil
 }
 
+// defaultRoutePolicy says whether a default route over an SRv6 uplink counts
+// as a route to a SID.
+type defaultRoutePolicy bool
+
+const (
+	// rejectDefault treats a default-route match as no route (egress shards).
+	rejectDefault defaultRoutePolicy = false
+	// allowDefault accepts a default-route match (remote nodes' SIDs).
+	allowDefault defaultRoutePolicy = true
+)
+
+// ResolveOption changes how Register, RegisterECMP and ResolveNextHop resolve
+// a SID's next hop.
+type ResolveOption func(*resolveConfig)
+
+type resolveConfig struct {
+	policy defaultRoutePolicy
+}
+
+func newResolveConfig(opts []ResolveOption) resolveConfig {
+	var cfg resolveConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	return cfg
+}
+
+// AllowDefaultRoute accepts a SID whose route is a default route leaving
+// through an SRv6 uplink. Callers resolving a remote node's SID pass it; shard
+// selection never does. AcceptDefaultRoute is the process-wide counterpart.
+func AllowDefaultRoute() ResolveOption {
+	return func(c *resolveConfig) { c.policy = allowDefault }
+}
+
 // resolveLinkAndL2Fn is an override point so tests can substitute a fake
 // resolver instead of touching the host network stack. Needed because Register
 // calls the real netlink functions whether or not the usidmap.Table it was
@@ -137,13 +171,15 @@ var resolveLinkAndL2Fn = resolveLinkAndL2
 
 // OverrideResolverForTest replaces the next-hop resolver Register, Refresh and
 // the shard groups use, for tests in other packages that drive them against
-// fake maps, and returns a function restoring it. Never call it outside a
-// test.
+// fake maps, and returns a function restoring it. fn answers for every
+// default-route policy. Never call it outside a test.
 func OverrideResolverForTest(
 	fn func(sid net.IP) (linkIndex int, dmac, smac net.HardwareAddr, err error),
 ) (restore func()) {
 	prev := resolveLinkAndL2Fn
-	resolveLinkAndL2Fn = fn
+	resolveLinkAndL2Fn = func(sid net.IP, _ defaultRoutePolicy) (int, net.HardwareAddr, net.HardwareAddr, error) {
+		return fn(sid)
+	}
 	return func() { resolveLinkAndL2Fn = prev }
 }
 
@@ -173,8 +209,10 @@ var uplinkIndexesFn = attach.UplinkIndexes
 // It also defeats every caller that iterates candidate SIDs expecting an
 // unreachable one to fail: with a default route in place, all of them
 // "resolve".
-func resolveLinkAndL2(sid net.IP) (linkIndex int, dmac, smac net.HardwareAddr, err error) {
-	hop, err := resolveNextHop(sid, true)
+//
+// policy decides whether a default route over an uplink counts.
+func resolveLinkAndL2(sid net.IP, policy defaultRoutePolicy) (linkIndex int, dmac, smac net.HardwareAddr, err error) {
+	hop, err := resolveNextHop(sid, true, policy)
 	if err != nil {
 		// An unresolved neighbor still names the link and its MAC, so a caller
 		// can keep the entry it already has (see neighborGrace).
@@ -201,13 +239,15 @@ type NextHop struct {
 // wraps ErrNoUplinkRoute when no specific route over an SRv6 uplink reaches
 // sid, and ErrNeighborUnresolved when the next hop has no resolved neighbor;
 // with the latter, the returned NextHop still names the link and gateway.
-func ResolveNextHop(sid net.IP) (NextHop, error) {
-	return resolveNextHop(sid, false)
+//
+// A default route counts as no route unless opts include AllowDefaultRoute.
+func ResolveNextHop(sid net.IP, opts ...ResolveOption) (NextHop, error) {
+	return resolveNextHop(sid, false, newResolveConfig(opts).policy)
 }
 
 // resolveNextHop resolves sid's next hop, soliciting the neighbor when solicit
-// is set.
-func resolveNextHop(sid net.IP, solicit bool) (NextHop, error) {
+// is set. policy decides whether a default route over an uplink counts.
+func resolveNextHop(sid net.IP, solicit bool, policy defaultRoutePolicy) (NextHop, error) {
 	uplinks, err := uplinkIndexesFn()
 	if err != nil {
 		return NextHop{}, fmt.Errorf("resolve SRv6 uplinks to validate the route to %s: %w", sid, err)
@@ -227,8 +267,10 @@ func resolveNextHop(sid net.IP, solicit bool) (NextHop, error) {
 				"attached to (the fabric has most likely not advertised this SID yet and the lookup fell "+
 				"through to a default route)", ErrNoUplinkRoute, sid, linkIndex)
 	}
-	if err := rejectDefaultRoute(sid); err != nil {
-		return NextHop{}, fmt.Errorf("%w: %w", ErrNoUplinkRoute, err)
+	if policy == rejectDefault {
+		if err := rejectDefaultRoute(sid); err != nil {
+			return NextHop{}, fmt.Errorf("%w: %w", ErrNoUplinkRoute, err)
+		}
 	}
 	nextHop := routes[0].Gw
 	if nextHop == nil {
@@ -266,7 +308,7 @@ func resolveNextHop(sid net.IP, solicit bool) (NextHop, error) {
 // lost that advertisement: the SID's node is gone, and the upstream router
 // behind the default has never heard of its locator. Accepting it would keep
 // a dead shard reachable and its tenants pinned to it for as long as the node
-// is down.
+// is down. Only egress shard SIDs are checked; see AllowDefaultRoute.
 //
 // A kernel that cannot answer a FIB-match lookup cannot tell the two apart, so
 // the check is skipped there rather than failing every SID. So is a process
@@ -291,7 +333,8 @@ func rejectDefaultRoute(sid net.IP) error {
 var defaultRouteAccepted atomic.Bool
 
 // AcceptDefaultRoute makes a default route an acceptable route to any SID for
-// the rest of the process, turning off rejectDefaultRoute.
+// the rest of the process, turning off rejectDefaultRoute. A process that
+// resolves shard SIDs too passes AllowDefaultRoute per call instead.
 //
 // It is for a process that resolves SIDs from a network namespace that never
 // holds fabric routes. The ingress sidecar runs in Envoy's pod namespace, whose
@@ -401,7 +444,9 @@ func lookupNeighbor(linkIndex int, nextHop net.IP) (net.HardwareAddr, error) {
 // stores them in the entry, because usid_egress cannot resolve them at packet
 // time. Register therefore fails when there is no route or no resolvable
 // neighbor yet, and a caller iterating candidate SIDs must tolerate that.
-func (t *EgressRouteTable) Register(tableID uint32, prefix *net.IPNet, sid net.IP) error {
+//
+// A default route counts as no route unless opts include AllowDefaultRoute.
+func (t *EgressRouteTable) Register(tableID uint32, prefix *net.IPNet, sid net.IP, opts ...ResolveOption) error {
 	key, err := buildKey(tableID, prefix)
 	if err != nil {
 		return fmt.Errorf("egressroutemap: egress_route_table: register: %w", err)
@@ -410,7 +455,7 @@ func (t *EgressRouteTable) Register(tableID uint32, prefix *net.IPNet, sid net.I
 	if err != nil {
 		return fmt.Errorf("egressroutemap: egress_route_table: register: %w", err)
 	}
-	linkIndex, dmac, smac, err := resolveLinkAndL2Fn(sid)
+	linkIndex, dmac, smac, err := resolveLinkAndL2Fn(sid, newResolveConfig(opts).policy)
 	if err != nil {
 		return fmt.Errorf("egressroutemap: egress_route_table: register: resolve link/L2 for sid %s: %w", sid, err)
 	}
@@ -1732,11 +1777,11 @@ func newShardSelector(shardSIDs []net.IP) *shardSelector {
 // resolve returns the SID an entry currently pointing at sid should point at,
 // and its next hop. For an entry bound to a configured shard, that is the
 // first shard in preference order that resolves, with sid's Argument. For any
-// other entry it is sid itself.
+// other entry it is sid itself, which may resolve through a default route.
 func (s *shardSelector) resolve(sid net.IP) (net.IP, nextHop, error) {
 	fields, err := decodeSID(sid)
 	if err != nil || !s.isShard(fields) {
-		link, dmac, smac, err := resolveLinkAndL2Fn(sid)
+		link, dmac, smac, err := resolveLinkAndL2Fn(sid, allowDefault)
 		return sid, nextHop{link: link, dmac: dmac, smac: smac}, err
 	}
 	return s.resolveArgument(fields.Argument)
@@ -1773,7 +1818,7 @@ func (s *shardSelector) lookup(addr netip.Addr, candidate net.IP) resolution {
 	if res, ok := s.cache[locator]; ok && keyErr == nil {
 		return res
 	}
-	link, dmac, smac, err := resolveLinkAndL2Fn(candidate)
+	link, dmac, smac, err := resolveLinkAndL2Fn(candidate, rejectDefault)
 	res := resolution{hop: nextHop{link: link, dmac: dmac, smac: smac}, err: err}
 	if keyErr == nil {
 		s.cache[locator] = res
