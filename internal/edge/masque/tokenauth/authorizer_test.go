@@ -5,12 +5,14 @@
 package tokenauth
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"reflect"
 	"strings"
@@ -901,5 +903,143 @@ func TestRefreshEndsASessionWhoseSigningKeyLeaves(t *testing.T) {
 	}
 	if _, err := f.a.Authorize(hostContext(), f.token("two"), testVPC); !errors.Is(err, connectip.ErrUnauthenticated) {
 		t.Fatalf("Authorize with a token from the removed key: %v, want unauthenticated", err)
+	}
+}
+
+// A session ends at its next refresh once the claims its issuer requires
+// change: its token, which they were checked against, is gone. The same
+// claims rendered again keep it.
+func TestRefreshEndsASessionWhoseRequiredClaimsChange(t *testing.T) {
+	const claimTenant, claimEnv, envProd = "tenant_id", "env", "prod"
+	f := newFixture(t)
+	tenant := func(id, value string) string {
+		return f.tokenWith(id, f.now, f.now.Add(testLifetime), map[string]any{claimTenant: value, claimEnv: envProd})
+	}
+	f.claims = map[string]string{claimTenant: "cust-1", claimEnv: envProd}
+	f.setConfig(f.now, true, testRoute)
+	g, err := f.a.Authorize(hostContext(), tenant("one", "cust-1"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	f.now = f.now.Add(time.Minute)
+	f.setConfig(f.now, true, testRoute)
+	if _, err := f.a.Refresh(hostContext(), g); err != nil {
+		t.Fatalf("Refresh with the same required claims, rendered again: %v", err)
+	}
+
+	f.claims = map[string]string{claimTenant: "cust-2", claimEnv: envProd}
+	f.setConfig(f.now, true, testRoute)
+	if _, err := f.a.Refresh(hostContext(), g); !errors.Is(err, connectip.ErrForbidden) ||
+		!strings.Contains(err.Error(), "requires changed") {
+		t.Fatalf("Refresh after a required claim's value changed: %v, want forbidden for that reason", err)
+	}
+
+	// Requiring one claim fewer ends a session too: the digest is all that's
+	// kept, so a change either way is a change.
+	other, err := f.a.Authorize(hostContext(), tenant("two", "cust-2"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	f.claims = map[string]string{claimTenant: "cust-2"}
+	f.setConfig(f.now, true, testRoute)
+	if _, err := f.a.Refresh(hostContext(), other); !errors.Is(err, connectip.ErrForbidden) {
+		t.Fatalf("Refresh after a required claim was dropped: %v, want forbidden", err)
+	}
+}
+
+// A session ends at its next refresh once a rule that admitted it is no
+// longer listed, as when a rule is deleted and created again under another
+// name with the same routes. The same rules in another order keep it, and so
+// does a rule added with the same routes.
+func TestRefreshEndsASessionWhoseRuleLeaves(t *testing.T) {
+	f := newFixture(t)
+	const first, second = "rule/a/uid-a", "rule/b/uid-b"
+	f.rules = []string{first, second}
+	f.setConfig(f.now, true, testRoute)
+	g, err := f.a.Authorize(hostContext(), f.token("one"), testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	for _, rules := range [][]string{{second, first}, {first, second, "rule/c/uid-c"}} {
+		f.rules = rules
+		f.setConfig(f.now, true, testRoute)
+		if _, err := f.a.Refresh(hostContext(), g); err != nil {
+			t.Fatalf("Refresh with rules %v: %v", rules, err)
+		}
+	}
+
+	f.rules = []string{first, "rule/b/uid-b2"}
+	f.setConfig(f.now, true, testRoute)
+	if _, err := f.a.Refresh(hostContext(), g); !errors.Is(err, connectip.ErrForbidden) ||
+		!strings.Contains(err.Error(), "no longer listed") {
+		t.Fatalf("Refresh after an admitting rule was replaced: %v, want forbidden for that reason", err)
+	}
+}
+
+// Each authorized token is logged once, with the rules that admitted it,
+// sorted, and the configuration's revision, under the connector the adapter
+// logs too; a refusal logs nothing here, and no line carries the token.
+func TestAnAdmissionIsLoggedWithItsRules(t *testing.T) {
+	f := newFixture(t)
+	var buf bytes.Buffer
+	var err error
+	if f.a, err = New([]Network{testNetwork()}, Options{Now: func() time.Time { return f.now },
+		Log: slog.New(slog.NewJSONHandler(&buf, nil))}); err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	f.rules = []string{"rule/b/uid-b", "rule/a/uid-a"}
+	f.setConfig(f.now, true, testRoute)
+	token := f.token("one")
+	g, err := f.a.Authorize(hostContext(), token, testVPC)
+	if err != nil {
+		t.Fatalf("Authorize: %v", err)
+	}
+	if _, err := f.a.Authorize(hostContext(), token, testVPC); err == nil {
+		t.Fatal("Authorize with a live session's token succeeded")
+	}
+
+	raw := bytes.Split(bytes.TrimSpace(buf.Bytes()), []byte("\n"))
+	lines := make([]map[string]any, 0, len(raw))
+	for _, line := range raw {
+		var entry map[string]any
+		if err := json.Unmarshal(line, &entry); err != nil {
+			t.Fatalf("log line %q: %v", line, err)
+		}
+		lines = append(lines, entry)
+	}
+	if len(lines) != 1 {
+		t.Fatalf("got %d log lines, want 1: %s", len(lines), buf.String())
+	}
+	want := map[string]any{"msg": "workload identity token authorized", "connector": g.Connector, "vpc": testVPC,
+		"prefix": g.Prefix.String(), "revision": float64(1),
+		"rules": []any{"rule/a/uid-a", "rule/b/uid-b"}}
+	for key, value := range want {
+		if !reflect.DeepEqual(lines[0][key], value) {
+			t.Errorf("log %s = %v, want %v", key, lines[0][key], value)
+		}
+	}
+	if signature := token[strings.LastIndex(token, ".")+1:]; strings.Contains(buf.String(), signature) {
+		t.Fatal("the log carries the token")
+	}
+}
+
+// A configuration replaced while a token is verified isn't the one the token
+// was verified against: the admission is asked to retry, never admitted under
+// settings no longer in force, and the retry is judged against the new ones.
+func TestAnAdmissionRetriesWhenItsConfigurationChangesMeanwhile(t *testing.T) {
+	f := newFixture(t)
+	f.setConfig(f.now, true, testRoute)
+	f.a.beforeGrant = func() {
+		f.a.beforeGrant = nil
+		f.setConfig(f.now, false, testRoute)
+	}
+	token := f.token("one")
+	_, err := f.a.Authorize(hostContext(), token, testVPC)
+	if _, retry := errors.AsType[*connectip.RetryAfterError](err); !retry ||
+		!strings.Contains(err.Error(), "configuration") {
+		t.Fatalf("Authorize as its issuer was removed: %v, want a retry because the configuration changed", err)
+	}
+	if _, err := f.a.Authorize(hostContext(), token, testVPC); !errors.Is(err, connectip.ErrUnauthenticated) {
+		t.Fatalf("Authorize again: %v, want refused under the configuration in force", err)
 	}
 }

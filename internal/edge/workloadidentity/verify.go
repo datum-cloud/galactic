@@ -271,6 +271,39 @@ func (c *Config) IssuerKeyListed(issuerName, signingKey string) bool {
 	return false
 }
 
+// IssuerClaimsDigest returns a digest of the required claims of the issuer
+// named issuerName, and whether that issuer is listed. A caller holding an
+// admitted session records the digest from the configuration that admitted it,
+// and compares it at each recheck: it no longer holds the session's token, so
+// a session admitted under other required claims ends, and its client joins
+// again under the current ones.
+func (c *Config) IssuerClaimsDigest(issuerName string) (string, bool) {
+	if c == nil || !c.loaded {
+		return "", false
+	}
+	iss, ok := c.issuers[issuerName]
+	if !ok {
+		return "", false
+	}
+	return iss.claimsDigest, true
+}
+
+// IssuerRules returns the names of the rules that select the issuer named
+// issuerName, in configuration order, and whether that issuer is listed. A
+// caller holding an admitted session rechecks that every rule that admitted
+// it (Decision.Rules) is still listed: a session whose rule was removed, or
+// replaced by one of another name, ends.
+func (c *Config) IssuerRules(issuerName string) ([]string, bool) {
+	if c == nil || !c.loaded {
+		return nil, false
+	}
+	if _, ok := c.issuers[issuerName]; !ok {
+		return nil, false
+	}
+	_, names := c.grant(issuerName)
+	return names, true
+}
+
 // grant returns the union of the routes of the rules that select issuer, and
 // those rules' names.
 func (c *Config) grant(issuerName string) ([]netip.Prefix, []string) {
@@ -344,17 +377,22 @@ func checkClaims(claims map[string]any, audiences []string, iss *issuer, maxLife
 }
 
 // audienceMatches reports whether "aud", a string or a list of strings, names
-// one of audiences.
+// one of audiences. A list holding anything but strings names none: RFC 7519,
+// section 4.1.3, allows only strings there.
 func audienceMatches(value any, audiences []string) bool {
 	switch aud := value.(type) {
 	case string:
 		return slices.Contains(audiences, aud)
 	case []any:
+		named := false
 		for _, entry := range aud {
-			if s, ok := entry.(string); ok && slices.Contains(audiences, s) {
-				return true
+			s, ok := entry.(string)
+			if !ok {
+				return false
 			}
+			named = named || slices.Contains(audiences, s)
 		}
+		return named
 	}
 	return false
 }

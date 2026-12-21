@@ -69,6 +69,7 @@ func TestVerifyRefusesTokensThatFailAnyCheck(t *testing.T) {
 		{"NoIssuer", signer.token(with(claims, claimIssuer, removed{})), errUnknownIssuer},
 		{"AnotherAudience", signer.token(with(claims, claimAudience, "https://other.example")), errWrongAudience},
 		{"AnAudienceListWithoutOurs", signer.token(with(claims, claimAudience, []string{"a", "b"})), errWrongAudience},
+		{"AnAudienceListWithANonString", signer.token(with(claims, claimAudience, []any{7, testAudience})), errWrongAudience},
 		{"NoAudience", signer.token(with(claims, claimAudience, removed{})), errWrongAudience},
 		{"Expired", signer.token(with(with(claims, claimIssuedAt, testNow-100), claimExpiry, testNow-31)), errExpired},
 		{"IssuedInTheFuture", signer.token(with(claims, claimIssuedAt, testNow+31)), errNotYetValid},
@@ -405,6 +406,68 @@ func TestVerifyNamesTheSigningKeyForRechecks(t *testing.T) {
 		"vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw"}
 	if !mustLoad(t, testConfigFile(rfc)).IssuerKeyListed(testIssuer, "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs") {
 		t.Fatal("the RFC 7638 example key's thumbprint is not the one the RFC gives")
+	}
+}
+
+// IssuerClaimsDigest is the same for the same required claims, and differs
+// for any other set of them, including two whose names and values would
+// read the same run together. IssuerRules names the rules that select the
+// issuer, in configuration order, and no other issuer's.
+func TestIssuerClaimsDigestAndRulesForRechecks(t *testing.T) {
+	const claimTenant, claimEnv, envProd = "tenant", "env", "prod"
+	signer := newSigner(t, algEdDSA, "k1")
+	withClaims := func(claims map[string]string) *Config {
+		file := testConfigFile(signer.jwk())
+		file.Issuers[0].RequiredClaims = claims
+		return mustLoad(t, file)
+	}
+	digest := func(cfg *Config) string {
+		d, ok := cfg.IssuerClaimsDigest(testIssuer)
+		if !ok || d == "" {
+			t.Fatalf("IssuerClaimsDigest = %q, %v for a listed issuer", d, ok)
+		}
+		return d
+	}
+	base := digest(withClaims(map[string]string{claimTenant: "a", claimEnv: envProd}))
+	if again := digest(withClaims(map[string]string{claimEnv: envProd, claimTenant: "a"})); again != base {
+		t.Fatal("the same required claims have two digests")
+	}
+	for _, other := range []map[string]string{
+		nil,
+		{claimTenant: "a"},
+		{claimTenant: "b", claimEnv: envProd},
+		{claimTenant: "a", claimEnv: envProd, "region": "us"},
+	} {
+		if digest(withClaims(other)) == base {
+			t.Fatalf("required claims %v share a digest with another set", other)
+		}
+	}
+	if digest(withClaims(map[string]string{"ab": "c"})) == digest(withClaims(map[string]string{"a": "bc"})) {
+		t.Fatal("two claims that read the same run together share a digest")
+	}
+	if d, ok := withClaims(nil).IssuerClaimsDigest("https://other.example"); ok || d != "" {
+		t.Fatalf("IssuerClaimsDigest for an unlisted issuer = %q, %v", d, ok)
+	}
+	if _, ok := (*Config)(nil).IssuerClaimsDigest(testIssuer); ok {
+		t.Fatal("IssuerClaimsDigest lists an issuer without a configuration")
+	}
+
+	file := testConfigFile(signer.jwk())
+	file.Issuers = append(file.Issuers, testIssuerFile("https://other.example", newSigner(t, algES256, "k2").jwk()))
+	file.Rules = []ruleFile{
+		testRuleFile("second", testIssuer, testRoute),
+		testRuleFile("other", "https://other.example", testRoute),
+		testRuleFile("first", testIssuer, testRoute),
+	}
+	cfg := mustLoad(t, file)
+	if names, ok := cfg.IssuerRules(testIssuer); !ok || !reflect.DeepEqual(names, []string{"second", "first"}) {
+		t.Fatalf("IssuerRules = %v, %v; want [second first], true", names, ok)
+	}
+	if names, ok := cfg.IssuerRules("https://unlisted.example"); ok || names != nil {
+		t.Fatalf("IssuerRules for an unlisted issuer = %v, %v", names, ok)
+	}
+	if _, ok := (*Config)(nil).IssuerRules(testIssuer); ok {
+		t.Fatal("IssuerRules lists an issuer without a configuration")
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"maps"
 	"net/netip"
 	"testing"
 	"time"
@@ -50,7 +51,12 @@ type fixture struct {
 	key ed25519.PrivateKey
 	// keys, when set, replaces the issuer's key set in what setConfig installs.
 	keys []any
-	now  time.Time
+	// claims are the issuer's required claims in what setConfig installs.
+	claims map[string]string
+	// rules, when set, name the rules setConfig installs, one per name, each
+	// granting the routes; else one rule, WorkloadIdentityIssuer/test.
+	rules []string
+	now   time.Time
 }
 
 func testNetwork() Network {
@@ -112,19 +118,29 @@ func (f *fixture) configJSON(renderedAt time.Time, listed bool, routes ...string
 	f.t.Helper()
 	issuers, rules := []any{}, []any{}
 	if listed {
-		issuers = append(issuers, map[string]any{
+		issuer := map[string]any{
 			"uid":                     "issuer-uid-1",
 			"issuer":                  testIssuer,
 			"keys":                    map[string]any{"keys": f.keySet()},
 			"maxTokenLifetimeSeconds": int64(testLifetime / time.Second),
-		})
+		}
+		if len(f.claims) > 0 {
+			issuer["requiredClaims"] = f.claims
+		}
+		issuers = append(issuers, issuer)
 	}
-	if listed && len(routes) > 0 {
-		rules = append(rules, map[string]any{
-			"name":    "WorkloadIdentityIssuer/test",
-			"subject": map[string]any{"issuer": testIssuer},
-			"grant":   map[string]any{"routes": routes},
-		})
+	names := f.rules
+	if names == nil {
+		names = []string{"WorkloadIdentityIssuer/test"}
+	}
+	for _, name := range names {
+		if listed && len(routes) > 0 {
+			rules = append(rules, map[string]any{
+				"name":    name,
+				"subject": map[string]any{"issuer": testIssuer},
+				"grant":   map[string]any{"routes": routes},
+			})
+		}
 	}
 	data, err := json.Marshal(map[string]any{
 		"network":    map[string]any{"namespace": testNamespace, "name": testVPCName, "uid": testVPCUID},
@@ -155,10 +171,18 @@ func (f *fixture) tokenExpiring(id string, exp time.Time) string {
 // tokenIssued returns a token from the test issuer with ID id, issued at iat
 // and expiring at exp.
 func (f *fixture) tokenIssued(id string, iat, exp time.Time) string {
-	return f.sign(map[string]any{
+	return f.tokenWith(id, iat, exp, nil)
+}
+
+// tokenWith returns a token from the test issuer with ID id, issued at iat,
+// expiring at exp, and carrying extra's claims too.
+func (f *fixture) tokenWith(id string, iat, exp time.Time, extra map[string]any) string {
+	claims := map[string]any{
 		"iss": testIssuer, "sub": testSubject, "aud": testAudience, "jti": id,
 		"iat": iat.Unix(), "exp": exp.Unix(),
-	})
+	}
+	maps.Copy(claims, extra)
+	return f.sign(claims)
 }
 
 // sign returns a token with claims, signed by the test issuer's key.
