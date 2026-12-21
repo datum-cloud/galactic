@@ -106,7 +106,8 @@ func sentinelECMPGroup(value prog.UsidEgressRouteValue) uint32 {
 // ErrECMPPathsUnresolved.
 //
 // A SID matching only a default route is left out unless opts include
-// AllowDefaultRoute.
+// AllowDefaultRoute. Even then it is left out, and counts as unresolved, when
+// another SID has a specific route; see dropDefaultOnlyPaths.
 func (t *EgressRouteTable) RegisterECMP(
 	tableID uint32, prefix *net.IPNet, sids []net.IP, opts ...ResolveOption,
 ) error {
@@ -143,6 +144,9 @@ func (t *EgressRouteTable) RegisterECMP(
 		copy(path.Dmac[:], dmac)
 		copy(path.Smac[:], smac)
 		paths = append(paths, path)
+	}
+	if policy == allowDefault {
+		paths, unresolved = dropDefaultOnlyPaths(paths, unresolved)
 	}
 	if len(paths) == 0 {
 		return fmt.Errorf("egressroutemap: egress_route_table: register ecmp table=%d prefix=%s: no SID resolved: %w",
@@ -188,6 +192,44 @@ func (t *EgressRouteTable) RegisterECMP(
 	}
 	t.deleteECMPGroup(oldGroup, hadGroup)
 	return unresolvedErr(tableID, prefix, unresolved)
+}
+
+// specificRouteFn fails when sid matches only a default route. It is an
+// override point so tests can say which SIDs those are without a host routing
+// table.
+var specificRouteFn = rejectDefaultRoute
+
+// dropDefaultOnlyPaths leaves out every path whose SID matches only a default
+// route when another path's SID has a specific route, adding one error per path
+// left out to unresolved. The fabric advertises a specific route to every SID
+// it reaches, so a SID beside them left with only the default has lost that
+// route, most likely because its node died. Keeping it would send it a share of
+// the flows until BGP withdraws the route.
+//
+// A SID at a site reached over the Internet matches only the default too, so
+// when no path has a specific route every path is kept.
+func dropDefaultOnlyPaths(
+	paths []prog.UsidEgressRouteValue, unresolved []error,
+) ([]prog.UsidEgressRouteValue, []error) {
+	if len(paths) < 2 {
+		return paths, unresolved
+	}
+	var (
+		specific []prog.UsidEgressRouteValue
+		dropped  []error
+	)
+	for _, path := range paths {
+		sid := net.IP(path.Sid[:])
+		if err := specificRouteFn(sid); err != nil {
+			dropped = append(dropped, fmt.Errorf("sid %s: %w", sid, err))
+			continue
+		}
+		specific = append(specific, path)
+	}
+	if len(specific) == 0 || len(dropped) == 0 {
+		return paths, unresolved
+	}
+	return specific, append(unresolved, dropped...)
 }
 
 func unresolvedErr(tableID uint32, prefix *net.IPNet, unresolved []error) error {
