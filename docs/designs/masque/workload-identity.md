@@ -61,7 +61,17 @@ flowchart LR
 - **The cell:** a network admits by identity while two objects exist for it:
   - a ConfigMap with its issuers and their keys, the audience of each endpoint that serves it, rules that map an issuer to routes, and a freshness stamp;
   - a pool `EdgeService`, applied by an operator as the public listener's is, and admitted by core.
+
+  The control plane can [deliver both](#how-settings-reach-the-cell-proposed) instead.
 - **The provider:** a router sends a JWT to token admission, and every other credential, including authorized keys' `dck1` tokens, to the grant authority. Token admission verifies the credential, takes a `/96` from the pool, and issues a grant that names the managed endpoint the request came through. Every 5-second refresh rechecks the session against the current settings.
+
+### How settings reach the cell (proposed)
+
+Today an operator applies each network's pool and settings. A writer on the Karmada hub can't name either one, because both are keyed by the VPC's UID, which only the cell knows. So the control plane delivers them through one more object, and the grant authority turns it into the two objects above:
+
+- **One object per network and Location** (working name `NetworkWorkloadIdentity`), in the grant authority's namespace. The control plane writes it on the hub and places it on the Location's gateway cell, as it places an authorized key. It names the VPC and carries the network's control-plane UID, the pool's ranges and the configuration, at most 524,288 characters, which reaches the cell unchanged.
+- **The grant authority makes it real, behind a flag that is off by default.** It uses the VPC only while the VPC's `NetworkContext` carries that network UID, so a re-created network never inherits settings. It checks that an audience names one of this cell's endpoints, and checks the pool as it checks an authorized key's assigned ranges. Then it writes the pool and the settings, with `network` added, and reports in the object's status what it wrote or removed, not whether every provider has loaded it. Disabling or deleting the object removes the pool and settings the authority manages, and the network's sessions end once the provider observes the removal.
+- **Delivery changes neither the provider nor the settings format.**
 
 ## A sandbox joins
 
@@ -122,12 +132,14 @@ sequenceDiagram
 - **Spent token IDs are recorded per provider process.** A copy of a bearer token can join through another provider pod while its owner's session lives, and through any pod once that session ends, until the token expires. Short lifetimes and per-endpoint audiences bound it, and credentials bound to a key remove it.
 - **A second request with the same bearer token waits for the first session to end,** at most 15 s after that session's last refresh, or 50 s after its admission if it never refreshed. This includes a client that moves between HTTP/3 and HTTP/2, where an operator grant's new request [replaces its predecessor](contract.md#same-instance-replacement). Replacing on a bearer token would let any holder of a copy end the owner's session.
 - **A route claim per session.** A gVPC's route index holds 1024 entries ([prefix conflicts](../../edge/provider-contract.md#prefix-conflicts)), which caps its concurrent token sessions near a thousand, less its other routes.
+- **One gateway cell per Location,** when the control plane delivers the settings: each object is placed on one cluster.
 
 ## Later
 
 - **Rules on claims.** A rule could select workloads by the claims in their tokens, such as a Kubernetes namespace, and every rule would then name a subject or a claim, not only an issuer.
 - **The tailnet.** Galactic's tailnet control server could accept the same credentials at [registration](../../edge/tailnet.md#registration), in place of an auth key, checked by the same verifier and rules.
 - **Device proofs in clients.** A client credential that signs each connection's exporter value would let client libraries present a device's proof as they present a bearer token today.
+- **Delivery to several gateway cells per Location,** and a pool expiry the grant authority renews, so a stopped authority eventually stops admissions.
 - **Beyond the network.** Outside Galactic, the same registered issuers can let workloads call Datum's API with token exchange, so a workload holds no stored key there either.
 
 ## Delivery
