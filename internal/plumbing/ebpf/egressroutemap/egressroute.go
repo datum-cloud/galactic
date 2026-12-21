@@ -172,15 +172,17 @@ var resolveLinkAndL2Fn = resolveLinkAndL2
 // OverrideResolverForTest replaces the next-hop resolver Register, Refresh and
 // the shard groups use, for tests in other packages that drive them against
 // fake maps, and returns a function restoring it. fn answers for every
-// default-route policy. Never call it outside a test.
+// default-route policy, and every SID counts as having a specific route. Never
+// call it outside a test.
 func OverrideResolverForTest(
 	fn func(sid net.IP) (linkIndex int, dmac, smac net.HardwareAddr, err error),
 ) (restore func()) {
-	prev := resolveLinkAndL2Fn
+	prev, prevSpecific := resolveLinkAndL2Fn, specificRouteFn
 	resolveLinkAndL2Fn = func(sid net.IP, _ defaultRoutePolicy) (int, net.HardwareAddr, net.HardwareAddr, error) {
 		return fn(sid)
 	}
-	return func() { resolveLinkAndL2Fn = prev }
+	specificRouteFn = func(net.IP) error { return nil }
+	return func() { resolveLinkAndL2Fn, specificRouteFn = prev, prevSpecific }
 }
 
 // uplinkIndexesFn is an override point so tests can state which links count as
