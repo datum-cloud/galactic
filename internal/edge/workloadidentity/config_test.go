@@ -158,6 +158,9 @@ func TestLoadConfigRefusesUnusableKeys(t *testing.T) {
 			if _, err := LoadConfig(mustJSON(file)); err == nil {
 				t.Fatal("LoadConfig accepted an unusable key set")
 			}
+			if err := CheckIssuer(mustJSON(file.Issuers[0])); err == nil {
+				t.Fatal("CheckIssuer accepted an unusable key set")
+			}
 		})
 	}
 }
@@ -217,9 +220,14 @@ func TestLoadConfigRefusesUnusableConfiguration(t *testing.T) {
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
 			file := testConfigFile(maps.Clone(key))
+			before := mustJSON(file.Issuers[0])
 			mutate(&file)
 			if _, err := LoadConfig(mustJSON(file)); err == nil {
 				t.Fatal("LoadConfig accepted an unusable configuration")
+			}
+			// A case that makes the issuer itself unusable is refused alone too.
+			if entry := mustJSON(file.Issuers[0]); !bytes.Equal(entry, before) && CheckIssuer(entry) == nil {
+				t.Fatal("CheckIssuer accepted an unusable issuer")
 			}
 		})
 	}
@@ -240,6 +248,85 @@ func TestLoadConfigRefusesMalformedInput(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if _, err := LoadConfig(data); err == nil {
 				t.Fatal("LoadConfig accepted malformed input")
+			}
+		})
+	}
+}
+
+func TestCheckIssuerAcceptsWhatLoadConfigLoads(t *testing.T) {
+	day := int64(24 * 60 * 60)
+	for _, alg := range []string{algEdDSA, algES256, algRS256} {
+		t.Run(alg, func(t *testing.T) {
+			file := testConfigFile(newSigner(t, alg, testKID).jwk())
+			file.Issuers[0].DeviceCredentialMaxLifetimeSeconds = &day
+			mustLoad(t, file)
+			if err := CheckIssuer(mustJSON(file.Issuers[0])); err != nil {
+				t.Fatalf("CheckIssuer: %v", err)
+			}
+		})
+	}
+}
+
+func TestCheckIssuerRefusesMalformedInput(t *testing.T) {
+	valid := mustJSON(testIssuerFile(testIssuer, newSigner(t, algEdDSA, testKID).jwk()))
+	if err := CheckIssuer(valid); err != nil {
+		t.Fatalf("CheckIssuer refused the valid issuer: %v", err)
+	}
+	cases := map[string][]byte{
+		"AnUnknownField": append([]byte(`{"unknown":1,`), valid[1:]...),
+		"TrailingData":   append(append([]byte{}, valid...), []byte(` {}`)...),
+		"YAML":           []byte("issuer: x"),
+		"Null":           []byte("null"),
+	}
+	for name, data := range cases {
+		t.Run(name, func(t *testing.T) {
+			if err := CheckIssuer(data); err == nil {
+				t.Fatal("CheckIssuer accepted malformed input")
+			}
+		})
+	}
+}
+
+// testRendered is a configuration as its writer renders it, without network.
+const testRendered = `{"audiences": ["https://gateway.example/projects/project-1"], "revision": 3,
+ "renderedAt": "2026-12-01T10:00:00Z", "issuers": [], "rules": []}`
+
+var testNetwork = NetworkRef{Namespace: "tenant", Name: "vpc", UID: "vpc-uid"}
+
+func TestLoadWithNetworkKeepsTheWritersBytes(t *testing.T) {
+	want := `{"network":{"namespace":"tenant","name":"vpc","uid":"vpc-uid"},` + testRendered[1:]
+	for _, configuration := range []string{testRendered, "\n\t " + testRendered} {
+		data, cfg, err := LoadWithNetwork([]byte(configuration), testNetwork)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != want {
+			t.Fatalf("configuration\n%s\nwant\n%s", data, want)
+		}
+		if cfg.Network != testNetwork || cfg.Revision != 3 {
+			t.Fatalf("loaded network %+v revision %d", cfg.Network, cfg.Revision)
+		}
+	}
+}
+
+func TestLoadWithNetworkRefuses(t *testing.T) {
+	const notAnObject, namesItsNetwork = "not a JSON object", "names its network"
+	for _, tc := range []struct{ name, configuration, want string }{
+		{"NotAnObject", `["a"]`, notAnObject},
+		{"Null", `null`, notAnObject},
+		{"YAML", `revision: 1`, notAnObject},
+		{"NamesItsNetwork", `{"network": {}, "revision": 1}`, namesItsNetwork},
+		// encoding/json matches member names in any letter case, including
+		// the Kelvin sign for "k".
+		{"NamesItsNetworkInAnotherCase", `{"Network": {"namespace": "a", "name": "b", "uid": "c"}}`, namesItsNetwork},
+		{"NamesItsNetworkWithAKelvinSign", `{"networ` + "\u212a" + `": {}}`, namesItsNetwork},
+		{"Unloadable", `{"revision": 1}`, "audience"},
+		{"Empty", `{}`, "audience"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := LoadWithNetwork([]byte(tc.configuration), testNetwork)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.want)
 			}
 		})
 	}

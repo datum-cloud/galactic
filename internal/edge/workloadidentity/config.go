@@ -190,6 +190,61 @@ func LoadConfig(data []byte) (*Config, error) {
 	return cfg, nil
 }
 
+// LoadWithNetwork adds network to configuration, a network's configuration as
+// its writer renders it, and loads the result. It returns the bytes a cell's
+// follower reads and the configuration they load as. Only the cell knows the
+// VPC's UID, so a configuration that names its network itself is refused. The
+// writer's bytes are kept as they are, with network as the first member.
+func LoadWithNetwork(configuration []byte, network NetworkRef) ([]byte, *Config, error) {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(configuration, &members); err != nil || members == nil {
+		return nil, nil, errors.New("the configuration is not a JSON object")
+	}
+	for name := range members {
+		// encoding/json matches member names in any letter case, and the last
+		// of two wins, so "Network" would replace what the cell adds.
+		if strings.EqualFold(name, "network") {
+			return nil, nil, errors.New("the configuration names its network, which the cell adds")
+		}
+	}
+	ref, err := json.Marshal(network)
+	if err != nil {
+		return nil, nil, err
+	}
+	body := bytes.TrimLeft(configuration, " \t\r\n")[1:]
+	var out bytes.Buffer
+	out.WriteString(`{"network":`)
+	out.Write(ref)
+	if len(members) > 0 {
+		out.WriteByte(',')
+	}
+	out.Write(body)
+	cfg, err := LoadConfig(out.Bytes())
+	if err != nil {
+		return nil, nil, err
+	}
+	if cfg.Network != network {
+		return nil, nil, errors.New("the configuration names its network, which the cell adds")
+	}
+	return out.Bytes(), cfg, nil
+}
+
+// CheckIssuer checks entry, one member of a configuration's issuers, as
+// LoadConfig does: its URL, lifetimes, required claims and key set. One
+// unusable issuer refuses the whole configuration, so a writer leaves out an
+// issuer CheckIssuer refuses. Two entries for one issuer also refuse it, which
+// only LoadConfig sees.
+func CheckIssuer(entry []byte) error {
+	var f issuerFile
+	if err := decodeStrict(entry, &f); err != nil {
+		return fmt.Errorf("decode issuer: %w", err)
+	}
+	if _, err := loadIssuer(f); err != nil {
+		return fmt.Errorf("load issuer %q: %w", f.Issuer, err)
+	}
+	return nil
+}
+
 // loadAudiences checks a configuration's audiences, one and a list together,
 // and returns them with each one's host. Each must be an https URL with a
 // host, since Verify matches it to the host a request was sent to.
