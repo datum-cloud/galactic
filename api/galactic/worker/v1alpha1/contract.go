@@ -178,9 +178,9 @@ const (
 	// ReasonDispatcherSlotUnclaimed is a local.tap destination with no
 	// receiving device whose XDP dispatcher runs a live public slot.
 	ReasonDispatcherSlotUnclaimed = "DispatcherSlotUnclaimed"
-	// ReasonHandoffMTUTooSmall is a Local destination whose interface's MTU
-	// is below the receiving path's, so a packet the path carries would
-	// not reach the guest.
+	// ReasonHandoffMTUTooSmall is a local.veth_pair destination whose
+	// interface's MTU is below the pair's, so a packet the pair carries
+	// would not reach the guest.
 	ReasonHandoffMTUTooSmall = "HandoffMTUTooSmall"
 	// ReasonHandoffInterfaceNotOwned is a connector claim whose edge link
 	// does not carry its attachment's stamp, or whose forwarding gate does

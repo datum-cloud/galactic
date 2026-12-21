@@ -673,7 +673,6 @@ func sortedKeys[V any](m map[string]V) []string {
 type receiver struct {
 	name string
 	idx  int
-	mtu  int
 	// reply is the ifindex a recorded flow's replies leave through: the
 	// bond for a bond member, which owns the node's address and routes,
 	// and the device itself otherwise (lt_rx).
@@ -732,8 +731,7 @@ func (k *Kernel) receiverDevices(h *host) ([]receiver, error) {
 			}
 			r := byIdx[d.Attrs().Index]
 			if r == nil {
-				r = &receiver{name: d.Attrs().Name, idx: d.Attrs().Index, mtu: d.Attrs().MTU, reply: reply,
-					slotErr: slotErr}
+				r = &receiver{name: d.Attrs().Name, idx: d.Attrs().Index, reply: reply, slotErr: slotErr}
 				byIdx[d.Attrs().Index] = r
 			} else if slotErr == nil {
 				r.slotErr = nil

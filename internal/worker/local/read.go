@@ -289,8 +289,9 @@ func addHandoff(out *readResult, k module.ClaimKey, h module.HandoffInterface) {
 }
 
 // tapCheck checks a local.tap destination's receive path: a receiving device
-// whose dispatcher runs a live public slot, carrying local_rx, with an MTU
-// the TAP's covers.
+// whose dispatcher runs a live public slot, carrying local_rx. A TAP's MTU may
+// be below the device's: local_rx drops a packet the TAP cannot carry, as
+// usid_ingress does for a packet from the fabric.
 func (k *Kernel) tapCheck(rs []receiver) func(*check, netlink.Link) {
 	return func(ck *check, l netlink.Link) {
 		if l == nil {
@@ -323,11 +324,6 @@ func (k *Kernel) tapCheck(rs []receiver) func(*check, netlink.Link) {
 				// local_rx sees it.
 				unhooked = append(unhooked, fmt.Sprintf("%s (tcx program %q, id %d, runs ahead of local_rx)",
 					r.name, name, id))
-			}
-			if r.mtu > l.Attrs().MTU {
-				ck.notReady(true, false, workerv1alpha1.ReasonHandoffMTUTooSmall,
-					fmt.Sprintf("%s's MTU %d is below receiving device %s's %d", l.Attrs().Name, l.Attrs().MTU,
-						r.name, r.mtu))
 			}
 		}
 		if len(unhooked) > 0 {

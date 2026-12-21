@@ -162,7 +162,7 @@ slot (`DispatcherSlotUnclaimed`).
 | `DispatcherSlotUnclaimed`               | The public slot of the receiving device's XDP dispatcher, which galactic-gateway holds in dispatch mode                                   |
 | `HookUnsupported`                       | A hook running in a mode the handoff cannot use, such as generic XDP on a pair's NAT end                                                  |
 | `HandoffInterfaceMissing`               | The guest's TAP or veth (CNI ADD has not run, or the pod was replaced), or a Local link with no carrier                                   |
-| `HandoffMTUTooSmall`                    | The TAP's MTU against the receiving device's                                                                                              |
+| `HandoffMTUTooSmall`                    | The MTU of a `local.veth_pair` destination's interface against the pair's                                                                 |
 | `UnderlayUnreachable`                   | The underlay route to the destination node's locator (`ip -6 route get <locator>`)                                                        |
 | `NeighborUnresolved`                    | The underlay next hop's or guest's neighbor entry (`ip -6 neigh`)                                                                         |
 | `ReturnPathNotProgrammed`               | This node's BGPVRFInstance for the VPC and its `vrf_table` row                                                                            |
