@@ -553,7 +553,13 @@ entry keeps the shared list. For two combined nodes that each run a shard:
 ```
 
 Each node's tenants use their own shard, fall back to the other while it is
-down, and return when it recovers. Compute nodes without an entry use the
+down, and return when it recovers. A new attachment takes the node's own
+shard from its first ADD when the shard comes first and the VPC has its
+`egress_local_shard` row, which the Worker writes once the VPC's pair is
+serving. Without the row, ADD skips the node's own shard, which no uplink
+route reaches, and takes the next shard that resolves. A list holding only the
+node's own shard then fails the ADD, and the kubelet's retry succeeds once the
+row exists. Compute nodes without an entry use the
 shared list. `galactic-cni init` matches entries against `NODE_NAME` and
 fails on an entry without `=`, an empty node name, a node listed twice, an
 entry with no SIDs or a SID that does not parse. Hashed mode reads neither

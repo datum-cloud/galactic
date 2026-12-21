@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"os"
 
 	"go.datum.net/galactic/internal/config"
@@ -74,9 +75,12 @@ func egressPrefixes(nat64Raw string) ([]*net.IPNet, error) {
 // read the groups before they closed, and is written after galactic-cni's last
 // scan, would otherwise outlive the group. If the groups closed meanwhile,
 // this ADD rewrites its routes in ordered mode itself.
+//
+// local is the shard SID of the VRF's egress_local_shard row, or the zero Addr
+// when it has none. Only ordered mode reads it: see installOrderedEgress.
 func installVRFEgress(
 	groups shardGroupReader, table *egressroutemap.EgressRouteTable, vrfTableID uint32, argument uint16,
-	cfg EgressConfig, exists routeExistsFn,
+	local netip.Addr, cfg EgressConfig, exists routeExistsFn,
 ) (int, error) {
 	open := false
 	if groups != nil {
@@ -86,7 +90,7 @@ func installVRFEgress(
 		}
 	}
 	if !open {
-		return installOrderedEgress(table, vrfTableID, argument, cfg, exists)
+		return installOrderedEgress(table, vrfTableID, argument, local, cfg, exists)
 	}
 
 	n, err := installGroupRoutesIn(groups, table, vrfTableID, argument, cfg.NAT64Prefix, exists)
@@ -102,24 +106,47 @@ func installVRFEgress(
 	}
 	slog.Info("egress shard groups closed while installing this VRF's routes; installing them in ordered mode",
 		"vrfTable", vrfTableID)
-	m, err := installOrderedEgress(table, vrfTableID, argument, cfg, nil)
+	m, err := installOrderedEgress(table, vrfTableID, argument, local, cfg, nil)
 	if err != nil {
 		return n, fmt.Errorf("egress shard groups closed during install, and ordered install failed: %w", err)
 	}
 	return m, nil
 }
 
-// installOrderedEgress installs vrfTableID's routes toward the first
-// resolvable shard of cfg's static list. An empty list installs nothing.
+// installOrderedEgress installs vrfTableID's routes toward the first usable
+// shard of cfg's static list. An empty list installs nothing. A shard is
+// usable when it resolves over an uplink or, for the shard local names, when
+// the VRF has that egress_local_shard row: its routes then go into the VPC's
+// veth pair, as the egress sweep places them (srv6.EgressPrefixRouteAddTo).
 func installOrderedEgress(
-	table *egressroutemap.EgressRouteTable, vrfTableID uint32, argument uint16, cfg EgressConfig,
-	exists routeExistsFn,
+	table *egressroutemap.EgressRouteTable, vrfTableID uint32, argument uint16, local netip.Addr,
+	cfg EgressConfig, exists routeExistsFn,
 ) (int, error) {
 	tenantSIDs, err := tenantShardSIDs(cfg, argument)
 	if err != nil || len(tenantSIDs) == 0 {
 		return 0, err
 	}
-	return installEgressRoutesIn(table, vrfTableID, tenantSIDs, cfg.NAT64Prefix, exists)
+	return installEgressRoutesIn(table, vrfTableID, tenantSIDs, local, cfg.NAT64Prefix, exists)
+}
+
+// localShardReader is what installing a VRF's egress routes needs from
+// egress_local_shard. *egressroutemap.LocalShardTable implements it.
+type localShardReader interface {
+	Get(tableID uint32) (egressroutemap.LocalShard, bool, error)
+}
+
+// localShardSID returns the shard SID of vrfTableID's egress_local_shard row,
+// or the zero Addr when it has none. A nil reader, for a datapath older than
+// the map, has no rows.
+func localShardSID(shards localShardReader, vrfTableID uint32) (netip.Addr, error) {
+	if shards == nil {
+		return netip.Addr{}, nil
+	}
+	row, ok, err := shards.Get(vrfTableID)
+	if err != nil || !ok {
+		return netip.Addr{}, err
+	}
+	return row.ShardSID, nil
 }
 
 // errClassGroupNotOpen reports a configured NAT64 prefix whose class has no

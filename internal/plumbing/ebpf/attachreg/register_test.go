@@ -244,7 +244,7 @@ func recordRouteAdds(t *testing.T, failWith error) *[]routeCall {
 	t.Cleanup(func() { egressPrefixRouteAddFn = original })
 	calls := &[]routeCall{}
 	egressPrefixRouteAddFn = func(
-		_ *egressroutemap.EgressRouteTable, table uint32, prefix *net.IPNet, sids []net.IP,
+		_ *egressroutemap.EgressRouteTable, table uint32, prefix *net.IPNet, sids []net.IP, _ netip.Addr,
 	) error {
 		*calls = append(*calls, routeCall{table, prefix.String(), sids})
 		return failWith
@@ -256,7 +256,7 @@ func TestInstallEgressRoutesIn_DefaultThenOneRoutePerNAT64Prefix(t *testing.T) {
 	calls := recordRouteAdds(t, nil)
 	sids := []net.IP{net.ParseIP("2001:db8:ff01:9:e2a5::")}
 
-	n, err := installEgressRoutesIn(nil, 7, sids, "2001:db8:64::/96, 64:ff9b::/96", nil)
+	n, err := installEgressRoutesIn(nil, 7, sids, netip.Addr{}, "2001:db8:64::/96, 64:ff9b::/96", nil)
 	if err != nil {
 		t.Fatalf("installEgressRoutesIn() = %v, want nil", err)
 	}
@@ -272,12 +272,12 @@ func TestInstallEgressRoutesIn_DefaultThenOneRoutePerNAT64Prefix(t *testing.T) {
 	}
 
 	*calls = nil
-	if n, err := installEgressRoutesIn(nil, 7, sids, "", nil); err != nil || n != 1 || len(*calls) != 1 {
+	if n, err := installEgressRoutesIn(nil, 7, sids, netip.Addr{}, "", nil); err != nil || n != 1 || len(*calls) != 1 {
 		t.Errorf("unset NAT64 list: n = %d, err = %v, routes = %+v; want only ::/0", n, err, *calls)
 	}
 
 	*calls = nil
-	if _, err := installEgressRoutesIn(nil, 7, sids, "64:ff9b::/96,64:ff9b::/64", nil); err == nil {
+	if _, err := installEgressRoutesIn(nil, 7, sids, netip.Addr{}, "64:ff9b::/96,64:ff9b::/64", nil); err == nil {
 		t.Error("installEgressRoutesIn() = nil with a non-/96 NAT64 entry, want an error")
 	}
 	if len(*calls) != 1 || (*calls)[0].prefix != defaultPrefix {
@@ -290,7 +290,7 @@ func TestInstallEgressRoutesIn_SkipsExistingPrefixes(t *testing.T) {
 	sids := []net.IP{net.ParseIP("2001:db8:ff01:9:e2a5::")}
 
 	exists := func(prefix *net.IPNet) (bool, error) { return prefix.String() == defaultPrefix, nil }
-	n, err := installEgressRoutesIn(nil, 7, sids, testNAT64Prefix, exists)
+	n, err := installEgressRoutesIn(nil, 7, sids, netip.Addr{}, testNAT64Prefix, exists)
 	if err != nil {
 		t.Fatalf("installEgressRoutesIn() = %v, want nil", err)
 	}
@@ -303,7 +303,8 @@ func TestInstallEgressRoutesIn_StopsAtFirstFailure(t *testing.T) {
 	wantErr := errors.New("no shard resolvable")
 	calls := recordRouteAdds(t, wantErr)
 
-	n, err := installEgressRoutesIn(nil, 7, []net.IP{net.ParseIP("2001:db8:ff01:9:e2a5::")}, testNAT64Prefix, nil)
+	n, err := installEgressRoutesIn(nil, 7, []net.IP{net.ParseIP("2001:db8:ff01:9:e2a5::")}, netip.Addr{},
+		testNAT64Prefix, nil)
 	if !errors.Is(err, wantErr) {
 		t.Errorf("installEgressRoutesIn() = %v, want %v", err, wantErr)
 	}

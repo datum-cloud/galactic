@@ -1175,6 +1175,46 @@ func localClassArgument(key prog.UsidEgressRouteKey, value prog.UsidEgressRouteV
 	return argument, argument != 0
 }
 
+// RegisterLocalShard installs the PassThroughLocalNAT class route for prefix
+// in Linux VRF table tableID when sid is on local's locator, local being the
+// shard SID of the table's egress_local_shard row. The entry carries sid's
+// Argument and is the one an ordered-mode Refresh writes and keeps while the
+// row's shard comes first, so a VPC with a row takes this node's own shard
+// from its first attachment. Nothing is resolved: the shard is reached
+// through the VPC's veth pair, not an uplink.
+//
+// It writes nothing and returns false, with a nil error, when sid is on
+// another locator, prefix is not a translation class route, or sid carries no
+// Argument, which a later sweep would need to restore the route to a shard
+// SID. The caller then tries sid as a remote shard.
+func (t *EgressRouteTable) RegisterLocalShard(
+	tableID uint32, prefix *net.IPNet, sid net.IP, local netip.Addr,
+) (bool, error) {
+	if _, class := ClassForRoute(prefix); !class {
+		return false, nil
+	}
+	fields, err := decodeSID(sid)
+	if err != nil || fields.Argument == 0 {
+		return false, nil
+	}
+	want, err := uformat.LocatorKeyFromAddr(local)
+	if err != nil {
+		return false, nil
+	}
+	if got, err := uformat.NewLocatorKey(fields.Block, fields.NodeID); err != nil || got != want {
+		return false, nil
+	}
+	key, err := buildKey(tableID, prefix)
+	if err != nil {
+		return false, fmt.Errorf("egressroutemap: egress_route_table: register local shard: %w", err)
+	}
+	if err := t.table.Put(key, localClassRoute(fields.Argument)); err != nil {
+		return false, fmt.Errorf("egressroutemap: egress_route_table: register local shard table=%d prefix=%s: %w",
+			tableID, prefix, err)
+	}
+	return true, nil
+}
+
 // WithoutTenantRoutes leaves the tenant routes of tables alone: in each, the
 // sweep refreshes only egress shard entries and sentinels, and skips every
 // other encapsulating entry. Galactic Worker's Fabric module writes and

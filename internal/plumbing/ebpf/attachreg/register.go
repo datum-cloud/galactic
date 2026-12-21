@@ -515,8 +515,27 @@ func installEgressRoutes(pinDir string, vrfTableID uint32, argument uint16, cfg 
 	}
 	defer func() { _ = closer.Close() }()
 
-	_, err = installVRFEgress(groups, table, vrfTableID, argument, cfg, nil)
+	local, err := pinnedLocalShardSID(pinDir, vrfTableID)
+	if err != nil {
+		return err
+	}
+	_, err = installVRFEgress(groups, table, vrfTableID, argument, local, cfg, nil)
 	return err
+}
+
+// pinnedLocalShardSID returns the shard SID of vrfTableID's row in the
+// egress_local_shard pinned under pinDir, or the zero Addr when it has none or
+// the datapath predates the map.
+func pinnedLocalShardSID(pinDir string, vrfTableID uint32) (netip.Addr, error) {
+	shards, err := egressroutemap.OpenPinnedLocalShardTable(pinDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return netip.Addr{}, nil
+	}
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	defer func() { _ = shards.Close() }()
+	return localShardSID(shards, vrfTableID)
 }
 
 // tenantShardSIDs parses cfg's shard list and writes argument into every SID.
@@ -542,15 +561,16 @@ var egressPrefixRouteAddFn = srv6.EgressPrefixRouteAddTo
 
 // installEgressRoutesIn installs vrfTableID's ::/0 route and then one route per
 // NAT64 prefix in nat64Raw, each toward tenantSIDs, skipping any prefix exists
-// reports present. It returns how many routes it wrote. An unset NAT64 list
-// means this fabric has no NAT64; a set but invalid one is an error, returned
-// after the ::/0 route is installed.
+// reports present. local is the VRF's egress_local_shard shard SID, or the
+// zero Addr; see srv6.EgressPrefixRouteAddTo. It returns how many routes it
+// wrote. An unset NAT64 list means this fabric has no NAT64; a set but invalid
+// one is an error, returned after the ::/0 route is installed.
 func installEgressRoutesIn(
-	table *egressroutemap.EgressRouteTable, vrfTableID uint32, tenantSIDs []net.IP, nat64Raw string,
-	exists routeExistsFn,
+	table *egressroutemap.EgressRouteTable, vrfTableID uint32, tenantSIDs []net.IP, local netip.Addr,
+	nat64Raw string, exists routeExistsFn,
 ) (int, error) {
 	return installEgressPrefixes(func(prefix *net.IPNet) error {
-		return egressPrefixRouteAddFn(table, vrfTableID, prefix, tenantSIDs)
+		return egressPrefixRouteAddFn(table, vrfTableID, prefix, tenantSIDs, local)
 	}, nat64Raw, exists)
 }
 
