@@ -48,7 +48,9 @@ type fixture struct {
 	t   *testing.T
 	a   *Authorizer
 	key ed25519.PrivateKey
-	now time.Time
+	// keys, when set, replaces the issuer's key set in what setConfig installs.
+	keys []any
+	now  time.Time
 }
 
 func testNetwork() Network {
@@ -90,18 +92,30 @@ func (f *fixture) setConfig(renderedAt time.Time, listed bool, routes ...string)
 	}
 }
 
+// keySet is the issuer's key set setConfig installs: f.keys when set, else
+// the fixture's signing key under kid k1.
+func (f *fixture) keySet() []any {
+	if f.keys != nil {
+		return f.keys
+	}
+	return []any{publicJWK("k1", f.key.Public().(ed25519.PublicKey))}
+}
+
+// publicJWK is an Ed25519 public key for a key set, under kid.
+func publicJWK(kid string, public ed25519.PublicKey) map[string]any {
+	return map[string]any{"kty": "OKP", "crv": "Ed25519", "kid": kid, "alg": testAlg, "use": "sig",
+		"x": base64.RawURLEncoding.EncodeToString(public)}
+}
+
 // configJSON is the configuration setConfig installs, serialized.
 func (f *fixture) configJSON(renderedAt time.Time, listed bool, routes ...string) []byte {
 	f.t.Helper()
 	issuers, rules := []any{}, []any{}
 	if listed {
 		issuers = append(issuers, map[string]any{
-			"uid":    "issuer-uid-1",
-			"issuer": testIssuer,
-			"keys": map[string]any{"keys": []any{map[string]any{
-				"kty": "OKP", "crv": "Ed25519", "kid": "k1", "alg": testAlg, "use": "sig",
-				"x": base64.RawURLEncoding.EncodeToString(f.key.Public().(ed25519.PublicKey)),
-			}}},
+			"uid":                     "issuer-uid-1",
+			"issuer":                  testIssuer,
+			"keys":                    map[string]any{"keys": f.keySet()},
 			"maxTokenLifetimeSeconds": int64(testLifetime / time.Second),
 		})
 	}

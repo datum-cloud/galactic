@@ -72,6 +72,9 @@ type verifyingKey struct {
 	hasKID bool
 	alg    string
 	public crypto.PublicKey
+	// thumbprint is the key's RFC 7638 thumbprint, base64url: what a session
+	// records of the key that signed its token, and rechecks.
+	thumbprint string
 }
 
 // loadKeySet parses a JSON Web Key Set. One unusable key refuses the set.
@@ -157,6 +160,11 @@ func parseKey(data json.RawMessage) (verifyingKey, error) {
 	if alg, ok, err := stringMember(members, memberAlgorithm); err != nil || (ok && alg != key.alg) {
 		return verifyingKey{}, errors.New(`the key's "alg" must match its type when present`)
 	}
+	thumbprint, err := (&jose.JSONWebKey{Key: key.public}).Thumbprint(crypto.SHA256)
+	if err != nil {
+		return verifyingKey{}, fmt.Errorf("the key's thumbprint: %w", err)
+	}
+	key.thumbprint = base64.RawURLEncoding.EncodeToString(thumbprint)
 	return key, nil
 }
 

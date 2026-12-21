@@ -5,6 +5,8 @@
 package workloadidentity
 
 import (
+	"crypto"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -14,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	jose "github.com/go-jose/go-jose/v4"
 )
 
 func TestVerifyAcceptsEachAlgorithm(t *testing.T) {
@@ -26,12 +30,13 @@ func TestVerifyAcceptsEachAlgorithm(t *testing.T) {
 				t.Fatalf("Verify: %v", err)
 			}
 			want := Decision{
-				Issuer:   testIssuer,
-				Subject:  testSubject,
-				TokenID:  "one",
-				Routes:   []netip.Prefix{netip.MustParsePrefix(testRoute)},
-				Rules:    []string{testRule},
-				Deadline: at(testNow + 290).UTC(),
+				Issuer:     testIssuer,
+				Subject:    testSubject,
+				TokenID:    "one",
+				SigningKey: thumbprintOf(t, signer.jwk()),
+				Routes:     []netip.Prefix{netip.MustParsePrefix(testRoute)},
+				Rules:      []string{testRule},
+				Deadline:   at(testNow + 290).UTC(),
 			}
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("Verify = %+v, want %+v", got, want)
@@ -362,4 +367,58 @@ func TestVerifyUsesOnlyTheConfiguredKeys(t *testing.T) {
 	if !errors.Is(err, errBadSignature) {
 		t.Fatalf("Verify of a token carrying its own key: %v, want %v", err, errBadSignature)
 	}
+}
+
+// Verify names the key that signed a token by its RFC 7638 thumbprint, and
+// IssuerKeyListed finds that key in a configuration by its material, whatever
+// its kid there, so the holder of a session can recheck it after the issuer's
+// key set changes.
+func TestVerifyNamesTheSigningKeyForRechecks(t *testing.T) {
+	first := newSigner(t, algEdDSA, "k1")
+	second := newSigner(t, algES256, "k2")
+	cfg := mustLoad(t, testConfigFile(first.jwk(), second.jwk()))
+	d, err := Verify(cfg, Request{Host: testHost, Credential: second.token(testClaims("a")), Now: at(testNow)})
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if d.SigningKey == "" || !cfg.IssuerKeyListed(testIssuer, d.SigningKey) {
+		t.Fatalf("SigningKey %q is not listed in the configuration that admitted it", d.SigningKey)
+	}
+	renamed := second.jwk()
+	renamed[memberKeyID] = "k3"
+	if !mustLoad(t, testConfigFile(first.jwk(), renamed)).IssuerKeyListed(testIssuer, d.SigningKey) {
+		t.Fatal("the signing key under another kid is not listed")
+	}
+	if mustLoad(t, testConfigFile(first.jwk())).IssuerKeyListed(testIssuer, d.SigningKey) {
+		t.Fatal("a key set without the signing key lists it")
+	}
+	if cfg.IssuerKeyListed("https://other.example", d.SigningKey) || cfg.IssuerKeyListed(testIssuer, "") ||
+		(*Config)(nil).IssuerKeyListed(testIssuer, d.SigningKey) {
+		t.Fatal("IssuerKeyListed lists a key for another issuer, an empty thumbprint, or no configuration")
+	}
+
+	// RFC 7638, section 3.1: the example RSA key's thumbprint, built here
+	// without go-jose's parser.
+	rfc := map[string]any{"kty": "RSA", "kid": "rfc7638", "e": "AQAB", "n": "0vx7agoebGcQSuuPiLJXZptN9nndrQmbXEps2aiAFb" +
+		"WhM78LhWx4cbbfAAtVT86zwu1RK7aPFFxuhDR1L6tSoc_BJECPebWKRXjBZCiFV4n3oknjhMstn64tZ_2W-5JsGY4Hc5n9yBXArwl93lqt7_RN5" +
+		"w6Cf0h4QyQ5v-65YGjQR0_FDW2QvzqY368QQMicAtaSqzs8KJZgnYb9c7d0zgdAZHzu6qMQvRL5hajrn1n91CbOpbISD08qNLyrdkt-bFTWhAI4" +
+		"vMQFh6WeZu0fM4lFd2NcRwr3XPksINHaQ-G_xBniIqbw0Ls1jF44-csFCur-kEgU8awapJzKnqDKgw"}
+	if !mustLoad(t, testConfigFile(rfc)).IssuerKeyListed(testIssuer, "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs") {
+		t.Fatal("the RFC 7638 example key's thumbprint is not the one the RFC gives")
+	}
+}
+
+// thumbprintOf is the RFC 7638 thumbprint, base64url, of a key set member, as
+// go-jose computes it from the member's JSON.
+func thumbprintOf(t *testing.T, key map[string]any) string {
+	t.Helper()
+	var jwk jose.JSONWebKey
+	if err := jwk.UnmarshalJSON(mustJSON(key)); err != nil {
+		t.Fatal(err)
+	}
+	sum, err := jwk.Thumbprint(crypto.SHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(sum)
 }

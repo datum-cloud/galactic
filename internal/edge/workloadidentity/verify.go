@@ -80,6 +80,12 @@ type Decision struct {
 	// KeyThumbprint is a device credential's confirmed key's RFC 7638
 	// thumbprint, base64url, and empty for a bearer token.
 	KeyThumbprint string
+	// SigningKey is the RFC 7638 thumbprint, base64url, of the issuer's key
+	// that verified the credential's signature. A caller holding an admitted
+	// session rechecks it with IssuerKeyListed: a session whose signing key
+	// has left its issuer's key set ends, as one whose issuer has left the
+	// configuration does.
+	SigningKey string
 	// Routes are the union of the matched rules' routes, sorted.
 	Routes []netip.Prefix
 	// Rules are the names of the rules that matched, in configuration order.
@@ -116,7 +122,7 @@ func Verify(cfg *Config, req Request) (Decision, error) {
 	if err != nil {
 		return Decision{}, err
 	}
-	iss, err := cfg.signer(tok)
+	iss, signing, err := cfg.signer(tok)
 	if err != nil {
 		return Decision{}, err
 	}
@@ -163,6 +169,7 @@ func Verify(cfg *Config, req Request) (Decision, error) {
 		Subject:       subject,
 		TokenID:       tokenID,
 		KeyThumbprint: thumbprint,
+		SigningKey:    signing.thumbprint,
 		Routes:        routes,
 		Rules:         rules,
 		Deadline:      time.Unix(expiry, 0).UTC(),
@@ -196,16 +203,16 @@ func confirmedKey(claims map[string]any) (ConfirmedKey, bool, error) {
 	return ConfirmedKey{Public: jwk.Key, Thumbprint: thumbprint}, true, nil
 }
 
-// signer returns the listed issuer named in the token's "iss", if the key the
-// token selects signed it.
-func (c *Config) signer(tok *token) (*issuer, error) {
+// signer returns the listed issuer named in the token's "iss", and the key
+// the token selects, if that key signed it.
+func (c *Config) signer(tok *token) (*issuer, *verifyingKey, error) {
 	name, ok := tok.claims[claimIssuer].(string)
 	if !ok {
-		return nil, errUnknownIssuer
+		return nil, nil, errUnknownIssuer
 	}
 	iss, ok := c.issuers[name]
 	if !ok {
-		return nil, errUnknownIssuer
+		return nil, nil, errUnknownIssuer
 	}
 	var key *verifyingKey
 	switch {
@@ -220,12 +227,12 @@ func (c *Config) signer(tok *token) (*issuer, error) {
 		key = &iss.keys[0]
 	}
 	if key == nil {
-		return nil, errUnknownKey
+		return nil, nil, errUnknownKey
 	}
 	if tok.alg != key.alg || !key.verify(tok.compact) {
-		return nil, errBadSignature
+		return nil, nil, errBadSignature
 	}
-	return iss, nil
+	return iss, key, nil
 }
 
 // IssuerRoutes returns the routes the configuration's rules grant to the
@@ -241,6 +248,27 @@ func (c *Config) IssuerRoutes(issuerName string) ([]netip.Prefix, bool) {
 	}
 	routes, _ := c.grant(issuerName)
 	return routes, true
+}
+
+// IssuerKeyListed reports whether the issuer named issuerName is listed and its
+// key set still holds the key whose RFC 7638 thumbprint is signingKey
+// (Decision.SigningKey). A caller holding an admitted session uses it to
+// recheck the session against a newer configuration. It compares the key, not
+// its "kid", so a key published again under another "kid" keeps its sessions.
+func (c *Config) IssuerKeyListed(issuerName, signingKey string) bool {
+	if c == nil || !c.loaded || signingKey == "" {
+		return false
+	}
+	iss, ok := c.issuers[issuerName]
+	if !ok {
+		return false
+	}
+	for i := range iss.keys {
+		if iss.keys[i].thumbprint == signingKey {
+			return true
+		}
+	}
+	return false
 }
 
 // grant returns the union of the routes of the rules that select issuer, and
