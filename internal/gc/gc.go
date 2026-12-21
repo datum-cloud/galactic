@@ -446,7 +446,8 @@ func RemoveOrphanedCRDs(ctx context.Context, k8s client.Client, orphans []Orphan
 					Namespace: o.Namespace,
 				},
 			}
-			if err := k8s.Delete(ctx, adv, advertisementPreconditions(o)); apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+			err = k8s.Delete(ctx, adv, advertisementPreconditions(o))
+			if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
 				slog.Info("GC: kept BGPAdvertisement changed or removed since it was collected",
 					"resource_name", o.Name, "resource_namespace", o.Namespace, "reason", err.Error())
 				continue
