@@ -146,12 +146,40 @@ func deleteLocalFilters(link netlink.Link, match func(name string) bool) error {
 	return errors.Join(errs...)
 }
 
+// tcxPassThroughNames are Galactic's own tcx ingress programs that end a
+// packet's ingress only for traffic they claim and return TC_ACT_UNSPEC for
+// the rest, so the next program, and then every clsact filter, still sees it.
+// None of them claims a packet Local's filters deliver:
+//
+//   - usid_ingress, which galactic-cni attaches at the head of every uplink
+//     and bond member, claims only a packet whose outer destination is one
+//     of this node's locators. A local handoff is the client's own packet to
+//     a VIP.
+//   - edge_return_neigh, which galactic-gateway attaches on the interfaces
+//     edge_return runs on, claims only a reply sourced from a VIP.
+var tcxPassThroughNames = []string{"usid_ingress", "edge_return_neigh"}
+
+// isTCXPassThroughName reports whether name, a program's name as the kernel
+// reports it, is one of tcxPassThroughNames. The kernel keeps only the first
+// bpfObjNameLen-1 bytes of a name.
+func isTCXPassThroughName(name string) bool {
+	for _, n := range tcxPassThroughNames {
+		if name == n || (len(n) >= bpfObjNameLen && name == n[:bpfObjNameLen-1]) {
+			return true
+		}
+	}
+	return false
+}
+
 // TCXIngressAhead reports the first program attached through tcx to
-// ifindex's ingress, which the kernel runs before every clsact filter,
-// Local's included. A tcx program that ends a packet's ingress, as a cluster
-// CNI's on a bond master does, keeps Local's filter from ever seeing it. id
-// is 0 when no tcx program is attached, or the kernel has no tcx. name is
-// empty when the program cannot be named.
+// ifindex's ingress that can end a packet's ingress before Local's filter
+// sees it. The kernel runs every tcx program before every clsact filter,
+// Local's included, so such a program, as a cluster CNI's on a bond master
+// is, keeps Local's filter from ever seeing the packet. Galactic's own
+// pass-through programs (tcxPassThroughNames) are skipped, wherever they sit
+// on the chain. A program that cannot be named is reported, as it may be
+// anything. id is 0 when no such program is attached, or the kernel has no
+// tcx. name is empty when the program cannot be named.
 func TCXIngressAhead(ifindex int) (id ebpf.ProgramID, name string, err error) {
 	ids, err := tcxQueryFn(ifindex)
 	if errors.Is(err, ebpf.ErrNotSupported) {
@@ -160,9 +188,12 @@ func TCXIngressAhead(ifindex int) (id ebpf.ProgramID, name string, err error) {
 	if err != nil {
 		return 0, "", fmt.Errorf("attach: query tcx ingress of ifindex %d: %w", ifindex, err)
 	}
-	if len(ids) == 0 {
-		return 0, "", nil
+	for _, p := range ids {
+		n, nerr := programNameFn(p)
+		if nerr == nil && isTCXPassThroughName(n) {
+			continue
+		}
+		return p, n, nil
 	}
-	name, _ = programNameFn(ids[0])
-	return ids[0], name, nil
+	return 0, "", nil
 }

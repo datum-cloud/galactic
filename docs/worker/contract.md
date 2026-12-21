@@ -310,6 +310,17 @@ These amend the mechanisms the qualification plan first named:
   members included, as galactic-cni classifies on them, and a flow's replies
   leave through the bond (D49). Found by #1438: on a node where a tcx
   program sits on the bond, `local_rx` on the master delivered nothing.
+- **Galactic's own tcx programs do not hide `local_rx`.** galactic-cni
+  attaches `usid_ingress` at the head of every uplink and bond member's tcx
+  chain, and galactic-gateway attaches `edge_return_neigh` on the interfaces
+  `edge_return` runs on. Each claims only its own traffic, packets for this
+  node's locators and replies sourced from a VIP, and returns
+  `TC_ACT_UNSPEC` for the rest, so the next program and then `local_rx` see
+  a client's packet to a VIP. Worker's readiness check therefore skips them,
+  by kernel program name, and reports the first other tcx program on a
+  receiving device (D52). Found by #1859: with both on every bond member,
+  no `local.tap` handoff on a Worker node ever read ready, and the gateway
+  dropped the traffic for its Local backends.
 - **Each handoff decides the receiver's policy on its own path and marks the
   packet.** `tp_deliver` decides every unmarked packet on the Private path. A
   public client delivered to a TAP is PublicService and a NAT return is
@@ -400,7 +411,9 @@ confirmed by read-back. It is ready when, in addition:
 - the module's filters are current (`HandoffHookMissing`);
 - for `local.tap`, a receiving device's dispatcher runs a live public slot
   (`DispatcherSlotUnclaimed`), and `local_rx` runs on every receiving device
-  with no tcx program ahead of it (`HandoffHookMissing`, naming the device);
+  with no tcx program ahead of it other than Galactic's pass-through ones,
+  `usid_ingress` and `edge_return_neigh` (`HandoffHookMissing`, naming the
+  device, D52);
 - for `local.veth_pair`, the client's program runs native on the NAT end
   (`HandoffHookMissing`, or `HookUnsupported` in generic mode), the pair has
   carrier, and the MTU of an attachment or backend destination covers the
