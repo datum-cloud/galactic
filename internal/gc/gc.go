@@ -17,7 +17,9 @@ import (
 	"time"
 
 	"github.com/vishvananda/netlink"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
@@ -66,6 +68,11 @@ type OrphanedCRD struct {
 	// its netns annotations recorded, all of them found gone. Only a host link
 	// one of them still owns is reclaimed with it.
 	DeadContainers map[string]struct{}
+	// UID and ResourceVersion identify, for a BGPAdvertisement, the object
+	// as collected. RemoveOrphanedCRDs deletes it only while it is still
+	// that object, so one an ADD republished or created again since is kept.
+	UID             types.UID
+	ResourceVersion string
 }
 
 // EdgeUsers keeps garbage collection off the VPCs Galactic Edge attachments
@@ -343,12 +350,14 @@ func CollectOrphanedCRDs(
 			dead[containerID] = struct{}{}
 		}
 		orphaned = append(orphaned, OrphanedCRD{
-			Name:           adv.Name,
-			Namespace:      adv.Namespace,
-			Kind:           kindBGPAdvertisement,
-			ContainerID:    anyContainerID,
-			Node:           nodeName,
-			DeadContainers: dead,
+			Name:            adv.Name,
+			Namespace:       adv.Namespace,
+			Kind:            kindBGPAdvertisement,
+			ContainerID:     anyContainerID,
+			Node:            nodeName,
+			DeadContainers:  dead,
+			UID:             adv.UID,
+			ResourceVersion: adv.ResourceVersion,
 		})
 	}
 
@@ -405,6 +414,9 @@ func CollectOrphanedCRDs(
 
 // RemoveOrphanedCRDs deletes the given orphaned CRDs from Kubernetes.
 // Errors are logged but do not abort the cleanup — best-effort semantics.
+// A BGPAdvertisement is deleted only while it is still the object collected,
+// so one a CNI ADD republished or created again since is kept for the next
+// pass to judge.
 // A BGPVRFInstance is deleted through edge.Reclaim, so one an edge attachment
 // started using since it was collected is kept, and under the VRF lock only
 // while no link is enslaved to its VRF, so one a CNI ADD has started using
@@ -434,7 +446,12 @@ func RemoveOrphanedCRDs(ctx context.Context, k8s client.Client, orphans []Orphan
 					Namespace: o.Namespace,
 				},
 			}
-			if err := k8s.Delete(ctx, adv); err != nil {
+			err = k8s.Delete(ctx, adv, advertisementPreconditions(o))
+			if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
+				slog.Info("GC: kept BGPAdvertisement changed or removed since it was collected",
+					"resource_name", o.Name, "resource_namespace", o.Namespace, "reason", err.Error())
+				continue
+			} else if err != nil {
 				slog.Error("GC: failed to delete orphaned BGPAdvertisement",
 					"resource_name", o.Name, "resource_namespace", o.Namespace, "err", err)
 				result.Errors++
@@ -503,6 +520,20 @@ func RemoveOrphanedCRDs(ctx context.Context, k8s client.Client, orphans []Orphan
 	}
 
 	return result
+}
+
+// advertisementPreconditions binds the delete of a collected BGPAdvertisement
+// to the object as it was collected: its UID and resourceVersion, each when
+// known.
+func advertisementPreconditions(o OrphanedCRD) client.Preconditions {
+	var p client.Preconditions
+	if o.UID != "" {
+		p.UID = &o.UID
+	}
+	if o.ResourceVersion != "" {
+		p.ResourceVersion = &o.ResourceVersion
+	}
+	return p
 }
 
 // deleteInstanceIfUnoccupied runs del, which deletes the BGPVRFInstance o,
