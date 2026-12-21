@@ -1187,7 +1187,9 @@ func localClassArgument(key prog.UsidEgressRouteKey, value prog.UsidEgressRouteV
 // another locator, prefix is not a translation class route, or sid carries no
 // Argument, which a later sweep would need to restore the route to a shard
 // SID. The caller then tries sid as a remote shard.
-func (t *EgressRouteTable) RegisterLocalShard(tableID uint32, prefix *net.IPNet, sid net.IP, local netip.Addr) (bool, error) {
+func (t *EgressRouteTable) RegisterLocalShard(
+	tableID uint32, prefix *net.IPNet, sid net.IP, local netip.Addr,
+) (bool, error) {
 	if _, class := ClassForRoute(prefix); !class {
 		return false, nil
 	}

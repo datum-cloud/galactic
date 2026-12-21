@@ -303,7 +303,8 @@ func TestInstallEgressRoutesIn_StopsAtFirstFailure(t *testing.T) {
 	wantErr := errors.New("no shard resolvable")
 	calls := recordRouteAdds(t, wantErr)
 
-	n, err := installEgressRoutesIn(nil, 7, []net.IP{net.ParseIP("2001:db8:ff01:9:e2a5::")}, netip.Addr{}, testNAT64Prefix, nil)
+	n, err := installEgressRoutesIn(nil, 7, []net.IP{net.ParseIP("2001:db8:ff01:9:e2a5::")}, netip.Addr{},
+		testNAT64Prefix, nil)
 	if !errors.Is(err, wantErr) {
 		t.Errorf("installEgressRoutesIn() = %v, want %v", err, wantErr)
 	}

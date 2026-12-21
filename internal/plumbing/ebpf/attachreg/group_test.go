@@ -268,7 +268,8 @@ func TestInstallVRFEgress_ClosedGroupsUseTheStaticList(t *testing.T) {
 	closing := openStatus(egressroutemap.NAT66Class, 1, 1)
 	closing.Closing = true
 	groups := &fakeGroups{groups: map[uint32]egressroutemap.GroupStatus{0: closing}}
-	if _, err := installVRFEgress(groups, nil, 7, 0x21, netip.Addr{}, EgressConfig{ShardSIDs: testShardSID}, nil); err != nil {
+	cfg := EgressConfig{ShardSIDs: testShardSID}
+	if _, err := installVRFEgress(groups, nil, 7, 0x21, netip.Addr{}, cfg, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(*ordered) != 1 || len(*group) != 0 {
@@ -287,7 +288,8 @@ func TestInstallVRFEgress_GroupsCloseDuringInstall(t *testing.T) {
 		groups:    map[uint32]egressroutemap.GroupStatus{0: openStatus(egressroutemap.NAT66Class, 1, 1)},
 		openCalls: []bool{true, false},
 	}
-	if _, err := installVRFEgress(groups, nil, 7, 0x21, netip.Addr{}, EgressConfig{ShardSIDs: testShardSID}, nil); err != nil {
+	cfg := EgressConfig{ShardSIDs: testShardSID}
+	if _, err := installVRFEgress(groups, nil, 7, 0x21, netip.Addr{}, cfg, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(*ordered) != 1 || (*ordered)[0].prefix != defaultPrefix {
