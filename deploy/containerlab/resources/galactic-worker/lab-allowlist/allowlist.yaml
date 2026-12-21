@@ -6,6 +6,7 @@ serviceAccounts:
     capabilities: [fabric.routes]
   - serviceAccount: galactic-system/galactic-nat
     capabilities: [local.veth_pair, fabric.srv6]
+    egressShardClaims: true
   - serviceAccount: galactic-system/galactic-gateway
     capabilities: [local.tap, fabric.srv6]
   - serviceAccount: galactic-system/galactic-worker-lab-client

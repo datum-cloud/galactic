@@ -50,6 +50,7 @@ data:
     serviceAccounts:
       - serviceAccount: ns/nat
         capabilities: [fabric.srv6, local.veth_pair]
+        egressShardClaims: true
 `
 
 func TestSummarize(t *testing.T) {
@@ -68,7 +69,7 @@ func TestSummarize(t *testing.T) {
 	if !slices.Equal(s.Roles["ClusterRole/w"], []string{"core/pods:get", "core/pods:list"}) {
 		t.Fatalf("roles %v", s.Roles)
 	}
-	if !slices.Equal(s.WorkerAllowlist["ns/nat"], []string{"fabric.srv6", "local.veth_pair"}) {
+	if !slices.Equal(s.WorkerAllowlist["ns/nat"], []string{"egressShardClaims", "fabric.srv6", "local.veth_pair"}) {
 		t.Fatalf("allowlist %v", s.WorkerAllowlist)
 	}
 }

@@ -557,10 +557,13 @@ down, and return when it recovers. A new attachment takes the node's own
 shard from its first ADD when the shard comes first and the VPC has its
 `egress_local_shard` row, which the Worker writes once the VPC's pair is
 serving. Without the row, ADD skips the node's own shard, which no uplink
-route reaches, and takes the next shard that resolves. A list holding only the
-node's own shard then fails the ADD, and the kubelet's retry succeeds once the
-row exists. Compute nodes without an entry use the
-shared list. `galactic-cni init` matches entries against `NODE_NAME` and
+route reaches, and takes the next shard that resolves. When none resolves and
+the list names the node's own programmed shard, ADD succeeds and points the
+VPC at that shard ahead of the row, because the Worker writes the row only
+after the VPC's first attachment exists. NAT egress from the VPC is dropped
+until then, and stays dropped if the node runs no Worker or its allowlist does
+not give `galactic-nat` `egressShardClaims`. Compute nodes without an entry
+use the shared list. `galactic-cni init` matches entries against `NODE_NAME` and
 fails on an entry without `=`, an empty node name, a node listed twice, an
 entry with no SIDs or a SID that does not parse. Hashed mode reads neither
 list for placement.
@@ -575,7 +578,7 @@ into the conflist that per-pod CNI invocations read.
 is actually present in the mesh, *before* any tenant pod that needs
 egress is scheduled — `internal/plumbing/srv6.EgressDefaultRouteAdd`
 (called from a pod's own CNI ADD) fails outright if none of the
-configured shard SIDs are yet resolvable.
+configured shard SIDs are yet resolvable and none is the node's own shard.
 
 ## Session table
 
