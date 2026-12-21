@@ -41,6 +41,9 @@ type Maps struct {
 	// ShardGroups is nil on a datapath older than the shard group maps,
 	// which runs in ordered mode.
 	ShardGroups *egressroutemap.ShardGroupTable
+	// LocalShards is nil on a datapath older than egress_local_shard, which
+	// has no rows.
+	LocalShards *egressroutemap.LocalShardTable
 
 	// routePrefixes is egress_route_table's exact prefixes by VRF table,
 	// read on first use and updated with every route this Maps writes.
@@ -157,6 +160,15 @@ func OpenPinnedMaps(pinDir string) (*Maps, io.Closer, error) {
 		return fail(fmt.Errorf("open pinned egress shard group: %w", err))
 	default:
 		m.ShardGroups, cs = groups, append(cs, groupsCloser)
+	}
+
+	shards, err := egressroutemap.OpenPinnedLocalShardTable(pinDir)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return fail(fmt.Errorf("open pinned egress_local_shard: %w", err))
+	default:
+		m.LocalShards, cs = shards, append(cs, shards)
 	}
 
 	return &m, cs, nil
@@ -441,16 +453,26 @@ func (m *Maps) FillVRF(a Attachment, egress EgressConfig) (VRFRows, error) {
 }
 
 // fillShardRoutes writes a's VRF's shard routes for FillVRF exactly as CNI ADD
-// would: see installVRFEgress.
+// would: see installVRFEgress. Once no shard resolves in this pass, a VRF is
+// still tried when it has an egress_local_shard row, since its own shard
+// needs no route.
 func (m *Maps) fillShardRoutes(a Attachment, egress EgressConfig, routeExists routeExistsFn) (int, error) {
-	if m.shardsUnresolvable {
+	var shards localShardReader
+	if m.LocalShards != nil {
+		shards = m.LocalShards
+	}
+	local, err := localShardSID(shards, a.VRFTableID)
+	if err != nil {
+		return 0, fmt.Errorf("install shard egress routes: %w", err)
+	}
+	if m.shardsUnresolvable && !local.IsValid() {
 		return 0, nil
 	}
 	var groups shardGroupReader
 	if m.ShardGroups != nil {
 		groups = m.ShardGroups
 	}
-	n, err := installVRFEgress(groups, m.EgressRoute, a.VRFTableID, a.Argument, egress, routeExists)
+	n, err := installVRFEgress(groups, m.EgressRoute, a.VRFTableID, a.Argument, local, egress, routeExists)
 	if errors.Is(err, srv6.ErrNoShardResolvable) {
 		m.shardsUnresolvable = true
 	}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -175,14 +176,22 @@ func EgressPrefixRouteAdd(tableID uint32, prefix *net.IPNet, shardSIDs []net.IP)
 		return fmt.Errorf("srv6: EgressPrefixRouteAdd: %w", err)
 	}
 	defer closer.Close() //nolint:errcheck // best-effort close of our own fd, immediately after use
-	return EgressPrefixRouteAddTo(table, tableID, prefix, shardSIDs)
+	return EgressPrefixRouteAddTo(table, tableID, prefix, shardSIDs, netip.Addr{})
 }
 
 // EgressPrefixRouteAddTo is EgressPrefixRouteAdd against an egress_route_table
-// the caller has already opened. Shard selection and error behavior are
-// identical; an empty shardSIDs installs nothing and returns nil.
+// the caller has already opened, with this node's own shard. Shard selection
+// and error behavior are otherwise identical. An empty shardSIDs installs
+// nothing and returns nil.
+//
+// local is the shard SID of tableID's egress_local_shard row, or the zero
+// Addr when the table has none. A shard on local's locator is taken as the
+// VPC's own: it gets the PassThroughLocalNAT entry RegisterLocalShard writes
+// rather than an encapsulating one, since the node holds no route to its own
+// shard. Without a row the node's own shard is tried like any other, and is
+// skipped as unresolvable.
 func EgressPrefixRouteAddTo(
-	table *egressroutemap.EgressRouteTable, tableID uint32, prefix *net.IPNet, shardSIDs []net.IP,
+	table *egressroutemap.EgressRouteTable, tableID uint32, prefix *net.IPNet, shardSIDs []net.IP, local netip.Addr,
 ) error {
 	if len(shardSIDs) == 0 {
 		return nil
@@ -197,6 +206,15 @@ func EgressPrefixRouteAddTo(
 		if sid == nil || sid.IsUnspecified() {
 			return fmt.Errorf("refusing to install egress route for %s: shard SID %s is not a usable SRv6 SID",
 				prefix, sid)
+		}
+		if local.IsValid() {
+			placed, err := table.RegisterLocalShard(tableID, prefix, sid, local)
+			if err != nil {
+				return err
+			}
+			if placed {
+				return nil
+			}
 		}
 		if err := table.Register(tableID, prefix, sid); err != nil {
 			unresolved = append(unresolved, fmt.Errorf("shard %s: %w", sid, err))

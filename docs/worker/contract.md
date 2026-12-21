@@ -509,8 +509,11 @@ on this node keeps the remote shards. The row gates both egress modes:
   class route in a VPC with a row when the row's shard comes first among the
   usable shards of its static list, and restores the shard's SID entry once
   the row goes. The sweep reads the rows every second, so either change takes
-  about a second. CNI ADD still points a new VRF's class route at the first
-  shard that resolves, and the sweep then moves it.
+  about a second. CNI ADD reads the row too: it writes the same
+  `PassThroughLocalNAT` class route when the row's shard comes before every
+  shard that resolves, and otherwise points the route at the first shard that
+  resolves
+  ([Per-node shard order](../nat/configuration.md#per-node-shard-order)).
 
 In either mode `local_link_rx` leaves Neighbor Discovery, and anything to a
 link-local or multicast address, to the host, as `usid_egress` does: a class

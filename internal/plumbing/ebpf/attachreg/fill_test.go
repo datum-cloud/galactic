@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
@@ -198,7 +199,7 @@ func TestFillVRF_UnresolvableShardsTriedOncePerPass(t *testing.T) {
 	original := egressPrefixRouteAddFn
 	t.Cleanup(func() { egressPrefixRouteAddFn = original })
 	var attempts int
-	egressPrefixRouteAddFn = func(*egressroutemap.EgressRouteTable, uint32, *net.IPNet, []net.IP) error {
+	egressPrefixRouteAddFn = func(*egressroutemap.EgressRouteTable, uint32, *net.IPNet, []net.IP, netip.Addr) error {
 		attempts++
 		time.Sleep(resolveWait)
 		return fmt.Errorf("%w yet for ::/0", srv6.ErrNoShardResolvable)

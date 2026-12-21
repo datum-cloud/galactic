@@ -85,7 +85,7 @@ func refuseOrderedRoutes(t *testing.T) {
 	t.Helper()
 	original := egressPrefixRouteAddFn
 	t.Cleanup(func() { egressPrefixRouteAddFn = original })
-	egressPrefixRouteAddFn = func(*egressroutemap.EgressRouteTable, uint32, *net.IPNet, []net.IP) error {
+	egressPrefixRouteAddFn = func(*egressroutemap.EgressRouteTable, uint32, *net.IPNet, []net.IP, netip.Addr) error {
 		t.Error("ordered shard route written in hashed mode")
 		return nil
 	}
@@ -101,7 +101,7 @@ func TestInstallVRFEgress_EachRouteGoesToItsClassGroup(t *testing.T) {
 		0: openStatus(egressroutemap.NAT66Class, 2, 2),
 		1: openStatus(testNAT64Class, 1, 1),
 	}}
-	n, err := installVRFEgress(groups, nil, 7, 0x21,
+	n, err := installVRFEgress(groups, nil, 7, 0x21, netip.Addr{},
 		EgressConfig{ShardSIDs: testShardSID, NAT64Prefix: testNAT64Prefix}, nil)
 	if err != nil || n != 2 {
 		t.Fatalf("installVRFEgress = %d, %v, want 2 routes", n, err)
@@ -179,7 +179,7 @@ func TestInstallVRFEgress_SingleFamilyDeployments(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			calls := recordGroupAdds(t)
-			if _, err := installVRFEgress(&fakeGroups{groups: tt.groups}, nil, 7, 0x21, cfg, nil); err != nil {
+			if _, err := installVRFEgress(&fakeGroups{groups: tt.groups}, nil, 7, 0x21, netip.Addr{}, cfg, nil); err != nil {
 				t.Fatal(err)
 			}
 			for p, group := range tt.want {
@@ -215,7 +215,7 @@ func TestInstallVRFEgress_UnpublishedNAT64ClassFails(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			clear(*calls)
-			_, err := installVRFEgress(&fakeGroups{groups: groups}, nil, 7, 0x21,
+			_, err := installVRFEgress(&fakeGroups{groups: groups}, nil, 7, 0x21, netip.Addr{},
 				EgressConfig{NAT64Prefix: testNAT64Prefix}, nil)
 			if !errors.Is(err, errClassGroupNotOpen) {
 				t.Errorf("installVRFEgress = %v, want errClassGroupNotOpen", err)
@@ -237,7 +237,7 @@ func TestInstallVRFEgress_UnpublishedNAT64ClassAsGroupsClose(t *testing.T) {
 		groups:    map[uint32]egressroutemap.GroupStatus{0: openStatus(egressroutemap.NAT66Class, 1, 1)},
 		openCalls: []bool{true, false},
 	}
-	if _, err := installVRFEgress(groups, nil, 7, 0x21,
+	if _, err := installVRFEgress(groups, nil, 7, 0x21, netip.Addr{},
 		EgressConfig{ShardSIDs: testShardSID, NAT64Prefix: testNAT64Prefix}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +254,7 @@ func TestInstallVRFEgress_UnreachableClassFails(t *testing.T) {
 	groups := &fakeGroups{groups: map[uint32]egressroutemap.GroupStatus{
 		0: openStatus(egressroutemap.NAT66Class, 3, 0),
 	}}
-	_, err := installVRFEgress(groups, nil, 7, 0x21, EgressConfig{}, nil)
+	_, err := installVRFEgress(groups, nil, 7, 0x21, netip.Addr{}, EgressConfig{}, nil)
 	if !errors.Is(err, srv6.ErrNoShardResolvable) {
 		t.Errorf("installVRFEgress = %v, want ErrNoShardResolvable", err)
 	}
@@ -268,7 +268,7 @@ func TestInstallVRFEgress_ClosedGroupsUseTheStaticList(t *testing.T) {
 	closing := openStatus(egressroutemap.NAT66Class, 1, 1)
 	closing.Closing = true
 	groups := &fakeGroups{groups: map[uint32]egressroutemap.GroupStatus{0: closing}}
-	if _, err := installVRFEgress(groups, nil, 7, 0x21, EgressConfig{ShardSIDs: testShardSID}, nil); err != nil {
+	if _, err := installVRFEgress(groups, nil, 7, 0x21, netip.Addr{}, EgressConfig{ShardSIDs: testShardSID}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(*ordered) != 1 || len(*group) != 0 {
@@ -287,7 +287,7 @@ func TestInstallVRFEgress_GroupsCloseDuringInstall(t *testing.T) {
 		groups:    map[uint32]egressroutemap.GroupStatus{0: openStatus(egressroutemap.NAT66Class, 1, 1)},
 		openCalls: []bool{true, false},
 	}
-	if _, err := installVRFEgress(groups, nil, 7, 0x21, EgressConfig{ShardSIDs: testShardSID}, nil); err != nil {
+	if _, err := installVRFEgress(groups, nil, 7, 0x21, netip.Addr{}, EgressConfig{ShardSIDs: testShardSID}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(*ordered) != 1 || (*ordered)[0].prefix != defaultPrefix {
@@ -304,7 +304,7 @@ func TestInstallVRFEgress_GroupsCloseAndOrderedFails(t *testing.T) {
 		groups:    map[uint32]egressroutemap.GroupStatus{0: openStatus(egressroutemap.NAT66Class, 1, 1)},
 		openCalls: []bool{true, false},
 	}
-	_, err := installVRFEgress(groups, nil, 7, 0x21, EgressConfig{ShardSIDs: testShardSID}, nil)
+	_, err := installVRFEgress(groups, nil, 7, 0x21, netip.Addr{}, EgressConfig{ShardSIDs: testShardSID}, nil)
 	if !errors.Is(err, srv6.ErrNoShardResolvable) {
 		t.Errorf("installVRFEgress = %v, want the ordered failure reported", err)
 	}
