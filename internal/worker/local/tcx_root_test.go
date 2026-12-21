@@ -54,20 +54,20 @@ func (r *rig) attachUsidIngress(ifnames ...string) {
 // packet after it.
 func (r *rig) attachClusterCNI(ifname string) {
 	r.t.Helper()
-	prog, err := ebpf.NewProgram(&ebpf.ProgramSpec{
+	cni, err := ebpf.NewProgram(&ebpf.ProgramSpec{
 		Type: ebpf.SchedCLS, License: "GPL",
 		Instructions: asm.Instructions{asm.Mov.Imm(asm.R0, 0), asm.Return()},
 	})
 	if err != nil {
 		r.t.Fatalf("load the cluster CNI stand-in: %v", err)
 	}
-	r.t.Cleanup(func() { _ = prog.Close() })
+	r.t.Cleanup(func() { _ = cni.Close() })
 	r.in(r.node, func() error {
 		l, err := netlink.LinkByName(ifname)
 		if err != nil {
 			return err
 		}
-		tl, err := link.AttachTCX(link.TCXOptions{Interface: l.Attrs().Index, Program: prog,
+		tl, err := link.AttachTCX(link.TCXOptions{Interface: l.Attrs().Index, Program: cni,
 			Attach: ebpf.AttachTCXIngress})
 		if err != nil {
 			return err
