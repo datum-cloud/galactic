@@ -44,7 +44,7 @@ var (
 func stubResolveLinkAndL2(t *testing.T) {
 	t.Helper()
 	prev := resolveLinkAndL2Fn
-	resolveLinkAndL2Fn = func(net.IP) (int, net.HardwareAddr, net.HardwareAddr, error) {
+	resolveLinkAndL2Fn = func(net.IP, defaultRoutePolicy) (int, net.HardwareAddr, net.HardwareAddr, error) {
 		return fakeLinkIndex, fakeDmac, fakeSmac, nil
 	}
 	t.Cleanup(func() { resolveLinkAndL2Fn = prev })

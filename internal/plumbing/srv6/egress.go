@@ -42,6 +42,8 @@ var pinDir = attach.PinDir
 // nowhere. Register resolves gateway's link and L2 addresses as part of the
 // write, so an unreachable gateway also fails here rather than at packet
 // time.
+//
+// A default route over an SRv6 uplink reaches gateway.
 func RouteEgressAdd(prefix *net.IPNet, gateway net.IP, tableID uint32) error {
 	// Checked before touching bpffs, duplicating Register's own guard, so a
 	// caller passing a bad gateway gets the right error without needing a
@@ -54,7 +56,7 @@ func RouteEgressAdd(prefix *net.IPNet, gateway net.IP, tableID uint32) error {
 		return fmt.Errorf("srv6: RouteEgressAdd: %w", err)
 	}
 	defer closer.Close() //nolint:errcheck // best-effort close of our own fd, immediately after use
-	return table.Register(tableID, prefix, gateway)
+	return table.Register(tableID, prefix, gateway, egressroutemap.AllowDefaultRoute())
 }
 
 // RouteEgressAddECMP installs an egress_route_table entry for prefix in Linux
@@ -63,6 +65,8 @@ func RouteEgressAdd(prefix *net.IPNet, gateway net.IP, tableID uint32) error {
 // order of preference: a datapath without ECMP groups uses the first that
 // resolves. See egressroutemap.EgressRouteTable.RegisterECMP, including its
 // ErrECMPPathsUnresolved for an entry written without every gateway.
+//
+// Like RouteEgressAdd, it accepts a gateway reached by a default route.
 func RouteEgressAddECMP(prefix *net.IPNet, gateways []net.IP, tableID uint32) error {
 	if len(gateways) == 0 {
 		return fmt.Errorf("refusing to install egress route for %s: no gateway", prefix)
@@ -78,7 +82,7 @@ func RouteEgressAddECMP(prefix *net.IPNet, gateways []net.IP, tableID uint32) er
 		return fmt.Errorf("srv6: RouteEgressAddECMP: %w", err)
 	}
 	defer closer.Close() //nolint:errcheck // best-effort close of our own fd, immediately after use
-	return table.RegisterECMP(tableID, prefix, gateways)
+	return table.RegisterECMP(tableID, prefix, gateways, egressroutemap.AllowDefaultRoute())
 }
 
 // PruneEgressECMPGroups deletes every ECMP group no egress_route_table entry
@@ -163,7 +167,8 @@ func EgressDefaultRouteAdd(tableID uint32, shardSIDs []net.IP) error {
 // never resolve a route to its own advertised SID: BGP does not reflect a
 // self-originated path back into the originating node's received paths.
 // Register resolves link and L2 information as part of the write, which is
-// what makes an unresolvable shard fail here.
+// what makes an unresolvable shard fail here. A shard matching only a default
+// route counts as unresolvable.
 func EgressPrefixRouteAdd(tableID uint32, prefix *net.IPNet, shardSIDs []net.IP) error {
 	if len(shardSIDs) == 0 {
 		return nil

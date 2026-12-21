@@ -111,6 +111,9 @@ hashed mode with more than three NAT64 prefixes in
   neighbor on an SRv6 uplink through a route more specific than the
   default: once the SID's route is withdrawn, a lookup that falls through
   to a default route, even one over an uplink, counts as unreachable.
+  Only shard SIDs are held to this rule. A remote node's SID in an EVPN
+  route may resolve through a default route over an uplink (see
+  [the CNI architecture](../cni/architecture.md#key-design-decisions)).
   `galactic-cni` rebuilds the groups on every
   route or neighbor change that can affect a candidate, and every 30 seconds
   as a backstop, so failover takes as long as BGP takes to withdraw the

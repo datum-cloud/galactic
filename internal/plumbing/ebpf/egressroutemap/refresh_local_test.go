@@ -28,7 +28,7 @@ func reachableLocators(t *testing.T, alive ...netip.Addr) {
 		ok[k] = true
 	}
 	prev := resolveLinkAndL2Fn
-	resolveLinkAndL2Fn = func(sid net.IP) (int, net.HardwareAddr, net.HardwareAddr, error) {
+	resolveLinkAndL2Fn = func(sid net.IP, _ defaultRoutePolicy) (int, net.HardwareAddr, net.HardwareAddr, error) {
 		addr, _ := netip.AddrFromSlice(sid)
 		if k, err := uformat.LocatorKeyFromAddr(addr.Unmap()); err == nil && ok[k] {
 			return 1, dpShardMAC, dpUplinkMAC, nil
