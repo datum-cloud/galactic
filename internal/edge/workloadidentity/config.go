@@ -55,7 +55,14 @@ type Config struct {
 	rules   []rule
 	// hosts holds each audience's host, lowercase, in the order of Audiences.
 	hosts []string
+	// tenant is the path every audience has.
+	tenant string
 }
+
+// Tenant names whose network the configuration is for: the path all its
+// audiences have, such as "/projects/<project UID>". Two networks of one
+// project have the same.
+func (c *Config) Tenant() string { return c.tenant }
 
 // NetworkRef names a network.
 type NetworkRef struct {
@@ -148,7 +155,7 @@ func LoadConfig(data []byte) (*Config, error) {
 	if file.Revision < 0 {
 		return nil, errors.New("load configuration: the revision is negative")
 	}
-	audiences, hosts, err := loadAudiences(file.Audience, file.Audiences)
+	audiences, hosts, tenant, err := loadAudiences(file.Audience, file.Audiences)
 	if err != nil {
 		return nil, fmt.Errorf("load configuration: %w", err)
 	}
@@ -159,6 +166,7 @@ func LoadConfig(data []byte) (*Config, error) {
 		Network:    file.Network,
 		Audiences:  audiences,
 		hosts:      hosts,
+		tenant:     tenant,
 		Revision:   file.Revision,
 		RenderedAt: file.RenderedAt,
 		loaded:     true,
@@ -246,10 +254,12 @@ func CheckIssuer(entry []byte) error {
 }
 
 // loadAudiences checks a configuration's audiences, one and a list together,
-// and returns them with each one's host. Each must be an https URL with a
-// host, since Verify matches it to the host a request was sent to.
-func loadAudiences(one string, list []string) ([]string, []string, error) {
+// and returns them with each one's host, and the path they share. Each must be
+// an https URL with a host, since Verify matches it to the host a request was
+// sent to, and all must have one path, since it names whose network it is.
+func loadAudiences(one string, list []string) ([]string, []string, string, error) {
 	var audiences, hosts []string
+	var tenant string
 	if one != "" {
 		list = append([]string{one}, list...)
 	}
@@ -257,19 +267,24 @@ func loadAudiences(one string, list []string) ([]string, []string, error) {
 	for _, audience := range list {
 		u, err := url.Parse(audience)
 		if err != nil || u.Scheme != "https" || u.Hostname() == "" {
-			return nil, nil, fmt.Errorf("the audience %q is not an https URL with a host", audience)
+			return nil, nil, "", fmt.Errorf("the audience %q is not an https URL with a host", audience)
+		}
+		if path := strings.TrimSuffix(u.EscapedPath(), "/"); len(audiences) == 0 {
+			tenant = path
+		} else if path != tenant {
+			return nil, nil, "", fmt.Errorf("the audiences %q and %q have different paths", audiences[0], audience)
 		}
 		if seen[audience] {
-			return nil, nil, fmt.Errorf("the audience %q is listed twice", audience)
+			return nil, nil, "", fmt.Errorf("the audience %q is listed twice", audience)
 		}
 		seen[audience] = true
 		audiences = append(audiences, audience)
 		hosts = append(hosts, strings.ToLower(u.Hostname()))
 	}
 	if len(audiences) == 0 {
-		return nil, nil, errors.New("the audience is empty")
+		return nil, nil, "", errors.New("the audience is empty")
 	}
-	return audiences, hosts, nil
+	return audiences, hosts, tenant, nil
 }
 
 // audiencesFor returns the audiences a token may carry on a request sent to

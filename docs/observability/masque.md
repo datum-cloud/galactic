@@ -81,8 +81,10 @@ With `--workload-identity`, `masque-provider` follows the networks' configuratio
 | `galactic_masque_workload_identity_configured_networks`          | gauge   | none            | Networks that admit workloads by identity with a configuration in force      |
 | `galactic_masque_workload_identity_list_errors_total`            | counter | `resource_kind` | Failed lists and watches, by `resource_kind`: `ConfigMap` or `EdgeService`   |
 | `galactic_masque_workload_identity_configurations_refused_total` | counter | `reason`        | Configurations refused, by reason                                            |
+| `galactic_masque_workload_identity_sessions_refused_total`       | counter | `reason`        | Workloads with a valid token refused for want of a place, by reason          |
 
-- `reason`: `invalid` (the configuration fails to load, or its name doesn't match its network); `network` (the network its pool grants refuses it, such as one for another VPC UID). Either way the last good configuration stays in force.
+- `reason` of a configuration: `invalid` (the configuration fails to load, or its name doesn't match its network); `network` (the network its pool grants refuses it, such as one for another VPC UID). Either way the last good configuration stays in force.
+- `reason` of a session: `tenant_full` (the project is at `--max-workload-sessions-per-project`); `full` (the provider is at `--max-workload-sessions`); `connector_busy` (three sessions of the same workload are still open or ending).
 - Until it is synced, the provider answers a request for a network it doesn't know yet as retryable, never as forbidden. A provider that stays at 0, or whose list errors keep growing, usually lacks read access: check that the `workload-identity` component is applied.
 
 ## Grant authority

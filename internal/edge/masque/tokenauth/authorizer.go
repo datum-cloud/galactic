@@ -55,6 +55,20 @@ const DefaultIdleAfter = 3 * timing.RenewInterval
 // the attachment and route, and 5 s for its path probe and a replacement.
 const DefaultPrepare = 35 * time.Second
 
+// DefaultMaxSessions is how many workloads one provider process admits at once
+// when Options sets none: half as many as the sessions it serves (connectip's
+// DefaultMaxSessions), which workloads share with connectors.
+const DefaultMaxSessions = connectip.DefaultMaxSessions / 2
+
+// DefaultMaxSessionsPerTenant is how many of them one tenant may have when
+// Options sets none, so no tenant can take every place.
+const DefaultMaxSessionsPerTenant = DefaultMaxSessions / 2
+
+// maxSessionsPerConnector is how many sessions one connector may have at once:
+// the one it holds, its replacement, and one still ending. The adapter keeps one
+// open for each connector.
+const maxSessionsPerConnector = 3
+
 // maxPrincipalBytes bounds a grant's principal, which is logged.
 const maxPrincipalBytes = 256
 
@@ -101,6 +115,12 @@ type Options struct {
 	// MaxSpentTokenIDs bounds the record of spent token IDs. It defaults to
 	// workloadidentity.DefaultMaxSpentTokenIDs.
 	MaxSpentTokenIDs int
+	// MaxSessions bounds the workloads admitted at once, over all networks. It
+	// defaults to DefaultMaxSessions.
+	MaxSessions int
+	// MaxSessionsPerTenant bounds those of one tenant (Config.Tenant), over all
+	// its networks. It defaults to DefaultMaxSessionsPerTenant.
+	MaxSessionsPerTenant int
 	// Unsynced makes a request for a network not yet added retryable, rather
 	// than forbidden, until MarkSynced is called: a Source calls it once it
 	// has listed the cluster, so a restart never answers "forbidden".
@@ -120,8 +140,10 @@ type Authorizer struct {
 	maxSkew    time.Duration
 	idleAfter  time.Duration
 	prepare    time.Duration
-	spent      *workloadidentity.SpentTokenIDs
-	log        *slog.Logger
+	// maxSessions and maxPerTenant bound the sessions held at once.
+	maxSessions, maxPerTenant int
+	spent                     *workloadidentity.SpentTokenIDs
+	log                       *slog.Logger
 	// beforeGrant, set only by tests, runs after a token is verified and
 	// before its grant is recorded: where a configuration can be replaced.
 	beforeGrant func()
@@ -163,11 +185,15 @@ func (n *network) notAfter(deadline time.Time) time.Time {
 // session is what an issued grant needs to be refreshed and retired. It keeps
 // no token.
 type session struct {
-	vpc      string
-	issuer   string
-	routes   []netip.Prefix
-	prefix   netip.Prefix
-	deadline time.Time
+	vpc string
+	// connector is the grant's connector: a device that reconnects has the
+	// same one, and its earlier session is replaced. tenant is whose network
+	// the session is in.
+	connector, tenant string
+	issuer            string
+	routes            []netip.Prefix
+	prefix            netip.Prefix
+	deadline          time.Time
 	// tokenID is a bearer token's ID, spent while the session holds it, and
 	// empty for a device credential.
 	tokenID string
@@ -205,6 +231,12 @@ func New(networks []Network, opts Options) (*Authorizer, error) {
 	if opts.Prepare <= 0 {
 		opts.Prepare = DefaultPrepare
 	}
+	if opts.MaxSessions <= 0 {
+		opts.MaxSessions = DefaultMaxSessions
+	}
+	if opts.MaxSessionsPerTenant <= 0 {
+		opts.MaxSessionsPerTenant = DefaultMaxSessionsPerTenant
+	}
 	if opts.Log == nil {
 		opts.Log = slog.Default()
 	}
@@ -214,13 +246,17 @@ func New(networks []Network, opts Options) (*Authorizer, error) {
 		maxSkew:    opts.MaxSkew,
 		idleAfter:  opts.IdleAfter,
 		prepare:    opts.Prepare,
-		spent:      workloadidentity.NewSpentTokenIDs(opts.MaxSpentTokenIDs),
-		log:        opts.Log,
-		networks:   make(map[string]*network, len(networks)),
-		sessions:   make(map[string]*session),
-		removed:    make(map[string]*pool),
-		synced:     !opts.Unsynced,
-		pending:    make(map[string]bool),
+
+		maxSessions:  opts.MaxSessions,
+		maxPerTenant: opts.MaxSessionsPerTenant,
+
+		spent:    workloadidentity.NewSpentTokenIDs(opts.MaxSpentTokenIDs),
+		log:      opts.Log,
+		networks: make(map[string]*network, len(networks)),
+		sessions: make(map[string]*session),
+		removed:  make(map[string]*pool),
+		synced:   !opts.Unsynced,
+		pending:  make(map[string]bool),
 	}
 	if a.synced {
 		syncedGauge.Set(1)
@@ -491,6 +527,11 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 		return masque.Grant{}, retryable(fmt.Errorf("the pool of VPC %q has lapsed", vpc))
 	}
 	a.sweep(now)
+	connector := sessionName(decision, vpc, endpointName(ctx))
+	if err := a.room(connector, cfg.Tenant()); err != nil {
+		sessionsRefused.WithLabelValues(err.reason).Inc()
+		return masque.Grant{}, retryableAfter(err, retryAfterUnavailable)
+	}
 	prefix, err := n.pool.take(now)
 	if err != nil {
 		return masque.Grant{}, retryable(fmt.Errorf("take a /112 for VPC %q: %w", vpc, err))
@@ -508,6 +549,8 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 	}
 	a.sessions[authorization] = &session{
 		vpc:        vpc,
+		connector:  connector,
+		tenant:     cfg.Tenant(),
 		issuer:     decision.Issuer,
 		routes:     decision.Routes,
 		prefix:     prefix,
@@ -520,7 +563,7 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 	}
 	admitted = masque.Grant{
 		EndpointRef:   connectip.EndpointFromContext(ctx),
-		Connector:     sessionName(decision, vpc, endpointName(ctx)),
+		Connector:     connector,
 		Principal:     principal(decision),
 		VPC:           vpc,
 		VPCUID:        n.VPCUID,
@@ -533,6 +576,38 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 		Revision:      cfg.Revision,
 	}
 	return admitted, nil
+}
+
+// limitError is a refusal for want of a place: reason is one of the labels of
+// sessionsRefused.
+type limitError struct{ reason, detail string }
+
+func (e *limitError) Error() string { return e.detail }
+
+// room reports why connector, a workload of tenant's, can't have a session
+// now, or nil. A connector that has one already takes no other place, since the
+// adapter replaces its session, up to maxSessionsPerConnector. The caller holds
+// a.mu.
+func (a *Authorizer) room(connector, tenant string) *limitError {
+	all, own := map[string]int{}, map[string]bool{}
+	for _, s := range a.sessions {
+		all[s.connector]++
+		if s.tenant == tenant {
+			own[s.connector] = true
+		}
+	}
+	switch {
+	case all[connector] >= maxSessionsPerConnector:
+		return &limitError{refusedConnectorBusy, "the workload's earlier sessions are still ending"}
+	case all[connector] > 0:
+		return nil
+	case len(own) >= a.maxPerTenant:
+		return &limitError{refusedTenantFull,
+			fmt.Sprintf("the project has %d workload sessions here, the most it may", len(own))}
+	case len(all) >= a.maxSessions:
+		return &limitError{refusedFull, "the gateway has no place for another workload session"}
+	}
+	return nil
 }
 
 // Refresh rechecks g against its network's current configuration, without

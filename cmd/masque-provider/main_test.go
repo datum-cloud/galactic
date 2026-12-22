@@ -152,6 +152,47 @@ func TestMaxConnectionsPerSourceFlag(t *testing.T) {
 	}
 }
 
+// The workload session flags are checked only with --workload-identity, and
+// must stay below the provider's sessions.
+func TestWorkloadSessionFlags(t *testing.T) {
+	parse := func(args ...string) *options {
+		t.Helper()
+		cmd, o := newRootCommandOptions()
+		if err := cmd.ParseFlags(args); err != nil {
+			t.Fatal(err)
+		}
+		// Every other flag stays valid, whatever the arguments.
+		o.provider, o.authority, o.authorityURL, o.listenTCP = testProviderName, "masque.example",
+			"https://authority.example", ""
+		return o
+	}
+	o := parse("--workload-identity")
+	if got := o.tokenOptions(); o.validate() != nil || got.MaxSessions != 32 || got.MaxSessionsPerTenant != 16 ||
+		!got.Unsynced {
+		t.Fatalf("defaults: %+v: %v", got, o.validate())
+	}
+	for _, args := range [][]string{
+		{"--max-workload-sessions=63", "--max-workload-sessions-per-project=63"},
+		{"--max-workload-sessions=1", "--max-workload-sessions-per-project=1"},
+	} {
+		if err := parse(append(args, "--workload-identity")...).validate(); err != nil {
+			t.Errorf("%v: %v", args, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"--max-workload-sessions=0"}, {"--max-workload-sessions=64"}, {"--max-workload-sessions=8"},
+		{"--max-workload-sessions-per-project=0"}, {"--max-workload-sessions-per-project=33"},
+	} {
+		if err := parse(append(args, "--workload-identity")...).validate(); err == nil ||
+			!strings.Contains(err.Error(), "--max-workload-sessions") {
+			t.Errorf("%v: %v, want it refused", args, err)
+		}
+		if err := parse(args...).validate(); err != nil {
+			t.Errorf("%v without --workload-identity: %v", args, err)
+		}
+	}
+}
+
 func TestRetireGraceFlag(t *testing.T) {
 	base := requiredFlags()
 	parse := func(t *testing.T, args ...string) *options {

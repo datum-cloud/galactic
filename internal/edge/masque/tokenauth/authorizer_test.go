@@ -1043,3 +1043,105 @@ func TestAnAdmissionRetriesWhenItsConfigurationChangesMeanwhile(t *testing.T) {
 		t.Fatalf("Authorize again: %v, want refused under the configuration in force", err)
 	}
 }
+
+// addProject adds a network named name of project, with a configuration like
+// the fixture's own but for its audience, and returns its VPC selector and a
+// function that makes tokens for it.
+func (f *fixture) addProject(project, name string) (string, func(id string) string) {
+	f.t.Helper()
+	n := testNetwork()
+	n.VPC, n.VPCUID, n.VPCID = project+"/"+name, "uid-"+project+"-"+name, "id-"+project+"-"+name
+	if err := f.a.SetNetwork(n); err != nil {
+		f.t.Fatal(err)
+	}
+	var file map[string]any
+	if err := json.Unmarshal(f.configJSON(f.now.Add(-time.Minute), true, testRoute), &file); err != nil {
+		f.t.Fatal(err)
+	}
+	audience := "https://" + testHost + "/projects/" + project
+	file["network"] = workloadidentity.NetworkRef{Namespace: project, Name: name, UID: n.VPCUID}
+	file["audience"] = audience
+	data, err := json.Marshal(file)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	cfg, err := workloadidentity.LoadConfig(data)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.a.SetConfig(cfg); err != nil {
+		f.t.Fatal(err)
+	}
+	return n.VPC, func(id string) string {
+		return f.tokenWith(id, f.now, f.now.Add(testLifetime), map[string]any{claimAudience: audience})
+	}
+}
+
+// limit replaces the fixture's Authorizer with one that admits sessions
+// workloads, perTenant of one project.
+func (f *fixture) limit(sessions, perTenant int) {
+	f.t.Helper()
+	var err error
+	if f.a, err = New([]Network{testNetwork()}, Options{Now: func() time.Time { return f.now },
+		MaxSessions: sessions, MaxSessionsPerTenant: perTenant}); err != nil {
+		f.t.Fatal(err)
+	}
+	f.setConfig(f.now.Add(-time.Minute), true, testRoute)
+}
+
+// noPlace fails unless err asks a workload with a good token to retry in 30 s.
+func noPlace(t *testing.T, when string, err error, reason string) {
+	t.Helper()
+	retry, isRetry := errors.AsType[*connectip.RetryAfterError](err)
+	limit, isLimit := errors.AsType[*limitError](err)
+	if !isRetry || retry.After != 30*time.Second || !isLimit || limit.reason != reason ||
+		errors.Is(err, connectip.ErrUnauthenticated) || errors.Is(err, connectip.ErrForbidden) {
+		t.Fatalf("%s: %v, want a retryable refusal, %s", when, err, reason)
+	}
+}
+
+// One project takes at most its share of the provider's workload sessions, over
+// all its networks, and all projects together at most the provider's limit. A
+// refusal spends neither the token nor an address, and a session that ends
+// gives its place back.
+func TestAProjectTakesOnlyItsShare(t *testing.T) {
+	f := newFixture(t)
+	f.limit(3, 2)
+	second, secondToken := f.addProject(testNamespace, "second")
+	other, otherToken := f.addProject("project-2", "default")
+	join := func(vpc, token string) (masque.Grant, error) { return f.a.Authorize(hostContext(), token, vpc) }
+	first, err := join(testVPC, f.token("1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := join(second, secondToken("2")); err != nil {
+		t.Fatal(err)
+	}
+	waiting := f.token("3")
+	_, err = join(testVPC, waiting)
+	noPlace(t, "a project's third session", err, refusedTenantFull)
+	_, err = join(second, secondToken("4"))
+	noPlace(t, "its third, in its other network", err, refusedTenantFull)
+	if n := len(f.a.networks[testVPC].pool.inUse); n != 1 {
+		t.Fatalf("%d addresses in use after the refusals, want 1", n)
+	}
+	if _, err := join(other, otherToken("5")); err != nil {
+		t.Fatalf("another project: %v", err)
+	}
+	_, err = join(other, otherToken("6"))
+	noPlace(t, "with the provider full", err, refusedFull)
+	if err := f.a.Retire(context.Background(), first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := join(testVPC, waiting); err != nil {
+		t.Fatalf("the refused token once a session ended: %v", err)
+	}
+}
+
+// The defaults admit half as many workloads as a provider serves sessions.
+func TestWorkloadsTakeHalfTheSessionsByDefault(t *testing.T) {
+	f := newFixture(t)
+	if f.a.maxSessions != 32 || f.a.maxPerTenant != 16 || f.a.maxSessions*2 != connectip.DefaultMaxSessions {
+		t.Fatalf("%d sessions, %d for one project", f.a.maxSessions, f.a.maxPerTenant)
+	}
+}

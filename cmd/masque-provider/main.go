@@ -74,6 +74,7 @@ type options struct {
 	retireGrace                            time.Duration
 	certificateNamespace                   string
 	workloadIdentity                       bool
+	maxWorkloads, maxWorkloadsPerProject   int
 }
 
 func newRootCommand() *cobra.Command {
@@ -137,6 +138,11 @@ func newRootCommandOptions() (*cobra.Command, *options) {
 	f.BoolVar(&o.workloadIdentity, "workload-identity", false,
 		"Also admit workloads by their own identity token, against each network's configuration and pool "+
 			"(internal/edge/masque/tokenauth); other credentials still go to the grant authority")
+	f.IntVar(&o.maxWorkloads, "max-workload-sessions", tokenauth.DefaultMaxSessions,
+		fmt.Sprintf("With --workload-identity, workloads admitted by token at once, below the %d sessions "+
+			"the provider serves", connectip.DefaultMaxSessions))
+	f.IntVar(&o.maxWorkloadsPerProject, "max-workload-sessions-per-project", tokenauth.DefaultMaxSessionsPerTenant,
+		"With --workload-identity, how many of those one project may have, at most --max-workload-sessions")
 	return cmd, o
 }
 
@@ -154,6 +160,10 @@ func (o *options) validate() error {
 		return errors.New("--grant-authority-ca, --grant-authority-token, --tls-cert and --tls-key must not be empty")
 	case o.maxConnectionsPerSource < 1 || o.maxConnectionsPerSource > maxConnectionsPerSourceCeiling:
 		return fmt.Errorf("--max-connections-per-source must be between 1 and %d", maxConnectionsPerSourceCeiling)
+	case o.workloadIdentity && (o.maxWorkloads < 1 || o.maxWorkloads >= connectip.DefaultMaxSessions):
+		return fmt.Errorf("--max-workload-sessions must be between 1 and %d", connectip.DefaultMaxSessions-1)
+	case o.workloadIdentity && (o.maxWorkloadsPerProject < 1 || o.maxWorkloadsPerProject > o.maxWorkloads):
+		return errors.New("--max-workload-sessions-per-project must be between 1 and --max-workload-sessions")
 	case o.retireGrace == 0:
 		return errors.New("--retire-grace must not be 0; use a negative value to retire at once")
 	case o.certificateNamespace != "" && len(validation.IsDNS1123Label(o.certificateNamespace)) > 0:
@@ -237,6 +247,11 @@ func authorizer(ctx context.Context, o *options, grants masque.Authorizer) (masq
 	return tokenauth.Router{Tokens: tokens, Grants: grants}, nil
 }
 
+// tokenOptions are token admission's options, with the limits the flags set.
+func (o *options) tokenOptions() tokenauth.Options {
+	return tokenauth.Options{Unsynced: true, MaxSessions: o.maxWorkloads, MaxSessionsPerTenant: o.maxWorkloadsPerProject}
+}
+
 // workloadIdentity returns an Authorizer whose networks and configurations
 // follow the cluster.
 func workloadIdentity(ctx context.Context, o *options) (*tokenauth.Authorizer, error) {
@@ -256,7 +271,7 @@ func workloadIdentity(ctx context.Context, o *options) (*tokenauth.Authorizer, e
 	if err != nil {
 		return nil, err
 	}
-	auth, err := tokenauth.New(nil, tokenauth.Options{Unsynced: true})
+	auth, err := tokenauth.New(nil, o.tokenOptions())
 	if err != nil {
 		return nil, err
 	}

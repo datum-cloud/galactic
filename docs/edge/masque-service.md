@@ -388,12 +388,12 @@ namespace and is identified by it: its ServiceAccounts are
 `config/masque` splits into the parts every stack shares and the parts each
 stack has:
 
-| Path | Holds | Per stack |
-|---|---|---|
-| `config/masque` | the three admission policies and their bindings, and the ClusterRoles `masque-authority`, `masque-authority-tenant` and `masque-provider-tenant` | no, applied once |
-| `config/masque/stack` | the Namespace, both ServiceAccounts, the Roles and RoleBindings, and the ClusterRoleBinding `masque-authority` | yes |
-| `config/masque/registration` | `EdgeProvider/masque`, listing the provider's ServiceAccount | yes |
-| `config/masque/approval` | `EdgeProviderApproval/masque` | yes |
+| Path                         | Holds                                                                                                                                            | Per stack        |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------- |
+| `config/masque`              | the three admission policies and their bindings, and the ClusterRoles `masque-authority`, `masque-authority-tenant` and `masque-provider-tenant` | no, applied once |
+| `config/masque/stack`        | the Namespace, both ServiceAccounts, the Roles and RoleBindings, and the ClusterRoleBinding `masque-authority`                                   | yes              |
+| `config/masque/registration` | `EdgeProvider/masque`, listing the provider's ServiceAccount                                                                                     | yes              |
+| `config/masque/approval`     | `EdgeProviderApproval/masque`                                                                                                                    | yes              |
 
 To add a stack, for example `masque-b` in `masque-b-system`:
 
@@ -483,6 +483,8 @@ The provider lists and watches both, so a change to either takes effect without 
 
 Each session is rechecked against its network's current configuration at every refresh, every 5 seconds. It ends when its issuer leaves the configuration, when the key that signed its credential leaves the issuer's key set, when the claims its issuer requires change, when a rule that admitted it is no longer listed, or when the routes its issuer's rules grant, taken together, change. A change undone before a session's next refresh isn't observed by it. Loosening an issuer's required claims ends its sessions too, and their clients rejoin under the new claims. A request being verified while its network's configuration changes is asked to retry, and is judged against the new configuration. Lowering an issuer's maximum token lifetime doesn't shorten sessions already admitted: each keeps its credential's expiry as its deadline, unless its pool lapses or another change ends it first.
 
+A provider admits at most `--max-workload-sessions` workloads at once, and at most `--max-workload-sessions-per-project` of one project, so no project takes them all. These limits bound the number of distinct workloads. Workloads still share the provider's sessions with connectors and their reconnects. A project is the path its configuration's audiences share, such as `/projects/<UID>`; a configuration whose audiences have different paths is refused. A device that reconnects keeps its place, with at most three sessions open or ending. A workload over either limit gets 503 with `Retry-After: 30`, and its token isn't spent.
+
 Each token authorized is logged once, as `workload identity token authorized`, with its connector, the rules that admitted it and the configuration's revision. The adapter's `request admitted` line, for the same connector, follows once the session is prepared. The token itself is never logged.
 
 To serve a network:
@@ -547,23 +549,25 @@ A `secret` source works the same way. Keep `path: ca.crt`, or set `--grant-autho
 
 ## Configuration
 
-| Flag                           | Default                                   | Meaning                                                                                                                          |
-| ------------------------------ | ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `--provider`                   | none, required                            | The `EdgeProvider` the pod runs as                                                                                               |
-| `--authority`                  | none, required                            | The `host[:port]` clients send as `:authority`; a request naming another one gets 400. With a public listener, its hostname      |
-| `--listen`                     | `:8443`                                   | UDP address of the HTTP/3 server; only `:port` with a public listener                                                            |
-| `--listen-tcp`                 | `:8443`                                   | TCP address of the HTTP/2 server; empty serves HTTP/3 only; only `:port` with a public listener                                  |
-| `--listener-service`           | none                                      | `namespace/name` of the public listener's `EdgeService`; see [Public listener](#public-listener)                                 |
-| `--workload-identity`          | `false`                                   | Also admit workloads by a token from a registered issuer; see [Workload identity admission](#workload-identity-admission)        |
-| `--health-listen`              | `:9188`                                   | TCP address of `/healthz`, `/readyz` and `/metrics`                                                                              |
-| `--tls-cert`, `--tls-key`      | `/etc/masque-provider/tls/tls.{crt,key}`  | Server certificate and key, reread when either file changes                                                                      |
-| `--grant-authority-url`        | none, required                            | `https://` base URL of `masque-authority serve`                                                                                  |
-| `--grant-authority-ca`         | `/etc/masque-provider/authority/ca.crt`   | PEM roots the authority's certificate must chain to, reread when the file changes                                                |
-| `--grant-authority-token`      | `/var/run/secrets/masque-authority/token` | Projected ServiceAccount token with audience `masque-authority`, reread on every call                                            |
-| `--max-connections-per-source` | `40`                                      | Connections from one IPv4 address or IPv6 /64, from 1 to 64; see [Limits](#connection-limits-and-shared-nat)                     |
-| `--certificate-namespace`      | none                                      | Namespace the endpoints' certificate Secrets are read from; empty reads each from the endpoint's own namespace                   |
-| `--retire-grace`               | `10s`                                     | Wait after a client's last request ends before its grant is retired; negative retires at once, 0 is rejected                     |
-| `--log-level`                  | `LOG_LEVEL`, then `info`                  | Log level                                                                                                                        |
+| Flag                                  | Default                                   | Meaning                                                                                                                     |
+| ------------------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `--provider`                          | none, required                            | The `EdgeProvider` the pod runs as                                                                                          |
+| `--authority`                         | none, required                            | The `host[:port]` clients send as `:authority`; a request naming another one gets 400. With a public listener, its hostname |
+| `--listen`                            | `:8443`                                   | UDP address of the HTTP/3 server; only `:port` with a public listener                                                       |
+| `--listen-tcp`                        | `:8443`                                   | TCP address of the HTTP/2 server; empty serves HTTP/3 only; only `:port` with a public listener                             |
+| `--listener-service`                  | none                                      | `namespace/name` of the public listener's `EdgeService`; see [Public listener](#public-listener)                            |
+| `--workload-identity`                 | `false`                                   | Also admit workloads by a token from a registered issuer; see [Workload identity admission](#workload-identity-admission)   |
+| `--max-workload-sessions`             | `32`                                      | Workloads admitted by token at once, of the 64 sessions the provider serves                                                 |
+| `--max-workload-sessions-per-project` | `16`                                      | How many of those one project may have                                                                                      |
+| `--health-listen`                     | `:9188`                                   | TCP address of `/healthz`, `/readyz` and `/metrics`                                                                         |
+| `--tls-cert`, `--tls-key`             | `/etc/masque-provider/tls/tls.{crt,key}`  | Server certificate and key, reread when either file changes                                                                 |
+| `--grant-authority-url`               | none, required                            | `https://` base URL of `masque-authority serve`                                                                             |
+| `--grant-authority-ca`                | `/etc/masque-provider/authority/ca.crt`   | PEM roots the authority's certificate must chain to, reread when the file changes                                           |
+| `--grant-authority-token`             | `/var/run/secrets/masque-authority/token` | Projected ServiceAccount token with audience `masque-authority`, reread on every call                                       |
+| `--max-connections-per-source`        | `40`                                      | Connections from one IPv4 address or IPv6 /64, from 1 to 64; see [Limits](#connection-limits-and-shared-nat)                |
+| `--certificate-namespace`             | none                                      | Namespace the endpoints' certificate Secrets are read from; empty reads each from the endpoint's own namespace              |
+| `--retire-grace`                      | `10s`                                     | Wait after a client's last request ends before its grant is retired; negative retires at once, 0 is rejected                |
+| `--log-level`                         | `LOG_LEVEL`, then `info`                  | Log level                                                                                                                   |
 
 The HTTP/2 server needs Extended CONNECT ([RFC 8441](https://www.rfc-editor.org/rfc/rfc8441)), which Go's `net/http` offers only when the process starts with `GODEBUG` containing `http2xconnect=1`. The image sets it. With `--listen-tcp` set and the variable missing, the provider exits at startup rather than serve a listener no client can use. An overlay that sets `GODEBUG` for another reason must keep `http2xconnect=1` in it.
 

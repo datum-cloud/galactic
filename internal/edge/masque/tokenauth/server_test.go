@@ -98,7 +98,7 @@ type deviceServer struct {
 	roots  *x509.CertPool
 }
 
-func startDeviceServer(t *testing.T, a *Authorizer) *deviceServer {
+func startDeviceServer(t *testing.T, a masque.Authorizer, limits ...connectip.Limits) *deviceServer {
 	t.Helper()
 	var lc net.ListenConfig
 	udp, err := lc.ListenPacket(t.Context(), "udp4", "127.0.0.1:0")
@@ -124,6 +124,7 @@ func startDeviceServer(t *testing.T, a *Authorizer) *deviceServer {
 		Backend:        idleBackend{},
 		Logger:         slog.New(slog.DiscardHandler),
 		RequestContext: concealed.Frontend,
+		Limits:         append(limits, connectip.Limits{})[0],
 	})
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
@@ -302,7 +303,7 @@ func (c *deviceConn) send(t *testing.T, credential, proofHeader string) int {
 // for the attachment and route claim. It keeps each refusal, since the
 // response carries no reason.
 type recordingAdmission struct {
-	a *Authorizer
+	a masque.Authorizer
 
 	mu      sync.Mutex
 	refused []error
@@ -333,7 +334,7 @@ func (s *recordingAdmission) takeRefusals() []error {
 // grantLease holds a grant while its request lasts, and retires it when the
 // request ends.
 type grantLease struct {
-	a    *Authorizer
+	a    masque.Authorizer
 	g    masque.Grant
 	id   uint64
 	done chan struct{}
@@ -376,4 +377,72 @@ func (s *idleSession) ReadPacket(ctx context.Context, _ []byte) (int, error) {
 func (s *idleSession) Close() error {
 	s.once.Do(func() { close(s.closed) })
 	return nil
+}
+
+// connectorGrants stands in for the grant authority: it admits any credential
+// as one connector, each time with a new grant.
+type connectorGrants struct{ masque.Authorizer }
+
+func (connectorGrants) Authorize(_ context.Context, _, vpc string) (masque.Grant, error) {
+	return masque.Grant{Connector: "connector-1", Principal: "connector-1", VPC: vpc, Authorization: "grant-1",
+		Prefix: netip.MustParsePrefix("fd0d:1:0:9::/96"), Routes: []netip.Prefix{netip.MustParsePrefix(testRoute)}}, nil
+}
+
+func (connectorGrants) Retire(context.Context, masque.Grant) error { return nil }
+
+// open joins testVPC over HTTP/3 with credential on a connection of its own,
+// keeps the session until the test ends, and returns the response's status.
+func (s *deviceServer) open(t *testing.T, credential string) int {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), requestTimeout)
+	defer cancel()
+	qconn, err := quic.DialAddr(ctx, s.h3, &tls.Config{ServerName: testHost, RootCAs: s.roots,
+		MinVersion: tls.VersionTLS13, NextProtos: []string{http3.NextProtoH3}},
+		&quic.Config{EnableDatagrams: true, InitialPacketSize: connectip.DefaultInitialPacketSize})
+	if err != nil {
+		t.Fatalf("dial QUIC: %v", err)
+	}
+	t.Cleanup(func() { _ = qconn.CloseWithError(0, "") })
+	cc, err := (&connectipgo.Transport{}).NewClientConn(qconn)
+	if err != nil {
+		t.Fatalf("NewClientConn: %v", err)
+	}
+	req, err := connectipgo.NewRequest(ctx, uritemplate.MustNew("https://"+s.authority+connectip.TemplatePath))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header().Set("Authorization", "Bearer "+credential)
+	req.Header().Set(connectip.VPCHeader, testVPC)
+	_, rsp, err := cc.Dial(req)
+	if rsp == nil {
+		t.Fatalf("request: %v", err)
+	}
+	return rsp.StatusCode
+}
+
+// While workloads hold every place they may, a connector still joins, and
+// reconnects beside its earlier session, on a server with room for no more
+// than that. One more workload is refused by its own limit, not the server's.
+func TestConnectorsReconnectWhileWorkloadsAreAtTheirLimit(t *testing.T) {
+	f := newFixture(t)
+	f.limit(2, 2)
+	srv := startDeviceServer(t, Router{Tokens: f.a, Grants: connectorGrants{}}, connectip.Limits{MaxSessions: 4})
+	for _, id := range []string{"1", "2"} {
+		if status := srv.open(t, f.token(id)); status != http.StatusOK {
+			t.Fatalf("workload %s: status %d", id, status)
+		}
+	}
+	if status := srv.open(t, f.token("3")); status != http.StatusServiceUnavailable {
+		t.Fatalf("a workload over the limit: status %d, want 503", status)
+	}
+	refused := srv.admission.takeRefusals()
+	if len(refused) != 1 {
+		t.Fatalf("refusals %v, want one", refused)
+	}
+	noPlace(t, "a workload over the limit", refused[0], refusedTenantFull)
+	for _, when := range []string{"joining", "reconnecting beside its earlier session"} {
+		if status := srv.open(t, "connector-credential"); status != http.StatusOK {
+			t.Fatalf("a connector %s: status %d", when, status)
+		}
+	}
 }
