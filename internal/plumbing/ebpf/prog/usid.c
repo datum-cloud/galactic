@@ -6385,8 +6385,9 @@ int usid_ingress(struct __sk_buff *skb)
 		// first lookup left the destination and the input interface as they
 		// were, since the kernel writes both only past its MTU check, but it
 		// zeroed tbid, which BPF_FIB_LOOKUP_TBID reads, and mtu_result shares
-		// tot_len's storage.
-		if (fib_rc == BPF_FIB_LKUP_RET_FRAG_NEEDED) {
+		// tot_len's storage. A service tunnel's packet gets no error, so it
+		// is not looked up again: it is dropped and counted below.
+		if (fib_rc == BPF_FIB_LKUP_RET_FRAG_NEEDED && !service_tunnel) {
 			too_big_mtu = fib_params.mtu_result;
 			fib_params.tbid = vrf_table_id;
 			fib_params.tot_len = inner_version == 6 ? sizeof(struct usid_ip6hdr) : USID_IPV4_MIN_HDR_LEN;

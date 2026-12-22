@@ -451,7 +451,12 @@ and counts `rx_no_binding`; a translation it refuses or that fails counts
 Worker exports as `galactic_worker_local_packets_total{result}`. `local_rx` drops an IPv6
 fragment, also one behind hop-by-hop, routing or destination options
 headers, and each Local redirect drops a packet its egress's MTU does not
-cover. Every
+cover. `local_rx` answers a packet too big for the TAP before the guest's
+ingress policy runs: the error must come from the address the client sent to,
+so the check reads the packet before VIP translation, and policy is decided
+on the translated packet. A client the policy denies can therefore still
+learn the TAP's MTU from the VIP. Traffic from another node runs policy first.
+Every
 Local program that delivers decides the receiver's policy on its own path and
 sets the decided mark itself, and the pair delivers only to the destination
 addresses a claim names. Every uplink discovery path skips a link Galactic

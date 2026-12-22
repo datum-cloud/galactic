@@ -252,3 +252,27 @@ func TestUsidIngress_TooBigWithoutDFIsDropped(t *testing.T) {
 	}
 	assertPMTUStats(t, lab.objs, map[uint32]uint64{PMTUStatDroppedNoDF: 1})
 }
+
+// A service tunnel's packet too big for the producer's interface gets no
+// error. It is dropped and counted as fib_frag_needed, as before the
+// inbound Packet Too Big, rather than looked up again and delivered.
+func TestUsidIngress_TooBigServiceTunnelPacketIsDropped(t *testing.T) {
+	lab := newRedirectLab(t)
+	lab.setUpRemoteProducer(t, false)
+	routeUnresolved(t, lab.vethIfindex, net.IP(remoteServiceAddr.AsSlice()))
+	setNetns(t, lab.peerNS)
+	addLinkAddr(t, "dv1", remoteServiceAddr.String()+"/128")
+	setNetns(t, lab.labNS)
+	setMTU(t, lab.vethIfindex, 1280)
+
+	before := sumPerCPU(t, lab.objs.DropReasons, DropReasonFibFragNeeded)
+	marker := lab.sendSizedServiceDatagram(t, "too-big", 1, remoteServiceConsumer, remoteServiceAddr,
+		remoteServiceClient, remoteServicePort, 1300)
+	if awaitMarker(t, lab.vethPeerCapture, marker, quietWait, readCapture(false)) {
+		t.Fatal("a service tunnel's packet too big for the producer's interface was delivered")
+	}
+	if got := sumPerCPU(t, lab.objs.DropReasons, DropReasonFibFragNeeded); got != before+1 {
+		t.Errorf("drop_reasons[fib_frag_needed] = %d, want %d", got, before+1)
+	}
+	assertPMTUStats(t, lab.objs, map[uint32]uint64{})
+}
