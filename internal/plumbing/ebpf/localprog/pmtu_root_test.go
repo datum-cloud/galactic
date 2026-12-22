@@ -1,0 +1,167 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package localprog
+
+import (
+	"bytes"
+	"encoding/binary"
+	"net"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
+
+	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
+)
+
+// clientRoutes routes both clients out pub0 toward cli0, as a node's public
+// receiving device routes the internet, and returns a packet socket on cli0
+// that reads what reaches the client.
+func (r *rxRig) clientRoutes() int {
+	r.t.Helper()
+	var fd int
+	r.in(func() error {
+		cliMAC := r.cli.Attrs().HardwareAddr
+		for _, c := range []struct {
+			addr   netip.Addr
+			bits   int
+			family int
+		}{{rxClient6, 128, netlink.FAMILY_V6}, {rxClient4, 32, netlink.FAMILY_V4}} {
+			if err := netlink.RouteAdd(&netlink.Route{LinkIndex: r.pub.Attrs().Index, Scope: netlink.SCOPE_LINK,
+				Dst: &net.IPNet{IP: net.IP(c.addr.AsSlice()), Mask: net.CIDRMask(c.bits, c.bits)}}); err != nil {
+				return err
+			}
+			if err := netlink.NeighAdd(&netlink.Neigh{LinkIndex: r.pub.Attrs().Index, Family: c.family,
+				State: netlink.NUD_PERMANENT, IP: net.IP(c.addr.AsSlice()), HardwareAddr: cliMAC}); err != nil {
+				return err
+			}
+		}
+		var err error
+		fd, err = packetSocket(r.cli.Attrs().Index)
+		return err
+	})
+	r.t.Cleanup(func() { _ = unix.Close(fd) })
+	return fd
+}
+
+// atClient returns the first ICMP or ICMPv6 frame read from fd within wait
+// whose quote carries marker.
+func atClient(fd int, marker string, wait time.Duration) []byte {
+	buf := make([]byte, 2048)
+	deadline := time.Now().Add(wait)
+	for time.Now().Before(deadline) {
+		n, _, err := unix.Recvfrom(fd, buf, unix.MSG_DONTWAIT)
+		if err != nil {
+			time.Sleep(5 * time.Millisecond)
+			continue
+		}
+		f := buf[:n]
+		if len(f) < 14+28 || !bytes.Contains(f, []byte(marker)) {
+			continue
+		}
+		et := binary.BigEndian.Uint16(f[12:14])
+		if (et == 0x86DD && f[14+6] == unix.IPPROTO_ICMPV6) || (et == 0x0800 && f[14+9] == unix.IPPROTO_ICMP) {
+			return append([]byte(nil), f...)
+		}
+	}
+	return nil
+}
+
+// TestLocalRxRoot_OversizeAnsweredFromTheVIP sends a VIP packet a byte too big
+// for the guest's TAP through the gateway on the guest's own node. The client
+// gets the error a router would send it: a Packet Too Big carrying the TAP's
+// MTU for IPv6, or for IPv4, whose translation adds 20 bytes, a Fragmentation
+// Needed carrying 20 less. It comes from the VIP and quotes the packet the
+// client sent, so the client's stack can match it to its socket.
+func TestLocalRxRoot_OversizeAnsweredFromTheVIP(t *testing.T) {
+	r := newRxRig(t)
+	r.smallTap()
+	cli := r.clientRoutes()
+	sid := rxSID(rxNode, rxArgument, rxSlot)
+	r.gateway(unix.IPPROTO_UDP, rxVIP6, rxPort, sid)
+	r.gateway(unix.IPPROTO_UDP, rxVIP4, rxPort, sid)
+
+	for _, tc := range []struct {
+		name   string
+		client netip.Addr
+		vip    netip.Addr
+		// l3 is the client's packet length: one byte more than the TAP
+		// takes once translated.
+		l3      int
+		wantMTU uint32
+		stat    uint32
+	}{
+		{"ipv6", rxClient6, rxVIP6, rxTapMTU + 1, rxTapMTU, prog.PMTUStatTooBigSentInboundIPv6},
+		{"ipv4", rxClient4, rxVIP4, rxTapMTU + 1 - 20, rxTapMTU - 20, prog.PMTUStatFragNeededSentInboundIPv4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r.t = t
+			marker := "ptb-" + tc.name
+			hdr := 40
+			if tc.client.Is4() {
+				hdr = 20
+			}
+			before := shardStat(t, r.usid.PmtuStats, tc.stat)
+			tooBig := r.stat("rx_too_big")
+			r.send(unix.IPPROTO_UDP, tc.client, tc.vip, 41000, rxPort, marker+strings.Repeat(".", tc.l3-hdr-8-len(marker)))
+
+			f := atClient(cli, marker, time.Second)
+			if f == nil {
+				t.Fatalf("no error reached the client; Local stats %v", mustStats(t, r.local.Maps.Stats))
+			}
+			if _, ok := r.arrived(marker, 200*time.Millisecond); ok {
+				t.Error("the oversized packet reached the guest")
+			}
+			if tc.client.Is6() {
+				ip := f[14:]
+				src, dst := netip.AddrFrom16([16]byte(ip[8:24])), netip.AddrFrom16([16]byte(ip[24:40]))
+				if src != tc.vip || dst != tc.client {
+					t.Errorf("error %v -> %v, want %v -> %v", src, dst, tc.vip, tc.client)
+				}
+				icmp := ip[40:]
+				if icmp[0] != 2 {
+					t.Errorf("ICMPv6 type = %d, want 2 (Packet Too Big)", icmp[0])
+				}
+				if mtu := binary.BigEndian.Uint32(icmp[4:8]); mtu != tc.wantMTU {
+					t.Errorf("MTU = %d, want %d", mtu, tc.wantMTU)
+				}
+				if q := netip.AddrFrom16([16]byte(icmp[8+24 : 8+40])); q != tc.vip {
+					t.Errorf("quoted destination = %v, want the VIP %v", q, tc.vip)
+				}
+				if c := csumAdd(uint32(csumAdd(0, pseudo6(src, dst, unix.IPPROTO_ICMPV6, len(icmp)))), icmp); c != 0xffff {
+					t.Errorf("ICMPv6 checksum does not verify (sum %#04x)", c)
+				}
+			} else {
+				ip := f[14:]
+				src, dst := netip.AddrFrom4([4]byte(ip[12:16])), netip.AddrFrom4([4]byte(ip[16:20]))
+				if src != tc.vip || dst != tc.client {
+					t.Errorf("error %v -> %v, want %v -> %v", src, dst, tc.vip, tc.client)
+				}
+				icmp := ip[20:]
+				if icmp[0] != 3 || icmp[1] != 4 {
+					t.Errorf("ICMP type/code = %d/%d, want 3/4 (Fragmentation Needed)", icmp[0], icmp[1])
+				}
+				if mtu := binary.BigEndian.Uint16(icmp[6:8]); uint32(mtu) != tc.wantMTU {
+					t.Errorf("MTU = %d, want %d", mtu, tc.wantMTU)
+				}
+				if q := netip.AddrFrom4([4]byte(icmp[8+16 : 8+20])); q != tc.vip {
+					t.Errorf("quoted destination = %v, want the VIP %v", q, tc.vip)
+				}
+				if c := csumAdd(0, icmp); c != 0xffff {
+					t.Errorf("ICMP checksum does not verify (sum %#04x)", c)
+				}
+			}
+			if got := shardStat(t, r.usid.PmtuStats, tc.stat); got != before+1 {
+				t.Errorf("pmtu_stats[%s] = %d, want %d", prog.PMTUStatNames[tc.stat], got, before+1)
+			}
+			if got := r.stat("rx_too_big"); got != tooBig+1 {
+				t.Errorf("lt_stats[rx_too_big] = %d, want %d", got, tooBig+1)
+			}
+		})
+	}
+}

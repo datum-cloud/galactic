@@ -374,6 +374,45 @@ static LT_INLINE int lt_fits(struct __sk_buff *skb, __u32 ifindex)
 	return lt_check_mtu(skb, ifindex, &mtu, 0, LT_MTU_CHK_SEGS) == 0;
 }
 
+// LT_SIIT_GROWTH is how much longer an IPv4 VIP's packet gets when
+// vip_siit_ingress translates it to IPv6: an IPv6 header is 20 bytes longer
+// than an IPv4 header without options.
+#define LT_SIIT_GROWTH 20
+
+// lt_over reports whether skb, once len_diff bytes longer, is too big for
+// ifindex, and sets mtu to ifindex's MTU. A GSO packet is checked segment by
+// segment, which the helper does only with no length change, so a GSO packet
+// that will grow is not checked here and reports 0.
+static LT_INLINE int lt_over(struct __sk_buff *skb, __u32 ifindex, __s32 len_diff, __u32 *mtu)
+{
+	*mtu = 0;
+	if (skb->gso_size) {
+		if (len_diff)
+			return 0;
+		return lt_check_mtu(skb, ifindex, mtu, 0, LT_MTU_CHK_SEGS) > 0;
+	}
+	return lt_check_mtu(skb, ifindex, mtu, len_diff, 0) > 0;
+}
+
+// lt_send_too_big answers a packet too big for the TAP local_rx would deliver
+// it to with a Packet Too Big, or a Fragmentation Needed for IPv4 with DF,
+// carrying mtu, from the packet's own destination to its sender
+// (send_too_big_inbound), and sends it out out_ifindex, the device the flow
+// arrived on, the way local_link_rx returns a reply. The packet is the one
+// the client sent, before any VIP translation, so the error comes from the
+// address the client used and quotes what it sent.
+static LT_INLINE int lt_send_too_big(struct __sk_buff *skb, __u32 ip_version, __u32 mtu, __u32 out_ifindex)
+{
+	if (send_too_big_inbound(skb, ip_version, mtu, 0, 0) != PMTU_SENT)
+		return TC_ACT_SHOT;
+	if (bpf_redirect_neigh(out_ifindex, 0, 0, 0) != TC_ACT_REDIRECT) {
+		count_pmtu_stat(PMTU_STAT_BUILD_FAILED);
+		return TC_ACT_SHOT;
+	}
+	count_pmtu_stat(ip_version == 6 ? PMTU_STAT_TOO_BIG_SENT_INBOUND_IPV6 : PMTU_STAT_FRAG_NEEDED_SENT_INBOUND_IPV4);
+	return TC_ACT_REDIRECT;
+}
+
 // lt_sid is a GLM2 backend uSID decoded the way usid_ingress decodes an
 // outer destination.
 struct lt_sid {
@@ -523,7 +562,12 @@ static LT_INLINE int lt_xlat_vip(struct __sk_buff *skb, const struct lt_sid *sid
 // tenant TAP. A packet without the metadata is not Local's and goes on to the
 // kernel unchanged. One naming a TAP no claim authorizes, an IPv6 fragment,
 // which a TAP guest was measured not to take, and one too big for the TAP are
-// dropped.
+// dropped. One too big for the TAP is answered with a Packet Too Big, or a
+// Fragmentation Needed for IPv4 with DF, out the device it arrived on
+// (lt_send_too_big). That check runs before the VIP translation, so the error
+// shows the client its own packet, and before the policy decision, which
+// needs the translated packet; a GSO packet that translation would grow is
+// left to the check after it, which drops it.
 //
 // GLM1 metadata delivers the IPv6 packet as it is. GLM2 metadata, the
 // gateway's, also names the backend uSID the gateway selected: the uSID must
@@ -573,16 +617,39 @@ int local_rx(struct __sk_buff *skb)
 
 	__builtin_memcpy(nh, tv->nh, 16);
 
-	if (glm2) {
-		struct lt_sid decoded = {};
+	__u32 rx_if = skb->ifindex;
+	struct lt_rx_value *rv = bpf_map_lookup_elem(&lt_rx, &rx_if);
+	__u32 reply_if = rv ? rv->reply_ifindex : rx_if;
+	struct lt_sid decoded = {};
 
-		if (!lt_decode_sid(sid, table_id, &decoded)) {
-			lt_count(LT_STAT_RX_SID_MISMATCH);
+	if (glm2 && !lt_decode_sid(sid, table_id, &decoded)) {
+		lt_count(LT_STAT_RX_SID_MISMATCH);
+		return TC_ACT_SHOT;
+	}
+
+	{
+		void *data = (void *) (long) skb->data;
+		void *end = (void *) (long) skb->data_end;
+		struct usid_ethhdr *eth = data;
+
+		if ((void *) (eth + 1) > end) {
+			lt_count(LT_STAT_RX_NOT_IPV6);
 			return TC_ACT_SHOT;
 		}
-		if (lt_xlat_vip(skb, &decoded))
-			return TC_ACT_SHOT;
+
+		// Only a GLM2 packet may be IPv4, which its translation grows.
+		__u32 v4 = glm2 && eth->h_proto == LT_HTONS(USID_ETH_P_IP);
+		__u32 mtu;
+
+		if ((v4 || eth->h_proto == LT_HTONS(LT_ETH_P_IPV6)) &&
+		    lt_over(skb, tap, v4 ? LT_SIIT_GROWTH : 0, &mtu)) {
+			lt_count(LT_STAT_RX_TOO_BIG);
+			return lt_send_too_big(skb, v4 ? 4 : 6, v4 ? mtu - LT_SIIT_GROWTH : mtu, reply_if);
+		}
 	}
+
+	if (glm2 && lt_xlat_vip(skb, &decoded))
+		return TC_ACT_SHOT;
 
 	struct usid_ip6hdr *ip6 = lt_ip6(skb);
 
@@ -606,10 +673,7 @@ int local_rx(struct __sk_buff *skb)
 	lt_ports(skb, ip6, &fk.peer_port, &fk.local_port);
 	__builtin_memcpy(fk.local, ip6->daddr, 16);
 	__builtin_memcpy(fk.peer, ip6->saddr, 16);
-	__u32 rx_if = skb->ifindex;
-	struct lt_rx_value *rv = bpf_map_lookup_elem(&lt_rx, &rx_if);
-
-	fv.rx_ifindex = rv ? rv->reply_ifindex : rx_if;
+	fv.rx_ifindex = reply_if;
 
 	if (!lt_fits(skb, tap)) {
 		lt_count(LT_STAT_RX_TOO_BIG);
@@ -777,6 +841,11 @@ int local_link_rx(struct __sk_buff *skb)
 // for any address no claim authorizes. A guest address is matched exactly;
 // failing that, the longest prefix of a connector's edge link delivers it
 // through the link toward the link's own address.
+//
+// A packet too big for the tenant is dropped and counted with no error sent:
+// the error would go to an internet host through the NAT shard, which
+// translates the errors the internet sends a tenant but not one a tenant
+// sends, so its quote would name an address the host never used.
 SEC("tc")
 int local_pair_rx(struct __sk_buff *skb)
 {
