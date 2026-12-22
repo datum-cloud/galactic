@@ -4497,6 +4497,23 @@ static USID_ALWAYS_INLINE int pmtu_refuse(struct __sk_buff *skb, __u32 ip_versio
 	return PMTU_FITS;
 }
 
+// pmtu_scratch holds pmtu_build's buffers, off the stack: usid_ingress calls
+// send_too_big_inbound with a large frame of its own, and the two together
+// must fit the verifier's 512-byte limit.
+struct pmtu_scratch {
+	__u16 msg[USID_PMTU_MSG_WORDS];
+	__u16 words[10];
+	__u32 src[5];
+	__u8 macs[12];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct pmtu_scratch);
+} pmtu_scratch SEC(".maps");
+
 // pmtu_build rewrites the packet at USID_L3_OFFSET, in place, into an ICMPv6
 // Packet Too Big or an ICMPv4 Fragmentation Needed carrying mtu, addressed to
 // the packet's source. The error comes from src, gw6 in src[0..3] and gw4 in
@@ -4529,23 +4546,6 @@ static USID_ALWAYS_INLINE int pmtu_refuse(struct __sk_buff *skb, __u32 ip_versio
 // packet whose transport header follows extension headers, since the spot is
 // then further in. Either could reach the tenant with a corrupted error through
 // a device without checksum offload.
-// pmtu_scratch holds pmtu_build's buffers, off the stack: usid_ingress calls
-// send_too_big_inbound with a large frame of its own, and the two together
-// must fit the verifier's 512-byte limit.
-struct pmtu_scratch {
-	__u16 msg[USID_PMTU_MSG_WORDS];
-	__u16 words[10];
-	__u32 src[5];
-	__u8 macs[12];
-};
-
-struct {
-	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 1);
-	__type(key, __u32);
-	__type(value, struct pmtu_scratch);
-} pmtu_scratch SEC(".maps");
-
 static USID_ALWAYS_INLINE int pmtu_build(struct __sk_buff *skb, __u32 ip_version, __u32 l4_off, __u8 proto,
 					 __u32 mtu, __u32 *src, int from_dst, __u64 vrf_key, int npt_mode)
 {

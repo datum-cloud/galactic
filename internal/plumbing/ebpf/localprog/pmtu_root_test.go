@@ -168,17 +168,13 @@ func TestLocalRxRoot_OversizeAnsweredFromTheVIP(t *testing.T) {
 	}
 }
 
-// TestLocalRxRoot_FabricOversizeAnsweredFromTheVIP sends a VIP packet a byte
-// too big for the guest's TAP encapsulated from another node's gateway.
-// usid_ingress translates its Packet Too Big back to the VIP and sends it out
-// the public uplink, as it would a reply, so the client hears it from the
-// address it sent to.
-func TestLocalRxRoot_FabricOversizeAnsweredFromTheVIP(t *testing.T) {
-	r := newRxRig(t)
-	r.smallTap()
-	r.fabric()
-	// usid_egress on the TAP's host side, as galactic-cni attaches it, which
-	// translates the error usid_ingress injects there.
+// vipEgress attaches usid_egress to the TAP's host side, as galactic-cni
+// does, and gives it what a backend's VIP error needs to leave from the VIP:
+// the TAP's VRF, the IPv6 VIP's egress row for the guest's UDP port, and the
+// public uplink, pub0 toward cli0.
+func (r *rxRig) vipEgress() {
+	t := r.t
+	t.Helper()
 	if err := r.usid.IfindexVrfTable.Put(r.tapIndex(),
 		prog.UsidIfindexVrfValue{Block: rxBlock, Argument: rxArgument}); err != nil {
 		t.Fatal(err)
@@ -195,8 +191,6 @@ func TestLocalRxRoot_FabricOversizeAnsweredFromTheVIP(t *testing.T) {
 			Fd: r.usid.UsidEgress.FD(), Name: "usid-egress", DirectAction: true,
 		})
 	})
-	cli := r.clientRoutes()
-	sid := rxSID(rxNode, rxArgument, rxSlot)
 	xlat := vipxlatmap.NewVipXlatTable(usidmap.KernelTable{Map: r.usid.VipXlatTable})
 	if err := xlat.RegisterEgress(rxBlock, rxArgument, unix.IPPROTO_UDP, net.IP(rxGuest.AsSlice()), rxBackend,
 		net.IP(rxVIP6.AsSlice()), rxPort); err != nil {
@@ -210,6 +204,21 @@ func TestLocalRxRoot_FabricOversizeAnsweredFromTheVIP(t *testing.T) {
 		prog.UsidPublicUplinkValue{LinkIfindex: pub, Dmac: dmac, Smac: smac}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestLocalRxRoot_FabricOversizeAnsweredFromTheVIP sends a VIP packet a byte
+// too big for the guest's TAP encapsulated from another node's gateway.
+// usid_ingress answers it with a Packet Too Big that it injects on the TAP's
+// host side, and usid_egress translates that back to the VIP and sends it out
+// the public uplink, as it would a reply, so the client hears it from the
+// address it sent to.
+func TestLocalRxRoot_FabricOversizeAnsweredFromTheVIP(t *testing.T) {
+	r := newRxRig(t)
+	r.smallTap()
+	r.fabric()
+	r.vipEgress()
+	cli := r.clientRoutes()
+	sid := rxSID(rxNode, rxArgument, rxSlot)
 
 	before := shardStat(t, r.usid.PmtuStats, prog.PMTUStatTooBigSentInboundIPv6)
 	marker := "ptb-fabric"
@@ -249,5 +258,74 @@ func TestLocalRxRoot_FabricOversizeAnsweredFromTheVIP(t *testing.T) {
 	}
 	if got := shardStat(t, r.usid.PmtuStats, prog.PMTUStatTooBigSentInboundIPv6); got != before+1 {
 		t.Errorf("pmtu_stats[too_big_sent_inbound_ipv6] = %d, want %d", got, before+1)
+	}
+}
+
+// sendGuestError sends, from the guest, an ICMPv6 Port Unreachable from src
+// quoting a UDP packet from the client to quotedDst's backend port, carrying
+// marker.
+func (r *rxRig) sendGuestError(src, quotedDst netip.Addr, marker string) {
+	r.t.Helper()
+	quote := l4Segment(unix.IPPROTO_UDP, 41000, rxBackend, marker)
+	binary.BigEndian.PutUint16(quote[6:8], 0) // no UDP checksum: it stays zero
+	q := []byte{0x60, 0, 0, 0}
+	q = binary.BigEndian.AppendUint16(q, uint16(len(quote))) //nolint:gosec // small
+	c, d := rxClient6.As16(), quotedDst.As16()
+	q = append(append(append(q, unix.IPPROTO_UDP, 64), c[:]...), d[:]...)
+	icmp := append([]byte{1, 4, 0, 0, 0, 0, 0, 0}, append(q, quote...)...)
+	binary.BigEndian.PutUint16(icmp[2:4],
+		^csumAdd(uint32(csumAdd(0, pseudo6(src, rxClient6, unix.IPPROTO_ICMPV6, len(icmp)))), icmp))
+	frame := append(append([]byte{}, r.tap.Attrs().HardwareAddr...), r.guest.Attrs().HardwareAddr...)
+	frame = append(frame, 0x86, 0xDD, 0x60, 0, 0, 0)
+	frame = binary.BigEndian.AppendUint16(frame, uint16(len(icmp))) //nolint:gosec // small
+	sa := src.As16()
+	frame = append(append(append(frame, unix.IPPROTO_ICMPV6, 64), sa[:]...), c[:]...)
+	frame = append(frame, icmp...)
+	if err := unix.Sendto(r.rx, frame, 0, &unix.SockaddrLinklayer{Ifindex: r.guest.Attrs().Index,
+		Halen: 6, Addr: [8]byte(append(append([]byte{}, r.tap.Attrs().HardwareAddr...), 0, 0))}); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// TestLocalRxRoot_BackendErrorLeavesFromTheVIP sends a backend's own ICMPv6
+// Port Unreachable about a VIP flow from the guest. usid_egress translates it
+// to come from the VIP, quoting the VIP and its port. The same error from an
+// address other than the one its quoted packet was sent to is not translated.
+func TestLocalRxRoot_BackendErrorLeavesFromTheVIP(t *testing.T) {
+	r := newRxRig(t)
+	r.vipEgress()
+	cli := r.clientRoutes()
+
+	r.sendGuestError(rxGuest, rxGuest, "unreach-own")
+	f := atClient(cli, "unreach-own", time.Second)
+	if f == nil {
+		t.Fatal("the backend's error did not reach the client")
+	}
+	ip := f[14:]
+	if ip[6] != unix.IPPROTO_ICMPV6 {
+		t.Fatalf("error's next header = %d, want ICMPv6", ip[6])
+	}
+	src, dst := netip.AddrFrom16([16]byte(ip[8:24])), netip.AddrFrom16([16]byte(ip[24:40]))
+	if src != rxVIP6 || dst != rxClient6 {
+		t.Errorf("error %v -> %v, want %v -> %v", src, dst, rxVIP6, rxClient6)
+	}
+	icmp := ip[40:]
+	if icmp[0] != 1 || icmp[1] != 4 {
+		t.Errorf("ICMPv6 type/code = %d/%d, want 1/4 (Port Unreachable)", icmp[0], icmp[1])
+	}
+	if q := netip.AddrFrom16([16]byte(icmp[8+24 : 8+40])); q != rxVIP6 {
+		t.Errorf("quoted destination = %v, want the VIP %v", q, rxVIP6)
+	}
+	if qp := binary.BigEndian.Uint16(icmp[8+40+2 : 8+40+4]); qp != rxPort {
+		t.Errorf("quoted destination port = %d, want the VIP's %d", qp, rxPort)
+	}
+	if c := csumAdd(uint32(csumAdd(0, pseudo6(src, dst, unix.IPPROTO_ICMPV6, len(icmp)))), icmp); c != 0xffff {
+		t.Errorf("ICMPv6 checksum does not verify (sum %#04x)", c)
+	}
+
+	r.sendGuestError(netip.MustParseAddr("2001:db8:77::9"), rxGuest, "unreach-other")
+	if f := atClient(cli, "unreach-other", 300*time.Millisecond); f != nil &&
+		netip.AddrFrom16([16]byte(f[14+8:14+24])) == rxVIP6 {
+		t.Error("an error from another address was translated to come from the VIP")
 	}
 }
