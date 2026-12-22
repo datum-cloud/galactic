@@ -45,7 +45,14 @@ import (
 // alone, 27,573 with the Worker handoffs alone, and 28,238 with both. Each
 // adds a fixed number of instructions rather than multiplying verifier
 // states.
-const verifierCostBudget = 32000
+//
+// Answering a packet too big for its tenant interface with an ICMP error
+// raised it from 32,000 to 36,000. usid_ingress verifies one more global
+// function, send_too_big_inbound, once, and usid_egress calls
+// listener_icmp_error for any tenant's ICMPv6 error. On the same CI runner
+// usid_ingress went from 29,071 to 33,820 instructions and usid_egress from
+// 27,871 to 29,579.
+const verifierCostBudget = 36000
 
 var processedInsns = regexp.MustCompile(`processed (\d+) insns`)
 

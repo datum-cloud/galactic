@@ -2316,9 +2316,10 @@ struct {
 	__type(value, __u64);
 } host_only_port_drops SEC(".maps");
 
-// enum pmtu_stat indexes pmtu_stats: what usid_egress did with each packet too
-// big for the fabric. Every outcome other than the first two drops the packet
-// with no error sent.
+// enum pmtu_stat indexes pmtu_stats: what the datapath did with each packet
+// too big for where it was going, the fabric (usid_egress) or a tenant
+// interface (usid_ingress and Local's local_rx). Every outcome other than the
+// *_SENT_* ones drops the packet with no error sent.
 enum pmtu_stat {
 	// An ICMPv6 Packet Too Big was sent to an IPv6 tenant.
 	PMTU_STAT_TOO_BIG_SENT_IPV6 = 0,
@@ -2337,6 +2338,12 @@ enum pmtu_stat {
 	PMTU_STAT_NO_GATEWAY = 5,
 	// A helper failed while rewriting the packet into the error.
 	PMTU_STAT_BUILD_FAILED = 6,
+	// An ICMPv6 Packet Too Big was sent to the sender of an IPv6 packet too
+	// big for the tenant interface it was for.
+	PMTU_STAT_TOO_BIG_SENT_INBOUND_IPV6 = 7,
+	// An ICMPv4 Fragmentation Needed was sent to the sender of an IPv4 packet
+	// too big for the tenant interface it was for.
+	PMTU_STAT_FRAG_NEEDED_SENT_INBOUND_IPV4 = 8,
 	__PMTU_STAT_COUNT,
 };
 
@@ -4419,97 +4426,50 @@ static USID_ALWAYS_INLINE __u32 sum_words(const __u16 *w, int n)
 	return sum;
 }
 
-// send_too_big checks whether a tenant packet about to be encapsulated still
-// fits the fabric, and when it does not, rewrites it into an ICMPv6 Packet Too
-// Big or an ICMPv4 Fragmentation Needed and sends that back to the tenant. The
-// error carries encap_mtu_table's limit, the largest packet that fits once
-// encapsulated, so the tenant's path MTU discovery adapts and its next packets
-// get through. Without it, the uplink drops the packet on transmit and nobody
-// learns why. ip_version is the tenant packet's family. vrf_key names the
-// tenant VRF, for undoing NPTv6 in the quote.
-//
-// A packet the NIC merged with GSO is checked by its segment length, the same
-// rule usid_ingress's FIB lookup uses (usid_fib_tot_len). A merged TCP packet
-// whose segments fit goes on; one whose segments do not gets the error, which
-// makes the tenant's stack resegment.
-//
-// The error's source is the tenant's own gateway, from tenant_gw_table, and
-// its destination is the packet's source. NPTv6 has already rewritten that
-// source to the public prefix by the time this runs, so the quote and the
-// destination are translated back to the tenant's own address first. RFC 6296
-// translation is checksum-neutral, so the quoted checksum stays consistent.
-//
-// The packet is rewritten in place, so it keeps the checksum offload state the
-// tenant's stack gave it. A TCP or UDP packet from a pod or a guest usually
-// arrives as CHECKSUM_PARTIAL, a checksum still to be finished at csum_start +
-// csum_offset, and a helper cannot clear that. A device without checksum
-// offload, such as a tap whose guest did not negotiate it, finishes it on
-// transmit and would write a sum into the middle of the error. So the error is
-// laid out for that: room is pushed at the front until the spot the kernel
-// would write lands on the slot word, and the pad word beside it is chosen so
-// the sum the kernel writes there is exactly the value already there. The
-// error is then correct whether or not anything finishes the checksum. The
-// spot is the transport header's offset plus 16 for TCP and 6 for UDP, which
-// is where the kernel puts csum_start and csum_offset for either, and which
-// usid_pmtu_tap_test.go checks against the kernel. Every other packet gets the
-// UDP layout. That is right for UDP-Lite, whose checksum sits where UDP's does,
-// and costs nothing for a packet with no partial checksum. It is not proven
-// for SCTP, whose offloaded CRC32c is finished differently, or for an IPv6
-// packet whose transport header follows extension headers, since the spot is
-// then further in. Either could reach the tenant with a corrupted error through
-// a device without checksum offload.
-//
-// Never sent: an error about an ICMP error, an error past the rate limit, and
-// an error for an attachment with no gateway in the packet's family. IPv4
-// without DF is dropped too, since this datapath does not fragment. Each is
-// counted in pmtu_stats.
-//
-// A global function, for the same reason as clamp_tcp_mss.
-__attribute__((noinline)) int send_too_big(struct __sk_buff *skb, __u32 ip_version, __u64 vrf_key,
-					   __u32 extra_overhead)
+// How pmtu_build rewrites an address inside the quote, so the quote shows the
+// packet as its sender sent it. NPTv6 is checksum-neutral (RFC 6296), so the
+// quoted checksum stays consistent either way.
+#define PMTU_NPT_NONE 0
+// The quote's source is the tenant's, already rewritten to the public prefix
+// on its way out: rewrite it back to the tenant's own address.
+#define PMTU_NPT_SRC_TO_ULA 1
+// The quote's destination is the tenant's, rewritten from the public prefix on
+// its way in: rewrite it back to the public address the sender used.
+#define PMTU_NPT_DST_TO_PUBLIC 2
+
+// pmtu_parse reads where the transport header of the packet at
+// USID_L3_OFFSET starts, relative to the IP header, its protocol and, for
+// IPv4, the fragment field. It returns -1 when those cannot be read.
+static USID_ALWAYS_INLINE int pmtu_parse(struct __sk_buff *skb, __u32 ip_version, __u32 *l4_off, __u8 *proto,
+					 __be16 *frag_off)
 {
-	__u32 cfg_key = 0;
-	__u32 *limit_p = bpf_map_lookup_elem(&encap_mtu_table, &cfg_key);
-
-	if (!limit_p)
-		return PMTU_FITS;
-
-	__u32 limit = *limit_p;
-	limit = limit > extra_overhead ? limit - extra_overhead : 0;
-
-	if (limit == 0)
-		return PMTU_FITS; // check off, or not configured yet
-	if (skb->len <= USID_L3_OFFSET)
-		return PMTU_FITS;
-
-	__u32 l3_len = skb->len - USID_L3_OFFSET;
-
-	if (l3_len <= limit)
-		return PMTU_FITS;
-
-	__u32 l4_off;
-	__u8 proto;
-	__be16 frag_off = 0;
-
+	*frag_off = 0;
 	if (ip_version == 6) {
-		if (bpf_skb_load_bytes(skb, USID_L3_OFFSET + USID_OFFSETOF(struct usid_ip6hdr, nexthdr), &proto, 1))
-			return PMTU_FITS;
-		l4_off = sizeof(struct usid_ip6hdr);
-	} else {
-		__u8 ver_ihl;
-
-		if (bpf_skb_load_bytes(skb, USID_L3_OFFSET, &ver_ihl, 1) ||
-		    bpf_skb_load_bytes(skb, USID_L3_OFFSET + USID_OFFSETOF(struct usid_iphdr, frag_off), &frag_off, 2) ||
-		    bpf_skb_load_bytes(skb, USID_L3_OFFSET + USID_OFFSETOF(struct usid_iphdr, protocol), &proto, 1))
-			return PMTU_FITS;
-		l4_off = (__u32) (ver_ihl & 0x0F) * 4;
-		if (l4_off < USID_IPV4_MIN_HDR_LEN)
-			return PMTU_FITS;
+		if (bpf_skb_load_bytes(skb, USID_L3_OFFSET + USID_OFFSETOF(struct usid_ip6hdr, nexthdr), proto, 1))
+			return -1;
+		*l4_off = sizeof(struct usid_ip6hdr);
+		return 0;
 	}
 
-	if (usid_fib_tot_len(skb, l3_len > 0xFFFF ? 0xFFFF : (__u16) l3_len, l4_off, proto) <= limit)
-		return PMTU_FITS;
+	__u8 ver_ihl;
 
+	if (bpf_skb_load_bytes(skb, USID_L3_OFFSET, &ver_ihl, 1) ||
+	    bpf_skb_load_bytes(skb, USID_L3_OFFSET + USID_OFFSETOF(struct usid_iphdr, frag_off), frag_off, 2) ||
+	    bpf_skb_load_bytes(skb, USID_L3_OFFSET + USID_OFFSETOF(struct usid_iphdr, protocol), proto, 1))
+		return -1;
+	*l4_off = (__u32) (ver_ihl & 0x0F) * 4;
+	return *l4_off < USID_IPV4_MIN_HDR_LEN ? -1 : 0;
+}
+
+// pmtu_refuse reports whether a packet too big for where it is going must be
+// dropped without an error: an IPv4 packet without DF, which this datapath
+// does not fragment and RFC 1191 sends no error for, and an ICMP error, which
+// is never answered with another (RFC 4443 section 2.4, RFC 1122 section
+// 3.2.2). It counts the reason and returns PMTU_DROPPED, or PMTU_FITS when an
+// error may be sent.
+static USID_ALWAYS_INLINE int pmtu_refuse(struct __sk_buff *skb, __u32 ip_version, __u32 l4_off, __u8 proto,
+					  __be16 frag_off)
+{
 	if (ip_version == 4 && !(__builtin_bswap16(frag_off) & USID_IPV4_DF)) {
 		count_pmtu_stat(PMTU_STAT_DROPPED_NO_DF);
 		return PMTU_DROPPED;
@@ -4534,24 +4494,68 @@ __attribute__((noinline)) int send_too_big(struct __sk_buff *skb, __u32 ip_versi
 			return PMTU_DROPPED;
 		}
 	}
+	return PMTU_FITS;
+}
 
-	__u32 ifindex = skb->ifindex;
-	struct tenant_gw_value *gw = bpf_map_lookup_elem(&tenant_gw_table, &ifindex);
-
-	if (!gw) {
-		count_pmtu_stat(PMTU_STAT_NO_GATEWAY);
-		return PMTU_DROPPED;
-	}
-
-	// Copied to the stack as whole words: gw6 in src[0..3], gw4 in src[4].
+// pmtu_scratch holds pmtu_build's buffers, off the stack: usid_ingress calls
+// send_too_big_inbound with a large frame of its own, and the two together
+// must fit the verifier's 512-byte limit.
+struct pmtu_scratch {
+	__u16 msg[USID_PMTU_MSG_WORDS];
+	__u16 words[10];
 	__u32 src[5];
+	__u8 macs[12];
+};
 
-	__builtin_memcpy(src, gw, sizeof(src));
-	if ((ip_version == 6 ? (src[0] | src[1] | src[2] | src[3]) : src[4]) == 0) {
-		count_pmtu_stat(PMTU_STAT_NO_GATEWAY);
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct pmtu_scratch);
+} pmtu_scratch SEC(".maps");
+
+// pmtu_build rewrites the packet at USID_L3_OFFSET, in place, into an ICMPv6
+// Packet Too Big or an ICMPv4 Fragmentation Needed carrying mtu, addressed to
+// the packet's source. The error comes from src, gw6 in src[0..3] and gw4 in
+// src[4], or, with from_dst set, from the packet's own destination, which
+// pmtu_build writes into src. npt_mode rewrites the quote first (PMTU_NPT_*,
+// with vrf_key naming the tenant VRF). The Ethernet header gets the packet's
+// two MAC addresses swapped; a caller that sends the error anywhere but back
+// out the device it arrived on writes its own.
+//
+// It takes a token from pmtu_icmp_bucket first. It returns 0 with the packet
+// rewritten, or PMTU_DROPPED after counting why, with the packet possibly
+// half-rewritten when a helper failed.
+//
+// The packet is rewritten in place, so it keeps the checksum offload state its
+// sender gave it. A TCP or UDP packet from a pod or a guest usually arrives as
+// CHECKSUM_PARTIAL, a checksum still to be finished at csum_start +
+// csum_offset, and a helper cannot clear that. A device without checksum
+// offload, such as a tap whose guest did not negotiate it, finishes it on
+// transmit and would write a sum into the middle of the error. So the error is
+// laid out for that: room is pushed at the front until the spot the kernel
+// would write lands on the slot word, and the pad word beside it is chosen so
+// the sum the kernel writes there is exactly the value already there. The
+// error is then correct whether or not anything finishes the checksum. The
+// spot is the transport header's offset plus 16 for TCP and 6 for UDP, which
+// is where the kernel puts csum_start and csum_offset for either, and which
+// usid_pmtu_tap_test.go checks against the kernel. Every other packet gets the
+// UDP layout. That is right for UDP-Lite, whose checksum sits where UDP's does,
+// and costs nothing for a packet with no partial checksum. It is not proven
+// for SCTP, whose offloaded CRC32c is finished differently, or for an IPv6
+// packet whose transport header follows extension headers, since the spot is
+// then further in. Either could reach the tenant with a corrupted error through
+// a device without checksum offload.
+static USID_ALWAYS_INLINE int pmtu_build(struct __sk_buff *skb, __u32 ip_version, __u32 l4_off, __u8 proto,
+					 __u32 mtu, __u32 *src, int from_dst, __u64 vrf_key, int npt_mode)
+{
+	__u32 zero = 0;
+	struct pmtu_scratch *sc = bpf_map_lookup_elem(&pmtu_scratch, &zero);
+
+	if (!sc) {
+		count_pmtu_stat(PMTU_STAT_BUILD_FAILED);
 		return PMTU_DROPPED;
 	}
-
 	if (!take_pmtu_token()) {
 		count_pmtu_stat(PMTU_STAT_RATE_LIMITED);
 		return PMTU_DROPPED;
@@ -4559,11 +4563,11 @@ __attribute__((noinline)) int send_too_big(struct __sk_buff *skb, __u32 ip_versi
 
 	// Everything needed from the original packet is read before it is resized:
 	// its two MAC addresses, and the quote.
-	__u8 macs[12];
-	__u16 msg[USID_PMTU_MSG_WORDS] __attribute__((aligned(4)));
+	__u8 *macs = sc->macs;
+	__u16 *msg = sc->msg;
 
-	__builtin_memset(msg, 0, sizeof(msg));
-	if (bpf_skb_load_bytes(skb, 0, macs, sizeof(macs)) ||
+	__builtin_memset(sc->msg, 0, sizeof(sc->msg));
+	if (bpf_skb_load_bytes(skb, 0, macs, sizeof(sc->macs)) ||
 	    bpf_skb_load_bytes(skb, USID_L3_OFFSET, &msg[4], USID_PMTU_QUOTE_LEN)) {
 		count_pmtu_stat(PMTU_STAT_BUILD_FAILED);
 		return PMTU_DROPPED;
@@ -4571,11 +4575,20 @@ __attribute__((noinline)) int send_too_big(struct __sk_buff *skb, __u32 ip_versi
 
 	__u8 *quote = (__u8 *) &msg[4];
 
-	if (ip_version == 6) {
+	if (from_dst) {
+		if (ip_version == 6)
+			__builtin_memcpy(src, &quote[USID_OFFSETOF(struct usid_ip6hdr, daddr)], 16);
+		else
+			__builtin_memcpy(&src[4], &quote[USID_OFFSETOF(struct usid_iphdr, daddr)], 4);
+	}
+
+	if (ip_version == 6 && npt_mode != PMTU_NPT_NONE) {
 		struct nptv6_value *npt = bpf_map_lookup_elem(&nptv6_table, &vrf_key);
 
-		if (npt)
+		if (npt && npt_mode == PMTU_NPT_SRC_TO_ULA)
 			apply_nptv6(&quote[USID_OFFSETOF(struct usid_ip6hdr, saddr)], npt, 0 /* inbound: public -> ULA */);
+		else if (npt)
+			apply_nptv6(&quote[USID_OFFSETOF(struct usid_ip6hdr, daddr)], npt, 1 /* outbound: ULA -> public */);
 	}
 
 	// Lay the error out so the kernel's checksum spot, if it has one, lands on
@@ -4611,8 +4624,8 @@ __attribute__((noinline)) int send_too_big(struct __sk_buff *skb, __u32 ip_versi
 
 	if (ip_version == 6) {
 		hdr[0] = USID_ICMPV6_PACKET_TOO_BIG;
-		__u32 mtu = __builtin_bswap32(limit);
-		__builtin_memcpy(&hdr[4], &mtu, 4);
+		__u32 mtu_be = __builtin_bswap32(mtu);
+		__builtin_memcpy(&hdr[4], &mtu_be, 4);
 
 		// The pseudo-header: source, destination, upper-layer length, next
 		// header, the last two as 32-bit words.
@@ -4623,8 +4636,8 @@ __attribute__((noinline)) int send_too_big(struct __sk_buff *skb, __u32 ip_versi
 	} else {
 		hdr[0] = USID_ICMP_DEST_UNREACH;
 		hdr[1] = USID_ICMP_FRAG_NEEDED;
-		__u16 mtu = __builtin_bswap16((__u16) limit);
-		__builtin_memcpy(&hdr[6], &mtu, 2);
+		__u16 mtu_be = __builtin_bswap16((__u16) mtu);
+		__builtin_memcpy(&hdr[6], &mtu_be, 2);
 	}
 	msg[1] = (__u16) ~csum_fold16(pseudo_sum + sum_words(msg, USID_PMTU_MSG_WORDS));
 
@@ -4684,12 +4697,92 @@ __attribute__((noinline)) int send_too_big(struct __sk_buff *skb, __u32 ip_versi
 
 		// Summed from a stack copy, since the header in the packet is only
 		// 2-byte aligned.
-		__u16 words[10] __attribute__((aligned(4)));
+		__u16 *words = sc->words;
 
-		__builtin_memcpy(words, ip4, sizeof(words));
+		__builtin_memcpy(words, ip4, sizeof(sc->words));
 		ip4->check = (__u16) ~csum_fold16(sum_words(words, 10));
 		__builtin_memcpy(icmp, msg, USID_PMTU_MSG_LEN);
 	}
+	return 0;
+}
+
+// send_too_big checks whether a tenant packet about to be encapsulated still
+// fits the fabric, and when it does not, rewrites it into an ICMPv6 Packet Too
+// Big or an ICMPv4 Fragmentation Needed (pmtu_build) and sends that back to
+// the tenant. The error carries encap_mtu_table's limit, the largest packet
+// that fits once encapsulated, so the tenant's path MTU discovery adapts and
+// its next packets get through. Without it, the uplink drops the packet on
+// transmit and nobody learns why. ip_version is the tenant packet's family.
+// vrf_key names the tenant VRF, for undoing NPTv6 in the quote.
+//
+// A packet the NIC merged with GSO is checked by its segment length, the same
+// rule usid_ingress's FIB lookup uses (usid_fib_tot_len). A merged TCP packet
+// whose segments fit goes on; one whose segments do not gets the error, which
+// makes the tenant's stack resegment.
+//
+// The error's source is the tenant's own gateway, from tenant_gw_table, and
+// its destination is the packet's source. NPTv6 has already rewritten that
+// source to the public prefix by the time this runs, so the quote and the
+// destination are translated back to the tenant's own address first.
+//
+// Never sent: an error about an ICMP error, an error past the rate limit, and
+// an error for an attachment with no gateway in the packet's family. IPv4
+// without DF is dropped too, since this datapath does not fragment. Each is
+// counted in pmtu_stats.
+//
+// A global function, for the same reason as clamp_tcp_mss.
+__attribute__((noinline)) int send_too_big(struct __sk_buff *skb, __u32 ip_version, __u64 vrf_key,
+					   __u32 extra_overhead)
+{
+	__u32 cfg_key = 0;
+	__u32 *limit_p = bpf_map_lookup_elem(&encap_mtu_table, &cfg_key);
+
+	if (!limit_p)
+		return PMTU_FITS;
+
+	__u32 limit = *limit_p;
+	limit = limit > extra_overhead ? limit - extra_overhead : 0;
+
+	if (limit == 0)
+		return PMTU_FITS; // check off, or not configured yet
+	if (skb->len <= USID_L3_OFFSET)
+		return PMTU_FITS;
+
+	__u32 l3_len = skb->len - USID_L3_OFFSET;
+
+	if (l3_len <= limit)
+		return PMTU_FITS;
+
+	__u32 l4_off;
+	__u8 proto;
+	__be16 frag_off;
+
+	if (pmtu_parse(skb, ip_version, &l4_off, &proto, &frag_off))
+		return PMTU_FITS;
+	if (usid_fib_tot_len(skb, l3_len > 0xFFFF ? 0xFFFF : (__u16) l3_len, l4_off, proto) <= limit)
+		return PMTU_FITS;
+	if (pmtu_refuse(skb, ip_version, l4_off, proto, frag_off))
+		return PMTU_DROPPED;
+
+	__u32 ifindex = skb->ifindex;
+	struct tenant_gw_value *gw = bpf_map_lookup_elem(&tenant_gw_table, &ifindex);
+
+	if (!gw) {
+		count_pmtu_stat(PMTU_STAT_NO_GATEWAY);
+		return PMTU_DROPPED;
+	}
+
+	// Copied to the stack as whole words: gw6 in src[0..3], gw4 in src[4].
+	__u32 src[5];
+
+	__builtin_memcpy(src, gw, sizeof(src));
+	if ((ip_version == 6 ? (src[0] | src[1] | src[2] | src[3]) : src[4]) == 0) {
+		count_pmtu_stat(PMTU_STAT_NO_GATEWAY);
+		return PMTU_DROPPED;
+	}
+
+	if (pmtu_build(skb, ip_version, l4_off, proto, limit, src, 0, vrf_key, PMTU_NPT_SRC_TO_ULA))
+		return PMTU_DROPPED;
 
 	// Back out the interface it came in on, toward the tenant.
 	if (bpf_redirect(ifindex, 0) != TC_ACT_REDIRECT) {
@@ -4697,6 +4790,48 @@ __attribute__((noinline)) int send_too_big(struct __sk_buff *skb, __u32 ip_versi
 		return PMTU_DROPPED;
 	}
 	count_pmtu_stat(ip_version == 6 ? PMTU_STAT_TOO_BIG_SENT_IPV6 : PMTU_STAT_FRAG_NEEDED_SENT_IPV4);
+	return PMTU_SENT;
+}
+
+// send_too_big_inbound rewrites a packet too big for the tenant interface it
+// is being delivered to into an ICMPv6 Packet Too Big or an ICMPv4
+// Fragmentation Needed carrying that interface's mtu, from the packet's own
+// destination to its source (pmtu_build). The caller sends it. With
+// npt_applied set, the destination was rewritten from the public prefix on
+// the way in, and the quote is rewritten back so the sender can match it.
+//
+// Never built: an error about an ICMP error, an error past the rate limit,
+// and one for IPv4 without DF. Each is counted in pmtu_stats. It returns
+// PMTU_SENT with the error built, or PMTU_DROPPED, with the packet possibly
+// half-rewritten.
+//
+// A global function, for the same reason as clamp_tcp_mss.
+__attribute__((noinline)) int send_too_big_inbound(struct __sk_buff *skb, __u32 ip_version, __u32 mtu, __u64 vrf_key,
+						   __u32 npt_applied)
+{
+	__u32 l4_off;
+	__u8 proto;
+	__be16 frag_off;
+
+	if (skb->len <= USID_L3_OFFSET || pmtu_parse(skb, ip_version, &l4_off, &proto, &frag_off)) {
+		count_pmtu_stat(PMTU_STAT_BUILD_FAILED);
+		return PMTU_DROPPED;
+	}
+	if (pmtu_refuse(skb, ip_version, l4_off, proto, frag_off))
+		return PMTU_DROPPED;
+
+	// pmtu_build writes the source, the packet's destination, here.
+	__u32 zero = 0;
+	struct pmtu_scratch *sc = bpf_map_lookup_elem(&pmtu_scratch, &zero);
+
+	if (!sc) {
+		count_pmtu_stat(PMTU_STAT_BUILD_FAILED);
+		return PMTU_DROPPED;
+	}
+	__builtin_memset(sc->src, 0, sizeof(sc->src));
+	if (pmtu_build(skb, ip_version, l4_off, proto, mtu, sc->src, 1, vrf_key,
+		       npt_applied ? PMTU_NPT_DST_TO_PUBLIC : PMTU_NPT_NONE))
+		return PMTU_DROPPED;
 	return PMTU_SENT;
 }
 
@@ -4866,7 +5001,10 @@ static USID_ALWAYS_INLINE int icmp6_err_to_icmp4(const __u8 *in, __u8 *out)
 // listener_icmp_error turns an ICMPv6 error an Edge public listener sends about
 // one of its VIP flows into the error the flow's client expects from the VIP,
 // for the packet at USID_L3_OFFSET from listener host link ifindex. The caller
-// sends it out the public uplink as it does a VIP reply.
+// sends it out the public uplink as it does a VIP reply. An ifindex of 0 is
+// any other tenant link, a VIP's backend: it has no listener address to
+// check, so the error must come from the address the quoted packet was sent
+// to, which is the backend's own.
 //
 // The error is matched through the packet it quotes, which is the client's
 // packet as the listener received it: from the client to the link's own
@@ -4928,10 +5066,16 @@ __attribute__((noinline)) int listener_icmp_error(struct __sk_buff *skb, __u64 b
 	    payload_len > skb->len - USID_L3_OFFSET - (__u32) sizeof(struct usid_ip6hdr))
 		return USID_LISTENER_ICMP_DROP;
 
-	struct edge_link_value *link = bpf_map_lookup_elem(&edge_link_table, &ifindex);
-
-	if (!link || !usid_addr_eq(f->q6.daddr, link->addr) || !usid_addr_eq(f->q6.saddr, f->ip6.daddr))
+	if (!usid_addr_eq(f->q6.saddr, f->ip6.daddr))
 		return USID_LISTENER_ICMP_DROP;
+	if (ifindex) {
+		struct edge_link_value *link = bpf_map_lookup_elem(&edge_link_table, &ifindex);
+
+		if (!link || !usid_addr_eq(f->q6.daddr, link->addr))
+			return USID_LISTENER_ICMP_DROP;
+	} else if (!usid_addr_eq(f->q6.daddr, f->ip6.saddr)) {
+		return USID_LISTENER_ICMP_DROP;
+	}
 
 	__be16 qdport;
 
@@ -6026,6 +6170,9 @@ int usid_ingress(struct __sk_buff *skb)
 	// the IPv6 VIP lookup nor NPTv6 below: its destination is already the
 	// backend's real address.
 	__u8 siit = 0;
+	// Whether NPTv6 rewrote this packet's destination, so a Packet Too Big
+	// about it must quote the public address again.
+	__u8 npt_applied = 0;
 
 	if (inner_version == 4 && !service_tunnel && backend_slot != 0) {
 		int siit_rc = vip_siit_ingress(skb, block, argument, backend_slot);
@@ -6165,8 +6312,10 @@ int usid_ingress(struct __sk_buff *skb)
 			}
 		}
 
-		if (!service_tunnel && npt && !vip_hit && !siit)
+		if (!service_tunnel && npt && !vip_hit && !siit) {
 			apply_nptv6(inner6->daddr, npt, 0 /* inbound: public -> ULA */);
+			npt_applied = 1;
+		}
 
 		fib_params.family = USID_AF_INET6;
 		__builtin_memcpy(fib_params.ipv6_src, inner6->saddr, sizeof(fib_params.ipv6_src));
@@ -6215,6 +6364,8 @@ int usid_ingress(struct __sk_buff *skb)
 	struct bpf_redir_neigh service_nh;
 	__u32 service_target = 0;
 	long fib_rc;
+	// The MTU of the tenant interface a packet is too big for, or 0.
+	__u32 too_big_mtu = 0;
 
 	__builtin_memset(&service_nh, 0, sizeof(service_nh));
 	if (service_tunnel && service_scratch && service_scratch->tunnel_direction == SERVICE_TUNNEL_REQUEST)
@@ -6225,6 +6376,25 @@ int usid_ingress(struct __sk_buff *skb)
 	} else {
 		fib_rc = bpf_fib_lookup(skb, &fib_params, sizeof(fib_params),
 					BPF_FIB_LOOKUP_DIRECT | BPF_FIB_LOOKUP_TBID);
+		// A packet too big for the tenant interface it is for. The lookup
+		// stops at the MTU check and leaves the interface unset, so it runs
+		// again for a packet of the bare header's length, which every
+		// interface takes, to learn it. The packet then goes through every
+		// check a delivered one does and is answered with a Packet Too Big
+		// instead of being delivered (send_too_big_inbound, below). The
+		// first lookup left the destination and the input interface as they
+		// were, since the kernel writes both only past its MTU check, but it
+		// zeroed tbid, which BPF_FIB_LOOKUP_TBID reads, and mtu_result shares
+		// tot_len's storage.
+		if (fib_rc == BPF_FIB_LKUP_RET_FRAG_NEEDED) {
+			too_big_mtu = fib_params.mtu_result;
+			fib_params.tbid = vrf_table_id;
+			fib_params.tot_len = inner_version == 6 ? sizeof(struct usid_ip6hdr) : USID_IPV4_MIN_HDR_LEN;
+			fib_rc = bpf_fib_lookup(skb, &fib_params, sizeof(fib_params),
+						BPF_FIB_LOOKUP_DIRECT | BPF_FIB_LOOKUP_TBID);
+			if (fib_rc == BPF_FIB_LKUP_RET_FRAG_NEEDED)
+				too_big_mtu = 0;
+		}
 		// The next hop the cold-neighbor redirect below takes, set on both
 		// paths so they reach it in the same shape.
 		if (inner_version == 6) {
@@ -6260,9 +6430,8 @@ int usid_ingress(struct __sk_buff *skb)
 		else if (fib_rc == BPF_FIB_LKUP_RET_UNREACHABLE || fib_rc == BPF_FIB_LKUP_RET_BLACKHOLE || fib_rc == BPF_FIB_LKUP_RET_PROHIBIT)
 			count_claimed_drop(DROP_REASON_FIB_UNREACHABLE, vrf, vrf_key, VRF_DIRECTION_INGRESS);
 		else if (fib_rc == BPF_FIB_LKUP_RET_FRAG_NEEDED)
-			// No ICMPv6 Packet Too Big is generated here, unlike the static
-			// route path this replaces: an accepted PMTUD gap, recorded in
-			// the CNI architecture doc's known constraints.
+			// Too big even at the bare header's length: no interface MTU to
+			// report.
 			count_claimed_drop(DROP_REASON_FIB_FRAG_NEEDED, vrf, vrf_key, VRF_DIRECTION_INGRESS);
 		else
 			count_claimed_drop(DROP_REASON_FIB_LOOKUP_FAILED, vrf, vrf_key, VRF_DIRECTION_INGRESS);
@@ -6311,6 +6480,59 @@ int usid_ingress(struct __sk_buff *skb)
 		return TC_ACT_SHOT;
 	}
 	__u32 tp_mark = tp_ingress_mark();
+
+	// A packet too big for the tenant interface, which passed every check a
+	// delivered packet does, is dropped and answered with a Packet Too Big, or
+	// a Fragmentation Needed for IPv4 with DF, carrying the interface's MTU,
+	// from the packet's own destination to its sender.
+	//
+	// The error enters the tenant interface's host side as though the tenant
+	// had sent it, so usid_egress sends it back as it would the tenant's own
+	// traffic. An error about a VIP flow is translated there to come from the
+	// VIP, quoting the packet the client sent it, and leaves through the
+	// public uplink; any other is routed and encapsulated toward the sender.
+	// Its Ethernet header names the host side as receiver when the lookup gave
+	// that address, and is otherwise left as it is: nothing on that path
+	// reads it.
+	//
+	// A service tunnel's packet gets no error. It is dropped and counted here,
+	// once its lookup has found the interface, with any reverse row its
+	// authorization just installed removed again, as a policy refusal does.
+	if (too_big_mtu) {
+		if (service_tunnel) {
+			if (service_reverse_installed && service_scratch)
+				bpf_map_delete_elem(&service_reverse_table, &service_scratch->reverse);
+			count_claimed_drop(DROP_REASON_FIB_FRAG_NEEDED, vrf, vrf_key, VRF_DIRECTION_INGRESS);
+			return TC_ACT_SHOT;
+		}
+
+		__u32 target = fib_params.ifindex;
+		int have_macs = fib_rc == BPF_FIB_LKUP_RET_SUCCESS;
+		__u8 macs[12];
+
+		__builtin_memcpy(macs, fib_params.smac, 6);
+		__builtin_memcpy(&macs[6], fib_params.dmac, 6);
+		count_claimed_drop(DROP_REASON_FIB_FRAG_NEEDED, vrf, vrf_key, VRF_DIRECTION_INGRESS);
+		if (send_too_big_inbound(skb, inner_version, too_big_mtu, vrf_key, npt_applied) != PMTU_SENT)
+			return TC_ACT_SHOT;
+
+		data = (void *) (long) skb->data;
+		data_end = (void *) (long) skb->data_end;
+		new_eth = data;
+		if ((void *) (new_eth + 1) > data_end)
+			return TC_ACT_SHOT;
+		if (have_macs) {
+			__builtin_memcpy(new_eth->h_dest, macs, 6);
+			__builtin_memcpy(new_eth->h_source, &macs[6], 6);
+		}
+		if (bpf_redirect(target, BPF_F_INGRESS) != TC_ACT_REDIRECT) {
+			count_pmtu_stat(PMTU_STAT_BUILD_FAILED);
+			return TC_ACT_SHOT;
+		}
+		count_pmtu_stat(inner_version == 6 ? PMTU_STAT_TOO_BIG_SENT_INBOUND_IPV6
+						   : PMTU_STAT_FRAG_NEEDED_SENT_INBOUND_IPV4);
+		return TC_ACT_REDIRECT;
+	}
 
 	// Authorization above must run before cold-neighbor handling. Otherwise a
 	// forged or revoked service tunnel can bypass its grant/route checks simply
@@ -7961,6 +8183,42 @@ int usid_egress(struct __sk_buff *skb)
 			}
 			count_claimed_drop(DROP_REASON_LISTENER_UNMATCHED_EGRESS, vrf, vrf_key, VRF_DIRECTION_EGRESS);
 			return TC_ACT_SHOT;
+		}
+
+		// An ICMPv6 error a backend sends about one of its VIP flows leaves
+		// from the VIP too, as a listener's does, or the client could not
+		// match it to its socket. That includes the Packet Too Big
+		// usid_ingress builds for a VIP flow's packet too big for this
+		// interface, which it injects here as though the backend had sent
+		// it. Any other error goes on unchanged.
+		if (ip6->nexthdr == USID_IPPROTO_ICMPV6) {
+			__u8 *icmp_type = (void *) (ip6 + 1);
+
+			if ((void *) (icmp_type + 1) <= data_end && *icmp_type >= USID_ICMPV6_DEST_UNREACH &&
+			    *icmp_type <= USID_ICMPV6_PARAM_PROBLEM) {
+				int icmp_rc = listener_icmp_error(skb, iv->block, iv->argument, 0);
+
+				if (icmp_rc == USID_LISTENER_ICMP_SENT) {
+					long sent = listener_public_send(skb, vrf_key);
+
+					if (sent >= 0)
+						return sent;
+					count_claimed_drop(DROP_REASON_VIP_XLAT_FAILED, vrf, vrf_key, VRF_DIRECTION_EGRESS);
+					return TC_ACT_SHOT;
+				} else if (icmp_rc == USID_LISTENER_ICMP_TTL_EXCEEDED) {
+					count_claimed_drop(DROP_REASON_VIP_TTL_EXCEEDED, vrf, vrf_key, VRF_DIRECTION_EGRESS);
+					return TC_ACT_SHOT;
+				} else if (icmp_rc == USID_LISTENER_ICMP_FAILED) {
+					count_claimed_drop(DROP_REASON_VIP_XLAT_FAILED, vrf, vrf_key, VRF_DIRECTION_EGRESS);
+					return TC_ACT_SHOT;
+				}
+				data = (void *) (long) skb->data;
+				data_end = (void *) (long) skb->data_end;
+				eth = data;
+				ip6 = (void *) (eth + 1);
+				if ((void *) (ip6 + 1) > data_end)
+					return TC_ACT_SHOT;
+			}
 		}
 
 		if (npt && !vip_hit)

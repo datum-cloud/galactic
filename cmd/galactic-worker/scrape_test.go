@@ -11,12 +11,14 @@ import (
 	"go.miloapis.com/instrumentation/metrics"
 
 	"go.datum.net/galactic/internal/worker"
+	"go.datum.net/galactic/internal/worker/local"
 )
 
 // TestMetricsScrape scrapes what the manager serves at /metrics once run has
 // created every series, and lints them.
 func TestMetricsScrape(t *testing.T) {
 	worker.InitMetrics()
+	metrics.MustRegister(local.NewStatsCollector(t.TempDir()))
 	instrumenttest.AssertScrapes(t, metrics.Handler())
 	instrumenttest.Lint(t)
 }

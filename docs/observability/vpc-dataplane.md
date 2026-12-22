@@ -169,6 +169,9 @@ max by (node, block) (galactic_usid_block_argument_utilization_ratio) > 0.8
 
 - **Tenant got an ICMP error back:** `too_big_sent_ipv6`,
   `frag_needed_sent_ipv4`.
+- **The sender of a packet too big for a tenant's interface got an ICMP
+  error back:** `too_big_sent_inbound_ipv6`,
+  `frag_needed_sent_inbound_ipv4`.
 - **Dropped without an ICMP error (black-hole risk):** `dropped_no_df`,
   `dropped_icmp_error`, `rate_limited`, `no_gateway`, `build_failed`.
 
@@ -177,7 +180,7 @@ max by (node, block) (galactic_usid_block_argument_utilization_ratio) > 0.8
 sum by (node, result) (rate(galactic_usid_tcp_mss_clamp_syns_total{result!~"clamped_.*|within_limit"}[5m]))
 
 # PMTU drops with no ICMP error, the case that stalls connections silently
-sum by (node, result) (rate(galactic_usid_pmtu_packets_total{result!~"too_big_sent_ipv6|frag_needed_sent_ipv4"}[5m]))
+sum by (node, result) (rate(galactic_usid_pmtu_packets_total{result!~"(too_big|frag_needed)_sent_.*"}[5m]))
 
 # Clamp off for a family
 galactic_usid_tcp_mss_clamp_limit_bytes == 0

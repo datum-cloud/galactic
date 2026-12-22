@@ -443,7 +443,8 @@ func (f *datapathFixture) testSameNodeDoesNotHairpin(t *testing.T) {
 // veth default and checks that a packet that large reaches the attachment
 // over the fabric only because the attachment link carries the tenant MTU:
 // with the host link left at the default, the datapath drops the
-// decapsulated packet and the sender hears nothing.
+// decapsulated packet and answers the sender with a Packet Too Big carrying
+// the host link's MTU.
 func (f *datapathFixture) testTenantMTUAboveLinkDefault(t *testing.T) {
 	const jumbo = 1800
 	for _, n := range []struct {
@@ -487,8 +488,11 @@ func (f *datapathFixture) testTenantMTUAboveLinkDefault(t *testing.T) {
 		}
 		return netlink.LinkSetMTU(l, tenantMTU)
 	})
-	if err := ping(f.wlYA, dst, jumbo); !errors.Is(err, errNoReply) {
-		t.Fatalf("%d-byte packet with the host link at the default MTU = %v, want no reply", jumbo, err)
+	err := ping(f.wlYA, dst, jumbo)
+	var tooBig *packetTooBigError
+	if !errors.As(err, &tooBig) || tooBig.MTU != tenantMTU {
+		t.Fatalf("%d-byte packet with the host link at the default MTU = %v, want Packet Too Big with MTU %d",
+			jumbo, err, tenantMTU)
 	}
 	if _, err := Provision(f.xH, f.handles["pod1"], f.atts[pod1A]); err != nil {
 		t.Fatal(err)
