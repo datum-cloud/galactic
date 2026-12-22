@@ -34,7 +34,7 @@ func TestNewRefusesUnusableNetworks(t *testing.T) {
 		"NoVPCUID":       func(n *Network) { n.VPCUID = "" },
 		"NoServiceUID":   func(n *Network) { n.Service.UID = "" },
 		"AnIPv4Pool":     func(n *Network) { n.Pool = netip.MustParsePrefix("10.0.0.0/8") },
-		"APoolPastA96":   func(n *Network) { n.Pool = netip.MustParsePrefix("fd0d:1::/97") },
+		"APoolTooSmall":  func(n *Network) { n.Pool = netip.MustParsePrefix("fd0d:1::/113") },
 		"AnUnmaskedPool": func(n *Network) { n.Pool = netip.MustParsePrefix("fd0d:1::1/64") },
 		"AnInvalidPool":  func(n *Network) { n.Pool = netip.Prefix{} },
 	}
@@ -68,8 +68,8 @@ func TestAuthorizeIssuesAGrant(t *testing.T) {
 		t.Errorf("VPC %q, %q, %q", g.VPC, g.VPCUID, g.VPCID)
 	case g.Service != testNetwork().Service:
 		t.Errorf("service %+v", g.Service)
-	case g.Prefix.Bits() != 96 || g.Prefix != g.Prefix.Masked() || !pool.Contains(g.Prefix.Addr()):
-		t.Errorf("prefix %s, want a /96 in %s", g.Prefix, pool)
+	case g.Prefix.Bits() != 112 || g.Prefix != g.Prefix.Masked() || !pool.Contains(g.Prefix.Addr()):
+		t.Errorf("prefix %s, want a /112 in %s", g.Prefix, pool)
 	case !reflect.DeepEqual(g.Routes, []netip.Prefix{netip.MustParsePrefix(testRoute)}):
 		t.Errorf("routes %v", g.Routes)
 	case !g.NotAfter.Equal(testNow.Add(testLifetime)):
@@ -253,7 +253,7 @@ func TestRetireQuarantinesThePrefix(t *testing.T) {
 		t.Fatalf("Refresh of a retired grant: %v, want unauthenticated", err)
 	}
 	if _, err := f.a.Authorize(hostContext(), f.token("f"), testVPC); err == nil {
-		t.Fatal("Authorize reused a /96 still in quarantine")
+		t.Fatal("Authorize reused a /112 still in quarantine")
 	}
 	f.now = f.now.Add(DefaultQuarantine + time.Second)
 	g, err := f.a.Authorize(hostContext(), f.token("g"), testVPC)
@@ -299,9 +299,9 @@ func TestNetworksComeAndGo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Authorize: %v", err)
 	}
-	// A new pool prefix keeps the /96s still in use.
+	// A new pool prefix keeps the /112s still in use.
 	moved := testNetwork()
-	moved.Pool = netip.MustParsePrefix("fd0d:1:0:1::/93")
+	moved.Pool = netip.MustParsePrefix("fd0d:1:0:1::/109")
 	if err := f.a.SetNetwork(moved); err != nil {
 		t.Fatalf("SetNetwork: %v", err)
 	}
@@ -359,7 +359,7 @@ func TestARemovedNetworksSessionsNeverReachItsNextIncarnation(t *testing.T) {
 	_, inUse := f.a.networks[testVPC].pool.inUse[fresh.Prefix]
 	f.a.mu.Unlock()
 	if !inUse {
-		t.Fatal("the earlier session's Retire freed the new session's /96")
+		t.Fatal("the earlier session's Retire freed the new session's /112")
 	}
 }
 
@@ -550,7 +550,7 @@ func TestRemovingANetworkReleasesItsTokenIDs(t *testing.T) {
 	}
 }
 
-// TestQuarantineIsForgottenOnceItEnds checks that ended sessions' /96s don't
+// TestQuarantineIsForgottenOnceItEnds checks that ended sessions' /112s don't
 // pile up in a live network's quarantine.
 func TestQuarantineIsForgottenOnceItEnds(t *testing.T) {
 	f := newFixture(t)
@@ -569,7 +569,7 @@ func TestQuarantineIsForgottenOnceItEnds(t *testing.T) {
 		return len(f.a.networks[testVPC].pool.held)
 	}
 	if n := held(); n != 4 {
-		t.Fatalf("%d /96s in quarantine, want 4", n)
+		t.Fatalf("%d /112s in quarantine, want 4", n)
 	}
 	f.now = f.now.Add(DefaultQuarantine + time.Second)
 	f.setConfig(f.now, true, testRoute)
@@ -577,7 +577,7 @@ func TestQuarantineIsForgottenOnceItEnds(t *testing.T) {
 		t.Fatalf("Authorize after the quarantine: %v", err)
 	}
 	if n := held(); n != 0 {
-		t.Fatalf("%d /96s still held after their quarantine, want 0", n)
+		t.Fatalf("%d /112s still held after their quarantine, want 0", n)
 	}
 }
 
@@ -627,7 +627,7 @@ func TestExpiredSessionsAreSweptIntoQuarantine(t *testing.T) {
 	f.now = f.now.Add(testLifetime + time.Second)
 	f.setConfig(f.now, true, testRoute)
 	if _, err := f.a.Authorize(hostContext(), f.token("e"), testVPC); err == nil {
-		t.Fatal("Authorize reused a swept /96 before its quarantine ended")
+		t.Fatal("Authorize reused a swept /112 before its quarantine ended")
 	}
 	f.a.mu.Lock()
 	left := len(f.a.sessions)
@@ -659,7 +659,7 @@ func TestARefusedRefreshRetiresItsSession(t *testing.T) {
 		}
 		grants = append(grants, g)
 	}
-	// The pool is full. A refused Refresh frees its /96 into quarantine, with
+	// The pool is full. A refused Refresh frees its /112 into quarantine, with
 	// no Retire.
 	f.setConfig(f.now, true, testRoute, testOther)
 	if _, err := f.a.Refresh(hostContext(), grants[0]); !errors.Is(err, connectip.ErrForbidden) {
@@ -670,7 +670,7 @@ func TestARefusedRefreshRetiresItsSession(t *testing.T) {
 	_, held := f.a.networks[testVPC].pool.held[grants[0].Prefix]
 	f.a.mu.Unlock()
 	if recorded || !held {
-		t.Fatalf("after the refusal: session recorded %v, /96 in quarantine %v", recorded, held)
+		t.Fatalf("after the refusal: session recorded %v, /112 in quarantine %v", recorded, held)
 	}
 	f.now = f.now.Add(DefaultQuarantine + time.Second)
 	g, err := f.a.Authorize(hostContext(), f.token("e"), testVPC)
@@ -1041,5 +1041,107 @@ func TestAnAdmissionRetriesWhenItsConfigurationChangesMeanwhile(t *testing.T) {
 	}
 	if _, err := f.a.Authorize(hostContext(), token, testVPC); !errors.Is(err, connectip.ErrUnauthenticated) {
 		t.Fatalf("Authorize again: %v, want refused under the configuration in force", err)
+	}
+}
+
+// addProject adds a network named name of project, with a configuration like
+// the fixture's own but for its audience, and returns its VPC selector and a
+// function that makes tokens for it.
+func (f *fixture) addProject(project, name string) (string, func(id string) string) {
+	f.t.Helper()
+	n := testNetwork()
+	n.VPC, n.VPCUID, n.VPCID = project+"/"+name, "uid-"+project+"-"+name, "id-"+project+"-"+name
+	if err := f.a.SetNetwork(n); err != nil {
+		f.t.Fatal(err)
+	}
+	var file map[string]any
+	if err := json.Unmarshal(f.configJSON(f.now.Add(-time.Minute), true, testRoute), &file); err != nil {
+		f.t.Fatal(err)
+	}
+	audience := "https://" + testHost + "/projects/" + project
+	file["network"] = workloadidentity.NetworkRef{Namespace: project, Name: name, UID: n.VPCUID}
+	file["audience"] = audience
+	data, err := json.Marshal(file)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	cfg, err := workloadidentity.LoadConfig(data)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.a.SetConfig(cfg); err != nil {
+		f.t.Fatal(err)
+	}
+	return n.VPC, func(id string) string {
+		return f.tokenWith(id, f.now, f.now.Add(testLifetime), map[string]any{claimAudience: audience})
+	}
+}
+
+// limit replaces the fixture's Authorizer with one that admits sessions
+// workloads, perTenant of one project.
+func (f *fixture) limit(sessions, perTenant int) {
+	f.t.Helper()
+	var err error
+	if f.a, err = New([]Network{testNetwork()}, Options{Now: func() time.Time { return f.now },
+		MaxSessions: sessions, MaxSessionsPerTenant: perTenant}); err != nil {
+		f.t.Fatal(err)
+	}
+	f.setConfig(f.now.Add(-time.Minute), true, testRoute)
+}
+
+// noPlace fails unless err asks a workload with a good token to retry in 30 s.
+func noPlace(t *testing.T, when string, err error, reason string) {
+	t.Helper()
+	retry, isRetry := errors.AsType[*connectip.RetryAfterError](err)
+	limit, isLimit := errors.AsType[*limitError](err)
+	if !isRetry || retry.After != 30*time.Second || !isLimit || limit.reason != reason ||
+		errors.Is(err, connectip.ErrUnauthenticated) || errors.Is(err, connectip.ErrForbidden) {
+		t.Fatalf("%s: %v, want a retryable refusal, %s", when, err, reason)
+	}
+}
+
+// One project takes at most its share of the provider's workload sessions, over
+// all its networks, and all projects together at most the provider's limit. A
+// refusal spends neither the token nor an address, and a session that ends
+// gives its place back.
+func TestAProjectTakesOnlyItsShare(t *testing.T) {
+	f := newFixture(t)
+	f.limit(3, 2)
+	second, secondToken := f.addProject(testNamespace, "second")
+	other, otherToken := f.addProject("project-2", "default")
+	join := func(vpc, token string) (masque.Grant, error) { return f.a.Authorize(hostContext(), token, vpc) }
+	first, err := join(testVPC, f.token("1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := join(second, secondToken("2")); err != nil {
+		t.Fatal(err)
+	}
+	waiting := f.token("3")
+	_, err = join(testVPC, waiting)
+	noPlace(t, "a project's third session", err, refusedTenantFull)
+	_, err = join(second, secondToken("4"))
+	noPlace(t, "its third, in its other network", err, refusedTenantFull)
+	if n := len(f.a.networks[testVPC].pool.inUse); n != 1 {
+		t.Fatalf("%d addresses in use after the refusals, want 1", n)
+	}
+	if _, err := join(other, otherToken("5")); err != nil {
+		t.Fatalf("another project: %v", err)
+	}
+	_, err = join(other, otherToken("6"))
+	noPlace(t, "with the provider full", err, refusedFull)
+	if err := f.a.Retire(context.Background(), first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := join(testVPC, waiting); err != nil {
+		t.Fatalf("the refused token once a session ended: %v", err)
+	}
+}
+
+// The defaults admit half as many workloads as a provider serves sessions.
+func TestWorkloadsTakeHalfTheSessionsByDefault(t *testing.T) {
+	f := newFixture(t)
+	if f.a.maxSessions != 32 || f.a.maxPerTenant != 16 || f.a.maxSessions*2 != connectip.DefaultMaxSessions {
+		t.Fatalf("%d sessions, %d for one project", f.a.maxSessions, f.a.maxPerTenant)
 	}
 }

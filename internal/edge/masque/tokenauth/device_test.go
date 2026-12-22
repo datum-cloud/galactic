@@ -60,7 +60,7 @@ func newTestDevice(t *testing.T) testDevice {
 func (f *fixture) credential(d testDevice) string {
 	enc := base64.RawURLEncoding.EncodeToString
 	return f.sign(map[string]any{
-		"iss": testIssuer, "sub": testDeviceSubject, "aud": testAudience,
+		"iss": testIssuer, "sub": testDeviceSubject, claimAudience: testAudience,
 		"iat": f.now.Unix(), "exp": f.now.Add(time.Hour).Unix(),
 		"cnf": map[string]any{"jwk": map[string]any{"kty": "EC", "crv": "P-256",
 			"x": enc(d.point[1:33]), "y": enc(d.point[33:])}},
@@ -211,4 +211,23 @@ func TestADevicesConnectorIsPerEndpoint(t *testing.T) {
 	case none.Connector == one.Connector:
 		t.Fatal("a session through no endpoint shares an endpoint's connector name")
 	}
+}
+
+// A device that reconnects while its project is at its limit gets in: it has
+// one place, while no more than two of its sessions are still ending. Another
+// device doesn't.
+func TestADeviceKeepsItsPlace(t *testing.T) {
+	f := newFixture(t)
+	f.limit(2, 1)
+	f.allowDevices()
+	d, another := newTestDevice(t), newTestDevice(t)
+	for i := range 3 {
+		if _, err := f.a.Authorize(proof(t, d), f.credential(d), testVPC); err != nil {
+			t.Fatalf("connection %d: %v", i+1, err)
+		}
+	}
+	_, err := f.a.Authorize(proof(t, d), f.credential(d), testVPC)
+	noPlace(t, "the device's fourth connection", err, refusedConnectorBusy)
+	_, err = f.a.Authorize(proof(t, another), f.credential(another), testVPC)
+	noPlace(t, "another device", err, refusedTenantFull)
 }

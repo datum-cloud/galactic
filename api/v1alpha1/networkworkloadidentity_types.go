@@ -29,7 +29,7 @@ type NetworkWorkloadIdentityVPCReference struct {
 // VPC's networks, and must not overlap the ranges of the VPC's authorized
 // keys or allocation ledgers.
 type NetworkWorkloadIdentityPool struct {
-	// Prefix is the IPv6 range, inside the VPC, each session takes a /96
+	// Prefix is the IPv6 range, inside the VPC, each session takes a /112
 	// from: a masked CIDR from /64 to /96.
 	// +kubebuilder:validation:MaxLength=43
 	// +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self) == cidr(self).masked() && cidr(self).prefixLength() >= 64 && cidr(self).prefixLength() <= 96",message="prefix must be a masked IPv6 CIDR from /64 to /96"

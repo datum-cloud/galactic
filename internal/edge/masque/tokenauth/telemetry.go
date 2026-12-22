@@ -19,6 +19,16 @@ const (
 	refusedNetwork = "network"
 )
 
+// The reasons a workload is refused for want of a place.
+const (
+	// refusedTenantFull is a tenant at Options.MaxSessionsPerTenant.
+	refusedTenantFull = "tenant_full"
+	// refusedFull is a provider at Options.MaxSessions.
+	refusedFull = "full"
+	// refusedConnectorBusy is a connector at maxSessionsPerConnector.
+	refusedConnectorBusy = "connector_busy"
+)
+
 // Every label is an enum, never a network, issuer or ConfigMap name, so the
 // series count does not grow with the networks served.
 var (
@@ -37,5 +47,9 @@ var (
 	configurationsRefused = metrics.NewCounterVec(prometheus.CounterOpts{
 		Name: "galactic_masque_workload_identity_configurations_refused_total",
 		Help: "Network configurations refused, by reason: invalid, or network when its pool's network refuses it.",
+	}, []string{labels.Reason})
+	sessionsRefused = metrics.NewCounterVec(prometheus.CounterOpts{
+		Name: "galactic_masque_workload_identity_sessions_refused_total",
+		Help: "Workloads refused with a valid token for want of a place, by reason: tenant_full, full or connector_busy.",
 	}, []string{labels.Reason})
 )

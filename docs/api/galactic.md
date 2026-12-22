@@ -1571,7 +1571,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `prefix` _string_ | Prefix is the IPv6 range, inside the VPC, each session takes a /96<br />from: a masked CIDR from /64 to /96. |  | MaxLength: 43 <br /> |
+| `prefix` _string_ | Prefix is the IPv6 range, inside the VPC, each session takes a /112<br />from: a masked CIDR from /64 to /96. |  | MaxLength: 43 <br /> |
 | `clientPool` _string_ | ClientPool is the IPv6 range, inside the VPC, the provider's<br />attachments to the pool take their addresses from: a masked CIDR from<br />/64 to /120. |  | MaxLength: 43 <br /> |
 
 

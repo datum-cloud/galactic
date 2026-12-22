@@ -29,7 +29,7 @@ import (
 // releaseTimeout bounds releasing a claim when its last request ends.
 const releaseTimeout = 5 * time.Second
 
-// route is the EdgeRoute of one connector's /96, claimed while a request of
+// route is the EdgeRoute of one connector's prefix, claimed while a request of
 // the connector holds it.
 type route struct {
 	name   string
@@ -57,7 +57,7 @@ type route struct {
 	gen uint64
 }
 
-// acquireRoute claims the route of g's /96 for e and waits until core
+// acquireRoute claims the route of g's prefix for e and waits until core
 // accepts the claim under the current lease. It returns a reference the
 // caller releases with releaseRoute.
 func (a *Adapter) acquireRoute(ctx context.Context, g *Grant, e *attachment) (*route, error) {

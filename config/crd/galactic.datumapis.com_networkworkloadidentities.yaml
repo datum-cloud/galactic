@@ -96,7 +96,7 @@ spec:
                           rule: isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self) == cidr(self).masked() && cidr(self).prefixLength() >= 64 && cidr(self).prefixLength() <= 120
                     prefix:
                       description: |-
-                        Prefix is the IPv6 range, inside the VPC, each session takes a /96
+                        Prefix is the IPv6 range, inside the VPC, each session takes a /112
                         from: a masked CIDR from /64 to /96.
                       maxLength: 43
                       type: string

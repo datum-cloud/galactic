@@ -1225,13 +1225,11 @@ func bearerToken(r *http.Request) (string, bool) {
 // Only IPv6 is carried, so a grant that routes IPv4 is refused rather than
 // advertised.
 func validGrant(info SessionInfo, routes []netip.Prefix, vpc string) bool {
-	p := info.Prefix
 	if slices.ContainsFunc(routes, func(r netip.Prefix) bool { return !r.Addr().Is6() || r.Addr().Is4In6() }) {
 		return false
 	}
 	return info.VPC == vpc && info.Principal != "" && info.Connector != "" && info.Attachment != "" &&
-		info.Claim != "" && info.Epoch != 0 && p.IsValid() && p.Addr().Is6() && !p.Addr().Is4In6() &&
-		p.Bits() == 96 && p == p.Masked()
+		info.Claim != "" && info.Epoch != 0 && ValidPrefix(info.Prefix)
 }
 
 // SupportedContractVersions are the Datum Connect contract versions the

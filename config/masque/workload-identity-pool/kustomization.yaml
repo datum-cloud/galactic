@@ -1,7 +1,7 @@
 # One network's pool for workload identity admission
 # (internal/edge/masque/tokenauth): the EdgeService that grants the masque
 # provider a prefix in the network's VPC, from which each session takes a
-# /96. An operator applies one per network and cell, with an overlay of its
+# /112. An operator applies one per network and cell, with an overlay of its
 # own. The provider admits by identity only with
 # config/masque/provider/components/workload-identity.
 #
@@ -26,7 +26,7 @@
 #     (masque-authority ledger init --connectors, --pools), and from the
 #     pools of other cells. Core refuses the later of two EdgeServices whose
 #     prefixes or client pools overlap in a VPC, and the ledger doesn't know
-#     this pool. A /80 holds 65,536 /96s, one per session; a /120 gives the
+#     this pool. A /96 holds 65,536 /112s, one per session; a /120 gives the
 #     provider pods' attachments 256 addresses.
 #   - Name the network's TrafficPolicies, in the VPC's namespace. A missing
 #     policy denies everything in its direction.

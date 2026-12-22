@@ -6,7 +6,7 @@ A workload joins a gVPC through the MASQUE provider with the identity its platfo
 
 ## Summary
 
-- **Nothing to register per workload.** A project registers the token issuers it trusts, once. A sandbox that lives for seconds joins, and nothing is registered for it: each session takes a `/96` from a pool the network is granted once.
+- **Nothing to register per workload.** A project registers the token issuers it trusts, once. A sandbox that lives for seconds joins, and nothing is registered for it: each session takes a `/112` from a pool the network is granted once.
 - **No call per join.** The provider checks each credential against per-network settings already in the cell, so joins stay fast and keep working while the control plane is unreachable, until the settings are an hour old.
 - **Devices prove their key on every connection.** A device's credential names its hardware key, and the device signs a value unique to its TLS connection ([RFC 9729](https://www.rfc-editor.org/rfc/rfc9729)), so a copied credential is useless.
 - **The existing admission interfaces don't change.** One `masque.Authorizer` sits behind a router. Devices add one optional field to `connectip.Config`, and an authorizer may implement one optional interface so the adapter releases a grant whose admission failed. Nothing changes unless the flag is set.
@@ -53,17 +53,17 @@ flowchart LR
   RT -->|"a token"| TOK
   RT -->|"anything else"| AUTH
   CFG -.-> TOK
-  POOL -.->|"a /96 per session"| TOK
+  POOL -.->|"a /112 per session"| TOK
   PROV ==> VPC
 ```
 
-- **Issuers:** a project registers the token issuers it trusts with the control plane (`WorkloadIdentityIssuer`, proposed in [milo-os/milo#930](https://github.com/milo-os/milo/pull/930)), on a domain the project verified. Each network's settings are rendered from those issuers' public keys.
+- **Issuers:** a project registers the token issuers it trusts with the control plane (`WorkloadIdentityIssuer`, added in [milo-os/milo#930](https://github.com/milo-os/milo/pull/930)). Each network's settings are rendered from those issuers' public keys.
 - **The cell:** a network admits by identity while two objects exist for it:
   - a ConfigMap with its issuers and their keys, the audience of each endpoint that serves it, rules that map an issuer to routes, and a freshness stamp;
   - a pool `EdgeService`, applied by an operator as the public listener's is, and admitted by core.
 
   The control plane can [deliver both](#how-settings-reach-the-cell-proposed) instead.
-- **The provider:** a router sends a JWT to token admission, and every other credential, including authorized keys' `dck1` tokens, to the grant authority. Token admission verifies the credential, takes a `/96` from the pool, and issues a grant that names the managed endpoint the request came through. Every 5-second refresh rechecks the session against the current settings.
+- **The provider:** a router sends a JWT to token admission, and every other credential, including authorized keys' `dck1` tokens, to the grant authority. Token admission verifies the credential, takes a `/112` from the pool, and issues a grant that names the managed endpoint the request came through. Every 5-second refresh rechecks the session against the current settings.
 
 ### How settings reach the cell (proposed)
 
@@ -77,7 +77,7 @@ Today an operator applies each network's pool and settings. A writer on the Karm
 
 1. The sandbox's platform gives it a short-lived token whose audience is the endpoint's host, such as a Kubernetes projected ServiceAccount token.
 2. The client sends it as its bearer credential on the CONNECT-IP request, as it would an operator's credential.
-3. The provider checks the token locally (signature, issuer, audience, lifetime and a rule), takes a `/96` from the pool, and makes the token's expiry the session's deadline.
+3. The provider checks the token locally (signature, issuer, audience, lifetime and a rule), takes a `/112` from the pool, and makes the token's expiry the session's deadline.
 
 ```mermaid
 sequenceDiagram
@@ -89,7 +89,7 @@ sequenceDiagram
     P->>S: a short-lived token
     S->>G: CONNECT-IP, Authorization: Bearer token, Galactic-VPC
     G->>G: check the token against the cell's settings (no call out)
-    G-->>S: a /96 from the pool, and the rules' routes
+    G-->>S: a /112 from the pool, and the rules' routes
     S->>V: traffic
 ```
 
@@ -108,7 +108,7 @@ sequenceDiagram
     I->>D: a credential naming the TPM key (up to a day)
     D->>G: TLS, then CONNECT-IP: the credential, and a proof bound to this connection
     G->>G: check the credential and the proof
-    G-->>D: a /96 and the routes
+    G-->>D: a /112 and the routes
 ```
 
 ## Decisions
@@ -116,7 +116,7 @@ sequenceDiagram
 | Decision               | Choice                                                                                                                                                                                                                                                                                                                                                         | Why                                                                                                                                                                                                                                                                                                                   |
 | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Where the check runs   | In the provider                                                                                                                                                                                                                                                                                                                                                | No call per join or per refresh. The provider decides which workload joins, never which addresses or networks it reaches: the pool was applied by an operator and admitted by core, and routes come only from the rendered rules. The verifier makes no network calls, so it can move into the grant authority.       |
-| Addresses              | A `/96` per session from the network's pool, quarantined for a minute after its session ends                                                                                                                                                                                                                                                                   | No ledger entry or registration per workload. Core's exclusive route claim settles a clash between provider pods, and each pod's pool starts at a random `/96`, so clashes are rare. An authorized key's assigned `/96` must stay outside every pool, since core admits only the earlier of two overlapping services. |
+| Addresses              | A `/112` per session from the network's pool, quarantined for a minute after its session ends                                                                                                                                                                                                                                                                   | No ledger entry or registration per workload. Core's exclusive route claim settles a clash between provider pods, and each pod's pool starts at a random `/112`, so clashes are rare. A `/96`, the block the address service gives any endpoint, then holds a network's sessions at a Location. An authorized key's assigned `/96` must stay outside every pool, since core admits only the earlier of two overlapping services. |
 | Session deadline       | The credential's expiry, checked by the provider on every packet. The pool's deadline is the node's backstop                                                                                                                                                                                                                                                   | This answers the [contract's objection](contract.md#alternatives-and-consequences) to a shared `EdgeService`. Packets pass through the provider, so a stalled provider forwards nothing, and a stalled control worker delays revocation, not expiry.                                                                  |
 | Revocation             | Disable the issuer, remove one of its keys, change the claims it requires, or remove a rule. The sessions each change affects end at their first refresh that observes it, once the provider has loaded it; a change undone before that refresh isn't observed. A request being verified as it loads is asked to retry, and is judged against the new settings | Settings more than an hour old admit nothing new, so a stopped renderer can't keep a disabled issuer trusted. The credential's expiry is the backstop: an issuer's tokens live a day at most.                                                                                                                         |
 | A bearer token's reuse | Its token ID is held while its session lives, and released when the session ends. A bearer token without a token ID is refused                                                                                                                                                                                                                                 | A copy can't join beside a live session through the same provider, and a workload that reuses its token can join again.                                                                                                                                                                                               |
@@ -132,6 +132,7 @@ sequenceDiagram
 - **Spent token IDs are recorded per provider process.** A copy of a bearer token can join through another provider pod while its owner's session lives, and through any pod once that session ends, until the token expires. Short lifetimes and per-endpoint audiences bound it, and credentials bound to a key remove it.
 - **A second request with the same bearer token waits for the first session to end,** at most 15 s after that session's last refresh, or 50 s after its admission if it never refreshed. This includes a client that moves between HTTP/3 and HTTP/2, where an operator grant's new request [replaces its predecessor](contract.md#same-instance-replacement). Replacing on a bearer token would let any holder of a copy end the owner's session.
 - **A route claim per session.** A gVPC's route index holds 1024 entries ([prefix conflicts](../../edge/provider-contract.md#prefix-conflicts)), which caps its concurrent token sessions near a thousand, less its other routes.
+- **A place per workload.** A provider process serves 64 sessions, connectors and workloads together. By default it admits at most 32 workloads at once, and 16 of one project. The limits count workloads, so a device that reconnects can briefly hold more than one session. A project is known by the path its audiences share. A workload refused for want of a place is answered 503 and asked to retry in 30 s.
 - **One gateway cell per Location,** when the control plane delivers the settings: each object is placed on one cluster.
 
 ## Later

@@ -169,18 +169,19 @@ func TestLoadConfigRefusesUnusableConfiguration(t *testing.T) {
 	key := newSigner(t, algEdDSA, testKID).jwk()
 	zero, overADay := int64(0), int64(24*60*60+1)
 	cases := map[string]func(*configFile){
-		"NoNetworkNamespace":    func(f *configFile) { f.Network.Namespace = "" },
-		"NoNetworkName":         func(f *configFile) { f.Network.Name = "" },
-		"NoNetworkUID":          func(f *configFile) { f.Network.UID = "" },
-		"ANegativeRevision":     func(f *configFile) { f.Revision = -1 },
-		"AnEmptyAudience":       func(f *configFile) { f.Audience = "" },
-		"AnAudienceThatIsNoURL": func(f *configFile) { f.Audiences = []string{"gateway.example"} },
-		"AnHTTPAudience":        func(f *configFile) { f.Audiences = []string{"http://gateway.example/projects/p"} },
-		"AnAudienceListedTwice": func(f *configFile) { f.Audiences = []string{testAudience} },
-		"NoRenderedAt":          func(f *configFile) { f.RenderedAt = time.Time{} },
-		"AnEmptyIssuer":         func(f *configFile) { f.Issuers[0].Issuer = "" },
-		"AnIssuerThatIsNoURL":   func(f *configFile) { f.Issuers[0].Issuer = "issuer.example" },
-		"AnHTTPIssuer":          func(f *configFile) { f.Issuers[0].Issuer = "http://issuer.example" },
+		"NoNetworkNamespace":     func(f *configFile) { f.Network.Namespace = "" },
+		"NoNetworkName":          func(f *configFile) { f.Network.Name = "" },
+		"NoNetworkUID":           func(f *configFile) { f.Network.UID = "" },
+		"ANegativeRevision":      func(f *configFile) { f.Revision = -1 },
+		"AnEmptyAudience":        func(f *configFile) { f.Audience = "" },
+		"AnAudienceThatIsNoURL":  func(f *configFile) { f.Audiences = []string{"gateway.example"} },
+		"AnHTTPAudience":         func(f *configFile) { f.Audiences = []string{"http://gateway.example/projects/p"} },
+		"AudiencesOfTwoProjects": func(f *configFile) { f.Audiences = []string{"https://second.example/projects/p"} },
+		"AnAudienceListedTwice":  func(f *configFile) { f.Audiences = []string{testAudience} },
+		"NoRenderedAt":           func(f *configFile) { f.RenderedAt = time.Time{} },
+		"AnEmptyIssuer":          func(f *configFile) { f.Issuers[0].Issuer = "" },
+		"AnIssuerThatIsNoURL":    func(f *configFile) { f.Issuers[0].Issuer = "issuer.example" },
+		"AnHTTPIssuer":           func(f *configFile) { f.Issuers[0].Issuer = "http://issuer.example" },
 		"ATokenLifetimeOverADay": func(f *configFile) {
 			f.Issuers[0].MaxTokenLifetimeSeconds = overADay
 		},

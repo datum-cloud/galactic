@@ -10,7 +10,7 @@
 // An Adapter runs in one provider pod. It registers the pod's EdgeInstance
 // and holds its lease, requests one PacketAccess EdgeAttachment per
 // EdgeService a request's grant names, and claims the EdgeRoute of each
-// connector's /96 under the service's PrefixReachability grant. It admits
+// connector's prefix under the service's PrefixReachability grant. It admits
 // a request only after an Authorizer returned a valid Grant, galactic-edge
 // programmed the attachment, the adapter opened the TUN device the
 // attachment's status names and reported Ready, and core accepted the route
