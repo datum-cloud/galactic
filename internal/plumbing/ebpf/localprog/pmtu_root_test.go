@@ -17,6 +17,8 @@ import (
 	"golang.org/x/sys/unix"
 
 	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
+	"go.datum.net/galactic/internal/plumbing/ebpf/usidmap"
+	"go.datum.net/galactic/internal/plumbing/ebpf/vipxlatmap"
 )
 
 // clientRoutes routes both clients out pub0 toward cli0, as a node's public
@@ -163,5 +165,71 @@ func TestLocalRxRoot_OversizeAnsweredFromTheVIP(t *testing.T) {
 				t.Errorf("lt_stats[rx_too_big] = %d, want %d", got, tooBig+1)
 			}
 		})
+	}
+}
+
+// TestLocalRxRoot_FabricOversizeAnsweredFromTheVIP sends a VIP packet a byte
+// too big for the guest's TAP encapsulated from another node's gateway.
+// usid_ingress translates its Packet Too Big back to the VIP and sends it out
+// the public uplink, as it would a reply, so the client hears it from the
+// address it sent to.
+func TestLocalRxRoot_FabricOversizeAnsweredFromTheVIP(t *testing.T) {
+	r := newRxRig(t)
+	r.smallTap()
+	r.fabric()
+	cli := r.clientRoutes()
+	sid := rxSID(rxNode, rxArgument, rxSlot)
+	xlat := vipxlatmap.NewVipXlatTable(usidmap.KernelTable{Map: r.usid.VipXlatTable})
+	if err := xlat.RegisterEgress(rxBlock, rxArgument, unix.IPPROTO_UDP, net.IP(rxGuest.AsSlice()), rxBackend,
+		net.IP(rxVIP6.AsSlice()), rxPort); err != nil {
+		t.Fatal(err)
+	}
+	var smac, dmac [6]byte
+	copy(smac[:], r.pub.Attrs().HardwareAddr)
+	copy(dmac[:], r.cli.Attrs().HardwareAddr)
+	pub := uint32(r.pub.Attrs().Index) //nolint:gosec // a kernel ifindex
+	if err := r.usid.PublicUplinkTable.Put(uint32(0),
+		prog.UsidPublicUplinkValue{LinkIfindex: pub, Dmac: dmac, Smac: smac}); err != nil {
+		t.Fatal(err)
+	}
+
+	before := shardStat(t, r.usid.PmtuStats, prog.PMTUStatTooBigSentInboundIPv6)
+	marker := "ptb-fabric"
+	r.sendEncapsulated(sid, rxClient6, rxVIP6, 41000, rxPort, marker+strings.Repeat(".", rxTapMTU+1-40-8-len(marker)))
+
+	f := atClient(cli, marker, time.Second)
+	if f == nil {
+		t.Fatalf("no error reached the client; pmtu_stats[inbound_vip_unsent] = %d",
+			shardStat(t, r.usid.PmtuStats, prog.PMTUStatInboundVIPUnsent))
+	}
+	if _, ok := r.arrived(marker, 200*time.Millisecond); ok {
+		t.Error("the oversized packet reached the guest")
+	}
+	ip := f[14:]
+	if ip[6] != unix.IPPROTO_ICMPV6 {
+		t.Fatalf("error's next header = %d, want ICMPv6", ip[6])
+	}
+	src, dst := netip.AddrFrom16([16]byte(ip[8:24])), netip.AddrFrom16([16]byte(ip[24:40]))
+	if src != rxVIP6 || dst != rxClient6 {
+		t.Errorf("error %v -> %v, want %v -> %v", src, dst, rxVIP6, rxClient6)
+	}
+	icmp := ip[40:]
+	if icmp[0] != 2 {
+		t.Errorf("ICMPv6 type = %d, want 2 (Packet Too Big)", icmp[0])
+	}
+	if mtu := binary.BigEndian.Uint32(icmp[4:8]); mtu != rxTapMTU {
+		t.Errorf("MTU = %d, want %d", mtu, rxTapMTU)
+	}
+	if q := netip.AddrFrom16([16]byte(icmp[8+24 : 8+40])); q != rxVIP6 {
+		t.Errorf("quoted destination = %v, want the VIP %v", q, rxVIP6)
+	}
+	if qp := binary.BigEndian.Uint16(icmp[8+40+2 : 8+40+4]); qp != rxPort {
+		t.Errorf("quoted destination port = %d, want the VIP's %d", qp, rxPort)
+	}
+	if c := csumAdd(uint32(csumAdd(0, pseudo6(src, dst, unix.IPPROTO_ICMPV6, len(icmp)))), icmp); c != 0xffff {
+		t.Errorf("ICMPv6 checksum does not verify (sum %#04x)", c)
+	}
+	if got := shardStat(t, r.usid.PmtuStats, prog.PMTUStatTooBigSentInboundIPv6); got != before+1 {
+		t.Errorf("pmtu_stats[too_big_sent_inbound_ipv6] = %d, want %d", got, before+1)
 	}
 }
