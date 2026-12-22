@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"go.miloapis.com/instrumentation/metrics"
 	"google.golang.org/grpc"
 	grpchealth "google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
@@ -139,6 +140,7 @@ func run(o *options) error {
 		return fmt.Errorf("create manager: %w", err)
 	}
 	worker.InitMetrics()
+	metrics.MustRegister(local.NewStatsCollector(o.localPinDir))
 
 	ctx, cancel := context.WithCancelCause(ctrl.SetupSignalHandler())
 	defer cancel(nil)

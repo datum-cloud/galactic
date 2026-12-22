@@ -134,6 +134,7 @@ Worker serves metrics on port 9104.
 | `galactic_worker_refusals_total{reason}`                   | Refused calls, by contract reason                                                                                   |
 | `galactic_worker_reconciles_total{outcome}`                | Reconcile passes, by outcome                                                                                        |
 | `galactic_worker_fabric_routes_skipped_total{reason}`      | Tenant routes the Fabric module did not write                                                                       |
+| `galactic_worker_local_packets_total{result}`              | Packets the Local programs handled, by `lt_stats` counter, such as the size drops `rx_too_big` and `pair_too_big`   |
 
 ### Logs
 
