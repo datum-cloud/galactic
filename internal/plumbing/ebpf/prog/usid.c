@@ -6385,9 +6385,8 @@ int usid_ingress(struct __sk_buff *skb)
 		// first lookup left the destination and the input interface as they
 		// were, since the kernel writes both only past its MTU check, but it
 		// zeroed tbid, which BPF_FIB_LOOKUP_TBID reads, and mtu_result shares
-		// tot_len's storage. A service tunnel's packet gets no error, so it
-		// is not looked up again: it is dropped and counted below.
-		if (fib_rc == BPF_FIB_LKUP_RET_FRAG_NEEDED && !service_tunnel) {
+		// tot_len's storage.
+		if (fib_rc == BPF_FIB_LKUP_RET_FRAG_NEEDED) {
 			too_big_mtu = fib_params.mtu_result;
 			fib_params.tbid = vrf_table_id;
 			fib_params.tot_len = inner_version == 6 ? sizeof(struct usid_ip6hdr) : USID_IPV4_MIN_HDR_LEN;
@@ -6495,7 +6494,18 @@ int usid_ingress(struct __sk_buff *skb)
 	// Its Ethernet header names the host side as receiver when the lookup gave
 	// that address, and is otherwise left as it is: nothing on that path
 	// reads it.
-	if (too_big_mtu && !service_tunnel) {
+	//
+	// A service tunnel's packet gets no error. It is dropped and counted here,
+	// once its lookup has found the interface, with any reverse row its
+	// authorization just installed removed again, as a policy refusal does.
+	if (too_big_mtu) {
+		if (service_tunnel) {
+			if (service_reverse_installed && service_scratch)
+				bpf_map_delete_elem(&service_reverse_table, &service_scratch->reverse);
+			count_claimed_drop(DROP_REASON_FIB_FRAG_NEEDED, vrf, vrf_key, VRF_DIRECTION_INGRESS);
+			return TC_ACT_SHOT;
+		}
+
 		__u32 target = fib_params.ifindex;
 		int have_macs = fib_rc == BPF_FIB_LKUP_RET_SUCCESS;
 		__u8 macs[12];
