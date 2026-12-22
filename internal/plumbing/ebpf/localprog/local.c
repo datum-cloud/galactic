@@ -628,20 +628,22 @@ int local_rx(struct __sk_buff *skb)
 	}
 
 	{
-		void *data = (void *) (long) skb->data;
-		void *end = (void *) (long) skb->data_end;
-		struct usid_ethhdr *eth = data;
+		// The EtherType is loaded rather than read through skb->data_end:
+		// clang otherwise keeps &skb->data_end in a register for the reads
+		// further on, and the verifier refuses a load through a ctx pointer
+		// moved off its base.
+		__be16 h_proto;
 
-		if ((void *) (eth + 1) > end) {
+		if (bpf_skb_load_bytes(skb, USID_OFFSETOF(struct usid_ethhdr, h_proto), &h_proto, sizeof(h_proto))) {
 			lt_count(LT_STAT_RX_NOT_IPV6);
 			return TC_ACT_SHOT;
 		}
 
 		// Only a GLM2 packet may be IPv4, which its translation grows.
-		__u32 v4 = glm2 && eth->h_proto == LT_HTONS(USID_ETH_P_IP);
+		__u32 v4 = glm2 && h_proto == LT_HTONS(USID_ETH_P_IP);
 		__u32 mtu;
 
-		if ((v4 || eth->h_proto == LT_HTONS(LT_ETH_P_IPV6)) &&
+		if ((v4 || h_proto == LT_HTONS(LT_ETH_P_IPV6)) &&
 		    lt_over(skb, tap, v4 ? LT_SIIT_GROWTH : 0, &mtu)) {
 			lt_count(LT_STAT_RX_TOO_BIG);
 			return lt_send_too_big(skb, v4 ? 4 : 6, v4 ? mtu - LT_SIIT_GROWTH : mtu, reply_if);

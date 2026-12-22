@@ -6383,9 +6383,12 @@ int usid_ingress(struct __sk_buff *skb)
 		// check a delivered one does and is answered with a Packet Too Big
 		// instead of being delivered (send_too_big_inbound, below). The
 		// first lookup left the destination and the input interface as they
-		// were, and mtu_result shares tot_len's storage.
+		// were, since the kernel writes both only past its MTU check, but it
+		// zeroed tbid, which BPF_FIB_LOOKUP_TBID reads, and mtu_result shares
+		// tot_len's storage.
 		if (fib_rc == BPF_FIB_LKUP_RET_FRAG_NEEDED) {
 			too_big_mtu = fib_params.mtu_result;
+			fib_params.tbid = vrf_table_id;
 			fib_params.tot_len = inner_version == 6 ? sizeof(struct usid_ip6hdr) : USID_IPV4_MIN_HDR_LEN;
 			fib_rc = bpf_fib_lookup(skb, &fib_params, sizeof(fib_params),
 						BPF_FIB_LOOKUP_DIRECT | BPF_FIB_LOOKUP_TBID);

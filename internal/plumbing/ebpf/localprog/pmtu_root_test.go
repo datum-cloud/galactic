@@ -182,7 +182,7 @@ func (r *rxRig) vipEgress() {
 	r.in(func() error {
 		if err := netlink.QdiscAdd(&netlink.GenericQdisc{QdiscAttrs: netlink.QdiscAttrs{
 			LinkIndex: r.tap.Attrs().Index, Handle: netlink.MakeHandle(0xffff, 0), Parent: netlink.HANDLE_CLSACT,
-		}, QdiscType: "clsact"}); err != nil {
+		}, QdiscType: gpClsact}); err != nil {
 			return err
 		}
 		return netlink.FilterAdd(&netlink.BpfFilter{
