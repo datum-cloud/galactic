@@ -258,12 +258,12 @@ without a restart. An invalid value, or an MTU that cannot be read, is
 logged and leaves the limits as they were. On a node that never resolved
 one, both are off. Each node publishes:
 
-| Metric                                            | Meaning                                                                                                                          |
-| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `galactic_usid_tcp_mss_clamp_limit_bytes{family}` | The MSS limit per tenant family.                                                                                                 |
-| `galactic_usid_tcp_mss_clamp_syns_total{result}`  | What the clamp did to each SYN.                                                                                                  |
-| `galactic_usid_pmtu_limit_bytes`                  | The largest packet encapsulated.                                                                                                 |
-| `galactic_usid_pmtu_packets_total{result}`        | What happened to each packet over it: `too_big_sent_ipv6` and `frag_needed_sent_ipv4` sent an error, every other result did not. |
+| Metric                                            | Meaning                                                                                                                                                                                                                      |
+| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `galactic_usid_tcp_mss_clamp_limit_bytes{family}` | The MSS limit per tenant family.                                                                                                                                                                                             |
+| `galactic_usid_tcp_mss_clamp_syns_total{result}`  | What the clamp did to each SYN.                                                                                                                                                                                              |
+| `galactic_usid_pmtu_limit_bytes`                  | The largest packet encapsulated.                                                                                                                                                                                             |
+| `galactic_usid_pmtu_packets_total{result}`        | What happened to each packet over it: `too_big_sent_ipv6` and `frag_needed_sent_ipv4` sent an error. The `*_sent_inbound_*` results count errors for packets too big for a tenant's interface. Every other result sent none. |
 
 Both limits apply only to traffic that is encapsulated. The clamp also
 covers a DSR backend's SYN-ACK leaving through the public uplink.

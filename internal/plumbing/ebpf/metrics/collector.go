@@ -205,8 +205,10 @@ var (
 	)
 	pmtuDesc = prometheus.NewDesc(
 		prometheus.BuildFQName(namespace, "pmtu", "packets_total"),
-		"Tenant packets too big to cross the fabric once encapsulated, by what usid_egress did with them "+
-			"(pmtu_stats map). too_big_sent_ipv6 and frag_needed_sent_ipv4 sent the tenant an ICMP error; "+
+		"Packets too big to cross the fabric once encapsulated, or for the tenant interface they were "+
+			"delivered to, by what the datapath did with them (pmtu_stats map). too_big_sent_ipv6 and "+
+			"frag_needed_sent_ipv4 sent a tenant an ICMP error about its own packet; too_big_sent_inbound_ipv6 "+
+			"and frag_needed_sent_inbound_ipv4 sent one to the sender of a packet too big for a tenant; "+
 			"every other result dropped the packet without one.",
 		[]string{labelResult}, nil,
 	)
