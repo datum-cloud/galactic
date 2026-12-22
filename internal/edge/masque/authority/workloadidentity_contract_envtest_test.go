@@ -130,7 +130,7 @@ func TestWorkloadIdentityContract(t *testing.T) {
 	})
 	pooled := netip.MustParsePrefix(wiPoolPrefix)
 	if g.VPCUID != string(f.vpc.UID) || g.Service.Name != PoolName(string(f.vpc.UID)) || g.Revision != 1 ||
-		!pooled.Contains(g.Prefix.Addr()) || g.Prefix.Bits() != 96 ||
+		!pooled.Contains(g.Prefix.Addr()) || g.Prefix.Bits() != 112 ||
 		len(g.Routes) != 1 || g.Routes[0] != netip.MustParsePrefix(contractRoute) {
 		t.Fatalf("grant %+v", g)
 	}

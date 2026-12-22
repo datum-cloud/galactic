@@ -32,8 +32,8 @@ const (
 	testAudience  = "https://gateway.example/projects/project-1"
 	testRoute     = "fd20:a1b:2c3d::/48"
 	testOther     = "fd20:a1b:2c3d:10::/64"
-	// testPool holds four /96s.
-	testPool = "fd0d:1:0:1::/94"
+	// testPool holds four /112s.
+	testPool = "fd0d:1:0:1::/110"
 	// testLifetime is both the issuer's maximum and the tokens' lifetime.
 	testLifetime = 2 * time.Hour
 	// The refusal reasons the tests check by name.

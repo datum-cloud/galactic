@@ -63,7 +63,7 @@ func ConfigMapName(vpcUID string) string {
 //     LabelKey=LabelConfig and named ConfigMapName(its VPC's UID), whose
 //     ConfigKey holds what LoadConfig reads;
 //   - its pool: an EdgeService labelled LabelKey=LabelPool that grants this
-//     provider one prefix in the VPC, from which sessions take their /96s,
+//     provider one prefix in the VPC, from which sessions take their /112s,
 //     once core admits it. The first pool seen for a VPC holds it; another
 //     is refused.
 //

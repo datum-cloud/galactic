@@ -15,17 +15,17 @@ import (
 
 const (
 	// sessionBits is the length of each session's prefix.
-	sessionBits = 96
-	// maxScan bounds how many /96s one take examines, so a nearly full pool
+	sessionBits = 112
+	// maxScan bounds how many /112s one take examines, so a nearly full pool
 	// fails fast instead of scanning every prefix.
 	maxScan = 1 << 16
 )
 
-// errPoolExhausted is returned when every /96 in a pool is in use or in
+// errPoolExhausted is returned when every /112 in a pool is in use or in
 // quarantine.
-var errPoolExhausted = errors.New("the network's pool has no free /96")
+var errPoolExhausted = errors.New("the network's pool has no free /112")
 
-// pool hands out the /96s of one prefix, one per session. A returned /96
+// pool hands out the /112s of one prefix, one per session. A returned /112
 // waits out a quarantine before it is handed out again, so traffic still in
 // flight for an ended session never reaches its successor. Addresses carry
 // no identity. The caller serializes access.
@@ -52,8 +52,8 @@ func newPool(base netip.Prefix, quarantine time.Duration) (*pool, error) {
 	return &pool{
 		base: base,
 		size: size,
-		// Each pool starts at a random /96, so provider pods taking from one
-		// pool rarely pick the same /96s; core accepts one claim for each.
+		// Each pool starts at a random /112, so provider pods taking from one
+		// pool rarely pick the same /112s; core accepts one claim for each.
 		next:       randomIndex(size),
 		quarantine: quarantine,
 		inUse:      make(map[netip.Prefix]struct{}),
@@ -61,7 +61,7 @@ func newPool(base netip.Prefix, quarantine time.Duration) (*pool, error) {
 	}, nil
 }
 
-// take returns a free /96.
+// take returns a free /112.
 func (p *pool) take(now time.Time) (netip.Prefix, error) {
 	for range min(p.size, maxScan) {
 		candidate := p.nth(p.next)
@@ -81,7 +81,7 @@ func (p *pool) take(now time.Time) (netip.Prefix, error) {
 	return netip.Prefix{}, errPoolExhausted
 }
 
-// give returns a /96 that a session used, into quarantine. A /96 from an
+// give returns a /112 that a session used, into quarantine. A /112 from an
 // earlier pool of the network is dropped.
 func (p *pool) give(prefix netip.Prefix, now time.Time) {
 	delete(p.inUse, prefix)
@@ -90,7 +90,7 @@ func (p *pool) give(prefix netip.Prefix, now time.Time) {
 	}
 }
 
-// prune forgets the /96s whose quarantine has ended by now, so the record
+// prune forgets the /112s whose quarantine has ended by now, so the record
 // holds only about one quarantine's worth of ended sessions.
 func (p *pool) prune(now time.Time) {
 	for prefix, until := range p.held {
@@ -100,7 +100,7 @@ func (p *pool) prune(now time.Time) {
 	}
 }
 
-// adopt takes over the /96s of an earlier pool that fall in this one, still
+// adopt takes over the /112s of an earlier pool that fall in this one, still
 // in use or in quarantine, so that none is handed out twice.
 func (p *pool) adopt(earlier *pool) {
 	for prefix := range earlier.inUse {
@@ -115,7 +115,7 @@ func (p *pool) adopt(earlier *pool) {
 	}
 }
 
-// idle reports whether none of the pool's /96s is in use or still in
+// idle reports whether none of the pool's /112s is in use or still in
 // quarantine at now, so that forgetting the pool hands out nothing twice.
 func (p *pool) idle(now time.Time) bool {
 	if len(p.inUse) > 0 {
@@ -129,17 +129,17 @@ func (p *pool) idle(now time.Time) bool {
 	return true
 }
 
-// release returns a /96 that no session used, for immediate reuse.
+// release returns a /112 that no session used, for immediate reuse.
 func (p *pool) release(prefix netip.Prefix) {
 	delete(p.inUse, prefix)
 }
 
-// nth returns the pool's i-th /96.
+// nth returns the pool's i-th /112.
 func (p *pool) nth(i uint64) netip.Prefix {
 	a := p.base.Addr().As16()
 	hi, lo := binary.BigEndian.Uint64(a[:8]), binary.BigEndian.Uint64(a[8:])
-	// Each /96 spans 2^32 addresses, so the offset is i << 32, as 128 bits.
-	addLo, addHi := i<<32, i>>32
+	// The offset is i << (128 - sessionBits), as 128 bits.
+	addLo, addHi := i<<(128-sessionBits), i>>(sessionBits-64)
 	sum := lo + addLo
 	if sum < lo {
 		hi++

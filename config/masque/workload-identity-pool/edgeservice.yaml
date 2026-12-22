@@ -1,4 +1,4 @@
-# One network's pool: masque grants each workload identity session a /96
+# One network's pool: masque grants each workload identity session a /112
 # from spec.prefixes, and its pods' attachments take their addresses from
 # spec.clientPool. Every value marked here is a placeholder an overlay
 # replaces before the first apply (kustomization.yaml).

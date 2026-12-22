@@ -5,7 +5,7 @@
 // Package tokenauth admits MASQUE requests by a workload's own identity
 // token. Its Authorizer checks the token with the workloadidentity package,
 // against the configuration of the network the request selects. It takes a
-// /96 for the session from that network's pool, and keeps the session's grant
+// /112 for the session from that network's pool, and keeps the session's grant
 // current while the token's issuer and rules stay in the configuration.
 //
 // Nothing is registered per workload: the grant names a session, and its
@@ -42,7 +42,7 @@ import (
 // issues, so that a router can tell its grants from the grant authority's.
 const AuthorizationPrefix = "workload-identity-"
 
-// DefaultQuarantine is how long a /96 waits after its session ends before it
+// DefaultQuarantine is how long a /112 waits after its session ends before it
 // is handed out again, when Options sets none.
 const DefaultQuarantine = time.Minute
 
@@ -59,7 +59,7 @@ const DefaultPrepare = 35 * time.Second
 const maxPrincipalBytes = 256
 
 // Network is one network that admits workloads by their identity: its VPC,
-// and the pool its sessions' /96s come from.
+// and the pool its sessions' /112s come from.
 type Network struct {
 	// VPC is the network's selector, "namespace/name", as requests name it.
 	VPC string
@@ -67,7 +67,7 @@ type Network struct {
 	VPCUID, VPCID string
 	// Service is the EdgeService that grants the pool.
 	Service masque.ServiceRef
-	// Pool is the IPv6 prefix that the sessions' /96s are taken from.
+	// Pool is the IPv6 prefix that the sessions' /112s are taken from.
 	Pool netip.Prefix
 	// ValidUntil, when set, is the EdgeService's validUntil: no session is
 	// admitted once the pool has lapsed, and no grant lasts past it.
@@ -86,7 +86,7 @@ type Options struct {
 	// timing.Params.MaxSkew; a cell that sets another maximum sets it too.
 	MaxSkew time.Duration
 	// IdleAfter is how long a session may go without a Refresh before it is
-	// treated as ended: its /96 goes into quarantine, and a bearer token's ID
+	// treated as ended: its /112 goes into quarantine, and a bearer token's ID
 	// is released, so the token can join again. The adapter refreshes each
 	// request every timing.RenewInterval, and retires a grant its retire grace
 	// after the grant's request ends, so this ends a session whose retirement
@@ -96,7 +96,7 @@ type Options struct {
 	// Prepare is how long the adapter may take between authorizing a request
 	// and first refreshing its grant: a session not yet refreshed is treated
 	// as ended only after Prepare plus IdleAfter, so one still being prepared
-	// keeps its /96 and token ID. It defaults to DefaultPrepare.
+	// keeps its /112 and token ID. It defaults to DefaultPrepare.
 	Prepare time.Duration
 	// MaxSpentTokenIDs bounds the record of spent token IDs. It defaults to
 	// workloadidentity.DefaultMaxSpentTokenIDs.
@@ -129,7 +129,7 @@ type Authorizer struct {
 	mu       sync.Mutex
 	networks map[string]*network
 	sessions map[string]*session
-	// removed keeps a removed network's pool while any of its /96s is still in
+	// removed keeps a removed network's pool while any of its /112s is still in
 	// quarantine, for SetNetwork to adopt if the network is added again.
 	removed   map[string]*pool
 	lastSweep time.Time
@@ -239,8 +239,8 @@ func New(networks []Network, opts Options) (*Authorizer, error) {
 }
 
 // SetNetwork adds a network, or updates one already added. A network whose
-// pool prefix changes gets a new pool: its sessions keep their /96s until
-// they end, and those /96s are not handed out again. A VPC re-created under
+// pool prefix changes gets a new pool: its sessions keep their /112s until
+// they end, and those /112s are not handed out again. A VPC re-created under
 // the same name, with another UID, is another network: the earlier one is
 // removed, with its configuration and sessions, and the new one admits
 // nothing until SetConfig gives it its own configuration.
@@ -294,8 +294,8 @@ func (a *Authorizer) RemoveNetwork(vpc string) {
 // sessions. The caller holds a.mu.
 func (a *Authorizer) removeNetwork(vpc string, n *network, now time.Time) {
 	delete(a.networks, vpc)
-	// The network's /96s wait out a quarantine in case it is added again, so
-	// a session still ending never shares its /96 with a new one.
+	// The network's /112s wait out a quarantine in case it is added again, so
+	// a session still ending never shares its /112 with a new one.
 	for authorization, s := range a.sessions {
 		if s.vpc == vpc {
 			delete(a.sessions, authorization)
@@ -406,7 +406,7 @@ func Owns(g masque.Grant) bool {
 }
 
 // Authorize checks credential, a workload identity token, against the
-// configuration of the network vpc names, and issues a grant for a /96 from
+// configuration of the network vpc names, and issues a grant for a /112 from
 // its pool. The grant names the managed endpoint the request came through,
 // if any, as the adapter requires. The token's ID is spent last, once the
 // grant is certain.
@@ -493,7 +493,7 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 	a.sweep(now)
 	prefix, err := n.pool.take(now)
 	if err != nil {
-		return masque.Grant{}, retryable(fmt.Errorf("take a /96 for VPC %q: %w", vpc, err))
+		return masque.Grant{}, retryable(fmt.Errorf("take a /112 for VPC %q: %w", vpc, err))
 	}
 	// A device credential's token ID is never spent: its proof binds each
 	// use to the connection.
@@ -615,10 +615,10 @@ func (a *Authorizer) recheck(s *session, g masque.Grant, now time.Time) (*networ
 }
 
 // sweep retires the sessions whose deadline has passed, or that haven't been
-// refreshed for idleAfter, and puts their /96s into quarantine. The MASQUE
+// refreshed for idleAfter, and puts their /112s into quarantine. The MASQUE
 // adapter stops forwarding at a grant's deadline, and retires a grant its
 // retire grace after the grant's request ends, unless its provider stops
-// first or the retirement keeps failing, so this returns the /96s and token
+// first or the retirement keeps failing, so this returns the /112s and token
 // IDs of the grants it never retires.
 // It also forgets each removed network's pool once nothing in it is still in
 // quarantine. It runs at most once a second. The caller holds a.mu.
@@ -646,7 +646,7 @@ func (a *Authorizer) sweep(now time.Time) {
 	}
 }
 
-// Retire ends g's session and returns its /96 to the pool's quarantine. It
+// Retire ends g's session and returns its /112 to the pool's quarantine. It
 // is idempotent.
 func (a *Authorizer) Retire(_ context.Context, g masque.Grant) error {
 	now := a.now()
@@ -665,7 +665,7 @@ func (a *Authorizer) Release(ctx context.Context, g masque.Grant) error {
 	return a.Retire(ctx, g)
 }
 
-// retire ends session s, which authorization names, and puts its /96 into
+// retire ends session s, which authorization names, and puts its /112 into
 // its network's quarantine. The caller holds a.mu.
 func (a *Authorizer) retire(authorization string, s *session, now time.Time) {
 	delete(a.sessions, authorization)

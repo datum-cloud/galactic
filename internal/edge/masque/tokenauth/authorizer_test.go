@@ -34,7 +34,7 @@ func TestNewRefusesUnusableNetworks(t *testing.T) {
 		"NoVPCUID":       func(n *Network) { n.VPCUID = "" },
 		"NoServiceUID":   func(n *Network) { n.Service.UID = "" },
 		"AnIPv4Pool":     func(n *Network) { n.Pool = netip.MustParsePrefix("10.0.0.0/8") },
-		"APoolPastA96":   func(n *Network) { n.Pool = netip.MustParsePrefix("fd0d:1::/97") },
+		"APoolTooSmall":  func(n *Network) { n.Pool = netip.MustParsePrefix("fd0d:1::/113") },
 		"AnUnmaskedPool": func(n *Network) { n.Pool = netip.MustParsePrefix("fd0d:1::1/64") },
 		"AnInvalidPool":  func(n *Network) { n.Pool = netip.Prefix{} },
 	}
@@ -68,8 +68,8 @@ func TestAuthorizeIssuesAGrant(t *testing.T) {
 		t.Errorf("VPC %q, %q, %q", g.VPC, g.VPCUID, g.VPCID)
 	case g.Service != testNetwork().Service:
 		t.Errorf("service %+v", g.Service)
-	case g.Prefix.Bits() != 96 || g.Prefix != g.Prefix.Masked() || !pool.Contains(g.Prefix.Addr()):
-		t.Errorf("prefix %s, want a /96 in %s", g.Prefix, pool)
+	case g.Prefix.Bits() != 112 || g.Prefix != g.Prefix.Masked() || !pool.Contains(g.Prefix.Addr()):
+		t.Errorf("prefix %s, want a /112 in %s", g.Prefix, pool)
 	case !reflect.DeepEqual(g.Routes, []netip.Prefix{netip.MustParsePrefix(testRoute)}):
 		t.Errorf("routes %v", g.Routes)
 	case !g.NotAfter.Equal(testNow.Add(testLifetime)):
@@ -253,7 +253,7 @@ func TestRetireQuarantinesThePrefix(t *testing.T) {
 		t.Fatalf("Refresh of a retired grant: %v, want unauthenticated", err)
 	}
 	if _, err := f.a.Authorize(hostContext(), f.token("f"), testVPC); err == nil {
-		t.Fatal("Authorize reused a /96 still in quarantine")
+		t.Fatal("Authorize reused a /112 still in quarantine")
 	}
 	f.now = f.now.Add(DefaultQuarantine + time.Second)
 	g, err := f.a.Authorize(hostContext(), f.token("g"), testVPC)
@@ -299,9 +299,9 @@ func TestNetworksComeAndGo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Authorize: %v", err)
 	}
-	// A new pool prefix keeps the /96s still in use.
+	// A new pool prefix keeps the /112s still in use.
 	moved := testNetwork()
-	moved.Pool = netip.MustParsePrefix("fd0d:1:0:1::/93")
+	moved.Pool = netip.MustParsePrefix("fd0d:1:0:1::/109")
 	if err := f.a.SetNetwork(moved); err != nil {
 		t.Fatalf("SetNetwork: %v", err)
 	}
@@ -359,7 +359,7 @@ func TestARemovedNetworksSessionsNeverReachItsNextIncarnation(t *testing.T) {
 	_, inUse := f.a.networks[testVPC].pool.inUse[fresh.Prefix]
 	f.a.mu.Unlock()
 	if !inUse {
-		t.Fatal("the earlier session's Retire freed the new session's /96")
+		t.Fatal("the earlier session's Retire freed the new session's /112")
 	}
 }
 
@@ -550,7 +550,7 @@ func TestRemovingANetworkReleasesItsTokenIDs(t *testing.T) {
 	}
 }
 
-// TestQuarantineIsForgottenOnceItEnds checks that ended sessions' /96s don't
+// TestQuarantineIsForgottenOnceItEnds checks that ended sessions' /112s don't
 // pile up in a live network's quarantine.
 func TestQuarantineIsForgottenOnceItEnds(t *testing.T) {
 	f := newFixture(t)
@@ -569,7 +569,7 @@ func TestQuarantineIsForgottenOnceItEnds(t *testing.T) {
 		return len(f.a.networks[testVPC].pool.held)
 	}
 	if n := held(); n != 4 {
-		t.Fatalf("%d /96s in quarantine, want 4", n)
+		t.Fatalf("%d /112s in quarantine, want 4", n)
 	}
 	f.now = f.now.Add(DefaultQuarantine + time.Second)
 	f.setConfig(f.now, true, testRoute)
@@ -577,7 +577,7 @@ func TestQuarantineIsForgottenOnceItEnds(t *testing.T) {
 		t.Fatalf("Authorize after the quarantine: %v", err)
 	}
 	if n := held(); n != 0 {
-		t.Fatalf("%d /96s still held after their quarantine, want 0", n)
+		t.Fatalf("%d /112s still held after their quarantine, want 0", n)
 	}
 }
 
@@ -627,7 +627,7 @@ func TestExpiredSessionsAreSweptIntoQuarantine(t *testing.T) {
 	f.now = f.now.Add(testLifetime + time.Second)
 	f.setConfig(f.now, true, testRoute)
 	if _, err := f.a.Authorize(hostContext(), f.token("e"), testVPC); err == nil {
-		t.Fatal("Authorize reused a swept /96 before its quarantine ended")
+		t.Fatal("Authorize reused a swept /112 before its quarantine ended")
 	}
 	f.a.mu.Lock()
 	left := len(f.a.sessions)
@@ -659,7 +659,7 @@ func TestARefusedRefreshRetiresItsSession(t *testing.T) {
 		}
 		grants = append(grants, g)
 	}
-	// The pool is full. A refused Refresh frees its /96 into quarantine, with
+	// The pool is full. A refused Refresh frees its /112 into quarantine, with
 	// no Retire.
 	f.setConfig(f.now, true, testRoute, testOther)
 	if _, err := f.a.Refresh(hostContext(), grants[0]); !errors.Is(err, connectip.ErrForbidden) {
@@ -670,7 +670,7 @@ func TestARefusedRefreshRetiresItsSession(t *testing.T) {
 	_, held := f.a.networks[testVPC].pool.held[grants[0].Prefix]
 	f.a.mu.Unlock()
 	if recorded || !held {
-		t.Fatalf("after the refusal: session recorded %v, /96 in quarantine %v", recorded, held)
+		t.Fatalf("after the refusal: session recorded %v, /112 in quarantine %v", recorded, held)
 	}
 	f.now = f.now.Add(DefaultQuarantine + time.Second)
 	g, err := f.a.Authorize(hostContext(), f.token("e"), testVPC)
