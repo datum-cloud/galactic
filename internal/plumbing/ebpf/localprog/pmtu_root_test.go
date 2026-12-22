@@ -177,6 +177,24 @@ func TestLocalRxRoot_FabricOversizeAnsweredFromTheVIP(t *testing.T) {
 	r := newRxRig(t)
 	r.smallTap()
 	r.fabric()
+	// usid_egress on the TAP's host side, as galactic-cni attaches it, which
+	// translates the error usid_ingress injects there.
+	if err := r.usid.IfindexVrfTable.Put(r.tapIndex(),
+		prog.UsidIfindexVrfValue{Block: rxBlock, Argument: rxArgument}); err != nil {
+		t.Fatal(err)
+	}
+	r.in(func() error {
+		if err := netlink.QdiscAdd(&netlink.GenericQdisc{QdiscAttrs: netlink.QdiscAttrs{
+			LinkIndex: r.tap.Attrs().Index, Handle: netlink.MakeHandle(0xffff, 0), Parent: netlink.HANDLE_CLSACT,
+		}, QdiscType: "clsact"}); err != nil {
+			return err
+		}
+		return netlink.FilterAdd(&netlink.BpfFilter{
+			FilterAttrs: netlink.FilterAttrs{LinkIndex: r.tap.Attrs().Index, Parent: netlink.HANDLE_MIN_INGRESS,
+				Priority: 1, Protocol: unix.ETH_P_ALL},
+			Fd: r.usid.UsidEgress.FD(), Name: "usid-egress", DirectAction: true,
+		})
+	})
 	cli := r.clientRoutes()
 	sid := rxSID(rxNode, rxArgument, rxSlot)
 	xlat := vipxlatmap.NewVipXlatTable(usidmap.KernelTable{Map: r.usid.VipXlatTable})
@@ -199,8 +217,8 @@ func TestLocalRxRoot_FabricOversizeAnsweredFromTheVIP(t *testing.T) {
 
 	f := atClient(cli, marker, time.Second)
 	if f == nil {
-		t.Fatalf("no error reached the client; pmtu_stats[inbound_vip_unsent] = %d",
-			shardStat(t, r.usid.PmtuStats, prog.PMTUStatInboundVIPUnsent))
+		t.Fatalf("no error reached the client; pmtu_stats[too_big_sent_inbound_ipv6] = %d",
+			shardStat(t, r.usid.PmtuStats, prog.PMTUStatTooBigSentInboundIPv6))
 	}
 	if _, ok := r.arrived(marker, 200*time.Millisecond); ok {
 		t.Error("the oversized packet reached the guest")

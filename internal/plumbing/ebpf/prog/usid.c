@@ -2344,9 +2344,6 @@ enum pmtu_stat {
 	// An ICMPv4 Fragmentation Needed was sent to the sender of an IPv4 packet
 	// too big for the tenant interface it was for.
 	PMTU_STAT_FRAG_NEEDED_SENT_INBOUND_IPV4 = 8,
-	// An error about a VIP flow could not be translated back to the VIP, or
-	// this node's public uplink is not configured yet, so it was not sent.
-	PMTU_STAT_INBOUND_VIP_UNSENT = 9,
 	__PMTU_STAT_COUNT,
 };
 
@@ -4532,9 +4529,33 @@ static USID_ALWAYS_INLINE int pmtu_refuse(struct __sk_buff *skb, __u32 ip_versio
 // packet whose transport header follows extension headers, since the spot is
 // then further in. Either could reach the tenant with a corrupted error through
 // a device without checksum offload.
+// pmtu_scratch holds pmtu_build's buffers, off the stack: usid_ingress calls
+// send_too_big_inbound with a large frame of its own, and the two together
+// must fit the verifier's 512-byte limit.
+struct pmtu_scratch {
+	__u16 msg[USID_PMTU_MSG_WORDS];
+	__u16 words[10];
+	__u32 src[5];
+	__u8 macs[12];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct pmtu_scratch);
+} pmtu_scratch SEC(".maps");
+
 static USID_ALWAYS_INLINE int pmtu_build(struct __sk_buff *skb, __u32 ip_version, __u32 l4_off, __u8 proto,
 					 __u32 mtu, __u32 *src, int from_dst, __u64 vrf_key, int npt_mode)
 {
+	__u32 zero = 0;
+	struct pmtu_scratch *sc = bpf_map_lookup_elem(&pmtu_scratch, &zero);
+
+	if (!sc) {
+		count_pmtu_stat(PMTU_STAT_BUILD_FAILED);
+		return PMTU_DROPPED;
+	}
 	if (!take_pmtu_token()) {
 		count_pmtu_stat(PMTU_STAT_RATE_LIMITED);
 		return PMTU_DROPPED;
@@ -4542,11 +4563,11 @@ static USID_ALWAYS_INLINE int pmtu_build(struct __sk_buff *skb, __u32 ip_version
 
 	// Everything needed from the original packet is read before it is resized:
 	// its two MAC addresses, and the quote.
-	__u8 macs[12];
-	__u16 msg[USID_PMTU_MSG_WORDS] __attribute__((aligned(4)));
+	__u8 *macs = sc->macs;
+	__u16 *msg = sc->msg;
 
-	__builtin_memset(msg, 0, sizeof(msg));
-	if (bpf_skb_load_bytes(skb, 0, macs, sizeof(macs)) ||
+	__builtin_memset(sc->msg, 0, sizeof(sc->msg));
+	if (bpf_skb_load_bytes(skb, 0, macs, sizeof(sc->macs)) ||
 	    bpf_skb_load_bytes(skb, USID_L3_OFFSET, &msg[4], USID_PMTU_QUOTE_LEN)) {
 		count_pmtu_stat(PMTU_STAT_BUILD_FAILED);
 		return PMTU_DROPPED;
@@ -4676,9 +4697,9 @@ static USID_ALWAYS_INLINE int pmtu_build(struct __sk_buff *skb, __u32 ip_version
 
 		// Summed from a stack copy, since the header in the packet is only
 		// 2-byte aligned.
-		__u16 words[10] __attribute__((aligned(4)));
+		__u16 *words = sc->words;
 
-		__builtin_memcpy(words, ip4, sizeof(words));
+		__builtin_memcpy(words, ip4, sizeof(sc->words));
 		ip4->check = (__u16) ~csum_fold16(sum_words(words, 10));
 		__builtin_memcpy(icmp, msg, USID_PMTU_MSG_LEN);
 	}
@@ -4799,9 +4820,16 @@ __attribute__((noinline)) int send_too_big_inbound(struct __sk_buff *skb, __u32 
 	if (pmtu_refuse(skb, ip_version, l4_off, proto, frag_off))
 		return PMTU_DROPPED;
 
-	__u32 src[5] = {};
+	// pmtu_build writes the source, the packet's destination, here.
+	__u32 zero = 0;
+	struct pmtu_scratch *sc = bpf_map_lookup_elem(&pmtu_scratch, &zero);
 
-	if (pmtu_build(skb, ip_version, l4_off, proto, mtu, src, 1, vrf_key,
+	if (!sc) {
+		count_pmtu_stat(PMTU_STAT_BUILD_FAILED);
+		return PMTU_DROPPED;
+	}
+	__builtin_memset(sc->src, 0, sizeof(sc->src));
+	if (pmtu_build(skb, ip_version, l4_off, proto, mtu, sc->src, 1, vrf_key,
 		       npt_applied ? PMTU_NPT_DST_TO_PUBLIC : PMTU_NPT_NONE))
 		return PMTU_DROPPED;
 	return PMTU_SENT;
@@ -4974,9 +5002,9 @@ static USID_ALWAYS_INLINE int icmp6_err_to_icmp4(const __u8 *in, __u8 *out)
 // one of its VIP flows into the error the flow's client expects from the VIP,
 // for the packet at USID_L3_OFFSET from listener host link ifindex. The caller
 // sends it out the public uplink as it does a VIP reply. An ifindex of 0 is
-// usid_ingress's Packet Too Big about a VIP flow's packet, which it has just
-// translated to the backend through a row of its own, so no link's address
-// is checked.
+// any other tenant link, a VIP's backend: it has no listener address to
+// check, so the error must come from the address the quoted packet was sent
+// to, which is the backend's own.
 //
 // The error is matched through the packet it quotes, which is the client's
 // packet as the listener received it: from the client to the link's own
@@ -5045,6 +5073,8 @@ __attribute__((noinline)) int listener_icmp_error(struct __sk_buff *skb, __u64 b
 
 		if (!link || !usid_addr_eq(f->q6.daddr, link->addr))
 			return USID_LISTENER_ICMP_DROP;
+	} else if (!usid_addr_eq(f->q6.daddr, f->ip6.saddr)) {
+		return USID_LISTENER_ICMP_DROP;
 	}
 
 	__be16 qdport;
@@ -5827,8 +5857,6 @@ static USID_NOINLINE int service_ingress_authorize(struct __sk_buff *skb, __be16
 	return 0;
 }
 
-static USID_ALWAYS_INLINE struct public_uplink_value *public_uplink_lookup(struct __sk_buff *skb);
-
 SEC("tc")
 int usid_ingress(struct __sk_buff *skb)
 {
@@ -6142,11 +6170,8 @@ int usid_ingress(struct __sk_buff *skb)
 	// the IPv6 VIP lookup nor NPTv6 below: its destination is already the
 	// backend's real address.
 	__u8 siit = 0;
-	// What a Packet Too Big about this packet needs, should it be too big for
-	// the tenant interface it is for: whether it reached the tenant through a
-	// VIP, so the error must leave from the VIP, and whether NPTv6 rewrote its
-	// destination, so the error's quote must show the public address again.
-	__u8 too_big_vip = 0;
+	// Whether NPTv6 rewrote this packet's destination, so a Packet Too Big
+	// about it must quote the public address again.
 	__u8 npt_applied = 0;
 
 	if (inner_version == 4 && !service_tunnel && backend_slot != 0) {
@@ -6234,7 +6259,6 @@ int usid_ingress(struct __sk_buff *skb)
 
 				if (vv) {
 					vip_hit = 1;
-					too_big_vip = 1;
 					// USID_L3_OFFSET, not a runtime pointer
 					// subtraction -- see its own comment for why.
 					__u32 csum_off = USID_L3_OFFSET + (inner6->nexthdr == USID_IPPROTO_TCP
@@ -6459,14 +6483,12 @@ int usid_ingress(struct __sk_buff *skb)
 	// a Fragmentation Needed for IPv4 with DF, carrying the interface's MTU,
 	// from the packet's own destination to its sender.
 	//
-	// An error about a VIP flow must come from the VIP, quoting the packet the
-	// client sent it, or the client cannot match it to its socket. It is
-	// translated back as an Edge public listener's error is
-	// (listener_icmp_error) and leaves through the public uplink as a VIP
-	// reply does. Any other error enters the tenant interface's host side as
-	// though the tenant had sent it, so usid_egress routes it back to the
-	// sender and encapsulates it as it would the tenant's own traffic. Its
-	// Ethernet header names the host side as receiver when the lookup gave
+	// The error enters the tenant interface's host side as though the tenant
+	// had sent it, so usid_egress sends it back as it would the tenant's own
+	// traffic. An error about a VIP flow is translated there to come from the
+	// VIP, quoting the packet the client sent it, and leaves through the
+	// public uplink; any other is routed and encapsulated toward the sender.
+	// Its Ethernet header names the host side as receiver when the lookup gave
 	// that address, and is otherwise left as it is: nothing on that path
 	// reads it.
 	if (too_big_mtu && !service_tunnel) {
@@ -6485,38 +6507,6 @@ int usid_ingress(struct __sk_buff *skb)
 		new_eth = data;
 		if ((void *) (new_eth + 1) > data_end)
 			return TC_ACT_SHOT;
-
-		if (siit || too_big_vip) {
-			if (listener_icmp_error(skb, block, argument, 0) != USID_LISTENER_ICMP_SENT) {
-				count_pmtu_stat(PMTU_STAT_INBOUND_VIP_UNSENT);
-				return TC_ACT_SHOT;
-			}
-			data = (void *) (long) skb->data;
-			data_end = (void *) (long) skb->data_end;
-			new_eth = data;
-			if ((void *) (new_eth + 1) > data_end)
-				return TC_ACT_SHOT;
-
-			struct public_uplink_value *pu = public_uplink_lookup(skb);
-
-			if (!pu || pu->link_ifindex == 0) {
-				count_pmtu_stat(PMTU_STAT_INBOUND_VIP_UNSENT);
-				return TC_ACT_SHOT;
-			}
-			__builtin_memcpy(new_eth->h_dest, pu->dmac, sizeof(new_eth->h_dest));
-			__builtin_memcpy(new_eth->h_source, pu->smac, sizeof(new_eth->h_source));
-
-			// An IPv4 VIP's error is ICMPv4 by now.
-			int v4 = new_eth->h_proto == __builtin_bswap16(USID_ETH_P_IP);
-
-			if (bpf_redirect(pu->link_ifindex, 0) != TC_ACT_REDIRECT) {
-				count_pmtu_stat(PMTU_STAT_INBOUND_VIP_UNSENT);
-				return TC_ACT_SHOT;
-			}
-			count_pmtu_stat(v4 ? PMTU_STAT_FRAG_NEEDED_SENT_INBOUND_IPV4 : PMTU_STAT_TOO_BIG_SENT_INBOUND_IPV6);
-			return TC_ACT_REDIRECT;
-		}
-
 		if (have_macs) {
 			__builtin_memcpy(new_eth->h_dest, macs, 6);
 			__builtin_memcpy(new_eth->h_source, &macs[6], 6);
@@ -8179,6 +8169,42 @@ int usid_egress(struct __sk_buff *skb)
 			}
 			count_claimed_drop(DROP_REASON_LISTENER_UNMATCHED_EGRESS, vrf, vrf_key, VRF_DIRECTION_EGRESS);
 			return TC_ACT_SHOT;
+		}
+
+		// An ICMPv6 error a backend sends about one of its VIP flows leaves
+		// from the VIP too, as a listener's does, or the client could not
+		// match it to its socket. That includes the Packet Too Big
+		// usid_ingress builds for a VIP flow's packet too big for this
+		// interface, which it injects here as though the backend had sent
+		// it. Any other error goes on unchanged.
+		if (ip6->nexthdr == USID_IPPROTO_ICMPV6) {
+			__u8 *icmp_type = (void *) (ip6 + 1);
+
+			if ((void *) (icmp_type + 1) <= data_end && *icmp_type >= USID_ICMPV6_DEST_UNREACH &&
+			    *icmp_type <= USID_ICMPV6_PARAM_PROBLEM) {
+				int icmp_rc = listener_icmp_error(skb, iv->block, iv->argument, 0);
+
+				if (icmp_rc == USID_LISTENER_ICMP_SENT) {
+					long sent = listener_public_send(skb, vrf_key);
+
+					if (sent >= 0)
+						return sent;
+					count_claimed_drop(DROP_REASON_VIP_XLAT_FAILED, vrf, vrf_key, VRF_DIRECTION_EGRESS);
+					return TC_ACT_SHOT;
+				} else if (icmp_rc == USID_LISTENER_ICMP_TTL_EXCEEDED) {
+					count_claimed_drop(DROP_REASON_VIP_TTL_EXCEEDED, vrf, vrf_key, VRF_DIRECTION_EGRESS);
+					return TC_ACT_SHOT;
+				} else if (icmp_rc == USID_LISTENER_ICMP_FAILED) {
+					count_claimed_drop(DROP_REASON_VIP_XLAT_FAILED, vrf, vrf_key, VRF_DIRECTION_EGRESS);
+					return TC_ACT_SHOT;
+				}
+				data = (void *) (long) skb->data;
+				data_end = (void *) (long) skb->data_end;
+				eth = data;
+				ip6 = (void *) (eth + 1);
+				if ((void *) (ip6 + 1) > data_end)
+					return TC_ACT_SHOT;
+			}
 		}
 
 		if (npt && !vip_hit)

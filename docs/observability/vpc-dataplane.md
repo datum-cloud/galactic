@@ -173,8 +173,7 @@ max by (node, block) (galactic_usid_block_argument_utilization_ratio) > 0.8
   error back:** `too_big_sent_inbound_ipv6`,
   `frag_needed_sent_inbound_ipv4`.
 - **Dropped without an ICMP error (black-hole risk):** `dropped_no_df`,
-  `dropped_icmp_error`, `rate_limited`, `no_gateway`, `build_failed`,
-  `inbound_vip_unsent`.
+  `dropped_icmp_error`, `rate_limited`, `no_gateway`, `build_failed`.
 
 ```promql
 # SYNs that crossed unclamped

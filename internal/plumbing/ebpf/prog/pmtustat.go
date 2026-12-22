@@ -19,8 +19,7 @@ const (
 	// interface it was delivered to, rather than for the fabric.
 	PMTUStatTooBigSentInboundIPv6     uint32 = 7
 	PMTUStatFragNeededSentInboundIPv4 uint32 = 8
-	PMTUStatInboundVIPUnsent          uint32 = 9
-	PMTUStatCount                     uint32 = 10
+	PMTUStatCount                     uint32 = 9
 )
 
 // PMTUStatNames maps each index to a short, stable, metrics-friendly name.
@@ -34,5 +33,4 @@ var PMTUStatNames = map[uint32]string{
 	PMTUStatBuildFailed:               "build_failed",
 	PMTUStatTooBigSentInboundIPv6:     "too_big_sent_inbound_ipv6",
 	PMTUStatFragNeededSentInboundIPv4: "frag_needed_sent_inbound_ipv4",
-	PMTUStatInboundVIPUnsent:          "inbound_vip_unsent",
 }
