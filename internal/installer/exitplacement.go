@@ -329,7 +329,9 @@ func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
 			continue
 		}
 		sids = append(sids, addr.Unmap())
-		shard := exitplacement.Shard{Name: s.Name, Draining: s.Spec.Drain}
+		shard := exitplacement.Shard{
+			Name: s.Name, Draining: s.Spec.Drain, Standby: s.Spec.NAT64Standby && routesNAT64(p.classes),
+		}
 		if targetsNode(s.Spec.TargetRef, p.nodeName) {
 			// Reached through the VPC's own path into it, not over the
 			// underlay; see localReady.
@@ -349,18 +351,29 @@ func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
 // every translation class the node routes. A dedicated row replaces the group
 // for all of the workload's flows, NAT64 and shared-address ones included, so a
 // shard that cannot translate one of the classes would break that class for
-// the workload. A NAT64 standby is never ranked on a node that routes NAT64,
-// although ordinary placement holds one out only while a sibling that is not a
-// standby is alive. A node that routes no NAT64 class needs only NAT66 and
-// ignores the standby flag. When no shard qualifies, the workload falls back to
-// ordinary placement and the gap is reported.
+// the workload. A NAT64 standby translates NAT64 and qualifies, but placement
+// orders it after every other shard and uses it only when none of those is
+// usable, as ordinary placement does; see routesNAT64. When no shard qualifies,
+// the workload falls back to ordinary placement and the gap is reported.
 func servesEveryClass(shard *bgpv1alpha1.EgressShard, classes []egressroutemap.TranslationClass) bool {
 	for _, class := range classes {
-		if !translates(shard.Status, class) || (class.NAT64 && shard.Spec.NAT64Standby) {
+		if !translates(shard.Status, class) {
 			return false
 		}
 	}
 	return true
+}
+
+// routesNAT64 reports whether the node routes a NAT64 class. Only then does a
+// shard's spec.nat64Standby order it last; a node that routes none ignores the
+// flag.
+func routesNAT64(classes []egressroutemap.TranslationClass) bool {
+	for _, class := range classes {
+		if class.NAT64 {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *exitPlacement) rules(list []bgpv1alpha1.EgressExitRule) []exitplacement.Rule {
@@ -591,6 +604,10 @@ var newExitPlacementFn = newExitPlacement
 // startExitPlacementFn is a variable so tests can substitute fake inputs.
 var startExitPlacementFn = startExitPlacementWatch
 
+// watchShardReachabilityFn is a variable so tests can see that ordered mode
+// starts the reachability watch.
+var watchShardReachabilityFn = func(ctx context.Context, g *egressGroup) { g.watchShardReachability(ctx) }
+
 // startExitPlacement starts dedicated egress placement beside g's sweep. A
 // failure to start is logged and leaves ordinary placement in force: no
 // workload gets a row.
@@ -618,7 +635,7 @@ func startExitPlacement(ctx context.Context, g *egressGroup, namespace string, c
 	if g.cfg.Mode != config.EgressModeHashed {
 		// Hashed mode already watches reachability for its groups; ordered
 		// mode needs the same for the shards placement ranks.
-		go g.watchShardReachability(ctx)
+		go watchShardReachabilityFn(ctx, g)
 		p.locatorSink = g.storeLocators
 	}
 	go p.run(ctx)

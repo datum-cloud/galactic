@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -104,7 +105,6 @@ func TestExitPlacementRanksOnlyShardsThatServeEveryRoutedClass(t *testing.T) {
 		{"well-known prefix only", func(s *bgpv1alpha1.EgressShard) {
 			s.Status.NAT64Prefix, s.Status.TranslatesWellKnownPrefix = "", true
 		}},
-		{"NAT64 standby", func(s *bgpv1alpha1.EgressShard) { s.Spec.NAT64Standby = true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			shards := nat64Shards()
@@ -129,6 +129,40 @@ func TestExitPlacementRanksOnlyShardsThatServeEveryRoutedClass(t *testing.T) {
 				t.Fatalf("locators %v, want only the two shards that serve every class", h.table.sids)
 			}
 		})
+	}
+}
+
+// A NAT64 standby is ranked, but after every shard that is not a standby, and is
+// used only when none of those is usable, as ordinary placement does. A site
+// with one primary and one standby has a takeover when the primary is lost.
+func TestExitPlacementNAT64StandbyTakesOverOnlyWhenThePrimariesAreUnusable(t *testing.T) {
+	classes := []egressroutemap.TranslationClass{egressroutemap.NAT66Class, egressroutemap.NAT64Class(exitTestNAT64)}
+	shards := nat64Shards()[:2]
+	idx := firstRanked(shards)
+	standby, primary := shards[idx], shards[1-idx]
+	shards[idx].Spec.NAT64Standby = true
+	h := newExitHarnessFor(t, exitSnap(shards), classes...)
+
+	sweep := func() string {
+		t.Helper()
+		if _, err := h.p.sweep(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return placedSID(t, h)
+	}
+	if got := sweep(); got != sidString(primary.Status.ShardSID) {
+		t.Fatalf("placed on %q, want the primary though the standby ranks first", got)
+	}
+	if len(h.table.sids) != 2 {
+		t.Fatalf("locators %v, want both shards, the standby included", h.table.sids)
+	}
+	h.down[primary.Status.ShardSID] = true
+	if got := sweep(); got != sidString(standby.Status.ShardSID) {
+		t.Fatalf("placed on %q with the primary lost, want the standby", got)
+	}
+	delete(h.down, primary.Status.ShardSID)
+	if got := sweep(); got != sidString(primary.Status.ShardSID) {
+		t.Fatalf("placed on %q with the primary back, want it", got)
 	}
 }
 
@@ -404,6 +438,52 @@ func TestStartExitPlacementWiresTheSweepAndTheLocators(t *testing.T) {
 	})
 }
 
+// Ordered mode has no shard group watching reachability, so placement starts
+// the watch itself, once; hashed mode already runs one and placement adds none.
+func TestStartExitPlacementStartsTheReachabilityWatchOnlyInOrderedMode(t *testing.T) {
+	for _, tc := range []struct {
+		mode config.EgressMode
+		want int32
+	}{{config.EgressModeOrdered, 1}, {config.EgressModeHashed, 0}} {
+		t.Run(string(tc.mode), func(t *testing.T) {
+			var classes []egressroutemap.TranslationClass
+			fakeStartedPlacement(t, &lockedExitInputs{snap: exitSnap(threeShards())}, &lockedExitTable{}, &classes)
+			var started atomic.Int32
+			orig := watchShardReachabilityFn
+			t.Cleanup(func() { watchShardReachabilityFn = orig })
+			watchShardReachabilityFn = func(context.Context, *egressGroup) { started.Add(1) }
+
+			g := newEgressGroup(config.EgressGroupConfig{Mode: tc.mode}, nil, nil, t.TempDir())
+			g.nodeName = exitTestNode
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			startExitPlacement(ctx, g, testNamespace, nil)
+			// The watch starts in a goroutine; give it the time a missing call
+			// would never use.
+			time.Sleep(100 * time.Millisecond)
+			if got := started.Load(); got != tc.want {
+				t.Fatalf("reachability watches started = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// The egress group's loop runs the hook after each sweep, which is how a
+// reachability change that moved a group member re-places the ruled workloads.
+func TestEgressGroupRunCallsAfterSweepForEverySweep(t *testing.T) {
+	g := newEgressGroup(config.EgressGroupConfig{Mode: config.EgressModeOrdered}, nil, nil, t.TempDir())
+	var calls atomic.Int32
+	g.afterSweep = func() { calls.Add(1) }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go g.run(ctx)
+
+	for want := int32(1); want <= 2; want++ {
+		g.kick()
+		waitForPlacement(t, "the hook after a sweep", func() bool { return calls.Load() >= want })
+	}
+}
+
 // TestStartEBPFDatapathStartsDedicatedPlacement fails if the datapath start
 // stops calling startExitPlacement, or stops passing it the classes the node
 // routes.
@@ -479,10 +559,10 @@ func TestExitPlacementUsesTheLocalShardWhenTheLocalPathIsReady(t *testing.T) {
 	}
 }
 
-// Without a ready path the first-ranked shard is still the workload's shard:
-// the node reports a gap and does not take the second, which the advertisement
-// does not.
-func TestExitPlacementLocalShardWithoutAReadyPathIsAGapNotTheSecond(t *testing.T) {
+// Without a ready path the local shard is not usable, so the workload moves to
+// the next ranked shard it can reach, and is a gap, reported, only when it can
+// reach none.
+func TestExitPlacementLocalShardWithoutAReadyPathIsPassedOver(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		rows func(local netip.Addr) map[uint32]egressroutemap.LocalShard
@@ -503,8 +583,17 @@ func TestExitPlacementLocalShardWithoutAReadyPathIsAGapNotTheSecond(t *testing.T
 			if _, err := h.p.sweep(context.Background()); err != nil {
 				t.Fatal(err)
 			}
+			if got := placedSID(t, h); got == "" || got == sidString(local.String()) {
+				t.Fatalf("placed on %q, want the next ranked shard, not the local %s", got, local)
+			}
+			for _, s := range shards {
+				h.down[s.Status.ShardSID] = true
+			}
+			if _, err := h.p.sweep(context.Background()); err != nil {
+				t.Fatal(err)
+			}
 			if len(h.table.desired) != 0 {
-				t.Fatalf("rows = %v, want none: a gap, not the second-ranked shard", h.table.desired)
+				t.Fatalf("rows = %v, want none: no shard is usable", h.table.desired)
 			}
 			w := exitplacement.Workload{Namespace: exitTestProject, Attachment: exitTestAttachment}
 			if h.p.last[w] != exitplacement.StateGap {
@@ -643,8 +732,13 @@ func TestExitPlacementLocalRowNamesTheShardByLocator(t *testing.T) {
 			if _, err := h.p.sweep(context.Background()); err != nil {
 				t.Fatal(err)
 			}
-			if got := len(h.table.desired) == 1; got != tc.ready {
-				t.Fatalf("rows = %v, want a row: %v", h.table.desired, tc.ready)
+			if len(h.table.desired) != 1 {
+				t.Fatalf("rows = %v, want one", h.table.desired)
+			}
+			for _, row := range h.table.desired {
+				if got := row.LinkIndex == egressroutemap.DedicatedLocalLink; got != tc.ready {
+					t.Fatalf("row = %+v, want it on the local shard: %v", row, tc.ready)
+				}
 			}
 		})
 	}

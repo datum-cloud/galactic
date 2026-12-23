@@ -376,23 +376,23 @@ advertises it, so every flow of the workload goes to one shard.
   ranks the same set of shards gets the same order. The node ranks every
   `EgressShard` in its namespace that has a `status.shardSID`, is `Programmed`
   and `Ready`, is not being deleted, and serves every translation class the
-  node routes: NAT66, and each configured NAT64 prefix. A NAT64 standby is
-  never ranked on a node that routes NAT64, although ordinary placement holds
-  one out only while a sibling that is not a standby is alive. A dedicated row
+  node routes: NAT66, and each configured NAT64 prefix. A dedicated row
   replaces the group for all of the workload's flows, NAT64 and shared-address
   ones included, so a shard that cannot translate one class would break it for
-  the workload. A shard failing any of these is dropped
-  before ranking and does not shift the order. The active shard is the first
-  ranked shard that is not draining, and the standby is the next. Different
-  workloads rank differently, so they spread. Everything in that choice comes
-  from the status the shards publish, so the advertisement of a workload's
-  prefixes ranks the same set and takes the same shard with no node reporting
-  its choice, and a node never second-guesses it.
-- **Failover is shard status.** When the active shard stops being Ready, is
-  deleted, stops serving a class or starts draining, the workload moves to the
-  standby, and the advertisement makes the same move from the same status. A
-  node that cannot reach the active shard does not move to the standby: see
-  the next item. When the shard is draining, the workload stays on it until
+  the workload. A shard failing any of these is dropped before ranking and does
+  not shift the order. On a node that routes NAT64, a NAT64 standby is ordered
+  after every shard that is not a standby and is used only when none of those
+  is usable, as ordinary placement does, so a site with one primary and one
+  standby has a takeover when the primary is lost or has drained. The active
+  shard is the first in that order that is not draining and that the node can
+  use, and the standby is the next. Different workloads rank differently, so
+  they spread. The candidate set comes from the status the shards publish.
+- **Failover is status or reachability.** When the active shard stops being
+  Ready, is deleted, stops serving a class, starts draining, or cannot be
+  reached by the node, the workload moves to the next shard in the order. A
+  shard whose node died keeps its `Ready` status, since only that node writes
+  it, so the node's own reachability is what moves the workload. When the
+  shard is draining, the workload stays on it until
   `GALACTIC_CNI_EGRESS_DEDICATED_DRAIN` has passed since the node first saw the
   drain, if the node can still use it, then moves. A draining shard takes no
   new ruled workload. The time the drain was first seen is held in memory. After
@@ -400,15 +400,28 @@ advertises it, so every flow of the workload goes to one shard.
   on, so a workload whose first ranked shard is draining moves to the standby at
   the first pass: the drain limit is not preserved, and the rows already
   written are replaced by the new choice. This is accepted.
-- **A node that cannot use the active shard reports a gap.** Reachability is
-  each node's own view, so it never promotes a lower ranked shard. A remote
-  shard is usable when its SID resolves to an uplink neighbor. A shard on the
-  node itself is usable when the workload's VPC has an `egress_local_shard` row
-  naming it, the test ordinary placement uses to send a VPC to its own shard;
-  the row sends the workload's packets into that path instead of encapsulating
-  them, so a site whose only shard is local is not a gap once the path is
-  ready. When the active shard is not usable on a node, the workload is a gap
-  there and its flows use ordinary placement.
+- **The advertisement must advertise the first and the next.** The shard that
+  advertises a workload's prefixes has to be the shard its nodes send the
+  workload to, and a dead shard's node cannot publish anything. So the
+  advertisement orders the same candidate set and advertises the prefixes from
+  both the first shard in the order and the next one or more, the first at the
+  preferred route preference and the others lower. The underlay delivers
+  replies to the best advertiser that is alive. A dead shard's advertisement is
+  withdrawn, so replies move to the next at the moment each node does, which is
+  its first shard in the order that it can reach, with no dependence on any
+  node's status. During a planned drain both sides keep the draining shard as
+  the choice until the drain limit has passed, then both move: the
+  advertisement keeps the draining shard's prefixes at the preferred route
+  preference until its own drain deadline instead of preferring the next shard
+  at once. The node and the advertisement measure that deadline independently,
+  each from when it first saw the drain, so they can differ by seconds.
+- **A remote shard is usable when its SID resolves, and a local one through its
+  VPC's row.** A remote shard is usable when its SID resolves to an uplink
+  neighbor. A shard on the node itself is usable when the workload's VPC has an
+  `egress_local_shard` row naming it by locator, the test ordinary placement
+  uses to send a VPC to its own shard; the row sends the workload's packets
+  into that path instead of encapsulating them, so a site whose only shard is
+  local is not a gap once the path is ready.
 - **Failback is immediate.** When a shard that ranks first recovers, the
   workloads that moved off it return to it at the next pass, with no hold, so
   their sessions reset a second time. A flapping next hop repeats this on every
@@ -419,11 +432,11 @@ advertises it, so every flow of the workload goes to one shard.
 - **A missing attachment is held.** A replaced workload's attachment can
   vanish and be recreated under the same name. The previous placement is kept
   for one minute so the flows do not flap to ordinary placement and back.
-- **A gap.** When no shard is a candidate, or the node cannot use the active
-  one, the workload's row is removed and its flows fall back to ordinary
-  placement, which hashes the source address across the shard group, so replies
-  to the dedicated addresses may not return. The node logs the state change at
-  warning level, naming the shard it could not use, and counts it in
+- **A gap.** When no shard is a candidate, or the node can use none, the
+  workload's row is removed and its flows fall back to ordinary placement,
+  which hashes the source address across the shard group, so replies to the
+  dedicated addresses may not return. The node logs the state change at warning
+  level, naming the head of the order, and counts it in
   `galactic_cni_egress_dedicated_placements{state="gap"}`. The shard
   programming task reports it in the rule's status.
 - **Known limit: an ordered-mode route already on the local shard.** In ordered
@@ -433,7 +446,8 @@ advertises it, so every flow of the workload goes to one shard.
   list. A ruled workload's row is not consulted for such a route, so the
   workload is sent to the local shard even when its active shard, the one the
   advertisement uses, is another, and replies to its dedicated prefixes can be
-  lost. Issue #1916 tracks it. It must land before dedicated egress is enabled
+  lost. This is another place where the advertisement can disagree with the
+  node. Issue #1916 tracks it. It must land before dedicated egress is enabled
   where ordered mode has a local-first shard.
 - **The watch must sync.** The node watches rules, its own attachments and the
   shards. A watch that does not sync within two minutes, for example because the

@@ -144,10 +144,11 @@ func TestNoCandidateIsAGapWithNoEntry(t *testing.T) {
 	}
 }
 
-// This node cannot reach the first ranked shard. The advertisement ranks the
-// same candidates from shard status alone and takes that shard, so the node
-// must not take the second one: it reports a gap and the flows fall back.
-func TestUnreachableFirstRankedShardIsAGapNotTheSecond(t *testing.T) {
+// This node cannot reach the first ranked shard, whose node may be dead while
+// its status still says Ready. The advertisement of the dead shard is withdrawn
+// and the next ranked shard's remains, so the node takes the next ranked shard
+// it can reach. A gap is reported only when it can reach none.
+func TestFailoverToTheSecondRankedShardWhenTheFirstIsUnreachable(t *testing.T) {
 	p := newPlacer(t, newClock())
 	r := rule("ns", "nic")
 	atts := map[Workload]Attachment{r.Workload: attach("vpc-a", 7, "fd00::/96")}
@@ -157,14 +158,78 @@ func TestUnreachableFirstRankedShardIsAGapNotTheSecond(t *testing.T) {
 
 	plan := p.Plan([]Rule{r}, list, atts)
 	pl := only(t, plan)
-	if pl.State != StateGap || pl.Active != "" || pl.Blocked != ranked[0].Name || len(plan.Entries) != 0 {
-		t.Fatalf("placement = %+v, want a gap blocked on %s, not %s", pl, ranked[0].Name, ranked[1].Name)
+	if pl.State != StateFailover || pl.Active != ranked[1].Name || pl.Standby != ranked[2].Name ||
+		len(plan.Entries) != 1 {
+		t.Fatalf("placement = %+v, want failover to %s", pl, ranked[1].Name)
+	}
+
+	// The second is lost as well: the third.
+	list = setShard(list, ranked[1].Name, func(s *Shard) { s.Alive = false })
+	if pl := only(t, p.Plan([]Rule{r}, list, atts)); pl.State != StateFailover || pl.Active != ranked[2].Name {
+		t.Fatalf("two unreachable got %+v, want %s", pl, ranked[2].Name)
+	}
+
+	// Nothing reachable: a gap, with no entry, blocked on the head of the order.
+	list = setShard(list, ranked[2].Name, func(s *Shard) { s.Alive = false })
+	plan = p.Plan([]Rule{r}, list, atts)
+	if pl := only(t, plan); pl.State != StateGap || pl.Active != "" || pl.Blocked != ranked[0].Name ||
+		len(plan.Entries) != 0 {
+		t.Fatalf("no shard reachable got %+v, want a gap blocked on %s", pl, ranked[0].Name)
 	}
 
 	// Reachable again: back on the first ranked shard.
 	list = setShard(list, ranked[0].Name, func(s *Shard) { s.Alive = true })
 	if got := only(t, p.Plan([]Rule{r}, list, atts)); got.Active != ranked[0].Name || got.State != StatePinned {
 		t.Fatalf("after recovery got %+v", got)
+	}
+}
+
+// A NAT64 standby is ordered after every shard that is not a standby, however
+// it ranks, and is used only when none of those is usable, as ordinary
+// placement does. A site with one primary and one standby has a takeover when
+// the primary is lost or draining past its limit.
+func TestNAT64StandbyIsUsedOnlyWhenNoOtherShardIs(t *testing.T) {
+	clock := newClock()
+	p := newPlacer(t, clock)
+	r := rule("ns", "nic")
+	atts := map[Workload]Attachment{r.Workload: attach("vpc-a", 7, "fd00::/96")}
+	// Find a pair where the standby outranks the primary, so the order, not the
+	// rank, puts it last.
+	var primary, standby string
+	for _, a := range []string{"s1", "s2", "s3", "s4"} {
+		for _, b := range []string{"s1", "s2", "s3", "s4"} {
+			if a != b && Rank(r.Workload, shards(a, b))[0].Name == b {
+				primary, standby = a, b
+			}
+		}
+	}
+	list := []Shard{{Name: primary, Alive: true}, {Name: standby, Alive: true, Standby: true}}
+
+	if pl := only(t, p.Plan([]Rule{r}, list, atts)); pl.Active != primary || pl.Standby != standby {
+		t.Fatalf("both usable got %+v, want the primary %s though %s ranks higher", pl, primary, standby)
+	}
+
+	lost := setShard(list, primary, func(s *Shard) { s.Alive = false })
+	if pl := only(t, p.Plan([]Rule{r}, lost, atts)); pl.Active != standby || pl.State != StateFailover {
+		t.Fatalf("primary lost got %+v, want the standby %s", pl, standby)
+	}
+
+	if pl := only(t, p.Plan([]Rule{r}, list, atts)); pl.Active != primary {
+		t.Fatalf("primary back got %+v, want %s", pl, primary)
+	}
+
+	draining := setShard(list, primary, func(s *Shard) { s.Draining = true })
+	if pl := only(t, p.Plan([]Rule{r}, draining, atts)); pl.Active != primary || pl.State != StateDraining {
+		t.Fatalf("primary draining got %+v, want it held until the limit", pl)
+	}
+	clock.Advance(DefaultDrainLimit)
+	if pl := only(t, p.Plan([]Rule{r}, draining, atts)); pl.Active != standby {
+		t.Fatalf("primary past its drain limit got %+v, want the standby %s", pl, standby)
+	}
+
+	// A standby that is the only shard is used.
+	if pl := only(t, newPlacer(t, newClock()).Plan([]Rule{r}, list[1:], atts)); pl.Active != standby {
+		t.Fatalf("only the standby got %+v", pl)
 	}
 }
 
@@ -175,7 +240,12 @@ func TestLocalShardIsUsableOnlyWhenTheLocalPathIsReady(t *testing.T) {
 	atts := map[Workload]Attachment{r.Workload: attach("vpc-a", 7, "fd00::/96")}
 	list := shards("s1", "s2", "s3")
 	local := Rank(r.Workload, list)[0].Name
-	list = setShard(list, local, func(s *Shard) { s.Alive, s.Local = false, true })
+	// The other shards cannot be reached, so the local one is the only choice
+	// and its usability alone decides between a placement and a gap.
+	for _, s := range list {
+		list = setShard(list, s.Name, func(s *Shard) { s.Alive = false })
+	}
+	list = setShard(list, local, func(s *Shard) { s.Local = true })
 
 	notReady := newPlacer(t, newClock())
 	notReady.LocalReady = func(uint32, string) bool { return false }

@@ -1891,9 +1891,10 @@ struct {
 // workload, one row naming the shard its flows go to, keyed by the workload's
 // VRF and its private block. The key is a longest-prefix match on the packet's
 // source, so one row covers every source address inside the block. The source
-// check has already dropped a packet whose source is outside its attachment's
-// block, so a workload cannot borrow another's row, and the table ID in the key
-// keeps two VPCs that chose the same range apart.
+// check drops a packet whose source is outside its attachment's block, once that
+// check is enforced for rule holders, so that a workload cannot borrow another's
+// row; until then the key alone limits a row to its block. The table ID in the
+// key keeps two VPCs that chose the same range apart.
 //
 // The row holds a base SID and its resolved next hop, as an egress_route_table
 // entry does, and takes the workload's Argument from the route the packet's

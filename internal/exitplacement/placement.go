@@ -69,11 +69,10 @@ type Shard struct {
 	// so a consumer that must agree with the node has to use the same names.
 	Name string
 	// Alive reports that this node can reach the shard over the underlay: its
-	// SID resolves to an uplink neighbor. It never changes which shard is
-	// picked, only whether this node can use the one that is: a shard that is
-	// picked but not usable here is a gap, not a reason to take the next one.
-	// A shard running on the placing node is never Alive, since it is not
-	// reached over the underlay; see Local.
+	// SID resolves to an uplink neighbor. A shard this node cannot reach is
+	// passed over for the next one in the order, the standby. A shard running
+	// on the placing node is never Alive, since it is not reached over the
+	// underlay; see Local.
 	Alive bool
 	// Local reports that the shard runs on the placing node. Such a shard is
 	// usable for a workload only when Placer.LocalReady says the workload's VRF
@@ -81,6 +80,10 @@ type Shard struct {
 	Local bool
 	// Draining reports spec.drain.
 	Draining bool
+	// Standby marks a NAT64 standby shard (spec.nat64Standby) on a node that
+	// routes NAT64. It is ordered after every shard that is not a standby and
+	// is used only when none of those is usable, as ordinary placement does.
+	Standby bool
 }
 
 // Attachment is a workload's attachment as this node resolves it.
@@ -105,8 +108,8 @@ type State string
 const (
 	// StatePinned means the workload is on the first shard of its ranking.
 	StatePinned State = "pinned"
-	// StateFailover means the workload is on a later shard of its ranking
-	// because the earlier ones are draining.
+	// StateFailover means the workload is on a later shard of its order
+	// because the earlier ones are draining or this node cannot use them.
 	StateFailover State = "failover"
 	// StateDraining means the workload is held on a draining active shard
 	// until the drain limit passes.
@@ -114,9 +117,8 @@ const (
 	// StateHeld means the workload's attachment is missing and its previous
 	// placement is kept for AttachmentMissingGrace.
 	StateHeld State = "held"
-	// StateGap means no shard is a candidate, or the one the workload should
-	// be on is one this node cannot use. The workload's flows fall back to
-	// ordinary placement.
+	// StateGap means no shard is a candidate, or none is one this node can
+	// use. The workload's flows fall back to ordinary placement.
 	StateGap State = "gap"
 	// StateOutsideVPC means the attachment belongs to a VPC other than the
 	// rule's.
@@ -138,8 +140,9 @@ type Placement struct {
 	// entry.
 	Active  string
 	Standby string
-	// Blocked names the shard the workload should be on when this node cannot
-	// use it, in StateGap. Empty when the gap is that no shard is a candidate.
+	// Blocked names the head of the order, the shard the workload would be on
+	// were it reachable, in StateGap. Empty when the gap is that no shard is a
+	// candidate.
 	Blocked string
 	// Key is the datapath key, valid when Active is set.
 	Key Key
@@ -160,9 +163,9 @@ type Plan struct {
 
 // Rank orders shards for a workload by rendezvous hashing, highest score
 // first. The order depends only on the workload and the names in the list, so
-// it is the same for anything that ranks the same set of shards. The active
-// shard is the first ranked shard that is not draining. Shards sharing a name
-// are not expected; ties fall back to name order.
+// it is the same for anything that ranks the same set of shards. NAT64
+// standbys are placed after the others by the placer's own order, not here.
+// Shards sharing a name are not expected; ties fall back to name order.
 func Rank(w Workload, shards []Shard) []Shard {
 	type scored struct {
 		shard Shard
@@ -248,13 +251,14 @@ func NewPlacer(clock Clock, drainLimit time.Duration) (*Placer, error) {
 // shards is the candidate set: the shards the caller ranks. The caller has
 // already dropped a shard that the shards' own published status rules out (not
 // Programmed and Ready, no SID, being deleted, cannot serve a class the node
-// routes). The active shard is the first ranked one that is not Draining, and
-// the standby the next. This node's own view of reachability never promotes a
-// lower ranked shard: when the active shard is not usable here, the workload
-// is a gap on this node and its flows fall back to ordinary placement. A
-// consumer that must agree with the node, such as the advertisement of a
-// rule's prefixes, ranks the same candidate set and takes the same shard; see
-// the package documentation for the contract.
+// routes). The active shard is the first in the order, ranked with NAT64
+// standbys last, that is not Draining and that this node can use, and the
+// standby the next one that is not Draining. When no shard is usable here the
+// workload is a gap on this node and its flows fall back to ordinary
+// placement. A consumer that must agree with the node, such as the
+// advertisement of a rule's prefixes, orders the same candidate set and
+// advertises its first shards, the first at the preferred route preference;
+// see the package documentation for the contract.
 //
 // attachments is what this node resolved for the workloads it hosts. Rules for
 // the same workload after the first are ignored.
@@ -384,21 +388,40 @@ func (p *Placer) usable(s Shard, tableID uint32) bool {
 	return s.Local && p.LocalReady != nil && p.LocalReady(tableID, s.Name)
 }
 
-// choose returns the active and standby shard names for w, the shard the
-// workload should be on when this node cannot use it, and the state the
-// choice amounts to.
+// order is the preference order of the candidates for w: the shards that are
+// not NAT64 standbys by rendezvous rank, then the standbys by rendezvous rank.
+// Ordinary placement uses a standby only when no other shard can serve, and
+// the advertisement of the workload's prefixes orders the same way.
+func order(w Workload, shards []Shard) []Shard {
+	ranked := Rank(w, shards)
+	out := make([]Shard, 0, len(ranked))
+	for _, standby := range []bool{false, true} {
+		for _, s := range ranked {
+			if s.Standby == standby {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+// choose returns the active and standby shard names for w, the shard that
+// heads the order when no shard is usable, and the state the choice amounts to.
 //
-// The active shard is the first ranked shard that is not draining, however
-// this node reaches the others, so that the advertisement of the workload's
-// prefixes, which ranks the same set and sees only shard status, takes the
-// same shard. When this node cannot use that shard, active is empty and
-// blocked names it. The one exception is a drain: previous, the shard w was
-// on, stays active while it is draining and usable, until the drain limit
-// passes.
+// The active shard is the first shard in order that is not draining and that
+// this node can use, so a shard this node cannot reach is passed over for the
+// next one. The advertisement of the workload's prefixes advertises the first
+// shards of the same order, the first at the preferred route preference and the
+// others lower, and a dead shard's advertisement is withdrawn, so replies reach
+// the best shard the underlay can reach, which is the one chosen here. A NAT64
+// standby is taken only when no shard that is not a standby is usable. When no
+// shard is usable, active is empty and blocked names the head of the order. A
+// drain is the one hold: previous, the shard w was on, stays active while it
+// is draining and usable, until the drain limit passes.
 func (p *Placer) choose(
 	w Workload, previous string, tableID uint32, shards []Shard, now time.Time, recheck func(time.Time),
 ) (active, standby, blocked string, state State) {
-	ranked := Rank(w, shards)
+	ranked := order(w, shards)
 	// nextAfter is the first shard after index i that is not draining.
 	nextAfter := func(i int) string {
 		for _, s := range ranked[i+1:] {
@@ -408,26 +431,44 @@ func (p *Placer) choose(
 		}
 		return ""
 	}
-	for i, s := range ranked {
-		if s.Draining {
-			if s.Name != previous || !p.usable(s, tableID) {
+	// pick returns the index of the shard to use among the standbys or among
+	// the shards that are not, whether it is held on a drain, and -1 for none.
+	pick := func(standbyGroup bool) (int, bool) {
+		for i, s := range ranked {
+			if s.Standby != standbyGroup || !p.usable(s, tableID) {
+				continue
+			}
+			if !s.Draining {
+				return i, false
+			}
+			if s.Name != previous {
 				continue
 			}
 			deadline := p.drainSince[s.Name].Add(p.drainLimit)
-			if !now.Before(deadline) {
-				continue
+			if now.Before(deadline) {
+				recheck(deadline)
+				return i, true
 			}
-			recheck(deadline)
-			return s.Name, nextAfter(i), "", StateDraining
 		}
-		if !p.usable(s, tableID) {
-			return "", "", s.Name, StateGap
+		return -1, false
+	}
+	for _, standbyGroup := range []bool{false, true} {
+		i, held := pick(standbyGroup)
+		if i < 0 {
+			continue
 		}
-		state = StatePinned
-		if i > 0 {
+		switch {
+		case held:
+			state = StateDraining
+		case i == 0:
+			state = StatePinned
+		default:
 			state = StateFailover
 		}
-		return s.Name, nextAfter(i), "", state
+		return ranked[i].Name, nextAfter(i), "", state
 	}
-	return "", "", "", StateGap
+	if len(ranked) > 0 {
+		blocked = ranked[0].Name
+	}
+	return "", "", blocked, StateGap
 }

@@ -187,21 +187,40 @@ func TestExitPlacementMovesToStandbyWhenTheActiveShardIsNoLongerReady(t *testing
 	}
 }
 
-// This node cannot reach the first ranked shard, which the advertisement still
-// takes from shard status alone, so the node must not take the second: the
-// workload is a gap, its row goes, and the gap is reported.
-func TestExitPlacementUnreachableFirstRankedShardIsAGapNotTheSecond(t *testing.T) {
+// This node cannot reach the first ranked shard, whose node may be dead while
+// its status still says Ready, so the workload moves to the next ranked shard
+// the node can reach. Only when it can reach none is the workload a gap, its
+// row removed and the gap reported.
+func TestExitPlacementFailsOverToTheNextReachableShardAndGapsWhenNoneIs(t *testing.T) {
 	shards := threeShards()
 	h := newExitHarness(t, exitSnap(shards))
 	if _, err := h.p.sweep(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	h.down[placedSID(t, h)] = true
+	first := placedSID(t, h)
+	h.down[first] = true
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	second := placedSID(t, h)
+	if second == "" || second == first {
+		t.Fatalf("placed on %q with %s unreachable, want the next ranked shard", second, first)
+	}
+	h.down[second] = true
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if third := placedSID(t, h); third == "" || third == first || third == second {
+		t.Fatalf("placed on %q with two shards unreachable, want the third", third)
+	}
+	for _, s := range shards {
+		h.down[s.Status.ShardSID] = true
+	}
 	if _, err := h.p.sweep(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if got := placedSID(t, h); got != "" {
-		t.Fatalf("placed on %q, want a gap and no row", got)
+		t.Fatalf("placed on %q with no shard reachable, want a gap and no row", got)
 	}
 	w := exitplacement.Workload{Namespace: exitTestProject, Attachment: exitTestAttachment}
 	if h.p.last[w] != exitplacement.StateGap {
