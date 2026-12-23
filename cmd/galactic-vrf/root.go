@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	authorizationv1 "k8s.io/api/authorization/v1"
@@ -40,6 +41,10 @@ const (
 
  Find more information at: https://www.datum.net/docs`
 )
+
+// apiProbeInterval and apiSyncLimit override ingresssidecar's defaults when
+// set, so tests can shorten them.
+var apiProbeInterval, apiSyncLimit time.Duration
 
 // sidecarMetrics are the sidecar's metrics, all on the instrumentation
 // library's registry.
@@ -155,6 +160,9 @@ func runCmd(cfg *config.VRFConfig) error {
 		slog.Info("reaching the Kubernetes API through unix socket", "socket", cfg.APISocket)
 	}
 
+	lists := ingresssidecar.NewListProgress()
+	restCfg.Wrap(lists.Wrap)
+
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 scheme,
 		MapperProvider:         staticRESTMapper,
@@ -186,11 +194,14 @@ func runCmd(cfg *config.VRFConfig) error {
 		pruneInPodEncapsulation()
 	}
 
-	if err := ingresssidecar.RegisterClaimInputs(ctx, mgr.GetCache()); err != nil {
+	informers, err := ingresssidecar.RegisterClaimInputs(ctx, mgr.GetCache())
+	if err != nil {
 		return fmt.Errorf("register the claim inputs: %w", err)
 	}
+	lists.Track(informers)
 	api := &ingresssidecar.APIConnection{Probe: ingresssidecar.ProbeWatched(mgr.GetAPIReader()),
-		WaitForSync: mgr.GetCache().WaitForCacheSync, Metrics: m.api,
+		WaitForSync: mgr.GetCache().WaitForCacheSync, Progress: lists.Bytes, Metrics: m.api,
+		Interval: apiProbeInterval, SyncLimit: apiSyncLimit,
 		Log: slog.Default().With("component", "kubernetes-api")}
 	claimLog := slog.Default().With("component", "worker-claims")
 	inputs := &ingresssidecar.KubeClaimInputs{Reader: mgr.GetClient(), Namespace: cfg.PodNamespace,

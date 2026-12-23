@@ -132,6 +132,10 @@ func (f *fakePodLink) Configure(vpc, podEnd string, gateway []netip.Addr, hostLL
 	return nil
 }
 
+func (f *fakePodLink) Configured(vpc, podEnd string) bool {
+	return podEnd != "" && f.podEnd[vpc] == podEnd
+}
+
 var (
 	gwAddr = netip.MustParseAddr("2001:db8:ff::1")
 	// The two VPCs' backends share an address.
@@ -324,6 +328,34 @@ func TestClaimsReleaseLeftoversAndAll(t *testing.T) {
 	}
 	if len(w.claims) != 0 {
 		t.Fatalf("claims after ReleaseAll = %v", w.claims)
+	}
+}
+
+// TestClaimsReadyFromLeftovers checks readiness before the first pass, as in a
+// container restarted without the Kubernetes API: ready while every claim
+// Worker reports is in place in this pod, and not ready for a claim whose link
+// is in another pod.
+func TestClaimsReadyFromLeftovers(t *testing.T) {
+	w, in, link, before := claimFixture()
+	if err := before.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewClaims(w, in, link, claimTestNode, NewClaimMetrics())
+	if err := restarted.Ready(); err == nil {
+		t.Error("ready before Worker reported any claim")
+	}
+	for _, st := range w.claims {
+		restarted.Observe(st)
+	}
+	if err := restarted.Ready(); err != nil {
+		t.Errorf("Ready with every claim in place = %v, want nil", err)
+	}
+	replacement := NewClaims(w, in, newFakePodLink(), claimTestNode, NewClaimMetrics())
+	for _, st := range w.claims {
+		replacement.Observe(st)
+	}
+	if err := replacement.Ready(); err == nil {
+		t.Error("a new pod is ready on the claims of the pod it replaces")
 	}
 }
 

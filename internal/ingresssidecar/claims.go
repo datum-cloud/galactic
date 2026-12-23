@@ -70,6 +70,10 @@ type PodLink interface {
 	// VRF and routes all of the VRF's traffic through the link to hostLL,
 	// ignoring local.
 	Configure(vpc, podEnd string, gateway []netip.Addr, hostLL netip.Addr, local []netip.Addr) error
+	// Configured reports whether an earlier container of this pod left podEnd
+	// configured: up, in vpc's VRF, and with a default route in the VRF. It
+	// changes nothing.
+	Configured(vpc, podEnd string) bool
 }
 
 // errVRFMissing is returned while the VPC's VRF in the pod is not created
@@ -506,11 +510,13 @@ func (c *Claims) reportLocked() {
 
 // Ready returns nil once every VPC the proxy serves has a claim this pod
 // holds, whose pod end is configured. It names the first VPC that is not.
+// Before the first pass it goes by the claims an earlier container of the pod
+// left, since what the proxy should serve is not known yet.
 func (c *Claims) Ready() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.synced {
-		return errors.New("the Worker claims have not been synced yet")
+		return c.leftoversReadyLocked()
 	}
 	var notReady []string
 	for vpc := range c.desired {
@@ -527,6 +533,27 @@ func (c *Claims) Ready() error {
 	if len(notReady) > 0 {
 		sort.Strings(notReady)
 		return fmt.Errorf("worker claims not ready: %s", strings.Join(notReady, ", "))
+	}
+	return nil
+}
+
+// leftoversReadyLocked returns nil when Worker reports claims, every one of them
+// ready with its pod end configured in this pod. Worker also reports the claims
+// of the proxy's other pods on the node, whose pod ends are not in this pod.
+func (c *Claims) leftoversReadyLocked() error {
+	if len(c.observed) == 0 {
+		return errors.New("the Worker claims have not been synced yet")
+	}
+	for vpc, st := range c.observed {
+		s := &claimState{gen: st.GetGeneration(), status: st}
+		for _, h := range st.GetHandoffInterfaces() {
+			if h.GetRole() == workerv1alpha1.HandoffRolePod {
+				s.wired = c.link.Configured(vpc, h.GetName())
+			}
+		}
+		if state, reason := claimStateOf(s); state != ClaimReady {
+			return fmt.Errorf("the Worker claims have not been synced yet, and %s is %s %s", vpc, state, reason)
+		}
 	}
 	return nil
 }

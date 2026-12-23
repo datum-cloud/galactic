@@ -323,8 +323,17 @@ func TestRoutedPodLink_CreatesVRFAndRoutesEverythingOverTheLink(t *testing.T) {
 			return err
 		}
 
+		if link.Configured(vpc, "podW") {
+			t.Error("Configured before the first Configure = true")
+		}
 		if err := link.Configure(vpc, "podW", []netip.Addr{gw}, hostLL, []netip.Addr{backend}); err != nil {
 			return fmt.Errorf("first configure: %w", err)
+		}
+		if !link.Configured(vpc, "podW") {
+			t.Error("Configured after Configure = false")
+		}
+		if link.Configured(vpc, "hostW") {
+			t.Error("Configured for a link outside the VRF = true")
 		}
 		vl, err := netlink.LinkByName(intf.GenerateInterfaceNameVRF(vpc))
 		if err != nil {

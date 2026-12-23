@@ -26,18 +26,28 @@ import (
 const tenantIndex = "galactic.status.tenantIdentifier"
 
 // RegisterClaimInputs adds the informers and the field index KubeClaimInputs
-// needs to c, so that c is synced only once it holds every input.
-func RegisterClaimInputs(ctx context.Context, c cache.Cache) error {
-	if _, err := c.GetInformer(ctx, &discoveryv1.EndpointSlice{}, cache.BlockUntilSynced(false)); err != nil {
-		return err
+// needs to c, so that c is synced only once it holds every input. It returns
+// the informers by plural resource name.
+func RegisterClaimInputs(ctx context.Context, c cache.Cache) (map[string]cache.Informer, error) {
+	endpointSlices, err := c.GetInformer(ctx, &discoveryv1.EndpointSlice{}, cache.BlockUntilSynced(false))
+	if err != nil {
+		return nil, err
 	}
-	return c.IndexField(ctx, &cloudv1alpha1.VPCAttachment{}, tenantIndex, func(o client.Object) []string {
+	attachments, err := c.GetInformer(ctx, &cloudv1alpha1.VPCAttachment{}, cache.BlockUntilSynced(false))
+	if err != nil {
+		return nil, err
+	}
+	err = c.IndexField(ctx, &cloudv1alpha1.VPCAttachment{}, tenantIndex, func(o client.Object) []string {
 		a, ok := o.(*cloudv1alpha1.VPCAttachment)
 		if !ok || a.Status.VPC == "" || a.Status.VPCAttachment == "" {
 			return nil
 		}
 		return []string{crdnames.TenantIdentifier(a.Status.VPC, a.Status.VPCAttachment)}
 	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]cache.Informer{"endpointslices": endpointSlices, "vpcattachments": attachments}, nil
 }
 
 // KubeClaimInputs reads the claim inputs from the API server through a cache

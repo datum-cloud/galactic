@@ -56,6 +56,30 @@ func (l kernelPodLink) Configure(vpc, podEnd string, gateway []netip.Addr, hostL
 	return configureRoutedPodLink(intf.GenerateInterfaceNameVRF(vpc), podEnd, gateway, hostLL)
 }
 
+// Configured implements PodLink.
+func (kernelPodLink) Configured(vpc, podEnd string) bool {
+	return podLinkConfigured(intf.GenerateInterfaceNameVRF(vpc), podEnd)
+}
+
+// podLinkConfigured reports whether podEnd is up in the VRF named vrfName and
+// the VRF has a default route.
+func podLinkConfigured(vrfName, podEnd string) bool {
+	vl, err := netlink.LinkByName(vrfName)
+	if err != nil {
+		return false
+	}
+	vrfLink, ok := vl.(*netlink.Vrf)
+	if !ok {
+		return false
+	}
+	pl, err := netlink.LinkByName(podEnd)
+	if err != nil || pl.Attrs().MasterIndex != vrfLink.Index || pl.Attrs().Flags&net.FlagUp == 0 {
+		return false
+	}
+	defaults, err := unicastDefaults(vrfLink.Table)
+	return err == nil && len(defaults) > 0
+}
+
 // configurePodLink configures podEnd in the VRF named vrfName.
 func configurePodLink(vrfName, podEnd string, gateway []netip.Addr, hostLL netip.Addr, local []netip.Addr) error {
 	vrfLink, pl, err := wirePodEnd(vrfName, podEnd, gateway)

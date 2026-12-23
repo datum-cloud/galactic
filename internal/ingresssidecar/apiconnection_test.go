@@ -50,6 +50,8 @@ func TestAPIUnreachable(t *testing.T) {
 		{"Forbidden", errForbidden, false},
 		{"Unauthorized", apierrors.NewUnauthorized("bad token"), false},
 		{"MissingCRD", apierrors.NewNotFound(discoveryv1.Resource("endpointslices"), ""), false},
+		{"TLSAlert", &net.OpError{Op: "remote error", Err: errors.New("tls: bad certificate")}, false},
+		{"NotTLS", tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}, false},
 		{"WrongCA", &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, false},
 	}
 	for _, tt := range tests {
@@ -127,6 +129,26 @@ func TestAPIConnectionOutageResetsTheLimit(t *testing.T) {
 		}}
 	if err := a.Run(ctx); err != nil {
 		t.Errorf("Run() = %v, want each outage to restart the limit", err)
+	}
+}
+
+// TestAPIConnectionWaitsForAnArrivingList checks that a first list that takes
+// longer than the limit does not end Run while parts of it keep arriving.
+func TestAPIConnectionWaitsForAnArrivingList(t *testing.T) {
+	const limit = 100 * time.Millisecond
+	var received atomic.Int64
+	run := func(progress func() int64) error {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*limit)
+		defer cancel()
+		a := &APIConnection{WaitForSync: neverSyncs, Log: slog.Default(), Progress: progress,
+			Interval: 5 * time.Millisecond, SyncLimit: limit, Probe: func(context.Context) error { return nil }}
+		return a.Run(ctx)
+	}
+	if err := run(func() int64 { return received.Add(1) }); err != nil {
+		t.Errorf("Run() while the list arrives = %v, want nil", err)
+	}
+	if err := run(received.Load); err == nil {
+		t.Error("Run() with a stalled list = nil, want an error")
 	}
 }
 

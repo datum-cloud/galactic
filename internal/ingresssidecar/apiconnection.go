@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -44,8 +45,11 @@ type APIConnection struct {
 	// WaitForSync blocks until the informer caches hold their first list, and
 	// returns false if ctx ends first.
 	WaitForSync func(ctx context.Context) bool
-	Metrics     *APIMetrics
-	Log         *slog.Logger
+	// Progress, when set, returns a number that changes while a first list is
+	// arriving, which postpones SyncLimit.
+	Progress func() int64
+	Metrics  *APIMetrics
+	Log      *slog.Logger
 
 	// Interval, Timeout and SyncLimit default to the constants above.
 	Interval  time.Duration
@@ -93,7 +97,8 @@ func (a *APIConnection) ReadyWithoutAPI(check func() error) func() error {
 }
 
 // Run probes the API until ctx ends, and returns nil then. It returns an error
-// when the caches have not synced after SyncLimit of the API answering.
+// when the caches have not synced after SyncLimit of the API answering without
+// any part of their first list arriving.
 func (a *APIConnection) Run(ctx context.Context) error {
 	interval, timeout, limit := a.Interval, a.Timeout, a.SyncLimit
 	if interval == 0 {
@@ -125,6 +130,7 @@ func (a *APIConnection) Run(ctx context.Context) error {
 	defer t.Stop()
 	var down apiOutage
 	var answeredSince time.Time
+	var received int64
 	for {
 		pctx, pcancel := context.WithTimeout(ctx, timeout)
 		err := a.Probe(pctx)
@@ -135,13 +141,18 @@ func (a *APIConnection) Run(ctx context.Context) error {
 		now := time.Now()
 		a.Metrics.probed(err, now)
 		down.report(a.Log, err, now)
+		receiving := false
+		if a.Progress != nil {
+			n := a.Progress()
+			receiving, received = err == nil && n != received, n
+		}
 
 		switch {
 		case a.Synced():
 		case apiUnreachable(err):
 			a.startedWithoutAPI.Store(true)
 			answeredSince = time.Time{}
-		case answeredSince.IsZero():
+		case answeredSince.IsZero() || receiving:
 			answeredSince = now
 		case now.Sub(answeredSince) >= limit:
 			if err == nil {
@@ -180,14 +191,24 @@ func (o *apiOutage) report(log *slog.Logger, err error, now time.Time) {
 }
 
 // apiUnreachable reports whether err means the API server gave no usable
-// answer, so waiting can fix it. A refusal, such as 401, 403 or 404, and a
-// certificate that does not verify are answers.
+// answer, so waiting can fix it. A refusal, such as 401, 403 or 404, a failed
+// TLS handshake and an endpoint that does not speak TLS are answers.
 func apiUnreachable(err error) bool {
 	if err == nil {
 		return false
 	}
 	var cert *tls.CertificateVerificationError
-	if errors.As(err, &cert) {
+	var record tls.RecordHeaderError
+	if errors.As(err, &cert) || errors.As(err, &record) || errors.Is(err, http.ErrSchemeMismatch) {
+		return false
+	}
+	// crypto/tls reports an alert as a net.OpError with one of these two
+	// operations, whose cause is an unexported type. With TLS 1.3 a server
+	// refuses a client certificate only after the client's handshake, so a
+	// broken pipe can hide that alert and count as unreachable. The sidecar
+	// signs in with a token, not a certificate.
+	var op *net.OpError
+	if errors.As(err, &op) && (op.Op == "remote error" || op.Op == "local error") {
 		return false
 	}
 	var st apierrors.APIStatus

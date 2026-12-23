@@ -134,7 +134,14 @@ pod does then:
 Without a readiness probe on the sidecar container, a pod behaves as with
 `true`.
 
-The sidecar still exits with an error when waiting cannot help: when it has
-loaded nothing after 2 minutes of the API answering, for example with a missing
-RBAC rule, a missing CRD or a certificate that does not verify. Time without an
-answer does not count.
+A sidecar container that restarts during an outage finds the claims its earlier
+container left. While Worker still reports them ready and their links are
+configured in this pod, `/readyz` passes, whatever the flag. That covers a
+crash. After `SIGTERM`, as when a liveness probe restarts it, the sidecar has
+released its claims, so it is not ready until the API is back.
+
+The sidecar still exits with an error when waiting cannot help: when its first
+lists have not loaded after 2 minutes of the API answering, for example with a
+missing RBAC rule, a missing CRD, a failed TLS handshake or an endpoint that
+does not speak TLS. Time without an answer does not count, and neither does time
+in which part of a list is still arriving.

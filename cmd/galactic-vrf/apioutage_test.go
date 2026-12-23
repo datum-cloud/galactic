@@ -7,7 +7,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -35,8 +37,12 @@ import (
 // arguments it was given, so a test can observe the process exit.
 const envRunSidecar = "GALACTIC_VRF_TEST_RUN"
 
+// testSyncLimit replaces the 2 minute sync limit in the tests' sidecars.
+const testSyncLimit = 3 * time.Second
+
 func TestMain(m *testing.M) {
 	if os.Getenv(envRunSidecar) != "" {
+		apiProbeInterval, apiSyncLimit = testSyncLimit/10, testSyncLimit
 		main()
 		return
 	}
@@ -74,8 +80,11 @@ func (l *lockedBuffer) String() string {
 // stop and start serving.
 type apiStub struct {
 	sock string
-	cert *httptest.Server
-	srv  *httptest.Server
+	// handler defaults to serveEmptyLists.
+	handler http.HandlerFunc
+	tls     *tls.Config
+	cert    *httptest.Server
+	srv     *httptest.Server
 }
 
 func newAPIStub(t *testing.T) *apiStub {
@@ -99,9 +108,14 @@ func (s *apiStub) start(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.srv = httptest.NewUnstartedServer(http.HandlerFunc(serveEmptyLists))
+	handler := s.handler
+	if handler == nil {
+		handler = serveEmptyLists
+	}
+	s.srv = httptest.NewUnstartedServer(handler)
 	s.srv.Listener = l
 	s.srv.EnableHTTP2 = true
+	s.srv.TLS = s.tls
 	s.srv.StartTLS()
 }
 
@@ -242,6 +256,32 @@ func (p *sidecarProcess) hasStatus(t *testing.T, path string, want int) func() b
 	}
 }
 
+// waitForFailure waits for the sidecar to exit with an error containing want.
+func (p *sidecarProcess) waitForFailure(t *testing.T, want string) {
+	t.Helper()
+	select {
+	case <-p.exited:
+	case <-time.After(time.Minute):
+		t.Fatal("the sidecar did not exit")
+	}
+	if code := p.cmd.ProcessState.ExitCode(); code != 1 || !strings.Contains(p.out.String(), want) {
+		t.Errorf("exit code %d, want 1 and an error containing %q", code, want)
+	}
+}
+
+// outlastsLimit checks that the sidecar is still live well after the sync limit.
+func (p *sidecarProcess) outlastsLimit(t *testing.T) {
+	t.Helper()
+	select {
+	case <-p.exited:
+		t.Fatalf("the sidecar exited: %v", p.cmd.ProcessState)
+	case <-time.After(3 * testSyncLimit):
+	}
+	if !p.hasStatus(t, "/healthz", http.StatusOK)() {
+		t.Error("/healthz fails")
+	}
+}
+
 func (p *sidecarProcess) terminate(t *testing.T) {
 	t.Helper()
 	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
@@ -290,6 +330,121 @@ func TestSidecarSurvivesAPIOutage(t *testing.T) {
 			p.terminate(t)
 		})
 	}
+}
+
+// dropConnections listens where the API was, and accepts and closes every
+// connection, as a forwarder does whose own target is down. It returns a
+// function that stops it.
+func (s *apiStub) dropConnections(t *testing.T) func() {
+	t.Helper()
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", s.sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			_ = l.Close()
+			<-done
+		})
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+// TestSidecarSurvivesDroppingForwarder puts a forwarder in front of the API
+// that accepts connections and drops them, before the first sync and after it.
+func TestSidecarSurvivesDroppingForwarder(t *testing.T) {
+	t.Parallel()
+	api := newAPIStub(t)
+	stopDropping := api.dropConnections(t)
+	p := startSidecar(t, api)
+	p.outlastsLimit(t)
+
+	stopDropping()
+	api.start(t)
+	p.waitFor(t, "the caches to sync", p.hasMetric(t, "api_synced 1"))
+	p.waitFor(t, "the connection", p.hasMetric(t, "api_connected 1"))
+
+	api.stop()
+	api.dropConnections(t)
+	p.waitFor(t, "the lost connection", p.hasMetric(t, "api_connected 0"))
+	p.outlastsLimit(t)
+	p.terminate(t)
+}
+
+// TestSidecarSurvivesSlowList serves the first EndpointSlice list a little at a
+// time over several times the sync limit, while other reads answer at once.
+func TestSidecarSurvivesSlowList(t *testing.T) {
+	t.Parallel()
+	api := newAPIStub(t)
+	api.handler = func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if strings.HasSuffix(r.URL.Path, "/endpointslices") && q.Get("limit") != "1" && q.Get("watch") == "" {
+			w.Header().Set("Content-Type", "application/json")
+			for range 30 {
+				_, _ = io.WriteString(w, " ")
+				w.(http.Flusher).Flush()
+				time.Sleep(testSyncLimit / 10)
+			}
+		}
+		serveEmptyLists(w, r)
+	}
+	api.start(t)
+	p := startSidecar(t, api)
+	started := time.Now()
+	p.waitFor(t, "the caches to sync", p.hasMetric(t, "api_synced 1"))
+	if took := time.Since(started); took < 2*testSyncLimit {
+		t.Errorf("synced after %s, want the list to outlast the limit of %s", took, testSyncLimit)
+	}
+	p.terminate(t)
+}
+
+// TestSidecarFailsWhenTheAPIRefusesIt checks that waiting ends when the API
+// answers but will not serve the sidecar.
+func TestSidecarFailsWhenTheAPIRefusesIt(t *testing.T) {
+	t.Parallel()
+	t.Run("Unauthorized", func(t *testing.T) {
+		t.Parallel()
+		api := newAPIStub(t)
+		api.handler = func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		}
+		api.start(t)
+		startSidecar(t, api).waitForFailure(t, "although the Kubernetes API answers: list EndpointSlices: ")
+	})
+	t.Run("TLSAlert", func(t *testing.T) {
+		t.Parallel()
+		api := newAPIStub(t)
+		api.tls = &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			return nil, errors.New("refused")
+		}}
+		api.start(t)
+		startSidecar(t, api).waitForFailure(t, "remote error: tls: ")
+	})
+	t.Run("Plaintext", func(t *testing.T) {
+		t.Parallel()
+		api := newAPIStub(t)
+		l, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", api.sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := &http.Server{Handler: http.NotFoundHandler(), ReadHeaderTimeout: time.Second}
+		go func() { _ = srv.Serve(l) }()
+		t.Cleanup(func() { _ = srv.Close() })
+		startSidecar(t, api).waitForFailure(t, "server gave HTTP response to HTTPS client")
+	})
 }
 
 func TestSidecarStopsWithoutAPI(t *testing.T) {
