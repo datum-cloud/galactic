@@ -397,31 +397,106 @@ func TestSidecarSurvivesForwarderFailure(t *testing.T) {
 	p.terminate(t)
 }
 
-// TestSidecarSurvivesSlowList serves the first EndpointSlice list a little at a
+// firstEndpointSliceList returns a handler that answers the sidecar's first list
+// of EndpointSlices with serve, and everything else as serveEmptyLists does. The
+// API server is asked for that list as a watch when asWatch is set, client-go's
+// default, and refuses that form otherwise.
+func firstEndpointSliceList(asWatch bool, serve http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		first := q.Get("sendInitialEvents") != ""
+		if !asWatch {
+			first = q.Get("watch") == "" && q.Get("limit") != "1"
+		}
+		if !strings.HasSuffix(r.URL.Path, "/endpointslices") || !first {
+			serveEmptyLists(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		serve(w, r)
+	}
+}
+
+// writeWatchEvent sends one watch event with an EndpointSlice.
+func writeWatchEvent(w http.ResponseWriter, eventType, metadata string) {
+	_, _ = fmt.Fprintf(w, `{"type":%q,"object":{"kind":"EndpointSlice","apiVersion":"discovery.k8s.io/v1",`+
+		`"metadata":{"resourceVersion":"1",%s},"addressType":"IPv6","endpoints":[]}}`+"\n", eventType, metadata)
+	w.(http.Flusher).Flush()
+}
+
+// TestSidecarSurvivesSlowList sends the first EndpointSlice list a little at a
 // time over several times the sync limit, while other reads answer at once.
 func TestSidecarSurvivesSlowList(t *testing.T) {
 	t.Parallel()
-	api := newAPIStub(t)
-	api.handler = func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		if strings.HasSuffix(r.URL.Path, "/endpointslices") && q.Get("limit") != "1" && q.Get("watch") == "" {
-			w.Header().Set("Content-Type", "application/json")
-			for range 30 {
+	const parts, pause = 30, testSyncLimit / 10
+	tests := []struct {
+		name    string
+		asWatch bool
+		serve   http.HandlerFunc
+	}{
+		{"List", false, func(w http.ResponseWriter, r *http.Request) {
+			for range parts {
 				_, _ = io.WriteString(w, " ")
 				w.(http.Flusher).Flush()
-				time.Sleep(testSyncLimit / 10)
+				time.Sleep(pause)
 			}
-		}
-		serveEmptyLists(w, r)
+			serveEmptyLists(w, r)
+		}},
+		{"Watch", true, func(w http.ResponseWriter, r *http.Request) {
+			for i := range parts {
+				writeWatchEvent(w, "ADDED", fmt.Sprintf(`"namespace":"ns","name":"s%d"`, i))
+				time.Sleep(pause)
+			}
+			writeWatchEvent(w, "BOOKMARK", `"annotations":{"k8s.io/initial-events-end":"true"}`)
+			<-r.Context().Done()
+		}},
 	}
-	api.start(t)
-	p := startSidecar(t, api, testSyncLimit)
-	started := time.Now()
-	p.waitFor(t, "the caches to sync", p.hasMetric(t, "api_synced 1"))
-	if took := time.Since(started); took < 2*testSyncLimit {
-		t.Errorf("synced after %s, want the list to outlast the limit of %s", took, testSyncLimit)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			api := newAPIStub(t)
+			api.handler = firstEndpointSliceList(tt.asWatch, tt.serve)
+			api.start(t)
+			p := startSidecar(t, api, testSyncLimit)
+			started := time.Now()
+			p.waitFor(t, "the caches to sync", p.hasMetric(t, "api_synced 1"))
+			if took := time.Since(started); took < 2*testSyncLimit {
+				t.Errorf("synced after %s, want the list to outlast the limit of %s", took, testSyncLimit)
+			}
+			p.terminate(t)
+		})
 	}
-	p.terminate(t)
+}
+
+// TestSidecarFailsWhenTheListKeepsBreakingOff ends every attempt at the first
+// EndpointSlice list at the same place, in both of its forms. client-go repeats a
+// watch that ends early at once, and backs off after a list that does.
+func TestSidecarFailsWhenTheListKeepsBreakingOff(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name    string
+		asWatch bool
+		serve   http.HandlerFunc
+	}{
+		{"List", false, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `{"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSliceList","items":[`)
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		}},
+		{"Watch", true, func(w http.ResponseWriter, _ *http.Request) {
+			writeWatchEvent(w, "ADDED", `"namespace":"ns","name":"s0"`)
+			time.Sleep(100 * time.Millisecond)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			api := newAPIStub(t)
+			api.handler = firstEndpointSliceList(tt.asWatch, tt.serve)
+			api.start(t)
+			startSidecar(t, api, testSyncLimit).waitForFailure(t, "the caches did not sync in ")
+		})
+	}
 }
 
 // TestSidecarFailsWhenTheAPIRefusesIt checks that waiting ends when the API

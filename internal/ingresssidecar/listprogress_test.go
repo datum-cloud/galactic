@@ -32,20 +32,31 @@ func TestListProgress(t *testing.T) {
 	rt := p.Wrap(roundTripper(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
 	}))
-	const firstPage = "/endpointslices?limit=500"
+	const (
+		slicesPath = "/endpointslices?"
+		list       = slicesPath + "limit=500&resourceVersion=0"
+		watch      = slicesPath + "allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan&sendInitialEvents=true&" +
+			"watch=true&timeoutSeconds="
+	)
 	steps := []struct {
 		name, path, body string
 		status           int
 		moves            bool
 	}{
-		{"FirstPart", firstPage, "12345", http.StatusOK, true},
-		{"BreaksOffAtTheSamePlace", firstPage, "12345", http.StatusOK, false},
-		{"BreaksOffSooner", firstPage, "123", http.StatusOK, false},
-		{"GetsFurther", firstPage, "1234567", http.StatusOK, true},
-		{"NextPage", "/endpointslices?limit=500&continue=a", "123", http.StatusOK, true},
-		{"Probe", "/endpointslices?limit=1", "123456789", http.StatusOK, false},
-		{"Refusal", firstPage, "123456789", http.StatusForbidden, false},
-		{"SyncedInformersWatch", "/vpcattachments?watch=true", "123456789", http.StatusOK, false},
+		// client-go loads a first list as a watch with a random timeout.
+		{"WatchFirstPart", watch + "437", "12345", http.StatusOK, true},
+		{"WatchBreaksOffAtTheSamePlace", watch + "501", "12345", http.StatusOK, false},
+		{"WatchBreaksOffSooner", watch + "322", "123", http.StatusOK, false},
+		{"WatchGetsFurther", watch + "599", "1234567", http.StatusOK, true},
+		{"ListBreaksOffSooner", list, "12345", http.StatusOK, false},
+		{"ListGetsFurther", list, "12345678", http.StatusOK, true},
+		{"NextPage", list + "&continue=rv1", "123", http.StatusOK, true},
+		{"PageAfterThat", list + "&continue=rv1b", "123", http.StatusOK, true},
+		{"FirstPageAgain", list, "12345678", http.StatusOK, false},
+		{"NextPageAtALaterVersion", list + "&continue=rv2", "123", http.StatusOK, false},
+		{"Probe", slicesPath + "limit=1", "1234567890", http.StatusOK, false},
+		{"Refusal", watch + "400", "1234567890", http.StatusForbidden, false},
+		{"SyncedInformersWatch", "/vpcattachments?watch=true", "1234567890", http.StatusOK, false},
 	}
 	for _, s := range steps {
 		body, status = s.body, s.status
