@@ -144,6 +144,11 @@ Worker. That covers a crash. After `SIGTERM`, as when a liveness probe restarts
 it, the sidecar has released its claims, so unless it had none it is not ready
 until the API is back.
 
+A sidecar that gets `SIGTERM` before its first lists have loaded releases
+nothing. The claims are then an earlier container's, and the next container
+needs them to be ready before the API is back. A replacement pod does not wait
+for their lease to expire: Worker gives it the claims once the old pod is gone.
+
 The sidecar still exits with an error when waiting cannot help: when its first
 lists have not loaded after 2 minutes of the API answering, for example with a
 missing RBAC rule, a missing CRD, a failed TLS handshake or an endpoint that
