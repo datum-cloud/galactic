@@ -252,17 +252,23 @@ claiming its replies, a Go duration between `1s` and `1h`. Zero, or a value
 above the maximum, is refused at startup. Nothing translates dedicated flows
 yet; these settings size the state that the translation paths use.
 
-Dedicated egress rules name a tenant the way the datapath's session key does:
-by the source address of the SRv6 outer header (`encap_src`) and the Argument of
-that source SID (`tenant_arg`), together with the workload's private block. The
-IPv4 and IPv6 translation paths read both from the packet they already parse and
-look up the rule with them. Whatever writes rules must write one entry per
-`encap_src`, `tenant_arg` and block of each workload, and write it again when
-the workload moves to another node. Until each tenant carries its own Argument,
-`tenant_arg` is one constant and `encap_src` alone tells tenants on different
-nodes apart; two tenants on one node cannot yet hold the same block. Sweeping
-the session rows a rule leaves behind is the control plane's job; the datapath
-frees an expired row when a lookup or an admission finds it.
+Dedicated egress rules name a tenant the way the datapath's session key does,
+by `encap_src` and `tenant_arg`, together with the workload's private block.
+`encap_src` is the tenant's source SID: the worker node's address with the
+VPC's Argument written into it, so it is one address per VPC per node, and two
+VPCs on one node can hold the same block. `tenant_arg` depends on how the packet
+arrives. Over the fabric it is read from the outer destination, which is the
+shard's own SID, so it is the shard's constant. On a pair's NAT end, which
+carries a bare packet from a workload on the shard's own node, it is the VPC's
+Argument. The IPv4 and IPv6 translation paths will read both from the packet
+they already parse and look the rule up with them; nothing in them does yet.
+Whatever writes rules must therefore write two entries for each workload block,
+one with the shard's `tenant_arg` and one with the VPC's, both with the same
+`encap_src`, and write them again when the workload moves to another node. A
+rule's exit prefixes must not overlap another rule's, and must not contain the
+shard's own shared addresses. Sweeping the session rows a rule leaves behind is
+the control plane's job; the datapath frees an expired row when a lookup or an
+admission finds it.
 
 **`GALACTIC_NAT_SRV6_SOURCE_FILTER`**
 The datapath's SRv6 source filter mode: `off`, `audit` or `enforce`.

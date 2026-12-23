@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/netip"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -49,11 +50,20 @@ func bitsEqual(a, b []byte, n uint32) bool {
 type fakeLPM struct {
 	*fakeTable
 	onWrite func()
+
+	// failAt, when above zero, makes the failAt-th Put (and every later one)
+	// fail, as a full map does.
+	failAt int
+	puts   int
 }
 
 func newFakeLPM() *fakeLPM { return &fakeLPM{fakeTable: newFakeTable()} }
 
 func (f *fakeLPM) Put(key, value any) error {
+	f.puts++
+	if f.failAt > 0 && f.puts >= f.failAt {
+		return errors.New("map is full")
+	}
 	err := f.fakeTable.Put(key, value)
 	if f.onWrite != nil {
 		f.onWrite()
@@ -106,6 +116,7 @@ func newExitFixture(t *testing.T) *exitFixture {
 	f.tables = &ExitTables{
 		Block: f.block, Addr: f.addr, Rules: f.rules,
 		Settings: DefaultExitSettings(),
+		Grace:    time.Nanosecond,
 		Now:      func() (uint64, error) { return f.now, nil },
 	}
 	return f
@@ -590,6 +601,11 @@ type perCPUFake struct {
 	values map[uint32][]uint64
 }
 
+func (p *perCPUFake) Put(key, value any) error {
+	p.values[key.(uint32)] = value.([]uint64) //nolint:forcetypeassert // test fake
+	return nil
+}
+
 func (p *perCPUFake) Lookup(key, valueOut any) error {
 	*valueOut.(*[]uint64) = p.values[key.(uint32)] //nolint:forcetypeassert // test fake
 	return nil
@@ -745,5 +761,224 @@ func TestExitClockFailureIsAnError(t *testing.T) {
 	}
 	if _, _, err := f.tables.LookupExit(netip.MustParseAddr("192.0.2.5")); !errors.Is(err, clockErr) {
 		t.Errorf("LookupExit of a draining entry: error = %v, want the clock error", err)
+	}
+}
+
+func TestExitPutRefusesOverlapInEitherDirection(t *testing.T) {
+	f := newExitFixture(t)
+	held := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+		Prefixes: prefixes("192.0.2.0/24", "2001:db8:1::/48")}
+	if err := f.tables.Put(held, 0); err != nil {
+		t.Fatal(err)
+	}
+	other := func(ps ...string) ExitRule {
+		return ExitRule{ID: 2, EncapSrc: encap(2), Block: netip.MustParsePrefix("fd00:2::/96"), Prefixes: prefixes(ps...)}
+	}
+
+	tests := []struct {
+		name string
+		ps   []string
+		ok   bool
+	}{
+		{"HostInsideHeldSubnet", []string{"192.0.2.9/32"}, false},
+		{"SubnetAroundHeldSubnet", []string{"192.0.0.0/16"}, false},
+		{"SameSubnet", []string{"192.0.2.0/24"}, false},
+		{"V6HostInsideHeldSubnet", []string{"2001:db8:1::9/128"}, false},
+		{"V6SubnetAroundHeldSubnet", []string{"2001:db8::/32"}, false},
+		{"OneOverlappingAmongMany", []string{"198.51.100.0/24", "192.0.2.128/25"}, false},
+		{"NextSubnet", []string{"192.0.3.0/24"}, true},
+		{"V6Neighbour", []string{"2001:db8:2::/48"}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before := len(f.addr.entries)
+			err := f.tables.Put(other(tt.ps...), 0)
+			if tt.ok {
+				if err != nil {
+					t.Fatalf("Put() = %v, want ok", err)
+				}
+				if err := f.tables.Remove(2); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if !errors.Is(err, ErrExitConflict) {
+				t.Fatalf("Put() = %v, want ErrExitConflict", err)
+			}
+			if len(f.addr.entries) != before {
+				t.Error("a refused rule wrote entries")
+			}
+		})
+	}
+}
+
+func TestExitPutRefusesOverlapWithDrainingEntryUntilItExpires(t *testing.T) {
+	f := newExitFixture(t)
+	held := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+		Prefixes: prefixes("192.0.2.0/24", "198.51.100.0/24")}
+	if err := f.tables.Put(held, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.tables.Drain(1, prefixes("192.0.2.0/24"), 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	host := ExitRule{ID: 2, EncapSrc: encap(2), Block: netip.MustParsePrefix("fd00:2::/96"),
+		Prefixes: prefixes("192.0.2.9/32")}
+	if err := f.tables.Put(host, 0); !errors.Is(err, ErrExitConflict) {
+		t.Fatalf("a host inside a draining subnet: error = %v, want ErrExitConflict", err)
+	}
+	around := host
+	around.Prefixes = prefixes("192.0.0.0/16")
+	if err := f.tables.Put(around, 0); !errors.Is(err, ErrExitConflict) {
+		t.Fatalf("a subnet around a draining subnet: error = %v, want ErrExitConflict", err)
+	}
+	f.now += uint64(10 * time.Second)
+	if err := f.tables.Put(host, 0); err != nil {
+		t.Fatalf("after the drain ended: %v", err)
+	}
+	if m, ok := mustLookupExit(t, f.tables, "192.0.2.9"); !ok || m.RuleID != 2 {
+		t.Errorf("lookup = %+v, %v; want rule 2", m, ok)
+	}
+}
+
+func TestExitPutRefusesTheShardsOwnAddresses(t *testing.T) {
+	f := newExitFixture(t)
+	f.tables.Reserved = []netip.Addr{netip.MustParseAddr("198.51.100.7"), netip.MustParseAddr("2001:db8:ff::1")}
+	for _, ps := range [][]string{{"198.51.100.0/24"}, {"198.51.100.7/32"}, {"2001:db8:ff::/48"}} {
+		r := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"), Prefixes: prefixes(ps...)}
+		if err := f.tables.Put(r, 0); err == nil {
+			t.Errorf("Put(%v) containing a shared address succeeded", ps)
+		}
+	}
+	r := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+		Prefixes: prefixes("198.51.100.8/32", "2001:db8:ff::2/128")}
+	if err := f.tables.Put(r, 0); err != nil {
+		t.Errorf("prefixes next to the shared addresses are refused: %v", err)
+	}
+}
+
+func TestExitFailedWriteLeavesNoHalfWrittenRule(t *testing.T) {
+	f := newExitFixture(t)
+	snapshot := func() (map[any]any, map[any]any, map[any]any) {
+		cp := func(m map[any]any) map[any]any {
+			out := map[any]any{}
+			for k, v := range m {
+				out[k] = v
+			}
+			return out
+		}
+		return cp(f.addr.entries), cp(f.block.entries), cp(f.rules.entries)
+	}
+
+	t.Run("NewRule", func(t *testing.T) {
+		f.addr.failAt = 3
+		f.addr.puts = 0
+		r := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+			Prefixes: prefixes("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8:1::/48")}
+		if err := f.tables.Put(r, 0); err == nil {
+			t.Fatal("Put() into a full map succeeded")
+		}
+		if len(f.addr.entries) != 0 || len(f.block.entries) != 0 {
+			t.Errorf("a failed Put left %d exit entries and %d blocks", len(f.addr.entries), len(f.block.entries))
+		}
+		var cfg natprog.NatExitRule
+		if err := f.rules.Lookup(uint32(1), &cfg); err == nil && cfg.Flags&natprog.ExitRuleFlagActive != 0 {
+			t.Error("a failed Put left the rule active")
+		}
+	})
+
+	t.Run("Replacement", func(t *testing.T) {
+		f.addr.failAt = 0
+		old := ExitRule{ID: 2, EncapSrc: encap(2), Block: netip.MustParsePrefix("fd00:2::/96"),
+			Budget: 7, Prefixes: prefixes("192.0.2.0/24", "198.51.100.0/24")}
+		if err := f.tables.Put(old, 0); err != nil {
+			t.Fatal(err)
+		}
+		addrs, blocks, rules := snapshot()
+
+		f.addr.puts = 0
+		f.addr.failAt = 3
+		next := old
+		next.Budget = 99
+		next.Block = netip.MustParsePrefix("fd00:3::/96")
+		next.Prefixes = prefixes("192.0.2.0/24", "203.0.113.0/24", "2001:db8:1::/48", "2001:db8:2::/48")
+		if err := f.tables.Put(next, 0); err == nil {
+			t.Fatal("Put() into a full map succeeded")
+		}
+		f.addr.failAt = 0
+		gotAddrs, gotBlocks, gotRules := snapshot()
+		if !reflect.DeepEqual(gotAddrs, addrs) || !reflect.DeepEqual(gotBlocks, blocks) ||
+			!reflect.DeepEqual(gotRules, rules) {
+			t.Errorf("a failed replacement changed the rule\naddrs   %v\nwant    %v", gotAddrs, addrs)
+		}
+		if m, ok := mustLookupExit(t, f.tables, "198.51.100.5"); !ok || m.RuleID != 2 {
+			t.Errorf("the old rule no longer resolves: %+v, %v", m, ok)
+		}
+	})
+}
+
+// TestExitBlockIsWrittenAfterItsExitEntries checks that a rule becomes
+// reachable only once its exit entries exist.
+func TestExitBlockIsWrittenAfterItsExitEntries(t *testing.T) {
+	f := newExitFixture(t)
+	r := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+		Prefixes: prefixes("192.0.2.0/24", "198.51.100.0/24", "2001:db8:1::/48")}
+	f.block.onWrite = func() {
+		if n := len(f.addr.entries); n != len(r.Prefixes) {
+			t.Errorf("the block was written with %d of %d exit entries in place", n, len(r.Prefixes))
+		}
+	}
+	if err := f.tables.Put(r, 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExitRemoveClearsRefusalCounts(t *testing.T) {
+	f := newExitFixture(t)
+	f.tables.Refused = &perCPUFake{values: map[uint32][]uint64{1: {2, 3}, 2: {4}}}
+	f.tables.RefusedFull = &perCPUFake{values: map[uint32][]uint64{1: {7, 1}, 2: {5}}}
+	r := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+		Prefixes: prefixes("192.0.2.0/24")}
+	if err := f.tables.Put(r, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.tables.Remove(1); err != nil {
+		t.Fatal(err)
+	}
+	c, err := f.tables.Counts(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Refused != 0 || c.RefusedFull != 0 {
+		t.Errorf("a removed rule's refusal counts = %d, %d; want 0, 0", c.Refused, c.RefusedFull)
+	}
+	other, _ := f.tables.Counts(2)
+	if other.Refused != 4 || other.RefusedFull != 5 {
+		t.Errorf("another rule's refusal counts = %d, %d; want 4, 5", other.Refused, other.RefusedFull)
+	}
+}
+
+// TestExitConcurrentPutsCannotBothPassTheOverlapCheck runs two rules with
+// overlapping prefixes at once; exactly one is accepted.
+func TestExitConcurrentPutsCannotBothPassTheOverlapCheck(t *testing.T) {
+	for range 20 {
+		f := newExitFixture(t)
+		a := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+			Prefixes: prefixes("192.0.2.0/24")}
+		b := ExitRule{ID: 2, EncapSrc: encap(2), Block: netip.MustParsePrefix("fd00:2::/96"),
+			Prefixes: prefixes("192.0.2.9/32")}
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for i, r := range []ExitRule{a, b} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs[i] = f.tables.Put(r, 0)
+			}()
+		}
+		wg.Wait()
+		if (errs[0] == nil) == (errs[1] == nil) {
+			t.Fatalf("errors = %v, %v; want exactly one rule accepted", errs[0], errs[1])
+		}
 	}
 }

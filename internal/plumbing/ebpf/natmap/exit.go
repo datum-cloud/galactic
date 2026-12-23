@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sort"
+	"sync"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -24,8 +26,15 @@ const ExitMaxPrefixes = 8192
 // bits of a workload's source address are left for the exit address.
 const exitBlockMaxBits = 96
 
-// ErrExitConflict is returned when a rule would overwrite an entry another
-// rule holds: the same exit prefix, or the same private block in the same VPC.
+// DefaultExitGrace is how long Remove waits after it has made a rule inactive
+// before it takes the rule's sessions away. A datapath run in flight when the
+// rule went inactive finishes in microseconds; the wait is far longer.
+const DefaultExitGrace = 100 * time.Millisecond
+
+// ErrExitConflict is returned when a rule would take an address or a block
+// another rule holds: an exit prefix that overlaps an unexpired prefix of
+// another rule, in either direction, or the same private block of the same
+// tenant.
 var ErrExitConflict = errors.New("entry belongs to another exit rule")
 
 // ExitSettings are the operator settings of the dedicated session pool.
@@ -118,6 +127,19 @@ type ExitTables struct {
 	RefusedFull Table
 
 	Settings ExitSettings
+
+	// Reserved are the shard's own shared masquerade addresses. A rule whose
+	// exit prefix contains one is refused, since a dedicated tenant must
+	// never receive the shared address. Nil refuses nothing.
+	Reserved []netip.Addr
+
+	// Grace is how long Remove waits between making a rule inactive and
+	// taking its sessions away; zero means DefaultExitGrace.
+	Grace time.Duration
+
+	// mu serializes Put, Drain, RemovePrefixes, Remove and Reap, each of
+	// which reads the maps and then writes them.
+	mu sync.Mutex
 
 	// Now reads the monotonic clock in nanoseconds, the datapath's own. Nil
 	// reads the system clock.
@@ -266,20 +288,40 @@ func (t *ExitTables) snapshot() (exitSnapshot, error) {
 	return s, nil
 }
 
-// Put installs rule, or replaces the rule already held under rule.ID, as one
-// unit. Entries the new rule shares with the old are never removed, and the old
-// entries stay until every new one is written, so a lookup always sees the
-// whole of the old rule or the whole of the new one, never a part. Exit
-// prefixes the new rule no longer holds drain for the given duration, at most
-// the settings' DrainLimit, and are removed at once when it is zero. It
-// refuses a rule whose prefix or block another rule already holds.
+// Put installs rule, or replaces the rule already held under rule.ID.
+//
+// Every new entry is written before any stale one is removed, and the private
+// block, which is what makes a rule reachable, is written after the exit
+// entries it leads to. A lookup therefore never finds a rule whose new entries
+// are missing; while a replacement runs it may also still find entries of the
+// old rule that are about to go. A write that fails is undone: the entries
+// written so far are restored to what they were, so the rule is left as it was
+// before the call. Exit prefixes the new rule no longer holds drain for the
+// given duration, at most the settings' DrainLimit, and are removed at once
+// when it is zero; a stale entry that cannot be removed or drained is reported
+// and stays until the next Put.
+//
+// It refuses a rule whose exit prefix overlaps an unexpired prefix of another
+// rule, in either direction, or contains a reserved shard address, and a rule
+// whose private block another rule holds for the same tenant.
 func (t *ExitTables) Put(rule ExitRule, drain time.Duration) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	want, err := rule.validate()
 	if err != nil {
 		return fmt.Errorf("natmap: exit rule %d: %w", rule.ID, err)
 	}
 	if err := t.checkDrain(drain); err != nil {
 		return fmt.Errorf("natmap: exit rule %d: %w", rule.ID, err)
+	}
+	for p := range want {
+		for _, a := range t.Reserved {
+			if p.Contains(a) {
+				return fmt.Errorf("natmap: exit rule %d: prefix %s contains the shard's own address %s",
+					rule.ID, p, a)
+			}
+		}
 	}
 	now, err := t.now()
 	if err != nil {
@@ -290,10 +332,9 @@ func (t *ExitTables) Put(rule ExitRule, drain time.Duration) error {
 		return err
 	}
 
-	for p := range want {
-		if e, ok := snap.addrs[p]; ok && e.value.RuleId != rule.ID && !e.expired(now) {
-			return fmt.Errorf("natmap: exit rule %d: prefix %s: %w", rule.ID, p, ErrExitConflict)
-		}
+	if p, other, ok := overlapping(rule.ID, want, snap, now); ok {
+		return fmt.Errorf("natmap: exit rule %d: prefix %s overlaps %s of another rule: %w",
+			rule.ID, p, other, ErrExitConflict)
 	}
 	bk := blockKey(rule.EncapSrc, rule.TenantArg, rule.Block)
 	if owner, ok := snap.blocks[bk]; ok && owner != rule.ID {
@@ -304,16 +345,14 @@ func (t *ExitTables) Put(rule ExitRule, drain time.Duration) error {
 	if budget == 0 {
 		budget = t.Settings.SessionBudget
 	}
-	if err := t.Rules.Put(rule.ID, natprog.NatExitRule{Budget: budget, Flags: natprog.ExitRuleFlagActive}); err != nil {
-		return fmt.Errorf("natmap: nat_exit_rule: put %d: %w", rule.ID, err)
-	}
-	if err := t.Block.Put(bk, natprog.NatExitBlockValue{RuleId: rule.ID}); err != nil {
-		return fmt.Errorf("natmap: nat_exit_block: put %s: %w", rule.Block, err)
-	}
-	for p := range want {
-		if err := t.Addr.Put(addrKey(p), natprog.NatExitAddrValue{RuleId: rule.ID}); err != nil {
-			return fmt.Errorf("natmap: nat_exit_addr: put %s: %w", p, err)
+	var undo []func() error
+	if err := t.writeRule(rule, budget, bk, want, snap, &undo); err != nil {
+		var errs []error
+		errs = append(errs, err)
+		for i := len(undo) - 1; i >= 0; i-- {
+			errs = append(errs, undo[i]())
 		}
+		return errors.Join(errs...)
 	}
 
 	deadline := now + uint64(drain)
@@ -340,6 +379,81 @@ func (t *ExitTables) Put(rule ExitRule, drain time.Duration) error {
 		errs = append(errs, t.markDraining(p, rule.ID, deadline))
 	}
 	return errors.Join(errs...)
+}
+
+// writeRule writes a rule's configuration, its exit entries and its block, in
+// that order, appending to undo a function that restores each thing written.
+func (t *ExitTables) writeRule(rule ExitRule, budget uint32, bk natprog.NatExitBlockKey,
+	want map[netip.Prefix]struct{}, snap exitSnapshot, undo *[]func() error) error {
+	var prev natprog.NatExitRule
+	if err := t.Rules.Lookup(rule.ID, &prev); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("natmap: nat_exit_rule: read %d: %w", rule.ID, err)
+	}
+	if err := t.Rules.Put(rule.ID, natprog.NatExitRule{Budget: budget, Flags: natprog.ExitRuleFlagActive}); err != nil {
+		return fmt.Errorf("natmap: nat_exit_rule: put %d: %w", rule.ID, err)
+	}
+	*undo = append(*undo, func() error { return t.Rules.Put(rule.ID, prev) })
+
+	for p := range want {
+		old, existed := snap.addrs[p]
+		if err := t.Addr.Put(addrKey(p), natprog.NatExitAddrValue{RuleId: rule.ID}); err != nil {
+			return fmt.Errorf("natmap: nat_exit_addr: put %s: %w", p, err)
+		}
+		*undo = append(*undo, func() error {
+			if existed {
+				return t.Addr.Put(addrKey(p), old.value)
+			}
+			return t.deleteAddr(p)
+		})
+	}
+
+	_, hadBlock := snap.blocks[bk]
+	if err := t.Block.Put(bk, natprog.NatExitBlockValue{RuleId: rule.ID}); err != nil {
+		return fmt.Errorf("natmap: nat_exit_block: put %s: %w", rule.Block, err)
+	}
+	if !hadBlock {
+		*undo = append(*undo, func() error { return t.deleteBlock(bk) })
+	}
+	return nil
+}
+
+// overlapping reports an exit prefix of the rule id that overlaps an unexpired
+// prefix another rule holds, in either direction, and the prefix it overlaps.
+func overlapping(id uint32, want map[netip.Prefix]struct{}, snap exitSnapshot,
+	now uint64) (netip.Prefix, netip.Prefix, bool) {
+	held := make(map[netip.Prefix]struct{}, len(snap.addrs))
+	sorted := make([]netip.Prefix, 0, len(snap.addrs))
+	for p, e := range snap.addrs {
+		if e.value.RuleId == id || e.expired(now) {
+			continue
+		}
+		held[p] = struct{}{}
+		sorted = append(sorted, p)
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		if c := sorted[i].Addr().Compare(sorted[j].Addr()); c != 0 {
+			return c < 0
+		}
+		return sorted[i].Bits() < sorted[j].Bits()
+	})
+	for p := range want {
+		// Held prefixes that contain p, p itself included.
+		for bits := 0; bits <= p.Bits(); bits++ {
+			anc, err := p.Addr().Prefix(bits)
+			if err != nil {
+				continue
+			}
+			if _, ok := held[anc]; ok {
+				return p, anc, true
+			}
+		}
+		// Held prefixes inside p start at an address inside p.
+		i := sort.Search(len(sorted), func(i int) bool { return sorted[i].Addr().Compare(p.Addr()) >= 0 })
+		if i < len(sorted) && p.Contains(sorted[i].Addr()) {
+			return p, sorted[i], true
+		}
+	}
+	return netip.Prefix{}, netip.Prefix{}, false
 }
 
 func (t *ExitTables) checkDrain(drain time.Duration) error {
@@ -376,6 +490,9 @@ func (t *ExitTables) deleteBlock(k natprog.NatExitBlockKey) error {
 // prefix the rule does not hold is an error and nothing is changed. Drain never
 // moves a deadline later, and an entry whose deadline has passed stays expired.
 func (t *ExitTables) Drain(id uint32, prefixes []netip.Prefix, drain time.Duration) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	if err := t.checkDrain(drain); err != nil {
 		return fmt.Errorf("natmap: exit rule %d: %w", id, err)
 	}
@@ -407,6 +524,9 @@ func (t *ExitTables) Drain(id uint32, prefixes []netip.Prefix, drain time.Durati
 // RemovePrefixes removes the given prefixes of rule id at once, with no drain.
 // A prefix the rule does not hold is an error and nothing is changed.
 func (t *ExitTables) RemovePrefixes(id uint32, prefixes []netip.Prefix) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	snap, err := t.snapshot()
 	if err != nil {
 		return err
@@ -425,17 +545,21 @@ func (t *ExitTables) RemovePrefixes(id uint32, prefixes []netip.Prefix) error {
 
 // Remove removes every entry of rule id at once, with no drain, marks the rule
 // inactive so it admits no new session, and takes the rule's dedicated sessions
-// with it: their rows are deleted and the rule's session count is set to zero,
-// so the identifier can be given to another rule with a clean budget. Only the
-// rule's own entries are touched. Removing a rule that is not held is not an
-// error.
+// with it: after a short grace for any admission already past the active check,
+// their rows are deleted and the rule's session count and refusal counts are
+// set to zero, so the identifier can be given to another rule that inherits
+// nothing. Only the rule's own entries are touched. Removing a rule that is not
+// held is not an error.
 func (t *ExitTables) Remove(id uint32) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	snap, err := t.snapshot()
 	if err != nil {
 		return err
 	}
-	// The rule goes inactive first, so nothing admits a session while its
-	// rows are removed.
+	// The rule goes inactive first, so no new admission starts while its rows
+	// are removed.
 	if err := t.Rules.Put(id, natprog.NatExitRule{}); err != nil {
 		return fmt.Errorf("natmap: nat_exit_rule: clear %d: %w", id, err)
 	}
@@ -450,12 +574,20 @@ func (t *ExitTables) Remove(id uint32) error {
 			errs = append(errs, t.deleteBlock(k))
 		}
 	}
+	// An admission that read the rule as active just before it was cleared
+	// finishes within microseconds. Waiting past that, before the rows and
+	// counts are taken away, means none of its writes can land after them.
+	grace := t.Grace
+	if grace == 0 {
+		grace = DefaultExitGrace
+	}
+	time.Sleep(grace)
 	errs = append(errs, t.dropSessions(id))
 	return errors.Join(errs...)
 }
 
 // dropSessions deletes the dedicated session rows of rule id and resets the
-// rule's session count. It does nothing when the table carries no session maps.
+// rule's session count and refusal counts. It does nothing when the table carries no session maps.
 func (t *ExitTables) dropSessions(id uint32) error {
 	var errs []error
 	if t.Conns != nil {
@@ -482,12 +614,28 @@ func (t *ExitTables) dropSessions(id uint32) error {
 			errs = append(errs, fmt.Errorf("natmap: nat_exit_sessions: reset %d: %w", id, err))
 		}
 	}
+	for name, table := range map[string]Table{"nat_exit_refused": t.Refused, "nat_exit_refused_full": t.RefusedFull} {
+		if table == nil {
+			continue
+		}
+		cpus, err := ebpf.PossibleCPU()
+		if err != nil {
+			errs = append(errs, fmt.Errorf("natmap: %s: count the CPUs: %w", name, err))
+			continue
+		}
+		if err := table.Put(id, make([]uint64, cpus)); err != nil {
+			errs = append(errs, fmt.Errorf("natmap: %s: reset %d: %w", name, id, err))
+		}
+	}
 	return errors.Join(errs...)
 }
 
 // Reap deletes every draining entry whose deadline has passed. The datapath
 // already ignores them; this frees their slots. It returns how many it removed.
 func (t *ExitTables) Reap() (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	snap, err := t.snapshot()
 	if err != nil {
 		return 0, err

@@ -89,8 +89,4 @@ const (
 // within their packed structs, so they are genuinely 2-byte aligned despite the
 // packed attribute.
 //
-// -mcpu=v3 lets the dedicated session budget read the value its own atomic add
-// returned, which the default instruction set cannot express. It needs kernel
-// 5.12 or later.
-//
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cflags "-O2 -g -mcpu=v3 -Wall -Wno-address-of-packed-member -idirafter /usr/include/x86_64-linux-gnu -idirafter /usr/include/aarch64-linux-gnu" -target bpfel,bpfeb -type conn_key -type conn_value -type shard_config -type nat_traffic_counter -type src_allow_key -type src_allow_value -type src_filter_config -type src_denied_key -type src_denied_value -type vlan_egress_value -type exit_block_key -type exit_block_value -type exit_addr_key -type exit_addr_value -type exit_rule -type exit_conn_value -type exit_probe_args Nat nat.c
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cflags "-O2 -g -Wall -Wno-address-of-packed-member -idirafter /usr/include/x86_64-linux-gnu -idirafter /usr/include/aarch64-linux-gnu" -target bpfel,bpfeb -type conn_key -type conn_value -type shard_config -type nat_traffic_counter -type src_allow_key -type src_allow_value -type src_filter_config -type src_denied_key -type src_denied_value -type vlan_egress_value -type exit_block_key -type exit_block_value -type exit_addr_key -type exit_addr_value -type exit_rule -type exit_conn_value -type exit_probe_args Nat nat.c

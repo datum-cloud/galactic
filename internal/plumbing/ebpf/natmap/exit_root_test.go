@@ -9,22 +9,30 @@ import (
 	"net/netip"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf/rlimit"
 
 	"go.datum.net/galactic/internal/plumbing/ebpf/natprog"
 )
 
-// TestExitTablesOverLoadedMaps drives ExitTables over the real maps and reads
-// the result back through the datapath's own lookups, so the Go key layouts
-// and the C ones cannot drift apart.
-func TestExitTablesOverLoadedMaps(t *testing.T) {
+// requireRoot skips the test unless it runs as root, which loading BPF maps
+// needs, and lifts the locked-memory limit.
+func requireRoot(t *testing.T) {
+	t.Helper()
 	if os.Geteuid() != 0 {
 		t.Skip("test requires root to load BPF maps; re-run via sudo")
 	}
 	if err := rlimit.RemoveMemlock(); err != nil {
 		t.Fatalf("rlimit.RemoveMemlock: %v", err)
 	}
+}
+
+// TestExitTablesOverLoadedMaps drives ExitTables over the real maps and reads
+// the result back through the datapath's own lookups, so the Go key layouts
+// and the C ones cannot drift apart.
+func TestExitTablesOverLoadedMaps(t *testing.T) {
+	requireRoot(t)
 	var objs natprog.NatObjects
 	if err := natprog.LoadNatObjects(&objs, nil); err != nil {
 		t.Fatalf("load objects: %v", err)
@@ -40,6 +48,7 @@ func TestExitTablesOverLoadedMaps(t *testing.T) {
 		Refused:     KernelTable{Map: objs.NatExitRefused},
 		RefusedFull: KernelTable{Map: objs.NatExitRefusedFull},
 		Settings:    DefaultExitSettings(),
+		Grace:       time.Millisecond,
 	}
 	rule := ExitRule{
 		ID: 3, EncapSrc: netip.MustParseAddr("fc00:1::5"), TenantArg: 0x1234, Block: netip.MustParsePrefix("fd00:3::/96"),
@@ -137,12 +146,7 @@ func TestExitTablesOverLoadedMaps(t *testing.T) {
 // TestExitPut4096PrefixesOverLoadedMaps puts one rule of 4,096 host prefixes
 // through the table and resolves each of them in the datapath.
 func TestExitPut4096PrefixesOverLoadedMaps(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("test requires root to load BPF maps; re-run via sudo")
-	}
-	if err := rlimit.RemoveMemlock(); err != nil {
-		t.Fatalf("rlimit.RemoveMemlock: %v", err)
-	}
+	requireRoot(t)
 	var objs natprog.NatObjects
 	if err := natprog.LoadNatObjects(&objs, nil); err != nil {
 		t.Fatalf("load objects: %v", err)

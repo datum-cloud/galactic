@@ -973,15 +973,23 @@ static NAT_ALWAYS_INLINE void count_local(__u32 stat)
 //                   starts with the tenant's identity, so two tenants that
 //                   choose the same block never share a rule, and a lookup
 //                   from the wrong tenant finds nothing. The tenant is named
-//                   the way conn_key names it: encap_src, the source address
-//                   of the SRv6 outer header, plus tenant_arg, the Argument of
-//                   that source SID. Both are already read on every forward
-//                   leg, so a leg looks up the rule with no extra state. The
-//                   control plane writes one entry per (encap_src, tenant_arg,
-//                   block) of each workload, and rewrites it when the
-//                   workload moves to another node. Until each tenant carries
-//                   its own Argument, tenant_arg is one constant and the
-//                   tenant is told apart by encap_src alone.
+//                   the way conn_key names it: encap_src, plus tenant_arg.
+//                   Both are already read on every forward leg, so a leg can
+//                   look up the rule with no extra state.
+//
+//                   encap_src is the tenant's source SID: the worker node's
+//                   address with the VPC's Argument written into it, so it is
+//                   one address per VPC per node, and two VPCs on one node
+//                   can hold the same block. tenant_arg is read from where the
+//                   packet arrives, and it differs by path. A packet over the
+//                   fabric carries it in the outer destination, which is the
+//                   shard's own SID, so it is the shard's constant. A packet
+//                   that arrives bare on a pair's NAT end takes it from the
+//                   pair's SID, so it is the VPC's Argument. A workload
+//                   whose traffic can take both paths needs both entries, one
+//                   with each tenant_arg, and the control plane writes them
+//                   together. It rewrites them when the workload moves to
+//                   another node.
 //   nat_exit_addr   exit address -> rule. An LPM trie whose key starts with the
 //                   address family, so an IPv4-mapped IPv6 address never
 //                   matches an IPv4 entry. An entry is live, or draining until
@@ -1335,10 +1343,14 @@ static NAT_ALWAYS_INLINE int exit_session_admit(__u32 rule_id, const struct conn
 	if (!sessions)
 		return exit_refuse(rule_id, NAT_EXIT_ADMIT_NO_RULE);
 
-	// The count this session would make, from the value the add itself saw.
-	// Concurrent admissions each see their own place in line, so the
-	// sessions of one rule never pass its budget.
-	__u32 taken = __sync_fetch_and_add(sessions, 1) + 1;
+	// Take a place, then read the count. The read follows this CPU's own add,
+	// so it includes this session and every add that came before it. A session
+	// is admitted only when that count is within the budget, so the admitted
+	// sessions of a rule never pass it. Two admissions racing for the last
+	// place can both read the over-budget count and both refuse; the next
+	// attempt succeeds once they give their places back.
+	__sync_fetch_and_add(sessions, 1);
+	__u32 taken = *(volatile __u32 *) sessions;
 	if (taken > rule->budget) {
 		__sync_fetch_and_add(sessions, (__u32) -1);
 		return exit_refuse(rule_id, NAT_EXIT_ADMIT_BUDGET);
