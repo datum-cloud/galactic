@@ -97,7 +97,10 @@ opening a PR, make sure an issue exists for the work, then:
 1. Reference it in the PR title or description, for example `Fixes #123` or
    `Refs #123`. A full `github.com/<owner>/<repo>/issues/<N>` URL also works.
 2. Assign the issue to the PR author (the account that opens the PR). The check
-   fails when the issue is unassigned or assigned to someone else.
+   fails when the issue is unassigned or assigned to someone else. Assignment
+   also tells humans and agents that someone is working on a resolution now, so
+   assign the issue when you start the work, not when you open the PR, and do
+   not start an issue that is assigned to someone else.
 3. Keep the issue open. A closed issue fails the check.
 4. Reference a task, not an Epic. An issue of type Epic is rejected; use one of
    its child issues. Pull requests are not accepted as references.
