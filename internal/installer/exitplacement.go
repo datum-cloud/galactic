@@ -287,13 +287,12 @@ func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
 // servesEveryClass reports whether shard can take a ruled workload's flows of
 // every translation class the node routes. A dedicated row replaces the group
 // for all of the workload's flows, NAT64 and shared-address ones included, so a
-// shard that cannot translate one of the classes, or that ordinary placement
-// holds back as a NAT64 standby, would break that class for the workload.
-// Placement therefore ranks only shards ordinary placement could use for each
-// class. A node with a NAT66-only shard set and no NAT64 class needs only
-// NAT66, and a standby shard is held out only where a NAT64 class is routed,
-// as ordinary placement holds it. When no shard qualifies, the workload falls
-// back to ordinary placement and the gap is reported.
+// shard that cannot translate one of the classes would break that class for
+// the workload. A NAT64 standby is never ranked on a node that routes NAT64,
+// although ordinary placement holds one out only while a sibling that is not a
+// standby is alive. A node that routes no NAT64 class needs only NAT66 and
+// ignores the standby flag. When no shard qualifies, the workload falls back to
+// ordinary placement and the gap is reported.
 func servesEveryClass(shard *bgpv1alpha1.EgressShard, classes []egressroutemap.TranslationClass) bool {
 	for _, class := range classes {
 		if !translates(shard.Status, class) || (class.NAT64 && shard.Spec.NAT64Standby) {

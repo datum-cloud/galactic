@@ -164,15 +164,12 @@ func TestExitPlacementNeedsOnlyNAT66WhereNoNAT64ClassIsRouted(t *testing.T) {
 func TestExitPlacementAcceptsAShardThatTranslatesTheWellKnownPrefix(t *testing.T) {
 	shards := threeShards()
 	idx := firstRanked(shards)
+	// Shards other than idx have an IPv4 address but do not say they translate
+	// the well-known prefix, so only the flag tells them apart from idx.
 	for i := range shards {
 		shards[i].Status.ShardAddressIPv4 = "192.0.2.1"
 	}
 	shards[idx].Status.TranslatesWellKnownPrefix = true
-	for i := range shards {
-		if i != idx {
-			shards[i].Status.ShardAddressIPv4 = ""
-		}
-	}
 	h := newExitHarnessFor(t, exitSnap(shards),
 		egressroutemap.NAT66Class, egressroutemap.NAT64Class(egressroutemap.WellKnownPrefix))
 	if _, err := h.p.sweep(context.Background()); err != nil {

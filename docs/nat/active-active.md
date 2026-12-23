@@ -376,11 +376,12 @@ advertises it, so every flow of the workload goes to one shard.
   ranks the same set of shards gets the same order. The node ranks every
   `EgressShard` in its namespace that has a `status.shardSID`, is `Programmed`
   and `Ready`, is not being deleted, and serves every translation class the
-  node routes: NAT66, and each configured NAT64 prefix, with none of those
-  NAT64 classes holding it back as a standby. A dedicated row replaces the group
-  for all of the workload's flows, NAT64 and shared-address ones included, so a
-  shard that cannot translate one class, or that ordinary placement holds back,
-  would break it for the workload. A shard failing any of these is dropped
+  node routes: NAT66, and each configured NAT64 prefix. A NAT64 standby is
+  never ranked on a node that routes NAT64, although ordinary placement holds
+  one out only while a sibling that is not a standby is alive. A dedicated row
+  replaces the group for all of the workload's flows, NAT64 and shared-address
+  ones included, so a shard that cannot translate one class would break it for
+  the workload. A shard failing any of these is dropped
   before ranking and does not shift the order. The node then picks the first
   shard in the order that it can reach and that is not draining. The next one
   is the standby. Different workloads rank differently, so they spread. The

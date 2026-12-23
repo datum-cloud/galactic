@@ -37,10 +37,12 @@
 //     that has a status.shardSID, is Programmed and Ready, and is not being
 //     deleted, and serves every translation class the node routes: it
 //     translates NAT66, and each NAT64 prefix the node is configured with, and
-//     none of those NAT64 classes holds it back as a standby (spec.nat64Standby).
-//     A dedicated row replaces the group for all of the workload's flows,
-//     NAT64 and shared-address ones included, so a shard ordinary placement
-//     would not use for one of those classes must not take the workload. An
+//     is not a NAT64 standby (spec.nat64Standby) while the node routes a NAT64
+//     class. A NAT64 standby is never ranked on a node that routes NAT64,
+//     although ordinary placement holds one out only while a sibling that is
+//     not a standby is alive. A dedicated row replaces the group for all of the
+//     workload's flows, NAT64 and shared-address ones included, so a shard
+//     that cannot translate one of those classes must not take the workload. An
 //     EgressShard that fails any of these is dropped before ranking, not
 //     ranked and skipped, so it does not shift the order. A node that routes
 //     no NAT64 class ignores the NAT64 side and the standby flag.
