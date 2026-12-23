@@ -8,7 +8,8 @@
 // /metrics on --metrics-listen. The "ledger" and "grant" commands are
 // the operator's internal provisioning path: they create allocation ledgers
 // and connector grants, print a new credential exactly once, and rotate,
-// disable or retire connectors.
+// disable or retire connectors; "ledger show" lists a ledger's entries and
+// writes nothing.
 package main
 
 import (
@@ -17,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/netip"
@@ -24,6 +26,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -31,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -40,6 +44,7 @@ import (
 	"go.datum.net/galactic/internal/edge/admission"
 	"go.datum.net/galactic/internal/edge/masque/authority"
 	"go.datum.net/galactic/internal/edge/masque/endpoints"
+	"go.datum.net/galactic/internal/edge/masque/wake"
 	"go.datum.net/galactic/internal/edge/timing"
 	"go.datum.net/galactic/internal/logging"
 	"go.datum.net/galactic/internal/metadata"
@@ -70,8 +75,8 @@ func newRootCommand() *cobra.Command {
 	return cmd
 }
 
-// newClient returns an uncached API client.
-func newClient() (client.Client, error) {
+// newClient returns an uncached API client that can also watch.
+func newClient() (client.WithWatch, error) {
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(galacticv1alpha1.AddToScheme(scheme))
@@ -82,8 +87,17 @@ func newClient() (client.Client, error) {
 	}
 	// Every call gives up well before its two-second budget would let a
 	// stale answer through.
+	watcher, err := client.NewWithWatch(rest.CopyConfig(cfg), client.Options{Scheme: scheme})
+	if err != nil {
+		return nil, err
+	}
 	cfg.Timeout = 2 * time.Second
-	return client.New(cfg, client.Options{Scheme: scheme})
+	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		return nil, err
+	}
+	// The timeout would end every watch, so they have a client without it.
+	return wake.Watching(c, watcher), nil
 }
 
 func requireNamespace(ns string) error {
@@ -97,6 +111,7 @@ type serveOptions struct {
 	provider, providerSA, cell, listen, metricsListen, certFile, keyFile, audience string
 	sweep, maxSkew                                                                 time.Duration
 	resolverAddresses                                                              []string
+	workloadIdentity                                                               bool
 }
 
 func newServeCommand(namespace *string) *cobra.Command {
@@ -122,12 +137,10 @@ func newServeCommand(namespace *string) *cobra.Command {
 		"The cell's maximum wall-clock error; must match galactic-controller's and galactic-edge's")
 	f.StringSliceVar(&o.resolverAddresses, "resolver-address", nil,
 		"Private DNS resolver IPv6 address an authorized key's routes may include as a /128 outside its VPC; repeatable")
+	f.BoolVar(&o.workloadIdentity, "workload-identity", false,
+		"Write each NetworkWorkloadIdentity's pool and configuration in this cell, for the provider's token admission")
 	return cmd
 }
-
-// authorizedKeyInterval is how often MASQUEAuthorizedKeys are reconciled
-// into grant records.
-const authorizedKeyInterval = 2 * time.Second
 
 func serve(parent context.Context, namespace string, o *serveOptions) error {
 	if err := requireNamespace(namespace); err != nil {
@@ -174,9 +187,13 @@ func serve(parent context.Context, namespace string, o *serveOptions) error {
 	metricsSrv := newMetricsServer(o.metricsListen)
 	go (&endpoints.FenceController{Client: c, Namespace: namespace, Provider: o.provider}).Run(ctx)
 	go a.RunSweeps(ctx, o.sweep)
-	go a.RunSessions(ctx, authority.SessionFlushInterval)
+	go a.RunSessions(ctx)
 	go (&authority.AuthorizedKeyController{Client: c, Namespace: namespace, Provider: o.provider, Cell: o.cell,
-		ResolverAddresses: resolvers, Log: slog.Default()}).Run(ctx, authorizedKeyInterval)
+		ResolverAddresses: resolvers, Log: slog.Default()}).Run(ctx)
+	if o.workloadIdentity {
+		go (&authority.WorkloadIdentityController{Client: c, Namespace: namespace, Provider: o.provider, Cell: o.cell,
+			Log: slog.Default()}).Run(ctx)
+	}
 	errc := make(chan error, 2)
 	go func() { errc <- srv.ListenAndServeTLS("", "") }()
 	go func() { errc <- metricsSrv.ListenAndServe() }()
@@ -244,8 +261,87 @@ func newLedgerCommand(namespace *string) *cobra.Command {
 	f.StringVar(&cell, "cell", "", "Cell name (required)")
 	f.StringVar(&connectors, "connectors", "", "Reserved IPv6 /80 the connector /96s come from (required)")
 	f.StringVar(&pools, "pools", "", "Reserved IPv6 /80 the attachment /120 pools come from (required)")
-	cmd.AddCommand(initCmd)
+	cmd.AddCommand(initCmd, newLedgerShowCommand(namespace))
 	return cmd
+}
+
+func newLedgerShowCommand(namespace *string) *cobra.Command {
+	var vpc, cell, output string
+	cmd := &cobra.Command{
+		Use:   "show",
+		Short: "List the entries of a VPC's allocation ledger in a cell, and what refers to each; writes nothing",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if err := requireNamespace(*namespace); err != nil {
+				return err
+			}
+			ref, err := parseVPC(vpc)
+			if err != nil {
+				return err
+			}
+			if cell == "" {
+				return errors.New("--cell is required")
+			}
+			if output != "table" && output != "json" {
+				return fmt.Errorf("--output %q is not table or json", output)
+			}
+			c, err := newClient()
+			if err != nil {
+				return err
+			}
+			r, err := authority.Ledgers{Client: c, Namespace: *namespace, Now: time.Now}.Show(cmd.Context(), ref, cell)
+			if err != nil {
+				return err
+			}
+			if output == "json" {
+				return printJSON(cmd, r)
+			}
+			return printLedger(cmd.OutOrStdout(), r)
+		},
+	}
+	f := cmd.Flags()
+	f.StringVar(&vpc, "vpc", "", "VPC as namespace/name (required)")
+	f.StringVar(&cell, "cell", "", "Cell name (required)")
+	f.StringVarP(&output, "output", "o", "table", "Output format: table or json")
+	return cmd
+}
+
+// printLedger writes r as a summary line and a table of its entries. KEYS
+// names each MASQUEAuthorizedKey mapping to an entry, marking a disabled one,
+// or "-" when none does.
+func printLedger(w io.Writer, r *authority.LedgerReport) error {
+	retired := 0
+	for _, e := range r.Entries {
+		if e.Retired {
+			retired++
+		}
+	}
+	if _, err := fmt.Fprintf(w, "%s: VPC %s (%s) in cell %s, %d of %d entries, %d retired\n", r.Name,
+		r.VPC.Selector(), r.VPC.UID, r.Cell, len(r.Entries), r.Limit, retired); err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	if _, err := fmt.Fprintln(tw, "CONNECTOR\tPREFIX\tPOOL\tCREATED\tRETIRED\tRECORD\tKEYS"); err != nil {
+		return err
+	}
+	for _, e := range r.Entries {
+		keys := make([]string, 0, len(e.Keys))
+		for _, k := range e.Keys {
+			if k.Enabled {
+				keys = append(keys, k.Name)
+			} else {
+				keys = append(keys, k.Name+" (disabled)")
+			}
+		}
+		if len(keys) == 0 {
+			keys = append(keys, "-")
+		}
+		if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%t\t%t\t%s\n", e.Connector, e.Prefix, e.Pool,
+			e.Created.UTC().Format(time.RFC3339), e.Retired, e.Record, strings.Join(keys, ",")); err != nil {
+			return err
+		}
+	}
+	return tw.Flush()
 }
 
 func newGrantCommand(namespace *string) *cobra.Command {

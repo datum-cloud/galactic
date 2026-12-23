@@ -15,13 +15,15 @@ Images:
 
 `config/masque` holds the manifests. None of them is in the root `config/kustomization.yaml`. CI stamps both images into the `galactic-kustomize` bundle at the tag of the same build, so an overlay of that bundle needs no image pin. The TUN device plugin's image is a third-party image pinned by digest, which CI does not stamp or mirror.
 
-| Path                                                | Applies                                                                                                                                                                      | Needs from an overlay                                                                                                                 |
-| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `config/galactic-edge/tun-device-plugin`            | DaemonSet `galactic-system/tun-device-plugin`, which serves `devic.es/tun` on the nodes labeled `galactic.datumapis.com/node=edge` and `galactic.datumapis.com/edge=enabled` | Nothing                                                                                                                               |
-| `config/masque`                                     | Namespace `masque-system`, both ServiceAccounts, the authority's RBAC, and the `EdgeProvider` named `masque`                                                                 | Nothing                                                                                                                               |
-| `config/masque/authority`                           | The `masque-authority` Deployment and Service                                                                                                                                | `--cell`, and Secret `masque-authority-tls` for `masque-authority.masque-system.svc`                                                  |
-| `config/masque/provider`                            | The `masque-provider` Deployment. It ships no Service                                                                                                                        | `--authority`, Secret `masque-provider-tls` for that name, ConfigMap `masque-authority-ca` (`ca.crt`), and how clients reach the pods |
-| `config/masque/provider/components/public-listener` | The `EdgeService` and `EdgeListener` of the public listener, the provider's read access to that `EdgeService`, and `--listener-service`                                      | The ingress gVPC's UID and `/64`, and the listener's addresses ([public listener](#public-listener))                                  |
+| Path                                                  | Applies                                                                                                                                                                      | Needs from an overlay                                                                                                                 |
+| ----------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `config/galactic-edge/tun-device-plugin`              | DaemonSet `galactic-system/tun-device-plugin`, which serves `devic.es/tun` on the nodes labeled `galactic.datumapis.com/node=edge` and `galactic.datumapis.com/edge=enabled` | Nothing                                                                                                                               |
+| `config/masque`                                       | The admission policies and shared ClusterRoles, plus `stack/` and `registration/`: Namespace `masque-system`, both ServiceAccounts, their RBAC and `EdgeProvider/masque`     | Nothing                                                                                                                               |
+| `config/masque/authority`                             | The `masque-authority` Deployment and Service                                                                                                                                | `--cell`, and Secret `masque-authority-tls` for `masque-authority.masque-system.svc`                                                  |
+| `config/masque/provider`                              | The `masque-provider` Deployment. It ships no Service                                                                                                                        | `--authority`, Secret `masque-provider-tls` for that name, ConfigMap `masque-authority-ca` (`ca.crt`), and how clients reach the pods |
+| `config/masque/provider/components/public-listener`   | The `EdgeService` and `EdgeListener` of the public listener, the provider's read access to that `EdgeService`, and `--listener-service`                                      | The ingress gVPC's UID and `/64`, and the listener's addresses ([public listener](#public-listener))                                  |
+| `config/masque/provider/components/workload-identity` | `--workload-identity`, the namespace `masque-workload-identity`, and the provider's read access to the networks' configurations, `EdgeService`s and VPCs                     | Nothing. Each network then needs a pool and a configuration ([workload identity admission](#workload-identity-admission))             |
+| `config/masque/workload-identity-pool`                | One network's pool `EdgeService`                                                                                                                                             | The VPC's namespace, name and UID, the pool's prefix and client pool, and its traffic policies                                        |
 
 The [certificates](#certificates) section covers both Secrets and the CA.
 For shared logical gateway hostnames, use [managed endpoints](#managed-endpoints)
@@ -66,14 +68,16 @@ its retained fence contain no copied cell/metro fields. The provider has no
 per-VPC/cell ledgers retain their existing cell scope; a grant from another
 cell remains unauthorized.
 
-`provider` selects a local named `EdgeProvider`, not placement. The runtime
-supports independently selectable providers in one API/namespace: `--provider`
+`provider` selects a local named `EdgeProvider`, not placement. `--provider`
 selects registrations and EdgeInstance membership, and the authority rejects
 other providers' registrations. Each EdgeProvider has its own approval and
-ServiceAccount identities. The default bundle instantiates `masque`, but does
-not impose a singleton provider API.
+ServiceAccount identities. The default bundle instantiates `masque` in
+`masque-system`. A cell can run more providers, each as its own stack in its
+own namespace ([more than one provider stack](#more-than-one-provider-stack)):
+the authority keeps its ledgers and grant records in its namespace, so two
+stacks can't share one.
 
-`certificateRef.name` identifies a same-namespace `kubernetes.io/tls` Secret.
+`certificateRef.name` identifies a `kubernetes.io/tls` Secret in the provider's certificate namespace: the endpoint's own namespace by default, or the one `--certificate-namespace` names.
 `certificateRef.revision` is lowercase SHA-256 of the leaf certificate DER,
 matching `TLSCertificate.status.certificateRevision`, never an expiry ordering.
 The Secret contains `tls.crt` and `tls.key` and this annotation:
@@ -89,12 +93,31 @@ checks the named registration certificate reference, exact fingerprint, matching
 key, SAN hostname and validity. Runtime trusts the authorized delivery writer;
 external probes must verify public WebPKI trust and packet reachability.
 
-The base provider Role cannot read any Secrets or ConfigMaps. For each provider,
-trusted provisioning grants `get` by exact `resourceNames` for its delivered
-TLS Secrets and hostname fences only, as in the [rendered overlay fixture](../../tests/manifests/masque/endpoint-access/kustomization.yaml).
-Use a separately bound Role per provider. Derive this allowlist from trusted
-delivery inventory, not a registration's requested Secret name. Never grant
-collection reads or ConfigMap writes. During rotation authorize both Secret
+Before the provider image that watches rolls out, any Role you render yourself
+that grants only `get` on the TLS Secrets, or only `get` on the listener's
+`EdgeService`, must gain `list` and `watch` on the same Secrets and the same
+`EdgeService`. Until it does, a Secret the provider cannot watch leaves every
+endpoint unserved, and an `EdgeService` it cannot watch leaves the listener
+adapter on backoff checks.
+
+The base provider Role cannot read any Secrets or ConfigMaps. Give the
+certificates a namespace of their own that holds nothing else, set the
+provider's `--certificate-namespace` to it, and grant the provider `get`,
+`list` and `watch` on Secrets in that namespace and no Secret rights anywhere
+else. The provider watches each Secret by name. The endpoints' namespace holds
+the grant records and the authority's key, so the provider reads no Secret
+there. Because the certificate namespace holds only endpoint certificates, a
+grant on the whole namespace is fine, and a grant scoped to the delivered
+Secrets by exact `resourceNames` works too. Grant `get` on the hostname fences
+in the endpoints' namespace by exact `resourceNames`, as in the
+[rendered overlay fixture](../../tests/manifests/masque/endpoint-access/kustomization.yaml).
+Use a separately bound Role per provider. If the grant is scoped by
+`resourceNames`, derive them from trusted delivery inventory, not a
+registration's requested Secret name. The runtime watches each Secret its
+endpoints name with a `metadata.name` field selector, which RBAC authorizes
+against either form of grant, so a Secret it is not granted cannot be watched
+and only its endpoint is not served. Never grant ConfigMap writes. During
+rotation with scoped grants, authorize both Secret
 names until the new revision is acknowledged. For upgrades, stage these named
 grants and the new authority before switching providers and removing old RBAC;
 the old provider binding must no longer grant broad access after rollout.
@@ -143,7 +166,7 @@ live route/VRF correctness or certify a particular staging client's continuity.
 
 ### Activation, readiness and revocation
 
-The runtime polls every two seconds. Each endpoint switches certificate and
+The runtime watches `MASQUEEndpoint` objects, and each TLS Secret they name by that Secret's name, and acts on each change as it arrives; it does not poll. It reads a Secret and a fence by name, since the provider may not list or watch Secrets or ConfigMaps as a whole. A Secret that is created, updated in place or deleted runs a pass, so a served endpoint whose Secret is deleted stops serving on that event, and an endpoint whose Secret does not exist yet or does not match its certificate revision is served when the Secret does. The grant authority's fence controller records the revision a fence accepts in the endpoint's `masque.galactic.datumapis.com/fence-revision` annotation, and the endpoint watch reports that change, so a fence written after its endpoint, or at a new revision, is picked up on an event. The runtime also runs a pass when the provider becomes Ready, when the listener binds or stops, and when the transport epoch changes. A broken watch stops serving what rests on it at once, which is within the staleness bound: the endpoint watch takes every endpoint down, and a Secret's watch only the endpoints whose certificate came from that Secret. Serving resumes after the watch re-reads the state. A watch the server closed counts as broken if it is not open again within 2 seconds. A change the watches reported that no pass has yet confirmed is served for at most `MaxStaleness` (10 seconds) after the first such change, however many others follow it. A watch the API refuses, as for a missing grant, is logged once with the API's error and retried with a capped backoff. Each endpoint switches certificate and
 registration together after validation. Same-expiry and shorter-lived rekeys
 are supported. Replacements cancel and drain that endpoint's active requests
 before activation, including emergency rekeys; clients reconnect. Other
@@ -271,12 +294,15 @@ administrative bootstrap API, including `Init`. Provision ledgers explicitly;
 the broker must never initialize them as a side effect of a grant request.
 
 The upstream `config/masque/endpoint-status-policy.yaml` restricts status writes
-by `system:serviceaccount:masque-system:masque-provider` to the authenticated
-pod's `ei-<podUID>` entry and preserves every other entry. Install the policy
-and binding with runtime RBAC; adapt its username if renaming the namespace or
-ServiceAccount. Providers need pod-bound tokens with the Kubernetes pod UID
-authentication extra. Managed listeners disable TLS session tickets so a new
-connection cannot bypass certificate selection through session resumption.
+by a stack's provider, the ServiceAccount `masque-provider` of any namespace,
+to endpoints in its own namespace and to the authenticated pod's
+`ei-<podUID>` entry, and preserves every other entry. Install the policy and
+binding with runtime RBAC. The policies match the ServiceAccount names
+`masque-provider` and `masque-authority`, so keep those names and give each
+stack its own namespace. Providers need pod-bound tokens with the Kubernetes
+pod UID authentication extra. Managed listeners disable TLS session tickets
+so a new connection cannot bypass certificate selection through session
+resumption.
 
 Providers include the locally resolved named endpoint reference in `/v1/authorize`; the authority compares
 it to the credential record and rechecks registration/fences during refresh.
@@ -351,6 +377,42 @@ The provider Deployment uses a rolling update. A connector that moves to a new p
 
 To take MASQUE out of a cell, delete the provider overlay first so its pods release their routes, then the authority overlay, then `config/masque`. Delete `config/galactic-edge/tun-device-plugin` last, and only once no other `PacketAccess` provider in the cell requests `devic.es/tun`. Pods already running keep their device, but new ones stay Pending.
 
+### More than one provider stack
+
+A stack is one authority and its provider pods, with their endpoints,
+authorized keys, ledgers and grant records. Each stack runs in its own
+namespace and is identified by it: its ServiceAccounts are
+`<namespace>/masque-authority` and `<namespace>/masque-provider`.
+`config/masque` installs the default stack, `masque` in `masque-system`.
+
+`config/masque` splits into the parts every stack shares and the parts each
+stack has:
+
+| Path                         | Holds                                                                                                                                            | Per stack        |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------- |
+| `config/masque`              | the three admission policies and their bindings, and the ClusterRoles `masque-authority`, `masque-authority-tenant` and `masque-provider-tenant` | no, applied once |
+| `config/masque/stack`        | the Namespace, both ServiceAccounts, the Roles and RoleBindings, and the ClusterRoleBinding `masque-authority`                                   | yes              |
+| `config/masque/registration` | `EdgeProvider/masque`, listing the provider's ServiceAccount                                                                                     | yes              |
+| `config/masque/approval`     | `EdgeProviderApproval/masque`                                                                                                                    | yes              |
+
+To add a stack, for example `masque-b` in `masque-b-system`:
+
+1. Render `config/masque/stack` with `namespace: masque-b-system`. Kustomize moves the Namespace, the ServiceAccounts, the Roles and the binding subjects. Rename the cluster-scoped ClusterRoleBinding, for example to `masque-b-authority`. Keep the ServiceAccount names: the admission policies match on them.
+2. Render `config/masque/registration` and `config/masque/approval` in a separate kustomization without a namespace field, and patch the EdgeProvider's and the approval's names to `masque-b` and `spec.serviceAccounts[0].namespace` to `masque-b-system`. Kustomize doesn't know `EdgeProvider` is cluster-scoped, so a namespace field would stamp one on it. Approval works as for the default stack: galactic-controller binds the provider role and admission policy to `masque-b-system/masque-provider`.
+3. In each tenant namespace the stack serves, bind `masque-authority-tenant` to `masque-b-system/masque-authority` and `masque-provider-tenant` to `masque-b-system/masque-provider`.
+4. Render the `authority` and `provider` overlays with `namespace: masque-b-system`, and set `--provider=masque-b` on both and `--provider-service-account=masque-b-system/masque-provider` on the authority.
+5. Create the stack's MASQUEEndpoints with `spec.provider: masque-b`, and its MASQUEAuthorizedKeys and ledgers, in `masque-b-system`.
+
+[`tests/manifests/masque/second-stack`](../../tests/manifests/masque/second-stack) composes steps 1 and 2.
+
+The admission policies cover every stack without a copy per stack:
+
+- `masque-endpoint-status` holds the ServiceAccount `masque-provider` of any namespace to endpoints in its own namespace, a pod-bound token and its own pod's `ei-<podUID>` acknowledgment.
+- `masque-endpoint-fence` holds the ServiceAccount `masque-authority` of any namespace to endpoints in its own namespace, and to changing only the fence-revision annotation.
+- `masque-authorized-key-status` lets only the ServiceAccount `masque-authority` of a key's own namespace write the key's status.
+
+One stack therefore can't write another stack's endpoint status, fence annotations or key status, even where RBAC would let it. A ServiceAccount named `masque-authority` in any namespace may write key status in that namespace if RBAC also grants it `masqueauthorizedkeys/status` there, so grant that only to a stack's authority. The envtests `TestEndpointPoliciesPerStack` and `TestAuthorizedKeyStatusPerStack` check both stacks.
+
 ### Public listener
 
 Clients reach the provider pods through the cell's public listener ([design](../designs/edge-public-listener.md)): one IPv6 and one IPv4 address that every gateway node in the cell advertises, delivered to the pods through Galactic. The bundle ships no Service. An overlay that keeps its own Service, `LoadBalancer` or `NodePort` leaves out the component below; the pods then listen on the pod network as before.
@@ -408,6 +470,29 @@ To keep the window to the DNS TTL:
 
 To roll back, remove the component from the overlay, add the Service back if it was removed, and apply. The pods roll back to the pod network. Then point the hostname at the Service's address again. The same window applies in reverse. Each pod deletes its listener attachment on shutdown, and pruning the overlay removes the listener's `EdgeService`, `EdgeListener` and policies.
 
+### Workload identity admission
+
+With `--workload-identity`, the provider also admits workloads by a token from an issuer the project registered, as the [workload identity design](../designs/masque/workload-identity.md) describes. A router sends a JWT to token admission and every other credential to the grant authority, unchanged, so operator grants and authorized keys keep their path. Without the flag, nothing changes.
+
+A network admits by identity while two objects exist for it in the cell:
+
+- its configuration: ConfigMap `workload-identity-<VPC UID>` in the namespace `masque-workload-identity`, labelled `masque.galactic.datumapis.com/workload-identity: config`, with the network's issuers, keys, audiences, rules and freshness stamp in `config.json`;
+- its pool: an `EdgeService` in the VPC's namespace, labelled `masque.galactic.datumapis.com/workload-identity: pool`, that core has admitted. Each session takes a `/112` from its one prefix.
+
+The provider lists and watches both, so a change to either takes effect without a restart. Until it has listed both, it refuses a request for a network it doesn't know yet as retryable, never as forbidden, and so it does for a network whose admitted pool it can't add yet. A provider whose token admission can't start exits rather than admit grant credentials alone. Its [metrics](../observability/masque.md#workload-identity-admission) show whether it follows the cluster.
+
+Each session is rechecked against its network's current configuration at every refresh, every 5 seconds. It ends when its issuer leaves the configuration, when the key that signed its credential leaves the issuer's key set, when the claims its issuer requires change, when a rule that admitted it is no longer listed, or when the routes its issuer's rules grant, taken together, change. A change undone before a session's next refresh isn't observed by it. Loosening an issuer's required claims ends its sessions too, and their clients rejoin under the new claims. A request being verified while its network's configuration changes is asked to retry, and is judged against the new configuration. Lowering an issuer's maximum token lifetime doesn't shorten sessions already admitted: each keeps its credential's expiry as its deadline, unless its pool lapses or another change ends it first.
+
+A provider admits at most `--max-workload-sessions` workloads at once, and at most `--max-workload-sessions-per-project` of one project, so no project takes them all. These limits bound the number of distinct workloads. Workloads still share the provider's sessions with connectors and their reconnects. A project is the path its configuration's audiences share, such as `/projects/<UID>`; a configuration whose audiences have different paths is refused. A device that reconnects keeps its place, with at most three sessions open or ending. A workload over either limit gets 503 with `Retry-After: 30`, and its token isn't spent. It gets `Retry-After: 5` when its project has a session of the same issuer and subject whose client has sent nothing for 12 seconds: that is probably the workload's own earlier session, about to end.
+
+Each token authorized is logged once, as `workload identity token authorized`, with its connector, the rules that admitted it and the configuration's revision. The adapter's `request admitted` line, for the same connector, follows once the session is prepared. The token itself is never logged.
+
+To serve a network:
+
+1. Include `config/masque/provider/components/workload-identity` in the provider overlay. It adds the flag, the configuration namespace and the provider's read access to its ConfigMaps, to `EdgeService`s and to VPCs.
+2. Apply `config/masque/workload-identity-pool` for the network, patching the VPC's namespace, name and UID, the pool's prefix, its client pool and its traffic policies. Keep the pool's ranges apart from every ledger's and every authorized key's.
+3. Write the network's configuration into its ConfigMap. The control plane renders it from the project's registered issuers.
+
 ### Certificates
 
 The provider pods need two certificates and one CA:
@@ -464,20 +549,25 @@ A `secret` source works the same way. Keep `path: ca.crt`, or set `--grant-autho
 
 ## Configuration
 
-| Flag                           | Default                                   | Meaning                                                                                                                          |
-| ------------------------------ | ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `--provider`                   | none, required                            | The `EdgeProvider` the pod runs as                                                                                               |
-| `--authority`                  | none, required                            | The `host[:port]` clients send as `:authority`; a request naming another one gets 400. With a public listener, its hostname      |
-| `--listen`                     | `:8443`                                   | UDP address of the HTTP/3 server; only `:port` with a public listener                                                            |
-| `--listen-tcp`                 | `:8443`                                   | TCP address of the HTTP/2 server; empty serves HTTP/3 only; only `:port` with a public listener                                  |
-| `--listener-service`           | none                                      | `namespace/name` of the public listener's `EdgeService`; see [Public listener](#public-listener)                                 |
-| `--health-listen`              | `:9188`                                   | TCP address of `/healthz`, `/readyz` and `/metrics`                                                                              |
-| `--tls-cert`, `--tls-key`      | `/etc/masque-provider/tls/tls.{crt,key}`  | Server certificate and key, reread when either file changes                                                                      |
-| `--grant-authority-url`        | none, required                            | `https://` base URL of `masque-authority serve`                                                                                  |
-| `--grant-authority-ca`         | `/etc/masque-provider/authority/ca.crt`   | PEM roots the authority's certificate must chain to, reread when the file changes                                                |
-| `--grant-authority-token`      | `/var/run/secrets/masque-authority/token` | Projected ServiceAccount token with audience `masque-authority`, reread on every call                                            |
-| `--max-connections-per-source` | `40`                                      | Connections from one IPv4 address or IPv6 /64, from 1 to 64; see [Limits](#connection-limits-and-shared-nat)                     |
-| `--log-level`                  | `LOG_LEVEL`, then `info`                  | Log level                                                                                                                        |
+| Flag                                  | Default                                   | Meaning                                                                                                                     |
+| ------------------------------------- | ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `--provider`                          | none, required                            | The `EdgeProvider` the pod runs as                                                                                          |
+| `--authority`                         | none, required                            | The `host[:port]` clients send as `:authority`; a request naming another one gets 400. With a public listener, its hostname |
+| `--listen`                            | `:8443`                                   | UDP address of the HTTP/3 server; only `:port` with a public listener                                                       |
+| `--listen-tcp`                        | `:8443`                                   | TCP address of the HTTP/2 server; empty serves HTTP/3 only; only `:port` with a public listener                             |
+| `--listener-service`                  | none                                      | `namespace/name` of the public listener's `EdgeService`; see [Public listener](#public-listener)                            |
+| `--workload-identity`                 | `false`                                   | Also admit workloads by a token from a registered issuer; see [Workload identity admission](#workload-identity-admission)   |
+| `--max-workload-sessions`             | `32`                                      | Workloads admitted by token at once, of the 64 sessions the provider serves                                                 |
+| `--max-workload-sessions-per-project` | `16`                                      | How many of those one project may have                                                                                      |
+| `--health-listen`                     | `:9188`                                   | TCP address of `/healthz`, `/readyz` and `/metrics`                                                                         |
+| `--tls-cert`, `--tls-key`             | `/etc/masque-provider/tls/tls.{crt,key}`  | Server certificate and key, reread when either file changes                                                                 |
+| `--grant-authority-url`               | none, required                            | `https://` base URL of `masque-authority serve`                                                                             |
+| `--grant-authority-ca`                | `/etc/masque-provider/authority/ca.crt`   | PEM roots the authority's certificate must chain to, reread when the file changes                                           |
+| `--grant-authority-token`             | `/var/run/secrets/masque-authority/token` | Projected ServiceAccount token with audience `masque-authority`, reread on every call                                       |
+| `--max-connections-per-source`        | `40`                                      | Connections from one IPv4 address or IPv6 /64, from 1 to 64; see [Limits](#connection-limits-and-shared-nat)                |
+| `--certificate-namespace`             | none                                      | Namespace the endpoints' certificate Secrets are read from; empty reads each from the endpoint's own namespace              |
+| `--retire-grace`                      | `10s`                                     | Wait after a client's last request ends before its grant is retired, none for a token; negative: never wait, 0: rejected    |
+| `--log-level`                         | `LOG_LEVEL`, then `info`                  | Log level                                                                                                                   |
 
 The HTTP/2 server needs Extended CONNECT ([RFC 8441](https://www.rfc-editor.org/rfc/rfc8441)), which Go's `net/http` offers only when the process starts with `GODEBUG` containing `http2xconnect=1`. The image sets it. With `--listen-tcp` set and the variable missing, the provider exits at startup rather than serve a listener no client can use. An overlay that sets `GODEBUG` for another reason must keep `http2xconnect=1` in it.
 
@@ -500,9 +590,13 @@ The server applies the per-pod limits of the [MASQUE contract](../designs/masque
 | Admitted requests                        | 64                     | 503                                                                  |
 | Queued packets toward one client         | 128 packets or 256 KiB | Packet dropped, counted as `queue_full`                              |
 | Stuck delivery toward one client         | 5 s                    | That request ends, counted as `slow_client`                          |
-| HTTP/2 connection with no request        | 30 s                   | Connection closed                                                    |
+| Connection with no request               | 30 s                   | Connection closed                                                    |
+| HTTP/3 client that stops answering       | 25 s                   | Connection closed, which ends its sessions                           |
+| HTTP/2 client that stops answering       | 20 s                   | Connection closed, which ends its sessions                           |
 
 Delivery is stuck when one write toward the client blocks for 5 s, or when writes that each take over 1.25 s keep recurring for 5 s, with fewer than 16 prompt writes in a row between them. The second case catches an HTTP/3 client that stopped reading, whose QUIC connection still sends two datagrams per probe timeout.
+
+The server pings a client it has heard nothing from for 5 seconds over HTTP/3, or 10 seconds over HTTP/2. A client that sends nothing of its own therefore stays connected for as long as it answers. QUIC uses the lower of the two ends' idle timeouts, and the server's is 20 seconds, so it also shortens how long an HTTP/3 client waits for a provider that went silent.
 
 A request leaves its admission slots when its path probe starts, so probes over paths that never answer cannot keep healthy connectors out of admission. The probe caps bound those probes instead, and only over HTTP/3.
 
@@ -584,11 +678,23 @@ sockets. A rejected status write or exhausted conflict retry prevents binding;
 shutdown still reports not Ready on a best-effort basis. The independent endpoint controller loads all registrations and
 certificates and acknowledges them only while the instance lease and the actual
 transport are ready. Before publishing attachment `Ready=True`, the listener
-checks a completed synchronization for that binding, compares the current desired
-registrations and verifies that each enabled certificate is still installed and
-fresh. Managed `/readyz` also requires a fresh completed synchronization and
-installed certificates. A later synchronization that records the same
-registrations for the same epoch does not fail a check already in progress. A
+checks a completed synchronization for that binding and verifies that each
+enabled certificate it synchronized is still installed and fresh. Managed
+`/readyz` also requires a fresh completed synchronization and installed
+certificates. The registry serves a hostname only while it holds a current
+certificate for it, so a registration added after the last synchronization has
+no path and does not fail the check. The check fails, and the attachment
+reports `EndpointsNotReady`, when a synchronized registration is disabled,
+deleting, removed, or has a different hostname or certificate reference, and
+when an enabled one has no installed, fresh certificate. A change that keeps the
+hostname and certificate reference of an enabled registration, such as a
+revision bump, passes while the old or the new version is installed. A
+synchronization pass that cannot apply an added registration, with nothing
+installed for its hostname, leaves it out of the synchronization instead of
+clearing it. Any other failed apply, including a pass that runs before the
+fence accepts a changed revision, clears the synchronization and withdraws the
+listener for every registration until a pass completes. A later synchronization
+of the same epoch does not fail a check already in progress. A
 pass that fails only on API timeouts or throttling, with every registration
 unchanged and applied, keeps the previous synchronization, which stops counting
 10 s after it completed (`MaxStaleness`). When the endpoint list itself fails,
@@ -632,7 +738,7 @@ translation, VRF forwarding, real WebPKI issuance, UDP-blocked client fallback
 or a Connect broker process. The real-authority multiplexing test above covers
 authenticated CONNECT-IP separately, not as one end-to-end public-listener test.
 
-The pod needs `get` on that one `EdgeService`. The adapter neither admits a grant that names the listener's service nor reuses or deletes the listener attachment as idle.
+The pod needs `get`, `list` and `watch` on that one `EdgeService`, by exact `resourceNames`: it watches the service by name and acts when it changes. The adapter neither admits a grant that names the listener's service nor reuses or deletes the listener attachment as idle.
 
 A request is admitted only after the authority authorizes its credential and the adapter's attachment and route are ready ([readiness](masque-provider.md#readiness)). The first request of a connector on a pod can take several seconds while galactic-edge programs the attachment.
 
@@ -641,7 +747,7 @@ A request is admitted only after the authority authorizes its credential and the
 SIGTERM or SIGINT starts shutdown:
 
 1. `/readyz` fails. With a public listener, the pod reports its listener attachment not `Ready` and keeps serving for 5 seconds while core and the gateways stop sending it new flows.
-2. The server closes, which ends every session on either transport and sends each HTTP/3 client a QUIC CONNECTION_CLOSE. Only then do the listener's sockets close, including the HTTP/2 connections it accepted. Closing the UDP socket first would leave the server nothing to send the close on, and clients would learn of it only at their 30 second idle timeout.
+2. The server closes, which ends every session on either transport and sends each HTTP/3 client a QUIC CONNECTION_CLOSE. Only then do the listener's sockets close, including the HTTP/2 connections it accepted. Closing the UDP socket first would leave the server nothing to send the close on, and clients would learn of it only at their idle timeout, 20 seconds or more.
 3. The pod deletes its listener attachment. The adapter retires the authorization of every request it ended, stops renewing, releases each route claim, deletes its attachments and releases the Lease ([drain and shutdown](masque-provider.md#drain-and-shutdown)).
 
 Step 3 has 20 seconds, so give the pod a termination grace period of at least 30 seconds, or 40 seconds with a public listener, whose step 1 takes up to 10. A pod killed before it finishes leaves its routes to expire: galactic-edge closes their gates at the Lease deadline, and core reaps the pod's objects.

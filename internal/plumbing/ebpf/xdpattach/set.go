@@ -42,13 +42,15 @@ type attachedLink struct {
 // Set is the live set of interfaces one XDP program is attached to, kept
 // current after startup by Reconcile.
 //
-// It only ever adds. An interface that drops out of the desired set while it
-// still exists keeps its program: detaching makes the driver reallocate its
-// rings exactly as attaching does, so a route flap that briefly took an uplink
-// out of the desired set would otherwise bounce that link twice, and on a bond
-// both bounces land on a member the aggregate is still using. A link is
-// released only once its interface is gone, or has been replaced by a new one
-// under the same name.
+// Reconcile only ever adds. An interface that drops out of the desired set
+// while it still exists keeps its program: detaching makes the driver
+// reallocate its rings exactly as attaching does, so a route flap that briefly
+// took an uplink out of the desired set would otherwise bounce that link
+// twice, and on a bond both bounces land on a member the aggregate is still
+// using. Reconcile releases a link only once its interface is gone, or has
+// been replaced by a new one under the same name. A caller whose selection
+// really changed, such as a bond member leaving its bond, detaches the rest
+// with Retire.
 //
 // A Set is safe for concurrent use.
 type Set struct {
@@ -136,6 +138,58 @@ func (s *Set) Reconcile(desired []string) []string {
 
 	s.missing = missing
 	return slices.Clone(missing)
+}
+
+// Retire detaches the program from every interface it holds that is not in
+// desired, and returns the ones it could not detach yet, sorted, for the next
+// call to try again.
+//
+// Detaching bounces an interface as attaching does, so it goes through the
+// same guards: a bond member whose bounce would leave its bond with no member
+// carrying traffic stays attached, and each detached member is waited back
+// into its aggregate before the next is touched.
+func (s *Set) Retire(desired []string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	names := make([]string, 0, len(s.links))
+	for name := range s.links {
+		if !slices.Contains(desired, name) {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+
+	var pending []string
+	blocked := false
+	for _, name := range names {
+		if blocked {
+			pending = append(pending, name)
+			continue
+		}
+		isolates, err := bounceIsolatesBond(name)
+		if err == nil && isolates {
+			err = fmt.Errorf("xdpattach: %q is the only member of its bond carrying traffic; "+
+				"detaching now would take the bond down", name)
+		}
+		if err == nil {
+			err = s.links[name].link.Close()
+		}
+		if err != nil {
+			slog.Warn("xdpattach: cannot detach XDP program from an interface no longer selected yet, will retry",
+				"interface", name, "err", err)
+			pending = append(pending, name)
+			continue
+		}
+		delete(s.links, name)
+		slog.Info("xdpattach: detached XDP program from an interface no longer selected", "interface", name)
+		if err := waitBondSlaveReady(name, BondReadyTimeout); err != nil {
+			slog.Warn("xdpattach: detached interface has not rejoined its bond; deferring the rest",
+				"interface", name, "err", err)
+			blocked = true
+		}
+	}
+	return pending
 }
 
 // Missing reports the interfaces the last Reconcile could not attach to. It is

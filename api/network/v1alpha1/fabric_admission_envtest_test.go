@@ -102,6 +102,7 @@ func TestFabricRoutingAdmission(t *testing.T) {
 	}
 	ipv6 := networkv1alpha1.AddressFamily{AFI: networkv1alpha1.AFIIPv6, SAFI: networkv1alpha1.SAFIUnicast}
 	r1 := networkv1alpha1.RouterRef{Name: "r1"}
+	evpn := networkv1alpha1.AddressFamily{AFI: networkv1alpha1.AFIL2VPN, SAFI: networkv1alpha1.SAFIEVPN}
 
 	t.Run("static routes", func(t *testing.T) {
 		route := func(i int, afi networkv1alpha1.AFI, dst string, action networkv1alpha1.BGPStaticRouteAction, nh *string) client.Object {
@@ -273,6 +274,15 @@ func TestFabricRoutingAdmission(t *testing.T) {
 			{"aggregate not a prefix", adv(4, networkv1alpha1.AFIIPv6, &networkv1alpha1.BGPAggregation{Prefix: "2001:db8::/129"}), "prefix must be a valid CIDR"},
 			{"nothing to advertise", &networkv1alpha1.BGPAdvertisement{ObjectMeta: meta("adv", 5), Spec: networkv1alpha1.BGPAdvertisementSpec{
 				RouterRef: r1, AddressFamily: ipv6, PolicyRef: &networkv1alpha1.AdvertisementPolicyRef{Name: "originate"},
+			}}, "at least one of prefixes, redistribute, originateFrom, or aggregation must be specified"},
+			{"evpn vrf without prefixes", &networkv1alpha1.BGPAdvertisement{ObjectMeta: meta("adv", 7), Spec: networkv1alpha1.BGPAdvertisementSpec{
+				RouterRef: r1, AddressFamily: evpn, VRFID: ptr.To[int32](1), Function: ptr.To(networkv1alpha1.SRv6FunctionEndDT46),
+			}}, ""},
+			{"evpn without vrf or prefixes", &networkv1alpha1.BGPAdvertisement{ObjectMeta: meta("adv", 8), Spec: networkv1alpha1.BGPAdvertisementSpec{
+				RouterRef: r1, AddressFamily: evpn,
+			}}, "at least one of prefixes, redistribute, originateFrom, or aggregation must be specified"},
+			{"unicast vrf without prefixes", &networkv1alpha1.BGPAdvertisement{ObjectMeta: meta("adv", 9), Spec: networkv1alpha1.BGPAdvertisementSpec{
+				RouterRef: r1, AddressFamily: ipv6, VRFID: ptr.To[int32](1), Function: ptr.To(networkv1alpha1.SRv6FunctionEndDT46),
 			}}, "at least one of prefixes, redistribute, originateFrom, or aggregation must be specified"},
 			{"network statements", adv(3, networkv1alpha1.AFIIPv6, nil, "2001:db8:10c::/64"), ""},
 			{"network statements without a policy", func() client.Object {

@@ -5,8 +5,10 @@
 package egressroutemap
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 
 	"github.com/cilium/ebpf"
@@ -21,14 +23,40 @@ import (
 //
 // The returned closer should be closed once at process shutdown for a long-lived
 // caller, or immediately after use for a short-lived one. Either way it releases
-// only this process's own descriptor, never the map's pinned lifetime.
+// only this process's own descriptors, never the maps' pinned lifetime.
+//
+// egress_ecmp_groups is opened alongside when it is pinned. A datapath older
+// than it has no such pin, and the table then has no ECMP group store; see
+// WithECMPGroups.
 func OpenPinnedEgressRouteTable(pinDir string) (*EgressRouteTable, io.Closer, error) {
 	m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, prog.UsidMapEgressRouteTable), nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("egressroutemap: open pinned map %q under %q: %w",
 			prog.UsidMapEgressRouteTable, pinDir, err)
 	}
-	return NewEgressRouteTable(usidmap.KernelTable{Map: m}), m, nil
+	table := NewEgressRouteTable(usidmap.KernelTable{Map: m})
+	groups, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, prog.UsidMapEgressEcmpGroups), nil)
+	switch {
+	case err == nil:
+		return table.WithECMPGroups(KernelECMPGroupStore{Map: groups}), closers{m, groups}, nil
+	case errors.Is(err, os.ErrNotExist):
+		return table, m, nil
+	default:
+		_ = m.Close()
+		return nil, nil, fmt.Errorf("egressroutemap: open pinned map %q under %q: %w",
+			prog.UsidMapEgressEcmpGroups, pinDir, err)
+	}
+}
+
+// closers closes each of its members, returning every error.
+type closers []io.Closer
+
+func (c closers) Close() error {
+	errs := make([]error, 0, len(c))
+	for _, closer := range c {
+		errs = append(errs, closer.Close())
+	}
+	return errors.Join(errs...)
 }
 
 // OpenPinnedNodeSourceAddress opens node_src_addr_table from its pinned path
@@ -43,16 +71,37 @@ func OpenPinnedNodeSourceAddress(pinDir string) (*NodeSourceAddress, io.Closer, 
 	return NewNodeSourceAddress(usidmap.KernelTable{Map: m}), m, nil
 }
 
-// OpenPinnedPublicUplink opens public_uplink_table from its pinned path under
-// pinDir and returns a wrapper. See OpenPinnedEgressRouteTable for the pinning
-// convention and close contract.
+// OpenPinnedPublicUplink opens public_uplink_table and
+// public_uplink_slot_table from their pinned paths under pinDir and returns a
+// wrapper. See OpenPinnedEgressRouteTable for the pinning convention and close
+// contract.
 func OpenPinnedPublicUplink(pinDir string) (*PublicUplink, io.Closer, error) {
 	m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, prog.UsidMapPublicUplinkTable), nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("egressroutemap: open pinned map %q under %q: %w",
 			prog.UsidMapPublicUplinkTable, pinDir, err)
 	}
-	return NewPublicUplink(usidmap.KernelTable{Map: m}), m, nil
+	slots, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, prog.UsidMapPublicUplinkSlotTable), nil)
+	if err != nil {
+		_ = m.Close()
+		return nil, nil, fmt.Errorf("egressroutemap: open pinned map %q under %q: %w",
+			prog.UsidMapPublicUplinkSlotTable, pinDir, err)
+	}
+	return NewPublicUplink(usidmap.KernelTable{Map: m}, usidmap.KernelTable{Map: slots}),
+		closers{m, slots}, nil
+}
+
+// OpenPinnedFabricUplink opens fabric_uplink_table from its pinned path under
+// pinDir and returns a wrapper. The error wraps os.ErrNotExist on a datapath
+// that predates the map. See OpenPinnedEgressRouteTable for the pinning
+// convention and close contract.
+func OpenPinnedFabricUplink(pinDir string) (*FabricUplink, io.Closer, error) {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, prog.UsidMapFabricUplinkTable), nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("egressroutemap: open pinned map %q under %q: %w",
+			prog.UsidMapFabricUplinkTable, pinDir, err)
+	}
+	return NewFabricUplink(usidmap.KernelTable{Map: m}), m, nil
 }
 
 // OpenPinnedShardGroupTable opens egress_shard_groups from its pinned path
@@ -67,5 +116,20 @@ func OpenPinnedShardGroupTable(pinDir string) (*ShardGroupTable, io.Closer, erro
 		return nil, nil, fmt.Errorf("egressroutemap: open pinned map %q under %q: %w",
 			prog.UsidMapEgressShardGroups, pinDir, err)
 	}
-	return NewShardGroupTable(NewKernelGroupStore(outer)), outer, nil
+	table := NewShardGroupTable(NewKernelGroupStore(outer))
+	// A datapath older than the local views has no egress_shard_local_groups:
+	// the table then publishes the base view alone, which is all that
+	// datapath reads.
+	local, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, prog.UsidMapEgressShardLocalGroups), nil)
+	switch {
+	case err == nil:
+		table.WithLocalView(NewKernelGroupStore(local))
+		return table, closers{outer, local}, nil
+	case errors.Is(err, os.ErrNotExist):
+		return table, outer, nil
+	default:
+		_ = outer.Close()
+		return nil, nil, fmt.Errorf("egressroutemap: open pinned map %q under %q: %w",
+			prog.UsidMapEgressShardLocalGroups, pinDir, err)
+	}
 }

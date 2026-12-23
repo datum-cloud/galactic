@@ -5,6 +5,8 @@
 package config
 
 import (
+	"maps"
+	"strings"
 	"testing"
 	"time"
 
@@ -326,6 +328,21 @@ func TestParseEgressGroupConfig(t *testing.T) {
 			env:  map[string]string{EnvCNIEgressPinIdle: "0m"},
 			want: EgressGroupConfig{Mode: EgressModeOrdered, Hash: EgressHashSource, PinIdle: 0, MinActive: 1},
 		},
+		{
+			name: "PreferLocalOn",
+			env:  map[string]string{EnvCNIEgressMode: "hashed", EnvCNIEgressPreferLocal: "true"},
+			want: EgressGroupConfig{
+				Mode: EgressModeHashed, Hash: EgressHashSource, PinIdle: DefaultEgressPinIdle, PreferLocal: true, MinActive: 1,
+			},
+		},
+		{
+			name: "PreferLocalOff",
+			env:  map[string]string{EnvCNIEgressPreferLocal: testBoolFalse},
+			want: EgressGroupConfig{
+				Mode: EgressModeOrdered, Hash: EgressHashSource, PinIdle: DefaultEgressPinIdle, MinActive: 1,
+			},
+		},
+		{name: "BadPreferLocalFails", env: map[string]string{EnvCNIEgressPreferLocal: "local"}, wantErr: true},
 		{name: "UnknownModeFails", env: map[string]string{EnvCNIEgressMode: "anycast"}, wantErr: true},
 		{name: "UnknownHashFails", env: map[string]string{EnvCNIEgressHash: "5tuple"}, wantErr: true},
 		{name: "BadPinIdleFails", env: map[string]string{EnvCNIEgressPinIdle: "forever"}, wantErr: true},
@@ -341,6 +358,119 @@ func TestParseEgressGroupConfig(t *testing.T) {
 			}
 			if !tt.wantErr && got != tt.want {
 				t.Errorf("ParseEgressGroupConfig() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+const (
+	testNodeA = "node-a"
+	testNodeB = "node-b"
+)
+
+func TestParseEgressShardSIDsByNode(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		want    map[string]string
+		wantErr string
+	}{
+		{
+			name: "semicolons, newlines and blank entries",
+			raw:  " node-a = 2001:db8:a::, 2001:db8:b:: ;\nnode-b=2001:db8:b::,2001:db8:a::\n\n",
+			want: map[string]string{
+				testNodeA: "2001:db8:a::,2001:db8:b::",
+				testNodeB: "2001:db8:b::,2001:db8:a::",
+			},
+		},
+		{name: "empty", raw: "", want: map[string]string{}},
+		{name: "no equals", raw: testNodeA, wantErr: "is not node=sid"},
+		{name: "empty node", raw: "=2001:db8:a::", wantErr: "is not node=sid"},
+		{name: "node twice", raw: "node-a=2001:db8:a::;node-a=2001:db8:b::", wantErr: `lists node "node-a" twice`},
+		{name: "no SIDs", raw: "node-a= , ", wantErr: `node "node-a" names no shard SIDs`},
+		{name: "invalid SID", raw: "node-a=2001:db8:a::,not-an-ip", wantErr: `invalid egress shard SID "not-an-ip"`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseEgressShardSIDsByNode(tc.raw)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ParseEgressShardSIDsByNode(%q) error = %v, want one containing %q", tc.raw, err, tc.wantErr)
+				}
+				if !strings.Contains(err.Error(), EnvCNIEgressShardSIDsByNode) {
+					t.Errorf("error %q does not name %s", err, EnvCNIEgressShardSIDsByNode)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseEgressShardSIDsByNode(%q) error = %v", tc.raw, err)
+			}
+			if !maps.Equal(got, tc.want) {
+				t.Errorf("ParseEgressShardSIDsByNode(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveEgressShardSIDs(t *testing.T) {
+	const shared = "2001:db8:a::,2001:db8:b::"
+	tests := []struct {
+		name    string
+		env     map[string]string
+		node    string
+		want    string
+		wantOwn bool
+		wantErr bool
+	}{
+		{name: "nothing set", node: testNodeA},
+		{name: "shared only", env: map[string]string{EnvCNIEgressShardSIDs: shared}, node: testNodeA, want: shared},
+		{
+			name: "node entry replaces the shared list",
+			env: map[string]string{
+				EnvCNIEgressShardSIDs:       shared,
+				EnvCNIEgressShardSIDsByNode: "node-b=2001:db8:b::,2001:db8:a::",
+			},
+			node: testNodeB, want: "2001:db8:b::,2001:db8:a::", wantOwn: true,
+		},
+		{
+			name: "node without an entry keeps the shared list",
+			env: map[string]string{
+				EnvCNIEgressShardSIDs:       shared,
+				EnvCNIEgressShardSIDsByNode: "node-b=2001:db8:b::,2001:db8:a::",
+			},
+			node: testNodeA, want: shared,
+		},
+		{
+			name: "node entry without a shared list",
+			env:  map[string]string{EnvCNIEgressShardSIDsByNode: "node-a=2001:db8:a::"},
+			node: testNodeA, want: "2001:db8:a::", wantOwn: true,
+		},
+		{
+			name:    "malformed entry fails even for another node",
+			env:     map[string]string{EnvCNIEgressShardSIDs: shared, EnvCNIEgressShardSIDsByNode: "node-b=bogus"},
+			node:    testNodeA,
+			wantErr: true,
+		},
+		{
+			name:    "unknown node name",
+			env:     map[string]string{EnvCNIEgressShardSIDsByNode: "node-a=2001:db8:a::"},
+			wantErr: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, own, err := ResolveEgressShardSIDs(func(k string) string { return tc.env[k] }, tc.node)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("ResolveEgressShardSIDs() = %q, want an error", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ResolveEgressShardSIDs() error = %v", err)
+			}
+			if got != tc.want || own != tc.wantOwn {
+				t.Errorf("ResolveEgressShardSIDs() = %q, own %v; want %q, own %v", got, own, tc.want, tc.wantOwn)
 			}
 		})
 	}

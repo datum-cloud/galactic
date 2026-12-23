@@ -21,7 +21,7 @@ jobs:
       contents: read
       packages: write
       attestations: write
-    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.31.0
+    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.35.0
     with:
       image-name: galactic-cni
       dockerfile-path: containers/galactic-cni/Dockerfile
@@ -35,7 +35,7 @@ jobs:
       contents: read
       packages: write
       attestations: write
-    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.31.0
+    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.35.0
     with:
       image-name: galactic-router
       dockerfile-path: containers/galactic-router/Dockerfile
@@ -49,10 +49,24 @@ jobs:
       contents: read
       packages: write
       attestations: write
-    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.31.0
+    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.35.0
     with:
       image-name: galactic-gateway
       dockerfile-path: containers/galactic-gateway/Dockerfile
+      platforms: ${{ needs.platforms.outputs.platforms }}
+    secrets: inherit
+
+  publish-galactic-worker-image:
+    needs: platforms
+    permissions:
+      id-token: write
+      contents: read
+      packages: write
+      attestations: write
+    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.35.0
+    with:
+      image-name: galactic-worker
+      dockerfile-path: containers/galactic-worker/Dockerfile
       platforms: ${{ needs.platforms.outputs.platforms }}
     secrets: inherit
 
@@ -63,7 +77,7 @@ jobs:
       contents: read
       packages: write
       attestations: write
-    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.31.0
+    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.35.0
     with:
       image-name: fabric-router
       dockerfile-path: containers/fabric-router/Dockerfile
@@ -77,7 +91,7 @@ jobs:
       contents: read
       packages: write
       attestations: write
-    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.31.0
+    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.35.0
     with:
       image-name: fabric-api
       dockerfile-path: containers/fabric-api/Dockerfile
@@ -91,7 +105,7 @@ jobs:
       contents: read
       packages: write
       attestations: write
-    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.31.0
+    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.35.0
     with:
       image-name: fabric-router-controller
       dockerfile-path: containers/fabric-router-controller/Dockerfile
@@ -105,7 +119,7 @@ jobs:
       contents: read
       packages: write
       attestations: write
-    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.31.0
+    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.35.0
     with:
       image-name: galactic-controller
       dockerfile-path: containers/galactic-controller/Dockerfile
@@ -119,7 +133,7 @@ jobs:
       contents: read
       packages: write
       attestations: write
-    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.31.0
+    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.35.0
     with:
       image-name: galactic-nat
       dockerfile-path: containers/galactic-nat/Dockerfile
@@ -133,7 +147,7 @@ jobs:
       contents: read
       packages: write
       attestations: write
-    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.31.0
+    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.35.0
     with:
       image-name: galactic-edge
       dockerfile-path: containers/galactic-edge/Dockerfile
@@ -147,7 +161,7 @@ jobs:
       contents: read
       packages: write
       attestations: write
-    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.31.0
+    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.35.0
     with:
       image-name: masque-provider
       dockerfile-path: containers/masque-provider/Dockerfile
@@ -161,7 +175,7 @@ jobs:
       contents: read
       packages: write
       attestations: write
-    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.31.0
+    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.35.0
     with:
       image-name: masque-authority
       dockerfile-path: containers/masque-authority/Dockerfile
@@ -175,7 +189,7 @@ jobs:
       contents: read
       packages: write
       attestations: write
-    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.31.0
+    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.35.0
     with:
       image-name: tailnet-control
       dockerfile-path: containers/tailnet-control/Dockerfile
@@ -189,17 +203,14 @@ jobs:
       contents: read
       packages: write
       attestations: write
-    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.31.0
+    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.35.0
     with:
       image-name: tailnet-provider
       dockerfile-path: containers/tailnet-provider/Dockerfile
       platforms: ${{ needs.platforms.outputs.platforms }}
     secrets: inherit
 
-  # galactic-vrf, the #855 ingress sidecar, deliberately has no entry in
-  # publish-kustomize-bundles below: it has no config/galactic-vrf base to
-  # stamp an image into yet (the #856 deployment contract is still open).
-  # Publishing the image is what unblocks that work.
+  # Nothing here stamps this image's tag into the config/galactic-vrf Component.
   publish-galactic-vrf-image:
     needs: platforms
     permissions:
@@ -207,7 +218,7 @@ jobs:
       contents: read
       packages: write
       attestations: write
-    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.31.0
+    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.35.0
     with:
       image-name: galactic-vrf
       dockerfile-path: containers/galactic-vrf/Dockerfile
@@ -228,7 +239,7 @@ jobs:
       contents: read
       packages: write
       attestations: write
-    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.31.0
+    uses: datum-cloud/actions/.github/workflows/publish-docker.yaml@v1.35.0
     with:
       image-name: galactic-debug
       dockerfile-path: containers/galactic-debug/Dockerfile
@@ -246,6 +257,7 @@ jobs:
         publish-galactic-cni-image,
         publish-galactic-router-image,
         publish-galactic-gateway-image,
+        publish-galactic-worker-image,
         publish-fabric-router-image,
         publish-fabric-api-image,
         publish-galactic-nat-image,
@@ -291,6 +303,7 @@ jobs:
         publish-galactic-cni-image,
         publish-galactic-router-image,
         publish-galactic-gateway-image,
+        publish-galactic-worker-image,
         publish-fabric-router-image,
         publish-fabric-api-image,
         publish-galactic-nat-image,
@@ -306,7 +319,7 @@ jobs:
       id-token: write
       contents: read
       packages: write
-    uses: datum-cloud/actions/.github/workflows/publish-kustomize-bundle.yaml@v1.31.0
+    uses: datum-cloud/actions/.github/workflows/publish-kustomize-bundle.yaml@v1.35.0
     with:
       bundle-name: ghcr.io/datum-cloud/galactic-kustomize
       bundle-path: config
@@ -314,6 +327,11 @@ jobs:
         - { path: config/galactic-cni, name: ghcr.io/datum-cloud/galactic-cni, tag: "${{ needs.publish-galactic-cni-image.outputs.tag }}" }
         - { path: config/galactic-router/base, name: ghcr.io/datum-cloud/galactic-router, tag: "${{ needs.publish-galactic-router-image.outputs.tag }}" }
         - { path: config/galactic-gateway/base, name: ghcr.io/datum-cloud/galactic-gateway, tag: "${{ needs.publish-galactic-gateway-image.outputs.tag }}" }
+        # config/galactic-worker/base is opt-in (see its kustomization), but the
+        # profiles that compose it need its tag stamped like any other base,
+        # and the handback pod runs the same image.
+        - { path: config/galactic-worker/base, name: ghcr.io/datum-cloud/galactic-worker, tag: "${{ needs.publish-galactic-worker-image.outputs.tag }}" }
+        - { path: config/galactic-worker/handback, name: ghcr.io/datum-cloud/galactic-worker, tag: "${{ needs.publish-galactic-worker-image.outputs.tag }}" }
         - { path: config/fabric-router, name: ghcr.io/datum-cloud/fabric-router, tag: "${{ needs.publish-fabric-router-image.outputs.tag }}" }
         # config/galactic-nat/base is not in config/kustomization.yaml's own
         # resource list (it needs per-node values, same exemption

@@ -229,8 +229,22 @@ func testManagedPublicListener(t *testing.T, address string) {
 	}
 	lh.settle("EndpointsNotReady")
 	synchronize()
+	lh.settle("Serving")
+	// A new registration waiting for the next synchronization leaves the
+	// listener Ready for the endpoints it serves.
+	added, addedSecret := listenerEndpoint(t, "added", time.Now().Add(time.Hour))
+	for _, object := range []client.Object{addedSecret, added} {
+		if err := cell.Create(t.Context(), object); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lh.settle("Serving")
+	check(second, secondSecret, true)
+	check(added, addedSecret, false)
+	synchronize()
 	att := lh.settle("Serving")
 	check(first, firstSecret, true)
+	check(added, addedSecret, true)
 	meta.SetStatusCondition(&att.Status.Conditions, metav1.Condition{Type: galacticv1alpha1.EdgeAttachmentDraining,
 		Status: metav1.ConditionTrue, Reason: listenerDrainingReason})
 	if err := lh.c.Status().Update(t.Context(), att); err != nil {
@@ -244,7 +258,7 @@ func testManagedPublicListener(t *testing.T, address string) {
 		t.Fatal(err)
 	}
 	synchronize()
-	lh.l.reconcile(t.Context())
+	_ = lh.l.reconcile(t.Context())
 	check(first, firstSecret, false)
 	check(second, secondSecret, true)
 	check(legacy, legacySecret, true)

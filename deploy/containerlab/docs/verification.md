@@ -237,6 +237,29 @@ site leaves that site four bindings, and `deploy:galactic-gateway`'s wait and
 switch on either one is enough; dfw needs it on both. The IPv4 check fails
 for any gateway node with the switch off, whatever its site.
 
+`verify:gateway-local` covers a gateway that hands the backends on its own
+node to their TAPs through Galactic Worker's Local handoff (#1438). It adds a
+TAP-backed guest in `ns80`'s VPC 80 on each of dfw's edge nodes, serves
+`ns80`'s `vpc-a` and `vpc-a2` as VIP backends too, and gives each backend its
+own TCP and UDP rules (`resources/gateway-local/`). With galactic-worker
+running on both edge nodes and both gateways pointed at it, it sends IPv4 and
+IPv6 TCP and UDP from remote-host through each gateway in turn. A backend on
+the gateway's own node must be reached through the handoff, counted by
+`galactic_edge_local_handoffs_total` and Worker's `rx_deliver`; every other
+backend must be encapsulated to, with neither counter moving. Captures on the
+backend's TAP or veth and at the client show each request and its reply from
+the VIP. It then removes `local_rx` from dfw-worker2's uplink, takes a TAP's
+reader away and zeroes dfw-worker2's `public_uplink_table`, and checks the
+`LocalHandoff` and `PublicPath` conditions, the backend's health, every
+gateway's Maglev table, the gateway's BGPAdvertisements and the egress
+shards' counters. Worker keeps the edge nodes' VPC scopes, so the lab needs
+`task destroy`, `task deploy` and `task baseline:twice` after it. The edge
+nodes originate the site's VIP prefixes from FRR, which the gateway cannot
+withdraw, so for its transit checks the script withdraws dfw-worker2's
+origination of each family in turn with `vtysh` and re-adds it on exit. It
+requires backend health (`GALACTIC_GATEWAY_BACKEND_HEALTH`) on every dfw
+gateway.
+
 ```bash
 # NetworkGateways Ready, NetworkServices Accepted, ServiceVIPBindings Bound
 task verify:gateway
@@ -262,6 +285,11 @@ task verify:gateway-detach
 # must pass, then the one through dfw-worker2 once the links are back.
 # Disruptive -- not part of `task verify`
 task verify:gateway-node-loss
+
+# Local and Fabric backends through each dfw gateway, then local_rx, TAP and
+# public-path failures on dfw-worker2. Runs galactic-worker on the edge
+# nodes -- not part of `task verify`; redeploy and run baseline:twice after
+task verify:gateway-local
 
 # By hand: one TCP request to dfw's VIP, from the off-fabric host
 echo probe | docker exec -i clab-gvpc-remote-host \
@@ -465,6 +493,33 @@ A probe with no connection row behind it is dropped by the shard by design, so
 arrival is read from `galactic_nat_drops_total{reason="nat66_no_return_conn"}`
 (and its `nat64_` counterpart) moving, which a packet that never reached the
 XDP program could not do.
+
+## BMP collector
+
+`task verify:bmp` checks that the route reflector and every fabric-router
+stream to the collector, and that the collector's latest Peer Up/Down for each
+session matches the router's state.
+
+A failure reading `latest Peer Up/Down is 'none'` for an Established session
+usually means the collector received the Peer Up and could not parse it. When
+that happens, the check prints the Peer Up messages GoBMP rejected.
+
+The known cause is an FRR 10.7.1 defect. In a connection collision, FRR keeps
+its own outgoing connection if it has the higher router ID. If the connection
+it accepted had sent an OPEN but not yet received one, FRR loses the session's
+received OPEN. From then on, every Peer Up for that session, including the
+dump to a collector that connects later, carries a 19-byte placeholder in the
+OPEN's place. bgpd logs `bmp: missing RX OPEN message for peer <peer>`, and
+GoBMP rejects the message with `need at least 29 bytes, have 19`. FRR fixed
+this on master in [FRRouting/frr#23456](https://github.com/FRRouting/frr/pull/23456),
+which no release contains yet.
+
+To recover, reset that one session on the router the check names, so FRR
+records both OPENs again and sends a new Peer Up:
+
+```bash
+kubectl exec -n galactic-system <fabric-router pod> -c frr -- vtysh -c "clear bgp <peer address>"
+```
 
 ## Automated checks
 

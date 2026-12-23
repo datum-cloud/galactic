@@ -31,6 +31,10 @@ const (
 	// connectip.ErrReleasePending: the connector reconnected before its
 	// previous authorization was released. It is routine, not a failure.
 	admitReleasePending = "release_pending"
+	// admitLimited and admitTokenInUse are the Authorizer's
+	// connectip.ErrLimited and connectip.ErrTokenInUse. Neither is a failure.
+	admitLimited    = "limited"
+	admitTokenInUse = "token_in_use"
 	// admitInvalidGrant is a grant that fails validation.
 	admitInvalidGrant = "invalid_grant"
 	// admitNoLease is an instance that holds no lease.
@@ -153,6 +157,7 @@ const (
 	reasonAttachmentReprogrammed = "attachment reprogrammed"
 	reasonNotReady               = "Ready not reported"
 	reasonIdle                   = "idle"
+	reasonAbandoned              = "admission abandoned"
 	reasonShuttingDown           = "shutting down"
 )
 
@@ -178,6 +183,7 @@ var endReasons = map[string]string{
 	reasonAttachmentReprogrammed: endAttachmentUnprogrammed,
 	reasonNotReady:               endAttachmentClosed,
 	reasonIdle:                   endAttachmentClosed,
+	reasonAbandoned:              endAttachmentClosed,
 	reasonShuttingDown:           endAttachmentClosed,
 }
 
@@ -241,6 +247,10 @@ var (
 			"failed or cancelled.",
 		Buckets: []float64{.01, .05, .1, .25, .5, 1, 2, 3, 5, 10, 15, 20, 30, 45},
 	}, []string{labels.Outcome})
+	retireFailures = metrics.NewCounter(prometheus.CounterOpts{
+		Name: "galactic_masque_retire_failures_total",
+		Help: "Grant retirements that failed.",
+	})
 	leaseLosses = metrics.NewCounter(prometheus.CounterOpts{
 		Name: "galactic_masque_lease_losses_total",
 		Help: "Times the provider instance lost its lease, ending every request.",

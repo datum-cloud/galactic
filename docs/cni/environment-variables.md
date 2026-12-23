@@ -32,34 +32,36 @@ they resolve only `LogFile`/`LogLevel` from `HostConf` — never `NodeName` or
 
 ## `HostConf` fields (written into the conflist by `galactic-cni init`)
 
-| Field             | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `NodeName`        | The Kubernetes node name the installer bootstrapped on.                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `Kubeconfig`      | Path to the kubeconfig `Bootstrap`/`Run` maintain (`/var/lib/galactic/kubeconfig` by default).                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `Namespace`       | Kubernetes namespace for BGP CRDs (`galactic-system` by default).                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `LogFile`         | Path the plugin logs to (`/var/log/galactic/galactic-cni.log` by default, shared across every binary in the chain).                                                                                                                                                                                                                                                                                                                                                                                   |
-| `LogLevel`        | Verbosity of plugin logging: `debug`, `info`, `warn`, or `error` (`info` by default). See [Log verbosity](#log-verbosity) below.                                                                                                                                                                                                                                                                                                                                                                      |
-| `EgressShardSIDs` | Comma-separated list of every live `galactic-nat` shard's `Status.ShardSID`, resolved once by `galactic-cni init` from `GALACTIC_CNI_EGRESS_SHARD_SIDS` and written here so a per-pod CNI invocation can read it. See [`GALACTIC_CNI_EGRESS_SHARD_SIDS`](#galactic_cni_egress_shard_sids) below.                                                                                                                                                                                                      |
-| `NAT64Prefix`     | Comma-separated fabric-wide NAT64 `/96` prefixes, each giving a tenant VRF an egress route toward the same shard, resolved once by `galactic-cni init` from `GALACTIC_CNI_NAT64_PREFIX`. A single prefix is a one-entry list. Empty means this fabric has no NAT64. Each must be one the shards translate for and DNS64 synthesizes into.                                                                                                                                                             |
-| `EBPFInterfaces`  | Comma-separated interface list the eBPF uSID datapath attaches its ingress hook to, written first by `galactic-cni init` (env override or auto-detection) for the same reason as `EgressShardSIDs`, then rewritten by `galactic-cni run` each time the datapath's attached set changes, so a link that only carries fabric routes after BGP converges is accepted without a restart. See [`GALACTIC_CNI_EBPF_INTERFACES`](#galactic_cni_ebpf_interfaces-and-galactic_cni_ebpf_filter_priority) below. |
-| `DANDir`          | Directory the tap master plugin writes a sandbox's Directly Attachable Network file to (`/run/kata-containers/dans-rs` by default). Only the location is node-level; whether an attachment gets a file is the `dan` field in its own CNI config. See [`GALACTIC_CNI_DAN_DIR`](#galactic_cni_dan_dir) below.                                                                                                                                                                                           |
+| Field                 | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `NodeName`            | The Kubernetes node name the installer bootstrapped on.                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `Kubeconfig`          | Path to the kubeconfig `Bootstrap`/`Run` maintain (`/var/lib/galactic/kubeconfig` by default).                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `Namespace`           | Kubernetes namespace for BGP CRDs (`galactic-system` by default).                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `LogFile`             | Path the plugin logs to (`/var/log/galactic/galactic-cni.log` by default, shared across every binary in the chain).                                                                                                                                                                                                                                                                                                                                                                                   |
+| `LogLevel`            | Verbosity of plugin logging: `debug`, `info`, `warn`, or `error` (`info` by default). See [Log verbosity](#log-verbosity) below.                                                                                                                                                                                                                                                                                                                                                                      |
+| `EgressShardSIDs`     | Comma-separated list of every live `galactic-nat` shard's `Status.ShardSID`, resolved once by `galactic-cni init` from `GALACTIC_CNI_EGRESS_SHARD_SIDS` and written here so a per-pod CNI invocation can read it. See [`GALACTIC_CNI_EGRESS_SHARD_SIDS`](#galactic_cni_egress_shard_sids) below.                                                                                                                                                                                                      |
+| `NAT64Prefix`         | Comma-separated fabric-wide NAT64 `/96` prefixes, each giving a tenant VRF an egress route toward the same shard, resolved once by `galactic-cni init` from `GALACTIC_CNI_NAT64_PREFIX`. A single prefix is a one-entry list. Empty means this fabric has no NAT64. Each must be one the shards translate for and DNS64 synthesizes into.                                                                                                                                                             |
+| `EBPFInterfaces`      | Comma-separated interface list the eBPF uSID datapath attaches its ingress hook to, written first by `galactic-cni init` (env override or auto-detection) for the same reason as `EgressShardSIDs`, then rewritten by `galactic-cni run` each time the datapath's attached set changes, so a link that only carries fabric routes after BGP converges is accepted without a restart. See [`GALACTIC_CNI_EBPF_INTERFACES`](#galactic_cni_ebpf_interfaces-and-galactic_cni_ebpf_filter_priority) below. |
+| `EBPFPublicInterface` | This node's public interface, one of `EBPFInterfaces`, as `galactic-cni init` resolved it from `GALACTIC_CNI_EBPF_PUBLIC_INTERFACE`: a bare name, or empty when none is named. Written for the same reason as `EgressShardSIDs`: the per-pod `galactic-bgp` picks the DSR reply's uplink from it. See [`GALACTIC_CNI_EBPF_PUBLIC_INTERFACE`](#galactic_cni_ebpf_interfaces-and-galactic_cni_ebpf_filter_priority) below.                                                                              |
+| `DANDir`              | Directory the tap master plugin writes a sandbox's Directly Attachable Network file to (`/run/kata-containers/dans-rs` by default). Only the location is node-level; whether an attachment gets a file is the `dan` field in its own CNI config. See [`GALACTIC_CNI_DAN_DIR`](#galactic_cni_dan_dir) below.                                                                                                                                                                                           |
 
 ## Resolution precedence
 
-| Setting              | Precedence (highest first)                                                                                                                                                                                                       | Default (if nothing resolves)        | Resolved by                                     |
-| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ | ----------------------------------------------- |
-| Node name            | `GALACTIC_CNI_NODE_NAME` env → `NODE_NAME` env → `HostConf.NodeName` → auto-detect via the Kubernetes API (`detectNodeNameFromAPI`: lists Nodes, matches local interface addresses against `status.addresses[].type=InternalIP`) | _(error: "node name is required")_   | `galactic-veth`, `galactic-tap`, `galactic-bgp` |
-| Kubeconfig           | `GALACTIC_CNI_KUBECONFIG` env → `HostConf.Kubeconfig` → (if still unresolved) `GALACTIC_CNI_KUBERNETES_CONFIG` env (legacy alias) → `HostConf.Kubeconfig`                                                                        | `/var/lib/galactic/kubeconfig`       | `galactic-veth`, `galactic-tap`, `galactic-bgp` |
-| Namespace            | `namespace` field in the CNI config JSON → `GALACTIC_CNI_NAMESPACE` env → `HostConf.Namespace`                                                                                                                                   | `galactic-system`                    | `galactic-veth`, `galactic-tap`, `galactic-bgp` |
-| Log file             | `GALACTIC_CNI_LOG_FILE` env → `HostConf.LogFile`                                                                                                                                                                                 | `/var/log/galactic/galactic-cni.log` | every binary in the chain                       |
-| Log level            | `GALACTIC_CNI_LOG_LEVEL` env → `HostConf.LogLevel`                                                                                                                                                                               | `info`                               | every binary in the chain                       |
-| Egress shard SIDs    | `GALACTIC_CNI_EGRESS_SHARD_SIDS` env (`galactic-cni init`/`run` only) → `HostConf.EgressShardSIDs`                                                                                                                               | _(empty: no shard configured)_       | `galactic-cni init`, `galactic-bgp`             |
-| NAT64 prefix         | `GALACTIC_CNI_NAT64_PREFIX` env (`galactic-cni init`/`run` only) → `HostConf.NAT64Prefix`                                                                                                                                        | _(empty: no NAT64)_                  | `galactic-cni init`, `galactic-bgp`             |
-| eBPF interfaces      | `GALACTIC_CNI_EBPF_INTERFACES` env → `HostConf.EBPFInterfaces` (bridged back into the env var for `galactic-bgp`'s own process, see below) → auto-detect (interface(s) carrying the default IPv6 route)                          | _(auto-detected)_                    | `galactic-cni init`/`run`, `galactic-bgp`       |
-| DAN directory        | `GALACTIC_CNI_DAN_DIR` env → `HostConf.DANDir`                                                                                                                                                                                   | `/run/kata-containers/dans-rs`       | `galactic-cni init`, `galactic-tap`             |
-| eBPF filter priority | `GALACTIC_CNI_EBPF_FILTER_PRIORITY` env (plain `os.Getenv`, no `HostConf`/conflist tier)                                                                                                                                         | `1`                                  | `galactic-cni init`/`run`                       |
-| Fabric MTU limits    | `GALACTIC_CNI_TCP_MSS_CLAMP` env (plain `os.Getenv`, no `HostConf`/conflist tier)                                                                                                                                                | `auto`                               | `galactic-cni run`                              |
-| SRv6 source filter   | `GALACTIC_CNI_SRV6_*` env (plain `os.Getenv`, `galactic-cni run` only)                                                                                                                                                           | `off`                                | `galactic-cni run`                              |
+| Setting               | Precedence (highest first)                                                                                                                                                                                                       | Default (if nothing resolves)        | Resolved by                                     |
+| --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ | ----------------------------------------------- |
+| Node name             | `GALACTIC_CNI_NODE_NAME` env → `NODE_NAME` env → `HostConf.NodeName` → auto-detect via the Kubernetes API (`detectNodeNameFromAPI`: lists Nodes, matches local interface addresses against `status.addresses[].type=InternalIP`) | _(error: "node name is required")_   | `galactic-veth`, `galactic-tap`, `galactic-bgp` |
+| Kubeconfig            | `GALACTIC_CNI_KUBECONFIG` env → `HostConf.Kubeconfig` → (if still unresolved) `GALACTIC_CNI_KUBERNETES_CONFIG` env (legacy alias) → `HostConf.Kubeconfig`                                                                        | `/var/lib/galactic/kubeconfig`       | `galactic-veth`, `galactic-tap`, `galactic-bgp` |
+| Namespace             | `namespace` field in the CNI config JSON → `GALACTIC_CNI_NAMESPACE` env → `HostConf.Namespace`                                                                                                                                   | `galactic-system`                    | `galactic-veth`, `galactic-tap`, `galactic-bgp` |
+| Log file              | `GALACTIC_CNI_LOG_FILE` env → `HostConf.LogFile`                                                                                                                                                                                 | `/var/log/galactic/galactic-cni.log` | every binary in the chain                       |
+| Log level             | `GALACTIC_CNI_LOG_LEVEL` env → `HostConf.LogLevel`                                                                                                                                                                               | `info`                               | every binary in the chain                       |
+| Egress shard SIDs     | this node's `GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE` entry, else `GALACTIC_CNI_EGRESS_SHARD_SIDS` env (`galactic-cni init`/`run` only) → `HostConf.EgressShardSIDs`                                                              | _(empty: no shard configured)_       | `galactic-cni init`, `galactic-bgp`             |
+| NAT64 prefix          | `GALACTIC_CNI_NAT64_PREFIX` env (`galactic-cni init`/`run` only) → `HostConf.NAT64Prefix`                                                                                                                                        | _(empty: no NAT64)_                  | `galactic-cni init`, `galactic-bgp`             |
+| eBPF interfaces       | `GALACTIC_CNI_EBPF_INTERFACES` env → `HostConf.EBPFInterfaces` (bridged back into the env var for `galactic-bgp`'s own process, see below) → auto-detect (interface(s) carrying the default IPv6 route)                          | _(auto-detected)_                    | `galactic-cni init`/`run`, `galactic-bgp`       |
+| eBPF public interface | `GALACTIC_CNI_EBPF_PUBLIC_INTERFACE` env, this node's entry or the bare name (`galactic-cni init`/`run` only) → `HostConf.EBPFPublicInterface` (bridged into the env var for `galactic-bgp`)                                     | _(empty: no public side)_            | `galactic-cni init`/`run`, `galactic-bgp`       |
+| DAN directory         | `GALACTIC_CNI_DAN_DIR` env → `HostConf.DANDir`                                                                                                                                                                                   | `/run/kata-containers/dans-rs`       | `galactic-cni init`, `galactic-tap`             |
+| eBPF filter priority  | `GALACTIC_CNI_EBPF_FILTER_PRIORITY` env (plain `os.Getenv`, no `HostConf`/conflist tier)                                                                                                                                         | `1`                                  | `galactic-cni init`/`run`                       |
+| Fabric MTU limits     | `GALACTIC_CNI_TCP_MSS_CLAMP` env (plain `os.Getenv`, no `HostConf`/conflist tier)                                                                                                                                                | `auto`                               | `galactic-cni run`                              |
+| SRv6 source filter    | `GALACTIC_CNI_SRV6_*` env (plain `os.Getenv`, `galactic-cni run` only)                                                                                                                                                           | `off`                                | `galactic-cni run`                              |
 
 `GALACTIC_CNI_*` env var names are shared as-is across every binary that
 resolves node-level settings — there's no per-binary prefix for these, since
@@ -130,6 +132,65 @@ field; as of this writing it is still env-only.
 
   **Type:** comma-separated string · **Default:** _(auto-detected)_
 
+- **`GALACTIC_CNI_EBPF_INTERFACES_BY_NODE`** gives individual nodes their
+  own `GALACTIC_CNI_EBPF_INTERFACES` list, so one cluster-wide DaemonSet can
+  name a tagged transport side on a node where the same interface plays a
+  different side elsewhere. Entries are separated by semicolons or newlines,
+  each `node=iface[,iface...]`:
+
+  ```yaml
+  - name: GALACTIC_CNI_EBPF_INTERFACES_BY_NODE
+    value: |
+      edge-a=bond0.101
+      compute-b=bond0
+  ```
+
+  `galactic-cni init` and `run` match the entry against `NODE_NAME` (or
+  `GALACTIC_CNI_NODE_NAME`), so set the variable on both the `install-cni`
+  and `credential-refresh` containers; the shipped DaemonSet gives both
+  `NODE_NAME`. A listed node's entry replaces `GALACTIC_CNI_EBPF_INTERFACES`
+  before anything resolves it, so the conflist carries the node's own list.
+  Other nodes keep the cluster-wide value or auto-detection. A malformed
+  value, a node listed twice, or a value set where the node name is unknown
+  fails startup.
+
+  **Type:** string · **Default:** _(unset)_
+
+- **`GALACTIC_CNI_EBPF_PUBLIC_INTERFACE`**
+  names which selected interface is the node's public side, the one a DSR
+  backend's reply leaves through. A bare name applies to every node, and
+  `node=iface` entries, separated by semicolons or newlines, set it for one
+  node and override the bare name there:
+
+  ```yaml
+  - name: GALACTIC_CNI_EBPF_PUBLIC_INTERFACE
+    value: |
+      edge-a=bond0.101
+      edge-b=bond0.102
+  ```
+
+  It names the logical interface only. As for every side
+  ([contract §4](../designs/vlan-transport/contract.md#4-selecting-the-mode)),
+  `galactic-cni` derives the mode, VLAN ID and parent from it through
+  netlink; there is no setting for either. The interface must be in the
+  node's `GALACTIC_CNI_EBPF_INTERFACES` list (after any
+  `GALACTIC_CNI_EBPF_INTERFACES_BY_NODE` entry), and the other listed
+  interfaces are then the fabric side. `galactic-cni run` refuses to start
+  when the named interface is not selected (`public_not_selected`) or
+  overlaps a fabric interface (`sides_overlap`), and reports the sides in its
+  startup log and in `galactic_transport_side_info{side="public"}`.
+
+  With a public side named, DSR replies leave only through it, with its tag
+  when it is a VLAN, and wait for its neighbor rather than fall back to the
+  fabric. Private-service tunnel packets keep to the fabric through
+  `fabric_uplink_table`, and are dropped while no fabric uplink has carrier
+  and a neighbor. Unset, or on a node with no entry and no bare name, every
+  selected interface is unassigned and replies spread across every uplink
+  with carrier and a neighbor. Set it on both the `install-cni` and
+  `credential-refresh` containers, like the per-node list.
+
+  **Type:** string · **Default:** _(unset)_
+
 - **`GALACTIC_CNI_EBPF_FILTER_PRIORITY`** — overrides the `tc` priority the
   ingress filter attaches at. Cilium also runs its own tc/bpf programs on
   the same native-device ingress hook, and the default has not been
@@ -141,6 +202,27 @@ field; as of this writing it is still env-only.
 
   **Type:** `uint16` · **Default:** `1` (highest/lowest-numbered priority
   `tc` allows)
+
+### Transport checks on the selected interfaces
+
+`galactic-cni run` checks every selected interface, however it was chosen,
+against the [transport contract](../designs/vlan-transport/contract.md#validation)
+before it attaches. It refuses to start on a named interface that does not
+exist, a VLAN with ID 0, an 802.1ad VLAN, a VLAN stacked on another VLAN, or
+a VLAN whose parent is missing, is a bond member, or is not a NIC or bond.
+
+While running, it re-checks on every health check (every 10 seconds) and on
+every change to the attached set. A failure then is reported once until it
+changes or clears, and does not detach anything.
+
+| Signal                                         | What it shows                                                                       |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `galactic_transport_side_info`                 | Each selected interface's derived mode, VLAN ID and parent, always 1                |
+| `galactic_transport_side_changes_total`        | Changes since the last check, such as `recreated` or `members_changed`, by `reason` |
+| `galactic_transport_validation_failures_total` | Distinct refusals, by the contract rule in `reason`                                 |
+
+The log lines `transport: resolved side` and `transport: side changed` carry
+the same state, with each interface's members.
 
 ## `GALACTIC_CNI_TCP_MSS_CLAMP`
 
@@ -176,12 +258,12 @@ without a restart. An invalid value, or an MTU that cannot be read, is
 logged and leaves the limits as they were. On a node that never resolved
 one, both are off. Each node publishes:
 
-| Metric                                            | Meaning                                                                                                                          |
-| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `galactic_usid_tcp_mss_clamp_limit_bytes{family}` | The MSS limit per tenant family.                                                                                                 |
-| `galactic_usid_tcp_mss_clamp_syns_total{result}`  | What the clamp did to each SYN.                                                                                                  |
-| `galactic_usid_pmtu_limit_bytes`                  | The largest packet encapsulated.                                                                                                 |
-| `galactic_usid_pmtu_packets_total{result}`        | What happened to each packet over it: `too_big_sent_ipv6` and `frag_needed_sent_ipv4` sent an error, every other result did not. |
+| Metric                                            | Meaning                                                                                                                                                                                                                      |
+| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `galactic_usid_tcp_mss_clamp_limit_bytes{family}` | The MSS limit per tenant family.                                                                                                                                                                                             |
+| `galactic_usid_tcp_mss_clamp_syns_total{result}`  | What the clamp did to each SYN.                                                                                                                                                                                              |
+| `galactic_usid_pmtu_limit_bytes`                  | The largest packet encapsulated.                                                                                                                                                                                             |
+| `galactic_usid_pmtu_packets_total{result}`        | What happened to each packet over it: `too_big_sent_ipv6` and `frag_needed_sent_ipv4` sent an error. The `*_sent_inbound_*` results count errors for packets too big for a tenant's interface. Every other result sent none. |
 
 Both limits apply only to traffic that is encapsulated. The clamp also
 covers a DSR backend's SYN-ACK leaving through the public uplink.
@@ -222,6 +304,39 @@ Controls the uSID datapath's SRv6 ingress source filter: a node accepts SRv6 tra
 | `galactic_usid_src_filter_denied_sources` | gauge   | Distinct denied source /64s recorded for triage                                                |
 | `galactic_cni_src_filter_disable_failing` | gauge   | 1 while `off` cannot be written to the map, so an earlier run's mode stays in force            |
 | `galactic_cni_src_filter_configured_mode` | gauge   | Mode the setting names, valid or not: 0 off, 1 audit, 2 enforce, -1 unparsable                 |
+
+## Tenant source-block check
+
+Controls the uSID datapath's check of each workload's own IPv6 source address against the block its attachment owns, so a workload cannot send from another workload's addresses. `galactic-cni run` writes every attachment's block into the datapath and keeps it current. Read only by that container, with no conflist tier. See [the check's design](architecture.md#tenant-source-block-check).
+
+| Variable                           | Values                    | Default | Effect                                                                                                                                       |
+| ---------------------------------- | ------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GALACTIC_CNI_TENANT_SOURCE_CHECK` | `off`, `audit`, `enforce` | `off`   | `off` checks no ordinary attachment. `audit` counts and records a source outside the attachment's block but delivers it. `enforce` drops it. |
+
+- An unknown value stops `galactic-cni run` at startup. An unset or empty value is `off`.
+- With `audit` or `enforce`, a check that cannot run stops `galactic-cni run`: no Kubernetes client, a `BGPAdvertisement` watch that cannot start, or a reconciler that cannot be built. A daemon that carried on would forward every workload unchecked. With `off` these only log, and `galactic_usid_tenant_src_running` reads 0.
+- An attachment that holds a dedicated-egress rule is always checked in `enforce` mode, whatever this says. Until the exit rule API is wired into `galactic-cni`, no attachment holds one. A rule appearing or going must kick a pass, which the shard programming change wires; today an empty rule holder is wired.
+- A rule holder keeps the row it had when its attachment turns not eligible for a moment, as a `BGPAdvertisement` not yet written or two blocks seen at once do. Only the interface going removes the row, since a missing row would deliver the workload's traffic unchecked.
+- The block is the single IPv6 prefix on the attachment's `BGPAdvertisement`. A guest that manages its own addresses is never covered, whatever its advertisement carries. A new, changed or removed block, and a host interface that appears or goes, run one pass within a second, from a watch on advertisements and on attachment interfaces. A changed block overwrites its row, so the attachment is never without one. Rows are written before the mode is set, so a switch to `enforce` finds every row in place.
+- The advertisement watch covers every `BGPAdvertisement` in the namespace, because advertisements carry no node label to select on. A prefix on an advertisement that does not parse is logged once and ignored.
+- The GC tick also runs a pass, to restore rows a recreated map lost. No event reports that, so a map recreated empty has a gap of up to five minutes (`ebpfGCSweepInterval`) before its rows return, except at startup, which runs a pass at once.
+- Only IPv6 packets from `usid_egress` are checked. An attachment the check cannot cover has no row and its traffic is delivered and counted as `bypass_unpopulated`. Those are attachments whose guest manages its own addresses (`self_managed_addresses`), IPv4-only attachments (`no_ipv6_block`) and attachments advertising more than one IPv6 block (`multiple_ipv6_blocks`).
+- Each advertisement carries `galactic.datum.net/source-check-eligible` (`true` or `false`) and, when `false`, `galactic.datum.net/source-check-ineligible-reason`. Whatever programs a dedicated-egress rule for an attachment must refuse it unless the first reads `true`.
+- The advertisement watch, the eligibility annotations and the metrics run in every `galactic-cni` pod, even with the mode `off`. The image needs the `watch` verb on `bgpadvertisements` that the new `galactic-cni` ClusterRole adds, so apply the ClusterRole before the new image.
+- Roll out with `audit` and watch `galactic_usid_tenant_src_packets_total{result="deny_block"}` before switching to `enforce`.
+
+| Metric                                             | Type    | Meaning                                                                                                                |
+| -------------------------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `galactic_usid_tenant_src_packets_total`           | counter | Decisions by `result`: `checked`, `allowed`, `deny_block`, `dropped`, `bypass_unpopulated`, `exempt_local`             |
+| `galactic_usid_tenant_src_mode`                    | gauge   | Global mode in the datapath: 0 off, 1 audit, 2 enforce                                                                 |
+| `galactic_usid_tenant_src_configured_mode`         | gauge   | Mode `galactic-cni` is configured with, reported even when the check is not running                                    |
+| `galactic_usid_tenant_src_running`                 | gauge   | 1 while the control plane runs, 0 when it is configured but not running (mode `off` only)                              |
+| `galactic_usid_tenant_src_entries`                 | gauge   | Attachments with a block row                                                                                           |
+| `galactic_usid_tenant_src_enforced_entries`        | gauge   | Rows that carry the enforce flag                                                                                       |
+| `galactic_usid_tenant_src_attachment_mode`         | gauge   | Mode applied to one attachment, by `vpc` and `vpc_attachment`: 0, 1 or 2. An attachment the check cannot cover reads 0 |
+| `galactic_usid_tenant_src_ineligible_attachments`  | gauge   | Attachments the check cannot cover, by `reason`: `self_managed_addresses`, `no_ipv6_block`, `multiple_ipv6_blocks`     |
+| `galactic_usid_tenant_src_rule_holders_ineligible` | gauge   | Attachments that hold an exit rule and are not eligible now                                                            |
+| `galactic_usid_tenant_src_denied_sources`          | gauge   | Distinct denied (interface, source) pairs recorded for triage                                                          |
 
 ## `GALACTIC_CNI_EGRESS_SHARD_SIDS`
 
@@ -265,6 +380,31 @@ read only to move VRFs back onto it when switching to ordered mode.
 **Type:** comma-separated string · **Default:** _(empty — no shard
 configured)_
 
+## `GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE`
+
+Gives individual nodes their own `GALACTIC_CNI_EGRESS_SHARD_SIDS` list, so
+one DaemonSet can put each combined node's own shard first (local-first
+ordering). Entries are separated by semicolons or newlines, each
+`node=sid[,sid...]`, the syntax of `GALACTIC_CNI_EBPF_INTERFACES_BY_NODE`:
+
+```yaml
+- name: GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE
+  value: |
+    edge-a=2001:db8:ff01:2002:e001::,2001:db8:ff01:2003:e001::
+    edge-b=2001:db8:ff01:2003:e001::,2001:db8:ff01:2002:e001::
+```
+
+`galactic-cni init` matches the entry against its node name and writes it
+into `HostConf.EgressShardSIDs` in place of the shared list, so CNI ADD and
+`galactic-cni run` read the node's own order. A node without an entry keeps
+the shared list. A malformed value, a node listed twice, an entry with no
+SIDs, a SID that does not parse, or a value set where the node name is
+unknown fails `init`. Set it on the `install-cni` init container, beside
+`GALACTIC_CNI_EGRESS_SHARD_SIDS`. See
+[Per-node shard order](../nat/configuration.md#per-node-shard-order).
+
+**Type:** string · **Default:** _(unset)_
+
 ## `GALACTIC_CNI_EGRESS_MODE`
 
 How tenant VRFs reach the cluster's egress shards. Read by `galactic-cni run`
@@ -306,6 +446,19 @@ way for a drain to preserve sessions. Pins are per compute node, at most
 **Type:** duration (zero, or at least `1s`) · **Default:** `2h4m`, the egress
 shard's established-TCP idle timeout
 
+## `GALACTIC_CNI_EGRESS_PREFER_LOCAL`
+
+Whether hashed mode sends every new tenant address of a VPC with a ready local
+NAT shard to that shard, instead of giving it one Maglev share. Applies only
+to VPCs with an `egress_local_shard` row. While the local shard is draining,
+not ready, a held NAT64 standby or not a member of the class's group, those
+tenants hash across the remote shards; a live pin still wins. See
+[Preferring the local shard](../nat/active-active.md#preferring-the-local-shard).
+Read by `galactic-cni run` only.
+
+**Type:** boolean (`true` or `false`, as Go's `strconv.ParseBool` reads it) ·
+**Default:** `false`
+
 ## `GALACTIC_CNI_EGRESS_POOL_MIN_ACTIVE`
 
 The fewest active egress shards the cluster should have. Exported as
@@ -333,7 +486,9 @@ writes it where the datapath and the CNI plugins read it. See the
 
 The skb mark `usid_ingress` sets on a packet whose ingress policy it already
 decided and delivers through the host interface (a tap, or a neighbor not yet
-resolved), so `tp_deliver` passes it without deciding it twice. It must not
+resolved), so `tp_deliver` passes it without deciding it twice. `tp_deliver`
+honors it only on a packet received on an interface Galactic does not manage,
+so a host-originated packet carrying it is still decided. It must not
 collide with a mark another component on the node uses, such as the primary
 CNI's or kube-proxy's; check the node's netfilter and routing rules before
 changing it. `0` disables it, which counts such packets twice. Read by

@@ -9,9 +9,18 @@ rules:
     verbs: ["get", "list"]
   - apiGroups: ["galactic.datumapis.com"]
     resources:
-      - bgpadvertisements
       - bgpvrfinstances
     verbs: ["get", "list", "create", "update", "patch", "delete"]
+  # bgpadvertisements: CNI ADD, DEL and repair write them. galactic-cni run's
+  # tenant source-block check also watches them, since the block an attachment
+  # owns is the IPv6 prefix its advertisement carries, and patches an
+  # annotation saying whether the check covers the attachment. The rule is
+  # separate from bgpvrfinstances above so that one does not gain a watch it
+  # never uses. See internal/installer/tenantsrc.go.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - bgpadvertisements
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   # egressshards (read only): in hashed egress mode, galactic-cni run spreads
   # tenant egress across every EgressShard in the cluster and watches them for
   # membership and drain changes. See internal/installer/egressgroup.go.

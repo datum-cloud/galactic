@@ -5,6 +5,7 @@
 package egressroutemap
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -254,6 +255,9 @@ func TestResolveNeighbor_TimesOutIfNeverAnswered(t *testing.T) {
 
 	if resolveErr == nil {
 		t.Fatalf("resolveNeighbor(%s) succeeded, want a timeout error (nothing on this link can ever answer)", unreachable)
+	}
+	if !errors.Is(resolveErr, ErrNeighborUnresolved) {
+		t.Errorf("resolveNeighbor(%s) error %v, want one wrapping ErrNeighborUnresolved", unreachable, resolveErr)
 	}
 	// Generous upper bound: proves this returns instead of hanging,
 	// without pinning the test to neighborResolveTimeout's exact value.

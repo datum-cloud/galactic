@@ -223,9 +223,9 @@ fails. It sets `FABRIC_CONFIGMAPS=false` on `frr-init` and `config-agent`, and
 deletes the `fabric-router-configmaps` Role and RoleBinding, so the agent
 neither reads, watches nor raises events on any ConfigMap, the node's own or the
 legacy shared `fabric-config`, and could not if it tried. It keeps the events
-permission, for the `MappedNextHopReset` events on the agent's own Pod. The
-opt-in fabric-api sidecar's `fabric-api` ConfigMap (the cell's site and name)
-is not routing configuration and stays.
+permission, for the `MappedNextHopReset` and `UnboundSessionReset` events on
+the agent's own Pod. The opt-in fabric-api sidecar's `fabric-api` ConfigMap
+(the cell's site and name) is not routing configuration and stays.
 
 With it, `frr-init` starts FRR as follows, and never from a ConfigMap:
 
@@ -527,6 +527,45 @@ On a record, `Ready` False with `RouterNotFound` or `ASNMismatch` means the
 record of this cell disagrees with its `BGPRouter`, and `Conflict` True means
 a record whose name sorts first holds its identity or an address. Either way topologies do not
 peer over it, and keep the sessions they already generated toward it.
+
+## BFD on fabric sessions
+
+BFD detects a dead neighbor in a fraction of a second, where BGP alone waits
+for the hold time (180 s under FRR's traditional defaults). That matters when
+a session crosses a switched layer, where the port stays up after the
+neighbor fails.
+
+1. List the profiles in the class's `FRRRouterParameters`. Its spec is
+   immutable, so adding a profile means a new parameters object and a
+   `parametersRef` change on the `BGPRouterClass`:
+
+   ```yaml
+   spec:
+     bfdProfiles:
+       - name: fabric
+         detectMultiplier: 3
+         receiveIntervalMilliseconds: 300
+         transmitIntervalMilliseconds: 300
+   ```
+
+   An unset field keeps bfdd's default: multiplier 3, intervals of 300 ms.
+2. Name a profile in `spec.transport.bfdProfile` on a `BGPPeer`, on a
+   `BGPPeerProfile` (where a member peer's own value overrides it), or in a
+   `FabricTopology` relationship's `transport` settings.
+
+The compiler renders the profile in a `bfd` block, and renders
+`neighbor <address> bfd profile <name>` for the session. It refuses a
+reference to a profile that the parameters do not list. `import` reads the
+same constructs back. It refuses other `bfd` block settings, and a bare
+`neighbor <address> bfd` that names no profile. The legacy `BGPPeer`
+`spec.bfd` field is still refused.
+
+The fabric-router image runs `bfdd` on every node. The exporter's `bfd`
+collector reports each session's state as `frr_bfd_peer_state`. A node whose
+`fabric-router.<node>` ConfigMap overrides `daemons` must also set
+`bfdd=yes`. Otherwise the collector cannot read bfdd,
+`frr_collector_up{collector="bfd"}` drops to 0, and
+`FabricRouterExporterCollectorFailing` fires.
 
 ## Metrics and alerts
 

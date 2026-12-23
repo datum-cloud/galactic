@@ -22,6 +22,7 @@ import (
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/admission"
 	"go.datum.net/galactic/internal/edge/connectip"
+	"go.datum.net/galactic/internal/edge/masque/wake"
 	"go.datum.net/galactic/internal/edge/provider"
 )
 
@@ -32,9 +33,6 @@ const (
 )
 
 const (
-	// SessionFlushInterval is how often RunSessions writes the sessions
-	// the decisions recorded.
-	SessionFlushInterval = time.Second
 	// sessionHeartbeatWrite is the least age of a written heartbeat before
 	// a renewal rewrites it. MASQUEAuthorizedKeySessionTTL spans three of
 	// them.
@@ -111,6 +109,8 @@ type sessionTable struct {
 	entries map[string]*sessionEntry
 	names   map[string]string
 	limiter *rate.Limiter
+	// due wakes RunSessions when an entry becomes due to be written.
+	due *wake.Trigger
 }
 
 // sessionTablesMu guards setting Authority.sessions.
@@ -121,7 +121,7 @@ func (a *Authority) sessionTable() *sessionTable {
 	defer sessionTablesMu.Unlock()
 	if a.sessions == nil {
 		a.sessions = &sessionTable{entries: map[string]*sessionEntry{}, names: map[string]string{},
-			limiter: rate.NewLimiter(sessionWriteRate, sessionWriteBurst)}
+			limiter: rate.NewLimiter(sessionWriteRate, sessionWriteBurst), due: wake.NewTrigger()}
 	}
 	return a.sessions
 }
@@ -141,6 +141,9 @@ func (a *Authority) record(owner string, update func(e *sessionEntry)) {
 		t.entries[owner] = e
 	}
 	update(e)
+	if e.due() {
+		t.due.Fire()
+	}
 }
 
 func (a *Authority) heartbeatNow() metav1.Time {
@@ -189,19 +192,22 @@ func (a *Authority) endSession(owner string, s session) {
 	})
 }
 
-// RunSessions writes the recorded sessions every interval until ctx ends.
-func (a *Authority) RunSessions(ctx context.Context, interval time.Duration) {
-	t := time.NewTicker(interval)
-	defer t.Stop()
-	for {
-		a.flushSessions(ctx)
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
+// RunSessions writes the recorded sessions when one becomes due, until ctx
+// ends. A pass that could not write every due session is retried after a
+// backoff. A session is due when a decision changed it, or when its renewed
+// heartbeat is sessionHeartbeatWrite past the written one, which the renewal
+// that makes it so reports; nothing polls for either.
+func (a *Authority) RunSessions(ctx context.Context) {
+	(&wake.Loop{Trigger: a.sessionTable().due, Pass: func(ctx context.Context) error {
+		if !a.flushSessions(ctx) && ctx.Err() == nil {
+			return errSessionsPending
 		}
-	}
+		return nil
+	}}).Run(ctx)
 }
+
+// errSessionsPending asks RunSessions to try again after a backoff.
+var errSessionsPending = errors.New("sessions remain to be written")
 
 // pendingSession is a due entry as a pass writes it.
 type pendingSession struct {
@@ -212,8 +218,10 @@ type pendingSession struct {
 // flushSessions writes every due session once, paced by the table's
 // limiter: urgent changes first, then the oldest written heartbeat. It
 // stops when ctx ends or the limiter cannot admit a write before ctx's
-// deadline. A failed write is logged and stays due.
-func (a *Authority) flushSessions(ctx context.Context) {
+// deadline. A failed write is logged and stays due. It reports whether every
+// due session was written.
+func (a *Authority) flushSessions(ctx context.Context) bool {
+	complete := true
 	t := a.sessionTable()
 	t.mu.Lock()
 	var due []pendingSession
@@ -238,7 +246,7 @@ func (a *Authority) flushSessions(ctx context.Context) {
 	})
 	for _, p := range due {
 		if err := t.limiter.Wait(ctx); err != nil {
-			return
+			return false
 		}
 		key, err := a.key(ctx, p.owner)
 		if err == nil && key != nil {
@@ -246,6 +254,7 @@ func (a *Authority) flushSessions(ctx context.Context) {
 		}
 		if err != nil {
 			a.log().Warn("could not write an authorized key's session", "owner", p.owner, "error", err)
+			complete = false
 			continue
 		}
 		t.mu.Lock()
@@ -268,6 +277,7 @@ func (a *Authority) flushSessions(ctx context.Context) {
 		}
 		t.mu.Unlock()
 	}
+	return complete
 }
 
 // stale reports whether s's heartbeat is more than the session TTL before

@@ -40,6 +40,11 @@ type attachment struct {
 	refs int
 	// idleSince is when refs last fell to zero, on the lease clock.
 	idleSince time.Duration
+	// fresh is set when an admission created the object and cleared when a
+	// request is admitted on it. A failed admission deletes only a fresh
+	// attachment, never a warm one that a sibling connector or a
+	// reconnect would reuse.
+	fresh bool
 	// gen increments whenever the device is closed; a request serves only
 	// the generation it was admitted on.
 	gen uint64
@@ -82,6 +87,8 @@ func (a *Adapter) acquireAttachment(ctx context.Context, g *Grant) (*attachment,
 	}
 	err := a.prepare(ctx, e, g)
 	e.prep.unlock()
+	// A check that found the attachment held by this request did nothing.
+	a.checks.Fire()
 	if err != nil {
 		a.releaseAttachment(e)
 		return nil, err
@@ -96,6 +103,9 @@ func (a *Adapter) releaseAttachment(e *attachment) {
 	e.refs--
 	if e.refs == 0 {
 		e.idleSince = a.cfg.Claims.Clock()
+		// The check loop reads its next deadline, the end of the idle time,
+		// when it wakes.
+		a.checks.Fire()
 	}
 }
 
@@ -105,6 +115,7 @@ func (a *Adapter) releaseAttachment(e *attachment) {
 // e.prep.
 func (a *Adapter) prepare(ctx context.Context, e *attachment, g *Grant) error {
 	for {
+		next := a.events.Next()
 		a.mu.Lock()
 		open, vpcID := e.backend != nil, e.vpcID
 		a.mu.Unlock()
@@ -114,55 +125,58 @@ func (a *Adapter) prepare(ctx context.Context, e *attachment, g *Grant) error {
 			}
 			return nil
 		}
-		state, err := a.prepareOnce(ctx, e, g)
-		if err != nil || state == "" {
+		w, err := a.prepareOnce(ctx, e, g)
+		if err != nil || w.state == "" {
 			return err
 		}
-		if err := a.wait(ctx, state); err != nil {
+		if err := a.wait(ctx, w, next); err != nil {
 			return err
 		}
 	}
 }
 
-// prepareOnce makes one pass of prepare. It returns the state it waits on,
-// or "" once the device is open.
-func (a *Adapter) prepareOnce(ctx context.Context, e *attachment, g *Grant) (string, error) {
+// prepareOnce makes one pass of prepare. It returns what it waits on, whose
+// state is empty once the device is open.
+func (a *Adapter) prepareOnce(ctx context.Context, e *attachment, g *Grant) (waiting, error) {
 	var att galacticv1alpha1.EdgeAttachment
 	err := a.cfg.Client.Get(ctx, client.ObjectKey{Namespace: a.cfg.Pod.Namespace, Name: e.name}, &att)
 	switch {
 	case apierrors.IsNotFound(err):
 		if a.isClosing() {
-			return "", errors.New("the provider is shutting down")
+			return waiting{}, errors.New("the provider is shutting down")
 		}
 		created, err := provider.CreateAttachment(ctx, a.cfg.Client, a.attachmentRequest(g, e.name))
 		if err != nil {
 			// A name held by another pod or a request the API server or
 			// its admission policies refuse cannot succeed on retry.
 			if errors.Is(err, provider.ErrNameTaken) || apierrors.IsInvalid(err) || apierrors.IsForbidden(err) {
-				return "", fmt.Errorf("request attachment %s: %w", e.name, err)
+				return waiting{}, fmt.Errorf("request attachment %s: %w", e.name, err)
 			}
-			return "attachment not created: " + err.Error(), nil
+			return waiting{state: "attachment not created: " + err.Error(), retry: true}, nil
 		}
+		a.mu.Lock()
+		e.fresh = true
+		a.mu.Unlock()
 		a.log.Info("attachment requested", "attachment", created.Name, "serviceName", g.Service.Name)
-		return "attachment requested", nil
+		return waiting{state: "attachment requested"}, nil
 	case err != nil:
-		return "attachment not read: " + err.Error(), nil
+		return waiting{state: "attachment not read: " + err.Error(), retry: true}, nil
 	}
 	if err := a.verify(&att, g); err != nil {
-		return "", err
+		return waiting{}, err
 	}
 	a.mu.Lock()
 	e.uid = att.UID
 	a.mu.Unlock()
 	if att.DeletionTimestamp != nil {
-		return "the previous attachment is being released", nil
+		return waiting{state: "the previous attachment is being released"}, nil
 	}
 	if c := meta.FindStatusCondition(att.Status.Conditions, galacticv1alpha1.EdgeAttachmentAdmitted); c != nil &&
 		c.Status == metav1.ConditionFalse {
-		return "", fmt.Errorf("attachment %s refused: %s: %s", att.Name, c.Reason, c.Message)
+		return waiting{}, fmt.Errorf("attachment %s refused: %s: %s", att.Name, c.Reason, c.Message)
 	}
 	if meta.IsStatusConditionTrue(att.Status.Conditions, galacticv1alpha1.EdgeAttachmentDraining) {
-		return "", fmt.Errorf("attachment %s is draining", att.Name)
+		return waiting{}, fmt.Errorf("attachment %s is draining", att.Name)
 	}
 	if c := meta.FindStatusCondition(att.Status.Conditions, galacticv1alpha1.EdgeAttachmentProgrammed); c == nil ||
 		c.Status != metav1.ConditionTrue {
@@ -171,9 +185,9 @@ func (a *Adapter) prepareOnce(ctx context.Context, e *attachment, g *Grant) (str
 		// later request finds the attachment programmed.
 		if c != nil && (c.Reason == galacticv1alpha1.EdgeAttachmentReasonHostVRFMissing ||
 			c.Reason == galacticv1alpha1.EdgeAttachmentReasonMTUExceedsUnderlay) {
-			return "", fmt.Errorf("galactic-edge cannot program attachment %s: %s: %s", att.Name, c.Reason, c.Message)
+			return waiting{}, fmt.Errorf("galactic-edge cannot program attachment %s: %s: %s", att.Name, c.Reason, c.Message)
 		}
-		return "waiting for galactic-edge to program attachment " + att.Name, nil
+		return waiting{state: "waiting for galactic-edge to program attachment " + att.Name}, nil
 	}
 	switch {
 	case att.Status.PacketDevice == "":
@@ -185,25 +199,25 @@ func (a *Adapter) prepareOnce(ctx context.Context, e *attachment, g *Grant) (str
 	}
 	if err != nil {
 		_ = a.setReady(ctx, &att, false, "DataPlaneFailed", err.Error())
-		return "", err
+		return waiting{}, err
 	}
 	if a.isClosing() {
-		return "", errors.New("the provider is shutting down")
+		return waiting{}, errors.New("the provider is shutting down")
 	}
 	b, err := a.openBackend(att.Status.PacketDevice, g.VPC)
 	if err != nil {
 		_ = a.setReady(ctx, &att, false, "DataPlaneFailed", err.Error())
-		return "", err
+		return waiting{}, err
 	}
 	a.mu.Lock()
 	e.backend, e.vpcID, e.programmed = b, att.Status.VPC, programmedKey(&att)
 	a.mu.Unlock()
 	if err := a.setReady(ctx, &att, true, "Serving", "the provider is serving the attachment"); err != nil {
 		a.closeAttachment(e, reasonNotReady)
-		return "", fmt.Errorf("report attachment %s Ready: %w", att.Name, err)
+		return waiting{}, fmt.Errorf("report attachment %s Ready: %w", att.Name, err)
 	}
 	a.log.Info("serving attachment", "attachment", att.Name, "uid", att.UID, "device", att.Status.PacketDevice)
-	return "", nil
+	return waiting{}, nil
 }
 
 // verify checks the immutable references of an attachment read under g's
@@ -325,9 +339,10 @@ func (a *Adapter) closeAttachment(e *attachment, reason string) {
 
 // checkAttachment closes e when it is no longer the attachment its requests
 // were admitted on, and deletes it when it has been idle for cfg.Idle.
-func (a *Adapter) checkAttachment(ctx context.Context, e *attachment) {
+func (a *Adapter) checkAttachment(ctx context.Context, e *attachment) error {
 	if !e.prep.tryLock() {
-		return
+		// A request holds the attachment, and ends by waking the checks.
+		return nil
 	}
 	defer e.prep.unlock()
 	a.mu.Lock()
@@ -338,20 +353,21 @@ func (a *Adapter) checkAttachment(ctx context.Context, e *attachment) {
 		a.closeAttachment(e, reasonIdle)
 		if err := a.deleteAttachment(ctx, e); err != nil {
 			a.log.Warn("could not delete idle attachment", "attachment", e.name, "error", err)
+			return err
 		}
-		return
+		return nil
 	}
 	if !open {
-		return
+		return nil
 	}
 	var att galacticv1alpha1.EdgeAttachment
 	err := a.cfg.Client.Get(ctx, client.ObjectKey{Namespace: a.cfg.Pod.Namespace, Name: e.name}, &att)
 	if apierrors.IsNotFound(err) {
 		a.closeAttachment(e, reasonAttachmentDeleted)
-		return
+		return nil
 	}
 	if err != nil {
-		return
+		return err
 	}
 	var reason string
 	switch {
@@ -366,12 +382,13 @@ func (a *Adapter) checkAttachment(ctx context.Context, e *attachment) {
 	case programmedKey(&att) != programmed:
 		reason = reasonAttachmentReprogrammed
 	default:
-		return
+		return nil
 	}
 	a.closeAttachment(e, reason)
 	if att.UID == uid && att.DeletionTimestamp == nil {
 		_ = a.setReady(ctx, &att, false, "NotServing", reason)
 	}
+	return nil
 }
 
 // deleteAttachment deletes e's object, with its UID as a precondition so a

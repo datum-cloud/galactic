@@ -10,24 +10,27 @@ The authority runs under its own ServiceAccount. It holds no provider token and 
 [shared logging](../observability/logging.md). The global `--namespace`
 selects the authority namespace and defaults to `POD_NAMESPACE`; one must be set.
 
-| Flag                         | Default                             | Meaning                                          |
-| ---------------------------- | ----------------------------------- | ------------------------------------------------ |
-| `--provider`                 | required                            | EdgeProvider named in issued EdgeServices.       |
-| `--provider-service-account` | required                            | Provider pod ServiceAccount as `namespace/name`. |
-| `--cell`                     | required                            | Cell whose grant records are honored.            |
-| `--listen`                   | `:8443`                             | HTTPS listener.                                  |
-| `--metrics-listen`           | `:9188`                             | Plain HTTP listener serving `/metrics`.          |
-| `--tls-cert`                 | `/etc/masque-authority/tls/tls.crt` | Server certificate, reread on change.            |
-| `--tls-key`                  | `/etc/masque-authority/tls/tls.key` | Server key, reread on change.                    |
-| `--audience`                 | `masque-authority`                  | Audience required on provider pod tokens.        |
-| `--sweep-interval`           | `1s`                                | Interval for sweeping revoked authorizations.    |
-| `--max-skew`                 | `2s`                                | Cell MaxSkew. See below.                         |
-| `--resolver-address`         | none                                | Private DNS resolver address. See below.         |
+| Flag                         | Default                             | Meaning                                                |
+| ---------------------------- | ----------------------------------- | ------------------------------------------------------ |
+| `--provider`                 | required                            | EdgeProvider named in issued EdgeServices.             |
+| `--provider-service-account` | required                            | Provider pod ServiceAccount as `namespace/name`.       |
+| `--cell`                     | required                            | Cell whose grant records are honored.                  |
+| `--listen`                   | `:8443`                             | HTTPS listener.                                        |
+| `--metrics-listen`           | `:9188`                             | Plain HTTP listener serving `/metrics`.                |
+| `--tls-cert`                 | `/etc/masque-authority/tls/tls.crt` | Server certificate, reread on change.                  |
+| `--tls-key`                  | `/etc/masque-authority/tls/tls.key` | Server key, reread on change.                          |
+| `--audience`                 | `masque-authority`                  | Audience required on provider pod tokens.              |
+| `--sweep-interval`           | `1s`                                | Interval for sweeping revoked authorizations.          |
+| `--max-skew`                 | `2s`                                | Cell MaxSkew. See below.                               |
+| `--resolver-address`         | none                                | Private DNS resolver address. See below.               |
+| `--workload-identity`        | `false`                             | Write networks' workload identity settings. See below. |
 
 Administrative commands also use the global namespace and Kubernetes client
 credentials. `ledger init` takes `--vpc` (`namespace/name`), `--cell`,
 `--connectors` (reserved connector IPv6 /80) and `--pools` (reserved attachment
-pool IPv6 /80); all are required. `grant create` takes required `--vpc` and
+pool IPv6 /80); all are required. `ledger show` takes required `--vpc` and
+`--cell` and optional `--output` (`table`, the default, or `json`); it writes
+nothing. `grant create` takes required `--vpc` and
 `--cell`, optional `--connector` (UUID, generated when empty), `--lifetime`
 (default and maximum `24h`), repeatable `--route` (allowed destination prefix),
 `--ingress-policy` and `--egress-policy`. `grant rotate CONNECTOR` accepts
@@ -41,13 +44,13 @@ are never mutated. See
 
 All state is in the API. The authority keeps nothing in memory between calls, so a restarted or second instance rereads everything before it issues anything.
 
-| Object                                  | Where                          | Written by             | Holds                                                                                                                                                                                     |
-| --------------------------------------- | ------------------------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Grant record `masque-grant-<UUID>`      | Secret, authority namespace    | `grant` commands       | Connector UUID, cell, VPC namespace/name/UID, credential revision, SHA-256 digest of the credential, expiry (at most 24 h), enabled flag, at most 64 allowed destinations, traffic policy |
-| Ledger `masque-ledger-<VPC UID>-<cell>` | ConfigMap, authority namespace | `ledger init`, `grant` | The VPC's connector /80 and pool /80, and one entry per connector: allocation UUID, /96, /120 pool, creation time, retired flag                                                           |
-| `EdgeService masque-<UUID>`             | The VPC's namespace            | `serve`                | One authorization incarnation: the /96 as its only prefix, the /120 as `clientPool`, `validUntil`, and annotations naming the authorization, pod UID, revision, nonce and cell            |
+| Object                                  | Where                          | Written by                      | Holds                                                                                                                                                                                     |
+| --------------------------------------- | ------------------------------ | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Grant record `masque-grant-<UUID>`      | Secret, authority namespace    | `grant` commands                | Connector UUID, cell, VPC namespace/name/UID, credential revision, SHA-256 digest of the credential, expiry (at most 24 h), enabled flag, at most 64 allowed destinations, traffic policy |
+| Ledger `masque-ledger-<VPC UID>-<cell>` | ConfigMap, authority namespace | `ledger init`, `grant`, `serve` | The VPC's connector /80 and pool /80, and one entry per connector: allocation UUID, /96, /120 pool, creation time, retired flag                                                           |
+| `EdgeService masque-<UUID>`             | The VPC's namespace            | `serve`                         | One authorization incarnation: the /96 as its only prefix, the /120 as `clientPool`, `validUntil`, and annotations naming the authorization, pod UID, revision, nonce and cell            |
 
-The credential itself is never stored, logged or returned after the command that created it. A ledger holds at most 256 entries. Every ledger and record write carries the read's UID and resourceVersion, so a concurrent writer or a recreated object makes the write fail rather than overwrite. A retired ledger entry is a tombstone: its /96 and pool are never allocated again. A missing ledger refuses every allocation until the operator restores it.
+The credential itself is never stored, logged or returned after the command that created it. A ledger holds at most 1,024 entries, retired ones included ([Ledger limit](#ledger-limit-and-recovery)). Every ledger and record write carries the read's UID and resourceVersion, so a concurrent writer or a recreated object makes the write fail rather than overwrite. A retired ledger entry is a tombstone: its /96 and pool are never allocated again. A missing ledger refuses every allocation until the operator restores it.
 
 ## Calls
 
@@ -84,7 +87,7 @@ Until then, `authorize` answers 503 with body `{"error":"Service Unavailable","r
 - its record is at another revision; or
 - it reached `validUntil` less MaxSkew without renewal.
 
-Retired incarnations that core has released are deleted as the retry rule above allows. A provider retires the grants of the requests it ends at shutdown, so a connector it served can be admitted elsewhere without waiting for the sweep. The provider learns of a revocation from its next `refresh` (403), at most 5 s later. The service's `validUntil` is the backstop if the provider, the authority or the API stalls: no packets 31 s after a committed revocation, or 1 s after credential expiry. Revocation push notifications are not built. Revoking one connector never touches another connector's incarnation, and the shared instance Lease keeps renewing.
+Retired incarnations that core has released are deleted as the retry rule above allows. A provider retires a connector's grant 10 s after the connector's last request on that pod ends (`--retire-grace`), and at once at shutdown. A client that reconnects within the 10 s gets the same authorization back, renewed in place, so a network blip costs no reissue and no `pending_release`. A client that stays away has its authorization end 10 s after it left, or at the sweep or `validUntil` if its pod dies within those 10 s, and a connector it served can then be admitted elsewhere without waiting for the sweep. A reconnect after the grant was retired waits for core to release the old incarnation, as the retry rule above describes. The provider learns of a revocation from its next `refresh` (403), at most 5 s later. The service's `validUntil` is the backstop if the provider, the authority or the API stalls: no packets 31 s after a committed revocation, or 1 s after credential expiry. Revocation push notifications are not built. Revoking one connector never touches another connector's incarnation, and the shared instance Lease keeps renewing.
 
 ## Authorized keys
 
@@ -92,9 +95,9 @@ A `MASQUEAuthorizedKey` in the authority namespace authorizes one Ed25519 public
 
 `--resolver-address` (repeatable, a global unicast IPv6 address, bare or as a /128) admits the platform's private DNS resolver. It takes single addresses only: a route anywhere inside a configured range would be admitted for every VPC, so a range would open all of it to every key's writer. The resolver address is the same in every VPC and lies outside the VPC's networks, and a controller that grants private DNS adds its /128 to a key's routes. Set the flag to the resolver frontend addresses the network control plane presents. Without it, the authority refuses a key that carries the resolver route. Only the operator sets the flag, so a key's writer cannot reach past its VPC and the resolver.
 
-`serve` reconciles these resources every 2 s, for endpoints whose provider is its `--provider`. For each enabled one it writes a key-bound grant record, which holds the key, the endpoint and the VPC but no credential digest and no expiry, and allocates a /96 from the VPC's ledger. It reports the /96 in `status.prefix` and readiness in the `Ready` condition, with `status.observedGeneration`. The record is named for the key, endpoint, VPC and cell, so a key has one /96 and at most one forwarding session on each endpoint. One key may be authorized on every endpoint of a VPC at once, with a separate /96 on each, and each one takes an entry of the VPC's ledger. A second resource for the same key, endpoint and VPC is refused as `KeyConflict`. The record is kept only for its owner, and only while the owner is present, enabled and still valid. Disabling or deleting the owner deletes the record, which ends its session. When another resource names the same key, endpoint and VPC, it takes the record over under a new revision, so the former owner's session is never renewed. Its ledger entry stays, so the same key, endpoint and VPC get the same /96 back, under a new record revision. The VPC's ledger must exist (`ledger init`).
+`serve` reconciles these resources every 2 s, for endpoints whose provider is its `--provider`. For each enabled one it writes a key-bound grant record, which holds the key, the endpoint and the VPC but no credential digest and no expiry, and allocates a /96 from the VPC's ledger. It reports the /96 in `status.prefix` and readiness in the `Ready` condition, with `status.observedGeneration`. The record is named for the key, endpoint, VPC and cell, so a key has one /96 and at most one forwarding session on each endpoint. One key may be authorized on every endpoint of a VPC at once, with a separate /96 on each, and each one takes an entry of the VPC's ledger, which counts toward its [limit](#ledger-limit-and-recovery). A second resource for the same key, endpoint and VPC is refused as `KeyConflict`. The record is kept only for its owner, and only while the owner is present, enabled and still valid. Disabling or deleting the owner deletes the record, which ends its session. When another resource names the same key, endpoint and VPC, it takes the record over under a new revision, so the former owner's session is never renewed. Its ledger entry stays, so the same key, endpoint and VPC get the same /96 back, under a new record revision. The VPC's ledger must exist (`ledger init`).
 
-The writer may assign the key's addresses itself, by setting `spec.prefix` (a /96) and `spec.clientPool` (the range the gateway's attachments for the key use, /64 to /120) together. The authority then uses those ranges, reports `spec.prefix` in `status.prefix`, and takes nothing from the ledger, so the VPC needs no ledger for that key. The writer is responsible for keeping assigned ranges unique in the VPC, for example by drawing them from an address manager. The authority still refuses, as `InvalidSpec`, ranges that are malformed, overlap each other or lie outside the VPC's networks, and, as `PrefixConflict`, ranges that overlap those of another present and enabled key in the authority's namespace or the ranges of any ledger of the VPC there. Of two keys with overlapping ranges the one written first keeps them. A ledger of the VPC that the authority cannot decode holds every range, so no new key with assigned ranges is authorized in that VPC until the ledger is repaired; a record written before it broke stays, and its key reports `PrefixConflict`. When the ledgers cannot be listed at all, the sync authorizes no new assigned key, keeps the records of the present ones, and still deletes the records of disabled and deleted keys. Assigned ranges are free for another key as soon as the key that held them is disabled, deleted or given other ranges, but the session that key had may still carry them. `authorize` therefore issues nothing for a key with assigned ranges while another EdgeService of the VPC carries an overlapping prefix or pool: it answers 503 with reason `pending_release` and a `Retry-After`, until the sweep has retired that service and core has released it. The authority sees only its own cluster, so across cells that share a VPC the writer alone keeps assigned ranges unique; galactic-controller refuses the later of two overlapping services. `ledger init` refuses ranges that overlap a key's assigned ranges, and `ledger retire` leaves no tombstone for such a key. Changing the assigned ranges puts the record under a new revision, which ends the key's session. Removing them returns the key to the ledger under a new revision, or to `AllocationFailed` when the VPC has none. Apply the CRD before a writer sets the fields: an older CRD drops them, and the key is then allocated from the ledger while reporting `Authorized`, so a writer should compare `status.prefix` with the prefix it assigned.
+The writer may assign the key's addresses itself, by setting `spec.prefix` (a /96) and `spec.clientPool` (the range the gateway's attachments for the key use, /64 to /120) together. The authority then uses those ranges, reports `spec.prefix` in `status.prefix`, and takes nothing from the ledger, so the VPC needs no ledger for that key. The writer is responsible for keeping assigned ranges unique in the VPC, for example by drawing them from an address manager. The authority still refuses, as `InvalidSpec`, ranges that are malformed, overlap each other or lie outside the VPC's networks, and, as `PrefixConflict`, ranges that overlap those of another present and enabled key in the authority's namespace, the ranges of any ledger of the VPC there, or those of the VPC's workload identity pool. Of two keys with overlapping ranges, or of a key and a pool, the one written first keeps them. A ledger of the VPC that the authority cannot decode holds every range, so no new key with assigned ranges is authorized in that VPC until the ledger is repaired; a record written before it broke stays, and its key reports `PrefixConflict`. The same holds when anything else comes to overlap the ranges of a record already written: the key reports the conflict, still takes changes to its routes and traffic rules, and can't start a session, once its current one has ended, while an EdgeService carries an overlapping range. A grant that a revoked or replaced endpoint ended is not renewed until the conflict is over. When the ledgers or the pools cannot be listed at all, the sync authorizes no new assigned key, keeps the records of the present ones, and still deletes the records of disabled and deleted keys. Assigned ranges are free for another key as soon as the key that held them is disabled, deleted or given other ranges, but the session that key had may still carry them. `authorize` therefore issues nothing for a key with assigned ranges while another EdgeService of the VPC carries an overlapping prefix or pool: it answers 503 with reason `pending_release` and a `Retry-After`, until the sweep has retired that service and core has released it. The authority sees only its own cluster, so across cells that share a VPC the writer alone keeps assigned ranges unique; galactic-controller refuses the later of two overlapping services. `ledger init` refuses ranges that overlap a key's assigned ranges or the VPC's workload identity pool, and `grant retire` leaves no ledger tombstone for a connector whose record holds assigned ranges, since no ledger holds an entry for it. Changing the assigned ranges puts the record under a new revision, which ends the key's session. Removing them returns the key to the ledger under a new revision, or to `AllocationFailed` when the VPC has none. Apply the CRD before a writer sets the fields: an older CRD drops them, and the key is then allocated from the ledger while reporting `Authorized`, so a writer should compare `status.prefix` with the prefix it assigned.
 
 The writer needs the unbound `masque-authorized-key-writer` Role in the authority namespace. `config/masque/authorized-key-status-policy.yaml` lets only the authority's ServiceAccount write status.
 
@@ -120,6 +123,19 @@ The client authenticates with a token it signs with its key, sent as `Authorizat
 
 The token only opens the authorization. `refresh` never sees it, so the authorization is renewed while the record exists at the same revision. Disabling or deleting the resource ends it at the provider's next refresh, at most about 7 s later (2 s reconcile plus 5 s refresh). A route change ends the provider's request at its next refresh, and the client reconnects with the new routes. `internal/edge/masque/authority/keytoken_test.go` carries a fixed test vector for client implementations.
 
+## Workload identity settings
+
+With `--workload-identity` (`config/masque/authority/components/workload-identity`), `serve` makes each `NetworkWorkloadIdentity` of its namespace whose `providerRef` names its `--provider` real in the cell, for the provider's [workload identity admission](masque-service.md#workload-identity-admission). For the VPC the resource names, it:
+
+1. checks that the network context controlling the VPC carries the resource's `networkUID` in its `networking.datumapis.com/network-uid` label, so a network re-created under the same name never inherits the settings;
+2. checks that one of the configuration's audiences names the host of an enabled `MASQUEEndpoint` of its provider, and otherwise writes nothing (`NotServed`);
+3. checks the pool as it checks an authorized key's assigned ranges: inside the VPC's networks, and, unless the pool is already written with the same ranges, clear of the VPC's ledgers and of authorized keys' assigned ranges;
+4. writes the pool `EdgeService` `workload-identity-<VPC UID>` and its TrafficPolicies in the VPC's namespace, and the configuration, with `network` added and its other bytes unchanged, as the ConfigMap the provider follows.
+
+It reports the outcome in the resource's `Ready` condition, with the VPC's UID and the `revision` and `renderedAt` it wrote. Once it has removed what it wrote, it clears all three, so a reader tells a removal by `Ready`'s reason at the resource's generation, not by a missing revision. A removal that waits on finalizers is reported only once the objects are gone. A refused configuration leaves the last one written in place, and the status naming it. A written pool keeps its ranges: if a ledger or a key comes to overlap it anyway, such as a ledger ConfigMap created without `ledger init`, the network still takes changes, and the condition's message names what overlaps it. New ranges that are refused leave the pool on the ones it has, and the policies and the configuration are still written for it: `Ready` is false and says why, and `revision` is the one written. A pool holds its ranges only while it is written, so a key that waits for them takes them within 30 seconds of the network being disabled, and the network then waits for the key. A changed client pool replaces the pool, since an `EdgeService`'s client pool can't change once set: its attachments drain and clients must reconnect. Choose the new client pool apart from the old one, since a draining attachment can still hold an address in the old range. Nothing is written, or reported as written, while the pool, its configuration or a traffic policy the pool needs is being deleted: it is written once they are gone. A traffic policy of the pool is taken over only from a resource of the provider that names the VPC, in any state, such as one disabled after a failed write. A policy that names any other owner is left untouched and blocks the pool (`TrafficPolicyFailed`). A deleted resource's policies are removed with its pool; if an unrecognized policy remains without its pool, an operator must remove it. Each pass also deletes the pools, policies and configurations it wrote that no present, enabled resource needs, conditioned on the UID and resourceVersion it read, as it deletes authorized keys' records. It never takes over or deletes a pool or configuration it did not write. Of two resources that name one VPC, the one that wrote its pool and configuration keeps them while it is enabled, even while its own configuration is refused, and otherwise the earlier one takes the VPC. The other reports `VPCHeld` once it is checked in full, its ranges and the traffic policies it needs included, and takes the VPC over once the holder is disabled or deleted. `PoolConflict` means a pool or configuration the authority didn't write holds the VPC, which retiring another resource doesn't clear, or that another resource took the VPC in this pass. It syncs when the resources, endpoints, grant records, pools or configurations change, and every 30 s for what it does not watch.
+
+A writer of the resource can check its configuration first with `pkg/workloadidentity`, which runs the same checks as the cell: each issuer alone, so the writer can leave out one the cell would refuse rather than have the whole configuration refused, and then the whole configuration, without `network`.
+
 ## Operator tasks
 
 All commands take `--namespace` (or `POD_NAMESPACE`) for the authority namespace and use the caller's kubeconfig.
@@ -138,7 +154,7 @@ masque-authority grant disable <connector> --cell cell-1   # revoke; the allocat
 masque-authority grant retire  <connector> --cell cell-1   # revoke and tombstone the allocation
 ```
 
-`ledger init` refuses ranges that aren't masked IPv6 /80s inside one of the VPC's networks, or that overlap each other. It also refuses ranges that overlap those of another cell's ledger for the same VPC, so two cells are never handed overlapping /80s. And it refuses while any EdgeService the authority issued for the VPC in that cell still exists, so a recreated ledger can't hand out a /96 or pool that one still holds. Issued services of other cells don't block it. Choose ranges that overlap no workload subnet; core refuses a delegated route that does.
+`ledger init` refuses ranges that aren't masked IPv6 /80s inside one of the VPC's networks, or that overlap each other. It also refuses ranges that overlap those of another cell's ledger for the same VPC, so two cells are never handed overlapping /80s. It refuses ranges that overlap the VPC's workload identity pool, too. And it refuses while any EdgeService the authority issued for the VPC in that cell still exists, so a recreated ledger can't hand out a /96 or pool that one still holds. Issued services of other cells don't block it. Choose ranges that overlap no workload subnet; core refuses a delegated route that does.
 
 `grant create` allocates the /96 before it writes the grant record. If the record write fails, the error names the connector and its /96. Run `grant create` again with `--connector <connector>` to keep that /96, or `grant retire <connector>` to tombstone it. A plain retry allocates another /96. If the error says the connector already has a grant record, the write succeeded but its reply was lost: run `grant rotate <connector>` for a credential.
 
@@ -153,19 +169,66 @@ It rereads the certificate and key when either file changes. `authority.Client` 
 
 The authority's ServiceAccount needs these permissions:
 
-- get, list, create and update on Secrets and ConfigMaps, and delete on Secrets, in its namespace;
-- get, list and watch on `masqueendpoints` and `masqueauthorizedkeys`, and update and patch on `masqueauthorizedkeys/status`, in its namespace;
-- get, list, create, update and delete on `edgeservices`, and get on `vpcs`, in each tenant namespace it serves;
+- get, list, watch, create and update on Secrets and ConfigMaps, and delete on Secrets, in its namespace;
+- get, list and watch on `masqueendpoints` and `masqueauthorizedkeys`, patch on `masqueendpoints` (the fence's revision annotation), and update and patch on `masqueauthorizedkeys/status`, in its namespace;
+- get, list, create, update and delete on `edgeservices`, get, list and watch on `vpcs`, and get, list, watch, create, update and delete on `trafficpolicies`, in each tenant namespace it serves;
 - list on `edgeservices` across the cluster, for the sweep;
 - create on `tokenreviews`.
 
-The provider's ServiceAccount needs none of these.
+The fence controller records each fence's accepted revision in the `masque.galactic.datumapis.com/fence-revision` annotation of its endpoint, which is how a provider that cannot watch ConfigMaps learns of the fence. The key controller runs a pass when a watch of the keys, grant records, endpoints, endpoint fences, or the VPCs and TrafficPolicies of the tenant namespaces its keys name reports a change. While any watch is down it passes after each backoff (250 ms growing to 5 s), since a down watch reports nothing. A change made while a watch is down is therefore found within the backoff cap plus one sync (at most about 10 s). A watch that stalls without an error is detected by the HTTP/2 pings the deployment sets, about 8 s, and then counts as down. A down watch never revokes anything: the controller keeps the grant records it has. `authorize` and `refresh` read the grant record, not the `MASQUEAuthorizedKey` itself, so a key that is deleted or disabled keeps its record, and its client keeps authorizing and refreshing, until the controller removes the record. With its watches up, that follows the key's event within one sync. With a watch down it takes up to about 10 s after the next backoff, and a silent stall adds the HTTP/2 ping detection of about 8 s. While the controller is not running, the records stay. A key that waits for its allocation ledger, which nothing watches, is retried the same way. The provider's ServiceAccount needs none of these. It may list and watch only its endpoints, the EdgeService of its listener, and each TLS Secret its endpoints name, by that name, and read its endpoints' fences by name.
 
 The conformance fixture uses the authority when its configuration sets `grantAuthority` (`url`, `caFile`, `tokenFile`) in place of `services` and `connectors`.
 
+## Ledger limit and recovery
+
+A ledger holds at most 1,024 entries (`MaxEntries`) and 256 KiB. 1,024 entries of the longest form an entry takes fit in 256 KiB (`TestLedgerWorstCaseFits`). An entry is never removed, so the limit counts every allocation the ledger ever made:
+
+- A retired entry stays as a tombstone. `grant retire`, and `Retire` of `pkg/masquegrant`, leave one.
+- A key takes one entry for each endpoint it is authorized on, since `KeyGrantID` includes the key, the VPC's UID, the cell and the endpoint's name. Disabling or deleting a key keeps its entries, so the same key gets the same /96 back.
+- Renaming a `MASQUEEndpoint`, or replacing it with one of another name, takes a new entry for every key on it. The old entries stay. Recreating an endpoint under the same name keeps them.
+- Credential connectors and keys share the limit. A key with [assigned ranges](#authorized-keys) takes no entry.
+
+A full ledger refuses every new allocation with `ledger is full at 1024 entries`. A key that needs one reports `Ready` False with reason `AllocationFailed`, and `grant create` fails. Connectors and keys that already have an entry keep being authorized and refreshed.
+
+Don't remove entries by hand to free space. A new allocation takes the index one past the entry count, so after one entry is removed the next allocation gets the /96 and pool of the last entry, which another connector still holds.
+
+The only recovery is a new ledger on fresh /80s:
+
+1. Run `ledger show` to confirm that the ledger is full, and to see how many entries are retired or have neither a record nor a key.
+2. Reserve a connector /80 and a pool /80 that no earlier ledger of the VPC used. Old /96s and pools must never be handed out again.
+3. End every session of the VPC in the cell. Disable its keys and its connectors (`grant disable`), then wait until no EdgeService the authority issued for the VPC in that cell remains. List them with `kubectl get edgeservices -n <VPC namespace> -l app.kubernetes.io/managed-by=masque-authority`, and check each one's `masque.galactic.datumapis.com/cell` annotation. `ledger init` refuses while one remains.
+4. Save a copy of the ledger ConfigMap `masque-ledger-<VPC UID>-<cell>`, then delete it. Until the next step, a key of the VPC that is enabled and has no assigned ranges reports `AllocationFailed`.
+5. Run `ledger init` with the new /80s.
+6. Enable the keys again. Each gets a new /96 and pool from the new ledger. A credential connector has no entry in the new ledger and is refused, so create a new grant for it with `grant create`.
+
+This renumbers every connector of the VPC in the cell and ends all of their sessions. Clients reconnect with the new addresses. Watch for a full ledger before it happens: `galactic_masque_authority_ledger_fill_ratio` and the `GalacticMasqueLedgerNearlyFull` alert.
+
+During a rollout or rollback, a release from before the 1,024 limit still reads, authorizes and refreshes every entry of a ledger with more than 256 entries. It refuses only new allocations, with `ledger is full at 256 entries`. The same holds for an older build of a program that links `pkg/masquegrant`.
+
+### A key reports AllocationFailed
+
+`AllocationFailed` means the authority could not take a /96 for the key from the VPC's ledger in this cell. The key's `Ready` condition shows it:
+
+```sh
+kubectl get masqueauthorizedkey -n masque-system <key> \
+  -o jsonpath='{.status.conditions[?(@.type=="Ready")]}'
+```
+
+The message names the cause. The authority counts each refused allocation in `galactic_masque_authority_ledger_refusals_total` by cell and reason ([MASQUE metrics](../observability/masque.md#grant-authority)). A key sync retries every 2 s, so a refused key adds to the count every 2 s.
+
+| Message                                                                     | Reason label          | What to do                                                                                                                           |
+| --------------------------------------------------------------------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `the VPC has no allocation ledger in this cell; create it with ledger init` | `missing`             | Run `ledger init` for the VPC and cell, or give the key assigned ranges                                                              |
+| `the authority is not allowed to read or write the VPC's allocation ledger` | `forbidden`           | Restore the authority's ConfigMap permissions in its namespace                                                                       |
+| `the VPC's allocation ledger cannot allocate for the key`                   | `full` or `too_large` | The ledger is full. Run `ledger show --vpc <namespace/name> --cell <cell>` and follow [the recovery](#ledger-limit-and-recovery)     |
+| The same                                                                    | `retired`             | The key's entry is retired, and its /96 is never handed out again. Authorize the key on another endpoint, or give it assigned ranges |
+| The same                                                                    | `malformed`           | The ledger ConfigMap does not decode, or names another VPC or cell. Restore it from a copy; `ledger show` reports the decode error   |
+
+The rest of the sync goes on. Entries the ledger already holds keep working, and the key returns to `Authorized` at the first sync after the cause is fixed.
+
 ## Metrics
 
-`serve` counts every call by call and outcome, and every retirement by reason, on `--metrics-listen`. Each 503 outcome names its cause, such as `pending_release` or `vpc_no_fabric_id`, so a provider admission that ended as `authorizer_failed` can be explained without the authority's logs. The [MASQUE metrics reference](../observability/masque.md#grant-authority) lists the metrics and every label value. `config/masque/authority/deployment.yaml` names the port `metrics`, and `config/monitoring/podmonitor-masque-authority.yaml` scrapes it. If a cell restricts ingress to `masque-system`, allow Prometheus to reach the metrics port.
+`serve` counts every call by call and outcome, and every retirement by reason, on `--metrics-listen`. It also counts refused ledger allocations by cell and reason, and exports the fill of the cell's fullest ledger. Each 503 outcome names its cause, such as `pending_release` or `vpc_no_fabric_id`, so a provider admission that ended as `authorizer_failed` can be explained without the authority's logs. The [MASQUE metrics reference](../observability/masque.md#grant-authority) lists the metrics and every label value. `config/masque/authority/deployment.yaml` names the port `metrics`, and `config/monitoring/podmonitor-masque-authority.yaml` scrapes it. If a cell restricts ingress to `masque-system`, allow Prometheus to reach the metrics port.
 
 ## Verification
 

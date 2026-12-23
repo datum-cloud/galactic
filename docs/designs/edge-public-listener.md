@@ -218,6 +218,8 @@ The node agent marks a listener attachment's host link in `edge_listener_link_ta
 
 An ICMPv6 error a listener sends about a VIP flow, such as Packet Too Big or Port Unreachable, leaves like a reply ([#1519](https://github.com/datum-cloud/galactic/issues/1519)). `usid_egress` matches it through the packet it quotes: that packet's destination must be the link's own address and its source the error's destination, and the row is the one the listener's replies from that address and port take. For an IPv6 VIP, the error's source and the quote's destination and port become the VIP's. For an IPv4 VIP, the error becomes ICMPv4 as RFC 7915 section 5.2 specifies, and its quote the IPv4 packet the client sent the VIP. A Packet Too Big becomes Fragmentation Needed with the MTU lowered by 20, never below 68. Every checksum is updated. An error that matches no row, matches another link's row, quotes too little to carry ports, or that RFC 7915 does not translate is dropped as `listener_unmatched_egress`.
 
+The reverse direction is an ICMP error a router sends about a listener's reply, such as Packet Too Big from a link narrower than the client's ([#1807](https://github.com/datum-cloud/galactic/issues/1807)). It is addressed to the VIP, so the gateway forwards it to the listener's node, picking the node from the quoted reply as it would a request. `usid_ingress` finds the VIP's ingress row through the quote's protocol and source port. For an IPv6 VIP, the error's destination and the quote's source and source port become the listener's. For an IPv4 VIP, the error becomes ICMPv6 as RFC 7915 section 4.2 specifies, from the router's `64:ff9b::` address, and Fragmentation Needed becomes Packet Too Big with the MTU raised by 20. Every checksum is updated. An error that matches no row is delivered unchanged.
+
 ### Implementation phases
 
 | Phase | Work | Gate |
@@ -307,6 +309,7 @@ Each listener has up to 16 ports and two addresses, and each port is one `Networ
 - 2026-11-28: Phase 3 added the unmatched-egress drop on listener host links ([#1510](https://github.com/datum-cloud/galactic/issues/1510)).
 - 2026-11-30: Phase 5 served MASQUE from listener attachments and replaced its Service with the public listener ([#1512](https://github.com/datum-cloud/galactic/issues/1512)).
 - 2026-12-01: listener ICMPv6 errors about VIP flows leave from the VIP, translated to ICMPv4 for an IPv4 VIP ([#1519](https://github.com/datum-cloud/galactic/issues/1519)).
+- 2026-12-17: ICMP errors a router sends about a listener's VIP replies reach the listener, translated from the VIP and to ICMPv6 for an IPv4 VIP ([#1807](https://github.com/datum-cloud/galactic/issues/1807)).
 
 ## Drawbacks
 

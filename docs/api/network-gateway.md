@@ -13,6 +13,7 @@ Generated from `api/network/v1alpha1`. Edit the API comments or `.crd-ref-docs.y
 Package v1alpha1 contains API Schema definitions for the galactic.datumapis.com/v1alpha1 API group.
 
 ### Resource Types
+- [EgressExitRule](#egressexitrule)
 - [EgressShard](#egressshard)
 - [NetworkEgressPolicy](#networkegresspolicy)
 - [NetworkGateway](#networkgateway)
@@ -95,6 +96,225 @@ _Appears in:_
 | `Healthy` | BackendHealthHealthy: the last HealthyThreshold probes succeeded.<br /> |
 | `Unhealthy` | BackendHealthUnhealthy: the last UnhealthyThreshold probes failed. Only<br />this state filters a backend with FailOpen; FailClosed also filters<br />Unknown, missing and expired decisions.<br /> |
 | `Unknown` | BackendHealthUnknown: too few probes have completed to decide, or the<br />probe cannot run on the backend's node.<br /> |
+
+
+#### EgressExitIPv4CIDR
+
+_Underlying type:_ _string_
+
+EgressExitIPv4CIDR is a masked IPv4 CIDR: a whole subnet, or a single host
+written as /32. It must not be 0.0.0.0/0 or overlap the multicast range
+224.0.0.0/4 or the link-local range 169.254.0.0/16.
+
+_Validation:_
+- MaxLength: 18
+
+_Appears in:_
+- [EgressExitRuleSpec](#egressexitrulespec)
+
+
+
+#### EgressExitIPv6Base
+
+_Underlying type:_ _string_
+
+EgressExitIPv6Base is a masked IPv6 /96 whose low 32 bits are filled with an
+IPv4 address to form an exit address.
+
+_Validation:_
+- MaxLength: 43
+
+_Appears in:_
+- [EgressExitRuleSpec](#egressexitrulespec)
+
+
+
+#### EgressExitIPv6CIDR
+
+_Underlying type:_ _string_
+
+EgressExitIPv6CIDR is a masked IPv6 CIDR: a whole subnet, or a single host
+written as /128. It must not be ::/0 or overlap the multicast range ff00::/8,
+the link-local range fe80::/10 or the NAT64 prefix 64:ff9b::/96.
+
+_Validation:_
+- MaxLength: 43
+
+_Appears in:_
+- [EgressExitRuleSpec](#egressexitrulespec)
+
+
+
+#### EgressExitRule
+
+
+
+EgressExitRule gives one workload dedicated IPv4 and IPv6 exit addresses on
+the NAT shards, so its internet traffic leaves from addresses reserved for
+its tenant instead of a shard's shared address. An operator writes it. It
+names the workload by VPC and attachment, so the addresses stay the same
+when the workload is replaced.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `galactic.datumapis.com/v1alpha1` | | |
+| `kind` _string_ | `EgressExitRule` | | |
+| `kind` _string_ | Kind is a string value representing the REST resource this object represents.<br />Servers may infer this from the endpoint the client submits requests to.<br />Cannot be updated.<br />In CamelCase.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds |  |  |
+| `apiVersion` _string_ | APIVersion defines the versioned schema of this representation of an object.<br />Servers should convert recognized schemas to the latest internal value, and<br />may reject unrecognized values.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources |  |  |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[EgressExitRuleSpec](#egressexitrulespec)_ |  |  |  |
+| `status` _[EgressExitRuleStatus](#egressexitrulestatus)_ |  |  |  |
+
+
+#### EgressExitRuleResolved
+
+
+
+EgressExitRuleResolved is the workload's current VPC and private block, as
+the control plane resolved them from its attachment.
+
+
+
+_Appears in:_
+- [EgressExitRuleStatus](#egressexitrulestatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `vpc` _string_ | VPC is the VPC identifier the control plane reads from the resolved<br />attachment's status. |  |  |
+| `block` _string_ | Block is the workload's private IPv6 block. It changes when the<br />workload is replaced; the rule's exit addresses do not. |  | MaxLength: 43 <br /> |
+
+
+#### EgressExitRuleShardStatus
+
+
+
+EgressExitRuleShardStatus is one shard's view of a rule.
+
+
+
+_Appears in:_
+- [EgressExitRuleStatus](#egressexitrulestatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name is the EgressShard's name. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
+| `applied` _boolean_ | Applied reports whether the shard has programmed the rule. |  |  |
+| `observedGeneration` _integer_ | ObservedGeneration is the rule generation the shard last programmed. |  |  |
+| `ipv4Entries` _integer_ | IPv4Entries is the number of IPv4 prefixes the shard holds for the<br />rule. |  | Minimum: 0 <br /> |
+| `ipv6Entries` _integer_ | IPv6Entries is the number of IPv6 prefixes the shard holds for the<br />rule. |  | Minimum: 0 <br /> |
+| `suspendedEntries` _integer_ | SuspendedEntries is the number of suspended prefixes the shard holds<br />for the rule. |  | Minimum: 0 <br /> |
+
+
+#### EgressExitRuleSpec
+
+
+
+EgressExitRuleSpec is the desired set of dedicated exit addresses for one
+workload. An operator writes every field. The IPv4 and IPv6 prefixes are an
+allow-list: an exit address the workload chooses must fall inside one of
+them.
+
+
+
+_Appears in:_
+- [EgressExitRule](#egressexitrule)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `workloadRef` _[EgressExitWorkloadRef](#egressexitworkloadref)_ | WorkloadRef is the workload the rule applies to. An operator writes it.<br />It cannot change after creation: a rule for another workload is a new<br />rule. The API does not check that the attachment exists or belongs to<br />the VPC; shard programming does, and reports the result in the<br />WorkloadResolved and AttachmentInVPC conditions. Write access to this kind stays with operators, because the<br />rule decides which tenant's traffic leaves from which address. |  |  |
+| `tenantRef` _[EgressExitTenantRef](#egressexittenantref)_ | TenantRef is the tenant that holds the rule's exit addresses. An<br />operator writes it. It cannot change after creation, so the record of<br />which tenant held an address stays true; reassigning addresses is a new<br />rule. |  |  |
+| `ipv4Prefixes` _[EgressExitIPv4CIDR](#egressexitipv4cidr) array_ | IPv4Prefixes is the IPv4 allow-list, each entry a whole subnet or a<br />single /32 host. The workload exits from an address inside one of them.<br />An operator writes it. Each entry must be a masked IPv4 CIDR, entries<br />must be unique, and at most 4096 are allowed. At least one of<br />IPv4Prefixes and IPv6Prefixes must be set. |  | MaxItems: 4096 <br />MaxLength: 18 <br /> |
+| `ipv6Prefixes` _[EgressExitIPv6CIDR](#egressexitipv6cidr) array_ | IPv6Prefixes is the IPv6 allow-list, each entry a whole subnet or a<br />single /128 host. The workload exits from an address inside one of them.<br />An operator writes it. Each entry must be a masked IPv6 CIDR, entries<br />must be unique, and at most 4096 are allowed. |  | MaxItems: 4096 <br />MaxLength: 43 <br /> |
+| `ipv6Bases` _[EgressExitIPv6Base](#egressexitipv6base) array_ | IPv6Bases is an ordered list of /96 prefixes under which IPv6 exit<br />addresses are built. An operator writes it. For a flow, the exit address<br />under a base is the base with the workload's low 32 source bits in its<br />low 32 bits. The first base in list order whose exit address falls<br />inside an IPv6Prefixes entry is used, so when two bases both yield an<br />allowed address the earlier one wins. The list is atomic: its order is<br />kept and a write replaces it whole. It must be set whenever<br />IPv6Prefixes is. Each entry must be a masked /96, entries must be<br />unique, at most 16 are allowed, and each must overlap an IPv6Prefixes<br />entry. |  | MaxItems: 16 <br />MaxLength: 43 <br /> |
+| `shardSelector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#labelselector-v1-meta)_ | ShardSelector selects the EgressShards that apply the rule. It must<br />name at least one label or expression, so a rule never reaches every<br />shard by omission. An operator writes it. |  |  |
+| `suspendedPrefixes` _[EgressExitSuspendedCIDR](#egressexitsuspendedcidr) array_ | SuspendedPrefixes are prefixes an operator has cut off in response to<br />abuse; the rest of the allow-list keeps working. An operator writes it.<br />Each entry must be a masked CIDR that lies inside an IPv4Prefixes or<br />IPv6Prefixes entry of its own family, entries must be unique, and at<br />most 32 are allowed. |  | MaxItems: 32 <br />MaxLength: 43 <br /> |
+
+
+#### EgressExitRuleStatus
+
+
+
+EgressExitRuleStatus reports what the control plane resolved and what each
+shard applied. The control plane and the shards write it; an operator does
+not.
+
+
+
+_Appears in:_
+- [EgressExitRule](#egressexitrule)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `observedGeneration` _integer_ | ObservedGeneration is the generation the rest of the status describes. |  |  |
+| `resolved` _[EgressExitRuleResolved](#egressexitruleresolved)_ | Resolved is the workload's current VPC and block. |  |  |
+| `shards` _[EgressExitRuleShardStatus](#egressexitruleshardstatus) array_ | Shards reports each selected shard's state for the rule. |  | MaxItems: 256 <br /> |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#condition-v1-meta) array_ | Conditions holds Applied, Conflicting, SourceCheckEnforced and<br />PlacementPinned. |  |  |
+
+
+#### EgressExitSuspendedCIDR
+
+_Underlying type:_ _string_
+
+EgressExitSuspendedCIDR is a masked CIDR of either family that an
+operator has cut off.
+
+_Validation:_
+- MaxLength: 43
+
+_Appears in:_
+- [EgressExitRuleSpec](#egressexitrulespec)
+
+
+
+#### EgressExitTenantRef
+
+
+
+EgressExitTenantRef names the tenant that holds a rule's exit addresses, so
+an operator can tell which tenant held an address at a given time.
+
+
+
+_Appears in:_
+- [EgressExitRuleSpec](#egressexitrulespec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name is the tenant's identifier. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
+
+
+#### EgressExitWorkloadRef
+
+
+
+EgressExitWorkloadRef names the workload a rule applies to by its VPC and
+VPCAttachment, never by its private block, so a workload whose block changes
+keeps its exit addresses.
+
+A VPCAttachment is namespaced and is named after the NetworkInterface it
+realizes; its spec names its VPC, which lives in the same namespace. The
+namespace therefore scopes both names, so a reference cannot match another
+project's attachment. The reference follows the attachment: while the
+NetworkInterface, and so the attachment, outlives the pod that uses it, the
+rule keeps resolving. An attachment created for a new interface is a
+different workload and needs its own rule. A reference that resolves to
+nothing leaves the workload on the shared exit address and is reported by
+the WorkloadResolved condition.
+
+
+
+_Appears in:_
+- [EgressExitRuleSpec](#egressexitrulespec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `namespace` _string_ | Namespace is the namespace of the workload's VPC and VPCAttachment,<br />which is the project namespace both live in. |  | MaxLength: 63 <br />MinLength: 1 <br /> |
+| `vpcRef` _string_ | VPCRef is the name of the workload's VPC in Namespace. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
+| `vpcAttachmentRef` _string_ | VPCAttachmentRef is the name of the workload's VPCAttachment in<br />Namespace. The attachment's own VPC must be the one VPCRef names;<br />otherwise the AttachmentInVPC condition is False and the rule is not<br />programmed. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
 
 
 #### EgressShard
@@ -355,6 +575,25 @@ sRv6Address/egressAddress/egressSID belongs on this status anymore.
 | `status` _[NetworkGatewayStatus](#networkgatewaystatus)_ |  |  |  |
 
 
+#### NetworkGatewayLocalBackend
+
+
+
+NetworkGatewayLocalBackend is the Local handoff state of one backend
+attachment on the gateway's node.
+
+
+
+_Appears in:_
+- [NetworkGatewayStatus](#networkgatewaystatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `attachmentUID` _string_ | AttachmentUID is the UID of the backend's VPCAttachment. |  | MinLength: 1 <br /> |
+| `ready` _boolean_ | Ready is true when Worker reports every backend slot of the attachment<br />ready for the Local handoff. |  |  |
+| `reason` _string_ | Reason is Ready when Ready is true, and otherwise the Worker reason of<br />the first destination that is not, WorkerUnavailable while the<br />gateway has no Worker session, or PublicUplinkMissing while this<br />node's public_uplink_table has no next hop for the backend's replies. |  | MaxLength: 128 <br /> |
+
+
 #### NetworkGatewaySpec
 
 
@@ -387,8 +626,10 @@ _Appears in:_
 | `capabilities` _string array_ |  |  | MaxItems: 16 <br /> |
 | `observedGeneration` _integer_ | ObservedGeneration is the .metadata.generation this status was computed from. |  |  |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#condition-v1-meta) array_ | Conditions contains the standard conditions for this resource. |  |  |
-| `backendHealthFiltering` _boolean_ | BackendHealthFiltering reports that this node's gateway can leave a<br />backend reported Unhealthy out of a NetworkService's Maglev table.<br />Every gateway in the namespace applies health only while every<br />NetworkGateway there reports it, so all of them build the same table.<br />The gateway sets it on every status write; a gateway that cannot apply<br />health, an older one included, writes its status without it. |  |  |
+| `backendHealthFiltering` _boolean_ | BackendHealthFiltering reports that this node's gateway can leave a<br />backend reported Unhealthy out of a NetworkService's Maglev table.<br />A gateway applies health to a NetworkService only while every<br />NetworkGateway serving that service reports it, so all of them build<br />the same table.<br />The gateway sets it on every status write; a gateway that cannot apply<br />health, an older one included, writes its status without it. |  |  |
 | `localDelivery` _boolean_ | LocalDelivery reports that this node's gateway delivers a flow whose<br />backend is on this node through the node's own uplink, rather than<br />dropping it: GALACTIC_GATEWAY_LOCAL_DELIVERY is on, its encapsulation<br />source is the node's locator address and usid_ingress is attached to<br />its public interface. Core serves an<br />Edge listener backend on a gateway's node only while that gateway<br />reports it and is Ready. The gateway sets it on every status write;<br />one that cannot deliver locally, an older one included, writes its<br />status without it. |  |  |
+| `localBackends` _[NetworkGatewayLocalBackend](#networkgatewaylocalbackend) array_ | LocalBackends lists the backends on this gateway's own node that it<br />hands to their TAPs through Galactic Worker's Local handoff, rather<br />than encapsulating toward them, and whether each handoff is ready. The<br />gateway writes it only while its Worker integration is on. A backend<br />listed not ready is reported Unhealthy, with reason<br />LocalHandoffNotReady, by galactic-router on this node, so every<br />gateway leaves it out of its Maglev table until the handoff is ready<br />again. |  | MaxItems: 1024 <br /> |
+| `vipPrefixes` _string array_ | VIPPrefixes lists the prefixes this node's gateway allocates project<br />service VIP addresses from (GALACTIC_GATEWAY_PROJECT_VIP_PREFIXES),<br />written while it serves project services. Gateways at different sites<br />in one cluster can own different pools. A project NetworkService is<br />accepted when one gateway's pool holds every VIP address it has, and<br />only gateways whose pool holds them load it and report on it. A<br />gateway that lists none, an older one included, counts as holding<br />every VIP address. The gateway sets it on every status write. |  | MaxItems: 16 <br />items:MaxLength: 43 <br /> |
 
 
 #### NetworkService

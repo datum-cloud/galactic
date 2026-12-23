@@ -1,0 +1,32 @@
+# Write each network's workload identity pool and configuration in the cell
+# from its NetworkWorkloadIdentity (internal/edge/masque/authority). Include
+# it from the overlay of config/masque/authority, with the provider's
+# config/masque/provider/components/workload-identity, which creates the
+# configurations' namespace:
+#
+#   resources:
+#     - ../../config/masque/authority
+#   components:
+#     - ../../config/masque/authority/components/workload-identity
+#
+# It starts the authority with --workload-identity and lets it:
+#   - read the NetworkWorkloadIdentities of its namespace and write their
+#     status;
+#   - write the configurations, ConfigMaps in masque-workload-identity;
+#   - follow the pools across the cluster, and read the network context that
+#     controls a VPC, to check the VPC belongs to the network the resource
+#     names.
+# It writes the pools and their TrafficPolicies in tenant namespaces through
+# masque-authority-tenant, as it does for authorized keys.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - rbac.yaml
+patches:
+  - target:
+      kind: Deployment
+      name: masque-authority
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/args/-
+        value: --workload-identity

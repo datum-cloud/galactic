@@ -63,7 +63,12 @@ func TestPrepareRequiresCurrentTransportAndRegistrations(t *testing.T) {
 	if err := controller.Client.Update(t.Context(), &updated); err != nil {
 		t.Fatal(err)
 	}
-	requirePending()
+	// A revision-only change keeps the hostname and certificate reference,
+	// whose synchronized certificate is installed, so the listener stays
+	// published until the next pass.
+	if err := controller.Prepare(t.Context()); err != nil {
+		t.Fatalf("a revision-only change withdrew the listener: %v", err)
+	}
 	synchronize()
 	if err := controller.Prepare(t.Context()); err != nil {
 		t.Fatal(err)
@@ -299,17 +304,6 @@ func TestPrepareFailsOnChangeDuringList(t *testing.T) {
 		name   string
 		change func(t *testing.T, controller *Controller, secret client.Object)
 	}{{
-		name: "endpoint added",
-		change: func(t *testing.T, controller *Controller, _ client.Object) {
-			second, secondSecret := testEndpoint(t, "second", time.Now().Add(time.Hour))
-			for _, object := range []client.Object{secondSecret, second} {
-				if err := controller.Client.Create(t.Context(), object); err != nil {
-					t.Fatal(err)
-				}
-			}
-			_ = syncBoth(t.Context(), controller)
-		},
-	}, {
 		name: "certificate removed",
 		change: func(t *testing.T, controller *Controller, secret client.Object) {
 			if err := controller.Client.Delete(t.Context(), secret); err != nil {
@@ -770,5 +764,228 @@ func TestCancelledSyncClearsReadiness(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func addEndpoint(t *testing.T, controller *Controller, identity string, withCertificate bool,
+) (*galacticv1alpha1.MASQUEEndpoint, *corev1.Secret) {
+	t.Helper()
+	endpoint, secret := testEndpoint(t, identity, time.Now().Add(time.Hour))
+	objects := []client.Object{endpoint}
+	if withCertificate {
+		objects = []client.Object{secret, endpoint}
+	}
+	for _, object := range objects {
+		if err := controller.Client.Create(t.Context(), object); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return endpoint, secret
+}
+
+func TestAddedEndpointKeepsListenerPrepared(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
+	controller := testController(t, endpoint, secret)
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	second, _ := addEndpoint(t, controller, "second", true)
+	// Registered but not yet synchronized: not served, listener unaffected.
+	if err := controller.Prepare(t.Context()); err != nil {
+		t.Fatalf("an unsynchronized new endpoint withdrew the listener: %v", err)
+	}
+	if controller.Registry.Applied(second.Spec) {
+		t.Fatal("an unsynchronized endpoint is installed")
+	}
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Prepare(t.Context()); err != nil || !controller.Prepared() {
+		t.Fatalf("the listener is not prepared after the endpoint synchronized: %v", err)
+	}
+	if !controller.Registry.Applied(second.Spec) {
+		t.Fatal("the added endpoint was not installed")
+	}
+}
+
+func TestAddedEndpointWithoutCertificateStaysUnserved(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
+	controller := testController(t, endpoint, secret)
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	second, secondSecret := addEndpoint(t, controller, "second", false)
+	_ = syncBoth(t.Context(), controller)
+	if controller.prepared.Load() == nil {
+		t.Fatal("a new endpoint without a certificate cleared the preparation")
+	}
+	if err := controller.Prepare(t.Context()); err != nil {
+		t.Fatalf("a new endpoint without a certificate withdrew the listener: %v", err)
+	}
+	if !controller.Prepared() {
+		t.Fatal("a new endpoint without a certificate cleared health")
+	}
+	if controller.Registry.Applied(second.Spec) {
+		t.Fatal("an endpoint without a certificate is served")
+	}
+	if _, ok := controller.Registry.Current(second.Spec.Hostname); ok {
+		t.Fatal("an endpoint without a certificate has a registry entry")
+	}
+	if !controller.Registry.Applied(endpoint.Spec) {
+		t.Fatal("the synchronized endpoint stopped being served")
+	}
+	// Once the certificate arrives, the endpoint is served.
+	if err := controller.Client.Create(t.Context(), secondSecret); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	if !controller.Registry.Applied(second.Spec) || controller.Prepare(t.Context()) != nil {
+		t.Fatal("the endpoint was not served once its certificate arrived")
+	}
+}
+
+func TestChangedEndpointWithoutCertificateStillFails(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
+	controller := testController(t, endpoint, secret)
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Client.Delete(t.Context(), secret); err != nil {
+		t.Fatal(err)
+	}
+	_ = syncBoth(t.Context(), controller)
+	if err := controller.Prepare(t.Context()); err == nil {
+		t.Fatal("listener published with a synchronized endpoint's certificate missing")
+	}
+}
+
+func TestPrepareStillFailsOnEpochChangeWithAddedEndpoint(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
+	controller := testController(t, endpoint, secret)
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = addEndpoint(t, controller, "second", true)
+	controller.Invalidate()
+	if err := controller.Prepare(t.Context()); err == nil {
+		t.Fatal("listener published after a transport epoch change")
+	}
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.Prepare(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPrepareFailsOnRevocationOfSynchronizedEndpoint(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(t *testing.T, controller *Controller, endpoint *galacticv1alpha1.MASQUEEndpoint)
+	}{{
+		name: "disabled",
+		change: func(t *testing.T, controller *Controller, endpoint *galacticv1alpha1.MASQUEEndpoint) {
+			endpoint.Spec.Enabled, endpoint.Spec.Revision = false, endpoint.Spec.Revision+1
+			if err := controller.Client.Update(t.Context(), endpoint); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}, {
+		name: "deleting",
+		change: func(t *testing.T, controller *Controller, endpoint *galacticv1alpha1.MASQUEEndpoint) {
+			endpoint.Finalizers = []string{"test/hold"}
+			if err := controller.Client.Update(t.Context(), endpoint); err != nil {
+				t.Fatal(err)
+			}
+			if err := controller.Client.Delete(t.Context(), endpoint); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}, {
+		name: "hostname changed",
+		change: func(t *testing.T, controller *Controller, endpoint *galacticv1alpha1.MASQUEEndpoint) {
+			endpoint.Spec.Hostname, endpoint.Spec.Revision = "renamed.connect.example", endpoint.Spec.Revision+1
+			if err := controller.Client.Update(t.Context(), endpoint); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}, {
+		name: "certificate reference changed",
+		change: func(t *testing.T, controller *Controller, endpoint *galacticv1alpha1.MASQUEEndpoint) {
+			endpoint.Spec.CertificateRef.Revision, endpoint.Spec.Revision = "rotated", endpoint.Spec.Revision+1
+			if err := controller.Client.Update(t.Context(), endpoint); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}, {
+		name: "recreated with a new UID",
+		change: func(t *testing.T, controller *Controller, endpoint *galacticv1alpha1.MASQUEEndpoint) {
+			recreated := endpoint.DeepCopy()
+			if err := controller.Client.Delete(t.Context(), endpoint); err != nil {
+				t.Fatal(err)
+			}
+			recreated.UID, recreated.ResourceVersion = "registration-recreated", ""
+			if err := controller.Client.Create(t.Context(), recreated); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}, {
+		name: "removed",
+		change: func(t *testing.T, controller *Controller, endpoint *galacticv1alpha1.MASQUEEndpoint) {
+			if err := controller.Client.Delete(t.Context(), endpoint); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}} {
+		t.Run(test.name, func(t *testing.T) {
+			endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
+			other, otherSecret := testEndpoint(t, "second", time.Now().Add(time.Hour))
+			controller := testController(t, endpoint, secret, other, otherSecret)
+			if err := syncBoth(t.Context(), controller); err != nil {
+				t.Fatal(err)
+			}
+			if err := controller.Prepare(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			var current galacticv1alpha1.MASQUEEndpoint
+			if err := controller.Client.Get(t.Context(), client.ObjectKeyFromObject(endpoint), &current); err != nil {
+				t.Fatal(err)
+			}
+			test.change(t, controller, &current)
+			if err := controller.Prepare(t.Context()); err == nil {
+				t.Fatal("listener stayed published while a synchronized endpoint was being revoked")
+			}
+		})
+	}
+}
+
+// A changed revision that the fence has not accepted yet fails the whole
+// pass, so the listener withdraws until the fence catches up.
+func TestSyncFailsClosedWhileFenceLags(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
+	other, otherSecret := testEndpoint(t, "second", time.Now().Add(time.Hour))
+	controller := testController(t, endpoint, secret, other, otherSecret)
+	if err := syncBoth(t.Context(), controller); err != nil {
+		t.Fatal(err)
+	}
+	var current galacticv1alpha1.MASQUEEndpoint
+	if err := controller.Client.Get(t.Context(), client.ObjectKeyFromObject(endpoint), &current); err != nil {
+		t.Fatal(err)
+	}
+	current.Spec.Revision++
+	if err := controller.Client.Update(t.Context(), &current); err != nil {
+		t.Fatal(err)
+	}
+	_ = controller.Sync(t.Context())
+	if controller.prepared.Load() != nil {
+		t.Fatal("a pass ahead of the fence kept the preparation")
+	}
+	if err := controller.Prepare(t.Context()); err == nil {
+		t.Fatal("listener published while the fence lagged behind a changed endpoint")
+	}
+	if controller.Prepared() {
+		t.Fatal("health stayed ready while the fence lagged")
 	}
 }

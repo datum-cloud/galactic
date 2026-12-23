@@ -32,6 +32,7 @@ One `galactic-nat` pod per egress shard; every value is per shard.
 | `galactic_nat_uplink_rx_queue_discards_total`            | counter   | `interface`, `driver`, `queue`                                              | Packets one receive queue discarded before the datapath saw them. Reported only by drivers that count per queue: `bnxt_en` today       |
 | `galactic_nat_uplink_queue_driver_stat_total`            | counter   | `interface`, `driver`, `queue`, `stat`                                      | One of a queue's other driver counters, under its `ethtool -S` name. `bnxt_en` only, see below                                         |
 | `galactic_nat_uplink_info`                               | gauge     | `interface`, `driver`, `driver_version`, `firmware_version`, `kernel`       | Always 1. Names each uplink's driver and NIC firmware versions and the node's kernel release                                           |
+| `galactic_nat_redirect_xmit_drops_total`                 | counter   | `interface`, `reason`                                                       | Packets the kernel dropped after an XDP program redirected them, which the program counted as sent. See below                          |
 
 Caveats for the translated traffic and state series:
 
@@ -147,6 +148,24 @@ Caveats for the uplink queue counters:
 - `galactic_nat_uplink_info` is exported for every uplink, whatever its
   driver, so per-queue behavior can be matched against driver, firmware and
   kernel versions across nodes.
+
+Caveats for the redirect drop counter:
+
+- `galactic_nat_redirect_xmit_drops_total` counts packets the kernel dropped
+  after an XDP program returned `XDP_REDIRECT`. The shard's program has
+  already counted them as translated and redirected in
+  `galactic_nat_packets_total`, so this counter is the only record of the
+  loss. The common cause is an uplink, or a local pair's NAT end, that cannot
+  take XDP frames: a driver with no XDP transmit support, or a veth whose peer
+  has neither an XDP program nor GRO. `reason` and `interface` mean what they
+  do for the gateway's
+  [`galactic_edge_redirect_xmit_drops_total`](gateway.md).
+- The kernel tracepoints behind it name no owning program, so it counts every
+  XDP program that redirects to an interface in the host network namespace,
+  the gateway's included. On a node that runs both, the two counters report
+  the same drops. The series is absent if the shard could not attach the
+  tracepoints, which it logs at startup, and it resets when the shard
+  restarts.
 
 ```promql
 # Live sessions per family

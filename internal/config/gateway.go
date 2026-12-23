@@ -8,10 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
+
+	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
 )
 
 // --- Gateway defaults --------------------------------------------------
@@ -33,9 +36,18 @@ const (
 	EnvGatewayMetricsPort    = "GALACTIC_GATEWAY_METRICS_PORT"
 	EnvGatewayGRPCHealthPort = "GALACTIC_GATEWAY_GRPC_HEALTH_PORT"
 
-	// EnvGatewayPublicInterface names this node's underlay-facing uplink for
-	// the edge gateway datapath. Required: this binary only ever runs the
+	// EnvGatewayPublicInterfaces names this node's underlay-facing uplinks for
+	// the edge gateway datapath, comma-separated: edge_lb is attached to every
+	// one, so a node with one routed uplink to each of two upstream routers
+	// load-balances VIP traffic arriving on either. One of it or
+	// EnvGatewayPublicInterface is required: this binary only ever runs the
 	// gateway role, so there is no "not this role, skip the datapath" case.
+	// An empty or repeated entry is a configuration error.
+	EnvGatewayPublicInterfaces = "GALACTIC_GATEWAY_PUBLIC_INTERFACES"
+
+	// EnvGatewayPublicInterface is the one-interface form of
+	// EnvGatewayPublicInterfaces, kept for existing deployments. Setting both
+	// is a configuration error.
 	EnvGatewayPublicInterface = "GALACTIC_GATEWAY_PUBLIC_INTERFACE"
 
 	// EnvGatewayInternalInterfaces names this node's compute-facing interfaces,
@@ -49,6 +61,18 @@ const (
 	// operator could name it: on the uplink an external client could source a
 	// packet from a VIP address and have it forwarded unexamined.
 	EnvGatewayInternalInterfaces = "GALACTIC_GATEWAY_INTERNAL_INTERFACES"
+
+	// EnvGatewayWorkerSocket is galactic-worker's socket. Set, the gateway
+	// hands each backend on its own node to the backend's TAP through
+	// Worker's Local handoff (docs/worker/contract.md) instead of
+	// encapsulating toward it, and needs the shared XDP dispatcher. Unset,
+	// it encapsulates toward every backend, its own node's included.
+	EnvGatewayWorkerSocket = "GALACTIC_GATEWAY_WORKER_SOCKET"
+
+	// EnvGatewayWorkerTokenFile is the projected ServiceAccount token the
+	// gateway authenticates to galactic-worker with. Empty means the
+	// workerclient default.
+	EnvGatewayWorkerTokenFile = "GALACTIC_GATEWAY_WORKER_TOKEN_FILE"
 
 	// EnvGatewaySRv6Address is this node's plain SRv6-reachable address, used
 	// as the outer-header source for every packet this datapath forwards. It is
@@ -138,10 +162,14 @@ const (
 	// namespace.
 	EnvGatewayNamespace = "GALACTIC_GATEWAY_NAMESPACE"
 
-	// EnvGatewayProjectVIPPrefixes lists, comma-separated, the prefixes the
-	// platform allocates load balancer addresses from. A NetworkService in a
-	// project namespace with a VIP address outside them is refused. Required
-	// with EnvGatewayProjectServices.
+	// EnvGatewayProjectVIPPrefixes lists, comma-separated, the prefixes this
+	// gateway's site allocates load balancer addresses from: its VIP pool,
+	// which it publishes in its NetworkGateway's status.vipPrefixes. Gateways
+	// at different sites in one cluster can have different pools. This
+	// gateway serves a NetworkService in a project namespace only when its
+	// pool holds every VIP address of the service, and the service is
+	// refused when no gateway's pool does. Required with
+	// EnvGatewayProjectServices.
 	EnvGatewayProjectVIPPrefixes = "GALACTIC_GATEWAY_PROJECT_VIP_PREFIXES"
 )
 
@@ -163,17 +191,30 @@ const (
 type GatewayConfig struct {
 	v      *viper.Viper
 	prefix string
+	// flags is the flag set BindFlags bound, for the settings Viper does not
+	// resolve. Nil until then.
+	flags *pflag.FlagSet
 
 	// Resolved fields.
 	NodeName       string
 	MetricsPort    int
 	GRPCHealthPort int
 
-	// PublicInterface and SRv6Address configure the edge gateway datapath.
-	// PublicInterface is required. SRv6Address is optional: empty means derive
-	// it from this node's BGPRouter at startup. See EnvGatewaySRv6Address.
-	PublicInterface string
-	SRv6Address     string
+	// PublicInterface is EnvGatewayPublicInterface as given, and
+	// publicInterfaces EnvGatewayPublicInterfaces as given. Validate merges
+	// them into PublicInterfaces, which the datapath reads.
+	PublicInterface  string
+	publicInterfaces string
+
+	// PublicInterfaces are the uplinks edge_lb is attached to, in the order
+	// given, set by Validate. At least one is required while the datapath is
+	// enabled.
+	PublicInterfaces []string
+
+	// SRv6Address configures the edge gateway datapath's encapsulation source.
+	// It is optional: empty means derive it from this node's BGPRouter at
+	// startup. See EnvGatewaySRv6Address.
+	SRv6Address string
 
 	// InternalInterfaces are this node's compute-facing interfaces, parsed from
 	// the comma-separated environment value. Empty is valid and means this node
@@ -182,6 +223,11 @@ type GatewayConfig struct {
 
 	// XDPAttach is one of the GatewayXDPAttach values, from EnvGatewayXDPAttach.
 	XDPAttach string
+
+	// XDPMode is EnvXDPMode as given, and XDPModeSetting its value, parsed by
+	// Validate.
+	XDPMode        string
+	XDPModeSetting xdpmode.Setting
 
 	// DatapathEnabled is EnvGatewayDatapathEnabled.
 	DatapathEnabled bool
@@ -200,6 +246,11 @@ type GatewayConfig struct {
 
 	// ProjectServices is EnvGatewayProjectServices.
 	ProjectServices bool
+
+	// WorkerSocket is EnvGatewayWorkerSocket and WorkerTokenFile
+	// EnvGatewayWorkerTokenFile.
+	WorkerSocket    string
+	WorkerTokenFile string
 
 	// Namespace is EnvGatewayNamespace.
 	Namespace string
@@ -224,6 +275,7 @@ func NewGatewayConfig() *GatewayConfig {
 	v.SetDefault(KeyMetricsPort, DefaultGatewayMetricsPort)
 	v.SetDefault(KeyGRPCHealthPort, DefaultGatewayGRPCHealthPort)
 	v.SetDefault("public_interface", "")
+	v.SetDefault("public_interfaces", "")
 	v.SetDefault("srv6_address", "")
 	v.SetDefault("xdp_attach", GatewayXDPAttachDispatch)
 	v.SetDefault("datapath_enabled", true)
@@ -234,6 +286,8 @@ func NewGatewayConfig() *GatewayConfig {
 	v.SetDefault("project_services", false)
 	v.SetDefault(keyGatewayNamespace, "")
 	v.SetDefault("project_vip_prefixes", "")
+	v.SetDefault(keyWorkerSocket, "")
+	v.SetDefault(keyWorkerTokenFile, "")
 
 	cfg := &GatewayConfig{
 		v:      v,
@@ -254,6 +308,7 @@ func (c *GatewayConfig) BindFlags(flags *pflag.FlagSet) {
 		{FlagMetricsPort, KeyMetricsPort},
 		{FlagGRPCHealthPort, KeyGRPCHealthPort},
 		{"gateway-public-interface", "public_interface"},
+		{"gateway-public-interfaces", "public_interfaces"},
 		{"gateway-internal-interfaces", "internal_interfaces"},
 		{"gateway-srv6-address", "srv6_address"},
 		{"gateway-xdp-attach", "xdp_attach"},
@@ -265,7 +320,10 @@ func (c *GatewayConfig) BindFlags(flags *pflag.FlagSet) {
 		{"gateway-project-services", "project_services"},
 		{"gateway-namespace", keyGatewayNamespace},
 		{"gateway-project-vip-prefixes", "project_vip_prefixes"},
+		{"gateway-worker-socket", keyWorkerSocket},
+		{"gateway-worker-token-file", keyWorkerTokenFile},
 	}
+	c.flags = flags
 	for _, b := range bindings {
 		if flags.Changed(b.flag) {
 			c.v.Set(b.key, flags.Lookup(b.flag).Value.String())
@@ -283,9 +341,11 @@ func (c *GatewayConfig) readFields() {
 	c.MetricsPort = c.v.GetInt(KeyMetricsPort)
 	c.GRPCHealthPort = c.v.GetInt(KeyGRPCHealthPort)
 	c.PublicInterface = c.v.GetString("public_interface")
+	c.publicInterfaces = c.v.GetString("public_interfaces")
 	c.InternalInterfaces = splitCommaList(c.v.GetString("internal_interfaces"))
 	c.SRv6Address = c.v.GetString("srv6_address")
 	c.XDPAttach = c.v.GetString("xdp_attach")
+	c.XDPMode = resolveXDPMode(c.flags)
 	c.DatapathEnabled = c.v.GetBool("datapath_enabled")
 	c.IPv4VIPs = c.v.GetBool("ipv4_vips")
 	c.BackendHealth = c.v.GetBool("backend_health")
@@ -294,6 +354,8 @@ func (c *GatewayConfig) readFields() {
 	c.ProjectServices = c.v.GetBool("project_services")
 	c.Namespace = c.v.GetString(keyGatewayNamespace)
 	c.projectVIPPrefixes = splitCommaList(c.v.GetString("project_vip_prefixes"))
+	c.WorkerSocket = c.v.GetString(keyWorkerSocket)
+	c.WorkerTokenFile = c.v.GetString(keyWorkerTokenFile)
 }
 
 // splitCommaList parses a comma-separated list, such as interface names or BMP
@@ -320,6 +382,11 @@ func (c *GatewayConfig) Validate() error {
 		return fmt.Errorf("%s must be %q or %q, got %q", EnvGatewayXDPAttach,
 			GatewayXDPAttachDispatch, GatewayXDPAttachDirect, c.XDPAttach)
 	}
+	setting, err := xdpmode.ParseSetting(c.XDPMode)
+	if err != nil {
+		return err
+	}
+	c.XDPModeSetting = setting
 	if c.MetricsPort < 1 || c.MetricsPort > 65535 {
 		return errors.New(errMetricsPortRange)
 	}
@@ -329,13 +396,21 @@ func (c *GatewayConfig) Validate() error {
 	if err := c.validateProjectServices(); err != nil {
 		return err
 	}
+	if err := c.validatePublicInterfaces(); err != nil {
+		return err
+	}
 	if !c.DatapathEnabled {
 		return nil
 	}
-	if c.PublicInterface == "" {
+	if len(c.PublicInterfaces) == 0 {
 		return fmt.Errorf(
-			"public interface is required (use --gateway-public-interface flag or %s env var)",
-			EnvGatewayPublicInterface)
+			"public interface is required (use --gateway-public-interfaces flag or %s env var)",
+			EnvGatewayPublicInterfaces)
+	}
+	if c.WorkerSocket != "" && c.XDPAttach != GatewayXDPAttachDispatch {
+		// Worker's local_rx takes the gateway's packets from the metadata a
+		// dispatcher slot sets, and its readiness waits for that slot.
+		return fmt.Errorf("%s needs %s=%q", EnvGatewayWorkerSocket, EnvGatewayXDPAttach, GatewayXDPAttachDispatch)
 	}
 	if c.SRv6Address == "" {
 		return nil
@@ -349,6 +424,38 @@ func (c *GatewayConfig) Validate() error {
 	// problem instead of surfacing as a deeper kernel-datapath error.
 	if !addr.Is6() || addr.Is4In6() {
 		return fmt.Errorf("SRv6 address %q must be a native IPv6 address, not IPv4", c.SRv6Address)
+	}
+	return nil
+}
+
+// validatePublicInterfaces merges EnvGatewayPublicInterfaces and its
+// one-entry alias EnvGatewayPublicInterface into PublicInterfaces. Setting
+// both is rejected, since which one was meant cannot be told. So is an empty
+// or repeated entry in the list: unlike the optional lists, a stray comma here
+// most likely means an uplink left out, and a node that silently drops it
+// loses the VIP traffic that uplink carries.
+func (c *GatewayConfig) validatePublicInterfaces() error {
+	c.PublicInterfaces = nil
+	single := strings.TrimSpace(c.PublicInterface)
+	list := strings.TrimSpace(c.publicInterfaces)
+	switch {
+	case single != "" && list != "":
+		return fmt.Errorf("set %s or %s, not both", EnvGatewayPublicInterfaces, EnvGatewayPublicInterface)
+	case single != "":
+		c.PublicInterfaces = []string{single}
+		return nil
+	case list == "":
+		return nil
+	}
+	for _, part := range strings.Split(list, ",") {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			return fmt.Errorf("%s %q has an empty entry", EnvGatewayPublicInterfaces, c.publicInterfaces)
+		}
+		if slices.Contains(c.PublicInterfaces, name) {
+			return fmt.Errorf("%s %q names %q more than once", EnvGatewayPublicInterfaces, c.publicInterfaces, name)
+		}
+		c.PublicInterfaces = append(c.PublicInterfaces, name)
 	}
 	return nil
 }
@@ -377,5 +484,15 @@ func (c *GatewayConfig) validateProjectServices() error {
 	if len(c.ProjectVIPPrefixes) == 0 {
 		return fmt.Errorf("%s is required with %s", EnvGatewayProjectVIPPrefixes, EnvGatewayProjectServices)
 	}
+	if len(c.ProjectVIPPrefixes) > MaxGatewayProjectVIPPrefixes {
+		return fmt.Errorf("%s lists %d prefixes, more than the %d a NetworkGateway's status.vipPrefixes holds",
+			EnvGatewayProjectVIPPrefixes, len(c.ProjectVIPPrefixes), MaxGatewayProjectVIPPrefixes)
+	}
 	return nil
 }
+
+// MaxGatewayProjectVIPPrefixes is the most prefixes EnvGatewayProjectVIPPrefixes
+// may list: the gateway publishes them in its NetworkGateway's
+// status.vipPrefixes, which holds at most this many, and a longer list would
+// fail every status write.
+const MaxGatewayProjectVIPPrefixes = 16

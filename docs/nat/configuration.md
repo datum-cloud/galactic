@@ -12,17 +12,20 @@ flags, or a combination of both (CLI flags take precedence), with the
 
 Logging takes `--log-level` (`LOG_LEVEL`), without the `GALACTIC_NAT` prefix and the standard `--zap-*` flags; see [Logging](../observability/logging.md).
 
-| Option             | Environment Variable             | CLI Flag                  | Default       | Required |
-| ------------------ | -------------------------------- | ------------------------- | ------------- | -------- |
-| Node name          | `GALACTIC_NAT_NODE_NAME`         | `--node-name`             | —             | Yes      |
-| Uplink interfaces  | `GALACTIC_NAT_UPLINK_INTERFACES` | `--nat-uplink-interfaces` | auto-detected | No       |
-| XDP attach mode    | `GALACTIC_NAT_XDP_ATTACH`        | `--nat-xdp-attach`        | `direct`      | No       |
-| Datapath enabled   | `GALACTIC_NAT_DATAPATH_ENABLED`  | `--nat-datapath-enabled`  | `true`        | No       |
-| SRv6 source filter | `GALACTIC_NAT_SRV6_SOURCE_FILTER` | —                         | `off`         | No       |
-| Echo responder     | `GALACTIC_NAT_ECHO_RESPONDER`    | `--nat-echo-responder`    | `false`       | No       |
-| Procfs sysctl root | `GALACTIC_NAT_PROC_SYS_PATH`     | `--nat-proc-sys-path`     | `/proc/sys`   | No       |
-| Metrics port       | `GALACTIC_NAT_METRICS_PORT`      | `--metrics-port`          | `9182`        | No       |
-| gRPC health port   | `GALACTIC_NAT_GRPC_HEALTH_PORT`  | `--grpc-health-port`      | `5182`        | No       |
+| Option                | Environment Variable              | CLI Flag                  | Default                                  | Required |
+| --------------------- | --------------------------------- | ------------------------- | ---------------------------------------- | -------- |
+| Node name             | `GALACTIC_NAT_NODE_NAME`          | `--node-name`             | —                                        | Yes      |
+| Uplink interfaces     | `GALACTIC_NAT_UPLINK_INTERFACES`  | `--nat-uplink-interfaces` | auto-detected                            | No       |
+| XDP attach mode       | `GALACTIC_NAT_XDP_ATTACH`         | `--nat-xdp-attach`        | `direct`                                 | No       |
+| XDP native or generic | `GALACTIC_XDP_MODE`               | `--xdp-mode`              | `auto`                                   | No       |
+| Datapath enabled      | `GALACTIC_NAT_DATAPATH_ENABLED`   | `--nat-datapath-enabled`  | `true`                                   | No       |
+| SRv6 source filter    | `GALACTIC_NAT_SRV6_SOURCE_FILTER` | —                         | `off`                                    | No       |
+| Echo responder        | `GALACTIC_NAT_ECHO_RESPONDER`     | `--nat-echo-responder`    | `false`                                  | No       |
+| Procfs sysctl root    | `GALACTIC_NAT_PROC_SYS_PATH`      | `--nat-proc-sys-path`     | `/proc/sys`                              | No       |
+| Worker socket         | `GALACTIC_NAT_WORKER_SOCKET`      | `--worker-socket`         | empty (off)                              | No       |
+| Worker token          | `GALACTIC_NAT_WORKER_TOKEN_FILE`  | `--worker-token-file`     | `/var/run/secrets/galactic-worker/token` | No       |
+| Metrics port          | `GALACTIC_NAT_METRICS_PORT`       | `--metrics-port`          | `9182`                                   | No       |
+| gRPC health port      | `GALACTIC_NAT_GRPC_HEALTH_PORT`   | `--grpc-health-port`      | `5182`                                   | No       |
 
 `config/galactic-nat/base/daemonset.yaml` leaves `GALACTIC_NAT_XDP_ATTACH`
 at the binary's default, `direct`. `dispatch` is the mode to move to: it is
@@ -53,6 +56,28 @@ default route or a BGP-learned route, skipping tunnels, VRF slaves and
 loopback (`attach.DetectUplinks`). Either way a bonding master resolves to
 its slaves, never to itself, since native XDP on a master is unreliable
 (`natattach.ResolveUplinks`).
+
+A tagged (802.1Q) uplink is named by its VLAN netdevice, such as `bond0.101`.
+The XDP program runs on that VLAN netdevice in generic mode, whatever
+`GALACTIC_XDP_MODE` selects for the rest of the host, and a translated packet
+routed through it leaves through the VLAN's parent with exactly that uplink's
+tag. See the
+[XDP attach mode guide](../operations/xdp-attach-mode.md#vlan-netdevices-always-use-generic-mode).
+
+Every uplink, named or detected, is checked against the
+[transport contract](../designs/vlan-transport/contract.md#validation) before
+its bond is expanded or anything is attached. `galactic-nat` refuses to start
+on an uplink that does not exist, a VLAN with ID 0, an 802.1ad VLAN, a VLAN
+stacked on another VLAN, a VLAN whose parent is missing, is a bond member or
+is not a NIC or bond, or an uplink named twice (`sides_overlap`). The error
+and the log name the interface and the rule. The shard re-checks on every link
+or route change; a failure then turns readiness off, keeps the current
+attachments, and is logged once until it changes or clears.
+
+The shard reports each uplink as the interface it was given, such as `bond0`,
+never as the bond's members, in `galactic_transport_side_info` and the
+`transport: resolved side` log line. Refusals are counted in
+`galactic_transport_validation_failures_total` by rule.
 
 Set it on a node where detection is ambiguous — typically one whose
 management NIC carries the IPv6 default route, as Kind's `eth0` does in the
@@ -107,6 +132,15 @@ used for the forwarding sysctls and to check coverage. An uplink
 whose traffic does not reach the shard's program is reported missing the
 same way.
 
+**`--xdp-mode` / `GALACTIC_XDP_MODE`**
+Whether every XDP attachment on the host runs in native or generic mode:
+`auto` (the default) decides from the host's NIC drivers, and `native` or
+`generic` forces that mode. It has no `GALACTIC_NAT` prefix: `galactic-gateway`
+reads the same name, and both must resolve the same mode on a host. A shard
+that resolves a different mode from a live `galactic-gateway` on the same host
+fails at startup. Any other value fails validation. See
+[Forcing a mode](../operations/xdp-attach-mode.md#forcing-a-mode).
+
 **`--nat-xdp-attach` / `GALACTIC_NAT_XDP_ATTACH`**
 How the datapath reaches its uplinks' XDP hook: `direct` or `dispatch`. The
 retired `chain` is read as `dispatch`, with a warning. Any other value fails
@@ -157,6 +191,10 @@ the gateway joins the dispatcher.
   other mode, such as a native link on a host that now selects generic mode,
   counts as uncovered until it is migrated, one bond member at a time under
   the same lock, keeping every slot, lease and role.
+
+  A restarted shard takes its role, and the dispatcher where no other
+  datapath uses it, off every interface it no longer selects. See
+  [interfaces a component no longer selects](../operations/xdp-attach-mode.md#interfaces-a-component-no-longer-selects).
 
   The dispatcher stays attached after the shard is removed from a node.
   [Detach it](../operations/xdp-attach-mode.md#detaching-the-dispatcher)
@@ -224,15 +262,65 @@ bind to. Nothing populates the allow-list yet, so today `audit` and
 `galactic_nat_srv6_source_filter_allow_entries` alongside. Roll out with
 `audit` first and move to `enforce` once the denials are understood.
 
+**`--worker-socket` / `GALACTIC_NAT_WORKER_SOCKET`**
+Galactic Worker's socket, normally `/run/galactic-worker/worker.sock`. When
+set, the shard serves the tenants on its own node through each VPC's
+service-internal veth pair instead of only over the fabric
+([Worker contract](../worker/contract.md#local-handoffs)):
+
+1. It finds this node's `EgressShard` once the datapath is programmed with it,
+   and the VPCs with a `VPCAttachment` on this node.
+2. For each VPC it asks Worker for a `local.veth_pair` claim whose attachment
+   and one destination are that `EgressShard`.
+3. For each pair Worker reports, it attaches `nat_ingress` native to the
+   pair's NAT end, whatever mode the uplinks use, with a bpf link pinned under
+   `/sys/fs/bpf/galactic-nat/links`, and writes `nat_local_pair` and
+   `nat_local_return`. The VPC's sessions are keyed by the tenant SID Worker
+   reports, the node's source SID completed with the VPC's Argument, so the
+   one session table serves both the pairs and the uplinks.
+4. A reply for such a session goes back into its pair unencapsulated; every
+   other reply is encapsulated toward its tenant's node as before.
+
+A translated packet leaves the pair's NAT end through a native
+`XDP_REDIRECT` to an uplink. Before every claim pass, which runs at least
+every 5 seconds, the shard reads each uplink's XDP features from the kernel.
+For a VLAN uplink it reads the lower device, where `nat.c` sends tagged
+frames. While any of them does not accept native redirects, the shard
+releases every claim and requests none, so this node's tenants keep reaching
+a shard over the fabric. `galactic_nat_local_handoff_ready` is then 0 for
+every VPC with reason `EgressXDPTransmitUnsupported`, and the log names the
+uplink. A veth uplink accepts native redirects only while its peer runs an
+XDP program or has GRO on. When the kernel cannot report an uplink's
+features, the shard logs a warning and claims its pairs anyway.
+
+Empty, the default, leaves all of this off. The shard then claims no pair and
+behaves exactly as without Worker. The pinned links and rows survive a
+restart, so a pair keeps translating while the process is down; the next
+process prunes the ones whose claim it no longer holds once every claim has
+reported. A process that starts with this empty, or with the datapath
+disabled, removes every pinned link under `links` and every row of
+`nat_local_pair`, `nat_local_return` and `nat_vlan_egress` at startup, so its
+pairs stop translating at once rather than when Worker withdraws their
+claims. Before uninstalling galactic-nat from a node that used Worker, restart
+it once with this empty, or remove `/sys/fs/bpf/galactic-nat/links/local-*`
+and the pinned maps under `/sys/fs/bpf/galactic-nat` by hand.
+`galactic_nat_worker_session_up`, `galactic_nat_worker_capability_available`,
+`galactic_nat_local_handoff_ready` and `galactic_nat_local_packets_total`
+report the integration's state.
+
+**`--worker-token-file` / `GALACTIC_NAT_WORKER_TOKEN_FILE`**
+The projected ServiceAccount token, audience `galactic-worker`, the shard
+presents to Worker.
+
 ### Capabilities and host requirements
 
 `galactic-nat` runs `hostNetwork: true` and needs:
 
-| Capability  | Why                                                                                                                                                                                  |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `NET_ADMIN` | netlink XDP attach                                                                                                                                                                   |
-| `BPF`       | eBPF program/map creation                                                                                                                                                            |
-| `PERFMON`   | the verifier only allows pointer+scalar arithmetic on packet data (the SNAT/un-SNAT and NAT64 header rewrites) when the loading process is `perfmon_capable()`, even running as root |
+| Capability  | Why                                                                                                                                                                                                                                                                     |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `NET_ADMIN` | netlink XDP attach                                                                                                                                                                                                                                                      |
+| `BPF`       | eBPF program/map creation                                                                                                                                                                                                                                               |
+| `PERFMON`   | the verifier only allows pointer+scalar arithmetic on packet data (the SNAT/un-SNAT and NAT64 header rewrites) when the loading process is `perfmon_capable()`, even running as root, and attaching the raw tracepoints behind `galactic_nat_redirect_xmit_drops_total` |
 
 It also needs a real bpffs already mounted at `/sys/fs/bpf` on the host
 (`type: Directory`, not `DirectoryOrCreate` — a missing mount must fail
@@ -385,7 +473,8 @@ spec:
 `config/galactic-nat/rbac.yaml` grants the `galactic-nat`
 ServiceAccount exactly: `get`/`list`/`watch`/`update`/`patch` on
 `egressshards` (+`/status`), full CRUD on `bgpadvertisements`, and
-read-only `get`/`list`/`watch` on `bgprouters` — nothing more. It
+read-only `get`/`list`/`watch` on `bgprouters` and `vpcattachments`
+(read only with `--worker-socket` set) — nothing more. It
 deliberately does **not** grant `networkegresspolicies`; that CRD belongs
 to an earlier, superseded design this sharded egress tier replaced.
 
@@ -396,10 +485,11 @@ tenant VRFs' egress routes toward — in practice its own site's edge shards, an
 install a route toward IPv4 reachability. Both are separate from anything
 on the shard nodes themselves.
 
-| Option               | Environment Variable              | Set on                                            | Default                         | Required |
-| -------------------- | --------------------------------- | ------------------------------------------------- | ------------------------------- | -------- |
-| Live shard SID list  | `GALACTIC_CNI_EGRESS_SHARD_SIDS`  | `galactic-cni`'s `install-cni` **init** container | _(empty — no shard configured)_ | No       |
-| NAT64 prefixes       | `GALACTIC_CNI_NAT64_PREFIX`       | `galactic-cni`'s `install-cni` **init** container | _(empty — no NAT64)_            | No       |
+| Option               | Environment Variable                     | Set on                                            | Default                                     | Required |
+| -------------------- | ---------------------------------------- | ------------------------------------------------- | ------------------------------------------- | -------- |
+| Live shard SID list  | `GALACTIC_CNI_EGRESS_SHARD_SIDS`         | `galactic-cni`'s `install-cni` **init** container | _(empty — no shard configured)_             | No       |
+| Per-node shard order | `GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE` | `galactic-cni`'s `install-cni` **init** container | _(unset — every node uses the shared list)_ | No       |
+| NAT64 prefixes       | `GALACTIC_CNI_NAT64_PREFIX`              | `galactic-cni`'s `install-cni` **init** container | _(empty — no NAT64)_                        | No       |
 
 One SID per shard covers both address families, so enabling NAT64 adds no
 entry to the SID list — only the prefixes.
@@ -441,6 +531,43 @@ lab, dfw's two edge shards; sjc and iad list their single edge shard):
   value: "2001:db8:ff01:2002:e001::,2001:db8:ff01:2003:e001::"
 ```
 
+### Per-node shard order
+
+Ordered mode takes the first usable shard in the list, and every node reads
+the same list. A node that runs a shard of its own uses it first only when
+that shard comes first ([Local NAT shards](../worker/contract.md#local-nat-shards)),
+so local-first ordering needs a different order on each such node.
+`GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE` gives a node its own list, in the
+syntax of `GALACTIC_CNI_EBPF_INTERFACES_BY_NODE`: entries separated by
+semicolons or newlines, each `node=sid[,sid...]`. A listed node's entry
+replaces `GALACTIC_CNI_EGRESS_SHARD_SIDS` in its conflist; a node without an
+entry keeps the shared list. For two combined nodes that each run a shard:
+
+```yaml
+- name: GALACTIC_CNI_EGRESS_SHARD_SIDS
+  value: "2001:db8:ff01:2002:e001::,2001:db8:ff01:2003:e001::"
+- name: GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE
+  value: |
+    edge-a=2001:db8:ff01:2002:e001::,2001:db8:ff01:2003:e001::
+    edge-b=2001:db8:ff01:2003:e001::,2001:db8:ff01:2002:e001::
+```
+
+Each node's tenants use their own shard, fall back to the other while it is
+down, and return when it recovers. A new attachment takes the node's own
+shard from its first ADD when the shard comes first and the VPC has its
+`egress_local_shard` row, which the Worker writes once the VPC's pair is
+serving. Without the row, ADD skips the node's own shard, which no uplink
+route reaches, and takes the next shard that resolves. When none resolves and
+the list names the node's own programmed shard, ADD succeeds and points the
+VPC at that shard ahead of the row, because the Worker writes the row only
+after the VPC's first attachment exists. NAT egress from the VPC is dropped
+until then, and stays dropped if the node runs no Worker or its allowlist does
+not give `galactic-nat` `egressShardClaims`. Compute nodes without an entry
+use the shared list. `galactic-cni init` matches entries against `NODE_NAME` and
+fails on an entry without `=`, an empty node name, a node listed twice, an
+entry with no SIDs or a SID that does not parse. Hashed mode reads neither
+list for placement.
+
 **Must be set on the init container specifically, not the long-running
 `credential-refresh` container** — env vars don't propagate across
 containers in the same pod, and only the init container runs
@@ -451,7 +578,7 @@ into the conflist that per-pod CNI invocations read.
 is actually present in the mesh, *before* any tenant pod that needs
 egress is scheduled — `internal/plumbing/srv6.EgressDefaultRouteAdd`
 (called from a pod's own CNI ADD) fails outright if none of the
-configured shard SIDs are yet resolvable.
+configured shard SIDs are yet resolvable and none is the node's own shard.
 
 ## Session table
 

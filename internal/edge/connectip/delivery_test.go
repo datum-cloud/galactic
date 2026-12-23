@@ -49,7 +49,7 @@ func slowClientEnds() float64 {
 
 // TestH3StalledClientEndsOnlyItsSession stops one HTTP/3 client reading
 // while packets keep arriving for it. Its datagram send queue fills, and
-// the session ends after deliveryTimeout rather than the 30 s QUIC idle
+// the session ends after deliveryTimeout rather than the 20 s QUIC idle
 // timeout. A session on another connection keeps forwarding.
 func TestH3StalledClientEndsOnlyItsSession(t *testing.T) {
 	shortenDeliveryTimeout(t, 300*time.Millisecond)

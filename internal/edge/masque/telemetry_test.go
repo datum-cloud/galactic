@@ -86,6 +86,18 @@ func TestTelemetryAdmissionOutcomes(t *testing.T) {
 					return &connectip.RetryAfterError{Err: connectip.ErrReleasePending, After: 7 * time.Second}
 				}
 			}},
+		{name: "at a session limit", credential: credA1, outcome: admitLimited,
+			wantErr: connectip.ErrLimited, setup: func(h *harness) {
+				h.authorize = func(context.Context) error {
+					return &connectip.RetryAfterError{Err: connectip.ErrLimited, After: 30 * time.Second}
+				}
+			}},
+		{name: "token in use", credential: credA1, outcome: admitTokenInUse,
+			wantErr: connectip.ErrTokenInUse, setup: func(h *harness) {
+				h.authorize = func(context.Context) error {
+					return &connectip.RetryAfterError{Err: connectip.ErrTokenInUse, After: 5 * time.Second}
+				}
+			}},
 		{name: "no instance lease", credential: credA1, outcome: admitNoLease, wantErr: ErrUnavailable,
 			setup: func(h *harness) { h.a.setLease(nil) }},
 		{name: "attachment refused", credential: credA1, outcome: admitAttachmentFailed, wantErr: ErrUnavailable,
@@ -237,7 +249,7 @@ func TestTelemetryRequestEnds(t *testing.T) {
 			if err := h.c.Status().Update(context.Background(), rt); err != nil {
 				h.t.Fatal(err)
 			}
-			h.a.check(context.Background())
+			_ = h.a.check(context.Background())
 			if got := claims(claimRevoked) - before; got != 1 {
 				h.t.Fatalf("revoked route claims rose by %v, want 1", got)
 			}
@@ -250,7 +262,7 @@ func TestTelemetryRequestEnds(t *testing.T) {
 			if err := h.c.Status().Update(context.Background(), att); err != nil {
 				h.t.Fatal(err)
 			}
-			h.a.check(context.Background())
+			_ = h.a.check(context.Background())
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -310,7 +322,7 @@ func TestTelemetryLabelsAreBounded(t *testing.T) {
 	routeClaims.WithLabelValues(claimAccepted)
 	for name, c := range map[string]prometheus.Collector{
 		"admissions": admissionsTotal, "ends": requestEnds, "claims": routeClaims, "drops": deviceDrops,
-		"losses": leaseLosses, "collector": collector{},
+		"losses": leaseLosses, "retire failures": retireFailures, "collector": collector{},
 	} {
 		ch := make(chan prometheus.Metric, 64)
 		go func() { c.Collect(ch); close(ch) }()

@@ -36,6 +36,7 @@ docs/enhancements/networking/galactic-edge).
 - [ExternalTailnetReport](#externaltailnetreport)
 - [MASQUEAuthorizedKey](#masqueauthorizedkey)
 - [MASQUEEndpoint](#masqueendpoint)
+- [NetworkWorkloadIdentity](#networkworkloadidentity)
 - [Tailnet](#tailnet)
 - [TailnetAuthKey](#tailnetauthkey)
 - [TailnetDevice](#tailnetdevice)
@@ -564,6 +565,7 @@ _Appears in:_
 - [EdgeListenerSpec](#edgelistenerspec)
 - [EdgeRouteSpec](#edgeroutespec)
 - [EdgeServiceSpec](#edgeservicespec)
+- [NetworkWorkloadIdentitySpec](#networkworkloadidentityspec)
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
@@ -1049,6 +1051,7 @@ _Appears in:_
 | `externalTailnetRef` _[ExternalTailnetReference](#externaltailnetreference)_ | ExternalTailnetRef is the Translated ExternalTailnet the peer is in. |  |  |
 | `nodeID` _string_ | NodeID is the peer's stable node ID in the tailnet. Its gVPC address<br />is kept for as long as the node ID is. |  | MaxLength: 64 <br />MinLength: 1 <br /> |
 | `tailnetAddress` _string_ | TailnetAddress is the IPv6 address the tailnet last gave the peer.<br />Forwarding uses the netmap's current address, not this one. |  | MaxLength: 39 <br /> |
+| `lastSeen` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#time-v1-meta)_ | LastSeen is when a provider instance last saw the peer in its<br />netmap. Instances refresh it about once an hour, not on every pass.<br />The external tailnet reconciler deletes a peer not seen for a day,<br />and its address is never issued again. Unset, the peer's creation<br />time stands in. |  |  |
 
 
 #### ExternalTailnetPeerStatus
@@ -1213,7 +1216,7 @@ _Appears in:_
 | `tailnetPrefix` _string_ | TailnetPrefix is the tailnet's IPv6 prefix, routed into the gVPC:<br />fd7a:115c:a1e0::/48 on Tailscale's service. |  | MaxLength: 43 <br /> |
 | `translatedPrefix` _string_ | TranslatedPrefix is the /96 of the gVPC a Translated link maps its<br />peers into, and its EdgeService grants. It is fixed once set. |  | MaxLength: 43 <br /> |
 | `nextPeerIndex` _integer_ | NextPeerIndex is the index the last peer address was issued at in the<br />TranslatedPrefix. It never goes back, so an address is never issued<br />twice. |  | Minimum: 0 <br /> |
-| `peerCount` _integer_ | PeerCount is how many tailnet peers a Translated link has mapped. |  | Minimum: 0 <br /> |
+| `peerCount` _integer_ | PeerCount is how many tailnet peers a Translated link has mapped,<br />leaving out peers deleted for a day's absence from every netmap. |  | Minimum: 0 <br /> |
 | `peers` _[ExternalTailnetPeerMapping](#externaltailnetpeermapping) array_ | Peers list the mapped peers, by gVPC address, up to 256 of them. |  | MaxItems: 256 <br /> |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#condition-v1-meta) array_ | Conditions describe the link's state: Registered, RoutesApproved,<br />RouteAccepted and Ready. |  | MaxItems: 8 <br /> |
 | `instances` _[ExternalTailnetInstanceStatus](#externaltailnetinstancestatus) array_ | Instances lists each provider instance serving the link. |  | MaxItems: 64 <br /> |
@@ -1527,6 +1530,128 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `instances` _[MASQUEEndpointInstanceStatus](#masqueendpointinstancestatus) array_ |  |  |  |
+
+
+#### NetworkWorkloadIdentity
+
+
+
+NetworkWorkloadIdentity lets workloads join one network with the identity
+their platform gives them: it carries the network's workload identity
+configuration and address pool to the cells that serve the network.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `galactic.datumapis.com/v1alpha1` | | |
+| `kind` _string_ | `NetworkWorkloadIdentity` | | |
+| `kind` _string_ | Kind is a string value representing the REST resource this object represents.<br />Servers may infer this from the endpoint the client submits requests to.<br />Cannot be updated.<br />In CamelCase.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds |  |  |
+| `apiVersion` _string_ | APIVersion defines the versioned schema of this representation of an object.<br />Servers should convert recognized schemas to the latest internal value, and<br />may reject unrecognized values.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources |  |  |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[NetworkWorkloadIdentitySpec](#networkworkloadidentityspec)_ |  |  |  |
+| `status` _[NetworkWorkloadIdentityStatus](#networkworkloadidentitystatus)_ |  |  |  |
+
+
+#### NetworkWorkloadIdentityPool
+
+
+
+NetworkWorkloadIdentityPool is the address pool of a network's workload
+identity sessions in the cell. Its ranges must be disjoint and inside the
+VPC's networks, and must not overlap the ranges of the VPC's authorized
+keys or allocation ledgers.
+
+
+
+_Appears in:_
+- [NetworkWorkloadIdentitySpec](#networkworkloadidentityspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `prefix` _string_ | Prefix is the IPv6 range, inside the VPC, each session takes a /112<br />from: a masked CIDR from /64 to /96. |  | MaxLength: 43 <br /> |
+| `clientPool` _string_ | ClientPool is the IPv6 range, inside the VPC, the provider's<br />attachments to the pool take their addresses from: a masked CIDR from<br />/64 to /120. |  | MaxLength: 43 <br /> |
+
+
+#### NetworkWorkloadIdentitySpec
+
+
+
+NetworkWorkloadIdentitySpec lets workloads join one network with the
+identity their platform gives them, in each cell it is delivered to.
+
+
+
+_Appears in:_
+- [NetworkWorkloadIdentity](#networkworkloadidentity)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `providerRef` _[EdgeProviderReference](#edgeproviderreference)_ | ProviderRef is the EdgeProvider that admits the network's workloads, and<br />that the pool grants. |  |  |
+| `vpcRef` _[NetworkWorkloadIdentityVPCReference](#networkworkloadidentityvpcreference)_ | VPCRef is the network's VPC in the cell. |  |  |
+| `networkUID` _string_ | NetworkUID is the UID of the network the VPC belongs to in the<br />control plane. The VPC is used only while the network context that<br />controls it carries this UID, so a network re-created under the same<br />name never inherits these settings. |  | MaxLength: 128 <br />MinLength: 1 <br /> |
+| `pool` _[NetworkWorkloadIdentityPool](#networkworkloadidentitypool)_ | Pool is the network's address pool in the cell. |  |  |
+| `trafficPolicy` _[NetworkWorkloadIdentityTrafficPolicy](#networkworkloadidentitytrafficpolicy)_ | TrafficPolicy holds the rules for the sessions' traffic. An omitted<br />direction, or no TrafficPolicy at all, denies that direction. |  |  |
+| `configuration` _string_ | Configuration is the network's workload identity configuration, as<br />JSON: its audiences, revision, renderedAt, issuers and rules, without<br />network, which the cell adds. It is a string so that it reaches the<br />cell byte for byte. |  | MaxLength: 524288 <br />MinLength: 2 <br /> |
+| `enabled` _boolean_ | Enabled false requests the removal of the network's settings and pool<br />from the cell, without deleting the resource. |  |  |
+
+
+#### NetworkWorkloadIdentityStatus
+
+
+
+NetworkWorkloadIdentityStatus reports what the grant authority wrote in
+the cell.
+
+
+
+_Appears in:_
+- [NetworkWorkloadIdentity](#networkworkloadidentity)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `observedGeneration` _integer_ | ObservedGeneration is the generation the rest of the status describes. |  |  |
+| `vpcUID` _string_ | VPCUID is the UID of the VPC the settings and pool were written for. |  |  |
+| `revision` _integer_ | Revision is the revision of the configuration written to the cell. |  |  |
+| `renderedAt` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#time-v1-meta)_ | RenderedAt is the configuration's renderedAt written to the cell. |  |  |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#condition-v1-meta) array_ | Conditions holds Ready. A writer counts Ready only while the Ready<br />condition's own observedGeneration equals metadata.generation. |  |  |
+
+
+#### NetworkWorkloadIdentityTrafficPolicy
+
+
+
+NetworkWorkloadIdentityTrafficPolicy is the traffic policy of a network's
+workload identity sessions, one rule list for each direction.
+
+
+
+_Appears in:_
+- [NetworkWorkloadIdentitySpec](#networkworkloadidentityspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `ingress` _[TrafficPolicySpec](#trafficpolicyspec)_ | Ingress decides traffic delivered to the sessions from the VPC. |  |  |
+| `egress` _[TrafficPolicySpec](#trafficpolicyspec)_ | Egress decides traffic the sessions send into the VPC. |  |  |
+
+
+#### NetworkWorkloadIdentityVPCReference
+
+
+
+NetworkWorkloadIdentityVPCReference names a VPC.
+
+
+
+_Appears in:_
+- [NetworkWorkloadIdentitySpec](#networkworkloadidentityspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `namespace` _string_ |  |  | MaxLength: 63 <br />MinLength: 1 <br /> |
+| `name` _string_ |  |  | MaxLength: 253 <br />MinLength: 1 <br /> |
 
 
 #### NodeBindingStatus
@@ -1929,6 +2054,7 @@ a packet, and a packet no rule matches is denied.
 
 _Appears in:_
 - [MASQUEAuthorizedKeyTrafficPolicy](#masqueauthorizedkeytrafficpolicy)
+- [NetworkWorkloadIdentityTrafficPolicy](#networkworkloadidentitytrafficpolicy)
 - [TrafficPolicy](#trafficpolicy)
 
 | Field | Description | Default | Validation |

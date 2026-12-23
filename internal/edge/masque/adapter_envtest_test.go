@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -83,6 +84,10 @@ type coreFixture struct {
 	hosts map[string]*os.File
 	// grants are the test authority's connectors, keyed by credential.
 	grants map[string]Grant
+	// issued counts the authorizations the test authority has issued per
+	// connector: Retire ends the current one and the next Authorize issues
+	// a successor, as the production authority does once core releases.
+	issued map[string]int
 }
 
 func startCore(t *testing.T) *coreFixture {
@@ -112,7 +117,7 @@ func startCore(t *testing.T) *coreFixture {
 		t.Fatal(err)
 	}
 	f := &coreFixture{t: t, cfg: cfg, scheme: scheme, admin: admin, hosts: map[string]*os.File{},
-		grants: map[string]Grant{}}
+		grants: map[string]Grant{}, issued: map[string]int{}}
 	t.Cleanup(func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -191,11 +196,11 @@ func (f *coreFixture) apply(path string) {
 
 // as is a client for user whose token carries extra, holding only the
 // permissions RBAC grants it.
-func (f *coreFixture) as(t testing.TB, user string, groups []string, extra map[string][]string) client.Client {
+func (f *coreFixture) as(t testing.TB, user string, groups []string, extra map[string][]string) client.WithWatch {
 	t.Helper()
 	cfg := rest.CopyConfig(f.cfg)
 	cfg.Impersonate = rest.ImpersonationConfig{UserName: user, Groups: groups, Extra: extra}
-	c, err := client.New(cfg, client.Options{Scheme: f.scheme})
+	c, err := client.NewWithWatch(cfg, client.Options{Scheme: f.scheme})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,7 +354,13 @@ func (f *coreFixture) Authorize(_ context.Context, credential, vpc string) (Gran
 		return Grant{}, connectip.ErrForbidden
 	}
 	g.NotAfter = time.Now().Add(time.Hour)
+	g.Authorization = f.authorization(g.Connector)
 	return g, nil
+}
+
+// authorization names connector's current authorization. f.mu must be held.
+func (f *coreFixture) authorization(connector string) string {
+	return fmt.Sprintf("auth-%s-%d", connector, f.issued[connector])
 }
 
 // Refresh renews g for another hour while its credential is still granted.
@@ -357,6 +368,7 @@ func (f *coreFixture) Refresh(_ context.Context, g Grant) (Grant, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, cur := range f.grants {
+		cur.Authorization = f.authorization(cur.Connector)
 		if cur.Connector == g.Connector && cur.sameAuthority(&g) {
 			g.NotAfter = time.Now().Add(time.Hour)
 			return g, nil
@@ -365,14 +377,13 @@ func (f *coreFixture) Refresh(_ context.Context, g Grant) (Grant, error) {
 	return Grant{}, connectip.ErrForbidden
 }
 
-// Retire removes g's connector from the fixture's grants.
+// Retire ends g's authorization. The connector's credential stays granted,
+// and its next Authorize issues a successor; a Refresh of g is refused.
 func (f *coreFixture) Retire(_ context.Context, g Grant) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for cred, cur := range f.grants {
-		if cur.Connector == g.Connector {
-			delete(f.grants, cred)
-		}
+	if g.Authorization == f.authorization(g.Connector) {
+		f.issued[g.Connector]++
 	}
 	return nil
 }
@@ -446,7 +457,7 @@ func (f *coreFixture) adapter(t testing.TB, pod, tokenPod *corev1.Pod) *Adapter 
 			RunAsUser: 65532, RunAsGroup: 65532},
 		Claims: &claim.Instance{ID: rand.Text(), Clock: timing.BootClock, Params: shortParams,
 			Store: provider.InstanceStore{Client: c, Namespace: coreProviderNS, Duration: shortParams.Duration}},
-		Renew: 300 * time.Millisecond, Poll: 50 * time.Millisecond, Prepare: 20 * time.Second, Idle: time.Hour,
+		Renew: 300 * time.Millisecond, Retry: 50 * time.Millisecond, Prepare: 20 * time.Second, Idle: time.Hour,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -747,20 +758,15 @@ func (f *coreFixture) checkPrefixNotGranted(t *testing.T, a *Adapter, credential
 	if err := f.admin.List(context.Background(), &routes); err != nil {
 		t.Fatal(err)
 	}
-	// Core refuses the claim on the route the adapter wrote, so the route
-	// exists: finding none would make the checks below vacuous.
-	found := 0
+	// Admit's PrefixNotGranted error proves that core refused the route.
+	// Core can reap the released route before this list, so an empty list is valid.
 	for _, rt := range routes.Items {
 		if rt.Spec.Prefix != prefix {
 			continue
 		}
-		found++
 		if rt.Status.Accepted != nil || rt.Spec.Claim == nil || !rt.Spec.Claim.Released {
 			t.Fatalf("a refused route is accepted or still claimed: %+v %+v", rt.Spec.Claim, rt.Status.Accepted)
 		}
-	}
-	if found != 1 {
-		t.Fatalf("found %d routes for %s, want the 1 refused claim", found, prefix)
 	}
 }
 

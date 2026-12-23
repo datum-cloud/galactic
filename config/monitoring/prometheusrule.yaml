@@ -175,6 +175,24 @@ spec:
               {{ $labels.peer }} for 15 minutes, despite the agent's resets. Receiving routers cannot install these
               routes, so other sites lose their routes to this node's locators and NAT shards. The agent's
               MappedNextHopReset events on the pod show each reset.
+        # The agent hard-resets an unbound session at most once per 10
+        # minutes, so 15 minutes means at least one reset did not bind it, or
+        # the agent runs with --detect-only.
+        - alert: FabricBGPUnboundSession
+          expr: fabric_router_bgp_unbound_session{job="fabric-config-agent"} == 1
+          for: 15m
+          labels:
+            severity: critical
+            service: galactic
+            team: connect
+          annotations:
+            summary: "{{ $labels.node }}'s session to {{ $labels.peer }} is bound to no interface"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricbgpunboundsession"
+            description: >-
+              fabric-router on {{ $labels.node }} has held its session to the directly connected peer
+              {{ $labels.peer }} bound to no interface (FRR's non shared network) for 15 minutes, despite the
+              agent's resets. The session accepts no routes from the peer, so this node loses every route it
+              learns there. The agent's UnboundSessionReset events on the pod show each reset.
         # A BGP route that loses to an installed connected or static route is
         # not counted, so this fires only for prefixes nothing routes.
         - alert: FabricBGPRoutesNotInstalled
@@ -1559,10 +1577,12 @@ spec:
         # device error or a failed setup after being accepted. A
         # release_pending refusal, a connector reconnecting before its
         # previous authorization is released, counts as neither a failure nor
-        # a request, so a reconnect loop cannot fire or mask the alert. Nor
-        # does an incompatible refusal, a client on an unsupported contract
-        # version, so a burst of old clients cannot dilute the failure share
-        # or count toward the 10-request floor.
+        # a request, so a reconnect loop cannot fire or mask the alert. The
+        # same goes for token_in_use, a workload back before its earlier
+        # session has ended, for limited, such as a workload of a project at
+        # its limit that keeps asking, and for incompatible, a client on an
+        # unsupported contract version: a burst of any of them cannot dilute
+        # the failure share or count toward the 10-request floor.
         - alert: GalacticMasqueRequestsFailing
           expr: >-
             (
@@ -1572,10 +1592,10 @@ spec:
                 increase(galactic_connectip_tunnel_ends_total{job="masque-provider",cause=~"backend_error|setup_failed"}[30m])
               )
               /
-              sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome!~"bad_request|incompatible|release_pending"}[30m]))
+              sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome!~"bad_request|incompatible|limited|release_pending|token_in_use"}[30m]))
             ) > 0.25
             and
-            sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome!~"bad_request|incompatible|release_pending"}[30m])) >= 10
+            sum without (instance, transport, outcome) (increase(galactic_connectip_requests_total{job="masque-provider",outcome!~"bad_request|incompatible|limited|release_pending|token_in_use"}[30m])) >= 10
           for: 15m
           labels:
             severity: warning
@@ -1682,6 +1702,51 @@ spec:
             description: >-
               Prometheus cannot scrape masque-provider on {{ $labels.pod }}, so the other MASQUE alerts cannot fire
               for it.
+    # The MASQUE grant authority (job masque-authority, port 9188): its
+    # allocation ledgers, one per VPC and cell. The rules aggregate by cell,
+    # the only identity the series carry; the key's status and the
+    # authority's ledger show command name the VPC. A full ledger refuses
+    # new keys and credential connectors of that VPC, while every allocation
+    # it already holds keeps working. The runbooks are in
+    # docs/edge/troubleshooting.md in this repository.
+    - name: masque-authority
+      rules:
+        # A key sync retries a refused allocation every 2 s, so a full
+        # ledger counts refusals until its keys are removed or the ledger is
+        # recreated. too_large is the byte limit, which a ledger reaches
+        # before its entry limit only if its entries are longer than any
+        # the authority writes.
+        - alert: GalacticMasqueLedgerFull
+          expr: >-
+            sum by (cell) (increase(galactic_masque_authority_ledger_refusals_total{job="masque-authority",reason=~"full|too_large"}[5m])) > 0
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "A MASQUE allocation ledger in cell {{ $labels.cell }} is full"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueledgerfull"
+            description: >-
+              The MASQUE grant authority in cell {{ $labels.cell }} has refused new connector allocations for 15
+              minutes because a VPC's allocation ledger is full. Keys of that VPC that need a new /96 report
+              Ready False with reason AllocationFailed; allocations the ledger already holds keep working. The
+              limit counts retired entries, and only recreating the ledger on fresh /80s frees space.
+        - alert: GalacticMasqueLedgerNearlyFull
+          expr: >-
+            max by (cell) (galactic_masque_authority_ledger_fill_ratio{job="masque-authority"}) >= 0.9
+          for: 1h
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "A MASQUE allocation ledger in cell {{ $labels.cell }} is {{ $value | humanizePercentage }} full"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueledgernearlyfull"
+            description: >-
+              The fullest MASQUE allocation ledger in cell {{ $labels.cell }} holds {{ $value | humanizePercentage }}
+              of its entry limit, retired entries included. When it is full, new keys and connectors of that VPC
+              are refused with AllocationFailed. No entry is ever freed, so plan the recovery before then.
     # Running instances whose VPC attachment their pod or the data plane does
     # not hold. galactic-controller --role=cell follows every Running pod of a
     # compute Instance to its VPCAttachments and checks that the pod's Multus

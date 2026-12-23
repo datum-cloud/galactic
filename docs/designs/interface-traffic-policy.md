@@ -448,12 +448,16 @@ different policy's decision, already counted under its own reason.
   host device, so `tp_deliver` would see the same packet again.
 - To check it once, `usid_ingress` sets a reserved mark value on the packets it
   has evaluated and sends by those two helpers. `tp_deliver` skips a packet
-  that carries exactly that value and clears it. A workload cannot set it: a
-  normal veth transmit between namespaces clears the mark, and a tap delivers
-  with mark 0. A host component that uses the same mark value would collide,
-  so the value is configurable (`GALACTIC_CNI_POLICY_MARK`) and the rollout
-  guide has operators check it against the node's netfilter and routing
-  rules.
+  that carries exactly that value and clears it, but only when the packet was
+  received on an interface Galactic does not manage and redirected, the only
+  way `usid_ingress` sends it. A workload cannot set it: a normal veth
+  transmit between namespaces clears the mark, and a tap delivers with mark 0.
+  A host process can, through `SO_MARK` or netfilter, so a packet the host
+  originates, which has no ingress interface, or forwards from a managed
+  interface is decided whatever mark it carries. A host component that uses
+  the same mark value would collide, so the value is configurable
+  (`GALACTIC_CNI_POLICY_MARK`) and the rollout guide has operators check it
+  against the node's netfilter and routing rules.
 - Kubelet probes reach a pod through its primary network, not a Galactic
   interface, so they never meet `tp_deliver`.
 - Deny is a real `TC_ACT_SHOT` before any fallback. A missing route is never

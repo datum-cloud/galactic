@@ -16,10 +16,15 @@
 # certificate and CA.
 #
 # Not part of the root config/kustomization.yaml: MASQUE is opt-in.
+#
+# stack/ holds the default stack's namespaced objects and registration/ its
+# EdgeProvider. The admission policies and ClusterRoles here are shared by
+# every MASQUE stack in the cell; a second stack composes only stack/,
+# registration/ and approval/ (docs/edge/masque-service.md#more-than-one-provider-stack).
 resources:
-  - namespace.yaml
-  - serviceaccount.yaml
+  - stack
+  - registration
   - rbac.yaml
   - endpoint-status-policy.yaml
+  - endpoint-fence-policy.yaml
   - authorized-key-status-policy.yaml
-  - edgeprovider.yaml

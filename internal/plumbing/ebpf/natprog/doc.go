@@ -41,7 +41,10 @@ const (
 	ProgNAT64ICMPReturn  uint32 = 7
 	ProgNAT64ICMPError   uint32 = 8
 
-	ProgCount uint32 = 9
+	ProgNAT66TenantICMPError uint32 = 9
+	ProgNAT64TenantICMPError uint32 = 10
+
+	ProgCount uint32 = 11
 )
 
 // ShardFlagEchoResponder is shard_config.flags' NAT_SHARD_FLAG_ECHO_RESPONDER:
@@ -86,4 +89,4 @@ const (
 // within their packed structs, so they are genuinely 2-byte aligned despite the
 // packed attribute.
 //
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cflags "-O2 -g -Wall -Wno-address-of-packed-member -idirafter /usr/include/x86_64-linux-gnu -idirafter /usr/include/aarch64-linux-gnu" -target bpfel,bpfeb -type conn_key -type conn_value -type shard_config -type nat_traffic_counter -type src_allow_key -type src_allow_value -type src_filter_config -type src_denied_key -type src_denied_value Nat nat.c
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cflags "-O2 -g -Wall -Wno-address-of-packed-member -idirafter /usr/include/x86_64-linux-gnu -idirafter /usr/include/aarch64-linux-gnu" -target bpfel,bpfeb -type conn_key -type conn_value -type shard_config -type nat_traffic_counter -type src_allow_key -type src_allow_value -type src_filter_config -type src_denied_key -type src_denied_value -type vlan_egress_value Nat nat.c

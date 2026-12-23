@@ -400,6 +400,37 @@ tests:
                 these routes, so other sites lose their routes to this node's locators and NAT shards. The agent's
                 MappedNextHopReset events on the pod show each reset.
 
+  # An unbound session that lasts 15m fires; one a reset binds inside that
+  # does not.
+  - interval: 30s
+    input_series:
+      - series: 'fabric_router_bgp_unbound_session{job="fabric-config-agent",node="edge-1",peer="2001:db8:1:11::1"}'
+        values: "1x40"
+      - series: 'fabric_router_bgp_unbound_session{job="fabric-config-agent",node="edge-1",peer="192.0.2.1"}'
+        values: "1x2 0x38"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: FabricBGPUnboundSession
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: FabricBGPUnboundSession
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: galactic
+              team: connect
+              job: fabric-config-agent
+              node: edge-1
+              peer: "2001:db8:1:11::1"
+            exp_annotations:
+              summary: "edge-1's session to 2001:db8:1:11::1 is bound to no interface"
+              runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricbgpunboundsession"
+              description: >-
+                fabric-router on edge-1 has held its session to the directly connected peer 2001:db8:1:11::1
+                bound to no interface (FRR's non shared network) for 15 minutes, despite the agent's resets. The
+                session accepts no routes from the peer, so this node loses every route it learns there. The
+                agent's UnboundSessionReset events on the pod show each reset.
+
   # Uninstalled routes for 10m fire; zero does not; an unreachable agent does.
   - interval: 30s
     input_series:
@@ -3403,6 +3434,54 @@ tests:
                 backend_error or setup_failed. galactic_masque_admissions_total by outcome names the stage that refused
                 them (authorizer_failed, attachment_failed, route_refused, route_failed or replace_failed).
 
+  # A workload that keeps asking at its limit, or that comes back while its
+  # earlier session holds its token, is not a provider failure, so masque-j
+  # and masque-l do not fire, though masque-l sees little else. Nor do nine
+  # failures beside many such refusals, on masque-m. The refusals stay out of
+  # the total too, so they cannot hide masque-k's one-in-three failures.
+  - interval: 30s
+    input_series:
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-j",node="edge-j",transport="h3",outcome="limited"}'
+        values: "0+5x60"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-j",node="edge-j",transport="h3",outcome="accepted"}'
+        values: "0+1x60"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-l",node="edge-l",transport="h3",outcome="token_in_use"}'
+        values: "0x10 10x50"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-l",node="edge-l",transport="h3",outcome="accepted"}'
+        values: "0x5 1x55"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-m",node="edge-m",transport="h3",outcome="unavailable"}'
+        values: "0 9 9x59"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-m",node="edge-m",transport="h3",outcome="token_in_use"}'
+        values: "0+10x60"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-k",node="edge-k",transport="h3",outcome="limited"}'
+        values: "0+10x60"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-k",node="edge-k",transport="h3",outcome="token_in_use"}'
+        values: "0+10x60"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-k",node="edge-k",transport="h3",outcome="unavailable"}'
+        values: "0+1x60"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-k",node="edge-k",transport="h3",outcome="accepted"}'
+        values: "0+2x60"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: GalacticMasqueRequestsFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              job: masque-provider
+              namespace: masque-system
+              pod: masque-k
+              node: edge-k
+            exp_annotations:
+              summary: "MASQUE provider masque-k fails a large share of CONNECT-IP requests"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasquerequestsfailing"
+              description: >-
+                33.33% of the CONNECT-IP requests masque-k answered in the last 30
+                minutes failed on the provider's side: refused as unavailable or backend_unavailable, or ended by a
+                backend_error or setup_failed. galactic_masque_admissions_total by outcome names the stage that refused
+                them (authorizer_failed, attachment_failed, route_refused, route_failed or replace_failed).
+
   # A connector reconnecting in a loop, refused as release_pending while its
   # previous authorization is released, is not a provider failure, so
   # masque-f does not fire. Those refusals stay out of the total too, so they
@@ -3652,6 +3731,70 @@ tests:
               description: >-
                 Prometheus cannot scrape masque-provider on masque-a, so the other MASQUE alerts cannot fire
                 for it.
+
+  # Full refusals in every 5m window for 15m fire once per cell, however
+  # many replicas count them. A single refusal, refusals for other reasons
+  # and a ledger refused once and then recovered do not.
+  - interval: 30s
+    input_series:
+      - series: 'galactic_masque_authority_ledger_refusals_total{job="masque-authority",namespace="masque-system",pod="authority-a",node="edge-a",cell="cell-1",reason="full"}'
+        values: "0+15x80"
+      - series: 'galactic_masque_authority_ledger_refusals_total{job="masque-authority",namespace="masque-system",pod="authority-b",node="edge-b",cell="cell-1",reason="full"}'
+        values: "0+15x80"
+      - series: 'galactic_masque_authority_ledger_refusals_total{job="masque-authority",namespace="masque-system",pod="authority-c",node="edge-c",cell="cell-2",reason="full"}'
+        values: "0 1x80"
+      - series: 'galactic_masque_authority_ledger_refusals_total{job="masque-authority",namespace="masque-system",pod="authority-c",node="edge-c",cell="cell-2",reason="missing"}'
+        values: "0+15x80"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: GalacticMasqueLedgerFull
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: GalacticMasqueLedgerFull
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              cell: cell-1
+            exp_annotations:
+              summary: "A MASQUE allocation ledger in cell cell-1 is full"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueledgerfull"
+              description: >-
+                The MASQUE grant authority in cell cell-1 has refused new connector allocations for 15
+                minutes because a VPC's allocation ledger is full. Keys of that VPC that need a new /96 report
+                Ready False with reason AllocationFailed; allocations the ledger already holds keep working. The
+                limit counts retired entries, and only recreating the ledger on fresh /80s frees space.
+
+  # A cell at 90% for an hour fires; one at 89% does not, nor does one that
+  # reached 90% only 30 minutes ago.
+  - interval: 30s
+    input_series:
+      - series: 'galactic_masque_authority_ledger_fill_ratio{job="masque-authority",namespace="masque-system",pod="authority-a",node="edge-a",cell="cell-1"}'
+        values: "0.9x130"
+      - series: 'galactic_masque_authority_ledger_fill_ratio{job="masque-authority",namespace="masque-system",pod="authority-b",node="edge-b",cell="cell-2"}'
+        values: "0.89x130"
+      - series: 'galactic_masque_authority_ledger_fill_ratio{job="masque-authority",namespace="masque-system",pod="authority-c",node="edge-c",cell="cell-3"}'
+        values: "0.5x60 0.95x70"
+    alert_rule_test:
+      - eval_time: 59m
+        alertname: GalacticMasqueLedgerNearlyFull
+        exp_alerts: []
+      - eval_time: 61m
+        alertname: GalacticMasqueLedgerNearlyFull
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              cell: cell-1
+            exp_annotations:
+              summary: "A MASQUE allocation ledger in cell cell-1 is 90% full"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueledgernearlyfull"
+              description: >-
+                The fullest MASQUE allocation ledger in cell cell-1 holds 90%
+                of its entry limit, retired entries included. When it is full, new keys and connectors of that VPC
+                are refused with AllocationFailed. No entry is ever freed, so plan the recovery before then.
 
   # An interface unprogrammed for 10m fires once, however many replicas
   # export it; one unprogrammed for 5m does not.

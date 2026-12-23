@@ -408,7 +408,7 @@ func TestControllerDuplicateRegistrationsFailClosed(t *testing.T) {
 		duplicate, _ := testEndpoint(t, "duplicate", time.Now().Add(time.Hour))
 		duplicate.Spec.Hostname = endpoint.Spec.Hostname
 		if foreignProvider {
-			duplicate.Spec.Provider = "other"
+			duplicate.Spec.Provider = otherName
 		}
 		controller := testController(t, endpoint, secret)
 		if err := syncBoth(t.Context(), controller); err != nil {
@@ -771,3 +771,34 @@ func TestLegacyRegistryServesIPAuthorityUnderServerName(t *testing.T) {
 		}
 	}
 }
+
+// TestCertificateIsReadFromItsOwnNamespace: with CertificateNamespace set, the
+// controller reads each endpoint's Secret there, not from the endpoint's
+// namespace; unset, it reads the endpoint's own.
+func TestCertificateIsReadFromItsOwnNamespace(t *testing.T) {
+	endpoint, secret := testEndpoint(t, "apart", time.Now().Add(time.Hour))
+	moved := secret.DeepCopy()
+	moved.Namespace = otherNamespace
+	for _, test := range []struct {
+		name      string
+		namespace string
+		secret    *corev1.Secret
+		served    bool
+	}{
+		{"own namespace, Secret beside the endpoint", "", secret, true},
+		{"own namespace, Secret elsewhere", "", moved, false},
+		{"certificate namespace, Secret there", otherNamespace, moved, true},
+		{"certificate namespace, Secret beside the endpoint", otherNamespace, secret, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			controller := testController(t, endpoint.DeepCopy(), test.secret.DeepCopy())
+			controller.CertificateNamespace = test.namespace
+			_ = syncBoth(t.Context(), controller)
+			if got := controller.Registry.Applied(endpoint.Spec); got != test.served {
+				t.Fatalf("Applied = %v, want %v", got, test.served)
+			}
+		})
+	}
+}
+
+const otherNamespace = "certificates"

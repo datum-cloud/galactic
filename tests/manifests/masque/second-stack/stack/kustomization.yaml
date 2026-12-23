@@ -1,0 +1,13 @@
+# The stack's namespace, ServiceAccounts, Roles and RoleBindings. The
+# namespace field moves them, and the RoleBinding and ClusterRoleBinding
+# subjects, to masque-b-system. The ClusterRoleBinding is cluster-scoped,
+# so it is renamed to stay apart from the default stack's.
+namespace: masque-b-system
+resources:
+  - ../../../../../config/masque/stack
+patches:
+  - target: {kind: ClusterRoleBinding, name: masque-authority}
+    patch: |-
+      - op: replace
+        path: /metadata/name
+        value: masque-b-authority

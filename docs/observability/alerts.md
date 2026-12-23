@@ -7,8 +7,8 @@ unit-tested with `task test:alerts`) covers routing, fabric routing through
 the API, the NAT session table
 and ports, the egress shards' state, drop ratio and uplinks, the compute
 nodes' egress shard groups, the fabric-api looking glass, the Galactic
-Edge foundation, the MASQUE connector's provider pods and running
-instances' VPC attachments. Every alert
+Edge foundation, the MASQUE connector's provider pods and grant
+authority, and running instances' VPC attachments. Every alert
 carries `service: galactic`, `team: connect` and a `runbook_url`.
 
 | Alert                                     | Fires when                                                                  | For   | Severity   |
@@ -20,6 +20,7 @@ carries `service: galactic`, `team: connect` and a `runbook_url`.
 | FabricRouterExporterCollectorFailing      | `frr_collector_up == 0`                                                     | 10m   | warning    |
 | FabricRouterMetricsDown                   | `fabric-router` scrape down                                                 | 5m    | warning    |
 | FabricBGPMappedNextHop                    | `fabric_router_bgp_mapped_nexthop == 1`                                     | 15m   | critical   |
+| FabricBGPUnboundSession                   | `fabric_router_bgp_unbound_session == 1`                                    | 15m   | critical   |
 | FabricBGPRoutesNotInstalled               | `fabric_router_bgp_uninstalled_routes > 0`                                  | 10m   | warning    |
 | FabricConnectedRouteMissing               | `fabric_router_connected_routes_missing > 0`                                | 5m    | critical   |
 | FabricConfigAgentMetricsDown              | `fabric-config-agent` scrape down                                           | 5m    | warning    |
@@ -95,3 +96,5 @@ carries `service: galactic`, `team: connect` and a `runbook_url`.
 | GalacticMasqueLeaseLost                   | the instance lost its Lease twice or more in an hour                        | 0     | warning    |
 | GalacticMasquePathMTUTooSmall             | over a quarter of 10+ probed requests in 30m cannot carry 1280 bytes        | 15m   | warning    |
 | GalacticMasqueMetricsDown                 | `masque-provider` scrape down                                               | 5m    | warning    |
+| GalacticMasqueLedgerFull                  | a cell's ledger allocations refused as full in every 5m window              | 15m   | warning    |
+| GalacticMasqueLedgerNearlyFull            | a cell's fullest ledger at 90% or more of its entry limit                   | 1h    | warning    |

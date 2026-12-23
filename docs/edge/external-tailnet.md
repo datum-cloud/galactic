@@ -46,7 +46,7 @@ The reconciler writes the status through the status subresource, so a spec write
 | `instances`          | up to 64 entries keyed by `EdgeInstance` name: node, tailnet addresses, and the `registered`, `routesApproved`, `primary` and `routeHolder` flags |
 | `translatedPrefix`   | a `Translated` link's `/96`; fixed once set                                                                                                       |
 | `nextPeerIndex`      | the index the last peer address was issued at; it never goes back                                                                                 |
-| `peerCount`, `peers` | how many peers a `Translated` link has mapped, and up to 256 of them by gVPC address: node ID, tailnet address and gVPC address                   |
+| `peerCount`, `peers` | how many current peers a `Translated` link has mapped, and up to 256 of them by gVPC address: node ID, tailnet address and gVPC address           |
 
 | Condition        | True when                                                                | Reasons                                                           |
 | ---------------- | ------------------------------------------------------------------------ | ----------------------------------------------------------------- |
@@ -86,7 +86,7 @@ For these four, no `EdgeService` is issued, and the `EdgeService` and key copy i
    - a workload subnet (a `VPCAttachment`'s pod subnet);
    - an advertised prefix.
 6. Copies the auth key into the provider namespace as the Secret `etk-<ExternalTailnet UID>`, under the key `authkey`. The copy is labelled `tailnet.galactic.datumapis.com/external-tailnet-uid` with that UID, and is updated when the source changes. If the source Secret or key is missing, the copy stays as it is and `Registered` reports `AuthKeyNotFound`.
-7. For a `Translated` link, issues each new `ExternalTailnetPeer` its address.
+7. For a `Translated` link, deletes each `ExternalTailnetPeer` no netmap has shown for 24 hours, then issues each new one its address ([Translated mode](#translated-mode)).
 8. Writes the status from the reports, the peers and the route prefix `EdgeRoute`, which the next section describes. `AddressOverlap` also comes from an attachment to the service that core refused with `PrefixConflict`.
 
 On deletion, it deletes the service, if the `ExternalTailnet` controls it, the key copy and the peers, then removes the finalizer. The copy and the peers are in another namespace, so an owner reference cannot garbage-collect them.
@@ -96,7 +96,7 @@ On deletion, it deletes the service, if the `ExternalTailnet` controls it, the k
 - read, update and patch on `externaltailnets`;
 - update and patch on `externaltailnets/status`, and update on `externaltailnets/finalizers`;
 - get, list and watch on `externaltailnetreports`, `externaltailnetpeers`, `edgeattachments` and `vpcattachments`;
-- deletecollection on `externaltailnetpeers`, and update and patch on `externaltailnetpeers/status`, in the provider namespace;
+- delete and deletecollection on `externaltailnetpeers`, and update and patch on `externaltailnetpeers/status`, in the provider namespace;
 - get, list and watch on Secrets in every namespace (the watch is metadata only);
 - create, update and delete on Secrets in the provider namespace.
 
@@ -176,13 +176,21 @@ The `/96`:
 
 Each peer's address is kept in an `ExternalTailnetPeer` in the provider namespace, named `etp-<ExternalTailnet UID>-<digest of the node ID>` and labelled `tailnet.galactic.datumapis.com/external-tailnet-uid`:
 
-1. Every instance whose map stream is up writes one for each peer in its netmap, with the peer's stable node ID and its IPv6 tailnet address, and updates the tailnet address when it changes. The name is fixed by the node ID, so instances write the same object.
+1. Every instance whose map stream is up writes one for each peer in its netmap, with the peer's stable node ID, its IPv6 tailnet address and `spec.lastSeen`. It updates the tailnet address when it changes, and refreshes `lastSeen` once it is an hour old, not on every pass. The name is fixed by the node ID, so instances write the same object.
 2. The reconciler moves `status.nextPeerIndex` on by the number of new peers, under an optimistic lock, then writes each new peer's `status.address`: the `/96`'s address at the next index. The counter never goes back, and a peer's address is immutable once set, so no address is issued twice, even to a node that left the tailnet.
 3. Each instance reads the addresses by node ID. It rereads them when the netmap's peers change, while a peer has no address, and once a minute.
 
-A peer forwards once it is in the current netmap and has an address. A restart, a failover to another instance and a new tailnet address all keep its gVPC address, which follows the node ID. A peer that leaves the netmap stops at the next reconcile, as in `Routed` mode, and its `ExternalTailnetPeer` stays until the `ExternalTailnet` is deleted.
+A peer forwards once it is in the current netmap and has an address. A restart, a failover to another instance and a new tailnet address all keep its gVPC address, which follows the node ID. A peer that leaves the netmap stops at the next reconcile, as in `Routed` mode.
 
-Nothing reclaims a departed peer's object or address yet. A tailnet whose nodes register again under new node IDs, such as ephemeral CI runners, adds one object and uses one address per registration, and `peerCount` and `peers` include departed peers. The `/96` holds 2<sup>32</sup> − 1 peer addresses; once they are spent, the reconciler issues no more and returns an error for each new peer.
+A node leaves the netmap only when it leaves the tailnet; an offline node stays in it. The reconciler deletes a peer whose `lastSeen` is more than 24 hours old, so a tailnet whose nodes register again under new node IDs, such as ephemeral CI runners, keeps about one day of departed peers rather than all of them:
+
+- A peer any one instance sees stays fresh, whatever another instance's netmap lacks.
+- The reconciler deletes no peer unless at least one of the link's peers was seen in the last two hours. If every map stream is down, absence says nothing, and nothing is deleted until an instance syncs again.
+- A peer with no `lastSeen`, written by an older provider, ages from its creation time. A `lastSeen` that an instance wrote is the only sign that instances sync, so peers that only older providers wrote are never deleted.
+- Each delete is conditional on the peer's resourceVersion, so a peer an instance refreshed meanwhile survives.
+- The reconciler comes back when the next peer expires, since a departed peer raises no watch event.
+
+A deleted peer's address stays spent: `status.nextPeerIndex` never goes back, so a node that returns gets a new peer and a new address. `peerCount` and `peers` leave out deleted peers. The `/96` holds 2<sup>32</sup> − 1 peer addresses; once they are spent, the reconciler issues no more and returns an error for each new peer.
 
 Peers are not held to the instance that wrote them, as reports are. Every provider pod already reads every link's auth key copy in the provider namespace, so a pod that wrote another link's peers would gain nothing it cannot already do. Such a peer would spend an address of that link and appear in its status. It would not change forwarding, which takes each peer's tailnet address from the instance's own netmap.
 

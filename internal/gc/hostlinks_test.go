@@ -281,3 +281,76 @@ func TestHostOnlyTapReclaimed(t *testing.T) {
 		})
 	}
 }
+
+// TestAdvertisementRepublishedAfterCollectionIsKept is the regression for a
+// replacement pod losing its route to a GC pass already under way. GC
+// collects the dead attachment's advertisement; then the replacement's ADD
+// takes over the host link and republishes the same advertisement with only
+// its own container recorded. The delete, bound to the advertisement as it
+// was collected, must leave the live advertisement and its link alone.
+func TestAdvertisementRepublishedAfterCollectionIsKept(t *testing.T) {
+	k8s := deadAttachmentClient(t)
+	advs := collectAdvertisements(t, k8s)
+	k := newFakeKernel(t, hostTap(reclaimVPC, deadAttachment, liveSandbox, 10))
+
+	ctx := context.Background()
+	key := types.NamespacedName{
+		Namespace: edgeTestNamespace, Name: crdnames.BGPAdvertisementName(reclaimVPC, deadAttachment, edgeTestNode),
+	}
+	var adv bgpv1alpha1.BGPAdvertisement
+	if err := k8s.Get(ctx, key, &adv); err != nil {
+		t.Fatal(err)
+	}
+	adv.Annotations = map[string]string{crdnames.NetNSKey(liveSandbox): "/var/run/netns/gc-hostlink-test-live"}
+	if err := k8s.Update(ctx, &adv); err != nil {
+		t.Fatal(err)
+	}
+
+	res := RemoveOrphanedCRDs(ctx, k8s, advs, using())
+
+	if res.Errors != 0 || res.OrphanedCRDsRemoved != 0 || len(k.deleted) != 0 {
+		t.Fatalf("remove = %+v, deleted %v, want the republished advertisement and its link kept", res, k.deleted)
+	}
+	var got bgpv1alpha1.BGPAdvertisement
+	if err := k8s.Get(ctx, key, &got); err != nil {
+		t.Fatalf("republished advertisement deleted by GC: %v", err)
+	}
+	if _, ok := got.Annotations[crdnames.NetNSKey(liveSandbox)]; !ok {
+		t.Fatalf("annotations = %v, want the replacement container recorded", got.Annotations)
+	}
+}
+
+// TestAdvertisementRecreatedAfterCollectionIsKept has the collected
+// advertisement deleted and created again, as a DEL then an ADD would, before
+// GC removes it: the new object is not the one GC collected and is kept.
+func TestAdvertisementRecreatedAfterCollectionIsKept(t *testing.T) {
+	k8s := deadAttachmentClient(t)
+	advs := collectAdvertisements(t, k8s)
+	newFakeKernel(t)
+
+	ctx := context.Background()
+	name := crdnames.BGPAdvertisementName(reclaimVPC, deadAttachment, edgeTestNode)
+	old := &bgpv1alpha1.BGPAdvertisement{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: edgeTestNamespace}}
+	if err := k8s.Delete(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := k8s.Create(ctx, &bgpv1alpha1.BGPAdvertisement{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        name,
+			Namespace:   edgeTestNamespace,
+			Annotations: map[string]string{crdnames.NetNSKey(liveSandbox): "/var/run/netns/gc-hostlink-test-live"},
+		},
+		Spec: bgpv1alpha1.BGPAdvertisementSpec{RouterRef: bgpv1alpha1.RouterRef{Name: edgeTestRouter}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res := RemoveOrphanedCRDs(ctx, k8s, advs, using())
+
+	if res.Errors != 0 || res.OrphanedCRDsRemoved != 0 {
+		t.Fatalf("remove = %+v, want the recreated advertisement kept without error", res)
+	}
+	if !advertisementExists(t, k8s) {
+		t.Fatal("recreated advertisement deleted by GC")
+	}
+}

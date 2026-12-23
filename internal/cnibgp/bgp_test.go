@@ -702,6 +702,9 @@ func TestPublishBGPStateIPAMClearsNoAddressing(t *testing.T) {
 		t.Errorf("annotations = %v, want %s cleared once an allocation exists",
 			got.Annotations, crdnames.AnnotationNoAddressing)
 	}
+	if len(got.Spec.Prefixes) != 1 || string(got.Spec.Prefixes[0]) != ipv6Subnet.String() {
+		t.Errorf("Prefixes = %+v, want exactly the allocated %s", got.Spec.Prefixes, ipv6Subnet)
+	}
 }
 
 // TestPublishBGPStateSIDNotComputedWhenSRv6Unconfigured verifies that

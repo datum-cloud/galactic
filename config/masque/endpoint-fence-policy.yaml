@@ -1,0 +1,54 @@
+# The grant authority may patch a MASQUEEndpoint, so that the provider, which
+# cannot watch fences, learns when a fence accepts a revision. RBAC cannot
+# narrow a patch to one annotation, so this policy does: the authority's
+# ServiceAccount may change only the fence-revision annotation. The endpoint's
+# spec, labels, finalizers, owners and every other annotation stay as they
+# were. It holds every stack's authority, the ServiceAccount
+# masque-authority of any namespace, and lets it patch only endpoints in its
+# own namespace, so one stack's authority cannot touch another stack's
+# endpoints.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: masque-endpoint-fence
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [galactic.datumapis.com]
+        apiVersions: [v1alpha1]
+        operations: [UPDATE]
+        resources: [masqueendpoints]
+  matchConditions:
+    - name: authority
+      expression: >-
+        request.userInfo.username.startsWith('system:serviceaccount:') &&
+        request.userInfo.username.endsWith(':masque-authority')
+  variables:
+    - name: previous
+      expression: oldObject.metadata.?annotations.orValue({})
+    - name: current
+      expression: object.metadata.?annotations.orValue({})
+  validations:
+    - expression: request.userInfo.username == 'system:serviceaccount:' + request.namespace + ':masque-authority'
+      message: the authority may patch only endpoints in its own namespace
+    - expression: object.spec == oldObject.spec
+      message: the authority may not change an endpoint's spec
+    - expression: >-
+        object.metadata.?labels.orValue({}) == oldObject.metadata.?labels.orValue({}) &&
+        object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([]) &&
+        object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([])
+      message: the authority may not change an endpoint's labels, finalizers or owners
+    - expression: >-
+        variables.current.all(k, k == 'masque.galactic.datumapis.com/fence-revision' ||
+          (k in variables.previous && variables.previous[k] == variables.current[k])) &&
+        variables.previous.all(k, k == 'masque.galactic.datumapis.com/fence-revision' || k in variables.current)
+      message: the authority may change only the fence-revision annotation of an endpoint
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: masque-endpoint-fence
+spec:
+  policyName: masque-endpoint-fence
+  validationActions: [Deny]

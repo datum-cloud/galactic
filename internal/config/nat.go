@@ -11,6 +11,8 @@ import (
 
 	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
+
+	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
 )
 
 // --- NAT defaults -----------------------------------------------------
@@ -133,6 +135,9 @@ const (
 type NATConfig struct {
 	v      *viper.Viper
 	prefix string
+	// flags is the flag set BindFlags bound, for the settings Viper does not
+	// resolve. Nil until then.
+	flags *pflag.FlagSet
 
 	// Resolved fields.
 	NodeName       string
@@ -146,6 +151,11 @@ type NATConfig struct {
 	// XDPAttach is NATXDPAttachDirect or NATXDPAttachDispatch, from
 	// EnvNATXDPAttach.
 	XDPAttach string
+
+	// XDPMode is EnvXDPMode as given, and XDPModeSetting its value, parsed by
+	// Validate.
+	XDPMode        string
+	XDPModeSetting xdpmode.Setting
 
 	// XDPAttachDeprecated is set when EnvNATXDPAttach named the retired chain
 	// mode, which XDPAttach reads as dispatch, so the caller can warn.
@@ -163,6 +173,14 @@ type NATConfig struct {
 	// SRv6SourceFilter is the source filter mode, one of the
 	// NATSRv6SourceFilter* values, normalised to lower case.
 	SRv6SourceFilter string
+	// WorkerSocket is Galactic Worker's socket. Empty turns local shard
+	// delivery through Worker off, leaving the shard reachable over the
+	// fabric alone.
+	WorkerSocket string
+
+	// WorkerTokenFile is the projected token the shard presents to Worker,
+	// workerclient's default when empty.
+	WorkerTokenFile string
 }
 
 // NewNATConfig creates a config resolver reading the GALACTIC_NAT
@@ -182,6 +200,8 @@ func NewNATConfig() *NATConfig {
 	v.SetDefault("echo_responder", false)
 	v.SetDefault("proc_sys_path", DefaultProcSysPath)
 	v.SetDefault("srv6_source_filter", NATSRv6SourceFilterOff)
+	v.SetDefault(keyWorkerSocket, "")
+	v.SetDefault(keyWorkerTokenFile, "")
 
 	cfg := &NATConfig{
 		v:      v,
@@ -206,7 +226,10 @@ func (c *NATConfig) BindFlags(flags *pflag.FlagSet) {
 		{"nat-datapath-enabled", "datapath_enabled"},
 		{"nat-echo-responder", "echo_responder"},
 		{"nat-proc-sys-path", "proc_sys_path"},
+		{flagWorkerSocket, keyWorkerSocket},
+		{flagWorkerTokenFile, keyWorkerTokenFile},
 	}
+	c.flags = flags
 	for _, b := range bindings {
 		if flags.Changed(b.flag) {
 			c.v.Set(b.key, flags.Lookup(b.flag).Value.String())
@@ -230,9 +253,12 @@ func (c *NATConfig) readFields() {
 	if c.XDPAttachDeprecated {
 		c.XDPAttach = NATXDPAttachDispatch
 	}
+	c.XDPMode = resolveXDPMode(c.flags)
 	c.DatapathEnabled = c.v.GetBool("datapath_enabled")
 	c.EchoResponder = c.v.GetBool("echo_responder")
 	c.ProcSysPath = c.v.GetString("proc_sys_path")
+	c.WorkerSocket = c.v.GetString(keyWorkerSocket)
+	c.WorkerTokenFile = c.v.GetString(keyWorkerTokenFile)
 }
 
 // Validate checks that the required configuration fields are set.
@@ -259,5 +285,10 @@ func (c *NATConfig) Validate() error {
 		return fmt.Errorf("%s must be %q or %q, got %q", EnvNATXDPAttach,
 			NATXDPAttachDirect, NATXDPAttachDispatch, c.XDPAttach)
 	}
+	setting, err := xdpmode.ParseSetting(c.XDPMode)
+	if err != nil {
+		return err
+	}
+	c.XDPModeSetting = setting
 	return nil
 }

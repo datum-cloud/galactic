@@ -100,3 +100,37 @@ func TestParseConf_EBPFInterfacesEnvOverrideWinsOverConflist(t *testing.T) {
 			config.EnvCNIEBPFInterfaces, got, wantEnvValue)
 	}
 }
+
+// TestParseConf_BridgesEBPFPublicInterfaceFromConflistIntoEnv: the per-pod
+// plugin picks the DSR reply's uplink, so it needs the node's public side,
+// which only the conflist carries into its exec environment.
+func TestParseConf_BridgesEBPFPublicInterfaceFromConflistIntoEnv(t *testing.T) {
+	t.Setenv(config.EnvCNINodeName, "test-node")
+	t.Setenv(config.EnvCNIEBPFInterfaces, "")
+	t.Setenv(config.EnvCNIEBPFPublicInterface, "")
+	cniConfig = config.NewCNIConfig()
+	t.Cleanup(func() { cniConfig = nil })
+
+	confFile := filepath.Join(t.TempDir(), "conflist.json")
+	conflistJSON := `{
+  "cniVersion": "1.0.0",
+  "name": "galactic",
+  "plugins": [
+    {"type": "galactic-cni", "node_name": "test-node", "ebpf_interfaces": "eth1,eth2.101",
+     "ebpf_public_interface": "eth2.101"}
+  ]
+}`
+	if err := os.WriteFile(confFile, []byte(conflistJSON), 0o600); err != nil {
+		t.Fatalf("write test conflist: %v", err)
+	}
+	original := ConfFile
+	ConfFile = confFile
+	t.Cleanup(func() { ConfFile = original })
+
+	runParseConfViaCmdDel(t)
+
+	if got := os.Getenv(config.EnvCNIEBPFPublicInterface); got != "eth2.101" {
+		t.Errorf("%s after parseConf = %q, want eth2.101 (bridged from the conflist)",
+			config.EnvCNIEBPFPublicInterface, got)
+	}
+}

@@ -310,11 +310,11 @@ func TestApplyLocalShardIsNeitherResolvedNorAlive(t *testing.T) {
 	local, remote := shardSID(0x10), shardSID(0x11)
 	reachable(t, local, remote)
 	prev := resolveLinkAndL2Fn
-	resolveLinkAndL2Fn = func(sid net.IP) (int, net.HardwareAddr, net.HardwareAddr, error) {
+	resolveLinkAndL2Fn = func(sid net.IP, policy defaultRoutePolicy) (int, net.HardwareAddr, net.HardwareAddr, error) {
 		if addr, _ := netip.AddrFromSlice(sid); addr.Unmap() == local {
 			t.Errorf("Apply resolved the local shard's SID %s", sid)
 		}
-		return prev(sid)
+		return prev(sid, policy)
 	}
 
 	in := []ShardCandidate{{SID: net.IP(local.AsSlice()), Local: true}, {SID: net.IP(remote.AsSlice())}}

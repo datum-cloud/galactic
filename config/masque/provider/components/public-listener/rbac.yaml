@@ -1,5 +1,6 @@
-# masque-provider reads the one EdgeService its --listener-service names,
-# for the UID its listener attachment pins. An overlay that renames the
+# masque-provider reads and watches the one EdgeService its
+# --listener-service names, for the UID its listener attachment pins and to
+# learn when the service is deleted or recreated. An overlay that renames the
 # EdgeService renames it here too.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -10,7 +11,7 @@ rules:
   - apiGroups: [galactic.datumapis.com]
     resources: [edgeservices]
     resourceNames: [masque-ingress]
-    verbs: [get]
+    verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

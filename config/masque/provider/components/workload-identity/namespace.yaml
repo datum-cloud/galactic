@@ -1,0 +1,6 @@
+# The networks' workload identity configurations, apart from the grant
+# authority's records in masque-system.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: masque-workload-identity

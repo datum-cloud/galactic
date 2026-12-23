@@ -148,7 +148,7 @@ func TestPlainRoutes_FollowsUnderlayNextHop(t *testing.T) {
 	p, _ := newTestPlainRoutes(time.Now())
 
 	k.setResolve(shardGateway.String(), nhDefaultRoute)
-	p.set(shardSIDPrefix, shardGateway)
+	p.set(shardSIDPrefix, testOrigin, shardGateway)
 	p.sync()
 	if nh, _ := k.nextHop(shardSIDPrefix); nh != nhDefaultRoute {
 		t.Fatalf("next hop = %q, want %q", nh, nhDefaultRoute)
@@ -167,7 +167,7 @@ func TestPlainRoutes_RetriesUnresolvableGateway(t *testing.T) {
 	k := newFakePlainKernel(t)
 	p, _ := newTestPlainRoutes(time.Now())
 
-	p.set(shardSIDPrefix, shardGateway)
+	p.set(shardSIDPrefix, testOrigin, shardGateway)
 	p.sync()
 	if _, ok := k.nextHop(shardSIDPrefix); ok {
 		t.Fatalf("route installed with no route to its gateway")
@@ -187,17 +187,17 @@ func TestPlainRoutes_WithdrawDeletesInsideGrace(t *testing.T) {
 	p, _ := newTestPlainRoutes(time.Now())
 	k.setResolve(shardGateway.String(), nhUnderlay)
 
-	p.set(shardSIDPrefix, shardGateway)
+	p.set(shardSIDPrefix, testOrigin, shardGateway)
 	p.sync()
-	p.withdraw(shardSIDPrefix)
+	p.withdraw(shardSIDPrefix, testOrigin)
 	p.sync()
 	if _, ok := k.nextHop(shardSIDPrefix); ok {
 		t.Errorf("route still installed after its path was withdrawn")
 	}
 
 	// A withdrawal followed by a new best path keeps the route.
-	p.withdraw(shardSIDPrefix)
-	p.set(shardSIDPrefix, shardGateway)
+	p.withdraw(shardSIDPrefix, testOrigin)
+	p.set(shardSIDPrefix, testOrigin, shardGateway)
 	p.sync()
 	if _, ok := k.nextHop(shardSIDPrefix); !ok {
 		t.Errorf("route missing after withdraw then set")
@@ -216,7 +216,7 @@ func TestPlainRoutes_CollectsStrayRoutesAfterGrace(t *testing.T) {
 	stray := netip.MustParsePrefix("2001:db8:9966:3::1/128")
 	k.routes[stray] = "via-old"
 
-	p.set(shardSIDPrefix, shardGateway)
+	p.set(shardSIDPrefix, testOrigin, shardGateway)
 	p.sync()
 	if _, ok := k.nextHop(stray); !ok {
 		t.Fatalf("stray route removed inside the GC grace period")
@@ -240,7 +240,7 @@ func TestPlainRoutes_MigratesLegacyRouteOnce(t *testing.T) {
 	k.setResolve(shardGateway.String(), nhUnderlay)
 	k.legacy[shardSIDPrefix] = 1
 
-	p.set(shardSIDPrefix, shardGateway)
+	p.set(shardSIDPrefix, testOrigin, shardGateway)
 	p.sync()
 	p.sync()
 
@@ -283,7 +283,7 @@ func TestPlainRoutes_RunResyncsOnRouteChange(t *testing.T) {
 	p.resync = time.Hour
 	p.debounce = time.Millisecond
 	k.setResolve(shardGateway.String(), nhDefaultRoute)
-	p.set(shardSIDPrefix, shardGateway)
+	p.set(shardSIDPrefix, testOrigin, shardGateway)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -328,7 +328,7 @@ func TestPlainRoutes_ReportsFailingRoutes(t *testing.T) {
 	failing := -1
 	p.report = func(n int) { failing = n }
 
-	p.set(shardSIDPrefix, shardGateway)
+	p.set(shardSIDPrefix, testOrigin, shardGateway)
 	p.sync()
 	if failing != 1 {
 		t.Fatalf("failing = %d with an unresolvable gateway, want 1", failing)

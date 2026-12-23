@@ -42,6 +42,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            # A watch that goes silent is found by the HTTP/2 ping of its
+            # connection, 5 s idle and 3 s to answer, and is opened again.
+            - name: HTTP2_READ_IDLE_TIMEOUT_SECONDS
+              value: "5"
+            - name: HTTP2_PING_TIMEOUT_SECONDS
+              value: "3"
           ports:
             - name: https
               containerPort: 8443

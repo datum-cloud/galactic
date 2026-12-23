@@ -1,0 +1,32 @@
+# The certificates' own namespace holds nothing else, and the provider reads
+# only the Secrets named here. The provider runs with
+# --certificate-namespace=masque-certificates.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: masque-certificates
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: masque-certificates
+  namespace: masque-certificates
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [first-tls]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: masque-certificates
+  namespace: masque-certificates
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: masque-certificates
+subjects:
+  - kind: ServiceAccount
+    name: masque-provider
+    namespace: masque-system

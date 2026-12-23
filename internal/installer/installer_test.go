@@ -78,14 +78,31 @@ func TestResolveLogLevel(t *testing.T) {
 func TestResolveEgressShardSIDs(t *testing.T) {
 	// Unset: no default to normalize to, unlike resolveLogLevel -- empty
 	// means "no shard configured yet," written into the conflist verbatim.
-	if got := resolveEgressShardSIDs(); got != "" {
-		t.Errorf("resolveEgressShardSIDs() = %q, want empty when unset", got)
+	if got, err := resolveEgressShardSIDs("test-node"); err != nil || got != "" {
+		t.Errorf("resolveEgressShardSIDs() = %q, %v; want empty when unset", got, err)
 	}
 
 	const want = "2001:db8:ff01:1:e001::,2001:db8:ff03:1:e001::"
 	t.Setenv(config.EnvCNIEgressShardSIDs, want)
-	if got := resolveEgressShardSIDs(); got != want {
-		t.Errorf("resolveEgressShardSIDs() = %q, want %q", got, want)
+	if got, err := resolveEgressShardSIDs("test-node"); err != nil || got != want {
+		t.Errorf("resolveEgressShardSIDs() = %q, %v; want %q", got, err, want)
+	}
+
+	// This node's own entry puts its local shard first; another node's entry
+	// leaves it on the shared list.
+	t.Setenv(config.EnvCNIEgressShardSIDsByNode,
+		"test-node=2001:db8:ff03:1:e001::,2001:db8:ff01:1:e001::;other-node=2001:db8:ff01:1:e001::")
+	const ownOrder = "2001:db8:ff03:1:e001::,2001:db8:ff01:1:e001::"
+	if got, err := resolveEgressShardSIDs("test-node"); err != nil || got != ownOrder {
+		t.Errorf("resolveEgressShardSIDs(test-node) = %q, %v; want this node's own order", got, err)
+	}
+	if got, err := resolveEgressShardSIDs("third-node"); err != nil || got != want {
+		t.Errorf("resolveEgressShardSIDs(third-node) = %q, %v; want the shared list %q", got, err, want)
+	}
+
+	t.Setenv(config.EnvCNIEgressShardSIDsByNode, "test-node")
+	if got, err := resolveEgressShardSIDs("test-node"); err == nil {
+		t.Errorf("resolveEgressShardSIDs() = %q, want an error for a malformed entry", got)
 	}
 }
 
@@ -129,7 +146,11 @@ func writeSourceBinary(t *testing.T, path, content string) {
 	}
 }
 
-func TestBootstrap(t *testing.T) {
+// setupBootstrapTest points Bootstrap's host paths and source binaries at a
+// temporary directory and gives it a fake API server holding test-node, whose
+// InternalIPs are 192.168.1.10 and fd00:1234::10.
+func setupBootstrapTest(t *testing.T) {
+	t.Helper()
 	// Set up temporary directories for testing overrides
 	tmpDir := t.TempDir()
 	HostBinDir = filepath.Join(tmpDir, "host", "opt", "cni", "bin")
@@ -184,10 +205,10 @@ func TestBootstrap(t *testing.T) {
 	// Override client builder and netlink functions
 	originalClientFn := newK8sClientFn
 	originalAddrListFn := addrListFn
-	defer func() {
+	t.Cleanup(func() {
 		newK8sClientFn = originalClientFn
 		addrListFn = originalAddrListFn
-	}()
+	})
 
 	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(node).Build()
 	newK8sClientFn = func() (client.Client, error) {
@@ -196,6 +217,10 @@ func TestBootstrap(t *testing.T) {
 
 	t.Setenv("KUBERNETES_SERVICE_HOST", "127.0.0.1")
 	t.Setenv("KUBERNETES_SERVICE_PORT", "6443")
+}
+
+func TestBootstrap(t *testing.T) {
+	setupBootstrapTest(t)
 
 	t.Run("matching IPv4 address succeeds", func(t *testing.T) {
 		addrListFn = func(family int) ([]netlink.Addr, error) {
@@ -210,6 +235,9 @@ func TestBootstrap(t *testing.T) {
 		t.Setenv(config.EnvCNIEgressShardSIDs, wantShardSIDs)
 		const wantEBPFIfaces = "eth1"
 		t.Setenv(config.EnvCNIEBPFInterfaces, wantEBPFIfaces)
+		// A per-node entry for this node, written to the conflist as a bare
+		// name the per-pod plugin can read without knowing the node.
+		t.Setenv(config.EnvCNIEBPFPublicInterface, "eth9;test-node=eth1")
 
 		err := Bootstrap(context.Background(), "test-node")
 		if err != nil {
@@ -249,6 +277,9 @@ func TestBootstrap(t *testing.T) {
 		}
 		if conflist.EBPFInterfaces != wantEBPFIfaces {
 			t.Errorf("expected ebpf_interfaces %s, got %s", wantEBPFIfaces, conflist.EBPFInterfaces)
+		}
+		if conflist.EBPFPublicInterface != wantEBPFIfaces {
+			t.Errorf("expected ebpf_public_interface %s, got %s", wantEBPFIfaces, conflist.EBPFPublicInterface)
 		}
 
 		// Verify kubeconfig written
@@ -345,6 +376,52 @@ func TestBootstrap(t *testing.T) {
 				config.LogLevelWarn, config.LogLevelWarning, conflist.LogLevel)
 		}
 	})
+}
+
+// TestBootstrapEgressShardOrder checks the egress shard list Bootstrap writes
+// into the conflist when GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE is set.
+func TestBootstrapEgressShardOrder(t *testing.T) {
+	setupBootstrapTest(t)
+
+	addrListFn = func(family int) ([]netlink.Addr, error) {
+		if family == netlink.FAMILY_V4 {
+			return []netlink.Addr{
+				{IPNet: &net.IPNet{IP: net.ParseIP("192.168.1.10"), Mask: net.CIDRMask(24, 32)}},
+			}, nil
+		}
+		return nil, nil
+	}
+	const shared = "2001:db8:ff01:1:e001::,2001:db8:ff03:1:e001::"
+	t.Setenv(config.EnvCNIEgressShardSIDs, shared)
+
+	for _, tc := range []struct {
+		byNode, want string
+	}{
+		// This node runs the second shard, so its own entry puts it first.
+		{"test-node=2001:db8:ff03:1:e001::,2001:db8:ff01:1:e001::", "2001:db8:ff03:1:e001::,2001:db8:ff01:1:e001::"},
+		// No entry for this node: the shared list is written unchanged.
+		{"other-node=2001:db8:ff03:1:e001::", shared},
+	} {
+		t.Setenv(config.EnvCNIEgressShardSIDsByNode, tc.byNode)
+		if err := Bootstrap(context.Background(), "test-node"); err != nil {
+			t.Fatalf("Bootstrap(%s=%q) failed: %v", config.EnvCNIEgressShardSIDsByNode, tc.byNode, err)
+		}
+		conflist, err := hostconf.Load(HostConflist, hostconf.PluginType)
+		if err != nil {
+			t.Fatalf("failed to read conflist: %v", err)
+		}
+		if conflist.EgressShardSIDs != tc.want {
+			t.Errorf("%s=%q: conflist egress_shard_sids = %q, want %q",
+				config.EnvCNIEgressShardSIDsByNode, tc.byNode, conflist.EgressShardSIDs, tc.want)
+		}
+	}
+
+	t.Setenv(config.EnvCNIEgressShardSIDsByNode, "test-node=not-an-ip")
+	err := Bootstrap(context.Background(), "test-node")
+	if err == nil || !strings.Contains(err.Error(), config.EnvCNIEgressShardSIDsByNode) {
+		t.Fatalf("Bootstrap with a malformed entry: error = %v, want one naming %s",
+			err, config.EnvCNIEgressShardSIDsByNode)
+	}
 }
 
 func TestRun(t *testing.T) {

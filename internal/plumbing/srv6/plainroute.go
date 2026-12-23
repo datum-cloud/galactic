@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -111,11 +112,12 @@ func ruleExists(rules []netlink.Rule, want *netlink.Rule) bool {
 //
 // gateway is the path's BGP next hop: a fabric address, usually reached
 // through a separate underlay route rather than on-link. The kernel does not
-// resolve an IPv6 gateway recursively, so the route is written with the link
-// and next hop the kernel would use for gateway right now. That choice goes
-// stale when the underlay changes, so the caller must call this again
-// whenever it might have; an unchanged route is left alone, so calling it
-// often costs nothing.
+// resolve an IPv6 gateway recursively, so the route is written with the links
+// and next hops of the route the kernel would use for gateway right now: one
+// when that route is single-path, every live leg when it is multipath. That
+// choice goes stale when the underlay changes, so the caller must call this
+// again whenever it might have; an unchanged route is left alone, so calling
+// it often costs nothing.
 //
 // gateway must be a real address; an unspecified one would blackhole prefix.
 // A gateway that resolves only through PlainRouteTable itself is refused, so
@@ -127,7 +129,7 @@ func PlainRouteReplace(prefix *net.IPNet, gateway net.IP) (bool, error) {
 	if gateway == nil || gateway.IsUnspecified() {
 		return false, fmt.Errorf("refusing to install route for %s: gateway %s is not a usable next-hop", prefix, gateway)
 	}
-	linkIndex, nextHop, table, err := resolveNextHop(gateway)
+	legs, table, err := resolveNextHops(gateway)
 	if err != nil {
 		return false, err
 	}
@@ -136,20 +138,20 @@ func PlainRouteReplace(prefix *net.IPNet, gateway net.IP) (bool, error) {
 	}
 
 	route := &netlink.Route{
-		Dst:       prefix,
-		Table:     int(PlainRouteTable),
-		Protocol:  PlainRouteProtocol,
-		LinkIndex: linkIndex,
+		Dst:      prefix,
+		Table:    int(PlainRouteTable),
+		Protocol: PlainRouteProtocol,
 	}
-	if len(nextHop) == 0 {
-		// gateway is on-link. A plain route still needs it stated explicitly,
-		// or the kernel treats prefix itself as directly reachable here.
-		nextHop = gateway
-	}
-	if prefix.IP.To4() != nil && nextHop.To4() == nil {
-		route.Via = &netlink.Via{AddrFamily: netlink.FAMILY_V6, Addr: nextHop}
+	v4 := prefix.IP.To4() != nil
+	if len(legs) == 1 {
+		route.LinkIndex = legs[0].LinkIndex
+		route.Gw, route.Via = nextHopFields(v4, legs[0].Gw, gateway)
 	} else {
-		route.Gw = nextHop
+		for _, leg := range legs {
+			nh := &netlink.NexthopInfo{LinkIndex: leg.LinkIndex, Hops: leg.Hops}
+			nh.Gw, nh.Via = nextHopFields(v4, leg.Gw, gateway)
+			route.MultiPath = append(route.MultiPath, nh)
+		}
 	}
 
 	existing, err := plainRoutesFor(prefix)
@@ -159,51 +161,192 @@ func PlainRouteReplace(prefix *net.IPNet, gateway net.IP) (bool, error) {
 	if len(existing) == 1 && sameForwarding(&existing[0], route) {
 		return false, nil
 	}
-	if err := netlink.RouteReplace(route); err != nil {
-		return false, fmt.Errorf("install plain route %s via %s: %w", prefix, nextHop, err)
+	if err := routeReplace(route); err != nil {
+		return false, fmt.Errorf("install plain route %s via %s: %w", prefix, describeNextHops(route), err)
 	}
 	return true, nil
 }
 
-// resolveNextHop flattens gateway into the link index plus the concrete
-// next-hop address the kernel would forward through right now, via
-// netlink.RouteGet, plus the table that lookup matched in. nextHop is nil
-// when gateway is itself on-link.
+// nextHopFields returns how a plain route names nextHop: as Gw, or as Via for
+// an IPv6 next hop of an IPv4 prefix. A nil nextHop means gateway is on-link,
+// and a plain route still needs it stated explicitly, or the kernel treats
+// prefix itself as directly reachable here.
+func nextHopFields(v4Prefix bool, nextHop, gateway net.IP) (net.IP, netlink.Destination) {
+	if len(nextHop) == 0 {
+		nextHop = gateway
+	}
+	if v4Prefix && nextHop.To4() == nil {
+		return nil, &netlink.Via{AddrFamily: netlink.FAMILY_V6, Addr: nextHop}
+	}
+	return nextHop, nil
+}
+
+// nextHop is one leg of the route the kernel uses for a gateway. Gw is nil
+// when the gateway is on-link through LinkIndex. Hops is the leg's weight as
+// the kernel encodes it, weight minus one.
+type nextHop struct {
+	LinkIndex int
+	Gw        net.IP
+	Hops      int
+}
+
+// Kernel-facing calls, package vars so tests can drive PlainRouteReplace
+// through a fake routing table.
+var (
+	routeGetFIBMatch = func(dst net.IP) ([]netlink.Route, error) {
+		return netlink.RouteGetWithOptions(dst, &netlink.RouteGetOptions{FIBMatch: true})
+	}
+	routeGet          = netlink.RouteGet
+	routeReplace      = netlink.RouteReplace
+	routeListFiltered = nldump.RouteListFiltered
+)
+
+// resolveNextHops flattens gateway into the next hops the kernel would
+// forward through right now, plus the table the lookup matched in.
+//
+// The lookup asks for the matching route itself (RTM_F_FIB_MATCH) rather than
+// the single path the kernel would pick for one flow, so a multipath route
+// yields every leg instead of whichever one the flow hash chose. Legs the
+// kernel marks dead are skipped. A matching route that names no link, as one
+// using a kernel nexthop object does when nexthop_compat_mode is off, falls
+// back to the single path an ordinary lookup picks.
 //
 // IPv6 route installation does not recurse through an indirect gateway:
 // passing gateway as a route's Gw with no LinkIndex set fails with "no route
 // to host" whenever gateway is reachable only via a separate route, such as
 // through a link-local next-hop. BGP next-hops are usually exactly that
 // shape.
-func resolveNextHop(gateway net.IP) (linkIndex int, nextHop net.IP, table uint32, err error) {
-	routes, err := netlink.RouteGet(gateway)
+func resolveNextHops(gateway net.IP) ([]nextHop, uint32, error) {
+	routes, err := routeGetFIBMatch(gateway)
 	if err != nil {
-		return 0, nil, 0, fmt.Errorf("no route to gateway %s: %w", gateway, err)
+		return nil, 0, fmt.Errorf("no route to gateway %s: %w", gateway, err)
 	}
 	if len(routes) == 0 {
-		return 0, nil, 0, fmt.Errorf("no route to gateway %s", gateway)
+		return nil, 0, fmt.Errorf("no route to gateway %s", gateway)
 	}
-	return routes[0].LinkIndex, routes[0].Gw, uint32(routes[0].Table), nil //nolint:gosec // a kernel table ID is a uint32
+	legs, table := matchedNextHops(&routes[0])
+	if len(legs) > 0 {
+		return legs, table, nil
+	}
+	routes, err = routeGet(gateway)
+	if err != nil {
+		return nil, 0, fmt.Errorf("no route to gateway %s: %w", gateway, err)
+	}
+	if len(routes) == 0 {
+		return nil, 0, fmt.Errorf("no route to gateway %s", gateway)
+	}
+	r := routes[0]
+	return []nextHop{{LinkIndex: r.LinkIndex, Gw: gatewayAddr(r.Gw, r.Via)}},
+		uint32(r.Table), nil //nolint:gosec // a kernel table ID is a uint32
+}
+
+// matchedNextHops returns the live legs of r, a route a FIB-match lookup
+// returned, and its table. It returns no legs when any leg it would use names
+// no link.
+func matchedNextHops(r *netlink.Route) ([]nextHop, uint32) {
+	table := uint32(r.Table) //nolint:gosec // a kernel table ID is a uint32
+	if len(r.MultiPath) == 0 {
+		if r.LinkIndex == 0 {
+			return nil, table
+		}
+		return []nextHop{{LinkIndex: r.LinkIndex, Gw: gatewayAddr(r.Gw, r.Via)}}, table
+	}
+	legs := make([]nextHop, 0, len(r.MultiPath))
+	for _, nh := range r.MultiPath {
+		if nh.Flags&unix.RTNH_F_DEAD != 0 {
+			continue
+		}
+		if nh.LinkIndex == 0 {
+			return nil, table
+		}
+		legs = append(legs, nextHop{LinkIndex: nh.LinkIndex, Gw: gatewayAddr(nh.Gw, nh.Via), Hops: nh.Hops})
+	}
+	return legs, table
+}
+
+// gatewayAddr returns a route's or leg's next-hop address, whether the kernel
+// reported it as a gateway or, for an IPv6 next hop of an IPv4 route, a via.
+func gatewayAddr(gw net.IP, via netlink.Destination) net.IP {
+	if len(gw) == 0 {
+		if v := viaOf(via); v != nil {
+			return v.Addr
+		}
+	}
+	return gw
 }
 
 // sameForwarding reports whether existing already forwards the way desired
-// would.
+// would. Multipath legs compare as a set, whatever order the kernel lists
+// them in.
 func sameForwarding(existing, desired *netlink.Route) bool {
-	if existing.LinkIndex != desired.LinkIndex || existing.Protocol != desired.Protocol {
+	if existing.Protocol != desired.Protocol {
 		return false
 	}
-	if !existing.Gw.Equal(desired.Gw) {
+	if len(existing.MultiPath) != len(desired.MultiPath) {
 		return false
 	}
-	if existing.Via == nil || desired.Via == nil {
-		return existing.Via == nil && desired.Via == nil
+	if len(desired.MultiPath) == 0 {
+		return existing.LinkIndex == desired.LinkIndex &&
+			sameNextHop(existing.Gw, viaOf(existing.Via), desired.Gw, viaOf(desired.Via))
 	}
-	return existing.Via.Equal(desired.Via)
+	matched := make([]bool, len(existing.MultiPath))
+	for _, want := range desired.MultiPath {
+		found := false
+		for i, have := range existing.MultiPath {
+			if matched[i] || have.LinkIndex != want.LinkIndex || have.Hops != want.Hops {
+				continue
+			}
+			if sameNextHop(have.Gw, viaOf(have.Via), want.Gw, viaOf(want.Via)) {
+				matched[i] = true
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func sameNextHop(gwA net.IP, viaA *netlink.Via, gwB net.IP, viaB *netlink.Via) bool {
+	if !gwA.Equal(gwB) {
+		return false
+	}
+	if viaA == nil || viaB == nil {
+		return viaA == nil && viaB == nil
+	}
+	return viaA.Equal(viaB)
+}
+
+// viaOf returns d as a *netlink.Via, or nil when it holds none.
+func viaOf(d netlink.Destination) *netlink.Via {
+	via, _ := d.(*netlink.Via)
+	return via
+}
+
+// describeNextHops renders route's next hops for an error message.
+func describeNextHops(route *netlink.Route) string {
+	if len(route.MultiPath) == 0 {
+		if via := viaOf(route.Via); via != nil {
+			return via.String()
+		}
+		return route.Gw.String()
+	}
+	hops := make([]string, 0, len(route.MultiPath))
+	for _, nh := range route.MultiPath {
+		if via := viaOf(nh.Via); via != nil {
+			hops = append(hops, via.String())
+			continue
+		}
+		hops = append(hops, nh.Gw.String())
+	}
+	return strings.Join(hops, ",")
 }
 
 // plainRoutesFor returns the routes in PlainRouteTable for exactly prefix.
 func plainRoutesFor(prefix *net.IPNet) ([]netlink.Route, error) {
-	routes, err := nldump.RouteListFiltered(prefixFamily(prefix),
+	routes, err := routeListFiltered(prefixFamily(prefix),
 		&netlink.Route{Table: int(PlainRouteTable), Dst: prefix},
 		netlink.RT_FILTER_TABLE|netlink.RT_FILTER_DST)
 	if err != nil {

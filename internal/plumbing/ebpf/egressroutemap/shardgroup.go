@@ -46,9 +46,10 @@ const (
 	// shardSlotNone marks a Maglev slot with no shard.
 	shardSlotNone uint8 = 0xFF
 
-	groupFlagEnabled  uint32 = 1 << 0
-	groupFlagHashFlow uint32 = 1 << 1
-	groupFlagClosing  uint32 = 1 << 2
+	groupFlagEnabled     uint32 = 1 << 0
+	groupFlagHashFlow    uint32 = 1 << 1
+	groupFlagClosing     uint32 = 1 << 2
+	groupFlagPreferLocal uint32 = 1 << 3
 
 	shardFlagAlive    uint32 = 1 << 0
 	shardFlagDraining uint32 = 1 << 1
@@ -167,6 +168,12 @@ type GroupPolicy struct {
 	// Ineligible is how many of the cluster's shards cannot translate Class.
 	// Recorded for the metrics only.
 	Ineligible int
+	// PreferLocal makes the local view send every new tenant address to the
+	// local member while it is alive and not draining, instead of giving it
+	// one Maglev share. Otherwise the local view's Maglev table spreads
+	// tenants over the remote members alone, as the base view does. The base
+	// view is the same either way, and a live pin still wins.
+	PreferLocal bool
 }
 
 // ShardCandidate is one shard a group may use. SID's Argument is ignored: the
@@ -211,6 +218,10 @@ type ShardState struct {
 	// shard without Standby is alive to serve it. A held shard resolves but
 	// is not alive: it takes no new tenant and no pin to it is honoured.
 	Held bool
+	// Stale reports that the shard's neighbor entry did not resolve and it
+	// stays alive on the next hop the group last published for it, for up to
+	// ShardNeighborGrace. Err says why it did not resolve.
+	Stale bool
 	// Err is why the SID did not resolve, when it did not.
 	Err error
 	// Assigned reports that this Apply gave the shard its slot, so nothing
@@ -226,6 +237,13 @@ func (s ShardState) Active() bool { return s.Alive && !s.Draining }
 type GroupResult struct {
 	// Changed reports that Apply published a new snapshot.
 	Changed bool
+	// LocalView reports that the group has a local view, published for the
+	// VPCs with an egress_local_shard row: a local candidate exists and the
+	// table has a local view store.
+	LocalView bool
+	// LocalChanged reports that Apply published a new local view, or
+	// disabled the one it had.
+	LocalChanged bool
 	// Generation is the group's publication count after Apply.
 	Generation uint32
 	// Shards is every candidate, ordered by base SID.
@@ -237,6 +255,18 @@ func (r GroupResult) Active() int {
 	n := 0
 	for _, s := range r.Shards {
 		if s.Active() {
+			n++
+		}
+	}
+	return n
+}
+
+// Stale counts the shards serving on their last published next hop; see
+// ShardState.Stale.
+func (r GroupResult) Stale() int {
+	n := 0
+	for _, s := range r.Shards {
+		if s.Stale {
 			n++
 		}
 	}
@@ -295,15 +325,36 @@ type GroupStore interface {
 // cannot meet a pin still holding it.
 type ShardGroupTable struct {
 	store GroupStore
+	// local, when set, holds each group's local view
+	// (egress_shard_local_groups): the same members, slots and generations,
+	// built as if this node's own shard resolved. Nil publishes none.
+	local GroupStore
 
 	mu        sync.Mutex
 	highWater [MaxShardGroups]uint32
+	grace     *NeighborGrace
+}
+
+// UseNeighborGrace makes Apply keep a member whose neighbor entry stops
+// resolving alive on its last published next hop, for ShardNeighborGrace as
+// tracked by grace. Without it, such a member stops being alive at once.
+func (g *ShardGroupTable) UseNeighborGrace(grace *NeighborGrace) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.grace = grace
 }
 
 // NewShardGroupTable wraps store. Production callers use
 // OpenPinnedShardGroupTable; tests pass a fake.
 func NewShardGroupTable(store GroupStore) *ShardGroupTable {
 	return &ShardGroupTable{store: store}
+}
+
+// WithLocalView makes g publish each group's local view into local, and
+// returns g. Without it Apply publishes the base view alone.
+func (g *ShardGroupTable) WithLocalView(local GroupStore) *ShardGroupTable {
+	g.local = local
+	return g
 }
 
 // BaseShardSID returns sid with its Argument and Slot cleared: the identity a
@@ -456,7 +507,10 @@ func (a *allocator) take() uint32 {
 // result as one snapshot.
 //
 // Every candidate's SID is resolved to an uplink next hop here, as Register
-// does for a single shard, and only a shard that resolves is alive. A local
+// does for a single shard, and only a shard that resolves is alive. With a
+// NeighborGrace in use, a shard that was alive and whose route still leaves
+// through the same link stays alive on its published next hop while only its
+// neighbor entry fails to resolve, for up to ShardNeighborGrace. A local
 // candidate is not resolved and is never alive. The Maglev
 // table spreads tenant addresses over the alive shards that are not draining.
 // Every node computes the same table from the same set, whatever slots the
@@ -501,12 +555,14 @@ func (g *ShardGroupTable) Apply(groupID uint32, policy GroupPolicy, candidates [
 
 	assignment := assignSlots(previous, wanted)
 	resolved := resolveShards(wanted)
+	stale := g.grace.hold(groupID, previous, assignment, wanted, resolved)
 	hold := policy.Class.NAT64 && anyPrimaryAlive(wanted, resolved)
 
 	var (
-		value    prog.UsidEgressShardGroupValue
-		result   = GroupResult{Generation: current.Generation}
-		backends []maglev.Backend
+		value       prog.UsidEgressShardGroupValue
+		result      = GroupResult{Generation: current.Generation}
+		backends    []maglev.Backend
+		generations = make(map[netip.Addr]uint32, len(wanted))
 	)
 	for _, c := range wanted {
 		slot := assignment[c.sid]
@@ -538,11 +594,15 @@ func (g *ShardGroupTable) Apply(groupID uint32, policy GroupPolicy, candidates [
 			member.Flags |= shardFlagHeld
 		}
 		value.Shards[slot] = member
+		generations[c.sid] = member.Generation
 
 		state := ShardState{
 			SID: c.sid, Slot: slot, Generation: member.Generation, Alive: alive,
 			Draining: c.draining, Local: c.local, Standby: member.Flags&shardFlagStandby != 0, Held: held,
 			Err: hop.err, Assigned: assigned,
+		}
+		if err, ok := stale[c.sid]; ok {
+			state.Stale, state.Err = true, err
 		}
 		result.Shards = append(result.Shards, state)
 		if state.Active() {
@@ -558,16 +618,163 @@ func (g *ShardGroupTable) Apply(groupID uint32, policy GroupPolicy, candidates [
 	}
 	value.NextSlotGeneration = alloc.next
 	value.Generation = current.Generation
-	if value == current {
+	if value != current {
+		value.Generation = current.Generation + 1
+		if err := g.store.Publish(groupID, value); err != nil {
+			return result, fmt.Errorf("egressroutemap: publish shard group %d: %w", groupID, err)
+		}
+		result.Generation = value.Generation
+		result.Changed = true
+	}
+	if g.local == nil {
 		return result, nil
 	}
-	value.Generation = current.Generation + 1
-	if err := g.store.Publish(groupID, value); err != nil {
-		return result, fmt.Errorf("egressroutemap: publish shard group %d: %w", groupID, err)
+	view, changed, err := g.applyLocalView(groupID, policy, wanted, assignment, generations, resolved, alloc.next)
+	result.LocalView, result.LocalChanged = view, changed
+	if err != nil {
+		return result, err
 	}
-	result.Generation = value.Generation
-	result.Changed = true
 	return result, nil
+}
+
+// applyLocalView publishes groupID's local view: the members, slots and
+// generations Apply just gave the base view, with each local candidate
+// resolved as alive. It has no link or L2 addresses, since the datapath
+// never encapsulates toward it, and the NAT64 standby hold counts it as a
+// primary that resolved. Under policy.PreferLocal, a local member that is
+// alive and not draining takes every Maglev slot, and when it is not, the
+// slots go to the remote members alone. With no local candidate the local
+// view is disabled, so the datapath reads the base view. It reports whether
+// a local view is published and whether anything changed. Called with g.mu
+// held.
+func (g *ShardGroupTable) applyLocalView(
+	groupID uint32, policy GroupPolicy, wanted []candidate, assignment map[netip.Addr]int,
+	generations map[netip.Addr]uint32, resolved map[netip.Addr]resolution, nextGeneration uint32,
+) (bool, bool, error) {
+	current, _, err := g.local.Load(groupID)
+	if err != nil {
+		return false, false, fmt.Errorf("egressroutemap: read local view of shard group %d: %w", groupID, err)
+	}
+	hasLocal := false
+	for _, c := range wanted {
+		hasLocal = hasLocal || c.local
+	}
+	if !hasLocal {
+		if current.Flags&groupFlagEnabled == 0 {
+			return false, false, nil
+		}
+		disabled := disabledValue(current, nextGeneration)
+		disabled.Generation = current.Generation + 1
+		if err := g.local.Publish(groupID, disabled); err != nil {
+			return false, false, fmt.Errorf("egressroutemap: disable local view of shard group %d: %w", groupID, err)
+		}
+		return false, true, nil
+	}
+
+	resolvedHere := func(c candidate) bool { return c.local || resolved[c.sid].err == nil }
+	hold := false
+	if policy.Class.NAT64 {
+		for _, c := range wanted {
+			if !c.standby && resolvedHere(c) {
+				hold = true
+			}
+		}
+	}
+	var (
+		value    prog.UsidEgressShardGroupValue
+		backends []maglev.Backend
+	)
+	for _, c := range wanted {
+		slot := assignment[c.sid]
+		member := prog.UsidEgressShardMember{Sid: c.sid.As16(), Generation: generations[c.sid]}
+		held := hold && c.standby && resolvedHere(c)
+		alive := resolvedHere(c) && !held
+		if alive {
+			member.Flags |= shardFlagAlive
+			if !c.local {
+				hop := resolved[c.sid].hop
+				member.LinkIfindex = uint32(hop.link) //nolint:gosec // a kernel ifindex
+				copy(member.Dmac[:], hop.dmac)
+				copy(member.Smac[:], hop.smac)
+			}
+		}
+		if c.draining {
+			member.Flags |= shardFlagDraining
+		}
+		if c.local {
+			member.Flags |= shardFlagLocal
+		}
+		if c.standby && policy.Class.NAT64 {
+			member.Flags |= shardFlagStandby
+		}
+		if held {
+			member.Flags |= shardFlagHeld
+		}
+		value.Shards[slot] = member
+		if alive && !c.draining {
+			backends = append(backends, shardBackend{sid: c.sid, slot: slot})
+		}
+	}
+	if policy.PreferLocal {
+		backends = preferLocalBackends(backends, wanted)
+	}
+	if err := fillGroupValue(&value, policy, len(wanted), backends); err != nil {
+		return true, false, err
+	}
+	if policy.PreferLocal {
+		// Recorded so Close can rebuild the same local view.
+		value.Flags |= groupFlagPreferLocal
+	}
+	value.NextSlotGeneration = nextGeneration
+	value.Generation = current.Generation
+	if value == current {
+		return true, false, nil
+	}
+	value.Generation = current.Generation + 1
+	if err := g.local.Publish(groupID, value); err != nil {
+		return true, false, fmt.Errorf("egressroutemap: publish local view of shard group %d: %w", groupID, err)
+	}
+	return true, true, nil
+}
+
+// preferLocalBackends returns the local members among backends, the alive
+// and not draining members, so they take every Maglev slot, and returns
+// backends unchanged, the remote members alone, when there are none. The
+// remote members keep their flags and next hops, so their pins stay live.
+// The local view's Active then counts the local members, not the pool;
+// Status reads the base view for that.
+func preferLocalBackends(backends []maglev.Backend, wanted []candidate) []maglev.Backend {
+	local := map[netip.Addr]bool{}
+	for _, c := range wanted {
+		if c.local {
+			local[c.sid] = true
+		}
+	}
+	var preferred []maglev.Backend
+	for _, b := range backends {
+		if sb, ok := b.(shardBackend); ok && local[sb.sid] {
+			preferred = append(preferred, b)
+		}
+	}
+	if len(preferred) == 0 {
+		return backends
+	}
+	return preferred
+}
+
+// disabledValue is current with no members and traffic off, keeping its
+// class and generation counter.
+func disabledValue(current prog.UsidEgressShardGroupValue, nextGeneration uint32) prog.UsidEgressShardGroupValue {
+	disabled := prog.UsidEgressShardGroupValue{
+		Generation:         current.Generation,
+		NextSlotGeneration: max(current.NextSlotGeneration, nextGeneration),
+		ClassKind:          current.ClassKind,
+		ClassPrefix:        current.ClassPrefix,
+	}
+	for i := range disabled.Maglev {
+		disabled.Maglev[i] = shardSlotNone
+	}
+	return disabled
 }
 
 // Close marks groupID as being retired, for the move back to ordered mode. The
@@ -589,6 +796,15 @@ func (g *ShardGroupTable) Close(groupID uint32) (bool, error) {
 	}
 	if value.Flags&groupFlagHashFlow != 0 {
 		policy.Hash = HashFlow
+	}
+	if g.local != nil {
+		// Only the local view records PreferLocal; the base view is the
+		// same either way.
+		lv, _, err := g.local.Load(groupID)
+		if err != nil {
+			return false, fmt.Errorf("egressroutemap: read local view of shard group %d: %w", groupID, err)
+		}
+		policy.PreferLocal = lv.Flags&groupFlagEnabled != 0 && lv.Flags&groupFlagPreferLocal != 0
 	}
 	var candidates []ShardCandidate
 	for _, s := range value.Shards {
@@ -620,17 +836,27 @@ func (g *ShardGroupTable) Disable(groupID uint32) (bool, error) {
 	if err != nil || !ok {
 		return false, err
 	}
-	disabled := prog.UsidEgressShardGroupValue{
-		Generation:         current.Generation,
-		NextSlotGeneration: max(current.NextSlotGeneration, g.highWater[groupID]),
-		ClassKind:          current.ClassKind,
-		ClassPrefix:        current.ClassPrefix,
+	changed := false
+	// The local view goes first: a packet that still reads it while the
+	// base view is being disabled is placed as before, never on a member
+	// the base view has already dropped.
+	if g.local != nil {
+		lv, _, err := g.local.Load(groupID)
+		if err != nil {
+			return false, fmt.Errorf("egressroutemap: read local view of shard group %d: %w", groupID, err)
+		}
+		if lv.Flags&groupFlagEnabled != 0 {
+			ld := disabledValue(lv, g.highWater[groupID])
+			ld.Generation = lv.Generation + 1
+			if err := g.local.Publish(groupID, ld); err != nil {
+				return false, fmt.Errorf("egressroutemap: disable local view of shard group %d: %w", groupID, err)
+			}
+			changed = true
+		}
 	}
-	for i := range disabled.Maglev {
-		disabled.Maglev[i] = shardSlotNone
-	}
+	disabled := disabledValue(current, g.highWater[groupID])
 	if disabled == current {
-		return false, nil
+		return changed, nil
 	}
 	disabled.Generation = current.Generation + 1
 	if err := g.store.Publish(groupID, disabled); err != nil {
@@ -722,7 +948,7 @@ func resolveShards(wanted []candidate) map[netip.Addr]resolution {
 		if c.local {
 			continue
 		}
-		link, dmac, smac, err := resolveLinkAndL2Fn(net.IP(c.sid.AsSlice()))
+		link, dmac, smac, err := resolveLinkAndL2Fn(net.IP(c.sid.AsSlice()), rejectDefault)
 		out[c.sid] = resolution{hop: nextHop{link: link, dmac: dmac, smac: smac}, err: err}
 	}
 	return out

@@ -23,10 +23,10 @@ COPY api/ api/
 COPY internal/ internal/
 COPY pkg/ pkg/
 
-# galactic-nat's build graph reaches all four of this module's eBPF
-# program packages, so all four must be generated here -- none of their
-# bpf2go output (*_bpfel.go/.o, *_bpfeb.go/.o) is committed to git (see each
-# package's doc.go). natprog, and in dispatch mode xdpdispatch, are loaded
+# galactic-nat's build graph reaches these five eBPF program packages, so
+# all five must be generated here -- none of their bpf2go output
+# (*_bpfel.go/.o, *_bpfeb.go/.o) is committed to git (see each package's
+# doc.go). natprog, xmitdrops, and in dispatch mode xdpdispatch, are loaded
 # by this binary; the other two arrive transitively and still have to
 # compile:
 #   - natprog  -- the sharded NAT66 egress XDP program, loaded directly
@@ -39,6 +39,8 @@ COPY pkg/ pkg/
 #                   galactic-gateway, so it links against the bindings.
 #   - xdpdispatch -- the node's shared XDP dispatcher, loaded in
 #                   GALACTIC_NAT_XDP_ATTACH=dispatch mode.
+#   - xmitdrops -- the tracepoint counters of XDP redirects the kernel
+#                   drops, loaded at startup.
 # Dropping any one of these turns into an "undefined: <Prog><Type>" build
 # failure in the go build step below, not a missing-file error.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -48,6 +50,7 @@ RUN PATH=/usr/lib/llvm-19/bin:$PATH BPF2GO_CC=clang-19 go generate ./internal/pl
 RUN PATH=/usr/lib/llvm-19/bin:$PATH BPF2GO_CC=clang-19 go generate ./internal/plumbing/ebpf/edgeprog/...
 RUN PATH=/usr/lib/llvm-19/bin:$PATH BPF2GO_CC=clang-19 go generate ./internal/plumbing/ebpf/natprog/...
 RUN PATH=/usr/lib/llvm-19/bin:$PATH BPF2GO_CC=clang-19 go generate ./internal/plumbing/ebpf/xdpdispatch/...
+RUN PATH=/usr/lib/llvm-19/bin:$PATH BPF2GO_CC=clang-19 go generate ./internal/plumbing/ebpf/xmitdrops/...
 
 # Build galactic-nat
 RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build \

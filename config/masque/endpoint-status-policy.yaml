@@ -1,3 +1,10 @@
+# A MASQUE provider pod acknowledges an endpoint by writing its own
+# ei-<pod UID> entry in the endpoint's status. This policy holds every
+# stack's provider to that: the ServiceAccount masque-provider of any
+# namespace may write status only for endpoints in its own namespace, only
+# with a pod-bound token, and only its own pod's entry. Each stack runs in its
+# own namespace (config/masque/stack), so one stack's provider cannot write
+# another stack's endpoints.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -12,7 +19,9 @@ spec:
         resources: [masqueendpoints/status]
   matchConditions:
     - name: provider
-      expression: request.userInfo.username == 'system:serviceaccount:masque-system:masque-provider'
+      expression: >-
+        request.userInfo.username.startsWith('system:serviceaccount:') &&
+        request.userInfo.username.endsWith(':masque-provider')
   variables:
     - name: pods
       expression: request.userInfo.extra[?'authentication.kubernetes.io/pod-uid'].orValue([])
@@ -21,6 +30,8 @@ spec:
     - name: current
       expression: object.?status.instances.orValue([])
   validations:
+    - expression: request.userInfo.username == 'system:serviceaccount:' + request.namespace + ':masque-provider'
+      message: a provider may acknowledge only endpoints in its own namespace
     - expression: variables.pods.size() == 1
       message: endpoint acknowledgment requires a pod-bound token
     - expression: >-

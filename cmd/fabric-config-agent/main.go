@@ -10,7 +10,8 @@
 // activation path on, both act on the node's FabricRouterDeployment, and
 // with the ConfigMap path retired neither reads a ConfigMap. watch also
 // hard-resets any IPv6 session that comes up announcing an IPv4-mapped next
-// hop, and serves metrics on those sessions, on BGP routes zebra failed to
+// hop, and any session to a directly connected peer that comes up bound to no
+// interface, and serves metrics on those sessions, on BGP routes zebra failed to
 // install, on activations and staging runs, on waits for the node's FRR
 // writer lock, and on the source init started FRR from.
 package main
@@ -173,7 +174,8 @@ func newRootCommand() *cobra.Command {
 		"Address serving the next-hop check's and the activation path's Prometheus metrics at /metrics; "+
 			"empty disables them")
 	watch.Flags().BoolVar(&opts.nextHopDetectOnly, "detect-only", false,
-		"Report IPv6 sessions announcing an IPv4-mapped next hop without resetting them")
+		"Report IPv6 sessions announcing an IPv4-mapped next hop, and sessions to directly connected peers "+
+			"bound to no interface, without resetting them")
 	cmd.AddCommand(watch)
 	logOpts.BindFlags(pf)
 	return cmd

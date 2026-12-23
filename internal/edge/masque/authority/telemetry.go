@@ -10,6 +10,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"go.miloapis.com/instrumentation/labels"
 	"go.miloapis.com/instrumentation/metrics"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"go.datum.net/galactic/internal/edge/connectip"
 )
@@ -76,9 +77,33 @@ const (
 	retireNotRenewed             retireReason = "not_renewed"
 )
 
-// Every label is an enum, never a connector, pod, VPC or service, so the
-// series count does not grow with the connectors served. Those identities go
-// to the authority's log lines.
+// labelCell is the cell label of the ledger metrics: the authority's
+// --cell, or the cell an allocation names.
+const labelCell = "cell"
+
+// Ledger allocation refusals, the reason label of ledgerRefusalsTotal. Each
+// is a refusal that stays until an operator acts on the ledger or RBAC; a
+// passing API error is not counted.
+const (
+	// refusalFull is a ledger at MaxEntries, retired entries included.
+	refusalFull = "full"
+	// refusalTooLarge is a ledger whose next entry would encode over
+	// maxLedgerBytes.
+	refusalTooLarge = "too_large"
+	// refusalRetired is a connector whose entry is retired.
+	refusalRetired = "retired"
+	// refusalMissing is a VPC with no ledger in the cell.
+	refusalMissing = "missing"
+	// refusalMalformed is a ledger that does not decode, or names another
+	// VPC or cell than its ConfigMap's name.
+	refusalMalformed = "malformed"
+	// refusalForbidden is a ledger read or write the API server forbids.
+	refusalForbidden = "forbidden"
+)
+
+// Every label is an enum or a cell, never a connector, pod, VPC or service,
+// so the series count does not grow with the connectors or VPCs served.
+// Those identities go to the authority's log lines and the key's status.
 var (
 	decisionsTotal = metrics.NewCounterVec(prometheus.CounterOpts{
 		Name: "galactic_masque_authority_decisions_total",
@@ -88,7 +113,32 @@ var (
 		Name: "galactic_masque_authority_retirements_total",
 		Help: "Authorizations the MASQUE grant authority retired, by reason.",
 	}, []string{labels.Reason})
+	ledgerRefusalsTotal = metrics.NewCounterVec(prometheus.CounterOpts{
+		Name: "galactic_masque_authority_ledger_refusals_total",
+		Help: "Connector allocations the MASQUE grant authority's ledgers refused, by cell and reason.",
+	}, []string{labelCell, labels.Reason})
+	ledgerFillRatio = metrics.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "galactic_masque_authority_ledger_fill_ratio",
+		Help: "Entries of the cell's fullest allocation ledger, retired ones included, as a share of the limit.",
+	}, []string{labelCell})
 )
+
+// refusalReason is the reason label of an Allocate call that returned err,
+// or "" when err is nil or passing.
+func refusalReason(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, ErrLedgerMissing):
+		return refusalMissing
+	case apierrors.IsForbidden(err):
+		return refusalForbidden
+	}
+	if r, ok := errors.AsType[allocationRefusalError](err); ok {
+		return r.reason
+	}
+	return ""
+}
 
 // unavailableError tags an error wrapping ErrUnavailable with its outcome.
 // Its text and the errors it wraps are err's.

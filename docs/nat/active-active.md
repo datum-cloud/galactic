@@ -13,6 +13,7 @@ and rollback, follow
 | Egress mode           | `GALACTIC_CNI_EGRESS_MODE`            | `galactic-cni`'s `credential-refresh` container | `ordered` |
 | Hash                  | `GALACTIC_CNI_EGRESS_HASH`            | `galactic-cni`'s `credential-refresh` container | `source`  |
 | Pin idle timeout      | `GALACTIC_CNI_EGRESS_PIN_IDLE`        | `galactic-cni`'s `credential-refresh` container | `2h4m`    |
+| Prefer local shard    | `GALACTIC_CNI_EGRESS_PREFER_LOCAL`    | `galactic-cni`'s `credential-refresh` container | `false`   |
 | Pool minimum (alerts) | `GALACTIC_CNI_EGRESS_POOL_MIN_ACTIVE` | `galactic-cni`'s `credential-refresh` container | `1`       |
 
 Unlike the shard list, these are read by `galactic-cni run`, the long-running
@@ -80,7 +81,9 @@ hashed mode with more than three NAT64 prefixes in
   counted as `standby`, and `GalacticEgressPoolBelowMinimum` counts it
   toward the pool minimum, since it takes over without anyone acting. A
   primary running on this node is local and never resolves, so on the
-  primary's own node the standby still takes NAT64 tenants.
+  primary's own node the standby still takes NAT64 tenants, except in a
+  VPC that takes the local shard (below), where the local primary holds the
+  standby too.
 
   Moving between a primary and a standby is not a failover of sessions.
   When a held standby takes the class, or is held again once a primary
@@ -108,10 +111,26 @@ hashed mode with more than three NAT64 prefixes in
   neighbor on an SRv6 uplink through a route more specific than the
   default: once the SID's route is withdrawn, a lookup that falls through
   to a default route, even one over an uplink, counts as unreachable.
+  Only shard SIDs are held to this rule. A remote node's SID in an EVPN
+  route may resolve through a default route over an uplink (see
+  [the CNI architecture](../cni/architecture.md#key-design-decisions)).
   `galactic-cni` rebuilds the groups on every
   route or neighbor change that can affect a candidate, and every 30 seconds
   as a backstop, so failover takes as long as BGP takes to withdraw the
   route, plus a fraction of a second.
+- **A lost neighbor entry is not a lost shard.** Tenant traffic to a shard is
+  forwarded in eBPF, so the kernel never sees its next hop in use. The entry
+  goes stale, and the kernel's neighbor GC may delete it whenever the table
+  holds more than `net.ipv6.neigh.default.gc_thresh1` entries. When a member
+  that was serving has a route over the same uplink but no neighbor entry,
+  `galactic-cni` keeps it in the group on the MAC it last published, sweeps
+  again 1 second after each attempt to solicit the next hop, and logs
+  `Egress shard's next hop did not resolve; it keeps serving on its last known next hop`.
+  A member whose next hop stops answering while its route stays advertised
+  leaves the group within about 16 seconds of losing its entry: the first
+  sweep's 2 second solicit, a 10 second grace, and one more sweep (1 second
+  retry, 250 ms debounce, 2 second solicit). Each further unresolved member
+  adds 2 seconds to every sweep.
 - **The datapath picks per packet.** `usid_egress` hashes the packet and looks
   the hash up in the group's 1021-slot Maglev table. When a shard joins or
   leaves, about `1/N` of tenant addresses move.
@@ -274,11 +293,22 @@ a healthy empty pool: read it together with `galactic_cni_egress_mode` and
 
 A shard whose `spec.targetRef` names the node itself is `local` on that node.
 The node originates the shard's locator, so the SID never resolves over an
-uplink there, and it takes no tenant from that node. Hashed mode does not
-resolve a local shard's SID at all. Ordered mode, which tries each SID in the
-list, fails to resolve it and moves on, so neither mode sends that node's
-traffic to its own shard. An edge node running the cluster's only shard
-therefore has no active member. It also has no tenant, so
+uplink there, and the shard takes no tenant from that node over the underlay.
+Hashed mode does not resolve a local shard's SID at all. Ordered mode, which
+tries each SID in the list, fails to resolve it and moves on.
+
+With galactic-worker, a VPC whose service-internal veth pair to the local
+shard is ready takes the shard without crossing the underlay
+([Local NAT shards](../worker/contract.md#local-nat-shards)). Its tenants
+choose from a second view of each group in which the local shard is alive,
+and ordered mode places its routes on the local shard when that shard comes
+first among the usable shards of the list; give each such node its own
+order with
+[`GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE`](configuration.md#per-node-shard-order).
+Every other VPC, and every node
+without galactic-worker, behaves as described above. An edge node running
+the cluster's only shard therefore has no active member for a VPC that does
+not take the local shard. It also has no tenant, so
 `GalacticEgressPoolEmpty` and `GalacticEgressPoolBelowMinimum` fire only on a
 node with routes on the group (`galactic_cni_egress_group_routes` above 0):
 an empty pool on a node with nothing to egress is no outage. `config/monitoring/` alerts on these
@@ -290,6 +320,42 @@ deployment that evaluates its own copy elsewhere has to install them there
 before they take effect.
 To compare shards' load from their own side, compare `galactic_nat_sessions`
 across the cluster's shard nodes.
+
+### Preferring the local shard
+
+In the second view a VPC with a ready local shard chooses from, the local
+shard is one Maglev member among N, so it takes about 1/N of the VPC's tenant
+addresses and the rest cross the underlay to remote shards.
+`GALACTIC_CNI_EGRESS_PREFER_LOCAL=true` gives the local shard every Maglev
+slot of that view while it is alive and not draining, so every new tenant
+address of the VPC stays on the node. When the local shard cannot take new
+tenants, the VPC's tenants hash across the remote shards, the same table the
+base view uses:
+
+| Local shard                                            | New tenant addresses                                                        |
+| ------------------------------------------------------ | --------------------------------------------------------------------------- |
+| Alive, not draining                                    | The local shard.                                                            |
+| Draining                                               | The remote shards. Tenants pinned to the local shard stay on it.            |
+| Not ready (the Worker removed the VPC's row)           | The remote shards, through the base view. Pins to the local shard go stale. |
+| A NAT64 standby held behind an alive primary           | The remote shards.                                                          |
+| Cannot translate the class (not a member of the group) | The remote shards: the group has no local view.                             |
+
+A live pin still wins. A tenant pinned to a remote shard, because the local
+one was draining or not ready, or because it was placed before the setting
+was turned on, stays on that shard until its pin idles out after
+`GALACTIC_CNI_EGRESS_PIN_IDLE` without a packet. Its next packet then goes to
+the local shard.
+
+The setting changes only the local view. The base view, and so every VPC
+without an `egress_local_shard` row and every node without a local shard,
+hashes exactly as before, and with the setting off nothing changes. Unlike
+ordered mode's per-node order, it keeps the rest of the cluster active/active.
+The local shard then carries all of its node's new tenant addresses for those
+VPCs, so its NAT capacity has to fit them.
+
+galactic-cni records the setting in the local view's flags
+(`USID_EGRESS_GROUP_PREFER_LOCAL`), which the datapath ignores, so a group
+closing for the move back to ordered mode keeps the same local view.
 
 ## Rollout
 

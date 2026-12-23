@@ -89,6 +89,12 @@ type Registration struct {
 	// the VRF's ::/0 NAT66 default. Empty is valid and registers nothing.
 	LocalPrefixes []string
 	Egress        EgressConfig
+	// OwnShard is called only when no configured shard is usable, and may be
+	// nil. See installFirstEgress.
+	OwnShard OwnShardFn
+	// PreserveLegacyReturn prepares an existing legacy path before changing
+	// the VPC's shared vrf_table row. The CNI caller holds the VPC fence.
+	PreserveLegacyReturn func(usidmap.VRFEntry, uint32) error
 }
 
 // RegisterDatapath registers one attachment against the eBPF uSID datapath's
@@ -119,7 +125,7 @@ func RegisterDatapath(pinDir string, r Registration) (registered bool, err error
 	// optional routing plugin in this chain may be absent from a given
 	// conflist, and this route must exist wherever a shard is configured, so
 	// it is written here.
-	if err := installEgressRoutes(pinDir, vrfTableID, r.Argument, r.Egress); err != nil {
+	if err := installEgressRoutes(pinDir, vrfTableID, r.Argument, r.Egress, r.OwnShard); err != nil {
 		return false, fmt.Errorf("install NAT66 default egress route: %w", err)
 	}
 
@@ -148,6 +154,17 @@ func RegisterDatapath(pinDir string, r Registration) (registered bool, err error
 		return false, fmt.Errorf("register eBPF function_table entry: %w", err)
 	}
 
+	if r.PreserveLegacyReturn != nil {
+		row, present, err := registry.VRF.Get(block, r.Argument)
+		if err != nil {
+			return false, err
+		}
+		if present {
+			if err := r.PreserveLegacyReturn(row, vrfTableID); err != nil {
+				return false, err
+			}
+		}
+	}
 	if err := registry.VRF.Register(block, r.Argument, vrfTableID, egressKind); err != nil {
 		return false, fmt.Errorf("register eBPF vrf_table entry: %w", err)
 	}
@@ -199,14 +216,20 @@ func RegisterDatapath(pinDir string, r Registration) (registered bool, err error
 			"egress routing will fail open until this succeeds", "err", err)
 	}
 
-	// Register this node's fabric-uplink next hop. Same per-node,
-	// redo-on-every-ADD, non-fatal shape as registerNodeSourceAddress above,
-	// for the same reason: resolving it needs a converged underlay neighbor.
-	// usid_egress falls through to egress_route_table while the entry is
-	// absent.
+	// Register where a DSR reply leaves, and this node's fabric next hop.
+	// Same per-node, redo-on-every-ADD, non-fatal shape as
+	// registerNodeSourceAddress above, for the same reason: resolving either
+	// needs a converged neighbor. usid_egress falls through to
+	// egress_route_table while the public entry is absent, and a
+	// private-service tunnel uses the public entry while the fabric one is.
 	if err := registerPublicUplink(pinDir); err != nil {
 		slog.Warn("ADD: could not register this node's own public uplink; "+
 			"a DSR backend's VIP-sourced reply traffic will fail open to egress_route_table until this succeeds",
+			"err", err)
+	}
+	if err := registerFabricUplink(pinDir); err != nil {
+		slog.Warn("ADD: could not register this node's own fabric uplink; "+
+			"private-service tunnel traffic leaves through the public uplink's next hop until this succeeds",
 			"err", err)
 	}
 
@@ -321,17 +344,18 @@ func registerNodeSourceAddress(pinDir, locator string, nodeID int32) error {
 	return nodeSrc.Set(addr)
 }
 
-// resolvePublicUplink resolves this node's fabric-uplink next hop for
+// resolvePublicUplink resolves this node's fabric-uplink next hops for
 // registerPublicUplink. A variable so tests can stand in for the netlink
 // lookup.
-var resolvePublicUplink UplinkResolver = srv6.ResolvePublicUplink
+var resolvePublicUplink UplinkResolver = srv6.ResolvePublicUplinks
 
-// registerPublicUplink resolves this node's fabric-uplink next hop and writes
-// it into the public_uplink_table pinned under pinDir: where usid_egress
+// registerPublicUplink resolves the next hops a DSR reply leaves through
+// (resolvePublicUplink, srv6.ResolvePublicUplinks by default) and writes them
+// into the public_uplink_table pinned under pinDir: where usid_egress
 // redirects a DSR backend's VIP-sourced reply once apply_vip_xlat has
 // rewritten its source, bypassing egress_route_table's NAT66 default.
 func registerPublicUplink(pinDir string) error {
-	linkIndex, dmac, smac, err := resolvePublicUplink()
+	rows, err := resolvePublicUplink()
 	if err != nil {
 		return fmt.Errorf("resolve public uplink: %w", err)
 	}
@@ -340,6 +364,32 @@ func registerPublicUplink(pinDir string) error {
 		return fmt.Errorf("open pinned public_uplink_table: %w", err)
 	}
 	defer func() { _ = closer.Close() }()
+	return uplink.SetRows(rows)
+}
+
+// registerFabricUplink resolves this node's fabric next hop
+// (srv6.ResolveFabricUplink) and writes it into the fabric_uplink_table pinned
+// under pinDir, where a private-service tunnel packet leaves. A datapath that
+// predates the map is left alone: it sends those packets to the public
+// uplink's next hop, as it always has.
+func registerFabricUplink(pinDir string) error {
+	uplink, closer, err := egressroutemap.OpenPinnedFabricUplink(pinDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open pinned fabric_uplink_table: %w", err)
+	}
+	defer func() { _ = closer.Close() }()
+	linkIndex, dmac, smac, err := srv6.ResolveFabricUplink()
+	if errors.Is(err, srv6.ErrNoFabricUplink) {
+		if _, noneErr := uplink.SetNone(); noneErr != nil {
+			return errors.Join(err, noneErr)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("resolve fabric uplink: %w", err)
+	}
 	return uplink.Set(linkIndex, dmac, smac)
 }
 
@@ -445,12 +495,15 @@ func registerLocalEgressRoutesIn(
 // the inner destination.
 //
 // No shard configured is not an error and installs nothing. A shard SID that
-// is invalid, or that has no reachable route yet, is an error.
+// is invalid is an error, and so is a list with no usable shard, unless it
+// names the shard ownShard returns; see installFirstEgress.
 //
 // Where the installer runs the cluster's shards as groups (hashed mode), the
 // routes name the group serving each route's class instead of one shard, and
 // the static shard list is not read; see installVRFEgress.
-func installEgressRoutes(pinDir string, vrfTableID uint32, argument uint16, cfg EgressConfig) error {
+func installEgressRoutes(
+	pinDir string, vrfTableID uint32, argument uint16, cfg EgressConfig, ownShard OwnShardFn,
+) error {
 	groups, groupsCloser, err := openShardGroupsFn(pinDir)
 	if err != nil {
 		return err
@@ -468,8 +521,26 @@ func installEgressRoutes(pinDir string, vrfTableID uint32, argument uint16, cfg 
 	}
 	defer func() { _ = closer.Close() }()
 
-	_, err = installVRFEgress(groups, table, vrfTableID, argument, cfg, nil)
-	return err
+	local, err := pinnedLocalShardSID(pinDir, vrfTableID)
+	if err != nil {
+		return err
+	}
+	return installFirstEgress(groups, table, vrfTableID, argument, local, cfg, ownShard)
+}
+
+// pinnedLocalShardSID returns the shard SID of vrfTableID's row in the
+// egress_local_shard pinned under pinDir, or the zero Addr when it has none or
+// the datapath predates the map.
+func pinnedLocalShardSID(pinDir string, vrfTableID uint32) (netip.Addr, error) {
+	shards, err := egressroutemap.OpenPinnedLocalShardTable(pinDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return netip.Addr{}, nil
+	}
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	defer func() { _ = shards.Close() }()
+	return localShardSID(shards, vrfTableID)
 }
 
 // tenantShardSIDs parses cfg's shard list and writes argument into every SID.
@@ -495,15 +566,16 @@ var egressPrefixRouteAddFn = srv6.EgressPrefixRouteAddTo
 
 // installEgressRoutesIn installs vrfTableID's ::/0 route and then one route per
 // NAT64 prefix in nat64Raw, each toward tenantSIDs, skipping any prefix exists
-// reports present. It returns how many routes it wrote. An unset NAT64 list
-// means this fabric has no NAT64; a set but invalid one is an error, returned
-// after the ::/0 route is installed.
+// reports present. local is the VRF's egress_local_shard shard SID, or the
+// zero Addr; see srv6.EgressPrefixRouteAddTo. It returns how many routes it
+// wrote. An unset NAT64 list means this fabric has no NAT64; a set but invalid
+// one is an error, returned after the ::/0 route is installed.
 func installEgressRoutesIn(
-	table *egressroutemap.EgressRouteTable, vrfTableID uint32, tenantSIDs []net.IP, nat64Raw string,
-	exists routeExistsFn,
+	table *egressroutemap.EgressRouteTable, vrfTableID uint32, tenantSIDs []net.IP, local netip.Addr,
+	nat64Raw string, exists routeExistsFn,
 ) (int, error) {
 	return installEgressPrefixes(func(prefix *net.IPNet) error {
-		return egressPrefixRouteAddFn(table, vrfTableID, prefix, tenantSIDs)
+		return egressPrefixRouteAddFn(table, vrfTableID, prefix, tenantSIDs, local)
 	}, nat64Raw, exists)
 }
 

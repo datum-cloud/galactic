@@ -5,16 +5,20 @@
 package main
 
 import (
+	"bytes"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"go.miloapis.com/instrumentation/instrumenttest"
 	"go.miloapis.com/instrumentation/metrics"
 
 	// The authority's counters register when its package loads.
-	_ "go.datum.net/galactic/internal/edge/masque/authority"
+	"go.datum.net/galactic/internal/edge/masque/authority"
 )
 
 // TestMetricsScrape scrapes the instrumentation library's registry, which
@@ -38,5 +42,73 @@ func TestMetricsServer(t *testing.T) {
 	}
 	if rec := get("/v1/authorize"); rec.Code != http.StatusNotFound {
 		t.Fatalf("GET /v1/authorize on the metrics port = %d, want 404", rec.Code)
+	}
+}
+
+const (
+	testCell      = "cell-1"
+	testNamespace = "masque-system"
+	testVPC       = "tenant/vpc"
+)
+
+// TestPrintLedger checks ledger show's table: a summary line, then one row
+// per entry naming its record and keys, a disabled key marked.
+func TestPrintLedger(t *testing.T) {
+	created := time.Date(2026, 12, 13, 1, 2, 3, 0, time.UTC)
+	r := &authority.LedgerReport{
+		Name: "masque-ledger-u-" + testCell, Cell: testCell, Limit: authority.MaxEntries,
+		VPC:        authority.VPCRef{Namespace: "tenant", Name: "vpc", UID: "u"},
+		Connectors: netip.MustParsePrefix("fd20::/80"), Pools: netip.MustParsePrefix("fd20:0:0:0:1::/80"),
+		Entries: []authority.EntryReport{
+			{Connector: "a", Prefix: netip.MustParsePrefix("fd20::1:0:0/96"),
+				Pool: netip.MustParsePrefix("fd20::1:0:100/120"), Created: created, Record: true,
+				Keys: []authority.KeyReport{{Name: "k1", Enabled: true}, {Name: "k2"}}},
+			{Connector: "b", Prefix: netip.MustParsePrefix("fd20::2:0:0/96"),
+				Pool: netip.MustParsePrefix("fd20::1:0:200/120"), Created: created, Retired: true},
+		},
+	}
+	var out bytes.Buffer
+	if err := printLedger(&out, r); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("printed %d lines, want 4:\n%s", len(lines), out.String())
+	}
+	want := "masque-ledger-u-cell-1: VPC tenant/vpc (u) in cell cell-1, 2 of 1024 entries, 1 retired"
+	if lines[0] != want {
+		t.Errorf("summary %q, want %q", lines[0], want)
+	}
+	for i, want := range [][]string{
+		{"CONNECTOR", "PREFIX", "POOL", "CREATED", "RETIRED", "RECORD", "KEYS"},
+		{"a", "fd20::1:0:0/96", "fd20::1:0:100/120", "2026-12-13T01:02:03Z", "false", "true", "k1,k2", "(disabled)"},
+		{"b", "fd20::2:0:0/96", "fd20::1:0:200/120", "2026-12-13T01:02:03Z", "true", "false", "-"},
+	} {
+		if got := strings.Fields(lines[i+1]); strings.Join(got, " ") != strings.Join(want, " ") {
+			t.Errorf("row %d = %q, want %q", i, got, want)
+		}
+	}
+}
+
+// TestLedgerShowFlags checks that ledger show refuses bad flags before it
+// reaches the API server.
+func TestLedgerShowFlags(t *testing.T) {
+	valid := []string{"--vpc", testVPC, "--cell", testCell}
+	for name, tc := range map[string]struct {
+		namespace string
+		args      []string
+	}{
+		"no namespace": {"", valid},
+		"no VPC":       {testNamespace, valid[2:]},
+		"no cell":      {testNamespace, valid[:2]},
+		"bad output":   {testNamespace, append(slices.Clone(valid), "-o", "yaml")},
+	} {
+		cmd := newLedgerShowCommand(&tc.namespace)
+		cmd.SetArgs(tc.args)
+		cmd.SetOut(new(bytes.Buffer))
+		cmd.SetErr(new(bytes.Buffer))
+		if err := cmd.Execute(); err == nil {
+			t.Errorf("%s: ledger show succeeded, want an error", name)
+		}
 	}
 }

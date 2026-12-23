@@ -172,14 +172,21 @@ type Config struct {
 	// QUICConfig is optional; datagrams are always enabled, path MTU
 	// discovery is always disabled, and MaxIncomingStreams and
 	// HandshakeIdleTimeout come from Limits. Its InitialPacketSize is the
-	// fixed QUIC packet size, DefaultInitialPacketSize when nil or 0. A
-	// Tracer still receives every event.
+	// fixed QUIC packet size, DefaultInitialPacketSize when nil or 0. Its
+	// KeepAlivePeriod and MaxIdleTimeout are 5 s and 20 s when nil or 0; see
+	// livenessTimers. A Tracer still receives every event.
 	QUICConfig *quic.Config
 	// Limits is optional; see Limits for the defaults.
 	Limits Limits
 	// Admission authenticates requests and supplies an authorized prefix lease.
 	Admission Admission
-	Backend   PacketBackend
+	// RequestContext is optional. Given a request, it returns the context
+	// the request is served and admitted with, derived from the request's
+	// own. It passes Admission what a request carries beyond its credential
+	// and VPC, such as a proof bound to the request's TLS connection. It
+	// runs after ResolveEndpoint, on the context that returns.
+	RequestContext func(*http.Request) context.Context
+	Backend        PacketBackend
 	// Logger is optional and defaults to slog.Default().
 	Logger *slog.Logger
 }
@@ -190,6 +197,7 @@ type Server struct {
 	authority       string
 	template        *uritemplate.Template
 	admission       Admission
+	requestContext  func(*http.Request) context.Context
 	backend         PacketBackend
 	log             *slog.Logger
 	h3              *http3.Server
@@ -220,6 +228,11 @@ type Server struct {
 	closed   bool
 	sessions sync.WaitGroup
 }
+
+// requestContextMark marks a request's context before Config.RequestContext
+// runs, so that ServeHTTP can tell the hook returned a context derived from
+// it.
+type requestContextMark struct{}
 
 type quicConnKey struct{}
 
@@ -264,6 +277,8 @@ func NewServer(cfg Config) (*Server, error) {
 	if quicConf.InitialPacketSize == 0 {
 		quicConf.InitialPacketSize = DefaultInitialPacketSize
 	}
+	quicConf.KeepAlivePeriod = cmp.Or(quicConf.KeepAlivePeriod, liveness.quicPing)
+	quicConf.MaxIdleTimeout = cmp.Or(quicConf.MaxIdleTimeout, liveness.quicIdle)
 	limits := cfg.Limits.withDefaults()
 	quicConf.EnableDatagrams = true
 	// quic-go never shrinks a size it discovered, so a path that shrank
@@ -285,6 +300,7 @@ func NewServer(cfg Config) (*Server, error) {
 		authority:       cfg.Authority,
 		template:        template,
 		admission:       cfg.Admission,
+		requestContext:  cfg.RequestContext,
 		backend:         cfg.Backend,
 		log:             log,
 		limits:          limits,
@@ -300,6 +316,7 @@ func NewServer(cfg Config) (*Server, error) {
 		Handler:         s,
 		EnableDatagrams: true,
 		MaxHeaderBytes:  limits.MaxHeaderBytes,
+		IdleTimeout:     liveness.noRequest,
 		TLSConfig:       http3.ConfigureTLSConfig(cfg.TLSConfig),
 		QUICConfig:      quicConf,
 		Logger:          log,
@@ -308,6 +325,7 @@ func NewServer(cfg Config) (*Server, error) {
 			if w, ok := c.QlogTrace().(*pathWatch); ok {
 				w.attach(c)
 				ctx = context.WithValue(ctx, pathWatchKey{}, w)
+				ctx = context.WithValue(ctx, lastHeardKey{}, &w.heard)
 			}
 			return context.WithValue(ctx, quicConnKey{}, c)
 		},
@@ -323,14 +341,22 @@ func NewServer(cfg Config) (*Server, error) {
 		// net/http bounds the TLS handshake by ReadHeaderTimeout. HTTP/2
 		// streams then run without a read or write deadline.
 		ReadHeaderTimeout: limits.HandshakeTimeout,
-		IdleTimeout:       h2IdleTimeout,
+		IdleTimeout:       liveness.noRequest,
 		MaxHeaderBytes:    limits.MaxHeaderBytes,
 		HTTP2: &http.HTTP2Config{
 			MaxConcurrentStreams: limits.MaxStreamsPerConn,
-			SendPingTimeout:      h2PingTimeout,
-			PingTimeout:          h2PingTimeout,
+			SendPingTimeout:      liveness.h2Ping,
+			PingTimeout:          liveness.h2PingWait,
 		},
 		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelDebug),
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			if tlsConn, ok := c.(*tls.Conn); ok {
+				if counted, ok := tlsConn.NetConn().(*countedConn); ok {
+					return context.WithValue(ctx, lastHeardKey{}, &counted.heard)
+				}
+			}
+			return ctx
+		},
 	}
 	return s, nil
 }
@@ -363,6 +389,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer release()
+		r = r.WithContext(ctx)
+	}
+	if s.requestContext != nil {
+		// The hook must derive its context from the request's, keeping the
+		// request's cancellation and what endpoint resolution added: a
+		// marker put in first must come back.
+		ctx := s.requestContext(r.WithContext(context.WithValue(r.Context(), requestContextMark{}, true)))
+		if marked, _ := ctx.Value(requestContextMark{}).(bool); !marked {
+			s.reject(w, r, http.StatusServiceUnavailable, outcomeUnavailable,
+				"request context not derived from the request", nil)
+			return
+		}
 		r = r.WithContext(ctx)
 	}
 	switch r.ProtoMajor {
@@ -486,6 +524,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 	actx := WithTransport(WithRequestHost(WithRemote(r.Context(), r.RemoteAddr), r.Host), transport)
 	actx = WithClientID(actx, requestClientID(r))
 	actx = withPathProbe(actx, probe)
+	if heard, ok := r.Context().Value(lastHeardKey{}).(*lastHeard); ok {
+		actx = WithSilence(actx, heard.silent)
+	}
 	lease, admitted, err := s.admit(actx, transport, token, vpcName, probe)
 	if errors.Is(err, errProbeBackoff) {
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeMTUBackoff,
@@ -1162,6 +1203,10 @@ func admissionStatus(w http.ResponseWriter, err error) (int, string) {
 		return http.StatusForbidden, outcomeForbidden
 	case errors.Is(err, ErrReleasePending):
 		return http.StatusServiceUnavailable, outcomeReleasePending
+	case errors.Is(err, ErrLimited):
+		return http.StatusServiceUnavailable, outcomeLimited
+	case errors.Is(err, ErrTokenInUse):
+		return http.StatusServiceUnavailable, outcomeTokenInUse
 	default:
 		return http.StatusServiceUnavailable, outcomeUnavailable
 	}
@@ -1200,13 +1245,11 @@ func bearerToken(r *http.Request) (string, bool) {
 // Only IPv6 is carried, so a grant that routes IPv4 is refused rather than
 // advertised.
 func validGrant(info SessionInfo, routes []netip.Prefix, vpc string) bool {
-	p := info.Prefix
 	if slices.ContainsFunc(routes, func(r netip.Prefix) bool { return !r.Addr().Is6() || r.Addr().Is4In6() }) {
 		return false
 	}
 	return info.VPC == vpc && info.Principal != "" && info.Connector != "" && info.Attachment != "" &&
-		info.Claim != "" && info.Epoch != 0 && p.IsValid() && p.Addr().Is6() && !p.Addr().Is4In6() &&
-		p.Bits() == 96 && p == p.Masked()
+		info.Claim != "" && info.Epoch != 0 && ValidPrefix(info.Prefix)
 }
 
 // SupportedContractVersions are the Datum Connect contract versions the

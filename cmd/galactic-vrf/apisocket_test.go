@@ -20,6 +20,8 @@ import (
 
 const testAPIToken = "test-sidecar-token"
 
+const pemCertificate = "CERTIFICATE"
+
 // newSocketAPIServer serves a TLS stub of the API's /version endpoint on a
 // unix socket only, and returns the socket path, a client config pointing
 // at an address nothing listens on, and a count of authenticated requests.
@@ -67,7 +69,7 @@ func newSocketAPIServer(t *testing.T) (string, *rest.Config, *atomic.Int32) {
 		Host:        "https://127.0.0.1:1",
 		BearerToken: testAPIToken,
 		TLSClientConfig: rest.TLSClientConfig{
-			CAData: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}),
+			CAData: pem.EncodeToMemory(&pem.Block{Type: pemCertificate, Bytes: srv.Certificate().Raw}),
 		},
 	}
 	return sock, cfg, &authed

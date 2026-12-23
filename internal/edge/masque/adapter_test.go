@@ -7,11 +7,14 @@
 package masque
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,6 +43,7 @@ import (
 const (
 	testVPCName     = "prod"
 	credA1          = "cred-a1"
+	credToken       = "cred-token"
 	testVPCUID      = "vpc-uid"
 	testHolder      = "proc"
 	testIncarnation = "lease-uid"
@@ -60,6 +64,8 @@ var grants = map[string]Grant{
 		Prefix: netip.MustParsePrefix("fd00:10:0:1:1::/96")},
 	"cred-a2": {Connector: "a2", Principal: "a2", VPC: testVPCName, VPCUID: testVPCUID, VPCID: testVPC, Service: svcA,
 		Prefix: netip.MustParsePrefix("fd00:10:0:1:2::/96")},
+	credToken: {Connector: "token", Principal: "token", VPC: testVPCName, VPCUID: testVPCUID, VPCID: testVPC,
+		Service: svcA, Prefix: netip.MustParsePrefix("fd00:10:0:1:4:1::/112"), SingleRequest: true},
 	"cred-b": {Connector: "b", Principal: "b", VPC: testVPCName, VPCUID: testVPCUID, VPCID: testVPC, Service: svcB,
 		Prefix: netip.MustParsePrefix("fd00:10:0:1:3::/96")},
 }
@@ -80,6 +86,10 @@ type harness struct {
 	hosts map[string]*os.File
 	// openErr fails OpenDevice.
 	openErr error
+	// finalizeAttachments gives every EdgeAttachment the adapter requests a
+	// finalizer, so a deleted one lingers as Terminating, as core's does
+	// until its node releases it.
+	finalizeAttachments bool
 	// programAttachment sets an attachment's status as core and its node
 	// would; nil leaves it untouched.
 	programAttachment func(*galacticv1alpha1.EdgeAttachment)
@@ -101,6 +111,23 @@ type harness struct {
 	retired map[string]bool
 	// retireErr, when set, fails every Retire after recording it.
 	retireErr error
+	// onRetire, when set, runs inside each Retire, before it answers.
+	onRetire func(Grant)
+	// staleAuthorize makes Authorize answer retired connectors as the
+	// authority does when it renewed the authorization before the
+	// retirement landed.
+	staleAuthorize bool
+	// successors counts the authorizations issued after a retirement, per
+	// connector: Authorize names the latest in the grant it returns.
+	successors map[string]int
+	// grace is Config.RetireGrace; zero retires at once, as most tests
+	// expect. With it set the adapter's grace timers run on timers.
+	grace  time.Duration
+	timers fakeTimers
+	// retry is cfg.Retry of the adapter start creates; zero means 2 ms.
+	retry time.Duration
+	// coreMu serializes core passes with setCore.
+	coreMu sync.Mutex
 	// beforeStart, when set, runs on the adapter before it starts.
 	beforeStart func(*Adapter)
 	// stallRoutes, while set, holds every EdgeRoute create and update until
@@ -197,6 +224,9 @@ func newHarness(t *testing.T) *harness {
 					return err
 				}
 				obj.SetUID(types.UID(rand.Text()))
+				if _, ok := obj.(*galacticv1alpha1.EdgeAttachment); ok && h.finalizeAttachments {
+					obj.SetFinalizers([]string{galacticv1alpha1.EdgeAttachmentFinalizer})
+				}
 				return c.Create(ctx, obj, opts...)
 			},
 			Update: func(ctx context.Context, c client.WithWatch, obj client.Object,
@@ -244,14 +274,18 @@ func (h *harness) start() {
 	h.t.Helper()
 	a, err := New(Config{
 		Client: h.c, Provider: coreProvider, Authorizer: h, OpenDevice: h.open,
-		Pod: Pod{Namespace: testNS, Name: "masque-0", UID: testPod, Node: testNode, BootID: "boot"},
+		Pod:         Pod{Namespace: testNS, Name: "masque-0", UID: testPod, Node: testNode, BootID: "boot"},
+		RetireGrace: cmp.Or(h.grace, -time.Second),
 		Claims: &claim.Instance{ID: testHolder, Clock: h.clock.read, Store: &leaseStore{h: h, r: claim.Record{
 			Key: provider.InstanceName(testPod), Holder: testHolder, Incarnation: testIncarnation, Epoch: h.epoch(),
 			Version: "1"}}}, Now: h.wall,
-		Poll: 2 * time.Millisecond, Prepare: 2 * time.Second, Idle: time.Minute,
+		Retry: cmp.Or(h.retry, 2*time.Millisecond), Prepare: 2 * time.Second, Idle: time.Minute,
 	})
 	if err != nil {
 		h.t.Fatal(err)
+	}
+	if h.grace > 0 {
+		a.after = h.timers.after
 	}
 	if h.beforeStart != nil {
 		h.beforeStart(a)
@@ -312,13 +346,30 @@ func (h *harness) Authorize(ctx context.Context, credential, vpc string) (Grant,
 		return Grant{}, connectip.ErrForbidden
 	}
 	h.mu.Lock()
-	retired := h.retired[g.Connector]
+	retired := h.retired[g.Connector] && !h.staleAuthorize
 	h.mu.Unlock()
 	if retired {
 		return Grant{}, connectip.ErrForbidden
 	}
 	g.NotAfter = h.wall().Add(time.Hour)
+	h.mu.Lock()
+	if n := h.successors[g.Connector]; n > 0 {
+		g.Authorization = fmt.Sprintf("successor-%d", n)
+	}
+	h.mu.Unlock()
 	return g, nil
+}
+
+// issueSuccessor makes the authority issue connector a new authorization
+// after it retired the last, as it does once core releases the connector.
+func (h *harness) issueSuccessor(connector string) { //nolint:unparam // the tests share one connector
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.retired, connector)
+	if h.successors == nil {
+		h.successors = map[string]int{}
+	}
+	h.successors[connector]++
 }
 
 // Refresh implements Authorizer with h.refresh, refusing retired grants.
@@ -339,6 +390,12 @@ func (h *harness) Refresh(_ context.Context, g Grant) (Grant, error) {
 // Retire implements Authorizer and records the retirement.
 func (h *harness) Retire(_ context.Context, g Grant) error {
 	h.record("retired " + g.Connector)
+	h.mu.Lock()
+	hook := h.onRetire
+	h.mu.Unlock()
+	if hook != nil {
+		hook(g)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.retireErr != nil {
@@ -412,6 +469,10 @@ func (h *harness) accepted(rt *galacticv1alpha1.EdgeRoute) {
 // core applies programAttachment and acceptRoute once to every object.
 func (h *harness) core() {
 	ctx := context.Background()
+	// A pass holds coreMu from reading what to apply to its last write, so
+	// setCore returns only when no pass still applies the old behaviour.
+	h.coreMu.Lock()
+	defer h.coreMu.Unlock()
 	h.mu.Lock()
 	program, accept := h.programAttachment, h.acceptRoute
 	h.mu.Unlock()
@@ -440,6 +501,8 @@ func (h *harness) core() {
 }
 
 func (h *harness) setCore(program func(*galacticv1alpha1.EdgeAttachment), accept func(*galacticv1alpha1.EdgeRoute)) {
+	h.coreMu.Lock()
+	defer h.coreMu.Unlock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.programAttachment, h.acceptRoute = program, accept
@@ -674,6 +737,7 @@ func TestAdmitFailsClosed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
+			h.finalizeAttachments = true
 			if tc.program != nil {
 				h.programAttachment = tc.program(h)
 			}
@@ -701,10 +765,72 @@ func TestAdmitFailsClosed(t *testing.T) {
 			if !errors.Is(tc.want, ErrUnavailable) || tc.noLease {
 				return
 			}
-			if got := ready(h.attachment(svcA)); got != tc.wantReady {
+			// The refused request created the attachment, so it is deleted and
+			// lingers as Terminating, reporting the Ready state of the refusal.
+			att := h.attachment(svcA)
+			if got := ready(att); got != tc.wantReady {
 				t.Fatalf("attachment Ready = %q, want %q", got, tc.wantReady)
 			}
+			if att.DeletionTimestamp == nil {
+				t.Fatal("the refused request's attachment was not deleted")
+			}
 		})
+	}
+}
+
+// releasingAuthorizer is the harness's Authorizer, also told of the grants
+// that were never admitted.
+type releasingAuthorizer struct {
+	*harness
+	mu       sync.Mutex
+	released []string
+}
+
+func (r *releasingAuthorizer) Release(_ context.Context, g Grant) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.released = append(r.released, g.Connector)
+	return nil
+}
+
+func (r *releasingAuthorizer) releases() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.released)
+}
+
+// TestAFailedAdmissionReleasesItsGrant checks that an Authorizer that
+// implements Releaser is told once of a grant it issued that was never
+// admitted, and never of one that was.
+func TestAFailedAdmissionReleasesItsGrant(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	r := &releasingAuthorizer{harness: h}
+	h.a.cfg.Authorizer = r
+	h.a.setLease(nil)
+	if _, err := h.a.Admit(context.Background(), credA1, testVPCName); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Admit with no lease: %v, want unavailable", err)
+	}
+	if got := r.releases(); !slices.Equal(got, []string{"a1"}) {
+		t.Fatalf("released %q, want the refused request's grant once", got)
+	}
+	if _, err := h.a.Admit(context.Background(), "nope", testVPCName); !errors.Is(err, connectip.ErrUnauthenticated) {
+		t.Fatalf("Admit with an unknown credential: %v, want unauthenticated", err)
+	}
+	if got := r.releases(); len(got) != 1 {
+		t.Fatalf("released %q, want nothing more for a credential Authorize refused", got)
+	}
+}
+
+func TestASuccessfulAdmissionReleasesNothing(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	r := &releasingAuthorizer{harness: h}
+	h.a.cfg.Authorizer = r
+	l := h.admit(credA1)
+	defer func() { _ = l.Close() }()
+	if got := r.releases(); len(got) != 0 {
+		t.Fatalf("released %q after a successful admission", got)
 	}
 }
 
@@ -898,6 +1024,9 @@ func TestReplacementFailingPathProbe(t *testing.T) {
 		t.Fatalf("%s admissions = %v, want 1", admitPathMTU, got)
 	}
 	expectLive(t, l1, "a request whose path probe failed")
+	if att := h.attachment(svcA); att.DeletionTimestamp != nil {
+		t.Fatal("a failed probe deleted the attachment an open request holds")
+	}
 	if !l1.(*session).forwarding() {
 		t.Fatal("the HTTP/2 request stopped forwarding")
 	}
@@ -1170,6 +1299,9 @@ func TestLeaseChangeEndsRequests(t *testing.T) {
 	h.a.setLease(&claim.Lease{Key: provider.InstanceName(testPod), Holder: testHolder, Epoch: 4,
 		Incarnation: testIncarnation, Deadline: h.clock.read() + time.Hour})
 	_ = l1.Close()
+	// Closing l1 retired its grant; the authority issues the reconnect a
+	// new authorization.
+	h.issueSuccessor("a1")
 	l2 := h.admit(credA1)
 	defer func() { _ = l2.Close() }()
 	if cl := h.route(credA1).Spec.Claim; cl.InstanceEpoch != 4 || cl.Released {
@@ -1337,7 +1469,7 @@ func TestForwardingStops(t *testing.T) {
 			h.setCore(nil, nil)
 			tc.stop(h)
 			if tc.check {
-				h.a.check(context.Background())
+				_ = h.a.check(context.Background())
 				expectDone(t, l, tc.name)
 			}
 			if err := s.WritePacket(packet("fd00:10::5")); !errors.Is(err, errStopped) {
@@ -1458,7 +1590,7 @@ func TestIdleAttachmentDeleted(t *testing.T) {
 	defer func() { _ = lb.Close() }()
 	_ = la.Close()
 	h.clock.advance(2 * time.Minute)
-	h.a.check(context.Background())
+	_ = h.a.check(context.Background())
 	var att galacticv1alpha1.EdgeAttachment
 	err := h.c.Get(context.Background(), client.ObjectKey{Namespace: testNS,
 		Name: provider.AttachmentName(svcA.UID, testPod)}, &att)
@@ -1510,7 +1642,7 @@ func TestRestartAdoptsOwnAttachments(t *testing.T) {
 		t.Fatalf("the adopted attachment served again reports Ready=%q", got)
 	}
 	h2.clock.advance(2 * time.Minute)
-	h2.a.check(context.Background())
+	_ = h2.a.check(context.Background())
 	var att galacticv1alpha1.EdgeAttachment
 	err := h.c.Get(context.Background(), client.ObjectKey{Namespace: testNS,
 		Name: provider.AttachmentName(svcB.UID, testPod)}, &att)
@@ -1615,17 +1747,139 @@ func TestShutdownRetiresGrants(t *testing.T) {
 	}
 }
 
-// TestRequestEndBeforeShutdownKeepsGrant checks that a request ending in
-// normal service leaves its grant to be renewed by a reconnect.
-func TestRequestEndBeforeShutdownKeepsGrant(t *testing.T) {
+// TestRequestEndRetiresGrant checks that a request ending in normal service
+// retires its grant, so the client does not stay authorized until the grant
+// lapses, and that the retired grant is then refused.
+func TestRequestEndRetiresGrant(t *testing.T) {
 	h := newHarness(t)
 	h.start()
-	if err := h.admit(credA1).Close(); err != nil {
+	l := h.admit(credA1)
+	g := l.(*session).grant
+	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if retired := h.retiredCounts(); len(retired) != 0 {
-		t.Fatalf("a request ending in service retired %v", retired)
+	if retired := h.retiredCounts(); retired["a1"] != 1 || len(retired) != 1 {
+		t.Fatalf("a request ending in service retired %v, want a1 once", retired)
 	}
+	if _, err := h.Refresh(context.Background(), g); !errors.Is(err, connectip.ErrForbidden) {
+		t.Fatalf("refresh of the retired grant = %v, want forbidden", err)
+	}
+	if _, err := h.a.Admit(context.Background(), credA1, testVPCName); !errors.Is(err, connectip.ErrForbidden) {
+		t.Fatalf("admit with the retired grant = %v, want forbidden", err)
+	}
+	// Other connectors are untouched.
+	b := h.admit("cred-b")
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if retired := h.retiredCounts(); retired["a1"] != 1 || retired["b"] != 1 {
+		t.Fatalf("retired %v, want a1 and b once each", retired)
+	}
+}
+
+// TestQuickReconnectKeepsGrant checks that a client that disconnects and
+// reconnects before its old request closed keeps its grant: the replaced
+// request's retirement defers to the new admission, which holds the grant.
+func TestQuickReconnectKeepsGrant(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	old := h.admit(credA1)
+	serve(old, nil)
+	cur := h.admit(credA1)
+	<-old.(*session).closed
+	h.a.ending.Wait()
+	if retired := h.retiredCounts(); len(retired) != 0 {
+		t.Fatalf("the replaced request retired %v while the reconnect holds the grant", retired)
+	}
+	select {
+	case <-cur.Done():
+		t.Fatal("the reconnected request ended")
+	default:
+	}
+	if _, err := h.Refresh(context.Background(), cur.(*session).grant); err != nil {
+		t.Fatalf("refresh after the reconnect = %v", err)
+	}
+	if err := cur.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if retired := h.retiredCounts(); retired["a1"] != 1 || len(retired) != 1 {
+		t.Fatalf("the last request retired %v, want a1 once", retired)
+	}
+}
+
+// TestReconnectBeforeAdmissionReservedIsRefused covers the window in which a
+// reconnect has its grant back from the authority but has not yet reserved the
+// connector, so the old request's retirement finds nothing holding the grant.
+// The authority may have renewed that very authorization, so the reconnect
+// is told to retry rather than served on a grant that was just retired.
+func TestReconnectBeforeAdmissionReservedIsRefused(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	old := h.admit(credA1)
+	h.mu.Lock()
+	h.staleAuthorize = true
+	h.mu.Unlock()
+	entered, release := make(chan struct{}), make(chan struct{})
+	h.authorize = func(context.Context) error {
+		close(entered)
+		<-release
+		return nil
+	}
+	errc := make(chan error, 1)
+	go func() {
+		_, err := h.a.Admit(context.Background(), credA1, testVPCName)
+		errc <- err
+	}()
+	<-entered
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if retired := h.retiredCounts(); retired["a1"] != 1 {
+		t.Fatalf("the disconnect retired %v, want a1 once", retired)
+	}
+	close(release)
+	if err := <-errc; !errors.Is(err, connectip.ErrReleasePending) {
+		t.Fatalf("reconnect on the retired grant = %v, want release pending", err)
+	}
+	h.a.mu.Lock()
+	open := len(h.a.sessions)
+	h.a.mu.Unlock()
+	if open != 0 {
+		t.Fatalf("%d requests open, want none", open)
+	}
+	// A later reconnect gets a new authorization once the memory lapses.
+	h.mu.Lock()
+	h.staleAuthorize = false
+	delete(h.retired, "a1")
+	h.mu.Unlock()
+	h.authorize = nil
+	// The memory lapses with the clock, without the test clearing it: an
+	// authorization the authority renewed before the retirement is
+	// admitted once no earlier Authorize can still be in flight.
+	h.mu.Lock()
+	h.staleAuthorize = true
+	h.now = h.now.Add(h.a.retireMemory() + time.Second)
+	h.mu.Unlock()
+	h.admit(credA1)
+}
+
+// TestFailedRetireDoesNotRefuseReconnects fails the authority's Retire. The
+// grant was not retired, so the reconnect is admitted on it at once.
+func TestFailedRetireDoesNotRefuseReconnects(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	old := h.admit(credA1)
+	h.mu.Lock()
+	h.retireErr = errors.New("authority unreachable")
+	h.mu.Unlock()
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if retired := h.retiredCounts(); retired["a1"] != 1 {
+		t.Fatalf("the disconnect tried to retire %v, want a1 once", retired)
+	}
+	l := h.admit(credA1)
+	_ = l.Close()
 }
 
 // TestShutdownSparesReplacedRequest checks that a request replaced by a
@@ -1639,6 +1893,7 @@ func TestShutdownSparesReplacedRequest(t *testing.T) {
 	h.a.BeginShutdown()
 	cur := h.admit(credA1)
 	<-old.(*session).closed
+	h.a.ending.Wait()
 	if retired := h.retiredCounts(); len(retired) != 0 {
 		t.Fatalf("the replaced request retired %v", retired)
 	}
@@ -2080,6 +2335,9 @@ func TestAdoptTerminatingAttachment(t *testing.T) {
 	if err := h.c.Update(ctx, cur); err != nil {
 		t.Fatal(err)
 	}
+	// The refused request's authorization was retired; the authority issues
+	// the connector a new one once core releases the old.
+	h.issueSuccessor("a1")
 	h.a.cfg.Prepare = 2 * time.Second
 	l := h.admit(credA1)
 	defer func() { _ = l.Close() }()
@@ -2112,6 +2370,424 @@ func TestRevokeDuringAdmission(t *testing.T) {
 	if err := <-done; !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "revoked") {
 		t.Fatalf("a request revoked during admission = %v, want a refusal", err)
 	}
+	// The refused request's authorization was retired; the authority issues
+	// the connector a new one.
+	h.issueSuccessor("a1")
 	l := h.admit(credA1)
 	defer func() { _ = l.Close() }()
+}
+
+// fakeTimers is a clock that moves only when a test advances it.
+type fakeTimers struct {
+	mu     sync.Mutex
+	now    time.Duration
+	timers []*fakeTimer
+}
+
+type fakeTimer struct {
+	at      time.Duration
+	f       func()
+	stopped bool
+}
+
+func (c *fakeTimers) after(d time.Duration, f func()) func() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := &fakeTimer{at: c.now + d, f: f}
+	c.timers = append(c.timers, t)
+	return func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		was := !t.stopped
+		t.stopped = true
+		return was
+	}
+}
+
+// live counts the timers neither stopped nor fired.
+func (c *fakeTimers) live() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, t := range c.timers {
+		if !t.stopped {
+			n++
+		}
+	}
+	return n
+}
+
+// callback returns the function of the i-th timer set, so a test can run
+// it as a timer that fired before it could be stopped.
+func (c *fakeTimers) callback(i int) func() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.timers[i].f
+}
+
+// advance moves the clock by d and runs the timers that fall due.
+func (c *fakeTimers) advance(d time.Duration) {
+	c.mu.Lock()
+	c.now += d
+	var due []*fakeTimer
+	for _, t := range c.timers {
+		if !t.stopped && t.at <= c.now {
+			t.stopped = true
+			due = append(due, t)
+		}
+	}
+	c.mu.Unlock()
+	for _, t := range due {
+		t.f()
+	}
+}
+
+// TestReconnectWithinGraceRenewsInPlace reconnects before the grace passes:
+// the grant is never retired, and it is retired once after the reconnect's
+// own request ends and the grace passes.
+func TestReconnectWithinGraceRenewsInPlace(t *testing.T) {
+	h := newHarness(t)
+	h.grace = 10 * time.Second
+	h.start()
+	old := h.admit(credA1)
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.timers.advance(9 * time.Second)
+	if retired := h.retiredCounts(); len(retired) != 0 {
+		t.Fatalf("retired %v inside the grace", retired)
+	}
+	l := h.admit(credA1)
+	h.timers.advance(time.Minute)
+	if retired := h.retiredCounts(); len(retired) != 0 {
+		t.Fatalf("the reconnect's grant was retired while its request was open: %v", retired)
+	}
+	expectLive(t, l, "the grace passing")
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.timers.advance(10 * time.Second)
+	if retired := h.retiredCounts(); retired["a1"] != 1 || len(retired) != 1 {
+		t.Fatalf("retired %v, want a1 once", retired)
+	}
+}
+
+// TestNoReconnectRetiresAtGrace retires the grant when the grace passes
+// and not before.
+func TestNoReconnectRetiresAtGrace(t *testing.T) {
+	h := newHarness(t)
+	h.grace = 10 * time.Second
+	h.start()
+	if err := h.admit(credA1).Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.timers.advance(10*time.Second - time.Nanosecond)
+	if retired := h.retiredCounts(); len(retired) != 0 {
+		t.Fatalf("retired %v before the grace passed", retired)
+	}
+	h.timers.advance(time.Nanosecond)
+	if retired := h.retiredCounts(); retired["a1"] != 1 || len(retired) != 1 {
+		t.Fatalf("retired %v, want a1 once", retired)
+	}
+	h.timers.advance(time.Hour)
+	if retired := h.retiredCounts(); retired["a1"] != 1 {
+		t.Fatalf("retired %v, want a1 once", retired)
+	}
+}
+
+// TestASingleRequestsGrantIsRetiredAtOnce ends a request whose grant no later
+// request can take over, as a bearer token's. The grant is retired with it, so
+// its client can return at once, while another connector's waits out the grace.
+func TestASingleRequestsGrantIsRetiredAtOnce(t *testing.T) {
+	h := newHarness(t)
+	h.grace = 10 * time.Second
+	h.start()
+	token, connector := h.admit(credToken), h.admit(credA1)
+	for _, l := range []connectip.Lease{token, connector} {
+		if err := l.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if retired := h.retiredCounts(); retired["token"] != 1 || len(retired) != 1 {
+		t.Fatalf("retired %v as the requests ended, want token once", retired)
+	}
+	if n := h.timers.live(); n != 1 {
+		t.Fatalf("%d grace timers, want the connector's alone", n)
+	}
+	h.timers.advance(time.Minute)
+	if retired := h.retiredCounts(); retired["token"] != 1 || retired["a1"] != 1 {
+		t.Fatalf("retired %v after the grace, want each once", retired)
+	}
+}
+
+// TestShutdownRetiresGracedGrantAtOnce does not wait out the grace.
+func TestShutdownRetiresGracedGrantAtOnce(t *testing.T) {
+	h := newHarness(t)
+	h.grace = 10 * time.Second
+	h.start()
+	if err := h.admit(credA1).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if retired := h.retiredCounts(); len(retired) != 0 {
+		t.Fatalf("retired %v inside the grace", retired)
+	}
+	if err := h.a.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if retired := h.retiredCounts(); retired["a1"] != 1 || len(retired) != 1 {
+		t.Fatalf("shutdown retired %v, want a1 once", retired)
+	}
+	h.timers.advance(time.Hour)
+	if retired := h.retiredCounts(); retired["a1"] != 1 {
+		t.Fatalf("the stopped timer retired again: %v", retired)
+	}
+}
+
+// TestParallelStreamHoldsGrant keeps the grant while another request of the
+// connector holds its authorization: the replaced request ending schedules
+// nothing, and the grace starts only when the last one ends.
+func TestParallelStreamHoldsGrant(t *testing.T) {
+	h := newHarness(t)
+	h.grace = 10 * time.Second
+	h.start()
+	old := h.admit(credA1)
+	serve(old, nil)
+	cur := h.admit(credA1)
+	<-old.(*session).closed
+	h.a.ending.Wait()
+	h.timers.advance(time.Hour)
+	if retired := h.retiredCounts(); len(retired) != 0 {
+		t.Fatalf("retired %v while a request held the grant", retired)
+	}
+	if err := cur.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.timers.advance(9 * time.Second)
+	if retired := h.retiredCounts(); len(retired) != 0 {
+		t.Fatalf("retired %v inside the grace", retired)
+	}
+	h.timers.advance(time.Second)
+	if retired := h.retiredCounts(); retired["a1"] != 1 || len(retired) != 1 {
+		t.Fatalf("retired %v, want a1 once", retired)
+	}
+}
+
+// TestStaleGraceTimerRetiresNothing closes, reconnects and closes again,
+// then lets the first window run out. The reconnect must stop the first
+// timer, and a fire that beat the stop must find its timer replaced.
+func TestStaleGraceTimerRetiresNothing(t *testing.T) {
+	h := newHarness(t)
+	h.grace = 10 * time.Second
+	h.start()
+	if err := h.admit(credA1).Close(); err != nil {
+		t.Fatal(err)
+	}
+	stale := h.timers.callback(0)
+	h.timers.advance(4 * time.Second)
+	l := h.admit(credA1)
+	if n := h.timers.live(); n != 0 {
+		t.Fatalf("%d grace timers live while the reconnect is open, want 0", n)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if n := h.timers.live(); n != 1 {
+		t.Fatalf("%d grace timers live after the second close, want 1", n)
+	}
+	stale()
+	h.timers.advance(6 * time.Second)
+	if retired := h.retiredCounts(); len(retired) != 0 {
+		t.Fatalf("retired %v inside the second window", retired)
+	}
+	h.timers.advance(4 * time.Second)
+	if retired := h.retiredCounts(); retired["a1"] != 1 || len(retired) != 1 {
+		t.Fatalf("retired %v, want a1 once at the end of the second window", retired)
+	}
+}
+
+// TestFailedGraceRetireIsRetriedWithBackoff retries a failed retirement
+// after 1s, 2s, 4s, 8s and 8s, then gives up, and counts each failure.
+func TestFailedGraceRetireIsRetriedWithBackoff(t *testing.T) {
+	h := newHarness(t)
+	h.grace = 10 * time.Second
+	h.retireErr = errors.New("authority unavailable")
+	h.start()
+	if err := h.admit(credA1).Close(); err != nil {
+		t.Fatal(err)
+	}
+	before := testutil.ToFloat64(retireFailures)
+	h.timers.advance(10 * time.Second)
+	waits := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 8 * time.Second}
+	for i, wait := range waits {
+		if got := h.retiredCounts()["a1"]; got != i+1 {
+			t.Fatalf("after %d failures there were %d retirements", i+1, got)
+		}
+		h.timers.advance(wait - time.Nanosecond)
+		if got := h.retiredCounts()["a1"]; got != i+1 {
+			t.Fatalf("retried %v early, %d retirements", wait, got)
+		}
+		h.timers.advance(time.Nanosecond)
+	}
+	if got := h.retiredCounts()["a1"]; got != 6 {
+		t.Fatalf("%d retirements, want 6", got)
+	}
+	h.timers.advance(time.Hour)
+	if got := h.retiredCounts()["a1"]; got != 6 {
+		t.Fatalf("%d retirements after the retries ended, want 6", got)
+	}
+	if got := testutil.ToFloat64(retireFailures) - before; got != 6 {
+		t.Fatalf("retire failures rose by %v, want 6", got)
+	}
+}
+
+// TestFailedGraceRetireStopsWhenItSucceeds retires once the authority
+// answers, and not again.
+func TestFailedGraceRetireStopsWhenItSucceeds(t *testing.T) {
+	h := newHarness(t)
+	h.grace = 10 * time.Second
+	h.retireErr = errors.New("authority unavailable")
+	h.start()
+	if err := h.admit(credA1).Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.timers.advance(10 * time.Second)
+	h.mu.Lock()
+	h.retireErr = nil
+	h.mu.Unlock()
+	h.timers.advance(time.Second)
+	h.timers.advance(time.Hour)
+	if got := h.retiredCounts()["a1"]; got != 2 {
+		t.Fatalf("%d retirements, want 2", got)
+	}
+}
+
+// TestFailedGraceRetireYieldsToAReconnect does not retry a grant that a
+// request holds again.
+func TestFailedGraceRetireYieldsToAReconnect(t *testing.T) {
+	h := newHarness(t)
+	h.grace = 10 * time.Second
+	h.retireErr = errors.New("authority unavailable")
+	h.start()
+	if err := h.admit(credA1).Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.timers.advance(10 * time.Second)
+	l := h.admit(credA1)
+	defer func() { _ = l.Close() }()
+	h.timers.advance(time.Hour)
+	if got := h.retiredCounts()["a1"]; got != 1 {
+		t.Fatalf("%d retirements, want 1", got)
+	}
+}
+
+// failFirstRetire admits and closes credA1, lets the grace pass with the
+// authority failing, and runs during runs inside that first retirement.
+// It returns the timer count after it: the retry timer is index 1.
+func failFirstRetire(t *testing.T, during func(h *harness, g Grant)) *harness {
+	t.Helper()
+	h := newHarness(t)
+	h.grace = 10 * time.Second
+	h.retireErr = errors.New("authority unavailable")
+	h.start()
+	if err := h.admit(credA1).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if during != nil {
+		h.mu.Lock()
+		h.onRetire = func(g Grant) {
+			h.mu.Lock()
+			h.onRetire = nil
+			h.mu.Unlock()
+			during(h, g)
+		}
+		h.mu.Unlock()
+	}
+	h.timers.advance(10 * time.Second)
+	return h
+}
+
+// TestRetryCallbackAfterShutdownBeganSchedulesNothing runs a retry that
+// fires once shutdown began, and once the adapter is closing: neither
+// schedules another, since Shutdown's flush and report own the grant.
+func TestRetryCallbackAfterShutdownBeganSchedulesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		begin func(*harness)
+	}{
+		{"BeginShutdown", func(h *harness) { h.a.BeginShutdown() }},
+		{"closing", func(h *harness) {
+			h.a.mu.Lock()
+			h.a.closing = true
+			h.a.mu.Unlock()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := failFirstRetire(t, nil)
+			retry := h.timers.callback(1)
+			if n := h.timers.live(); n != 1 {
+				t.Fatalf("%d timers live after the failure, want the retry", n)
+			}
+			tc.begin(h)
+			retry()
+			if got := h.retiredCounts()["a1"]; got != 2 {
+				t.Fatalf("%d retirements, want 2", got)
+			}
+			if n := h.timers.live(); n != 1 {
+				t.Fatalf("%d timers live after the retry, want only the one that fired (1)", n)
+			}
+		})
+	}
+}
+
+// TestRetryCallbackWhileASessionHoldsTheGrantSchedulesNothing: a request
+// holds the grant when the failed retirement returns, so the retry stops.
+func TestRetryCallbackWhileASessionHoldsTheGrantSchedulesNothing(t *testing.T) {
+	h := failFirstRetire(t, func(h *harness, g Grant) {
+		h.a.mu.Lock()
+		h.a.sessions[1<<40] = &session{grant: g}
+		h.a.mu.Unlock()
+	})
+	if n := h.timers.live(); n != 0 {
+		t.Fatalf("%d timers live while a session holds the grant, want 0", n)
+	}
+	h.timers.advance(time.Hour)
+	if got := h.retiredCounts()["a1"]; got != 1 {
+		t.Fatalf("%d retirements, want 1", got)
+	}
+}
+
+// TestRetryYieldsToATimerOfTheSameAuthorization leaves the grant to the
+// timer that owns the connector.
+func TestRetryYieldsToATimerOfTheSameAuthorization(t *testing.T) {
+	h := failFirstRetire(t, func(h *harness, g Grant) {
+		h.a.mu.Lock()
+		h.a.graced[g.Connector] = &graceTimer{grant: g, stop: func() bool { return true }}
+		h.a.mu.Unlock()
+	})
+	if got := h.retiredCounts()["a1"]; got != 1 {
+		t.Fatalf("%d retirements, want 1: the owning timer retires the grant", got)
+	}
+	if n := h.timers.live(); n != 0 {
+		t.Fatalf("%d retry timers scheduled, want 0", n)
+	}
+}
+
+// TestRetryRetiresADroppedGrantOfAnotherAuthorization: a close on another
+// authorization takes the connector's timer while the first retirement is in
+// flight and fails. Nothing else would retire the first grant, so it is
+// retired again at once.
+func TestRetryRetiresADroppedGrantOfAnotherAuthorization(t *testing.T) {
+	h := failFirstRetire(t, func(h *harness, g Grant) {
+		other := g
+		other.Authorization = g.Authorization + "-next"
+		h.a.mu.Lock()
+		h.a.graced[g.Connector] = &graceTimer{grant: other, stop: func() bool { return true }}
+		h.a.mu.Unlock()
+	})
+	if got := h.retiredCounts()["a1"]; got != 2 {
+		t.Fatalf("%d retirements, want the failed one and one more", got)
+	}
+	if n := h.timers.live(); n != 0 {
+		t.Fatalf("%d retry timers scheduled, want 0", n)
+	}
 }

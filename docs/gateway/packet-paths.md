@@ -48,7 +48,10 @@ that converges this node's whole gateway engine:
    (issue #715). The `BGPAdvertisement` watch wakes the pass when the
    advertisements are deleted, and a `RequeueAfter` wakes the one that ends
    the delay. A restarted process remembers nothing, so it drops a rule
-   whose advertisements are already gone on its first pass.
+   whose advertisements are already gone on its first pass. With the Worker
+   socket set, the pass also hands the backends on this node to the Local
+   handoff (`syncLocalBackends`), which keeps their Worker claims and
+   `edge_local_table` rows ([Local handoff](architecture.md#local-handoff)).
 2. **Wire BGP.** Reconciles one `BGPAdvertisement` per loaded rule per
    non-empty VIP address family, name-qualified by node
    (`<rule>-<node>-<hash>-v4`/`-v6` — required, not cosmetic, since every
@@ -80,7 +83,10 @@ that converges this node's whole gateway engine:
    and is `Bound` for its current generation (`ipv4Bindings.unbound`), naming
    the others as unresolved. `-v4` is advertised only then (`ipv4Loaded`),
    and a closed gate deletes it before the other families are written
-   (`withdrawIPv4Advertisement`), so a failed `-v6` write never delays it.
+   (`withdrawFamilyAdvertisement`), so a failed `-v6` write never delays it.
+   A family the public path does not cover on this node is withdrawn the same
+   way, `-v6` included (D44, `PublicPathState`), and the rule's
+   `<node>/Advertised` message names it.
    While no backend is Bound, the VIP still loads over every eligible backend
    but stays unadvertised (`ipv4Unbound`), because `galactic-router` writes
    IPv4 bindings only while a gateway reports the VIP loaded; leaving it out
@@ -191,7 +197,9 @@ forward half, so it has exactly one branch, not two. Replies are
    UDP only). An IPv4 header is checked before anything is claimed: version
    4, a header of at least 20 bytes, a total length that covers it and fits
    the frame, and a whole TCP or UDP header inside that length; options are
-   skipped and carried unchanged. Not IP, unparseable, malformed, or not
+   skipped and carried unchanged. An ICMP error to a VIP address takes its
+   own path; see [ICMP errors about a reply](#icmp-errors-about-a-reply).
+   Not IP, unparseable, malformed, or not
    TCP/UDP — unclaimed: handed to
    the dispatcher's later slots, in practice the egress shard's, if the
    interface carries their role (see
@@ -230,7 +238,28 @@ forward half, so it has exactly one branch, not two. Replies are
    same backend. `affinity` occupies padding before `generation`, so it adds
    nothing to `vip_value`'s size, and a zero byte reads as `None`. See
    [configuration.md](../gateway/configuration.md#session-affinity).
-5. **Push** a fresh 40-byte outer IPv6 header addressed to the chosen
+5. **Local backend.** Look the selected backend's uSID up in
+   `edge_local_table`, after the shared selection, so every gateway node
+   still picks the same backend. Only a backend on this node has a row, and
+   only while the gateway runs with Galactic Worker
+   ([Local handoff](architecture.md#local-handoff)).
+   - A row with a TAP ifindex: write GLM2 metadata (magic, the TAP's
+     ifindex and the backend uSID, `localprog/local_meta.h`) with
+     `bpf_xdp_adjust_meta` and return `XDP_PASS`, counted in
+     `local_handoffs` (`galactic_edge_local_handoffs_total`). The verdict is
+     final: no later dispatcher slot, the NAT slot included, sees the packet.
+     Worker's `local_rx`, at tc ingress of the receiving device, checks that
+     the uSID names this node and the TAP's VRF (`rx_sid_mismatch`
+     otherwise), translates the VIP to the backend with the `vip_xlat_table`
+     ingress row for the uSID's slot (`rx_no_binding` without one; an IPv4
+     VIP through `vip_siit_ingress`), decides the TAP's PublicService policy,
+     sets the decided mark and redirects to the TAP. If the kernel refuses
+     room for the metadata, the packet is dropped as `adjust_meta_failed`.
+   - A row whose TAP is `0`, a handoff Worker does not report ready: drop,
+     counted as `local_unavailable`. A Local backend is never encapsulated
+     instead.
+   - No row: step 6.
+6. **Push** a fresh 40-byte outer IPv6 header addressed to the chosen
    backend's own worker-node SRv6 uSID (`vip_table`'s per-backend field,
    resolved by the Go control plane the same way any other cross-node SRv6
    destination is — see [uSID resolution](architecture.md#backend-identity)
@@ -268,7 +297,9 @@ forward half, so it has exactly one branch, not two. Replies are
    reports `status.localDelivery` on its `NetworkGateway` while its encapsulation
    source is its node's locator address and `usid_ingress` is attached to its
    public interface (every member, for a bond), and core serves Edge listener
-   backends on its node only while it reports that and is `Ready`.
+   backends on its node only while it reports that and is `Ready`. Its tag
+   handling on a tagged public interface is unqualified; see the
+   [transport contract](../designs/vlan-transport/contract.md#3-same-node-gateway-delivery).
 
    The inner packet travels completely unmodified, which is DSR's entire
    premise: no address or port rewriting and no checksum touch anywhere.
@@ -285,6 +316,52 @@ validating either field) but would have caused any version- or
 length-validating intermediate hop or receiver to reject every packet this
 datapath ever pushed — found via live-kernel investigation, not
 `BPF_PROG_TEST_RUN`, and covered by regression tests in `edgedsr_test.go`.
+
+### ICMP errors about a reply
+
+A backend replies from the VIP, so an error a router sends about that reply,
+such as a Packet Too Big from a link narrower than the client's, is addressed
+to the VIP and arrives at a gateway. `edge_lb` sends it to the backend that
+owns the flow instead of the gateway node's kernel, which has no socket for
+it.
+
+It claims ICMPv6 Destination Unreachable, Packet Too Big and Time Exceeded,
+and ICMPv4 Destination Unreachable (any code, Fragmentation Needed included)
+and Time Exceeded that is not itself fragmented, when the destination is in
+`vip_addr_table`. Other ICMP, and errors to any other address, are unclaimed.
+
+1. **Read the quote.** The error carries no ports, so the flow comes from the
+   reply it quotes: an IPv6 header, or IPv4 with or without options, then TCP
+   or UDP. The quoted source must be the VIP. Its source port names the
+   listener, and its destination address and port are the client's.
+2. **Match** the listener in `vip_table` by protocol, quoted source port and
+   VIP, port ranges included. A quote too short to hold the ports is dropped
+   as `icmp_error_truncated`. One that is not TCP or UDP, isn't from the VIP,
+   or matches no listener is dropped as `icmp_error_no_listener`.
+3. **Rate limit.** The error spends a token from its own per-CPU bucket,
+   `icmp_fwd_rate_bucket`, at the same rate and burst as the errors the
+   gateway sends, so a flood of forged errors cannot starve those. A refusal
+   counts as `icmp_rate_limited`.
+   A forwarded error counts in the listener's `vip_stats_table` row.
+4. **Pick the backend** by hashing the client's address and port the way a
+   request is hashed, so the error reaches the backend the flow's requests
+   reach, statelessly and from any gateway node.
+5. **Push** the outer header and forward the error unmodified, as for a
+   request. An error the fabric refuses for size is dropped, and no error is
+   sent about it.
+
+The backend's node translates the error to the backend with the VIP's
+ingress row, found through the quote's protocol and source port, so the
+backend's stack matches it to its socket. For an IPv6 VIP, the error's
+destination and the quote's source become the backend's address and the
+quoted source port the backend's port. For an IPv4 VIP, the error becomes
+ICMPv6 as RFC 7915 section 4.2 specifies, from the router's `64:ff9b::`
+address: Fragmentation Needed becomes Packet Too Big with 20 more bytes of
+MTU, and the quote the backend's IPv6 reply to the client's `64:ff9b::`
+address. An error that matches no row, or that RFC 7915 does not translate,
+is delivered unchanged. The backend's interface traffic policy judges the
+translated error, so a default-deny ingress policy must allow ICMPv6 type 2
+for path MTU discovery to work, for an IPv4 VIP too.
 
 ### Sharing the XDP hook (`xdpdispatch`)
 
@@ -362,8 +439,28 @@ also covers the ICMP errors a port-keyed match would miss; decrements the
 hop limit or TTL, the kernel no longer being there to do it, updating an
 IPv4 header checksum incrementally (RFC 1624); resolves the next hop through
 the same `bpf_fib_lookup`, `AF_INET` for an IPv4 reply; and leaves over the
-interface that lookup selected. An IPv4 reply's header is validated as
-`edge_lb` validates it before it is claimed. It is as stateless as the forward path and has no
+interface that lookup selected. A reply whose next hop has no neighbor
+entry goes to the kernel unmodified with `XDP_PASS`, as `edge_lb`'s
+fallback does, and is counted in `neigh_fallbacks`
+(`galactic_edge_neigh_fallbacks_total`), not as a drop.
+
+The kernel's own forwarding would take that reply through netfilter, where
+connection tracking judges a TCP SYN-ACK, FIN or RST `INVALID` and the
+`KUBE-FORWARD` drop discards it before it reaches the neighbor layer: the
+reply is lost and starts no resolution, so every later one falls back and is
+dropped too. A second program, `edge_return_neigh`, runs on the TCX ingress
+hook of the same interfaces, ahead of netfilter, and takes the reply first. It
+repeats the route lookup, decrements the hop limit or TTL and sends the reply
+with `bpf_redirect_neigh`: the neighbor layer queues it while it solicits the
+next hop, a tagged public side's VLAN netdevice tags it, and later replies
+stay in XDP. It leaves everything else to the kernel, including a reply
+whose hop limit or TTL would expire and one the route refuses for size.
+galactic-gateway attaches it next to `edge_return` in both attach modes,
+unpinned, so it comes off when the process exits. Where the attach fails,
+as on a kernel without TCX (before 6.6), the gateway logs a warning and the
+reply takes the kernel's forwarding path. An IPv4
+reply's header is validated as `edge_lb` validates it before it is
+claimed. It is as stateless as the forward path and has no
 relationship to the forward half's backend choice, so a site whose two edge
 nodes take the request and the reply respectively still works — both hold
 the same `vip_addr_table` rows.
@@ -372,8 +469,8 @@ The reply reaches this node already addressed from the VIP. The backend's own
 node rewrites its source from the backend's address to the VIP in
 `usid_egress`, translating an IPv4 VIP's IPv6 reply back to IPv4 from the VIP
 to the client, and sends it unencapsulated
-to its fabric uplink neighbor, bypassing the tenant VRF's egress routes, so no
-egress shard ever sees or translates it (see
+to one of its fabric uplink neighbors, bypassing the tenant VRF's egress
+routes, so no egress shard ever sees or translates it (see
 [ARCHITECTURE-CNI.md](../cni/architecture.md#key-design-decisions)). An IPv4 VIP's
 address is in `vip_addr_table` only on a node that loads IPv4 VIPs, so only
 such a node forwards its replies.
@@ -387,24 +484,46 @@ then forwards it by its VIP source like any reply (see the
 
 Whether a reply crosses an edge node at all depends on the site:
 
-| Topology             | Compute node's first uplink neighbor           | Reply path                                             |
+| Topology             | Compute node's uplink routers                  | Reply path                                             |
 |----------------------|------------------------------------------------|--------------------------------------------------------|
-| containerlab         | A site edge node (compute links only to edges) | The edge node's `edge_return` forwards it              |
-| Provider-routed site | The hosting provider's ToR/VRRP gateway        | Leaves for the provider's gateway, not through an edge |
+| containerlab         | Site edge nodes (compute links only to edges)  | The edge node's `edge_return` forwards it              |
+| Provider-routed site | The hosting provider's ToR/VRRP gateways       | Leaves for the provider's gateway, not through an edge |
 
-`usid_egress` rewrites the MACs and `bpf_redirect`s with no FIB lookup, so the
-reply goes to whichever neighbor `srv6.ResolvePublicUplink` resolved first on
-the first interface from `attach.ResolveInterfaces`, which lists default-route
-interfaces first. On a provider-routed site the reply leaves the node as
+`usid_egress` rewrites the MACs and `bpf_redirect`s with no FIB lookup, to one
+of the live `public_uplink_table` rows `srv6.ResolvePublicUplinks` resolved,
+one per interface from `attach.ResolveInterfaces`, or only the public side's
+when `GALACTIC_CNI_EBPF_PUBLIC_INTERFACE` names one. It picks the row per flow:
+the kernel's flow hash selects one of `public_uplink_slot_table`'s 64 slots,
+which `galactic-cni` assigns to the live rows by rendezvous hashing. A flow
+keeps one uplink, and replies spread across all live ones.
+
+An interface whose router is its IPv6 default gateway outranks one whose router
+is only its sole neighbor: while any default-route interface resolves, the
+others get down rows, since on a private segment found through BGP-learned
+routes the sole neighbor is another node, not a router. On a provider-routed
+site the reply leaves the node as
 ordinary routed traffic with the VIP as its source, so the site depends on the
 provider accepting VIP-sourced packets from compute ports and routing the
 replies to the client.
 
-Where the first uplink is the provider's gateway, the reply path needs no edge
-state. `edge_return` and `vip_addr_table` apply only if the resolved uplink is
-an edge. If that interface loses its neighbor and another listed interface
-has one, `ResolvePublicUplink` falls back to it; if none does, the row keeps
-its last value. Both edges still need IPv4 VIPs on for the forward path.
+Where the uplinks are the provider's gateways, the reply path needs no edge
+state. `edge_return` and `vip_addr_table` apply only to the flows of a row
+whose router is an edge. A row whose interface loses carrier or its router goes
+down, and only its flows move. When no default-route interface resolves, the
+sole-neighbor interfaces take over. If no interface resolves at all, the rows
+keep their last values. Both edges still need IPv4 VIPs on for the forward path.
+
+A backend on a gateway node that Worker's Local handoff serves replies the
+same way (D43). Its guest replies from its own address, and `usid_egress` on
+the TAP takes the reply through its VIP branch: the egress `vip_xlat_table`
+row restores the VIP and port, an IPv4 VIP's reply is translated back to
+IPv4, a SYN-ACK's MSS is clamped, and the reply is redirected out of
+`public_uplink_table`'s link before any `egress_route_table` lookup. There is
+no default pass-through and no Local branch in `usid_egress`, so the egress
+NAT never sees the reply. The reply leaves through `public_uplink_table`'s
+link, not necessarily the device the request arrived on. A node with no
+`public_uplink_table` row withdraws its VIP families instead
+([Health and failures](architecture.md#health-and-failures)).
 
 Attached only to `GALACTIC_GATEWAY_INTERNAL_INTERFACES`, never the public
 uplink: on the uplink an external client could source a packet from a VIP

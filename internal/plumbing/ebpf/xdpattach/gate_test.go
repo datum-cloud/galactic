@@ -6,6 +6,7 @@ package xdpattach
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -255,5 +256,39 @@ func TestAttachSequentially_AttachesNothingWhenSupportIsMissing(t *testing.T) {
 	}
 	if len(attached) != 0 {
 		t.Errorf("attached %v, want nothing -- the check runs before any link is touched", attached)
+	}
+}
+
+// vlanUplink is a VLAN netdevice for the support check below.
+const vlanUplink = "bond0.101"
+
+// A VLAN netdevice always attaches in generic mode, so a native host's support
+// check skips it, while the other interfaces are still checked.
+func TestCheckModeSupport_SkipsVLANNetdevices(t *testing.T) {
+	restoreGateVars(t)
+	linkByNameFn = func(name string) (netlink.Link, error) {
+		if name == vlanUplink {
+			return &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Name: name}, VlanId: 101}, nil
+		}
+		return &netlink.Device{LinkAttrs: netlink.LinkAttrs{Name: name}}, nil
+	}
+	var checked []string
+	edgepreflight.InterfaceXDPFn = func(name string) (bool, error) {
+		checked = append(checked, name)
+		return name != testUplink1, nil
+	}
+
+	if err := checkModeSupport([]string{vlanUplink, "eth0"}, xdpmode.Native); err != nil {
+		t.Fatalf("checkModeSupport: %v", err)
+	}
+	if fmt.Sprint(checked) != "[eth0]" {
+		t.Errorf("checked %v, want only eth0", checked)
+	}
+	if err := checkModeSupport([]string{vlanUplink, testUplink1}, xdpmode.Native); err == nil {
+		t.Error("checkModeSupport passed eth1, which lacks native XDP")
+	}
+	checked = nil
+	if err := checkModeSupport([]string{vlanUplink, testUplink1}, xdpmode.Generic); err != nil || checked != nil {
+		t.Errorf("generic host: err %v, checked %v; want no check", err, checked)
 	}
 }

@@ -1,0 +1,6 @@
+# The default stack's EdgeProvider registration. It is cluster-scoped and
+# so sits apart from ../stack: Kustomize does not know the kind and would
+# give it the stack's namespace. A second stack patches its name and
+# spec.serviceAccounts (tests/manifests/masque/second-stack).
+resources:
+  - edgeprovider.yaml

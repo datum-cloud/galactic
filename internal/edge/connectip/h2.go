@@ -15,7 +15,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	connectip "github.com/quic-go/connect-ip-go"
@@ -25,12 +24,9 @@ import (
 )
 
 const (
-	// h2IdleTimeout closes an HTTP/2 connection with no open request.
-	h2IdleTimeout = 30 * time.Second
-	// h2PingTimeout bounds a silent HTTP/2 connection: the server pings it
-	// after this long without a frame and closes it if no answer comes in
-	// the same time.
-	h2PingTimeout = 15 * time.Second
+	// h2CloseTimeout bounds how long Close waits for a write in progress
+	// to finish before it resets the stream to unblock the write.
+	h2CloseTimeout = 250 * time.Millisecond
 
 	capsuleProtocolHeader = "Capsule-Protocol"
 	protocolPseudoHeader  = ":protocol"
@@ -116,11 +112,21 @@ func (s *Server) countTCP(c net.Conn) (net.Conn, bool) {
 	return nil, false
 }
 
-// countedConn runs done once, when it is first closed.
+// countedConn runs done once, when it is first closed, and records when its
+// client was last heard from.
 type countedConn struct {
 	net.Conn
-	once sync.Once
-	done func()
+	once  sync.Once
+	done  func()
+	heard lastHeard
+}
+
+func (c *countedConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 {
+		c.heard.mark()
+	}
+	return n, err
 }
 
 func (c *countedConn) Close() error {
@@ -192,6 +198,7 @@ func (h *h2Request) accept(w http.ResponseWriter) (tunnel, error) {
 		cr:       newCapsuleReader(h.r.Body),
 		addrReqs: make(chan []assignment, 1),
 		closed:   make(chan struct{}),
+		aborting: make(chan struct{}),
 	}, nil
 }
 
@@ -218,10 +225,22 @@ type h2Tunnel struct {
 	closed    chan struct{}
 	closeOnce sync.Once
 	closeErr  error
-	// writing is set while a write is in progress, so Close sets a write
-	// deadline only to unblock one. A deadline that passes resets the
-	// stream, which would discard a SESSION_END written before Close.
-	writing atomic.Bool
+	aborting  chan struct{}
+	abortOnce sync.Once
+
+	// stateMu guards writing and writeDone, and orders a write's start
+	// against closing closed. A write deadline that passes resets the
+	// stream, so Close sets one only to unblock a write that does not
+	// finish by itself.
+	stateMu sync.Mutex
+	// writing is set from a write's start until it returns.
+	writing bool
+	// writeDone is closed when the write in progress returns, for a Close
+	// waiting on it.
+	writeDone chan struct{}
+	// reset is set once Close has reset the stream, so a write ending
+	// after it leaves the past deadline in place.
+	reset bool
 }
 
 // ReadPacket returns the next IP packet the client sends in context 0. It
@@ -365,51 +384,108 @@ func (t *h2Tunnel) sendSessionEnd(reason EndReason) error {
 }
 
 // writeLocked writes b within timeout, or untimed when timeout is 0. Packet
-// writes are untimed because proxySession's watchdog bounds them. A write
-// marks itself in progress before checking for Close, so Close's own
-// deadline wins over a write in progress. HTTP/2 resets a stream whose
-// write deadline passes even with no write pending, so a completed timed
-// write clears it.
-func (t *h2Tunnel) writeLocked(b []byte, timeout time.Duration) error {
-	timed := timeout > 0
-	if timed {
-		_ = t.rc.SetWriteDeadline(time.Now().Add(timeout))
-	}
-	t.writing.Store(true)
-	defer t.writing.Store(false)
-	select {
-	case <-t.closed:
+// writes are untimed because proxySession's watchdog bounds them. It
+// returns net.ErrClosed once Close has started.
+func (t *h2Tunnel) writeLocked(b []byte, timeout time.Duration) (err error) {
+	if !t.startWrite(timeout) {
 		return net.ErrClosed
-	default:
 	}
-	_, err := t.w.Write(b)
+	defer func() { t.endWrite(timeout > 0 && err == nil) }()
+	_, err = t.w.Write(b)
 	if err == nil {
 		err = t.rc.Flush()
 	}
-	if err != nil {
-		return err
-	}
-	if timed {
-		_ = t.rc.SetWriteDeadline(time.Time{})
-	}
-	return nil
+	return err
 }
 
-func (t *h2Tunnel) abort() { _ = t.Close() }
+// startWrite marks a write in progress and, when timeout is set, gives it
+// that write deadline. It returns false once Close has started. Every
+// deadline change is made under stateMu, so Close's reset and a write's
+// own deadline never overwrite each other.
+func (t *h2Tunnel) startWrite(timeout time.Duration) bool {
+	t.stateMu.Lock()
+	defer t.stateMu.Unlock()
+	select {
+	case <-t.closed:
+		return false
+	default:
+	}
+	t.writing = true
+	if timeout > 0 {
+		_ = t.rc.SetWriteDeadline(time.Now().Add(timeout))
+	}
+	return true
+}
+
+// endWrite marks the write in progress as returned, and wakes a Close
+// waiting on it. clearDeadline clears a completed timed write's deadline,
+// since HTTP/2 resets a stream whose write deadline passes even with no
+// write pending, unless Close has already reset the stream.
+func (t *h2Tunnel) endWrite(clearDeadline bool) {
+	t.stateMu.Lock()
+	defer t.stateMu.Unlock()
+	if clearDeadline && !t.reset {
+		_ = t.rc.SetWriteDeadline(time.Time{})
+	}
+	t.writing = false
+	if t.writeDone != nil {
+		close(t.writeDone)
+		t.writeDone = nil
+	}
+}
+
+// abort stops every read and write on the stream, and resets the stream at
+// once when a write is in progress.
+func (t *h2Tunnel) abort() {
+	t.abortOnce.Do(func() { close(t.aborting) })
+	_ = t.close(0)
+}
 
 // pathLost is nil: TCP carries a capsule of any size or fails visibly.
 func (*h2Tunnel) pathLost() <-chan struct{} { return nil }
 
-// Close stops every read and write on the stream. The handler's return
-// then ends the stream, cleanly unless a write was in progress.
-func (t *h2Tunnel) Close() error {
+// Close stops every read and write on the stream. A write in progress has
+// h2CloseTimeout to finish before Close resets the stream to unblock it.
+// The handler's return then ends the stream, cleanly unless Close reset
+// it.
+func (t *h2Tunnel) Close() error { return t.close(h2CloseTimeout) }
+
+// close closes closed, so no write starts after it, and closes the request
+// body. A write in progress that does not return within wait, or at once
+// when wait is 0, is unblocked by resetting the stream. It returns the
+// body's close error.
+func (t *h2Tunnel) close(wait time.Duration) error {
 	t.closeOnce.Do(func() {
+		t.stateMu.Lock()
 		close(t.closed)
-		// A write that starts after this sees closed and returns.
-		if t.writing.Load() {
-			_ = t.rc.SetWriteDeadline(time.Now())
+		var done chan struct{}
+		if t.writing {
+			done = make(chan struct{})
+			t.writeDone = done
 		}
+		t.stateMu.Unlock()
 		t.closeErr = t.body.Close()
+		if done == nil {
+			return
+		}
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			defer timer.Stop()
+			select {
+			case <-done:
+				return
+			case <-timer.C:
+			case <-t.aborting:
+			}
+		}
+		// The write may have returned since the wait ended; resetting the
+		// stream then would discard what it wrote.
+		t.stateMu.Lock()
+		defer t.stateMu.Unlock()
+		if t.writing {
+			_ = t.rc.SetWriteDeadline(time.Now())
+			t.reset = true
+		}
 	})
 	return t.closeErr
 }

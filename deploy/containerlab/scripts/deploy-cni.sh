@@ -18,10 +18,7 @@ source "${SCRIPT_DIR}/lib.sh"
 # root) rather than duplicated in the repo.
 GALACTIC_CNI_DIR=$(cd "${SCRIPT_DIR}/../../../config/galactic-cni" && pwd)
 
-CILIUM_VERSION="v0.18.8"
-# The Cilium release to install. The CLI's default, v1.18.2, exits on Linux 7.3.
-CILIUM_RELEASE="v1.20.4"
-MULTUS_VERSION="v4.2.3"
+source "${SCRIPT_DIR}/image-versions.sh"
 
 # Must match the podSubnet in node_files/{dfw,sjc,iad}/config.yaml.
 CILIUM_POD_CIDR_V6="fd00:100::/48"
@@ -30,7 +27,8 @@ CILIUM_POD_CIDR_V6_MASK_SIZE=64
 ARCH=amd64
 if [ "$(uname -m)" = "aarch64" ]; then ARCH=arm64; fi
 
-for site in dfw sjc iad; do
+deploy_site() {
+  local site=$1
   node=$(control_plane "${site}")
   echo "Installing galactic-cni on ${site}..."
 
@@ -60,6 +58,11 @@ for site in dfw sjc iad; do
   # node silently kept serving the old config instead of applying the fix
   # above. `set -e` inside the inner script plus install-or-upgrade makes
   # reruns actually idempotent.
+  # devices pins Cilium to eth0 and the bonds, as production deployments pin
+  # it to their uplinks. Auto-detected, it also adopts any interface with a
+  # global address, such as a galactic-tap host TAP, and its tcx attach then
+  # deletes galactic's legacy tc filters there (docs/handoffs.md). eth+ would
+  # match the bond members too, whose usid_ingress filters it would delete.
   # k8sServiceHost/k8sServicePort point the agent at the API server directly.
   # Without them it uses the kubernetes Service, which Cilium itself
   # load-balances, so an API server restart can leave the site unable to
@@ -79,6 +82,7 @@ for site in dfw sjc iad; do
       --set ipam.operator.clusterPoolIPv6MaskSize=${CILIUM_POD_CIDR_V6_MASK_SIZE} \
       --set cni.exclusive=false \
       --set kubeProxyReplacement=true \
+      --set devices='eth0 bond+' \
       --set k8sServiceHost=${node} \
       --set k8sServicePort=6443 \
       --set tunnelProtocol=vxlan \
@@ -115,6 +119,7 @@ for site in dfw sjc iad; do
 
   apply_k "${node}" "/galactic/resources/galactic-cni/${site}/"
   docker exec "${node}" kubectl -n galactic-system rollout status daemonset galactic-cni
-done
+}
+parallel_sites deploy_site dfw sjc iad
 
 echo "Done."

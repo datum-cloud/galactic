@@ -38,6 +38,7 @@ func addKnownTypes(s *runtime.Scheme) error {
 	s.AddKnownTypes(GroupVersion,
 		&MASQUEEndpoint{}, &MASQUEEndpointList{},
 		&MASQUEAuthorizedKey{}, &MASQUEAuthorizedKeyList{},
+		&NetworkWorkloadIdentity{}, &NetworkWorkloadIdentityList{},
 		&TrafficPolicy{}, &TrafficPolicyList{},
 		&TrafficPolicyBinding{}, &TrafficPolicyBindingList{},
 		&EdgeProvider{}, &EdgeProviderList{},

@@ -604,3 +604,312 @@ func requireRoot(t *testing.T) {
 		t.Skip("skipping: requires root (CAP_SYS_ADMIN)")
 	}
 }
+
+// Sessions as `show bgp neighbors json` reports them after bgpd established
+// them before zebra had sent it the transit-facing interface: the IPv6 and
+// IPv4 sessions to the directly connected transit are bound to no interface,
+// with zero next hops. A session to a second, bound transit, a multihop
+// session to a loopback, and an interface-named session are alongside.
+const unboundNeighborsJSON = `{
+  "2001:db8:1:11::1": {
+    "bgpState": "Established",
+    "hostLocal": "2001:db8:1:11::2",
+    "nexthop": "0.0.0.0",
+    "nexthopGlobal": "2001:db8:1:11::2",
+    "nexthopLocal": "::",
+    "bgpConnection": "nonSharedNetwork"
+  },
+  "192.0.2.1": {
+    "bgpState": "Established",
+    "hostLocal": "192.0.2.2",
+    "nexthop": "0.0.0.0",
+    "nexthopGlobal": "::",
+    "nexthopLocal": "::",
+    "bgpConnection": "nonSharedNetwork"
+  },
+  "2001:db8:1:12::1": {
+    "bgpState": "Established",
+    "hostLocal": "2001:db8:1:12::2",
+    "nexthop": "198.51.100.2",
+    "nexthopGlobal": "2001:db8:1:12::2",
+    "nexthopLocal": "fe80::2",
+    "bgpConnection": "sharedNetwork"
+  },
+  "2001:db8:ffff::9": {
+    "bgpState": "Established",
+    "hostLocal": "2001:db8:ffff::7",
+    "nexthop": "0.0.0.0",
+    "nexthopGlobal": "2001:db8:ffff::7",
+    "nexthopLocal": "::",
+    "bgpConnection": "nonSharedNetwork"
+  },
+  "eth2": {
+    "bgpState": "Established",
+    "hostLocal": "fe80::2",
+    "nexthop": "198.51.100.2",
+    "nexthopGlobal": "fe80::2",
+    "nexthopLocal": "fe80::2",
+    "bgpConnection": "sharedNetwork"
+  }
+}`
+
+const (
+	unboundV6Peer = "2001:db8:1:11::1"
+	unboundV4Peer = "192.0.2.1"
+	boundV6Peer   = "2001:db8:1:12::1"
+)
+
+// Connected routes for the transit-facing links in unboundNeighborsJSON, and
+// the loopback. The multihop peer 2001:db8:ffff::9 is on none of them.
+const (
+	transitConnectedV6JSON = `{
+  "2001:db8:1:11::/64": [{"protocol": "connected", "selected": true, "installed": true}],
+  "2001:db8:1:12::/64": [{"protocol": "connected", "selected": true, "installed": true}],
+  "2001:db8:ffff::7/128": [{"protocol": "connected", "selected": true, "installed": true}]
+}`
+	transitConnectedV4JSON = `{
+  "192.0.2.0/24": [{"protocol": "connected", "selected": true, "installed": true}],
+  "198.51.100.0/24": [{"protocol": "connected", "selected": true, "installed": true}]
+}`
+)
+
+func unboundBGP() *fakeBGP {
+	return &fakeBGP{
+		neighbors: unboundNeighborsJSON,
+		routes:    "{}",
+		connected: map[string]string{afiIPv4: transitConnectedV4JSON, afiIPv6: transitConnectedV6JSON},
+	}
+}
+
+func TestNextHopGuardResetsUnboundSessions(t *testing.T) {
+	bgp := unboundBGP()
+	g, rec, _ := newTestGuard(bgp)
+
+	if err := g.Check(context.Background()); err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+
+	got := slices.Clone(bgp.resets)
+	slices.Sort(got)
+	want := []string{unboundV4Peer, unboundV6Peer}
+	if !slices.Equal(got, want) {
+		t.Fatalf("resets = %v, want %v", got, want)
+	}
+	for range want {
+		select {
+		case e := <-rec.Events:
+			if !strings.Contains(e, ReasonUnboundSessionReset) {
+				t.Errorf("event = %q, want %s", e, ReasonUnboundSessionReset)
+			}
+		default:
+			t.Error("missing event")
+		}
+	}
+	for peer, v := range map[string]float64{unboundV6Peer: 1, unboundV4Peer: 1, boundV6Peer: 0} {
+		if got := testutil.ToFloat64(g.Metrics.unbound.WithLabelValues(peer)); got != v {
+			t.Errorf("unbound{%s} = %v, want %v", peer, got, v)
+		}
+	}
+	// The multihop and interface-named sessions are not reported.
+	if got := testutil.CollectAndCount(g.Metrics.unbound); got != 3 {
+		t.Errorf("unbound series = %d, want 3", got)
+	}
+	for _, peer := range want {
+		if got := testutil.ToFloat64(g.Metrics.unboundResets.WithLabelValues(peer)); got != 1 {
+			t.Errorf("unbound_resets{%s} = %v, want 1", peer, got)
+		}
+	}
+	// An unbound session is not a mapped one.
+	if got := testutil.CollectAndCount(g.Metrics.resets); got != 0 {
+		t.Errorf("mapped reset series = %d, want 0", got)
+	}
+}
+
+func TestNextHopGuardUnboundSessionCases(t *testing.T) {
+	tests := []struct {
+		name       string
+		edit       func(b *fakeBGP, g *NextHopGuard)
+		wantResets []string
+	}{
+		{
+			name: "detect only resets nothing",
+			edit: func(_ *fakeBGP, g *NextHopGuard) { g.DetectOnly = true },
+		},
+		{
+			name: "zebra has no connected route to the peer yet",
+			edit: func(b *fakeBGP, _ *NextHopGuard) {
+				b.connected = map[string]string{afiIPv4: "{}", afiIPv6: "{}"}
+			},
+		},
+		{
+			name: "unreadable connected routes skip only that family",
+			edit: func(b *fakeBGP, _ *NextHopGuard) {
+				b.connectedErr = map[string]error{afiIPv4: errors.New("zebra is not running")}
+			},
+			wantResets: []string{unboundV6Peer},
+		},
+		{
+			name: "a session not yet established is left alone",
+			edit: func(b *fakeBGP, _ *NextHopGuard) {
+				b.neighbors = strings.ReplaceAll(b.neighbors, `"bgpState": "Established"`, `"bgpState": "OpenConfirm"`)
+			},
+		},
+		{
+			name: "bound sessions are left alone",
+			edit: func(b *fakeBGP, _ *NextHopGuard) {
+				b.neighbors = strings.ReplaceAll(b.neighbors, nonSharedNetwork, sharedNetwork)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bgp := unboundBGP()
+			g, _, _ := newTestGuard(bgp)
+			tt.edit(bgp, g)
+
+			_ = g.Check(context.Background())
+
+			got := slices.Clone(bgp.resets)
+			slices.Sort(got)
+			if !slices.Equal(got, tt.wantResets) {
+				t.Errorf("resets = %v, want %v", got, tt.wantResets)
+			}
+		})
+	}
+}
+
+func TestNextHopGuardBacksOffUnboundResets(t *testing.T) {
+	bgp := unboundBGP()
+	// Only the IPv6 session is unbound.
+	bgp.neighbors = strings.Replace(bgp.neighbors, `"nexthopGlobal": "::",
+    "nexthopLocal": "::",
+    "bgpConnection": "nonSharedNetwork"`, `"nexthopGlobal": "::",
+    "nexthopLocal": "::",
+    "bgpConnection": "sharedNetwork"`, 1)
+	g, _, now := newTestGuard(bgp)
+	g.ResetBackoff = 10 * time.Minute
+	ctx := context.Background()
+
+	for _, step := range []struct {
+		advance time.Duration
+		want    int
+	}{{0, 1}, {time.Minute, 1}, {10 * time.Minute, 2}} {
+		*now = now.Add(step.advance)
+		if err := g.Check(ctx); err != nil {
+			t.Fatalf("Check: %v", err)
+		}
+		if len(bgp.resets) != step.want {
+			t.Fatalf("after %v: resets = %v, want %d", step.advance, bgp.resets, step.want)
+		}
+	}
+}
+
+// TestNextHopGuardKeepsUnboundGaugeOnReadError checks that a pass unable to
+// read one family's connected routes keeps that family's unbound series, so a
+// transient read error does not restart the alert's wait.
+func TestNextHopGuardKeepsUnboundGaugeOnReadError(t *testing.T) {
+	bgp := unboundBGP()
+	g, _, _ := newTestGuard(bgp)
+	ctx := context.Background()
+	if err := g.Check(ctx); err != nil {
+		t.Fatalf("Check: %v", err)
+	}
+
+	bgp.connectedErr = map[string]error{afiIPv4: errors.New("zebra is not running")}
+	if err := g.Check(ctx); err == nil {
+		t.Fatal("Check: want the ipv4 read error, got nil")
+	}
+	for _, peer := range []string{unboundV4Peer, unboundV6Peer} {
+		if got := testutil.ToFloat64(g.Metrics.unbound.WithLabelValues(peer)); got != 1 {
+			t.Errorf("unbound{%s} = %v after a partial read, want 1 kept", peer, got)
+		}
+	}
+}
+
+// signalingBGP reports each reset on resets, for a guard running in another
+// goroutine.
+type signalingBGP struct {
+	*fakeBGP
+	resets chan string
+}
+
+func (s *signalingBGP) ResetNeighbor(_ context.Context, neighbor string) error {
+	s.resets <- neighbor
+	return nil
+}
+
+// TestNextHopGuardRunResetsOnFirstCheck covers a fabric-router restart: the
+// guard starts while a session is already unbound and resets it on its first
+// check, not one interval later.
+func TestNextHopGuardRunResetsOnFirstCheck(t *testing.T) {
+	bgp := &signalingBGP{fakeBGP: unboundBGP(), resets: make(chan string, 4)}
+	g, _, _ := newTestGuard(bgp.fakeBGP)
+	g.BGP = bgp
+	g.Interval = time.Hour
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		g.Run(ctx)
+	}()
+
+	var got []string
+	timeout := time.After(10 * time.Second)
+	for len(got) < 2 {
+		select {
+		case peer := <-bgp.resets:
+			got = append(got, peer)
+		case <-timeout:
+			t.Fatalf("resets on the first check = %v, want both unbound sessions", got)
+		}
+	}
+	cancel()
+	<-done
+
+	slices.Sort(got)
+	if want := []string{unboundV4Peer, unboundV6Peer}; !slices.Equal(got, want) {
+		t.Errorf("resets = %v, want %v", got, want)
+	}
+}
+
+// TestExecFRRResetNeighbor checks the command ResetNeighbor hands vtysh, with
+// a stand-in vtysh that records its arguments.
+func TestExecFRRResetNeighbor(t *testing.T) {
+	dir := t.TempDir()
+	argsFile := dir + "/args"
+	vtysh := dir + "/vtysh"
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsFile + "\n"
+	if err := os.WriteFile(vtysh, []byte(script), 0o700); err != nil {
+		t.Fatalf("write stand-in vtysh: %v", err)
+	}
+	e := ExecFRR{Vtysh: vtysh}
+
+	for neighbor, want := range map[string]string{
+		unboundV4Peer: "-c\nclear bgp ipv4 " + unboundV4Peer + "\n",
+		unboundV6Peer: "-c\nclear bgp ipv6 " + unboundV6Peer + "\n",
+	} {
+		if err := e.ResetNeighbor(context.Background(), neighbor); err != nil {
+			t.Fatalf("ResetNeighbor(%s): %v", neighbor, err)
+		}
+		got, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatalf("read vtysh arguments: %v", err)
+		}
+		if string(got) != want {
+			t.Errorf("ResetNeighbor(%s) ran vtysh with %q, want %q", neighbor, got, want)
+		}
+	}
+}
+
+func TestResetCommand(t *testing.T) {
+	for neighbor, want := range map[string]string{
+		"192.0.2.1":        "clear bgp ipv4 192.0.2.1",
+		"2001:db8:1:11::1": "clear bgp ipv6 2001:db8:1:11::1",
+		"eth2":             "clear bgp ipv6 eth2",
+	} {
+		if got := resetCommand(neighbor); got != want {
+			t.Errorf("resetCommand(%q) = %q, want %q", neighbor, got, want)
+		}
+	}
+}

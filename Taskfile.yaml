@@ -53,10 +53,11 @@ tasks:
     deps: [golangci-lint, yamlfmt, yaml-ext, 'build:ebpf']
     cmds:
       - '{{.GOLANGCI_LINT}} run'
-      # examples/edge-provider and examples/looking-glass-client are their
-      # own modules, which the root run skips.
+      # examples/edge-provider, examples/looking-glass-client and
+      # examples/worker-client are their own modules, which the root run skips.
       - cd examples/edge-provider && {{.GOLANGCI_LINT}} run --config ../../.golangci.yaml
       - cd examples/looking-glass-client && {{.GOLANGCI_LINT}} run --config ../../.golangci.yaml
+      - cd examples/worker-client && {{.GOLANGCI_LINT}} run --config ../../.golangci.yaml
       - '{{.YAMLFMT}} -lint'
   lint-fix:
     desc: Lint and apply fixes
@@ -109,6 +110,7 @@ tasks:
       - controller-gen crd paths=./api/network/v1alpha1/... output:crd:artifacts:config=config/crd
       - cp config/crd/galactic.datumapis.com_masqueendpoints.yaml config/masque/managed-endpoints-crd/galactic.datumapis.com_masqueendpoints.yaml
       - cp config/crd/galactic.datumapis.com_masqueauthorizedkeys.yaml config/masque/managed-endpoints-crd/galactic.datumapis.com_masqueauthorizedkeys.yaml
+      - cp config/crd/galactic.datumapis.com_networkworkloadidentities.yaml config/masque/managed-endpoints-crd/galactic.datumapis.com_networkworkloadidentities.yaml
   generate:api-docs:
     desc: Regenerate Galactic, cloud, BGP and gateway API references (install hack/docs/requirements.txt first)
     cmds:
@@ -123,7 +125,7 @@ tasks:
     cmds:
       - python3 hack/docs/generate_api.py --check
   build:ebpf:
-    desc: Regenerate the eBPF uSID, edge gateway DSR, NAT egress, XDP dispatcher and XDP transmit drop programs (requires clang)
+    desc: Regenerate the eBPF uSID, edge gateway DSR, NAT egress, XDP dispatcher, XDP transmit drop, Local handoff and Local handoff probe programs (requires clang)
     run: once
     deps: [require-clang]
     cmds:
@@ -132,6 +134,8 @@ tasks:
       - go generate ./internal/plumbing/ebpf/natprog/...
       - go generate ./internal/plumbing/ebpf/xdpdispatch/...
       - go generate ./internal/plumbing/ebpf/xmitdrops/...
+      - go generate ./internal/plumbing/ebpf/localprog/...
+      - go generate ./tests/handoffs/probe/...
   require-clang:
     internal: true
     run: once
@@ -173,11 +177,17 @@ tasks:
       - go build -ldflags "{{.LDFLAGS}}" -o bin/galactic-gateway ./cmd/galactic-gateway
       - go build -ldflags "{{.LDFLAGS}}" -o bin/galactic-nat ./cmd/galactic-nat
       - go build -ldflags "{{.LDFLAGS}}" -o bin/galactic-vrf ./cmd/galactic-vrf
+      - go build -ldflags "{{.LDFLAGS}}" -o bin/galactic-worker ./cmd/galactic-worker
       - go build -ldflags "{{.LDFLAGS}}" -o bin/fabric-config-agent ./cmd/fabric-config-agent
       - go build -ldflags "{{.LDFLAGS}}" -o bin/fabric-api ./cmd/fabric-api
       - go build -ldflags "{{.LDFLAGS}}" -o bin/galactic-controller ./cmd/galactic-controller
       - go build -ldflags "{{.LDFLAGS}}" -o bin/galactic-usid ./cmd/galactic-usid
+      - go build -ldflags "{{.LDFLAGS}}" -o bin/galactic-connectip ./cmd/galactic-connectip
       - GOBIN={{.LOCALBIN}} go install github.com/containernetworking/plugins/plugins/main/host-device@v1.10.0
+  build:debug-image:
+    desc: Build the galactic-debug image for this host's platform; the build fails unless its curl supports HTTP/3
+    cmds:
+      - docker build -f containers/galactic-debug/Dockerfile -t galactic-debug:dev .
   ##
   ## CI
   ##
@@ -188,6 +198,7 @@ tasks:
       - bash scripts/ci.sh unittest
       - task: test:edge-provider
       - task: test:looking-glass-client
+      - task: test:worker-client
   test:edge-provider:
     desc: Build, vet and unit-test the reference edge provider (examples/edge-provider, its own module)
     dir: examples/edge-provider
@@ -210,6 +221,19 @@ tasks:
           echo "the client imports Galactic packages beyond the published service API" >&2
           exit 1
         fi
+  test:worker-client:
+    desc: Build, vet and unit-test the independent Worker client (examples/worker-client, its own module)
+    dir: examples/worker-client
+    cmds:
+      - go build ./...
+      - go vet ./...
+      - go test -race ./...
+      # The client must build from the published Worker API alone.
+      - |
+        if go list -deps ./... | grep -E '^go\.datum\.net/galactic/' | grep -vxE 'go\.datum\.net/galactic/(api/galactic/worker/v1alpha1|pkg/workerclient)'; then
+          echo "the client imports Galactic packages beyond the published Worker API" >&2
+          exit 1
+        fi
   test:unit-root:
     desc: Re-run just the requireRoot(t)-gated unit tests, as root
     deps: ['build:ebpf']
@@ -230,7 +254,7 @@ tasks:
       - CGO_ENABLED=0 GOBIN={{.GOBGP_BIN}} go install github.com/osrg/gobgp/v4/cmd/gobgpd@v4.10.0 github.com/osrg/gobgp/v4/cmd/gobgp@v4.10.0
       - go run ./hack/fabric-api-loadtest --mrt {{.MRT}} --gobgp-bin {{.GOBGP_BIN}} {{.CLI_ARGS}}
   test:manifests:
-    desc: Render the opt-in Component fixtures in tests/manifests and check every manifest's log settings
+    desc: Render the opt-in Component fixtures in tests/manifests, check every manifest's log settings and the Worker profiles' privileges
     # Every fixture under tests/manifests/fabric-api, tests/manifests/masque
     # and tests/manifests/tailnet composes Components the way a cell overlay
     # does and must build; every fixture under
@@ -245,11 +269,20 @@ tasks:
     # only once the lab scripts copy config/ onto a node, so they are not
     # rendered here; their source YAML, inline patches included, is checked
     # instead.
+    #
+    # Each Worker placement profile under tests/manifests/worker-profiles,
+    # and the galactic-vrf sidecar fixture, is also checked by
+    # hack/check-privileges against the privileges.yaml
+    # beside it: every capability, host namespace, hostPath, RBAC rule and
+    # Worker allowlist grant the profile renders must be recorded there, and
+    # nothing more.
     deps: [kustomize]
     cmds:
       - cmp config/crd/galactic.datumapis.com_masqueendpoints.yaml config/masque/managed-endpoints-crd/galactic.datumapis.com_masqueendpoints.yaml
       - cmp config/crd/galactic.datumapis.com_masqueauthorizedkeys.yaml config/masque/managed-endpoints-crd/galactic.datumapis.com_masqueauthorizedkeys.yaml
+      - cmp config/crd/galactic.datumapis.com_networkworkloadidentities.yaml config/masque/managed-endpoints-crd/galactic.datumapis.com_networkworkloadidentities.yaml
       - go build -o {{.LOCALBIN}}/check-log-settings ./hack/check-log-settings
+      - go build -o {{.LOCALBIN}}/check-privileges ./hack/check-privileges
       - |
         status=0
         for file in $(find config deploy tests/manifests -name kustomization.yaml | sort); do
@@ -266,6 +299,11 @@ tasks:
         if ! find config deploy tests/manifests -name '*.yaml' -print0 | xargs -0 {{.LOCALBIN}}/check-log-settings; then
           echo "FAIL: source YAML sets an unsupported log setting"; status=1
         fi
+        for dir in tests/manifests/worker-profiles/*/ tests/manifests/galactic-vrf/; do
+          if ! {{.KUSTOMIZE}} build "$dir" | {{.LOCALBIN}}/check-privileges -expect "${dir}privileges.yaml"; then
+            echo "FAIL: $dir grants other privileges than ${dir}privileges.yaml records"; status=1
+          fi
+        done
         for dir in tests/manifests/invalid/*/; do
           if {{.KUSTOMIZE}} build "$dir" > /dev/null 2>&1; then
             echo "FAIL: $dir builds, but omits a required Component"; status=1

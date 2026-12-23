@@ -81,6 +81,25 @@ func TransportFromContext(ctx context.Context) string {
 	return transport
 }
 
+type silenceContextKey struct{}
+
+// WithSilence returns ctx carrying silent, which reports whether the client of
+// a request's connection has gone silent: it has sent nothing for so long that
+// it left a ping unanswered, so it has probably gone. An Authorizer can keep
+// silent and call it for as long as the session it admits lasts.
+func WithSilence(ctx context.Context, silent func() bool) context.Context {
+	return context.WithValue(ctx, silenceContextKey{}, silent)
+}
+
+// SilenceFromContext returns the function WithSilence stored, or one that
+// always reports false.
+func SilenceFromContext(ctx context.Context) func() bool {
+	if silent, ok := ctx.Value(silenceContextKey{}).(func() bool); ok {
+		return silent
+	}
+	return func() bool { return false }
+}
+
 // ErrPathMTU indicates that the path toward the client cannot carry a
 // MinInnerMTU packet.
 var ErrPathMTU = errors.New("path cannot carry the minimum inner MTU")

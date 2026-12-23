@@ -13,6 +13,7 @@ import (
 	"time"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/connectip"
 )
 
 // ErrUnavailable is returned by Admit when the request is authorized but
@@ -44,9 +45,9 @@ type Grant struct {
 	// VPCID is the VPC's base62 identifier, which core reports in an
 	// admitted attachment's status.
 	VPCID string
-	// Service is the EdgeService that grants the connector's /96.
+	// Service is the EdgeService that grants the connector's prefix.
 	Service ServiceRef
-	// Prefix is the connector's masked IPv6 /96.
+	// Prefix is the connector's masked IPv6 /96, or a workload session's /112.
 	Prefix netip.Prefix
 	// Routes are the destinations advertised to the client.
 	Routes []netip.Prefix
@@ -57,6 +58,11 @@ type Grant struct {
 	Authorization string
 	// Revision is the credential revision the grant was issued under.
 	Revision int64
+	// SingleRequest is set when no later request can take the grant over, as
+	// for a bearer token, whose ID stays spent while its session lives. The
+	// adapter then retires the grant as soon as its request ends: keeping it
+	// for a reconnect would only keep its client out for longer.
+	SingleRequest bool
 }
 
 // Authorizer authenticates a CONNECT-IP request's credential and authorizes
@@ -80,8 +86,19 @@ type Authorizer interface {
 	Retire(ctx context.Context, g Grant) error
 }
 
+// Releaser is optional for an Authorizer. One that implements it is told when
+// a grant it issued is never admitted, as when the attachment, the route or
+// the path probe fails, so it can free what the grant held at once. One that
+// doesn't, such as the grant authority's client, renews the grant in place on
+// the next Authorize instead.
+type Releaser interface {
+	// Release ends g, which Authorize issued and the adapter never admitted.
+	// It is idempotent.
+	Release(ctx context.Context, g Grant) error
+}
+
 // sameAuthority reports whether a refreshed grant r still authorizes what g
-// did: the same connector, principal, VPC, service, /96, routes,
+// did: the same connector, principal, VPC, service, prefix, routes,
 // authorization incarnation and credential revision. Only the deadline may
 // change.
 func (g *Grant) sameAuthority(r *Grant) bool {
@@ -99,7 +116,6 @@ func SameEndpoint(first, second *galacticv1alpha1.MASQUEEndpointReference) bool 
 // validate reports why g cannot admit a request for vpc at now.
 func (g *Grant) validate(vpc string, now time.Time) error {
 
-	p := g.Prefix
 	switch {
 	case g.Connector == "" || g.Principal == "":
 		return errors.New("grant has no connector or principal")
@@ -109,8 +125,8 @@ func (g *Grant) validate(vpc string, now time.Time) error {
 		return errors.New("grant has no VPC UID or identifier")
 	case g.Service.Namespace == "" || g.Service.Name == "" || g.Service.UID == "":
 		return errors.New("grant names no EdgeService")
-	case !p.IsValid() || !p.Addr().Is6() || p.Addr().Is4In6() || p.Bits() != 96 || p != p.Masked():
-		return fmt.Errorf("grant prefix %s is not a masked IPv6 /96", p)
+	case !connectip.ValidPrefix(g.Prefix):
+		return fmt.Errorf("grant prefix %s is not a masked IPv6 /96 or /112", g.Prefix)
 	case !now.Before(g.NotAfter):
 		return errors.New("grant has expired")
 	}

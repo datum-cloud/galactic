@@ -29,7 +29,7 @@ import (
 // releaseTimeout bounds releasing a claim when its last request ends.
 const releaseTimeout = 5 * time.Second
 
-// route is the EdgeRoute of one connector's /96, claimed while a request of
+// route is the EdgeRoute of one connector's prefix, claimed while a request of
 // the connector holds it.
 type route struct {
 	name   string
@@ -57,7 +57,7 @@ type route struct {
 	gen uint64
 }
 
-// acquireRoute claims the route of g's /96 for e and waits until core
+// acquireRoute claims the route of g's prefix for e and waits until core
 // accepts the claim under the current lease. It returns a reference the
 // caller releases with releaseRoute.
 func (a *Adapter) acquireRoute(ctx context.Context, g *Grant, e *attachment) (*route, error) {
@@ -104,29 +104,30 @@ func (a *Adapter) claimRoute(ctx context.Context, g *Grant, e *attachment, r *ro
 	}
 	defer r.prep.unlock()
 	for {
-		state, err := a.claimOnce(ctx, g, e, r)
-		if err != nil || state == "" {
+		next := a.events.Next()
+		w, err := a.claimOnce(ctx, g, e, r)
+		if err != nil || w.state == "" {
 			return err
 		}
-		if err := a.wait(ctx, state); err != nil {
+		if err := a.wait(ctx, w, next); err != nil {
 			return err
 		}
 	}
 }
 
-// claimOnce makes one claim pass. It returns the state it waits on, or ""
-// once core accepted the claim. The caller holds r.prep.
-func (a *Adapter) claimOnce(ctx context.Context, g *Grant, e *attachment, r *route) (string, error) {
+// claimOnce makes one claim pass. It returns what it waits on, whose state is
+// empty once core accepted the claim. The caller holds r.prep.
+func (a *Adapter) claimOnce(ctx context.Context, g *Grant, e *attachment, r *route) (waiting, error) {
 	l, ok := a.heldLease()
 	if !ok {
-		return "", errors.New("the instance holds no lease")
+		return waiting{}, errors.New("the instance holds no lease")
 	}
 	a.mu.Lock()
 	gen, served, attUID := e.gen, e.backend != nil, e.uid
 	if r.active {
 		if r.att == e && r.attGen == gen && sameLease(r.lease, l) {
 			a.mu.Unlock()
-			return "", nil
+			return waiting{}, nil
 		}
 		// The claim is about to move to another attachment or lease: the
 		// requests admitted under the accepted one stop first.
@@ -134,7 +135,7 @@ func (a *Adapter) claimOnce(ctx context.Context, g *Grant, e *attachment, r *rou
 	}
 	a.mu.Unlock()
 	if !served {
-		return "", fmt.Errorf("attachment %s stopped serving", e.name)
+		return waiting{}, fmt.Errorf("attachment %s stopped serving", e.name)
 	}
 
 	var rt galacticv1alpha1.EdgeRoute
@@ -146,19 +147,19 @@ func (a *Adapter) claimOnce(ctx context.Context, g *Grant, e *attachment, r *rou
 			HolderInstance: l.Key, InstanceEpoch: int64(l.Epoch), Epoch: 1}
 		err = a.cfg.Client.Create(ctx, &rt)
 	case err != nil:
-		return "route not read: " + err.Error(), nil
+		return waiting{state: "route not read: " + err.Error(), retry: true}, nil
 	case rt.Spec.VPCUID != g.VPCUID || rt.Spec.Prefix != g.Prefix.String() ||
 		rt.Spec.ProviderRef.Name != a.cfg.Provider:
-		return "", fmt.Errorf("EdgeRoute %s is for %s in VPC %s of provider %q", rt.Name, rt.Spec.Prefix,
+		return waiting{}, fmt.Errorf("EdgeRoute %s is for %s in VPC %s of provider %q", rt.Name, rt.Spec.Prefix,
 			rt.Spec.VPCUID, rt.Spec.ProviderRef.Name)
 	default:
 		err = provider.Claim(ctx, a.cfg.Client, &rt, e.name, a.cfg.Pod.UID, l)
 	}
 	switch {
 	case apierrors.IsConflict(err), apierrors.IsAlreadyExists(err):
-		return "route changed concurrently", nil
+		return waiting{state: "route changed concurrently", retry: true}, nil
 	case err != nil:
-		return "route not claimed: " + err.Error(), nil
+		return waiting{state: "route not claimed: " + err.Error(), retry: true}, nil
 	}
 	a.mu.Lock()
 	r.claimLease = l
@@ -166,22 +167,22 @@ func (a *Adapter) claimOnce(ctx context.Context, g *Grant, e *attachment, r *rou
 	if !acceptedFor(&rt, e.name, attUID, l) {
 		if c := meta.FindStatusCondition(rt.Status.Conditions, galacticv1alpha1.EdgeRouteClaimed); c != nil &&
 			c.Status == metav1.ConditionFalse && refusals[c.Reason] {
-			return "", fmt.Errorf("%w %s: %s: %s", errRouteRefused, rt.Name, c.Reason, c.Message)
+			return waiting{}, fmt.Errorf("%w %s: %s: %s", errRouteRefused, rt.Name, c.Reason, c.Message)
 		}
-		return "waiting for core to accept route " + rt.Name + routeState(&rt), nil
+		return waiting{state: "waiting for core to accept route " + rt.Name + routeState(&rt)}, nil
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if !e.serving(gen) {
-		return "", fmt.Errorf("attachment %s stopped serving", e.name)
+		return waiting{}, fmt.Errorf("attachment %s stopped serving", e.name)
 	}
 	if cur, ok := a.heldLease(); !ok || !sameLease(cur, l) {
-		return "", errors.New("the instance's lease changed while the route was claimed")
+		return waiting{}, errors.New("the instance's lease changed while the route was claimed")
 	}
 	r.active, r.att, r.attGen, r.attUID, r.epoch, r.lease = true, e, gen, attUID, rt.Spec.Claim.Epoch, l
 	routeClaims.WithLabelValues(claimAccepted).Inc()
 	a.log.Info("route accepted", "route", r.name, "prefix", r.prefix, "epoch", r.epoch, "attachment", e.name)
-	return "", nil
+	return waiting{}, nil
 }
 
 // refusals are the reasons core refuses a claim that no retry of the same
@@ -317,20 +318,20 @@ func (a *Adapter) releaseClaim(ctx context.Context, r *route) error {
 }
 
 // checkRoute ends the requests on r once core no longer accepts its claim.
-func (a *Adapter) checkRoute(ctx context.Context, r *route) {
+func (a *Adapter) checkRoute(ctx context.Context, r *route) error {
 	a.mu.Lock()
 	gen, att, attUID, l, epoch := r.gen, r.att, r.attUID, r.lease, r.epoch
 	a.mu.Unlock()
 	if att == nil {
-		return
+		return nil
 	}
 	var rt galacticv1alpha1.EdgeRoute
 	err := a.cfg.Client.Get(ctx, client.ObjectKey{Namespace: a.cfg.Pod.Namespace, Name: r.name}, &rt)
 	if err != nil && !apierrors.IsNotFound(err) {
-		return
+		return err
 	}
 	if err == nil && acceptedFor(&rt, att.name, attUID, l) && rt.Spec.Claim.Epoch == epoch {
-		return
+		return nil
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -339,4 +340,5 @@ func (a *Adapter) checkRoute(ctx context.Context, r *route) {
 		a.log.Info("route no longer accepted", "route", r.name, "epoch", epoch)
 		a.deactivate(r, reasonRouteRevoked)
 	}
+	return nil
 }

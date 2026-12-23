@@ -168,6 +168,11 @@ static __s64 (*bpf_csum_diff)(__be32 *from, __u32 from_size, __be32 *to, __u32 t
 static long (*bpf_skb_change_tail)(struct __sk_buff *skb, __u32 len, __u64 flags) = (void *) BPF_FUNC_skb_change_tail;
 static long (*bpf_skb_change_head)(struct __sk_buff *skb, __u32 len, __u64 flags) = (void *) BPF_FUNC_skb_change_head;
 
+// outer_flow_label clears the skb's hash and recomputes it, so the outer
+// header's flow label comes from the inner packet; see outer_flow_label below.
+static void (*bpf_set_hash_invalid)(struct __sk_buff *skb) = (void *) BPF_FUNC_set_hash_invalid;
+static __u32 (*bpf_get_hash_recalc)(struct __sk_buff *skb) = (void *) BPF_FUNC_get_hash_recalc;
+
 // Two checksum flags reproduced as plain constants, for the same reason as the
 // TC verdict and address-family constants below: avoiding a second header
 // dependency.
@@ -193,6 +198,7 @@ static long (*bpf_skb_change_head)(struct __sk_buff *skb, __u32 len, __u64 flags
 
 #define USID_ETH_P_IP 0x0800
 #define USID_ETH_P_IPV6 0x86DD
+#define USID_ETH_P_8021Q 0x8100
 
 // IPv6 Next Header values naming an inner IPv4 or IPv6 packet directly, that
 // is, with no extension header between the outer uSID header and the real inner
@@ -206,6 +212,7 @@ static long (*bpf_skb_change_head)(struct __sk_buff *skb, __u32 len, __u64 flags
 // both for the fields this file touches.
 #define USID_IPPROTO_TCP 6
 #define USID_IPPROTO_UDP 17
+#define USID_IPPROTO_ICMP 1
 #define USID_IPPROTO_AH 51
 
 // ICMPv6, needed to recognize Neighbor Discovery messages regardless of their
@@ -286,6 +293,11 @@ static long (*bpf_skb_change_head)(struct __sk_buff *skb, __u32 len, __u64 flags
 // leaves the packet changed.
 #define USID_SIIT_TRANSLATED 1
 #define USID_SIIT_PASS 0
+// USID_SIIT_ICMP is vip_siit_ingress's answer for an unfragmented ICMPv4
+// packet, unchanged, which its caller hands to vip_siit_icmp_ingress. The
+// caller makes that call, not vip_siit_ingress, because the BPF stack cannot
+// hold all three frames at once.
+#define USID_SIIT_ICMP 2
 #define USID_SIIT_FAILED (-1)
 #define USID_SIIT_FRAGMENT (-2)
 #define USID_SIIT_UDP_NO_CHECKSUM (-3)
@@ -337,6 +349,45 @@ struct usid_ip6hdr {
 	__u8 saddr[16];
 	__u8 daddr[16];
 } __attribute__((packed));
+
+// outer_flow_label returns the flow label for the outer header about to wrap
+// skb's packet, read before the header is pushed (RFC 6438). Without it every
+// flow between two nodes shares one outer address pair and a zero label, and
+// a fabric hash sends all of it down one link.
+//
+// The label is the low 20 bits of the kernel's flow-dissector hash of the
+// inner packet's headers. For IPv4, and for IPv6 with a zero flow label, that
+// is the addresses, protocol and ports, or addresses and protocol when there
+// are no ports. For IPv6 with a nonzero label the dissector stops at the label
+// and hashes addresses, protocol and that label instead of the ports. A Linux
+// socket derives its IPv6 label from sk_txhash, which TCP re-randomizes after
+// a retransmission timeout, so such a flow's outer label changes when its
+// inner one does, the same path move the sender asked of the fabric.
+//
+// The stored hash is cleared first so the label depends only on the packet's
+// headers. A pod socket's skb otherwise carries sk_txhash itself, and an
+// IPv4 flow would move after every retransmission timeout. The hash this leaves
+// on the skb is the inner flow's, which later picks the uplink's transmit
+// queue.
+//
+// A zero label means "no label" (RFC 6437), so a hash whose low bits are zero
+// becomes 1.
+static USID_ALWAYS_INLINE __u32 outer_flow_label(struct __sk_buff *skb)
+{
+	bpf_set_hash_invalid(skb);
+	__u32 label = bpf_get_hash_recalc(skb) & 0xFFFFF;
+	return label ? label : 1;
+}
+
+// write_outer_vtc_flow writes version 6, traffic class 0 and label into an
+// outer header's first 4 bytes.
+static USID_ALWAYS_INLINE void write_outer_vtc_flow(__u8 vtc_flow[4], __u32 label)
+{
+	vtc_flow[0] = 0x60;
+	vtc_flow[1] = (__u8) ((label >> 16) & 0x0F);
+	vtc_flow[2] = (__u8) (label >> 8);
+	vtc_flow[3] = (__u8) label;
+}
 
 // struct usid_l4ports mirrors the first 4 bytes a TCP and a UDP header share,
 // the source and destination ports, which are the only L4 fields the rewrite
@@ -694,6 +745,43 @@ struct egress_route_value {
 } __attribute__((packed));
 
 // ---------------------------------------------------------------------
+// ECMP groups: one tenant route toward several SIDs.
+//
+// Several nodes can advertise one prefix into a VPC, each with its own SID.
+// galactic-router then writes the route as an ECMP sentinel: an
+// egress_route_table entry whose link_ifindex is USID_EGRESS_ECMP_SENTINEL and
+// whose sid carries, in its first four bytes in host byte order, the ID of an
+// egress_ecmp_groups entry. usid_egress picks one of that group's paths per
+// flow, by a hash of the 5-tuple and the VRF table ID, and encapsulates toward
+// it exactly as toward an ordinary entry.
+//
+// A group is never written once published. galactic-router writes a new group
+// under a fresh ID, points the route at it in one update, and then deletes the
+// old one, so a packet sees either the old path set or the new one. The map is
+// BPF_F_NO_PREALLOC, so a deleted group is freed only after every program
+// still reading it has finished.
+//
+// owner is the route the group was written for. A lookup in egress_route_table
+// can answer with a shorter prefix's entry, so the control plane checks owner
+// before it frees a group, and the datapath never reads it.
+//
+// The sentinel cannot collide with a real registration: no interface has
+// ifindex 0xFFFFFFFE.
+// ---------------------------------------------------------------------
+
+#define USID_EGRESS_ECMP_SENTINEL 0xFFFFFFFEu
+
+// USID_EGRESS_ECMP_MAX_PATHS is a power of two so a path index can be masked
+// into range for the verifier.
+#define USID_EGRESS_ECMP_MAX_PATHS 8
+
+struct egress_ecmp_group_value {
+	__u32 count;
+	struct egress_route_key owner;
+	struct egress_route_value paths[USID_EGRESS_ECMP_MAX_PATHS];
+} __attribute__((packed));
+
+// ---------------------------------------------------------------------
 // Egress shard groups: active/active egress across a cluster's shards.
 //
 // An egress_route_table entry whose link_ifindex is
@@ -767,9 +855,13 @@ struct egress_route_value {
 // back to ordered mode, so CNI ADD writes no new sentinel, while sentinels
 // already written keep forwarding until galactic-cni has moved every one of
 // them off the group.
+//
+// PREFER_LOCAL is control-plane state the datapath ignores: galactic-cni built
+// this local view with the local member on every Maglev slot.
 #define USID_EGRESS_GROUP_ENABLED (1u << 0)
 #define USID_EGRESS_GROUP_HASH_FLOW (1u << 1)
 #define USID_EGRESS_GROUP_CLOSING (1u << 2)
+#define USID_EGRESS_GROUP_PREFER_LOCAL (1u << 3)
 
 // egress_shard_group_value.class_kind: the translation the group serves.
 #define USID_EGRESS_CLASS_NAT66 1
@@ -910,6 +1002,10 @@ enum egress_shard_stat {
 	EGRESS_SHARD_STAT_SHARD_DEAD = 4,
 	// Reading the tenant's addresses out of the packet failed. Dropped.
 	EGRESS_SHARD_STAT_PARSE_FAILED = 5,
+	// The packet was placed on this node's own shard, from the group's local
+	// view, and handed on unencapsulated for the Local module's tc program
+	// to send into the VPC's service-internal veth pair.
+	EGRESS_SHARD_STAT_LOCAL = 6,
 	__EGRESS_SHARD_STAT_COUNT,
 };
 
@@ -1054,6 +1150,27 @@ struct service_flow_value {
 	__u64 last_seen_ns;
 };
 
+// A fragmented datagram's identity: the fragment ID with the addresses and
+// protocol every fragment repeats. scope keeps two attachments, or two VRFs,
+// whose overlapping addresses happen to pick one ID apart.
+struct service_fragment_key {
+	__u64 scope;
+	__u32 id;
+	__u8 family;
+	__u8 protocol;
+	__u8 pad[2];
+	__u8 source_addr[16];
+	__u8 dest_addr[16];
+};
+
+// The ports a first fragment carried, which its later fragments lack.
+struct service_fragment_value {
+	__u64 last_seen_ns;
+	__be16 source_port;
+	__be16 dest_port;
+	__u8 pad[4];
+};
+
 struct service_remote_grant_key {
 	__u32 producer_ifindex;
 	__u8 family;
@@ -1119,6 +1236,8 @@ struct service_fib_scratch_value {
 	__u8 tunnel_frontend_addr[16];
 	__u8 tunnel_direction;
 	struct bpf_redir_neigh neigh;
+	__u32 fragment_id;
+	__u8 fragment;
 };
 
 _Static_assert(__builtin_offsetof(struct service_fib_scratch_value, l4_offset) == sizeof(struct bpf_fib_lookup),
@@ -1168,7 +1287,7 @@ enum drop_reason {
 	// The redirect out the resolved physical interface failed.
 	DROP_REASON_EGRESS_ROUTE_REDIRECT_FAILED = 14,
 	// public_uplink_table matched, but the redirect to the resolved
-	// fabric-uplink interface failed. See struct public_uplink_value.
+	// uplink interface failed. See struct public_uplink_value.
 	DROP_REASON_PUBLIC_UPLINK_REDIRECT_FAILED = 15,
 	// TEMPORARY diagnostic checkpoints, not counted drops: markers of how far
 	// usid_egress's egress-routing extension got. Remove once resolved.
@@ -1225,11 +1344,15 @@ enum drop_reason {
 	// "never invoked" from "always took an uninstrumented path".
 	//
 	// Two of the five are live hypotheses rather than completeness for its own
-	// sake. ETHERTYPE_MISMATCH is where a VLAN tag left in packet data by a NIC
-	// that does not strip it would land, silently. LOCATOR_MISS is where a
-	// Block or Node-ID not matching this node's registration would land,
-	// equally silently, and it is the one miss in the lookup chain with no
-	// counter of its own.
+	// sake. ETHERTYPE_MISMATCH is where a tag still in packet data lands. A
+	// single 802.1Q tag never does: the kernel moves it into skb->vlan_tci
+	// before tc ingress whatever the NIC's offload settings (measured in the
+	// 2026-11-30 VLAN transport baseline). Only a second tag, or the inner
+	// tag under an 802.1ad outer tag, stays in the frame, and the transport
+	// contract leaves both unclaimed, which is what this exit does.
+	// LOCATOR_MISS is where a Block or Node-ID not matching this node's
+	// registration would land, equally silently, and it is the one miss in
+	// the lookup chain with no counter of its own.
 	//
 	// drop_reasons is a per-CPU array, so the unconditional entry counter is a
 	// per-CPU increment with no cross-CPU contention, on a program that already
@@ -1276,6 +1399,19 @@ enum drop_reason {
 	// translation row. A listener carries only replies to its VIPs' clients,
 	// so anything else it sends is dropped rather than routed.
 	DROP_REASON_LISTENER_UNMATCHED_EGRESS = 47,
+	// A Router Solicitation from a workload link over its per-link allowance.
+	// The host answers solicitations in its own stack, behind a node-wide
+	// ICMPv6 budget that every link shares, so one guest that re-solicits
+	// without end must not be allowed to spend it.
+	DROP_REASON_RS_RATE_LIMITED = 48,
+	// A later fragment to or from a service address whose first fragment was
+	// not seen, so its ports, and with them its service route, are unknown.
+	DROP_REASON_SERVICE_ROUTE_FRAGMENT = 49,
+	// An ECMP sentinel named a group that is missing or has no path, or the
+	// packet's flow could not be read to pick a path. galactic-router
+	// publishes a group before pointing a route at it, so this is not
+	// expected to fire.
+	DROP_REASON_EGRESS_ECMP_GROUP_MISSING = 50,
 	__DROP_REASON_MAX,
 };
 
@@ -1392,6 +1528,75 @@ struct {
 	__type(key, __u32); // host-side ifindex
 	__type(value, __u32); // enum egress_kind
 } ifindex_egress_kind_table SEC(".maps");
+
+// struct transport_vlan_value is transport_vlan_table's value: the transport
+// VLAN context usid_ingress accepts on one interface it is attached to.
+//
+// A fabric or public side is either untagged or carries exactly one 802.1Q
+// tag (docs/designs/vlan-transport/contract.md). By the time tc ingress runs,
+// the kernel has moved a single 802.1Q tag out of the frame into
+// skb->vlan_tci, on the parent and on every bond member, whatever the NIC's
+// receive offload. A hook there therefore sees every VLAN of the parent, and
+// without this check would claim a local SID arriving on any of them. A hook
+// on the VLAN netdevice itself sees the frame after the kernel removed the tag.
+//
+// allowed is a bitmap over VLAN IDs. Bit n is VLAN ID n for 1 to 4094. Bit 0
+// stands for a frame with no tag at all, which is safe because VLAN ID 0
+// (priority-tagged) is never a transport VLAN and is never accepted. Bit 4095
+// is never set: that ID is reserved.
+//
+// unclaimed_packets counts SRv6 frames for one of this node's locators that
+// this interface's row turned away, the per-interface "unclaimed tagged
+// frames" counter the contract asks for. Userspace only reads it.
+struct transport_vlan_value {
+	__u64 allowed[64];
+	__u64 unclaimed_packets;
+};
+
+// transport_vlan_table: see struct transport_vlan_value. Keyed by the ifindex
+// usid_ingress is attached to, written by the process that attaches it
+// (internal/plumbing/ebpf/attach, SyncTransport) from the selected interfaces'
+// netlink state, and rewritten on every start and re-evaluation. It holds no
+// state worth keeping across a layout change.
+//
+// A miss accepts untagged frames only. That is the behaviour of a hook on an
+// untagged interface or on a VLAN netdevice, so a deployment with no VLAN, or
+// an interface whose row has not been written yet, keeps forwarding untagged
+// traffic exactly as before this map existed.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 256);
+	__type(key, __u32); // ifindex usid_ingress is attached to
+	__type(value, struct transport_vlan_value);
+} transport_vlan_table SEC(".maps");
+
+// transport_vlan_accepts reports whether the frame's transport VLAN context,
+// read from skb metadata, is one the receiving interface accepts. See struct
+// transport_vlan_value. An 802.1ad tag, a priority tag (VLAN ID 0) and any ID
+// outside the row are refused, and the frame is left to the kernel.
+static __always_inline int transport_vlan_accepts(struct __sk_buff *skb)
+{
+	__u32 ifindex = skb->ifindex;
+	__u32 vid = 0;
+	int usable = 1;
+
+	if (skb->vlan_present) {
+		vid = skb->vlan_tci & 0x0fff;
+		usable = skb->vlan_proto == __builtin_bswap16(USID_ETH_P_8021Q) && vid != 0;
+	}
+
+	struct transport_vlan_value *row = bpf_map_lookup_elem(&transport_vlan_table, &ifindex);
+
+	if (usable) {
+		if (!row)
+			return !skb->vlan_present;
+		if (row->allowed[(vid >> 6) & 63] & (1ULL << (vid & 63)))
+			return 1;
+	}
+	if (row)
+		__sync_fetch_and_add(&row->unclaimed_packets, 1);
+	return 0;
+}
 
 // The Galactic Edge forwarding gate. An edge attachment's host link carries
 // traffic only for the attachment's own address, which it holds for its
@@ -1558,6 +1763,17 @@ struct {
 	__type(value, struct egress_route_value);
 } egress_route_table SEC(".maps");
 
+// egress_ecmp_groups: see struct egress_ecmp_group_value. Only galactic-router
+// writes it, so it is BPF_F_NO_PREALLOC and an empty one costs only its
+// buckets.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(max_entries, 16384);
+	__type(key, __u32);
+	__type(value, struct egress_ecmp_group_value);
+} egress_ecmp_groups SEC(".maps");
+
 // egress_shard_group_inner describes one egress_shard_groups inner map: a
 // single immutable struct egress_shard_group_value. galactic-cni creates a new
 // one for every publication; nothing ever writes a published one.
@@ -1585,6 +1801,48 @@ struct {
 	__type(key, __u32);
 	__array(values, struct egress_shard_group_inner);
 } egress_shard_groups SEC(".maps");
+
+// egress_shard_local_groups holds each group's local view: the same members,
+// slots and generations as its egress_shard_groups snapshot, built as if this
+// node's own shard resolved, so a LOCAL member is also ALIVE and has a share
+// of the Maglev table. galactic-cni publishes one only while the group has a
+// local member. A packet reads it only when its VRF table has an
+// egress_local_shard row; every other packet reads egress_shard_groups and
+// takes the path it took before local views existed.
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
+	__uint(max_entries, USID_EGRESS_MAX_GROUPS);
+	__type(key, __u32);
+	__array(values, struct egress_shard_group_inner);
+} egress_shard_local_groups SEC(".maps");
+
+// struct egress_local_shard_value is one egress_local_shard row: the VPC whose
+// VRF table keys it has a ready service-internal veth pair into this node's own
+// NAT shard. shard_sid is that shard's base SID, pair_ifindex the pair's tenant
+// end. flags is reserved and zero.
+struct egress_local_shard_value {
+	__u8 shard_sid[16];
+	__u32 pair_ifindex;
+	__u32 flags;
+};
+
+// egress_local_shard: one row per VRF table whose tenants may use this node's
+// own NAT shard. Galactic Worker writes a row while the VPC's pair is ready
+// and removes it when it is not; usid_egress and galactic-cni's egress sweep
+// only read it.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u32);
+	__type(value, struct egress_local_shard_value);
+} egress_local_shard SEC(".maps");
+
+// USID_CB_LOCAL_SHARD is the marker usid_egress writes to skb->cb[0], with the
+// VRF table ID in skb->cb[1], when a group placed the packet on this node's own
+// shard. local_link_rx, the next filter on the same tc ingress, reads both and
+// sends the packet into the VPC's pair. Nothing else in either program uses
+// skb->cb.
+#define USID_CB_LOCAL_SHARD 0x4c534844
 
 // egress_shard_pin: see struct egress_shard_pin_key. An LRU, so a pin is
 // evicted under pressure rather than refusing a new one. An evicted pin falls
@@ -1657,6 +1915,17 @@ struct {
 	__type(key, struct service_reverse_key);
 	__type(value, struct service_flow_value);
 } service_flow_table SEC(".maps");
+
+// The ports of fragmented service datagrams, recorded from each first
+// fragment so its later fragments take the same service route. A row grants
+// nothing: every fragment is authorized like an unfragmented packet with those
+// ports. Rows expire with the kernel's default reassembly timeout.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct service_fragment_key);
+	__type(value, struct service_fragment_value);
+} service_fragment_table SEC(".maps");
 
 // attachment_identity_table binds service authorization to an interface
 // incarnation, not merely its recyclable kernel ifindex. CNI ADD overwrites
@@ -1792,13 +2061,14 @@ struct {
 	__type(value, __u8[16]);
 } node_src_addr_table SEC(".maps");
 
-// struct public_uplink_value is public_uplink_table's value: this node's
-// fabric-uplink next hop, the link index to redirect out plus the destination
-// and source MAC needed to reach it. Resolved Go-side, the same
-// resolve-at-registration, redirect-blindly-at-packet-time pattern
-// egress_route_value uses and for the same reason: a live FIB lookup from this
-// program's attach point unconditionally blackholes, so there is no way to
-// resolve this per packet from inside usid_egress.
+// struct public_uplink_value is public_uplink_table's value: one of the next
+// hops a DSR reply leaves through, the link index to redirect out plus the
+// destination and source MAC needed to reach it. A zero link_ifindex marks the
+// row down. Resolved Go-side, the same resolve-at-registration,
+// redirect-blindly-at-packet-time pattern egress_route_value uses and for the
+// same reason: a live FIB lookup from this program's attach point
+// unconditionally blackholes, so there is no way to resolve this per packet
+// from inside usid_egress.
 //
 // Used by usid_egress's VIP-sourced-reply handling. Once apply_vip_xlat has
 // rewritten a packet's source from a DSR backend's real address to its
@@ -1808,26 +2078,69 @@ struct {
 // ULA-sourced tenant packet and re-translate it through a shard, and the client
 // discards the reply as unrecognised.
 //
-// It is redirected here instead, whatever its own destination. The single
-// neighbor one hop off this node's fabric interface is always the correct next
-// hop for a plainly routable packet, the same property a host's default gateway
-// has, and ordinary routing takes over from there.
+// It is redirected here instead, whatever its own destination. The neighbor
+// one hop off the chosen uplink is a correct next hop for a plainly routable
+// packet, the same property a host's default gateway has, and ordinary routing
+// takes over from there. Go-side, when galactic-cni names a public side, the
+// only live row is that side, which a tagged public side reaches by
+// redirecting to its VLAN netdevice so the kernel adds its tag. Otherwise
+// there is one row per fabric interface, and which live row a packet takes is
+// chosen per flow (public_uplink_slot_table), so a node with a routed uplink
+// to each of several routers spreads its replies across them.
 struct public_uplink_value {
 	__u32 link_ifindex;
 	__u8 dmac[6];
 	__u8 smac[6];
 };
 
-// public_uplink_table: see struct public_uplink_value. A single-entry array
-// matching node_src_addr_table's per-node lifecycle and key convention. A
-// separate map rather than a field on that one, since the value shape differs
-// entirely and the two are read at different points for different reasons.
+// USID_PUBLIC_UPLINK_ROWS is public_uplink_table's row count, the most uplinks
+// replies are spread across. egressroutemap.PublicUplinkRows must match it.
+#define USID_PUBLIC_UPLINK_ROWS 8
+
+// public_uplink_table: see struct public_uplink_value. One row per
+// SRv6/underlay-facing interface, in the order galactic-cni resolves them, with
+// node_src_addr_table's per-node lifecycle. A separate map rather than a field
+// on that one, since the value shape differs entirely and the two are read at
+// different points for different reasons.
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, USID_PUBLIC_UPLINK_ROWS);
+	__type(key, __u32);
+	__type(value, struct public_uplink_value);
+} public_uplink_table SEC(".maps");
+
+// fabric_uplink_table holds this node's fabric next hop, in the same shape as
+// public_uplink_table. service_remote_encap sends a private-service tunnel
+// packet there: it is SRv6, so it must reach the fabric even on an edge node
+// whose public_uplink_table row is the public side. While its row is empty,
+// as on a node whose control plane predates it, service_remote_encap falls
+// back to public_uplink_table, which is the fabric next hop on every node
+// without a public side. A node with a public side and no usable fabric next
+// hop writes FABRIC_UPLINK_NONE instead, and the packet is dropped rather
+// than sent out the public side.
+#define FABRIC_UPLINK_NONE 0xFFFFFFFFu
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 1);
 	__type(key, __u32);
 	__type(value, struct public_uplink_value);
-} public_uplink_table SEC(".maps");
+} fabric_uplink_table SEC(".maps");
+// USID_PUBLIC_UPLINK_SLOTS is public_uplink_slot_table's slot count, a power
+// of two. egressroutemap's slot writer must match it.
+#define USID_PUBLIC_UPLINK_SLOTS 64
+
+// public_uplink_slot_table spreads flows across public_uplink_table's live
+// rows: a flow hash picks a slot, and the slot holds the row the flow leaves
+// through. Go fills every slot with the live row that rendezvous hashing ranks
+// first for it (prog.AssignPublicUplinkSlots), so a row going down moves only
+// the flows of the slots it held. A slot never written holds row 0, so an
+// empty table sends every flow to row 0, as the single row did.
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, USID_PUBLIC_UPLINK_SLOTS);
+	__type(key, __u32);
+	__type(value, __u32);
+} public_uplink_slot_table SEC(".maps");
 
 // struct mss_clamp_value is mss_clamp_table's value: the largest TCP MSS a SYN
 // crossing the fabric may advertise, per tenant address family, in host byte
@@ -1950,6 +2263,31 @@ struct {
 	__type(value, struct tenant_gw_value);
 } tenant_gw_table SEC(".maps");
 
+// RFC 4861 section 6.3.7 has a host send at most MAX_RTR_SOLICITATIONS (3),
+// RTR_SOLICITATION_INTERVAL (4 s) apart, and stop at the first advertisement.
+// The allowance is well above that, so a conforming guest never meets it.
+#define USID_RS_BURST 3
+#define USID_RS_INTERVAL_NS 1000000000ULL
+
+// rs_limit_value is one workload link's Router Solicitation token bucket, kept
+// in nanoseconds of credit: each solicitation costs USID_RS_INTERVAL_NS, and
+// credit accrues with time up to USID_RS_BURST solicitations. dropped counts the
+// link's solicitations over the allowance, so a flooding guest can be named.
+struct rs_limit_value {
+	__u64 last_ns;
+	__u64 credit_ns;
+	__u64 dropped;
+};
+
+// rs_limit_table: keyed by host-side ifindex. LRU, so links that come and go
+// need no cleanup; an evicted link just starts again with a full allowance.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u32); // ifindex
+	__type(value, struct rs_limit_value);
+} rs_limit_table SEC(".maps");
+
 #define HOST_ONLY_PORTS_MAX 4
 
 // struct host_only_ports_value lists the TCP ports, in host byte order, that
@@ -1978,9 +2316,10 @@ struct {
 	__type(value, __u64);
 } host_only_port_drops SEC(".maps");
 
-// enum pmtu_stat indexes pmtu_stats: what usid_egress did with each packet too
-// big for the fabric. Every outcome other than the first two drops the packet
-// with no error sent.
+// enum pmtu_stat indexes pmtu_stats: what the datapath did with each packet
+// too big for where it was going, the fabric (usid_egress) or a tenant
+// interface (usid_ingress and Local's local_rx). Every outcome other than the
+// *_SENT_* ones drops the packet with no error sent.
 enum pmtu_stat {
 	// An ICMPv6 Packet Too Big was sent to an IPv6 tenant.
 	PMTU_STAT_TOO_BIG_SENT_IPV6 = 0,
@@ -1999,6 +2338,12 @@ enum pmtu_stat {
 	PMTU_STAT_NO_GATEWAY = 5,
 	// A helper failed while rewriting the packet into the error.
 	PMTU_STAT_BUILD_FAILED = 6,
+	// An ICMPv6 Packet Too Big was sent to the sender of an IPv6 packet too
+	// big for the tenant interface it was for.
+	PMTU_STAT_TOO_BIG_SENT_INBOUND_IPV6 = 7,
+	// An ICMPv4 Fragmentation Needed was sent to the sender of an IPv4 packet
+	// too big for the tenant interface it was for.
+	PMTU_STAT_FRAG_NEEDED_SENT_INBOUND_IPV4 = 8,
 	__PMTU_STAT_COUNT,
 };
 
@@ -2040,7 +2385,7 @@ struct {
 } pmtu_icmp_bucket SEC(".maps");
 
 // ---------------------------------------------------------------------
-// SRv6 ingress source filter, step 2a. Every map here is new rather than a
+// SRv6 ingress source filter, step 2b. Every map here is new rather than a
 // field on an existing one, so the loader never treats an upgrade as an
 // incompatible pin and recreates the uSID decode maps.
 // ---------------------------------------------------------------------
@@ -2151,6 +2496,106 @@ struct {
 } src_filter_denied SEC(".maps");
 
 // ---------------------------------------------------------------------
+// Tenant source-block check, in usid_egress. A tenant interface may send only
+// from the block its attachment owns. This is independent of the outer-source
+// filter above: that one checks the fabric source of an SRv6 packet, this one
+// checks the workload's own IPv6 source where the workload's traffic enters the
+// datapath. Every map here is new, so an upgrade never recreates an existing pin.
+// ---------------------------------------------------------------------
+
+// enum tenant_src_mode is tenant_src_config.mode. Any value other than
+// TENANT_SRC_MODE_ENFORCE counts but never drops.
+enum tenant_src_mode {
+	TENANT_SRC_MODE_OFF = 0,
+	TENANT_SRC_MODE_AUDIT = 1,
+	TENANT_SRC_MODE_ENFORCE = 2,
+};
+
+// struct tenant_src_config is tenant_src_config_table's single value.
+// generation is written by the control plane and never read here.
+struct tenant_src_config {
+	__u32 mode;
+	__u32 generation;
+};
+
+// enum tenant_src_stat indexes tenant_src_stats. Every IPv6 packet checked
+// counts once in TENANT_SRC_STAT_CHECKED and once in exactly one of ALLOWED,
+// DENY_BLOCK, EXEMPT_LOCAL and BYPASS_UNPOPULATED. DROPPED also counts the
+// DENY_BLOCK packets enforce mode dropped, so audit mode leaves it at zero.
+enum tenant_src_stat {
+	TENANT_SRC_STAT_CHECKED = 0,
+	TENANT_SRC_STAT_ALLOWED = 1,
+	TENANT_SRC_STAT_DENY_BLOCK = 2,
+	TENANT_SRC_STAT_DROPPED = 3,
+	TENANT_SRC_STAT_BYPASS_UNPOPULATED = 4,
+	TENANT_SRC_STAT_EXEMPT_LOCAL = 5,
+	__TENANT_SRC_STAT_SLOTS = 8,
+};
+
+// TENANT_BLOCK_ENFORCE in tenant_block_value.flags checks the attachment in
+// enforce mode whatever tenant_src_config.mode says.
+#define TENANT_BLOCK_ENFORCE (1U << 0)
+
+// struct tenant_block_value is the block one attachment owns: addr's first
+// prefixlen bits. A prefixlen of zero or above 128 is not a block and reads as
+// no row. flags holds TENANT_BLOCK_*.
+struct tenant_block_value {
+	__u8 addr[16];
+	__u32 prefixlen;
+	__u32 flags;
+};
+
+// struct tenant_src_denied_key keys tenant_src_denied: the denied source and
+// the attachment's host-side interface it came from.
+struct tenant_src_denied_key {
+	__u32 ifindex;
+	__u8 src[16];
+};
+
+// struct tenant_src_denied_value records one denied source. last_reason is the
+// enum tenant_src_stat deny slot of the most recent denial; it is always
+// TENANT_SRC_STAT_DENY_BLOCK, the only denial reason.
+struct tenant_src_denied_value {
+	__u64 count;
+	__u64 last_ns;
+	__u32 last_reason;
+	__u32 pad;
+};
+
+// tenant_block_table: the block each attachment owns, keyed by the
+// attachment's host-side ifindex. A missing row passes the attachment's traffic,
+// counted as a bypass, so the order a node's rows are written in cannot drop
+// traffic.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u32);
+	__type(value, struct tenant_block_value);
+} tenant_block_table SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct tenant_src_config);
+} tenant_src_config_table SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, __TENANT_SRC_STAT_SLOTS);
+	__type(key, __u32);
+	__type(value, __u64);
+} tenant_src_stats SEC(".maps");
+
+// tenant_src_denied: a bounded, least-recently-used record of denied sources.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 1024);
+	__type(key, struct tenant_src_denied_key);
+	__type(value, struct tenant_src_denied_value);
+} tenant_src_denied SEC(".maps");
+
+// ---------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------
 
@@ -2160,6 +2605,43 @@ static USID_ALWAYS_INLINE void count_drop(__u32 reason)
 
 	if (count)
 		__sync_fetch_and_add(count, 1);
+}
+
+// rs_over_limit charges one Router Solicitation to ifindex's bucket and reports
+// whether the link has spent its allowance. Concurrent updates from several CPUs
+// can lose a refill or a charge; the bucket is a guard against floods, not an
+// exact meter, so that is accepted.
+static USID_NOINLINE int rs_over_limit(__u32 ifindex)
+{
+	const __u64 cap = USID_RS_BURST * USID_RS_INTERVAL_NS;
+	__u64 now = bpf_ktime_get_ns();
+	struct rs_limit_value *b = bpf_map_lookup_elem(&rs_limit_table, &ifindex);
+
+	if (!b) {
+		struct rs_limit_value fresh = {
+			.last_ns = now,
+			.credit_ns = cap - USID_RS_INTERVAL_NS,
+		};
+
+		bpf_map_update_elem(&rs_limit_table, &ifindex, &fresh, BPF_NOEXIST);
+		return 0;
+	}
+
+	__u64 credit = b->credit_ns;
+
+	if (now > b->last_ns) {
+		__u64 elapsed = now - b->last_ns;
+
+		credit = elapsed >= cap || credit + elapsed >= cap ? cap : credit + elapsed;
+	}
+	b->last_ns = now;
+	if (credit < USID_RS_INTERVAL_NS) {
+		b->credit_ns = credit;
+		__sync_fetch_and_add(&b->dropped, 1);
+		return 1;
+	}
+	b->credit_ns = credit - USID_RS_INTERVAL_NS;
+	return 0;
 }
 
 // record_value overwrites a drop_reasons slot instead of incrementing it, for
@@ -3007,7 +3489,9 @@ static USID_ALWAYS_INLINE __u32 tp_route_path(const struct egress_route_value *r
 {
 	if (rv->link_ifindex == USID_EGRESS_GROUP_SENTINEL)
 		return TP_PATH_PUBLIC_NAT;
-	if (rv->link_ifindex == 0)
+	// An ECMP group is one VPC route toward the nodes advertising it, never a
+	// NAT shard.
+	if (rv->link_ifindex == 0 || rv->link_ifindex == USID_EGRESS_ECMP_SENTINEL)
 		return TP_PATH_PRIVATE;
 	__u32 key = 0;
 	struct tp_state_value *st = bpf_map_lookup_elem(&tp_state, &key);
@@ -3248,6 +3732,141 @@ USID_NOINLINE int src_filter_drops(struct __sk_buff *skb)
 	return !src_filter_allows(cfg, ip6->saddr, skb->ifindex) && cfg->mode == SRC_FILTER_MODE_ENFORCE;
 }
 
+static USID_ALWAYS_INLINE void count_tenant_src(__u32 stat)
+{
+	__u64 *count = bpf_map_lookup_elem(&tenant_src_stats, &stat);
+
+	if (count)
+		__sync_fetch_and_add(count, 1);
+}
+
+static USID_ALWAYS_INLINE void record_tenant_src_denial(const __u8 *src, __u32 ifindex)
+{
+	struct tenant_src_denied_key key = { .ifindex = ifindex };
+	__u64 now = bpf_ktime_get_ns();
+
+	__builtin_memcpy(key.src, src, sizeof(key.src));
+
+	struct tenant_src_denied_value *seen = bpf_map_lookup_elem(&tenant_src_denied, &key);
+
+	if (seen) {
+		__sync_fetch_and_add(&seen->count, 1);
+		seen->last_ns = now;
+		seen->last_reason = TENANT_SRC_STAT_DENY_BLOCK;
+		return;
+	}
+
+	struct tenant_src_denied_value fresh = {
+		.count = 1,
+		.last_ns = now,
+		.last_reason = TENANT_SRC_STAT_DENY_BLOCK,
+	};
+
+	bpf_map_update_elem(&tenant_src_denied, &key, &fresh, BPF_NOEXIST);
+}
+
+// tenant_src_in_block reports whether src's first blk->prefixlen bits equal
+// blk->addr's.
+static USID_ALWAYS_INLINE int tenant_src_in_block(const __u8 *src, const struct tenant_block_value *blk)
+{
+#pragma unroll
+	for (int i = 0; i < 16; i++) {
+		int bits = (int) blk->prefixlen - i * 8;
+		__u8 mask;
+
+		if (bits <= 0)
+			return 1;
+		mask = bits >= 8 ? 0xff : (__u8) (0xff << (8 - bits));
+		if ((src[i] & mask) != (blk->addr[i] & mask))
+			return 0;
+	}
+	return 1;
+}
+
+// tenant_src_exempt reports whether a packet may carry a link-local or
+// unspecified source: neighbor discovery (ICMPv6 types 133 to 136 with hop
+// limit 255) and anything to a multicast or link-local destination. Traffic to
+// any other destination, a global or NAT64 one included, never qualifies.
+static USID_ALWAYS_INLINE int tenant_src_exempt(const struct usid_ip6hdr *ip6, void *data_end)
+{
+	const __u8 *dst = ip6->daddr;
+
+	if (dst[0] == 0xff || (dst[0] == 0xfe && (dst[1] & 0xc0) == 0x80))
+		return 1;
+	if (ip6->nexthdr == USID_IPPROTO_ICMPV6 && ip6->hop_limit == 255) {
+		const struct usid_icmp6hdr *icmp = (const void *) (ip6 + 1);
+
+		if ((const void *) (icmp + 1) <= data_end && icmp->type >= 133 && icmp->type <= 136)
+			return 1;
+	}
+	return 0;
+}
+
+// tenant_src_drops decides whether a workload's IPv6 packet, arriving on the
+// attachment at skb->ifindex, must be dropped for a source outside the
+// attachment's block, counting the decision. The effective mode is the larger
+// of the global mode and the row's TENANT_BLOCK_ENFORCE flag, so a row set to
+// enforce is checked in enforce mode whatever the global mode, off included.
+// A link-local or unspecified source is exempt only for neighbor discovery
+// (ICMPv6 types 133 to 136) and duplicate address detection, or toward a
+// multicast or link-local destination; to any other destination it is checked
+// like any source. An attachment with no block row is delivered, counted as a
+// bypass. Other protocols are not examined.
+USID_NOINLINE int tenant_src_drops(struct __sk_buff *skb)
+{
+	__u32 zero = 0;
+	struct tenant_src_config *cfg = bpf_map_lookup_elem(&tenant_src_config_table, &zero);
+	__u32 mode = cfg ? cfg->mode : TENANT_SRC_MODE_OFF;
+	__u32 ifindex = skb->ifindex;
+	struct tenant_block_value *blk = bpf_map_lookup_elem(&tenant_block_table, &ifindex);
+	int has_block = blk && blk->prefixlen != 0 && blk->prefixlen <= 128;
+
+	if (has_block && (blk->flags & TENANT_BLOCK_ENFORCE))
+		mode = TENANT_SRC_MODE_ENFORCE;
+	if (mode == TENANT_SRC_MODE_OFF)
+		return 0;
+
+	void *data = (void *) (long) skb->data;
+	void *data_end = (void *) (long) skb->data_end;
+	struct usid_ethhdr *eth = data;
+	struct usid_ip6hdr *ip6 = (void *) (eth + 1);
+
+	if ((void *) (ip6 + 1) > data_end || eth->h_proto != __builtin_bswap16(USID_ETH_P_IPV6))
+		return 0;
+
+	const __u8 *src = ip6->saddr;
+
+	count_tenant_src(TENANT_SRC_STAT_CHECKED);
+
+	__u8 any = 0;
+
+#pragma unroll
+	for (int i = 0; i < 16; i++)
+		any |= src[i];
+
+	if ((!any || (src[0] == 0xfe && (src[1] & 0xc0) == 0x80)) && tenant_src_exempt(ip6, data_end)) {
+		count_tenant_src(TENANT_SRC_STAT_EXEMPT_LOCAL);
+		return 0;
+	}
+
+	if (!has_block) {
+		count_tenant_src(TENANT_SRC_STAT_BYPASS_UNPOPULATED);
+		return 0;
+	}
+
+	if (tenant_src_in_block(src, blk)) {
+		count_tenant_src(TENANT_SRC_STAT_ALLOWED);
+		return 0;
+	}
+
+	count_tenant_src(TENANT_SRC_STAT_DENY_BLOCK);
+	record_tenant_src_denial(src, ifindex);
+	if (mode != TENANT_SRC_MODE_ENFORCE)
+		return 0;
+	count_tenant_src(TENANT_SRC_STAT_DROPPED);
+	return 1;
+}
+
 // read_be64 composes an 8-byte big-endian buffer into a host-native u64 byte by
 // byte, rather than casting: p is not guaranteed 8-byte aligned, pointing 38
 // bytes into the packet, and some architectures reject unaligned wide loads at
@@ -3442,6 +4061,10 @@ static USID_ALWAYS_INLINE __u16 usid_ip4_hdr_csum(const __u16 *w)
 	return (__u16) ~sum;
 }
 
+// Defined with the listener ICMP errors they share their layouts with.
+__attribute__((noinline)) int vip_icmp_ingress(struct __sk_buff *skb, __u64 block, __u32 argument, __u32 slot);
+__attribute__((noinline)) int vip_siit_icmp_ingress(struct __sk_buff *skb, __u64 block, __u32 argument, __u32 slot);
+
 // vip_siit_ingress translates a client's IPv4 packet to an IPv4 VIP into the
 // IPv6 packet its backend receives (RFC 7915 stateless translation), for the
 // decapsulated packet at USID_L3_OFFSET. The VIP's ingress row, keyed on
@@ -3475,7 +4098,8 @@ static USID_ALWAYS_INLINE __u16 usid_ip4_hdr_csum(const __u16 *w)
 // global function, so the verifier checks it once.
 //
 // Returns USID_SIIT_TRANSLATED, USID_SIIT_PASS when no row applies and the
-// packet is unchanged, USID_SIIT_FRAGMENT, USID_SIIT_UDP_NO_CHECKSUM,
+// packet is unchanged, USID_SIIT_ICMP for an unfragmented ICMPv4 packet, also
+// unchanged, USID_SIIT_FRAGMENT, USID_SIIT_UDP_NO_CHECKSUM,
 // USID_SIIT_IPV4_BACKEND, USID_SIIT_TTL_EXCEEDED, or USID_SIIT_FAILED when a
 // helper failed and the packet may be half-translated. Every caller re-derives
 // its packet pointers afterwards.
@@ -3492,6 +4116,10 @@ __attribute__((noinline)) int vip_siit_ingress(struct __sk_buff *skb, __u64 bloc
 		return USID_SIIT_PASS;
 	if (__builtin_bswap16(ip4.frag_off) & (USID_IPV4_MORE_FRAGMENTS | USID_IPV4_FRAG_OFFSET_MASK))
 		return USID_SIIT_FRAGMENT;
+	// An ICMP error about one of the VIP's flows: the caller passes it to
+	// vip_siit_icmp_ingress.
+	if (ip4.protocol == USID_IPPROTO_ICMP)
+		return USID_SIIT_ICMP;
 	if (ip4.protocol != USID_IPPROTO_TCP && ip4.protocol != USID_IPPROTO_UDP)
 		return USID_SIIT_PASS;
 
@@ -3935,7 +4563,6 @@ static USID_ALWAYS_INLINE __u16 usid_fib_tot_len(struct __sk_buff *skb, __u16 l3
 // Path MTU errors
 // ---------------------------------------------------------------------
 
-#define USID_IPPROTO_ICMP 1
 #define USID_ICMPV6_PACKET_TOO_BIG 2
 #define USID_ICMP_DEST_UNREACH 3
 #define USID_ICMP_FRAG_NEEDED 4
@@ -4034,97 +4661,50 @@ static USID_ALWAYS_INLINE __u32 sum_words(const __u16 *w, int n)
 	return sum;
 }
 
-// send_too_big checks whether a tenant packet about to be encapsulated still
-// fits the fabric, and when it does not, rewrites it into an ICMPv6 Packet Too
-// Big or an ICMPv4 Fragmentation Needed and sends that back to the tenant. The
-// error carries encap_mtu_table's limit, the largest packet that fits once
-// encapsulated, so the tenant's path MTU discovery adapts and its next packets
-// get through. Without it, the uplink drops the packet on transmit and nobody
-// learns why. ip_version is the tenant packet's family. vrf_key names the
-// tenant VRF, for undoing NPTv6 in the quote.
-//
-// A packet the NIC merged with GSO is checked by its segment length, the same
-// rule usid_ingress's FIB lookup uses (usid_fib_tot_len). A merged TCP packet
-// whose segments fit goes on; one whose segments do not gets the error, which
-// makes the tenant's stack resegment.
-//
-// The error's source is the tenant's own gateway, from tenant_gw_table, and
-// its destination is the packet's source. NPTv6 has already rewritten that
-// source to the public prefix by the time this runs, so the quote and the
-// destination are translated back to the tenant's own address first. RFC 6296
-// translation is checksum-neutral, so the quoted checksum stays consistent.
-//
-// The packet is rewritten in place, so it keeps the checksum offload state the
-// tenant's stack gave it. A TCP or UDP packet from a pod or a guest usually
-// arrives as CHECKSUM_PARTIAL, a checksum still to be finished at csum_start +
-// csum_offset, and a helper cannot clear that. A device without checksum
-// offload, such as a tap whose guest did not negotiate it, finishes it on
-// transmit and would write a sum into the middle of the error. So the error is
-// laid out for that: room is pushed at the front until the spot the kernel
-// would write lands on the slot word, and the pad word beside it is chosen so
-// the sum the kernel writes there is exactly the value already there. The
-// error is then correct whether or not anything finishes the checksum. The
-// spot is the transport header's offset plus 16 for TCP and 6 for UDP, which
-// is where the kernel puts csum_start and csum_offset for either, and which
-// usid_pmtu_tap_test.go checks against the kernel. Every other packet gets the
-// UDP layout. That is right for UDP-Lite, whose checksum sits where UDP's does,
-// and costs nothing for a packet with no partial checksum. It is not proven
-// for SCTP, whose offloaded CRC32c is finished differently, or for an IPv6
-// packet whose transport header follows extension headers, since the spot is
-// then further in. Either could reach the tenant with a corrupted error through
-// a device without checksum offload.
-//
-// Never sent: an error about an ICMP error, an error past the rate limit, and
-// an error for an attachment with no gateway in the packet's family. IPv4
-// without DF is dropped too, since this datapath does not fragment. Each is
-// counted in pmtu_stats.
-//
-// A global function, for the same reason as clamp_tcp_mss.
-__attribute__((noinline)) int send_too_big(struct __sk_buff *skb, __u32 ip_version, __u64 vrf_key,
-					   __u32 extra_overhead)
+// How pmtu_build rewrites an address inside the quote, so the quote shows the
+// packet as its sender sent it. NPTv6 is checksum-neutral (RFC 6296), so the
+// quoted checksum stays consistent either way.
+#define PMTU_NPT_NONE 0
+// The quote's source is the tenant's, already rewritten to the public prefix
+// on its way out: rewrite it back to the tenant's own address.
+#define PMTU_NPT_SRC_TO_ULA 1
+// The quote's destination is the tenant's, rewritten from the public prefix on
+// its way in: rewrite it back to the public address the sender used.
+#define PMTU_NPT_DST_TO_PUBLIC 2
+
+// pmtu_parse reads where the transport header of the packet at
+// USID_L3_OFFSET starts, relative to the IP header, its protocol and, for
+// IPv4, the fragment field. It returns -1 when those cannot be read.
+static USID_ALWAYS_INLINE int pmtu_parse(struct __sk_buff *skb, __u32 ip_version, __u32 *l4_off, __u8 *proto,
+					 __be16 *frag_off)
 {
-	__u32 cfg_key = 0;
-	__u32 *limit_p = bpf_map_lookup_elem(&encap_mtu_table, &cfg_key);
-
-	if (!limit_p)
-		return PMTU_FITS;
-
-	__u32 limit = *limit_p;
-	limit = limit > extra_overhead ? limit - extra_overhead : 0;
-
-	if (limit == 0)
-		return PMTU_FITS; // check off, or not configured yet
-	if (skb->len <= USID_L3_OFFSET)
-		return PMTU_FITS;
-
-	__u32 l3_len = skb->len - USID_L3_OFFSET;
-
-	if (l3_len <= limit)
-		return PMTU_FITS;
-
-	__u32 l4_off;
-	__u8 proto;
-	__be16 frag_off = 0;
-
+	*frag_off = 0;
 	if (ip_version == 6) {
-		if (bpf_skb_load_bytes(skb, USID_L3_OFFSET + USID_OFFSETOF(struct usid_ip6hdr, nexthdr), &proto, 1))
-			return PMTU_FITS;
-		l4_off = sizeof(struct usid_ip6hdr);
-	} else {
-		__u8 ver_ihl;
-
-		if (bpf_skb_load_bytes(skb, USID_L3_OFFSET, &ver_ihl, 1) ||
-		    bpf_skb_load_bytes(skb, USID_L3_OFFSET + USID_OFFSETOF(struct usid_iphdr, frag_off), &frag_off, 2) ||
-		    bpf_skb_load_bytes(skb, USID_L3_OFFSET + USID_OFFSETOF(struct usid_iphdr, protocol), &proto, 1))
-			return PMTU_FITS;
-		l4_off = (__u32) (ver_ihl & 0x0F) * 4;
-		if (l4_off < USID_IPV4_MIN_HDR_LEN)
-			return PMTU_FITS;
+		if (bpf_skb_load_bytes(skb, USID_L3_OFFSET + USID_OFFSETOF(struct usid_ip6hdr, nexthdr), proto, 1))
+			return -1;
+		*l4_off = sizeof(struct usid_ip6hdr);
+		return 0;
 	}
 
-	if (usid_fib_tot_len(skb, l3_len > 0xFFFF ? 0xFFFF : (__u16) l3_len, l4_off, proto) <= limit)
-		return PMTU_FITS;
+	__u8 ver_ihl;
 
+	if (bpf_skb_load_bytes(skb, USID_L3_OFFSET, &ver_ihl, 1) ||
+	    bpf_skb_load_bytes(skb, USID_L3_OFFSET + USID_OFFSETOF(struct usid_iphdr, frag_off), frag_off, 2) ||
+	    bpf_skb_load_bytes(skb, USID_L3_OFFSET + USID_OFFSETOF(struct usid_iphdr, protocol), proto, 1))
+		return -1;
+	*l4_off = (__u32) (ver_ihl & 0x0F) * 4;
+	return *l4_off < USID_IPV4_MIN_HDR_LEN ? -1 : 0;
+}
+
+// pmtu_refuse reports whether a packet too big for where it is going must be
+// dropped without an error: an IPv4 packet without DF, which this datapath
+// does not fragment and RFC 1191 sends no error for, and an ICMP error, which
+// is never answered with another (RFC 4443 section 2.4, RFC 1122 section
+// 3.2.2). It counts the reason and returns PMTU_DROPPED, or PMTU_FITS when an
+// error may be sent.
+static USID_ALWAYS_INLINE int pmtu_refuse(struct __sk_buff *skb, __u32 ip_version, __u32 l4_off, __u8 proto,
+					  __be16 frag_off)
+{
 	if (ip_version == 4 && !(__builtin_bswap16(frag_off) & USID_IPV4_DF)) {
 		count_pmtu_stat(PMTU_STAT_DROPPED_NO_DF);
 		return PMTU_DROPPED;
@@ -4149,24 +4729,68 @@ __attribute__((noinline)) int send_too_big(struct __sk_buff *skb, __u32 ip_versi
 			return PMTU_DROPPED;
 		}
 	}
+	return PMTU_FITS;
+}
 
-	__u32 ifindex = skb->ifindex;
-	struct tenant_gw_value *gw = bpf_map_lookup_elem(&tenant_gw_table, &ifindex);
-
-	if (!gw) {
-		count_pmtu_stat(PMTU_STAT_NO_GATEWAY);
-		return PMTU_DROPPED;
-	}
-
-	// Copied to the stack as whole words: gw6 in src[0..3], gw4 in src[4].
+// pmtu_scratch holds pmtu_build's buffers, off the stack: usid_ingress calls
+// send_too_big_inbound with a large frame of its own, and the two together
+// must fit the verifier's 512-byte limit.
+struct pmtu_scratch {
+	__u16 msg[USID_PMTU_MSG_WORDS];
+	__u16 words[10];
 	__u32 src[5];
+	__u8 macs[12];
+};
 
-	__builtin_memcpy(src, gw, sizeof(src));
-	if ((ip_version == 6 ? (src[0] | src[1] | src[2] | src[3]) : src[4]) == 0) {
-		count_pmtu_stat(PMTU_STAT_NO_GATEWAY);
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct pmtu_scratch);
+} pmtu_scratch SEC(".maps");
+
+// pmtu_build rewrites the packet at USID_L3_OFFSET, in place, into an ICMPv6
+// Packet Too Big or an ICMPv4 Fragmentation Needed carrying mtu, addressed to
+// the packet's source. The error comes from src, gw6 in src[0..3] and gw4 in
+// src[4], or, with from_dst set, from the packet's own destination, which
+// pmtu_build writes into src. npt_mode rewrites the quote first (PMTU_NPT_*,
+// with vrf_key naming the tenant VRF). The Ethernet header gets the packet's
+// two MAC addresses swapped; a caller that sends the error anywhere but back
+// out the device it arrived on writes its own.
+//
+// It takes a token from pmtu_icmp_bucket first. It returns 0 with the packet
+// rewritten, or PMTU_DROPPED after counting why, with the packet possibly
+// half-rewritten when a helper failed.
+//
+// The packet is rewritten in place, so it keeps the checksum offload state its
+// sender gave it. A TCP or UDP packet from a pod or a guest usually arrives as
+// CHECKSUM_PARTIAL, a checksum still to be finished at csum_start +
+// csum_offset, and a helper cannot clear that. A device without checksum
+// offload, such as a tap whose guest did not negotiate it, finishes it on
+// transmit and would write a sum into the middle of the error. So the error is
+// laid out for that: room is pushed at the front until the spot the kernel
+// would write lands on the slot word, and the pad word beside it is chosen so
+// the sum the kernel writes there is exactly the value already there. The
+// error is then correct whether or not anything finishes the checksum. The
+// spot is the transport header's offset plus 16 for TCP and 6 for UDP, which
+// is where the kernel puts csum_start and csum_offset for either, and which
+// usid_pmtu_tap_test.go checks against the kernel. Every other packet gets the
+// UDP layout. That is right for UDP-Lite, whose checksum sits where UDP's does,
+// and costs nothing for a packet with no partial checksum. It is not proven
+// for SCTP, whose offloaded CRC32c is finished differently, or for an IPv6
+// packet whose transport header follows extension headers, since the spot is
+// then further in. Either could reach the tenant with a corrupted error through
+// a device without checksum offload.
+static USID_ALWAYS_INLINE int pmtu_build(struct __sk_buff *skb, __u32 ip_version, __u32 l4_off, __u8 proto,
+					 __u32 mtu, __u32 *src, int from_dst, __u64 vrf_key, int npt_mode)
+{
+	__u32 zero = 0;
+	struct pmtu_scratch *sc = bpf_map_lookup_elem(&pmtu_scratch, &zero);
+
+	if (!sc) {
+		count_pmtu_stat(PMTU_STAT_BUILD_FAILED);
 		return PMTU_DROPPED;
 	}
-
 	if (!take_pmtu_token()) {
 		count_pmtu_stat(PMTU_STAT_RATE_LIMITED);
 		return PMTU_DROPPED;
@@ -4174,11 +4798,11 @@ __attribute__((noinline)) int send_too_big(struct __sk_buff *skb, __u32 ip_versi
 
 	// Everything needed from the original packet is read before it is resized:
 	// its two MAC addresses, and the quote.
-	__u8 macs[12];
-	__u16 msg[USID_PMTU_MSG_WORDS] __attribute__((aligned(4)));
+	__u8 *macs = sc->macs;
+	__u16 *msg = sc->msg;
 
-	__builtin_memset(msg, 0, sizeof(msg));
-	if (bpf_skb_load_bytes(skb, 0, macs, sizeof(macs)) ||
+	__builtin_memset(sc->msg, 0, sizeof(sc->msg));
+	if (bpf_skb_load_bytes(skb, 0, macs, sizeof(sc->macs)) ||
 	    bpf_skb_load_bytes(skb, USID_L3_OFFSET, &msg[4], USID_PMTU_QUOTE_LEN)) {
 		count_pmtu_stat(PMTU_STAT_BUILD_FAILED);
 		return PMTU_DROPPED;
@@ -4186,11 +4810,20 @@ __attribute__((noinline)) int send_too_big(struct __sk_buff *skb, __u32 ip_versi
 
 	__u8 *quote = (__u8 *) &msg[4];
 
-	if (ip_version == 6) {
+	if (from_dst) {
+		if (ip_version == 6)
+			__builtin_memcpy(src, &quote[USID_OFFSETOF(struct usid_ip6hdr, daddr)], 16);
+		else
+			__builtin_memcpy(&src[4], &quote[USID_OFFSETOF(struct usid_iphdr, daddr)], 4);
+	}
+
+	if (ip_version == 6 && npt_mode != PMTU_NPT_NONE) {
 		struct nptv6_value *npt = bpf_map_lookup_elem(&nptv6_table, &vrf_key);
 
-		if (npt)
+		if (npt && npt_mode == PMTU_NPT_SRC_TO_ULA)
 			apply_nptv6(&quote[USID_OFFSETOF(struct usid_ip6hdr, saddr)], npt, 0 /* inbound: public -> ULA */);
+		else if (npt)
+			apply_nptv6(&quote[USID_OFFSETOF(struct usid_ip6hdr, daddr)], npt, 1 /* outbound: ULA -> public */);
 	}
 
 	// Lay the error out so the kernel's checksum spot, if it has one, lands on
@@ -4226,8 +4859,8 @@ __attribute__((noinline)) int send_too_big(struct __sk_buff *skb, __u32 ip_versi
 
 	if (ip_version == 6) {
 		hdr[0] = USID_ICMPV6_PACKET_TOO_BIG;
-		__u32 mtu = __builtin_bswap32(limit);
-		__builtin_memcpy(&hdr[4], &mtu, 4);
+		__u32 mtu_be = __builtin_bswap32(mtu);
+		__builtin_memcpy(&hdr[4], &mtu_be, 4);
 
 		// The pseudo-header: source, destination, upper-layer length, next
 		// header, the last two as 32-bit words.
@@ -4238,8 +4871,8 @@ __attribute__((noinline)) int send_too_big(struct __sk_buff *skb, __u32 ip_versi
 	} else {
 		hdr[0] = USID_ICMP_DEST_UNREACH;
 		hdr[1] = USID_ICMP_FRAG_NEEDED;
-		__u16 mtu = __builtin_bswap16((__u16) limit);
-		__builtin_memcpy(&hdr[6], &mtu, 2);
+		__u16 mtu_be = __builtin_bswap16((__u16) mtu);
+		__builtin_memcpy(&hdr[6], &mtu_be, 2);
 	}
 	msg[1] = (__u16) ~csum_fold16(pseudo_sum + sum_words(msg, USID_PMTU_MSG_WORDS));
 
@@ -4299,12 +4932,92 @@ __attribute__((noinline)) int send_too_big(struct __sk_buff *skb, __u32 ip_versi
 
 		// Summed from a stack copy, since the header in the packet is only
 		// 2-byte aligned.
-		__u16 words[10] __attribute__((aligned(4)));
+		__u16 *words = sc->words;
 
-		__builtin_memcpy(words, ip4, sizeof(words));
+		__builtin_memcpy(words, ip4, sizeof(sc->words));
 		ip4->check = (__u16) ~csum_fold16(sum_words(words, 10));
 		__builtin_memcpy(icmp, msg, USID_PMTU_MSG_LEN);
 	}
+	return 0;
+}
+
+// send_too_big checks whether a tenant packet about to be encapsulated still
+// fits the fabric, and when it does not, rewrites it into an ICMPv6 Packet Too
+// Big or an ICMPv4 Fragmentation Needed (pmtu_build) and sends that back to
+// the tenant. The error carries encap_mtu_table's limit, the largest packet
+// that fits once encapsulated, so the tenant's path MTU discovery adapts and
+// its next packets get through. Without it, the uplink drops the packet on
+// transmit and nobody learns why. ip_version is the tenant packet's family.
+// vrf_key names the tenant VRF, for undoing NPTv6 in the quote.
+//
+// A packet the NIC merged with GSO is checked by its segment length, the same
+// rule usid_ingress's FIB lookup uses (usid_fib_tot_len). A merged TCP packet
+// whose segments fit goes on; one whose segments do not gets the error, which
+// makes the tenant's stack resegment.
+//
+// The error's source is the tenant's own gateway, from tenant_gw_table, and
+// its destination is the packet's source. NPTv6 has already rewritten that
+// source to the public prefix by the time this runs, so the quote and the
+// destination are translated back to the tenant's own address first.
+//
+// Never sent: an error about an ICMP error, an error past the rate limit, and
+// an error for an attachment with no gateway in the packet's family. IPv4
+// without DF is dropped too, since this datapath does not fragment. Each is
+// counted in pmtu_stats.
+//
+// A global function, for the same reason as clamp_tcp_mss.
+__attribute__((noinline)) int send_too_big(struct __sk_buff *skb, __u32 ip_version, __u64 vrf_key,
+					   __u32 extra_overhead)
+{
+	__u32 cfg_key = 0;
+	__u32 *limit_p = bpf_map_lookup_elem(&encap_mtu_table, &cfg_key);
+
+	if (!limit_p)
+		return PMTU_FITS;
+
+	__u32 limit = *limit_p;
+	limit = limit > extra_overhead ? limit - extra_overhead : 0;
+
+	if (limit == 0)
+		return PMTU_FITS; // check off, or not configured yet
+	if (skb->len <= USID_L3_OFFSET)
+		return PMTU_FITS;
+
+	__u32 l3_len = skb->len - USID_L3_OFFSET;
+
+	if (l3_len <= limit)
+		return PMTU_FITS;
+
+	__u32 l4_off;
+	__u8 proto;
+	__be16 frag_off;
+
+	if (pmtu_parse(skb, ip_version, &l4_off, &proto, &frag_off))
+		return PMTU_FITS;
+	if (usid_fib_tot_len(skb, l3_len > 0xFFFF ? 0xFFFF : (__u16) l3_len, l4_off, proto) <= limit)
+		return PMTU_FITS;
+	if (pmtu_refuse(skb, ip_version, l4_off, proto, frag_off))
+		return PMTU_DROPPED;
+
+	__u32 ifindex = skb->ifindex;
+	struct tenant_gw_value *gw = bpf_map_lookup_elem(&tenant_gw_table, &ifindex);
+
+	if (!gw) {
+		count_pmtu_stat(PMTU_STAT_NO_GATEWAY);
+		return PMTU_DROPPED;
+	}
+
+	// Copied to the stack as whole words: gw6 in src[0..3], gw4 in src[4].
+	__u32 src[5];
+
+	__builtin_memcpy(src, gw, sizeof(src));
+	if ((ip_version == 6 ? (src[0] | src[1] | src[2] | src[3]) : src[4]) == 0) {
+		count_pmtu_stat(PMTU_STAT_NO_GATEWAY);
+		return PMTU_DROPPED;
+	}
+
+	if (pmtu_build(skb, ip_version, l4_off, proto, limit, src, 0, vrf_key, PMTU_NPT_SRC_TO_ULA))
+		return PMTU_DROPPED;
 
 	// Back out the interface it came in on, toward the tenant.
 	if (bpf_redirect(ifindex, 0) != TC_ACT_REDIRECT) {
@@ -4312,6 +5025,48 @@ __attribute__((noinline)) int send_too_big(struct __sk_buff *skb, __u32 ip_versi
 		return PMTU_DROPPED;
 	}
 	count_pmtu_stat(ip_version == 6 ? PMTU_STAT_TOO_BIG_SENT_IPV6 : PMTU_STAT_FRAG_NEEDED_SENT_IPV4);
+	return PMTU_SENT;
+}
+
+// send_too_big_inbound rewrites a packet too big for the tenant interface it
+// is being delivered to into an ICMPv6 Packet Too Big or an ICMPv4
+// Fragmentation Needed carrying that interface's mtu, from the packet's own
+// destination to its source (pmtu_build). The caller sends it. With
+// npt_applied set, the destination was rewritten from the public prefix on
+// the way in, and the quote is rewritten back so the sender can match it.
+//
+// Never built: an error about an ICMP error, an error past the rate limit,
+// and one for IPv4 without DF. Each is counted in pmtu_stats. It returns
+// PMTU_SENT with the error built, or PMTU_DROPPED, with the packet possibly
+// half-rewritten.
+//
+// A global function, for the same reason as clamp_tcp_mss.
+__attribute__((noinline)) int send_too_big_inbound(struct __sk_buff *skb, __u32 ip_version, __u32 mtu, __u64 vrf_key,
+						   __u32 npt_applied)
+{
+	__u32 l4_off;
+	__u8 proto;
+	__be16 frag_off;
+
+	if (skb->len <= USID_L3_OFFSET || pmtu_parse(skb, ip_version, &l4_off, &proto, &frag_off)) {
+		count_pmtu_stat(PMTU_STAT_BUILD_FAILED);
+		return PMTU_DROPPED;
+	}
+	if (pmtu_refuse(skb, ip_version, l4_off, proto, frag_off))
+		return PMTU_DROPPED;
+
+	// pmtu_build writes the source, the packet's destination, here.
+	__u32 zero = 0;
+	struct pmtu_scratch *sc = bpf_map_lookup_elem(&pmtu_scratch, &zero);
+
+	if (!sc) {
+		count_pmtu_stat(PMTU_STAT_BUILD_FAILED);
+		return PMTU_DROPPED;
+	}
+	__builtin_memset(sc->src, 0, sizeof(sc->src));
+	if (pmtu_build(skb, ip_version, l4_off, proto, mtu, sc->src, 1, vrf_key,
+		       npt_applied ? PMTU_NPT_DST_TO_PUBLIC : PMTU_NPT_NONE))
+		return PMTU_DROPPED;
 	return PMTU_SENT;
 }
 
@@ -4481,7 +5236,10 @@ static USID_ALWAYS_INLINE int icmp6_err_to_icmp4(const __u8 *in, __u8 *out)
 // listener_icmp_error turns an ICMPv6 error an Edge public listener sends about
 // one of its VIP flows into the error the flow's client expects from the VIP,
 // for the packet at USID_L3_OFFSET from listener host link ifindex. The caller
-// sends it out the public uplink as it does a VIP reply.
+// sends it out the public uplink as it does a VIP reply. An ifindex of 0 is
+// any other tenant link, a VIP's backend: it has no listener address to
+// check, so the error must come from the address the quoted packet was sent
+// to, which is the backend's own.
 //
 // The error is matched through the packet it quotes, which is the client's
 // packet as the listener received it: from the client to the link's own
@@ -4543,10 +5301,16 @@ __attribute__((noinline)) int listener_icmp_error(struct __sk_buff *skb, __u64 b
 	    payload_len > skb->len - USID_L3_OFFSET - (__u32) sizeof(struct usid_ip6hdr))
 		return USID_LISTENER_ICMP_DROP;
 
-	struct edge_link_value *link = bpf_map_lookup_elem(&edge_link_table, &ifindex);
-
-	if (!link || !usid_addr_eq(f->q6.daddr, link->addr) || !usid_addr_eq(f->q6.saddr, f->ip6.daddr))
+	if (!usid_addr_eq(f->q6.saddr, f->ip6.daddr))
 		return USID_LISTENER_ICMP_DROP;
+	if (ifindex) {
+		struct edge_link_value *link = bpf_map_lookup_elem(&edge_link_table, &ifindex);
+
+		if (!link || !usid_addr_eq(f->q6.daddr, link->addr))
+			return USID_LISTENER_ICMP_DROP;
+	} else if (!usid_addr_eq(f->q6.daddr, f->ip6.saddr)) {
+		return USID_LISTENER_ICMP_DROP;
+	}
 
 	__be16 qdport;
 
@@ -4759,8 +5523,446 @@ __attribute__((noinline)) int listener_icmp_error(struct __sk_buff *skb, __u64 b
 	return USID_LISTENER_ICMP_SENT;
 }
 
-static USID_ALWAYS_INLINE int parse_service_packet(struct __sk_buff *skb, __be16 h_proto,
-						    struct service_fib_scratch_value *scratch);
+// ---------------------------------------------------------------------
+// Inbound ICMP errors about VIP flows
+// ---------------------------------------------------------------------
+
+// A backend replies to a VIP's client from the VIP, so an ICMP error a router
+// sends about that reply, a Packet Too Big from a link narrower than the
+// client's above all, is addressed to the VIP. galactic-gateway forwards it,
+// unmodified, to the backend's node, the way it forwards a request. Untouched,
+// its destination would be the VIP and its quote a packet from the VIP's
+// address and port, which no socket on the backend holds, so the backend would
+// never lower its path MTU. vip_icmp_ingress and vip_siit_icmp_ingress
+// translate it to the backend the way vip_xlat_table translates a request,
+// the reverse of what listener_icmp_error does for an error a listener sends.
+//
+// The VIP row is found through the quote, a reply from the VIP's port to the
+// client: the ingress row for the error's destination, the quoted protocol and
+// the quoted source port. Only an error whose quote is TCP or UDP from that
+// VIP, with at least its first 8 transport bytes, can match.
+
+// struct vip_icmp_scratch holds the buffers of vip_siit_icmp_ingress and
+// vip_icmp_ingress, which on top of usid_ingress's frame outgrow the BPF
+// stack. vip_siit_icmp_ingress uses v4, v6 and to: the IPv4 error's front as
+// read, its IPv6 translation, and the IPv6 pseudo-header and message front a
+// checksum diff puts in. vip_icmp_ingress uses v6 for the error's front as
+// read and d6 for the backend's address and its two checksum diffs;
+// vip_siit_icmp_ingress also uses d4 for its lookup key and quote diff.
+struct vip_icmp_scratch {
+	union listener_icmp4_buf v4;
+	struct listener_icmp_front v6;
+	__be32 to[10 + (sizeof(struct listener_icmp_front) - sizeof(struct usid_ip6hdr)) / 4];
+	struct {
+		__u8 backend[16];
+		__be32 from[5], to[5];
+		__be32 ifrom[10], ito[10];
+	} d6;
+	struct {
+		__u8 key[16];
+		__be32 qfrom[3], qto[9];
+	} d4;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct vip_icmp_scratch);
+} vip_icmp_scratch SEC(".maps");
+
+// icmp4_err_to_icmp6 writes into out the ICMPv6 header (checksum zero) that
+// RFC 7915 section 4.2 translates the ICMPv4 error header in to, and returns
+// 0, or 1 for an error the RFC drops or this translator does not carry.
+// Fragmentation Needed becomes Packet Too Big, its MTU raised by the 20 bytes
+// the IPv6 header adds; one reporting no MTU, from a router predating RFC
+// 1191, is not translated.
+static USID_ALWAYS_INLINE int icmp4_err_to_icmp6(const __u8 *in, __u8 *out)
+{
+	__u8 code = in[1];
+
+	__builtin_memset(out, 0, 8);
+	if (in[0] == USID_ICMP_TIME_EXCEEDED) {
+		out[0] = USID_ICMPV6_TIME_EXCEEDED;
+		out[1] = code;
+		return 0;
+	}
+	if (in[0] != USID_ICMP_DEST_UNREACH)
+		return 1;
+
+	out[0] = USID_ICMPV6_DEST_UNREACH;
+	switch (code) {
+	case 0: // net unreachable
+	case 1: // host unreachable
+	case 5: // source route failed
+	case 6: // destination network unknown
+	case 7: // destination host unknown
+	case 8: // source host isolated
+	case 11: // network unreachable for TOS
+	case 12: // host unreachable for TOS
+		out[1] = 0; // no route to destination
+		return 0;
+	case 9: // network administratively prohibited
+	case 10: // host administratively prohibited
+	case 13: // communication administratively prohibited
+	case 15: // precedence cutoff in effect
+		out[1] = 1; // communication administratively prohibited
+		return 0;
+	case 3: // port unreachable
+		out[1] = 4;
+		return 0;
+	case 2: // protocol unreachable: Unrecognized Next Header, at Next Header
+		out[0] = USID_ICMPV6_PARAM_PROBLEM;
+		out[1] = 1;
+		out[7] = 6;
+		return 0;
+	case USID_ICMP_FRAG_NEEDED: {
+		__u32 mtu = ((__u32) in[6] << 8) | in[7];
+
+		if (mtu == 0)
+			return 1;
+		mtu += USID_V6_V4_HDR_DELTA;
+		out[0] = USID_ICMPV6_PACKET_TOO_BIG;
+		out[1] = 0;
+		out[4] = (__u8) (mtu >> 24);
+		out[5] = (__u8) (mtu >> 16);
+		out[6] = (__u8) (mtu >> 8);
+		out[7] = (__u8) mtu;
+		return 0;
+	}
+	}
+	return 1;
+}
+
+// vip_icmp_ingress translates an ICMPv6 Destination Unreachable, Packet Too
+// Big or Time Exceeded about an IPv6 VIP's flow to its backend, for the
+// decapsulated packet at USID_L3_OFFSET: the error's destination and the
+// quote's source become the backend's address, and the quoted source port the
+// backend's port. The quoted transport checksum moves with them when the quote
+// holds it, a zero UDP checksum staying zero, and the ICMPv6 checksum moves by
+// its pseudo-header's destination and the quote's changes.
+//
+// Returns USID_SIIT_TRANSLATED, USID_SIIT_PASS for a packet that is not such
+// an error or matches no row, unchanged, or USID_SIIT_FAILED when a helper
+// failed and the packet may be half-rewritten. Every caller re-derives its
+// packet pointers afterwards.
+//
+// A global function, so the verifier checks it once.
+__attribute__((noinline)) int vip_icmp_ingress(struct __sk_buff *skb, __u64 block, __u32 argument, __u32 slot)
+{
+	__u32 zero = 0;
+	struct vip_icmp_scratch *s = bpf_map_lookup_elem(&vip_icmp_scratch, &zero);
+
+	if (!s)
+		return USID_SIIT_PASS;
+
+	struct listener_icmp_front *f = &s->v6;
+
+	if (bpf_skb_load_bytes(skb, USID_L3_OFFSET, f, sizeof(*f)))
+		return USID_SIIT_PASS;
+	if ((f->ip6.vtc_flow[0] >> 4) != 6 || f->ip6.nexthdr != USID_IPPROTO_ICMPV6 ||
+	    f->icmp[0] < USID_ICMPV6_DEST_UNREACH || f->icmp[0] > USID_ICMPV6_TIME_EXCEEDED)
+		return USID_SIIT_PASS;
+	if ((f->q6.vtc_flow[0] >> 4) != 6 || (f->q6.nexthdr != USID_IPPROTO_TCP && f->q6.nexthdr != USID_IPPROTO_UDP) ||
+	    !usid_addr_eq(f->q6.saddr, f->ip6.daddr))
+		return USID_SIIT_PASS;
+
+	__u32 payload_len = __builtin_bswap16(f->ip6.payload_len);
+
+	if (payload_len < sizeof(*f) - sizeof(f->ip6) ||
+	    payload_len > skb->len - USID_L3_OFFSET - (__u32) sizeof(struct usid_ip6hdr))
+		return USID_SIIT_PASS;
+
+	__be16 qsport;
+
+	__builtin_memcpy(&qsport, &f->ql4[0], sizeof(qsport));
+
+	__u8 qproto = f->q6.nexthdr;
+	struct vip_xlat_value *vv = lookup_vip_xlat(block, (__u16) argument, (__u16) slot, qproto,
+						    USID_VIP_XLAT_DIR_INGRESS, qsport, f->ip6.daddr);
+
+	if (!vv || usid_is_v4_mapped(vv->addr))
+		return USID_SIIT_PASS;
+
+	__u8 *backend = s->d6.backend;
+	__be16 bport = vv->port ? vv->port : qsport;
+
+	__builtin_memcpy(backend, vv->addr, 16);
+
+	__u32 is_udp = qproto == USID_IPPROTO_UDP;
+	__u32 qcsum_off = USID_L3_OFFSET + USID_LISTENER_ICMP_QL4_OFF + (is_udp ? USID_UDP_CSUM_OFFSET : USID_TCP_CSUM_OFFSET);
+	__u16 qcsum = 0;
+	int have_qcsum = 0;
+
+	if (is_udp) {
+		__builtin_memcpy(&qcsum, &f->ql4[USID_UDP_CSUM_OFFSET], sizeof(qcsum));
+		have_qcsum = qcsum != 0;
+	} else if (payload_len >= USID_LISTENER_ICMP_QL4_OFF - sizeof(struct usid_ip6hdr) + USID_TCP_CSUM_OFFSET + 2 &&
+		   !bpf_skb_load_bytes(skb, qcsum_off, &qcsum, sizeof(qcsum))) {
+		have_qcsum = 1;
+	}
+
+	__u16 icsum;
+
+	__builtin_memcpy(&icsum, &f->icmp[2], sizeof(icsum));
+
+	// The quoted pseudo-header's source and the source port.
+	__be32 *from = s->d6.from, *to = s->d6.to;
+
+	__builtin_memset(from, 0, sizeof(s->d6.from));
+	__builtin_memset(to, 0, sizeof(s->d6.to));
+	__builtin_memcpy(from, f->q6.saddr, 16);
+	__builtin_memcpy(&from[4], &qsport, 2);
+	__builtin_memcpy(to, backend, 16);
+	__builtin_memcpy(&to[4], &bport, 2);
+
+	__s64 qdiff = bpf_csum_diff(from, sizeof(s->d6.from), to, sizeof(s->d6.to), 0);
+
+	if (qdiff < 0)
+		return USID_SIIT_PASS;
+
+	__u16 new_qcsum = have_qcsum ? csum_adjust(qcsum, qdiff) : qcsum;
+
+	// The ICMPv6 checksum covers the pseudo-header's destination and the
+	// whole quote, so it moves by the same fields plus the outer destination
+	// and the quoted checksum.
+	__be32 *ifrom = s->d6.ifrom, *ito = s->d6.ito;
+
+	__builtin_memset(ifrom, 0, sizeof(s->d6.ifrom));
+	__builtin_memset(ito, 0, sizeof(s->d6.ito));
+	__builtin_memcpy(ifrom, f->ip6.daddr, 16);
+	__builtin_memcpy(&ifrom[4], from, 20);
+	__builtin_memcpy(&ifrom[9], &qcsum, 2);
+	__builtin_memcpy(ito, backend, 16);
+	__builtin_memcpy(&ito[4], to, 20);
+	__builtin_memcpy(&ito[9], &new_qcsum, 2);
+
+	__s64 idiff = bpf_csum_diff(ifrom, sizeof(s->d6.ifrom), ito, sizeof(s->d6.ito), 0);
+
+	if (idiff < 0)
+		return USID_SIIT_PASS;
+
+	__u16 new_icsum = csum_adjust(icsum, idiff);
+	__u32 q6_off = USID_L3_OFFSET + (__u32) sizeof(struct usid_ip6hdr) + 8;
+
+	if (bpf_skb_store_bytes(skb, USID_L3_OFFSET + USID_OFFSETOF(struct usid_ip6hdr, daddr), backend, 16,
+				BPF_F_RECOMPUTE_CSUM) ||
+	    bpf_skb_store_bytes(skb, q6_off + USID_OFFSETOF(struct usid_ip6hdr, saddr), backend, 16,
+				BPF_F_RECOMPUTE_CSUM) ||
+	    bpf_skb_store_bytes(skb, USID_L3_OFFSET + USID_LISTENER_ICMP_QL4_OFF, &bport, 2, BPF_F_RECOMPUTE_CSUM) ||
+	    (have_qcsum && bpf_skb_store_bytes(skb, qcsum_off, &new_qcsum, 2, BPF_F_RECOMPUTE_CSUM)) ||
+	    bpf_skb_store_bytes(skb, USID_L3_OFFSET + (__u32) sizeof(struct usid_ip6hdr) + 2, &new_icsum, 2,
+				BPF_F_RECOMPUTE_CSUM))
+		return USID_SIIT_FAILED;
+	return USID_SIIT_TRANSLATED;
+}
+
+// vip_siit_icmp_ingress is vip_icmp_ingress for an IPv4 VIP, whose IPv6-only
+// backend needs the error as ICMPv6: an ICMPv4 Destination Unreachable or Time
+// Exceeded, translated as RFC 7915 section 4.2 specifies
+// (icmp4_err_to_icmp6), from the router's 64:ff9b:: address to the backend.
+// The quote becomes the backend's IPv6 reply: from the backend's address and
+// port to the client's 64:ff9b:: address. The IPv6 headers are built as
+// vip_siit_ingress builds one, the outer hop limit from the TTL less one, and
+// the whole quote is kept. The quoted transport checksum is updated when the
+// quote holds it, a zero UDP checksum staying zero, and the ICMPv6 checksum
+// is the ICMPv4 one plus the pseudo-header and with the rebuilt front swapped
+// in, which holds because the bytes after the front keep their parity.
+//
+// Only an error and a quote without IPv4 options are translated. The caller
+// has already refused a fragment.
+//
+// The header pair grows by 40 bytes, 20 each, so bpf_skb_change_proto and a
+// 20-byte bpf_skb_adjust_room insert 40 bytes inside the front, which is then
+// written whole from the scratch buffer. The bytes after it are already in
+// place.
+//
+// Returns USID_SIIT_TRANSLATED, USID_SIIT_PASS for a packet that is not such
+// an error, matches no row or is one RFC 7915 does not translate, unchanged,
+// USID_SIIT_TTL_EXCEEDED for a matched error with a TTL of 1 or less, also
+// unchanged, or USID_SIIT_FAILED when a helper failed and the packet may be
+// half-translated. Every caller re-derives its packet pointers afterwards.
+//
+// A global function, so the verifier checks it once.
+__attribute__((noinline)) int vip_siit_icmp_ingress(struct __sk_buff *skb, __u64 block, __u32 argument, __u32 slot)
+{
+	__u32 zero = 0;
+	struct vip_icmp_scratch *s = bpf_map_lookup_elem(&vip_icmp_scratch, &zero);
+
+	if (!s)
+		return USID_SIIT_PASS;
+
+	struct listener_icmp4_front *o = &s->v4.h;
+
+	if (bpf_skb_load_bytes(skb, USID_L3_OFFSET, o, sizeof(*o)))
+		return USID_SIIT_PASS;
+	if (o->ip4.ver_ihl != 0x45 || o->ip4.protocol != USID_IPPROTO_ICMP)
+		return USID_SIIT_PASS;
+	__u32 qsaddr, vip4;
+
+	__builtin_memcpy(&qsaddr, o->q4.saddr, 4);
+	__builtin_memcpy(&vip4, o->ip4.daddr, 4);
+	if (o->q4.ver_ihl != 0x45 || (o->q4.protocol != USID_IPPROTO_TCP && o->q4.protocol != USID_IPPROTO_UDP) ||
+	    (__builtin_bswap16(o->q4.frag_off) & USID_IPV4_FRAG_OFFSET_MASK) || qsaddr != vip4)
+		return USID_SIIT_PASS;
+
+	__u32 tot_len = __builtin_bswap16(o->ip4.tot_len);
+	__u32 q_tot_len = __builtin_bswap16(o->q4.tot_len);
+
+	if (tot_len < sizeof(*o) || tot_len > skb->len - USID_L3_OFFSET || q_tot_len < USID_IPV4_MIN_HDR_LEN)
+		return USID_SIIT_PASS;
+
+	struct listener_icmp_front *n = &s->v6;
+
+	if (icmp4_err_to_icmp6(o->icmp, n->icmp))
+		return USID_SIIT_PASS;
+
+	__u8 *key_addr = s->d4.key;
+	__be16 qsport;
+
+	__builtin_memset(key_addr, 0, sizeof(s->d4.key));
+	key_addr[10] = 0xFF;
+	key_addr[11] = 0xFF;
+	__builtin_memcpy(&key_addr[12], o->ip4.daddr, 4);
+	__builtin_memcpy(&qsport, &o->ql4[0], sizeof(qsport));
+
+	struct vip_xlat_value *vv = lookup_vip_xlat(block, (__u16) argument, (__u16) slot, o->q4.protocol,
+						    USID_VIP_XLAT_DIR_INGRESS, qsport, key_addr);
+
+	if (!vv || usid_is_v4_mapped(vv->addr))
+		return USID_SIIT_PASS;
+	if (o->ip4.ttl <= 1)
+		return USID_SIIT_TTL_EXCEEDED;
+
+	__be16 bport = vv->port ? vv->port : qsport;
+
+	n->q6.vtc_flow[0] = 0x60 | (o->q4.tos >> 4);
+	n->q6.vtc_flow[1] = (__u8) (o->q4.tos << 4);
+	n->q6.vtc_flow[2] = 0;
+	n->q6.vtc_flow[3] = 0;
+	n->q6.payload_len = __builtin_bswap16((__u16) (q_tot_len - USID_IPV4_MIN_HDR_LEN));
+	n->q6.nexthdr = o->q4.protocol;
+	n->q6.hop_limit = o->q4.ttl;
+	__builtin_memcpy(n->q6.saddr, vv->addr, 16);
+	__builtin_memset(n->q6.daddr, 0, 16);
+	n->q6.daddr[1] = 0x64;
+	n->q6.daddr[2] = 0xFF;
+	n->q6.daddr[3] = 0x9B;
+	__builtin_memcpy(&n->q6.daddr[12], o->q4.daddr, 4);
+
+	// The quoted transport checksum: UDP's is in the front, TCP's further in,
+	// where only a long enough quote holds it.
+	__u32 is_udp = o->q4.protocol == USID_IPPROTO_UDP;
+	__u32 qcsum_off = USID_L3_OFFSET + (__u32) (2 * sizeof(struct usid_iphdr) + 8) +
+			  (is_udp ? USID_UDP_CSUM_OFFSET : USID_TCP_CSUM_OFFSET);
+	__u16 qcsum = 0;
+	int have_qcsum = 0;
+
+	if (is_udp) {
+		__builtin_memcpy(&qcsum, &o->ql4[USID_UDP_CSUM_OFFSET], sizeof(qcsum));
+		have_qcsum = qcsum != 0;
+	} else if (tot_len >= 2 * sizeof(struct usid_iphdr) + 8 + USID_TCP_CSUM_OFFSET + 2 &&
+		   !bpf_skb_load_bytes(skb, qcsum_off, &qcsum, sizeof(qcsum))) {
+		have_qcsum = 1;
+	}
+
+	// The quoted pseudo-header loses the VIP's and the client's IPv4
+	// addresses for the backend's and the client's 64:ff9b:: ones, and the
+	// source port becomes the backend's.
+	__u16 new_qcsum = qcsum;
+	{
+		__be32 *from = s->d4.qfrom, *to = s->d4.qto;
+
+		__builtin_memset(from, 0, sizeof(s->d4.qfrom));
+		__builtin_memset(to, 0, sizeof(s->d4.qto));
+		__builtin_memcpy(&from[0], o->q4.saddr, 4);
+		__builtin_memcpy(&from[1], o->q4.daddr, 4);
+		__builtin_memcpy(&from[2], &qsport, 2);
+		__builtin_memcpy(to, n->q6.saddr, 32);
+		__builtin_memcpy(&to[8], &bport, 2);
+
+		__s64 qdiff = bpf_csum_diff(from, sizeof(s->d4.qfrom), to, sizeof(s->d4.qto), 0);
+
+		if (qdiff < 0)
+			return USID_SIIT_PASS;
+		if (have_qcsum)
+			new_qcsum = csum_adjust(qcsum, qdiff);
+	}
+	__builtin_memcpy(n->ql4, o->ql4, sizeof(n->ql4));
+	__builtin_memcpy(&n->ql4[0], &bport, 2);
+	if (is_udp)
+		__builtin_memcpy(&n->ql4[USID_UDP_CSUM_OFFSET], &new_qcsum, 2);
+
+	// The message grows by the quoted header's 20 bytes.
+	__u32 payload_len = tot_len;
+
+	n->ip6.vtc_flow[0] = 0x60 | (o->ip4.tos >> 4);
+	n->ip6.vtc_flow[1] = (__u8) (o->ip4.tos << 4);
+	n->ip6.vtc_flow[2] = 0;
+	n->ip6.vtc_flow[3] = 0;
+	n->ip6.payload_len = __builtin_bswap16((__u16) payload_len);
+	n->ip6.nexthdr = USID_IPPROTO_ICMPV6;
+	n->ip6.hop_limit = o->ip4.ttl - 1;
+	__builtin_memset(n->ip6.saddr, 0, 16);
+	n->ip6.saddr[1] = 0x64;
+	n->ip6.saddr[2] = 0xFF;
+	n->ip6.saddr[3] = 0x9B;
+	__builtin_memcpy(&n->ip6.saddr[12], o->ip4.saddr, 4);
+	__builtin_memcpy(n->ip6.daddr, vv->addr, 16);
+
+	// The ICMPv6 checksum: the ICMPv4 one, less the old front, plus the
+	// pseudo-header and the new front, and a TCP checksum's change past it.
+	{
+		__u16 icsum;
+
+		__builtin_memcpy(&icsum, &o->icmp[2], sizeof(icsum));
+		o->icmp[2] = 0;
+		o->icmp[3] = 0;
+
+		__be32 *to = s->to;
+
+		__builtin_memcpy(to, n->ip6.saddr, 32);
+		to[8] = __builtin_bswap32(payload_len);
+		to[9] = __builtin_bswap32(USID_IPPROTO_ICMPV6);
+		__builtin_memcpy(&to[10], n->icmp, sizeof(*n) - sizeof(n->ip6));
+
+		__s64 idiff = bpf_csum_diff((__be32 *) o->icmp, sizeof(*o) - sizeof(o->ip4), to, sizeof(s->to), 0);
+
+		if (idiff < 0)
+			return USID_SIIT_PASS;
+
+		__u16 check = csum_adjust(icsum, idiff);
+
+		if (!is_udp && have_qcsum) {
+			__be32 a = 0, b = 0;
+
+			__builtin_memcpy(&a, &qcsum, 2);
+			__builtin_memcpy(&b, &new_qcsum, 2);
+			__s64 tdiff = bpf_csum_diff(&a, sizeof(a), &b, sizeof(b), 0);
+
+			if (tdiff < 0)
+				return USID_SIIT_PASS;
+			check = csum_adjust(check, tdiff);
+		}
+		__builtin_memcpy(&n->icmp[2], &check, 2);
+	}
+
+	// A TCP checksum past the front changes in place, before the growth
+	// moves it.
+	if (!is_udp && have_qcsum && bpf_skb_store_bytes(skb, qcsum_off, &new_qcsum, 2, BPF_F_RECOMPUTE_CSUM))
+		return USID_SIIT_FAILED;
+	if (bpf_skb_change_proto(skb, __builtin_bswap16(USID_ETH_P_IPV6), 0))
+		return USID_SIIT_FAILED;
+	if (bpf_skb_adjust_room(skb, (__s32) USID_V6_V4_HDR_DELTA, BPF_ADJ_ROOM_NET, 0))
+		return USID_SIIT_FAILED;
+	if (bpf_skb_store_bytes(skb, USID_L3_OFFSET, n, sizeof(*n), BPF_F_RECOMPUTE_CSUM))
+		return USID_SIIT_FAILED;
+	return USID_SIIT_TRANSLATED;
+}
+
+__attribute__((noinline)) int parse_service_packet(struct __sk_buff *skb, __u32 h_proto,
+						   struct service_fib_scratch_value *scratch, __u64 scope, __u32 record);
+__attribute__((noinline)) int service_fragment_ports(struct service_fib_scratch_value *s, __u64 scope);
 static USID_NOINLINE int service_install_reverse(struct service_fib_scratch_value *s);
 static USID_NOINLINE int service_select_producer(struct service_fib_scratch_value *s, __u32 ifindex,
 						 __u32 *target_ifindex, __u64 *producer_token, int opening);
@@ -4792,7 +5994,7 @@ __attribute__((noinline)) __u32 service_remote_target(struct __sk_buff *skb, __u
 {
 	__u32 scratch_key = 0;
 	struct service_fib_scratch_value *s = bpf_map_lookup_elem(&service_fib_scratch, &scratch_key);
-	if (!skb || !nh || !s || parse_service_packet(skb, (__be16) h_proto, s))
+	if (!skb || !nh || !s || parse_service_packet(skb, h_proto, s, vrf_key, 1))
 		return 0;
 	__builtin_memset(&s->remote_grant, 0, sizeof(s->remote_grant));
 	s->remote_grant.family = s->meta_family;
@@ -4832,7 +6034,7 @@ __attribute__((noinline)) __u32 service_remote_target(struct __sk_buff *skb, __u
 static USID_NOINLINE int service_ingress_authorize(struct __sk_buff *skb, __be16 h_proto,
 						    __u32 ifindex, struct service_fib_scratch_value *s)
 {
-	if (!s || parse_service_packet(skb, h_proto, s))
+	if (!s || parse_service_packet(skb, h_proto, s, ifindex, 1))
 		return -1;
 	if (s->tunnel_direction == SERVICE_TUNNEL_REQUEST) {
 		__builtin_memset(&s->remote_grant, 0, sizeof(s->remote_grant));
@@ -4959,9 +6161,18 @@ int usid_ingress(struct __sk_buff *skb)
 		return TC_ACT_UNSPEC;
 	}
 
-	// Step 2a: source filter. Only packets already claimed by step 2 reach
-	// it, so traffic for any other destination is untouched. With the filter
-	// off this is a single array read.
+	// Step 2a: claim only frames that arrived in this interface's transport
+	// VLAN context. On a parent or bond member the kernel has already moved a
+	// single 802.1Q tag into skb->vlan_tci, so the checks above see every VLAN
+	// of that parent alike; see struct transport_vlan_value. Placed after the
+	// locator match so traffic for other destinations pays no extra lookup,
+	// and still before the claim: a refused frame goes to the kernel unchanged.
+	if (!transport_vlan_accepts(skb))
+		return TC_ACT_UNSPEC;
+
+	// Step 2b: source filter. Only packets already claimed by step 2 and
+	// accepted by step 2a reach it, so traffic for any other destination or
+	// VLAN is untouched. With the filter off this is a single array read.
 	if (src_filter_drops(skb))
 		return TC_ACT_SHOT;
 
@@ -5131,10 +6342,10 @@ int usid_ingress(struct __sk_buff *skb)
 	// Drop the outer transit VLAN, which the decapsulated inner packet must not
 	// inherit.
 	//
-	// When the packet arrives on a VLAN whose tag the NIC strips into skb
-	// metadata, the ordinary case, the tag lives in skb->vlan_tci rather than
-	// packet data, so the ethertype check above sees IPv6 and the carve never
-	// touches it. Stripping the outer header then leaves the tag on a packet it
+	// When the packet arrives on a parent or bond member of a tagged side, the
+	// kernel has moved the tag into skb->vlan_tci before tc runs, so the
+	// ethertype check above sees IPv6 and the carve never touches it. Step 2a
+	// already checked that the tag is this side's. Stripping the outer header then leaves the tag on a packet it
 	// has nothing to do with: it describes the segment the outer packet
 	// crossed, while the inner packet is addressed inside a tenant VRF and
 	// never belonged to that segment.
@@ -5194,10 +6405,15 @@ int usid_ingress(struct __sk_buff *skb)
 	// the IPv6 VIP lookup nor NPTv6 below: its destination is already the
 	// backend's real address.
 	__u8 siit = 0;
+	// Whether NPTv6 rewrote this packet's destination, so a Packet Too Big
+	// about it must quote the public address again.
+	__u8 npt_applied = 0;
 
 	if (inner_version == 4 && !service_tunnel && backend_slot != 0) {
 		int siit_rc = vip_siit_ingress(skb, block, argument, backend_slot);
 
+		if (siit_rc == USID_SIIT_ICMP)
+			siit_rc = vip_siit_icmp_ingress(skb, block, argument, backend_slot);
 		if (siit_rc == USID_SIIT_FRAGMENT) {
 			count_claimed_drop(DROP_REASON_VIP_IPV4_FRAGMENT, vrf, vrf_key, VRF_DIRECTION_INGRESS);
 			return TC_ACT_SHOT;
@@ -5306,10 +6522,35 @@ int usid_ingress(struct __sk_buff *skb)
 					}
 				}
 			}
+		} else if (!service_tunnel && !siit && inner6->nexthdr == USID_IPPROTO_ICMPV6 &&
+			   !usid_is_v4_mapped(inner6->daddr)) {
+			// An ICMPv6 error about one of a VIP's flows, which the gateway
+			// forwarded here: see vip_icmp_ingress. Anything else, a VIP
+			// miss included, goes on unchanged.
+			int icmp_rc = vip_icmp_ingress(skb, block, argument, backend_slot);
+
+			if (icmp_rc == USID_SIIT_FAILED) {
+				count_claimed_drop(DROP_REASON_VIP_XLAT_FAILED, vrf, vrf_key, VRF_DIRECTION_INGRESS);
+				return TC_ACT_SHOT;
+			}
+			if (icmp_rc == USID_SIIT_TRANSLATED)
+				vip_hit = 1;
+			// The call invalidates every packet pointer, whatever it
+			// returned, so re-derive the inner header on every path.
+			data = (void *) (long) skb->data;
+			data_end = (void *) (long) skb->data_end;
+			new_eth = data;
+			inner6 = (void *) (new_eth + 1);
+			if ((void *) (inner6 + 1) > data_end) {
+				count_claimed_drop(DROP_REASON_MALFORMED_INNER, vrf, vrf_key, VRF_DIRECTION_INGRESS);
+				return TC_ACT_SHOT;
+			}
 		}
 
-		if (!service_tunnel && npt && !vip_hit && !siit)
+		if (!service_tunnel && npt && !vip_hit && !siit) {
 			apply_nptv6(inner6->daddr, npt, 0 /* inbound: public -> ULA */);
+			npt_applied = 1;
+		}
 
 		fib_params.family = USID_AF_INET6;
 		__builtin_memcpy(fib_params.ipv6_src, inner6->saddr, sizeof(fib_params.ipv6_src));
@@ -5358,6 +6599,8 @@ int usid_ingress(struct __sk_buff *skb)
 	struct bpf_redir_neigh service_nh;
 	__u32 service_target = 0;
 	long fib_rc;
+	// The MTU of the tenant interface a packet is too big for, or 0.
+	__u32 too_big_mtu = 0;
 
 	__builtin_memset(&service_nh, 0, sizeof(service_nh));
 	if (service_tunnel && service_scratch && service_scratch->tunnel_direction == SERVICE_TUNNEL_REQUEST)
@@ -5368,6 +6611,25 @@ int usid_ingress(struct __sk_buff *skb)
 	} else {
 		fib_rc = bpf_fib_lookup(skb, &fib_params, sizeof(fib_params),
 					BPF_FIB_LOOKUP_DIRECT | BPF_FIB_LOOKUP_TBID);
+		// A packet too big for the tenant interface it is for. The lookup
+		// stops at the MTU check and leaves the interface unset, so it runs
+		// again for a packet of the bare header's length, which every
+		// interface takes, to learn it. The packet then goes through every
+		// check a delivered one does and is answered with a Packet Too Big
+		// instead of being delivered (send_too_big_inbound, below). The
+		// first lookup left the destination and the input interface as they
+		// were, since the kernel writes both only past its MTU check, but it
+		// zeroed tbid, which BPF_FIB_LOOKUP_TBID reads, and mtu_result shares
+		// tot_len's storage.
+		if (fib_rc == BPF_FIB_LKUP_RET_FRAG_NEEDED) {
+			too_big_mtu = fib_params.mtu_result;
+			fib_params.tbid = vrf_table_id;
+			fib_params.tot_len = inner_version == 6 ? sizeof(struct usid_ip6hdr) : USID_IPV4_MIN_HDR_LEN;
+			fib_rc = bpf_fib_lookup(skb, &fib_params, sizeof(fib_params),
+						BPF_FIB_LOOKUP_DIRECT | BPF_FIB_LOOKUP_TBID);
+			if (fib_rc == BPF_FIB_LKUP_RET_FRAG_NEEDED)
+				too_big_mtu = 0;
+		}
 		// The next hop the cold-neighbor redirect below takes, set on both
 		// paths so they reach it in the same shape.
 		if (inner_version == 6) {
@@ -5403,9 +6665,8 @@ int usid_ingress(struct __sk_buff *skb)
 		else if (fib_rc == BPF_FIB_LKUP_RET_UNREACHABLE || fib_rc == BPF_FIB_LKUP_RET_BLACKHOLE || fib_rc == BPF_FIB_LKUP_RET_PROHIBIT)
 			count_claimed_drop(DROP_REASON_FIB_UNREACHABLE, vrf, vrf_key, VRF_DIRECTION_INGRESS);
 		else if (fib_rc == BPF_FIB_LKUP_RET_FRAG_NEEDED)
-			// No ICMPv6 Packet Too Big is generated here, unlike the static
-			// route path this replaces: an accepted PMTUD gap, recorded in
-			// the CNI architecture doc's known constraints.
+			// Too big even at the bare header's length: no interface MTU to
+			// report.
 			count_claimed_drop(DROP_REASON_FIB_FRAG_NEEDED, vrf, vrf_key, VRF_DIRECTION_INGRESS);
 		else
 			count_claimed_drop(DROP_REASON_FIB_LOOKUP_FAILED, vrf, vrf_key, VRF_DIRECTION_INGRESS);
@@ -5454,6 +6715,59 @@ int usid_ingress(struct __sk_buff *skb)
 		return TC_ACT_SHOT;
 	}
 	__u32 tp_mark = tp_ingress_mark();
+
+	// A packet too big for the tenant interface, which passed every check a
+	// delivered packet does, is dropped and answered with a Packet Too Big, or
+	// a Fragmentation Needed for IPv4 with DF, carrying the interface's MTU,
+	// from the packet's own destination to its sender.
+	//
+	// The error enters the tenant interface's host side as though the tenant
+	// had sent it, so usid_egress sends it back as it would the tenant's own
+	// traffic. An error about a VIP flow is translated there to come from the
+	// VIP, quoting the packet the client sent it, and leaves through the
+	// public uplink; any other is routed and encapsulated toward the sender.
+	// Its Ethernet header names the host side as receiver when the lookup gave
+	// that address, and is otherwise left as it is: nothing on that path
+	// reads it.
+	//
+	// A service tunnel's packet gets no error. It is dropped and counted here,
+	// once its lookup has found the interface, with any reverse row its
+	// authorization just installed removed again, as a policy refusal does.
+	if (too_big_mtu) {
+		if (service_tunnel) {
+			if (service_reverse_installed && service_scratch)
+				bpf_map_delete_elem(&service_reverse_table, &service_scratch->reverse);
+			count_claimed_drop(DROP_REASON_FIB_FRAG_NEEDED, vrf, vrf_key, VRF_DIRECTION_INGRESS);
+			return TC_ACT_SHOT;
+		}
+
+		__u32 target = fib_params.ifindex;
+		int have_macs = fib_rc == BPF_FIB_LKUP_RET_SUCCESS;
+		__u8 macs[12];
+
+		__builtin_memcpy(macs, fib_params.smac, 6);
+		__builtin_memcpy(&macs[6], fib_params.dmac, 6);
+		count_claimed_drop(DROP_REASON_FIB_FRAG_NEEDED, vrf, vrf_key, VRF_DIRECTION_INGRESS);
+		if (send_too_big_inbound(skb, inner_version, too_big_mtu, vrf_key, npt_applied) != PMTU_SENT)
+			return TC_ACT_SHOT;
+
+		data = (void *) (long) skb->data;
+		data_end = (void *) (long) skb->data_end;
+		new_eth = data;
+		if ((void *) (new_eth + 1) > data_end)
+			return TC_ACT_SHOT;
+		if (have_macs) {
+			__builtin_memcpy(new_eth->h_dest, macs, 6);
+			__builtin_memcpy(new_eth->h_source, &macs[6], 6);
+		}
+		if (bpf_redirect(target, BPF_F_INGRESS) != TC_ACT_REDIRECT) {
+			count_pmtu_stat(PMTU_STAT_BUILD_FAILED);
+			return TC_ACT_SHOT;
+		}
+		count_pmtu_stat(inner_version == 6 ? PMTU_STAT_TOO_BIG_SENT_INBOUND_IPV6
+						   : PMTU_STAT_FRAG_NEEDED_SENT_INBOUND_IPV4);
+		return TC_ACT_REDIRECT;
+	}
 
 	// Authorization above must run before cold-neighbor handling. Otherwise a
 	// forged or revoked service tunnel can bypass its grant/route checks simply
@@ -5550,13 +6864,76 @@ int usid_ingress(struct __sk_buff *skb)
 #define SERVICE_PARSE_NOT_L4 1
 #define SERVICE_PARSE_FRAGMENT 2
 #define SERVICE_PARSE_INVALID (-1)
+#define SERVICE_FRAGMENT_NONE 0
+#define SERVICE_FRAGMENT_FIRST 1
+#define SERVICE_FRAGMENT_LATER 2
+// Linux's default reassembly timeout, net.ipv6.ip6frag_time and
+// net.ipv4.ipfrag_time: a receiver has discarded a datagram older than this.
+#define SERVICE_FRAGMENT_TIMEOUT_NS (30ULL * 1000000000ULL)
+
+struct service_ip6_fragment {
+	__u8 nexthdr;
+	__u8 reserved;
+	__be16 frag_off;
+	__be32 id;
+};
+
+// service_fragment_ports records the ports of the first fragment s describes,
+// or fills in a later fragment's ports from that record. scope is the
+// attachment or VRF the caller looks the datagram up in. Returns 0 on success
+// and -1 for a later fragment with no current record. A global function, so
+// the verifier checks it once rather than at every parse.
+__attribute__((noinline)) int service_fragment_ports(struct service_fib_scratch_value *s, __u64 scope)
+{
+	struct service_fragment_key key;
+
+	if (!s)
+		return -1;
+	__builtin_memset(&key, 0, sizeof(key));
+	key.scope = scope;
+	key.id = s->fragment_id;
+	key.family = s->meta_family;
+	key.protocol = s->protocol;
+	__builtin_memcpy(key.source_addr, s->source_addr, 16);
+	__builtin_memcpy(key.dest_addr, s->dest_addr, 16);
+	__u64 now = bpf_ktime_get_ns();
+	if (s->fragment == SERVICE_FRAGMENT_FIRST) {
+		struct service_fragment_value value = {
+			.last_seen_ns = now,
+			.source_port = s->source_port,
+			.dest_port = s->dest_port,
+		};
+		bpf_map_update_elem(&service_fragment_table, &key, &value, BPF_ANY);
+		return 0;
+	}
+	struct service_fragment_value *value = bpf_map_lookup_elem(&service_fragment_table, &key);
+	if (!value || now - value->last_seen_ns > SERVICE_FRAGMENT_TIMEOUT_NS)
+		return -1;
+	s->source_port = value->source_port;
+	s->dest_port = value->dest_port;
+	return 0;
+}
 
 // parse_service_packet extracts a TCP/UDP tuple before any NPT or VIP rewrite.
-// IPv6 extension headers are walked to a verifier-bounded depth; fragmented
-// service traffic is rejected because non-first fragments do not carry ports.
-static USID_ALWAYS_INLINE int parse_service_packet(struct __sk_buff *skb, __be16 h_proto,
-						    struct service_fib_scratch_value *scratch)
+// IPv6 extension headers are walked to a verifier-bounded depth.
+//
+// A fragment carries the tuple of its datagram. An atomic IPv6 fragment is
+// parsed as the whole datagram it is. A first fragment carries the ports and
+// is marked SERVICE_FRAGMENT_FIRST; with record set, they are recorded under
+// scope for its later fragments, and without it the caller records them once
+// it knows the packet is service traffic. A later fragment of a TCP or UDP
+// datagram takes the recorded ports and is marked SERVICE_FRAGMENT_LATER. One
+// with no record, or whose fragmentable part opens with an extension header,
+// returns SERVICE_PARSE_FRAGMENT. A later fragment of any other protocol is
+// SERVICE_PARSE_NOT_L4, like the unfragmented packet. A global function, so
+// the verifier checks it once rather than at each of its callers.
+__attribute__((noinline)) int parse_service_packet(struct __sk_buff *skb, __u32 h_proto,
+						   struct service_fib_scratch_value *scratch, __u64 scope, __u32 record)
 {
+	if (!skb || !scratch)
+		return SERVICE_PARSE_INVALID;
+	scratch->fragment = SERVICE_FRAGMENT_NONE;
+	scratch->fragment_id = 0;
 	void *data = (void *) (long) skb->data;
 	void *data_end = (void *) (long) skb->data_end;
 	struct usid_ethhdr *eth = data;
@@ -5568,7 +6945,7 @@ static USID_ALWAYS_INLINE int parse_service_packet(struct __sk_buff *skb, __be16
 
 	__builtin_memset(scratch->source_addr, 0, sizeof(scratch->source_addr));
 	__builtin_memset(scratch->dest_addr, 0, sizeof(scratch->dest_addr));
-	if (h_proto == __builtin_bswap16(USID_ETH_P_IPV6)) {
+	if (h_proto == (__u32) __builtin_bswap16(USID_ETH_P_IPV6)) {
 		struct usid_ip6hdr *ip6 = (void *) (eth + 1);
 
 		if ((void *) (ip6 + 1) > data_end)
@@ -5583,8 +6960,24 @@ static USID_ALWAYS_INLINE int parse_service_packet(struct __sk_buff *skb, __be16
 		for (int i = 0; i < 6; i++) {
 			if (protocol == USID_IPPROTO_TCP || protocol == USID_IPPROTO_UDP)
 				goto found_l4;
-			if (protocol == USID_IPPROTO_FRAGMENT)
-				return SERVICE_PARSE_FRAGMENT;
+			if (protocol == USID_IPPROTO_FRAGMENT) {
+				struct service_ip6_fragment frag;
+
+				if (scratch->fragment != SERVICE_FRAGMENT_NONE ||
+				    bpf_skb_load_bytes(skb, l4_offset, &frag, sizeof(frag)))
+					return SERVICE_PARSE_INVALID;
+				__u16 frag_off = __builtin_bswap16(frag.frag_off);
+				protocol = frag.nexthdr;
+				l4_offset += sizeof(frag);
+				scratch->fragment_id = frag.id;
+				if (frag_off & 0xFFF8) {
+					scratch->fragment = SERVICE_FRAGMENT_LATER;
+					goto later_fragment;
+				}
+				if (frag_off & 1)
+					scratch->fragment = SERVICE_FRAGMENT_FIRST;
+				continue;
+			}
 			__u8 ext[2];
 			if (bpf_skb_load_bytes(skb, l4_offset, ext, sizeof(ext)))
 				return SERVICE_PARSE_INVALID;
@@ -5610,12 +7003,19 @@ static USID_ALWAYS_INLINE int parse_service_packet(struct __sk_buff *skb, __be16
 		scratch->meta_family = USID_EGRESS_ROUTE_FAMILY_INET4;
 		__builtin_memcpy(scratch->source_addr, ip4->saddr, 4);
 		__builtin_memcpy(scratch->dest_addr, ip4->daddr, 4);
-		if (__builtin_bswap16(ip4->frag_off) & (USID_IPV4_FRAG_OFFSET_MASK | USID_IPV4_MORE_FRAGMENTS))
-			return SERVICE_PARSE_FRAGMENT;
 		protocol = ip4->protocol;
+		l4_offset = USID_L3_OFFSET + (__u32) (ip4->ver_ihl & 0x0F) * 4;
+		__u16 frag_off = __builtin_bswap16(ip4->frag_off);
+		if (frag_off & (USID_IPV4_FRAG_OFFSET_MASK | USID_IPV4_MORE_FRAGMENTS)) {
+			scratch->fragment_id = ip4->id;
+			scratch->fragment = SERVICE_FRAGMENT_FIRST;
+			if (frag_off & USID_IPV4_FRAG_OFFSET_MASK) {
+				scratch->fragment = SERVICE_FRAGMENT_LATER;
+				goto later_fragment;
+			}
+		}
 		if (protocol != USID_IPPROTO_TCP && protocol != USID_IPPROTO_UDP)
 			return SERVICE_PARSE_NOT_L4;
-		l4_offset = USID_L3_OFFSET + (__u32) (ip4->ver_ihl & 0x0F) * 4;
 	}
 
 found_l4:
@@ -5627,6 +7027,22 @@ found_l4:
 	scratch->l4_offset = l4_offset;
 	scratch->source_port = ports.source;
 	scratch->dest_port = ports.dest;
+	if (record && scratch->fragment == SERVICE_FRAGMENT_FIRST)
+		service_fragment_ports(scratch, scope);
+	return 0;
+
+later_fragment:
+	scratch->protocol = protocol;
+	scratch->l4_offset = l4_offset;
+	if (protocol != USID_IPPROTO_TCP && protocol != USID_IPPROTO_UDP) {
+		if (protocol == USID_IPPROTO_HOPOPTS || protocol == USID_IPPROTO_ROUTING ||
+		    protocol == USID_IPPROTO_DSTOPTS || protocol == USID_IPPROTO_AH ||
+		    protocol == USID_IPPROTO_FRAGMENT)
+			return SERVICE_PARSE_FRAGMENT;
+		return SERVICE_PARSE_NOT_L4;
+	}
+	if (service_fragment_ports(scratch, scope))
+		return SERVICE_PARSE_FRAGMENT;
 	return 0;
 }
 
@@ -5685,6 +7101,22 @@ static USID_ALWAYS_INLINE long service_redirect(struct __sk_buff *skb,
 	return bpf_redirect_neigh(target_ifindex, &scratch->neigh, sizeof(scratch->neigh), 0);
 }
 
+// public_uplink_lookup returns the public_uplink_table row skb's flow leaves
+// through. Every caller treats NULL or a row with a zero link_ifindex as this
+// node's uplink not being configured yet. The flow hash is the kernel's own
+// (bpf_get_hash_recalc), so every packet of a flow reads one
+// public_uplink_slot_table slot and takes one uplink. The slots hold a choice
+// made in Go rather than here: a loop over the rows costs the verifier more
+// than usid_egress has left.
+static USID_ALWAYS_INLINE struct public_uplink_value *public_uplink_lookup(struct __sk_buff *skb)
+{
+	__u32 slot = bpf_get_hash_recalc(skb) & (USID_PUBLIC_UPLINK_SLOTS - 1);
+	__u32 *row = bpf_map_lookup_elem(&public_uplink_slot_table, &slot);
+	__u32 key = row ? *row & (USID_PUBLIC_UPLINK_ROWS - 1) : 0;
+
+	return bpf_map_lookup_elem(&public_uplink_table, &key);
+}
+
 static USID_NOINLINE long service_remote_encap(struct __sk_buff *skb,
 						struct service_fib_scratch_value *scratch)
 {
@@ -5692,7 +7124,11 @@ static USID_NOINLINE long service_remote_encap(struct __sk_buff *skb,
 	struct ifindex_vrf_value *iv = bpf_map_lookup_elem(&ifindex_vrf_table, &ifindex);
 	__u32 zero = 0;
 	__u8 *base = bpf_map_lookup_elem(&node_src_addr_table, &zero);
-	struct public_uplink_value *uplink = bpf_map_lookup_elem(&public_uplink_table, &zero);
+	struct public_uplink_value *uplink = bpf_map_lookup_elem(&fabric_uplink_table, &zero);
+	if (!uplink || !uplink->link_ifindex)
+		uplink = public_uplink_lookup(skb);
+	else if (uplink->link_ifindex == FABRIC_UPLINK_NONE)
+		return TC_ACT_SHOT;
 	if (!iv || !base || !uplink || !uplink->link_ifindex)
 		return TC_ACT_SHOT;
 	__u8 source_or = 0;
@@ -5714,6 +7150,7 @@ static USID_NOINLINE long service_remote_encap(struct __sk_buff *skb,
 	scratch->source_addr[8] = (__u8) ((scratch->source_addr[8] & 0xF0) | ((iv->argument >> 8) & 0x0F));
 	scratch->source_addr[9] = (__u8) iv->argument;
 
+	__u32 flow_label = outer_flow_label(skb);
 	__s32 grow = sizeof(struct usid_ip6hdr) + sizeof(struct service_tunnel_header);
 	if (bpf_skb_adjust_room(skb, grow, BPF_ADJ_ROOM_MAC, USID_BPF_F_ADJ_ROOM_ENCAP_L3_IPV6) &&
 	    bpf_skb_adjust_room(skb, grow, BPF_ADJ_ROOM_MAC, 0))
@@ -5726,7 +7163,7 @@ static USID_NOINLINE long service_remote_encap(struct __sk_buff *skb,
 	if ((void *) (tunnel + 1) > data_end)
 		return TC_ACT_SHOT;
 	__builtin_memset(outer, 0, sizeof(*outer));
-	outer->vtc_flow[0] = 0x60;
+	write_outer_vtc_flow(outer->vtc_flow, flow_label);
 	outer->payload_len = __builtin_bswap16((__u16) (skb->len - sizeof(*eth) - sizeof(*outer)));
 	outer->nexthdr = USID_IPPROTO_SERVICE;
 	outer->hop_limit = USID_EGRESS_HOP_LIMIT;
@@ -5951,7 +7388,15 @@ place:
 		__u32 eligible = set->eligible_count;
 		if (eligible == 0 || eligible > count)
 			return -1;
-		__u32 hash = tcp ? service_flow_hash(&s->reverse) : bpf_get_prandom_u32();
+		// Every fragment of a UDP datagram must reach one producer, so a
+		// fragment is placed by its datagram rather than at random.
+		__u32 hash;
+		if (tcp)
+			hash = service_flow_hash(&s->reverse);
+		else if (s->fragment != SERVICE_FRAGMENT_NONE)
+			hash = s->fragment_id ^ ((__u32) s->source_port << 16 | s->dest_port);
+		else
+			hash = bpf_get_prandom_u32();
 		__u64 best = 0;
 #pragma unroll
 		for (int i = 0; i < SERVICE_PRODUCER_SET_MAX; i++) {
@@ -6019,6 +7464,9 @@ static USID_ALWAYS_INLINE int service_rewrite_address(struct __sk_buff *skb,
 	__u64 flags = USID_BPF_F_PSEUDO_HDR | 4;
 	if (s->protocol == USID_IPPROTO_UDP)
 		flags |= USID_BPF_F_MARK_MANGLED_0;
+	// A later fragment carries no transport header. The first fragment's
+	// checksum update covers the whole datagram.
+	int l4 = s->fragment != SERVICE_FRAGMENT_LATER;
 	if (s->meta_family == USID_EGRESS_ROUTE_FAMILY_INET6) {
 		addr_off = USID_L3_OFFSET + (source ? USID_OFFSETOF(struct usid_ip6hdr, saddr) :
 			USID_OFFSETOF(struct usid_ip6hdr, daddr));
@@ -6027,7 +7475,7 @@ static USID_ALWAYS_INLINE int service_rewrite_address(struct __sk_buff *skb,
 			__u32 from, to;
 			__builtin_memcpy(&from, current + i * 4, 4);
 			__builtin_memcpy(&to, replacement + i * 4, 4);
-			if (bpf_l4_csum_replace(skb, csum_off, from, to, flags))
+			if (l4 && bpf_l4_csum_replace(skb, csum_off, from, to, flags))
 				return -1;
 		}
 		if (bpf_skb_store_bytes(skb, addr_off, replacement, 16, 0))
@@ -6040,7 +7488,7 @@ static USID_ALWAYS_INLINE int service_rewrite_address(struct __sk_buff *skb,
 	__u32 from, to;
 	__builtin_memcpy(&from, current, 4);
 	__builtin_memcpy(&to, replacement, 4);
-	if (bpf_l4_csum_replace(skb, csum_off, from, to, flags) ||
+	if ((l4 && bpf_l4_csum_replace(skb, csum_off, from, to, flags)) ||
 	    bpf_l3_csum_replace(skb, USID_L3_OFFSET + USID_OFFSETOF(struct usid_iphdr, check), from, to, 4) ||
 	    bpf_skb_store_bytes(skb, addr_off, replacement, 4, 0))
 		return -1;
@@ -6069,12 +7517,16 @@ static USID_NOINLINE long service_path(struct __sk_buff *skb, __be16 h_proto, __
 	struct service_fib_scratch_value *s = bpf_map_lookup_elem(&service_fib_scratch, &scratch_key);
 	if (!s)
 		return TC_ACT_UNSPEC;
-	int parsed = parse_service_packet(skb, h_proto, s);
+	int parsed = parse_service_packet(skb, h_proto, s, ifindex, 0);
+	// A first fragment too short for its headers is refused like a later
+	// fragment, rather than passed on unauthorized.
+	if (parsed == SERVICE_PARSE_INVALID && s->fragment != SERVICE_FRAGMENT_NONE)
+		parsed = SERVICE_PARSE_FRAGMENT;
 	if (parsed != 0) {
 		// Neighbor discovery and other non-TCP/UDP control traffic must reach
-		// the legacy attachment path. Only fragments are denied by address
-		// markers because their missing transport tuple is intrinsically
-		// unauthorizable.
+		// the legacy attachment path. A later fragment whose ports are unknown
+		// cannot be authorized, so one to or from a service address is denied
+		// by its address markers.
 		if (parsed != SERVICE_PARSE_FRAGMENT)
 			return TC_ACT_UNSPEC;
 		if (s->meta_family != USID_EGRESS_ROUTE_FAMILY_INET6 &&
@@ -6086,7 +7538,7 @@ static USID_NOINLINE long service_path(struct __sk_buff *skb, __be16 h_proto, __
 		__builtin_memcpy(s->deny.addr, s->dest_addr, 16);
 		struct service_deny_value *deny = bpf_map_lookup_elem(&service_deny_table, &s->deny);
 		if (deny && (deny->directions & SERVICE_MARKER_REQUEST)) {
-			count_drop(DROP_REASON_SERVICE_ROUTE_DENIED);
+			count_drop(DROP_REASON_SERVICE_ROUTE_FRAGMENT);
 			return TC_ACT_SHOT;
 		}
 		// A request marker is keyed by its service destination on the
@@ -6097,7 +7549,7 @@ static USID_NOINLINE long service_path(struct __sk_buff *skb, __be16 h_proto, __
 		__builtin_memcpy(s->deny.addr, s->source_addr, 16);
 		deny = bpf_map_lookup_elem(&service_deny_table, &s->deny);
 		if (deny && (deny->directions & SERVICE_MARKER_REPLY)) {
-			count_drop(DROP_REASON_SERVICE_ROUTE_DENIED);
+			count_drop(DROP_REASON_SERVICE_ROUTE_FRAGMENT);
 			return TC_ACT_SHOT;
 		}
 		return TC_ACT_UNSPEC;
@@ -6113,6 +7565,8 @@ static USID_NOINLINE long service_path(struct __sk_buff *skb, __be16 h_proto, __
 	__builtin_memcpy(s->reverse.dest_addr, s->dest_addr, 16);
 	struct service_reverse_value *reverse = bpf_map_lookup_elem(&service_reverse_table, &s->reverse);
 	if (reverse) {
+		if (s->fragment == SERVICE_FRAGMENT_FIRST)
+			service_fragment_ports(s, ifindex);
 		if (!service_policy_enabled()) {
 			count_drop(DROP_REASON_SERVICE_ROUTE_DENIED);
 			return TC_ACT_SHOT;
@@ -6209,6 +7663,8 @@ static USID_NOINLINE long service_path(struct __sk_buff *skb, __be16 h_proto, __
 	s->route.port = s->dest_port;
 	__builtin_memcpy(s->route.addr, s->dest_addr, 16);
 	struct service_route_value *route = bpf_map_lookup_elem(&service_route_table, &s->route);
+	if (route && s->fragment == SERVICE_FRAGMENT_FIRST)
+		service_fragment_ports(s, ifindex);
 	if (!route) {
 		__builtin_memset(&s->deny, 0, sizeof(s->deny));
 		s->deny.ingress_ifindex = ifindex;
@@ -6274,7 +7730,7 @@ static USID_NOINLINE long service_path(struct __sk_buff *skb, __be16 h_proto, __
 	__u64 producer_token = route->producer_token;
 	if (route->mode == SERVICE_ROUTE_MODE_LOCAL_SET) {
 		__u8 flags = 0;
-		if (s->protocol == USID_IPPROTO_TCP &&
+		if (s->protocol == USID_IPPROTO_TCP && s->fragment != SERVICE_FRAGMENT_LATER &&
 		    bpf_skb_load_bytes(skb, s->l4_offset + USID_TCP_FLAGS_OFFSET, &flags, 1)) {
 			count_drop(DROP_REASON_SERVICE_ROUTE_DENIED);
 			return TC_ACT_SHOT;
@@ -6421,9 +7877,16 @@ static USID_ALWAYS_INLINE int load_egress_shard_key(struct __sk_buff *skb, struc
 // group's pin_idle_sec; a draining shard keeps its pins. Otherwise the Maglev
 // table chooses, and with pins on, the choice is pinned.
 //
-// Returns 0 when the route is ready and -1 when the packet must be dropped,
-// already counted in egress_shard_stats. Not inlined: usid_egress is already
-// close to the verifier's per-function stack and complexity budgets.
+// A packet whose VRF table has an egress_local_shard row reads the group's
+// local view from egress_shard_local_groups when one is published, so this
+// node's own shard takes its share of the VPC's tenants. Every other packet
+// reads egress_shard_groups, whose LOCAL members are never ALIVE.
+//
+// Returns 0 when the route is ready, 1 when the packet was placed on this
+// node's own shard (a member that is both LOCAL and ALIVE, which only a local
+// view holds) and goes on unencapsulated, and -1 when the packet must be
+// dropped, already counted in egress_shard_stats. Not inlined: usid_egress is
+// already close to the verifier's per-function stack and complexity budgets.
 static USID_NOINLINE int resolve_egress_group(struct __sk_buff *skb, __u32 table_id, __u32 family, __u32 group_id,
 					      __u32 function_argument)
 {
@@ -6437,14 +7900,26 @@ static USID_NOINLINE int resolve_egress_group(struct __sk_buff *skb, __u32 table
 		return -1;
 	}
 
-	void *snapshot = bpf_map_lookup_elem(&egress_shard_groups, &group_id);
+	struct egress_shard_group_value *g = (void *) 0;
 
-	if (!snapshot) {
-		count_egress_shard_stat(EGRESS_SHARD_STAT_GROUP_EMPTY);
-		return -1;
+	if (bpf_map_lookup_elem(&egress_local_shard, &table_id)) {
+		void *local = bpf_map_lookup_elem(&egress_shard_local_groups, &group_id);
+
+		if (local) {
+			g = bpf_map_lookup_elem(local, &zero);
+			if (g && !(g->flags & USID_EGRESS_GROUP_ENABLED))
+				g = (void *) 0;
+		}
 	}
+	if (!g) {
+		void *snapshot = bpf_map_lookup_elem(&egress_shard_groups, &group_id);
 
-	struct egress_shard_group_value *g = bpf_map_lookup_elem(snapshot, &zero);
+		if (!snapshot) {
+			count_egress_shard_stat(EGRESS_SHARD_STAT_GROUP_EMPTY);
+			return -1;
+		}
+		g = bpf_map_lookup_elem(snapshot, &zero);
+	}
 
 	if (!g || !(g->flags & USID_EGRESS_GROUP_ENABLED)) {
 		count_egress_shard_stat(EGRESS_SHARD_STAT_GROUP_EMPTY);
@@ -6527,6 +8002,19 @@ static USID_NOINLINE int resolve_egress_group(struct __sk_buff *skb, __u32 table
 	index &= USID_EGRESS_MAX_SHARDS - 1;
 
 	struct egress_shard_member *shard = &g->shards[index];
+	__u32 counter_key = group_id * USID_EGRESS_MAX_SHARDS + index;
+
+	if ((shard->flags & (USID_EGRESS_SHARD_LOCAL | USID_EGRESS_SHARD_ALIVE)) ==
+	    (USID_EGRESS_SHARD_LOCAL | USID_EGRESS_SHARD_ALIVE)) {
+		struct egress_shard_counter *lc = bpf_map_lookup_elem(&egress_shard_counters, &counter_key);
+
+		if (lc) {
+			lc->packets += 1;
+			lc->bytes += skb->len;
+		}
+		count_egress_shard_stat(EGRESS_SHARD_STAT_LOCAL);
+		return 1;
+	}
 
 	__builtin_memcpy(s->route.sid, shard->sid, sizeof(s->route.sid));
 	s->route.sid[8] = (__u8) ((s->route.sid[8] & 0xF0) | ((function_argument >> 8) & 0x0F));
@@ -6535,13 +8023,50 @@ static USID_NOINLINE int resolve_egress_group(struct __sk_buff *skb, __u32 table
 	__builtin_memcpy(s->route.dmac, shard->dmac, sizeof(s->route.dmac));
 	__builtin_memcpy(s->route.smac, shard->smac, sizeof(s->route.smac));
 
-	__u32 counter_key = group_id * USID_EGRESS_MAX_SHARDS + index;
 	struct egress_shard_counter *counter = bpf_map_lookup_elem(&egress_shard_counters, &counter_key);
 
 	if (counter) {
 		counter->packets += 1;
 		counter->bytes += skb->len;
 	}
+	return 0;
+}
+
+// resolve_egress_ecmp picks the path a packet matching an ECMP sentinel takes,
+// and writes it into egress_shard_scratch's route, which usid_egress then
+// encapsulates from. The path is chosen by egress_shard_hash over the packet's
+// 5-tuple and table_id, so every packet of one flow takes one path. See struct
+// egress_ecmp_group_value.
+//
+// Returns 0 when the route is ready and -1 when the packet must be dropped.
+// Not inlined, for the reason resolve_egress_group is not.
+static USID_NOINLINE int resolve_egress_ecmp(struct __sk_buff *skb, __u32 table_id, __u32 family, __u32 group_id)
+{
+	__u32 zero = 0;
+	struct egress_shard_scratch_value *s = bpf_map_lookup_elem(&egress_shard_scratch, &zero);
+
+	if (!s)
+		return -1;
+
+	struct egress_ecmp_group_value *g = bpf_map_lookup_elem(&egress_ecmp_groups, &group_id);
+
+	if (!g)
+		return -1;
+
+	__u32 count = g->count;
+
+	if (count == 0 || count > USID_EGRESS_ECMP_MAX_PATHS)
+		return -1;
+	if (load_egress_shard_key(skb, &s->key, table_id, (__u8) family, 0, 1))
+		return -1;
+
+	__u32 index = egress_shard_hash(&s->key) % count;
+
+	// The mask is the range check; the barrier keeps clang from dropping it.
+	USID_BARRIER_VAR(index);
+	index &= USID_EGRESS_ECMP_MAX_PATHS - 1;
+
+	__builtin_memcpy(&s->route, &g->paths[index], sizeof(s->route));
 	return 0;
 }
 
@@ -6558,8 +8083,7 @@ static USID_ALWAYS_INLINE long listener_public_send(struct __sk_buff *skb, __u64
 	if ((void *) (eth + 1) > data_end)
 		return TC_ACT_SHOT;
 
-	__u32 pu_key = 0;
-	struct public_uplink_value *pu = bpf_map_lookup_elem(&public_uplink_table, &pu_key);
+	struct public_uplink_value *pu = public_uplink_lookup(skb);
 
 	if (!pu || pu->link_ifindex == 0)
 		return -1;
@@ -6644,6 +8168,11 @@ int usid_egress(struct __sk_buff *skb)
 	// checked before any rewrite touches the source.
 	if (!edge_gate_skb(skb, ifindex, 0, EDGE_GATE_STAT_EGRESS_CLOSED))
 		return TC_ACT_SHOT;
+
+	// A workload sends only from the block its attachment owns, checked before
+	// any rewrite touches the source.
+	if (tenant_src_drops(skb))
+		return TC_ACT_SHOT;
 	__u64 vrf_key = (iv->block << 12) | iv->argument;
 	struct vrf_value *vrf = bpf_map_lookup_elem(&vrf_table, &vrf_key);
 	if (!vrf) {
@@ -6707,6 +8236,23 @@ int usid_egress(struct __sk_buff *skb)
 
 		if ((void *) (ip6 + 1) > data_end)
 			return tp_decide(skb->ifindex, TP_DIR_EGRESS, TP_PATH_PRIVATE) ? TC_ACT_SHOT : TC_ACT_UNSPEC;
+
+		// A workload's Router Solicitations are answered by the host stack,
+		// whose firewall may admit ICMPv6 against one budget for the whole
+		// node. Cap each link before the kernel sees them, so a guest that
+		// never accepts an advertisement cannot starve every other link's
+		// Neighbor Discovery. Only type 133 is limited: Neighbor
+		// Solicitations and Advertisements, which address resolution for the
+		// gateway depends on, always pass.
+		if (ip6->nexthdr == USID_IPPROTO_ICMPV6 && ip6->hop_limit == 255) {
+			struct usid_icmp6hdr *rs = (void *) (ip6 + 1);
+
+			if ((void *) (rs + 1) <= data_end && rs->type == USID_ICMPV6_TYPE_RS && rs->code == 0 &&
+			    rs_over_limit(ifindex)) {
+				count_drop(DROP_REASON_RS_RATE_LIMITED);
+				return TC_ACT_SHOT;
+			}
+		}
 
 		// Multicast and link-local destinations go to the kernel untouched,
 		// before the VIP rewrite and NPTv6 as well as egress_route_table. A
@@ -6788,7 +8334,7 @@ int usid_egress(struct __sk_buff *skb)
 
 					// This packet's source is now a binding's VIP rather
 					// than the backend's real address, so it must be
-					// redirected out the fabric uplink immediately and
+					// redirected out the public uplink immediately and
 					// unconditionally, rather than reach the
 					// egress_route_table lookup below. In a VRF with NAT66
 					// configured, that lookup re-translates an
@@ -6820,8 +8366,7 @@ int usid_egress(struct __sk_buff *skb)
 					if ((void *) (ip6 + 1) > data_end)
 						return TC_ACT_SHOT;
 
-					__u32 pu_key = 0;
-					struct public_uplink_value *pu = bpf_map_lookup_elem(&public_uplink_table, &pu_key);
+					struct public_uplink_value *pu = public_uplink_lookup(skb);
 
 					if (pu && pu->link_ifindex != 0) {
 						__builtin_memcpy(eth->h_dest, pu->dmac, sizeof(eth->h_dest));
@@ -6880,6 +8425,42 @@ int usid_egress(struct __sk_buff *skb)
 			return TC_ACT_SHOT;
 		}
 
+		// An ICMPv6 error a backend sends about one of its VIP flows leaves
+		// from the VIP too, as a listener's does, or the client could not
+		// match it to its socket. That includes the Packet Too Big
+		// usid_ingress builds for a VIP flow's packet too big for this
+		// interface, which it injects here as though the backend had sent
+		// it. Any other error goes on unchanged.
+		if (ip6->nexthdr == USID_IPPROTO_ICMPV6) {
+			__u8 *icmp_type = (void *) (ip6 + 1);
+
+			if ((void *) (icmp_type + 1) <= data_end && *icmp_type >= USID_ICMPV6_DEST_UNREACH &&
+			    *icmp_type <= USID_ICMPV6_PARAM_PROBLEM) {
+				int icmp_rc = listener_icmp_error(skb, iv->block, iv->argument, 0);
+
+				if (icmp_rc == USID_LISTENER_ICMP_SENT) {
+					long sent = listener_public_send(skb, vrf_key);
+
+					if (sent >= 0)
+						return sent;
+					count_claimed_drop(DROP_REASON_VIP_XLAT_FAILED, vrf, vrf_key, VRF_DIRECTION_EGRESS);
+					return TC_ACT_SHOT;
+				} else if (icmp_rc == USID_LISTENER_ICMP_TTL_EXCEEDED) {
+					count_claimed_drop(DROP_REASON_VIP_TTL_EXCEEDED, vrf, vrf_key, VRF_DIRECTION_EGRESS);
+					return TC_ACT_SHOT;
+				} else if (icmp_rc == USID_LISTENER_ICMP_FAILED) {
+					count_claimed_drop(DROP_REASON_VIP_XLAT_FAILED, vrf, vrf_key, VRF_DIRECTION_EGRESS);
+					return TC_ACT_SHOT;
+				}
+				data = (void *) (long) skb->data;
+				data_end = (void *) (long) skb->data_end;
+				eth = data;
+				ip6 = (void *) (eth + 1);
+				if ((void *) (ip6 + 1) > data_end)
+					return TC_ACT_SHOT;
+			}
+		}
+
 		if (npt && !vip_hit)
 			apply_nptv6(ip6->saddr, npt, 1 /* outbound: ULA -> public */);
 
@@ -6921,7 +8502,7 @@ int usid_egress(struct __sk_buff *skb)
 
 		// A reply vip_siit_egress translated to come from an IPv4 VIP, the
 		// IPv6 branch's VIP handling for IPv4: it leaves straight out the
-		// fabric uplink, never reaching egress_route_table, whose IPv4
+		// public uplink, never reaching egress_route_table, whose IPv4
 		// entries would encapsulate it toward a NAT64 shard or another node.
 		// Its SYN-ACK is clamped to the IPv4 limit less the 20 bytes
 		// vip_siit_ingress adds: the client's segments cross the fabric as
@@ -6936,8 +8517,7 @@ int usid_egress(struct __sk_buff *skb)
 			if ((void *) (eth + 1) > data_end)
 				return TC_ACT_SHOT;
 
-			__u32 pu_key = 0;
-			struct public_uplink_value *pu = bpf_map_lookup_elem(&public_uplink_table, &pu_key);
+			struct public_uplink_value *pu = public_uplink_lookup(skb);
 
 			if (pu && pu->link_ifindex != 0) {
 				__builtin_memcpy(eth->h_dest, pu->dmac, sizeof(eth->h_dest));
@@ -7055,8 +8635,19 @@ int usid_egress(struct __sk_buff *skb)
 		__builtin_memcpy(&group_id, rv->sid, sizeof(group_id));
 		__u32 function_argument = ((__u32) rv->sid[8] << 8) | rv->sid[9];
 
-		if (resolve_egress_group(skb, vrf->vrf_table_id, route_family, group_id, function_argument))
+		int placed = resolve_egress_group(skb, vrf->vrf_table_id, route_family, group_id, function_argument);
+
+		if (placed < 0)
 			return TC_ACT_SHOT;
+		if (placed > 0) {
+			// This node's own shard: no encapsulation. The Local module's
+			// tc program, next on this ingress, sends the packet into the
+			// VPC's service-internal veth pair. The egress decision above
+			// already ran on the route's path.
+			skb->cb[0] = USID_CB_LOCAL_SHARD;
+			skb->cb[1] = vrf->vrf_table_id;
+			return TC_ACT_UNSPEC;
+		}
 
 		__u32 shard_scratch_key = 0;
 		struct egress_shard_scratch_value *shard_scratch =
@@ -7067,6 +8658,25 @@ int usid_egress(struct __sk_buff *skb)
 		// Keep field-pointer arithmetic after the verifier-visible null check.
 		asm volatile("" : "+r"(shard_scratch));
 		rv = &shard_scratch->route;
+	} else if (rv->link_ifindex == USID_EGRESS_ECMP_SENTINEL) {
+		// An ECMP group: pick this flow's path, then carry on from it as
+		// from an ordinary entry, as for a shard group above.
+		__u32 ecmp_group;
+
+		__builtin_memcpy(&ecmp_group, rv->sid, sizeof(ecmp_group));
+		if (resolve_egress_ecmp(skb, vrf->vrf_table_id, route_family, ecmp_group)) {
+			count_drop(DROP_REASON_EGRESS_ECMP_GROUP_MISSING);
+			return TC_ACT_SHOT;
+		}
+
+		__u32 ecmp_scratch_key = 0;
+		struct egress_shard_scratch_value *ecmp_scratch =
+			bpf_map_lookup_elem(&egress_shard_scratch, &ecmp_scratch_key);
+
+		if (!ecmp_scratch)
+			return TC_ACT_SHOT;
+		asm volatile("" : "+r"(ecmp_scratch));
+		rv = &ecmp_scratch->route;
 	}
 
 	// Clamp the MSS of a SYN about to be encapsulated: past the last fail-open
@@ -7126,6 +8736,7 @@ int usid_egress(struct __sk_buff *skb)
 	// on single-segment retransmissions. The kernel refuses the flag for a
 	// packet already marked encapsulated, which keeps the unmarked push.
 	__s32 outer_len = (__s32) sizeof(struct usid_ip6hdr);
+	__u32 flow_label = outer_flow_label(skb);
 
 	if (bpf_skb_adjust_room(skb, outer_len, BPF_ADJ_ROOM_MAC, USID_BPF_F_ADJ_ROOM_ENCAP_L3_IPV6) &&
 	    bpf_skb_adjust_room(skb, outer_len, BPF_ADJ_ROOM_MAC, 0)) {
@@ -7151,8 +8762,7 @@ int usid_egress(struct __sk_buff *skb)
 		return TC_ACT_SHOT;
 	}
 
-	__builtin_memset(outer->vtc_flow, 0, sizeof(outer->vtc_flow));
-	outer->vtc_flow[0] = 0x60; // version 6, traffic class/flow label left zero
+	write_outer_vtc_flow(outer->vtc_flow, flow_label);
 	// skb->len is now the full grown frame, Ethernet plus new outer header plus
 	// the original inner packet, so the payload length this header must carry
 	// is that minus the Ethernet and outer-header bytes just added.
@@ -7282,12 +8892,31 @@ static USID_ALWAYS_INLINE int host_only_port_drop(struct __sk_buff *skb, __u32 i
 	return 0;
 }
 
+// tp_ingress_decided reports whether skb is a packet usid_ingress decided:
+// it carries mark and arrived the way usid_ingress sends it, received on an
+// interface Galactic does not manage and redirected here. The mark alone is
+// not enough, since any sender with CAP_NET_ADMIN can set it through SO_MARK
+// or netfilter. A packet the host originates has no ingress interface, and
+// one the host forwards from a managed interface was never seen by
+// usid_ingress, so both are decided here whatever mark they carry.
+static USID_ALWAYS_INLINE int tp_ingress_decided(struct __sk_buff *skb, __u32 mark)
+{
+	if (!mark || (skb->mark & mark) != mark)
+		return 0;
+	__u32 iif = skb->ingress_ifindex;
+
+	if (!iif || iif == skb->ifindex)
+		return 0;
+	return !bpf_map_lookup_elem(&tp_iface_table, &iif);
+}
+
 // tp_deliver is a managed interface's ingress traffic policy check, and an
 // edge host link's forwarding gate, for everything the host transmits to it: same-node delivery through the kernel
 // VRF, local private service delivery, a Packet Too Big usid_egress sends
 // back, host-generated traffic, and the ingress sidecar. Attached at the
 // host-side interface's tc egress. A packet usid_ingress already decided
-// carries its mark and is passed once, with the mark cleared.
+// carries its mark and is passed once, with the mark cleared; any other
+// packet is decided here, whatever mark it carries.
 SEC("tc")
 int tp_deliver(struct __sk_buff *skb)
 {
@@ -7311,7 +8940,7 @@ int tp_deliver(struct __sk_buff *skb)
 
 	__u32 mark = tp_ingress_mark();
 
-	if (mark && (skb->mark & mark) == mark) {
+	if (tp_ingress_decided(skb, mark)) {
 		skb->mark &= ~mark;
 		return TC_ACT_UNSPEC;
 	}

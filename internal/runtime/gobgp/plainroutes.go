@@ -60,6 +60,8 @@ type plainRoutes struct {
 	mu sync.Mutex
 	// desired maps each prefix to the BGP next hop its best path names.
 	desired map[netip.Prefix]net.IP
+	// origins holds every live originator's next hop for each prefix.
+	origins routeOrigins[netip.Prefix]
 	// withdrawn holds prefixes withdrawn since the last sync, deleted then
 	// even inside the GC grace period.
 	withdrawn map[netip.Prefix]struct{}
@@ -96,6 +98,7 @@ func newPlainRoutes(report func(int)) *plainRoutes {
 	return &plainRoutes{
 		report:    report,
 		desired:   make(map[netip.Prefix]net.IP),
+		origins:   newRouteOrigins[netip.Prefix](),
 		withdrawn: make(map[netip.Prefix]struct{}),
 		kick:      make(chan struct{}, 1),
 		failing:   make(map[netip.Prefix]struct{}),
@@ -107,20 +110,29 @@ func newPlainRoutes(report func(int)) *plainRoutes {
 	}
 }
 
-// set records gateway as prefix's next hop and wakes run.
-func (p *plainRoutes) set(prefix netip.Prefix, gateway net.IP) {
+// set records origin's gateway for prefix, makes it prefix's next hop and
+// wakes run.
+func (p *plainRoutes) set(prefix netip.Prefix, origin string, gateway net.IP) {
 	p.mu.Lock()
-	p.desired[prefix] = gateway
+	// A plain route takes one next hop: the most recently advertised.
+	p.desired[prefix] = p.origins.add(prefix, origin, gateway)[0]
 	delete(p.withdrawn, prefix)
 	p.mu.Unlock()
 	p.wake()
 }
 
-// withdraw drops prefix from the desired set and wakes run to delete it.
-func (p *plainRoutes) withdraw(prefix netip.Prefix) {
+// withdraw drops origin's path for prefix. While another originator still
+// advertises prefix, its next hop moves to that originator's gateway if it
+// was using origin's; otherwise prefix leaves the desired set. Either way run
+// is woken.
+func (p *plainRoutes) withdraw(prefix netip.Prefix, origin string) {
 	p.mu.Lock()
-	delete(p.desired, prefix)
-	p.withdrawn[prefix] = struct{}{}
+	if gws, _, remaining := p.origins.remove(prefix, origin); remaining {
+		p.desired[prefix] = gws[0]
+	} else {
+		delete(p.desired, prefix)
+		p.withdrawn[prefix] = struct{}{}
+	}
 	p.mu.Unlock()
 	p.wake()
 }

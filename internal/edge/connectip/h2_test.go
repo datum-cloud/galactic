@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"slices"
 	"sync"
 	"testing"
@@ -741,4 +742,135 @@ func (r *oneByteReader) Read(p []byte) (int, error) {
 	p[0] = r.data[0]
 	r.data = r.data[1:]
 	return 1, nil
+}
+
+// flushGateWriter is an HTTP/2 response writer whose flushes wait for
+// release, or for a past write deadline, which resets an HTTP/2 stream.
+type flushGateWriter struct {
+	flushing chan struct{}
+	release  chan struct{}
+	reset    chan struct{}
+	once     sync.Once
+}
+
+func newFlushGateWriter() *flushGateWriter {
+	return &flushGateWriter{flushing: make(chan struct{}, 1), release: make(chan struct{}),
+		reset: make(chan struct{})}
+}
+
+func (*flushGateWriter) Header() http.Header         { return http.Header{} }
+func (*flushGateWriter) WriteHeader(int)             {}
+func (*flushGateWriter) Write(b []byte) (int, error) { return len(b), nil }
+
+func (w *flushGateWriter) FlushError() error {
+	w.flushing <- struct{}{}
+	select {
+	case <-w.release:
+		return nil
+	case <-w.reset:
+		return os.ErrDeadlineExceeded
+	}
+}
+
+func (w *flushGateWriter) SetWriteDeadline(d time.Time) error {
+	if !d.IsZero() && !d.After(time.Now()) {
+		w.once.Do(func() { close(w.reset) })
+	}
+	return nil
+}
+
+func (w *flushGateWriter) wasReset() bool {
+	select {
+	case <-w.reset:
+		return true
+	default:
+		return false
+	}
+}
+
+// closeSignalBody is a request body that reports its Close.
+type closeSignalBody struct{ closed chan struct{} }
+
+func (closeSignalBody) Read([]byte) (int, error) { return 0, io.EOF }
+func (b closeSignalBody) Close() error           { close(b.closed); return nil }
+
+// TestH2CloseDuringWrite closes a tunnel while a capsule write is in
+// progress. A write that finishes must leave the stream to end cleanly,
+// since a reset may discard what it wrote; one that does not finish is
+// unblocked by a reset.
+func TestH2CloseDuringWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		finishes  bool
+		wantReset bool
+	}{
+		{"WriteFinishes", true, false},
+		{"WriteBlocked", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newFlushGateWriter()
+			body := closeSignalBody{closed: make(chan struct{})}
+			tun := &h2Tunnel{body: body, w: w, rc: http.NewResponseController(w),
+				cr: newCapsuleReader(body), addrReqs: make(chan []assignment, 1), closed: make(chan struct{}),
+				aborting: make(chan struct{})}
+			wrote := make(chan error, 1)
+			go func() { wrote <- tun.AdvertiseRoute(nil) }()
+			<-w.flushing
+			closed := make(chan error, 1)
+			go func() { closed <- tun.Close() }()
+			// Close closes the body only after it has seen the write in
+			// progress, so the write now finishes or blocks during Close.
+			<-body.closed
+			if tc.finishes {
+				close(w.release)
+			}
+			if err := <-wrote; (err != nil) != tc.wantReset {
+				t.Errorf("write returned %v, want an error: %v", err, tc.wantReset)
+			}
+			if err := <-closed; err != nil {
+				t.Errorf("Close: %v", err)
+			}
+			if got := w.wasReset(); got != tc.wantReset {
+				t.Errorf("stream reset %v, want %v", got, tc.wantReset)
+			}
+			if err := tun.AdvertiseRoute(nil); !errors.Is(err, net.ErrClosed) {
+				t.Errorf("write after Close returned %v, want %v", err, net.ErrClosed)
+			}
+		})
+	}
+}
+
+// TestH2AbortInterruptsClose aborts a blocked write after graceful Close has
+// started waiting for it. The abort must end that wait at once rather than
+// inherit Close's timeout.
+func TestH2AbortInterruptsClose(t *testing.T) {
+	w := newFlushGateWriter()
+	body := closeSignalBody{closed: make(chan struct{})}
+	tun := &h2Tunnel{body: body, w: w, rc: http.NewResponseController(w),
+		cr: newCapsuleReader(body), addrReqs: make(chan []assignment, 1), closed: make(chan struct{}),
+		aborting: make(chan struct{})}
+	wrote := make(chan error, 1)
+	go func() { wrote <- tun.AdvertiseRoute(nil) }()
+	<-w.flushing
+	closed := make(chan error, 1)
+	go func() { closed <- tun.Close() }()
+	<-body.closed
+	t.Cleanup(func() { close(w.release) })
+
+	aborted := make(chan struct{})
+	go func() { tun.abort(); close(aborted) }()
+	select {
+	case <-aborted:
+	case <-time.After(h2CloseTimeout / 2):
+		t.Fatal("abort waited for graceful Close")
+	}
+	if err := <-wrote; err == nil {
+		t.Error("aborted write returned nil")
+	}
+	if err := <-closed; err != nil {
+		t.Errorf("Close: %v", err)
+	}
+	if !w.wasReset() {
+		t.Error("abort did not reset the stream")
+	}
 }

@@ -28,6 +28,7 @@ import (
 	_ "go.datum.net/galactic/internal/edge/diag"
 	_ "go.datum.net/galactic/internal/edge/masque"
 	_ "go.datum.net/galactic/internal/edge/masque/authority"
+	_ "go.datum.net/galactic/internal/edge/masque/tokenauth"
 	_ "go.datum.net/galactic/internal/edge/tailnet/control"
 	_ "go.datum.net/galactic/internal/edge/tailnet/datapath"
 	_ "go.datum.net/galactic/internal/fabric/gateway"
@@ -39,8 +40,11 @@ import (
 	_ "go.datum.net/galactic/internal/plumbing/ebpf/natattach"
 	_ "go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
 	_ "go.datum.net/galactic/internal/plumbing/nldump"
+	_ "go.datum.net/galactic/internal/plumbing/transport"
 	_ "go.datum.net/galactic/internal/runtime/gobgp"
 	_ "go.datum.net/galactic/internal/serviceroute"
+	_ "go.datum.net/galactic/internal/worker"
+	_ "go.datum.net/galactic/internal/worker/fabric"
 )
 
 const (
@@ -82,9 +86,10 @@ func TestLintLinksEveryMetric(t *testing.T) {
 
 // noMetricsEndpoint lists the commands that serve no metrics: the CNI
 // plugins, exec'd once per call by the container runtime, and the one-shot
-// galactic-usid codec.
+// galactic-usid codec and galactic-connectip client.
 var noMetricsEndpoint = []string{
 	"galactic-bgp",
+	"galactic-connectip",
 	"galactic-ipam",
 	"galactic-route",
 	"galactic-tap",
