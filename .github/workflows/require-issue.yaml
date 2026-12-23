@@ -1,8 +1,9 @@
 name: Require issue reference
 
-# Fails a pull request whose title or description does not reference a GitHub
-# issue. Re-runs when the description is edited, so adding a reference fixes
-# the check without a new push.
+# Fails a pull request unless its title or description references a GitHub
+# issue that is open and assigned to the pull request author. Re-runs when the
+# description is edited, so fixing the reference fixes the check without a new
+# push. Assigning the issue does not trigger it: re-run the check afterwards.
 #
 # Uses pull_request (not pull_request_target) and passes the title and body
 # through environment variables, never through ${{ }} in the script, so
@@ -14,6 +15,7 @@ on:
 
 permissions:
   contents: read
+  issues: read
 
 jobs:
   issue-reference:
@@ -25,19 +27,11 @@ jobs:
       github.event.pull_request.user.login != 'renovate[bot]' &&
       github.event.pull_request.user.login != 'dependabot[bot]'
     steps:
-      - name: Check for an issue reference
+      - uses: actions/checkout@v7
+      - name: Check for an open issue assigned to the author
         env:
+          GH_TOKEN: ${{ github.token }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
-        run: |
-          set -euo pipefail
-          text="$(printf '%s\n%s' "$PR_TITLE" "$PR_BODY")"
-          # Accepts #123, owner/repo#123 and full issue or pull URLs, which
-          # covers closing keywords such as "Fixes #123" and "Refs #123".
-          pattern='(^|[^[:alnum:]_/&])([[:alnum:]._-]+/[[:alnum:]._-]+)?#[0-9]+|github\.com/[[:alnum:]._-]+/[[:alnum:]._-]+/(issues|pull)/[0-9]+'
-          if printf '%s' "$text" | grep -Eq "$pattern"; then
-            echo "Issue reference found."
-            exit 0
-          fi
-          echo "::error title=Missing issue reference::Reference an issue in the PR title or description, for example 'Fixes #123' or 'Refs #123'."
-          exit 1
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: .github/scripts/check-issue-reference.sh
