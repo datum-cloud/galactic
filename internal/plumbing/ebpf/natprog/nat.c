@@ -66,6 +66,8 @@
 //   nat64_icmp_forward  tenant's ICMPv6 -> IPv4 internet as ICMPv4
 //   nat64_icmp_return   IPv4 internet's ICMPv4 Echo -> tenant as ICMPv6
 //   nat64_icmp_error    IPv4 internet's ICMPv4 errors -> tenant as ICMPv6
+//   nat66_tenant_icmp_error  tenant's ICMPv6 errors about a flow -> IPv6 internet
+//   nat64_tenant_icmp_error  tenant's ICMPv6 errors about a flow -> IPv4 internet as ICMPv4
 //
 // The ICMP leaves are their own programs rather than branches in the TCP/UDP
 // ones for the same budget reason the families are split: an ICMP error carries
@@ -305,7 +307,9 @@ static long (*bpf_xdp_adjust_tail)(void *ctx, int delta) = (void *) BPF_FUNC_xdp
 #define NAT_PROG_NAT64_ICMP_FORWARD 6
 #define NAT_PROG_NAT64_ICMP_RETURN 7
 #define NAT_PROG_NAT64_ICMP_ERROR 8
-#define NAT_PROG_COUNT 9
+#define NAT_PROG_NAT66_TENANT_ICMP_ERROR 9
+#define NAT_PROG_NAT64_TENANT_ICMP_ERROR 10
+#define NAT_PROG_COUNT 11
 
 // shard_config.flags bits.
 //
@@ -3633,8 +3637,487 @@ int nat64_icmp_return(struct xdp_md *ctx)
 }
 
 // ---------------------------------------------------------------------
+// Errors a tenant sends about a flow this shard translates.
+// ---------------------------------------------------------------------
+//
+// An ICMPv6 error leaving a tenant is about a packet the shard delivered to it:
+// a Packet Too Big from the tenant's own stack or from the fabric when the
+// packet outgrew the tenant's MTU, or a Port Unreachable from a socket that is
+// gone. The quoted packet is that packet as the tenant received it, source the
+// internet peer, destination the tenant. Read with its two sides swapped it is
+// the tenant's own forward key, so the forward row names the flow, and the row's
+// shard_port is the port the peer sent to.
+//
+// The error leaves the way the tenant's own packets do, from the public
+// address, and quotes the packet as the peer sent it: the quoted destination
+// becomes the public address and port. An error about a flow with no row, or
+// whose reverse row has expired, answers a packet this shard never delivered and
+// is dropped as icmp_untranslatable, as before. Only TCP and UDP flows are
+// matched; an error quoting anything else is dropped the same way.
+//
+// Both are their own tail-called programs, for the budget reason the other ICMP
+// leaves are.
+
+// tenant_error_session returns the live forward row of the flow a tenant's
+// error quotes, or NULL. Nothing here refreshes the session: an error is not
+// traffic on it (RFC 5508 section 3.2).
+static NAT_ALWAYS_INLINE struct conn_value *tenant_error_session(struct session_scratch *ss,
+								 const struct shard_config *cfg,
+								 const __u8 family,
+								 const struct nat_ip6hdr *quoted,
+								 const __be16 *ports, __u32 tenant_arg,
+								 const __u8 tenant_usid[16])
+{
+	struct conn_key *fwd_key = &ss->fwd;
+	__builtin_memset(fwd_key, 0, sizeof(*fwd_key));
+	fwd_key->family = family;
+	fwd_key->proto = quoted->nexthdr;
+	fwd_key->tenant_arg = (__u16) tenant_arg;
+	__builtin_memcpy(fwd_key->saddr, quoted->daddr, 16);
+	fwd_key->sport = ports[1];
+	__builtin_memcpy(fwd_key->daddr, quoted->saddr, 16);
+	fwd_key->dport = ports[0];
+	__builtin_memcpy(fwd_key->encap_src, tenant_usid, 16);
+
+	struct conn_value *fv = bpf_map_lookup_elem(&nat_conn_table, fwd_key);
+	if (!fv)
+		return 0;
+
+	struct conn_key *rev_key = &ss->rev;
+	__builtin_memset(rev_key, 0, sizeof(*rev_key));
+	rev_key->family = family;
+	rev_key->proto = fv->proto;
+	if (family == NAT_FAMILY_V6) {
+		__builtin_memcpy(rev_key->saddr, fv->dest_addr, 16);
+		__builtin_memcpy(rev_key->daddr, cfg->shard_pub_addr6, 16);
+	} else {
+		v4_mapped(rev_key->saddr, *(const __be32 *) &fv->dest_addr[12]);
+		v4_mapped(rev_key->daddr, cfg->shard_pub_addr4);
+	}
+	rev_key->sport = fv->dest_port;
+	rev_key->dport = fv->shard_port;
+
+	struct conn_value *rv = bpf_map_lookup_elem(&nat_conn_table, rev_key);
+	if (!rv || !owns_session(rv, fwd_key) || session_expired(rv, now_sec()))
+		return 0;
+	return fv;
+}
+
+// is_icmp6_error reports whether the ICMPv6 message at icmp, if the packet
+// holds one, is an error type.
+static NAT_ALWAYS_INLINE int is_icmp6_error(const struct nat_icmphdr *icmp, void *data_end)
+{
+	if ((void *) (icmp + 1) > data_end)
+		return 0;
+	return icmp->type >= NAT_ICMPV6_DEST_UNREACH && icmp->type <= NAT_ICMPV6_PARAM_PROBLEM;
+}
+
+// nat66_tenant_icmp_error translates a tenant's ICMPv6 error about a NAT66
+// flow. Three fields change, all under the one ICMPv6 checksum: the outer
+// source, so the error comes from the public address, and the quoted
+// destination address and port, so the peer matches it to the socket that sent
+// the packet. The quoted packet's own transport checksum is left stale, as in
+// nat66_icmp_error. The type-specific word is untouched, so a Packet Too Big
+// reaches the peer with the MTU the tenant reported.
+SEC("xdp")
+int nat66_tenant_icmp_error(struct xdp_md *ctx)
+{
+	void *data = (void *) (long) ctx->data;
+	void *data_end = (void *) (long) ctx->data_end;
+
+	struct nat_ethhdr *eth = data;
+	if ((void *) (eth + 1) > data_end)
+		return XDP_PASS;
+
+	__u32 cfg_key = 0;
+	struct shard_config *cfg = bpf_map_lookup_elem(&shard_config_table, &cfg_key);
+	if (!cfg)
+		return XDP_PASS;
+
+	// See nat66_forward_leg: a Local forward's tenant is its NAT end's
+	// nat_local_pair row, and it carries no outer header.
+	__u32 tenant_arg;
+	__u8 tenant_usid[16];
+	__u32 in_ifindex = ctx->ingress_ifindex;
+	struct nat_local_pair_value *lp = bpf_map_lookup_elem(&nat_local_pair, &in_ifindex);
+	const int local = lp != 0;
+	if (lp) {
+		__builtin_memcpy(tenant_usid, lp->tenant_sid, 16);
+		tenant_arg = read_argument(tenant_usid);
+	} else {
+		struct nat_ip6hdr *outer = (void *) (eth + 1);
+		if ((void *) (outer + 1) > data_end)
+			return XDP_PASS;
+		tenant_arg = read_argument(outer->daddr);
+		__builtin_memcpy(tenant_usid, outer->saddr, 16);
+		if (strip_outer_header(ctx, &eth) != 0) {
+			count_drop(DROP_REASON_NAT66_ICMP_MALFORMED);
+			return XDP_DROP;
+		}
+	}
+
+	data_end = (void *) (long) ctx->data_end;
+	struct nat_ip6hdr *inner = (void *) (eth + 1);
+	struct nat_icmphdr *icmp = (void *) (inner + 1);
+	if ((void *) (inner + 1) > data_end || inner->nexthdr != NAT_IPPROTO_ICMPV6 ||
+	    (void *) (icmp + 1) > data_end) {
+		count_drop(DROP_REASON_NAT66_ICMP_MALFORMED);
+		return XDP_DROP;
+	}
+
+	struct nat_ip6hdr *quoted = (void *) (icmp + 1);
+	__be16 *ports = (void *) (quoted + 1);
+	if ((void *) (quoted + 1) > data_end || (void *) (ports + 2) > data_end) {
+		count_drop(DROP_REASON_NAT66_ICMP_MALFORMED);
+		return XDP_DROP;
+	}
+	if ((quoted->nexthdr != NAT_IPPROTO_TCP && quoted->nexthdr != NAT_IPPROTO_UDP) ||
+	    !addr6_eq(inner->daddr, quoted->saddr)) {
+		count_drop(DROP_REASON_NAT_ICMP_UNTRANSLATABLE);
+		return XDP_DROP;
+	}
+
+	// See nat66_forward_leg on the hop decrement.
+	if (inner->hop_limit <= 1) {
+		count_drop(DROP_REASON_NAT_HOP_LIMIT_EXCEEDED);
+		return XDP_DROP;
+	}
+	inner->hop_limit--;
+
+	struct session_scratch *ss = session_scratch_get();
+	if (!ss) {
+		count_drop(DROP_REASON_NAT66_PAT_EXHAUSTED);
+		return XDP_DROP;
+	}
+	struct conn_value *fv = tenant_error_session(ss, cfg, NAT_FAMILY_V6, quoted, ports, tenant_arg, tenant_usid);
+	if (!fv) {
+		count_drop(DROP_REASON_NAT_ICMP_UNTRANSLATABLE);
+		return XDP_DROP;
+	}
+	__be16 shard_port = fv->shard_port;
+
+	// Two diffs rather than one, as in nat66_icmp_error: the outer source has
+	// no port of its own.
+	fix_l4_checksum(&icmp->check, inner->saddr, 0, cfg->shard_pub_addr6, 0);
+	fix_l4_checksum(&icmp->check, quoted->daddr, ports[1], cfg->shard_pub_addr6, shard_port);
+	__builtin_memcpy(inner->saddr, cfg->shard_pub_addr6, 16);
+	__builtin_memcpy(quoted->daddr, cfg->shard_pub_addr6, 16);
+	ports[1] = shard_port;
+
+	__u8 dst_addr[16];
+	__builtin_memcpy(dst_addr, inner->daddr, 16);
+	__u16 tot_len = (__u16) (NAT_IP6HDR_LEN + __builtin_bswap16(inner->payload_len));
+	__u32 egress_ifindex = 0;
+	long fib_rc = resolve_fib_and_write_eth(ctx, ctx->ingress_ifindex, cfg->shard_pub_addr6, dst_addr,
+						 tot_len, eth, &egress_ifindex, 0);
+	if (fib_rc != BPF_FIB_LKUP_RET_SUCCESS) {
+		count_fib_drop(fib_rc);
+		return XDP_DROP;
+	}
+
+	if (local)
+		return leave_local_forward(ctx, egress_ifindex, NAT_TRAFFIC_NAT66);
+	return leave_translated(ctx, egress_ifindex, NAT_TRAFFIC_NAT66, NAT_TRAFFIC_OUTBOUND);
+}
+
+// struct icmp4_err is the ICMPv4 message an ICMPv6 error translates to: its
+// type, code and the four type-specific bytes, in wire order.
+struct icmp4_err {
+	__u8 type;
+	__u8 code;
+	__u8 word[4];
+};
+
+// icmp6_err_to_icmp4 maps an ICMPv6 error to its ICMPv4 counterpart, as RFC
+// 7915 section 5.2 specifies, returning 0 when there is one and 1 for every
+// type and code that section says to drop.
+//
+// A Packet Too Big becomes a Fragmentation Needed whose MTU is 20 less, because
+// the peer's packet is 20 bytes smaller than the tenant's was. RFC 7915 also
+// bounds it by the translator's own next-hop MTUs, which this does not, for the
+// reason icmp4_err_to_icmp6 gives.
+static NAT_ALWAYS_INLINE int icmp6_err_to_icmp4(const struct nat_icmphdr *icmp6, struct icmp4_err *out)
+{
+	__u8 code = icmp6->code;
+	__u32 word = ((__u32) __builtin_bswap16(icmp6->id) << 16) | __builtin_bswap16(icmp6->seq);
+	__builtin_memset(out->word, 0, sizeof(out->word));
+
+	if (icmp6->type == NAT_ICMPV6_TIME_EXCEEDED) {
+		out->type = NAT_ICMP_TIME_EXCEEDED;
+		out->code = code;
+		return code > 1;
+	}
+
+	if (icmp6->type == NAT_ICMPV6_DEST_UNREACH) {
+		out->type = NAT_ICMP_DEST_UNREACH;
+		switch (code) {
+		case 0: case 2: case 3:
+			out->code = 1; // host unreachable
+			return 0;
+		case 1:
+			out->code = 10; // communication administratively prohibited
+			return 0;
+		case 4:
+			out->code = 3; // port unreachable
+			return 0;
+		}
+		return 1;
+	}
+
+	if (icmp6->type == NAT_ICMPV6_PACKET_TOO_BIG) {
+		// Never below 68, the smallest MTU an IPv4 host accepts; a 0 would
+		// read as "MTU unknown" to a sender.
+		__u32 mtu = word > NAT_V6_V4_DELTA + 68 ? word - NAT_V6_V4_DELTA : 68;
+		if (mtu > 0xFFFF)
+			mtu = 0xFFFF;
+		out->type = NAT_ICMP_DEST_UNREACH;
+		out->code = 4;
+		out->word[2] = (__u8) (mtu >> 8);
+		out->word[3] = (__u8) mtu;
+		return 0;
+	}
+
+	if (icmp6->type == NAT_ICMPV6_PARAM_PROBLEM) {
+		if (code == 1) {
+			// Unrecognized Next Header becomes Protocol Unreachable.
+			out->type = NAT_ICMP_DEST_UNREACH;
+			out->code = 2;
+			return 0;
+		}
+		if (code != 0)
+			return 1;
+		// The pointer names an IPv6 header field; each one with an IPv4
+		// counterpart points at it, and the rest have none.
+		__u8 ptr;
+		if (word == 0 || word == 1)
+			ptr = (__u8) word; // Version, Traffic Class
+		else if (word == 4 || word == 5)
+			ptr = 2; // Payload Length -> Total Length
+		else if (word == 6)
+			ptr = 9; // Next Header -> Protocol
+		else if (word == 7)
+			ptr = 8; // Hop Limit -> Time to Live
+		else if (word >= 8 && word <= 23)
+			ptr = 12; // Source Address
+		else if (word >= 24 && word <= 39)
+			ptr = 16; // Destination Address
+		else
+			return 1;
+		out->type = NAT_ICMP_PARAM_PROBLEM;
+		out->code = 0;
+		out->word[0] = ptr;
+		return 0;
+	}
+
+	return 1;
+}
+
+// nat64_tenant_icmp_error translates a tenant's ICMPv6 error about a NAT64
+// flow into the ICMPv4 error the IPv4 peer would have received had the path
+// been IPv4 end to end (RFC 7915 section 5.2).
+//
+// Both the outer header and the quoted one shrink by 20 bytes. The message is
+// rebuilt from fields read onto the stack: the IPv4 header, the ICMPv4 header,
+// the quoted IPv4 header as the peer sent it, and the first 8 quoted transport
+// bytes with the destination port put back to the masquerade one. The rest of
+// the quote is cut, which is all RFC 792 guarantees an error carries and all a
+// stack matches an error to a socket on. The ICMPv4 checksum covers only the
+// message, so it is computed outright over those 36 bytes.
+//
+// The message goes from the shard's public IPv4 address to the address
+// embedded in the synthesized destination the tenant used.
+//
+// The quoted header is rebuilt with DF set and an Identification of 0, and the
+// message leaves with a TTL of 64: the shard keeps no record of the peer's own
+// values, and a stack matches an error on addresses, protocol and ports.
+SEC("xdp")
+int nat64_tenant_icmp_error(struct xdp_md *ctx)
+{
+	void *data = (void *) (long) ctx->data;
+	void *data_end = (void *) (long) ctx->data_end;
+
+	struct nat_ethhdr *eth = data;
+	if ((void *) (eth + 1) > data_end)
+		return XDP_PASS;
+
+	__u32 cfg_key = 0;
+	struct shard_config *cfg = bpf_map_lookup_elem(&shard_config_table, &cfg_key);
+	if (!cfg)
+		return XDP_PASS;
+
+	__u32 tenant_arg;
+	__u8 tenant_usid[16];
+	__u32 in_ifindex = ctx->ingress_ifindex;
+	struct nat_local_pair_value *lp = bpf_map_lookup_elem(&nat_local_pair, &in_ifindex);
+	const int local = lp != 0;
+	if (lp) {
+		__builtin_memcpy(tenant_usid, lp->tenant_sid, 16);
+		tenant_arg = read_argument(tenant_usid);
+	} else {
+		struct nat_ip6hdr *outer = (void *) (eth + 1);
+		if ((void *) (outer + 1) > data_end)
+			return XDP_PASS;
+		tenant_arg = read_argument(outer->daddr);
+		__builtin_memcpy(tenant_usid, outer->saddr, 16);
+	}
+
+	if (cfg->shard_pub_addr4 == 0) {
+		count_drop(DROP_REASON_NAT64_SHARD_UNAVAILABLE);
+		return XDP_DROP;
+	}
+
+	if (!local && strip_outer_header(ctx, &eth) != 0) {
+		count_drop(DROP_REASON_NAT64_ICMP_MALFORMED);
+		return XDP_DROP;
+	}
+
+	data_end = (void *) (long) ctx->data_end;
+	struct nat_ip6hdr *inner = (void *) (eth + 1);
+	struct nat_icmphdr *icmp = (void *) (inner + 1);
+	if ((void *) (inner + 1) > data_end || inner->nexthdr != NAT_IPPROTO_ICMPV6 ||
+	    (void *) (icmp + 1) > data_end) {
+		count_drop(DROP_REASON_NAT64_ICMP_MALFORMED);
+		return XDP_DROP;
+	}
+
+	struct nat_ip6hdr *quoted = (void *) (icmp + 1);
+	__u8 *ql4 = (void *) (quoted + 1);
+	if ((void *) (quoted + 1) > data_end || (void *) (ql4 + NAT_QUOTED_L4_LEN) > data_end) {
+		count_drop(DROP_REASON_NAT64_ICMP_MALFORMED);
+		return XDP_DROP;
+	}
+	__be16 *ports = (__be16 *) ql4;
+	if ((quoted->nexthdr != NAT_IPPROTO_TCP && quoted->nexthdr != NAT_IPPROTO_UDP) ||
+	    !addr6_eq(inner->daddr, quoted->saddr)) {
+		count_drop(DROP_REASON_NAT_ICMP_UNTRANSLATABLE);
+		return XDP_DROP;
+	}
+
+	struct icmp4_err err4;
+	if (icmp6_err_to_icmp4(icmp, &err4) != 0) {
+		count_drop(DROP_REASON_NAT_ICMP_UNTRANSLATABLE);
+		return XDP_DROP;
+	}
+
+	if (inner->hop_limit <= 1) {
+		count_drop(DROP_REASON_NAT_HOP_LIMIT_EXCEEDED);
+		return XDP_DROP;
+	}
+
+	struct session_scratch *ss = session_scratch_get();
+	if (!ss) {
+		count_drop(DROP_REASON_NAT64_PAT_EXHAUSTED);
+		return XDP_DROP;
+	}
+	struct conn_value *fv = tenant_error_session(ss, cfg, NAT_FAMILY_V4, quoted, ports, tenant_arg, tenant_usid);
+	if (!fv) {
+		count_drop(DROP_REASON_NAT_ICMP_UNTRANSLATABLE);
+		return XDP_DROP;
+	}
+	__be16 shard_port = fv->shard_port;
+	__be32 peer4;
+	__builtin_memcpy(&peer4, &fv->dest_addr[12], 4);
+	__be32 pub4 = cfg->shard_pub_addr4;
+
+	// The ICMPv4 message's front: header, the quoted packet's IPv4 header as
+	// the peer sent it, and the first 8 transport bytes.
+	__be32 msg[(8 + NAT_IP4HDR_LEN + NAT_QUOTED_L4_LEN) / 4];
+	__u8 *m = (__u8 *) msg;
+	__builtin_memset(msg, 0, sizeof(msg));
+	m[0] = err4.type;
+	m[1] = err4.code;
+	__builtin_memcpy(&m[4], err4.word, 4);
+
+	struct nat_iphdr *q4 = (struct nat_iphdr *) &m[8];
+	q4->version_ihl = 0x45;
+	q4->tos = (__u8) (((quoted->vtc_flow[0] & 0x0F) << 4) | ((quoted->vtc_flow[1] & 0xF0) >> 4));
+	// The quoted packet's own length, as it was sent, not as truncated here.
+	q4->tot_len = __builtin_bswap16((__u16) (NAT_IP4HDR_LEN + __builtin_bswap16(quoted->payload_len)));
+	q4->frag_off = __builtin_bswap16(0x4000);
+	q4->ttl = quoted->hop_limit;
+	q4->protocol = quoted->nexthdr;
+	q4->saddr = peer4;
+	q4->daddr = pub4;
+	q4->check = ipv4_header_csum(q4);
+
+	__u8 *l4 = &m[8 + NAT_IP4HDR_LEN];
+	__builtin_memcpy(l4, ql4, NAT_QUOTED_L4_LEN);
+	__builtin_memcpy(&l4[2], &shard_port, 2);
+
+	{
+		__s64 sum = bpf_csum_diff(0, 0, msg, sizeof(msg), 0);
+		__be16 check = csum_fold_add(0xFFFF, sum);
+		__builtin_memcpy(&m[2], &check, 2);
+	}
+
+	__u8 saved_eth[sizeof(struct nat_ethhdr)];
+	__builtin_memcpy(saved_eth, eth, sizeof(saved_eth));
+	__u8 ttl = 64;
+	__u8 tos = (__u8) (((inner->vtc_flow[0] & 0x0F) << 4) | ((inner->vtc_flow[1] & 0xF0) >> 4));
+
+	// Cut the frame to the rebuilt front's old extent, then take the 40 bytes
+	// both headers save off the front; what is left is exactly the result's
+	// size, with every byte of it rewritten below.
+	int cur = (int) ((long) data_end - (long) eth);
+	int want = (int) (sizeof(struct nat_ethhdr) + NAT_IP6HDR_LEN + 8 + NAT_IP6HDR_LEN + NAT_QUOTED_L4_LEN);
+	if (cur < want || bpf_xdp_adjust_tail(ctx, want - cur) != 0 ||
+	    bpf_xdp_adjust_head(ctx, 2 * NAT_V6_V4_DELTA) != 0) {
+		count_drop(DROP_REASON_NAT_ADJUST_HEAD_FAILED);
+		return XDP_DROP;
+	}
+
+	data = (void *) (long) ctx->data;
+	data_end = (void *) (long) ctx->data_end;
+	if (data + sizeof(struct nat_ethhdr) + NAT_IP4HDR_LEN + sizeof(msg) > data_end) {
+		count_drop(DROP_REASON_NAT_ADJUST_HEAD_FAILED);
+		return XDP_DROP;
+	}
+
+	struct nat_ethhdr *new_eth = data;
+	__builtin_memcpy(new_eth, saved_eth, sizeof(saved_eth));
+	new_eth->h_proto = __builtin_bswap16(NAT_ETH_P_IP);
+
+	struct nat_iphdr *ip4 = (void *) (new_eth + 1);
+	ip4->version_ihl = 0x45;
+	ip4->tos = tos;
+	ip4->tot_len = __builtin_bswap16((__u16) (NAT_IP4HDR_LEN + sizeof(msg)));
+	ip4->id = 0;
+	ip4->frag_off = 0;
+	ip4->ttl = ttl;
+	ip4->protocol = NAT_IPPROTO_ICMP;
+	ip4->check = 0;
+	ip4->saddr = pub4;
+	ip4->daddr = peer4;
+	ip4->check = ipv4_header_csum(ip4);
+	__builtin_memcpy((void *) (ip4 + 1), msg, sizeof(msg));
+
+	__u32 egress_ifindex = 0;
+	long fib_rc = resolve_fib_and_write_eth4(ctx, ctx->ingress_ifindex, pub4, peer4,
+						  (__u16) (NAT_IP4HDR_LEN + sizeof(msg)), new_eth, &egress_ifindex);
+	if (fib_rc != BPF_FIB_LKUP_RET_SUCCESS) {
+		count_fib_drop(fib_rc);
+		return XDP_DROP;
+	}
+
+	if (local)
+		return leave_local_forward(ctx, egress_ifindex, NAT_TRAFFIC_NAT64);
+	return leave_translated(ctx, egress_ifindex, NAT_TRAFFIC_NAT64, NAT_TRAFFIC_OUTBOUND);
+}
+
+// ---------------------------------------------------------------------
 // Dispatcher.
 // ---------------------------------------------------------------------
+
+// forward_slot picks the leaf for a tenant's outbound IPv6 packet: the
+// TCP and UDP one, the ICMPv6 Echo one, or the one that translates an ICMPv6
+// error the tenant sends about a flow.
+static NAT_ALWAYS_INLINE __u32 forward_slot(const struct nat_ip6hdr *ip6, void *data_end, __u32 l4_slot,
+					    __u32 echo_slot, __u32 error_slot)
+{
+	if (ip6->nexthdr != NAT_IPPROTO_ICMPV6)
+		return l4_slot;
+	return is_icmp6_error((const struct nat_icmphdr *) (ip6 + 1), data_end) ? error_slot : echo_slot;
+}
 
 // nat_ingress is the only program attached to the uplink. It reads far enough
 // to classify a packet and tail-calls the matching translation leaf. It never
@@ -3675,11 +4158,13 @@ int nat_ingress(struct xdp_md *ctx)
 			return XDP_PASS;
 		if (cfg->serves_v4 && (nat64_prefix_matches(ip6->daddr, cfg->nat64_prefix) ||
 				       ((cfg->flags & NAT_SHARD_FLAG_WKP) && wkp_matches(ip6->daddr)))) {
-			bpf_tail_call(ctx, &nat_progs, ip6->nexthdr == NAT_IPPROTO_ICMPV6 ?
-						       NAT_PROG_NAT64_ICMP_FORWARD : NAT_PROG_NAT64_FORWARD);
+			bpf_tail_call(ctx, &nat_progs, forward_slot(ip6, data_end, NAT_PROG_NAT64_FORWARD,
+								    NAT_PROG_NAT64_ICMP_FORWARD,
+								    NAT_PROG_NAT64_TENANT_ICMP_ERROR));
 		} else if (cfg->serves_v6) {
-			bpf_tail_call(ctx, &nat_progs, ip6->nexthdr == NAT_IPPROTO_ICMPV6 ?
-						       NAT_PROG_NAT66_ICMP_FORWARD : NAT_PROG_NAT66_FORWARD);
+			bpf_tail_call(ctx, &nat_progs, forward_slot(ip6, data_end, NAT_PROG_NAT66_FORWARD,
+								    NAT_PROG_NAT66_ICMP_FORWARD,
+								    NAT_PROG_NAT66_TENANT_ICMP_ERROR));
 		}
 		count_local(NAT_LOCAL_STAT_FORWARD_UNCLAIMED);
 		return XDP_DROP;
@@ -3722,12 +4207,14 @@ int nat_ingress(struct xdp_md *ctx)
 			// A shard not serving IPv4 skips the prefix test entirely.
 			if (cfg->serves_v4 && (nat64_prefix_matches(inner->daddr, cfg->nat64_prefix) ||
 					       ((cfg->flags & NAT_SHARD_FLAG_WKP) && wkp_matches(inner->daddr)))) {
-				bpf_tail_call(ctx, &nat_progs, inner->nexthdr == NAT_IPPROTO_ICMPV6 ?
-							       NAT_PROG_NAT64_ICMP_FORWARD : NAT_PROG_NAT64_FORWARD);
+				bpf_tail_call(ctx, &nat_progs, forward_slot(inner, data_end, NAT_PROG_NAT64_FORWARD,
+									    NAT_PROG_NAT64_ICMP_FORWARD,
+									    NAT_PROG_NAT64_TENANT_ICMP_ERROR));
 				return XDP_PASS;
 			}
-			bpf_tail_call(ctx, &nat_progs, inner->nexthdr == NAT_IPPROTO_ICMPV6 ?
-						       NAT_PROG_NAT66_ICMP_FORWARD : NAT_PROG_NAT66_FORWARD);
+			bpf_tail_call(ctx, &nat_progs, forward_slot(inner, data_end, NAT_PROG_NAT66_FORWARD,
+								    NAT_PROG_NAT66_ICMP_FORWARD,
+								    NAT_PROG_NAT66_TENANT_ICMP_ERROR));
 			return XDP_PASS;
 		}
 
