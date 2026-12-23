@@ -784,7 +784,7 @@ func TestATokenJoinsAgainOnceItsSessionEnds(t *testing.T) {
 		var refusal workloadidentity.RefusalError
 		_, isRetry := errors.AsType[*connectip.RetryAfterError](err)
 		if err == nil || !isRetry || errors.Is(err, connectip.ErrUnauthenticated) ||
-			!errors.As(err, &refusal) || refusal.Reason != reasonReused {
+			!errors.As(err, &refusal) || refusal.Reason != reasonReused || !errors.Is(err, connectip.ErrTokenInUse) {
 			t.Fatalf("Authorize %s: %v, want a retryable refusal, reused", when, err)
 		}
 	}
@@ -1091,12 +1091,29 @@ func (f *fixture) limit(sessions, perTenant int) {
 	f.setConfig(f.now.Add(-time.Minute), true, testRoute)
 }
 
-// noPlace fails unless err asks a workload with a good token to retry in 30 s.
+// A full record of spent token IDs is the gateway's own trouble, so the refusal
+// passes for neither a token in use nor a limit.
+func TestAFullTokenRecordIsNotATokenInUse(t *testing.T) {
+	f := newFixture(t)
+	f.a.spent = workloadidentity.NewSpentTokenIDs(1)
+	if _, err := f.a.Authorize(hostContext(), f.token("1"), testVPC); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.a.Authorize(hostContext(), f.token("2"), testVPC)
+	if err == nil || errors.Is(err, connectip.ErrTokenInUse) || errors.Is(err, connectip.ErrLimited) {
+		t.Fatalf("a second token with the record full: %v, want another refusal", err)
+	}
+}
+
+// noPlace fails unless err asks a workload with a good token to retry in 30 s,
+// and tells its client which limit it met.
 func noPlace(t *testing.T, when string, err error, reason string) {
 	t.Helper()
 	retry, isRetry := errors.AsType[*connectip.RetryAfterError](err)
 	limit, isLimit := errors.AsType[*limitError](err)
+	cause, isCause := errors.AsType[*connectip.CauseError](err)
 	if !isRetry || retry.After != 30*time.Second || !isLimit || limit.reason != reason ||
+		!errors.Is(err, connectip.ErrLimited) || !isCause || cause.Details != limit.detail ||
 		errors.Is(err, connectip.ErrUnauthenticated) || errors.Is(err, connectip.ErrForbidden) {
 		t.Fatalf("%s: %v, want a retryable refusal, %s", when, err, reason)
 	}

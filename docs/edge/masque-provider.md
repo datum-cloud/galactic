@@ -32,6 +32,8 @@ Every refusal names its cause for the client in a `Proxy-Status` header ([RFC 92
 | `unauthenticated`, `forbidden`                 | the authority's reason, or `credential not accepted` or `access not granted` | none                    |
 | `authorizer_failed`                            | the authority's reason, or `authority unavailable`                           | the authority's, or 1 s |
 | `release_pending`                              | `authority: pending_release`                                                 | the authority's         |
+| `limited`                                      | which limit it is: the project's, or the gateway's                           | 30 s, or 5 s            |
+| `token_in_use`                                 | `another session holds the token`                                            | 5 s                     |
 | `no_lease`                                     | `provider instance not ready`                                                | 1 s                     |
 | `shutting_down`                                | `provider shutting down`                                                     | 1 s                     |
 | `busy`                                         | `another session of this connector is being prepared`                        | 2 s                     |

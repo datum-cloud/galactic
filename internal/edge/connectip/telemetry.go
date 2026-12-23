@@ -49,7 +49,8 @@ const (
 	outcomeUnauthenticated = "unauthenticated"
 	// outcomeForbidden is a credential Admission denies the requested VPC.
 	outcomeForbidden = "forbidden"
-	// outcomeLimited is a request over a session or admission cap.
+	// outcomeLimited is a request over a session or admission cap, or
+	// Admission refusing with ErrLimited.
 	outcomeLimited = "limited"
 	// outcomeUnavailable is a closing server, or Admission failing for any
 	// reason but authentication and authorization.
@@ -57,6 +58,8 @@ const (
 	// outcomeReleasePending is Admission refusing with ErrReleasePending:
 	// the connector's previous admission is still being released.
 	outcomeReleasePending = "release_pending"
+	// outcomeTokenInUse is Admission refusing with ErrTokenInUse.
+	outcomeTokenInUse = "token_in_use"
 	// outcomeInvalidGrant is an admitted request whose lease is missing or
 	// fails the grant checks.
 	outcomeInvalidGrant = "invalid_grant"

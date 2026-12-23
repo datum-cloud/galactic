@@ -1203,6 +1203,10 @@ func admissionStatus(w http.ResponseWriter, err error) (int, string) {
 		return http.StatusForbidden, outcomeForbidden
 	case errors.Is(err, ErrReleasePending):
 		return http.StatusServiceUnavailable, outcomeReleasePending
+	case errors.Is(err, ErrLimited):
+		return http.StatusServiceUnavailable, outcomeLimited
+	case errors.Is(err, ErrTokenInUse):
+		return http.StatusServiceUnavailable, outcomeTokenInUse
 	default:
 		return http.StatusServiceUnavailable, outcomeUnavailable
 	}

@@ -86,6 +86,18 @@ func TestTelemetryAdmissionOutcomes(t *testing.T) {
 					return &connectip.RetryAfterError{Err: connectip.ErrReleasePending, After: 7 * time.Second}
 				}
 			}},
+		{name: "at a session limit", credential: credA1, outcome: admitLimited,
+			wantErr: connectip.ErrLimited, setup: func(h *harness) {
+				h.authorize = func(context.Context) error {
+					return &connectip.RetryAfterError{Err: connectip.ErrLimited, After: 30 * time.Second}
+				}
+			}},
+		{name: "token in use", credential: credA1, outcome: admitTokenInUse,
+			wantErr: connectip.ErrTokenInUse, setup: func(h *harness) {
+				h.authorize = func(context.Context) error {
+					return &connectip.RetryAfterError{Err: connectip.ErrTokenInUse, After: 5 * time.Second}
+				}
+			}},
 		{name: "no instance lease", credential: credA1, outcome: admitNoLease, wantErr: ErrUnavailable,
 			setup: func(h *harness) { h.a.setLease(nil) }},
 		{name: "attachment refused", credential: credA1, outcome: admitAttachmentFailed, wantErr: ErrUnavailable,

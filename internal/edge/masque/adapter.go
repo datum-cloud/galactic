@@ -543,15 +543,8 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (_ connecti
 	if err == nil && !SameEndpoint(connectip.EndpointFromContext(ctx), g.EndpointRef) {
 		return nil, admitForbidden, connectip.ErrForbidden
 	}
-	switch {
-	case errors.Is(err, connectip.ErrUnauthenticated):
-		return nil, admitUnauthenticated, err
-	case errors.Is(err, connectip.ErrForbidden):
-		return nil, admitForbidden, err
-	case errors.Is(err, connectip.ErrReleasePending):
-		return nil, admitReleasePending, err
-	case err != nil:
-		return nil, admitAuthorizerFailed, err
+	if err != nil {
+		return nil, refusedOutcome(err), err
 	}
 	if err := g.validate(vpc, a.cfg.Now()); err != nil {
 		return nil, admitInvalidGrant, fmt.Errorf("%w: connector %s: %w", ErrUnavailable, g.Connector, err)
@@ -663,6 +656,24 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (_ connecti
 	return l, admitAdmitted, nil
 }
 
+// refusedOutcome returns the outcome a request is counted under when Authorize
+// refuses it with err.
+func refusedOutcome(err error) string {
+	switch {
+	case errors.Is(err, connectip.ErrUnauthenticated):
+		return admitUnauthenticated
+	case errors.Is(err, connectip.ErrForbidden):
+		return admitForbidden
+	case errors.Is(err, connectip.ErrReleasePending):
+		return admitReleasePending
+	case errors.Is(err, connectip.ErrLimited):
+		return admitLimited
+	case errors.Is(err, connectip.ErrTokenInUse):
+		return admitTokenInUse
+	}
+	return admitAuthorizerFailed
+}
+
 // abandon ends an admission that failed after Authorize issued g: it drops
 // the request's reference to att, if any, retires g, and deletes g's
 // attachment when this admission created it and nothing else uses it. Without it the authorization would
@@ -759,6 +770,10 @@ func (a *Adapter) withCause(outcome string, err error) error {
 		return connectip.WithCause(err, "access not granted", 0)
 	case admitReleasePending:
 		return connectip.WithCause(err, "previous session still being released", retrySoon)
+	case admitLimited:
+		return connectip.WithCause(err, "session limit reached", retrySoon)
+	case admitTokenInUse:
+		return connectip.WithCause(err, "another session holds the token", retrySoon)
 	case admitAuthorizerFailed:
 		return connectip.WithCause(err, "authority unavailable", retrySoon)
 	case admitInvalidGrant:

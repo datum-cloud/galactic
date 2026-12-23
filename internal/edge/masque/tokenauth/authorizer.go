@@ -537,7 +537,8 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 		if a.outlived(decision, cfg.Tenant()) {
 			after = retryAfter
 		}
-		return masque.Grant{}, retryableAfter(err, after)
+		// Its client learns which limit it is: its own project's, or the gateway's.
+		return masque.Grant{}, retryableAfter(connectip.WithCause(err, err.detail, 0), after)
 	}
 	prefix, err := n.pool.take(now)
 	if err != nil {
@@ -551,6 +552,9 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 			// The ID is spent while a session holds it, and released when that
 			// session ends, so the token may join again later: not a bad
 			// credential.
+			if errors.Is(err, workloadidentity.ErrReused) {
+				err = fmt.Errorf("%w: %w", connectip.ErrTokenInUse, err)
+			}
 			return masque.Grant{}, retryable(err)
 		}
 	}
@@ -596,6 +600,8 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 type limitError struct{ reason, detail string }
 
 func (e *limitError) Error() string { return e.detail }
+
+func (e *limitError) Unwrap() error { return connectip.ErrLimited }
 
 // room reports why connector, a workload of tenant's, can't have a session
 // now, or nil. A connector that has one already takes no other place, since the
