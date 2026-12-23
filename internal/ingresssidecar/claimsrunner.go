@@ -92,6 +92,10 @@ func (r *ClaimsRunner) Start(ctx context.Context) error {
 	}()
 
 	if r.Cache != nil && !r.Cache.WaitForCacheSync(ctx) {
+		// Stopped before the first lists. This container has made no claim.
+		// Those an earlier container of the pod made are kept: without the
+		// API the next container could not make them again, and Worker gives
+		// them to another pod once this one is gone.
 		return nil
 	}
 	t := time.NewTicker(r.Interval)
