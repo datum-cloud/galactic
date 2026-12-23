@@ -26,7 +26,9 @@ func TestServerCloseTwice(t *testing.T) {
 	}
 	select {
 	case <-conn.Context().Done():
-	case <-time.After(time.Second):
+	case <-time.After(5 * time.Second):
+		// The close reaches the client as a QUIC frame, which a loaded runner
+		// can delay past a second.
 		t.Fatal("the client's connection is still open after Close")
 	}
 }
