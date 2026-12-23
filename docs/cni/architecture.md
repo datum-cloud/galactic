@@ -322,6 +322,46 @@ The [ADD and DEL sequences](cni-cmd-sequence.md) describe attachment; the [GC se
 
 - **Interface traffic policy is decided at each egress exit, and is off unless a node turns it on.** `usid_egress` and `usid_service_egress` call `tp_capture` at their top, before any NPTv6 or VIP rewrite, which parses the packet with `bpf_skb_load_bytes` into the per-CPU `tp_scratch`; every exit that hands the packet on then calls `tp_decide` with the forwarding path that exit implies (a shard group sentinel or a route whose SID's locator is in `tp_nat_locator_table` is PublicNAT, the VIP reply redirect PublicService, everything else Private). `tp_decide` walks the interface's snapshot in `tp_binding_table` (a `HASH_OF_MAPS` keyed by ifindex and direction) with `bpf_for_each_map_elem` and counts exactly one outcome. Both return at once while `tp_state.mode` is off, the default, so the datapath forwards as before. Entries carry precomputed masks: a prefix compare that branched on the length cost the verifier about 13,000 instructions. The maps are written through `internal/plumbing/ebpf/tpmap`, whose kernel tests hold the datapath to the Go evaluator in `internal/trafficpolicy`. Toward the workload, `usid_ingress` decides after decapsulation and before any of its three delivery helpers, with the path read from the outer header (a private service tunnel is Private, a gateway slot PublicService, an outer source in `tp_nat_locator_table` PublicNAT), and marks what it sends through the host interface so `tp_deliver`, a new program on every managed interface's tc egress, does not decide it twice; `tp_deliver` decides everything else the host transmits to the interface as Private. While the mode is on, the master plugins leave a new host side down and `galactic-bgp` brings it up only after writing the interface's `tp_iface_table` row with a fresh policy token and reading both hooks' programs back; CNI DEL removes the row, its addresses, fallback counters and bindings; the ingress sidecar's peers, and the gateway pod interfaces its return path delivers to, are `infra` rows that are never evaluated. See [the design](../designs/interface-traffic-policy.md).
 
+### Tenant source-block check
+
+`usid_egress` can check the IPv6 source of each packet a workload sends against
+the block its attachment owns. The outer-source filter above protects the fabric
+side. This check protects the tenant side, so a workload cannot send from
+another workload's block. It runs on traffic entering at the attachment's
+host-side interface, after the `ifindex_vrf_table` lookup and the edge gate and
+before any rewrite, so it sees the workload's own source. Traffic that takes
+`usid_service_egress` is not covered.
+
+- `off` (the default, and what a never-written config reads as) checks nothing.
+  `audit` counts and records a source outside the block but delivers it.
+  `enforce` drops it.
+- A row's enforce flag checks that attachment in enforce mode whatever the
+  global mode is, off included. The effective mode is the larger of the two. A
+  workload that holds an exit rule is always checked this way.
+- The lookup is `tenant_block_table`, keyed by the attachment's host-side
+  ifindex. An attachment with no row, or a row whose prefix length is zero or
+  above 128, is delivered and counted as a bypass, so the order in which rows
+  are written cannot drop traffic. The flag on a row that is not a block has no
+  effect.
+- A link-local (`fe80::/10`) or unspecified source is exempt, and counted as
+  such, only for neighbor discovery (ICMPv6 types 133 to 136 with hop limit
+  255), which includes duplicate address detection, or toward a multicast or
+  link-local destination. To any other destination, a global or NAT64 one
+  included, it is checked like every other source.
+- Only IPv6 packets are examined.
+- Nothing populates the lookup or sets the mode and flag yet. The control plane
+  that does is a separate change.
+- All state lives in new maps, so upgrading never recreates an existing pin.
+- `tenant_src_denied` keeps the last reason of each source. The only denial
+  reason is a source outside the block, so it is always `deny_block`.
+
+| Map                       | Type              | Holds                                                                                 |
+|---------------------------|-------------------|---------------------------------------------------------------------------------------|
+| `tenant_block_table`      | Hash (16384)      | Host-side ifindex to the block the attachment owns (address, prefix length, flags)    |
+| `tenant_src_config_table` | Array (1)         | Mode (`off`/`audit`/`enforce`), generation                                            |
+| `tenant_src_stats`        | Per-CPU array (8) | Checked, allowed, denied (outside the block), dropped, bypassed, exempt               |
+| `tenant_src_denied`       | LRU hash (1024)   | Denied sources by interface and address, with count, last reason and time, for triage |
+
 ### Host link repair
 
 A host link, the tap or the host end of a veth, must stay enslaved to its VPC's VRF. One with no master routes its guest's traffic in the main table, outside the VPC. Three rules keep it there, and a fourth removes a tap no attachment owns any more:
