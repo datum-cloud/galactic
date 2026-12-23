@@ -78,6 +78,8 @@ func TestAuthorizeIssuesAGrant(t *testing.T) {
 		t.Errorf("authorization %q, revision %d", g.Authorization, g.Revision)
 	case g.EndpointRef != nil:
 		t.Errorf("endpoint %+v, want none for a request that came through none", *g.EndpointRef)
+	case !g.SingleRequest:
+		t.Error("a bearer token's grant would be kept for a reconnect that can't take it over")
 	}
 	if Owns(masque.Grant{Authorization: testAuthorizationID}) {
 		t.Error("Owns claimed a grant authority's grant")

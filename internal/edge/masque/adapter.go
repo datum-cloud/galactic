@@ -96,7 +96,8 @@ type Config struct {
 	// RetireGrace is how long a grant is kept after its connector's last
 	// request on this pod ends, so a client that reconnects within it
 	// renews the grant in place. When it passes, the grant is retired. Zero
-	// means DefaultRetireGrace; negative retires at once.
+	// means DefaultRetireGrace; negative retires at once. A grant with
+	// SingleRequest set is always retired at once.
 	RetireGrace time.Duration
 	// LeaseChanged, when set, runs when the instance gains, loses or
 	// changes its lease, which is when Ready changes.
@@ -1024,9 +1025,10 @@ type graceTimer struct {
 // retireAfterGrace retires g, the grant of a request that ended, once
 // RetireGrace passes without a request of its connector taking it over. An
 // open request holding g retires it as it ends, so nothing is scheduled
-// then. Without a grace, or during shutdown, it retires at once.
+// then. Without a grace, during shutdown, or when no later request can take g
+// over, it retires at once.
 func (a *Adapter) retireAfterGrace(ctx context.Context, g Grant) {
-	if a.cfg.RetireGrace < 0 || a.retiring.Load() {
+	if a.cfg.RetireGrace < 0 || g.SingleRequest || a.retiring.Load() {
 		a.retireEnded(ctx, g)
 		return
 	}

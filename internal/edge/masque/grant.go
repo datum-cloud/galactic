@@ -58,6 +58,11 @@ type Grant struct {
 	Authorization string
 	// Revision is the credential revision the grant was issued under.
 	Revision int64
+	// SingleRequest is set when no later request can take the grant over, as
+	// for a bearer token, whose ID stays spent while its session lives. The
+	// adapter then retires the grant as soon as its request ends: keeping it
+	// for a reconnect would only keep its client out for longer.
+	SingleRequest bool
 }
 
 // Authorizer authenticates a CONNECT-IP request's credential and authorizes

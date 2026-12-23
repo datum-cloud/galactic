@@ -60,7 +60,7 @@ func newTestDevice(t *testing.T) testDevice {
 func (f *fixture) credential(d testDevice) string {
 	enc := base64.RawURLEncoding.EncodeToString
 	return f.sign(map[string]any{
-		"iss": testIssuer, "sub": testDeviceSubject, claimAudience: testAudience,
+		"iss": testIssuer, claimSubject: testDeviceSubject, claimAudience: testAudience,
 		"iat": f.now.Unix(), "exp": f.now.Add(time.Hour).Unix(),
 		"cnf": map[string]any{"jwk": map[string]any{"kty": "EC", "crv": "P-256",
 			"x": enc(d.point[1:33]), "y": enc(d.point[33:])}},
@@ -130,6 +130,9 @@ func TestADeviceJoinsWithItsProof(t *testing.T) {
 	again, err := f.a.Authorize(proof(t, d), credential, testVPC)
 	if err != nil || again.Connector != first.Connector {
 		t.Fatalf("a second join: %v; connector %q, first %q", err, again.Connector, first.Connector)
+	}
+	if first.SingleRequest || again.SingleRequest {
+		t.Fatal("a device's grant wouldn't be kept for its reconnect")
 	}
 }
 

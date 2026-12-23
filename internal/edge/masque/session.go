@@ -181,9 +181,10 @@ func (s *session) Close() error {
 // close is Close with the release of the route claim bounded by ctx. It
 // closes the request's packet registration before dropping its references,
 // so packets the device queued for this request are discarded with it. It
-// then retires the request's grant after RetireGrace, unless a newer request
-// of the connector on this pod holds it, so a client that disconnected does
-// not stay authorized until its grant lapses.
+// then retires the request's grant, after RetireGrace unless no reconnect can
+// take it over, and unless a newer request of the connector on this pod holds
+// it, so a client that disconnected does not stay authorized until its grant
+// lapses.
 func (s *session) close(ctx context.Context) {
 	s.closeOnce.Do(func() {
 		s.end(reasonClosed)

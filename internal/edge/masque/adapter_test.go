@@ -43,6 +43,7 @@ import (
 const (
 	testVPCName     = "prod"
 	credA1          = "cred-a1"
+	credToken       = "cred-token"
 	testVPCUID      = "vpc-uid"
 	testHolder      = "proc"
 	testIncarnation = "lease-uid"
@@ -63,6 +64,8 @@ var grants = map[string]Grant{
 		Prefix: netip.MustParsePrefix("fd00:10:0:1:1::/96")},
 	"cred-a2": {Connector: "a2", Principal: "a2", VPC: testVPCName, VPCUID: testVPCUID, VPCID: testVPC, Service: svcA,
 		Prefix: netip.MustParsePrefix("fd00:10:0:1:2::/96")},
+	credToken: {Connector: "token", Principal: "token", VPC: testVPCName, VPCUID: testVPCUID, VPCID: testVPC,
+		Service: svcA, Prefix: netip.MustParsePrefix("fd00:10:0:1:4:1::/112"), SingleRequest: true},
 	"cred-b": {Connector: "b", Principal: "b", VPC: testVPCName, VPCUID: testVPCUID, VPCID: testVPC, Service: svcB,
 		Prefix: netip.MustParsePrefix("fd00:10:0:1:3::/96")},
 }
@@ -2489,6 +2492,31 @@ func TestNoReconnectRetiresAtGrace(t *testing.T) {
 	h.timers.advance(time.Hour)
 	if retired := h.retiredCounts(); retired["a1"] != 1 {
 		t.Fatalf("retired %v, want a1 once", retired)
+	}
+}
+
+// TestASingleRequestsGrantIsRetiredAtOnce ends a request whose grant no later
+// request can take over, as a bearer token's. The grant is retired with it, so
+// its client can return at once, while another connector's waits out the grace.
+func TestASingleRequestsGrantIsRetiredAtOnce(t *testing.T) {
+	h := newHarness(t)
+	h.grace = 10 * time.Second
+	h.start()
+	token, connector := h.admit(credToken), h.admit(credA1)
+	for _, l := range []connectip.Lease{token, connector} {
+		if err := l.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if retired := h.retiredCounts(); retired["token"] != 1 || len(retired) != 1 {
+		t.Fatalf("retired %v as the requests ended, want token once", retired)
+	}
+	if n := h.timers.live(); n != 1 {
+		t.Fatalf("%d grace timers, want the connector's alone", n)
+	}
+	h.timers.advance(time.Minute)
+	if retired := h.retiredCounts(); retired["token"] != 1 || retired["a1"] != 1 {
+		t.Fatalf("retired %v after the grace, want each once", retired)
 	}
 }
 

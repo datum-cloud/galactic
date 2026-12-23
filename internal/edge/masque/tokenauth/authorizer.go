@@ -102,10 +102,10 @@ type Options struct {
 	// IdleAfter is how long a session may go without a Refresh before it is
 	// treated as ended: its /112 goes into quarantine, and a bearer token's ID
 	// is released, so the token can join again. The adapter refreshes each
-	// request every timing.RenewInterval, and retires a grant its retire grace
-	// after the grant's request ends, so this ends a session whose retirement
-	// never comes, as when its provider stops within that grace. It defaults
-	// to DefaultIdleAfter.
+	// request every timing.RenewInterval, and retires a bearer token's grant as
+	// its request ends and a device's its retire grace later, so this ends a
+	// session whose retirement never comes, as when its provider stops within
+	// that grace. It defaults to DefaultIdleAfter.
 	IdleAfter time.Duration
 	// Prepare is how long the adapter may take between authorizing a request
 	// and first refreshing its grant: a session not yet refreshed is treated
@@ -574,6 +574,10 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 		NotAfter:      n.notAfter(decision.Deadline),
 		Authorization: authorization,
 		Revision:      cfg.Revision,
+		// A device's next request takes its session's place. A bearer token's
+		// can't: its ID is spent until this session ends, and another token
+		// names another session.
+		SingleRequest: decision.TokenID != "",
 	}
 	return admitted, nil
 }
@@ -633,8 +637,8 @@ func (a *Authorizer) Refresh(ctx context.Context, g masque.Grant) (masque.Grant,
 	}
 	n, err := a.recheck(s, g, now)
 	if err != nil {
-		// The adapter ends the request, and retires the grant only after its
-		// retire grace.
+		// The adapter ends the request, but retires a device's grant only after
+		// its retire grace.
 		a.retire(g.Authorization, s, now)
 		return masque.Grant{}, err
 	}
@@ -691,8 +695,8 @@ func (a *Authorizer) recheck(s *session, g masque.Grant, now time.Time) (*networ
 
 // sweep retires the sessions whose deadline has passed, or that haven't been
 // refreshed for idleAfter, and puts their /112s into quarantine. The MASQUE
-// adapter stops forwarding at a grant's deadline, and retires a grant its
-// retire grace after the grant's request ends, unless its provider stops
+// adapter stops forwarding at a grant's deadline, and retires a grant once its
+// request ends, a device's after its retire grace, unless its provider stops
 // first or the retirement keeps failing, so this returns the /112s and token
 // IDs of the grants it never retires.
 // It also forgets each removed network's pool once nothing in it is still in

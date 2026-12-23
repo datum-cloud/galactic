@@ -36,8 +36,9 @@ const (
 	testPool = "fd0d:1:0:1::/110"
 	// testLifetime is both the issuer's maximum and the tokens' lifetime.
 	testLifetime = 2 * time.Hour
-	// claimAudience names a token's audience claim.
+	// claimAudience and claimSubject name a token's audience and subject claims.
 	claimAudience = "aud"
+	claimSubject  = "sub"
 	// The refusal reasons the tests check by name.
 	reasonReused   = "reused"
 	reasonNoConfig = "no_configuration"
@@ -180,7 +181,7 @@ func (f *fixture) tokenIssued(id string, iat, exp time.Time) string {
 // expiring at exp, and carrying extra's claims too.
 func (f *fixture) tokenWith(id string, iat, exp time.Time, extra map[string]any) string {
 	claims := map[string]any{
-		"iss": testIssuer, "sub": testSubject, claimAudience: testAudience, "jti": id,
+		"iss": testIssuer, claimSubject: testSubject, claimAudience: testAudience, "jti": id,
 		"iat": iat.Unix(), "exp": exp.Unix(),
 	}
 	maps.Copy(claims, extra)

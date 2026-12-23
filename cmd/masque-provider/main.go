@@ -132,7 +132,7 @@ func newRootCommandOptions() (*cobra.Command, *options) {
 			"clients behind one NAT share it")
 	f.DurationVar(&o.retireGrace, "retire-grace", masque.DefaultRetireGrace,
 		"How long after a client's last request ends its grant is kept for a reconnect before it is retired; "+
-			"negative retires at once, and 0 is rejected")
+			"negative retires at once, and 0 is rejected. A bearer token's grant is always retired at once")
 	f.StringVar(&o.certificateNamespace, "certificate-namespace", "",
 		"Namespace the endpoints' certificate Secrets are read from; empty reads them from the endpoint's own")
 	f.BoolVar(&o.workloadIdentity, "workload-identity", false,
