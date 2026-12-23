@@ -12,20 +12,22 @@ flags, or a combination of both (CLI flags take precedence), with the
 
 Logging takes `--log-level` (`LOG_LEVEL`), without the `GALACTIC_NAT` prefix and the standard `--zap-*` flags; see [Logging](../observability/logging.md).
 
-| Option                | Environment Variable              | CLI Flag                  | Default                                  | Required |
-| --------------------- | --------------------------------- | ------------------------- | ---------------------------------------- | -------- |
-| Node name             | `GALACTIC_NAT_NODE_NAME`          | `--node-name`             | —                                        | Yes      |
-| Uplink interfaces     | `GALACTIC_NAT_UPLINK_INTERFACES`  | `--nat-uplink-interfaces` | auto-detected                            | No       |
-| XDP attach mode       | `GALACTIC_NAT_XDP_ATTACH`         | `--nat-xdp-attach`        | `direct`                                 | No       |
-| XDP native or generic | `GALACTIC_XDP_MODE`               | `--xdp-mode`              | `auto`                                   | No       |
-| Datapath enabled      | `GALACTIC_NAT_DATAPATH_ENABLED`   | `--nat-datapath-enabled`  | `true`                                   | No       |
-| SRv6 source filter    | `GALACTIC_NAT_SRV6_SOURCE_FILTER` | —                         | `off`                                    | No       |
-| Echo responder        | `GALACTIC_NAT_ECHO_RESPONDER`     | `--nat-echo-responder`    | `false`                                  | No       |
-| Procfs sysctl root    | `GALACTIC_NAT_PROC_SYS_PATH`      | `--nat-proc-sys-path`     | `/proc/sys`                              | No       |
-| Worker socket         | `GALACTIC_NAT_WORKER_SOCKET`      | `--worker-socket`         | empty (off)                              | No       |
-| Worker token          | `GALACTIC_NAT_WORKER_TOKEN_FILE`  | `--worker-token-file`     | `/var/run/secrets/galactic-worker/token` | No       |
-| Metrics port          | `GALACTIC_NAT_METRICS_PORT`       | `--metrics-port`          | `9182`                                   | No       |
-| gRPC health port      | `GALACTIC_NAT_GRPC_HEALTH_PORT`   | `--grpc-health-port`      | `5182`                                   | No       |
+| Option                | Environment Variable               | CLI Flag                  | Default                                  | Required |
+| --------------------- | ---------------------------------- | ------------------------- | ---------------------------------------- | -------- |
+| Node name             | `GALACTIC_NAT_NODE_NAME`           | `--node-name`             | —                                        | Yes      |
+| Uplink interfaces     | `GALACTIC_NAT_UPLINK_INTERFACES`   | `--nat-uplink-interfaces` | auto-detected                            | No       |
+| XDP attach mode       | `GALACTIC_NAT_XDP_ATTACH`          | `--nat-xdp-attach`        | `direct`                                 | No       |
+| XDP native or generic | `GALACTIC_XDP_MODE`                | `--xdp-mode`              | `auto`                                   | No       |
+| Datapath enabled      | `GALACTIC_NAT_DATAPATH_ENABLED`    | `--nat-datapath-enabled`  | `true`                                   | No       |
+| SRv6 source filter    | `GALACTIC_NAT_SRV6_SOURCE_FILTER`  | —                         | `off`                                    | No       |
+| Echo responder        | `GALACTIC_NAT_ECHO_RESPONDER`      | `--nat-echo-responder`    | `false`                                  | No       |
+| Exit session budget   | `GALACTIC_NAT_EXIT_SESSION_BUDGET` | —                         | `4096`                                   | No       |
+| Exit drain limit      | `GALACTIC_NAT_EXIT_DRAIN_LIMIT`    | —                         | `5m`                                     | No       |
+| Procfs sysctl root    | `GALACTIC_NAT_PROC_SYS_PATH`       | `--nat-proc-sys-path`     | `/proc/sys`                              | No       |
+| Worker socket         | `GALACTIC_NAT_WORKER_SOCKET`       | `--worker-socket`         | empty (off)                              | No       |
+| Worker token          | `GALACTIC_NAT_WORKER_TOKEN_FILE`   | `--worker-token-file`     | `/var/run/secrets/galactic-worker/token` | No       |
+| Metrics port          | `GALACTIC_NAT_METRICS_PORT`        | `--metrics-port`          | `9182`                                   | No       |
+| gRPC health port      | `GALACTIC_NAT_GRPC_HEALTH_PORT`    | `--grpc-health-port`      | `5182`                                   | No       |
 
 `config/galactic-nat/base/daemonset.yaml` leaves `GALACTIC_NAT_XDP_ATTACH`
 at the binary's default, `direct`. `dispatch` is the mode to move to: it is
@@ -235,6 +237,53 @@ read-only, so `config/galactic-nat/base/daemonset.yaml` mounts the host's
 node where something else already turned forwarding on passes with the
 default too. SELinux policy on an enforcing node can still refuse the write,
 and the shard then says so at startup.
+
+**`GALACTIC_NAT_EXIT_SESSION_BUDGET`**, **`GALACTIC_NAT_EXIT_DRAIN_LIMIT`**
+Environment-only settings for dedicated egress sessions. The datapath keeps
+the sessions of a workload that holds an exit rule in a table of their own,
+which never evicts. It holds 65536 sessions, two rows each. The budget is the
+number of those sessions one rule may hold open; a rule at its budget refuses
+new dedicated sessions and counts them, and no other rule's sessions and no
+shared session is touched. It must be between 1 and 32768, half the table. `ExitTables.Put`
+refuses a rule that takes the budgets of all rules together past the
+table's 65536 sessions, so a rule under its budget is never refused by the full
+table because of its neighbours; `exit_table_full` is therefore not expected
+while the control plane keeps to this, and is counted apart from
+`exit_budget` if it ever happens. The refusal is an error that the dedicated egress
+controller reports in a rule's status. The drain limit is the longest a removed exit prefix may keep
+claiming its replies, a Go duration between `1s` and `1h`. Zero, or a value
+above the maximum, is refused at startup. Nothing translates dedicated flows
+yet; these settings size the state that the translation paths use.
+
+Dedicated egress rules name a tenant the way the datapath's session key does,
+by `encap_src` and `tenant_arg`, together with the workload's private block.
+`encap_src` is the tenant's source SID: the worker node's address with the
+VPC's Argument written into it, so it is one address per VPC per node, and two
+VPCs on one node can hold the same block. `tenant_arg` depends on how the packet
+arrives. Over the fabric it is read from the outer destination, which is the
+shard's own SID, so it is the shard's constant. On a pair's NAT end, which
+carries a bare packet from a workload on the shard's own node, it is the VPC's
+Argument. The IPv4 and IPv6 translation paths will read both from the packet
+they already parse and look the rule up with them; nothing in them does yet.
+A rule holds a set of such entries and `Put` replaces the whole set at once,
+with rollback if a write fails: one entry for each private block of the
+workload, for each `tenant_arg` its packets carry, on each node it runs on. A
+workload whose packets can arrive both ways therefore needs two entries for each
+block, one with the shard's `tenant_arg` and one with the VPC's, both with the
+same `encap_src`. A move to another node is two calls: a set holding the old and
+the new entries, then one holding only the new, so both nodes resolve until the
+old entries are removed. An entry another rule holds for the same tenant is a
+conflict. A rule's exit prefixes must not overlap another rule's, and must not
+contain the shard's own shared addresses, mapped IPv4 ones included. `Put` also
+deletes expired draining entries that overlap the new prefixes, since an expired
+host entry would win the longest match over a live subnet that covers it.
+
+The datapath frees an expired session row only when its key comes back, so a
+rule with short flows on new source ports would stay at its budget. The control
+plane runs `ExitTables.ReapSessions` periodically: it deletes expired rows and
+gives each rule the places of the forward rows it removed, never below zero. A
+place the datapath takes in the same instant can be lost, a few places for a
+few microseconds; `Remove` resets the count.
 
 **`GALACTIC_NAT_SRV6_SOURCE_FILTER`**
 The datapath's SRv6 source filter mode: `off`, `audit` or `enforce`.
