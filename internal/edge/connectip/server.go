@@ -172,8 +172,9 @@ type Config struct {
 	// QUICConfig is optional; datagrams are always enabled, path MTU
 	// discovery is always disabled, and MaxIncomingStreams and
 	// HandshakeIdleTimeout come from Limits. Its InitialPacketSize is the
-	// fixed QUIC packet size, DefaultInitialPacketSize when nil or 0. A
-	// Tracer still receives every event.
+	// fixed QUIC packet size, DefaultInitialPacketSize when nil or 0. Its
+	// KeepAlivePeriod and MaxIdleTimeout are 5 s and 20 s when nil or 0; see
+	// livenessTimers. A Tracer still receives every event.
 	QUICConfig *quic.Config
 	// Limits is optional; see Limits for the defaults.
 	Limits Limits
@@ -276,6 +277,8 @@ func NewServer(cfg Config) (*Server, error) {
 	if quicConf.InitialPacketSize == 0 {
 		quicConf.InitialPacketSize = DefaultInitialPacketSize
 	}
+	quicConf.KeepAlivePeriod = cmp.Or(quicConf.KeepAlivePeriod, liveness.quicPing)
+	quicConf.MaxIdleTimeout = cmp.Or(quicConf.MaxIdleTimeout, liveness.quicIdle)
 	limits := cfg.Limits.withDefaults()
 	quicConf.EnableDatagrams = true
 	// quic-go never shrinks a size it discovered, so a path that shrank
@@ -313,6 +316,7 @@ func NewServer(cfg Config) (*Server, error) {
 		Handler:         s,
 		EnableDatagrams: true,
 		MaxHeaderBytes:  limits.MaxHeaderBytes,
+		IdleTimeout:     liveness.noRequest,
 		TLSConfig:       http3.ConfigureTLSConfig(cfg.TLSConfig),
 		QUICConfig:      quicConf,
 		Logger:          log,
@@ -336,12 +340,12 @@ func NewServer(cfg Config) (*Server, error) {
 		// net/http bounds the TLS handshake by ReadHeaderTimeout. HTTP/2
 		// streams then run without a read or write deadline.
 		ReadHeaderTimeout: limits.HandshakeTimeout,
-		IdleTimeout:       h2IdleTimeout,
+		IdleTimeout:       liveness.noRequest,
 		MaxHeaderBytes:    limits.MaxHeaderBytes,
 		HTTP2: &http.HTTP2Config{
 			MaxConcurrentStreams: limits.MaxStreamsPerConn,
-			SendPingTimeout:      h2PingTimeout,
-			PingTimeout:          h2PingTimeout,
+			SendPingTimeout:      liveness.h2Ping,
+			PingTimeout:          liveness.h2PingWait,
 		},
 		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelDebug),
 	}

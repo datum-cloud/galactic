@@ -590,9 +590,13 @@ The server applies the per-pod limits of the [MASQUE contract](../designs/masque
 | Admitted requests                        | 64                     | 503                                                                  |
 | Queued packets toward one client         | 128 packets or 256 KiB | Packet dropped, counted as `queue_full`                              |
 | Stuck delivery toward one client         | 5 s                    | That request ends, counted as `slow_client`                          |
-| HTTP/2 connection with no request        | 30 s                   | Connection closed                                                    |
+| Connection with no request               | 30 s                   | Connection closed                                                    |
+| HTTP/3 client that stops answering       | 25 s                   | Connection closed, which ends its sessions                           |
+| HTTP/2 client that stops answering       | 20 s                   | Connection closed, which ends its sessions                           |
 
 Delivery is stuck when one write toward the client blocks for 5 s, or when writes that each take over 1.25 s keep recurring for 5 s, with fewer than 16 prompt writes in a row between them. The second case catches an HTTP/3 client that stopped reading, whose QUIC connection still sends two datagrams per probe timeout.
+
+The server pings a client it has heard nothing from for 5 seconds over HTTP/3, or 10 seconds over HTTP/2. A client that sends nothing of its own therefore stays connected for as long as it answers. QUIC uses the lower of the two ends' idle timeouts, and the server's is 20 seconds, so it also shortens how long an HTTP/3 client waits for a provider that went silent.
 
 A request leaves its admission slots when its path probe starts, so probes over paths that never answer cannot keep healthy connectors out of admission. The probe caps bound those probes instead, and only over HTTP/3.
 
@@ -743,7 +747,7 @@ A request is admitted only after the authority authorizes its credential and the
 SIGTERM or SIGINT starts shutdown:
 
 1. `/readyz` fails. With a public listener, the pod reports its listener attachment not `Ready` and keeps serving for 5 seconds while core and the gateways stop sending it new flows.
-2. The server closes, which ends every session on either transport and sends each HTTP/3 client a QUIC CONNECTION_CLOSE. Only then do the listener's sockets close, including the HTTP/2 connections it accepted. Closing the UDP socket first would leave the server nothing to send the close on, and clients would learn of it only at their 30 second idle timeout.
+2. The server closes, which ends every session on either transport and sends each HTTP/3 client a QUIC CONNECTION_CLOSE. Only then do the listener's sockets close, including the HTTP/2 connections it accepted. Closing the UDP socket first would leave the server nothing to send the close on, and clients would learn of it only at their idle timeout, 20 seconds or more.
 3. The pod deletes its listener attachment. The adapter retires the authorization of every request it ended, stops renewing, releases each route claim, deletes its attachments and releases the Lease ([drain and shutdown](masque-provider.md#drain-and-shutdown)).
 
 Step 3 has 20 seconds, so give the pod a termination grace period of at least 30 seconds, or 40 seconds with a public listener, whose step 1 takes up to 10. A pod killed before it finishes leaves its routes to expire: galactic-edge closes their gates at the Lease deadline, and core reaps the pod's objects.
