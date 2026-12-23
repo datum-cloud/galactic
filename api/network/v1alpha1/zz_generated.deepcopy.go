@@ -2158,12 +2158,12 @@ func (in *EgressExitRuleSpec) DeepCopyInto(out *EgressExitRuleSpec) {
 	out.TenantRef = in.TenantRef
 	if in.IPv4Prefixes != nil {
 		in, out := &in.IPv4Prefixes, &out.IPv4Prefixes
-		*out = make([]EgressExitIPv4Prefix, len(*in))
+		*out = make([]EgressExitIPv4CIDR, len(*in))
 		copy(*out, *in)
 	}
 	if in.IPv6Prefixes != nil {
 		in, out := &in.IPv6Prefixes, &out.IPv6Prefixes
-		*out = make([]EgressExitIPv6Prefix, len(*in))
+		*out = make([]EgressExitIPv6CIDR, len(*in))
 		copy(*out, *in)
 	}
 	if in.IPv6Bases != nil {
@@ -2174,7 +2174,7 @@ func (in *EgressExitRuleSpec) DeepCopyInto(out *EgressExitRuleSpec) {
 	in.ShardSelector.DeepCopyInto(&out.ShardSelector)
 	if in.SuspendedPrefixes != nil {
 		in, out := &in.SuspendedPrefixes, &out.SuspendedPrefixes
-		*out = make([]EgressExitSuspendedPrefix, len(*in))
+		*out = make([]EgressExitSuspendedCIDR, len(*in))
 		copy(*out, *in)
 	}
 }

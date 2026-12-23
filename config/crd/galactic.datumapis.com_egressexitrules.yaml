@@ -64,16 +64,20 @@ spec:
           spec:
             description: |-
               EgressExitRuleSpec is the desired set of dedicated exit addresses for one
-              workload. An operator writes every field. The IPv4 and IPv6 prefixes are an allow-list: an exit address the
-              workload chooses must fall inside one of them.
+              workload. An operator writes every field. The IPv4 and IPv6 prefixes are an
+              allow-list: an exit address the workload chooses must fall inside one of
+              them.
             properties:
               ipv4Prefixes:
                 description: |-
                   IPv4Prefixes is the IPv4 allow-list, each entry a whole subnet or a
                   single /32 host. The workload exits from an address inside one of them.
+                  An operator writes it. Each entry must be a masked IPv4 CIDR, entries
+                  must be unique, and at most 4096 are allowed. At least one of
+                  IPv4Prefixes and IPv6Prefixes must be set.
                 items:
                   description: |-
-                    EgressExitIPv4Prefix is a masked IPv4 CIDR: a whole subnet, or a single host
+                    EgressExitIPv4CIDR is a masked IPv4 CIDR: a whole subnet, or a single host
                     written as /32.
                   maxLength: 18
                   type: string
@@ -87,8 +91,9 @@ spec:
               ipv6Bases:
                 description: |-
                   IPv6Bases are the /96 prefixes under which IPv6 exit addresses are
-                  built: the workload's 32 selecting bits fill the low bits. Each must
-                  overlap an entry of IPv6Prefixes.
+                  built: the workload's 32 selecting bits fill the low bits. An operator
+                  writes it. Each entry must be a masked /96, entries must be unique, at
+                  most 16 are allowed, and each must overlap an entry of IPv6Prefixes.
                 items:
                   description: |-
                     EgressExitIPv6Base is a masked IPv6 /96 whose low 32 bits are filled with an
@@ -106,9 +111,11 @@ spec:
                 description: |-
                   IPv6Prefixes is the IPv6 allow-list, each entry a whole subnet or a
                   single /128 host. The workload exits from an address inside one of them.
+                  An operator writes it. Each entry must be a masked IPv6 CIDR, entries
+                  must be unique, and at most 4096 are allowed.
                 items:
                   description: |-
-                    EgressExitIPv6Prefix is a masked IPv6 CIDR: a whole subnet, or a single host
+                    EgressExitIPv6CIDR is a masked IPv6 CIDR: a whole subnet, or a single host
                     written as /128.
                   maxLength: 43
                   type: string
@@ -123,7 +130,7 @@ spec:
                 description: |-
                   ShardSelector selects the EgressShards that apply the rule. It must
                   name at least one label or expression, so a rule never reaches every
-                  shard by omission.
+                  shard by omission. An operator writes it.
                 properties:
                   matchExpressions:
                     description: matchExpressions is a list of label selector requirements.
@@ -175,11 +182,13 @@ spec:
               suspendedPrefixes:
                 description: |-
                   SuspendedPrefixes are prefixes an operator has cut off in response to
-                  abuse. Each lies inside an allow-list entry; the rest of the allow-list
-                  keeps working.
+                  abuse; the rest of the allow-list keeps working. An operator writes it.
+                  Each entry must be a masked CIDR that lies inside an IPv4Prefixes or
+                  IPv6Prefixes entry of its own family, entries must be unique, and at
+                  most 32 are allowed.
                 items:
                   description: |-
-                    EgressExitSuspendedPrefix is a masked CIDR of either family that an
+                    EgressExitSuspendedCIDR is a masked CIDR of either family that an
                     operator has cut off.
                   maxLength: 43
                   type: string
@@ -190,7 +199,9 @@ spec:
                 type: array
                 x-kubernetes-list-type: set
               tenantRef:
-                description: TenantRef is the tenant that holds the rule's exit addresses.
+                description: |-
+                  TenantRef is the tenant that holds the rule's exit addresses. An
+                  operator writes it. Both fields are required and non-empty.
                 properties:
                   name:
                     description: Name is the tenant's identifier.
@@ -202,8 +213,9 @@ spec:
                 type: object
               workloadRef:
                 description: |-
-                  WorkloadRef is the workload the rule applies to. An operator writes it. It cannot change; a
-                  rule for another workload is a new rule.
+                  WorkloadRef is the workload the rule applies to. An operator writes it.
+                  It cannot change after creation: a rule for another workload is a new
+                  rule.
                 properties:
                   vpcAttachmentRef:
                     description: |-

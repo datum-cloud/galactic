@@ -39,19 +39,19 @@ const (
 	EgressExitRuleConditionPlacementPinned = "PlacementPinned"
 )
 
-// EgressExitIPv4Prefix is a masked IPv4 CIDR: a whole subnet, or a single host
+// EgressExitIPv4CIDR is a masked IPv4 CIDR: a whole subnet, or a single host
 // written as /32.
 //
 // +kubebuilder:validation:MaxLength=18
 // +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self).ip().family() == 4 && cidr(self) == cidr(self).masked()",message="must be a masked IPv4 CIDR"
-type EgressExitIPv4Prefix string
+type EgressExitIPv4CIDR string
 
-// EgressExitIPv6Prefix is a masked IPv6 CIDR: a whole subnet, or a single host
+// EgressExitIPv6CIDR is a masked IPv6 CIDR: a whole subnet, or a single host
 // written as /128.
 //
 // +kubebuilder:validation:MaxLength=43
 // +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self) == cidr(self).masked()",message="must be a masked IPv6 CIDR"
-type EgressExitIPv6Prefix string
+type EgressExitIPv6CIDR string
 
 // EgressExitIPv6Base is a masked IPv6 /96 whose low 32 bits are filled with an
 // IPv4 address to form an exit address.
@@ -60,12 +60,12 @@ type EgressExitIPv6Prefix string
 // +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self).prefixLength() == 96 && cidr(self) == cidr(self).masked()",message="must be a masked IPv6 /96"
 type EgressExitIPv6Base string
 
-// EgressExitSuspendedPrefix is a masked CIDR of either family that an
+// EgressExitSuspendedCIDR is a masked CIDR of either family that an
 // operator has cut off.
 //
 // +kubebuilder:validation:MaxLength=43
 // +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self) == cidr(self).masked()",message="must be a masked CIDR"
-type EgressExitSuspendedPrefix string
+type EgressExitSuspendedCIDR string
 
 // EgressExitWorkloadRef names the workload a rule applies to by its VPC and
 // attachment, never by its private block, so replacing the workload keeps its
@@ -94,38 +94,47 @@ type EgressExitTenantRef struct {
 }
 
 // EgressExitRuleSpec is the desired set of dedicated exit addresses for one
-// workload. An operator writes every field. The IPv4 and IPv6 prefixes are an allow-list: an exit address the
-// workload chooses must fall inside one of them.
+// workload. An operator writes every field. The IPv4 and IPv6 prefixes are an
+// allow-list: an exit address the workload chooses must fall inside one of
+// them.
 //
 // +kubebuilder:validation:XValidation:rule="(has(self.ipv4Prefixes) && size(self.ipv4Prefixes) > 0) || (has(self.ipv6Prefixes) && size(self.ipv6Prefixes) > 0)",message="at least one of ipv4Prefixes and ipv6Prefixes must be set"
 // +kubebuilder:validation:XValidation:rule="!has(self.ipv6Bases) || self.ipv6Bases.all(b, has(self.ipv6Prefixes) && self.ipv6Prefixes.exists(p, cidr(p).containsCIDR(b) || cidr(b).containsCIDR(p)))",message="every ipv6Bases entry must overlap an ipv6Prefixes entry"
 // +kubebuilder:validation:XValidation:rule="!has(self.suspendedPrefixes) || self.suspendedPrefixes.all(s, cidr(s).ip().family() == 4 ? (has(self.ipv4Prefixes) && self.ipv4Prefixes.exists(p, cidr(p).containsCIDR(s))) : (has(self.ipv6Prefixes) && self.ipv6Prefixes.exists(p, cidr(p).containsCIDR(s))))",message="every suspendedPrefixes entry must lie inside an ipv4Prefixes or ipv6Prefixes entry"
 type EgressExitRuleSpec struct {
-	// WorkloadRef is the workload the rule applies to. An operator writes it. It cannot change; a
-	// rule for another workload is a new rule.
+	// WorkloadRef is the workload the rule applies to. An operator writes it.
+	// It cannot change after creation: a rule for another workload is a new
+	// rule.
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="workloadRef is immutable"
 	WorkloadRef EgressExitWorkloadRef `json:"workloadRef"`
 
-	// TenantRef is the tenant that holds the rule's exit addresses.
+	// TenantRef is the tenant that holds the rule's exit addresses. An
+	// operator writes it. Both fields are required and non-empty.
 	TenantRef EgressExitTenantRef `json:"tenantRef"`
 
 	// IPv4Prefixes is the IPv4 allow-list, each entry a whole subnet or a
 	// single /32 host. The workload exits from an address inside one of them.
+	// An operator writes it. Each entry must be a masked IPv4 CIDR, entries
+	// must be unique, and at most 4096 are allowed. At least one of
+	// IPv4Prefixes and IPv6Prefixes must be set.
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=4096
-	IPv4Prefixes []EgressExitIPv4Prefix `json:"ipv4Prefixes,omitempty"`
+	IPv4Prefixes []EgressExitIPv4CIDR `json:"ipv4Prefixes,omitempty"`
 
 	// IPv6Prefixes is the IPv6 allow-list, each entry a whole subnet or a
 	// single /128 host. The workload exits from an address inside one of them.
+	// An operator writes it. Each entry must be a masked IPv6 CIDR, entries
+	// must be unique, and at most 4096 are allowed.
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=4096
-	IPv6Prefixes []EgressExitIPv6Prefix `json:"ipv6Prefixes,omitempty"`
+	IPv6Prefixes []EgressExitIPv6CIDR `json:"ipv6Prefixes,omitempty"`
 
 	// IPv6Bases are the /96 prefixes under which IPv6 exit addresses are
-	// built: the workload's 32 selecting bits fill the low bits. Each must
-	// overlap an entry of IPv6Prefixes.
+	// built: the workload's 32 selecting bits fill the low bits. An operator
+	// writes it. Each entry must be a masked /96, entries must be unique, at
+	// most 16 are allowed, and each must overlap an entry of IPv6Prefixes.
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=16
@@ -133,17 +142,19 @@ type EgressExitRuleSpec struct {
 
 	// ShardSelector selects the EgressShards that apply the rule. It must
 	// name at least one label or expression, so a rule never reaches every
-	// shard by omission.
+	// shard by omission. An operator writes it.
 	// +kubebuilder:validation:XValidation:rule="(has(self.matchLabels) && size(self.matchLabels) > 0) || (has(self.matchExpressions) && size(self.matchExpressions) > 0)",message="shardSelector must not be empty"
 	ShardSelector metav1.LabelSelector `json:"shardSelector"`
 
 	// SuspendedPrefixes are prefixes an operator has cut off in response to
-	// abuse. Each lies inside an allow-list entry; the rest of the allow-list
-	// keeps working.
+	// abuse; the rest of the allow-list keeps working. An operator writes it.
+	// Each entry must be a masked CIDR that lies inside an IPv4Prefixes or
+	// IPv6Prefixes entry of its own family, entries must be unique, and at
+	// most 32 are allowed.
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=32
-	SuspendedPrefixes []EgressExitSuspendedPrefix `json:"suspendedPrefixes,omitempty"`
+	SuspendedPrefixes []EgressExitSuspendedCIDR `json:"suspendedPrefixes,omitempty"`
 }
 
 // EgressExitRuleResolved is the workload's current VPC and private block, as

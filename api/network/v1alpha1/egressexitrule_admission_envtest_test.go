@@ -66,8 +66,8 @@ func exitRule(name string) *networkv1alpha1.EgressExitRule {
 		Spec: networkv1alpha1.EgressExitRuleSpec{
 			WorkloadRef:   networkv1alpha1.EgressExitWorkloadRef{VPCRef: "vpc-a", VPCAttachmentRef: "attachment-a"},
 			TenantRef:     networkv1alpha1.EgressExitTenantRef{Name: "tenant-a"},
-			IPv4Prefixes:  []networkv1alpha1.EgressExitIPv4Prefix{"203.0.113.0/24", "198.51.100.7/32"},
-			IPv6Prefixes:  []networkv1alpha1.EgressExitIPv6Prefix{"2001:db8:1::/64", "2001:db8:2::1/128"},
+			IPv4Prefixes:  []networkv1alpha1.EgressExitIPv4CIDR{"203.0.113.0/24", "198.51.100.7/32"},
+			IPv6Prefixes:  []networkv1alpha1.EgressExitIPv6CIDR{"2001:db8:1::/64", "2001:db8:2::1/128"},
 			IPv6Bases:     []networkv1alpha1.EgressExitIPv6Base{"2001:db8:1::/96"},
 			ShardSelector: metav1.LabelSelector{MatchLabels: map[string]string{"galactic.datumapis.com/egress-pool": "default"}},
 		},
@@ -80,17 +80,17 @@ func TestEgressExitRuleCreateValidation(t *testing.T) {
 	c := exitRuleClient(t)
 	ctx := context.Background()
 	type rule = *networkv1alpha1.EgressExitRule
-	manyV4 := func(n int) []networkv1alpha1.EgressExitIPv4Prefix {
-		out := make([]networkv1alpha1.EgressExitIPv4Prefix, n)
+	manyV4 := func(n int) []networkv1alpha1.EgressExitIPv4CIDR {
+		out := make([]networkv1alpha1.EgressExitIPv4CIDR, n)
 		for i := range out {
-			out[i] = networkv1alpha1.EgressExitIPv4Prefix(fmt.Sprintf("10.%d.%d.1/32", i/256, i%256))
+			out[i] = networkv1alpha1.EgressExitIPv4CIDR(fmt.Sprintf("10.%d.%d.1/32", i/256, i%256))
 		}
 		return out
 	}
-	manyV6 := func(n int) []networkv1alpha1.EgressExitIPv6Prefix {
-		out := make([]networkv1alpha1.EgressExitIPv6Prefix, n)
+	manyV6 := func(n int) []networkv1alpha1.EgressExitIPv6CIDR {
+		out := make([]networkv1alpha1.EgressExitIPv6CIDR, n)
 		for i := range out {
-			out[i] = networkv1alpha1.EgressExitIPv6Prefix(fmt.Sprintf("2001:db8:%x::1/128", i))
+			out[i] = networkv1alpha1.EgressExitIPv6CIDR(fmt.Sprintf("2001:db8:%x::1/128", i))
 		}
 		return out
 	}
@@ -101,27 +101,27 @@ func TestEgressExitRuleCreateValidation(t *testing.T) {
 	}{
 		{"BothFamilies", func(rule) {}, ""},
 		{"HostV6WithContainingBase", func(r rule) {
-			r.Spec.IPv6Prefixes = []networkv1alpha1.EgressExitIPv6Prefix{"2001:db8:2::1/128"}
+			r.Spec.IPv6Prefixes = []networkv1alpha1.EgressExitIPv6CIDR{"2001:db8:2::1/128"}
 			r.Spec.IPv6Bases = []networkv1alpha1.EgressExitIPv6Base{"2001:db8:2::/96"}
 		}, ""},
 		{"HostV4", func(r rule) {
-			r.Spec.IPv4Prefixes = []networkv1alpha1.EgressExitIPv4Prefix{"192.0.2.9/32"}
+			r.Spec.IPv4Prefixes = []networkv1alpha1.EgressExitIPv4CIDR{"192.0.2.9/32"}
 		}, ""},
 		{"IPv4Only", func(r rule) { r.Spec.IPv6Prefixes, r.Spec.IPv6Bases = nil, nil }, ""},
 		{"BaseInDisjointSubnet", func(r rule) {
 			r.Spec.IPv6Bases = []networkv1alpha1.EgressExitIPv6Base{"2001:db8:9::/96"}
 		}, "ipv6Bases entry must overlap"},
 		{"SuspendedInsideV4", func(r rule) {
-			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedPrefix{"203.0.113.128/25", "198.51.100.7/32"}
+			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedCIDR{"203.0.113.128/25", "198.51.100.7/32"}
 		}, ""},
 		{"SuspendedInsideV6", func(r rule) {
-			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedPrefix{"2001:db8:1:0:1::/80"}
+			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedCIDR{"2001:db8:1:0:1::/80"}
 		}, ""},
 		{"V6PrefixInV4Position", func(r rule) {
-			r.Spec.IPv4Prefixes = []networkv1alpha1.EgressExitIPv4Prefix{"2001:db8::/32"}
+			r.Spec.IPv4Prefixes = []networkv1alpha1.EgressExitIPv4CIDR{"2001:db8::/32"}
 		}, "must be a masked IPv4 CIDR"},
 		{"V4PrefixInV6Position", func(r rule) {
-			r.Spec.IPv6Prefixes = []networkv1alpha1.EgressExitIPv6Prefix{"203.0.113.0/24"}
+			r.Spec.IPv6Prefixes = []networkv1alpha1.EgressExitIPv6CIDR{"203.0.113.0/24"}
 		}, "must be a masked IPv6 CIDR"},
 		{"V4BaseInV6BasePosition", func(r rule) {
 			r.Spec.IPv6Bases = []networkv1alpha1.EgressExitIPv6Base{"203.0.113.0/24"}
@@ -137,16 +137,16 @@ func TestEgressExitRuleCreateValidation(t *testing.T) {
 		}, "ipv6Bases entry must overlap"},
 		{"BaseWithoutIPv6Prefixes", func(r rule) { r.Spec.IPv6Prefixes = nil }, "ipv6Bases entry must overlap"},
 		{"PrefixHostBits", func(r rule) {
-			r.Spec.IPv4Prefixes = []networkv1alpha1.EgressExitIPv4Prefix{"203.0.113.1/24"}
+			r.Spec.IPv4Prefixes = []networkv1alpha1.EgressExitIPv4CIDR{"203.0.113.1/24"}
 		}, "must be a masked IPv4 CIDR"},
 		{"SuspendedOutsideAllowList", func(r rule) {
-			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedPrefix{"192.0.2.0/24"}
+			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedCIDR{"192.0.2.0/24"}
 		}, "suspendedPrefixes entry must lie inside"},
 		{"SuspendedWiderThanEntry", func(r rule) {
-			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedPrefix{"203.0.0.0/16"}
+			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedCIDR{"203.0.0.0/16"}
 		}, "suspendedPrefixes entry must lie inside"},
 		{"SuspendedV6OutsideAllowList", func(r rule) {
-			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedPrefix{"2001:db8:5::/64"}
+			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedCIDR{"2001:db8:5::/64"}
 		}, "suspendedPrefixes entry must lie inside"},
 		{"EmptyAllowList", func(r rule) {
 			r.Spec.IPv4Prefixes, r.Spec.IPv6Prefixes, r.Spec.IPv6Bases = nil, nil, nil
@@ -155,7 +155,7 @@ func TestEgressExitRuleCreateValidation(t *testing.T) {
 		{"NoWorkloadAttachment", func(r rule) { r.Spec.WorkloadRef.VPCAttachmentRef = "" }, "vpcAttachmentRef"},
 		{"NoTenant", func(r rule) { r.Spec.TenantRef.Name = "" }, "tenantRef"},
 		{"DuplicatePrefix", func(r rule) {
-			r.Spec.IPv4Prefixes = []networkv1alpha1.EgressExitIPv4Prefix{"203.0.113.0/24", "203.0.113.0/24"}
+			r.Spec.IPv4Prefixes = []networkv1alpha1.EgressExitIPv4CIDR{"203.0.113.0/24", "203.0.113.0/24"}
 		}, "Duplicate value"},
 		{"FullIPv4List", func(r rule) {
 			r.Spec.IPv4Prefixes = manyV4(networkv1alpha1.MaxEgressExitRulePrefixes)
@@ -168,7 +168,7 @@ func TestEgressExitRuleCreateValidation(t *testing.T) {
 			r.Spec.IPv4Prefixes = manyV4(networkv1alpha1.MaxEgressExitRulePrefixes)
 			r.Spec.IPv6Prefixes = manyV6(networkv1alpha1.MaxEgressExitRulePrefixes)
 			r.Spec.IPv6Bases = []networkv1alpha1.EgressExitIPv6Base{"2001:db8:fff::/96"}
-			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedPrefix{"10.0.0.1/32", "2001:db8:fff::1/128"}
+			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedCIDR{"10.0.0.1/32", "2001:db8:fff::1/128"}
 		}, ""},
 		{"IPv4ListOverBound", func(r rule) {
 			r.Spec.IPv4Prefixes = manyV4(networkv1alpha1.MaxEgressExitRulePrefixes + 1)
@@ -181,13 +181,27 @@ func TestEgressExitRuleCreateValidation(t *testing.T) {
 			for i := range bases {
 				bases[i] = networkv1alpha1.EgressExitIPv6Base(fmt.Sprintf("2001:db8:1:%x::/96", i))
 			}
-			r.Spec.IPv6Prefixes = []networkv1alpha1.EgressExitIPv6Prefix{"2001:db8:1::/48"}
+			r.Spec.IPv6Prefixes = []networkv1alpha1.EgressExitIPv6CIDR{"2001:db8:1::/48"}
 			r.Spec.IPv6Bases = bases
 		}, "must have at most 16 items"},
+		{"SuspendedV6WithOnlyIPv4Prefixes", func(r rule) {
+			r.Spec.IPv6Prefixes, r.Spec.IPv6Bases = nil, nil
+			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedCIDR{"2001:db8:1::/80"}
+		}, "suspendedPrefixes entry must lie inside"},
+		{"SuspendedV4WithOnlyIPv6Prefixes", func(r rule) {
+			r.Spec.IPv4Prefixes = nil
+			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedCIDR{"203.0.113.0/25"}
+		}, "suspendedPrefixes entry must lie inside"},
+		{"DuplicateBase", func(r rule) {
+			r.Spec.IPv6Bases = []networkv1alpha1.EgressExitIPv6Base{"2001:db8:1::/96", "2001:db8:1::/96"}
+		}, "Duplicate value"},
+		{"DuplicateSuspended", func(r rule) {
+			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedCIDR{"203.0.113.0/25", "203.0.113.0/25"}
+		}, "Duplicate value"},
 		{"SuspendedOverBound", func(r rule) {
-			s := make([]networkv1alpha1.EgressExitSuspendedPrefix, networkv1alpha1.MaxEgressExitRuleSuspended+1)
+			s := make([]networkv1alpha1.EgressExitSuspendedCIDR, networkv1alpha1.MaxEgressExitRuleSuspended+1)
 			for i := range s {
-				s[i] = networkv1alpha1.EgressExitSuspendedPrefix(fmt.Sprintf("203.0.113.%d/32", i))
+				s[i] = networkv1alpha1.EgressExitSuspendedCIDR(fmt.Sprintf("203.0.113.%d/32", i))
 			}
 			r.Spec.SuspendedPrefixes = s
 		}, "must have at most 32 items"},
@@ -227,14 +241,14 @@ func TestEgressExitRuleUpdateValidation(t *testing.T) {
 			r.Spec.WorkloadRef.VPCAttachmentRef = "attachment-b"
 		}, "workloadRef is immutable"},
 		{"SuspendPrefix", func(r *networkv1alpha1.EgressExitRule) {
-			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedPrefix{"198.51.100.7/32"}
+			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedCIDR{"198.51.100.7/32"}
 		}, ""},
 		{"RemoveAllowedPrefixUnderSuspension", func(r *networkv1alpha1.EgressExitRule) {
-			r.Spec.IPv4Prefixes = []networkv1alpha1.EgressExitIPv4Prefix{"203.0.113.0/24"}
+			r.Spec.IPv4Prefixes = []networkv1alpha1.EgressExitIPv4CIDR{"203.0.113.0/24"}
 		}, "suspendedPrefixes entry must lie inside"},
 		{"ChangeTenantAndPrefixes", func(r *networkv1alpha1.EgressExitRule) {
 			r.Spec.TenantRef.Name = "tenant-b"
-			r.Spec.IPv4Prefixes = []networkv1alpha1.EgressExitIPv4Prefix{"203.0.113.0/24", "198.51.100.0/24"}
+			r.Spec.IPv4Prefixes = []networkv1alpha1.EgressExitIPv4CIDR{"203.0.113.0/24", "198.51.100.0/24"}
 		}, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

@@ -98,12 +98,42 @@ _Appears in:_
 | `Unknown` | BackendHealthUnknown: too few probes have completed to decide, or the<br />probe cannot run on the backend's node.<br /> |
 
 
+#### EgressExitIPv4CIDR
+
+_Underlying type:_ _string_
+
+EgressExitIPv4CIDR is a masked IPv4 CIDR: a whole subnet, or a single host
+written as /32.
+
+_Validation:_
+- MaxLength: 18
+
+_Appears in:_
+- [EgressExitRuleSpec](#egressexitrulespec)
+
+
+
 #### EgressExitIPv6Base
 
 _Underlying type:_ _string_
 
 EgressExitIPv6Base is a masked IPv6 /96 whose low 32 bits are filled with an
 IPv4 address to form an exit address.
+
+_Validation:_
+- MaxLength: 43
+
+_Appears in:_
+- [EgressExitRuleSpec](#egressexitrulespec)
+
+
+
+#### EgressExitIPv6CIDR
+
+_Underlying type:_ _string_
+
+EgressExitIPv6CIDR is a masked IPv6 CIDR: a whole subnet, or a single host
+written as /128.
 
 _Validation:_
 - MaxLength: 43
@@ -182,8 +212,9 @@ _Appears in:_
 
 
 EgressExitRuleSpec is the desired set of dedicated exit addresses for one
-workload. An operator writes every field. The IPv4 and IPv6 prefixes are an allow-list: an exit address the
-workload chooses must fall inside one of them.
+workload. An operator writes every field. The IPv4 and IPv6 prefixes are an
+allow-list: an exit address the workload chooses must fall inside one of
+them.
 
 
 
@@ -192,10 +223,13 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `workloadRef` _[EgressExitWorkloadRef](#egressexitworkloadref)_ | WorkloadRef is the workload the rule applies to. An operator writes it. It cannot change; a<br />rule for another workload is a new rule. |  |  |
-| `tenantRef` _[EgressExitTenantRef](#egressexittenantref)_ | TenantRef is the tenant that holds the rule's exit addresses. |  |  |
-| `ipv6Bases` _[EgressExitIPv6Base](#egressexitipv6base) array_ | IPv6Bases are the /96 prefixes under which IPv6 exit addresses are<br />built: the workload's 32 selecting bits fill the low bits. Each must<br />overlap an entry of IPv6Prefixes. |  | MaxItems: 16 <br />MaxLength: 43 <br /> |
-| `shardSelector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#labelselector-v1-meta)_ | ShardSelector selects the EgressShards that apply the rule. It must<br />name at least one label or expression, so a rule never reaches every<br />shard by omission. |  |  |
+| `workloadRef` _[EgressExitWorkloadRef](#egressexitworkloadref)_ | WorkloadRef is the workload the rule applies to. An operator writes it.<br />It cannot change after creation: a rule for another workload is a new<br />rule. |  |  |
+| `tenantRef` _[EgressExitTenantRef](#egressexittenantref)_ | TenantRef is the tenant that holds the rule's exit addresses. An<br />operator writes it. Both fields are required and non-empty. |  |  |
+| `ipv4Prefixes` _[EgressExitIPv4CIDR](#egressexitipv4cidr) array_ | IPv4Prefixes is the IPv4 allow-list, each entry a whole subnet or a<br />single /32 host. The workload exits from an address inside one of them.<br />An operator writes it. Each entry must be a masked IPv4 CIDR, entries<br />must be unique, and at most 4096 are allowed. At least one of<br />IPv4Prefixes and IPv6Prefixes must be set. |  | MaxItems: 4096 <br />MaxLength: 18 <br /> |
+| `ipv6Prefixes` _[EgressExitIPv6CIDR](#egressexitipv6cidr) array_ | IPv6Prefixes is the IPv6 allow-list, each entry a whole subnet or a<br />single /128 host. The workload exits from an address inside one of them.<br />An operator writes it. Each entry must be a masked IPv6 CIDR, entries<br />must be unique, and at most 4096 are allowed. |  | MaxItems: 4096 <br />MaxLength: 43 <br /> |
+| `ipv6Bases` _[EgressExitIPv6Base](#egressexitipv6base) array_ | IPv6Bases are the /96 prefixes under which IPv6 exit addresses are<br />built: the workload's 32 selecting bits fill the low bits. An operator<br />writes it. Each entry must be a masked /96, entries must be unique, at<br />most 16 are allowed, and each must overlap an entry of IPv6Prefixes. |  | MaxItems: 16 <br />MaxLength: 43 <br /> |
+| `shardSelector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#labelselector-v1-meta)_ | ShardSelector selects the EgressShards that apply the rule. It must<br />name at least one label or expression, so a rule never reaches every<br />shard by omission. An operator writes it. |  |  |
+| `suspendedPrefixes` _[EgressExitSuspendedCIDR](#egressexitsuspendedcidr) array_ | SuspendedPrefixes are prefixes an operator has cut off in response to<br />abuse; the rest of the allow-list keeps working. An operator writes it.<br />Each entry must be a masked CIDR that lies inside an IPv4Prefixes or<br />IPv6Prefixes entry of its own family, entries must be unique, and at<br />most 32 are allowed. |  | MaxItems: 32 <br />MaxLength: 43 <br /> |
 
 
 #### EgressExitRuleStatus
@@ -217,6 +251,21 @@ _Appears in:_
 | `resolved` _[EgressExitRuleResolved](#egressexitruleresolved)_ | Resolved is the workload's current VPC and block. |  |  |
 | `shards` _[EgressExitRuleShardStatus](#egressexitruleshardstatus) array_ | Shards reports each selected shard's state for the rule. |  | MaxItems: 256 <br /> |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#condition-v1-meta) array_ | Conditions holds Applied, Conflicting, SourceCheckEnforced and<br />PlacementPinned. |  |  |
+
+
+#### EgressExitSuspendedCIDR
+
+_Underlying type:_ _string_
+
+EgressExitSuspendedCIDR is a masked CIDR of either family that an
+operator has cut off.
+
+_Validation:_
+- MaxLength: 43
+
+_Appears in:_
+- [EgressExitRuleSpec](#egressexitrulespec)
+
 
 
 #### EgressExitTenantRef
