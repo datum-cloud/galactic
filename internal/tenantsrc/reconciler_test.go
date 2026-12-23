@@ -302,3 +302,174 @@ func TestNewRequiresTableAndSource(t *testing.T) {
 		t.Error("New accepted an invalid mode")
 	}
 }
+
+func TestRuleHolderKeepsItsRowThroughTransientIneligibility(t *testing.T) {
+	rules := fakeRules{{"v1", "ruled"}: true}
+	e := newEnv(t, tenantsrcmap.ModeOff, rules, att("v1", "ruled", 10, blockA))
+	e.reconcile(t)
+	want := tenantsrcmap.Block{Prefix: netip.MustParsePrefix(blockA), Enforce: true}
+	if got := e.blocks(t)[10]; got != want {
+		t.Fatalf("row before the transient = %+v, want %+v", got, want)
+	}
+
+	transients := map[string]Attachment{
+		"advertisement not written yet": att("v1", "ruled", 10),
+		"two blocks seen at once":       att("v1", "ruled", 10, blockB, blockC),
+		"guest reads as self-managed":   {VPC: "v1", VPCAttachment: "ruled", HostIfindex: 10, SelfManaged: true},
+	}
+	for name, a := range transients {
+		e.src.set(a)
+		res := e.reconcile(t)
+		if res.Rows.Removed != 0 || res.Rows.Updated != 0 {
+			t.Errorf("%s: result = %+v, want the row untouched", name, res.Rows)
+		}
+		if got := e.blocks(t)[10]; got != want {
+			t.Errorf("%s: row = %+v, want the enforced row kept as %+v", name, got, want)
+		}
+		if elig := e.r.Eligibility("v1", "ruled"); elig.Eligible {
+			t.Errorf("%s: reported eligible, want the reason reported", name)
+		}
+		st := e.r.Snapshot().Attachments[0]
+		if !st.KeptRow || st.Mode != tenantsrcmap.ModeEnforce {
+			t.Errorf("%s: status = %+v, want the kept row enforced", name, st)
+		}
+	}
+
+	// The advertisement returns with the same block: nothing changes.
+	e.src.set(att("v1", "ruled", 10, blockA))
+	if res := e.reconcile(t); res.Rows.Changed() {
+		t.Errorf("recovery result = %+v, want no change", res.Rows)
+	}
+	if st := e.r.Snapshot().Attachments[0]; st.KeptRow {
+		t.Errorf("status after recovery = %+v, want the kept flag cleared", st)
+	}
+}
+
+func TestDetachRemovesARuleHoldersKeptRow(t *testing.T) {
+	rules := fakeRules{{"v1", "ruled"}: true}
+	e := newEnv(t, tenantsrcmap.ModeOff, rules, att("v1", "ruled", 10, blockA))
+	e.reconcile(t)
+	e.src.set(att("v1", "ruled", 10)) // ineligible for now, row kept
+	e.reconcile(t)
+	if len(e.blocks(t)) != 1 {
+		t.Fatal("kept row missing before the detach")
+	}
+	e.src.set() // the interface is gone
+	e.reconcile(t)
+	if got := e.blocks(t); len(got) != 0 {
+		t.Errorf("rows after the detach = %v, want the kept row removed", got)
+	}
+}
+
+func TestOrdinaryAttachmentLosesItsRowWhenIneligible(t *testing.T) {
+	e := newEnv(t, tenantsrcmap.ModeEnforce, nil, att("v1", "plain", 10, blockA))
+	e.reconcile(t)
+	e.src.set(att("v1", "plain", 10))
+	e.reconcile(t)
+	if got := e.blocks(t); len(got) != 0 {
+		t.Errorf("rows = %v, want an ordinary attachment's row removed when it is not eligible", got)
+	}
+}
+
+func TestReusedIfindexDoesNotInheritAKeptRow(t *testing.T) {
+	rules := fakeRules{{"v1", "ruled"}: true}
+	e := newEnv(t, tenantsrcmap.ModeEnforce, rules, att("v1", "ruled", 10, blockA))
+	e.reconcile(t)
+	// The ruled workload is replaced on a new interface, and a new, ordinary
+	// attachment takes interface 10.
+	e.src.set(att("v1", "ruled", 11, blockA), att("v1", "other", 10, blockB))
+	e.reconcile(t)
+	got := e.blocks(t)
+	if got[10].Prefix != netip.MustParsePrefix(blockB) || got[10].Enforce {
+		t.Errorf("row 10 = %+v, want the new attachment's own block", got[10])
+	}
+	if !got[11].Enforce {
+		t.Errorf("row 11 = %+v, want the replacement enforced", got[11])
+	}
+}
+
+func TestSelfManagedWinsOverABlockOnTheAdvertisement(t *testing.T) {
+	a := att("v1", "tap", 10, blockA)
+	a.SelfManaged = true
+	two := att("v1", "tap2", 11, blockA, blockB)
+	two.SelfManaged = true
+	e := newEnv(t, tenantsrcmap.ModeEnforce, nil, a, two)
+	e.reconcile(t)
+	for _, name := range []string{"tap", "tap2"} {
+		got := e.r.Eligibility("v1", name)
+		if got.Eligible || got.Reason != ReasonSelfManagedAddresses {
+			t.Errorf("Eligibility(%s) = %+v, want self_managed_addresses to win", name, got)
+		}
+	}
+	if got := e.blocks(t); len(got) != 0 {
+		t.Errorf("rows = %v, want none for a self-managed guest", got)
+	}
+}
+
+// orderTable records the order of the calls a pass makes.
+type orderTable struct {
+	*tenantsrcmap.Filter
+	calls []string
+}
+
+func (o *orderTable) ListBlocks() (map[uint32]tenantsrcmap.Block, error) {
+	o.calls = append(o.calls, "list")
+	return o.Filter.ListBlocks()
+}
+
+func (o *orderTable) SyncBlocks(d map[uint32]tenantsrcmap.Block) (tenantsrcmap.SyncResult, error) {
+	o.calls = append(o.calls, "sync")
+	return o.Filter.SyncBlocks(d)
+}
+
+func (o *orderTable) SetConfig(c tenantsrcmap.Config) error {
+	o.calls = append(o.calls, "setmode")
+	return o.Filter.SetConfig(c)
+}
+
+func TestModeIsSetAfterTheRowsAreWritten(t *testing.T) {
+	filter, _ := tenantsrcmap.NewFake()
+	tbl := &orderTable{Filter: filter}
+	src := &fakeSource{list: []Attachment{att("v1", "a1", 10, blockA)}}
+	r, err := New(Options{Settings: Settings{Mode: tenantsrcmap.ModeEnforce}, Table: tbl, Source: src})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var syncAt, modeAt = -1, -1
+	for i, c := range tbl.calls {
+		switch c {
+		case "sync":
+			syncAt = i
+		case "setmode":
+			modeAt = i
+		}
+	}
+	if syncAt < 0 || modeAt < 0 || modeAt < syncAt {
+		t.Errorf("calls = %v, want the rows written before the mode flips to enforce", tbl.calls)
+	}
+}
+
+func TestFailedListingNeverChangesTheMode(t *testing.T) {
+	e := newEnv(t, tenantsrcmap.ModeEnforce, nil)
+	e.src.mu.Lock()
+	e.src.err = errors.New("netlink down")
+	e.src.mu.Unlock()
+	if _, err := e.r.Reconcile(context.Background()); err == nil {
+		t.Fatal("Reconcile succeeded with a failing source")
+	}
+	if cfg, _ := e.filter.Config(); cfg.Mode != tenantsrcmap.ModeOff || cfg.Generation != 0 {
+		t.Errorf("config after a failed listing = %+v, want it untouched", cfg)
+	}
+	if snap := e.r.Snapshot(); !snap.Running || len(snap.Attachments) != 0 {
+		t.Errorf("snapshot = %+v", snap)
+	}
+}
+
+func TestNotRunningSnapshotReportsTheMode(t *testing.T) {
+	if s := NotRunning(tenantsrcmap.ModeAudit); s.Running || s.Mode != tenantsrcmap.ModeAudit {
+		t.Errorf("NotRunning = %+v", s)
+	}
+}

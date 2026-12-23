@@ -81,6 +81,7 @@ type Publisher interface {
 
 // Table is the check's maps. *tenantsrcmap.Filter satisfies it.
 type Table interface {
+	ListBlocks() (map[uint32]tenantsrcmap.Block, error)
 	SyncBlocks(desired map[uint32]tenantsrcmap.Block) (tenantsrcmap.SyncResult, error)
 	Config() (tenantsrcmap.Config, error)
 	SetConfig(tenantsrcmap.Config) error
@@ -102,6 +103,9 @@ type AttachmentStatus struct {
 	// HoldsRule reports the RuleHolder's answer, including for an attachment
 	// that is not eligible.
 	HoldsRule bool
+	// KeptRow is set when the attachment holds a rule and is not eligible
+	// now, and the row it had is kept so its traffic stays checked.
+	KeptRow bool
 	// Mode is the mode the datapath checks the attachment in: the larger of the
 	// global mode and enforce for a rule holder. It is off for an attachment
 	// with no row.
@@ -110,6 +114,9 @@ type AttachmentStatus struct {
 
 // Snapshot is the state after the last successful pass.
 type Snapshot struct {
+	// Running is false in the snapshot of a check that is configured but not
+	// running, which a caller builds with NotRunning.
+	Running bool
 	// Mode is the global mode this reconciler sets.
 	Mode tenantsrcmap.Mode
 	// Entries is how many rows the table holds for attachments.
@@ -118,6 +125,10 @@ type Snapshot struct {
 	// attachment.
 	Attachments []AttachmentStatus
 }
+
+// NotRunning is the snapshot of a check that is configured with mode but not
+// running, so its mode is still reported.
+func NotRunning(mode tenantsrcmap.Mode) Snapshot { return Snapshot{Mode: mode} }
 
 // Result is what one pass changed.
 type Result struct {
@@ -163,51 +174,54 @@ func New(opts Options) (*Reconciler, error) {
 	if !opts.Settings.Mode.Valid() {
 		return nil, fmt.Errorf("tenantsrc: invalid mode %s", opts.Settings.Mode)
 	}
-	return &Reconciler{opts: opts, snap: Snapshot{Mode: opts.Settings.Mode}}, nil
+	return &Reconciler{opts: opts, snap: Snapshot{Running: true, Mode: opts.Settings.Mode}}, nil
 }
 
+// eligibility says whether the check covers a. A guest that manages its own
+// addresses is never covered, whatever the advertisement carries, so that
+// reason comes first.
 func eligibility(a Attachment) (netip.Prefix, Eligibility) {
 	switch {
+	case a.SelfManaged:
+		return netip.Prefix{}, Eligibility{Reason: ReasonSelfManagedAddresses}
 	case len(a.IPv6Blocks) > 1:
 		return netip.Prefix{}, Eligibility{Reason: ReasonMultipleIPv6Blocks}
 	case len(a.IPv6Blocks) == 1:
 		return a.IPv6Blocks[0], Eligibility{Eligible: true}
-	case a.SelfManaged:
-		return netip.Prefix{}, Eligibility{Reason: ReasonSelfManagedAddresses}
 	default:
 		return netip.Prefix{}, Eligibility{Reason: ReasonNoIPv6Block}
 	}
 }
 
-// Reconcile runs one pass: it sets the mode if the table's differs, lists the
-// attachments, and makes the table hold exactly one row per eligible
-// attachment. A row is written before any stale one is removed, so an
-// attachment whose block changed is never without a row. A pass that fails
-// before the table is written leaves the previous Snapshot. One whose only
-// failure is publishing eligibility keeps its rows and new Snapshot and returns
-// the error so the caller retries.
+// Reconcile runs one pass: it lists the attachments, makes the table hold one
+// row per attachment, and then sets the mode if the table's differs. The mode
+// comes last so that a switch to enforce finds every row already written, and
+// a pass that fails to list never changes the mode.
+//
+// A row is written before any stale one is removed, so an attachment whose
+// block changed is never without a row. An attachment that holds a rule keeps
+// the row the table already has for it when it turns ineligible, as a
+// BGPAdvertisement not yet written or two blocks seen for a moment do. Only
+// the attachment leaving the list removes that row, since a missing row would
+// deliver the rule holder's traffic unchecked.
+//
+// A pass that fails before the table is written leaves the previous Snapshot.
+// One that fails to set the mode, or to publish eligibility, keeps its rows and
+// new Snapshot and returns the error so the caller retries.
 func (r *Reconciler) Reconcile(ctx context.Context) (Result, error) {
 	r.passMu.Lock()
 	defer r.passMu.Unlock()
 
 	var res Result
-	cfg, err := r.opts.Table.Config()
-	if err != nil {
-		return res, err
-	}
-	if cfg.Mode != r.opts.Settings.Mode {
-		next := tenantsrcmap.Config{Mode: r.opts.Settings.Mode, Generation: cfg.Generation + 1}
-		if err := r.opts.Table.SetConfig(next); err != nil {
-			return res, err
-		}
-		res.ModeSet = true
-	}
-
 	attachments, err := r.opts.Source.Attachments(ctx)
 	if err != nil {
 		return res, fmt.Errorf("list attachments: %w", err)
 	}
 	res.Attachments = len(attachments)
+	have, err := r.opts.Table.ListBlocks()
+	if err != nil {
+		return res, err
+	}
 
 	desired := make(map[uint32]tenantsrcmap.Block, len(attachments))
 	statuses := make([]AttachmentStatus, 0, len(attachments))
@@ -218,12 +232,18 @@ func (r *Reconciler) Reconcile(ctx context.Context) (Result, error) {
 			HoldsRule: r.opts.Rules.HoldsRule(a.VPC, a.VPCAttachment),
 			Mode:      tenantsrcmap.ModeOff,
 		}
-		if elig.Eligible && a.HostIfindex != 0 {
+		switch old, hadRow := have[a.HostIfindex]; {
+		case a.HostIfindex == 0:
+		case elig.Eligible:
 			st.Mode = r.opts.Settings.Mode
 			if st.HoldsRule {
 				st.Mode = tenantsrcmap.ModeEnforce
 			}
 			desired[a.HostIfindex] = tenantsrcmap.Block{Prefix: block, Enforce: st.HoldsRule}
+		case st.HoldsRule && hadRow:
+			st.Mode = tenantsrcmap.ModeEnforce
+			st.KeptRow = true
+			desired[a.HostIfindex] = tenantsrcmap.Block{Prefix: old.Prefix, Enforce: true}
 		}
 		statuses = append(statuses, st)
 	}
@@ -244,9 +264,21 @@ func (r *Reconciler) Reconcile(ctx context.Context) (Result, error) {
 		byID[attachmentID{st.VPC, st.VPCAttachment}] = st
 	}
 	r.mu.Lock()
-	r.snap = Snapshot{Mode: r.opts.Settings.Mode, Entries: len(desired), Attachments: statuses}
+	r.snap = Snapshot{Running: true, Mode: r.opts.Settings.Mode, Entries: len(desired), Attachments: statuses}
 	r.byID = byID
 	r.mu.Unlock()
+
+	cfg, err := r.opts.Table.Config()
+	if err != nil {
+		return res, err
+	}
+	if cfg.Mode != r.opts.Settings.Mode {
+		next := tenantsrcmap.Config{Mode: r.opts.Settings.Mode, Generation: cfg.Generation + 1}
+		if err := r.opts.Table.SetConfig(next); err != nil {
+			return res, err
+		}
+		res.ModeSet = true
+	}
 
 	if r.opts.Publisher != nil {
 		if err := r.opts.Publisher.Publish(ctx, slices.Clone(statuses)); err != nil {

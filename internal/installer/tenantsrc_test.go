@@ -24,6 +24,8 @@ import (
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/crdnames"
+	"go.datum.net/galactic/internal/plumbing/ebpf/metrics"
+	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
 	"go.datum.net/galactic/internal/plumbing/ebpf/tenantsrcmap"
 	"go.datum.net/galactic/internal/plumbing/intf"
 	"go.datum.net/galactic/internal/tenantsrc"
@@ -115,6 +117,22 @@ func TestTenantAttachmentSource(t *testing.T) {
 	}
 	if a := byName["na"]; len(a.IPv6Blocks) != 0 || a.SelfManaged {
 		t.Errorf("an attachment whose advertisement is not written yet = %+v, want no block and not self-managed", a)
+	}
+}
+
+func TestTenantAttachmentSourceWarnsOnceAboutAnUnparsablePrefix(t *testing.T) {
+	reader := newAdvReader(t, true, tsAdvertisement("pl", nil, tsBlockA, "not-a-prefix"))
+	src := &tenantAttachmentSource{reader: reader, nodeName: tsNode, listLinks: func() ([]netlink.Link, error) {
+		return []netlink.Link{vrfLink(5), hostLink("pl", 10, 5)}, nil
+	}}
+	for range 3 {
+		got, err := src.Attachments(context.Background())
+		if err != nil || len(got) != 1 || len(got[0].IPv6Blocks) != 1 {
+			t.Fatalf("Attachments = %+v, %v; want the readable block kept", got, err)
+		}
+	}
+	if len(src.warned) != 1 {
+		t.Errorf("warned = %v, want the one bad prefix remembered once", src.warned)
 	}
 }
 
@@ -388,4 +406,76 @@ func TestTenantSrcRunnerRetriesAFailedPass(t *testing.T) {
 func TestTenantSrcRunnerNilKickIsSafe(t *testing.T) {
 	var r *tenantSrcRunner
 	r.kick()
+}
+
+type statusRecorder struct{ got []metrics.TenantSrcStatus }
+
+func (r *statusRecorder) register(s metrics.TenantSrcStatus) { r.got = append(r.got, s) }
+
+func tenantSrcStateWithDatapath(k8s client.Client) *ebpfDatapathState {
+	return &ebpfDatapathState{objs: &prog.UsidObjects{}, k8sClient: k8s, namespace: tsNamespace, nodeName: tsNode}
+}
+
+func TestStartTenantSrcFailsClosedWhenItCannotRun(t *testing.T) {
+	failingWatch := func(context.Context, string, func()) (advertisementReader, error) {
+		return nil, errors.New("no rest config")
+	}
+	orig := startAdvertisementWatchFn
+	t.Cleanup(func() { startAdvertisementWatchFn = orig })
+	startAdvertisementWatchFn = failingWatch
+
+	withClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+	for _, mode := range []tenantsrcmap.Mode{tenantsrcmap.ModeAudit, tenantsrcmap.ModeEnforce} {
+		settings := tenantsrc.Settings{Mode: mode}
+
+		rec := &statusRecorder{}
+		err := startTenantSrc(context.Background(), tenantSrcStateWithDatapath(nil), settings, rec.register)
+		if err == nil {
+			t.Errorf("mode %s: no Kubernetes client was accepted, which would forward every workload unchecked", mode)
+		}
+		if len(rec.got) != 0 {
+			t.Errorf("mode %s: registered a status for a daemon that is stopping", mode)
+		}
+
+		err = startTenantSrc(context.Background(), tenantSrcStateWithDatapath(withClient), settings, rec.register)
+		if err == nil {
+			t.Errorf("mode %s: a watch that could not start was accepted", mode)
+		}
+	}
+}
+
+func TestStartTenantSrcWithModeOffOnlyLogsAndReportsNotRunning(t *testing.T) {
+	orig := startAdvertisementWatchFn
+	t.Cleanup(func() { startAdvertisementWatchFn = orig })
+	startAdvertisementWatchFn = func(context.Context, string, func()) (advertisementReader, error) {
+		return nil, errors.New("no rest config")
+	}
+	settings := tenantsrc.Settings{Mode: tenantsrcmap.ModeOff}
+	withClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+	for name, k8s := range map[string]client.Client{"no client": nil, "watch fails": withClient} {
+		rec := &statusRecorder{}
+		st := tenantSrcStateWithDatapath(k8s)
+		if err := startTenantSrc(context.Background(), st, settings, rec.register); err != nil {
+			t.Errorf("%s: mode off must not stop the daemon: %v", name, err)
+		}
+		if st.tenantSrc != nil {
+			t.Errorf("%s: a runner was set for a check that is not running", name)
+		}
+		if len(rec.got) != 1 {
+			t.Fatalf("%s: registered %d statuses, want 1 so the mode is still reported", name, len(rec.got))
+		}
+		if snap := rec.got[0].Snapshot(); snap.Running || snap.Mode != tenantsrcmap.ModeOff {
+			t.Errorf("%s: snapshot = %+v, want configured and not running", name, snap)
+		}
+	}
+}
+
+func TestStartTenantSrcWithoutADatapathDoesNothing(t *testing.T) {
+	rec := &statusRecorder{}
+	enforce := tenantsrc.Settings{Mode: tenantsrcmap.ModeEnforce}
+	err := startTenantSrc(context.Background(), &ebpfDatapathState{}, enforce, rec.register)
+	if err != nil || len(rec.got) != 0 {
+		t.Errorf("a test fake with no datapath: err = %v, registered %d", err, len(rec.got))
+	}
 }

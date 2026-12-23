@@ -1200,8 +1200,12 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 	go runSidecarReturn(ctx, ebpfState)
 
 	// Write each attachment's owned block into the tenant source-block check,
-	// and keep it in step as attachments change.
-	startTenantSrc(ctx, &ebpfState, tenantSrcSettings, m)
+	// and keep it in step as attachments change. With the mode audit or
+	// enforce, a check that cannot run stops the daemon rather than leave
+	// workloads unchecked.
+	if err := startTenantSrc(ctx, &ebpfState, tenantSrcSettings, m.RegisterTenantSrcStatus); err != nil {
+		return err
+	}
 
 	// Rebuild the attachment rows only CNI ADD otherwise writes, which a map
 	// recreated by this load has lost. Off this goroutine and retried while a

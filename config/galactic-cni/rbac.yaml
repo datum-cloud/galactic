@@ -14,8 +14,9 @@ rules:
   # bgpadvertisements: CNI ADD, DEL and repair write them. galactic-cni run's
   # tenant source-block check also watches them, since the block an attachment
   # owns is the IPv6 prefix its advertisement carries, and patches an
-  # annotation saying whether the check covers the attachment. See
-  # internal/installer/tenantsrc.go.
+  # annotation saying whether the check covers the attachment. The rule is
+  # separate from bgpvrfinstances above so that one does not gain a watch it
+  # never uses. See internal/installer/tenantsrc.go.
   - apiGroups: ["galactic.datumapis.com"]
     resources:
       - bgpadvertisements

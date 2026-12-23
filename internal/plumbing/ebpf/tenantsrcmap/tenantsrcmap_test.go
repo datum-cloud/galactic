@@ -100,12 +100,12 @@ func TestSyncBlocksFailedWriteKeepsOldRows(t *testing.T) {
 	}
 	tables.Blocks.(*srcfiltermap.FakeTable).PutErr = errors.New("map full")
 	next := Block{Prefix: netip.MustParsePrefix("fd20:0:7:b::/96")}
-	if _, err := f.SyncBlocks(map[uint32]Block{2: next}); err == nil {
+	if _, err := f.SyncBlocks(map[uint32]Block{1: next}); err == nil {
 		t.Fatal("sync succeeded with a failing table")
 	}
 	tables.Blocks.(*srcfiltermap.FakeTable).PutErr = nil
 	if got, _ := f.ListBlocks(); len(got) != 1 || got[1] != old {
-		t.Errorf("rows after a failed write = %v, want the old row kept", got)
+		t.Errorf("rows after a failed write = %v, want the old row kept as it was", got)
 	}
 }
 
@@ -171,5 +171,32 @@ func TestSyncBlocksWritesBeforeItRemoves(t *testing.T) {
 	}
 	if len(rec.ops) != 2 || rec.ops[0] != "put" || rec.ops[1] != "delete" {
 		t.Errorf("operations = %v, want the put before the delete", rec.ops)
+	}
+}
+
+func TestSyncBlocksRemovesVanishedRowsEvenWhenAWriteFails(t *testing.T) {
+	f, tables := NewFake()
+	if _, err := f.SyncBlocks(map[uint32]Block{
+		1: {Prefix: netip.MustParsePrefix("fd20:0:7:a::/96")},
+		2: {Prefix: netip.MustParsePrefix("fd20:0:7:b::/96")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Interface 1 is gone, interface 3 is new and its write fails.
+	tables.Blocks.(*srcfiltermap.FakeTable).PutErr = errors.New("map full")
+	res, err := f.SyncBlocks(map[uint32]Block{
+		2: {Prefix: netip.MustParsePrefix("fd20:0:7:b::/96")},
+		3: {Prefix: netip.MustParsePrefix("fd20:0:7:c::/96")},
+	})
+	if err == nil {
+		t.Fatal("sync succeeded with a failing write")
+	}
+	if res.Removed != 1 {
+		t.Errorf("result = %+v, want the vanished row removed", res)
+	}
+	tables.Blocks.(*srcfiltermap.FakeTable).PutErr = nil
+	got, _ := f.ListBlocks()
+	if _, stale := got[1]; stale || len(got) != 1 {
+		t.Errorf("rows = %v, want only interface 2: a stale row would be inherited by a reused ifindex", got)
 	}
 }

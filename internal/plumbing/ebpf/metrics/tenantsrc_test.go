@@ -112,22 +112,38 @@ func (f *fakeStatus) Snapshot() tenantsrc.Snapshot { return f.snap }
 func TestTenantSrcStatusCollector(t *testing.T) {
 	eligible := tenantsrc.Eligibility{Eligible: true}
 	status := &fakeStatus{snap: tenantsrc.Snapshot{
-		Mode: tenantsrcmap.ModeAudit,
+		Running: true,
+		Mode:    tenantsrcmap.ModeAudit,
 		Attachments: []tenantsrc.AttachmentStatus{
 			{VPC: "v1", VPCAttachment: "plain", Eligibility: eligible, Mode: tenantsrcmap.ModeAudit},
 			{VPC: "v1", VPCAttachment: "ruled", Eligibility: eligible, HoldsRule: true, Mode: tenantsrcmap.ModeEnforce},
 			{VPC: "v2", VPCAttachment: "tap", Eligibility: tenantsrc.Eligibility{Reason: tenantsrc.ReasonSelfManagedAddresses}},
 			{VPC: "v2", VPCAttachment: "tap2", Eligibility: tenantsrc.Eligibility{Reason: tenantsrc.ReasonSelfManagedAddresses}},
 			{VPC: "v2", VPCAttachment: "v4", Eligibility: tenantsrc.Eligibility{Reason: tenantsrc.ReasonNoIPv6Block}},
+			{
+				VPC: "v3", VPCAttachment: "kept", HoldsRule: true, KeptRow: true, Mode: tenantsrcmap.ModeEnforce,
+				Eligibility: tenantsrc.Eligibility{Reason: tenantsrc.ReasonMultipleIPv6Blocks},
+			},
+			{
+				VPC: "v3", VPCAttachment: "bare", HoldsRule: true,
+				Eligibility: tenantsrc.Eligibility{Reason: tenantsrc.ReasonNoIPv6Block},
+			},
 		},
 	}}
 	want := map[string]float64{
 		"galactic_usid_tenant_src_configured_mode":                                       1,
+		"galactic_usid_tenant_src_running":                                               1,
 		"galactic_usid_tenant_src_attachment_mode{vpc=v1,vpc_attachment=plain}":          1,
 		"galactic_usid_tenant_src_attachment_mode{vpc=v1,vpc_attachment=ruled}":          2,
+		"galactic_usid_tenant_src_attachment_mode{vpc=v2,vpc_attachment=tap}":            0,
+		"galactic_usid_tenant_src_attachment_mode{vpc=v2,vpc_attachment=tap2}":           0,
+		"galactic_usid_tenant_src_attachment_mode{vpc=v2,vpc_attachment=v4}":             0,
+		"galactic_usid_tenant_src_attachment_mode{vpc=v3,vpc_attachment=kept}":           2,
+		"galactic_usid_tenant_src_attachment_mode{vpc=v3,vpc_attachment=bare}":           0,
+		"galactic_usid_tenant_src_rule_holders_ineligible":                               2,
 		"galactic_usid_tenant_src_ineligible_attachments{reason=self_managed_addresses}": 2,
-		"galactic_usid_tenant_src_ineligible_attachments{reason=no_ipv6_block}":          1,
-		"galactic_usid_tenant_src_ineligible_attachments{reason=multiple_ipv6_blocks}":   0,
+		"galactic_usid_tenant_src_ineligible_attachments{reason=no_ipv6_block}":          2,
+		"galactic_usid_tenant_src_ineligible_attachments{reason=multiple_ipv6_blocks}":   1,
 	}
 	if got := gatherTenantSrc(t, NewTenantSrcStatusCollector(status)); !maps.Equal(got, want) {
 		t.Errorf("tenant source check status series:\n got  %v\n want %v", got, want)
@@ -138,6 +154,17 @@ func TestTenantSrcStatusCollector(t *testing.T) {
 	got := gatherTenantSrc(t, NewTenantSrcStatusCollector(status))
 	if _, ok := got["galactic_usid_tenant_src_attachment_mode{vpc=v1,vpc_attachment=ruled}"]; ok {
 		t.Error("a detached attachment is still reported")
+	}
+}
+
+func TestTenantSrcStatusCollectorWhenNotRunning(t *testing.T) {
+	status := &fakeStatus{snap: tenantsrc.NotRunning(tenantsrcmap.ModeOff)}
+	got := gatherTenantSrc(t, NewTenantSrcStatusCollector(status))
+	if got["galactic_usid_tenant_src_running"] != 0 {
+		t.Errorf("running = %v, want 0", got["galactic_usid_tenant_src_running"])
+	}
+	if v, ok := got["galactic_usid_tenant_src_configured_mode"]; !ok || v != 0 {
+		t.Errorf("configured_mode = %v, %v; want it reported as 0 even when not running", v, ok)
 	}
 }
 

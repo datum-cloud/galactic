@@ -150,27 +150,44 @@ func (r *tenantSrcRunner) run(ctx context.Context) {
 // A pass runs on every link change of a host-side attachment interface and
 // every BGPAdvertisement change, which is where an attachment's block comes
 // from, through one debounced runner. The eBPF GC tick also asks for a pass,
-// to restore rows a recreated map lost; no event reports that. Nothing starts
-// without a loaded datapath and a Kubernetes client, since the blocks cannot
-// be read without one.
-func startTenantSrc(ctx context.Context, st *ebpfDatapathState, settings tenantsrc.Settings, m *metrics.Metrics) {
+// to restore rows a recreated map lost; no event reports that, so a map
+// recreated empty is refilled within ebpfGCSweepInterval.
+//
+// The check fails closed. With the mode audit or enforce, a missing
+// Kubernetes client, a BGPAdvertisement watch that cannot start, or a
+// reconciler that cannot be built is an error, and Run stops, since a daemon
+// that carried on would forward every workload unchecked. With the mode off
+// the check is not needed, so these only log, and register reports the
+// configured mode as not running. A nil st.objs is a test fake with no
+// datapath, and nothing happens.
+func startTenantSrc(
+	ctx context.Context, st *ebpfDatapathState, settings tenantsrc.Settings,
+	register func(metrics.TenantSrcStatus),
+) error {
 	if st.objs == nil {
-		return
+		return nil
+	}
+	cannotRun := func(why string, err error) error {
+		if settings.Mode != tenantsrcmap.ModeOff {
+			if err == nil {
+				return fmt.Errorf("tenant source-block check (%s=%s): %s",
+					config.EnvCNITenantSourceCheck, settings.Mode, why)
+			}
+			return fmt.Errorf("tenant source-block check (%s=%s): %s: %w",
+				config.EnvCNITenantSourceCheck, settings.Mode, why, err)
+		}
+		slog.Warn("Tenant source-block check is not running", "reason", why, "err", err)
+		register(notRunningTenantSrc{mode: settings.Mode})
+		return nil
 	}
 	if st.k8sClient == nil {
-		if settings.Mode != tenantsrcmap.ModeOff {
-			slog.Warn("Tenant source-block check is not running: no Kubernetes client to read attachment blocks from",
-				"configuredMode", settings.Mode.String(), "setting", config.EnvCNITenantSourceCheck)
-		}
-		return
+		return cannotRun("no Kubernetes client to read attachment blocks from", nil)
 	}
 
 	runner := newTenantSrcRunner()
 	reader, err := startAdvertisementWatchFn(ctx, st.namespace, runner.kick)
 	if err != nil {
-		slog.Error("Tenant source-block check is not running: could not watch BGPAdvertisements",
-			"err", err, "configuredMode", settings.Mode.String())
-		return
+		return cannotRun("could not watch BGPAdvertisements", err)
 	}
 	filter := tenantsrcmap.NewFromObjects(st.objs)
 	rec, err := tenantsrc.New(tenantsrc.Options{
@@ -181,20 +198,24 @@ func startTenantSrc(ctx context.Context, st *ebpfDatapathState, settings tenants
 		Publisher: &advertisementPublisher{reader: reader, writer: st.k8sClient, nodeName: st.nodeName},
 	})
 	if err != nil {
-		slog.Error("Tenant source-block check is not running", "err", err)
-		return
+		return cannotRun("could not build the reconciler", err)
 	}
 	runner.rec = rec
 	st.tenantSrc = runner
-	if m != nil {
-		m.RegisterTenantSrcStatus(rec)
-	}
+	register(rec)
 
 	slog.Info("Tenant source-block check starting", "mode", settings.Mode.String())
 	go runner.run(ctx)
 	go watchTenantSrcLinks(ctx, runner.kick)
 	runner.kick()
+	return nil
 }
+
+// notRunningTenantSrc is the status of a check that is configured but not
+// running, so the metrics still report its mode.
+type notRunningTenantSrc struct{ mode tenantsrcmap.Mode }
+
+func (n notRunningTenantSrc) Snapshot() tenantsrc.Snapshot { return tenantsrc.NotRunning(n.mode) }
 
 // tenantAttachmentSource lists the attachments on this node: every interface
 // named like an attachment's host side and enslaved to a VRF, with the block
@@ -203,6 +224,11 @@ type tenantAttachmentSource struct {
 	reader    advertisementReader
 	nodeName  string
 	listLinks func() ([]netlink.Link, error)
+
+	// warned remembers the unparsable prefixes already logged, so one bad
+	// advertisement logs once and not on every pass. Only Attachments, which
+	// the reconciler calls one pass at a time, touches it.
+	warned map[string]struct{}
 }
 
 // advertisementReader reads BGPAdvertisements from a cache. synced is false
@@ -250,7 +276,11 @@ func (s *tenantAttachmentSource) Attachments(ctx context.Context) ([]tenantsrc.A
 			a.SelfManaged = adv.Annotations[crdnames.AnnotationNoAddressing] == crdnames.AnnotationNoAddressingValue
 			for _, p := range adv.Spec.Prefixes {
 				prefix, err := netip.ParsePrefix(string(p))
-				if err != nil || !prefix.Addr().Is6() || prefix.Addr().Is4In6() {
+				if err != nil {
+					s.warnUnparsable(key.Name, string(p), err)
+					continue
+				}
+				if !prefix.Addr().Is6() || prefix.Addr().Is4In6() {
 					continue
 				}
 				a.IPv6Blocks = append(a.IPv6Blocks, prefix.Masked())
@@ -265,6 +295,22 @@ func (s *tenantAttachmentSource) Attachments(ctx context.Context) ([]tenantsrc.A
 		out = append(out, a)
 	}
 	return out, nil
+}
+
+// warnUnparsable logs, once per advertisement and prefix, a prefix the check
+// cannot read. The attachment then reads as having no IPv6 block, or one block
+// fewer, which is why it is worth a line.
+func (s *tenantAttachmentSource) warnUnparsable(advertisement, prefix string, err error) {
+	key := advertisement + " " + prefix
+	if _, ok := s.warned[key]; ok {
+		return
+	}
+	if s.warned == nil {
+		s.warned = map[string]struct{}{}
+	}
+	s.warned[key] = struct{}{}
+	slog.Warn("BGPAdvertisement carries a prefix the tenant source-block check cannot read; ignoring it",
+		"advertisement", advertisement, "prefix", prefix, "err", err)
 }
 
 // advertisementPublisher records, as annotations on each attachment's

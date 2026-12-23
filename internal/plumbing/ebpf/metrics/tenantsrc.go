@@ -75,9 +75,21 @@ var (
 	tenantSrcAttachmentModeDesc = prometheus.NewDesc(
 		prometheus.BuildFQName(namespace, "tenant_src", "attachment_mode"),
 		"Mode the tenant source-block check applies to the attachment: 0 off, 1 audit, 2 enforce. An "+
-			"attachment that holds an exit rule reads 2 whatever the global mode is. Attachments the check "+
-			"cannot cover have no series; see galactic_usid_tenant_src_ineligible_attachments.",
+			"attachment that holds an exit rule reads 2 whatever the global mode is. An attachment the check "+
+			"cannot cover reads 0, unless it holds a rule and keeps its earlier row, which reads 2.",
 		[]string{labelVPC, labelVPCAttachment}, nil,
+	)
+	tenantSrcRuleHoldersIneligibleDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, "tenant_src", "rule_holders_ineligible"),
+		"Attachments that hold an exit rule and are not eligible for the check now. Each keeps the row it "+
+			"had, if any; one with no row is not checked at all.",
+		nil, nil,
+	)
+	tenantSrcRunningDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, "tenant_src", "running"),
+		"1 while galactic-cni runs the tenant source-block check's control plane, 0 when it is configured "+
+			"but not running, which only happens with the mode off.",
+		nil, nil,
 	)
 	tenantSrcIneligibleDesc = prometheus.NewDesc(
 		prometheus.BuildFQName(namespace, "tenant_src", "ineligible_attachments"),
@@ -152,8 +164,8 @@ type TenantSrcStatus interface {
 }
 
 // TenantSrcStatusCollector reports, at every scrape, the mode galactic-cni is
-// configured with, the mode each attachment is checked in, and how many
-// attachments the check cannot cover. It reads the control plane's snapshot
+// configured with, whether the control plane runs, the mode each attachment is
+// checked in, and how many attachments the check cannot cover. It reads the control plane's snapshot
 // rather than keeping gauges, so an attachment that detaches stops being
 // reported on the next scrape.
 type TenantSrcStatusCollector struct {
@@ -170,6 +182,8 @@ func (c *TenantSrcStatusCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- tenantSrcConfiguredModeDesc
 	ch <- tenantSrcAttachmentModeDesc
 	ch <- tenantSrcIneligibleDesc
+	ch <- tenantSrcRuleHoldersIneligibleDesc
+	ch <- tenantSrcRunningDesc
 }
 
 // Collect implements prometheus.Collector.
@@ -177,15 +191,26 @@ func (c *TenantSrcStatusCollector) Collect(ch chan<- prometheus.Metric) {
 	snap := c.status.Snapshot()
 	ch <- prometheus.MustNewConstMetric(tenantSrcConfiguredModeDesc, prometheus.GaugeValue, float64(snap.Mode))
 
+	running := 0.0
+	if snap.Running {
+		running = 1
+	}
+	ch <- prometheus.MustNewConstMetric(tenantSrcRunningDesc, prometheus.GaugeValue, running)
+
 	ineligible := make(map[tenantsrc.Reason]int, len(tenantsrc.Reasons))
+	ruleHoldersIneligible := 0
 	for _, a := range snap.Attachments {
 		if !a.Eligible {
 			ineligible[a.Reason]++
-			continue
+			if a.HoldsRule {
+				ruleHoldersIneligible++
+			}
 		}
 		ch <- prometheus.MustNewConstMetric(tenantSrcAttachmentModeDesc, prometheus.GaugeValue,
 			float64(a.Mode), a.VPC, a.VPCAttachment)
 	}
+	ch <- prometheus.MustNewConstMetric(tenantSrcRuleHoldersIneligibleDesc, prometheus.GaugeValue,
+		float64(ruleHoldersIneligible))
 	for _, r := range tenantsrc.Reasons {
 		if r == tenantsrc.ReasonNotAttached {
 			continue

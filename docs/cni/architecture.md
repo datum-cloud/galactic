@@ -355,7 +355,9 @@ before any rewrite, so it sees the workload's own source. Traffic that takes
   [the setting](environment-variables.md#tenant-source-block-check)). An
   attachment that holds a dedicated-egress rule gets the enforce flag. A watch
   on advertisements and on attachment interfaces runs a pass on each change.
-  A pass writes new and changed rows before it removes stale ones.
+  A pass writes new and changed rows before it removes stale ones, and sets
+  the mode last. A rule holder that turns not eligible for a moment keeps its
+  row until its interface goes.
 - An attachment with no single IPv6 block has no row, so the check does not
   cover it: a guest that manages its own addresses, an IPv4-only attachment, or
   an advertisement with more than one IPv6 block. `galactic-cni` marks its

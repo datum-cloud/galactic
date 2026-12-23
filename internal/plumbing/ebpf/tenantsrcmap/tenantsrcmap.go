@@ -202,8 +202,8 @@ func (r SyncResult) Changed() bool { return r.Added+r.Updated+r.Removed > 0 }
 
 // SyncBlocks makes the table exactly desired. It writes new and changed rows
 // first and only then removes rows desired no longer names, so an attachment
-// whose block changed is never briefly without a row. A write that fails
-// leaves the removals undone.
+// whose block changed is never briefly without a row. A failed write does not
+// stop the removals, and every error is returned.
 func (f *Filter) SyncBlocks(desired map[uint32]Block) (SyncResult, error) {
 	want := make(map[uint32]Block, len(desired))
 	for ifindex, b := range desired {
@@ -239,9 +239,9 @@ func (f *Filter) SyncBlocks(desired map[uint32]Block) (SyncResult, error) {
 			errs = append(errs, err)
 		}
 	}
-	if len(errs) > 0 {
-		return res, errors.Join(errs...)
-	}
+	// Removals run whether or not a write failed. A row for an interface that
+	// is gone must not outlive it: an interface number reused later would
+	// inherit the old block and have its traffic dropped.
 	for _, ifindex := range sortedKeys(have) {
 		if _, ok := want[ifindex]; ok {
 			continue
