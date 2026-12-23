@@ -20,6 +20,7 @@ const (
 	setBlockC = "fd00:3::/96"
 	setExitA  = "192.0.2.0/24"
 	setExitB  = "198.51.100.0/24"
+	setSrcA   = "fd00:1::1"
 )
 
 func setRule(id uint32, budget uint32, exit string, blocks ...ExitBlock) ExitRule {
@@ -161,7 +162,7 @@ func TestExitRuleHoldsSeveralPrivateBlocks(t *testing.T) {
 	if err := f.tables.Put(r, 0); err != nil {
 		t.Fatal(err)
 	}
-	for _, src := range []string{"fd00:1::1", "fd00:2::1", "fd00:3::1"} {
+	for _, src := range []string{setSrcA, "fd00:2::1", "fd00:3::1"} {
 		if id, ok := mustBlockRule(t, f.tables, encap(1), 0, src); !ok || id != 1 {
 			t.Errorf("source %s = %d, %v; want rule 1", src, id, ok)
 		}
@@ -189,12 +190,12 @@ func TestExitRuleHoldsBlocksOnDifferentNodes(t *testing.T) {
 		node uint16
 		arg  uint16
 		src  string
-	}{{1, 0, "fd00:1::1"}, {2, 0, "fd00:1::1"}, {3, 7, "fd00:2::1"}} {
+	}{{1, 0, setSrcA}, {2, 0, setSrcA}, {3, 7, "fd00:2::1"}} {
 		if id, ok := mustBlockRule(t, f.tables, encap(tc.node), tc.arg, tc.src); !ok || id != 1 {
 			t.Errorf("node %d = %d, %v; want rule 1", tc.node, id, ok)
 		}
 	}
-	if _, ok := mustBlockRule(t, f.tables, encap(4), 0, "fd00:1::1"); ok {
+	if _, ok := mustBlockRule(t, f.tables, encap(4), 0, setSrcA); ok {
 		t.Error("a node the rule does not hold found the rule")
 	}
 }
@@ -212,7 +213,7 @@ func TestExitRuleBlockMoveIsMakeBeforeBreak(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, node := range []uint16{1, 2} {
-		if id, ok := mustBlockRule(t, f.tables, encap(node), 0, "fd00:1::1"); !ok || id != 1 {
+		if id, ok := mustBlockRule(t, f.tables, encap(node), 0, setSrcA); !ok || id != 1 {
 			t.Errorf("node %d during the move = %d, %v; want rule 1", node, id, ok)
 		}
 	}
@@ -221,10 +222,10 @@ func TestExitRuleBlockMoveIsMakeBeforeBreak(t *testing.T) {
 	if err := f.tables.Put(r, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := mustBlockRule(t, f.tables, encap(1), 0, "fd00:1::1"); ok {
+	if _, ok := mustBlockRule(t, f.tables, encap(1), 0, setSrcA); ok {
 		t.Error("the old node still resolves after the old block was left out")
 	}
-	if id, ok := mustBlockRule(t, f.tables, encap(2), 0, "fd00:1::1"); !ok || id != 1 {
+	if id, ok := mustBlockRule(t, f.tables, encap(2), 0, setSrcA); !ok || id != 1 {
 		t.Errorf("the new node = %d, %v; want rule 1", id, ok)
 	}
 	if m, ok := mustLookupExit(t, f.tables, "192.0.2.9"); !ok || m.RuleID != 1 {
@@ -276,7 +277,7 @@ func TestExitBlockSetRollsBackOnAFailedWrite(t *testing.T) {
 				failAt, f.block.entries, f.addr.entries, f.rules.entries)
 		}
 	}
-	if id, ok := mustBlockRule(t, f.tables, encap(1), 0, "fd00:1::1"); !ok || id != 1 {
+	if id, ok := mustBlockRule(t, f.tables, encap(1), 0, setSrcA); !ok || id != 1 {
 		t.Errorf("the old block after a failed replacement = %d, %v; want rule 1", id, ok)
 	}
 }
