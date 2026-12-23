@@ -198,6 +198,7 @@ func (h *h2Request) accept(w http.ResponseWriter) (tunnel, error) {
 		cr:       newCapsuleReader(h.r.Body),
 		addrReqs: make(chan []assignment, 1),
 		closed:   make(chan struct{}),
+		aborting: make(chan struct{}),
 	}, nil
 }
 
@@ -224,6 +225,8 @@ type h2Tunnel struct {
 	closed    chan struct{}
 	closeOnce sync.Once
 	closeErr  error
+	aborting  chan struct{}
+	abortOnce sync.Once
 
 	// stateMu guards writing and writeDone, and orders a write's start
 	// against closing closed. A write deadline that passes resets the
@@ -433,7 +436,10 @@ func (t *h2Tunnel) endWrite(clearDeadline bool) {
 
 // abort stops every read and write on the stream, and resets the stream at
 // once when a write is in progress.
-func (t *h2Tunnel) abort() { _ = t.close(0) }
+func (t *h2Tunnel) abort() {
+	t.abortOnce.Do(func() { close(t.aborting) })
+	_ = t.close(0)
+}
 
 // pathLost is nil: TCP carries a capsule of any size or fails visibly.
 func (*h2Tunnel) pathLost() <-chan struct{} { return nil }
@@ -469,6 +475,7 @@ func (t *h2Tunnel) close(wait time.Duration) error {
 			case <-done:
 				return
 			case <-timer.C:
+			case <-t.aborting:
 			}
 		}
 		// The write may have returned since the wait ended; resetting the
