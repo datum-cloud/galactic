@@ -315,6 +315,17 @@ func TestConnectorRevoked(t *testing.T) {
 
 	wf.admit(att, false)
 	wf.eventually("Worker to withdraw the revoked claim", func() bool { return len(wf.rows()) == 0 })
+	// Worker publishes the revoked status before it removes the rows, but
+	// the status reaches the agent over the Observe stream, which is
+	// asynchronous. Reconcile before the agent has recorded it would find
+	// the claim unchanged and report the link Programmed.
+	dp := a.Datapath.(*WorkerDatapath)
+	wf.eventually("the agent to record the revocation", func() bool {
+		dp.mu.Lock()
+		defer dp.mu.Unlock()
+		c := dp.claims[uid1]
+		return c != nil && c.revoked
+	})
 	_ = a.Reconcile(context.Background())
 	f.wantCondition("a1", galacticv1alpha1.EdgeAttachmentProgrammed, metav1.ConditionFalse, ReasonWorkerRefused)
 	if got := wf.rows(); len(got) != 0 {
