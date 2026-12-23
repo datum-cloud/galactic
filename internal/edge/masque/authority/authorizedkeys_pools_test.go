@@ -181,37 +181,65 @@ func TestAKeyTakesItsChangesDuringAnOverlap(t *testing.T) {
 			e.wantReason(k, metav1.ConditionFalse, ReasonPrefixConflict)
 			applied(t, e, revision)
 		})
-		t.Run(name+", its endpoint revoked and enabled again", func(t *testing.T) {
-			e, k, revision := written(t)
-			a := &Authority{Client: e.c, Namespace: testNS, Provider: testProvider, Cell: testCell}
-			if err := a.endpoint(ctx, e.record(key)); err != nil {
-				t.Fatalf("the endpoint before it was revoked: %v", err)
-			}
-			held := overlap(e)
-			e.create(held)
-			e.endpoint.Spec.Revision = 3
-			if err := e.c.Update(ctx, e.endpoint); err != nil {
-				t.Fatal(err)
-			}
-			putFence(t, e.c, e.endpoint, 2)
-			change(e, k)
-			e.sync()
-			e.wantReason(k, metav1.ConditionFalse, ReasonPrefixConflict)
-			applied(t, e, revision)
-			if err := a.endpoint(ctx, e.record(key)); !errors.Is(err, connectip.ErrForbidden) {
-				t.Fatalf("a key in conflict on a revoked grant: %v, want ErrForbidden", err)
-			}
-			if err := e.c.Delete(ctx, held); err != nil {
-				t.Fatal(err)
-			}
-			e.sync()
-			e.wantReason(k, metav1.ConditionTrue, ReasonAuthorized)
-			applied(t, e, revision+1)
-			if err := a.endpoint(ctx, e.record(key)); err != nil {
-				t.Fatalf("the endpoint once the conflict is over: %v", err)
-			}
-		})
+		for how, end := range map[string]func(t *testing.T, e *keyEnv){
+			"revoked and enabled again": func(t *testing.T, e *keyEnv) {
+				e.endpoint.Spec.Revision = 3
+				if err := e.c.Update(ctx, e.endpoint); err != nil {
+					t.Fatal(err)
+				}
+				putFence(t, e.c, e.endpoint, 2)
+			},
+			"replaced by one at another hostname": func(t *testing.T, e *keyEnv) {
+				if err := e.c.Delete(ctx, e.endpoint); err != nil {
+					t.Fatal(err)
+				}
+				e.endpoint = scopedEndpoint()
+				e.endpoint.Spec.Hostname = "replacement.example.com"
+				e.create(e.endpoint)
+				putFence(t, e.c, e.endpoint, 0)
+			},
+		} {
+			t.Run(name+", its endpoint "+how, func(t *testing.T) {
+				e, k, revision := written(t)
+				a := &Authority{Client: e.c, Namespace: testNS, Provider: testProvider, Cell: testCell}
+				if err := a.endpoint(ctx, e.record(key)); err != nil {
+					t.Fatalf("the endpoint before that: %v", err)
+				}
+				held := overlap(e)
+				e.create(held)
+				end(t, e)
+				change(e, k)
+				e.sync()
+				e.wantReason(k, metav1.ConditionFalse, ReasonPrefixConflict)
+				applied(t, e, revision)
+				if err := a.endpoint(ctx, e.record(key)); !errors.Is(err, connectip.ErrForbidden) {
+					t.Fatalf("a key in conflict on a grant its endpoint ended: %v, want ErrForbidden", err)
+				}
+				if err := e.c.Delete(ctx, held); err != nil {
+					t.Fatal(err)
+				}
+				e.sync()
+				e.wantReason(k, metav1.ConditionTrue, ReasonAuthorized)
+				applied(t, e, revision+1)
+				if err := a.endpoint(ctx, e.record(key)); err != nil {
+					t.Fatalf("the endpoint once the conflict is over: %v", err)
+				}
+			})
+		}
 	}
+	t.Run("another key with its ranges doesn't take over its record", func(t *testing.T) {
+		e, k, _ := written(t)
+		e.create(workloadPool("pool", e.vpcUID, "fd20:a1b:2c3d:30::/80", "fd20:a1b:2c3d:31::/120"))
+		rival := assign(authorizedKey("rival", "eeeeeeee-0000-4000-8000-000000000005", key), prefix, freePool)
+		e.create(rival)
+		e.update(k, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Enabled = false })
+		e.sync()
+		e.wantReason(k, metav1.ConditionFalse, ReasonDisabled)
+		e.wantReason(rival, metav1.ConditionFalse, ReasonPrefixConflict)
+		if r := e.record(key); r != nil {
+			t.Fatalf("the rival took over the record %+v", r)
+		}
+	})
 	t.Run("pools that cannot be listed", func(t *testing.T) {
 		e, k, revision := written(t)
 		change(e, k)
@@ -304,7 +332,9 @@ func TestLedgerInitOverAWorkloadPool(t *testing.T) {
 	ctx := context.Background()
 	other := workloadPool("other-vpc", "22222222-2222-2222-2222-222222222222", "fd20:a1b:2c3d:32::/80",
 		"fd20:a1b:2c3d:33::/120")
-	for _, pool := range []*galacticv1alpha1.EdgeService{other,
+	stray := workloadPool("stray", ref.UID, "fd20:a1b:2c3d:32::/80", "fd20:a1b:2c3d:33::/120")
+	stray.Namespace = "another-tenant"
+	for _, pool := range []*galacticv1alpha1.EdgeService{other, stray,
 		workloadPool("pool", ref.UID, "fd20:a1b:2c3d:30::/96", "fd20:a1b:2c3d:31::/120")} {
 		if err := l.Client.Create(ctx, pool); err != nil {
 			t.Fatal(err)
@@ -322,7 +352,7 @@ func TestLedgerInitOverAWorkloadPool(t *testing.T) {
 		}
 	}
 	if err := l.Init(ctx, ref, cell2, clear, clearToo); err != nil {
-		t.Fatalf("Init over another VPC's pool: %v", err)
+		t.Fatalf("Init over another VPC's pool and one outside the VPC's namespace: %v", err)
 	}
 }
 

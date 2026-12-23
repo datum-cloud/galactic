@@ -271,6 +271,7 @@ func TestSettingsDontWaitForARefusedPool(t *testing.T) {
 	// the settings of the one that holds it.
 	_, held := f.written()
 	rival := networkWorkloadIdentity("rival")
+	free := rival.Spec.Pool
 	rival.Spec.Pool.Prefix = testConnectors.String()
 	rival.Spec.Configuration = strings.Replace(wiConfiguration, `"revision": 3`, `"revision": 90`, 1)
 	f.create(rival)
@@ -281,6 +282,34 @@ func TestSettingsDontWaitForARefusedPool(t *testing.T) {
 		t.Fatalf("the settings changed from %+v to %+v", held, cm)
 	}
 	f.remove(rival)
+
+	// Nor does one that holds only the pool, or only the settings.
+	refused := f.network.Spec.Pool
+	ask := func(pool galacticv1alpha1.NetworkWorkloadIdentityPool, revision int, reason string) {
+		t.Helper()
+		f.update(f.network, func(w *galacticv1alpha1.NetworkWorkloadIdentity) {
+			w.Spec.Pool = pool
+			w.Spec.Configuration = strings.Replace(wiConfiguration, `"revision": 3`, fmt.Sprintf(`"revision": %d`, revision), 1)
+		})
+		f.sync()
+		f.expectReason(f.network, reason)
+	}
+	for i := range 2 {
+		ask(free, 80+i, ReasonApplied)
+		pool, cm := f.written()
+		other := []client.Object{pool, cm}[i]
+		other.GetAnnotations()[AnnotationWorkloadIdentityOwner] = "another"
+		if err := f.admin.Update(context.Background(), other); err != nil {
+			t.Fatal(err)
+		}
+		ask(refused, 90, ReasonInvalidSpec)
+		if _, cm := f.written(); cm != nil && strings.Contains(cm.Data[tokenauth.ConfigKey], `"revision": 90`) {
+			t.Fatalf("settings written beside a %T of another owner", other)
+		}
+	}
+	ask(free, 82, ReasonApplied)
+	ask(refused, 83, ReasonInvalidSpec)
+	_, held = f.written()
 
 	// Settings being deleted are written once they are gone, not beside a
 	// refused pool.
