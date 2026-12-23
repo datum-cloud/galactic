@@ -45,6 +45,7 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/usidmap"
 	"go.datum.net/galactic/internal/plumbing/nldump"
 	"go.datum.net/galactic/internal/plumbing/radv"
+	"go.datum.net/galactic/internal/tenantsrc"
 )
 
 // ebpfHealthCheckInterval controls how often Run polls attach.Health once the
@@ -538,6 +539,12 @@ type ebpfDatapathState struct {
 	// trafficPolicy owns the node's traffic policy mode and NAT locators. Nil
 	// when the datapath is a test fake.
 	trafficPolicy *trafficPolicyState
+
+	// tenantSrc keeps the tenant source-block check's maps in step with this
+	// node's attachments. Nil when the check is not running.
+	tenantSrc *tenantSrcRunner
+	// tenantSrcSettings is the check's configured mode, read at startup.
+	tenantSrcSettings tenantsrc.Settings
 }
 
 // startEBPFDatapath loads and attaches the eBPF datapath and returns the state
@@ -548,6 +555,12 @@ type ebpfDatapathState struct {
 // only forwarding path, so there is no partial or legacy state to fall back
 // to.
 func startEBPFDatapath(ctx context.Context, m *metrics.Metrics) (ebpfDatapathState, io.Closer, error) {
+	// Read before the datapath loads, so an unknown mode stops the daemon
+	// here and not after the node has started forwarding.
+	tenantSrcSettings, err := loadTenantSrcSettings()
+	if err != nil {
+		return ebpfDatapathState{}, nil, err
+	}
 	egressCfg, err := config.ParseEgressGroupConfig(os.Getenv)
 	if err != nil {
 		return ebpfDatapathState{}, nil, fmt.Errorf("egress shard configuration: %w", err)
@@ -573,7 +586,7 @@ func startEBPFDatapath(ctx context.Context, m *metrics.Metrics) (ebpfDatapathSta
 	slog.Info("eBPF uSID datapath loaded, pinned, and attached", "interfaces", ifaces, "pinDir", attach.PinDir)
 
 	state := ebpfDatapathState{
-		ifaces: ifaces, watcher: watcher,
+		ifaces: ifaces, watcher: watcher, tenantSrcSettings: tenantSrcSettings,
 		egressGroup: newEgressGroup(egressCfg, nil, nil, attach.PinDir),
 	}
 	state.egressGroup.ctl = m.Egress
@@ -1160,6 +1173,9 @@ func NewMetrics() *metrics.Metrics {
 //  9. Keeps the SRv6 ingress source filter's allow-list in step with this
 //     node's routes when it is enabled, reporting on its own
 //     srcFilterHealthServiceName health service.
+//  10. Writes each attachment's owned IPv6 block into the tenant source-block
+//     check and sets its mode, on every attachment interface or
+//     BGPAdvertisement change (see tenantsrc.go).
 func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 	slog.Info("Starting CNI installer run daemon", "grpcHealthPort", grpcHealthPort, "metricsPort", metricsPort)
 
@@ -1184,6 +1200,14 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 
 	// Legacy ingress sidecars can still run on a node using Worker.
 	go runSidecarReturn(ctx, ebpfState)
+
+	// Write each attachment's owned block into the tenant source-block check,
+	// and keep it in step as attachments change. With the mode audit or
+	// enforce, a check that cannot run stops the daemon rather than leave
+	// workloads unchecked.
+	if err := startTenantSrc(ctx, &ebpfState, ebpfState.tenantSrcSettings, m.RegisterTenantSrcStatus); err != nil {
+		return err
+	}
 
 	// Rebuild the attachment rows only CNI ADD otherwise writes, which a map
 	// recreated by this load has lost. Off this goroutine and retried while a
@@ -1331,6 +1355,9 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 			ebpfState.mssClamp.reconcile()
 
 		case <-ebpfGCSweepTicker.C:
+			// Restores the check's rows and mode if a map was recreated empty,
+			// which no event reports.
+			ebpfState.tenantSrc.kick()
 			if ebpfState.objs != nil {
 				if removed, err := attach.SweepAttachmentIdentities(ebpfState.objs.AttachmentIdentityTable); err != nil {
 					slog.Error("GC: failed to sweep attachment identity map", "err", err)

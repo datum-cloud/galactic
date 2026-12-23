@@ -305,6 +305,39 @@ Controls the uSID datapath's SRv6 ingress source filter: a node accepts SRv6 tra
 | `galactic_cni_src_filter_disable_failing` | gauge   | 1 while `off` cannot be written to the map, so an earlier run's mode stays in force            |
 | `galactic_cni_src_filter_configured_mode` | gauge   | Mode the setting names, valid or not: 0 off, 1 audit, 2 enforce, -1 unparsable                 |
 
+## Tenant source-block check
+
+Controls the uSID datapath's check of each workload's own IPv6 source address against the block its attachment owns, so a workload cannot send from another workload's addresses. `galactic-cni run` writes every attachment's block into the datapath and keeps it current. Read only by that container, with no conflist tier. See [the check's design](architecture.md#tenant-source-block-check).
+
+| Variable                           | Values                    | Default | Effect                                                                                                                                       |
+| ---------------------------------- | ------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GALACTIC_CNI_TENANT_SOURCE_CHECK` | `off`, `audit`, `enforce` | `off`   | `off` checks no ordinary attachment. `audit` counts and records a source outside the attachment's block but delivers it. `enforce` drops it. |
+
+- An unknown value stops `galactic-cni run` at startup. An unset or empty value is `off`.
+- With `audit` or `enforce`, a check that cannot run stops `galactic-cni run`: no Kubernetes client, a `BGPAdvertisement` watch that cannot start, or a reconciler that cannot be built. A daemon that carried on would forward every workload unchecked. With `off` these only log, and `galactic_usid_tenant_src_running` reads 0.
+- An attachment that holds a dedicated-egress rule is always checked in `enforce` mode, whatever this says. Until the exit rule API is wired into `galactic-cni`, no attachment holds one. A rule appearing or going must kick a pass, which the shard programming change wires; today an empty rule holder is wired.
+- A rule holder keeps the row it had when its attachment turns not eligible for a moment, as a `BGPAdvertisement` not yet written or two blocks seen at once do. Only the interface going removes the row, since a missing row would deliver the workload's traffic unchecked.
+- The block is the single IPv6 prefix on the attachment's `BGPAdvertisement`. A guest that manages its own addresses is never covered, whatever its advertisement carries. A new, changed or removed block, and a host interface that appears or goes, run one pass within a second, from a watch on advertisements and on attachment interfaces. A changed block overwrites its row, so the attachment is never without one. Rows are written before the mode is set, so a switch to `enforce` finds every row in place.
+- The advertisement watch covers every `BGPAdvertisement` in the namespace, because advertisements carry no node label to select on. A prefix on an advertisement that does not parse is logged once and ignored.
+- The GC tick also runs a pass, to restore rows a recreated map lost. No event reports that, so a map recreated empty has a gap of up to five minutes (`ebpfGCSweepInterval`) before its rows return, except at startup, which runs a pass at once.
+- Only IPv6 packets from `usid_egress` are checked. An attachment the check cannot cover has no row and its traffic is delivered and counted as `bypass_unpopulated`. Those are attachments whose guest manages its own addresses (`self_managed_addresses`), IPv4-only attachments (`no_ipv6_block`) and attachments advertising more than one IPv6 block (`multiple_ipv6_blocks`).
+- Each advertisement carries `galactic.datum.net/source-check-eligible` (`true` or `false`) and, when `false`, `galactic.datum.net/source-check-ineligible-reason`. Whatever programs a dedicated-egress rule for an attachment must refuse it unless the first reads `true`.
+- The advertisement watch, the eligibility annotations and the metrics run in every `galactic-cni` pod, even with the mode `off`. The image needs the `watch` verb on `bgpadvertisements` that the new `galactic-cni` ClusterRole adds, so apply the ClusterRole before the new image.
+- Roll out with `audit` and watch `galactic_usid_tenant_src_packets_total{result="deny_block"}` before switching to `enforce`.
+
+| Metric                                             | Type    | Meaning                                                                                                                |
+| -------------------------------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `galactic_usid_tenant_src_packets_total`           | counter | Decisions by `result`: `checked`, `allowed`, `deny_block`, `dropped`, `bypass_unpopulated`, `exempt_local`             |
+| `galactic_usid_tenant_src_mode`                    | gauge   | Global mode in the datapath: 0 off, 1 audit, 2 enforce                                                                 |
+| `galactic_usid_tenant_src_configured_mode`         | gauge   | Mode `galactic-cni` is configured with, reported even when the check is not running                                    |
+| `galactic_usid_tenant_src_running`                 | gauge   | 1 while the control plane runs, 0 when it is configured but not running (mode `off` only)                              |
+| `galactic_usid_tenant_src_entries`                 | gauge   | Attachments with a block row                                                                                           |
+| `galactic_usid_tenant_src_enforced_entries`        | gauge   | Rows that carry the enforce flag                                                                                       |
+| `galactic_usid_tenant_src_attachment_mode`         | gauge   | Mode applied to one attachment, by `vpc` and `vpc_attachment`: 0, 1 or 2. An attachment the check cannot cover reads 0 |
+| `galactic_usid_tenant_src_ineligible_attachments`  | gauge   | Attachments the check cannot cover, by `reason`: `self_managed_addresses`, `no_ipv6_block`, `multiple_ipv6_blocks`     |
+| `galactic_usid_tenant_src_rule_holders_ineligible` | gauge   | Attachments that hold an exit rule and are not eligible now                                                            |
+| `galactic_usid_tenant_src_denied_sources`          | gauge   | Distinct denied (interface, source) pairs recorded for triage                                                          |
+
 ## `GALACTIC_CNI_EGRESS_SHARD_SIDS`
 
 Comma-separated list of the `galactic-nat` shards' `Status.ShardSID`s this

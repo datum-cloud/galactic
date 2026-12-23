@@ -1,0 +1,481 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package installer
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
+	"golang.org/x/sys/unix"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	"go.datum.net/galactic/internal/config"
+	"go.datum.net/galactic/internal/crdnames"
+	"go.datum.net/galactic/internal/plumbing/ebpf/metrics"
+	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
+	"go.datum.net/galactic/internal/plumbing/ebpf/tenantsrcmap"
+	"go.datum.net/galactic/internal/plumbing/intf"
+	"go.datum.net/galactic/internal/tenantsrc"
+)
+
+const (
+	tsNamespace = "galactic-system"
+	tsNode      = "node-a"
+	tsVPC       = "7vpcA"
+	tsBlockA    = "fd20:0:7:a::/96"
+)
+
+type fakeAdvReader struct {
+	client.Client
+	synced bool
+}
+
+func (f *fakeAdvReader) Synced() bool      { return f.synced }
+func (f *fakeAdvReader) namespace() string { return tsNamespace }
+
+func tsAdvertisement(
+	vpcAttachment string, annotations map[string]string, prefixes ...string,
+) *bgpv1alpha1.BGPAdvertisement {
+	adv := &bgpv1alpha1.BGPAdvertisement{ObjectMeta: metav1.ObjectMeta{
+		Name:        crdnames.BGPAdvertisementName(tsVPC, vpcAttachment, tsNode),
+		Namespace:   tsNamespace,
+		Annotations: annotations,
+	}}
+	for _, p := range prefixes {
+		adv.Spec.Prefixes = append(adv.Spec.Prefixes, bgpv1alpha1.Prefix(p))
+	}
+	return adv
+}
+
+func hostLink(vpcAttachment string, index, master int) netlink.Link {
+	return &netlink.Veth{LinkAttrs: netlink.LinkAttrs{
+		Name: intf.GenerateInterfaceNameHost(tsVPC, vpcAttachment), Index: index, MasterIndex: master,
+	}}
+}
+
+func vrfLink(index int) netlink.Link {
+	return &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "vrf0", Index: index}, Table: 100}
+}
+
+func newAdvReader(t *testing.T, synced bool, objs ...client.Object) *fakeAdvReader {
+	t.Helper()
+	return &fakeAdvReader{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build(), synced: synced}
+}
+
+func TestTenantAttachmentSource(t *testing.T) {
+	reader := newAdvReader(t, true,
+		tsAdvertisement("pl", nil, tsBlockA, "192.0.2.7/32"),
+		tsAdvertisement("tap", map[string]string{crdnames.AnnotationNoAddressing: crdnames.AnnotationNoAddressingValue}),
+		tsAdvertisement("two", nil, tsBlockA, "fd20:0:7:b::/96"),
+		tsAdvertisement("v4", nil, "192.0.2.9/32"),
+	)
+	src := &tenantAttachmentSource{reader: reader, nodeName: tsNode, listLinks: func() ([]netlink.Link, error) {
+		return []netlink.Link{
+			vrfLink(5),
+			hostLink("pl", 10, 5), hostLink("tap", 11, 5), hostLink("two", 12, 5), hostLink("v4", 13, 5),
+			hostLink("na", 14, 5),
+			hostLink("ml", 15, 0),
+			&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "wan0", Index: 2, MasterIndex: 5}},
+		}, nil
+	}}
+	got, err := src.Attachments(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]tenantsrc.Attachment{}
+	for _, a := range got {
+		byName[a.VPCAttachment] = a
+	}
+	if len(byName) != 5 {
+		t.Fatalf("attachments = %+v, want the five enslaved host interfaces", got)
+	}
+	if a := byName["pl"]; a.HostIfindex != 10 || len(a.IPv6Blocks) != 1 ||
+		a.IPv6Blocks[0] != netip.MustParsePrefix(tsBlockA) || a.SelfManaged {
+		t.Errorf("plain = %+v, want one IPv6 block and the IPv4 prefix ignored", a)
+	}
+	if a := byName["tap"]; !a.SelfManaged || len(a.IPv6Blocks) != 0 {
+		t.Errorf("tap = %+v, want a self-managed guest with no block", a)
+	}
+	if a := byName["two"]; len(a.IPv6Blocks) != 2 {
+		t.Errorf("twoblocks = %+v, want both blocks reported", a)
+	}
+	if a := byName["v4"]; len(a.IPv6Blocks) != 0 || a.SelfManaged {
+		t.Errorf("v4only = %+v", a)
+	}
+	if a := byName["na"]; len(a.IPv6Blocks) != 0 || a.SelfManaged {
+		t.Errorf("an attachment whose advertisement is not written yet = %+v, want no block and not self-managed", a)
+	}
+}
+
+func TestTenantAttachmentSourceWarnsOnceAboutAnUnparsablePrefix(t *testing.T) {
+	reader := newAdvReader(t, true, tsAdvertisement("pl", nil, tsBlockA, "not-a-prefix"))
+	src := &tenantAttachmentSource{reader: reader, nodeName: tsNode, listLinks: func() ([]netlink.Link, error) {
+		return []netlink.Link{vrfLink(5), hostLink("pl", 10, 5)}, nil
+	}}
+	for range 3 {
+		got, err := src.Attachments(context.Background())
+		if err != nil || len(got) != 1 || len(got[0].IPv6Blocks) != 1 {
+			t.Fatalf("Attachments = %+v, %v; want the readable block kept", got, err)
+		}
+	}
+	if len(src.warned) != 1 {
+		t.Errorf("warned = %v, want the one bad prefix remembered once", src.warned)
+	}
+}
+
+func TestTenantAttachmentSourceWaitsForTheCache(t *testing.T) {
+	src := &tenantAttachmentSource{reader: newAdvReader(t, false), nodeName: tsNode,
+		listLinks: func() ([]netlink.Link, error) { t.Error("listed links before the cache synced"); return nil, nil }}
+	if _, err := src.Attachments(context.Background()); err == nil {
+		t.Fatal("Attachments succeeded before the cache synced, which would read every block as missing")
+	}
+}
+
+func TestAdvertisementPublisherMarksEligibility(t *testing.T) {
+	reader := newAdvReader(t, true,
+		tsAdvertisement("ok", nil, tsBlockA),
+		tsAdvertisement("tap", map[string]string{crdnames.AnnotationNoAddressing: crdnames.AnnotationNoAddressingValue}),
+		tsAdvertisement("was-ineligible", map[string]string{
+			crdnames.AnnotationSourceCheckEligible: "false", crdnames.AnnotationSourceCheckReason: "no_ipv6_block",
+		}, tsBlockA),
+	)
+	pub := &advertisementPublisher{reader: reader, writer: reader.Client, nodeName: tsNode}
+	statuses := []tenantsrc.AttachmentStatus{
+		{VPC: tsVPC, VPCAttachment: "ok", Eligibility: tenantsrc.Eligibility{Eligible: true}},
+		{VPC: tsVPC, VPCAttachment: "tap", Eligibility: tenantsrc.Eligibility{Reason: tenantsrc.ReasonSelfManagedAddresses}},
+		{VPC: tsVPC, VPCAttachment: "was-ineligible", Eligibility: tenantsrc.Eligibility{Eligible: true}},
+		{VPC: tsVPC, VPCAttachment: "gone", Eligibility: tenantsrc.Eligibility{Eligible: true}},
+	}
+	if err := pub.Publish(context.Background(), statuses); err != nil {
+		t.Fatal(err)
+	}
+
+	read := func(name string) map[string]string {
+		var adv bgpv1alpha1.BGPAdvertisement
+		key := types.NamespacedName{Namespace: tsNamespace, Name: crdnames.BGPAdvertisementName(tsVPC, name, tsNode)}
+		if err := reader.Get(context.Background(), key, &adv); err != nil {
+			t.Fatal(err)
+		}
+		return adv.Annotations
+	}
+	a := read("ok")
+	if a[crdnames.AnnotationSourceCheckEligible] != "true" || a[crdnames.AnnotationSourceCheckReason] != "" {
+		t.Errorf("ok annotations = %v", a)
+	}
+	a = read("tap")
+	if a[crdnames.AnnotationSourceCheckEligible] != "false" ||
+		a[crdnames.AnnotationSourceCheckReason] != "self_managed_addresses" ||
+		a[crdnames.AnnotationNoAddressing] != crdnames.AnnotationNoAddressingValue {
+		t.Errorf("tap annotations = %v, want ineligible with its reason and the existing annotation kept", a)
+	}
+	if a := read("was-ineligible"); a[crdnames.AnnotationSourceCheckEligible] != "true" {
+		t.Errorf("was-ineligible annotations = %v, want eligible", a)
+	} else if _, ok := a[crdnames.AnnotationSourceCheckReason]; ok {
+		t.Errorf("was-ineligible kept its stale reason: %v", a)
+	}
+}
+
+type countingWriter struct {
+	client.Client
+	patches atomic.Int32
+}
+
+func (c *countingWriter) Patch(
+	ctx context.Context, obj client.Object, p client.Patch, opts ...client.PatchOption,
+) error {
+	c.patches.Add(1)
+	return c.Client.Patch(ctx, obj, p, opts...)
+}
+
+func TestAdvertisementPublisherWritesOnlyChanges(t *testing.T) {
+	reader := newAdvReader(t, true, tsAdvertisement("ok", nil, tsBlockA))
+	w := &countingWriter{Client: reader.Client}
+	pub := &advertisementPublisher{reader: reader, writer: w, nodeName: tsNode}
+	st := []tenantsrc.AttachmentStatus{
+		{VPC: tsVPC, VPCAttachment: "ok", Eligibility: tenantsrc.Eligibility{Eligible: true}},
+	}
+	for range 3 {
+		if err := pub.Publish(context.Background(), st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := w.patches.Load(); n != 1 {
+		t.Errorf("patches = %d, want 1: an unchanged status must not write again, or each write's event would loop", n)
+	}
+}
+
+func TestLoadTenantSrcSettingsRefusesAnUnknownMode(t *testing.T) {
+	t.Setenv(config.EnvCNITenantSourceCheck, "enforcing")
+	if _, err := loadTenantSrcSettings(); err == nil {
+		t.Fatal("an unknown mode was accepted")
+	}
+	t.Setenv(config.EnvCNITenantSourceCheck, "")
+	if s, err := loadTenantSrcSettings(); err != nil || s.Mode != tenantsrcmap.ModeOff {
+		t.Errorf("unset setting = %+v, %v; want mode off", s, err)
+	}
+	t.Setenv(config.EnvCNITenantSourceCheck, "audit")
+	if s, err := loadTenantSrcSettings(); err != nil || s.Mode != tenantsrcmap.ModeAudit {
+		t.Errorf("audit = %+v, %v", s, err)
+	}
+}
+
+func linkUp(msgType uint16, index int32, name string, master int) netlink.LinkUpdate {
+	return netlink.LinkUpdate{
+		IfInfomsg: nl.IfInfomsg{IfInfomsg: unix.IfInfomsg{Index: index}},
+		Header:    unix.NlMsghdr{Type: msgType},
+		Link:      &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: name, Index: int(index), MasterIndex: master}},
+	}
+}
+
+func TestTenantSrcLinkChanged(t *testing.T) {
+	host := intf.GenerateInterfaceNameHost(tsVPC, "a1")
+	masters := map[int32]int{}
+	steps := []struct {
+		name   string
+		update netlink.LinkUpdate
+		want   bool
+	}{
+		{"new attachment interface", linkUp(unix.RTM_NEWLINK, 7, host, 0), true},
+		{"attribute change only", linkUp(unix.RTM_NEWLINK, 7, host, 0), false},
+		{"enslaved to the VRF", linkUp(unix.RTM_NEWLINK, 7, host, 5), true},
+		{"attribute change again", linkUp(unix.RTM_NEWLINK, 7, host, 5), false},
+		{"unrelated interface", linkUp(unix.RTM_NEWLINK, 8, "wan0", 0), false},
+		{"unrelated interface removed", linkUp(unix.RTM_DELLINK, 8, "wan0", 0), false},
+		{"attachment interface removed", linkUp(unix.RTM_DELLINK, 7, host, 5), true},
+		{"removal seen twice", linkUp(unix.RTM_DELLINK, 7, host, 5), false},
+		{"update without a link", netlink.LinkUpdate{}, false},
+	}
+	for _, s := range steps {
+		if got := tenantSrcLinkChanged(masters, s.update); got != s.want {
+			t.Errorf("%s: changed = %v, want %v", s.name, got, s.want)
+		}
+	}
+}
+
+func TestWatchTenantSrcLinksKicksOnAttachmentLinks(t *testing.T) {
+	updates := make(chan netlink.LinkUpdate, 4)
+	orig := tenantSrcLinkSubscribe
+	t.Cleanup(func() { tenantSrcLinkSubscribe = orig })
+	tenantSrcLinkSubscribe = func(
+		ch chan<- netlink.LinkUpdate, done <-chan struct{}, _ netlink.LinkSubscribeOptions,
+	) error {
+		go func() {
+			for {
+				select {
+				case u := <-updates:
+					ch <- u
+				case <-done:
+					return
+				}
+			}
+		}()
+		return nil
+	}
+
+	kicks := make(chan struct{}, 4)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go watchTenantSrcLinksOnce(ctx, func() { kicks <- struct{}{} }) //nolint:errcheck // a test
+
+	updates <- linkUp(unix.RTM_NEWLINK, 8, "wan0", 0)
+	select {
+	case <-kicks:
+		t.Fatal("an unrelated interface kicked a pass")
+	case <-time.After(50 * time.Millisecond):
+	}
+	updates <- linkUp(unix.RTM_NEWLINK, 7, intf.GenerateInterfaceNameHost(tsVPC, "a1"), 5)
+	select {
+	case <-kicks:
+	case <-time.After(2 * time.Second):
+		t.Fatal("an attachment interface did not kick a pass")
+	}
+}
+
+type countingRecSource struct {
+	mu    sync.Mutex
+	calls int
+	fail  int
+}
+
+func (c *countingRecSource) Attachments(context.Context) ([]tenantsrc.Attachment, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls++
+	if c.calls <= c.fail {
+		return nil, errors.New("not ready")
+	}
+	return nil, nil
+}
+
+func (c *countingRecSource) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
+}
+
+func newTestRunner(t *testing.T, src tenantsrc.Source) *tenantSrcRunner {
+	t.Helper()
+	filter, _ := tenantsrcmap.NewFake()
+	rec, err := tenantsrc.New(tenantsrc.Options{Table: filter, Source: src})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newTenantSrcRunner()
+	r.rec = rec
+	return r
+}
+
+func setTenantSrcPacing(t *testing.T, debounce, retryInitial, retryMax time.Duration) {
+	t.Helper()
+	d, i, m := tenantSrcDebounce, tenantSrcRetryInitial, tenantSrcRetryMax
+	t.Cleanup(func() { tenantSrcDebounce, tenantSrcRetryInitial, tenantSrcRetryMax = d, i, m })
+	tenantSrcDebounce, tenantSrcRetryInitial, tenantSrcRetryMax = debounce, retryInitial, retryMax
+}
+
+// waitStable waits until src.count has not changed for quiet, and returns it.
+func waitStable(t *testing.T, src *countingRecSource, quiet time.Duration) int {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	last, since := src.count(), time.Now()
+	for time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		if n := src.count(); n != last {
+			last, since = n, time.Now()
+		} else if time.Since(since) >= quiet {
+			return n
+		}
+	}
+	t.Fatal("pass count never settled")
+	return 0
+}
+
+func TestTenantSrcRunnerCoalescesABurstIntoOnePass(t *testing.T) {
+	// The debounce far outlasts the burst, even on a loaded runner.
+	setTenantSrcPacing(t, 500*time.Millisecond, time.Second, time.Second)
+	src := &countingRecSource{}
+	r := newTestRunner(t, src)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.run(ctx)
+
+	for range 20 {
+		r.kick()
+	}
+	if n := waitStable(t, src, 900*time.Millisecond); n != 1 {
+		t.Errorf("passes after a burst of 20 events = %d, want 1", n)
+	}
+	r.kick()
+	if n := waitStable(t, src, 900*time.Millisecond); n != 2 {
+		t.Errorf("passes after a later event = %d, want 2", n)
+	}
+}
+
+func TestTenantSrcRunnerRetriesAFailedPass(t *testing.T) {
+	setTenantSrcPacing(t, 10*time.Millisecond, 10*time.Millisecond, 40*time.Millisecond)
+	src := &countingRecSource{fail: 2}
+	r := newTestRunner(t, src)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.run(ctx)
+
+	r.kick()
+	// Two failures are retried without a new event, and the retries stop once
+	// a pass succeeds: the count settles instead of growing.
+	n := waitStable(t, src, 500*time.Millisecond)
+	if n < 3 {
+		t.Fatalf("passes = %d, want at least 3: two failures, then a success", n)
+	}
+	if n > 6 {
+		t.Errorf("passes = %d after recovery, want the retries to stop soon after the first success", n)
+	}
+}
+
+func TestTenantSrcRunnerNilKickIsSafe(t *testing.T) {
+	var r *tenantSrcRunner
+	r.kick()
+}
+
+type statusRecorder struct{ got []metrics.TenantSrcStatus }
+
+func (r *statusRecorder) register(s metrics.TenantSrcStatus) { r.got = append(r.got, s) }
+
+func tenantSrcStateWithDatapath(k8s client.Client) *ebpfDatapathState {
+	return &ebpfDatapathState{objs: &prog.UsidObjects{}, k8sClient: k8s, namespace: tsNamespace, nodeName: tsNode}
+}
+
+func TestStartTenantSrcFailsClosedWhenItCannotRun(t *testing.T) {
+	failingWatch := func(context.Context, string, func()) (advertisementReader, error) {
+		return nil, errors.New("no rest config")
+	}
+	orig := startAdvertisementWatchFn
+	t.Cleanup(func() { startAdvertisementWatchFn = orig })
+	startAdvertisementWatchFn = failingWatch
+
+	withClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+	for _, mode := range []tenantsrcmap.Mode{tenantsrcmap.ModeAudit, tenantsrcmap.ModeEnforce} {
+		settings := tenantsrc.Settings{Mode: mode}
+
+		rec := &statusRecorder{}
+		err := startTenantSrc(context.Background(), tenantSrcStateWithDatapath(nil), settings, rec.register)
+		if err == nil {
+			t.Errorf("mode %s: no Kubernetes client was accepted, which would forward every workload unchecked", mode)
+		}
+		if len(rec.got) != 0 {
+			t.Errorf("mode %s: registered a status for a daemon that is stopping", mode)
+		}
+
+		err = startTenantSrc(context.Background(), tenantSrcStateWithDatapath(withClient), settings, rec.register)
+		if err == nil {
+			t.Errorf("mode %s: a watch that could not start was accepted", mode)
+		}
+	}
+}
+
+func TestStartTenantSrcWithModeOffOnlyLogsAndReportsNotRunning(t *testing.T) {
+	orig := startAdvertisementWatchFn
+	t.Cleanup(func() { startAdvertisementWatchFn = orig })
+	startAdvertisementWatchFn = func(context.Context, string, func()) (advertisementReader, error) {
+		return nil, errors.New("no rest config")
+	}
+	settings := tenantsrc.Settings{Mode: tenantsrcmap.ModeOff}
+	withClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+	for name, k8s := range map[string]client.Client{"no client": nil, "watch fails": withClient} {
+		rec := &statusRecorder{}
+		st := tenantSrcStateWithDatapath(k8s)
+		if err := startTenantSrc(context.Background(), st, settings, rec.register); err != nil {
+			t.Errorf("%s: mode off must not stop the daemon: %v", name, err)
+		}
+		if st.tenantSrc != nil {
+			t.Errorf("%s: a runner was set for a check that is not running", name)
+		}
+		if len(rec.got) != 1 {
+			t.Fatalf("%s: registered %d statuses, want 1 so the mode is still reported", name, len(rec.got))
+		}
+		if snap := rec.got[0].Snapshot(); snap.Running || snap.Mode != tenantsrcmap.ModeOff {
+			t.Errorf("%s: snapshot = %+v, want configured and not running", name, snap)
+		}
+	}
+}
+
+func TestStartTenantSrcWithoutADatapathDoesNothing(t *testing.T) {
+	rec := &statusRecorder{}
+	enforce := tenantsrc.Settings{Mode: tenantsrcmap.ModeEnforce}
+	err := startTenantSrc(context.Background(), &ebpfDatapathState{}, enforce, rec.register)
+	if err != nil || len(rec.got) != 0 {
+		t.Errorf("a test fake with no datapath: err = %v, registered %d", err, len(rec.got))
+	}
+}

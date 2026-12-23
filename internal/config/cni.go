@@ -76,6 +76,14 @@ const (
 	// galactic-cni run.
 	EnvCNISRv6SourceFilter = "GALACTIC_CNI_SRV6_SOURCE_FILTER"
 
+	// EnvCNITenantSourceCheck sets the uSID datapath's tenant source-block check
+	// mode: off (the default), audit or enforce. The check compares the IPv6
+	// source of a workload's packets with the block its attachment owns. An
+	// attachment that holds a dedicated-egress rule is checked in enforce mode
+	// whatever this says. An unknown value stops galactic-cni run at startup.
+	// Read only by galactic-cni run.
+	EnvCNITenantSourceCheck = "GALACTIC_CNI_TENANT_SOURCE_CHECK"
+
 	// EnvCNISRv6DomainPrefixes is a comma-separated list of the IPv6 prefixes
 	// the fabric's locators are allocated from. Only routes inside them become
 	// allowed sources. Required unless the source filter is off.
