@@ -191,6 +191,13 @@ type AuthorizedKeyController struct {
 	// waiting is set by a sync that left a key waiting on an object no watch
 	// reports, which Run retries after a backoff.
 	waiting bool
+	// overlapped is set by a sync that refused a key ranges a workload
+	// identity pool holds. No watch reports the pools, so Run syncs again
+	// every poolResync until it is cleared.
+	overlapped bool
+	// poolResync is that wait; zero means DefaultWorkloadIdentityResync. An
+	// overlap can last until an operator acts, so it is far longer than Retry.
+	poolResync time.Duration
 	// outside holds, by key UID, the route error last logged for each key,
 	// so a key is logged when its routes change rather than on every sync.
 	outside map[string]string
@@ -234,6 +241,8 @@ type keyOutcome struct {
 	reason, detail string
 	prefix         netip.Prefix
 	err            error
+	// pool is set when a workload identity pool holds the key's ranges.
+	pool bool
 	// failed is set for a failure the sync retries but reports: only the
 	// Ready condition changes, and the rest of the status still describes
 	// the generation last authorized or refused.
@@ -311,12 +320,18 @@ var errWatchDown = errors.New("a watch of the authorized key controller is not e
 // keys name reports a change. It syncs again after a sync that failed has
 // waited out its backoff, and, while any watch is down, after every backoff,
 // since a down watch reports nothing: each sync reads everything, so a change
-// made while the watch was down is found by the next one. It does not poll
-// otherwise. Client must be able to watch.
+// made while the watch was down is found by the next one. While a workload
+// identity pool holds the ranges of a key, it syncs every
+// DefaultWorkloadIdentityResync. It does not poll otherwise. Client must be
+// able to watch.
 func (c *AuthorizedKeyController) Run(ctx context.Context) {
 	watcher, ok := c.Client.(client.WithWatch)
 	if !ok {
 		panic("authority: AuthorizedKeyController.Client cannot watch")
+	}
+	poolResync := c.poolResync
+	if poolResync <= 0 {
+		poolResync = DefaultWorkloadIdentityResync
 	}
 	c.tenantsMu.Lock()
 	c.runCtx, c.wakeup, c.tenants = ctx, wake.NewTrigger(), map[string]*tenantWatch{}
@@ -332,7 +347,15 @@ func (c *AuthorizedKeyController) Run(ctx context.Context) {
 	)
 	c.static.Changed = c.wakeup.Fire
 	c.static.Start(ctx)
-	(&wake.Loop{Trigger: c.wakeup, Backoff: c.Retry, Pass: func(ctx context.Context) error {
+	var last time.Time
+	deadline := func() time.Time {
+		if !c.overlapped {
+			return time.Time{}
+		}
+		return last.Add(poolResync)
+	}
+	(&wake.Loop{Trigger: c.wakeup, Backoff: c.Retry, Deadline: deadline, Pass: func(ctx context.Context) error {
+		last = time.Now()
 		ctx, cancel := context.WithTimeout(ctx, syncTimeout)
 		defer cancel()
 		// A kind whose CRD was missing at start is watched once it exists.
@@ -485,6 +508,7 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 	held.ledgers, held.unread, held.err = c.vpcLedgers(ctx)
 	if held.err == nil {
 		ledgerFillRatio.WithLabelValues(c.Cell).Set(fullest(held.ledgers, c.Cell))
+		held.pools, held.err = workloadPools(ctx, c.Client)
 	}
 	// A record's owner is reconciled before any other resource naming the
 	// same key, endpoint and VPC, so the others see whether the owner kept it: a
@@ -507,13 +531,14 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 	failing := map[types.UID]time.Time{}
 	defer func() { c.failing = failing }()
 	var errs []error
-	pending := false
+	pending, overlapped := false, false
 	for i := range keys.Items {
 		key := &keys.Items[i]
 		out := c.reconcile(ctx, key, records, stored, keep, held)
 		// A key refused for its ledger waits on an object no watch reports,
 		// so the sync is retried after a backoff. Its VPC is watched.
 		pending = pending || out.reason == ReasonAllocationFailed && !out.ready
+		overlapped = overlapped || out.pool
 		for _, name := range out.keep {
 			keep[name] = true
 		}
@@ -539,7 +564,7 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 		c.log().Info("authorized key grant removed", "record", name, "publicKey", records[name].PublicKey,
 			"vpc", records[name].VPC.Selector())
 	}
-	c.waiting = pending
+	c.waiting, c.overlapped = pending, overlapped
 	c.complete = ctx.Err() == nil && !c.incomplete
 	return errors.Join(errs...)
 }
@@ -736,8 +761,14 @@ func (c *AuthorizedKeyController) ranges(ctx context.Context, key *galacticv1alp
 	if held.err != nil {
 		return netip.Prefix{}, transient(held.err)
 	}
-	if holder := held.holder(r, name, records); holder != "" {
+	holder, pool := held.holder(r, name, records), false
+	if holder == "" {
+		holder = held.pool(r)
+		pool = holder != ""
+	}
+	if holder != "" {
 		out := refused(ReasonPrefixConflict, "the assigned ranges overlap those of "+holder)
+		out.pool = pool
 		if existing != nil && existing.Owner == string(key.UID) && !moved {
 			// The record held the ranges first; it stays.
 			out.keep = []string{name}
@@ -971,13 +1002,15 @@ func sameAssignment(a, b *Assignment) bool {
 
 // heldRanges is what one Sync knows to hold ranges besides the records it
 // reconciles: the ledgers of the namespace, the key-bound records of other
-// cells, and the UIDs of the keys that are present and enabled. unread names
-// the ledger ConfigMaps that do not decode, whose ranges are unknown, and err
-// is set when the ledgers could not be listed at all.
+// cells, the workload identity pools, which only AuthorizedKeyController sets,
+// and the UIDs of the keys that are present and enabled. unread names the
+// ledger ConfigMaps that do not decode, whose ranges are unknown, and err is
+// set when the ledgers or the pools could not be listed at all.
 type heldRanges struct {
 	ledgers []Ledger
 	unread  []string
 	foreign []*Record
+	pools   []galacticv1alpha1.EdgeService
 	live    map[string]bool
 	err     error
 }
@@ -1037,7 +1070,9 @@ func (h *heldRanges) holder(r *Record, name string, records map[string]*Record) 
 		return o != nil && (o.Prefix.Overlaps(r.Assigned.Prefix) || o.Prefix.Overlaps(r.Assigned.Pool) ||
 			o.Pool.Overlaps(r.Assigned.Prefix) || o.Pool.Overlaps(r.Assigned.Pool))
 	}
-	for other, o := range records {
+	// In order, so that of several holders every sync names the same one.
+	for _, other := range slices.Sorted(maps.Keys(records)) {
+		o := records[other]
 		if other != name && o.VPC.UID == r.VPC.UID && h.live[o.Owner] && overlaps(o.Assigned) {
 			return "the key " + o.PublicKey + " holds on " + o.EndpointHostname
 		}
@@ -1055,6 +1090,19 @@ func (h *heldRanges) holder(r *Record, name string, records map[string]*Record) 
 	for _, l := range h.ledgers {
 		if l.VPC.UID == r.VPC.UID && overlaps(&Assignment{Prefix: l.Connectors, Pool: l.Pools}) {
 			return "the VPC's allocation ledger in cell " + l.Cell
+		}
+	}
+	return ""
+}
+
+// pool names the workload identity pool of r's VPC that carries a range
+// overlapping r's assigned ranges, or returns "" when none does. It counts the
+// pools an operator applied as well as those the authority wrote.
+func (h *heldRanges) pool(r *Record) string {
+	for i := range h.pools {
+		if h.pools[i].Namespace == r.VPC.Namespace && h.pools[i].Spec.VPCRef.UID == r.VPC.UID &&
+			carries(&h.pools[i], r.Assigned.Prefix, r.Assigned.Pool) {
+			return "the workload identity pool of VPC " + r.VPC.Selector()
 		}
 	}
 	return ""
