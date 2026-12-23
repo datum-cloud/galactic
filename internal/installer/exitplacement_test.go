@@ -56,6 +56,7 @@ const (
 func exitShard(name, sid string) bgpv1alpha1.EgressShard {
 	s := bgpv1alpha1.EgressShard{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace}}
 	s.Status.ShardSID = sid
+	s.Status.ShardAddressIPv6 = "2001:db8:ffff::1"
 	for _, t := range []string{bgpv1alpha1.ConditionTypeProgrammed, bgpv1alpha1.ConditionTypeReady} {
 		s.Status.Conditions = append(s.Status.Conditions, metav1.Condition{Type: t, Status: metav1.ConditionTrue})
 	}
@@ -86,10 +87,17 @@ type exitHarness struct {
 	down   map[string]bool
 }
 
+// newExitHarness builds a placement for a node that routes only NAT66.
 func newExitHarness(t *testing.T, snap exitSnapshot) *exitHarness {
 	t.Helper()
+	return newExitHarnessFor(t, snap, egressroutemap.NAT66Class)
+}
+
+// newExitHarnessFor builds a placement for a node that routes classes.
+func newExitHarnessFor(t *testing.T, snap exitSnapshot, classes ...egressroutemap.TranslationClass) *exitHarness {
+	t.Helper()
 	h := &exitHarness{inputs: &fakeExitInputs{snap: snap}, table: &fakeExitTable{}, down: map[string]bool{}}
-	p, err := newExitPlacement(exitTestNode, t.TempDir(), h.inputs, exitplacement.DefaultDrainLimit, nil)
+	p, err := newExitPlacement(exitTestNode, t.TempDir(), classes, h.inputs, exitplacement.DefaultDrainLimit, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

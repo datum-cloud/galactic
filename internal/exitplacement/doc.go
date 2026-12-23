@@ -35,9 +35,15 @@
 //     node ranks. Two different shard sets give different orders.
 //   - Candidates. The node ranks every EgressShard in galactic-cni's namespace
 //     that has a status.shardSID, is Programmed and Ready, and is not being
-//     deleted. An EgressShard that fails any of these is dropped before
-//     ranking, not ranked and skipped, so it does not shift the order. The
-//     node does not check whether a shard translates both address families.
+//     deleted, and serves every translation class the node routes: it
+//     translates NAT66, and each NAT64 prefix the node is configured with, and
+//     none of those NAT64 classes holds it back as a standby (spec.nat64Standby).
+//     A dedicated row replaces the group for all of the workload's flows,
+//     NAT64 and shared-address ones included, so a shard ordinary placement
+//     would not use for one of those classes must not take the workload. An
+//     EgressShard that fails any of these is dropped before ranking, not
+//     ranked and skipped, so it does not shift the order. A node that routes
+//     no NAT64 class ignores the NAT64 side and the standby flag.
 //   - Usable. Within the ranking the node picks the first shard that is Alive
 //     and not Draining. Alive means this node resolved the shard's SID to an
 //     uplink neighbor. A draining shard is also kept as the active shard for a
@@ -57,6 +63,18 @@
 //     so replies to them may not return. The node logs the state change at
 //     warning level and counts it; the shard programming task surfaces it in
 //     the rule's status.
+//   - A shard that is not advertising. A flow that selects a dedicated address
+//     must be dropped on a shard that is not advertising that address, never
+//     sent from the shared address. The advertisement and the datapath that
+//     consume this package have to keep that rule: it is what stops a flow
+//     from leaving with a source its replies cannot return to.
+//   - Failback (current behavior). The ranking is stateless. When a shard that
+//     ranks first recovers, the workloads that moved off it return to it at the
+//     next pass, with no hold, so their sessions reset a second time. A next
+//     hop that flaps repeats this on every flap. There is no hold before
+//     failback. The one hold the Placer has is for a draining shard, and it is
+//     kept in memory, so a galactic-cni restart during a drain moves the
+//     workload at once instead of after the drain limit.
 //   - Datapath key. The row is keyed by the workload's VRF routing table and
 //     its current private block, never by the block alone, so two VPCs that
 //     choose the same range keep separate rows.

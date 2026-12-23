@@ -375,7 +375,12 @@ advertises it, so every flow of the workload goes to one shard.
   attachment name. The ranking depends only on those names, so anything that
   ranks the same set of shards gets the same order. The node ranks every
   `EgressShard` in its namespace that has a `status.shardSID`, is `Programmed`
-  and `Ready`, and is not being deleted; a shard failing any of these is dropped
+  and `Ready`, is not being deleted, and serves every translation class the
+  node routes: NAT66, and each configured NAT64 prefix, with none of those
+  NAT64 classes holding it back as a standby. A dedicated row replaces the group
+  for all of the workload's flows, NAT64 and shared-address ones included, so a
+  shard that cannot translate one class, or that ordinary placement holds back,
+  would break it for the workload. A shard failing any of these is dropped
   before ranking and does not shift the order. The node then picks the first
   shard in the order that it can reach and that is not draining. The next one
   is the standby. Different workloads rank differently, so they spread. The
@@ -388,6 +393,13 @@ advertises it, so every flow of the workload goes to one shard.
   drain was first seen is held in memory: a `galactic-cni` restart during a
   drain starts the limit again, and the rows already written survive, so no
   flow moves because of the restart. This is accepted.
+- **Failback is immediate.** When a shard that ranks first recovers, the
+  workloads that moved off it return to it at the next pass, with no hold, so
+  their sessions reset a second time. A flapping next hop repeats this on every
+  flap.
+- **A flow whose address is not advertised is dropped.** A flow that selects a
+  dedicated address is dropped on a shard that is not advertising it, never
+  sent from the shared address. The advertisement has to keep this.
 - **A missing attachment is held.** A replaced workload's attachment can
   vanish and be recreated under the same name. The previous placement is kept
   for one minute so the flows do not flap to ordinary placement and back.

@@ -1,0 +1,450 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package installer
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	"go.datum.net/galactic/internal/config"
+	"go.datum.net/galactic/internal/exitplacement"
+	"go.datum.net/galactic/internal/hostconf"
+	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
+	"go.datum.net/galactic/internal/plumbing/ebpf/egressroutemap"
+	"go.datum.net/galactic/internal/plumbing/ebpf/metrics"
+)
+
+// exitCaseControl names the subtest that breaks nothing.
+const exitCaseControl = "control"
+
+var exitTestNAT64 = netip.MustParsePrefix("2001:db8:64::/96")
+
+// nat64Shards are three shards that translate NAT66 and exitTestNAT64.
+func nat64Shards() []bgpv1alpha1.EgressShard {
+	shards := threeShards()
+	for i := range shards {
+		shards[i].Status.ShardAddressIPv4 = "192.0.2.1"
+		shards[i].Status.NAT64Prefix = exitTestNAT64.String()
+	}
+	return shards
+}
+
+// firstRanked is the name of the shard the placer ranks first for the test
+// workload, and the index of that shard in shards.
+func firstRanked(shards []bgpv1alpha1.EgressShard) (string, int) {
+	var ranked []exitplacement.Shard
+	for _, s := range shards {
+		ranked = append(ranked, exitplacement.Shard{Name: s.Name})
+	}
+	w := exitplacement.Workload{Namespace: exitTestProject, Attachment: "nic-1"}
+	first := exitplacement.Rank(w, ranked)[0].Name
+	for i := range shards {
+		if shards[i].Name == first {
+			return first, i
+		}
+	}
+	return "", -1
+}
+
+func exitSnap(shards []bgpv1alpha1.EgressShard) exitSnapshot {
+	return exitSnapshot{
+		Synced:      true,
+		Rules:       []bgpv1alpha1.EgressExitRule{exitRule()},
+		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment("nic-1", exitTestNode, "fd00:aaaa::/80")},
+		Shards:      shards,
+	}
+}
+
+// placedSID returns the SID of the one row the test workload holds, or "" with
+// no row.
+func placedSID(t *testing.T, h *exitHarness) string {
+	t.Helper()
+	switch len(h.table.desired) {
+	case 0:
+		return ""
+	case 1:
+		for _, r := range h.table.desired {
+			return net.IP(r.SID.AsSlice()).String()
+		}
+	}
+	t.Fatalf("rows = %v, want at most one", h.table.desired)
+	return ""
+}
+
+func sidString(s string) string { return net.ParseIP(s).String() }
+
+// TestExitPlacementRanksOnlyShardsThatServeEveryRoutedClass covers a ruled
+// workload's NAT64 flows: a dedicated row replaces the group for all of its
+// flows, so a shard ordinary placement would not use for the NAT64 class must
+// not be ranked, however it ranks by name.
+func TestExitPlacementRanksOnlyShardsThatServeEveryRoutedClass(t *testing.T) {
+	classes := []egressroutemap.TranslationClass{egressroutemap.NAT66Class, egressroutemap.NAT64Class(exitTestNAT64)}
+	for _, tc := range []struct {
+		name   string
+		break_ func(*bgpv1alpha1.EgressShard)
+	}{
+		{exitCaseControl, func(*bgpv1alpha1.EgressShard) {}},
+		{"NAT66 only", func(s *bgpv1alpha1.EgressShard) { s.Status.ShardAddressIPv4 = "" }},
+		{"other NAT64 prefix", func(s *bgpv1alpha1.EgressShard) { s.Status.NAT64Prefix = "2001:db8:99::/96" }},
+		{"well-known prefix only", func(s *bgpv1alpha1.EgressShard) {
+			s.Status.NAT64Prefix, s.Status.TranslatesWellKnownPrefix = "", true
+		}},
+		{"NAT64 standby", func(s *bgpv1alpha1.EgressShard) { s.Spec.NAT64Standby = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shards := nat64Shards()
+			_, idx := firstRanked(shards)
+			first := shards[idx]
+			tc.break_(&shards[idx])
+			h := newExitHarnessFor(t, exitSnap(shards), classes...)
+			if _, err := h.p.sweep(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			got := placedSID(t, h)
+			if tc.name == exitCaseControl {
+				if got != sidString(first.Status.ShardSID) || len(h.table.sids) != 3 {
+					t.Fatalf("placed on %q with locators %v, want the first-ranked shard of three", got, h.table.sids)
+				}
+				return
+			}
+			if got == "" || got == sidString(first.Status.ShardSID) {
+				t.Fatalf("placed on %q: the first-ranked shard cannot serve every class", got)
+			}
+			if len(h.table.sids) != 2 {
+				t.Fatalf("locators %v, want only the two shards that serve every class", h.table.sids)
+			}
+		})
+	}
+}
+
+func TestExitPlacementReportsAGapWhenNoShardServesEveryClass(t *testing.T) {
+	shards := threeShards() // NAT66 only
+	h := newExitHarnessFor(t, exitSnap(shards), egressroutemap.NAT66Class, egressroutemap.NAT64Class(exitTestNAT64))
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.table.desired) != 0 || len(h.table.sids) != 0 {
+		t.Fatalf("rows %v locators %v, want none so flows keep ordinary placement", h.table.desired, h.table.sids)
+	}
+	w := exitplacement.Workload{Namespace: exitTestProject, Attachment: "nic-1"}
+	if h.p.last[w] != exitplacement.StateGap {
+		t.Fatalf("state = %q, want the gap reported", h.p.last[w])
+	}
+}
+
+// A node that routes no NAT64 class has no use for a shard's NAT64 side.
+func TestExitPlacementNeedsOnlyNAT66WhereNoNAT64ClassIsRouted(t *testing.T) {
+	shards := threeShards()
+	_, idx := firstRanked(shards)
+	shards[idx].Spec.NAT64Standby = true
+	h := newExitHarness(t, exitSnap(shards))
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := placedSID(t, h); got != sidString(shards[idx].Status.ShardSID) {
+		t.Fatalf("placed on %q, want the first-ranked shard, whose NAT64 standby flag NAT66 ignores", got)
+	}
+}
+
+func TestExitPlacementAcceptsAShardThatTranslatesTheWellKnownPrefix(t *testing.T) {
+	shards := threeShards()
+	_, idx := firstRanked(shards)
+	for i := range shards {
+		shards[i].Status.ShardAddressIPv4 = "192.0.2.1"
+	}
+	shards[idx].Status.TranslatesWellKnownPrefix = true
+	for i := range shards {
+		if i != idx {
+			shards[i].Status.ShardAddressIPv4 = ""
+		}
+	}
+	h := newExitHarnessFor(t, exitSnap(shards),
+		egressroutemap.NAT66Class, egressroutemap.NAT64Class(egressroutemap.WellKnownPrefix))
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := placedSID(t, h); got != sidString(shards[idx].Status.ShardSID) || len(h.table.sids) != 1 {
+		t.Fatalf("placed on %q with locators %v, want the one shard that translates the well-known prefix",
+			got, h.table.sids)
+	}
+}
+
+// TestExitPlacementIgnoresAShardThatIsNotACandidate fails if any one of the
+// candidate checks goes: Programmed, Ready, a SID that parses, not deleting.
+func TestExitPlacementIgnoresAShardThatIsNotACandidate(t *testing.T) {
+	setCondition := func(s *bgpv1alpha1.EgressShard, typ string, status metav1.ConditionStatus) {
+		meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{Type: typ, Status: status, Reason: "Test"})
+	}
+	now := metav1.Now()
+	for _, tc := range []struct {
+		name   string
+		break_ func(*bgpv1alpha1.EgressShard)
+	}{
+		{"not Ready", func(s *bgpv1alpha1.EgressShard) {
+			setCondition(s, bgpv1alpha1.ConditionTypeReady, metav1.ConditionFalse)
+		}},
+		{"not Programmed", func(s *bgpv1alpha1.EgressShard) {
+			setCondition(s, bgpv1alpha1.ConditionTypeProgrammed, metav1.ConditionFalse)
+		}},
+		{"no SID", func(s *bgpv1alpha1.EgressShard) { s.Status.ShardSID = "" }},
+		{"unparseable SID", func(s *bgpv1alpha1.EgressShard) { s.Status.ShardSID = "not-an-ip" }},
+		{"being deleted", func(s *bgpv1alpha1.EgressShard) { s.DeletionTimestamp = &now }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shards := threeShards()
+			_, idx := firstRanked(shards)
+			sid := shards[idx].Status.ShardSID
+			tc.break_(&shards[idx])
+			h := newExitHarness(t, exitSnap(shards))
+			if _, err := h.p.sweep(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := placedSID(t, h); got == "" || got == sidString(sid) {
+				t.Fatalf("placed on %q, want one of the two shards that are candidates", got)
+			}
+			if len(h.table.sids) != 2 {
+				t.Fatalf("locators %v, want two", h.table.sids)
+			}
+		})
+	}
+}
+
+// TestExitPlacementLeavesAWorkloadWithADeletingRuleOrAttachmentUnplaced fails
+// if the rule's or the attachment's deletion filter goes.
+func TestExitPlacementLeavesAWorkloadWithADeletingRuleOrAttachmentUnplaced(t *testing.T) {
+	now := metav1.Now()
+	for _, tc := range []struct {
+		name   string
+		break_ func(*exitSnapshot)
+		rows   int
+	}{
+		{exitCaseControl, func(*exitSnapshot) {}, 1},
+		{"rule being deleted", func(s *exitSnapshot) { s.Rules[0].DeletionTimestamp = &now }, 0},
+		{"attachment being deleted", func(s *exitSnapshot) { s.Attachments[0].DeletionTimestamp = &now }, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := exitSnap(threeShards())
+			tc.break_(&snap)
+			h := newExitHarness(t, snap)
+			if _, err := h.p.sweep(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if len(h.table.desired) != tc.rows {
+				t.Fatalf("rows = %v, want %d", h.table.desired, tc.rows)
+			}
+		})
+	}
+}
+
+// armedTimer reports whether p has a running timer, and stops it.
+func armedTimer(p *exitPlacement) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.timer == nil {
+		return false
+	}
+	armed := p.timer.Stop()
+	p.timer = nil
+	return armed
+}
+
+// TestExitPlacementPassArmsTheTimersItNeeds fails if the recheck timer or the
+// error retry timer goes, and if a steady state leaves one armed.
+func TestExitPlacementPassArmsTheTimersItNeeds(t *testing.T) {
+	h := newExitHarness(t, exitSnap(threeShards()))
+	h.p.pass(context.Background())
+	if armedTimer(h.p) {
+		t.Fatal("a steady state armed a timer")
+	}
+
+	// The attachment vanishes: its placement is held for a grace, so the pass
+	// must come back when the grace ends.
+	h.inputs.snap.Attachments = nil
+	h.p.pass(context.Background())
+	if !armedTimer(h.p) {
+		t.Fatal("a held placement armed no recheck timer")
+	}
+
+	// A write that fails is retried, with no recheck due to cover for it.
+	h.inputs.snap = exitSnap(threeShards())
+	h.p.pass(context.Background())
+	if armedTimer(h.p) {
+		t.Fatal("the attachment's return left a timer armed")
+	}
+	h.table.err = errors.New("map write failed")
+	h.p.pass(context.Background())
+	if !armedTimer(h.p) {
+		t.Fatal("a failed pass armed no retry timer")
+	}
+}
+
+// lockedExitInputs is a fake placement input read by the placement's own
+// goroutine while the test changes it.
+type lockedExitInputs struct {
+	mu   sync.Mutex
+	snap exitSnapshot
+}
+
+func (l *lockedExitInputs) List(context.Context) (exitSnapshot, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.snap, nil
+}
+
+func (l *lockedExitInputs) set(snap exitSnapshot) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.snap = snap
+}
+
+type lockedExitTable struct {
+	mu   sync.Mutex
+	rows map[egressroutemap.DedicatedKey]egressroutemap.DedicatedRow
+}
+
+func (l *lockedExitTable) Sync(d map[egressroutemap.DedicatedKey]egressroutemap.DedicatedRow, _ []netip.Addr) (
+	egressroutemap.DedicatedResult, error,
+) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.rows = d
+	return egressroutemap.DedicatedResult{Put: len(d)}, nil
+}
+
+func (l *lockedExitTable) has(key egressroutemap.DedicatedKey) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, ok := l.rows[key]
+	return ok
+}
+
+// waitForPlacement polls cond until it holds, up to five seconds.
+func waitForPlacement(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// fakeStartedPlacement stands in for the watch and the maps of the placement
+// startExitPlacement builds, and records the classes it was built for.
+func fakeStartedPlacement(
+	t *testing.T, inputs exitInputs, table exitTable, classes *[]egressroutemap.TranslationClass,
+) {
+	t.Helper()
+	origNew, origStart := newExitPlacementFn, startExitPlacementFn
+	t.Cleanup(func() { newExitPlacementFn, startExitPlacementFn = origNew, origStart })
+	newExitPlacementFn = func(
+		node, pinDir string, cs []egressroutemap.TranslationClass, in exitInputs, d time.Duration,
+		ctl *metrics.EgressControl,
+	) (*exitPlacement, error) {
+		*classes = cs
+		p, err := newExitPlacement(node, pinDir, cs, in, d, ctl)
+		if err != nil {
+			return nil, err
+		}
+		p.open = func() (exitTable, func(), error) { return table, func() {}, nil }
+		p.vrfTable = func(string) (uint32, error) { return 7, nil }
+		p.resolveRoute = func(sid net.IP) (egressroutemap.DedicatedRow, error) {
+			addr, _ := netip.AddrFromSlice(sid)
+			return egressroutemap.DedicatedRow{SID: addr, LinkIndex: 2}, nil
+		}
+		return p, nil
+	}
+	startExitPlacementFn = func(context.Context, string, string, func()) (exitInputs, error) { return inputs, nil }
+}
+
+// TestStartExitPlacementWiresTheSweepAndTheLocators fails if startExitPlacement
+// stops hooking the egress group's sweep, stops feeding the reachability
+// watch's locators in ordered mode, or does not run placement at all.
+func TestStartExitPlacementWiresTheSweepAndTheLocators(t *testing.T) {
+	inputs := &lockedExitInputs{snap: exitSnap(threeShards())}
+	table := &lockedExitTable{}
+	var classes []egressroutemap.TranslationClass
+	fakeStartedPlacement(t, inputs, table, &classes)
+
+	g := newEgressGroup(config.EgressGroupConfig{Mode: config.EgressModeOrdered}, nil, nil, t.TempDir())
+	g.nodeName = exitTestNode
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startExitPlacement(ctx, g, testNamespace, nil)
+
+	first := egressroutemap.DedicatedKey{TableID: 7, Block: netip.MustParsePrefix("fd00:aaaa::/80")}
+	waitForPlacement(t, "the first placement", func() bool { return table.has(first) })
+	if got := g.locators.Load(); got == nil || len(*got) != 3 {
+		t.Fatalf("locators fed to the reachability watch = %v, want the three shards' /64s", got)
+	}
+
+	// A sweep of the egress group re-places.
+	if g.afterSweep == nil {
+		t.Fatal("startExitPlacement did not hook the egress group's sweep")
+	}
+	moved := exitSnap(threeShards())
+	moved.Attachments[0] = exitAttachment("nic-1", exitTestNode, "fd00:aaaa:2::/80")
+	inputs.set(moved)
+	g.afterSweep()
+	waitForPlacement(t, "a placement after a sweep", func() bool {
+		return table.has(egressroutemap.DedicatedKey{TableID: 7, Block: netip.MustParsePrefix("fd00:aaaa:2::/80")})
+	})
+}
+
+// TestStartEBPFDatapathStartsDedicatedPlacement fails if the datapath start
+// stops calling startExitPlacement, or stops passing it the classes the node
+// routes.
+func TestStartEBPFDatapathStartsDedicatedPlacement(t *testing.T) {
+	origConflist, origEBPF := HostConflist, ebpfStartFn
+	t.Cleanup(func() { HostConflist, ebpfStartFn = origConflist, origEBPF })
+	HostConflist = filepath.Join(t.TempDir(), "10-galactic.conflist")
+	conf := renderConflist(&hostconf.HostConf{
+		NodeName: exitTestNode, Namespace: testNamespace, NAT64Prefix: exitTestNAT64.String(),
+	})
+	if err := os.WriteFile(HostConflist, []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ebpfStartFn = func(context.Context, string) (io.Closer, []string, *attach.Watcher, error) {
+		return &fakeDatapathCloser{}, []string{"eth0"}, nil, nil
+	}
+
+	var classes []egressroutemap.TranslationClass
+	fakeStartedPlacement(t, &lockedExitInputs{}, &lockedExitTable{}, &classes)
+	var gotNamespace, gotNode string
+	startExitPlacementFn = func(_ context.Context, ns, node string, _ func()) (exitInputs, error) {
+		gotNamespace, gotNode = ns, node
+		return nil, errors.New("not started in this test")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if _, closer, err := startEBPFDatapath(ctx, NewMetrics()); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = closer.Close()
+	}
+	if gotNamespace != testNamespace || gotNode != exitTestNode {
+		t.Fatalf("placement started for namespace %q node %q, want %q and %q",
+			gotNamespace, gotNode, testNamespace, exitTestNode)
+	}
+	want := []egressroutemap.TranslationClass{egressroutemap.NAT66Class, egressroutemap.NAT64Class(exitTestNAT64)}
+	if len(classes) != 2 || classes[0] != want[0] || classes[1] != want[1] {
+		t.Fatalf("classes = %v, want %v", classes, want)
+	}
+}

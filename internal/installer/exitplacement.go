@@ -71,6 +71,9 @@ type exitTable interface {
 type exitPlacement struct {
 	nodeName string
 	pinDir   string
+	// classes are the translation classes the node routes: NAT66, and one per
+	// configured NAT64 prefix. Fixed at construction.
+	classes []egressroutemap.TranslationClass
 
 	inputs  exitInputs
 	placer  *exitplacement.Placer
@@ -97,14 +100,15 @@ type exitPlacement struct {
 }
 
 func newExitPlacement(
-	nodeName, pinDir string, inputs exitInputs, drainLimit time.Duration, ctl *metrics.EgressControl,
+	nodeName, pinDir string, classes []egressroutemap.TranslationClass, inputs exitInputs,
+	drainLimit time.Duration, ctl *metrics.EgressControl,
 ) (*exitPlacement, error) {
 	placer, err := exitplacement.NewPlacer(exitplacement.SystemClock{}, drainLimit)
 	if err != nil {
 		return nil, err
 	}
 	p := &exitPlacement{
-		nodeName: nodeName, pinDir: pinDir, inputs: inputs, placer: placer, metrics: ctl,
+		nodeName: nodeName, pinDir: pinDir, classes: classes, inputs: inputs, placer: placer, metrics: ctl,
 		resolveRoute: egressroutemap.ResolveShardRoute, vrfTable: linkVRFTable,
 		syncGrace: exitWatchSyncGrace,
 		trigger:   make(chan struct{}, 1), last: map[exitplacement.Workload]exitplacement.State{},
@@ -244,7 +248,8 @@ func (p *exitPlacement) sweep(ctx context.Context) (time.Time, error) {
 // shards turns the cluster's EgressShards into placement shards, the resolved
 // next hop of each reachable one, and every candidate's SID for the locator
 // set. A candidate has a SID and is Programmed and Ready, the evidence the
-// shard's own advertisement is built from. One running on this node is never
+// shard's own advertisement is built from, and serves every translation class
+// the node routes: see servesEveryClass. One running on this node is never
 // reachable over the underlay, so it is ranked but never alive.
 func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
 	[]exitplacement.Shard, map[string]egressroutemap.DedicatedRow, []netip.Addr,
@@ -263,7 +268,7 @@ func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
 		}
 		sid := net.ParseIP(s.Status.ShardSID)
 		addr, ok := netip.AddrFromSlice(sid)
-		if sid == nil || !ok {
+		if sid == nil || !ok || !servesEveryClass(s, p.classes) {
 			continue
 		}
 		sids = append(sids, addr.Unmap())
@@ -277,6 +282,25 @@ func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
 		out = append(out, shard)
 	}
 	return out, routes, sids
+}
+
+// servesEveryClass reports whether shard can take a ruled workload's flows of
+// every translation class the node routes. A dedicated row replaces the group
+// for all of the workload's flows, NAT64 and shared-address ones included, so a
+// shard that cannot translate one of the classes, or that ordinary placement
+// holds back as a NAT64 standby, would break that class for the workload.
+// Placement therefore ranks only shards ordinary placement could use for each
+// class. A node with a NAT66-only shard set and no NAT64 class needs only
+// NAT66, and a standby shard is held out only where a NAT64 class is routed,
+// as ordinary placement holds it. When no shard qualifies, the workload falls
+// back to ordinary placement and the gap is reported.
+func servesEveryClass(shard *bgpv1alpha1.EgressShard, classes []egressroutemap.TranslationClass) bool {
+	for _, class := range classes {
+		if !translates(shard.Status, class) || (class.NAT64 && shard.Spec.NAT64Standby) {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *exitPlacement) rules(list []bgpv1alpha1.EgressExitRule) []exitplacement.Rule {
@@ -500,6 +524,10 @@ func startExitPlacementWatch(
 	return inputs, nil
 }
 
+// newExitPlacementFn is a variable so tests can fake the datapath maps and the
+// routing lookups of the placement startExitPlacement builds.
+var newExitPlacementFn = newExitPlacement
+
 // startExitPlacementFn is a variable so tests can substitute fake inputs.
 var startExitPlacementFn = startExitPlacementWatch
 
@@ -512,7 +540,7 @@ func startExitPlacement(ctx context.Context, g *egressGroup, namespace string, c
 		slog.Error("Dedicated egress placement disabled", "err", err)
 		return
 	}
-	p, err := newExitPlacement(g.nodeName, g.pinDir, nil, drain, ctl)
+	p, err := newExitPlacementFn(g.nodeName, g.pinDir, g.classes, nil, drain, ctl)
 	if err != nil {
 		slog.Error("Dedicated egress placement disabled", "err", err)
 		return
