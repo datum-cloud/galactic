@@ -55,6 +55,7 @@ references:
         - "[.]BGPRouterList$"
         - "[.]BGPStaticRouteList$"
         - "[.]BGPVRFInstanceList$"
+        - "[.]EgressExitRuleList$"
         - "[.]EgressShardList$"
         - "[.]FRRRouterParametersList$"
         - "[.]FabricEndpointList$"
@@ -75,6 +76,7 @@ references:
         - "FabricNamed.*"
         # Egress and service resources have their own reference.
         - "[.]EgressShard.*"
+        - "[.]EgressExit.*"
         - "[.]ServiceEndpoint.*"
         - "[.]ServiceRoutePolicy.*"
         - "[.]ServiceVIPBinding.*"
@@ -103,6 +105,7 @@ references:
         - "[.]BGPRouterList$"
         - "[.]BGPStaticRouteList$"
         - "[.]BGPVRFInstanceList$"
+        - "[.]EgressExitRuleList$"
         - "[.]EgressShardList$"
         - "[.]FRRRouterParametersList$"
         - "[.]FabricEndpointList$"
