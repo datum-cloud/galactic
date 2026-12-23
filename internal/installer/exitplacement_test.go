@@ -49,6 +49,7 @@ func (f *fakeExitTable) Sync(d map[egressroutemap.DedicatedKey]egressroutemap.De
 const (
 	exitTestNode    = "node-1"
 	exitTestProject = "proj"
+	exitTestVPC     = "vpc-a"
 	verbList        = "list"
 )
 
@@ -65,13 +66,15 @@ func exitShard(name, sid string) bgpv1alpha1.EgressShard {
 func exitRule() bgpv1alpha1.EgressExitRule {
 	const att = "nic-1"
 	r := bgpv1alpha1.EgressExitRule{ObjectMeta: metav1.ObjectMeta{Name: "rule-" + att, Namespace: "ops"}}
-	r.Spec.WorkloadRef = bgpv1alpha1.EgressExitWorkloadRef{Namespace: exitTestProject, VPCRef: "vpc-a", VPCAttachmentRef: att}
+	r.Spec.WorkloadRef = bgpv1alpha1.EgressExitWorkloadRef{
+		Namespace: exitTestProject, VPCRef: exitTestVPC, VPCAttachmentRef: att,
+	}
 	return r
 }
 
 func exitAttachment(name, node, subnet string) cloudv1alpha1.VPCAttachment {
 	a := cloudv1alpha1.VPCAttachment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: exitTestProject}}
-	a.Spec.VPC.Name = "vpc-a"
+	a.Spec.VPC.Name = exitTestVPC
 	a.Status.Node, a.Status.PodSubnet, a.Status.VRFInterface = node, subnet, "G000000010V"
 	return a
 }
@@ -456,8 +459,8 @@ func TestTrimVPCAttachmentKeepsOnlyWhatPlacementReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := got.(*cloudv1alpha1.VPCAttachment)
-	if a.Name != "nic-1" || a.Namespace != exitTestProject || a.Spec.VPC.Name != "vpc-a" || a.Status.Node != exitTestNode ||
-		a.Status.PodSubnet != "fd00:aaaa::/80" || a.Status.VRFInterface != "G000000010V" {
+	if a.Name != "nic-1" || a.Namespace != exitTestProject || a.Spec.VPC.Name != exitTestVPC ||
+		a.Status.Node != exitTestNode || a.Status.PodSubnet != "fd00:aaaa::/80" || a.Status.VRFInterface != "G000000010V" {
 		t.Fatalf("a field placement reads was lost: %+v", a)
 	}
 	if a.Labels != nil || a.ManagedFields != nil || a.Status.PodName != "" || a.Status.ContainerID != "" ||
