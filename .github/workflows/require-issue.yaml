@@ -23,10 +23,11 @@ jobs:
     name: Issue reference
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # Dependency bots open PRs with no issue to link.
+    # Dependency and autofix bots open PRs with no issue to link.
     if: >-
       github.event.pull_request.user.login != 'renovate[bot]' &&
-      github.event.pull_request.user.login != 'dependabot[bot]'
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      github.event.pull_request.user.login != 'polylane[bot]'
     steps:
       - uses: actions/checkout@v7
       - name: Check for an open issue assigned to the author

@@ -36,7 +36,11 @@ while IFS= read -r ref; do
   repo="${ref%%#*}"
   num="${ref##*#}"
   if ! info="$(gh api "repos/${repo}/issues/${num}" 2>/dev/null)"; then
-    problems+="${ref}: not found or not readable"$'\n'
+    if [ "$repo" != "$GITHUB_REPOSITORY" ]; then
+      problems+="${ref}: not found or not readable; the workflow token reads only ${GITHUB_REPOSITORY}, so an issue in another repository cannot be checked. Reference an issue in this repository"$'\n'
+    else
+      problems+="${ref}: not found or not readable"$'\n'
+    fi
     continue
   fi
   if [ "$(jq -r 'has("pull_request")' <<<"$info")" = "true" ]; then
