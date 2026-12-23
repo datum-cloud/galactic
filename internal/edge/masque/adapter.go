@@ -543,19 +543,8 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (_ connecti
 	if err == nil && !SameEndpoint(connectip.EndpointFromContext(ctx), g.EndpointRef) {
 		return nil, admitForbidden, connectip.ErrForbidden
 	}
-	switch {
-	case errors.Is(err, connectip.ErrUnauthenticated):
-		return nil, admitUnauthenticated, err
-	case errors.Is(err, connectip.ErrForbidden):
-		return nil, admitForbidden, err
-	case errors.Is(err, connectip.ErrReleasePending):
-		return nil, admitReleasePending, err
-	case errors.Is(err, connectip.ErrLimited):
-		return nil, admitLimited, err
-	case errors.Is(err, connectip.ErrTokenInUse):
-		return nil, admitTokenInUse, err
-	case err != nil:
-		return nil, admitAuthorizerFailed, err
+	if err != nil {
+		return nil, refusedOutcome(err), err
 	}
 	if err := g.validate(vpc, a.cfg.Now()); err != nil {
 		return nil, admitInvalidGrant, fmt.Errorf("%w: connector %s: %w", ErrUnavailable, g.Connector, err)
@@ -665,6 +654,24 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (_ connecti
 		return nil, admitChanged, err
 	}
 	return l, admitAdmitted, nil
+}
+
+// refusedOutcome returns the outcome a request is counted under when Authorize
+// refuses it with err.
+func refusedOutcome(err error) string {
+	switch {
+	case errors.Is(err, connectip.ErrUnauthenticated):
+		return admitUnauthenticated
+	case errors.Is(err, connectip.ErrForbidden):
+		return admitForbidden
+	case errors.Is(err, connectip.ErrReleasePending):
+		return admitReleasePending
+	case errors.Is(err, connectip.ErrLimited):
+		return admitLimited
+	case errors.Is(err, connectip.ErrTokenInUse):
+		return admitTokenInUse
+	}
+	return admitAuthorizerFailed
 }
 
 // abandon ends an admission that failed after Authorize issued g: it drops
