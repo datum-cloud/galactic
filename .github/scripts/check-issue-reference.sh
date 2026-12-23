@@ -4,7 +4,8 @@
 #
 # Inputs (environment): PR_TITLE, PR_BODY, PR_AUTHOR, GITHUB_REPOSITORY and
 # GH_TOKEN. Pull requests that a reference points at do not count: the target
-# must be an issue.
+# must be an issue, and not one of type Epic. Epics are delivered through their
+# child tasks, so a pull request must reference a task rather than the epic.
 set -euo pipefail
 
 : "${PR_AUTHOR:?}" "${GITHUB_REPOSITORY:?}"
@@ -40,6 +41,10 @@ while IFS= read -r ref; do
   fi
   if [ "$(jq -r 'has("pull_request")' <<<"$info")" = "true" ]; then
     problems+="${ref}: is a pull request, not an issue"$'\n'
+    continue
+  fi
+  if [ "$(jq -r '(.type.name // "") | ascii_downcase' <<<"$info")" = "epic" ]; then
+    problems+="${ref}: is an Epic; reference one of its child issues instead"$'\n'
     continue
   fi
   state="$(jq -r '.state' <<<"$info")"
