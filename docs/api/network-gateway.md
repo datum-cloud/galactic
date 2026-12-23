@@ -207,6 +207,8 @@ _Appears in:_
 | `ipv4Entries` _integer_ | IPv4Entries is the number of IPv4 prefixes the shard holds for the<br />rule. |  | Minimum: 0 <br /> |
 | `ipv6Entries` _integer_ | IPv6Entries is the number of IPv6 prefixes the shard holds for the<br />rule. |  | Minimum: 0 <br /> |
 | `suspendedEntries` _integer_ | SuspendedEntries is the number of suspended prefixes the shard holds<br />for the rule. |  | Minimum: 0 <br /> |
+| `reason` _string_ | Reason says why the shard has or has not applied the rule, as a<br />CamelCase word such as Applied, Conflicting, SourceCheckNotEnforced,<br />FamilyNotServed, BudgetExceeded, WriteFailed or RebindGrace. |  | MaxLength: 64 <br /> |
+| `message` _string_ | Message is a human-readable detail for Reason. |  | MaxLength: 1024 <br /> |
 
 
 #### EgressExitRuleSpec

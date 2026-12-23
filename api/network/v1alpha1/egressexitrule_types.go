@@ -288,6 +288,18 @@ type EgressExitRuleShardStatus struct {
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	SuspendedEntries int32 `json:"suspendedEntries,omitempty"`
+
+	// Reason says why the shard has or has not applied the rule, as a
+	// CamelCase word such as Applied, Conflicting, SourceCheckNotEnforced,
+	// FamilyNotServed, BudgetExceeded, WriteFailed or RebindGrace.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	Reason string `json:"reason,omitempty"`
+
+	// Message is a human-readable detail for Reason.
+	// +optional
+	// +kubebuilder:validation:MaxLength=1024
+	Message string `json:"message,omitempty"`
 }
 
 // EgressExitRuleStatus reports what the control plane resolved and what each

@@ -108,6 +108,8 @@ roles:
     - galactic.datumapis.com/vpcs:list
     - galactic.datumapis.com/vpcs:watch
   ClusterRole/galactic-nat:
+    - core/events:create
+    - core/events:patch
     - galactic.datumapis.com/bgpadvertisements:create
     - galactic.datumapis.com/bgpadvertisements:delete
     - galactic.datumapis.com/bgpadvertisements:get
@@ -118,6 +120,11 @@ roles:
     - galactic.datumapis.com/bgprouters:get
     - galactic.datumapis.com/bgprouters:list
     - galactic.datumapis.com/bgprouters:watch
+    - galactic.datumapis.com/egressexitrules/status:get
+    - galactic.datumapis.com/egressexitrules/status:patch
+    - galactic.datumapis.com/egressexitrules/status:update
+    - galactic.datumapis.com/egressexitrules:list
+    - galactic.datumapis.com/egressexitrules:watch
     - galactic.datumapis.com/egressshards/status:get
     - galactic.datumapis.com/egressshards/status:patch
     - galactic.datumapis.com/egressshards/status:update

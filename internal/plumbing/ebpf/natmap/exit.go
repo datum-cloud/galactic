@@ -38,6 +38,11 @@ const DefaultExitGrace = 100 * time.Millisecond
 // tenant.
 var ErrExitConflict = errors.New("entry belongs to another exit rule")
 
+// ErrExitReserved is returned by Put when an exit prefix contains an address in
+// ExitTables.Reserved: an address of the node or the shard that a customer's
+// exit rule must never claim.
+var ErrExitReserved = errors.New("exit prefix contains a reserved address")
+
 // ExitSettings are the operator settings of the dedicated session pool.
 type ExitSettings struct {
 	// SessionBudget is the number of dedicated sessions a rule may hold open
@@ -456,8 +461,8 @@ func (t *ExitTables) Put(rule ExitRule, drain time.Duration) error {
 		for _, a := range t.Reserved {
 			// A mapped address is the IPv4 address it carries.
 			if p.Contains(a.Unmap()) {
-				return fmt.Errorf("natmap: exit rule %d: prefix %s contains the shard's own address %s",
-					rule.ID, p, a)
+				return fmt.Errorf("natmap: exit rule %d: prefix %s contains the shard's own address %s: %w",
+					rule.ID, p, a, ErrExitReserved)
 			}
 		}
 	}
@@ -1227,6 +1232,29 @@ func LocalAddrs() ([]netip.Addr, error) {
 		}
 		if addr, ok := netip.AddrFromSlice(ip); ok {
 			out = append(out, addr.Unmap())
+		}
+	}
+	return out, nil
+}
+
+// Held returns the exit prefixes each rule identifier holds, draining ones
+// included. A control plane that starts over a datapath whose maps outlived
+// its predecessor uses it to adopt the rules already programmed.
+func (t *ExitTables) Held() (map[uint32][]netip.Prefix, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	snap, err := t.snapshot()
+	if err != nil {
+		return nil, err
+	}
+	out := map[uint32][]netip.Prefix{}
+	for p, e := range snap.addrs {
+		out[e.value.RuleId] = append(out[e.value.RuleId], p)
+	}
+	for _, owner := range snap.blocks {
+		if _, ok := out[owner]; !ok {
+			out[owner] = nil
 		}
 	}
 	return out, nil

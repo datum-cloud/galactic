@@ -54,13 +54,6 @@ var (
 	tenantSrcNewRuleHolderFn  = newTenantRuleHolder
 )
 
-// newTenantRuleHolder returns the answer to "does this attachment hold a
-// dedicated-egress rule". No rule API is wired into galactic-cni yet, so no
-// attachment does, and the check runs in the configured mode for all of them.
-// The shard programming Task replaces this with a holder fed by the rules'
-// own events.
-func newTenantRuleHolder() tenantsrc.RuleHolder { return tenantsrc.NoRules{} }
-
 // loadTenantSrcSettings reads the check's mode from the environment. Run
 // calls it before it loads the datapath, so an unknown mode stops the daemon
 // at startup instead of leaving the check silently off.
@@ -189,12 +182,16 @@ func startTenantSrc(
 	if err != nil {
 		return cannotRun("could not watch BGPAdvertisements", err)
 	}
+	rules, err := tenantSrcNewRuleHolderFn(ctx, runner.kick)
+	if err != nil {
+		return cannotRun("could not watch EgressExitRules", err)
+	}
 	filter := tenantsrcmap.NewFromObjects(st.objs)
 	rec, err := tenantsrc.New(tenantsrc.Options{
 		Settings:  settings,
 		Table:     filter,
 		Source:    &tenantAttachmentSource{reader: reader, nodeName: st.nodeName, listLinks: tenantSrcListLinks},
-		Rules:     tenantSrcNewRuleHolderFn(),
+		Rules:     rules,
 		Publisher: &advertisementPublisher{reader: reader, writer: st.k8sClient, nodeName: st.nodeName},
 	})
 	if err != nil {

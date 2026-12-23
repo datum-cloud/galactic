@@ -669,6 +669,29 @@ egress is scheduled — `internal/plumbing/srv6.EgressDefaultRouteAdd`
 (called from a pod's own CNI ADD) fails outright if none of the
 configured shard SIDs are yet resolvable and none is the node's own shard.
 
+## Dedicated egress rules
+
+Each shard programs the `EgressExitRule` resources that select it. A rule names a workload by namespace, VPC and `VPCAttachment`. The shard resolves it to the attachment's current private block, its VPC Argument and the source SID of the attachment's node, writes the rule's entries as one unit and reports what it did on the rule. The loop runs when a rule, an attachment, an advertisement, a router or the shard itself changes; it has no polling loop. Rules, attachments, advertisements and routers are read through the manager's informers, so the role grants `list` and `watch` on `egressexitrules` and `vpcattachments` and `get`, `update` and `patch` only on `egressexitrules/status`.
+
+A rule is applied when all of the following hold, and its per-shard entry in `status.shards` says which one fails when it is not applied.
+
+- The shard's `EgressShard` labels match the rule's `shardSelector`. A shard that stops matching removes the rule's entries and its own status entry.
+- The attachment exists, names the VPC the rule names (`AttachmentInVPC`), and has a block, a VRF identifier and a router (`WorkloadResolved`).
+- The attachment's advertisement carries `galactic.datum.net/source-check-eligible: "true"`. Absent means not examined yet and is a refusal (`SourceCheckEnforced`).
+- No older rule holds an overlapping IPv4 or IPv6 prefix, in any VPC. Age is the creation time, then the namespace and name, so every shard picks the same winner. The newer rule reports `Conflicting` and programs nothing.
+- The shard serves every family the rule uses, that is, it has a masquerade address for it (`FamilyNotServed`). The condition `PlacementPinned` is false while a selecting shard cannot serve a family; the shard publishes no choice of which shard a node uses.
+- The table accepts the write. A refusal because the budgets of all rules would pass the session table is reported as `BudgetExceeded`, an address another rule still drains as `AddressInUse`, and any other failure as `WriteFailed`. A failed write keeps the previous entries and is retried with a backoff.
+
+Each workload block is written twice, with the shard's own tenant argument for packets that arrive over the fabric and with the VPC's Argument for packets that arrive on a pair's NAT end, both under the same `encap_src`. A suspended prefix is written as an entry of the rule that carries the suspended flag, nested in the wider live prefix, so a flow that selects it is refused. The table releases the sessions of a suspended address and keeps the suspended entry through its parent prefix's drain. A prefix that covers an address configured on the node, or one of the shard's own masquerade addresses, is refused by the table; the rule is then reported as not applied with `PrefixCoversNodeAddress` and a warning event, and nothing of it is programmed until the prefix no longer covers such an address.
+
+Changes are applied without a gap. New entries are written before stale ones go. A prefix removed from the allow-list is marked draining for `GALACTIC_NAT_EXIT_DRAIN_LIMIT` and deleted at that deadline. A rule that no longer applies and a deleted rule are removed at once. When a workload is replaced and its attachment is missing for a moment, the rule keeps its entries for two minutes (`RebindGrace` in its status) and rebinds to the new block when the attachment returns, with the exit addresses unchanged. After the grace the entries are removed.
+
+Each shard reports `RulesSynced` on its `EgressShard`: `False` until its first pass has processed every rule, and `True` after. It never changes `Ready`, so a shard that is still syncing keeps serving shared egress.
+
+Each prefix applied, drained, removed or suspended emits an event on the rule, `ExitAddressApplied`, `ExitAddressDraining`, `ExitAddressRemoved` or `ExitAddressSuspended`, with the tenant, the rule and the prefix in its message. A change of more than 32 prefixes emits the first 32 and one event counting the rest.
+
+The shard has four timers, each for something no event reports: the retry backoff after a failed pass (one second doubling to one minute), the rebind grace deadline, the drain deadline of a removed prefix, and a 30 second sweep that calls `ExitTables.ReapSessions`. When the process restarts over maps that outlived it, the first pass adopts each held rule by the prefixes it holds and removes the rest.
+
 ## Session table
 
 Every session is two rows in `nat_conn_table`, a 65536-entry LRU hash: a

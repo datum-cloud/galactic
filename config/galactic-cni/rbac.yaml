@@ -32,14 +32,17 @@ rules:
   # every tap whose (VPC, attachment) identity a VPCAttachment still carries
   # (list; see internal/installer/staletaps.go), and dedicated egress
   # placement watches them to find the block of each workload that holds an
-  # exit rule (list and watch; see internal/installer/exitplacement.go).
+  # exit rule (list and watch; see internal/installer/exitplacement.go), and
+  # the tenant source-block check watches them to tell which attachment an
+  # exit rule names (see internal/installer/tenantrules.go).
   - apiGroups: ["galactic.datumapis.com"]
     resources:
       - vpcattachments
     verbs: ["list", "watch"]
   # egressexitrules (list and watch only): dedicated egress placement pins
   # each workload that holds a rule to one shard. It reads the rules and never
-  # writes them or their status.
+  # writes them or their status. The tenant source-block check also watches
+  # them, so a rule appearing or going runs a source-check pass.
   - apiGroups: ["galactic.datumapis.com"]
     resources:
       - egressexitrules
@@ -73,7 +76,6 @@ rules:
     resources:
       - pods
     verbs: ["get", "list"]
-
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

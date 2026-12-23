@@ -417,6 +417,10 @@ spec:
                       format: int32
                       minimum: 0
                       type: integer
+                    message:
+                      description: Message is a human-readable detail for Reason.
+                      maxLength: 1024
+                      type: string
                     name:
                       description: Name is the EgressShard's name.
                       maxLength: 253
@@ -427,6 +431,13 @@ spec:
                         last programmed.
                       format: int64
                       type: integer
+                    reason:
+                      description: |-
+                        Reason says why the shard has or has not applied the rule, as a
+                        CamelCase word such as Applied, Conflicting, SourceCheckNotEnforced,
+                        FamilyNotServed, BudgetExceeded, WriteFailed or RebindGrace.
+                      maxLength: 64
+                      type: string
                     suspendedEntries:
                       description: |-
                         SuspendedEntries is the number of suspended prefixes the shard holds

@@ -1,0 +1,650 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package exitrule
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	"go.datum.net/galactic/internal/plumbing/ebpf/natmap"
+	"go.datum.net/galactic/internal/plumbing/ebpf/natprog"
+)
+
+// Event reasons. Each event names the tenant, the rule and the prefix.
+const (
+	EventAddressApplied   = "ExitAddressApplied"
+	EventAddressDraining  = "ExitAddressDraining"
+	EventAddressRemoved   = "ExitAddressRemoved"
+	EventAddressSuspended = "ExitAddressSuspended"
+)
+
+// maxPrefixEvents bounds the events one change of one rule emits for one
+// action. A change past it emits one more event counting the rest, so a rule
+// of thousands of prefixes does not flood the API server.
+const maxPrefixEvents = 32
+
+// Rule is one rule's entries as the control loop hands them to the table.
+type Rule struct {
+	ID     uint32
+	Blocks []natmap.ExitBlock
+
+	// Prefixes are the rule's allow-list prefixes and Suspended the ones an
+	// operator cut off, each inside or equal to one of Prefixes. A suspended
+	// prefix is written as an entry of the rule that carries the datapath's
+	// suspended flag, so a flow that selects it is refused rather than sent
+	// from the shared address.
+	Prefixes  []netip.Prefix
+	Suspended []netip.Prefix
+}
+
+// Table is the part of natmap.ExitTables the control loop uses.
+type Table interface {
+	Put(rule Rule, drain time.Duration) error
+	Remove(id uint32) error
+	Reap() (int, error)
+	ReapSessions() (int, error)
+	Held() (map[uint32][]netip.Prefix, error)
+}
+
+// Shard is this node's EgressShard as the loop needs it.
+type Shard struct {
+	Name      string
+	Namespace string
+	Labels    map[string]string
+
+	// Programmed is set once the datapath translates with the shard's
+	// identity. ServesIPv4 and ServesIPv6 say which families that identity has
+	// a masquerade address for, and TenantArg is the Argument in the shard's
+	// SID, the tenant_arg of packets that reach the shard over the fabric.
+	Programmed bool
+	ServesIPv4 bool
+	ServesIPv6 bool
+	TenantArg  uint16
+}
+
+// ShardSource returns this node's EgressShard, and false when there is none
+// yet.
+type ShardSource interface {
+	Shard(ctx context.Context) (Shard, bool, error)
+}
+
+// Options configures a Controller.
+type Options struct {
+	Client   client.Client
+	Table    Table
+	Shards   ShardSource
+	Recorder events.EventRecorder
+
+	// Drain is how long a removed prefix keeps claiming replies. It must not
+	// exceed the table's drain limit.
+	Drain time.Duration
+	// Grace is how long a rule keeps its entries while its workload's
+	// attachment is missing, such as between a replacement's delete and
+	// create.
+	Grace time.Duration
+	// Now is the clock; nil reads the system clock.
+	Now func() time.Time
+}
+
+// ruleState is what this shard holds for one rule. It indexes the table by
+// rule, so a change to one rule touches only that rule's entries.
+type ruleState struct {
+	id         uint32
+	programmed bool
+	obj        *bgpv1alpha1.EgressExitRule
+	fp         string
+	prefixes   map[netip.Prefix]struct{}
+	generation int64
+	v4, v6     int32
+	suspended  int32
+	cut        map[netip.Prefix]struct{}
+	graceUntil time.Time
+	// refused is the reason the table last refused this rule, so a refusal is
+	// evented once and not on every retry.
+	refused string
+}
+
+// Controller programs a shard's exit tables from the rules that select it.
+type Controller struct {
+	opt Options
+
+	states  map[types.NamespacedName]*ruleState
+	ids     map[uint32]bool
+	drains  []time.Time
+	adopted bool
+	synced  bool
+
+	kickCh chan struct{}
+}
+
+// New returns a Controller.
+func New(opt Options) *Controller {
+	if opt.Now == nil {
+		opt.Now = time.Now
+	}
+	if opt.Recorder == nil {
+		opt.Recorder = &events.FakeRecorder{}
+	}
+	return &Controller{
+		opt: opt, states: map[types.NamespacedName]*ruleState{}, ids: map[uint32]bool{},
+		kickCh: make(chan struct{}, 1),
+	}
+}
+
+// Result is what one pass asks of its caller.
+type Result struct {
+	// Synced is set once the shard has processed every rule at least once.
+	Synced bool
+	// Retry is set when a table or API write failed, which no event reports
+	// clearing.
+	Retry bool
+	// Next, when not zero, is the earliest grace or drain deadline.
+	Next time.Time
+}
+
+// outcome is one rule's result in a pass.
+type outcome struct {
+	selected   bool
+	applied    bool
+	reason     string
+	message    string
+	generation int64
+	v4, v6     int32
+	suspended  int32
+	resolved   *bgpv1alpha1.EgressExitRuleResolved
+	conds      []metav1.Condition
+}
+
+func (c *Controller) alloc() (uint32, error) {
+	for id := range natprog.ExitMaxRules {
+		if !c.ids[id] {
+			c.ids[id] = true
+			return id, nil
+		}
+	}
+	return 0, errors.New("every rule identifier of the datapath is in use")
+}
+
+func (c *Controller) event(r *bgpv1alpha1.EgressExitRule, reason string, prefixes []netip.Prefix) {
+	sorted := slices.SortedFunc(slices.Values(prefixes), func(a, b netip.Prefix) int {
+		if x := a.Addr().Compare(b.Addr()); x != 0 {
+			return x
+		}
+		return a.Bits() - b.Bits()
+	})
+	tenant := r.Spec.TenantRef.Name
+	for i, p := range sorted {
+		if i == maxPrefixEvents {
+			c.opt.Recorder.Eventf(r, nil, corev1.EventTypeNormal, reason, reason, "tenant=%s rule=%s/%s and %d more prefixes",
+				tenant, r.Namespace, r.Name, len(sorted)-i)
+			return
+		}
+		c.opt.Recorder.Eventf(r, nil, corev1.EventTypeNormal, reason, reason, "tenant=%s rule=%s/%s prefix=%s",
+			tenant, r.Namespace, r.Name, p)
+	}
+}
+
+func setOf(p []netip.Prefix) map[netip.Prefix]struct{} {
+	m := make(map[netip.Prefix]struct{}, len(p))
+	for _, x := range p {
+		m[x] = struct{}{}
+	}
+	return m
+}
+
+func sortedKeys(m map[netip.Prefix]struct{}) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(m))
+	for p := range m {
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if x := out[i].Addr().Compare(out[j].Addr()); x != 0 {
+			return x < 0
+		}
+		return out[i].Bits() < out[j].Bits()
+	})
+	return out
+}
+
+// desiredPrefixes returns the exit prefixes to program, which are the
+// allow-lists, the suspended prefixes, and the counts of IPv4 and IPv6 entries
+// in the allow-lists. A suspended prefix is written as its own flagged entry.
+func desiredPrefixes(r *bgpv1alpha1.EgressExitRule) (want, suspended []netip.Prefix, v4n, v6n int32) {
+	for _, s := range r.Spec.SuspendedPrefixes {
+		if p, err := netip.ParsePrefix(string(s)); err == nil {
+			suspended = append(suspended, p.Masked())
+		}
+	}
+	v4, v6 := allowList(r)
+	set := setOf(append(slices.Clone(v4), v6...))
+	for p := range set {
+		if p.Addr().Is4() {
+			v4n++
+		} else {
+			v6n++
+		}
+	}
+	return sortedKeys(set), suspended, v4n, v6n
+}
+
+func fingerprint(want, suspended []netip.Prefix, blocks []natmap.ExitBlock) string {
+	h := sha256.New()
+	for _, p := range want {
+		_, _ = fmt.Fprintln(h, p)
+	}
+	_, _ = fmt.Fprintln(h, "--")
+	for _, p := range suspended {
+		_, _ = fmt.Fprintln(h, "suspended", p)
+	}
+	_, _ = fmt.Fprintln(h, "--")
+	for _, b := range blocks {
+		_, _ = fmt.Fprintln(h, b.EncapSrc, b.TenantArg, b.Block)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// exitBlocks returns the entries one workload needs: for each private block,
+// one with the shard's own tenant argument, for packets that arrive over the
+// fabric, and one with the VPC's, for packets that arrive on a pair's NAT end.
+func exitBlocks(wl workload, shard Shard) []natmap.ExitBlock {
+	var out []natmap.ExitBlock
+	for _, b := range wl.Blocks {
+		out = append(out, natmap.ExitBlock{EncapSrc: wl.EncapSrc, TenantArg: shard.TenantArg, Block: b})
+		if wl.Argument != shard.TenantArg {
+			out = append(out, natmap.ExitBlock{EncapSrc: wl.EncapSrc, TenantArg: wl.Argument, Block: b})
+		}
+	}
+	return out
+}
+
+// drop removes every entry the shard holds for the rule at once, which is how
+// a rule that no longer applies stops: the shard is not selected, the rule
+// conflicts, its workload is gone or unchecked, or it was deleted.
+func (c *Controller) drop(key types.NamespacedName, st *ruleState) error {
+	if st == nil || !st.programmed {
+		return nil
+	}
+	if err := c.opt.Table.Remove(st.id); err != nil {
+		return fmt.Errorf("remove rule %s: %w", key, err)
+	}
+	c.event(st.obj, EventAddressRemoved, sortedKeys(st.prefixes))
+	c.ids[st.id] = false
+	st.programmed, st.fp, st.prefixes, st.graceUntil, st.cut = false, "", nil, time.Time{}, nil
+	st.v4, st.v6, st.suspended = 0, 0, 0
+	return nil
+}
+
+func classify(err error) string {
+	switch {
+	case errors.Is(err, natmap.ErrExitBudgetSum):
+		return ReasonBudgetExceeded
+	case errors.Is(err, natmap.ErrExitConflict):
+		return ReasonAddressInUse
+	case errors.Is(err, natmap.ErrExitReserved):
+		return ReasonCoversNodeAddress
+	}
+	return ReasonWriteFailed
+}
+
+// apply writes a rule's entries as one unit and records the result in st.
+func (c *Controller) apply(r *bgpv1alpha1.EgressExitRule, st *ruleState, wl workload, shard Shard, now time.Time,
+) (out outcome, retry bool) {
+	want, suspended, v4n, v6n := desiredPrefixes(r)
+	out = outcome{selected: true, generation: st.generation, v4: st.v4, v6: st.v6, suspended: st.suspended}
+
+	if entries := setOf(append(slices.Clone(want), suspended...)); len(entries) > natmap.ExitMaxPrefixes {
+		out.reason = ReasonTooManyEntries
+		out.message = fmt.Sprintf("%d exit entries exceed the limit of %d", len(entries), natmap.ExitMaxPrefixes)
+		return out, false
+	}
+
+	blocks := exitBlocks(wl, shard)
+	fp := fingerprint(want, suspended, blocks)
+	if st.programmed && st.fp == fp {
+		st.generation, st.graceUntil = r.Generation, time.Time{}
+		return outcome{selected: true, applied: true, reason: ReasonApplied, generation: r.Generation,
+			v4: st.v4, v6: st.v6, suspended: st.suspended}, false
+	}
+
+	if !st.programmed {
+		id, err := c.alloc()
+		if err != nil {
+			out.reason, out.message = ReasonWriteFailed, err.Error()
+			return out, true
+		}
+		st.id = id
+	}
+	rule := Rule{ID: st.id, Blocks: blocks, Prefixes: want, Suspended: suspended}
+	if err := c.opt.Table.Put(rule, c.opt.Drain); err != nil {
+		if !st.programmed {
+			c.ids[st.id] = false
+		}
+		out.reason, out.message = classify(err), err.Error()
+		if out.reason == ReasonCoversNodeAddress && st.refused != out.reason {
+			c.opt.Recorder.Eventf(r, nil, corev1.EventTypeWarning, out.reason, "Refused",
+				"tenant=%s rule=%s/%s: %s", r.Spec.TenantRef.Name, r.Namespace, r.Name, err)
+		}
+		st.refused = out.reason
+		return out, true
+	}
+	st.refused = ""
+	old := st.prefixes
+	newSet := setOf(append(slices.Clone(want), suspended...))
+	cutSet := setOf(suspended)
+	var added, drained, newlyCut []netip.Prefix
+	for p := range newSet {
+		if _, had := old[p]; !had {
+			added = append(added, p)
+		}
+	}
+	for p := range cutSet {
+		if _, was := st.cut[p]; !was {
+			newlyCut = append(newlyCut, p)
+		}
+	}
+	for p := range old {
+		if _, keep := newSet[p]; !keep {
+			drained = append(drained, p)
+		}
+	}
+	st.programmed, st.fp, st.prefixes, st.cut, st.obj = true, fp, newSet, cutSet, r
+	st.generation, st.graceUntil = r.Generation, time.Time{}
+	st.v4, st.v6, st.suspended = v4n, v6n, int32(len(suspended))
+	c.event(r, EventAddressApplied, added)
+	c.event(r, EventAddressSuspended, newlyCut)
+	if len(drained) > 0 && c.opt.Drain > 0 {
+		c.drains = append(c.drains, now.Add(c.opt.Drain))
+		c.event(r, EventAddressDraining, drained)
+	} else {
+		c.event(r, EventAddressRemoved, drained)
+	}
+	return outcome{selected: true, applied: true, reason: ReasonApplied, generation: r.Generation,
+		v4: v4n, v6: v6n, suspended: st.suspended}, false
+}
+
+func selects(r *bgpv1alpha1.EgressExitRule, shard Shard) bool {
+	sel, err := metav1.LabelSelectorAsSelector(&r.Spec.ShardSelector)
+	if err != nil {
+		return false
+	}
+	return sel.Matches(labels.Set(shard.Labels))
+}
+
+// Sync runs one pass: it reads every rule, programs those that select this
+// shard, removes what the others and the deleted ones held, and reports each
+// rule's per-shard status.
+func (c *Controller) Sync(ctx context.Context) (Result, error) {
+	now := c.opt.Now()
+	var res Result
+	shard, ok, err := c.opt.Shards.Shard(ctx)
+	if err != nil {
+		return res, fmt.Errorf("read this node's EgressShard: %w", err)
+	}
+	if !ok || !shard.Programmed {
+		c.reportSynced(ctx, shard, ok, false, bgpv1alpha1.RulesSyncedReasonSyncing,
+			"this shard has no programmed identity yet")
+		return res, nil
+	}
+	if !c.synced {
+		c.reportSynced(ctx, shard, ok, false, bgpv1alpha1.RulesSyncedReasonSyncing, "the first pass has not finished")
+	}
+
+	var list bgpv1alpha1.EgressExitRuleList
+	if err := c.opt.Client.List(ctx, &list); err != nil {
+		c.reportSynced(ctx, shard, ok, false, bgpv1alpha1.RulesSyncedReasonSyncFailed, err.Error())
+		return res, fmt.Errorf("list EgressExitRules: %w", err)
+	}
+	rules := make([]*bgpv1alpha1.EgressExitRule, 0, len(list.Items))
+	for i := range list.Items {
+		if list.Items[i].DeletionTimestamp.IsZero() {
+			rules = append(rules, &list.Items[i])
+		}
+	}
+	sortByAge(rules)
+	conflicts := findConflicts(rules)
+
+	if !c.adopted {
+		if err := c.adopt(rules); err != nil {
+			c.reportSynced(ctx, shard, ok, false, bgpv1alpha1.RulesSyncedReasonSyncFailed, err.Error())
+			return res, err
+		}
+	}
+
+	var errs []error
+	outcomes := make(map[types.NamespacedName]outcome, len(rules))
+	live := map[types.NamespacedName]bool{}
+	for _, r := range rules {
+		live[keyOf(r)] = true
+	}
+	// Deleted rules go first, so the addresses they held are free for a rule
+	// that takes them over in the same pass.
+	for key, st := range c.states {
+		if live[key] {
+			continue
+		}
+		if err := c.drop(key, st); err != nil {
+			errs = append(errs, err)
+			res.Retry = true
+			continue
+		}
+		delete(c.states, key)
+	}
+	for _, r := range rules {
+		key := keyOf(r)
+		out, retry := c.process(ctx, r, shard, conflicts[key], now)
+		res.Retry = res.Retry || retry
+		outcomes[key] = out
+	}
+
+	if c.dueDrains(now) {
+		if _, err := c.opt.Table.Reap(); err != nil {
+			errs = append(errs, fmt.Errorf("reap expired prefixes: %w", err))
+			res.Retry = true
+		}
+	}
+
+	for _, r := range rules {
+		if err := c.writeStatus(ctx, r, shard, outcomes[keyOf(r)]); err != nil {
+			errs = append(errs, err)
+			res.Retry = true
+		}
+	}
+
+	c.synced = true
+	res.Synced = true
+	c.reportSynced(ctx, shard, ok, true, bgpv1alpha1.RulesSyncedReasonSynced,
+		"every rule that selects this shard has been processed")
+	res.Next = c.next()
+	return res, errors.Join(errs...)
+}
+
+// process decides and carries out one rule's change for this shard.
+func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule, shard Shard, conflict string,
+	now time.Time,
+) (outcome, bool) {
+	key := keyOf(r)
+	st := c.states[key]
+	if st == nil {
+		st = &ruleState{}
+		c.states[key] = st
+	}
+	st.obj = r
+
+	if !selects(r, shard) {
+		if err := c.drop(key, st); err != nil {
+			return outcome{reason: ReasonWriteFailed, message: err.Error()}, true
+		}
+		return outcome{reason: ReasonNotSelected}, false
+	}
+
+	rs, err := resolve(ctx, c.opt.Client, r, shard.Namespace)
+	if err != nil {
+		return outcome{selected: true, reason: ReasonWriteFailed, message: err.Error(),
+			generation: st.generation, v4: st.v4, v6: st.v6, suspended: st.suspended}, true
+	}
+	out := outcome{selected: true, resolved: rs.status, conds: rs.conds}
+	conflictCond := cond(bgpv1alpha1.EgressExitRuleConditionConflicting, metav1.ConditionFalse, "NoConflict",
+		"no older rule holds an overlapping address")
+	if conflict != "" {
+		conflictCond = cond(bgpv1alpha1.EgressExitRuleConditionConflicting, metav1.ConditionTrue,
+			ReasonConflicting, "an older rule holds overlapping addresses: "+conflict)
+	}
+	out.conds = append(out.conds, conflictCond)
+
+	refuse := func(reason, msg string) (outcome, bool) {
+		o := out
+		o.reason, o.message = reason, msg
+		if err := c.drop(key, st); err != nil {
+			o.reason, o.message = ReasonWriteFailed, err.Error()
+			return o, true
+		}
+		return o, false
+	}
+
+	switch {
+	case conflict != "":
+		return refuse(ReasonConflicting, "the rule's addresses overlap an older rule's ("+conflict+
+			"); it programs nothing")
+	case rs.refuse != "":
+		return refuse(rs.refuse, rs.refuseMsg)
+	case rs.unresolved:
+		if !st.programmed {
+			o := out
+			o.reason, o.message = rs.unresolvedReason, rs.unresolvedMsg
+			return o, false
+		}
+		if st.graceUntil.IsZero() {
+			st.graceUntil = now.Add(c.opt.Grace)
+		}
+		if now.Before(st.graceUntil) {
+			o := out
+			o.applied, o.reason, o.generation = true, ReasonRebindGrace, st.generation
+			o.v4, o.v6, o.suspended = st.v4, st.v6, st.suspended
+			o.message = fmt.Sprintf("%s; keeping the previous entries until %s", rs.unresolvedMsg,
+				st.graceUntil.UTC().Format(time.RFC3339))
+			return o, false
+		}
+		return refuse(rs.unresolvedReason, rs.unresolvedMsg)
+	case !shardServes(r, shard):
+		return refuse(ReasonFamilyNotServed, familyMessage(r, shard))
+	}
+
+	applied, retry := c.apply(r, st, rs.wl, shard, now)
+	applied.resolved, applied.conds = out.resolved, out.conds
+	return applied, retry
+}
+
+func shardServes(r *bgpv1alpha1.EgressExitRule, shard Shard) bool {
+	return (len(r.Spec.IPv4Prefixes) == 0 || shard.ServesIPv4) &&
+		(len(r.Spec.IPv6Prefixes) == 0 || shard.ServesIPv6)
+}
+
+func familyMessage(r *bgpv1alpha1.EgressExitRule, shard Shard) string {
+	var fams []string
+	if len(r.Spec.IPv4Prefixes) > 0 && !shard.ServesIPv4 {
+		fams = append(fams, "IPv4")
+	}
+	if len(r.Spec.IPv6Prefixes) > 0 && !shard.ServesIPv6 {
+		fams = append(fams, "IPv6")
+	}
+	return fmt.Sprintf("shard %s has no masquerade address for %s, which the rule uses; it holds none of the "+
+		"rule's entries and flows to the rule's dedicated addresses of that family are not translated by it",
+		shard.Name, strings.Join(fams, " and "))
+}
+
+// adopt matches the rules the datapath already holds, from a previous process,
+// to the rules now read, and removes the rest. A rule keeps its identifier
+// across a restart, so its entries are replaced in place and traffic is not
+// interrupted.
+func (c *Controller) adopt(rules []*bgpv1alpha1.EgressExitRule) error {
+	held, err := c.opt.Table.Held()
+	if err != nil {
+		return fmt.Errorf("read the exit tables: %w", err)
+	}
+	ids := make([]uint32, 0, len(held))
+	for id := range held {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		var owner *bgpv1alpha1.EgressExitRule
+		for _, r := range rules {
+			if _, taken := c.states[keyOf(r)]; taken {
+				continue
+			}
+			v4, v6 := allowList(r)
+			all := append(v4, v6...)
+			if slices.ContainsFunc(held[id], func(h netip.Prefix) bool {
+				return slices.ContainsFunc(all, func(p netip.Prefix) bool { return p.Overlaps(h) })
+			}) {
+				owner = r
+				break
+			}
+		}
+		if owner == nil {
+			if err := c.opt.Table.Remove(id); err != nil {
+				return fmt.Errorf("remove orphaned rule %d: %w", id, err)
+			}
+			continue
+		}
+		c.ids[id] = true
+		c.states[keyOf(owner)] = &ruleState{id: id, obj: owner, prefixes: setOf(held[id]), programmed: true}
+	}
+	c.adopted = true
+	return nil
+}
+
+// dueDrains drops the drain deadlines that have passed and reports whether
+// any had.
+func (c *Controller) dueDrains(now time.Time) bool {
+	due := false
+	kept := c.drains[:0]
+	for _, d := range c.drains {
+		if !now.Before(d) {
+			due = true
+			continue
+		}
+		kept = append(kept, d)
+	}
+	c.drains = kept
+	return due
+}
+
+// next is the earliest deadline the loop has to wake for.
+func (c *Controller) next() time.Time {
+	var next time.Time
+	consider := func(t time.Time) {
+		if !t.IsZero() && (next.IsZero() || t.Before(next)) {
+			next = t
+		}
+	}
+	for _, d := range c.drains {
+		consider(d)
+	}
+	for _, st := range c.states {
+		consider(st.graceUntil)
+	}
+	return next
+}
+
+// SweepSessions removes expired dedicated sessions and gives their places
+// back to their rules.
+func (c *Controller) SweepSessions() (int, error) { return c.opt.Table.ReapSessions() }
