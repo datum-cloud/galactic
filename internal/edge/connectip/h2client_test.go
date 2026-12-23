@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -60,6 +61,8 @@ type h2Client struct {
 	settings chan map[http2.SettingID]uint32
 	streams  map[uint32]*h2Stream
 	done     chan struct{}
+	// dead makes the client send nothing more, not even answers to pings.
+	dead atomic.Bool
 }
 
 // h2Stream is one client request. Its response body is read from body;
@@ -246,6 +249,9 @@ func (c *h2Client) readLoop() {
 func (c *h2Client) write(fn func() error) {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
+	if c.dead.Load() {
+		return
+	}
 	_ = fn()
 }
 

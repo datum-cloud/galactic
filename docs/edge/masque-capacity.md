@@ -35,7 +35,7 @@ The task writes `bin/connectip-load/report.md` and `report.json`.
 - **Churn:** 10 new requests a second, each from a new source address, beside 8 connectors.
 - **Impaired (HTTP/3 only):** 8 connectors whose sockets drop 1% of datagrams each way and delay what they send by 50 ms.
 
-After every scenario the harness closes all clients. It then waits up to 40 s for zero sessions, zero backend sessions, zero QUIC connections, and goroutines back within 8 of the count before the run. The 40 s covers the 30 s QUIC idle timeout, which is how the server learns that a client vanished without closing.
+After every scenario the harness closes all clients. It then waits up to 40 s for zero sessions, zero backend sessions, zero QUIC connections, and goroutines back within 8 of the count before the run. The 40 s covers the 25 s the server takes to notice that a client vanished without closing.
 
 ## Results: loopback, 2026-10-28
 

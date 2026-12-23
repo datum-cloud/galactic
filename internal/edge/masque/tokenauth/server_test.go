@@ -21,6 +21,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -98,7 +99,8 @@ type deviceServer struct {
 	roots  *x509.CertPool
 }
 
-func startDeviceServer(t *testing.T, a masque.Authorizer, limits ...connectip.Limits) *deviceServer {
+// startDeviceServer starts one, whose configuration configure may adjust.
+func startDeviceServer(t *testing.T, a masque.Authorizer, configure ...func(*connectip.Config)) *deviceServer {
 	t.Helper()
 	var lc net.ListenConfig
 	udp, err := lc.ListenPacket(t.Context(), "udp4", "127.0.0.1:0")
@@ -117,15 +119,18 @@ func startDeviceServer(t *testing.T, a masque.Authorizer, limits ...connectip.Li
 		h2:        tcp.Addr().String(),
 		roots:     roots,
 	}
-	srv, err := connectip.NewServer(connectip.Config{
+	cfg := connectip.Config{
 		Authority:      s.authority,
 		TLSConfig:      &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13},
 		Admission:      s.admission,
 		Backend:        idleBackend{},
 		Logger:         slog.New(slog.DiscardHandler),
 		RequestContext: concealed.Frontend,
-		Limits:         append(limits, connectip.Limits{})[0],
-	})
+	}
+	for _, change := range configure {
+		change(&cfg)
+	}
+	srv, err := connectip.NewServer(cfg)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
@@ -394,9 +399,51 @@ func (connectorGrants) Retire(context.Context, masque.Grant) error { return nil 
 // keeps the session until the test ends, and returns the response's status.
 func (s *deviceServer) open(t *testing.T, credential string) int {
 	t.Helper()
+	status, _ := s.openMortal(t, credential)
+	return status
+}
+
+// mortalConn is a client's UDP socket that goes silent both ways once dead, as
+// when the client loses its network or is killed.
+type mortalConn struct {
+	net.PacketConn
+	dead atomic.Bool
+}
+
+func (c *mortalConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	for {
+		n, addr, err := c.PacketConn.ReadFrom(b)
+		if err != nil || !c.dead.Load() {
+			return n, addr, err
+		}
+	}
+}
+
+func (c *mortalConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	if c.dead.Load() {
+		return len(b), nil
+	}
+	return c.PacketConn.WriteTo(b, addr)
+}
+
+// openMortal is open, also returning what kills the client without closing its
+// connection.
+func (s *deviceServer) openMortal(t *testing.T, credential string) (int, func()) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), requestTimeout)
 	defer cancel()
-	qconn, err := quic.DialAddr(ctx, s.h3, &tls.Config{ServerName: testHost, RootCAs: s.roots,
+	udp, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen UDP: %v", err)
+	}
+	sock := &mortalConn{PacketConn: udp}
+	transport := &quic.Transport{Conn: sock}
+	t.Cleanup(func() { _ = transport.Close(); _ = udp.Close() })
+	server, err := net.ResolveUDPAddr("udp4", s.h3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qconn, err := transport.Dial(ctx, server, &tls.Config{ServerName: testHost, RootCAs: s.roots,
 		MinVersion: tls.VersionTLS13, NextProtos: []string{http3.NextProtoH3}},
 		&quic.Config{EnableDatagrams: true, InitialPacketSize: connectip.DefaultInitialPacketSize})
 	if err != nil {
@@ -417,7 +464,49 @@ func (s *deviceServer) open(t *testing.T, credential string) int {
 	if rsp == nil {
 		t.Fatalf("request: %v", err)
 	}
-	return rsp.StatusCode
+	return rsp.StatusCode, func() { sock.dead.Store(true) }
+}
+
+// A workload that is killed and comes back with the same token, as a pod that
+// restarts does, is kept out while its earlier session lasts, however silent
+// that is: only the session's end frees the token, so a copy never gets in
+// beside its owner. The session ends once its client leaves pings unanswered,
+// and the token joins again.
+func TestADeadWorkloadsTokenJoinsOnceItsSessionEnds(t *testing.T) {
+	const ping, idle = 250 * time.Millisecond, time.Second
+	f := newFixture(t)
+	srv := startDeviceServer(t, f.a, func(c *connectip.Config) {
+		c.QUICConfig = &quic.Config{KeepAlivePeriod: ping, MaxIdleTimeout: idle}
+	})
+	token := f.token("1")
+	status, kill := srv.openMortal(t, token)
+	if status != http.StatusOK {
+		t.Fatalf("the workload: status %d", status)
+	}
+	refused := func(when string) {
+		t.Helper()
+		if status := srv.open(t, token); status != http.StatusServiceUnavailable {
+			t.Fatalf("its token %s: status %d, want 503", when, status)
+		}
+		var refusal workloadidentity.RefusalError
+		if got := srv.admission.takeRefusals(); len(got) != 1 || !errors.As(got[0], &refusal) ||
+			refusal.Reason != reasonReused {
+			t.Fatalf("its token %s: refused %v, want %s", when, got, reasonReused)
+		}
+	}
+	// Longer than a client that answers no ping would last.
+	time.Sleep(2 * (ping + idle))
+	refused("while it answers pings")
+	kill()
+	died := time.Now()
+	time.Sleep(idle / 2)
+	refused("while its session is silent")
+	for srv.open(t, token) != http.StatusOK {
+		if time.Since(died) > ping+idle+2*time.Second {
+			t.Fatalf("its token is still refused %v after the workload died", time.Since(died))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // While workloads hold every place they may, a connector still joins, and
@@ -426,7 +515,8 @@ func (s *deviceServer) open(t *testing.T, credential string) int {
 func TestConnectorsReconnectWhileWorkloadsAreAtTheirLimit(t *testing.T) {
 	f := newFixture(t)
 	f.limit(2, 2)
-	srv := startDeviceServer(t, Router{Tokens: f.a, Grants: connectorGrants{}}, connectip.Limits{MaxSessions: 4})
+	srv := startDeviceServer(t, Router{Tokens: f.a, Grants: connectorGrants{}},
+		func(c *connectip.Config) { c.Limits = connectip.Limits{MaxSessions: 4} })
 	for _, id := range []string{"1", "2"} {
 		if status := srv.open(t, f.token(id)); status != http.StatusOK {
 			t.Fatalf("workload %s: status %d", id, status)

@@ -24,12 +24,6 @@ import (
 )
 
 const (
-	// h2IdleTimeout closes an HTTP/2 connection with no open request.
-	h2IdleTimeout = 30 * time.Second
-	// h2PingTimeout bounds a silent HTTP/2 connection: the server pings it
-	// after this long without a frame and closes it if no answer comes in
-	// the same time.
-	h2PingTimeout = 15 * time.Second
 	// h2CloseTimeout bounds how long Close waits for a write in progress
 	// to finish before it resets the stream to unblock the write.
 	h2CloseTimeout = 250 * time.Millisecond
@@ -118,11 +112,21 @@ func (s *Server) countTCP(c net.Conn) (net.Conn, bool) {
 	return nil, false
 }
 
-// countedConn runs done once, when it is first closed.
+// countedConn runs done once, when it is first closed, and records when its
+// client was last heard from.
 type countedConn struct {
 	net.Conn
-	once sync.Once
-	done func()
+	once  sync.Once
+	done  func()
+	heard lastHeard
+}
+
+func (c *countedConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 {
+		c.heard.mark()
+	}
+	return n, err
 }
 
 func (c *countedConn) Close() error {

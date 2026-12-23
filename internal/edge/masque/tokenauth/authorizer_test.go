@@ -78,6 +78,8 @@ func TestAuthorizeIssuesAGrant(t *testing.T) {
 		t.Errorf("authorization %q, revision %d", g.Authorization, g.Revision)
 	case g.EndpointRef != nil:
 		t.Errorf("endpoint %+v, want none for a request that came through none", *g.EndpointRef)
+	case !g.SingleRequest:
+		t.Error("a bearer token's grant would be kept for a reconnect that can't take it over")
 	}
 	if Owns(masque.Grant{Authorization: testAuthorizationID}) {
 		t.Error("Owns claimed a grant authority's grant")
@@ -1136,6 +1138,92 @@ func TestAProjectTakesOnlyItsShare(t *testing.T) {
 	if _, err := join(testVPC, waiting); err != nil {
 		t.Fatalf("the refused token once a session ended: %v", err)
 	}
+}
+
+// A workload that lost its connection and returns with a new token finds its
+// project full, partly of its own earlier session. Once that session's client
+// has gone silent the workload is asked back soon, since the session is about
+// to end. Nobody else is: not a workload with another subject, issuer or
+// project, nor one whose subject has only sessions that still answer. Its
+// token isn't spent, and a credential that fails its checks is refused as if
+// there were no such session.
+func TestAWorkloadItsOwnDeadSessionKeepsOutIsAskedBackSoon(t *testing.T) {
+	f := newFixture(t)
+	f.limit(10, 2)
+	other, _ := f.addProject("project-2", "default")
+	gone := map[string]*bool{}
+	token := func(id, subject, project string) string {
+		return f.tokenWith(id, f.now, f.now.Add(testLifetime), map[string]any{claimSubject: subject,
+			claimAudience: "https://" + testHost + "/projects/" + project})
+	}
+	join := func(vpc, id, subject, project string) (masque.Grant, error) {
+		gone[id] = new(bool)
+		ctx := connectip.WithSilence(hostContext(), func() bool { return *gone[id] })
+		return f.a.Authorize(ctx, token(id, subject, project), vpc)
+	}
+	const mover, stranger = "mover", "stranger"
+	first, err := join(testVPC, "1", mover, testNamespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range [][4]string{{testVPC, "2", mover, testNamespace}, {other, "3", stranger, "project-2"},
+		{other, "4", stranger, "project-2"}} {
+		if _, err := join(s[0], s[1], s[2], s[3]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	askedBack := func(when, vpc, subject, project string, after time.Duration) {
+		t.Helper()
+		_, err := join(vpc, "waiting", subject, project)
+		retry, isRetry := errors.AsType[*connectip.RetryAfterError](err)
+		limit, isLimit := errors.AsType[*limitError](err)
+		if !isRetry || retry.After != after || !isLimit || limit.reason != refusedTenantFull {
+			t.Fatalf("%s: %v, want %s after %v", when, err, refusedTenantFull, after)
+		}
+	}
+	askedBack("every session answers", testVPC, mover, testNamespace, 30*time.Second)
+	*gone["1"] = true
+	askedBack("its session is silent", testVPC, mover, testNamespace, 5*time.Second)
+	askedBack("another subject", testVPC, stranger, testNamespace, 30*time.Second)
+	askedBack("another project", other, mover, "project-2", 30*time.Second)
+	f.a.sessions[first.Authorization].issuer = "https://another.example"
+	askedBack("another issuer", testVPC, mover, testNamespace, 30*time.Second)
+	f.a.sessions[first.Authorization].issuer = testIssuer
+
+	forged := newFixture(t)
+	for when, bad := range map[string]string{
+		"a forged token": forged.tokenWith("forged", f.now, f.now.Add(testLifetime), map[string]any{claimSubject: mover}),
+		"an expired token": f.tokenWith("expired", f.now.Add(-testLifetime), f.now.Add(-time.Hour),
+			map[string]any{claimSubject: mover}),
+	} {
+		_, err := f.a.Authorize(hostContext(), bad, testVPC)
+		if _, retry := errors.AsType[*connectip.RetryAfterError](err); retry ||
+			!errors.Is(err, connectip.ErrUnauthenticated) {
+			t.Fatalf("%s: %v, want unauthenticated with no retry", when, err)
+		}
+	}
+
+	if err := f.a.Retire(context.Background(), first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := join(testVPC, "waiting", mover, testNamespace); err != nil {
+		t.Fatalf("the refused token once the dead session ended: %v", err)
+	}
+}
+
+// A token with no subject says nothing about whose session has gone silent.
+func TestATokenWithNoSubjectIsAskedBackLater(t *testing.T) {
+	f := newFixture(t)
+	f.limit(1, 1)
+	silent := connectip.WithSilence(hostContext(), func() bool { return true })
+	without := func(id string) string {
+		return f.tokenWith(id, f.now, f.now.Add(testLifetime), map[string]any{claimSubject: ""})
+	}
+	if _, err := f.a.Authorize(silent, without("1"), testVPC); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.a.Authorize(silent, without("2"), testVPC)
+	noPlace(t, "with a silent session that has no subject either", err, refusedTenantFull)
 }
 
 // The defaults admit half as many workloads as a provider serves sessions.
