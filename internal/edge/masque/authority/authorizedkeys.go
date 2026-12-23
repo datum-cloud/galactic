@@ -684,7 +684,7 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 			r.Revision, r.EndpointRevision = existing.Revision+1, current
 		}
 	}
-	prefix, refusal := c.ranges(ctx, key, r, existing, name, records, held)
+	out, refusal := c.ranges(ctx, key, r, existing, name, records, held)
 	if refusal != nil {
 		return *refusal
 	}
@@ -704,8 +704,8 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 		return transient(err)
 	}
 	records[name] = r
-	return keyOutcome{keep: []string{name}, report: true, ready: true, reason: ReasonAuthorized,
-		detail: "the key may authenticate to " + r.EndpointHostname, prefix: prefix}
+	out.keep = []string{name}
+	return out
 }
 
 // grantEndpoint resolves the endpoint ref names and returns it with its
@@ -735,9 +735,16 @@ func endpointUnavailable(key *galacticv1alpha1.MASQUEAuthorizedKey, existing *Re
 // ranges settles the /96 of r: its assigned one, checked against what else
 // holds ranges in the VPC, or else its ledger entry's. It moves r to a new
 // revision when the ranges differ from existing's, so nothing issued for
-// the earlier ones carries over. A non-nil outcome refuses the key.
+// the earlier ones carries over. A non-nil refusal refuses the key. Otherwise
+// out is what to report once r is written: that the key is authorized, or, when
+// existing is its own record with these assigned ranges, what overlaps them.
 func (c *AuthorizedKeyController) ranges(ctx context.Context, key *galacticv1alpha1.MASQUEAuthorizedKey,
-	r, existing *Record, name string, records map[string]*Record, held *heldRanges) (netip.Prefix, *keyOutcome) {
+	r, existing *Record, name string, records map[string]*Record, held *heldRanges) (out keyOutcome,
+	refusal *keyOutcome) {
+	authorized := func(prefix netip.Prefix) keyOutcome {
+		return keyOutcome{report: true, ready: true, reason: ReasonAuthorized,
+			detail: "the key may authenticate to " + r.EndpointHostname, prefix: prefix}
+	}
 	transient := func(err error) *keyOutcome { return &keyOutcome{keep: owned(key, records), err: err} }
 	moved := existing != nil && !sameAssignment(existing.Assigned, r.Assigned) && r.Revision == existing.Revision
 	if r.Assigned == nil {
@@ -745,21 +752,34 @@ func (c *AuthorizedKeyController) ranges(ctx context.Context, key *galacticv1alp
 		switch {
 		case errors.Is(err, ErrLedgerMissing):
 			out := refused(ReasonAllocationFailed, msgLedgerMissing)
-			return netip.Prefix{}, &out
+			return keyOutcome{}, &out
 		case err != nil && ledgerFailure(err) == "":
-			return netip.Prefix{}, transient(err)
+			return keyOutcome{}, transient(err)
 		case err != nil:
 			out := transient(err)
 			out.report, out.failed, out.reason, out.detail = true, true, ReasonAllocationFailed, ledgerFailure(err)
-			return netip.Prefix{}, out
+			return keyOutcome{}, out
 		}
 		if moved {
 			r.Revision = existing.Revision + 1
 		}
-		return e.Prefix, nil
+		return authorized(e.Prefix), nil
+	}
+	// A record already written with these ranges held them first. It stays, so
+	// it still takes the key's changes, which may take access away. A grant that
+	// a revoked or replaced endpoint ended isn't renewed until the conflict is
+	// over.
+	written := existing != nil && existing.Owner == string(key.UID) && sameAssignment(existing.Assigned, r.Assigned)
+	conflict := func(out keyOutcome) (keyOutcome, *keyOutcome) {
+		if written {
+			r.EndpointHostname, r.EndpointRevision = existing.EndpointHostname, existing.EndpointRevision
+			r.Revision = existing.Revision
+			return out, nil
+		}
+		return keyOutcome{}, &out
 	}
 	if held.err != nil {
-		return netip.Prefix{}, transient(held.err)
+		return conflict(*transient(held.err))
 	}
 	holder, pool := held.holder(r, name, records), false
 	if holder == "" {
@@ -769,16 +789,12 @@ func (c *AuthorizedKeyController) ranges(ctx context.Context, key *galacticv1alp
 	if holder != "" {
 		out := refused(ReasonPrefixConflict, "the assigned ranges overlap those of "+holder)
 		out.pool = pool
-		if existing != nil && existing.Owner == string(key.UID) && !moved {
-			// The record held the ranges first; it stays.
-			out.keep = []string{name}
-		}
-		return netip.Prefix{}, &out
+		return conflict(out)
 	}
 	if moved {
 		r.Revision = existing.Revision + 1
 	}
-	return r.Assigned.Prefix, nil
+	return authorized(r.Assigned.Prefix), nil
 }
 
 // Directions of a key's traffic policy, as PolicyName takes them.

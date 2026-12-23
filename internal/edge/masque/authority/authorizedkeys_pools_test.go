@@ -13,11 +13,13 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
+	"go.datum.net/galactic/internal/edge/connectip"
 	"go.datum.net/galactic/internal/edge/masque/tokenauth"
 	"go.datum.net/galactic/internal/edge/masque/wake"
 )
@@ -97,19 +99,6 @@ func TestAssignedRangesOverAWorkloadPool(t *testing.T) {
 		e.sync()
 		e.wantReason(k, metav1.ConditionTrue, ReasonAuthorized)
 	})
-	t.Run("a record from before the pool stays", func(t *testing.T) {
-		e := newKeyEnv(t)
-		k := assign(authorizedKey("key", "eeeeeeee-0000-4000-8000-000000000001", key), "fd20:a1b:2c3d:30:0:1::/96", freePool)
-		e.create(k)
-		e.sync()
-		revision := e.record(key).Revision
-		e.create(workloadPool("pool", e.vpcUID, poolPrefix, poolClients))
-		e.sync()
-		conflicts(e, k)
-		if r := e.record(key); r == nil || r.Revision != revision {
-			t.Fatalf("record %+v, want revision %d", r, revision)
-		}
-	})
 	t.Run("a failed read of the pools stops new assignments, not revocations", func(t *testing.T) {
 		e := newKeyEnv(t)
 		gone := assign(authorizedKey("gone", "eeeeeeee-0000-4000-8000-000000000001", key), assignedPrefix, assignedPool)
@@ -134,6 +123,124 @@ func TestAssignedRangesOverAWorkloadPool(t *testing.T) {
 		}
 		if e.record(key) != nil || e.record(fresh) != nil {
 			t.Fatal("want the deleted key's record gone and none for the new key")
+		}
+	})
+}
+
+// TestAKeyTakesItsChangesDuringAnOverlap covers a key whose record was written
+// before something came to hold its ranges: the key reports the conflict, and a
+// traffic rule and a route it changes are still applied to that record.
+func TestAKeyTakesItsChangesDuringAnOverlap(t *testing.T) {
+	const prefix = "fd20:a1b:2c3d:30:0:1::/96"
+	ctx := context.Background()
+	key := publicHex(seededKey(25))
+	written := func(t *testing.T) (*keyEnv, *galacticv1alpha1.MASQUEAuthorizedKey, int64) {
+		t.Helper()
+		e := newKeyEnv(t)
+		k := assign(authorizedKey("key", "eeeeeeee-0000-4000-8000-000000000004", key), prefix, freePool)
+		k.Spec.TrafficPolicy = &galacticv1alpha1.MASQUEAuthorizedKeyTrafficPolicy{Egress: allowPrivate("out")}
+		e.create(k)
+		e.sync()
+		e.wantReason(k, metav1.ConditionTrue, ReasonAuthorized)
+		return e, k, e.record(key).Revision
+	}
+	change := func(e *keyEnv, k *galacticv1alpha1.MASQUEAuthorizedKey) {
+		e.update(k, func(k *galacticv1alpha1.MASQUEAuthorizedKey) {
+			k.Spec.TrafficPolicy.Egress.Rules[0].Action = galacticv1alpha1.ActionDeny
+			k.Spec.Routes = []string{changedRoute}
+		})
+	}
+	applied := func(t *testing.T, e *keyEnv, revision int64) {
+		t.Helper()
+		r := e.record(key)
+		if r == nil || r.Revision != revision || r.Assigned.Prefix.String() != prefix ||
+			len(r.Routes) != 1 || r.Routes[0].String() != changedRoute {
+			t.Fatalf("record %+v, want revision %d with route %s", r, revision, changedRoute)
+		}
+		var p galacticv1alpha1.TrafficPolicy
+		if err := e.c.Get(ctx, client.ObjectKey{Namespace: tenantNS, Name: PolicyName(r.Connector, policyEgress)},
+			&p); err != nil || p.Spec.Rules[0].Action != galacticv1alpha1.ActionDeny {
+			t.Fatalf("egress policy %+v, %v, want the changed rule", p.Spec, err)
+		}
+	}
+
+	for name, overlap := range map[string]func(e *keyEnv) client.Object{
+		"a pool": func(e *keyEnv) client.Object {
+			return workloadPool("pool", e.vpcUID, "fd20:a1b:2c3d:30::/80", "fd20:a1b:2c3d:31::/120")
+		},
+		"a ledger that cannot be read": func(e *keyEnv) client.Object {
+			return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: LedgerName(e.vpcUID, cell2),
+				Labels: map[string]string{LabelLedger: yes}}, Data: map[string]string{ledgerKey: "{"}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, k, revision := written(t)
+			e.create(overlap(e))
+			change(e, k)
+			e.sync()
+			e.wantReason(k, metav1.ConditionFalse, ReasonPrefixConflict)
+			applied(t, e, revision)
+		})
+		t.Run(name+", its endpoint revoked and enabled again", func(t *testing.T) {
+			e, k, revision := written(t)
+			a := &Authority{Client: e.c, Namespace: testNS, Provider: testProvider, Cell: testCell}
+			if err := a.endpoint(ctx, e.record(key)); err != nil {
+				t.Fatalf("the endpoint before it was revoked: %v", err)
+			}
+			held := overlap(e)
+			e.create(held)
+			e.endpoint.Spec.Revision = 3
+			if err := e.c.Update(ctx, e.endpoint); err != nil {
+				t.Fatal(err)
+			}
+			putFence(t, e.c, e.endpoint, 2)
+			change(e, k)
+			e.sync()
+			e.wantReason(k, metav1.ConditionFalse, ReasonPrefixConflict)
+			applied(t, e, revision)
+			if err := a.endpoint(ctx, e.record(key)); !errors.Is(err, connectip.ErrForbidden) {
+				t.Fatalf("a key in conflict on a revoked grant: %v, want ErrForbidden", err)
+			}
+			if err := e.c.Delete(ctx, held); err != nil {
+				t.Fatal(err)
+			}
+			e.sync()
+			e.wantReason(k, metav1.ConditionTrue, ReasonAuthorized)
+			applied(t, e, revision+1)
+			if err := a.endpoint(ctx, e.record(key)); err != nil {
+				t.Fatalf("the endpoint once the conflict is over: %v", err)
+			}
+		})
+	}
+	t.Run("pools that cannot be listed", func(t *testing.T) {
+		e, k, revision := written(t)
+		change(e, k)
+		e.ctl.Client = interceptor.NewClient(e.c.(client.WithWatch), interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*galacticv1alpha1.EdgeServiceList); ok {
+					return errors.New("pools unavailable")
+				}
+				return c.List(ctx, list, opts...)
+			},
+		})
+		if err := e.ctl.Sync(ctx); err == nil || !strings.Contains(err.Error(), "pools unavailable") {
+			t.Fatalf("Sync without the pools = %v", err)
+		}
+		applied(t, e, revision)
+	})
+	t.Run("new ranges over a pool are refused, whatever else changed", func(t *testing.T) {
+		e, k, _ := written(t)
+		e.create(workloadPool("pool", e.vpcUID, "fd20:a1b:2c3d:32::/80", "fd20:a1b:2c3d:33::/120"))
+		e.endpoint.Spec.Revision = 2
+		if err := e.c.Update(ctx, e.endpoint); err != nil {
+			t.Fatal(err)
+		}
+		putFence(t, e.c, e.endpoint, 1)
+		e.update(k, func(k *galacticv1alpha1.MASQUEAuthorizedKey) { k.Spec.Prefix = "fd20:a1b:2c3d:32:0:1::/96" })
+		e.sync()
+		e.wantReason(k, metav1.ConditionFalse, ReasonPrefixConflict)
+		if r := e.record(key); r != nil {
+			t.Fatalf("a key moved onto a pool keeps the record %+v", r)
 		}
 	})
 }
