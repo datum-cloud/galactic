@@ -302,3 +302,61 @@ func TestLocalPair_TenantErrorLeavesFromThePublicAddress(t *testing.T) {
 	}
 	assertICMP6Checksum(t, localPub6, localDest6, msg)
 }
+
+// TestTenantICMPError_HopLimitAndTruncation covers an error that arrives with
+// its hop limit spent, which is dropped like any tenant packet, and one whose
+// quote is cut before the ports it is matched on.
+func TestTenantICMPError_HopLimitAndTruncation(t *testing.T) {
+	tests := []struct {
+		name   string
+		nat64  bool
+		build  func(f nat64Fixture, dst netip.Addr) []byte
+		reason uint32
+	}{
+		{
+			name: "nat66 hop limit spent", reason: DropReasonNatHopLimitExceeded,
+			build: func(f nat64Fixture, dst netip.Addr) []byte {
+				return setInnerHopLimit(f.tenantError(dst, icmpv6PacketTooBig, 0, 1280,
+					f.peerQuote(t, dst, encappedSrcPort)), 1)
+			},
+		},
+		{
+			name: "nat64 hop limit spent", nat64: true, reason: DropReasonNatHopLimitExceeded,
+			build: func(f nat64Fixture, dst netip.Addr) []byte {
+				return setInnerHopLimit(f.tenantError(dst, icmpv6PacketTooBig, 0, 1280,
+					f.peerQuote(t, dst, encappedSrcPort)), 1)
+			},
+		},
+		{
+			name: "nat66 quote cut before the ports", reason: DropReasonNat66ICMPMalformed,
+			build: func(f nat64Fixture, dst netip.Addr) []byte {
+				return f.tenantError(dst, icmpv6PacketTooBig, 0, 1280, f.peerQuote(t, dst, encappedSrcPort)[:ip6Len+2])
+			},
+		},
+		{
+			name: "nat64 quote cut before the ports", nat64: true, reason: DropReasonNat64ICMPMalformed,
+			build: func(f nat64Fixture, dst netip.Addr) []byte {
+				return f.tenantError(dst, icmpv6PacketTooBig, 0, 1280, f.peerQuote(t, dst, encappedSrcPort)[:ip6Len+4])
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newNAT64Fixture(t, 0)
+			dst := f.peer
+			if tt.nat64 {
+				dst = f.synth
+				f.sendUDP64(t, []byte("out"))
+			} else {
+				f.sendUDP(t)
+			}
+			ret, _ := f.run(t, tt.build(f, dst))
+			if ret != xdpDrop {
+				t.Errorf("verdict = %d, want XDP_DROP (%d)", ret, xdpDrop)
+			}
+			if got := sumPerCPU(t, f.objs.DropReasons, tt.reason); got != 1 {
+				t.Errorf("drop reason %d = %d, want 1", tt.reason, got)
+			}
+		})
+	}
+}
