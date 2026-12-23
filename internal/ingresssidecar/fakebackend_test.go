@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 )
 
 // fakeBackend is an in-memory Backend for tests — no real kernel calls, so
@@ -18,6 +19,9 @@ import (
 // required pre-merge step, not something a unit test can stand in for).
 type fakeBackend struct {
 	mu sync.Mutex
+
+	// loaded is the pod's load marker.
+	loaded atomic.Bool
 
 	nextTableID uint32
 	vrfs        map[string]uint32      // vpc -> tableID
@@ -132,6 +136,13 @@ func (f *fakeBackend) RemoveRoute(prefix *net.IPNet, tableID uint32) error {
 	delete(f.routes, key)
 	return nil
 }
+
+func (f *fakeBackend) MarkLoaded() error {
+	f.loaded.Store(true)
+	return nil
+}
+
+func (f *fakeBackend) Loaded() bool { return f.loaded.Load() }
 
 func (f *fakeBackend) ListVRFs() ([]VRFInfo, error) {
 	f.mu.Lock()

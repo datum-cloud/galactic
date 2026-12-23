@@ -40,3 +40,30 @@ server.
 
 The socket need not exist when the sidecar starts. Client-go retries, and the
 connection succeeds once the proxy is serving.
+
+## When the Kubernetes API is unreachable
+
+The sidecar keeps running and retrying, and removes no VRF or route because of
+it. The sidecar serves `/healthz` and `/readyz` on port 9183, which is not
+configurable. `/readyz` passes once the EndpointSlices have been listed, so
+during an outage a new pod takes no traffic, and a rollout stops there. A route
+that fails to install does not affect readiness. It shows in
+`galactic_ingress_sidecar_route_claims_apply_pending` and
+`galactic_ingress_sidecar_operations_total{result="error"}`.
+
+Once ready, the sidecar stays ready, and records it in the alias of the pod's
+loopback link. That record lasts as long as the pod's network namespace, like
+the VRFs and routes. A container that restarts during an outage is therefore
+ready if an earlier one was, also on a proxy with no VPC route. A new pod or a
+rebooted node starts without the record. Backends that change during an outage
+are not seen until the API is back.
+
+The sidecar still exits with an error when the EndpointSlice watch has not
+synced after 2 minutes of the API answering, for example with missing RBAC, a
+failed TLS handshake or an endpoint that does not speak TLS. Time without an
+answer does not count.
+
+`galactic_ingress_sidecar_api_connected` is 0 while the sidecar cannot read the
+API, `galactic_ingress_sidecar_api_last_success_timestamp_seconds` is the time
+of the last successful read, and `galactic_ingress_sidecar_api_synced` is 1 once
+the EndpointSlice watch has synced since the sidecar started.

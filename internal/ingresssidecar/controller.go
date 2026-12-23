@@ -122,6 +122,9 @@ var (
 func RunStartup(ctx context.Context, reader client.Reader, store *Store, interval time.Duration,
 	metrics *LifecycleMetrics,
 ) {
+	if store.backend.Loaded() {
+		store.ready.Store(true)
+	}
 	delay := seedRetryInitial
 	for {
 		metrics.setStage(StageSeed, StatusRunning)
@@ -148,6 +151,7 @@ func RunStartup(ctx context.Context, reader client.Reader, store *Store, interva
 		return
 	}
 	metrics.startupComplete()
+	store.markLoaded()
 	runSweeps(ctx, store, interval, metrics, adopted)
 }
 
@@ -217,5 +221,6 @@ func runSweeps(ctx context.Context, store *Store, interval time.Duration, metric
 		start := metrics.sweepStart()
 		store.Sweep(ctx, time.Now())
 		metrics.sweepDone(start)
+		store.markLoaded()
 	}
 }
