@@ -244,10 +244,13 @@ the sessions of a workload that holds an exit rule in a table of their own,
 which never evicts. It holds 65536 sessions, two rows each. The budget is the
 number of those sessions one rule may hold open; a rule at its budget refuses
 new dedicated sessions and counts them, and no other rule's sessions and no
-shared session is touched. It must be between 1 and 32768, half the table. The
-budgets of all rules together should fit in the table: a session that finds it
-full is refused too, and counted as `exit_table_full` rather than
-`exit_budget`. The drain limit is the longest a removed exit prefix may keep
+shared session is touched. It must be between 1 and 32768, half the table. `ExitTables.Put`
+refuses a rule that takes the budgets of all rules together past the
+table's 65536 sessions, so a rule under its budget is never refused by the full
+table because of its neighbours; `exit_table_full` is therefore not expected
+while the control plane keeps to this, and is counted apart from
+`exit_budget` if it ever happens. The refusal is an error that the dedicated egress
+controller reports in a rule's status. The drain limit is the longest a removed exit prefix may keep
 claiming its replies, a Go duration between `1s` and `1h`. Zero, or a value
 above the maximum, is refused at startup. Nothing translates dedicated flows
 yet; these settings size the state that the translation paths use.
@@ -262,13 +265,25 @@ shard's own SID, so it is the shard's constant. On a pair's NAT end, which
 carries a bare packet from a workload on the shard's own node, it is the VPC's
 Argument. The IPv4 and IPv6 translation paths will read both from the packet
 they already parse and look the rule up with them; nothing in them does yet.
-Whatever writes rules must therefore write two entries for each workload block,
-one with the shard's `tenant_arg` and one with the VPC's, both with the same
-`encap_src`, and write them again when the workload moves to another node. A
-rule's exit prefixes must not overlap another rule's, and must not contain the
-shard's own shared addresses. Sweeping the session rows a rule leaves behind is
-the control plane's job; the datapath frees an expired row when a lookup or an
-admission finds it.
+A rule holds a set of such entries and `Put` replaces the whole set at once,
+with rollback if a write fails: one entry for each private block of the
+workload, for each `tenant_arg` its packets carry, on each node it runs on. A
+workload whose packets can arrive both ways therefore needs two entries for each
+block, one with the shard's `tenant_arg` and one with the VPC's, both with the
+same `encap_src`. A move to another node is two calls: a set holding the old and
+the new entries, then one holding only the new, so both nodes resolve until the
+old entries are removed. An entry another rule holds for the same tenant is a
+conflict. A rule's exit prefixes must not overlap another rule's, and must not
+contain the shard's own shared addresses, mapped IPv4 ones included. `Put` also
+deletes expired draining entries that overlap the new prefixes, since an expired
+host entry would win the longest match over a live subnet that covers it.
+
+The datapath frees an expired session row only when its key comes back, so a
+rule with short flows on new source ports would stay at its budget. The control
+plane runs `ExitTables.ReapSessions` periodically: it deletes expired rows and
+gives each rule the places of the forward rows it removed, never below zero. A
+place the datapath takes in the same instant can be lost, a few places for a
+few microseconds; `Remove` resets the count.
 
 **`GALACTIC_NAT_SRV6_SOURCE_FILTER`**
 The datapath's SRv6 source filter mode: `off`, `audit` or `enforce`.

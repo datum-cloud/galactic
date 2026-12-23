@@ -1006,14 +1006,16 @@ static NAT_ALWAYS_INLINE void count_local(__u32 stat)
 // and touches nobody else's. A session is two rows, a forward row marked
 // NAT_EXIT_ROW_FWD and a reverse row, and it counts once against its rule's
 // budget, through its forward row. The table holds NAT_EXIT_CONN_ENTRIES / 2
-// sessions, so the budgets of all rules together should fit in that; a rule
-// whose sessions find the table full is refused and counted separately from a
-// rule at its budget.
+// sessions. The control plane refuses a rule that takes the budgets of all rules
+// together past that, so a rule under its budget never finds the table full
+// because of the others; a session that does is refused and counted separately
+// from a rule at its budget.
 //
 // A row carries its own expiry (expires_ns, on the monotonic clock). A row that
 // is found expired is removed on the spot, by a lookup or by an admission that
-// finds it in the way; the control plane removes the rest by calling
-// nat_exit_probe's reap operation on each expired row it finds.
+// finds it in the way; the control plane removes the rest by sweeping the
+// table, deleting each expired row and giving its rule the place of each forward
+// row removed.
 
 #define NAT_EXIT_MAX_RULES 16384
 #define NAT_EXIT_BLOCK_ENTRIES 65536

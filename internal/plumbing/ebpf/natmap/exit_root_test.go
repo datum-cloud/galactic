@@ -51,7 +51,7 @@ func TestExitTablesOverLoadedMaps(t *testing.T) {
 		Grace:       time.Millisecond,
 	}
 	rule := ExitRule{
-		ID: 3, EncapSrc: netip.MustParseAddr("fc00:1::5"), TenantArg: 0x1234, Block: netip.MustParsePrefix("fd00:3::/96"),
+		ID: 3, Blocks: oneBlock(netip.MustParseAddr("fc00:1::5"), 0x1234, netip.MustParsePrefix("fd00:3::/96")),
 		Prefixes: []netip.Prefix{
 			netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("192.0.2.9/32"),
 			netip.MustParsePrefix("2001:db8:3::/48"),
@@ -164,7 +164,7 @@ func TestExitPut4096PrefixesOverLoadedMaps(t *testing.T) {
 		ps = append(ps, netip.MustParsePrefix(fmt.Sprintf("203.0.%d.%d/32", i/256, i%256)))
 		ps = append(ps, netip.MustParsePrefix(fmt.Sprintf("2001:db8:5::%x/128", i)))
 	}
-	rule := ExitRule{ID: 9, EncapSrc: netip.MustParseAddr("fc00:1::9"), Block: netip.MustParsePrefix("fd00:9::/96"),
+	rule := ExitRule{ID: 9, Blocks: oneBlock(netip.MustParseAddr("fc00:1::9"), 0, netip.MustParsePrefix("fd00:9::/96")),
 		Prefixes: ps}
 	if err := tables.Put(rule, 0); err != nil {
 		t.Fatalf("Put: %v", err)
@@ -177,5 +177,78 @@ func TestExitPut4096PrefixesOverLoadedMaps(t *testing.T) {
 		if err != nil || !ok || m.RuleID != 9 {
 			t.Fatalf("LookupExit(%s) = %+v, %v, %v; want rule 9", p.Addr(), m, ok, err)
 		}
+	}
+}
+
+// TestExitReapSessionsOverLoadedMaps fills a rule's budget with short flows on
+// new ports, and checks that the sweep gives their places back and leaves a
+// live session alone, against the datapath's own admission.
+func TestExitReapSessionsOverLoadedMaps(t *testing.T) {
+	requireRoot(t)
+	var objs natprog.NatObjects
+	if err := natprog.LoadNatObjects(&objs, nil); err != nil {
+		t.Fatalf("load objects: %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	tables := &ExitTables{
+		Block:    KernelTable{Map: objs.NatExitBlock},
+		Addr:     KernelTable{Map: objs.NatExitAddr},
+		Rules:    KernelTable{Map: objs.NatExitRule},
+		Conns:    KernelTable{Map: objs.NatExitConnTable},
+		Sessions: KernelTable{Map: objs.NatExitSessions},
+		Settings: DefaultExitSettings(),
+		Now:      func() (uint64, error) { return 5000, nil },
+	}
+	rule := ExitRule{ID: 5, Budget: 4, Prefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
+		Blocks: oneBlock(netip.MustParseAddr("fc00:1::5"), 0, netip.MustParsePrefix("fd00:5::/96"))}
+	if err := tables.Put(rule, 0); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	admit := func(n int, now, expires uint64) uint32 {
+		t.Helper()
+		fwd := natprog.NatConnKey{Family: 4, Proto: 17, Sport: uint16(n), Dport: 443}
+		fwd.Saddr[15] = byte(n)
+		rev := natprog.NatConnKey{Family: 4, Proto: 17, Sport: 443, Dport: uint16(n)}
+		rev.Daddr[15] = byte(n)
+		args := natprog.NatExitProbeArgs{Op: natprog.ExitProbeAdmit, RuleId: 5, NowNs: now, Fwd: fwd, Rev: rev}
+		args.Val.ExpiresNs = expires
+		if err := objs.NatExitProbeArgs.Put(uint32(0), args); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := objs.NatExitProbe.Test(make([]byte, 64)); err != nil {
+			t.Fatal(err)
+		}
+		var out natprog.NatExitProbeArgs
+		if err := objs.NatExitProbeArgs.Lookup(uint32(0), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Status
+	}
+
+	for n := 1; n <= 3; n++ {
+		if got := admit(n, 1000, 2000); got != natprog.ExitAdmitOK {
+			t.Fatalf("admit %d = %d, want ok", n, got)
+		}
+	}
+	if got := admit(4, 1000, 1<<60); got != natprog.ExitAdmitOK {
+		t.Fatalf("admit of the live session = %d, want ok", got)
+	}
+	if got := admit(5, 1000, 2000); got != natprog.ExitAdmitBudget {
+		t.Fatalf("admit past the budget = %d, want the budget refusal", got)
+	}
+
+	freed, err := tables.ReapSessions()
+	if err != nil || freed != 3 {
+		t.Fatalf("ReapSessions = %d, %v; want 3 freed", freed, err)
+	}
+	c, err := tables.Counts(5)
+	if err != nil || c.Sessions != 1 {
+		t.Fatalf("Counts after the sweep = %+v, %v; want 1 session", c, err)
+	}
+	if got := admit(5, 5000, 1<<60); got != natprog.ExitAdmitOK {
+		t.Errorf("admit after the sweep = %d, want ok", got)
+	}
+	if freed, err := tables.ReapSessions(); err != nil || freed != 0 {
+		t.Errorf("a second sweep freed %d, %v; want 0", freed, err)
 	}
 }

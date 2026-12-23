@@ -149,11 +149,11 @@ func mustLookupExit(t *testing.T, tb *ExitTables, addr string) (ExitMatch, bool)
 func TestExitBlockLookupKeyedByTenant(t *testing.T) {
 	f := newExitFixture(t)
 	block := netip.MustParsePrefix("fd00:1::/96")
-	if err := f.tables.Put(ExitRule{ID: 1, EncapSrc: encap(100), Block: block,
+	if err := f.tables.Put(ExitRule{ID: 1, Blocks: oneBlock(encap(100), 0, block),
 		Prefixes: prefixes("192.0.2.0/24")}, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.tables.Put(ExitRule{ID: 2, EncapSrc: encap(200), Block: block,
+	if err := f.tables.Put(ExitRule{ID: 2, Blocks: oneBlock(encap(200), 0, block),
 		Prefixes: prefixes("198.51.100.0/24")}, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -178,11 +178,11 @@ func TestExitBlockLookupKeyedByTenant(t *testing.T) {
 func TestExitLookupFamiliesAndHostEntries(t *testing.T) {
 	f := newExitFixture(t)
 	block := netip.MustParsePrefix("fd00:1::/96")
-	if err := f.tables.Put(ExitRule{ID: 1, EncapSrc: encap(1), Block: block,
+	if err := f.tables.Put(ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, block),
 		Prefixes: prefixes("192.0.2.0/24", "2001:db8:1::/48")}, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.tables.Put(ExitRule{ID: 2, EncapSrc: encap(2), Block: block,
+	if err := f.tables.Put(ExitRule{ID: 2, Blocks: oneBlock(encap(2), 0, block),
 		Prefixes: prefixes("198.51.100.7/32", "2001:db8:2::7/128")}, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +214,7 @@ func TestExit4096PrefixesOfOneRule(t *testing.T) {
 		ps = append(ps, netip.MustParsePrefix(fmt.Sprintf("203.0.%d.%d/32", i/256, i%256)))
 		ps = append(ps, netip.MustParsePrefix(fmt.Sprintf("2001:db8:5::%x/128", i)))
 	}
-	rule := ExitRule{ID: 3, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:3::/96"), Prefixes: ps}
+	rule := ExitRule{ID: 3, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:3::/96")), Prefixes: ps}
 	if err := f.tables.Put(rule, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -234,7 +234,7 @@ func TestExit4096PrefixesOfOneRule(t *testing.T) {
 
 func TestExitDrainingEntryExpires(t *testing.T) {
 	f := newExitFixture(t)
-	rule := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+	rule := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")),
 		Prefixes: prefixes("192.0.2.0/24", "198.51.100.0/24", "2001:db8:1::/48")}
 	if err := f.tables.Put(rule, 0); err != nil {
 		t.Fatal(err)
@@ -283,7 +283,7 @@ func TestExitDrainingEntryExpires(t *testing.T) {
 
 func TestExitRemoveAtOnceHasNoDrain(t *testing.T) {
 	f := newExitFixture(t)
-	rule := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+	rule := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")),
 		Prefixes: prefixes("192.0.2.0/24", "2001:db8:1::/48")}
 	if err := f.tables.Put(rule, 0); err != nil {
 		t.Fatal(err)
@@ -314,7 +314,7 @@ func TestExitRemoveAtOnceHasNoDrain(t *testing.T) {
 
 func TestExitDrainThenRemove(t *testing.T) {
 	f := newExitFixture(t)
-	rule := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+	rule := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")),
 		Prefixes: prefixes("192.0.2.0/24")}
 	if err := f.tables.Put(rule, 0); err != nil {
 		t.Fatal(err)
@@ -339,9 +339,9 @@ func TestExitDrainThenRemove(t *testing.T) {
 func TestExitReplaceNeverShowsPartialRule(t *testing.T) {
 	f := newExitFixture(t)
 	block := netip.MustParsePrefix("fd00:1::/96")
-	oldRule := ExitRule{ID: 1, EncapSrc: encap(1), Block: block,
+	oldRule := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, block),
 		Prefixes: prefixes("192.0.2.0/24", "2001:db8:1::/48", "203.0.113.5/32")}
-	newRule := ExitRule{ID: 1, EncapSrc: encap(1), Block: block,
+	newRule := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, block),
 		Prefixes: prefixes("192.0.2.0/24", "198.51.100.0/24", "2001:db8:9::/48")}
 	if err := f.tables.Put(oldRule, 0); err != nil {
 		t.Fatal(err)
@@ -392,9 +392,9 @@ func TestExitReplaceNeverShowsPartialRule(t *testing.T) {
 
 func TestExitRemoveOnlyOwnEntries(t *testing.T) {
 	f := newExitFixture(t)
-	a := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+	a := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")),
 		Prefixes: prefixes("192.0.2.0/24", "2001:db8:1::/48")}
-	b := ExitRule{ID: 2, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:2::/96"),
+	b := ExitRule{ID: 2, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:2::/96")),
 		Prefixes: prefixes("198.51.100.0/24")}
 	for _, r := range []ExitRule{a, b} {
 		if err := f.tables.Put(r, 0); err != nil {
@@ -419,7 +419,7 @@ func TestExitRemoveOnlyOwnEntries(t *testing.T) {
 	if err := f.tables.Put(a, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.tables.Put(ExitRule{ID: 1, EncapSrc: encap(1), Block: a.Block,
+	if err := f.tables.Put(ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, a.Blocks[0].Block),
 		Prefixes: prefixes("203.0.113.0/24")}, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -431,7 +431,7 @@ func TestExitRemoveOnlyOwnEntries(t *testing.T) {
 
 func TestExitConflictsAreRefusedBeforeAnyWrite(t *testing.T) {
 	f := newExitFixture(t)
-	a := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+	a := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")),
 		Prefixes: prefixes("192.0.2.0/24")}
 	if err := f.tables.Put(a, 0); err != nil {
 		t.Fatal(err)
@@ -440,12 +440,13 @@ func TestExitConflictsAreRefusedBeforeAnyWrite(t *testing.T) {
 	f.addr.onWrite = func() { writes++ }
 	f.block.onWrite = func() { writes++ }
 
-	samePrefix := ExitRule{ID: 2, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:2::/96"),
+	samePrefix := ExitRule{ID: 2, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:2::/96")),
 		Prefixes: prefixes("203.0.113.0/24", "192.0.2.0/24")}
 	if err := f.tables.Put(samePrefix, 0); !errors.Is(err, ErrExitConflict) {
 		t.Errorf("same prefix: error = %v, want ErrExitConflict", err)
 	}
-	sameBlock := ExitRule{ID: 3, EncapSrc: encap(1), Block: a.Block, Prefixes: prefixes("203.0.113.0/24")}
+	sameBlock := ExitRule{ID: 3, Blocks: oneBlock(encap(1), 0, a.Blocks[0].Block),
+		Prefixes: prefixes("203.0.113.0/24")}
 	if err := f.tables.Put(sameBlock, 0); !errors.Is(err, ErrExitConflict) {
 		t.Errorf("same block and tenant: error = %v, want ErrExitConflict", err)
 	}
@@ -453,7 +454,8 @@ func TestExitConflictsAreRefusedBeforeAnyWrite(t *testing.T) {
 		t.Errorf("a refused rule wrote %d entries, want none", writes)
 	}
 	// The same block in another tenant is not a conflict.
-	otherTenant := ExitRule{ID: 3, EncapSrc: encap(2), Block: a.Block, Prefixes: prefixes("203.0.113.0/24")}
+	otherTenant := ExitRule{ID: 3, Blocks: oneBlock(encap(2), 0, a.Blocks[0].Block),
+		Prefixes: prefixes("203.0.113.0/24")}
 	if err := f.tables.Put(otherTenant, 0); err != nil {
 		t.Errorf("same block in another tenant: %v", err)
 	}
@@ -461,7 +463,7 @@ func TestExitConflictsAreRefusedBeforeAnyWrite(t *testing.T) {
 
 func TestExitRuleValidation(t *testing.T) {
 	good := func() ExitRule {
-		return ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+		return ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")),
 			Prefixes: prefixes("192.0.2.0/24")}
 	}
 	tests := []struct {
@@ -469,9 +471,9 @@ func TestExitRuleValidation(t *testing.T) {
 		mutate func(*ExitRule)
 	}{
 		{"IDOutOfRange", func(r *ExitRule) { r.ID = natprog.ExitMaxRules }},
-		{"BlockLongerThan96", func(r *ExitRule) { r.Block = netip.MustParsePrefix("fd00:1::/112") }},
-		{"BlockIPv4", func(r *ExitRule) { r.Block = netip.MustParsePrefix("10.0.0.0/8") }},
-		{"BlockNotMasked", func(r *ExitRule) { r.Block = netip.MustParsePrefix("fd00:1::5/96") }},
+		{"BlockLongerThan96", func(r *ExitRule) { r.Blocks[0].Block = netip.MustParsePrefix("fd00:1::/112") }},
+		{"BlockIPv4", func(r *ExitRule) { r.Blocks[0].Block = netip.MustParsePrefix("10.0.0.0/8") }},
+		{"BlockNotMasked", func(r *ExitRule) { r.Blocks[0].Block = netip.MustParsePrefix("fd00:1::5/96") }},
 		{"NoPrefixes", func(r *ExitRule) { r.Prefixes = nil }},
 		{"PrefixNotMasked", func(r *ExitRule) { r.Prefixes = prefixes("192.0.2.5/24") }},
 		{"PrefixMapped", func(r *ExitRule) { r.Prefixes = prefixes("::ffff:192.0.2.0/120") }},
@@ -479,8 +481,17 @@ func TestExitRuleValidation(t *testing.T) {
 		{"BudgetAboveMax", func(r *ExitRule) { r.Budget = config.NATExitSessionBudgetMax + 1 }},
 		{"PrefixIPv4Default", func(r *ExitRule) { r.Prefixes = prefixes("0.0.0.0/0") }},
 		{"PrefixIPv6Default", func(r *ExitRule) { r.Prefixes = prefixes("::/0") }},
-		{"EncapSrcIPv4", func(r *ExitRule) { r.EncapSrc = netip.MustParseAddr("192.0.2.1") }},
-		{"EncapSrcUnset", func(r *ExitRule) { r.EncapSrc = netip.Addr{} }},
+		{"EncapSrcIPv4", func(r *ExitRule) { r.Blocks[0].EncapSrc = netip.MustParseAddr("192.0.2.1") }},
+		{"EncapSrcUnset", func(r *ExitRule) { r.Blocks[0].EncapSrc = netip.Addr{} }},
+		{"NoBlocks", func(r *ExitRule) { r.Blocks = nil }},
+		{"DuplicateBlock", func(r *ExitRule) { r.Blocks = append(r.Blocks, r.Blocks[0]) }},
+		{"TooManyBlocks", func(r *ExitRule) {
+			r.Blocks = nil
+			for i := range ExitMaxBlocks + 1 {
+				r.Blocks = append(r.Blocks, ExitBlock{EncapSrc: encap(1),
+					Block: netip.MustParsePrefix(fmt.Sprintf("fd00:%x::/96", i+1))})
+			}
+		}},
 		{"TooManyPrefixes", func(r *ExitRule) {
 			r.Prefixes = nil
 			for i := range ExitMaxPrefixes + 1 {
@@ -510,12 +521,12 @@ func TestExitRuleValidation(t *testing.T) {
 func TestExitRuleBudgetDefaultsFromSettings(t *testing.T) {
 	f := newExitFixture(t)
 	f.tables.Settings.SessionBudget = 77
-	r := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+	r := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")),
 		Prefixes: prefixes("192.0.2.0/24")}
 	if err := f.tables.Put(r, 0); err != nil {
 		t.Fatal(err)
 	}
-	r.ID, r.Budget, r.Block, r.Prefixes = 2, 5, netip.MustParsePrefix("fd00:2::/96"), prefixes("198.51.100.0/24")
+	r.ID, r.Budget, r.Blocks[0].Block, r.Prefixes = 2, 5, netip.MustParsePrefix("fd00:2::/96"), prefixes("198.51.100.0/24")
 	if err := f.tables.Put(r, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -529,7 +540,7 @@ func TestExitRuleBudgetDefaultsFromSettings(t *testing.T) {
 
 func TestExitDrainLimit(t *testing.T) {
 	f := newExitFixture(t)
-	r := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+	r := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")),
 		Prefixes: prefixes("192.0.2.0/24")}
 	if err := f.tables.Put(r, f.tables.Settings.DrainLimit+time.Second); err == nil {
 		t.Error("Put with a drain above the limit succeeded")
@@ -617,8 +628,8 @@ func TestExitRemoveTakesSessionsWithTheRule(t *testing.T) {
 	f.tables.Conns, f.tables.Sessions = conns, sessions
 
 	for _, r := range []ExitRule{
-		{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"), Prefixes: prefixes("192.0.2.0/24")},
-		{ID: 2, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:2::/96"), Prefixes: prefixes("198.51.100.0/24")},
+		{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")), Prefixes: prefixes("192.0.2.0/24")},
+		{ID: 2, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:2::/96")), Prefixes: prefixes("198.51.100.0/24")},
 	} {
 		if err := f.tables.Put(r, 0); err != nil {
 			t.Fatal(err)
@@ -662,7 +673,7 @@ func TestExitRemoveTakesSessionsWithTheRule(t *testing.T) {
 
 func TestExitPutTakesPrefixOfExpiredDrainingEntry(t *testing.T) {
 	f := newExitFixture(t)
-	a := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+	a := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")),
 		Prefixes: prefixes("192.0.2.0/24", "198.51.100.0/24")}
 	if err := f.tables.Put(a, 0); err != nil {
 		t.Fatal(err)
@@ -670,7 +681,7 @@ func TestExitPutTakesPrefixOfExpiredDrainingEntry(t *testing.T) {
 	if err := f.tables.Drain(1, prefixes("192.0.2.0/24"), 10*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	b := ExitRule{ID: 2, EncapSrc: encap(2), Block: netip.MustParsePrefix("fd00:2::/96"),
+	b := ExitRule{ID: 2, Blocks: oneBlock(encap(2), 0, netip.MustParsePrefix("fd00:2::/96")),
 		Prefixes: prefixes("192.0.2.0/24")}
 	if err := f.tables.Put(b, 0); !errors.Is(err, ErrExitConflict) {
 		t.Fatalf("a draining prefix is free before its deadline: error = %v", err)
@@ -691,7 +702,7 @@ func TestExitPutTakesPrefixOfExpiredDrainingEntry(t *testing.T) {
 
 func TestExitDrainNeverMovesADeadlineLater(t *testing.T) {
 	f := newExitFixture(t)
-	r := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+	r := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")),
 		Prefixes: prefixes("192.0.2.0/24", "198.51.100.0/24")}
 	if err := f.tables.Put(r, 0); err != nil {
 		t.Fatal(err)
@@ -739,7 +750,7 @@ func TestExitDrainNeverMovesADeadlineLater(t *testing.T) {
 
 func TestExitClockFailureIsAnError(t *testing.T) {
 	f := newExitFixture(t)
-	r := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+	r := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")),
 		Prefixes: prefixes("192.0.2.0/24")}
 	if err := f.tables.Put(r, 0); err != nil {
 		t.Fatal(err)
@@ -766,13 +777,13 @@ func TestExitClockFailureIsAnError(t *testing.T) {
 
 func TestExitPutRefusesOverlapInEitherDirection(t *testing.T) {
 	f := newExitFixture(t)
-	held := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+	held := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")),
 		Prefixes: prefixes("192.0.2.0/24", "2001:db8:1::/48")}
 	if err := f.tables.Put(held, 0); err != nil {
 		t.Fatal(err)
 	}
 	other := func(ps ...string) ExitRule {
-		return ExitRule{ID: 2, EncapSrc: encap(2), Block: netip.MustParsePrefix("fd00:2::/96"), Prefixes: prefixes(ps...)}
+		return ExitRule{ID: 2, Blocks: oneBlock(encap(2), 0, netip.MustParsePrefix("fd00:2::/96")), Prefixes: prefixes(ps...)}
 	}
 
 	tests := []struct {
@@ -814,7 +825,7 @@ func TestExitPutRefusesOverlapInEitherDirection(t *testing.T) {
 
 func TestExitPutRefusesOverlapWithDrainingEntryUntilItExpires(t *testing.T) {
 	f := newExitFixture(t)
-	held := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+	held := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")),
 		Prefixes: prefixes("192.0.2.0/24", "198.51.100.0/24")}
 	if err := f.tables.Put(held, 0); err != nil {
 		t.Fatal(err)
@@ -822,7 +833,7 @@ func TestExitPutRefusesOverlapWithDrainingEntryUntilItExpires(t *testing.T) {
 	if err := f.tables.Drain(1, prefixes("192.0.2.0/24"), 10*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	host := ExitRule{ID: 2, EncapSrc: encap(2), Block: netip.MustParsePrefix("fd00:2::/96"),
+	host := ExitRule{ID: 2, Blocks: oneBlock(encap(2), 0, netip.MustParsePrefix("fd00:2::/96")),
 		Prefixes: prefixes("192.0.2.9/32")}
 	if err := f.tables.Put(host, 0); !errors.Is(err, ErrExitConflict) {
 		t.Fatalf("a host inside a draining subnet: error = %v, want ErrExitConflict", err)
@@ -845,12 +856,12 @@ func TestExitPutRefusesTheShardsOwnAddresses(t *testing.T) {
 	f := newExitFixture(t)
 	f.tables.Reserved = []netip.Addr{netip.MustParseAddr("198.51.100.7"), netip.MustParseAddr("2001:db8:ff::1")}
 	for _, ps := range [][]string{{"198.51.100.0/24"}, {"198.51.100.7/32"}, {"2001:db8:ff::/48"}} {
-		r := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"), Prefixes: prefixes(ps...)}
+		r := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")), Prefixes: prefixes(ps...)}
 		if err := f.tables.Put(r, 0); err == nil {
 			t.Errorf("Put(%v) containing a shared address succeeded", ps)
 		}
 	}
-	r := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+	r := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")),
 		Prefixes: prefixes("198.51.100.8/32", "2001:db8:ff::2/128")}
 	if err := f.tables.Put(r, 0); err != nil {
 		t.Errorf("prefixes next to the shared addresses are refused: %v", err)
@@ -873,7 +884,7 @@ func TestExitFailedWriteLeavesNoHalfWrittenRule(t *testing.T) {
 	t.Run("NewRule", func(t *testing.T) {
 		f.addr.failAt = 3
 		f.addr.puts = 0
-		r := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+		r := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")),
 			Prefixes: prefixes("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8:1::/48")}
 		if err := f.tables.Put(r, 0); err == nil {
 			t.Fatal("Put() into a full map succeeded")
@@ -889,7 +900,7 @@ func TestExitFailedWriteLeavesNoHalfWrittenRule(t *testing.T) {
 
 	t.Run("Replacement", func(t *testing.T) {
 		f.addr.failAt = 0
-		old := ExitRule{ID: 2, EncapSrc: encap(2), Block: netip.MustParsePrefix("fd00:2::/96"),
+		old := ExitRule{ID: 2, Blocks: oneBlock(encap(2), 0, netip.MustParsePrefix("fd00:2::/96")),
 			Budget: 7, Prefixes: prefixes("192.0.2.0/24", "198.51.100.0/24")}
 		if err := f.tables.Put(old, 0); err != nil {
 			t.Fatal(err)
@@ -900,7 +911,7 @@ func TestExitFailedWriteLeavesNoHalfWrittenRule(t *testing.T) {
 		f.addr.failAt = 3
 		next := old
 		next.Budget = 99
-		next.Block = netip.MustParsePrefix("fd00:3::/96")
+		next.Blocks = oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:3::/96"))
 		next.Prefixes = prefixes("192.0.2.0/24", "203.0.113.0/24", "2001:db8:1::/48", "2001:db8:2::/48")
 		if err := f.tables.Put(next, 0); err == nil {
 			t.Fatal("Put() into a full map succeeded")
@@ -921,7 +932,7 @@ func TestExitFailedWriteLeavesNoHalfWrittenRule(t *testing.T) {
 // reachable only once its exit entries exist.
 func TestExitBlockIsWrittenAfterItsExitEntries(t *testing.T) {
 	f := newExitFixture(t)
-	r := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+	r := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")),
 		Prefixes: prefixes("192.0.2.0/24", "198.51.100.0/24", "2001:db8:1::/48")}
 	f.block.onWrite = func() {
 		if n := len(f.addr.entries); n != len(r.Prefixes) {
@@ -937,7 +948,7 @@ func TestExitRemoveClearsRefusalCounts(t *testing.T) {
 	f := newExitFixture(t)
 	f.tables.Refused = &perCPUFake{values: map[uint32][]uint64{1: {2, 3}, 2: {4}}}
 	f.tables.RefusedFull = &perCPUFake{values: map[uint32][]uint64{1: {7, 1}, 2: {5}}}
-	r := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+	r := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")),
 		Prefixes: prefixes("192.0.2.0/24")}
 	if err := f.tables.Put(r, 0); err != nil {
 		t.Fatal(err)
@@ -963,9 +974,9 @@ func TestExitRemoveClearsRefusalCounts(t *testing.T) {
 func TestExitConcurrentPutsCannotBothPassTheOverlapCheck(t *testing.T) {
 	for range 20 {
 		f := newExitFixture(t)
-		a := ExitRule{ID: 1, EncapSrc: encap(1), Block: netip.MustParsePrefix("fd00:1::/96"),
+		a := ExitRule{ID: 1, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix("fd00:1::/96")),
 			Prefixes: prefixes("192.0.2.0/24")}
-		b := ExitRule{ID: 2, EncapSrc: encap(2), Block: netip.MustParsePrefix("fd00:2::/96"),
+		b := ExitRule{ID: 2, Blocks: oneBlock(encap(2), 0, netip.MustParsePrefix("fd00:2::/96")),
 			Prefixes: prefixes("192.0.2.9/32")}
 		errs := make([]error, 2)
 		var wg sync.WaitGroup
@@ -981,4 +992,9 @@ func TestExitConcurrentPutsCannotBothPassTheOverlapCheck(t *testing.T) {
 			t.Fatalf("errors = %v, %v; want exactly one rule accepted", errs[0], errs[1])
 		}
 	}
+}
+
+// oneBlock is the block set of a workload with one private block.
+func oneBlock(encapSrc netip.Addr, tenantArg uint16, block netip.Prefix) []ExitBlock {
+	return []ExitBlock{{EncapSrc: encapSrc, TenantArg: tenantArg, Block: block}}
 }
