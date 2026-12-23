@@ -1,0 +1,39 @@
+name: Require issue reference
+
+# Fails a pull request unless its title or description references a GitHub
+# issue that is open, assigned to the pull request author and not of type
+# Epic. Re-runs when the description is edited, so fixing the reference fixes
+# the check without a new push. Assigning the issue does not trigger it:
+# re-run the check afterwards.
+#
+# Uses pull_request (not pull_request_target) and passes the title and body
+# through environment variables, never through ${{ }} in the script, so
+# untrusted PR text cannot inject shell.
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  issue-reference:
+    name: Issue reference
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Dependency and autofix bots open PRs with no issue to link.
+    if: >-
+      github.event.pull_request.user.login != 'renovate[bot]' &&
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      github.event.pull_request.user.login != 'polylane[bot]'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check for an open issue assigned to the author
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: .github/scripts/check-issue-reference.sh
