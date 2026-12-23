@@ -445,3 +445,170 @@ func TestStartEBPFDatapathStartsDedicatedPlacement(t *testing.T) {
 		t.Fatalf("classes = %v, want %v", classes, want)
 	}
 }
+
+// localFirst marks the first-ranked shard as running on this node and returns
+// its address.
+func localFirst(shards []bgpv1alpha1.EgressShard) netip.Addr {
+	idx := firstRanked(shards)
+	shards[idx].Spec.TargetRef.Name = exitTestNode
+	return netip.MustParseAddr(shards[idx].Status.ShardSID)
+}
+
+// A shard on this node is usable for a workload whose VRF has a ready path
+// into it, the test ordinary placement applies: an egress_local_shard row for
+// the table that names the shard. The row tells the datapath to hand the
+// packet to the Local module instead of encapsulating it.
+func TestExitPlacementUsesTheLocalShardWhenTheLocalPathIsReady(t *testing.T) {
+	shards := threeShards()
+	local := localFirst(shards)
+	h := newExitHarness(t, exitSnap(shards))
+	h.localRows = map[uint32]egressroutemap.LocalShard{7: {ShardSID: local, PairIfindex: 9}}
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	key := egressroutemap.DedicatedKey{TableID: 7, Block: netip.MustParsePrefix("fd00:aaaa::/80")}
+	row, ok := h.table.desired[key]
+	if !ok || len(h.table.desired) != 1 {
+		t.Fatalf("rows = %v, want one for the workload", h.table.desired)
+	}
+	if row.SID != local || row.LinkIndex != egressroutemap.DedicatedLocalLink {
+		t.Fatalf("row = %+v, want the local shard %s through the local link", row, local)
+	}
+	if len(h.table.sids) != 3 {
+		t.Fatalf("locators %v, want all three candidates, the local one included", h.table.sids)
+	}
+}
+
+// Without a ready path the first-ranked shard is still the workload's shard:
+// the node reports a gap and does not take the second, which the advertisement
+// does not.
+func TestExitPlacementLocalShardWithoutAReadyPathIsAGapNotTheSecond(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rows func(local netip.Addr) map[uint32]egressroutemap.LocalShard
+	}{
+		{"no row", func(netip.Addr) map[uint32]egressroutemap.LocalShard { return nil }},
+		{"row for another VRF", func(l netip.Addr) map[uint32]egressroutemap.LocalShard {
+			return map[uint32]egressroutemap.LocalShard{8: {ShardSID: l}}
+		}},
+		{"row naming another shard", func(netip.Addr) map[uint32]egressroutemap.LocalShard {
+			return map[uint32]egressroutemap.LocalShard{7: {ShardSID: netip.MustParseAddr("fd00:99::")}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shards := threeShards()
+			local := localFirst(shards)
+			h := newExitHarness(t, exitSnap(shards))
+			h.localRows = tc.rows(local)
+			if _, err := h.p.sweep(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if len(h.table.desired) != 0 {
+				t.Fatalf("rows = %v, want none: a gap, not the second-ranked shard", h.table.desired)
+			}
+			w := exitplacement.Workload{Namespace: exitTestProject, Attachment: exitTestAttachment}
+			if h.p.last[w] != exitplacement.StateGap {
+				t.Fatalf("state = %q, want the gap reported", h.p.last[w])
+			}
+		})
+	}
+}
+
+// A site whose only shard is local has no permanent gap.
+func TestExitPlacementASiteWhoseOnlyShardIsLocalIsNotAGap(t *testing.T) {
+	shards := threeShards()[:1]
+	shards[0].Spec.TargetRef.Name = exitTestNode
+	h := newExitHarness(t, exitSnap(shards))
+	h.localRows = map[uint32]egressroutemap.LocalShard{7: {ShardSID: netip.MustParseAddr(shards[0].Status.ShardSID)}}
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.table.desired) != 1 {
+		t.Fatalf("rows = %v, want the workload on the local shard", h.table.desired)
+	}
+}
+
+// With no rule nothing is placed: no next hop is looked up, and the datapath's
+// locator set stays empty, so no packet pays for dedicated placement.
+func TestExitPlacementWithNoRulesResolvesNothingAndPublishesNoLocators(t *testing.T) {
+	snap := exitSnap(threeShards())
+	snap.Rules = nil
+	h := newExitHarness(t, snap)
+	resolved := 0
+	inner := h.p.resolveRoute
+	h.p.resolveRoute = func(sid net.IP) (egressroutemap.DedicatedRow, error) {
+		resolved++
+		return inner(sid)
+	}
+	var sunk [][]netip.Prefix
+	h.p.locatorSink = func(l []netip.Prefix) { sunk = append(sunk, l) }
+	h.table.sids = []netip.Addr{netip.MustParseAddr("fd00:1::")}
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if resolved != 0 || len(h.table.desired) != 0 || len(h.table.sids) != 0 {
+		t.Fatalf("resolved %d next hops, rows %v, locators %v; want none", resolved, h.table.desired, h.table.sids)
+	}
+	if len(sunk) != 1 || len(sunk[0]) != 0 {
+		t.Fatalf("locators fed to the reachability watch = %v, want an empty set", sunk)
+	}
+}
+
+// A row's shard is the workload's for as long as its candidate status holds,
+// and the datapath gets its locators before the row. Once the last row is gone
+// the locators go too.
+func TestExitPlacementPublishesLocatorsOnlyWhileARowNeedsThem(t *testing.T) {
+	h := newExitHarness(t, exitSnap(threeShards()))
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.table.sids) != 3 {
+		t.Fatalf("locators %v with a row, want three", h.table.sids)
+	}
+	h.inputs.snap.Rules = nil
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.table.desired) != 0 || len(h.table.sids) != 0 {
+		t.Fatalf("rows %v locators %v after the rule went, want none", h.table.desired, h.table.sids)
+	}
+}
+
+// A planned drain keeps the workload on its shard until the limit, then moves
+// it to the next ranked candidate. A shard that is draining is skipped for a
+// workload not already on it.
+func TestExitPlacementDrainMovesTheWorkloadAfterTheLimitNotBefore(t *testing.T) {
+	shards := threeShards()
+	h := newExitHarness(t, exitSnap(shards))
+	clock := &testClock{now: time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)}
+	placer, err := exitplacement.NewPlacer(clock, exitplacement.DefaultDrainLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	placer.LocalReady = h.p.placer.LocalReady
+	h.p.placer = placer
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	first := placedSID(t, h)
+
+	shards[firstRanked(shards)].Spec.Drain = true
+	h.inputs.snap.Shards = shards
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := placedSID(t, h); got != first {
+		t.Fatalf("placed on %q while draining, want to stay on %s until the limit", got, first)
+	}
+	clock.now = clock.now.Add(exitplacement.DefaultDrainLimit)
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := placedSID(t, h); got == "" || got == first {
+		t.Fatalf("placed on %q at the drain limit, want the standby", got)
+	}
+}
+
+type testClock struct{ now time.Time }
+
+func (c *testClock) Now() time.Time { return c.now }

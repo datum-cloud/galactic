@@ -115,3 +115,31 @@ func TestDedicatedDatapath_RemovingTheRowReturnsToOrdinaryPlacement(t *testing.T
 		t.Fatalf("after removal the packet went to %s, want the group's %s", shard, want)
 	}
 }
+
+// A row whose shard runs on this node is not encapsulated: usid_egress marks
+// the packet for the Local module, as it does for a group member that is both
+// LOCAL and ALIVE, and the other sources of the group keep their placement.
+func TestDedicatedDatapath_LocalRowHandsThePacketToTheLocalModule(t *testing.T) {
+	dp := loadDatapath(t)
+	local, a, b := shardSID(0x10), shardSID(0x11), shardSID(0x12)
+	reachable(t, a, b)
+	dp.apply(t, GroupPolicy{}, candidates(nil, a, b))
+	if _, err := dp.dedicated().Sync(
+		map[DedicatedKey]DedicatedRow{{TableID: dpTableID, Block: ruledBlock}: {SID: local, LinkIndex: DedicatedLocalLink}},
+		[]netip.Addr{local, a, b}); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	for i := range 50 {
+		if !dp.onLocal(t, udp6(tenant(i), internet, uint16(1000+i), 443)) { //nolint:gosec // test index
+			t.Fatalf("ruled source %s was not handed to the local shard", tenant(i))
+		}
+	}
+	if got := stat(t, dp.objs.EgressShardStats, prog.EgressShardStatDedicated); got != 50 {
+		t.Fatalf("dedicated placements = %d, want 50", got)
+	}
+	// Another workload is placed by the group and is encapsulated.
+	if dp.onLocal(t, udp6(tenant(20000), internet, 1000, 443)) {
+		t.Fatal("an unruled source was handed to the local shard")
+	}
+}

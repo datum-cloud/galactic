@@ -88,6 +88,8 @@ type exitHarness struct {
 	inputs *fakeExitInputs
 	table  *fakeExitTable
 	down   map[string]bool
+	// localRows is egress_local_shard, by VRF table.
+	localRows map[uint32]egressroutemap.LocalShard
 }
 
 // newExitHarness builds a placement for a node that routes only NAT66.
@@ -106,6 +108,7 @@ func newExitHarnessFor(t *testing.T, snap exitSnapshot, classes ...egressroutema
 	}
 	p.open = func() (exitTable, func(), error) { return h.table, func() {}, nil }
 	p.vrfTable = func(string) (uint32, error) { return 7, nil }
+	p.readLocalShards = func() (map[uint32]egressroutemap.LocalShard, bool) { return h.localRows, true }
 	p.resolveRoute = func(sid net.IP) (egressroutemap.DedicatedRow, error) {
 		if h.down[sid.String()] {
 			return egressroutemap.DedicatedRow{}, errors.New("unreachable")
@@ -162,31 +165,50 @@ func TestExitPlacementWritesOneRowForARuledWorkloadOnThisNode(t *testing.T) {
 	}
 }
 
-func TestExitPlacementMovesToStandbyWhenTheActiveShardIsUnreachable(t *testing.T) {
-	h := newExitHarness(t, exitSnapshot{
-		Synced:      true,
-		Rules:       []bgpv1alpha1.EgressExitRule{exitRule()},
-		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment(exitTestAttachment, exitTestNode, "fd00:aaaa::/80")},
-		Shards:      threeShards(),
-	})
+// Failover is the shard's own status: when the active shard stops being Ready
+// it leaves the candidate set and the workload takes the next ranked
+// candidate, as the advertisement does from the same status.
+func TestExitPlacementMovesToStandbyWhenTheActiveShardIsNoLongerReady(t *testing.T) {
+	shards := threeShards()
+	h := newExitHarness(t, exitSnap(shards))
 	if _, err := h.p.sweep(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	var first egressroutemap.DedicatedRow
-	for _, r := range h.table.desired {
-		first = r
-	}
-	h.down[net.IP(first.SID.AsSlice()).String()] = true
+	first := placedSID(t, h)
+
+	idx := firstRanked(shards)
+	shards[idx].Status.Conditions = nil
+	h.inputs.snap.Shards = shards
 	if _, err := h.p.sweep(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	for _, r := range h.table.desired {
-		if r.SID == first.SID {
-			t.Fatalf("still on the unreachable shard %s", first.SID)
-		}
+	if got := placedSID(t, h); got == "" || got == first {
+		t.Fatalf("placed on %q after the active shard %s left, want the standby", got, first)
 	}
-	if len(h.table.desired) != 1 {
-		t.Fatalf("rows = %v", h.table.desired)
+}
+
+// This node cannot reach the first ranked shard, which the advertisement still
+// takes from shard status alone, so the node must not take the second: the
+// workload is a gap, its row goes, and the gap is reported.
+func TestExitPlacementUnreachableFirstRankedShardIsAGapNotTheSecond(t *testing.T) {
+	shards := threeShards()
+	h := newExitHarness(t, exitSnap(shards))
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	h.down[placedSID(t, h)] = true
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := placedSID(t, h); got != "" {
+		t.Fatalf("placed on %q, want a gap and no row", got)
+	}
+	w := exitplacement.Workload{Namespace: exitTestProject, Attachment: exitTestAttachment}
+	if h.p.last[w] != exitplacement.StateGap {
+		t.Fatalf("state = %q, want the gap reported", h.p.last[w])
+	}
+	if len(h.table.sids) != 0 {
+		t.Fatalf("locators %v with no row, want none", h.table.sids)
 	}
 }
 
@@ -222,8 +244,8 @@ func TestExitPlacementIgnoresShardsThatAreNotReadyAndBlocksTooLong(t *testing.T)
 	if _, err := h.p.sweep(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(h.table.desired) != 0 || len(h.table.sids) != 2 {
-		t.Fatalf("rows %v locators %v", h.table.desired, h.table.sids)
+	if len(h.table.desired) != 0 || len(h.table.sids) != 0 {
+		t.Fatalf("rows %v locators %v, want none: no row needs a locator", h.table.desired, h.table.sids)
 	}
 }
 
@@ -384,50 +406,6 @@ func splitLines(s string) []string {
 		}
 	}
 	return append(out, s[start:])
-}
-
-// TestExitPlacementNeverPicksAShardOnThisNode keeps the known mismatch with a
-// consumer that takes the first-ranked shard: the node ranks its own shard but
-// resolves no next hop for it, so the workload goes to the next-ranked one.
-func TestExitPlacementNeverPicksAShardOnThisNode(t *testing.T) {
-	shards := threeShards()
-	w := exitplacement.Workload{Namespace: exitTestProject, Attachment: exitTestAttachment}
-	var ranked []exitplacement.Shard
-	for _, s := range shards {
-		ranked = append(ranked, exitplacement.Shard{Name: s.Name})
-	}
-	ranked = exitplacement.Rank(w, ranked)
-	for i := range shards {
-		if shards[i].Name == ranked[0].Name {
-			shards[i].Spec.TargetRef.Name = exitTestNode
-		}
-	}
-	h := newExitHarness(t, exitSnapshot{
-		Synced:      true,
-		Rules:       []bgpv1alpha1.EgressExitRule{exitRule()},
-		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment(exitTestAttachment, exitTestNode, "fd00:aaaa::/80")},
-		Shards:      shards,
-	})
-	if _, err := h.p.sweep(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	var localSID string
-	for _, s := range shards {
-		if s.Name == ranked[0].Name {
-			localSID = s.Status.ShardSID
-		}
-	}
-	if len(h.table.desired) != 1 {
-		t.Fatalf("rows = %v", h.table.desired)
-	}
-	for _, r := range h.table.desired {
-		if got := net.IP(r.SID.AsSlice()).String(); got == net.ParseIP(localSID).String() {
-			t.Fatalf("the workload was placed on the shard on this node, %s", localSID)
-		}
-	}
-	if len(h.table.sids) != 3 {
-		t.Fatalf("locator SIDs = %v: the local shard is still a candidate", h.table.sids)
-	}
 }
 
 // syncedBuffer is a log sink the test goroutine may read while a goroutine

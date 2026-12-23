@@ -382,18 +382,33 @@ advertises it, so every flow of the workload goes to one shard.
   replaces the group for all of the workload's flows, NAT64 and shared-address
   ones included, so a shard that cannot translate one class would break it for
   the workload. A shard failing any of these is dropped
-  before ranking and does not shift the order. The node then picks the first
-  shard in the order that it can reach and that is not draining. The next one
-  is the standby. Different workloads rank differently, so they spread. The
-  advertisement of a workload's prefixes has to rank the same set and take the
-  shard the node picks; see the known mismatch below.
-- **Failure and drain.** When the active shard is unreachable the workload
-  moves to the standby at once. When it is draining, the workload stays until
+  before ranking and does not shift the order. The active shard is the first
+  ranked shard that is not draining, and the standby is the next. Different
+  workloads rank differently, so they spread. Everything in that choice comes
+  from the status the shards publish, so the advertisement of a workload's
+  prefixes ranks the same set and takes the same shard with no node reporting
+  its choice, and a node never second-guesses it.
+- **Failover is shard status.** When the active shard stops being Ready, is
+  deleted, stops serving a class or starts draining, the workload moves to the
+  standby, and the advertisement makes the same move from the same status. A
+  node that cannot reach the active shard does not move to the standby: see
+  the next item. When the shard is draining, the workload stays on it until
   `GALACTIC_CNI_EGRESS_DEDICATED_DRAIN` has passed since the node first saw the
-  drain, then moves. A draining shard takes no new ruled workload. The time the
-  drain was first seen is held in memory: a `galactic-cni` restart during a
-  drain starts the limit again, and the rows already written survive, so no
-  flow moves because of the restart. This is accepted.
+  drain, if the node can still use it, then moves. A draining shard takes no
+  new ruled workload. The time the drain was first seen is held in memory. After
+  a `galactic-cni` restart the node has no record of the shard a workload was
+  on, so a workload whose first ranked shard is draining moves to the standby at
+  the first pass: the drain limit is not preserved, and the rows already
+  written are replaced by the new choice. This is accepted.
+- **A node that cannot use the active shard reports a gap.** Reachability is
+  each node's own view, so it never promotes a lower ranked shard. A remote
+  shard is usable when its SID resolves to an uplink neighbor. A shard on the
+  node itself is usable when the workload's VPC has an `egress_local_shard` row
+  naming it, the test ordinary placement uses to send a VPC to its own shard;
+  the row sends the workload's packets into that path instead of encapsulating
+  them, so a site whose only shard is local is not a gap once the path is
+  ready. When the active shard is not usable on a node, the workload is a gap
+  there and its flows use ordinary placement.
 - **Failback is immediate.** When a shard that ranks first recovers, the
   workloads that moved off it return to it at the next pass, with no hold, so
   their sessions reset a second time. A flapping next hop repeats this on every
@@ -404,19 +419,19 @@ advertises it, so every flow of the workload goes to one shard.
 - **A missing attachment is held.** A replaced workload's attachment can
   vanish and be recreated under the same name. The previous placement is kept
   for one minute so the flows do not flap to ordinary placement and back.
-- **No usable shard.** The workload's row is removed and its flows fall back to
-  ordinary placement, which hashes the source address across the shard group,
-  so replies to the dedicated addresses may not return. The node logs the state
-  change at warning level and counts it in
+- **A gap.** When no shard is a candidate, or the node cannot use the active
+  one, the workload's row is removed and its flows fall back to ordinary
+  placement, which hashes the source address across the shard group, so replies
+  to the dedicated addresses may not return. The node logs the state change at
+  warning level, naming the shard it could not use, and counts it in
   `galactic_cni_egress_dedicated_placements{state="gap"}`. The shard
   programming task reports it in the rule's status.
-- **Known mismatch: a shard on the workload's own node.** A shard running on
-  the placing node is ranked but never reachable over the underlay, so the node
-  uses the next shard in the order. An advertisement that takes the first-ranked
-  shard would announce the prefixes from the local shard while the workload's
-  flows go to another one, and replies would reach a shard with no session. The
-  advertisement task has to resolve this, by advertising from the shard the node
-  picks or by adding a path to the local shard. The placement does not.
+- **Known limit: an ordered-mode route already on the local shard.** In ordered
+  mode, a VPC with an `egress_local_shard` row whose own shard is first in the
+  node's configured list has its class routes rewritten to go to the local shard
+  through the kernel. A ruled workload's row is not consulted for such a route,
+  so the workload goes to the local shard whatever its row says. It matches the
+  active shard only when that is the local one.
 - **The watch must sync.** The node watches rules, its own attachments and the
   shards. A watch that does not sync within two minutes, for example because the
   role lacks a permission, is logged as an error each two minutes and shows as

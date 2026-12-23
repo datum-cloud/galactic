@@ -93,6 +93,14 @@ type exitPlacement struct {
 	// watch. Set at construction and never changed, so tests shorten it
 	// per instance.
 	syncGrace time.Duration
+	// readLocalShards reads egress_local_shard. A variable so tests supply
+	// rows.
+	readLocalShards func() (map[uint32]egressroutemap.LocalShard, bool)
+	// localRows and localSIDs are the local-shard view of the sweep in
+	// progress: the rows by VRF table, and the SID of each local candidate
+	// shard by name. Written and read by the sweep only.
+	localRows map[uint32]egressroutemap.LocalShard
+	localSIDs map[string]netip.Addr
 
 	mu    sync.Mutex
 	timer *time.Timer
@@ -120,7 +128,23 @@ func newExitPlacement(
 		}
 		return table, func() { _ = closer.Close() }, nil
 	}
+	p.readLocalShards = func() (map[uint32]egressroutemap.LocalShard, bool) { return readLocalShards(pinDir) }
+	placer.LocalReady = p.localReady
 	return p, nil
+}
+
+// localReady reports whether the VRF routing table tableID has a ready path
+// into the local shard named shard: the same test ordinary placement uses to
+// send a VPC's tenants to this node's own shard, an egress_local_shard row for
+// the table that names the shard's SID. It reads the rows and SIDs of the
+// sweep in progress, and is only called by it.
+func (p *exitPlacement) localReady(tableID uint32, shard string) bool {
+	row, ok := p.localRows[tableID]
+	if !ok {
+		return false
+	}
+	sid, ok := p.localSIDs[shard]
+	return ok && row.ShardSID.Unmap() == sid.Unmap()
 }
 
 // parseExitDrainLimit reads GALACTIC_CNI_EGRESS_DEDICATED_DRAIN.
@@ -218,7 +242,22 @@ func (p *exitPlacement) sweep(ctx context.Context) (time.Time, error) {
 	}
 	defer closeTable()
 
-	shards, routes, sids := p.shards(snap.Shards)
+	// With no rule there is nothing to place: no next hop is resolved and the
+	// datapath's locator set stays empty, so every packet takes the path it
+	// took before dedicated placement existed.
+	rules := p.rules(snap.Rules)
+	var (
+		shards []exitplacement.Shard
+		routes map[string]egressroutemap.DedicatedRow
+		sids   []netip.Addr
+	)
+	p.localRows, p.localSIDs = nil, map[string]netip.Addr{}
+	if len(rules) > 0 {
+		if rows, ok := p.readLocalShards(); ok {
+			p.localRows = rows
+		}
+		shards, routes, sids = p.shards(snap.Shards)
+	}
 	if p.locatorSink != nil {
 		locators := make([]netip.Prefix, 0, len(sids))
 		for _, sid := range sids {
@@ -226,7 +265,7 @@ func (p *exitPlacement) sweep(ctx context.Context) (time.Time, error) {
 		}
 		p.locatorSink(locators)
 	}
-	plan := p.placer.Plan(p.rules(snap.Rules), shards, p.attachments(snap.Attachments))
+	plan := p.placer.Plan(rules, shards, p.attachments(snap.Attachments))
 
 	desired := make(map[egressroutemap.DedicatedKey]egressroutemap.DedicatedRow, len(plan.Entries))
 	for key, name := range plan.Entries {
@@ -235,6 +274,10 @@ func (p *exitPlacement) sweep(ctx context.Context) (time.Time, error) {
 			continue
 		}
 		desired[egressroutemap.DedicatedKey{TableID: key.TableID, Block: key.Block}] = row
+	}
+	if len(desired) == 0 {
+		// No row, so no packet can use a shard locator.
+		sids = nil
 	}
 	res, err := table.Sync(desired, sids)
 	p.report(plan)
@@ -249,8 +292,11 @@ func (p *exitPlacement) sweep(ctx context.Context) (time.Time, error) {
 // next hop of each reachable one, and every candidate's SID for the locator
 // set. A candidate has a SID and is Programmed and Ready, the evidence the
 // shard's own advertisement is built from, and serves every translation class
-// the node routes: see servesEveryClass. One running on this node is never
-// reachable over the underlay, so it is ranked but never alive.
+// the node routes: see servesEveryClass. The candidate set comes from shard
+// status alone, so an advertisement that ranks the same status gets the same
+// set. Whether this node can use a candidate does not change it: a remote one
+// is Alive when its next hop resolves, and one running on this node is Local,
+// usable through the egress_local_shard row of the workload's VRF.
 func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
 	[]exitplacement.Shard, map[string]egressroutemap.DedicatedRow, []netip.Addr,
 ) {
@@ -273,11 +319,15 @@ func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
 		}
 		sids = append(sids, addr.Unmap())
 		shard := exitplacement.Shard{Name: s.Name, Draining: s.Spec.Drain}
-		if !targetsNode(s.Spec.TargetRef, p.nodeName) {
-			if row, err := p.resolveRoute(sid); err == nil {
-				shard.Alive = true
-				routes[s.Name] = row
-			}
+		if targetsNode(s.Spec.TargetRef, p.nodeName) {
+			// Reached through the VPC's own path into it, not over the
+			// underlay; see localReady.
+			shard.Local = true
+			p.localSIDs[s.Name] = addr.Unmap()
+			routes[s.Name] = egressroutemap.DedicatedRow{SID: addr.Unmap(), LinkIndex: egressroutemap.DedicatedLocalLink}
+		} else if row, err := p.resolveRoute(sid); err == nil {
+			shard.Alive = true
+			routes[s.Name] = row
 		}
 		out = append(out, shard)
 	}
@@ -370,7 +420,7 @@ func (p *exitPlacement) report(plan exitplacement.Plan) {
 			}
 			slog.Log(context.Background(), level, "Dedicated egress placement",
 				"workload", pl.Workload.String(), "state", string(pl.State),
-				"active", pl.Active, "standby", pl.Standby)
+				"active", pl.Active, "standby", pl.Standby, "blocked", pl.Blocked)
 		}
 	}
 	p.last = now

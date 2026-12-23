@@ -111,32 +111,132 @@ func TestWorkloadsCanHaveDifferentActiveShards(t *testing.T) {
 	}
 }
 
-func TestFailoverToStandbyWhenActiveUnhealthy(t *testing.T) {
+// A shard leaves the candidate set when its published status says so, as when
+// it is no longer Ready or is being deleted. The workload then moves to the
+// standby, the next ranked candidate, which the advertisement sees too.
+func TestFailoverToStandbyWhenTheActiveShardLeavesTheCandidateSet(t *testing.T) {
 	p := newPlacer(t, newClock())
 	atts := map[Workload]Attachment{rule("ns", "nic").Workload: attach("vpc-a", 7, "fd00::/96")}
 	list := shards("s1", "s2", "s3")
 	first := only(t, p.Plan([]Rule{rule("ns", "nic")}, list, atts))
 
-	down := setShard(list, first.Active, func(s *Shard) { s.Alive = false })
-	moved := only(t, p.Plan([]Rule{rule("ns", "nic")}, down, atts))
-	if moved.Active != first.Standby || moved.State != StateFailover {
-		t.Fatalf("after failure got %+v, want active %s in failover", moved, first.Standby)
+	var rest []Shard
+	for _, s := range list {
+		if s.Name != first.Active {
+			rest = append(rest, s)
+		}
+	}
+	moved := only(t, p.Plan([]Rule{rule("ns", "nic")}, rest, atts))
+	if moved.Active != first.Standby || moved.State != StatePinned {
+		t.Fatalf("after the active shard left got %+v, want active %s", moved, first.Standby)
 	}
 	if moved.Standby == "" || moved.Standby == moved.Active || moved.Standby == first.Active {
 		t.Fatalf("standby after failover = %q", moved.Standby)
 	}
 }
 
-func TestNoUsableShardIsAGapWithNoEntry(t *testing.T) {
+func TestNoCandidateIsAGapWithNoEntry(t *testing.T) {
 	p := newPlacer(t, newClock())
 	atts := map[Workload]Attachment{rule("ns", "nic").Workload: attach("vpc-a", 7, "fd00::/96")}
-	list := shards("s1", "s2")
-	for i := range list {
-		list[i].Alive = false
-	}
-	plan := p.Plan([]Rule{rule("ns", "nic")}, list, atts)
-	if pl := only(t, plan); pl.State != StateGap || len(plan.Entries) != 0 {
+	plan := p.Plan([]Rule{rule("ns", "nic")}, nil, atts)
+	if pl := only(t, plan); pl.State != StateGap || pl.Blocked != "" || len(plan.Entries) != 0 {
 		t.Fatalf("plan = %+v", plan)
+	}
+}
+
+// This node cannot reach the first ranked shard. The advertisement ranks the
+// same candidates from shard status alone and takes that shard, so the node
+// must not take the second one: it reports a gap and the flows fall back.
+func TestUnreachableFirstRankedShardIsAGapNotTheSecond(t *testing.T) {
+	p := newPlacer(t, newClock())
+	r := rule("ns", "nic")
+	atts := map[Workload]Attachment{r.Workload: attach("vpc-a", 7, "fd00::/96")}
+	list := shards("s1", "s2", "s3")
+	ranked := Rank(r.Workload, list)
+	list = setShard(list, ranked[0].Name, func(s *Shard) { s.Alive = false })
+
+	plan := p.Plan([]Rule{r}, list, atts)
+	pl := only(t, plan)
+	if pl.State != StateGap || pl.Active != "" || pl.Blocked != ranked[0].Name || len(plan.Entries) != 0 {
+		t.Fatalf("placement = %+v, want a gap blocked on %s, not %s", pl, ranked[0].Name, ranked[1].Name)
+	}
+
+	// Reachable again: back on the first ranked shard.
+	list = setShard(list, ranked[0].Name, func(s *Shard) { s.Alive = true })
+	if got := only(t, p.Plan([]Rule{r}, list, atts)); got.Active != ranked[0].Name || got.State != StatePinned {
+		t.Fatalf("after recovery got %+v", got)
+	}
+}
+
+// A shard on the placing node is usable for a workload exactly when its VRF has
+// a ready path into the shard.
+func TestLocalShardIsUsableOnlyWhenTheLocalPathIsReady(t *testing.T) {
+	r := rule("ns", "nic")
+	atts := map[Workload]Attachment{r.Workload: attach("vpc-a", 7, "fd00::/96")}
+	list := shards("s1", "s2", "s3")
+	local := Rank(r.Workload, list)[0].Name
+	list = setShard(list, local, func(s *Shard) { s.Alive, s.Local = false, true })
+
+	notReady := newPlacer(t, newClock())
+	notReady.LocalReady = func(uint32, string) bool { return false }
+	if pl := only(t, notReady.Plan([]Rule{r}, list, atts)); pl.State != StateGap || pl.Blocked != local {
+		t.Fatalf("local path not ready: %+v, want a gap blocked on %s", pl, local)
+	}
+
+	unset := newPlacer(t, newClock())
+	if pl := only(t, unset.Plan([]Rule{r}, list, atts)); pl.State != StateGap {
+		t.Fatalf("no LocalReady: %+v, want a gap", pl)
+	}
+
+	otherTable := newPlacer(t, newClock())
+	otherTable.LocalReady = func(table uint32, shard string) bool { return table == 8 && shard == local }
+	if pl := only(t, otherTable.Plan([]Rule{r}, list, atts)); pl.State != StateGap {
+		t.Fatalf("path ready for another VRF: %+v, want a gap", pl)
+	}
+
+	ready := newPlacer(t, newClock())
+	var asked []uint32
+	ready.LocalReady = func(table uint32, shard string) bool {
+		asked = append(asked, table)
+		return table == 7 && shard == local
+	}
+	pl := only(t, ready.Plan([]Rule{r}, list, atts))
+	if pl.State != StatePinned || pl.Active != local || len(asked) == 0 {
+		t.Fatalf("local path ready: %+v, want active %s", pl, local)
+	}
+}
+
+// A site whose only shard is local reports no gap once the local path is ready.
+func TestASiteWhoseOnlyShardIsLocalIsNotAGap(t *testing.T) {
+	p := newPlacer(t, newClock())
+	p.LocalReady = func(uint32, string) bool { return true }
+	r := rule("ns", "nic")
+	atts := map[Workload]Attachment{r.Workload: attach("vpc-a", 7, "fd00::/96")}
+	plan := p.Plan([]Rule{r}, []Shard{{Name: "only", Local: true}}, atts)
+	if pl := only(t, plan); pl.State != StatePinned || pl.Active != "only" || len(plan.Entries) != 1 {
+		t.Fatalf("plan = %+v", plan)
+	}
+}
+
+// After a galactic-cni restart the Placer has no record of the shard a workload
+// was on, so a draining first ranked shard is not held: the first pass moves the
+// workload to its standby and the drain limit is not preserved.
+func TestRestartDuringADrainMovesTheWorkloadAtTheFirstPass(t *testing.T) {
+	clock := newClock()
+	r := rule("ns", "nic")
+	atts := map[Workload]Attachment{r.Workload: attach("vpc-a", 7, "fd00::/96")}
+	list := shards("s1", "s2", "s3")
+	before := newPlacer(t, clock)
+	first := only(t, before.Plan([]Rule{r}, list, atts))
+	draining := setShard(list, first.Active, func(s *Shard) { s.Draining = true })
+	if held := only(t, before.Plan([]Rule{r}, draining, atts)); held.Active != first.Active {
+		t.Fatalf("before the restart got %+v, want held on %s", held, first.Active)
+	}
+
+	restarted := newPlacer(t, clock)
+	moved := only(t, restarted.Plan([]Rule{r}, draining, atts))
+	if moved.Active != first.Standby || moved.State != StateFailover {
+		t.Fatalf("first pass after the restart got %+v, want standby %s", moved, first.Standby)
 	}
 }
 
@@ -278,33 +378,5 @@ func TestDrainLimitValidation(t *testing.T) {
 	}
 	if _, err := NewPlacer(nil, MaxDrainLimit); err != nil {
 		t.Errorf("NewPlacer refused the maximum: %v", err)
-	}
-}
-
-// TestShardOnThePlacingNodeIsRankedButNeverActive pins the known mismatch the
-// package documentation states: the node ranks a shard that runs on it, but
-// never picks it, so a consumer that takes the first-ranked shard disagrees with
-// the node for that workload.
-func TestShardOnThePlacingNodeIsRankedButNeverActive(t *testing.T) {
-	p := newPlacer(t, newClock())
-	r := rule("ns", "nic")
-	atts := map[Workload]Attachment{r.Workload: attach("vpc-a", 7, "fd00::/96")}
-	list := shards("s1", "s2", "s3")
-	ranked := Rank(r.Workload, list)
-	local := ranked[0].Name
-	// The caller marks a shard that runs on the placing node as not Alive.
-	list = setShard(list, local, func(s *Shard) { s.Alive = false })
-
-	pl := only(t, p.Plan([]Rule{r}, list, atts))
-	if pl.Active != ranked[1].Name || pl.State != StateFailover {
-		t.Fatalf("placement = %+v, want the second-ranked shard %s in failover", pl, ranked[1].Name)
-	}
-	if pl.Active == local || pl.Standby == local {
-		t.Fatalf("placement %+v uses the local shard %s", pl, local)
-	}
-	// The ranking itself is unchanged by the local shard, which is what a
-	// consumer ranking the same set sees as the first choice.
-	if got := Rank(r.Workload, list)[0].Name; got != local {
-		t.Fatalf("first-ranked shard = %s, want the local shard %s", got, local)
 	}
 }

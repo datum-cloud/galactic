@@ -24,6 +24,13 @@ import (
 // source block: the table ID. It must match the datapath's own computation.
 const dedicatedKeyFixedBits = 32
 
+// DedicatedLocalLink is the LinkIndex of a row whose shard runs on this node.
+// The datapath does not encapsulate such a packet: it hands it to the Local
+// module, which sends it into the VPC's own path into the shard, as for a
+// packet an egress group places on the node's own shard. It must match
+// USID_EGRESS_DEDICATED_LOCAL in usid.c.
+const DedicatedLocalLink uint32 = 0xFFFFFFFD
+
 // DedicatedKey names one workload's row: its VRF table and its private block.
 type DedicatedKey struct {
 	TableID uint32

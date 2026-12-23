@@ -1908,6 +1908,13 @@ struct egress_dedicated_key {
 	__u8 addr[16];
 };
 
+// USID_EGRESS_DEDICATED_LOCAL is the link_ifindex of an egress_dedicated_place
+// row whose shard runs on this node. usid_egress does not encapsulate such a
+// packet: it marks it for local_link_rx, as for a group member that is both
+// LOCAL and ALIVE. galactic-cni writes it only for a VRF table that has an
+// egress_local_shard row naming that shard.
+#define USID_EGRESS_DEDICATED_LOCAL 0xFFFFFFFDu
+
 struct egress_dedicated_value {
 	__u8 sid[16];
 	__u32 link_ifindex;
@@ -8098,9 +8105,10 @@ static USID_NOINLINE int resolve_egress_group(struct __sk_buff *skb, __u32 table
 // the packet's source in egress_dedicated_place; the packet's destination does
 // not matter.
 //
-// Returns 1 when the route is ready and 0 when the packet is not covered, in
-// which case nothing was written and the caller places it as before. Not
-// inlined, for the reason resolve_egress_group is not.
+// Returns 1 when the route is ready, 2 when the workload's shard runs on this
+// node and the packet goes on unencapsulated, and 0 when the packet is not
+// covered, in which case nothing was written and the caller places it as
+// before. Not inlined, for the reason resolve_egress_group is not.
 static USID_NOINLINE int resolve_dedicated_route(struct __sk_buff *skb, __u32 table_id,
 						 const struct egress_route_value *rv, __u32 function_argument)
 {
@@ -8130,6 +8138,11 @@ static USID_NOINLINE int resolve_dedicated_route(struct __sk_buff *skb, __u32 ta
 
 	if (!row)
 		return 0;
+
+	if (row->link_ifindex == USID_EGRESS_DEDICATED_LOCAL) {
+		count_egress_shard_stat(EGRESS_SHARD_STAT_DEDICATED);
+		return 2;
+	}
 
 	__builtin_memcpy(s->route.sid, row->sid, sizeof(s->route.sid));
 	s->route.sid[8] = (__u8) ((s->route.sid[8] & 0xF0) | ((function_argument >> 8) & 0x0F));
@@ -8746,6 +8759,14 @@ int usid_egress(struct __sk_buff *skb)
 	if (route_family == USID_EGRESS_ROUTE_FAMILY_INET6 && rv->link_ifindex != USID_EGRESS_ECMP_SENTINEL)
 		dedicated = resolve_dedicated_route(skb, vrf->vrf_table_id, rv,
 						    ((__u32) rv->sid[8] << 8) | rv->sid[9]);
+
+	if (dedicated == 2) {
+		// The workload's shard is this node's own: as for a group member
+		// that is both LOCAL and ALIVE, no encapsulation.
+		skb->cb[0] = USID_CB_LOCAL_SHARD;
+		skb->cb[1] = vrf->vrf_table_id;
+		return TC_ACT_UNSPEC;
+	}
 
 	if (dedicated) {
 		__u32 dedicated_scratch_key = 0;

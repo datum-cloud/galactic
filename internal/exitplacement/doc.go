@@ -12,8 +12,8 @@
 // advertises them. This package ranks the cluster's shards for each such
 // workload with rendezvous hashing. The ranking depends only on the workload
 // and the shard names, so a consumer that ranks the same shard set gets the
-// same order without exchanging state. The first usable shard in that order is
-// the active shard and the next usable one is the standby.
+// same order without exchanging state. The first shard in that order that is
+// not draining is the active shard and the next one is the standby.
 //
 // A workload is identified by its namespace and VPCAttachment name, never by
 // its private block. The attachment keeps its name when the workload is
@@ -27,64 +27,68 @@
 // # Contract for consumers
 //
 // The advertisement of a rule's exit prefixes must come from the shard the
-// compute node sends the workload to, or replies are lost. These are the
-// points a consumer such as the advertisement task has to honor.
+// compute node sends the workload to, or replies are lost. Every node and the
+// advertisement agree on that shard by deriving it from the same input, the
+// status the shards publish, so no node publishes which shard it chose and no
+// consumer second-guesses it.
 //
-//   - Ranking. Use Rank(workload, shards) with the workload's namespace and
-//     VPCAttachment name and the EgressShard names, over the same shard set the
-//     node ranks. Two different shard sets give different orders.
-//   - Candidates. The node ranks every EgressShard in galactic-cni's namespace
-//     that has a status.shardSID, is Programmed and Ready, and is not being
-//     deleted, and serves every translation class the node routes: it
-//     translates NAT66, and each NAT64 prefix the node is configured with, and
-//     is not a NAT64 standby (spec.nat64Standby) while the node routes a NAT64
+//   - Candidates. The shards that are ranked are those in galactic-cni's
+//     namespace that have a status.shardSID, are Programmed and Ready, are not
+//     being deleted, and serve every translation class the node routes: they
+//     translate NAT66, and each NAT64 prefix the node is configured with, and
+//     none is a NAT64 standby (spec.nat64Standby) while the node routes a NAT64
 //     class. A NAT64 standby is never ranked on a node that routes NAT64,
 //     although ordinary placement holds one out only while a sibling that is
 //     not a standby is alive. A dedicated row replaces the group for all of the
 //     workload's flows, NAT64 and shared-address ones included, so a shard
-//     that cannot translate one of those classes must not take the workload. An
-//     EgressShard that fails any of these is dropped before ranking, not
-//     ranked and skipped, so it does not shift the order. A node that routes
-//     no NAT64 class ignores the NAT64 side and the standby flag.
-//   - Usable. Within the ranking the node picks the first shard that is Alive
-//     and not Draining. Alive means this node resolved the shard's SID to an
-//     uplink neighbor. A draining shard is also kept as the active shard for a
-//     workload already on it until the drain limit passes, and takes no new
+//     that cannot translate one of those classes must not take the workload.
+//     A shard that fails any of these is dropped before ranking, not ranked
+//     and skipped, so it does not shift the order. A node that routes no NAT64
+//     class ignores the NAT64 side and the standby flag. Nothing about a node's
+//     own view enters the candidate set.
+//   - Ranking and the active shard. Use Rank(workload, shards) with the
+//     workload's namespace and VPCAttachment name and the EgressShard names of
+//     the candidate set. The active shard is the first ranked candidate that is
+//     not Draining (spec.drain), and the standby is the next ranked candidate
+//     that is not Draining. Two different candidate sets give different orders.
+//   - Failover is status. When the active shard stops being a candidate (it is
+//     not Ready, is being deleted, or no longer serves a class) or starts
+//     draining, the workload moves to the standby, and a consumer ranking the
+//     same status makes the same move.
+//   - Node-local reachability never promotes a lower ranked shard. A node can
+//     use a remote candidate when its SID resolves to an uplink neighbor, and a
+//     candidate on the node itself when the workload's VRF has an
+//     egress_local_shard row naming that shard, the test ordinary placement
+//     applies to send a VPC to its own shard. When the node cannot use the
+//     active shard, the workload is a gap on that node, reported as state gap
+//     with the blocked shard named, and not moved to the second ranked shard.
+//   - A flow with no one shard. A flow that selects a dedicated address is
+//     dropped on a shard that is not advertising that address, and never sent
+//     from the shared address. The advertisement and the datapath that consume
+//     this package have to keep that rule: it is what stops a flow from leaving
+//     with a source its replies cannot return to. A gap on one node sends that
+//     node's flows through ordinary placement; the dedicated addresses then
+//     have no usable shard from that node, and replies to them may not return.
+//   - Gap. The node logs the state change at warning level and counts it; the
+//     shard programming task surfaces it in the rule's status. A gap also
+//     occurs when no shard is a candidate.
+//   - Drain deadline. The one hold a node applies against the ranking is the
+//     planned drain: a workload already on a shard that starts draining stays
+//     on it, while the node can still use it, until the drain limit passes,
+//     then moves to the standby. A shard that is draining takes no new
 //     workload.
-//   - Local shard (known mismatch). A shard that runs on the placing node is
-//     ranked but is never Alive for that node, because its SID is not reached
-//     over the underlay. A workload on that node whose first-ranked shard is
-//     local is therefore sent to the next-ranked shard, while a consumer that
-//     simply takes the first-ranked shard advertises from the local one.
-//     Replies then reach a shard that holds no session. The advertisement task
-//     must resolve this, either by advertising from the shard the node actually
-//     picks or by adding a path to the local shard. This package does not.
-//   - Gap. When no shard is usable the node removes the workload's row and its
-//     flows use ordinary placement, which hashes the source address across
-//     the shard group. The dedicated addresses then have no one active shard,
-//     so replies to them may not return. The node logs the state change at
-//     warning level and counts it; the shard programming task surfaces it in
-//     the rule's status.
-//   - A shard that is not advertising. A flow that selects a dedicated address
-//     must be dropped on a shard that is not advertising that address, never
-//     sent from the shared address. The advertisement and the datapath that
-//     consume this package have to keep that rule: it is what stops a flow
-//     from leaving with a source its replies cannot return to.
 //   - Failback (current behavior). The ranking is stateless. When a shard that
 //     ranks first recovers, the workloads that moved off it return to it at the
 //     next pass, with no hold, so their sessions reset a second time. A next
 //     hop that flaps repeats this on every flap. There is no hold before
-//     failback. The one hold the Placer has is for a draining shard, and it is
-//     kept in memory, so a galactic-cni restart during a drain moves the
-//     workload at once instead of after the drain limit.
+//     failback.
+//   - Drain state is in memory. When a shard is first seen draining, the Placer
+//     records the time, and the workload moves off the shard once the drain
+//     limit has passed. After a galactic-cni restart the Placer has no record
+//     of the shard a workload was on, so a workload whose first ranked shard is
+//     draining moves to its standby at the first pass: the drain limit is not
+//     preserved, and the rows already written are replaced by the new choice.
 //   - Datapath key. The row is keyed by the workload's VRF routing table and
 //     its current private block, never by the block alone, so two VPCs that
 //     choose the same range keep separate rows.
-//   - Drain state is in memory. When a shard is first seen draining, the
-//     Placer records the time, and the workload moves off the shard once the
-//     drain limit has passed. A galactic-cni restart during a drain loses that
-//     time and restarts the limit. The rows already written survive the
-//     restart, so no flow moves because of it. This is accepted: a drain is
-//     an operator action that the limit only bounds, not a deadline the
-//     platform promises.
 package exitplacement
