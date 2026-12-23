@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -117,6 +119,11 @@ type claimState struct {
 	status   *workerv1alpha1.ClaimStatus
 	// refused is the reason Worker last refused a call, until one succeeds.
 	refused string
+	// unanswered is true when the last call got no answer.
+	unanswered bool
+	// accepted is true once Worker accepted a call for this pod: status then
+	// describes this pod's link, not one of the proxy's previous pod.
+	accepted bool
 	// wired is true once the pod end is configured for the current status.
 	wired   bool
 	wireErr error
@@ -143,6 +150,10 @@ type claimState struct {
 // A claim serves one pod. While another pod of the proxy still holds it,
 // Worker refuses this pod with ClaimHeldByAnotherPod, and the manager keeps
 // retrying, reporting not ready, until that pod is gone.
+//
+// Once ready, the manager stays ready. The proxy serves every VPC, and other
+// traffic, so a claim that fails is reported in the metrics and never takes
+// the pod out of service.
 type Claims struct {
 	client  ClaimClient
 	inputs  ClaimInputs
@@ -154,27 +165,85 @@ type Claims struct {
 	mu       sync.Mutex
 	claims   map[string]*claimState
 	observed map[string]*workerv1alpha1.ClaimStatus
-	desired  map[string]bool
-	synced   bool
 	// loaded is the claim count last passed to SetLoaded, or -1.
 	loaded int
+	// passed is true once a pass has begun, and leftovers no longer count.
+	passed bool
+
+	// nodeFault is why no claim can work on this node, or "".
+	nodeFault string
+	// settling is when the passes that decide readiness began: the first one
+	// since Worker last left every call without an answer, or another pod
+	// held a claim. It is zero while either lasts.
+	settling time.Time
+	// resyncing is when Worker began to refuse every claim with Resyncing, or
+	// zero, and resyncLimit is how long that holds a new pod back.
+	resyncing   time.Time
+	resyncLimit time.Duration
+	now         func() time.Time
+
+	// notReady is why the manager is not ready, or nil once it has been.
+	// Ready reads it without mu, which Sync holds across calls to Worker.
+	notReady atomic.Pointer[string]
 }
+
+// callTimeout bounds one claim call with its retries, so that a claim Worker
+// cannot serve holds up the others for a short time only.
+const callTimeout = 5 * time.Second
+
+// settleTimeout bounds how long a new pod waits for claims that are neither
+// configured nor refused, so that one VPC cannot keep it from the others.
+const settleTimeout = 30 * time.Second
+
+// defaultResyncLimit bounds how long a new pod waits while Worker refuses every
+// claim with Resyncing. That is almost always the node, and a restarted Worker
+// needs time to clear it, but with one VPC it can also be that VPC only.
+const defaultResyncLimit = 5 * time.Minute
+
+// errNoAnswer is returned for a call Worker did not answer. One such call can be
+// about its claim only; when no call is answered, it is about Worker.
+var errNoAnswer = errors.New("no answer from Galactic Worker")
 
 // NewClaims returns a claim manager for node.
 func NewClaims(client ClaimClient, inputs ClaimInputs, link PodLink, node string, m *ClaimMetrics) *Claims {
-	return &Claims{client: client, inputs: inputs, link: link, node: node, metrics: m,
+	c := &Claims{client: client, inputs: inputs, link: link, node: node, metrics: m,
 		log:    slog.Default().With("component", "worker-claims"),
 		claims: map[string]*claimState{}, observed: map[string]*workerv1alpha1.ClaimStatus{},
-		desired: map[string]bool{}, loaded: -1}
+		loaded: -1, now: time.Now, resyncLimit: defaultResyncLimit}
+	c.setNotReady("no pass over the Worker claims has completed yet")
+	c.checkLeftoversLocked()
+	return c
+}
+
+func (c *Claims) setNotReady(why string) { c.notReady.Store(&why) }
+
+// SetResyncLimit replaces how long a Worker that refuses every claim with
+// Resyncing holds a new pod back.
+func (c *Claims) SetResyncLimit(d time.Duration) { c.resyncLimit = d }
+
+// SetNodeFault records why no claim can work on this node, or "" when nothing
+// stands in the way. It keeps a manager that has claims to make, and is not
+// ready yet, from becoming so.
+func (c *Claims) SetNodeFault(why string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.nodeFault = why
 }
 
 // Observe records a status snapshot from Worker's Observe stream, which
 // lists every claim of the caller, including those an earlier sidecar
 // container of this pod made.
 func (c *Claims) Observe(st *workerv1alpha1.ClaimStatus) {
-	vpc := st.GetKey().GetVpc()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.observeLocked(st)
+	if !c.passed {
+		c.checkLeftoversLocked()
+	}
+}
+
+func (c *Claims) observeLocked(st *workerv1alpha1.ClaimStatus) {
+	vpc := st.GetKey().GetVpc()
 	if st.GetReleased() {
 		delete(c.observed, vpc)
 	} else {
@@ -193,7 +262,13 @@ func (c *Claims) Observe(st *workerv1alpha1.ClaimStatus) {
 	}
 }
 
-// Sync makes the claims match the inputs and wires every claim's pod end.
+// Sync makes the claims match the inputs and wires every claim's pod end. The
+// manager is ready once each claim's pod end is configured or Worker has refused
+// the claim. A claim that is neither holds it back for settleTimeout only: one
+// VPC must not keep the proxy from the others. What concerns the node or the
+// proxy itself holds it back for as long as it lasts: Worker does not answer or
+// lacks a capability, or another pod of the proxy still holds a claim. A Worker
+// that is resyncing every claim holds it back for resyncLimit.
 func (c *Claims) Sync(ctx context.Context) error {
 	atts, err := c.inputs.Attachments(ctx)
 	if err != nil {
@@ -207,14 +282,71 @@ func (c *Claims) Sync(ctx context.Context) error {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.synced = true
-	c.desired = map[string]bool{}
+	c.passed = true
+	decided, errs := c.applyLocked(ctx, want)
+	for vpc, s := range c.claims {
+		c.wireLocked(vpc, s)
+	}
+	c.reportLocked()
+	c.updateReadyLocked(want, decided)
+	if err := c.recordLocked(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// recordLocked records, for a later container of this pod, how many claims are in
+// place once the manager is ready. A claim Worker refuses to change still counts,
+// because its last accepted generation is in place, and one that never was in
+// place does not. Neither does one Worker has yet to reconcile, so that one VPC's
+// claim does not keep the others from being recorded.
+func (c *Claims) recordLocked() error {
+	if c.notReady.Load() != nil {
+		return nil
+	}
+	n := 0
+	for _, s := range c.claims {
+		if s.status == nil {
+			continue
+		}
+		last := &claimState{gen: s.status.GetGeneration(), status: s.status, wired: s.wired}
+		if state, _ := claimStateOf(last); state == ClaimReady {
+			n++
+		}
+	}
+	if n == c.loaded {
+		return nil
+	}
+	if err := c.link.SetLoaded(n); err != nil {
+		return fmt.Errorf("record that the claims are in place: %w", err)
+	}
+	c.loaded = n
+	return nil
+}
+
+// applyLocked requests, updates and releases claims so that they match want. It
+// returns whether Worker decided on any of the claims in want, or had none to
+// decide on, and gives up early when it answers none of the calls.
+func (c *Claims) applyLocked(ctx context.Context, want map[string]wantedClaim) (bool, []error) {
 	var errs []error
+	decided, noAnswer := len(want) == 0, 0
 	for vpc, w := range want {
-		c.desired[vpc] = true
-		if err := c.ensureLocked(ctx, vpc, w); err != nil {
+		err := c.ensureLocked(ctx, vpc, w)
+		if err != nil {
 			errs = append(errs, err)
 		}
+		switch {
+		case errors.Is(err, errNoAnswer):
+			noAnswer++
+		case workerclient.Reason(err) != workerv1alpha1.ReasonResyncing:
+			decided = true
+		}
+		if noAnswer == 2 && noAnswer == len(errs) && !decided {
+			return false, errs
+		}
+	}
+	if noAnswer > 0 && noAnswer == len(want) {
+		return false, errs
 	}
 	for vpc, s := range c.claims {
 		if _, ok := want[vpc]; !ok {
@@ -239,18 +371,77 @@ func (c *Claims) Sync(ctx context.Context) error {
 		}
 		delete(c.observed, vpc)
 	}
-	for vpc, s := range c.claims {
-		c.wireLocked(vpc, s)
+	return decided, errs
+}
+
+// updateReadyLocked makes the manager ready after a pass over want, if it can
+// be. decided is applyLocked's result.
+func (c *Claims) updateReadyLocked(want map[string]wantedClaim, decided bool) {
+	if c.notReady.Load() == nil {
+		return
 	}
-	c.reportLocked()
-	if n := len(c.desired); n != c.loaded && c.readyLocked() == nil {
-		if err := c.link.SetLoaded(n); err != nil {
-			errs = append(errs, fmt.Errorf("record that the claims are in place: %w", err))
-		} else {
-			c.loaded = n
+	var unsettled []string
+	hold, resyncing := "", 0
+	for vpc := range want {
+		s := c.claims[vpc]
+		if s != nil && s.refused == workerv1alpha1.ReasonResyncing {
+			resyncing++
+		}
+		if s != nil && s.refused == workerv1alpha1.ReasonClaimHeldByAnotherPod {
+			hold = "another pod of the proxy still holds the claim for VPC " + vpc
+		}
+		if s == nil || !s.settled() {
+			unsettled = append(unsettled, vpc)
 		}
 	}
-	return errors.Join(errs...)
+	switch {
+	case decided || resyncing < len(want):
+		c.resyncing = time.Time{}
+	case c.resyncing.IsZero():
+		c.resyncing = c.now()
+	}
+	resynced := !c.resyncing.IsZero() && c.now().Sub(c.resyncing) >= c.resyncLimit
+	switch {
+	case len(want) > 0 && c.nodeFault != "":
+		hold = c.nodeFault
+	case !decided && !resynced:
+		hold = "Galactic Worker does not answer, or is resyncing"
+	}
+	if hold != "" {
+		c.settling = time.Time{}
+		c.setNotReady(hold)
+		return
+	}
+	if c.settling.IsZero() {
+		c.settling = c.now()
+	}
+	if len(unsettled) > 0 && !resynced && c.now().Sub(c.settling) < settleTimeout {
+		sort.Strings(unsettled)
+		c.setNotReady("waiting for the claims of VPCs " + strings.Join(unsettled, ", "))
+		return
+	}
+	c.notReady.Store(nil)
+	c.log.Info("ready", "vpcs", len(want), "unsettled", unsettled)
+}
+
+// settled reports whether a new pod need not wait for s: its pod end is
+// configured, or Worker has refused the claim for a reason that waiting is not
+// expected to lift.
+func (s *claimState) settled() bool {
+	if s.wired {
+		return true
+	}
+	switch s.refused {
+	case "", workerv1alpha1.ReasonResyncing:
+		return false
+	case workerv1alpha1.ReasonClaimExists, workerv1alpha1.ReasonGenerationConflict,
+		workerv1alpha1.ReasonStaleGeneration, workerv1alpha1.ReasonClaimNotFound:
+		// This container does not know the claim's generation yet. Once
+		// Observe reports it, the next call says whether another pod holds
+		// the claim.
+		return false
+	}
+	return !s.unanswered
 }
 
 // wantedClaim is the claim desiredClaims computes for one VPC.
@@ -333,13 +524,15 @@ func (c *Claims) ensureLocked(ctx context.Context, vpc string, w wantedClaim) er
 	}
 	s.gateway, s.backends = w.gateway, w.backends
 
+	cctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
 	var st *workerv1alpha1.ClaimStatus
 	var err error
 	op := ""
 	switch {
 	case s.gen == 0:
 		op = "request"
-		st, err = c.client.Request(ctx, w.key, 1, w.spec)
+		st, err = c.client.Request(cctx, w.key, 1, w.spec)
 		if err == nil {
 			s.gen = 1
 		}
@@ -347,7 +540,7 @@ func (c *Claims) ensureLocked(ctx context.Context, vpc string, w wantedClaim) er
 		// Also retried after a refusal, such as while the proxy's previous
 		// pod still holds the claim: the same generation would be a no-op.
 		op = "update"
-		st, err = c.client.Update(ctx, w.key, s.gen+1, w.spec)
+		st, err = c.client.Update(cctx, w.key, s.gen+1, w.spec)
 		if err == nil {
 			s.gen++
 		}
@@ -357,7 +550,7 @@ func (c *Claims) ensureLocked(ctx context.Context, vpc string, w wantedClaim) er
 		// status and changes nothing, and recreates a claim it lost, as
 		// after a lease expiry the Observe stream did not report.
 		op = "reassert"
-		st, err = c.client.Request(ctx, w.key, s.gen, w.spec)
+		st, err = c.client.Request(cctx, w.key, s.gen, w.spec)
 	}
 	c.metrics.operation(op, err)
 	if err != nil {
@@ -365,11 +558,13 @@ func (c *Claims) ensureLocked(ctx context.Context, vpc string, w wantedClaim) er
 		if reason == "" {
 			reason = status.Code(err).String()
 		}
-		s.refused = reason
+		s.refused, s.unanswered = reason, unanswered(err)
 		switch reason {
 		case workerv1alpha1.ReasonClaimNotFound:
 			// Updated a claim Worker no longer has: request it anew.
 			s.gen, s.spec, s.status = 0, nil, nil
+		case workerv1alpha1.ReasonClaimHeldByAnotherPod:
+			s.accepted = false
 		case workerv1alpha1.ReasonClaimExists, workerv1alpha1.ReasonGenerationConflict,
 			workerv1alpha1.ReasonStaleGeneration:
 			// The claim exists at a generation this container does not
@@ -378,17 +573,41 @@ func (c *Claims) ensureLocked(ctx context.Context, vpc string, w wantedClaim) er
 				s.gen = ob.GetGeneration()
 			}
 		}
-		return fmt.Errorf("%s claim for VPC %s: %w", op, vpc, err)
+		return callError(op, vpc, err)
 	}
 	if op != "reassert" {
 		c.log.Info("Worker accepted the claim", "operation", op, "vpc", vpc, "attachment", w.key.GetAttachmentUid(),
 			"generation", s.gen, "destinations", len(w.spec.GetDestinations()))
 	}
-	s.refused, s.spec = "", proto.Clone(w.spec).(*workerv1alpha1.ClaimSpec)
+	s.refused, s.unanswered, s.accepted = "", false, true
+	s.spec = proto.Clone(w.spec).(*workerv1alpha1.ClaimSpec)
 	if st != nil {
 		s.status = st
 	}
 	return nil
+}
+
+// callError describes a failed call, wrapping errNoAnswer when Worker did not
+// answer it.
+func callError(op, vpc string, err error) error {
+	if unanswered(err) {
+		return fmt.Errorf("%s claim for VPC %s: %w: %w", op, vpc, errNoAnswer, err)
+	}
+	return fmt.Errorf("%s claim for VPC %s: %w", op, vpc, err)
+}
+
+// unanswered reports whether err means that Worker did not answer: it carries
+// none of Worker's reasons, or says that Worker is stopping.
+func unanswered(err error) bool {
+	switch workerclient.Reason(err) {
+	case "":
+	case workerv1alpha1.ReasonShuttingDown:
+		return true
+	default:
+		return false
+	}
+	code := status.Code(err)
+	return code == codes.Unavailable || code == codes.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded)
 }
 
 // releaseLocked releases the claim key at gen. A claim Worker no longer has
@@ -397,10 +616,12 @@ func (c *Claims) releaseLocked(ctx context.Context, key *workerv1alpha1.ClaimKey
 	if gen == 0 {
 		return nil
 	}
-	_, err := c.client.Release(ctx, key, gen)
+	cctx, cancel := context.WithTimeout(ctx, callTimeout)
+	defer cancel()
+	_, err := c.client.Release(cctx, key, gen)
 	c.metrics.operation("release", err)
 	if err != nil && status.Code(err) != codes.NotFound {
-		return fmt.Errorf("release claim for VPC %s: %w", key.GetVpc(), err)
+		return callError("release", key.GetVpc(), err)
 	}
 	return nil
 }
@@ -421,11 +642,18 @@ func (c *Claims) ReleaseAll(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// wireLocked configures the pod end of s's routed link from its status.
+// wireLocked configures the pod end of s's routed link from its status. A
+// refused call changes nothing in Worker, so the link it made for the last
+// accepted generation still serves and is kept configured.
 func (c *Claims) wireLocked(vpc string, s *claimState) {
-	s.wired, s.wireErr = false, nil
 	st := s.status
-	if st == nil || s.refused != "" {
+	if s.wired && st != nil && len(st.GetHandoffInterfaces()) == 0 && st.GetObservedGeneration() < st.GetGeneration() {
+		// Worker accepted an update and has not reconciled it yet. It reports
+		// the link again once it has, and leaves it in place meanwhile.
+		return
+	}
+	s.wired, s.wireErr = false, nil
+	if st == nil || !s.accepted {
 		return
 	}
 	var podEnd string
@@ -523,37 +751,27 @@ func (c *Claims) reportLocked() {
 	c.metrics.setClaims(states, modes)
 }
 
-// Ready returns nil once every VPC the proxy serves has a claim this pod
-// holds, whose pod end is configured. It names the first VPC that is not.
-// Before the first pass it goes by the claims an earlier container of the pod
-// left, since what the proxy should serve is not known yet.
+// Ready returns nil once a new pod need not wait for any claim, as Sync decides,
+// or once the claims an earlier container of the pod left are in place, and from
+// then on. It never waits for a call to Worker.
 func (c *Claims) Ready() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.synced {
-		return c.leftoversReadyLocked()
-	}
-	return c.readyLocked()
-}
-
-func (c *Claims) readyLocked() error {
-	var notReady []string
-	for vpc := range c.desired {
-		s := c.claims[vpc]
-		if s == nil {
-			notReady = append(notReady, vpc+": no claim")
-			continue
-		}
-		if !s.wired || s.refused != "" {
-			st, reason := claimStateOf(s)
-			notReady = append(notReady, vpc+": "+st+" "+reason)
-		}
-	}
-	if len(notReady) > 0 {
-		sort.Strings(notReady)
-		return fmt.Errorf("worker claims not ready: %s", strings.Join(notReady, ", "))
+	if why := c.notReady.Load(); why != nil {
+		return errors.New(*why)
 	}
 	return nil
+}
+
+// checkLeftoversLocked makes the manager ready before its first pass if what an
+// earlier container of this pod left allows it.
+func (c *Claims) checkLeftoversLocked() {
+	if c.notReady.Load() == nil {
+		return
+	}
+	if err := c.leftoversReadyLocked(); err != nil {
+		c.setNotReady(err.Error())
+		return
+	}
+	c.notReady.Store(nil)
 }
 
 // leftoversReadyLocked returns nil when an earlier container of this pod was

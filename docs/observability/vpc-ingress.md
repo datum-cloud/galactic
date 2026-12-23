@@ -341,15 +341,19 @@ it resolved the backends. See the
 - `refused` with `ClaimHeldByAnotherPod` is expected while the proxy's
   previous pod runs. The old sidecar releases its claims on `SIGTERM`, so it
   clears at once on a normal replacement; otherwise it clears when the old pod
-  is gone. The sidecar retries each sweep and reports not ready meanwhile.
+  is gone. The sidecar retries each sweep, and a new pod is not ready meanwhile.
 - `unconfigured` with `PodEndNotConfigured` means Worker created the routed
   link but the sidecar has not configured its pod end yet. `VRFMissing` means
   the VPC's VRF is not there.
 - The sidecar needs `local.socket`, and `fabric.srv6` for backends on other
   nodes. Check `worker_capability` for an `unavailable` state first.
-- `unresolved` backends get no route until Worker resolves them. The sidecar
-  is ready once every VPC's claim is held by this pod and its pod end is
-  configured (`/readyz`, port 9183).
+- `unresolved` backends get no route until Worker resolves them.
+- `refused` on a claim that served before leaves its last accepted backends
+  serving; changes to that VPC's backends wait until Worker accepts them.
+- `/readyz` (port 9183) does not follow these metrics. A new pod waits until each
+  VPC's claim is configured or refused, for 30 seconds at most, and then
+  [stays ready](../vrf/configuration.md#readiness). So a claim that fails shows
+  here only: check this metric during a rollout.
 
 ```promql
 # A claim refused or not yet configured for more than 5 minutes

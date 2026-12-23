@@ -26,12 +26,40 @@ the attachment selector. See its
 | `--worker-socket`         | `GALACTIC_VRF_WORKER_SOCKET`               | `/run/galactic-worker/worker.sock`       | The Worker's unix socket.                                                                                                                                             |
 | `--worker-token-file`     | `GALACTIC_VRF_WORKER_TOKEN_FILE`           | `/var/run/secrets/galactic-worker/token` | The projected ServiceAccount token, audience `galactic-worker`.                                                                                                       |
 | `--metrics-port`          | `GALACTIC_VRF_METRICS_PORT`                | `9182`                                   | Metrics listener port, 1–65535.                                                                                                                                       |
-| `--health-port`           | `GALACTIC_VRF_HEALTH_PORT`                 | `9183`                                   | Port for `/healthz` and `/readyz`. The sidecar is ready once this pod holds every VPC's claim and has configured its pod end.                                         |
+| `--health-port`           | `GALACTIC_VRF_HEALTH_PORT`                 | `9183`                                   | Port for `/healthz` and `/readyz`. The sidecar turns ready once each VPC's claim is configured or refused, and stays ready. See [below](#readiness).                         |
 | `--teardown-grace-period` | `GALACTIC_VRF_TEARDOWN_GRACE_PERIOD`       | `30s`                                    | Grace before removing undesired routes and VRFs; must be positive.                                                                                                    |
 | `--sweep-interval`        | `GALACTIC_VRF_SWEEP_INTERVAL`              | `5s`                                     | Interval for checking pending teardowns and for syncing claims; positive and no greater than the grace period. The claim sync also runs on each Worker status change. |
 | `--api-socket`            | `GALACTIC_VRF_API_SOCKET`                  | empty                                    | Absolute path of a unix socket to dial the Kubernetes API through. Empty uses the in-cluster address. See [below](#api-through-a-local-socket).                       |
 | `--ready-without-api`     | `GALACTIC_VRF_READY_WITHOUT_API`           | `false`                                  | Report ready when started while the API is unreachable. See [below](#when-the-kubernetes-api-is-unreachable).                                                         |
 | `--in-pod-encapsulation`  | `GALACTIC_VRF_IN_POD_ENCAPSULATION`        | `false`                                  | Encapsulate traffic to backends on other nodes inside the pod. See [in-pod encapsulation](#in-pod-encapsulation).                                                     |
+
+### Readiness
+
+`/readyz` decides whether the proxy pod takes traffic, and the proxy serves
+every VPC. So it reports on the node and the proxy, not on a single VPC:
+
+- A new pod turns ready once its API lists have synced, its Worker session is
+  open, and each VPC's claim is configured in the pod or refused by Worker. So
+  requests to a VPC whose claim Worker accepted work from the moment the pod is
+  ready. A claim that is neither holds the pod for 30 seconds only.
+- A new pod is not ready while something on the node or in the proxy stops
+  every claim: Worker does not answer, Worker does not offer `local.socket`, or
+  the proxy's previous pod still holds a claim. A Worker that refuses every
+  claim with `Resyncing` holds the pod for 5 minutes at most. A proxy that
+  serves no VPC needs only the Worker session.
+- Once ready, the pod stays ready until its container restarts. A Worker outage
+  or a refused claim does not change what is programmed: the backends of the
+  claim's last accepted generation keep serving.
+
+For a container that restarts while the Kubernetes API is down, the sidecar
+[records](#when-the-kubernetes-api-is-unreachable) how many claims are in
+place. A claim that Worker never accepted does not count, and one that Worker
+only refuses to change does. One that Worker has yet to reconcile does not
+count until it has.
+
+Claims that fail are in
+[`worker_claims`](../observability/vpc-ingress.md), not in `/readyz`. Alert on
+that metric, and check it after a rollout.
 
 EndpointSlices supply the desired backends. The sidecar writes no BGPVRFInstance
 or BGPAdvertisement: Worker writes the VRF instance for any VPC with claims and
@@ -123,18 +151,19 @@ routes of a new pod do not exist yet, so its requests to VPC backends would
 fail while its other traffic would not. `--ready-without-api` chooses what the
 pod does then:
 
-- `false`, the default: `/readyz` fails until every VPC's claim is configured.
+- `false`, the default: `/readyz` fails until the pod is [ready](#readiness).
   The pod takes no traffic, other proxies serve it, and a rollout stops at this
   pod. If every proxy of a site starts during the outage, none of them takes
   traffic.
-- `true`: `/readyz` passes until the sidecar first converges, so the pod serves
-  everything except VPC backends. A rollout carries on through the outage and
-  can leave every proxy without VPC routes.
+- `true`: `/readyz` passes once the Worker session is open, and keeps passing,
+  so the pod serves everything except VPC backends. A rollout carries on
+  through the outage and can leave every proxy without VPC routes. Without
+  Worker the pod is not ready, as with `false`.
 
 Without a readiness probe on the sidecar container, a pod behaves as with
 `true`.
 
-Once a sidecar is ready it records how many claims it had, in the alias of the
+Once ready, a sidecar records [claims in place](#readiness) in the alias of the
 pod's loopback link. The record lasts as long as the pod's network namespace,
 so a new pod or a rebooted node starts without one. When the container restarts
 during an outage, `/readyz` passes, whatever the flag, if Worker reports that

@@ -44,7 +44,7 @@ The image tag is set through the `images:` entry. See
 
 The patch sets the Deployment's rollout to `maxSurge: 0` and
 `maxUnavailable: 1`. Galactic Worker serves each VPC's claim to one pod at a
-time, and the sidecar is ready only once it holds every claim, so a rollout
+time, and a new pod is not ready while the old one holds a claim, so a rollout
 that keeps the old pod until the new one is ready never finishes. With this
 strategy the old pod stops first, its sidecar releases the claims on
 `SIGTERM`, and the new pod takes them over. Upstream connections pause for

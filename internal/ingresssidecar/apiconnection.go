@@ -58,7 +58,7 @@ type APIConnection struct {
 
 	synced atomic.Bool
 	// startedWithoutAPI is true from the first time the API is unreachable
-	// before the caches synced until the sidecar has converged.
+	// before the caches synced.
 	startedWithoutAPI atomic.Bool
 }
 
@@ -79,21 +79,10 @@ func ProbeWatched(reader client.Reader) func(ctx context.Context) error {
 // Synced reports whether the caches have held their first list.
 func (a *APIConnection) Synced() bool { return a.synced.Load() }
 
-// ReadyWithoutAPI wraps a readiness check so that a sidecar that started
-// without the API is ready until check first passes. After that check decides
-// alone.
-func (a *APIConnection) ReadyWithoutAPI(check func() error) func() error {
-	return func() error {
-		err := check()
-		if err == nil {
-			a.startedWithoutAPI.Store(false)
-			return nil
-		}
-		if a.startedWithoutAPI.Load() {
-			return nil
-		}
-		return err
-	}
+// StartedWithoutAPI reports whether the API has been unreachable since the
+// sidecar started, and the caches still hold no first list because of it.
+func (a *APIConnection) StartedWithoutAPI() bool {
+	return a.startedWithoutAPI.Load() && !a.Synced()
 }
 
 // Run probes the API until ctx ends, and returns nil then. It returns an error

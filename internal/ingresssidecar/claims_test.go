@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -27,6 +28,8 @@ const (
 	testProxyA    = "proxy-a"
 	// testBackendALocal is VPC A's backend on this node.
 	testBackendALocal = "be-a-local"
+	// testBackendANew is a backend VPC A gets later.
+	testBackendANew = "be-a-new"
 )
 
 // fakeWorker is a ClaimClient that keeps claims by VPC and refuses calls
@@ -35,7 +38,17 @@ type fakeWorker struct {
 	claims map[string]*workerv1alpha1.ClaimStatus
 	specs  map[string]*workerv1alpha1.ClaimSpec
 	held   bool
-	calls  []string
+	// refuse, when set, is the answer to every Update.
+	refuse error
+	// hang is the VPC whose Request gets no answer.
+	hang string
+	// refuseRequest is the VPC whose Request is refused.
+	refuseRequest string
+	// requestReason is why, VPCNotAuthorized when empty.
+	requestReason string
+	// pending is the VPC whose accepted claim is not reconciled.
+	pending string
+	calls   []string
 	// modes is how the fake resolves each destination attachment.
 	modes map[string]workerv1alpha1.Mode
 }
@@ -54,6 +67,9 @@ func (f *fakeWorker) status(key *workerv1alpha1.ClaimKey, gen uint64,
 			{Role: workerv1alpha1.HandoffRoleHost, Name: "Ghost", Ifindex: 5, LinkLocal: "fe80::1"},
 			{Role: workerv1alpha1.HandoffRolePod, Name: "Gpod" + key.GetVpc(), Ifindex: 2},
 		}}
+	if f.pending == key.GetVpc() {
+		st.ObservedGeneration, st.HandoffInterfaces = 0, nil
+	}
 	for _, d := range spec.GetDestinations() {
 		mode, ok := f.modes[d.GetAttachment().GetUid()]
 		st.Destinations = append(st.Destinations, &workerv1alpha1.DestinationStatus{Destination: d,
@@ -65,6 +81,15 @@ func (f *fakeWorker) status(key *workerv1alpha1.ClaimKey, gen uint64,
 func (f *fakeWorker) Request(_ context.Context, key *workerv1alpha1.ClaimKey, gen uint64,
 	spec *workerv1alpha1.ClaimSpec) (*workerv1alpha1.ClaimStatus, error) {
 	f.calls = append(f.calls, fmt.Sprintf("request %s %d", key.GetVpc(), gen))
+	if f.hang == key.GetVpc() {
+		return nil, context.DeadlineExceeded
+	}
+	if f.refuseRequest == key.GetVpc() {
+		if f.requestReason != "" {
+			return nil, refusal.New(codes.Unavailable, f.requestReason, "refused", nil)
+		}
+		return nil, refusal.New(codes.PermissionDenied, workerv1alpha1.ReasonVPCNotAuthorized, "unknown", nil)
+	}
 	if cur, ok := f.claims[key.GetVpc()]; ok {
 		if f.held {
 			return nil, refusal.New(codes.FailedPrecondition, workerv1alpha1.ReasonClaimHeldByAnotherPod, "held", nil)
@@ -82,6 +107,8 @@ func (f *fakeWorker) Update(_ context.Context, key *workerv1alpha1.ClaimKey, gen
 	f.calls = append(f.calls, fmt.Sprintf("update %s %d", key.GetVpc(), gen))
 	cur, ok := f.claims[key.GetVpc()]
 	switch {
+	case f.refuse != nil:
+		return nil, f.refuse
 	case !ok:
 		return nil, refusal.New(codes.FailedPrecondition, workerv1alpha1.ReasonClaimNotFound, "missing", nil)
 	case f.held:
@@ -396,6 +423,37 @@ func TestClaimsReadyFromLeftovers(t *testing.T) {
 			}
 			return l, w.claims
 		}, false},
+		// Worker refuses to change a claim, whose last accepted generation
+		// is still in place.
+		{"RefusedUpdate", func(t *testing.T, w *fakeWorker, in *fakeInputs, l *fakePodLink,
+			c *Claims) (*fakePodLink, claims) {
+			sync(t, c)
+			w.refuse = refusal.New(codes.PermissionDenied, workerv1alpha1.ReasonVPCNotAuthorized, "unknown", nil)
+			in.backends = append(in.backends, BackendAttachment{VPC: testVPCA, UID: testBackendANew})
+			if err := c.Sync(t.Context()); err == nil {
+				t.Fatal("Sync with a refused update = nil")
+			}
+			return l, w.claims
+		}, true},
+		// Worker never accepted VPC A's claim, so it is not waited for.
+		{"RefusedRequest", func(t *testing.T, w *fakeWorker, _ *fakeInputs, l *fakePodLink,
+			c *Claims) (*fakePodLink, claims) {
+			w.refuseRequest = testVPCA
+			if err := c.Sync(t.Context()); err == nil {
+				t.Fatal("Sync with a refused request = nil")
+			}
+			return l, w.claims
+		}, true},
+		// Worker accepted an update of VPC A's claim and has not reconciled
+		// it, so it is not waited for either.
+		{"UnreconciledUpdate", func(t *testing.T, w *fakeWorker, in *fakeInputs, l *fakePodLink,
+			c *Claims) (*fakePodLink, claims) {
+			sync(t, c)
+			w.pending = testVPCA
+			in.backends = append(in.backends, BackendAttachment{VPC: testVPCA, UID: testBackendANew})
+			sync(t, c)
+			return l, w.claims
+		}, true},
 		// A new pod, and any pod after a node reboot, has a new network
 		// namespace, while Worker may still report the old pod's claims.
 		{"NewNetworkNamespace", func(t *testing.T, w *fakeWorker, _ *fakeInputs, _ *fakePodLink,
@@ -419,19 +477,140 @@ func TestClaimsReadyFromLeftovers(t *testing.T) {
 	}
 }
 
-// TestClaimsNotReadyWithoutTheVRF reports a claim whose VRF the Store has
-// not created yet as not ready.
-func TestClaimsNotReadyWithoutTheVRF(t *testing.T) {
+// TestClaimsReportAMissingVRF reports a claim whose VRF the Store has not
+// created yet, which keeps a new pod from serving other VPCs for a bounded time.
+func TestClaimsReportAMissingVRF(t *testing.T) {
 	_, _, l, c := claimFixture()
 	l.missing[testVPCA] = true
 	if err := c.Sync(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Ready(); err == nil {
-		t.Fatal("Ready without VPC A's VRF = nil")
+		t.Fatal("Ready at once without VPC A's VRF = nil")
+	}
+	c.now = func() time.Time { return time.Now().Add(settleTimeout) }
+	if err := c.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Ready(); err != nil {
+		t.Fatalf("Ready = %v", err)
 	}
 	if st, reason := claimStateOf(c.claims[testVPCA]); st != ClaimNotWired || reason != ReasonVRFMissing {
 		t.Fatalf("state %s/%s, want unconfigured/VRFMissing", st, reason)
+	}
+}
+
+// TestClaimsKeepTheLinkThroughARefusal keeps a serving claim's pod end
+// configured while Worker refuses an update of it, and follows the inputs
+// Worker already accepted.
+func TestClaimsKeepTheLinkThroughARefusal(t *testing.T) {
+	w, in, l, c := claimFixture()
+	ctx := context.Background()
+	if err := c.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	w.refuse = refusal.New(codes.PermissionDenied, workerv1alpha1.ReasonVPCNotAuthorized, "unknown", nil)
+	in.backends = append(in.backends, BackendAttachment{VPC: testVPCA, UID: testBackendANew,
+		Address: netip.MustParseAddr("2001:db8:1::30")})
+	if err := c.Sync(ctx); err == nil {
+		t.Fatal("Sync with a refused update = nil")
+	}
+	if err := c.Ready(); err != nil {
+		t.Fatalf("Ready = %v", err)
+	}
+	if s := c.claims[testVPCA]; !s.wired || !slices.Equal(l.local[testVPCA], []netip.Addr{sharedBackend}) {
+		t.Fatalf("wired %v with local routes %v, want the accepted backends kept", s.wired, l.local[testVPCA])
+	}
+	if st, reason := claimStateOf(c.claims[testVPCA]); st != ClaimRefused ||
+		reason != workerv1alpha1.ReasonVPCNotAuthorized {
+		t.Fatalf("state %s/%s, want the refusal reported", st, reason)
+	}
+}
+
+// TestClaimsOneUnansweredClaim: one VPC's call that gets no answer holds back
+// neither the other VPC's claim nor the pod.
+func TestClaimsOneUnansweredClaim(t *testing.T) {
+	w, in, l, c := claimFixture()
+	w.hang = testVPCA
+	if err := c.Sync(context.Background()); err == nil {
+		t.Fatal("Sync with an unanswered call = nil")
+	}
+	if err := c.Ready(); err == nil || l.podEnd[testVPCB] == "" {
+		t.Fatalf("Ready = %v with VPC B's pod end %q, want VPC B's only", err, l.podEnd[testVPCB])
+	}
+	c.now = func() time.Time { return time.Now().Add(settleTimeout) }
+	if err := c.Sync(context.Background()); err == nil {
+		t.Fatal("Sync with an unanswered call = nil")
+	}
+	if err := c.Ready(); err != nil {
+		t.Fatalf("Ready after %s = %v", settleTimeout, err)
+	}
+
+	w, l = newFakeWorker(), newFakePodLink()
+	w.hang = testVPCA
+	in.atts = in.atts[:1]
+	c = NewClaims(w, in, l, claimTestNode, NewClaimMetrics())
+	if err := c.Sync(context.Background()); err == nil {
+		t.Fatal("Sync with an unanswered call = nil")
+	}
+	c.now = func() time.Time { return time.Now().Add(settleTimeout) }
+	if err := c.Sync(context.Background()); err == nil {
+		t.Fatal("Sync with an unanswered call = nil")
+	}
+	if err := c.Ready(); err == nil {
+		t.Fatal("Ready while Worker answers nothing = nil")
+	}
+}
+
+// TestClaimsResyncLimit: a Worker that refuses every claim with Resyncing holds a
+// new pod back for the limit, which starts again when Worker stops answering.
+func TestClaimsResyncLimit(t *testing.T) {
+	w, in, _, c := claimFixture()
+	in.atts = in.atts[:1]
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	pass := func(after time.Duration, want bool) {
+		t.Helper()
+		now = now.Add(after)
+		if err := c.Sync(t.Context()); err == nil {
+			t.Fatal("Sync = nil, want the claim refused")
+		}
+		if err := c.Ready(); (err == nil) != want {
+			t.Fatalf("Ready = %v, want ready %t", err, want)
+		}
+	}
+	w.refuseRequest, w.requestReason = testVPCA, workerv1alpha1.ReasonResyncing
+	pass(0, false)
+	pass(defaultResyncLimit-time.Second, false)
+	w.hang = testVPCA
+	pass(time.Hour, false)
+	w.hang = ""
+	pass(time.Second, false)
+	pass(defaultResyncLimit-time.Second, false)
+	pass(time.Second, true)
+}
+
+// TestClaimsNodeFault holds back only a manager that has not been ready.
+func TestClaimsNodeFault(t *testing.T) {
+	_, _, _, c := claimFixture()
+	ctx := context.Background()
+	c.SetNodeFault("no datapath")
+	if err := c.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Ready(); err == nil || err.Error() != "no datapath" {
+		t.Fatalf("Ready with a node fault = %v", err)
+	}
+	c.SetNodeFault("")
+	if err := c.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c.SetNodeFault("no datapath")
+	if err := c.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Ready(); err != nil {
+		t.Fatalf("Ready once ready = %v", err)
 	}
 }
 

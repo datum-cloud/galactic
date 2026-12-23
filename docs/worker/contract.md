@@ -742,15 +742,16 @@ Worker does not take the sidecar's rows (D41).
 
 **Replacement.** A claim serves one pod. While the proxy's previous pod runs,
 Worker refuses the new pod with `FAILED_PRECONDITION`/`ClaimHeldByAnotherPod`.
-The sidecar retries each sweep and reports not ready. The old sidecar releases
-its claims on `SIGTERM`, so the successor usually takes over at once; otherwise
-it takes over once the old pod is gone. Overlapping ownership is not
-implemented. The replacement keeps the same VPCAttachments, so it has the same
-claim key, and that is what serializes the two pods. Because the new pod is
-ready only once it holds every claim, the `config/galactic-vrf` Component sets
-the proxy Deployment's rollout to `maxSurge: 0` and `maxUnavailable: 1`: a
+The sidecar retries each sweep, and a new pod is not ready meanwhile. The old
+sidecar releases its claims on `SIGTERM`, so the successor usually takes over at
+once; otherwise it takes over once the old pod is gone. Overlapping ownership is
+not implemented. The replacement keeps the same VPCAttachments, so it has the
+same claim key, and that is what serializes the two pods. Because the new pod is
+not ready while the old one holds a claim, the `config/galactic-vrf` Component
+sets the proxy Deployment's rollout to `maxSurge: 0` and `maxUnavailable: 1`: a
 rollout that waited for the new pod before stopping the old one would never
-finish.
+finish. A claim refused for any other reason does not hold the new pod back
+([readiness](../vrf/configuration.md#readiness)).
 
 ## Errors and retry
 
