@@ -81,6 +81,9 @@ const (
 	EnvVRFAPISocket = "GALACTIC_VRF_API_SOCKET"
 	// EnvVRFInPodEncapsulation selects the in-pod SRv6 encapsulation.
 	EnvVRFInPodEncapsulation = "GALACTIC_VRF_IN_POD_ENCAPSULATION"
+	// EnvVRFReadyWithoutAPI selects readiness for a sidecar that started
+	// without the Kubernetes API.
+	EnvVRFReadyWithoutAPI = "GALACTIC_VRF_READY_WITHOUT_API"
 )
 
 // FlagVRFInPodEncapsulation and keyVRFInPodEncapsulation configure
@@ -132,6 +135,11 @@ type VRFConfig struct {
 	// certificate end to end. This lets the pod it shares drop network access
 	// to the API server. "" keeps the default in-cluster transport.
 	APISocket string
+	// ReadyWithoutAPI reports a sidecar that started while the Kubernetes API
+	// was unreachable as ready, so the proxy serves traffic that needs no VPC
+	// route while VPC backends fail. When false, the pod takes no traffic until
+	// its routes are in place.
+	ReadyWithoutAPI bool
 	// InPodEncapsulation selects the in-pod SRv6 datapath: the sidecar
 	// watches EndpointSlices, encapsulates traffic to a backend on another
 	// node inside the pod, and routes only Local backends over Worker's
@@ -183,6 +191,7 @@ func (c *VRFConfig) BindFlags(flags *pflag.FlagSet) {
 		{flagWorkerSocket, keyWorkerSocket},
 		{flagWorkerTokenFile, keyWorkerTokenFile},
 		{"api-socket", "api_socket"},
+		{"ready-without-api", "ready_without_api"},
 		{FlagVRFInPodEncapsulation, keyVRFInPodEncapsulation},
 	}
 	for _, b := range bindings {
@@ -217,6 +226,7 @@ func (c *VRFConfig) readFields() {
 		c.NodeName = os.Getenv(EnvNodeNameLegacy)
 	}
 	c.APISocket = c.v.GetString("api_socket")
+	c.ReadyWithoutAPI = c.v.GetBool("ready_without_api")
 }
 
 // Validate checks that the resolved configuration is usable.

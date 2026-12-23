@@ -12,10 +12,14 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	authorizationv1 "k8s.io/api/authorization/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -47,6 +51,7 @@ type sidecarMetrics struct {
 	datapath    *ingresssidecar.DatapathMetrics
 	nodeSource  *ingresssidecar.NodeSourceMetrics
 	claims      *ingresssidecar.ClaimMetrics
+	api         *ingresssidecar.APIMetrics
 }
 
 // newSidecarMetrics creates every metric the sidecar serves, configured from
@@ -60,6 +65,7 @@ func newSidecarMetrics(cfg *config.VRFConfig) sidecarMetrics {
 		datapath:    ingresssidecar.NewDatapathMetrics(),
 		nodeSource:  ingresssidecar.NewNodeSourceMetrics(),
 		claims:      ingresssidecar.NewClaimMetrics(),
+		api:         ingresssidecar.NewAPIMetrics(),
 	}
 	// The startup, sweep, datapath and node source collectors describe the
 	// in-pod encapsulation's Store. Without it they would sit at their
@@ -151,6 +157,7 @@ func runCmd(cfg *config.VRFConfig) error {
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 scheme,
+		MapperProvider:         staticRESTMapper,
 		HealthProbeBindAddress: fmt.Sprintf(":%d", cfg.HealthPort),
 		Metrics: metricsserver.Options{
 			BindAddress: fmt.Sprintf(":%d", cfg.MetricsPort),
@@ -179,9 +186,12 @@ func runCmd(cfg *config.VRFConfig) error {
 		pruneInPodEncapsulation()
 	}
 
-	if err := ingresssidecar.RegisterClaimIndexes(ctx, mgr.GetFieldIndexer()); err != nil {
-		return fmt.Errorf("index VPCAttachments: %w", err)
+	if err := ingresssidecar.RegisterClaimInputs(ctx, mgr.GetCache()); err != nil {
+		return fmt.Errorf("register the claim inputs: %w", err)
 	}
+	api := &ingresssidecar.APIConnection{Probe: ingresssidecar.ProbeWatched(mgr.GetAPIReader()),
+		WaitForSync: mgr.GetCache().WaitForCacheSync, Metrics: m.api,
+		Log: slog.Default().With("component", "kubernetes-api")}
 	claimLog := slog.Default().With("component", "worker-claims")
 	inputs := &ingresssidecar.KubeClaimInputs{Reader: mgr.GetClient(), Namespace: cfg.PodNamespace,
 		Selector: selector, Node: cfg.NodeName, Log: claimLog}
@@ -199,13 +209,14 @@ func runCmd(cfg *config.VRFConfig) error {
 		Metrics:  m.claims,
 		Log:      claimLog,
 	}
-	if err := mgr.Add(runner); err != nil {
-		return fmt.Errorf("add the Worker claim runner: %w", err)
-	}
 	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
 		return fmt.Errorf("add health check: %w", err)
 	}
-	if err := mgr.AddReadyzCheck("worker-claims", func(*http.Request) error { return runner.Ready() }); err != nil {
+	ready := runner.Ready
+	if cfg.ReadyWithoutAPI {
+		ready = api.ReadyWithoutAPI(ready)
+	}
+	if err := mgr.AddReadyzCheck("worker-claims", func(*http.Request) error { return ready() }); err != nil {
 		return fmt.Errorf("add readiness check: %w", err)
 	}
 
@@ -223,12 +234,15 @@ func runCmd(cfg *config.VRFConfig) error {
 		go ingresssidecar.RunStartup(ctx, mgr.GetAPIReader(), store, cfg.SweepInterval, m.lifecycle)
 	}
 
-	if err := mgr.Start(ctx); err != nil {
-		return fmt.Errorf("manager exited: %w", err)
+	if err := runTogether(ctx,
+		func(ctx context.Context) error { return startManager(ctx, mgr, api.Synced) },
+		runner.Start,
+		api.Run,
+	); err != nil {
+		return err
 	}
 
-	// The manager returns nil only once the context is done, which here means
-	// a signal-triggered shutdown; there is no other source of cancellation.
+	// Without an error, only a signal ends the parts above.
 	//
 	// No kernel teardown on exit: the pod's state is left for the next
 	// container to reconcile from scratch, since a live Envoy container beside
@@ -236,6 +250,60 @@ func runCmd(cfg *config.VRFConfig) error {
 	// connections. The claim runner releases the Worker claims, so the
 	// proxy's next pod takes the routed links over at once.
 	return nil
+}
+
+// startManager runs mgr until ctx ends. Once ctx has ended,
+// controller-runtime still waits for caches that have not synced, which without
+// the Kubernetes API never happens. Only its HTTP servers have started by then,
+// so startManager does not wait for it.
+func startManager(ctx context.Context, mgr ctrl.Manager, synced func() bool) error {
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			return fmt.Errorf("manager exited: %w", err)
+		}
+		return nil
+	case <-ctx.Done():
+	}
+	if !synced() {
+		return nil
+	}
+	if err := <-done; err != nil {
+		return fmt.Errorf("manager exited: %w", err)
+	}
+	return nil
+}
+
+// runTogether runs every part until ctx ends or one part returns, then stops
+// the rest, waits for them and returns the first error.
+func runTogether(ctx context.Context, parts ...func(context.Context) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, len(parts))
+	for _, part := range parts {
+		go func() { done <- part(ctx) }()
+	}
+	var first error
+	for range parts {
+		if err := <-done; first == nil {
+			first = err
+		}
+		cancel()
+	}
+	return first
+}
+
+// staticRESTMapper maps the kinds the sidecar uses without asking the API
+// server, so that a sidecar can start while the server is unreachable.
+func staticRESTMapper(*rest.Config, *http.Client) (meta.RESTMapper, error) {
+	m := meta.NewDefaultRESTMapper(nil)
+	m.Add(discoveryv1.SchemeGroupVersion.WithKind("EndpointSlice"), meta.RESTScopeNamespace)
+	m.Add(cloudv1alpha1.GroupVersion.WithKind("VPCAttachment"), meta.RESTScopeNamespace)
+	m.Add(bgpv1alpha1.GroupVersion.WithKind("BGPRouter"), meta.RESTScopeNamespace)
+	m.Add(authorizationv1.SchemeGroupVersion.WithKind("SelfSubjectAccessReview"), meta.RESTScopeRoot)
+	return m, nil
 }
 
 // pruneInPodEncapsulation runs ingresssidecar.PruneInPodEncapsulation and
@@ -313,6 +381,9 @@ func newRootCommand() *cobra.Command {
 		"Absolute path to a unix socket served by a per-node proxy that forwards bytes to the Kubernetes API "+
 			"server; when set, every API connection is dialed through it while TLS and credentials stay "+
 			"end to end (env "+config.EnvVRFAPISocket+")")
+	cmd.Flags().Bool("ready-without-api", false,
+		"Report ready when the sidecar started while the Kubernetes API was unreachable, so the proxy serves "+
+			"traffic that needs no VPC route while VPC backends fail (env "+config.EnvVRFReadyWithoutAPI+")")
 	cmd.Flags().Bool(config.FlagVRFInPodEncapsulation, config.DefaultVRFInPodEncapsulation,
 		"Encapsulate traffic to backends on other nodes inside the pod, watching EndpointSlices, and route only "+
 			"backends on this node over Worker's routed link (env "+config.EnvVRFInPodEncapsulation+"). Only for "+

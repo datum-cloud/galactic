@@ -17,15 +17,19 @@ import (
 )
 
 // ClaimsRunner connects the claim manager to Worker and runs it until the
-// context ends, then releases the claims. It is a controller-runtime
-// Runnable.
+// context ends, then releases the claims. Run it beside the manager rather than
+// in it: the manager starts nothing until its caches sync, and the session has
+// to open before that.
 type ClaimsRunner struct {
 	// Dial opens a Worker session.
 	Dial func(ctx context.Context) (*workerclient.Client, error)
 	// Build makes the manager over a connected client.
 	Build func(client ClaimClient) *Claims
 	// Cache is synced before the first pass, so a pass never sees a
-	// partial view and releases a claim it still needs.
+	// partial view and releases a claim it still needs. The Worker session
+	// opens before that, because it is what renews the lease on the claims an
+	// earlier container of this pod made: without it Worker would withdraw
+	// their routes while the Kubernetes API is unreachable.
 	Cache    cache.Cache
 	Interval time.Duration
 	Metrics  *ClaimMetrics
@@ -47,11 +51,8 @@ func (r *ClaimsRunner) Ready() error {
 	return c.Ready()
 }
 
-// Start implements manager.Runnable.
+// Start runs until ctx ends.
 func (r *ClaimsRunner) Start(ctx context.Context) error {
-	if r.Cache != nil && !r.Cache.WaitForCacheSync(ctx) {
-		return ctx.Err()
-	}
 	backoff := time.Second
 	var cl *workerclient.Client
 	for cl == nil {
@@ -90,6 +91,9 @@ func (r *ClaimsRunner) Start(ctx context.Context) error {
 		<-observed
 	}()
 
+	if r.Cache != nil && !r.Cache.WaitForCacheSync(ctx) {
+		return nil
+	}
 	t := time.NewTicker(r.Interval)
 	defer t.Stop()
 	for {

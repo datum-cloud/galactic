@@ -1,0 +1,341 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+	"sigs.k8s.io/yaml"
+
+	"go.datum.net/galactic/internal/config"
+)
+
+// envRunSidecar makes the test binary run the sidecar's command with the
+// arguments it was given, so a test can observe the process exit.
+const envRunSidecar = "GALACTIC_VRF_TEST_RUN"
+
+func TestMain(m *testing.M) {
+	if os.Getenv(envRunSidecar) != "" {
+		main()
+		return
+	}
+	os.Exit(m.Run())
+}
+
+// sidecarProcess is a running sidecar whose Kubernetes API is behind the
+// unix socket sock.
+type sidecarProcess struct {
+	cmd     *exec.Cmd
+	exited  chan struct{}
+	out     *lockedBuffer
+	metrics string
+	health  string
+}
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// apiStub is a TLS API server that holds no objects, on a unix socket it can
+// stop and start serving.
+type apiStub struct {
+	sock string
+	cert *httptest.Server
+	srv  *httptest.Server
+}
+
+func newAPIStub(t *testing.T) *apiStub {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "vrfout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	s := &apiStub{sock: filepath.Join(dir, "api.sock")}
+	// Only its certificate is used, which every httptest server shares.
+	s.cert = httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(s.cert.Close)
+	t.Cleanup(s.stop)
+	return s
+}
+
+func (s *apiStub) start(t *testing.T) {
+	t.Helper()
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", s.sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.srv = httptest.NewUnstartedServer(http.HandlerFunc(serveEmptyLists))
+	s.srv.Listener = l
+	s.srv.EnableHTTP2 = true
+	s.srv.StartTLS()
+}
+
+func (s *apiStub) stop() {
+	if s.srv == nil {
+		return
+	}
+	s.srv.CloseClientConnections()
+	s.srv.Listener.Close() //nolint:errcheck // closed again by Close
+	s.srv.Close()
+	s.srv = nil
+}
+
+func serveEmptyLists(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	fail := func(code int, reason string) {
+		w.WriteHeader(code)
+		_, _ = fmt.Fprintf(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":%q,"code":%d}`, reason, code)
+	}
+	group, kind := "", ""
+	switch r.URL.Path {
+	case "/apis/discovery.k8s.io/v1/endpointslices":
+		group, kind = "discovery.k8s.io/v1", "EndpointSliceList"
+	case "/apis/galactic.datumapis.com/v1alpha1/vpcattachments":
+		group, kind = "galactic.datumapis.com/v1alpha1", "VPCAttachmentList"
+	}
+	switch {
+	case kind == "":
+		fail(http.StatusNotFound, "NotFound")
+	case r.URL.Query().Get("sendInitialEvents") != "":
+		fail(http.StatusUnprocessableEntity, "Invalid")
+	case r.URL.Query().Get("watch") != "":
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	default:
+		_, _ = fmt.Fprintf(w, `{"apiVersion":%q,"kind":%q,"metadata":{"resourceVersion":"1"},"items":[]}`, group, kind)
+	}
+}
+
+func startSidecar(t *testing.T, api *apiStub, args ...string) *sidecarProcess {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("as root the sidecar would change this host's links and maps")
+	}
+	kubeconfig := clientcmdapi.NewConfig()
+	kubeconfig.Clusters["c"] = &clientcmdapi.Cluster{Server: "https://127.0.0.1:1",
+		CertificateAuthorityData: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: api.cert.Certificate().Raw})}
+	kubeconfig.AuthInfos["u"] = &clientcmdapi.AuthInfo{Token: testAPIToken}
+	kubeconfig.Contexts["c"] = &clientcmdapi.Context{Cluster: "c", AuthInfo: "u"}
+	kubeconfig.CurrentContext = "c"
+	path := filepath.Join(t.TempDir(), "kubeconfig")
+	if err := clientcmd.WriteToFile(*kubeconfig, path); err != nil {
+		t.Fatal(err)
+	}
+
+	metricsAddr, healthAddr := freeAddr(t), freeAddr(t)
+	p := &sidecarProcess{exited: make(chan struct{}), out: &lockedBuffer{},
+		metrics: "http://" + metricsAddr + "/metrics", health: "http://" + healthAddr}
+	port := func(addr string) string { return addr[strings.LastIndex(addr, ":")+1:] }
+	p.cmd = exec.CommandContext(context.WithoutCancel(t.Context()), os.Args[0], append([]string{
+		"--metrics-port=" + port(metricsAddr), "--health-port=" + port(healthAddr),
+		"--worker-socket=" + filepath.Join(t.TempDir(), "no-worker.sock"), "--api-socket=" + api.sock}, args...)...)
+	p.cmd.Env = append(os.Environ(), envRunSidecar+"=1", "KUBECONFIG="+path, config.EnvVRFNodeName+"=node-a",
+		config.EnvVRFPodNamespace+"=envoy", config.EnvVRFAttachmentSelector+"=galactic.datumapis.com/proxy=envoy")
+	p.cmd.Stdout, p.cmd.Stderr = p.out, p.out
+	if err := p.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		defer close(p.exited)
+		_ = p.cmd.Wait()
+	}()
+	t.Cleanup(func() {
+		_ = p.cmd.Process.Kill()
+		<-p.exited
+		if t.Failed() {
+			t.Logf("sidecar output:\n%s", p.out)
+		}
+	})
+	return p
+}
+
+func freeAddr(t *testing.T) string {
+	t.Helper()
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close() //nolint:errcheck // only its address is needed
+	return l.Addr().String()
+}
+
+func (p *sidecarProcess) get(t *testing.T, url string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, err.Error()
+	}
+	defer resp.Body.Close() //nolint:errcheck // read in full
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return 0, err.Error()
+	}
+	return resp.StatusCode, string(body)
+}
+
+// waitFor waits for cond while the sidecar keeps running.
+func (p *sidecarProcess) waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.After(time.Minute)
+	for !cond() {
+		select {
+		case <-p.exited:
+			t.Fatalf("the sidecar exited while waiting for %s: %v", what, p.cmd.ProcessState)
+		case <-deadline:
+			t.Fatalf("timed out waiting for %s", what)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func (p *sidecarProcess) hasMetric(t *testing.T, line string) func() bool {
+	return func() bool {
+		_, body := p.get(t, p.metrics)
+		return strings.Contains(body, "\ngalactic_ingress_sidecar_"+line+"\n")
+	}
+}
+
+func (p *sidecarProcess) hasStatus(t *testing.T, path string, want int) func() bool {
+	return func() bool {
+		code, _ := p.get(t, p.health+path)
+		return code == want
+	}
+}
+
+func (p *sidecarProcess) terminate(t *testing.T) {
+	t.Helper()
+	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-p.exited:
+	case <-time.After(15 * time.Second):
+		t.Fatal("still running 15s after SIGTERM")
+	}
+	if code := p.cmd.ProcessState.ExitCode(); code != 0 {
+		t.Errorf("exit code after SIGTERM = %d, want 0", code)
+	}
+}
+
+// TestSidecarSurvivesAPIOutage starts the sidecar while the Kubernetes API is
+// unreachable, brings the API up, and takes it away again.
+func TestSidecarSurvivesAPIOutage(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"false", "true"} {
+		t.Run("InPodEncapsulation="+mode, func(t *testing.T) {
+			t.Parallel()
+			api := newAPIStub(t)
+			p := startSidecar(t, api, "--in-pod-encapsulation="+mode)
+
+			p.waitFor(t, "liveness without the API", p.hasStatus(t, "/healthz", http.StatusOK))
+			p.waitFor(t, "the outage in the log", func() bool {
+				return strings.Contains(p.out.String(), "cannot read the Kubernetes API")
+			})
+			if !p.hasStatus(t, "/readyz", http.StatusInternalServerError)() {
+				t.Error("/readyz passes before the sidecar has ever read the API")
+			}
+			if !p.hasMetric(t, "api_connected 0")() || !p.hasMetric(t, "api_synced 0")() {
+				t.Error("the metrics do not report the missing API")
+			}
+
+			api.start(t)
+			p.waitFor(t, "the caches to sync", p.hasMetric(t, "api_synced 1"))
+			p.waitFor(t, "the connection", p.hasMetric(t, "api_connected 1"))
+
+			api.stop()
+			p.waitFor(t, "the lost connection", p.hasMetric(t, "api_connected 0"))
+			if !p.hasStatus(t, "/healthz", http.StatusOK)() || !p.hasMetric(t, "api_synced 1")() {
+				t.Error("losing the API again changed liveness or the synced state")
+			}
+			p.terminate(t)
+		})
+	}
+}
+
+func TestSidecarStopsWithoutAPI(t *testing.T) {
+	t.Parallel()
+	p := startSidecar(t, newAPIStub(t))
+	p.waitFor(t, "liveness", p.hasStatus(t, "/healthz", http.StatusOK))
+	p.terminate(t)
+}
+
+func TestSidecarReadyWithoutAPI(t *testing.T) {
+	t.Parallel()
+	p := startSidecar(t, newAPIStub(t), "--ready-without-api")
+	p.waitFor(t, "readiness", p.hasStatus(t, "/readyz", http.StatusOK))
+}
+
+// TestStaticRESTMapper checks the built-in mapping of Galactic's kinds against
+// their CRDs.
+func TestStaticRESTMapper(t *testing.T) {
+	mapper, err := staticRESTMapper(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, plural := range []string{"vpcattachments", "bgprouters"} {
+		raw, err := os.ReadFile("../../config/crd/galactic.datumapis.com_" + plural + ".yaml")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var crd struct {
+			Spec struct {
+				Group string
+				Names struct{ Kind string }
+				Scope string
+			}
+		}
+		if err := yaml.Unmarshal(raw, &crd); err != nil {
+			t.Fatal(err)
+		}
+		gk := schema.GroupKind{Group: crd.Spec.Group, Kind: crd.Spec.Names.Kind}
+		m, err := mapper.RESTMapping(gk, "v1alpha1")
+		if err != nil {
+			t.Fatalf("no mapping for %s: %v", gk, err)
+		}
+		namespaced := m.Scope.Name() == meta.RESTScopeNameNamespace
+		if m.Resource.Resource != plural || namespaced != (crd.Spec.Scope == "Namespaced") {
+			t.Errorf("%s maps to %s, scope %s; the CRD says %s, %s", gk, m.Resource.Resource, m.Scope.Name(), plural,
+				crd.Spec.Scope)
+		}
+	}
+}
