@@ -103,7 +103,8 @@ _Appears in:_
 _Underlying type:_ _string_
 
 EgressExitIPv4CIDR is a masked IPv4 CIDR: a whole subnet, or a single host
-written as /32.
+written as /32. It must not be 0.0.0.0/0 or overlap the multicast range
+224.0.0.0/4 or the link-local range 169.254.0.0/16.
 
 _Validation:_
 - MaxLength: 18
@@ -133,7 +134,8 @@ _Appears in:_
 _Underlying type:_ _string_
 
 EgressExitIPv6CIDR is a masked IPv6 CIDR: a whole subnet, or a single host
-written as /128.
+written as /128. It must not be ::/0 or overlap the multicast range ff00::/8,
+the link-local range fe80::/10 or the NAT64 prefix 64:ff9b::/96.
 
 _Validation:_
 - MaxLength: 43
@@ -223,8 +225,8 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `workloadRef` _[EgressExitWorkloadRef](#egressexitworkloadref)_ | WorkloadRef is the workload the rule applies to. An operator writes it.<br />It cannot change after creation: a rule for another workload is a new<br />rule. |  |  |
-| `tenantRef` _[EgressExitTenantRef](#egressexittenantref)_ | TenantRef is the tenant that holds the rule's exit addresses. An<br />operator writes it. Both fields are required and non-empty. |  |  |
+| `workloadRef` _[EgressExitWorkloadRef](#egressexitworkloadref)_ | WorkloadRef is the workload the rule applies to. An operator writes it.<br />It cannot change after creation: a rule for another workload is a new<br />rule. The API does not check that the attachment belongs to the VPC;<br />shard programming must refuse a rule whose attachment is not in the<br />named VPC. Write access to this kind stays with operators, because the<br />rule decides which tenant's traffic leaves from which address. |  |  |
+| `tenantRef` _[EgressExitTenantRef](#egressexittenantref)_ | TenantRef is the tenant that holds the rule's exit addresses. An<br />operator writes it. It cannot change after creation, so the record of<br />which tenant held an address stays true; reassigning addresses is a new<br />rule. |  |  |
 | `ipv4Prefixes` _[EgressExitIPv4CIDR](#egressexitipv4cidr) array_ | IPv4Prefixes is the IPv4 allow-list, each entry a whole subnet or a<br />single /32 host. The workload exits from an address inside one of them.<br />An operator writes it. Each entry must be a masked IPv4 CIDR, entries<br />must be unique, and at most 4096 are allowed. At least one of<br />IPv4Prefixes and IPv6Prefixes must be set. |  | MaxItems: 4096 <br />MaxLength: 18 <br /> |
 | `ipv6Prefixes` _[EgressExitIPv6CIDR](#egressexitipv6cidr) array_ | IPv6Prefixes is the IPv6 allow-list, each entry a whole subnet or a<br />single /128 host. The workload exits from an address inside one of them.<br />An operator writes it. Each entry must be a masked IPv6 CIDR, entries<br />must be unique, and at most 4096 are allowed. |  | MaxItems: 4096 <br />MaxLength: 43 <br /> |
 | `ipv6Bases` _[EgressExitIPv6Base](#egressexitipv6base) array_ | IPv6Bases are the /96 prefixes under which IPv6 exit addresses are<br />built: the workload's 32 selecting bits fill the low bits. An operator<br />writes it. Each entry must be a masked /96, entries must be unique, at<br />most 16 are allowed, and each must overlap an entry of IPv6Prefixes. |  | MaxItems: 16 <br />MaxLength: 43 <br /> |

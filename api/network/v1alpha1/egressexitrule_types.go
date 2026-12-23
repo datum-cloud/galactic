@@ -26,8 +26,12 @@ const (
 	// has programmed it at the generation the rule status describes.
 	EgressExitRuleConditionApplied = "Applied"
 
-	// EgressExitRuleConditionConflicting reports that another rule in the same
-	// VPC claims an overlapping prefix, so the rule is not programmed.
+	// EgressExitRuleConditionConflicting reports that the rule's allow-lists
+	// overlap those of another rule. Exit addresses are not scoped to a VPC,
+	// so any two rules conflict when their IPv4 lists overlap or their IPv6
+	// lists overlap, whatever their VPCs or tenants. The API cannot compare
+	// objects; shard programming enforces this across every rule and programs
+	// none of the conflicting rules.
 	EgressExitRuleConditionConflicting = "Conflicting"
 
 	// EgressExitRuleConditionSourceCheckEnforced reports that the workload's
@@ -40,17 +44,26 @@ const (
 )
 
 // EgressExitIPv4CIDR is a masked IPv4 CIDR: a whole subnet, or a single host
-// written as /32.
+// written as /32. It must not be 0.0.0.0/0 or overlap the multicast range
+// 224.0.0.0/4 or the link-local range 169.254.0.0/16.
 //
 // +kubebuilder:validation:MaxLength=18
 // +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self).ip().family() == 4 && cidr(self) == cidr(self).masked()",message="must be a masked IPv4 CIDR"
+// +kubebuilder:validation:XValidation:rule="!isCIDR(self) || cidr(self).prefixLength() > 0",message="must not be 0.0.0.0/0"
+// +kubebuilder:validation:XValidation:rule="!isCIDR(self) || !(cidr('224.0.0.0/4').containsCIDR(self) || cidr(self).containsCIDR('224.0.0.0/4'))",message="must not overlap the IPv4 multicast range 224.0.0.0/4"
+// +kubebuilder:validation:XValidation:rule="!isCIDR(self) || !(cidr('169.254.0.0/16').containsCIDR(self) || cidr(self).containsCIDR('169.254.0.0/16'))",message="must not overlap the IPv4 link-local range 169.254.0.0/16"
 type EgressExitIPv4CIDR string
 
 // EgressExitIPv6CIDR is a masked IPv6 CIDR: a whole subnet, or a single host
-// written as /128.
+// written as /128. It must not be ::/0 or overlap the multicast range ff00::/8,
+// the link-local range fe80::/10 or the NAT64 prefix 64:ff9b::/96.
 //
 // +kubebuilder:validation:MaxLength=43
 // +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self) == cidr(self).masked()",message="must be a masked IPv6 CIDR"
+// +kubebuilder:validation:XValidation:rule="!isCIDR(self) || cidr(self).prefixLength() > 0",message="must not be ::/0"
+// +kubebuilder:validation:XValidation:rule="!isCIDR(self) || !(cidr('ff00::/8').containsCIDR(self) || cidr(self).containsCIDR('ff00::/8'))",message="must not overlap the IPv6 multicast range ff00::/8"
+// +kubebuilder:validation:XValidation:rule="!isCIDR(self) || !(cidr('fe80::/10').containsCIDR(self) || cidr(self).containsCIDR('fe80::/10'))",message="must not overlap the IPv6 link-local range fe80::/10"
+// +kubebuilder:validation:XValidation:rule="!isCIDR(self) || !(cidr('64:ff9b::/96').containsCIDR(self) || cidr(self).containsCIDR('64:ff9b::/96'))",message="must not overlap the NAT64 prefix 64:ff9b::/96"
 type EgressExitIPv6CIDR string
 
 // EgressExitIPv6Base is a masked IPv6 /96 whose low 32 bits are filled with an
@@ -104,12 +117,18 @@ type EgressExitTenantRef struct {
 type EgressExitRuleSpec struct {
 	// WorkloadRef is the workload the rule applies to. An operator writes it.
 	// It cannot change after creation: a rule for another workload is a new
-	// rule.
+	// rule. The API does not check that the attachment belongs to the VPC;
+	// shard programming must refuse a rule whose attachment is not in the
+	// named VPC. Write access to this kind stays with operators, because the
+	// rule decides which tenant's traffic leaves from which address.
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="workloadRef is immutable"
 	WorkloadRef EgressExitWorkloadRef `json:"workloadRef"`
 
 	// TenantRef is the tenant that holds the rule's exit addresses. An
-	// operator writes it. Both fields are required and non-empty.
+	// operator writes it. It cannot change after creation, so the record of
+	// which tenant held an address stays true; reassigning addresses is a new
+	// rule.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="tenantRef is immutable"
 	TenantRef EgressExitTenantRef `json:"tenantRef"`
 
 	// IPv4Prefixes is the IPv4 allow-list, each entry a whole subnet or a

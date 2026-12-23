@@ -80,6 +80,12 @@ func TestEgressExitRuleCreateValidation(t *testing.T) {
 	c := exitRuleClient(t)
 	ctx := context.Background()
 	type rule = *networkv1alpha1.EgressExitRule
+	v4 := func(p string) []networkv1alpha1.EgressExitIPv4CIDR {
+		return []networkv1alpha1.EgressExitIPv4CIDR{networkv1alpha1.EgressExitIPv4CIDR(p)}
+	}
+	v6 := func(p string) []networkv1alpha1.EgressExitIPv6CIDR {
+		return []networkv1alpha1.EgressExitIPv6CIDR{networkv1alpha1.EgressExitIPv6CIDR(p)}
+	}
 	manyV4 := func(n int) []networkv1alpha1.EgressExitIPv4CIDR {
 		out := make([]networkv1alpha1.EgressExitIPv4CIDR, n)
 		for i := range out {
@@ -198,6 +204,29 @@ func TestEgressExitRuleCreateValidation(t *testing.T) {
 		{"DuplicateSuspended", func(r rule) {
 			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedCIDR{"203.0.113.0/25", "203.0.113.0/25"}
 		}, "Duplicate value"},
+		{"SuspendedHostBits", func(r rule) {
+			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedCIDR{"203.0.113.1/25"}
+		}, "must be a masked CIDR"},
+		{"SuspendedHostBitsV6", func(r rule) {
+			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedCIDR{"2001:db8:1::1/80"}
+		}, "must be a masked CIDR"},
+		{"IPv4Default", func(r rule) { r.Spec.IPv4Prefixes = v4("0.0.0.0/0") }, "must not be 0.0.0.0/0"},
+		{"IPv4Multicast", func(r rule) { r.Spec.IPv4Prefixes = v4("224.0.0.0/4") }, "must not overlap the IPv4 multicast"},
+		{"IPv4MulticastHost", func(r rule) { r.Spec.IPv4Prefixes = v4("239.1.1.1/32") }, "must not overlap the IPv4 multicast"},
+		{"IPv4CoversMulticast", func(r rule) { r.Spec.IPv4Prefixes = v4("192.0.0.0/2") }, "must not overlap the IPv4 multicast"},
+		{"IPv4LinkLocal", func(r rule) { r.Spec.IPv4Prefixes = v4("169.254.0.0/16") }, "must not overlap the IPv4 link-local"},
+		{"IPv4LinkLocalHost", func(r rule) { r.Spec.IPv4Prefixes = v4("169.254.7.7/32") }, "must not overlap the IPv4 link-local"},
+		{"IPv4CoversLinkLocal", func(r rule) { r.Spec.IPv4Prefixes = v4("169.254.0.0/15") }, "must not overlap the IPv4 link-local"},
+		{"IPv6Default", func(r rule) { r.Spec.IPv6Prefixes, r.Spec.IPv6Bases = v6("::/0"), nil }, "must not be ::/0"},
+		{"IPv6Multicast", func(r rule) { r.Spec.IPv6Prefixes, r.Spec.IPv6Bases = v6("ff00::/8"), nil }, "must not overlap the IPv6 multicast"},
+		{"IPv6MulticastHost", func(r rule) { r.Spec.IPv6Prefixes, r.Spec.IPv6Bases = v6("ff02::1/128"), nil }, "must not overlap the IPv6 multicast"},
+		{"IPv6LinkLocal", func(r rule) { r.Spec.IPv6Prefixes, r.Spec.IPv6Bases = v6("fe80::/10"), nil }, "must not overlap the IPv6 link-local"},
+		{"IPv6LinkLocalHost", func(r rule) { r.Spec.IPv6Prefixes, r.Spec.IPv6Bases = v6("fe80::1/128"), nil }, "must not overlap the IPv6 link-local"},
+		{"IPv6Nat64", func(r rule) { r.Spec.IPv6Prefixes, r.Spec.IPv6Bases = v6("64:ff9b::/96"), nil }, "must not overlap the NAT64 prefix"},
+		{"IPv6Nat64Host", func(r rule) { r.Spec.IPv6Prefixes, r.Spec.IPv6Bases = v6("64:ff9b::c000:201/128"), nil }, "must not overlap the NAT64 prefix"},
+		{"IPv6CoversNat64", func(r rule) { r.Spec.IPv6Prefixes, r.Spec.IPv6Bases = v6("64:ff9b::/32"), nil }, "must not overlap the NAT64 prefix"},
+		{"IPv6NearNat64Admitted", func(r rule) { r.Spec.IPv6Prefixes, r.Spec.IPv6Bases = v6("64:ff9c::/96"), nil }, ""},
+		{"IPv4NearMulticastAdmitted", func(r rule) { r.Spec.IPv4Prefixes = v4("223.255.255.0/24") }, ""},
 		{"SuspendedOverBound", func(r rule) {
 			s := make([]networkv1alpha1.EgressExitSuspendedCIDR, networkv1alpha1.MaxEgressExitRuleSuspended+1)
 			for i := range s {
@@ -246,8 +275,8 @@ func TestEgressExitRuleUpdateValidation(t *testing.T) {
 		{"RemoveAllowedPrefixUnderSuspension", func(r *networkv1alpha1.EgressExitRule) {
 			r.Spec.IPv4Prefixes = []networkv1alpha1.EgressExitIPv4CIDR{"203.0.113.0/24"}
 		}, "suspendedPrefixes entry must lie inside"},
-		{"ChangeTenantAndPrefixes", func(r *networkv1alpha1.EgressExitRule) {
-			r.Spec.TenantRef.Name = "tenant-b"
+		{"TenantChange", func(r *networkv1alpha1.EgressExitRule) { r.Spec.TenantRef.Name = "tenant-b" }, "tenantRef is immutable"},
+		{"ChangePrefixes", func(r *networkv1alpha1.EgressExitRule) {
 			r.Spec.IPv4Prefixes = []networkv1alpha1.EgressExitIPv4CIDR{"203.0.113.0/24", "198.51.100.0/24"}
 		}, ""},
 	} {
