@@ -282,14 +282,23 @@ of its private source address, and does nothing else. A NAT64 flow whose
 selected address is one of the rule's live prefixes leaves from that address,
 with its session in the dedicated table, and replies addressed to it are claimed
 and translated back. Any other flow of the workload, such as DNS or package
-updates, leaves from the shared address as before and counts in the
-`fallback_shared` exit counter. An address of the rule that another rule holds
-is never selected. A prefix that is draining takes no new flow but keeps
-translating the replies of open sessions until its deadline. A prefix entry
-written with the suspended flag, inside a wider prefix of the same rule, cuts
-that address off: a flow that selects it, and any packet addressed to it,
-including a reply on an open session, is dropped and counted as
-`exit_suspended`. A Fragmentation Needed about a dedicated flow comes from the
+updates, leaves from the shared address as before. The `fallback_shared` exit
+counter counts those packets one by one, not once per flow. An address of the
+rule that another rule holds is never selected. A prefix that is draining, a
+rule that is not in effect and a rule with no budget take no new flow, but a
+flow that is already open keeps its dedicated address, outbound as well as
+inbound, so it does not break; only a new flow falls back to the shared
+address. At its deadline a draining prefix is absent to the flow selection and
+to the reply claim alike, and every flow on it falls back. `ExitRule.Suspended` lists prefixes of
+the allow-list that an operator has cut off. `Put` writes each as an entry of
+its own with the suspended flag, inside the wider live prefix of the same rule,
+and does not take it for an overlap; a rewrite of the rule keeps it until the
+rule stops listing it. A suspended prefix is never drained: `Drain` leaves it
+cut off, and a `Put` that no longer lists it removes it at once. A flow that
+selects a suspended address, and any packet addressed to it, including a reply
+on an open session, is dropped and counted as `exit_suspended`. `Counts` reports
+suspended entries apart from live and draining ones, and `LookupExit` reports
+the flag. A Fragmentation Needed about a dedicated flow comes from the
 flow's own exit address. A ping to an exit address is not answered. A
 dedicated session's two rows share one expiry and each packet in either
 direction moves it, so a sweep never removes half of a live session. A

@@ -725,3 +725,112 @@ func TestExitV4_ExpiredSessionIsReplaced(t *testing.T) {
 		t.Errorf("rule sessions = %d, want 1: the expired session gave its place back", got)
 	}
 }
+
+// TestExitV4_OpenFlowKeepsItsAddressWhenTheAddressStopsTakingNewFlows covers a
+// flow that is open when its prefix starts to drain, or its rule stops being in
+// effect: its outbound packets keep the dedicated address, which its replies are
+// still claimed at, while a new flow falls back to the shared address. Once the
+// drain deadline passes the address is absent and the flow falls back too.
+func TestExitV4_OpenFlowKeepsItsAddressWhenTheAddressStopsTakingNewFlows(t *testing.T) {
+	a := netip.MustParseAddr("198.51.100.1")
+	src := srcFor(exitBlock, a.String())
+	newPeer := synthesize(nat64Prefix, netip.MustParseAddr("8.8.8.8"))
+
+	tests := []struct {
+		name  string
+		start func(t *testing.T, f exitV4)
+	}{
+		{"PrefixDraining", func(t *testing.T, f exitV4) {
+			putExitAddr(t, f.objs, "198.51.100.0/24", 1, ExitAddrFlagDraining, monoNs(t)+3_600_000_000_000)
+		}},
+		{"RuleNotInEffect", func(t *testing.T, f exitV4) {
+			if err := f.objs.NatExitRule.Put(uint32(1), NatExitRule{Budget: 100}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"RuleWithNoBudget", func(t *testing.T, f exitV4) {
+			if err := f.objs.NatExitRule.Put(uint32(1), NatExitRule{Flags: ExitRuleFlagActive}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newExitV4(t)
+			f.rule(t, 1, 100, exitBlock, "198.51.100.0/24")
+			got, port := f.leftFrom(t, src)
+			if got != a {
+				t.Fatalf("source = %v, want %v", got, a)
+			}
+
+			tt.start(t, f)
+
+			got, again := f.leftFrom(t, src)
+			if got != a || again != port {
+				t.Errorf("open flow after the change left from %v port %d, want %v port %d", got, again, a, port)
+			}
+			f.assertReplyReaches(t, a, port, src)
+			if got, _ := f.leftFromTo(t, src, newPeer); got != f.shardPub4 {
+				t.Errorf("new flow left from %v, want the shared address %v", got, f.shardPub4)
+			}
+			if got := exitSessions(t, f.objs, 1); got != 1 {
+				t.Errorf("rule sessions = %d, want 1: the new flow is not a dedicated session", got)
+			}
+		})
+	}
+
+	t.Run("DeadlinePassed", func(t *testing.T) {
+		f := newExitV4(t)
+		f.rule(t, 1, 100, exitBlock, "198.51.100.0/24")
+		f.leftFrom(t, src)
+		putExitAddr(t, f.objs, "198.51.100.0/24", 1, ExitAddrFlagDraining, 1)
+		if got, _ := f.leftFrom(t, src); got != f.shardPub4 {
+			t.Errorf("open flow after the deadline left from %v, want the shared address %v", got, f.shardPub4)
+		}
+	})
+
+	t.Run("StaleSessionDoesNotCount", func(t *testing.T) {
+		f := newExitV4(t)
+		f.rule(t, 1, 100, exitBlock, "198.51.100.0/24")
+		f.leftFrom(t, src)
+		// The session's reverse row is gone: the flow is not open.
+		var k NatConnKey
+		var v NatExitConnValue
+		it := f.objs.NatExitConnTable.Iterate()
+		var rev []NatConnKey
+		for it.Next(&k, &v) {
+			if v.Flags&ExitRowFlagForward == 0 {
+				rev = append(rev, k)
+			}
+		}
+		for _, key := range rev {
+			if err := f.objs.NatExitConnTable.Delete(key); err != nil {
+				t.Fatal(err)
+			}
+		}
+		putExitAddr(t, f.objs, "198.51.100.0/24", 1, ExitAddrFlagDraining, monoNs(t)+3_600_000_000_000)
+		if got, _ := f.leftFrom(t, src); got != f.shardPub4 {
+			t.Errorf("flow with no live session left from %v, want the shared address %v", got, f.shardPub4)
+		}
+	})
+}
+
+// TestExitV4_SharedReplyTouchesNoExitState covers the dispatcher's shared path:
+// a reply to the shared address is claimed and translated as before and reads
+// no exit-address counter.
+func TestExitV4_SharedReplyTouchesNoExitState(t *testing.T) {
+	f := newExitV4(t)
+	f.rule(t, 1, 100, exitBlock, "198.51.100.0/24")
+	_, port := f.leftFrom(t, srcFor("fd20:99::/96", "198.51.100.1"))
+
+	var before [ExitStatSlots]uint64
+	for i := range before {
+		before[i] = exitStat(t, f, uint32(i))
+	}
+	f.assertReplyReaches(t, f.shardPub4, port, srcFor("fd20:99::/96", "198.51.100.1"))
+	for i := range before {
+		if got := exitStat(t, f, uint32(i)); got != before[i] {
+			t.Errorf("exit stat %d moved from %d to %d on a reply to the shared address", i, before[i], got)
+		}
+	}
+}
