@@ -427,11 +427,14 @@ advertises it, so every flow of the workload goes to one shard.
   `galactic_cni_egress_dedicated_placements{state="gap"}`. The shard
   programming task reports it in the rule's status.
 - **Known limit: an ordered-mode route already on the local shard.** In ordered
-  mode, a VPC with an `egress_local_shard` row whose own shard is first in the
-  node's configured list has its class routes rewritten to go to the local shard
-  through the kernel. A ruled workload's row is not consulted for such a route,
-  so the workload goes to the local shard whatever its row says. It matches the
-  active shard only when that is the local one.
+  mode, a VPC with an `egress_local_shard` row has its class routes rewritten to
+  go to the local shard through the kernel when that shard comes before every
+  configured shard that resolves, not only when it is first in the configured
+  list. A ruled workload's row is not consulted for such a route, so the
+  workload is sent to the local shard even when its active shard, the one the
+  advertisement uses, is another, and replies to its dedicated prefixes can be
+  lost. Issue #1916 tracks it. It must land before dedicated egress is enabled
+  where ordered mode has a local-first shard.
 - **The watch must sync.** The node watches rules, its own attachments and the
   shards. A watch that does not sync within two minutes, for example because the
   role lacks a permission, is logged as an error each two minutes and shows as

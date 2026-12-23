@@ -30,6 +30,7 @@ import (
 	"go.datum.net/galactic/internal/exitplacement"
 	"go.datum.net/galactic/internal/plumbing/ebpf/egressroutemap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/metrics"
+	"go.datum.net/galactic/internal/plumbing/ebpf/uformat"
 )
 
 // maxExitBlockBits is the longest private block a rule's workload may have:
@@ -136,15 +137,25 @@ func newExitPlacement(
 // localReady reports whether the VRF routing table tableID has a ready path
 // into the local shard named shard: the same test ordinary placement uses to
 // send a VPC's tenants to this node's own shard, an egress_local_shard row for
-// the table that names the shard's SID. It reads the rows and SIDs of the
-// sweep in progress, and is only called by it.
+// the table that names the shard. Like ordinary placement, it compares the
+// locator key, the block and node ID in the SID's top 64 bits, not the whole
+// SID, so the two cannot disagree about which shard a row names. It reads the
+// rows and SIDs of the sweep in progress, and is only called by it.
 func (p *exitPlacement) localReady(tableID uint32, shard string) bool {
 	row, ok := p.localRows[tableID]
 	if !ok {
 		return false
 	}
 	sid, ok := p.localSIDs[shard]
-	return ok && row.ShardSID.Unmap() == sid.Unmap()
+	if !ok {
+		return false
+	}
+	want, err := uformat.LocatorKeyFromAddr(row.ShardSID.Unmap())
+	if err != nil {
+		return false
+	}
+	have, err := uformat.LocatorKeyFromAddr(sid.Unmap())
+	return err == nil && want == have
 }
 
 // parseExitDrainLimit reads GALACTIC_CNI_EGRESS_DEDICATED_DRAIN.

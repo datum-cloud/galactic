@@ -612,3 +612,40 @@ func TestExitPlacementDrainMovesTheWorkloadAfterTheLimitNotBefore(t *testing.T) 
 type testClock struct{ now time.Time }
 
 func (c *testClock) Now() time.Time { return c.now }
+
+// An egress_local_shard row names a shard by its locator, as ordinary placement
+// reads it: a row whose SID differs from the shard's in the low 64 bits, such
+// as another function or Argument, still names that shard. A row on another
+// locator names another shard.
+func TestExitPlacementLocalRowNamesTheShardByLocator(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		sid   func(local netip.Addr) netip.Addr
+		ready bool
+	}{
+		{"same locator, other function", func(l netip.Addr) netip.Addr {
+			b := l.As16()
+			b[15] ^= 0xff
+			b[9] ^= 0x0f
+			return netip.AddrFrom16(b)
+		}, true},
+		{"other locator", func(l netip.Addr) netip.Addr {
+			b := l.As16()
+			b[7] ^= 0x01
+			return netip.AddrFrom16(b)
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shards := threeShards()
+			local := localFirst(shards)
+			h := newExitHarness(t, exitSnap(shards))
+			h.localRows = map[uint32]egressroutemap.LocalShard{7: {ShardSID: tc.sid(local)}}
+			if _, err := h.p.sweep(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if got := len(h.table.desired) == 1; got != tc.ready {
+				t.Fatalf("rows = %v, want a row: %v", h.table.desired, tc.ready)
+			}
+		})
+	}
+}
