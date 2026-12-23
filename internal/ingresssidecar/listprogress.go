@@ -14,15 +14,17 @@ import (
 )
 
 // ListProgress counts the bytes the API server has sent for the first list of
-// each informer, so that a long list can be told from a stuck one.
+// each informer, so that a long list can be told from a stuck one. For each URL
+// it keeps the most any one response has reached, so that a list that keeps
+// breaking off at the same place does not count as arriving.
 type ListProgress struct {
 	mu        sync.Mutex
-	bytes     map[string]int64
+	bytes     map[string]map[string]int64
 	informers map[string]cache.Informer
 }
 
 // NewListProgress returns a ListProgress that counts nothing until Track.
-func NewListProgress() *ListProgress { return &ListProgress{bytes: map[string]int64{}} }
+func NewListProgress() *ListProgress { return &ListProgress{bytes: map[string]map[string]int64{}} }
 
 // Track sets the informers to follow, by plural resource name.
 func (p *ListProgress) Track(informers map[string]cache.Informer) {
@@ -39,8 +41,12 @@ func (p *ListProgress) Bytes() int64 {
 	defer p.mu.Unlock()
 	var n int64
 	for resource, i := range p.informers {
-		if !i.HasSynced() {
-			n += p.bytes[resource]
+		if i.HasSynced() {
+			delete(p.bytes, resource)
+			continue
+		}
+		for _, reached := range p.bytes[resource] {
+			n += reached
 		}
 	}
 	return n
@@ -55,7 +61,8 @@ func (p *ListProgress) Wrap(rt http.RoundTripper) http.RoundTripper {
 			req.URL.Query().Get("limit") == "1" {
 			return resp, err
 		}
-		resp.Body = &countedBody{ReadCloser: resp.Body, progress: p, resource: path.Base(req.URL.Path)}
+		resp.Body = &countedBody{ReadCloser: resp.Body, progress: p, resource: path.Base(req.URL.Path),
+			url: req.URL.String()}
 		return resp, nil
 	})
 }
@@ -68,12 +75,25 @@ type countedBody struct {
 	io.ReadCloser
 	progress *ListProgress
 	resource string
+	url      string
+	reached  int64
 }
 
 func (b *countedBody) Read(buf []byte) (int, error) {
 	n, err := b.ReadCloser.Read(buf)
-	b.progress.mu.Lock()
-	b.progress.bytes[b.resource] += int64(n)
-	b.progress.mu.Unlock()
+	b.reached += int64(n)
+	b.progress.reached(b.resource, b.url, b.reached)
 	return n, err
+}
+
+func (p *ListProgress) reached(resource, url string, n int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if i, ok := p.informers[resource]; !ok || i.HasSynced() {
+		return
+	}
+	if p.bytes[resource] == nil {
+		p.bytes[resource] = map[string]int64{}
+	}
+	p.bytes[resource][url] = max(p.bytes[resource][url], n)
 }

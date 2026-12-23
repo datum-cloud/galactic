@@ -74,6 +74,12 @@ type PodLink interface {
 	// configured: up, in vpc's VRF, and with a default route in the VRF. It
 	// changes nothing.
 	Configured(vpc, podEnd string) bool
+	// SetLoaded records in the pod's network namespace that the sidecar has
+	// been ready with claims claims in place.
+	SetLoaded(claims int) error
+	// Loaded returns the last recorded number of claims, and false when no
+	// container of this pod has recorded one.
+	Loaded() (int, bool)
 }
 
 // errVRFMissing is returned while the VPC's VRF in the pod is not created
@@ -150,6 +156,8 @@ type Claims struct {
 	observed map[string]*workerv1alpha1.ClaimStatus
 	desired  map[string]bool
 	synced   bool
+	// loaded is the claim count last passed to SetLoaded, or -1.
+	loaded int
 }
 
 // NewClaims returns a claim manager for node.
@@ -157,7 +165,7 @@ func NewClaims(client ClaimClient, inputs ClaimInputs, link PodLink, node string
 	return &Claims{client: client, inputs: inputs, link: link, node: node, metrics: m,
 		log:    slog.Default().With("component", "worker-claims"),
 		claims: map[string]*claimState{}, observed: map[string]*workerv1alpha1.ClaimStatus{},
-		desired: map[string]bool{}}
+		desired: map[string]bool{}, loaded: -1}
 }
 
 // Observe records a status snapshot from Worker's Observe stream, which
@@ -235,6 +243,13 @@ func (c *Claims) Sync(ctx context.Context) error {
 		c.wireLocked(vpc, s)
 	}
 	c.reportLocked()
+	if n := len(c.desired); n != c.loaded && c.readyLocked() == nil {
+		if err := c.link.SetLoaded(n); err != nil {
+			errs = append(errs, fmt.Errorf("record that the claims are in place: %w", err))
+		} else {
+			c.loaded = n
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -518,6 +533,10 @@ func (c *Claims) Ready() error {
 	if !c.synced {
 		return c.leftoversReadyLocked()
 	}
+	return c.readyLocked()
+}
+
+func (c *Claims) readyLocked() error {
 	var notReady []string
 	for vpc := range c.desired {
 		s := c.claims[vpc]
@@ -537,13 +556,17 @@ func (c *Claims) Ready() error {
 	return nil
 }
 
-// leftoversReadyLocked returns nil when Worker reports claims, every one of them
-// ready with its pod end configured in this pod. Worker also reports the claims
-// of the proxy's other pods on the node, whose pod ends are not in this pod.
+// leftoversReadyLocked returns nil when an earlier container of this pod was
+// ready, and Worker reports as many claims ready with their pod end configured
+// in this pod as that container last had. Fewer means that Worker has not
+// reported them all yet, or that they were released or withdrawn since. Claims
+// of the proxy's other pods do not count, because their pod ends are not here.
 func (c *Claims) leftoversReadyLocked() error {
-	if len(c.observed) == 0 {
+	want, ok := c.link.Loaded()
+	if !ok {
 		return errors.New("the Worker claims have not been synced yet")
 	}
+	have := 0
 	for vpc, st := range c.observed {
 		s := &claimState{gen: st.GetGeneration(), status: st}
 		for _, h := range st.GetHandoffInterfaces() {
@@ -551,9 +574,13 @@ func (c *Claims) leftoversReadyLocked() error {
 				s.wired = c.link.Configured(vpc, h.GetName())
 			}
 		}
-		if state, reason := claimStateOf(s); state != ClaimReady {
-			return fmt.Errorf("the Worker claims have not been synced yet, and %s is %s %s", vpc, state, reason)
+		if state, _ := claimStateOf(s); state == ClaimReady {
+			have++
 		}
+	}
+	if have < want {
+		return fmt.Errorf("the Worker claims have not been synced yet, and %d of the %d an earlier container had "+
+			"are in place", have, want)
 	}
 	return nil
 }

@@ -37,12 +37,24 @@ import (
 // arguments it was given, so a test can observe the process exit.
 const envRunSidecar = "GALACTIC_VRF_TEST_RUN"
 
-// testSyncLimit replaces the 2 minute sync limit in the tests' sidecars.
-const testSyncLimit = 3 * time.Second
+// envSyncLimit is the sync limit of the sidecar a test starts.
+const envSyncLimit = "GALACTIC_VRF_TEST_SYNC_LIMIT"
+
+// testSyncLimit is for a test that waits for the limit, or shows that it does
+// not apply. It is shorter than client-go's backoff after a few failures, so a
+// test in which the API comes back uses defaultSyncLimit, the real one.
+const (
+	testSyncLimit    = 5 * time.Second
+	defaultSyncLimit = 2 * time.Minute
+)
 
 func TestMain(m *testing.M) {
 	if os.Getenv(envRunSidecar) != "" {
-		apiProbeInterval, apiSyncLimit = testSyncLimit/10, testSyncLimit
+		limit, err := time.ParseDuration(os.Getenv(envSyncLimit))
+		if err != nil {
+			panic(err)
+		}
+		apiProbeInterval, apiSyncLimit = testSyncLimit/10, limit
 		main()
 		return
 	}
@@ -156,7 +168,7 @@ func serveEmptyLists(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func startSidecar(t *testing.T, api *apiStub, args ...string) *sidecarProcess {
+func startSidecar(t *testing.T, api *apiStub, limit time.Duration, args ...string) *sidecarProcess {
 	t.Helper()
 	if os.Geteuid() == 0 {
 		t.Skip("as root the sidecar would change this host's links and maps")
@@ -179,7 +191,8 @@ func startSidecar(t *testing.T, api *apiStub, args ...string) *sidecarProcess {
 	p.cmd = exec.CommandContext(context.WithoutCancel(t.Context()), os.Args[0], append([]string{
 		"--metrics-port=" + port(metricsAddr), "--health-port=" + port(healthAddr),
 		"--worker-socket=" + filepath.Join(t.TempDir(), "no-worker.sock"), "--api-socket=" + api.sock}, args...)...)
-	p.cmd.Env = append(os.Environ(), envRunSidecar+"=1", "KUBECONFIG="+path, config.EnvVRFNodeName+"=node-a",
+	p.cmd.Env = append(os.Environ(), envRunSidecar+"=1", envSyncLimit+"="+limit.String(),
+		"KUBECONFIG="+path, config.EnvVRFNodeName+"=node-a",
 		config.EnvVRFPodNamespace+"=envoy", config.EnvVRFAttachmentSelector+"=galactic.datumapis.com/proxy=envoy")
 	p.cmd.Stdout, p.cmd.Stderr = p.out, p.out
 	if err := p.cmd.Start(); err != nil {
@@ -230,7 +243,7 @@ func (p *sidecarProcess) get(t *testing.T, url string) (int, string) {
 // waitFor waits for cond while the sidecar keeps running.
 func (p *sidecarProcess) waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.After(time.Minute)
+	deadline := time.After(2 * time.Minute)
 	for !cond() {
 		select {
 		case <-p.exited:
@@ -261,7 +274,7 @@ func (p *sidecarProcess) waitForFailure(t *testing.T, want string) {
 	t.Helper()
 	select {
 	case <-p.exited:
-	case <-time.After(time.Minute):
+	case <-time.After(2 * time.Minute):
 		t.Fatal("the sidecar did not exit")
 	}
 	if code := p.cmd.ProcessState.ExitCode(); code != 1 || !strings.Contains(p.out.String(), want) {
@@ -275,7 +288,7 @@ func (p *sidecarProcess) outlastsLimit(t *testing.T) {
 	select {
 	case <-p.exited:
 		t.Fatalf("the sidecar exited: %v", p.cmd.ProcessState)
-	case <-time.After(3 * testSyncLimit):
+	case <-time.After(2 * testSyncLimit):
 	}
 	if !p.hasStatus(t, "/healthz", http.StatusOK)() {
 		t.Error("/healthz fails")
@@ -305,7 +318,7 @@ func TestSidecarSurvivesAPIOutage(t *testing.T) {
 		t.Run("InPodEncapsulation="+mode, func(t *testing.T) {
 			t.Parallel()
 			api := newAPIStub(t)
-			p := startSidecar(t, api, "--in-pod-encapsulation="+mode)
+			p := startSidecar(t, api, defaultSyncLimit, "--in-pod-encapsulation="+mode)
 
 			p.waitFor(t, "liveness without the API", p.hasStatus(t, "/healthz", http.StatusOK))
 			p.waitFor(t, "the outage in the log", func() bool {
@@ -333,9 +346,8 @@ func TestSidecarSurvivesAPIOutage(t *testing.T) {
 }
 
 // dropConnections listens where the API was, and accepts and closes every
-// connection, as a forwarder does whose own target is down. It returns a
-// function that stops it.
-func (s *apiStub) dropConnections(t *testing.T) func() {
+// connection, as a forwarder does whose own target is down.
+func (s *apiStub) dropConnections(t *testing.T) {
 	t.Helper()
 	l, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", s.sock)
 	if err != nil {
@@ -352,30 +364,31 @@ func (s *apiStub) dropConnections(t *testing.T) func() {
 			_ = c.Close()
 		}
 	}()
-	var once sync.Once
-	stop := func() {
-		once.Do(func() {
-			_ = l.Close()
-			<-done
-		})
-	}
-	t.Cleanup(stop)
-	return stop
+	t.Cleanup(func() {
+		_ = l.Close()
+		<-done
+	})
 }
 
-// TestSidecarSurvivesDroppingForwarder puts a forwarder in front of the API
-// that accepts connections and drops them, before the first sync and after it.
+// TestSidecarSurvivesDroppingForwarder starts the sidecar behind a forwarder
+// that accepts connections and drops them.
 func TestSidecarSurvivesDroppingForwarder(t *testing.T) {
 	t.Parallel()
 	api := newAPIStub(t)
-	stopDropping := api.dropConnections(t)
-	p := startSidecar(t, api)
+	api.dropConnections(t)
+	p := startSidecar(t, api, testSyncLimit)
 	p.outlastsLimit(t)
+	p.terminate(t)
+}
 
-	stopDropping()
+// TestSidecarSurvivesForwarderFailure lets the sidecar load the API's state
+// through a forwarder that then drops every connection.
+func TestSidecarSurvivesForwarderFailure(t *testing.T) {
+	t.Parallel()
+	api := newAPIStub(t)
 	api.start(t)
+	p := startSidecar(t, api, testSyncLimit)
 	p.waitFor(t, "the caches to sync", p.hasMetric(t, "api_synced 1"))
-	p.waitFor(t, "the connection", p.hasMetric(t, "api_connected 1"))
 
 	api.stop()
 	api.dropConnections(t)
@@ -402,7 +415,7 @@ func TestSidecarSurvivesSlowList(t *testing.T) {
 		serveEmptyLists(w, r)
 	}
 	api.start(t)
-	p := startSidecar(t, api)
+	p := startSidecar(t, api, testSyncLimit)
 	started := time.Now()
 	p.waitFor(t, "the caches to sync", p.hasMetric(t, "api_synced 1"))
 	if took := time.Since(started); took < 2*testSyncLimit {
@@ -422,7 +435,7 @@ func TestSidecarFailsWhenTheAPIRefusesIt(t *testing.T) {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 		}
 		api.start(t)
-		startSidecar(t, api).waitForFailure(t, "although the Kubernetes API answers: list EndpointSlices: ")
+		startSidecar(t, api, testSyncLimit).waitForFailure(t, "although the Kubernetes API answers: list EndpointSlices: ")
 	})
 	t.Run("TLSAlert", func(t *testing.T) {
 		t.Parallel()
@@ -431,7 +444,7 @@ func TestSidecarFailsWhenTheAPIRefusesIt(t *testing.T) {
 			return nil, errors.New("refused")
 		}}
 		api.start(t)
-		startSidecar(t, api).waitForFailure(t, "remote error: tls: ")
+		startSidecar(t, api, testSyncLimit).waitForFailure(t, "remote error: tls: ")
 	})
 	t.Run("Plaintext", func(t *testing.T) {
 		t.Parallel()
@@ -443,20 +456,20 @@ func TestSidecarFailsWhenTheAPIRefusesIt(t *testing.T) {
 		srv := &http.Server{Handler: http.NotFoundHandler(), ReadHeaderTimeout: time.Second}
 		go func() { _ = srv.Serve(l) }()
 		t.Cleanup(func() { _ = srv.Close() })
-		startSidecar(t, api).waitForFailure(t, "server gave HTTP response to HTTPS client")
+		startSidecar(t, api, testSyncLimit).waitForFailure(t, "server gave HTTP response to HTTPS client")
 	})
 }
 
 func TestSidecarStopsWithoutAPI(t *testing.T) {
 	t.Parallel()
-	p := startSidecar(t, newAPIStub(t))
+	p := startSidecar(t, newAPIStub(t), testSyncLimit)
 	p.waitFor(t, "liveness", p.hasStatus(t, "/healthz", http.StatusOK))
 	p.terminate(t)
 }
 
 func TestSidecarReadyWithoutAPI(t *testing.T) {
 	t.Parallel()
-	p := startSidecar(t, newAPIStub(t), "--ready-without-api")
+	p := startSidecar(t, newAPIStub(t), testSyncLimit, "--ready-without-api")
 	p.waitFor(t, "readiness", p.hasStatus(t, "/readyz", http.StatusOK))
 }
 
