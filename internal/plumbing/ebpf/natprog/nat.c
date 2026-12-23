@@ -3865,7 +3865,9 @@ static NAT_ALWAYS_INLINE int icmp6_err_to_icmp4(const struct nat_icmphdr *icmp6,
 	}
 
 	if (icmp6->type == NAT_ICMPV6_PACKET_TOO_BIG) {
-		__u32 mtu = word > NAT_V6_V4_DELTA ? word - NAT_V6_V4_DELTA : 0;
+		// Never below 68, the smallest MTU an IPv4 host accepts; a 0 would
+		// read as "MTU unknown" to a sender.
+		__u32 mtu = word > NAT_V6_V4_DELTA + 68 ? word - NAT_V6_V4_DELTA : 68;
 		if (mtu > 0xFFFF)
 			mtu = 0xFFFF;
 		out->type = NAT_ICMP_DEST_UNREACH;
@@ -3924,6 +3926,10 @@ static NAT_ALWAYS_INLINE int icmp6_err_to_icmp4(const struct nat_icmphdr *icmp6,
 //
 // The message goes from the shard's public IPv4 address to the address
 // embedded in the synthesized destination the tenant used.
+//
+// The quoted header is rebuilt with DF set and an Identification of 0, and the
+// message leaves with a TTL of 64: the shard keeps no record of the peer's own
+// values, and a stack matches an error on addresses, protocol and ports.
 SEC("xdp")
 int nat64_tenant_icmp_error(struct xdp_md *ctx)
 {

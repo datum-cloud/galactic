@@ -41,7 +41,7 @@ func TestNat66TenantICMPError_TranslatesErrors(t *testing.T) {
 		word uint32
 	}{
 		{name: "packet too big", typ: icmpv6PacketTooBig, word: 1280},
-		{name: "port unreachable", typ: icmpv6DestUnreach, code: 4},
+		{name: "destination port closed", typ: icmpv6DestUnreach, code: 4},
 		{name: "time exceeded", typ: icmpv6TimeExceeded},
 		{name: "parameter problem", typ: icmpv6ParamProblem, word: 6},
 	}
@@ -117,6 +117,16 @@ func TestNat66TenantICMPError_Refusals(t *testing.T) {
 			},
 		},
 		{
+			name: "another tenant's flow",
+			build: func(f nat66Fixture) []byte {
+				// The same quote from a tenant on another node: its rows are
+				// keyed apart, so it has none.
+				return encapsulate(sidWithArgument(f.shardSID, 0x123), netip.MustParseAddr("fc00:3:5::a1b2"),
+					buildICMPv6Packet(f.backend, f.peer,
+						icmpMessage(icmpv6PacketTooBig, 0, 1280, f.peerQuote(t, f.peer, encappedSrcPort))))
+			},
+		},
+		{
 			name: "quoting an echo reply",
 			build: func(f nat66Fixture) []byte {
 				quoted := ip6Packet(f.peer, f.backend, ipprotoICMPv6,
@@ -157,7 +167,7 @@ func TestNat64TenantICMPError_TranslatesPerRFC7915(t *testing.T) {
 	}{
 		{name: "packet too big", typ: icmpv6PacketTooBig, word: 1280,
 			wantType: icmpDestUnreach, wantCode: 4, wantWord: [4]byte{0, 0, 0x04, 0xEC}},
-		{name: "port unreachable", typ: icmpv6DestUnreach, code: 4, wantType: icmpDestUnreach, wantCode: 3},
+		{name: "destination port closed", typ: icmpv6DestUnreach, code: 4, wantType: icmpDestUnreach, wantCode: 3},
 		{name: "no route", typ: icmpv6DestUnreach, code: 0, wantType: icmpDestUnreach, wantCode: 1},
 		{name: "prohibited", typ: icmpv6DestUnreach, code: 1, wantType: icmpDestUnreach, wantCode: 10},
 		{name: "time exceeded", typ: icmpv6TimeExceeded, wantType: icmpTimeExceeded},

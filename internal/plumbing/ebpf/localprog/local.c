@@ -861,10 +861,9 @@ int local_link_rx(struct __sk_buff *skb)
 // failing that, the longest prefix of a connector's edge link delivers it
 // through the link toward the link's own address.
 //
-// A packet too big for the tenant is answered with a Packet Too Big, or a
-// Fragmentation Needed for IPv4 with DF, from the packet's destination to its
-// sender, sent back out the pair (lt_send_pair_too_big) and counted in
-// pair_too_big. The NAT shard receives it as a tenant's own error and
+// A packet too big for the tenant is answered with a Packet Too Big, from the
+// packet's destination to its sender, sent back out the pair
+// (lt_send_pair_too_big) and counted in pair_too_big. The NAT shard receives it as a tenant's own error and
 // translates it: the source and the quoted destination become the public
 // address and port the internet host sent to.
 SEC("tc")

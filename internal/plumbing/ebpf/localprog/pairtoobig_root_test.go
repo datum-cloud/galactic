@@ -54,7 +54,8 @@ func TestPairRxRoot_TooBigAnsweredThroughThePair(t *testing.T) {
 	if frame == nil {
 		t.Fatalf("no Packet Too Big came back through the pair; Local stats %v", mustStats(t, g.local.Maps.Stats))
 	}
-	if !bytes.Equal(frame[0:6], g.pairNAT.Attrs().HardwareAddr) || !bytes.Equal(frame[6:12], g.pairT.Attrs().HardwareAddr) {
+	natMAC, tenantMAC := g.pairNAT.Attrs().HardwareAddr, g.pairT.Attrs().HardwareAddr
+	if !bytes.Equal(frame[0:6], natMAC) || !bytes.Equal(frame[6:12], tenantMAC) {
 		t.Errorf("error framed %x -> %x, want the pair's tenant end to its NAT end", frame[6:12], frame[0:6])
 	}
 	if !bytes.Equal(frame[14+8:14+24], dst.AsSlice()) {
