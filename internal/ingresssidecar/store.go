@@ -94,6 +94,11 @@ type vrfState struct {
 // call: SetDesired applies transitions up immediately and only starts a clock
 // on transitions down, and Sweep acts once that clock expires.
 type Store struct {
+	// ready is what Ready reports. marked is true once markLoaded has recorded
+	// it, and belongs to RunStartup's goroutine.
+	ready  atomic.Bool
+	marked bool
+
 	mu      sync.Mutex
 	backend Backend
 	grace   time.Duration
@@ -837,6 +842,33 @@ func (s *Store) removeRouteLocked(r *routeState, tableID uint32) error {
 	err := s.backend.RemoveRoute(r.prefix, tableID)
 	s.convergence.operation(OpRemoveRoute, err)
 	return err
+}
+
+// Ready is the readiness check: nil once the routes have been loaded from the
+// Kubernetes API, or from the start when an earlier container of this pod
+// loaded them.
+func (s *Store) Ready() error {
+	if !s.ready.Load() {
+		return errors.New("the VPC routes have not been loaded yet")
+	}
+	return nil
+}
+
+// markLoaded makes the store ready, and records it for the pod's next
+// container. Call it after the startup seed and after each sweep. A route that
+// failed to install does not hold it back, because that would take the proxy out
+// of service for every VPC and for traffic that needs none. It shows in
+// route_claims_apply_pending and operations_total instead.
+func (s *Store) markLoaded() {
+	if s.marked {
+		return
+	}
+	s.ready.Store(true)
+	if err := s.backend.MarkLoaded(); err != nil {
+		slog.Error("ingresssidecar: record that the routes are loaded; retrying after the next sweep", "error", err)
+		return
+	}
+	s.marked = true
 }
 
 // Inventory seeds Store with every managed VRF device, and its installed

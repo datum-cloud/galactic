@@ -8,14 +8,20 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"log/slog"
 	"net"
+	"net/http"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	ctrlconfig "sigs.k8s.io/controller-runtime/pkg/config"
+	"sigs.k8s.io/controller-runtime/pkg/healthz"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
@@ -33,6 +39,14 @@ const (
  Find more information at: https://www.datum.net/docs`
 )
 
+// healthAddr serves /healthz and /readyz. It has no flag, because a rollback to
+// a release without the flag would then crash. Only tests change it.
+var healthAddr = ":9183"
+
+// apiProbeInterval and apiSyncLimit override ingresssidecar's defaults when
+// set, so tests can shorten them.
+var apiProbeInterval, apiSyncLimit time.Duration
+
 // sidecarMetrics are the sidecar's metrics, all on the instrumentation
 // library's registry.
 type sidecarMetrics struct {
@@ -43,6 +57,7 @@ type sidecarMetrics struct {
 	datapath    *ingresssidecar.DatapathMetrics
 	nodeSource  *ingresssidecar.NodeSourceMetrics
 	gateway     *ingresssidecar.GatewayMetrics
+	api         *ingresssidecar.APIMetrics
 }
 
 // newSidecarMetrics creates every metric the sidecar serves, configured from
@@ -57,6 +72,7 @@ func newSidecarMetrics(cfg *config.VRFConfig) sidecarMetrics {
 		nodeSource:  ingresssidecar.NewNodeSourceMetrics(),
 		gateway: ingresssidecar.NewGatewayMetrics(cfg.NodeName != "",
 			cfg.NodeName != "" && cfg.GatewayPrefix != ""),
+		api: ingresssidecar.NewAPIMetrics(),
 	}
 	m.lifecycle.MustRegister()
 	m.datapath.MustRegister()
@@ -87,7 +103,8 @@ func runCmd(cfg *config.VRFConfig) error {
 
 	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
 		Scheme:                 scheme,
-		HealthProbeBindAddress: "0",
+		HealthProbeBindAddress: healthAddr,
+		Controller:             ctrlconfig.Controller{CacheSyncTimeout: ingresssidecar.NoCacheSyncTimeout},
 		Metrics: metricsserver.Options{
 			BindAddress: fmt.Sprintf(":%d", cfg.MetricsPort),
 		},
@@ -159,6 +176,19 @@ func runCmd(cfg *config.VRFConfig) error {
 
 	if err := (&ingresssidecar.Reconciler{Store: store}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup EndpointSlice controller: %w", err)
+	}
+
+	api := &ingresssidecar.APIConnection{Probe: ingresssidecar.ProbeEndpointSlices(mgr.GetAPIReader()),
+		WaitForSync: ingresssidecar.WaitForEndpointSlices(mgr.GetCache()), Metrics: m.api,
+		Log: slog.Default().With("component", "kubernetes-api"), Interval: apiProbeInterval, SyncLimit: apiSyncLimit}
+	if err := mgr.Add(manager.RunnableFunc(api.Run)); err != nil {
+		return fmt.Errorf("add the API connection check: %w", err)
+	}
+	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
+		return fmt.Errorf("add health check: %w", err)
+	}
+	if err := mgr.AddReadyzCheck("routes", func(*http.Request) error { return store.Ready() }); err != nil {
+		return fmt.Errorf("add readiness check: %w", err)
 	}
 
 	// Startup seed, then inventory, then the periodic sweep. Every

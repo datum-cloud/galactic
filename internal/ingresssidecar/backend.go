@@ -35,6 +35,11 @@ type Backend interface {
 	// ListVRFs returns every per-VPC VRF device present on the host, resolved
 	// back to its owning VPC, for the startup inventory.
 	ListVRFs() ([]VRFInfo, error)
+	// MarkLoaded records in the pod's network namespace that the sidecar has
+	// loaded its routes, and Loaded reports whether any container of this pod
+	// has.
+	MarkLoaded() error
+	Loaded() bool
 	// ListRoutes returns the egress routes this pod installed in tableID,
 	// the route half of the same startup-inventory step. A route's SID is
 	// nil when its egress_route_table entry is gone. See listRoutes for how
@@ -185,6 +190,10 @@ func (kernelBackend) PruneDatapath(keepTableIDs map[uint32]struct{}) (int, error
 // exporting it, and carrying the same caveat: a VPC value legitimately
 // beginning with "0" round-trips lossily through the padded name.
 var vrfNameRegex = regexp.MustCompile(`^G([A-Za-z0-9]{9})V$`)
+
+func (kernelBackend) MarkLoaded() error { return setLoadMarker(loadedMarker) }
+
+func (kernelBackend) Loaded() bool { return loadMarker() == loadedMarker }
 
 func (kernelBackend) ListVRFs() ([]VRFInfo, error) {
 	links, err := vrf.ListVRFLinks()
