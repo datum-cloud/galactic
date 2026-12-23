@@ -23,6 +23,12 @@ const ExitRuleFlagActive uint32 = 0x1
 // entry is found only until its deadline.
 const ExitAddrFlagDraining uint32 = 0x1
 
+// ExitAddrFlagSuspended is nat_exit_addr's NAT_EXIT_ADDR_SUSPENDED: set, the
+// entry is a prefix of its rule's allow-list that an operator has cut off. The
+// longest match decides, so it shadows the wider prefix around it. A flow that
+// selects the address is dropped, and so is a packet addressed to it.
+const ExitAddrFlagSuspended uint32 = 0x2
+
 // ExitRowFlagForward is nat_exit_conn_table's NAT_EXIT_ROW_FWD: the row is a
 // session's forward row, the one that counts against its rule's budget.
 const ExitRowFlagForward uint32 = 0x1
@@ -68,7 +74,9 @@ const (
 	ExitStatRefusedNoRule   uint32 = 8
 	ExitStatReleased        uint32 = 9
 	ExitStatExpired         uint32 = 10
-	ExitStatCount           uint32 = 11
+	ExitStatFallback        uint32 = 11
+	ExitStatSuspended       uint32 = 12
+	ExitStatCount           uint32 = 13
 	ExitStatSlots           uint32 = 16
 )
 
@@ -86,4 +94,6 @@ var ExitStatNames = map[uint32]string{
 	ExitStatRefusedNoRule:   "refused_no_rule",
 	ExitStatReleased:        "released",
 	ExitStatExpired:         "expired",
+	ExitStatFallback:        "fallback_shared",
+	ExitStatSuspended:       "suspended",
 }

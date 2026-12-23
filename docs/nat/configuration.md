@@ -252,8 +252,8 @@ while the control plane keeps to this, and is counted apart from
 `exit_budget` if it ever happens. The refusal is an error that the dedicated egress
 controller reports in a rule's status. The drain limit is the longest a removed exit prefix may keep
 claiming its replies, a Go duration between `1s` and `1h`. Zero, or a value
-above the maximum, is refused at startup. Nothing translates dedicated flows
-yet; these settings size the state that the translation paths use.
+above the maximum, is refused at startup. The NAT64 path translates dedicated
+flows (see below); the IPv6 path does not yet.
 
 Dedicated egress rules name a tenant the way the datapath's session key does,
 by `encap_src` and `tenant_arg`, together with the workload's private block.
@@ -263,9 +263,8 @@ VPCs on one node can hold the same block. `tenant_arg` depends on how the packet
 arrives. Over the fabric it is read from the outer destination, which is the
 shard's own SID, so it is the shard's constant. On a pair's NAT end, which
 carries a bare packet from a workload on the shard's own node, it is the VPC's
-Argument. The IPv4 and IPv6 translation paths will read both from the packet
-they already parse and look the rule up with them; nothing in them does yet.
-A rule holds a set of such entries and `Put` replaces the whole set at once,
+Argument. The NAT64 path reads both from the packet it already parses and looks
+the rule up with them. A rule holds a set of such entries and `Put` replaces the whole set at once,
 with rollback if a write fails: one entry for each private block of the
 workload, for each `tenant_arg` its packets carry, on each node it runs on. A
 workload whose packets can arrive both ways therefore needs two entries for each
@@ -277,6 +276,26 @@ conflict. A rule's exit prefixes must not overlap another rule's, and must not
 contain the shard's own shared addresses, mapped IPv4 ones included. `Put` also
 deletes expired draining entries that overlap the new prefixes, since an expired
 host entry would win the longest match over a live subnet that covers it.
+
+A workload that holds a rule selects its IPv4 exit address with the low 32 bits
+of its private source address, and does nothing else. A NAT64 flow whose
+selected address is one of the rule's live prefixes leaves from that address,
+with its session in the dedicated table, and replies addressed to it are claimed
+and translated back. Any other flow of the workload, such as DNS or package
+updates, leaves from the shared address as before and counts in the
+`fallback_shared` exit counter. An address of the rule that another rule holds
+is never selected. A prefix that is draining takes no new flow but keeps
+translating the replies of open sessions until its deadline. A prefix entry
+written with the suspended flag, inside a wider prefix of the same rule, cuts
+that address off: a flow that selects it, and any packet addressed to it,
+including a reply on an open session, is dropped and counted as
+`exit_suspended`. A Fragmentation Needed about a dedicated flow comes from the
+flow's own exit address. A ping to an exit address is not answered. A
+dedicated session's two rows share one expiry and each packet in either
+direction moves it, so a sweep never removes half of a live session. A
+dedicated flow whose destination has all its candidate ports held is refused
+and counted as `nat64_pat_exhausted`, and no other destination is affected. An
+ICMPv6 error that a workload sends about a dedicated flow is not translated yet.
 
 The datapath frees an expired session row only when its key comes back, so a
 rule with short flows on new source ports would stay at its budget. The control
