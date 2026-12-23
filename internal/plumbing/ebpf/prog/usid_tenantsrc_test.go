@@ -39,7 +39,12 @@ func newTenantSrcFixture(t *testing.T, mode uint32, block *netip.Prefix) *tenant
 
 func (f *tenantSrcFixture) setBlock(t *testing.T, ifindex uint32, block netip.Prefix) {
 	t.Helper()
-	v := UsidTenantBlockValue{Addr: block.Masked().Addr().As16(), Prefixlen: uint32(block.Bits())}
+	f.setBlockFlags(t, ifindex, block, 0)
+}
+
+func (f *tenantSrcFixture) setBlockFlags(t *testing.T, ifindex uint32, block netip.Prefix, flags uint32) {
+	t.Helper()
+	v := UsidTenantBlockValue{Addr: block.Masked().Addr().As16(), Prefixlen: uint32(block.Bits()), Flags: flags}
 	if err := f.objs.TenantBlockTable.Put(ifindex, v); err != nil {
 		t.Fatalf("populate tenant_block_table[%d]: %v", ifindex, err)
 	}
@@ -284,4 +289,90 @@ func TestTenantSrc_PrefixLengths(t *testing.T) {
 		wantPassedUnchanged(t, ret, in, out, "invalid prefix length")
 		f.wantStats(t, map[uint32]uint64{TenantSrcStatChecked: 1, TenantSrcStatBypassUnpopulated: 1})
 	}
+}
+
+// TestTenantSrc_LinkLocalAndUnspecifiedToGlobalDestinationChecked: a link-local
+// or unspecified source is exempt only on-link. To a NAT64 or global
+// destination it is checked like any source, so a workload cannot borrow
+// another tenant's exit address by sending from fe80:: plus its low 32 bits.
+func TestTenantSrc_LinkLocalAndUnspecifiedToGlobalDestinationChecked(t *testing.T) {
+	for _, src := range []netip.Addr{
+		netip.MustParseAddr("fe80::c000:201"),
+		netip.MustParseAddr("fe80::1"),
+		netip.IPv6Unspecified(),
+	} {
+		for _, dst := range []netip.Addr{tenantDst, netip.MustParseAddr("2001:db8::53")} {
+			f := newTenantSrcFixture(t, TenantSrcModeEnforce, &tenantBlock)
+			pkt := buildPlainV6PacketWithL4Ports(t, src, dst, 40000, 443)
+			ret, _, err := f.objs.UsidEgress.Test(pkt)
+			if err != nil {
+				t.Fatalf("program test-run: %v", err)
+			}
+			if ret != tcActShot {
+				t.Errorf("%s to %s: verdict = %d, want TC_ACT_SHOT (%d)", src, dst, ret, tcActShot)
+			}
+			f.wantStats(t, map[uint32]uint64{
+				TenantSrcStatChecked: 1, TenantSrcStatDenyBlock: 1, TenantSrcStatDropped: 1,
+			})
+		}
+	}
+}
+
+// TestTenantSrc_NeighborDiscoveryNeedsHopLimit255: a neighbor discovery type
+// that was routed (hop limit below 255) to a global destination is not exempt.
+func TestTenantSrc_NeighborDiscoveryNeedsHopLimit255(t *testing.T) {
+	f := newTenantSrcFixture(t, TenantSrcModeEnforce, &tenantBlock)
+	pkt := buildPlainV6PacketWithICMPv6Type(t, netip.MustParseAddr("fe80::c000:201"), tenantDst, icmpv6TypeNS)
+	pkt[ethHeaderLen+7] = 64
+	ret, _, err := f.objs.UsidEgress.Test(pkt)
+	if err != nil {
+		t.Fatalf("program test-run: %v", err)
+	}
+	if ret != tcActShot {
+		t.Errorf("verdict = %d, want TC_ACT_SHOT (%d)", ret, tcActShot)
+	}
+}
+
+// TestTenantSrc_RowEnforceOverridesGlobalMode: a row with the enforce flag is
+// checked in enforce mode whether the global mode is audit or off, and a row
+// without the flag keeps following the global mode.
+func TestTenantSrc_RowEnforceOverridesGlobalMode(t *testing.T) {
+	for _, mode := range []uint32{TenantSrcModeAudit, TenantSrcModeOff} {
+		f := newTenantSrcFixture(t, mode, nil)
+		f.setBlockFlags(t, testRunIfindex, tenantBlock, TenantBlockFlagEnforce)
+
+		ret, in, out := f.send(t, tenantOwnSrc)
+		wantPassedUnchanged(t, ret, in, out, "own source, row enforce")
+		ret, _, _ = f.send(t, tenantOtherSrc)
+		if ret != tcActShot {
+			t.Errorf("global mode %d: foreign source verdict = %d, want TC_ACT_SHOT (%d)", mode, ret, tcActShot)
+		}
+		f.wantStats(t, map[uint32]uint64{
+			TenantSrcStatChecked: 2, TenantSrcStatAllowed: 1, TenantSrcStatDenyBlock: 1, TenantSrcStatDropped: 1,
+		})
+		if _, ok := f.denied(tenantOtherSrc); !ok {
+			t.Errorf("global mode %d: denied source not recorded", mode)
+		}
+
+		g := newTenantSrcFixture(t, mode, &tenantBlock)
+		ret, in, out = g.send(t, tenantOtherSrc)
+		if mode == TenantSrcModeAudit {
+			wantPassedUnchanged(t, ret, in, out, "row without flag, audit")
+		} else {
+			wantPassedUnchanged(t, ret, in, out, "row without flag, off")
+		}
+	}
+}
+
+// TestTenantSrc_RowEnforceFlagNeedsABlock: the flag on a row that is not a
+// block does not turn the check on.
+func TestTenantSrc_RowEnforceFlagNeedsABlock(t *testing.T) {
+	f := newTenantSrcFixture(t, TenantSrcModeOff, nil)
+	flagOnly := UsidTenantBlockValue{Flags: TenantBlockFlagEnforce}
+	if err := f.objs.TenantBlockTable.Put(testRunIfindex, flagOnly); err != nil {
+		t.Fatalf("populate tenant_block_table: %v", err)
+	}
+	ret, in, out := f.send(t, tenantOtherSrc)
+	wantPassedUnchanged(t, ret, in, out, "flagged row with no block")
+	f.wantStats(t, nil)
 }

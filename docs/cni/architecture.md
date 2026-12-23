@@ -328,29 +328,39 @@ The [ADD and DEL sequences](cni-cmd-sequence.md) describe attachment; the [GC se
 the block its attachment owns. The outer-source filter above protects the fabric
 side. This check protects the tenant side, so a workload cannot send from
 another workload's block. It runs on traffic entering at the attachment's
-host-side interface, after the edge gate and before any rewrite, so it sees the
-workload's own source.
+host-side interface, after the `ifindex_vrf_table` lookup and the edge gate and
+before any rewrite, so it sees the workload's own source. Traffic that takes
+`usid_service_egress` is not covered.
 
-- `off` (the default, and what a never-written config reads as) is a single
-  array read with no other effect. `audit` counts and records a source outside
-  the block but delivers it. `enforce` drops it.
+- `off` (the default, and what a never-written config reads as) checks nothing.
+  `audit` counts and records a source outside the block but delivers it.
+  `enforce` drops it.
+- A row's enforce flag checks that attachment in enforce mode whatever the
+  global mode is, off included. The effective mode is the larger of the two. A
+  workload that holds an exit rule is always checked this way.
 - The lookup is `tenant_block_table`, keyed by the attachment's host-side
   ifindex. An attachment with no row, or a row whose prefix length is zero or
   above 128, is delivered and counted as a bypass, so the order in which rows
-  are written cannot drop traffic.
-- Neighbor discovery and duplicate address detection use link-local
-  (`fe80::/10`) and unspecified sources. These are counted as exempt and are
-  never dropped.
-- Only IPv6 packets are examined. Nothing populates the lookup or sets the mode
-  yet; the control plane that does is a separate change.
+  are written cannot drop traffic. The flag on a row that is not a block has no
+  effect.
+- A link-local (`fe80::/10`) or unspecified source is exempt, and counted as
+  such, only for neighbor discovery (ICMPv6 types 133 to 136 with hop limit
+  255), which includes duplicate address detection, or toward a multicast or
+  link-local destination. To any other destination, a global or NAT64 one
+  included, it is checked like every other source.
+- Only IPv6 packets are examined.
+- Nothing populates the lookup or sets the mode and flag yet. The control plane
+  that does is a separate change.
 - All state lives in new maps, so upgrading never recreates an existing pin.
+- `tenant_src_denied` keeps the last reason of each source. The only denial
+  reason is a source outside the block, so it is always `deny_block`.
 
-| Map                       | Type              | Holds                                                                                   |
-|---------------------------|-------------------|-----------------------------------------------------------------------------------------|
-| `tenant_block_table`      | Hash (16384)      | Host-side ifindex to the block the attachment owns (address and prefix length)          |
-| `tenant_src_config_table` | Array (1)         | Mode (`off`/`audit`/`enforce`), generation                                              |
-| `tenant_src_stats`        | Per-CPU array (8) | Checked, allowed, denied (outside the block), dropped, bypassed, exempt                 |
-| `tenant_src_denied`       | LRU hash (1024)   | Denied sources by interface and address, with count, last reason and time, for triage   |
+| Map                       | Type              | Holds                                                                                 |
+|---------------------------|-------------------|---------------------------------------------------------------------------------------|
+| `tenant_block_table`      | Hash (16384)      | Host-side ifindex to the block the attachment owns (address, prefix length, flags)    |
+| `tenant_src_config_table` | Array (1)         | Mode (`off`/`audit`/`enforce`), generation                                            |
+| `tenant_src_stats`        | Per-CPU array (8) | Checked, allowed, denied (outside the block), dropped, bypassed, exempt               |
+| `tenant_src_denied`       | LRU hash (1024)   | Denied sources by interface and address, with count, last reason and time, for triage |
 
 ### Host link repair
 

@@ -2532,13 +2532,17 @@ enum tenant_src_stat {
 	__TENANT_SRC_STAT_SLOTS = 8,
 };
 
+// TENANT_BLOCK_ENFORCE in tenant_block_value.flags checks the attachment in
+// enforce mode whatever tenant_src_config.mode says.
+#define TENANT_BLOCK_ENFORCE (1U << 0)
+
 // struct tenant_block_value is the block one attachment owns: addr's first
 // prefixlen bits. A prefixlen of zero or above 128 is not a block and reads as
-// no row.
+// no row. flags holds TENANT_BLOCK_*.
 struct tenant_block_value {
 	__u8 addr[16];
 	__u32 prefixlen;
-	__u32 pad;
+	__u32 flags;
 };
 
 // struct tenant_src_denied_key keys tenant_src_denied: the denied source and
@@ -2549,7 +2553,8 @@ struct tenant_src_denied_key {
 };
 
 // struct tenant_src_denied_value records one denied source. last_reason is the
-// enum tenant_src_stat deny slot of the most recent denial.
+// enum tenant_src_stat deny slot of the most recent denial; it is always
+// TENANT_SRC_STAT_DENY_BLOCK, the only denial reason.
 struct tenant_src_denied_value {
 	__u64 count;
 	__u64 last_ns;
@@ -3778,18 +3783,47 @@ static USID_ALWAYS_INLINE int tenant_src_in_block(const __u8 *src, const struct 
 	return 1;
 }
 
+// tenant_src_exempt reports whether a packet may carry a link-local or
+// unspecified source: neighbor discovery (ICMPv6 types 133 to 136 with hop
+// limit 255) and anything to a multicast or link-local destination. Traffic to
+// any other destination, a global or NAT64 one included, never qualifies.
+static USID_ALWAYS_INLINE int tenant_src_exempt(const struct usid_ip6hdr *ip6, void *data_end)
+{
+	const __u8 *dst = ip6->daddr;
+
+	if (dst[0] == 0xff || (dst[0] == 0xfe && (dst[1] & 0xc0) == 0x80))
+		return 1;
+	if (ip6->nexthdr == USID_IPPROTO_ICMPV6 && ip6->hop_limit == 255) {
+		const struct usid_icmp6hdr *icmp = (const void *) (ip6 + 1);
+
+		if ((const void *) (icmp + 1) <= data_end && icmp->type >= 133 && icmp->type <= 136)
+			return 1;
+	}
+	return 0;
+}
+
 // tenant_src_drops decides whether a workload's IPv6 packet, arriving on the
 // attachment at skb->ifindex, must be dropped for a source outside the
-// attachment's block, counting the decision. Neighbor discovery and duplicate
-// address detection use link-local and unspecified sources and are never
-// dropped. An attachment with no block row is delivered, counted as a bypass.
-// Other protocols are not examined.
+// attachment's block, counting the decision. The effective mode is the larger
+// of the global mode and the row's TENANT_BLOCK_ENFORCE flag, so a row set to
+// enforce is checked in enforce mode whatever the global mode, off included.
+// A link-local or unspecified source is exempt only for neighbor discovery
+// (ICMPv6 types 133 to 136) and duplicate address detection, or toward a
+// multicast or link-local destination; to any other destination it is checked
+// like any source. An attachment with no block row is delivered, counted as a
+// bypass. Other protocols are not examined.
 USID_NOINLINE int tenant_src_drops(struct __sk_buff *skb)
 {
 	__u32 zero = 0;
 	struct tenant_src_config *cfg = bpf_map_lookup_elem(&tenant_src_config_table, &zero);
+	__u32 mode = cfg ? cfg->mode : TENANT_SRC_MODE_OFF;
+	__u32 ifindex = skb->ifindex;
+	struct tenant_block_value *blk = bpf_map_lookup_elem(&tenant_block_table, &ifindex);
+	int has_block = blk && blk->prefixlen != 0 && blk->prefixlen <= 128;
 
-	if (!cfg || cfg->mode == TENANT_SRC_MODE_OFF)
+	if (has_block && (blk->flags & TENANT_BLOCK_ENFORCE))
+		mode = TENANT_SRC_MODE_ENFORCE;
+	if (mode == TENANT_SRC_MODE_OFF)
 		return 0;
 
 	void *data = (void *) (long) skb->data;
@@ -3800,7 +3834,6 @@ USID_NOINLINE int tenant_src_drops(struct __sk_buff *skb)
 	if ((void *) (ip6 + 1) > data_end || eth->h_proto != __builtin_bswap16(USID_ETH_P_IPV6))
 		return 0;
 
-	__u32 ifindex = skb->ifindex;
 	const __u8 *src = ip6->saddr;
 
 	count_tenant_src(TENANT_SRC_STAT_CHECKED);
@@ -3811,14 +3844,12 @@ USID_NOINLINE int tenant_src_drops(struct __sk_buff *skb)
 	for (int i = 0; i < 16; i++)
 		any |= src[i];
 
-	if (!any || (src[0] == 0xfe && (src[1] & 0xc0) == 0x80)) {
+	if ((!any || (src[0] == 0xfe && (src[1] & 0xc0) == 0x80)) && tenant_src_exempt(ip6, data_end)) {
 		count_tenant_src(TENANT_SRC_STAT_EXEMPT_LOCAL);
 		return 0;
 	}
 
-	struct tenant_block_value *blk = bpf_map_lookup_elem(&tenant_block_table, &ifindex);
-
-	if (!blk || blk->prefixlen == 0 || blk->prefixlen > 128) {
+	if (!has_block) {
 		count_tenant_src(TENANT_SRC_STAT_BYPASS_UNPOPULATED);
 		return 0;
 	}
@@ -3830,7 +3861,7 @@ USID_NOINLINE int tenant_src_drops(struct __sk_buff *skb)
 
 	count_tenant_src(TENANT_SRC_STAT_DENY_BLOCK);
 	record_tenant_src_denial(src, ifindex);
-	if (cfg->mode != TENANT_SRC_MODE_ENFORCE)
+	if (mode != TENANT_SRC_MODE_ENFORCE)
 		return 0;
 	count_tenant_src(TENANT_SRC_STAT_DROPPED);
 	return 1;

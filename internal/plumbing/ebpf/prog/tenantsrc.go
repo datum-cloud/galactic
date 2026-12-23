@@ -20,6 +20,10 @@ const (
 	TenantSrcStatExemptLocal       uint32 = 5
 	TenantSrcStatCount             uint32 = 6
 	TenantSrcStatSlots             uint32 = 8
+
+	// TenantBlockFlagEnforce checks the attachment in enforce mode whatever the
+	// global mode is.
+	TenantBlockFlagEnforce uint32 = 1 << 0
 )
 
 // TenantSrcStatNames maps each tenant_src_stats index to a short, stable,
