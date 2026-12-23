@@ -171,27 +171,18 @@ func TestAPIMetrics(t *testing.T) {
 	}
 }
 
-func TestReadyWithoutAPI(t *testing.T) {
-	notReady := errors.New("the Worker claims have not been synced yet")
-	var state error
+func TestStartedWithoutAPI(t *testing.T) {
 	a := &APIConnection{}
-	ready := a.ReadyWithoutAPI(func() error { return state })
-
-	state = notReady
-	if err := ready(); err == nil {
-		t.Error("ready before the API was found unreachable")
+	if a.StartedWithoutAPI() {
+		t.Error("true before the API was found unreachable")
 	}
 	a.startedWithoutAPI.Store(true)
-	if err := ready(); err != nil {
-		t.Errorf("started without the API: %v, want ready", err)
+	if !a.StartedWithoutAPI() {
+		t.Error("false although the API is unreachable")
 	}
-	state = nil
-	if err := ready(); err != nil {
-		t.Errorf("converged: %v, want ready", err)
-	}
-	state = notReady
-	if err := ready(); err == nil {
-		t.Error("the exception outlived the first convergence")
+	a.synced.Store(true)
+	if a.StartedWithoutAPI() {
+		t.Error("true although the caches have synced")
 	}
 }
 

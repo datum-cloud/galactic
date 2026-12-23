@@ -7,12 +7,14 @@ package ingresssidecar
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync/atomic"
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
+	workerv1alpha1 "go.datum.net/galactic/api/galactic/worker/v1alpha1"
 	"go.datum.net/galactic/pkg/workerclient"
 )
 
@@ -34,21 +36,38 @@ type ClaimsRunner struct {
 	Interval time.Duration
 	Metrics  *ClaimMetrics
 	Log      *slog.Logger
+	// WithoutAPI, when set, makes a sidecar ready with the Worker session
+	// alone while it returns true: the Kubernetes API is unreachable, so
+	// which claims to make is not known.
+	WithoutAPI func() bool
 
 	ready atomic.Pointer[Claims]
+	// observing is true while Worker serves the status stream.
+	observing atomic.Bool
+	// readyWithoutAPI is true once WithoutAPI has made the sidecar ready.
+	readyWithoutAPI atomic.Bool
 }
 
 // releaseTimeout bounds the release of every claim at shutdown.
 const releaseTimeout = 5 * time.Second
 
-// Ready is the readiness check: nil once every VPC's claim is held and its
-// pod end configured.
+// Ready is the readiness check: nil once the session with Worker is open and no
+// VPC's claim is worth waiting for any longer, and from then on.
 func (r *ClaimsRunner) Ready() error {
 	c := r.ready.Load()
 	if c == nil {
 		return errors.New("not connected to Galactic Worker yet")
 	}
-	return c.Ready()
+	if r.readyWithoutAPI.Load() {
+		return nil
+	}
+	err := c.Ready()
+	if err != nil && r.WithoutAPI != nil && r.observing.Load() && r.WithoutAPI() {
+		r.readyWithoutAPI.Store(true)
+		r.Log.Warn("ready without the Kubernetes API: requests to VPC backends fail until it is back")
+		return nil
+	}
+	return err
 }
 
 // Start runs until ctx ends.
@@ -72,9 +91,8 @@ func (r *ClaimsRunner) Start(ctx context.Context) error {
 	defer cl.Close() //nolint:errcheck // closing a finished session
 	r.Metrics.SetConnected(true)
 	defer r.Metrics.SetConnected(false)
-	if caps := cl.Capabilities(); caps != nil {
-		r.Metrics.SetCapabilities(caps.GetCapabilities())
-	}
+	caps := cl.Capabilities()
+	r.Metrics.SetCapabilities(caps.GetCapabilities())
 	claims := r.Build(cl)
 	r.ready.Store(claims)
 
@@ -97,6 +115,13 @@ func (r *ClaimsRunner) Start(ctx context.Context) error {
 	t := time.NewTicker(r.Interval)
 	defer t.Stop()
 	for {
+		if c := cl.Capabilities(); c != caps {
+			// The client renews its session, and Worker answers with its
+			// current capabilities.
+			caps = c
+			r.Metrics.SetCapabilities(caps.GetCapabilities())
+		}
+		claims.SetNodeFault(missingCapability(caps.GetCapabilities()))
 		if err := claims.Sync(ctx); err != nil && ctx.Err() == nil {
 			r.Log.Info("Worker claims not converged; retrying", "error", err)
 		}
@@ -116,6 +141,24 @@ func (r *ClaimsRunner) Start(ctx context.Context) error {
 	}
 }
 
+// missingCapability returns why no claim can work on this node, going by caps,
+// or "". Every claim needs local.socket.
+func missingCapability(caps []*workerv1alpha1.Capability) string {
+	const name = workerv1alpha1.CapabilityLocalSocket
+	for _, c := range caps {
+		switch {
+		case c.GetName() != name:
+			continue
+		case !c.GetAllowed():
+			return "Galactic Worker does not let this sidecar use " + name
+		case c.GetState() != workerv1alpha1.CapabilityState_CAPABILITY_STATE_AVAILABLE:
+			return fmt.Sprintf("Galactic Worker reports %s unavailable: %s", name, c.GetReason())
+		}
+		return ""
+	}
+	return "Galactic Worker does not offer " + name
+}
+
 // observe feeds every status snapshot of the caller's claims to claims,
 // reopening the stream with backoff when it ends, and kicks a pass after
 // each snapshot.
@@ -124,6 +167,7 @@ func (r *ClaimsRunner) observe(ctx context.Context, cl *workerclient.Client, cla
 	for ctx.Err() == nil {
 		obs, err := cl.Observe(ctx, nil)
 		if err == nil {
+			r.observing.Store(true)
 			got := false
 			for {
 				st, err := obs.Recv()
@@ -137,6 +181,7 @@ func (r *ClaimsRunner) observe(ctx context.Context, cl *workerclient.Client, cla
 				default:
 				}
 			}
+			r.observing.Store(false)
 			if got {
 				backoff = time.Second
 			}

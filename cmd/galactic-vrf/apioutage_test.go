@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"go.datum.net/galactic/internal/config"
+	"go.datum.net/galactic/internal/ingresssidecar"
 )
 
 // envRunSidecar makes the test binary run the sidecar's command with the
@@ -49,6 +50,17 @@ const (
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv(envReadinessRun) != "" {
+		newRoutedPodLink = func() ingresssidecar.PodLink { return noopPodLink{} }
+		if v := os.Getenv(envResyncLimit); v != "" {
+			var err error
+			if resyncLimit, err = time.ParseDuration(v); err != nil {
+				panic(err)
+			}
+		}
+		main()
+		return
+	}
 	if os.Getenv(envRunSidecar) != "" {
 		limit, err := time.ParseDuration(os.Getenv(envSyncLimit))
 		if err != nil {
@@ -175,7 +187,7 @@ func startSidecar(t *testing.T, api *apiStub, limit time.Duration, args ...strin
 	}
 	kubeconfig := clientcmdapi.NewConfig()
 	kubeconfig.Clusters["c"] = &clientcmdapi.Cluster{Server: "https://127.0.0.1:1",
-		CertificateAuthorityData: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: api.cert.Certificate().Raw})}
+		CertificateAuthorityData: pem.EncodeToMemory(&pem.Block{Type: pemCertificate, Bytes: api.cert.Certificate().Raw})}
 	kubeconfig.AuthInfos["u"] = &clientcmdapi.AuthInfo{Token: testAPIToken}
 	kubeconfig.Contexts["c"] = &clientcmdapi.Context{Cluster: "c", AuthInfo: "u"}
 	kubeconfig.CurrentContext = "c"
@@ -544,8 +556,36 @@ func TestSidecarStopsWithoutAPI(t *testing.T) {
 
 func TestSidecarReadyWithoutAPI(t *testing.T) {
 	t.Parallel()
-	p := startSidecar(t, newAPIStub(t), testSyncLimit, "--ready-without-api")
-	p.waitFor(t, "readiness", p.hasStatus(t, "/readyz", http.StatusOK))
+	w := newTestWorker(t)
+	token := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(token, []byte(thisPod), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	api := newAPIStub(t)
+	p := startSidecar(t, api, defaultSyncLimit, "--ready-without-api", "--worker-socket="+w.sock,
+		"--worker-token-file="+token, "--sweep-interval=1s")
+	p.waitFor(t, "the outage to be noticed", func() bool {
+		return strings.Contains(p.out.String(), "cannot read the Kubernetes API")
+	})
+	// Without Worker, the missing API is not all that is wrong.
+	notReady := p.hasStatus(t, "/readyz", http.StatusInternalServerError)
+	for range 30 {
+		if !notReady() {
+			t.Fatal("ready without Worker")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	w.start()
+	ready := p.hasStatus(t, "/readyz", http.StatusOK)
+	p.waitFor(t, "readiness", ready)
+	// It stays ready when the API comes back and the first lists load.
+	api.start(t)
+	p.waitFor(t, "the lists", func() bool {
+		if !ready() {
+			t.Fatal("not ready once the API came back")
+		}
+		return p.hasMetric(t, "api_synced 1")()
+	})
 }
 
 // TestStaticRESTMapper checks the built-in mapping of Galactic's kinds against

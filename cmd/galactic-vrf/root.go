@@ -42,9 +42,9 @@ const (
  Find more information at: https://www.datum.net/docs`
 )
 
-// apiProbeInterval and apiSyncLimit override ingresssidecar's defaults when
-// set, so tests can shorten them.
-var apiProbeInterval, apiSyncLimit time.Duration
+// apiProbeInterval, apiSyncLimit and resyncLimit override ingresssidecar's
+// defaults when set, so tests can shorten them.
+var apiProbeInterval, apiSyncLimit, resyncLimit time.Duration
 
 // sidecarMetrics are the sidecar's metrics, all on the instrumentation
 // library's registry.
@@ -97,6 +97,12 @@ type sidecarParts struct {
 	podLink ingresssidecar.PodLink
 }
 
+// claimRetryWait bounds the wait before a claim call's one retry.
+const claimRetryWait = 10 * time.Millisecond
+
+// newRoutedPodLink is replaced in tests, which may not create links.
+var newRoutedPodLink = func() ingresssidecar.PodLink { return ingresssidecar.NewRoutedPodLink() }
+
 // partsFor returns the parts cfg selects. With in-pod encapsulation the Store
 // creates each VPC's VRF and encapsulates traffic to backends on other nodes,
 // and the routed link carries only Local backends. Without it, the claims
@@ -105,7 +111,7 @@ func partsFor(cfg *config.VRFConfig) sidecarParts {
 	if cfg.InPodEncapsulation {
 		return sidecarParts{store: true, podLink: ingresssidecar.NewKernelPodLink()}
 	}
-	return sidecarParts{pruneInPodEncapsulation: true, podLink: ingresssidecar.NewRoutedPodLink()}
+	return sidecarParts{pruneInPodEncapsulation: true, podLink: newRoutedPodLink()}
 }
 
 // setupStore registers the in-pod encapsulation's EndpointSlice reconciler
@@ -209,11 +215,17 @@ func runCmd(cfg *config.VRFConfig) error {
 	podLink := parts.podLink
 	runner := &ingresssidecar.ClaimsRunner{
 		Dial: func(ctx context.Context) (*workerclient.Client, error) {
+			// Every sweep retries a refused claim, so a call itself retries
+			// once and at once: one VPC's claim does not hold up the others.
 			return workerclient.Dial(ctx, workerclient.Options{SocketPath: cfg.WorkerSocket,
-				TokenFile: cfg.WorkerTokenFile})
+				TokenFile: cfg.WorkerTokenFile, Attempts: 2, RetryMin: claimRetryWait, RetryMax: claimRetryWait})
 		},
 		Build: func(c ingresssidecar.ClaimClient) *ingresssidecar.Claims {
-			return ingresssidecar.NewClaims(c, inputs, podLink, cfg.NodeName, m.claims)
+			claims := ingresssidecar.NewClaims(c, inputs, podLink, cfg.NodeName, m.claims)
+			if resyncLimit != 0 {
+				claims.SetResyncLimit(resyncLimit)
+			}
+			return claims
 		},
 		Cache:    mgr.GetCache(),
 		Interval: cfg.SweepInterval,
@@ -223,11 +235,10 @@ func runCmd(cfg *config.VRFConfig) error {
 	if err := mgr.AddHealthzCheck("ping", healthz.Ping); err != nil {
 		return fmt.Errorf("add health check: %w", err)
 	}
-	ready := runner.Ready
 	if cfg.ReadyWithoutAPI {
-		ready = api.ReadyWithoutAPI(ready)
+		runner.WithoutAPI = api.StartedWithoutAPI
 	}
-	if err := mgr.AddReadyzCheck("worker-claims", func(*http.Request) error { return ready() }); err != nil {
+	if err := mgr.AddReadyzCheck("worker-claims", func(*http.Request) error { return runner.Ready() }); err != nil {
 		return fmt.Errorf("add readiness check: %w", err)
 	}
 
@@ -373,7 +384,8 @@ func newRootCommand() *cobra.Command {
 		config.DefaultVRFSweepInterval,
 		"How often to re-check pending teardowns")
 	cmd.Flags().Int("health-port", config.DefaultVRFHealthPort,
-		"Port serving /healthz and /readyz; ready once every VPC's Worker claim is held and configured")
+		"Port serving /healthz and /readyz; ready, and from then on, once each VPC's Worker claim is configured "+
+			"or refused, or after 30 seconds")
 	cmd.Flags().StringP("node-name", "", "",
 		"This node's name, as Worker, the proxy's VPCAttachments and the node's BGPRouter record it "+
 			"(env "+config.EnvVRFNodeName+" or legacy NODE_NAME); required")
@@ -393,7 +405,8 @@ func newRootCommand() *cobra.Command {
 			"server; when set, every API connection is dialed through it while TLS and credentials stay "+
 			"end to end (env "+config.EnvVRFAPISocket+")")
 	cmd.Flags().Bool("ready-without-api", false,
-		"Report ready when the sidecar started while the Kubernetes API was unreachable, so the proxy serves "+
+		"Report ready when the sidecar started while the Kubernetes API was unreachable and Galactic Worker "+
+			"answers, so the proxy serves "+
 			"traffic that needs no VPC route while VPC backends fail (env "+config.EnvVRFReadyWithoutAPI+")")
 	cmd.Flags().Bool(config.FlagVRFInPodEncapsulation, config.DefaultVRFInPodEncapsulation,
 		"Encapsulate traffic to backends on other nodes inside the pod, watching EndpointSlices, and route only "+

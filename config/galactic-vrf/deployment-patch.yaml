@@ -7,7 +7,7 @@ metadata:
 spec:
   # A Worker claim serves one pod at a time: Worker refuses a new pod with
   # ClaimHeldByAnotherPod while the pod holding the claim runs, and the
-  # sidecar is ready only once it holds every claim. A rollout that keeps
+  # new pod's sidecar is not ready meanwhile. A rollout that keeps
   # the old pod until the new one is ready would wait forever, so the old
   # pod stops first; its sidecar releases the claims on SIGTERM and the new
   # pod takes them over.
@@ -56,7 +56,9 @@ spec:
               port: vrf-health
             initialDelaySeconds: 15
             periodSeconds: 20
-          # Ready once every VPC's Worker claim is Ready.
+          # Ready, and from then on, once each VPC's Worker claim is
+          # configured or refused, or after 30 s: one VPC's claim must not
+          # take the proxy from the others.
           readinessProbe:
             httpGet:
               path: /readyz
