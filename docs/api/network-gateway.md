@@ -13,6 +13,7 @@ Generated from `api/network/v1alpha1`. Edit the API comments or `.crd-ref-docs.y
 Package v1alpha1 contains API Schema definitions for the galactic.datumapis.com/v1alpha1 API group.
 
 ### Resource Types
+- [EgressExitRule](#egressexitrule)
 - [EgressShard](#egressshard)
 - [NetworkEgressPolicy](#networkegresspolicy)
 - [NetworkGateway](#networkgateway)
@@ -95,6 +96,164 @@ _Appears in:_
 | `Healthy` | BackendHealthHealthy: the last HealthyThreshold probes succeeded.<br /> |
 | `Unhealthy` | BackendHealthUnhealthy: the last UnhealthyThreshold probes failed. Only<br />this state filters a backend with FailOpen; FailClosed also filters<br />Unknown, missing and expired decisions.<br /> |
 | `Unknown` | BackendHealthUnknown: too few probes have completed to decide, or the<br />probe cannot run on the backend's node.<br /> |
+
+
+#### EgressExitIPv6Base
+
+_Underlying type:_ _string_
+
+EgressExitIPv6Base is a masked IPv6 /96 whose low 32 bits are filled with an
+IPv4 address to form an exit address.
+
+_Validation:_
+- MaxLength: 43
+
+_Appears in:_
+- [EgressExitRuleSpec](#egressexitrulespec)
+
+
+
+#### EgressExitRule
+
+
+
+EgressExitRule gives one workload dedicated IPv4 and IPv6 exit addresses on
+the NAT shards, so its internet traffic leaves from addresses reserved for
+its tenant instead of a shard's shared address. An operator writes it. It
+names the workload by VPC and attachment, so the addresses stay the same
+when the workload is replaced.
+
+
+
+
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `apiVersion` _string_ | `galactic.datumapis.com/v1alpha1` | | |
+| `kind` _string_ | `EgressExitRule` | | |
+| `kind` _string_ | Kind is a string value representing the REST resource this object represents.<br />Servers may infer this from the endpoint the client submits requests to.<br />Cannot be updated.<br />In CamelCase.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds |  |  |
+| `apiVersion` _string_ | APIVersion defines the versioned schema of this representation of an object.<br />Servers should convert recognized schemas to the latest internal value, and<br />may reject unrecognized values.<br />More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources |  |  |
+| `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
+| `spec` _[EgressExitRuleSpec](#egressexitrulespec)_ |  |  |  |
+| `status` _[EgressExitRuleStatus](#egressexitrulestatus)_ |  |  |  |
+
+
+#### EgressExitRuleResolved
+
+
+
+EgressExitRuleResolved is the workload's current VPC and private block, as
+the control plane resolved them from its attachment.
+
+
+
+_Appears in:_
+- [EgressExitRuleStatus](#egressexitrulestatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `vpc` _string_ | VPC is the workload's VPC. |  |  |
+| `block` _string_ | Block is the workload's private IPv6 block. It changes when the<br />workload is replaced; the rule's exit addresses do not. |  | MaxLength: 43 <br /> |
+
+
+#### EgressExitRuleShardStatus
+
+
+
+EgressExitRuleShardStatus is one shard's view of a rule.
+
+
+
+_Appears in:_
+- [EgressExitRuleStatus](#egressexitrulestatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name is the EgressShard's name. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
+| `applied` _boolean_ | Applied reports whether the shard has programmed the rule. |  |  |
+| `observedGeneration` _integer_ | ObservedGeneration is the rule generation the shard last programmed. |  |  |
+| `ipv4Entries` _integer_ | IPv4Entries is the number of IPv4 prefixes the shard holds for the<br />rule. |  | Minimum: 0 <br /> |
+| `ipv6Entries` _integer_ | IPv6Entries is the number of IPv6 prefixes the shard holds for the<br />rule. |  | Minimum: 0 <br /> |
+| `suspendedEntries` _integer_ | SuspendedEntries is the number of suspended prefixes the shard holds<br />for the rule. |  | Minimum: 0 <br /> |
+
+
+#### EgressExitRuleSpec
+
+
+
+EgressExitRuleSpec is the desired set of dedicated exit addresses for one
+workload. An operator writes every field. The IPv4 and IPv6 prefixes are an allow-list: an exit address the
+workload chooses must fall inside one of them.
+
+
+
+_Appears in:_
+- [EgressExitRule](#egressexitrule)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `workloadRef` _[EgressExitWorkloadRef](#egressexitworkloadref)_ | WorkloadRef is the workload the rule applies to. An operator writes it. It cannot change; a<br />rule for another workload is a new rule. |  |  |
+| `tenantRef` _[EgressExitTenantRef](#egressexittenantref)_ | TenantRef is the tenant that holds the rule's exit addresses. |  |  |
+| `ipv6Bases` _[EgressExitIPv6Base](#egressexitipv6base) array_ | IPv6Bases are the /96 prefixes under which IPv6 exit addresses are<br />built: the workload's 32 selecting bits fill the low bits. Each must<br />overlap an entry of IPv6Prefixes. |  | MaxItems: 16 <br />MaxLength: 43 <br /> |
+| `shardSelector` _[LabelSelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#labelselector-v1-meta)_ | ShardSelector selects the EgressShards that apply the rule. It must<br />name at least one label or expression, so a rule never reaches every<br />shard by omission. |  |  |
+
+
+#### EgressExitRuleStatus
+
+
+
+EgressExitRuleStatus reports what the control plane resolved and what each
+shard applied. The control plane and the shards write it; an operator does
+not.
+
+
+
+_Appears in:_
+- [EgressExitRule](#egressexitrule)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `observedGeneration` _integer_ | ObservedGeneration is the generation the rest of the status describes. |  |  |
+| `resolved` _[EgressExitRuleResolved](#egressexitruleresolved)_ | Resolved is the workload's current VPC and block. |  |  |
+| `shards` _[EgressExitRuleShardStatus](#egressexitruleshardstatus) array_ | Shards reports each selected shard's state for the rule. |  | MaxItems: 256 <br /> |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#condition-v1-meta) array_ | Conditions holds Applied, Conflicting, SourceCheckEnforced and<br />PlacementPinned. |  |  |
+
+
+#### EgressExitTenantRef
+
+
+
+EgressExitTenantRef names the tenant that holds a rule's exit addresses, so
+an operator can tell which tenant held an address at a given time.
+
+
+
+_Appears in:_
+- [EgressExitRuleSpec](#egressexitrulespec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `name` _string_ | Name is the tenant's identifier. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
+
+
+#### EgressExitWorkloadRef
+
+
+
+EgressExitWorkloadRef names the workload a rule applies to by its VPC and
+attachment, never by its private block, so replacing the workload keeps its
+exit addresses. Like NetworkEgressPolicy's references, both are opaque
+identifiers from the VPC API.
+
+
+
+_Appears in:_
+- [EgressExitRuleSpec](#egressexitrulespec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `vpcRef` _string_ | VPCRef is the opaque identifier of the workload's VPC. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
+| `vpcAttachmentRef` _string_ | VPCAttachmentRef is the opaque identifier of the workload's<br />VPCAttachment. |  | MaxLength: 253 <br />MinLength: 1 <br /> |
 
 
 #### EgressShard

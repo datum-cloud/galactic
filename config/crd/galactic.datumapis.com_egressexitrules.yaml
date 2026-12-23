@@ -1,0 +1,389 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: egressexitrules.galactic.datumapis.com
+spec:
+  group: galactic.datumapis.com
+  names:
+    categories:
+    - galactic
+    kind: EgressExitRule
+    listKind: EgressExitRuleList
+    plural: egressexitrules
+    shortNames:
+    - exitrule
+    singular: egressexitrule
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.workloadRef.vpcRef
+      name: VPC
+      type: string
+    - jsonPath: .spec.workloadRef.vpcAttachmentRef
+      name: ATTACHMENT
+      type: string
+    - jsonPath: .spec.tenantRef.name
+      name: TENANT
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Applied")].status
+      name: APPLIED
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: AGE
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          EgressExitRule gives one workload dedicated IPv4 and IPv6 exit addresses on
+          the NAT shards, so its internet traffic leaves from addresses reserved for
+          its tenant instead of a shard's shared address. An operator writes it. It
+          names the workload by VPC and attachment, so the addresses stay the same
+          when the workload is replaced.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              EgressExitRuleSpec is the desired set of dedicated exit addresses for one
+              workload. An operator writes every field. The IPv4 and IPv6 prefixes are an allow-list: an exit address the
+              workload chooses must fall inside one of them.
+            properties:
+              ipv4Prefixes:
+                description: |-
+                  IPv4Prefixes is the IPv4 allow-list, each entry a whole subnet or a
+                  single /32 host. The workload exits from an address inside one of them.
+                items:
+                  description: |-
+                    EgressExitIPv4Prefix is a masked IPv4 CIDR: a whole subnet, or a single host
+                    written as /32.
+                  maxLength: 18
+                  type: string
+                  x-kubernetes-validations:
+                  - message: must be a masked IPv4 CIDR
+                    rule: isCIDR(self) && cidr(self).ip().family() == 4 && cidr(self)
+                      == cidr(self).masked()
+                maxItems: 4096
+                type: array
+                x-kubernetes-list-type: set
+              ipv6Bases:
+                description: |-
+                  IPv6Bases are the /96 prefixes under which IPv6 exit addresses are
+                  built: the workload's 32 selecting bits fill the low bits. Each must
+                  overlap an entry of IPv6Prefixes.
+                items:
+                  description: |-
+                    EgressExitIPv6Base is a masked IPv6 /96 whose low 32 bits are filled with an
+                    IPv4 address to form an exit address.
+                  maxLength: 43
+                  type: string
+                  x-kubernetes-validations:
+                  - message: must be a masked IPv6 /96
+                    rule: isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self).prefixLength()
+                      == 96 && cidr(self) == cidr(self).masked()
+                maxItems: 16
+                type: array
+                x-kubernetes-list-type: set
+              ipv6Prefixes:
+                description: |-
+                  IPv6Prefixes is the IPv6 allow-list, each entry a whole subnet or a
+                  single /128 host. The workload exits from an address inside one of them.
+                items:
+                  description: |-
+                    EgressExitIPv6Prefix is a masked IPv6 CIDR: a whole subnet, or a single host
+                    written as /128.
+                  maxLength: 43
+                  type: string
+                  x-kubernetes-validations:
+                  - message: must be a masked IPv6 CIDR
+                    rule: isCIDR(self) && cidr(self).ip().family() == 6 && cidr(self)
+                      == cidr(self).masked()
+                maxItems: 4096
+                type: array
+                x-kubernetes-list-type: set
+              shardSelector:
+                description: |-
+                  ShardSelector selects the EgressShards that apply the rule. It must
+                  name at least one label or expression, so a rule never reaches every
+                  shard by omission.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
+                x-kubernetes-validations:
+                - message: shardSelector must not be empty
+                  rule: (has(self.matchLabels) && size(self.matchLabels) > 0) || (has(self.matchExpressions)
+                    && size(self.matchExpressions) > 0)
+              suspendedPrefixes:
+                description: |-
+                  SuspendedPrefixes are prefixes an operator has cut off in response to
+                  abuse. Each lies inside an allow-list entry; the rest of the allow-list
+                  keeps working.
+                items:
+                  description: |-
+                    EgressExitSuspendedPrefix is a masked CIDR of either family that an
+                    operator has cut off.
+                  maxLength: 43
+                  type: string
+                  x-kubernetes-validations:
+                  - message: must be a masked CIDR
+                    rule: isCIDR(self) && cidr(self) == cidr(self).masked()
+                maxItems: 32
+                type: array
+                x-kubernetes-list-type: set
+              tenantRef:
+                description: TenantRef is the tenant that holds the rule's exit addresses.
+                properties:
+                  name:
+                    description: Name is the tenant's identifier.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+              workloadRef:
+                description: |-
+                  WorkloadRef is the workload the rule applies to. An operator writes it. It cannot change; a
+                  rule for another workload is a new rule.
+                properties:
+                  vpcAttachmentRef:
+                    description: |-
+                      VPCAttachmentRef is the opaque identifier of the workload's
+                      VPCAttachment.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  vpcRef:
+                    description: VPCRef is the opaque identifier of the workload's
+                      VPC.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - vpcAttachmentRef
+                - vpcRef
+                type: object
+                x-kubernetes-validations:
+                - message: workloadRef is immutable
+                  rule: self == oldSelf
+            required:
+            - shardSelector
+            - tenantRef
+            - workloadRef
+            type: object
+            x-kubernetes-validations:
+            - message: at least one of ipv4Prefixes and ipv6Prefixes must be set
+              rule: (has(self.ipv4Prefixes) && size(self.ipv4Prefixes) > 0) || (has(self.ipv6Prefixes)
+                && size(self.ipv6Prefixes) > 0)
+            - message: every ipv6Bases entry must overlap an ipv6Prefixes entry
+              rule: '!has(self.ipv6Bases) || self.ipv6Bases.all(b, has(self.ipv6Prefixes)
+                && self.ipv6Prefixes.exists(p, cidr(p).containsCIDR(b) || cidr(b).containsCIDR(p)))'
+            - message: every suspendedPrefixes entry must lie inside an ipv4Prefixes
+                or ipv6Prefixes entry
+              rule: '!has(self.suspendedPrefixes) || self.suspendedPrefixes.all(s,
+                cidr(s).ip().family() == 4 ? (has(self.ipv4Prefixes) && self.ipv4Prefixes.exists(p,
+                cidr(p).containsCIDR(s))) : (has(self.ipv6Prefixes) && self.ipv6Prefixes.exists(p,
+                cidr(p).containsCIDR(s))))'
+          status:
+            description: |-
+              EgressExitRuleStatus reports what the control plane resolved and what each
+              shard applied. The control plane and the shards write it; an operator does
+              not.
+            properties:
+              conditions:
+                description: |-
+                  Conditions holds Applied, Conflicting, SourceCheckEnforced and
+                  PlacementPinned.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              observedGeneration:
+                description: ObservedGeneration is the generation the rest of the
+                  status describes.
+                format: int64
+                type: integer
+              resolved:
+                description: Resolved is the workload's current VPC and block.
+                properties:
+                  block:
+                    description: |-
+                      Block is the workload's private IPv6 block. It changes when the
+                      workload is replaced; the rule's exit addresses do not.
+                    maxLength: 43
+                    type: string
+                  vpc:
+                    description: VPC is the workload's VPC.
+                    type: string
+                type: object
+              shards:
+                description: Shards reports each selected shard's state for the rule.
+                items:
+                  description: EgressExitRuleShardStatus is one shard's view of a
+                    rule.
+                  properties:
+                    applied:
+                      description: Applied reports whether the shard has programmed
+                        the rule.
+                      type: boolean
+                    ipv4Entries:
+                      description: |-
+                        IPv4Entries is the number of IPv4 prefixes the shard holds for the
+                        rule.
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    ipv6Entries:
+                      description: |-
+                        IPv6Entries is the number of IPv6 prefixes the shard holds for the
+                        rule.
+                      format: int32
+                      minimum: 0
+                      type: integer
+                    name:
+                      description: Name is the EgressShard's name.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    observedGeneration:
+                      description: ObservedGeneration is the rule generation the shard
+                        last programmed.
+                      format: int64
+                      type: integer
+                    suspendedEntries:
+                      description: |-
+                        SuspendedEntries is the number of suspended prefixes the shard holds
+                        for the rule.
+                      format: int32
+                      minimum: 0
+                      type: integer
+                  required:
+                  - applied
+                  - name
+                  type: object
+                maxItems: 256
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
