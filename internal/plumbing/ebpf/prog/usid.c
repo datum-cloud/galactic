@@ -2496,6 +2496,101 @@ struct {
 } src_filter_denied SEC(".maps");
 
 // ---------------------------------------------------------------------
+// Tenant source-block check, in usid_egress. A tenant interface may send only
+// from the block its attachment owns. This is independent of the outer-source
+// filter above: that one checks the fabric source of an SRv6 packet, this one
+// checks the workload's own IPv6 source where the workload's traffic enters the
+// datapath. Every map here is new, so an upgrade never recreates an existing pin.
+// ---------------------------------------------------------------------
+
+// enum tenant_src_mode is tenant_src_config.mode. Any value other than
+// TENANT_SRC_MODE_ENFORCE counts but never drops.
+enum tenant_src_mode {
+	TENANT_SRC_MODE_OFF = 0,
+	TENANT_SRC_MODE_AUDIT = 1,
+	TENANT_SRC_MODE_ENFORCE = 2,
+};
+
+// struct tenant_src_config is tenant_src_config_table's single value.
+// generation is written by the control plane and never read here.
+struct tenant_src_config {
+	__u32 mode;
+	__u32 generation;
+};
+
+// enum tenant_src_stat indexes tenant_src_stats. Every IPv6 packet checked
+// counts once in TENANT_SRC_STAT_CHECKED and once in exactly one of ALLOWED,
+// DENY_BLOCK, EXEMPT_LOCAL and BYPASS_UNPOPULATED. DROPPED also counts the
+// DENY_BLOCK packets enforce mode dropped, so audit mode leaves it at zero.
+enum tenant_src_stat {
+	TENANT_SRC_STAT_CHECKED = 0,
+	TENANT_SRC_STAT_ALLOWED = 1,
+	TENANT_SRC_STAT_DENY_BLOCK = 2,
+	TENANT_SRC_STAT_DROPPED = 3,
+	TENANT_SRC_STAT_BYPASS_UNPOPULATED = 4,
+	TENANT_SRC_STAT_EXEMPT_LOCAL = 5,
+	__TENANT_SRC_STAT_SLOTS = 8,
+};
+
+// struct tenant_block_value is the block one attachment owns: addr's first
+// prefixlen bits. A prefixlen of zero or above 128 is not a block and reads as
+// no row.
+struct tenant_block_value {
+	__u8 addr[16];
+	__u32 prefixlen;
+	__u32 pad;
+};
+
+// struct tenant_src_denied_key keys tenant_src_denied: the denied source and
+// the attachment's host-side interface it came from.
+struct tenant_src_denied_key {
+	__u32 ifindex;
+	__u8 src[16];
+};
+
+// struct tenant_src_denied_value records one denied source. last_reason is the
+// enum tenant_src_stat deny slot of the most recent denial.
+struct tenant_src_denied_value {
+	__u64 count;
+	__u64 last_ns;
+	__u32 last_reason;
+	__u32 pad;
+};
+
+// tenant_block_table: the block each attachment owns, keyed by the
+// attachment's host-side ifindex. A missing row passes the attachment's traffic,
+// counted as a bypass, so the order a node's rows are written in cannot drop
+// traffic.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u32);
+	__type(value, struct tenant_block_value);
+} tenant_block_table SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct tenant_src_config);
+} tenant_src_config_table SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, __TENANT_SRC_STAT_SLOTS);
+	__type(key, __u32);
+	__type(value, __u64);
+} tenant_src_stats SEC(".maps");
+
+// tenant_src_denied: a bounded, least-recently-used record of denied sources.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 1024);
+	__type(key, struct tenant_src_denied_key);
+	__type(value, struct tenant_src_denied_value);
+} tenant_src_denied SEC(".maps");
+
+// ---------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------
 
@@ -3630,6 +3725,115 @@ USID_NOINLINE int src_filter_drops(struct __sk_buff *skb)
 	if ((void *) (ip6 + 1) > data_end)
 		return cfg->mode == SRC_FILTER_MODE_ENFORCE;
 	return !src_filter_allows(cfg, ip6->saddr, skb->ifindex) && cfg->mode == SRC_FILTER_MODE_ENFORCE;
+}
+
+static USID_ALWAYS_INLINE void count_tenant_src(__u32 stat)
+{
+	__u64 *count = bpf_map_lookup_elem(&tenant_src_stats, &stat);
+
+	if (count)
+		__sync_fetch_and_add(count, 1);
+}
+
+static USID_ALWAYS_INLINE void record_tenant_src_denial(const __u8 *src, __u32 ifindex)
+{
+	struct tenant_src_denied_key key = { .ifindex = ifindex };
+	__u64 now = bpf_ktime_get_ns();
+
+	__builtin_memcpy(key.src, src, sizeof(key.src));
+
+	struct tenant_src_denied_value *seen = bpf_map_lookup_elem(&tenant_src_denied, &key);
+
+	if (seen) {
+		__sync_fetch_and_add(&seen->count, 1);
+		seen->last_ns = now;
+		seen->last_reason = TENANT_SRC_STAT_DENY_BLOCK;
+		return;
+	}
+
+	struct tenant_src_denied_value fresh = {
+		.count = 1,
+		.last_ns = now,
+		.last_reason = TENANT_SRC_STAT_DENY_BLOCK,
+	};
+
+	bpf_map_update_elem(&tenant_src_denied, &key, &fresh, BPF_NOEXIST);
+}
+
+// tenant_src_in_block reports whether src's first blk->prefixlen bits equal
+// blk->addr's.
+static USID_ALWAYS_INLINE int tenant_src_in_block(const __u8 *src, const struct tenant_block_value *blk)
+{
+#pragma unroll
+	for (int i = 0; i < 16; i++) {
+		int bits = (int) blk->prefixlen - i * 8;
+		__u8 mask;
+
+		if (bits <= 0)
+			return 1;
+		mask = bits >= 8 ? 0xff : (__u8) (0xff << (8 - bits));
+		if ((src[i] & mask) != (blk->addr[i] & mask))
+			return 0;
+	}
+	return 1;
+}
+
+// tenant_src_drops decides whether a workload's IPv6 packet, arriving on the
+// attachment at skb->ifindex, must be dropped for a source outside the
+// attachment's block, counting the decision. Neighbor discovery and duplicate
+// address detection use link-local and unspecified sources and are never
+// dropped. An attachment with no block row is delivered, counted as a bypass.
+// Other protocols are not examined.
+USID_NOINLINE int tenant_src_drops(struct __sk_buff *skb)
+{
+	__u32 zero = 0;
+	struct tenant_src_config *cfg = bpf_map_lookup_elem(&tenant_src_config_table, &zero);
+
+	if (!cfg || cfg->mode == TENANT_SRC_MODE_OFF)
+		return 0;
+
+	void *data = (void *) (long) skb->data;
+	void *data_end = (void *) (long) skb->data_end;
+	struct usid_ethhdr *eth = data;
+	struct usid_ip6hdr *ip6 = (void *) (eth + 1);
+
+	if ((void *) (ip6 + 1) > data_end || eth->h_proto != __builtin_bswap16(USID_ETH_P_IPV6))
+		return 0;
+
+	__u32 ifindex = skb->ifindex;
+	const __u8 *src = ip6->saddr;
+
+	count_tenant_src(TENANT_SRC_STAT_CHECKED);
+
+	__u8 any = 0;
+
+#pragma unroll
+	for (int i = 0; i < 16; i++)
+		any |= src[i];
+
+	if (!any || (src[0] == 0xfe && (src[1] & 0xc0) == 0x80)) {
+		count_tenant_src(TENANT_SRC_STAT_EXEMPT_LOCAL);
+		return 0;
+	}
+
+	struct tenant_block_value *blk = bpf_map_lookup_elem(&tenant_block_table, &ifindex);
+
+	if (!blk || blk->prefixlen == 0 || blk->prefixlen > 128) {
+		count_tenant_src(TENANT_SRC_STAT_BYPASS_UNPOPULATED);
+		return 0;
+	}
+
+	if (tenant_src_in_block(src, blk)) {
+		count_tenant_src(TENANT_SRC_STAT_ALLOWED);
+		return 0;
+	}
+
+	count_tenant_src(TENANT_SRC_STAT_DENY_BLOCK);
+	record_tenant_src_denial(src, ifindex);
+	if (cfg->mode != TENANT_SRC_MODE_ENFORCE)
+		return 0;
+	count_tenant_src(TENANT_SRC_STAT_DROPPED);
+	return 1;
 }
 
 // read_be64 composes an 8-byte big-endian buffer into a host-native u64 byte by
@@ -7932,6 +8136,11 @@ int usid_egress(struct __sk_buff *skb)
 	// An edge host link sends only from its own address and its open gates,
 	// checked before any rewrite touches the source.
 	if (!edge_gate_skb(skb, ifindex, 0, EDGE_GATE_STAT_EGRESS_CLOSED))
+		return TC_ACT_SHOT;
+
+	// A workload sends only from the block its attachment owns, checked before
+	// any rewrite touches the source.
+	if (tenant_src_drops(skb))
 		return TC_ACT_SHOT;
 	__u64 vrf_key = (iv->block << 12) | iv->argument;
 	struct vrf_value *vrf = bpf_map_lookup_elem(&vrf_table, &vrf_key);
