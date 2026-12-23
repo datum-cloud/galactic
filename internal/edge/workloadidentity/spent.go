@@ -14,6 +14,9 @@ import (
 // NewSpentTokenIDs is given no limit.
 const DefaultMaxSpentTokenIDs = 100_000
 
+// ErrReused is Spend's refusal of an ID it has recorded.
+var ErrReused error = errReused
+
 // SpentTokenIDs records the IDs of admitted tokens, so that a token is
 // accepted once at a time. An ID is kept until its token's deadline plus
 // Leeway, the last moment Verify would accept the token, or until the caller
@@ -44,7 +47,8 @@ func NewSpentTokenIDs(limit int) *SpentTokenIDs {
 }
 
 // Spend records the token ID of an accepted token whose deadline is deadline.
-// It refuses an ID recorded for the same issuer until that record lapses. It
+// It refuses an ID recorded for the same issuer until that record lapses, with
+// ErrReused. It
 // first drops the IDs that have lapsed, and refuses the ID if the record is
 // still full.
 func (s *SpentTokenIDs) Spend(issuer, id string, deadline, now time.Time) error {

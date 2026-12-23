@@ -31,6 +31,10 @@ const (
 	// connectip.ErrReleasePending: the connector reconnected before its
 	// previous authorization was released. It is routine, not a failure.
 	admitReleasePending = "release_pending"
+	// admitLimited and admitTokenInUse are the Authorizer's
+	// connectip.ErrLimited and connectip.ErrTokenInUse. Neither is a failure.
+	admitLimited    = "limited"
+	admitTokenInUse = "token_in_use"
 	// admitInvalidGrant is a grant that fails validation.
 	admitInvalidGrant = "invalid_grant"
 	// admitNoLease is an instance that holds no lease.

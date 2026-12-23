@@ -550,6 +550,10 @@ func (a *Adapter) admit(ctx context.Context, credential, vpc string) (_ connecti
 		return nil, admitForbidden, err
 	case errors.Is(err, connectip.ErrReleasePending):
 		return nil, admitReleasePending, err
+	case errors.Is(err, connectip.ErrLimited):
+		return nil, admitLimited, err
+	case errors.Is(err, connectip.ErrTokenInUse):
+		return nil, admitTokenInUse, err
 	case err != nil:
 		return nil, admitAuthorizerFailed, err
 	}
@@ -759,6 +763,10 @@ func (a *Adapter) withCause(outcome string, err error) error {
 		return connectip.WithCause(err, "access not granted", 0)
 	case admitReleasePending:
 		return connectip.WithCause(err, "previous session still being released", retrySoon)
+	case admitLimited:
+		return connectip.WithCause(err, "session limit reached", retrySoon)
+	case admitTokenInUse:
+		return connectip.WithCause(err, "another session holds the token", retrySoon)
 	case admitAuthorizerFailed:
 		return connectip.WithCause(err, "authority unavailable", retrySoon)
 	case admitInvalidGrant:
