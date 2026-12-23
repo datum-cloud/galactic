@@ -538,6 +538,10 @@ type ebpfDatapathState struct {
 	// trafficPolicy owns the node's traffic policy mode and NAT locators. Nil
 	// when the datapath is a test fake.
 	trafficPolicy *trafficPolicyState
+
+	// tenantSrc keeps the tenant source-block check's maps in step with this
+	// node's attachments. Nil when the check is not running.
+	tenantSrc *tenantSrcRunner
 }
 
 // startEBPFDatapath loads and attaches the eBPF datapath and returns the state
@@ -1160,10 +1164,20 @@ func NewMetrics() *metrics.Metrics {
 //  9. Keeps the SRv6 ingress source filter's allow-list in step with this
 //     node's routes when it is enabled, reporting on its own
 //     srcFilterHealthServiceName health service.
+//  10. Writes each attachment's owned IPv6 block into the tenant source-block
+//     check and sets its mode, on every attachment interface or
+//     BGPAdvertisement change (see tenantsrc.go).
 func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 	slog.Info("Starting CNI installer run daemon", "grpcHealthPort", grpcHealthPort, "metricsPort", metricsPort)
 
 	m := NewMetrics()
+
+	// Read before the datapath loads, so an unknown mode stops the daemon
+	// here and not after the node has started forwarding.
+	tenantSrcSettings, err := loadTenantSrcSettings()
+	if err != nil {
+		return err
+	}
 
 	ebpfState, datapath, err := startEBPFDatapath(ctx, m)
 	if err != nil {
@@ -1184,6 +1198,10 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 
 	// Legacy ingress sidecars can still run on a node using Worker.
 	go runSidecarReturn(ctx, ebpfState)
+
+	// Write each attachment's owned block into the tenant source-block check,
+	// and keep it in step as attachments change.
+	startTenantSrc(ctx, &ebpfState, tenantSrcSettings, m)
 
 	// Rebuild the attachment rows only CNI ADD otherwise writes, which a map
 	// recreated by this load has lost. Off this goroutine and retried while a
@@ -1331,6 +1349,9 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 			ebpfState.mssClamp.reconcile()
 
 		case <-ebpfGCSweepTicker.C:
+			// Restores the check's rows and mode if a map was recreated empty,
+			// which no event reports.
+			ebpfState.tenantSrc.kick()
 			if ebpfState.objs != nil {
 				if removed, err := attach.SweepAttachmentIdentities(ebpfState.objs.AttachmentIdentityTable); err != nil {
 					slog.Error("GC: failed to sweep attachment identity map", "err", err)

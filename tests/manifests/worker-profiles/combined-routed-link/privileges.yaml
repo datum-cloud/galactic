@@ -40,6 +40,7 @@ roles:
     - galactic.datumapis.com/bgpadvertisements:list
     - galactic.datumapis.com/bgpadvertisements:patch
     - galactic.datumapis.com/bgpadvertisements:update
+    - galactic.datumapis.com/bgpadvertisements:watch
     - galactic.datumapis.com/bgprouters:get
     - galactic.datumapis.com/bgprouters:list
     - galactic.datumapis.com/bgpvrfinstances:create

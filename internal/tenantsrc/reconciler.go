@@ -1,0 +1,280 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package tenantsrc
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strings"
+	"sync"
+
+	"go.datum.net/galactic/internal/plumbing/ebpf/tenantsrcmap"
+)
+
+// Reason says why an attachment is not eligible for the check, and so for a
+// dedicated-egress rule. The values are metric label values.
+type Reason string
+
+const (
+	// ReasonSelfManagedAddresses means the guest manages its own addresses, so
+	// no block was allocated to it.
+	ReasonSelfManagedAddresses Reason = "self_managed_addresses"
+	// ReasonNoIPv6Block means the attachment has no IPv6 block, as an
+	// IPv4-only attachment has none.
+	ReasonNoIPv6Block Reason = "no_ipv6_block"
+	// ReasonMultipleIPv6Blocks means the attachment advertises more than one
+	// IPv6 block, and the check holds one prefix per attachment.
+	ReasonMultipleIPv6Blocks Reason = "multiple_ipv6_blocks"
+	// ReasonNotAttached means no attachment of that name is on this node.
+	ReasonNotAttached Reason = "not_attached"
+)
+
+// Reasons lists every Reason, in a stable order.
+var Reasons = []Reason{
+	ReasonSelfManagedAddresses, ReasonNoIPv6Block, ReasonMultipleIPv6Blocks, ReasonNotAttached,
+}
+
+// Attachment is one workload attachment on this node, as the source reports it.
+type Attachment struct {
+	// VPC and VPCAttachment are the base62 identifiers a rule names the
+	// workload by. They stay the same when the workload is replaced.
+	VPC           string
+	VPCAttachment string
+	// HostIfindex is the host-side interface the datapath keys its row by.
+	HostIfindex uint32
+	// IPv6Blocks are the IPv6 blocks allocated to the attachment.
+	IPv6Blocks []netip.Prefix
+	// SelfManaged is set when the guest manages its own addresses.
+	SelfManaged bool
+}
+
+// Source lists the attachments on this node. A failed listing returns an
+// error and leaves the table as it was.
+type Source interface {
+	Attachments(ctx context.Context) ([]Attachment, error)
+}
+
+// RuleHolder says whether an attachment holds a dedicated-egress rule. Such an
+// attachment is checked in enforce mode whatever the global mode.
+type RuleHolder interface {
+	HoldsRule(vpc, vpcAttachment string) bool
+}
+
+// NoRules is the RuleHolder for a node where no attachment holds a rule.
+type NoRules struct{}
+
+// HoldsRule reports false.
+func (NoRules) HoldsRule(string, string) bool { return false }
+
+// Publisher tells the rest of the system which attachments the check covers,
+// so whoever programs a dedicated-egress rule can refuse one for an attachment
+// the check cannot cover. It is called after every successful pass with every
+// attachment the pass saw and must be idempotent.
+type Publisher interface {
+	Publish(ctx context.Context, statuses []AttachmentStatus) error
+}
+
+// Table is the check's maps. *tenantsrcmap.Filter satisfies it.
+type Table interface {
+	SyncBlocks(desired map[uint32]tenantsrcmap.Block) (tenantsrcmap.SyncResult, error)
+	Config() (tenantsrcmap.Config, error)
+	SetConfig(tenantsrcmap.Config) error
+}
+
+// Eligibility is whether the check covers an attachment.
+type Eligibility struct {
+	Eligible bool
+	// Reason is set when Eligible is false.
+	Reason Reason
+}
+
+// AttachmentStatus is one attachment as the last pass saw it.
+type AttachmentStatus struct {
+	VPC           string
+	VPCAttachment string
+	HostIfindex   uint32
+	Eligibility
+	// HoldsRule reports the RuleHolder's answer, including for an attachment
+	// that is not eligible.
+	HoldsRule bool
+	// Mode is the mode the datapath checks the attachment in: the larger of the
+	// global mode and enforce for a rule holder. It is off for an attachment
+	// with no row.
+	Mode tenantsrcmap.Mode
+}
+
+// Snapshot is the state after the last successful pass.
+type Snapshot struct {
+	// Mode is the global mode this reconciler sets.
+	Mode tenantsrcmap.Mode
+	// Entries is how many rows the table holds for attachments.
+	Entries int
+	// Attachments is every attachment the pass saw, sorted by VPC then
+	// attachment.
+	Attachments []AttachmentStatus
+}
+
+// Result is what one pass changed.
+type Result struct {
+	Rows        tenantsrcmap.SyncResult
+	ModeSet     bool
+	Attachments int
+}
+
+// Options configure a Reconciler.
+type Options struct {
+	Settings Settings
+	Table    Table
+	Source   Source
+	// Rules defaults to NoRules.
+	Rules RuleHolder
+	// Publisher is optional.
+	Publisher Publisher
+}
+
+// Reconciler keeps the check's table in step with the attachments on a node.
+// Reconcile is safe to call from several goroutines, and Eligibility and
+// Snapshot from any.
+type Reconciler struct {
+	opts Options
+
+	passMu sync.Mutex
+
+	mu   sync.RWMutex
+	snap Snapshot
+	byID map[attachmentID]AttachmentStatus
+}
+
+type attachmentID struct{ vpc, attachment string }
+
+// New returns a Reconciler. Table and Source are required.
+func New(opts Options) (*Reconciler, error) {
+	if opts.Table == nil || opts.Source == nil {
+		return nil, errors.New("tenantsrc: a table and an attachment source are required")
+	}
+	if opts.Rules == nil {
+		opts.Rules = NoRules{}
+	}
+	if !opts.Settings.Mode.Valid() {
+		return nil, fmt.Errorf("tenantsrc: invalid mode %s", opts.Settings.Mode)
+	}
+	return &Reconciler{opts: opts, snap: Snapshot{Mode: opts.Settings.Mode}}, nil
+}
+
+func eligibility(a Attachment) (netip.Prefix, Eligibility) {
+	switch {
+	case len(a.IPv6Blocks) > 1:
+		return netip.Prefix{}, Eligibility{Reason: ReasonMultipleIPv6Blocks}
+	case len(a.IPv6Blocks) == 1:
+		return a.IPv6Blocks[0], Eligibility{Eligible: true}
+	case a.SelfManaged:
+		return netip.Prefix{}, Eligibility{Reason: ReasonSelfManagedAddresses}
+	default:
+		return netip.Prefix{}, Eligibility{Reason: ReasonNoIPv6Block}
+	}
+}
+
+// Reconcile runs one pass: it sets the mode if the table's differs, lists the
+// attachments, and makes the table hold exactly one row per eligible
+// attachment. A row is written before any stale one is removed, so an
+// attachment whose block changed is never without a row. A pass that fails
+// before the table is written leaves the previous Snapshot. One whose only
+// failure is publishing eligibility keeps its rows and new Snapshot and returns
+// the error so the caller retries.
+func (r *Reconciler) Reconcile(ctx context.Context) (Result, error) {
+	r.passMu.Lock()
+	defer r.passMu.Unlock()
+
+	var res Result
+	cfg, err := r.opts.Table.Config()
+	if err != nil {
+		return res, err
+	}
+	if cfg.Mode != r.opts.Settings.Mode {
+		next := tenantsrcmap.Config{Mode: r.opts.Settings.Mode, Generation: cfg.Generation + 1}
+		if err := r.opts.Table.SetConfig(next); err != nil {
+			return res, err
+		}
+		res.ModeSet = true
+	}
+
+	attachments, err := r.opts.Source.Attachments(ctx)
+	if err != nil {
+		return res, fmt.Errorf("list attachments: %w", err)
+	}
+	res.Attachments = len(attachments)
+
+	desired := make(map[uint32]tenantsrcmap.Block, len(attachments))
+	statuses := make([]AttachmentStatus, 0, len(attachments))
+	for _, a := range attachments {
+		block, elig := eligibility(a)
+		st := AttachmentStatus{
+			VPC: a.VPC, VPCAttachment: a.VPCAttachment, HostIfindex: a.HostIfindex, Eligibility: elig,
+			HoldsRule: r.opts.Rules.HoldsRule(a.VPC, a.VPCAttachment),
+			Mode:      tenantsrcmap.ModeOff,
+		}
+		if elig.Eligible && a.HostIfindex != 0 {
+			st.Mode = r.opts.Settings.Mode
+			if st.HoldsRule {
+				st.Mode = tenantsrcmap.ModeEnforce
+			}
+			desired[a.HostIfindex] = tenantsrcmap.Block{Prefix: block, Enforce: st.HoldsRule}
+		}
+		statuses = append(statuses, st)
+	}
+
+	res.Rows, err = r.opts.Table.SyncBlocks(desired)
+	if err != nil {
+		return res, err
+	}
+
+	slices.SortFunc(statuses, func(a, b AttachmentStatus) int {
+		if a.VPC != b.VPC {
+			return strings.Compare(a.VPC, b.VPC)
+		}
+		return strings.Compare(a.VPCAttachment, b.VPCAttachment)
+	})
+	byID := make(map[attachmentID]AttachmentStatus, len(statuses))
+	for _, st := range statuses {
+		byID[attachmentID{st.VPC, st.VPCAttachment}] = st
+	}
+	r.mu.Lock()
+	r.snap = Snapshot{Mode: r.opts.Settings.Mode, Entries: len(desired), Attachments: statuses}
+	r.byID = byID
+	r.mu.Unlock()
+
+	if r.opts.Publisher != nil {
+		if err := r.opts.Publisher.Publish(ctx, slices.Clone(statuses)); err != nil {
+			return res, fmt.Errorf("publish eligibility: %w", err)
+		}
+	}
+	return res, nil
+}
+
+// Eligibility reports whether the check covers the attachment, from the last
+// successful pass. An attachment that pass did not see is not eligible, so a
+// caller that asks before the first pass, or about a workload not on this node,
+// is refused rather than let through.
+func (r *Reconciler) Eligibility(vpc, vpcAttachment string) Eligibility {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if st, ok := r.byID[attachmentID{vpc, vpcAttachment}]; ok {
+		return st.Eligibility
+	}
+	return Eligibility{Reason: ReasonNotAttached}
+}
+
+// Snapshot returns the state after the last successful pass. The caller may
+// keep it.
+func (r *Reconciler) Snapshot() Snapshot {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	s := r.snap
+	s.Attachments = slices.Clone(s.Attachments)
+	return s
+}

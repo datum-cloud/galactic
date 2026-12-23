@@ -305,6 +305,32 @@ Controls the uSID datapath's SRv6 ingress source filter: a node accepts SRv6 tra
 | `galactic_cni_src_filter_disable_failing` | gauge   | 1 while `off` cannot be written to the map, so an earlier run's mode stays in force            |
 | `galactic_cni_src_filter_configured_mode` | gauge   | Mode the setting names, valid or not: 0 off, 1 audit, 2 enforce, -1 unparsable                 |
 
+## Tenant source-block check
+
+Controls the uSID datapath's check of each workload's own IPv6 source address against the block its attachment owns, so a workload cannot send from another workload's addresses. `galactic-cni run` writes every attachment's block into the datapath and keeps it current. Read only by that container, with no conflist tier. See [the check's design](architecture.md#tenant-source-block-check).
+
+| Variable                           | Values                    | Default | Effect                                                                                                                                       |
+| ---------------------------------- | ------------------------- | ------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GALACTIC_CNI_TENANT_SOURCE_CHECK` | `off`, `audit`, `enforce` | `off`   | `off` checks no ordinary attachment. `audit` counts and records a source outside the attachment's block but delivers it. `enforce` drops it. |
+
+- An unknown value stops `galactic-cni run` at startup. An unset or empty value is `off`.
+- An attachment that holds a dedicated-egress rule is always checked in `enforce` mode, whatever this says. Until the exit rule API is wired into `galactic-cni`, no attachment holds one.
+- The block is the single IPv6 prefix on the attachment's `BGPAdvertisement`. A new, changed or removed block, and a host interface that appears or goes, run one pass within a second, from a watch on advertisements and on attachment interfaces. A changed block overwrites its row, so the attachment is never without one. The GC tick also runs a pass, to restore rows a recreated map lost.
+- Only IPv6 packets from `usid_egress` are checked. An attachment the check cannot cover has no row and its traffic is delivered and counted as `bypass_unpopulated`. Those are attachments whose guest manages its own addresses (`self_managed_addresses`), IPv4-only attachments (`no_ipv6_block`) and attachments advertising more than one IPv6 block (`multiple_ipv6_blocks`).
+- Each advertisement carries `galactic.datum.net/source-check-eligible` (`true` or `false`) and, when `false`, `galactic.datum.net/source-check-ineligible-reason`. Whatever programs a dedicated-egress rule for an attachment must refuse it unless the first reads `true`.
+- Roll out with `audit` and watch `galactic_usid_tenant_src_packets_total{result="deny_block"}` before switching to `enforce`.
+
+| Metric                                            | Type    | Meaning                                                                                                            |
+| ------------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------ |
+| `galactic_usid_tenant_src_packets_total`          | counter | Decisions by `result`: `checked`, `allowed`, `deny_block`, `dropped`, `bypass_unpopulated`, `exempt_local`         |
+| `galactic_usid_tenant_src_mode`                   | gauge   | Global mode in the datapath: 0 off, 1 audit, 2 enforce                                                             |
+| `galactic_usid_tenant_src_configured_mode`        | gauge   | Mode `galactic-cni` is configured with, so a mismatch with the one above shows a failing write                     |
+| `galactic_usid_tenant_src_entries`                | gauge   | Attachments with a block row                                                                                       |
+| `galactic_usid_tenant_src_enforced_entries`       | gauge   | Rows that carry the enforce flag                                                                                   |
+| `galactic_usid_tenant_src_attachment_mode`        | gauge   | Mode applied to one attachment, by `vpc` and `vpc_attachment`: 0, 1 or 2. Attachments with no row have no series   |
+| `galactic_usid_tenant_src_ineligible_attachments` | gauge   | Attachments the check cannot cover, by `reason`: `self_managed_addresses`, `no_ipv6_block`, `multiple_ipv6_blocks` |
+| `galactic_usid_tenant_src_denied_sources`         | gauge   | Distinct denied (interface, source) pairs recorded for triage                                                      |
+
 ## `GALACTIC_CNI_EGRESS_SHARD_SIDS`
 
 Comma-separated list of the `galactic-nat` shards' `Status.ShardSID`s this

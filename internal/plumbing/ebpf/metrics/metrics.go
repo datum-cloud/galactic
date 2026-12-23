@@ -46,6 +46,14 @@ func (m *Metrics) RegisterDatapathCollector(objs *prog.UsidObjects) {
 	instmetrics.MustRegister(NewCollectorFromObjects(objs))
 }
 
+// RegisterTenantSrcStatus registers the series that report the tenant
+// source-block check's control plane: its configured mode, the mode each
+// attachment is checked in and the attachments it cannot cover. Call it once,
+// after the reconciler exists.
+func (m *Metrics) RegisterTenantSrcStatus(status TenantSrcStatus) {
+	instmetrics.MustRegister(NewTenantSrcStatusCollector(status))
+}
+
 // RegisterAttachmentCollector registers a collector reading each attachment's
 // host-link byte counters at every scrape. Call it once.
 func (m *Metrics) RegisterAttachmentCollector() {

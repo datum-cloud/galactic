@@ -349,8 +349,18 @@ before any rewrite, so it sees the workload's own source. Traffic that takes
   link-local destination. To any other destination, a global or NAT64 one
   included, it is checked like every other source.
 - Only IPv6 packets are examined.
-- Nothing populates the lookup or sets the mode and flag yet. The control plane
-  that does is a separate change.
+- `galactic-cni run` populates the lookup and sets the mode and flag. The block
+  is the single IPv6 prefix on the attachment's `BGPAdvertisement`; the mode is
+  `GALACTIC_CNI_TENANT_SOURCE_CHECK` (see
+  [the setting](environment-variables.md#tenant-source-block-check)). An
+  attachment that holds a dedicated-egress rule gets the enforce flag. A watch
+  on advertisements and on attachment interfaces runs a pass on each change.
+  A pass writes new and changed rows before it removes stale ones.
+- An attachment with no single IPv6 block has no row, so the check does not
+  cover it: a guest that manages its own addresses, an IPv4-only attachment, or
+  an advertisement with more than one IPv6 block. `galactic-cni` marks its
+  advertisement `galactic.datum.net/source-check-eligible: "false"` with a
+  reason, and a dedicated-egress rule must be refused for it.
 - All state lives in new maps, so upgrading never recreates an existing pin.
 - `tenant_src_denied` keeps the last reason of each source. The only denial
   reason is a source outside the block, so it is always `deny_block`.

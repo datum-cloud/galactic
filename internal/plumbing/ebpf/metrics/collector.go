@@ -13,6 +13,7 @@ import (
 
 	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
 	"go.datum.net/galactic/internal/plumbing/ebpf/srcfiltermap"
+	"go.datum.net/galactic/internal/plumbing/ebpf/tenantsrcmap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/uformat"
 	"go.datum.net/galactic/internal/plumbing/ebpf/usidmap"
 	"go.datum.net/galactic/internal/plumbing/intf"
@@ -64,6 +65,10 @@ type Collector struct {
 	// the packets tp_deliver refused for a host-only port are collected too.
 	hostOnlyPortDrops DropReasonsReader
 	srcFilter         SourceFilterReader
+
+	// tenantSrc is nil unless set by WithTenantSrc, in which case the tenant
+	// source-block check's decisions and state are collected too.
+	tenantSrc TenantSrcReader
 }
 
 // NewCollector builds a Collector from already-constructed tables and reader.
@@ -96,7 +101,8 @@ func NewCollectorFromObjects(objs *prog.UsidObjects) *Collector {
 		WithPMTU(objs.PmtuStats, objs.EncapMtuTable).
 		WithVRFTraffic(usidmap.NewVRFTrafficTable(usidmap.KernelCounterTable{Map: objs.VrfTrafficCounters})).
 		WithHostOnlyPorts(objs.HostOnlyPortDrops).
-		WithSourceFilter(srcfiltermap.NewFromObjects(objs))
+		WithSourceFilter(srcfiltermap.NewFromObjects(objs)).
+		WithTenantSrc(tenantsrcmap.NewFromObjects(objs))
 }
 
 // WithVRFTraffic adds vrf_traffic_counters to c, so each VRF's per-direction
@@ -278,6 +284,7 @@ func (c *Collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- srcFilterModeDesc
 	ch <- srcFilterPopulatedDesc
 	ch <- srcFilterDeniedSourcesDesc
+	describeTenantSrc(ch)
 }
 
 // Collect implements prometheus.Collector.
@@ -285,6 +292,7 @@ func (c *Collector) Collect(ch chan<- prometheus.Metric) {
 	c.collectVRF(ch)
 	c.collectDrops(ch)
 	c.collectSrcFilter(ch)
+	c.collectTenantSrc(ch)
 	c.collectMSSClamp(ch)
 	c.collectPMTU(ch)
 	c.collectHostOnlyPorts(ch)

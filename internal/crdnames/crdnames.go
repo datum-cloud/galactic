@@ -56,6 +56,27 @@ const AnnotationNoAddressing = "galactic.datum.net/no-addressing"
 // to. Named so callers and tests share one spelling.
 const AnnotationNoAddressingValue = "true"
 
+// AnnotationSourceCheckEligible is the BGPAdvertisement annotation galactic-cni
+// run sets to "true" when the tenant source-block check covers the attachment
+// and to "false" when it cannot, in which case AnnotationSourceCheckReason
+// names why. Whoever programs a dedicated-egress rule for the attachment
+// refuses it unless this reads "true". Absent until galactic-cni has examined
+// the attachment, which reads as not eligible.
+const AnnotationSourceCheckEligible = "galactic.datum.net/source-check-eligible"
+
+// AnnotationSourceCheckReason is the BGPAdvertisement annotation holding why
+// AnnotationSourceCheckEligible is "false", one of self_managed_addresses,
+// no_ipv6_block or multiple_ipv6_blocks. Absent when the attachment is
+// eligible.
+const AnnotationSourceCheckReason = "galactic.datum.net/source-check-ineligible-reason"
+
+// AnnotationSourceCheckEligibleValue and AnnotationSourceCheckIneligibleValue
+// are the two values AnnotationSourceCheckEligible takes.
+const (
+	AnnotationSourceCheckEligibleValue   = "true"
+	AnnotationSourceCheckIneligibleValue = "false"
+)
+
 // AnnotationSID is the per-pod EndpointSlice annotation holding the computed
 // SRv6 uSID that routes traffic to this pod's VRF. Human-readable detail, and
 // absent when this node's BGPRouter has no SRv6 locator or node ID
