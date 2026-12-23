@@ -112,11 +112,21 @@ func (s *Server) countTCP(c net.Conn) (net.Conn, bool) {
 	return nil, false
 }
 
-// countedConn runs done once, when it is first closed.
+// countedConn runs done once, when it is first closed, and records when its
+// client was last heard from.
 type countedConn struct {
 	net.Conn
-	once sync.Once
-	done func()
+	once  sync.Once
+	done  func()
+	heard lastHeard
+}
+
+func (c *countedConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if n > 0 {
+		c.heard.mark()
+	}
+	return n, err
 }
 
 func (c *countedConn) Close() error {

@@ -190,7 +190,7 @@ type session struct {
 	// same one, and its earlier session is replaced. tenant is whose network
 	// the session is in.
 	connector, tenant string
-	issuer            string
+	issuer, subject   string
 	routes            []netip.Prefix
 	prefix            netip.Prefix
 	deadline          time.Time
@@ -210,6 +210,9 @@ type session struct {
 	// refreshed is whether the adapter has refreshed the session: until then,
 	// it may still be preparing the request.
 	refreshed bool
+	// silent reports whether the session's client has gone silent
+	// (connectip.WithSilence).
+	silent func() bool
 }
 
 // New returns an Authorizer for networks, which may be empty: SetNetwork adds
@@ -530,7 +533,11 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 	connector := sessionName(decision, vpc, endpointName(ctx))
 	if err := a.room(connector, cfg.Tenant()); err != nil {
 		sessionsRefused.WithLabelValues(err.reason).Inc()
-		return masque.Grant{}, retryableAfter(err, retryAfterUnavailable)
+		after := retryAfterUnavailable
+		if a.outlived(decision, cfg.Tenant()) {
+			after = retryAfter
+		}
+		return masque.Grant{}, retryableAfter(err, after)
 	}
 	prefix, err := n.pool.take(now)
 	if err != nil {
@@ -552,6 +559,7 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 		connector:  connector,
 		tenant:     cfg.Tenant(),
 		issuer:     decision.Issuer,
+		subject:    decision.Subject,
 		routes:     decision.Routes,
 		prefix:     prefix,
 		deadline:   decision.Deadline,
@@ -560,6 +568,7 @@ func (a *Authorizer) Authorize(ctx context.Context, credential, vpc string) (mas
 		claims:     claims,
 		rules:      rules,
 		seen:       now,
+		silent:     connectip.SilenceFromContext(ctx),
 	}
 	admitted = masque.Grant{
 		EndpointRef:   connectip.EndpointFromContext(ctx),
@@ -612,6 +621,24 @@ func (a *Authorizer) room(connector, tenant string) *limitError {
 		return &limitError{refusedFull, "the gateway has no place for another workload session"}
 	}
 	return nil
+}
+
+// outlived reports whether tenant has a session of d's issuer and subject whose
+// client has gone silent. It is probably d's own workload's earlier one, and
+// ends within seconds. Workloads can share a subject, as the pods of one
+// Kubernetes service account do, so a session whose client still answers says
+// nothing about d's. The caller holds a.mu, and has verified d's token: the
+// answer tells its client that such a session exists.
+func (a *Authorizer) outlived(d workloadidentity.Decision, tenant string) bool {
+	if d.Subject == "" {
+		return false
+	}
+	for _, s := range a.sessions {
+		if s.tenant == tenant && s.issuer == d.Issuer && s.subject == d.Subject && s.silent() {
+			return true
+		}
+	}
+	return false
 }
 
 // Refresh rechecks g against its network's current configuration, without
@@ -781,13 +808,14 @@ func classify(err error) error {
 
 // retryAfter is how long a client is asked to wait after a transient
 // refusal: networks not yet known, a network changed during admission, a
-// pool lapsed or used up, a token held by a live session.
+// pool lapsed or used up, a token held by a live session, or no place while an
+// earlier session of the same workload has gone silent.
 const retryAfter = 5 * time.Second
 
-// retryAfterUnavailable is how long a client is asked to wait when
-// admission is unavailable, usually because the configuration has gone
-// stale. Only a new render clears that, so a longer wait spares the
-// provider a TLS handshake from every client every few seconds.
+// retryAfterUnavailable is how long a client is asked to wait when there is no
+// place for it, or when admission is unavailable, usually because the
+// configuration has gone stale. Only a new render clears that, so a longer
+// wait spares the provider a TLS handshake from every client every few seconds.
 const retryAfterUnavailable = 30 * time.Second
 
 // retryable marks err as a transient refusal the client may retry, answered

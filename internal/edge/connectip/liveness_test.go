@@ -25,7 +25,7 @@ func shortenLiveness(t *testing.T, n time.Duration) {
 	t.Helper()
 	old := liveness
 	liveness = livenessTimers{quicPing: old.quicPing / n, quicIdle: old.quicIdle / n, h2Ping: old.h2Ping / n,
-		h2PingWait: old.h2PingWait / n, noRequest: old.noRequest / n}
+		h2PingWait: old.h2PingWait / n, noRequest: old.noRequest / n, silent: old.silent / n}
 	t.Cleanup(func() { liveness = old })
 }
 
@@ -133,6 +133,58 @@ func TestAQuietClientStaysUp(t *testing.T) {
 	})
 }
 
+// silenceAdmission keeps the silence function of the last request.
+type silenceAdmission struct {
+	*testAdmission
+	silent chan func() bool
+}
+
+func (a silenceAdmission) Admit(ctx context.Context, token, vpc string) (Lease, error) {
+	a.silent <- SilenceFromContext(ctx)
+	return a.testAdmission.Admit(ctx, token, vpc)
+}
+
+// TestAClientCountsAsSilentOnceItLeavesAPingUnanswered checks what an
+// Admission learns about a session's client: one that answers pings never
+// counts as silent, however little it sends, and one that died does, before
+// its session ends.
+func TestAClientCountsAsSilentOnceItLeavesAPingUnanswered(t *testing.T) {
+	run := func(t *testing.T, silent func() bool, sess *memorySession, kill func()) {
+		t.Helper()
+		for start := time.Now(); time.Since(start) < 2*liveness.silent; time.Sleep(10 * time.Millisecond) {
+			if silent() {
+				t.Fatal("a client that answers pings counts as silent")
+			}
+		}
+		kill()
+		start := time.Now()
+		pollUntil(t, "the dead client to count as silent", silent)
+		if took := time.Since(start); took < liveness.silent-max(liveness.quicPing, liveness.h2Ping) {
+			t.Fatalf("silent %v after its client died", took)
+		}
+		if sess.isClosed() {
+			t.Fatal("the session ended before its client counted as silent")
+		}
+	}
+	serve := func(t *testing.T) (*testEnv, silenceAdmission) {
+		shortenLiveness(t, 10)
+		adm := silenceAdmission{testAdmission: newTestAdmission(), silent: make(chan func() bool, 1)}
+		return startServer(t, func(c *Config) { c.Admission = adm }), adm
+	}
+	t.Run("HTTP/3", func(t *testing.T) {
+		env, adm := serve(t)
+		sock, qconn := dialMortal(t, env)
+		open(t, newClientConn(t, qconn), env.newRequest(t, authHeaders(tokenAlice, vpcBlue)))
+		run(t, <-adm.silent, env.backend.nextOpened(t), func() { sock.stalled.Store(true) })
+	})
+	t.Run("HTTP/2", func(t *testing.T) {
+		env, adm := serve(t)
+		c := env.dialH2(t)
+		env.openH2(t, c, tokenAlice, vpcBlue)
+		run(t, <-adm.silent, env.backend.nextOpened(t), func() { c.dead.Store(true) })
+	})
+}
+
 // TestAConnectionWithNoRequestCloses refuses a client that then leaves its
 // connection open and answers every ping. The server closes the connection, so
 // a client that was let in nowhere can't hold one of its connections.
@@ -187,6 +239,9 @@ func TestLivenessBounds(t *testing.T) {
 	}
 	if d := liveness.h2Ping + liveness.h2PingWait; d != 20*time.Second || d >= retry {
 		t.Errorf("an HTTP/2 client can be dead for %v", d)
+	}
+	if d := liveness.silent - max(liveness.quicPing, liveness.h2Ping); d < 2*time.Second {
+		t.Errorf("a client counts as silent %v after a ping it may still answer", d)
 	}
 	for _, tc := range []struct {
 		name       string

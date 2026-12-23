@@ -325,6 +325,7 @@ func NewServer(cfg Config) (*Server, error) {
 			if w, ok := c.QlogTrace().(*pathWatch); ok {
 				w.attach(c)
 				ctx = context.WithValue(ctx, pathWatchKey{}, w)
+				ctx = context.WithValue(ctx, lastHeardKey{}, &w.heard)
 			}
 			return context.WithValue(ctx, quicConnKey{}, c)
 		},
@@ -348,6 +349,14 @@ func NewServer(cfg Config) (*Server, error) {
 			PingTimeout:          liveness.h2PingWait,
 		},
 		ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelDebug),
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			if tlsConn, ok := c.(*tls.Conn); ok {
+				if counted, ok := tlsConn.NetConn().(*countedConn); ok {
+					return context.WithValue(ctx, lastHeardKey{}, &counted.heard)
+				}
+			}
+			return ctx
+		},
 	}
 	return s, nil
 }
@@ -515,6 +524,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 	actx := WithTransport(WithRequestHost(WithRemote(r.Context(), r.RemoteAddr), r.Host), transport)
 	actx = WithClientID(actx, requestClientID(r))
 	actx = withPathProbe(actx, probe)
+	if heard, ok := r.Context().Value(lastHeardKey{}).(*lastHeard); ok {
+		actx = WithSilence(actx, heard.silent)
+	}
 	lease, admitted, err := s.admit(actx, transport, token, vpcName, probe)
 	if errors.Is(err, errProbeBackoff) {
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeMTUBackoff,
