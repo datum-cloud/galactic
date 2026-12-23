@@ -99,10 +99,16 @@ spec:
                 x-kubernetes-list-type: set
               ipv6Bases:
                 description: |-
-                  IPv6Bases are the /96 prefixes under which IPv6 exit addresses are
-                  built: the workload's 32 selecting bits fill the low bits. An operator
-                  writes it. Each entry must be a masked /96, entries must be unique, at
-                  most 16 are allowed, and each must overlap an entry of IPv6Prefixes.
+                  IPv6Bases is an ordered list of /96 prefixes under which IPv6 exit
+                  addresses are built. An operator writes it. For a flow, the exit address
+                  under a base is the base with the workload's low 32 source bits in its
+                  low 32 bits. The first base in list order whose exit address falls
+                  inside an IPv6Prefixes entry is used, so when two bases both yield an
+                  allowed address the earlier one wins. The list is atomic: its order is
+                  kept and a write replaces it whole. It must be set whenever
+                  IPv6Prefixes is. Each entry must be a masked /96, entries must be
+                  unique, at most 16 are allowed, and each must overlap an IPv6Prefixes
+                  entry.
                 items:
                   description: |-
                     EgressExitIPv6Base is a masked IPv6 /96 whose low 32 bits are filled with an
@@ -115,7 +121,10 @@ spec:
                       == 96 && cidr(self) == cidr(self).masked()
                 maxItems: 16
                 type: array
-                x-kubernetes-list-type: set
+                x-kubernetes-list-type: atomic
+                x-kubernetes-validations:
+                - message: ipv6Bases entries must be unique
+                  rule: self.all(b, self.exists_one(c, c == b))
               ipv6Prefixes:
                 description: |-
                   IPv6Prefixes is the IPv6 allow-list, each entry a whole subnet or a
@@ -241,25 +250,34 @@ spec:
                 description: |-
                   WorkloadRef is the workload the rule applies to. An operator writes it.
                   It cannot change after creation: a rule for another workload is a new
-                  rule. The API does not check that the attachment belongs to the VPC;
-                  shard programming must refuse a rule whose attachment is not in the
-                  named VPC. Write access to this kind stays with operators, because the
+                  rule. The API does not check that the attachment exists or belongs to
+                  the VPC; shard programming does, and reports the result in the
+                  WorkloadResolved and AttachmentInVPC conditions. Write access to this kind stays with operators, because the
                   rule decides which tenant's traffic leaves from which address.
                 properties:
+                  namespace:
+                    description: |-
+                      Namespace is the namespace of the workload's VPC and VPCAttachment,
+                      which is the project namespace both live in.
+                    maxLength: 63
+                    minLength: 1
+                    type: string
                   vpcAttachmentRef:
                     description: |-
-                      VPCAttachmentRef is the opaque identifier of the workload's
-                      VPCAttachment.
+                      VPCAttachmentRef is the name of the workload's VPCAttachment in
+                      Namespace. The attachment's own VPC must be the one VPCRef names;
+                      otherwise the AttachmentInVPC condition is False and the rule is not
+                      programmed.
                     maxLength: 253
                     minLength: 1
                     type: string
                   vpcRef:
-                    description: VPCRef is the opaque identifier of the workload's
-                      VPC.
+                    description: VPCRef is the name of the workload's VPC in Namespace.
                     maxLength: 253
                     minLength: 1
                     type: string
                 required:
+                - namespace
                 - vpcAttachmentRef
                 - vpcRef
                 type: object
@@ -275,6 +293,9 @@ spec:
             - message: at least one of ipv4Prefixes and ipv6Prefixes must be set
               rule: (has(self.ipv4Prefixes) && size(self.ipv4Prefixes) > 0) || (has(self.ipv6Prefixes)
                 && size(self.ipv6Prefixes) > 0)
+            - message: ipv6Bases must be set when ipv6Prefixes is set
+              rule: '!(has(self.ipv6Prefixes) && size(self.ipv6Prefixes) > 0) || (has(self.ipv6Bases)
+                && size(self.ipv6Bases) > 0)'
             - message: every ipv6Bases entry must overlap an ipv6Prefixes entry
               rule: '!has(self.ipv6Bases) || self.ipv6Bases.all(b, has(self.ipv6Prefixes)
                 && self.ipv6Prefixes.exists(p, cidr(p).containsCIDR(b) || cidr(b).containsCIDR(p)))'
@@ -367,7 +388,9 @@ spec:
                     maxLength: 43
                     type: string
                   vpc:
-                    description: VPC is the workload's VPC.
+                    description: |-
+                      VPC is the VPC identifier the control plane reads from the resolved
+                      attachment's status.
                     type: string
                 type: object
               shards:

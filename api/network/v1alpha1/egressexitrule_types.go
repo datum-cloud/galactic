@@ -41,6 +41,47 @@ const (
 	// EgressExitRuleConditionPlacementPinned reports that the workload's
 	// egress is pinned to one active shard with a standby.
 	EgressExitRuleConditionPlacementPinned = "PlacementPinned"
+
+	// EgressExitRuleConditionWorkloadResolved reports whether the workload
+	// reference names an existing VPCAttachment in the named namespace. It is
+	// False with EgressExitRuleReasonAttachmentNotFound when the attachment
+	// does not exist, and with EgressExitRuleReasonVPCNotFound when the named
+	// VPC does not. While it is False the rule is not programmed and the
+	// workload keeps the shared exit address. Shard programming sets it.
+	EgressExitRuleConditionWorkloadResolved = "WorkloadResolved"
+
+	// EgressExitRuleConditionAttachmentInVPC reports whether the resolved
+	// attachment belongs to the named VPC. It is False with
+	// EgressExitRuleReasonOutsideVPC when the attachment's VPC differs from
+	// the one the rule names. While it is False the rule is not programmed.
+	// Shard programming sets it.
+	EgressExitRuleConditionAttachmentInVPC = "AttachmentInVPC"
+)
+
+// Reasons for the WorkloadResolved and AttachmentInVPC conditions.
+const (
+	// EgressExitRuleReasonResolved means the reference names an existing
+	// attachment that has a private block.
+	EgressExitRuleReasonResolved = "Resolved"
+
+	// EgressExitRuleReasonAttachmentNotFound means no VPCAttachment of the
+	// named name exists in the named namespace.
+	EgressExitRuleReasonAttachmentNotFound = "AttachmentNotFound"
+
+	// EgressExitRuleReasonVPCNotFound means no VPC of the named name exists in
+	// the named namespace.
+	EgressExitRuleReasonVPCNotFound = "VPCNotFound"
+
+	// EgressExitRuleReasonBlockPending means the attachment exists but has no
+	// private block yet.
+	EgressExitRuleReasonBlockPending = "BlockPending"
+
+	// EgressExitRuleReasonInVPC means the attachment belongs to the named VPC.
+	EgressExitRuleReasonInVPC = "InVPC"
+
+	// EgressExitRuleReasonOutsideVPC means the attachment belongs to a VPC
+	// other than the named one.
+	EgressExitRuleReasonOutsideVPC = "OutsideVPC"
 )
 
 // EgressExitIPv4CIDR is a masked IPv4 CIDR: a whole subnet, or a single host
@@ -81,17 +122,34 @@ type EgressExitIPv6Base string
 type EgressExitSuspendedCIDR string
 
 // EgressExitWorkloadRef names the workload a rule applies to by its VPC and
-// attachment, never by its private block, so replacing the workload keeps its
-// exit addresses. Like NetworkEgressPolicy's references, both are opaque
-// identifiers from the VPC API.
+// VPCAttachment, never by its private block, so a workload whose block changes
+// keeps its exit addresses.
+//
+// A VPCAttachment is namespaced and is named after the NetworkInterface it
+// realizes; its spec names its VPC, which lives in the same namespace. The
+// namespace therefore scopes both names, so a reference cannot match another
+// project's attachment. The reference follows the attachment: while the
+// NetworkInterface, and so the attachment, outlives the pod that uses it, the
+// rule keeps resolving. An attachment created for a new interface is a
+// different workload and needs its own rule. A reference that resolves to
+// nothing leaves the workload on the shared exit address and is reported by
+// the WorkloadResolved condition.
 type EgressExitWorkloadRef struct {
-	// VPCRef is the opaque identifier of the workload's VPC.
+	// Namespace is the namespace of the workload's VPC and VPCAttachment,
+	// which is the project namespace both live in.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Namespace string `json:"namespace"`
+
+	// VPCRef is the name of the workload's VPC in Namespace.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	VPCRef string `json:"vpcRef"`
 
-	// VPCAttachmentRef is the opaque identifier of the workload's
-	// VPCAttachment.
+	// VPCAttachmentRef is the name of the workload's VPCAttachment in
+	// Namespace. The attachment's own VPC must be the one VPCRef names;
+	// otherwise the AttachmentInVPC condition is False and the rule is not
+	// programmed.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	VPCAttachmentRef string `json:"vpcAttachmentRef"`
@@ -112,14 +170,15 @@ type EgressExitTenantRef struct {
 // them.
 //
 // +kubebuilder:validation:XValidation:rule="(has(self.ipv4Prefixes) && size(self.ipv4Prefixes) > 0) || (has(self.ipv6Prefixes) && size(self.ipv6Prefixes) > 0)",message="at least one of ipv4Prefixes and ipv6Prefixes must be set"
+// +kubebuilder:validation:XValidation:rule="!(has(self.ipv6Prefixes) && size(self.ipv6Prefixes) > 0) || (has(self.ipv6Bases) && size(self.ipv6Bases) > 0)",message="ipv6Bases must be set when ipv6Prefixes is set"
 // +kubebuilder:validation:XValidation:rule="!has(self.ipv6Bases) || self.ipv6Bases.all(b, has(self.ipv6Prefixes) && self.ipv6Prefixes.exists(p, cidr(p).containsCIDR(b) || cidr(b).containsCIDR(p)))",message="every ipv6Bases entry must overlap an ipv6Prefixes entry"
 // +kubebuilder:validation:XValidation:rule="!has(self.suspendedPrefixes) || self.suspendedPrefixes.all(s, cidr(s).ip().family() == 4 ? (has(self.ipv4Prefixes) && self.ipv4Prefixes.exists(p, cidr(p).containsCIDR(s))) : (has(self.ipv6Prefixes) && self.ipv6Prefixes.exists(p, cidr(p).containsCIDR(s))))",message="every suspendedPrefixes entry must lie inside an ipv4Prefixes or ipv6Prefixes entry"
 type EgressExitRuleSpec struct {
 	// WorkloadRef is the workload the rule applies to. An operator writes it.
 	// It cannot change after creation: a rule for another workload is a new
-	// rule. The API does not check that the attachment belongs to the VPC;
-	// shard programming must refuse a rule whose attachment is not in the
-	// named VPC. Write access to this kind stays with operators, because the
+	// rule. The API does not check that the attachment exists or belongs to
+	// the VPC; shard programming does, and reports the result in the
+	// WorkloadResolved and AttachmentInVPC conditions. Write access to this kind stays with operators, because the
 	// rule decides which tenant's traffic leaves from which address.
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="workloadRef is immutable"
 	WorkloadRef EgressExitWorkloadRef `json:"workloadRef"`
@@ -150,13 +209,20 @@ type EgressExitRuleSpec struct {
 	// +kubebuilder:validation:MaxItems=4096
 	IPv6Prefixes []EgressExitIPv6CIDR `json:"ipv6Prefixes,omitempty"`
 
-	// IPv6Bases are the /96 prefixes under which IPv6 exit addresses are
-	// built: the workload's 32 selecting bits fill the low bits. An operator
-	// writes it. Each entry must be a masked /96, entries must be unique, at
-	// most 16 are allowed, and each must overlap an entry of IPv6Prefixes.
+	// IPv6Bases is an ordered list of /96 prefixes under which IPv6 exit
+	// addresses are built. An operator writes it. For a flow, the exit address
+	// under a base is the base with the workload's low 32 source bits in its
+	// low 32 bits. The first base in list order whose exit address falls
+	// inside an IPv6Prefixes entry is used, so when two bases both yield an
+	// allowed address the earlier one wins. The list is atomic: its order is
+	// kept and a write replaces it whole. It must be set whenever
+	// IPv6Prefixes is. Each entry must be a masked /96, entries must be
+	// unique, at most 16 are allowed, and each must overlap an IPv6Prefixes
+	// entry.
 	// +optional
-	// +listType=set
+	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:XValidation:rule="self.all(b, self.exists_one(c, c == b))",message="ipv6Bases entries must be unique"
 	IPv6Bases []EgressExitIPv6Base `json:"ipv6Bases,omitempty"`
 
 	// ShardSelector selects the EgressShards that apply the rule. It must
@@ -179,7 +245,8 @@ type EgressExitRuleSpec struct {
 // EgressExitRuleResolved is the workload's current VPC and private block, as
 // the control plane resolved them from its attachment.
 type EgressExitRuleResolved struct {
-	// VPC is the workload's VPC.
+	// VPC is the VPC identifier the control plane reads from the resolved
+	// attachment's status.
 	// +optional
 	VPC string `json:"vpc,omitempty"`
 

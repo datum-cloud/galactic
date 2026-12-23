@@ -64,7 +64,7 @@ func exitRule(name string) *networkv1alpha1.EgressExitRule {
 	return &networkv1alpha1.EgressExitRule{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: exitRuleNamespace},
 		Spec: networkv1alpha1.EgressExitRuleSpec{
-			WorkloadRef:   networkv1alpha1.EgressExitWorkloadRef{VPCRef: "vpc-a", VPCAttachmentRef: "attachment-a"},
+			WorkloadRef:   networkv1alpha1.EgressExitWorkloadRef{Namespace: "project-a", VPCRef: "vpc-a", VPCAttachmentRef: "attachment-a"},
 			TenantRef:     networkv1alpha1.EgressExitTenantRef{Name: "tenant-a"},
 			IPv4Prefixes:  []networkv1alpha1.EgressExitIPv4CIDR{"203.0.113.0/24", "198.51.100.7/32"},
 			IPv6Prefixes:  []networkv1alpha1.EgressExitIPv6CIDR{"2001:db8:1::/64", "2001:db8:2::1/128"},
@@ -159,6 +159,12 @@ func TestEgressExitRuleCreateValidation(t *testing.T) {
 		}, "at least one of ipv4Prefixes and ipv6Prefixes"},
 		{"EmptyShardSelector", func(r rule) { r.Spec.ShardSelector = metav1.LabelSelector{} }, "shardSelector must not be empty"},
 		{"NoWorkloadAttachment", func(r rule) { r.Spec.WorkloadRef.VPCAttachmentRef = "" }, "vpcAttachmentRef"},
+		{"NoWorkloadNamespace", func(r rule) { r.Spec.WorkloadRef.Namespace = "" }, "namespace"},
+		{"NoBasesWithIPv6Prefixes", func(r rule) { r.Spec.IPv6Bases = nil }, "ipv6Bases must be set when ipv6Prefixes is set"},
+		{"EmptyBasesWithIPv6Prefixes", func(r rule) { r.Spec.IPv6Bases = []networkv1alpha1.EgressExitIPv6Base{} }, "ipv6Bases must be set when ipv6Prefixes is set"},
+		{"TwoBasesBothInAllowList", func(r rule) {
+			r.Spec.IPv6Bases = []networkv1alpha1.EgressExitIPv6Base{"2001:db8:2::/96", "2001:db8:1::/96"}
+		}, ""},
 		{"NoTenant", func(r rule) { r.Spec.TenantRef.Name = "" }, "tenantRef"},
 		{"DuplicatePrefix", func(r rule) {
 			r.Spec.IPv4Prefixes = []networkv1alpha1.EgressExitIPv4CIDR{"203.0.113.0/24", "203.0.113.0/24"}
@@ -200,7 +206,7 @@ func TestEgressExitRuleCreateValidation(t *testing.T) {
 		}, "suspendedPrefixes entry must lie inside"},
 		{"DuplicateBase", func(r rule) {
 			r.Spec.IPv6Bases = []networkv1alpha1.EgressExitIPv6Base{"2001:db8:1::/96", "2001:db8:1::/96"}
-		}, "Duplicate value"},
+		}, "ipv6Bases entries must be unique"},
 		{"DuplicateSuspended", func(r rule) {
 			r.Spec.SuspendedPrefixes = []networkv1alpha1.EgressExitSuspendedCIDR{"203.0.113.0/25", "203.0.113.0/25"}
 		}, "Duplicate value"},
@@ -225,7 +231,9 @@ func TestEgressExitRuleCreateValidation(t *testing.T) {
 		{"IPv6Nat64", func(r rule) { r.Spec.IPv6Prefixes, r.Spec.IPv6Bases = v6("64:ff9b::/96"), nil }, "must not overlap the NAT64 prefix"},
 		{"IPv6Nat64Host", func(r rule) { r.Spec.IPv6Prefixes, r.Spec.IPv6Bases = v6("64:ff9b::c000:201/128"), nil }, "must not overlap the NAT64 prefix"},
 		{"IPv6CoversNat64", func(r rule) { r.Spec.IPv6Prefixes, r.Spec.IPv6Bases = v6("64:ff9b::/32"), nil }, "must not overlap the NAT64 prefix"},
-		{"IPv6NearNat64Admitted", func(r rule) { r.Spec.IPv6Prefixes, r.Spec.IPv6Bases = v6("64:ff9c::/96"), nil }, ""},
+		{"IPv6NearNat64Admitted", func(r rule) {
+			r.Spec.IPv6Prefixes, r.Spec.IPv6Bases = v6("64:ff9c::/96"), []networkv1alpha1.EgressExitIPv6Base{"64:ff9c::/96"}
+		}, ""},
 		{"IPv4NearMulticastAdmitted", func(r rule) { r.Spec.IPv4Prefixes = v4("223.255.255.0/24") }, ""},
 		{"SuspendedOverBound", func(r rule) {
 			s := make([]networkv1alpha1.EgressExitSuspendedCIDR, networkv1alpha1.MaxEgressExitRuleSuspended+1)
@@ -266,6 +274,7 @@ func TestEgressExitRuleUpdateValidation(t *testing.T) {
 		wantErr string
 	}{
 		{"WorkloadVPCChange", func(r *networkv1alpha1.EgressExitRule) { r.Spec.WorkloadRef.VPCRef = "vpc-b" }, "workloadRef is immutable"},
+		{"WorkloadNamespaceChange", func(r *networkv1alpha1.EgressExitRule) { r.Spec.WorkloadRef.Namespace = "project-b" }, "workloadRef is immutable"},
 		{"WorkloadAttachmentChange", func(r *networkv1alpha1.EgressExitRule) {
 			r.Spec.WorkloadRef.VPCAttachmentRef = "attachment-b"
 		}, "workloadRef is immutable"},
@@ -317,6 +326,8 @@ func TestEgressExitRuleUpdateValidation(t *testing.T) {
 			networkv1alpha1.EgressExitRuleConditionConflicting,
 			networkv1alpha1.EgressExitRuleConditionSourceCheckEnforced,
 			networkv1alpha1.EgressExitRuleConditionPlacementPinned,
+			networkv1alpha1.EgressExitRuleConditionWorkloadResolved,
+			networkv1alpha1.EgressExitRuleConditionAttachmentInVPC,
 		} {
 			cur.Status.Conditions = append(cur.Status.Conditions, metav1.Condition{
 				Type: ct, Status: metav1.ConditionTrue, Reason: "Test", LastTransitionTime: now,
@@ -330,8 +341,47 @@ func TestEgressExitRuleUpdateValidation(t *testing.T) {
 			t.Fatal(err)
 		}
 		if got.Status.Resolved == nil || got.Status.Resolved.Block != "fd00:1::/64" ||
-			len(got.Status.Shards) != 2 || got.Status.Shards[0].IPv4Entries != 2 || len(got.Status.Conditions) != 4 {
+			len(got.Status.Shards) != 2 || got.Status.Shards[0].IPv4Entries != 2 || len(got.Status.Conditions) != 6 {
 			t.Fatalf("status did not round trip: %+v", got.Status)
 		}
 	})
+}
+
+// TestEgressExitRuleBaseOrder checks that the IPv6 bases keep the order they
+// were written in, on create and on update, because the first base whose exit
+// address is allowed is the one used.
+func TestEgressExitRuleBaseOrder(t *testing.T) {
+	c := exitRuleClient(t)
+	ctx := context.Background()
+	order := func(r *networkv1alpha1.EgressExitRule) string {
+		out := make([]string, len(r.Spec.IPv6Bases))
+		for i, b := range r.Spec.IPv6Bases {
+			out[i] = string(b)
+		}
+		return strings.Join(out, ",")
+	}
+	r := exitRule("order")
+	r.Spec.IPv6Prefixes = []networkv1alpha1.EgressExitIPv6CIDR{"2001:db8:1::/48"}
+	r.Spec.IPv6Bases = []networkv1alpha1.EgressExitIPv6Base{"2001:db8:1:3::/96", "2001:db8:1:1::/96", "2001:db8:1:2::/96"}
+	if err := c.Create(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	got := &networkv1alpha1.EgressExitRule{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(r), got); err != nil {
+		t.Fatal(err)
+	}
+	if want := "2001:db8:1:3::/96,2001:db8:1:1::/96,2001:db8:1:2::/96"; order(got) != want {
+		t.Fatalf("bases after create = %s, want %s", order(got), want)
+	}
+	got.Spec.IPv6Bases = []networkv1alpha1.EgressExitIPv6Base{"2001:db8:1:2::/96", "2001:db8:1:3::/96", "2001:db8:1:1::/96"}
+	if err := c.Update(ctx, got); err != nil {
+		t.Fatalf("reordering the bases was refused: %v", err)
+	}
+	again := &networkv1alpha1.EgressExitRule{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(r), again); err != nil {
+		t.Fatal(err)
+	}
+	if want := "2001:db8:1:2::/96,2001:db8:1:3::/96,2001:db8:1:1::/96"; order(again) != want {
+		t.Fatalf("bases after update = %s, want %s", order(again), want)
+	}
 }
