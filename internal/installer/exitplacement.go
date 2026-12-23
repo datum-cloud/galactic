@@ -1,0 +1,454 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package installer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/netip"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/vishvananda/netlink"
+	"k8s.io/apimachinery/pkg/api/meta"
+	toolscache "k8s.io/client-go/tools/cache"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	"go.datum.net/galactic/internal/config"
+	"go.datum.net/galactic/internal/exitplacement"
+	"go.datum.net/galactic/internal/plumbing/ebpf/egressroutemap"
+	"go.datum.net/galactic/internal/plumbing/ebpf/metrics"
+)
+
+// maxExitBlockBits is the longest private block a rule's workload may have:
+// the low 32 bits of a source address carry the exit address, so a block longer
+// than /96 cannot.
+const maxExitBlockBits = 96
+
+// exitSnapshot is what one placement pass reads. Synced is false until every
+// informer has listed, and an unsynced snapshot's empty lists are not "no
+// rules".
+type exitSnapshot struct {
+	Synced      bool
+	Rules       []bgpv1alpha1.EgressExitRule
+	Attachments []cloudv1alpha1.VPCAttachment
+	Shards      []bgpv1alpha1.EgressShard
+}
+
+// exitInputs reads the objects dedicated placement is computed from.
+type exitInputs interface {
+	List(ctx context.Context) (exitSnapshot, error)
+}
+
+// exitTable is egress_dedicated_place and its locator set.
+type exitTable interface {
+	Sync(desired map[egressroutemap.DedicatedKey]egressroutemap.DedicatedRow, shardSIDs []netip.Addr) (
+		egressroutemap.DedicatedResult, error)
+}
+
+// exitPlacement keeps egress_dedicated_place in line with the cluster's
+// EgressExitRules: every workload that holds a rule and is attached to this
+// node is sent to one active shard, whatever egress mode the node uses for the
+// others. See docs/nat/active-active.md.
+//
+// It is event driven. Changes to rules, attachments and shards kick it, as does
+// every sweep of the egress group, which runs on each route and neighbor change
+// that can move a shard's reachability. The only timer it arms is the instant
+// exitplacement.Plan reports as the next time its answer changes with no
+// event: a drain limit or an attachment grace running out.
+type exitPlacement struct {
+	nodeName string
+	pinDir   string
+
+	inputs  exitInputs
+	placer  *exitplacement.Placer
+	metrics *metrics.EgressControl
+	// open opens the maps. A variable so tests supply a fake.
+	open func() (exitTable, func(), error)
+	// resolveRoute resolves a shard's SID to its next hop.
+	resolveRoute func(net.IP) (egressroutemap.DedicatedRow, error)
+	// vrfTable gives the routing table of a VRF device by name.
+	vrfTable func(name string) (uint32, error)
+	// locatorSink, when set, receives the /64 locator of every candidate
+	// shard, so the reachability watch notices a route to one changing.
+	locatorSink func([]netip.Prefix)
+
+	trigger chan struct{}
+
+	mu    sync.Mutex
+	timer *time.Timer
+	last  map[exitplacement.Workload]exitplacement.State
+}
+
+func newExitPlacement(
+	nodeName, pinDir string, inputs exitInputs, drainLimit time.Duration, ctl *metrics.EgressControl,
+) (*exitPlacement, error) {
+	placer, err := exitplacement.NewPlacer(exitplacement.SystemClock{}, drainLimit)
+	if err != nil {
+		return nil, err
+	}
+	p := &exitPlacement{
+		nodeName: nodeName, pinDir: pinDir, inputs: inputs, placer: placer, metrics: ctl,
+		resolveRoute: egressroutemap.ResolveShardRoute, vrfTable: linkVRFTable,
+		trigger: make(chan struct{}, 1), last: map[exitplacement.Workload]exitplacement.State{},
+	}
+	p.open = func() (exitTable, func(), error) {
+		table, closer, err := egressroutemap.OpenPinnedDedicatedTable(pinDir)
+		if err != nil {
+			return nil, nil, err
+		}
+		return table, func() { _ = closer.Close() }, nil
+	}
+	return p, nil
+}
+
+// parseExitDrainLimit reads GALACTIC_CNI_EGRESS_DEDICATED_DRAIN.
+func parseExitDrainLimit(getenv func(string) string) (time.Duration, error) {
+	raw := strings.TrimSpace(getenv(config.EnvCNIEgressDedicatedDrain))
+	if raw == "" {
+		return exitplacement.DefaultDrainLimit, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s=%q: %w", config.EnvCNIEgressDedicatedDrain, raw, err)
+	}
+	if err := exitplacement.ValidateDrainLimit(d); err != nil {
+		return 0, fmt.Errorf("%s=%q: %w", config.EnvCNIEgressDedicatedDrain, raw, err)
+	}
+	return d, nil
+}
+
+func linkVRFTable(name string) (uint32, error) {
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		return 0, err
+	}
+	vrf, ok := link.(*netlink.Vrf)
+	if !ok {
+		return 0, fmt.Errorf("%s is not a VRF device", name)
+	}
+	return vrf.Table, nil
+}
+
+// kick asks for a pass without blocking.
+func (p *exitPlacement) kick() {
+	select {
+	case p.trigger <- struct{}{}:
+	default:
+	}
+}
+
+// run passes on every kick until ctx ends.
+func (p *exitPlacement) run(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-p.trigger:
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(egressGroupDebounce):
+		}
+		p.pass(ctx)
+	}
+}
+
+// pass runs one placement and arms the timer for the next instant it can
+// change on its own.
+func (p *exitPlacement) pass(ctx context.Context) {
+	recheck, err := p.sweep(ctx)
+	if err != nil {
+		slog.Error("Dedicated egress placement failed; the datapath keeps its last rows", "err", err)
+		p.metrics.SweepError("dedicated")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.timer != nil {
+		p.timer.Stop()
+		p.timer = nil
+	}
+	switch {
+	case err != nil:
+		p.timer = time.AfterFunc(egressGroupStaleRetry*5, p.kick)
+	case !recheck.IsZero():
+		p.timer = time.AfterFunc(max(time.Until(recheck), time.Millisecond), p.kick)
+	}
+}
+
+// sweep computes the plan and writes it. It returns the plan's recheck time.
+func (p *exitPlacement) sweep(ctx context.Context) (time.Time, error) {
+	snap, err := p.inputs.List(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !snap.Synced {
+		return time.Time{}, nil
+	}
+	table, closeTable, err := p.open()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// A datapath older than the maps cannot place a workload.
+			return time.Time{}, nil
+		}
+		return time.Time{}, err
+	}
+	defer closeTable()
+
+	shards, routes, sids := p.shards(snap.Shards)
+	if p.locatorSink != nil {
+		locators := make([]netip.Prefix, 0, len(sids))
+		for _, sid := range sids {
+			locators = append(locators, netip.PrefixFrom(sid, 64).Masked())
+		}
+		p.locatorSink(locators)
+	}
+	plan := p.placer.Plan(p.rules(snap.Rules), shards, p.attachments(snap.Attachments))
+
+	desired := make(map[egressroutemap.DedicatedKey]egressroutemap.DedicatedRow, len(plan.Entries))
+	for key, name := range plan.Entries {
+		row, ok := routes[name]
+		if !ok {
+			continue
+		}
+		desired[egressroutemap.DedicatedKey{TableID: key.TableID, Block: key.Block}] = row
+	}
+	res, err := table.Sync(desired, sids)
+	p.report(plan)
+	if res.Put > 0 || res.Deleted > 0 {
+		slog.Info("Dedicated egress placement updated", "put", res.Put, "deleted", res.Deleted,
+			"unchanged", res.Unchanged)
+	}
+	return plan.Recheck, err
+}
+
+// shards turns the cluster's EgressShards into placement shards, the resolved
+// next hop of each reachable one, and every candidate's SID for the locator
+// set. A candidate has a SID and is Programmed and Ready, the evidence the
+// shard's own advertisement is built from. One running on this node is never
+// reachable over the underlay, so it is ranked but never alive.
+func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
+	[]exitplacement.Shard, map[string]egressroutemap.DedicatedRow, []netip.Addr,
+) {
+	var (
+		out    []exitplacement.Shard
+		routes = map[string]egressroutemap.DedicatedRow{}
+		sids   []netip.Addr
+	)
+	for i := range list {
+		s := &list[i]
+		if !s.DeletionTimestamp.IsZero() || s.Status.ShardSID == "" ||
+			!meta.IsStatusConditionTrue(s.Status.Conditions, bgpv1alpha1.ConditionTypeProgrammed) ||
+			!meta.IsStatusConditionTrue(s.Status.Conditions, bgpv1alpha1.ConditionTypeReady) {
+			continue
+		}
+		sid := net.ParseIP(s.Status.ShardSID)
+		addr, ok := netip.AddrFromSlice(sid)
+		if sid == nil || !ok {
+			continue
+		}
+		sids = append(sids, addr.Unmap())
+		shard := exitplacement.Shard{Name: s.Name, Draining: s.Spec.Drain}
+		if !targetsNode(s.Spec.TargetRef, p.nodeName) {
+			if row, err := p.resolveRoute(sid); err == nil {
+				shard.Alive = true
+				routes[s.Name] = row
+			}
+		}
+		out = append(out, shard)
+	}
+	return out, routes, sids
+}
+
+func (p *exitPlacement) rules(list []bgpv1alpha1.EgressExitRule) []exitplacement.Rule {
+	out := make([]exitplacement.Rule, 0, len(list))
+	for i := range list {
+		r := &list[i]
+		if !r.DeletionTimestamp.IsZero() {
+			continue
+		}
+		ref := r.Spec.WorkloadRef
+		out = append(out, exitplacement.Rule{
+			Workload: exitplacement.Workload{Namespace: ref.Namespace, Attachment: ref.VPCAttachmentRef},
+			VPC:      ref.VPCRef,
+		})
+	}
+	return out
+}
+
+// attachments resolves the VPCAttachments on this node that have a block the
+// datapath can key by: an IPv6 pod subnet no longer than /96, in a VRF the node
+// has. An attachment with none is absent, which placement reports as
+// unresolved, or holds for its grace when it had one a moment ago.
+func (p *exitPlacement) attachments(
+	list []cloudv1alpha1.VPCAttachment,
+) map[exitplacement.Workload]exitplacement.Attachment {
+	out := map[exitplacement.Workload]exitplacement.Attachment{}
+	for i := range list {
+		a := &list[i]
+		if a.Status.Node != p.nodeName || a.Status.PodSubnet == "" || a.Status.VRFInterface == "" ||
+			!a.DeletionTimestamp.IsZero() {
+			continue
+		}
+		block, err := netip.ParsePrefix(a.Status.PodSubnet)
+		if err != nil || !block.Addr().Is6() || block.Addr().Is4In6() || block.Bits() > maxExitBlockBits {
+			continue
+		}
+		table, err := p.vrfTable(a.Status.VRFInterface)
+		if err != nil {
+			slog.Warn("Dedicated egress: could not read the attachment's VRF table",
+				"attachment", a.Namespace+"/"+a.Name, "vrf", a.Status.VRFInterface, "err", err)
+			continue
+		}
+		out[exitplacement.Workload{Namespace: a.Namespace, Attachment: a.Name}] = exitplacement.Attachment{
+			VPC: a.Spec.VPC.Name, TableID: table, Block: block.Masked(),
+		}
+	}
+	return out
+}
+
+// report exports the placement counts and logs each workload whose state
+// changed, so a gap or a failover is said once rather than every pass.
+func (p *exitPlacement) report(plan exitplacement.Plan) {
+	counts := make(map[string]int, len(exitplacement.States))
+	for _, s := range exitplacement.States {
+		counts[string(s)] = 0
+	}
+	now := make(map[exitplacement.Workload]exitplacement.State, len(plan.Placements))
+	for _, pl := range plan.Placements {
+		counts[string(pl.State)]++
+		now[pl.Workload] = pl.State
+		if before, seen := p.last[pl.Workload]; !seen || before != pl.State {
+			slog.Info("Dedicated egress placement", "workload", pl.Workload.String(), "state", string(pl.State),
+				"active", pl.Active, "standby", pl.Standby)
+		}
+	}
+	p.last = now
+	p.metrics.SetDedicatedPlacements(counts)
+}
+
+// cacheExitInputs lists the placement inputs from a controller-runtime cache.
+type cacheExitInputs struct {
+	reader         client.Reader
+	synced         atomic.Bool
+	shardNamespace string
+}
+
+func (c *cacheExitInputs) List(ctx context.Context) (exitSnapshot, error) {
+	if !c.synced.Load() {
+		return exitSnapshot{}, nil
+	}
+	snap := exitSnapshot{Synced: true}
+	var rules bgpv1alpha1.EgressExitRuleList
+	if err := c.reader.List(ctx, &rules); err != nil {
+		return exitSnapshot{}, fmt.Errorf("list EgressExitRules: %w", err)
+	}
+	var atts cloudv1alpha1.VPCAttachmentList
+	if err := c.reader.List(ctx, &atts); err != nil {
+		return exitSnapshot{}, fmt.Errorf("list VPCAttachments: %w", err)
+	}
+	var shards bgpv1alpha1.EgressShardList
+	if err := c.reader.List(ctx, &shards, client.InNamespace(c.shardNamespace)); err != nil {
+		return exitSnapshot{}, fmt.Errorf("list EgressShards: %w", err)
+	}
+	snap.Rules, snap.Attachments, snap.Shards = rules.Items, atts.Items, shards.Items
+	return snap, nil
+}
+
+// startExitPlacementWatch starts informers on EgressExitRules, VPCAttachments
+// and the namespace's EgressShards for the life of ctx, kicking onChange on
+// every event. It returns once they are registered, not once they have synced.
+func startExitPlacementWatch(ctx context.Context, shardNamespace string, onChange func()) (exitInputs, error) {
+	restConfig, err := newRestConfigFn()
+	if err != nil {
+		return nil, fmt.Errorf("load in-cluster config: %w", err)
+	}
+	c, err := cache.New(restConfig, cache.Options{
+		Scheme: scheme,
+		ByObject: map[client.Object]cache.ByObject{
+			&bgpv1alpha1.EgressShard{}: {Namespaces: map[string]cache.Config{shardNamespace: {}}},
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create dedicated egress cache: %w", err)
+	}
+	handler := toolscache.ResourceEventHandlerFuncs{
+		AddFunc:    func(any) { onChange() },
+		UpdateFunc: func(any, any) { onChange() },
+		DeleteFunc: func(any) { onChange() },
+	}
+	for _, obj := range []client.Object{
+		&bgpv1alpha1.EgressExitRule{}, &cloudv1alpha1.VPCAttachment{}, &bgpv1alpha1.EgressShard{},
+	} {
+		informer, err := c.GetInformer(ctx, obj, cache.BlockUntilSynced(false))
+		if err != nil {
+			return nil, fmt.Errorf("get %T informer: %w", obj, err)
+		}
+		if _, err := informer.AddEventHandler(handler); err != nil {
+			return nil, fmt.Errorf("watch %T: %w", obj, err)
+		}
+	}
+	inputs := &cacheExitInputs{reader: c, shardNamespace: shardNamespace}
+	go func() {
+		if err := c.Start(ctx); err != nil {
+			slog.Error("Dedicated egress watch stopped", "err", err)
+		}
+	}()
+	go func() {
+		if c.WaitForCacheSync(ctx) {
+			inputs.synced.Store(true)
+			onChange()
+		}
+	}()
+	return inputs, nil
+}
+
+// startExitPlacementFn is a variable so tests can substitute fake inputs.
+var startExitPlacementFn = startExitPlacementWatch
+
+// startExitPlacement starts dedicated egress placement beside g's sweep. A
+// failure to start is logged and leaves ordinary placement in force: no
+// workload gets a row.
+func startExitPlacement(ctx context.Context, g *egressGroup, namespace string, ctl *metrics.EgressControl) {
+	drain, err := parseExitDrainLimit(os.Getenv)
+	if err != nil {
+		slog.Error("Dedicated egress placement disabled", "err", err)
+		return
+	}
+	p, err := newExitPlacement(g.nodeName, g.pinDir, nil, drain, ctl)
+	if err != nil {
+		slog.Error("Dedicated egress placement disabled", "err", err)
+		return
+	}
+	inputs, err := startExitPlacementFn(ctx, namespace, p.kick)
+	if err != nil {
+		slog.Error("Dedicated egress placement: the rule watch failed to start; workloads keep ordinary placement",
+			"err", err)
+		return
+	}
+	p.inputs = inputs
+	// A sweep of the egress group follows every route or neighbor change that
+	// can move a shard's reachability, so it is also the signal to re-place.
+	g.afterSweep = p.kick
+	if g.cfg.Mode != config.EgressModeHashed {
+		// Hashed mode already watches reachability for its groups; ordered
+		// mode needs the same for the shards placement ranks.
+		go g.watchShardReachability(ctx)
+		p.locatorSink = g.storeLocators
+	}
+	go p.run(ctx)
+	p.kick()
+	slog.Info("Dedicated egress placement running", "drainLimit", drain, "resource_namespace", namespace)
+}

@@ -641,6 +641,9 @@ func startEBPFDatapath(ctx context.Context, m *metrics.Metrics) (ebpfDatapathSta
 	if egressCfg.Mode == config.EgressModeHashed {
 		startHashedEgress(ctx, state.egressGroup, hostConf.Namespace)
 	}
+	// A workload that holds a dedicated-egress rule is placed on one shard in
+	// either mode.
+	startExitPlacement(ctx, state.egressGroup, hostConf.Namespace, m.Egress)
 
 	return state, datapath, nil
 }

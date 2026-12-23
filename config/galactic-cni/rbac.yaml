@@ -19,13 +19,22 @@ rules:
     resources:
       - egressshards
     verbs: ["get", "list", "watch"]
-  # vpcattachments (list only): galactic-cni run's stale tap reclaim keeps
-  # every tap whose (VPC, attachment) identity a VPCAttachment still carries.
-  # See internal/installer/staletaps.go.
+  # vpcattachments (read only): galactic-cni run's stale tap reclaim keeps
+  # every tap whose (VPC, attachment) identity a VPCAttachment still carries
+  # (list; see internal/installer/staletaps.go), and dedicated egress
+  # placement watches them to find the block of each workload that holds an
+  # exit rule (list and watch; see internal/installer/exitplacement.go).
   - apiGroups: ["galactic.datumapis.com"]
     resources:
       - vpcattachments
-    verbs: ["list"]
+    verbs: ["list", "watch"]
+  # egressexitrules (list and watch only): dedicated egress placement pins
+  # each workload that holds a rule to one shard. It reads the rules and never
+  # writes them or their status.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - egressexitrules
+    verbs: ["list", "watch"]
   - apiGroups: ["k8s.cni.cncf.io"]
     resources:
       - network-attachment-definitions

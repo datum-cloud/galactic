@@ -1,0 +1,117 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package egressroutemap
+
+import (
+	"net"
+	"net/netip"
+	"testing"
+
+	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
+	"go.datum.net/galactic/internal/plumbing/ebpf/usidmap"
+)
+
+// These tests run usid_egress under BPF_PROG_RUN against the rows the Go
+// DedicatedTable wrote, in both of the modes a node can place other workloads
+// in.
+
+// ruledBlock covers tenant(0) to tenant(16383); tenant(20000) and up are
+// another workload's.
+var ruledBlock = netip.MustParsePrefix("2001:db8:aaaa::/114")
+
+func (dp *datapath) dedicated() *DedicatedTable {
+	return NewDedicatedTable(
+		usidmap.KernelTable{Map: dp.objs.EgressDedicatedPlace},
+		usidmap.KernelTable{Map: dp.objs.EgressDedicatedLocators})
+}
+
+func (dp *datapath) pinWorkload(t *testing.T, shard netip.Addr, all ...netip.Addr) {
+	t.Helper()
+	row, err := ResolveShardRoute(net.IP(shard.AsSlice()))
+	if err != nil {
+		t.Fatalf("ResolveShardRoute: %v", err)
+	}
+	if _, err := dp.dedicated().Sync(
+		map[DedicatedKey]DedicatedRow{{TableID: dpTableID, Block: ruledBlock}: row}, all); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+}
+
+func TestDedicatedDatapath_HashedModeKeepsEverySourceOnOneShard(t *testing.T) {
+	dp := loadDatapath(t)
+	a, b, c := shardSID(0x10), shardSID(0x11), shardSID(0x12)
+	reachable(t, a, b, c)
+	dp.apply(t, GroupPolicy{}, candidates(nil, a, b, c))
+	dp.pinWorkload(t, c, a, b, c)
+
+	for i := range 300 {
+		src := tenant(i)
+		verdict, shard, argument := dp.send(t, udp6(src, internet, uint16(1000+i), 443)) //nolint:gosec // test index
+		if verdict != tcActRedirect || shard != c {
+			t.Fatalf("ruled source %s: verdict %d shard %s, want redirect to %s", src, verdict, shard, c)
+		}
+		if argument != dpArgument {
+			t.Fatalf("ruled source %s: Argument %#x, want the VRF's %#x", src, argument, dpArgument)
+		}
+	}
+	// A workload without a row is placed by the group exactly as before.
+	for i := range 300 {
+		src := tenant(20000 + i)
+		_, shard, _ := dp.send(t, udp6(src, internet, uint16(1000+i), 443)) //nolint:gosec // test index
+		want := predict(t, ShardPinKey{TableID: dpTableID, Src: src}, HashSource, a, b, c)
+		if shard != want {
+			t.Fatalf("unruled source %s went to %s, want %s", src, shard, want)
+		}
+	}
+	if got := stat(t, dp.objs.EgressShardStats, prog.EgressShardStatDedicated); got != 300 {
+		t.Fatalf("dedicated placements = %d, want 300", got)
+	}
+}
+
+func TestDedicatedDatapath_OrderedModeLeavesOtherRoutesAlone(t *testing.T) {
+	dp := loadDatapath(t)
+	a, b, c, elsewhere := shardSID(0x10), shardSID(0x11), shardSID(0x12), shardSID(0x77)
+	reachable(t, a, b, c, elsewhere)
+	if err := dp.routes.Register(dpTableID, DefaultPrefix, net.IP(a.AsSlice())); err != nil {
+		t.Fatalf("Register(::/0): %v", err)
+	}
+	_, peer, _ := net.ParseCIDR("2001:db8:dddd::/48")
+	if err := dp.routes.Register(dpTableID, peer, net.IP(elsewhere.AsSlice())); err != nil {
+		t.Fatalf("Register(peer): %v", err)
+	}
+	dp.pinWorkload(t, c, a, b, c)
+
+	src := tenant(5)
+	if _, shard, _ := dp.send(t, udp6(src, internet, 1000, 443)); shard != c {
+		t.Fatalf("internet-bound packet went to %s, want the workload's shard %s", shard, c)
+	}
+	// A route toward another node is not a NAT shard's, so the row is not used.
+	if _, shard, _ := dp.send(t, udp6(src, netip.MustParseAddr("2001:db8:dddd::9"), 1000, 443)); shard != elsewhere {
+		t.Fatalf("peer-bound packet went to %s, want %s", shard, elsewhere)
+	}
+	// Another workload keeps the ordered route.
+	if _, shard, _ := dp.send(t, udp6(tenant(20000), internet, 1000, 443)); shard != a {
+		t.Fatalf("unruled packet went to %s, want %s", shard, a)
+	}
+}
+
+func TestDedicatedDatapath_RemovingTheRowReturnsToOrdinaryPlacement(t *testing.T) {
+	dp := loadDatapath(t)
+	a, b, c := shardSID(0x10), shardSID(0x11), shardSID(0x12)
+	reachable(t, a, b, c)
+	dp.apply(t, GroupPolicy{}, candidates(nil, a, b, c))
+	dp.pinWorkload(t, c, a, b, c)
+	src := tenant(5)
+	if _, shard, _ := dp.send(t, udp6(src, internet, 1000, 443)); shard != c {
+		t.Fatalf("pinned packet went to %s, want %s", shard, c)
+	}
+	if _, err := dp.dedicated().Sync(nil, []netip.Addr{a, b, c}); err != nil {
+		t.Fatal(err)
+	}
+	want := predict(t, ShardPinKey{TableID: dpTableID, Src: src}, HashSource, a, b, c)
+	if _, shard, _ := dp.send(t, udp6(src, internet, 1000, 443)); shard != want {
+		t.Fatalf("after removal the packet went to %s, want the group's %s", shard, want)
+	}
+}

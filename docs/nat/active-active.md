@@ -357,6 +357,41 @@ galactic-cni records the setting in the local view's flags
 (`USID_EGRESS_GROUP_PREFER_LOCAL`), which the datapath ignores, so a group
 closing for the move back to ordered mode keeps the same local view.
 
+### Dedicated egress placement
+
+A workload that holds an `EgressExitRule` is not placed by the hash above, in
+either egress mode. Its exit sources spread across every shard under a source
+hash, and replies to a dedicated prefix can reach only the shard that
+advertises it, so every flow of the workload goes to one shard.
+
+- **The workload, not its block, is the identity.** `galactic-cni run` reads
+  the rules and the node's `VPCAttachment`s with informers and names a
+  workload by its namespace and attachment name. The datapath row
+  (`egress_dedicated_place`) is keyed by the VRF table and the attachment's
+  current block, so a replaced workload keeps its shard and only the key
+  changes. Two VPCs with the same range never share a row.
+- **One active shard and one standby.** The cluster's shards are ranked per
+  workload by rendezvous hashing over the shard name, so every node, and the
+  shard that advertises the workload's prefixes, agree without exchanging
+  state. The first reachable, ready shard that is not draining is active; the
+  next is the standby. Different workloads rank differently, so they spread.
+- **Failure and drain.** When the active shard is unreachable the workload
+  moves to the standby at once. When it is draining, the workload stays until
+  `GALACTIC_CNI_EGRESS_DEDICATED_DRAIN` has passed since the drain was first
+  seen, then moves. A draining shard takes no new ruled workload.
+- **A missing attachment is held.** A replaced workload's attachment can
+  vanish and be recreated under the same name. The previous placement is kept
+  for one minute so the flows do not flap to ordinary placement and back.
+- **No usable shard.** The workload's row is removed, its flows fall back to
+  ordinary placement, and the gap shows in
+  `galactic_cni_egress_dedicated_placements{state="gap"}`.
+- **A shard on the workload's own node** is not reachable over the underlay,
+  so a ruled workload on that node uses the next shard in its ranking.
+
+The row applies only to traffic whose route goes to a NAT shard, so a ruled
+workload still reaches its VPC's other prefixes. `galactic_cni_egress_shard_selections_total{result="dedicated"}`
+counts packets placed this way.
+
 ## Rollout
 
 Use the [staging acceptance and rollback checklist](active-active-rollout.md) before enabling hashed mode. The [configuration reference](configuration.md) defines node and shard settings.

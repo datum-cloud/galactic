@@ -90,8 +90,11 @@ type egressGroup struct {
 	// configured shard and no published group keeps traffic policy
 	// unsynced and fails closed.
 	natLocators func([]net.IP)
-	pinDir      string
-	trigger     chan struct{}
+	// afterSweep, when set, runs after every sweep. Dedicated placement uses
+	// it to re-place on the route and neighbor changes that trigger sweeps.
+	afterSweep func()
+	pinDir     string
+	trigger    chan struct{}
 
 	// nodeName is this node's name, which marks the EgressShards running on
 	// it as local members. Empty marks none.
@@ -199,7 +202,16 @@ func (g *egressGroup) run(ctx context.Context) {
 		case <-time.After(egressGroupDebounce):
 		}
 		g.sweep(ctx)
+		if g.afterSweep != nil {
+			g.afterSweep()
+		}
 	}
+}
+
+// storeLocators records the /64 locators the reachability watch filters on,
+// for a mode whose sweep does not.
+func (g *egressGroup) storeLocators(locators []netip.Prefix) {
+	g.locators.Store(&locators)
 }
 
 // policy is the group policy cfg asks for, for class.

@@ -15,7 +15,8 @@ const (
 	EgressShardStatShardDead   uint32 = 4
 	EgressShardStatParseFailed uint32 = 5
 	EgressShardStatLocal       uint32 = 6
-	EgressShardStatCount       uint32 = 7
+	EgressShardStatDedicated   uint32 = 7
+	EgressShardStatCount       uint32 = 8
 )
 
 // EgressShardStatNames maps each index to a short, stable, metrics-friendly
@@ -28,4 +29,5 @@ var EgressShardStatNames = map[uint32]string{
 	EgressShardStatShardDead:   "shard_dead",
 	EgressShardStatParseFailed: "parse_failed",
 	EgressShardStatLocal:       "local",
+	EgressShardStatDedicated:   "dedicated",
 }

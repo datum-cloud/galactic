@@ -28,6 +28,7 @@ type EgressControl struct {
 	groupRoutes *prometheus.GaugeVec
 	sweepErrors *prometheus.CounterVec
 	lastSweep   prometheus.Gauge
+	dedicated   *prometheus.GaugeVec
 }
 
 // NewEgressControl creates the series on the instrumentation library's
@@ -57,6 +58,12 @@ func NewEgressControl() *EgressControl {
 			Namespace: egressNamespace, Subsystem: egressSubsystem, Name: "last_successful_sweep_timestamp_seconds",
 			Help: "Unix time of the last egress route sweep that finished without an error.",
 		}),
+		dedicated: instmetrics.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: egressNamespace, Subsystem: egressSubsystem, Name: "dedicated_placements",
+			Help: "Workloads holding a dedicated-egress rule, by placement state: pinned (on the first shard of " +
+				"their ranking), failover, draining, held (attachment missing), gap (no usable shard, so ordinary " +
+				"placement), outside_vpc and unresolved.",
+		}, []string{"state"}),
 	}
 	for _, stage := range []string{"apply", "refresh", "watch", "close", "disable"} {
 		c.sweepErrors.WithLabelValues(stage)
@@ -98,6 +105,18 @@ func (c *EgressControl) SetGroupRoutes(byClass map[string]int) {
 	c.groupRoutes.Reset()
 	for class, n := range byClass {
 		c.groupRoutes.WithLabelValues(class).Set(float64(n))
+	}
+}
+
+// SetDedicatedPlacements records how many ruled workloads are in each
+// placement state.
+func (c *EgressControl) SetDedicatedPlacements(byState map[string]int) {
+	if c == nil {
+		return
+	}
+	c.dedicated.Reset()
+	for state, n := range byState {
+		c.dedicated.WithLabelValues(state).Set(float64(n))
 	}
 }
 
