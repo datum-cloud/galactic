@@ -15,6 +15,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -45,7 +46,11 @@ func (f *fakeExitTable) Sync(d map[egressroutemap.DedicatedKey]egressroutemap.De
 	return egressroutemap.DedicatedResult{Put: len(d)}, f.err
 }
 
-const exitTestNode = "node-1"
+const (
+	exitTestNode    = "node-1"
+	exitTestProject = "proj"
+	verbList        = "list"
+)
 
 func exitShard(name, sid string) bgpv1alpha1.EgressShard {
 	s := bgpv1alpha1.EgressShard{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace}}
@@ -60,12 +65,12 @@ func exitShard(name, sid string) bgpv1alpha1.EgressShard {
 func exitRule() bgpv1alpha1.EgressExitRule {
 	const att = "nic-1"
 	r := bgpv1alpha1.EgressExitRule{ObjectMeta: metav1.ObjectMeta{Name: "rule-" + att, Namespace: "ops"}}
-	r.Spec.WorkloadRef = bgpv1alpha1.EgressExitWorkloadRef{Namespace: "proj", VPCRef: "vpc-a", VPCAttachmentRef: att}
+	r.Spec.WorkloadRef = bgpv1alpha1.EgressExitWorkloadRef{Namespace: exitTestProject, VPCRef: "vpc-a", VPCAttachmentRef: att}
 	return r
 }
 
 func exitAttachment(name, node, subnet string) cloudv1alpha1.VPCAttachment {
-	a := cloudv1alpha1.VPCAttachment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "proj"}}
+	a := cloudv1alpha1.VPCAttachment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: exitTestProject}}
 	a.Spec.VPC.Name = "vpc-a"
 	a.Status.Node, a.Status.PodSubnet, a.Status.VRFInterface = node, subnet, "G000000010V"
 	return a
@@ -324,10 +329,11 @@ func galacticVerbs(t *testing.T) map[string][]string {
 // rules' status.
 func TestCNIRoleGrantsExactlyWhatPlacementNeeds(t *testing.T) {
 	verbs := galacticVerbs(t)
+	listWatch := []string{verbList, "watch"}
 	for res, want := range map[string][]string{
-		"egressexitrules": {"list", "watch"},
-		"vpcattachments":  {"list", "watch"},
-		"egressshards":    {"get", "list", "watch"},
+		"egressexitrules": listWatch,
+		"vpcattachments":  listWatch,
+		"egressshards":    {"get", verbList, "watch"},
 	} {
 		if got := verbs[res]; !slices.Equal(got, want) {
 			t.Errorf("galactic-cni verbs on %s = %v, want exactly %v", res, got, want)
@@ -371,7 +377,7 @@ func splitLines(s string) []string {
 // resolves no next hop for it, so the workload goes to the next-ranked one.
 func TestExitPlacementNeverPicksAShardOnThisNode(t *testing.T) {
 	shards := threeShards()
-	w := exitplacement.Workload{Namespace: "proj", Attachment: "nic-1"}
+	w := exitplacement.Workload{Namespace: exitTestProject, Attachment: "nic-1"}
 	var ranked []exitplacement.Shard
 	for _, s := range shards {
 		ranked = append(ranked, exitplacement.Shard{Name: s.Name})
@@ -410,13 +416,32 @@ func TestExitPlacementNeverPicksAShardOnThisNode(t *testing.T) {
 	}
 }
 
-func captureLogs(t *testing.T) *bytes.Buffer {
+// syncedBuffer is a log sink the test goroutine may read while a goroutine
+// under test writes.
+type syncedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncedBuffer) Write(b []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(b)
+}
+
+func (s *syncedBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+func captureLogs(t *testing.T) *syncedBuffer {
 	t.Helper()
-	var buf bytes.Buffer
+	buf := &syncedBuffer{}
 	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	slog.SetDefault(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(prev) })
-	return &buf
+	return buf
 }
 
 func TestTrimVPCAttachmentKeepsOnlyWhatPlacementReads(t *testing.T) {
@@ -431,7 +456,7 @@ func TestTrimVPCAttachmentKeepsOnlyWhatPlacementReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := got.(*cloudv1alpha1.VPCAttachment)
-	if a.Name != "nic-1" || a.Namespace != "proj" || a.Spec.VPC.Name != "vpc-a" || a.Status.Node != exitTestNode ||
+	if a.Name != "nic-1" || a.Namespace != exitTestProject || a.Spec.VPC.Name != "vpc-a" || a.Status.Node != exitTestNode ||
 		a.Status.PodSubnet != "fd00:aaaa::/80" || a.Status.VRFInterface != "G000000010V" {
 		t.Fatalf("a field placement reads was lost: %+v", a)
 	}
@@ -472,11 +497,8 @@ func TestAttachmentEventsKickOnlyForThisNode(t *testing.T) {
 
 func TestExitWatchThatNeverSyncsIsReported(t *testing.T) {
 	logs := captureLogs(t)
-	prev := exitWatchSyncGrace
-	exitWatchSyncGrace = 10 * time.Millisecond
-	t.Cleanup(func() { exitWatchSyncGrace = prev })
-
 	h := newExitHarness(t, exitSnapshot{Synced: false})
+	h.p.syncGrace = 10 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { h.p.watchSync(ctx); close(done) }()
@@ -492,10 +514,8 @@ func TestExitWatchThatNeverSyncsIsReported(t *testing.T) {
 }
 
 func TestExitWatchThatSyncsStopsTheStallCheck(t *testing.T) {
-	prev := exitWatchSyncGrace
-	exitWatchSyncGrace = 10 * time.Millisecond
-	t.Cleanup(func() { exitWatchSyncGrace = prev })
 	h := newExitHarness(t, exitSnapshot{Synced: true})
+	h.p.syncGrace = 10 * time.Millisecond
 	done := make(chan struct{})
 	go func() { h.p.watchSync(context.Background()); close(done) }()
 	select {

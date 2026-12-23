@@ -86,6 +86,10 @@ type exitPlacement struct {
 	locatorSink func([]netip.Prefix)
 
 	trigger chan struct{}
+	// syncGrace is how long watchSync waits before reporting an unsynced
+	// watch. Set at construction and never changed, so tests shorten it
+	// per instance.
+	syncGrace time.Duration
 
 	mu    sync.Mutex
 	timer *time.Timer
@@ -102,7 +106,8 @@ func newExitPlacement(
 	p := &exitPlacement{
 		nodeName: nodeName, pinDir: pinDir, inputs: inputs, placer: placer, metrics: ctl,
 		resolveRoute: egressroutemap.ResolveShardRoute, vrfTable: linkVRFTable,
-		trigger: make(chan struct{}, 1), last: map[exitplacement.Workload]exitplacement.State{},
+		syncGrace: exitWatchSyncGrace,
+		trigger:   make(chan struct{}, 1), last: map[exitplacement.Workload]exitplacement.State{},
 	}
 	p.open = func() (exitTable, func(), error) {
 		table, closer, err := egressroutemap.OpenPinnedDedicatedTable(pinDir)
@@ -540,9 +545,9 @@ func startExitPlacement(ctx context.Context, g *egressGroup, namespace string, c
 // never reports synced, so without this check placement would do nothing and
 // say nothing. It is stall detection, the one timer here besides the plan's
 // own deadlines.
-var exitWatchSyncGrace = 2 * time.Minute
+const exitWatchSyncGrace = 2 * time.Minute
 
-// watchSync reports a watch that has not synced within exitWatchSyncGrace, and
+// watchSync reports a watch that has not synced within p.syncGrace, and
 // every grace period after that until it does: an error log naming the likely
 // cause, the watch sweep error counter, and a synced gauge of 0. It sets the
 // gauge to 1 and returns once the watch has synced.
@@ -552,7 +557,7 @@ func (p *exitPlacement) watchSync(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(exitWatchSyncGrace):
+		case <-time.After(p.syncGrace):
 		}
 		snap, err := p.inputs.List(ctx)
 		if err == nil && snap.Synced {
@@ -564,6 +569,6 @@ func (p *exitPlacement) watchSync(ctx context.Context) {
 		slog.Error("Dedicated egress placement: the EgressExitRule, VPCAttachment and EgressShard watch has not synced; "+
 			"no workload is placed until it does. Check that galactic-cni may list and watch egressexitrules, "+
 			"vpcattachments and egressshards",
-			"after", exitWatchSyncGrace, "err", err)
+			"after", p.syncGrace, "err", err)
 	}
 }
