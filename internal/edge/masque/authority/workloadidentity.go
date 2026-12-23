@@ -319,12 +319,10 @@ func (c *WorkloadIdentityController) read(ctx context.Context) (*wiState, error)
 			st.hosts[strings.ToLower(e.Spec.Hostname)] = true
 		}
 	}
-	var pools galacticv1alpha1.EdgeServiceList
-	if err := c.Client.List(ctx, &pools,
-		client.MatchingLabels{tokenauth.LabelKey: tokenauth.LabelPool}); err != nil {
-		return nil, fmt.Errorf("list pools: %w", err)
+	var err error
+	if st.pools, err = workloadPools(ctx, c.Client); err != nil {
+		return nil, err
 	}
-	st.pools = pools.Items
 	var configs corev1.ConfigMapList
 	if err := c.Client.List(ctx, &configs, client.InNamespace(c.configNamespace()),
 		client.MatchingLabels{tokenauth.LabelKey: tokenauth.LabelConfig}); err != nil {
@@ -437,23 +435,16 @@ func (c *WorkloadIdentityController) reconcile(ctx context.Context, w *galacticv
 	if !c.served(cfg, st.hosts) {
 		return wiRefused(ReasonNotServed, "no endpoint of this cell answers for the configuration's audiences")
 	}
-	prefix, clientPool, err := parsePool(&w.Spec.Pool, vpc.Spec.Networks)
-	if err != nil {
-		return kept(wiRefused(ReasonInvalidSpec, "invalid pool: "+err.Error()))
-	}
-	if st.held.err != nil {
-		return transient(st.held.err)
-	}
-	probe := &Record{VPC: VPCRef{UID: vpcUID}, Assigned: &Assignment{Prefix: prefix, Pool: clientPool}}
-	if holder := st.held.holder(probe, "", st.records); holder != "" {
-		return kept(wiRefused(ReasonPrefixConflict, "the pool overlaps the ranges of "+holder))
-	}
+	name := tokenauth.ConfigMapName(vpcUID)
+	cm := st.configs[name]
 	existing, conflict := st.pool(&vpc, c.Provider)
+	ranges, note, refusal := st.settleRanges(w, &vpc, c.Provider, existing, cm)
+	if refusal != nil && ranges == nil {
+		return kept(*refusal)
+	}
 	if conflict != "" {
 		return wiRefused(ReasonPoolConflict, conflict)
 	}
-	name := tokenauth.ConfigMapName(vpcUID)
-	cm := st.configs[name]
 	if cm != nil && !ours(cm, c.Provider) {
 		return wiRefused(ReasonPoolConflict, "configuration "+name+": "+msgNotOurs)
 	}
@@ -483,15 +474,76 @@ func (c *WorkloadIdentityController) reconcile(ctx context.Context, w *galacticv
 		}
 		return transient(err)
 	}
-	if err := c.writePool(ctx, w, &vpc, existing, prefix, clientPool, refs); err != nil {
+	if err := c.writePool(ctx, w, &vpc, existing, ranges, refs); err != nil {
 		return transient(err)
 	}
 	if err := c.writeConfig(ctx, w, cm, name, data); err != nil {
 		return transient(err)
 	}
-	return wiOutcome{keepPools: []string{vpc.Namespace + "/" + PoolName(vpcUID)}, keepConfigs: []string{name},
-		report: true, ready: true, reason: ReasonApplied, vpcUID: vpcUID, cfg: cfg,
-		detail: fmt.Sprintf("revision %d is written for VPC %s", cfg.Revision, vpc.Namespace+"/"+vpc.Name)}
+	out := wiOutcome{report: true, ready: true, reason: ReasonApplied,
+		detail: fmt.Sprintf("revision %d is written for VPC %s", cfg.Revision, vpc.Namespace+"/"+vpc.Name) + note}
+	if refusal != nil {
+		out = *refusal
+	}
+	out.keepPools, out.keepConfigs = []string{vpc.Namespace + "/" + PoolName(vpcUID)}, []string{name}
+	out.vpcUID, out.cfg = vpcUID, cfg
+	return out
+}
+
+// settleRanges returns the ranges w's pool gets in vpc, whose pool is existing
+// and configuration cm: those w asks for, or, when they are refused, those of
+// the pool w already holds, beside the refusal to report. The ranges are nil
+// when they are refused and w holds no pool. note names what overlaps a pool
+// that is already written.
+func (st *wiState) settleRanges(w *galacticv1alpha1.NetworkWorkloadIdentity, vpc *cloudv1alpha1.VPC, provider string,
+	existing *galacticv1alpha1.EdgeService, cm *corev1.ConfigMap) (ranges *Assignment, note string, refusal *wiOutcome) {
+	asked, err := parsePool(&w.Spec.Pool, vpc.Spec.Networks)
+	if err != nil {
+		out := wiRefused(ReasonInvalidSpec, "invalid pool: "+err.Error())
+		refusal = &out
+	} else if note, refusal = st.judgeRanges(existing, string(vpc.UID), asked); refusal == nil {
+		return asked, note, nil
+	}
+	// The rest of w may take access away, so it doesn't wait for its ranges.
+	if !holdsBoth(w, provider, existing, cm) {
+		return nil, "", refusal
+	}
+	return poolRanges(existing), "", refusal
+}
+
+// holdsBoth reports whether w wrote both pool and cm, and neither is being
+// deleted.
+func holdsBoth(w *galacticv1alpha1.NetworkWorkloadIdentity, provider string, pool *galacticv1alpha1.EdgeService,
+	cm *corev1.ConfigMap) bool {
+	return pool != nil && cm != nil && ours(cm, provider) && beingDeleted(pool, cm) == nil &&
+		pool.Annotations[AnnotationWorkloadIdentityOwner] == string(w.UID) &&
+		cm.Annotations[AnnotationWorkloadIdentityOwner] == string(w.UID)
+}
+
+// judgeRanges says why a pool of ranges can't be written for the VPC with UID
+// vpcUID, whose pool is existing, or returns no refusal. It never refuses a
+// pool already written with these ranges, and note then names what overlaps
+// it. The refusal is an error when what else holds ranges could not be read.
+func (st *wiState) judgeRanges(existing *galacticv1alpha1.EdgeService, vpcUID string, ranges *Assignment) (
+	note string, refusal *wiOutcome) {
+	// A written pool held its ranges first. What comes to overlap it never
+	// holds back a change of its settings, which may take access away.
+	written := sameAssignment(poolRanges(existing), ranges)
+	if st.held.err != nil {
+		if written {
+			return "", nil
+		}
+		return "", &wiOutcome{err: st.held.err}
+	}
+	switch holder := st.held.holder(&Record{VPC: VPCRef{UID: vpcUID}, Assigned: ranges}, "", st.records); {
+	case holder == "":
+		return "", nil
+	case written:
+		return "; its pool, written first, overlaps the ranges of " + holder, nil
+	default:
+		out := wiRefused(ReasonPrefixConflict, "the pool overlaps the ranges of "+holder)
+		return "", &out
+	}
 }
 
 // heldByAnother names the present, enabled resource other than the one with
@@ -669,25 +721,54 @@ func (c *WorkloadIdentityController) served(cfg *workloadidentity.Config, hosts 
 // parsePool parses p, whose ranges must lie inside one of networks and apart
 // from each other.
 func parsePool(p *galacticv1alpha1.NetworkWorkloadIdentityPool,
-	networks []cloudv1alpha1.Network) (netip.Prefix, netip.Prefix, error) {
+	networks []cloudv1alpha1.Network) (*Assignment, error) {
 	prefix, err := netip.ParsePrefix(p.Prefix)
 	if err != nil || !prefix.Addr().Is6() || prefix != prefix.Masked() || prefix.Bits() > 96 {
-		return netip.Prefix{}, netip.Prefix{}, fmt.Errorf("prefix %q is not a masked IPv6 prefix of /96 or shorter",
+		return nil, fmt.Errorf("prefix %q is not a masked IPv6 prefix of /96 or shorter",
 			p.Prefix)
 	}
 	pool, err := netip.ParsePrefix(p.ClientPool)
 	if err != nil || !pool.Addr().Is6() || pool != pool.Masked() {
-		return netip.Prefix{}, netip.Prefix{}, fmt.Errorf("clientPool %q is not a masked IPv6 prefix", p.ClientPool)
+		return nil, fmt.Errorf("clientPool %q is not a masked IPv6 prefix", p.ClientPool)
 	}
 	if prefix.Overlaps(pool) {
-		return netip.Prefix{}, netip.Prefix{}, errors.New("prefix and clientPool overlap")
+		return nil, errors.New("prefix and clientPool overlap")
 	}
 	for _, r := range []netip.Prefix{prefix, pool} {
 		if !inNetworks(networks, r) {
-			return netip.Prefix{}, netip.Prefix{}, fmt.Errorf("range %s is outside the VPC's networks", r)
+			return nil, fmt.Errorf("range %s is outside the VPC's networks", r)
 		}
 	}
-	return prefix, pool, nil
+	return &Assignment{Prefix: prefix, Pool: pool}, nil
+}
+
+// workloadPools lists the workload identity pools opts select, those an
+// operator applied included.
+func workloadPools(ctx context.Context, c client.Client, opts ...client.ListOption) (
+	[]galacticv1alpha1.EdgeService, error) {
+	var pools galacticv1alpha1.EdgeServiceList
+	if err := c.List(ctx, &pools,
+		append(opts, client.MatchingLabels{tokenauth.LabelKey: tokenauth.LabelPool})...); err != nil {
+		return nil, fmt.Errorf("list workload identity pools: %w", err)
+	}
+	return pools.Items, nil
+}
+
+// poolRanges returns the ranges of a pool the authority writes, or nil when
+// pool is nil or doesn't grant one prefix and a client pool.
+func poolRanges(pool *galacticv1alpha1.EdgeService) *Assignment {
+	if pool == nil || len(pool.Spec.Prefixes) != 1 {
+		return nil
+	}
+	prefix, err := netip.ParsePrefix(pool.Spec.Prefixes[0])
+	if err != nil {
+		return nil
+	}
+	clients, err := netip.ParsePrefix(pool.Spec.ClientPool)
+	if err != nil {
+		return nil
+	}
+	return &Assignment{Prefix: prefix, Pool: clients}
 }
 
 // pool returns the authority's pool for vpc, if it exists, or why vpc's pool
@@ -752,14 +833,14 @@ func (c *WorkloadIdentityController) policies(ctx context.Context, w *galacticv1
 
 // writePool creates vpc's pool for w, or updates existing when it differs.
 func (c *WorkloadIdentityController) writePool(ctx context.Context, w *galacticv1alpha1.NetworkWorkloadIdentity,
-	vpc *cloudv1alpha1.VPC, existing *galacticv1alpha1.EdgeService, prefix, clientPool netip.Prefix,
+	vpc *cloudv1alpha1.VPC, existing *galacticv1alpha1.EdgeService, ranges *Assignment,
 	refs *galacticv1alpha1.TrafficPolicyBindingSpec) error {
 	spec := galacticv1alpha1.EdgeServiceSpec{
 		ProviderRef:   galacticv1alpha1.EdgeProviderReference{Name: c.Provider},
 		VPCRef:        galacticv1alpha1.EdgeVPCReference{Name: vpc.Name, UID: string(vpc.UID)},
 		Capabilities:  []string{packetAccess, prefixReachability},
-		Prefixes:      []string{prefix.String()},
-		ClientPool:    clientPool.String(),
+		Prefixes:      []string{ranges.Prefix.String()},
+		ClientPool:    ranges.Pool.String(),
 		TrafficPolicy: refs,
 	}
 	labels := map[string]string{tokenauth.LabelKey: tokenauth.LabelPool, LabelManagedBy: ManagedByWorkloadIdentity,
@@ -784,7 +865,7 @@ func (c *WorkloadIdentityController) writePool(ctx context.Context, w *galacticv
 		if err := c.Client.Create(ctx, p); err != nil {
 			return fmt.Errorf("create pool %s/%s: %w", p.Namespace, p.Name, err)
 		}
-		c.log().Info("workload identity pool written", "pool", p.Namespace+"/"+p.Name, "prefix", prefix,
+		c.log().Info("workload identity pool written", "pool", p.Namespace+"/"+p.Name, "prefix", ranges.Prefix,
 			"networkWorkloadIdentity", w.Name)
 		return nil
 	}
@@ -798,7 +879,7 @@ func (c *WorkloadIdentityController) writePool(ctx context.Context, w *galacticv
 	if err := c.Client.Update(ctx, p); err != nil {
 		return fmt.Errorf("update pool %s/%s: %w", p.Namespace, p.Name, err)
 	}
-	c.log().Info("workload identity pool updated", "pool", p.Namespace+"/"+p.Name, "prefix", prefix,
+	c.log().Info("workload identity pool updated", "pool", p.Namespace+"/"+p.Name, "prefix", ranges.Prefix,
 		"networkWorkloadIdentity", w.Name)
 	return nil
 }
@@ -900,7 +981,7 @@ func (c *WorkloadIdentityController) report(ctx context.Context, w *galacticv1al
 		status.ObservedGeneration = w.Generation
 	}
 	switch {
-	case out.ready:
+	case out.cfg != nil:
 		status.VPCUID, status.Revision = out.vpcUID, out.cfg.Revision
 		at := metav1.NewTime(out.cfg.RenderedAt)
 		status.RenderedAt = &at

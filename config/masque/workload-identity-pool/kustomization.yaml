@@ -25,9 +25,12 @@
 #     each other, from the ranges of the VPC's grant authority ledgers
 #     (masque-authority ledger init --connectors, --pools), and from the
 #     pools of other cells. Core refuses the later of two EdgeServices whose
-#     prefixes or client pools overlap in a VPC, and the ledger doesn't know
-#     this pool. A /96 holds 65,536 /112s, one per session; a /120 gives the
-#     provider pods' attachments 256 addresses.
+#     prefixes or client pools overlap in a VPC. Once this pool is applied,
+#     ledger init refuses a ledger over it, but nothing checks the pool
+#     against a ledger, or an authorized key with assigned ranges, that was
+#     there first. Such a key then reports PrefixConflict, naming this VPC's
+#     pool, and can't start another session. A /96 holds 65,536 /112s, one per
+#     session; a /120 gives the provider pods' attachments 256 addresses.
 #   - Name the network's TrafficPolicies, in the VPC's namespace. A missing
 #     policy denies everything in its direction.
 #   - A namespace that holds more than one VPC needs a nameSuffix per pool.

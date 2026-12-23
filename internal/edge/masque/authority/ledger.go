@@ -119,7 +119,8 @@ type Ledgers struct {
 // disjoint IPv6 /80s inside one of the VPC's networks, and vpc's UID must be
 // the live VPC's. It refuses to replace an existing ledger, to create one
 // while an EdgeService the authority issued for the VPC in cell exists, and
-// to create one whose ranges overlap those of any other ledger of the VPC.
+// to create one whose ranges overlap those of any other ledger of the VPC, of
+// a key's assigned ranges or of the VPC's workload identity pool.
 func (s Ledgers) Init(ctx context.Context, vpc VPCRef, cell string, connectors, pools netip.Prefix) error {
 	if errs := validation.IsDNS1123Label(cell); len(errs) > 0 {
 		return fmt.Errorf("cell %q: %v", cell, errs)
@@ -182,6 +183,9 @@ func (s Ledgers) Init(ctx context.Context, vpc VPCRef, cell string, connectors, 
 	if err := s.clearOfAssigned(ctx, vpc, connectors, pools); err != nil {
 		return err
 	}
+	if err := s.clearOfWorkloadPools(ctx, vpc, connectors, pools); err != nil {
+		return err
+	}
 	l := &Ledger{VPC: vpc, Cell: cell, Connectors: connectors, Pools: pools, Entries: []Entry{}}
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
 		Namespace: s.Namespace, Name: LedgerName(vpc.UID, cell),
@@ -233,6 +237,26 @@ func (s Ledgers) clearOfAssigned(ctx context.Context, vpc VPCRef, ranges ...neti
 			if p.Overlaps(r.Assigned.Prefix) || p.Overlaps(r.Assigned.Pool) {
 				return fmt.Errorf("range %s overlaps the ranges assigned to key %s on %s", p, r.PublicKey,
 					r.EndpointHostname)
+			}
+		}
+	}
+	return nil
+}
+
+// clearOfWorkloadPools refuses ledger ranges that overlap a workload identity
+// pool of vpc, whose sessions take their addresses from it.
+func (s Ledgers) clearOfWorkloadPools(ctx context.Context, vpc VPCRef, ranges ...netip.Prefix) error {
+	pools, err := workloadPools(ctx, s.Client, client.InNamespace(vpc.Namespace))
+	if err != nil {
+		return err
+	}
+	for i := range pools {
+		if pools[i].Spec.VPCRef.UID != vpc.UID {
+			continue
+		}
+		for _, p := range ranges {
+			if carries(&pools[i], p) {
+				return fmt.Errorf("range %s overlaps the workload identity pool of VPC %s", p, vpc.Selector())
 			}
 		}
 	}
