@@ -19,6 +19,7 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -197,6 +198,7 @@ func (p *exitPlacement) sweep(ctx context.Context) (time.Time, error) {
 	if !snap.Synced {
 		return time.Time{}, nil
 	}
+	p.metrics.SetDedicatedWatchSynced(true)
 	table, closeTable, err := p.open()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -331,7 +333,15 @@ func (p *exitPlacement) report(plan exitplacement.Plan) {
 		counts[string(pl.State)]++
 		now[pl.Workload] = pl.State
 		if before, seen := p.last[pl.Workload]; !seen || before != pl.State {
-			slog.Info("Dedicated egress placement", "workload", pl.Workload.String(), "state", string(pl.State),
+			level := slog.LevelInfo
+			if pl.State == exitplacement.StateGap {
+				// No usable shard: the workload's flows fall back to ordinary
+				// placement and replies to its dedicated addresses may not
+				// return. The shard programming task shows it in rule status.
+				level = slog.LevelWarn
+			}
+			slog.Log(context.Background(), level, "Dedicated egress placement",
+				"workload", pl.Workload.String(), "state", string(pl.State),
 				"active", pl.Active, "standby", pl.Standby)
 		}
 	}
@@ -367,10 +377,76 @@ func (c *cacheExitInputs) List(ctx context.Context) (exitSnapshot, error) {
 	return snap, nil
 }
 
+// trimVPCAttachment is the cache transform for VPCAttachments. Every node
+// lists and watches every attachment in the cluster, because the CRD declares
+// no selectable field a server-side selector on status.node could use, so each
+// object is cut down to what placement reads before it is stored. An
+// attachment on another node keeps only its identity and node, which is enough
+// to tell it is not ours; the block and VRF are kept for this node's
+// attachments alone. Scale assumption: the cluster's attachment count times a
+// few hundred bytes of identity fits comfortably in galactic-cni's memory, and
+// the list on start is one request per node.
+func trimVPCAttachment(nodeName string) toolscache.TransformFunc {
+	return func(obj any) (any, error) {
+		a, ok := obj.(*cloudv1alpha1.VPCAttachment)
+		if !ok {
+			return obj, nil
+		}
+		out := &cloudv1alpha1.VPCAttachment{
+			TypeMeta: a.TypeMeta,
+			ObjectMeta: metav1.ObjectMeta{
+				Name: a.Name, Namespace: a.Namespace, UID: a.UID, ResourceVersion: a.ResourceVersion,
+				DeletionTimestamp: a.DeletionTimestamp,
+			},
+		}
+		out.Spec.VPC = a.Spec.VPC
+		out.Status.Node = a.Status.Node
+		if a.Status.Node == nodeName {
+			out.Status.PodSubnet = a.Status.PodSubnet
+			out.Status.VRFInterface = a.Status.VRFInterface
+		}
+		return out, nil
+	}
+}
+
+// attachmentEventHandler kicks onChange for a VPCAttachment event only when the
+// attachment is on this node before or after it, so another node's churn does
+// not cause a pass here.
+func attachmentEventHandler(nodeName string, onChange func()) toolscache.ResourceEventHandler {
+	onNode := func(obj any) bool {
+		if tomb, ok := obj.(toolscache.DeletedFinalStateUnknown); ok {
+			obj = tomb.Obj
+		}
+		a, ok := obj.(*cloudv1alpha1.VPCAttachment)
+		return !ok || a.Status.Node == nodeName
+	}
+	return toolscache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj any) {
+			if onNode(obj) {
+				onChange()
+			}
+		},
+		UpdateFunc: func(oldObj, newObj any) {
+			if onNode(oldObj) || onNode(newObj) {
+				onChange()
+			}
+		},
+		DeleteFunc: func(obj any) {
+			if onNode(obj) {
+				onChange()
+			}
+		},
+	}
+}
+
 // startExitPlacementWatch starts informers on EgressExitRules, VPCAttachments
 // and the namespace's EgressShards for the life of ctx, kicking onChange on
-// every event. It returns once they are registered, not once they have synced.
-func startExitPlacementWatch(ctx context.Context, shardNamespace string, onChange func()) (exitInputs, error) {
+// every event that can change a placement on nodeName. It returns once they
+// are registered, not once they have synced; see watchSync for a watch that
+// never does.
+func startExitPlacementWatch(
+	ctx context.Context, shardNamespace, nodeName string, onChange func(),
+) (exitInputs, error) {
 	restConfig, err := newRestConfigFn()
 	if err != nil {
 		return nil, fmt.Errorf("load in-cluster config: %w", err)
@@ -378,20 +454,24 @@ func startExitPlacementWatch(ctx context.Context, shardNamespace string, onChang
 	c, err := cache.New(restConfig, cache.Options{
 		Scheme: scheme,
 		ByObject: map[client.Object]cache.ByObject{
-			&bgpv1alpha1.EgressShard{}: {Namespaces: map[string]cache.Config{shardNamespace: {}}},
+			&bgpv1alpha1.EgressShard{}:     {Namespaces: map[string]cache.Config{shardNamespace: {}}},
+			&cloudv1alpha1.VPCAttachment{}: {Transform: trimVPCAttachment(nodeName)},
 		},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create dedicated egress cache: %w", err)
 	}
-	handler := toolscache.ResourceEventHandlerFuncs{
+	all := toolscache.ResourceEventHandlerFuncs{
 		AddFunc:    func(any) { onChange() },
 		UpdateFunc: func(any, any) { onChange() },
 		DeleteFunc: func(any) { onChange() },
 	}
-	for _, obj := range []client.Object{
-		&bgpv1alpha1.EgressExitRule{}, &cloudv1alpha1.VPCAttachment{}, &bgpv1alpha1.EgressShard{},
-	} {
+	handlers := map[client.Object]toolscache.ResourceEventHandler{
+		&bgpv1alpha1.EgressExitRule{}:  all,
+		&cloudv1alpha1.VPCAttachment{}: attachmentEventHandler(nodeName, onChange),
+		&bgpv1alpha1.EgressShard{}:     all,
+	}
+	for obj, handler := range handlers {
 		informer, err := c.GetInformer(ctx, obj, cache.BlockUntilSynced(false))
 		if err != nil {
 			return nil, fmt.Errorf("get %T informer: %w", obj, err)
@@ -432,7 +512,7 @@ func startExitPlacement(ctx context.Context, g *egressGroup, namespace string, c
 		slog.Error("Dedicated egress placement disabled", "err", err)
 		return
 	}
-	inputs, err := startExitPlacementFn(ctx, namespace, p.kick)
+	inputs, err := startExitPlacementFn(ctx, namespace, g.nodeName, p.kick)
 	if err != nil {
 		slog.Error("Dedicated egress placement: the rule watch failed to start; workloads keep ordinary placement",
 			"err", err)
@@ -449,6 +529,41 @@ func startExitPlacement(ctx context.Context, g *egressGroup, namespace string, c
 		p.locatorSink = g.storeLocators
 	}
 	go p.run(ctx)
+	go p.watchSync(ctx)
 	p.kick()
 	slog.Info("Dedicated egress placement running", "drainLimit", drain, "resource_namespace", namespace)
+}
+
+// exitWatchSyncGrace is how long the informers get to list the cluster before
+// a watch that has not synced is reported. A watch whose list or watch call is
+// refused, as when the node's role lacks the permission, retries forever and
+// never reports synced, so without this check placement would do nothing and
+// say nothing. It is stall detection, the one timer here besides the plan's
+// own deadlines.
+var exitWatchSyncGrace = 2 * time.Minute
+
+// watchSync reports a watch that has not synced within exitWatchSyncGrace, and
+// every grace period after that until it does: an error log naming the likely
+// cause, the watch sweep error counter, and a synced gauge of 0. It sets the
+// gauge to 1 and returns once the watch has synced.
+func (p *exitPlacement) watchSync(ctx context.Context) {
+	p.metrics.SetDedicatedWatchSynced(false)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(exitWatchSyncGrace):
+		}
+		snap, err := p.inputs.List(ctx)
+		if err == nil && snap.Synced {
+			p.metrics.SetDedicatedWatchSynced(true)
+			return
+		}
+		p.metrics.SetDedicatedWatchSynced(false)
+		p.metrics.SweepError("watch")
+		slog.Error("Dedicated egress placement: the EgressExitRule, VPCAttachment and EgressShard watch has not synced; "+
+			"no workload is placed until it does. Check that galactic-cni may list and watch egressexitrules, "+
+			"vpcattachments and egressshards",
+			"after", exitWatchSyncGrace, "err", err)
+	}
 }

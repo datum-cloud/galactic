@@ -5,13 +5,16 @@
 package installer
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -266,39 +269,74 @@ func TestParseExitDrainLimit(t *testing.T) {
 	}
 }
 
-// TestCNIRoleGrantsOnlyListAndWatchOnExitRules keeps the node's access to
-// rules to what an informer needs.
-func TestCNIRoleGrantsOnlyListAndWatchOnExitRules(t *testing.T) {
+// galacticVerbs returns, for galactic-cni's ClusterRole, the union of the verbs
+// every rule grants on each galactic.datumapis.com resource. A rule that uses
+// a wildcard group, resource or verb is reported as an error, since a wildcard
+// would grant more than the lists below say.
+func galacticVerbs(t *testing.T) map[string][]string {
+	t.Helper()
 	raw, err := os.ReadFile("../../config/galactic-cni/rbac.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var found bool
+	out := map[string][]string{}
 	for _, doc := range splitYAMLDocs(string(raw)) {
 		var role struct {
-			Kind  string `json:"kind"`
+			Kind     string `json:"kind"`
+			Metadata struct {
+				Name string `json:"name"`
+			} `json:"metadata"`
 			Rules []struct {
+				APIGroups []string `json:"apiGroups"`
 				Resources []string `json:"resources"`
 				Verbs     []string `json:"verbs"`
 			} `json:"rules"`
 		}
-		if err := yaml.Unmarshal([]byte(doc), &role); err != nil || role.Kind != "ClusterRole" {
+		if err := yaml.Unmarshal([]byte(doc), &role); err != nil || role.Kind != "ClusterRole" ||
+			role.Metadata.Name != "galactic-cni" {
 			continue
 		}
 		for _, r := range role.Rules {
-			if slices.Contains(r.Resources, "egressexitrules") {
-				found = true
-				if want := []string{"list", "watch"}; !slices.Equal(r.Verbs, want) || len(r.Resources) != 1 {
-					t.Errorf("egressexitrules rule = %v %v, want only %v", r.Resources, r.Verbs, want)
-				}
+			if !slices.Contains(r.APIGroups, "galactic.datumapis.com") && !slices.Contains(r.APIGroups, "*") {
+				continue
 			}
-			if slices.Contains(r.Resources, "vpcattachments") && slices.Contains(r.Verbs, "create") {
-				t.Errorf("vpcattachments must stay read-only: %v", r.Verbs)
+			if slices.Contains(r.APIGroups, "*") || slices.Contains(r.Resources, "*") || slices.Contains(r.Verbs, "*") {
+				t.Errorf("galactic-cni has a wildcard rule: %v %v %v", r.APIGroups, r.Resources, r.Verbs)
+			}
+			for _, res := range r.Resources {
+				out[res] = append(out[res], r.Verbs...)
 			}
 		}
 	}
-	if !found {
-		t.Fatal("galactic-cni has no rule for egressexitrules")
+	for res, verbs := range out {
+		slices.Sort(verbs)
+		out[res] = slices.Compact(verbs)
+	}
+	if len(out) == 0 {
+		t.Fatal("found no galactic.datumapis.com rules for the galactic-cni ClusterRole")
+	}
+	return out
+}
+
+// TestCNIRoleGrantsExactlyWhatPlacementNeeds asserts the whole verb set, across
+// every rule, for the resources dedicated egress placement reads. It reads
+// rules and attachments through informers and never writes either, nor the
+// rules' status.
+func TestCNIRoleGrantsExactlyWhatPlacementNeeds(t *testing.T) {
+	verbs := galacticVerbs(t)
+	for res, want := range map[string][]string{
+		"egressexitrules": {"list", "watch"},
+		"vpcattachments":  {"list", "watch"},
+		"egressshards":    {"get", "list", "watch"},
+	} {
+		if got := verbs[res]; !slices.Equal(got, want) {
+			t.Errorf("galactic-cni verbs on %s = %v, want exactly %v", res, got, want)
+		}
+	}
+	for _, res := range []string{"egressexitrules/status", "vpcattachments/status", "egressshards/status"} {
+		if got, ok := verbs[res]; ok {
+			t.Errorf("galactic-cni has a rule on %s: %v", res, got)
+		}
 	}
 }
 
@@ -326,4 +364,176 @@ func splitLines(s string) []string {
 		}
 	}
 	return append(out, s[start:])
+}
+
+// TestExitPlacementNeverPicksAShardOnThisNode keeps the known mismatch with a
+// consumer that takes the first-ranked shard: the node ranks its own shard but
+// resolves no next hop for it, so the workload goes to the next-ranked one.
+func TestExitPlacementNeverPicksAShardOnThisNode(t *testing.T) {
+	shards := threeShards()
+	w := exitplacement.Workload{Namespace: "proj", Attachment: "nic-1"}
+	var ranked []exitplacement.Shard
+	for _, s := range shards {
+		ranked = append(ranked, exitplacement.Shard{Name: s.Name})
+	}
+	ranked = exitplacement.Rank(w, ranked)
+	for i := range shards {
+		if shards[i].Name == ranked[0].Name {
+			shards[i].Spec.TargetRef.Name = exitTestNode
+		}
+	}
+	h := newExitHarness(t, exitSnapshot{
+		Synced:      true,
+		Rules:       []bgpv1alpha1.EgressExitRule{exitRule()},
+		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment("nic-1", exitTestNode, "fd00:aaaa::/80")},
+		Shards:      shards,
+	})
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var localSID string
+	for _, s := range shards {
+		if s.Name == ranked[0].Name {
+			localSID = s.Status.ShardSID
+		}
+	}
+	if len(h.table.desired) != 1 {
+		t.Fatalf("rows = %v", h.table.desired)
+	}
+	for _, r := range h.table.desired {
+		if got := net.IP(r.SID.AsSlice()).String(); got == net.ParseIP(localSID).String() {
+			t.Fatalf("the workload was placed on the shard on this node, %s", localSID)
+		}
+	}
+	if len(h.table.sids) != 3 {
+		t.Fatalf("locator SIDs = %v: the local shard is still a candidate", h.table.sids)
+	}
+}
+
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
+func TestTrimVPCAttachmentKeepsOnlyWhatPlacementReads(t *testing.T) {
+	full := exitAttachment("nic-1", exitTestNode, "fd00:aaaa::/80")
+	full.Labels = map[string]string{"big": "label"}
+	full.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "x"}}
+	full.Status.PodName, full.Status.ContainerID = "pod", "container"
+	full.Spec.Interface.Addresses = []cloudv1alpha1.IPAddress{"fd00::1/64"}
+
+	got, err := trimVPCAttachment(exitTestNode)(&full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := got.(*cloudv1alpha1.VPCAttachment)
+	if a.Name != "nic-1" || a.Namespace != "proj" || a.Spec.VPC.Name != "vpc-a" || a.Status.Node != exitTestNode ||
+		a.Status.PodSubnet != "fd00:aaaa::/80" || a.Status.VRFInterface != "G000000010V" {
+		t.Fatalf("a field placement reads was lost: %+v", a)
+	}
+	if a.Labels != nil || a.ManagedFields != nil || a.Status.PodName != "" || a.Status.ContainerID != "" ||
+		a.Spec.Interface.Addresses != nil {
+		t.Fatalf("a field placement does not read was kept: %+v", a)
+	}
+
+	other := exitAttachment("nic-9", "other-node", "fd00:bbbb::/80")
+	got, err = trimVPCAttachment(exitTestNode)(&other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o := got.(*cloudv1alpha1.VPCAttachment); o.Status.Node != "other-node" || o.Status.PodSubnet != "" ||
+		o.Status.VRFInterface != "" {
+		t.Fatalf("another node's attachment kept its block or VRF: %+v", o)
+	}
+}
+
+func TestAttachmentEventsKickOnlyForThisNode(t *testing.T) {
+	kicks := 0
+	h := attachmentEventHandler(exitTestNode, func() { kicks++ })
+	mine, other := exitAttachment("a", exitTestNode, ""), exitAttachment("b", "other-node", "")
+	h.OnAdd(&other, false)
+	h.OnDelete(&other)
+	h.OnUpdate(&other, &other)
+	if kicks != 0 {
+		t.Fatalf("another node's events kicked %d times", kicks)
+	}
+	h.OnAdd(&mine, false)
+	h.OnUpdate(&other, &mine) // an attachment arriving on this node
+	h.OnUpdate(&mine, &other) // one leaving it
+	h.OnDelete(&mine)
+	if kicks != 4 {
+		t.Fatalf("this node's events kicked %d times, want 4", kicks)
+	}
+}
+
+func TestExitWatchThatNeverSyncsIsReported(t *testing.T) {
+	logs := captureLogs(t)
+	prev := exitWatchSyncGrace
+	exitWatchSyncGrace = 10 * time.Millisecond
+	t.Cleanup(func() { exitWatchSyncGrace = prev })
+
+	h := newExitHarness(t, exitSnapshot{Synced: false})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { h.p.watchSync(ctx); close(done) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(logs.String(), "has not synced") && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if out := logs.String(); !strings.Contains(out, "level=ERROR") || !strings.Contains(out, "list and watch") {
+		t.Fatalf("no error naming the permission was logged:\n%s", out)
+	}
+}
+
+func TestExitWatchThatSyncsStopsTheStallCheck(t *testing.T) {
+	prev := exitWatchSyncGrace
+	exitWatchSyncGrace = 10 * time.Millisecond
+	t.Cleanup(func() { exitWatchSyncGrace = prev })
+	h := newExitHarness(t, exitSnapshot{Synced: true})
+	done := make(chan struct{})
+	go func() { h.p.watchSync(context.Background()); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watchSync kept running after the watch synced")
+	}
+}
+
+func TestExitPlacementLogsAGapAtWarning(t *testing.T) {
+	logs := captureLogs(t)
+	h := newExitHarness(t, exitSnapshot{
+		Synced:      true,
+		Rules:       []bgpv1alpha1.EgressExitRule{exitRule()},
+		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment("nic-1", exitTestNode, "fd00:aaaa::/80")},
+		Shards:      threeShards(),
+	})
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(logs.String(), "level=WARN") {
+		t.Fatalf("a healthy placement logged a warning:\n%s", logs.String())
+	}
+	for _, s := range threeShards() {
+		h.down[s.Status.ShardSID] = true
+	}
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	out := logs.String()
+	if !strings.Contains(out, "level=WARN") || !strings.Contains(out, "state=gap") {
+		t.Fatalf("the gap was not logged at warning:\n%s", out)
+	}
+	n := strings.Count(out, "state=gap")
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(logs.String(), "state=gap"); got != n {
+		t.Fatalf("an unchanged gap was logged again: %d lines, was %d", got, n)
+	}
 }

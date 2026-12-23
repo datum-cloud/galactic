@@ -66,7 +66,7 @@ type Rule struct {
 // Shard is one NAT shard as the placing node sees it.
 type Shard struct {
 	// Name is the EgressShard's name. It is the shard's identity for ranking,
-	// so it must be the same on every node and on the shard itself.
+	// so a consumer that must agree with the node has to use the same names.
 	Name string
 	// Alive reports that this node can reach the shard: its SID resolves to
 	// an uplink neighbor. A shard running on the placing node is not alive
@@ -148,9 +148,11 @@ type Plan struct {
 }
 
 // Rank orders shards for a workload by rendezvous hashing, highest score
-// first. The order depends only on the workload and the shard names, so it is
-// the same on every node and on the shard. Shards sharing a name are not
-// expected; ties fall back to name order.
+// first. The order depends only on the workload and the names in the list, so
+// it is the same for anything that ranks the same set of shards. It does not
+// say which shard a node picks: a node skips shards it cannot use, and never
+// picks one running on itself. Shards sharing a name are not expected; ties
+// fall back to name order.
 func Rank(w Workload, shards []Shard) []Shard {
 	type scored struct {
 		shard Shard
@@ -190,6 +192,11 @@ func ValidateDrainLimit(d time.Duration) error {
 // Placer holds the state placement needs across passes: when each shard began
 // draining, and each workload's last placement. It is not safe for concurrent
 // use.
+//
+// All of it is in memory. A galactic-cni restart during a drain loses the time
+// each shard began draining, so the drain limit starts again from the first
+// pass after the restart. The rows already in the datapath survive, so no flow
+// moves because of the restart. This is accepted.
 type Placer struct {
 	clock      Clock
 	drainLimit time.Duration
@@ -220,11 +227,20 @@ func NewPlacer(clock Clock, drainLimit time.Duration) (*Placer, error) {
 	}, nil
 }
 
-// Plan places every rule's workload. shards is every shard that can serve
-// ruled workloads, usable or not, so the ranking does not depend on this
-// node's view of their health. attachments is what this node resolved for the
-// workloads it hosts. Rules for the same workload after the first are
-// ignored.
+// Plan places every rule's workload.
+//
+// shards is the candidate set: the shards the caller ranks, each marked Alive
+// and Draining from this node's view. The caller has already dropped a shard
+// that is not Programmed and Ready, has no SID or is being deleted, so such a
+// shard is not ranked. Beyond that, a shard that is unreachable or draining is
+// kept in the list, so this node's view of its health does not change the
+// order, only which shard is picked. A consumer that must agree with the node,
+// such as the advertisement of a rule's prefixes, has to rank the same
+// candidate set; see the package documentation for the contract and for the
+// local-shard exception.
+//
+// attachments is what this node resolved for the workloads it hosts. Rules for
+// the same workload after the first are ignored.
 func (p *Placer) Plan(rules []Rule, shards []Shard, attachments map[Workload]Attachment) Plan {
 	now := p.clock.Now()
 	p.observeDrains(shards, now)

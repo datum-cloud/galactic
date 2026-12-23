@@ -280,3 +280,31 @@ func TestDrainLimitValidation(t *testing.T) {
 		t.Errorf("NewPlacer refused the maximum: %v", err)
 	}
 }
+
+// TestShardOnThePlacingNodeIsRankedButNeverActive pins the known mismatch the
+// package documentation states: the node ranks a shard that runs on it, but
+// never picks it, so a consumer that takes the first-ranked shard disagrees with
+// the node for that workload.
+func TestShardOnThePlacingNodeIsRankedButNeverActive(t *testing.T) {
+	p := newPlacer(t, newClock())
+	r := rule("ns", "nic")
+	atts := map[Workload]Attachment{r.Workload: attach("vpc-a", 7, "fd00::/96")}
+	list := shards("s1", "s2", "s3")
+	ranked := Rank(r.Workload, list)
+	local := ranked[0].Name
+	// The caller marks a shard that runs on the placing node as not Alive.
+	list = setShard(list, local, func(s *Shard) { s.Alive = false })
+
+	pl := only(t, p.Plan([]Rule{r}, list, atts))
+	if pl.Active != ranked[1].Name || pl.State != StateFailover {
+		t.Fatalf("placement = %+v, want the second-ranked shard %s in failover", pl, ranked[1].Name)
+	}
+	if pl.Active == local || pl.Standby == local {
+		t.Fatalf("placement %+v uses the local shard %s", pl, local)
+	}
+	// The ranking itself is unchanged by the local shard, which is what a
+	// consumer ranking the same set sees as the first choice.
+	if got := Rank(r.Workload, list)[0].Name; got != local {
+		t.Fatalf("first-ranked shard = %s, want the local shard %s", got, local)
+	}
+}
