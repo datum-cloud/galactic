@@ -1,0 +1,614 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package natmap
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"time"
+
+	"github.com/cilium/ebpf"
+	"golang.org/x/sys/unix"
+
+	"go.datum.net/galactic/internal/config"
+	"go.datum.net/galactic/internal/plumbing/ebpf/natprog"
+)
+
+// ExitMaxPrefixes is the most exit prefixes one rule may hold.
+const ExitMaxPrefixes = 8192
+
+// exitBlockMaxBits is the longest private block a rule may name: the 32 low
+// bits of a workload's source address are left for the exit address.
+const exitBlockMaxBits = 96
+
+// ErrExitConflict is returned when a rule would overwrite an entry another
+// rule holds: the same exit prefix, or the same private block in the same VPC.
+var ErrExitConflict = errors.New("entry belongs to another exit rule")
+
+// ExitSettings are the operator settings of the dedicated session pool.
+type ExitSettings struct {
+	// SessionBudget is the number of dedicated sessions a rule may hold open
+	// when the rule names no budget of its own.
+	SessionBudget uint32
+
+	// DrainLimit is the longest a removed prefix may keep claiming replies.
+	DrainLimit time.Duration
+}
+
+// DefaultExitSettings returns the conservative defaults.
+func DefaultExitSettings() ExitSettings {
+	return ExitSettings{
+		SessionBudget: config.DefaultNATExitSessionBudget,
+		DrainLimit:    config.DefaultNATExitDrainLimit,
+	}
+}
+
+// Validate refuses a zero or out-of-range setting.
+func (s ExitSettings) Validate() error {
+	if s.SessionBudget < 1 || s.SessionBudget > config.NATExitSessionBudgetMax {
+		return fmt.Errorf("exit session budget %d must be between 1 and %d",
+			s.SessionBudget, config.NATExitSessionBudgetMax)
+	}
+	if s.DrainLimit < time.Second || s.DrainLimit > config.NATExitDrainLimitMax {
+		return fmt.Errorf("exit drain limit %s must be between 1s and %s",
+			s.DrainLimit, config.NATExitDrainLimitMax)
+	}
+	return nil
+}
+
+// ExitRule is one workload's dedicated egress rule as the datapath holds it.
+type ExitRule struct {
+	// ID is the rule's index in the datapath's per-rule maps, below
+	// natprog.ExitMaxRules.
+	ID uint32
+
+	// EncapSrc and TenantArg name the tenant the way the datapath's session
+	// key does: the source address of the SRv6 outer header of the workload's
+	// packets, and the Argument of that source SID. A workload that moves to
+	// another node has a new EncapSrc, so the rule is written again.
+	EncapSrc  netip.Addr
+	TenantArg uint16
+
+	// Block is the workload's private IPv6 block, at most a /96. Two rules of
+	// different tenants may hold the same block.
+	Block netip.Prefix
+
+	// Prefixes are the exit prefixes of either family: whole subnets or single
+	// hosts.
+	Prefixes []netip.Prefix
+
+	// Budget is the rule's session budget. Zero takes the settings' default.
+	Budget uint32
+}
+
+// ExitCounts is what the datapath holds for one rule.
+type ExitCounts struct {
+	// Blocks is the number of private-block entries, 0 or 1.
+	Blocks int
+
+	// Live and Draining are the exit-prefix entries by state.
+	Live     int
+	Draining int
+
+	// Sessions is the number of dedicated sessions the rule has open,
+	// Refused the number of new sessions its budget has refused, and
+	// RefusedFull the number the full session table has refused. They are
+	// zero when the table does not carry the maps to read them from.
+	Sessions    uint32
+	Refused     uint64
+	RefusedFull uint64
+}
+
+// ExitTables is the control plane's view of the dedicated egress maps.
+type ExitTables struct {
+	Block Table // nat_exit_block
+	Addr  Table // nat_exit_addr
+	Rules Table // nat_exit_rule
+
+	// Conns, Sessions, Refused and RefusedFull, all optional, are
+	// nat_exit_conn_table, nat_exit_sessions and the per-CPU nat_exit_refused
+	// and nat_exit_refused_full. Remove uses the first two to take a removed
+	// rule's sessions with it; Counts reads the others.
+	Conns       Table
+	Sessions    Table
+	Refused     Table
+	RefusedFull Table
+
+	Settings ExitSettings
+
+	// Now reads the monotonic clock in nanoseconds, the datapath's own. Nil
+	// reads the system clock.
+	Now func() (uint64, error)
+}
+
+func (t *ExitTables) now() (uint64, error) {
+	if t.Now != nil {
+		return t.Now()
+	}
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		return 0, fmt.Errorf("natmap: read the monotonic clock: %w", err)
+	}
+	return uint64(ts.Sec)*uint64(time.Second) + uint64(ts.Nsec), nil
+}
+
+// blockKeyBits is the length of the tenant part of a block key in bits: the
+// outer source address and the Argument.
+const blockKeyBits = 8 * (16 + 2)
+
+func blockKey(encapSrc netip.Addr, tenantArg uint16, block netip.Prefix) natprog.NatExitBlockKey {
+	return natprog.NatExitBlockKey{
+		Prefixlen: blockKeyBits + uint32(block.Bits()),
+		EncapSrc:  encapSrc.As16(),
+		TenantArg: [2]byte{byte(tenantArg >> 8), byte(tenantArg)},
+		Block:     block.Addr().As16(),
+	}
+}
+
+func addrKey(p netip.Prefix) natprog.NatExitAddrKey {
+	key := natprog.NatExitAddrKey{Prefixlen: 8 + uint32(p.Bits())}
+	if p.Addr().Is4() {
+		key.Family = natprog.ExitFamilyV4
+		a := p.Addr().As4()
+		copy(key.Addr[:], a[:])
+		return key
+	}
+	key.Family = natprog.ExitFamilyV6
+	key.Addr = p.Addr().As16()
+	return key
+}
+
+func prefixOfAddrKey(key natprog.NatExitAddrKey) netip.Prefix {
+	bits := int(key.Prefixlen) - 8
+	if key.Family == natprog.ExitFamilyV4 {
+		return netip.PrefixFrom(netip.AddrFrom4([4]byte(key.Addr[:4])), bits)
+	}
+	return netip.PrefixFrom(netip.AddrFrom16(key.Addr), bits)
+}
+
+func (r ExitRule) validate() (map[netip.Prefix]struct{}, error) {
+	if r.ID >= natprog.ExitMaxRules {
+		return nil, fmt.Errorf("rule ID %d must be below %d", r.ID, natprog.ExitMaxRules)
+	}
+	if !r.EncapSrc.Is6() || r.EncapSrc.Is4In6() {
+		return nil, fmt.Errorf("encap source %s is not a native IPv6 address", r.EncapSrc)
+	}
+	if !r.Block.IsValid() || !r.Block.Addr().Is6() || r.Block.Addr().Is4In6() {
+		return nil, fmt.Errorf("block %s is not a native IPv6 prefix", r.Block)
+	}
+	if r.Block.Bits() < 1 || r.Block.Bits() > exitBlockMaxBits {
+		return nil, fmt.Errorf("block %s must be between a /1 and a /%d", r.Block, exitBlockMaxBits)
+	}
+	if r.Block.Masked() != r.Block {
+		return nil, fmt.Errorf("block %s has bits set below its prefix length", r.Block)
+	}
+	if len(r.Prefixes) == 0 {
+		return nil, errors.New("a rule needs at least one exit prefix")
+	}
+	if len(r.Prefixes) > ExitMaxPrefixes {
+		return nil, fmt.Errorf("%d exit prefixes exceed the limit of %d", len(r.Prefixes), ExitMaxPrefixes)
+	}
+	if r.Budget > config.NATExitSessionBudgetMax {
+		return nil, fmt.Errorf("session budget %d exceeds %d", r.Budget, config.NATExitSessionBudgetMax)
+	}
+	set := make(map[netip.Prefix]struct{}, len(r.Prefixes))
+	for _, p := range r.Prefixes {
+		if err := validateExitPrefix(p); err != nil {
+			return nil, err
+		}
+		if _, dup := set[p]; dup {
+			return nil, fmt.Errorf("exit prefix %s is listed twice", p)
+		}
+		set[p] = struct{}{}
+	}
+	return set, nil
+}
+
+func validateExitPrefix(p netip.Prefix) error {
+	if !p.IsValid() {
+		return fmt.Errorf("exit prefix %s is not valid", p)
+	}
+	if p.Bits() == 0 {
+		return fmt.Errorf("exit prefix %s would cover every address of its family", p)
+	}
+	if p.Addr().Is4In6() {
+		return fmt.Errorf("exit prefix %s is an IPv4-mapped IPv6 prefix", p)
+	}
+	if p.Masked() != p {
+		return fmt.Errorf("exit prefix %s has bits set below its prefix length", p)
+	}
+	return nil
+}
+
+type exitAddrEntry struct {
+	value natprog.NatExitAddrValue
+}
+
+func (e exitAddrEntry) draining() bool { return e.value.Flags&natprog.ExitAddrFlagDraining != 0 }
+
+// expired reports whether the entry is draining and its deadline has passed:
+// the datapath ignores it and its slot is free to take.
+func (e exitAddrEntry) expired(now uint64) bool { return e.draining() && now >= e.value.DeadlineNs }
+
+type exitSnapshot struct {
+	addrs  map[netip.Prefix]exitAddrEntry
+	blocks map[natprog.NatExitBlockKey]uint32
+}
+
+// snapshot reads both lookup maps. An LPM lookup finds the longest match, not
+// the exact key, so exact ownership is read by iterating.
+func (t *ExitTables) snapshot() (exitSnapshot, error) {
+	s := exitSnapshot{
+		addrs:  map[netip.Prefix]exitAddrEntry{},
+		blocks: map[natprog.NatExitBlockKey]uint32{},
+	}
+	it := t.Addr.Iterate()
+	var ak natprog.NatExitAddrKey
+	var av natprog.NatExitAddrValue
+	for it.Next(&ak, &av) {
+		s.addrs[prefixOfAddrKey(ak)] = exitAddrEntry{value: av}
+	}
+	if err := it.Err(); err != nil {
+		return s, fmt.Errorf("natmap: nat_exit_addr: iterate: %w", err)
+	}
+	bit := t.Block.Iterate()
+	var bk natprog.NatExitBlockKey
+	var bv natprog.NatExitBlockValue
+	for bit.Next(&bk, &bv) {
+		s.blocks[bk] = bv.RuleId
+	}
+	if err := bit.Err(); err != nil {
+		return s, fmt.Errorf("natmap: nat_exit_block: iterate: %w", err)
+	}
+	return s, nil
+}
+
+// Put installs rule, or replaces the rule already held under rule.ID, as one
+// unit. Entries the new rule shares with the old are never removed, and the old
+// entries stay until every new one is written, so a lookup always sees the
+// whole of the old rule or the whole of the new one, never a part. Exit
+// prefixes the new rule no longer holds drain for the given duration, at most
+// the settings' DrainLimit, and are removed at once when it is zero. It
+// refuses a rule whose prefix or block another rule already holds.
+func (t *ExitTables) Put(rule ExitRule, drain time.Duration) error {
+	want, err := rule.validate()
+	if err != nil {
+		return fmt.Errorf("natmap: exit rule %d: %w", rule.ID, err)
+	}
+	if err := t.checkDrain(drain); err != nil {
+		return fmt.Errorf("natmap: exit rule %d: %w", rule.ID, err)
+	}
+	now, err := t.now()
+	if err != nil {
+		return err
+	}
+	snap, err := t.snapshot()
+	if err != nil {
+		return err
+	}
+
+	for p := range want {
+		if e, ok := snap.addrs[p]; ok && e.value.RuleId != rule.ID && !e.expired(now) {
+			return fmt.Errorf("natmap: exit rule %d: prefix %s: %w", rule.ID, p, ErrExitConflict)
+		}
+	}
+	bk := blockKey(rule.EncapSrc, rule.TenantArg, rule.Block)
+	if owner, ok := snap.blocks[bk]; ok && owner != rule.ID {
+		return fmt.Errorf("natmap: exit rule %d: block %s: %w", rule.ID, rule.Block, ErrExitConflict)
+	}
+
+	budget := rule.Budget
+	if budget == 0 {
+		budget = t.Settings.SessionBudget
+	}
+	if err := t.Rules.Put(rule.ID, natprog.NatExitRule{Budget: budget, Flags: natprog.ExitRuleFlagActive}); err != nil {
+		return fmt.Errorf("natmap: nat_exit_rule: put %d: %w", rule.ID, err)
+	}
+	if err := t.Block.Put(bk, natprog.NatExitBlockValue{RuleId: rule.ID}); err != nil {
+		return fmt.Errorf("natmap: nat_exit_block: put %s: %w", rule.Block, err)
+	}
+	for p := range want {
+		if err := t.Addr.Put(addrKey(p), natprog.NatExitAddrValue{RuleId: rule.ID}); err != nil {
+			return fmt.Errorf("natmap: nat_exit_addr: put %s: %w", p, err)
+		}
+	}
+
+	deadline := now + uint64(drain)
+	var errs []error
+	for k, owner := range snap.blocks {
+		if owner == rule.ID && k != bk {
+			errs = append(errs, t.deleteBlock(k))
+		}
+	}
+	for p, e := range snap.addrs {
+		if e.value.RuleId != rule.ID {
+			continue
+		}
+		if _, keep := want[p]; keep {
+			continue
+		}
+		if drain == 0 {
+			errs = append(errs, t.deleteAddr(p))
+			continue
+		}
+		if e.value.Flags&natprog.ExitAddrFlagDraining != 0 && e.value.DeadlineNs <= deadline {
+			continue
+		}
+		errs = append(errs, t.markDraining(p, rule.ID, deadline))
+	}
+	return errors.Join(errs...)
+}
+
+func (t *ExitTables) checkDrain(drain time.Duration) error {
+	if drain < 0 || drain > t.Settings.DrainLimit {
+		return fmt.Errorf("drain %s must be between 0 and the limit %s", drain, t.Settings.DrainLimit)
+	}
+	return nil
+}
+
+func (t *ExitTables) markDraining(p netip.Prefix, id uint32, deadline uint64) error {
+	v := natprog.NatExitAddrValue{RuleId: id, Flags: natprog.ExitAddrFlagDraining, DeadlineNs: deadline}
+	if err := t.Addr.Put(addrKey(p), v); err != nil {
+		return fmt.Errorf("natmap: nat_exit_addr: drain %s: %w", p, err)
+	}
+	return nil
+}
+
+func (t *ExitTables) deleteAddr(p netip.Prefix) error {
+	if err := t.Addr.Delete(addrKey(p)); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("natmap: nat_exit_addr: delete %s: %w", p, err)
+	}
+	return nil
+}
+
+func (t *ExitTables) deleteBlock(k natprog.NatExitBlockKey) error {
+	if err := t.Block.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("natmap: nat_exit_block: delete: %w", err)
+	}
+	return nil
+}
+
+// Drain marks the given prefixes of rule id as draining for the given duration,
+// at most the settings' DrainLimit: they keep claiming replies until then. A
+// prefix the rule does not hold is an error and nothing is changed. Drain never
+// moves a deadline later, and an entry whose deadline has passed stays expired.
+func (t *ExitTables) Drain(id uint32, prefixes []netip.Prefix, drain time.Duration) error {
+	if err := t.checkDrain(drain); err != nil {
+		return fmt.Errorf("natmap: exit rule %d: %w", id, err)
+	}
+	now, err := t.now()
+	if err != nil {
+		return err
+	}
+	snap, err := t.snapshot()
+	if err != nil {
+		return err
+	}
+	for _, p := range prefixes {
+		if e, ok := snap.addrs[p]; !ok || e.value.RuleId != id {
+			return fmt.Errorf("natmap: exit rule %d: prefix %s is not held by the rule", id, p)
+		}
+	}
+	deadline := now + uint64(drain)
+	var errs []error
+	for _, p := range prefixes {
+		e := snap.addrs[p]
+		if e.draining() && e.value.DeadlineNs <= deadline {
+			continue
+		}
+		errs = append(errs, t.markDraining(p, id, deadline))
+	}
+	return errors.Join(errs...)
+}
+
+// RemovePrefixes removes the given prefixes of rule id at once, with no drain.
+// A prefix the rule does not hold is an error and nothing is changed.
+func (t *ExitTables) RemovePrefixes(id uint32, prefixes []netip.Prefix) error {
+	snap, err := t.snapshot()
+	if err != nil {
+		return err
+	}
+	for _, p := range prefixes {
+		if e, ok := snap.addrs[p]; !ok || e.value.RuleId != id {
+			return fmt.Errorf("natmap: exit rule %d: prefix %s is not held by the rule", id, p)
+		}
+	}
+	var errs []error
+	for _, p := range prefixes {
+		errs = append(errs, t.deleteAddr(p))
+	}
+	return errors.Join(errs...)
+}
+
+// Remove removes every entry of rule id at once, with no drain, marks the rule
+// inactive so it admits no new session, and takes the rule's dedicated sessions
+// with it: their rows are deleted and the rule's session count is set to zero,
+// so the identifier can be given to another rule with a clean budget. Only the
+// rule's own entries are touched. Removing a rule that is not held is not an
+// error.
+func (t *ExitTables) Remove(id uint32) error {
+	snap, err := t.snapshot()
+	if err != nil {
+		return err
+	}
+	// The rule goes inactive first, so nothing admits a session while its
+	// rows are removed.
+	if err := t.Rules.Put(id, natprog.NatExitRule{}); err != nil {
+		return fmt.Errorf("natmap: nat_exit_rule: clear %d: %w", id, err)
+	}
+	var errs []error
+	for p, e := range snap.addrs {
+		if e.value.RuleId == id {
+			errs = append(errs, t.deleteAddr(p))
+		}
+	}
+	for k, owner := range snap.blocks {
+		if owner == id {
+			errs = append(errs, t.deleteBlock(k))
+		}
+	}
+	errs = append(errs, t.dropSessions(id))
+	return errors.Join(errs...)
+}
+
+// dropSessions deletes the dedicated session rows of rule id and resets the
+// rule's session count. It does nothing when the table carries no session maps.
+func (t *ExitTables) dropSessions(id uint32) error {
+	var errs []error
+	if t.Conns != nil {
+		var stale []natprog.NatConnKey
+		it := t.Conns.Iterate()
+		var k natprog.NatConnKey
+		var v natprog.NatExitConnValue
+		for it.Next(&k, &v) {
+			if v.RuleId == id {
+				stale = append(stale, k)
+			}
+		}
+		if err := it.Err(); err != nil {
+			return fmt.Errorf("natmap: nat_exit_conn_table: iterate: %w", err)
+		}
+		for _, k := range stale {
+			if err := t.Conns.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+				errs = append(errs, fmt.Errorf("natmap: nat_exit_conn_table: delete: %w", err))
+			}
+		}
+	}
+	if t.Sessions != nil {
+		if err := t.Sessions.Put(id, uint32(0)); err != nil {
+			errs = append(errs, fmt.Errorf("natmap: nat_exit_sessions: reset %d: %w", id, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Reap deletes every draining entry whose deadline has passed. The datapath
+// already ignores them; this frees their slots. It returns how many it removed.
+func (t *ExitTables) Reap() (int, error) {
+	snap, err := t.snapshot()
+	if err != nil {
+		return 0, err
+	}
+	now, err := t.now()
+	if err != nil {
+		return 0, err
+	}
+	var errs []error
+	n := 0
+	for p, e := range snap.addrs {
+		if e.value.Flags&natprog.ExitAddrFlagDraining != 0 && now >= e.value.DeadlineNs {
+			if err := t.deleteAddr(p); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			n++
+		}
+	}
+	return n, errors.Join(errs...)
+}
+
+// LookupBlock returns the rule held by the workload that sends from the private
+// address src, as the tenant named by encapSrc and tenantArg, and whether there
+// is one.
+func (t *ExitTables) LookupBlock(encapSrc netip.Addr, tenantArg uint16, src netip.Addr) (uint32, bool, error) {
+	var v natprog.NatExitBlockValue
+	key := blockKey(encapSrc, tenantArg, netip.PrefixFrom(src, 128))
+	if err := t.Block.Lookup(key, &v); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("natmap: nat_exit_block: lookup: %w", err)
+	}
+	return v.RuleId, true, nil
+}
+
+// ExitMatch is what an exit-address lookup found.
+type ExitMatch struct {
+	RuleID   uint32
+	Draining bool
+}
+
+// LookupExit returns the rule that owns the exit address addr, and whether
+// there is one. A draining entry is found until its deadline. An IPv4-mapped
+// IPv6 address is an IPv6 address and never matches an IPv4 entry.
+func (t *ExitTables) LookupExit(addr netip.Addr) (ExitMatch, bool, error) {
+	var v natprog.NatExitAddrValue
+	key := addrKey(netip.PrefixFrom(addr, addr.BitLen()))
+	if err := t.Addr.Lookup(key, &v); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return ExitMatch{}, false, nil
+		}
+		return ExitMatch{}, false, fmt.Errorf("natmap: nat_exit_addr: lookup: %w", err)
+	}
+	draining := v.Flags&natprog.ExitAddrFlagDraining != 0
+	if draining {
+		now, err := t.now()
+		if err != nil {
+			return ExitMatch{}, false, err
+		}
+		if now >= v.DeadlineNs {
+			return ExitMatch{}, false, nil
+		}
+	}
+	return ExitMatch{RuleID: v.RuleId, Draining: draining}, true, nil
+}
+
+// Counts reports what the datapath holds for rule id.
+func (t *ExitTables) Counts(id uint32) (ExitCounts, error) {
+	snap, err := t.snapshot()
+	if err != nil {
+		return ExitCounts{}, err
+	}
+	var c ExitCounts
+	for _, e := range snap.addrs {
+		if e.value.RuleId != id {
+			continue
+		}
+		if e.value.Flags&natprog.ExitAddrFlagDraining != 0 {
+			c.Draining++
+		} else {
+			c.Live++
+		}
+	}
+	for _, owner := range snap.blocks {
+		if owner == id {
+			c.Blocks++
+		}
+	}
+	if t.Sessions != nil {
+		if err := t.Sessions.Lookup(id, &c.Sessions); err != nil {
+			return c, fmt.Errorf("natmap: nat_exit_sessions: lookup %d: %w", id, err)
+		}
+	}
+	if t.Refused != nil {
+		n, err := sumPerCPU(t.Refused, id)
+		if err != nil {
+			return c, fmt.Errorf("natmap: nat_exit_refused: lookup %d: %w", id, err)
+		}
+		c.Refused = n
+	}
+	if t.RefusedFull != nil {
+		n, err := sumPerCPU(t.RefusedFull, id)
+		if err != nil {
+			return c, fmt.Errorf("natmap: nat_exit_refused_full: lookup %d: %w", id, err)
+		}
+		c.RefusedFull = n
+	}
+	return c, nil
+}
+
+// sumPerCPU reads a per-CPU counter and adds its CPUs.
+func sumPerCPU(table Table, id uint32) (uint64, error) {
+	var perCPU []uint64
+	if err := table.Lookup(id, &perCPU); err != nil {
+		return 0, err
+	}
+	var total uint64
+	for _, v := range perCPU {
+		total += v
+	}
+	return total, nil
+}

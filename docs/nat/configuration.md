@@ -12,20 +12,22 @@ flags, or a combination of both (CLI flags take precedence), with the
 
 Logging takes `--log-level` (`LOG_LEVEL`), without the `GALACTIC_NAT` prefix and the standard `--zap-*` flags; see [Logging](../observability/logging.md).
 
-| Option                | Environment Variable              | CLI Flag                  | Default                                  | Required |
-| --------------------- | --------------------------------- | ------------------------- | ---------------------------------------- | -------- |
-| Node name             | `GALACTIC_NAT_NODE_NAME`          | `--node-name`             | —                                        | Yes      |
-| Uplink interfaces     | `GALACTIC_NAT_UPLINK_INTERFACES`  | `--nat-uplink-interfaces` | auto-detected                            | No       |
-| XDP attach mode       | `GALACTIC_NAT_XDP_ATTACH`         | `--nat-xdp-attach`        | `direct`                                 | No       |
-| XDP native or generic | `GALACTIC_XDP_MODE`               | `--xdp-mode`              | `auto`                                   | No       |
-| Datapath enabled      | `GALACTIC_NAT_DATAPATH_ENABLED`   | `--nat-datapath-enabled`  | `true`                                   | No       |
-| SRv6 source filter    | `GALACTIC_NAT_SRV6_SOURCE_FILTER` | —                         | `off`                                    | No       |
-| Echo responder        | `GALACTIC_NAT_ECHO_RESPONDER`     | `--nat-echo-responder`    | `false`                                  | No       |
-| Procfs sysctl root    | `GALACTIC_NAT_PROC_SYS_PATH`      | `--nat-proc-sys-path`     | `/proc/sys`                              | No       |
-| Worker socket         | `GALACTIC_NAT_WORKER_SOCKET`      | `--worker-socket`         | empty (off)                              | No       |
-| Worker token          | `GALACTIC_NAT_WORKER_TOKEN_FILE`  | `--worker-token-file`     | `/var/run/secrets/galactic-worker/token` | No       |
-| Metrics port          | `GALACTIC_NAT_METRICS_PORT`       | `--metrics-port`          | `9182`                                   | No       |
-| gRPC health port      | `GALACTIC_NAT_GRPC_HEALTH_PORT`   | `--grpc-health-port`      | `5182`                                   | No       |
+| Option                | Environment Variable               | CLI Flag                  | Default                                  | Required |
+| --------------------- | ---------------------------------- | ------------------------- | ---------------------------------------- | -------- |
+| Node name             | `GALACTIC_NAT_NODE_NAME`           | `--node-name`             | —                                        | Yes      |
+| Uplink interfaces     | `GALACTIC_NAT_UPLINK_INTERFACES`   | `--nat-uplink-interfaces` | auto-detected                            | No       |
+| XDP attach mode       | `GALACTIC_NAT_XDP_ATTACH`          | `--nat-xdp-attach`        | `direct`                                 | No       |
+| XDP native or generic | `GALACTIC_XDP_MODE`                | `--xdp-mode`              | `auto`                                   | No       |
+| Datapath enabled      | `GALACTIC_NAT_DATAPATH_ENABLED`    | `--nat-datapath-enabled`  | `true`                                   | No       |
+| SRv6 source filter    | `GALACTIC_NAT_SRV6_SOURCE_FILTER`  | —                         | `off`                                    | No       |
+| Echo responder        | `GALACTIC_NAT_ECHO_RESPONDER`      | `--nat-echo-responder`    | `false`                                  | No       |
+| Exit session budget   | `GALACTIC_NAT_EXIT_SESSION_BUDGET` | —                         | `4096`                                   | No       |
+| Exit drain limit      | `GALACTIC_NAT_EXIT_DRAIN_LIMIT`    | —                         | `5m`                                     | No       |
+| Procfs sysctl root    | `GALACTIC_NAT_PROC_SYS_PATH`       | `--nat-proc-sys-path`     | `/proc/sys`                              | No       |
+| Worker socket         | `GALACTIC_NAT_WORKER_SOCKET`       | `--worker-socket`         | empty (off)                              | No       |
+| Worker token          | `GALACTIC_NAT_WORKER_TOKEN_FILE`   | `--worker-token-file`     | `/var/run/secrets/galactic-worker/token` | No       |
+| Metrics port          | `GALACTIC_NAT_METRICS_PORT`        | `--metrics-port`          | `9182`                                   | No       |
+| gRPC health port      | `GALACTIC_NAT_GRPC_HEALTH_PORT`    | `--grpc-health-port`      | `5182`                                   | No       |
 
 `config/galactic-nat/base/daemonset.yaml` leaves `GALACTIC_NAT_XDP_ATTACH`
 at the binary's default, `direct`. `dispatch` is the mode to move to: it is
@@ -235,6 +237,32 @@ read-only, so `config/galactic-nat/base/daemonset.yaml` mounts the host's
 node where something else already turned forwarding on passes with the
 default too. SELinux policy on an enforcing node can still refuse the write,
 and the shard then says so at startup.
+
+**`GALACTIC_NAT_EXIT_SESSION_BUDGET`**, **`GALACTIC_NAT_EXIT_DRAIN_LIMIT`**
+Environment-only settings for dedicated egress sessions. The datapath keeps
+the sessions of a workload that holds an exit rule in a table of their own,
+which never evicts. It holds 65536 sessions, two rows each. The budget is the
+number of those sessions one rule may hold open; a rule at its budget refuses
+new dedicated sessions and counts them, and no other rule's sessions and no
+shared session is touched. It must be between 1 and 32768, half the table. The
+budgets of all rules together should fit in the table: a session that finds it
+full is refused too, and counted as `exit_table_full` rather than
+`exit_budget`. The drain limit is the longest a removed exit prefix may keep
+claiming its replies, a Go duration between `1s` and `1h`. Zero, or a value
+above the maximum, is refused at startup. Nothing translates dedicated flows
+yet; these settings size the state that the translation paths use.
+
+Dedicated egress rules name a tenant the way the datapath's session key does:
+by the source address of the SRv6 outer header (`encap_src`) and the Argument of
+that source SID (`tenant_arg`), together with the workload's private block. The
+IPv4 and IPv6 translation paths read both from the packet they already parse and
+look up the rule with them. Whatever writes rules must write one entry per
+`encap_src`, `tenant_arg` and block of each workload, and write it again when
+the workload moves to another node. Until each tenant carries its own Argument,
+`tenant_arg` is one constant and `encap_src` alone tells tenants on different
+nodes apart; two tenants on one node cannot yet hold the same block. Sweeping
+the session rows a rule leaves behind is the control plane's job; the datapath
+frees an expired row when a lookup or an admission finds it.
 
 **`GALACTIC_NAT_SRV6_SOURCE_FILTER`**
 The datapath's SRv6 source filter mode: `off`, `audit` or `enforce`.

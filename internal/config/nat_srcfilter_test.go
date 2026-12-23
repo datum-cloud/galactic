@@ -37,3 +37,39 @@ func TestNATConfigSRv6SourceFilter(t *testing.T) {
 		})
 	}
 }
+
+func TestNATConfigExitSettings(t *testing.T) {
+	tests := []struct {
+		name      string
+		budget    string
+		drain     string
+		wantError bool
+	}{
+		{"Defaults", "", "", false},
+		{"Set", "100", "30s", false},
+		{"BudgetZero", "0", "", true},
+		{"BudgetAboveMax", "32769", "", true},
+		{"DrainZero", "", "0s", true},
+		{"DrainAboveMax", "", "2h", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(EnvNATNodeName, testNATNodeName)
+			t.Setenv(EnvNATUplinkInterfaces, testNATIface)
+			if tt.budget != "" {
+				t.Setenv(EnvNATExitSessionBudget, tt.budget)
+			}
+			if tt.drain != "" {
+				t.Setenv(EnvNATExitDrainLimit, tt.drain)
+			}
+			cfg := NewNATConfig()
+			if tt.name == "Defaults" && (cfg.ExitSessionBudget != DefaultNATExitSessionBudget ||
+				cfg.ExitDrainLimit != DefaultNATExitDrainLimit) {
+				t.Errorf("defaults = %d, %s", cfg.ExitSessionBudget, cfg.ExitDrainLimit)
+			}
+			if err := cfg.Validate(); (err != nil) != tt.wantError {
+				t.Errorf("Validate() error = %v, wantError = %v", err, tt.wantError)
+			}
+		})
+	}
+}

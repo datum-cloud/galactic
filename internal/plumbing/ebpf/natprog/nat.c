@@ -544,7 +544,13 @@ enum nat_drop_reason {
 	// A tenant packet, Echo included, whose NAT64 destination embeds a
 	// non-global IPv4 address (see v4_non_global).
 	DROP_REASON_NAT64_NON_GLOBAL_DEST    = 26,
-	DROP_REASON_NAT_COUNT                = 27,
+
+	// A dedicated egress flow refused because its rule is at its session
+	// budget, or because the dedicated session table itself is full. Neither
+	// touches any other rule's sessions or the shared table.
+	DROP_REASON_NAT_EXIT_BUDGET          = 27,
+	DROP_REASON_NAT_EXIT_TABLE_FULL      = 28,
+	DROP_REASON_NAT_COUNT                = 29,
 };
 
 // Source filter modes, stored in src_filter_config.mode. The array's zero
@@ -950,6 +956,501 @@ static NAT_ALWAYS_INLINE void count_local(__u32 stat)
 	__u64 *counter = bpf_map_lookup_elem(&nat_local_stats, &stat);
 	if (counter)
 		*counter += 1;
+}
+
+// ---------------------------------------------------------------------
+// Dedicated egress: rule lookups and the dedicated session pool.
+// ---------------------------------------------------------------------
+//
+// A tenant can hold an exit rule: a set of public prefixes, of either family,
+// that its flows may leave from instead of the shard's shared masquerade
+// address. This section holds the state and lookups that feature needs and no
+// translation; the translation legs call the helpers below.
+//
+// Three lookups, each in its own map:
+//
+//   nat_exit_block  (tenant, private block) -> rule. An LPM trie whose key
+//                   starts with the tenant's identity, so two tenants that
+//                   choose the same block never share a rule, and a lookup
+//                   from the wrong tenant finds nothing. The tenant is named
+//                   the way conn_key names it: encap_src, the source address
+//                   of the SRv6 outer header, plus tenant_arg, the Argument of
+//                   that source SID. Both are already read on every forward
+//                   leg, so a leg looks up the rule with no extra state. The
+//                   control plane writes one entry per (encap_src, tenant_arg,
+//                   block) of each workload, and rewrites it when the
+//                   workload moves to another node. Until each tenant carries
+//                   its own Argument, tenant_arg is one constant and the
+//                   tenant is told apart by encap_src alone.
+//   nat_exit_addr   exit address -> rule. An LPM trie whose key starts with the
+//                   address family, so an IPv4-mapped IPv6 address never
+//                   matches an IPv4 entry. An entry is live, or draining until
+//                   a deadline: a draining entry is still found, so replies
+//                   keep being claimed while a removed prefix winds down, and
+//                   is ignored once its deadline passes.
+//   nat_exit_rule   rule -> its session budget and whether it is active.
+//
+// Dedicated flows keep their sessions in nat_exit_conn_table, a plain hash.
+// The shared table is an LRU, which evicts across every flow and so cannot
+// isolate one tenant from another. The dedicated table never evicts: a full
+// table refuses the new session, and each rule has a budget on top, counted in
+// nat_exit_sessions, so one rule at its budget refuses its own new sessions
+// and touches nobody else's. A session is two rows, a forward row marked
+// NAT_EXIT_ROW_FWD and a reverse row, and it counts once against its rule's
+// budget, through its forward row. The table holds NAT_EXIT_CONN_ENTRIES / 2
+// sessions, so the budgets of all rules together should fit in that; a rule
+// whose sessions find the table full is refused and counted separately from a
+// rule at its budget.
+//
+// A row carries its own expiry (expires_ns, on the monotonic clock). A row that
+// is found expired is removed on the spot, by a lookup or by an admission that
+// finds it in the way; the control plane removes the rest by calling
+// nat_exit_probe's reap operation on each expired row it finds.
+
+#define NAT_EXIT_MAX_RULES 16384
+#define NAT_EXIT_BLOCK_ENTRIES 65536
+#define NAT_EXIT_ADDR_ENTRIES 262144
+#define NAT_EXIT_CONN_ENTRIES 131072
+
+// nat_exit_rule.flags.
+#define NAT_EXIT_RULE_ACTIVE 0x1
+
+// nat_exit_addr value flags.
+#define NAT_EXIT_ADDR_DRAINING 0x1
+
+// nat_exit_conn_table row flags.
+#define NAT_EXIT_ROW_FWD 0x1
+
+// Results of exit_session_admit.
+#define NAT_EXIT_ADMIT_OK 0
+#define NAT_EXIT_ADMIT_EXISTS 1
+#define NAT_EXIT_ADMIT_BUDGET 2
+#define NAT_EXIT_ADMIT_FULL 3
+#define NAT_EXIT_ADMIT_NO_RULE 4
+
+// The kernel's error number for a map insert that finds the key present.
+#define NAT_EEXIST 17
+
+// struct exit_block_key is nat_exit_block's LPM key. prefixlen counts the
+// tenant's 144 bits (encap_src and tenant_arg) plus the block's bits, so every
+// entry's prefix is at least the whole tenant. tenant_arg is in network order.
+// The trailing bytes are outside the compared data.
+struct exit_block_key {
+	__u32 prefixlen;
+	__u8 encap_src[16];
+	__u8 tenant_arg[2];
+	__u8 block[16];
+	__u8 pad[2];
+};
+
+struct exit_block_value {
+	__u32 rule_id;
+};
+
+// struct exit_addr_key is nat_exit_addr's LPM key. prefixlen counts the family
+// byte's 8 bits plus the address's bits. An IPv4 address sits in the first four
+// bytes of addr, in network order, the rest zero.
+struct exit_addr_key {
+	__u32 prefixlen;
+	__u8 family; // NAT_FAMILY_V4 or NAT_FAMILY_V6
+	__u8 addr[16];
+	__u8 pad[3];
+};
+
+// struct exit_addr_value names an exit address's rule. deadline_ns is read only
+// while NAT_EXIT_ADDR_DRAINING is set, and is on the monotonic clock.
+struct exit_addr_value {
+	__u32 rule_id;
+	__u32 flags;
+	__u64 deadline_ns;
+};
+
+// struct exit_rule is a rule's configuration. Nothing the datapath writes lives
+// here, so the control plane can replace it whole.
+struct exit_rule {
+	__u32 budget;
+	__u32 flags; // NAT_EXIT_RULE_*
+};
+
+// struct exit_conn_value is a dedicated session row: the translation value the
+// shared table's rows carry, plus the rule that owns the session and the row's
+// expiry.
+struct exit_conn_value {
+	struct conn_value val;
+	__u32 rule_id;
+	__u32 flags; // NAT_EXIT_ROW_*
+	__u64 expires_ns;
+};
+
+enum nat_exit_stat {
+	NAT_EXIT_STAT_BLOCK_HIT = 0,
+	NAT_EXIT_STAT_BLOCK_MISS = 1,
+	NAT_EXIT_STAT_ADDR_HIT = 2,
+	NAT_EXIT_STAT_ADDR_DRAINING_HIT = 3,
+	NAT_EXIT_STAT_ADDR_MISS = 4,
+	NAT_EXIT_STAT_ADMITTED = 5,
+	NAT_EXIT_STAT_REFUSED_BUDGET = 6,
+	NAT_EXIT_STAT_REFUSED_FULL = 7,
+	NAT_EXIT_STAT_REFUSED_NO_RULE = 8,
+	NAT_EXIT_STAT_RELEASED = 9,
+	NAT_EXIT_STAT_EXPIRED = 10,
+	NAT_EXIT_STAT_COUNT = 11,
+	NAT_EXIT_STAT_SLOTS = 16,
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(max_entries, NAT_EXIT_BLOCK_ENTRIES);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, struct exit_block_key);
+	__type(value, struct exit_block_value);
+} nat_exit_block SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(max_entries, NAT_EXIT_ADDR_ENTRIES);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, struct exit_addr_key);
+	__type(value, struct exit_addr_value);
+} nat_exit_addr SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, NAT_EXIT_MAX_RULES);
+	__type(key, __u32);
+	__type(value, struct exit_rule);
+} nat_exit_rule SEC(".maps");
+
+// nat_exit_sessions is each rule's live session count. Only the datapath
+// writes it, with atomic adds, so the control plane never has to merge a write
+// with a packet's.
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, NAT_EXIT_MAX_RULES);
+	__type(key, __u32);
+	__type(value, __u32);
+} nat_exit_sessions SEC(".maps");
+
+// nat_exit_refused counts, per rule and per CPU, the new sessions the rule's
+// budget refused.
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, NAT_EXIT_MAX_RULES);
+	__type(key, __u32);
+	__type(value, __u64);
+} nat_exit_refused SEC(".maps");
+
+// nat_exit_refused_full counts, per rule and per CPU, the new sessions refused
+// because nat_exit_conn_table had no room.
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, NAT_EXIT_MAX_RULES);
+	__type(key, __u32);
+	__type(value, __u64);
+} nat_exit_refused_full SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, NAT_EXIT_CONN_ENTRIES);
+	__type(key, struct conn_key);
+	__type(value, struct exit_conn_value);
+} nat_exit_conn_table SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, NAT_EXIT_STAT_SLOTS);
+	__type(key, __u32);
+	__type(value, __u64);
+} nat_exit_stats SEC(".maps");
+
+static NAT_ALWAYS_INLINE void count_exit(__u32 stat)
+{
+	__u64 *counter = bpf_map_lookup_elem(&nat_exit_stats, &stat);
+	if (counter)
+		*counter += 1;
+}
+
+// exit_block_lookup returns the rule held by the workload whose private source
+// address is src (16 bytes, network order), sent by the tenant that conn_key
+// names with encap_src (16 bytes) and tenant_arg (host order), or NULL.
+static NAT_ALWAYS_INLINE struct exit_block_value *exit_block_lookup(const __u8 *encap_src, __u16 tenant_arg,
+								     const __u8 *src)
+{
+	struct exit_block_key key = {};
+	key.prefixlen = 8 * (16 + 2) + 128;
+	__builtin_memcpy(key.encap_src, encap_src, sizeof(key.encap_src));
+	key.tenant_arg[0] = tenant_arg >> 8;
+	key.tenant_arg[1] = tenant_arg;
+	__builtin_memcpy(key.block, src, sizeof(key.block));
+
+	struct exit_block_value *found = bpf_map_lookup_elem(&nat_exit_block, &key);
+	count_exit(found ? NAT_EXIT_STAT_BLOCK_HIT : NAT_EXIT_STAT_BLOCK_MISS);
+	return found;
+}
+
+// exit_addr_lookup returns the rule that owns the exit address addr of family
+// (NAT_FAMILY_V4: four bytes, NAT_FAMILY_V6: sixteen), or NULL. A draining
+// entry is returned until its deadline passes, now being the monotonic clock.
+static NAT_ALWAYS_INLINE struct exit_addr_value *exit_addr_lookup(__u8 family, const __u8 *addr, __u64 now)
+{
+	struct exit_addr_key key = {};
+	key.family = family;
+	if (family == NAT_FAMILY_V4) {
+		key.prefixlen = 8 + 32;
+		__builtin_memcpy(key.addr, addr, 4);
+	} else {
+		key.prefixlen = 8 + 128;
+		__builtin_memcpy(key.addr, addr, 16);
+	}
+
+	struct exit_addr_value *found = bpf_map_lookup_elem(&nat_exit_addr, &key);
+	if (!found) {
+		count_exit(NAT_EXIT_STAT_ADDR_MISS);
+		return 0;
+	}
+	if (found->flags & NAT_EXIT_ADDR_DRAINING) {
+		if (now >= found->deadline_ns) {
+			count_exit(NAT_EXIT_STAT_ADDR_MISS);
+			return 0;
+		}
+		count_exit(NAT_EXIT_STAT_ADDR_DRAINING_HIT);
+		return found;
+	}
+	count_exit(NAT_EXIT_STAT_ADDR_HIT);
+	return found;
+}
+
+// exit_session_uncount gives back one session of rule_id's budget.
+static NAT_ALWAYS_INLINE void exit_session_uncount(__u32 rule_id)
+{
+	__u32 *sessions = bpf_map_lookup_elem(&nat_exit_sessions, &rule_id);
+	if (sessions && *sessions > 0)
+		__sync_fetch_and_add(sessions, (__u32) -1);
+}
+
+// exit_row_release removes the row at key, whose current value is row, and
+// gives back the session's budget when it is a forward row.
+static NAT_ALWAYS_INLINE void exit_row_release(const struct conn_key *key, const struct exit_conn_value *row)
+{
+	__u32 rule_id = row->rule_id;
+	__u32 flags = row->flags;
+	if (bpf_map_delete_elem(&nat_exit_conn_table, key) != 0)
+		return;
+	if (flags & NAT_EXIT_ROW_FWD)
+		exit_session_uncount(rule_id);
+}
+
+// exit_session_lookup returns the live dedicated row at key, or NULL. A row
+// found expired is removed.
+static NAT_ALWAYS_INLINE struct exit_conn_value *exit_session_lookup(const struct conn_key *key, __u64 now)
+{
+	struct exit_conn_value *row = bpf_map_lookup_elem(&nat_exit_conn_table, key);
+	if (!row)
+		return 0;
+	if (now >= row->expires_ns) {
+		exit_row_release(key, row);
+		count_exit(NAT_EXIT_STAT_EXPIRED);
+		return 0;
+	}
+	return row;
+}
+
+// exit_session_release removes both rows of the session fwd and rev name, and
+// gives back its budget. A row already gone is not an error.
+static NAT_ALWAYS_INLINE void exit_session_release(const struct conn_key *fwd, const struct conn_key *rev)
+{
+	struct exit_conn_value *row = bpf_map_lookup_elem(&nat_exit_conn_table, rev);
+	if (row)
+		exit_row_release(rev, row);
+	row = bpf_map_lookup_elem(&nat_exit_conn_table, fwd);
+	if (row) {
+		exit_row_release(fwd, row);
+		count_exit(NAT_EXIT_STAT_RELEASED);
+	}
+}
+
+// exit_refuse counts a refused new session against its rule and the shard.
+static NAT_ALWAYS_INLINE int exit_refuse(__u32 rule_id, int result)
+{
+	if (result == NAT_EXIT_ADMIT_BUDGET) {
+		__u64 *refused = bpf_map_lookup_elem(&nat_exit_refused, &rule_id);
+		if (refused)
+			*refused += 1;
+		count_exit(NAT_EXIT_STAT_REFUSED_BUDGET);
+		count_drop(DROP_REASON_NAT_EXIT_BUDGET);
+	} else if (result == NAT_EXIT_ADMIT_FULL) {
+		__u64 *refused = bpf_map_lookup_elem(&nat_exit_refused_full, &rule_id);
+		if (refused)
+			*refused += 1;
+		count_exit(NAT_EXIT_STAT_REFUSED_FULL);
+		count_drop(DROP_REASON_NAT_EXIT_TABLE_FULL);
+	} else if (result == NAT_EXIT_ADMIT_NO_RULE) {
+		count_exit(NAT_EXIT_STAT_REFUSED_NO_RULE);
+	}
+	return result;
+}
+
+// exit_row_insert writes the row at key unless a live one is there. An expired
+// row in the way is removed and replaced. It returns 0, -NAT_EEXIST when a live
+// row holds the key, or the map's own error when the table is full.
+static NAT_ALWAYS_INLINE long exit_row_insert(const struct conn_key *key, const struct exit_conn_value *val,
+					       __u64 now)
+{
+	long err = bpf_map_update_elem(&nat_exit_conn_table, key, val, BPF_NOEXIST);
+	if (err != -NAT_EEXIST)
+		return err;
+	struct exit_conn_value *old = bpf_map_lookup_elem(&nat_exit_conn_table, key);
+	if (!old || now < old->expires_ns)
+		return err;
+	exit_row_release(key, old);
+	count_exit(NAT_EXIT_STAT_EXPIRED);
+	return bpf_map_update_elem(&nat_exit_conn_table, key, val, BPF_NOEXIST);
+}
+
+// exit_session_admit opens a dedicated session for rule_id: its forward row at
+// fwd and its reverse row at rev, both carrying val, expiring at val->expires_ns.
+// It returns NAT_EXIT_ADMIT_OK, or the reason nothing was written:
+//
+//   EXISTS   a live row already holds the forward or the reverse key
+//   BUDGET   the rule has its budget of sessions open
+//   FULL     the dedicated table has no room
+//   NO_RULE  the rule is unknown or inactive
+//
+// An expired row in the way is removed and replaced; a live row is never
+// overwritten, whichever session or rule owns it. The budget is taken before
+// the rows are written and given back when they are refused, and a forward row
+// written before a failed reverse row is removed again, so a session never
+// counts without both rows and no row is left without its session. The sessions
+// of any other rule are never read or written.
+static NAT_ALWAYS_INLINE int exit_session_admit(__u32 rule_id, const struct conn_key *fwd,
+						 const struct conn_key *rev, struct exit_conn_value *val,
+						 __u64 now)
+{
+	if (rule_id >= NAT_EXIT_MAX_RULES)
+		return exit_refuse(rule_id, NAT_EXIT_ADMIT_NO_RULE);
+	struct exit_rule *rule = bpf_map_lookup_elem(&nat_exit_rule, &rule_id);
+	if (!rule || !(rule->flags & NAT_EXIT_RULE_ACTIVE) || rule->budget == 0)
+		return exit_refuse(rule_id, NAT_EXIT_ADMIT_NO_RULE);
+	__u32 *sessions = bpf_map_lookup_elem(&nat_exit_sessions, &rule_id);
+	if (!sessions)
+		return exit_refuse(rule_id, NAT_EXIT_ADMIT_NO_RULE);
+
+	// The count this session would make, from the value the add itself saw.
+	// Concurrent admissions each see their own place in line, so the
+	// sessions of one rule never pass its budget.
+	__u32 taken = __sync_fetch_and_add(sessions, 1) + 1;
+	if (taken > rule->budget) {
+		__sync_fetch_and_add(sessions, (__u32) -1);
+		return exit_refuse(rule_id, NAT_EXIT_ADMIT_BUDGET);
+	}
+
+	val->rule_id = rule_id;
+	val->flags = NAT_EXIT_ROW_FWD;
+	long err = exit_row_insert(fwd, val, now);
+	if (err != 0) {
+		__sync_fetch_and_add(sessions, (__u32) -1);
+		if (err == -NAT_EEXIST)
+			return NAT_EXIT_ADMIT_EXISTS;
+		return exit_refuse(rule_id, NAT_EXIT_ADMIT_FULL);
+	}
+
+	val->flags = 0;
+	err = exit_row_insert(rev, val, now);
+	if (err != 0) {
+		bpf_map_delete_elem(&nat_exit_conn_table, fwd);
+		__sync_fetch_and_add(sessions, (__u32) -1);
+		if (err == -NAT_EEXIST)
+			return NAT_EXIT_ADMIT_EXISTS;
+		return exit_refuse(rule_id, NAT_EXIT_ADMIT_FULL);
+	}
+	count_exit(NAT_EXIT_STAT_ADMITTED);
+	return NAT_EXIT_ADMIT_OK;
+}
+
+// nat_exit_probe is a program for the control plane and for tests, never
+// attached to an interface. It runs one helper above, so the rule lookups and
+// the session pool can be driven, and read back, without a packet. The caller
+// writes nat_exit_probe_args, runs the program on any packet, and reads
+// nat_exit_probe_args again.
+enum nat_exit_probe_op {
+	NAT_EXIT_PROBE_BLOCK = 1,   // encap_src, tenant_arg, addr -> rule_id, status
+	NAT_EXIT_PROBE_ADDR = 2,    // family, addr, now_ns -> rule_id, flags, status
+	NAT_EXIT_PROBE_ADMIT = 3,   // rule_id, fwd, rev, val, now_ns -> status
+	NAT_EXIT_PROBE_RELEASE = 4, // fwd, rev -> status
+	NAT_EXIT_PROBE_REAP = 5,    // fwd (one row) -> status 1 when it was expired and is gone
+	NAT_EXIT_PROBE_LOOKUP = 6,  // fwd, now_ns -> status 1 when a live row exists
+};
+
+struct exit_probe_args {
+	__u32 op;
+	__u32 rule_id;
+	__u32 status;
+	__u32 flags;
+	__u64 now_ns;
+	__u8 encap_src[16];
+	__u16 tenant_arg;
+	__u8 family;
+	__u8 pad[5];
+	__u8 addr[16];
+	struct conn_key fwd;
+	struct conn_key rev;
+	struct exit_conn_value val;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct exit_probe_args);
+} nat_exit_probe_args SEC(".maps");
+
+SEC("xdp")
+int nat_exit_probe(struct xdp_md *ctx)
+{
+	__u32 zero = 0;
+	struct exit_probe_args *a = bpf_map_lookup_elem(&nat_exit_probe_args, &zero);
+	if (!a)
+		return XDP_ABORTED;
+
+	a->status = 0;
+	switch (a->op) {
+	case NAT_EXIT_PROBE_BLOCK: {
+		struct exit_block_value *b = exit_block_lookup(a->encap_src, a->tenant_arg, a->addr);
+		if (b) {
+			a->rule_id = b->rule_id;
+			a->status = 1;
+		}
+		break;
+	}
+	case NAT_EXIT_PROBE_ADDR: {
+		struct exit_addr_value *v = exit_addr_lookup(a->family, a->addr, a->now_ns);
+		if (v) {
+			a->rule_id = v->rule_id;
+			a->flags = v->flags;
+			a->status = 1;
+		}
+		break;
+	}
+	case NAT_EXIT_PROBE_ADMIT:
+		a->status = exit_session_admit(a->rule_id, &a->fwd, &a->rev, &a->val, a->now_ns);
+		break;
+	case NAT_EXIT_PROBE_RELEASE:
+		exit_session_release(&a->fwd, &a->rev);
+		break;
+	case NAT_EXIT_PROBE_REAP: {
+		struct exit_conn_value *row = bpf_map_lookup_elem(&nat_exit_conn_table, &a->fwd);
+		if (row && a->now_ns >= row->expires_ns) {
+			exit_row_release(&a->fwd, row);
+			count_exit(NAT_EXIT_STAT_EXPIRED);
+			a->status = 1;
+		}
+		break;
+	}
+	case NAT_EXIT_PROBE_LOOKUP:
+		a->status = exit_session_lookup(&a->fwd, a->now_ns) ? 1 : 0;
+		break;
+	}
+	return XDP_PASS;
 }
 
 // take_icmp_token reports whether this CPU's bucket can pay for one more
