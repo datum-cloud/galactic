@@ -14,7 +14,6 @@ import (
 	"sync"
 
 	"github.com/cilium/ebpf"
-	"github.com/safchain/ethtool"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"github.com/vishvananda/netns"
@@ -26,6 +25,7 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/localprog"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
+	"go.datum.net/galactic/internal/plumbing/ethfeat"
 	"go.datum.net/galactic/internal/plumbing/intf"
 )
 
@@ -508,12 +508,7 @@ func markPair(p pairWant) (pair, error) {
 
 // ensureFeatures sets tenantFeatures on name.
 func ensureFeatures(name string, dry bool) error {
-	et, err := ethtool.NewEthtool()
-	if err != nil {
-		return fmt.Errorf("local: open ethtool: %w", err)
-	}
-	defer et.Close()
-	cur, err := et.Features(name)
+	cur, err := ethfeat.Active(name)
 	if err != nil {
 		return fmt.Errorf("local: read features of %s: %w", name, err)
 	}
@@ -533,7 +528,7 @@ func ensureFeatures(name string, dry bool) error {
 		}
 		return dirty("offload features of %s differ: want %v, have %v", name, change, have)
 	}
-	if err := et.Change(name, change); err != nil {
+	if err := ethfeat.Change(name, change); err != nil {
 		return fmt.Errorf("local: set features %v on %s: %w", change, name, err)
 	}
 	return nil
