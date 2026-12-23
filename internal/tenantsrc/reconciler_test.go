@@ -81,10 +81,11 @@ func (e *env) blocks(t *testing.T) map[uint32]tenantsrcmap.Block {
 }
 
 const (
-	tapName = "tap"
-	blockA  = "fd20:0:7:a::/96"
-	blockB  = "fd20:0:7:b::/96"
-	blockC  = "fd20:0:7:c::/96"
+	tapName   = "tap"
+	ruledName = "ruled"
+	blockA    = "fd20:0:7:a::/96"
+	blockB    = "fd20:0:7:b::/96"
+	blockC    = "fd20:0:7:c::/96"
 )
 
 func TestAttachWritesEntryChangeReplacesDetachRemoves(t *testing.T) {
@@ -147,9 +148,9 @@ func TestTwoAttachmentsGetSeparateEntries(t *testing.T) {
 }
 
 func TestModeOffStillEnforcesARuleHolderOnly(t *testing.T) {
-	rules := fakeRules{{"v1", "ruled"}: true}
+	rules := fakeRules{{"v1", ruledName}: true}
 	e := newEnv(t, tenantsrcmap.ModeOff, rules,
-		att("v1", "ruled", 10, blockA), att("v1", "plain", 11, blockB))
+		att("v1", ruledName, 10, blockA), att("v1", "plain", 11, blockB))
 	e.reconcile(t)
 
 	got := e.blocks(t)
@@ -167,7 +168,7 @@ func TestModeOffStillEnforcesARuleHolderOnly(t *testing.T) {
 	for _, st := range e.r.Snapshot().Attachments {
 		modes[st.VPCAttachment] = st.Mode
 	}
-	if modes["ruled"] != tenantsrcmap.ModeEnforce || modes["plain"] != tenantsrcmap.ModeOff {
+	if modes[ruledName] != tenantsrcmap.ModeEnforce || modes["plain"] != tenantsrcmap.ModeOff {
 		t.Errorf("effective modes = %v", modes)
 	}
 }
@@ -304,8 +305,8 @@ func TestNewRequiresTableAndSource(t *testing.T) {
 }
 
 func TestRuleHolderKeepsItsRowThroughTransientIneligibility(t *testing.T) {
-	rules := fakeRules{{"v1", "ruled"}: true}
-	e := newEnv(t, tenantsrcmap.ModeOff, rules, att("v1", "ruled", 10, blockA))
+	rules := fakeRules{{"v1", ruledName}: true}
+	e := newEnv(t, tenantsrcmap.ModeOff, rules, att("v1", ruledName, 10, blockA))
 	e.reconcile(t)
 	want := tenantsrcmap.Block{Prefix: netip.MustParsePrefix(blockA), Enforce: true}
 	if got := e.blocks(t)[10]; got != want {
@@ -313,9 +314,9 @@ func TestRuleHolderKeepsItsRowThroughTransientIneligibility(t *testing.T) {
 	}
 
 	transients := map[string]Attachment{
-		"advertisement not written yet": att("v1", "ruled", 10),
-		"two blocks seen at once":       att("v1", "ruled", 10, blockB, blockC),
-		"guest reads as self-managed":   {VPC: "v1", VPCAttachment: "ruled", HostIfindex: 10, SelfManaged: true},
+		"advertisement not written yet": att("v1", ruledName, 10),
+		"two blocks seen at once":       att("v1", ruledName, 10, blockB, blockC),
+		"guest reads as self-managed":   {VPC: "v1", VPCAttachment: ruledName, HostIfindex: 10, SelfManaged: true},
 	}
 	for name, a := range transients {
 		e.src.set(a)
@@ -326,7 +327,7 @@ func TestRuleHolderKeepsItsRowThroughTransientIneligibility(t *testing.T) {
 		if got := e.blocks(t)[10]; got != want {
 			t.Errorf("%s: row = %+v, want the enforced row kept as %+v", name, got, want)
 		}
-		if elig := e.r.Eligibility("v1", "ruled"); elig.Eligible {
+		if elig := e.r.Eligibility("v1", ruledName); elig.Eligible {
 			t.Errorf("%s: reported eligible, want the reason reported", name)
 		}
 		st := e.r.Snapshot().Attachments[0]
@@ -336,7 +337,7 @@ func TestRuleHolderKeepsItsRowThroughTransientIneligibility(t *testing.T) {
 	}
 
 	// The advertisement returns with the same block: nothing changes.
-	e.src.set(att("v1", "ruled", 10, blockA))
+	e.src.set(att("v1", ruledName, 10, blockA))
 	if res := e.reconcile(t); res.Rows.Changed() {
 		t.Errorf("recovery result = %+v, want no change", res.Rows)
 	}
@@ -346,10 +347,10 @@ func TestRuleHolderKeepsItsRowThroughTransientIneligibility(t *testing.T) {
 }
 
 func TestDetachRemovesARuleHoldersKeptRow(t *testing.T) {
-	rules := fakeRules{{"v1", "ruled"}: true}
-	e := newEnv(t, tenantsrcmap.ModeOff, rules, att("v1", "ruled", 10, blockA))
+	rules := fakeRules{{"v1", ruledName}: true}
+	e := newEnv(t, tenantsrcmap.ModeOff, rules, att("v1", ruledName, 10, blockA))
 	e.reconcile(t)
-	e.src.set(att("v1", "ruled", 10)) // ineligible for now, row kept
+	e.src.set(att("v1", ruledName, 10)) // ineligible for now, row kept
 	e.reconcile(t)
 	if len(e.blocks(t)) != 1 {
 		t.Fatal("kept row missing before the detach")
@@ -372,12 +373,12 @@ func TestOrdinaryAttachmentLosesItsRowWhenIneligible(t *testing.T) {
 }
 
 func TestReusedIfindexDoesNotInheritAKeptRow(t *testing.T) {
-	rules := fakeRules{{"v1", "ruled"}: true}
-	e := newEnv(t, tenantsrcmap.ModeEnforce, rules, att("v1", "ruled", 10, blockA))
+	rules := fakeRules{{"v1", ruledName}: true}
+	e := newEnv(t, tenantsrcmap.ModeEnforce, rules, att("v1", ruledName, 10, blockA))
 	e.reconcile(t)
 	// The ruled workload is replaced on a new interface, and a new, ordinary
 	// attachment takes interface 10.
-	e.src.set(att("v1", "ruled", 11, blockA), att("v1", "other", 10, blockB))
+	e.src.set(att("v1", ruledName, 11, blockA), att("v1", "other", 10, blockB))
 	e.reconcile(t)
 	got := e.blocks(t)
 	if got[10].Prefix != netip.MustParsePrefix(blockB) || got[10].Enforce {

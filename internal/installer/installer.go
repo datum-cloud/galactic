@@ -45,6 +45,7 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/usidmap"
 	"go.datum.net/galactic/internal/plumbing/nldump"
 	"go.datum.net/galactic/internal/plumbing/radv"
+	"go.datum.net/galactic/internal/tenantsrc"
 )
 
 // ebpfHealthCheckInterval controls how often Run polls attach.Health once the
@@ -542,6 +543,8 @@ type ebpfDatapathState struct {
 	// tenantSrc keeps the tenant source-block check's maps in step with this
 	// node's attachments. Nil when the check is not running.
 	tenantSrc *tenantSrcRunner
+	// tenantSrcSettings is the check's configured mode, read at startup.
+	tenantSrcSettings tenantsrc.Settings
 }
 
 // startEBPFDatapath loads and attaches the eBPF datapath and returns the state
@@ -552,6 +555,12 @@ type ebpfDatapathState struct {
 // only forwarding path, so there is no partial or legacy state to fall back
 // to.
 func startEBPFDatapath(ctx context.Context, m *metrics.Metrics) (ebpfDatapathState, io.Closer, error) {
+	// Read before the datapath loads, so an unknown mode stops the daemon
+	// here and not after the node has started forwarding.
+	tenantSrcSettings, err := loadTenantSrcSettings()
+	if err != nil {
+		return ebpfDatapathState{}, nil, err
+	}
 	egressCfg, err := config.ParseEgressGroupConfig(os.Getenv)
 	if err != nil {
 		return ebpfDatapathState{}, nil, fmt.Errorf("egress shard configuration: %w", err)
@@ -577,7 +586,7 @@ func startEBPFDatapath(ctx context.Context, m *metrics.Metrics) (ebpfDatapathSta
 	slog.Info("eBPF uSID datapath loaded, pinned, and attached", "interfaces", ifaces, "pinDir", attach.PinDir)
 
 	state := ebpfDatapathState{
-		ifaces: ifaces, watcher: watcher,
+		ifaces: ifaces, watcher: watcher, tenantSrcSettings: tenantSrcSettings,
 		egressGroup: newEgressGroup(egressCfg, nil, nil, attach.PinDir),
 	}
 	state.egressGroup.ctl = m.Egress
@@ -1172,13 +1181,6 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 
 	m := NewMetrics()
 
-	// Read before the datapath loads, so an unknown mode stops the daemon
-	// here and not after the node has started forwarding.
-	tenantSrcSettings, err := loadTenantSrcSettings()
-	if err != nil {
-		return err
-	}
-
 	ebpfState, datapath, err := startEBPFDatapath(ctx, m)
 	if err != nil {
 		return err
@@ -1203,7 +1205,7 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 	// and keep it in step as attachments change. With the mode audit or
 	// enforce, a check that cannot run stops the daemon rather than leave
 	// workloads unchecked.
-	if err := startTenantSrc(ctx, &ebpfState, tenantSrcSettings, m.RegisterTenantSrcStatus); err != nil {
+	if err := startTenantSrc(ctx, &ebpfState, ebpfState.tenantSrcSettings, m.RegisterTenantSrcStatus); err != nil {
 		return err
 	}
 
