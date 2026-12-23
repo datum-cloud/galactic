@@ -294,6 +294,34 @@ back.
 max_over_time(galactic_ingress_sidecar_node_source_address_status{status=~"unresolved|error"}[10m]) == 1
 ```
 
+### Kubernetes API connection
+
+Whether the sidecar can see backend changes. While it cannot, installed VRFs
+and routes keep forwarding and nothing is removed
+([behaviour](../vrf/configuration.md#when-the-kubernetes-api-is-unreachable)).
+Served in both modes.
+
+| Metric                                                        | Type  | Labels | Meaning                                                                                               |
+| ------------------------------------------------------------- | ----- | ------ | ----------------------------------------------------------------------------------------------------- |
+| `galactic_ingress_sidecar_api_connected`                      | gauge | none   | 1 while the sidecar can read what it watches, else 0. Checked every 15 s                              |
+| `galactic_ingress_sidecar_api_last_success_timestamp_seconds` | gauge | none   | Unix time of the last successful check; 0 before the first                                            |
+| `galactic_ingress_sidecar_api_synced`                         | gauge | none   | 1 once the sidecar has loaded its inputs since it started. Until then it programs no new VRF or route |
+
+- `api_connected` is 0 both when the API is unreachable and when it refuses the
+  sidecar, as with missing RBAC. The log line `cannot read the Kubernetes API`
+  carries the error and `unreachable`, which is `false` for a refusal. It
+  repeats every 5 minutes, and `the Kubernetes API is back` ends it.
+- `api_synced` 0 matters more than `api_connected` 0: that pod has none of the
+  VPC routes a previous pod had.
+
+```promql
+# Backend changes not seen for 10 minutes
+max_over_time(galactic_ingress_sidecar_api_connected[10m]) == 0
+
+# Running without having loaded any backend: VPC traffic through this proxy fails
+max_over_time(galactic_ingress_sidecar_api_synced[5m]) == 0
+```
+
 ### Worker claims
 
 The sidecar holds one `socket` claim per VPC with Galactic Worker on its node.

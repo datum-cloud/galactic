@@ -70,6 +70,16 @@ type PodLink interface {
 	// VRF and routes all of the VRF's traffic through the link to hostLL,
 	// ignoring local.
 	Configure(vpc, podEnd string, gateway []netip.Addr, hostLL netip.Addr, local []netip.Addr) error
+	// Configured reports whether an earlier container of this pod left podEnd
+	// configured: up, in vpc's VRF, and with a default route in the VRF. It
+	// changes nothing.
+	Configured(vpc, podEnd string) bool
+	// SetLoaded records in the pod's network namespace that the sidecar has
+	// been ready with claims claims in place.
+	SetLoaded(claims int) error
+	// Loaded returns the last recorded number of claims, and false when no
+	// container of this pod has recorded one.
+	Loaded() (int, bool)
 }
 
 // errVRFMissing is returned while the VPC's VRF in the pod is not created
@@ -146,6 +156,8 @@ type Claims struct {
 	observed map[string]*workerv1alpha1.ClaimStatus
 	desired  map[string]bool
 	synced   bool
+	// loaded is the claim count last passed to SetLoaded, or -1.
+	loaded int
 }
 
 // NewClaims returns a claim manager for node.
@@ -153,7 +165,7 @@ func NewClaims(client ClaimClient, inputs ClaimInputs, link PodLink, node string
 	return &Claims{client: client, inputs: inputs, link: link, node: node, metrics: m,
 		log:    slog.Default().With("component", "worker-claims"),
 		claims: map[string]*claimState{}, observed: map[string]*workerv1alpha1.ClaimStatus{},
-		desired: map[string]bool{}}
+		desired: map[string]bool{}, loaded: -1}
 }
 
 // Observe records a status snapshot from Worker's Observe stream, which
@@ -231,6 +243,13 @@ func (c *Claims) Sync(ctx context.Context) error {
 		c.wireLocked(vpc, s)
 	}
 	c.reportLocked()
+	if n := len(c.desired); n != c.loaded && c.readyLocked() == nil {
+		if err := c.link.SetLoaded(n); err != nil {
+			errs = append(errs, fmt.Errorf("record that the claims are in place: %w", err))
+		} else {
+			c.loaded = n
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -506,12 +525,18 @@ func (c *Claims) reportLocked() {
 
 // Ready returns nil once every VPC the proxy serves has a claim this pod
 // holds, whose pod end is configured. It names the first VPC that is not.
+// Before the first pass it goes by the claims an earlier container of the pod
+// left, since what the proxy should serve is not known yet.
 func (c *Claims) Ready() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.synced {
-		return errors.New("the Worker claims have not been synced yet")
+		return c.leftoversReadyLocked()
 	}
+	return c.readyLocked()
+}
+
+func (c *Claims) readyLocked() error {
 	var notReady []string
 	for vpc := range c.desired {
 		s := c.claims[vpc]
@@ -527,6 +552,35 @@ func (c *Claims) Ready() error {
 	if len(notReady) > 0 {
 		sort.Strings(notReady)
 		return fmt.Errorf("worker claims not ready: %s", strings.Join(notReady, ", "))
+	}
+	return nil
+}
+
+// leftoversReadyLocked returns nil when an earlier container of this pod was
+// ready, and Worker reports as many claims ready with their pod end configured
+// in this pod as that container last had. Fewer means that Worker has not
+// reported them all yet, or that they were released or withdrawn since. Claims
+// of the proxy's other pods do not count, because their pod ends are not here.
+func (c *Claims) leftoversReadyLocked() error {
+	want, ok := c.link.Loaded()
+	if !ok {
+		return errors.New("the Worker claims have not been synced yet")
+	}
+	have := 0
+	for vpc, st := range c.observed {
+		s := &claimState{gen: st.GetGeneration(), status: st}
+		for _, h := range st.GetHandoffInterfaces() {
+			if h.GetRole() == workerv1alpha1.HandoffRolePod {
+				s.wired = c.link.Configured(vpc, h.GetName())
+			}
+		}
+		if state, _ := claimStateOf(s); state == ClaimReady {
+			have++
+		}
+	}
+	if have < want {
+		return fmt.Errorf("the Worker claims have not been synced yet, and %d of the %d an earlier container had "+
+			"are in place", have, want)
 	}
 	return nil
 }

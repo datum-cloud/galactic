@@ -30,6 +30,7 @@ the attachment selector. See its
 | `--teardown-grace-period` | `GALACTIC_VRF_TEARDOWN_GRACE_PERIOD`       | `30s`                                    | Grace before removing undesired routes and VRFs; must be positive.                                                                                                    |
 | `--sweep-interval`        | `GALACTIC_VRF_SWEEP_INTERVAL`              | `5s`                                     | Interval for checking pending teardowns and for syncing claims; positive and no greater than the grace period. The claim sync also runs on each Worker status change. |
 | `--api-socket`            | `GALACTIC_VRF_API_SOCKET`                  | empty                                    | Absolute path of a unix socket to dial the Kubernetes API through. Empty uses the in-cluster address. See [below](#api-through-a-local-socket).                       |
+| `--ready-without-api`     | `GALACTIC_VRF_READY_WITHOUT_API`           | `false`                                  | Report ready when started while the API is unreachable. See [below](#when-the-kubernetes-api-is-unreachable).                                                         |
 | `--in-pod-encapsulation`  | `GALACTIC_VRF_IN_POD_ENCAPSULATION`        | `false`                                  | Encapsulate traffic to backends on other nodes inside the pod. See [in-pod encapsulation](#in-pod-encapsulation).                                                     |
 
 EndpointSlices supply the desired backends. The sidecar writes no BGPVRFInstance
@@ -106,3 +107,45 @@ server.
 
 The socket need not exist when the sidecar starts. Client-go retries, and the
 connection succeeds once the proxy is serving.
+
+## When the Kubernetes API is unreachable
+
+The sidecar keeps running and retrying for as long as the API is unreachable.
+It removes no VRF, route or Worker claim because of it, and stays live. A
+sidecar that was ready stays ready. Backends that appear, move or go meanwhile
+are not seen until the API is back; the sidecar then lists everything again and
+removes what is gone, after the usual teardown grace period where one applies.
+`api_connected` and an error in the log report the outage
+([metrics](../observability/vpc-ingress.md#kubernetes-api-connection)).
+
+A sidecar that starts during an outage has nothing to program from. The VPC
+routes of a new pod do not exist yet, so its requests to VPC backends would
+fail while its other traffic would not. `--ready-without-api` chooses what the
+pod does then:
+
+- `false`, the default: `/readyz` fails until every VPC's claim is configured.
+  The pod takes no traffic, other proxies serve it, and a rollout stops at this
+  pod. If every proxy of a site starts during the outage, none of them takes
+  traffic.
+- `true`: `/readyz` passes until the sidecar first converges, so the pod serves
+  everything except VPC backends. A rollout carries on through the outage and
+  can leave every proxy without VPC routes.
+
+Without a readiness probe on the sidecar container, a pod behaves as with
+`true`.
+
+Once a sidecar is ready it records how many claims it had, in the alias of the
+pod's loopback link. The record lasts as long as the pod's network namespace,
+so a new pod or a rebooted node starts without one. When the container restarts
+during an outage, `/readyz` passes, whatever the flag, if Worker reports that
+many claims ready with their links configured in this pod. A proxy that serves
+no VPC backend recorded none, so it is ready as soon as the sidecar reaches
+Worker. That covers a crash. After `SIGTERM`, as when a liveness probe restarts
+it, the sidecar has released its claims, so unless it had none it is not ready
+until the API is back.
+
+The sidecar still exits with an error when waiting cannot help: when its first
+lists have not loaded after 2 minutes of the API answering, for example with a
+missing RBAC rule, a missing CRD, a failed TLS handshake or an endpoint that
+does not speak TLS. Time without an answer does not count, and neither does time
+in which more of a list than before is arriving.

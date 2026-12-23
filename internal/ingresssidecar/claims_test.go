@@ -114,6 +114,7 @@ type fakePodLink struct {
 	gateway map[string][]netip.Addr
 	podEnd  map[string]string
 	missing map[string]bool
+	loaded  *int
 }
 
 func newFakePodLink() *fakePodLink {
@@ -130,6 +131,19 @@ func (f *fakePodLink) Configure(vpc, podEnd string, gateway []netip.Addr, hostLL
 	}
 	f.local[vpc], f.gateway[vpc], f.podEnd[vpc] = local, gateway, podEnd
 	return nil
+}
+
+func (f *fakePodLink) Configured(vpc, podEnd string) bool {
+	return podEnd != "" && f.podEnd[vpc] == podEnd
+}
+
+func (f *fakePodLink) SetLoaded(claims int) error { f.loaded = &claims; return nil }
+
+func (f *fakePodLink) Loaded() (int, bool) {
+	if f.loaded == nil {
+		return 0, false
+	}
+	return *f.loaded, true
 }
 
 var (
@@ -324,6 +338,84 @@ func TestClaimsReleaseLeftoversAndAll(t *testing.T) {
 	}
 	if len(w.claims) != 0 {
 		t.Fatalf("claims after ReleaseAll = %v", w.claims)
+	}
+}
+
+// TestClaimsReadyFromLeftovers checks readiness before the first pass, as in a
+// container restarted without the Kubernetes API. earlier is what happened in
+// the earlier container, and returns the pod's link state and the claims Worker
+// reports to the new one.
+func TestClaimsReadyFromLeftovers(t *testing.T) {
+	type claims = map[string]*workerv1alpha1.ClaimStatus
+	sync := func(t *testing.T, c *Claims) {
+		t.Helper()
+		if err := c.Sync(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tests := []struct {
+		name    string
+		earlier func(t *testing.T, w *fakeWorker, in *fakeInputs, l *fakePodLink, c *Claims) (*fakePodLink, claims)
+		want    bool
+	}{
+		{"Finished", func(t *testing.T, w *fakeWorker, _ *fakeInputs, l *fakePodLink, c *Claims) (*fakePodLink, claims) {
+			sync(t, c)
+			return l, w.claims
+		}, true},
+		{"FinishedWithoutBackends", func(t *testing.T, w *fakeWorker, in *fakeInputs, l *fakePodLink,
+			c *Claims) (*fakePodLink, claims) {
+			in.backends = nil
+			sync(t, c)
+			return l, w.claims
+		}, true},
+		{"LastBackendGone", func(t *testing.T, w *fakeWorker, in *fakeInputs, l *fakePodLink,
+			c *Claims) (*fakePodLink, claims) {
+			sync(t, c)
+			in.backends = nil
+			sync(t, c)
+			return l, w.claims
+		}, true},
+		{"DiedPartway", func(t *testing.T, w *fakeWorker, _ *fakeInputs, l *fakePodLink, c *Claims) (*fakePodLink, claims) {
+			l.missing[testVPCB] = true
+			sync(t, c)
+			return l, w.claims
+		}, false},
+		{"DiedBeforeTheFirstPass", func(_ *testing.T, w *fakeWorker, _ *fakeInputs, l *fakePodLink,
+			_ *Claims) (*fakePodLink, claims) {
+			return l, w.claims
+		}, false},
+		{"NotAllReportedYet", func(t *testing.T, w *fakeWorker, _ *fakeInputs, l *fakePodLink,
+			c *Claims) (*fakePodLink, claims) {
+			sync(t, c)
+			return l, claims{testVPCA: w.claims[testVPCA]}
+		}, false},
+		{"Released", func(t *testing.T, w *fakeWorker, _ *fakeInputs, l *fakePodLink, c *Claims) (*fakePodLink, claims) {
+			sync(t, c)
+			if err := c.ReleaseAll(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			return l, w.claims
+		}, false},
+		// A new pod, and any pod after a node reboot, has a new network
+		// namespace, while Worker may still report the old pod's claims.
+		{"NewNetworkNamespace", func(t *testing.T, w *fakeWorker, _ *fakeInputs, _ *fakePodLink,
+			c *Claims) (*fakePodLink, claims) {
+			sync(t, c)
+			return newFakePodLink(), w.claims
+		}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w, in, l, c := claimFixture()
+			link, reported := tt.earlier(t, w, in, l, c)
+			restarted := NewClaims(w, in, link, claimTestNode, NewClaimMetrics())
+			for _, st := range reported {
+				restarted.Observe(st)
+			}
+			if err := restarted.Ready(); (err == nil) != tt.want {
+				t.Errorf("Ready = %v, want ready %t", err, tt.want)
+			}
+		})
 	}
 }
 
