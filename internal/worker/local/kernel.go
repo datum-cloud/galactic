@@ -527,7 +527,7 @@ func ensureFeatures(name string, dry bool) error {
 		return nil
 	}
 	if dry {
-		return dirty("offload features of %s differ", name)
+		return dirty("offload features of %s differ: want %v, have %v", name, change, cur)
 	}
 	if err := et.Change(name, change); err != nil {
 		return fmt.Errorf("local: set features %v on %s: %w", change, name, err)
