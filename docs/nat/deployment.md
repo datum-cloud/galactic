@@ -99,7 +99,7 @@ Drop reasons currently defined (`internal/plumbing/ebpf/natprog/dropreason.go`):
 | `nat64_non_global_dest`                                                            | A tenant packet, Echo included, to a NAT64 address whose embedded IPv4 address is not globally reachable (RFC 6890 special-purpose, multicast or reserved).                                                                                     |
 | `nat66_icmp_malformed`                                                             | An ICMPv6 message, or the packet an ICMPv6 error quotes, too short to parse.                                                                                                                                                                    |
 | `nat66_icmp_no_conn`                                                               | An Echo Reply, or an ICMPv6 error, that matched no live session.                                                                                                                                                                                |
-| `icmp_untranslatable`                                                              | A well-formed ICMP message the shard has no translation for: an ICMP type it does not handle, an ICMPv4 error RFC 7915 says to drop, a tenant sending anything but an Echo Request, or an error quoting a packet the shard could not have sent. |
+| `icmp_untranslatable`                                                              | A well-formed ICMP message the shard has no translation for: an ICMP type it does not handle, an ICMPv4 error RFC 7915 says to drop, a non-Echo, non-error ICMPv6 from a tenant, or an error quoting a packet the shard could not have sent.    |
 | `icmp_unsolicited`                                                                 | An Echo Request addressed to a masquerade address itself, with the echo responder off.                                                                                                                                                          |
 | `nat64_icmp_malformed`                                                             | An ICMPv4 message, or the packet an ICMPv4 error quotes, too short to parse; or a tenant's ICMPv6 bound for a NAT64 address that is.                                                                                                            |
 | `nat64_icmp_no_conn`                                                               | An ICMPv4 Echo Reply, or an ICMPv4 error, that matched no live session.                                                                                                                                                                         |
@@ -120,6 +120,18 @@ shard sends it a Packet Too Big, or a Fragmentation Needed over NAT64, from
 the masquerade address, carrying the fabric route's MTU less those bytes.
 TCP rarely needs this, since the fabric's MSS clamp keeps its segments small
 enough; UDP and ICMP do.
+
+An ICMPv6 error a tenant sends about a packet the shard delivered to it, such as a
+Packet Too Big when the packet outgrew the tenant's MTU or a Port
+Unreachable, is translated the same way in the other direction. The shard
+finds the flow from the quoted packet, sends the error from the masquerade
+address, and puts the masquerade address and port into the quoted
+destination, so the internet host matches it to its socket. Over NAT64 the
+error becomes the ICMPv4 error RFC 7915 section 5.2 maps it to, a Packet Too
+Big as a Fragmentation Needed with the MTU less 20, and the quote is cut to
+the IPv4 header and the first 8 transport bytes. An error about a flow with
+no live session, one not addressed to the quoted packet's sender, and one
+quoting anything but TCP or UDP is dropped as `icmp_untranslatable`.
 
 ICMPv4 errors about a tenant's NAT64 flows reach it as the ICMPv6 errors RFC
 7915 section 4.2 maps them to, quoted packet translated too, from the

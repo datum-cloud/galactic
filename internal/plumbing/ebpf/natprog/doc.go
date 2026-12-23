@@ -41,7 +41,10 @@ const (
 	ProgNAT64ICMPReturn  uint32 = 7
 	ProgNAT64ICMPError   uint32 = 8
 
-	ProgCount uint32 = 9
+	ProgNAT66TenantICMPError uint32 = 9
+	ProgNAT64TenantICMPError uint32 = 10
+
+	ProgCount uint32 = 11
 )
 
 // ShardFlagEchoResponder is shard_config.flags' NAT_SHARD_FLAG_ECHO_RESPONDER:

@@ -450,8 +450,11 @@ and counts `rx_no_binding`; a translation it refuses or that fails counts
 `rx_xlat_refused` or `rx_xlat_failed`. These counters are in `lt_stats`, which
 Worker exports as `galactic_worker_local_packets_total{result}`. `local_rx` drops an IPv6
 fragment, also one behind hop-by-hop, routing or destination options
-headers, and each Local redirect drops a packet its egress's MTU does not
-cover. `local_rx` answers a packet too big for the TAP before the guest's
+headers, and each Local redirect except a NAT return into a pair drops a packet its
+egress's MTU does not cover. `local_pair_rx` answers a NAT return packet too
+big for its tenant with a Packet Too Big, from the tenant's address to the
+internet host, sent back out the pair; the NAT shard translates it into an
+error from the public address and port the host sent to. `local_rx` answers a packet too big for the TAP before the guest's
 ingress policy runs: the error must come from the address the client sent to,
 so the check reads the packet before VIP translation, and policy is decided
 on the translated packet. A client the policy denies can therefore still

@@ -413,6 +413,23 @@ static LT_INLINE int lt_send_too_big(struct __sk_buff *skb, __u32 ip_version, __
 	return TC_ACT_REDIRECT;
 }
 
+// lt_send_pair_too_big answers a NAT return packet too big for its tenant with
+// a Packet Too Big from the packet's destination to its sender, and sends it
+// back out the pair, to the NAT shard that sent it. send_too_big_inbound has
+// put the frame's own MAC addresses the other way round, so the error needs no
+// neighbor lookup, which the pair's tenant end has no route for.
+static LT_INLINE int lt_send_pair_too_big(struct __sk_buff *skb, __u32 mtu, __u32 pair_ifindex)
+{
+	if (send_too_big_inbound(skb, 6, mtu, 0, 0) != PMTU_SENT)
+		return TC_ACT_SHOT;
+	if (bpf_redirect(pair_ifindex, 0) != TC_ACT_REDIRECT) {
+		count_pmtu_stat(PMTU_STAT_BUILD_FAILED);
+		return TC_ACT_SHOT;
+	}
+	count_pmtu_stat(PMTU_STAT_TOO_BIG_SENT_INBOUND_IPV6);
+	return TC_ACT_REDIRECT;
+}
+
 // lt_sid is a GLM2 backend uSID decoded the way usid_ingress decodes an
 // outer destination.
 struct lt_sid {
@@ -844,10 +861,12 @@ int local_link_rx(struct __sk_buff *skb)
 // failing that, the longest prefix of a connector's edge link delivers it
 // through the link toward the link's own address.
 //
-// A packet too big for the tenant is dropped and counted with no error sent:
-// the error would go to an internet host through the NAT shard, which
-// translates the errors the internet sends a tenant but not one a tenant
-// sends, so its quote would name an address the host never used.
+// A packet too big for the tenant is answered with a Packet Too Big, or a
+// Fragmentation Needed for IPv4 with DF, from the packet's destination to its
+// sender, sent back out the pair (lt_send_pair_too_big) and counted in
+// pair_too_big. The NAT shard receives it as a tenant's own error and
+// translates it: the source and the quoted destination become the public
+// address and port the internet host sent to.
 SEC("tc")
 int local_pair_rx(struct __sk_buff *skb)
 {
@@ -917,8 +936,12 @@ int local_pair_rx(struct __sk_buff *skb)
 	}
 
 	if (!lt_fits(skb, link)) {
+		__u32 mtu;
+
 		lt_count(LT_STAT_PAIR_TOO_BIG);
-		return TC_ACT_SHOT;
+		if (!lt_over(skb, link, 0, &mtu) || !mtu)
+			return TC_ACT_SHOT;
+		return lt_send_pair_too_big(skb, mtu, ifindex);
 	}
 	tp_capture(skb, TP_DIR_INGRESS, link, 0);
 	if (tp_decide(link, TP_DIR_INGRESS, TP_PATH_PUBLIC_NAT)) {
