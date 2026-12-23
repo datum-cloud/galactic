@@ -50,7 +50,10 @@ const (
 	exitTestNode    = "node-1"
 	exitTestProject = "proj"
 	exitTestVPC     = "vpc-a"
-	verbList        = "list"
+	// exitTestAttachment is the VPCAttachment of the ruled test workload.
+	exitTestAttachment = "nic-1"
+	exitTestUplink     = "eth0"
+	verbList           = "list"
 )
 
 func exitShard(name, sid string) bgpv1alpha1.EgressShard {
@@ -65,7 +68,7 @@ func exitShard(name, sid string) bgpv1alpha1.EgressShard {
 
 // exitRule is the rule for the test workload, attachment nic-1.
 func exitRule() bgpv1alpha1.EgressExitRule {
-	const att = "nic-1"
+	const att = exitTestAttachment
 	r := bgpv1alpha1.EgressExitRule{ObjectMeta: metav1.ObjectMeta{Name: "rule-" + att, Namespace: "ops"}}
 	r.Spec.WorkloadRef = bgpv1alpha1.EgressExitWorkloadRef{
 		Namespace: exitTestProject, VPCRef: exitTestVPC, VPCAttachmentRef: att,
@@ -127,9 +130,9 @@ func TestExitPlacementWritesOneRowForARuledWorkloadOnThisNode(t *testing.T) {
 		Synced: true,
 		Rules:  []bgpv1alpha1.EgressExitRule{exitRule()},
 		Attachments: []cloudv1alpha1.VPCAttachment{
-			exitAttachment("nic-1", exitTestNode, "fd00:aaaa:1:2:3::/80"),
-			exitAttachment("nic-2", exitTestNode, "fd00:aaaa:1:2:4::/80"), // no rule
-			exitAttachment("nic-1", "other-node", "fd00:bbbb::/80"),       // same name elsewhere is another object
+			exitAttachment(exitTestAttachment, exitTestNode, "fd00:aaaa:1:2:3::/80"),
+			exitAttachment("nic-2", exitTestNode, "fd00:aaaa:1:2:4::/80"),      // no rule
+			exitAttachment(exitTestAttachment, "other-node", "fd00:bbbb::/80"), // same name elsewhere is another object
 		},
 		Shards: threeShards(),
 	})
@@ -149,7 +152,7 @@ func TestExitPlacementWritesOneRowForARuledWorkloadOnThisNode(t *testing.T) {
 	}
 
 	// The same shard serves the workload after it is replaced under a new block.
-	h.inputs.snap.Attachments[0] = exitAttachment("nic-1", exitTestNode, "fd00:aaaa:9:9:9::/80")
+	h.inputs.snap.Attachments[0] = exitAttachment(exitTestAttachment, exitTestNode, "fd00:aaaa:9:9:9::/80")
 	if _, err := h.p.sweep(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +166,7 @@ func TestExitPlacementMovesToStandbyWhenTheActiveShardIsUnreachable(t *testing.T
 	h := newExitHarness(t, exitSnapshot{
 		Synced:      true,
 		Rules:       []bgpv1alpha1.EgressExitRule{exitRule()},
-		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment("nic-1", exitTestNode, "fd00:aaaa::/80")},
+		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment(exitTestAttachment, exitTestNode, "fd00:aaaa::/80")},
 		Shards:      threeShards(),
 	})
 	if _, err := h.p.sweep(context.Background()); err != nil {
@@ -191,7 +194,7 @@ func TestExitPlacementDropsTheRowWhenNoShardIsUsable(t *testing.T) {
 	h := newExitHarness(t, exitSnapshot{
 		Synced:      true,
 		Rules:       []bgpv1alpha1.EgressExitRule{exitRule()},
-		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment("nic-1", exitTestNode, "fd00:aaaa::/80")},
+		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment(exitTestAttachment, exitTestNode, "fd00:aaaa::/80")},
 		Shards:      threeShards(),
 	})
 	for _, s := range threeShards() {
@@ -212,7 +215,7 @@ func TestExitPlacementIgnoresShardsThatAreNotReadyAndBlocksTooLong(t *testing.T)
 		Synced: true,
 		Rules:  []bgpv1alpha1.EgressExitRule{exitRule()},
 		Attachments: []cloudv1alpha1.VPCAttachment{
-			exitAttachment("nic-1", exitTestNode, "fd00:aaaa::1/112"), // longer than /96
+			exitAttachment(exitTestAttachment, exitTestNode, "fd00:aaaa::1/112"), // longer than /96
 		},
 		Shards: shards,
 	})
@@ -240,7 +243,7 @@ func TestExitPlacementReturnsTheNextRecheck(t *testing.T) {
 	h := newExitHarness(t, exitSnapshot{
 		Synced:      true,
 		Rules:       []bgpv1alpha1.EgressExitRule{exitRule()},
-		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment("nic-1", exitTestNode, "fd00:aaaa::/80")},
+		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment(exitTestAttachment, exitTestNode, "fd00:aaaa::/80")},
 		Shards:      shards,
 	})
 	if recheck, err := h.p.sweep(context.Background()); err != nil || !recheck.IsZero() {
@@ -388,7 +391,7 @@ func splitLines(s string) []string {
 // resolves no next hop for it, so the workload goes to the next-ranked one.
 func TestExitPlacementNeverPicksAShardOnThisNode(t *testing.T) {
 	shards := threeShards()
-	w := exitplacement.Workload{Namespace: exitTestProject, Attachment: "nic-1"}
+	w := exitplacement.Workload{Namespace: exitTestProject, Attachment: exitTestAttachment}
 	var ranked []exitplacement.Shard
 	for _, s := range shards {
 		ranked = append(ranked, exitplacement.Shard{Name: s.Name})
@@ -402,7 +405,7 @@ func TestExitPlacementNeverPicksAShardOnThisNode(t *testing.T) {
 	h := newExitHarness(t, exitSnapshot{
 		Synced:      true,
 		Rules:       []bgpv1alpha1.EgressExitRule{exitRule()},
-		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment("nic-1", exitTestNode, "fd00:aaaa::/80")},
+		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment(exitTestAttachment, exitTestNode, "fd00:aaaa::/80")},
 		Shards:      shards,
 	})
 	if _, err := h.p.sweep(context.Background()); err != nil {
@@ -456,7 +459,7 @@ func captureLogs(t *testing.T) *syncedBuffer {
 }
 
 func TestTrimVPCAttachmentKeepsOnlyWhatPlacementReads(t *testing.T) {
-	full := exitAttachment("nic-1", exitTestNode, "fd00:aaaa::/80")
+	full := exitAttachment(exitTestAttachment, exitTestNode, "fd00:aaaa::/80")
 	full.Labels = map[string]string{"big": "label"}
 	full.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "x"}}
 	full.Status.PodName, full.Status.ContainerID = "pod", "container"
@@ -467,7 +470,7 @@ func TestTrimVPCAttachmentKeepsOnlyWhatPlacementReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := got.(*cloudv1alpha1.VPCAttachment)
-	if a.Name != "nic-1" || a.Namespace != exitTestProject || a.Spec.VPC.Name != exitTestVPC ||
+	if a.Name != exitTestAttachment || a.Namespace != exitTestProject || a.Spec.VPC.Name != exitTestVPC ||
 		a.Status.Node != exitTestNode || a.Status.PodSubnet != "fd00:aaaa::/80" || a.Status.VRFInterface != "G000000010V" {
 		t.Fatalf("a field placement reads was lost: %+v", a)
 	}
@@ -541,7 +544,7 @@ func TestExitPlacementLogsAGapAtWarning(t *testing.T) {
 	h := newExitHarness(t, exitSnapshot{
 		Synced:      true,
 		Rules:       []bgpv1alpha1.EgressExitRule{exitRule()},
-		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment("nic-1", exitTestNode, "fd00:aaaa::/80")},
+		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment(exitTestAttachment, exitTestNode, "fd00:aaaa::/80")},
 		Shards:      threeShards(),
 	})
 	if _, err := h.p.sweep(context.Background()); err != nil {

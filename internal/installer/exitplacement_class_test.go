@@ -44,28 +44,28 @@ func nat64Shards() []bgpv1alpha1.EgressShard {
 	return shards
 }
 
-// firstRanked is the name of the shard the placer ranks first for the test
-// workload, and the index of that shard in shards.
-func firstRanked(shards []bgpv1alpha1.EgressShard) (string, int) {
-	var ranked []exitplacement.Shard
+// firstRanked is the index in shards of the shard the placer ranks first for
+// the test workload.
+func firstRanked(shards []bgpv1alpha1.EgressShard) int {
+	ranked := make([]exitplacement.Shard, 0, len(shards))
 	for _, s := range shards {
 		ranked = append(ranked, exitplacement.Shard{Name: s.Name})
 	}
-	w := exitplacement.Workload{Namespace: exitTestProject, Attachment: "nic-1"}
+	w := exitplacement.Workload{Namespace: exitTestProject, Attachment: exitTestAttachment}
 	first := exitplacement.Rank(w, ranked)[0].Name
 	for i := range shards {
 		if shards[i].Name == first {
-			return first, i
+			return i
 		}
 	}
-	return "", -1
+	return -1
 }
 
 func exitSnap(shards []bgpv1alpha1.EgressShard) exitSnapshot {
 	return exitSnapshot{
 		Synced:      true,
 		Rules:       []bgpv1alpha1.EgressExitRule{exitRule()},
-		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment("nic-1", exitTestNode, "fd00:aaaa::/80")},
+		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment(exitTestAttachment, exitTestNode, "fd00:aaaa::/80")},
 		Shards:      shards,
 	}
 }
@@ -108,7 +108,7 @@ func TestExitPlacementRanksOnlyShardsThatServeEveryRoutedClass(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			shards := nat64Shards()
-			_, idx := firstRanked(shards)
+			idx := firstRanked(shards)
 			first := shards[idx]
 			tc.break_(&shards[idx])
 			h := newExitHarnessFor(t, exitSnap(shards), classes...)
@@ -141,7 +141,7 @@ func TestExitPlacementReportsAGapWhenNoShardServesEveryClass(t *testing.T) {
 	if len(h.table.desired) != 0 || len(h.table.sids) != 0 {
 		t.Fatalf("rows %v locators %v, want none so flows keep ordinary placement", h.table.desired, h.table.sids)
 	}
-	w := exitplacement.Workload{Namespace: exitTestProject, Attachment: "nic-1"}
+	w := exitplacement.Workload{Namespace: exitTestProject, Attachment: exitTestAttachment}
 	if h.p.last[w] != exitplacement.StateGap {
 		t.Fatalf("state = %q, want the gap reported", h.p.last[w])
 	}
@@ -150,7 +150,7 @@ func TestExitPlacementReportsAGapWhenNoShardServesEveryClass(t *testing.T) {
 // A node that routes no NAT64 class has no use for a shard's NAT64 side.
 func TestExitPlacementNeedsOnlyNAT66WhereNoNAT64ClassIsRouted(t *testing.T) {
 	shards := threeShards()
-	_, idx := firstRanked(shards)
+	idx := firstRanked(shards)
 	shards[idx].Spec.NAT64Standby = true
 	h := newExitHarness(t, exitSnap(shards))
 	if _, err := h.p.sweep(context.Background()); err != nil {
@@ -163,7 +163,7 @@ func TestExitPlacementNeedsOnlyNAT66WhereNoNAT64ClassIsRouted(t *testing.T) {
 
 func TestExitPlacementAcceptsAShardThatTranslatesTheWellKnownPrefix(t *testing.T) {
 	shards := threeShards()
-	_, idx := firstRanked(shards)
+	idx := firstRanked(shards)
 	for i := range shards {
 		shards[i].Status.ShardAddressIPv4 = "192.0.2.1"
 	}
@@ -207,7 +207,7 @@ func TestExitPlacementIgnoresAShardThatIsNotACandidate(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			shards := threeShards()
-			_, idx := firstRanked(shards)
+			idx := firstRanked(shards)
 			sid := shards[idx].Status.ShardSID
 			tc.break_(&shards[idx])
 			h := newExitHarness(t, exitSnap(shards))
@@ -399,7 +399,7 @@ func TestStartExitPlacementWiresTheSweepAndTheLocators(t *testing.T) {
 		t.Fatal("startExitPlacement did not hook the egress group's sweep")
 	}
 	moved := exitSnap(threeShards())
-	moved.Attachments[0] = exitAttachment("nic-1", exitTestNode, "fd00:aaaa:2::/80")
+	moved.Attachments[0] = exitAttachment(exitTestAttachment, exitTestNode, "fd00:aaaa:2::/80")
 	inputs.set(moved)
 	g.afterSweep()
 	waitForPlacement(t, "a placement after a sweep", func() bool {
@@ -421,7 +421,7 @@ func TestStartEBPFDatapathStartsDedicatedPlacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	ebpfStartFn = func(context.Context, string) (io.Closer, []string, *attach.Watcher, error) {
-		return &fakeDatapathCloser{}, []string{"eth0"}, nil, nil
+		return &fakeDatapathCloser{}, []string{exitTestUplink}, nil, nil
 	}
 
 	var classes []egressroutemap.TranslationClass
