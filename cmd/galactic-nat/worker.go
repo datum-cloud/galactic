@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	workerv1alpha1 "go.datum.net/galactic/api/galactic/worker/v1alpha1"
@@ -202,7 +201,7 @@ func (w *natWorker) serve(ctx context.Context, c claimAPI) {
 	defer cancel()
 
 	// A new session may be a restarted Worker: every claim is requested
-	// again, which Worker answers as a duplicate when it kept it.
+	// again, which Worker accepts as a duplicate when it kept it.
 	w.mu.Lock()
 	for _, s := range w.vpcs {
 		s.requested = false
@@ -343,7 +342,12 @@ func (w *natWorker) reconcile(ctx context.Context, c claimAPI) {
 			continue
 		}
 		_, err := c.Request(ctx, o.key, claimGeneration, claimSpec(shard))
-		if err != nil && !alreadyClaimed(err) {
+		if err != nil {
+			// ClaimExists is a refusal, not a claim: Worker answers a duplicate
+			// at the same generation and spec as accepted, so ClaimExists means
+			// the previous claim is still being released. Counting it as made
+			// would leave this VPC without a claim once the release finishes,
+			// so it is retried on the next pass.
 			w.noteError(o.vpc, err)
 			continue
 		}
@@ -355,14 +359,6 @@ func (w *natWorker) reconcile(ctx context.Context, c claimAPI) {
 		w.mu.Unlock()
 	}
 	w.pruneOnce()
-}
-
-// alreadyClaimed reports whether a Request refusal means the claim exists
-// already, as after this process restarted with a claim made at a
-// generation it no longer remembers.
-func alreadyClaimed(err error) bool {
-	return status.Code(err) == codes.FailedPrecondition &&
-		workerclient.Reason(err) == workerv1alpha1.ReasonClaimExists
 }
 
 func (w *natWorker) noteError(vpc string, err error) {

@@ -286,14 +286,67 @@ func TestNATWorker_RefusalIsReportedAndRetried(t *testing.T) {
 		t.Errorf("requested %d times, want a refused claim retried on the next pass", got)
 	}
 
-	// A claim that exists already counts as made.
+}
+
+// A claim Worker is still releasing answers a new Request with ClaimExists.
+// That is a refusal to retry, not a claim made: counting it as made left a VPC
+// with no claim once the release finished, because nothing asked again.
+func TestNATWorker_ClaimExistsWhileWorkerReleasesIsRetriedUntilAccepted(t *testing.T) {
+	w, claims, plumb := newTestWorker()
+	ctx := context.Background()
+	w.SetShard(testShard)
+	w.SetVPCs([]string{vpcA})
+	w.reconcile(ctx, claims)
+	w.handleStatus(pairStatus(vpcA, 20, "fc00::a", true, ""))
+
+	// The VPC's last attachment on the node goes: the claim is released, and
+	// Worker takes a moment to finish.
+	w.SetVPCs(nil)
+	w.reconcile(ctx, claims)
+	if len(claims.released) != 1 {
+		t.Fatalf("released %v, want vpcA's claim", claims.released)
+	}
+
+	// An attachment returns while Worker still holds the releasing claim.
 	claims.requestFn = func(*workerv1alpha1.ClaimKey) error {
 		return workerError(codes.FailedPrecondition, workerv1alpha1.ReasonClaimExists)
 	}
-	w.reconcile(context.Background(), claims)
-	w.reconcile(context.Background(), claims)
-	if got := len(claims.requests()); got != 3 {
-		t.Errorf("requested %d times, want no retry after ClaimExists", got)
+	w.SetVPCs([]string{vpcA})
+	before := len(claims.requests())
+	w.reconcile(ctx, claims)
+	w.reconcile(ctx, claims)
+	if got := len(claims.requests()) - before; got != 2 {
+		t.Fatalf("requested %d times while the claim was releasing, want a retry on every pass", got)
+	}
+	if r := w.snapshot().VPCs[vpcA]; r.Ready || r.Reason != workerv1alpha1.ReasonClaimExists {
+		t.Errorf("readiness = %+v, want not ready, ClaimExists", r)
+	}
+
+	// Worker finishes the release and reports it, which reaches the new entry
+	// because the claim's key is the same.
+	w.handleStatus(&workerv1alpha1.ClaimStatus{
+		Key:      &workerv1alpha1.ClaimKey{Node: "n1", Vpc: vpcA, AttachmentUid: testShard.UID},
+		Released: true,
+	})
+	claims.requestFn = nil
+	before = len(claims.requests())
+	w.reconcile(ctx, claims)
+	if got := len(claims.requests()) - before; got != 1 {
+		t.Fatalf("requested %d times after the release finished, want the claim made once", got)
+	}
+	// Accepted, it is not asked for again.
+	w.reconcile(ctx, claims)
+	if got := len(claims.requests()) - before; got != 1 {
+		t.Errorf("requested %d times, want no repeat once Worker accepted the claim", got)
+	}
+
+	// Worker reports the new pair, and it is served.
+	w.handleStatus(pairStatus(vpcA, 30, "fc00::a", true, ""))
+	if n := len(plumb.programmed); n == 0 || plumb.programmed[n-1].NATIfindex != 30 {
+		t.Errorf("programmed %+v, want the new pair served", plumb.programmed)
+	}
+	if r := w.snapshot().VPCs[vpcA]; !r.Ready {
+		t.Errorf("readiness = %+v, want ready", r)
 	}
 }
 
