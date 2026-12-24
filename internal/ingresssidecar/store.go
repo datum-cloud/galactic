@@ -6,6 +6,7 @@ package ingresssidecar
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -112,6 +113,12 @@ type Store struct {
 	// nodeSourceStatus is the last node source check's status, so a repeated
 	// failure is logged once.
 	nodeSourceStatus string
+
+	// converged is set the first time Ready finds nothing pending and the node
+	// source address registered. Ready then stays nil: later failures show in
+	// the metrics, and dropping readiness would pull a working proxy out of
+	// service.
+	converged bool
 }
 
 // NewStore returns a Store that converges against backend, delaying teardown of
@@ -126,6 +133,37 @@ func NewStore(backend Backend, grace time.Duration, metrics *Metrics) *Store {
 		vrfs:    make(map[string]*vrfState),
 		clock:   time.Now,
 	}
+}
+
+// Ready returns nil once the Store has applied every route it wants and
+// registered this node's SRv6 source address, and from then on. Until then it
+// says what is missing, so a proxy whose routes are incomplete after a node
+// reboot is not reported Ready.
+//
+// A node whose sidecar has no node name never gets a source address, and
+// nothing a sweep does can change that, so that status does not hold the
+// sidecar back. A route that can never apply does hold it back, which is the
+// signal an operator needs.
+func (s *Store) Ready() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.converged {
+		return nil
+	}
+	if s.pendingClaims > 0 {
+		return fmt.Errorf("%d of %d routes are not applied yet", s.pendingClaims, s.desiredClaims)
+	}
+	if s.anyInstalledLocked() {
+		switch s.nodeSourceStatus {
+		case NodeSourceOK, NodeSourceUnconfigured:
+		case "":
+			return errors.New("this node's SRv6 source address has not been checked yet")
+		default:
+			return fmt.Errorf("this node's SRv6 source address is not registered (%s)", s.nodeSourceStatus)
+		}
+	}
+	s.converged = true
+	return nil
 }
 
 // SetConvergenceMetrics has this Store report its desired and apply-pending

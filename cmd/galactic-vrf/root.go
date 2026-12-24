@@ -241,6 +241,13 @@ func runCmd(cfg *config.VRFConfig) error {
 	if err := mgr.AddReadyzCheck("worker-claims", func(*http.Request) error { return runner.Ready() }); err != nil {
 		return fmt.Errorf("add readiness check: %w", err)
 	}
+	if store != nil {
+		// Without this a proxy reports Ready while routes it wants are still
+		// unapplied, as after a node reboot that outruns the datapath.
+		if err := mgr.AddReadyzCheck("datapath", func(*http.Request) error { return store.Ready() }); err != nil {
+			return fmt.Errorf("add datapath readiness check: %w", err)
+		}
+	}
 
 	// Startup seed, then inventory, then the periodic sweep. Every
 	// EndpointSlice existing at boot must be visible to the store before
