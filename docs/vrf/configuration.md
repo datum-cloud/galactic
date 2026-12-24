@@ -47,6 +47,12 @@ every VPC. So it reports on the node and the proxy, not on a single VPC:
   the proxy's previous pod still holds a claim. A Worker that refuses every
   claim with `Resyncing` holds the pod for 5 minutes at most. A proxy that
   serves no VPC needs only the Worker session.
+- With in-pod encapsulation, a new pod is also not ready, under the `datapath`
+  check, until the startup seed has finished, every route it wants is applied,
+  and this node's SRv6 source address is registered. After a node reboot the
+  sidecar can start before the eBPF maps exist, and the check holds the pod
+  until they do. A route that cannot apply keeps the pod not ready, so
+  `/readyz` names the missing step.
 - Once ready, the pod stays ready until its container restarts. A Worker outage
   or a refused claim does not change what is programmed: the backends of the
   claim's last accepted generation keep serving.

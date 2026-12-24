@@ -16,9 +16,30 @@ func readyTestRoute(t *testing.T) *DesiredRoute {
 	return &DesiredRoute{VPC: testVPC1, Prefix: mustPrefix(t, "fd00::1"), SID: net.ParseIP("fd00:99::1")}
 }
 
-// An empty Store has nothing to wait for.
+// Before the startup seed, an empty Store says nothing about what is wanted,
+// so a probe that lands first must not latch ready.
+func TestStoreNotReadyBeforeTheSeed(t *testing.T) {
+	store := NewStore(newFakeBackend(), testGrace, nil)
+	if err := store.Ready(); err == nil {
+		t.Fatal("Ready = nil before the seed finished, want an error")
+	}
+	// The failed probe must not have latched.
+	ctx := context.Background()
+	backend := newFakeBackend()
+	backend.failEnsureVRF = errors.New("open pinned map: no such file or directory")
+	store = NewStore(backend, testGrace, nil)
+	_ = store.Ready()
+	_ = store.SetDesired(ctx, "ns/pod-a", readyTestRoute(t))
+	store.MarkSeeded()
+	if err := store.Ready(); err == nil {
+		t.Fatal("Ready = nil with a seeded route pending, want an error")
+	}
+}
+
+// Once seeded, an empty Store has nothing to wait for.
 func TestStoreReadyWithNothingDesired(t *testing.T) {
 	store := NewStore(newFakeBackend(), testGrace, nil)
+	store.MarkSeeded()
 	if err := store.Ready(); err != nil {
 		t.Fatalf("Ready on an empty store = %v, want nil", err)
 	}
@@ -32,6 +53,7 @@ func TestStoreNotReadyWhileARouteIsPending(t *testing.T) {
 	backend := newFakeBackend()
 	backend.failEnsureVRF = errors.New("open pinned map: no such file or directory")
 	store := NewStore(backend, testGrace, nil)
+	store.MarkSeeded()
 
 	if err := store.SetDesired(ctx, "ns/pod-a", readyTestRoute(t)); err == nil {
 		t.Fatal("SetDesired succeeded, want the VRF failure")
@@ -55,6 +77,7 @@ func TestStoreNotReadyUntilNodeSourceAddressRegistered(t *testing.T) {
 	backend := newFakeBackend()
 	backend.nodeSourceWant = "fd00:99::"
 	store := NewStore(backend, testGrace, nil)
+	store.MarkSeeded()
 
 	if err := store.SetDesired(ctx, "ns/pod-a", readyTestRoute(t)); err != nil {
 		t.Fatalf("SetDesired: %v", err)
@@ -82,6 +105,7 @@ func TestStoreStaysReadyAfterConverging(t *testing.T) {
 	backend := newFakeBackend()
 	backend.nodeSourceWant = "fd00:99::"
 	store := NewStore(backend, testGrace, nil)
+	store.MarkSeeded()
 
 	if err := store.SetDesired(ctx, "ns/pod-a", readyTestRoute(t)); err != nil {
 		t.Fatalf("SetDesired: %v", err)
@@ -105,6 +129,7 @@ func TestStoreReadyWithoutNodeSourceResolver(t *testing.T) {
 	backend := newFakeBackend()
 	backend.failNodeSource = errNodeSourceUnconfigured
 	store := NewStore(backend, testGrace, nil)
+	store.MarkSeeded()
 
 	if err := store.SetDesired(ctx, "ns/pod-a", readyTestRoute(t)); err != nil {
 		t.Fatalf("SetDesired: %v", err)

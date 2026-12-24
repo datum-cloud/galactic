@@ -119,6 +119,10 @@ type Store struct {
 	// the metrics, and dropping readiness would pull a working proxy out of
 	// service.
 	converged bool
+	// seeded is set by MarkSeeded once the startup seed has put every
+	// EndpointSlice that exists into the Store. Before that an empty Store
+	// does not mean nothing is wanted.
+	seeded bool
 }
 
 // NewStore returns a Store that converges against backend, delaying teardown of
@@ -135,6 +139,14 @@ func NewStore(backend Backend, grace time.Duration, metrics *Metrics) *Store {
 	}
 }
 
+// MarkSeeded records that the startup seed has finished, so an empty Store
+// now means nothing is wanted. RunStartup calls it.
+func (s *Store) MarkSeeded() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seeded = true
+}
+
 // Ready returns nil once the Store has applied every route it wants and
 // registered this node's SRv6 source address, and from then on. Until then it
 // says what is missing, so a proxy whose routes are incomplete after a node
@@ -149,6 +161,9 @@ func (s *Store) Ready() error {
 	defer s.mu.Unlock()
 	if s.converged {
 		return nil
+	}
+	if !s.seeded {
+		return errors.New("the startup seed of routes has not finished")
 	}
 	if s.pendingClaims > 0 {
 		return fmt.Errorf("%d of %d routes are not applied yet", s.pendingClaims, s.desiredClaims)
