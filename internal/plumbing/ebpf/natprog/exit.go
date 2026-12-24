@@ -29,6 +29,10 @@ const ExitAddrFlagDraining uint32 = 0x1
 // selects the address is dropped, and so is a packet addressed to it.
 const ExitAddrFlagSuspended uint32 = 0x2
 
+// ExitMaxBases is the most IPv6 bases a rule may hold, mirroring
+// NAT_EXIT_MAX_BASES.
+const ExitMaxBases = 16
+
 // ExitRowFlagForward is nat_exit_conn_table's NAT_EXIT_ROW_FWD: the row is a
 // session's forward row, the one that counts against its rule's budget.
 const ExitRowFlagForward uint32 = 0x1

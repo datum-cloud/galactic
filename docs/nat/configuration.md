@@ -252,8 +252,8 @@ while the control plane keeps to this, and is counted apart from
 `exit_budget` if it ever happens. The refusal is an error that the dedicated egress
 controller reports in a rule's status. The drain limit is the longest a removed exit prefix may keep
 claiming its replies, a Go duration between `1s` and `1h`. Zero, or a value
-above the maximum, is refused at startup. The NAT64 path translates dedicated
-flows (see below); the IPv6 path does not yet.
+above the maximum, is refused at startup. The NAT64 and NAT66 paths translate dedicated
+flows (see below).
 
 Dedicated egress rules name a tenant the way the datapath's session key does,
 by `encap_src` and `tenant_arg`, together with the workload's private block.
@@ -263,8 +263,8 @@ VPCs on one node can hold the same block. `tenant_arg` depends on how the packet
 arrives. Over the fabric it is read from the outer destination, which is the
 shard's own SID, so it is the shard's constant. On a pair's NAT end, which
 carries a bare packet from a workload on the shard's own node, it is the VPC's
-Argument. The NAT64 path reads both from the packet it already parses and looks
-the rule up with them. A rule holds a set of such entries and `Put` replaces the whole set at once,
+Argument. The NAT64 and NAT66 paths read both from the packet they already parse and
+look the rule up with them. A rule holds a set of such entries and `Put` replaces the whole set at once,
 with rollback if a write fails: one entry for each private block of the
 workload, for each `tenant_arg` its packets carry, on each node it runs on. A
 workload whose packets can arrive both ways therefore needs two entries for each
@@ -316,11 +316,49 @@ dedicated session's two rows share one expiry and each packet in either
 direction moves it, so a sweep never removes half of a live session. A
 dedicated flow whose destination has all its candidate ports held is refused
 and counted as `nat64_pat_exhausted`, and no other destination is affected. An
-ICMPv6 error that a workload sends about a dedicated flow, such as a Packet Too
-Big, is translated like one about a shared flow, but leaves from the flow's exit
-address and quotes the dedicated session's port. It is translated only when the
-error's destination is the peer whose packet it quotes, and not for an address
-that is suspended.
+ICMPv6 error that a workload sends about a dedicated NAT64 flow, such as a Packet
+Too Big, is translated like one about a shared flow, but leaves from the flow's
+exit address and quotes the dedicated session's port. It is translated only when
+the error's destination is the peer whose packet it quotes, and not for an
+address that is suspended.
+
+A flow of a workload that holds a rule leaves from the exit address its
+source selects, in the IPv6 path. A rule names up to 16 IPv6 bases, each a /96
+(`IPv6Bases`, written to `nat_exit_bases` before the rule's blocks). The exit
+address is a base's top 96 bits with the low 32 bits of the workload's private
+source address, and the first base whose address falls in one of the rule's
+exit prefixes wins. A flow that no base serves leaves from the shared address
+and is counted in `fallback_shared`, the same as a draining prefix, which takes no new
+flow. A flow that is already open keeps its address whatever the rule says
+afterwards: a base ahead of it gaining an allowed prefix, its base being
+replaced while the prefix drains, or the rule leaving effect does not move it,
+and only a new flow takes the first allowed base. A flow open on the shared
+address when the rule or the prefix arrived stays on it, as for IPv4. A reply
+is delivered only to the workload of the rule that holds the exit address now,
+so after a prefix moves to another rule the old sessions' replies are dropped.
+The suspended marker, written by the shard control loop once it lands, makes
+a suspended address drop a new flow that selects it and the replies to its
+open sessions, counted as `exit_suspended` and `suspended`. It drops the flow
+even when a later base could serve the workload, since the first allowed
+address is the workload's address. Suspending an address releases its IPv6
+sessions as it does IPv4 ones, and a suspended entry with a deadline stops
+dropping at it. Exit prefixes must not contain an address the host owns: the
+dispatcher claims every packet for an exit address, and a rule whose prefix
+covers one of `ExitTables.Reserved` is refused for IPv6 as for IPv4. A change
+to a rule's `IPv6Bases` is written in place and is not atomic with the exit
+entries: until the write finishes a new flow may select by the old list, and
+open flows are not affected. A reply is claimed at ingress by its destination,
+the shared address or any live or draining exit address, and a reply to an
+exit address with no session is dropped as `nat66_no_return_conn`; a ping to an
+exit address is not answered. A Packet Too Big about a dedicated flow, whether
+the shard sends it or a tenant does, comes from the flow's own exit address. An
+error a workload sends about an IPv6 dedicated flow goes through the check a
+reply gets: it is refused as untranslatable when the address is suspended, past
+its deadline or held by another rule. A
+dedicated session takes a place against its rule's budget; a flow refused for
+the budget or a full table, or finding every candidate port to its destination
+held, is dropped and counted as `exit_budget`, `exit_table_full` or
+`nat66_pat_exhausted`, and leaves other rules and the shared table alone.
 
 The datapath frees an expired session row only when its key comes back, so a
 rule with short flows on new source ports would stay at its budget. The control

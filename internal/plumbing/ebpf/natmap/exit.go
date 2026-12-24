@@ -135,6 +135,13 @@ type ExitRule struct {
 
 	// Budget is the rule's session budget. Zero takes the settings' default.
 	Budget uint32
+
+	// IPv6Bases are the /96 bases an IPv6 flow's exit address is built from,
+	// in order: a base's top 96 bits with the low 32 bits of the workload's
+	// source address. The first whose address falls in one of Prefixes wins.
+	// A rule with none sends every IPv6 flow of its workload from the shared
+	// address.
+	IPv6Bases []netip.Prefix
 }
 
 // ExitCounts is what the datapath holds for one rule.
@@ -161,6 +168,9 @@ type ExitTables struct {
 	Block Table // nat_exit_block
 	Addr  Table // nat_exit_addr
 	Rules Table // nat_exit_rule
+
+	// Bases is nat_exit_bases. A rule with IPv6 bases needs it.
+	Bases Table
 
 	// Conns, Sessions, Refused and RefusedFull, all optional, are
 	// nat_exit_conn_table, nat_exit_sessions and the per-CPU nat_exit_refused
@@ -292,6 +302,44 @@ func (r ExitRule) validate() (map[netip.Prefix]struct{}, map[natprog.NatExitBloc
 		set[p] = struct{}{}
 	}
 	return set, blocks, nil
+}
+
+// validateBases checks the rule's IPv6 bases.
+func (r ExitRule) validateBases() error {
+	if len(r.IPv6Bases) > natprog.ExitMaxBases {
+		return fmt.Errorf("%d IPv6 bases exceed the limit of %d", len(r.IPv6Bases), natprog.ExitMaxBases)
+	}
+	seen := make(map[netip.Prefix]struct{}, len(r.IPv6Bases))
+	for _, b := range r.IPv6Bases {
+		if !b.IsValid() || !b.Addr().Is6() || b.Addr().Is4In6() || b.Bits() != exitBlockMaxBits {
+			return fmt.Errorf("IPv6 base %s is not a native IPv6 /%d", b, exitBlockMaxBits)
+		}
+		if b.Masked() != b {
+			return fmt.Errorf("IPv6 base %s has bits set below its prefix length", b)
+		}
+		if _, dup := seen[b]; dup {
+			return fmt.Errorf("IPv6 base %s is listed twice", b)
+		}
+		seen[b] = struct{}{}
+	}
+	if len(r.IPv6Bases) > 0 {
+		for _, p := range r.Prefixes {
+			if p.Addr().Is6() {
+				return nil
+			}
+		}
+		return errors.New("IPv6 bases need at least one IPv6 exit prefix")
+	}
+	return nil
+}
+
+func basesValue(bases []netip.Prefix) natprog.NatExitBases {
+	v := natprog.NatExitBases{Count: uint32(len(bases))}
+	for i, b := range bases {
+		a := b.Addr().As16()
+		copy(v.Base[i][:], a[:12])
+	}
+	return v
 }
 
 func validateExitPrefix(p netip.Prefix) error {
@@ -449,17 +497,17 @@ func (t *ExitTables) Put(rule ExitRule, drain time.Duration) error {
 	if err != nil {
 		return fmt.Errorf("natmap: exit rule %d: %w", rule.ID, err)
 	}
+	if err := rule.validateBases(); err != nil {
+		return fmt.Errorf("natmap: exit rule %d: %w", rule.ID, err)
+	}
+	if len(rule.IPv6Bases) > 0 && t.Bases == nil {
+		return fmt.Errorf("natmap: exit rule %d: the table carries no nat_exit_bases", rule.ID)
+	}
 	if err := t.checkDrain(drain); err != nil {
 		return fmt.Errorf("natmap: exit rule %d: %w", rule.ID, err)
 	}
-	for p := range want {
-		for _, a := range t.Reserved {
-			// A mapped address is the IPv4 address it carries.
-			if p.Contains(a.Unmap()) {
-				return fmt.Errorf("natmap: exit rule %d: prefix %s contains the shard's own address %s",
-					rule.ID, p, a)
-			}
-		}
+	if err := t.checkReserved(rule.ID, want); err != nil {
+		return err
 	}
 	budget := rule.Budget
 	if budget == 0 {
@@ -539,6 +587,20 @@ func (t *ExitTables) Put(rule ExitRule, drain time.Duration) error {
 	return errors.Join(errs...)
 }
 
+// checkReserved refuses a rule whose prefixes contain an address of Reserved,
+// IPv4 or IPv6.
+func (t *ExitTables) checkReserved(id uint32, want map[netip.Prefix]struct{}) error {
+	for p := range want {
+		for _, a := range t.Reserved {
+			// A mapped address is the IPv4 address it carries.
+			if p.Contains(a.Unmap()) {
+				return fmt.Errorf("natmap: exit rule %d: prefix %s contains the shard's own address %s", id, p, a)
+			}
+		}
+	}
+	return nil
+}
+
 // settleSuspended decides what a suspended entry the rule no longer lists
 // becomes. Lifting a suspension, with the prefix around it still live, deletes
 // the entry. When the prefix around it is being removed, the entry stays
@@ -579,10 +641,10 @@ func (t *ExitTables) settleSuspended(p netip.Prefix, e exitAddrEntry, id uint32,
 
 // releaseSessions deletes the dedicated sessions, both rows, that rule id holds
 // from an exit address inside one of prefixes, and gives the rule the places of
-// the forward rows removed, never below zero. A session names its exit address
-// through the source of its workload, whose low 32 bits are the address. It
-// does nothing when the table carries no session maps. IPv6 sessions are not
-// released here: the IPv6 path does not exist yet.
+// the forward rows removed, never below zero. An IPv4 session names its exit
+// address through the source of its workload, whose low 32 bits are the
+// address; an IPv6 session carries its exit address in the row. It does nothing
+// when the table carries no session maps.
 func (t *ExitTables) releaseSessions(id uint32, prefixes []netip.Prefix) (int, error) {
 	if t.Conns == nil || t.Sessions == nil || len(prefixes) == 0 {
 		return 0, nil
@@ -593,12 +655,19 @@ func (t *ExitTables) releaseSessions(id uint32, prefixes []netip.Prefix) (int, e
 	var k natprog.NatConnKey
 	var v natprog.NatExitConnValue
 	for it.Next(&k, &v) {
-		if v.RuleId != id || v.Val.Family != natprog.ExitFamilyV4 {
+		var a netip.Addr
+		switch {
+		case v.RuleId != id:
+			continue
+		case v.Val.Family == natprog.ExitFamilyV4:
+			a = netip.AddrFrom4([4]byte(v.Val.BackendAddr[12:16]))
+		case v.Val.Family == natprog.ExitFamilyV6:
+			a = netip.AddrFrom16(v.ExitAddr)
+		default:
 			continue
 		}
-		a := netip.AddrFrom4([4]byte(v.Val.BackendAddr[12:16]))
 		for _, p := range prefixes {
-			if p.Addr().Is4() && p.Contains(a) {
+			if p.Addr().Is4() == a.Is4() && p.Contains(a) {
 				dead = append(dead, k)
 				fwd = append(fwd, v.Flags&natprog.ExitRowFlagForward != 0)
 				break
@@ -698,6 +767,19 @@ func (t *ExitTables) writeRule(rule ExitRule, budget uint32, blocks map[natprog.
 		return fmt.Errorf("natmap: nat_exit_rule: put %d: %w", rule.ID, err)
 	}
 	*undo = append(*undo, func() error { return t.Rules.Put(rule.ID, prev) })
+
+	// The bases go in before the exit entries and blocks that make the rule
+	// reachable, so a flow never finds a rule without them.
+	if t.Bases != nil {
+		var prevBases natprog.NatExitBases
+		if err := t.Bases.Lookup(rule.ID, &prevBases); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return fmt.Errorf("natmap: nat_exit_bases: read %d: %w", rule.ID, err)
+		}
+		if err := t.Bases.Put(rule.ID, basesValue(rule.IPv6Bases)); err != nil {
+			return fmt.Errorf("natmap: nat_exit_bases: put %d: %w", rule.ID, err)
+		}
+		*undo = append(*undo, func() error { return t.Bases.Put(rule.ID, prevBases) })
+	}
 
 	for p, flags := range entries {
 		old, existed := snap.addrs[p]
@@ -914,6 +996,11 @@ func (t *ExitTables) Remove(id uint32) error {
 	for k, owner := range snap.blocks {
 		if owner == id {
 			errs = append(errs, t.deleteBlock(k))
+		}
+	}
+	if t.Bases != nil {
+		if err := t.Bases.Put(id, natprog.NatExitBases{}); err != nil {
+			errs = append(errs, fmt.Errorf("natmap: nat_exit_bases: clear %d: %w", id, err))
 		}
 	}
 	// An admission that read the rule as active just before it was cleared
