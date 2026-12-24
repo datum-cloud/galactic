@@ -225,6 +225,83 @@ func TestExit66_ReplyAfterThePrefixMovesToAnotherRuleIsNotDelivered(t *testing.T
 	if got := dropReason(t, f.objs, DropReasonNat66NoReturnConn); got != before+1 {
 		t.Errorf("no_return_conn = %d, want %d", got, before+1)
 	}
+
+	// An outbound packet on the old flow must not keep leaving from the address
+	// that rule B holds now: the flow's own session no longer names an address
+	// of its rule, and the workload's rule serves it no other, so it falls back
+	// to the shared address.
+	addr, _ := f.leaves(t, f.backend, f.peer)
+	if addr == exit {
+		t.Fatalf("an old flow of rule A still sends from %v, an address of rule B", exit)
+	}
+	if addr != f.shardPub {
+		t.Errorf("old flow after the prefix moved: source = %v, want the shared %v", addr, f.shardPub)
+	}
+}
+
+func TestExit66_OpenFlowOnASuspendedAddressIsDropped(t *testing.T) {
+	f := newExit66(t, "2001:db8:e1::/96", "2001:db8:e2::/96")
+	f.leaves(t, f.backend, f.peer)
+
+	// The address this flow leaves from is suspended; the second base would
+	// serve the workload, but a flow that is open on the address is cut off, not
+	// moved. This is the same flow, to the same peer, not a new one.
+	putExitAddr(t, f.objs, "2001:db8:e1::5/128", exitRuleA, ExitAddrFlagSuspended, 0)
+	ret, _ := f.sendAs(t, f.backendUSID, 0x123, f.backend, f.peer)
+	if ret != xdpDrop {
+		t.Fatalf("open flow on a suspended address: verdict %d, want XDP_DROP", ret)
+	}
+	if got := dropReason(t, f.objs, DropReasonNatExitSuspended); got != 1 {
+		t.Errorf("exit_suspended = %d, want 1", got)
+	}
+	if got := exitStatValue(t, f, ExitStatSuspended); got != 1 {
+		t.Errorf("suspended = %d, want 1", got)
+	}
+}
+
+func TestExit66_RuleNotInEffectTakesNoNewFlowButKeepsOpenOnes(t *testing.T) {
+	tests := []struct {
+		name string
+		rule NatExitRule
+	}{
+		{"Inactive", NatExitRule{Budget: 100}},
+		{"ZeroBudget", NatExitRule{Flags: ExitRuleFlagActive}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newExit66(t, "2001:db8:e1::/96")
+			exit := netip.MustParseAddr("2001:db8:e1::5")
+			_, port := f.leaves(t, f.backend, f.peer)
+
+			if err := f.objs.NatExitRule.Put(exitRuleA, tt.rule); err != nil {
+				t.Fatalf("take the rule out of effect: %v", err)
+			}
+			// The open flow keeps its address and port, and its replies translate.
+			addr, again := f.leaves(t, f.backend, f.peer)
+			if addr != exit || again != port {
+				t.Errorf("open flow: %v port %d, want it to keep %v port %d", addr, again, exit, port)
+			}
+			f.replyTo(t, exit, f.peer, port)
+
+			// A new flow of the same workload, and of another one, falls back to
+			// the shared address and is counted.
+			before := exitStatValue(t, f, ExitStatFallback)
+			addr, _ = f.leaves(t, netip.MustParseAddr("fd20:60::7"), f.peer)
+			if addr != f.shardPub {
+				t.Errorf("new flow of a rule not in effect: source = %v, want the shared %v", addr, f.shardPub)
+			}
+			addr, _ = f.leaves(t, f.backend, netip.MustParseAddr("2001:db8:9997::1"))
+			if addr != f.shardPub {
+				t.Errorf("new flow of the open flow's workload: source = %v, want the shared %v", addr, f.shardPub)
+			}
+			if got := exitStatValue(t, f, ExitStatFallback) - before; got != 2 {
+				t.Errorf("fallback_shared rose by %d, want 2", got)
+			}
+			if got := exitSessions(t, f.objs, exitRuleA); got != 1 {
+				t.Errorf("rule sessions = %d, want 1: only the open flow", got)
+			}
+		})
+	}
 }
 
 func TestExit66_HostTrafficToAnUnclaimedAddressDoesNotMoveTheMissCounter(t *testing.T) {

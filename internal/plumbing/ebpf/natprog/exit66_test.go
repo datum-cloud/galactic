@@ -422,7 +422,20 @@ func TestExit66_EchoUsesTheExitAddressAndIsNotAnswered(t *testing.T) {
 	}
 
 	// Nothing answers a ping of the exit address, whatever the shard does for
-	// its own.
+	// its own. Turn the responder on, so that the shard's own address answers
+	// and only the exit-address check keeps the dedicated one silent.
+	if err := f.objs.ShardConfigTable.Put(uint32(0), NatShardConfig{
+		ShardSid: f.shardSID.As16(), ShardPubAddr6: f.shardPub.As16(), ServesV6: 1,
+		Flags: ShardFlagEchoResponder,
+	}); err != nil {
+		t.Fatalf("turn the echo responder on: %v", err)
+	}
+	ret, _ = f.run(t, buildICMPv6Packet(f.peer, f.shardPub, icmpMessage(icmpv6EchoRequest, 0, echoWord(7), nil)))
+	assertLeftFromDatapath(t, ret)
+	if got := dropReason(t, f.objs, DropReasonNatICMPUnsolicited); got != 0 {
+		t.Fatalf("icmp_unsolicited = %d after a ping of the shard's address, want 0 with the responder on", got)
+	}
+
 	req := buildICMPv6Packet(f.peer, exit, icmpMessage(icmpv6EchoRequest, 0, echoWord(7), nil))
 	ret, _ = f.run(t, req)
 	if ret != xdpDrop {
