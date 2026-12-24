@@ -359,10 +359,14 @@ func TestOverLimitUpdateStillAppliesASuspension(t *testing.T) {
 	if n := len(e.table.live()); n != natmap.ExitMaxPrefixes {
 		t.Errorf("%d live entries, want the %d held", n, natmap.ExitMaxPrefixes)
 	}
-	ent, _ := e.shardEntry("r1")
-	if ent.Applied || ent.Reason != ReasonTooManyEntries || ent.SuspendedEntries != 1 ||
-		!strings.Contains(ent.Message, "refused as a whole") ||
-		!strings.Contains(ent.Message, "removals and suspensions were applied") {
-		t.Errorf("entry = %+v", ent)
+	// The note stays on later passes, when there is nothing left to write.
+	for pass := 1; pass <= 2; pass++ {
+		ent, _ := e.shardEntry("r1")
+		if ent.Applied || ent.Reason != ReasonTooManyEntries || ent.SuspendedEntries != 1 ||
+			!strings.Contains(ent.Message, "refused as a whole") ||
+			!strings.Contains(ent.Message, "removals and suspensions were applied") {
+			t.Errorf("pass %d: entry = %+v", pass, ent)
+		}
+		e.sync()
 	}
 }

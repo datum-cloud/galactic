@@ -462,7 +462,16 @@ func (c *Controller) apply(r *bgpv1alpha1.EgressExitRule, st *ruleState, wl work
 			len(entries), natmap.ExitMaxPrefixes)
 		// A refused update must not hold back what tightens the rule, so the
 		// removals and suspensions are written to the entries held.
-		if c.holdUpdate(r, st) {
+		// A later pass finds nothing left to write, so the note also follows from
+		// the suspensions the table already holds.
+		held := c.holdUpdate(r, st)
+		for _, p := range suspended {
+			if _, ok := st.cut[p]; !ok {
+				break
+			}
+			held = true
+		}
+		if held {
 			out.v4, out.v6, out.suspended = st.v4, st.v6, st.suspended
 			out.message += "; the spec's removals and suspensions were applied to the entries held"
 		}
