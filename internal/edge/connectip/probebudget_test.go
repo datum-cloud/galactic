@@ -82,6 +82,14 @@ func startBlackholed(t *testing.T, env *testEnv, a enteringAdmission, token, vpc
 	case <-time.After(testTimeout):
 		t.Fatal("the blackholed request never reached its probe")
 	}
+	// The Admission reports before ProbePath takes the probe slot, so wait
+	// until the server holds it; a request sent earlier could take it.
+	digest := sha256.Sum256([]byte(token))
+	pollUntil(t, "the server holds the blackholed request's probe slot", func() bool {
+		env.server.countMu.Lock()
+		defer env.server.countMu.Unlock()
+		return env.server.probes[digest] > 0
+	})
 	return b
 }
 

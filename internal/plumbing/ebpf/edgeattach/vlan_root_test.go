@@ -21,7 +21,6 @@ import (
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/link"
 	"github.com/containernetworking/plugins/pkg/ns"
-	"github.com/safchain/ethtool"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -30,6 +29,7 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpattach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
+	"go.datum.net/galactic/internal/plumbing/ethfeat"
 	"go.datum.net/galactic/internal/plumbing/transport"
 )
 
@@ -901,12 +901,7 @@ func TestVLANTransport_OtherVLANNotClaimed(t *testing.T) {
 }
 
 func vtEthtool(iface string, cfg map[string]bool) error {
-	e, err := ethtool.NewEthtool()
-	if err != nil {
-		return err
-	}
-	defer e.Close()
-	return e.Change(iface, cfg)
+	return ethfeat.Change(iface, cfg)
 }
 
 func vtFeatures(t *testing.T, n ns.NetNS, iface string, txVLAN bool) {

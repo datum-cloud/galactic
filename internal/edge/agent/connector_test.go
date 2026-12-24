@@ -333,6 +333,40 @@ func TestConnectorRevoked(t *testing.T) {
 	}
 }
 
+// TestConnectorRevokedWakesAgent shows that recording a revocation wakes the
+// agent's attachment pass, and that the pass it triggers stops reporting the
+// link programmed, without any wait for the periodic resync.
+func TestConnectorRevokedWakesAgent(t *testing.T) {
+	f := newFixture(t)
+	wf := f.startWorker()
+	a := f.connectorAgent(wf)
+	f.pod("pod-1")
+	att := f.attach("a1", uid1, "pod-1", vpcA, "2001:db8:100::10", false)
+	wf.admit(att, true)
+	f.reconcile(a)
+	f.programmed("a1")
+
+	wake := a.revocations()
+	select {
+	case <-wake:
+		t.Fatal("the agent was woken before any revocation")
+	default:
+	}
+
+	wf.admit(att, false)
+	select {
+	case <-wake:
+	case <-time.After(30 * time.Second):
+		t.Fatal("recording the revocation did not wake the agent")
+	}
+	// The wake-up follows the record, so this pass sees the revocation.
+	_ = a.Reconcile(context.Background())
+	f.wantCondition("a1", galacticv1alpha1.EdgeAttachmentProgrammed, metav1.ConditionFalse, ReasonWorkerRefused)
+	if got := wf.rows(); len(got) != 0 {
+		t.Fatalf("Worker rows after revocation = %v", got)
+	}
+}
+
 // TestConnectorHandover hands a scope a PinnedDatapath process owns to
 // Worker: the new process claims the live link, gives the scope up, and
 // Worker takes it with the link's claim, while the link's pinned rows are

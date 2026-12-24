@@ -16,7 +16,6 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/safchain/ethtool"
 	"go.miloapis.com/instrumentation/labels"
 	"go.miloapis.com/instrumentation/metrics"
 
@@ -31,6 +30,7 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xmitdrops"
+	"go.datum.net/galactic/internal/plumbing/ethfeat"
 	"go.datum.net/galactic/internal/plumbing/nicstats"
 	"go.datum.net/galactic/internal/plumbing/sysctl"
 	"go.datum.net/galactic/internal/plumbing/transport"
@@ -528,15 +528,10 @@ var transportLinks = transport.Netlink
 // registerUplinkQueueStats exports the per-queue receive counters of every
 // uplink d currently resolves. A single stalled NIC receive queue drops packets
 // before the datapath sees them, so drops_total stays flat through it (#673);
-// these counters are what show it. Failing to set them up costs only those
-// counters, so it is logged rather than failing the shard.
+// these counters are what show it. They are read through ethfeat, whose request
+// buffers stay on the heap.
 func registerUplinkQueueStats(d *natDatapath) {
-	et, err := ethtool.NewEthtool()
-	if err != nil {
-		slog.Warn("Cannot open ethtool; uplink receive queue metrics are disabled", "err", err)
-		return
-	}
-	metrics.MustRegister(nicstats.NewCollector(metricsNamespace, et, d.Uplinks))
+	metrics.MustRegister(nicstats.NewCollector(metricsNamespace, ethfeat.Reader{}, d.Uplinks))
 }
 
 // registerXmitDrops counts the XDP redirects the kernel drops after the

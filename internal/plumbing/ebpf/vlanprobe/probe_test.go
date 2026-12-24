@@ -21,10 +21,10 @@ import (
 	"github.com/cilium/ebpf/link"
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/containernetworking/plugins/pkg/testutils"
-	"github.com/safchain/ethtool"
 	"github.com/vishvananda/netlink"
 
 	"go.datum.net/galactic/internal/plumbing/ebpf/edgepreflight"
+	"go.datum.net/galactic/internal/plumbing/ethfeat"
 )
 
 // Synthetic VLAN IDs, matching the contract's examples: 101 stands for the
@@ -390,12 +390,7 @@ func (n *node) sysctl(t *testing.T, key, val string) {
 func (n *node) features(t *testing.T, iface string, cfg map[string]bool) {
 	t.Helper()
 	n.do(t, func() error {
-		e, err := ethtool.NewEthtool()
-		if err != nil {
-			return err
-		}
-		defer e.Close()
-		if err := e.Change(iface, cfg); err != nil {
+		if err := ethfeat.Change(iface, cfg); err != nil {
 			return fmt.Errorf("ethtool %s %v: %w", iface, cfg, err)
 		}
 		return nil
