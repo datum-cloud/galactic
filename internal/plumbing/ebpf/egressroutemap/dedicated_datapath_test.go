@@ -5,9 +5,13 @@
 package egressroutemap
 
 import (
+	"encoding/binary"
+	"fmt"
 	"net"
 	"net/netip"
 	"testing"
+
+	"github.com/cilium/ebpf"
 
 	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
 	"go.datum.net/galactic/internal/plumbing/ebpf/usidmap"
@@ -141,5 +145,214 @@ func TestDedicatedDatapath_LocalRowHandsThePacketToTheLocalModule(t *testing.T) 
 	// Another workload is placed by the group and is encapsulated.
 	if dp.onLocal(t, udp6(tenant(20000), internet, 1000, 443)) {
 		t.Fatal("an unruled source was handed to the local shard")
+	}
+}
+
+// localFirstRoute rewrites the VPC's default route to go to the node's own
+// shard through the kernel, as an ordered-mode sweep does when the local shard
+// is the first usable one.
+func (dp *datapath) localFirstRoute(t *testing.T, local netip.Addr) {
+	t.Helper()
+	placed, err := dp.routes.RegisterLocalShard(dpTableID, DefaultPrefix, tenantSID(local, dpArgument), local)
+	if err != nil || !placed {
+		t.Fatalf("RegisterLocalShard: placed %v, err %v", placed, err)
+	}
+}
+
+// A route already rewritten to the local shard no longer ends the egress
+// program's work for a ruled workload: its row names the shard, and a shard
+// other than the local one gets the packet encapsulated. A workload without a
+// row stays on the route and is handed to the kernel as before.
+func TestDedicatedDatapath_LocalFirstRouteHonorsTheRowsShard(t *testing.T) {
+	dp := loadDatapath(t)
+	local, remote := shardSID(0x10), shardSID(0x12)
+	reachable(t, remote)
+	dp.localFirstRoute(t, local)
+	dp.pinWorkload(t, remote, local, remote)
+
+	for i := range 50 {
+		src := tenant(i)
+		verdict, shard, argument := dp.send(t, udp6(src, internet, uint16(1000+i), 443)) //nolint:gosec // test index
+		if verdict != tcActRedirect || shard != remote {
+			t.Fatalf("ruled source %s: verdict %d shard %s, want redirect to %s", src, verdict, shard, remote)
+		}
+		if argument != dpArgument {
+			t.Fatalf("ruled source %s: Argument %#x, want the VRF's %#x", src, argument, dpArgument)
+		}
+	}
+	if got := stat(t, dp.objs.EgressShardStats, prog.EgressShardStatDedicated); got != 50 {
+		t.Fatalf("dedicated placements = %d, want 50", got)
+	}
+
+	for i := range 50 {
+		src := tenant(20000 + i)
+		ret, _, cb := dp.run(t, udp6(src, internet, uint16(1000+i), 443)) //nolint:gosec // test index
+		if ret != tcActUnspec || cb[0] == cbLocalShard {
+			t.Fatalf("unruled source %s: verdict %#x cb %#x, want the kernel route to the local shard", src, ret, cb[0])
+		}
+	}
+	if got := stat(t, dp.objs.EgressShardStats, prog.EgressShardStatDedicated); got != 50 {
+		t.Fatalf("dedicated placements after unruled traffic = %d, want still 50", got)
+	}
+}
+
+// A ruled workload whose row names the local shard stays on the local route,
+// and the other sources on it are unchanged.
+func TestDedicatedDatapath_LocalFirstRouteWithLocalRowStaysLocal(t *testing.T) {
+	dp := loadDatapath(t)
+	local, remote := shardSID(0x10), shardSID(0x12)
+	reachable(t, remote)
+	dp.localFirstRoute(t, local)
+	if _, err := dp.dedicated().Sync(
+		map[DedicatedKey]DedicatedRow{{TableID: dpTableID, Block: ruledBlock}: {SID: local, LinkIndex: DedicatedLocalLink}},
+		[]netip.Addr{local, remote}); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	for _, id := range []int{5, 20000} {
+		ret, _, cb := dp.run(t, udp6(tenant(id), internet, 1000, 443))
+		if ret != tcActUnspec || cb[0] == cbLocalShard {
+			t.Fatalf("source %s: verdict %#x cb %#x, want the kernel route to the local shard", tenant(id), ret, cb[0])
+		}
+	}
+	// Only the ruled source read a row; both took the pass-through route.
+	if got := stat(t, dp.objs.EgressShardStats, prog.EgressShardStatDedicated); got != 1 {
+		t.Fatalf("dedicated placements = %d, want 1", got)
+	}
+	if got := dp.passThroughHits(t); got != 2 {
+		t.Fatalf("pass-through hits = %d, want 2", got)
+	}
+}
+
+// dropReasonPassthroughEntry mirrors DROP_REASON_TRACE_PASSTHROUGH_ENTRY in
+// usid.c, which usid_egress counts each time a packet leaves on a pass-through
+// route.
+const dropReasonPassthroughEntry = 19
+
+func (dp *datapath) passThroughHits(t *testing.T) uint64 {
+	t.Helper()
+	var perCPU []uint64
+	if err := dp.objs.DropReasons.Lookup(uint32(dropReasonPassthroughEntry), &perCPU); err != nil {
+		t.Fatalf("read drop_reasons: %v", err)
+	}
+	var total uint64
+	for _, n := range perCPU {
+		total += n
+	}
+	return total
+}
+
+const (
+	tpModeEnforce = 2
+	tpDirEgress   = 1
+	tpKindTenant  = 1
+	tpFlagAllow   = 1 << 0
+	tpFlagPath    = 1 << 1
+	tpPathNAT     = 2
+	tpTestToken   = 0x5eed
+	tpCounterRow  = 7
+)
+
+// tpEnforce turns the traffic policy to enforce on the attachment's interface,
+// with the NAT locator table marked synced or not. The table itself is left
+// empty, so no shard's locator is in it.
+func (dp *datapath) tpEnforce(t *testing.T, synced bool) {
+	t.Helper()
+	state := prog.UsidTpStateValue{Mode: tpModeEnforce}
+	if synced {
+		state.NatLocatorsSynced = 1
+	}
+	if err := dp.objs.TpState.Put(uint32(0), state); err != nil {
+		t.Fatalf("write tp_state: %v", err)
+	}
+	iface := prog.UsidTpIfaceValue{PolicyToken: tpTestToken, Kind: tpKindTenant}
+	if err := dp.objs.TpIfaceTable.Put(uint32(1), iface); err != nil {
+		t.Fatalf("write tp_iface_table: %v", err)
+	}
+}
+
+// tpEgressRule binds a one-rule egress snapshot to the attachment: the rule
+// matches the PublicNAT path and allows or denies it.
+func (dp *datapath) tpEgressRule(t *testing.T, allow bool) {
+	t.Helper()
+	inner, err := ebpf.NewMap(&ebpf.MapSpec{
+		Type: ebpf.Array, KeySize: 4, ValueSize: uint32(binary.Size(prog.UsidTpEntry{})), MaxEntries: 257,
+	})
+	if err != nil {
+		t.Fatalf("create snapshot: %v", err)
+	}
+	defer inner.Close() //nolint:errcheck // the outer map holds a reference
+	header := prog.UsidTpHeader{PolicyToken: tpTestToken, CounterBase: tpCounterRow, Count: 1}
+	if err := inner.Put(uint32(0), header); err != nil {
+		t.Fatalf("write header: %v", err)
+	}
+	entry := prog.UsidTpEntry{Flags: tpFlagPath, Path: tpPathNAT}
+	if allow {
+		entry.Flags |= tpFlagAllow
+	}
+	if err := inner.Put(uint32(1), entry); err != nil {
+		t.Fatalf("write entry: %v", err)
+	}
+	if err := dp.objs.TpBindingTable.Put(prog.UsidTpBindingKey{Ifindex: 1, Direction: tpDirEgress}, inner); err != nil {
+		t.Fatalf("bind snapshot: %v", err)
+	}
+}
+
+func (dp *datapath) tpHits(t *testing.T) uint64 {
+	t.Helper()
+	var per []prog.UsidTpCounter
+	if err := dp.objs.TpRuleCounters.Lookup(uint32(tpCounterRow), &per); err != nil {
+		t.Fatalf("read rule counter: %v", err)
+	}
+	var n uint64
+	for _, c := range per {
+		n += c.Packets
+	}
+	return n
+}
+
+// A ruled workload that the local-first route sends to its row's shard gets
+// the traffic policy's verdict for the PublicNAT path, as it would placed from
+// a shard group, whether or not the NAT locator table has synced and whether
+// or not the row's shard is in it. The group placement classifies by the
+// sentinel, never by a locator, and so does this one.
+func TestDedicatedDatapath_LocalFirstRouteFollowsTheTrafficPolicyOfTheRowsShard(t *testing.T) {
+	_, peer, _ := net.ParseCIDR("2001:db8:dddd::/48")
+	peerDst := netip.MustParseAddr("2001:db8:dddd::9")
+
+	for _, synced := range []bool{true, false} {
+		for _, allow := range []bool{true, false} {
+			dp := loadDatapath(t)
+			local, remote := shardSID(0x10), shardSID(0x12)
+			reachable(t, remote)
+			dp.localFirstRoute(t, local)
+			// A second route placed by the shard group, to compare against.
+			if err := dp.routes.RegisterGroup(dpTableID, peer, NAT66ShardGroup, dpArgument); err != nil {
+				t.Fatalf("RegisterGroup(peer): %v", err)
+			}
+			dp.apply(t, GroupPolicy{}, candidates(nil, remote))
+			dp.pinWorkload(t, remote, local, remote)
+			dp.tpEnforce(t, synced)
+			dp.tpEgressRule(t, allow)
+
+			want := uint32(tcActShot)
+			if allow {
+				want = tcActRedirect
+			}
+			src := tenant(5)
+			viaLocalRoute, shard, _ := dp.send(t, udp6(src, internet, 1000, 443))
+			viaGroup, _, _ := dp.send(t, udp6(src, peerDst, 1001, 443))
+			label := fmt.Sprintf("synced=%v allow=%v", synced, allow)
+			if viaLocalRoute != want || viaGroup != want {
+				t.Fatalf("%s: local-first route verdict %d, group route verdict %d, want both %d",
+					label, viaLocalRoute, viaGroup, want)
+			}
+			if allow && shard != remote {
+				t.Fatalf("%s: went to %s, want the row's %s", label, shard, remote)
+			}
+			if got := dp.tpHits(t); got != 2 {
+				t.Fatalf("%s: rule hits = %d, want 2, one per packet", label, got)
+			}
+		}
 	}
 }

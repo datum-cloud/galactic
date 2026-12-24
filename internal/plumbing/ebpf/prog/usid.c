@@ -8096,15 +8096,31 @@ static USID_NOINLINE int resolve_egress_group(struct __sk_buff *skb, __u32 table
 	return 0;
 }
 
+// USID_PASSTHROUGH_LOCAL_NAT is the owner byte (egressroutemap.PassThroughLocalNAT)
+// of a pass-through entry the egress sweep wrote to send a translation class
+// route to this node's own shard through the kernel. Its Argument is the
+// tenant's, in the same bytes a shard SID carries it.
+#define USID_PASSTHROUGH_LOCAL_NAT 3
+
+// is_local_class_route reports whether rv is such an entry: a pass-through one
+// owned by the local NAT writer that carries an Argument. An entry another
+// writer made carries none, and is never treated as a route to a shard.
+static USID_ALWAYS_INLINE int is_local_class_route(const struct egress_route_value *rv)
+{
+	return rv->link_ifindex == 0 && rv->sid[0] == USID_PASSTHROUGH_LOCAL_NAT &&
+	       ((((__u32) rv->sid[8] & 0x0F) << 8) | rv->sid[9]) != 0;
+}
+
 // resolve_dedicated_route places a packet from a workload that holds a
 // dedicated-egress rule on that workload's own shard, and writes the route to
 // encapsulate it with into egress_shard_scratch's route, as resolve_egress_group
 // does. rv is the route the packet's destination matched.
 //
-// It acts only on a route toward a NAT shard: a shard group sentinel, or an
-// entry whose SID locator is in egress_dedicated_locators. The row is found by
-// the packet's source in egress_dedicated_place; the packet's destination does
-// not matter.
+// It acts only on a route toward a NAT shard: a shard group sentinel, an entry
+// whose SID locator is in egress_dedicated_locators, or the local class route
+// of ordered mode, which already goes to this node's own shard. The row is
+// found by the packet's source in egress_dedicated_place; the packet's
+// destination does not matter.
 //
 // Returns 1 when the route is ready, 2 when the workload's shard runs on this
 // node and the packet goes on unencapsulated, and 0 when the packet is not
@@ -8113,7 +8129,7 @@ static USID_NOINLINE int resolve_egress_group(struct __sk_buff *skb, __u32 table
 static USID_NOINLINE int resolve_dedicated_route(struct __sk_buff *skb, __u32 table_id,
 						 const struct egress_route_value *rv, __u32 function_argument)
 {
-	if (rv->link_ifindex != USID_EGRESS_GROUP_SENTINEL) {
+	if (rv->link_ifindex != USID_EGRESS_GROUP_SENTINEL && !is_local_class_route(rv)) {
 		__u64 locator;
 
 		__builtin_memcpy(&locator, rv->sid, sizeof(locator));
@@ -8707,6 +8723,29 @@ int usid_egress(struct __sk_buff *skb)
 	// VRF and arrives in the receiver's, which is the same row, and no other
 	// program sees it, usid_ingress included. It is counted here once in each
 	// direction, as handed to the kernel for delivery.
+	int dedicated = 0;
+
+	// An ordered-mode class route already rewritten to this node's own shard
+	// is a pass-through entry too, but a workload that holds a dedicated-egress
+	// rule does not go where it points: its row names the shard, and the
+	// advertisement uses that one. A row naming this node's own shard leaves
+	// the packet on the pass-through route below; any other row turns it into
+	// an encapsulated packet, which carries on from here exactly as one placed
+	// from a group does, so the traffic policy decides on the row's shard.
+	// Everything else on the route is unchanged. IPv6 only, as below.
+	if (route_family == USID_EGRESS_ROUTE_FAMILY_INET6 && is_local_class_route(rv) &&
+	    resolve_dedicated_route(skb, vrf->vrf_table_id, rv, ((__u32) rv->sid[8] << 8) | rv->sid[9]) == 1) {
+		__u32 local_dedicated_key = 0;
+		struct egress_shard_scratch_value *local_dedicated =
+			bpf_map_lookup_elem(&egress_shard_scratch, &local_dedicated_key);
+
+		if (!local_dedicated)
+			return TC_ACT_SHOT;
+		asm volatile("" : "+r"(local_dedicated));
+		rv = &local_dedicated->route;
+		dedicated = 1;
+	}
+
 	if (rv->link_ifindex == 0) {
 		count_drop(DROP_REASON_TRACE_PASSTHROUGH_ENTRY);
 		if (!is_own_gateway(ifindex, route_family)) {
@@ -8729,7 +8768,12 @@ int usid_egress(struct __sk_buff *skb)
 	__u32 src_key = 0;
 	__u8 *src = bpf_map_lookup_elem(&node_src_addr_table, &src_key);
 
-	__u32 route_path = tp_route_path(rv);
+	// A dedicated row names a NAT shard whatever its locator's sync state, as
+	// a shard group sentinel does, so a packet placed from the local class
+	// route is PublicNAT too. Classifying it by the row's locator would read
+	// as unknown before tp_nat_locator_table syncs, and as private when the
+	// shard's locator is missing from it.
+	__u32 route_path = dedicated ? TP_PATH_PUBLIC_NAT : tp_route_path(rv);
 
 	if (!src)
 		return tp_decide(skb->ifindex, TP_DIR_EGRESS, route_path) ? TC_ACT_SHOT : TC_ACT_UNSPEC; // array map, so this is unreachable in practice -- kept as a defensive null check anyway
@@ -8752,12 +8796,17 @@ int usid_egress(struct __sk_buff *skb)
 	// route resolve_egress_group built, exactly as from an ordinary entry.
 	// Placed after the fail-open checks so a packet that is not going to be
 	// encapsulated neither moves a pin nor counts toward a shard's share.
-	int dedicated = 0;
-
+	// The dedicated placement of the local class route does not keep that
+	// invariant: it runs before the pass-through block, so a packet whose node
+	// source address is missing or zero can count as dedicated and then fall
+	// open to the local route. A dedicated row holds no pin, and the count is
+	// only a statistic, so this is accepted.
 	// A workload that holds a dedicated-egress rule goes to its own shard
 	// whatever the group or the ordered route would pick. IPv6 only: the
 	// workload's block is an IPv6 prefix, and its IPv4 exits go through NAT64.
-	if (route_family == USID_EGRESS_ROUTE_FAMILY_INET6 && rv->link_ifindex != USID_EGRESS_ECMP_SENTINEL)
+	// Already placed above when its route was the local class route.
+	if (!dedicated && route_family == USID_EGRESS_ROUTE_FAMILY_INET6 &&
+	    rv->link_ifindex != USID_EGRESS_ECMP_SENTINEL)
 		dedicated = resolve_dedicated_route(skb, vrf->vrf_table_id, rv,
 						    ((__u32) rv->sid[8] << 8) | rv->sid[9]);
 
