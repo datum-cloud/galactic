@@ -65,6 +65,11 @@ type resolution struct {
 	// cover it.
 	refuse    string
 	refuseMsg string
+	// refuseGrace is set when the refusal is only that the source check has
+	// not examined the attachment yet, which a recreated advertisement shows
+	// until galactic-cni annotates it. A rule that holds entries keeps them for
+	// the rebind grace; an explicit "not eligible" has no grace.
+	refuseGrace bool
 
 	status *bgpv1alpha1.EgressExitRuleResolved
 	conds  []metav1.Condition
@@ -202,6 +207,7 @@ func resolve(
 		r.conds = append(r.conds, cond(bgpv1alpha1.EgressExitRuleConditionSourceCheckEnforced,
 			metav1.ConditionFalse, "NotEnforced", msg))
 		r.refuse, r.refuseMsg = ReasonSourceCheck, msg
+		r.refuseGrace = eligible != crdnames.AnnotationSourceCheckIneligibleValue
 	}
 	return r, nil
 }

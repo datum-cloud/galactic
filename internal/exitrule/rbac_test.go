@@ -21,6 +21,11 @@ const (
 
 func verbsFor(t *testing.T, path, resource string) []string {
 	t.Helper()
+	return verbsForGroup(t, path, "galactic.datumapis.com", resource)
+}
+
+func verbsForGroup(t *testing.T, path, group, resource string) []string {
+	t.Helper()
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -32,7 +37,7 @@ func verbsFor(t *testing.T, path, resource string) []string {
 			continue
 		}
 		for _, r := range role.Rules {
-			if slices.Contains(r.Resources, resource) && slices.Contains(r.APIGroups, "galactic.datumapis.com") {
+			if slices.Contains(r.Resources, resource) && slices.Contains(r.APIGroups, group) {
 				verbs = append(verbs, r.Verbs...)
 			}
 		}
@@ -48,8 +53,16 @@ func TestShardRoleGrantsExactlyListAndWatchOnRules(t *testing.T) {
 	if got := verbsFor(t, role, "egressexitrules"); !slices.Equal(got, []string{verbList, verbWatch}) {
 		t.Errorf("egressexitrules verbs = %v, want [list watch]", got)
 	}
-	if got := verbsFor(t, role, "egressexitrules/status"); !slices.Equal(got, []string{"get", "patch", "update"}) {
-		t.Errorf("egressexitrules/status verbs = %v, want [get patch update]", got)
+	if got := verbsFor(t, role, "egressexitrules/status"); !slices.Equal(got, []string{"patch"}) {
+		t.Errorf("egressexitrules/status verbs = %v, want [patch]", got)
+	}
+	// The recorder writes through events.k8s.io, so that group needs the grant
+	// and the core group does not.
+	if got := verbsForGroup(t, role, "events.k8s.io", "events"); !slices.Equal(got, []string{"create", "patch"}) {
+		t.Errorf("events.k8s.io events verbs = %v, want [create patch]", got)
+	}
+	if got := verbsForGroup(t, role, "", "events"); len(got) != 0 {
+		t.Errorf("core events verbs = %v, want none", got)
 	}
 	if got := verbsFor(t, role, "vpcattachments"); !slices.Equal(got, []string{"get", verbList, verbWatch}) {
 		t.Errorf("vpcattachments verbs = %v, want [get list watch]", got)

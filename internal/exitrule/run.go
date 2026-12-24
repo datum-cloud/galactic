@@ -13,7 +13,9 @@ import (
 // Pacing of the loop. Vars so tests can shrink them.
 var (
 	// Debounce folds the burst of events one workload start produces into one
-	// pass.
+	// pass. It is a timer, and the fifth the loop keeps (see the package
+	// documentation): the events themselves say nothing about when a burst
+	// ends.
 	Debounce = 250 * time.Millisecond
 	// RetryInitial and RetryMax bound the backoff after a failed pass. A
 	// failure is the one thing no event reports clearing, so this timer is the
@@ -41,13 +43,16 @@ func (c *Controller) Kick() {
 // drain deadline falls due. A failed pass is retried with a doubling backoff.
 func (c *Controller) Run(ctx context.Context) {
 	backoff := RetryInitial
-	var deadline *time.Timer
+	var deadline, retryTimer *time.Timer
 	var deadlineC <-chan time.Time
 	sweep := time.NewTicker(SweepInterval)
 	defer sweep.Stop()
 	defer func() {
 		if deadline != nil {
 			deadline.Stop()
+		}
+		if retryTimer != nil {
+			retryTimer.Stop()
 		}
 	}()
 	var lastErr string
@@ -88,9 +93,17 @@ func (c *Controller) Run(ctx context.Context) {
 			lastErr = ""
 		}
 		if err != nil || res.Retry {
-			time.AfterFunc(backoff, c.Kick)
+			// One retry timer: a new failure replaces the pending one.
+			if retryTimer != nil {
+				retryTimer.Stop()
+			}
+			retryTimer = time.AfterFunc(backoff, c.Kick)
 			backoff = min(backoff*2, RetryMax)
 		} else {
+			if retryTimer != nil {
+				retryTimer.Stop()
+				retryTimer = nil
+			}
 			backoff = RetryInitial
 		}
 		if deadline != nil {

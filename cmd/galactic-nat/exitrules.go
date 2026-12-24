@@ -131,7 +131,7 @@ func newExitTables(objs *natprog.NatObjects, cfg *config.NATConfig) *natmap.Exit
 // startExitRules runs the exit rule control loop once the manager's caches are
 // synced. Rules, attachments, routers, advertisements and this node's shard
 // each kick a pass when they change; the pass itself is event driven, and
-// exitrule.Run documents the four timers it keeps.
+// exitrule.Run documents the five timers it keeps.
 func startExitRules(
 	ctx context.Context, mgr ctrl.Manager, cfg *config.NATConfig, datapath controller.EgressDatapath,
 ) error {

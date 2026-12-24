@@ -6,7 +6,10 @@ package exitrule
 
 import (
 	"context"
+	"encoding/json"
 	"net/netip"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,6 +19,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
@@ -62,9 +66,15 @@ type fakeTable struct {
 
 	puts, removes, reaps int
 	failPut              error
-	failRemove           error
-	failHeld             error
-	removed              []uint32
+	// skew is how long Put takes by the clock after it stamps a drain deadline;
+	// reapSkip is how many Reaps report nothing before they work.
+	skew       time.Duration
+	mu         sync.Mutex
+	attempts   int
+	reapSkip   int
+	failRemove error
+	failHeld   error
+	removed    []uint32
 }
 
 type fakePrefix struct {
@@ -78,7 +88,16 @@ func newFakeTable(c *clock) *fakeTable {
 	return &fakeTable{clock: c, rules: map[uint32]Rule{}, prefixes: map[netip.Prefix]fakePrefix{}}
 }
 
+func (f *fakeTable) putCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.attempts
+}
+
 func (f *fakeTable) Put(r Rule, drain time.Duration) error {
+	f.mu.Lock()
+	f.attempts++
+	f.mu.Unlock()
 	if f.failPut != nil {
 		return f.failPut
 	}
@@ -113,6 +132,7 @@ func (f *fakeTable) Put(r Rule, drain time.Duration) error {
 		}
 	}
 	f.rules[r.ID] = r
+	f.clock.Add(f.skew)
 	return nil
 }
 
@@ -133,6 +153,10 @@ func (f *fakeTable) Remove(id uint32) error {
 
 func (f *fakeTable) Reap() (int, error) {
 	f.reaps++
+	if f.reapSkip > 0 {
+		f.reapSkip--
+		return 0, nil
+	}
 	n := 0
 	for p, fp := range f.prefixes {
 		if fp.draining && !f.clock.Now().Before(fp.deadline) {
@@ -207,10 +231,112 @@ func scheme(t *testing.T) *runtime.Scheme {
 	return s
 }
 
-func newClient(t *testing.T, objs ...client.Object) client.Client {
+// applyLog records the server-side applies the controller sends and emulates
+// what the API server does with them for a CRD whose lists are maps: entries
+// merge by key, and a field its manager stops sending is removed unless
+// another manager owns it. The fake client cannot do this itself, since it
+// treats every list of a custom resource as atomic.
+type applyLog struct {
+	mu    sync.Mutex
+	calls []applyCall
+	owned map[string]map[string]bool
+}
+
+type applyCall struct {
+	owner  string
+	force  bool
+	status map[string]any
+}
+
+func (l *applyLog) apply(ctx context.Context, c client.Client, sub string, obj runtime.ApplyConfiguration,
+	opts ...client.SubResourceApplyOption,
+) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ao := &client.SubResourceApplyOptions{}
+	ao.ApplyOpts(opts)
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return err
+	}
+	var body struct {
+		Metadata struct{ Name, Namespace string }
+		Status   map[string]any
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return err
+	}
+	owner := ao.FieldManager
+	l.calls = append(l.calls, applyCall{owner: owner, force: ao.Force != nil && *ao.Force, status: body.Status})
+
+	var in bgpv1alpha1.EgressExitRuleStatus
+	stRaw, _ := json.Marshal(body.Status)
+	if err := json.Unmarshal(stRaw, &in); err != nil {
+		return err
+	}
+	var cur bgpv1alpha1.EgressExitRule
+	if err := c.Get(ctx, client.ObjectKey{Namespace: body.Metadata.Namespace, Name: body.Metadata.Name}, &cur); err != nil {
+		return err
+	}
+	if l.owned == nil {
+		l.owned = map[string]map[string]bool{}
+	}
+	mine := map[string]bool{}
+	for _, sh := range in.Shards {
+		mine["shard/"+sh.Name] = true
+		i := slices.IndexFunc(cur.Status.Shards, func(x bgpv1alpha1.EgressExitRuleShardStatus) bool { return x.Name == sh.Name })
+		if i < 0 {
+			cur.Status.Shards = append(cur.Status.Shards, sh)
+		} else {
+			cur.Status.Shards[i] = sh
+		}
+	}
+	for _, cd := range in.Conditions {
+		mine["cond/"+cd.Type] = true
+		i := slices.IndexFunc(cur.Status.Conditions, func(x metav1.Condition) bool { return x.Type == cd.Type })
+		if i < 0 {
+			cur.Status.Conditions = append(cur.Status.Conditions, cd)
+		} else {
+			cur.Status.Conditions[i] = cd
+		}
+	}
+	if in.ObservedGeneration != 0 {
+		cur.Status.ObservedGeneration = in.ObservedGeneration
+	}
+	if in.Resolved != nil {
+		cur.Status.Resolved = in.Resolved
+	}
+	for f := range l.owned[owner] {
+		if mine[f] {
+			continue
+		}
+		held := false
+		for o, set := range l.owned {
+			held = held || (o != owner && set[f])
+		}
+		if held {
+			continue
+		}
+		name := strings.TrimPrefix(strings.TrimPrefix(f, "shard/"), "cond/")
+		if strings.HasPrefix(f, "shard/") {
+			cur.Status.Shards = slices.DeleteFunc(cur.Status.Shards,
+				func(x bgpv1alpha1.EgressExitRuleShardStatus) bool { return x.Name == name })
+		} else {
+			cur.Status.Conditions = slices.DeleteFunc(cur.Status.Conditions,
+				func(x metav1.Condition) bool { return x.Type == name })
+		}
+	}
+	l.owned[owner] = mine
+	return c.Status().Update(ctx, &cur)
+}
+
+func newClient(t *testing.T, objs ...client.Object) (client.Client, *applyLog) {
 	t.Helper()
-	return fake.NewClientBuilder().WithScheme(scheme(t)).WithObjects(objs...).
-		WithStatusSubresource(&bgpv1alpha1.EgressExitRule{}, &bgpv1alpha1.EgressShard{}).Build()
+	log := &applyLog{}
+	c := fake.NewClientBuilder().WithScheme(scheme(t)).WithObjects(objs...).
+		WithStatusSubresource(&bgpv1alpha1.EgressExitRule{}, &bgpv1alpha1.EgressShard{}).
+		WithInterceptorFuncs(interceptor.Funcs{SubResourceApply: log.apply}).Build()
+	return c, log
 }
 
 type ruleOpt func(*bgpv1alpha1.EgressExitRule)
@@ -319,13 +445,15 @@ type env struct {
 	rec   *events.FakeRecorder
 	ctl   *Controller
 	src   *fakeShards
+
+	applies *applyLog
 }
 
 func newEnv(t *testing.T, objs ...client.Object) *env {
 	t.Helper()
 	e := &env{t: t, clock: &clock{now: t0.Add(time.Hour)}}
 	objs = append(objs, newShardObj("shard-a", "a"))
-	e.c = newClient(t, objs...)
+	e.c, e.applies = newClient(t, objs...)
 	e.table = newFakeTable(e.clock)
 	e.rec = events.NewFakeRecorder(1000)
 	e.src = &fakeShards{shard: shardFor("shard-a", "a"), ok: true}
