@@ -456,7 +456,8 @@ advertises it, so every flow of the workload goes to one shard.
   another shard, the packet is encapsulated toward it and the traffic policy
   decides on that shard, so the workload goes where the advertisement says.
   When the row names the local shard, the packet stays on the route. A
-  workload without a row is unchanged.
+  workload without a row is unchanged, except that its IPv6 traffic on such a
+  route now pays one dedicated-row lookup.
 - **The watch must sync.** The node watches rules, its own attachments and the
   shards. A watch that does not sync within two minutes, for example because the
   role lacks a permission, is logged as an error each two minutes and shows as

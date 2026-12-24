@@ -8768,7 +8768,12 @@ int usid_egress(struct __sk_buff *skb)
 	__u32 src_key = 0;
 	__u8 *src = bpf_map_lookup_elem(&node_src_addr_table, &src_key);
 
-	__u32 route_path = tp_route_path(rv);
+	// A dedicated row names a NAT shard whatever its locator's sync state, as
+	// a shard group sentinel does, so a packet placed from the local class
+	// route is PublicNAT too. Classifying it by the row's locator would read
+	// as unknown before tp_nat_locator_table syncs, and as private when the
+	// shard's locator is missing from it.
+	__u32 route_path = dedicated ? TP_PATH_PUBLIC_NAT : tp_route_path(rv);
 
 	if (!src)
 		return tp_decide(skb->ifindex, TP_DIR_EGRESS, route_path) ? TC_ACT_SHOT : TC_ACT_UNSPEC; // array map, so this is unreachable in practice -- kept as a defensive null check anyway
@@ -8791,6 +8796,11 @@ int usid_egress(struct __sk_buff *skb)
 	// route resolve_egress_group built, exactly as from an ordinary entry.
 	// Placed after the fail-open checks so a packet that is not going to be
 	// encapsulated neither moves a pin nor counts toward a shard's share.
+	// The dedicated placement of the local class route does not keep that
+	// invariant: it runs before the pass-through block, so a packet whose node
+	// source address is missing or zero can count as dedicated and then fall
+	// open to the local route. A dedicated row holds no pin, and the count is
+	// only a statistic, so this is accepted.
 	// A workload that holds a dedicated-egress rule goes to its own shard
 	// whatever the group or the ordered route would pick. IPv6 only: the
 	// workload's block is an IPv6 prefix, and its IPv4 exits go through NAT64.
