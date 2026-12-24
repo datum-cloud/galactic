@@ -316,7 +316,11 @@ dedicated session's two rows share one expiry and each packet in either
 direction moves it, so a sweep never removes half of a live session. A
 dedicated flow whose destination has all its candidate ports held is refused
 and counted as `nat64_pat_exhausted`, and no other destination is affected. An
-ICMPv6 error that a workload sends about a dedicated flow is not translated yet.
+ICMPv6 error that a workload sends about a dedicated flow, such as a Packet Too
+Big, is translated like one about a shared flow, but leaves from the flow's exit
+address and quotes the dedicated session's port. It is translated only when the
+error's destination is the peer whose packet it quotes, and not for an address
+that is suspended.
 
 The datapath frees an expired session row only when its key comes back, so a
 rule with short flows on new source ports would stay at its budget. The control
