@@ -52,6 +52,47 @@ import (
 // eBPF datapath is running. A var, not a const, so tests can shrink it.
 var ebpfHealthCheckInterval = 10 * time.Second
 
+// runListenersBoundFn is called once by Run when its metrics and gRPC health
+// listeners are bound, with their addresses. Either is nil when that listener
+// could not be bound. Run binds them only after the datapath has loaded and
+// attached, so this is the event a test waits on, rather than guessing how long
+// the load takes. A var so a test can learn the ports Run got when asked for 0.
+var runListenersBoundFn = func(healthAddr, metricsAddr net.Addr) {}
+
+// startMetricsServer serves Prometheus metrics at the conventional /metrics
+// scrape path on port. It binds before returning, so the address is known and
+// the socket accepts before Run reports its listeners ready. A bind failure is
+// logged, as a serve failure always was, and returns a nil address. The
+// returned func shuts the server down.
+func startMetricsServer(ctx context.Context, port int) (net.Addr, func()) {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", instmetrics.Handler())
+	srv := &http.Server{
+		Addr:              fmt.Sprintf(":%d", port),
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	stop := func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			slog.Warn("Failed to gracefully shut down metrics server", "err", err)
+		}
+	}
+	var lc net.ListenConfig
+	lis, err := lc.Listen(ctx, "tcp", srv.Addr)
+	if err != nil {
+		slog.Error("Metrics server exited with error", "err", err)
+		return nil, stop
+	}
+	go func() {
+		if err := srv.Serve(lis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("Metrics server exited with error", "err", err)
+		}
+	}()
+	return lis.Addr(), stop
+}
+
 // ebpfGCSweepInterval controls how often Run runs the eBPF map GC sweeps once
 // the datapath is running. Matches galactic-router's own GC controller
 // period.
@@ -1224,25 +1265,8 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 	startPublicUplinkWatch(ctx, ebpfState)
 
 	// Serve Prometheus metrics at the conventional /metrics scrape path.
-	metricsMux := http.NewServeMux()
-	metricsMux.Handle("/metrics", instmetrics.Handler())
-	metricsSrv := &http.Server{
-		Addr:              fmt.Sprintf(":%d", metricsPort),
-		Handler:           metricsMux,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-	go func() {
-		if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.Error("Metrics server exited with error", "err", err)
-		}
-	}()
-	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
-			slog.Warn("Failed to gracefully shut down metrics server", "err", err)
-		}
-	}()
+	metricsAddr, stopMetrics := startMetricsServer(ctx, metricsPort)
+	defer stopMetrics()
 
 	// Start gRPC health check server
 	var lc net.ListenConfig
@@ -1259,6 +1283,8 @@ func Run(ctx context.Context, grpcHealthPort, metricsPort int) error {
 	}
 
 	startSourceFilter(ctx, ebpfState, healthSrv, m.SourceFilter)
+
+	runListenersBoundFn(lis.Addr(), metricsAddr)
 
 	go func() {
 		if err := grpcSrv.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {

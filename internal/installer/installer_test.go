@@ -643,15 +643,27 @@ func TestRun_EBPFDatapathEnabled_MetricsAndHealthReflectRealDatapath(t *testing.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	const healthPort = 25182
-	const metricsPort = 26182
+	// Run binds its listeners only after the datapath has loaded and attached,
+	// which takes as long as the kernel verifier takes. Ask for ephemeral ports
+	// and wait for Run to report them, instead of guessing a delay.
+	type boundAddrs struct{ health, metrics net.Addr }
+	boundCh := make(chan boundAddrs, 1)
+	origBound := runListenersBoundFn
+	t.Cleanup(func() { runListenersBoundFn = origBound })
+	runListenersBoundFn = func(healthAddr, metricsAddr net.Addr) {
+		boundCh <- boundAddrs{health: healthAddr, metrics: metricsAddr}
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- Run(ctx, healthPort, metricsPort)
+		errCh <- Run(ctx, 0, 0)
 	}()
+	runExited := false
 	t.Cleanup(func() {
 		cancel()
+		if runExited {
+			return
+		}
 		select {
 		case <-errCh:
 		case <-time.After(2 * time.Second):
@@ -659,8 +671,20 @@ func TestRun_EBPFDatapathEnabled_MetricsAndHealthReflectRealDatapath(t *testing.
 		}
 	})
 
-	// Allow Load/Attach and both listeners to come up.
-	time.Sleep(300 * time.Millisecond)
+	var bound boundAddrs
+	select {
+	case bound = <-boundCh:
+	case err := <-errCh:
+		runExited = true
+		t.Fatalf("Run exited before its listeners were bound: %v", err)
+	case <-time.After(time.Minute):
+		t.Fatal("Run did not bind its listeners within a minute")
+	}
+	if bound.health == nil || bound.metrics == nil {
+		t.Fatalf("Run bound health=%v metrics=%v, want both", bound.health, bound.metrics)
+	}
+	healthPort := bound.health.(*net.TCPAddr).Port
+	metricsPort := bound.metrics.(*net.TCPAddr).Port
 
 	conn, err := grpc.NewClient(
 		fmt.Sprintf("127.0.0.1:%d", healthPort),
