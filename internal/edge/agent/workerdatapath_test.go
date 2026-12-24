@@ -242,6 +242,27 @@ func condition(t string, ok bool, reason string) *workerv1alpha1.Condition {
 	return &workerv1alpha1.Condition{Type: t, Status: s, Reason: reason}
 }
 
+// TestWorkerDatapathNotifiesRevocation calls the revocation hook once when a
+// claim becomes revoked, and not for statuses that leave it unrevoked or that
+// repeat the revocation.
+func TestWorkerDatapathNotifiesRevocation(t *testing.T) {
+	d := &WorkerDatapath{Client: newScriptedWorker(), Node: node, Gates: nopGates{}}
+	calls := 0
+	d.NotifyRevoked(func() { calls++ })
+	admitted := condition(workerv1alpha1.ConditionAdmitted, true, workerv1alpha1.ReasonAsExpected)
+	revoked := condition(workerv1alpha1.ConditionAdmitted, false, workerv1alpha1.ReasonAuthorizationRevoked)
+
+	d.record(claimStatus(false, admitted))
+	if calls != 0 {
+		t.Fatalf("hook called %d times for an admitted claim", calls)
+	}
+	d.record(claimStatus(false, revoked))
+	d.record(claimStatus(true, revoked))
+	if calls != 1 {
+		t.Fatalf("hook called %d times for one revocation, want 1", calls)
+	}
+}
+
 // TestWorkerDatapathRevokedClaim sends no claim again for a link whose claim
 // Worker revoked, refuses its Register at once rather than waiting for it to
 // be programmed, and never reports it programmed. Worker is still

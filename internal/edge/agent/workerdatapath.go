@@ -145,6 +145,18 @@ type WorkerDatapath struct {
 	prefixes map[string][]netip.Prefix
 	// changed is closed and replaced whenever a status arrives.
 	changed chan struct{}
+	// onRevoked is called, without mu held, each time a claim becomes
+	// revoked.
+	onRevoked func()
+}
+
+// NotifyRevoked sets fn to be called each time a claim first becomes
+// revoked, so the agent reconciles at once instead of at its next resync.
+// fn must not block. A later call replaces fn.
+func (d *WorkerDatapath) NotifyRevoked(fn func()) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.onRevoked = fn
 }
 
 var _ Connector = (*WorkerDatapath)(nil)
@@ -230,7 +242,16 @@ func (d *WorkerDatapath) Run(ctx context.Context) error {
 // record keeps st, the newest status of one claim.
 func (d *WorkerDatapath) record(st *workerv1alpha1.ClaimStatus) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	notify := d.recordLocked(st)
+	d.mu.Unlock()
+	if notify != nil {
+		notify()
+	}
+}
+
+// recordLocked records st with d.mu held. It returns the revocation
+// callback when st made its claim revoked, else nil.
+func (d *WorkerDatapath) recordLocked(st *workerv1alpha1.ClaimStatus) func() {
 	d.init()
 	uid := st.GetKey().GetAttachmentUid()
 	c := d.claims[uid]
@@ -238,6 +259,7 @@ func (d *WorkerDatapath) record(st *workerv1alpha1.ClaimStatus) {
 		c = &edgeClaim{key: st.GetKey()}
 		d.claims[uid] = c
 	}
+	wasRevoked := c.revoked
 	if st.GetGeneration() > c.gen {
 		// A generation this process did not send, such as one before a
 		// restart: its spec is unknown until the next change sends one.
@@ -250,6 +272,10 @@ func (d *WorkerDatapath) record(st *workerv1alpha1.ClaimStatus) {
 	}
 	close(d.changed)
 	d.changed = make(chan struct{})
+	if c.revoked && !wasRevoked {
+		return d.onRevoked
+	}
+	return nil
 }
 
 // edgeSpec is a connector claim's spec for the link name and prefixes.
