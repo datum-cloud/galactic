@@ -759,3 +759,50 @@ func TestFailbackAfterAShardRestartWithUnchangedReadyTimeWaitsForTheHold(t *test
 	clock.Advance(time.Second)
 	check("at the end of the hold", first)
 }
+
+// Every shard reconnects after one API server outage and publishes a new
+// recovery time within seconds of the others. No workload moves: with no
+// settled shard to prefer, the order stays the rank order, and it stays that
+// way when the first hold ends. Shards that recover a minute apart still queue.
+func TestSharedRecoveryOfEveryShardMovesNoWorkload(t *testing.T) {
+	now := newClock().now
+	list := shards("a", "b", "c")
+	hold := DefaultDrainLimit
+	together := setShard(list, "a", func(s *Shard) { s.CandidateSince = now })
+	together = setShard(together, "b", func(s *Shard) { s.CandidateSince = now.Add(4 * time.Second) })
+	together = setShard(together, "c", func(s *Shard) { s.CandidateSince = now.Add(9 * time.Second) })
+	apart := setShard(list, "a", func(s *Shard) { s.CandidateSince = now })
+	apart = setShard(apart, "b", func(s *Shard) { s.CandidateSince = now.Add(time.Minute) })
+	apart = setShard(apart, "c", func(s *Shard) { s.CandidateSince = now.Add(2 * time.Minute) })
+
+	queued := 0
+	for i := 0; i < 300; i++ {
+		w := rule("ns", fmt.Sprintf("nic-%d", i)).Workload
+		want := Rank(w, list)
+		for _, at := range []time.Time{now.Add(10 * time.Second), now.Add(hold + 5*time.Second), now.Add(hold + 15*time.Second)} {
+			got, _ := order(w, together, at, hold)
+			for n := range want {
+				if got[n].Name != want[n].Name {
+					t.Fatalf("workload %d at %v: order %s, want rank order %s", i, at.Sub(now), shardNames(got), shardNames(want))
+				}
+			}
+		}
+		if _, settledAt := order(w, together, now.Add(10*time.Second), hold); !settledAt.Equal(now.Add(9 * time.Second).Add(hold)) {
+			t.Fatalf("settledAt = %v, want the end of the last hold", settledAt)
+		}
+		if got, _ := order(w, apart, now.Add(10*time.Second), hold); got[0].Name != "a" || got[1].Name != "b" || got[2].Name != "c" {
+			queued++
+		}
+	}
+	if queued != 0 {
+		t.Fatalf("%d workloads left the recovery queue order for shards a minute apart", queued)
+	}
+}
+
+func shardNames(list []Shard) string {
+	out := make([]string, len(list))
+	for i, s := range list {
+		out[i] = s.Name
+	}
+	return fmt.Sprint(out)
+}

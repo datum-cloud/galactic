@@ -510,7 +510,8 @@ func (r *EgressShardReconciler) publish(ctx context.Context, shard *bgpv1alpha1.
 	// changes Ready, which is why the conditions alone cannot tell readers.
 	key := client.ObjectKeyFromObject(shard)
 	seq := r.gapSeq.Load()
-	r.setActiveSince(shardCopy, r.gapSeen[key] != seq)
+	_, published := r.gapSeen[key]
+	r.setActiveSince(shardCopy, r.gapSeen[key] != seq, !published)
 	setEgressShardCondition(shardCopy, r.readyCondition())
 	setEgressShardCondition(shardCopy, programmed)
 
@@ -631,16 +632,17 @@ func (r *EgressShardReconciler) now() time.Time {
 }
 
 // setActiveSince sets status.activeSince on shard: now when the API server was
-// lost and is back (gap), else this process's start when the published value
-// is older or absent. A published value at or after the start is kept, so
-// later writes do not move it.
-func (r *EgressShardReconciler) setActiveSince(shard *bgpv1alpha1.EgressShard, gap bool) {
+// lost and is back (gap), else this process's cold start when this process has
+// not published the shard yet (first) or the published value is older. The
+// first publish replaces a later value too, so a host that rebooted with its
+// clock behind is held. Later writes in the same process keep the value.
+func (r *EgressShardReconciler) setActiveSince(shard *bgpv1alpha1.EgressShard, gap, first bool) {
 	switch {
 	case gap:
 		t := metav1.NewTime(r.now())
 		shard.Status.ActiveSince = &t
 	case r.startedAt.IsZero():
-	case shard.Status.ActiveSince == nil || shard.Status.ActiveSince.Time.Before(r.startedAt):
+	case first || shard.Status.ActiveSince == nil || shard.Status.ActiveSince.Time.Before(r.startedAt):
 		t := metav1.NewTime(r.startedAt)
 		shard.Status.ActiveSince = &t
 	}

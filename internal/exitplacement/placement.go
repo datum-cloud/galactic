@@ -457,7 +457,10 @@ func (p *Placer) usable(s Shard, tableID uint32) bool {
 //
 // Within each of those two groups a shard that became a candidate less than its
 // hold ago (Shard.CandidateSince) comes after every settled one, and those
-// recovering are ordered by recovery time, earliest first, then by rank.
+// recovering are ordered by recovery time, earliest first, then by rank. A
+// group whose shards all recovered within sharedRecoveryWindow of each other
+// and none of which is settled keeps rank order and settles as one, so a
+// reconnect they share moves no workload.
 // It is still a candidate, so it takes the workload when the settled ones are
 // lost, but a workload that moved off it while it was down does not return
 // until the hold has run out. The hold is a function of the published status
@@ -468,31 +471,81 @@ func order(w Workload, shards []Shard, now time.Time, hold time.Duration) ([]Sha
 	ranked := Rank(w, shards)
 	out := make([]Shard, 0, len(ranked))
 	var settledAt time.Time
-	for _, standby := range []bool{false, true} {
-		for _, recovering := range []bool{false, true} {
-			start := len(out)
-			for _, s := range ranked {
-				end := s.recoveryEnd(hold)
-				if s.Standby != standby || now.Before(end) != recovering {
-					continue
-				}
-				if recovering && (settledAt.IsZero() || end.Before(settledAt)) {
-					settledAt = end
-				}
-				out = append(out, s)
-			}
-			// The recovering shards queue by recovery time, earliest first, and
-			// rank breaks a tie (the sort is stable over the rank order). Ranking
-			// them would let a workload bounce between shards whose holds end at
-			// different times.
-			if recovering {
-				slices.SortStableFunc(out[start:], func(a, b Shard) int {
-					return a.CandidateSince.Compare(b.CandidateSince)
-				})
-			}
+	note := func(end time.Time) {
+		if settledAt.IsZero() || end.Before(settledAt) {
+			settledAt = end
 		}
 	}
+	for _, standby := range []bool{false, true} {
+		var group, settled, recovering []Shard
+		for _, s := range ranked {
+			if s.Standby != standby {
+				continue
+			}
+			group = append(group, s)
+			if now.Before(s.recoveryEnd(hold)) {
+				recovering = append(recovering, s)
+			} else {
+				settled = append(settled, s)
+			}
+		}
+		if end, ok := sharedRecovery(group, hold); ok && now.Before(end) {
+			// Every candidate recovered together, as when they all reconnected
+			// after one API server outage. No shard is better settled than
+			// another, so the order is the rank order the workloads were on
+			// before, and the group settles as one, whichever hold ends first.
+			out = append(out, group...)
+			note(end)
+			continue
+		}
+		out = append(out, settled...)
+		// The recovering shards queue by recovery time, earliest first, and
+		// rank breaks a tie (the sort is stable over the rank order). Ranking
+		// them would let a workload bounce between shards whose holds end at
+		// different times.
+		slices.SortStableFunc(recovering, func(a, b Shard) int {
+			return a.CandidateSince.Compare(b.CandidateSince)
+		})
+		for _, s := range recovering {
+			note(s.recoveryEnd(hold))
+		}
+		out = append(out, recovering...)
+	}
 	return out, settledAt
+}
+
+// sharedRecoveryWindow is how far apart the recovery times of a group's
+// shards may be for them to count as one recovery. An API server outage ends
+// for every shard within a probe interval or so; shards that flap on their own
+// are further apart.
+const sharedRecoveryWindow = 30 * time.Second
+
+// sharedRecovery reports whether every shard of a group, at least two, has a
+// recovery time and all of them lie within sharedRecoveryWindow of each other.
+// It returns the instant the last of their holds ends, which ends the hold for
+// all of them. A group with a shard that has no recovery time, or one that
+// recovered long before the rest, is not a shared recovery.
+func sharedRecovery(group []Shard, hold time.Duration) (time.Time, bool) {
+	if len(group) < 2 {
+		return time.Time{}, false
+	}
+	first, last := group[0].CandidateSince, group[0].CandidateSince
+	var end time.Time
+	for _, s := range group {
+		if s.CandidateSince.IsZero() {
+			return time.Time{}, false
+		}
+		if s.CandidateSince.Before(first) {
+			first = s.CandidateSince
+		}
+		if s.CandidateSince.After(last) {
+			last = s.CandidateSince
+		}
+		if e := s.recoveryEnd(hold); e.After(end) {
+			end = e
+		}
+	}
+	return end, last.Sub(first) <= sharedRecoveryWindow
 }
 
 // choose returns the active and standby shard names for w, the shard that

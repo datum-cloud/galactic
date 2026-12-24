@@ -12,10 +12,16 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/rest"
+	utilptr "k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 )
@@ -173,7 +179,7 @@ func TestEgressShardReconciler_OnlyAColdStartPublishesActiveSince(t *testing.T) 
 			t.Errorf("%s: startedAt = %v, want %v", name, r.startedAt, tc.want)
 		}
 		shard := newEgressShard(testNAT66NodeA)
-		r.setActiveSince(shard, false)
+		r.setActiveSince(shard, false, true)
 		if got := shard.Status.ActiveSince != nil; got != !tc.want.IsZero() {
 			t.Errorf("%s: ActiveSince published = %v, want %v", name, got, !tc.want.IsZero())
 		}
@@ -210,6 +216,82 @@ func TestEgressShardReconciler_GapReachesEveryShardOnTheNode(t *testing.T) {
 		}
 		if got.Status.ActiveSince == nil || !got.Status.ActiveSince.Time.Equal(back) {
 			t.Errorf("%s: ActiveSince = %v, want %v", name, got.Status.ActiveSince, back)
+		}
+	}
+}
+
+// A host that reboots with its clock behind publishes its start even when the
+// status holds a later time from before the reboot, and keeps it on later
+// passes of the same process.
+func TestEgressShardReconciler_ColdStartReplacesALaterPublishedTime(t *testing.T) {
+	scheme := nat66TestScheme(t)
+	started := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	shard := newEgressShard(testNAT66NodeA)
+	later := metav1.NewTime(started.Add(48 * time.Hour))
+	shard.Status.ActiveSince = &later
+	c := newIndexedClientBuilder(scheme).WithObjects(shard).WithStatusSubresource(shard).Build()
+	r := newNAT66Reconciler(c, scheme, &fakeEgressDatapath{attached: true})
+	r.startedAt = started
+
+	for pass := 1; pass <= 2; pass++ {
+		got, err := reconcileShard(t, r, c)
+		if err != nil {
+			t.Fatalf("pass %d: %v", pass, err)
+		}
+		if !got.Status.ActiveSince.Time.Equal(started) {
+			t.Fatalf("pass %d: ActiveSince = %v, want the cold start %v", pass, got.Status.ActiveSince, started)
+		}
+	}
+}
+
+// SetupWithManager is where the cold start is recorded and the reachability
+// probe is registered. Without either, the fix does nothing, and the unit tests
+// of the pieces would still pass.
+func TestEgressShardReconciler_SetupWiresTheColdStartAndTheProbe(t *testing.T) {
+	scheme := nat66TestScheme(t)
+	mgr, err := ctrl.NewManager(&rest.Config{Host: "http://127.0.0.1:1"}, ctrl.Options{
+		Scheme:                 scheme,
+		Metrics:                metricsserver.Options{BindAddress: "0"},
+		HealthProbeBindAddress: "0",
+		Controller:             config.Controller{SkipNameValidation: utilptr.To(true)},
+	})
+	if err != nil {
+		t.Skipf("manager unavailable without a cluster: %v", err)
+	}
+	started := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		adopted    bool
+		wantStart  time.Time
+		withReader bool
+	}{
+		"cold start with a reader": {wantStart: started, withReader: true},
+		"warm start":               {adopted: true, withReader: true},
+		"cold start, no reader":    {wantStart: started},
+	} {
+		datapath := &fakeEgressDatapath{attached: true}
+		if tc.adopted {
+			if err := datapath.Program(EgressShardIdentity{
+				ShardSID:         netip.MustParseAddr(testNAT66ShardSIDVal),
+				ShardAddressIPv6: netip.MustParseAddr(testNAT66ShardAddr),
+			}); err != nil {
+				t.Fatalf("%s: program: %v", name, err)
+			}
+		}
+		r := &EgressShardReconciler{
+			Client: mgr.GetClient(), Scheme: scheme, NodeName: testNAT66NodeA, Datapath: datapath,
+			Now: func() time.Time { return started },
+		}
+		if tc.withReader {
+			r.Reader = mgr.GetAPIReader()
+		}
+		if err := r.SetupWithManager(mgr); err != nil {
+			t.Fatalf("%s: SetupWithManager: %v", name, err)
+		}
+		if !r.startedAt.Equal(tc.wantStart) {
+			t.Errorf("%s: startedAt = %v, want %v", name, r.startedAt, tc.wantStart)
+		}
+		if r.gapEvents == nil {
+			t.Errorf("%s: no gap event channel, so a recovered probe cannot wake the reconciler", name)
 		}
 	}
 }

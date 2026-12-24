@@ -460,8 +460,9 @@ ordinary egress uses.
   process, and when it gets the API server back after 30 seconds or more of
   being unreachable. The hold counts from the later of that and the condition
   times. A restart that keeps the datapath sets nothing, so a rollout moves no
-  workload. An outage shorter than 30 seconds goes unseen. The hold does not
-  cover:
+  workload. An outage shorter than 30 seconds goes unseen, and shards that
+  all recover within 30 seconds of each other keep their rank order. The hold
+  does not cover:
   - the gate switched back on,
   - a shard that regains a rule's entries, and
   - one node's own next-hop flap.
