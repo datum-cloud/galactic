@@ -16,7 +16,7 @@ import (
 // records what changed in st and as events. A refused write leaves st as it
 // was.
 func (c *Controller) put(r *bgpv1alpha1.EgressExitRule, st *ruleState, blocks []natmap.ExitBlock,
-	want, suspended []netip.Prefix, v4n, v6n int32,
+	want, suspended, bases []netip.Prefix, v4n, v6n int32,
 ) error {
 	if !st.programmed {
 		id, err := c.alloc()
@@ -25,7 +25,8 @@ func (c *Controller) put(r *bgpv1alpha1.EgressExitRule, st *ruleState, blocks []
 		}
 		st.id = id
 	}
-	rule := Rule{ID: st.id, Blocks: blocks, Prefixes: want, Suspended: suspended}
+	rule := Rule{ID: st.id, Blocks: blocks, Prefixes: want, Suspended: suspended,
+		IPv6Bases: bases}
 	if err := c.opt.Table.Put(rule, c.opt.Drain); err != nil {
 		if !st.programmed {
 			c.ids[st.id] = false
@@ -52,7 +53,7 @@ func (c *Controller) put(r *bgpv1alpha1.EgressExitRule, st *ruleState, blocks []
 		}
 	}
 	st.programmed, st.prefixes, st.cut, st.obj = true, newSet, cutSet, r
-	st.blocks, st.allow = blocks, slices.Clone(want)
+	st.blocks, st.allow, st.bases = blocks, slices.Clone(want), slices.Clone(bases)
 	st.v4, st.v6, st.suspended = v4n, v6n, int32(len(suspended))
 	c.event(r, EventAddressApplied, added)
 	c.event(r, EventAddressSuspended, newlyCut)
@@ -79,7 +80,7 @@ func (c *Controller) suspendOnly(r *bgpv1alpha1.EgressExitRule, st *ruleState, s
 		return
 	}
 	// A refusal leaves the held entries as they are, which is all there is to do.
-	_ = c.put(r, st, st.blocks, st.allow, sortedKeys(union), st.v4, st.v6)
+	_ = c.put(r, st, st.blocks, st.allow, sortedKeys(union), st.bases, st.v4, st.v6)
 }
 
 // holdUpdate applies the part of a rule's spec change that tightens its held
@@ -110,7 +111,13 @@ func (c *Controller) holdUpdate(r *bgpv1alpha1.EgressExitRule, st *ruleState) bo
 	if len(keep) == len(st.allow) && len(cut) == len(st.cut) {
 		return false
 	}
-	if err := c.put(r, st, st.blocks, keep, cut, v4n, v6n); err != nil {
+	// The bases held stay with the held allow-list, and go with its last IPv6
+	// prefix: the table refuses bases without an IPv6 exit prefix.
+	bases := st.bases
+	if !hasIPv6(keep) {
+		bases = nil
+	}
+	if err := c.put(r, st, st.blocks, keep, cut, bases, v4n, v6n); err != nil {
 		c.refusal(r, st, classify(err), err.Error())
 		c.suspendOnly(r, st, suspended)
 		return true

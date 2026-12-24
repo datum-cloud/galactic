@@ -54,6 +54,12 @@ type Rule struct {
 	// from the shared address.
 	Prefixes  []netip.Prefix
 	Suspended []netip.Prefix
+
+	// IPv6Bases are the rule's /96 bases for IPv6 exit addresses, in the
+	// order the spec lists them: the first whose address falls in Prefixes
+	// wins. The table writes them with the rest of the rule in one Put. A rule
+	// with none sends its IPv6 flows from the shared address.
+	IPv6Bases []netip.Prefix
 }
 
 // Table is the part of natmap.ExitTables the control loop uses.
@@ -126,6 +132,8 @@ type ruleState struct {
 	// resolved.
 	blocks []natmap.ExitBlock
 	allow  []netip.Prefix
+	// bases are the IPv6 bases last written, held with the allow-list.
+	bases []netip.Prefix
 	// peer is the VPC and node the rule's workload was last resolved to, which
 	// the peer check keeps using while the workload's attachment is gone.
 	peer peerRef
@@ -299,7 +307,26 @@ func desiredPrefixes(r *bgpv1alpha1.EgressExitRule) (want, suspended []netip.Pre
 	return sortedKeys(set), suspended, v4n, v6n
 }
 
-func fingerprint(want, suspended []netip.Prefix, blocks []natmap.ExitBlock) string {
+// desiredBases returns the rule's IPv6 bases in spec order. The order is part
+// of the rule: the first base whose address is allowed wins, so it is never
+// sorted. The API admits only masked /96 prefixes, so an entry that does not
+// parse is skipped, and the table validates what is left.
+func desiredBases(r *bgpv1alpha1.EgressExitRule) []netip.Prefix {
+	var out []netip.Prefix
+	for _, b := range r.Spec.IPv6Bases {
+		if p, err := netip.ParsePrefix(string(b)); err == nil {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// hasIPv6 reports whether the prefixes hold one of the IPv6 family.
+func hasIPv6(prefixes []netip.Prefix) bool {
+	return slices.ContainsFunc(prefixes, func(p netip.Prefix) bool { return p.Addr().Is6() })
+}
+
+func fingerprint(want, suspended []netip.Prefix, blocks []natmap.ExitBlock, bases []netip.Prefix) string {
 	h := sha256.New()
 	for _, p := range want {
 		_, _ = fmt.Fprintln(h, p)
@@ -311,6 +338,10 @@ func fingerprint(want, suspended []netip.Prefix, blocks []natmap.ExitBlock) stri
 	_, _ = fmt.Fprintln(h, "--")
 	for _, b := range blocks {
 		_, _ = fmt.Fprintln(h, b.EncapSrc, b.TenantArg, b.Block)
+	}
+	_, _ = fmt.Fprintln(h, "--")
+	for _, b := range bases {
+		_, _ = fmt.Fprintln(h, "base", b)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -342,7 +373,7 @@ func (c *Controller) drop(key types.NamespacedName, st *ruleState) error {
 	c.event(st.obj, EventAddressRemoved, sortedKeys(st.prefixes))
 	c.ids[st.id] = false
 	st.programmed, st.fp, st.prefixes, st.graceUntil, st.cut = false, "", nil, time.Time{}, nil
-	st.blocks, st.allow = nil, nil
+	st.blocks, st.allow, st.bases = nil, nil, nil
 	st.v4, st.v6, st.suspended = 0, 0, 0
 	return nil
 }
@@ -372,14 +403,15 @@ func (c *Controller) apply(r *bgpv1alpha1.EgressExitRule, st *ruleState, wl work
 	}
 
 	blocks := exitBlocks(wl, shard)
-	fp := fingerprint(want, suspended, blocks)
+	bases := desiredBases(r)
+	fp := fingerprint(want, suspended, blocks, bases)
 	if st.programmed && st.fp == fp {
 		st.generation, st.graceUntil, st.refused = r.Generation, time.Time{}, ""
 		return outcome{selected: true, applied: true, reason: ReasonApplied, generation: r.Generation,
 			v4: st.v4, v6: st.v6, suspended: st.suspended}, false
 	}
 
-	if err := c.put(r, st, blocks, want, suspended, v4n, v6n); err != nil {
+	if err := c.put(r, st, blocks, want, suspended, bases, v4n, v6n); err != nil {
 		out.reason, out.message = classify(err), err.Error()
 		c.refusal(r, st, out.reason, err.Error())
 		// A refused write must not hold back what tightens the rule: the

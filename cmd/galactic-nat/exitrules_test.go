@@ -107,6 +107,27 @@ func TestRootStartsTheExitRuleLoop(t *testing.T) {
 	}
 }
 
+// An IPv6 exit prefix over an address of the node is refused the way an IPv4
+// one is, whether the address is the node's or the shard's own.
+func TestPutRefusesAnIPv6PrefixOverANodeOrShardAddress(t *testing.T) {
+	block := []natmap.ExitBlock{{
+		EncapSrc: netip.MustParseAddr("2001:db8:ff::1"), TenantArg: 7, Block: netip.MustParsePrefix("fd00:aa:1::/96"),
+	}}
+	tbl := &reservedExitTable{
+		ExitTables: &natmap.ExitTables{},
+		datapath:   fakeShard{},
+		localAddrs: func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("2001:db8:1::5")}, nil },
+	}
+	rule := exitrule.Rule{ID: 1, Blocks: block, Prefixes: []netip.Prefix{netip.MustParsePrefix("2001:db8:1::/64")}}
+	if err := tbl.Put(rule, 0); !errors.Is(err, natmap.ErrExitReserved) {
+		t.Fatalf("Put over a node IPv6 address = %v, want natmap.ErrExitReserved", err)
+	}
+	got := reservedAddrs(controller.EgressShardIdentity{ShardAddressIPv6: netip.MustParseAddr("2001:db8:2::9")}, true, nil)
+	if len(got) != 1 || got[0] != netip.MustParseAddr("2001:db8:2::9") {
+		t.Fatalf("reservedAddrs = %v, want the shard's IPv6 address", got)
+	}
+}
+
 // Put reads the node's addresses and the shard's identity before it writes: a
 // prefix over a node address is refused with the sentinel. A Put that skipped
 // that step would reach the nil tables and panic.

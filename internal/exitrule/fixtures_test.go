@@ -7,6 +7,7 @@ package exitrule
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"slices"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/crdnames"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natmap"
+	"go.datum.net/galactic/internal/plumbing/ebpf/natprog"
 )
 
 const (
@@ -110,6 +112,13 @@ func (f *fakeTable) Put(r Rule, drain time.Duration) error {
 	}
 	if f.refusePrefix.IsValid() && slices.Contains(r.Prefixes, f.refusePrefix) {
 		return natmap.ErrExitBudgetSum
+	}
+	// The real table refuses bases it cannot use before it writes anything.
+	if len(r.IPv6Bases) > 0 && !hasIPv6(r.Prefixes) {
+		return errors.New("IPv6 bases need at least one IPv6 exit prefix")
+	}
+	if len(r.IPv6Bases) > natprog.ExitMaxBases {
+		return errors.New("too many IPv6 bases")
 	}
 	for p := range f.prefixes {
 		fp := f.prefixes[p]
