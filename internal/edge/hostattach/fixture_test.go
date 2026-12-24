@@ -510,7 +510,8 @@ func waitLinkLive(t *testing.T, n testNS, name string) {
 				return nil
 			}
 			a := l.Attrs()
-			if a.RawFlags&unix.IFF_LOWER_UP != 0 && a.OperState != netlink.OperDown && a.OperState != netlink.OperLowerLayerDown {
+			settled := a.OperState != netlink.OperDown && a.OperState != netlink.OperLowerLayerDown
+			if a.RawFlags&unix.IFF_LOWER_UP != 0 && settled {
 				last = ""
 				return nil
 			}
