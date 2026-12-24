@@ -429,20 +429,16 @@ func startAdvertisementWatch(ctx context.Context, namespace string, onChange fun
 	return reader, nil
 }
 
-// watchTenantSrcLinks calls onChange when a host-side attachment interface
-// appears, disappears or changes its VRF master, until ctx ends. A failed or
-// ended subscription is retried after tenantSrcResubscribeDelay, and each
-// resubscription ends with one onChange, since a change in the gap went
-// unseen.
-func watchTenantSrcLinks(ctx context.Context, onChange func()) {
-	watchLinks(ctx, onChange, tenantSrcLinkSubscribe, tenantSrcResubscribeDelay)
-}
-
 // linkSubscribeFunc is the shape of netlink.LinkSubscribeWithOptions.
 type linkSubscribeFunc func(chan<- netlink.LinkUpdate, <-chan struct{}, netlink.LinkSubscribeOptions) error
 
-// watchLinks is watchTenantSrcLinks with its subscription and delay given, so a
-// goroutine never reads the package variables a test replaces while it runs.
+// watchLinks calls onChange when a host-side attachment interface appears,
+// disappears or changes its VRF master, until ctx ends. A failed or ended
+// subscription is retried after delay, and each resubscription ends with one
+// onChange, since a change in the gap went unseen. startTenantSrc hands it
+// tenantSrcLinkSubscribe and tenantSrcResubscribeDelay as they were then, so
+// the goroutine never reads the package variables a test replaces while it
+// runs.
 func watchLinks(ctx context.Context, onChange func(), subscribe linkSubscribeFunc, delay time.Duration) {
 	for {
 		if err := watchTenantSrcLinksOnce(ctx, onChange, subscribe); err != nil {
