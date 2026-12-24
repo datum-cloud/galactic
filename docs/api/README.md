@@ -15,7 +15,7 @@ The [FabricQuery reference](../fabric-api/api.md) is a maintained explanation
 of diagnostic requests and results. Its source is `internal/fabric/api/v1alpha1`;
 it is separate from these generated references.
 
-For operating procedures, begin at the [documentation index](../README.md).
+For operating procedures, begin at the [documentation index](../README.md). To run `EgressExitRule`, follow the [dedicated egress guide](../nat/dedicated-egress.md).
 An API field's presence does not imply that its controller is deployed or that
 its feature is enabled. Follow the corresponding component's deployment and
 rollout guide.
