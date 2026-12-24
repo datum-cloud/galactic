@@ -590,26 +590,32 @@ advertises it, so every flow of the workload goes to one shard.
   that moved off it stay where they are and return only when the hold ends. The
   shard publishes when it recovered: the latest of the transition times of its
   `Programmed` and `Ready` conditions and `status.activeSince`. The shard sets
-  `activeSince` when its process starts, and again when it gets the API server
-  back after a failed status write or a failed reachability check, so a host
-  that crashes, reboots or is cut off is held too. A cut-off shorter than the
-  check interval (10 seconds) that fails no write goes unseen. The hold is its
-  `status.drainHold`, or the reader's drain limit when it publishes none.
-  Compute nodes and the advertisement apply the same rule to the same status, so
-  replies keep arriving at the shard the workloads use, and a shard that flaps
-  inside the hold moves a workload once, since each recovery starts the hold
-  again. Shards that are recovering queue by recovery time, earliest first, then
-  by rank, so two shards that flap a minute apart move a workload twice and not
-  four times. A shard is still a candidate during the hold, so when the settled
-  ones are lost it takes the workload at once, and a shard that is no longer a
-  candidate is never held. The hold does not cover a shard that regains a rule's
-  entries or has the dedicated egress gate switched back on, which publish no
-  such time, or a next hop that flaps on one node, which is that node's own
-  view. The failback hold is the drain hold, so raising
+  `activeSince` when it comes up with nothing adopted from a previous process,
+  as after a host reboot, and when it gets the API server back after 30 seconds
+  or more of being unreachable, so a host that reboots or is cut off is held
+  too. A restart that adopts the datapath its predecessor programmed kept
+  serving, so it sets nothing and a rollout moves no workload. An answer from
+  the API server, even an error status, counts as reachable, and an outage
+  shorter than 30 seconds that fails no write goes unseen. A long API server
+  outage that leaves the data plane healthy still holds every shard on its
+  return, and the workloads queue on the shard whose check recovered first. The
+  hold is its `status.drainHold`, or the reader's drain limit when it publishes
+  none. Compute nodes and the advertisement apply the same rule to the same
+  status, so replies keep arriving at the shard the workloads use, and a shard
+  that flaps inside the hold moves a workload once, since each recovery starts
+  the hold again. Shards that are recovering queue by recovery time, earliest
+  first, then by rank, so two shards that flap a minute apart move a workload
+  twice and not four times. A shard is still a candidate during the hold, so
+  when the settled ones are lost it takes the workload at once, and a shard that
+  is no longer a candidate is never held. The hold does not cover a shard that
+  regains a rule's entries or has the dedicated egress gate switched back on,
+  which publish no such time, or a next hop that flaps on one node, which is
+  that node's own view. The failback hold is the drain hold, so raising
   `GALACTIC_NAT_EXIT_HOLD_DRAIN` for long planned drains also keeps recovered
-  shards idle for that long, and so does every restart of the shard. Install the
-  CRD before the new `galactic-nat`: an older CRD prunes `activeSince` and the
-  hold does not apply.
+  shards idle for that long. Roll out the CRD first, then `galactic-cni`, then
+  `galactic-nat`: an older CRD prunes `activeSince` and the hold does not apply,
+  and a new `galactic-nat` with an old `galactic-cni` leaves placement and the
+  advertisement disagreeing for the hold after each shard restart.
 - **A flow whose address is not advertised is dropped.** A flow that selects a
   dedicated address is dropped on a shard that is not advertising it, never
   sent from the shared address. The advertisement has to keep this.

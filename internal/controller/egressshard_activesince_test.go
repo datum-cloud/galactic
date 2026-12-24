@@ -7,6 +7,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -58,19 +59,18 @@ func TestEgressShardReconciler_ConflictDoesNotMoveActiveSince(t *testing.T) {
 }
 
 // A cut-off during which nothing writes is seen by the probe. When the API
-// server answers again the probe sends an event, and the next publish carries
-// the time it came back.
+// server answers again after the cut-off threshold, the probe sends an event,
+// and the next publish carries the time it came back.
 func TestEgressShardReconciler_ProbeMovesActiveSinceAfterACutOff(t *testing.T) {
 	scheme := nat66TestScheme(t)
 	started := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
-	back := started.Add(time.Hour)
 	shard := newEgressShard(testNAT66NodeA)
-	cutOff := false
 	c := newIndexedClientBuilder(scheme).WithObjects(shard).WithStatusSubresource(shard).Build()
+	var listErr error
 	reader := interceptor.NewClient(c, interceptor.Funcs{
 		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-			if cutOff {
-				return errors.New("connection refused")
+			if listErr != nil {
+				return listErr
 			}
 			return cl.List(ctx, list, opts...)
 		},
@@ -82,21 +82,55 @@ func TestEgressShardReconciler_ProbeMovesActiveSinceAfterACutOff(t *testing.T) {
 	now := started
 	r.Now = func() time.Time { return now }
 	ctx := context.Background()
+	refused := errors.New("connection refused")
+	tooMany := apierrors.NewTooManyRequests("slow down", 1)
+	unavailable := apierrors.NewServiceUnavailable("restarting")
 
 	if _, err := reconcileShard(t, r, c); err != nil {
 		t.Fatalf("first pass: %v", err)
 	}
-	down := r.probeStep(ctx, false)
-	cutOff = true
-	if down = r.probeStep(ctx, down); !down {
+	var downSince time.Time
+
+	// A blip shorter than the threshold moves nothing.
+	listErr = refused
+	downSince = r.probeStep(ctx, downSince)
+	if downSince.IsZero() {
 		t.Fatal("probe reported the API server reachable during a cut-off")
 	}
-	if len(r.gapEvents) != 0 {
-		t.Fatal("probe sent an event while the API server was unreachable")
+	now = now.Add(defaultCutOffAfter - time.Second)
+	listErr = nil
+	if downSince = r.probeStep(ctx, downSince); !downSince.IsZero() || len(r.gapEvents) != 0 {
+		t.Fatalf("a blip shorter than %s started a gap (downSince %v, events %d)",
+			defaultCutOffAfter, downSince, len(r.gapEvents))
 	}
-	cutOff = false
+
+	// An answer from the server, even an error status, is not a cut-off.
+	for _, answer := range []error{tooMany, unavailable} {
+		listErr = refused
+		downSince = r.probeStep(ctx, downSince)
+		now = now.Add(2 * defaultCutOffAfter)
+		listErr = answer
+		if downSince = r.probeStep(ctx, downSince); !downSince.IsZero() || len(r.gapEvents) != 1 {
+			t.Fatalf("answer %v: downSince %v, events %d, want a gap from the long outage", answer, downSince, len(r.gapEvents))
+		}
+		<-r.gapEvents
+		listErr = answer
+		if downSince = r.probeStep(ctx, downSince); !downSince.IsZero() || len(r.gapEvents) != 0 {
+			t.Fatalf("answer %v while up: downSince %v, events %d, want none", answer, downSince, len(r.gapEvents))
+		}
+	}
+
+	// A cut-off that lasts the threshold starts a gap when it ends.
+	listErr = refused
+	downSince = r.probeStep(ctx, downSince)
+	now = now.Add(defaultCutOffAfter)
+	if downSince = r.probeStep(ctx, downSince); downSince.IsZero() || len(r.gapEvents) != 0 {
+		t.Fatal("probe sent an event or reported recovery while the API server was unreachable")
+	}
+	back := now.Add(time.Second)
 	now = back
-	if down = r.probeStep(ctx, down); down {
+	listErr = nil
+	if downSince = r.probeStep(ctx, downSince); !downSince.IsZero() {
 		t.Fatal("probe reported the API server unreachable after it answered")
 	}
 	if len(r.gapEvents) != 1 {
@@ -108,6 +142,41 @@ func TestEgressShardReconciler_ProbeMovesActiveSinceAfterACutOff(t *testing.T) {
 	}
 	if !got.Status.ActiveSince.Time.Equal(back) {
 		t.Fatalf("ActiveSince = %v, want the time the API server came back, %v", got.Status.ActiveSince, back)
+	}
+}
+
+// A restart that adopts the datapath its predecessor programmed kept serving,
+// so it publishes no start time and a rollout moves no workload. A start that
+// finds nothing adopted, as after a reboot, publishes its start.
+func TestEgressShardReconciler_OnlyAColdStartPublishesActiveSince(t *testing.T) {
+	started := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	identity := EgressShardIdentity{
+		ShardSID:         netip.MustParseAddr(testNAT66ShardSIDVal),
+		ShardAddressIPv6: netip.MustParseAddr(testNAT66ShardAddr),
+	}
+	for name, tc := range map[string]struct {
+		adopted bool
+		want    time.Time
+	}{
+		"adopted datapath": {adopted: true},
+		"cold datapath":    {want: started},
+	} {
+		datapath := &fakeEgressDatapath{attached: true}
+		if tc.adopted {
+			if err := datapath.Program(identity); err != nil {
+				t.Fatalf("%s: program: %v", name, err)
+			}
+		}
+		r := &EgressShardReconciler{Datapath: datapath, Now: func() time.Time { return started }}
+		r.markColdStart()
+		if !r.startedAt.Equal(tc.want) {
+			t.Errorf("%s: startedAt = %v, want %v", name, r.startedAt, tc.want)
+		}
+		shard := newEgressShard(testNAT66NodeA)
+		r.setActiveSince(shard, false)
+		if got := shard.Status.ActiveSince != nil; got != !tc.want.IsZero() {
+			t.Errorf("%s: ActiveSince published = %v, want %v", name, got, !tc.want.IsZero())
+		}
 	}
 }
 

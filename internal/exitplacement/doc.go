@@ -134,10 +134,10 @@
 //     workload that moved off it stays put until the hold ends and then
 //     returns. The time is published, the latest of the Programmed and Ready
 //     condition transition times and status.activeSince, which the shard sets
-//     when its process starts and when it gets the API server back after a
-//     failed write or reachability check (PublishedSince,
-//     Shard.CandidateSince), and the hold is the shard's status.drainHold or
-//     the reader's drain limit, so
+//     when it comes up with nothing adopted from a previous process and when it
+//     gets the API server back after 30 seconds or more of being unreachable
+//     (PublishedSince, Shard.CandidateSince), and the hold is the shard's
+//     status.drainHold or the reader's drain limit, so
 //     a node and the advertisement order the same shards the same way. A shard
 //     that flaps inside the hold moves a workload once, since each recovery
 //     starts the hold again. The shard stays a candidate, so it takes the

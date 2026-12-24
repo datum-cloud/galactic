@@ -156,9 +156,16 @@ type EgressShardReconciler struct {
 	// Now returns the current time. Nil means time.Now; tests set it.
 	Now func() time.Time
 
-	// startedAt is when this process started, published as status.activeSince
-	// so a restarted shard is held. Zero until SetupWithManager sets it.
+	// startedAt is when this process started cold, published as
+	// status.activeSince so a rebooted shard is held. It stays zero when the
+	// process adopted a datapath its predecessor programmed, which kept serving
+	// through the restart, so a rollout moves no workload.
 	startedAt time.Time
+
+	// CutOffAfter is how long the API server must stay unreachable before its
+	// return counts as a gap. Zero uses defaultCutOffAfter. A shorter outage
+	// is a blip that moves no workload.
+	CutOffAfter time.Duration
 
 	// Reader reads from the API server directly, not from the cache, so the
 	// reachability probe sees a cut-off the cached client hides. Nil disables
@@ -530,38 +537,56 @@ func (r *EgressShardReconciler) publish(ctx context.Context, shard *bgpv1alpha1.
 // state a watch reports.
 const defaultProbeInterval = 10 * time.Second
 
+// defaultCutOffAfter is how long the API server must stay unreachable before
+// its return counts as a gap. A shorter outage is a blip: the data plane
+// kept serving and nodes failed nothing over.
+const defaultCutOffAfter = 30 * time.Second
+
 // probeTimeout bounds one probe request.
 const probeTimeout = 5 * time.Second
 
 // isConnectivityError reports whether err means the API server could not be
-// reached, as opposed to an answer from it (a conflict, a forbidden, a not
-// found). Only the first means the shard may have been cut off.
+// reached, as opposed to an answer from it (a conflict, a forbidden, a
+// throttle, a server error). Only the first means the shard may have been
+// cut off.
 func isConnectivityError(err error) bool {
 	var status apierrors.APIStatus
 	return err != nil && !errors.As(err, &status)
 }
 
-// probeStep checks the API server once. down is whether the previous step
-// found it unreachable. A failed check returns true. A good check after a
-// failed one starts a new gap and sends an event so the shard republishes.
-func (r *EgressShardReconciler) probeStep(ctx context.Context, down bool) bool {
+// probeStep checks the API server once. downSince is when the previous steps
+// first found it unreachable, zero while it was reachable. It returns the
+// new downSince. An answer from the server, even an error status, means it is
+// reachable. A return after at least CutOffAfter of unreachability starts a
+// new gap and sends an event so the shard republishes.
+func (r *EgressShardReconciler) probeStep(ctx context.Context, downSince time.Time) time.Time {
 	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	list := &bgpv1alpha1.EgressShardList{}
-	if err := r.Reader.List(pctx, list, client.Limit(1)); err != nil {
-		if !down {
-			log.FromContext(ctx).Error(err, "egress shard lost the API server", "nodeName", r.NodeName)
+	err := r.Reader.List(pctx, list, client.Limit(1))
+	now := r.now()
+	if isConnectivityError(err) {
+		if downSince.IsZero() {
+			log.FromContext(ctx).Error(err, "egress shard cannot reach the API server", "nodeName", r.NodeName)
+			return now
 		}
-		return true
+		return downSince
 	}
-	if down {
+	if downSince.IsZero() {
+		return time.Time{}
+	}
+	after := r.CutOffAfter
+	if after <= 0 {
+		after = defaultCutOffAfter
+	}
+	if now.Sub(downSince) >= after {
 		r.gapSeq.Add(1)
 		select {
 		case r.gapEvents <- event.GenericEvent{Object: &bgpv1alpha1.EgressShard{}}:
 		default:
 		}
 	}
-	return false
+	return time.Time{}
 }
 
 // watchReachability runs probeStep every ProbeInterval until ctx ends.
@@ -572,15 +597,32 @@ func (r *EgressShardReconciler) watchReachability(ctx context.Context) error {
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	down := false
+	var downSince time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			down = r.probeStep(ctx, down)
+			downSince = r.probeStep(ctx, downSince)
 		}
 	}
+}
+
+// markColdStart records the process start as the time to publish, unless the
+// datapath already holds an identity its predecessor programmed. Its maps are
+// pinned, so that datapath kept translating through the restart and nothing
+// moved off the shard: a rollout is not a recovery. A reboot clears the pins,
+// so the shard comes up with nothing adopted and is held.
+func (r *EgressShardReconciler) markColdStart() {
+	if !r.startedAt.IsZero() {
+		return
+	}
+	if r.Datapath != nil {
+		if _, adopted := r.Datapath.Programmed(); adopted {
+			return
+		}
+	}
+	r.startedAt = r.now()
 }
 
 func (r *EgressShardReconciler) now() time.Time {
@@ -827,9 +869,7 @@ func (r *EgressShardReconciler) readyCondition() metav1.Condition {
 // EgressShard exists, no event ever arrives to clear it, and the node would go
 // on translating for a shard that no longer exists.
 func (r *EgressShardReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if r.startedAt.IsZero() {
-		r.startedAt = r.now()
-	}
+	r.markColdStart()
 	r.gapEvents = make(chan event.GenericEvent, 1)
 	if r.Reader != nil {
 		if err := mgr.Add(manager.RunnableFunc(r.watchReachability)); err != nil {

@@ -458,14 +458,16 @@ type EgressShardStatus struct {
 	// +optional
 	TranslatesWellKnownPrefix bool `json:"translatesWellKnownPrefix,omitempty"`
 
-	// ActiveSince is when the shard's process last started, or last got the
-	// API server back after a status write failed to reach it or a
-	// reachability check failed. It moves forward on each, so a host that
-	// crashes, reboots or is cut off and comes back is held before workloads
-	// return to it, even though its Ready and Programmed conditions never
-	// changed. Readers take the later of this and those condition times.
-	// Absent on a shard that has not published it, which readers treat as no
-	// restart. An older CRD prunes it, and the hold then does not apply.
+	// ActiveSince is when the shard last came up with nothing adopted from a
+	// previous process, as after a host reboot, or last got the API server back
+	// after it was unreachable for 30 seconds or more. A restart that keeps the
+	// datapath moves it not at all, since nothing moved off the shard. It moves
+	// forward on each, so a host that reboots or is cut off and comes back is
+	// held before workloads return to it, even though its Ready and Programmed
+	// conditions never changed. Readers take the later of this and those
+	// condition times. Absent on a shard that has not published it, which
+	// readers treat as no restart. An older CRD prunes it, and the hold then
+	// does not apply.
 	// +optional
 	ActiveSince *metav1.Time `json:"activeSince,omitempty"`
 
