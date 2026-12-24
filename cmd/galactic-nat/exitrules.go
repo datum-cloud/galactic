@@ -89,6 +89,7 @@ func (t *reservedExitTable) Put(rule exitrule.Rule, drain time.Duration) error {
 	}
 	return t.ExitTables.Put(natmap.ExitRule{
 		ID: rule.ID, Blocks: rule.Blocks, Prefixes: rule.Prefixes, Suspended: rule.Suspended,
+		IPv6Bases: rule.IPv6Bases,
 	}, drain)
 }
 
@@ -140,6 +141,7 @@ func newExitTables(objs *natprog.NatObjects, cfg *config.NATConfig) *natmap.Exit
 		Block:       natmap.KernelTable{Map: objs.NatExitBlock},
 		Addr:        natmap.KernelTable{Map: objs.NatExitAddr},
 		Rules:       natmap.KernelTable{Map: objs.NatExitRule},
+		Bases:       natmap.KernelTable{Map: objs.NatExitBases},
 		Conns:       natmap.KernelTable{Map: objs.NatExitConnTable},
 		Sessions:    natmap.KernelTable{Map: objs.NatExitSessions},
 		Refused:     natmap.KernelTable{Map: objs.NatExitRefused},
