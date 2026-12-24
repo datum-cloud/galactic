@@ -1,6 +1,6 @@
 # Egress translation configuration
 
-`galactic-nat` provides sharded stateful NAT66 and NAT64. Use [deployment](deployment.md) for installation and verification, [active/active egress](active-active.md) for hashed shard selection, and [the rollout checklist](active-active-rollout.md) for qualification and rollback.
+`galactic-nat` provides sharded stateful NAT66 and NAT64. Use [deployment](deployment.md) for installation and verification, [active/active egress](active-active.md) for hashed shard selection, and [the rollout checklist](active-active-rollout.md) for qualification and rollback. [Dedicated egress addresses](dedicated-egress.md) is the operator guide for per-workload exit addresses.
 
 ## `galactic-nat` configuration (`internal/config/nat.go`)
 
