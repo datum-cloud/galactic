@@ -34,7 +34,7 @@ func attachmentNamed(name, vpcName, vpcID, attID string) *cloudv1alpha1.VPCAttac
 	return &cloudv1alpha1.VPCAttachment{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "p"},
 		Spec:       cloudv1alpha1.VPCAttachmentSpec{VPC: cloudv1alpha1.VPCRef{Name: vpcName}},
-		Status:     cloudv1alpha1.VPCAttachmentStatus{VPC: vpcID, VPCAttachment: attID},
+		Status:     cloudv1alpha1.VPCAttachmentStatus{VPC: vpcID, VPCAttachment: attID, Node: tsNode},
 	}
 }
 
@@ -52,7 +52,7 @@ func TestRuleHolderFollowsRulesAndAttachments(t *testing.T) {
 	).Build()
 
 	h := newRuleHolder()
-	set, err := heldAttachments(ctx, c)
+	set, err := heldAttachments(ctx, c, tsNode)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func TestRuleHolderFollowsRulesAndAttachments(t *testing.T) {
 	if err := c.Create(ctx, exitRuleFor("r4", "vpc-c", "nic-3")); err != nil {
 		t.Fatal(err)
 	}
-	set, err = heldAttachments(ctx, c)
+	set, err = heldAttachments(ctx, c, tsNode)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func TestRuleHolderFollowsRulesAndAttachments(t *testing.T) {
 	if err := c.Delete(ctx, exitRuleFor("r1", "vpc-a", "nic-1")); err != nil {
 		t.Fatal(err)
 	}
-	set, err = heldAttachments(ctx, c)
+	set, err = heldAttachments(ctx, c, tsNode)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,45 +146,77 @@ func TestRuleHolderReportsSyncedAndCallsOnChange(t *testing.T) {
 	<-done
 }
 
-// Deleting the holder's attachment leaves its VPC held while the rule exists,
-// so the other attachments of the VPC stay checked in enforce mode; the holder
-// itself no longer holds anything. With no attachment of the VPC left there is
-// nothing to protect.
-func TestRuleHolderKeepsTheVPCWhenTheHoldersAttachmentIsGone(t *testing.T) {
+// A rule holds its VPC on the node its holder is placed on, and nowhere else:
+// the exit entries match traffic leaving the holder's node, so the VPC's
+// attachments on other nodes keep the global mode. The holder itself holds the
+// rule; its peers on the node are held through the VPC.
+func TestRuleHoldsTheVPCOnlyOnTheHoldersNode(t *testing.T) {
 	ctx := context.Background()
 	holder := attachmentNamed("nic-1", "vpc-a", "vpcid1", "att1")
 	peer := attachmentNamed("nic-4", "vpc-a", "vpcid1", "att4")
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(peer, exitRuleFor("r1", "vpc-a", "nic-1")).Build()
-	set, err := heldAttachments(ctx, c)
+	rule := exitRuleFor("r1", "vpc-a", "nic-1")
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(holder, peer, rule).Build()
+
+	set, err := heldAttachments(ctx, c, tsNode)
 	if err != nil {
 		t.Fatal(err)
 	}
 	h := newRuleHolder()
 	h.replace(set)
-	if !h.HoldsRuleVPC("vpcid1") {
-		t.Errorf("held = %v, want the VPC held through the peer", set)
-	}
-	if h.HoldsRule("vpcid1", "att1") || h.HoldsRule("vpcid1", "att4") {
-		t.Errorf("held = %v, want no attachment held while the holder is gone", set)
-	}
-
-	// With the holder there, it is held too, and so is its VPC.
-	c = fake.NewClientBuilder().WithScheme(scheme).WithObjects(holder, peer, exitRuleFor("r1", "vpc-a", "nic-1")).Build()
-	if set, err = heldAttachments(ctx, c); err != nil {
-		t.Fatal(err)
-	}
-	h.replace(set)
 	if !h.HoldsRule("vpcid1", "att1") || h.HoldsRule("vpcid1", "att4") || !h.HoldsRuleVPC("vpcid1") {
-		t.Errorf("held = %v", set)
+		t.Errorf("on the holder's node: held = %v", set)
 	}
 	if h.HoldsRuleVPC("vpcid2") {
 		t.Error("a VPC no rule names is held")
 	}
 
-	// No attachment of the VPC left: nothing is held.
-	c = fake.NewClientBuilder().WithScheme(scheme).WithObjects(exitRuleFor("r1", "vpc-a", "nic-1")).Build()
-	if set, err = heldAttachments(ctx, c); err != nil || len(set) != 0 {
-		t.Errorf("held = %v err = %v, want nothing", set, err)
+	// Node B has attachments of the VPC but not the holder: nothing is held,
+	// and no hold starts there.
+	other := newRuleHolder()
+	if set, err = heldAttachments(ctx, c, "node-b"); err != nil || len(set) != 0 {
+		t.Fatalf("on another node: held = %v err = %v, want nothing", set, err)
+	}
+	other.replace(set)
+	if other.HoldsRuleVPC("vpcid1") || len(other.releasing) != 0 {
+		t.Errorf("a node without the holder holds the VPC: %v", other.releasing)
+	}
+
+	// A holder with no node yet holds nothing anywhere.
+	holder.Status.Node = ""
+	if err := c.Update(ctx, holder); err != nil {
+		t.Fatal(err)
+	}
+	if set, err = heldAttachments(ctx, c, tsNode); err != nil || len(set) != 0 {
+		t.Errorf("holder without a node: held = %v err = %v, want nothing", set, err)
+	}
+}
+
+// When the holder's attachment goes the rule holds nothing on the node, and the
+// VPC stays held by the release hold, which is what keeps its neighbours
+// enforced while the shard keeps the entries.
+func TestRuleHolderKeepsTheVPCWhenTheHoldersAttachmentIsGone(t *testing.T) {
+	ctx := context.Background()
+	holder := attachmentNamed("nic-1", "vpc-a", "vpcid1", "att1")
+	peer := attachmentNamed("nic-4", "vpc-a", "vpcid1", "att4")
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(holder, peer, exitRuleFor("r1", "vpc-a", "nic-1")).Build()
+	h := newRuleHolder()
+	set, err := heldAttachments(ctx, c, tsNode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.replace(set)
+	if err := c.Delete(ctx, holder); err != nil {
+		t.Fatal(err)
+	}
+	if set, err = heldAttachments(ctx, c, tsNode); err != nil {
+		t.Fatal(err)
+	}
+	h.replace(set)
+	if h.HoldsRule("vpcid1", "att1") || h.HoldsRule("vpcid1", "att4") {
+		t.Errorf("held = %v, want no attachment held while the holder is gone", set)
+	}
+	if !h.HoldsRuleVPC("vpcid1") {
+		t.Error("the VPC was released the moment its holder went")
 	}
 }
 
@@ -250,7 +282,7 @@ func TestFollowRulesCallsOnChangeAndWatchesTheInformers(t *testing.T) {
 	).Build()
 	sc := &stubCache{reader: reader}
 	changes := make(chan struct{}, 8)
-	holder, err := followRules(ctx, sc, func() { changes <- struct{}{} })
+	holder, err := followRules(ctx, sc, tsNode, func() { changes <- struct{}{} })
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -45,6 +45,31 @@ type ruleHolder struct {
 	releasing map[string]time.Time
 	hold      time.Duration
 	now       func() time.Time
+	// rearm tells follow that a hold was added outside its own read.
+	rearm chan struct{}
+}
+
+// SeedHold starts a release hold for each VPC no rule names now, for the full
+// hold from this moment. galactic-cni calls it on its first pass with the VPCs
+// whose rows it finds enforced: a rule may have gone while it was down, and the
+// shard may still hold the entries. A restart therefore at most doubles the
+// time a VPC stays enforced after its last rule. A hold already running keeps
+// its own end.
+func (h *ruleHolder) SeedHold(vpcs []string) {
+	h.mu.Lock()
+	for _, vpc := range vpcs {
+		if _, named := h.held[ruleAttachmentKey{vpc: vpc}]; named {
+			continue
+		}
+		if _, running := h.releasing[vpc]; !running {
+			h.releasing[vpc] = h.now().Add(h.hold)
+		}
+	}
+	h.mu.Unlock()
+	select {
+	case h.rearm <- struct{}{}:
+	default:
+	}
 }
 
 // ruleReleaseHold is how long a VPC stays in enforce mode after the last rule
@@ -62,7 +87,7 @@ func (h *ruleHolder) Synced() bool { return h.synced.Load() }
 func newRuleHolder() *ruleHolder {
 	return &ruleHolder{
 		held: map[ruleAttachmentKey]struct{}{}, releasing: map[string]time.Time{},
-		hold: ruleReleaseHold, now: time.Now,
+		hold: ruleReleaseHold, now: time.Now, rearm: make(chan struct{}, 1),
 	}
 }
 
@@ -150,7 +175,12 @@ func (h *ruleHolder) expire() bool {
 // VPC stay checked in enforce mode while the rule is there, since the shard
 // keeps the rule's entries for a grace period when the holder goes. An
 // attachment that belongs to another VPC than the rule names holds nothing.
-func heldAttachments(ctx context.Context, r client.Reader) (map[ruleAttachmentKey]struct{}, error) {
+//
+// Only a holder placed on node holds anything here: the exit entries match
+// traffic that leaves the holder's node, so the VPC's attachments on other nodes
+// are not made stricter by the rule, and keep the audit-first rollout. A holder
+// that has no node yet holds nothing until it has one.
+func heldAttachments(ctx context.Context, r client.Reader, node string) (map[ruleAttachmentKey]struct{}, error) {
 	var rules bgpv1alpha1.EgressExitRuleList
 	if err := r.List(ctx, &rules); err != nil {
 		return nil, fmt.Errorf("list EgressExitRules: %w", err)
@@ -164,11 +194,12 @@ func heldAttachments(ctx context.Context, r client.Reader) (map[ruleAttachmentKe
 		}
 		for i := range atts.Items {
 			att := &atts.Items[i]
-			if att.Spec.VPC.Name != ref.VPCRef || att.Status.VPC == "" {
+			if att.Name != ref.VPCAttachmentRef || att.Spec.VPC.Name != ref.VPCRef ||
+				att.Status.VPC == "" || att.Status.Node != node {
 				continue
 			}
 			out[ruleAttachmentKey{vpc: att.Status.VPC}] = struct{}{}
-			if att.Name == ref.VPCAttachmentRef && att.Status.VPCAttachment != "" {
+			if att.Status.VPCAttachment != "" {
 				out[ruleAttachmentKey{att.Status.VPC, att.Status.VPCAttachment}] = struct{}{}
 			}
 		}
@@ -201,6 +232,9 @@ func (h *ruleHolder) follow(ctx context.Context, refresh <-chan struct{},
 		select {
 		case <-ctx.Done():
 			return
+		case <-h.rearm:
+			arm()
+			continue
 		case <-timer.C:
 			if h.expire() {
 				onChange()
@@ -227,7 +261,7 @@ func (h *ruleHolder) follow(ctx context.Context, refresh <-chan struct{},
 // onChange runs when the set of attachments that hold a rule changes, and once
 // the first read of the rules is in. The holder reports Synced false until then,
 // and the check holds its passes.
-func newTenantRuleHolder(ctx context.Context, onChange func()) (tenantsrc.RuleHolder, error) {
+func newTenantRuleHolder(ctx context.Context, node string, onChange func()) (tenantsrc.RuleHolder, error) {
 	restConfig, err := newRestConfigFn()
 	if err != nil {
 		return nil, fmt.Errorf("load in-cluster config: %w", err)
@@ -236,7 +270,7 @@ func newTenantRuleHolder(ctx context.Context, onChange func()) (tenantsrc.RuleHo
 	if err != nil {
 		return nil, fmt.Errorf("create exit rule cache: %w", err)
 	}
-	return followRules(ctx, c, onChange)
+	return followRules(ctx, c, node, onChange)
 }
 
 // newRuleCacheFn is an override point so tests can feed the holder without a
@@ -244,7 +278,7 @@ func newTenantRuleHolder(ctx context.Context, onChange func()) (tenantsrc.RuleHo
 var newRuleCacheFn = cache.New
 
 // followRules feeds a holder from the cache c, which it starts, and returns it.
-func followRules(ctx context.Context, c cache.Cache, onChange func()) (*ruleHolder, error) {
+func followRules(ctx context.Context, c cache.Cache, node string, onChange func()) (*ruleHolder, error) {
 	holder := newRuleHolder()
 	refresh := make(chan struct{}, 1)
 	poke := func(any) {
@@ -275,7 +309,7 @@ func followRules(ctx context.Context, c cache.Cache, onChange func()) (*ruleHold
 		}
 		poke(nil)
 		holder.follow(ctx, refresh, func() (map[ruleAttachmentKey]struct{}, error) {
-			return heldAttachments(ctx, c)
+			return heldAttachments(ctx, c, node)
 		}, onChange)
 	}()
 	return holder, nil

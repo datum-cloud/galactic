@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -87,7 +88,7 @@ func cond(t string, s metav1.ConditionStatus, reason, msg string) metav1.Conditi
 // which it derives the workload's private blocks, its VPC argument and its
 // source SID.
 func resolve(
-	ctx context.Context, c client.Reader, rule *bgpv1alpha1.EgressExitRule, advNamespace string, peers peerLister,
+	ctx context.Context, c client.Reader, rule *bgpv1alpha1.EgressExitRule, advNamespace string, peers *peerChecker,
 ) (resolution, error) {
 	ref := rule.Spec.WorkloadRef
 	var r resolution
@@ -208,14 +209,14 @@ func resolve(
 	}
 	// The peers are checked first and on their own, so a recreated holder
 	// advertisement with no annotation yet never graces an unenforced neighbour.
-	unchecked, err := uncheckedPeers(ctx, peers, r.peer)
+	verdict, err := uncheckedPeers(ctx, peers, r.peer)
 	if err != nil {
 		return r, err
 	}
 	eligible := adv.Annotations[crdnames.AnnotationSourceCheckEligible]
 	switch {
-	case unchecked != "":
-		notEnforced(unchecked, false)
+	case verdict.bad != "":
+		notEnforced(verdict.bad, false)
 	case eligible == crdnames.AnnotationSourceCheckIneligibleValue:
 		why := adv.Annotations[crdnames.AnnotationSourceCheckReason]
 		if why == "" {
@@ -226,6 +227,10 @@ func resolve(
 		notEnforced("the attachment has not been examined by the source check yet", true)
 	case !isEnforced(&adv):
 		notEnforced("the source check is not enforced for the attachment yet", false)
+	case verdict.fresh != "":
+		// A new neighbour that galactic-cni has not marked yet: the rule's
+		// entries stay for peerGrace, and a rule not programmed yet waits.
+		notEnforced(verdict.fresh, true)
 	default:
 		r.conds = append(r.conds, cond(bgpv1alpha1.EgressExitRuleConditionSourceCheckEnforced,
 			metav1.ConditionTrue, "Enforced",
@@ -250,7 +255,8 @@ type peerRef struct {
 }
 
 // uncheckedPeers names the other attachments of the VPC on the node whose
-// advertisement does not read enforced, and returns "" when there are none. A
+// advertisement does not read enforced, as a verdict with an empty message for
+// a kind it did not find. A
 // rule's exit block is keyed by the node and the VPC, not by the attachment, so
 // a workload that is not checked could send from the block of the rule's.
 //
@@ -259,35 +265,87 @@ type peerRef struct {
 // An attachment with none, as one still pending or placed on another node, is
 // not on this node and does not affect the rule; it is judged the pass after
 // its advertisement appears.
-func uncheckedPeers(ctx context.Context, peers peerLister, ref peerRef) (string, error) {
-	list, err := peers(ctx, ref.router, ref.vrf)
+//
+// A peer whose advertisement carries no source-check mark at all is new: galactic-cni
+// writes the advertisement before it examines the attachment, and a scale-up or
+// rolling update puts one there next to a working rule. It is given peerGrace
+// from the first pass that saw it unmarked, counted per advertisement, and is
+// refused once that has passed. A peer with any mark that is not enforced, an
+// explicit "not eligible" included, is refused at once.
+func uncheckedPeers(ctx context.Context, pc *peerChecker, ref peerRef) (peerVerdict, error) {
+	var v peerVerdict
+	list, err := pc.list(ctx, ref.router, ref.vrf)
 	if err != nil {
-		return "", err
+		return v, err
 	}
 	prefix := crdnames.VPCSegment(ref.vpc) + "-"
-	var bad []string
+	var bad, fresh []string
 	for i := range list {
 		a := &list[i]
 		if a.Name == ref.self || !strings.HasPrefix(a.Name, prefix) || a.Labels[crdnames.LabelEdgeRoute] != "" {
 			continue
 		}
-		if !isEnforced(a) {
-			bad = append(bad, a.Name)
+		if isEnforced(a) {
+			delete(pc.unmarked, a.Name)
+			continue
 		}
+		if a.Annotations[crdnames.AnnotationSourceCheckEligible] != "" {
+			delete(pc.unmarked, a.Name)
+			bad = append(bad, a.Name)
+			continue
+		}
+		first, seen := pc.unmarked[a.Name]
+		if !seen {
+			first = pc.now
+			pc.unmarked[a.Name] = first
+		}
+		if pc.now.Before(first.Add(peerGrace)) {
+			fresh = append(fresh, a.Name)
+			continue
+		}
+		bad = append(bad, a.Name)
 	}
-	if len(bad) == 0 {
-		return "", nil
+	const shared = "the rule's exit block is shared by every attachment of the VPC on the node"
+	if len(bad) > 0 {
+		v.bad = fmt.Sprintf("%d other attachments of the VPC on this node are not source checked in enforce mode "+
+			"(%s); %s", len(bad), nameList(bad), shared)
 	}
-	slices.Sort(bad)
-	shown := bad
+	if len(fresh) > 0 {
+		v.fresh = fmt.Sprintf("%d other attachments of the VPC on this node are not examined by the source check "+
+			"yet (%s); %s", len(fresh), nameList(fresh), shared)
+	}
+	return v, nil
+}
+
+// peerVerdict is what the peer check found: bad names peers to refuse for at
+// once, fresh peers still inside their grace.
+type peerVerdict struct{ bad, fresh string }
+
+// nameList lists up to three names, sorted, and counts the rest.
+func nameList(names []string) string {
+	slices.Sort(names)
+	shown := names
 	if len(shown) > 3 {
 		shown = shown[:3]
 	}
 	more := ""
-	if len(bad) > len(shown) {
-		more = fmt.Sprintf(" and %d more", len(bad)-len(shown))
+	if len(names) > len(shown) {
+		more = fmt.Sprintf(" and %d more", len(names)-len(shown))
 	}
-	return fmt.Sprintf("%d other attachments of the VPC on this node are not source checked in enforce mode (%s%s); "+
-		"the rule's exit block is shared by every attachment of the VPC on the node", len(bad),
-		strings.Join(shown, ", "), more), nil
+	return strings.Join(shown, ", ") + more
+}
+
+// peerGrace is how long a peer whose advertisement has no source-check mark yet
+// may stay that way before it refuses the rule: galactic-cni marks an
+// advertisement within a pass of writing it, so this is a margin for a busy
+// node, well inside the rebind grace.
+const peerGrace = 30 * time.Second
+
+// peerChecker is what a pass uses to judge peers: the lister, when the pass
+// runs, and the controller's record of when each advertisement was first seen
+// without a mark.
+type peerChecker struct {
+	list     peerLister
+	unmarked map[string]time.Time
+	now      time.Time
 }

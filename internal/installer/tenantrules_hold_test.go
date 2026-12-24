@@ -32,7 +32,7 @@ func TestRuleDeletedWhileTheShardIsDownKeepsNeighboursEnforcedUntilTheHoldEnds(t
 	h.now = func() time.Time { return now }
 	update := func() {
 		t.Helper()
-		set, err := heldAttachments(ctx, c)
+		set, err := heldAttachments(ctx, c, tsNode)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -93,7 +93,7 @@ func TestRulePointedAtAnotherVPCHoldsTheFirstOne(t *testing.T) {
 		rule,
 	).Build()
 	h := newRuleHolder()
-	set, err := heldAttachments(ctx, c)
+	set, err := heldAttachments(ctx, c, tsNode)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestRulePointedAtAnotherVPCHoldsTheFirstOne(t *testing.T) {
 	if err := c.Update(ctx, rule); err != nil {
 		t.Fatal(err)
 	}
-	if set, err = heldAttachments(ctx, c); err != nil {
+	if set, err = heldAttachments(ctx, c, tsNode); err != nil {
 		t.Fatal(err)
 	}
 	h.replace(set)

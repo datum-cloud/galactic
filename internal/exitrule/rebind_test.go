@@ -31,6 +31,9 @@ func (e *env) setEligible(name, value string) {
 	if value == "" {
 		delete(adv.Annotations, crdnames.AnnotationSourceCheckEligible)
 	} else {
+		if adv.Annotations == nil {
+			adv.Annotations = map[string]string{}
+		}
 		adv.Annotations[crdnames.AnnotationSourceCheckEligible] = value
 	}
 	if err := e.c.Update(context.Background(), &adv); err != nil {

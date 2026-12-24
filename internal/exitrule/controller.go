@@ -154,6 +154,9 @@ type Controller struct {
 	drains  []drainDeadline
 	adopted bool
 	synced  bool
+	// unmarked is when each peer advertisement was first seen without a
+	// source-check mark, which bounds the grace a new neighbour gets.
+	unmarked map[string]time.Time
 
 	kickCh chan struct{}
 }
@@ -168,7 +171,8 @@ func New(opt Options) *Controller {
 	}
 	return &Controller{
 		opt: opt, states: map[types.NamespacedName]*ruleState{}, ids: map[uint32]bool{},
-		kickCh: make(chan struct{}, 1),
+		unmarked: map[string]time.Time{},
+		kickCh:   make(chan struct{}, 1),
 	}
 }
 
@@ -513,7 +517,7 @@ func (c *Controller) Sync(ctx context.Context) (Result, error) {
 	// it free in the same pass. Among the Puts, those that only release
 	// addresses go first.
 	var puts []*pending
-	peers := c.peerLister(shard.Namespace)
+	peers := &peerChecker{list: c.peerLister(shard.Namespace), unmarked: c.unmarked, now: now}
 	for _, r := range rules {
 		key := keyOf(r)
 		out, p, retry := c.process(ctx, r, shard, conflicts[key], now, peers)
@@ -589,6 +593,16 @@ func (c *Controller) peerLister(namespace string) peerLister {
 				return nil, fmt.Errorf("list BGPAdvertisements: %w", err)
 			}
 			index = map[vrfKey][]bgpv1alpha1.BGPAdvertisement{}
+			// An advertisement that is gone no longer needs its grace kept.
+			present := make(map[string]struct{}, len(list.Items))
+			for _, a := range list.Items {
+				present[a.Name] = struct{}{}
+			}
+			for name := range c.unmarked {
+				if _, ok := present[name]; !ok {
+					delete(c.unmarked, name)
+				}
+			}
 			for _, a := range list.Items {
 				if a.Spec.VRFID != nil {
 					k := vrfKey{a.Spec.RouterRef.Name, *a.Spec.VRFID}
@@ -602,7 +616,7 @@ func (c *Controller) peerLister(namespace string) peerLister {
 
 // process decides and carries out one rule's change for this shard.
 func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule, shard Shard, conflict string,
-	now time.Time, peers peerLister,
+	now time.Time, peers *peerChecker,
 ) (outcome, *pending, bool) {
 	key := keyOf(r)
 	st := c.states[key]
@@ -675,15 +689,15 @@ func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule,
 		// every attachment of the VPC there shares, so a peer that is not checked
 		// sends from it. The check runs on every pass of the grace.
 		if st.peer.router != "" {
-			unchecked, err := uncheckedPeers(ctx, peers, st.peer)
+			verdict, err := uncheckedPeers(ctx, peers, st.peer)
 			if err != nil {
 				o := out
 				o.applied, o.reason, o.message, o.generation = true, ReasonWriteFailed, err.Error(), st.generation
 				o.v4, o.v6, o.suspended = st.v4, st.v6, st.suspended
 				return o, nil, true
 			}
-			if unchecked != "" {
-				return refuse(ReasonSourceCheck, unchecked)
+			if verdict.bad != "" {
+				return refuse(ReasonSourceCheck, verdict.bad)
 			}
 		}
 		if st.graceUntil.IsZero() {
@@ -821,6 +835,12 @@ func (c *Controller) next() time.Time {
 	}
 	for _, st := range c.states {
 		consider(st.graceUntil)
+	}
+	now := c.opt.Now()
+	for _, first := range c.unmarked {
+		if end := first.Add(peerGrace); end.After(now) {
+			consider(end)
+		}
 	}
 	return next
 }

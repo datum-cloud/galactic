@@ -184,7 +184,7 @@ func startTenantSrc(
 	if err != nil {
 		return cannotRun("could not watch BGPAdvertisements", err)
 	}
-	rules, err := tenantSrcNewRuleHolderFn(ctx, runner.kick)
+	rules, err := tenantSrcNewRuleHolderFn(ctx, st.nodeName, runner.kick)
 	if err != nil {
 		return cannotRun("could not watch EgressExitRules", err)
 	}

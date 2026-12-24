@@ -565,7 +565,7 @@ func TestStartTenantSrcWiresTheRuleHolderToTheRunner(t *testing.T) {
 		return newAdvReader(t, true), nil
 	}
 	var asked bool
-	tenantSrcNewRuleHolderFn = func(context.Context, func()) (tenantsrc.RuleHolder, error) {
+	tenantSrcNewRuleHolderFn = func(context.Context, string, func()) (tenantsrc.RuleHolder, error) {
 		asked = true
 		return nil, errors.New("no cluster")
 	}
@@ -600,7 +600,7 @@ func TestStartTenantSrcGivesTheReconcilerTheRuleHolder(t *testing.T) {
 		return newAdvReader(t, true, tsAdvertisement("hd", nil, tsBlockA), tsAdvertisement("pr", nil, tsBlockB)), nil
 	}
 	rules := &staticRules{held: map[ruleAttachmentKey]struct{}{{tsVPC, "hd"}: {}, {vpc: tsVPC}: {}}}
-	tenantSrcNewRuleHolderFn = func(context.Context, func()) (tenantsrc.RuleHolder, error) { return rules, nil }
+	tenantSrcNewRuleHolderFn = func(context.Context, string, func()) (tenantsrc.RuleHolder, error) { return rules, nil }
 	filter, _ := tenantsrcmap.NewFake()
 	tenantSrcTableFn = func(*prog.UsidObjects) tenantsrc.Table { return filter }
 	tenantSrcListLinks = func() ([]netlink.Link, error) {
