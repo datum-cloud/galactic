@@ -434,8 +434,10 @@ advertises it, so every flow of the workload goes to one shard.
   the shard a node sends the workload to is the one advertising it. The
   preferences are a fixed ladder of BGP local preference, strictly descending:
   the first shard advertises at 200, the next shard that is not draining at 100,
-  then 50 and 25. Four rungs bound the routes one workload adds to the fabric
-  and leave a route to a live shard after a second loss. The underlay delivers
+  then 50 and 25. Each advertisement also carries a MED that rises with the
+  rung, 0, 100, 200 and 300 (`spec.med`), so the order survives an eBGP session
+  (see the eBGP bullet below). Four rungs bound the routes one workload adds to
+  the fabric and leave a route to a live shard after a second loss. The underlay delivers
   replies to the best advertiser that is alive, and a dead shard's
   advertisement is withdrawn, so replies move to the next with no dependence on
   any node's status. The shard advertises through `BGPAdvertisement` objects on
@@ -547,21 +549,27 @@ advertises it, so every flow of the workload goes to one shard.
   shard cannot see it, and nodes publish no placement, by design, so the
   disagreement stays visible in the node's gap log and metric rather than being
   hidden.
-- **Known limit: the preference holds only inside one iBGP domain.** The ladder
-  is BGP local preference, which a router honours only from an iBGP peer and
-  which an eBGP session does not carry. Between the shards and the route
-  reflector, and to every node that learns the route from the reflector over
-  iBGP, the best advertiser wins as described. It does not survive a border
-  where the routers that bring replies into the fabric learn the prefix over
-  eBGP, or a reflector or policy that rewrites local preference: there the
-  advertisers look equal, and replies for one prefix can arrive at any shard that
-  advertises it, not the first. The code cannot see this and the unit tests do
-  not cover it; whether it breaks depends on the site's topology, and it has not
-  been verified on a live fabric. The failure is visible as dedicated flows
-  dropped on a shard that is not the first (see "A flow whose address is not
-  advertised is dropped"). A site that has a border like that needs the order
-  carried in an attribute that crosses it, such as AS path length or MED. An
-  eBGP-safe ranking attribute and a lab check of it are tracked in #1942.
+- **Across an eBGP border the order rides on MED.** BGP local preference is
+  honoured only from an iBGP peer, so an eBGP session does not carry it and a
+  policy can rewrite it. Each exit advertisement therefore also sets MED, the
+  lower value preferred: 0 for the first shard, then 100, 200 and 300, in the
+  order of the local preference ladder. A router that compares paths from one
+  neighbouring AS reaches MED after local preference and AS path length, so
+  where the local preferences are equal it picks the same shard local
+  preference would. Inside one iBGP domain the local preferences differ, the
+  decision ends there and MED changes nothing. AS path prepending was not
+  used: the router filters a locally originated path that holds its own AS on
+  every iBGP peer, which would break that domain.
+  What is verified: unit tests show that the MED rises with the rung for every
+  pair of rungs, that every advertisement carries it, and that the router builds
+  the BGP path with the MED attribute. What is not: no live fabric and no
+  containerlab border scenario has run it, so a real eBGP neighbour's choice is
+  untested. Two limits remain. A router compares MED only among paths from the
+  same neighbouring AS, unless it is set to compare across ASes, and the
+  attribute is not passed on over a second eBGP hop, so a border that
+  re-advertises to a further AS has to carry the order in its own policy. A
+  failure shows as dedicated flows dropped on a shard that is not the first
+  (see "A flow whose address is not advertised is dropped").
 - **Known limit: the translation classes a node routes.** A node drops a shard
   that does not serve every class it routes, NAT66 and each configured NAT64
   prefix. A shard cannot know the nodes' configured classes, so its ranking

@@ -43,7 +43,9 @@ const (
 // an EVPN plain-reachability advertisement on this node's BGPRouter, which
 // galactic-router turns into routes. The prefixes of rank i go out at
 // exitplacement.PreferenceLadder[i], in separate advertisements because the
-// preference is an advertisement-wide setting.
+// preference is an advertisement-wide setting. Each also carries the rung's MED
+// from exitplacement.MEDLadder, which orders the shards the same way across an
+// eBGP border.
 //
 // Each object is owned by its EgressShard, so deleting the shard deletes its
 // routes. It carries the shard label, so a cleanup finds it without the shard,
@@ -117,6 +119,7 @@ func (a *ExitAdvertiser) Apply(ctx context.Context, shard ExitShard, ranks [][]n
 						AddressFamily:   bgpv1alpha1.AddressFamily{AFI: bgpv1alpha1.AFIL2VPN, SAFI: bgpv1alpha1.SAFIEVPN},
 						Prefixes:        prefixes,
 						LocalPreference: kptr.To(exitplacement.PreferenceLadder[rank]),
+						MED:             kptr.To(exitplacement.MEDLadder[rank]),
 					}
 				}
 			}
@@ -158,6 +161,7 @@ func (a *ExitAdvertiser) Apply(ctx context.Context, shard ExitShard, ranks [][]n
 			upd := cur.DeepCopy()
 			upd.Spec.RouterRef, upd.Spec.AddressFamily = spec.RouterRef, spec.AddressFamily
 			upd.Spec.Prefixes, upd.Spec.LocalPreference = spec.Prefixes, spec.LocalPreference
+			upd.Spec.MED = spec.MED
 			upd.Spec.ExpiresAt = spec.ExpiresAt
 			upd.OwnerReferences = owner
 			if err := a.Client.Update(ctx, upd); err != nil {
@@ -255,5 +259,6 @@ func exitAdvertisementCurrent(cur *bgpv1alpha1.BGPAdvertisement, want bgpv1alpha
 	return cur.Spec.RouterRef == want.RouterRef && cur.Spec.AddressFamily == want.AddressFamily &&
 		slices.Equal(cur.Spec.Prefixes, want.Prefixes) &&
 		kptr.Equal(cur.Spec.LocalPreference, want.LocalPreference) &&
+		kptr.Equal(cur.Spec.MED, want.MED) &&
 		slices.Equal(cur.OwnerReferences, owner)
 }

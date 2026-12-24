@@ -430,3 +430,56 @@ func TestExitAdvertiserWaitsForTheNodesRouter(t *testing.T) {
 		t.Fatalf("advertisements = %v, want none without a router", got)
 	}
 }
+
+// Each rung carries a MED beside its local preference, and the MED orders the
+// rungs the same way: the lower MED is the higher preference, so a router that
+// ignores local preference, as one across an eBGP border does, picks the same
+// shard.
+func TestExitAdvertiserCarriesAMEDThatOrdersRungsLikePreference(t *testing.T) {
+	a, c, shard := exitAdvertiserFixture(t)
+	ranks := [][]netip.Prefix{
+		prefixes("192.0.2.1/32"), prefixes("192.0.2.2/32"), prefixes("192.0.2.3/32"), prefixes("192.0.2.4/32"),
+	}
+	if err := a.Apply(context.Background(), shard, ranks); err != nil {
+		t.Fatal(err)
+	}
+	got := exitAdvertisements(t, c)
+	for rank := range ranks {
+		adv := got[exitAdvertisementName(exitTestShard, rank, 0)]
+		if adv.Spec.MED == nil || *adv.Spec.MED != exitplacement.MEDLadder[rank] {
+			t.Fatalf("rank %d MED = %v, want %d", rank, adv.Spec.MED, exitplacement.MEDLadder[rank])
+		}
+		for other := rank + 1; other < len(ranks); other++ {
+			next := got[exitAdvertisementName(exitTestShard, other, 0)]
+			if *adv.Spec.MED >= *next.Spec.MED || *adv.Spec.LocalPreference <= *next.Spec.LocalPreference {
+				t.Errorf("rank %d does not beat rank %d on both MED and preference", rank, other)
+			}
+		}
+	}
+}
+
+// An advertisement written before the MED existed is updated to carry it, not
+// left as it is because its prefixes and preference already match.
+func TestExitAdvertiserAddsTheMEDToAnAdvertisementWithout(t *testing.T) {
+	a, c, shard := exitAdvertiserFixture(t)
+	ranks := [][]netip.Prefix{prefixes("192.0.2.1/32")}
+	if err := a.Apply(context.Background(), shard, ranks); err != nil {
+		t.Fatal(err)
+	}
+	name := exitAdvertisementName(exitTestShard, 0, 0)
+	var adv bgpv1alpha1.BGPAdvertisement
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: shard.Namespace, Name: name}, &adv); err != nil {
+		t.Fatal(err)
+	}
+	adv.Spec.MED = nil
+	if err := c.Update(context.Background(), &adv); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Apply(context.Background(), shard, ranks); err != nil {
+		t.Fatal(err)
+	}
+	got := exitAdvertisements(t, c)[name]
+	if got.Spec.MED == nil || *got.Spec.MED != exitplacement.MEDLadder[0] {
+		t.Fatalf("MED = %v, want %d", got.Spec.MED, exitplacement.MEDLadder[0])
+	}
+}
