@@ -134,8 +134,9 @@ workload leaves from the shared IPv6 address.
 
 - A new flow whose selected address is in no entry leaves from the shared
   address, the same as before the rule. The shard counts these packets as
-  `fallback_shared`, one per packet, so you can see a workload that does not
-  use its addresses. A flow of another destination class is not affected.
+  `fallback_shared`, one per packet, in its `nat_exit_stats` map. Nothing
+  reads that counter outside tests, so no metric or status shows it. A flow of
+  another destination class is not affected.
 - A workload with no rule leaves from the shared address. Nothing about the
   workload changes.
 - A prefix that is draining, a rule that is not in effect and a rule with no
@@ -270,9 +271,15 @@ applies: removed prefixes drain and suspensions take effect.
 | `AddressInUse`                | Another rule still drains an address this rule asks for.                |
 | `PrefixCoversNodeAddress`     | A prefix contains an address on the node.                               |
 | `PrefixCoversPlatformAddress` | A prefix overlaps an address the platform owns. See the fence below.    |
-| `TooManyEntries`              | The rule's entries exceed the table's limit.                            |
 | `WriteFailed`                 | The table refused the write for another reason.                         |
 | `RebindGrace`                 | The attachment is missing. The shard keeps the entries for two minutes. |
+
+`TooManyEntries` also keeps the entries, but it is a different case: the rule's
+entries exceed the table's limit, so the shard refuses the whole update before
+it writes anything. It does not retry, and removals and suspensions in the
+update are not applied to the entries the shard holds. A suspended address
+keeps sending traffic until the rule is back under the limit (tracked in
+#1953).
 
 Reasons that cut. The shard removes the rule's entries at once, with no drain.
 The tenant loses its address, the workload leaves from the shared address, and
@@ -412,17 +419,21 @@ ordinary egress uses.
 
 - **Ranking.** Each node ranks the `EgressShard`s per workload by rendezvous
   hash over the workload's namespace, its attachment name and the shard names.
-  The order depends on those names only, so every node and every shard
-  computes the same order. Different workloads rank differently, so they
-  spread across shards.
+  The hash depends on those names only, so every node and every shard
+  computes the same ranking. Different workloads rank differently, so they
+  spread across shards. The order then moves a `spec.nat64Standby` shard last
+  on a node that routes NAT64 (a node that routes none ignores the flag), and
+  queues a shard that became a candidate less than its hold ago behind the
+  settled ones, earliest first.
 - **Candidates.** A shard ranks only if it has a SID, is `Programmed` and
   `Ready`, is not being deleted, serves every translation class the node
   routes, and holds the rule (`applied: true` in the rule's status, or entries
   it still serves). `RulesSynced` is not read.
 - **Active and standby.** The active shard is the first usable candidate. The
   standby is the next. When the active shard stops being `Ready`, is deleted,
-  stops serving a class, starts draining or cannot be reached, the workload
-  moves to the next shard. When no shard is usable the workload falls back to
+  stops serving a class or cannot be reached, the workload moves to the next
+  shard. A draining shard keeps its workloads until `status.drainStartTime`
+  plus the hold (see "A drain holds" below). When no shard is usable the workload falls back to
   ordinary placement, and replies to its dedicated addresses may not return.
   The node logs the gap at warning level and counts it in
   `galactic_cni_egress_dedicated_placements{state="gap"}`.
