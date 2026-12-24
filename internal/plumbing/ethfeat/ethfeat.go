@@ -50,8 +50,12 @@ type ssetInfo struct {
 	data     [1]uint32
 }
 
-// ioctl issues one SIOCETHTOOL request, whose body is at req.
-func ioctl(fd int, name string, req unsafe.Pointer) error {
+// ioctl issues one SIOCETHTOOL request. It is a variable so tests can stand in
+// for the kernel.
+var ioctl = sysIoctl
+
+// sysIoctl issues one SIOCETHTOOL request, whose body is at req.
+func sysIoctl(fd int, name string, req unsafe.Pointer) error {
 	if len(name) >= unix.IFNAMSIZ {
 		return fmt.Errorf("ethfeat: link name %q is too long", name)
 	}
@@ -75,17 +79,25 @@ func goString(b []byte) string {
 	return string(b[:l])
 }
 
-// stringSet returns the n names of string set set of name, in order. An empty
-// name stands for an unnamed slot.
-func stringSet(fd int, name string, set uint32, n int) ([]string, error) {
-	// struct ethtool_gstrings: cmd, string_set, len, then n names.
-	buf := make([]uint32, 3+n*gstringLen/4)
+// stringSet returns the names of string set set of name, in order. An empty
+// name stands for an unnamed slot. The kernel ignores n: it writes as many
+// names as the driver reports at that moment, which can differ from n if the
+// driver's count changes. The buffer therefore has room for room names, and
+// the names returned are the count the kernel reports back, which is an error
+// if it exceeds room.
+func stringSet(fd int, name string, set uint32, n, room int) ([]string, error) {
+	// struct ethtool_gstrings: cmd, string_set, len, then the names.
+	buf := make([]uint32, 3+room*gstringLen/4)
 	buf[0], buf[1], buf[2] = unix.ETHTOOL_GSTRINGS, set, uint32(n)
 	if err := ioctl(fd, name, unsafe.Pointer(&buf[0])); err != nil {
 		return nil, fmt.Errorf("ethfeat: read string set %d of %s: %w", set, name, err)
 	}
-	raw := unsafe.Slice((*byte)(unsafe.Pointer(&buf[3])), n*gstringLen)
-	out := make([]string, n)
+	got := int(buf[2])
+	if got > room {
+		return nil, fmt.Errorf("ethfeat: %s reports %d names in string set %d, room for %d", name, got, set, room)
+	}
+	raw := unsafe.Slice((*byte)(unsafe.Pointer(&buf[3])), got*gstringLen)
+	out := make([]string, got)
 	for i := range out {
 		out[i] = goString(raw[i*gstringLen : (i+1)*gstringLen])
 	}
@@ -102,7 +114,7 @@ func names(fd int, name string) ([]string, error) {
 	if n == 0 || n > maxFeatures {
 		return nil, fmt.Errorf("ethfeat: %s reports %d features", name, n)
 	}
-	return stringSet(fd, name, ethSSFeatures, n)
+	return stringSet(fd, name, ethSSFeatures, n, n)
 }
 
 // DrvInfo is the driver identity of a link, as ethtool -i prints it.
@@ -134,6 +146,13 @@ type drvInfo struct {
 // maxStats bounds the number of driver statistics read, as a guard against a
 // corrupt count.
 const maxStats = 16384
+
+// statsRoom is the number of entries the statistics buffers hold. The kernel
+// writes however many entries the driver reports when it answers, not the
+// count passed in, and on some drivers that count follows the queue count. The
+// room is twice maxStats, the room the library this package replaces had, so a
+// count that grows between the calls still lands inside the buffers.
+const statsRoom = 2 * maxStats
 
 // ethSSStats is ETH_SS_STATS, the string set that names the driver statistics.
 const ethSSStats = 1
@@ -183,17 +202,23 @@ func Stats(name string) (map[string]uint64, error) {
 	if n == 0 {
 		return out, nil
 	}
-	keys, err := stringSet(fd, name, ethSSStats, n)
+	keys, err := stringSet(fd, name, ethSSStats, n, statsRoom)
 	if err != nil {
 		return nil, err
 	}
 	// struct ethtool_stats: cmd, n_stats, then n_stats 64-bit counters. The
 	// header is two 32-bit words, which the first word of buf holds.
-	buf := make([]uint64, 1+n)
+	buf := make([]uint64, 1+statsRoom)
 	hdr := (*[2]uint32)(unsafe.Pointer(&buf[0]))
 	hdr[0], hdr[1] = unix.ETHTOOL_GSTATS, uint32(n)
 	if err := ioctl(fd, name, unsafe.Pointer(&buf[0])); err != nil {
 		return nil, fmt.Errorf("ethfeat: read statistics of %s: %w", name, err)
+	}
+	// The three counts are read at different moments. If they differ, the
+	// names and the values do not line up, so the read is dropped.
+	if got := int(hdr[1]); len(keys) != n || got != n {
+		return nil, fmt.Errorf("ethfeat: %s changed its statistics count during the read: %d, %d names, %d values",
+			name, n, len(keys), got)
 	}
 	for i, k := range keys {
 		if k != "" {
