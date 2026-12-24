@@ -279,7 +279,7 @@ entries exceed the table's limit, so the shard refuses the whole update before
 it writes anything. It does not retry, and removals and suspensions in the
 update are not applied to the entries the shard holds. A suspended address
 keeps sending traffic until the rule is back under the limit (tracked in
-#1953).
+[#1953](https://github.com/datum-cloud/galactic/issues/1953)).
 
 Reasons that cut. The shard removes the rule's entries at once, with no drain.
 The tenant loses its address, the workload leaves from the shared address, and
@@ -433,9 +433,9 @@ ordinary egress uses.
   standby is the next. When the active shard stops being `Ready`, is deleted,
   stops serving a class or cannot be reached, the workload moves to the next
   shard. A draining shard keeps its workloads until `status.drainStartTime`
-  plus the hold (see "A drain holds" below). When no shard is usable the workload falls back to
-  ordinary placement, and replies to its dedicated addresses may not return.
-  The node logs the gap at warning level and counts it in
+  plus the hold (see "A drain holds" below). When no shard is usable the
+  workload falls back to ordinary placement, and replies to its dedicated
+  addresses may not return. The node logs the gap at warning level and counts it in
   `galactic_cni_egress_dedicated_placements{state="gap"}`.
 - **Advertisement.** A shard advertises a rule's exit prefixes when it is among
   the first four shards of the workload's order that are not draining past
