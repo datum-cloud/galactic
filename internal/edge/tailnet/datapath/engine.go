@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"tailscale.com/envknob"
 	"tailscale.com/ipn"
@@ -155,11 +156,11 @@ func StartEngine(ctx context.Context, cfg EngineConfig) (*Engine, error) {
 	}
 	e := &Engine{srv: srv, tun: cfg.TUN}
 	if _, err := srv.Up(ctx); err != nil {
-		_ = srv.Close()
+		_ = closeServer(srv)
 		return nil, classifyUpError(err)
 	}
 	if err := e.SetRoutes(ctx, cfg.Routes); err != nil {
-		_ = srv.Close()
+		_ = closeServer(srv)
 		return nil, err
 	}
 	return e, nil
@@ -295,5 +296,31 @@ func (e *Engine) TUN() *TUN { return e.tun }
 // Close stops forwarding and the engine.
 func (e *Engine) Close() error {
 	e.tun.Table().SetForwarding(false)
-	return e.srv.Close()
+	return closeServer(e.srv)
+}
+
+// disconnectTimeout bounds closeServer's wait for the control client to
+// shut down.
+const disconnectTimeout = 10 * time.Second
+
+// closeServer stops srv, first detaching its control client.
+//
+// tsnet's Close shuts the control client down before the WireGuard engine
+// but does not wait for a status update the client has already queued, and
+// the backend applies such an update to the closed engine. When that update
+// carries the first netmap, magicsock enables its relay client without ever
+// storing the self node, and the next packet filter update dereferences the
+// missing node and crashes the process. That is the window when an engine is
+// closed as it starts, for example when the start's context is cancelled.
+// Disconnecting the control client first makes the backend discard every
+// later update as coming from an old client. It takes the backend's lock, so
+// an update already being applied finishes first.
+func closeServer(srv *tsnet.Server) error {
+	if lc, err := srv.LocalClient(); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), disconnectTimeout)
+		// Best effort: on failure tsnet's own shutdown still runs.
+		_ = lc.DisconnectControl(ctx)
+		cancel()
+	}
+	return srv.Close()
 }

@@ -428,3 +428,22 @@ func TestClassifyUpError(t *testing.T) {
 		}
 	}
 }
+
+// TestStartCancelledMidRegistration: an engine whose start is cancelled at
+// any point while it registers stops without crashing the process. The
+// control client may deliver the first netmap while the engine closes;
+// Close detaches the control client first so that update is discarded.
+func TestStartCancelledMidRegistration(t *testing.T) {
+	c := newCustomerControl(t, validKey)
+	for i := range 12 {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(i+1)*25*time.Millisecond)
+		e, _, err := c.startExternal(ctx, "router-a", validKey, gvpcPrefix)
+		cancel()
+		if err != nil {
+			continue
+		}
+		if err := e.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	}
+}
