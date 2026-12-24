@@ -469,8 +469,8 @@ func TestExitPutRefusesMappedReservedAddress(t *testing.T) {
 	f := newExitFixture(t)
 	f.tables.Reserved = []netip.Addr{netip.MustParseAddr("::ffff:192.0.2.1")}
 	err := f.tables.Put(setRule(1, 0, setExitA, blk(encap(1), 0, setBlockA)), 0)
-	if err == nil {
-		t.Fatal("a prefix that contains a mapped reserved address was admitted")
+	if !errors.Is(err, ErrExitReserved) {
+		t.Fatalf("a prefix that contains a mapped reserved address: err = %v, want ErrExitReserved", err)
 	}
 	if err := f.tables.Put(setRule(1, 0, setExitB, blk(encap(1), 0, setBlockA)), 0); err != nil {
 		t.Errorf("a prefix that contains no reserved address is refused: %v", err)
@@ -524,5 +524,23 @@ func TestExitRemoveKeepsSessionsOfARuleInstalledAgainWhileItWaits(t *testing.T) 
 	}
 	if n := s.count(t, 1); n != 1 || len(s.conns.entries) != 2 {
 		t.Errorf("sessions of the live rule were taken: %d sessions, %d rows", n, len(s.conns.entries))
+	}
+}
+
+func TestExitHeldListsPrefixesByRule(t *testing.T) {
+	f := newExitFixture(t)
+	if err := f.tables.Put(setRule(1, 0, setExitA, blk(encap(1), 0, setBlockA)), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.tables.Put(setRule(2, 0, setExitB, blk(encap(2), 0, setBlockB)), 0); err != nil {
+		t.Fatal(err)
+	}
+	held, err := f.tables.Held()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(held) != 2 || len(held[1]) != 1 || held[1][0] != netip.MustParsePrefix(setExitA) ||
+		held[2][0] != netip.MustParsePrefix(setExitB) {
+		t.Errorf("Held() = %v", held)
 	}
 }

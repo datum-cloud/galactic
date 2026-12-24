@@ -64,14 +64,28 @@ const AnnotationNoAddressingValue = "true"
 // the attachment, which reads as not eligible.
 const AnnotationSourceCheckEligible = "galactic.datum.net/source-check-eligible"
 
+// AnnotationSourceCheckEnforcedValue is the third value of
+// AnnotationSourceCheckEligible. galactic-cni run writes it only once the
+// attachment's source-block row is written and set to enforce, and writes
+// "true" again when it is not. Whoever programs a dedicated-egress rule for the
+// attachment, or for any attachment of its VPC on the same node, requires it:
+// "true" says the check could cover the attachment, not that it does.
+//
+// It shares the eligible annotation on purpose. An older galactic-cni, started
+// by a rollback, writes "true" over any other value on its first pass, so the
+// mark cannot outlive the version that keeps it true; a separate annotation
+// would stay behind.
+const AnnotationSourceCheckEnforcedValue = "enforced"
+
 // AnnotationSourceCheckReason is the BGPAdvertisement annotation holding why
 // AnnotationSourceCheckEligible is "false", one of self_managed_addresses,
 // no_ipv6_block or multiple_ipv6_blocks. Absent when the attachment is
 // eligible.
 const AnnotationSourceCheckReason = "galactic.datum.net/source-check-ineligible-reason"
 
-// AnnotationSourceCheckEligibleValue and AnnotationSourceCheckIneligibleValue
-// are the two values AnnotationSourceCheckEligible takes.
+// AnnotationSourceCheckEligibleValue, AnnotationSourceCheckIneligibleValue and
+// AnnotationSourceCheckEnforcedValue are the values
+// AnnotationSourceCheckEligible takes. Eligible only: "true".
 const (
 	AnnotationSourceCheckEligibleValue   = "true"
 	AnnotationSourceCheckIneligibleValue = "false"

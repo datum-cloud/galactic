@@ -48,6 +48,28 @@ rules:
     resources:
       - vpcattachments
     verbs: ["get", "list", "watch"]
+  # egressexitrules: the shard's exit rule control loop (internal/exitrule)
+  # reads rules through an informer and writes only their status, by server-side
+  # apply of one entry per shard. The list and watch are all it takes of the rule
+  # resource itself.
+  # vpcattachments above is read to resolve each rule's workload; the rule's
+  # block comes from the bgpadvertisements and bgprouters already granted.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - egressexitrules
+    verbs: ["list", "watch"]
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - egressexitrules/status
+    verbs: ["patch"]
+  # events: one for each exit prefix applied, drained, removed or suspended,
+  # and one warning per rule and reason when the table refuses a rule, naming
+  # the tenant and the rule. The recorder (mgr.GetEventRecorder) writes through
+  # the events.k8s.io API, so the core group is not granted.
+  - apiGroups: ["events.k8s.io"]
+    resources:
+      - events
+    verbs: ["create", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

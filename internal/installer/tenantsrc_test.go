@@ -36,6 +36,7 @@ const (
 	tsNode      = "node-a"
 	tsVPC       = "7vpcA"
 	tsBlockA    = "fd20:0:7:a::/96"
+	tsBlockB    = "fd20:0:7:b::/96"
 )
 
 type fakeAdvReader struct {
@@ -66,8 +67,8 @@ func hostLink(vpcAttachment string, index, master int) netlink.Link {
 	}}
 }
 
-func vrfLink(index int) netlink.Link {
-	return &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "vrf0", Index: index}, Table: 100}
+func vrfLink() netlink.Link {
+	return &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "vrf0", Index: 5}, Table: 100}
 }
 
 func newAdvReader(t *testing.T, synced bool, objs ...client.Object) *fakeAdvReader {
@@ -84,7 +85,7 @@ func TestTenantAttachmentSource(t *testing.T) {
 	)
 	src := &tenantAttachmentSource{reader: reader, nodeName: tsNode, listLinks: func() ([]netlink.Link, error) {
 		return []netlink.Link{
-			vrfLink(5),
+			vrfLink(),
 			hostLink("pl", 10, 5), hostLink("tap", 11, 5), hostLink("two", 12, 5), hostLink("v4", 13, 5),
 			hostLink("na", 14, 5),
 			hostLink("ml", 15, 0),
@@ -123,7 +124,7 @@ func TestTenantAttachmentSource(t *testing.T) {
 func TestTenantAttachmentSourceWarnsOnceAboutAnUnparsablePrefix(t *testing.T) {
 	reader := newAdvReader(t, true, tsAdvertisement("pl", nil, tsBlockA, "not-a-prefix"))
 	src := &tenantAttachmentSource{reader: reader, nodeName: tsNode, listLinks: func() ([]netlink.Link, error) {
-		return []netlink.Link{vrfLink(5), hostLink("pl", 10, 5)}, nil
+		return []netlink.Link{vrfLink(), hostLink("pl", 10, 5)}, nil
 	}}
 	for range 3 {
 		got, err := src.Attachments(context.Background())
@@ -288,7 +289,7 @@ func TestWatchTenantSrcLinksKicksOnAttachmentLinks(t *testing.T) {
 	kicks := make(chan struct{}, 4)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go watchTenantSrcLinksOnce(ctx, func() { kicks <- struct{}{} }) //nolint:errcheck // a test
+	go watchTenantSrcLinksOnce(ctx, func() { kicks <- struct{}{} }, tenantSrcLinkSubscribe) //nolint:errcheck // a test
 
 	updates <- linkUp(unix.RTM_NEWLINK, 8, "wan0", 0)
 	select {
@@ -477,5 +478,164 @@ func TestStartTenantSrcWithoutADatapathDoesNothing(t *testing.T) {
 	err := startTenantSrc(context.Background(), &ebpfDatapathState{}, enforce, rec.register)
 	if err != nil || len(rec.got) != 0 {
 		t.Errorf("a test fake with no datapath: err = %v, registered %d", err, len(rec.got))
+	}
+}
+
+func TestAdvertisementPublisherMarksEnforcement(t *testing.T) {
+	reader := newAdvReader(t, true,
+		tsAdvertisement("on", nil, tsBlockA),
+		tsAdvertisement("lapsed", map[string]string{
+			crdnames.AnnotationSourceCheckEligible: crdnames.AnnotationSourceCheckEnforcedValue,
+		}, tsBlockA),
+		tsAdvertisement("old", nil, tsBlockA),
+	)
+	pub := &advertisementPublisher{reader: reader, writer: reader.Client, nodeName: tsNode}
+	eligible := tenantsrc.Eligibility{Eligible: true}
+	statuses := []tenantsrc.AttachmentStatus{
+		{VPC: tsVPC, VPCAttachment: "on", Eligibility: eligible, Enforced: true},
+		{VPC: tsVPC, VPCAttachment: "lapsed", Eligibility: eligible},
+		{VPC: tsVPC, VPCAttachment: "old", Eligibility: eligible},
+	}
+	if err := pub.Publish(context.Background(), statuses); err != nil {
+		t.Fatal(err)
+	}
+	enforced := func(name string) string {
+		var adv bgpv1alpha1.BGPAdvertisement
+		key := types.NamespacedName{Namespace: tsNamespace, Name: crdnames.BGPAdvertisementName(tsVPC, name, tsNode)}
+		if err := reader.Get(context.Background(), key, &adv); err != nil {
+			t.Fatal(err)
+		}
+		return adv.Annotations[crdnames.AnnotationSourceCheckEligible]
+	}
+	if got := enforced("on"); got != crdnames.AnnotationSourceCheckEnforcedValue {
+		t.Errorf("enforced attachment reads %q", got)
+	}
+	// Enforcement shares the eligible annotation: an older galactic-cni writes
+	// "true" over the mark on its first pass after a rollback, so it cannot
+	// outlive the version that keeps it true.
+	if got := enforced("lapsed"); got != crdnames.AnnotationSourceCheckEligibleValue {
+		t.Errorf("an attachment no longer enforced reads %q, want plain eligible", got)
+	}
+	if got := enforced("old"); got != crdnames.AnnotationSourceCheckEligibleValue {
+		t.Errorf("an attachment that was never enforced reads %q", got)
+	}
+}
+
+// An older galactic-cni knows two values of the eligible annotation and rewrites
+// any other. It must find the enforced mark foreign and write "true" over it, or
+// a rollback would leave attachments reading enforced with rows that are not.
+func TestAnOlderVersionOverwritesTheEnforcedMark(t *testing.T) {
+	if crdnames.AnnotationSourceCheckEnforcedValue == crdnames.AnnotationSourceCheckEligibleValue ||
+		crdnames.AnnotationSourceCheckEnforcedValue == crdnames.AnnotationSourceCheckIneligibleValue {
+		t.Fatal("the enforced mark must differ from the two values an older galactic-cni writes")
+	}
+}
+
+// The rule holder reaches the reconciler: a rule holder's row is written with
+// the enforce flag. Dropping the holder from the options fails this.
+func TestTenantSrcOptionsCarryTheRuleHolder(t *testing.T) {
+	rules := &staticRules{held: map[ruleAttachmentKey]struct{}{{"v1", "a1"}: {}}}
+	reader := newAdvReader(t, true)
+	st := &ebpfDatapathState{nodeName: tsNode, namespace: tsNamespace, k8sClient: reader.Client}
+	filter, _ := tenantsrcmap.NewFake()
+	opts := tenantSrcOptions(tenantsrc.Settings{Mode: tenantsrcmap.ModeOff}, filter, reader, st, rules)
+	if opts.Rules != tenantsrc.RuleHolder(rules) {
+		t.Fatalf("Rules = %v, want the holder passed in", opts.Rules)
+	}
+	if opts.Publisher == nil || opts.Source == nil {
+		t.Fatalf("options = %+v", opts)
+	}
+}
+
+type staticRules struct {
+	held map[ruleAttachmentKey]struct{}
+}
+
+func (s *staticRules) HoldsRule(vpc, att string) bool {
+	_, ok := s.held[ruleAttachmentKey{vpc, att}]
+	return ok
+}
+
+// startTenantSrc takes the rule holder from tenantSrcNewRuleHolderFn and hands
+// the runner's kick to it, so a rule change runs a pass.
+func TestStartTenantSrcWiresTheRuleHolderToTheRunner(t *testing.T) {
+	origW, origH := startAdvertisementWatchFn, tenantSrcNewRuleHolderFn
+	t.Cleanup(func() { startAdvertisementWatchFn, tenantSrcNewRuleHolderFn = origW, origH })
+	startAdvertisementWatchFn = func(context.Context, string, func()) (advertisementReader, error) {
+		return newAdvReader(t, true), nil
+	}
+	var asked bool
+	tenantSrcNewRuleHolderFn = func(context.Context, string, func()) (tenantsrc.RuleHolder, error) {
+		asked = true
+		return nil, errors.New("no cluster")
+	}
+	st := tenantSrcStateWithDatapath(fake.NewClientBuilder().WithScheme(scheme).Build())
+	err := startTenantSrc(context.Background(), st,
+		tenantsrc.Settings{Mode: tenantsrcmap.ModeEnforce}, (&statusRecorder{}).register)
+	if !asked {
+		t.Fatal("startTenantSrc did not ask for the rule holder")
+	}
+	if err == nil {
+		t.Error("a rule holder that could not start was accepted in enforce mode")
+	}
+}
+
+func (s *staticRules) HoldsRuleVPC(vpc string) bool {
+	_, ok := s.held[ruleAttachmentKey{vpc: vpc}]
+	return ok
+}
+
+// startTenantSrc hands the holder it got to the reconciler. The check runs a
+// pass on a fake table and reports what it saw: an attachment the holder names
+// is a rule holder, and its VPC is a rule VPC. Passing tenantsrc.NoRules{}, or
+// no holder, reads as neither.
+func TestStartTenantSrcGivesTheReconcilerTheRuleHolder(t *testing.T) {
+	origW, origH, origT := startAdvertisementWatchFn, tenantSrcNewRuleHolderFn, tenantSrcTableFn
+	origL, origS, origD := tenantSrcListLinks, tenantSrcLinkSubscribe, tenantSrcResubscribeDelay
+	t.Cleanup(func() {
+		startAdvertisementWatchFn, tenantSrcNewRuleHolderFn, tenantSrcTableFn = origW, origH, origT
+		tenantSrcListLinks, tenantSrcLinkSubscribe, tenantSrcResubscribeDelay = origL, origS, origD
+	})
+	startAdvertisementWatchFn = func(context.Context, string, func()) (advertisementReader, error) {
+		return newAdvReader(t, true, tsAdvertisement("hd", nil, tsBlockA), tsAdvertisement("pr", nil, tsBlockB)), nil
+	}
+	rules := &staticRules{held: map[ruleAttachmentKey]struct{}{{tsVPC, "hd"}: {}, {vpc: tsVPC}: {}}}
+	tenantSrcNewRuleHolderFn = func(context.Context, string, func()) (tenantsrc.RuleHolder, error) { return rules, nil }
+	filter, _ := tenantsrcmap.NewFake()
+	tenantSrcTableFn = func(*prog.UsidObjects) tenantsrc.Table { return filter }
+	tenantSrcListLinks = func() ([]netlink.Link, error) {
+		return []netlink.Link{vrfLink(), hostLink("hd", 10, 5), hostLink("pr", 11, 5)}, nil
+	}
+	tenantSrcLinkSubscribe = func(chan<- netlink.LinkUpdate, <-chan struct{}, netlink.LinkSubscribeOptions) error {
+		return errors.New("no netlink in a test")
+	}
+	tenantSrcResubscribeDelay = time.Hour
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	st := tenantSrcStateWithDatapath(fake.NewClientBuilder().WithScheme(scheme).Build())
+	err := startTenantSrc(ctx, st, tenantsrc.Settings{Mode: tenantsrcmap.ModeOff}, (&statusRecorder{}).register)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := st.tenantSrc.rec.Reconcile(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Attachments != 2 {
+		t.Fatalf("pass result = %+v, want the two attachments", res)
+	}
+	byName := map[string]tenantsrc.AttachmentStatus{}
+	for _, a := range st.tenantSrc.rec.Snapshot().Attachments {
+		byName[a.VPCAttachment] = a
+	}
+	if len(byName) != 2 {
+		t.Fatalf("snapshot = %+v", st.tenantSrc.rec.Snapshot())
+	}
+	if a := byName["hd"]; !a.HoldsRule || !a.RuleVPC || !a.Enforced {
+		t.Errorf("held = %+v, want a rule holder, in a rule VPC, enforced", a)
+	}
+	if a := byName["pr"]; a.HoldsRule || !a.RuleVPC || !a.Enforced {
+		t.Errorf("peer = %+v, want enforced because its VPC holds a rule", a)
 	}
 }

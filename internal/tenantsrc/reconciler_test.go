@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"slices"
 	"sync"
 	"testing"
 
@@ -150,7 +151,7 @@ func TestTwoAttachmentsGetSeparateEntries(t *testing.T) {
 func TestModeOffStillEnforcesARuleHolderOnly(t *testing.T) {
 	rules := fakeRules{{"v1", ruledName}: true}
 	e := newEnv(t, tenantsrcmap.ModeOff, rules,
-		att("v1", ruledName, 10, blockA), att("v1", "plain", 11, blockB))
+		att("v1", ruledName, 10, blockA), att("v2", "plain", 11, blockB))
 	e.reconcile(t)
 
 	got := e.blocks(t)
@@ -378,7 +379,7 @@ func TestReusedIfindexDoesNotInheritAKeptRow(t *testing.T) {
 	e.reconcile(t)
 	// The ruled workload is replaced on a new interface, and a new, ordinary
 	// attachment takes interface 10.
-	e.src.set(att("v1", ruledName, 11, blockA), att("v1", "other", 10, blockB))
+	e.src.set(att("v1", ruledName, 11, blockA), att("v2", "other", 10, blockB))
 	e.reconcile(t)
 	got := e.blocks(t)
 	if got[10].Prefix != netip.MustParsePrefix(blockB) || got[10].Enforce {
@@ -472,5 +473,174 @@ func TestFailedListingNeverChangesTheMode(t *testing.T) {
 func TestNotRunningSnapshotReportsTheMode(t *testing.T) {
 	if s := NotRunning(tenantsrcmap.ModeAudit); s.Running || s.Mode != tenantsrcmap.ModeAudit {
 		t.Errorf("NotRunning = %+v", s)
+	}
+}
+
+// The exit block a rule's workload is matched by is shared by every attachment
+// of its VPC on the node, so each of them is checked in enforce mode, and one
+// the check cannot cover is reported as not enforced.
+func TestEveryAttachmentOfARuleHoldersVPCIsEnforced(t *testing.T) {
+	rules := fakeRules{{"v1", ruledName}: true}
+	self := att("v1", "tap", 12)
+	self.SelfManaged = true
+	e := newEnv(t, tenantsrcmap.ModeOff, rules,
+		att("v1", ruledName, 10, blockA), att("v1", "plain", 11, blockB), self, att("v2", "other", 13, blockC))
+	e.reconcile(t)
+
+	got := e.blocks(t)
+	if !got[10].Enforce || !got[11].Enforce {
+		t.Errorf("rows of the rule holder's VPC = %+v, %+v, want both enforced", got[10], got[11])
+	}
+	if got[13].Enforce {
+		t.Errorf("a row of another VPC = %+v, want no enforce flag", got[13])
+	}
+	if _, ok := got[12]; ok {
+		t.Errorf("a self-managed attachment has a row: %+v", got[12])
+	}
+	enforced := map[string]bool{}
+	for _, st := range e.r.Snapshot().Attachments {
+		enforced[st.VPCAttachment] = st.Enforced
+	}
+	want := map[string]bool{ruledName: true, "plain": true, "tap": false, "other": false}
+	for name, w := range want {
+		if enforced[name] != w {
+			t.Errorf("Enforced[%s] = %v, want %v (all: %v)", name, enforced[name], w, enforced)
+		}
+	}
+}
+
+type unsyncedRules struct {
+	fakeRules
+	synced bool
+}
+
+func (u *unsyncedRules) Synced() bool { return u.synced }
+
+// A pass before the rule holder has read the rules still runs, so the global
+// mode is written and a new attachment gets a row. No row is made looser than it
+// was: an existing row keeps its enforce flag, and a row with none is written in
+// enforce mode, the safe default, until the rules say otherwise.
+func TestPassBeforeTheRuleHolderSyncsNeverLoosensARow(t *testing.T) {
+	rules := &unsyncedRules{fakeRules: fakeRules{{"v1", ruledName}: true}}
+	e := newEnv(t, tenantsrcmap.ModeAudit, rules,
+		att("v1", ruledName, 10, blockA), att("v2", "plain", 11, blockB), att("v3", "fresh", 12, blockC))
+	// Rows the previous process wrote: one in enforce mode, one without.
+	if _, err := e.filter.SyncBlocks(map[uint32]tenantsrcmap.Block{
+		10: {Prefix: netip.MustParsePrefix(blockA), Enforce: true},
+		11: {Prefix: netip.MustParsePrefix(blockB)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res := e.reconcile(t)
+	got := e.blocks(t)
+	if !got[10].Enforce {
+		t.Errorf("an enforced row was loosened before the rules were known: %+v", got[10])
+	}
+	if got[11].Enforce {
+		t.Errorf("a row that never enforced was tightened by a guess: %+v", got[11])
+	}
+	// A new attachment of a VPC with no enforced row follows the global mode,
+	// which is audit here: no rule can apply to it, as far as the table shows.
+	if row, ok := got[12]; !ok || row.Enforce {
+		t.Errorf("a new attachment's row = %+v (%v), want one in the global mode", row, ok)
+	}
+	if !res.ModeSet {
+		t.Error("the global mode was not written before the rules were known")
+	}
+	if cfg, err := e.filter.Config(); err != nil || cfg.Mode != tenantsrcmap.ModeAudit {
+		t.Errorf("global mode = %+v, %v", cfg, err)
+	}
+
+	// Once the holder has synced the rules decide: the plain row stays loose and
+	// the new one, in no rule's VPC, is written as the global mode says.
+	rules.synced = true
+	e.reconcile(t)
+	got = e.blocks(t)
+	if !got[10].Enforce || got[11].Enforce || got[12].Enforce {
+		t.Errorf("rows after the holder synced = %+v", got)
+	}
+}
+
+// Before the rules are known, a new attachment of a VPC that already has an
+// enforced row on this node is enforced too, since a rule is in effect for the
+// VPC; one in a VPC with none follows the global mode.
+func TestNewAttachmentBeforeTheRuleHolderSyncsFollowsTheVPC(t *testing.T) {
+	rules := &unsyncedRules{fakeRules: fakeRules{}}
+	e := newEnv(t, tenantsrcmap.ModeAudit, rules,
+		att("v1", "old", 10, blockA), att("v1", "new", 11, blockB), att("v2", "other", 12, blockC))
+	if _, err := e.filter.SyncBlocks(map[uint32]tenantsrcmap.Block{
+		10: {Prefix: netip.MustParsePrefix(blockA), Enforce: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcile(t)
+	got := e.blocks(t)
+	if !got[11].Enforce {
+		t.Errorf("a new attachment beside an enforced row = %+v, want enforce", got[11])
+	}
+	if row, ok := got[12]; !ok || row.Enforce {
+		t.Errorf("a new attachment in another VPC = %+v (%v), want the global mode", row, ok)
+	}
+}
+
+// seedRules records what the first pass reports.
+type seedRules struct {
+	fakeRules
+	seeded [][]string
+}
+
+func (s *seedRules) SeedHold(vpcs []string) {
+	slices.Sort(vpcs)
+	s.seeded = append(s.seeded, vpcs)
+}
+
+// The first pass tells a holder that keeps a release hold which VPCs the table
+// already enforces, once; a restart must not forget a hold that was running.
+func TestFirstPassSeedsTheHoldWithTheVPCsThatHaveEnforcedRows(t *testing.T) {
+	rules := &seedRules{fakeRules: fakeRules{}}
+	e := newEnv(t, tenantsrcmap.ModeAudit, rules,
+		att("v1", "a", 10, blockA), att("v2", "b", 11, blockB), att("v3", "c", 12, blockC))
+	if _, err := e.filter.SyncBlocks(map[uint32]tenantsrcmap.Block{
+		10: {Prefix: netip.MustParsePrefix(blockA), Enforce: true},
+		11: {Prefix: netip.MustParsePrefix(blockB)},
+		12: {Prefix: netip.MustParsePrefix(blockC), Enforce: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcile(t)
+	e.reconcile(t)
+	if len(rules.seeded) != 1 || !slices.Equal(rules.seeded[0], []string{"v1", "v3"}) {
+		t.Errorf("seeded = %v, want one call with the VPCs of the enforced rows", rules.seeded)
+	}
+}
+
+type vpcRules struct {
+	fakeRules
+	vpcs map[string]bool
+}
+
+func (v vpcRules) HoldsRuleVPC(vpc string) bool { return v.vpcs[vpc] }
+
+// A rule names its VPC whether or not its own attachment still exists: with the
+// holder attachment gone, every other attachment of the VPC stays enforced.
+func TestRuleVPCStaysEnforcedWhenTheHolderAttachmentIsGone(t *testing.T) {
+	rules := vpcRules{fakeRules: fakeRules{}, vpcs: map[string]bool{"v1": true}}
+	e := newEnv(t, tenantsrcmap.ModeOff, rules,
+		att("v1", "a", 10, blockA), att("v1", "b", 11, blockB), att("v2", "c", 12, blockC))
+	e.reconcile(t)
+	got := e.blocks(t)
+	if !got[10].Enforce || !got[11].Enforce || got[12].Enforce {
+		t.Fatalf("rows = %+v, want the VPC the rule names enforced and no other", got)
+	}
+	for _, a := range e.r.Snapshot().Attachments {
+		if a.VPC == "v1" && (!a.RuleVPC || !a.Enforced) {
+			t.Errorf("%s = %+v", a.VPCAttachment, a)
+		}
+	}
+	// The rule goes: the VPC is loosened to the global mode again.
+	rules.vpcs["v1"] = false
+	e.reconcile(t)
+	if got := e.blocks(t); got[10].Enforce || got[11].Enforce {
+		t.Errorf("rows = %+v after the rule went", got)
 	}
 }

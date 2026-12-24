@@ -26,6 +26,7 @@ import (
 	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/crdnames"
 	"go.datum.net/galactic/internal/plumbing/ebpf/metrics"
+	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
 	"go.datum.net/galactic/internal/plumbing/ebpf/tenantsrcmap"
 	"go.datum.net/galactic/internal/plumbing/intf"
 	"go.datum.net/galactic/internal/plumbing/nldump"
@@ -52,14 +53,8 @@ var (
 	tenantSrcListLinks        = nldump.LinkList
 	startAdvertisementWatchFn = startAdvertisementWatch
 	tenantSrcNewRuleHolderFn  = newTenantRuleHolder
+	tenantSrcTableFn          = func(objs *prog.UsidObjects) tenantsrc.Table { return tenantsrcmap.NewFromObjects(objs) }
 )
-
-// newTenantRuleHolder returns the answer to "does this attachment hold a
-// dedicated-egress rule". No rule API is wired into galactic-cni yet, so no
-// attachment does, and the check runs in the configured mode for all of them.
-// The shard programming Task replaces this with a holder fed by the rules'
-// own events.
-func newTenantRuleHolder() tenantsrc.RuleHolder { return tenantsrc.NoRules{} }
 
 // loadTenantSrcSettings reads the check's mode from the environment. Run
 // calls it before it loads the datapath, so an unknown mode stops the daemon
@@ -189,14 +184,11 @@ func startTenantSrc(
 	if err != nil {
 		return cannotRun("could not watch BGPAdvertisements", err)
 	}
-	filter := tenantsrcmap.NewFromObjects(st.objs)
-	rec, err := tenantsrc.New(tenantsrc.Options{
-		Settings:  settings,
-		Table:     filter,
-		Source:    &tenantAttachmentSource{reader: reader, nodeName: st.nodeName, listLinks: tenantSrcListLinks},
-		Rules:     tenantSrcNewRuleHolderFn(),
-		Publisher: &advertisementPublisher{reader: reader, writer: st.k8sClient, nodeName: st.nodeName},
-	})
+	rules, err := tenantSrcNewRuleHolderFn(ctx, st.nodeName, runner.kick)
+	if err != nil {
+		return cannotRun("could not watch EgressExitRules", err)
+	}
+	rec, err := tenantsrc.New(tenantSrcOptions(settings, tenantSrcTableFn(st.objs), reader, st, rules))
 	if err != nil {
 		return cannotRun("could not build the reconciler", err)
 	}
@@ -206,9 +198,25 @@ func startTenantSrc(
 
 	slog.Info("Tenant source-block check starting", "mode", settings.Mode.String())
 	go runner.run(ctx)
-	go watchTenantSrcLinks(ctx, runner.kick)
+	subscribe, delay := tenantSrcLinkSubscribe, tenantSrcResubscribeDelay
+	go watchLinks(ctx, runner.kick, subscribe, delay)
 	runner.kick()
 	return nil
+}
+
+// tenantSrcOptions assembles the reconciler's options. The rule holder is part
+// of them: without it no attachment is checked in enforce mode for a rule.
+func tenantSrcOptions(
+	settings tenantsrc.Settings, table tenantsrc.Table, reader advertisementReader, st *ebpfDatapathState,
+	rules tenantsrc.RuleHolder,
+) tenantsrc.Options {
+	return tenantsrc.Options{
+		Settings:  settings,
+		Table:     table,
+		Source:    &tenantAttachmentSource{reader: reader, nodeName: st.nodeName, listLinks: tenantSrcListLinks},
+		Rules:     rules,
+		Publisher: &advertisementPublisher{reader: reader, writer: st.k8sClient, nodeName: st.nodeName},
+	}
 }
 
 // notRunningTenantSrc is the status of a check that is configured but not
@@ -339,6 +347,9 @@ func (p *advertisementPublisher) Publish(ctx context.Context, statuses []tenants
 		if st.Eligible {
 			eligible, reason = crdnames.AnnotationSourceCheckEligibleValue, ""
 		}
+		if st.Eligible && st.Enforced {
+			eligible = crdnames.AnnotationSourceCheckEnforcedValue
+		}
 		if adv.Annotations[crdnames.AnnotationSourceCheckEligible] == eligible &&
 			adv.Annotations[crdnames.AnnotationSourceCheckReason] == reason {
 			continue
@@ -418,31 +429,36 @@ func startAdvertisementWatch(ctx context.Context, namespace string, onChange fun
 	return reader, nil
 }
 
-// watchTenantSrcLinks calls onChange when a host-side attachment interface
-// appears, disappears or changes its VRF master, until ctx ends. A failed or
-// ended subscription is retried after tenantSrcResubscribeDelay, and each
-// resubscription ends with one onChange, since a change in the gap went
-// unseen.
-func watchTenantSrcLinks(ctx context.Context, onChange func()) {
+// linkSubscribeFunc is the shape of netlink.LinkSubscribeWithOptions.
+type linkSubscribeFunc func(chan<- netlink.LinkUpdate, <-chan struct{}, netlink.LinkSubscribeOptions) error
+
+// watchLinks calls onChange when a host-side attachment interface appears,
+// disappears or changes its VRF master, until ctx ends. A failed or ended
+// subscription is retried after delay, and each resubscription ends with one
+// onChange, since a change in the gap went unseen. startTenantSrc hands it
+// tenantSrcLinkSubscribe and tenantSrcResubscribeDelay as they were then, so
+// the goroutine never reads the package variables a test replaces while it
+// runs.
+func watchLinks(ctx context.Context, onChange func(), subscribe linkSubscribeFunc, delay time.Duration) {
 	for {
-		if err := watchTenantSrcLinksOnce(ctx, onChange); err != nil {
+		if err := watchTenantSrcLinksOnce(ctx, onChange, subscribe); err != nil {
 			slog.Warn("Failed to subscribe to attachment interface changes for the tenant source-block check, "+
-				"will retry", "err", err, "retryIn", tenantSrcResubscribeDelay)
+				"will retry", "err", err, "retryIn", delay)
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(tenantSrcResubscribeDelay):
+		case <-time.After(delay):
 			onChange()
 		}
 	}
 }
 
-func watchTenantSrcLinksOnce(ctx context.Context, onChange func()) error {
+func watchTenantSrcLinksOnce(ctx context.Context, onChange func(), subscribe linkSubscribeFunc) error {
 	updates := make(chan netlink.LinkUpdate, 64)
 	done := make(chan struct{})
 	defer close(done)
-	if err := tenantSrcLinkSubscribe(updates, done, netlink.LinkSubscribeOptions{
+	if err := subscribe(updates, done, netlink.LinkSubscribeOptions{
 		ErrorCallback: func(err error) { slog.Debug("Tenant source-check link subscription error", "err", err) },
 	}); err != nil {
 		return err

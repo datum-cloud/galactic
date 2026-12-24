@@ -30,8 +30,9 @@ const (
 	// overlap those of another rule. Exit addresses are not scoped to a VPC,
 	// so any two rules conflict when their IPv4 lists overlap or their IPv6
 	// lists overlap, whatever their VPCs or tenants. The API cannot compare
-	// objects; shard programming enforces this across every rule and programs
-	// none of the conflicting rules.
+	// objects; shard programming enforces this across every rule. The oldest
+	// rule of a conflicting set keeps its entries and is the one the others
+	// conflict with; the newer rules program nothing.
 	EgressExitRuleConditionConflicting = "Conflicting"
 
 	// EgressExitRuleConditionSourceCheckEnforced reports that the workload's
@@ -288,6 +289,18 @@ type EgressExitRuleShardStatus struct {
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	SuspendedEntries int32 `json:"suspendedEntries,omitempty"`
+
+	// Reason says why the shard has or has not applied the rule, as a
+	// CamelCase word such as Applied, Conflicting, SourceCheckNotEnforced,
+	// FamilyNotServed, BudgetExceeded, WriteFailed or RebindGrace.
+	// +optional
+	// +kubebuilder:validation:MaxLength=64
+	Reason string `json:"reason,omitempty"`
+
+	// Message is a human-readable detail for Reason.
+	// +optional
+	// +kubebuilder:validation:MaxLength=1024
+	Message string `json:"message,omitempty"`
 }
 
 // EgressExitRuleStatus reports what the control plane resolved and what each

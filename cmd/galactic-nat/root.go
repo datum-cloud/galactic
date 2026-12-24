@@ -177,6 +177,10 @@ func runCmd(cfg *config.NATConfig) error {
 		return fmt.Errorf("setup EgressShard controller: %w", err)
 	}
 
+	if err := startExitRulesIfEnabled(ctx, mgr, cfg, datapath); err != nil {
+		return fmt.Errorf("start exit rule control loop: %w", err)
+	}
+
 	if err := mgr.Start(ctx); err != nil {
 		return fmt.Errorf("manager exited: %w", err)
 	}
