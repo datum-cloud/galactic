@@ -41,7 +41,18 @@ func attach(vpc string, table uint32, block string) Attachment {
 }
 
 func rule(ns, att string) Rule {
-	return Rule{Workload: Workload{Namespace: ns, Attachment: att}, VPC: "vpc-a"}
+	return Rule{
+		Workload: Workload{Namespace: ns, Attachment: att}, VPC: "vpc-a",
+		Holders: holders("s1", "s2", "s3", "s4", "only"),
+	}
+}
+
+func holders(names ...string) map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, n := range names {
+		out[n] = struct{}{}
+	}
+	return out
 }
 
 func newPlacer(t *testing.T, c *fakeClock) *Placer {

@@ -39,9 +39,18 @@
 //   - Candidates. The shards that are ordered are those in galactic-cni's
 //     namespace that have a status.shardSID, are Programmed and Ready, are not
 //     being deleted, and serve every translation class the node routes: they
-//     translate NAT66, and each NAT64 prefix the node is configured with. A
-//     dedicated row replaces the group for all of the workload's flows, NAT64
-//     and shared-address ones included, so a shard that cannot translate one of
+//     translate NAT66, and each NAT64 prefix the node is configured with
+//     (PublishedSID is the first tests). RulesSynced is not read: it is False
+//     for the first pass after every restart and after a failed list, and
+//     gating on it would move every dedicated workload off the shard on each
+//     rollout or blip. For a given workload a candidate also holds the
+//     workload's rule: its entry in the rule's status.shards is Applied or
+//     counts entries the shard still serves (RuleHolders, Rule.Holders), so a
+//     refused update of a working rule does not drop it. A shard that has not
+//     loaded the rule, or refused it with nothing held, holds none of its
+//     entries, so its flows would leave from the shared address. A dedicated row
+//     replaces the group for all of the workload's flows, NAT64 and
+//     shared-address ones included, so a shard that cannot translate one of
 //     those classes must not take the workload. A shard that fails any of these
 //     is dropped before ranking, not ranked and skipped, so it does not shift
 //     the order. A node that routes no NAT64 class ignores the NAT64 side and
@@ -56,9 +65,14 @@
 //     and that is not draining past its limit (see "Drain deadline"), and the
 //     standby is the next one that is not draining. Two different candidate
 //     sets give different orders.
-//   - Advertise the first and the next. The advertisement must come from both
+//   - Advertise the first and the next. This is what Advisor does for the
+//     galactic-nat shards, through BGPAdvertisements (see exitrule.Advertiser).
+//     The advertisement must come from both
 //     the first candidate in the order and the next one, or the next several:
-//     the first at the preferred route preference, the others at a lower one.
+//     the first at the preferred route preference, the others each at a
+//     strictly lower one (PreferenceLadder), as many as the ladder has rungs.
+//     BGP local preference holds only inside one iBGP domain; see
+//     docs/nat/active-active.md for where it does not.
 //     The underlay then delivers replies to the best advertiser that is alive.
 //     A shard that dies stops advertising, so replies move to the next with no
 //     dependence on any node's status, and in the usual case that is the shard
@@ -90,9 +104,13 @@
 //     drain started, status.drainStartTime, and the node treats a draining
 //     shard as not draining until that time plus the drain limit, while it can
 //     still use it, then moves every workload to the next shard together. The
-//     advertisement must read the same field: keep advertising the draining
-//     shard's prefixes at the preferred route preference until
-//     drainStartTime plus its drain limit, and only then prefer the next shard.
+//     limit is the one the shard publishes in status.drainHold (Shard.DrainHold,
+//     PublishedHold), so the nodes and the advertisement hold a shard for the
+//     same time from one value; a reader's own limit applies only to a shard
+//     that publishes none. The advertisement reads the same field: keep
+//     advertising the draining shard's prefixes at the preferred route
+//     preference until drainStartTime plus that limit, and only then prefer the
+//     next shard.
 //     Nothing the node remembers enters it, so a restart changes nothing. The
 //     deadline is evaluated on two clocks, the node's and the advertiser's, and
 //     they can differ by seconds. A shard whose status carries no drainStartTime
@@ -104,7 +122,11 @@
 //     at the preferred preference, so replies come back to a shard the node
 //     did not use. The node holds a shard's last next hop for the neighbor
 //     grace that ordinary shard groups use, ShardNeighborGrace, so one failed
-//     solicit does not cause it. The ordered-mode local-first route is the
+//     solicit does not cause it. No signal narrows it: the advertiser cannot
+//     see a node's reachability and nodes publish no placement, so it is a
+//     known limit, kept visible in the node's gap log and metric. The
+//     advertiser also cannot see the translation classes a node routes, beyond
+//     NAT66; see docs/nat/active-active.md. The ordered-mode local-first route is the
 //     other known case, where the node sends a ruled workload to the local
 //     shard whatever its active shard is.
 //   - Failback (current behavior). The ranking is stateless. When a shard that

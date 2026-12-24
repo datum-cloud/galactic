@@ -199,6 +199,17 @@ func (f *fakeTable) Held() (map[uint32][]netip.Prefix, error) {
 	return out, nil
 }
 
+func (f *fakeTable) Draining() (map[netip.Prefix]time.Duration, error) {
+	out := map[netip.Prefix]time.Duration{}
+	now := f.clock.Now()
+	for p, fp := range f.prefixes {
+		if fp.draining && now.Before(fp.deadline) {
+			out[p] = fp.deadline.Sub(now)
+		}
+	}
+	return out, nil
+}
+
 // live returns the prefixes that are not draining.
 func (f *fakeTable) live() map[string]bool {
 	out := map[string]bool{}

@@ -7,6 +7,7 @@ package exitrule
 import (
 	"net/netip"
 	"slices"
+	"time"
 
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natmap"
@@ -52,7 +53,24 @@ func (c *Controller) put(r *bgpv1alpha1.EgressExitRule, st *ruleState, blocks []
 			drained = append(drained, p)
 		}
 	}
-	st.programmed, st.prefixes, st.cut, st.obj = true, newSet, cutSet, r
+	// A removed prefix keeps claiming replies, so it keeps being advertised, until
+	// its drain deadline; one that was suspended was already withdrawn and stays
+	// so. A prefix that came back, or became suspended, is no longer draining.
+	for p := range newSet {
+		delete(st.draining, p)
+	}
+	if c.opt.Drain > 0 {
+		for _, p := range drained {
+			if _, wasCut := st.cut[p]; wasCut {
+				continue
+			}
+			if st.draining == nil {
+				st.draining = map[netip.Prefix]time.Time{}
+			}
+			st.draining[p] = c.opt.Now().Add(c.opt.Drain)
+		}
+	}
+	st.programmed, st.written, st.prefixes, st.cut, st.obj = true, true, newSet, cutSet, r
 	st.blocks, st.allow, st.bases = blocks, slices.Clone(want), slices.Clone(bases)
 	st.v4, st.v6, st.suspended = v4n, v6n, int32(len(suspended))
 	c.event(r, EventAddressApplied, added)

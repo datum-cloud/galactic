@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	"go.datum.net/galactic/internal/exitplacement"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natmap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natprog"
 )
@@ -69,13 +70,17 @@ type Table interface {
 	Reap() (int, error)
 	ReapSessions() (int, error)
 	Held() (map[uint32][]netip.Prefix, error)
+	// Draining returns the time each draining prefix has left to claim replies.
+	Draining() (map[netip.Prefix]time.Duration, error)
 }
 
 // Shard is this node's EgressShard as the loop needs it.
 type Shard struct {
 	Name      string
 	Namespace string
-	Labels    map[string]string
+	// UID owns what the shard advertises, so deleting the shard deletes it.
+	UID    types.UID
+	Labels map[string]string
 
 	// Programmed is set once the datapath translates with the shard's
 	// identity. ServesIPv4 and ServesIPv6 say which families that identity has
@@ -99,10 +104,20 @@ type Options struct {
 	Table    Table
 	Shards   ShardSource
 	Recorder events.EventRecorder
+	// Advertiser, when set, advertises the exit prefixes the shard serves into
+	// the fabric. Nil turns the advertisement off.
+	Advertiser Advertiser
 
 	// Drain is how long a removed prefix keeps claiming replies. It must not
 	// exceed the table's drain limit.
 	Drain time.Duration
+	// PlacementDrain is how long a draining shard keeps its workloads' prefixes
+	// at the preferred preference, measured from the shard's published drain
+	// start. The shard publishes it in status.drainHold, which the compute nodes
+	// and the advertisement read, so it need not match any node setting; the
+	// value here is the fallback for a shard that publishes none. Zero means
+	// exitplacement.DefaultDrainLimit.
+	PlacementDrain time.Duration
 	// Grace is how long a rule keeps its entries while its workload's
 	// attachment is missing, such as between a replacement's delete and
 	// create.
@@ -123,6 +138,14 @@ type ruleState struct {
 	v4, v6     int32
 	suspended  int32
 	cut        map[netip.Prefix]struct{}
+	// written is set once this process wrote the rule's entries, so prefixes,
+	// cut and draining describe the table and not a rule adopted after a restart
+	// whose suspensions are not known yet.
+	written bool
+	// draining holds each prefix the operator removed from the rule, until its
+	// drain deadline. The table keeps it claiming replies until then, so the
+	// shard keeps advertising it.
+	draining   map[netip.Prefix]time.Time
 	graceUntil time.Time
 	// refused is the reason the rule was last refused, by the table or by a
 	// check, so a refusal is evented once and not on every retry.
@@ -165,9 +188,27 @@ type Controller struct {
 	// unmarked is when each peer advertisement was first seen without a
 	// source-check mark, which bounds the grace a new neighbour gets.
 	unmarked map[string]time.Time
+	// advisor orders the candidate shards of each workload; advRecheck is the
+	// next drain limit it reports.
+	advisor    *exitplacement.Advisor
+	advRecheck time.Time
+	// fence is the set of platform addresses a rule's prefixes must not overlap,
+	// read at the start of each pass.
+	fence *platformFence
+	// advertised is set when a pass reached the advertisement. lastShard and
+	// lastRanks are what the last good pass advertised, which a pass that fails
+	// first renews; see renewAdvertisements.
+	advertised bool
+	lastShard  Shard
+	lastRanks  [][]netip.Prefix
 
 	kickCh chan struct{}
 }
+
+// clockFunc adapts a function to exitplacement.Clock.
+type clockFunc func() time.Time
+
+func (f clockFunc) Now() time.Time { return f() }
 
 // New returns a Controller.
 func New(opt Options) *Controller {
@@ -177,10 +218,20 @@ func New(opt Options) *Controller {
 	if opt.Recorder == nil {
 		opt.Recorder = &events.FakeRecorder{}
 	}
+	limit := opt.PlacementDrain
+	if limit == 0 {
+		limit = exitplacement.DefaultDrainLimit
+	}
+	advisor, err := exitplacement.NewAdvisor(clockFunc(opt.Now), limit)
+	if err != nil {
+		// The caller validates the limit; a bad one must not stop the loop.
+		slog.Error("Exit prefix advertisement uses the default drain limit", "err", err)
+		advisor, _ = exitplacement.NewAdvisor(clockFunc(opt.Now), exitplacement.DefaultDrainLimit)
+	}
 	return &Controller{
 		opt: opt, states: map[types.NamespacedName]*ruleState{}, ids: map[uint32]bool{},
-		unmarked: map[string]time.Time{},
-		kickCh:   make(chan struct{}, 1),
+		unmarked: map[string]time.Time{}, advisor: advisor,
+		kickCh: make(chan struct{}, 1),
 	}
 }
 
@@ -373,6 +424,7 @@ func (c *Controller) drop(key types.NamespacedName, st *ruleState) error {
 	c.event(st.obj, EventAddressRemoved, sortedKeys(st.prefixes))
 	c.ids[st.id] = false
 	st.programmed, st.fp, st.prefixes, st.graceUntil, st.cut = false, "", nil, time.Time{}, nil
+	st.written, st.draining = false, nil
 	st.blocks, st.allow, st.bases = nil, nil, nil
 	st.v4, st.v6, st.suspended = 0, 0, 0
 	return nil
@@ -386,6 +438,8 @@ func classify(err error) string {
 		return ReasonAddressInUse
 	case errors.Is(err, natmap.ErrExitReserved):
 		return ReasonCoversNodeAddress
+	case errors.Is(err, errPlatformAddress):
+		return ReasonCoversPlatformAddress
 	}
 	return ReasonWriteFailed
 }
@@ -405,14 +459,23 @@ func (c *Controller) apply(r *bgpv1alpha1.EgressExitRule, st *ruleState, wl work
 	blocks := exitBlocks(wl, shard)
 	bases := desiredBases(r)
 	fp := fingerprint(want, suspended, blocks, bases)
-	if st.programmed && st.fp == fp {
+	// The fence is checked on every pass, not only when the rule changes: a shard
+	// created later can come to own an address the rule already holds.
+	err := c.fence.check(want)
+	if err == nil && st.programmed && st.fp == fp {
 		st.generation, st.graceUntil, st.refused = r.Generation, time.Time{}, ""
 		return outcome{selected: true, applied: true, reason: ReasonApplied, generation: r.Generation,
 			v4: st.v4, v6: st.v6, suspended: st.suspended}, false
 	}
 
-	if err := c.put(r, st, blocks, want, suspended, bases, v4n, v6n); err != nil {
+	if err == nil {
+		err = c.put(r, st, blocks, want, suspended, bases, v4n, v6n)
+	}
+	if err != nil {
 		out.reason, out.message = classify(err), err.Error()
+		// The entries the shard holds stay in place and are reported with the
+		// counts of out, so the shard stays a holder of the rule
+		// (exitplacement.RuleHolders) although the rule is not applied.
 		c.refusal(r, st, out.reason, err.Error())
 		// A refused write must not hold back what tightens the rule: the
 		// prefixes the operator removed or cut off are written on their own,
@@ -480,6 +543,18 @@ func selects(r *bgpv1alpha1.EgressExitRule, shard Shard) bool {
 // shard, removes what the others and the deleted ones held, and reports each
 // rule's per-shard status.
 func (c *Controller) Sync(ctx context.Context) (Result, error) {
+	c.advertised = false
+	res, err := c.syncPass(ctx)
+	if err != nil && !c.advertised {
+		// The pass failed on a read before it reached the advertisement: keep what
+		// is advertised alive from the last good desired set.
+		c.renewAdvertisements(ctx)
+		res.Next = c.next()
+	}
+	return res, err
+}
+
+func (c *Controller) syncPass(ctx context.Context) (Result, error) {
 	now := c.opt.Now()
 	var res Result
 	shard, ok, err := c.opt.Shards.Shard(ctx)
@@ -489,6 +564,8 @@ func (c *Controller) Sync(ctx context.Context) (Result, error) {
 	if !ok || !shard.Programmed {
 		c.reportSynced(ctx, shard, ok, false, bgpv1alpha1.RulesSyncedReasonSyncing,
 			"this shard has no programmed identity yet")
+		// A shard with no identity is no candidate, so it advertises nothing.
+		c.withdrawAdvertisements(ctx, shard)
 		return res, nil
 	}
 	if !c.synced {
@@ -520,6 +597,11 @@ func (c *Controller) Sync(ctx context.Context) (Result, error) {
 	if err := c.opt.Client.List(ctx, &shardList); err != nil {
 		return res, fmt.Errorf("list EgressShards: %w", err)
 	}
+	fence, err := loadFence(ctx, c.opt.Client, shardList.Items)
+	if err != nil {
+		return res, err
+	}
+	c.fence = fence
 	liveShards := map[string]bool{shard.Name: true}
 	for i := range shardList.Items {
 		liveShards[shardList.Items[i].Name] = true
@@ -577,21 +659,9 @@ func (c *Controller) Sync(ctx context.Context) (Result, error) {
 		outcomes[key] = out
 	}
 
-	if due := c.takeDue(now); len(due) > 0 {
-		n, err := c.opt.Table.Reap()
-		switch {
-		case err != nil:
-			errs = append(errs, fmt.Errorf("reap expired prefixes: %w", err))
-			res.Retry = true
-		case n == 0:
-			// Nothing was ready: the table's deadline is a little later than
-			// the loop's. Try again shortly rather than wait for an event.
-			for _, d := range due {
-				if d.tries < reapRetries {
-					c.drains = append(c.drains, drainDeadline{at: now.Add(reapRetryAfter), tries: d.tries + 1})
-				}
-			}
-		}
+	if err := c.reapDue(now); err != nil {
+		errs = append(errs, err)
+		res.Retry = true
 	}
 
 	for _, r := range rules {
@@ -601,6 +671,16 @@ func (c *Controller) Sync(ctx context.Context) (Result, error) {
 			res.Retry = true
 		}
 	}
+
+	// The advertisement follows what the shards have published, so it runs after
+	// this pass's status writes; the event those writes cause runs it again once
+	// they are visible.
+	advRecheck, err := c.advertise(ctx, shard, rules, shardList.Items)
+	if err != nil {
+		errs = append(errs, err)
+		res.Retry = true
+	}
+	c.advRecheck = advRecheck
 
 	c.synced = true
 	res.Synced = true
@@ -667,6 +747,9 @@ func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule,
 
 	rs, err := resolve(ctx, c.opt.Client, r, shard.Namespace, peers)
 	if err != nil {
+		// A failed read leaves the rule's held entries in place and reports their
+		// counts, so an apiserver blip does not take the shard out of the holders
+		// of a workload it still serves.
 		return outcome{selected: true, reason: ReasonWriteFailed, message: err.Error(),
 			generation: st.generation, v4: st.v4, v6: st.v6, suspended: st.suspended}, nil, true
 	}
@@ -806,6 +889,11 @@ func (c *Controller) adopt(rules []*bgpv1alpha1.EgressExitRule) error {
 	if err != nil {
 		return fmt.Errorf("read the exit tables: %w", err)
 	}
+	draining, err := c.opt.Table.Draining()
+	if err != nil {
+		return fmt.Errorf("read the draining exit prefixes: %w", err)
+	}
+	now := c.opt.Now()
 	ids := make([]uint32, 0, len(held))
 	for id := range held {
 		ids = append(ids, id)
@@ -833,7 +921,30 @@ func (c *Controller) adopt(rules []*bgpv1alpha1.EgressExitRule) error {
 			continue
 		}
 		c.ids[id] = true
-		c.states[keyOf(owner)] = &ruleState{id: id, obj: owner, prefixes: setOf(held[id]), programmed: true}
+		// A prefix the previous process was already draining keeps the table's own
+		// deadline for its advertisement: given a fresh full drain it would be
+		// advertised after the table stopped claiming it, over a rule that took
+		// the address.
+		st := &ruleState{id: id, obj: owner, programmed: true, prefixes: map[netip.Prefix]struct{}{}}
+		for _, p := range held[id] {
+			if left, drains := draining[p]; drains {
+				if st.draining == nil {
+					st.draining = map[netip.Prefix]time.Time{}
+				}
+				st.draining[p] = now.Add(left)
+				c.drains = append(c.drains, drainDeadline{at: now.Add(left)})
+				continue
+			}
+			st.prefixes[p] = struct{}{}
+			// The entries held are reported with the status, so the shard stays a
+			// holder of the rule while a refused write leaves them as they are.
+			if p.Addr().Is4() {
+				st.v4++
+			} else {
+				st.v6++
+			}
+		}
+		c.states[keyOf(owner)] = st
 	}
 	c.adopted = true
 	return nil
@@ -868,6 +979,7 @@ func (c *Controller) next() time.Time {
 	for _, st := range c.states {
 		consider(st.graceUntil)
 	}
+	consider(c.advRecheck)
 	now := c.opt.Now()
 	for _, first := range c.unmarked {
 		if end := first.Add(peerGrace); end.After(now) {
@@ -875,6 +987,28 @@ func (c *Controller) next() time.Time {
 		}
 	}
 	return next
+}
+
+// reapDue reaps the prefixes whose drain deadline has passed. When the table has
+// nothing ready, its deadline is a little later than the loop's, so it tries
+// again shortly rather than wait for an event.
+func (c *Controller) reapDue(now time.Time) error {
+	due := c.takeDue(now)
+	if len(due) == 0 {
+		return nil
+	}
+	n, err := c.opt.Table.Reap()
+	switch {
+	case err != nil:
+		return fmt.Errorf("reap expired prefixes: %w", err)
+	case n == 0:
+		for _, d := range due {
+			if d.tries < reapRetries {
+				c.drains = append(c.drains, drainDeadline{at: now.Add(reapRetryAfter), tries: d.tries + 1})
+			}
+		}
+	}
+	return nil
 }
 
 // SweepSessions removes expired dedicated sessions and gives their places

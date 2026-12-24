@@ -60,7 +60,9 @@ func exitShard(name, sid string) bgpv1alpha1.EgressShard {
 	s := bgpv1alpha1.EgressShard{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNamespace}}
 	s.Status.ShardSID = sid
 	s.Status.ShardAddressIPv6 = "2001:db8:ffff::1"
-	for _, t := range []string{bgpv1alpha1.ConditionTypeProgrammed, bgpv1alpha1.ConditionTypeReady} {
+	for _, t := range []string{
+		bgpv1alpha1.ConditionTypeProgrammed, bgpv1alpha1.ConditionTypeReady, bgpv1alpha1.ConditionTypeRulesSynced,
+	} {
 		s.Status.Conditions = append(s.Status.Conditions, metav1.Condition{Type: t, Status: metav1.ConditionTrue})
 	}
 	return s
@@ -72,6 +74,12 @@ func exitRule() bgpv1alpha1.EgressExitRule {
 	r := bgpv1alpha1.EgressExitRule{ObjectMeta: metav1.ObjectMeta{Name: "rule-" + att, Namespace: "ops"}}
 	r.Spec.WorkloadRef = bgpv1alpha1.EgressExitWorkloadRef{
 		Namespace: exitTestProject, VPCRef: exitTestVPC, VPCAttachmentRef: att,
+	}
+	// Every test shard holds the rule unless a test says otherwise.
+	for i := 1; i <= 6; i++ {
+		r.Status.Shards = append(r.Status.Shards, bgpv1alpha1.EgressExitRuleShardStatus{
+			Name: fmt.Sprintf("s%d", i), Applied: true,
+		})
 	}
 	return r
 }
