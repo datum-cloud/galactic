@@ -590,7 +590,7 @@ func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule,
 	case conflict != "":
 		return refuse(ReasonConflicting, "the rule's addresses overlap an older rule's ("+conflict+
 			"); it programs nothing")
-	case rs.refuse != "" && !(rs.refuseGrace && st.programmed):
+	case rs.refuse != "" && (!rs.refuseGrace || !st.programmed):
 		return refuse(rs.refuse, rs.refuseMsg)
 	case rs.unresolved || rs.refuse != "":
 		// The workload's attachment is missing, or its recreated advertisement

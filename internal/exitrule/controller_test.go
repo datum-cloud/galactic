@@ -431,7 +431,7 @@ func TestRulesSyncedIsFalseUntilTheFirstPassAndReadyIsUntouched(t *testing.T) {
 	// The shard has no programmed identity yet.
 	e.src.shard.Programmed = false
 	var sh bgpv1alpha1.EgressShard
-	key := client.ObjectKey{Namespace: testSysNS, Name: "shard-a"}
+	key := client.ObjectKey{Namespace: testSysNS, Name: shardA}
 	if err := e.c.Get(context.Background(), key, &sh); err != nil {
 		t.Fatal(err)
 	}

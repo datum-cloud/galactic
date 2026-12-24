@@ -36,6 +36,7 @@ const (
 	testNode    = "node-1"
 	testPrefix  = "192.0.2.0/24"
 	poolLabel   = "pool"
+	shardA      = "shard-a"
 	eligTrue    = "true"
 	eligFalse   = "false"
 	testSysNS   = "galactic-system"
@@ -275,7 +276,8 @@ func (l *applyLog) apply(ctx context.Context, c client.Client, sub string, obj r
 		return err
 	}
 	var cur bgpv1alpha1.EgressExitRule
-	if err := c.Get(ctx, client.ObjectKey{Namespace: body.Metadata.Namespace, Name: body.Metadata.Name}, &cur); err != nil {
+	key := client.ObjectKey{Namespace: body.Metadata.Namespace, Name: body.Metadata.Name}
+	if err := c.Get(ctx, key, &cur); err != nil {
 		return err
 	}
 	if l.owned == nil {
@@ -284,7 +286,9 @@ func (l *applyLog) apply(ctx context.Context, c client.Client, sub string, obj r
 	mine := map[string]bool{}
 	for _, sh := range in.Shards {
 		mine["shard/"+sh.Name] = true
-		i := slices.IndexFunc(cur.Status.Shards, func(x bgpv1alpha1.EgressExitRuleShardStatus) bool { return x.Name == sh.Name })
+		i := slices.IndexFunc(cur.Status.Shards, func(x bgpv1alpha1.EgressExitRuleShardStatus) bool {
+			return x.Name == sh.Name
+		})
 		if i < 0 {
 			cur.Status.Shards = append(cur.Status.Shards, sh)
 		} else {
@@ -452,11 +456,11 @@ type env struct {
 func newEnv(t *testing.T, objs ...client.Object) *env {
 	t.Helper()
 	e := &env{t: t, clock: &clock{now: t0.Add(time.Hour)}}
-	objs = append(objs, newShardObj("shard-a", "a"))
+	objs = append(objs, newShardObj(shardA, "a"))
 	e.c, e.applies = newClient(t, objs...)
 	e.table = newFakeTable(e.clock)
 	e.rec = events.NewFakeRecorder(1000)
-	e.src = &fakeShards{shard: shardFor("shard-a", "a"), ok: true}
+	e.src = &fakeShards{shard: shardFor(shardA, "a"), ok: true}
 	e.ctl = New(Options{Client: e.c, Table: e.table, Shards: e.src, Recorder: e.rec,
 		Drain: 5 * time.Minute, Grace: 2 * time.Minute, Now: e.clock.Now})
 	return e
@@ -482,7 +486,7 @@ func (e *env) rule(name string) *bgpv1alpha1.EgressExitRule {
 
 func (e *env) shardEntry(rule string) (bgpv1alpha1.EgressExitRuleShardStatus, bool) {
 	for _, s := range e.rule(rule).Status.Shards {
-		if s.Name == "shard-a" {
+		if s.Name == shardA {
 			return s, true
 		}
 	}

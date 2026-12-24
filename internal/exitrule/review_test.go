@@ -199,7 +199,7 @@ func TestStatusIsAppliedPerShardWithOnlyItsOwnEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := e.rule("r1").Status.Shards
-	if len(got) != 1 || got[0].Name != "shard-a" {
+	if len(got) != 1 || got[0].Name != shardA {
 		t.Errorf("status shards after shard-b left = %+v", got)
 	}
 }
@@ -219,8 +219,9 @@ func TestEntriesOfShardsThatNoLongerExistArePruned(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.sync()
-	var names []string
-	for _, s := range e.rule("r1").Status.Shards {
+	shards := e.rule("r1").Status.Shards
+	names := make([]string, 0, len(shards))
+	for _, s := range shards {
 		names = append(names, s.Name)
 	}
 	slices.Sort(names)
@@ -274,7 +275,7 @@ func TestCreationTimeTieBreaksOnNamespaceAndName(t *testing.T) {
 					t.Fatal(err)
 				}
 				for _, s := range r.Status.Shards {
-					if s.Name == "shard-a" {
+					if s.Name == shardA {
 						return s
 					}
 				}
