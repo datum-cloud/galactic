@@ -458,7 +458,14 @@ func (c *Controller) apply(r *bgpv1alpha1.EgressExitRule, st *ruleState, wl work
 
 	if entries := setOf(append(slices.Clone(want), suspended...)); len(entries) > natmap.ExitMaxPrefixes {
 		out.reason = ReasonTooManyEntries
-		out.message = fmt.Sprintf("%d exit entries exceed the limit of %d", len(entries), natmap.ExitMaxPrefixes)
+		out.message = fmt.Sprintf("%d exit entries exceed the limit of %d; the update was refused as a whole",
+			len(entries), natmap.ExitMaxPrefixes)
+		// A refused update must not hold back what tightens the rule, so the
+		// removals and suspensions are written to the entries held.
+		if c.holdUpdate(r, st) {
+			out.v4, out.v6, out.suspended = st.v4, st.v6, st.suspended
+			out.message += "; the spec's removals and suspensions were applied to the entries held"
+		}
 		return out, false
 	}
 
