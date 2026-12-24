@@ -488,7 +488,44 @@ func newTUNResponder(t *testing.T, pod testNS) *tunResponder {
 	})
 	t.Cleanup(func() { _ = r.f.Close() })
 	go r.run()
+	waitLinkLive(t, pod, tunName)
 	return r
+}
+
+// waitLinkLive blocks until the link in n has carrier and its operational
+// state has left down. Attaching to a TUN device raises carrier at once, but
+// the kernel swaps in the device's transmit queue and settles its operational
+// state from a work item. A packet routed to the device before then is
+// dropped and never retransmitted, so a probe sent right after the attach can
+// get no reply on a slow runner.
+func waitLinkLive(t *testing.T, n testNS, name string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	var last string
+	for {
+		n.do(t, func() error {
+			l, err := netlink.LinkByName(name)
+			if err != nil {
+				last = err.Error()
+				return nil
+			}
+			a := l.Attrs()
+			settled := a.OperState != netlink.OperDown && a.OperState != netlink.OperLowerLayerDown
+			if a.RawFlags&unix.IFF_LOWER_UP != 0 && settled {
+				last = ""
+				return nil
+			}
+			last = fmt.Sprintf("flags %v, operstate %v", a.Flags, a.OperState)
+			return nil
+		})
+		if last == "" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("link %q not live after 10s: %s", name, last)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func (r *tunResponder) run() {
