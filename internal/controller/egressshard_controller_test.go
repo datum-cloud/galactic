@@ -1155,10 +1155,10 @@ func TestEgressShardReconciler_PublishesProcessStartAsActiveSince(t *testing.T) 
 	}
 }
 
-// A status write that fails means the shard was cut off from the API server.
-// The next write that succeeds publishes the time it came back, so readers
-// hold the shard though no condition changed.
-func TestEgressShardReconciler_ActiveSinceMovesAfterAFailedStatusWrite(t *testing.T) {
+// A failed status write is not a gap by itself: the probe decides, after the
+// cut-off threshold. A write that fails to reach the API server and then
+// succeeds leaves activeSince where it was, so a blip holds no shard.
+func TestEgressShardReconciler_AFailedStatusWriteAloneDoesNotMoveActiveSince(t *testing.T) {
 	scheme := nat66TestScheme(t)
 	started := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	back := started.Add(time.Hour)
@@ -1194,12 +1194,7 @@ func TestEgressShardReconciler_ActiveSinceMovesAfterAFailedStatusWrite(t *testin
 	if err != nil {
 		t.Fatalf("pass after the failure: Reconcile() error = %v", err)
 	}
-	if got.Status.ActiveSince == nil || !got.Status.ActiveSince.Time.Equal(back) {
-		t.Fatalf("ActiveSince = %v, want the time the shard came back, %v", got.Status.ActiveSince, back)
-	}
-
-	now = back.Add(time.Hour)
-	if got, err = reconcileShard(t, r, c); err != nil || !got.Status.ActiveSince.Time.Equal(back) {
-		t.Fatalf("a later healthy pass moved ActiveSince to %v (err %v), want %v", got.Status.ActiveSince, err, back)
+	if got.Status.ActiveSince == nil || !got.Status.ActiveSince.Time.Equal(started) {
+		t.Fatalf("ActiveSince = %v after one failed write, want the process start %v", got.Status.ActiveSince, started)
 	}
 }

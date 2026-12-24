@@ -177,10 +177,9 @@ type EgressShardReconciler struct {
 	// defaultProbeInterval. A cut-off shorter than this can go unseen.
 	ProbeInterval time.Duration
 
-	// gapSeq counts the times this shard's host lost the API server and got it
-	// back: a connectivity error on a status write, and a failed probe followed
-	// by a good one. A shard whose last published sequence differs publishes
-	// activeSince as now.
+	// gapSeq counts the times this shard's host lost the API server for at
+	// least CutOffAfter and got it back, as the probe sees it. A shard whose
+	// last published sequence differs publishes activeSince as now.
 	gapSeq atomic.Uint64
 
 	// gapSeen is the gapSeq each shard last published. Guarded by syncMu.
@@ -516,9 +515,8 @@ func (r *EgressShardReconciler) publish(ctx context.Context, shard *bgpv1alpha1.
 	setEgressShardCondition(shardCopy, programmed)
 
 	if err := r.Status().Update(ctx, shardCopy); err != nil {
-		if isConnectivityError(err) {
-			r.gapSeq.Add(1)
-		}
+		// A failed write is not a gap by itself: the probe decides, so a blip
+		// shorter than CutOffAfter moves nothing.
 		return fmt.Errorf("update EgressShard %s/%s status: %w", shard.Namespace, shard.Name, err)
 	}
 	if r.gapSeen == nil {
