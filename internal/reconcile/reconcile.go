@@ -225,6 +225,7 @@ func (r *Reconciler) BuildDesiredRouterExcluding(
 			Prefixes:        prefixes,
 			Communities:     communities,
 			LocalPreference: int32PtrToUint32Ptr(adv.Spec.LocalPreference),
+			MED:             int32PtrToUint32Ptr(adv.Spec.MED),
 			NextHop:         nextHop,
 			SRv6SID:         srv6SID,
 			VRFID:           adv.Spec.VRFID,

@@ -15,6 +15,14 @@ import "time"
 // bounds the routes one workload adds to the fabric. 100 is BGP's default.
 var PreferenceLadder = []int32{200, 100, 50, 25}
 
+// MEDLadder is the BGP MULTI_EXIT_DISC of each rung of PreferenceLadder, with
+// the same index. Local preference is honored only inside one iBGP domain, so
+// each advertisement also carries a MED, which a direct eBGP neighbor compares
+// among paths from one AS, where lower wins. It orders the rungs the way local
+// preference does, the first shard lowest, and a router never reaches it while
+// the local preferences differ.
+var MEDLadder = []int32{0, 100, 200, 300}
+
 const (
 	// LeaseTTL is how long an advertised exit prefix lives without renewal: three
 	// renewal periods, so one missed pass does not withdraw a route, and a shard

@@ -158,6 +158,16 @@ type BGPAdvertisementSpec struct {
 	// +kubebuilder:validation:Minimum=0
 	LocalPreference *int32 `json:"localPreference,omitempty"`
 
+	// MED sets the BGP MULTI_EXIT_DISC attribute on all advertised prefixes; the
+	// lower value is preferred. Unlike localPreference it crosses an eBGP session
+	// to the immediate neighbor AS, where the decision process compares it among
+	// paths from that AS, after local preference and AS path length. It is not
+	// passed on over a further eBGP hop. Honored by the galactic-router
+	// implementation only.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	MED *int32 `json:"med,omitempty"`
+
 	// VRFID is the PoP-local VRF identifier this advertisement's SRv6 SID
 	// resolves into, carried in the SID's 12-bit Argument field, so it ranges
 	// from 1 to 4095; see docs/cni/architecture.md#srv6-sid-encoding.

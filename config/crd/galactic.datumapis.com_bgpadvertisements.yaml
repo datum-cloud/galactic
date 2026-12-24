@@ -151,6 +151,17 @@ spec:
                 format: int32
                 minimum: 0
                 type: integer
+              med:
+                description: |-
+                  MED sets the BGP MULTI_EXIT_DISC attribute on all advertised prefixes; the
+                  lower value is preferred. Unlike localPreference it crosses an eBGP session
+                  to the immediate neighbor AS, where the decision process compares it among
+                  paths from that AS, after local preference and AS path length. It is not
+                  passed on over a further eBGP hop. Honored by the galactic-router
+                  implementation only.
+                format: int32
+                minimum: 0
+                type: integer
               originateFrom:
                 description: |-
                   OriginateFrom defines how routes are sourced from a local interface or kernel table.

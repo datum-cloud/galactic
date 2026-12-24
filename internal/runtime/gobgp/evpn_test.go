@@ -174,3 +174,68 @@ func advNames(advs []model.DesiredAdvertisement) []string {
 	slices.Sort(names)
 	return names
 }
+
+// The path built for an advertisement carries its MED next to its local
+// preference. With the preferences equal, as across an eBGP border or after a
+// policy rewrites them, the lowest MED decides, and it picks the rung that
+// local preference picks.
+func TestBuildEVPNPathsCarriesMEDInRungOrder(t *testing.T) {
+	b := newTestBgpServer(t)
+	lps := []uint32{200, 100, 50, 25}
+	meds := []uint32{0, 100, 200, 300}
+	prefixes := []string{"2001:db8:1::1/128", "2001:db8:1::2/128", "2001:db8:1::3/128", "2001:db8:1::4/128"}
+	for i := range prefixes {
+		adv := evpnAdv(fmt.Sprintf("rung-%d", i), "", prefixes[i])
+		adv.LocalPreference, adv.MED = &lps[i], &meds[i]
+		if err := buildEVPNPaths(b, adv, testRouterID1, false); err != nil {
+			t.Fatalf("rung %d: %v", i, err)
+		}
+	}
+	gotLP, gotMED := map[string]uint32{}, map[string]uint32{}
+	err := b.ListPath(apiutil.ListPathRequest{TableType: api.TableType_TABLE_TYPE_GLOBAL, Family: bgp.RF_EVPN},
+		func(nlri bgp.NLRI, paths []*apiutil.Path) {
+			route := nlri.(*bgp.EVPNNLRI).RouteTypeData.(*bgp.EVPNIPPrefixRoute)
+			key := fmt.Sprintf("%s/%d", route.IPPrefix, route.IPPrefixLength)
+			for _, a := range paths[0].Attrs {
+				switch v := a.(type) {
+				case *bgp.PathAttributeLocalPref:
+					gotLP[key] = v.Value
+				case *bgp.PathAttributeMultiExitDisc:
+					gotMED[key] = v.Value
+				}
+			}
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, p := range prefixes {
+		if gotMED[p] != meds[i] || gotLP[p] != lps[i] {
+			t.Errorf("%s: MED %d preference %d, want %d and %d", p, gotMED[p], gotLP[p], meds[i], lps[i])
+		}
+		for j := i + 1; j < len(prefixes); j++ {
+			if gotMED[p] >= gotMED[prefixes[j]] || gotLP[p] <= gotLP[prefixes[j]] {
+				t.Errorf("rung %d does not beat rung %d on both MED and preference", i, j)
+			}
+		}
+	}
+}
+
+// An advertisement without a MED builds a path without the attribute, so every
+// other advertisement is unchanged.
+func TestBuildEVPNPathsOmitsMEDWhenUnset(t *testing.T) {
+	b := newTestBgpServer(t)
+	if err := buildEVPNPaths(b, evpnAdv("plain", "", "2001:db8:2::1/128"), testRouterID1, false); err != nil {
+		t.Fatal(err)
+	}
+	err := b.ListPath(apiutil.ListPathRequest{TableType: api.TableType_TABLE_TYPE_GLOBAL, Family: bgp.RF_EVPN},
+		func(_ bgp.NLRI, paths []*apiutil.Path) {
+			for _, a := range paths[0].Attrs {
+				if _, ok := a.(*bgp.PathAttributeMultiExitDisc); ok {
+					t.Errorf("path carries a MED without one set")
+				}
+			}
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

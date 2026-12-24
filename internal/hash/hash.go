@@ -53,6 +53,7 @@ type sortableAdvertisement struct {
 	Prefixes        []string
 	Communities     []string
 	LocalPreference *uint32
+	MED             *uint32
 	NextHop         string
 	SRv6SID         string
 	VRFID           *int32
@@ -139,6 +140,7 @@ func toSortable(r model.DesiredRouter) sortableRouter {
 			Prefixes:        sorted(a.Prefixes),
 			Communities:     sorted(a.Communities),
 			LocalPreference: a.LocalPreference,
+			MED:             a.MED,
 			NextHop:         a.NextHop,
 			SRv6SID:         a.SRv6SID,
 			VRFID:           a.VRFID,

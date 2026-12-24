@@ -226,6 +226,11 @@ func (in *BGPAdvertisementSpec) DeepCopyInto(out *BGPAdvertisementSpec) {
 		*out = new(int32)
 		**out = **in
 	}
+	if in.MED != nil {
+		in, out := &in.MED, &out.MED
+		*out = new(int32)
+		**out = **in
+	}
 	if in.VRFID != nil {
 		in, out := &in.VRFID, &out.VRFID
 		*out = new(int32)

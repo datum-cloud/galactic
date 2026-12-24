@@ -169,6 +169,9 @@ func buildEVPNPaths(b *gobgpserver.BgpServer, adv model.DesiredAdvertisement, ro
 		if adv.LocalPreference != nil {
 			attrs = append(attrs, bgp.NewPathAttributeLocalPref(*adv.LocalPreference))
 		}
+		if adv.MED != nil {
+			attrs = append(attrs, bgp.NewPathAttributeMultiExitDisc(*adv.MED))
+		}
 
 		paths = append(paths, &apiutil.Path{
 			Family:     bgp.RF_EVPN,

@@ -241,3 +241,26 @@ func TestPlanIgnoresAShardThatDoesNotHoldTheRule(t *testing.T) {
 		t.Fatalf("placement %+v, want a gap while no shard holds the rule", pl)
 	}
 }
+
+// The MED of a rung orders the shards the way its local preference does, for
+// every pair of rungs, so a router that compares MED instead of local
+// preference chooses the same shard.
+func TestMEDLadderOrdersEveryRungLikeThePreferenceLadder(t *testing.T) {
+	if len(MEDLadder) != len(PreferenceLadder) {
+		t.Fatalf("MED ladder has %d rungs, preference ladder %d", len(MEDLadder), len(PreferenceLadder))
+	}
+	for i := range PreferenceLadder {
+		for j := i + 1; j < len(PreferenceLadder); j++ {
+			if PreferenceLadder[i] <= PreferenceLadder[j] {
+				t.Fatalf("preference of rung %d is not above rung %d", i, j)
+			}
+			if MEDLadder[i] >= MEDLadder[j] {
+				t.Errorf("MED %d of rung %d is not below %d of rung %d, so rank %d would not win",
+					MEDLadder[i], i, MEDLadder[j], j, i)
+			}
+		}
+		if MEDLadder[i] < 0 {
+			t.Errorf("MED of rung %d is negative", i)
+		}
+	}
+}
