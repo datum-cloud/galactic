@@ -356,7 +356,9 @@ before any rewrite, so it sees the workload's own source. Traffic that takes
   attachment that holds a dedicated-egress rule gets the enforce flag. A watch
   on advertisements and on attachment interfaces runs a pass on each change.
   A pass writes new and changed rows before it removes stale ones, and sets
-  the mode last. A rule holder that turns not eligible for a moment keeps its
+  the mode last. `galactic-bgp` writes a new attachment's row itself, with the
+  enforce flag, before it attaches the egress program, when a sibling of its
+  VPC on the node is already enforced. A rule holder that turns not eligible for a moment keeps its
   row until its interface goes.
 - An attachment with no single IPv6 block has no row, so the check does not
   cover it: a guest that manages its own addresses, an IPv4-only attachment, or

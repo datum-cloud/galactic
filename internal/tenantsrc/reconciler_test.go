@@ -419,9 +419,9 @@ func (o *orderTable) ListBlocks() (map[uint32]tenantsrcmap.Block, error) {
 	return o.Filter.ListBlocks()
 }
 
-func (o *orderTable) SyncBlocks(d map[uint32]tenantsrcmap.Block) (tenantsrcmap.SyncResult, error) {
+func (o *orderTable) SyncBlocksFrom(observed, d map[uint32]tenantsrcmap.Block) (tenantsrcmap.SyncResult, error) {
 	o.calls = append(o.calls, "sync")
-	return o.Filter.SyncBlocks(d)
+	return o.Filter.SyncBlocksFrom(observed, d)
 }
 
 func (o *orderTable) SetConfig(c tenantsrcmap.Config) error {

@@ -7,7 +7,9 @@ package tenantsrcmap
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -129,6 +131,46 @@ func NewFromObjects(objs *prog.UsidObjects) *Filter {
 	})
 }
 
+// pinnedMaps closes the maps OpenPinned opened.
+type pinnedMaps []*ebpf.Map
+
+func (p pinnedMaps) Close() error {
+	errs := make([]error, 0, len(p))
+	for _, m := range p {
+		errs = append(errs, m.Close())
+	}
+	return errors.Join(errs...)
+}
+
+// OpenPinned opens the check's maps from their pins under pinDir, as a CNI
+// plugin does to write a row before the daemon's pass runs. The caller closes
+// the returned closer. The error wraps os.ErrNotExist when the running
+// datapath has no such pins.
+func OpenPinned(pinDir string) (*Filter, io.Closer, error) {
+	var (
+		opened pinnedMaps
+		t      Tables
+	)
+	for _, p := range []struct {
+		name string
+		dst  *usidmap.Table
+	}{
+		{prog.UsidMapTenantBlockTable, &t.Blocks},
+		{prog.UsidMapTenantSrcConfigTable, &t.Config},
+		{prog.UsidMapTenantSrcStats, &t.Stats},
+		{prog.UsidMapTenantSrcDenied, &t.Denied},
+	} {
+		m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, p.name), nil)
+		if err != nil {
+			_ = opened.Close()
+			return nil, nil, fmt.Errorf("tenantsrcmap: open pinned map %q: %w", p.name, err)
+		}
+		opened = append(opened, m)
+		*p.dst = usidmap.KernelTable{Map: m}
+	}
+	return New(t), opened, nil
+}
+
 func blockValue(b Block) (prog.UsidTenantBlockValue, netip.Prefix, error) {
 	p := b.Prefix
 	if !p.IsValid() || !p.Addr().Is6() || p.Addr().Is4In6() || p.Bits() < 1 {
@@ -205,6 +247,19 @@ func (r SyncResult) Changed() bool { return r.Added+r.Updated+r.Removed > 0 }
 // whose block changed is never briefly without a row. A failed write does not
 // stop the removals, and every error is returned.
 func (f *Filter) SyncBlocks(desired map[uint32]Block) (SyncResult, error) {
+	observed, err := f.ListBlocks()
+	if err != nil {
+		return SyncResult{}, err
+	}
+	return f.SyncBlocksFrom(observed, desired)
+}
+
+// SyncBlocksFrom is SyncBlocks for a caller that decided desired from the rows
+// it read earlier, observed. It removes only a row it can prove stale at
+// delete time: one that observed held, with the same value now. A row written
+// since, as galactic-bgp does for a new neighbour of an enforced VPC before the
+// next pass runs, or one rewritten, is left for the pass that sees it.
+func (f *Filter) SyncBlocksFrom(observed, desired map[uint32]Block) (SyncResult, error) {
 	want := make(map[uint32]Block, len(desired))
 	for ifindex, b := range desired {
 		_, p, err := blockValue(b)
@@ -244,6 +299,9 @@ func (f *Filter) SyncBlocks(desired map[uint32]Block) (SyncResult, error) {
 	// inherit the old block and have its traffic dropped.
 	for _, ifindex := range sortedKeys(have) {
 		if _, ok := want[ifindex]; ok {
+			continue
+		}
+		if seen, ok := observed[ifindex]; !ok || seen != have[ifindex] {
 			continue
 		}
 		if err := f.DeleteBlock(ifindex); err != nil {

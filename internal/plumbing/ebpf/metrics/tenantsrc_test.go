@@ -112,8 +112,9 @@ func (f *fakeStatus) Snapshot() tenantsrc.Snapshot { return f.snap }
 func TestTenantSrcStatusCollector(t *testing.T) {
 	eligible := tenantsrc.Eligibility{Eligible: true}
 	status := &fakeStatus{snap: tenantsrc.Snapshot{
-		Running: true,
-		Mode:    tenantsrcmap.ModeAudit,
+		Running:  true,
+		Mode:     tenantsrcmap.ModeAudit,
+		LateRows: 3,
 		Attachments: []tenantsrc.AttachmentStatus{
 			{VPC: "v1", VPCAttachment: "plain", Eligibility: eligible, Mode: tenantsrcmap.ModeAudit},
 			{VPC: "v1", VPCAttachment: "ruled", Eligibility: eligible, HoldsRule: true, Mode: tenantsrcmap.ModeEnforce},
@@ -133,6 +134,7 @@ func TestTenantSrcStatusCollector(t *testing.T) {
 	want := map[string]float64{
 		"galactic_usid_tenant_src_configured_mode":                                       1,
 		"galactic_usid_tenant_src_running":                                               1,
+		"galactic_usid_tenant_src_late_rows_total":                                       3,
 		"galactic_usid_tenant_src_attachment_mode{vpc=v1,vpc_attachment=plain}":          1,
 		"galactic_usid_tenant_src_attachment_mode{vpc=v1,vpc_attachment=ruled}":          2,
 		"galactic_usid_tenant_src_attachment_mode{vpc=v2,vpc_attachment=tap}":            0,
