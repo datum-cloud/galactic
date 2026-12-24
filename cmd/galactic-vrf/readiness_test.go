@@ -463,24 +463,29 @@ func startReadinessContainer(t *testing.T, api *readinessAPI, w *testWorker, lin
 	if err := os.WriteFile(token, []byte(thisPod), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	metricsPort, healthPort := pickPorts(t)
-	s := &sidecar{t: t, links: links, exited: make(chan struct{}),
-		metrics: "http://127.0.0.1:" + metricsPort + "/metrics",
-		health:  "http://127.0.0.1:" + healthPort + "/readyz"}
-	out := &syncBuffer{}
-	cmd := exec.CommandContext(context.WithoutCancel(t.Context()), os.Args[0], "--metrics-port="+metricsPort,
-		"--health-port="+healthPort, "--worker-socket="+w.sock, "--worker-token-file="+token, "--sweep-interval=1s")
-	cmd.Env = append(os.Environ(), envReadinessRun+"=1", envLinkDir+"="+s.links, "KUBECONFIG="+kubeconfig,
-		config.EnvVRFNodeName+"="+testNode, config.EnvVRFPodNamespace+"=envoy",
-		config.EnvVRFAttachmentSelector+"=proxy=envoy")
-	cmd.Stdout, cmd.Stderr = out, out
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		defer close(s.exited)
-		_ = cmd.Wait()
-	}()
+	var s *sidecar
+	var cmd *exec.Cmd
+	var out *syncBuffer
+	startOnFreePorts(t, func(metricsPort, healthPort string) spawned {
+		s = &sidecar{t: t, links: links, exited: make(chan struct{}),
+			metrics: "http://127.0.0.1:" + metricsPort + "/metrics",
+			health:  "http://127.0.0.1:" + healthPort + "/readyz"}
+		out = &syncBuffer{}
+		cmd = exec.CommandContext(context.WithoutCancel(t.Context()), os.Args[0], "--metrics-port="+metricsPort,
+			"--health-port="+healthPort, "--worker-socket="+w.sock, "--worker-token-file="+token, "--sweep-interval=1s")
+		cmd.Env = append(os.Environ(), envReadinessRun+"=1", envLinkDir+"="+s.links, "KUBECONFIG="+kubeconfig,
+			config.EnvVRFNodeName+"="+testNode, config.EnvVRFPodNamespace+"=envoy",
+			config.EnvVRFAttachmentSelector+"=proxy=envoy")
+		cmd.Stdout, cmd.Stderr = out, out
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		go func(c *exec.Cmd, exited chan struct{}) {
+			defer close(exited)
+			_ = c.Wait()
+		}(cmd, s.exited)
+		return spawned{exited: s.exited, out: out}
+	})
 	s.kill = func() {
 		_ = cmd.Process.Kill()
 		<-s.exited

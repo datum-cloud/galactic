@@ -196,23 +196,27 @@ func startSidecar(t *testing.T, api *apiStub, limit time.Duration, args ...strin
 		t.Fatal(err)
 	}
 
-	metricsPort, healthPort := pickPorts(t)
-	p := &sidecarProcess{exited: make(chan struct{}), out: &lockedBuffer{},
-		metrics: "http://127.0.0.1:" + metricsPort + "/metrics", health: "http://127.0.0.1:" + healthPort}
-	p.cmd = exec.CommandContext(context.WithoutCancel(t.Context()), os.Args[0], append([]string{
-		"--metrics-port=" + metricsPort, "--health-port=" + healthPort,
-		"--worker-socket=" + filepath.Join(t.TempDir(), "no-worker.sock"), "--api-socket=" + api.sock}, args...)...)
-	p.cmd.Env = append(os.Environ(), envRunSidecar+"=1", envSyncLimit+"="+limit.String(),
-		"KUBECONFIG="+path, config.EnvVRFNodeName+"=node-a",
-		config.EnvVRFPodNamespace+"=envoy", config.EnvVRFAttachmentSelector+"=galactic.datumapis.com/proxy=envoy")
-	p.cmd.Stdout, p.cmd.Stderr = p.out, p.out
-	if err := p.cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		defer close(p.exited)
-		_ = p.cmd.Wait()
-	}()
+	workerSock := filepath.Join(t.TempDir(), "no-worker.sock")
+	var p *sidecarProcess
+	startOnFreePorts(t, func(metricsPort, healthPort string) spawned {
+		p = &sidecarProcess{exited: make(chan struct{}), out: &lockedBuffer{},
+			metrics: "http://127.0.0.1:" + metricsPort + "/metrics", health: "http://127.0.0.1:" + healthPort}
+		p.cmd = exec.CommandContext(context.WithoutCancel(t.Context()), os.Args[0], append([]string{
+			"--metrics-port=" + metricsPort, "--health-port=" + healthPort,
+			"--worker-socket=" + workerSock, "--api-socket=" + api.sock}, args...)...)
+		p.cmd.Env = append(os.Environ(), envRunSidecar+"=1", envSyncLimit+"="+limit.String(),
+			"KUBECONFIG="+path, config.EnvVRFNodeName+"=node-a",
+			config.EnvVRFPodNamespace+"=envoy", config.EnvVRFAttachmentSelector+"=galactic.datumapis.com/proxy=envoy")
+		p.cmd.Stdout, p.cmd.Stderr = p.out, p.out
+		if err := p.cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		go func(p *sidecarProcess) {
+			defer close(p.exited)
+			_ = p.cmd.Wait()
+		}(p)
+		return spawned{exited: p.exited, out: p.out}
+	})
 	t.Cleanup(func() {
 		_ = p.cmd.Process.Kill()
 		<-p.exited
