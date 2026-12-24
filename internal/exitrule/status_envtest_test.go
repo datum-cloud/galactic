@@ -23,7 +23,11 @@ import (
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 )
 
-const envtestNS = "exit-status"
+const (
+	envtestNS = "exit-status"
+	nameX     = "shard-x"
+	nameY     = "shard-y"
+)
 
 // realAPI starts an API server with the EgressExitRule CRD installed. The fake
 // client cannot tell whether server-side apply of this status really removes a
@@ -77,9 +81,9 @@ func realRule() *bgpv1alpha1.EgressExitRule {
 	}
 }
 
-func resolvedOutcome(applied bool, reason string) outcome {
+func resolvedOutcome() outcome {
 	return outcome{
-		selected: true, applied: applied, reason: reason, generation: 1, v4: 1,
+		selected: true, applied: true, reason: ReasonApplied, generation: 1, v4: 1,
 		resolved: &bgpv1alpha1.EgressExitRuleResolved{VPC: "vpc-id", Block: block1},
 		conds: []metav1.Condition{
 			cond(bgpv1alpha1.EgressExitRuleConditionWorkloadResolved, metav1.ConditionTrue, "Resolved", "found"),
@@ -98,9 +102,9 @@ func TestStatusServerSideApplyAcrossShards(t *testing.T) {
 	}
 	newCtl := func() *Controller { return New(Options{Client: c}) }
 	ctl := newCtl()
-	shardX, shardY := shardFor("shard-x", "a"), shardFor("shard-y", "a")
-	live := map[string]bool{"shard-x": true, "shard-y": true}
-	both := []string{"shard-x", "shard-y"}
+	shardX, shardY := shardFor(nameX, "a"), shardFor(nameY, "a")
+	live := map[string]bool{nameX: true, nameY: true}
+	both := []string{nameX, nameY}
 	get := func() *bgpv1alpha1.EgressExitRule {
 		t.Helper()
 		var r bgpv1alpha1.EgressExitRule
@@ -116,7 +120,7 @@ func TestStatusServerSideApplyAcrossShards(t *testing.T) {
 		}
 	}
 	names := func(r *bgpv1alpha1.EgressExitRule) []string {
-		var n []string
+		n := make([]string, 0, len(r.Status.Shards))
 		for _, s := range r.Status.Shards {
 			n = append(n, s.Name)
 		}
@@ -131,13 +135,13 @@ func TestStatusServerSideApplyAcrossShards(t *testing.T) {
 	}
 
 	// Two shards select the rule. Applied waits for the second to report.
-	write(shardX, both, resolvedOutcome(true, ReasonApplied))
-	if r := get(); !slices.Equal(names(r), []string{"shard-x"}) || appliedStatus(r) != metav1.ConditionFalse {
+	write(shardX, both, resolvedOutcome())
+	if r := get(); !slices.Equal(names(r), []string{nameX}) || appliedStatus(r) != metav1.ConditionFalse {
 		t.Fatalf("after shard-x: shards=%v applied=%s", names(r), appliedStatus(r))
 	}
-	write(shardY, both, resolvedOutcome(true, ReasonApplied))
+	write(shardY, both, resolvedOutcome())
 	r := get()
-	if !slices.Equal(names(r), []string{"shard-x", "shard-y"}) || appliedStatus(r) != metav1.ConditionTrue {
+	if !slices.Equal(names(r), []string{nameX, nameY}) || appliedStatus(r) != metav1.ConditionTrue {
 		t.Fatalf("after both: shards=%v applied=%s", names(r), appliedStatus(r))
 	}
 	if r.Status.Resolved == nil || len(r.Status.Conditions) < 5 {
@@ -158,8 +162,8 @@ func TestStatusServerSideApplyAcrossShards(t *testing.T) {
 	// A write that changes nothing is skipped, so identical writes never move the
 	// resource version and two shards cannot wake each other.
 	rv := get().ResourceVersion
-	write(shardX, both, resolvedOutcome(true, ReasonApplied))
-	write(shardY, both, resolvedOutcome(true, ReasonApplied))
+	write(shardX, both, resolvedOutcome())
+	write(shardY, both, resolvedOutcome())
 	if got := get().ResourceVersion; got != rv {
 		t.Errorf("identical writes moved the resource version %s -> %s", rv, got)
 	}
@@ -182,10 +186,10 @@ func TestStatusServerSideApplyAcrossShards(t *testing.T) {
 
 	// shard-y stops selecting the rule: only its entry goes. The derived
 	// conditions stay, since shard-x still sends them.
-	write(shardX, []string{"shard-x"}, resolvedOutcome(true, ReasonApplied))
-	write(shardY, []string{"shard-x"}, outcome{})
+	write(shardX, []string{nameX}, resolvedOutcome())
+	write(shardY, []string{nameX}, outcome{})
 	r = get()
-	if !slices.Equal(names(r), []string{"shard-x"}) {
+	if !slices.Equal(names(r), []string{nameX}) {
 		t.Fatalf("after shard-y left: shards=%v", names(r))
 	}
 	if appliedStatus(r) != metav1.ConditionTrue || r.Status.Resolved == nil {
@@ -193,7 +197,7 @@ func TestStatusServerSideApplyAcrossShards(t *testing.T) {
 	}
 	// A shard that never wrote has nothing to release and does not write.
 	rv = get().ResourceVersion
-	write(shardY, []string{"shard-x"}, outcome{})
+	write(shardY, []string{nameX}, outcome{})
 	if got := get().ResourceVersion; got != rv {
 		t.Errorf("a deselected shard with no entry wrote: %s -> %s", rv, got)
 	}
@@ -211,7 +215,7 @@ func TestStatusServerSideApplyAcrossShards(t *testing.T) {
 	if err := c.Delete(ctx, rule); err != nil {
 		t.Fatal(err)
 	}
-	if err := ctl.writeStatus(ctx, stale, shardX, live, both, resolvedOutcome(true, ReasonApplied)); err != nil {
+	if err := ctl.writeStatus(ctx, stale, shardX, live, both, resolvedOutcome()); err != nil {
 		t.Errorf("writeStatus of a deleted rule: %v", err)
 	}
 }

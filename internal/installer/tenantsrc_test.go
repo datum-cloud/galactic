@@ -483,14 +483,16 @@ func TestStartTenantSrcWithoutADatapathDoesNothing(t *testing.T) {
 func TestAdvertisementPublisherMarksEnforcement(t *testing.T) {
 	reader := newAdvReader(t, true,
 		tsAdvertisement("on", nil, tsBlockA),
-		tsAdvertisement("off", map[string]string{crdnames.AnnotationSourceCheckEnforced: "true"}, tsBlockA),
+		tsAdvertisement("lapsed", map[string]string{
+			crdnames.AnnotationSourceCheckEnforced: crdnames.AnnotationSourceCheckEnforcedValue,
+		}, tsBlockA),
 		tsAdvertisement("old", nil, tsBlockA),
 	)
 	pub := &advertisementPublisher{reader: reader, writer: reader.Client, nodeName: tsNode}
 	eligible := tenantsrc.Eligibility{Eligible: true}
 	statuses := []tenantsrc.AttachmentStatus{
 		{VPC: tsVPC, VPCAttachment: "on", Eligibility: eligible, Enforced: true},
-		{VPC: tsVPC, VPCAttachment: "off", Eligibility: eligible},
+		{VPC: tsVPC, VPCAttachment: "lapsed", Eligibility: eligible},
 		{VPC: tsVPC, VPCAttachment: "old", Eligibility: eligible},
 	}
 	if err := pub.Publish(context.Background(), statuses); err != nil {
@@ -504,10 +506,10 @@ func TestAdvertisementPublisherMarksEnforcement(t *testing.T) {
 		}
 		return adv.Annotations[crdnames.AnnotationSourceCheckEnforced]
 	}
-	if got := enforced("on"); got != "true" {
+	if got := enforced("on"); got != crdnames.AnnotationSourceCheckEnforcedValue {
 		t.Errorf("enforced attachment reads %q", got)
 	}
-	if got := enforced("off"); got != "" {
+	if got := enforced("lapsed"); got != "" {
 		t.Errorf("an attachment no longer enforced still reads %q", got)
 	}
 	if got := enforced("old"); got != "" {
