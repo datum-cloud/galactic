@@ -24,7 +24,6 @@ import (
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natmap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natprog"
@@ -514,7 +513,7 @@ func (c *Controller) Sync(ctx context.Context) (Result, error) {
 	// it free in the same pass. Among the Puts, those that only release
 	// addresses go first.
 	var puts []*pending
-	peers := c.peerLister()
+	peers := c.peerLister(shard.Namespace)
 	for _, r := range rules {
 		key := keyOf(r)
 		out, p, retry := c.process(ctx, r, shard, conflicts[key], now, peers)
@@ -575,23 +574,29 @@ func (c *Controller) Sync(ctx context.Context) (Result, error) {
 	return res, errors.Join(errs...)
 }
 
-// peerLister returns a lister of the attachments of a VPC on a node that reads
-// the attachments once per pass, however many rules ask.
-func (c *Controller) peerLister() peerLister {
-	var index map[[2]string][]cloudv1alpha1.VPCAttachment
-	return func(ctx context.Context, namespace, vpc string) ([]cloudv1alpha1.VPCAttachment, error) {
+// peerLister returns a lister of the advertisements of a VRF of a router that
+// reads the namespace's advertisements once per pass, however many rules ask.
+func (c *Controller) peerLister(namespace string) peerLister {
+	type vrfKey struct {
+		router string
+		vrf    int32
+	}
+	var index map[vrfKey][]bgpv1alpha1.BGPAdvertisement
+	return func(ctx context.Context, router string, vrf int32) ([]bgpv1alpha1.BGPAdvertisement, error) {
 		if index == nil {
-			var list cloudv1alpha1.VPCAttachmentList
-			if err := c.opt.Client.List(ctx, &list); err != nil {
-				return nil, fmt.Errorf("list VPCAttachments: %w", err)
+			var list bgpv1alpha1.BGPAdvertisementList
+			if err := c.opt.Client.List(ctx, &list, client.InNamespace(namespace)); err != nil {
+				return nil, fmt.Errorf("list BGPAdvertisements: %w", err)
 			}
-			index = map[[2]string][]cloudv1alpha1.VPCAttachment{}
+			index = map[vrfKey][]bgpv1alpha1.BGPAdvertisement{}
 			for _, a := range list.Items {
-				key := [2]string{a.Namespace, a.Spec.VPC.Name}
-				index[key] = append(index[key], a)
+				if a.Spec.VRFID != nil {
+					k := vrfKey{a.Spec.RouterRef.Name, *a.Spec.VRFID}
+					index[k] = append(index[k], a)
+				}
 			}
 		}
-		return index[[2]string{namespace, vpc}], nil
+		return index[vrfKey{router, vrf}], nil
 	}
 }
 
@@ -669,8 +674,8 @@ func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule,
 		// neighbour: the held entries match the VPC's block on the node, which
 		// every attachment of the VPC there shares, so a peer that is not checked
 		// sends from it. The check runs on every pass of the grace.
-		if st.peer.vpc != "" {
-			unchecked, err := uncheckedPeers(ctx, c.opt.Client, peers, st.peer, shard.Namespace)
+		if st.peer.router != "" {
+			unchecked, err := uncheckedPeers(ctx, peers, st.peer)
 			if err != nil {
 				o := out
 				o.applied, o.reason, o.message, o.generation = true, ReasonWriteFailed, err.Error(), st.generation

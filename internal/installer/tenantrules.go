@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -17,6 +18,7 @@ import (
 
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/tenantsrc"
 )
 
@@ -32,14 +34,37 @@ type ruleHolder struct {
 	mu     sync.RWMutex
 	held   map[ruleAttachmentKey]struct{}
 	synced atomic.Bool
+
+	// releasing holds each VPC a rule no longer names until the time given: the
+	// shard removes a rule's entries after the rule is gone, or names another
+	// VPC, and drains them for up to its drain limit, so the VPC's attachments
+	// stay in enforce mode until then. The node-local exit table belongs to the
+	// shard's process and is not pinned where this one could read when it is
+	// empty, so the wait is a bound, not a reading. Nothing reports its end, so
+	// follow arms one timer for the earliest.
+	releasing map[string]time.Time
+	hold      time.Duration
+	now       func() time.Time
 }
+
+// ruleReleaseHold is how long a VPC stays in enforce mode after the last rule
+// naming it goes: the shard's rebind grace, the longest drain it allows, and a
+// margin for the shard to notice the change. A shard that is down for longer
+// leaves its entries in the table, and the VPC's attachments are then
+// returned to the global mode while they still match.
+const ruleReleaseHold = 2*time.Minute + config.NATExitDrainLimitMax + 5*time.Minute
 
 // Synced reports whether the holder has read the rules at least once. Until it
 // has, the source-block check runs no pass: a pass would write each row without
 // enforce, which the rules, once known, would set back.
 func (h *ruleHolder) Synced() bool { return h.synced.Load() }
 
-func newRuleHolder() *ruleHolder { return &ruleHolder{held: map[ruleAttachmentKey]struct{}{}} }
+func newRuleHolder() *ruleHolder {
+	return &ruleHolder{
+		held: map[ruleAttachmentKey]struct{}{}, releasing: map[string]time.Time{},
+		hold: ruleReleaseHold, now: time.Now,
+	}
+}
 
 // HoldsRule reports whether a rule names the attachment.
 func (h *ruleHolder) HoldsRule(vpc, vpcAttachment string) bool {
@@ -50,16 +75,20 @@ func (h *ruleHolder) HoldsRule(vpc, vpcAttachment string) bool {
 }
 
 // HoldsRuleVPC reports whether a rule names the VPC, through any attachment of
-// it, whether or not the rule's own attachment still exists. Such VPCs are the
-// entries of the held set with no attachment.
+// it, whether or not the rule's own attachment still exists, or did within the
+// release hold. Such VPCs are the entries of the held set with no attachment.
 func (h *ruleHolder) HoldsRuleVPC(vpc string) bool {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	_, ok := h.held[ruleAttachmentKey{vpc: vpc}]
-	return ok
+	if _, ok := h.held[ruleAttachmentKey{vpc: vpc}]; ok {
+		return true
+	}
+	until, ok := h.releasing[vpc]
+	return ok && h.now().Before(until)
 }
 
 // replace swaps in set and reports whether it differs from the previous one.
+// A VPC the old set named and the new one does not starts its release hold.
 func (h *ruleHolder) replace(set map[ruleAttachmentKey]struct{}) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -72,8 +101,46 @@ func (h *ruleHolder) replace(set map[ruleAttachmentKey]struct{}) bool {
 			}
 		}
 	}
+	for k := range h.held {
+		if _, ok := set[k]; !ok && k.attachment == "" {
+			h.releasing[k.vpc] = h.now().Add(h.hold)
+		}
+	}
+	for k := range set {
+		if k.attachment == "" {
+			delete(h.releasing, k.vpc)
+		}
+	}
 	h.held = set
 	return changed
+}
+
+// nextRelease returns when the earliest release hold ends, and false when none
+// is running.
+func (h *ruleHolder) nextRelease() (time.Time, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	var first time.Time
+	for _, t := range h.releasing {
+		if first.IsZero() || t.Before(first) {
+			first = t
+		}
+	}
+	return first, !first.IsZero()
+}
+
+// expire forgets the release holds that have ended and reports whether any had.
+func (h *ruleHolder) expire() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var any bool
+	for vpc, until := range h.releasing {
+		if !h.now().Before(until) {
+			delete(h.releasing, vpc)
+			any = true
+		}
+	}
+	return any
 }
 
 // heldAttachments resolves each rule's workload reference to the attachment's
@@ -115,10 +182,31 @@ func heldAttachments(ctx context.Context, r client.Reader) (map[ruleAttachmentKe
 func (h *ruleHolder) follow(ctx context.Context, refresh <-chan struct{},
 	read func() (map[ruleAttachmentKey]struct{}, error), onChange func(),
 ) {
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
+	// arm points the one timer at the end of the earliest release hold, the one
+	// thing here no event reports: a hold ends by the clock.
+	arm := func() {
+		timer.Stop()
+		select {
+		case <-timer.C:
+		default:
+		}
+		if at, ok := h.nextRelease(); ok {
+			timer.Reset(max(at.Sub(h.now()), 0))
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-timer.C:
+			if h.expire() {
+				onChange()
+			}
+			arm()
+			continue
 		case <-refresh:
 		}
 		set, err := read()
@@ -127,6 +215,7 @@ func (h *ruleHolder) follow(ctx context.Context, refresh <-chan struct{},
 			continue
 		}
 		changed := h.replace(set)
+		arm()
 		if first := !h.synced.Swap(true); first || changed {
 			onChange()
 		}
@@ -143,12 +232,16 @@ func newTenantRuleHolder(ctx context.Context, onChange func()) (tenantsrc.RuleHo
 	if err != nil {
 		return nil, fmt.Errorf("load in-cluster config: %w", err)
 	}
-	c, err := cache.New(restConfig, cache.Options{Scheme: scheme})
+	c, err := newRuleCacheFn(restConfig, cache.Options{Scheme: scheme})
 	if err != nil {
 		return nil, fmt.Errorf("create exit rule cache: %w", err)
 	}
 	return followRules(ctx, c, onChange)
 }
+
+// newRuleCacheFn is an override point so tests can feed the holder without a
+// cluster.
+var newRuleCacheFn = cache.New
 
 // followRules feeds a holder from the cache c, which it starts, and returns it.
 func followRules(ctx context.Context, c cache.Cache, onChange func()) (*ruleHolder, error) {

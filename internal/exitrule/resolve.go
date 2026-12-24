@@ -188,7 +188,7 @@ func resolve(
 	}
 
 	r.resolved = true
-	r.peer = peerRef{namespace: att.Namespace, vpc: att.Spec.VPC.Name, node: st.Node, self: att.Name}
+	r.peer = peerRef{router: adv.Spec.RouterRef.Name, vpc: st.VPC, self: adv.Name, vrf: *adv.Spec.VRFID}
 	r.wl = workload{VPC: st.VPC, Blocks: blocks, EncapSrc: encap, Argument: uint16(*adv.Spec.VRFID)}
 	r.status = &bgpv1alpha1.EgressExitRuleResolved{VPC: st.VPC, Block: blocks[0].String()}
 	r.conds = append(r.conds,
@@ -208,7 +208,7 @@ func resolve(
 	}
 	// The peers are checked first and on their own, so a recreated holder
 	// advertisement with no annotation yet never graces an unenforced neighbour.
-	unchecked, err := uncheckedPeers(ctx, c, peers, r.peer, advNamespace)
+	unchecked, err := uncheckedPeers(ctx, peers, r.peer)
 	if err != nil {
 		return r, err
 	}
@@ -238,14 +238,15 @@ func isEnforced(adv *bgpv1alpha1.BGPAdvertisement) bool {
 	return adv.Annotations[crdnames.AnnotationSourceCheckEligible] == crdnames.AnnotationSourceCheckEnforcedValue
 }
 
-// peerLister lists the attachments of a VPC in a namespace, found by the VPC
-// name their spec carries, so an attachment with no status yet is listed too.
-type peerLister func(ctx context.Context, namespace, vpc string) ([]cloudv1alpha1.VPCAttachment, error)
+// peerLister lists the BGPAdvertisements of one VRF of one router: the
+// attachments of a VPC on a node, in the shard's namespace.
+type peerLister func(ctx context.Context, router string, vrf int32) ([]bgpv1alpha1.BGPAdvertisement, error)
 
-// peerRef names the attachments to check: the VPC and the node of a workload,
-// and the workload's own attachment, which is not its own peer.
+// peerRef names the attachments to check: the VPC's VRF on the workload's
+// node, and the workload's own advertisement, which is not its own peer.
 type peerRef struct {
-	namespace, vpc, node, self string
+	router, vpc, self string
+	vrf               int32
 }
 
 // uncheckedPeers names the other attachments of the VPC on the node whose
@@ -253,43 +254,25 @@ type peerRef struct {
 // rule's exit block is keyed by the node and the VPC, not by the attachment, so
 // a workload that is not checked could send from the block of the rule's.
 //
-// An attachment whose status names no node yet counts as not enforced: the
-// shard cannot tell that it is on another node, and a self-managed guest on this
-// one would be unchecked. It is skipped only once its node is known to be
-// another.
-func uncheckedPeers(ctx context.Context, c client.Reader, peers peerLister, ref peerRef,
-	advNamespace string,
-) (string, error) {
-	list, err := peers(ctx, ref.namespace, ref.vpc)
+// An attachment is on the node once its advertisement is, and a self-managed
+// guest has one like any other, so the advertisements of the VRF are the peers.
+// An attachment with none, as one still pending or placed on another node, is
+// not on this node and does not affect the rule; it is judged the pass after
+// its advertisement appears.
+func uncheckedPeers(ctx context.Context, peers peerLister, ref peerRef) (string, error) {
+	list, err := peers(ctx, ref.router, ref.vrf)
 	if err != nil {
 		return "", err
 	}
+	prefix := crdnames.VPCSegment(ref.vpc) + "-"
 	var bad []string
 	for i := range list {
-		p := &list[i]
-		if p.Name == ref.self {
+		a := &list[i]
+		if a.Name == ref.self || !strings.HasPrefix(a.Name, prefix) || a.Labels[crdnames.LabelEdgeRoute] != "" {
 			continue
 		}
-		name := p.Namespace + "/" + p.Name
-		if p.Status.Node == "" || p.Status.VPC == "" || p.Status.VPCAttachment == "" {
-			bad = append(bad, name)
-			continue
-		}
-		if p.Status.Node != ref.node {
-			continue
-		}
-		var adv bgpv1alpha1.BGPAdvertisement
-		key := types.NamespacedName{
-			Namespace: advNamespace,
-			Name:      crdnames.BGPAdvertisementName(p.Status.VPC, p.Status.VPCAttachment, p.Status.Node),
-		}
-		switch err := c.Get(ctx, key, &adv); {
-		case apierrors.IsNotFound(err):
-			bad = append(bad, name)
-		case err != nil:
-			return "", fmt.Errorf("get BGPAdvertisement %s: %w", key.Name, err)
-		case !isEnforced(&adv):
-			bad = append(bad, name)
+		if !isEnforced(a) {
+			bad = append(bad, a.Name)
 		}
 	}
 	if len(bad) == 0 {

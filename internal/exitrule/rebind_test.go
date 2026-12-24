@@ -74,7 +74,7 @@ func TestRebindGraceNeverCoversAnUnenforcedPeer(t *testing.T) {
 		t.Errorf("entries live after the peer lost enforcement during the grace: %v", e.table.live())
 	}
 	ent, _ := e.shardEntry("r1")
-	if ent.Applied || ent.Reason != ReasonSourceCheck || !strings.Contains(ent.Message, "projects/nic-2") {
+	if ent.Applied || ent.Reason != ReasonSourceCheck || !strings.Contains(ent.Message, advName(peerAttID)) {
 		t.Errorf("entry = %+v, want a source check refusal naming the peer", ent)
 	}
 	if n := warnings(e.events(), ReasonSourceCheck); n != 1 {
@@ -82,22 +82,39 @@ func TestRebindGraceNeverCoversAnUnenforcedPeer(t *testing.T) {
 	}
 }
 
-// A peer that gets no node while the holder is gone counts as not enforced too.
-func TestRebindGraceEndsForAPeerWithNoNode(t *testing.T) {
-	e := appliedRule(t, peerObjs(eligTrue)...)
-	e.deleteHolder()
-	e.sync()
-	var peer cloudv1alpha1.VPCAttachment
-	if err := e.c.Get(context.Background(), client.ObjectKey{Namespace: testNS, Name: "nic-2"}, &peer); err != nil {
-		t.Fatal(err)
-	}
-	peer.Status.Node = ""
-	if err := e.c.Update(context.Background(), &peer); err != nil {
+// A rule stays applied while an attachment of the VPC is pending, or lands on
+// another node, and is dropped only when that attachment's advertisement shows
+// up on this node without the check enforced.
+func TestRuleStaysAppliedWhileAPeerIsPendingAndDropsWhenItArrivesUnenforced(t *testing.T) {
+	e := appliedRule(t)
+	pending := newAttachment("nic-2", testVPC)
+	pending.Status = cloudv1alpha1.VPCAttachmentStatus{}
+	if err := e.c.Create(context.Background(), pending); err != nil {
 		t.Fatal(err)
 	}
 	e.sync()
-	if ent, _ := e.shardEntry("r1"); ent.Applied || ent.Reason != ReasonSourceCheck {
-		t.Errorf("entry = %+v", ent)
+	if ent, _ := e.shardEntry("r1"); !ent.Applied || !e.table.live()[testPrefix] {
+		t.Fatalf("with a pending peer: entry = %+v live = %v", ent, e.table.live())
+	}
+
+	elsewhere := peerObjs(eligOnly)[1].(*bgpv1alpha1.BGPAdvertisement)
+	elsewhere.Spec.RouterRef.Name = "router-2"
+	if err := e.c.Create(context.Background(), elsewhere); err != nil {
+		t.Fatal(err)
+	}
+	e.sync()
+	if ent, _ := e.shardEntry("r1"); !ent.Applied {
+		t.Fatalf("with a peer placed on another node: entry = %+v", ent)
+	}
+
+	here := elsewhere.DeepCopy()
+	here.Spec.RouterRef.Name = "router-1"
+	if err := e.c.Update(context.Background(), here); err != nil {
+		t.Fatal(err)
+	}
+	e.sync()
+	if ent, _ := e.shardEntry("r1"); ent.Applied || ent.Reason != ReasonSourceCheck || len(e.table.live()) != 0 {
+		t.Errorf("with the peer's advertisement here, unenforced: entry = %+v live = %v", ent, e.table.live())
 	}
 }
 

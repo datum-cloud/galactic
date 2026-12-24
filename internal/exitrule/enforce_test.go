@@ -87,26 +87,30 @@ func TestRuleIsRefusedWhileAnAttachmentOfTheVPCOnTheNodeIsNotEnforced(t *testing
 	}{
 		{"enforced peer", peerObjs(eligTrue), true},
 		{"eligible-only peer", peerObjs(eligOnly), false},
+		// A self-managed guest attached here has an advertisement, and is not
+		// enforced.
 		{"ineligible peer", peerObjs(eligFalse), false},
 		{"unexamined peer", peerObjs(""), false},
-		{"peer without an advertisement", peerObjs(eligTrue)[:1], false},
-		{"peer on another node", func() []client.Object {
+		// An attachment with no advertisement on this node is not on the node
+		// yet: pending, stopped, or placed elsewhere. It does not affect the rule.
+		{"pending peer without an advertisement", peerObjs(eligOnly)[:1], true},
+		{"peer with no status yet", func() []client.Object {
+			o := peerObjs(eligOnly)[:1]
+			o[0].(*cloudv1alpha1.VPCAttachment).Status = cloudv1alpha1.VPCAttachmentStatus{}
+			return o
+		}(), true},
+		{"peer placed on another node", func() []client.Object {
 			o := peerObjs(eligOnly)
 			o[0].(*cloudv1alpha1.VPCAttachment).Status.Node = "node-2"
+			o[1].(*bgpv1alpha1.BGPAdvertisement).Spec.RouterRef.Name = "router-2"
 			return o
 		}(), true},
 		{"peer in another VPC", func() []client.Object {
 			o := peerObjs(eligOnly)
-			o[0].(*cloudv1alpha1.VPCAttachment).Spec.VPC.Name = "other-vpc"
+			vrf := vpcArgument + 1
+			o[1].(*bgpv1alpha1.BGPAdvertisement).Spec.VRFID = &vrf
 			return o
 		}(), true},
-		// The shard cannot tell that an attachment with no node yet is on another
-		// node, and a self-managed guest on this one would be unchecked.
-		{"peer with no node yet", func() []client.Object {
-			o := peerObjs(eligTrue)
-			o[0].(*cloudv1alpha1.VPCAttachment).Status = cloudv1alpha1.VPCAttachmentStatus{}
-			return o
-		}(), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t, append(baseObjs(eligTrue, newRule("r1", 0)), tc.peers...)...)
@@ -118,7 +122,7 @@ func TestRuleIsRefusedWhileAnAttachmentOfTheVPCOnTheNodeIsNotEnforced(t *testing
 			if tc.want {
 				return
 			}
-			if ent.Reason != ReasonSourceCheck || !strings.Contains(ent.Message, "projects/nic-2") {
+			if ent.Reason != ReasonSourceCheck || !strings.Contains(ent.Message, advName(peerAttID)) {
 				t.Errorf("entry = %+v, want %s naming the peer", ent, ReasonSourceCheck)
 			}
 			if len(e.table.prefixes) != 0 {
