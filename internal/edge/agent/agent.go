@@ -196,6 +196,9 @@ type Agent struct {
 	// lost holds the scopes another writer took from this process.
 	lostMu sync.Mutex
 	lost   map[string]bool
+	// workerScopes holds the scopes a galactic-worker incarnation owns while
+	// this process runs without --worker-socket, guarded by lostMu.
+	workerScopes map[string]bool
 	// held is, for the pass under way, each attachment's prefixes from
 	// routes still accepted on this node, by attachment UID.
 	held map[string][]netip.Prefix
@@ -278,6 +281,9 @@ func (a *Agent) Reconcile(ctx context.Context) error {
 		}
 	}
 
+	// A scope with no attachment or link left needs nothing from Worker's
+	// owner, so it no longer fails health.
+	a.keepWorkerScopes(scopes)
 	var outcomes []outcome
 	var errs []error
 	for _, vpc := range slices.Sorted(maps.Keys(scopes)) {
@@ -338,10 +344,21 @@ func (a *Agent) reconcileScope(vpc string, active, releasing []*galacticv1alpha1
 		}
 		return out, err
 	}
-	t, err := a.ticket(scope)
-	if err != nil {
+	// refused is the pass when no ticket for the scope can be had. While a
+	// galactic-worker incarnation owns the scope, deleted attachments are
+	// still released; any other writer's scope waits for it.
+	refused := func(err error) ([]outcome, error) {
+		if a.workerOwns(scope) {
+			return a.reconcileWorkerOwned(vpc, active, releasing, pods, err)
+		}
+		a.setWorkerOwned(scope, false)
 		return unavailable(err)
 	}
+	t, err := a.ticket(scope)
+	if err != nil {
+		return refused(err)
+	}
+	a.setWorkerOwned(scope, false)
 	var out []outcome
 	snapshot := func(t ownership.Ticket) (ownership.Ticket, error) {
 		return a.Ownership.CommitSnapshot(t, func() error {
@@ -358,7 +375,7 @@ func (a *Agent) reconcileScope(vpc string, active, releasing []*galacticv1alpha1
 		// from a fresh ticket.
 		delete(a.tickets, scope)
 		if t, err = a.ticket(scope); err != nil {
-			return unavailable(err)
+			return refused(err)
 		}
 		next, err = snapshot(t)
 	}
@@ -375,6 +392,13 @@ func (a *Agent) reconcileScope(vpc string, active, releasing []*galacticv1alpha1
 				return o.status == metav1.ConditionTrue
 			}), fmt.Errorf("commit: %w", err)
 		}
+		// Galactic Worker took the scope over, which it does for any scope
+		// with a host VRF on its node. The process still releases what is
+		// its own, and health names the flag; a handback lets it take the
+		// scope again.
+		if a.workerOwns(scope) {
+			return a.reconcileWorkerOwned(vpc, active, releasing, pods, fmt.Errorf("commit: %w", err))
+		}
 		// Another writer took the scope over; this process never takes it
 		// back.
 		a.markLost(scope)
@@ -382,6 +406,97 @@ func (a *Agent) reconcileScope(vpc string, active, releasing []*galacticv1alpha1
 	}
 	a.tickets[scope] = next
 	return out, nil
+}
+
+// hintWorkerSocket tells an operator how to fix a pinned process that meets a
+// scope a galactic-worker incarnation owns.
+const hintWorkerSocket = "Galactic Worker owns the scope; run galactic-edge with --worker-socket"
+
+// workerOwns reports whether a galactic-worker incarnation owns scope.
+func (a *Agent) workerOwns(scope string) bool {
+	rec, err := a.Ownership.Read(scope)
+	return err == nil && ownership.WorkerOwned(rec.Owner)
+}
+
+// setWorkerOwned records whether a galactic-worker incarnation owns scope
+// while this process runs without --worker-socket.
+func (a *Agent) setWorkerOwned(scope string, owned bool) {
+	a.lostMu.Lock()
+	defer a.lostMu.Unlock()
+	if !owned {
+		delete(a.workerScopes, scope)
+		return
+	}
+	if a.workerScopes == nil {
+		a.workerScopes = map[string]bool{}
+	}
+	a.workerScopes[scope] = true
+}
+
+// keepWorkerScopes forgets the Worker-owned scopes of VPCs not in vpcs.
+func (a *Agent) keepWorkerScopes(vpcs map[string]bool) {
+	a.lostMu.Lock()
+	defer a.lostMu.Unlock()
+	live := map[string]bool{}
+	for vpc := range vpcs {
+		live[ownership.VPCScope(vpc)] = true
+	}
+	for scope := range a.workerScopes {
+		if !live[scope] {
+			delete(a.workerScopes, scope)
+		}
+	}
+}
+
+// reconcileWorkerOwned is reconcileScope when a galactic-worker incarnation
+// owns the VPC's scope and this process has no Worker connector. It cannot
+// program the scope: Worker owns the VPC's rows and this process takes no
+// ticket for them. A deleted attachment's link, its pod device and its gate
+// rows are this process's alone, so it still releases them, and the
+// attachment's node status reaches Released. A live attachment waits as
+// OwnershipUnavailable until the agent runs with --worker-socket. The pass
+// reports cause either way, so the misconfiguration stays visible.
+func (a *Agent) reconcileWorkerOwned(vpc string, active, releasing []*galacticv1alpha1.EdgeAttachment,
+	pods map[string]podNS, cause error) ([]outcome, error) {
+	a.setWorkerOwned(ownership.VPCScope(vpc), true)
+	cause = fmt.Errorf("%w: %s", cause, hintWorkerSocket)
+	out := make([]outcome, 0, len(active)+len(releasing))
+	for _, att := range active {
+		out = append(out, outcome{att: att, condition: galacticv1alpha1.EdgeAttachmentProgrammed,
+			status: metav1.ConditionFalse, reason: ReasonOwnershipUnavailable, message: cause.Error()})
+	}
+	all, err := hostattach.List(a.Host)
+	if err != nil {
+		return out, errors.Join(cause, err)
+	}
+	links := map[string]hostattach.ObservedAttachment{}
+	for _, l := range all {
+		if v, _, ok := hostattach.ParseLinkID(l.ID); ok && v == vpc {
+			links[l.ID] = l
+		}
+	}
+	for _, att := range active {
+		delete(links, hostattach.LinkID(att.Status.VPC, string(att.UID)))
+	}
+	errs := []error{cause}
+	for _, att := range releasing {
+		id := hostattach.LinkID(att.Status.VPC, string(att.UID))
+		if err := a.release(att, links[id], pods[att.Spec.PodUID]); err != nil {
+			errs = append(errs, fmt.Errorf("release %s/%s: %w", att.Namespace, att.Name, err))
+			a.Diag.CleanupFailed()
+			continue
+		}
+		delete(links, id)
+		out = append(out, released(att))
+	}
+	// What is left carries the scope's stamp but no attachment wants it.
+	for id, l := range links {
+		if err := a.release(nil, l, podNS{}); err != nil {
+			errs = append(errs, fmt.Errorf("release orphaned link %s: %w", id, err))
+			a.Diag.CleanupFailed()
+		}
+	}
+	return out, errors.Join(errs...)
 }
 
 // reconcileWorkerScope is reconcileScope when Galactic Worker registers the
@@ -567,6 +682,10 @@ func (a *Agent) Healthy(*http.Request) error {
 	defer a.lostMu.Unlock()
 	if len(a.lost) > 0 {
 		return fmt.Errorf("lost ownership of %d scopes to another writer", len(a.lost))
+	}
+	if len(a.workerScopes) > 0 {
+		return fmt.Errorf("%d scopes are owned by Galactic Worker: run galactic-edge with --worker-socket",
+			len(a.workerScopes))
 	}
 	return nil
 }
