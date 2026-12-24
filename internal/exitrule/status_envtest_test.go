@@ -253,7 +253,7 @@ func TestEventsOfDifferentChangesStaySeparateOnARealAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctl := New(Options{Client: c, Recorder: broadcaster.NewRecorder(scheme, "galactic-nat-test")})
-	for _, p := range []string{"192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"} {
+	for _, p := range []string{testPrefix, otherPrefix, thirdPrefix} {
 		ctl.event(rule, EventAddressApplied, []netip.Prefix{netip.MustParsePrefix(p)})
 	}
 	t.Cleanup(broadcaster.Shutdown)
@@ -278,7 +278,7 @@ func TestEventsOfDifferentChangesStaySeparateOnARealAPI(t *testing.T) {
 	if len(notes) != 3 {
 		t.Fatalf("the API server holds %d applied events, want 3: %q", len(notes), notes)
 	}
-	for _, p := range []string{"192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"} {
+	for _, p := range []string{testPrefix, otherPrefix, thirdPrefix} {
 		if !slices.ContainsFunc(notes, func(n string) bool { return strings.HasSuffix(n, "prefixes="+p) }) {
 			t.Errorf("no event names %s: %q", p, notes)
 		}

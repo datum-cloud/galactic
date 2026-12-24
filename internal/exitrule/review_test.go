@@ -20,7 +20,10 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/natmap"
 )
 
-const otherPrefix = "198.51.100.0/24"
+const (
+	otherPrefix = "198.51.100.0/24"
+	thirdPrefix = "203.0.113.0/24"
+)
 
 func (e *env) replaceAdvertisement(eligible string) {
 	e.t.Helper()

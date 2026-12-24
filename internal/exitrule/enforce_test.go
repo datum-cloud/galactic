@@ -169,14 +169,14 @@ func TestSpecRemovalsAndSuspensionsApplyDuringTheRebindGrace(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := e.rule("r1")
-	r.Spec.IPv4Prefixes = []bgpv1alpha1.EgressExitIPv4CIDR{testPrefix, "203.0.113.0/24"}
+	r.Spec.IPv4Prefixes = []bgpv1alpha1.EgressExitIPv4CIDR{testPrefix, thirdPrefix}
 	r.Spec.SuspendedPrefixes = []bgpv1alpha1.EgressExitSuspendedCIDR{"192.0.2.128/25"}
 	r.Generation = 2
 	if err := e.c.Update(context.Background(), r); err != nil {
 		t.Fatal(err)
 	}
 	e.sync()
-	if !e.table.live()[testPrefix] || e.table.live()["203.0.113.0/24"] {
+	if !e.table.live()[testPrefix] || e.table.live()[thirdPrefix] {
 		t.Errorf("live = %v: the kept prefix must stay and the new one wait for the workload", e.table.live())
 	}
 	if !e.table.draining()[otherPrefix] {
@@ -196,7 +196,7 @@ func TestSpecRemovalsAndSuspensionsApplyDuringTheRebindGrace(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.sync()
-	if !e.table.live()["203.0.113.0/24"] {
+	if !e.table.live()[thirdPrefix] {
 		t.Errorf("the new prefix was not written once the workload resolved: %v", e.table.live())
 	}
 	if ent, _ := e.shardEntry("r1"); ent.Reason != ReasonApplied || ent.ObservedGeneration != 2 {
@@ -210,7 +210,7 @@ func TestRefusedUpdateStillAppliesASuspension(t *testing.T) {
 	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0, withV4(testPrefix, otherPrefix)))...)
 	e.sync()
 	r := e.rule("r1")
-	const added = "203.0.113.0/24"
+	const added = thirdPrefix
 	r.Spec.IPv4Prefixes = []bgpv1alpha1.EgressExitIPv4CIDR{testPrefix, otherPrefix, added}
 	r.Spec.SuspendedPrefixes = []bgpv1alpha1.EgressExitSuspendedCIDR{"198.51.100.128/25"}
 	r.Generation = 2
@@ -245,7 +245,7 @@ func TestRefusedUpdateStillAppliesASuspension(t *testing.T) {
 // client-go folds events of one object, reason and action into one series and
 // keeps only the first note, so a change records all its prefixes in one event.
 func TestOneEventListsEveryPrefixOfAChange(t *testing.T) {
-	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0, withV4(testPrefix, otherPrefix, "203.0.113.0/24")))...)
+	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0, withV4(testPrefix, otherPrefix, thirdPrefix)))...)
 	e.sync()
 	var applied []string
 	for _, ev := range e.events() {

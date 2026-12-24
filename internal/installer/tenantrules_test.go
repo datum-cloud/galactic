@@ -30,9 +30,9 @@ func exitRuleFor(name, vpc, attachment string) *bgpv1alpha1.EgressExitRule {
 	}
 }
 
-func attachmentNamed(name, ns, vpcName, vpcID, attID string) *cloudv1alpha1.VPCAttachment {
+func attachmentNamed(name, vpcName, vpcID, attID string) *cloudv1alpha1.VPCAttachment {
 	return &cloudv1alpha1.VPCAttachment{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "p"},
 		Spec:       cloudv1alpha1.VPCAttachmentSpec{VPC: cloudv1alpha1.VPCRef{Name: vpcName}},
 		Status:     cloudv1alpha1.VPCAttachmentStatus{VPC: vpcID, VPCAttachment: attID},
 	}
@@ -41,9 +41,9 @@ func attachmentNamed(name, ns, vpcName, vpcID, attID string) *cloudv1alpha1.VPCA
 func TestRuleHolderFollowsRulesAndAttachments(t *testing.T) {
 	ctx := context.Background()
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
-		attachmentNamed("nic-1", "p", "vpc-a", "vpcid1", "att1"),
-		attachmentNamed("nic-2", "p", "vpc-b", "vpcid2", "att2"),
-		attachmentNamed("nic-3", "p", "vpc-c", "vpcid3", "att3"),
+		attachmentNamed("nic-1", "vpc-a", "vpcid1", "att1"),
+		attachmentNamed("nic-2", "vpc-b", "vpcid2", "att2"),
+		attachmentNamed("nic-3", "vpc-c", "vpcid3", "att3"),
 		exitRuleFor("r1", "vpc-a", "nic-1"),
 		// Names a VPC the attachment is not in, so it holds nothing.
 		exitRuleFor("r2", "vpc-x", "nic-2"),
@@ -152,8 +152,8 @@ func TestRuleHolderReportsSyncedAndCallsOnChange(t *testing.T) {
 // nothing to protect.
 func TestRuleHolderKeepsTheVPCWhenTheHoldersAttachmentIsGone(t *testing.T) {
 	ctx := context.Background()
-	holder := attachmentNamed("nic-1", "p", "vpc-a", "vpcid1", "att1")
-	peer := attachmentNamed("nic-4", "p", "vpc-a", "vpcid1", "att4")
+	holder := attachmentNamed("nic-1", "vpc-a", "vpcid1", "att1")
+	peer := attachmentNamed("nic-4", "vpc-a", "vpcid1", "att4")
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(peer, exitRuleFor("r1", "vpc-a", "nic-1")).Build()
 	set, err := heldAttachments(ctx, c)
 	if err != nil {
@@ -244,8 +244,8 @@ func TestFollowRulesCallsOnChangeAndWatchesTheInformers(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
-		attachmentNamed("nic-1", "p", "vpc-a", "vpcid1", "att1"),
-		attachmentNamed("nic-2", "p", "vpc-b", "vpcid2", "att2"),
+		attachmentNamed("nic-1", "vpc-a", "vpcid1", "att1"),
+		attachmentNamed("nic-2", "vpc-b", "vpcid2", "att2"),
 		exitRuleFor("r1", "vpc-a", "nic-1"),
 	).Build()
 	sc := &stubCache{reader: reader}

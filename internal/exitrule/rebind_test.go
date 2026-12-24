@@ -126,7 +126,7 @@ func TestRecreatedHolderAdvertisementDoesNotGraceAnUnenforcedPeer(t *testing.T) 
 func TestRefusedUpdateStillRemovesDroppedPrefixes(t *testing.T) {
 	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0, withV4(testPrefix, otherPrefix)))...)
 	e.sync()
-	const added = "203.0.113.0/24"
+	const added = thirdPrefix
 	r := e.rule("r1")
 	r.Spec.IPv4Prefixes = []bgpv1alpha1.EgressExitIPv4CIDR{testPrefix, added}
 	r.Generation = 2
@@ -187,7 +187,7 @@ func TestEveryChangeIsItsOwnEventSeries(t *testing.T) {
 	rec := &actionRecorder{}
 	e.ctl.opt.Recorder = rec
 	e.sync()
-	for i, p := range []string{otherPrefix, "203.0.113.0/24"} {
+	for i, p := range []string{otherPrefix, thirdPrefix} {
 		r := e.rule("r1")
 		r.Spec.IPv4Prefixes = append(r.Spec.IPv4Prefixes, bgpv1alpha1.EgressExitIPv4CIDR(p))
 		r.Generation = int64(i + 2)
@@ -201,7 +201,7 @@ func TestEveryChangeIsItsOwnEventSeries(t *testing.T) {
 		t.Fatalf("applied events = %+v, want three", got)
 	}
 	seen := map[string]string{}
-	for i, want := range []string{testPrefix, otherPrefix, "203.0.113.0/24"} {
+	for i, want := range []string{testPrefix, otherPrefix, thirdPrefix} {
 		if prev, dup := seen[got[i].action]; dup {
 			t.Errorf("events share the action %q: %q and %q", got[i].action, prev, got[i].note)
 		}

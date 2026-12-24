@@ -160,20 +160,20 @@ func TestGraceExpiresAndEntriesGo(t *testing.T) {
 }
 
 func TestEditingPrefixReplacesWithoutGapAndRemovalDrainsThenDeletes(t *testing.T) {
-	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0, withV4(testPrefix, "198.51.100.0/24")))...)
+	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0, withV4(testPrefix, otherPrefix)))...)
 	e.sync()
 
 	r := e.rule("r1")
-	r.Spec.IPv4Prefixes = []bgpv1alpha1.EgressExitIPv4CIDR{testPrefix, "203.0.113.0/24"}
+	r.Spec.IPv4Prefixes = []bgpv1alpha1.EgressExitIPv4CIDR{testPrefix, thirdPrefix}
 	r.Generation = 2
 	if err := e.c.Update(context.Background(), r); err != nil {
 		t.Fatal(err)
 	}
 	e.sync()
-	if live := e.table.live(); !live[testPrefix] || !live["203.0.113.0/24"] || len(live) != 2 {
+	if live := e.table.live(); !live[testPrefix] || !live[thirdPrefix] || len(live) != 2 {
 		t.Fatalf("live = %v", live)
 	}
-	if d := e.table.draining(); !d["198.51.100.0/24"] {
+	if d := e.table.draining(); !d[otherPrefix] {
 		t.Fatalf("removed prefix is not draining: %v", d)
 	}
 	evs := strings.Join(e.events(), "\n")
@@ -189,12 +189,12 @@ func TestEditingPrefixReplacesWithoutGapAndRemovalDrainsThenDeletes(t *testing.T
 	// Still draining before the deadline, gone after it.
 	e.clock.Add(4 * time.Minute)
 	e.sync()
-	if !e.table.draining()["198.51.100.0/24"] {
+	if !e.table.draining()[otherPrefix] {
 		t.Fatalf("the drain ended early")
 	}
 	e.clock.Add(2 * time.Minute)
 	res := e.sync()
-	if _, ok := e.table.prefixes[netip.MustParsePrefix("198.51.100.0/24")]; ok {
+	if _, ok := e.table.prefixes[netip.MustParsePrefix(otherPrefix)]; ok {
 		t.Fatalf("the drained prefix was not deleted at the deadline")
 	}
 	if !res.Next.IsZero() {
@@ -203,16 +203,16 @@ func TestEditingPrefixReplacesWithoutGapAndRemovalDrainsThenDeletes(t *testing.T
 }
 
 func TestSuspendingAPrefixCutsItOffAtOnce(t *testing.T) {
-	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0, withV4(testPrefix, "198.51.100.0/24")))...)
+	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0, withV4(testPrefix, otherPrefix)))...)
 	e.sync()
 	r := e.rule("r1")
-	r.Spec.SuspendedPrefixes = []bgpv1alpha1.EgressExitSuspendedCIDR{"198.51.100.0/24"}
+	r.Spec.SuspendedPrefixes = []bgpv1alpha1.EgressExitSuspendedCIDR{otherPrefix}
 	r.Generation = 2
 	if err := e.c.Update(context.Background(), r); err != nil {
 		t.Fatal(err)
 	}
 	e.sync()
-	if !e.table.suspended()["198.51.100.0/24"] || len(e.table.draining()) != 0 {
+	if !e.table.suspended()[otherPrefix] || len(e.table.draining()) != 0 {
 		t.Fatalf("suspended=%v draining=%v; want the prefix flagged with no drain", e.table.suspended(), e.table.draining())
 	}
 	if live := e.table.live(); !live[testPrefix] || len(live) != 1 {
@@ -374,7 +374,7 @@ func TestOverlappingRulesOlderWinsAcrossVPCs(t *testing.T) {
 
 func TestOverlappingIPv6ListsConflict(t *testing.T) {
 	a := newRule("a", 0, withV4(testPrefix), withV6("2001:db8:1::/64"))
-	b := newRule("b", time.Minute, withV4("198.51.100.0/24"), withV6("2001:db8:1::/112"))
+	b := newRule("b", time.Minute, withV4(otherPrefix), withV6("2001:db8:1::/112"))
 	got := findConflicts([]*bgpv1alpha1.EgressExitRule{a, b})
 	if len(got) != 1 || got[keyOf(b)] == "" {
 		t.Fatalf("conflicts = %v", got)
@@ -573,7 +573,7 @@ func TestDeletedRuleIsRemovedAndNotSelectedShardDrops(t *testing.T) {
 func TestRestartAdoptsHeldRulesAndRemovesOrphans(t *testing.T) {
 	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0))...)
 	e.table.prefixes[netip.MustParsePrefix(testPrefix)] = fakePrefix{id: 42}
-	e.table.prefixes[netip.MustParsePrefix("203.0.113.0/24")] = fakePrefix{id: 43}
+	e.table.prefixes[netip.MustParsePrefix(thirdPrefix)] = fakePrefix{id: 43}
 	e.sync()
 	if e.table.removed == nil || len(e.table.removed) != 1 || e.table.removed[0] != 43 {
 		t.Fatalf("orphan removal = %v", e.table.removed)
