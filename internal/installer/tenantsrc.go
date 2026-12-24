@@ -198,7 +198,8 @@ func startTenantSrc(
 
 	slog.Info("Tenant source-block check starting", "mode", settings.Mode.String())
 	go runner.run(ctx)
-	go watchTenantSrcLinks(ctx, runner.kick)
+	subscribe, delay := tenantSrcLinkSubscribe, tenantSrcResubscribeDelay
+	go watchLinks(ctx, runner.kick, subscribe, delay)
 	runner.kick()
 	return nil
 }
@@ -434,25 +435,34 @@ func startAdvertisementWatch(ctx context.Context, namespace string, onChange fun
 // resubscription ends with one onChange, since a change in the gap went
 // unseen.
 func watchTenantSrcLinks(ctx context.Context, onChange func()) {
+	watchLinks(ctx, onChange, tenantSrcLinkSubscribe, tenantSrcResubscribeDelay)
+}
+
+// linkSubscribeFunc is the shape of netlink.LinkSubscribeWithOptions.
+type linkSubscribeFunc func(chan<- netlink.LinkUpdate, <-chan struct{}, netlink.LinkSubscribeOptions) error
+
+// watchLinks is watchTenantSrcLinks with its subscription and delay given, so a
+// goroutine never reads the package variables a test replaces while it runs.
+func watchLinks(ctx context.Context, onChange func(), subscribe linkSubscribeFunc, delay time.Duration) {
 	for {
-		if err := watchTenantSrcLinksOnce(ctx, onChange); err != nil {
+		if err := watchTenantSrcLinksOnce(ctx, onChange, subscribe); err != nil {
 			slog.Warn("Failed to subscribe to attachment interface changes for the tenant source-block check, "+
-				"will retry", "err", err, "retryIn", tenantSrcResubscribeDelay)
+				"will retry", "err", err, "retryIn", delay)
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(tenantSrcResubscribeDelay):
+		case <-time.After(delay):
 			onChange()
 		}
 	}
 }
 
-func watchTenantSrcLinksOnce(ctx context.Context, onChange func()) error {
+func watchTenantSrcLinksOnce(ctx context.Context, onChange func(), subscribe linkSubscribeFunc) error {
 	updates := make(chan netlink.LinkUpdate, 64)
 	done := make(chan struct{})
 	defer close(done)
-	if err := tenantSrcLinkSubscribe(updates, done, netlink.LinkSubscribeOptions{
+	if err := subscribe(updates, done, netlink.LinkSubscribeOptions{
 		ErrorCallback: func(err error) { slog.Debug("Tenant source-check link subscription error", "err", err) },
 	}); err != nil {
 		return err

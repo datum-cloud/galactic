@@ -289,7 +289,7 @@ func TestWatchTenantSrcLinksKicksOnAttachmentLinks(t *testing.T) {
 	kicks := make(chan struct{}, 4)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go watchTenantSrcLinksOnce(ctx, func() { kicks <- struct{}{} }) //nolint:errcheck // a test
+	go watchTenantSrcLinksOnce(ctx, func() { kicks <- struct{}{} }, tenantSrcLinkSubscribe) //nolint:errcheck // a test
 
 	updates <- linkUp(unix.RTM_NEWLINK, 8, "wan0", 0)
 	select {
