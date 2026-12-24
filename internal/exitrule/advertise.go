@@ -84,7 +84,7 @@ func candidateShards(list []bgpv1alpha1.EgressShard) []exitplacement.Shard {
 		}
 		shard := exitplacement.Shard{
 			Name: s.Name, Draining: s.Spec.Drain, Standby: s.Spec.NAT64Standby,
-			DrainHold: exitplacement.PublishedHold(s),
+			DrainHold: exitplacement.PublishedHold(s), CandidateSince: exitplacement.PublishedSince(s),
 		}
 		if s.Status.DrainStartTime != nil {
 			shard.DrainStart = s.Status.DrainStartTime.Time

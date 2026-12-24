@@ -7,6 +7,7 @@ package exitplacement
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 )
@@ -509,5 +510,198 @@ func TestDrainLimitValidation(t *testing.T) {
 	}
 	if _, err := NewPlacer(nil, MaxDrainLimit); err != nil {
 		t.Errorf("NewPlacer refused the maximum: %v", err)
+	}
+}
+
+// planActive plans the one rule and returns the placement.
+func planActive(t *testing.T, p *Placer, r Rule, list []Shard, atts map[Workload]Attachment) Placement {
+	t.Helper()
+	return only(t, p.Plan([]Rule{r}, list, atts))
+}
+
+// recovered returns list with the named shard published as a candidate again
+// since the given instant.
+func recovered(list []Shard, name string, since time.Time) []Shard {
+	return setShard(list, name, func(s *Shard) { s.CandidateSince = since })
+}
+
+// without returns list less the named shard, as a shard that is no longer a
+// candidate is dropped before ranking.
+func without(list []Shard, name string) []Shard {
+	out := make([]Shard, 0, len(list))
+	for _, s := range list {
+		if s.Name != name {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// A workload that moved off the first-ranked shard stays where it is for the
+// hold after that shard becomes a candidate again, then returns. A Placer that
+// has no memory of the workload, a restart, and the advertisement answer the
+// same, because the hold is read from the published time alone.
+func TestFailbackWaitsForTheHoldThenReturns(t *testing.T) {
+	clock := newClock()
+	r := rule("ns", "nic")
+	atts := map[Workload]Attachment{r.Workload: attach("vpc-a", 7, "fd00::/96")}
+	list := shards("s1", "s2", "s3")
+	head := Rank(r.Workload, list)
+	first, second := head[0].Name, head[1].Name
+
+	placer := newPlacer(t, clock)
+	if pl := planActive(t, placer, r, without(list, first), atts); pl.Active != second {
+		t.Fatalf("with %s down got %+v, want %s", first, pl, second)
+	}
+
+	back := recovered(list, first, clock.now)
+	restarted := newPlacer(t, clock)
+	advisor := newAdvisor(t, clock)
+	deadline := clock.now.Add(DefaultDrainLimit)
+	check := func(when string, want string) {
+		t.Helper()
+		for name, p := range map[string]*Placer{"running": placer, "new": restarted} {
+			if pl := planActive(t, p, r, back, atts); pl.Active != want {
+				t.Fatalf("%s, %s: got %+v, want %s", name, when, pl, want)
+			}
+		}
+		advice, _ := advise(t, advisor, back)
+		if at(advice, 0) != want {
+			t.Fatalf("advertisement, %s: first %s, want %s", when, at(advice, 0), want)
+		}
+	}
+	check("just recovered", second)
+	if plan := placer.Plan([]Rule{r}, back, atts); !plan.Recheck.Equal(deadline) {
+		t.Fatalf("recheck = %v, want the end of the hold %v", plan.Recheck, deadline)
+	}
+	clock.Advance(deadline.Add(-time.Second).Sub(clock.now))
+	check("1s before the hold ends", second)
+	clock.Advance(time.Second)
+	check("at the end of the hold", first)
+}
+
+// A shard that goes down and comes back inside the hold moves the workload
+// once, when it first goes down. Each recovery publishes a later time, so the
+// hold starts over, and the workload does not return until a hold has passed
+// since the last one. A held shard that is lost is left at once.
+func TestShardFlappingInsideTheHoldMovesTheWorkloadOnce(t *testing.T) {
+	clock := newClock()
+	r := rule("ns", "nic")
+	atts := map[Workload]Attachment{r.Workload: attach("vpc-a", 7, "fd00::/96")}
+	list := shards("s1", "s2", "s3")
+	head := Rank(r.Workload, list)
+	first, second := head[0].Name, head[1].Name
+	placer := newPlacer(t, clock)
+
+	var moves []string
+	observe := func(shardList []Shard) string {
+		t.Helper()
+		got := planActive(t, placer, r, shardList, atts).Active
+		if len(moves) == 0 || moves[len(moves)-1] != got {
+			moves = append(moves, got)
+		}
+		return got
+	}
+	observe(list)
+	for flap := range 3 {
+		if got := observe(without(list, first)); got != second {
+			t.Fatalf("flap %d, down: got %s, want %s", flap, got, second)
+		}
+		clock.Advance(20 * time.Second)
+		if got := observe(recovered(list, first, clock.now)); got != second {
+			t.Fatalf("flap %d, back: got %s, want to stay on %s", flap, got, second)
+		}
+		clock.Advance(20 * time.Second)
+	}
+	if want := []string{first, second}; !slices.Equal(moves, want) {
+		t.Fatalf("placements over three flaps = %v, want one move %v", moves, want)
+	}
+
+	// More than a hold would have passed since the first flap by now, but the
+	// last recovery is what the shard publishes, so the workload waits for it.
+	last := recovered(list, first, clock.now.Add(-20*time.Second))
+	clock.Advance(DefaultDrainLimit - 30*time.Second)
+	if got := observe(last); got != second {
+		t.Fatalf("before the last hold ends: got %s, want %s", got, second)
+	}
+	clock.Advance(10 * time.Second)
+	if got := observe(last); got != first {
+		t.Fatalf("after the last hold ends: got %s, want %s", got, first)
+	}
+	if want := []string{first, second, first}; !slices.Equal(moves, want) {
+		t.Fatalf("placements = %v, want %v", moves, want)
+	}
+
+	// The hold is never a reason to stay on a lost shard: with the first
+	// recovering and the second gone, the workload leaves the second at once,
+	// for the settled third shard.
+	fresh := recovered(list, first, clock.now)
+	if got := planActive(t, placer, r, without(fresh, second), atts).Active; got != head[2].Name {
+		t.Fatalf("shard lost while another recovers: got %s, want %s", got, head[2].Name)
+	}
+}
+
+// Two shards that each lose an uplink a minute apart move the workload twice,
+// as without a hold. The recovering shards queue by recovery time, so the
+// workload does not return to the first-ranked one while the second one's hold
+// ends earlier, which would move it four times.
+func TestTwoShardsFlappingAMinuteApartMoveTheWorkloadTwice(t *testing.T) {
+	clock := newClock()
+	r := rule("ns", "nic")
+	atts := map[Workload]Attachment{r.Workload: attach("vpc-a", 7, "fd00::/96")}
+	list := shards("s1", "s2")
+	head := Rank(r.Workload, list)
+	first, second := head[0].Name, head[1].Name
+	placer := newPlacer(t, clock)
+	advisor := newAdvisor(t, clock)
+
+	var moves []string
+	observe := func(shardList []Shard, want string) {
+		t.Helper()
+		got := planActive(t, placer, r, shardList, atts).Active
+		if advice, _ := advise(t, advisor, shardList); at(advice, 0) != got {
+			t.Fatalf("advertisement prefers %s, node uses %s", at(advice, 0), got)
+		}
+		if got != want {
+			t.Fatalf("at +%s: got %s, want %s", clock.now.Sub(newClock().now), got, want)
+		}
+		if len(moves) == 0 || moves[len(moves)-1] != got {
+			moves = append(moves, got)
+		}
+	}
+	start := clock.now
+	observe(list, first)
+
+	// The second shard loses its uplink and recovers, the workload stays.
+	clock.Advance(10 * time.Second)
+	secondBack := start.Add(10 * time.Second)
+	withSecondBack := recovered(list, second, secondBack)
+	observe(withSecondBack, first)
+
+	// A minute after it first went down the first shard loses its uplink, and
+	// the workload moves to the second.
+	clock.Advance(50 * time.Second)
+	observe(without(withSecondBack, first), second)
+
+	// The first shard recovers. Both are recovering and the second recovered
+	// first, so the workload stays.
+	clock.Advance(time.Minute)
+	firstBack := clock.now
+	both := recovered(withSecondBack, first, firstBack)
+	observe(both, second)
+
+	// The second shard's hold ends first and it is settled; the first one is
+	// still held back.
+	clock.Advance(secondBack.Add(DefaultDrainLimit).Sub(clock.now))
+	observe(both, second)
+
+	// The first shard's hold ends and the workload returns.
+	clock.Advance(firstBack.Add(DefaultDrainLimit).Sub(clock.now) - time.Second)
+	observe(both, second)
+	clock.Advance(time.Second)
+	observe(both, first)
+
+	if want := []string{first, second, first}; !slices.Equal(moves, want) {
+		t.Fatalf("placements = %v, want two moves %v", moves, want)
 	}
 }

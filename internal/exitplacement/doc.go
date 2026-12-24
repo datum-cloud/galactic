@@ -129,11 +129,27 @@
 //     NAT66; see docs/nat/active-active.md. The ordered-mode local-first route is the
 //     other known case, where the node sends a ruled workload to the local
 //     shard whatever its active shard is.
-//   - Failback (current behavior). The ranking is stateless. When a shard that
-//     ranks first recovers, the workloads that moved off it return to it at the
-//     next pass, with no hold, so their sessions reset a second time. A next
-//     hop that flaps repeats this on every flap. There is no hold before
-//     failback.
+//   - Failback hold. A shard that became a candidate less than its hold ago is
+//     ordered after every settled candidate, within its NAT64 group, so a
+//     workload that moved off it stays put until the hold ends and then
+//     returns. The time is published, the later of the Programmed and Ready
+//     condition transition times (PublishedSince, Shard.CandidateSince), and
+//     the hold is the shard's status.drainHold or the reader's drain limit, so
+//     a node and the advertisement order the same shards the same way. A shard
+//     that flaps inside the hold moves a workload once, since each recovery
+//     starts the hold again. The shard stays a candidate, so it takes the
+//     workload when the settled ones are lost, and a shard that is not a
+//     candidate is never held. Shards that are recovering queue by recovery
+//     time, earliest first, then by rank, so two shards that flap a minute
+//     apart move a workload twice and not four times. The hold is not
+//     covered for a shard host that crashes, reboots or is cut off, since its
+//     status stays Ready while it is down and the shard attaches before it
+//     publishes, so the time never moves (tracked in #1952); nor for a shard
+//     that regains a rule's entries or has the gate switched back on, which
+//     publish no such time; nor for a node's own reachability flap. The hold
+//     is the drain hold, so raising it for long planned drains also keeps
+//     recovered shards idle for that long. The caller arms one timer for the
+//     end of the hold, which Plan and Advise return.
 //   - Restart. The placement keeps nothing the next pass needs to reproduce
 //     it: the candidates, the drain start and the shards' reachability are all
 //     read again. After a galactic-cni restart a workload is placed where the

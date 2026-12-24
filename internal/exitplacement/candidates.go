@@ -68,6 +68,30 @@ func PublishedHold(s *bgpv1alpha1.EgressShard) time.Duration {
 	return s.Status.DrainHold.Duration
 }
 
+// PublishedSince is when the shard last became a candidate as its status says
+// it: the later of the Programmed and Ready condition transition times, or the
+// zero time when either has none. Both conditions must be true for a candidate,
+// and a datapath flap, which the shard publishes as Ready going false and true
+// again, moves it forward each time. Every reader takes it from the same
+// status, which is why a node and the advertisement agree on the hold it feeds.
+// A shard host that crashes, reboots or is cut off does not move it: its status
+// stays Ready while it is down, and galactic-nat attaches before it publishes.
+// The gate (spec.disableDedicatedEgress) and a rule's entries publish no such
+// time either, so a shard that regains any of these is not held.
+func PublishedSince(s *bgpv1alpha1.EgressShard) time.Time {
+	var since time.Time
+	for _, t := range []string{bgpv1alpha1.ConditionTypeProgrammed, bgpv1alpha1.ConditionTypeReady} {
+		c := meta.FindStatusCondition(s.Status.Conditions, t)
+		if c == nil || c.LastTransitionTime.IsZero() {
+			return time.Time{}
+		}
+		if c.LastTransitionTime.After(since) {
+			since = c.LastTransitionTime.Time
+		}
+	}
+	return since
+}
+
 // RuleHolders names the shards that hold the rule's entries, as each reports in
 // its entry of the rule's status.shards: the rule is Applied, or the entry
 // counts IPv4 or IPv6 entries the shard still serves. A shard that has not
