@@ -197,7 +197,7 @@ func TestRunStartupMakesTheStoreReady(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(slice).Build()
 
 	backend := newFakeBackend()
-	backend.nodeSourceWant = "fd00:99::"
+	backend.nodeSourceWant = readyTestNodeSource
 	backend.failEnsureVRF = errTest
 	store := NewStore(backend, time.Hour, nil)
 

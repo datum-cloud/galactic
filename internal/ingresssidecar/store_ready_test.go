@@ -11,6 +11,9 @@ import (
 	"testing"
 )
 
+// readyTestNodeSource is the node source address the fake backend registers.
+const readyTestNodeSource = "fd00:99::"
+
 func readyTestRoute(t *testing.T) *DesiredRoute {
 	t.Helper()
 	return &DesiredRoute{VPC: testVPC1, Prefix: mustPrefix(t, "fd00::1"), SID: net.ParseIP("fd00:99::1")}
@@ -75,7 +78,7 @@ func TestStoreNotReadyWhileARouteIsPending(t *testing.T) {
 func TestStoreNotReadyUntilNodeSourceAddressRegistered(t *testing.T) {
 	ctx := context.Background()
 	backend := newFakeBackend()
-	backend.nodeSourceWant = "fd00:99::"
+	backend.nodeSourceWant = readyTestNodeSource
 	store := NewStore(backend, testGrace, nil)
 	store.MarkSeeded()
 
@@ -103,7 +106,7 @@ func TestStoreNotReadyUntilNodeSourceAddressRegistered(t *testing.T) {
 func TestStoreStaysReadyAfterConverging(t *testing.T) {
 	ctx := context.Background()
 	backend := newFakeBackend()
-	backend.nodeSourceWant = "fd00:99::"
+	backend.nodeSourceWant = readyTestNodeSource
 	store := NewStore(backend, testGrace, nil)
 	store.MarkSeeded()
 
