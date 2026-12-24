@@ -265,7 +265,8 @@ func (dp *datapath) tpEnforce(t *testing.T, synced bool) {
 	if err := dp.objs.TpState.Put(uint32(0), state); err != nil {
 		t.Fatalf("write tp_state: %v", err)
 	}
-	if err := dp.objs.TpIfaceTable.Put(uint32(1), prog.UsidTpIfaceValue{PolicyToken: tpTestToken, Kind: tpKindTenant}); err != nil {
+	iface := prog.UsidTpIfaceValue{PolicyToken: tpTestToken, Kind: tpKindTenant}
+	if err := dp.objs.TpIfaceTable.Put(uint32(1), iface); err != nil {
 		t.Fatalf("write tp_iface_table: %v", err)
 	}
 }
@@ -281,7 +282,8 @@ func (dp *datapath) tpEgressRule(t *testing.T, allow bool) {
 		t.Fatalf("create snapshot: %v", err)
 	}
 	defer inner.Close() //nolint:errcheck // the outer map holds a reference
-	if err := inner.Put(uint32(0), prog.UsidTpHeader{PolicyToken: tpTestToken, CounterBase: tpCounterRow, Count: 1}); err != nil {
+	header := prog.UsidTpHeader{PolicyToken: tpTestToken, CounterBase: tpCounterRow, Count: 1}
+	if err := inner.Put(uint32(0), header); err != nil {
 		t.Fatalf("write header: %v", err)
 	}
 	entry := prog.UsidTpEntry{Flags: tpFlagPath, Path: tpPathNAT}
