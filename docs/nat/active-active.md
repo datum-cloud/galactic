@@ -32,7 +32,9 @@ hashed mode with more than three NAT64 prefixes in
   back:
   `kubectl patch egressshard <name> -n galactic-system --type=merge -p '{"spec":{"drain":false}}'`
   then `kubectl get egressshard <name> -n galactic-system -o jsonpath='{.spec.drain}'`
-  must print `false`.
+  must print `false`. The same CRD adds `status.drainStartTime`, which
+  dedicated placement holds a drain against; without it a node counts the
+  drain from when it first saw it.
 - **`galactic-cni` may watch `EgressShard`s.** `config/galactic-cni/rbac.yaml`
   grants `get`, `list` and `watch` on `egressshards`;
   `kubectl auth can-i watch egressshards.galactic.datumapis.com -n galactic-system --as=system:serviceaccount:galactic-system:galactic-cni`
@@ -384,37 +386,44 @@ advertises it, so every flow of the workload goes to one shard.
   after every shard that is not a standby and is used only when none of those
   is usable, as ordinary placement does, so a site with one primary and one
   standby has a takeover when the primary is lost or has drained. The active
-  shard is the first in that order that is not draining and that the node can
-  use, and the standby is the next. Different workloads rank differently, so
+  shard is the first in that order that the node can use and that is not
+  draining past its limit, and the standby is the next. Different workloads rank differently, so
   they spread. The candidate set comes from the status the shards publish.
 - **Failover is status or reachability.** When the active shard stops being
   Ready, is deleted, stops serving a class, starts draining, or cannot be
   reached by the node, the workload moves to the next shard in the order. A
   shard whose node died keeps its `Ready` status, since only that node writes
-  it, so the node's own reachability is what moves the workload. When the
-  shard is draining, the workload stays on it until
-  `GALACTIC_CNI_EGRESS_DEDICATED_DRAIN` has passed since the node first saw the
-  drain, if the node can still use it, then moves. A draining shard takes no
-  new ruled workload. The time the drain was first seen is held in memory. After
-  a `galactic-cni` restart the node has no record of the shard a workload was
-  on, so a workload whose first ranked shard is draining moves to the standby at
-  the first pass: the drain limit is not preserved, and the rows already
-  written are replaced by the new choice. This is accepted.
-- **The advertisement must advertise the first and the next.** The shard that
-  advertises a workload's prefixes has to be the shard its nodes send the
-  workload to, and a dead shard's node cannot publish anything. So the
-  advertisement orders the same candidate set and advertises the prefixes from
-  both the first shard in the order and the next one or more, the first at the
-  preferred route preference and the others lower. The underlay delivers
-  replies to the best advertiser that is alive. A dead shard's advertisement is
-  withdrawn, so replies move to the next at the moment each node does, which is
-  its first shard in the order that it can reach, with no dependence on any
-  node's status. During a planned drain both sides keep the draining shard as
-  the choice until the drain limit has passed, then both move: the
-  advertisement keeps the draining shard's prefixes at the preferred route
-  preference until its own drain deadline instead of preferring the next shard
-  at once. The node and the advertisement measure that deadline independently,
-  each from when it first saw the drain, so they can differ by seconds.
+  it, so the node's own reachability is what moves the workload. The node
+  keeps a shard on its last next hop for ten seconds when only its neighbor
+  entry fails to resolve, the grace ordinary shard groups use, so one failed
+  solicit does not move a workload.
+- **A drain is held until its published deadline, for every workload.** The
+  shard publishes when its drain began in `status.drainStartTime`. A draining
+  shard keeps every ruled workload, and takes any placed during the drain,
+  until that time plus `GALACTIC_CNI_EGRESS_DEDICATED_DRAIN`, if the node can
+  still use it, then all move together. This holds for a rule added mid-drain
+  and across a `galactic-cni` restart, since nothing the node remembers enters
+  it. A shard whose status has no start time falls back, on a node, to when
+  that node first saw the drain, and a restart then restarts the clock.
+- **The advertisement must advertise the first and the next, and read the
+  same drain start.** The shard that advertises a workload's prefixes has to be
+  the shard its nodes send the workload to, and a dead shard's node cannot
+  publish anything. So the advertisement orders the same candidate set and
+  advertises the prefixes from both the first shard in the order and the next
+  one or more, the first at the preferred route preference and the others
+  lower. The underlay delivers replies to the best advertiser that is alive. A
+  dead shard's advertisement is withdrawn, so replies move to the next with no
+  dependence on any node's status. During a planned drain the advertisement
+  keeps the draining shard's prefixes at the preferred route preference until
+  `status.drainStartTime` plus its own drain limit, then prefers the next
+  shard, as the nodes do. The two deadlines are evaluated on two clocks, so they
+  can differ by seconds.
+- **Known limit: reachability is each node's own view.** A node moves past a
+  shard whose SID it cannot resolve, while that shard, still alive, may keep
+  advertising at the preferred preference, so replies can return to a shard the
+  node did not use. Nodes differ, so a shard can be reachable from some and
+  not others. The neighbor grace above removes the common cause, one failed
+  solicit, not the case.
 - **A remote shard is usable when its SID resolves, and a local one through its
   VPC's row.** A remote shard is usable when its SID resolves to an uplink
   neighbor. A shard on the node itself is usable when the workload's VPC has an

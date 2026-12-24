@@ -80,6 +80,11 @@ type Shard struct {
 	Local bool
 	// Draining reports spec.drain.
 	Draining bool
+	// DrainStart is when the drain started, as the shard's status publishes
+	// it, so every reader measures the drain limit from the same instant.
+	// Zero when the status has none; the Placer then uses the time it first
+	// saw the drain. Only read while Draining.
+	DrainStart time.Time
 	// Standby marks a NAT64 standby shard (spec.nat64Standby) on a node that
 	// routes NAT64. It is ordered after every shard that is not a standby and
 	// is used only when none of those is usable, as ordinary placement does.
@@ -202,15 +207,15 @@ func ValidateDrainLimit(d time.Duration) error {
 	return nil
 }
 
-// Placer holds the state placement needs across passes: when each shard began
-// draining, and each workload's last placement. It is not safe for concurrent
-// use.
+// Placer holds the state placement needs across passes: when this node first
+// saw each shard draining, and each workload's attachment placement. It is not
+// safe for concurrent use.
 //
-// All of it is in memory. After a galactic-cni restart the Placer has no record
-// of the shard a workload was on, so a workload whose first-ranked shard is
-// draining is not held on it: the first pass after the restart moves it to its
-// standby, and the drain limit is not preserved. The rows already written are
-// replaced by that choice. This is accepted.
+// The drain hold does not depend on that memory. A shard's published drain
+// start, Shard.DrainStart, is what the hold is measured from, so a workload
+// added during a drain, or any workload after a galactic-cni restart, is held
+// until the same deadline as the rest. The time this node first saw the drain
+// is only the fallback for a shard whose status carries no start.
 type Placer struct {
 	// LocalReady, when set, says whether the VRF routing table tableID has a
 	// ready path into the shard of that name, which runs on this node. It is
@@ -225,7 +230,6 @@ type Placer struct {
 }
 
 type track struct {
-	active       string
 	key          Key
 	hasKey       bool
 	missingSince time.Time
@@ -252,8 +256,9 @@ func NewPlacer(clock Clock, drainLimit time.Duration) (*Placer, error) {
 // already dropped a shard that the shards' own published status rules out (not
 // Programmed and Ready, no SID, being deleted, cannot serve a class the node
 // routes). The active shard is the first in the order, ranked with NAT64
-// standbys last, that is not Draining and that this node can use, and the
-// standby the next one that is not Draining. When no shard is usable here the
+// standbys last, that is not past its drain limit and that this node can use,
+// and the standby the next one that is not Draining. A draining shard is held,
+// for every workload, until its published DrainStart plus the drain limit. When no shard is usable here the
 // workload is a gap on this node and its flows fall back to ordinary
 // placement. A consumer that must agree with the node, such as the
 // advertisement of a rule's prefixes, orders the same candidate set and
@@ -264,7 +269,7 @@ func NewPlacer(clock Clock, drainLimit time.Duration) (*Placer, error) {
 // the same workload after the first are ignored.
 func (p *Placer) Plan(rules []Rule, shards []Shard, attachments map[Workload]Attachment) Plan {
 	now := p.clock.Now()
-	p.observeDrains(shards, now)
+	shards = p.observeDrains(shards, now)
 
 	byWorkload := make(map[Workload]Rule, len(rules))
 	for _, r := range rules {
@@ -304,11 +309,14 @@ func (p *Placer) Plan(rules []Rule, shards []Shard, attachments map[Workload]Att
 	return plan
 }
 
-// observeDrains records when each shard was first seen draining, and forgets
-// shards that stopped draining or left.
-func (p *Placer) observeDrains(shards []Shard, now time.Time) {
+// observeDrains records when each shard was first seen draining, forgets
+// shards that stopped draining or left, and returns shards with every
+// draining one's DrainStart set: the published one, or when the status has
+// none, the time this node first saw the drain.
+func (p *Placer) observeDrains(shards []Shard, now time.Time) []Shard {
+	out := append([]Shard(nil), shards...)
 	seen := make(map[string]bool, len(shards))
-	for _, s := range shards {
+	for i, s := range out {
 		if !s.Draining {
 			continue
 		}
@@ -316,12 +324,16 @@ func (p *Placer) observeDrains(shards []Shard, now time.Time) {
 		if _, ok := p.drainSince[s.Name]; !ok {
 			p.drainSince[s.Name] = now
 		}
+		if s.DrainStart.IsZero() {
+			out[i].DrainStart = p.drainSince[s.Name]
+		}
 	}
 	for name := range p.drainSince {
 		if !seen[name] {
 			delete(p.drainSince, name)
 		}
 	}
+	return out
 }
 
 func (p *Placer) place(
@@ -363,14 +375,12 @@ func (p *Placer) place(
 		return result
 	}
 
-	active, standby, blocked, picked := p.choose(w, t.active, t.key.TableID, shards, now, recheck)
+	active, standby, blocked, picked := p.choose(w, t.key.TableID, shards, now, recheck)
 	if active == "" {
-		t.active = ""
 		result.State = StateGap
 		result.Blocked = blocked
 		return result
 	}
-	t.active = active
 	result.Active, result.Standby, result.Key = active, standby, t.key
 	result.State = picked
 	if state == StateHeld {
@@ -408,18 +418,19 @@ func order(w Workload, shards []Shard) []Shard {
 // choose returns the active and standby shard names for w, the shard that
 // heads the order when no shard is usable, and the state the choice amounts to.
 //
-// The active shard is the first shard in order that is not draining and that
-// this node can use, so a shard this node cannot reach is passed over for the
+// The active shard is the first shard in order that is not past its drain limit
+// and that this node can use, so a shard this node cannot reach is passed over for the
 // next one. The advertisement of the workload's prefixes advertises the first
 // shards of the same order, the first at the preferred route preference and the
 // others lower, and a dead shard's advertisement is withdrawn, so replies reach
-// the best shard the underlay can reach, which is the one chosen here. A NAT64
-// standby is taken only when no shard that is not a standby is usable. When no
-// shard is usable, active is empty and blocked names the head of the order. A
-// drain is the one hold: previous, the shard w was on, stays active while it
-// is draining and usable, until the drain limit passes.
+// the best shard the underlay can reach, which is normally the one chosen here.
+// A NAT64 standby is taken only when no shard that is not a standby is usable.
+// When no shard is usable, active is empty and blocked names the head of the
+// order. A shard that is draining counts as not draining until its drain limit
+// has passed since its DrainStart, for every workload alike, so one added
+// during a drain, or placed after a restart, goes where the others are.
 func (p *Placer) choose(
-	w Workload, previous string, tableID uint32, shards []Shard, now time.Time, recheck func(time.Time),
+	w Workload, tableID uint32, shards []Shard, now time.Time, recheck func(time.Time),
 ) (active, standby, blocked string, state State) {
 	ranked := order(w, shards)
 	// nextAfter is the first shard after index i that is not draining.
@@ -441,11 +452,7 @@ func (p *Placer) choose(
 			if !s.Draining {
 				return i, false
 			}
-			if s.Name != previous {
-				continue
-			}
-			deadline := p.drainSince[s.Name].Add(p.drainLimit)
-			if now.Before(deadline) {
+			if deadline := s.DrainStart.Add(p.drainLimit); now.Before(deadline) {
 				recheck(deadline)
 				return i, true
 			}

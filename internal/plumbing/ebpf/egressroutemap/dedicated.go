@@ -13,6 +13,8 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync"
+	"time"
 
 	"github.com/cilium/ebpf"
 
@@ -66,6 +68,87 @@ func ResolveShardRoute(sid net.IP) (DedicatedRow, error) {
 	copy(row.DMAC[:], dmac)
 	copy(row.SMAC[:], smac)
 	return row, nil
+}
+
+// RouteGrace gives ResolveShardRoute the grace ordinary shard groups give a
+// lost neighbor entry; see ShardNeighborGrace. The kernel's neighbor GC can
+// delete a shard's entry, since the datapath forwards to it without the kernel
+// seeing it used, and re-resolving can take seconds while the next hop answers.
+// A shard that resolved before and whose neighbor then fails to resolve keeps
+// its last row for ShardNeighborGrace, so one failed solicit does not move a
+// workload and the next good one move it back. A route that is withdrawn, or
+// resolves only through a default route, is not held. It is safe for
+// concurrent use.
+type RouteGrace struct {
+	resolve func(net.IP) (DedicatedRow, error)
+	now     func() time.Time
+
+	mu    sync.Mutex
+	last  map[netip.Addr]DedicatedRow
+	since map[netip.Addr]time.Time
+}
+
+// NewRouteGrace returns a RouteGrace over ResolveShardRoute and the wall clock.
+func NewRouteGrace() *RouteGrace {
+	return NewRouteGraceWith(ResolveShardRoute, time.Now)
+}
+
+// NewRouteGraceWith is NewRouteGrace over the given resolver and clock.
+func NewRouteGraceWith(resolve func(net.IP) (DedicatedRow, error), now func() time.Time) *RouteGrace {
+	return &RouteGrace{
+		resolve: resolve, now: now,
+		last: map[netip.Addr]DedicatedRow{}, since: map[netip.Addr]time.Time{},
+	}
+}
+
+// Resolve resolves sid, keeping its last row through a neighbor failure for up
+// to ShardNeighborGrace after the failure began.
+func (g *RouteGrace) Resolve(sid net.IP) (DedicatedRow, error) {
+	row, err := g.resolve(sid)
+	addr, ok := netip.AddrFromSlice(sid)
+	if !ok {
+		return row, err
+	}
+	addr = addr.Unmap()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err == nil {
+		g.last[addr] = row
+		delete(g.since, addr)
+		return row, nil
+	}
+	if !errors.Is(err, ErrNeighborUnresolved) {
+		delete(g.last, addr)
+		delete(g.since, addr)
+		return row, err
+	}
+	prev, had := g.last[addr]
+	if !had {
+		return row, err
+	}
+	since, seen := g.since[addr]
+	if !seen {
+		since = g.now()
+		g.since[addr] = since
+	}
+	if g.now().Sub(since) >= ShardNeighborGrace {
+		return row, err
+	}
+	return prev, nil
+}
+
+// Holding reports whether any shard is being kept on its last row, so the
+// caller knows to resolve again soon, as the grace ends with no event.
+func (g *RouteGrace) Holding() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := g.now()
+	for _, since := range g.since {
+		if now.Sub(since) < ShardNeighborGrace {
+			return true
+		}
+	}
+	return false
 }
 
 // DedicatedResult counts what one Sync changed.

@@ -431,6 +431,16 @@ func (r *EgressShardReconciler) publish(ctx context.Context, shard *bgpv1alpha1.
 			}
 		}
 	}
+	// The start of a drain is published so every reader measures the drain
+	// limit from one instant: kept while the drain continues, cleared when it
+	// ends.
+	switch {
+	case !shard.Spec.Drain:
+		shardCopy.Status.DrainStartTime = nil
+	case shard.Status.DrainStartTime == nil:
+		now := metav1.Now()
+		shardCopy.Status.DrainStartTime = &now
+	}
 	setEgressShardCondition(shardCopy, r.readyCondition())
 	setEgressShardCondition(shardCopy, programmed)
 

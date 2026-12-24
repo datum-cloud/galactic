@@ -288,25 +288,71 @@ func TestASiteWhoseOnlyShardIsLocalIsNotAGap(t *testing.T) {
 	}
 }
 
-// After a galactic-cni restart the Placer has no record of the shard a workload
-// was on, so a draining first ranked shard is not held: the first pass moves the
-// workload to its standby and the drain limit is not preserved.
-func TestRestartDuringADrainMovesTheWorkloadAtTheFirstPass(t *testing.T) {
+// The hold on a draining shard is measured from the drain start the shard
+// publishes, not from anything the placing node remembers, so it covers every
+// workload: one whose rule is added during the drain, one placed by a Placer
+// started after a galactic-cni restart, and the workload that was already on
+// the shard. All of them stay until the same deadline and move together.
+func TestDrainHoldUsesThePublishedStartForEveryWorkload(t *testing.T) {
 	clock := newClock()
 	r := rule("ns", "nic")
 	atts := map[Workload]Attachment{r.Workload: attach("vpc-a", 7, "fd00::/96")}
 	list := shards("s1", "s2", "s3")
-	before := newPlacer(t, clock)
-	first := only(t, before.Plan([]Rule{r}, list, atts))
-	draining := setShard(list, first.Active, func(s *Shard) { s.Draining = true })
-	if held := only(t, before.Plan([]Rule{r}, draining, atts)); held.Active != first.Active {
-		t.Fatalf("before the restart got %+v, want held on %s", held, first.Active)
+	head := Rank(r.Workload, list)
+	started := clock.now.Add(-2 * time.Minute)
+	draining := setShard(list, head[0].Name, func(s *Shard) { s.Draining, s.DrainStart = true, started })
+	deadline := started.Add(DefaultDrainLimit)
+
+	// A rule added during the drain: no placement before, and the Placer has
+	// never seen the shard in any other state.
+	added := newPlacer(t, clock)
+	plan := added.Plan([]Rule{r}, draining, atts)
+	if pl := only(t, plan); pl.Active != head[0].Name || pl.State != StateDraining {
+		t.Fatalf("rule added mid-drain got %+v, want held on %s", pl, head[0].Name)
+	}
+	if !plan.Recheck.Equal(deadline) {
+		t.Fatalf("recheck = %v, want the published deadline %v", plan.Recheck, deadline)
 	}
 
+	// A restarted Placer is the same.
 	restarted := newPlacer(t, clock)
-	moved := only(t, restarted.Plan([]Rule{r}, draining, atts))
-	if moved.Active != first.Standby || moved.State != StateFailover {
-		t.Fatalf("first pass after the restart got %+v, want standby %s", moved, first.Standby)
+	if pl := only(t, restarted.Plan([]Rule{r}, draining, atts)); pl.Active != head[0].Name {
+		t.Fatalf("after a restart got %+v, want held on %s", pl, head[0].Name)
+	}
+
+	// One second before the deadline: still held. At it: all move to the
+	// standby together.
+	clock.Advance(deadline.Add(-time.Second).Sub(clock.now))
+	for name, p := range map[string]*Placer{"added": added, "restarted": restarted} {
+		if pl := only(t, p.Plan([]Rule{r}, draining, atts)); pl.Active != head[0].Name {
+			t.Fatalf("%s, 1s before the deadline: got %+v, want still on %s", name, pl, head[0].Name)
+		}
+	}
+	clock.Advance(time.Second)
+	for name, p := range map[string]*Placer{"added": added, "restarted": restarted} {
+		pl := only(t, p.Plan([]Rule{r}, draining, atts))
+		if pl.Active != head[1].Name || pl.State != StateFailover {
+			t.Fatalf("%s, at the deadline: got %+v, want the standby %s", name, pl, head[1].Name)
+		}
+	}
+}
+
+// A shard whose status carries no drain start falls back to the time this node
+// first saw the drain.
+func TestDrainWithNoPublishedStartCountsFromFirstSight(t *testing.T) {
+	clock := newClock()
+	r := rule("ns", "nic")
+	atts := map[Workload]Attachment{r.Workload: attach("vpc-a", 7, "fd00::/96")}
+	list := shards("s1", "s2", "s3")
+	head := Rank(r.Workload, list)
+	draining := setShard(list, head[0].Name, func(s *Shard) { s.Draining = true })
+	p := newPlacer(t, clock)
+	if pl := only(t, p.Plan([]Rule{r}, draining, atts)); pl.Active != head[0].Name {
+		t.Fatalf("got %+v, want held on %s", pl, head[0].Name)
+	}
+	clock.Advance(DefaultDrainLimit)
+	if pl := only(t, p.Plan([]Rule{r}, draining, atts)); pl.Active != head[1].Name {
+		t.Fatalf("at the limit got %+v, want %s", pl, head[1].Name)
 	}
 }
 
@@ -340,12 +386,16 @@ func TestPlannedDrainHonorsDeadlineWithFakeClock(t *testing.T) {
 	}
 }
 
-func TestDrainingShardTakesNoNewWorkload(t *testing.T) {
-	p := newPlacer(t, newClock())
+// A drain that started longer ago than the limit holds nothing: a workload
+// first placed now goes to the next shard.
+func TestDrainPastItsLimitTakesNoNewWorkload(t *testing.T) {
+	clock := newClock()
+	p := newPlacer(t, clock)
 	atts := map[Workload]Attachment{rule("ns", "nic").Workload: attach("vpc-a", 7, "fd00::/96")}
 	list := shards("s1", "s2", "s3")
 	ranked := Rank(rule("ns", "nic").Workload, list)
-	list = setShard(list, ranked[0].Name, func(s *Shard) { s.Draining = true })
+	old := clock.now.Add(-DefaultDrainLimit)
+	list = setShard(list, ranked[0].Name, func(s *Shard) { s.Draining, s.DrainStart = true, old })
 	pl := only(t, p.Plan([]Rule{rule("ns", "nic")}, list, atts))
 	if pl.Active != ranked[1].Name {
 		t.Fatalf("new workload placed on %s, want %s", pl.Active, ranked[1].Name)

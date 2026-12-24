@@ -83,6 +83,10 @@ type exitPlacement struct {
 	open func() (exitTable, func(), error)
 	// resolveRoute resolves a shard's SID to its next hop.
 	resolveRoute func(net.IP) (egressroutemap.DedicatedRow, error)
+	// routeHolding, when set, reports that resolveRoute is keeping a shard on
+	// its last next hop through the neighbor grace, so the sweep schedules
+	// another soon.
+	routeHolding func() bool
 	// vrfTable gives the routing table of a VRF device by name.
 	vrfTable func(name string) (uint32, error)
 	// locatorSink, when set, receives the /64 locator of every candidate
@@ -108,6 +112,10 @@ type exitPlacement struct {
 	last  map[exitplacement.Workload]exitplacement.State
 }
 
+// resolveShardRouteFn is the resolver newExitPlacement puts the neighbor grace
+// over. A variable so tests can fail it.
+var resolveShardRouteFn = egressroutemap.ResolveShardRoute
+
 func newExitPlacement(
 	nodeName, pinDir string, classes []egressroutemap.TranslationClass, inputs exitInputs,
 	drainLimit time.Duration, ctl *metrics.EgressControl,
@@ -116,9 +124,12 @@ func newExitPlacement(
 	if err != nil {
 		return nil, err
 	}
+	// Resolving a shard takes the grace ordinary shard groups give a lost
+	// neighbor entry, so one failed solicit does not move a workload.
+	grace := egressroutemap.NewRouteGraceWith(resolveShardRouteFn, time.Now)
 	p := &exitPlacement{
 		nodeName: nodeName, pinDir: pinDir, classes: classes, inputs: inputs, placer: placer, metrics: ctl,
-		resolveRoute: egressroutemap.ResolveShardRoute, vrfTable: linkVRFTable,
+		resolveRoute: grace.Resolve, routeHolding: grace.Holding, vrfTable: linkVRFTable,
 		syncGrace: exitWatchSyncGrace,
 		trigger:   make(chan struct{}, 1), last: map[exitplacement.Workload]exitplacement.State{},
 	}
@@ -296,7 +307,16 @@ func (p *exitPlacement) sweep(ctx context.Context) (time.Time, error) {
 		slog.Info("Dedicated egress placement updated", "put", res.Put, "deleted", res.Deleted,
 			"unchanged", res.Unchanged)
 	}
-	return plan.Recheck, err
+	recheck := plan.Recheck
+	if p.routeHolding != nil && p.routeHolding() {
+		// A shard is being kept on its last next hop while its neighbor entry
+		// is unresolved. The grace ends with no event, so resolve again soon.
+		retry := time.Now().Add(egressGroupStaleRetry)
+		if recheck.IsZero() || retry.Before(recheck) {
+			recheck = retry
+		}
+	}
+	return recheck, err
 }
 
 // shards turns the cluster's EgressShards into placement shards, the resolved
@@ -331,6 +351,9 @@ func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
 		sids = append(sids, addr.Unmap())
 		shard := exitplacement.Shard{
 			Name: s.Name, Draining: s.Spec.Drain, Standby: s.Spec.NAT64Standby && routesNAT64(p.classes),
+		}
+		if s.Status.DrainStartTime != nil {
+			shard.DrainStart = s.Status.DrainStartTime.Time
 		}
 		if targetsNode(s.Spec.TargetRef, p.nodeName) {
 			// Reached through the VPC's own path into it, not over the

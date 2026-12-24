@@ -33,7 +33,8 @@
 // deriving the order from the same input, the status the shards publish, and by
 // letting the underlay pick among the advertisers: the advertisement of a
 // shard that is dead is withdrawn, and the node moves past a shard it cannot
-// reach.
+// reach. The agreement is not complete. Reachability is each node's own view,
+// and the advertisement does not share it; see "Known disagreement".
 //
 //   - Candidates. The shards that are ordered are those in galactic-cni's
 //     namespace that have a status.shardSID, are Programmed and Ready, are not
@@ -51,17 +52,18 @@
 //     node that routes NAT64, a NAT64 standby (spec.nat64Standby) is ordered
 //     after every candidate that is not a standby, each group by Rank, and is
 //     used only when none of those is usable, as ordinary placement does. The
-//     active shard is the first candidate in that order that is not Draining
-//     (spec.drain) and that the node can use, and the standby is the next one
-//     that is not Draining. Two different candidate sets give different
-//     orders.
+//     active shard is the first candidate in that order that the node can use
+//     and that is not draining past its limit (see "Drain deadline"), and the
+//     standby is the next one that is not draining. Two different candidate
+//     sets give different orders.
 //   - Advertise the first and the next. The advertisement must come from both
 //     the first candidate in the order and the next one, or the next several:
 //     the first at the preferred route preference, the others at a lower one.
-//     The underlay then delivers replies to the best advertiser that is alive,
-//     which is the first shard in the order that the node can reach, the one the
-//     node chose. A shard that dies stops advertising, so replies move to the
-//     next at the moment the node does, with no dependence on any node's status.
+//     The underlay then delivers replies to the best advertiser that is alive.
+//     A shard that dies stops advertising, so replies move to the next with no
+//     dependence on any node's status, and in the usual case that is the shard
+//     the node chose too. It is not guaranteed to be: see "Known
+//     disagreement".
 //   - Failover is status or reachability. When the active shard stops being a
 //     candidate (it is not Ready, is being deleted, or no longer serves a
 //     class), starts draining, or cannot be reached by the node, the workload
@@ -82,26 +84,38 @@
 //     from that node, and replies to them may not return. A gap also occurs
 //     when no shard is a candidate.
 //   - Drain deadline. The one hold a node applies against the order is the
-//     planned drain: a workload already on a shard that starts draining stays
-//     on it, while the node can still use it, until the drain limit passes,
-//     then moves to the next shard. The advertisement must hold the same way:
-//     keep advertising the draining shard's prefixes at the preferred route
-//     preference until its own drain deadline, and only then prefer the next
-//     shard, rather than preferring the first non-draining shard at once. The
-//     node and the advertisement measure the deadline independently, each from
-//     when it first saw the drain, so the two can differ by seconds. A shard
-//     that is draining takes no new workload.
+//     planned drain, and it applies to every ruled workload alike, whether it
+//     was on the shard when the drain started, its rule was added during the
+//     drain, or the node restarted during it. The shard publishes when its
+//     drain started, status.drainStartTime, and the node treats a draining
+//     shard as not draining until that time plus the drain limit, while it can
+//     still use it, then moves every workload to the next shard together. The
+//     advertisement must read the same field: keep advertising the draining
+//     shard's prefixes at the preferred route preference until
+//     drainStartTime plus its drain limit, and only then prefer the next shard.
+//     Nothing the node remembers enters it, so a restart changes nothing. The
+//     deadline is evaluated on two clocks, the node's and the advertiser's, and
+//     they can differ by seconds. A shard whose status carries no drainStartTime
+//     falls back, on a node, to the time that node first saw the drain, which
+//     the advertisement cannot share.
+//   - Known disagreement. A node can use a shard when its SID resolves to an
+//     uplink neighbor, and a node that cannot resolve the first shard's SID
+//     moves on to the next, while that shard, still alive, may still advertise
+//     at the preferred preference, so replies come back to a shard the node
+//     did not use. The node holds a shard's last next hop for the neighbor
+//     grace that ordinary shard groups use, ShardNeighborGrace, so one failed
+//     solicit does not cause it. The ordered-mode local-first route is the
+//     other known case, where the node sends a ruled workload to the local
+//     shard whatever its active shard is.
 //   - Failback (current behavior). The ranking is stateless. When a shard that
 //     ranks first recovers, the workloads that moved off it return to it at the
 //     next pass, with no hold, so their sessions reset a second time. A next
 //     hop that flaps repeats this on every flap. There is no hold before
 //     failback.
-//   - Drain state is in memory. When a shard is first seen draining, the Placer
-//     records the time, and the workload moves off the shard once the drain
-//     limit has passed. After a galactic-cni restart the Placer has no record
-//     of the shard a workload was on, so a workload whose first ranked shard is
-//     draining moves to its standby at the first pass: the drain limit is not
-//     preserved, and the rows already written are replaced by the new choice.
+//   - Restart. The placement keeps nothing the next pass needs to reproduce
+//     it: the candidates, the drain start and the shards' reachability are all
+//     read again. After a galactic-cni restart a workload is placed where the
+//     others are, including on a draining shard still inside its limit.
 //   - Datapath key. The row is keyed by the workload's VRF routing table and
 //     its current private block, never by the block alone, so two VPCs that
 //     choose the same range keep separate rows.

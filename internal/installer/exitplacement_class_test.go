@@ -698,6 +698,120 @@ func TestExitPlacementDrainMovesTheWorkloadAfterTheLimitNotBefore(t *testing.T) 
 	}
 }
 
+// The hold is measured from the drain start the shard publishes in its status,
+// so a workload placed for the first time during the drain, as after a restart
+// or a new rule, is held on the draining shard until the same deadline and
+// then moves, without the node having seen the drain begin.
+func TestExitPlacementHoldsAFirstPlacementOnADrainFromThePublishedStart(t *testing.T) {
+	shards := threeShards()
+	idx := firstRanked(shards)
+	clock := &testClock{now: time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)}
+	started := metav1.NewTime(clock.now.Add(-2 * time.Minute))
+	shards[idx].Spec.Drain = true
+	shards[idx].Status.DrainStartTime = &started
+
+	h := newExitHarness(t, exitSnap(shards))
+	placer, err := exitplacement.NewPlacer(clock, exitplacement.DefaultDrainLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.p.placer = placer
+	draining := sidString(shards[idx].Status.ShardSID)
+
+	sweep := func() string {
+		t.Helper()
+		if _, err := h.p.sweep(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return placedSID(t, h)
+	}
+	if got := sweep(); got != draining {
+		t.Fatalf("first placement on %q, want the draining shard %s held until the published deadline", got, draining)
+	}
+	clock.now = started.Add(exitplacement.DefaultDrainLimit - time.Second)
+	if got := sweep(); got != draining {
+		t.Fatalf("placed on %q 1s before the deadline, want %s", got, draining)
+	}
+	clock.now = started.Add(exitplacement.DefaultDrainLimit)
+	if got := sweep(); got == "" || got == draining {
+		t.Fatalf("placed on %q at the deadline, want the standby", got)
+	}
+}
+
+// One failed solicit of the active shard's neighbor does not move the workload
+// and the next good one move it back: the shard keeps its last row for the same
+// grace ordinary shard groups give a lost neighbor entry, the sweep asks to run
+// again before the grace ends, and past it the workload moves.
+func TestExitPlacementKeepsTheShardThroughOneFailedResolveWithinTheGrace(t *testing.T) {
+	shards := threeShards()
+	h := newExitHarness(t, exitSnap(shards))
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	underlying := h.p.resolveRoute
+	var failing string
+	grace := egressroutemap.NewRouteGraceWith(func(sid net.IP) (egressroutemap.DedicatedRow, error) {
+		if sid.String() == failing {
+			return egressroutemap.DedicatedRow{}, errors.Join(egressroutemap.ErrNeighborUnresolved)
+		}
+		return underlying(sid)
+	}, func() time.Time { return now })
+	h.p.resolveRoute, h.p.routeHolding = grace.Resolve, grace.Holding
+
+	recheck, err := h.p.sweep(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := placedSID(t, h)
+	if !recheck.IsZero() {
+		t.Fatalf("recheck = %v with nothing held, want none", recheck)
+	}
+
+	failing = first
+	if recheck, err = h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := placedSID(t, h); got != first {
+		t.Fatalf("placed on %q after one failed resolve, want to stay on %s inside the grace", got, first)
+	}
+	if recheck.IsZero() {
+		t.Fatal("no recheck scheduled while a shard is held on its last next hop")
+	}
+
+	now = now.Add(egressroutemap.ShardNeighborGrace)
+	if _, err = h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := placedSID(t, h); got == "" || got == first {
+		t.Fatalf("placed on %q past the grace, want the next shard", got)
+	}
+}
+
+// The placement newExitPlacement builds resolves shards through the neighbor
+// grace, not the bare resolver.
+func TestNewExitPlacementResolvesShardsThroughTheNeighborGrace(t *testing.T) {
+	orig := resolveShardRouteFn
+	t.Cleanup(func() { resolveShardRouteFn = orig })
+	var fail bool
+	good := egressroutemap.DedicatedRow{SID: netip.MustParseAddr("fd00:1::"), LinkIndex: 2}
+	resolveShardRouteFn = func(net.IP) (egressroutemap.DedicatedRow, error) {
+		if fail {
+			return egressroutemap.DedicatedRow{}, egressroutemap.ErrNeighborUnresolved
+		}
+		return good, nil
+	}
+	p, err := newExitPlacement(exitTestNode, t.TempDir(), nil, nil, exitplacement.DefaultDrainLimit, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := net.ParseIP("fd00:1::")
+	if _, err := p.resolveRoute(sid); err != nil {
+		t.Fatal(err)
+	}
+	fail = true
+	if row, err := p.resolveRoute(sid); err != nil || row != good || !p.routeHolding() {
+		t.Fatalf("after one failed resolve = %+v, %v, holding %v, want the last row held", row, err, p.routeHolding())
+	}
+}
+
 type testClock struct{ now time.Time }
 
 func (c *testClock) Now() time.Time { return c.now }
