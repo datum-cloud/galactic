@@ -162,6 +162,21 @@ func TestHostAdoptsDiscoveredScopes(t *testing.T) {
 	})
 }
 
+// waitUnreferenced waits for a reconcile to record vpc's host state as unused.
+// The grace runs on the fake clock, which only the test moves, so advancing it
+// before that reconcile stamps the scope starts the grace at the advanced
+// time and nothing ends it. The queue reading empty does not mean the
+// reconcile ran: the item may not be taken yet, or still be in flight.
+func (e *env) waitUnreferenced(vpc string) {
+	e.t.Helper()
+	e.eventually("vpc "+vpc+" recorded as unused", func() bool {
+		e.w.mu.Lock()
+		defer e.w.mu.Unlock()
+		s, ok := e.w.scopes[vpc]
+		return ok && !s.unreferencedSince.IsZero()
+	})
+}
+
 // TestHostReclaimsAfterGrace reclaims a VPC's host state only once it has
 // gone unused for the grace, and never while a link or claim uses it.
 func TestHostReclaimsAfterGrace(t *testing.T) {
@@ -186,6 +201,7 @@ func TestHostReclaimsAfterGrace(t *testing.T) {
 	e.mustOK(e.release(natSA, key(vpcA, "svc-a"), 1))
 	e.waitGone(mkey(vpcA, "svc-a"))
 	e.w.HostChanged(vpcA)
+	e.waitUnreferenced(vpcA)
 	e.idle()
 	if _, rec, _ := h.counts(vpcA); rec != 0 {
 		t.Fatalf("reclaimed before the grace")
@@ -233,7 +249,7 @@ func TestHostRetriesFailedReclaim(t *testing.T) {
 	h.failReclaims(errors.New("list BGPAdvertisements: forbidden"), false)
 	h.set(vpcA, 0)
 	e.w.HostChanged(vpcA)
-	e.idle()
+	e.waitUnreferenced(vpcA)
 	e.clock.Advance(time.Hour)
 	e.eventually("the failed reclaim retried", func() bool {
 		_, rec, _ := h.counts(vpcA)
