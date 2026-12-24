@@ -154,11 +154,10 @@ func KeyGrantID(publicKey, vpcUID, cell, endpoint string) string {
 // only for its owner while the owner is present, enabled and valid; another
 // resource for the same key, endpoint and VPC then takes it over under a new
 // revision. It
-// checks that the named VPC exists and that the key's assigned ranges lie
-// inside the VPC's networks. It logs a key with a route that neither lies
-// inside the VPC's networks nor is the /128 of one of ResolverAddresses, and
-// still authorizes it. Nothing ties the VPC to the resource's writer. Client
-// must read without a cache.
+// checks that the named VPC exists, that each of the key's routes lies
+// inside the VPC's networks or is the /128 of one of ResolverAddresses, and
+// that its assigned ranges lie inside the VPC's networks; nothing ties the
+// VPC to the resource's writer. Client must read without a cache.
 type AuthorizedKeyController struct {
 	Client    client.Client
 	Namespace string
@@ -198,9 +197,6 @@ type AuthorizedKeyController struct {
 	// poolResync is that wait; zero means DefaultWorkloadIdentityResync. An
 	// overlap can last until an operator acts, so it is far longer than Retry.
 	poolResync time.Duration
-	// outside holds, by key UID, the route error last logged for each key,
-	// so a key is logged when its routes change rather than on every sync.
-	outside map[string]string
 
 	// Run's state. static watches what lives in the authority's namespace;
 	// tenants watches the VPCs and TrafficPolicies of each namespace a key
@@ -501,8 +497,6 @@ func (c *AuthorizedKeyController) Sync(ctx context.Context) error {
 			held.live[string(keys.Items[i].UID)] = true
 		}
 	}
-	// A key that is gone or disabled is logged again if it comes back.
-	maps.DeleteFunc(c.outside, func(uid, _ string) bool { return !held.live[uid] })
 	// A failed read stops assigned keys from being authorized anew, not the
 	// rest of the sync: records nothing needs are still deleted.
 	held.ledgers, held.unread, held.err = c.vpcLedgers(ctx)
@@ -637,10 +631,9 @@ func (c *AuthorizedKeyController) reconcile(ctx context.Context, key *galacticv1
 		return refused(ReasonVPCNotFound, "the VPC is being deleted")
 	}
 	c.seen[key.Spec.VPCRef.Namespace] = true
-	c.noteOutsideRoutes(key, routesInNetworks(routes, vpc.Spec.Networks, c.ResolverAddresses))
-	assigned, err := parseAssignment(key, vpc.Spec.Networks)
+	assigned, err := c.inVPC(key, routes, vpc.Spec.Networks)
 	if err != nil {
-		return refused(ReasonInvalidSpec, "invalid assigned ranges: "+err.Error())
+		return refused(ReasonInvalidSpec, err.Error())
 	}
 	id := KeyGrantID(key.Spec.PublicKey, string(vpc.UID), c.Cell, endpoint.Name)
 	name := RecordName(id)
@@ -923,6 +916,21 @@ func (c *AuthorizedKeyController) dropPolicies(ctx context.Context, r *Record) {
 	}
 }
 
+// inVPC checks that routes lie inside networks or are resolver addresses,
+// and returns the ranges key's writer assigned, which must lie inside
+// networks.
+func (c *AuthorizedKeyController) inVPC(key *galacticv1alpha1.MASQUEAuthorizedKey, routes []netip.Prefix,
+	networks []cloudv1alpha1.Network) (*Assignment, error) {
+	if err := routesInNetworks(routes, networks, c.ResolverAddresses); err != nil {
+		return nil, err
+	}
+	assigned, err := parseAssignment(key, networks)
+	if err != nil {
+		return nil, fmt.Errorf("invalid assigned ranges: %w", err)
+	}
+	return assigned, nil
+}
+
 // parseAssignment returns the ranges key's writer assigned, or nil when it
 // assigned none. The ranges must lie inside one of networks.
 func parseAssignment(key *galacticv1alpha1.MASQUEAuthorizedKey, networks []cloudv1alpha1.Network) (*Assignment, error) {
@@ -965,26 +973,6 @@ func routesInNetworks(routes []netip.Prefix, networks []cloudv1alpha1.Network, r
 	}
 	return fmt.Errorf("routes %s are outside the VPC's networks and the resolver addresses",
 		strings.Join(outside, ", "))
-}
-
-// noteOutsideRoutes logs err, a route of key outside its VPC and the resolver
-// addresses, once for each key and error. The key is still authorized.
-func (c *AuthorizedKeyController) noteOutsideRoutes(key *galacticv1alpha1.MASQUEAuthorizedKey, err error) {
-	uid := string(key.UID)
-	if err == nil {
-		delete(c.outside, uid)
-		return
-	}
-	if c.outside[uid] == err.Error() {
-		return
-	}
-	if c.outside == nil {
-		c.outside = map[string]string{}
-	}
-	c.outside[uid] = err.Error()
-	c.log().Warn("authorized key route outside its VPC; authorized for now, refused once enforcement lands",
-		"authorizedKey", key.Namespace+"/"+key.Name, "vpc", key.Spec.VPCRef.Namespace+"/"+key.Spec.VPCRef.Name,
-		"error", err)
 }
 
 // ParseResolverAddresses parses the platform's private DNS resolver
