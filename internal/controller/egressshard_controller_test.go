@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -326,6 +327,61 @@ func TestEgressShardReconciler_WellKnownPrefixFollowsTheSpec(t *testing.T) {
 		if got.Status.TranslatesWellKnownPrefix != on {
 			t.Errorf("Status.TranslatesWellKnownPrefix = %v, want %v", got.Status.TranslatesWellKnownPrefix, on)
 		}
+	}
+}
+
+// The shard publishes when its drain started, so the nodes that hold workloads
+// on it and whatever advertises their prefixes measure the drain limit from one
+// instant: it is set when the drain is first seen, kept while it continues, and
+// cleared when it ends.
+func TestEgressShardReconciler_PublishesTheDrainStart(t *testing.T) {
+	scheme := nat66TestScheme(t)
+	shard := newEgressShard(testNAT66NodeA)
+	c := newIndexedClientBuilder(scheme).WithObjects(shard).WithStatusSubresource(shard).Build()
+	r := newNAT66Reconciler(c, scheme, &fakeEgressDatapath{attached: true})
+	setDrain := func(on bool) {
+		t.Helper()
+		cur := &bgpv1alpha1.EgressShard{}
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(shard), cur); err != nil {
+			t.Fatal(err)
+		}
+		cur.Spec.Drain = on
+		if err := c.Update(context.Background(), cur); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := reconcileShard(t, r, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.DrainStartTime != nil {
+		t.Fatalf("DrainStartTime = %v with no drain, want none", got.Status.DrainStartTime)
+	}
+
+	setDrain(true)
+	if got, err = reconcileShard(t, r, c); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.DrainStartTime == nil {
+		t.Fatal("DrainStartTime unset while draining")
+	}
+	started := got.Status.DrainStartTime.DeepCopy()
+
+	time.Sleep(1100 * time.Millisecond) // the field has second resolution
+	if got, err = reconcileShard(t, r, c); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.DrainStartTime == nil || !got.Status.DrainStartTime.Equal(started) {
+		t.Fatalf("DrainStartTime = %v, want %v kept while the drain continues", got.Status.DrainStartTime, started)
+	}
+
+	setDrain(false)
+	if got, err = reconcileShard(t, r, c); err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.DrainStartTime != nil {
+		t.Fatalf("DrainStartTime = %v after the drain ended, want none", got.Status.DrainStartTime)
 	}
 }
 

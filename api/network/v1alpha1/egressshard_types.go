@@ -399,6 +399,16 @@ type EgressShardStatus struct {
 	// +optional
 	TranslatesWellKnownPrefix bool `json:"translatesWellKnownPrefix,omitempty"`
 
+	// DrainStartTime is when the shard's node first saw Spec.Drain set. It is
+	// set while Spec.Drain is true and cleared when it is not, so everything
+	// that reads the status, a compute node holding a workload on a draining
+	// shard or the advertisement of a workload's prefixes, measures the drain
+	// limit from the same instant, whenever it started watching. Readers
+	// compare it with their own clock, so it is accurate to the skew between
+	// the two clocks, seconds in practice.
+	// +optional
+	DrainStartTime *metav1.Time `json:"drainStartTime,omitempty"`
+
 	// Conditions contains the standard conditions for this resource,
 	// including Programmed (see ConditionTypeProgrammed).
 	//

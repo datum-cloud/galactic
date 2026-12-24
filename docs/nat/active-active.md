@@ -32,7 +32,9 @@ hashed mode with more than three NAT64 prefixes in
   back:
   `kubectl patch egressshard <name> -n galactic-system --type=merge -p '{"spec":{"drain":false}}'`
   then `kubectl get egressshard <name> -n galactic-system -o jsonpath='{.spec.drain}'`
-  must print `false`.
+  must print `false`. The same CRD adds `status.drainStartTime`, which
+  dedicated placement holds a drain against; without it a node counts the
+  drain from when it first saw it.
 - **`galactic-cni` may watch `EgressShard`s.** `config/galactic-cni/rbac.yaml`
   grants `get`, `list` and `watch` on `egressshards`;
   `kubectl auth can-i watch egressshards.galactic.datumapis.com -n galactic-system --as=system:serviceaccount:galactic-system:galactic-cni`
@@ -356,6 +358,116 @@ VPCs, so its NAT capacity has to fit them.
 galactic-cni records the setting in the local view's flags
 (`USID_EGRESS_GROUP_PREFER_LOCAL`), which the datapath ignores, so a group
 closing for the move back to ordered mode keeps the same local view.
+
+### Dedicated egress placement
+
+A workload that holds an `EgressExitRule` is not placed by the hash above, in
+either egress mode. Its exit sources spread across every shard under a source
+hash, and replies to a dedicated prefix can reach only the shard that
+advertises it, so every flow of the workload goes to one shard.
+
+- **The workload, not its block, is the identity.** `galactic-cni run` reads
+  the rules and the node's `VPCAttachment`s with informers and names a
+  workload by its namespace and attachment name. The datapath row
+  (`egress_dedicated_place`) is keyed by the VRF table and the attachment's
+  current block, so a replaced workload keeps its shard and only the key
+  changes. Two VPCs with the same range never share a row.
+- **One active shard and one standby.** The shards are ranked per workload by
+  rendezvous hashing over the shard name and the workload's namespace and
+  attachment name. The ranking depends only on those names, so anything that
+  ranks the same set of shards gets the same order. The node ranks every
+  `EgressShard` in its namespace that has a `status.shardSID`, is `Programmed`
+  and `Ready`, is not being deleted, and serves every translation class the
+  node routes: NAT66, and each configured NAT64 prefix. A dedicated row
+  replaces the group for all of the workload's flows, NAT64 and shared-address
+  ones included, so a shard that cannot translate one class would break it for
+  the workload. A shard failing any of these is dropped before ranking and does
+  not shift the order. On a node that routes NAT64, a NAT64 standby is ordered
+  after every shard that is not a standby and is used only when none of those
+  is usable, as ordinary placement does, so a site with one primary and one
+  standby has a takeover when the primary is lost or has drained. The active
+  shard is the first in that order that the node can use and that is not
+  draining past its limit, and the standby is the next. Different workloads rank differently, so
+  they spread. The candidate set comes from the status the shards publish.
+- **Failover is status or reachability.** When the active shard stops being
+  Ready, is deleted, stops serving a class, starts draining, or cannot be
+  reached by the node, the workload moves to the next shard in the order. A
+  shard whose node died keeps its `Ready` status, since only that node writes
+  it, so the node's own reachability is what moves the workload. The node
+  keeps a shard on its last next hop for ten seconds when only its neighbor
+  entry fails to resolve, the grace ordinary shard groups use, so one failed
+  solicit does not move a workload.
+- **A drain is held until its published deadline, for every workload.** The
+  shard publishes when its drain began in `status.drainStartTime`. A draining
+  shard keeps every ruled workload, and takes any placed during the drain,
+  until that time plus `GALACTIC_CNI_EGRESS_DEDICATED_DRAIN`, if the node can
+  still use it, then all move together. This holds for a rule added mid-drain
+  and across a `galactic-cni` restart, since nothing the node remembers enters
+  it. A shard whose status has no start time falls back, on a node, to when
+  that node first saw the drain, and a restart then restarts the clock.
+- **The advertisement must advertise the first and the next, and read the
+  same drain start.** The shard that advertises a workload's prefixes has to be
+  the shard its nodes send the workload to, and a dead shard's node cannot
+  publish anything. So the advertisement orders the same candidate set and
+  advertises the prefixes from both the first shard in the order and the next
+  one or more, the first at the preferred route preference and the others
+  lower. The underlay delivers replies to the best advertiser that is alive. A
+  dead shard's advertisement is withdrawn, so replies move to the next with no
+  dependence on any node's status. During a planned drain the advertisement
+  keeps the draining shard's prefixes at the preferred route preference until
+  `status.drainStartTime` plus its own drain limit, then prefers the next
+  shard, as the nodes do. The two deadlines are evaluated on two clocks, so they
+  can differ by seconds.
+- **Known limit: reachability is each node's own view.** A node moves past a
+  shard whose SID it cannot resolve, while that shard, still alive, may keep
+  advertising at the preferred preference, so replies can return to a shard the
+  node did not use. Nodes differ, so a shard can be reachable from some and
+  not others. The neighbor grace above removes the common cause, one failed
+  solicit, not the case.
+- **A remote shard is usable when its SID resolves, and a local one through its
+  VPC's row.** A remote shard is usable when its SID resolves to an uplink
+  neighbor. A shard on the node itself is usable when the workload's VPC has an
+  `egress_local_shard` row naming it by locator, the test ordinary placement
+  uses to send a VPC to its own shard; the row sends the workload's packets
+  into that path instead of encapsulating them, so a site whose only shard is
+  local is not a gap once the path is ready.
+- **Failback is immediate.** When a shard that ranks first recovers, the
+  workloads that moved off it return to it at the next pass, with no hold, so
+  their sessions reset a second time. A flapping next hop repeats this on every
+  flap.
+- **A flow whose address is not advertised is dropped.** A flow that selects a
+  dedicated address is dropped on a shard that is not advertising it, never
+  sent from the shared address. The advertisement has to keep this.
+- **A missing attachment is held.** A replaced workload's attachment can
+  vanish and be recreated under the same name. The previous placement is kept
+  for one minute so the flows do not flap to ordinary placement and back.
+- **A gap.** When no shard is a candidate, or the node can use none, the
+  workload's row is removed and its flows fall back to ordinary placement,
+  which hashes the source address across the shard group, so replies to the
+  dedicated addresses may not return. The node logs the state change at warning
+  level, naming the head of the order, and counts it in
+  `galactic_cni_egress_dedicated_placements{state="gap"}`. The shard
+  programming task reports it in the rule's status.
+- **Known limit: an ordered-mode route already on the local shard.** In ordered
+  mode, a VPC with an `egress_local_shard` row has its class routes rewritten to
+  go to the local shard through the kernel when that shard comes before every
+  configured shard that resolves, not only when it is first in the configured
+  list. A ruled workload's row is not consulted for such a route, so the
+  workload is sent to the local shard even when its active shard, the one the
+  advertisement uses, is another, and replies to its dedicated prefixes can be
+  lost. This is another place where the advertisement can disagree with the
+  node. Issue #1916 tracks it. It must land before dedicated egress is enabled
+  where ordered mode has a local-first shard.
+- **The watch must sync.** The node watches rules, its own attachments and the
+  shards. A watch that does not sync within two minutes, for example because the
+  role lacks a permission, is logged as an error each two minutes and shows as
+  `galactic_cni_egress_dedicated_watch_synced` at 0, and no workload is placed.
+  Every node lists all attachments in the cluster, trimmed to a few fields each,
+  because the attachment API offers no server-side filter by node.
+
+The row applies only to traffic whose route goes to a NAT shard, so a ruled
+workload still reaches its VPC's other prefixes. `galactic_cni_egress_shard_selections_total{result="dedicated"}`
+counts packets placed this way.
 
 ## Rollout
 

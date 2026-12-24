@@ -49,10 +49,13 @@ roles:
     - galactic.datumapis.com/bgpvrfinstances:list
     - galactic.datumapis.com/bgpvrfinstances:patch
     - galactic.datumapis.com/bgpvrfinstances:update
+    - galactic.datumapis.com/egressexitrules:list
+    - galactic.datumapis.com/egressexitrules:watch
     - galactic.datumapis.com/egressshards:get
     - galactic.datumapis.com/egressshards:list
     - galactic.datumapis.com/egressshards:watch
     - galactic.datumapis.com/vpcattachments:list
+    - galactic.datumapis.com/vpcattachments:watch
     - k8s.cni.cncf.io/network-attachment-definitions:get
     - k8s.cni.cncf.io/network-attachment-definitions:patch
   ClusterRole/galactic-gateway:

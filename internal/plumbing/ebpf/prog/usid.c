@@ -1006,6 +1006,10 @@ enum egress_shard_stat {
 	// view, and handed on unencapsulated for the Local module's tc program
 	// to send into the VPC's service-internal veth pair.
 	EGRESS_SHARD_STAT_LOCAL = 6,
+	// The packet came from a workload that holds a dedicated-egress rule and
+	// was placed on that workload's own shard by egress_dedicated_place,
+	// whatever the group or the ordered route would have chosen.
+	EGRESS_SHARD_STAT_DEDICATED = 7,
 	__EGRESS_SHARD_STAT_COUNT,
 };
 
@@ -1877,6 +1881,66 @@ struct {
 	__type(key, __u32);
 	__type(value, struct egress_shard_scratch_value);
 } egress_shard_scratch SEC(".maps");
+
+// Dedicated placement: one shard for every flow of a workload that holds a
+// dedicated-egress rule.
+//
+// Hashing a source address to a shard spreads the thousands of exit sources of
+// one workload over every shard, and replies to a dedicated prefix reach only
+// the shard that advertises it. galactic-cni therefore writes, for each such
+// workload, one row naming the shard its flows go to, keyed by the workload's
+// VRF and its private block. The key is a longest-prefix match on the packet's
+// source, so one row covers every source address inside the block. The source
+// check drops a packet whose source is outside its attachment's block, once that
+// check is enforced for rule holders, so that a workload cannot borrow another's
+// row; until then the key alone limits a row to its block. The table ID in the
+// key keeps two VPCs that chose the same range apart.
+//
+// The row holds a base SID and its resolved next hop, as an egress_route_table
+// entry does, and takes the workload's Argument from the route the packet's
+// destination matched, as a shard group does. A packet whose route goes to a NAT shard, by a shard group
+// sentinel or by an ordinary entry whose SID locator is in
+// egress_dedicated_locators, takes the row's shard instead. Every other route
+// is left alone, so a ruled workload still reaches its VPC's other prefixes. No
+// row, or no matching row, leaves the packet to the group or the ordered route.
+struct egress_dedicated_key {
+	__u32 prefixlen;
+	__u32 table_id;
+	__u8 addr[16];
+};
+
+// USID_EGRESS_DEDICATED_LOCAL is the link_ifindex of an egress_dedicated_place
+// row whose shard runs on this node. usid_egress does not encapsulate such a
+// packet: it marks it for local_link_rx, as for a group member that is both
+// LOCAL and ALIVE. galactic-cni writes it only for a VRF table that has an
+// egress_local_shard row naming that shard.
+#define USID_EGRESS_DEDICATED_LOCAL 0xFFFFFFFDu
+
+struct egress_dedicated_value {
+	__u8 sid[16];
+	__u32 link_ifindex;
+	__u8 dmac[6];
+	__u8 smac[6];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(max_entries, 8192);
+	__type(key, struct egress_dedicated_key);
+	__type(value, struct egress_dedicated_value);
+} egress_dedicated_place SEC(".maps");
+
+// egress_dedicated_locators holds the top 64 bits of every NAT shard's SID. It
+// lets egress_dedicated_place tell an ordered-mode route toward a shard from
+// one toward another node. Only userspace writes it.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__uint(max_entries, 1024);
+	__type(key, __u64);
+	__type(value, __u8);
+} egress_dedicated_locators SEC(".maps");
 
 // Node-local private-service routes are exact attachment/service matches. They
 // remain separate from fabric routes so policy never creates a Linux route.
@@ -8032,6 +8096,65 @@ static USID_NOINLINE int resolve_egress_group(struct __sk_buff *skb, __u32 table
 	return 0;
 }
 
+// resolve_dedicated_route places a packet from a workload that holds a
+// dedicated-egress rule on that workload's own shard, and writes the route to
+// encapsulate it with into egress_shard_scratch's route, as resolve_egress_group
+// does. rv is the route the packet's destination matched.
+//
+// It acts only on a route toward a NAT shard: a shard group sentinel, or an
+// entry whose SID locator is in egress_dedicated_locators. The row is found by
+// the packet's source in egress_dedicated_place; the packet's destination does
+// not matter.
+//
+// Returns 1 when the route is ready, 2 when the workload's shard runs on this
+// node and the packet goes on unencapsulated, and 0 when the packet is not
+// covered, in which case nothing was written and the caller places it as
+// before. Not inlined, for the reason resolve_egress_group is not.
+static USID_NOINLINE int resolve_dedicated_route(struct __sk_buff *skb, __u32 table_id,
+						 const struct egress_route_value *rv, __u32 function_argument)
+{
+	if (rv->link_ifindex != USID_EGRESS_GROUP_SENTINEL) {
+		__u64 locator;
+
+		__builtin_memcpy(&locator, rv->sid, sizeof(locator));
+		if (!bpf_map_lookup_elem(&egress_dedicated_locators, &locator))
+			return 0;
+	}
+
+	__u32 zero = 0;
+	struct egress_shard_scratch_value *s = bpf_map_lookup_elem(&egress_shard_scratch, &zero);
+
+	if (!s)
+		return 0;
+
+	struct egress_dedicated_key key;
+
+	__builtin_memset(&key, 0, sizeof(key));
+	key.prefixlen = 8 * (__u32) sizeof(key.table_id) + 128;
+	key.table_id = table_id;
+	if (bpf_skb_load_bytes(skb, USID_L3_OFFSET + USID_OFFSETOF(struct usid_ip6hdr, saddr), key.addr, 16))
+		return 0;
+
+	struct egress_dedicated_value *row = bpf_map_lookup_elem(&egress_dedicated_place, &key);
+
+	if (!row)
+		return 0;
+
+	if (row->link_ifindex == USID_EGRESS_DEDICATED_LOCAL) {
+		count_egress_shard_stat(EGRESS_SHARD_STAT_DEDICATED);
+		return 2;
+	}
+
+	__builtin_memcpy(s->route.sid, row->sid, sizeof(s->route.sid));
+	s->route.sid[8] = (__u8) ((s->route.sid[8] & 0xF0) | ((function_argument >> 8) & 0x0F));
+	s->route.sid[9] = (__u8) (function_argument & 0xFF);
+	s->route.link_ifindex = row->link_ifindex;
+	__builtin_memcpy(s->route.dmac, row->dmac, sizeof(s->route.dmac));
+	__builtin_memcpy(s->route.smac, row->smac, sizeof(s->route.smac));
+	count_egress_shard_stat(EGRESS_SHARD_STAT_DEDICATED);
+	return 1;
+}
+
 // resolve_egress_ecmp picks the path a packet matching an ECMP sentinel takes,
 // and writes it into egress_shard_scratch's route, which usid_egress then
 // encapsulates from. The path is chosen by egress_shard_hash over the packet's
@@ -8629,7 +8752,33 @@ int usid_egress(struct __sk_buff *skb)
 	// route resolve_egress_group built, exactly as from an ordinary entry.
 	// Placed after the fail-open checks so a packet that is not going to be
 	// encapsulated neither moves a pin nor counts toward a shard's share.
-	if (rv->link_ifindex == USID_EGRESS_GROUP_SENTINEL) {
+	int dedicated = 0;
+
+	// A workload that holds a dedicated-egress rule goes to its own shard
+	// whatever the group or the ordered route would pick. IPv6 only: the
+	// workload's block is an IPv6 prefix, and its IPv4 exits go through NAT64.
+	if (route_family == USID_EGRESS_ROUTE_FAMILY_INET6 && rv->link_ifindex != USID_EGRESS_ECMP_SENTINEL)
+		dedicated = resolve_dedicated_route(skb, vrf->vrf_table_id, rv,
+						    ((__u32) rv->sid[8] << 8) | rv->sid[9]);
+
+	if (dedicated == 2) {
+		// The workload's shard is this node's own: as for a group member
+		// that is both LOCAL and ALIVE, no encapsulation.
+		skb->cb[0] = USID_CB_LOCAL_SHARD;
+		skb->cb[1] = vrf->vrf_table_id;
+		return TC_ACT_UNSPEC;
+	}
+
+	if (dedicated) {
+		__u32 dedicated_scratch_key = 0;
+		struct egress_shard_scratch_value *dedicated_scratch =
+			bpf_map_lookup_elem(&egress_shard_scratch, &dedicated_scratch_key);
+
+		if (!dedicated_scratch)
+			return TC_ACT_SHOT;
+		asm volatile("" : "+r"(dedicated_scratch));
+		rv = &dedicated_scratch->route;
+	} else if (rv->link_ifindex == USID_EGRESS_GROUP_SENTINEL) {
 		__u32 group_id;
 
 		__builtin_memcpy(&group_id, rv->sid, sizeof(group_id));

@@ -191,6 +191,13 @@ const (
 	// DefaultEgressPinIdle, is the egress shard's longest idle timeout.
 	EnvCNIEgressPinIdle = "GALACTIC_CNI_EGRESS_PIN_IDLE"
 
+	// EnvCNIEgressDedicatedDrain is how long, as a Go duration, a workload
+	// that holds a dedicated-egress rule stays on its active shard once that
+	// shard is draining, before it moves to its standby. It replaces
+	// EnvCNIEgressPinIdle for such workloads. Default 5m; at least 1s and at
+	// most 1h.
+	EnvCNIEgressDedicatedDrain = "GALACTIC_CNI_EGRESS_DEDICATED_DRAIN"
+
 	// EnvCNIEgressPreferLocal, when true, makes hashed mode send every new
 	// tenant address of a VPC with a local NAT shard to that shard while it is
 	// alive and not draining, instead of giving it one Maglev share. Otherwise
