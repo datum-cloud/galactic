@@ -532,15 +532,7 @@ func (t *ExitTables) Put(rule ExitRule, drain time.Duration) error {
 	// An address cut off now holds no session: its packets are dropped, so
 	// none would refresh, and each would keep a place of the rule's budget until
 	// it timed out.
-	var cut []netip.Prefix
-	for p, flags := range entries {
-		if flags&natprog.ExitAddrFlagSuspended == 0 {
-			continue
-		}
-		if old, ok := snap.addrs[p]; !ok || !old.suspended() {
-			cut = append(cut, p)
-		}
-	}
+	cut := newlySuspended(entries, snap)
 	if _, err := t.releaseSessions(rule.ID, cut); err != nil {
 		errs = append(errs, err)
 	}
@@ -1238,4 +1230,19 @@ func LocalAddrs() ([]netip.Addr, error) {
 		}
 	}
 	return out, nil
+}
+
+// newlySuspended returns the prefixes entries suspends that the snapshot did
+// not already hold as suspended.
+func newlySuspended(entries map[netip.Prefix]uint32, snap exitSnapshot) []netip.Prefix {
+	var cut []netip.Prefix
+	for p, flags := range entries {
+		if flags&natprog.ExitAddrFlagSuspended == 0 {
+			continue
+		}
+		if old, ok := snap.addrs[p]; !ok || !old.suspended() {
+			cut = append(cut, p)
+		}
+	}
+	return cut
 }

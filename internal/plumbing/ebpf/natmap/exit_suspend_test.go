@@ -207,7 +207,7 @@ func TestExitSuspendedFlagIsWrittenToTheMap(t *testing.T) {
 
 // exitSession adds a dedicated session of rule id, as its two rows, whose
 // workload sends from a source that selects the IPv4 exit address v4.
-func (s sessionFixture) exitSession(t *testing.T, id uint32, port uint16, v4 string, expires uint64) {
+func (s sessionFixture) exitSession(t *testing.T, id uint32, port uint16, v4 string) {
 	t.Helper()
 	a := netip.MustParseAddr(v4).As4()
 	val := natprog.NatConnValue{Family: natprog.ExitFamilyV4}
@@ -215,10 +215,10 @@ func (s sessionFixture) exitSession(t *testing.T, id uint32, port uint16, v4 str
 	fwd := natprog.NatConnKey{Family: 4, Proto: 17, Sport: port, Dport: 443}
 	rev := natprog.NatConnKey{Family: 4, Proto: 17, Sport: 443, Dport: port}
 	if err := s.conns.Put(fwd, natprog.NatExitConnValue{
-		Val: val, RuleId: id, Flags: natprog.ExitRowFlagForward, ExpiresNs: expires}); err != nil {
+		Val: val, RuleId: id, Flags: natprog.ExitRowFlagForward, ExpiresNs: 1 << 60}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.conns.Put(rev, natprog.NatExitConnValue{Val: val, RuleId: id, ExpiresNs: expires}); err != nil {
+	if err := s.conns.Put(rev, natprog.NatExitConnValue{Val: val, RuleId: id, ExpiresNs: 1 << 60}); err != nil {
 		t.Fatal(err)
 	}
 	var n uint32
@@ -252,10 +252,9 @@ func TestExitSuspendReleasesTheAddressesSessions(t *testing.T) {
 	if err := s.tables.Put(rule, 0); err != nil {
 		t.Fatal(err)
 	}
-	far := uint64(1 << 60)
-	s.exitSession(t, 1, 1001, "192.0.2.65", far)
-	s.exitSession(t, 1, 1002, "192.0.2.66", far)
-	s.exitSession(t, 1, 1003, "192.0.2.130", far)
+	s.exitSession(t, 1, 1001, "192.0.2.65")
+	s.exitSession(t, 1, 1002, "192.0.2.66")
+	s.exitSession(t, 1, 1003, "192.0.2.130")
 	if got := s.count(t, 1); got != 3 {
 		t.Fatalf("sessions before = %d, want 3, at the budget", got)
 	}
@@ -275,7 +274,7 @@ func TestExitSuspendReleasesTheAddressesSessions(t *testing.T) {
 	}
 
 	// A reconcile that repeats the suspension releases nothing more.
-	s.exitSession(t, 1, 1004, "192.0.2.130", far)
+	s.exitSession(t, 1, 1004, "192.0.2.130")
 	if err := s.tables.Put(rule, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -292,9 +291,8 @@ func TestExitSuspendKeepsOtherRulesSessions(t *testing.T) {
 	if err := s.tables.Put(rule, 0); err != nil {
 		t.Fatal(err)
 	}
-	far := uint64(1 << 60)
-	s.exitSession(t, 1, 1001, "192.0.2.65", far)
-	s.exitSession(t, 2, 2001, "192.0.2.65", far)
+	s.exitSession(t, 1, 1001, "192.0.2.65")
+	s.exitSession(t, 2, 2001, "192.0.2.65")
 	rule.Suspended = prefixes("192.0.2.64/26")
 	if err := s.tables.Put(rule, 0); err != nil {
 		t.Fatal(err)
@@ -317,7 +315,7 @@ func TestExitSuspendedStaysSuspendedThroughItsParentsRemoval(t *testing.T) {
 	if err := s.tables.Put(rule, 0); err != nil {
 		t.Fatal(err)
 	}
-	s.exitSession(t, 1, 1001, "192.0.2.130", uint64(1<<60))
+	s.exitSession(t, 1, 1001, "192.0.2.130")
 
 	// The operator removes the prefix, and the suspension with it, with a drain.
 	rule.Prefixes = prefixes("2001:db8:1::/48")
@@ -352,7 +350,8 @@ func TestExitSuspendedStaysSuspendedThroughItsParentsRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	suspended("192.0.2.65")
-	if v := s.addr.entries[addrKey(netip.MustParsePrefix("192.0.2.64/26"))].(natprog.NatExitAddrValue); v.DeadlineNs != deadline {
+	key := addrKey(netip.MustParsePrefix("192.0.2.64/26"))
+	if v := s.addr.entries[key].(natprog.NatExitAddrValue); v.DeadlineNs != deadline {
 		t.Errorf("deadline moved to %d, want the parent's %d", v.DeadlineNs, deadline)
 	}
 	if n, err := s.tables.Reap(); err != nil || n != 0 {
