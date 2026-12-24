@@ -51,7 +51,9 @@ func (s *exitShardSource) Shard(ctx context.Context) (exitrule.Shard, bool, erro
 	if len(mine) != 1 {
 		return exitrule.Shard{}, false, nil
 	}
-	out := exitrule.Shard{Name: mine[0].Name, Namespace: mine[0].Namespace, Labels: mine[0].Labels}
+	out := exitrule.Shard{
+		Name: mine[0].Name, Namespace: mine[0].Namespace, UID: mine[0].UID, Labels: mine[0].Labels,
+	}
 	identity, programmed := s.datapath.Programmed()
 	if !programmed {
 		return out, true, nil
@@ -104,6 +106,18 @@ func (t *reservedExitTable) prepare() error {
 	t.Reserved = reservedAddrs(identity, programmed, local)
 	return nil
 }
+
+// exitAdvertiser adapts controller.ExitAdvertiser to exitrule.Advertiser, so the
+// controller package, which the router and gateway also build, does not import
+// the exit rule package and the NAT datapath bindings behind it.
+type exitAdvertiser struct{ *controller.ExitAdvertiser }
+
+func (a exitAdvertiser) Apply(ctx context.Context, shard exitrule.Shard, ranks [][]netip.Prefix) error {
+	return a.ExitAdvertiser.Apply(ctx,
+		controller.ExitShard{Name: shard.Name, Namespace: shard.Namespace, UID: shard.UID}, ranks)
+}
+
+var _ exitrule.Advertiser = exitAdvertiser{}
 
 // startExitRulesFn is startExitRules unless a test replaces it.
 var startExitRulesFn = startExitRules
@@ -171,8 +185,12 @@ func startExitRules(
 		},
 		Shards:   &exitShardSource{reader: mgr.GetClient(), node: cfg.NodeName, datapath: datapath},
 		Recorder: mgr.GetEventRecorder("galactic-nat"),
-		Drain:    cfg.ExitDrainLimit,
-		Grace:    exitRebindGrace,
+		// The shard advertises a workload's exit prefixes through the same
+		// BGPAdvertisement path as its own address; see exitrule.Advertiser.
+		Advertiser:     exitAdvertiser{&controller.ExitAdvertiser{Client: mgr.GetClient(), NodeName: cfg.NodeName}},
+		Drain:          cfg.ExitDrainLimit,
+		PlacementDrain: cfg.ExitPlacementDrain,
+		Grace:          exitRebindGrace,
 	})
 	poke := func(any) { loop.Kick() }
 	for _, obj := range []client.Object{

@@ -1348,6 +1348,32 @@ func (t *ExitTables) Held() (map[uint32][]netip.Prefix, error) {
 	return out, nil
 }
 
+// Draining returns, for each exit prefix that is draining and has not expired,
+// how long it has left to claim replies. A control plane that starts over
+// maps that outlived its predecessor uses it to resume the advertisement of a
+// draining prefix from the table's own deadline, so the advertisement never
+// outlives the claim.
+func (t *ExitTables) Draining() (map[netip.Prefix]time.Duration, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	now, err := t.now()
+	if err != nil {
+		return nil, err
+	}
+	snap, err := t.snapshot()
+	if err != nil {
+		return nil, err
+	}
+	out := map[netip.Prefix]time.Duration{}
+	for p, e := range snap.addrs {
+		if e.draining() && !e.expired(now) {
+			out[p] = time.Duration(e.value.DeadlineNs - now)
+		}
+	}
+	return out, nil
+}
+
 // newlySuspended returns the prefixes entries suspends that the snapshot did
 // not already hold as suspended.
 func newlySuspended(entries map[netip.Prefix]uint32, snap exitSnapshot) []netip.Prefix {

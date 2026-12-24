@@ -452,7 +452,10 @@ How long a workload that holds a dedicated-egress rule stays on its active
 shard after that shard starts draining, measured from the shard's published
 `status.drainStartTime`, before it moves to its standby, as a Go duration. It
 applies to every ruled workload, including one added during the drain. It replaces `GALACTIC_CNI_EGRESS_PIN_IDLE` for such workloads, in
-both egress modes. See
+both egress modes. It is the fallback for a shard that publishes no
+`status.drainHold`: a shard publishes its own `GALACTIC_NAT_EXIT_HOLD_DRAIN`
+there, and the node and the advertisement of the workload's prefixes both use
+it, so the two settings need not match. See
 [Dedicated egress placement](../nat/active-active.md#dedicated-egress-placement).
 Read by `galactic-cni run` only.
 

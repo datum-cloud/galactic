@@ -2343,6 +2343,11 @@ func (in *EgressShardStatus) DeepCopyInto(out *EgressShardStatus) {
 		in, out := &in.DrainStartTime, &out.DrainStartTime
 		*out = (*in).DeepCopy()
 	}
+	if in.DrainHold != nil {
+		in, out := &in.DrainHold, &out.DrainHold
+		*out = new(v1.Duration)
+		**out = **in
+	}
 	if in.Conditions != nil {
 		in, out := &in.Conditions, &out.Conditions
 		*out = make([]v1.Condition, len(*in))

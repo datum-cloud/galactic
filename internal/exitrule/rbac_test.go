@@ -15,7 +15,9 @@ import (
 )
 
 const (
+	verbGet   = "get"
 	verbList  = "list"
+	verbPatch = "patch"
 	verbWatch = "watch"
 )
 
@@ -53,19 +55,40 @@ func TestShardRoleGrantsExactlyListAndWatchOnRules(t *testing.T) {
 	if got := verbsFor(t, role, "egressexitrules"); !slices.Equal(got, []string{verbList, verbWatch}) {
 		t.Errorf("egressexitrules verbs = %v, want [list watch]", got)
 	}
-	if got := verbsFor(t, role, "egressexitrules/status"); !slices.Equal(got, []string{"patch"}) {
+	if got := verbsFor(t, role, "egressexitrules/status"); !slices.Equal(got, []string{verbPatch}) {
 		t.Errorf("egressexitrules/status verbs = %v, want [patch]", got)
 	}
 	// The recorder writes through events.k8s.io, so that group needs the grant
 	// and the core group does not.
-	if got := verbsForGroup(t, role, "events.k8s.io", "events"); !slices.Equal(got, []string{"create", "patch"}) {
+	if got := verbsForGroup(t, role, "events.k8s.io", "events"); !slices.Equal(got, []string{"create", verbPatch}) {
 		t.Errorf("events.k8s.io events verbs = %v, want [create patch]", got)
 	}
 	if got := verbsForGroup(t, role, "", "events"); len(got) != 0 {
 		t.Errorf("core events verbs = %v, want none", got)
 	}
-	if got := verbsFor(t, role, "vpcattachments"); !slices.Equal(got, []string{"get", verbList, verbWatch}) {
+	if got := verbsFor(t, role, "vpcattachments"); !slices.Equal(got, []string{verbGet, verbList, verbWatch}) {
 		t.Errorf("vpcattachments verbs = %v, want [get list watch]", got)
+	}
+}
+
+// The shard advertises a workload's exit prefixes through BGPAdvertisements of
+// its own, found by a label, and ranks the shards it reads. It needs no
+// permission beyond the ones its own address advertisement already uses, and
+// the role must keep them.
+func TestShardRoleGrantsWhatTheExitPrefixAdvertisementUses(t *testing.T) {
+	const role = "../../config/galactic-nat/rbac.yaml"
+	want := []string{"create", "delete", verbGet, verbList, verbPatch, "update", verbWatch}
+	if got := verbsFor(t, role, "bgpadvertisements"); !slices.Equal(got, want) {
+		t.Errorf("bgpadvertisements verbs = %v, want %v", got, want)
+	}
+	if got := verbsFor(t, role, "bgprouters"); !slices.Equal(got, []string{verbGet, verbList, verbWatch}) {
+		t.Errorf("bgprouters verbs = %v, want [get list watch]", got)
+	}
+	got := verbsFor(t, role, "egressshards")
+	for _, v := range []string{verbGet, verbList, verbWatch} {
+		if !slices.Contains(got, v) {
+			t.Errorf("egressshards verbs = %v, missing %s", got, v)
+		}
 	}
 }
 

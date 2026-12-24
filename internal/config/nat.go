@@ -140,6 +140,16 @@ const (
 	// DefaultNATExitDrainLimit. Zero, or above NATExitDrainLimitMax, is
 	// refused.
 	EnvNATExitDrainLimit = "GALACTIC_NAT_EXIT_DRAIN_LIMIT"
+
+	// EnvNATExitPlacementDrain is how long a draining shard keeps advertising a
+	// workload's dedicated exit prefixes at the preferred route preference,
+	// measured from the shard's published drain start, a Go duration. It must
+	// equal GALACTIC_CNI_EGRESS_DEDICATED_DRAIN on the compute nodes, which hold
+	// a workload on a draining shard for the same time, or the advertisement and
+	// the nodes move on at different instants. Optional, defaulting to
+	// DefaultNATExitPlacementDrain, which is the CNI's default. Outside one
+	// second to NATExitDrainLimitMax is refused.
+	EnvNATExitPlacementDrain = "GALACTIC_NAT_EXIT_HOLD_DRAIN"
 )
 
 // Dedicated egress limits. The dedicated session table holds 65536 sessions,
@@ -150,6 +160,8 @@ const (
 	NATExitSessionBudgetMax     = 32768
 	DefaultNATExitDrainLimit    = 5 * time.Minute
 	NATExitDrainLimitMax        = time.Hour
+	// DefaultNATExitPlacementDrain equals the CNI's default dedicated drain.
+	DefaultNATExitPlacementDrain = 5 * time.Minute
 )
 
 // --- NATConfig ---------------------------------------------------------
@@ -206,6 +218,9 @@ type NATConfig struct {
 	// ExitDrainLimit is EnvNATExitDrainLimit.
 	ExitDrainLimit time.Duration
 
+	// ExitPlacementDrain is EnvNATExitPlacementDrain.
+	ExitPlacementDrain time.Duration
+
 	// WorkerSocket is Galactic Worker's socket. Empty turns local shard
 	// delivery through Worker off, leaving the shard reachable over the
 	// fabric alone.
@@ -235,6 +250,7 @@ func NewNATConfig() *NATConfig {
 	v.SetDefault("srv6_source_filter", NATSRv6SourceFilterOff)
 	v.SetDefault("exit_session_budget", DefaultNATExitSessionBudget)
 	v.SetDefault("exit_drain_limit", DefaultNATExitDrainLimit)
+	v.SetDefault("exit_hold_drain", DefaultNATExitPlacementDrain)
 	v.SetDefault(keyWorkerSocket, "")
 	v.SetDefault(keyWorkerTokenFile, "")
 
@@ -294,6 +310,7 @@ func (c *NATConfig) readFields() {
 	c.ProcSysPath = c.v.GetString("proc_sys_path")
 	c.ExitSessionBudget = c.v.GetInt("exit_session_budget")
 	c.ExitDrainLimit = c.v.GetDuration("exit_drain_limit")
+	c.ExitPlacementDrain = c.v.GetDuration("exit_hold_drain")
 	c.WorkerSocket = c.v.GetString(keyWorkerSocket)
 	c.WorkerTokenFile = c.v.GetString(keyWorkerTokenFile)
 }
@@ -317,6 +334,10 @@ func (c *NATConfig) Validate() error {
 	if c.ExitDrainLimit < time.Second || c.ExitDrainLimit > NATExitDrainLimitMax {
 		return fmt.Errorf("%s must be between 1s and %s, got %s",
 			EnvNATExitDrainLimit, NATExitDrainLimitMax, c.ExitDrainLimit)
+	}
+	if c.ExitPlacementDrain < time.Second || c.ExitPlacementDrain > NATExitDrainLimitMax {
+		return fmt.Errorf("%s must be between 1s and %s, got %s",
+			EnvNATExitPlacementDrain, NATExitDrainLimitMax, c.ExitPlacementDrain)
 	}
 	if c.MetricsPort < 1 || c.MetricsPort > 65535 {
 		return errors.New("metrics port must be between 1 and 65535")

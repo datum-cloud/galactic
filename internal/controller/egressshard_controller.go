@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -141,6 +142,11 @@ type EgressShardReconciler struct {
 	// will not translate it.
 	Disabled bool
 
+	// DrainHold is how long this shard holds a draining shard's dedicated-egress
+	// workloads preferred, which it publishes as status.drainHold. Zero
+	// publishes none.
+	DrainHold time.Duration
+
 	// CoverageEvents, when non-nil, delivers an event whenever the datapath's
 	// uplink coverage changes, so Ready follows it without waiting for an
 	// unrelated EgressShard or BGPRouter event.
@@ -175,6 +181,14 @@ func (r *EgressShardReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			logger.Error(err, "withdraw BGPAdvertisement for deleted EgressShard", "egressShard", req.NamespacedName)
 			return ctrl.Result{}, err
 		}
+		// The exit prefixes the shard advertised are owned by it, so the garbage
+		// collector removes them too; deleting them here, by label, is what
+		// withdraws them at once, and without relying on it.
+		if err := withdrawExitAdvertisements(ctx, r.Client, req.Namespace, req.Name); err != nil {
+			logger.Error(err, "withdraw exit BGPAdvertisements for deleted EgressShard",
+				"egressShard", req.NamespacedName)
+			return ctrl.Result{}, err
+		}
 	case err != nil:
 		return ctrl.Result{}, fmt.Errorf("get EgressShard %s: %w", req.NamespacedName, err)
 	case !shard.DeletionTimestamp.IsZero() && shard.Spec.TargetRef.Name == r.NodeName:
@@ -183,6 +197,11 @@ func (r *EgressShardReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		// case that changes.
 		if err := withdrawShardAdvertisement(ctx, r.Client, shard.Namespace, shard.Name); err != nil {
 			logger.Error(err, "withdraw BGPAdvertisement for terminating EgressShard", "egressShard", req.NamespacedName)
+			return ctrl.Result{}, err
+		}
+		if err := withdrawExitAdvertisements(ctx, r.Client, shard.Namespace, shard.Name); err != nil {
+			logger.Error(err, "withdraw exit BGPAdvertisements for terminating EgressShard",
+				"egressShard", req.NamespacedName)
 			return ctrl.Result{}, err
 		}
 	}
@@ -440,6 +459,14 @@ func (r *EgressShardReconciler) publish(ctx context.Context, shard *bgpv1alpha1.
 	case shard.Status.DrainStartTime == nil:
 		now := metav1.Now()
 		shardCopy.Status.DrainStartTime = &now
+	}
+	// The drain hold the shard is configured with is published beside it, so a
+	// compute node and the advertisement of exit prefixes hold a draining shard
+	// for the same time from the one value, not from two settings that must
+	// match. Unset publishes nothing, and readers use their own default.
+	shardCopy.Status.DrainHold = nil
+	if r.DrainHold > 0 {
+		shardCopy.Status.DrainHold = &metav1.Duration{Duration: r.DrainHold}
 	}
 	setEgressShardCondition(shardCopy, r.readyCondition())
 	setEgressShardCondition(shardCopy, programmed)

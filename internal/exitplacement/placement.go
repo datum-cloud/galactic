@@ -61,6 +61,12 @@ type Rule struct {
 	// VPC is the VPC name the rule gives. The placement is refused when the
 	// attachment belongs to another VPC.
 	VPC string
+	// Holders names the shards that hold the rule's entries: those whose entry
+	// in the rule's status.shards reports it Applied (see RuleHolders). A shard
+	// that has not loaded the rule, or refused it, holds no entries, so a
+	// workload on it leaves from the shared address and it is not a candidate
+	// for this rule. Nil means no shard holds it.
+	Holders map[string]struct{}
 }
 
 // Shard is one NAT shard as the placing node sees it.
@@ -85,10 +91,23 @@ type Shard struct {
 	// Zero when the status has none; the Placer then uses the time it first
 	// saw the drain. Only read while Draining.
 	DrainStart time.Time
+	// DrainHold is how long the shard says it is held after DrainStart, as it
+	// publishes it in status.drainHold. Zero when the status has none, and the
+	// reader's own limit applies. Reading it from the shard keeps a node and the
+	// advertisement on one value without a second setting that has to match.
+	DrainHold time.Duration
 	// Standby marks a NAT64 standby shard (spec.nat64Standby) on a node that
 	// routes NAT64. It is ordered after every shard that is not a standby and
 	// is used only when none of those is usable, as ordinary placement does.
 	Standby bool
+}
+
+// holdOr is the shard's published drain hold, or fallback when it has none.
+func (s Shard) holdOr(fallback time.Duration) time.Duration {
+	if s.DrainHold > 0 {
+		return s.DrainHold
+	}
+	return fallback
 }
 
 // Attachment is a workload's attachment as this node resolves it.
@@ -314,6 +333,12 @@ func (p *Placer) Plan(rules []Rule, shards []Shard, attachments map[Workload]Att
 // draining one's DrainStart set: the published one, or when the status has
 // none, the time this node first saw the drain.
 func (p *Placer) observeDrains(shards []Shard, now time.Time) []Shard {
+	return observeDrains(p.drainSince, shards, now)
+}
+
+// observeDrains is the drain bookkeeping the Placer and the Advisor share, over
+// the map each keeps.
+func observeDrains(drainSince map[string]time.Time, shards []Shard, now time.Time) []Shard {
 	out := append([]Shard(nil), shards...)
 	seen := make(map[string]bool, len(shards))
 	for i, s := range out {
@@ -321,16 +346,27 @@ func (p *Placer) observeDrains(shards []Shard, now time.Time) []Shard {
 			continue
 		}
 		seen[s.Name] = true
-		if _, ok := p.drainSince[s.Name]; !ok {
-			p.drainSince[s.Name] = now
+		if _, ok := drainSince[s.Name]; !ok {
+			drainSince[s.Name] = now
 		}
 		if s.DrainStart.IsZero() {
-			out[i].DrainStart = p.drainSince[s.Name]
+			out[i].DrainStart = drainSince[s.Name]
 		}
 	}
-	for name := range p.drainSince {
+	for name := range drainSince {
 		if !seen[name] {
-			delete(p.drainSince, name)
+			delete(drainSince, name)
+		}
+	}
+	return out
+}
+
+// holdingShards returns the shards that hold a rule's entries, in their order.
+func holdingShards(shards []Shard, holders map[string]struct{}) []Shard {
+	out := make([]Shard, 0, len(shards))
+	for _, s := range shards {
+		if _, ok := holders[s.Name]; ok {
+			out = append(out, s)
 		}
 	}
 	return out
@@ -375,7 +411,7 @@ func (p *Placer) place(
 		return result
 	}
 
-	active, standby, blocked, picked := p.choose(w, t.key.TableID, shards, now, recheck)
+	active, standby, blocked, picked := p.choose(w, t.key.TableID, holdingShards(shards, rule.Holders), now, recheck)
 	if active == "" {
 		result.State = StateGap
 		result.Blocked = blocked
@@ -452,7 +488,7 @@ func (p *Placer) choose(
 			if !s.Draining {
 				return i, false
 			}
-			if deadline := s.DrainStart.Add(p.drainLimit); now.Before(deadline) {
+			if deadline := s.DrainStart.Add(s.holdOr(p.drainLimit)); now.Before(deadline) {
 				recheck(deadline)
 				return i, true
 			}

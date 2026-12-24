@@ -544,3 +544,28 @@ func TestExitHeldListsPrefixesByRule(t *testing.T) {
 		t.Errorf("Held() = %v", held)
 	}
 }
+
+func TestExitDrainingReportsTheTimeLeftOfEachDrainingPrefix(t *testing.T) {
+	f := newExitFixture(t)
+	if err := f.tables.Put(setRule(1, 0, setExitA, blk(encap(1), 0, setBlockA)), 0); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.tables.Draining(); err != nil || len(got) != 0 {
+		t.Fatalf("Draining() = %v, %v; want none while nothing drains", got, err)
+	}
+	if err := f.tables.Drain(1, prefixes(setExitA), 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	f.now += uint64(4 * time.Second)
+	got, err := f.tables.Draining()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if left := got[netip.MustParsePrefix(setExitA)]; left != 6*time.Second {
+		t.Errorf("time left = %v, want 6s", left)
+	}
+	f.now += uint64(7 * time.Second)
+	if got, err := f.tables.Draining(); err != nil || len(got) != 0 {
+		t.Errorf("Draining() after the deadline = %v, %v; want none", got, err)
+	}
+}

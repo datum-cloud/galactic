@@ -4,7 +4,10 @@
 
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestNATConfigSRv6SourceFilter(t *testing.T) {
 	tests := []struct {
@@ -33,6 +36,36 @@ func TestNATConfigSRv6SourceFilter(t *testing.T) {
 			}
 			if err := cfg.Validate(); (err != nil) != tt.wantError {
 				t.Errorf("Validate() error = %v, wantError = %v", err, tt.wantError)
+			}
+		})
+	}
+}
+
+func TestNATConfigExitPlacementDrain(t *testing.T) {
+	tests := []struct {
+		name      string
+		raw       string
+		want      time.Duration
+		wantError bool
+	}{
+		{"Default", "", DefaultNATExitPlacementDrain, false},
+		{"Set", "90s", 90 * time.Second, false},
+		{"Zero", "0s", 0, true},
+		{"AboveMax", "2h", 0, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(EnvNATNodeName, testNATNodeName)
+			t.Setenv(EnvNATUplinkInterfaces, testNATIface)
+			if tt.raw != "" {
+				t.Setenv(EnvNATExitPlacementDrain, tt.raw)
+			}
+			cfg := NewNATConfig()
+			if err := cfg.Validate(); (err != nil) != tt.wantError {
+				t.Fatalf("Validate() error = %v, wantError = %v", err, tt.wantError)
+			}
+			if !tt.wantError && cfg.ExitPlacementDrain != tt.want {
+				t.Errorf("ExitPlacementDrain = %s, want %s", cfg.ExitPlacementDrain, tt.want)
 			}
 		})
 	}

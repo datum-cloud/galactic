@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/vishvananda/netlink"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -321,11 +320,12 @@ func (p *exitPlacement) sweep(ctx context.Context) (time.Time, error) {
 
 // shards turns the cluster's EgressShards into placement shards, the resolved
 // next hop of each reachable one, and every candidate's SID for the locator
-// set. A candidate has a SID and is Programmed and Ready, the evidence the
-// shard's own advertisement is built from, and serves every translation class
-// the node routes: see servesEveryClass. The candidate set comes from shard
-// status alone, so an advertisement that ranks the same status gets the same
-// set. Whether this node can use a candidate does not change it: a remote one
+// set. A candidate has a SID, is Programmed and Ready, the evidence the shard's
+// own advertisement is built from (exitplacement.PublishedSID); it serves every
+// translation class the node routes (see servesEveryClass); and it holds the
+// workload's rule, which the Rule's Holders carry (exitplacement.RuleHolders).
+// The candidate set comes from shard and rule status alone, so an advertisement
+// that ranks the same status gets the same set. Whether this node can use a candidate does not change it: a remote one
 // is Alive when its next hop resolves, and one running on this node is Local,
 // usable through the egress_local_shard row of the workload's VRF.
 func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
@@ -338,9 +338,7 @@ func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
 	)
 	for i := range list {
 		s := &list[i]
-		if !s.DeletionTimestamp.IsZero() || s.Status.ShardSID == "" ||
-			!meta.IsStatusConditionTrue(s.Status.Conditions, bgpv1alpha1.ConditionTypeProgrammed) ||
-			!meta.IsStatusConditionTrue(s.Status.Conditions, bgpv1alpha1.ConditionTypeReady) {
+		if _, ok := exitplacement.PublishedSID(s); !ok {
 			continue
 		}
 		sid := net.ParseIP(s.Status.ShardSID)
@@ -351,6 +349,7 @@ func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
 		sids = append(sids, addr.Unmap())
 		shard := exitplacement.Shard{
 			Name: s.Name, Draining: s.Spec.Drain, Standby: s.Spec.NAT64Standby && routesNAT64(p.classes),
+			DrainHold: exitplacement.PublishedHold(s),
 		}
 		if s.Status.DrainStartTime != nil {
 			shard.DrainStart = s.Status.DrainStartTime.Time
@@ -410,6 +409,7 @@ func (p *exitPlacement) rules(list []bgpv1alpha1.EgressExitRule) []exitplacement
 		out = append(out, exitplacement.Rule{
 			Workload: exitplacement.Workload{Namespace: ref.Namespace, Attachment: ref.VPCAttachmentRef},
 			VPC:      ref.VPCRef,
+			Holders:  exitplacement.RuleHolders(r),
 		})
 	}
 	return out

@@ -431,6 +431,16 @@ type EgressShardStatus struct {
 	// +optional
 	DrainStartTime *metav1.Time `json:"drainStartTime,omitempty"`
 
+	// DrainHold is how long this shard keeps a dedicated-egress workload's
+	// prefixes preferred after DrainStartTime, as the shard's own configuration
+	// states it. Compute nodes and the advertisement of exit prefixes read it
+	// from here, so they hold a draining shard for the same time without a
+	// second setting that has to match. A reader treats an absent or out of
+	// range value (outside one second to one hour) as unset and uses its own
+	// default.
+	// +optional
+	DrainHold *metav1.Duration `json:"drainHold,omitempty"`
+
 	// Conditions contains the standard conditions for this resource,
 	// including Programmed (see ConditionTypeProgrammed).
 	//
