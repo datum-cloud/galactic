@@ -275,6 +275,12 @@ func (dp *datapath) tpEnforce(t *testing.T, synced bool) {
 // matches the PublicNAT path and allows or denies it.
 func (dp *datapath) tpEgressRule(t *testing.T, allow bool) {
 	t.Helper()
+	dp.tpEgressRuleFor(t, tpPathNAT, allow)
+}
+
+// tpEgressRuleFor is tpEgressRule for a rule that matches the given path.
+func (dp *datapath) tpEgressRuleFor(t *testing.T, path uint8, allow bool) {
+	t.Helper()
 	inner, err := ebpf.NewMap(&ebpf.MapSpec{
 		Type: ebpf.Array, KeySize: 4, ValueSize: uint32(binary.Size(prog.UsidTpEntry{})), MaxEntries: 257,
 	})
@@ -286,7 +292,7 @@ func (dp *datapath) tpEgressRule(t *testing.T, allow bool) {
 	if err := inner.Put(uint32(0), header); err != nil {
 		t.Fatalf("write header: %v", err)
 	}
-	entry := prog.UsidTpEntry{Flags: tpFlagPath, Path: tpPathNAT}
+	entry := prog.UsidTpEntry{Flags: tpFlagPath, Path: path}
 	if allow {
 		entry.Flags |= tpFlagAllow
 	}
@@ -353,6 +359,94 @@ func TestDedicatedDatapath_LocalFirstRouteFollowsTheTrafficPolicyOfTheRowsShard(
 			if got := dp.tpHits(t); got != 2 {
 				t.Fatalf("%s: rule hits = %d, want 2, one per packet", label, got)
 			}
+		}
+	}
+}
+
+const tpPathPrivate = 1
+
+// A ruled workload whose row names the node's own shard is NAT traffic to the
+// traffic policy on the local-first route, as it is placed on the local shard
+// through a group: same verdict, same rule hit, with or without the NAT
+// locator table synced, and the packet stays on the pass-through route.
+func TestDedicatedDatapath_LocalRowOnLocalFirstRouteClassifiesAsPublicNAT(t *testing.T) {
+	_, peer, _ := net.ParseCIDR("2001:db8:dddd::/48")
+	peerDst := netip.MustParseAddr("2001:db8:dddd::9")
+
+	for _, synced := range []bool{true, false} {
+		for _, allow := range []bool{true, false} {
+			dp := loadDatapath(t)
+			local, remote := shardSID(0x10), shardSID(0x12)
+			reachable(t, remote)
+			dp.localFirstRoute(t, local)
+			// A second route placed by the shard group, to compare against.
+			if err := dp.routes.RegisterGroup(dpTableID, peer, NAT66ShardGroup, dpArgument); err != nil {
+				t.Fatalf("RegisterGroup(peer): %v", err)
+			}
+			dp.apply(t, GroupPolicy{}, candidates(nil, remote))
+			if _, err := dp.dedicated().Sync(
+				map[DedicatedKey]DedicatedRow{{TableID: dpTableID, Block: ruledBlock}: {SID: local, LinkIndex: DedicatedLocalLink}},
+				[]netip.Addr{local, remote}); err != nil {
+				t.Fatalf("Sync: %v", err)
+			}
+			dp.tpEnforce(t, synced)
+			dp.tpEgressRule(t, allow)
+
+			want := uint32(tcActShot)
+			if allow {
+				want = tcActUnspec
+			}
+			label := fmt.Sprintf("synced=%v allow=%v", synced, allow)
+			src := tenant(5)
+			viaLocalRoute, _, cb := dp.run(t, udp6(src, internet, 1000, 443))
+			viaGroup, _, _ := dp.run(t, udp6(src, peerDst, 1001, 443))
+			if viaLocalRoute != want || viaGroup != want {
+				t.Fatalf("%s: local-row verdict %#x, group verdict %#x, want both %#x",
+					label, viaLocalRoute, viaGroup, want)
+			}
+			if cb[0] == cbLocalShard {
+				t.Fatalf("%s: the local route was marked for the local module, want it left on the kernel route", label)
+			}
+			if got := dp.tpHits(t); got != 2 {
+				t.Fatalf("%s: NAT rule hits = %d, want 2, one per packet", label, got)
+			}
+			if allow {
+				if got := dp.passThroughHits(t); got != 1 {
+					t.Fatalf("%s: pass-through hits = %d, want 1", label, got)
+				}
+			}
+		}
+	}
+}
+
+// A workload without a row stays Private on the local route: a rule for the
+// NAT path never sees it, and a rule for the Private path does.
+func TestDedicatedDatapath_UnruledWorkloadOnLocalFirstRouteStaysPrivate(t *testing.T) {
+	for _, pathRule := range []bool{false, true} {
+		dp := loadDatapath(t)
+		local, remote := shardSID(0x10), shardSID(0x12)
+		reachable(t, remote)
+		dp.localFirstRoute(t, local)
+		if _, err := dp.dedicated().Sync(
+			map[DedicatedKey]DedicatedRow{{TableID: dpTableID, Block: ruledBlock}: {SID: local, LinkIndex: DedicatedLocalLink}},
+			[]netip.Addr{local, remote}); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+		dp.tpEnforce(t, true)
+		path, want := uint8(tpPathNAT), uint32(tcActShot)
+		if pathRule {
+			path, want = tpPathPrivate, tcActUnspec
+		}
+		dp.tpEgressRuleFor(t, path, true)
+
+		ret, _, _ := dp.run(t, udp6(tenant(20000), internet, 1000, 443))
+		wantHits := uint64(0)
+		if pathRule {
+			wantHits = 1
+		}
+		if ret != want || dp.tpHits(t) != wantHits {
+			t.Fatalf("rule on path %d: verdict %#x hits %d, want %#x and %d (the packet is Private)",
+				path, ret, dp.tpHits(t), want, wantHits)
 		}
 	}
 }

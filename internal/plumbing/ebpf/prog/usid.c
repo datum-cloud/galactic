@@ -8733,17 +8733,28 @@ int usid_egress(struct __sk_buff *skb)
 	// an encapsulated packet, which carries on from here exactly as one placed
 	// from a group does, so the traffic policy decides on the row's shard.
 	// Everything else on the route is unchanged. IPv6 only, as below.
-	if (route_family == USID_EGRESS_ROUTE_FAMILY_INET6 && is_local_class_route(rv) &&
-	    resolve_dedicated_route(skb, vrf->vrf_table_id, rv, ((__u32) rv->sid[8] << 8) | rv->sid[9]) == 1) {
-		__u32 local_dedicated_key = 0;
-		struct egress_shard_scratch_value *local_dedicated =
-			bpf_map_lookup_elem(&egress_shard_scratch, &local_dedicated_key);
+	// A row naming the local shard is NAT traffic as well: it stays on the
+	// pass-through route, but the traffic policy judges it as PublicNAT, as it
+	// does the same workload placed on the local shard through a group.
+	int dedicated_local = 0;
 
-		if (!local_dedicated)
-			return TC_ACT_SHOT;
-		asm volatile("" : "+r"(local_dedicated));
-		rv = &local_dedicated->route;
-		dedicated = 1;
+	if (route_family == USID_EGRESS_ROUTE_FAMILY_INET6 && is_local_class_route(rv)) {
+		int placed_local = resolve_dedicated_route(skb, vrf->vrf_table_id, rv,
+							   ((__u32) rv->sid[8] << 8) | rv->sid[9]);
+
+		if (placed_local == 1) {
+			__u32 local_dedicated_key = 0;
+			struct egress_shard_scratch_value *local_dedicated =
+				bpf_map_lookup_elem(&egress_shard_scratch, &local_dedicated_key);
+
+			if (!local_dedicated)
+				return TC_ACT_SHOT;
+			asm volatile("" : "+r"(local_dedicated));
+			rv = &local_dedicated->route;
+			dedicated = 1;
+		} else if (placed_local == 2) {
+			dedicated_local = 1;
+		}
 	}
 
 	if (rv->link_ifindex == 0) {
@@ -8754,7 +8765,7 @@ int usid_egress(struct __sk_buff *skb)
 			count_vrf_forwarded(vrf_key, VRF_DIRECTION_EGRESS, len);
 			count_vrf_forwarded(vrf_key, VRF_DIRECTION_INGRESS, len);
 		}
-		if (tp_decide(skb->ifindex, TP_DIR_EGRESS, TP_PATH_PRIVATE))
+		if (tp_decide(skb->ifindex, TP_DIR_EGRESS, dedicated_local ? TP_PATH_PUBLIC_NAT : TP_PATH_PRIVATE))
 			return TC_ACT_SHOT;
 		return TC_ACT_UNSPEC;
 	}
