@@ -171,10 +171,29 @@ func (g PinnedGates) Delete(ifindex uint32, prefix netip.Prefix) error {
 // whole node.
 var pass = reconcile.Request{NamespacedName: client.ObjectKey{Name: "node"}}
 
+// revocations returns the events that wake the attachment pass when Worker
+// revokes a claim. Worker reports a revocation over a status stream that no
+// Kubernetes object reflects, so without this the agent would learn of it
+// only at its next pass, up to Resync later. A datapath without Worker
+// claims sends none.
+func (a *Agent) revocations() <-chan event.GenericEvent {
+	ch := make(chan event.GenericEvent, 1)
+	if n, ok := a.Datapath.(interface{ NotifyRevoked(func()) }); ok {
+		n.NotifyRevoked(func() {
+			select {
+			case ch <- event.GenericEvent{Object: &galacticv1alpha1.EdgeAttachment{}}:
+			default: // a wake-up is already pending
+			}
+		})
+	}
+	return ch
+}
+
 // SetupWithManager runs the agent in mgr. The attachment pass runs once at
 // start, before any attachment event, so links left by an earlier process
 // are found even when no attachment remains, then once per attachment change,
-// whenever a gate opens or closes, and every Resync. The gate of each route
+// whenever a gate opens or closes, whenever Worker revokes a claim, and every
+// Resync. The gate of each route
 // accepted on this node is decided on every change to the route, its
 // instance (each renewal), attachment or service, and again before it would
 // expire; expired gates nobody claims are swept every Resync.
@@ -182,6 +201,7 @@ func (a *Agent) SetupWithManager(mgr ctrl.Manager) error {
 	start := make(chan event.GenericEvent, 1)
 	start <- event.GenericEvent{Object: &galacticv1alpha1.EdgeAttachment{}}
 	gated := make(chan event.GenericEvent, 1)
+	revoked := a.revocations()
 	toPass := handler.EnqueueRequestsFromMapFunc(func(context.Context, client.Object) []reconcile.Request {
 		return []reconcile.Request{pass}
 	})
@@ -193,6 +213,8 @@ func (a *Agent) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&galacticv1alpha1.EdgeService{}, toPass).
 		WatchesRawSource(source.Channel(start, toPass)).
 		WatchesRawSource(source.Channel(gated, toPass)).
+		// Worker reports a revocation over a stream, not through any object.
+		WatchesRawSource(source.Channel(revoked, toPass)).
 		Complete(reconcile.Func(func(ctx context.Context, _ reconcile.Request) (reconcile.Result, error) {
 			return reconcile.Result{RequeueAfter: Resync}, a.Reconcile(ctx)
 		})); err != nil {
