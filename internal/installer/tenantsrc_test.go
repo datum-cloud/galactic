@@ -479,3 +479,87 @@ func TestStartTenantSrcWithoutADatapathDoesNothing(t *testing.T) {
 		t.Errorf("a test fake with no datapath: err = %v, registered %d", err, len(rec.got))
 	}
 }
+
+func TestAdvertisementPublisherMarksEnforcement(t *testing.T) {
+	reader := newAdvReader(t, true,
+		tsAdvertisement("on", nil, tsBlockA),
+		tsAdvertisement("off", map[string]string{crdnames.AnnotationSourceCheckEnforced: "true"}, tsBlockA),
+		tsAdvertisement("old", nil, tsBlockA),
+	)
+	pub := &advertisementPublisher{reader: reader, writer: reader.Client, nodeName: tsNode}
+	eligible := tenantsrc.Eligibility{Eligible: true}
+	statuses := []tenantsrc.AttachmentStatus{
+		{VPC: tsVPC, VPCAttachment: "on", Eligibility: eligible, Enforced: true},
+		{VPC: tsVPC, VPCAttachment: "off", Eligibility: eligible},
+		{VPC: tsVPC, VPCAttachment: "old", Eligibility: eligible},
+	}
+	if err := pub.Publish(context.Background(), statuses); err != nil {
+		t.Fatal(err)
+	}
+	enforced := func(name string) string {
+		var adv bgpv1alpha1.BGPAdvertisement
+		key := types.NamespacedName{Namespace: tsNamespace, Name: crdnames.BGPAdvertisementName(tsVPC, name, tsNode)}
+		if err := reader.Get(context.Background(), key, &adv); err != nil {
+			t.Fatal(err)
+		}
+		return adv.Annotations[crdnames.AnnotationSourceCheckEnforced]
+	}
+	if got := enforced("on"); got != "true" {
+		t.Errorf("enforced attachment reads %q", got)
+	}
+	if got := enforced("off"); got != "" {
+		t.Errorf("an attachment no longer enforced still reads %q", got)
+	}
+	if got := enforced("old"); got != "" {
+		t.Errorf("an attachment that was never enforced reads %q", got)
+	}
+}
+
+// The rule holder reaches the reconciler: a rule holder's row is written with
+// the enforce flag. Dropping the holder from the options fails this.
+func TestTenantSrcOptionsCarryTheRuleHolder(t *testing.T) {
+	rules := &staticRules{held: map[ruleAttachmentKey]struct{}{{"v1", "a1"}: {}}}
+	reader := newAdvReader(t, true)
+	st := &ebpfDatapathState{nodeName: tsNode, namespace: tsNamespace, k8sClient: reader.Client}
+	filter, _ := tenantsrcmap.NewFake()
+	opts := tenantSrcOptions(tenantsrc.Settings{Mode: tenantsrcmap.ModeOff}, filter, reader, st, rules)
+	if opts.Rules != tenantsrc.RuleHolder(rules) {
+		t.Fatalf("Rules = %v, want the holder passed in", opts.Rules)
+	}
+	if opts.Publisher == nil || opts.Source == nil {
+		t.Fatalf("options = %+v", opts)
+	}
+}
+
+type staticRules struct {
+	held map[ruleAttachmentKey]struct{}
+}
+
+func (s *staticRules) HoldsRule(vpc, att string) bool {
+	_, ok := s.held[ruleAttachmentKey{vpc, att}]
+	return ok
+}
+
+// startTenantSrc takes the rule holder from tenantSrcNewRuleHolderFn and hands
+// the runner's kick to it, so a rule change runs a pass.
+func TestStartTenantSrcWiresTheRuleHolderToTheRunner(t *testing.T) {
+	origW, origH := startAdvertisementWatchFn, tenantSrcNewRuleHolderFn
+	t.Cleanup(func() { startAdvertisementWatchFn, tenantSrcNewRuleHolderFn = origW, origH })
+	startAdvertisementWatchFn = func(context.Context, string, func()) (advertisementReader, error) {
+		return newAdvReader(t, true), nil
+	}
+	var asked bool
+	tenantSrcNewRuleHolderFn = func(context.Context, func()) (tenantsrc.RuleHolder, error) {
+		asked = true
+		return nil, errors.New("no cluster")
+	}
+	st := tenantSrcStateWithDatapath(fake.NewClientBuilder().WithScheme(scheme).Build())
+	err := startTenantSrc(context.Background(), st,
+		tenantsrc.Settings{Mode: tenantsrcmap.ModeEnforce}, (&statusRecorder{}).register)
+	if !asked {
+		t.Fatal("startTenantSrc did not ask for the rule holder")
+	}
+	if err == nil {
+		t.Error("a rule holder that could not start was accepted in enforce mode")
+	}
+}

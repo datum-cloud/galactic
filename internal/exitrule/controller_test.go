@@ -18,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	"go.datum.net/galactic/internal/crdnames"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natmap"
 )
 
@@ -177,8 +178,8 @@ func TestEditingPrefixReplacesWithoutGapAndRemovalDrainsThenDeletes(t *testing.T
 	}
 	evs := strings.Join(e.events(), "\n")
 	for _, want := range []string{
-		"ExitAddressApplied tenant=tenant-a rule=projects/r1 prefix=203.0.113.0/24",
-		"ExitAddressDraining tenant=tenant-a rule=projects/r1 prefix=198.51.100.0/24",
+		"ExitAddressApplied tenant=tenant-a rule=projects/r1 prefixes=203.0.113.0/24",
+		"ExitAddressDraining tenant=tenant-a rule=projects/r1 prefixes=198.51.100.0/24",
 	} {
 		if !strings.Contains(evs, want) {
 			t.Errorf("missing event %q in\n%s", want, evs)
@@ -222,7 +223,7 @@ func TestSuspendingAPrefixCutsItOffAtOnce(t *testing.T) {
 		t.Errorf("entry = %+v", ent)
 	}
 	if evs := strings.Join(e.events(), "\n"); !strings.Contains(evs,
-		"ExitAddressSuspended tenant=tenant-a rule=projects/r1 prefix=198.51.100.0/24") {
+		"ExitAddressSuspended tenant=tenant-a rule=projects/r1 prefixes=198.51.100.0/24") {
 		t.Errorf("no suspension event in\n%s", evs)
 	}
 }
@@ -304,7 +305,10 @@ func TestSourceCheckMustBeEnforced(t *testing.T) {
 			if err := e.c.Get(context.Background(), key, &adv); err != nil {
 				t.Fatal(err)
 			}
-			adv.Annotations = map[string]string{"galactic.datum.net/source-check-eligible": "true"}
+			adv.Annotations = map[string]string{
+				crdnames.AnnotationSourceCheckEligible: "true",
+				crdnames.AnnotationSourceCheckEnforced: crdnames.AnnotationSourceCheckEnforcedValue,
+			}
 			if err := e.c.Update(context.Background(), &adv); err != nil {
 				t.Fatal(err)
 			}
@@ -587,7 +591,7 @@ func TestEventsCarryTenantRuleAndPrefix(t *testing.T) {
 	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0, withV4(testPrefix)))...)
 	e.sync()
 	evs := e.events()
-	if len(evs) != 1 || evs[0] != "Normal ExitAddressApplied tenant=tenant-a rule=projects/r1 prefix=192.0.2.0/24" {
+	if len(evs) != 1 || evs[0] != "Normal ExitAddressApplied tenant=tenant-a rule=projects/r1 prefixes=192.0.2.0/24" {
 		t.Fatalf("events = %q", evs)
 	}
 	if err := e.c.Delete(context.Background(), e.rule("r1")); err != nil {
@@ -595,7 +599,7 @@ func TestEventsCarryTenantRuleAndPrefix(t *testing.T) {
 	}
 	e.sync()
 	evs = e.events()
-	const removed = "ExitAddressRemoved tenant=tenant-a rule=projects/r1 prefix=192.0.2.0/24"
+	const removed = "ExitAddressRemoved tenant=tenant-a rule=projects/r1 prefixes=192.0.2.0/24"
 	if len(evs) != 1 || !strings.Contains(evs[0], removed) {
 		t.Fatalf("removal events = %q", evs)
 	}

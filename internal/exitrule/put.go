@@ -1,0 +1,126 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package exitrule
+
+import (
+	"net/netip"
+	"slices"
+
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	"go.datum.net/galactic/internal/plumbing/ebpf/natmap"
+)
+
+// put writes a rule's entries to the table and, once the table accepts them,
+// records what changed in st and as events. A refused write leaves st as it
+// was.
+func (c *Controller) put(r *bgpv1alpha1.EgressExitRule, st *ruleState, blocks []natmap.ExitBlock,
+	want, suspended []netip.Prefix, v4n, v6n int32,
+) error {
+	if !st.programmed {
+		id, err := c.alloc()
+		if err != nil {
+			return err
+		}
+		st.id = id
+	}
+	rule := Rule{ID: st.id, Blocks: blocks, Prefixes: want, Suspended: suspended}
+	if err := c.opt.Table.Put(rule, c.opt.Drain); err != nil {
+		if !st.programmed {
+			c.ids[st.id] = false
+		}
+		return err
+	}
+	old := st.prefixes
+	newSet := setOf(append(slices.Clone(want), suspended...))
+	cutSet := setOf(suspended)
+	var added, drained, newlyCut []netip.Prefix
+	for p := range newSet {
+		if _, had := old[p]; !had {
+			added = append(added, p)
+		}
+	}
+	for p := range cutSet {
+		if _, was := st.cut[p]; !was {
+			newlyCut = append(newlyCut, p)
+		}
+	}
+	for p := range old {
+		if _, keep := newSet[p]; !keep {
+			drained = append(drained, p)
+		}
+	}
+	st.programmed, st.prefixes, st.cut, st.obj = true, newSet, cutSet, r
+	st.blocks, st.allow = blocks, slices.Clone(want)
+	st.v4, st.v6, st.suspended = v4n, v6n, int32(len(suspended))
+	c.event(r, EventAddressApplied, added)
+	c.event(r, EventAddressSuspended, newlyCut)
+	if len(drained) > 0 && c.opt.Drain > 0 {
+		// The table stamped its deadline while Put ran; a clock read after Put
+		// returns is never earlier than that.
+		c.drains = append(c.drains, drainDeadline{at: c.opt.Now().Add(c.opt.Drain)})
+		c.event(r, EventAddressDraining, drained)
+	} else {
+		c.event(r, EventAddressRemoved, drained)
+	}
+	return nil
+}
+
+// suspendOnly writes the prefixes the rule's spec suspends, and unsuspends
+// none, to a programmed rule whose full update the table refused. It leaves the
+// allow-list and the blocks as the table holds them and returns how many
+// prefixes it newly suspended.
+func (c *Controller) suspendOnly(r *bgpv1alpha1.EgressExitRule, st *ruleState, suspended []netip.Prefix) int {
+	if !st.programmed || st.blocks == nil {
+		return 0
+	}
+	union := setOf(append(slices.Clone(suspended), sortedKeys(st.cut)...))
+	if len(union) == len(st.cut) {
+		return 0
+	}
+	before := len(st.cut)
+	if err := c.put(r, st, st.blocks, st.allow, sortedKeys(union), st.v4, st.v6); err != nil {
+		return 0
+	}
+	return len(st.cut) - before
+}
+
+// holdUpdate applies the part of a rule's spec change that tightens its held
+// entries while its workload is not resolved: prefixes removed from the
+// allow-list drain, and suspensions are written. New prefixes wait for the
+// workload, since the held block is the previous workload's. It reports
+// whether the held entries changed.
+func (c *Controller) holdUpdate(r *bgpv1alpha1.EgressExitRule, st *ruleState) bool {
+	if !st.programmed || st.blocks == nil {
+		return false
+	}
+	want, suspended, _, _ := desiredPrefixes(r)
+	heldAllow := setOf(st.allow)
+	keep := make([]netip.Prefix, 0, len(want))
+	var v4n, v6n int32
+	for _, p := range want {
+		if _, ok := heldAllow[p]; !ok {
+			continue
+		}
+		keep = append(keep, p)
+		if p.Addr().Is4() {
+			v4n++
+		} else {
+			v6n++
+		}
+	}
+	cut := sortedKeys(setOf(append(slices.Clone(suspended), sortedKeys(st.cut)...)))
+	if len(keep) == len(st.allow) && len(cut) == len(st.cut) {
+		return false
+	}
+	if err := c.put(r, st, st.blocks, keep, cut, v4n, v6n); err != nil {
+		c.refusal(r, st, classify(err), err.Error())
+		c.suspendOnly(r, st, suspended)
+		return true
+	}
+	// The held entries are no longer what the spec's fingerprint names, so the
+	// next resolved pass writes the rule in full.
+	st.fp = ""
+	return true
+}

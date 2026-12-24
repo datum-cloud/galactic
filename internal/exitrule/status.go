@@ -23,18 +23,36 @@ import (
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 )
 
-// writeStatus records this shard's view of a rule on the rule: its own entry
-// in status.shards, the conditions this shard derived from the workload, and
-// the Applied and PlacementPinned conditions derived from every shard's entry.
-// A shard that no longer selects the rule leaves its entry out.
+// writtenConditions are the conditions a selecting shard writes, and so owns.
+// Every pass of a selecting shard sends all of them it has a value for, taken
+// from the rule when this pass computed none, so a pass that fails part way
+// never makes the server drop a condition this shard owns.
+var writtenConditions = []string{
+	bgpv1alpha1.EgressExitRuleConditionWorkloadResolved,
+	bgpv1alpha1.EgressExitRuleConditionAttachmentInVPC,
+	bgpv1alpha1.EgressExitRuleConditionSourceCheckEnforced,
+	bgpv1alpha1.EgressExitRuleConditionConflicting,
+	bgpv1alpha1.EgressExitRuleConditionApplied,
+	bgpv1alpha1.EgressExitRuleConditionPlacementPinned,
+}
+
+// writeStatus records this shard's view of a rule on the rule.
+//
+// A shard that selects the rule writes its own entry in status.shards, the
+// observed generation, the resolved workload, and the conditions it derived
+// from the workload and, for Applied and PlacementPinned, from the entries of
+// every shard that selects the rule. A shard that does not select it writes
+// nothing but the release of what it wrote before: it sends an empty status, so
+// the server removes its entry and, when no other shard still sends them, the
+// conditions.
 //
 // The write is a server-side apply of only those fields under a field manager
 // named for the shard, so N shards writing one rule never conflict on its
-// resource version, and each shard owns, and so can remove, only its own
-// entry. Entries of shards that no longer exist are pruned first; any live
-// shard may do it.
+// resource version. It is skipped when it would change nothing, which keeps two
+// shards that agree from waking each other. Entries of shards that no longer
+// exist are pruned first; any live shard may do it.
 func (c *Controller) writeStatus(ctx context.Context, r *bgpv1alpha1.EgressExitRule, shard Shard,
-	live map[string]bool, out outcome,
+	live map[string]bool, selected []string, out outcome,
 ) error {
 	key := keyOf(r)
 	var cur bgpv1alpha1.EgressExitRule
@@ -45,78 +63,41 @@ func (c *Controller) writeStatus(ctx context.Context, r *bgpv1alpha1.EgressExitR
 		return fmt.Errorf("prune stale shard entries of rule %s: %w", key, err)
 	}
 
-	next := cur.Status.DeepCopy()
-	i := slices.IndexFunc(next.Shards, func(s bgpv1alpha1.EgressExitRuleShardStatus) bool {
+	ownIndex := slices.IndexFunc(cur.Status.Shards, func(s bgpv1alpha1.EgressExitRuleShardStatus) bool {
 		return s.Name == shard.Name
 	})
-	var entry *bgpv1alpha1.EgressExitRuleShardStatus
-	if !out.selected {
-		if i < 0 && len(next.Shards) == 0 {
-			return nil
-		}
-		if i >= 0 {
-			next.Shards = slices.Delete(next.Shards, i, i+1)
-		}
-	} else {
-		e := bgpv1alpha1.EgressExitRuleShardStatus{
-			Name: shard.Name, Applied: out.applied, ObservedGeneration: out.generation,
-			IPv4Entries: out.v4, IPv6Entries: out.v6, SuspendedEntries: out.suspended,
-			Reason: out.reason, Message: truncate(out.message, 1024),
-		}
-		entry = &e
-		if i < 0 {
-			next.Shards = append(next.Shards, e)
-		} else {
-			next.Shards[i] = e
-		}
-		next.ObservedGeneration = cur.Generation
-		if out.resolved != nil {
-			next.Resolved = out.resolved
-		}
-		for _, cd := range out.conds {
-			cd.ObservedGeneration = cur.Generation
-			meta.SetStatusCondition(&next.Conditions, cd)
-		}
-	}
-	slices.SortFunc(next.Shards, func(a, b bgpv1alpha1.EgressExitRuleShardStatus) int {
-		return strings.Compare(a.Name, b.Name)
-	})
-	for _, cd := range derived(next.Shards, cur.Generation) {
-		meta.SetStatusCondition(&next.Conditions, cd)
-	}
-	if len(next.Shards) == 0 {
-		meta.RemoveStatusCondition(&next.Conditions, bgpv1alpha1.EgressExitRuleConditionApplied)
-		meta.RemoveStatusCondition(&next.Conditions, bgpv1alpha1.EgressExitRuleConditionPlacementPinned)
-	}
-	if equality.Semantic.DeepEqual(*next, cur.Status) {
-		return nil
-	}
-
-	// The conditions this shard sets, with the transition times the merge above
-	// kept.
-	mine := []string{bgpv1alpha1.EgressExitRuleConditionApplied, bgpv1alpha1.EgressExitRuleConditionPlacementPinned}
-	if out.selected {
-		for _, cd := range out.conds {
-			mine = append(mine, cd.Type)
-		}
-	}
-	var conds []metav1.Condition
-	for _, t := range mine {
-		if cd := meta.FindStatusCondition(next.Conditions, t); cd != nil {
-			conds = append(conds, *cd)
-		}
-	}
 	status := map[string]any{}
 	if out.selected {
+		next := nextStatus(&cur, shard.Name, selected, out)
+		if equality.Semantic.DeepEqual(*next, cur.Status) {
+			return nil
+		}
+		entry := next.Shards[slices.IndexFunc(next.Shards, func(s bgpv1alpha1.EgressExitRuleShardStatus) bool {
+			return s.Name == shard.Name
+		})]
 		status["observedGeneration"] = next.ObservedGeneration
-		if out.resolved != nil {
-			status["resolved"] = out.resolved
+		if next.Resolved != nil {
+			status["resolved"] = next.Resolved
 		}
 		status["shards"] = []any{entry}
+		var conds []metav1.Condition
+		for _, t := range writtenConditions {
+			if cd := meta.FindStatusCondition(next.Conditions, t); cd != nil {
+				conds = append(conds, *cd)
+			}
+		}
+		if len(conds) > 0 {
+			status["conditions"] = conds
+		}
+	} else if ownIndex < 0 {
+		return nil
+	} else {
+		// Releasing every other field leaves the server an empty status when this
+		// is the last shard, which it rejects as null. observedGeneration stays,
+		// so the status is always an object.
+		status["observedGeneration"] = cur.Generation
 	}
-	if len(conds) > 0 {
-		status["conditions"] = conds
-	}
+
 	raw, err := json.Marshal(map[string]any{
 		"apiVersion": bgpv1alpha1.GroupVersion.String(),
 		"kind":       "EgressExitRule",
@@ -131,11 +112,47 @@ func (c *Controller) writeStatus(ctx context.Context, r *bgpv1alpha1.EgressExitR
 		return err
 	}
 	owner := client.FieldOwner(fieldManager(shard.Name))
+	// A rule deleted since the read has no status left to write.
 	if err := c.opt.Client.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(u), owner,
-		client.ForceOwnership); err != nil {
+		client.ForceOwnership); client404(err) != nil {
 		return fmt.Errorf("write status of rule %s: %w", key, err)
 	}
 	return nil
+}
+
+// nextStatus returns the status of cur with this selecting shard's entry,
+// workload and conditions from out merged in. A field out carries no value for
+// keeps the value cur has.
+func nextStatus(cur *bgpv1alpha1.EgressExitRule, shard string, selected []string, out outcome,
+) *bgpv1alpha1.EgressExitRuleStatus {
+	next := cur.Status.DeepCopy()
+	entry := bgpv1alpha1.EgressExitRuleShardStatus{
+		Name: shard, Applied: out.applied, ObservedGeneration: out.generation,
+		IPv4Entries: out.v4, IPv6Entries: out.v6, SuspendedEntries: out.suspended,
+		Reason: out.reason, Message: truncate(out.message, 1024),
+	}
+	if i := slices.IndexFunc(next.Shards, func(s bgpv1alpha1.EgressExitRuleShardStatus) bool {
+		return s.Name == shard
+	}); i < 0 {
+		next.Shards = append(next.Shards, entry)
+	} else {
+		next.Shards[i] = entry
+	}
+	slices.SortFunc(next.Shards, func(a, b bgpv1alpha1.EgressExitRuleShardStatus) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	next.ObservedGeneration = cur.Generation
+	if out.resolved != nil {
+		next.Resolved = out.resolved
+	}
+	for _, cd := range out.conds {
+		cd.ObservedGeneration = cur.Generation
+		meta.SetStatusCondition(&next.Conditions, cd)
+	}
+	for _, cd := range derived(next.Shards, selected, cur.Generation) {
+		meta.SetStatusCondition(&next.Conditions, cd)
+	}
+	return next
 }
 
 // fieldManager is the server-side apply manager of one shard's status writes.
@@ -185,34 +202,50 @@ func truncate(s string, n int) string {
 	return s[:n-3] + "..."
 }
 
-// derived returns the conditions computed from every reporting shard's entry:
-// Applied is true when each of them applied the current generation, and
-// PlacementPinned is false when a shard that selects the rule cannot serve an
-// address family the rule uses. The latter is the shard's own view: such a
-// shard holds none of the rule's entries for that family, so a workload placed
-// on it gets ordinary shared egress there, not the rule's dedicated addresses.
-// Placement must therefore also require the rule Applied on the candidate
-// shard.
-func derived(shards []bgpv1alpha1.EgressExitRuleShardStatus, generation int64) []metav1.Condition {
+// derived returns the conditions computed from the entries of the shards that
+// select the rule. Applied is true only when every one of them has reported
+// the current generation applied, so a shard that has not reported yet holds it
+// false. PlacementPinned is false when a selecting shard cannot serve an
+// address family the rule uses: such a shard holds none of the rule's entries
+// for that family, so a workload placed on it gets ordinary shared egress there,
+// not the rule's dedicated addresses. Placement must therefore also require the
+// rule Applied on the candidate shard.
+func derived(shards []bgpv1alpha1.EgressExitRuleShardStatus, selected []string, generation int64,
+) []metav1.Condition {
 	applied := cond(bgpv1alpha1.EgressExitRuleConditionApplied, metav1.ConditionTrue, "AllShardsApplied",
-		"every reporting shard applied the rule")
+		"every shard that selects the rule applied it")
 	placement := cond(bgpv1alpha1.EgressExitRuleConditionPlacementPinned, metav1.ConditionTrue, "ShardsServeRule",
 		"every selecting shard serves the address families the rule uses")
-	var gaps []string
+	byName := make(map[string]bgpv1alpha1.EgressExitRuleShardStatus, len(shards))
 	for _, s := range shards {
-		if s.Reason == ReasonFamilyNotServed {
-			gaps = append(gaps, s.Name)
+		byName[s.Name] = s
+	}
+	names := selected
+	if len(names) == 0 {
+		for _, s := range shards {
+			names = append(names, s.Name)
+		}
+	}
+	slices.Sort(names)
+	var gaps []string
+	for _, name := range names {
+		s, reported := byName[name]
+		if reported && s.Reason == ReasonFamilyNotServed {
+			gaps = append(gaps, name)
 		}
 		if applied.Status != metav1.ConditionTrue {
 			continue
 		}
 		switch {
+		case !reported:
+			applied = cond(bgpv1alpha1.EgressExitRuleConditionApplied, metav1.ConditionFalse, "ShardPending",
+				fmt.Sprintf("shard %s has not reported on the rule yet", name))
 		case !s.Applied:
 			applied = cond(bgpv1alpha1.EgressExitRuleConditionApplied, metav1.ConditionFalse, nonEmpty(s.Reason),
-				fmt.Sprintf("shard %s did not apply the rule: %s", s.Name, s.Message))
+				fmt.Sprintf("shard %s did not apply the rule: %s", name, s.Message))
 		case s.ObservedGeneration != generation:
 			applied = cond(bgpv1alpha1.EgressExitRuleConditionApplied, metav1.ConditionFalse, "GenerationPending",
-				fmt.Sprintf("shard %s has applied generation %d, not %d", s.Name, s.ObservedGeneration, generation))
+				fmt.Sprintf("shard %s has applied generation %d, not %d", name, s.ObservedGeneration, generation))
 		}
 	}
 	if len(gaps) > 0 {
@@ -232,9 +265,11 @@ func nonEmpty(s string) string {
 	return s
 }
 
-// reportSynced writes the shard's RulesSynced condition. It writes nothing
-// when the shard is not known yet, and never touches Ready, so a shard still
-// syncing rules keeps serving shared egress.
+// reportSynced writes the shard's RulesSynced condition, which says whether the
+// shard has processed every rule at least once; a rule the table refused shows
+// on that rule's status, not here. It writes nothing when the shard is not
+// known yet, and never touches Ready, so a shard still syncing rules keeps
+// serving shared egress.
 func (c *Controller) reportSynced(ctx context.Context, shard Shard, known, synced bool, reason, msg string) {
 	if !known {
 		return

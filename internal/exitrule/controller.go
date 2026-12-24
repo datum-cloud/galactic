@@ -23,6 +23,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natmap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natprog"
@@ -36,10 +37,10 @@ const (
 	EventAddressSuspended = "ExitAddressSuspended"
 )
 
-// maxPrefixEvents bounds the events one change of one rule emits for one
-// action. A change past it emits one more event counting the rest, so a rule
-// of thousands of prefixes does not flood the API server.
-const maxPrefixEvents = 32
+// maxEventPrefixes bounds the prefixes one event lists. An event carries one
+// note, and the API server drops a note past 1024 bytes, so a change of more
+// prefixes names the first ones and counts the rest.
+const maxEventPrefixes = 16
 
 // Rule is one rule's entries as the control loop hands them to the table.
 type Rule struct {
@@ -117,9 +118,14 @@ type ruleState struct {
 	suspended  int32
 	cut        map[netip.Prefix]struct{}
 	graceUntil time.Time
-	// refused is the reason the table last refused this rule, so a refusal is
-	// evented once and not on every retry.
+	// refused is the reason the rule was last refused, by the table or by a
+	// check, so a refusal is evented once and not on every retry.
 	refused string
+	// blocks and allow are the workload blocks and the allow-list last written
+	// to the table. A held rule is updated from them while its workload is not
+	// resolved.
+	blocks []natmap.ExitBlock
+	allow  []netip.Prefix
 }
 
 // drainDeadline is when a prefix the shard released stops draining and the
@@ -197,23 +203,35 @@ func (c *Controller) alloc() (uint32, error) {
 	return 0, errors.New("every rule identifier of the datapath is in use")
 }
 
+// event records one change of one rule as one event that lists every prefix of
+// the change. client-go folds events of the same object, reason and action into
+// one series and keeps only the first note, so one event per prefix would
+// record a single prefix of a multi-prefix change.
 func (c *Controller) event(r *bgpv1alpha1.EgressExitRule, reason string, prefixes []netip.Prefix) {
+	if len(prefixes) == 0 {
+		return
+	}
 	sorted := slices.SortedFunc(slices.Values(prefixes), func(a, b netip.Prefix) int {
 		if x := a.Addr().Compare(b.Addr()); x != 0 {
 			return x
 		}
 		return a.Bits() - b.Bits()
 	})
-	tenant := r.Spec.TenantRef.Name
-	for i, p := range sorted {
-		if i == maxPrefixEvents {
-			c.opt.Recorder.Eventf(r, nil, corev1.EventTypeNormal, reason, reason, "tenant=%s rule=%s/%s and %d more prefixes",
-				tenant, r.Namespace, r.Name, len(sorted)-i)
-			return
-		}
-		c.opt.Recorder.Eventf(r, nil, corev1.EventTypeNormal, reason, reason, "tenant=%s rule=%s/%s prefix=%s",
-			tenant, r.Namespace, r.Name, p)
+	more := 0
+	if len(sorted) > maxEventPrefixes {
+		more = len(sorted) - maxEventPrefixes
+		sorted = sorted[:maxEventPrefixes]
 	}
+	list := make([]string, len(sorted))
+	for i, p := range sorted {
+		list[i] = p.String()
+	}
+	note := strings.Join(list, ",")
+	if more > 0 {
+		note += fmt.Sprintf(" and %d more", more)
+	}
+	c.opt.Recorder.Eventf(r, nil, corev1.EventTypeNormal, reason, reason, "tenant=%s rule=%s/%s prefixes=%s",
+		r.Spec.TenantRef.Name, r.Namespace, r.Name, note)
 }
 
 func setOf(p []netip.Prefix) map[netip.Prefix]struct{} {
@@ -302,6 +320,7 @@ func (c *Controller) drop(key types.NamespacedName, st *ruleState) error {
 	c.event(st.obj, EventAddressRemoved, sortedKeys(st.prefixes))
 	c.ids[st.id] = false
 	st.programmed, st.fp, st.prefixes, st.graceUntil, st.cut = false, "", nil, time.Time{}, nil
+	st.blocks, st.allow = nil, nil
 	st.v4, st.v6, st.suspended = 0, 0, 0
 	return nil
 }
@@ -333,62 +352,26 @@ func (c *Controller) apply(r *bgpv1alpha1.EgressExitRule, st *ruleState, wl work
 	blocks := exitBlocks(wl, shard)
 	fp := fingerprint(want, suspended, blocks)
 	if st.programmed && st.fp == fp {
-		st.generation, st.graceUntil = r.Generation, time.Time{}
+		st.generation, st.graceUntil, st.refused = r.Generation, time.Time{}, ""
 		return outcome{selected: true, applied: true, reason: ReasonApplied, generation: r.Generation,
 			v4: st.v4, v6: st.v6, suspended: st.suspended}, false
 	}
 
-	if !st.programmed {
-		id, err := c.alloc()
-		if err != nil {
-			out.reason, out.message = ReasonWriteFailed, err.Error()
-			c.refusal(r, st, out.reason, err.Error())
-			return out, true
-		}
-		st.id = id
-	}
-	rule := Rule{ID: st.id, Blocks: blocks, Prefixes: want, Suspended: suspended}
-	if err := c.opt.Table.Put(rule, c.opt.Drain); err != nil {
-		if !st.programmed {
-			c.ids[st.id] = false
-		}
+	if err := c.put(r, st, blocks, want, suspended, v4n, v6n); err != nil {
 		out.reason, out.message = classify(err), err.Error()
 		c.refusal(r, st, out.reason, err.Error())
+		// A refused write must not hold back a suspension: the prefixes the
+		// operator cut off are written on their own, with everything else as
+		// the table holds it.
+		if n := c.suspendOnly(r, st, suspended); n > 0 {
+			out.v4, out.v6, out.suspended = st.v4, st.v6, st.suspended
+			out.message += fmt.Sprintf("; %d suspended prefixes were applied to the entries held", n)
+		}
 		return out, true
 	}
 	st.refused = ""
-	old := st.prefixes
-	newSet := setOf(append(slices.Clone(want), suspended...))
-	cutSet := setOf(suspended)
-	var added, drained, newlyCut []netip.Prefix
-	for p := range newSet {
-		if _, had := old[p]; !had {
-			added = append(added, p)
-		}
-	}
-	for p := range cutSet {
-		if _, was := st.cut[p]; !was {
-			newlyCut = append(newlyCut, p)
-		}
-	}
-	for p := range old {
-		if _, keep := newSet[p]; !keep {
-			drained = append(drained, p)
-		}
-	}
-	st.programmed, st.fp, st.prefixes, st.cut, st.obj = true, fp, newSet, cutSet, r
+	st.fp = fp
 	st.generation, st.graceUntil = r.Generation, time.Time{}
-	st.v4, st.v6, st.suspended = v4n, v6n, int32(len(suspended))
-	c.event(r, EventAddressApplied, added)
-	c.event(r, EventAddressSuspended, newlyCut)
-	if len(drained) > 0 && c.opt.Drain > 0 {
-		// The table stamped its deadline while Put ran; a clock read after Put
-		// returns is never earlier than that.
-		c.drains = append(c.drains, drainDeadline{at: c.opt.Now().Add(c.opt.Drain)})
-		c.event(r, EventAddressDraining, drained)
-	} else {
-		c.event(r, EventAddressRemoved, drained)
-	}
 	return outcome{selected: true, applied: true, reason: ReasonApplied, generation: r.Generation,
 		v4: v4n, v6: v6n, suspended: st.suspended}, false
 }
@@ -401,6 +384,31 @@ func (c *Controller) refusal(r *bgpv1alpha1.EgressExitRule, st *ruleState, reaso
 			"tenant=%s rule=%s/%s: %s", r.Spec.TenantRef.Name, r.Namespace, r.Name, msg)
 	}
 	st.refused = reason
+}
+
+// selectingShards returns the names of the shards the rule's selector matches:
+// this shard if it matches, and every EgressShard in the list that does. Applied
+// is true only when each of them has reported.
+func selectingShards(r *bgpv1alpha1.EgressExitRule, own Shard, shards []bgpv1alpha1.EgressShard) []string {
+	sel, err := metav1.LabelSelectorAsSelector(&r.Spec.ShardSelector)
+	if err != nil {
+		return nil
+	}
+	set := map[string]struct{}{}
+	if selects(r, own) {
+		set[own.Name] = struct{}{}
+	}
+	for i := range shards {
+		if sel.Matches(labels.Set(shards[i].Labels)) {
+			set[shards[i].Name] = struct{}{}
+		}
+	}
+	names := make([]string, 0, len(set))
+	for n := range set {
+		names = append(names, n)
+	}
+	slices.Sort(names)
+	return names
 }
 
 func selects(r *bgpv1alpha1.EgressExitRule, shard Shard) bool {
@@ -484,9 +492,10 @@ func (c *Controller) Sync(ctx context.Context) (Result, error) {
 	// it free in the same pass. Among the Puts, those that only release
 	// addresses go first.
 	var puts []*pending
+	peers := c.peerLister()
 	for _, r := range rules {
 		key := keyOf(r)
-		out, p, retry := c.process(ctx, r, shard, conflicts[key], now)
+		out, p, retry := c.process(ctx, r, shard, conflicts[key], now, peers)
 		res.Retry = res.Retry || retry
 		outcomes[key] = out
 		if p != nil {
@@ -529,7 +538,8 @@ func (c *Controller) Sync(ctx context.Context) (Result, error) {
 	}
 
 	for _, r := range rules {
-		if err := c.writeStatus(ctx, r, shard, liveShards, outcomes[keyOf(r)]); err != nil {
+		selected := selectingShards(r, shard, shardList.Items)
+		if err := c.writeStatus(ctx, r, shard, liveShards, selected, outcomes[keyOf(r)]); err != nil {
 			errs = append(errs, err)
 			res.Retry = true
 		}
@@ -543,9 +553,32 @@ func (c *Controller) Sync(ctx context.Context) (Result, error) {
 	return res, errors.Join(errs...)
 }
 
+// peerLister returns a lister of the attachments of a VPC on a node that reads
+// the attachments once per pass, however many rules ask.
+func (c *Controller) peerLister() peerLister {
+	var index map[[2]string][]cloudv1alpha1.VPCAttachment
+	return func(ctx context.Context, vpc, node string) ([]cloudv1alpha1.VPCAttachment, error) {
+		if index == nil {
+			var list cloudv1alpha1.VPCAttachmentList
+			if err := c.opt.Client.List(ctx, &list); err != nil {
+				return nil, fmt.Errorf("list VPCAttachments: %w", err)
+			}
+			index = map[[2]string][]cloudv1alpha1.VPCAttachment{}
+			for _, a := range list.Items {
+				if a.Status.VPC == "" || a.Status.Node == "" {
+					continue
+				}
+				key := [2]string{a.Status.VPC, a.Status.Node}
+				index[key] = append(index[key], a)
+			}
+		}
+		return index[[2]string{vpc, node}], nil
+	}
+}
+
 // process decides and carries out one rule's change for this shard.
 func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule, shard Shard, conflict string,
-	now time.Time,
+	now time.Time, peers peerLister,
 ) (outcome, *pending, bool) {
 	key := keyOf(r)
 	st := c.states[key]
@@ -562,7 +595,7 @@ func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule,
 		return outcome{reason: ReasonNotSelected}, nil, false
 	}
 
-	rs, err := resolve(ctx, c.opt.Client, r, shard.Namespace)
+	rs, err := resolve(ctx, c.opt.Client, r, shard.Namespace, peers)
 	if err != nil {
 		return outcome{selected: true, reason: ReasonWriteFailed, message: err.Error(),
 			generation: st.generation, v4: st.v4, v6: st.v6, suspended: st.suspended}, nil, true
@@ -579,6 +612,7 @@ func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule,
 	refuse := func(reason, msg string) (outcome, *pending, bool) {
 		o := out
 		o.reason, o.message = reason, msg
+		c.refusal(r, st, reason, msg)
 		if err := c.drop(key, st); err != nil {
 			o.reason, o.message = ReasonWriteFailed, err.Error()
 			return o, nil, true
@@ -604,6 +638,9 @@ func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule,
 		if !st.programmed {
 			o := out
 			o.reason, o.message = reason, msg
+			if rs.refuse != "" {
+				c.refusal(r, st, reason, msg)
+			}
 			return o, nil, false
 		}
 		if st.graceUntil.IsZero() {
@@ -612,9 +649,13 @@ func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule,
 		if now.Before(st.graceUntil) {
 			o := out
 			o.applied, o.reason, o.generation = true, ReasonRebindGrace, st.generation
+			held := c.holdUpdate(r, st)
 			o.v4, o.v6, o.suspended = st.v4, st.v6, st.suspended
 			o.message = fmt.Sprintf("%s; keeping the previous entries until %s", msg,
 				st.graceUntil.UTC().Format(time.RFC3339))
+			if held {
+				o.message += "; the spec's removals and suspensions are applied to them"
+			}
 			return o, nil, false
 		}
 		return refuse(reason, msg)

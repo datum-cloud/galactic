@@ -7,6 +7,7 @@ package installer
 import (
 	"context"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -85,4 +86,58 @@ func TestRuleHolderFollowsRulesAndAttachments(t *testing.T) {
 	if !h.replace(set) || h.HoldsRule("vpcid1", "att1") {
 		t.Fatalf("a deleted rule left its attachment a holder: %v", set)
 	}
+}
+
+// The holder is not synced until its first read of the rules, which is also
+// when it asks for a pass; a later change of the set asks again and an
+// unchanged set does not.
+func TestRuleHolderReportsSyncedAndCallsOnChange(t *testing.T) {
+	h := newRuleHolder()
+	if h.Synced() {
+		t.Fatal("a holder that has read nothing reports synced")
+	}
+	refresh := make(chan struct{}, 1)
+	sets := make(chan map[ruleAttachmentKey]struct{}, 4)
+	changes := make(chan struct{}, 4)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		h.follow(ctx, refresh, func() (map[ruleAttachmentKey]struct{}, error) { return <-sets, nil },
+			func() { changes <- struct{}{} })
+		close(done)
+	}()
+	wait := func(what string) {
+		t.Helper()
+		select {
+		case <-changes:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("onChange was not called: %s", what)
+		}
+	}
+	quiet := func(what string) {
+		t.Helper()
+		select {
+		case <-changes:
+			t.Fatalf("onChange was called: %s", what)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+
+	sets <- map[ruleAttachmentKey]struct{}{}
+	refresh <- struct{}{}
+	wait("the first read, with no rules")
+	if !h.Synced() {
+		t.Error("the holder is not synced after its first read")
+	}
+	sets <- map[ruleAttachmentKey]struct{}{}
+	refresh <- struct{}{}
+	quiet("an unchanged set")
+	sets <- map[ruleAttachmentKey]struct{}{{"v1", "a1"}: {}}
+	refresh <- struct{}{}
+	wait("a rule appeared")
+	if !h.HoldsRule("v1", "a1") {
+		t.Error("the new rule is not held")
+	}
+	cancel()
+	<-done
 }

@@ -30,8 +30,9 @@ const (
 	// overlap those of another rule. Exit addresses are not scoped to a VPC,
 	// so any two rules conflict when their IPv4 lists overlap or their IPv6
 	// lists overlap, whatever their VPCs or tenants. The API cannot compare
-	// objects; shard programming enforces this across every rule and programs
-	// none of the conflicting rules.
+	// objects; shard programming enforces this across every rule. The oldest
+	// rule of a conflicting set keeps its entries and is the one the others
+	// conflict with; the newer rules program nothing.
 	EgressExitRuleConditionConflicting = "Conflicting"
 
 	// EgressExitRuleConditionSourceCheckEnforced reports that the workload's

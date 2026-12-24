@@ -28,16 +28,18 @@ import (
 )
 
 const (
-	testNS      = "projects"
-	testVPC     = "vpc-a"
-	testAtt     = "nic-1"
-	testVPCID   = "7vpcid"
-	testAttID   = "3attid"
-	testNode    = "node-1"
-	testPrefix  = "192.0.2.0/24"
-	poolLabel   = "pool"
-	shardA      = "shard-a"
-	eligTrue    = "true"
+	testNS     = "projects"
+	testVPC    = "vpc-a"
+	testAtt    = "nic-1"
+	testVPCID  = "7vpcid"
+	testAttID  = "3attid"
+	testNode   = "node-1"
+	testPrefix = "192.0.2.0/24"
+	poolLabel  = "pool"
+	shardA     = "shard-a"
+	eligTrue   = "true"
+	// eligOnly is an advertisement marked eligible but not enforced.
+	eligOnly    = "eligible-only"
 	eligFalse   = "false"
 	testSysNS   = "galactic-system"
 	shardArg    = uint16(7)
@@ -67,6 +69,9 @@ type fakeTable struct {
 
 	puts, removes, reaps int
 	failPut              error
+	// refusePrefix, when valid, makes Put refuse with the budget error any rule
+	// whose allow-list holds it.
+	refusePrefix netip.Prefix
 	// skew is how long Put takes by the clock after it stamps a drain deadline;
 	// reapSkip is how many Reaps report nothing before they work.
 	skew       time.Duration
@@ -101,6 +106,9 @@ func (f *fakeTable) Put(r Rule, drain time.Duration) error {
 	f.mu.Unlock()
 	if f.failPut != nil {
 		return f.failPut
+	}
+	if f.refusePrefix.IsValid() && slices.Contains(r.Prefixes, f.refusePrefix) {
+		return natmap.ErrExitBudgetSum
 	}
 	for p := range f.prefixes {
 		fp := f.prefixes[p]
@@ -413,8 +421,13 @@ func newAdv(block, eligible string) *bgpv1alpha1.BGPAdvertisement {
 		},
 	}
 	switch eligible {
-	case eligTrue, eligFalse:
-		a.Annotations[crdnames.AnnotationSourceCheckEligible] = eligible
+	case eligTrue:
+		a.Annotations[crdnames.AnnotationSourceCheckEligible] = eligTrue
+		a.Annotations[crdnames.AnnotationSourceCheckEnforced] = crdnames.AnnotationSourceCheckEnforcedValue
+	case eligOnly:
+		a.Annotations[crdnames.AnnotationSourceCheckEligible] = eligTrue
+	case eligFalse:
+		a.Annotations[crdnames.AnnotationSourceCheckEligible] = eligFalse
 	}
 	if eligible == eligFalse {
 		a.Annotations[crdnames.AnnotationSourceCheckReason] = "self_managed_addresses"

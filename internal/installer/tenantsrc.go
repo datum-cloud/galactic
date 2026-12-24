@@ -186,14 +186,7 @@ func startTenantSrc(
 	if err != nil {
 		return cannotRun("could not watch EgressExitRules", err)
 	}
-	filter := tenantsrcmap.NewFromObjects(st.objs)
-	rec, err := tenantsrc.New(tenantsrc.Options{
-		Settings:  settings,
-		Table:     filter,
-		Source:    &tenantAttachmentSource{reader: reader, nodeName: st.nodeName, listLinks: tenantSrcListLinks},
-		Rules:     rules,
-		Publisher: &advertisementPublisher{reader: reader, writer: st.k8sClient, nodeName: st.nodeName},
-	})
+	rec, err := tenantsrc.New(tenantSrcOptions(settings, tenantsrcmap.NewFromObjects(st.objs), reader, st, rules))
 	if err != nil {
 		return cannotRun("could not build the reconciler", err)
 	}
@@ -206,6 +199,21 @@ func startTenantSrc(
 	go watchTenantSrcLinks(ctx, runner.kick)
 	runner.kick()
 	return nil
+}
+
+// tenantSrcOptions assembles the reconciler's options. The rule holder is part
+// of them: without it no attachment is checked in enforce mode for a rule.
+func tenantSrcOptions(
+	settings tenantsrc.Settings, table tenantsrc.Table, reader advertisementReader, st *ebpfDatapathState,
+	rules tenantsrc.RuleHolder,
+) tenantsrc.Options {
+	return tenantsrc.Options{
+		Settings:  settings,
+		Table:     table,
+		Source:    &tenantAttachmentSource{reader: reader, nodeName: st.nodeName, listLinks: tenantSrcListLinks},
+		Rules:     rules,
+		Publisher: &advertisementPublisher{reader: reader, writer: st.k8sClient, nodeName: st.nodeName},
+	}
 }
 
 // notRunningTenantSrc is the status of a check that is configured but not
@@ -336,8 +344,13 @@ func (p *advertisementPublisher) Publish(ctx context.Context, statuses []tenants
 		if st.Eligible {
 			eligible, reason = crdnames.AnnotationSourceCheckEligibleValue, ""
 		}
+		enforced := ""
+		if st.Enforced {
+			enforced = crdnames.AnnotationSourceCheckEnforcedValue
+		}
 		if adv.Annotations[crdnames.AnnotationSourceCheckEligible] == eligible &&
-			adv.Annotations[crdnames.AnnotationSourceCheckReason] == reason {
+			adv.Annotations[crdnames.AnnotationSourceCheckReason] == reason &&
+			adv.Annotations[crdnames.AnnotationSourceCheckEnforced] == enforced {
 			continue
 		}
 
@@ -350,6 +363,14 @@ func (p *advertisementPublisher) Publish(ctx context.Context, statuses []tenants
 			delete(patched.Annotations, crdnames.AnnotationSourceCheckReason)
 		} else {
 			patched.Annotations[crdnames.AnnotationSourceCheckReason] = reason
+		}
+		// Eligible and enforced are written in one patch, so a reader never sees
+		// an attachment enforced that is not eligible, nor an eligible one with
+		// a stale enforced mark.
+		if enforced == "" {
+			delete(patched.Annotations, crdnames.AnnotationSourceCheckEnforced)
+		} else {
+			patched.Annotations[crdnames.AnnotationSourceCheckEnforced] = enforced
 		}
 		if err := p.writer.Patch(ctx, patched, client.MergeFrom(&adv)); err != nil && !apierrors.IsNotFound(err) {
 			if firstErr == nil {

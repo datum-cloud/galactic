@@ -105,9 +105,9 @@ const ConditionTypeProgrammed string = "Programmed"
 
 // ConditionTypeRulesSynced indicates whether this shard has applied every
 // EgressExitRule that selects it, at least once since it started. It is False
-// before the first full pass and while the shard cannot read the rules or
-// write its tables. It never affects Ready: a shard still syncing rules keeps
-// serving shared egress.
+// before the first full pass and while a pass cannot read the rules or the
+// tables. A rule whose write failed shows that on the rule's own status. It
+// never affects Ready: a shard still syncing rules keeps serving shared egress.
 const ConditionTypeRulesSynced string = "RulesSynced"
 
 // Reasons for the RulesSynced condition.
@@ -120,7 +120,8 @@ const (
 	RulesSyncedReasonSyncing string = "Syncing"
 
 	// RulesSyncedReasonSyncFailed means a pass could not read the rules or
-	// write the shard's tables, and is being retried.
+	// the entries the tables already hold, and is being retried. A failed
+	// write of one rule shows on that rule's status.
 	RulesSyncedReasonSyncFailed string = "SyncFailed"
 )
 

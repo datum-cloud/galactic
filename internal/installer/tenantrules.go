@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
@@ -30,9 +31,15 @@ type ruleAttachmentKey struct{ vpc, attachment string }
 // the rule selects and whether or not a shard has applied it, so the workload
 // is checked before any address is dedicated to it.
 type ruleHolder struct {
-	mu   sync.RWMutex
-	held map[ruleAttachmentKey]struct{}
+	mu     sync.RWMutex
+	held   map[ruleAttachmentKey]struct{}
+	synced atomic.Bool
 }
+
+// Synced reports whether the holder has read the rules at least once. Until it
+// has, the source-block check runs no pass: a pass would write each row without
+// enforce, which the rules, once known, would set back.
+func (h *ruleHolder) Synced() bool { return h.synced.Load() }
 
 func newRuleHolder() *ruleHolder { return &ruleHolder{held: map[ruleAttachmentKey]struct{}{}} }
 
@@ -88,10 +95,35 @@ func heldAttachments(ctx context.Context, r client.Reader) (map[ruleAttachmentKe
 	return out, nil
 }
 
+// follow reads the rules with read after each signal on refresh, until ctx
+// ends. It calls onChange when the held set changes and after the first
+// successful read, which is also when the holder becomes Synced.
+func (h *ruleHolder) follow(ctx context.Context, refresh <-chan struct{},
+	read func() (map[ruleAttachmentKey]struct{}, error), onChange func(),
+) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-refresh:
+		}
+		set, err := read()
+		if err != nil {
+			slog.Warn("Cannot read the exit rules for the tenant source-block check", "err", err)
+			continue
+		}
+		changed := h.replace(set)
+		if first := !h.synced.Swap(true); first || changed {
+			onChange()
+		}
+	}
+}
+
 // newTenantRuleHolder returns the answer to "does this attachment hold a
 // dedicated-egress rule", fed by informers on the rules and the attachments.
 // onChange runs when the set of attachments that hold a rule changes, and once
-// the caches have synced.
+// the first read of the rules is in. The holder reports Synced false until then,
+// and the check holds its passes.
 func newTenantRuleHolder(ctx context.Context, onChange func()) (tenantsrc.RuleHolder, error) {
 	restConfig, err := newRestConfigFn()
 	if err != nil {
@@ -130,21 +162,9 @@ func newTenantRuleHolder(ctx context.Context, onChange func()) (tenantsrc.RuleHo
 			return
 		}
 		poke(nil)
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-refresh:
-			}
-			set, err := heldAttachments(ctx, c)
-			if err != nil {
-				slog.Warn("Cannot read the exit rules for the tenant source-block check", "err", err)
-				continue
-			}
-			if holder.replace(set) {
-				onChange()
-			}
-		}
+		holder.follow(ctx, refresh, func() (map[ruleAttachmentKey]struct{}, error) {
+			return heldAttachments(ctx, c)
+		}, onChange)
 	}()
 	return holder, nil
 }

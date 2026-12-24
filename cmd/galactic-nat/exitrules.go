@@ -84,15 +84,38 @@ type reservedExitTable struct {
 func (t *reservedExitTable) Put(rule exitrule.Rule, drain time.Duration) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if err := t.prepare(); err != nil {
+		return err
+	}
+	return t.ExitTables.Put(natmap.ExitRule{
+		ID: rule.ID, Blocks: rule.Blocks, Prefixes: rule.Prefixes, Suspended: rule.Suspended,
+	}, drain)
+}
+
+// prepare gives the table the addresses a Put must refuse, read now: the node's
+// addresses change, and so does the shard's identity.
+func (t *reservedExitTable) prepare() error {
 	local, err := t.localAddrs()
 	if err != nil {
 		return err
 	}
 	identity, programmed := t.datapath.Programmed()
 	t.Reserved = reservedAddrs(identity, programmed, local)
-	return t.ExitTables.Put(natmap.ExitRule{
-		ID: rule.ID, Blocks: rule.Blocks, Prefixes: rule.Prefixes, Suspended: rule.Suspended,
-	}, drain)
+	return nil
+}
+
+// startExitRulesFn is startExitRules unless a test replaces it.
+var startExitRulesFn = startExitRules
+
+// startExitRulesIfEnabled starts the exit rule control loop on a shard whose
+// datapath is enabled. A shard without one holds no tables to program.
+func startExitRulesIfEnabled(
+	ctx context.Context, mgr ctrl.Manager, cfg *config.NATConfig, datapath controller.EgressDatapath,
+) error {
+	if !cfg.DatapathEnabled {
+		return nil
+	}
+	return startExitRulesFn(ctx, mgr, cfg, datapath)
 }
 
 // reservedAddrs is what an exit prefix must not contain: the shard's own

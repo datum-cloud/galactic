@@ -1,11 +1,20 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/netip"
 	"slices"
 	"testing"
 
+	ctrl "sigs.k8s.io/controller-runtime"
+
+	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/controller"
+	"go.datum.net/galactic/internal/plumbing/ebpf/natmap"
 )
 
 func TestReservedAddrsHoldTheNodeAndTheShardAddresses(t *testing.T) {
@@ -30,5 +39,69 @@ func TestReservedAddrsHoldTheNodeAndTheShardAddresses(t *testing.T) {
 	// The caller's list is not modified.
 	if len(local) != 2 {
 		t.Errorf("local addresses were modified: %v", local)
+	}
+}
+
+func TestPutReservesTheNodeAndShardAddressesBeforeTheTableSeesThem(t *testing.T) {
+	nodeAddr := netip.MustParseAddr("192.0.2.1")
+	shardAddr := netip.MustParseAddr("198.51.100.7")
+	tbl := &reservedExitTable{
+		ExitTables: &natmap.ExitTables{},
+		datapath: fakeShard{programmed: true, identity: controller.EgressShardIdentity{
+			ShardAddressIPv4: shardAddr,
+		}},
+		localAddrs: func() ([]netip.Addr, error) { return []netip.Addr{nodeAddr}, nil },
+	}
+	if err := tbl.prepare(); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []netip.Addr{nodeAddr, shardAddr} {
+		if !slices.Contains(tbl.Reserved, want) {
+			t.Errorf("Reserved = %v, lacks %s", tbl.Reserved, want)
+		}
+	}
+
+	tbl.localAddrs = func() ([]netip.Addr, error) { return nil, errors.New("no netlink") }
+	if err := tbl.prepare(); err == nil {
+		t.Error("a node address read that failed let the write go on")
+	}
+}
+
+func TestExitRulesStartOnlyWithTheDatapath(t *testing.T) {
+	var calls int
+	orig := startExitRulesFn
+	t.Cleanup(func() { startExitRulesFn = orig })
+	startExitRulesFn = func(context.Context, ctrl.Manager, *config.NATConfig, controller.EgressDatapath) error {
+		calls++
+		return errors.New("boom")
+	}
+	ctx := context.Background()
+	if err := startExitRulesIfEnabled(ctx, nil, &config.NATConfig{}, fakeShard{}); err != nil || calls != 0 {
+		t.Fatalf("a disabled datapath started the loop: err=%v calls=%d", err, calls)
+	}
+	if err := startExitRulesIfEnabled(ctx, nil, &config.NATConfig{DatapathEnabled: true}, fakeShard{}); err == nil ||
+		calls != 1 {
+		t.Fatalf("an enabled datapath: err=%v calls=%d, want the start error after one call", err, calls)
+	}
+}
+
+// root.go must reach the loop only through startExitRulesIfEnabled.
+func TestRootStartsTheExitRuleLoop(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "root.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found, direct bool
+	ast.Inspect(file, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok {
+			if id, ok := call.Fun.(*ast.Ident); ok {
+				found = found || id.Name == "startExitRulesIfEnabled"
+				direct = direct || id.Name == "startExitRules"
+			}
+		}
+		return true
+	})
+	if !found || direct {
+		t.Errorf("root.go: startExitRulesIfEnabled called=%v, startExitRules called directly=%v", found, direct)
 	}
 }
