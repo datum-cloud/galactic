@@ -137,7 +137,7 @@ Caveats for the session table:
 | IPv4 limits (NAT64) | `nat64_v4_fragment`, `nat64_v4_options`, `nat64_non_global_dest`                                                                                                                | Unsupported IPv4 fragments or options, or a non-global destination                                                   |
 | Forwarding          | `fib_lookup_failed`, `fib_no_neigh`, `fib_unreachable`, `fib_frag_needed`, `adjust_head_failed`, `no_egress_ifindex`, `redirect_failed`, `hop_limit_exceeded`                   | Route, neighbor or redirect failure after translation                                                                |
 | Rate limit          | `icmp_rate_limited`                                                                                                                                                             | ICMP errors suppressed by the rate limiter                                                                           |
-| Dedicated egress    | `exit_budget`, `exit_table_full`                                                                                                                                                | A dedicated egress session refused because its rule is at its session budget, or the dedicated session table is full |
+| Dedicated egress    | `exit_budget`, `exit_table_full`, `exit_suspended`                                                                                                                              | A dedicated egress session refused (budget or full table), or a flow or packet for a suspended exit address          |
 
 Caveats for the uplink queue counters:
 

@@ -7,6 +7,7 @@ package natmap
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"sort"
 	"sync"
@@ -68,6 +69,10 @@ func (s ExitSettings) Validate() error {
 	return nil
 }
 
+// ExitMaxSuspended is the most suspended prefixes one rule may hold, the
+// EgressExitRule API's own limit.
+const ExitMaxSuspended = 32
+
 // ExitMaxBlocks is the most private blocks one rule may hold.
 const ExitMaxBlocks = 64
 
@@ -119,6 +124,15 @@ type ExitRule struct {
 	// hosts.
 	Prefixes []netip.Prefix
 
+	// Suspended are prefixes of the allow-list that an operator has cut off.
+	// Each lies inside, or is, one of Prefixes. The datapath keeps them as
+	// entries of their own that the longest match finds before the wider live
+	// prefix around them: a flow that selects a suspended address is dropped
+	// and so is a packet addressed to it, while the rest of the allow-list keeps
+	// working. A suspended prefix is cut off at once, never drained, and Put
+	// does not take it for an overlap with its own live prefix.
+	Suspended []netip.Prefix
+
 	// Budget is the rule's session budget. Zero takes the settings' default.
 	Budget uint32
 }
@@ -128,9 +142,10 @@ type ExitCounts struct {
 	// Blocks is the number of private-block entries.
 	Blocks int
 
-	// Live and Draining are the exit-prefix entries by state.
-	Live     int
-	Draining int
+	// Live, Draining and Suspended are the exit-prefix entries by state.
+	Live      int
+	Draining  int
+	Suspended int
 
 	// Sessions is the number of dedicated sessions the rule has open,
 	// Refused the number of new sessions its budget has refused, and
@@ -158,9 +173,12 @@ type ExitTables struct {
 
 	Settings ExitSettings
 
-	// Reserved are the shard's own shared masquerade addresses. A rule whose
-	// exit prefix contains one is refused, since a dedicated tenant must
-	// never receive the shared address. Nil refuses nothing.
+	// Reserved are the shard's own shared masquerade addresses and the node's
+	// own addresses, LocalAddrs among them. A rule whose exit prefix contains
+	// one is refused: a dedicated tenant must never receive the shared address,
+	// and the dispatcher claims every packet for an exit address, so a prefix
+	// over an address of the node would cut off traffic to the node itself.
+	// Nil refuses nothing.
 	Reserved []netip.Addr
 
 	// Grace is how long Remove waits between making a rule inactive and
@@ -296,11 +314,60 @@ type exitAddrEntry struct {
 	value natprog.NatExitAddrValue
 }
 
-func (e exitAddrEntry) draining() bool { return e.value.Flags&natprog.ExitAddrFlagDraining != 0 }
+func (e exitAddrEntry) suspended() bool { return e.value.Flags&natprog.ExitAddrFlagSuspended != 0 }
+
+// draining reports whether the entry drains. A suspended entry never does: it
+// is cut off, not winding down.
+func (e exitAddrEntry) draining() bool {
+	return !e.suspended() && e.value.Flags&natprog.ExitAddrFlagDraining != 0
+}
 
 // expired reports whether the entry is draining and its deadline has passed:
-// the datapath ignores it and its slot is free to take.
-func (e exitAddrEntry) expired(now uint64) bool { return e.draining() && now >= e.value.DeadlineNs }
+// the datapath ignores it and its slot is free to take. A suspended entry has
+// a deadline only while the prefix around it drains, and goes with that prefix;
+// one with no deadline stays until the rule stops listing it.
+func (e exitAddrEntry) expired(now uint64) bool {
+	if e.draining() {
+		return now >= e.value.DeadlineNs
+	}
+	return e.suspended() && e.value.DeadlineNs != 0 && now >= e.value.DeadlineNs
+}
+
+// entryFlags returns the flags the rule writes for each of its prefixes, the
+// live ones and the suspended ones, a suspended prefix taking the place of the
+// live entry it equals. It checks the suspended prefixes.
+func (r ExitRule) entryFlags(live map[netip.Prefix]struct{}) (map[netip.Prefix]uint32, error) {
+	if len(r.Suspended) > ExitMaxSuspended {
+		return nil, fmt.Errorf("%d suspended prefixes exceed the limit of %d", len(r.Suspended), ExitMaxSuspended)
+	}
+	entries := make(map[netip.Prefix]uint32, len(live)+len(r.Suspended))
+	for p := range live {
+		entries[p] = 0
+	}
+	seen := make(map[netip.Prefix]struct{}, len(r.Suspended))
+	for _, s := range r.Suspended {
+		if err := validateExitPrefix(s); err != nil {
+			return nil, fmt.Errorf("suspended: %w", err)
+		}
+		if _, dup := seen[s]; dup {
+			return nil, fmt.Errorf("suspended prefix %s is listed twice", s)
+		}
+		seen[s] = struct{}{}
+		inside := false
+		for bits := 1; bits <= s.Bits() && !inside; bits++ {
+			anc, err := s.Addr().Prefix(bits)
+			if err != nil {
+				continue
+			}
+			_, inside = live[anc]
+		}
+		if !inside {
+			return nil, fmt.Errorf("suspended prefix %s is not inside an exit prefix of the rule", s)
+		}
+		entries[s] = natprog.ExitAddrFlagSuspended
+	}
+	return entries, nil
+}
 
 type exitSnapshot struct {
 	addrs  map[netip.Prefix]exitAddrEntry
@@ -378,6 +445,10 @@ func (t *ExitTables) Put(rule ExitRule, drain time.Duration) error {
 	if err != nil {
 		return fmt.Errorf("natmap: exit rule %d: %w", rule.ID, err)
 	}
+	entries, err := rule.entryFlags(want)
+	if err != nil {
+		return fmt.Errorf("natmap: exit rule %d: %w", rule.ID, err)
+	}
 	if err := t.checkDrain(drain); err != nil {
 		return fmt.Errorf("natmap: exit rule %d: %w", rule.ID, err)
 	}
@@ -420,7 +491,7 @@ func (t *ExitTables) Put(rule ExitRule, drain time.Duration) error {
 	}
 
 	var undo []func() error
-	if err := t.writeRule(rule, budget, blocks, want, snap, &undo); err != nil {
+	if err := t.writeRule(rule, budget, blocks, entries, snap, &undo); err != nil {
 		var errs []error
 		errs = append(errs, err)
 		for i := len(undo) - 1; i >= 0; i-- {
@@ -440,7 +511,13 @@ func (t *ExitTables) Put(rule ExitRule, drain time.Duration) error {
 		if e.value.RuleId != rule.ID {
 			continue
 		}
-		if _, keep := want[p]; keep {
+		if _, keep := entries[p]; keep {
+			continue
+		}
+		// A suspended prefix is cut off, not drained. It stays cut off until
+		// the prefix around it, if that is going, has drained.
+		if e.suspended() {
+			errs = append(errs, t.settleSuspended(p, e, rule.ID, drain, deadline, now, snap, entries))
 			continue
 		}
 		if drain == 0 {
@@ -452,7 +529,113 @@ func (t *ExitTables) Put(rule ExitRule, drain time.Duration) error {
 		}
 		errs = append(errs, t.markDraining(p, rule.ID, deadline))
 	}
+	// An address cut off now holds no session: its packets are dropped, so
+	// none would refresh, and each would keep a place of the rule's budget until
+	// it timed out.
+	cut := newlySuspended(entries, snap)
+	if _, err := t.releaseSessions(rule.ID, cut); err != nil {
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
+}
+
+// settleSuspended decides what a suspended entry the rule no longer lists
+// becomes. Lifting a suspension, with the prefix around it still live, deletes
+// the entry. When the prefix around it is being removed, the entry stays
+// suspended until that prefix's drain ends and goes with it, so removing the
+// prefix does not bring the address back; its deadline is the one the datapath
+// ignores while the entry is not draining, and Reap takes it at the deadline.
+// With no drain the prefix goes at once and the entry with it.
+func (t *ExitTables) settleSuspended(p netip.Prefix, e exitAddrEntry, id uint32, drain time.Duration,
+	newDeadline, now uint64, snap exitSnapshot, entries map[netip.Prefix]uint32) error {
+	if e.expired(now) {
+		return t.deleteAddr(p)
+	}
+	for q, qe := range snap.addrs {
+		if qe.value.RuleId != id || qe.suspended() || q == p || q.Bits() > p.Bits() || !q.Contains(p.Addr()) {
+			continue
+		}
+		if _, kept := entries[q]; kept {
+			continue
+		}
+		deadline := newDeadline
+		switch {
+		case qe.draining():
+			if qe.expired(now) {
+				continue
+			}
+			deadline = min(qe.value.DeadlineNs, newDeadline)
+		case drain == 0:
+			continue
+		}
+		if e.value.DeadlineNs == deadline {
+			return nil
+		}
+		return t.Addr.Put(addrKey(p), natprog.NatExitAddrValue{
+			RuleId: id, Flags: natprog.ExitAddrFlagSuspended, DeadlineNs: deadline})
+	}
+	return t.deleteAddr(p)
+}
+
+// releaseSessions deletes the dedicated sessions, both rows, that rule id holds
+// from an exit address inside one of prefixes, and gives the rule the places of
+// the forward rows removed, never below zero. A session names its exit address
+// through the source of its workload, whose low 32 bits are the address. It
+// does nothing when the table carries no session maps. IPv6 sessions are not
+// released here: the IPv6 path does not exist yet.
+func (t *ExitTables) releaseSessions(id uint32, prefixes []netip.Prefix) (int, error) {
+	if t.Conns == nil || t.Sessions == nil || len(prefixes) == 0 {
+		return 0, nil
+	}
+	var dead []natprog.NatConnKey
+	var fwd []bool
+	it := t.Conns.Iterate()
+	var k natprog.NatConnKey
+	var v natprog.NatExitConnValue
+	for it.Next(&k, &v) {
+		if v.RuleId != id || v.Val.Family != natprog.ExitFamilyV4 {
+			continue
+		}
+		a := netip.AddrFrom4([4]byte(v.Val.BackendAddr[12:16]))
+		for _, p := range prefixes {
+			if p.Addr().Is4() && p.Contains(a) {
+				dead = append(dead, k)
+				fwd = append(fwd, v.Flags&natprog.ExitRowFlagForward != 0)
+				break
+			}
+		}
+	}
+	if err := it.Err(); err != nil {
+		return 0, fmt.Errorf("natmap: nat_exit_conn_table: iterate: %w", err)
+	}
+	var errs []error
+	freed := uint32(0)
+	for i, key := range dead {
+		if err := t.Conns.Delete(key); err != nil {
+			if !errors.Is(err, ebpf.ErrKeyNotExist) {
+				errs = append(errs, fmt.Errorf("natmap: nat_exit_conn_table: delete: %w", err))
+			}
+			continue
+		}
+		if fwd[i] {
+			freed++
+		}
+	}
+	if freed > 0 {
+		var cur uint32
+		if err := t.Sessions.Lookup(id, &cur); err != nil {
+			errs = append(errs, fmt.Errorf("natmap: nat_exit_sessions: lookup %d: %w", id, err))
+		} else {
+			next := uint32(0)
+			if cur > freed {
+				next = cur - freed
+			}
+			if err := t.Sessions.Put(id, next); err != nil {
+				errs = append(errs, fmt.Errorf("natmap: nat_exit_sessions: put %d: %w", id, err))
+			}
+		}
+	}
+	return int(freed), errors.Join(errs...)
 }
 
 // checkBudgetSum refuses a budget for rule id that takes the sum of the active
@@ -506,7 +689,7 @@ func (t *ExitTables) clearExpiredOverlaps(want map[netip.Prefix]struct{}, snap *
 // writeRule writes a rule's configuration, its exit entries and its blocks, in
 // that order, appending to undo a function that restores each thing written.
 func (t *ExitTables) writeRule(rule ExitRule, budget uint32, blocks map[natprog.NatExitBlockKey]ExitBlock,
-	want map[netip.Prefix]struct{}, snap exitSnapshot, undo *[]func() error) error {
+	entries map[netip.Prefix]uint32, snap exitSnapshot, undo *[]func() error) error {
 	var prev natprog.NatExitRule
 	if err := t.Rules.Lookup(rule.ID, &prev); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 		return fmt.Errorf("natmap: nat_exit_rule: read %d: %w", rule.ID, err)
@@ -516,9 +699,9 @@ func (t *ExitTables) writeRule(rule ExitRule, budget uint32, blocks map[natprog.
 	}
 	*undo = append(*undo, func() error { return t.Rules.Put(rule.ID, prev) })
 
-	for p := range want {
+	for p, flags := range entries {
 		old, existed := snap.addrs[p]
-		if err := t.Addr.Put(addrKey(p), natprog.NatExitAddrValue{RuleId: rule.ID}); err != nil {
+		if err := t.Addr.Put(addrKey(p), natprog.NatExitAddrValue{RuleId: rule.ID, Flags: flags}); err != nil {
 			return fmt.Errorf("natmap: nat_exit_addr: put %s: %w", p, err)
 		}
 		*undo = append(*undo, func() error {
@@ -637,10 +820,33 @@ func (t *ExitTables) Drain(id uint32, prefixes []netip.Prefix, drain time.Durati
 	var errs []error
 	for _, p := range prefixes {
 		e := snap.addrs[p]
-		if e.draining() && e.value.DeadlineNs <= deadline {
+		// A suspended prefix stays cut off; draining it would let it serve
+		// replies again.
+		if e.suspended() || (e.draining() && e.value.DeadlineNs <= deadline) {
 			continue
 		}
 		errs = append(errs, t.markDraining(p, id, deadline))
+	}
+	// A suspended address inside a prefix that drains stays suspended until
+	// that prefix's deadline, and goes with it.
+	for sp, se := range snap.addrs {
+		if se.value.RuleId != id || !se.suspended() {
+			continue
+		}
+		for _, p := range prefixes {
+			if p == sp || p.Bits() > sp.Bits() || !p.Contains(sp.Addr()) {
+				continue
+			}
+			d := deadline
+			if cur := se.value.DeadlineNs; cur != 0 && cur < d {
+				d = cur
+			}
+			if d != se.value.DeadlineNs {
+				errs = append(errs, t.Addr.Put(addrKey(sp), natprog.NatExitAddrValue{
+					RuleId: id, Flags: natprog.ExitAddrFlagSuspended, DeadlineNs: d}))
+			}
+			break
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -663,6 +869,18 @@ func (t *ExitTables) RemovePrefixes(id uint32, prefixes []netip.Prefix) error {
 	var errs []error
 	for _, p := range prefixes {
 		errs = append(errs, t.deleteAddr(p))
+	}
+	// The suspended addresses inside a prefix removed at once go with it.
+	for sp, se := range snap.addrs {
+		if se.value.RuleId != id || !se.suspended() {
+			continue
+		}
+		for _, p := range prefixes {
+			if p != sp && p.Bits() <= sp.Bits() && p.Contains(sp.Addr()) {
+				errs = append(errs, t.deleteAddr(sp))
+				break
+			}
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -788,7 +1006,7 @@ func (t *ExitTables) Reap() (int, error) {
 	var errs []error
 	n := 0
 	for p, e := range snap.addrs {
-		if e.value.Flags&natprog.ExitAddrFlagDraining != 0 && now >= e.value.DeadlineNs {
+		if e.expired(now) {
 			if err := t.deleteAddr(p); err != nil {
 				errs = append(errs, err)
 				continue
@@ -889,8 +1107,9 @@ func (t *ExitTables) LookupBlock(encapSrc netip.Addr, tenantArg uint16, src neti
 
 // ExitMatch is what an exit-address lookup found.
 type ExitMatch struct {
-	RuleID   uint32
-	Draining bool
+	RuleID    uint32
+	Draining  bool
+	Suspended bool
 }
 
 // LookupExit returns the rule that owns the exit address addr, and whether
@@ -904,6 +1123,18 @@ func (t *ExitTables) LookupExit(addr netip.Addr) (ExitMatch, bool, error) {
 			return ExitMatch{}, false, nil
 		}
 		return ExitMatch{}, false, fmt.Errorf("natmap: nat_exit_addr: lookup: %w", err)
+	}
+	if v.Flags&natprog.ExitAddrFlagSuspended != 0 {
+		if v.DeadlineNs != 0 {
+			now, err := t.now()
+			if err != nil {
+				return ExitMatch{}, false, err
+			}
+			if now >= v.DeadlineNs {
+				return ExitMatch{}, false, nil
+			}
+		}
+		return ExitMatch{RuleID: v.RuleId, Suspended: true}, true, nil
 	}
 	draining := v.Flags&natprog.ExitAddrFlagDraining != 0
 	if draining {
@@ -929,9 +1160,12 @@ func (t *ExitTables) Counts(id uint32) (ExitCounts, error) {
 		if e.value.RuleId != id {
 			continue
 		}
-		if e.value.Flags&natprog.ExitAddrFlagDraining != 0 {
+		switch {
+		case e.suspended():
+			c.Suspended++
+		case e.draining():
 			c.Draining++
-		} else {
+		default:
 			c.Live++
 		}
 	}
@@ -973,4 +1207,42 @@ func sumPerCPU(table Table, id uint32) (uint64, error) {
 		total += v
 	}
 	return total, nil
+}
+
+// LocalAddrs returns the addresses configured on the node's interfaces, for
+// ExitTables.Reserved: an exit prefix that contains one is refused.
+func LocalAddrs() ([]netip.Addr, error) {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, fmt.Errorf("natmap: list the node's addresses: %w", err)
+	}
+	out := make([]netip.Addr, 0, len(addrs))
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if addr, ok := netip.AddrFromSlice(ip); ok {
+			out = append(out, addr.Unmap())
+		}
+	}
+	return out, nil
+}
+
+// newlySuspended returns the prefixes entries suspends that the snapshot did
+// not already hold as suspended.
+func newlySuspended(entries map[netip.Prefix]uint32, snap exitSnapshot) []netip.Prefix {
+	var cut []netip.Prefix
+	for p, flags := range entries {
+		if flags&natprog.ExitAddrFlagSuspended == 0 {
+			continue
+		}
+		if old, ok := snap.addrs[p]; !ok || !old.suspended() {
+			cut = append(cut, p)
+		}
+	}
+	return cut
 }

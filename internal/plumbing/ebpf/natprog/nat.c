@@ -550,7 +550,10 @@ enum nat_drop_reason {
 	// touches any other rule's sessions or the shared table.
 	DROP_REASON_NAT_EXIT_BUDGET          = 27,
 	DROP_REASON_NAT_EXIT_TABLE_FULL      = 28,
-	DROP_REASON_NAT_COUNT                = 29,
+	// A dedicated egress flow that selects an exit address the operator has
+	// suspended, or a packet addressed to one.
+	DROP_REASON_NAT_EXIT_SUSPENDED       = 29,
+	DROP_REASON_NAT_COUNT                = 30,
 };
 
 // Source filter modes, stored in src_filter_config.mode. The array's zero
@@ -1025,8 +1028,12 @@ static NAT_ALWAYS_INLINE void count_local(__u32 stat)
 // nat_exit_rule.flags.
 #define NAT_EXIT_RULE_ACTIVE 0x1
 
-// nat_exit_addr value flags.
+// nat_exit_addr value flags. A suspended entry is a prefix of the rule's own
+// allow-list that an operator has cut off: the longest match decides, so the
+// entry shadows the wider prefix around it. A flow that selects a suspended
+// address is dropped, and so is a packet addressed to one.
 #define NAT_EXIT_ADDR_DRAINING 0x1
+#define NAT_EXIT_ADDR_SUSPENDED 0x2
 
 // nat_exit_conn_table row flags.
 #define NAT_EXIT_ROW_FWD 0x1
@@ -1104,7 +1111,12 @@ enum nat_exit_stat {
 	NAT_EXIT_STAT_REFUSED_NO_RULE = 8,
 	NAT_EXIT_STAT_RELEASED = 9,
 	NAT_EXIT_STAT_EXPIRED = 10,
-	NAT_EXIT_STAT_COUNT = 11,
+	// A packet of a workload that holds a rule, which left from the shared
+	// address because the address its source selects is not in the rule's
+	// allow-list, or the rule is not in effect. Counted per packet.
+	NAT_EXIT_STAT_FALLBACK = 11,
+	NAT_EXIT_STAT_SUSPENDED = 12,
+	NAT_EXIT_STAT_COUNT = 13,
 	NAT_EXIT_STAT_SLOTS = 16,
 };
 
@@ -1228,6 +1240,60 @@ static NAT_ALWAYS_INLINE struct exit_addr_value *exit_addr_lookup(__u8 family, c
 	}
 	count_exit(NAT_EXIT_STAT_ADDR_HIT);
 	return found;
+}
+
+// exit_addr_find returns the entry of the IPv4 address addr4 whatever its flags,
+// with no counters and no clock: a draining entry past its deadline is still
+// returned, for the caller to judge.
+static NAT_ALWAYS_INLINE struct exit_addr_value *exit_addr_find(const __u8 *addr4)
+{
+	struct exit_addr_key key = {};
+	key.family = NAT_FAMILY_V4;
+	key.prefixlen = 8 + 32;
+	__builtin_memcpy(key.addr, addr4, 4);
+	return bpf_map_lookup_elem(&nat_exit_addr, &key);
+}
+
+// exit_addr_has_deadline reports whether the entry ends at deadline_ns: a
+// draining one always does, and a suspended one does when the prefix around it
+// is draining, so that removing the prefix does not bring the address back; its
+// deadline is zero while it has none.
+static NAT_ALWAYS_INLINE int exit_addr_has_deadline(const struct exit_addr_value *addr)
+{
+	return (addr->flags & NAT_EXIT_ADDR_DRAINING) ||
+	       ((addr->flags & NAT_EXIT_ADDR_SUSPENDED) && addr->deadline_ns != 0);
+}
+
+// exit_addr_expired is the one rule for an entry with a deadline: at it, the
+// entry is absent. now is the monotonic clock.
+static NAT_ALWAYS_INLINE int exit_addr_expired(const struct exit_addr_value *addr, __u64 now)
+{
+	return exit_addr_has_deadline(addr) && now >= addr->deadline_ns;
+}
+
+// exit_addr_peek is exit_addr_lookup for an IPv4 address without the counters.
+// It returns the entry whatever its other flags, and nothing for an expired
+// draining one.
+static NAT_ALWAYS_INLINE struct exit_addr_value *exit_addr_peek(const __u8 *addr4, __u64 now)
+{
+	struct exit_addr_value *found = exit_addr_find(addr4);
+	if (!found || exit_addr_expired(found, now))
+		return 0;
+	return found;
+}
+
+// exit_addr_claims is the dispatcher's question, which it asks of every IPv4
+// packet the uplink carries that is not for the shared address: does an exit
+// address claim it. The clock is read only for a draining entry, the one case
+// that needs it, so a shard with no dedicated egress pays one failed lookup.
+static NAT_ALWAYS_INLINE int exit_addr_claims(const __u8 *addr4)
+{
+	struct exit_addr_value *found = exit_addr_find(addr4);
+	if (!found)
+		return 0;
+	if (exit_addr_has_deadline(found))
+		return !exit_addr_expired(found, bpf_ktime_get_ns());
+	return 1;
 }
 
 // exit_session_uncount gives back one session of rule_id's budget.
@@ -2618,6 +2684,299 @@ static NAT_ALWAYS_INLINE struct session_scratch *session_scratch_get(void)
 }
 
 // ---------------------------------------------------------------------
+// Dedicated egress: the IPv4 exit path.
+// ---------------------------------------------------------------------
+//
+// A tenant's NAT64 flow leaves from a dedicated address when the workload
+// holds a rule and its source selects one. The workload does nothing but send
+// from the address: the low 32 bits of its private source are the IPv4 exit
+// address, and the rule's allow-list, the entries of nat_exit_addr that name
+// the rule, says which of them it may use.
+//
+// exit_select decides, once per new or continuing flow, from the tenant, the
+// source and nothing the packet says about itself:
+//
+//   shared     no rule, a rule not in effect, or an address outside the
+//              allow-list or draining out of it: the flow leaves from the
+//              shard's shared address exactly as before, unless it is already
+//              open, in which case it keeps its dedicated address. A workload
+//              that holds a rule and falls back is counted for each packet, so
+//              an operator can see a workload that is not using its addresses.
+//   dedicated  the flow leaves from the selected address, with its session in
+//              nat_exit_conn_table.
+//   drop       the selected address is suspended.
+//
+// Two workloads that choose the same private block never share a rule, because
+// the block is looked up under the tenant. A rule never selects an address that
+// another rule holds, because the address's own rule must be the block's rule.
+//
+// A reply is claimed by its destination: the dispatcher hands the return legs
+// every packet addressed to an exit address, live or draining. A draining
+// address keeps translating the replies of sessions that are open and takes no
+// new flow. A suspended address translates nothing.
+//
+// A dedicated session is two rows of nat_exit_conn_table, written by
+// exit_session_admit, which counts it against its rule's budget. Both rows
+// carry the same expiry and a packet in either direction moves it, so the
+// control plane's sweep, which removes a row on its own expiry, never takes
+// half of a live session. The forward leg builds each row in nat_exit_scratch,
+// not on the stack, which its NAT64 translation has no room left in.
+
+struct exit_scratch {
+	struct exit_conn_value ev;
+	__be32 addr4;
+	__u32 rule_id;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct exit_scratch);
+} nat_exit_scratch SEC(".maps");
+
+#define NAT_EXIT_SELECT_SHARED 0
+#define NAT_EXIT_SELECT_DEDICATED 1
+#define NAT_EXIT_SELECT_DROP 2
+
+static NAT_ALWAYS_INLINE struct exit_scratch *exit_scratch_get(void)
+{
+	__u32 zero = 0;
+	return bpf_map_lookup_elem(&nat_exit_scratch, &zero);
+}
+
+// exit_open_flow reports whether the flow ss->fwd names has a live dedicated
+// session of rule_id, both rows present and unexpired. It leaves the session's
+// port in ss->rev.dport.
+static NAT_ALWAYS_INLINE int exit_open_flow(struct session_scratch *ss, __u32 rule_id, const __u8 *addr4)
+{
+	__u64 now = bpf_ktime_get_ns();
+	// The reverse key names the exit address the session left from.
+	__be32 exit4;
+	__builtin_memcpy(&exit4, addr4, 4);
+	v4_mapped(ss->rev.daddr, exit4);
+	struct exit_conn_value *fwd = bpf_map_lookup_elem(&nat_exit_conn_table, &ss->fwd);
+	if (!fwd || !(fwd->flags & NAT_EXIT_ROW_FWD) || now >= fwd->expires_ns || fwd->rule_id != rule_id)
+		return 0;
+	ss->rev.dport = fwd->val.shard_port;
+	struct exit_conn_value *rev = bpf_map_lookup_elem(&nat_exit_conn_table, &ss->rev);
+	return rev && now < rev->expires_ns && owns_session(&rev->val, &ss->fwd);
+}
+
+// shared_flow_open reports whether the flow ss->fwd names has a live session in
+// the shared table, from the shard's shared address shared4. It leaves the
+// shared reverse key's destination in ss->rev; the caller sets it again.
+static NAT_ALWAYS_INLINE int shared_flow_open(struct session_scratch *ss, __be32 shared4)
+{
+	struct conn_value *fv = bpf_map_lookup_elem(&nat_conn_table, &ss->fwd);
+	if (!fv)
+		return 0;
+	v4_mapped(ss->rev.daddr, shared4);
+	ss->rev.dport = fv->shard_port;
+	struct conn_value *rv = bpf_map_lookup_elem(&nat_conn_table, &ss->rev);
+	return rv && owns_session(rv, &ss->fwd) && !session_expired(rv, now_sec());
+}
+
+// exit_select decides the source address of the NAT64 flow that tenant
+// (encap_src, tenant_arg) sends from the private address src6; ss->fwd names
+// the flow. For a dedicated flow it leaves the address and the rule in xs.
+//
+// A rule that is not in effect, and an address that is draining, take no new
+// flow, but a flow that is already open keeps its address: its replies are still
+// claimed there, so sending from the shared address would break it.
+static NAT_ALWAYS_INLINE int exit_select(struct session_scratch *ss, struct exit_scratch *xs,
+					  const __u8 *encap_src, __u16 tenant_arg, const __u8 *src6,
+					  __be32 shared4)
+{
+	struct exit_block_value *block = exit_block_lookup(encap_src, tenant_arg, src6);
+	if (!block)
+		return NAT_EXIT_SELECT_SHARED;
+	__u32 rule_id = block->rule_id;
+	if (rule_id >= NAT_EXIT_MAX_RULES)
+		return NAT_EXIT_SELECT_SHARED;
+
+	struct exit_rule *rule = bpf_map_lookup_elem(&nat_exit_rule, &rule_id);
+	if (!rule) {
+		count_exit(NAT_EXIT_STAT_FALLBACK);
+		return NAT_EXIT_SELECT_SHARED;
+	}
+	int open_only = !(rule->flags & NAT_EXIT_RULE_ACTIVE) || rule->budget == 0;
+
+	struct exit_addr_value *addr = exit_addr_find(src6 + 12);
+	if (!addr || addr->rule_id != rule_id) {
+		count_exit(NAT_EXIT_STAT_FALLBACK);
+		return NAT_EXIT_SELECT_SHARED;
+	}
+	// Past its deadline an entry is absent.
+	if (exit_addr_has_deadline(addr) && exit_addr_expired(addr, bpf_ktime_get_ns())) {
+		count_exit(NAT_EXIT_STAT_FALLBACK);
+		return NAT_EXIT_SELECT_SHARED;
+	}
+	if (addr->flags & NAT_EXIT_ADDR_DRAINING)
+		open_only = 1;
+	if (addr->flags & NAT_EXIT_ADDR_SUSPENDED) {
+		count_exit(NAT_EXIT_STAT_SUSPENDED);
+		count_drop(DROP_REASON_NAT_EXIT_SUSPENDED);
+		return NAT_EXIT_SELECT_DROP;
+	}
+	if (open_only && !exit_open_flow(ss, rule_id, src6 + 12)) {
+		count_exit(NAT_EXIT_STAT_FALLBACK);
+		return NAT_EXIT_SELECT_SHARED;
+	}
+	// A flow that was already open on the shared address when the rule or the
+	// prefix arrived stays there: its replies come back to the shared address,
+	// so moving it would break the connection. Only a flow with no dedicated
+	// session pays this lookup, and a flow that has one pays a single lookup.
+	if (!open_only && !bpf_map_lookup_elem(&nat_exit_conn_table, &ss->fwd) && shared_flow_open(ss, shared4)) {
+		count_exit(NAT_EXIT_STAT_FALLBACK);
+		return NAT_EXIT_SELECT_SHARED;
+	}
+
+	count_exit(NAT_EXIT_STAT_ADDR_HIT);
+	__builtin_memcpy(&xs->addr4, src6 + 12, 4);
+	xs->rule_id = rule_id;
+	return NAT_EXIT_SELECT_DEDICATED;
+}
+
+// exit_touch refreshes the session whose reverse row is rev for a packet that
+// moved it, and moves a TCP session between transitory and established as
+// touch_session does. The expiry of both rows moves with it, so they die
+// together. A packet inside the second of the last one writes nothing.
+static NAT_ALWAYS_INLINE void exit_touch(struct exit_conn_value *rev, __u8 tcp_flags, const int inbound, __u64 now)
+{
+	__u32 seen = rev->val.last_seen;
+	__u8 state = rev->val.state;
+	touch_session(&rev->val, (__u32) (now / 1000000000ULL), tcp_flags, inbound);
+	if (rev->val.last_seen == seen && rev->val.state == state)
+		return;
+	rev->expires_ns = now + (__u64) session_timeout(&rev->val) * 1000000000ULL;
+
+	struct session_scratch *ss = session_scratch_get();
+	if (!ss)
+		return;
+	struct conn_key *fwd = &ss->victim;
+	__builtin_memset(fwd, 0, sizeof(*fwd));
+	fwd->family = rev->val.family;
+	fwd->proto = rev->val.proto;
+	fwd->tenant_arg = rev->val.tenant_arg;
+	__builtin_memcpy(fwd->saddr, rev->val.backend_addr, 16);
+	fwd->sport = rev->val.backend_port;
+	__builtin_memcpy(fwd->daddr, rev->val.dest_addr, 16);
+	fwd->dport = rev->val.dest_port;
+	__builtin_memcpy(fwd->encap_src, rev->val.backend_usid, 16);
+	struct exit_conn_value *row = bpf_map_lookup_elem(&nat_exit_conn_table, fwd);
+	if (row && (row->flags & NAT_EXIT_ROW_FWD)) {
+		row->val.last_seen = rev->val.last_seen;
+		row->val.state = rev->val.state;
+		row->expires_ns = rev->expires_ns;
+	}
+}
+
+// exit_session_port returns the masquerade port a dedicated flow leaves with,
+// opening its session when it has none, or 0 when the flow is refused. A refusal
+// is counted before it returns: the rule's budget, a full dedicated table, or no
+// port free for this destination. ss arrives as it does to session_port, with
+// fwd filled in and rev with every field but dport.
+//
+// The probe is claim_masquerade_port's, over the dedicated table. The reverse key
+// names the destination and the exit address, so the ports one destination
+// holds are the ports of that exit address toward it alone: a destination whose
+// candidates are all held refuses its own new flows and nobody else's.
+static NAT_ALWAYS_INLINE __be16 exit_session_port(struct session_scratch *ss, struct exit_scratch *xs,
+						   __u32 hash_base, __u8 tcp_flags)
+{
+	__u64 now = bpf_ktime_get_ns();
+	struct conn_key *fwd = &ss->fwd;
+	struct conn_key *rev = &ss->rev;
+
+	struct exit_conn_value *existing = bpf_map_lookup_elem(&nat_exit_conn_table, fwd);
+	if (existing) {
+		rev->dport = existing->val.shard_port;
+		struct exit_conn_value *rv = bpf_map_lookup_elem(&nat_exit_conn_table, rev);
+		int mine = rv && owns_session(&rv->val, fwd);
+		if (mine && now < rv->expires_ns && now < existing->expires_ns) {
+			exit_touch(rv, tcp_flags, 0, now);
+			return rev->dport;
+		}
+		// A session whose other row is gone, or that has expired, is replaced
+		// by a fresh claim, and gives its place back first.
+		if (mine)
+			exit_row_release(rev, rv);
+		exit_row_release(fwd, existing);
+	}
+
+	struct exit_conn_value *ev = &xs->ev;
+	__builtin_memset(ev, 0, sizeof(*ev));
+	struct conn_value *cv = &ev->val;
+	__builtin_memcpy(cv->backend_addr, fwd->saddr, 16);
+	cv->backend_port = fwd->sport;
+	__builtin_memcpy(cv->dest_addr, fwd->daddr, 16);
+	cv->dest_port = fwd->dport;
+	__builtin_memcpy(cv->backend_usid, fwd->encap_src, 16);
+	cv->proto = fwd->proto;
+	cv->family = fwd->family;
+	cv->tenant_arg = fwd->tenant_arg;
+	cv->last_seen = (__u32) (now / 1000000000ULL);
+	if (tcp_flags & (NAT_TCP_FIN | NAT_TCP_RST))
+		cv->state = NAT_SESS_TCP_CLOSING;
+	ev->expires_ns = now + (__u64) session_timeout(cv) * 1000000000ULL;
+
+	#pragma clang loop unroll(disable)
+	for (int i = 0; i < NAT_PAT_PROBE_LIMIT; i++) {
+		__u16 candidate = NAT_PAT_PORT_BASE + ((hash_base + (__u32) i) % NAT_PAT_PORT_RANGE);
+		__be16 port = __builtin_bswap16(candidate);
+
+		rev->dport = port;
+		cv->shard_port = port;
+		int result = exit_session_admit(xs->rule_id, fwd, rev, ev, now);
+		if (result == NAT_EXIT_ADMIT_OK) {
+			count_claim(rev, i + 1);
+			return port;
+		}
+		if (result == NAT_EXIT_ADMIT_NO_RULE) {
+			count_drop(DROP_REASON_NAT64_SHARD_UNAVAILABLE);
+			return 0;
+		}
+		if (result != NAT_EXIT_ADMIT_EXISTS)
+			return 0; // budget or table full, counted by the admission
+	}
+	count_drop(DROP_REASON_NAT64_PAT_EXHAUSTED);
+	return 0;
+}
+
+// exit_return_lookup finds the live dedicated session a reply or an error names
+// by its reverse key, whose destination is an exit address. It returns 0 and the
+// row in *out, -1 when nothing there translates it, or -2 when the address is
+// suspended, in which case the drop is counted here. refresh is set for traffic
+// on the session and clear for an error about it.
+static NAT_ALWAYS_INLINE int exit_return_lookup(const struct conn_key *rev_key, __u8 tcp_flags, const int refresh,
+						 struct exit_conn_value **out)
+{
+	__u64 now = bpf_ktime_get_ns();
+	struct exit_addr_value *addr = exit_addr_peek(rev_key->daddr + 12, now);
+	if (!addr) {
+		count_exit(NAT_EXIT_STAT_ADDR_MISS);
+		return -1;
+	}
+	if (addr->flags & NAT_EXIT_ADDR_SUSPENDED) {
+		count_exit(NAT_EXIT_STAT_SUSPENDED);
+		count_drop(DROP_REASON_NAT_EXIT_SUSPENDED);
+		return -2;
+	}
+	count_exit((addr->flags & NAT_EXIT_ADDR_DRAINING) ? NAT_EXIT_STAT_ADDR_DRAINING_HIT : NAT_EXIT_STAT_ADDR_HIT);
+
+	struct exit_conn_value *row = exit_session_lookup(rev_key, now);
+	// A forward row never answers a reply, and a session belongs to the rule
+	// that holds the address it left from.
+	if (!row || (row->flags & NAT_EXIT_ROW_FWD) || row->rule_id != addr->rule_id)
+		return -1;
+	if (refresh)
+		exit_touch(row, tcp_flags, 1, now);
+	*out = row;
+	return 0;
+}
+
+// ---------------------------------------------------------------------
 // NAT66: IPv6 tenant -> IPv6 internet.
 // ---------------------------------------------------------------------
 
@@ -2918,7 +3277,9 @@ static NAT_ALWAYS_INLINE int send_frag_needed4(struct xdp_md *ctx, struct shard_
 
 	// The sender is the quoted packet's source.
 	__be32 peer = quote[3];
-	__be32 self = cfg->shard_pub_addr4;
+	// The address the reply was sent to: the shared one, or the dedicated exit
+	// address the flow left from.
+	__be32 self = quote[4];
 
 	int cur = (int) ((long) ctx->data_end - (long) ctx->data);
 	int want = (int) (sizeof(struct nat_ethhdr) + NAT_IP4HDR_LEN + sizeof(msg));
@@ -3400,13 +3761,35 @@ static NAT_ALWAYS_INLINE int nat64_forward_leg(struct xdp_md *ctx, const int icm
 	rev_key->proto = proto4;
 	v4_mapped(rev_key->saddr, dst4);
 	rev_key->sport = dport;
-	v4_mapped(rev_key->daddr, cfg->shard_pub_addr4);
+
+	// The address the flow leaves from: the shard's shared one, or the dedicated
+	// address the workload's source selects (see exit_select). Everything below
+	// that names the translated source uses src4.
+	__be32 src4 = cfg->shard_pub_addr4;
+	struct exit_scratch *xs = exit_scratch_get();
+	if (xs) {
+		int sel = exit_select(ss, xs, tenant_usid, (__u16) tenant_arg, src6, src4);
+		if (sel == NAT_EXIT_SELECT_DROP)
+			return XDP_DROP;
+		if (sel == NAT_EXIT_SELECT_DEDICATED)
+			src4 = xs->addr4;
+		else
+			xs = 0;
+	}
+	v4_mapped(rev_key->daddr, src4);
 
 	__u32 base = fnv1a_flow(src6, sport) ^ (__u32) dport ^ tenant_arg;
-	__be16 shard_port = session_port(ss, base, l4v.tcp_flags);
-	if (shard_port == 0) {
-		count_drop(DROP_REASON_NAT64_PAT_EXHAUSTED);
-		return XDP_DROP;
+	__be16 shard_port;
+	if (xs) {
+		shard_port = exit_session_port(ss, xs, base, l4v.tcp_flags);
+		if (shard_port == 0)
+			return XDP_DROP; // counted by the dedicated session pool
+	} else {
+		shard_port = session_port(ss, base, l4v.tcp_flags);
+		if (shard_port == 0) {
+			count_drop(DROP_REASON_NAT64_PAT_EXHAUSTED);
+			return XDP_DROP;
+		}
 	}
 
 	// Shrink the front by the 20 bytes an IPv4 header saves over an IPv6 one.
@@ -3445,7 +3828,7 @@ static NAT_ALWAYS_INLINE int nat64_forward_leg(struct xdp_md *ctx, const int icm
 	ip4->ttl = hop_limit;
 	ip4->protocol = proto4;
 	ip4->check = 0;
-	ip4->saddr = cfg->shard_pub_addr4;
+	ip4->saddr = src4;
 	ip4->daddr = dst4;
 	ip4->check = ipv4_header_csum(ip4);
 
@@ -3474,7 +3857,7 @@ static NAT_ALWAYS_INLINE int nat64_forward_leg(struct xdp_md *ctx, const int icm
 		__be32 old_words[9];
 		__be32 new_words[9];
 		xlat_words6(old_words, src6, dst6, sport);
-		xlat_words4(new_words, cfg->shard_pub_addr4, dst4, shard_port);
+		xlat_words4(new_words, src4, dst4, shard_port);
 		fix_l4_checksum_xlat(out_l4v.check_ptr, old_words, new_words);
 	}
 	udp_zero_checksum_fixup(proto, out_l4v.check_ptr);
@@ -3482,7 +3865,7 @@ static NAT_ALWAYS_INLINE int nat64_forward_leg(struct xdp_md *ctx, const int icm
 	*out_l4v.sport_ptr = shard_port;
 
 	__u32 egress_ifindex = 0;
-	long fib_rc = resolve_fib_and_write_eth4(ctx, ctx->ingress_ifindex, cfg->shard_pub_addr4, dst4,
+	long fib_rc = resolve_fib_and_write_eth4(ctx, ctx->ingress_ifindex, src4, dst4,
 						  (__u16) (NAT_IP4HDR_LEN + __builtin_bswap16(payload_len)),
 						  new_eth, &egress_ifindex);
 	if (fib_rc != BPF_FIB_LKUP_RET_SUCCESS) {
@@ -3551,17 +3934,28 @@ static NAT_ALWAYS_INLINE int nat64_return_leg(struct xdp_md *ctx, struct shard_c
 	v4_mapped(rev_key.daddr, ip4->daddr);
 	rev_key.dport = l4v->dport;
 
-	// An expired session translates nothing; see nat66_return_leg.
-	__u32 now = now_sec();
-	struct conn_value *found = bpf_map_lookup_elem(&nat_conn_table, &rev_key);
-	if (!found || session_expired(found, now)) {
-		count_drop(no_conn);
-		return XDP_DROP;
-	}
-	touch_session(found, now, l4v->tcp_flags, 1);
-
 	struct conn_value cv;
-	__builtin_memcpy(&cv, found, sizeof(cv));
+	if (ip4->daddr == cfg->shard_pub_addr4) {
+		// An expired session translates nothing; see nat66_return_leg.
+		__u32 now = now_sec();
+		struct conn_value *found = bpf_map_lookup_elem(&nat_conn_table, &rev_key);
+		if (!found || session_expired(found, now)) {
+			count_drop(no_conn);
+			return XDP_DROP;
+		}
+		touch_session(found, now, l4v->tcp_flags, 1);
+		__builtin_memcpy(&cv, found, sizeof(cv));
+	} else {
+		// Addressed to a dedicated exit address, which the dispatcher claimed.
+		struct exit_conn_value *row;
+		int found = exit_return_lookup(&rev_key, l4v->tcp_flags, 1, &row);
+		if (found != 0) {
+			if (found == -1)
+				count_drop(no_conn);
+			return XDP_DROP;
+		}
+		__builtin_memcpy(&cv, &row->val, sizeof(cv));
+	}
 
 	// The packet as the sender sent it, in case it has to be told it was too
 	// big; see send_frag_needed4. Every caller has proven at least 8 transport
@@ -3931,10 +4325,29 @@ int nat64_icmp_error(struct xdp_md *ctx)
 	rev_key.dport = q.masq;
 
 	// Expired or not refreshed, as in nat66_icmp_error.
-	struct conn_value *cv = bpf_map_lookup_elem(&nat_conn_table, &rev_key);
-	if (!cv || session_expired(cv, now_sec())) {
-		count_drop(DROP_REASON_NAT64_ICMP_NO_CONN);
-		return XDP_DROP;
+	struct conn_value *cv;
+	if (ip4->daddr == cfg->shard_pub_addr4) {
+		cv = bpf_map_lookup_elem(&nat_conn_table, &rev_key);
+		if (!cv || session_expired(cv, now_sec())) {
+			count_drop(DROP_REASON_NAT64_ICMP_NO_CONN);
+			return XDP_DROP;
+		}
+	} else {
+		// An error to a dedicated exit address, about a flow that left from that
+		// same address: one quoting another address is about no packet sent to
+		// this one.
+		struct exit_conn_value *row;
+		if (quoted->saddr != ip4->daddr) {
+			count_drop(DROP_REASON_NAT64_ICMP_NO_CONN);
+			return XDP_DROP;
+		}
+		int found = exit_return_lookup(&rev_key, 0, 0, &row);
+		if (found != 0) {
+			if (found == -1)
+				count_drop(DROP_REASON_NAT64_ICMP_NO_CONN);
+			return XDP_DROP;
+		}
+		cv = &row->val;
 	}
 	// The reporting router's address is synthesized into the prefix the
 	// tenant's flow used, which RFC 6052 section 3.1 forbids for a non-global
@@ -4144,8 +4557,15 @@ int nat64_icmp_return(struct xdp_md *ctx)
 		}
 		return nat64_return_leg(ctx, cfg, ip4, &l4v, DROP_REASON_NAT64_ICMP_NO_CONN, 1);
 	}
-	if (type == NAT_ICMP_ECHO_REQUEST)
+	if (type == NAT_ICMP_ECHO_REQUEST) {
+		// Dedicated exit addresses carry outbound flows and their replies only,
+		// so a ping to one is never answered.
+		if (ip4->daddr != cfg->shard_pub_addr4) {
+			count_drop(DROP_REASON_NAT_ICMP_UNSOLICITED);
+			return XDP_DROP;
+		}
 		return echo_respond4(ctx, cfg, eth, ip4, icmp);
+	}
 
 	count_drop(DROP_REASON_NAT_ICMP_UNTRANSLATABLE);
 	return XDP_DROP;
@@ -4740,7 +5160,10 @@ int nat_ingress(struct xdp_md *ctx)
 		struct nat_iphdr *ip4 = (void *) (eth + 1);
 		if ((void *) (ip4 + 1) > data_end)
 			return XDP_PASS;
-		if (cfg->shard_pub_addr4 != 0 && ip4->daddr == cfg->shard_pub_addr4) {
+		// The shard's shared address, or a dedicated exit address, live or
+		// draining, which the return legs tell apart by the destination.
+		if (cfg->shard_pub_addr4 != 0 &&
+		    (ip4->daddr == cfg->shard_pub_addr4 || exit_addr_claims((const __u8 *) &ip4->daddr))) {
 			__u32 slot = NAT_PROG_NAT64_RETURN;
 			if (ip4->protocol == NAT_IPPROTO_ICMP) {
 				// A short header goes to the Echo leaf, which counts it.

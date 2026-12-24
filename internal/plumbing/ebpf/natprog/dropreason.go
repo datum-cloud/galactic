@@ -43,7 +43,8 @@ const (
 	DropReasonNat64NonGlobalDest    uint32 = 26
 	DropReasonNatExitBudget         uint32 = 27
 	DropReasonNatExitTableFull      uint32 = 28
-	DropReasonNatCount              uint32 = 29
+	DropReasonNatExitSuspended      uint32 = 29
+	DropReasonNatCount              uint32 = 30
 )
 
 // DropReasonNames maps each DropReason* index to a short, stable,
@@ -78,4 +79,5 @@ var DropReasonNames = map[uint32]string{
 	DropReasonNat64NonGlobalDest:    "nat64_non_global_dest",
 	DropReasonNatExitBudget:         "exit_budget",
 	DropReasonNatExitTableFull:      "exit_table_full",
+	DropReasonNatExitSuspended:      "exit_suspended",
 }
