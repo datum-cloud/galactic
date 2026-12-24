@@ -14,6 +14,9 @@ import (
 	"go.datum.net/galactic/internal/tenantsrc"
 )
 
+// seededVPC is a VPC whose rule has gone.
+const seededVPC = "orphaned-vpc"
+
 // staticSource lists a fixed set of attachments.
 type staticSource []tenantsrc.Attachment
 
@@ -96,19 +99,19 @@ func TestSeedHoldSkipsNamedVPCsAndRunningHolds(t *testing.T) {
 	h := newRuleHolder()
 	h.now = func() time.Time { return now }
 	h.replace(map[ruleAttachmentKey]struct{}{{vpc: "named"}: {}})
-	h.SeedHold([]string{"named", "lapsed"})
+	h.SeedHold([]string{"named", seededVPC})
 	if _, ok := h.releasing["named"]; ok {
 		t.Error("a VPC a rule names was given a hold")
 	}
-	first := h.releasing["lapsed"]
+	first := h.releasing[seededVPC]
 	now = now.Add(time.Minute)
-	h.SeedHold([]string{"lapsed"})
-	if h.releasing["lapsed"] != first {
+	h.SeedHold([]string{seededVPC})
+	if h.releasing[seededVPC] != first {
 		t.Error("a running hold was restarted")
 	}
 	// A seeded hold ends when a rule comes to name the VPC.
-	h.replace(map[ruleAttachmentKey]struct{}{{vpc: "lapsed"}: {}})
-	if _, ok := h.releasing["lapsed"]; ok {
+	h.replace(map[ruleAttachmentKey]struct{}{{vpc: seededVPC}: {}})
+	if _, ok := h.releasing[seededVPC]; ok {
 		t.Error("the hold stayed after a rule named the VPC")
 	}
 }
