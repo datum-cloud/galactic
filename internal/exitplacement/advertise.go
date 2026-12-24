@@ -101,7 +101,10 @@ func (a *Advisor) Advise(reqs []Request, all []Shard) ([]Advice, time.Time) {
 	var recheck time.Time
 	out := make([]Advice, len(reqs))
 	for n, req := range reqs {
-		ranked := order(req.Workload, req.Candidates)
+		ranked, settledAt := order(req.Workload, req.Candidates, now, a.drainLimit)
+		if !settledAt.IsZero() && (recheck.IsZero() || settledAt.Before(recheck)) {
+			recheck = settledAt
+		}
 		first := -1
 		for i, s := range ranked {
 			if !s.Draining {

@@ -96,6 +96,13 @@ type Shard struct {
 	// reader's own limit applies. Reading it from the shard keeps a node and the
 	// advertisement on one value without a second setting that has to match.
 	DrainHold time.Duration
+	// CandidateSince is when the shard last became a candidate, as its status
+	// publishes it: the later of the Programmed and Ready condition transition
+	// times. A shard that became one less than its hold ago is ordered after
+	// every settled candidate, so the workloads that moved off it while it was
+	// down return only after the hold. Zero when the status has none, and the
+	// shard counts as settled.
+	CandidateSince time.Time
 	// Standby marks a NAT64 standby shard (spec.nat64Standby) on a node that
 	// routes NAT64. It is ordered after every shard that is not a standby and
 	// is used only when none of those is usable, as ordinary placement does.
@@ -108,6 +115,15 @@ func (s Shard) holdOr(fallback time.Duration) time.Duration {
 		return s.DrainHold
 	}
 	return fallback
+}
+
+// recoveryEnd is the instant a shard that became a candidate at CandidateSince
+// is settled again, or the zero time when it has no such instant.
+func (s Shard) recoveryEnd(fallback time.Duration) time.Time {
+	if s.CandidateSince.IsZero() {
+		return time.Time{}
+	}
+	return s.CandidateSince.Add(s.holdOr(fallback))
 }
 
 // Attachment is a workload's attachment as this node resolves it.
@@ -438,17 +454,45 @@ func (p *Placer) usable(s Shard, tableID uint32) bool {
 // not NAT64 standbys by rendezvous rank, then the standbys by rendezvous rank.
 // Ordinary placement uses a standby only when no other shard can serve, and
 // the advertisement of the workload's prefixes orders the same way.
-func order(w Workload, shards []Shard) []Shard {
+//
+// Within each of those two groups a shard that became a candidate less than its
+// hold ago (Shard.CandidateSince) comes after every settled one, and those
+// recovering are ordered by recovery time, earliest first, then by rank.
+// It is still a candidate, so it takes the workload when the settled ones are
+// lost, but a workload that moved off it while it was down does not return
+// until the hold has run out. The hold is a function of the published status
+// and the clock alone, so a node and the advertisement that call this agree.
+// The second result is the earliest instant a shard becomes settled, zero when
+// no shard is recovering; the order can change then without an event.
+func order(w Workload, shards []Shard, now time.Time, hold time.Duration) ([]Shard, time.Time) {
 	ranked := Rank(w, shards)
 	out := make([]Shard, 0, len(ranked))
+	var settledAt time.Time
 	for _, standby := range []bool{false, true} {
-		for _, s := range ranked {
-			if s.Standby == standby {
+		for _, recovering := range []bool{false, true} {
+			start := len(out)
+			for _, s := range ranked {
+				end := s.recoveryEnd(hold)
+				if s.Standby != standby || now.Before(end) != recovering {
+					continue
+				}
+				if recovering && (settledAt.IsZero() || end.Before(settledAt)) {
+					settledAt = end
+				}
 				out = append(out, s)
+			}
+			// The recovering shards queue by recovery time, earliest first, and
+			// rank breaks a tie (the sort is stable over the rank order). Ranking
+			// them would let a workload bounce between shards whose holds end at
+			// different times.
+			if recovering {
+				slices.SortStableFunc(out[start:], func(a, b Shard) int {
+					return a.CandidateSince.Compare(b.CandidateSince)
+				})
 			}
 		}
 	}
-	return out
+	return out, settledAt
 }
 
 // choose returns the active and standby shard names for w, the shard that
@@ -468,7 +512,10 @@ func order(w Workload, shards []Shard) []Shard {
 func (p *Placer) choose(
 	w Workload, tableID uint32, shards []Shard, now time.Time, recheck func(time.Time),
 ) (active, standby, blocked string, state State) {
-	ranked := order(w, shards)
+	ranked, settledAt := order(w, shards, now, p.drainLimit)
+	if !settledAt.IsZero() {
+		recheck(settledAt)
+	}
 	// nextAfter is the first shard after index i that is not draining.
 	nextAfter := func(i int) string {
 		for _, s := range ranked[i+1:] {

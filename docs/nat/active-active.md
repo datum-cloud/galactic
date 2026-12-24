@@ -577,10 +577,28 @@ advertises it, so every flow of the workload goes to one shard.
   uses to send a VPC to its own shard; the row sends the workload's packets
   into that path instead of encapsulating them, so a site whose only shard is
   local is not a gap once the path is ready.
-- **Failback is immediate.** When a shard that ranks first recovers, the
-  workloads that moved off it return to it at the next pass, with no hold, so
-  their sessions reset a second time. A flapping next hop repeats this on every
-  flap.
+- **Failback is held.** A shard that has just become a candidate again is
+  ordered after every candidate that has been one for the hold, so the
+  workloads that moved off it stay where they are and return only when the hold
+  ends. The shard publishes when it recovered: the later of the transition times
+  of its `Programmed` and `Ready` conditions. The hold is its `status.drainHold`,
+  or the reader's drain limit when it publishes none. Compute nodes and the
+  advertisement apply the same rule to the same status, so replies keep
+  arriving at the shard the workloads use, and a shard that flaps inside the
+  hold moves a workload once, since each recovery starts the hold again. Shards
+  that are recovering queue by recovery time, earliest first, then by rank, so
+  two shards that flap a minute apart move a workload twice and not four times.
+  A shard is still a candidate during the hold, so when the settled ones are
+  lost it takes the workload at once, and a shard that is no longer a candidate
+  is never held. The hold does not cover a shard host that crashes, reboots or
+  is cut off: its status stays `Ready` while it is down and `galactic-nat`
+  attaches before it publishes, so the time never moves and nodes fail back as
+  soon as they can reach it again (tracked in #1952). It also does not cover a
+  shard that regains a rule's entries or has the dedicated egress gate switched
+  back on, which publish no such time, or a next hop that flaps on one node,
+  which is that node's own view. The failback hold is the drain hold, so
+  raising `GALACTIC_NAT_EXIT_HOLD_DRAIN` for long planned drains also keeps
+  recovered shards idle for that long.
 - **A flow whose address is not advertised is dropped.** A flow that selects a
   dedicated address is dropped on a shard that is not advertising it, never
   sent from the shared address. The advertisement has to keep this.
