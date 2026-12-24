@@ -143,3 +143,72 @@ func TestDedicatedDatapath_LocalRowHandsThePacketToTheLocalModule(t *testing.T) 
 		t.Fatal("an unruled source was handed to the local shard")
 	}
 }
+
+// localFirstRoute rewrites the VPC's default route to go to the node's own
+// shard through the kernel, as an ordered-mode sweep does when the local shard
+// is the first usable one.
+func (dp *datapath) localFirstRoute(t *testing.T, local netip.Addr) {
+	t.Helper()
+	placed, err := dp.routes.RegisterLocalShard(dpTableID, DefaultPrefix, tenantSID(local, dpArgument), local)
+	if err != nil || !placed {
+		t.Fatalf("RegisterLocalShard: placed %v, err %v", placed, err)
+	}
+}
+
+// A route already rewritten to the local shard no longer ends the egress
+// program's work for a ruled workload: its row names the shard, and a shard
+// other than the local one gets the packet encapsulated. A workload without a
+// row stays on the route and is handed to the kernel as before.
+func TestDedicatedDatapath_LocalFirstRouteHonorsTheRowsShard(t *testing.T) {
+	dp := loadDatapath(t)
+	local, remote := shardSID(0x10), shardSID(0x12)
+	reachable(t, remote)
+	dp.localFirstRoute(t, local)
+	dp.pinWorkload(t, remote, local, remote)
+
+	for i := range 50 {
+		src := tenant(i)
+		verdict, shard, argument := dp.send(t, udp6(src, internet, uint16(1000+i), 443)) //nolint:gosec // test index
+		if verdict != tcActRedirect || shard != remote {
+			t.Fatalf("ruled source %s: verdict %d shard %s, want redirect to %s", src, verdict, shard, remote)
+		}
+		if argument != dpArgument {
+			t.Fatalf("ruled source %s: Argument %#x, want the VRF's %#x", src, argument, dpArgument)
+		}
+	}
+	if got := stat(t, dp.objs.EgressShardStats, prog.EgressShardStatDedicated); got != 50 {
+		t.Fatalf("dedicated placements = %d, want 50", got)
+	}
+
+	for i := range 50 {
+		src := tenant(20000 + i)
+		ret, _, cb := dp.run(t, udp6(src, internet, uint16(1000+i), 443)) //nolint:gosec // test index
+		if ret != tcActUnspec || cb[0] == cbLocalShard {
+			t.Fatalf("unruled source %s: verdict %#x cb %#x, want the kernel route to the local shard", src, ret, cb[0])
+		}
+	}
+	if got := stat(t, dp.objs.EgressShardStats, prog.EgressShardStatDedicated); got != 50 {
+		t.Fatalf("dedicated placements after unruled traffic = %d, want still 50", got)
+	}
+}
+
+// A ruled workload whose row names the local shard stays on the local route,
+// and the other sources on it are unchanged.
+func TestDedicatedDatapath_LocalFirstRouteWithLocalRowStaysLocal(t *testing.T) {
+	dp := loadDatapath(t)
+	local, remote := shardSID(0x10), shardSID(0x12)
+	reachable(t, remote)
+	dp.localFirstRoute(t, local)
+	if _, err := dp.dedicated().Sync(
+		map[DedicatedKey]DedicatedRow{{TableID: dpTableID, Block: ruledBlock}: {SID: local, LinkIndex: DedicatedLocalLink}},
+		[]netip.Addr{local, remote}); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	for _, id := range []int{5, 20000} {
+		ret, _, _ := dp.run(t, udp6(tenant(id), internet, 1000, 443))
+		if ret != tcActUnspec {
+			t.Fatalf("source %s: verdict %#x, want the kernel route to the local shard", tenant(id), ret)
+		}
+	}
+}
