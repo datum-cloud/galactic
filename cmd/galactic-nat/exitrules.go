@@ -53,6 +53,7 @@ func (s *exitShardSource) Shard(ctx context.Context) (exitrule.Shard, bool, erro
 	}
 	out := exitrule.Shard{
 		Name: mine[0].Name, Namespace: mine[0].Namespace, UID: mine[0].UID, Labels: mine[0].Labels,
+		DedicatedDisabled: mine[0].Spec.DisableDedicatedEgress,
 	}
 	identity, programmed := s.datapath.Programmed()
 	if !programmed {

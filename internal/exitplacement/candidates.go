@@ -19,7 +19,10 @@ import (
 //
 //   - is not being deleted,
 //   - has a status.shardSID, and
-//   - is Programmed and Ready.
+//   - is Programmed and Ready, and
+//   - has not turned dedicated egress off (spec.disableDedicatedEgress), which
+//     is read from the spec so a node releases its pins to the shard as soon as
+//     the gate flips, without waiting for the shard to republish status.
 //
 // It does not read RulesSynced. That condition is False for the first pass
 // after every restart and after a failed rule list, so gating on it would drop
@@ -32,6 +35,18 @@ import (
 // which translation classes it serves, which depends on the classes the node
 // routes.
 func PublishedSID(s *bgpv1alpha1.EgressShard) (netip.Addr, bool) {
+	if s.Spec.DisableDedicatedEgress {
+		return netip.Addr{}, false
+	}
+	return PublishedSIDIgnoringGate(s)
+}
+
+// PublishedSIDIgnoringGate is PublishedSID without the dedicated egress gate:
+// it returns the SID of every shard that is published, whether or not the gate
+// is off. A node keeps the address of such a shard in its list of shard
+// addresses, because the datapath redirects a ruled workload configured to that
+// address only while it is listed. The gate decides candidacy, not addressing.
+func PublishedSIDIgnoringGate(s *bgpv1alpha1.EgressShard) (netip.Addr, bool) {
 	if !s.DeletionTimestamp.IsZero() || s.Status.ShardSID == "" ||
 		!meta.IsStatusConditionTrue(s.Status.Conditions, bgpv1alpha1.ConditionTypeProgrammed) ||
 		!meta.IsStatusConditionTrue(s.Status.Conditions, bgpv1alpha1.ConditionTypeReady) {

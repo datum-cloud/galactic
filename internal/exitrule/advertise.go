@@ -115,6 +115,11 @@ func (c *Controller) advertise(ctx context.Context, shard Shard, rules []*bgpv1a
 	if c.opt.Advertiser == nil {
 		return time.Time{}, nil
 	}
+	if shard.DedicatedDisabled {
+		// The pass withdrew everything when it read the gate; see gate.go.
+		c.advertised, c.lastRanks = true, nil
+		return time.Time{}, nil
+	}
 	now := c.opt.Now()
 	all := candidateShards(shards)
 	byName := make(map[string]exitplacement.Shard, len(all))

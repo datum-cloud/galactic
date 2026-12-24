@@ -89,6 +89,19 @@ func (c *Controller) writeStatus(ctx context.Context, r *bgpv1alpha1.EgressExitR
 		if len(conds) > 0 {
 			status["conditions"] = conds
 		}
+	} else if out.gateOff {
+		// Every shard that selects the rule has the gate off. Say so, or the
+		// rule would lose all its conditions and read as never evaluated. The
+		// entry this shard held, if any, is released by the same write.
+		next := cur.Status.DeepCopy()
+		cd := gateCondition()
+		cd.ObservedGeneration = cur.Generation
+		changed := meta.SetStatusCondition(&next.Conditions, cd)
+		if ownIndex < 0 && !changed {
+			return nil
+		}
+		status["observedGeneration"] = cur.Generation
+		status["conditions"] = []metav1.Condition{*meta.FindStatusCondition(next.Conditions, cd.Type)}
 	} else if ownIndex < 0 {
 		return nil
 	} else {

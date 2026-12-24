@@ -125,6 +125,25 @@ const (
 	RulesSyncedReasonSyncFailed string = "SyncFailed"
 )
 
+// ConditionTypeDedicatedEgress reports whether the shard serves dedicated
+// egress addresses. It is True while Spec.DisableDedicatedEgress is false, and
+// False with reason DedicatedEgressReasonDisabledByGate once the gate is off.
+// It never affects Ready: a shard with the gate off keeps serving shared
+// egress.
+const ConditionTypeDedicatedEgress string = "DedicatedEgress"
+
+// Reasons for the DedicatedEgress condition.
+const (
+	// DedicatedEgressReasonEnabled means the shard serves the dedicated egress
+	// rules that select it.
+	DedicatedEgressReasonEnabled string = "Enabled"
+
+	// DedicatedEgressReasonDisabledByGate means Spec.DisableDedicatedEgress is
+	// set: the shard holds no dedicated entry, advertises no exit prefix and is
+	// no candidate for a ruled workload.
+	DedicatedEgressReasonDisabledByGate string = "DisabledByGate"
+)
+
 // Programmed sub-reasons — used as Programmed.Reason.
 const (
 	// ProgrammedReasonAddressesProgrammed indicates the datapath is
@@ -353,6 +372,24 @@ type EgressShardSpec struct {
 	// it.
 	// +optional
 	Drain bool `json:"drain,omitempty"`
+
+	// DisableDedicatedEgress turns dedicated egress addresses off on this shard
+	// without a restart, and is the rollback path for the feature. While it is
+	// set the shard clears every dedicated entry it holds, withdraws the exit
+	// prefixes it advertises, and stops being a candidate for a workload that
+	// has an EgressExitRule: nodes release their placement pins to it and place
+	// the workload on the next ranked shard, or send it from the shared
+	// address when there is none. The shard keeps serving shared egress.
+	//
+	// Open dedicated sessions are cut, not drained: the workload's flows change
+	// source address at once, so a peer resets them. Use Drain to move tenants
+	// off a shard gracefully. Clearing the field writes the entries and
+	// advertisements again.
+	//
+	// Reported by the DedicatedEgress condition and the
+	// galactic_nat_dedicated_egress_enabled metric.
+	// +optional
+	DisableDedicatedEgress bool `json:"disableDedicatedEgress,omitempty"`
 
 	// NAT64Standby marks a shard whose ShardAddressIPv4 is attracted to a
 	// sibling shard's node while that sibling is up, as when every edge in a

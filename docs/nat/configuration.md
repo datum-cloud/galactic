@@ -478,6 +478,7 @@ with in status.
 | `spec.shardAddressIPv4`            | No       | `string` | IPv4 masquerade source. Setting it, with `nat64Prefix`, enables NAT64. Write-once.                     |
 | `spec.nat64Prefix`                 | No       | `string` | The fabric-wide `/96` this shard translates to IPv4. Set together with `shardAddressIPv4`. Write-once. |
 | `spec.translateWellKnownPrefix`    | No       | `bool`   | Also translate the RFC 6052 Well-Known Prefix `64:ff9b::/96`. Requires `nat64Prefix`. Mutable.         |
+| `spec.disableDedicatedEgress`      | No       | `bool`   | Turn dedicated egress off on this shard without a restart. Mutable. See below.                         |
 | `status.shardSID`                  | —        | `string` | The SID the datapath is programmed with.                                                               |
 | `status.shardAddressIPv6`          | —        | `string` | The IPv6 masquerade source the datapath is programmed with. Empty means no NAT66.                      |
 | `status.shardAddressIPv4`          | —        | `string` | The IPv4 masquerade source the datapath is programmed with. Empty means no NAT64.                      |
@@ -738,6 +739,30 @@ Each prefix applied, drained, removed or suspended emits an event on the rule, `
 While the workload is not resolved, the rebind grace keeps the previous entries. The removals and suspensions of the rule's spec are still applied to them; prefixes added to the spec wait for the workload. A refused update, for the budget or a node address, keeps the previous entries, and what tightens the rule is still written to them: prefixes the spec removed drain and suspensions of the same generation are flagged. Node addresses added later inside a programmed prefix are noticed on the next write of the rule, not when they appear.
 
 The shard has five timers, each for something no event reports: the retry backoff after a failed pass (one second doubling to one minute, one pending retry at a time), the rebind grace deadline, the drain deadline of a removed prefix (read from the clock after the table write, and tried again a few times if the table is not yet ready to reap), a 30 second sweep that calls `ExitTables.ReapSessions`, and a 250 millisecond debounce that folds a burst of events into one pass. When the process restarts over maps that outlived it, the first pass adopts each held rule by the prefixes it holds and removes the rest.
+
+### Turning dedicated egress off on a shard
+
+`spec.disableDedicatedEgress` is the feature's gate and its rollback path. It defaults to false, so a shard serves dedicated egress until an operator sets it. It is read from the `EgressShard`, which every pass already watches, so changing it needs no restart and no polling.
+
+```sh
+kubectl patch egressshard <name> -n galactic-system --type=merge -p '{"spec":{"disableDedicatedEgress":true}}'
+```
+
+While it is true, the shard:
+
+- deletes its exit `BGPAdvertisement`s in the first step of the pass, so the routes are withdrawn at once and do not age out of their lease;
+- removes every rule's entries from the exit tables at once, the removal a rule gets when it stops selecting the shard. Dedicated lookups then match nothing and the workload's flows leave from the shared address;
+- releases its entry in every rule's `status.shards`, so it is no longer a holder of the rule, and is left out of the shards a rule waits on for `Applied`;
+- is no candidate for a ruled workload. Nodes read the same field, so they release their placement pins to the shard and place the workload on the next ranked shard, or send it from the shared address when none remains; and
+- keeps serving shared egress, and `Ready` and `RulesSynced` do not change.
+
+Open dedicated sessions are cut, not drained. The table cannot drain a rule down to nothing, and the workload's blocks go at once under any drain, so the flows change source address immediately and the peers reset them; a drain would only claim replies to sessions that no longer exist. The bounded drain, `GALACTIC_NAT_EXIT_DRAIN_LIMIT`, still applies to a prefix removed from a rule. To move tenants without breaking their sessions, drain the shard with `spec.drain` first. Each removed rule raises an `ExitAddressRemoved` event.
+
+Before you set or clear the gate on any shard, check that the `DedicatedEgress` condition is present on every `EgressShard`. The gate is safe only once every shard runs this version: nodes honour the field at once, while an older shard ignores it, keeps its entries and preferred route, and receives the replies of flows that have already moved, on a shard with no sessions for them. This matters most during a rollback.
+
+Setting the field back to false writes the entries again and the advertisements follow through the normal ranking, with no restart. Workloads move back to their top-ranked shard as soon as it reports the rule `Applied`, which cuts their sessions a second time, so a roll-forward needs the same care as the rollback. When every shard that selects a rule has the gate off, the rule reports `Applied` False with reason `DisabledByGate`, so it reads as turned off and not as never evaluated. A shard restarted while the gate is off removes the entries it adopts from the maps on its first pass.
+
+The gate is reported by the `DedicatedEgress` condition on the `EgressShard` (`True` with reason `Enabled`, or `False` with reason `DisabledByGate`) and by `galactic_nat_dedicated_egress_enabled` (1 while on, 0 while off). The condition never changes `Ready`.
 
 ## Session table
 

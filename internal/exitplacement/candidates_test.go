@@ -145,3 +145,17 @@ func TestRuleHoldersAreTheShardsThatReportItApplied(t *testing.T) {
 		t.Errorf("a rule with no status has holders %v, want an empty set", h)
 	}
 }
+
+// A shard whose gate is off is no candidate, whatever its status says: nodes
+// read the spec, so they release their pins to it the moment the gate flips.
+func TestPublishedSIDExcludesAShardWithTheGateOff(t *testing.T) {
+	s := healthyShard()
+	s.Spec.DisableDedicatedEgress = true
+	if _, ok := PublishedSID(s); ok {
+		t.Error("a shard with dedicated egress disabled is a candidate")
+	}
+	s.Spec.DisableDedicatedEgress = false
+	if _, ok := PublishedSID(s); !ok {
+		t.Error("a shard with the gate back on is not a candidate")
+	}
+}

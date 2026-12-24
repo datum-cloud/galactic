@@ -576,3 +576,31 @@ func TestExitPlacementLogsAGapAtWarning(t *testing.T) {
 		t.Fatalf("an unchanged gap was logged again: %d lines, was %d", got, n)
 	}
 }
+
+// A shard with the dedicated egress gate off is no candidate, so the workload
+// moves to the next ranked shard, but its address stays in the node's list of
+// shard addresses. The datapath redirects a workload configured to an address
+// only while it is listed, so dropping it would leave the workload on that
+// shard's shared address.
+func TestExitPlacementKeepsAGatedShardInTheAddressListAndMovesTheWorkload(t *testing.T) {
+	shards := threeShards()
+	h := newExitHarness(t, exitSnap(shards))
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	first := placedSID(t, h)
+
+	idx := firstRanked(shards)
+	shards[idx].Spec.DisableDedicatedEgress = true
+	h.inputs.snap.Shards = shards
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := placedSID(t, h); got == "" || got == first {
+		t.Fatalf("placed on %q with the gate off on %s, want the next ranked shard", got, first)
+	}
+	gated := netip.MustParseAddr(first)
+	if !slices.Contains(h.table.sids, gated) || len(h.table.sids) != 3 {
+		t.Fatalf("shard addresses = %v, want all three including the gated %s", h.table.sids, gated)
+	}
+}
