@@ -338,7 +338,7 @@ func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
 	)
 	for i := range list {
 		s := &list[i]
-		if _, ok := exitplacement.PublishedSID(s); !ok {
+		if _, ok := exitplacement.PublishedSIDIgnoringGate(s); !ok {
 			continue
 		}
 		sid := net.ParseIP(s.Status.ShardSID)
@@ -346,7 +346,13 @@ func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
 		if sid == nil || !ok || !servesEveryClass(s, p.classes) {
 			continue
 		}
+		// A shard with the gate off stays in the address list, so a workload
+		// configured to it is still redirected, to the next ranked shard, and
+		// not left on the shard's shared address. It is no candidate.
 		sids = append(sids, addr.Unmap())
+		if s.Spec.DisableDedicatedEgress {
+			continue
+		}
 		shard := exitplacement.Shard{
 			Name: s.Name, Draining: s.Spec.Drain, Standby: s.Spec.NAT64Standby && routesNAT64(p.classes),
 			DrainHold: exitplacement.PublishedHold(s),

@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
 
@@ -90,4 +91,33 @@ func (c *Controller) reportGate(ctx context.Context, shard Shard) {
 		}
 		return c.opt.Client.Status().Update(ctx, next)
 	})
+}
+
+// allSelectingGated reports whether this shard, which has the gate off, is
+// selected by the rule and so is every other shard the rule selects. Such a
+// rule is served nowhere, and a gated shard says so on it: with no shard
+// sending conditions the rule would read as never evaluated.
+func allSelectingGated(r *bgpv1alpha1.EgressExitRule, own Shard, shards []bgpv1alpha1.EgressShard) bool {
+	if !own.DedicatedDisabled || !selects(r, own) {
+		return false
+	}
+	sel, err := metav1.LabelSelectorAsSelector(&r.Spec.ShardSelector)
+	if err != nil {
+		return false
+	}
+	for i := range shards {
+		if shards[i].Name != own.Name && !shards[i].Spec.DisableDedicatedEgress &&
+			sel.Matches(labels.Set(shards[i].Labels)) {
+			return false
+		}
+	}
+	return true
+}
+
+// gateCondition is the Applied condition of a rule every selecting shard has
+// gated, False with the reason the shard's own condition uses.
+func gateCondition() metav1.Condition {
+	return cond(bgpv1alpha1.EgressExitRuleConditionApplied, metav1.ConditionFalse,
+		bgpv1alpha1.DedicatedEgressReasonDisabledByGate,
+		"dedicated egress is turned off by spec.disableDedicatedEgress on every shard that selects the rule")
 }

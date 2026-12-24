@@ -134,3 +134,44 @@ func TestSelectingShardsLeavesOutAShardWithTheGateOff(t *testing.T) {
 		t.Errorf("selecting shards with this one gated = %v", got)
 	}
 }
+
+// When every shard that selects a rule has the gate off, the rule keeps an
+// Applied condition that says so, and it is replaced by the shards' own once one
+// of them serves the rule again.
+func TestARuleWithEveryShardGatedReadsAsTurnedOff(t *testing.T) {
+	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e.settle()
+	for _, n := range e.ranked[1:] {
+		e.editShard(n, func(s *bgpv1alpha1.EgressShard) { s.Spec.DisableDedicatedEgress = true })
+	}
+	e.setGate(true)
+	e.sync()
+
+	c := meta.FindStatusCondition(e.rule("r1").Status.Conditions, bgpv1alpha1.EgressExitRuleConditionApplied)
+	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != bgpv1alpha1.DedicatedEgressReasonDisabledByGate {
+		t.Fatalf("Applied with every shard gated = %+v", c)
+	}
+	if _, held := e.shardEntry("r1"); held {
+		t.Error("the gated shard still reports an entry on the rule")
+	}
+
+	// One shard serving it again takes the condition back to its own reading.
+	e.setGate(false)
+	e.settle()
+	c = meta.FindStatusCondition(e.rule("r1").Status.Conditions, bgpv1alpha1.EgressExitRuleConditionApplied)
+	if c == nil || c.Reason == bgpv1alpha1.DedicatedEgressReasonDisabledByGate {
+		t.Errorf("Applied after the gate cleared = %+v", c)
+	}
+}
+
+// A rule a serving shard still holds is not reported as turned off.
+func TestARuleWithAServingShardIsNotReportedTurnedOff(t *testing.T) {
+	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e.settle()
+	e.setGate(true)
+	e.sync()
+	c := meta.FindStatusCondition(e.rule("r1").Status.Conditions, bgpv1alpha1.EgressExitRuleConditionApplied)
+	if c != nil && c.Reason == bgpv1alpha1.DedicatedEgressReasonDisabledByGate {
+		t.Errorf("Applied = %+v with two shards still serving", c)
+	}
+}

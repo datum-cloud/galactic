@@ -260,6 +260,9 @@ type outcome struct {
 	suspended  int32
 	resolved   *bgpv1alpha1.EgressExitRuleResolved
 	conds      []metav1.Condition
+	// gateOff is set when every shard that selects the rule has the gate off;
+	// see allSelectingGated.
+	gateOff bool
 }
 
 func (c *Controller) alloc() (uint32, error) {
@@ -679,7 +682,9 @@ func (c *Controller) syncPass(ctx context.Context) (Result, error) {
 
 	for _, r := range rules {
 		selected := selectingShards(r, shard, shardList.Items)
-		if err := c.writeStatus(ctx, r, shard, liveShards, selected, outcomes[keyOf(r)]); err != nil {
+		out := outcomes[keyOf(r)]
+		out.gateOff = allSelectingGated(r, shard, shardList.Items)
+		if err := c.writeStatus(ctx, r, shard, liveShards, selected, out); err != nil {
 			errs = append(errs, err)
 			res.Retry = true
 		}

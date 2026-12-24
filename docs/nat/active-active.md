@@ -505,14 +505,27 @@ advertises it, so every flow of the workload goes to one shard.
   none is left. Unlike a planned drain it does not hold anything: open dedicated
   sessions are reset at once, because the workload's source address changes.
   To roll back without breaking sessions, set `spec.drain` first and wait, as in
-  [Draining and removing a shard](#draining-and-removing-a-shard). Rollback
-  order: set the gate on the shards that serve the rule, one at a time, watching
-  `DedicatedEgress` and `galactic_nat_dedicated_egress_enabled`; the last gated
-  shard leaves the workload on the shared address. Roll forward the reverse way:
-  clear the gate on one shard, check its `DedicatedEgress` is `True` and the
-  rule's entry for it is `Applied`, then the next. A gated shard's routes are
-  gone from the fabric once its advertisements are deleted, which
-  `galactic-router` turns into a BGP withdraw.
+  [Draining and removing a shard](#draining-and-removing-a-shard).
+
+  Before you set or clear the gate, check that the `DedicatedEgress` condition
+  is present on every `EgressShard`. The gate is safe only once every shard runs
+  this version: nodes honour the field at once, while an older shard ignores it,
+  keeps its entries and its preferred route, and receives the replies of flows
+  that have already moved, on a shard with no sessions for them. This matters
+  most during a rollback.
+
+  Rollback order: set the gate on the shards that serve the rule, one at a
+  time, watching `DedicatedEgress` and `galactic_nat_dedicated_egress_enabled`;
+  the last gated shard leaves the workload on the shared address, and a rule
+  every selecting shard has gated reports `Applied` False with reason
+  `DisabledByGate`. Roll forward the reverse way: clear the gate on one shard,
+  check its `DedicatedEgress` is `True` and the rule's entry for it is
+  `Applied`, then the next. Clearing the gate is also disruptive. Workloads move
+  back to their top-ranked shard as soon as it reports the rule `Applied`,
+  which cuts their sessions a second time, so plan a roll-forward as you plan a
+  rollback. A gated shard's routes are gone from the fabric once its
+  advertisements are deleted, which `galactic-router` turns into a BGP
+  withdraw.
 - **A drain is held on the same published start and hold.** During a planned
   drain the draining shard keeps its prefixes at the preferred preference until
   `status.drainStartTime` plus `status.drainHold`, then the advertisers move

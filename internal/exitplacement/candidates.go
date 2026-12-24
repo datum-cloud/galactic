@@ -35,7 +35,19 @@ import (
 // which translation classes it serves, which depends on the classes the node
 // routes.
 func PublishedSID(s *bgpv1alpha1.EgressShard) (netip.Addr, bool) {
-	if !s.DeletionTimestamp.IsZero() || s.Spec.DisableDedicatedEgress || s.Status.ShardSID == "" ||
+	if s.Spec.DisableDedicatedEgress {
+		return netip.Addr{}, false
+	}
+	return PublishedSIDIgnoringGate(s)
+}
+
+// PublishedSIDIgnoringGate is PublishedSID without the dedicated egress gate:
+// it returns the SID of every shard that is published, whether or not the gate
+// is off. A node keeps the address of such a shard in its list of shard
+// addresses, because the datapath redirects a ruled workload configured to that
+// address only while it is listed. The gate decides candidacy, not addressing.
+func PublishedSIDIgnoringGate(s *bgpv1alpha1.EgressShard) (netip.Addr, bool) {
+	if !s.DeletionTimestamp.IsZero() || s.Status.ShardSID == "" ||
 		!meta.IsStatusConditionTrue(s.Status.Conditions, bgpv1alpha1.ConditionTypeProgrammed) ||
 		!meta.IsStatusConditionTrue(s.Status.Conditions, bgpv1alpha1.ConditionTypeReady) {
 		return netip.Addr{}, false

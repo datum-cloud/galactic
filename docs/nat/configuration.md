@@ -758,7 +758,9 @@ While it is true, the shard:
 
 Open dedicated sessions are cut, not drained. The table cannot drain a rule down to nothing, and the workload's blocks go at once under any drain, so the flows change source address immediately and the peers reset them; a drain would only claim replies to sessions that no longer exist. The bounded drain, `GALACTIC_NAT_EXIT_DRAIN_LIMIT`, still applies to a prefix removed from a rule. To move tenants without breaking their sessions, drain the shard with `spec.drain` first. Each removed rule raises an `ExitAddressRemoved` event.
 
-Setting the field back to false writes the entries again and the advertisements follow through the normal ranking, with no restart. A shard restarted while the gate is off removes the entries it adopts from the maps on its first pass.
+Before you set or clear the gate on any shard, check that the `DedicatedEgress` condition is present on every `EgressShard`. The gate is safe only once every shard runs this version: nodes honour the field at once, while an older shard ignores it, keeps its entries and preferred route, and receives the replies of flows that have already moved, on a shard with no sessions for them. This matters most during a rollback.
+
+Setting the field back to false writes the entries again and the advertisements follow through the normal ranking, with no restart. Workloads move back to their top-ranked shard as soon as it reports the rule `Applied`, which cuts their sessions a second time, so a roll-forward needs the same care as the rollback. When every shard that selects a rule has the gate off, the rule reports `Applied` False with reason `DisabledByGate`, so it reads as turned off and not as never evaluated. A shard restarted while the gate is off removes the entries it adopts from the maps on its first pass.
 
 The gate is reported by the `DedicatedEgress` condition on the `EgressShard` (`True` with reason `Enabled`, or `False` with reason `DisabledByGate`) and by `galactic_nat_dedicated_egress_enabled` (1 while on, 0 while off). The condition never changes `Ready`.
 
