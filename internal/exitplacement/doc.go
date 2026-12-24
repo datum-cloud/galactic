@@ -132,8 +132,10 @@
 //   - Failback hold. A shard that became a candidate less than its hold ago is
 //     ordered after every settled candidate, within its NAT64 group, so a
 //     workload that moved off it stays put until the hold ends and then
-//     returns. The time is published, the later of the Programmed and Ready
-//     condition transition times (PublishedSince, Shard.CandidateSince), and
+//     returns. The time is published, the latest of the Programmed and Ready
+//     condition transition times and status.activeSince, which the shard sets
+//     when its process starts and when it regains the API server after a
+//     failed write (PublishedSince, Shard.CandidateSince), and
 //     the hold is the shard's status.drainHold or the reader's drain limit, so
 //     a node and the advertisement order the same shards the same way. A shard
 //     that flaps inside the hold moves a workload once, since each recovery
@@ -142,10 +144,7 @@
 //     candidate is never held. Shards that are recovering queue by recovery
 //     time, earliest first, then by rank, so two shards that flap a minute
 //     apart move a workload twice and not four times. The hold is not
-//     covered for a shard host that crashes, reboots or is cut off, since its
-//     status stays Ready while it is down and the shard attaches before it
-//     publishes, so the time never moves (tracked in #1952); nor for a shard
-//     that regains a rule's entries or has the gate switched back on, which
+//     covered for a shard that regains a rule's entries or has the gate switched back on, which
 //     publish no such time; nor for a node's own reachability flap. The hold
 //     is the drain hold, so raising it for long planned drains also keeps
 //     recovered shards idle for that long. The caller arms one timer for the

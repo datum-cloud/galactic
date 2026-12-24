@@ -152,6 +152,19 @@ type EgressShardReconciler struct {
 	// unrelated EgressShard or BGPRouter event.
 	CoverageEvents <-chan event.GenericEvent
 
+	// Now returns the current time. Nil means time.Now; tests set it.
+	Now func() time.Time
+
+	// startedAt is when this process started, published as status.activeSince
+	// so a restarted shard is held. Zero until SetupWithManager sets it.
+	startedAt time.Time
+
+	// apiGap is set when a list or status write failed, so the next status
+	// write that succeeds moves status.activeSince forward: the shard was cut
+	// off from the API server and readers may have lost it too. It is read and
+	// written under syncMu.
+	apiGap bool
+
 	// syncMu serializes syncNode between the controller's reconciles and the
 	// startup sync SetupWithManager registers, which run concurrently.
 	syncMu sync.Mutex
@@ -233,6 +246,7 @@ func (r *EgressShardReconciler) syncNode(ctx context.Context) error {
 
 	shardList := &bgpv1alpha1.EgressShardList{}
 	if err := r.List(ctx, shardList); err != nil {
+		r.apiGap = true
 		return fmt.Errorf("list EgressShards: %w", err)
 	}
 	var mine []*bgpv1alpha1.EgressShard
@@ -468,16 +482,48 @@ func (r *EgressShardReconciler) publish(ctx context.Context, shard *bgpv1alpha1.
 	if r.DrainHold > 0 {
 		shardCopy.Status.DrainHold = &metav1.Duration{Duration: r.DrainHold}
 	}
+	// ActiveSince follows the process, not the datapath: it is this process's
+	// start, and moves to now when the API server was lost and is back. Neither
+	// changes Ready, which is why the conditions alone cannot tell readers.
+	gap := r.apiGap
+	r.setActiveSince(shardCopy, gap)
 	setEgressShardCondition(shardCopy, r.readyCondition())
 	setEgressShardCondition(shardCopy, programmed)
 
 	if err := r.Status().Update(ctx, shardCopy); err != nil {
+		r.apiGap = true
 		return fmt.Errorf("update EgressShard %s/%s status: %w", shard.Namespace, shard.Name, err)
+	}
+	if gap {
+		r.apiGap = false
 	}
 	if err := r.applyShardAdvertisement(ctx, shardCopy); err != nil {
 		return fmt.Errorf("apply BGPAdvertisement for EgressShard %s/%s: %w", shard.Namespace, shard.Name, err)
 	}
 	return nil
+}
+
+func (r *EgressShardReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+// setActiveSince sets status.activeSince on shard: now when the API server was
+// lost and is back (gap), else this process's start when the published value
+// is older or absent. A published value at or after the start is kept, so
+// later writes do not move it.
+func (r *EgressShardReconciler) setActiveSince(shard *bgpv1alpha1.EgressShard, gap bool) {
+	switch {
+	case gap:
+		t := metav1.NewTime(r.now())
+		shard.Status.ActiveSince = &t
+	case r.startedAt.IsZero():
+	case shard.Status.ActiveSince == nil || shard.Status.ActiveSince.Time.Before(r.startedAt):
+		t := metav1.NewTime(r.startedAt)
+		shard.Status.ActiveSince = &t
+	}
 }
 
 // addrString is addr's string form, or empty for the zero Addr rather than
@@ -701,6 +747,9 @@ func (r *EgressShardReconciler) readyCondition() metav1.Condition {
 // EgressShard exists, no event ever arrives to clear it, and the node would go
 // on translating for a shard that no longer exists.
 func (r *EgressShardReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.startedAt.IsZero() {
+		r.startedAt = r.now()
+	}
 	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 		if !mgr.GetCache().WaitForCacheSync(ctx) {
 			return nil

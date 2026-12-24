@@ -1129,3 +1129,77 @@ func TestEgressShardReconciler_RefusesSIDOverlappingFabricRouter(t *testing.T) {
 	}
 	assertCondition(t, got, bgpv1alpha1.ConditionTypeProgrammed, metav1.ConditionFalse, reasonEgressShardLocatorConflict)
 }
+
+// The shard publishes its process start as status.activeSince, once: a later
+// pass in the same process keeps it, and a value from an earlier process is
+// replaced.
+func TestEgressShardReconciler_PublishesProcessStartAsActiveSince(t *testing.T) {
+	scheme := nat66TestScheme(t)
+	started := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	shard := newEgressShard(testNAT66NodeA)
+	previous := metav1.NewTime(started.Add(-time.Hour))
+	shard.Status.ActiveSince = &previous
+	c := newIndexedClientBuilder(scheme).WithObjects(shard).WithStatusSubresource(shard).Build()
+	r := newNAT66Reconciler(c, scheme, &fakeEgressDatapath{attached: true})
+	r.startedAt = started
+	r.Now = func() time.Time { return started.Add(time.Minute) }
+
+	for pass := 1; pass <= 2; pass++ {
+		got, err := reconcileShard(t, r, c)
+		if err != nil {
+			t.Fatalf("pass %d: Reconcile() error = %v", pass, err)
+		}
+		if got.Status.ActiveSince == nil || !got.Status.ActiveSince.Time.Equal(started) {
+			t.Fatalf("pass %d: ActiveSince = %v, want the process start %v", pass, got.Status.ActiveSince, started)
+		}
+	}
+}
+
+// A status write that fails means the shard was cut off from the API server.
+// The next write that succeeds publishes the time it came back, so readers
+// hold the shard though no condition changed.
+func TestEgressShardReconciler_ActiveSinceMovesAfterAFailedStatusWrite(t *testing.T) {
+	scheme := nat66TestScheme(t)
+	started := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	back := started.Add(time.Hour)
+	shard := newEgressShard(testNAT66NodeA)
+	failWrites := false
+	c := newIndexedClientBuilder(scheme).WithObjects(shard).WithStatusSubresource(shard).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object,
+				opts ...client.SubResourceUpdateOption,
+			) error {
+				if failWrites {
+					return errors.New("connection refused")
+				}
+				return cl.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		}).Build()
+	r := newNAT66Reconciler(c, scheme, &fakeEgressDatapath{attached: true})
+	r.startedAt = started
+	now := started
+	r.Now = func() time.Time { return now }
+
+	if got, err := reconcileShard(t, r, c); err != nil || !got.Status.ActiveSince.Time.Equal(started) {
+		t.Fatalf("first pass: ActiveSince = %v, err = %v, want %v", got.Status.ActiveSince, err, started)
+	}
+
+	failWrites = true
+	if _, err := reconcileShard(t, r, c); err == nil {
+		t.Fatal("a failed status write returned no error")
+	}
+	failWrites = false
+	now = back
+	got, err := reconcileShard(t, r, c)
+	if err != nil {
+		t.Fatalf("pass after the failure: Reconcile() error = %v", err)
+	}
+	if got.Status.ActiveSince == nil || !got.Status.ActiveSince.Time.Equal(back) {
+		t.Fatalf("ActiveSince = %v, want the time the shard came back, %v", got.Status.ActiveSince, back)
+	}
+
+	now = back.Add(time.Hour)
+	if got, err = reconcileShard(t, r, c); err != nil || !got.Status.ActiveSince.Time.Equal(back) {
+		t.Fatalf("a later healthy pass moved ActiveSince to %v (err %v), want %v", got.Status.ActiveSince, err, back)
+	}
+}

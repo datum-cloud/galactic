@@ -588,8 +588,10 @@ advertises it, so every flow of the workload goes to one shard.
 - **Failback is held.** A shard that has just become a candidate again is
   ordered after every candidate that has been one for the hold, so the
   workloads that moved off it stay where they are and return only when the hold
-  ends. The shard publishes when it recovered: the later of the transition times
-  of its `Programmed` and `Ready` conditions. The hold is its `status.drainHold`,
+  ends. The shard publishes when it recovered: the latest of the transition times
+  of its `Programmed` and `Ready` conditions and `status.activeSince`, which it
+  sets when its process starts and when it regains the API server after a
+  failed write, so a host that crashes, reboots or is cut off is held too. The hold is its `status.drainHold`,
   or the reader's drain limit when it publishes none. Compute nodes and the
   advertisement apply the same rule to the same status, so replies keep
   arriving at the shard the workloads use, and a shard that flaps inside the
@@ -598,11 +600,7 @@ advertises it, so every flow of the workload goes to one shard.
   two shards that flap a minute apart move a workload twice and not four times.
   A shard is still a candidate during the hold, so when the settled ones are
   lost it takes the workload at once, and a shard that is no longer a candidate
-  is never held. The hold does not cover a shard host that crashes, reboots or
-  is cut off: its status stays `Ready` while it is down and `galactic-nat`
-  attaches before it publishes, so the time never moves and nodes fail back as
-  soon as they can reach it again (tracked in #1952). It also does not cover a
-  shard that regains a rule's entries or has the dedicated egress gate switched
+  is never held. The hold does not cover a shard that regains a rule's entries or has the dedicated egress gate switched
   back on, which publish no such time, or a next hop that flaps on one node,
   which is that node's own view. The failback hold is the drain hold, so
   raising `GALACTIC_NAT_EXIT_HOLD_DRAIN` for long planned drains also keeps

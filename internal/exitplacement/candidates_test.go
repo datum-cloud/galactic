@@ -159,3 +159,37 @@ func TestPublishedSIDExcludesAShardWithTheGateOff(t *testing.T) {
 		t.Error("a shard with the gate back on is not a candidate")
 	}
 }
+
+// A shard that restarts or is cut off moves no condition, so status.activeSince
+// carries the time. The later of it and the conditions is the recovery time;
+// an absent or older one changes nothing.
+func TestPublishedSinceTakesTheLaterOfActiveSinceAndTheConditions(t *testing.T) {
+	old := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+	later := metav1.NewTime(old.Add(time.Hour))
+	earlier := metav1.NewTime(old.Add(-time.Hour))
+	shard := func(active *metav1.Time) *bgpv1alpha1.EgressShard {
+		s := healthyShard()
+		for i := range s.Status.Conditions {
+			s.Status.Conditions[i].LastTransitionTime = old
+		}
+		s.Status.ActiveSince = active
+		return s
+	}
+	for name, tc := range map[string]struct {
+		active *metav1.Time
+		want   time.Time
+	}{
+		"absent":  {nil, old.Time},
+		"older":   {&earlier, old.Time},
+		"restart": {&later, later.Time},
+	} {
+		if got := PublishedSince(shard(tc.active)); !got.Equal(tc.want) {
+			t.Errorf("%s: PublishedSince = %v, want %v", name, got, tc.want)
+		}
+	}
+	s := shard(&later)
+	s.Status.Conditions = slicesDelete(s.Status.Conditions, bgpv1alpha1.ConditionTypeReady)
+	if got := PublishedSince(s); !got.IsZero() {
+		t.Errorf("a shard with no Ready condition: PublishedSince = %v, want zero", got)
+	}
+}
