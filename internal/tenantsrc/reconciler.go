@@ -233,6 +233,30 @@ func eligibility(a Attachment) (netip.Prefix, Eligibility) {
 	}
 }
 
+// enforcedVPCs returns the VPCs with an enforced row in the table. A row's
+// enforce flag is set only on a rule's account, so such a VPC has a rule in
+// effect on this node, or had one when the row was written. The first call
+// also tells a HoldSeeder rule holder about them.
+func (r *Reconciler) enforcedVPCs(attachments []Attachment, have map[uint32]tenantsrcmap.Block) map[string]struct{} {
+	vpcs := map[string]struct{}{}
+	for _, a := range attachments {
+		if row, ok := have[a.HostIfindex]; ok && row.Enforce {
+			vpcs[a.VPC] = struct{}{}
+		}
+	}
+	if !r.seeded {
+		r.seeded = true
+		if seeder, ok := r.opts.Rules.(HoldSeeder); ok {
+			list := make([]string, 0, len(vpcs))
+			for vpc := range vpcs {
+				list = append(list, vpc)
+			}
+			seeder.SeedHold(list)
+		}
+	}
+	return vpcs
+}
+
 // Reconcile runs one pass: it lists the attachments, makes the table hold one
 // row per attachment, and then sets the mode if the table's differs. The mode
 // comes last so that a switch to enforce finds every row already written, and
@@ -267,25 +291,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) (Result, error) {
 		return res, err
 	}
 
-	// A row's enforce flag is set only on a rule's account, so a VPC with an
-	// enforced row has a rule in effect on this node, or had one when the row
-	// was written.
-	enforcedRows := map[string]struct{}{}
-	for _, a := range attachments {
-		if row, ok := have[a.HostIfindex]; ok && row.Enforce {
-			enforcedRows[a.VPC] = struct{}{}
-		}
-	}
-	if !r.seeded {
-		r.seeded = true
-		if seeder, ok := r.opts.Rules.(HoldSeeder); ok {
-			vpcs := make([]string, 0, len(enforcedRows))
-			for vpc := range enforcedRows {
-				vpcs = append(vpcs, vpc)
-			}
-			seeder.SeedHold(vpcs)
-		}
-	}
+	enforcedRows := r.enforcedVPCs(attachments, have)
 
 	desired := make(map[uint32]tenantsrcmap.Block, len(attachments))
 	statuses := make([]AttachmentStatus, 0, len(attachments))

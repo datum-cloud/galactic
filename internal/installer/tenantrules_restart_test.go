@@ -96,19 +96,19 @@ func TestSeedHoldSkipsNamedVPCsAndRunningHolds(t *testing.T) {
 	h := newRuleHolder()
 	h.now = func() time.Time { return now }
 	h.replace(map[ruleAttachmentKey]struct{}{{vpc: "named"}: {}})
-	h.SeedHold([]string{"named", "gone"})
+	h.SeedHold([]string{"named", "lapsed"})
 	if _, ok := h.releasing["named"]; ok {
 		t.Error("a VPC a rule names was given a hold")
 	}
-	first := h.releasing["gone"]
+	first := h.releasing["lapsed"]
 	now = now.Add(time.Minute)
-	h.SeedHold([]string{"gone"})
-	if h.releasing["gone"] != first {
+	h.SeedHold([]string{"lapsed"})
+	if h.releasing["lapsed"] != first {
 		t.Error("a running hold was restarted")
 	}
 	// A seeded hold ends when a rule comes to name the VPC.
-	h.replace(map[ruleAttachmentKey]struct{}{{vpc: "gone"}: {}})
-	if _, ok := h.releasing["gone"]; ok {
+	h.replace(map[ruleAttachmentKey]struct{}{{vpc: "lapsed"}: {}})
+	if _, ok := h.releasing["lapsed"]; ok {
 		t.Error("the hold stayed after a rule named the VPC")
 	}
 }
