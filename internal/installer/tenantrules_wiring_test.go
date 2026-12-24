@@ -39,7 +39,7 @@ func TestARuleChangeRunsAPassThroughTheRealHolderWiring(t *testing.T) {
 	filter, _ := tenantsrcmap.NewFake()
 	tenantSrcTableFn = func(*prog.UsidObjects) tenantsrc.Table { return filter }
 	tenantSrcListLinks = func() ([]netlink.Link, error) {
-		return []netlink.Link{vrfLink(5), hostLink("hd", 10, 5)}, nil
+		return []netlink.Link{vrfLink(), hostLink("hd", 10, 5)}, nil
 	}
 	tenantSrcLinkSubscribe = func(chan<- netlink.LinkUpdate, <-chan struct{}, netlink.LinkSubscribeOptions) error {
 		return errors.New("no netlink in a test")

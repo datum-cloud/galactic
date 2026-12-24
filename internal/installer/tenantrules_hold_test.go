@@ -6,6 +6,7 @@ package installer
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -110,6 +111,18 @@ func TestRulePointedAtAnotherVPCHoldsTheFirstOne(t *testing.T) {
 	}
 }
 
+// readFrom returns a read function that reports the sets sent on sets, and
+// fails with the context's error once the channel closes.
+func readFrom(sets chan map[ruleAttachmentKey]struct{}) func() (map[ruleAttachmentKey]struct{}, error) {
+	return func() (map[ruleAttachmentKey]struct{}, error) {
+		set, ok := <-sets
+		if !ok {
+			return nil, errors.New("no more rule sets")
+		}
+		return set, nil
+	}
+}
+
 // follow asks for a pass when a release hold ends, since nothing else reports
 // it, and the VPC is no longer held by then.
 func TestFollowCallsOnChangeWhenAReleaseHoldEnds(t *testing.T) {
@@ -120,8 +133,7 @@ func TestFollowCallsOnChangeWhenAReleaseHoldEnds(t *testing.T) {
 	changes := make(chan struct{}, 8)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	go h.follow(ctx, refresh, func() (map[ruleAttachmentKey]struct{}, error) { return <-sets, nil },
-		func() { changes <- struct{}{} })
+	go h.follow(ctx, refresh, readFrom(sets), func() { changes <- struct{}{} })
 	wait := func(what string) {
 		t.Helper()
 		select {

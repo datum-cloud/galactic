@@ -34,6 +34,7 @@ const (
 	testVPCID  = "7vpcid"
 	testAttID  = "3attid"
 	testNode   = "node-1"
+	testRouter = "router-1"
 	testPrefix = "192.0.2.0/24"
 	poolLabel  = "pool"
 	shardA     = "shard-a"
@@ -415,7 +416,7 @@ func newAdv(block, eligible string) *bgpv1alpha1.BGPAdvertisement {
 			Annotations: map[string]string{},
 		},
 		Spec: bgpv1alpha1.BGPAdvertisementSpec{
-			RouterRef: bgpv1alpha1.RouterRef{Name: "router-1"},
+			RouterRef: bgpv1alpha1.RouterRef{Name: testRouter},
 			Prefixes:  []bgpv1alpha1.Prefix{bgpv1alpha1.Prefix(block)},
 			VRFID:     &vrf, Function: &fn,
 		},
@@ -436,7 +437,7 @@ func newAdv(block, eligible string) *bgpv1alpha1.BGPAdvertisement {
 
 func newRouter() *bgpv1alpha1.BGPRouter {
 	return &bgpv1alpha1.BGPRouter{
-		ObjectMeta: metav1.ObjectMeta{Namespace: testSysNS, Name: "router-1"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: testSysNS, Name: testRouter},
 		Spec:       bgpv1alpha1.BGPRouterSpec{SRv6Locator: "fc00:0:1::/48", NodeID: 1},
 	}
 }

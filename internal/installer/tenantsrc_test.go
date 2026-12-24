@@ -67,8 +67,8 @@ func hostLink(vpcAttachment string, index, master int) netlink.Link {
 	}}
 }
 
-func vrfLink(index int) netlink.Link {
-	return &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "vrf0", Index: index}, Table: 100}
+func vrfLink() netlink.Link {
+	return &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "vrf0", Index: 5}, Table: 100}
 }
 
 func newAdvReader(t *testing.T, synced bool, objs ...client.Object) *fakeAdvReader {
@@ -85,7 +85,7 @@ func TestTenantAttachmentSource(t *testing.T) {
 	)
 	src := &tenantAttachmentSource{reader: reader, nodeName: tsNode, listLinks: func() ([]netlink.Link, error) {
 		return []netlink.Link{
-			vrfLink(5),
+			vrfLink(),
 			hostLink("pl", 10, 5), hostLink("tap", 11, 5), hostLink("two", 12, 5), hostLink("v4", 13, 5),
 			hostLink("na", 14, 5),
 			hostLink("ml", 15, 0),
@@ -124,7 +124,7 @@ func TestTenantAttachmentSource(t *testing.T) {
 func TestTenantAttachmentSourceWarnsOnceAboutAnUnparsablePrefix(t *testing.T) {
 	reader := newAdvReader(t, true, tsAdvertisement("pl", nil, tsBlockA, "not-a-prefix"))
 	src := &tenantAttachmentSource{reader: reader, nodeName: tsNode, listLinks: func() ([]netlink.Link, error) {
-		return []netlink.Link{vrfLink(5), hostLink("pl", 10, 5)}, nil
+		return []netlink.Link{vrfLink(), hostLink("pl", 10, 5)}, nil
 	}}
 	for range 3 {
 		got, err := src.Attachments(context.Background())
@@ -604,7 +604,7 @@ func TestStartTenantSrcGivesTheReconcilerTheRuleHolder(t *testing.T) {
 	filter, _ := tenantsrcmap.NewFake()
 	tenantSrcTableFn = func(*prog.UsidObjects) tenantsrc.Table { return filter }
 	tenantSrcListLinks = func() ([]netlink.Link, error) {
-		return []netlink.Link{vrfLink(5), hostLink("hd", 10, 5), hostLink("pr", 11, 5)}, nil
+		return []netlink.Link{vrfLink(), hostLink("hd", 10, 5), hostLink("pr", 11, 5)}, nil
 	}
 	tenantSrcLinkSubscribe = func(chan<- netlink.LinkUpdate, <-chan struct{}, netlink.LinkSubscribeOptions) error {
 		return errors.New("no netlink in a test")

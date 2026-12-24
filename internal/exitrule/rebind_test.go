@@ -108,7 +108,7 @@ func TestRuleStaysAppliedWhileAPeerIsPendingAndDropsWhenItArrivesUnenforced(t *t
 	}
 
 	here := elsewhere.DeepCopy()
-	here.Spec.RouterRef.Name = "router-1"
+	here.Spec.RouterRef.Name = testRouter
 	if err := e.c.Update(context.Background(), here); err != nil {
 		t.Fatal(err)
 	}
