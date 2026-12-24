@@ -5046,11 +5046,14 @@ static NAT_ALWAYS_INLINE struct conn_value *tenant_error_exit_session(struct ses
 
 // tenant_error_exit_session6 is tenant_error_session for a dedicated IPv6 flow:
 // it returns the live forward row of the dedicated session a tenant's IPv6
-// error quotes, or NULL. The row names the flow's exit address.
+// error quotes, or NULL. The row names the flow's exit address. *refused is 0
+// when the flow has no dedicated session, 1 when it has one that translates
+// nothing, and 2 when the refusal was already counted as a drop here.
 static NAT_ALWAYS_INLINE struct exit_conn_value *tenant_error_exit_session6(struct session_scratch *ss,
 									     const struct nat_ip6hdr *quoted,
 									     const __be16 *ports, __u32 tenant_arg,
-									     const __u8 tenant_usid[16])
+									     const __u8 tenant_usid[16],
+									     int *refused)
 {
 	struct conn_key *fwd_key = &ss->fwd;
 	__builtin_memset(fwd_key, 0, sizeof(*fwd_key));
@@ -5077,9 +5080,19 @@ static NAT_ALWAYS_INLINE struct exit_conn_value *tenant_error_exit_session6(stru
 	rev_key->sport = fv->val.dest_port;
 	rev_key->dport = fv->val.shard_port;
 
-	struct exit_conn_value *rv = exit_session_lookup(rev_key, now_ns);
-	if (!rv || !owns_session(&rv->val, fwd_key))
+	// The reverse row is found, and owned, through the same checks a reply gets
+	// (exit_return_lookup6), so an address that is suspended, past its deadline
+	// or held by another rule translates nothing.
+	struct exit_conn_value *rv;
+	int found = exit_return_lookup6(rev_key, 0, 0, &rv);
+	if (found != 0) {
+		*refused = found == -2 ? 2 : 1;
 		return 0;
+	}
+	if (!owns_session(&rv->val, fwd_key)) {
+		*refused = 1;
+		return 0;
+	}
 	return fv;
 }
 
@@ -5173,7 +5186,13 @@ int nat66_tenant_icmp_error(struct xdp_md *ctx)
 	// a dedicated session, the shard's masquerade address otherwise.
 	__u8 pub[16];
 	__be16 shard_port;
-	struct exit_conn_value *xv = tenant_error_exit_session6(ss, quoted, ports, tenant_arg, tenant_usid);
+	int refused = 0;
+	struct exit_conn_value *xv = tenant_error_exit_session6(ss, quoted, ports, tenant_arg, tenant_usid, &refused);
+	if (refused) {
+		if (refused == 1)
+			count_drop(DROP_REASON_NAT_ICMP_UNTRANSLATABLE);
+		return XDP_DROP;
+	}
 	if (xv) {
 		__builtin_memcpy(pub, xv->exit_addr, 16);
 		shard_port = xv->val.shard_port;

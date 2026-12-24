@@ -351,7 +351,10 @@ open flows are not affected. A reply is claimed at ingress by its destination,
 the shared address or any live or draining exit address, and a reply to an
 exit address with no session is dropped as `nat66_no_return_conn`; a ping to an
 exit address is not answered. A Packet Too Big about a dedicated flow, whether
-the shard sends it or a tenant does, comes from the flow's own exit address. A
+the shard sends it or a tenant does, comes from the flow's own exit address. An
+error a workload sends about an IPv6 dedicated flow goes through the check a
+reply gets: it is refused as untranslatable when the address is suspended, past
+its deadline or held by another rule. A
 dedicated session takes a place against its rule's budget; a flow refused for
 the budget or a full table, or finding every candidate port to its destination
 held, is dropped and counted as `exit_budget`, `exit_table_full` or

@@ -349,3 +349,59 @@ func TestExit66_ErrorQuotingAnotherWorkloadsAddressIsRefused(t *testing.T) {
 		t.Errorf("error destination = %v, want the second workload", got)
 	}
 }
+
+// workloadError sends the Packet Too Big the workload sends the peer about a
+// packet it received from the peer, quoting the peer's packet to the workload's
+// port.
+func (f nat66Fixture) workloadError(t *testing.T) (uint32, []byte) {
+	t.Helper()
+	quoted := f.peerQuote(t, f.peer, encappedSrcPort)
+	return f.run(t, f.tenantError(f.peer, icmpv6PacketTooBig, 0, 1280, quoted))
+}
+
+// TestExit66_WorkloadErrorGoesThroughTheReturnCheck covers the errors a workload
+// sends about a dedicated flow whose address can no longer carry it: they are
+// refused as a reply to it would be, rather than sent from an address that is
+// suspended or that another rule holds.
+func TestExit66_WorkloadErrorGoesThroughTheReturnCheck(t *testing.T) {
+	t.Run("SuspendedAddress", func(t *testing.T) {
+		f := newExit66(t, "2001:db8:e1::/96")
+		f.leaves(t, f.backend, f.peer)
+		// Sanity: the error is translated while the address is live.
+		ret, _ := f.workloadError(t)
+		assertLeftFromDatapath(t, ret)
+
+		putExitAddr(t, f.objs, "2001:db8:e1::5/128", exitRuleA, ExitAddrFlagSuspended, 0)
+		untranslatable := dropReason(t, f.objs, DropReasonNatICMPUntranslatable)
+		ret, _ = f.workloadError(t)
+		if ret != xdpDrop {
+			t.Fatalf("error about a flow on a suspended address: verdict %d, want XDP_DROP", ret)
+		}
+		if got := dropReason(t, f.objs, DropReasonNatExitSuspended); got != 1 {
+			t.Errorf("exit_suspended = %d, want 1", got)
+		}
+		if got := dropReason(t, f.objs, DropReasonNatICMPUntranslatable); got != untranslatable {
+			t.Errorf("icmp_untranslatable rose from %d to %d: the drop was counted twice", untranslatable, got)
+		}
+	})
+
+	t.Run("PrefixMovedToAnotherRule", func(t *testing.T) {
+		f := newExit66(t, "2001:db8:e1::/96")
+		f.leaves(t, f.backend, f.peer)
+		ret, _ := f.workloadError(t)
+		assertLeftFromDatapath(t, ret)
+
+		// Rule B holds the prefix now, and the first rule's session still names
+		// the address.
+		putExitRule(t, f.objs, exitRuleB, 100)
+		putExitAddr(t, f.objs, "2001:db8:e1::/96", exitRuleB, 0, 0)
+		untranslatable := dropReason(t, f.objs, DropReasonNatICMPUntranslatable)
+		ret, _ = f.workloadError(t)
+		if ret != xdpDrop {
+			t.Fatalf("error about a flow on an address of another rule: verdict %d, want XDP_DROP", ret)
+		}
+		if got := dropReason(t, f.objs, DropReasonNatICMPUntranslatable); got != untranslatable+1 {
+			t.Errorf("icmp_untranslatable = %d, want %d", got, untranslatable+1)
+		}
+	})
+}
