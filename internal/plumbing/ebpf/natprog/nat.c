@@ -4638,6 +4638,55 @@ static NAT_ALWAYS_INLINE struct conn_value *tenant_error_session(struct session_
 	return fv;
 }
 
+// tenant_error_exit_session is tenant_error_session for a flow that left from a
+// dedicated IPv4 address: it returns the live forward row's translation, or
+// NULL. The exit address is the low 32 bits of the workload address the error
+// quotes, and the reverse row is found, and owned, through the same checks a
+// reply gets (exit_return_lookup), so an address that is suspended or held by
+// another rule translates nothing. *exit4 is the exit address. *counted is set
+// when the refusal was already counted as a drop here.
+static NAT_ALWAYS_INLINE struct conn_value *tenant_error_exit_session(struct session_scratch *ss,
+								      const struct nat_ip6hdr *quoted,
+								      const __be16 *ports, __u32 tenant_arg,
+								      const __u8 tenant_usid[16], __be32 *exit4,
+								      int *counted)
+{
+	struct conn_key *fwd_key = &ss->fwd;
+	__builtin_memset(fwd_key, 0, sizeof(*fwd_key));
+	fwd_key->family = NAT_FAMILY_V4;
+	fwd_key->proto = quoted->nexthdr;
+	fwd_key->tenant_arg = (__u16) tenant_arg;
+	__builtin_memcpy(fwd_key->saddr, quoted->daddr, 16);
+	fwd_key->sport = ports[1];
+	__builtin_memcpy(fwd_key->daddr, quoted->saddr, 16);
+	fwd_key->dport = ports[0];
+	__builtin_memcpy(fwd_key->encap_src, tenant_usid, 16);
+
+	struct exit_conn_value *fwd = bpf_map_lookup_elem(&nat_exit_conn_table, fwd_key);
+	if (!fwd || !(fwd->flags & NAT_EXIT_ROW_FWD))
+		return 0;
+
+	__builtin_memcpy(exit4, &quoted->daddr[12], 4);
+	struct conn_key *rev_key = &ss->rev;
+	__builtin_memset(rev_key, 0, sizeof(*rev_key));
+	rev_key->family = NAT_FAMILY_V4;
+	rev_key->proto = fwd->val.proto;
+	v4_mapped(rev_key->saddr, *(const __be32 *) &fwd->val.dest_addr[12]);
+	v4_mapped(rev_key->daddr, *exit4);
+	rev_key->sport = fwd->val.dest_port;
+	rev_key->dport = fwd->val.shard_port;
+
+	struct exit_conn_value *rev;
+	int found = exit_return_lookup(rev_key, 0, 0, &rev);
+	if (found != 0) {
+		*counted = found == -2;
+		return 0;
+	}
+	if (!owns_session(&rev->val, fwd_key))
+		return 0;
+	return &fwd->val;
+}
+
 // is_icmp6_error reports whether the ICMPv6 message at icmp, if the packet
 // holds one, is an error type.
 static NAT_ALWAYS_INLINE int is_icmp6_error(const struct nat_icmphdr *icmp, void *data_end)
@@ -4944,15 +4993,22 @@ int nat64_tenant_icmp_error(struct xdp_md *ctx)
 		count_drop(DROP_REASON_NAT64_PAT_EXHAUSTED);
 		return XDP_DROP;
 	}
+	__be32 pub4 = cfg->shard_pub_addr4;
 	struct conn_value *fv = tenant_error_session(ss, cfg, NAT_FAMILY_V4, quoted, ports, tenant_arg, tenant_usid);
 	if (!fv) {
-		count_drop(DROP_REASON_NAT_ICMP_UNTRANSLATABLE);
-		return XDP_DROP;
+		// Not a shared flow: it may be a dedicated one, which left from its
+		// exit address and answers from it.
+		int counted = 0;
+		fv = tenant_error_exit_session(ss, quoted, ports, tenant_arg, tenant_usid, &pub4, &counted);
+		if (!fv) {
+			if (!counted)
+				count_drop(DROP_REASON_NAT_ICMP_UNTRANSLATABLE);
+			return XDP_DROP;
+		}
 	}
 	__be16 shard_port = fv->shard_port;
 	__be32 peer4;
 	__builtin_memcpy(&peer4, &fv->dest_addr[12], 4);
-	__be32 pub4 = cfg->shard_pub_addr4;
 
 	// The ICMPv4 message's front: header, the quoted packet's IPv4 header as
 	// the peer sent it, and the first 8 transport bytes.
