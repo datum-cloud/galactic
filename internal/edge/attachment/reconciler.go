@@ -622,6 +622,9 @@ func (r *Reconciler) awaitRelease(ctx context.Context, att *galacticv1alpha1.Edg
 			return ctrl.Result{RequeueAfter: min(left, releaseRecheck)}, nil
 		}
 	}
+	// A new leader finds the condition set by the last one and records no
+	// second Event for the same attachment.
+	already := meta.IsStatusConditionTrue(att.Status.Conditions, galacticv1alpha1.EdgeAttachmentReleaseStuck)
 	msg := fmt.Sprintf("node %s has not reported Released %s after the attachment was deleted; its allocation "+
 		"stays until it does", att.Status.NodeName, r.releaseDeadline())
 	if err := r.setStatus(ctx, att, func(s *galacticv1alpha1.EdgeAttachmentStatus) {
@@ -629,7 +632,7 @@ func (r *Reconciler) awaitRelease(ctx context.Context, att *galacticv1alpha1.Edg
 	}); err != nil {
 		return ctrl.Result{}, err
 	}
-	if r.setStuck(client.ObjectKeyFromObject(att), true) {
+	if r.setStuck(client.ObjectKeyFromObject(att), true) && !already {
 		r.Diag.Failure(att, diag.StageCleanup, ReasonReleaseTimedOut, msg, correlation(att, nil))
 	}
 	return ctrl.Result{RequeueAfter: wait}, nil

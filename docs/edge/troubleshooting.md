@@ -35,9 +35,10 @@ and counts the attachment in
 `galactic_edge_foundation_release_stuck_attachments`. It keeps the attachment's
 address allocation and finalizer until the node reports `Released` or is gone.
 A `galactic-edge` that runs without `--worker-socket` on a node where Galactic
-Worker owns the VPC's scope releases the attachment anyway, but fails its
-health check and reports `Programmed` False with reason `OwnershipUnavailable`
-for live attachments there until it runs with the flag.
+Worker owns the VPC's scope releases the attachment anyway. Its `scope-ownership`
+health check fails and names the flag, which fails the liveness probe, so the
+kubelet restarts the pod until the agent runs with the flag. Live attachments
+there report `Programmed` False with reason `OwnershipUnavailable`.
 
 Each failure records one Event when it starts, not one per retry, and adds
 one to `galactic_edge_foundation_failures_total{stage, reason}`. A claim waiting to

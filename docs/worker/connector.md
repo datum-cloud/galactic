@@ -157,8 +157,11 @@ scopes with a local workload. On a node where Worker runs, run galactic-edge
 with `--worker-socket` by composing `config/galactic-edge/worker`
 (`tests/manifests/worker-profiles/edge` renders it). Without the flag, the
 agent cannot program a Worker-owned scope. It still releases a deleted
-attachment's link, pod device and gate rows, fails its health check, and
-names the flag in the message.
+attachment's link, pod device and gate rows, and fails its health check with a
+message that names the flag. The check is on `/healthz`, so the kubelet restarts
+the pod until the flag is set. Do not drop the flag from a running node without
+a handback ([Rollback](#rollback)): Worker keeps the claims it holds for the
+agent's links.
 
 The gate scope changes in both modes, and no gate row is stranded by it. A
 scope is only the lock gate writes take. The rows stay in the same pinned
