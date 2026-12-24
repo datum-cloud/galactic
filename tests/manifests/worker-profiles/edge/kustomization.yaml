@@ -1,0 +1,29 @@
+# galactic-edge in Worker mode: the edge node agent DaemonSet composed with
+# config/galactic-edge/worker, beside Galactic Worker. task test:manifests
+# renders it, and hack/check-privileges compares every container and role it
+# grants with privileges.yaml beside it. A deployment sets its own fabric MTU
+# and pins its images.
+resources:
+  - ../../../../config/galactic-system
+  - ../../../../config/galactic-edge
+  - ../../../../config/galactic-edge/base
+  - ../../../../config/galactic-worker
+  - ../../../../config/galactic-worker/base
+components:
+  - ../../../../config/galactic-edge/worker
+patches:
+  # The attachment MTU is per cell; the fixture names one.
+  - target:
+      kind: DaemonSet
+      name: galactic-edge
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: GALACTIC_EDGE_MTU
+          value: "1400"
+images:
+  - name: ghcr.io/datum-cloud/galactic-edge
+    newTag: v0.0.0-main
+  - name: ghcr.io/datum-cloud/galactic-worker
+    newTag: v0.0.0-main

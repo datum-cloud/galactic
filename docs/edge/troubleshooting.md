@@ -29,6 +29,15 @@ An admitted attachment whose authority ends, because its service, pod,
 instance or grant went away, gets `Draining` True and an `Admission` Event
 that names the reason and the drain deadline. Core deletes it at that
 deadline and holds it with its finalizer until its node reports `Released`.
+If the node has not reported it 10 minutes after the deletion, core sets
+`ReleaseStuck` True with reason `ReleaseTimedOut`, records one `Cleanup` Event
+and counts the attachment in
+`galactic_edge_foundation_release_stuck_attachments`. It keeps the attachment's
+address allocation and finalizer until the node reports `Released` or is gone.
+A `galactic-edge` that runs without `--worker-socket` on a node where Galactic
+Worker owns the VPC's scope releases the attachment anyway, but fails its
+health check and reports `Programmed` False with reason `OwnershipUnavailable`
+for live attachments there until it runs with the flag.
 
 Each failure records one Event when it starts, not one per retry, and adds
 one to `galactic_edge_foundation_failures_total{stage, reason}`. A claim waiting to

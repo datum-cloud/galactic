@@ -55,6 +55,7 @@ const (
 	ReasonPoolExhausted    = "PoolExhausted"
 	ReasonAddressConflict  = "AddressConflict"
 	ReasonPlacementChanged = "PlacementChanged"
+	ReasonReleaseTimedOut  = "ReleaseTimedOut"
 )
 
 // Timing of retries the reconciler schedules itself. Watches on every input
@@ -64,6 +65,10 @@ const (
 	transientRetry = 2 * time.Second
 	releaseRecheck = time.Minute
 )
+
+// DefaultReleaseDeadline is how long a deleted attachment waits for its node
+// to report Released before the reconciler marks it ReleaseStuck.
+const DefaultReleaseDeadline = 10 * time.Minute
 
 // defaultDrain is the drain window when the service sets none, or is gone.
 const defaultDrain = 30 * time.Second
@@ -85,6 +90,10 @@ type Reconciler struct {
 	// Diag records attachments refused admission or allocation, and admitted
 	// attachments whose authority ended.
 	Diag *diag.Recorder
+	// ReleaseDeadline is how long a deleted attachment may wait for its node
+	// to report Released before it gets the ReleaseStuck condition and counts
+	// in the stuck-release metric. Zero means DefaultReleaseDeadline.
+	ReleaseDeadline time.Duration
 
 	mu    sync.Mutex
 	auths map[types.NamespacedName]*admission.Authorization
@@ -93,6 +102,8 @@ type Reconciler struct {
 	ended chan event.GenericEvent
 	// stopped closes with the manager, releasing waiters on ended.
 	stopped <-chan struct{}
+	// stuck holds the deleted attachments past their release deadline.
+	stuck map[types.NamespacedName]bool
 }
 
 // refusal is why an attachment cannot be admitted or allocated now.
@@ -119,6 +130,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err := r.APIReader.Get(ctx, req.NamespacedName, &att); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.forget(req.NamespacedName)
+			r.setStuck(req.NamespacedName, false)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -574,7 +586,7 @@ func (r *Reconciler) finish(ctx context.Context, att *galacticv1alpha1.EdgeAttac
 		var node corev1.Node
 		err := r.APIReader.Get(ctx, client.ObjectKey{Name: att.Status.NodeName}, &node)
 		if err == nil {
-			return ctrl.Result{RequeueAfter: releaseRecheck}, nil
+			return r.awaitRelease(ctx, att)
 		}
 		if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, err
@@ -586,7 +598,62 @@ func (r *Reconciler) finish(ctx context.Context, att *galacticv1alpha1.EdgeAttac
 	before := att.DeepCopy()
 	controllerutil.RemoveFinalizer(att, galacticv1alpha1.EdgeAttachmentFinalizer)
 	err := r.Client.Patch(ctx, att, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+	r.setStuck(client.ObjectKeyFromObject(att), false)
 	return ctrl.Result{}, client.IgnoreNotFound(err)
+}
+
+func (r *Reconciler) releaseDeadline() time.Duration {
+	if r.ReleaseDeadline > 0 {
+		return r.ReleaseDeadline
+	}
+	return DefaultReleaseDeadline
+}
+
+// awaitRelease holds a deleted attachment while its node has not reported
+// Released. Once the release deadline passes, it sets ReleaseStuck on the
+// attachment and counts it in the stuck-release metric, so a node that cannot
+// release shows up without anyone reading each attachment. It keeps waiting:
+// the allocation is freed only when the node reports Released or is gone.
+func (r *Reconciler) awaitRelease(ctx context.Context, att *galacticv1alpha1.EdgeAttachment) (ctrl.Result, error) {
+	wait := releaseRecheck
+	if att.DeletionTimestamp != nil {
+		left := r.releaseDeadline() - r.now().Sub(att.DeletionTimestamp.Time)
+		if left > 0 {
+			return ctrl.Result{RequeueAfter: min(left, releaseRecheck)}, nil
+		}
+	}
+	msg := fmt.Sprintf("node %s has not reported Released %s after the attachment was deleted; its allocation "+
+		"stays until it does", att.Status.NodeName, r.releaseDeadline())
+	if err := r.setStatus(ctx, att, func(s *galacticv1alpha1.EdgeAttachmentStatus) {
+		setCondition(s, galacticv1alpha1.EdgeAttachmentReleaseStuck, metav1.ConditionTrue, ReasonReleaseTimedOut, msg)
+	}); err != nil {
+		return ctrl.Result{}, err
+	}
+	if r.setStuck(client.ObjectKeyFromObject(att), true) {
+		r.Diag.Failure(att, diag.StageCleanup, ReasonReleaseTimedOut, msg, correlation(att, nil))
+	}
+	return ctrl.Result{RequeueAfter: wait}, nil
+}
+
+// setStuck records whether key is a deleted attachment past its release
+// deadline, publishes the count, and reports whether key just became stuck.
+func (r *Reconciler) setStuck(key types.NamespacedName, stuck bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	was := r.stuck[key]
+	if was == stuck {
+		return false
+	}
+	if stuck {
+		if r.stuck == nil {
+			r.stuck = map[types.NamespacedName]bool{}
+		}
+		r.stuck[key] = true
+	} else {
+		delete(r.stuck, key)
+	}
+	r.Diag.ReleaseStuck(len(r.stuck))
+	return stuck
 }
 
 // free removes the attachment's allocation from its service, if both remain.

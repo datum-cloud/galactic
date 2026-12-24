@@ -110,9 +110,11 @@ func New(role string) (*diag.Recorder, *Recorder, prometheus.Gatherer) {
 	})
 }
 
-// foundationCounters are the series diag.Metrics exports.
+// foundationCounters are the series diag.Metrics exports, counters and the
+// stuck-release gauge.
 var foundationCounters = []string{
 	"galactic_edge_foundation_failures_total",
 	"galactic_edge_foundation_gate_closures_total",
 	"galactic_edge_foundation_cleanup_failures_total",
+	"galactic_edge_foundation_release_stuck_attachments",
 }

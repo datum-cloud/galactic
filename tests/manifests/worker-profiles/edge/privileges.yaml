@@ -1,0 +1,259 @@
+# Privileges the rendered manifests beside this file grant, checked by
+# hack/check-privileges in task test:manifests. Review every change.
+# Regenerate with check-privileges -write, then task lint-fix.
+bindings:
+  ClusterRoleBinding/galactic-controller-edge:
+    - ServiceAccount/galactic-system/galactic-controller -> ClusterRole/galactic-controller-edge
+  ClusterRoleBinding/galactic-edge:
+    - ServiceAccount/galactic-system/galactic-edge -> ClusterRole/galactic-edge
+  ClusterRoleBinding/galactic-worker:
+    - ServiceAccount/galactic-system/galactic-worker -> ClusterRole/galactic-worker
+  RoleBinding/galactic-system/galactic-controller-edge-listener:
+    - ServiceAccount/galactic-system/galactic-controller -> Role/galactic-controller-edge-listener
+  RoleBinding/galactic-system/galactic-controller-edge-publication:
+    - ServiceAccount/galactic-system/galactic-controller -> Role/galactic-controller-edge-publication
+  RoleBinding/galactic-system/galactic-edge-vpc-state:
+    - ServiceAccount/galactic-system/galactic-edge -> Role/galactic-edge-vpc-state
+  RoleBinding/galactic-system/galactic-worker:
+    - ServiceAccount/galactic-system/galactic-worker -> Role/galactic-worker
+roles:
+  ClusterRole/galactic-controller-edge:
+    - admissionregistration.k8s.io/validatingadmissionpolicybindings:create
+    - admissionregistration.k8s.io/validatingadmissionpolicybindings:delete
+    - admissionregistration.k8s.io/validatingadmissionpolicybindings:get
+    - admissionregistration.k8s.io/validatingadmissionpolicybindings:list
+    - admissionregistration.k8s.io/validatingadmissionpolicybindings:patch
+    - admissionregistration.k8s.io/validatingadmissionpolicybindings:update
+    - admissionregistration.k8s.io/validatingadmissionpolicybindings:watch
+    - coordination.k8s.io/leases:get
+    - coordination.k8s.io/leases:list
+    - coordination.k8s.io/leases:patch
+    - coordination.k8s.io/leases:update
+    - coordination.k8s.io/leases:watch
+    - core/nodes:get
+    - core/nodes:list
+    - core/nodes:watch
+    - galactic.datumapis.com/bgpvrfinstances:get
+    - galactic.datumapis.com/bgpvrfinstances:list
+    - galactic.datumapis.com/bgpvrfinstances:watch
+    - galactic.datumapis.com/edgeattachments/status:get
+    - galactic.datumapis.com/edgeattachments/status:patch
+    - galactic.datumapis.com/edgeattachments:delete
+    - galactic.datumapis.com/edgeattachments:get
+    - galactic.datumapis.com/edgeattachments:list
+    - galactic.datumapis.com/edgeattachments:patch
+    - galactic.datumapis.com/edgeattachments:update
+    - galactic.datumapis.com/edgeattachments:watch
+    - galactic.datumapis.com/edgeinstances:delete
+    - galactic.datumapis.com/edgeinstances:get
+    - galactic.datumapis.com/edgeinstances:list
+    - galactic.datumapis.com/edgeinstances:watch
+    - galactic.datumapis.com/edgelisteners:get
+    - galactic.datumapis.com/edgelisteners:list
+    - galactic.datumapis.com/edgelisteners:watch
+    - galactic.datumapis.com/edgeproviderapprovals:get
+    - galactic.datumapis.com/edgeproviderapprovals:list
+    - galactic.datumapis.com/edgeproviderapprovals:watch
+    - galactic.datumapis.com/edgeproviders/finalizers:update
+    - galactic.datumapis.com/edgeproviders/status:patch
+    - galactic.datumapis.com/edgeproviders:get
+    - galactic.datumapis.com/edgeproviders:list
+    - galactic.datumapis.com/edgeproviders:patch
+    - galactic.datumapis.com/edgeproviders:update
+    - galactic.datumapis.com/edgeproviders:watch
+    - galactic.datumapis.com/edgerouteindices:create
+    - galactic.datumapis.com/edgerouteindices:get
+    - galactic.datumapis.com/edgerouteindices:list
+    - galactic.datumapis.com/edgerouteindices:patch
+    - galactic.datumapis.com/edgerouteindices:update
+    - galactic.datumapis.com/edgerouteindices:watch
+    - galactic.datumapis.com/edgeroutes/status:get
+    - galactic.datumapis.com/edgeroutes/status:patch
+    - galactic.datumapis.com/edgeroutes/status:update
+    - galactic.datumapis.com/edgeroutes:delete
+    - galactic.datumapis.com/edgeroutes:get
+    - galactic.datumapis.com/edgeroutes:list
+    - galactic.datumapis.com/edgeroutes:watch
+    - galactic.datumapis.com/edgeservices/status:get
+    - galactic.datumapis.com/edgeservices/status:patch
+    - galactic.datumapis.com/edgeservices/status:update
+    - galactic.datumapis.com/edgeservices:get
+    - galactic.datumapis.com/edgeservices:list
+    - galactic.datumapis.com/edgeservices:watch
+    - galactic.datumapis.com/vpcs:get
+    - galactic.datumapis.com/vpcs:list
+    - galactic.datumapis.com/vpcs:watch
+    - rbac.authorization.k8s.io/clusterroles[galactic-edge-provider]:bind
+    - rbac.authorization.k8s.io/rolebindings:create
+    - rbac.authorization.k8s.io/rolebindings:delete
+    - rbac.authorization.k8s.io/rolebindings:get
+    - rbac.authorization.k8s.io/rolebindings:list
+    - rbac.authorization.k8s.io/rolebindings:patch
+    - rbac.authorization.k8s.io/rolebindings:update
+    - rbac.authorization.k8s.io/rolebindings:watch
+  ClusterRole/galactic-edge:
+    - coordination.k8s.io/leases:get
+    - coordination.k8s.io/leases:list
+    - coordination.k8s.io/leases:watch
+    - events.k8s.io/events:create
+    - events.k8s.io/events:patch
+    - galactic.datumapis.com/edgeattachments/status:get
+    - galactic.datumapis.com/edgeattachments/status:patch
+    - galactic.datumapis.com/edgeattachments:get
+    - galactic.datumapis.com/edgeattachments:list
+    - galactic.datumapis.com/edgeattachments:watch
+    - galactic.datumapis.com/edgeinstances:get
+    - galactic.datumapis.com/edgeinstances:list
+    - galactic.datumapis.com/edgeinstances:watch
+    - galactic.datumapis.com/edgeproviders:get
+    - galactic.datumapis.com/edgeproviders:list
+    - galactic.datumapis.com/edgeproviders:watch
+    - galactic.datumapis.com/edgeroutes/status:get
+    - galactic.datumapis.com/edgeroutes/status:patch
+    - galactic.datumapis.com/edgeroutes:get
+    - galactic.datumapis.com/edgeroutes:list
+    - galactic.datumapis.com/edgeroutes:watch
+    - galactic.datumapis.com/edgeservices:get
+    - galactic.datumapis.com/edgeservices:list
+    - galactic.datumapis.com/edgeservices:watch
+  ClusterRole/galactic-edge-listener-authority:
+    - galactic.datumapis.com/edgelisteners:create
+    - galactic.datumapis.com/edgelisteners:delete
+    - galactic.datumapis.com/edgelisteners:get
+    - galactic.datumapis.com/edgelisteners:list
+    - galactic.datumapis.com/edgelisteners:patch
+    - galactic.datumapis.com/edgelisteners:update
+    - galactic.datumapis.com/edgelisteners:watch
+  ClusterRole/galactic-edge-provider:
+    - coordination.k8s.io/leases:create
+    - coordination.k8s.io/leases:get
+    - coordination.k8s.io/leases:patch
+    - coordination.k8s.io/leases:update
+    - galactic.datumapis.com/edgeattachments/status:get
+    - galactic.datumapis.com/edgeattachments/status:patch
+    - galactic.datumapis.com/edgeattachments/status:update
+    - galactic.datumapis.com/edgeattachments:create
+    - galactic.datumapis.com/edgeattachments:delete
+    - galactic.datumapis.com/edgeattachments:get
+    - galactic.datumapis.com/edgeattachments:list
+    - galactic.datumapis.com/edgeattachments:watch
+    - galactic.datumapis.com/edgeinstances:create
+    - galactic.datumapis.com/edgeinstances:delete
+    - galactic.datumapis.com/edgeinstances:get
+    - galactic.datumapis.com/edgeinstances:list
+    - galactic.datumapis.com/edgeinstances:watch
+    - galactic.datumapis.com/edgeroutes:create
+    - galactic.datumapis.com/edgeroutes:delete
+    - galactic.datumapis.com/edgeroutes:get
+    - galactic.datumapis.com/edgeroutes:list
+    - galactic.datumapis.com/edgeroutes:update
+    - galactic.datumapis.com/edgeroutes:watch
+  ClusterRole/galactic-worker:
+    - authentication.k8s.io/tokenreviews:create
+    - galactic.datumapis.com/bgprouters:get
+    - galactic.datumapis.com/bgprouters:list
+    - galactic.datumapis.com/bgprouters:watch
+    - galactic.datumapis.com/edgeattachments:get
+    - galactic.datumapis.com/edgeattachments:list
+    - galactic.datumapis.com/edgeattachments:watch
+    - galactic.datumapis.com/egressshards:get
+    - galactic.datumapis.com/egressshards:list
+    - galactic.datumapis.com/egressshards:watch
+    - galactic.datumapis.com/servicevipbindings:get
+    - galactic.datumapis.com/servicevipbindings:list
+    - galactic.datumapis.com/servicevipbindings:watch
+    - galactic.datumapis.com/vpcattachments:get
+    - galactic.datumapis.com/vpcattachments:list
+    - galactic.datumapis.com/vpcattachments:watch
+  Role/galactic-system/galactic-controller-edge-listener:
+    - galactic.datumapis.com/edgelisteners/finalizers:update
+    - galactic.datumapis.com/edgelisteners/status:patch
+    - galactic.datumapis.com/edgelisteners:patch
+    - galactic.datumapis.com/networkservices:create
+    - galactic.datumapis.com/networkservices:delete
+    - galactic.datumapis.com/networkservices:update
+    - galactic.datumapis.com/vpcs/status:get
+    - galactic.datumapis.com/vpcs/status:patch
+    - galactic.datumapis.com/vpcs/status:update
+    - galactic.datumapis.com/vpcs:create
+    - galactic.datumapis.com/vpcs:delete
+    - galactic.datumapis.com/vpcs:patch
+    - galactic.datumapis.com/vpcs:update
+  Role/galactic-system/galactic-controller-edge-publication:
+    - galactic.datumapis.com/bgpadvertisements:create
+    - galactic.datumapis.com/bgpadvertisements:delete
+    - galactic.datumapis.com/bgpadvertisements:get
+    - galactic.datumapis.com/bgpadvertisements:list
+    - galactic.datumapis.com/bgpadvertisements:patch
+    - galactic.datumapis.com/bgpadvertisements:update
+    - galactic.datumapis.com/bgpadvertisements:watch
+  Role/galactic-system/galactic-edge-vpc-state:
+    - galactic.datumapis.com/bgpadvertisements:get
+    - galactic.datumapis.com/bgprouters:list
+    - galactic.datumapis.com/bgpvrfinstances:create
+    - galactic.datumapis.com/bgpvrfinstances:get
+    - galactic.datumapis.com/bgpvrfinstances:list
+    - galactic.datumapis.com/bgpvrfinstances:update
+  Role/galactic-system/galactic-worker:
+    - galactic.datumapis.com/bgpadvertisements:delete
+    - galactic.datumapis.com/bgpadvertisements:get
+    - galactic.datumapis.com/bgpadvertisements:list
+    - galactic.datumapis.com/bgpvrfinstances:create
+    - galactic.datumapis.com/bgpvrfinstances:delete
+    - galactic.datumapis.com/bgpvrfinstances:get
+    - galactic.datumapis.com/bgpvrfinstances:list
+    - galactic.datumapis.com/bgpvrfinstances:update
+workerAllowlist:
+  galactic-system/galactic-edge:
+    - local.routed_link
+  galactic-system/galactic-gateway:
+    - fabric.srv6
+    - local.tap
+  galactic-system/galactic-nat:
+    - egressShardClaims
+    - fabric.srv6
+    - local.veth_pair
+  galactic-system/galactic-router:
+    - fabric.routes
+workloads:
+  DaemonSet/galactic-system/galactic-edge:
+    containers:
+      galactic-edge:
+        allowPrivilegeEscalation: true
+        capabilities:
+          - BPF
+          - NET_ADMIN
+          - SYS_ADMIN
+        dropsAll: true
+        hostPaths:
+          - /dev/net/tun:rw
+          - /proc/sys:rw
+          - /run/containerd/containerd.sock:rw
+          - /run/galactic-worker:rw
+          - /sys/fs/bpf:rw
+          - /var/lib/cni/galactic-vrf:rw
+          - /var/lib/galactic-edge/ownership:rw
+          - /var/run/netns:rw
+        runAsGroup: image
+        runAsUser: "0"
+        writableRootFilesystem: true
+    hostNetwork: true
+  DaemonSet/galactic-system/galactic-worker:
+    containers:
+      galactic-worker:
+        capabilities:
+          - BPF
+          - NET_ADMIN
+        dropsAll: true
+        hostPaths:
+          - /run/galactic-worker:rw
+          - /run/galactic:rw
+          - /sys/fs/bpf:rw
+          - /var/lib/cni/galactic-vrf:rw
+          - /var/lib/galactic-edge/ownership:rw
+          - /var/lib/galactic-worker:rw
+          - /var/run/netns
+        runAsGroup: "65441"
+        runAsUser: "0"
+    hostNetwork: true
+    hostPID: true

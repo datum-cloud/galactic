@@ -284,6 +284,8 @@ roles:
     - galactic.datumapis.com/bgpvrfinstances:list
     - galactic.datumapis.com/bgpvrfinstances:update
 workerAllowlist:
+  galactic-system/galactic-edge:
+    - local.routed_link
   galactic-system/galactic-gateway:
     - fabric.srv6
     - local.tap
