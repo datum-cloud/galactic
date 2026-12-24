@@ -776,21 +776,25 @@ func TestSharedRecoveryOfEveryShardMovesNoWorkload(t *testing.T) {
 	apart = setShard(apart, "c", func(s *Shard) { s.CandidateSince = now.Add(2 * time.Minute) })
 
 	queued := 0
-	for i := 0; i < 300; i++ {
+	times := []time.Time{now.Add(10 * time.Second), now.Add(hold + 5*time.Second), now.Add(hold + 15*time.Second)}
+	for i := range 300 {
 		w := rule("ns", fmt.Sprintf("nic-%d", i)).Workload
 		want := Rank(w, list)
-		for _, at := range []time.Time{now.Add(10 * time.Second), now.Add(hold + 5*time.Second), now.Add(hold + 15*time.Second)} {
+		for _, at := range times {
 			got, _ := order(w, together, at, hold)
 			for n := range want {
 				if got[n].Name != want[n].Name {
-					t.Fatalf("workload %d at %v: order %s, want rank order %s", i, at.Sub(now), shardNames(got), shardNames(want))
+					t.Fatalf("workload %d at %v: order %s, want rank order %s",
+						i, at.Sub(now), shardNames(got), shardNames(want))
 				}
 			}
 		}
-		if _, settledAt := order(w, together, now.Add(10*time.Second), hold); !settledAt.Equal(now.Add(9 * time.Second).Add(hold)) {
+		_, settledAt := order(w, together, times[0], hold)
+		if !settledAt.Equal(now.Add(9 * time.Second).Add(hold)) {
 			t.Fatalf("settledAt = %v, want the end of the last hold", settledAt)
 		}
-		if got, _ := order(w, apart, now.Add(10*time.Second), hold); got[0].Name != "a" || got[1].Name != "b" || got[2].Name != "c" {
+		got, _ := order(w, apart, times[0], hold)
+		if got[0].Name != "a" || got[1].Name != "b" || got[2].Name != "c" {
 			queued++
 		}
 	}
