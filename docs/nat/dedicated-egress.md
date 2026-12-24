@@ -455,10 +455,11 @@ ordinary egress uses.
   takes the workload at once, and a lost held shard is left at once. The hold
   reuses the drain hold, so raising it for long planned drains also keeps
   recovered shards idle for that long. To end a hold early, wait it out.
-  The hold does not cover:
-  - a shard host that crashes, reboots or is cut off, because its status stays
-    `Ready` and failback is immediate (tracked in
-    [#1952](https://github.com/datum-cloud/galactic/issues/1952)),
+  A shard host that crashes, reboots or is cut off is held too: the shard
+  publishes `status.activeSince` when its process starts and when it gets the
+  API server back, and the hold counts from the later of that and the
+  condition times. A cut-off shorter than 10 seconds that fails no write goes
+  unseen. The hold does not cover:
   - the gate switched back on,
   - a shard that regains a rule's entries, and
   - one node's own next-hop flap.

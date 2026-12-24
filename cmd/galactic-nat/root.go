@@ -174,6 +174,7 @@ func runCmd(cfg *config.NATConfig) error {
 		Disabled:       !cfg.DatapathEnabled,
 		DrainHold:      cfg.ExitPlacementDrain,
 		CoverageEvents: coverageEvents,
+		Reader:         mgr.GetAPIReader(),
 	}).SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("setup EgressShard controller: %w", err)
 	}

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -159,11 +160,28 @@ type EgressShardReconciler struct {
 	// so a restarted shard is held. Zero until SetupWithManager sets it.
 	startedAt time.Time
 
-	// apiGap is set when a list or status write failed, so the next status
-	// write that succeeds moves status.activeSince forward: the shard was cut
-	// off from the API server and readers may have lost it too. It is read and
-	// written under syncMu.
-	apiGap bool
+	// Reader reads from the API server directly, not from the cache, so the
+	// reachability probe sees a cut-off the cached client hides. Nil disables
+	// the probe, and a cut-off is then noticed only through a failed status
+	// write.
+	Reader client.Reader
+
+	// ProbeInterval is how often the probe checks the API server. Zero uses
+	// defaultProbeInterval. A cut-off shorter than this can go unseen.
+	ProbeInterval time.Duration
+
+	// gapSeq counts the times this shard's host lost the API server and got it
+	// back: a connectivity error on a status write, and a failed probe followed
+	// by a good one. A shard whose last published sequence differs publishes
+	// activeSince as now.
+	gapSeq atomic.Uint64
+
+	// gapSeen is the gapSeq each shard last published. Guarded by syncMu.
+	gapSeen map[types.NamespacedName]uint64
+
+	// gapEvents carries an event when the probe sees the API server again, so
+	// the shard republishes without waiting for an unrelated event.
+	gapEvents chan event.GenericEvent
 
 	// syncMu serializes syncNode between the controller's reconciles and the
 	// startup sync SetupWithManager registers, which run concurrently.
@@ -246,7 +264,6 @@ func (r *EgressShardReconciler) syncNode(ctx context.Context) error {
 
 	shardList := &bgpv1alpha1.EgressShardList{}
 	if err := r.List(ctx, shardList); err != nil {
-		r.apiGap = true
 		return fmt.Errorf("list EgressShards: %w", err)
 	}
 	var mine []*bgpv1alpha1.EgressShard
@@ -485,22 +502,85 @@ func (r *EgressShardReconciler) publish(ctx context.Context, shard *bgpv1alpha1.
 	// ActiveSince follows the process, not the datapath: it is this process's
 	// start, and moves to now when the API server was lost and is back. Neither
 	// changes Ready, which is why the conditions alone cannot tell readers.
-	gap := r.apiGap
-	r.setActiveSince(shardCopy, gap)
+	key := client.ObjectKeyFromObject(shard)
+	seq := r.gapSeq.Load()
+	r.setActiveSince(shardCopy, r.gapSeen[key] != seq)
 	setEgressShardCondition(shardCopy, r.readyCondition())
 	setEgressShardCondition(shardCopy, programmed)
 
 	if err := r.Status().Update(ctx, shardCopy); err != nil {
-		r.apiGap = true
+		if isConnectivityError(err) {
+			r.gapSeq.Add(1)
+		}
 		return fmt.Errorf("update EgressShard %s/%s status: %w", shard.Namespace, shard.Name, err)
 	}
-	if gap {
-		r.apiGap = false
+	if r.gapSeen == nil {
+		r.gapSeen = map[types.NamespacedName]uint64{}
 	}
+	r.gapSeen[key] = seq
 	if err := r.applyShardAdvertisement(ctx, shardCopy); err != nil {
 		return fmt.Errorf("apply BGPAdvertisement for EgressShard %s/%s: %w", shard.Namespace, shard.Name, err)
 	}
 	return nil
+}
+
+// defaultProbeInterval is how often the reachability probe checks the API
+// server. The cache hides a cut-off and no event arrives while the watch is
+// down, so this is the one timer: stalled-watch detection, not polling for
+// state a watch reports.
+const defaultProbeInterval = 10 * time.Second
+
+// probeTimeout bounds one probe request.
+const probeTimeout = 5 * time.Second
+
+// isConnectivityError reports whether err means the API server could not be
+// reached, as opposed to an answer from it (a conflict, a forbidden, a not
+// found). Only the first means the shard may have been cut off.
+func isConnectivityError(err error) bool {
+	var status apierrors.APIStatus
+	return err != nil && !errors.As(err, &status)
+}
+
+// probeStep checks the API server once. down is whether the previous step
+// found it unreachable. A failed check returns true. A good check after a
+// failed one starts a new gap and sends an event so the shard republishes.
+func (r *EgressShardReconciler) probeStep(ctx context.Context, down bool) bool {
+	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	list := &bgpv1alpha1.EgressShardList{}
+	if err := r.Reader.List(pctx, list, client.Limit(1)); err != nil {
+		if !down {
+			log.FromContext(ctx).Error(err, "egress shard lost the API server", "nodeName", r.NodeName)
+		}
+		return true
+	}
+	if down {
+		r.gapSeq.Add(1)
+		select {
+		case r.gapEvents <- event.GenericEvent{Object: &bgpv1alpha1.EgressShard{}}:
+		default:
+		}
+	}
+	return false
+}
+
+// watchReachability runs probeStep every ProbeInterval until ctx ends.
+func (r *EgressShardReconciler) watchReachability(ctx context.Context) error {
+	interval := r.ProbeInterval
+	if interval <= 0 {
+		interval = defaultProbeInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	down := false
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			down = r.probeStep(ctx, down)
+		}
+	}
 }
 
 func (r *EgressShardReconciler) now() time.Time {
@@ -750,6 +830,12 @@ func (r *EgressShardReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.startedAt.IsZero() {
 		r.startedAt = r.now()
 	}
+	r.gapEvents = make(chan event.GenericEvent, 1)
+	if r.Reader != nil {
+		if err := mgr.Add(manager.RunnableFunc(r.watchReachability)); err != nil {
+			return fmt.Errorf("add API reachability probe: %w", err)
+		}
+	}
 	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 		if !mgr.GetCache().WaitForCacheSync(ctx) {
 			return nil
@@ -770,6 +856,11 @@ func (r *EgressShardReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				return r.nodeShardRequests(ctx)
 			}),
 		)
+	b = b.WatchesRawSource(source.Channel(r.gapEvents, handler.EnqueueRequestsFromMapFunc(
+		func(ctx context.Context, _ client.Object) []ctrlreconcile.Request {
+			return r.nodeShardRequests(ctx)
+		}),
+	))
 	if r.CoverageEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.CoverageEvents, handler.EnqueueRequestsFromMapFunc(
 			func(ctx context.Context, _ client.Object) []ctrlreconcile.Request {
