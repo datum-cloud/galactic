@@ -579,6 +579,8 @@ func (c *Controller) syncPass(ctx context.Context) (Result, error) {
 	// before anything that can fail below.
 	var errs []error
 	if shard.DedicatedDisabled {
+		// A gated shard holds no rule, so no neighbour's grace is running.
+		clear(c.unmarked)
 		if err := c.withdrawGated(ctx, shard); err != nil {
 			errs = append(errs, err)
 			res.Retry = true

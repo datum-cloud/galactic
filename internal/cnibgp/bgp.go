@@ -371,6 +371,11 @@ func publishFenced(
 	// attachment on this VPC and node, like the BGPVRFInstance above.
 	scope := sidecarreturn.Scope{K8s: k8s, Namespace: namespace, Node: nodeName, VPC: cfg.vpc, Router: bgp.routerName}
 	bgp.ownShard = func() (netip.Addr, error) { return ownEgressShard(ctx, k8s, nodeName, namespace) }
+	// The check's row, with the enforce flag, goes in before the egress
+	// program is attached and before the advertisement is visible, so a new
+	// neighbour of a dedicated-address workload is checked from its first
+	// packet.
+	checked := seedTenantSource(ebpfPinDir, cfg.vpc, cfg.vpcAttachment, ipamResult)
 	registered, err := registerEBPFDatapath(
 		bgp, cfg.vpc, cfg.vpcAttachment, cfg.ifaceType, uint16(vrfID), ebpfPinDir, localEgressPrefixes(ipamResult),
 		func(row usidmap.VRFEntry, table uint32) error { return scope.Preserve(ctx, row, table) },
@@ -425,6 +430,13 @@ func publishFenced(
 			}
 			// Prune dead siblings first, so a replaced pod's stale annotation
 			// cannot collide with this ADD's usually identical prefix.
+			// The row is in place and the program is attached, so say it
+			// before the advertisement is visible. The daemon owns the value
+			// afterwards, and an older one rewrites it to "true".
+			if checked && registered {
+				adv.Annotations[crdnames.AnnotationSourceCheckEligible] = crdnames.AnnotationSourceCheckEnforcedValue
+				delete(adv.Annotations, crdnames.AnnotationSourceCheckReason)
+			}
 			pruneDeadContainerAnnotations(adv.Annotations)
 			mergedPrefixes = allAdvertisedPrefixes(adv.Annotations)
 			adv.Spec = buildAdvertisementSpec(bgp.routerName, rtValue, mergedPrefixes, vrfID)

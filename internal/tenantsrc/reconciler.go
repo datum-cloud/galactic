@@ -111,7 +111,7 @@ type Publisher interface {
 // Table is the check's maps. *tenantsrcmap.Filter satisfies it.
 type Table interface {
 	ListBlocks() (map[uint32]tenantsrcmap.Block, error)
-	SyncBlocks(desired map[uint32]tenantsrcmap.Block) (tenantsrcmap.SyncResult, error)
+	SyncBlocksFrom(observed, desired map[uint32]tenantsrcmap.Block) (tenantsrcmap.SyncResult, error)
 	Config() (tenantsrcmap.Config, error)
 	SetConfig(tenantsrcmap.Config) error
 }
@@ -161,6 +161,11 @@ type Snapshot struct {
 	// Attachments is every attachment the pass saw, sorted by VPC then
 	// attachment.
 	Attachments []AttachmentStatus
+	// LateRows counts, since start, the rows with the enforce flag the pass
+	// wrote for a new attachment of an already enforced VPC. galactic-bgp writes
+	// them first; a count that grows means it could not, and the attachment's
+	// advertisement was visible unmarked meanwhile.
+	LateRows uint64
 }
 
 // NotRunning is the snapshot of a check that is configured with mode but not
@@ -195,6 +200,9 @@ type Reconciler struct {
 	// seeded is set once the first pass has told the rule holder which VPCs the
 	// table already enforces.
 	seeded bool
+	// lateRows counts the enforced rows this reconciler wrote for a new
+	// attachment of an already enforced VPC; guarded by passMu.
+	lateRows uint64
 
 	mu   sync.RWMutex
 	snap Snapshot
@@ -306,6 +314,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) (Result, error) {
 			ruleVPCs[a.VPC] = struct{}{}
 		}
 	}
+	late := uint64(0)
 	for i, a := range attachments {
 		block, elig := eligibility(a)
 		_, ruleVPC := ruleVPCs[a.VPC]
@@ -335,6 +344,13 @@ func (r *Reconciler) Reconcile(ctx context.Context) (Result, error) {
 				st.Mode = tenantsrcmap.ModeEnforce
 			}
 			desired[a.HostIfindex] = tenantsrcmap.Block{Prefix: block, Enforce: enforce}
+			// An enforced VPC's new attachment that has no enforced row yet is
+			// one galactic-bgp should have written before it attached the
+			// egress program, as an older plugin, a failed write or a missing
+			// map leaves to this pass.
+			if _, vpcEnforced := enforcedRows[a.VPC]; enforce && vpcEnforced && (!hadRow || !old.Enforce) {
+				late++
+			}
 		case enforce && hadRow:
 			st.Mode = tenantsrcmap.ModeEnforce
 			st.KeptRow = true
@@ -345,7 +361,10 @@ func (r *Reconciler) Reconcile(ctx context.Context) (Result, error) {
 		statuses = append(statuses, st)
 	}
 
-	res.Rows, err = r.opts.Table.SyncBlocks(desired)
+	// Only rows read at the start of the pass may be removed: galactic-bgp
+	// writes a new neighbour's row at any time, and a pass that decided before
+	// it must not delete it.
+	res.Rows, err = r.opts.Table.SyncBlocksFrom(have, desired)
 	if err != nil {
 		return res, err
 	}
@@ -360,8 +379,11 @@ func (r *Reconciler) Reconcile(ctx context.Context) (Result, error) {
 	for _, st := range statuses {
 		byID[attachmentID{st.VPC, st.VPCAttachment}] = st
 	}
+	r.lateRows += late
 	r.mu.Lock()
-	r.snap = Snapshot{Running: true, Mode: r.opts.Settings.Mode, Entries: len(desired), Attachments: statuses}
+	r.snap = Snapshot{
+		Running: true, Mode: r.opts.Settings.Mode, Entries: len(desired), Attachments: statuses, LateRows: r.lateRows,
+	}
 	r.byID = byID
 	r.mu.Unlock()
 

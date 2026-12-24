@@ -85,6 +85,14 @@ var (
 			"had, if any; one with no row is not checked at all.",
 		nil, nil,
 	)
+	tenantSrcLateRowsDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(namespace, "tenant_src", "late_rows_total"),
+		"Rows with the enforce flag that galactic-cni run wrote for a new attachment of an already enforced "+
+			"VPC. galactic-bgp writes them before it attaches the egress program, so a count that grows means "+
+			"it could not (an older plugin, a map it could not open or a failed write; it logs a warning) "+
+			"and a dedicated-egress rule is refused until the pass has run.",
+		nil, nil,
+	)
 	tenantSrcRunningDesc = prometheus.NewDesc(
 		prometheus.BuildFQName(namespace, "tenant_src", "running"),
 		"1 while galactic-cni runs the tenant source-block check's control plane, 0 when it is configured "+
@@ -184,6 +192,7 @@ func (c *TenantSrcStatusCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- tenantSrcIneligibleDesc
 	ch <- tenantSrcRuleHoldersIneligibleDesc
 	ch <- tenantSrcRunningDesc
+	ch <- tenantSrcLateRowsDesc
 }
 
 // Collect implements prometheus.Collector.
@@ -196,6 +205,7 @@ func (c *TenantSrcStatusCollector) Collect(ch chan<- prometheus.Metric) {
 		running = 1
 	}
 	ch <- prometheus.MustNewConstMetric(tenantSrcRunningDesc, prometheus.GaugeValue, running)
+	ch <- prometheus.MustNewConstMetric(tenantSrcLateRowsDesc, prometheus.CounterValue, float64(snap.LateRows))
 
 	ineligible := make(map[tenantsrc.Reason]int, len(tenantsrc.Reasons))
 	ruleHoldersIneligible := 0
