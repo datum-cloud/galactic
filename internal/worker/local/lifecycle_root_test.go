@@ -15,7 +15,6 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/containernetworking/plugins/pkg/ns"
-	"github.com/safchain/ethtool"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -23,6 +22,7 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
+	"go.datum.net/galactic/internal/plumbing/ethfeat"
 	"go.datum.net/galactic/internal/plumbing/intf"
 	"go.datum.net/galactic/internal/worker/module"
 )
@@ -381,12 +381,7 @@ func TestPartialChecksumRoot(t *testing.T) {
 	// its kernel drops it.
 	tenant := linkName(a.vpc, a.natUID, intf.LocalRolePairTenant)
 	r.in(r.node, func() error {
-		et, err := ethtool.NewEthtool()
-		if err != nil {
-			return err
-		}
-		defer et.Close()
-		return et.Change(tenant, map[string]bool{featureTxChecksum: true})
+		return ethfeat.Change(tenant, map[string]bool{featureTxChecksum: true})
 	})
 	a.guest.send(t, guestAddr, client, 5555, 40000, "partial-2", true)
 	sock.absent(t, "partial-2")

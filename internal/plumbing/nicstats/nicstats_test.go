@@ -11,7 +11,8 @@ import (
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
-	"github.com/safchain/ethtool"
+
+	"go.datum.net/galactic/internal/plumbing/ethfeat"
 )
 
 // bnxt_en's counters for ring 2, used in test fixtures.
@@ -147,12 +148,12 @@ type fakeReader struct {
 	stats   map[string]map[string]uint64
 }
 
-func (f fakeReader) DriverInfo(intf string) (ethtool.DrvInfo, error) {
+func (f fakeReader) DriverInfo(intf string) (ethfeat.DrvInfo, error) {
 	d, ok := f.drivers[intf]
 	if !ok {
-		return ethtool.DrvInfo{}, errors.New("no such device")
+		return ethfeat.DrvInfo{}, errors.New("no such device")
 	}
-	return ethtool.DrvInfo{Driver: d, Version: d + "-ver", FwVersion: d + "-fw"}, nil
+	return ethfeat.DrvInfo{Driver: d, Version: d + "-ver", FwVersion: d + "-fw"}, nil
 }
 
 func (f fakeReader) Stats(intf string) (map[string]uint64, error) {

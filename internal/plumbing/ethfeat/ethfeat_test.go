@@ -7,11 +7,11 @@ package ethfeat
 import (
 	"os"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"unsafe"
 
-	"github.com/safchain/ethtool"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 )
@@ -134,37 +134,96 @@ func TestActiveStableUnderGCRoot(t *testing.T) {
 	}
 }
 
-// TestLibraryReadsOffUnderGCRoot documents the defect in the library this
-// package replaces: the same loop through it reads rx-gro off while the link
-// has it on. It logs the count rather than failing, because the rate depends
-// on the runtime.
-func TestLibraryReadsOffUnderGCRoot(t *testing.T) {
+// loopbackFeature is a feature the loopback link always has on, so it can be
+// read without privilege.
+const loopbackFeature = "tx-checksum-ip-generic"
+
+// TestLayoutDrvInfo checks the driver info request against the kernel's
+// struct ethtool_drvinfo, which is 196 bytes.
+func TestLayoutDrvInfo(t *testing.T) {
+	if got := unsafe.Sizeof(drvInfo{}); got != 196 {
+		t.Errorf("drvInfo is %d bytes, the kernel's struct ethtool_drvinfo is 196", got)
+	}
+	if got := unsafe.Offsetof(drvInfo{}.nStats); got != 180 {
+		t.Errorf("drvInfo n_stats at offset %d, want 180", got)
+	}
+}
+
+// TestDriverInfoAndStatsRoot reads driver info and statistics of a veth, whose
+// driver reports both.
+func TestDriverInfoAndStatsRoot(t *testing.T) {
 	requireRoot(t)
 	name := vethInOwnNetns(t)
-	if err := Change(name, map[string]bool{featGRO: true}); err != nil {
-		t.Fatal(err)
-	}
-	et, err := ethtool.NewEthtool()
+	got, err := DriverInfo(name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer et.Close()
+	if got.Driver != "veth" || got.NStats == 0 {
+		t.Fatalf("driver info of a veth = %+v, want driver veth with statistics", got)
+	}
+	stats, err := Stats(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stats) == 0 {
+		t.Fatal("no statistics read from a veth")
+	}
+	if _, ok := stats["peer_ifindex"]; !ok {
+		t.Fatalf("veth statistics lack peer_ifindex: %v", stats)
+	}
+	if _, err := DriverInfo("no-such-link"); err == nil {
+		t.Fatal("DriverInfo accepted a link that does not exist")
+	}
+}
+
+// TestReadsStableUnderGC reads an enabled feature of the loopback link under
+// GC churn and from goroutines whose stacks keep growing and shrinking. The
+// library this package replaces read an enabled feature as
+// off about once in 400 such reads under the race detector; here no read may
+// come back wrong. It needs no privilege.
+func TestReadsStableUnderGC(t *testing.T) {
+	first, err := Active("lo")
+	if err != nil {
+		t.Skipf("skipping: no ethtool ioctl on lo here: %v", err)
+	}
+	if !first[loopbackFeature] {
+		t.Skipf("skipping: lo does not have %s on", loopbackFeature)
+	}
 	var stop atomic.Bool
 	var sink atomic.Pointer[[]byte]
 	for range 3 {
 		go churn(&stop, &sink)
 	}
 	defer stop.Store(true)
-	const reads = 5000
-	bad := 0
-	for range reads {
-		f, err := et.Features(name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !f[featGRO] {
-			bad++
-		}
+	const workers, reads = 4, 5000
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for i := range reads {
+				growStack(i % 8)
+				got, err := Active("lo")
+				if err != nil {
+					t.Errorf("read %d: %v", i, err)
+					return
+				}
+				if !got[loopbackFeature] {
+					t.Errorf("read %d: %s read off while lo has it on", i, loopbackFeature)
+					return
+				}
+			}
+		})
 	}
-	t.Logf("library: %d of %d reads of an enabled rx-gro came back off", bad, reads)
+	wg.Wait()
+}
+
+// growStack deepens the calling goroutine's stack so that the runtime has a
+// stack to copy or shrink around the next read.
+//
+//go:noinline
+func growStack(depth int) byte {
+	var pad [8 << 10]byte
+	if depth > 0 {
+		pad[0] = growStack(depth - 1)
+	}
+	return pad[0]
 }

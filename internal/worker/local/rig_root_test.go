@@ -18,7 +18,6 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/containernetworking/plugins/pkg/ns"
-	"github.com/safchain/ethtool"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
@@ -33,6 +32,7 @@ import (
 	"go.datum.net/galactic/internal/plumbing/ebpf/uformat"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpdispatch"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
+	"go.datum.net/galactic/internal/plumbing/ethfeat"
 	"go.datum.net/galactic/internal/plumbing/intf"
 	"go.datum.net/galactic/internal/trafficpolicy"
 	"go.datum.net/galactic/internal/worker/module"
@@ -224,12 +224,7 @@ func up(name string) error {
 // the client's end take a native redirect is the XDP program buildReceiver
 // attaches.
 func wireLike(name string) error {
-	et, err := ethtool.NewEthtool()
-	if err != nil {
-		return err
-	}
-	defer et.Close()
-	return et.Change(name, map[string]bool{featureTxChecksum: false, featureGRO: false})
+	return ethfeat.Change(name, map[string]bool{featureTxChecksum: false, featureGRO: false})
 }
 
 // buildReceiver builds the receiving device for r.cell: a veth (plain), a
