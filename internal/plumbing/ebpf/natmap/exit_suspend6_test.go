@@ -27,7 +27,8 @@ func (s sessionFixture) exitSession6(t *testing.T, id uint32, port uint16, exit 
 		Val: val, RuleId: id, Flags: natprog.ExitRowFlagForward, ExpiresNs: 1 << 60, ExitAddr: addr}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.conns.Put(rev, natprog.NatExitConnValue{Val: val, RuleId: id, ExpiresNs: 1 << 60, ExitAddr: addr}); err != nil {
+	if err := s.conns.Put(rev, natprog.NatExitConnValue{
+		Val: val, RuleId: id, ExpiresNs: 1 << 60, ExitAddr: addr}); err != nil {
 		t.Fatal(err)
 	}
 	var n uint32

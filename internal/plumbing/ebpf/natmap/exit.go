@@ -506,14 +506,8 @@ func (t *ExitTables) Put(rule ExitRule, drain time.Duration) error {
 	if err := t.checkDrain(drain); err != nil {
 		return fmt.Errorf("natmap: exit rule %d: %w", rule.ID, err)
 	}
-	for p := range want {
-		for _, a := range t.Reserved {
-			// A mapped address is the IPv4 address it carries.
-			if p.Contains(a.Unmap()) {
-				return fmt.Errorf("natmap: exit rule %d: prefix %s contains the shard's own address %s",
-					rule.ID, p, a)
-			}
-		}
+	if err := t.checkReserved(rule.ID, want); err != nil {
+		return err
 	}
 	budget := rule.Budget
 	if budget == 0 {
@@ -591,6 +585,20 @@ func (t *ExitTables) Put(rule ExitRule, drain time.Duration) error {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// checkReserved refuses a rule whose prefixes contain an address of Reserved,
+// IPv4 or IPv6.
+func (t *ExitTables) checkReserved(id uint32, want map[netip.Prefix]struct{}) error {
+	for p := range want {
+		for _, a := range t.Reserved {
+			// A mapped address is the IPv4 address it carries.
+			if p.Contains(a.Unmap()) {
+				return fmt.Errorf("natmap: exit rule %d: prefix %s contains the shard's own address %s", id, p, a)
+			}
+		}
+	}
+	return nil
 }
 
 // settleSuspended decides what a suspended entry the rule no longer lists
