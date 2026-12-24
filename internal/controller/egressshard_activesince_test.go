@@ -12,10 +12,11 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 )
 
 // A conflict is an answer from the API server, not a cut-off. A healthy shard
@@ -110,19 +111,36 @@ func TestEgressShardReconciler_ProbeMovesActiveSinceAfterACutOff(t *testing.T) {
 	}
 }
 
-// The gap belongs to each shard: one shard's successful write must not clear
-// it for another that has not written yet.
+// The gap belongs to each shard: with two shards on one node, a gap reaches
+// both, not only the one whose write lands first.
 func TestEgressShardReconciler_GapReachesEveryShardOnTheNode(t *testing.T) {
-	r := &EgressShardReconciler{}
-	a := types.NamespacedName{Namespace: "ns", Name: "a"}
-	b := types.NamespacedName{Namespace: "ns", Name: "b"}
-	r.gapSeq.Add(1)
-	r.gapSeen = map[types.NamespacedName]uint64{}
-	if r.gapSeen[a] == r.gapSeq.Load() || r.gapSeen[b] == r.gapSeq.Load() {
-		t.Fatal("a new gap is already seen by a shard")
+	scheme := nat66TestScheme(t)
+	started := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	back := started.Add(time.Hour)
+	first := newEgressShard(testNAT66NodeA)
+	second := newEgressShard(testNAT66NodeA)
+	second.Name = "second-shard"
+	c := newIndexedClientBuilder(scheme).WithObjects(first, second).WithStatusSubresource(first, second).Build()
+	r := newNAT66Reconciler(c, scheme, &fakeEgressDatapath{attached: true})
+	r.startedAt = started
+	now := started
+	r.Now = func() time.Time { return now }
+
+	if _, err := reconcileShard(t, r, c); err != nil {
+		t.Fatalf("first pass: %v", err)
 	}
-	r.gapSeen[a] = r.gapSeq.Load()
-	if r.gapSeen[b] == r.gapSeq.Load() {
-		t.Fatal("shard a's write cleared the gap for shard b")
+	r.gapSeq.Add(1)
+	now = back
+	if _, err := reconcileShard(t, r, c); err != nil {
+		t.Fatalf("pass after the gap: %v", err)
+	}
+	for _, name := range []string{first.Name, second.Name} {
+		got := &bgpv1alpha1.EgressShard{}
+		if err := c.Get(context.Background(), client.ObjectKey{Namespace: first.Namespace, Name: name}, got); err != nil {
+			t.Fatalf("get %s: %v", name, err)
+		}
+		if got.Status.ActiveSince == nil || !got.Status.ActiveSince.Time.Equal(back) {
+			t.Errorf("%s: ActiveSince = %v, want %v", name, got.Status.ActiveSince, back)
+		}
 	}
 }
