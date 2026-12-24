@@ -1,0 +1,136 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package exitrule
+
+import (
+	"context"
+	"testing"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+)
+
+// setGate flips the gate the way an operator does, on the EgressShard spec, and
+// as the shard source reads it.
+func (e *adEnv) setGate(off bool) {
+	e.t.Helper()
+	e.editShard(e.self, func(s *bgpv1alpha1.EgressShard) { s.Spec.DisableDedicatedEgress = off })
+	e.src.shard.DedicatedDisabled = off
+}
+
+func (e *adEnv) gateCondition() *metav1.Condition {
+	e.t.Helper()
+	var s bgpv1alpha1.EgressShard
+	if err := e.c.Get(context.Background(), client.ObjectKey{Namespace: testSysNS, Name: e.self}, &s); err != nil {
+		e.t.Fatal(err)
+	}
+	return meta.FindStatusCondition(s.Status.Conditions, bgpv1alpha1.ConditionTypeDedicatedEgress)
+}
+
+// Gate off: the entries are cleared, the shard leaves the rule's holders, its
+// advertisements are withdrawn in the same pass, and the state is reported. The
+// lease renewal does not bring them back.
+func TestGateOffClearsEntriesReleasesHoldAndWithdraws(t *testing.T) {
+	e := newAdEnv(t, 0, "a", allPrefixRule())
+	wantCall(t, e.settle(), allPrefixes, nil)
+	if len(e.table.live()) != 3 {
+		t.Fatalf("live before the gate = %v", e.table.live())
+	}
+	if c := e.gateCondition(); c == nil || c.Status != metav1.ConditionTrue ||
+		c.Reason != bgpv1alpha1.DedicatedEgressReasonEnabled {
+		t.Fatalf("DedicatedEgress with the gate on = %+v", c)
+	}
+	if got := testutil.ToFloat64(dedicatedEnabled); got != 1 {
+		t.Fatalf("metric with the gate on = %v", got)
+	}
+
+	e.setGate(true)
+	e.sync()
+
+	if got := e.table.live(); len(got) != 0 {
+		t.Errorf("entries after the gate went off = %v", got)
+	}
+	if _, held := e.shardEntry("r1"); held {
+		t.Error("the shard still reports the rule, so nodes still count it a holder")
+	}
+	wantCall(t, e.sink.last(t), nil, nil)
+	if c := e.gateCondition(); c == nil || c.Status != metav1.ConditionFalse ||
+		c.Reason != bgpv1alpha1.DedicatedEgressReasonDisabledByGate {
+		t.Errorf("DedicatedEgress with the gate off = %+v", c)
+	}
+	if got := testutil.ToFloat64(dedicatedEnabled); got != 0 {
+		t.Errorf("metric with the gate off = %v", got)
+	}
+
+	// Neither the next pass nor a lease renewal after a failed read advertises
+	// anything again.
+	calls := len(e.sink.calls)
+	e.clock.Add(LeaseRenew)
+	e.sync()
+	e.ctl.renewAdvertisements(context.Background())
+	wantCall(t, e.sink.last(t), nil, nil)
+	for _, call := range e.sink.calls[calls:] {
+		wantCall(t, call, nil, nil)
+	}
+}
+
+// Gate back on: the entries, the status and the advertisements return with no
+// restart, from a new pass of the same loop.
+func TestGateOnRestoresEntriesAndAdvertisements(t *testing.T) {
+	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e.settle()
+	e.setGate(true)
+	e.sync()
+	e.setGate(false)
+	wantCall(t, e.settle(), allPrefixes, nil)
+
+	if got := e.table.live(); len(got) != 3 {
+		t.Errorf("entries after the gate came back = %v", got)
+	}
+	if ent, held := e.shardEntry("r1"); !held || !ent.Applied {
+		t.Errorf("shard entry after the gate came back = %+v, %v", ent, held)
+	}
+	if c := e.gateCondition(); c == nil || c.Status != metav1.ConditionTrue {
+		t.Errorf("DedicatedEgress after the gate came back = %+v", c)
+	}
+	if got := testutil.ToFloat64(dedicatedEnabled); got != 1 {
+		t.Errorf("metric after the gate came back = %v", got)
+	}
+}
+
+// A shard with the gate off is no candidate, so the shard that ranks next takes
+// its advertisement at the preferred preference, as the nodes place the workload
+// on it; with the gate cleared the order returns.
+func TestAPeerGateMovesThePreferredAdvertisementToTheNextShard(t *testing.T) {
+	e := newAdEnv(t, 1, "a", allPrefixRule())
+	wantCall(t, e.settle(), nil, allPrefixes)
+
+	e.editShard(e.ranked[0], func(s *bgpv1alpha1.EgressShard) { s.Spec.DisableDedicatedEgress = true })
+	wantCall(t, e.settle(), allPrefixes, nil)
+
+	e.editShard(e.ranked[0], func(s *bgpv1alpha1.EgressShard) { s.Spec.DisableDedicatedEgress = false })
+	wantCall(t, e.settle(), nil, allPrefixes)
+}
+
+// A rule does not wait on a shard with the gate off to report it Applied.
+func TestSelectingShardsLeavesOutAShardWithTheGateOff(t *testing.T) {
+	r := allPrefixRule()
+	off, on := newShardObj("off", "a"), newShardObj("on", "a")
+	off.Spec.DisableDedicatedEgress = true
+	list := []bgpv1alpha1.EgressShard{*off, *on}
+
+	if got := selectingShards(r, shardFor("self", "a"), list); len(got) != 2 || got[0] != "on" || got[1] != "self" {
+		t.Errorf("selecting shards = %v", got)
+	}
+	gated := shardFor("self", "a")
+	gated.DedicatedDisabled = true
+	if got := selectingShards(r, gated, list); len(got) != 1 || got[0] != "on" {
+		t.Errorf("selecting shards with this one gated = %v", got)
+	}
+}

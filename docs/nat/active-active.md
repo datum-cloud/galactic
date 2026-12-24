@@ -494,6 +494,25 @@ advertises it, so every flow of the workload goes to one shard.
   advertisement never outlives the table's claim over an address another rule
   may have taken. On a takeover the standby advertises at the preferred
   preference and the former shard, no longer a candidate, withdraws.
+- **The gate is a rollback, and it cuts.** `spec.disableDedicatedEgress` on an
+  `EgressShard` turns dedicated egress off on that shard without a restart; see
+  [Turning dedicated egress off on a shard](configuration.md#turning-dedicated-egress-off-on-a-shard).
+  The shard deletes its exit advertisements by label in the pass that reads the
+  gate, clears its entries and releases its entry in each rule's status. It is
+  no candidate for the nodes, which read the field too, so they release their
+  pins and place the workload on the next ranked shard, whose advertisement
+  moves up to the preferred preference, or send it from the shared address when
+  none is left. Unlike a planned drain it does not hold anything: open dedicated
+  sessions are reset at once, because the workload's source address changes.
+  To roll back without breaking sessions, set `spec.drain` first and wait, as in
+  [Draining and removing a shard](#draining-and-removing-a-shard). Rollback
+  order: set the gate on the shards that serve the rule, one at a time, watching
+  `DedicatedEgress` and `galactic_nat_dedicated_egress_enabled`; the last gated
+  shard leaves the workload on the shared address. Roll forward the reverse way:
+  clear the gate on one shard, check its `DedicatedEgress` is `True` and the
+  rule's entry for it is `Applied`, then the next. A gated shard's routes are
+  gone from the fabric once its advertisements are deleted, which
+  `galactic-router` turns into a BGP withdraw.
 - **A drain is held on the same published start and hold.** During a planned
   drain the draining shard keeps its prefixes at the preferred preference until
   `status.drainStartTime` plus `status.drainHold`, then the advertisers move

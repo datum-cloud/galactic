@@ -87,9 +87,12 @@ type Shard struct {
 	// a masquerade address for, and TenantArg is the Argument in the shard's
 	// SID, the tenant_arg of packets that reach the shard over the fabric.
 	Programmed bool
-	ServesIPv4 bool
-	ServesIPv6 bool
-	TenantArg  uint16
+	// DedicatedDisabled is the shard's dedicated egress gate, from
+	// spec.disableDedicatedEgress; see gate.go.
+	DedicatedDisabled bool
+	ServesIPv4        bool
+	ServesIPv6        bool
+	TenantArg         uint16
 }
 
 // ShardSource returns this node's EgressShard, and false when there is none
@@ -515,11 +518,12 @@ func selectingShards(r *bgpv1alpha1.EgressExitRule, own Shard, shards []bgpv1alp
 		return nil
 	}
 	set := map[string]struct{}{}
-	if selects(r, own) {
+	if selects(r, own) && !own.DedicatedDisabled {
 		set[own.Name] = struct{}{}
 	}
 	for i := range shards {
-		if sel.Matches(labels.Set(shards[i].Labels)) {
+		// A shard with the gate off holds no rule, so the rule does not wait on it.
+		if !shards[i].Spec.DisableDedicatedEgress && sel.Matches(labels.Set(shards[i].Labels)) {
 			set[shards[i].Name] = struct{}{}
 		}
 	}
@@ -568,6 +572,16 @@ func (c *Controller) syncPass(ctx context.Context) (Result, error) {
 		c.withdrawAdvertisements(ctx, shard)
 		return res, nil
 	}
+	// The gate is read with the shard, so a change reaches the advertisements
+	// before anything that can fail below.
+	var errs []error
+	if shard.DedicatedDisabled {
+		if err := c.withdrawGated(ctx, shard); err != nil {
+			errs = append(errs, err)
+			res.Retry = true
+		}
+	}
+	c.reportGate(ctx, shard)
 	if !c.synced {
 		c.reportSynced(ctx, shard, ok, false, bgpv1alpha1.RulesSyncedReasonSyncing, "the first pass has not finished")
 	}
@@ -607,7 +621,6 @@ func (c *Controller) syncPass(ctx context.Context) (Result, error) {
 		liveShards[shardList.Items[i].Name] = true
 	}
 
-	var errs []error
 	outcomes := make(map[types.NamespacedName]outcome, len(rules))
 	live := map[types.NamespacedName]bool{}
 	for _, r := range rules {
@@ -738,9 +751,12 @@ func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule,
 	}
 	st.obj = r
 
-	if !selects(r, shard) {
+	if gated := shard.DedicatedDisabled; gated || !selects(r, shard) {
 		if err := c.drop(key, st); err != nil {
 			return outcome{reason: ReasonWriteFailed, message: err.Error()}, nil, true
+		}
+		if gated {
+			return outcome{reason: ReasonDedicatedEgressOff}, nil, false
 		}
 		return outcome{reason: ReasonNotSelected}, nil, false
 	}

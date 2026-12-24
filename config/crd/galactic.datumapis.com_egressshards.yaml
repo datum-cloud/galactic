@@ -123,6 +123,24 @@ spec:
               is therefore accepted and is unattributable, which is a fact about the
               allocation rather than something a schema can repair.
             properties:
+              disableDedicatedEgress:
+                description: |-
+                  DisableDedicatedEgress turns dedicated egress addresses off on this shard
+                  without a restart, and is the rollback path for the feature. While it is
+                  set the shard clears every dedicated entry it holds, withdraws the exit
+                  prefixes it advertises, and stops being a candidate for a workload that
+                  has an EgressExitRule: nodes release their placement pins to it and place
+                  the workload on the next ranked shard, or send it from the shared
+                  address when there is none. The shard keeps serving shared egress.
+
+                  Open dedicated sessions are cut, not drained: the workload's flows change
+                  source address at once, so a peer resets them. Use Drain to move tenants
+                  off a shard gracefully. Clearing the field writes the entries and
+                  advertisements again.
+
+                  Reported by the DedicatedEgress condition and the
+                  galactic_nat_dedicated_egress_enabled metric.
+                type: boolean
               drain:
                 description: |-
                   Drain stops this shard from taking new tenants while it keeps serving
