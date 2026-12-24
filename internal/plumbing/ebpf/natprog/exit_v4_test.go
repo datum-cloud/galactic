@@ -834,3 +834,58 @@ func TestExitV4_SharedReplyTouchesNoExitState(t *testing.T) {
 		}
 	}
 }
+
+// TestExitV4_SharedFlowIsNotMovedByANewRule covers a flow that was open on the
+// shared address when the rule arrived: it keeps the shared address and its
+// replies return, while a flow opened after the rule leaves from the dedicated
+// address.
+func TestExitV4_SharedFlowIsNotMovedByANewRule(t *testing.T) {
+	f := newExitV4(t)
+	a := netip.MustParseAddr("198.51.100.1")
+	src := srcFor(exitBlock, a.String())
+	got, port := f.leftFrom(t, src)
+	if got != f.shardPub4 {
+		t.Fatalf("source before the rule = %v, want the shared address %v", got, f.shardPub4)
+	}
+
+	f.rule(t, 1, 100, exitBlock, "198.51.100.0/24")
+	got, again := f.leftFrom(t, src)
+	if got != f.shardPub4 || again != port {
+		t.Errorf("open flow after the rule left from %v:%d, want the shared %v:%d", got, again, f.shardPub4, port)
+	}
+	f.assertReplyReaches(t, f.shardPub4, port, src)
+	if n := exitSessions(t, f.objs, 1); n != 0 {
+		t.Errorf("rule sessions = %d, want 0: the open flow holds no dedicated session", n)
+	}
+
+	other := netip.MustParseAddr("198.51.100.2")
+	if got, _ := f.leftFrom(t, srcFor(exitBlock, other.String())); got != other {
+		t.Errorf("a new flow left from %v, want the dedicated %v", got, other)
+	}
+	if n := exitSessions(t, f.objs, 1); n != 1 {
+		t.Errorf("rule sessions = %d, want 1", n)
+	}
+}
+
+// TestExitV4_SuspendedAddressWithADeadline covers a suspended address inside a
+// prefix that is draining: it is cut off until the deadline and absent after it.
+func TestExitV4_SuspendedAddressWithADeadline(t *testing.T) {
+	f := newExitV4(t)
+	f.rule(t, 1, 100, exitBlock, "198.51.100.0/24")
+	a := netip.MustParseAddr("198.51.100.66")
+	src := srcFor(exitBlock, a.String())
+	_, port := f.leftFrom(t, src)
+
+	putExitAddr(t, f.objs, "198.51.100.64/26", 1, ExitAddrFlagSuspended, monoNs(t)+3_600_000_000_000)
+	if ret, _, _ := f.replyTo(t, a, port); ret != xdpDrop {
+		t.Errorf("reply before the deadline: verdict = %d, want XDP_DROP (%d)", ret, xdpDrop)
+	}
+	if ret, _ := f.sendFrom(t, src, f.synth); ret != xdpDrop {
+		t.Errorf("a flow from the suspended address: verdict = %d, want XDP_DROP (%d)", ret, xdpDrop)
+	}
+
+	putExitAddr(t, f.objs, "198.51.100.64/26", 1, ExitAddrFlagSuspended, 1) // the deadline has passed
+	if ret, _, _ := f.replyTo(t, a, port); ret != xdpPass {
+		t.Errorf("reply after the deadline: verdict = %d, want XDP_PASS (%d), not claimed", ret, xdpPass)
+	}
+}

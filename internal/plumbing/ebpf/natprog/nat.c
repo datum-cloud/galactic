@@ -1254,11 +1254,21 @@ static NAT_ALWAYS_INLINE struct exit_addr_value *exit_addr_find(const __u8 *addr
 	return bpf_map_lookup_elem(&nat_exit_addr, &key);
 }
 
-// exit_addr_expired is the one rule for a draining entry: at its deadline it is
-// absent. now is the monotonic clock.
+// exit_addr_has_deadline reports whether the entry ends at deadline_ns: a
+// draining one always does, and a suspended one does when the prefix around it
+// is draining, so that removing the prefix does not bring the address back; its
+// deadline is zero while it has none.
+static NAT_ALWAYS_INLINE int exit_addr_has_deadline(const struct exit_addr_value *addr)
+{
+	return (addr->flags & NAT_EXIT_ADDR_DRAINING) ||
+	       ((addr->flags & NAT_EXIT_ADDR_SUSPENDED) && addr->deadline_ns != 0);
+}
+
+// exit_addr_expired is the one rule for an entry with a deadline: at it, the
+// entry is absent. now is the monotonic clock.
 static NAT_ALWAYS_INLINE int exit_addr_expired(const struct exit_addr_value *addr, __u64 now)
 {
-	return (addr->flags & NAT_EXIT_ADDR_DRAINING) && now >= addr->deadline_ns;
+	return exit_addr_has_deadline(addr) && now >= addr->deadline_ns;
 }
 
 // exit_addr_peek is exit_addr_lookup for an IPv4 address without the counters.
@@ -1281,7 +1291,7 @@ static NAT_ALWAYS_INLINE int exit_addr_claims(const __u8 *addr4)
 	struct exit_addr_value *found = exit_addr_find(addr4);
 	if (!found)
 		return 0;
-	if (found->flags & NAT_EXIT_ADDR_DRAINING)
+	if (exit_addr_has_deadline(found))
 		return !exit_addr_expired(found, bpf_ktime_get_ns());
 	return 1;
 }
@@ -2753,6 +2763,20 @@ static NAT_ALWAYS_INLINE int exit_open_flow(struct session_scratch *ss, __u32 ru
 	return rev && now < rev->expires_ns && owns_session(&rev->val, &ss->fwd);
 }
 
+// shared_flow_open reports whether the flow ss->fwd names has a live session in
+// the shared table, from the shard's shared address shared4. It leaves the
+// shared reverse key's destination in ss->rev; the caller sets it again.
+static NAT_ALWAYS_INLINE int shared_flow_open(struct session_scratch *ss, __be32 shared4)
+{
+	struct conn_value *fv = bpf_map_lookup_elem(&nat_conn_table, &ss->fwd);
+	if (!fv)
+		return 0;
+	v4_mapped(ss->rev.daddr, shared4);
+	ss->rev.dport = fv->shard_port;
+	struct conn_value *rv = bpf_map_lookup_elem(&nat_conn_table, &ss->rev);
+	return rv && owns_session(rv, &ss->fwd) && !session_expired(rv, now_sec());
+}
+
 // exit_select decides the source address of the NAT64 flow that tenant
 // (encap_src, tenant_arg) sends from the private address src6; ss->fwd names
 // the flow. For a dedicated flow it leaves the address and the rule in xs.
@@ -2761,7 +2785,8 @@ static NAT_ALWAYS_INLINE int exit_open_flow(struct session_scratch *ss, __u32 ru
 // flow, but a flow that is already open keeps its address: its replies are still
 // claimed there, so sending from the shared address would break it.
 static NAT_ALWAYS_INLINE int exit_select(struct session_scratch *ss, struct exit_scratch *xs,
-					  const __u8 *encap_src, __u16 tenant_arg, const __u8 *src6)
+					  const __u8 *encap_src, __u16 tenant_arg, const __u8 *src6,
+					  __be32 shared4)
 {
 	struct exit_block_value *block = exit_block_lookup(encap_src, tenant_arg, src6);
 	if (!block)
@@ -2782,20 +2807,27 @@ static NAT_ALWAYS_INLINE int exit_select(struct session_scratch *ss, struct exit
 		count_exit(NAT_EXIT_STAT_FALLBACK);
 		return NAT_EXIT_SELECT_SHARED;
 	}
-	if (addr->flags & NAT_EXIT_ADDR_DRAINING) {
-		// Past its deadline a draining entry is absent.
-		if (exit_addr_expired(addr, bpf_ktime_get_ns())) {
-			count_exit(NAT_EXIT_STAT_FALLBACK);
-			return NAT_EXIT_SELECT_SHARED;
-		}
-		open_only = 1;
+	// Past its deadline an entry is absent.
+	if (exit_addr_has_deadline(addr) && exit_addr_expired(addr, bpf_ktime_get_ns())) {
+		count_exit(NAT_EXIT_STAT_FALLBACK);
+		return NAT_EXIT_SELECT_SHARED;
 	}
+	if (addr->flags & NAT_EXIT_ADDR_DRAINING)
+		open_only = 1;
 	if (addr->flags & NAT_EXIT_ADDR_SUSPENDED) {
 		count_exit(NAT_EXIT_STAT_SUSPENDED);
 		count_drop(DROP_REASON_NAT_EXIT_SUSPENDED);
 		return NAT_EXIT_SELECT_DROP;
 	}
 	if (open_only && !exit_open_flow(ss, rule_id, src6 + 12)) {
+		count_exit(NAT_EXIT_STAT_FALLBACK);
+		return NAT_EXIT_SELECT_SHARED;
+	}
+	// A flow that was already open on the shared address when the rule or the
+	// prefix arrived stays there: its replies come back to the shared address,
+	// so moving it would break the connection. Only a flow with no dedicated
+	// session pays this lookup, and a flow that has one pays a single lookup.
+	if (!open_only && !bpf_map_lookup_elem(&nat_exit_conn_table, &ss->fwd) && shared_flow_open(ss, shared4)) {
 		count_exit(NAT_EXIT_STAT_FALLBACK);
 		return NAT_EXIT_SELECT_SHARED;
 	}
@@ -3736,7 +3768,7 @@ static NAT_ALWAYS_INLINE int nat64_forward_leg(struct xdp_md *ctx, const int icm
 	__be32 src4 = cfg->shard_pub_addr4;
 	struct exit_scratch *xs = exit_scratch_get();
 	if (xs) {
-		int sel = exit_select(ss, xs, tenant_usid, (__u16) tenant_arg, src6);
+		int sel = exit_select(ss, xs, tenant_usid, (__u16) tenant_arg, src6, src4);
 		if (sel == NAT_EXIT_SELECT_DROP)
 			return XDP_DROP;
 		if (sel == NAT_EXIT_SELECT_DEDICATED)

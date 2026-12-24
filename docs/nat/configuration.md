@@ -288,13 +288,25 @@ rule that another rule holds is never selected. A prefix that is draining, a
 rule that is not in effect and a rule with no budget take no new flow, but a
 flow that is already open keeps its dedicated address, outbound as well as
 inbound, so it does not break; only a new flow falls back to the shared
+address. A flow that was already open on the shared address when a rule or a
+prefix arrived stays on it, so it does not break: a flow with no dedicated
+session is looked up once in the shared table before it takes a dedicated
 address. At its deadline a draining prefix is absent to the flow selection and
-to the reply claim alike, and every flow on it falls back. `ExitRule.Suspended` lists prefixes of
+to the reply claim alike, and every flow on it falls back. An exit prefix that
+contains an address of the node, one of `ExitTables.Reserved`, is refused, since
+the dispatcher claims every packet for an exit address and would cut off
+traffic to the node; `LocalAddrs` lists the node's own addresses for it. `ExitRule.Suspended` lists prefixes of
 the allow-list that an operator has cut off. `Put` writes each as an entry of
 its own with the suspended flag, inside the wider live prefix of the same rule,
 and does not take it for an overlap; a rewrite of the rule keeps it until the
-rule stops listing it. A suspended prefix is never drained: `Drain` leaves it
-cut off, and a `Put` that no longer lists it removes it at once. A flow that
+rule stops listing it. A suspended prefix is never drained. Suspending an
+address releases its dedicated sessions: the `Put` that first lists it deletes
+both rows of each and gives the rule their places back, so they stop counting
+against the budget and the workload's other addresses can open flows. Lifting
+the suspension, with the prefix around it live, deletes the entry. When the
+prefix around it is removed, the entry stays suspended and goes with that prefix
+at its deadline, so removing the prefix never brings the address back; a
+removal with no drain takes it at once. A flow that
 selects a suspended address, and any packet addressed to it, including a reply
 on an open session, is dropped and counted as `exit_suspended`. `Counts` reports
 suspended entries apart from live and draining ones, and `LookupExit` reports
