@@ -515,27 +515,76 @@ type unsyncedRules struct {
 
 func (u *unsyncedRules) Synced() bool { return u.synced }
 
-// A pass before the rule holder has read the rules writes nothing, so a restart
-// never sets a row back to not enforcing.
-func TestNoPassRunsBeforeTheRuleHolderIsSynced(t *testing.T) {
+// A pass before the rule holder has read the rules still runs, so the global
+// mode is written and a new attachment gets a row. No row is made looser than it
+// was: an existing row keeps its enforce flag, and a row with none is written in
+// enforce mode, the safe default, until the rules say otherwise.
+func TestPassBeforeTheRuleHolderSyncsNeverLoosensARow(t *testing.T) {
 	rules := &unsyncedRules{fakeRules: fakeRules{{"v1", ruledName}: true}}
-	e := newEnv(t, tenantsrcmap.ModeOff, rules, att("v1", ruledName, 10, blockA))
-	// A row the previous process wrote, in enforce mode.
+	e := newEnv(t, tenantsrcmap.ModeAudit, rules,
+		att("v1", ruledName, 10, blockA), att("v2", "plain", 11, blockB), att("v3", "fresh", 12, blockC))
+	// Rows the previous process wrote: one in enforce mode, one without.
 	if _, err := e.filter.SyncBlocks(map[uint32]tenantsrcmap.Block{
 		10: {Prefix: netip.MustParsePrefix(blockA), Enforce: true},
+		11: {Prefix: netip.MustParsePrefix(blockB)},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	e.reconcile(t)
-	if got := e.blocks(t); !got[10].Enforce {
-		t.Fatalf("a pass before the rules were known rewrote the row: %+v", got[10])
+	res := e.reconcile(t)
+	got := e.blocks(t)
+	if !got[10].Enforce {
+		t.Errorf("an enforced row was loosened before the rules were known: %+v", got[10])
 	}
-	if snap := e.r.Snapshot(); len(snap.Attachments) != 0 {
-		t.Errorf("a held pass reported attachments: %+v", snap.Attachments)
+	if got[11].Enforce {
+		t.Errorf("a row that never enforced was tightened by a guess: %+v", got[11])
 	}
+	if row, ok := got[12]; !ok || !row.Enforce {
+		t.Errorf("a new attachment's row = %+v (%v), want one in enforce mode", row, ok)
+	}
+	if !res.ModeSet {
+		t.Error("the global mode was not written before the rules were known")
+	}
+	if cfg, err := e.filter.Config(); err != nil || cfg.Mode != tenantsrcmap.ModeAudit {
+		t.Errorf("global mode = %+v, %v", cfg, err)
+	}
+
+	// Once the holder has synced the rules decide: the plain row stays loose and
+	// the new one, in no rule's VPC, is written as the global mode says.
 	rules.synced = true
 	e.reconcile(t)
-	if got := e.blocks(t); !got[10].Enforce || len(e.r.Snapshot().Attachments) != 1 {
-		t.Errorf("after the holder synced: row %+v", got[10])
+	got = e.blocks(t)
+	if !got[10].Enforce || got[11].Enforce || got[12].Enforce {
+		t.Errorf("rows after the holder synced = %+v", got)
+	}
+}
+
+type vpcRules struct {
+	fakeRules
+	vpcs map[string]bool
+}
+
+func (v vpcRules) HoldsRuleVPC(vpc string) bool { return v.vpcs[vpc] }
+
+// A rule names its VPC whether or not its own attachment still exists: with the
+// holder attachment gone, every other attachment of the VPC stays enforced.
+func TestRuleVPCStaysEnforcedWhenTheHolderAttachmentIsGone(t *testing.T) {
+	rules := vpcRules{fakeRules: fakeRules{}, vpcs: map[string]bool{"v1": true}}
+	e := newEnv(t, tenantsrcmap.ModeOff, rules,
+		att("v1", "a", 10, blockA), att("v1", "b", 11, blockB), att("v2", "c", 12, blockC))
+	e.reconcile(t)
+	got := e.blocks(t)
+	if !got[10].Enforce || !got[11].Enforce || got[12].Enforce {
+		t.Fatalf("rows = %+v, want the VPC the rule names enforced and no other", got)
+	}
+	for _, a := range e.r.Snapshot().Attachments {
+		if a.VPC == "v1" && (!a.RuleVPC || !a.Enforced) {
+			t.Errorf("%s = %+v", a.VPCAttachment, a)
+		}
+	}
+	// The rule goes: the VPC is loosened to the global mode again.
+	rules.vpcs["v1"] = false
+	e.reconcile(t)
+	if got := e.blocks(t); got[10].Enforce || got[11].Enforce {
+		t.Errorf("rows = %+v after the rule went", got)
 	}
 }

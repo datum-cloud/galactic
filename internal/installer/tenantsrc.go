@@ -26,6 +26,7 @@ import (
 	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/crdnames"
 	"go.datum.net/galactic/internal/plumbing/ebpf/metrics"
+	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
 	"go.datum.net/galactic/internal/plumbing/ebpf/tenantsrcmap"
 	"go.datum.net/galactic/internal/plumbing/intf"
 	"go.datum.net/galactic/internal/plumbing/nldump"
@@ -52,6 +53,7 @@ var (
 	tenantSrcListLinks        = nldump.LinkList
 	startAdvertisementWatchFn = startAdvertisementWatch
 	tenantSrcNewRuleHolderFn  = newTenantRuleHolder
+	tenantSrcTableFn          = func(objs *prog.UsidObjects) tenantsrc.Table { return tenantsrcmap.NewFromObjects(objs) }
 )
 
 // loadTenantSrcSettings reads the check's mode from the environment. Run
@@ -186,7 +188,7 @@ func startTenantSrc(
 	if err != nil {
 		return cannotRun("could not watch EgressExitRules", err)
 	}
-	rec, err := tenantsrc.New(tenantSrcOptions(settings, tenantsrcmap.NewFromObjects(st.objs), reader, st, rules))
+	rec, err := tenantsrc.New(tenantSrcOptions(settings, tenantSrcTableFn(st.objs), reader, st, rules))
 	if err != nil {
 		return cannotRun("could not build the reconciler", err)
 	}
@@ -344,13 +346,11 @@ func (p *advertisementPublisher) Publish(ctx context.Context, statuses []tenants
 		if st.Eligible {
 			eligible, reason = crdnames.AnnotationSourceCheckEligibleValue, ""
 		}
-		enforced := ""
-		if st.Enforced {
-			enforced = crdnames.AnnotationSourceCheckEnforcedValue
+		if st.Eligible && st.Enforced {
+			eligible = crdnames.AnnotationSourceCheckEnforcedValue
 		}
 		if adv.Annotations[crdnames.AnnotationSourceCheckEligible] == eligible &&
-			adv.Annotations[crdnames.AnnotationSourceCheckReason] == reason &&
-			adv.Annotations[crdnames.AnnotationSourceCheckEnforced] == enforced {
+			adv.Annotations[crdnames.AnnotationSourceCheckReason] == reason {
 			continue
 		}
 
@@ -363,14 +363,6 @@ func (p *advertisementPublisher) Publish(ctx context.Context, statuses []tenants
 			delete(patched.Annotations, crdnames.AnnotationSourceCheckReason)
 		} else {
 			patched.Annotations[crdnames.AnnotationSourceCheckReason] = reason
-		}
-		// Eligible and enforced are written in one patch, so a reader never sees
-		// an attachment enforced that is not eligible, nor an eligible one with
-		// a stale enforced mark.
-		if enforced == "" {
-			delete(patched.Annotations, crdnames.AnnotationSourceCheckEnforced)
-		} else {
-			patched.Annotations[crdnames.AnnotationSourceCheckEnforced] = enforced
 		}
 		if err := p.writer.Patch(ctx, patched, client.MergeFrom(&adv)); err != nil && !apierrors.IsNotFound(err) {
 			if firstErr == nil {

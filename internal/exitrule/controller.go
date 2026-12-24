@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"slices"
 	"sort"
@@ -37,10 +38,10 @@ const (
 	EventAddressSuspended = "ExitAddressSuspended"
 )
 
-// maxEventPrefixes bounds the prefixes one event lists. An event carries one
-// note, and the API server drops a note past 1024 bytes, so a change of more
-// prefixes names the first ones and counts the rest.
-const maxEventPrefixes = 16
+// maxEventNote is the longest note an event can carry; the API server rejects a
+// longer one. A change of more prefixes than fit lists as many as do and counts
+// the rest. The log has the full list.
+const maxEventNote = 1024
 
 // Rule is one rule's entries as the control loop hands them to the table.
 type Rule struct {
@@ -126,6 +127,9 @@ type ruleState struct {
 	// resolved.
 	blocks []natmap.ExitBlock
 	allow  []netip.Prefix
+	// peer is the VPC and node the rule's workload was last resolved to, which
+	// the peer check keeps using while the workload's attachment is gone.
+	peer peerRef
 }
 
 // drainDeadline is when a prefix the shard released stops draining and the
@@ -217,21 +221,36 @@ func (c *Controller) event(r *bgpv1alpha1.EgressExitRule, reason string, prefixe
 		}
 		return a.Bits() - b.Bits()
 	})
-	more := 0
-	if len(sorted) > maxEventPrefixes {
-		more = len(sorted) - maxEventPrefixes
-		sorted = sorted[:maxEventPrefixes]
-	}
 	list := make([]string, len(sorted))
 	for i, p := range sorted {
 		list[i] = p.String()
 	}
-	note := strings.Join(list, ",")
-	if more > 0 {
-		note += fmt.Sprintf(" and %d more", more)
+	all := strings.Join(list, ",")
+	sum := sha256.Sum256([]byte(all))
+	digest := hex.EncodeToString(sum[:4])
+	head := fmt.Sprintf("tenant=%s rule=%s/%s prefixes=", r.Spec.TenantRef.Name, r.Namespace, r.Name)
+	note := all
+	if room := maxEventNote - len(head); len(note) > room {
+		// Cut at a whole prefix, leaving room for the count.
+		suffix := fmt.Sprintf(" and %d more", len(list))
+		keep := room - len(suffix)
+		cut := strings.LastIndex(note[:max(keep, 0)], ",")
+		if cut < 0 {
+			cut = 0
+		}
+		shown := strings.Count(note[:cut], ",") + 1
+		if cut == 0 {
+			shown = 0
+		}
+		note = note[:cut] + fmt.Sprintf(" and %d more", len(list)-shown)
+		slog.Info("Exit rule event lists more prefixes than an event note holds", "rule", r.Namespace+"/"+r.Name,
+			"reason", reason, "digest", digest, "prefixes", all)
 	}
-	c.opt.Recorder.Eventf(r, nil, corev1.EventTypeNormal, reason, reason, "tenant=%s rule=%s/%s prefixes=%s",
-		r.Spec.TenantRef.Name, r.Namespace, r.Name, note)
+	// The recorder folds events of one object, reason and action into one series
+	// that keeps the first note. The digest of the whole list in the action
+	// makes every different change its own event.
+	action := strings.TrimPrefix(reason, "ExitAddress") + "-" + digest
+	c.opt.Recorder.Eventf(r, nil, corev1.EventTypeNormal, reason, action, "%s%s", head, note)
 }
 
 func setOf(p []netip.Prefix) map[netip.Prefix]struct{} {
@@ -360,12 +379,12 @@ func (c *Controller) apply(r *bgpv1alpha1.EgressExitRule, st *ruleState, wl work
 	if err := c.put(r, st, blocks, want, suspended, v4n, v6n); err != nil {
 		out.reason, out.message = classify(err), err.Error()
 		c.refusal(r, st, out.reason, err.Error())
-		// A refused write must not hold back a suspension: the prefixes the
-		// operator cut off are written on their own, with everything else as
-		// the table holds it.
-		if n := c.suspendOnly(r, st, suspended); n > 0 {
+		// A refused write must not hold back what tightens the rule: the
+		// prefixes the operator removed or cut off are written on their own,
+		// with everything else as the table holds it.
+		if c.holdUpdate(r, st) {
 			out.v4, out.v6, out.suspended = st.v4, st.v6, st.suspended
-			out.message += fmt.Sprintf("; %d suspended prefixes were applied to the entries held", n)
+			out.message += "; the spec's removals and suspensions were applied to the entries held"
 		}
 		return out, true
 	}
@@ -380,7 +399,10 @@ func (c *Controller) apply(r *bgpv1alpha1.EgressExitRule, st *ruleState, wl work
 // it did not refuse it for last time, so a retry loop does not repeat it.
 func (c *Controller) refusal(r *bgpv1alpha1.EgressExitRule, st *ruleState, reason, msg string) {
 	if st.refused != reason {
-		c.opt.Recorder.Eventf(r, nil, corev1.EventTypeWarning, reason, "Refused",
+		// The message is in the action's digest, so a refusal that names other
+		// attachments is its own event, not a fold into the first note.
+		sum := sha256.Sum256([]byte(msg))
+		c.opt.Recorder.Eventf(r, nil, corev1.EventTypeWarning, reason, "Refused-"+hex.EncodeToString(sum[:4]),
 			"tenant=%s rule=%s/%s: %s", r.Spec.TenantRef.Name, r.Namespace, r.Name, msg)
 	}
 	st.refused = reason
@@ -557,7 +579,7 @@ func (c *Controller) Sync(ctx context.Context) (Result, error) {
 // the attachments once per pass, however many rules ask.
 func (c *Controller) peerLister() peerLister {
 	var index map[[2]string][]cloudv1alpha1.VPCAttachment
-	return func(ctx context.Context, vpc, node string) ([]cloudv1alpha1.VPCAttachment, error) {
+	return func(ctx context.Context, namespace, vpc string) ([]cloudv1alpha1.VPCAttachment, error) {
 		if index == nil {
 			var list cloudv1alpha1.VPCAttachmentList
 			if err := c.opt.Client.List(ctx, &list); err != nil {
@@ -565,14 +587,11 @@ func (c *Controller) peerLister() peerLister {
 			}
 			index = map[[2]string][]cloudv1alpha1.VPCAttachment{}
 			for _, a := range list.Items {
-				if a.Status.VPC == "" || a.Status.Node == "" {
-					continue
-				}
-				key := [2]string{a.Status.VPC, a.Status.Node}
+				key := [2]string{a.Namespace, a.Spec.VPC.Name}
 				index[key] = append(index[key], a)
 			}
 		}
-		return index[[2]string{vpc, node}], nil
+		return index[[2]string{namespace, vpc}], nil
 	}
 }
 
@@ -599,6 +618,9 @@ func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule,
 	if err != nil {
 		return outcome{selected: true, reason: ReasonWriteFailed, message: err.Error(),
 			generation: st.generation, v4: st.v4, v6: st.v6, suspended: st.suspended}, nil, true
+	}
+	if rs.resolved {
+		st.peer = rs.peer
 	}
 	out := outcome{selected: true, resolved: rs.status, conds: rs.conds}
 	conflictCond := cond(bgpv1alpha1.EgressExitRuleConditionConflicting, metav1.ConditionFalse, "NoConflict",
@@ -642,6 +664,22 @@ func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule,
 				c.refusal(r, st, reason, msg)
 			}
 			return o, nil, false
+		}
+		// The grace covers a missing or recreated holder, never an unenforced
+		// neighbour: the held entries match the VPC's block on the node, which
+		// every attachment of the VPC there shares, so a peer that is not checked
+		// sends from it. The check runs on every pass of the grace.
+		if st.peer.vpc != "" {
+			unchecked, err := uncheckedPeers(ctx, c.opt.Client, peers, st.peer, shard.Namespace)
+			if err != nil {
+				o := out
+				o.applied, o.reason, o.message, o.generation = true, ReasonWriteFailed, err.Error(), st.generation
+				o.v4, o.v6, o.suspended = st.v4, st.v6, st.suspended
+				return o, nil, true
+			}
+			if unchecked != "" {
+				return refuse(ReasonSourceCheck, unchecked)
+			}
 		}
 		if st.graceUntil.IsZero() {
 			st.graceUntil = now.Add(c.opt.Grace)

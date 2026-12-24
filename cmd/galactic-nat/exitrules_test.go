@@ -14,6 +14,7 @@ import (
 
 	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/controller"
+	"go.datum.net/galactic/internal/exitrule"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natmap"
 )
 
@@ -103,5 +104,36 @@ func TestRootStartsTheExitRuleLoop(t *testing.T) {
 	})
 	if !found || direct {
 		t.Errorf("root.go: startExitRulesIfEnabled called=%v, startExitRules called directly=%v", found, direct)
+	}
+}
+
+// Put reads the node's addresses and the shard's identity before it writes: a
+// prefix over a node address is refused with the sentinel. A Put that skipped
+// that step would reach the nil tables and panic.
+func TestPutRefusesAPrefixOverANodeAddress(t *testing.T) {
+	tbl := &reservedExitTable{
+		ExitTables: &natmap.ExitTables{},
+		datapath:   fakeShard{},
+		localAddrs: func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("192.0.2.1")}, nil },
+	}
+	rule := exitrule.Rule{
+		ID: 1,
+		Blocks: []natmap.ExitBlock{{
+			EncapSrc: netip.MustParseAddr("2001:db8:ff::1"), TenantArg: 7, Block: netip.MustParsePrefix("fd00:aa:1::/96"),
+		}},
+		Prefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			t.Fatalf("Put reached the tables without reading the node's addresses: %v", p)
+		}
+	}()
+	if err := tbl.Put(rule, 0); !errors.Is(err, natmap.ErrExitReserved) {
+		t.Fatalf("Put over a node address = %v, want natmap.ErrExitReserved", err)
+	}
+
+	tbl.localAddrs = func() ([]netip.Addr, error) { return nil, errors.New("no netlink") }
+	if err := tbl.Put(rule, 0); err == nil || errors.Is(err, natmap.ErrExitReserved) {
+		t.Fatalf("Put with no node addresses = %v, want the read error", err)
 	}
 }

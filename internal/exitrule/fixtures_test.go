@@ -422,8 +422,7 @@ func newAdv(block, eligible string) *bgpv1alpha1.BGPAdvertisement {
 	}
 	switch eligible {
 	case eligTrue:
-		a.Annotations[crdnames.AnnotationSourceCheckEligible] = eligTrue
-		a.Annotations[crdnames.AnnotationSourceCheckEnforced] = crdnames.AnnotationSourceCheckEnforcedValue
+		a.Annotations[crdnames.AnnotationSourceCheckEligible] = crdnames.AnnotationSourceCheckEnforcedValue
 	case eligOnly:
 		a.Annotations[crdnames.AnnotationSourceCheckEligible] = eligTrue
 	case eligFalse:

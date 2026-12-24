@@ -53,8 +53,10 @@ type workload struct {
 type resolution struct {
 	wl workload
 
-	// resolved is set when the attachment and its block were found.
+	// resolved is set when the attachment and its block were found, and peer
+	// then names its VPC, node and attachment for the peer check.
 	resolved bool
+	peer     peerRef
 
 	// unresolved is set while the reference names no usable attachment yet or
 	// any more; the rule keeps its previous entries for the grace period.
@@ -186,6 +188,7 @@ func resolve(
 	}
 
 	r.resolved = true
+	r.peer = peerRef{namespace: att.Namespace, vpc: att.Spec.VPC.Name, node: st.Node, self: att.Name}
 	r.wl = workload{VPC: st.VPC, Blocks: blocks, EncapSrc: encap, Argument: uint16(*adv.Spec.VRFID)}
 	r.status = &bgpv1alpha1.EgressExitRuleResolved{VPC: st.VPC, Block: blocks[0].String()}
 	r.conds = append(r.conds,
@@ -203,27 +206,27 @@ func resolve(
 			metav1.ConditionFalse, "NotEnforced", msg))
 		r.refuse, r.refuseMsg, r.refuseGrace = ReasonSourceCheck, msg, grace
 	}
+	// The peers are checked first and on their own, so a recreated holder
+	// advertisement with no annotation yet never graces an unenforced neighbour.
+	unchecked, err := uncheckedPeers(ctx, c, peers, r.peer, advNamespace)
+	if err != nil {
+		return r, err
+	}
 	eligible := adv.Annotations[crdnames.AnnotationSourceCheckEligible]
 	switch {
+	case unchecked != "":
+		notEnforced(unchecked, false)
 	case eligible == crdnames.AnnotationSourceCheckIneligibleValue:
 		why := adv.Annotations[crdnames.AnnotationSourceCheckReason]
 		if why == "" {
 			why = "NotEligible"
 		}
 		notEnforced("the source check cannot cover the attachment: "+why, false)
-	case eligible != crdnames.AnnotationSourceCheckEligibleValue:
+	case eligible == "":
 		notEnforced("the attachment has not been examined by the source check yet", true)
 	case !isEnforced(&adv):
 		notEnforced("the source check is not enforced for the attachment yet", false)
 	default:
-		unchecked, err := uncheckedPeers(ctx, c, peers, &att, advNamespace)
-		if err != nil {
-			return r, err
-		}
-		if unchecked != "" {
-			notEnforced(unchecked, false)
-			break
-		}
 		r.conds = append(r.conds, cond(bgpv1alpha1.EgressExitRuleConditionSourceCheckEnforced,
 			metav1.ConditionTrue, "Enforced",
 			"the source address of every attachment of the VPC on the node is checked in enforce mode"))
@@ -232,33 +235,47 @@ func resolve(
 }
 
 func isEnforced(adv *bgpv1alpha1.BGPAdvertisement) bool {
-	return adv.Annotations[crdnames.AnnotationSourceCheckEnforced] == crdnames.AnnotationSourceCheckEnforcedValue
+	return adv.Annotations[crdnames.AnnotationSourceCheckEligible] == crdnames.AnnotationSourceCheckEnforcedValue
 }
 
-// peerLister lists the attachments of a VPC on a node, by the identifiers a
-// VPCAttachment reports in its status.
-type peerLister func(ctx context.Context, vpc, node string) ([]cloudv1alpha1.VPCAttachment, error)
+// peerLister lists the attachments of a VPC in a namespace, found by the VPC
+// name their spec carries, so an attachment with no status yet is listed too.
+type peerLister func(ctx context.Context, namespace, vpc string) ([]cloudv1alpha1.VPCAttachment, error)
 
-// uncheckedPeers names the other attachments of att's VPC on att's node whose
+// peerRef names the attachments to check: the VPC and the node of a workload,
+// and the workload's own attachment, which is not its own peer.
+type peerRef struct {
+	namespace, vpc, node, self string
+}
+
+// uncheckedPeers names the other attachments of the VPC on the node whose
 // advertisement does not read enforced, and returns "" when there are none. A
 // rule's exit block is keyed by the node and the VPC, not by the attachment, so
 // a workload that is not checked could send from the block of the rule's.
-func uncheckedPeers(ctx context.Context, c client.Reader, peers peerLister, att *cloudv1alpha1.VPCAttachment,
+//
+// An attachment whose status names no node yet counts as not enforced: the
+// shard cannot tell that it is on another node, and a self-managed guest on this
+// one would be unchecked. It is skipped only once its node is known to be
+// another.
+func uncheckedPeers(ctx context.Context, c client.Reader, peers peerLister, ref peerRef,
 	advNamespace string,
 ) (string, error) {
-	list, err := peers(ctx, att.Status.VPC, att.Status.Node)
+	list, err := peers(ctx, ref.namespace, ref.vpc)
 	if err != nil {
 		return "", err
 	}
 	var bad []string
 	for i := range list {
 		p := &list[i]
-		if p.Namespace == att.Namespace && p.Name == att.Name {
+		if p.Name == ref.self {
 			continue
 		}
 		name := p.Namespace + "/" + p.Name
-		if p.Status.VPCAttachment == "" {
+		if p.Status.Node == "" || p.Status.VPC == "" || p.Status.VPCAttachment == "" {
 			bad = append(bad, name)
+			continue
+		}
+		if p.Status.Node != ref.node {
 			continue
 		}
 		var adv bgpv1alpha1.BGPAdvertisement

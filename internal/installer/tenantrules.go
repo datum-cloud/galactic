@@ -11,8 +11,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -51,6 +49,16 @@ func (h *ruleHolder) HoldsRule(vpc, vpcAttachment string) bool {
 	return ok
 }
 
+// HoldsRuleVPC reports whether a rule names the VPC, through any attachment of
+// it, whether or not the rule's own attachment still exists. Such VPCs are the
+// entries of the held set with no attachment.
+func (h *ruleHolder) HoldsRuleVPC(vpc string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	_, ok := h.held[ruleAttachmentKey{vpc: vpc}]
+	return ok
+}
+
 // replace swaps in set and reports whether it differs from the previous one.
 func (h *ruleHolder) replace(set map[ruleAttachmentKey]struct{}) bool {
 	h.mu.Lock()
@@ -69,8 +77,12 @@ func (h *ruleHolder) replace(set map[ruleAttachmentKey]struct{}) bool {
 }
 
 // heldAttachments resolves each rule's workload reference to the attachment's
-// identifiers. A rule whose attachment does not exist, or belongs to another
-// VPC than the rule names, holds nothing: nothing is dedicated to it either.
+// identifiers, and to its VPC. A rule whose attachment does not exist holds no
+// attachment, but its VPC is still held, found through any other attachment
+// the rule's namespace has in the VPC it names: the other attachments of that
+// VPC stay checked in enforce mode while the rule is there, since the shard
+// keeps the rule's entries for a grace period when the holder goes. An
+// attachment that belongs to another VPC than the rule names holds nothing.
 func heldAttachments(ctx context.Context, r client.Reader) (map[ruleAttachmentKey]struct{}, error) {
 	var rules bgpv1alpha1.EgressExitRuleList
 	if err := r.List(ctx, &rules); err != nil {
@@ -79,18 +91,20 @@ func heldAttachments(ctx context.Context, r client.Reader) (map[ruleAttachmentKe
 	out := map[ruleAttachmentKey]struct{}{}
 	for _, rule := range rules.Items {
 		ref := rule.Spec.WorkloadRef
-		var att cloudv1alpha1.VPCAttachment
-		err := r.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.VPCAttachmentRef}, &att)
-		if apierrors.IsNotFound(err) {
-			continue
+		var atts cloudv1alpha1.VPCAttachmentList
+		if err := r.List(ctx, &atts, client.InNamespace(ref.Namespace)); err != nil {
+			return nil, fmt.Errorf("list VPCAttachments in %s: %w", ref.Namespace, err)
 		}
-		if err != nil {
-			return nil, fmt.Errorf("get VPCAttachment %s/%s: %w", ref.Namespace, ref.VPCAttachmentRef, err)
+		for i := range atts.Items {
+			att := &atts.Items[i]
+			if att.Spec.VPC.Name != ref.VPCRef || att.Status.VPC == "" {
+				continue
+			}
+			out[ruleAttachmentKey{vpc: att.Status.VPC}] = struct{}{}
+			if att.Name == ref.VPCAttachmentRef && att.Status.VPCAttachment != "" {
+				out[ruleAttachmentKey{att.Status.VPC, att.Status.VPCAttachment}] = struct{}{}
+			}
 		}
-		if att.Spec.VPC.Name != ref.VPCRef || att.Status.VPC == "" || att.Status.VPCAttachment == "" {
-			continue
-		}
-		out[ruleAttachmentKey{att.Status.VPC, att.Status.VPCAttachment}] = struct{}{}
 	}
 	return out, nil
 }
@@ -133,6 +147,11 @@ func newTenantRuleHolder(ctx context.Context, onChange func()) (tenantsrc.RuleHo
 	if err != nil {
 		return nil, fmt.Errorf("create exit rule cache: %w", err)
 	}
+	return followRules(ctx, c, onChange)
+}
+
+// followRules feeds a holder from the cache c, which it starts, and returns it.
+func followRules(ctx context.Context, c cache.Cache, onChange func()) (*ruleHolder, error) {
 	holder := newRuleHolder()
 	refresh := make(chan struct{}, 1)
 	poke := func(any) {

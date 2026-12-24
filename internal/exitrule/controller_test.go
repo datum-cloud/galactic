@@ -306,8 +306,7 @@ func TestSourceCheckMustBeEnforced(t *testing.T) {
 				t.Fatal(err)
 			}
 			adv.Annotations = map[string]string{
-				crdnames.AnnotationSourceCheckEligible: "true",
-				crdnames.AnnotationSourceCheckEnforced: crdnames.AnnotationSourceCheckEnforcedValue,
+				crdnames.AnnotationSourceCheckEligible: crdnames.AnnotationSourceCheckEnforcedValue,
 			}
 			if err := e.c.Update(context.Background(), &adv); err != nil {
 				t.Fatal(err)

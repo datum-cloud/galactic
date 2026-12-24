@@ -71,9 +71,19 @@ type NoRules struct{}
 // HoldsRule reports false.
 func (NoRules) HoldsRule(string, string) bool { return false }
 
+// VPCRuleHolder is a RuleHolder that also names the VPCs a rule is for, whether
+// or not the rule's own attachment exists. A rule's exit block is shared by every
+// attachment of its VPC on the node, so each of them stays checked in enforce
+// mode while any rule names the VPC: deleting or recreating the holder
+// attachment never opens a window for the others.
+type VPCRuleHolder interface {
+	HoldsRuleVPC(vpc string) bool
+}
+
 // SyncedRuleHolder is a RuleHolder that can say it does not know the rules yet.
-// While it reports false the Reconciler runs no pass, so it never rewrites a row
-// without enforce that the rules, once known, would have set to enforce.
+// Until it reports true the Reconciler cannot tell which VPCs are rule VPCs. It
+// still runs its passes, but writes no row looser than the one the table has: an
+// existing row keeps its enforce flag, and a new row is written in enforce mode.
 type SyncedRuleHolder interface {
 	RuleHolder
 	Synced() bool
@@ -229,10 +239,9 @@ func (r *Reconciler) Reconcile(ctx context.Context) (Result, error) {
 	defer r.passMu.Unlock()
 
 	var res Result
-	if s, ok := r.opts.Rules.(SyncedRuleHolder); ok && !s.Synced() {
-		// Rows already in the table keep the mode they have until the rules are
-		// known; the holder asks for a pass when it syncs.
-		return res, nil
+	unsynced := false
+	if s, ok := r.opts.Rules.(SyncedRuleHolder); ok {
+		unsynced = !s.Synced()
 	}
 	attachments, err := r.opts.Source.Attachments(ctx)
 	if err != nil {
@@ -248,28 +257,37 @@ func (r *Reconciler) Reconcile(ctx context.Context) (Result, error) {
 	statuses := make([]AttachmentStatus, 0, len(attachments))
 	holds := make([]bool, len(attachments))
 	ruleVPCs := map[string]struct{}{}
+	vpcRules, _ := r.opts.Rules.(VPCRuleHolder)
 	for i, a := range attachments {
 		if holds[i] = r.opts.Rules.HoldsRule(a.VPC, a.VPCAttachment); holds[i] {
+			ruleVPCs[a.VPC] = struct{}{}
+		}
+		if vpcRules != nil && vpcRules.HoldsRuleVPC(a.VPC) {
 			ruleVPCs[a.VPC] = struct{}{}
 		}
 	}
 	for i, a := range attachments {
 		block, elig := eligibility(a)
 		_, ruleVPC := ruleVPCs[a.VPC]
+		old, hadRow := have[a.HostIfindex]
+		// Before the rules are known no VPC is known to be a rule VPC, so a row
+		// is never made looser: it keeps its flag, and a row with none is written
+		// in enforce mode.
+		enforce := ruleVPC || unsynced && (!hadRow || old.Enforce)
 		st := AttachmentStatus{
 			VPC: a.VPC, VPCAttachment: a.VPCAttachment, HostIfindex: a.HostIfindex, Eligibility: elig,
 			HoldsRule: holds[i], RuleVPC: ruleVPC,
 			Mode: tenantsrcmap.ModeOff,
 		}
-		switch old, hadRow := have[a.HostIfindex]; {
+		switch {
 		case a.HostIfindex == 0:
 		case elig.Eligible:
 			st.Mode = r.opts.Settings.Mode
-			if ruleVPC {
+			if enforce {
 				st.Mode = tenantsrcmap.ModeEnforce
 			}
-			desired[a.HostIfindex] = tenantsrcmap.Block{Prefix: block, Enforce: ruleVPC}
-		case ruleVPC && hadRow:
+			desired[a.HostIfindex] = tenantsrcmap.Block{Prefix: block, Enforce: enforce}
+		case enforce && hadRow:
 			st.Mode = tenantsrcmap.ModeEnforce
 			st.KeptRow = true
 			desired[a.HostIfindex] = tenantsrcmap.Block{Prefix: old.Prefix, Enforce: true}

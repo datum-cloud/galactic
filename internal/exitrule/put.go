@@ -69,21 +69,17 @@ func (c *Controller) put(r *bgpv1alpha1.EgressExitRule, st *ruleState, blocks []
 
 // suspendOnly writes the prefixes the rule's spec suspends, and unsuspends
 // none, to a programmed rule whose full update the table refused. It leaves the
-// allow-list and the blocks as the table holds them and returns how many
-// prefixes it newly suspended.
-func (c *Controller) suspendOnly(r *bgpv1alpha1.EgressExitRule, st *ruleState, suspended []netip.Prefix) int {
+// allow-list and the blocks as the table holds them.
+func (c *Controller) suspendOnly(r *bgpv1alpha1.EgressExitRule, st *ruleState, suspended []netip.Prefix) {
 	if !st.programmed || st.blocks == nil {
-		return 0
+		return
 	}
 	union := setOf(append(slices.Clone(suspended), sortedKeys(st.cut)...))
 	if len(union) == len(st.cut) {
-		return 0
+		return
 	}
-	before := len(st.cut)
-	if err := c.put(r, st, st.blocks, st.allow, sortedKeys(union), st.v4, st.v6); err != nil {
-		return 0
-	}
-	return len(st.cut) - before
+	// A refusal leaves the held entries as they are, which is all there is to do.
+	_ = c.put(r, st, st.blocks, st.allow, sortedKeys(union), st.v4, st.v6)
 }
 
 // holdUpdate applies the part of a rule's spec change that tightens its held

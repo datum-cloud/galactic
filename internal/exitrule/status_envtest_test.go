@@ -6,16 +6,22 @@ package exitrule
 
 import (
 	"context"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/yaml"
@@ -33,6 +39,12 @@ const (
 // client cannot tell whether server-side apply of this status really removes a
 // shard's fields, so this test asks a real server.
 func realAPI(t *testing.T) client.Client {
+	c, _ := realAPIConfig(t)
+	return c
+}
+
+// realAPIConfig is realAPI that also returns the server's client configuration.
+func realAPIConfig(t *testing.T) (client.Client, *rest.Config) {
 	t.Helper()
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Skip("set KUBEBUILDER_ASSETS to run the status tests against a real API server")
@@ -66,7 +78,7 @@ func realAPI(t *testing.T) client.Client {
 	if err := c.Create(context.Background(), ns); err != nil {
 		t.Fatal(err)
 	}
-	return c
+	return c, cfg
 }
 
 func realRule() *bgpv1alpha1.EgressExitRule {
@@ -217,5 +229,58 @@ func TestStatusServerSideApplyAcrossShards(t *testing.T) {
 	}
 	if err := ctl.writeStatus(ctx, stale, shardX, live, both, resolvedOutcome()); err != nil {
 		t.Errorf("writeStatus of a deleted rule: %v", err)
+	}
+}
+
+// Three different changes of one rule reach a real API server as three events,
+// each naming its own prefixes. With the action the same for all, client-go
+// folds them into one series that keeps the first note.
+func TestEventsOfDifferentChangesStaySeparateOnARealAPI(t *testing.T) {
+	c, cfg := realAPIConfig(t)
+	ctx := context.Background()
+	rule := realRule()
+	if err := c.Create(ctx, rule); err != nil {
+		t.Fatal(err)
+	}
+	cs, err := kubernetes.NewForConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheme := runtime.NewScheme()
+	_ = bgpv1alpha1.AddToScheme(scheme)
+	broadcaster := events.NewBroadcaster(&events.EventSinkImpl{Interface: cs.EventsV1()})
+	if err := broadcaster.StartRecordingToSinkWithContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ctl := New(Options{Client: c, Recorder: broadcaster.NewRecorder(scheme, "galactic-nat-test")})
+	for _, p := range []string{"192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"} {
+		ctl.event(rule, EventAddressApplied, []netip.Prefix{netip.MustParsePrefix(p)})
+	}
+	t.Cleanup(broadcaster.Shutdown)
+
+	// The broadcaster delivers in the background, so wait for the events.
+	var notes []string
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		list, err := cs.EventsV1().Events(envtestNS).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		notes = nil
+		for _, ev := range list.Items {
+			if ev.Reason == EventAddressApplied {
+				notes = append(notes, ev.Note)
+			}
+		}
+		if len(notes) >= 3 {
+			break
+		}
+	}
+	if len(notes) != 3 {
+		t.Fatalf("the API server holds %d applied events, want 3: %q", len(notes), notes)
+	}
+	for _, p := range []string{"192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"} {
+		if !slices.ContainsFunc(notes, func(n string) bool { return strings.HasSuffix(n, "prefixes="+p) }) {
+			t.Errorf("no event names %s: %q", p, notes)
+		}
 	}
 }

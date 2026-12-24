@@ -97,9 +97,16 @@ func TestRuleIsRefusedWhileAnAttachmentOfTheVPCOnTheNodeIsNotEnforced(t *testing
 		}(), true},
 		{"peer in another VPC", func() []client.Object {
 			o := peerObjs(eligOnly)
-			o[0].(*cloudv1alpha1.VPCAttachment).Status.VPC = "other-vpc-id"
+			o[0].(*cloudv1alpha1.VPCAttachment).Spec.VPC.Name = "other-vpc"
 			return o
 		}(), true},
+		// The shard cannot tell that an attachment with no node yet is on another
+		// node, and a self-managed guest on this one would be unchecked.
+		{"peer with no node yet", func() []client.Object {
+			o := peerObjs(eligTrue)
+			o[0].(*cloudv1alpha1.VPCAttachment).Status = cloudv1alpha1.VPCAttachmentStatus{}
+			return o
+		}(), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t, append(baseObjs(eligTrue, newRule("r1", 0)), tc.peers...)...)
@@ -135,7 +142,7 @@ func TestRuleAppliesOncePeersAreEnforcedAndStopsWhenOneIsNot(t *testing.T) {
 	if err := e.c.Get(context.Background(), key, &adv); err != nil {
 		t.Fatal(err)
 	}
-	adv.Annotations[crdnames.AnnotationSourceCheckEnforced] = crdnames.AnnotationSourceCheckEnforcedValue
+	adv.Annotations[crdnames.AnnotationSourceCheckEligible] = crdnames.AnnotationSourceCheckEnforcedValue
 	if err := e.c.Update(context.Background(), &adv); err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +150,7 @@ func TestRuleAppliesOncePeersAreEnforcedAndStopsWhenOneIsNot(t *testing.T) {
 	if ent, _ := e.shardEntry("r1"); !ent.Applied {
 		t.Fatalf("entry once the peer is enforced = %+v", ent)
 	}
-	delete(adv.Annotations, crdnames.AnnotationSourceCheckEnforced)
+	adv.Annotations[crdnames.AnnotationSourceCheckEligible] = crdnames.AnnotationSourceCheckEligibleValue
 	if err := e.c.Update(context.Background(), &adv); err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +230,7 @@ func TestRefusedUpdateStillAppliesASuspension(t *testing.T) {
 	}
 	ent, _ := e.shardEntry("r1")
 	if ent.Applied || ent.Reason != ReasonBudgetExceeded || ent.SuspendedEntries != 1 ||
-		!strings.Contains(ent.Message, "suspended prefixes were applied") {
+		!strings.Contains(ent.Message, "removals and suspensions were applied") {
 		t.Errorf("entry = %+v", ent)
 	}
 
@@ -251,8 +258,7 @@ func TestOneEventListsEveryPrefixOfAChange(t *testing.T) {
 		t.Fatalf("applied events = %q, want one carrying %s", applied, want)
 	}
 
-	// A change of more prefixes than one note holds names the first and counts
-	// the rest.
+	// Twenty prefixes fit one note, so every one is listed.
 	many := make([]string, 0, 20)
 	for i := range 20 {
 		many = append(many, fmt.Sprintf("10.0.%d.0/24", i))
@@ -265,8 +271,8 @@ func TestOneEventListsEveryPrefixOfAChange(t *testing.T) {
 			got = append(got, ev)
 		}
 	}
-	if len(got) != 1 || !strings.Contains(got[0], "and 4 more") || strings.Count(got[0], "10.0.") != maxEventPrefixes {
-		t.Errorf("events for 20 prefixes = %q", got)
+	if len(got) != 1 || strings.Count(got[0], "10.0.") != 20 || strings.Contains(got[0], "more") {
+		t.Errorf("events for 20 prefixes = %q, want all 20 listed", got)
 	}
 }
 
