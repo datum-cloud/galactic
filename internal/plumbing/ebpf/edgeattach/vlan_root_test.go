@@ -339,7 +339,42 @@ func vtBond(name, member, peerName string, peer ns.NetNS) error {
 	if err := vtUp(member); err != nil {
 		return err
 	}
-	return vtUp(name)
+	if err := vtUp(name); err != nil {
+		return err
+	}
+	return vtWaitBondActive(name)
+}
+
+// vtWaitBondActive blocks until the active-backup bond name has elected its
+// member as the active slave and is operationally up. The bond only notices
+// its member's carrier at its next miimon pass, and until it elects an active
+// slave it drops frames in both directions, so a probe sent earlier (a
+// multicast neighbor solicitation, say) is lost and not retried for a second.
+// It waits on link events from the current namespace, with a deadline only as
+// a guard against a bond that never comes up.
+func vtWaitBondActive(name string) error {
+	updates := make(chan netlink.LinkUpdate, 256)
+	done := make(chan struct{})
+	defer close(done)
+	// Subscribe before the first check so a change between the two is seen.
+	if err := netlink.LinkSubscribe(updates, done); err != nil {
+		return fmt.Errorf("subscribe to link events: %w", err)
+	}
+	deadline := time.After(10 * time.Second)
+	for {
+		l, err := netlink.LinkByName(name)
+		if err != nil {
+			return err
+		}
+		if b, ok := l.(*netlink.Bond); ok && b.ActiveSlave > 0 && b.OperState == netlink.OperUp {
+			return nil
+		}
+		select {
+		case <-updates:
+		case <-deadline:
+			return fmt.Errorf("bond %s has no active slave and operational up state", name)
+		}
+	}
 }
 
 // vlans adds each tagged side's VLAN netdevices on both ends.

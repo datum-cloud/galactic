@@ -463,7 +463,7 @@ func startReadinessContainer(t *testing.T, api *readinessAPI, w *testWorker, lin
 	if err := os.WriteFile(token, []byte(thisPod), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	metricsPort, healthPort := freePort(t), freePort(t)
+	metricsPort, healthPort := pickPorts(t)
 	s := &sidecar{t: t, links: links, exited: make(chan struct{}),
 		metrics: "http://127.0.0.1:" + metricsPort + "/metrics",
 		health:  "http://127.0.0.1:" + healthPort + "/readyz"}
@@ -503,20 +503,6 @@ func startReadinessContainer(t *testing.T, api *readinessAPI, w *testWorker, lin
 		}
 	})
 	return s
-}
-
-func freePort(t *testing.T) string {
-	t.Helper()
-	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close() //nolint:errcheck // only its address is needed
-	_, port, err := net.SplitHostPort(l.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return port
 }
 
 func (s *sidecar) get(url string, timeout time.Duration) (int, string) {

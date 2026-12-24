@@ -10,7 +10,7 @@
 // address, route, neighbor or rule. The netlink list functions and Handle
 // methods make a single attempt and return netlink.ErrDumpInterrupted, so any
 // churn on the node fails the caller. These functions retry an interrupted
-// dump a bounded number of times and never return a partial result: an entry
+// dump for a bounded time and never return a partial result: an entry
 // missing from an interrupted dump would look absent. Every interrupted
 // attempt, and every dump still interrupted on its last attempt, is counted
 // in metrics created on the instrumentation library's registry when the
@@ -34,14 +34,19 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// dumpRounds, triesPerRound and roundBackoff bound how long a dump keeps
-// retrying when other processes keep interrupting it. The tries within a
-// round run back to back, as netlink's own retry does; the pause after each
-// round, longer each time, lets a burst of changes finish before the next.
+// retryBudget, quickTries, minBackoff and maxBackoff bound how long a dump
+// keeps retrying when other processes keep interrupting it. The budget is a
+// span of time, not a count of attempts: a dump of a few hundred links takes
+// milliseconds, so a fixed count of attempts ends within a few hundred
+// milliseconds however long the churn lasts. The first quickTries run back to
+// back, as netlink's own retry does; each later one follows a pause that
+// doubles from minBackoff to maxBackoff, leaving a gap in the churn for the
+// dump to finish in.
 const (
-	dumpRounds    = 5
-	triesPerRound = 10
-	roundBackoff  = 20 * time.Millisecond
+	retryBudget = 5 * time.Second
+	quickTries  = 10
+	minBackoff  = 5 * time.Millisecond
+	maxBackoff  = 100 * time.Millisecond
 )
 
 // labelKind names the listing kind, one of the kind* values.
@@ -79,8 +84,11 @@ func init() {
 	}
 }
 
-// sleep is time.Sleep, replaced by tests.
-var sleep = time.Sleep
+// sleep and now are time.Sleep and time.Now, replaced by tests.
+var (
+	sleep = time.Sleep
+	now   = time.Now
+)
 
 // LinkList returns every link in the calling thread's network namespace.
 func LinkList() ([]netlink.Link, error) {
@@ -181,12 +189,15 @@ func dump[T any](list func(Lister) (T, error)) (T, error) {
 	return list(On(handle))
 }
 
-// retry calls list until it returns anything but netlink.ErrDumpInterrupted,
-// at most dumpRounds*triesPerRound times, pausing after each round. It counts
-// every interrupted attempt, and a final one as a failure. The result of an
-// interrupted attempt is discarded, never returned.
+// retry calls list until it returns anything but netlink.ErrDumpInterrupted
+// or retryBudget has passed since the first attempt, pausing between attempts
+// once quickTries have failed. It counts every interrupted attempt, and the
+// last one as a failure. The result of an interrupted attempt is discarded,
+// never returned.
 func retry[T any](kind string, list func() (T, error)) (T, error) {
 	var zero T
+	start := now()
+	backoff := minBackoff
 	for attempt := 1; ; attempt++ {
 		got, err := list()
 		if err == nil {
@@ -196,13 +207,16 @@ func retry[T any](kind string, list func() (T, error)) (T, error) {
 			return zero, err
 		}
 		interrupted.WithLabelValues(kind).Inc()
-		if attempt == dumpRounds*triesPerRound {
+		elapsed := now().Sub(start)
+		if elapsed >= retryBudget {
 			failures.WithLabelValues(kind).Inc()
 			// netlink's own message counts only the handle's single try.
-			return zero, fmt.Errorf("netlink %s dump still interrupted after %d attempts: %w", kind, attempt, err)
+			return zero, fmt.Errorf("netlink %s dump still interrupted after %d attempts over %s: %w",
+				kind, attempt, elapsed.Round(time.Millisecond), err)
 		}
-		if attempt%triesPerRound == 0 {
-			sleep(time.Duration(attempt/triesPerRound) * roundBackoff)
+		if attempt >= quickTries {
+			sleep(min(backoff, retryBudget-elapsed))
+			backoff = min(backoff*2, maxBackoff)
 		}
 	}
 }

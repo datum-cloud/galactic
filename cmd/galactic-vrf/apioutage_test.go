@@ -196,12 +196,11 @@ func startSidecar(t *testing.T, api *apiStub, limit time.Duration, args ...strin
 		t.Fatal(err)
 	}
 
-	metricsAddr, healthAddr := freeAddr(t), freeAddr(t)
+	metricsPort, healthPort := pickPorts(t)
 	p := &sidecarProcess{exited: make(chan struct{}), out: &lockedBuffer{},
-		metrics: "http://" + metricsAddr + "/metrics", health: "http://" + healthAddr}
-	port := func(addr string) string { return addr[strings.LastIndex(addr, ":")+1:] }
+		metrics: "http://127.0.0.1:" + metricsPort + "/metrics", health: "http://127.0.0.1:" + healthPort}
 	p.cmd = exec.CommandContext(context.WithoutCancel(t.Context()), os.Args[0], append([]string{
-		"--metrics-port=" + port(metricsAddr), "--health-port=" + port(healthAddr),
+		"--metrics-port=" + metricsPort, "--health-port=" + healthPort,
 		"--worker-socket=" + filepath.Join(t.TempDir(), "no-worker.sock"), "--api-socket=" + api.sock}, args...)...)
 	p.cmd.Env = append(os.Environ(), envRunSidecar+"=1", envSyncLimit+"="+limit.String(),
 		"KUBECONFIG="+path, config.EnvVRFNodeName+"=node-a",
@@ -222,16 +221,6 @@ func startSidecar(t *testing.T, api *apiStub, limit time.Duration, args ...strin
 		}
 	})
 	return p
-}
-
-func freeAddr(t *testing.T) string {
-	t.Helper()
-	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close() //nolint:errcheck // only its address is needed
-	return l.Addr().String()
 }
 
 func (p *sidecarProcess) get(t *testing.T, url string) (int, string) {
