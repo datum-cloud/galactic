@@ -36,7 +36,7 @@ func TestDatapathCheckBypassesAndStaysPassed(t *testing.T) {
 
 // Without the bypass the check follows the Store, and latches once it passes.
 func TestDatapathCheckFollowsTheStoreThenLatches(t *testing.T) {
-	var err error = errors.New("pending")
+	err := errors.New("pending")
 	check := newDatapathCheck(func() error { return err }, func() bool { return false })
 	if check(nil) == nil {
 		t.Fatal("check = nil while the Store is not ready")
