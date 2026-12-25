@@ -132,27 +132,24 @@
 //   - Failback hold. A shard that became a candidate less than its hold ago is
 //     ordered after every settled candidate, within its NAT64 group, so a
 //     workload that moved off it stays put until the hold ends and then
-//     returns. The time is published, the latest of the Programmed and Ready
+//     returns. The time is published, the later of the Programmed and Ready
 //     condition transition times and status.activeSince, which the shard sets
-//     when it comes up with nothing adopted from a previous process and when it
-//     gets the API server back after 30 seconds or more of being unreachable
-//     (PublishedSince, Shard.CandidateSince), and the hold is the shard's
-//     status.drainHold or the reader's drain limit, so a node and the
+//     when it comes up with nothing adopted from a previous process, as after a
+//     host reboot (PublishedSince, Shard.CandidateSince), and the hold is the
+//     shard's status.drainHold or the reader's drain limit, so a node and the
 //     advertisement order the same shards the same way. A shard that flaps
 //     inside the hold moves a workload once, since each recovery starts the
 //     hold again. The shard stays a candidate, so it takes the workload when
 //     the settled ones are lost, and a shard that is not a candidate is never
 //     held. Shards that are recovering queue by recovery time, earliest first,
 //     then by rank, so two shards that flap a minute apart move a workload
-//     twice and not four times. When every candidate of a group recovers within
-//     sharedRecoveryWindow of the others, as after one API server outage they
-//     all rode out, none is better settled than another: the order stays the
-//     rank order and the group settles together. The hold is not covered for a
-//     shard that regains a rule's entries or has the gate switched back on,
-//     which publish no such time; nor for a node's own reachability flap. The
-//     hold is the drain hold, so raising it for long planned drains also keeps
-//     recovered shards idle for that long. The caller arms one timer for the
-//     end of the hold, which Plan and Advise return.
+//     twice and not four times. The hold is not covered for a shard that
+//     regains a rule's entries or has the gate switched back on, which publish
+//     no such time; nor for a host that is cut off from the API server and
+//     keeps serving; nor for a node's own reachability flap. The hold is the
+//     drain hold, so raising it for long planned drains also keeps recovered
+//     shards idle for that long. The caller arms one timer for the end of the
+//     hold, which Plan and Advise return.
 //   - Restart. The placement keeps nothing the next pass needs to reproduce
 //     it: the candidates, the drain start and the shards' reachability are all
 //     read again. After a galactic-cni restart a workload is placed where the

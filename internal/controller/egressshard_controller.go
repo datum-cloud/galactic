@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -162,32 +161,9 @@ type EgressShardReconciler struct {
 	// through the restart, so a rollout moves no workload.
 	startedAt time.Time
 
-	// CutOffAfter is how long the API server must stay unreachable before its
-	// return counts as a gap. Zero uses defaultCutOffAfter. A shorter outage
-	// is a blip that moves no workload.
-	CutOffAfter time.Duration
-
-	// Reader reads from the API server directly, not from the cache, so the
-	// reachability probe sees a cut-off the cached client hides. Nil disables
-	// the probe, and a cut-off is then noticed only through a failed status
-	// write.
-	Reader client.Reader
-
-	// ProbeInterval is how often the probe checks the API server. Zero uses
-	// defaultProbeInterval. A cut-off shorter than this can go unseen.
-	ProbeInterval time.Duration
-
-	// gapSeq counts the times this shard's host lost the API server for at
-	// least CutOffAfter and got it back, as the probe sees it. A shard whose
-	// last published sequence differs publishes activeSince as now.
-	gapSeq atomic.Uint64
-
-	// gapSeen is the gapSeq each shard last published. Guarded by syncMu.
-	gapSeen map[types.NamespacedName]uint64
-
-	// gapEvents carries an event when the probe sees the API server again, so
-	// the shard republishes without waiting for an unrelated event.
-	gapEvents chan event.GenericEvent
+	// published holds the shards this process has written a status for.
+	// Guarded by syncMu.
+	published map[types.NamespacedName]bool
 
 	// syncMu serializes syncNode between the controller's reconciles and the
 	// startup sync SetupWithManager registers, which run concurrently.
@@ -506,105 +482,25 @@ func (r *EgressShardReconciler) publish(ctx context.Context, shard *bgpv1alpha1.
 		shardCopy.Status.DrainHold = &metav1.Duration{Duration: r.DrainHold}
 	}
 	// ActiveSince follows the process, not the datapath: it is this process's
-	// start, and moves to now when the API server was lost and is back. Neither
-	// changes Ready, which is why the conditions alone cannot tell readers.
+	// cold start. A restart that keeps the datapath changes no condition and
+	// publishes nothing, and a reboot changes none either, which is why the
+	// conditions alone cannot tell readers.
 	key := client.ObjectKeyFromObject(shard)
-	seq := r.gapSeq.Load()
-	_, published := r.gapSeen[key]
-	r.setActiveSince(shardCopy, r.gapSeen[key] != seq, !published)
+	r.setActiveSince(shardCopy, !r.published[key])
 	setEgressShardCondition(shardCopy, r.readyCondition())
 	setEgressShardCondition(shardCopy, programmed)
 
 	if err := r.Status().Update(ctx, shardCopy); err != nil {
-		// A failed write is not a gap by itself: the probe decides, so a blip
-		// shorter than CutOffAfter moves nothing.
 		return fmt.Errorf("update EgressShard %s/%s status: %w", shard.Namespace, shard.Name, err)
 	}
-	if r.gapSeen == nil {
-		r.gapSeen = map[types.NamespacedName]uint64{}
+	if r.published == nil {
+		r.published = map[types.NamespacedName]bool{}
 	}
-	r.gapSeen[key] = seq
+	r.published[key] = true
 	if err := r.applyShardAdvertisement(ctx, shardCopy); err != nil {
 		return fmt.Errorf("apply BGPAdvertisement for EgressShard %s/%s: %w", shard.Namespace, shard.Name, err)
 	}
 	return nil
-}
-
-// defaultProbeInterval is how often the reachability probe checks the API
-// server. The cache hides a cut-off and no event arrives while the watch is
-// down, so this is the one timer: stalled-watch detection, not polling for
-// state a watch reports.
-const defaultProbeInterval = 10 * time.Second
-
-// defaultCutOffAfter is how long the API server must stay unreachable before
-// its return counts as a gap. A shorter outage is a blip: the data plane
-// kept serving and nodes failed nothing over.
-const defaultCutOffAfter = 30 * time.Second
-
-// probeTimeout bounds one probe request.
-const probeTimeout = 5 * time.Second
-
-// isConnectivityError reports whether err means the API server could not be
-// reached, as opposed to an answer from it (a conflict, a forbidden, a
-// throttle, a server error). Only the first means the shard may have been
-// cut off.
-func isConnectivityError(err error) bool {
-	var status apierrors.APIStatus
-	return err != nil && !errors.As(err, &status)
-}
-
-// probeStep checks the API server once. downSince is when the previous steps
-// first found it unreachable, zero while it was reachable. It returns the
-// new downSince. An answer from the server, even an error status, means it is
-// reachable. A return after at least CutOffAfter of unreachability starts a
-// new gap and sends an event so the shard republishes.
-func (r *EgressShardReconciler) probeStep(ctx context.Context, downSince time.Time) time.Time {
-	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
-	list := &bgpv1alpha1.EgressShardList{}
-	err := r.Reader.List(pctx, list, client.Limit(1))
-	now := r.now()
-	if isConnectivityError(err) {
-		if downSince.IsZero() {
-			log.FromContext(ctx).Error(err, "egress shard cannot reach the API server", "nodeName", r.NodeName)
-			return now
-		}
-		return downSince
-	}
-	if downSince.IsZero() {
-		return time.Time{}
-	}
-	after := r.CutOffAfter
-	if after <= 0 {
-		after = defaultCutOffAfter
-	}
-	if now.Sub(downSince) >= after {
-		r.gapSeq.Add(1)
-		select {
-		case r.gapEvents <- event.GenericEvent{Object: &bgpv1alpha1.EgressShard{}}:
-		default:
-		}
-	}
-	return time.Time{}
-}
-
-// watchReachability runs probeStep every ProbeInterval until ctx ends.
-func (r *EgressShardReconciler) watchReachability(ctx context.Context) error {
-	interval := r.ProbeInterval
-	if interval <= 0 {
-		interval = defaultProbeInterval
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	var downSince time.Time
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-			downSince = r.probeStep(ctx, downSince)
-		}
-	}
 }
 
 // markColdStart records the process start as the time to publish, unless the
@@ -621,28 +517,24 @@ func (r *EgressShardReconciler) markColdStart() {
 			return
 		}
 	}
-	r.startedAt = r.now()
-}
-
-func (r *EgressShardReconciler) now() time.Time {
+	now := time.Now
 	if r.Now != nil {
-		return r.Now()
+		now = r.Now
 	}
-	return time.Now()
+	r.startedAt = now()
 }
 
-// setActiveSince sets status.activeSince on shard: now when the API server was
-// lost and is back (gap), else this process's cold start when this process has
-// not published the shard yet (first) or the published value is older. The
-// first publish replaces a later value too, so a host that rebooted with its
-// clock behind is held. Later writes in the same process keep the value.
-func (r *EgressShardReconciler) setActiveSince(shard *bgpv1alpha1.EgressShard, gap, first bool) {
-	switch {
-	case gap:
-		t := metav1.NewTime(r.now())
-		shard.Status.ActiveSince = &t
-	case r.startedAt.IsZero():
-	case first || shard.Status.ActiveSince == nil || shard.Status.ActiveSince.Time.Before(r.startedAt):
+// setActiveSince sets status.activeSince on shard to this process's cold start
+// when this process has not published the shard yet (first) or the published
+// value is older. The first publish replaces a later value too, so a host that
+// rebooted with its clock behind is held. Later writes in the same process
+// keep the value. A process that adopted its datapath has no cold start and
+// leaves the field alone.
+func (r *EgressShardReconciler) setActiveSince(shard *bgpv1alpha1.EgressShard, first bool) {
+	if r.startedAt.IsZero() {
+		return
+	}
+	if first || shard.Status.ActiveSince == nil || shard.Status.ActiveSince.Time.Before(r.startedAt) {
 		t := metav1.NewTime(r.startedAt)
 		shard.Status.ActiveSince = &t
 	}
@@ -870,12 +762,6 @@ func (r *EgressShardReconciler) readyCondition() metav1.Condition {
 // on translating for a shard that no longer exists.
 func (r *EgressShardReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	r.markColdStart()
-	r.gapEvents = make(chan event.GenericEvent, 1)
-	if r.Reader != nil {
-		if err := mgr.Add(manager.RunnableFunc(r.watchReachability)); err != nil {
-			return fmt.Errorf("add API reachability probe: %w", err)
-		}
-	}
 	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 		if !mgr.GetCache().WaitForCacheSync(ctx) {
 			return nil
@@ -896,11 +782,6 @@ func (r *EgressShardReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				return r.nodeShardRequests(ctx)
 			}),
 		)
-	b = b.WatchesRawSource(source.Channel(r.gapEvents, handler.EnqueueRequestsFromMapFunc(
-		func(ctx context.Context, _ client.Object) []ctrlreconcile.Request {
-			return r.nodeShardRequests(ctx)
-		}),
-	))
 	if r.CoverageEvents != nil {
 		b = b.WatchesRawSource(source.Channel(r.CoverageEvents, handler.EnqueueRequestsFromMapFunc(
 			func(ctx context.Context, _ client.Object) []ctrlreconcile.Request {
