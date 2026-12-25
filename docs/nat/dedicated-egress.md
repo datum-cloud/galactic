@@ -466,14 +466,12 @@ ordinary egress uses.
   takes the workload at once, and a lost held shard is left at once. The hold
   reuses the drain hold, so raising it for long planned drains also keeps
   recovered shards idle for that long. To end a hold early, wait it out.
-  A shard host that reboots or is cut off is held too: the shard publishes
+  A shard host that reboots is held too: the shard publishes
   `status.activeSince` when it comes up with nothing adopted from a previous
-  process, and when it gets the API server back after 30 seconds or more of
-  being unreachable. The hold counts from the later of that and the condition
+  process, and the hold counts from the later of that and the condition
   times. A restart that keeps the datapath sets nothing, so a rollout moves no
-  workload. An outage shorter than 30 seconds goes unseen, and shards that
-  all recover within 30 seconds of each other keep their rank order. The hold
-  does not cover:
+  workload. The hold does not cover:
+  - a host that is cut off from the API server and keeps serving,
   - the gate switched back on,
   - a shard that regains a rule's entries, and
   - one node's own next-hop flap.
