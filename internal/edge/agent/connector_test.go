@@ -402,8 +402,11 @@ func TestConnectorHandover(t *testing.T) {
 	if err := pinned.Reconcile(context.Background()); err == nil {
 		t.Fatal("the PinnedDatapath process reconciled a scope Worker owns")
 	}
-	if pinned.Healthy(nil) == nil {
-		t.Fatal("the PinnedDatapath process is healthy after losing its scope")
+	if pinned.Ready(nil) == nil {
+		t.Fatal("the PinnedDatapath process is ready after losing its scope to Worker")
+	}
+	if err := pinned.Healthy(nil); err != nil {
+		t.Fatalf("the PinnedDatapath process fails liveness for a Worker-owned scope: %v", err)
 	}
 }
 
