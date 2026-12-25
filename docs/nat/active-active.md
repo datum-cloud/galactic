@@ -613,8 +613,8 @@ advertises it, so every flow of the workload goes to one shard.
   so raising `GALACTIC_NAT_EXIT_HOLD_DRAIN` for long planned drains also keeps
   recovered shards idle for that long, and so does every reboot of a shard host:
   a rolling reboot of the hosts that takes less than the hold ends with the
-  workloads on the first shard rebooted. Roll out the CRD first, then `galactic-
-  cni` on every node, then `galactic-nat` on any: an older CRD prunes
+  workloads on the first shard rebooted. Roll out the CRD first, then
+  `galactic-cni` on every node, then `galactic-nat` on any: an older CRD prunes
   `activeSince` and the hold does not apply, and a new `galactic-nat` holds a
   rebooted shard in the advertisement while an old `galactic-cni` ignores
   `activeSince` and sends the workloads straight back, so replies can reach a

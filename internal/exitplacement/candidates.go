@@ -90,7 +90,7 @@ func PublishedSince(s *bgpv1alpha1.EgressShard) time.Time {
 			since = c.LastTransitionTime.Time
 		}
 	}
-	// A host that restarted or was cut off publishes when, which no condition
+	// A host that rebooted publishes when, which no condition
 	// moves for. The later of the two is the recovery time.
 	if a := s.Status.ActiveSince; a != nil && a.After(since) {
 		since = a.Time

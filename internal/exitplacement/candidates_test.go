@@ -160,7 +160,7 @@ func TestPublishedSIDExcludesAShardWithTheGateOff(t *testing.T) {
 	}
 }
 
-// A shard that restarts or is cut off moves no condition, so status.activeSince
+// A shard whose host reboots moves no condition, so status.activeSince
 // carries the time. The later of it and the conditions is the recovery time;
 // an absent or older one changes nothing.
 func TestPublishedSinceTakesTheLaterOfActiveSinceAndTheConditions(t *testing.T) {
@@ -179,9 +179,9 @@ func TestPublishedSinceTakesTheLaterOfActiveSinceAndTheConditions(t *testing.T) 
 		active *metav1.Time
 		want   time.Time
 	}{
-		"absent":  {nil, old.Time},
-		"older":   {&earlier, old.Time},
-		"restart": {&later, later.Time},
+		"absent": {nil, old.Time},
+		"older":  {&earlier, old.Time},
+		"reboot": {&later, later.Time},
 	} {
 		if got := PublishedSince(shard(tc.active)); !got.Equal(tc.want) {
 			t.Errorf("%s: PublishedSince = %v, want %v", name, got, tc.want)

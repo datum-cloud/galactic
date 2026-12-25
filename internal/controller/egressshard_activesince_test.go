@@ -5,6 +5,8 @@
 package controller
 
 import (
+	"context"
+	"errors"
 	"net/netip"
 	"testing"
 	"time"
@@ -13,8 +15,12 @@ import (
 	"k8s.io/client-go/rest"
 	utilptr "k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 )
 
 var activeSinceStart = time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
@@ -160,6 +166,65 @@ func TestEgressShardReconciler_SetupRecordsTheColdStart(t *testing.T) {
 		}
 		if !r.startedAt.Equal(tc.want) {
 			t.Errorf("%s: startedAt = %v, want %v", name, r.startedAt, tc.want)
+		}
+	}
+}
+
+// A status write that fails leaves the shard unpublished by this process, so
+// the retry publishes the cold start again, not an older value.
+func TestEgressShardReconciler_AFailedWriteIsRetriedWithTheColdStart(t *testing.T) {
+	scheme := nat66TestScheme(t)
+	shard := newEgressShard(testNAT66NodeA)
+	later := metav1.NewTime(activeSinceStart.Add(48 * time.Hour))
+	shard.Status.ActiveSince = &later
+	failWrites := true
+	c := newIndexedClientBuilder(scheme).WithObjects(shard).WithStatusSubresource(shard).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object,
+				opts ...client.SubResourceUpdateOption,
+			) error {
+				if failWrites {
+					return errors.New("connection refused")
+				}
+				return cl.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		}).Build()
+	r := newNAT66Reconciler(c, scheme, &fakeEgressDatapath{attached: true})
+	r.startedAt = activeSinceStart
+
+	if _, err := reconcileShard(t, r, c); err == nil {
+		t.Fatal("a failed status write returned no error")
+	}
+	failWrites = false
+	got, err := reconcileShard(t, r, c)
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if !got.Status.ActiveSince.Time.Equal(activeSinceStart) {
+		t.Fatalf("ActiveSince = %v after the retry, want the cold start %v", got.Status.ActiveSince, activeSinceStart)
+	}
+}
+
+// Two shards that target one node conflict, and each still gets the cold start.
+func TestEgressShardReconciler_EveryShardOnTheNodeGetsTheColdStart(t *testing.T) {
+	scheme := nat66TestScheme(t)
+	first := newEgressShard(testNAT66NodeA)
+	second := newEgressShard(testNAT66NodeA)
+	second.Name = "second-shard"
+	c := newIndexedClientBuilder(scheme).WithObjects(first, second).WithStatusSubresource(first, second).Build()
+	r := newNAT66Reconciler(c, scheme, &fakeEgressDatapath{attached: true})
+	r.startedAt = activeSinceStart
+
+	if _, err := reconcileShard(t, r, c); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+	for _, name := range []string{first.Name, second.Name} {
+		got := &bgpv1alpha1.EgressShard{}
+		if err := c.Get(context.Background(), client.ObjectKey{Namespace: first.Namespace, Name: name}, got); err != nil {
+			t.Fatalf("get %s: %v", name, err)
+		}
+		if got.Status.ActiveSince == nil || !got.Status.ActiveSince.Time.Equal(activeSinceStart) {
+			t.Errorf("%s: ActiveSince = %v, want %v", name, got.Status.ActiveSince, activeSinceStart)
 		}
 	}
 }

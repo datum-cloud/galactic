@@ -711,11 +711,11 @@ func TestTwoShardsFlappingAMinuteApartMoveTheWorkloadTwice(t *testing.T) {
 	}
 }
 
-// A shard whose host restarts keeps its old Ready and Programmed times and
+// A shard whose host reboots keeps its old Ready and Programmed times and
 // publishes a new status.activeSince. The workload that moved off it while it
 // was down stays put until the hold has passed, on a node and in the
 // advertisement.
-func TestFailbackAfterAShardRestartWithUnchangedReadyTimeWaitsForTheHold(t *testing.T) {
+func TestFailbackAfterAShardRebootWithUnchangedReadyTimeWaitsForTheHold(t *testing.T) {
 	clock := newClock()
 	r := rule("ns", "nic")
 	atts := map[Workload]Attachment{r.Workload: attach("vpc-a", 7, "fd00::/96")}
@@ -729,7 +729,7 @@ func TestFailbackAfterAShardRestartWithUnchangedReadyTimeWaitsForTheHold(t *test
 	}
 
 	// The shard's status as the reader sees it: ready for an hour, then a
-	// restart that changes no condition.
+	// reboot that changes no condition.
 	status := &bgpv1alpha1.EgressShard{}
 	ready := metav1.NewTime(clock.now.Add(-time.Hour))
 	for _, c := range []string{bgpv1alpha1.ConditionTypeProgrammed, bgpv1alpha1.ConditionTypeReady} {
@@ -737,8 +737,8 @@ func TestFailbackAfterAShardRestartWithUnchangedReadyTimeWaitsForTheHold(t *test
 			Type: c, Status: metav1.ConditionTrue, Reason: "T", LastTransitionTime: ready,
 		})
 	}
-	restart := metav1.NewTime(clock.now)
-	status.Status.ActiveSince = &restart
+	reboot := metav1.NewTime(clock.now)
+	status.Status.ActiveSince = &reboot
 	back := recovered(list, first, PublishedSince(status))
 
 	advisor := newAdvisor(t, clock)
@@ -752,7 +752,7 @@ func TestFailbackAfterAShardRestartWithUnchangedReadyTimeWaitsForTheHold(t *test
 			t.Fatalf("advertisement, %s: first %s, want %s", when, at(advice, 0), want)
 		}
 	}
-	check("just restarted", second)
+	check("just rebooted", second)
 	deadline := clock.now.Add(DefaultDrainLimit)
 	clock.Advance(deadline.Add(-time.Second).Sub(clock.now))
 	check("1s before the hold ends", second)
