@@ -47,6 +47,7 @@ func TestCollector(t *testing.T) {
 		BootClock: func() time.Duration { return now },
 		MTU:       1500, EncapMTU: func() (int, error) { return 1460, nil }}
 	a.markLost("vpc/a")
+	a.setWorkerOwned("vpc/b", true)
 
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(Collector{Agent: a})
@@ -54,9 +55,9 @@ func TestCollector(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Without a gate table or a limit only the lost scopes and the MTU are known.
-	if n := testutil.CollectAndCount(Collector{Agent: &Agent{MTU: 1500}}); n != 2 {
-		t.Fatalf("collector without gates exported %d series, want 2", n)
+	// Without a gate table or a limit only the scope counts and the MTU are known.
+	if n := testutil.CollectAndCount(Collector{Agent: &Agent{MTU: 1500}}); n != 3 {
+		t.Fatalf("collector without gates exported %d series, want 3", n)
 	}
 }
 

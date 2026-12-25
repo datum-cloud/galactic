@@ -257,6 +257,12 @@ func run(parent context.Context, o *options) error {
 	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
 		return err
 	}
+	// Worker-owned scopes are reported, not restarted for: a restart cannot
+	// give this process the scope and would stop it renewing the gates of the
+	// scopes it serves.
+	if err := mgr.AddReadyzCheck("worker-owned-scopes", a.Ready); err != nil {
+		return err
+	}
 	slog.Info("starting galactic-edge", "nodeName", o.nodeName, "owner", a.Owner,
 		"worker", o.workerSocket != "", "version", metadata.Version)
 	return mgr.Start(ctx)
