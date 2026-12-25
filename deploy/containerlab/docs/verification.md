@@ -512,7 +512,12 @@ dump to a collector that connects later, carries a 19-byte placeholder in the
 OPEN's place. bgpd logs `bmp: missing RX OPEN message for peer <peer>`, and
 GoBMP rejects the message with `need at least 29 bytes, have 19`. FRR fixed
 this on master in [FRRouting/frr#23456](https://github.com/FRRouting/frr/pull/23456),
-which no release contains yet.
+which no release contains yet. The fabric-router image therefore rebuilds
+FRR's BMP module with a small patch (`containers/fabric-router/patches/`) that
+keeps the surviving connection's received OPEN, so a router running that image
+does not produce the placeholder. `task test:fabric-parity` reproduces the
+collision and checks the Peer Up. A router still running an older image can
+show the failure below.
 
 To recover, reset that one session on the router the check names, so FRR
 records both OPENs again and sends a new Peer Up:

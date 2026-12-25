@@ -359,12 +359,12 @@ tasks:
       - mkdir -p {{.ARTIFACTS}}
       - go test ./internal/edge/connectip -run '^TestLoad$' -count=1 -v -timeout 90m
   test:fabric-parity:
-    desc: Compile every fabric frr.conf back through the typed API and diff it with the pinned FRR's frr-reload
+    desc: Compile every fabric frr.conf back through the typed API and diff it with the pinned FRR's frr-reload, and check the patched FRR's BMP Peer Up after a connection collision
     # Needs Docker, so it is not part of ci. The synthetic fixtures always
     # run; set FABRIC_PARITY_DIR to a <cluster>/<node>.conf tree of rendered
     # fabric-router configs to check real routers too.
     cmds:
-      - go test -count=1 -tags frr -run 'TestImportCompileParity' ./internal/fabric/routing/
+      - go test -count=1 -tags frr -run 'TestImportCompileParity|TestBMPPeerUpCarriesBothOpens' ./internal/fabric/routing/
   test:e2e:
     desc: E2E tests (Kind cluster, build+load image, lifecycle)
     # build:ebpf here is only for the host-side `go test ./tests/e2e/...`
