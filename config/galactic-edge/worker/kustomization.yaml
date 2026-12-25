@@ -3,8 +3,9 @@
 # datapath, and hands Worker each VPC scope it holds. Compose it into the
 # base DaemonSet on every node where Galactic Worker runs (see
 # config/galactic-worker): Worker adopts every VPC scope that has a host VRF
-# on its node, and an agent without --worker-socket cannot program one and
-# fails its health check.
+# on its node. An agent without --worker-socket cannot program one: its pod
+# reports NotReady, galactic_edge_foundation_scopes_worker_owned counts the
+# scopes, and the DaemonSet rollout stops at that node.
 #
 # The component adds:
 # - --worker-socket, with the socket directory Worker listens in;

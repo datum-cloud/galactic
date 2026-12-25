@@ -282,7 +282,7 @@ func (a *Agent) Reconcile(ctx context.Context) error {
 	}
 
 	// A scope with no attachment or link left needs nothing from Worker's
-	// owner, so it no longer fails health.
+	// owner, so it no longer fails readiness.
 	a.keepWorkerScopes(scopes)
 	var outcomes []outcome
 	var errs []error
@@ -394,7 +394,7 @@ func (a *Agent) reconcileScope(vpc string, active, releasing []*galacticv1alpha1
 		}
 		// Galactic Worker took the scope over, which it does for any scope
 		// with a host VRF on its node. The process still releases what is
-		// its own, and health names the flag; a handback lets it take the
+		// its own, and readiness names the flag; a handback lets it take the
 		// scope again.
 		if a.workerOwns(scope) {
 			return a.reconcileWorkerOwned(vpc, active, releasing, pods, fmt.Errorf("commit: %w", err))

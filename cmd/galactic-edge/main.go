@@ -248,6 +248,22 @@ func run(parent context.Context, o *options) error {
 	if err := a.SetupWithManager(mgr); err != nil {
 		return err
 	}
+	if err := registerChecks(mgr, a); err != nil {
+		return err
+	}
+	slog.Info("starting galactic-edge", "nodeName", o.nodeName, "owner", a.Owner,
+		"worker", o.workerSocket != "", "version", metadata.Version)
+	return mgr.Start(ctx)
+}
+
+// checkAdder is the part of the manager that registers probe checks.
+type checkAdder interface {
+	AddHealthzCheck(name string, check healthz.Checker) error
+	AddReadyzCheck(name string, check healthz.Checker) error
+}
+
+// registerChecks registers the liveness and readiness checks.
+func registerChecks(mgr checkAdder, a *agent.Agent) error {
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		return err
 	}
@@ -260,10 +276,5 @@ func run(parent context.Context, o *options) error {
 	// Worker-owned scopes are reported, not restarted for: a restart cannot
 	// give this process the scope and would stop it renewing the gates of the
 	// scopes it serves.
-	if err := mgr.AddReadyzCheck("worker-owned-scopes", a.Ready); err != nil {
-		return err
-	}
-	slog.Info("starting galactic-edge", "nodeName", o.nodeName, "owner", a.Owner,
-		"worker", o.workerSocket != "", "version", metadata.Version)
-	return mgr.Start(ctx)
+	return mgr.AddReadyzCheck("worker-owned-scopes", a.Ready)
 }
