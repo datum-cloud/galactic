@@ -107,8 +107,8 @@ type EdgeAttachmentSpec struct {
 }
 
 // Condition types of an EdgeAttachment. Core (galactic-controller) sets
-// Admitted, Allocated, Draining and Published; the node agent (galactic-edge)
-// sets Programmed and Released; the provider sets only Ready. Published is
+// Admitted, Allocated, Draining, Published and ReleaseStuck; the node agent
+// (galactic-edge) sets Programmed and Released; the provider sets only Ready. Published is
 // True while at least one route accepted on the attachment is published (see
 // EdgeRoutePublished).
 const (
@@ -119,6 +119,9 @@ const (
 	EdgeAttachmentReleased   = "Released"
 	EdgeAttachmentReady      = "Ready"
 	EdgeAttachmentPublished  = "Published"
+	// EdgeAttachmentReleaseStuck is True while a deleted attachment's node
+	// has not reported Released after the release deadline.
+	EdgeAttachmentReleaseStuck = "ReleaseStuck"
 )
 
 // Reasons the node agent gives for Programmed False that hold until the node
@@ -144,8 +147,8 @@ const EdgeAttachmentFinalizer = "galactic.datumapis.com/edge-attachment"
 // EdgeAttachmentStatus is the attachment's lifecycle. A field is written only
 // by the writer named on it.
 type EdgeAttachmentStatus struct {
-	// Conditions are Admitted, Allocated, Draining, Published (core),
-	// Programmed, Released (node) and Ready (provider).
+	// Conditions are Admitted, Allocated, Draining, Published, ReleaseStuck
+	// (core), Programmed, Released (node) and Ready (provider).
 	// +optional
 	// +listType=map
 	// +listMapKey=type

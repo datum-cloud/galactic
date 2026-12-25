@@ -18,6 +18,7 @@ import (
 	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/crdnames"
+	"go.datum.net/galactic/internal/plumbing/ebpf/natmap"
 )
 
 const peerAttID = "9attid"
@@ -326,5 +327,46 @@ func TestFailedPassKeepsWhatTheShardOwns(t *testing.T) {
 	}
 	if ent, _ := e.shardEntry("r1"); ent.Reason != ReasonWriteFailed {
 		t.Errorf("entry = %+v", ent)
+	}
+}
+
+// A suspension that takes a rule past its entry limit is refused with the rest
+// of the update, but it still reaches the entries the table holds.
+func TestOverLimitUpdateStillAppliesASuspension(t *testing.T) {
+	base := netip.MustParseAddr("100.64.0.0")
+	prefixes := make([]string, 0, natmap.ExitMaxPrefixes)
+	for a, i := base, 0; i < natmap.ExitMaxPrefixes; a, i = a.Next(), i+1 {
+		prefixes = append(prefixes, netip.PrefixFrom(a, 32).String())
+	}
+	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0, withV4(prefixes...)))...)
+	e.sync()
+	if ent, _ := e.shardEntry("r1"); !ent.Applied {
+		t.Fatalf("the rule at the limit did not apply: %+v", ent)
+	}
+
+	// A /31 beside the allowed /32s is a further entry, one past the limit.
+	const cut = "100.64.64.0/31"
+	r := e.rule("r1")
+	r.Spec.SuspendedPrefixes = []bgpv1alpha1.EgressExitSuspendedCIDR{cut}
+	r.Generation = 2
+	if err := e.c.Update(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	e.sync()
+	if !e.table.suspended()[cut] {
+		t.Fatalf("the suspension was held back by the over-limit refusal: %v", e.table.suspended())
+	}
+	if n := len(e.table.live()); n != natmap.ExitMaxPrefixes {
+		t.Errorf("%d live entries, want the %d held", n, natmap.ExitMaxPrefixes)
+	}
+	// The note stays on later passes, when there is nothing left to write.
+	for pass := 1; pass <= 2; pass++ {
+		ent, _ := e.shardEntry("r1")
+		if ent.Applied || ent.Reason != ReasonTooManyEntries || ent.SuspendedEntries != 1 ||
+			!strings.Contains(ent.Message, "refused as a whole") ||
+			!strings.Contains(ent.Message, "removals and suspensions were applied") {
+			t.Errorf("pass %d: entry = %+v", pass, ent)
+		}
+		e.sync()
 	}
 }

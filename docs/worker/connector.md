@@ -137,20 +137,31 @@ holds the VPC's own scope.
 
 ## Compatibility
 
-| Entry point or setting           | Without `--worker-socket`               | With `--worker-socket`                                                            |
-| -------------------------------- | --------------------------------------- | --------------------------------------------------------------------------------- |
-| `cmd/galactic-edge`              | Unchanged                               | The same binary and image                                                         |
-| Existing flags                   | Unchanged                               | Unchanged; `--bgp-namespace` is unused, since Worker creates the VPC's state      |
-| `--worker-token-file`            | Unused                                  | Projected token with audience `galactic-worker`                                   |
-| `--worker-wait`                  | Unused                                  | How long one link waits for Worker, 10 s by default                               |
-| `config/galactic-edge` manifests | Unchanged                               | Add the `/run/galactic-worker` mount, the token and the flag; #1441 packages them |
-| Provider contract and providers  | Unchanged                               | Unchanged                                                                         |
-| Metrics                          | Unchanged                               | Adds `galactic_edge_foundation_worker_capability` and `_worker_claims`            |
-| Condition reasons                | Unchanged                               | Adds `WorkerRefused`, `WorkerUnavailable` and `WorkerPending` on `Programmed`     |
-| Forwarding gates                 | Committed under `edge-gates-<id>` (D38) | Committed under `edge-gates-<id>` (D38)                                           |
+| Entry point or setting           | Without `--worker-socket`               | With `--worker-socket`                                                              |
+| -------------------------------- | --------------------------------------- | ----------------------------------------------------------------------------------- |
+| `cmd/galactic-edge`              | Unchanged                               | The same binary and image                                                           |
+| Existing flags                   | Unchanged                               | Unchanged; `--bgp-namespace` is unused, since Worker creates the VPC's state        |
+| `--worker-token-file`            | Unused                                  | Projected token with audience `galactic-worker`                                     |
+| `--worker-wait`                  | Unused                                  | How long one link waits for Worker, 10 s by default                                 |
+| `config/galactic-edge` manifests | Unchanged                               | Compose `config/galactic-edge/worker`, which adds the flag, the mount and the token |
+| Provider contract and providers  | Unchanged                               | Unchanged                                                                           |
+| Metrics                          | Unchanged                               | Adds `galactic_edge_foundation_worker_capability` and `_worker_claims`              |
+| Condition reasons                | Unchanged                               | Adds `WorkerRefused`, `WorkerUnavailable` and `WorkerPending` on `Programmed`       |
+| Forwarding gates                 | Committed under `edge-gates-<id>` (D38) | Committed under `edge-gates-<id>` (D38)                                             |
 
-Worker's allowlist must grant `galactic-system/galactic-edge` the
-`local.routed_link` capability.
+Worker's allowlist (`config/galactic-worker/base/allowlist.yaml`) grants
+`galactic-system/galactic-edge` the `local.routed_link` capability.
+
+Worker adopts every VPC scope that has a host VRF on its node, not only the
+scopes with a local workload. On a node where Worker runs, run galactic-edge
+with `--worker-socket` by composing `config/galactic-edge/worker`
+(`tests/manifests/worker-profiles/edge` renders it). Without the flag, the
+agent cannot program a Worker-owned scope. It still releases a deleted
+attachment's link, pod device and gate rows, and fails its health check with a
+message that names the flag. The check is on `/healthz`, so the kubelet restarts
+the pod until the flag is set. Do not drop the flag from a running node without
+a handback ([Rollback](#rollback)): Worker keeps the claims it holds for the
+agent's links.
 
 The gate scope changes in both modes, and no gate row is stranded by it. A
 scope is only the lock gate writes take. The rows stay in the same pinned

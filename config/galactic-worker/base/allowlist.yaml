@@ -4,6 +4,8 @@
 # capability for every claim, and fabric.srv6 for destinations on other
 # nodes, so each service holds both whatever the placement. galactic-nat also
 # needs egressShardClaims, because its claims name its own EgressShard.
+# galactic-edge claims each edge link as a local.routed_link; it needs the
+# entry only when it runs with --worker-socket (config/galactic-edge/worker).
 serviceAccounts:
   - serviceAccount: galactic-system/galactic-router
     capabilities: [fabric.routes]
@@ -12,3 +14,5 @@ serviceAccounts:
     egressShardClaims: true
   - serviceAccount: galactic-system/galactic-gateway
     capabilities: [local.tap, fabric.srv6]
+  - serviceAccount: galactic-system/galactic-edge
+    capabilities: [local.routed_link]

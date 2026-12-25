@@ -7,3 +7,6 @@ galactic_edge_foundation_gate_closures_total{cause="Expired",edge_role="core"} 1
 # HELP galactic_edge_foundation_cleanup_failures_total Host state releases or gate sweeps that failed and are retried on the next pass.
 # TYPE galactic_edge_foundation_cleanup_failures_total counter
 galactic_edge_foundation_cleanup_failures_total{edge_role="core"} 1
+# HELP galactic_edge_foundation_release_stuck_attachments Deleted attachments whose node has not reported Released within the release deadline. Each holds its address allocation and finalizer, and has the ReleaseStuck condition.
+# TYPE galactic_edge_foundation_release_stuck_attachments gauge
+galactic_edge_foundation_release_stuck_attachments{edge_role="core"} 0

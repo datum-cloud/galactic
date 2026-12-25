@@ -409,8 +409,9 @@ advertises it, so every flow of the workload goes to one shard.
   draining past its limit, and the standby is the next. Different workloads rank differently, so
   they spread. The candidate set comes from the status the shards publish.
 - **Failover is status or reachability.** When the active shard stops being
-  Ready, is deleted, stops serving a class, starts draining, or cannot be
-  reached by the node, the workload moves to the next shard in the order. A
+  Ready, is deleted, stops serving a class, or cannot be reached by the node,
+  the workload moves to the next shard in the order. A draining shard keeps
+  its workloads until its drain start plus the hold. A
   shard whose node died keeps its `Ready` status, since only that node writes
   it, so the node's own reachability is what moves the workload. The node
   keeps a shard on its last next hop for ten seconds when only its neighbor

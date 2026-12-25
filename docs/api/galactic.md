@@ -204,7 +204,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#condition-v1-meta) array_ | Conditions are Admitted, Allocated, Draining, Published (core),<br />Programmed, Released (node) and Ready (provider). |  | MaxItems: 8 <br /> |
+| `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#condition-v1-meta) array_ | Conditions are Admitted, Allocated, Draining, Published, ReleaseStuck<br />(core), Programmed, Released (node) and Ready (provider). |  | MaxItems: 8 <br /> |
 | `nodeName` _string_ | NodeName is the node that programs the attachment, from its instance.<br />Set by core at admission. |  | MaxLength: 253 <br /> |
 | `vpc` _string_ | VPC is the base62 identifier of the service's VPC. Set by core at<br />admission. |  | MaxLength: 16 <br /> |
 | `address` _string_ | Address is the attachment's IPv6 address in the VPC, from the<br />service's client pool. Set by core at allocation. |  | MaxLength: 39 <br /> |

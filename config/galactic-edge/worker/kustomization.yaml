@@ -1,0 +1,20 @@
+# Runs galactic-edge against Galactic Worker (docs/worker/connector.md): the
+# agent claims each edge link from Worker, which registers it with the
+# datapath, and hands Worker each VPC scope it holds. Compose it into the
+# base DaemonSet on every node where Galactic Worker runs (see
+# config/galactic-worker): Worker adopts every VPC scope that has a host VRF
+# on its node, and an agent without --worker-socket cannot program one and
+# fails its health check.
+#
+# The component adds:
+# - --worker-socket, with the socket directory Worker listens in;
+# - a projected ServiceAccount token, audience galactic-worker, that
+#   identifies the agent to Worker. Worker's allowlist
+#   (config/galactic-worker/base/allowlist.yaml) grants it local.routed_link.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - path: daemonset-patch.yaml
+    target:
+      kind: DaemonSet
+      name: galactic-edge
