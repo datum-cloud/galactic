@@ -244,26 +244,13 @@ func runCmd(cfg *config.VRFConfig) error {
 	}
 	if store != nil {
 		// Without this a proxy reports Ready while routes it wants are still
-		// unapplied, as after a node reboot that outruns the datapath. While
-		// the sidecar has had no Kubernetes API since it started there is no
-		// seed to wait for, and worker-claims alone decides, with
-		// --ready-without-api and the record of claims in place.
-		// Once it has passed it keeps passing, like the claims check: the API
-		// coming back must not take a ready pod out of service while the
-		// seed that follows runs.
-		var datapathReady atomic.Bool
-		if err := mgr.AddReadyzCheck("datapath", func(*http.Request) error {
-			if datapathReady.Load() {
-				return nil
-			}
-			if !api.StartedWithoutAPI() {
-				if err := store.Ready(); err != nil {
-					return err
-				}
-			}
-			datapathReady.Store(true)
-			return nil
-		}); err != nil {
+		// unapplied, as after a node reboot that outruns the datapath. Only
+		// with --ready-without-api, and only while the sidecar has had no
+		// Kubernetes API since it started, is there no seed to wait for and
+		// worker-claims alone decides. Otherwise one failed probe at boot
+		// would let the proxy report Ready before its routes are applied.
+		if err := mgr.AddReadyzCheck("datapath", newDatapathCheck(store.Ready,
+			func() bool { return cfg.ReadyWithoutAPI && api.StartedWithoutAPI() })); err != nil {
 			return fmt.Errorf("add datapath readiness check: %w", err)
 		}
 	}
@@ -442,4 +429,26 @@ func newRootCommand() *cobra.Command {
 	cmd.Flags().BoolP("version", "V", false, "Print version and exit")
 	logOpts.BindFlags(cmd.PersistentFlags())
 	return cmd
+}
+
+// newDatapathCheck returns the readiness check for the in-pod encapsulation's
+// routes. ready is the Store's check, and bypass says whether the sidecar is
+// ready without the Kubernetes API, when there is no seed to wait for. Once
+// the check has passed it keeps passing, like the claims check: the API
+// coming back must not take a ready pod out of service while the seed that
+// follows runs.
+func newDatapathCheck(ready func() error, bypass func() bool) healthz.Checker {
+	var passed atomic.Bool
+	return func(*http.Request) error {
+		if passed.Load() {
+			return nil
+		}
+		if !bypass() {
+			if err := ready(); err != nil {
+				return err
+			}
+		}
+		passed.Store(true)
+		return nil
+	}
 }

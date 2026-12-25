@@ -54,9 +54,12 @@ every VPC. So it reports on the node and the proxy, not on a single VPC:
   until they do. `/readyz` names the missing step. The hold ends after 5
   minutes, so one route that cannot apply does not keep the node's proxy out
   of service for every VPC. The sidecar then logs what was missing, and the
-  pending-route and node source metrics keep reporting it. The check passes
-  while the sidecar has had no Kubernetes API since it started, and
-  `--ready-without-api` and the record of claims in place decide as before.
+  pending-route and node source metrics keep reporting it. With
+  `--ready-without-api`, the check passes while the sidecar has had no
+  Kubernetes API since it started, and `worker-claims` alone decides. Without
+  it, a sidecar that restarts during an outage and has a record of
+  [claims in place](#when-the-kubernetes-api-is-unreachable) waits for the
+  hold limit before it is ready.
 - Once ready, the pod stays ready until its container restarts. A Worker outage
   or a refused claim does not change what is programmed: the backends of the
   claim's last accepted generation keep serving.
