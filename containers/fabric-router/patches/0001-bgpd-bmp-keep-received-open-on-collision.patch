@@ -1,0 +1,35 @@
+--- a/bgpd/bgp_bmp.c
++++ b/bgpd/bgp_bmp.c
+@@ -992,13 +992,25 @@
+ 		bbpeer = bmp_bgp_peer_get(peer);
+ 		bbdopp = bmp_bgp_peer_find(peer->doppelganger->qobj_node.nid);
+ 		if (bbdopp) {
+-			XFREE(MTYPE_BMP_OPEN, bbpeer->open_tx);
+-			XFREE(MTYPE_BMP_OPEN, bbpeer->open_rx);
+-
+-			bbpeer->open_tx = bbdopp->open_tx;
+-			bbpeer->open_tx_len = bbdopp->open_tx_len;
+-			bbpeer->open_rx = bbdopp->open_rx;
+-			bbpeer->open_rx_len = bbdopp->open_rx_len;
++			/* Take over only the OPENs the doppelganger holds. When
++			 * a collision is resolved in favor of this connection,
++			 * the other one may have sent its OPEN without having
++			 * received one, and replacing this connection's complete
++			 * record with that half would lose the received OPEN
++			 * for the life of the session.
++			 */
++			if (bbdopp->open_tx) {
++				XFREE(MTYPE_BMP_OPEN, bbpeer->open_tx);
++				bbpeer->open_tx = bbdopp->open_tx;
++				bbpeer->open_tx_len = bbdopp->open_tx_len;
++				bbdopp->open_tx = NULL;
++			}
++			if (bbdopp->open_rx) {
++				XFREE(MTYPE_BMP_OPEN, bbpeer->open_rx);
++				bbpeer->open_rx = bbdopp->open_rx;
++				bbpeer->open_rx_len = bbdopp->open_rx_len;
++				bbdopp->open_rx = NULL;
++			}
+ 
+ 			bmp_peerh_del(&bmp_peerh, bbdopp);
+ 			XFREE(MTYPE_BMP_PEER, bbdopp);
