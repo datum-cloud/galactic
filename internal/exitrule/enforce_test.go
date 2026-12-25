@@ -192,7 +192,7 @@ func TestSpecRemovalsAndSuspensionsApplyDuringTheRebindGrace(t *testing.T) {
 	}
 	ent, _ := e.shardEntry("r1")
 	if !ent.Applied || ent.Reason != ReasonRebindGrace || ent.SuspendedEntries != 1 ||
-		!strings.Contains(ent.Message, "removals and suspensions") {
+		!strings.Contains(ent.Message, "removals, and its suspensions inside the entries held, were applied") {
 		t.Errorf("entry = %+v", ent)
 	}
 
@@ -235,7 +235,7 @@ func TestRefusedUpdateStillAppliesASuspension(t *testing.T) {
 	}
 	ent, _ := e.shardEntry("r1")
 	if ent.Applied || ent.Reason != ReasonBudgetExceeded || ent.SuspendedEntries != 1 ||
-		!strings.Contains(ent.Message, "suspensions inside the entries held, were applied") {
+		!strings.Contains(ent.Message, "suspensions inside the entries held were applied") {
 		t.Errorf("entry = %+v", ent)
 	}
 
@@ -392,7 +392,7 @@ func TestOverLimitUpdateSuspendsTheHeldAddressNotOneInsideTheNewPrefix(t *testin
 		ent, _ := e.shardEntry("r1")
 		if ent.Applied || ent.Reason != ReasonTooManyEntries || ent.SuspendedEntries != 1 ||
 			!strings.Contains(ent.Message, "refused as a whole") ||
-			!strings.Contains(ent.Message, "suspensions inside the entries held, were applied") {
+			!strings.Contains(ent.Message, "suspensions inside the entries held were applied") {
 			t.Errorf("pass %d: entry = %+v", pass, ent)
 		}
 		e.sync()

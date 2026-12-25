@@ -99,12 +99,14 @@ func inside(p netip.Prefix, prefixes map[netip.Prefix]struct{}) bool {
 	return false
 }
 
-// capCut returns the suspensions to write: the ones already held first, then the
-// spec's, each inside the allow-list, and at most the table's limit, since the
-// table refuses a write with more.
+// capCut returns the suspensions to write: the spec's first, then the ones
+// already held to fill what is left, each inside the allow-list, and at most the
+// table's limit, since the table refuses a write with more. The spec's go first
+// so that a spec which swaps one suspension for another is written when the
+// table holds as many as it takes.
 func capCut(allow map[netip.Prefix]struct{}, held map[netip.Prefix]struct{}, suspended []netip.Prefix) []netip.Prefix {
 	out := map[netip.Prefix]struct{}{}
-	for _, list := range [][]netip.Prefix{sortedKeys(held), suspended} {
+	for _, list := range [][]netip.Prefix{suspended, sortedKeys(held)} {
 		for _, p := range list {
 			if len(out) >= natmap.ExitMaxSuspended {
 				break
@@ -152,15 +154,41 @@ func (c *Controller) suspendOnly(r *bgpv1alpha1.EgressExitRule, st *ruleState, s
 	return true
 }
 
+// holdResult says what a holdUpdate pass did to the entries the table holds.
+type holdResult struct {
+	// removed and suspended are true when this pass wrote removals, or new
+	// suspensions, to the table.
+	removed, suspended bool
+	// current is true when the pass had nothing to write because the table
+	// already holds suspensions of the spec's, which an earlier pass wrote.
+	current bool
+}
+
+// note returns the part of a rule's status message that says what was applied to
+// the entries held, or "" when nothing was, so that the status never claims a
+// write the table did not take. A pass with nothing to write also reports the
+// suspensions an earlier pass wrote when held is set, for a status that has to
+// keep saying what the table holds.
+func (h holdResult) note(held bool) string {
+	switch {
+	case h.removed && h.suspended:
+		return "the spec's removals, and its suspensions inside the entries held, were applied to them"
+	case h.removed:
+		return "the spec's removals were applied to the entries held"
+	case h.suspended || (held && h.current):
+		return "the spec's suspensions inside the entries held were applied to them"
+	}
+	return ""
+}
+
 // holdUpdate applies the part of a rule's spec change that tightens its held
 // entries while its workload is not resolved: prefixes removed from the
 // allow-list drain, and suspensions inside the entries held are written. New
 // prefixes wait for the workload, since the held block is the previous
-// workload's, and so do suspensions inside them. It reports whether the table
-// took a write.
-func (c *Controller) holdUpdate(r *bgpv1alpha1.EgressExitRule, st *ruleState) bool {
+// workload's, and so do suspensions inside them. It reports what the table took.
+func (c *Controller) holdUpdate(r *bgpv1alpha1.EgressExitRule, st *ruleState) holdResult {
 	if !st.programmed || st.blocks == nil {
-		return false
+		return holdResult{}
 	}
 	want, suspended, _, _ := desiredPrefixes(r)
 	heldAllow := setOf(st.allow)
@@ -180,8 +208,15 @@ func (c *Controller) holdUpdate(r *bgpv1alpha1.EgressExitRule, st *ruleState) bo
 	// A suspension outside the entries kept would make the table refuse the
 	// whole write, the suspensions inside them with it.
 	cut := capCut(setOf(keep), st.cut, suspended)
-	if len(keep) == len(st.allow) && samePrefixes(setOf(cut), st.cut) {
-		return false
+	removed := len(keep) != len(st.allow)
+	newCut := !samePrefixes(setOf(cut), st.cut)
+	if !removed && !newCut {
+		for _, p := range suspended {
+			if _, ok := st.cut[p]; ok {
+				return holdResult{current: true}
+			}
+		}
+		return holdResult{}
 	}
 	// The bases held stay with the held allow-list, and go with its last IPv6
 	// prefix: the table refuses bases without an IPv6 exit prefix.
@@ -191,10 +226,11 @@ func (c *Controller) holdUpdate(r *bgpv1alpha1.EgressExitRule, st *ruleState) bo
 	}
 	if err := c.put(r, st, st.blocks, keep, cut, bases, v4n, v6n); err != nil {
 		c.refusal(r, st, classify(err), err.Error())
-		return c.suspendOnly(r, st, suspended)
+		// Only the suspensions are written then, not the removals.
+		return holdResult{suspended: c.suspendOnly(r, st, suspended)}
 	}
 	// The held entries are no longer what the spec's fingerprint names, so the
 	// next resolved pass writes the rule in full.
 	st.fp = ""
-	return true
+	return holdResult{removed: removed, suspended: newCut}
 }

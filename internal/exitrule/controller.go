@@ -475,15 +475,9 @@ func (c *Controller) apply(r *bgpv1alpha1.EgressExitRule, st *ruleState, wl work
 		// removals and the suspensions inside the entries held are written to them.
 		// A later pass finds nothing left to write, so the note also follows from
 		// the suspensions the table already holds.
-		held := c.holdUpdate(r, st)
-		for _, p := range suspended {
-			if _, ok := st.cut[p]; ok {
-				held = true
-			}
-		}
-		if held {
+		if note := c.holdUpdate(r, st).note(true); note != "" {
 			out.v4, out.v6, out.suspended = st.v4, st.v6, st.suspended
-			out.message += "; the spec's removals, and its suspensions inside the entries held, were applied to them"
+			out.message += "; " + note
 		}
 		return out, false
 	}
@@ -512,9 +506,9 @@ func (c *Controller) apply(r *bgpv1alpha1.EgressExitRule, st *ruleState, wl work
 		// A refused write must not hold back what tightens the rule: the
 		// prefixes the operator removed or cut off are written on their own,
 		// with everything else as the table holds it.
-		if c.holdUpdate(r, st) {
+		if note := c.holdUpdate(r, st).note(false); note != "" {
 			out.v4, out.v6, out.suspended = st.v4, st.v6, st.suspended
-			out.message += "; the spec's removals, and its suspensions inside the entries held, were applied to them"
+			out.message += "; " + note
 		}
 		return out, true
 	}
@@ -870,12 +864,12 @@ func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule,
 		if now.Before(st.graceUntil) {
 			o := out
 			o.applied, o.reason, o.generation = true, ReasonRebindGrace, st.generation
-			held := c.holdUpdate(r, st)
+			note := c.holdUpdate(r, st).note(false)
 			o.v4, o.v6, o.suspended = st.v4, st.v6, st.suspended
 			o.message = fmt.Sprintf("%s; keeping the previous entries until %s", msg,
 				st.graceUntil.UTC().Format(time.RFC3339))
-			if held {
-				o.message += "; the spec's removals and suspensions are applied to them"
+			if note != "" {
+				o.message += "; " + note
 			}
 			return o, nil, false
 		}

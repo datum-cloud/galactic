@@ -76,6 +76,9 @@ type fakeTable struct {
 	// refusePrefix, when valid, makes Put refuse with the budget error any rule
 	// whose allow-list holds it.
 	refusePrefix netip.Prefix
+	// refuseShrink makes Put refuse with the budget error a write that leaves a
+	// held rule with fewer prefixes than it holds.
+	refuseShrink bool
 	// skew is how long Put takes by the clock after it stamps a drain deadline;
 	// reapSkip is how many Reaps report nothing before they work.
 	skew       time.Duration
@@ -112,6 +115,9 @@ func (f *fakeTable) Put(r Rule, drain time.Duration) error {
 		return f.failPut
 	}
 	if f.refusePrefix.IsValid() && slices.Contains(r.Prefixes, f.refusePrefix) {
+		return natmap.ErrExitBudgetSum
+	}
+	if old, held := f.rules[r.ID]; f.refuseShrink && held && len(r.Prefixes) < len(old.Prefixes) {
 		return natmap.ErrExitBudgetSum
 	}
 	// The real table refuses bases it cannot use before it writes anything.
