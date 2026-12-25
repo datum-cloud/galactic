@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -243,8 +244,26 @@ func runCmd(cfg *config.VRFConfig) error {
 	}
 	if store != nil {
 		// Without this a proxy reports Ready while routes it wants are still
-		// unapplied, as after a node reboot that outruns the datapath.
-		if err := mgr.AddReadyzCheck("datapath", func(*http.Request) error { return store.Ready() }); err != nil {
+		// unapplied, as after a node reboot that outruns the datapath. While
+		// the sidecar has had no Kubernetes API since it started there is no
+		// seed to wait for, and worker-claims alone decides, with
+		// --ready-without-api and the record of claims in place.
+		// Once it has passed it keeps passing, like the claims check: the API
+		// coming back must not take a ready pod out of service while the
+		// seed that follows runs.
+		var datapathReady atomic.Bool
+		if err := mgr.AddReadyzCheck("datapath", func(*http.Request) error {
+			if datapathReady.Load() {
+				return nil
+			}
+			if !api.StartedWithoutAPI() {
+				if err := store.Ready(); err != nil {
+					return err
+				}
+			}
+			datapathReady.Store(true)
+			return nil
+		}); err != nil {
 			return fmt.Errorf("add datapath readiness check: %w", err)
 		}
 	}

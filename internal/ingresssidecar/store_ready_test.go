@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"time"
 )
 
 // readyTestNodeSource is the node source address the fake backend registers.
@@ -140,5 +141,82 @@ func TestStoreReadyWithoutNodeSourceResolver(t *testing.T) {
 	store.Sweep(ctx, store.clock())
 	if err := store.Ready(); err != nil {
 		t.Fatalf("Ready without a resolver = %v, want nil", err)
+	}
+}
+
+// One route that never applies must not keep the node's proxy out of service
+// for every VPC: the hold ends at its limit, and the Store stays ready.
+func TestStoreReadyAfterTheHoldLimit(t *testing.T) {
+	ctx := context.Background()
+	backend := newFakeBackend()
+	backend.failEnsureVRF = errors.New("open pinned map: no such file or directory")
+	store := NewStore(backend, testGrace, nil)
+	store.MarkSeeded()
+	now := store.created
+	store.clock = func() time.Time { return now }
+
+	_ = store.SetDesired(ctx, "ns/pod-a", readyTestRoute(t))
+	if err := store.Ready(); err == nil {
+		t.Fatal("Ready = nil with a route pending inside the hold limit, want an error")
+	}
+	now = now.Add(store.readyHold - time.Second)
+	if err := store.Ready(); err == nil {
+		t.Fatal("Ready = nil just inside the hold limit, want an error")
+	}
+	now = now.Add(time.Second)
+	if err := store.Ready(); err != nil {
+		t.Fatalf("Ready at the hold limit = %v, want nil", err)
+	}
+}
+
+// A reapply that failed after a datapath reload leaves no claim pending, yet
+// routes are absent, so the Store is not converged.
+func TestStoreNotReadyWhileAReapplyIsPending(t *testing.T) {
+	ctx := context.Background()
+	backend := newFakeBackend()
+	backend.nodeSourceWant = readyTestNodeSource
+	backend.generation = "1/1"
+	store := NewStore(backend, testGrace, nil)
+	store.MarkSeeded()
+
+	if err := store.SetDesired(ctx, "ns/pod-a", readyTestRoute(t)); err != nil {
+		t.Fatalf("SetDesired: %v", err)
+	}
+	backend.generation = "2/2" // the datapath was reloaded
+	backend.failEnsureVRF = errors.New("open pinned map: no such file or directory")
+	store.Sweep(ctx, store.clock())
+	if !store.reapplyPending {
+		t.Fatal("test setup: the failed reapply left no reapplyPending")
+	}
+	if err := store.Ready(); err == nil {
+		t.Fatal("Ready = nil with a reapply pending, want an error")
+	}
+
+	backend.failEnsureVRF = nil
+	store.Sweep(ctx, store.clock())
+	if err := store.Ready(); err != nil {
+		t.Fatalf("Ready after the reapply succeeded = %v, want nil", err)
+	}
+}
+
+// A converged proxy answers its probe while a sweep holds the Store's lock
+// across a slow backend call.
+func TestStoreReadyDoesNotWaitForASweepOnceConverged(t *testing.T) {
+	store := NewStore(newFakeBackend(), testGrace, nil)
+	store.MarkSeeded()
+	if err := store.Ready(); err != nil {
+		t.Fatalf("Ready = %v, want nil", err)
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	done := make(chan error, 1)
+	go func() { done <- store.Ready() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Ready = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Ready waited for the Store's lock after it had converged")
 	}
 }

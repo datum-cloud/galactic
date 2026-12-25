@@ -118,24 +118,31 @@ type Store struct {
 	// source address registered. Ready then stays nil: later failures show in
 	// the metrics, and dropping readiness would pull a working proxy out of
 	// service.
-	converged bool
+	converged atomic.Bool
 	// seeded is set by MarkSeeded once the startup seed has put every
 	// EndpointSlice that exists into the Store. Before that an empty Store
 	// does not mean nothing is wanted.
 	seeded bool
+
+	// created and readyHold bound the first-convergence hold; see Ready.
+	created   time.Time
+	readyHold time.Duration
 }
 
 // NewStore returns a Store that converges against backend, delaying teardown of
 // any route or VRF by grace after it leaves desired state. metrics may be nil,
 // as tests commonly pass.
 func NewStore(backend Backend, grace time.Duration, metrics *Metrics) *Store {
+	now := time.Now()
 	return &Store{
-		backend: backend,
-		grace:   grace,
-		metrics: metrics,
-		routes:  make(map[string]*routeState),
-		vrfs:    make(map[string]*vrfState),
-		clock:   time.Now,
+		created:   now,
+		backend:   backend,
+		grace:     grace,
+		metrics:   metrics,
+		routes:    make(map[string]*routeState),
+		vrfs:      make(map[string]*vrfState),
+		clock:     time.Now,
+		readyHold: readyHoldLimit,
 	}
 }
 
@@ -147,26 +154,59 @@ func (s *Store) MarkSeeded() {
 	s.seeded = true
 }
 
+// readyHoldLimit bounds how long Ready holds a new Store back, counted from
+// its creation, as the Worker claim check bounds its Resyncing hold. After a
+// node reboot the eBPF maps appear within seconds, so a longer hold means
+// something this sidecar cannot fix, and one tenant's route must not keep the
+// node's proxy out of service for every VPC.
+const readyHoldLimit = 5 * time.Minute
+
 // Ready returns nil once the Store has applied every route it wants and
 // registered this node's SRv6 source address, and from then on. Until then it
 // says what is missing, so a proxy whose routes are incomplete after a node
 // reboot is not reported Ready.
 //
+// The hold ends after readyHoldLimit even if something is still missing. The
+// sidecar then logs what was missing, once, and its metrics keep reporting the
+// pending routes and the node source status.
+//
 // A node whose sidecar has no node name never gets a source address, and
 // nothing a sweep does can change that, so that status does not hold the
-// sidecar back. A route that can never apply does hold it back, which is the
-// signal an operator needs.
+// sidecar back.
+//
+// The converged latch is read without s.mu, which a sweep holds across netlink
+// calls and a resolver call, so a probe of a converged proxy never waits on one.
 func (s *Store) Ready() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.converged {
+	if s.converged.Load() {
 		return nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := s.notReadyLocked()
+	if err == nil {
+		s.converged.Store(true)
+		return nil
+	}
+	if s.clock().Sub(s.created) >= s.readyHold {
+		slog.Warn("ingresssidecar: ready with the datapath incomplete, after the hold limit",
+			"limit", s.readyHold, "missing", err)
+		s.converged.Store(true)
+		return nil
+	}
+	return err
+}
+
+// notReadyLocked says what the first convergence still lacks, or returns nil.
+// Callers must hold s.mu.
+func (s *Store) notReadyLocked() error {
 	if !s.seeded {
 		return errors.New("the startup seed of routes has not finished")
 	}
 	if s.pendingClaims > 0 {
 		return fmt.Errorf("%d of %d routes are not applied yet", s.pendingClaims, s.desiredClaims)
+	}
+	if s.reapplyPending {
+		return errors.New("routes are being reapplied after a datapath reload")
 	}
 	if s.anyInstalledLocked() {
 		switch s.nodeSourceStatus {
@@ -177,7 +217,6 @@ func (s *Store) Ready() error {
 			return fmt.Errorf("this node's SRv6 source address is not registered (%s)", s.nodeSourceStatus)
 		}
 	}
-	s.converged = true
 	return nil
 }
 
