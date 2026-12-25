@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
@@ -75,6 +76,9 @@ type fakeTable struct {
 	// refusePrefix, when valid, makes Put refuse with the budget error any rule
 	// whose allow-list holds it.
 	refusePrefix netip.Prefix
+	// refuseShrink makes Put refuse with the budget error a write that leaves a
+	// held rule with fewer prefixes than it holds.
+	refuseShrink bool
 	// skew is how long Put takes by the clock after it stamps a drain deadline;
 	// reapSkip is how many Reaps report nothing before they work.
 	skew       time.Duration
@@ -113,12 +117,31 @@ func (f *fakeTable) Put(r Rule, drain time.Duration) error {
 	if f.refusePrefix.IsValid() && slices.Contains(r.Prefixes, f.refusePrefix) {
 		return natmap.ErrExitBudgetSum
 	}
+	if old, held := f.rules[r.ID]; f.refuseShrink && held && len(r.Prefixes) < len(old.Prefixes) {
+		return natmap.ErrExitBudgetSum
+	}
 	// The real table refuses bases it cannot use before it writes anything.
 	if len(r.IPv6Bases) > 0 && !hasIPv6(r.Prefixes) {
 		return errors.New("IPv6 bases need at least one IPv6 exit prefix")
 	}
 	if len(r.IPv6Bases) > natprog.ExitMaxBases {
 		return errors.New("too many IPv6 bases")
+	}
+	// The real table's limits count the live prefixes and the suspended ones
+	// apart, and refuse a suspension that is not inside, or equal to, a live
+	// prefix of the same rule.
+	if len(r.Prefixes) > natmap.ExitMaxPrefixes || len(r.Suspended) > natmap.ExitMaxSuspended {
+		return errors.New("too many entries")
+	}
+	for _, s := range r.Suspended {
+		inside := false
+		for bits := 1; bits <= s.Bits() && !inside; bits++ {
+			anc, err := s.Addr().Prefix(bits)
+			inside = err == nil && slices.Contains(r.Prefixes, anc)
+		}
+		if !inside {
+			return fmt.Errorf("suspended prefix %s is not inside an exit prefix of the rule", s)
+		}
 	}
 	for p := range f.prefixes {
 		fp := f.prefixes[p]
@@ -195,6 +218,28 @@ func (f *fakeTable) Held() (map[uint32][]netip.Prefix, error) {
 	out := map[uint32][]netip.Prefix{}
 	for p, fp := range f.prefixes {
 		out[fp.id] = append(out[fp.id], p)
+	}
+	return out, nil
+}
+
+func (f *fakeTable) HeldRules() (map[uint32]natmap.HeldRule, error) {
+	out := map[uint32]natmap.HeldRule{}
+	for p, fp := range f.prefixes {
+		h := out[fp.id]
+		switch {
+		case fp.draining:
+			continue
+		case fp.suspended:
+			h.Suspended = append(h.Suspended, p)
+		default:
+			h.Live = append(h.Live, p)
+		}
+		out[fp.id] = h
+	}
+	for id, r := range f.rules {
+		h := out[id]
+		h.Blocks, h.Bases = r.Blocks, r.IPv6Bases
+		out[id] = h
 	}
 	return out, nil
 }

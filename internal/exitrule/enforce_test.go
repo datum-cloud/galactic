@@ -192,7 +192,7 @@ func TestSpecRemovalsAndSuspensionsApplyDuringTheRebindGrace(t *testing.T) {
 	}
 	ent, _ := e.shardEntry("r1")
 	if !ent.Applied || ent.Reason != ReasonRebindGrace || ent.SuspendedEntries != 1 ||
-		!strings.Contains(ent.Message, "removals and suspensions") {
+		!strings.Contains(ent.Message, "removals, and its suspensions inside the entries held, were applied") {
 		t.Errorf("entry = %+v", ent)
 	}
 
@@ -235,7 +235,7 @@ func TestRefusedUpdateStillAppliesASuspension(t *testing.T) {
 	}
 	ent, _ := e.shardEntry("r1")
 	if ent.Applied || ent.Reason != ReasonBudgetExceeded || ent.SuspendedEntries != 1 ||
-		!strings.Contains(ent.Message, "removals and suspensions were applied") {
+		!strings.Contains(ent.Message, "suspensions inside the entries held were applied") {
 		t.Errorf("entry = %+v", ent)
 	}
 
@@ -330,43 +330,160 @@ func TestFailedPassKeepsWhatTheShardOwns(t *testing.T) {
 	}
 }
 
-// A suspension that takes a rule past its entry limit is refused with the rest
-// of the update, but it still reaches the entries the table holds.
-func TestOverLimitUpdateStillAppliesASuspension(t *testing.T) {
+// allowAtTheLimit returns the allow-list of a rule that holds the most entries
+// the table takes: one /32 for each of the first ExitMaxPrefixes addresses of
+// a test range.
+func allowAtTheLimit() []string {
 	base := netip.MustParseAddr("100.64.0.0")
 	prefixes := make([]string, 0, natmap.ExitMaxPrefixes)
 	for a, i := base, 0; i < natmap.ExitMaxPrefixes; a, i = a.Next(), i+1 {
 		prefixes = append(prefixes, netip.PrefixFrom(a, 32).String())
 	}
-	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0, withV4(prefixes...)))...)
+	return prefixes
+}
+
+const (
+	heldHost = "100.64.0.7/32"
+	// addedNet lies outside the range allowAtTheLimit holds, so adding it takes
+	// the allow-list past the limit.
+	addedNet  = "100.64.64.0/24"
+	addedHost = "100.64.64.5/32"
+)
+
+func (e *env) suspend(cut ...string) {
+	e.t.Helper()
+	r := e.rule("r1")
+	r.Spec.SuspendedPrefixes = nil
+	for _, c := range cut {
+		r.Spec.SuspendedPrefixes = append(r.Spec.SuspendedPrefixes, bgpv1alpha1.EgressExitSuspendedCIDR(c))
+	}
+	r.Generation = 2
+	if err := e.c.Update(context.Background(), r); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// An update that adds a prefix past the limit and suspends inside it and also a
+// held address is refused as a whole. The suspension of the held address still
+// reaches the table; the one inside the new prefix, which the table would
+// refuse, waits, and the note says only what was written.
+func TestOverLimitUpdateSuspendsTheHeldAddressNotOneInsideTheNewPrefix(t *testing.T) {
+	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0, withV4(allowAtTheLimit()...)))...)
 	e.sync()
 	if ent, _ := e.shardEntry("r1"); !ent.Applied {
 		t.Fatalf("the rule at the limit did not apply: %+v", ent)
 	}
 
-	// A /31 beside the allowed /32s is a further entry, one past the limit.
-	const cut = "100.64.64.0/31"
 	r := e.rule("r1")
-	r.Spec.SuspendedPrefixes = []bgpv1alpha1.EgressExitSuspendedCIDR{cut}
-	r.Generation = 2
+	r.Spec.IPv4Prefixes = append(r.Spec.IPv4Prefixes, bgpv1alpha1.EgressExitIPv4CIDR(addedNet))
 	if err := e.c.Update(context.Background(), r); err != nil {
 		t.Fatal(err)
 	}
+	e.suspend(addedHost, heldHost)
 	e.sync()
-	if !e.table.suspended()[cut] {
-		t.Fatalf("the suspension was held back by the over-limit refusal: %v", e.table.suspended())
+	if got := e.table.suspended(); !got[heldHost] || got[addedHost] || len(got) != 1 {
+		t.Fatalf("suspended = %v, want only the held address %s", got, heldHost)
 	}
-	if n := len(e.table.live()); n != natmap.ExitMaxPrefixes {
-		t.Errorf("%d live entries, want the %d held", n, natmap.ExitMaxPrefixes)
+	if n := len(e.table.live()); n != natmap.ExitMaxPrefixes-1 {
+		t.Errorf("%d live entries, want the %d held less the suspended one", n, natmap.ExitMaxPrefixes-1)
 	}
 	// The note stays on later passes, when there is nothing left to write.
 	for pass := 1; pass <= 2; pass++ {
 		ent, _ := e.shardEntry("r1")
 		if ent.Applied || ent.Reason != ReasonTooManyEntries || ent.SuspendedEntries != 1 ||
 			!strings.Contains(ent.Message, "refused as a whole") ||
-			!strings.Contains(ent.Message, "removals and suspensions were applied") {
+			!strings.Contains(ent.Message, "suspensions inside the entries held were applied") {
 			t.Errorf("pass %d: entry = %+v", pass, ent)
 		}
 		e.sync()
+	}
+}
+
+// When the only suspension lies inside the prefix the refused update adds,
+// nothing is written, and the status does not say it was.
+func TestOverLimitUpdateDoesNotClaimASuspensionItCouldNotWrite(t *testing.T) {
+	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0, withV4(allowAtTheLimit()...)))...)
+	e.sync()
+	r := e.rule("r1")
+	r.Spec.IPv4Prefixes = append(r.Spec.IPv4Prefixes, bgpv1alpha1.EgressExitIPv4CIDR(addedNet))
+	if err := e.c.Update(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	e.suspend(addedHost)
+	e.sync()
+	if got := e.table.suspended(); len(got) != 0 {
+		t.Errorf("suspended = %v, want none", got)
+	}
+	ent, _ := e.shardEntry("r1")
+	if ent.Applied || ent.Reason != ReasonTooManyEntries || strings.Contains(ent.Message, "were applied") {
+		t.Errorf("entry = %+v", ent)
+	}
+}
+
+// The table limits the allow-list and the suspensions apart, so suspensions on
+// a rule at its allow-list limit are no reason to refuse the update.
+func TestSuspensionsDoNotUseUpTheAllowListLimit(t *testing.T) {
+	// One /24 and the /32s that fill the allow-list to the limit.
+	allow := append(allowAtTheLimit()[:natmap.ExitMaxPrefixes-1], addedNet)
+	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0, withV4(allow...)))...)
+	e.sync()
+	// Hosts inside the /24 are entries of their own, which would be past the
+	// limit if they were counted with the allow-list.
+	e.suspend(addedHost, "100.64.64.6/32", "100.64.64.7/32")
+	e.sync()
+	ent, _ := e.shardEntry("r1")
+	if !ent.Applied || ent.Reason != ReasonApplied || ent.SuspendedEntries != 3 {
+		t.Fatalf("entry = %+v, want the update applied with 3 suspensions", ent)
+	}
+	if n := len(e.table.suspended()); n != 3 {
+		t.Errorf("%d suspended in the table, want 3", n)
+	}
+}
+
+// A shard that restarts over a rule already past the limit adopts the entries
+// held, rebuilds what a partial write needs, and still takes a new suspension
+// of a held address.
+func TestOverLimitRuleAfterARestartStillTakesASuspension(t *testing.T) {
+	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0, withV4(allowAtTheLimit()...)))...)
+	e.sync()
+	r := e.rule("r1")
+	r.Spec.IPv4Prefixes = append(r.Spec.IPv4Prefixes, bgpv1alpha1.EgressExitIPv4CIDR(addedNet))
+	if err := e.c.Update(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	e.suspend(heldHost)
+
+	e.ctl = New(Options{Client: e.c, Table: e.table, Shards: e.src, Recorder: e.rec,
+		Drain: 5 * time.Minute, Grace: 2 * time.Minute, Now: e.clock.Now})
+	e.sync()
+	if got := e.table.suspended(); !got[heldHost] || len(got) != 1 {
+		t.Fatalf("suspended = %v, want the held address %s", got, heldHost)
+	}
+	if n := len(e.table.live()); n != natmap.ExitMaxPrefixes-1 {
+		t.Errorf("%d live entries, want the held ones less the suspended one", n)
+	}
+	if ent, _ := e.shardEntry("r1"); ent.Applied || ent.Reason != ReasonTooManyEntries || ent.SuspendedEntries != 1 {
+		t.Errorf("entry = %+v", ent)
+	}
+}
+
+// A spec that suspends more than the table takes is refused as a whole, but the
+// suspensions the table does take are still written: the limit's worth, not none.
+func TestOverLimitSuspensionsWriteUpToTheTableLimit(t *testing.T) {
+	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0, withV4(allowAtTheLimit()...)))...)
+	e.sync()
+	cut := make([]string, 0, natmap.ExitMaxSuspended+1)
+	for a, i := netip.MustParseAddr("100.64.0.0"), 0; i <= natmap.ExitMaxSuspended; a, i = a.Next(), i+1 {
+		cut = append(cut, netip.PrefixFrom(a, 32).String())
+	}
+	e.suspend(cut...)
+	e.sync()
+	if n := len(e.table.suspended()); n != natmap.ExitMaxSuspended {
+		t.Errorf("%d suspended in the table, want %d", n, natmap.ExitMaxSuspended)
+	}
+	ent, _ := e.shardEntry("r1")
+	if ent.Applied || ent.Reason != ReasonTooManyEntries ||
+		!strings.Contains(ent.Message, "33 suspended prefixes exceed") {
+		t.Errorf("entry = %+v", ent)
 	}
 }

@@ -70,6 +70,9 @@ type Table interface {
 	Reap() (int, error)
 	ReapSessions() (int, error)
 	Held() (map[uint32][]netip.Prefix, error)
+	// HeldRules returns the blocks, suspensions and bases each rule holds, so a
+	// rule adopted after a restart can be written in part.
+	HeldRules() (map[uint32]natmap.HeldRule, error)
 	// Draining returns the time each draining prefix has left to claim replies.
 	Draining() (map[netip.Prefix]time.Duration, error)
 }
@@ -456,24 +459,25 @@ func (c *Controller) apply(r *bgpv1alpha1.EgressExitRule, st *ruleState, wl work
 	want, suspended, v4n, v6n := desiredPrefixes(r)
 	out = outcome{selected: true, generation: st.generation, v4: st.v4, v6: st.v6, suspended: st.suspended}
 
-	if entries := setOf(append(slices.Clone(want), suspended...)); len(entries) > natmap.ExitMaxPrefixes {
+	// The table limits the allow-list and the suspensions apart, so each is
+	// counted on its own: a suspension does not use up an entry of the allow-list.
+	nSuspended := len(setOf(suspended))
+	if len(want) > natmap.ExitMaxPrefixes || nSuspended > natmap.ExitMaxSuspended {
 		out.reason = ReasonTooManyEntries
-		out.message = fmt.Sprintf("%d exit entries exceed the limit of %d; the update was refused as a whole",
-			len(entries), natmap.ExitMaxPrefixes)
+		if len(want) > natmap.ExitMaxPrefixes {
+			out.message = fmt.Sprintf("%d allowed prefixes exceed the limit of %d; the update was refused as a whole",
+				len(want), natmap.ExitMaxPrefixes)
+		} else {
+			out.message = fmt.Sprintf("%d suspended prefixes exceed the limit of %d; the update was refused as a whole",
+				nSuspended, natmap.ExitMaxSuspended)
+		}
 		// A refused update must not hold back what tightens the rule, so the
-		// removals and suspensions are written to the entries held.
+		// removals and the suspensions inside the entries held are written to them.
 		// A later pass finds nothing left to write, so the note also follows from
 		// the suspensions the table already holds.
-		held := c.holdUpdate(r, st)
-		for _, p := range suspended {
-			if _, ok := st.cut[p]; !ok {
-				break
-			}
-			held = true
-		}
-		if held {
+		if note := c.holdUpdate(r, st).note(true); note != "" {
 			out.v4, out.v6, out.suspended = st.v4, st.v6, st.suspended
-			out.message += "; the spec's removals and suspensions were applied to the entries held"
+			out.message += "; " + note
 		}
 		return out, false
 	}
@@ -502,9 +506,9 @@ func (c *Controller) apply(r *bgpv1alpha1.EgressExitRule, st *ruleState, wl work
 		// A refused write must not hold back what tightens the rule: the
 		// prefixes the operator removed or cut off are written on their own,
 		// with everything else as the table holds it.
-		if c.holdUpdate(r, st) {
+		if note := c.holdUpdate(r, st).note(false); note != "" {
 			out.v4, out.v6, out.suspended = st.v4, st.v6, st.suspended
-			out.message += "; the spec's removals and suspensions were applied to the entries held"
+			out.message += "; " + note
 		}
 		return out, true
 	}
@@ -860,12 +864,12 @@ func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule,
 		if now.Before(st.graceUntil) {
 			o := out
 			o.applied, o.reason, o.generation = true, ReasonRebindGrace, st.generation
-			held := c.holdUpdate(r, st)
+			note := c.holdUpdate(r, st).note(false)
 			o.v4, o.v6, o.suspended = st.v4, st.v6, st.suspended
 			o.message = fmt.Sprintf("%s; keeping the previous entries until %s", msg,
 				st.graceUntil.UTC().Format(time.RFC3339))
-			if held {
-				o.message += "; the spec's removals and suspensions are applied to them"
+			if note != "" {
+				o.message += "; " + note
 			}
 			return o, nil, false
 		}
@@ -932,6 +936,10 @@ func (c *Controller) adopt(rules []*bgpv1alpha1.EgressExitRule) error {
 	if err != nil {
 		return fmt.Errorf("read the draining exit prefixes: %w", err)
 	}
+	details, err := c.opt.Table.HeldRules()
+	if err != nil {
+		return fmt.Errorf("read the held exit rules: %w", err)
+	}
 	now := c.opt.Now()
 	ids := make([]uint32, 0, len(held))
 	for id := range held {
@@ -974,6 +982,12 @@ func (c *Controller) adopt(rules []*bgpv1alpha1.EgressExitRule) error {
 				c.drains = append(c.drains, drainDeadline{at: now.Add(left)})
 				continue
 			}
+			if d, known := details[id]; known && len(d.Blocks) > 0 && !slices.Contains(d.Live, p) &&
+				!slices.Contains(d.Suspended, p) {
+				// Draining and past its deadline: the table no longer claims it
+				// for the rule and reaps it.
+				continue
+			}
 			st.prefixes[p] = struct{}{}
 			// The entries held are reported with the status, so the shard stays a
 			// holder of the rule while a refused write leaves them as they are.
@@ -981,6 +995,34 @@ func (c *Controller) adopt(rules []*bgpv1alpha1.EgressExitRule) error {
 				st.v4++
 			} else {
 				st.v6++
+			}
+		}
+		// The blocks, suspensions and bases the table holds let a refused update
+		// still tighten the rule before its workload is resolved. The suspensions
+		// stand in st.cut but the rule stays unwritten, so the advertisements keep
+		// the spec's suspensions until this process writes it.
+		d := details[id]
+		if len(d.Blocks) > 0 {
+			st.blocks, st.bases = d.Blocks, d.Bases
+			allow := setOf(d.Live)
+			v4, v6 := allowList(owner)
+			spec := setOf(append(v4, v6...))
+			for _, p := range d.Suspended {
+				if _, ok := spec[p]; ok {
+					allow[p] = struct{}{}
+				}
+			}
+			st.allow = sortedKeys(allow)
+			// A suspension whose live prefix is draining is not part of what a
+			// partial write may hold.
+			cut := map[netip.Prefix]struct{}{}
+			for _, p := range d.Suspended {
+				if inside(p, allow) {
+					cut[p] = struct{}{}
+				}
+			}
+			if len(cut) > 0 {
+				st.cut, st.suspended = cut, int32(len(cut))
 			}
 		}
 		c.states[keyOf(owner)] = st

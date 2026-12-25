@@ -1348,6 +1348,72 @@ func (t *ExitTables) Held() (map[uint32][]netip.Prefix, error) {
 	return out, nil
 }
 
+// HeldRule is what the table holds for one rule beyond its identifier, as Put
+// wrote it: the private blocks that lead to the rule, its live and suspended
+// exit prefixes and its IPv6 bases. A draining prefix is in none of them, since
+// Put no longer counts it as part of the rule.
+type HeldRule struct {
+	Blocks    []ExitBlock
+	Live      []netip.Prefix
+	Suspended []netip.Prefix
+	Bases     []netip.Prefix
+}
+
+// HeldRules returns what the table holds for each rule identifier. A control
+// plane that starts over a datapath whose maps outlived its predecessor uses it
+// to rebuild the rule's blocks, suspensions and bases, which a later write of
+// only part of the rule needs to leave as they are.
+func (t *ExitTables) HeldRules() (map[uint32]HeldRule, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	snap, err := t.snapshot()
+	if err != nil {
+		return nil, err
+	}
+	out := map[uint32]HeldRule{}
+	for p, e := range snap.addrs {
+		h := out[e.value.RuleId]
+		switch {
+		case e.draining():
+			continue
+		case e.suspended():
+			h.Suspended = append(h.Suspended, p)
+		default:
+			h.Live = append(h.Live, p)
+		}
+		out[e.value.RuleId] = h
+	}
+	for k, owner := range snap.blocks {
+		h := out[owner]
+		h.Blocks = append(h.Blocks, ExitBlock{
+			EncapSrc:  netip.AddrFrom16(k.EncapSrc),
+			TenantArg: uint16(k.TenantArg[0])<<8 | uint16(k.TenantArg[1]),
+			Block:     netip.PrefixFrom(netip.AddrFrom16(k.Block), int(k.Prefixlen-blockKeyBits)),
+		})
+		out[owner] = h
+	}
+	if t.Bases == nil {
+		return out, nil
+	}
+	for id, h := range out {
+		var v natprog.NatExitBases
+		if err := t.Bases.Lookup(id, &v); err != nil {
+			if errors.Is(err, ebpf.ErrKeyNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("natmap: nat_exit_bases: read %d: %w", id, err)
+		}
+		for i := range int(min(v.Count, natprog.ExitMaxBases)) {
+			var a [16]byte
+			copy(a[:12], v.Base[i][:])
+			h.Bases = append(h.Bases, netip.PrefixFrom(netip.AddrFrom16(a), 96))
+		}
+		out[id] = h
+	}
+	return out, nil
+}
+
 // Draining returns, for each exit prefix that is draining and has not expired,
 // how long it has left to claim replies. A control plane that starts over
 // maps that outlived its predecessor uses it to resume the advertisement of a
