@@ -289,13 +289,15 @@ part to the entries it holds:
   addresses stop sending traffic.
 - A suspension inside a prefix the same update adds waits. The prefix is not
   held, so the address keeps sending traffic until the rule applies in full.
-- When the spec suspends more than 32 addresses, the shard writes 32, the ones
-  it already holds first. The rest wait.
+- When the spec suspends more than 32 addresses, the shard writes 32, the
+  spec's first, inside the held allow-list. Suspensions it already holds that
+  the spec no longer names fill any slots left. The rest wait.
 
-Once a write succeeds, the message adds that the spec's removals, and its
-suspensions inside the entries held, were applied to them. The message does not
-say so when the shard wrote nothing. A rule that is already over the limit when
-a shard restarts still takes new suspensions of the addresses it holds.
+Once a write succeeds, the message adds what that pass wrote: the spec's
+removals, its suspensions inside the entries held, or both. The message does
+not say so when the write failed or the shard wrote nothing. A rule that is
+already over the limit when a shard restarts still takes new suspensions of
+the addresses it holds.
 
 Reasons that cut. The shard removes the rule's entries at once, with no drain.
 The tenant loses its address, the workload leaves from the shared address, and
