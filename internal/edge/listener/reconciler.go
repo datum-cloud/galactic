@@ -270,6 +270,10 @@ func (r *Reconciler) decide(ctx context.Context, l *galacticv1alpha1.EdgeListene
 			refused.message
 	} else {
 		vpc, d.next = g.vpc.Status.VPC, g.notAfter
+		if g.awaiting != "" {
+			d.accepted.Reason = galacticv1alpha1.EdgeListenerReasonAwaitingAdmission
+			d.accepted.Message = g.awaiting + "; the listener keeps serving meanwhile"
+		}
 	}
 	gateways, err := r.gatewayNodes(ctx)
 	if err != nil {

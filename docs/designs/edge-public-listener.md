@@ -149,7 +149,7 @@ spec:
   failurePolicy: FailClosed                # copied into each NetworkService's healthCheck
 status:
   conditions:
-    - {type: Accepted, reason: Accepted}            # or ProviderNotApproved, CapabilityNotGranted, AddressOutsidePool, AddressClaimed
+    - {type: Accepted, reason: Accepted}            # or ProviderNotApproved, CapabilityNotGranted, AwaitingAdmission, AddressOutsidePool, AddressClaimed
     - {type: Programmed, reason: BackendsReady}     # or NoBackends, LocalBackendsExcluded
   backends:
     - {attachment: ea-…, node: edge-1, address: 'fd00:e1::101', serving: true}
