@@ -256,7 +256,7 @@ func TestRunStartupNotReadyWhileTheListFails(t *testing.T) {
 		<-done
 	})
 
-	time.Sleep(300 * time.Millisecond) // several failed attempts
+	time.Sleep(300 * time.Millisecond) // long enough for a failed attempt
 	if err := store.Ready(); err == nil {
 		t.Fatal("Ready = nil while the EndpointSlice list fails, want an error")
 	}
