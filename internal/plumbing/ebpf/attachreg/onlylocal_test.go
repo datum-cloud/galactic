@@ -15,14 +15,20 @@ import (
 	"go.datum.net/galactic/internal/plumbing/srv6"
 )
 
-// localStatus is an open group with candidates shards, local of them on this
-// node, none taking tenants in the base view and localActive in the local
-// view.
+// localStatus is an open group on a cluster whose only EgressShard runs on
+// this node, with candidates shards, local of them on this node, none taking
+// tenants in the base view and localActive in the local view.
 func localStatus(
 	class egressroutemap.TranslationClass, candidates, local, localActive int,
 ) egressroutemap.GroupStatus {
 	s := openStatus(class, candidates, 0)
-	s.Local, s.LocalActive = local, localActive
+	s.Local, s.LocalActive, s.SoleClusterShard = local, localActive, true
+	return s
+}
+
+// multiNode is s on a cluster with another EgressShard.
+func multiNode(s egressroutemap.GroupStatus) egressroutemap.GroupStatus {
+	s.SoleClusterShard = false
 	return s
 }
 
@@ -63,6 +69,14 @@ func TestInstallVRFEgress_LocalShardExceptionIsSoleCandidateOnly(t *testing.T) {
 		// The operator drains the only shard, or the datapath has no local
 		// view: the local view takes no tenant either.
 		"SoleLocalDraining": {0: localStatus(egressroutemap.NAT66Class, 1, 1, 0)},
+		// Multi-node: the local shard is the one candidate only because the
+		// other node's shard is not Ready, so it is not the cluster's only
+		// EgressShard.
+		"MultiNodeRemoteNotReady": {0: multiNode(localStatus(egressroutemap.NAT66Class, 1, 1, 1))},
+		"NAT64MultiNodeRemoteNotReady": {
+			0: soleLocal,
+			1: multiNode(localStatus(testNAT64Class, 1, 1, 1)),
+		},
 		// One remote shard, unreachable.
 		"SoleRemoteUnreachable": {0: localStatus(egressroutemap.NAT66Class, 1, 0, 0)},
 		// NAT66 is served locally but the NAT64 class also has a remote
@@ -100,6 +114,7 @@ func TestFillVRF_SoleLocalShardThroughTheShardGroups(t *testing.T) {
 	cases := []struct {
 		name       string
 		candidates []egressroutemap.ShardCandidate
+		multiNode  bool
 		want       error
 	}{
 		{name: "SoleLocal", candidates: []egressroutemap.ShardCandidate{{SID: local, Local: true}}},
@@ -111,6 +126,15 @@ func TestFillVRF_SoleLocalShardThroughTheShardGroups(t *testing.T) {
 		{
 			name:       "LocalAndUnreachableRemote",
 			candidates: []egressroutemap.ShardCandidate{{SID: local, Local: true}, {SID: remote}},
+			multiNode:  true,
+			want:       srv6.ErrNoShardResolvable,
+		},
+		{
+			// The other node's shard is not Ready, so the installer left it
+			// out of the candidates, but the cluster still has two shards.
+			name:       "MultiNodeRemoteNotReady",
+			candidates: []egressroutemap.ShardCandidate{{SID: local, Local: true}},
+			multiNode:  true,
 			want:       srv6.ErrNoShardResolvable,
 		},
 	}
@@ -120,7 +144,7 @@ func TestFillVRF_SoleLocalShardThroughTheShardGroups(t *testing.T) {
 			refuseOrderedRoutes(t)
 			groups := egressroutemap.NewShardGroupTable(valueStore{}).WithLocalView(valueStore{})
 			for id, class := range []egressroutemap.TranslationClass{egressroutemap.NAT66Class, testNAT64Class} {
-				policy := egressroutemap.GroupPolicy{Class: class, PinIdle: time.Hour}
+				policy := egressroutemap.GroupPolicy{Class: class, PinIdle: time.Hour, SoleClusterShard: !tc.multiNode}
 				if _, err := groups.Apply(uint32(id), policy, tc.candidates); err != nil { //nolint:gosec // < 2
 					t.Fatal(err)
 				}

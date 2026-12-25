@@ -529,9 +529,10 @@ on this node keeps the remote shards. The row gates both egress modes:
   is alive and not draining and otherwise hashes across the remote shards; a
   live pin to a remote shard holds until it idles out
   ([Preferring the local shard](../nat/active-active.md#preferring-the-local-shard)).
-  When the local shard is a group's only candidate, a single-node site, CNI
-  ADD writes the VPC's group routes ahead of the row, because the base view
-  has no active member and the row needs the attachment that ADD is creating
+  When the local shard is the cluster's only EgressShard, a single-node site,
+  CNI ADD writes the VPC's group routes ahead of the row, because the base
+  view has no active member and the row needs the attachment that ADD is
+  creating
   ([A single-node site](../nat/active-active.md#a-single-node-site)).
 - **Ordered.** galactic-cni's egress sweep writes a `PassThroughLocalNAT`
   class route in a VPC with a row when the row's shard comes first among the

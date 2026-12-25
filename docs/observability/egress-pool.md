@@ -21,6 +21,7 @@ hashed mode that never published a group still shows it.
 | `galactic_cni_egress_pool_members`                            | gauge   | `class`, `state` (`active`, `draining`, `unreachable`, `local`, `ineligible`) | The class's shards as this node's group sees them                                                 |
 | `galactic_cni_egress_pool_min_active`                         | gauge   | none                                                                          | `GALACTIC_CNI_EGRESS_POOL_MIN_ACTIVE`, the fewest active shards each class should have            |
 | `galactic_cni_egress_pool_enabled`                            | gauge   | `class`                                                                       | 1 while the class's group takes new routes; a group being retired still forwards but reads 0      |
+| `galactic_cni_egress_pool_local_only`                         | gauge   | `class`                                                                       | 1 while the cluster's only EgressShard runs on this node and takes its tenants (single-node site) |
 | `galactic_cni_egress_mode`                                    | gauge   | `mode` (`ordered`, `hashed`)                                                  | 1 for the configured mode, 0 for the other                                                        |
 | `galactic_cni_egress_shard_watch_synced`                      | gauge   | none                                                                          | 1 once the `EgressShard` watch has listed the cluster                                             |
 | `galactic_cni_egress_group_routes`                            | gauge   | `class`                                                                       | `egress_route_table` entries naming a shard group. Must be 0 before rolling back past hashed mode |
@@ -37,7 +38,7 @@ hashed mode that never published a group still shows it.
 `state` values: `active` shards take new tenant addresses; `draining` ones
 (`spec.drain`) serve only the tenants already pinned to them; `unreachable`
 ones have no route from this node; `local` ones run on this node and take
-no tenant from it; `ineligible` ones cannot translate the class (no
+its tenants only through a VPC's local pair; `ineligible` ones cannot translate the class (no
 masquerade address in its family, or another NAT64 prefix).
 
 ```promql

@@ -8,6 +8,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"go.datum.net/galactic/internal/plumbing/ebpf/prog"
 )
 
 // TestStatusOnlyLocal checks GroupStatus.OnlyLocal, which lets CNI ADD name a
@@ -27,25 +29,25 @@ func TestStatusOnlyLocal(t *testing.T) {
 	}{
 		{
 			name:   "sole local shard",
-			policy: GroupPolicy{PinIdle: time.Hour},
+			policy: GroupPolicy{PinIdle: time.Hour, SoleClusterShard: true},
 			in:     func() []ShardCandidate { return localCandidates(shardSID(0x10)) },
 			want:   true, wantLocal: 1, wantView: 1,
 		},
 		{
 			name:   "sole local shard preferred",
-			policy: GroupPolicy{PinIdle: time.Hour, PreferLocal: true},
+			policy: GroupPolicy{PinIdle: time.Hour, PreferLocal: true, SoleClusterShard: true},
 			in:     func() []ShardCandidate { return localCandidates(shardSID(0x10)) },
 			want:   true, wantLocal: 1, wantView: 1,
 		},
 		{
 			name:   "sole local NAT64 shard",
-			policy: GroupPolicy{Class: nat64},
+			policy: GroupPolicy{Class: nat64, SoleClusterShard: true},
 			in:     func() []ShardCandidate { return localCandidates(shardSID(0x10)) },
 			want:   true, wantLocal: 1, wantView: 1,
 		},
 		{
 			name:   "sole local NAT64 standby serves: no primary holds it",
-			policy: GroupPolicy{Class: nat64},
+			policy: GroupPolicy{Class: nat64, SoleClusterShard: true},
 			in: func() []ShardCandidate {
 				in := localCandidates(shardSID(0x10))
 				in[0].Standby = true
@@ -55,7 +57,7 @@ func TestStatusOnlyLocal(t *testing.T) {
 		},
 		{
 			name:   "sole local shard draining",
-			policy: GroupPolicy{PinIdle: time.Hour},
+			policy: GroupPolicy{PinIdle: time.Hour, SoleClusterShard: true},
 			in: func() []ShardCandidate {
 				in := localCandidates(shardSID(0x10))
 				in[0].Draining = true
@@ -65,7 +67,7 @@ func TestStatusOnlyLocal(t *testing.T) {
 		},
 		{
 			name:   "local and an unreachable remote shard",
-			policy: GroupPolicy{PinIdle: time.Hour},
+			policy: GroupPolicy{PinIdle: time.Hour, SoleClusterShard: true},
 			in:     func() []ShardCandidate { return localCandidates(shardSID(0x10), shardSID(0x11)) },
 			// The local view counts the local member, but the group has a
 			// remote candidate, so it is left to the remote shards.
@@ -73,19 +75,27 @@ func TestStatusOnlyLocal(t *testing.T) {
 		},
 		{
 			name:      "local and a reachable remote shard",
-			policy:    GroupPolicy{PinIdle: time.Hour},
+			policy:    GroupPolicy{PinIdle: time.Hour, SoleClusterShard: true},
 			in:        func() []ShardCandidate { return localCandidates(shardSID(0x10), shardSID(0x11)) },
 			reachable: true,
 			wantLocal: 1, wantView: 2,
 		},
 		{
+			// A multi-node site whose other shards are not ready: the local
+			// shard is the one candidate, but not the cluster's only shard.
+			name:      "sole local candidate of a multi-node cluster",
+			policy:    GroupPolicy{PinIdle: time.Hour},
+			in:        func() []ShardCandidate { return localCandidates(shardSID(0x10)) },
+			wantLocal: 1, wantView: 1,
+		},
+		{
 			name:   "sole remote shard unreachable",
-			policy: GroupPolicy{PinIdle: time.Hour},
+			policy: GroupPolicy{PinIdle: time.Hour, SoleClusterShard: true},
 			in:     func() []ShardCandidate { return []ShardCandidate{{SID: net.IP(shardSID(0x11).AsSlice())}} },
 		},
 		{
 			name:   "sole local shard with no local view store",
-			policy: GroupPolicy{PinIdle: time.Hour},
+			policy: GroupPolicy{PinIdle: time.Hour, SoleClusterShard: true},
 			in:     func() []ShardCandidate { return localCandidates(shardSID(0x10)) },
 			noView: true, wantLocal: 1,
 		},
@@ -126,7 +136,7 @@ func TestStatusOnlyLocalFollowsTheLocalView(t *testing.T) {
 	reachable(t)
 	local := shardSID(0x10)
 	g := NewShardGroupTable(newFakeGroupStore()).WithLocalView(newFakeGroupStore())
-	policy := GroupPolicy{PinIdle: time.Hour}
+	policy := GroupPolicy{PinIdle: time.Hour, SoleClusterShard: true}
 
 	onlyLocal := func() bool {
 		t.Helper()
@@ -154,5 +164,52 @@ func TestStatusOnlyLocalFollowsTheLocalView(t *testing.T) {
 	applyOK(t, g, policy, nil)
 	if onlyLocal() {
 		t.Fatal("no candidate: want not OnlyLocal")
+	}
+}
+
+// failingStore is a GroupStore whose reads fail.
+type failingStore struct{ *fakeGroupStore }
+
+func (failingStore) Load(uint32) (prog.UsidEgressShardGroupValue, bool, error) {
+	return prog.UsidEgressShardGroupValue{}, false, errInjected
+}
+
+// TestStatusLocalViewReadFailure checks that a local view that cannot be read
+// leaves LocalActive at 0 rather than fail Status, which FindClass and the
+// sweeps rely on.
+func TestStatusLocalViewReadFailure(t *testing.T) {
+	reachable(t)
+	view := newFakeGroupStore()
+	g := NewShardGroupTable(newFakeGroupStore()).WithLocalView(view)
+	applyOK(t, g, GroupPolicy{SoleClusterShard: true}, localCandidates(shardSID(0x10)))
+	g.local = failingStore{view}
+	status, err := g.Status(NAT66ShardGroup)
+	if err != nil {
+		t.Fatalf("Status = %v, want no error", err)
+	}
+	if !status.Present || status.Candidates != 1 || status.LocalActive != 0 || status.OnlyLocal() {
+		t.Errorf("status %+v, want the base view with LocalActive 0", status)
+	}
+	if _, _, found, err := g.FindClass(NAT66Class); err != nil || !found {
+		t.Errorf("FindClass = %v, %v, want the group found", found, err)
+	}
+}
+
+// TestCloseKeepsSoleClusterShard checks that closing a group keeps its
+// SoleClusterShard record, so the group a single-node site is retiring
+// still reports it.
+func TestCloseKeepsSoleClusterShard(t *testing.T) {
+	reachable(t)
+	g := NewShardGroupTable(newFakeGroupStore()).WithLocalView(newFakeGroupStore())
+	applyOK(t, g, GroupPolicy{SoleClusterShard: true}, localCandidates(shardSID(0x10)))
+	if ok, err := g.Close(NAT66ShardGroup); err != nil || !ok {
+		t.Fatalf("Close = %v, %v", ok, err)
+	}
+	status, err := g.Status(NAT66ShardGroup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !status.Closing || !status.SoleClusterShard {
+		t.Errorf("status %+v, want closing and still the cluster's only shard", status)
 	}
 }

@@ -857,11 +857,14 @@ struct egress_ecmp_group_value {
 // them off the group.
 //
 // PREFER_LOCAL is control-plane state the datapath ignores: galactic-cni built
-// this local view with the local member on every Maglev slot.
+// this local view with the local member on every Maglev slot. SOLE_SHARD is
+// control-plane state too: the cluster's only EgressShard runs on this node,
+// which CNI ADD reads to name a group whose only member is local.
 #define USID_EGRESS_GROUP_ENABLED (1u << 0)
 #define USID_EGRESS_GROUP_HASH_FLOW (1u << 1)
 #define USID_EGRESS_GROUP_CLOSING (1u << 2)
 #define USID_EGRESS_GROUP_PREFER_LOCAL (1u << 3)
+#define USID_EGRESS_GROUP_SOLE_SHARD (1u << 4)
 
 // egress_shard_group_value.class_kind: the translation the group serves.
 #define USID_EGRESS_CLASS_NAT66 1

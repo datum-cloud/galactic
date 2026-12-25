@@ -2176,6 +2176,80 @@ tests:
         alertname: GalacticEgressClassUnserved
         exp_alerts: []
 
+  # A single-node site: the cluster's only EgressShard runs on the node and
+  # serves its tenants through the group's local view, so the pool has no
+  # active member while tenant routes name the group. Neither PoolEmpty nor
+  # BelowMinimum fires while galactic_cni_egress_pool_local_only is 1. When
+  # the shard drains at 10m, local_only drops to 0 and PoolEmpty fires after
+  # 2m. A VPC whose egress_local_shard row never appears drops as
+  # group_empty, which ShardGroupDropping reports.
+  - interval: 30s
+    input_series:
+      - series: 'galactic_cni_egress_pool_enabled{job="galactic-cni",node="one-node",class="nat66"}'
+        values: "1x60"
+      - series: 'galactic_cni_egress_pool_local_only{job="galactic-cni",node="one-node",class="nat66"}'
+        values: "1x20 0x40"
+      - series: 'galactic_cni_egress_pool_min_active{job="galactic-cni",node="one-node"}'
+        values: "1x60"
+      - series: 'galactic_cni_egress_pool_members{job="galactic-cni",node="one-node",class="nat66",state="active"}'
+        values: "0x60"
+      - series: 'galactic_cni_egress_pool_members{job="galactic-cni",node="one-node",class="nat66",state="unreachable"}'
+        values: "0x60"
+      - series: 'galactic_cni_egress_pool_members{job="galactic-cni",node="one-node",class="nat66",state="draining"}'
+        values: "0x60"
+      - series: 'galactic_cni_egress_pool_members{job="galactic-cni",node="one-node",class="nat66",state="local"}'
+        values: "1x60"
+      - series: 'galactic_cni_egress_group_routes{job="galactic-cni",node="one-node",class="nat66"}'
+        values: "3x60"
+      - series: 'galactic_cni_egress_shard_selections_total{job="galactic-cni",node="one-node",result="group_empty"}'
+        values: "0+4x60"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: GalacticEgressPoolEmpty
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: GalacticEgressPoolBelowMinimum
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: GalacticEgressShardGroupDropping
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              node: one-node
+              result: group_empty
+            exp_annotations:
+              summary: "one-node is dropping tenant egress bound for a shard group (group_empty)"
+              runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticegressshardgroupdropping"
+              description: >-
+                usid_egress on one-node has dropped tenant packets bound for an egress shard group
+                (group_empty) in every 5-minute window for 10 minutes, about 40 in the
+                last one. group_empty means no shard takes tenants; shard_dead means the group was not rebuilt
+                after a shard became unreachable, which points at galactic-cni's egress sweep. On a single-node site
+                (galactic_cni_egress_pool_local_only 1), group_empty means a VPC on the node has no egress_local_shard
+                row yet: check galactic-nat's Worker integration and the VPC's local handoff (LocalShardIneligible).
+      - eval_time: 13m
+        alertname: GalacticEgressPoolEmpty
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              node: one-node
+              class: nat66
+            exp_annotations:
+              summary: "No egress shard takes nat66 traffic from one-node"
+              runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticegresspoolempty"
+              description: >-
+                No egress shard in one-node's nat66 group has taken new tenants for 2
+                minutes while routes on that node name the group, so new nat66 egress from that node
+                is dropped. galactic_cni_egress_pool_members shows whether its shards are unreachable (no route to their
+                SID over an SRv6 uplink) or draining.
+      - eval_time: 29m
+        alertname: GalacticEgressPoolBelowMinimum
+        exp_alerts: []
+
   # Steady group_empty drops fire after 10m; a single burst of shard_dead
   # drops, the race between a withdrawal and the rebuild, does not.
   - interval: 30s
@@ -2204,7 +2278,9 @@ tests:
                 usid_egress on dfw-worker has dropped tenant packets bound for an egress shard group
                 (group_empty) in every 5-minute window for 10 minutes, about 40 in the
                 last one. group_empty means no shard takes tenants; shard_dead means the group was not rebuilt
-                after a shard became unreachable, which points at galactic-cni's egress sweep.
+                after a shard became unreachable, which points at galactic-cni's egress sweep. On a single-node site
+                (galactic_cni_egress_pool_local_only 1), group_empty means a VPC on the node has no egress_local_shard
+                row yet: check galactic-nat's Worker integration and the VPC's local handoff (LocalShardIneligible).
 
   # Hashed mode with a watch that never syncs fires after 10m; ordered mode
   # with the same unsynced watch does not.

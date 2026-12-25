@@ -56,7 +56,8 @@ var (
 		prometheus.BuildFQName(egressNamespace, "egress_pool", "members"),
 		"The cluster's egress shards as this node's group for each translation class sees them: active shards "+
 			"take new tenant addresses, draining ones serve only the tenants pinned to them, unreachable ones "+
-			"have no route from this node, local ones run on this node and take no tenant from it, standby ones "+
+			"have no route from this node, local ones run on this node and take its tenants only through a VPC's "+
+			"local pair, standby ones "+
 			"are NAT64 standbys held out of the class while a sibling serves it, and ineligible ones cannot "+
 			"translate the class (no address in its family, or another NAT64 prefix).",
 		[]string{labelClass, "state"}, nil,
@@ -66,6 +67,13 @@ var (
 		"The fewest active egress shards each class is expected to have (GALACTIC_CNI_EGRESS_POOL_MIN_ACTIVE). "+
 			"The pool alert compares galactic_cni_egress_pool_members{state=\"active\"} against it.",
 		nil, nil,
+	)
+	egressPoolLocalOnlyDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(egressNamespace, "egress_pool", "local_only"),
+		"1 while the class's group is a single-node site's: the cluster's only EgressShard runs on this node, "+
+			"is the group's one candidate and takes new tenant addresses through the group's local view, so a "+
+			"VPC with a ready local pair egresses through it although no member is active. 0 otherwise.",
+		[]string{labelClass}, nil,
 	)
 	egressPoolEnabledDesc = prometheus.NewDesc(
 		prometheus.BuildFQName(egressNamespace, "egress_pool", "enabled"),
@@ -95,9 +103,11 @@ func NewEgressShardCollector(
 
 // RegisterEgressShardCollector registers an EgressShardCollector reading objs'
 // maps, with minActive as the pool's expected floor. Call it once, after the
-// datapath is loaded.
+// datapath is loaded. The groups' local views are read too, for
+// galactic_cni_egress_pool_local_only.
 func (m *Metrics) RegisterEgressShardCollector(objs *prog.UsidObjects, minActive int) {
-	groups := egressroutemap.NewShardGroupTable(egressroutemap.NewKernelGroupStore(objs.EgressShardGroups))
+	groups := egressroutemap.NewShardGroupTable(egressroutemap.NewKernelGroupStore(objs.EgressShardGroups)).
+		WithLocalView(egressroutemap.NewKernelGroupStore(objs.EgressShardLocalGroups))
 	instmetrics.MustRegister(
 		NewEgressShardCollector(groups, objs.EgressShardCounters, objs.EgressShardStats, minActive))
 }
@@ -110,6 +120,7 @@ func (c *EgressShardCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- egressPoolMembersDesc
 	ch <- egressPoolMinActiveDesc
 	ch <- egressPoolEnabledDesc
+	ch <- egressPoolLocalOnlyDesc
 }
 
 // Collect implements prometheus.Collector. A group that has never been
@@ -134,6 +145,11 @@ func (c *EgressShardCollector) Collect(ch chan<- prometheus.Metric) {
 			enabled = 1
 		}
 		ch <- prometheus.MustNewConstMetric(egressPoolEnabledDesc, prometheus.GaugeValue, enabled, class)
+		localOnly := 0.0
+		if status.OnlyLocal() {
+			localOnly = 1
+		}
+		ch <- prometheus.MustNewConstMetric(egressPoolLocalOnlyDesc, prometheus.GaugeValue, localOnly, class)
 
 		members, err := c.groups.Members(group)
 		if err != nil {

@@ -147,8 +147,8 @@ type OwnShardFn func() (netip.Addr, error)
 //
 // A usable remote shard still wins, since it carries traffic at once. In
 // hashed mode the routes name shard groups, which ownShard does not change, so
-// the error stands; a group whose only candidate is this node's own shard is
-// handled by installGroupRoutesIn itself.
+// the error stands; a group whose one candidate is the cluster's only
+// EgressShard, on this node, is handled by installGroupRoutesIn itself.
 func installFirstEgress(
 	groups shardGroupReader, table *egressroutemap.EgressRouteTable, vrfTableID uint32, argument uint16,
 	local netip.Addr, cfg EgressConfig, ownShard OwnShardFn,
@@ -213,16 +213,18 @@ type groupRoute struct {
 // open group fails the install. Every route is checked before any is written,
 // and NAT64 routes are written before ::/0.
 //
-// A group with no active member fails the install, except one whose only
-// candidate is this node's own shard, taking new tenants through its local
-// view (GroupStatus.OnlyLocal): a single-node site. Its route is written, as
+// A group with no active member fails the install, except on a single-node
+// site, where the cluster's only EgressShard runs on this node, is the group's
+// one candidate, and takes new tenants through its local view
+// (GroupStatus.OnlyLocal). Its route is written, as
 // ordered mode writes its routes onto this node's own shard in
 // installFirstEgress. Galactic Worker writes the VPC's egress_local_shard row
 // only once this ADD has registered the attachment, so failing here would keep
 // the row from ever being written. Until the row exists the VPC reads the base
 // view, which has no active member, and its egress is dropped; once it exists
-// the VPC reads the local view, whose one member is the local shard. With any
-// remote candidate the group is left to the remote shards, as before.
+// the VPC reads the local view, whose one member is the local shard. On a
+// cluster with any other EgressShard, ready or not, the install fails as
+// before.
 func installGroupRoutesIn(
 	groups shardGroupReader, table *egressroutemap.EgressRouteTable, vrfTableID uint32, argument uint16,
 	nat64Raw string, exists routeExistsFn,
@@ -261,8 +263,10 @@ func installGroupRoutesIn(
 			slog.Warn("no egress shard in the cluster translates this NAT64 prefix; its route drops",
 				"vrfTable", vrfTableID, "prefix", prefix, "class", class.String(), "group", groupID)
 		case status.OnlyLocal():
-			slog.Info("This node runs the only egress shard for this route's class; the route names its group, "+
-				"which carries the VPC's tenants once Galactic Worker serves the VPC through the shard's local pair",
+			slog.Warn("This node runs the cluster's only EgressShard; the route names its group, which drops "+
+				"this VPC's egress as group_empty until Galactic Worker writes the VPC's egress_local_shard row. "+
+				"If the row never appears, check galactic-nat's Worker integration and the VPC's local pair "+
+				"(LocalShardIneligible)",
 				"vrfTable", vrfTableID, "prefix", prefix, "class", class.String(), "group", groupID)
 		case status.Active == 0:
 			return 0, fmt.Errorf("%w yet for %s: the %s egress shard group has %d candidates and none is "+

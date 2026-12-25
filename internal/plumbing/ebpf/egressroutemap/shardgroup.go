@@ -50,6 +50,7 @@ const (
 	groupFlagHashFlow    uint32 = 1 << 1
 	groupFlagClosing     uint32 = 1 << 2
 	groupFlagPreferLocal uint32 = 1 << 3
+	groupFlagSoleShard   uint32 = 1 << 4
 
 	shardFlagAlive    uint32 = 1 << 0
 	shardFlagDraining uint32 = 1 << 1
@@ -174,6 +175,11 @@ type GroupPolicy struct {
 	// tenants over the remote members alone, as the base view does. The base
 	// view is the same either way, and a live pin still wins.
 	PreferLocal bool
+	// SoleClusterShard records that the cluster has exactly one EgressShard,
+	// counted before any readiness or translation filter, and that it runs
+	// on this node: a single-node site. Only CNI ADD reads it, through
+	// GroupStatus.OnlyLocal; the datapath ignores it.
+	SoleClusterShard bool
 }
 
 // ShardCandidate is one shard a group may use. SID's Argument is ignored: the
@@ -297,8 +303,11 @@ type GroupStatus struct {
 	Local int
 	// LocalActive counts the members taking new tenant addresses in the
 	// group's local view, which a VPC with an egress_local_shard row reads.
-	// It is 0 when the table publishes no local view, or the group has none.
+	// It is 0 when the table publishes no local view, the group has none, or
+	// the local view cannot be read.
 	LocalActive int
+	// SoleClusterShard echoes GroupPolicy.SoleClusterShard.
+	SoleClusterShard bool
 	// Generation is the publication count.
 	Generation uint32
 }
@@ -306,14 +315,15 @@ type GroupStatus struct {
 // Open reports whether a new route may name the group.
 func (s GroupStatus) Open() bool { return s.Enabled && !s.Closing }
 
-// OnlyLocal reports that the group's one candidate is this node's own shard
-// and that the shard takes new tenant addresses through the local view: a
-// single-node site, where the shard serves the node's tenants through each
-// VPC's service-internal veth pair. The base view never makes a local
-// member active, so Active is 0 there. A draining shard is not counted, nor
-// is a group with any remote candidate.
+// OnlyLocal reports a single-node site: the cluster's only EgressShard runs
+// on this node, it is the group's one candidate, and it takes new tenant
+// addresses through the local view, where it serves the node's tenants
+// through each VPC's service-internal veth pair. The base view never makes a
+// local member active, so Active is 0 there. A draining shard is not
+// counted. Nor is a group on a cluster with any other EgressShard, even one
+// that is not ready and so not a candidate.
 func (s GroupStatus) OnlyLocal() bool {
-	return s.Candidates == 1 && s.Local == 1 && s.Active == 0 && s.LocalActive > 0
+	return s.SoleClusterShard && s.Candidates == 1 && s.Local == 1 && s.Active == 0 && s.LocalActive > 0
 }
 
 // GroupStore reads and publishes whole group snapshots. Publish must make the
@@ -411,7 +421,9 @@ func (g *ShardGroupTable) load(groupID uint32) (prog.UsidEgressShardGroupValue, 
 }
 
 // Status reads groupID's published state: the base view, and for a group
-// with a local member the local view's Active as well.
+// with a local member the local view's Active as well. A local view that
+// cannot be read leaves LocalActive at 0 rather than fail the status, which
+// FindClass and the sweeps need.
 func (g *ShardGroupTable) Status(groupID uint32) (GroupStatus, error) {
 	value, ok, err := g.load(groupID)
 	if err != nil || !ok {
@@ -427,6 +439,8 @@ func (g *ShardGroupTable) Status(groupID uint32) (GroupStatus, error) {
 		Active:     int(value.Active),
 		Ineligible: int(value.Ineligible),
 		Generation: value.Generation,
+
+		SoleClusterShard: value.Flags&groupFlagSoleShard != 0,
 	}
 	for _, s := range value.Shards {
 		if slotOccupied(s) && s.Flags&shardFlagLocal != 0 {
@@ -437,10 +451,7 @@ func (g *ShardGroupTable) Status(groupID uint32) (GroupStatus, error) {
 		return status, nil
 	}
 	view, ok, err := g.local.Load(groupID)
-	if err != nil {
-		return GroupStatus{}, fmt.Errorf("egressroutemap: read local view of shard group %d: %w", groupID, err)
-	}
-	if viewClass, known := decodeClass(view); ok && known && viewClass == class &&
+	if viewClass, known := decodeClass(view); err == nil && ok && known && viewClass == class &&
 		view.Flags&groupFlagEnabled != 0 {
 		status.LocalActive = int(view.Active)
 	}
@@ -829,6 +840,8 @@ func (g *ShardGroupTable) Close(groupID uint32) (bool, error) {
 		PinIdle:    time.Duration(value.PinIdleSec) * time.Second,
 		Closing:    true,
 		Ineligible: int(value.Ineligible),
+
+		SoleClusterShard: value.Flags&groupFlagSoleShard != 0,
 	}
 	if value.Flags&groupFlagHashFlow != 0 {
 		policy.Hash = HashFlow
@@ -1001,6 +1014,9 @@ func fillGroupValue(
 	}
 	if policy.Closing {
 		value.Flags |= groupFlagClosing
+	}
+	if policy.SoleClusterShard {
+		value.Flags |= groupFlagSoleShard
 	}
 	policy.Class.encode(value)
 	value.Candidates = uint16(candidates)                             //nolint:gosec // bounded by MaxShardsPerGroup

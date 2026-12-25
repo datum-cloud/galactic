@@ -207,24 +207,30 @@ rather than sent untranslated into the node's main table. A cluster with no
 
 ### A single-node site
 
-A single-node site runs its tenants and the cluster's only shard on one node.
-It is the one case where CNI ADD names a group with no active member. Each
-class's group then has the local shard as its only candidate, and the base
-view never makes it active, so ADD would otherwise fail every attachment,
+A single-node site runs its tenants and the cluster's only EgressShard on one
+node. It is the one case where CNI ADD names a group with no active member.
+Each class's group then has the local shard as its only candidate, and the
+base view never makes it active, so ADD would otherwise fail every attachment,
 including the first one in a VPC, which Galactic Worker needs before it writes
-the VPC's `egress_local_shard` row. ADD writes the group routes instead when
-the group's only candidate is the local shard and that shard takes new tenants
-in the local view, so it is not draining. Until the VPC's row exists its
-egress is dropped, counted as `group_empty`; once the row exists every tenant
-of the VPC on the node takes the local shard. This is the same as ordered
-mode, which writes its routes onto the node's own shard ahead of the row. The
-row needs galactic-worker and galactic-nat's Worker integration
-(`GALACTIC_NAT_WORKER_SOCKET`); without them the VPC's egress stays dropped. A
-group with any other candidate, reachable or not, fails ADD as before, and so
-does a draining sole shard. The pool metrics read the base view, so on such a
-site they report the shard `local` and no `active` member, and
-`GalacticEgressPoolEmpty` fires once tenant routes name the group
-([Observability](#observability)).
+the VPC's `egress_local_shard` row. galactic-cni records in each group whether
+the cluster lists exactly one EgressShard and that shard targets the node,
+counting every EgressShard whatever its readiness. ADD writes the group routes
+when that holds, the shard is the group's one candidate, and it takes new
+tenants in the local view, so it is not draining. A cluster with any other
+EgressShard, ready or not, fails ADD as before, so a multi-node site whose
+other shards are restarting or being upgraded is unchanged, and so does a
+draining sole shard. Until the VPC's row exists its egress is dropped, counted
+as `group_empty`; once the row exists every tenant of the VPC on the node
+takes the local shard. This is the same as ordered mode, which writes its
+routes onto the node's own shard ahead of the row. The row needs
+galactic-worker and galactic-nat's Worker integration
+(`GALACTIC_NAT_WORKER_SOCKET`), and the VPC's local pair must be ready. ADD
+logs a warning naming that dependency, and a VPC whose row never appears shows
+as `GalacticEgressShardGroupDropping` with `result="group_empty"`. The pool
+metrics read the base view, so the shard reads `local` and no member reads
+`active`; `galactic_cni_egress_pool_local_only` reads 1 while the shard serves
+the site, and `GalacticEgressPoolEmpty` and `GalacticEgressPoolBelowMinimum`
+skip such a group ([Observability](#observability)).
 
 ### How the groups are published
 
@@ -307,6 +313,7 @@ route as a redirect to a nonexistent interface and drops the traffic.
 | `galactic_cni_egress_sweep_errors_total{stage}`            | Sweep failures: `apply`, `refresh`, `watch`, `close`, `disable`.                                                                                                                                      |
 | `galactic_cni_egress_pool_members{class,state}`            | Each class's shards: `active`, `draining`, `unreachable`, `local` (runs on this node), `standby` (a NAT64 standby held out while a primary serves the class), and `ineligible` (cannot translate it). |
 | `galactic_cni_egress_pool_enabled{class}`                  | 1 while the class's group takes new routes; 0 while it is being retired.                                                                                                                              |
+| `galactic_cni_egress_pool_local_only{class}`               | 1 while the class's group is a [single-node site](#a-single-node-site)'s: the cluster's only EgressShard runs on this node and takes its tenants through the local view. The pool alerts skip it.     |
 | `galactic_cni_egress_pool_min_active`                      | `GALACTIC_CNI_EGRESS_POOL_MIN_ACTIVE`.                                                                                                                                                                |
 | `galactic_cni_egress_shard_packets_total{shard_sid,class}` | Tenant packets this node sent to each shard for each class, since the shard took its slot. `..._bytes_total` is the same in bytes.                                                                    |
 | `galactic_cni_egress_shard_selections_total{result}`       | How each packet was placed: `maglev`, `pin_hit`, `pin_stale` (re-placed), or dropped as `group_empty`, `shard_dead`, `parse_failed`.                                                                  |

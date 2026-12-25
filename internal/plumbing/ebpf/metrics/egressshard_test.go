@@ -80,6 +80,7 @@ func TestEgressShardCollector(t *testing.T) {
 		`galactic_cni_egress_pool_min_active`:                                                        2,
 		`galactic_cni_egress_pool_enabled{class="nat66"}`:                                            1,
 		`galactic_cni_egress_pool_enabled{` + nat64Class + `}`:                                       0,
+		`galactic_cni_egress_pool_local_only{class="nat66"}`:                                         0,
 		`galactic_cni_egress_pool_members{class="nat66",state="active"}`:                             1,
 		`galactic_cni_egress_pool_members{class="nat66",state="draining"}`:                           1,
 		`galactic_cni_egress_pool_members{class="nat66",state="unreachable"}`:                        1,
@@ -107,6 +108,50 @@ func TestEgressShardCollector(t *testing.T) {
 		if strings.Contains(name, `class="nat64:::/96"`) {
 			t.Errorf("an empty, disabled group was reported: %s", name)
 		}
+	}
+}
+
+// TestEgressShardCollectorLocalOnly checks galactic_cni_egress_pool_local_only
+// on a single-node site: 1 while the cluster's only EgressShard runs here and
+// takes tenants in the local view, 0 once it drains, and 0 on a multi-node
+// cluster whose other shard is not a candidate.
+func TestEgressShardCollectorLocalOnly(t *testing.T) {
+	const soleShard, local = 1 << 4, 1 << 2
+	sid := sidBytes("2001:db8:ff09:10:e000::")
+	base := func(flags uint32) prog.UsidEgressShardGroupValue {
+		v := prog.UsidEgressShardGroupValue{Flags: 1 | flags, Candidates: 1, ClassKind: 1}
+		v.Shards[0] = prog.UsidEgressShardMember{Sid: sid, Flags: local, Generation: 1}
+		return v
+	}
+	view := func(active uint16) prog.UsidEgressShardGroupValue {
+		v := prog.UsidEgressShardGroupValue{Flags: 1, Candidates: 1, Active: active, ClassKind: 1}
+		v.Shards[0] = prog.UsidEgressShardMember{Sid: sid, Flags: local | 1, Generation: 1}
+		return v
+	}
+	for name, tc := range map[string]struct {
+		base, view prog.UsidEgressShardGroupValue
+		want       float64
+	}{
+		"SingleNodeSite":  {base(soleShard), view(1), 1},
+		"SoleShardDrains": {base(soleShard), view(0), 0},
+		"MultiNode":       {base(0), view(1), 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			groups := egressroutemap.NewShardGroupTable(snapshotStore{0: tc.base}).
+				WithLocalView(snapshotStore{0: tc.view})
+			c := NewEgressShardCollector(groups, perCPUTable{}, perCPUTable{}, 1)
+			got := map[string]float64{}
+			for _, m := range collectNamed(t, c) {
+				got[m.name] = m.value
+			}
+			const series = `galactic_cni_egress_pool_local_only{class="nat66"}`
+			if v, ok := got[series]; !ok || v != tc.want {
+				t.Errorf("%s = %v (present %v), want %v", series, v, ok, tc.want)
+			}
+			if v := got[`galactic_cni_egress_pool_members{class="nat66",state="active"}`]; v != 0 {
+				t.Errorf("active members = %v, want 0: the base view never makes a local member active", v)
+			}
+		})
 	}
 }
 

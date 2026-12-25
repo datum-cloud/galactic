@@ -651,7 +651,9 @@ func (g *egressGroup) applyClasses(
 		}
 		eligible, ineligible := egressShardCandidates(shards, class, g.nodeName)
 		g.reportIneligible(class, ineligible)
-		result, err := g.applyGroup(groups, id, g.policy(class, len(ineligible)), eligible)
+		policy := g.policy(class, len(ineligible))
+		policy.SoleClusterShard = soleClusterShard(shards, g.nodeName)
+		result, err := g.applyGroup(groups, id, policy, eligible)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -707,6 +709,7 @@ func (g *egressGroup) retireGroups(
 		if synced {
 			eligible, ineligible := egressShardCandidates(shards, class, g.nodeName)
 			policy := g.policy(class, len(ineligible))
+			policy.SoleClusterShard = soleClusterShard(shards, g.nodeName)
 			policy.Closing = true
 			if _, err := g.applyGroup(groups, id, policy, eligible); err != nil {
 				continue
@@ -889,6 +892,15 @@ func egressShardCandidates(
 		})
 	}
 	return eligible, ineligible
+}
+
+// soleClusterShard reports a single-node site: the cluster has exactly one
+// EgressShard and it targets nodeName. Every listed shard counts, whatever
+// its readiness, status, deletion or translation, so a multi-node site
+// whose other shards are restarting, upgrading or not yet programmed is
+// never mistaken for one.
+func soleClusterShard(shards []bgpv1alpha1.EgressShard, nodeName string) bool {
+	return len(shards) == 1 && targetsNode(shards[0].Spec.TargetRef, nodeName)
 }
 
 // targetsNode reports whether ref names nodeName, matched by name as the
