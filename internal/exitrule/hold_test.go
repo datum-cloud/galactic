@@ -136,9 +136,10 @@ func TestSuspensionFallbackSaysOnlyWhatItWrote(t *testing.T) {
 	}
 }
 
-func hosts(from, to int) []string {
+// hosts returns the /32s of 100.64.0.<from> up to the table's suspension limit.
+func hosts(from int) []string {
 	var out []string
-	for i := from; i <= to; i++ {
+	for i := from; i < natmap.ExitMaxSuspended; i++ {
 		out = append(out, fmt.Sprintf("100.64.0.%d/32", i))
 	}
 	return out
@@ -148,8 +149,8 @@ func hosts(from, to int) []string {
 // slots full a swap of one suspension for another still reaches the table.
 func TestCapCutTakesTheSpecsSuspensionsFirst(t *testing.T) {
 	allow := setOf(prefixesOf("100.64.0.0/24"))
-	held := setOf(prefixesOf(hosts(0, natmap.ExitMaxSuspended-1)...))
-	swap := prefixesOf(append(hosts(1, natmap.ExitMaxSuspended-1), "100.64.0.200/32")...)
+	held := setOf(prefixesOf(hosts(0)...))
+	swap := prefixesOf(append(hosts(1), "100.64.0.200/32")...)
 	got := capCut(allow, held, swap)
 	if len(got) != natmap.ExitMaxSuspended || !slices.Contains(got, netip.MustParsePrefix("100.64.0.200/32")) ||
 		slices.Contains(got, netip.MustParsePrefix("100.64.0.0/32")) {
@@ -169,13 +170,13 @@ func TestCapCutTakesTheSpecsSuspensionsFirst(t *testing.T) {
 // The same swap while the workload is gone, with every slot held.
 func TestSwapAtTheSuspensionLimitIsWrittenDuringTheRebindGrace(t *testing.T) {
 	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0, withV4("100.64.0.0/24")))...)
-	e.setSpec(1, []string{"100.64.0.0/24"}, hosts(0, natmap.ExitMaxSuspended-1))
+	e.setSpec(1, []string{"100.64.0.0/24"}, hosts(0))
 	e.sync()
 	if n := len(e.table.suspended()); n != natmap.ExitMaxSuspended {
 		t.Fatalf("%d suspended, want %d", n, natmap.ExitMaxSuspended)
 	}
 	e.noWorkload()
-	e.setSpec(2, []string{"100.64.0.0/24"}, append(hosts(1, natmap.ExitMaxSuspended-1), "100.64.0.200/32"))
+	e.setSpec(2, []string{"100.64.0.0/24"}, append(hosts(1), "100.64.0.200/32"))
 	e.sync()
 	got := e.table.suspended()
 	if !got["100.64.0.200/32"] || got["100.64.0.0/32"] || len(got) != natmap.ExitMaxSuspended {
