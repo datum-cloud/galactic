@@ -1,10 +1,11 @@
 # Qualification plan
 
-Status: proposed. The NIC and the numeric limits (D16, D18) were confirmed on
-2026-11-18. [#1444](https://github.com/datum-cloud/galactic/issues/1444)
-proved the handoffs on this platform and amended the mechanisms that failed (D27), and
-[#1442](https://github.com/datum-cloud/galactic/issues/1442) runs the
-comparison and reports against the limits.
+Status: the platform, handoffs and limits below are agreed (D16, D18, D27).
+[#1444](https://github.com/datum-cloud/galactic/issues/1444) proved the
+handoffs on this platform. The benchmark comparison and the hardware NIC run
+have not been done: no unit or root test covers them, so they are outstanding
+in [test coverage](test-coverage.md#outstanding). The unit and root tests that
+cover the epic's other outcomes are listed there.
 
 ## Platform
 
@@ -21,8 +22,7 @@ unsupported, and Worker reports it as `HookUnsupported` in its capabilities.
 
 The `bnxt_en` hardware itself is outstanding: no lab host has one. #1444 forced
 generic mode on the lab's veth, bond and VLAN devices, which is the mode such a
-host selects, and [#1442](https://github.com/datum-cloud/galactic/issues/1442)
-carries the run on the NIC.
+host selects. The run on the NIC is outstanding.
 
 ## Handoffs
 

@@ -1,9 +1,8 @@
 # Operating Galactic Worker
 
-This runbook covers installing galactic-worker from branch artifacts,
-reading its diagnostics, following a flow, and draining, uninstalling or
-rolling a node back. It applies to the `integration/galactic-worker` branch
-([branch workflow](branch-workflow.md)).
+This runbook covers installing galactic-worker, reading its diagnostics,
+following a flow, and draining, uninstalling or rolling a node back
+([delivery workflow](branch-workflow.md)).
 
 ## Install
 
@@ -34,7 +33,7 @@ kustomize build tests/manifests/worker-profiles/combined > combined.yaml
 
 A deployment copies that composition, sets its own uplink names and pins every
 image to one commit, `v0.0.0-<short-sha>`. The fixtures use the moving
-`v0.0.0-integration-galactic-worker` tag.
+`v0.0.0-integration-galactic-worker` tag, which is no longer published.
 
 Install in this order:
 

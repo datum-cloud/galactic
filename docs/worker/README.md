@@ -4,7 +4,7 @@ Galactic Worker is a node-local service. Service agents use it to
 deliver tenant traffic locally or across the fabric, and it becomes the single
 writer of shared host state. These pages are the contract for
 [epic #1430](https://github.com/datum-cloud/galactic/issues/1430). Every Task of
-the epic implements against them on the `integration/galactic-worker` branch.
+the epic implements against them.
 
 Status: the service API, reconciliation core, client library and module
 interface are implemented by
@@ -37,14 +37,15 @@ galactic-edge, run with `--worker-socket`, claim its edge links from Worker
 for dedicated and combined placement, adds its operator diagnostics and the
 handback that returns its scopes ([operations](operations.md)).
 
-| Page                                   | Contents                                                                                  |
-| -------------------------------------- | ----------------------------------------------------------------------------------------- |
-| [Service contract](contract.md)        | Claims, operations, state model, errors, versions, trusted sources and worked transitions |
-| [Host state ownership](ownership.md)   | Writer inventory, one authority per resource class, bootstrap, adoption and transfer      |
-| [Connector](connector.md)              | Which component is the provider connector, its claims, transfer step and rollback         |
-| [Branch workflow](branch-workflow.md)  | Base and start SHAs, PR target, CI, artifact tags and how Tasks close                     |
-| [Qualification plan](qualification.md) | Platform, handoffs, workload, comparison method and limits                                |
-| [Operations](operations.md)            | Install, diagnostics, flow tracing, drain, handback, uninstall and rollback               |
+| Page                                    | Contents                                                                                  |
+| --------------------------------------- | ----------------------------------------------------------------------------------------- |
+| [Service contract](contract.md)         | Claims, operations, state model, errors, versions, trusted sources and worked transitions |
+| [Host state ownership](ownership.md)    | Writer inventory, one authority per resource class, bootstrap, adoption and transfer      |
+| [Connector](connector.md)               | Which component is the provider connector, its claims, transfer step and rollback         |
+| [Delivery workflow](branch-workflow.md) | PR target, CI, artifact tags and how Tasks close                                          |
+| [Test coverage](test-coverage.md)       | The epic's outcomes mapped to named unit and root tests, and what is outstanding          |
+| [Qualification plan](qualification.md)  | Platform, handoffs, workload, comparison method and limits                                |
+| [Operations](operations.md)             | Install, diagnostics, flow tracing, drain, handback, uninstall and rollback               |
 
 ### Preconditions for the gateway's Local handoff
 

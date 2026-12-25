@@ -44,6 +44,51 @@ func TestLocalBackendsTakesOwnNodeOnce(t *testing.T) {
 	}
 }
 
+// TestSyncLocalBackendsAcrossTwoWorkers covers the four NLB placements of two
+// workers: a gateway on either worker, a backend on the same worker (Local) or
+// on the other (Fabric). Each gateway hands the Local handoff exactly the
+// backends on its own worker, for an IPv6 rule and an IPv4 rule alike, and
+// leaves the other worker's backends to encapsulation. A gateway that handed
+// off a remote backend would claim a TAP it does not host.
+func TestSyncLocalBackendsAcrossTwoWorkers(t *testing.T) {
+	onA := gateway.PlacedBackend{Node: testNodeGWA, AttachmentUID: "att-a", VPC: "v", Slot: 1,
+		USID: netip.MustParseAddr("2001:db8:a::1")}
+	onB := gateway.PlacedBackend{Node: testNodeGWB, AttachmentUID: "att-b", VPC: "v", Slot: 2,
+		USID: netip.MustParseAddr("2001:db8:b::2")}
+	desired := gateway.EngineState{Rules: map[string]gateway.DesiredRule{
+		"ns/v6": {
+			VIPAddresses:   []netip.Addr{netip.MustParseAddr(testVIP)},
+			PlacedBackends: []gateway.PlacedBackend{onA, onB},
+		},
+		"ns/v4": {
+			VIPAddresses:   []netip.Addr{netip.MustParseAddr(testVIP4)},
+			PlacedBackends: []gateway.PlacedBackend{onB, onA},
+		},
+	}}
+	for _, tc := range []struct {
+		gateway string
+		local   gateway.PlacedBackend
+		remote  gateway.PlacedBackend
+	}{
+		{gateway: testNodeGWA, local: onA, remote: onB},
+		{gateway: testNodeGWB, local: onB, remote: onA},
+	} {
+		t.Run(tc.gateway, func(t *testing.T) {
+			scheme := newRuleTestScheme(t)
+			r := newGatewayReconciler(newIndexedClientBuilder(scheme).Build(), scheme, nil, tc.gateway)
+			lh := &fakeLocalHandoff{}
+			r.LocalHandoff = lh
+			r.syncLocalBackends(desired)
+			want := localhandoff.Backend{AttachmentUID: tc.local.AttachmentUID, VPC: tc.local.VPC,
+				Slot: tc.local.Slot, USID: tc.local.USID}
+			if len(lh.set) != 1 || lh.set[0] != want {
+				t.Errorf("gateway on %s handed off %+v, want only its own %+v (remote %s left to encapsulation)",
+					tc.gateway, lh.set, want, tc.remote.Node)
+			}
+		})
+	}
+}
+
 // TestStampStatusPublishesLocalBackends: the gateway publishes each local
 // backend's readiness and a LocalHandoff condition naming the ones not ready.
 func TestStampStatusPublishesLocalBackends(t *testing.T) {
