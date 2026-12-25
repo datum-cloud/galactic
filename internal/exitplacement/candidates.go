@@ -74,9 +74,10 @@ func PublishedHold(s *bgpv1alpha1.EgressShard) time.Duration {
 // and a datapath flap, which the shard publishes as Ready going false and true
 // again, moves it forward each time. Every reader takes it from the same
 // status, which is why a node and the advertisement agree on the hold it feeds.
-// A shard host that crashes, reboots or is cut off does not move it: its status
-// stays Ready while it is down, and galactic-nat attaches before it publishes.
-// The gate (spec.disableDedicatedEgress) and a rule's entries publish no such
+// A shard host that reboots moves no condition, so the shard also publishes
+// status.activeSince, when it came up with nothing adopted, and the later of
+// the two is used. The gate (spec.disableDedicatedEgress), a rule's entries and
+// a host that is cut off from the API server but keeps serving publish no such
 // time either, so a shard that regains any of these is not held.
 func PublishedSince(s *bgpv1alpha1.EgressShard) time.Time {
 	var since time.Time
@@ -88,6 +89,11 @@ func PublishedSince(s *bgpv1alpha1.EgressShard) time.Time {
 		if c.LastTransitionTime.After(since) {
 			since = c.LastTransitionTime.Time
 		}
+	}
+	// A host that rebooted publishes when, which no condition
+	// moves for. The later of the two is the recovery time.
+	if a := s.Status.ActiveSince; a != nil && a.After(since) {
+		since = a.Time
 	}
 	return since
 }

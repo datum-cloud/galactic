@@ -458,6 +458,17 @@ type EgressShardStatus struct {
 	// +optional
 	TranslatesWellKnownPrefix bool `json:"translatesWellKnownPrefix,omitempty"`
 
+	// ActiveSince is when the shard last came up with nothing adopted from a
+	// previous process, as after a host reboot. A restart that keeps the datapath
+	// leaves it alone, since nothing moved off the shard. A host that reboots is
+	// held before workloads return to it, even though its Ready and Programmed
+	// conditions never changed. Readers take the later of this and those
+	// condition times. Absent on a shard that has not published it, which
+	// readers treat as no reboot. An older CRD prunes it, and the hold then
+	// does not apply.
+	// +optional
+	ActiveSince *metav1.Time `json:"activeSince,omitempty"`
+
 	// DrainStartTime is when the shard's node first saw Spec.Drain set. It is
 	// set while Spec.Drain is true and cleared when it is not, so everything
 	// that reads the status, a compute node holding a workload on a draining

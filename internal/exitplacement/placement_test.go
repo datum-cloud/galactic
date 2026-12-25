@@ -10,6 +10,11 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 )
 
 type fakeClock struct{ now time.Time }
@@ -704,4 +709,53 @@ func TestTwoShardsFlappingAMinuteApartMoveTheWorkloadTwice(t *testing.T) {
 	if want := []string{first, second, first}; !slices.Equal(moves, want) {
 		t.Fatalf("placements = %v, want two moves %v", moves, want)
 	}
+}
+
+// A shard whose host reboots keeps its old Ready and Programmed times and
+// publishes a new status.activeSince. The workload that moved off it while it
+// was down stays put until the hold has passed, on a node and in the
+// advertisement.
+func TestFailbackAfterAShardRebootWithUnchangedReadyTimeWaitsForTheHold(t *testing.T) {
+	clock := newClock()
+	r := rule("ns", "nic")
+	atts := map[Workload]Attachment{r.Workload: attach("vpc-a", 7, "fd00::/96")}
+	list := shards("s1", "s2", "s3")
+	head := Rank(r.Workload, list)
+	first, second := head[0].Name, head[1].Name
+
+	placer := newPlacer(t, clock)
+	if pl := planActive(t, placer, r, without(list, first), atts); pl.Active != second {
+		t.Fatalf("with %s down got %+v, want %s", first, pl, second)
+	}
+
+	// The shard's status as the reader sees it: ready for an hour, then a
+	// reboot that changes no condition.
+	status := &bgpv1alpha1.EgressShard{}
+	ready := metav1.NewTime(clock.now.Add(-time.Hour))
+	for _, c := range []string{bgpv1alpha1.ConditionTypeProgrammed, bgpv1alpha1.ConditionTypeReady} {
+		meta.SetStatusCondition(&status.Status.Conditions, metav1.Condition{
+			Type: c, Status: metav1.ConditionTrue, Reason: "T", LastTransitionTime: ready,
+		})
+	}
+	reboot := metav1.NewTime(clock.now)
+	status.Status.ActiveSince = &reboot
+	back := recovered(list, first, PublishedSince(status))
+
+	advisor := newAdvisor(t, clock)
+	check := func(when, want string) {
+		t.Helper()
+		if pl := planActive(t, placer, r, back, atts); pl.Active != want {
+			t.Fatalf("node, %s: got %+v, want %s", when, pl, want)
+		}
+		advice, _ := advise(t, advisor, back)
+		if at(advice, 0) != want {
+			t.Fatalf("advertisement, %s: first %s, want %s", when, at(advice, 0), want)
+		}
+	}
+	check("just rebooted", second)
+	deadline := clock.now.Add(DefaultDrainLimit)
+	clock.Advance(deadline.Add(-time.Second).Sub(clock.now))
+	check("1s before the hold ends", second)
+	clock.Advance(time.Second)
+	check("at the end of the hold", first)
 }
