@@ -10,9 +10,11 @@ import (
 	"testing"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 
 	workerv1alpha1 "go.datum.net/galactic/api/galactic/worker/v1alpha1"
 	"go.datum.net/galactic/internal/worker/module"
+	"go.datum.net/galactic/internal/worker/module/fake"
 	"go.datum.net/galactic/internal/worker/sources"
 )
 
@@ -241,5 +243,58 @@ func TestConnectorReplayRejected(t *testing.T) {
 	}
 	if st := e.status(k); st.GetGeneration() != 2 {
 		t.Fatalf("generation after replays = %d, want 2", st.GetGeneration())
+	}
+}
+
+// TestConnectorClaimWithoutPodAccess programs an edge link on a Worker that
+// lacks the capabilities to enter a pod's network namespace, as the packaged
+// edge placement runs it, while a pod-bound routed_link claim on the same
+// Worker still reports RoutedLinkUnavailable.
+func TestConnectorClaimWithoutPodAccess(t *testing.T) {
+	e := connectorEnv(t)
+	e.modules = func(h *fake.Host) []module.Module {
+		e.local = fake.New("local", workerv1alpha1.Mode_MODE_LOCAL, h)
+		for _, c := range []string{workerv1alpha1.CapabilityLocalRoutedLink, workerv1alpha1.CapabilityLocalSocket} {
+			e.local.SetCapability(module.Capability{Name: c, Reason: workerv1alpha1.ReasonRoutedLinkUnavailable,
+				Message: "Worker lacks CAP_SYS_PTRACE and CAP_SYS_ADMIN"})
+		}
+		return []module.Module{e.local, fake.New("fabric", workerv1alpha1.Mode_MODE_FABRIC, h)}
+	}
+	e.start()
+
+	k := mkey(vpcA, edgeAtt)
+	e.mustOK(e.request(edgeSA, key(vpcA, edgeAtt), 1, edgeSpec(edgeLink, "2001:db8:200::/48")))
+	e.waitReady(k, 1)
+	if c, ok := e.edgeDesired(edgeAtt); !ok || c.EdgeLink == nil || c.EdgeLink.Name != edgeLink {
+		t.Fatalf("Local module was not handed the edge link: %+v", c)
+	}
+
+	ctx := metadata.AppendToOutgoingContext(e.ctx(routedSA), podMD, "pod-1")
+	_, err := e.api.Request(ctx, &workerv1alpha1.RequestRequest{Key: key(vpcA, "svc-a"), Generation: 1,
+		Spec: spec(workerv1alpha1.Handoff_HANDOFF_ROUTED_LINK, "guest-a1")})
+	e.mustOK(err)
+	st := e.waitObserved(mkey(vpcA, "svc-a"))
+	if c := condOf(st, workerv1alpha1.ConditionProgrammed); c.GetStatus() != condFalse ||
+		c.GetReason() != workerv1alpha1.ReasonRoutedLinkUnavailable {
+		t.Fatalf("pod-bound Programmed = %v, want False/RoutedLinkUnavailable", c)
+	}
+}
+
+// TestConnectorClaimDatapathNotLoaded keeps an edge link unprogrammed while
+// the Local datapath is not loaded: only the pod-access shortfall is exempt.
+func TestConnectorClaimDatapathNotLoaded(t *testing.T) {
+	e := connectorEnv(t)
+	e.modules = func(h *fake.Host) []module.Module {
+		e.local = fake.New("local", workerv1alpha1.Mode_MODE_LOCAL, h)
+		e.local.SetCapability(module.Capability{Name: workerv1alpha1.CapabilityLocalRoutedLink,
+			Reason: workerv1alpha1.ReasonDatapathNotLoaded, Message: "datapath not loaded"})
+		return []module.Module{e.local, fake.New("fabric", workerv1alpha1.Mode_MODE_FABRIC, h)}
+	}
+	e.start()
+	e.mustOK(e.request(edgeSA, key(vpcA, edgeAtt), 1, edgeSpec(edgeLink)))
+	st := e.waitObserved(mkey(vpcA, edgeAtt))
+	if c := condOf(st, workerv1alpha1.ConditionProgrammed); c.GetStatus() != condFalse ||
+		c.GetReason() != workerv1alpha1.ReasonDatapathNotLoaded {
+		t.Fatalf("Programmed = %v, want False/DatapathNotLoaded", c)
 	}
 }

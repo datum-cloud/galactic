@@ -58,7 +58,9 @@ spec:
             periodSeconds: 20
           # Ready, and from then on, once each VPC's Worker claim is
           # configured or refused, or after 30 s: one VPC's claim must not
-          # take the proxy from the others.
+          # take the proxy from the others. With in-pod encapsulation it also
+          # waits, for 5 minutes at most, until the sidecar has applied its
+          # routes, as after a node reboot that outruns the eBPF maps.
           readinessProbe:
             httpGet:
               path: /readyz

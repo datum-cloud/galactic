@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -241,6 +242,18 @@ func runCmd(cfg *config.VRFConfig) error {
 	if err := mgr.AddReadyzCheck("worker-claims", func(*http.Request) error { return runner.Ready() }); err != nil {
 		return fmt.Errorf("add readiness check: %w", err)
 	}
+	if store != nil {
+		// Without this a proxy reports Ready while routes it wants are still
+		// unapplied, as after a node reboot that outruns the datapath. Only
+		// with --ready-without-api, and only while the sidecar has had no
+		// Kubernetes API since it started, is there no seed to wait for and
+		// worker-claims alone decides. Otherwise one failed probe at boot
+		// would let the proxy report Ready before its routes are applied.
+		if err := mgr.AddReadyzCheck("datapath", newDatapathCheck(store.Ready,
+			func() bool { return cfg.ReadyWithoutAPI && api.StartedWithoutAPI() })); err != nil {
+			return fmt.Errorf("add datapath readiness check: %w", err)
+		}
+	}
 
 	// Startup seed, then inventory, then the periodic sweep. Every
 	// EndpointSlice existing at boot must be visible to the store before
@@ -416,4 +429,26 @@ func newRootCommand() *cobra.Command {
 	cmd.Flags().BoolP("version", "V", false, "Print version and exit")
 	logOpts.BindFlags(cmd.PersistentFlags())
 	return cmd
+}
+
+// newDatapathCheck returns the readiness check for the in-pod encapsulation's
+// routes. ready is the Store's check, and bypass says whether the sidecar is
+// ready without the Kubernetes API, when there is no seed to wait for. Once
+// the check has passed it keeps passing, like the claims check: the API
+// coming back must not take a ready pod out of service while the seed that
+// follows runs.
+func newDatapathCheck(ready func() error, bypass func() bool) healthz.Checker {
+	var passed atomic.Bool
+	return func(*http.Request) error {
+		if passed.Load() {
+			return nil
+		}
+		if !bypass() {
+			if err := ready(); err != nil {
+				return err
+			}
+		}
+		passed.Store(true)
+		return nil
+	}
 }

@@ -152,6 +152,19 @@ type EgressShardReconciler struct {
 	// unrelated EgressShard or BGPRouter event.
 	CoverageEvents <-chan event.GenericEvent
 
+	// Now returns the current time. Nil means time.Now; tests set it.
+	Now func() time.Time
+
+	// startedAt is when this process started cold, published as
+	// status.activeSince so a rebooted shard is held. It stays zero when the
+	// process adopted a datapath its predecessor programmed, which kept serving
+	// through the restart, so a rollout moves no workload.
+	startedAt time.Time
+
+	// published holds the shards this process has written a status for.
+	// Guarded by syncMu.
+	published map[types.NamespacedName]bool
+
 	// syncMu serializes syncNode between the controller's reconciles and the
 	// startup sync SetupWithManager registers, which run concurrently.
 	syncMu sync.Mutex
@@ -468,16 +481,63 @@ func (r *EgressShardReconciler) publish(ctx context.Context, shard *bgpv1alpha1.
 	if r.DrainHold > 0 {
 		shardCopy.Status.DrainHold = &metav1.Duration{Duration: r.DrainHold}
 	}
+	// ActiveSince follows the process, not the datapath: it is this process's
+	// cold start. A restart that keeps the datapath changes no condition and
+	// publishes nothing, and a reboot changes none either, which is why the
+	// conditions alone cannot tell readers.
+	key := client.ObjectKeyFromObject(shard)
+	r.setActiveSince(shardCopy, !r.published[key])
 	setEgressShardCondition(shardCopy, r.readyCondition())
 	setEgressShardCondition(shardCopy, programmed)
 
 	if err := r.Status().Update(ctx, shardCopy); err != nil {
 		return fmt.Errorf("update EgressShard %s/%s status: %w", shard.Namespace, shard.Name, err)
 	}
+	if r.published == nil {
+		r.published = map[types.NamespacedName]bool{}
+	}
+	r.published[key] = true
 	if err := r.applyShardAdvertisement(ctx, shardCopy); err != nil {
 		return fmt.Errorf("apply BGPAdvertisement for EgressShard %s/%s: %w", shard.Namespace, shard.Name, err)
 	}
 	return nil
+}
+
+// markColdStart records the process start as the time to publish, unless the
+// datapath already holds an identity its predecessor programmed. Its maps are
+// pinned, so that datapath kept translating through the restart and nothing
+// moved off the shard: a rollout is not a recovery. A reboot clears the pins,
+// so the shard comes up with nothing adopted and is held.
+func (r *EgressShardReconciler) markColdStart() {
+	if !r.startedAt.IsZero() {
+		return
+	}
+	if r.Datapath != nil {
+		if _, adopted := r.Datapath.Programmed(); adopted {
+			return
+		}
+	}
+	now := time.Now
+	if r.Now != nil {
+		now = r.Now
+	}
+	r.startedAt = now()
+}
+
+// setActiveSince sets status.activeSince on shard to this process's cold start
+// when this process has not published the shard yet (first) or the published
+// value is older. The first publish replaces a later value too, so a host that
+// rebooted with its clock behind is held. Later writes in the same process
+// keep the value. A process that adopted its datapath has no cold start and
+// leaves the field alone.
+func (r *EgressShardReconciler) setActiveSince(shard *bgpv1alpha1.EgressShard, first bool) {
+	if r.startedAt.IsZero() {
+		return
+	}
+	if first || shard.Status.ActiveSince == nil || shard.Status.ActiveSince.Time.Before(r.startedAt) {
+		t := metav1.NewTime(r.startedAt)
+		shard.Status.ActiveSince = &t
+	}
 }
 
 // addrString is addr's string form, or empty for the zero Addr rather than
@@ -701,6 +761,7 @@ func (r *EgressShardReconciler) readyCondition() metav1.Condition {
 // EgressShard exists, no event ever arrives to clear it, and the node would go
 // on translating for a shard that no longer exists.
 func (r *EgressShardReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.markColdStart()
 	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
 		if !mgr.GetCache().WaitForCacheSync(ctx) {
 			return nil

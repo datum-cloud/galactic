@@ -466,10 +466,12 @@ ordinary egress uses.
   takes the workload at once, and a lost held shard is left at once. The hold
   reuses the drain hold, so raising it for long planned drains also keeps
   recovered shards idle for that long. To end a hold early, wait it out.
-  The hold does not cover:
-  - a shard host that crashes, reboots or is cut off, because its status stays
-    `Ready` and failback is immediate (tracked in
-    [#1952](https://github.com/datum-cloud/galactic/issues/1952)),
+  A shard host that reboots is held too: the shard publishes
+  `status.activeSince` when it comes up with nothing adopted from a previous
+  process, and the hold counts from the later of that and the condition
+  times. A restart that keeps the datapath sets nothing, so a rollout moves no
+  workload. The hold does not cover:
+  - a host that is cut off from the API server and keeps serving,
   - the gate switched back on,
   - a shard that regains a rule's entries, and
   - one node's own next-hop flap.

@@ -5,9 +5,12 @@
 package main
 
 import (
+	"os"
 	"slices"
 	"strings"
 	"testing"
+
+	"sigs.k8s.io/yaml"
 )
 
 const rendered = `apiVersion: apps/v1
@@ -121,5 +124,40 @@ func TestLeadingCommentsKept(t *testing.T) {
 	}
 	if got := leadingComments([]byte("workloads: {}\n")); got != "" {
 		t.Fatalf("no comments, got %q", got)
+	}
+}
+
+// TestEdgeWorkerProfileProgramsLinksWithoutPodAccess guards the edge Worker
+// placement. Its Worker has no CAP_SYS_ADMIN or CAP_SYS_PTRACE, so Worker
+// reports local.routed_link unavailable for pod-bound claims, and an edge
+// link is programmed only because the reconcile exempts it from that check.
+// It needs the rest of the profile intact: galactic-edge allowed
+// local.routed_link, and Worker holding the capabilities that program a link.
+func TestEdgeWorkerProfileProgramsLinksWithoutPodAccess(t *testing.T) {
+	b, err := os.ReadFile("../../tests/manifests/worker-profiles/edge/privileges.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s Summary
+	if err := yaml.Unmarshal(b, &s); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(s.WorkerAllowlist["galactic-system/galactic-edge"], "local.routed_link") {
+		t.Errorf("galactic-edge is not allowed local.routed_link: %v", s.WorkerAllowlist)
+	}
+	worker, ok := s.Workloads["DaemonSet/galactic-system/galactic-worker"].Containers["galactic-worker"]
+	if !ok {
+		t.Fatalf("no galactic-worker container in %v", s.Workloads)
+	}
+	for _, c := range []string{"NET_ADMIN", "BPF"} {
+		if !slices.Contains(worker.Capabilities, c) {
+			t.Errorf("galactic-worker lacks %s, which it needs to program an edge link: %v", c, worker.Capabilities)
+		}
+	}
+	for _, c := range []string{"SYS_ADMIN", "SYS_PTRACE"} {
+		if slices.Contains(worker.Capabilities, c) {
+			t.Errorf("galactic-worker gained %s: edge links need no pod network namespace, so the profile "+
+				"must not widen for them", c)
+		}
 	}
 }

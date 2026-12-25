@@ -866,6 +866,74 @@ func TestWorkerOwnedScopeReleases(t *testing.T) {
 	}
 }
 
+// TestWorkerOwnedReleaseRemovesRoutedAddress removes a deleted attachment's
+// routed address from its VRF table before the attachment reports Released,
+// while the scope stays Worker's and its live attachment keeps its address.
+func TestWorkerOwnedReleaseRemovesRoutedAddress(t *testing.T) {
+	f := newFixture(t)
+	a := f.agent()
+	f.pod(pod1UID)
+	f.attach("a", attA, pod1UID, vpcA, addr, true)
+	f.attach("b", attB, pod1UID, vpcA, "fd00:aa::2", false)
+	f.reconcile(a)
+	f.programmed("a")
+	f.programmed("b")
+	f.expectLocal(vpcA, addr+"/128", "fd00:aa::2/128")
+
+	f.workerOwnScope(vpcA)
+	if err := f.client.Delete(context.Background(), f.get("a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Reconcile(context.Background()); !errors.Is(err, ownership.ErrNotOwner) {
+		t.Fatalf("pass over a Worker-owned scope = %v, want ErrNotOwner", err)
+	}
+	if c := f.condition("a", galacticv1alpha1.EdgeAttachmentReleased); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("deleted attachment not released: %+v", c)
+	}
+	f.expectLocal(vpcA, "fd00:aa::2/128")
+}
+
+// TestWorkerOwnedFailedReleaseRetriesOnce retries a failed release once per
+// pass with its attachment, and does not release the same link again as an
+// orphan without the attachment and pod.
+func TestWorkerOwnedFailedReleaseRetriesOnce(t *testing.T) {
+	f := newFixture(t)
+	a := f.agent()
+	f.pod(pod1UID)
+	f.attach("a", attA, pod1UID, vpcA, addr, true)
+	f.attach("b", attB, pod1UID, vpcA, "fd00:aa::2", false)
+	f.reconcile(a)
+	f.programmed("a")
+	f.programmed("b")
+	index := f.hostLink("a").Attrs().Index
+
+	f.workerOwnScope(vpcA)
+	if err := f.client.Delete(context.Background(), f.get("a")); err != nil {
+		t.Fatal(err)
+	}
+	f.dp.failUnregister = 2
+	if err := a.Reconcile(context.Background()); !errors.Is(err, ownership.ErrNotOwner) {
+		t.Fatalf("pass over a Worker-owned scope = %v, want ErrNotOwner", err)
+	}
+	if got := f.dp.failUnregister; got != 1 {
+		t.Fatalf("failed release attempted Unregister %d times in one pass, want 1", 2-got)
+	}
+	if c := f.condition("a", galacticv1alpha1.EdgeAttachmentReleased); c != nil && c.Status == metav1.ConditionTrue {
+		t.Fatalf("attachment whose release failed reported Released: %+v", c)
+	}
+	if len(f.links()) != 2 {
+		t.Fatal("failed release removed the link")
+	}
+	f.dp.failUnregister = 0
+	_ = a.Reconcile(context.Background())
+	if c := f.condition("a", galacticv1alpha1.EdgeAttachmentReleased); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("retried release not reported: %+v", c)
+	}
+	if _, ok := f.dp.table(index); ok {
+		t.Fatal("retried release left the link's datapath rows")
+	}
+}
+
 // TestWorkerOwnedReadinessClears clears a Worker-owned scope from the process's
 // readiness once the scope stops being Worker's, or has no attachment left.
 func TestWorkerOwnedReadinessClears(t *testing.T) {
