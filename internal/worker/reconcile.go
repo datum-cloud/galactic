@@ -505,7 +505,7 @@ func (w *Worker) resolve(ctx context.Context, vpc string, claims []claim) (
 				de.capReason = workerv1alpha1.ReasonCapabilityNotAllowed
 				de.capMsg = c.rec.Owner + " may not use " + capName
 			} else if cp := w.d.Modules.Capability(capName); !cp.Available &&
-				!(podless && cp.Reason == workerv1alpha1.ReasonRoutedLinkUnavailable) {
+				(!podless || cp.Reason != workerv1alpha1.ReasonRoutedLinkUnavailable) {
 				de.capReason, de.capMsg = cp.Reason, cp.Message
 				if de.capMsg == "" {
 					de.capMsg = capName + " is unavailable"
