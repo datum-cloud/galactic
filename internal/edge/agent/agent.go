@@ -479,15 +479,19 @@ func (a *Agent) reconcileWorkerOwned(vpc string, active, releasing []*galacticv1
 		delete(links, hostattach.LinkID(att.Status.VPC, string(att.UID)))
 	}
 	errs := []error{cause}
+	var freed []outcome
 	for _, att := range releasing {
 		id := hostattach.LinkID(att.Status.VPC, string(att.UID))
-		if err := a.release(att, links[id], pods[att.Spec.PodUID]); err != nil {
+		err := a.release(att, links[id], pods[att.Spec.PodUID])
+		// A failed release is retried next pass with its attachment and
+		// pod, so the orphan loop below must not release it again.
+		delete(links, id)
+		if err != nil {
 			errs = append(errs, fmt.Errorf("release %s/%s: %w", att.Namespace, att.Name, err))
 			a.Diag.CleanupFailed()
 			continue
 		}
-		delete(links, id)
-		out = append(out, released(att))
+		freed = append(freed, released(att))
 	}
 	// What is left carries the scope's stamp but no attachment wants it.
 	for id, l := range links {
@@ -496,7 +500,15 @@ func (a *Agent) reconcileWorkerOwned(vpc string, active, releasing []*galacticv1
 			a.Diag.CleanupFailed()
 		}
 	}
-	return out, errors.Join(errs...)
+	// A released link's routed address is removed here, before Released is
+	// reported: Worker, which owns the VPC's rows, may never clean the VRF.
+	if len(freed) > 0 {
+		if err := a.syncRoutes(vpc); err != nil {
+			errs = append(errs, fmt.Errorf("sync local routes: %w", err))
+			return out, errors.Join(errs...)
+		}
+	}
+	return append(out, freed...), errors.Join(errs...)
 }
 
 // reconcileWorkerScope is reconcileScope when Galactic Worker registers the
@@ -840,7 +852,8 @@ func holds(rt *galacticv1alpha1.EdgeRoute, node string) bool {
 // workload here to route, and no table ID to sync against. Its rows cannot
 // outlive the VRF: maintenance's Guard.Reclaim refuses to delete the VRF while
 // an attachment is not Released, and the agent reports Released only after a
-// snapshot pass that ran this with an empty want while the VRF still existed.
+// pass, a snapshot or one over a Worker-owned scope, that ran this without the
+// released link while the VRF still existed.
 func (a *Agent) syncRoutes(vpc string) error {
 	table, ok, err := hostattach.VRFTable(a.Host, intf.GenerateInterfaceNameVRF(vpc))
 	if err != nil || !ok {
