@@ -93,8 +93,8 @@ func (r *Reconciler) admit(ctx context.Context, l *galacticv1alpha1.EdgeListener
 // ingress gVPC, has not expired, and serves no older listener that contends.
 // Last, it reads svc's Admitted condition: False for its current generation
 // refuses l, while one for an older generation, which the EdgeService
-// reconciler has yet to replace, lets l keep its grant if it is already
-// accepted, and otherwise has it wait.
+// reconciler has yet to replace, lets l keep its grant when keepsServing, and
+// otherwise has it wait.
 func (r *Reconciler) checkGrant(ctx context.Context, l *galacticv1alpha1.EdgeListener,
 	svc *galacticv1alpha1.EdgeService, listeners []galacticv1alpha1.EdgeListener, now time.Time,
 ) (*grant, *refusal, error) {
@@ -146,8 +146,7 @@ func (r *Reconciler) checkGrant(ctx context.Context, l *galacticv1alpha1.EdgeLis
 	g := &grant{vpc: vpc, notAfter: notAfter}
 	if stale != "" {
 		g.awaiting = fmt.Sprintf("EdgeService %s/%s %s", ref.Namespace, ref.Name, stale)
-		// Only a listener already accepted keeps serving through the wait.
-		if !meta.IsStatusConditionTrue(l.Status.Conditions, galacticv1alpha1.EdgeListenerAccepted) {
+		if !keepsServing(l, svc) {
 			return nil, refuse(galacticv1alpha1.EdgeListenerReasonAwaitingAdmission, "%s", g.awaiting), nil
 		}
 	}
@@ -161,6 +160,18 @@ func contends(l *galacticv1alpha1.EdgeListener) bool {
 	c := meta.FindStatusCondition(l.Status.Conditions, galacticv1alpha1.EdgeListenerAccepted)
 	return l.DeletionTimestamp.IsZero() &&
 		(c == nil || c.Status != metav1.ConditionFalse || c.ObservedGeneration != l.Generation)
+}
+
+// keepsServing reports whether l may keep its grant while svc's Admitted
+// condition is behind svc's generation: l was accepted at its own current
+// generation, and svc was admitted at an earlier generation of its own. A
+// listener whose spec has moved since, or a service with no admission yet,
+// such as a new one under a reused name, waits instead.
+func keepsServing(l *galacticv1alpha1.EdgeListener, svc *galacticv1alpha1.EdgeService) bool {
+	a := meta.FindStatusCondition(l.Status.Conditions, galacticv1alpha1.EdgeListenerAccepted)
+	c := meta.FindStatusCondition(svc.Status.Conditions, attachment.ConditionServiceAdmitted)
+	return a != nil && a.Status == metav1.ConditionTrue && a.ObservedGeneration == l.Generation &&
+		c != nil && c.Status == metav1.ConditionTrue
 }
 
 // serviceNotAdmitted returns why svc's own Admitted condition does not admit

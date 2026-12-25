@@ -46,8 +46,8 @@ func TestAdmitServiceAdmission(t *testing.T) {
 	}{
 		{"Current", true, admitted(current, metav1.ConditionTrue), nil, false, true, false, ""},
 		{"StaleKeepsGrant", true, admitted(stale, metav1.ConditionTrue), nil, false, true, true, ""},
-		{"StaleFalseKeepsGrant", true, admitted(stale, metav1.ConditionFalse), nil, false, true, true, ""},
-		{"NoConditionKeepsGrant", true, nil, nil, false, true, true, ""},
+		{"StaleFalseWaits", true, admitted(stale, metav1.ConditionFalse), nil, false, false, false, awaiting},
+		{"NewServiceWaits", true, nil, nil, false, false, false, awaiting},
 		{"NeverAcceptedWaits", false, admitted(stale, metav1.ConditionTrue), nil, false, false, false, awaiting},
 		{"NeverAcceptedNoCondition", false, nil, nil, false, false, false, awaiting},
 		{"CurrentFalseWithdraws", true, admitted(current, metav1.ConditionFalse), nil, false, false, false, notGranted},
@@ -100,6 +100,32 @@ func TestAdmitServiceAdmission(t *testing.T) {
 				t.Errorf("refusal = %+v, want reason %s", ref, tt.wantReason)
 			}
 		})
+	}
+}
+
+// TestAdmitListenerEditedWhileStale checks that a listener whose own spec
+// moved since it was accepted waits for the service's admission instead of
+// keeping its grant.
+func TestAdmitListenerEditedWhileStale(t *testing.T) {
+	vpc := &cloudv1alpha1.VPC{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "v", UID: "u1"}}
+	svc := &galacticv1alpha1.EdgeService{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "s", Generation: 2}}
+	svc.Spec.ProviderRef = galacticv1alpha1.EdgeProviderReference{Name: "p"}
+	svc.Spec.VPCRef.UID = "u1"
+	svc.Spec.Capabilities = []string{SocketAccess, PublicListener}
+	meta.SetStatusCondition(&svc.Status.Conditions, *admitted(1, metav1.ConditionTrue))
+	l := &galacticv1alpha1.EdgeListener{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "l", Generation: 2}}
+	l.Spec.ProviderRef = svc.Spec.ProviderRef
+	l.Spec.ServiceRef = galacticv1alpha1.EdgeListenerServiceReference{Namespace: "ns", Name: "s"}
+	meta.SetStatusCondition(&l.Status.Conditions, metav1.Condition{
+		Type: galacticv1alpha1.EdgeListenerAccepted, Status: metav1.ConditionTrue,
+		Reason: galacticv1alpha1.EdgeListenerReasonAccepted, ObservedGeneration: 1})
+	r := &Reconciler{VPCs: stubVPCs{vpc}}
+	g, ref, err := r.checkGrant(context.Background(), l, svc, nil, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g != nil || ref == nil || ref.reason != galacticv1alpha1.EdgeListenerReasonAwaitingAdmission {
+		t.Errorf("grant = %v, refusal = %+v; want a refusal with reason AwaitingAdmission", g, ref)
 	}
 }
 
