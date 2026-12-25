@@ -493,7 +493,10 @@ func (w *Worker) resolve(ctx context.Context, vpc string, claims []claim) (
 		perMode := map[workerv1alpha1.Mode][]module.Destination{}
 		// usable checks a resolved destination's capability, and keeps it
 		// for its mode's module when the owner may use it and it runs.
-		usable := func(de *destEval, dst module.Destination) {
+		// A podless destination, an edge link's host link, enters no pod
+		// network namespace, so the module's pod-access shortfall does
+		// not apply to it.
+		usable := func(de *destEval, dst module.Destination, podless bool) {
 			capName := module.RequiredCapability(c.spec.GetHandoff(), de.mode)
 			if !slices.Contains(c.rec.Capabilities, capName) {
 				// The destination resolved to a mode the owner was not
@@ -501,7 +504,8 @@ func (w *Worker) resolve(ctx context.Context, vpc string, claims []claim) (
 				// became known.
 				de.capReason = workerv1alpha1.ReasonCapabilityNotAllowed
 				de.capMsg = c.rec.Owner + " may not use " + capName
-			} else if cp := w.d.Modules.Capability(capName); !cp.Available {
+			} else if cp := w.d.Modules.Capability(capName); !cp.Available &&
+				!(podless && cp.Reason == workerv1alpha1.ReasonRoutedLinkUnavailable) {
 				de.capReason, de.capMsg = cp.Reason, cp.Message
 				if de.capMsg == "" {
 					de.capMsg = capName + " is unavailable"
@@ -514,7 +518,7 @@ func (w *Worker) resolve(ctx context.Context, vpc string, claims []claim) (
 		if el := c.spec.GetEdgeLink(); el != nil {
 			de, dst, link := edgeLinkDestination(e.key, own, att, el)
 			if de.resolved && de.capReason == "" {
-				usable(&de, dst)
+				usable(&de, dst, true)
 			}
 			edgeLink = link
 			e.dests = append(e.dests, de)
@@ -526,7 +530,7 @@ func (w *Worker) resolve(ctx context.Context, vpc string, claims []claim) (
 				return nil, nil, err
 			}
 			if de.resolved {
-				usable(&de, dst)
+				usable(&de, dst, false)
 			}
 			e.dests = append(e.dests, de)
 		}
