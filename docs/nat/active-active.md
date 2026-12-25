@@ -202,7 +202,29 @@ There is no spill-over to another metro. When no shard of a class is
 reachable, a new attachment fails its ADD, as it does in ordered mode, and an
 existing VRF's packets of that class are dropped and counted as `group_empty`
 rather than sent untranslated into the node's main table. A cluster with no
-`EgressShard` at all gives VRFs no egress route, which is not an error.
+`EgressShard` at all gives VRFs no egress route, which is not an error. A
+[single-node site](#a-single-node-site) is the exception.
+
+### A single-node site
+
+A single-node site runs its tenants and the cluster's only shard on one node.
+It is the one case where CNI ADD names a group with no active member. Each
+class's group then has the local shard as its only candidate, and the base
+view never makes it active, so ADD would otherwise fail every attachment,
+including the first one in a VPC, which Galactic Worker needs before it writes
+the VPC's `egress_local_shard` row. ADD writes the group routes instead when
+the group's only candidate is the local shard and that shard takes new tenants
+in the local view, so it is not draining. Until the VPC's row exists its
+egress is dropped, counted as `group_empty`; once the row exists every tenant
+of the VPC on the node takes the local shard. This is the same as ordered
+mode, which writes its routes onto the node's own shard ahead of the row. The
+row needs galactic-worker and galactic-nat's Worker integration
+(`GALACTIC_NAT_WORKER_SOCKET`); without them the VPC's egress stays dropped. A
+group with any other candidate, reachable or not, fails ADD as before, and so
+does a draining sole shard. The pool metrics read the base view, so on such a
+site they report the shard `local` and no `active` member, and
+`GalacticEgressPoolEmpty` fires once tenant routes name the group
+([Observability](#observability)).
 
 ### How the groups are published
 
@@ -295,7 +317,8 @@ a healthy empty pool: read it together with `galactic_cni_egress_mode` and
 
 A shard whose `spec.targetRef` names the node itself is `local` on that node.
 The node originates the shard's locator, so the SID never resolves over an
-uplink there, and the shard takes no tenant from that node over the underlay.
+uplink there, and the shard takes no tenant from that node over the underlay;
+it takes them only through a VPC's local pair, below.
 Hashed mode does not resolve a local shard's SID at all. Ordered mode, which
 tries each SID in the list, fails to resolve it and moves on.
 
@@ -308,9 +331,10 @@ first among the usable shards of the list; give each such node its own
 order with
 [`GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE`](configuration.md#per-node-shard-order).
 Every other VPC, and every node
-without galactic-worker, behaves as described above. An edge node running
-the cluster's only shard therefore has no active member for a VPC that does
-not take the local shard. It also has no tenant, so
+without galactic-worker, behaves as described above.
+
+An edge node that runs the cluster's only shard and no tenant has no active
+member either, but nothing to send, so
 `GalacticEgressPoolEmpty` and `GalacticEgressPoolBelowMinimum` fire only on a
 node with routes on the group (`galactic_cni_egress_group_routes` above 0):
 an empty pool on a node with nothing to egress is no outage. `config/monitoring/` alerts on these

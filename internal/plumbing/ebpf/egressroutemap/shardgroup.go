@@ -186,9 +186,11 @@ type ShardCandidate struct {
 	Draining bool
 	// Local marks a shard running on this node. Its SID is not resolved:
 	// this node originates the shard's locator itself, so the SID has no
-	// route over an uplink and never will. A local shard is never alive and
-	// takes no tenant from this node, the same as in ordered mode, but it is
-	// reported as local rather than unreachable, since nothing is wrong.
+	// route over an uplink and never will. A local shard is never alive in
+	// the base view and takes no tenant from this node over the underlay, the
+	// same as in ordered mode, but it is reported as local rather than
+	// unreachable, since nothing is wrong. It is alive in the local view,
+	// which serves the VPCs with an egress_local_shard row.
 	Local bool
 	// Standby marks a NAT64 standby shard: its IPv4 address is attracted to
 	// a sibling shard's node while that sibling is up, so replies to it never
@@ -291,12 +293,28 @@ type GroupStatus struct {
 	Active int
 	// Ineligible counts the cluster's shards that cannot translate Class.
 	Ineligible int
+	// Local counts the members that run on this node.
+	Local int
+	// LocalActive counts the members taking new tenant addresses in the
+	// group's local view, which a VPC with an egress_local_shard row reads.
+	// It is 0 when the table publishes no local view, or the group has none.
+	LocalActive int
 	// Generation is the publication count.
 	Generation uint32
 }
 
 // Open reports whether a new route may name the group.
 func (s GroupStatus) Open() bool { return s.Enabled && !s.Closing }
+
+// OnlyLocal reports that the group's one candidate is this node's own shard
+// and that the shard takes new tenant addresses through the local view: a
+// single-node site, where the shard serves the node's tenants through each
+// VPC's service-internal veth pair. The base view never makes a local
+// member active, so Active is 0 there. A draining shard is not counted, nor
+// is a group with any remote candidate.
+func (s GroupStatus) OnlyLocal() bool {
+	return s.Candidates == 1 && s.Local == 1 && s.Active == 0 && s.LocalActive > 0
+}
 
 // GroupStore reads and publishes whole group snapshots. Publish must make the
 // new snapshot visible to the datapath in one step, or not at all.
@@ -392,14 +410,15 @@ func (g *ShardGroupTable) load(groupID uint32) (prog.UsidEgressShardGroupValue, 
 	return value, ok, nil
 }
 
-// Status reads groupID's published state.
+// Status reads groupID's published state: the base view, and for a group
+// with a local member the local view's Active as well.
 func (g *ShardGroupTable) Status(groupID uint32) (GroupStatus, error) {
 	value, ok, err := g.load(groupID)
 	if err != nil || !ok {
 		return GroupStatus{}, err
 	}
 	class, _ := decodeClass(value)
-	return GroupStatus{
+	status := GroupStatus{
 		Present:    true,
 		Enabled:    value.Flags&groupFlagEnabled != 0,
 		Closing:    value.Flags&groupFlagClosing != 0,
@@ -408,7 +427,24 @@ func (g *ShardGroupTable) Status(groupID uint32) (GroupStatus, error) {
 		Active:     int(value.Active),
 		Ineligible: int(value.Ineligible),
 		Generation: value.Generation,
-	}, nil
+	}
+	for _, s := range value.Shards {
+		if slotOccupied(s) && s.Flags&shardFlagLocal != 0 {
+			status.Local++
+		}
+	}
+	if status.Local == 0 || g.local == nil {
+		return status, nil
+	}
+	view, ok, err := g.local.Load(groupID)
+	if err != nil {
+		return GroupStatus{}, fmt.Errorf("egressroutemap: read local view of shard group %d: %w", groupID, err)
+	}
+	if viewClass, known := decodeClass(view); ok && known && viewClass == class &&
+		view.Flags&groupFlagEnabled != 0 {
+		status.LocalActive = int(view.Active)
+	}
+	return status, nil
 }
 
 // FindClass returns the group whose published class is class: the open one

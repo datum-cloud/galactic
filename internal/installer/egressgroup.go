@@ -755,8 +755,8 @@ func (g *egressGroup) logApplied(class egressroutemap.TranslationClass, result e
 	}
 	for _, s := range result.Shards {
 		if s.Local {
-			slog.Info("Egress shard runs on this node; it takes no tenant from here",
-				"class", class.String(), "sid", s.SID, "slot", s.Slot)
+			slog.Info("Egress shard runs on this node; it takes tenants from here only through a VPC's local pair",
+				"class", class.String(), "sid", s.SID, "slot", s.Slot, "onlyCandidate", len(result.Shards) == 1)
 		} else if s.Held {
 			slog.Info("NAT64 standby egress shard held out while a sibling serves this class",
 				"class", class.String(), "sid", s.SID, "slot", s.Slot)

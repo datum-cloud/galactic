@@ -238,3 +238,50 @@ func TestLocalDatapath_NoLocalViewUsesTheBaseView(t *testing.T) {
 		}
 	}
 }
+
+// TestLocalDatapath_SoleLocalShard is a single-node site: the group's only
+// candidate is this node's own shard. Without a row the VPC reads the base
+// view, which has no active member, and every tenant is dropped as
+// group_empty. With the row every tenant is handed on to the local shard
+// unencapsulated, and draining the shard drops new tenants again while its
+// pins hold.
+func TestLocalDatapath_SoleLocalShard(t *testing.T) {
+	local := shardSID(0x10)
+	reachable(t)
+	dp := loadDatapath(t)
+	dp.withLocalView()
+	only := []ShardCandidate{{SID: local.AsSlice(), Local: true}}
+	if r := dp.apply(t, GroupPolicy{PinIdle: time.Hour}, only); !r.LocalView {
+		t.Fatalf("Apply = %+v, want a local view published", r)
+	}
+
+	for i := range 50 {
+		if ret, _, cb := dp.run(t, udp6(tenant(i), internet, 1, 53)); ret != tcActShot || cb[0] == cbLocalShard {
+			t.Fatalf("tenant %d without a row: verdict %#x cb %v; want dropped", i, ret, cb)
+		}
+	}
+	if got := stat(t, dp.objs.EgressShardStats, prog.EgressShardStatGroupEmpty); got != 50 {
+		t.Errorf("egress_shard_stats[group_empty] = %d, want 50", got)
+	}
+
+	dp.putLocalRow(t, dpTableID, local)
+	for i := range 50 {
+		pkt := udp6(tenant(i), internet, 2, 53)
+		ret, out, cb := dp.run(t, pkt)
+		if ret != tcActUnspec || cb[0] != cbLocalShard || cb[1] != dpTableID || !bytes.Equal(out[:len(pkt)], pkt) {
+			t.Fatalf("tenant %d with a row: verdict %#x cb %v; want handed on unchanged with the marker", i, ret, cb)
+		}
+	}
+	if got := stat(t, dp.objs.EgressShardStats, prog.EgressShardStatLocal); got != 50 {
+		t.Errorf("egress_shard_stats[local] = %d, want 50", got)
+	}
+
+	only[0].Draining = true
+	dp.apply(t, GroupPolicy{PinIdle: time.Hour}, only)
+	if ret, _, cb := dp.run(t, udp6(tenant(0), internet, 3, 53)); ret != tcActUnspec || cb[0] != cbLocalShard {
+		t.Errorf("pinned tenant on the draining shard: verdict %#x cb %v; want still handed on", ret, cb)
+	}
+	if ret, _, _ := dp.run(t, udp6(tenant(100), internet, 3, 53)); ret != tcActShot {
+		t.Errorf("new tenant on the draining sole shard: verdict %#x; want dropped", ret)
+	}
+}
