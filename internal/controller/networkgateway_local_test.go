@@ -56,8 +56,14 @@ func TestSyncLocalBackendsAcrossTwoWorkers(t *testing.T) {
 	onB := gateway.PlacedBackend{Node: testNodeGWB, AttachmentUID: "att-b", VPC: "v", Slot: 2,
 		USID: netip.MustParseAddr("2001:db8:b::2")}
 	desired := gateway.EngineState{Rules: map[string]gateway.DesiredRule{
-		"ns/v6": {VIPAddresses: []netip.Addr{netip.MustParseAddr(testVIP)}, PlacedBackends: []gateway.PlacedBackend{onA, onB}},
-		"ns/v4": {VIPAddresses: []netip.Addr{netip.MustParseAddr(testVIP4)}, PlacedBackends: []gateway.PlacedBackend{onB, onA}},
+		"ns/v6": {
+			VIPAddresses:   []netip.Addr{netip.MustParseAddr(testVIP)},
+			PlacedBackends: []gateway.PlacedBackend{onA, onB},
+		},
+		"ns/v4": {
+			VIPAddresses:   []netip.Addr{netip.MustParseAddr(testVIP4)},
+			PlacedBackends: []gateway.PlacedBackend{onB, onA},
+		},
 	}}
 	for _, tc := range []struct {
 		gateway string
