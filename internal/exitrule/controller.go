@@ -988,6 +988,12 @@ func (c *Controller) adopt(rules []*bgpv1alpha1.EgressExitRule) error {
 				c.drains = append(c.drains, drainDeadline{at: now.Add(left)})
 				continue
 			}
+			if d, known := details[id]; known && len(d.Blocks) > 0 && !slices.Contains(d.Live, p) &&
+				!slices.Contains(d.Suspended, p) {
+				// Draining and past its deadline: the table no longer claims it
+				// for the rule and reaps it.
+				continue
+			}
 			st.prefixes[p] = struct{}{}
 			// The entries held are reported with the status, so the shard stays a
 			// holder of the rule while a refused write leaves them as they are.
@@ -1004,17 +1010,25 @@ func (c *Controller) adopt(rules []*bgpv1alpha1.EgressExitRule) error {
 		d := details[id]
 		if len(d.Blocks) > 0 {
 			st.blocks, st.bases = d.Blocks, d.Bases
-			st.allow = slices.Clone(d.Live)
+			allow := setOf(d.Live)
 			v4, v6 := allowList(owner)
 			spec := setOf(append(v4, v6...))
 			for _, p := range d.Suspended {
 				if _, ok := spec[p]; ok {
-					st.allow = append(st.allow, p)
+					allow[p] = struct{}{}
 				}
 			}
-			slices.SortFunc(st.allow, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
-			if len(d.Suspended) > 0 {
-				st.cut = setOf(d.Suspended)
+			st.allow = sortedKeys(allow)
+			// A suspension whose live prefix is draining is not part of what a
+			// partial write may hold.
+			cut := map[netip.Prefix]struct{}{}
+			for _, p := range d.Suspended {
+				if inside(p, allow) {
+					cut[p] = struct{}{}
+				}
+			}
+			if len(cut) > 0 {
+				st.cut, st.suspended = cut, int32(len(cut))
 			}
 		}
 		c.states[keyOf(owner)] = st

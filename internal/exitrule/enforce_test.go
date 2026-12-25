@@ -466,3 +466,23 @@ func TestOverLimitRuleAfterARestartStillTakesASuspension(t *testing.T) {
 		t.Errorf("entry = %+v", ent)
 	}
 }
+
+// A spec that suspends more than the table takes is refused as a whole, but the
+// suspensions the table does take are still written: the limit's worth, not none.
+func TestOverLimitSuspensionsWriteUpToTheTableLimit(t *testing.T) {
+	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0, withV4(allowAtTheLimit()...)))...)
+	e.sync()
+	cut := make([]string, 0, natmap.ExitMaxSuspended+1)
+	for a, i := netip.MustParseAddr("100.64.0.0"), 0; i <= natmap.ExitMaxSuspended; a, i = a.Next(), i+1 {
+		cut = append(cut, netip.PrefixFrom(a, 32).String())
+	}
+	e.suspend("r1", 2, cut...)
+	e.sync()
+	if n := len(e.table.suspended()); n != natmap.ExitMaxSuspended {
+		t.Errorf("%d suspended in the table, want %d", n, natmap.ExitMaxSuspended)
+	}
+	ent, _ := e.shardEntry("r1")
+	if ent.Applied || ent.Reason != ReasonTooManyEntries || !strings.Contains(ent.Message, "33 suspended prefixes exceed") {
+		t.Errorf("entry = %+v", ent)
+	}
+}

@@ -99,27 +99,57 @@ func inside(p netip.Prefix, prefixes map[netip.Prefix]struct{}) bool {
 	return false
 }
 
+// capCut returns the suspensions to write: the ones already held first, then the
+// spec's, each inside the allow-list, and at most the table's limit, since the
+// table refuses a write with more.
+func capCut(allow map[netip.Prefix]struct{}, held map[netip.Prefix]struct{}, suspended []netip.Prefix) []netip.Prefix {
+	out := map[netip.Prefix]struct{}{}
+	for _, list := range [][]netip.Prefix{sortedKeys(held), suspended} {
+		for _, p := range list {
+			if len(out) >= natmap.ExitMaxSuspended {
+				break
+			}
+			if inside(p, allow) {
+				out[p] = struct{}{}
+			}
+		}
+	}
+	return sortedKeys(out)
+}
+
+// samePrefixes reports whether the two sets hold the same prefixes.
+func samePrefixes(a, b map[netip.Prefix]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for p := range a {
+		if _, ok := b[p]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // suspendOnly writes the prefixes the rule's spec suspends, and unsuspends
 // none, to a programmed rule whose full update the table refused. It leaves the
 // allow-list and the blocks as the table holds them, and takes only the
-// suspensions inside that allow-list, which the table would refuse otherwise.
-// It reports whether the table took a write.
+// suspensions inside that allow-list, at most the table's limit, which the
+// table would refuse otherwise. It reports whether the table took a write.
 func (c *Controller) suspendOnly(r *bgpv1alpha1.EgressExitRule, st *ruleState, suspended []netip.Prefix) bool {
 	if !st.programmed || st.blocks == nil {
 		return false
 	}
-	allow := setOf(st.allow)
-	union := setOf(sortedKeys(st.cut))
-	for _, p := range suspended {
-		if inside(p, allow) {
-			union[p] = struct{}{}
-		}
-	}
-	if len(union) == len(st.cut) {
+	cut := capCut(setOf(st.allow), st.cut, suspended)
+	if samePrefixes(setOf(cut), st.cut) {
 		return false
 	}
 	// A refusal leaves the held entries as they are, which is all there is to do.
-	return c.put(r, st, st.blocks, st.allow, sortedKeys(union), st.bases, st.v4, st.v6) == nil
+	if c.put(r, st, st.blocks, st.allow, cut, st.bases, st.v4, st.v6) != nil {
+		return false
+	}
+	// The held entries are no longer what the spec's fingerprint names.
+	st.fp = ""
+	return true
 }
 
 // holdUpdate applies the part of a rule's spec change that tightens its held
@@ -149,15 +179,8 @@ func (c *Controller) holdUpdate(r *bgpv1alpha1.EgressExitRule, st *ruleState) bo
 	}
 	// A suspension outside the entries kept would make the table refuse the
 	// whole write, the suspensions inside them with it.
-	keepSet := setOf(keep)
-	cutSet := setOf(nil)
-	for _, p := range append(slices.Clone(suspended), sortedKeys(st.cut)...) {
-		if inside(p, keepSet) {
-			cutSet[p] = struct{}{}
-		}
-	}
-	cut := sortedKeys(cutSet)
-	if len(keep) == len(st.allow) && len(cut) == len(st.cut) {
+	cut := capCut(setOf(keep), st.cut, suspended)
+	if len(keep) == len(st.allow) && samePrefixes(setOf(cut), st.cut) {
 		return false
 	}
 	// The bases held stay with the held allow-list, and go with its last IPv6
