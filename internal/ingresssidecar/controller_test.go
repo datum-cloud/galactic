@@ -7,6 +7,7 @@ package ingresssidecar
 import (
 	"context"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"go.datum.net/galactic/internal/crdnames"
@@ -186,6 +188,80 @@ func TestRunStartupPrunesAfterInventory(t *testing.T) {
 	if _, ok := backend.pruned[0][9]; !ok {
 		t.Errorf("keep = %v, want it to hold the inventoried VRF's table 9", backend.pruned[0])
 	}
+}
+
+// TestRunStartupMakesTheStoreReady verifies RunStartup marks the Store seeded,
+// so Ready reaches nil with nothing to apply, and stays an error while a
+// seeded slice cannot apply, as when the sidecar starts before the datapath is
+// loaded.
+func TestRunStartupMakesTheStoreReady(t *testing.T) {
+	slice := readySlice("vpc1-att1", "fd00:99::1", "fd00::1")
+	c := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithObjects(slice).Build()
+
+	backend := newFakeBackend()
+	backend.nodeSourceWant = readyTestNodeSource
+	backend.failEnsureVRF = errTest
+	store := NewStore(backend, time.Hour, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RunStartup(ctx, c, store, 5*time.Millisecond, nil)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	waitFor(t, "slice pending after the seed", func() bool {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		return store.seeded && store.pendingClaims == 1
+	})
+	if err := store.Ready(); err == nil {
+		t.Fatal("Ready = nil with a seeded slice pending, want an error")
+	}
+
+	backend.mu.Lock()
+	backend.failEnsureVRF = nil
+	backend.mu.Unlock()
+	waitFor(t, "ready once the slice applies", func() bool { return store.Ready() == nil })
+}
+
+// TestRunStartupNotReadyWhileTheListFails verifies the Store is not marked
+// seeded while the EndpointSlice list keeps failing, as when the sidecar starts
+// during a Kubernetes API outage, and is ready once the list succeeds.
+func TestRunStartupNotReadyWhileTheListFails(t *testing.T) {
+	var failing atomic.Bool
+	failing.Store(true)
+	c := fake.NewClientBuilder().WithScheme(newTestScheme(t)).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if failing.Load() {
+				return errTest
+			}
+			return cl.List(ctx, list, opts...)
+		},
+	}).Build()
+	store := NewStore(newFakeBackend(), time.Hour, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RunStartup(ctx, c, store, 5*time.Millisecond, nil)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	time.Sleep(300 * time.Millisecond) // long enough for a failed attempt
+	if err := store.Ready(); err == nil {
+		t.Fatal("Ready = nil while the EndpointSlice list fails, want an error")
+	}
+	failing.Store(false)
+	waitFor(t, "ready once the list succeeds", func() bool { return store.Ready() == nil })
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {

@@ -549,36 +549,43 @@ func TestSidecarStopsWithoutAPI(t *testing.T) {
 
 func TestSidecarReadyWithoutAPI(t *testing.T) {
 	t.Parallel()
-	w := newTestWorker(t)
-	token := filepath.Join(t.TempDir(), "token")
-	if err := os.WriteFile(token, []byte(thisPod), 0o600); err != nil {
-		t.Fatal(err)
+	// With in-pod encapsulation the datapath check must not hold the pod either:
+	// no list means no seed.
+	for _, mode := range []string{"false", "true"} {
+		t.Run("InPodEncapsulation="+mode, func(t *testing.T) {
+			t.Parallel()
+			w := newTestWorker(t)
+			token := filepath.Join(t.TempDir(), "token")
+			if err := os.WriteFile(token, []byte(thisPod), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			api := newAPIStub(t)
+			p := startSidecar(t, api, defaultSyncLimit, "--ready-without-api", "--in-pod-encapsulation="+mode,
+				"--worker-socket="+w.sock, "--worker-token-file="+token, "--sweep-interval=1s")
+			p.waitFor(t, "the outage to be noticed", func() bool {
+				return strings.Contains(p.out.String(), "cannot read the Kubernetes API")
+			})
+			// Without Worker, the missing API is not all that is wrong.
+			notReady := p.hasStatus(t, "/readyz", http.StatusInternalServerError)
+			for range 30 {
+				if !notReady() {
+					t.Fatal("ready without Worker")
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			w.start()
+			ready := p.hasStatus(t, "/readyz", http.StatusOK)
+			p.waitFor(t, "readiness", ready)
+			// It stays ready when the API comes back and the first lists load.
+			api.start(t)
+			p.waitFor(t, "the lists", func() bool {
+				if !ready() {
+					t.Fatal("not ready once the API came back")
+				}
+				return p.hasMetric(t, "api_synced 1")()
+			})
+		})
 	}
-	api := newAPIStub(t)
-	p := startSidecar(t, api, defaultSyncLimit, "--ready-without-api", "--worker-socket="+w.sock,
-		"--worker-token-file="+token, "--sweep-interval=1s")
-	p.waitFor(t, "the outage to be noticed", func() bool {
-		return strings.Contains(p.out.String(), "cannot read the Kubernetes API")
-	})
-	// Without Worker, the missing API is not all that is wrong.
-	notReady := p.hasStatus(t, "/readyz", http.StatusInternalServerError)
-	for range 30 {
-		if !notReady() {
-			t.Fatal("ready without Worker")
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	w.start()
-	ready := p.hasStatus(t, "/readyz", http.StatusOK)
-	p.waitFor(t, "readiness", ready)
-	// It stays ready when the API comes back and the first lists load.
-	api.start(t)
-	p.waitFor(t, "the lists", func() bool {
-		if !ready() {
-			t.Fatal("not ready once the API came back")
-		}
-		return p.hasMetric(t, "api_synced 1")()
-	})
 }
 
 // TestStaticRESTMapper checks the built-in mapping of Galactic's kinds against

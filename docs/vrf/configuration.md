@@ -18,20 +18,20 @@ the attachment selector. See its
 [README](../../config/galactic-vrf/README.md).
 
 | Flag                      | Environment                                | Default                                  | Meaning                                                                                                                                                               |
-| ------------------------- | ------------------------------------------ | ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--node-name`             | `GALACTIC_VRF_NODE_NAME`, then `NODE_NAME` | none                                     | Required. The node the pod runs on. The sidecar picks the proxy attachment whose `status.node` is this node, and resolves the node's BGPRouter.                       |
-| `--pod-namespace`         | `GALACTIC_VRF_POD_NAMESPACE`               | none                                     | Required. The proxy pod's namespace, which holds its VPCAttachments.                                                                                                  |
-| `--attachment-selector`   | `GALACTIC_VRF_ATTACHMENT_SELECTOR`         | none                                     | Required, and not empty. A label selector for the proxy's own VPCAttachments in the pod's namespace.                                                                  |
-| `--namespace`             | `GALACTIC_VRF_NAMESPACE`                   | `galactic-system`                        | Namespace of the node's BGPRouter.                                                                                                                                    |
-| `--worker-socket`         | `GALACTIC_VRF_WORKER_SOCKET`               | `/run/galactic-worker/worker.sock`       | The Worker's unix socket.                                                                                                                                             |
-| `--worker-token-file`     | `GALACTIC_VRF_WORKER_TOKEN_FILE`           | `/var/run/secrets/galactic-worker/token` | The projected ServiceAccount token, audience `galactic-worker`.                                                                                                       |
-| `--metrics-port`          | `GALACTIC_VRF_METRICS_PORT`                | `9182`                                   | Metrics listener port, 1–65535.                                                                                                                                       |
-| `--health-port`           | `GALACTIC_VRF_HEALTH_PORT`                 | `9183`                                   | Port for `/healthz` and `/readyz`. The sidecar turns ready once each VPC's claim is configured or refused, and stays ready. See [below](#readiness).                         |
-| `--teardown-grace-period` | `GALACTIC_VRF_TEARDOWN_GRACE_PERIOD`       | `30s`                                    | Grace before removing undesired routes and VRFs; must be positive.                                                                                                    |
-| `--sweep-interval`        | `GALACTIC_VRF_SWEEP_INTERVAL`              | `5s`                                     | Interval for checking pending teardowns and for syncing claims; positive and no greater than the grace period. The claim sync also runs on each Worker status change. |
-| `--api-socket`            | `GALACTIC_VRF_API_SOCKET`                  | empty                                    | Absolute path of a unix socket to dial the Kubernetes API through. Empty uses the in-cluster address. See [below](#api-through-a-local-socket).                       |
-| `--ready-without-api`     | `GALACTIC_VRF_READY_WITHOUT_API`           | `false`                                  | Report ready when started while the API is unreachable. See [below](#when-the-kubernetes-api-is-unreachable).                                                         |
-| `--in-pod-encapsulation`  | `GALACTIC_VRF_IN_POD_ENCAPSULATION`        | `false`                                  | Encapsulate traffic to backends on other nodes inside the pod. See [in-pod encapsulation](#in-pod-encapsulation).                                                     |
+| ------------------------- | ------------------------------------------ | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--node-name`             | `GALACTIC_VRF_NODE_NAME`, then `NODE_NAME` | none                                     | Required. The node the pod runs on. The sidecar picks the proxy attachment whose `status.node` is this node, and resolves the node's BGPRouter.                                                             |
+| `--pod-namespace`         | `GALACTIC_VRF_POD_NAMESPACE`               | none                                     | Required. The proxy pod's namespace, which holds its VPCAttachments.                                                                                                                                        |
+| `--attachment-selector`   | `GALACTIC_VRF_ATTACHMENT_SELECTOR`         | none                                     | Required, and not empty. A label selector for the proxy's own VPCAttachments in the pod's namespace.                                                                                                        |
+| `--namespace`             | `GALACTIC_VRF_NAMESPACE`                   | `galactic-system`                        | Namespace of the node's BGPRouter.                                                                                                                                                                          |
+| `--worker-socket`         | `GALACTIC_VRF_WORKER_SOCKET`               | `/run/galactic-worker/worker.sock`       | The Worker's unix socket.                                                                                                                                                                                   |
+| `--worker-token-file`     | `GALACTIC_VRF_WORKER_TOKEN_FILE`           | `/var/run/secrets/galactic-worker/token` | The projected ServiceAccount token, audience `galactic-worker`.                                                                                                                                             |
+| `--metrics-port`          | `GALACTIC_VRF_METRICS_PORT`                | `9182`                                   | Metrics listener port, 1–65535.                                                                                                                                                                             |
+| `--health-port`           | `GALACTIC_VRF_HEALTH_PORT`                 | `9183`                                   | Port for `/healthz` and `/readyz`. The sidecar turns ready once each VPC's claim is configured or refused and, with in-pod encapsulation, its routes are applied, and stays ready. See [below](#readiness). |
+| `--teardown-grace-period` | `GALACTIC_VRF_TEARDOWN_GRACE_PERIOD`       | `30s`                                    | Grace before removing undesired routes and VRFs; must be positive.                                                                                                                                          |
+| `--sweep-interval`        | `GALACTIC_VRF_SWEEP_INTERVAL`              | `5s`                                     | Interval for checking pending teardowns and for syncing claims; positive and no greater than the grace period. The claim sync also runs on each Worker status change.                                       |
+| `--api-socket`            | `GALACTIC_VRF_API_SOCKET`                  | empty                                    | Absolute path of a unix socket to dial the Kubernetes API through. Empty uses the in-cluster address. See [below](#api-through-a-local-socket).                                                             |
+| `--ready-without-api`     | `GALACTIC_VRF_READY_WITHOUT_API`           | `false`                                  | Report ready when started while the API is unreachable. See [below](#when-the-kubernetes-api-is-unreachable).                                                                                               |
+| `--in-pod-encapsulation`  | `GALACTIC_VRF_IN_POD_ENCAPSULATION`        | `false`                                  | Encapsulate traffic to backends on other nodes inside the pod. See [in-pod encapsulation](#in-pod-encapsulation).                                                                                           |
 
 ### Readiness
 
@@ -47,6 +47,19 @@ every VPC. So it reports on the node and the proxy, not on a single VPC:
   the proxy's previous pod still holds a claim. A Worker that refuses every
   claim with `Resyncing` holds the pod for 5 minutes at most. A proxy that
   serves no VPC needs only the Worker session.
+- With in-pod encapsulation, a new pod is also not ready, under the `datapath`
+  check, until the startup seed has finished, every route it wants is applied,
+  and this node's SRv6 source address is registered. After a node reboot the
+  sidecar can start before the eBPF maps exist, and the check holds the pod
+  until they do. `/readyz` names the missing step. The hold ends after 5
+  minutes, so one route that cannot apply does not keep the node's proxy out
+  of service for every VPC. The sidecar then logs what was missing, and the
+  pending-route and node source metrics keep reporting it. With
+  `--ready-without-api`, the check passes while the sidecar has had no
+  Kubernetes API since it started, and `worker-claims` alone decides. Without
+  it, a sidecar that restarts during an outage and has a record of
+  [claims in place](#when-the-kubernetes-api-is-unreachable) waits for the
+  hold limit before it is ready.
 - Once ready, the pod stays ready until its container restarts. A Worker outage
   or a refused claim does not change what is programmed: the backends of the
   claim's last accepted generation keep serving.
