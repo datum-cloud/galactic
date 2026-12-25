@@ -1404,7 +1404,7 @@ func (t *ExitTables) HeldRules() (map[uint32]HeldRule, error) {
 			}
 			return nil, fmt.Errorf("natmap: nat_exit_bases: read %d: %w", id, err)
 		}
-		for i := 0; i < int(min(v.Count, natprog.ExitMaxBases)); i++ {
+		for i := range int(min(v.Count, natprog.ExitMaxBases)) {
 			var a [16]byte
 			copy(a[:12], v.Base[i][:])
 			h.Bases = append(h.Bases, netip.PrefixFrom(netip.AddrFrom16(a), 96))

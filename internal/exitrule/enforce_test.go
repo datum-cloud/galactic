@@ -350,9 +350,9 @@ const (
 	addedHost = "100.64.64.5/32"
 )
 
-func (e *env) suspend(name string, generation int64, cut ...string) {
+func (e *env) suspend(generation int64, cut ...string) {
 	e.t.Helper()
-	r := e.rule(name)
+	r := e.rule("r1")
 	r.Spec.SuspendedPrefixes = nil
 	for _, c := range cut {
 		r.Spec.SuspendedPrefixes = append(r.Spec.SuspendedPrefixes, bgpv1alpha1.EgressExitSuspendedCIDR(c))
@@ -379,7 +379,7 @@ func TestOverLimitUpdateSuspendsTheHeldAddressNotOneInsideTheNewPrefix(t *testin
 	if err := e.c.Update(context.Background(), r); err != nil {
 		t.Fatal(err)
 	}
-	e.suspend("r1", 2, addedHost, heldHost)
+	e.suspend(2, addedHost, heldHost)
 	e.sync()
 	if got := e.table.suspended(); !got[heldHost] || got[addedHost] || len(got) != 1 {
 		t.Fatalf("suspended = %v, want only the held address %s", got, heldHost)
@@ -409,7 +409,7 @@ func TestOverLimitUpdateDoesNotClaimASuspensionItCouldNotWrite(t *testing.T) {
 	if err := e.c.Update(context.Background(), r); err != nil {
 		t.Fatal(err)
 	}
-	e.suspend("r1", 2, addedHost)
+	e.suspend(2, addedHost)
 	e.sync()
 	if got := e.table.suspended(); len(got) != 0 {
 		t.Errorf("suspended = %v, want none", got)
@@ -429,7 +429,7 @@ func TestSuspensionsDoNotUseUpTheAllowListLimit(t *testing.T) {
 	e.sync()
 	// Hosts inside the /24 are entries of their own, which would be past the
 	// limit if they were counted with the allow-list.
-	e.suspend("r1", 2, addedHost, "100.64.64.6/32", "100.64.64.7/32")
+	e.suspend(2, addedHost, "100.64.64.6/32", "100.64.64.7/32")
 	e.sync()
 	ent, _ := e.shardEntry("r1")
 	if !ent.Applied || ent.Reason != ReasonApplied || ent.SuspendedEntries != 3 {
@@ -451,7 +451,7 @@ func TestOverLimitRuleAfterARestartStillTakesASuspension(t *testing.T) {
 	if err := e.c.Update(context.Background(), r); err != nil {
 		t.Fatal(err)
 	}
-	e.suspend("r1", 2, heldHost)
+	e.suspend(2, heldHost)
 
 	e.ctl = New(Options{Client: e.c, Table: e.table, Shards: e.src, Recorder: e.rec,
 		Drain: 5 * time.Minute, Grace: 2 * time.Minute, Now: e.clock.Now})
@@ -476,13 +476,14 @@ func TestOverLimitSuspensionsWriteUpToTheTableLimit(t *testing.T) {
 	for a, i := netip.MustParseAddr("100.64.0.0"), 0; i <= natmap.ExitMaxSuspended; a, i = a.Next(), i+1 {
 		cut = append(cut, netip.PrefixFrom(a, 32).String())
 	}
-	e.suspend("r1", 2, cut...)
+	e.suspend(2, cut...)
 	e.sync()
 	if n := len(e.table.suspended()); n != natmap.ExitMaxSuspended {
 		t.Errorf("%d suspended in the table, want %d", n, natmap.ExitMaxSuspended)
 	}
 	ent, _ := e.shardEntry("r1")
-	if ent.Applied || ent.Reason != ReasonTooManyEntries || !strings.Contains(ent.Message, "33 suspended prefixes exceed") {
+	if ent.Applied || ent.Reason != ReasonTooManyEntries ||
+		!strings.Contains(ent.Message, "33 suspended prefixes exceed") {
 		t.Errorf("entry = %+v", ent)
 	}
 }
