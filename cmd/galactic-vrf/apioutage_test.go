@@ -560,8 +560,8 @@ func TestSidecarReadyWithoutAPI(t *testing.T) {
 				t.Fatal(err)
 			}
 			api := newAPIStub(t)
-			p := startSidecar(t, api, defaultSyncLimit, "--ready-without-api", "--in-pod-encapsulation="+mode, "--worker-socket="+w.sock,
-				"--worker-token-file="+token, "--sweep-interval=1s")
+			p := startSidecar(t, api, defaultSyncLimit, "--ready-without-api", "--in-pod-encapsulation="+mode,
+				"--worker-socket="+w.sock, "--worker-token-file="+token, "--sweep-interval=1s")
 			p.waitFor(t, "the outage to be noticed", func() bool {
 				return strings.Contains(p.out.String(), "cannot read the Kubernetes API")
 			})
