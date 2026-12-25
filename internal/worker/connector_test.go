@@ -279,3 +279,22 @@ func TestConnectorClaimWithoutPodAccess(t *testing.T) {
 		t.Fatalf("pod-bound Programmed = %v, want False/RoutedLinkUnavailable", c)
 	}
 }
+
+// TestConnectorClaimDatapathNotLoaded keeps an edge link unprogrammed while
+// the Local datapath is not loaded: only the pod-access shortfall is exempt.
+func TestConnectorClaimDatapathNotLoaded(t *testing.T) {
+	e := connectorEnv(t)
+	e.modules = func(h *fake.Host) []module.Module {
+		e.local = fake.New("local", workerv1alpha1.Mode_MODE_LOCAL, h)
+		e.local.SetCapability(module.Capability{Name: workerv1alpha1.CapabilityLocalRoutedLink,
+			Reason: workerv1alpha1.ReasonDatapathNotLoaded, Message: "datapath not loaded"})
+		return []module.Module{e.local, fake.New("fabric", workerv1alpha1.Mode_MODE_FABRIC, h)}
+	}
+	e.start()
+	e.mustOK(e.request(edgeSA, key(vpcA, edgeAtt), 1, edgeSpec(edgeLink)))
+	st := e.waitObserved(mkey(vpcA, edgeAtt))
+	if c := condOf(st, workerv1alpha1.ConditionProgrammed); c.GetStatus() != condFalse ||
+		c.GetReason() != workerv1alpha1.ReasonDatapathNotLoaded {
+		t.Fatalf("Programmed = %v, want False/DatapathNotLoaded", c)
+	}
+}
