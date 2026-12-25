@@ -70,6 +70,9 @@ type Table interface {
 	Reap() (int, error)
 	ReapSessions() (int, error)
 	Held() (map[uint32][]netip.Prefix, error)
+	// HeldRules returns the blocks, suspensions and bases each rule holds, so a
+	// rule adopted after a restart can be written in part.
+	HeldRules() (map[uint32]natmap.HeldRule, error)
 	// Draining returns the time each draining prefix has left to claim replies.
 	Draining() (map[netip.Prefix]time.Duration, error)
 }
@@ -456,24 +459,31 @@ func (c *Controller) apply(r *bgpv1alpha1.EgressExitRule, st *ruleState, wl work
 	want, suspended, v4n, v6n := desiredPrefixes(r)
 	out = outcome{selected: true, generation: st.generation, v4: st.v4, v6: st.v6, suspended: st.suspended}
 
-	if entries := setOf(append(slices.Clone(want), suspended...)); len(entries) > natmap.ExitMaxPrefixes {
+	// The table limits the allow-list and the suspensions apart, so each is
+	// counted on its own: a suspension does not use up an entry of the allow-list.
+	nSuspended := len(setOf(suspended))
+	if len(want) > natmap.ExitMaxPrefixes || nSuspended > natmap.ExitMaxSuspended {
 		out.reason = ReasonTooManyEntries
-		out.message = fmt.Sprintf("%d exit entries exceed the limit of %d; the update was refused as a whole",
-			len(entries), natmap.ExitMaxPrefixes)
+		if len(want) > natmap.ExitMaxPrefixes {
+			out.message = fmt.Sprintf("%d allowed prefixes exceed the limit of %d; the update was refused as a whole",
+				len(want), natmap.ExitMaxPrefixes)
+		} else {
+			out.message = fmt.Sprintf("%d suspended prefixes exceed the limit of %d; the update was refused as a whole",
+				nSuspended, natmap.ExitMaxSuspended)
+		}
 		// A refused update must not hold back what tightens the rule, so the
-		// removals and suspensions are written to the entries held.
+		// removals and the suspensions inside the entries held are written to them.
 		// A later pass finds nothing left to write, so the note also follows from
 		// the suspensions the table already holds.
 		held := c.holdUpdate(r, st)
 		for _, p := range suspended {
-			if _, ok := st.cut[p]; !ok {
-				break
+			if _, ok := st.cut[p]; ok {
+				held = true
 			}
-			held = true
 		}
 		if held {
 			out.v4, out.v6, out.suspended = st.v4, st.v6, st.suspended
-			out.message += "; the spec's removals and suspensions were applied to the entries held"
+			out.message += "; the spec's removals, and its suspensions inside the entries held, were applied to them"
 		}
 		return out, false
 	}
@@ -504,7 +514,7 @@ func (c *Controller) apply(r *bgpv1alpha1.EgressExitRule, st *ruleState, wl work
 		// with everything else as the table holds it.
 		if c.holdUpdate(r, st) {
 			out.v4, out.v6, out.suspended = st.v4, st.v6, st.suspended
-			out.message += "; the spec's removals and suspensions were applied to the entries held"
+			out.message += "; the spec's removals, and its suspensions inside the entries held, were applied to them"
 		}
 		return out, true
 	}
@@ -932,6 +942,10 @@ func (c *Controller) adopt(rules []*bgpv1alpha1.EgressExitRule) error {
 	if err != nil {
 		return fmt.Errorf("read the draining exit prefixes: %w", err)
 	}
+	details, err := c.opt.Table.HeldRules()
+	if err != nil {
+		return fmt.Errorf("read the held exit rules: %w", err)
+	}
 	now := c.opt.Now()
 	ids := make([]uint32, 0, len(held))
 	for id := range held {
@@ -981,6 +995,26 @@ func (c *Controller) adopt(rules []*bgpv1alpha1.EgressExitRule) error {
 				st.v4++
 			} else {
 				st.v6++
+			}
+		}
+		// The blocks, suspensions and bases the table holds let a refused update
+		// still tighten the rule before its workload is resolved. The suspensions
+		// stand in st.cut but the rule stays unwritten, so the advertisements keep
+		// the spec's suspensions until this process writes it.
+		d := details[id]
+		if len(d.Blocks) > 0 {
+			st.blocks, st.bases = d.Blocks, d.Bases
+			st.allow = slices.Clone(d.Live)
+			v4, v6 := allowList(owner)
+			spec := setOf(append(v4, v6...))
+			for _, p := range d.Suspended {
+				if _, ok := spec[p]; ok {
+					st.allow = append(st.allow, p)
+				}
+			}
+			slices.SortFunc(st.allow, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
+			if len(d.Suspended) > 0 {
+				st.cut = setOf(d.Suspended)
 			}
 		}
 		c.states[keyOf(owner)] = st

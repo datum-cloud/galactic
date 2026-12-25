@@ -86,26 +86,48 @@ func (c *Controller) put(r *bgpv1alpha1.EgressExitRule, st *ruleState, blocks []
 	return nil
 }
 
+// inside reports whether p is one of the prefixes or lies inside one of them,
+// which the table requires of a suspended prefix.
+func inside(p netip.Prefix, prefixes map[netip.Prefix]struct{}) bool {
+	for bits := 1; bits <= p.Bits(); bits++ {
+		if anc, err := p.Addr().Prefix(bits); err == nil {
+			if _, ok := prefixes[anc]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // suspendOnly writes the prefixes the rule's spec suspends, and unsuspends
 // none, to a programmed rule whose full update the table refused. It leaves the
-// allow-list and the blocks as the table holds them.
-func (c *Controller) suspendOnly(r *bgpv1alpha1.EgressExitRule, st *ruleState, suspended []netip.Prefix) {
+// allow-list and the blocks as the table holds them, and takes only the
+// suspensions inside that allow-list, which the table would refuse otherwise.
+// It reports whether the table took a write.
+func (c *Controller) suspendOnly(r *bgpv1alpha1.EgressExitRule, st *ruleState, suspended []netip.Prefix) bool {
 	if !st.programmed || st.blocks == nil {
-		return
+		return false
 	}
-	union := setOf(append(slices.Clone(suspended), sortedKeys(st.cut)...))
+	allow := setOf(st.allow)
+	union := setOf(sortedKeys(st.cut))
+	for _, p := range suspended {
+		if inside(p, allow) {
+			union[p] = struct{}{}
+		}
+	}
 	if len(union) == len(st.cut) {
-		return
+		return false
 	}
 	// A refusal leaves the held entries as they are, which is all there is to do.
-	_ = c.put(r, st, st.blocks, st.allow, sortedKeys(union), st.bases, st.v4, st.v6)
+	return c.put(r, st, st.blocks, st.allow, sortedKeys(union), st.bases, st.v4, st.v6) == nil
 }
 
 // holdUpdate applies the part of a rule's spec change that tightens its held
 // entries while its workload is not resolved: prefixes removed from the
-// allow-list drain, and suspensions are written. New prefixes wait for the
-// workload, since the held block is the previous workload's. It reports
-// whether the held entries changed.
+// allow-list drain, and suspensions inside the entries held are written. New
+// prefixes wait for the workload, since the held block is the previous
+// workload's, and so do suspensions inside them. It reports whether the table
+// took a write.
 func (c *Controller) holdUpdate(r *bgpv1alpha1.EgressExitRule, st *ruleState) bool {
 	if !st.programmed || st.blocks == nil {
 		return false
@@ -125,7 +147,16 @@ func (c *Controller) holdUpdate(r *bgpv1alpha1.EgressExitRule, st *ruleState) bo
 			v6n++
 		}
 	}
-	cut := sortedKeys(setOf(append(slices.Clone(suspended), sortedKeys(st.cut)...)))
+	// A suspension outside the entries kept would make the table refuse the
+	// whole write, the suspensions inside them with it.
+	keepSet := setOf(keep)
+	cutSet := setOf(nil)
+	for _, p := range append(slices.Clone(suspended), sortedKeys(st.cut)...) {
+		if inside(p, keepSet) {
+			cutSet[p] = struct{}{}
+		}
+	}
+	cut := sortedKeys(cutSet)
 	if len(keep) == len(st.allow) && len(cut) == len(st.cut) {
 		return false
 	}
@@ -137,8 +168,7 @@ func (c *Controller) holdUpdate(r *bgpv1alpha1.EgressExitRule, st *ruleState) bo
 	}
 	if err := c.put(r, st, st.blocks, keep, cut, bases, v4n, v6n); err != nil {
 		c.refusal(r, st, classify(err), err.Error())
-		c.suspendOnly(r, st, suspended)
-		return true
+		return c.suspendOnly(r, st, suspended)
 	}
 	// The held entries are no longer what the spec's fingerprint names, so the
 	// next resolved pass writes the rule in full.
