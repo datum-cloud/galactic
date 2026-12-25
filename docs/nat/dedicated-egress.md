@@ -274,12 +274,28 @@ applies: removed prefixes drain and suspensions take effect.
 | `WriteFailed`                 | The table refused the write for another reason.                         |
 | `RebindGrace`                 | The attachment is missing. The shard keeps the entries for two minutes. |
 
-`TooManyEntries` also keeps the entries, but it is a different case: the rule's
-entries exceed the table's limit, so the shard refuses the whole update before
-it writes anything. It does not retry, and removals and suspensions in the
-update are not applied to the entries the shard holds. A suspended address
-keeps sending traffic until the rule is back under the limit (tracked in
-[#1953](https://github.com/datum-cloud/galactic/issues/1953)).
+`TooManyEntries` also keeps the entries, but it is a different case: the rule
+is over a limit of the table, so the shard refuses the update as a whole
+instead of writing it. The table limits the allow-list to 8192 prefixes and
+the suspensions to 32. Each is counted on its own, so suspensions do not use up
+the allow-list. The shard reports `Applied=false` and a message that names the
+limit the rule passed. It does not retry.
+
+The refusal does not hold back what tightens the rule. The shard writes that
+part to the entries it holds:
+
+- Prefixes removed from the allow-list drain.
+- Suspensions of addresses inside the held allow-list take effect, and those
+  addresses stop sending traffic.
+- A suspension inside a prefix the same update adds waits. The prefix is not
+  held, so the address keeps sending traffic until the rule applies in full.
+- When the spec suspends more than 32 addresses, the shard writes 32, the ones
+  it already holds first. The rest wait.
+
+Once a write succeeds, the message adds that the spec's removals, and its
+suspensions inside the entries held, were applied to them. The message does not
+say so when the shard wrote nothing. A rule that is already over the limit when
+a shard restarts still takes new suspensions of the addresses it holds.
 
 Reasons that cut. The shard removes the rule's entries at once, with no drain.
 The tenant loses its address, the workload leaves from the shared address, and
