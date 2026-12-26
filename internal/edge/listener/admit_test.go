@@ -19,6 +19,7 @@ import (
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/crdnames"
 	"go.datum.net/galactic/internal/edge/admission"
+	"go.datum.net/galactic/internal/edge/attachment"
 )
 
 const (
@@ -335,6 +336,43 @@ func TestListenersAdvertisement(t *testing.T) {
 			adv := &bgpv1alpha1.BGPAdvertisement{ObjectMeta: metav1.ObjectMeta{Labels: tt.labels}}
 			if got := listenersAdvertisement(adv, &l); got != tt.want {
 				t.Errorf("listenersAdvertisement = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestKeepsServing(t *testing.T) {
+	const gen = 3
+	accepted := func(status metav1.ConditionStatus, observed int64) []metav1.Condition {
+		return []metav1.Condition{{Type: galacticv1alpha1.EdgeListenerAccepted, Status: status, ObservedGeneration: observed}}
+	}
+	admitted := func(status metav1.ConditionStatus) []metav1.Condition {
+		return []metav1.Condition{{Type: attachment.ConditionServiceAdmitted, Status: status, ObservedGeneration: 1}}
+	}
+	tests := []struct {
+		name     string
+		listener []metav1.Condition
+		service  []metav1.Condition
+		want     bool
+	}{
+		{"accepted at current generation, service admitted earlier", accepted(metav1.ConditionTrue, gen), admitted(metav1.ConditionTrue), true},
+		{"never accepted: Accepted False at current generation", accepted(metav1.ConditionFalse, gen), admitted(metav1.ConditionTrue), false},
+		{"Accepted Unknown at current generation", accepted(metav1.ConditionUnknown, gen), admitted(metav1.ConditionTrue), false},
+		{"accepted at an earlier generation", accepted(metav1.ConditionTrue, gen-1), admitted(metav1.ConditionTrue), false},
+		{"no Accepted condition", nil, admitted(metav1.ConditionTrue), false},
+		{"service never admitted", accepted(metav1.ConditionTrue, gen), nil, false},
+		{"service earlier admission is False", accepted(metav1.ConditionTrue, gen), admitted(metav1.ConditionFalse), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			l := listenerAt("l", 1)
+			l.Generation = gen
+			l.Status.Conditions = tt.listener
+			svc := &galacticv1alpha1.EdgeService{}
+			svc.Generation = 2
+			svc.Status.Conditions = tt.service
+			if got := keepsServing(&l, svc); got != tt.want {
+				t.Errorf("keepsServing = %v, want %v", got, tt.want)
 			}
 		})
 	}
