@@ -79,6 +79,11 @@ type Reconciler struct {
 	// WithdrawDelay is how long a listener's /128s outlive its
 	// NetworkServices (withdrawHold). Zero means DefaultWithdrawDelay.
 	WithdrawDelay time.Duration
+	// AdmissionWait is how long an accepted listener keeps serving while its
+	// EdgeService's Admitted condition is a generation behind, before it
+	// withdraws until the admission catches up. Zero means
+	// DefaultAdmissionWait.
+	AdmissionWait time.Duration
 	// Now is the wall clock. Nil means time.Now.
 	Now func() time.Time
 	// Events records listeners whose NetworkService names, or whose
@@ -94,6 +99,17 @@ const (
 	ReasonServiceNameTaken       = "NetworkServiceNameTaken"
 	ReasonAdvertisementNameTaken = "BGPAdvertisementNameTaken"
 )
+
+// DefaultAdmissionWait is the admission wait when none is configured.
+const DefaultAdmissionWait = 5 * time.Minute
+
+// admissionWait is AdmissionWait, or DefaultAdmissionWait when it is zero.
+func (r *Reconciler) admissionWait() time.Duration {
+	if r.AdmissionWait <= 0 {
+		return DefaultAdmissionWait
+	}
+	return r.AdmissionWait
+}
 
 func (r *Reconciler) now() time.Time {
 	if r.Now != nil {
@@ -273,6 +289,9 @@ func (r *Reconciler) decide(ctx context.Context, l *galacticv1alpha1.EdgeListene
 		if g.awaiting != "" {
 			d.accepted.Reason = galacticv1alpha1.EdgeListenerReasonAwaitingAdmission
 			d.accepted.Message = g.awaiting + "; the listener keeps serving meanwhile"
+			if d.next.IsZero() || g.awaitingUntil.Before(d.next) {
+				d.next = g.awaitingUntil
+			}
 		}
 	}
 	gateways, err := r.gatewayNodes(ctx)
@@ -347,7 +366,16 @@ func (r *Reconciler) setStatus(ctx context.Context, l *galacticv1alpha1.EdgeList
 	before := l.DeepCopy()
 	s := &l.Status
 	s.ObservedGeneration = l.Generation
+	prior := meta.FindStatusCondition(s.Conditions, d.accepted.Type)
+	began := d.accepted.Status == metav1.ConditionTrue &&
+		d.accepted.Reason == galacticv1alpha1.EdgeListenerReasonAwaitingAdmission &&
+		(prior == nil || prior.Reason != d.accepted.Reason)
 	meta.SetStatusCondition(&s.Conditions, d.accepted)
+	if c := meta.FindStatusCondition(s.Conditions, d.accepted.Type); began && c != nil {
+		// Accepted stays True while the wait begins, so the condition's own
+		// transition time would not date it; the admission wait counts from here.
+		c.LastTransitionTime = metav1.NewTime(r.now())
+	}
 	meta.SetStatusCondition(&s.Conditions, d.programmed)
 	s.Backends = nil
 	for i := range d.backends {

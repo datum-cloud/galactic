@@ -158,8 +158,9 @@ const (
 	EdgeListenerReasonCapabilityNotGranted = "CapabilityNotGranted"
 	// EdgeListenerReasonAwaitingAdmission: the service's Admitted condition
 	// does not describe its current generation yet. An accepted listener
-	// keeps serving and Accepted stays True; one never accepted waits with
-	// Accepted False.
+	// keeps serving and Accepted stays True for a bounded wait, after which it
+	// withdraws with Accepted False; one never accepted waits with Accepted
+	// False.
 	EdgeListenerReasonAwaitingAdmission = "AwaitingAdmission"
 	// EdgeListenerReasonAddressOutsidePool: an address is outside the cell's
 	// gateway VIP prefixes.
