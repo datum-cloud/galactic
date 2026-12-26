@@ -57,6 +57,8 @@ type Config struct {
 	MaxSkew time.Duration
 	// LeaseDuration is Reconciler.LeaseDuration.
 	LeaseDuration time.Duration
+	// AdmissionWait is Reconciler.AdmissionWait.
+	AdmissionWait time.Duration
 	// WithdrawDelay is Reconciler.WithdrawDelay.
 	WithdrawDelay time.Duration
 	// Events records why a provider has no ingress gVPC; nil records none.
@@ -117,7 +119,7 @@ func Setup(mgr ctrl.Manager, cfg Config) error {
 		Client: mgr.GetClient(), APIReader: mgr.GetAPIReader(), Namespace: cfg.Namespace,
 		VPCs:        VPCLookup{Reader: mgr.GetAPIReader(), Namespace: cfg.Namespace},
 		VIPPrefixes: cfg.VIPPrefixes, MaxSkew: cfg.MaxSkew, Now: cfg.Now, LeaseDuration: cfg.LeaseDuration,
-		WithdrawDelay: cfg.WithdrawDelay, Events: cfg.Events,
+		AdmissionWait: cfg.AdmissionWait, WithdrawDelay: cfg.WithdrawDelay, Events: cfg.Events,
 	}
 	if err := listeners.setup(mgr); err != nil {
 		return fmt.Errorf("set up EdgeListener reconciler: %w", err)

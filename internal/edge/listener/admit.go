@@ -44,6 +44,9 @@ type grant struct {
 	// its EdgeService's admission being current, or "" when the admission is
 	// current.
 	awaiting string
+	// awaitingUntil is when the wait for the admission ends and the listener
+	// withdraws, or zero when it is not waiting.
+	awaitingUntil time.Time
 }
 
 // admit decides whether l is accepted, in order: its provider may hold a
@@ -94,7 +97,9 @@ func (r *Reconciler) admit(ctx context.Context, l *galacticv1alpha1.EdgeListener
 // Last, it reads svc's Admitted condition: False for its current generation
 // refuses l, while one for an older generation, which the EdgeService
 // reconciler has yet to replace, lets l keep its grant when keepsServing, and
-// otherwise has it wait.
+// otherwise has it wait. A listener keeps it for at most the admission wait,
+// counted from when its Accepted condition began reporting AwaitingAdmission:
+// past that it is refused until the admission catches up.
 func (r *Reconciler) checkGrant(ctx context.Context, l *galacticv1alpha1.EdgeListener,
 	svc *galacticv1alpha1.EdgeService, listeners []galacticv1alpha1.EdgeListener, now time.Time,
 ) (*grant, *refusal, error) {
@@ -149,8 +154,24 @@ func (r *Reconciler) checkGrant(ctx context.Context, l *galacticv1alpha1.EdgeLis
 		if !keepsServing(l, svc) {
 			return nil, refuse(galacticv1alpha1.EdgeListenerReasonAwaitingAdmission, "%s", g.awaiting), nil
 		}
+		g.awaitingUntil = awaitingSince(l, now).Add(r.admissionWait())
+		if !now.Before(g.awaitingUntil) {
+			return nil, refuse(galacticv1alpha1.EdgeListenerReasonAwaitingAdmission,
+				"%s for longer than %s; the listener is withdrawn until the admission catches up",
+				g.awaiting, r.admissionWait()), nil
+		}
 	}
 	return g, nil, nil
+}
+
+// awaitingSince is when l's Accepted condition began reporting
+// AwaitingAdmission, or now when it does not yet.
+func awaitingSince(l *galacticv1alpha1.EdgeListener, now time.Time) time.Time {
+	a := meta.FindStatusCondition(l.Status.Conditions, galacticv1alpha1.EdgeListenerAccepted)
+	if a == nil || a.Reason != galacticv1alpha1.EdgeListenerReasonAwaitingAdmission || a.LastTransitionTime.IsZero() {
+		return now
+	}
+	return a.LastTransitionTime.Time
 }
 
 // contends reports whether listener l may hold its addresses and service
