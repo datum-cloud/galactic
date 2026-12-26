@@ -344,24 +344,27 @@ func TestListenersAdvertisement(t *testing.T) {
 func TestKeepsServing(t *testing.T) {
 	const gen = 3
 	accepted := func(status metav1.ConditionStatus, observed int64) []metav1.Condition {
-		return []metav1.Condition{{Type: galacticv1alpha1.EdgeListenerAccepted, Status: status, ObservedGeneration: observed}}
+		return []metav1.Condition{{
+			Type: galacticv1alpha1.EdgeListenerAccepted, Status: status, ObservedGeneration: observed,
+		}}
 	}
 	admitted := func(status metav1.ConditionStatus) []metav1.Condition {
 		return []metav1.Condition{{Type: attachment.ConditionServiceAdmitted, Status: status, ObservedGeneration: 1}}
 	}
+	yes, no := admitted(metav1.ConditionTrue), admitted(metav1.ConditionFalse)
 	tests := []struct {
 		name     string
 		listener []metav1.Condition
 		service  []metav1.Condition
 		want     bool
 	}{
-		{"accepted at current generation, service admitted earlier", accepted(metav1.ConditionTrue, gen), admitted(metav1.ConditionTrue), true},
-		{"never accepted: Accepted False at current generation", accepted(metav1.ConditionFalse, gen), admitted(metav1.ConditionTrue), false},
-		{"Accepted Unknown at current generation", accepted(metav1.ConditionUnknown, gen), admitted(metav1.ConditionTrue), false},
-		{"accepted at an earlier generation", accepted(metav1.ConditionTrue, gen-1), admitted(metav1.ConditionTrue), false},
-		{"no Accepted condition", nil, admitted(metav1.ConditionTrue), false},
+		{"accepted now, service admitted earlier", accepted(metav1.ConditionTrue, gen), yes, true},
+		{"never accepted: Accepted False now", accepted(metav1.ConditionFalse, gen), yes, false},
+		{"Accepted Unknown now", accepted(metav1.ConditionUnknown, gen), yes, false},
+		{"accepted at an earlier generation", accepted(metav1.ConditionTrue, gen-1), yes, false},
+		{"no Accepted condition", nil, yes, false},
 		{"service never admitted", accepted(metav1.ConditionTrue, gen), nil, false},
-		{"service earlier admission is False", accepted(metav1.ConditionTrue, gen), admitted(metav1.ConditionFalse), false},
+		{"service earlier admission is False", accepted(metav1.ConditionTrue, gen), no, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
