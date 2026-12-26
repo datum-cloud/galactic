@@ -1515,6 +1515,22 @@ spec:
               Another writer has taken {{ $value }} VPC scopes from galactic-edge on {{ $labels.node }}, which no
               longer programs or releases attachments in them. Its scope-ownership health check fails, so the
               kubelet restarts it; this alert means the restart has not resolved it.
+        # Galactic Worker owns a VPC scope this process runs without
+        # --worker-socket to serve: the pod reports NotReady, not restarts.
+        - alert: GalacticEdgeWorkerOwnedScopes
+          expr: galactic_edge_foundation_scopes_worker_owned{job="galactic-edge"} > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "galactic-edge on {{ $labels.node }} runs without --worker-socket beside {{ $value }} Worker-owned scopes"
+            runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticedgeworkerownedscopes"
+            description: >-
+              Galactic Worker owns {{ $value }} VPC scopes on {{ $labels.node }}, but galactic-edge runs without
+              --worker-socket, so attachments in them stay unprogrammed. The pod reports NotReady and is not
+              restarted; compose config/galactic-edge/worker on that node.
         # Releases and gate sweeps that keep failing leave host state behind.
         - alert: GalacticEdgeCleanupFailing
           expr: increase(galactic_edge_foundation_cleanup_failures_total{job="galactic-edge"}[15m]) > 2

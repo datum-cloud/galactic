@@ -857,9 +857,12 @@ func TestWorkerOwnedScopeReleases(t *testing.T) {
 		c.Reason != ReasonOwnershipUnavailable || !strings.Contains(c.Message, "--worker-socket") {
 		t.Fatalf("live attachment in a Worker-owned scope reported %+v", c)
 	}
-	herr := a.Healthy(nil)
+	herr := a.Ready(nil)
 	if herr == nil || !strings.Contains(herr.Error(), "--worker-socket") {
-		t.Fatalf("health with a Worker-owned scope = %v, want an error naming --worker-socket", herr)
+		t.Fatalf("readiness with a Worker-owned scope = %v, want an error naming --worker-socket", herr)
+	}
+	if err := a.Healthy(nil); err != nil {
+		t.Fatalf("liveness with a Worker-owned scope = %v, want healthy so the agent is not restarted", err)
 	}
 }
 
@@ -931,27 +934,30 @@ func TestWorkerOwnedFailedReleaseRetriesOnce(t *testing.T) {
 	}
 }
 
-// TestWorkerOwnedHealthClears clears a Worker-owned scope from the process's
-// health once the scope stops being Worker's, or has no attachment left.
-func TestWorkerOwnedHealthClears(t *testing.T) {
+// TestWorkerOwnedReadinessClears clears a Worker-owned scope from the process's
+// readiness once the scope stops being Worker's, or has no attachment left.
+func TestWorkerOwnedReadinessClears(t *testing.T) {
 	a := &Agent{}
 	a.setWorkerOwned(ownership.VPCScope(vpcA), true)
-	if err := a.Healthy(nil); err == nil || !strings.Contains(err.Error(), "--worker-socket") {
-		t.Fatalf("health with a Worker-owned scope = %v, want an error naming --worker-socket", err)
+	if err := a.Ready(nil); err == nil || !strings.Contains(err.Error(), "--worker-socket") {
+		t.Fatalf("readiness with a Worker-owned scope = %v, want an error naming --worker-socket", err)
 	}
 	a.setWorkerOwned(ownership.VPCScope(vpcA), false)
-	if err := a.Healthy(nil); err != nil {
-		t.Fatalf("health after the scope stopped being Worker's = %v", err)
+	if err := a.Ready(nil); err != nil {
+		t.Fatalf("readiness after the scope stopped being Worker's = %v", err)
 	}
 	a.setWorkerOwned(ownership.VPCScope(vpcA), true)
 	a.keepWorkerScopes(map[string]bool{vpcB: true})
-	if err := a.Healthy(nil); err != nil {
-		t.Fatalf("health after the scope's last attachment went = %v", err)
+	if err := a.Ready(nil); err != nil {
+		t.Fatalf("readiness after the scope's last attachment went = %v", err)
 	}
 	a.setWorkerOwned(ownership.VPCScope(vpcA), true)
+	if err := a.Healthy(nil); err != nil {
+		t.Fatalf("liveness with a Worker-owned scope = %v, want healthy", err)
+	}
 	a.keepWorkerScopes(map[string]bool{vpcA: true})
-	if a.Healthy(nil) == nil {
-		t.Fatal("health cleared while the Worker-owned scope still has an attachment")
+	if a.Ready(nil) == nil {
+		t.Fatal("readiness cleared while the Worker-owned scope still has an attachment")
 	}
 }
 

@@ -3098,6 +3098,31 @@ tests:
                 longer programs or releases attachments in them. Its scope-ownership health check fails, so the
                 kubelet restarts it; this alert means the restart has not resolved it.
 
+  # Worker-owned scopes that persist fire; ones that clear do not.
+  - interval: 30s
+    input_series:
+      - series: 'galactic_edge_foundation_scopes_worker_owned{job="galactic-edge",node="edge-1"}'
+        values: "0x2 1x30"
+      - series: 'galactic_edge_foundation_scopes_worker_owned{job="galactic-edge",node="edge-2"}'
+        values: "0x2 1x4 0x26"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: GalacticEdgeWorkerOwnedScopes
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              job: galactic-edge
+              node: edge-1
+            exp_annotations:
+              summary: "galactic-edge on edge-1 runs without --worker-socket beside 1 Worker-owned scopes"
+              runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#galacticedgeworkerownedscopes"
+              description: >-
+                Galactic Worker owns 1 VPC scopes on edge-1, but galactic-edge runs without
+                --worker-socket, so attachments in them stay unprogrammed. The pod reports NotReady and is not
+                restarted; compose config/galactic-edge/worker on that node.
+
   # Cleanup failing in every window fires; a single failed pass does not.
   - interval: 30s
     input_series:

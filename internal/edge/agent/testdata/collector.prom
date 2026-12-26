@@ -23,3 +23,6 @@ galactic_edge_foundation_node_collect_errors 0
 # HELP galactic_edge_foundation_scopes_lost VPC ownership scopes another writer took from this process, which no longer programs or releases there.
 # TYPE galactic_edge_foundation_scopes_lost gauge
 galactic_edge_foundation_scopes_lost 1
+# HELP galactic_edge_foundation_scopes_worker_owned VPC ownership scopes with attachments that Galactic Worker owns while this process runs without --worker-socket. Non-zero also fails the readiness probe.
+# TYPE galactic_edge_foundation_scopes_worker_owned gauge
+galactic_edge_foundation_scopes_worker_owned 1

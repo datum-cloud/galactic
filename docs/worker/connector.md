@@ -157,9 +157,12 @@ scopes with a local workload. On a node where Worker runs, run galactic-edge
 with `--worker-socket` by composing `config/galactic-edge/worker`
 (`tests/manifests/worker-profiles/edge` renders it). Without the flag, the
 agent cannot program a Worker-owned scope. It still releases a deleted
-attachment's link, pod device and gate rows, and fails its health check with a
-message that names the flag. The check is on `/healthz`, so the kubelet restarts
-the pod until the flag is set. Do not drop the flag from a running node without
+attachment's link, pod device and gate rows. The pod reports NotReady on
+`/readyz` with a message that names the flag, and
+`galactic_edge_foundation_scopes_worker_owned` counts the scopes. `/healthz`
+keeps passing, so the kubelet does not restart the pod and it keeps renewing the
+gates of the scopes it serves. The DaemonSet rollout stops at that node until
+the flag is set. Do not drop the flag from a running node without
 a handback ([Rollback](#rollback)): Worker keeps the claims it holds for the
 agent's links.
 

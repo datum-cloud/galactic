@@ -282,7 +282,7 @@ func (a *Agent) Reconcile(ctx context.Context) error {
 	}
 
 	// A scope with no attachment or link left needs nothing from Worker's
-	// owner, so it no longer fails health.
+	// owner, so it no longer fails readiness.
 	a.keepWorkerScopes(scopes)
 	var outcomes []outcome
 	var errs []error
@@ -394,7 +394,7 @@ func (a *Agent) reconcileScope(vpc string, active, releasing []*galacticv1alpha1
 		}
 		// Galactic Worker took the scope over, which it does for any scope
 		// with a host VRF on its node. The process still releases what is
-		// its own, and health names the flag; a handback lets it take the
+		// its own, and readiness names the flag; a handback lets it take the
 		// scope again.
 		if a.workerOwns(scope) {
 			return a.reconcileWorkerOwned(vpc, active, releasing, pods, fmt.Errorf("commit: %w", err))
@@ -688,13 +688,24 @@ func (a *Agent) isLost(scope string) bool {
 // Healthy fails once another writer has taken a scope from this process,
 // which then neither programs nor releases there: a restart starts a new
 // process that takes the scope over again if its holder was an older
-// galactic-edge, and reports why it cannot otherwise.
+// galactic-edge. It does not fail for a scope Galactic Worker owns, which a
+// restart cannot fix and which would stop this process renewing the gates of
+// the scopes it serves; Ready reports that.
 func (a *Agent) Healthy(*http.Request) error {
 	a.lostMu.Lock()
 	defer a.lostMu.Unlock()
 	if len(a.lost) > 0 {
 		return fmt.Errorf("lost ownership of %d scopes to another writer", len(a.lost))
 	}
+	return nil
+}
+
+// Ready fails while a galactic-worker incarnation owns a scope this process
+// runs without --worker-socket to serve. The process keeps reconciling the
+// scopes it owns; only the readiness report carries the warning.
+func (a *Agent) Ready(*http.Request) error {
+	a.lostMu.Lock()
+	defer a.lostMu.Unlock()
 	if len(a.workerScopes) > 0 {
 		return fmt.Errorf("%d scopes are owned by Galactic Worker: run galactic-edge with --worker-socket",
 			len(a.workerScopes))

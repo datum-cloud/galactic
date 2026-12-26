@@ -25,6 +25,10 @@ var (
 	scopesLostDesc = prometheus.NewDesc("galactic_edge_foundation_scopes_lost",
 		"VPC ownership scopes another writer took from this process, which no longer programs or releases there.",
 		nil, nil)
+	scopesWorkerOwnedDesc = prometheus.NewDesc("galactic_edge_foundation_scopes_worker_owned",
+		"VPC ownership scopes with attachments that Galactic Worker owns while this process runs without "+
+			"--worker-socket. Non-zero also fails the readiness probe.",
+		nil, nil)
 	nodeCollectErrorsDesc = prometheus.NewDesc("galactic_edge_foundation_node_collect_errors",
 		"Reads of the node's forwarding gate or encapsulation limit the last scrape could not make, rather than "+
 			"reporting zero.",
@@ -70,7 +74,7 @@ type Collector struct{ Agent *Agent }
 // Describe implements prometheus.Collector.
 func (c Collector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{edgeLinksDesc, gatesDesc, gateDropsDesc, scopesLostDesc,
-		nodeCollectErrorsDesc, mtuDesc, encapLimitDesc, workerCapabilityDesc, workerClaimsDesc} {
+		scopesWorkerOwnedDesc, nodeCollectErrorsDesc, mtuDesc, encapLimitDesc, workerCapabilityDesc, workerClaimsDesc} {
 		ch <- d
 	}
 }
@@ -80,9 +84,10 @@ func (c Collector) Describe(ch chan<- *prometheus.Desc) {
 func (c Collector) Collect(ch chan<- prometheus.Metric) {
 	a := c.Agent
 	a.lostMu.Lock()
-	lost := len(a.lost)
+	lost, workerOwned := len(a.lost), len(a.workerScopes)
 	a.lostMu.Unlock()
 	ch <- prometheus.MustNewConstMetric(scopesLostDesc, prometheus.GaugeValue, float64(lost))
+	ch <- prometheus.MustNewConstMetric(scopesWorkerOwnedDesc, prometheus.GaugeValue, float64(workerOwned))
 	ch <- prometheus.MustNewConstMetric(mtuDesc, prometheus.GaugeValue, float64(a.MTU))
 	if dp, ok := a.Datapath.(*WorkerDatapath); ok {
 		collectWorker(ch, dp)
