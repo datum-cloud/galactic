@@ -46,7 +46,7 @@ rules:
     verbs: [bind]
   - apiGroups: [admissionregistration.k8s.io]
     resources: [validatingadmissionpolicies, validatingadmissionpolicybindings]
-    resourceNames: [tailnet-control-auth-key-reader]
+    resourceNames: [tailnet-control-auth-key-reader, tailnet-control-rolebindings]
     verbs: [get]
   - apiGroups: [""]
     resources: [secrets]

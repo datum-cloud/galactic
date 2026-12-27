@@ -10,7 +10,7 @@ External mode uses the hosted service's images, `ghcr.io/datum-cloud/tailnet-con
 | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
 | `config/tailnet/external`                    | Namespace `tailnet-external`, ServiceAccount `tailnet-provider`, the `tailnet-provider` StatefulSet (2 replicas, `--mode=external`), its headless Service, the `EdgeProvider` `tailnet-external`, and the provider's report RBAC and admission policy | Nothing                                                           |
 | `config/tailnet/external/approval`           | The `EdgeProviderApproval` of `tailnet-external`                                                                                                                                                                                                      | Nothing. Include it once you decide to approve the provider       |
-| `config/tailnet/components/external-control` | `--external-provider` and `--external-provider-namespace` on `tailnet-control`, the reconciler's RBAC and the policy bounding its RoleBindings, and the widened `tailnet-control-writes` admission policy                                             | `config/tailnet` and `config/tailnet/control` in the same overlay |
+| `config/tailnet/components/external-control` | `--external-provider` and `--external-provider-namespace` on `tailnet-control`, the reconciler's RBAC and the policies bounding its RoleBindings, and the widened `tailnet-control-writes` admission policy                                           | `config/tailnet` and `config/tailnet/control` in the same overlay |
 
 Applying `config/tailnet/external` approves nothing: core refuses the provider's attachments until `config/tailnet/external/approval` is applied. Until then the provider pods can't create their `EdgeInstance`s: they keep running, log that the create is forbidden, retry with backoff and report not ready. They register at their next retry, at most 30 seconds after the approval, and become ready without restarting.
 
@@ -197,7 +197,7 @@ Changing `tags` makes every instance log out and register again with the new tag
 
 Earlier versions of `tailnet-control` watch Secrets in every namespace and exit when they cannot. The grant therefore narrows over two releases:
 
-1. This release adds the per-namespace RoleBindings and their admission policy, and keeps the cluster-wide grant. Either version of `tailnet-control` runs with it, in any order. Check that each namespace holding an `ExternalTailnet` has its RoleBinding:
+1. This release adds the per-namespace RoleBindings and their admission policies, and keeps the cluster-wide grant. Either version of `tailnet-control` runs with it, in any order. Check that each namespace holding an `ExternalTailnet` has its RoleBinding:
 
    ```sh
    kubectl get rolebindings -A --field-selector metadata.name=tailnet-control-auth-key-reader

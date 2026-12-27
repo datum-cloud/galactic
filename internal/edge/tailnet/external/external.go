@@ -47,6 +47,9 @@ const (
 	// KeyReaderName names the ClusterRole that reads auth keys and the
 	// RoleBinding to it in each namespace that holds an ExternalTailnet.
 	KeyReaderName = "tailnet-control-auth-key-reader"
+	// RoleBindingPolicyName names the admission policy that holds
+	// tailnet-control to that RoleBinding, bound to itself alone.
+	RoleBindingPolicyName = "tailnet-control-rolebindings"
 
 	controlNamespace      = "tailnet-system"
 	controlServiceAccount = "tailnet-control"

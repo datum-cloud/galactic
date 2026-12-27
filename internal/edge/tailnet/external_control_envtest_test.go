@@ -476,20 +476,21 @@ func TestControlBindsKeyReaderOnlyUnderItsPolicy(t *testing.T) {
 		ProviderNamespace: externalNS}
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(et)}
 
-	var binding admissionv1.ValidatingAdmissionPolicyBinding
-	allowed(t, "read the policy binding", f.admin.Get(ctx, types.NamespacedName{Name: external.KeyReaderName}, &binding))
-	allowed(t, "delete the policy binding", f.admin.Delete(ctx, &binding))
-	f.eventually("a refusal without the policy binding", func() bool {
-		_, err := r.Reconcile(ctx, req)
-		return errors.Is(err, external.ErrKeyReaderUnbounded)
-	})
-	if f.exists(tenantNS, external.KeyReaderName, &rbacv1.RoleBinding{}) {
-		t.Fatal("bound the reader without its admission policy")
+	for _, name := range []string{external.KeyReaderName, external.RoleBindingPolicyName} {
+		var binding admissionv1.ValidatingAdmissionPolicyBinding
+		allowed(t, "read the policy binding", f.admin.Get(ctx, types.NamespacedName{Name: name}, &binding))
+		allowed(t, "delete the policy binding", f.admin.Delete(ctx, &binding))
+		f.eventually("a refusal without the policy binding "+name, func() bool {
+			_, err := r.Reconcile(ctx, req)
+			return errors.Is(err, external.ErrKeyReaderUnbounded)
+		})
+		if f.exists(tenantNS, external.KeyReaderName, &rbacv1.RoleBinding{}) {
+			t.Fatalf("bound the reader without policy binding %s", name)
+		}
+		binding.ResourceVersion, binding.UID = "", ""
+		f.create(&binding)
 	}
-
-	binding.ResourceVersion, binding.UID = "", ""
-	f.create(&binding)
-	f.eventually("the key copy once the policy is bound", func() bool {
+	f.eventually("the key copy once both policies are bound", func() bool {
 		_, _ = r.Reconcile(ctx, req)
 		return f.exists(externalNS, external.KeyCopyName(et.UID), &corev1.Secret{})
 	})
@@ -509,4 +510,25 @@ func TestControlSweepsUnusedKeyReaders(t *testing.T) {
 	if !f.exists(tenantNS, unrelated.Name, &rbacv1.RoleBinding{}) {
 		t.Error("swept a RoleBinding of another name")
 	}
+}
+
+// TestKeyReaderPolicyLeavesOtherWritersAlone shows that the policy bounding
+// tailnet-control's RoleBindings refuses no one else's, in a namespace with
+// an ExternalTailnet or without.
+func TestKeyReaderPolicyLeavesOtherWritersAlone(t *testing.T) {
+	f := startExternalControlFixture(t)
+	ctx := context.Background()
+
+	refused(t, "tailnet-control binds the reader where no ExternalTailnet is",
+		createAs(f.control, external.DesiredKeyReaderBinding(tenantNS)), "no params found")
+	other := external.DesiredKeyReaderBinding(tenantNS)
+	other.Name, other.RoleRef.Name = "other", "view"
+	allowed(t, "another writer creates a RoleBinding", f.admin.Create(ctx, other))
+	other.Labels = map[string]string{"changed": "true"}
+	allowed(t, "another writer updates a RoleBinding", f.admin.Update(ctx, other))
+
+	renamed := external.DesiredKeyReaderBinding(tenantNS)
+	renamed.Name = "renamed"
+	refused(t, "tailnet-control binds the reader under another name",
+		createAs(f.control, renamed), external.RoleBindingPolicyName)
 }
