@@ -171,6 +171,8 @@ func (r *Reconciler) checkGrant(ctx context.Context, l *galacticv1alpha1.EdgeLis
 // admission deadline for the same wait on svc's admission, so the next pass
 // does not replace it with the plain stale message. It is empty for a listener
 // that has not timed out at its current generation.
+// A later EdgeService generation, or a changed admission wait, names a new
+// wait, so the message then falls back to the plain one.
 func timedOutMessage(l *galacticv1alpha1.EdgeListener, awaiting string) string {
 	a := meta.FindStatusCondition(l.Status.Conditions, galacticv1alpha1.EdgeListenerAccepted)
 	if a == nil || a.Status != metav1.ConditionFalse || a.ObservedGeneration != l.Generation ||
