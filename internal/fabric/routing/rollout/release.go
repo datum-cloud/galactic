@@ -216,7 +216,8 @@ func (r *ReleaseReconciler) tryStart(ctx context.Context,
 	return ctrl.Result{Requeue: true}, nil
 }
 
-// confirmedTarget is target for the start gate. A cancellation is final, so
+// confirmedTarget is target for the start gate and for promotion. A
+// cancellation or failure is final, so
 // a target the cache says cannot be promoted is checked again against the API
 // server: a deployment the operator just moved to the CRD source, or a
 // revision just written, can still look old in the cache when its release
@@ -586,7 +587,7 @@ func (r *ReleaseReconciler) promoteWaiting(ctx context.Context, auth *networkv1a
 		if e.state != targetWaiting || inFlight[e.domain] >= int(e.policy.MaxUnavailable) {
 			continue
 		}
-		dep, rev, err := r.target(ctx, auth, e.target)
+		dep, rev, err := r.confirmedTarget(ctx, auth, e.target)
 		var bad targetError
 		switch {
 		case errors.As(err, &bad):

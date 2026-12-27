@@ -708,15 +708,20 @@ func (s staleDeployments) Get(ctx context.Context, key client.ObjectKey, obj cli
 }
 
 // TestReleaseStartIgnoresStaleCache: a cancellation is final, so a target the
-// cache calls invalid, but the API server does not, starts the release.
+// cache calls invalid, but the API server does not, starts and promotes the
+// release; the start gate and the promotion each read the target.
 func TestReleaseStartIgnoresStaleCache(t *testing.T) {
 	f := newFakeFleet(t, map[string]string{"a1": "a"})
 	f.r.APIReader = f.c
 	f.r.Client = staleDeployments{f.c}
 	f.release("rel", networkv1alpha1.FabricReleaseTypeRelease, 1, "a1")
 	a := f.reconcile("rel")
-	if a.Status.Phase == networkv1alpha1.FabricReleasePhaseCancelled {
-		t.Fatalf("a stale cache cancelled the release: %+v", a.Status.Conditions)
+	if a.Status.Phase == networkv1alpha1.FabricReleasePhaseCancelled ||
+		a.Status.Phase == networkv1alpha1.FabricReleasePhaseFailed {
+		t.Fatalf("phase %s after a stale read: %+v", a.Status.Phase, a.Status.Conditions)
+	}
+	if got := f.deployment("a1").Spec.ActivationEpoch; got != 1 {
+		t.Fatalf("activation epoch %d, want the release promoted to 1", got)
 	}
 }
 
