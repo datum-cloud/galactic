@@ -98,10 +98,12 @@ On deletion, it deletes the service, if the `ExternalTailnet` controls it, the k
 - get, list and watch on `externaltailnetreports`, `externaltailnetpeers`, `edgeattachments` and `vpcattachments`;
 - delete and deletecollection on `externaltailnetpeers`, and update and patch on `externaltailnetpeers/status`, in the provider namespace;
 - get, create, update and delete on Secrets in the provider namespace;
-- create on RoleBindings, and delete on those named `tailnet-control-auth-key-reader`;
+- get, list and watch on Secrets in every namespace, for one release ([upgrade](external-tailnet-operations.md#upgrade-from-the-cluster-wide-secret-grant));
+- create on RoleBindings, and get, list and delete on those named `tailnet-control-auth-key-reader`;
+- get on the admission policy of that name and its binding;
 - bind on the ClusterRole `tailnet-control-auth-key-reader`, which holds get on Secrets.
 
-The reconciler reads source auth keys through a RoleBinding named `tailnet-control-auth-key-reader` in each namespace that holds an `ExternalTailnet`. It creates the RoleBinding when it first needs a key there, and deletes it with the namespace's last `ExternalTailnet`. RBAC cannot limit a RoleBinding by its contents or its namespace, so the `ValidatingAdmissionPolicy` `tailnet-control-auth-key-reader` does: `tailnet-control` may create only that RoleBinding, only for itself, and only in a namespace that holds an `ExternalTailnet`. `tailnet-control` cannot create an `ExternalTailnet`. The grant covers get on any Secret in such a namespace, by name, and no list or watch, because RBAC cannot follow the Secret name in a spec.
+The reconciler reads source auth keys through a RoleBinding named `tailnet-control-auth-key-reader` in each namespace that holds an `ExternalTailnet`. It creates the RoleBinding when it first needs a key there, and deletes it with the namespace's last `ExternalTailnet`. RBAC cannot limit a RoleBinding by its contents or its namespace, so the `ValidatingAdmissionPolicy` `tailnet-control-auth-key-reader` does: `tailnet-control` may create only that RoleBinding, only for itself, and only in a namespace that holds an `ExternalTailnet`. `tailnet-control` cannot create an `ExternalTailnet`. It creates no RoleBinding until it finds the policy and its binding in the cluster. At startup and every ten minutes it deletes a RoleBinding of that name left in a namespace without an `ExternalTailnet`, such as after a finalizer was removed by hand. The RoleBinding covers get on any Secret in such a namespace, by name, and no list or watch, because RBAC cannot follow the Secret name in a spec.
 
 The component also patches the `tailnet-control-writes` admission policy from `config/tailnet`, so it admits `tailnet-control`'s writes of the external provider's `EdgeService`s outside `galactic-system`. A cell without the component keeps the hosted policy, which refuses them.
 

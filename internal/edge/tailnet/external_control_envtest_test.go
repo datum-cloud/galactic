@@ -7,12 +7,15 @@ package tailnet_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	jsonpatch "github.com/evanphx/json-patch/v5"
+	admissionv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -250,6 +253,7 @@ func TestControlRunsExternalReconciler(t *testing.T) {
 // external provider's objects in the gateway namespace.
 func TestControlExternalAccess(t *testing.T) {
 	f := startExternalControlFixture(t)
+	f.dropClusterSecretRule()
 	user, groups := rbaccheck.ServiceAccount(tailnetNS, controlSA)
 	const group = "galactic.datumapis.com"
 	allowedCalls := append(
@@ -275,6 +279,7 @@ func TestControlExternalAccess(t *testing.T) {
 	}
 	denied = append(denied, rbaccheck.Each([]string{rbaccheck.List, rbaccheck.Watch}, "", externalNS, "secrets")...)
 	denied = append(denied, rbaccheck.Each([]string{rbaccheck.Create}, group, "", "externaltailnets")...)
+	denied = append(denied, rbaccheck.Each(rbaccheck.Read, "rbac.authorization.k8s.io", "", "rolebindings")...)
 	denied = append(denied, rbaccheck.Each([]string{rbaccheck.Update, rbaccheck.Patch}, "rbac.authorization.k8s.io",
 		"", "rolebindings")...)
 	denied = append(denied, rbaccheck.Each([]string{rbaccheck.Create, rbaccheck.Update, rbaccheck.Delete}, group,
@@ -293,6 +298,28 @@ func TestControlExternalAccess(t *testing.T) {
 	refused(t, "external provider EdgeListener", createAs(f.control, listener))
 }
 
+func (f *policyFixture) dropClusterSecretRule() {
+	f.t.Helper()
+	ctx := context.Background()
+	var role rbacv1.ClusterRole
+	if err := f.admin.Get(ctx, types.NamespacedName{Name: "tailnet-control-external"}, &role); err != nil {
+		f.t.Fatal(err)
+	}
+	before := len(role.Rules)
+	role.Rules = slices.DeleteFunc(role.Rules, func(r rbacv1.PolicyRule) bool {
+		return slices.Contains(r.Resources, "secrets")
+	})
+	if len(role.Rules) != before-1 {
+		f.t.Fatalf("tailnet-control-external holds %d Secret rules, want 1", before-len(role.Rules))
+	}
+	if err := f.admin.Update(ctx, &role); err != nil {
+		f.t.Fatal(err)
+	}
+	f.eventually("the cluster-wide Secret grant to end", func() bool {
+		return apierrors.IsForbidden(f.control.List(ctx, &corev1.SecretList{}))
+	})
+}
+
 func (f *policyFixture) startExternalReconciler(interval time.Duration) {
 	f.t.Helper()
 	mgr, err := ctrl.NewManager(actingAs(f.cfg, controlSA), ctrl.Options{
@@ -305,7 +332,7 @@ func (f *policyFixture) startExternalReconciler(interval time.Duration) {
 		f.t.Fatal(err)
 	}
 	r := &external.Reconciler{Client: f.control, Reader: mgr.GetClient(), Provider: externalProviderID,
-		ProviderNamespace: externalNS, KeyInterval: interval}
+		ProviderNamespace: externalNS, KeyInterval: interval, SweepInterval: interval}
 	if err := r.SetupWithManager(mgr); err != nil {
 		f.t.Fatal(err)
 	}
@@ -381,6 +408,10 @@ func TestControlReadsAuthKeysOnlyBesideExternalTailnets(t *testing.T) {
 		}
 	}
 	f.eventually("the first key copy", copied(first, "tskey-auth-1"))
+	f.eventually("the RoleBinding made beside the cluster-wide grant", func() bool {
+		return f.exists(branchNS, external.KeyReaderName, &rbacv1.RoleBinding{})
+	})
+	f.dropClusterSecretRule()
 
 	src.Data[authKeyField] = []byte("tskey-auth-2")
 	allowed(t, "rotate the auth key", f.admin.Update(ctx, src))
@@ -425,5 +456,57 @@ func TestControlReadsAuthKeysOnlyBesideExternalTailnets(t *testing.T) {
 	f.eventually("the second ExternalTailnet released", gone(second))
 	if f.exists(branchNS, external.KeyReaderName, &rbacv1.RoleBinding{}) {
 		t.Error("the RoleBinding outlived the namespace's last ExternalTailnet")
+	}
+}
+
+func TestControlBindsKeyReaderOnlyUnderItsPolicy(t *testing.T) {
+	f := startExternalControlFixture(t)
+	ctx := context.Background()
+	f.dropClusterSecretRule()
+	f.create(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: authKeySecret},
+		Data:       map[string][]byte{authKeyField: []byte("tskey-auth-1")},
+	})
+	var vpc cloudv1alpha1.VPC
+	allowed(t, "read the VPC", f.admin.Get(ctx,
+		types.NamespacedName{Namespace: tenantNS, Name: f.tailnet.Spec.VPCRef.Name}, &vpc))
+	et := f.externalTailnet(&vpc, "office", "2001:db8:7:1::/64")
+	f.create(et)
+	r := &external.Reconciler{Client: f.control, Reader: f.control, Provider: externalProviderID,
+		ProviderNamespace: externalNS}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(et)}
+
+	var binding admissionv1.ValidatingAdmissionPolicyBinding
+	allowed(t, "read the policy binding", f.admin.Get(ctx, types.NamespacedName{Name: external.KeyReaderName}, &binding))
+	allowed(t, "delete the policy binding", f.admin.Delete(ctx, &binding))
+	f.eventually("a refusal without the policy binding", func() bool {
+		_, err := r.Reconcile(ctx, req)
+		return errors.Is(err, external.ErrKeyReaderUnbounded)
+	})
+	if f.exists(tenantNS, external.KeyReaderName, &rbacv1.RoleBinding{}) {
+		t.Fatal("bound the reader without its admission policy")
+	}
+
+	binding.ResourceVersion, binding.UID = "", ""
+	f.create(&binding)
+	f.eventually("the key copy once the policy is bound", func() bool {
+		_, _ = r.Reconcile(ctx, req)
+		return f.exists(externalNS, external.KeyCopyName(et.UID), &corev1.Secret{})
+	})
+}
+
+func TestControlSweepsUnusedKeyReaders(t *testing.T) {
+	f := startExternalControlFixture(t)
+	f.dropClusterSecretRule()
+	f.create(external.DesiredKeyReaderBinding(tenantNS))
+	unrelated := external.DesiredKeyReaderBinding(tenantNS)
+	unrelated.Name = "unrelated"
+	f.create(unrelated)
+	f.startExternalReconciler(500 * time.Millisecond)
+	f.eventually("the unused RoleBinding swept", func() bool {
+		return !f.exists(tenantNS, external.KeyReaderName, &rbacv1.RoleBinding{})
+	})
+	if !f.exists(tenantNS, unrelated.Name, &rbacv1.RoleBinding{}) {
+		t.Error("swept a RoleBinding of another name")
 	}
 }

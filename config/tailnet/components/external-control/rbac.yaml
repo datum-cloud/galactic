@@ -8,6 +8,10 @@
 #   - each auth key copy, in tailnet-external alone;
 #   - the RoleBinding to tailnet-control-auth-key-reader in each namespace
 #     that holds an ExternalTailnet, which policies.yaml holds it to.
+#
+# Earlier versions of tailnet-control watch Secrets in every namespace and
+# exit when they cannot, so the ClusterRole keeps that grant for the one
+# release in which both versions run.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -35,11 +39,18 @@ rules:
   - apiGroups: [rbac.authorization.k8s.io]
     resources: [rolebindings]
     resourceNames: [tailnet-control-auth-key-reader]
-    verbs: [delete]
+    verbs: [get, list, delete]
   - apiGroups: [rbac.authorization.k8s.io]
     resources: [clusterroles]
     resourceNames: [tailnet-control-auth-key-reader]
     verbs: [bind]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [validatingadmissionpolicies, validatingadmissionpolicybindings]
+    resourceNames: [tailnet-control-auth-key-reader]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
