@@ -22,6 +22,9 @@ For tasks in `deploy/containerlab/`, also read its local `AGENTS.md`.
 
 ## Development and code standards
 
+For how to branch, validate, write commits and open a pull request, follow
+[Contributing as an agent](docs/agents/CONTRIBUTING.md).
+
 Follow [coding conventions](docs/development/conventions.md) and the
 [development guide](docs/development/README.md). The Taskfile and workflows are
 the source of truth for commands and tool versions.
