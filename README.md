@@ -18,6 +18,7 @@ NAT66/NAT64 egress and provider attachments.
 - [System overview](docs/overview.md): components, packet paths and ownership.
 - [Local lab](docs/getting-started.md): build and exercise the multi-cluster topology.
 - [Development](docs/development/README.md): build, test and contribution workflow.
+- [Contributing as an agent](docs/agents/CONTRIBUTING.md): how coding agents branch, validate and open pull requests.
 - [API reference](docs/api/README.md): generated resource documentation.
 
 ## Build and test
