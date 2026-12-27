@@ -235,9 +235,10 @@ static long (*bpf_xdp_adjust_tail)(void *ctx, int delta) = (void *) BPF_FUNC_xdp
 // nat64_icmp_error.
 #define NAT_QUOTED_L4_LEN 8
 #define NAT_ICMP6_ERR_FRONT (8 + NAT_IP6HDR_LEN + NAT_QUOTED_L4_LEN)
+#define NAT_IP6_MIN_MTU 1280
 // RFC 4443 section 2.4(c): an ICMPv6 error never makes its packet larger than
 // the IPv6 minimum MTU. Beyond that, the quote is cut to the rebuilt front.
-#define NAT_ICMP6_ERR_MAX (1280 - NAT_IP6HDR_LEN)
+#define NAT_ICMP6_ERR_MAX (NAT_IP6_MIN_MTU - NAT_IP6HDR_LEN)
 
 // ICMPv6 message types (RFC 4443, RFC 4861). The four error types share one
 // layout -- an 8-byte header followed by as much of the offending packet as
@@ -2026,6 +2027,20 @@ static NAT_ALWAYS_INLINE void fix_icmp_type(struct nat_icmphdr *icmp, __u8 new_t
 	icmp->type = new_type;
 }
 
+static NAT_ALWAYS_INLINE void floor_too_big_mtu(struct nat_icmphdr *icmp)
+{
+	if (icmp->type != NAT_ICMPV6_PACKET_TOO_BIG)
+		return;
+	__be32 old_word;
+	__builtin_memcpy(&old_word, &icmp->id, 4);
+	if (__builtin_bswap32(old_word) >= NAT_IP6_MIN_MTU)
+		return;
+	__be32 new_word = __builtin_bswap32(NAT_IP6_MIN_MTU);
+	__s64 diff = bpf_csum_diff(&old_word, 4, &new_word, 4, 0);
+	icmp->check = csum_fold_add(icmp->check, diff);
+	__builtin_memcpy(&icmp->id, &new_word, 4);
+}
+
 // fix_echo_checksum_xlat adjusts an Echo message's checksum across a NAT64
 // translation (RFC 7915 sections 4.2 and 5.2), in either direction.
 //
@@ -3797,9 +3812,9 @@ int nat66_return(struct xdp_md *ctx)
 // address and port or Identifier, so the tenant's stack matches it to the socket
 // that sent the packet. The quoted packet's own transport checksum is left
 // stale: it covers bytes the quote may have truncated, and no receiver checks
-// it. The error's type-specific word is untouched, so a Packet Too Big reaches
-// the tenant with the MTU the path reported -- right as it stands, since the
-// tenant's packet crossed the internet path decapsulated, at the size it sent.
+// it. A Packet Too Big reaches the tenant with the MTU the path reported, raised
+// to 1280 when it is lower -- otherwise right as it stands, since the tenant's
+// packet crossed the internet path decapsulated, at the size it sent.
 static NAT_ALWAYS_INLINE int nat66_icmp_error(struct xdp_md *ctx, struct shard_config *cfg,
 					       struct nat_ip6hdr *ip6, struct nat_icmphdr *icmp,
 					       void *data_end)
@@ -3854,6 +3869,7 @@ static NAT_ALWAYS_INLINE int nat66_icmp_error(struct xdp_md *ctx, struct shard_c
 	// both ports makes the first diff an address change alone.
 	fix_l4_checksum(&icmp->check, ip6->daddr, 0, rv.addr, 0);
 	fix_l4_checksum(&icmp->check, quoted->saddr, q.masq, rv.addr, rv.port);
+	floor_too_big_mtu(icmp);
 	__builtin_memcpy(ip6->daddr, rv.addr, 16);
 	__builtin_memcpy(quoted->saddr, rv.addr, 16);
 	*q.masq_ptr = rv.port;
@@ -5110,8 +5126,9 @@ static NAT_ALWAYS_INLINE int is_icmp6_error(const struct nat_icmphdr *icmp, void
 // source, so the error comes from the public address, and the quoted
 // destination address and port, so the peer matches it to the socket that sent
 // the packet. The quoted packet's own transport checksum is left stale, as in
-// nat66_icmp_error. The type-specific word is untouched, so a Packet Too Big
-// reaches the peer with the MTU the tenant reported.
+// nat66_icmp_error. A Packet Too Big reaches the peer with the MTU the tenant
+// reported, raised to 1280 when it is lower, which every IPv6 link carries (RFC
+// 8200 section 5).
 SEC("xdp")
 int nat66_tenant_icmp_error(struct xdp_md *ctx)
 {
@@ -5211,6 +5228,7 @@ int nat66_tenant_icmp_error(struct xdp_md *ctx)
 	// no port of its own.
 	fix_l4_checksum(&icmp->check, inner->saddr, 0, pub, 0);
 	fix_l4_checksum(&icmp->check, quoted->daddr, ports[1], pub, shard_port);
+	floor_too_big_mtu(icmp);
 	__builtin_memcpy(inner->saddr, pub, 16);
 	__builtin_memcpy(quoted->daddr, pub, 16);
 	ports[1] = shard_port;
@@ -5276,9 +5294,9 @@ static NAT_ALWAYS_INLINE int icmp6_err_to_icmp4(const struct nat_icmphdr *icmp6,
 	}
 
 	if (icmp6->type == NAT_ICMPV6_PACKET_TOO_BIG) {
-		// Never below 68, the smallest MTU an IPv4 host accepts; a 0 would
+		// Never below 1260, the IPv4 size of the smallest IPv6 MTU; a 0 would
 		// read as "MTU unknown" to a sender.
-		__u32 mtu = word > NAT_V6_V4_DELTA + 68 ? word - NAT_V6_V4_DELTA : 68;
+		__u32 mtu = (word > NAT_IP6_MIN_MTU ? word : NAT_IP6_MIN_MTU) - NAT_V6_V4_DELTA;
 		if (mtu > 0xFFFF)
 			mtu = 0xFFFF;
 		out->type = NAT_ICMP_DEST_UNREACH;

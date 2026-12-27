@@ -114,7 +114,8 @@ A tenant can ping through NAT66: its Echo Request is translated like a UDP
 datagram, the Echo Identifier masqueraded in the port's place, and the
 ICMPv6 errors the internet sends back about its flows — Destination
 Unreachable, Packet Too Big, Time Exceeded, Parameter Problem — reach it
-rewritten to describe the packet it sent. A ping to a NAT64-synthesized
+rewritten to describe the packet it sent. A Packet Too Big among them that
+reports less than 1280 reaches the tenant as 1280. A ping to a NAT64-synthesized
 address works too: the shard translates ICMPv6 Echo to ICMPv4 Echo and back.
 A reply that fits the internet path but not the fabric once the shard
 re-encapsulates it — 40 bytes bigger over NAT66, 60 over NAT64 — is still
@@ -132,7 +133,9 @@ address, and puts the masquerade address and port into the quoted
 destination, so the internet host matches it to its socket. Over NAT64 the
 error becomes the ICMPv4 error RFC 7915 section 5.2 maps it to, a Packet Too
 Big as a Fragmentation Needed with the MTU less 20, and the quote is cut to
-the IPv4 header and the first 8 transport bytes. An error about a flow with
+the IPv4 header and the first 8 transport bytes. A Packet Too Big that reports
+less than 1280, the smallest MTU an IPv6 link may have, reaches the host as
+1280, or as 1260 over NAT64. An error about a flow with
 no live session, one not addressed to the quoted packet's sender, and one
 quoting anything but TCP or UDP is dropped as `icmp_untranslatable`.
 
