@@ -13,8 +13,10 @@ overlap, those documents are the source of truth for commands and rules.
    enforce much of it, but not all.
 3. Check ownership before assuming where code lives. Verify command
    registration under `cmd/` instead of inferring it from package names.
-4. Search open issues and pull requests for the same change. Do not duplicate
-   work in flight.
+4. Find the issue for the change. Every pull request requires an issue. If
+   none exists, open one first and describe the problem there. Search open
+   issues and pull requests for the same change and do not duplicate work in
+   flight.
 
 ## Work in a branch and worktree
 
@@ -75,8 +77,12 @@ describe private repositories, issues or pull requests.
 - Make each commit message and the pull request body self-contained: what
   changed, why, and how you checked it. Do not refer to private notes or
   planning labels.
-- Open the pull request as a draft, link the issue with `Fixes #<n>` when it
-  closes one, and mark it ready only after the checks pass.
+- Open the pull request as a draft and link its issue with `Fixes #<n>` (or
+  `Related to #<n>` when the pull request does not complete it). A pull request
+  without a linked issue will not be reviewed.
+- Reviewers look only at pull requests that are marked ready for review and
+  whose CI has passed. Keep the pull request in draft while checks run or fail,
+  and mark it ready only once every check is green.
 - Do not force-push shared branches or merge a pull request unless asked. You
   may force-push your own branch with `--force-with-lease` after a rebase.
 
