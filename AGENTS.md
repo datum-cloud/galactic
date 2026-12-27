@@ -22,6 +22,9 @@ For tasks in `deploy/containerlab/`, also read its local `AGENTS.md`.
 
 ## Development and code standards
 
+For how to branch, validate, write commits and open a pull request, follow
+[Contributing as an agent](docs/development/agents.md).
+
 Follow [coding conventions](docs/development/conventions.md) and the
 [development guide](docs/development/README.md). The Taskfile and workflows are
 the source of truth for commands and tool versions.
@@ -33,13 +36,14 @@ task test:unit-root # real-kernel tests in a privileged development environment
 task test:e2e       # Kind lifecycle test
 task test:alerts    # promtool alert tests
 task lint          # Go and YAML checks
-task ci            # required before every PR: lint, build, unit, e2e
+task ci            # lint, build, unit, e2e; humans run it before a PR
 ```
 
-Run the additional checks appropriate to the changed subsystem. Report skipped
-or unavailable checks explicitly. The unprivileged suite does not establish
-kernel datapath correctness, and a lab result does not establish production
-qualification.
+Agents follow [Contributing as an agent](docs/development/agents.md): focused
+local checks, then GitHub CI. Run the additional checks appropriate to the
+changed subsystem. Report skipped or unavailable checks explicitly. The
+unprivileged suite does not establish kernel datapath correctness, and a lab
+result does not establish production qualification.
 
 - Keep Go formatting and imports consistent with `.golangci.yaml`.
 - Never hand-edit committed protobuf bindings (`*.pb.go`, `*_grpc.pb.go`).
@@ -112,6 +116,9 @@ opening a PR, make sure an issue exists for the work, then:
 The check passes as soon as any one reference qualifies. If no issue exists,
 open one with the `open-issue` skill first; do not open a PR to get around the
 check.
+
+A PR is reviewed only when it is marked ready for review and every check,
+including this one, has passed. Keep it in draft until then.
 
 Editing the PR title or description re-runs the check, so fixing a bad
 reference needs no new push. Assigning the issue does not trigger it: after

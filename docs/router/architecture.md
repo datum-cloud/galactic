@@ -154,4 +154,4 @@ there instead.
 
 ## Testing
 
-Run `task test:unit` for pure logic and controller tests, `task test:unit-root` for privileged kernel paths, and `task test:e2e` for the Kind lifecycle tests. The full pre-PR pipeline is `task ci`. Unprivileged passes do not prove kernel paths that were skipped.
+Run `task test:unit` for pure logic and controller tests, `task test:unit-root` for privileged kernel paths, and `task test:e2e` for the Kind lifecycle tests. The full pipeline is `task ci`. Unprivileged passes do not prove kernel paths that were skipped.

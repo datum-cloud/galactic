@@ -18,6 +18,7 @@ NAT66/NAT64 egress and provider attachments.
 - [System overview](docs/overview.md): components, packet paths and ownership.
 - [Local lab](docs/getting-started.md): build and exercise the multi-cluster topology.
 - [Development](docs/development/README.md): build, test and contribution workflow.
+- [Contributing as an agent](docs/development/agents.md): how coding agents branch, validate and open pull requests.
 - [API reference](docs/api/README.md): generated resource documentation.
 
 ## Build and test
@@ -31,7 +32,8 @@ task build
 task test:unit
 ```
 
-Before opening a PR, run `task ci`. It includes a Kind lifecycle test and needs
+Before opening a PR, run `task ci` (coding agents follow the
+[agent guide](docs/development/agents.md) instead). It includes a Kind lifecycle test and needs
 Docker and the host networking prerequisites. Root-gated tests and feature
 acceptance checks are additional tiers; see the [development guide](docs/development/README.md).
 
