@@ -6,6 +6,7 @@ package listener
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -186,4 +187,59 @@ func TestAdmitAwaitingAdmissionDeadline(t *testing.T) {
 func admitted(generation int64, status metav1.ConditionStatus) *metav1.Condition {
 	return &metav1.Condition{Type: attachment.ConditionServiceAdmitted, Status: status, Reason: "Admitted",
 		ObservedGeneration: generation}
+}
+
+// TestAdmitTimedOutMessageSurvivesNextPass checks that a listener withdrawn at
+// its admission deadline keeps the timed-out message on later passes, and that
+// a listener that was never accepted reports the plain stale message.
+func TestAdmitTimedOutMessageSurvivesNextPass(t *testing.T) {
+	const wait = time.Minute
+	awaiting := galacticv1alpha1.EdgeListenerReasonAwaitingAdmission
+	start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	vpc := &cloudv1alpha1.VPC{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "v", UID: "u1"}}
+	svc := &galacticv1alpha1.EdgeService{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "s", Generation: 2}}
+	svc.Spec.ProviderRef = galacticv1alpha1.EdgeProviderReference{Name: "p"}
+	svc.Spec.VPCRef.UID = "u1"
+	svc.Spec.Capabilities = []string{SocketAccess, PublicListener}
+	meta.SetStatusCondition(&svc.Status.Conditions, *admitted(1, metav1.ConditionTrue))
+	newListener := func(c metav1.Condition) *galacticv1alpha1.EdgeListener {
+		l := &galacticv1alpha1.EdgeListener{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "l", Generation: 1}}
+		l.Spec.ProviderRef = svc.Spec.ProviderRef
+		l.Spec.ServiceRef = galacticv1alpha1.EdgeListenerServiceReference{Namespace: "ns", Name: "s"}
+		c.Type, c.ObservedGeneration = galacticv1alpha1.EdgeListenerAccepted, 1
+		l.Status.Conditions = []metav1.Condition{c}
+		return l
+	}
+	r := &Reconciler{VPCs: stubVPCs{vpc}, AdmissionWait: wait}
+	check := func(l *galacticv1alpha1.EdgeListener, now time.Time) *refusal {
+		t.Helper()
+		g, ref, err := r.checkGrant(context.Background(), l, svc, nil, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if g != nil || ref == nil || ref.reason != awaiting {
+			t.Fatalf("grant = %v, refusal = %+v; want a refusal with reason %s", g, ref, awaiting)
+		}
+		return ref
+	}
+
+	t.Run("TimedOutMessageSurvives", func(t *testing.T) {
+		l := newListener(metav1.Condition{Status: metav1.ConditionTrue, Reason: awaiting,
+			LastTransitionTime: metav1.NewTime(start)})
+		first := check(l, start.Add(wait))
+		if !strings.Contains(first.message, "for longer than") {
+			t.Fatalf("first pass message = %q, want the timed-out message", first.message)
+		}
+		l = newListener(metav1.Condition{Status: metav1.ConditionFalse, Reason: first.reason, Message: first.message})
+		if second := check(l, start.Add(wait+time.Second)); second.message != first.message {
+			t.Errorf("second pass message = %q, want %q", second.message, first.message)
+		}
+	})
+	t.Run("NeverAcceptedIsNotTimedOut", func(t *testing.T) {
+		l := newListener(metav1.Condition{Status: metav1.ConditionFalse, Reason: awaiting,
+			Message: "EdgeService ns/s has no Admitted condition for generation 2 yet"})
+		if got := check(l, start.Add(time.Hour)); strings.Contains(got.message, "for longer than") {
+			t.Errorf("message = %q, want the plain stale message", got.message)
+		}
+	})
 }

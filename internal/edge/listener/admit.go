@@ -152,6 +152,9 @@ func (r *Reconciler) checkGrant(ctx context.Context, l *galacticv1alpha1.EdgeLis
 	if stale != "" {
 		g.awaiting = fmt.Sprintf("EdgeService %s/%s %s", ref.Namespace, ref.Name, stale)
 		if !keepsServing(l, svc) {
+			if m := timedOutMessage(l, g.awaiting); m != "" {
+				return nil, refuse(galacticv1alpha1.EdgeListenerReasonAwaitingAdmission, "%s", m), nil
+			}
 			return nil, refuse(galacticv1alpha1.EdgeListenerReasonAwaitingAdmission, "%s", g.awaiting), nil
 		}
 		g.awaitingUntil = awaitingSince(l, now).Add(r.admissionWait())
@@ -162,6 +165,22 @@ func (r *Reconciler) checkGrant(ctx context.Context, l *galacticv1alpha1.EdgeLis
 		}
 	}
 	return g, nil, nil
+}
+
+// timedOutMessage returns l's Accepted message when l was withdrawn at its
+// admission deadline for the same wait on svc's admission, so the next pass
+// does not replace it with the plain stale message. It is empty for a listener
+// that has not timed out at its current generation.
+// A later EdgeService generation, or a changed admission wait, names a new
+// wait, so the message then falls back to the plain one.
+func timedOutMessage(l *galacticv1alpha1.EdgeListener, awaiting string) string {
+	a := meta.FindStatusCondition(l.Status.Conditions, galacticv1alpha1.EdgeListenerAccepted)
+	if a == nil || a.Status != metav1.ConditionFalse || a.ObservedGeneration != l.Generation ||
+		a.Reason != galacticv1alpha1.EdgeListenerReasonAwaitingAdmission ||
+		!strings.HasPrefix(a.Message, awaiting+" for longer than ") {
+		return ""
+	}
+	return a.Message
 }
 
 // awaitingSince is when l's Accepted condition began reporting
