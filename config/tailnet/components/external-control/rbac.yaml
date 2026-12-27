@@ -5,12 +5,13 @@
 #   - each ExternalTailnet's EdgeService, which config/tailnet/rbac.yaml
 #     already grants and config/tailnet/policies.yaml holds to the tailnet
 #     providers;
-#   - each auth key copy, in tailnet-external alone.
+#   - each auth key copy, in tailnet-external alone;
+#   - the RoleBinding to tailnet-control-auth-key-reader in each namespace
+#     that holds an ExternalTailnet, which policies.yaml holds it to.
 #
-# It reads each ExternalTailnet's auth key Secret in the ExternalTailnet's
-# namespace, and watches Secrets for changes to them. The watch asks for
-# metadata only, but RBAC cannot grant list and watch on metadata alone, so
-# the ClusterRole grants read on every Secret.
+# Earlier versions of tailnet-control watch Secrets in every namespace and
+# exit when they cannot, so the ClusterRole keeps that grant for the one
+# release in which both versions run.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -32,9 +33,33 @@ rules:
   - apiGroups: [galactic.datumapis.com]
     resources: [externaltailnetreports, externaltailnetpeers, edgeattachments, vpcattachments]
     verbs: [get, list, watch]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    verbs: [create]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    resourceNames: [tailnet-control-auth-key-reader]
+    verbs: [get, list, delete]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles]
+    resourceNames: [tailnet-control-auth-key-reader]
+    verbs: [bind]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [validatingadmissionpolicies, validatingadmissionpolicybindings]
+    resourceNames: [tailnet-control-auth-key-reader]
+    verbs: [get]
   - apiGroups: [""]
     resources: [secrets]
     verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: tailnet-control-auth-key-reader
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -58,7 +83,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [secrets]
-    verbs: [create, update, delete]
+    verbs: [get, create, update, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
