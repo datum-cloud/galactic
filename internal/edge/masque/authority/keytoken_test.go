@@ -6,6 +6,7 @@ package authority
 
 import (
 	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -90,7 +91,10 @@ func claimsJSON(t *testing.T, key ed25519.PrivateKey, vpc string, iat time.Time,
 // newToken signs a valid token for vectorVPC and vectorHost issued at iat.
 func newToken(t *testing.T, key ed25519.PrivateKey, iat time.Time) string {
 	t.Helper()
-	return signToken(key, claimsJSON(t, key, vectorVPC, iat, time.Minute, nil))
+	nonce := make([]byte, minTokenNonce)
+	_, _ = rand.Read(nonce)
+	return signToken(key, claimsJSON(t, key, vectorVPC, iat, time.Minute,
+		map[string]any{claimNonce: base64.RawURLEncoding.EncodeToString(nonce)}))
 }
 
 func verifyToken(token string, key ed25519.PublicKey, vpc, host string, now time.Time) error {

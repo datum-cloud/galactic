@@ -173,6 +173,7 @@ func serve(parent context.Context, namespace string, o *serveOptions) error {
 	a := &authority.Authority{
 		Client: c, Namespace: namespace, Provider: o.provider, Cell: o.cell, MaxSkew: o.maxSkew,
 		ProviderServiceAccount: admission.ServiceAccount{Namespace: saNS, Name: saName}, Log: slog.Default(),
+		Started: time.Now(),
 	}
 	reviewer := authority.KubeTokenReviewer{Client: c, Audience: o.audience}
 	srv := &http.Server{

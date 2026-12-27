@@ -1,6 +1,6 @@
 # masque-authority serve answers the provider pods' Authorize, Refresh and
-# Retire calls. It keeps no state in memory, so a restarted or second
-# replica rereads everything before it issues anything.
+# Retire calls. It rereads the API before it issues anything. Its record
+# of used key tokens is in memory.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
