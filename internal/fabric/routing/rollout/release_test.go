@@ -691,3 +691,54 @@ func TestReleaseFailsOnRefusedPromotion(t *testing.T) {
 		t.Errorf("phase %s, want Failed", a.Status.Phase)
 	}
 }
+
+// staleDeployments is a cache that still serves every deployment on its
+// ConfigMap source, as one does just after the operator moves a node to CRD.
+type staleDeployments struct{ client.Client }
+
+func (s staleDeployments) Get(ctx context.Context, key client.ObjectKey, obj client.Object,
+	opts ...client.GetOption) error {
+	if err := s.Client.Get(ctx, key, obj, opts...); err != nil {
+		return err
+	}
+	if d, ok := obj.(*networkv1alpha1.FabricRouterDeployment); ok {
+		d.Spec.Source = networkv1alpha1.FabricConfigSourceConfigMap
+	}
+	return nil
+}
+
+// TestReleaseStartIgnoresStaleCache: a cancellation is final, so a target the
+// cache calls invalid, but the API server does not, starts and promotes the
+// release; the start gate and the promotion each read the target.
+func TestReleaseStartIgnoresStaleCache(t *testing.T) {
+	f := newFakeFleet(t, map[string]string{"a1": "a"})
+	f.r.APIReader = f.c
+	f.r.Client = staleDeployments{f.c}
+	f.release("rel", networkv1alpha1.FabricReleaseTypeRelease, 1, "a1")
+	a := f.reconcile("rel")
+	if a.Status.Phase == networkv1alpha1.FabricReleasePhaseCancelled ||
+		a.Status.Phase == networkv1alpha1.FabricReleasePhaseFailed {
+		t.Fatalf("phase %s after a stale read: %+v", a.Status.Phase, a.Status.Conditions)
+	}
+	if got := f.deployment("a1").Spec.ActivationEpoch; got != 1 {
+		t.Fatalf("activation epoch %d, want the release promoted to 1", got)
+	}
+}
+
+// TestReleaseStartCancelsConfirmedInvalidTarget: the API server agreeing with
+// the cache still cancels.
+func TestReleaseStartCancelsConfirmedInvalidTarget(t *testing.T) {
+	f := newFakeFleet(t, map[string]string{"a1": "a"})
+	d := f.deployment("a1")
+	d.Spec.Source = networkv1alpha1.FabricConfigSourceConfigMap
+	if err := f.c.Update(context.Background(), d); err != nil {
+		t.Fatal(err)
+	}
+	f.r.APIReader = f.c
+	f.release("rel", networkv1alpha1.FabricReleaseTypeRelease, 1, "a1")
+	a := f.reconcile("rel")
+	c := meta.FindStatusCondition(a.Status.Conditions, ConditionProgressing)
+	if a.Status.Phase != networkv1alpha1.FabricReleasePhaseCancelled || c == nil || c.Reason != reasonInvalidTarget {
+		t.Fatalf("phase %s condition %+v", a.Status.Phase, c)
+	}
+}
