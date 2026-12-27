@@ -521,14 +521,14 @@ func TestKeyReaderPolicyLeavesOtherWritersAlone(t *testing.T) {
 
 	refused(t, "tailnet-control binds the reader where no ExternalTailnet is",
 		createAs(f.control, external.DesiredKeyReaderBinding(tenantNS)), "no params found")
-	renamed := external.DesiredKeyReaderBinding(tenantNS)
-	renamed.Name = "renamed"
-	refused(t, "tailnet-control binds the reader under another name",
-		createAs(f.control, renamed), external.RoleBindingPolicyName)
-
 	other := external.DesiredKeyReaderBinding(tenantNS)
 	other.Name, other.RoleRef.Name = "other", "view"
 	allowed(t, "another writer creates a RoleBinding", f.admin.Create(ctx, other))
 	other.Labels = map[string]string{"changed": "true"}
 	allowed(t, "another writer updates a RoleBinding", f.admin.Update(ctx, other))
+
+	renamed := external.DesiredKeyReaderBinding(tenantNS)
+	renamed.Name = "renamed"
+	refused(t, "tailnet-control binds the reader under another name",
+		createAs(f.control, renamed), external.RoleBindingPolicyName)
 }
