@@ -56,7 +56,7 @@ func (f *fixture) staleAdmission(svc *galacticv1alpha1.EdgeService) {
 // requeue the listener for it. Its NetworkServices go with it.
 func TestListenerWithdrawnAtAdmissionDeadline(t *testing.T) {
 	f := startAPI(t)
-	svc := f.acceptedListenerWithWait(3 * time.Second)
+	svc := f.acceptedListenerWithWait(5 * time.Second)
 	f.staleAdmission(svc)
 	f.expectCondition(publicListener, galacticv1alpha1.EdgeListenerAccepted, metav1.ConditionTrue,
 		galacticv1alpha1.EdgeListenerReasonAwaitingAdmission)
@@ -75,7 +75,9 @@ func TestListenerWithdrawnAtAdmissionDeadline(t *testing.T) {
 // listener accepted for longer than the wait keeps serving through a fresh
 // wait.
 func TestAdmissionWaitCountsFromWaitStart(t *testing.T) {
-	const wait = 4 * time.Second
+	// A condition's time has one-second resolution, so the wait is up to a
+	// second shorter than this; never watches for two.
+	const wait = 6 * time.Second
 	f := startAPI(t)
 	svc := f.acceptedListenerWithWait(wait)
 	time.Sleep(wait + time.Second)
