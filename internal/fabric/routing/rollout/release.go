@@ -203,7 +203,7 @@ func (r *ReleaseReconciler) tryStart(ctx context.Context,
 		}
 	}
 	for _, t := range auth.Spec.Deployments {
-		if _, _, err := r.target(ctx, auth, t); err != nil {
+		if _, _, err := r.confirmedTarget(ctx, auth, t); err != nil {
 			r.finish(auth, networkv1alpha1.FabricReleasePhaseCancelled, reasonInvalidTarget, err.Error())
 			return ctrl.Result{}, nil
 		}
@@ -214,6 +214,40 @@ func (r *ReleaseReconciler) tryStart(ctx context.Context,
 	r.condition(auth, metav1.ConditionTrue, reasonPromoting, "started")
 	r.event(auth, corev1.EventTypeNormal, ReasonReleaseStarted, "release %s started", auth.Spec.FleetReleaseID)
 	return ctrl.Result{Requeue: true}, nil
+}
+
+// confirmedTarget is target for the start gate. A cancellation is final, so
+// a target the cache says cannot be promoted is checked again against the API
+// server: a deployment the operator just moved to the CRD source, or a
+// revision just written, can still look old in the cache when its release
+// is first reconciled. A target error from a cache read that the API server
+// does not repeat is not a cancellation.
+func (r *ReleaseReconciler) confirmedTarget(ctx context.Context, auth *networkv1alpha1.FabricReleaseAuthorization,
+	t networkv1alpha1.FabricReleaseTarget,
+) (*networkv1alpha1.FabricRouterDeployment, *networkv1alpha1.FabricRouterRevision, error) {
+	dep, rev, err := r.target(ctx, auth, t)
+	var cannot targetError
+	if err == nil || r.APIReader == nil || !errors.As(err, &cannot) {
+		return dep, rev, err
+	}
+	uncached := *r
+	uncached.Client = uncachedClient{Client: r.Client, reader: r.APIReader}
+	return uncached.target(ctx, auth, t)
+}
+
+// uncachedClient reads through reader and writes through the embedded client.
+type uncachedClient struct {
+	client.Client
+	reader client.Reader
+}
+
+func (c uncachedClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object,
+	opts ...client.GetOption) error {
+	return c.reader.Get(ctx, key, obj, opts...)
+}
+
+func (c uncachedClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	return c.reader.List(ctx, list, opts...)
 }
 
 // targetError is a target that cannot be promoted.
