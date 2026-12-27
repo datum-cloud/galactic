@@ -25,12 +25,12 @@ import (
 	"go.datum.net/galactic/internal/edge/masque/endpoints"
 )
 
-type clientAdmission struct {
+type simulatedAdmission struct {
 	authorizer *Client
 	failH3     func(ctx context.Context, g masque.Grant) error
 }
 
-func (a *clientAdmission) Admit(ctx context.Context, credential, vpc string) (connectip.Lease, error) {
+func (a *simulatedAdmission) Admit(ctx context.Context, credential, vpc string) (connectip.Lease, error) {
 	g, err := a.authorizer.Authorize(ctx, credential, vpc)
 	if err != nil {
 		return nil, err
@@ -43,7 +43,7 @@ func (a *clientAdmission) Admit(ctx context.Context, credential, vpc string) (co
 		Authorization: g.Authorization, Service: fromServiceRef(g.Service)}, sequence: 1, ctx: leaseCtx, cancel: cancel}, nil
 }
 
-func TestTokenReusedAcrossTransportsRecovers(t *testing.T) {
+func TestServerRefusesReusedTokenThenAdmitsNewOne(t *testing.T) {
 	if !connectip.ExtendedConnectEnabled() {
 		t.Skip("HTTP/2 Extended CONNECT is unavailable in this process")
 	}
@@ -77,13 +77,13 @@ func TestTokenReusedAcrossTransportsRecovers(t *testing.T) {
 			server, err := connectip.NewServer(connectip.Config{ResolveEndpoint: registry.Resolve,
 				TLSConfig: &tls.Config{GetCertificate: registry.GetCertificate, MinVersion: tls.VersionTLS13},
 				Backend:   backend,
-				Admission: &clientAdmission{authorizer: authorizer, failH3: func(ctx context.Context, g masque.Grant) error {
+				Admission: &simulatedAdmission{authorizer: authorizer, failH3: func(ctx context.Context, g masque.Grant) error {
 					if tc.retired {
 						if err := authorizer.Retire(ctx, g); err != nil {
 							t.Errorf("Retire = %v", err)
 						}
 					}
-					return fmt.Errorf("%w: HTTP/3 path failed", masque.ErrUnavailable)
+					return fmt.Errorf("%w: simulated HTTP/3 failure", masque.ErrUnavailable)
 				}}})
 			if err != nil {
 				t.Fatal(err)

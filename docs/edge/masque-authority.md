@@ -42,7 +42,7 @@ are never mutated. See
 
 ## State
 
-Every grant and allocation is in the API, and the authority rereads them before it issues anything, so a restarted instance needs nothing from the last one. Its [record of used key tokens](#authorized-keys) is in memory. Run one replica per cell: the Deployment replaces its pod without a surge. While no authority runs, new sessions are refused with a retryable 503. Open sessions keep forwarding for at least 20 s, and end if no authority is back before their grant runs out.
+Every grant and allocation is in the API, and the authority rereads them before it issues anything, so a restarted instance needs nothing from the last one. Its [record of used key tokens](#authorized-keys) is in memory. While no authority runs, new sessions are refused with a retryable 503. Open sessions keep forwarding for at least 20 s, and end if no authority is back before their grant runs out.
 
 | Object                                  | Where                          | Written by                      | Holds                                                                                                                                                                                     |
 | --------------------------------------- | ------------------------------ | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

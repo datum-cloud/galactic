@@ -1,7 +1,6 @@
 # masque-authority serve answers the provider pods' Authorize, Refresh and
-# Retire calls. It rereads the API before it issues anything, but its
-# record of used key tokens is in memory, so it runs one replica and
-# updates it without a surge.
+# Retire calls. It rereads the API before it issues anything. Its record
+# of used key tokens is in memory.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -11,11 +10,6 @@ metadata:
     app.kubernetes.io/name: masque-authority
 spec:
   replicas: 1
-  strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 0
-      maxUnavailable: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: masque-authority
@@ -68,7 +62,7 @@ spec:
           readinessProbe:
             tcpSocket:
               port: https
-            periodSeconds: 2
+            periodSeconds: 10
           resources:
             requests:
               cpu: 100m

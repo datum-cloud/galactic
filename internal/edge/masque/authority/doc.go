@@ -51,7 +51,7 @@
 // mark the incarnation retired, which is never renewed again. The authority
 // rereads the API objects before issuing anything, so a restarted instance
 // needs nothing from the last one. Its record of used key tokens is in
-// memory, so only one instance may serve a cell.
+// memory.
 //
 // Server serves Authorize, Refresh and Retire over HTTPS to provider pods
 // that present a pod-bound ServiceAccount token, and Client is the provider
