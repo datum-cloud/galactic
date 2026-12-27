@@ -39,9 +39,9 @@ import (
 // holds the name of an ExternalTailnet's key copy.
 var ErrKeyCopyTaken = errors.New("key copy name held by a Secret of another ExternalTailnet")
 
-// ErrKeyReaderUnbounded is returned when the admission policy that bounds
-// the auth key RoleBindings is not in place.
-var ErrKeyReaderUnbounded = errors.New("auth key RoleBindings are not bounded by their admission policy")
+// ErrKeyReaderUnbounded is returned when the admission policies that
+// bound the auth key RoleBindings are not in place.
+var ErrKeyReaderUnbounded = errors.New("auth key RoleBindings are not bounded by their admission policies")
 
 var errKeyReaderPending = errors.New("auth key RoleBinding not yet in force")
 
@@ -460,7 +460,7 @@ func (r *Reconciler) ensureKeyReader(ctx context.Context, namespace string) (boo
 	if err == nil || !apierrors.IsNotFound(err) {
 		return false, err
 	}
-	if err := r.checkKeyReaderPolicy(ctx); err != nil {
+	if err := r.checkKeyReaderPolicies(ctx); err != nil {
 		return false, err
 	}
 	err = r.Client.Create(ctx, DesiredKeyReaderBinding(namespace))
@@ -471,23 +471,38 @@ func (r *Reconciler) ensureKeyReader(ctx context.Context, namespace string) (boo
 	return true, nil
 }
 
-func (r *Reconciler) checkKeyReaderPolicy(ctx context.Context) error {
-	key := types.NamespacedName{Name: KeyReaderName}
+func (r *Reconciler) checkKeyReaderPolicies(ctx context.Context) error {
+	if _, err := r.denyingBinding(ctx, RoleBindingPolicyName); err != nil {
+		return err
+	}
+	binding, err := r.denyingBinding(ctx, KeyReaderName)
+	if err != nil {
+		return err
+	}
+	param := binding.Spec.ParamRef
+	if param == nil || param.ParameterNotFoundAction == nil || *param.ParameterNotFoundAction != admissionv1.DenyAction {
+		return fmt.Errorf("%w: binding %s admits a namespace without an ExternalTailnet",
+			ErrKeyReaderUnbounded, KeyReaderName)
+	}
+	return nil
+}
+
+func (r *Reconciler) denyingBinding(
+	ctx context.Context, name string,
+) (*admissionv1.ValidatingAdmissionPolicyBinding, error) {
+	key := types.NamespacedName{Name: name}
 	var policy admissionv1.ValidatingAdmissionPolicy
 	if err := r.Client.Get(ctx, key, &policy); err != nil {
-		return fmt.Errorf("%w: %w", ErrKeyReaderUnbounded, err)
+		return nil, fmt.Errorf("%w: %w", ErrKeyReaderUnbounded, err)
 	}
 	var binding admissionv1.ValidatingAdmissionPolicyBinding
 	if err := r.Client.Get(ctx, key, &binding); err != nil {
-		return fmt.Errorf("%w: %w", ErrKeyReaderUnbounded, err)
+		return nil, fmt.Errorf("%w: %w", ErrKeyReaderUnbounded, err)
 	}
-	param := binding.Spec.ParamRef
-	if binding.Spec.PolicyName != KeyReaderName ||
-		!slices.Contains(binding.Spec.ValidationActions, admissionv1.Deny) ||
-		param == nil || param.ParameterNotFoundAction == nil || *param.ParameterNotFoundAction != admissionv1.DenyAction {
-		return fmt.Errorf("%w: binding %s does not deny", ErrKeyReaderUnbounded, KeyReaderName)
+	if binding.Spec.PolicyName != name || !slices.Contains(binding.Spec.ValidationActions, admissionv1.Deny) {
+		return nil, fmt.Errorf("%w: binding %s does not deny", ErrKeyReaderUnbounded, name)
 	}
-	return nil
+	return &binding, nil
 }
 
 func (r *Reconciler) releaseKeyReader(ctx context.Context, namespace string, released types.UID) error {
