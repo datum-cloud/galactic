@@ -114,7 +114,8 @@ A tenant can ping through NAT66: its Echo Request is translated like a UDP
 datagram, the Echo Identifier masqueraded in the port's place, and the
 ICMPv6 errors the internet sends back about its flows — Destination
 Unreachable, Packet Too Big, Time Exceeded, Parameter Problem — reach it
-rewritten to describe the packet it sent. A ping to a NAT64-synthesized
+rewritten to describe the packet it sent. A Packet Too Big among them that
+reports less than 1280 reaches the tenant as 1280. A ping to a NAT64-synthesized
 address works too: the shard translates ICMPv6 Echo to ICMPv4 Echo and back.
 A reply that fits the internet path but not the fabric once the shard
 re-encapsulates it — 40 bytes bigger over NAT66, 60 over NAT64 — is still
