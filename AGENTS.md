@@ -41,10 +41,9 @@ task ci            # lint, build, unit, e2e; humans run it before a PR
 
 Agents follow [Contributing as an agent](docs/development/agents.md): focused
 local checks, then GitHub CI. Run the additional checks appropriate to the
-changed subsystem. Report skipped
-or unavailable checks explicitly. The unprivileged suite does not establish
-kernel datapath correctness, and a lab result does not establish production
-qualification.
+changed subsystem. Report skipped or unavailable checks explicitly. The
+unprivileged suite does not establish kernel datapath correctness, and a lab
+result does not establish production qualification.
 
 - Keep Go formatting and imports consistent with `.golangci.yaml`.
 - Never hand-edit committed protobuf bindings (`*.pb.go`, `*_grpc.pb.go`).

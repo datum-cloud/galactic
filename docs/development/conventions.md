@@ -170,10 +170,10 @@ stalled-watch detection. Add the list/watch RBAC the watches need.
 
 ### Linting
 
-Run `task lint` before every PR; agents may leave the full run to GitHub CI. The enabled linters, formatters and narrow
-source/path exclusions are defined in [.golangci.yaml](../../.golangci.yaml).
-Suppressions require an explanation. Do not maintain a second list of enabled
-linters or exclusions in this guide.
+Run `task lint` before every PR; agents may leave the full run to GitHub CI.
+The enabled linters, formatters and narrow source/path exclusions are defined in
+[.golangci.yaml](../../.golangci.yaml). Suppressions require an explanation. Do
+not maintain a second list of enabled linters or exclusions in this guide.
 
 ---
 

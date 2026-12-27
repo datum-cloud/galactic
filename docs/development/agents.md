@@ -90,7 +90,8 @@ describe private repositories, issues or pull requests.
 - Make each commit message and the pull request body self-contained: what
   changed, why, and how you checked it. There is no pull request template, so
   the body is free-form. Do not refer to private notes or planning labels.
-- The pull request author must have signed the CLA; the CLA check must report.
+- The pull request author must have signed the CLA. The organization's CLA
+  check, which is not defined in this repository's workflows, must report.
 - Open the pull request as a draft and link its issue with `Fixes #<n>` (or
   `Refs #<n>` when the pull request does not complete it). A pull request
   without a qualifying linked issue fails the `Issue reference` check and will
@@ -98,8 +99,8 @@ describe private repositories, issues or pull requests.
 - Reviewers look only at pull requests that are marked ready for review and
   whose CI has passed. Keep the pull request in draft while checks run or fail,
   and mark it ready only once every check is green, including `Issue reference`
-  and `Documentation`. Review is requested automatically from the code owners
-  when it is ready.
+  and `Documentation`. Request review from the code owners listed in
+  `.github/CODEOWNERS` when you mark it ready.
 - Do not force-push shared branches or merge a pull request unless asked. You
   may force-push your own branch with `--force-with-lease` after a rebase.
 

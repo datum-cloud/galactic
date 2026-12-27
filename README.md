@@ -32,7 +32,8 @@ task build
 task test:unit
 ```
 
-Before opening a PR, run `task ci`. It includes a Kind lifecycle test and needs
+Before opening a PR, run `task ci` (coding agents follow the
+[agent guide](docs/development/agents.md) instead). It includes a Kind lifecycle test and needs
 Docker and the host networking prerequisites. Root-gated tests and feature
 acceptance checks are additional tiers; see the [development guide](docs/development/README.md).
 
