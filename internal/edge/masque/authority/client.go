@@ -183,9 +183,12 @@ func refusal(resp *http.Response, r io.Reader) error {
 	case http.StatusForbidden:
 		err = fmt.Errorf("authority: %w", connectip.ErrForbidden)
 	case http.StatusServiceUnavailable:
-		if reason == ReasonPendingRelease {
+		switch reason {
+		case ReasonPendingRelease:
 			err = fmt.Errorf("authority: %w", connectip.ErrReleasePending)
-		} else {
+		case outcomeTokenInUse:
+			err = fmt.Errorf("authority: %w", connectip.ErrTokenInUse)
+		default:
 			err = fmt.Errorf("authority answered %s", resp.Status)
 		}
 	default:

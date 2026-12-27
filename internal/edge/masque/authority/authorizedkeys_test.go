@@ -441,7 +441,7 @@ func TestMatchKey(t *testing.T) {
 	request := func(token, vpc, host string) AuthorizeRequest {
 		return AuthorizeRequest{Credential: token, VPC: vpc, Authority: host}
 	}
-	r, err := a.matchKey(ctx, request(newToken(t, key, now), vectorVPC, "Gateway.Example.com:443"), now)
+	r, _, err := a.matchKey(ctx, request(newToken(t, key, now), vectorVPC, "Gateway.Example.com:443"), now)
 	if err != nil || r.PublicKey != publicHex(key) {
 		t.Fatalf("matchKey = %+v, %v", r, err)
 	}
@@ -465,7 +465,7 @@ func TestMatchKey(t *testing.T) {
 		"not yet valid":         {request(early, vectorVPC, vectorHost), unauthenticated},
 		"malformed":             {request(KeyTokenPrefix+"x.y", vectorVPC, vectorHost), unauthenticated},
 	} {
-		_, err := a.matchKey(ctx, tc.req, now)
+		_, _, err := a.matchKey(ctx, tc.req, now)
 		expectErr(t, name, err, tc.want)
 	}
 	if _, err := a.match(ctx, NewCredential()); !errors.Is(err, connectip.ErrUnauthenticated) {
@@ -477,7 +477,7 @@ func TestMatchKey(t *testing.T) {
 		writeRecord(t, e.c, &Record{Connector: KeyGrantID(publicHex(foreign), "u", cell2, endpointRef.Name),
 			Cell: cell2, Revision: 1, Enabled: true, PublicKey: publicHex(foreign), Owner: "o", EndpointRef: endpointRef,
 			EndpointHostname: vectorHost, EndpointRevision: 1, VPC: VPCRef{Namespace: tenantNS, Name: vpcName, UID: "u"}})
-		_, err := a.matchKey(ctx, request(newToken(t, foreign, now), vectorVPC, vectorHost), now)
+		_, _, err := a.matchKey(ctx, request(newToken(t, foreign, now), vectorVPC, vectorHost), now)
 		expectErr(t, "foreign cell key", err, connectip.ErrUnauthenticated)
 	})
 	t.Run("the grant's endpoint hostname binds the audience", func(t *testing.T) {
@@ -486,7 +486,7 @@ func TestMatchKey(t *testing.T) {
 			Revision: 1, Enabled: true, PublicKey: publicHex(bound), Owner: "o", EndpointRef: endpointRef,
 			EndpointHostname: otherHost, EndpointRevision: 1,
 			VPC: VPCRef{Namespace: tenantNS, Name: vpcName, UID: "u"}})
-		_, err := a.matchKey(ctx, request(newToken(t, bound, now), vectorVPC, vectorHost), now)
+		_, _, err := a.matchKey(ctx, request(newToken(t, bound, now), vectorVPC, vectorHost), now)
 		expectErr(t, "token for the request host but not the grant's endpoint", err, connectip.ErrUnauthenticated)
 	})
 }
@@ -520,7 +520,7 @@ func TestKeyOnEveryEndpoint(t *testing.T) {
 	now := vectorIssued
 	for host, owner := range map[string]*galacticv1alpha1.MASQUEAuthorizedKey{vectorHost: first, otherHost: second} {
 		token := signToken(key, claimsJSON(t, key, vectorVPC, now, time.Minute, map[string]any{claimAud: host}))
-		r, err := a.matchKey(ctx, AuthorizeRequest{Credential: token, VPC: vectorVPC, Authority: host}, now)
+		r, _, err := a.matchKey(ctx, AuthorizeRequest{Credential: token, VPC: vectorVPC, Authority: host}, now)
 		if err != nil || r.Owner != string(owner.UID) || r.EndpointHostname != host {
 			t.Fatalf("matchKey for %s = %+v, %v, want the record of %s", host, r, err, owner.Name)
 		}
@@ -531,7 +531,7 @@ func TestKeyOnEveryEndpoint(t *testing.T) {
 	e.wantReason(first, metav1.ConditionFalse, ReasonDisabled)
 	e.wantReason(second, metav1.ConditionTrue, ReasonAuthorized)
 	token := newToken(t, key, now)
-	_, err := a.matchKey(ctx, AuthorizeRequest{Credential: token, VPC: vectorVPC, Authority: vectorHost}, now)
+	_, _, err := a.matchKey(ctx, AuthorizeRequest{Credential: token, VPC: vectorVPC, Authority: vectorHost}, now)
 	expectErr(t, "token for the endpoint the key was revoked on", err, connectip.ErrUnauthenticated)
 }
 

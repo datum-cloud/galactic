@@ -36,6 +36,7 @@ const (
 	// outcomePendingRelease is a connector whose previous authorization core
 	// has not released yet.
 	outcomePendingRelease        = "pending_release"
+	outcomeTokenInUse            = "token_in_use"
 	outcomeGrantRecordListFailed = "grant_record_list_failed"
 	outcomeGrantRecordReadFailed = "grant_record_read_failed"
 	outcomeVPCReadFailed         = "vpc_read_failed"

@@ -149,11 +149,14 @@ type Authority struct {
 	MaxSkew time.Duration
 	Now     func() time.Time
 	Log     *slog.Logger
+	Started time.Time
 
 	// sessions holds the key sessions the decisions recorded, which
 	// RunSessions writes. It is set on first use, and a copy of the
 	// Authority made after that shares it.
 	sessions *sessionTable
+
+	spent *spentTokens
 }
 
 func (a *Authority) now() time.Time {
@@ -254,7 +257,7 @@ func (a *Authority) Authorize(ctx context.Context, id admission.Identity, req Au
 	return g, err
 }
 
-func (a *Authority) authorize(ctx context.Context, id admission.Identity, req AuthorizeRequest) (Grant, error) {
+func (a *Authority) authorize(ctx context.Context, id admission.Identity, req AuthorizeRequest) (_ Grant, err error) {
 	if err := a.caller(id); err != nil {
 		return Grant{}, err
 	}
@@ -267,9 +270,9 @@ func (a *Authority) authorize(ctx context.Context, id admission.Identity, req Au
 		return Grant{}, fmt.Errorf("%w: call issued at %v is outside the retry window", ErrInvalid, req.Issued)
 	}
 	var r *Record
-	var err error
+	var token *keyToken
 	if isKeyToken(req.Credential) {
-		r, err = a.matchKey(ctx, req, start)
+		r, token, err = a.matchKey(ctx, req, start)
 	} else {
 		r, err = a.match(ctx, req.Credential)
 	}
@@ -310,6 +313,16 @@ func (a *Authority) authorize(ctx context.Context, id admission.Identity, req Au
 			}
 			return a.grant(s, r, e, vpcID)
 		}
+	}
+	if token != nil {
+		if err := a.spentTokens().spend(token, id.PodUID+"/"+nonce, a.Started, a.now()); err != nil {
+			return Grant{}, err
+		}
+		defer func() {
+			if retry, ok := errors.AsType[*connectip.RetryAfterError](err); ok {
+				a.spentTokens().delay(token, a.now().Add(retry.After))
+			}
+		}()
 	}
 	for i := range list.Items {
 		s := &list.Items[i]
@@ -407,15 +420,16 @@ func (a *Authority) match(ctx context.Context, credential string) (*Record, erro
 // including a key no record holds and a key authorized for the VPC only on
 // other gateways; a key authorized only for another VPC is ErrForbidden, as
 // for a credential.
-func (a *Authority) matchKey(ctx context.Context, req AuthorizeRequest, now time.Time) (*Record, error) {
+func (a *Authority) matchKey(ctx context.Context, req AuthorizeRequest, now time.Time) (*Record, *keyToken, error) {
 	token, err := parseKeyToken(req.Credential)
 	if err != nil {
-		return nil, fmt.Errorf("%w: malformed key token: %w", connectip.ErrUnauthenticated, err)
+		return nil, nil, fmt.Errorf("%w: malformed key token: %w", connectip.ErrUnauthenticated, err)
 	}
 	var list corev1.SecretList
 	if err := a.Client.List(ctx, &list, client.InNamespace(a.Namespace),
 		client.MatchingLabels{LabelGrant: yes}); err != nil {
-		return nil, unavailable(outcomeGrantRecordListFailed, fmt.Errorf("%w: list grant records: %w", ErrUnavailable, err))
+		return nil, nil, unavailable(outcomeGrantRecordListFailed,
+			fmt.Errorf("%w: list grant records: %w", ErrUnavailable, err))
 	}
 	var holding []*Record
 	for i := range list.Items {
@@ -429,11 +443,11 @@ func (a *Authority) matchKey(ctx context.Context, req AuthorizeRequest, now time
 		}
 	}
 	if len(holding) == 0 {
-		return nil, fmt.Errorf("%w: public key %s is not authorized", connectip.ErrUnauthenticated, token.claims.Key)
+		return nil, nil, fmt.Errorf("%w: public key %s is not authorized", connectip.ErrUnauthenticated, token.claims.Key)
 	}
 	host := connectip.RequestHost(req.Authority)
 	if err := token.verify(publicKeyBytes(holding[0].PublicKey), req.VPC, host, now); err != nil {
-		return nil, fmt.Errorf("%w: key token of %s: %w", connectip.ErrUnauthenticated, token.claims.Key, err)
+		return nil, nil, fmt.Errorf("%w: key token of %s: %w", connectip.ErrUnauthenticated, token.claims.Key, err)
 	}
 	var found *Record
 	inVPC := false
@@ -446,20 +460,20 @@ func (a *Authority) matchKey(ctx context.Context, req AuthorizeRequest, now time
 			continue
 		}
 		if found != nil {
-			return nil, fmt.Errorf("%w: grants %s and %s both authorize key %s for VPC %s on %s", connectip.ErrForbidden,
+			return nil, nil, fmt.Errorf("%w: grants %s and %s both authorize key %s for VPC %s on %s", connectip.ErrForbidden,
 				found.Connector, r.Connector, token.claims.Key, req.VPC, host)
 		}
 		found = r
 	}
 	switch {
 	case !inVPC:
-		return nil, fmt.Errorf("%w: public key %s is not authorized for VPC %s", connectip.ErrForbidden,
+		return nil, nil, fmt.Errorf("%w: public key %s is not authorized for VPC %s", connectip.ErrForbidden,
 			token.claims.Key, req.VPC)
 	case found == nil:
-		return nil, fmt.Errorf("%w: key token of %s is for another gateway than its grants'",
+		return nil, nil, fmt.Errorf("%w: key token of %s is for another gateway than its grants'",
 			connectip.ErrUnauthenticated, token.claims.Key)
 	}
-	return found, nil
+	return found, token, nil
 }
 
 // current refuses a record that cannot authorize anything at now.
