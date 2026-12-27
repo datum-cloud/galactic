@@ -325,7 +325,8 @@ func TestNat66ICMPReturn_EchoReplyRestoresIdentifier(t *testing.T) {
 // translates, each quoting a different packet the shard sent. The tenant must
 // receive an error about the packet *it* sent: the quoted source and port or
 // Identifier restored, the outer destination its own, the type-specific word
-// (a Packet Too Big's MTU) passed through, and one checksum valid over it all.
+// (a Packet Too Big's MTU) passed through unless it is an MTU below 1280, and one
+// checksum valid over it all.
 func TestNat66ICMPReturn_TranslatesErrors(t *testing.T) {
 	router := netip.MustParseAddr("2001:db8:7777::1")
 
