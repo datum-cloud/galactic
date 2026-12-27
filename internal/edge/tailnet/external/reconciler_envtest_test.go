@@ -274,7 +274,9 @@ func TestKeyRotation(t *testing.T) {
 	}
 
 	src := f.newKey()
-	f.reconcile(et)
+	if res := f.reconcileResult(et); res.RequeueAfter != time.Minute {
+		t.Errorf("RequeueAfter = %s, want the auth key read again in 1m", res.RequeueAfter)
+	}
 	src.Data[keyName] = []byte("tskey-auth-2")
 	if err := f.c.Update(f.ctx, src); err != nil {
 		t.Fatal(err)

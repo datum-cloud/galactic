@@ -14,13 +14,18 @@ import (
 
 	jsonpatch "github.com/evanphx/json-patch/v5"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/yaml"
 
+	cloudv1alpha1 "go.datum.net/galactic/api/cloud/v1alpha1"
 	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/tailnet"
 	"go.datum.net/galactic/internal/edge/tailnet/external"
@@ -32,7 +37,8 @@ const (
 	// registers.
 	externalProviderID = "tailnet-external"
 	// authKeyField is the key of the auth key in its source Secret.
-	authKeyField = "authkey"
+	authKeyField  = "authkey"
+	authKeySecret = "corp-key"
 )
 
 // externalControlDir is the component that opts a cell into the
@@ -50,6 +56,7 @@ func startExternalControlFixture(t *testing.T) *policyFixture {
 		filepath.Join(repoRoot, "config", "tailnet", "external", "namespace.yaml"),
 		filepath.Join(repoRoot, "config", "tailnet", "external", "edgeprovider.yaml"),
 		filepath.Join(externalControlDir, "rbac.yaml"),
+		filepath.Join(externalControlDir, "policies.yaml"),
 	} {
 		f.apply(path)
 	}
@@ -174,7 +181,7 @@ func TestControlRunsExternalReconciler(t *testing.T) {
 	ctx := context.Background()
 
 	key := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: "corp-key"},
+		ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: authKeySecret},
 		Data:       map[string][]byte{authKeyField: []byte("tskey-auth-synthetic")},
 	}
 	f.create(key)
@@ -198,8 +205,8 @@ func TestControlRunsExternalReconciler(t *testing.T) {
 		t.Helper()
 		deadline := time.Now().Add(15 * time.Second)
 		for {
-			_, err := r.Reconcile(ctx, req)
-			if err == nil {
+			res, err := r.Reconcile(ctx, req)
+			if err == nil && res.RequeueAfter != time.Second {
 				return
 			}
 			if time.Now().After(deadline) {
@@ -248,7 +255,7 @@ func TestControlExternalAccess(t *testing.T) {
 	allowedCalls := append(
 		rbaccheck.Each(rbaccheck.Read, group, "", "externaltailnets", "externaltailnetreports",
 			"externaltailnetpeers", "edgeattachments", "edgeroutes", "edgeinstances", "edgeservices", "vpcs", "vpcattachments"),
-		rbaccheck.Each(rbaccheck.Read, "", "", "secrets")...)
+		rbaccheck.Each([]string{rbaccheck.Get}, "", externalNS, "secrets")...)
 	allowedCalls = append(allowedCalls,
 		rbaccheck.Each([]string{rbaccheck.Patch, rbaccheck.Update}, group, tenantNS, "externaltailnets")...)
 	allowedCalls = append(allowedCalls,
@@ -263,6 +270,13 @@ func TestControlExternalAccess(t *testing.T) {
 		rbaccheck.Each([]string{rbaccheck.Delete, "deletecollection"}, group, externalNS, "externaltailnetpeers")...)
 	denied := rbaccheck.Each([]string{rbaccheck.Create, rbaccheck.Update, rbaccheck.Delete}, "", tenantNS,
 		"secrets")
+	for _, ns := range []string{"", tenantNS, gatewayNS, tailnetNS} {
+		denied = append(denied, rbaccheck.Each(rbaccheck.Read, "", ns, "secrets")...)
+	}
+	denied = append(denied, rbaccheck.Each([]string{rbaccheck.List, rbaccheck.Watch}, "", externalNS, "secrets")...)
+	denied = append(denied, rbaccheck.Each([]string{rbaccheck.Create}, group, "", "externaltailnets")...)
+	denied = append(denied, rbaccheck.Each([]string{rbaccheck.Update, rbaccheck.Patch}, "rbac.authorization.k8s.io",
+		"", "rolebindings")...)
 	denied = append(denied, rbaccheck.Each([]string{rbaccheck.Create, rbaccheck.Update, rbaccheck.Delete}, group,
 		tenantNS, "externaltailnetreports")...)
 	denied = append(denied, rbaccheck.Each([]string{rbaccheck.Create, rbaccheck.Update}, group,
@@ -277,4 +291,139 @@ func TestControlExternalAccess(t *testing.T) {
 	listener := tailnet.DesiredSlotListener(f.slots, 0)
 	listener.Spec.ProviderRef.Name = externalProviderID
 	refused(t, "external provider EdgeListener", createAs(f.control, listener))
+}
+
+func (f *policyFixture) startExternalReconciler(interval time.Duration) {
+	f.t.Helper()
+	mgr, err := ctrl.NewManager(actingAs(f.cfg, controlSA), ctrl.Options{
+		Scheme:                 f.control.Scheme(),
+		Metrics:                metricsserver.Options{BindAddress: "0"},
+		HealthProbeBindAddress: "0",
+		Controller:             config.Controller{SkipNameValidation: new(true)},
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	r := &external.Reconciler{Client: f.control, Reader: mgr.GetClient(), Provider: externalProviderID,
+		ProviderNamespace: externalNS, KeyInterval: interval}
+	if err := r.SetupWithManager(mgr); err != nil {
+		f.t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	f.t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			f.t.Errorf("manager: %v", err)
+		}
+	})
+}
+
+func (f *policyFixture) eventually(what string, cond func() bool) {
+	f.t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			f.t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func (f *policyFixture) exists(namespace, name string, obj client.Object) bool {
+	f.t.Helper()
+	err := f.admin.Get(context.Background(), types.NamespacedName{Namespace: namespace, Name: name}, obj)
+	if client.IgnoreNotFound(err) != nil {
+		f.t.Fatal(err)
+	}
+	return err == nil
+}
+
+func (f *policyFixture) externalTailnet(vpc *cloudv1alpha1.VPC, name, prefix string) *galacticv1alpha1.ExternalTailnet {
+	return &galacticv1alpha1.ExternalTailnet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: vpc.Namespace, Name: name},
+		Spec: galacticv1alpha1.ExternalTailnetSpec{
+			VPCRef:             galacticv1alpha1.EdgeVPCReference{Name: vpc.Name, UID: string(vpc.UID)},
+			AuthKeySecretRef:   galacticv1alpha1.ExternalTailnetSecretKeyReference{Name: authKeySecret, Key: authKeyField},
+			Tags:               []string{"tag:datum-test"},
+			AdvertisedPrefixes: []string{prefix},
+		},
+	}
+}
+
+func TestControlReadsAuthKeysOnlyBesideExternalTailnets(t *testing.T) {
+	f := startExternalControlFixture(t)
+	ctx := context.Background()
+	const branchNS = "branch"
+	f.create(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: branchNS}})
+	vpc := &cloudv1alpha1.VPC{
+		ObjectMeta: metav1.ObjectMeta{Namespace: branchNS, Name: "prod"},
+		Spec:       cloudv1alpha1.VPCSpec{Networks: []cloudv1alpha1.Network{"2001:db8:9::/48"}},
+	}
+	f.create(vpc)
+	src := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: branchNS, Name: authKeySecret},
+		Data:       map[string][]byte{authKeyField: []byte("tskey-auth-1")},
+	}
+	f.create(src)
+	other := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: authKeySecret}}
+	f.create(other)
+
+	f.startExternalReconciler(500 * time.Millisecond)
+	first := f.externalTailnet(vpc, "first", "2001:db8:9:1::/64")
+	f.create(first)
+	copied := func(et *galacticv1alpha1.ExternalTailnet, want string) func() bool {
+		return func() bool {
+			var cp corev1.Secret
+			return f.exists(externalNS, external.KeyCopyName(et.UID), &cp) &&
+				string(cp.Data[external.KeyCopyDataKey]) == want
+		}
+	}
+	f.eventually("the first key copy", copied(first, "tskey-auth-1"))
+
+	src.Data[authKeyField] = []byte("tskey-auth-2")
+	allowed(t, "rotate the auth key", f.admin.Update(ctx, src))
+	f.eventually("the rotated key copy", copied(first, "tskey-auth-2"))
+
+	refused(t, "bind the reader in a namespace without an ExternalTailnet",
+		createAs(f.control, external.DesiredKeyReaderBinding(tenantNS)), "no params found")
+	if err := f.control.Get(ctx, client.ObjectKeyFromObject(other), &corev1.Secret{}); !apierrors.IsForbidden(err) {
+		t.Errorf("read a Secret in a namespace without an ExternalTailnet: want forbidden, got %v", err)
+	}
+	for what, change := range map[string]func(*rbacv1.RoleBinding){
+		"under another name": func(b *rbacv1.RoleBinding) { b.Name = "other" },
+		"to another role":    func(b *rbacv1.RoleBinding) { b.RoleRef.Name = controlSA },
+		"for another account": func(b *rbacv1.RoleBinding) {
+			b.Subjects[0].Name = providerSA
+		},
+		"for a second account": func(b *rbacv1.RoleBinding) {
+			b.Subjects = append(b.Subjects, rbacv1.Subject{Kind: rbacv1.ServiceAccountKind,
+				Namespace: tailnetNS, Name: providerSA})
+		},
+	} {
+		b := external.DesiredKeyReaderBinding(branchNS)
+		change(b)
+		refused(t, "bind "+what, createAs(f.control, b), "tailnet-control binds only")
+	}
+
+	second := f.externalTailnet(vpc, "second", "2001:db8:9:2::/64")
+	f.create(second)
+	f.eventually("the second key copy", copied(second, "tskey-auth-2"))
+	gone := func(et *galacticv1alpha1.ExternalTailnet) func() bool {
+		return func() bool {
+			return !f.exists(branchNS, et.Name, &galacticv1alpha1.ExternalTailnet{}) &&
+				!f.exists(externalNS, external.KeyCopyName(et.UID), &corev1.Secret{})
+		}
+	}
+	allowed(t, "delete the first ExternalTailnet", f.admin.Delete(ctx, first))
+	f.eventually("the first ExternalTailnet released", gone(first))
+	if !f.exists(branchNS, external.KeyReaderName, &rbacv1.RoleBinding{}) {
+		t.Error("the RoleBinding went while an ExternalTailnet still needs it")
+	}
+	allowed(t, "delete the second ExternalTailnet", f.admin.Delete(ctx, second))
+	f.eventually("the second ExternalTailnet released", gone(second))
+	if f.exists(branchNS, external.KeyReaderName, &rbacv1.RoleBinding{}) {
+		t.Error("the RoleBinding outlived the namespace's last ExternalTailnet")
+	}
 }

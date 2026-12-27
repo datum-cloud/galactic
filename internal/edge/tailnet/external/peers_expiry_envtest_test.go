@@ -61,6 +61,7 @@ func TestTranslatedPeerExpiry(t *testing.T) {
 	start := time.Now().Truncate(time.Second)
 	now := start
 	f.r.Now = func() time.Time { return now }
+	f.r.KeyInterval = 2 * PeerRetention
 	et := f.newTranslated("expiry", f.vpc)
 	f.reconcile(et)
 	prefix, ok := RoutePrefix(f.tailnet(et))
@@ -124,6 +125,7 @@ func TestTranslatedPeerExpiryWaitsForSyncingInstance(t *testing.T) {
 	start := time.Now().Truncate(time.Second)
 	now := start
 	f.r.Now = func() time.Time { return now }
+	f.r.KeyInterval = 2 * PeerRetention
 	et := f.newTranslated("outage", f.vpc)
 	f.reconcile(et)
 	a := f.seePeer(et, "nPEERA", now)
@@ -131,8 +133,9 @@ func TestTranslatedPeerExpiryWaitsForSyncingInstance(t *testing.T) {
 	f.reconcile(et)
 
 	now = start.Add(48 * time.Hour)
-	if res := f.reconcileResult(et); res.RequeueAfter != 0 {
-		t.Errorf("RequeueAfter = %s with no instance syncing, want 0", res.RequeueAfter)
+	if res := f.reconcileResult(et); res.RequeueAfter != f.r.KeyInterval {
+		t.Errorf("RequeueAfter = %s with no instance syncing, want only the auth key's %s", res.RequeueAfter,
+			f.r.KeyInterval)
 	}
 	if !f.hasPeer(a) || !f.hasPeer(legacy) {
 		t.Fatal("a peer was deleted while no instance synced")

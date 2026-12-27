@@ -33,6 +33,7 @@ const (
 	tailnetExternalNS = "tailnet-external"
 	// tailnetProviderSA is the ServiceAccount both providers run as.
 	tailnetProviderSA = "tailnet-provider"
+	tailnetControlSA  = "tailnet-control"
 )
 
 // tailnetBundles are the kustomizations config/tailnet ships, and the
@@ -82,6 +83,7 @@ func TestTailnetBundles(t *testing.T) {
 			t.Fatalf("%s renders nothing", b.dir)
 		}
 		checkSecretsScope(t, b.dir, objs, tailnetExternalNS, tailnetProviderSA)
+		checkSecretsScope(t, b.dir, objs, tailnetHostedNS, tailnetControlSA)
 		for _, obj := range objs {
 			id := b.dir + ": " + obj.GetKind() + " " + obj.GetName()
 			checkApproval(t, id, obj, b.approves)
@@ -305,8 +307,9 @@ func checkSecretsScope(t *testing.T, dir string, objs []*unstructured.Unstructur
 		if !grantsSecrets[roleKey{b.RoleRef.Kind, roleNS, b.RoleRef.Name}] {
 			continue
 		}
-		if kind == "ClusterRoleBinding" || obj.GetNamespace() != namespace {
-			t.Errorf("%s: %s %s gives %s/%s Secrets outside %s", dir, kind, obj.GetName(), namespace, name, namespace)
+		if kind == "ClusterRoleBinding" || obj.GetNamespace() != tailnetExternalNS {
+			t.Errorf("%s: %s %s gives %s/%s Secrets outside %s", dir, kind, obj.GetName(), namespace, name,
+				tailnetExternalNS)
 		}
 	}
 }
