@@ -3,6 +3,7 @@
 Start with the [system overview](../overview.md) and the component guide for the
 code you will change. [Coding conventions](conventions.md) define the repository's
 rules; [documentation maintenance](documentation.md) explains where docs belong.
+Coding agents also follow [Contribute as an agent](agents.md).
 
 ## Tools and environment
 
@@ -46,7 +47,8 @@ environment setup. Tests that need an API server use `KUBEBUILDER_ASSETS` from
 controller-runtime's setup-envtest tool. Read test skip messages as missing
 coverage, not passed assertions.
 
-Before every PR:
+Before every PR, run the following. Coding agents instead run focused checks
+and rely on GitHub CI, as [Contribute as an agent](agents.md) describes.
 
 ```sh
 task ci
