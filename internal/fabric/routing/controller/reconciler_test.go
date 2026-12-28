@@ -577,8 +577,10 @@ func TestSummarizePeers(t *testing.T) {
 		ready       metav1.ConditionStatus
 		wantMessage string
 	}{
-		{"all established", []networkv1alpha1.BGPPeer{peer("a", ref, est), peer("b", sel, est)}, 2, 2,
+		{"all established", []networkv1alpha1.BGPPeer{peer("a", ref, est), peer("b", ref, est)}, 2, 2,
 			metav1.ConditionTrue, "2 of 2 peers Established"},
+		{"selector peers are not counted", []networkv1alpha1.BGPPeer{peer("a", ref, est), peer("s", sel, active)},
+			1, 1, metav1.ConditionTrue, "1 of 1 peers Established"},
 		{"one down, one foreign", []networkv1alpha1.BGPPeer{peer("a", ref, est), peer("b", ref, active),
 			peer("c", other, est)}, 2, 1, metav1.ConditionFalse, "1 of 2 peers Established"},
 		{"no state yet", []networkv1alpha1.BGPPeer{peer("a", ref, "")}, 1, 0, metav1.ConditionFalse,

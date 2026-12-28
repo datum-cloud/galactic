@@ -525,7 +525,7 @@ const (
 func summarizePeers(router *networkv1alpha1.BGPRouter, peers []networkv1alpha1.BGPPeer) {
 	var total, established int32
 	for i := range peers {
-		if !peers[i].TargetsRouter(router) {
+		if !peers[i].RefersToRouter(router) {
 			continue
 		}
 		total++
@@ -629,12 +629,35 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		UpdateFunc:  func(e event.UpdateEvent) bool { return e.ObjectOld.GetUID() != e.ObjectNew.GetUID() },
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
+	// A peer's session state refreshes the router it names, and only that one.
+	peerRouter := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
+		peer, ok := o.(*networkv1alpha1.BGPPeer)
+		if !ok || peer.Spec.RouterRef == nil {
+			return nil
+		}
+		return []reconcile.Request{{NamespacedName: types.NamespacedName{
+			Namespace: peer.Namespace, Name: peer.Spec.RouterRef.Name}}}
+	})
+	sessionStateChanged := predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldPeer, ok1 := e.ObjectOld.(*networkv1alpha1.BGPPeer)
+			newPeer, ok2 := e.ObjectNew.(*networkv1alpha1.BGPPeer)
+			return ok1 && ok2 && oldPeer.Status.SessionState != newPeer.Status.SessionState
+		},
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("fabric-router-revisions").
 		For(&networkv1alpha1.BGPRouter{}).
 		Owns(&networkv1alpha1.FabricRouterRevision{}).
 		Watches(&networkv1alpha1.BGPRouter{}, namespaceRouters).
-		Watches(&networkv1alpha1.BGPPeer{}, namespaceRouters).
+		// A peer's spec compiles into its router's revision. Its status,
+		// which the node agent rewrites with each session change, does
+		// not, so only the router's own summary follows it.
+		Watches(&networkv1alpha1.BGPPeer{}, namespaceRouters, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&networkv1alpha1.BGPPeer{}, peerRouter, builder.WithPredicates(sessionStateChanged)).
 		Watches(&networkv1alpha1.BGPPeerProfile{}, namespaceRouters).
 		Watches(&networkv1alpha1.BGPPolicy{}, namespaceRouters).
 		Watches(&networkv1alpha1.BGPPrefixList{}, namespaceRouters).

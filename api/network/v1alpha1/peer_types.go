@@ -5,7 +5,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 )
 
 // BGPPeerState represents the BGP Finite State Machine state of a session.
@@ -383,24 +382,12 @@ func (s *BGPPeerStatus) updatePeerConditions(state BGPPeerState, gen int64, idle
 	meta.SetStatusCondition(&s.Conditions, ready)
 }
 
-// TargetsRouter reports whether the peer targets router, by routerRef or by a
-// routerSelector that matches the router's labels. Peer and router must be in
-// the same namespace. An invalid selector matches nothing.
-func (p *BGPPeer) TargetsRouter(router *BGPRouter) bool {
-	if p.Namespace != router.Namespace {
-		return false
-	}
-	if p.Spec.RouterRef != nil && p.Spec.RouterRef.Name == router.Name {
-		return true
-	}
-	if p.Spec.RouterSelector == nil {
-		return false
-	}
-	sel, err := metav1.LabelSelectorAsSelector(&metav1.LabelSelector{
-		MatchLabels:      p.Spec.RouterSelector.MatchLabels,
-		MatchExpressions: p.Spec.RouterSelector.MatchExpressions,
-	})
-	return err == nil && sel.Matches(labels.Set(router.Labels))
+// RefersToRouter reports whether the peer names router in routerRef, in the
+// same namespace. A routerSelector does not count: the fabric compiler
+// configures a classed router's peers by routerRef only, so a selector peer
+// is never in FRR for that router.
+func (p *BGPPeer) RefersToRouter(router *BGPRouter) bool {
+	return p.Namespace == router.Namespace && p.Spec.RouterRef != nil && p.Spec.RouterRef.Name == router.Name
 }
 
 // SetSessionState records the BGP FSM state and the matching Ready condition.

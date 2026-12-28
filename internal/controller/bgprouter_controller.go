@@ -352,13 +352,6 @@ func (r *BGPRouterReconciler) updatePeerStatuses(
 ) {
 	logger := log.FromContext(ctx)
 
-	// A classed router runs in FRR, and the fabric config agent on its node
-	// writes its peers' status from FRR. Writing it here too would have two
-	// writers claim one peer.
-	if router.Spec.RouterClassName != nil {
-		return
-	}
-
 	// Build a lookup map by normalized peer address so IPv6 variants
 	// (e.g. 2001:db8:01fb::2 vs 2001:db8:1fb::2) match.
 	stateByAddr := make(map[string]model.PeerStatus, len(rs.Peers))

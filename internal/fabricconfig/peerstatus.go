@@ -24,6 +24,9 @@ import (
 // the only way to see them.
 const defaultPeerStatusInterval = 15 * time.Second
 
+// unknownState is the session state of a peer FRR no longer reports.
+const unknownState networkv1alpha1.BGPPeerState = "Unknown"
+
 // neighborStates maps `show bgp neighbors json` to each neighbor's BGP state
 // by normalized address. A neighbor FRR names by interface, not address, has
 // no entry.
@@ -91,7 +94,7 @@ func (d *DeploymentAgent) ReportPeerStatus(ctx context.Context) error {
 	var errs []error
 	for i := range peers.Items {
 		peer := &peers.Items[i]
-		if !peer.TargetsRouter(&router) {
+		if !peer.RefersToRouter(&router) {
 			continue
 		}
 		addr, err := netip.ParseAddr(peer.Spec.Address)
@@ -100,7 +103,12 @@ func (d *DeploymentAgent) ReportPeerStatus(ctx context.Context) error {
 		}
 		state, ok := states[addr.Unmap()]
 		if !ok {
-			continue
+			// FRR no longer reports the session, as when it restarts or the
+			// peer was removed. A peer that had a state must not keep it.
+			if peer.Status.SessionState == "" {
+				continue
+			}
+			state = unknownState
 		}
 		want := peerStatusFor(peer, state)
 		if want == nil {
@@ -108,7 +116,7 @@ func (d *DeploymentAgent) ReportPeerStatus(ctx context.Context) error {
 		}
 		before := peer.DeepCopy()
 		peer.Status = *want
-		if err := d.Client.Status().Patch(ctx, peer, client.MergeFrom(before)); err != nil &&
+		if err := d.Client.Status().Patch(ctx, peer, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil &&
 			!apierrors.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("write BGPPeer %s status: %w", peer.Name, err))
 		}

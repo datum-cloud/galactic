@@ -17,7 +17,7 @@ the agent reading ConfigMaps at all.
 | CRDs                  | `config/crd`                                          | `BGPRouter` and the objects it reads, plus `FabricRouterRevision`, `FabricRouterDeployment`, `FabricReleaseAuthorization`, `FabricRolloutPolicy`, `FabricEndpoint` and `FabricTopology`. Needs Kubernetes 1.32 or later.                   |
 | Revision compiler     | `config/fabric-router-controller` and its `base/`     | `fabric-router-controller run` compiles every fabric-class `BGPRouter` into immutable revisions and reports the result on the router. It writes no FRR.                                                                                    |
 | Rollout manager       | `config/fabric-router-controller/components/rollout`  | Adds `--rollout`: one `FabricRouterDeployment` per compiled router, and the controller that runs release authorizations.                                                                                                                   |
-| Node agent activation | `config/fabric-router/components/activation`          | `fabric-config-agent` acts on its node's deployment: stages candidates, and on the CRD source activates the active revision. Adds a host state directory and `/etc/machine-id`.                                                            |
+| Node agent activation | `config/fabric-router/components/activation`          | `fabric-config-agent` acts on its node's deployment: stages candidates, and on the CRD source activates the active revision. Reports FRR's session state on the status of its router's peers. Adds a host state directory and `/etc/machine-id`.                                                            |
 | Topology generator    | `config/fabric-router-controller/components/topology` | Adds `--topology`: generates `BGPPeer`s from `FabricTopology` relationships and `FabricEndpoint` records, with its own RBAC, which writes peers only in `galactic-system`. Optional; see [Generating peers from a topology](#generating-peers-from-a-topology). |
 
 Install the first four in that order; the topology generator can come at any
@@ -72,6 +72,12 @@ Every fabric-router pod shares one ServiceAccount, so an admission policy, not
 RBAC, keeps a node from reporting for another: the agent may write only the
 status of the deployment targeting the Node its token is bound to, by name and
 UID.
+
+That does not hold for peer status. The agent also patches `bgppeers/status`
+for the peers that name its router, and no policy can tie a node to its
+router's peers, so a compromised node could write session state for any peer
+in the namespace. Treat peer status as reporting, never as an input to a
+decision that needs a trustworthy source.
 
 ### Enrolling a node
 

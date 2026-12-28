@@ -82,7 +82,8 @@ func TestReportPeerStatus(t *testing.T) {
 	other := networkv1alpha1.RouterTarget{RouterRef: &networkv1alpha1.RouterRef{Name: "other"}}
 	agent, c := peerAgent(t, frrNeighbors, testRouter(classed()),
 		testPeer("up", "192.0.2.1", ref),
-		testPeer("active", "2001:0db8:0:0:0:0:0:2", sel), // another spelling of the same address
+		testPeer("active", "2001:0db8:0:0:0:0:0:2", ref), // another spelling of the same address
+		testPeer("selected", "192.0.2.1", sel),           // a selector peer is never in this router's FRR
 		testPeer("idle", "192.0.2.3", ref),
 		testPeer("absent", "192.0.2.9", ref),    // FRR has no such neighbor
 		testPeer("foreign", "192.0.2.1", other)) // another router's peer, same address
@@ -107,7 +108,7 @@ func TestReportPeerStatus(t *testing.T) {
 				st.SessionState, ready, st.ObservedGeneration, want.state, want.ready, want.reason)
 		}
 	}
-	for _, name := range []string{"absent", "foreign"} {
+	for _, name := range []string{"absent", "foreign", "selected"} {
 		if st := peerStatus(t, c, name); st.SessionState != "" || len(st.Conditions) != 0 {
 			t.Errorf("%s: status written: %+v", name, st)
 		}
@@ -154,5 +155,46 @@ func TestReportPeerStatusSkipsUnclassedRouter(t *testing.T) {
 	}
 	if st := peerStatus(t, c, "up"); st.SessionState != "" {
 		t.Errorf("wrote %q for a peer of an unclassed router", st.SessionState)
+	}
+}
+
+// TestReportPeerStatusClearsVanishedSession checks a peer FRR stops reporting
+// does not keep its old Established state.
+func TestReportPeerStatusClearsVanishedSession(t *testing.T) {
+	ref := networkv1alpha1.RouterTarget{RouterRef: &networkv1alpha1.RouterRef{Name: depNode}}
+	agent, c := peerAgent(t, frrNeighbors, testRouter(classed()), testPeer("up", "192.0.2.1", ref))
+	ctx := context.Background()
+	if err := agent.ReportPeerStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	agent.BGP = &fakeBGP{neighbors: `{}`}
+	if err := agent.ReportPeerStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	st := peerStatus(t, c, "up")
+	ready := meta.FindStatusCondition(st.Conditions, networkv1alpha1.ConditionTypeReady)
+	if st.SessionState != unknownState || ready == nil || ready.Status != metav1.ConditionFalse {
+		t.Errorf("state %q ready %v after FRR dropped the session, want Unknown and Ready=False", st.SessionState, ready)
+	}
+}
+
+// TestPeerHasOneWriter checks that for any router exactly one of galactic-router
+// and this agent writes its peers' status: galactic-router owns a router
+// exactly when IsLegacyOwned says so, and the agent writes only the others.
+func TestPeerHasOneWriter(t *testing.T) {
+	ref := networkv1alpha1.RouterTarget{RouterRef: &networkv1alpha1.RouterRef{Name: depNode}}
+	for name, class := range map[string]*string{"classed": classed(), "unclassed": nil} {
+		t.Run(name, func(t *testing.T) {
+			router := testRouter(class)
+			agent, c := peerAgent(t, frrNeighbors, router, testPeer("up", "192.0.2.1", ref))
+			if err := agent.ReportPeerStatus(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			agentWrites := peerStatus(t, c, "up").SessionState != ""
+			if agentWrites == networkv1alpha1.IsLegacyOwned(router) {
+				t.Errorf("agent writes %v, galactic-router owns %v: want exactly one writer", agentWrites,
+					networkv1alpha1.IsLegacyOwned(router))
+			}
+		})
 	}
 }
