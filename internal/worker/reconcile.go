@@ -251,6 +251,12 @@ func (w *Worker) reconcileHost(ctx context.Context, vpc string) error {
 		if err := w.withdrawAdvertisements(ctx, vpc); err != nil {
 			return err
 		}
+		// A scope with no VRF may be waiting for the CNI ADD that creates it,
+		// so its record is released only once it has stayed empty for
+		// HostGrace, and Worker keeps tracking it until then.
+		if !w.unusedFor(vpc, false) {
+			return nil
+		}
 		w.forgetScope(vpc)
 		w.releaseRecord(vpc)
 		return nil

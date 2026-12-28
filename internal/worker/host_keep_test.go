@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go.datum.net/galactic/internal/ownership"
+	"go.datum.net/galactic/internal/worker/module"
 )
 
 // keepingHost is a fakeHostState whose Reclaim keeps a VPC's state without
@@ -140,4 +141,27 @@ func TestHostReleasesRecordOfReclaimedVPC(t *testing.T) {
 	if after := e.fenceOwner(vpcB); after.Generation <= before.Generation {
 		t.Fatalf("generation %d after release, want more than %d", after.Generation, before.Generation)
 	}
+}
+
+// TestHostKeepsRecordOfEmptyScopeUntilGrace keeps the record of a scope with
+// no VRF, which may be waiting for a CNI ADD to create it, until it has stayed
+// empty for the grace.
+func TestHostKeepsRecordOfEmptyScopeUntilGrace(t *testing.T) {
+	e, _ := hostEnv(t)
+	dead := ownership.WorkerOwnerPrefix + "node-a:dead"
+	tk, err := e.fence.Claim(module.Scope{VPC: vpcB}.Name(), dead)
+	e.mustOK(err)
+	_, err = e.fence.CommitSnapshot(tk, func() error { return nil })
+	e.mustOK(err)
+	e.start()
+	e.w.HostChanged(vpcB)
+	e.idle()
+	if owner := e.fenceOwner(vpcB).Owner; owner != dead {
+		t.Fatalf("owner %q of an empty scope inside the grace, want %q", owner, dead)
+	}
+	e.clock.Advance(time.Minute)
+	e.w.HostChanged(vpcB)
+	e.eventually("the record of the scope that stayed empty released", func() bool {
+		return e.fenceOwner(vpcB).Owner == ""
+	})
 }

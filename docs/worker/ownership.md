@@ -188,7 +188,7 @@ CNI and garbage collection.
   time, up to 10 minutes, and starts over when the VPC is in use again. Once a
   reclaim has removed the state, Worker leaves a scope it owned unowned, so
   later resyncs no longer visit it. The generation still advances, so a ticket
-  issued earlier stays refused.
+  issued earlier stays refused. A scope Worker owns that has no VRF, which may be waiting for a CNI ADD to create it, is released the same way only after it has stayed empty for `--host-grace`.
 - **GC transfer.** galactic-router's GC (`maintenance.Guard.Reclaim`) and the
   installer's `vrf_table` repair refuse a scope a Worker incarnation owns
   (`ownership.ErrWorkerOwned`) and keep doing their work everywhere else. A
