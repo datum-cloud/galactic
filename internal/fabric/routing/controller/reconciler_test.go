@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -602,5 +604,28 @@ func TestSummarizePeers(t *testing.T) {
 				t.Errorf("Ready %+v, want %s %q at generation 2", ready, tc.ready, tc.wantMessage)
 			}
 		})
+	}
+}
+
+// TestStatusPatchSendsWholePeerSummary checks a change to one peer count
+// still sends both, since the API refuses a peers object missing either.
+func TestStatusPatchSendsWholePeerSummary(t *testing.T) {
+	before := &networkv1alpha1.BGPRouter{}
+	after := before.DeepCopy()
+	after.Status.Peers.Total = 1
+	data, err := statusPatch(before, after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Status struct {
+			Peers map[string]int32 `json:"peers"`
+		} `json:"status"`
+	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]int32{"total": 1, "established": 0}; !equality.Semantic.DeepEqual(got.Status.Peers, want) {
+		t.Errorf("patch %s sends peers %v, want %v", data, got.Status.Peers, want)
 	}
 }

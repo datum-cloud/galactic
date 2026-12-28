@@ -11,6 +11,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -599,7 +600,33 @@ func (r *Reconciler) patchStatus(ctx context.Context, before, router *networkv1a
 	if equality.Semantic.DeepEqual(before.Status, router.Status) {
 		return nil
 	}
-	return r.Status().Patch(ctx, router, client.MergeFrom(before))
+	data, err := statusPatch(before, router)
+	if err != nil {
+		return err
+	}
+	return r.Status().Patch(ctx, router, client.RawPatch(types.MergePatchType, data))
+}
+
+// statusPatch returns the JSON merge patch from before to router. A merge
+// patch carries only the fields that changed, but the stored status may have
+// no peers object yet, and the schema requires both of its counts, so a
+// change to one count alone would be refused. The patch sends the whole
+// object whenever it sends any of it.
+func statusPatch(before, router *networkv1alpha1.BGPRouter) ([]byte, error) {
+	data, err := client.MergeFrom(before).Data(router)
+	if err != nil {
+		return nil, err
+	}
+	var patch map[string]any
+	if err := json.Unmarshal(data, &patch); err != nil {
+		return nil, err
+	}
+	if status, ok := patch["status"].(map[string]any); ok {
+		if _, ok := status["peers"]; ok {
+			status["peers"] = router.Status.Peers
+		}
+	}
+	return json.Marshal(patch)
 }
 
 // SetupWithManager watches fabric routers, the revisions they control, and
