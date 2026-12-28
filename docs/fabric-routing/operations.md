@@ -650,7 +650,7 @@ Each carries a `runbook_url` into infra's galactic runbook, anchored at the
 alert's name. Only the leader exports the fleet, and a leader change leaves
 its series absent for up to about a minute, so the rules read each series'
 last value over 2 minutes and aggregate away only `pod` and `instance`, the
-labels that differ between the two replicas: a leader change neither resets a
+labels that differ between replicas: a leader change neither resets a
 pending alert nor resolves a firing one, and an alert on a deleted deployment
 or a finished release clears up to 2 minutes late. Every other label is kept,
 so where the rules run centrally over many clusters an alert carries its

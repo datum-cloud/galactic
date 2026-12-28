@@ -94,7 +94,7 @@ spec:
               readOnly: true
       volumes:
         # The gateway's identity: a client of every node sidecar and the
-        # server of the debug service, shared by any replicas.
+        # server of the debug service, shared by every replica.
         - name: fabric-api-tls
           csi:
             driver: csi.cert-manager.io

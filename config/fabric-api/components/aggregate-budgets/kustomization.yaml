@@ -11,7 +11,7 @@
 # (config/fabric-router/components/fabric-api-permits): the gateway sends a
 # probe to no other node. From then on every probe in the cell, operator,
 # FabricQuery and Looking Glass, is charged to the cell's budgets, and each
-# gateway start or failover refuses probes for 125 seconds while the leader
+# gateway start (the base runs one replica, so every pod restart) refuses probes for 125 seconds while the leader
 # serves its recovery hold. The limits are the contract's defaults; an
 # overlay may lower any of them with the gateway's limit flags, never raise
 # one. See docs/fabric-api/configuration.md#aggregate-probe-budgets.

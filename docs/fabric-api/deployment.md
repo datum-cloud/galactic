@@ -115,7 +115,7 @@ pods, which restarts FRR. Create it first.
 
 `config/fabric-api/base/` holds the gateway Deployment, its ClusterIP Service
 and the janitor CronJob. The gateway runs one replica: while its pod restarts or is
-rescheduled, operator debug calls fail until it is ready, and `FabricQuery` work resumes
+rescheduled, operator debug calls fail until it is ready, probes stop for the 125 second recovery hold when aggregate budgets are on, and `FabricQuery` work resumes
 from the API objects. Leader election stays on, so a rollout that briefly runs two pods
 still elects one leader. It is not applied
 by anything by default because it needs per-cell values: the ConfigMap above and
