@@ -37,9 +37,11 @@ updates that copy.
 
 The [Fabric API metrics reference](../observability/fabric-api.md) defines each node and gateway metric, its type and meaning. [Telemetry and diagnosis](#telemetry-and-diagnosis) explains how to use them.
 
-## Rollout
+## Placement
 
 The `fabric-api` base, which runs the `fabric-api-gateway` Deployment, makes no control-plane placement choice. To keep its pod off control-plane nodes, include `config/components/avoid-control-plane`; see [Keeping the controllers off control-plane nodes](../controller/README.md#keeping-the-controllers-off-control-plane-nodes).
+
+## Rollout
 
 The `fabric-api` sidecar lives in the `fabric-router` pod, and `/run/frr` stays a
 pod-scoped `emptyDir` so FRR's sockets are never exposed beyond the pod. The cost
