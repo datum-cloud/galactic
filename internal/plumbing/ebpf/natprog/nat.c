@@ -332,6 +332,21 @@ static long (*bpf_xdp_adjust_tail)(void *ctx, int delta) = (void *) BPF_FUNC_xdp
 #define NAT_ICMP_BURST 100
 #define NAT_ICMP_COST_NS (1000000000ULL / NAT_ICMP_RATE)
 
+// The ICMP errors this shard translates and passes on, in either direction and
+// over either family, are limited per VM rather than per CPU: NAT_XLATE_ICMP_RATE
+// errors a second with a burst of NAT_XLATE_ICMP_BURST, for each tenant address
+// and direction, per CPU. The rate sits far above what Path MTU discovery needs,
+// since a sender sends one error per oversized packet and then shrinks its
+// packets. See icmp_xlate_bucket.
+#define NAT_XLATE_ICMP_RATE 100
+#define NAT_XLATE_ICMP_BURST 50
+#define NAT_XLATE_ICMP_COST_NS (1000000000ULL / NAT_XLATE_ICMP_RATE)
+
+// The direction half of an icmp_xlate_key: an error the internet sent toward a
+// VM, and one a VM sent toward the internet.
+#define NAT_XLATE_DIR_INBOUND 0
+#define NAT_XLATE_DIR_OUTBOUND 1
+
 // The IPv6 and IPv4 fixed header sizes, and the difference a NAT64 translation
 // adds to or removes from the front of a packet.
 #define NAT_IP6HDR_LEN 40
@@ -555,7 +570,12 @@ enum nat_drop_reason {
 	// A dedicated egress flow that selects an exit address the operator has
 	// suspended, or a packet addressed to one.
 	DROP_REASON_NAT_EXIT_SUSPENDED       = 29,
-	DROP_REASON_NAT_COUNT                = 30,
+	// A translated ICMP error, in either direction, refused because its VM has
+	// used up its icmp_xlate_bucket. Counted apart from
+	// DROP_REASON_NAT_ICMP_RATE_LIMITED, which covers the ICMP the shard emits
+	// on its own behalf.
+	DROP_REASON_NAT_ICMP_XLATE_RATE_LIMITED = 30,
+	DROP_REASON_NAT_COUNT                = 31,
 };
 
 // Source filter modes, stored in src_filter_config.mode. The array's zero
@@ -821,6 +841,31 @@ struct {
 	__type(key, __u32);
 	__type(value, struct icmp_bucket);
 } icmp_rate_bucket SEC(".maps");
+
+// struct icmp_xlate_key names one VM's bucket: the tenant's SRv6 SID and its
+// address, so two tenants that overlap on an address stay apart, and the
+// direction, so a flood one way leaves the other open. It has no padding the
+// compiler would add, so a lookup of an equal key finds the same entry.
+struct icmp_xlate_key {
+	__u8 usid[16];
+	__u8 addr[16];
+	__u8 dir;
+	__u8 pad[7];
+};
+
+// icmp_xlate_bucket limits the ICMP errors this shard translates and passes on,
+// with one bucket per VM and direction, and one copy of each per CPU so the
+// packet path takes no lock. A VM that reaches its limit stops only its own
+// errors. The map is an LRU, so the entries for VMs that have gone quiet make
+// room for active ones and the map cannot fill. As with icmp_rate_bucket the
+// effective limit for a VM is the per-CPU rate times the CPUs receiving its
+// errors. Every refusal is counted as icmp_xlate_rate_limited.
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_PERCPU_HASH);
+	__uint(max_entries, 8192);
+	__type(key, struct icmp_xlate_key);
+	__type(value, struct icmp_bucket);
+} icmp_xlate_bucket SEC(".maps");
 struct {
 	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
 	__uint(max_entries, 4096);
@@ -1565,25 +1610,56 @@ int nat_exit_probe(struct xdp_md *ctx)
 // a full bucket. The monotonic clock does not run backwards, but a bucket is
 // only ever written by its own CPU, and treating a stale or future stamp as
 // "no time passed" is the reading that can never over-admit.
+static NAT_ALWAYS_INLINE int bucket_take(struct icmp_bucket *b, __u64 cost_ns, __u64 burst)
+{
+	__u64 now = bpf_ktime_get_ns();
+	__u64 credit = b->credit_ns + (now > b->last_ns ? now - b->last_ns : 0);
+	if (credit > burst * cost_ns)
+		credit = burst * cost_ns;
+	if (now > b->last_ns)
+		b->last_ns = now;
+
+	if (credit < cost_ns) {
+		b->credit_ns = credit;
+		return 0;
+	}
+	b->credit_ns = credit - cost_ns;
+	return 1;
+}
+
 static NAT_ALWAYS_INLINE int take_icmp_token(void)
 {
 	__u32 key = 0;
 	struct icmp_bucket *b = bpf_map_lookup_elem(&icmp_rate_bucket, &key);
 	if (!b)
 		return 0;
+	return bucket_take(b, NAT_ICMP_COST_NS, NAT_ICMP_BURST);
+}
 
-	__u64 now = bpf_ktime_get_ns();
-	__u64 credit = b->credit_ns + (now > b->last_ns ? now - b->last_ns : 0);
-	if (credit > NAT_ICMP_BURST * NAT_ICMP_COST_NS)
-		credit = NAT_ICMP_BURST * NAT_ICMP_COST_NS;
-	if (now > b->last_ns)
-		b->last_ns = now;
+// take_xlate_icmp_token reports whether the VM named by usid and addr may have
+// one more translated ICMP error passed on in direction dir, and spends it if
+// so. The caller passes an address the session match vouches for: the
+// session row's tenant address inbound, and the quoted packet's destination
+// outbound, never the error's own source, which the sender chooses. A VM with
+// no bucket yet starts with a full one. An error is counted as
+// refused by the caller. A bucket that cannot be created is not a reason to
+// drop an error that matched a live session, so that case admits it.
+static NAT_ALWAYS_INLINE int take_xlate_icmp_token(const __u8 usid[16], const __u8 addr[16], __u8 dir)
+{
+	struct icmp_xlate_key key;
+	__builtin_memset(&key, 0, sizeof(key));
+	__builtin_memcpy(key.usid, usid, 16);
+	__builtin_memcpy(key.addr, addr, 16);
+	key.dir = dir;
 
-	if (credit < NAT_ICMP_COST_NS) {
-		b->credit_ns = credit;
-		return 0;
-	}
-	b->credit_ns = credit - NAT_ICMP_COST_NS;
+	struct icmp_bucket *b = bpf_map_lookup_elem(&icmp_xlate_bucket, &key);
+	if (b)
+		return bucket_take(b, NAT_XLATE_ICMP_COST_NS, NAT_XLATE_ICMP_BURST);
+
+	struct icmp_bucket fresh;
+	fresh.last_ns = bpf_ktime_get_ns();
+	fresh.credit_ns = (NAT_XLATE_ICMP_BURST - 1) * NAT_XLATE_ICMP_COST_NS;
+	bpf_map_update_elem(&icmp_xlate_bucket, &key, &fresh, BPF_NOEXIST);
 	return 1;
 }
 
@@ -3864,6 +3940,10 @@ static NAT_ALWAYS_INLINE int nat66_icmp_error(struct xdp_md *ctx, struct shard_c
 			count_drop(DROP_REASON_NAT66_ICMP_NO_CONN);
 		return XDP_DROP;
 	}
+	if (!take_xlate_icmp_token(rv.usid, rv.addr, NAT_XLATE_DIR_INBOUND)) {
+		count_drop(DROP_REASON_NAT_ICMP_XLATE_RATE_LIMITED);
+		return XDP_DROP;
+	}
 
 	// Two diffs rather than one: fix_l4_checksum pairs one address with one
 	// port, and the outer destination has no port of its own. Passing zero for
@@ -4745,6 +4825,11 @@ int nat64_icmp_error(struct xdp_md *ctx)
 		return XDP_DROP;
 	}
 
+	if (!take_xlate_icmp_token(cv->backend_usid, cv->backend_addr, NAT_XLATE_DIR_INBOUND)) {
+		count_drop(DROP_REASON_NAT_ICMP_XLATE_RATE_LIMITED);
+		return XDP_DROP;
+	}
+
 	// The ICMPv6 message's rebuilt front, on the stack as 14 words: header,
 	// quoted IPv6 header, first 8 quoted transport bytes.
 	__be32 msg[NAT_ICMP6_ERR_FRONT / 4];
@@ -5238,6 +5323,10 @@ int nat66_tenant_icmp_error(struct xdp_md *ctx)
 		__builtin_memcpy(pub, cfg->shard_pub_addr6, 16);
 		shard_port = fv->shard_port;
 	}
+	if (!take_xlate_icmp_token(tenant_usid, quoted->daddr, NAT_XLATE_DIR_OUTBOUND)) {
+		count_drop(DROP_REASON_NAT_ICMP_XLATE_RATE_LIMITED);
+		return XDP_DROP;
+	}
 
 	// Two diffs rather than one, as in nat66_icmp_error: the outer source has
 	// no port of its own.
@@ -5465,6 +5554,10 @@ int nat64_tenant_icmp_error(struct xdp_md *ctx)
 				count_drop(DROP_REASON_NAT_ICMP_UNTRANSLATABLE);
 			return XDP_DROP;
 		}
+	}
+	if (!take_xlate_icmp_token(tenant_usid, quoted->daddr, NAT_XLATE_DIR_OUTBOUND)) {
+		count_drop(DROP_REASON_NAT_ICMP_XLATE_RATE_LIMITED);
+		return XDP_DROP;
 	}
 	__be16 shard_port = fv->shard_port;
 	__be32 peer4;
