@@ -161,7 +161,7 @@ func NewMetrics(depth func() float64) *Metrics {
 		staleObjects: metrics.NewGauge(prometheus.GaugeOpts{
 			Name: "fabric_api_gateway_stale_objects",
 			Help: "FabricQuery objects in this cell past their expiration (or completion) plus retention and " +
-				"cleanup grace, which neither the federation nor the janitor has deleted.",
+				"cleanup grace, which neither the federation nor this gateway's garbage collector has deleted.",
 		}),
 		certExpiry: metrics.NewGauge(prometheus.GaugeOpts{
 			Name: "fabric_api_certificate_expiry_timestamp_seconds",

@@ -1,5 +1,5 @@
 # fabric-api image: one static binary for the node sidecar (in each
-# fabric-router pod), the cell gateway, the janitor and the operator query
+# fabric-router pod), the cell gateway and the operator query
 # client. It is separate from the fabric-router image so FRR and fabric-api
 # build and version independently; the sidecar checks FRR's version at
 # runtime instead (see internal/fabric/frr/version.go).
@@ -41,7 +41,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build \
 # directly and sends probes on raw sockets. The fabric-router Component sets
 # the sidecar's user (UID 0, so an added NET_RAW is effective, with group
 # frrvty 102 for the sockets) and drops every other capability; the gateway,
-# janitor and query client run as this image's nonroot user.
+# query client run as this image's nonroot user.
 FROM scratch
 WORKDIR /
 COPY --from=builder /workspace/fabric-api /usr/bin/fabric-api

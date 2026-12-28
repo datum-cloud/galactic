@@ -1,8 +1,8 @@
 #!/bin/bash
 # deploy-fabric-api.sh — Install the fabric-api looking glass's cell side in
-# every cluster: the FabricQuery CRD, the gateway's and janitor's RBAC, the
+# every cluster: the FabricQuery CRD, the gateway's RBAC, the
 # lab PKI (a stand-in for the per-cell issuer infra owns in production), and
-# the gateway and janitor. The node sidecars come with deploy:fabric, through
+# the gateway. The node sidecars come with deploy:fabric, through
 # config/fabric-router/components/fabric-api, and so does the fabric-api
 # ConfigMap both read, which therefore has to exist before this runs.
 #

@@ -5,7 +5,8 @@
 // Package gateway is the fabric-api cell gateway: a leader-elected controller
 // that executes FabricQuery objects for its own site and cluster by fanning
 // them out to the cell's fabric-api sidecars, an operator debug service, and
-// the cell janitor that expires orphaned queries.
+// the garbage collector that deletes expired queries the federation left
+// behind.
 package gateway
 
 import (

@@ -20,11 +20,9 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	fabricv1 "go.datum.net/galactic/api/fabric/v1"
-	fabricapi "go.datum.net/galactic/internal/fabric/api/v1alpha1"
 	"go.datum.net/galactic/internal/fabric/errcode"
 	"go.datum.net/galactic/internal/fabric/identity"
 	"go.datum.net/galactic/internal/fabric/node"
@@ -131,42 +129,5 @@ func TestDebugForwardsToLeader(t *testing.T) {
 	_, err = none.Query(node.WithCaller(ctx, identity.Operator(testSite, "alice")), &fabricv1.QueryRequest{})
 	if errcode.Of(err) != errcode.NodeUnreachable {
 		t.Errorf("no leader: %v", err)
-	}
-}
-
-func TestJanitor(t *testing.T) {
-	now := time.Now()
-	old := metav1.NewTime(now.Add(-2 * time.Hour))
-	recent := metav1.NewTime(now.Add(-30 * time.Minute))
-	completedLate := metav1.NewTime(now.Add(-10 * time.Minute))
-	objs := []client.Object{
-		newQuery("expired-long-ago", func(fq *fabricapi.FabricQuery) { fq.Spec.ExpiresAt = old }),
-		newQuery("expired-recently", func(fq *fabricapi.FabricQuery) { fq.Spec.ExpiresAt = recent }),
-		newQuery("live", nil),
-		newQuery("completed-recently", func(fq *fabricapi.FabricQuery) {
-			fq.Spec.ExpiresAt = old
-			fq.Status.CompletionTime = &completedLate
-		}),
-	}
-	s := runtime.NewScheme()
-	_ = clientgoscheme.AddToScheme(s)
-	_ = fabricapi.AddToScheme(s)
-	c := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(&fabricapi.FabricQuery{}).WithObjects(objs...).Build()
-	j := &Janitor{Client: c, Now: func() time.Time { return now }}
-	n, err := j.Sweep(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n != 1 {
-		t.Fatalf("deleted %d, want 1", n)
-	}
-	var list fabricapi.FabricQueryList
-	_ = c.List(context.Background(), &list)
-	left := map[string]bool{}
-	for _, i := range list.Items {
-		left[i.Name] = true
-	}
-	if left["expired-long-ago"] || !left["expired-recently"] || !left["live"] || !left["completed-recently"] {
-		t.Errorf("remaining = %v", left)
 	}
 }
