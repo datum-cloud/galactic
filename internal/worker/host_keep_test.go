@@ -61,10 +61,11 @@ func TestHostBacksOffAfterKeptReclaim(t *testing.T) {
 	}
 }
 
-func (e *env) keepState(vpc string) (delay time.Duration, retry time.Time) {
+// keepState returns the back-off state of vpcA's scope.
+func (e *env) keepState() (delay time.Duration, retry time.Time) {
 	e.w.mu.Lock()
 	defer e.w.mu.Unlock()
-	s := e.w.scopes[vpc]
+	s := e.w.scopes[vpcA]
 	return s.keepDelay, s.retryAt
 }
 
@@ -95,24 +96,24 @@ func TestHostKeptReclaimBackoffGrowsAndResets(t *testing.T) {
 		e.idle()
 	}
 	next()
-	if d, _ := e.keepState(vpcA); d != e.cfg.HostGrace {
+	if d, _ := e.keepState(); d != e.cfg.HostGrace {
 		t.Fatalf("first delay %v, want the grace %v", d, e.cfg.HostGrace)
 	}
 	next()
-	if d, _ := e.keepState(vpcA); d != 2*e.cfg.HostGrace {
+	if d, _ := e.keepState(); d != 2*e.cfg.HostGrace {
 		t.Fatalf("second delay %v, want %v", d, 2*e.cfg.HostGrace)
 	}
 	for range 20 {
 		next()
 	}
-	if d, _ := e.keepState(vpcA); d != MaxHostKeepDelay {
+	if d, _ := e.keepState(); d != MaxHostKeepDelay {
 		t.Fatalf("delay %v after many kept reclaims, want the cap %v", d, MaxHostKeepDelay)
 	}
 
 	h.set(vpcA, 1)
 	e.w.HostChanged(vpcA)
 	e.idle()
-	if d, r := e.keepState(vpcA); d != 0 || !r.IsZero() {
+	if d, r := e.keepState(); d != 0 || !r.IsZero() {
 		t.Fatalf("delay %v, retry %v after the VPC was used again, want both cleared", d, r)
 	}
 }
@@ -122,21 +123,21 @@ func TestHostKeptReclaimBackoffGrowsAndResets(t *testing.T) {
 // advances the generation so a ticket issued before stays refused.
 func TestHostReleasesRecordOfReclaimedVPC(t *testing.T) {
 	e, h := hostEnv(t)
-	h.set(vpcA, 1)
+	h.set(vpcB, 1)
 	e.start()
 	e.idle()
-	before := e.fenceOwner(vpcA)
+	before := e.fenceOwner(vpcB)
 	if !ownership.WorkerOwned(before.Owner) {
 		t.Fatalf("owner %q of an adopted VPC, want Worker", before.Owner)
 	}
-	h.set(vpcA, 0)
-	e.w.HostChanged(vpcA)
-	e.waitUnreferenced(vpcA)
+	h.set(vpcB, 0)
+	e.w.HostChanged(vpcB)
+	e.waitUnreferenced(vpcB)
 	e.clock.Advance(time.Minute)
 	e.eventually("the scope of the reclaimed VPC left unowned", func() bool {
-		return e.fenceOwner(vpcA).Owner == ""
+		return e.fenceOwner(vpcB).Owner == ""
 	})
-	if after := e.fenceOwner(vpcA); after.Generation <= before.Generation {
+	if after := e.fenceOwner(vpcB); after.Generation <= before.Generation {
 		t.Fatalf("generation %d after release, want more than %d", after.Generation, before.Generation)
 	}
 }
