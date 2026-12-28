@@ -43,7 +43,7 @@ func testPeer(name, addr string, target networkv1alpha1.RouterTarget) *networkv1
 	}
 }
 
-func peerAgent(t *testing.T, neighbors string, objs ...client.Object) (*DeploymentAgent, client.Client) {
+func peerAgent(t *testing.T, objs ...client.Object) (*DeploymentAgent, client.Client) {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {
@@ -60,7 +60,7 @@ func peerAgent(t *testing.T, neighbors string, objs ...client.Object) (*Deployme
 		}).Build()
 	return &DeploymentAgent{
 		Client: c, Namespace: depNamespace, NodeName: depNode, NodeUID: depNodeUID,
-		BGP: &fakeBGP{neighbors: neighbors},
+		BGP: &fakeBGP{neighbors: frrNeighbors},
 	}, c
 }
 
@@ -80,7 +80,7 @@ func TestReportPeerStatus(t *testing.T) {
 	sel := networkv1alpha1.RouterTarget{RouterSelector: &networkv1alpha1.RouterSelector{
 		MatchLabels: map[string]string{"tier": "edge"}}}
 	other := networkv1alpha1.RouterTarget{RouterRef: &networkv1alpha1.RouterRef{Name: "other"}}
-	agent, c := peerAgent(t, frrNeighbors, testRouter(classed()),
+	agent, c := peerAgent(t, testRouter(classed()),
 		testPeer("up", "192.0.2.1", ref),
 		testPeer("active", "2001:0db8:0:0:0:0:0:2", ref), // another spelling of the same address
 		testPeer("selected", "192.0.2.1", sel),           // a selector peer is never in this router's FRR
@@ -119,7 +119,7 @@ func TestReportPeerStatus(t *testing.T) {
 // FRR state writes nothing, and a state change is written.
 func TestReportPeerStatusLeavesUnchangedPeers(t *testing.T) {
 	ref := networkv1alpha1.RouterTarget{RouterRef: &networkv1alpha1.RouterRef{Name: depNode}}
-	agent, c := peerAgent(t, frrNeighbors, testRouter(classed()), testPeer("up", "192.0.2.1", ref))
+	agent, c := peerAgent(t, testRouter(classed()), testPeer("up", "192.0.2.1", ref))
 	ctx := context.Background()
 	if err := agent.ReportPeerStatus(ctx); err != nil {
 		t.Fatal(err)
@@ -149,7 +149,7 @@ func TestReportPeerStatusLeavesUnchangedPeers(t *testing.T) {
 // writers.
 func TestReportPeerStatusSkipsUnclassedRouter(t *testing.T) {
 	ref := networkv1alpha1.RouterTarget{RouterRef: &networkv1alpha1.RouterRef{Name: depNode}}
-	agent, c := peerAgent(t, frrNeighbors, testRouter(nil), testPeer("up", "192.0.2.1", ref))
+	agent, c := peerAgent(t, testRouter(nil), testPeer("up", "192.0.2.1", ref))
 	if err := agent.ReportPeerStatus(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +162,7 @@ func TestReportPeerStatusSkipsUnclassedRouter(t *testing.T) {
 // does not keep its old Established state.
 func TestReportPeerStatusClearsVanishedSession(t *testing.T) {
 	ref := networkv1alpha1.RouterTarget{RouterRef: &networkv1alpha1.RouterRef{Name: depNode}}
-	agent, c := peerAgent(t, frrNeighbors, testRouter(classed()), testPeer("up", "192.0.2.1", ref))
+	agent, c := peerAgent(t, testRouter(classed()), testPeer("up", "192.0.2.1", ref))
 	ctx := context.Background()
 	if err := agent.ReportPeerStatus(ctx); err != nil {
 		t.Fatal(err)
@@ -186,7 +186,7 @@ func TestPeerHasOneWriter(t *testing.T) {
 	for name, class := range map[string]*string{"classed": classed(), "unclassed": nil} {
 		t.Run(name, func(t *testing.T) {
 			router := testRouter(class)
-			agent, c := peerAgent(t, frrNeighbors, router, testPeer("up", "192.0.2.1", ref))
+			agent, c := peerAgent(t, router, testPeer("up", "192.0.2.1", ref))
 			if err := agent.ReportPeerStatus(context.Background()); err != nil {
 				t.Fatal(err)
 			}

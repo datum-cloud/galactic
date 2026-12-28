@@ -116,8 +116,8 @@ func (d *DeploymentAgent) ReportPeerStatus(ctx context.Context) error {
 		}
 		before := peer.DeepCopy()
 		peer.Status = *want
-		if err := d.Client.Status().Patch(ctx, peer, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil &&
-			!apierrors.IsNotFound(err) {
+		patch := client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})
+		if err := d.Client.Status().Patch(ctx, peer, patch); err != nil && !apierrors.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("write BGPPeer %s status: %w", peer.Name, err))
 		}
 	}

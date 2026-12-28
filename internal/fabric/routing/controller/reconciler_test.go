@@ -557,7 +557,9 @@ func (s *suite) revisionsAnotherControllerOwnsAreNeverPruned(t *testing.T) {
 func TestSummarizePeers(t *testing.T) {
 	router := &networkv1alpha1.BGPRouter{ObjectMeta: metav1.ObjectMeta{
 		Namespace: "ns", Name: "r1", Generation: 2, Labels: map[string]string{"tier": "edge"}}}
-	peer := func(name string, target networkv1alpha1.RouterTarget, state networkv1alpha1.BGPPeerState) networkv1alpha1.BGPPeer {
+	peer := func(
+		name string, target networkv1alpha1.RouterTarget, state networkv1alpha1.BGPPeerState,
+	) networkv1alpha1.BGPPeer {
 		return networkv1alpha1.BGPPeer{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name},
 			Spec:       networkv1alpha1.BGPPeerSpec{RouterTarget: target},
