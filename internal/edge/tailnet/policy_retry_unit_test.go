@@ -5,6 +5,8 @@
 package tailnet_test
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -61,14 +63,36 @@ func TestUnsyncedRetrierWaitsForSync(t *testing.T) {
 	}
 }
 
-// TestUnsyncedRetrierGivesUp checks the wait is bounded and the last refusal
-// is returned whole.
+// TestUnsyncedRetrierGivesUp checks the wait is bounded and that running out
+// is an error, not a Forbidden response, so a check that expects a refusal
+// cannot take a policy that never synced for one.
 func TestUnsyncedRetrierGivesUp(t *testing.T) {
 	f := &fakeRoundTripper{statuses: []int{403}, bodies: []string{unsyncedBody}}
-	resp := send(t, unsyncedRetrier{next: f, wait: time.Millisecond, attempts: 4})
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != 403 || f.calls != 4 || string(body) != unsyncedBody {
-		t.Errorf("status %d after %d calls with body %q, want the refusal after 4", resp.StatusCode, f.calls, body)
+	req, err := http.NewRequest(http.MethodPost, "http://api.invalid/x", strings.NewReader("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := unsyncedRetrier{next: f, wait: time.Millisecond, attempts: 4}.RoundTrip(req)
+	if resp != nil || err == nil || !strings.Contains(err.Error(), policyNotSynced) || f.calls != 4 {
+		t.Errorf("response %v, error %v after %d calls, want an error naming the sync after 4", resp, err, f.calls)
+	}
+}
+
+// TestUnsyncedRetrierStopsWhenCancelled checks a cancelled request is not
+// held for the wait.
+func TestUnsyncedRetrierStopsWhenCancelled(t *testing.T) {
+	f := &fakeRoundTripper{statuses: []int{403}, bodies: []string{unsyncedBody}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://api.invalid/x", strings.NewReader("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	r := unsyncedRetrier{next: f, wait: time.Hour, attempts: 10}
+	_, err = r.RoundTrip(req)
+	if !errors.Is(err, context.Canceled) || time.Since(start) > time.Minute {
+		t.Errorf("error %v after %v, want context.Canceled at once", err, time.Since(start))
 	}
 }
 

@@ -6,6 +6,7 @@ package tailnet_test
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -61,10 +62,18 @@ func (r unsyncedRetrier) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		resp.Body = io.NopCloser(bytes.NewReader(body))
 		replayable := req.Body == nil || req.GetBody != nil
-		if !strings.Contains(string(body), policyNotSynced) || i >= r.attempts || req.Context().Err() != nil ||
-			!replayable {
+		if !strings.Contains(string(body), policyNotSynced) || !replayable {
 			return resp, nil
 		}
-		time.Sleep(r.wait)
+		if i >= r.attempts {
+			// Not a Forbidden: a check that expects a refusal must not take
+			// a policy that never synced for one.
+			return nil, fmt.Errorf("policy still not synced after %d attempts: %s", i, body)
+		}
+		select {
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		case <-time.After(r.wait):
+		}
 	}
 }
