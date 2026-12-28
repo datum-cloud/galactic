@@ -831,8 +831,8 @@ func normalizeRunning(text string) frrtext.Config {
 		line := lines[i]
 		t := strings.TrimSpace(line)
 		if strings.HasPrefix(t, "hostname ") || strings.HasPrefix(t, "domainname ") ||
-			strings.HasPrefix(t, "Building configuration") || strings.HasPrefix(t, "Current configuration") || t == "service integrated-vtysh-config" ||
-			(t == "end" && line == t) {
+			strings.HasPrefix(t, "Building configuration") || strings.HasPrefix(t, "Current configuration") ||
+			t == "service integrated-vtysh-config" || (t == "end" && line == t) {
 			continue
 		}
 		if strings.HasPrefix(line, "vrf ") && i+1 < len(lines) && strings.TrimSpace(lines[i+1]) == "exit-vrf" {
