@@ -4192,11 +4192,21 @@ static NAT_ALWAYS_INLINE int nat64_forward_leg(struct xdp_md *ctx, const int icm
 	ip4->version_ihl = 0x45;
 	ip4->tos = tos;
 	ip4->tot_len = __builtin_bswap16((__u16) (NAT_IP4HDR_LEN + __builtin_bswap16(payload_len)));
-	ip4->id = 0;
-	// DF set, offset zero. This translator does not fragment, and an unfragmented
-	// datagram marked DF is what makes a too-large packet surface as a PTB from
-	// the path rather than as silent truncation.
-	ip4->frag_off = __builtin_bswap16(0x4000);
+	// RFC 7915 section 5.1. This translator does not fragment. An IPv4 packet
+	// of 1260 bytes or less came from an IPv6 packet of at most 1280, the size
+	// no IPv6 path may refuse, so it leaves with DF clear and an identification
+	// for the receiver to reassemble by: a router on a link smaller than the
+	// IPv6 minimum can split it. A larger one keeps DF, which makes a
+	// too-large packet surface as a PTB from the path rather than as silent
+	// truncation, and needs no identification.
+	if (NAT_IP4HDR_LEN + __builtin_bswap16(payload_len) <= NAT_IP6_MIN_MTU - NAT_V6_V4_DELTA) {
+		__u16 ident = (__u16) bpf_get_prandom_u32();
+		ip4->id = __builtin_bswap16(ident ? ident : 1);
+		ip4->frag_off = 0;
+	} else {
+		ip4->id = 0;
+		ip4->frag_off = __builtin_bswap16(0x4000);
+	}
 	// Already decremented, on the IPv6 hop limit this was read from.
 	ip4->ttl = hop_limit;
 	ip4->protocol = proto4;
@@ -4561,7 +4571,11 @@ static NAT_ALWAYS_INLINE int icmp4_err_to_icmp6(const struct nat_icmphdr *icmp4,
 				mtu = rfc1191_plateau(quoted_tot_len);
 			out->type = NAT_ICMPV6_PACKET_TOO_BIG;
 			out->code = 0;
-			out->word = mtu + NAT_V6_V4_DELTA;
+			// RFC 7915 section 4.2: never below the IPv6 minimum MTU. A
+			// smaller report would make the tenant stop sending, or
+			// fragment below what IPv6 hosts accept.
+			mtu += NAT_V6_V4_DELTA;
+			out->word = mtu > NAT_IP6_MIN_MTU ? mtu : NAT_IP6_MIN_MTU;
 			return 0;
 		}
 		}
