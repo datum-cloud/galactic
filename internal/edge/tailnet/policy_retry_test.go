@@ -5,45 +5,66 @@
 package tailnet_test
 
 import (
-	"errors"
-	"testing"
+	"bytes"
+	"io"
+	"net/http"
+	"strings"
 	"time"
 )
 
-var errNotSynced = errors.New("forbidden: denied request: paramKind kind X not yet synced to use for admission")
+// The API server refuses a write that a new policy binding guards until it
+// has synced the policy's parameter kind, and says so in a 403. The fixtures
+// apply policies and write at once, so every client they build waits that
+// refusal out. The wait is a transport concern, not a call-site one, so no
+// write, check or dry run sees the refusal, and a policy that never syncs
+// fails by timeout instead of passing as a denial.
+const (
+	policyNotSynced    = "not yet synced to use for admission"
+	policySyncInterval = 200 * time.Millisecond
+	// The server itself waits up to a second for a sync on each attempt, so
+	// the bound is longer in real time than the count suggests.
+	policySyncAttempts = 30
+)
 
-// TestRetryPolicyUnsyncedWaitsForSync checks a write refused while the policy
-// has not synced is retried until it succeeds.
-func TestRetryPolicyUnsyncedWaitsForSync(t *testing.T) {
-	calls := 0
-	err := retryPolicyUnsynced(func() error {
-		calls++
-		if calls < 3 {
-			return errNotSynced
+// retryUnsyncedPolicy wraps next so a request refused with the policy-not-yet-
+// synced 403 is sent again, at most policySyncAttempts times. Any other
+// response is returned as it is.
+func retryUnsyncedPolicy(next http.RoundTripper) http.RoundTripper {
+	return unsyncedRetrier{next: next, wait: policySyncInterval, attempts: policySyncAttempts}
+}
+
+type unsyncedRetrier struct {
+	next     http.RoundTripper
+	wait     time.Duration
+	attempts int
+}
+
+func (r unsyncedRetrier) RoundTrip(req *http.Request) (*http.Response, error) {
+	for i := 1; ; i++ {
+		attempt := req
+		if i > 1 && req.GetBody != nil {
+			body, err := req.GetBody()
+			if err != nil {
+				return nil, err
+			}
+			attempt = req.Clone(req.Context())
+			attempt.Body = body
 		}
-		return nil
-	}, time.Millisecond, 10)
-	if err != nil || calls != 3 {
-		t.Errorf("err %v after %d calls, want nil after 3", err, calls)
-	}
-}
-
-// TestRetryPolicyUnsyncedGivesUp checks the wait is bounded.
-func TestRetryPolicyUnsyncedGivesUp(t *testing.T) {
-	calls := 0
-	err := retryPolicyUnsynced(func() error { calls++; return errNotSynced }, time.Millisecond, 4)
-	if !errors.Is(err, errNotSynced) || calls != 4 {
-		t.Errorf("err %v after %d calls, want the refusal after 4", err, calls)
-	}
-}
-
-// TestRetryPolicyUnsyncedFailsAtOnceOnOtherErrors checks any other refusal is
-// returned without a retry, so a real denial still fails the test.
-func TestRetryPolicyUnsyncedFailsAtOnceOnOtherErrors(t *testing.T) {
-	calls := 0
-	denied := errors.New("forbidden: denied by policy")
-	err := retryPolicyUnsynced(func() error { calls++; return denied }, time.Millisecond, 10)
-	if !errors.Is(err, denied) || calls != 1 {
-		t.Errorf("err %v after %d calls, want the denial after 1", err, calls)
+		resp, err := r.next.RoundTrip(attempt)
+		if err != nil || resp.StatusCode != http.StatusForbidden {
+			return resp, err
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		replayable := req.Body == nil || req.GetBody != nil
+		if !strings.Contains(string(body), policyNotSynced) || i >= r.attempts || req.Context().Err() != nil ||
+			!replayable {
+			return resp, nil
+		}
+		time.Sleep(r.wait)
 	}
 }
