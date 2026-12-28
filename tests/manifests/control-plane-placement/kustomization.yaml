@@ -1,0 +1,8 @@
+# The three single-replica controller bases with the avoid-control-plane
+# component, for the render check in api/v1alpha1/single_replica_bundle_test.go.
+resources:
+  - ../../../config/galactic-controller/base
+  - ../../../config/fabric-router-controller/base
+  - ../../../config/fabric-api/base
+components:
+  - ../../../config/components/avoid-control-plane

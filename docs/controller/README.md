@@ -55,6 +55,21 @@ Admission fails closed, and the Deployment runs one replica: while its pod resta
 
 For `--edge`, first install the Edge prerequisites in `config/galactic-edge/` and its node agent on eligible nodes. Apply the bundle's CRDs (`config/crd/`) and `config/galactic-edge/`, with its RBAC, before rolling out a controller image that serves public listeners: without the `EdgeListener` CRD the controller logs that it does not start the listener controllers and runs the rest, and without the RBAC its caches cannot sync. A deleting attachment is held until the node reports `Released` or the node is removed. See [Edge troubleshooting](../edge/troubleshooting.md) and the [provider contract](../edge/provider-contract.md) for ownership and timing requirements.
 
+### Keeping the controllers off control-plane nodes
+
+The `galactic-controller`, `fabric-router-controller` and `fabric-api` bases each run one replica and set no node affinity, pod affinity or anti-affinity, so they make no choice about control-plane placement. On a cluster whose control-plane nodes are untainted, the replica can land on one.
+
+To keep the pods off control-plane nodes, add the opt-in `config/components/avoid-control-plane` component to the overlay that includes the base. It adds a required node affinity to the three Deployments that excludes nodes carrying the `node-role.kubernetes.io/control-plane` label:
+
+```yaml
+resources:
+  - ../../config/galactic-controller/base
+components:
+  - ../../config/components/avoid-control-plane
+```
+
+The component replaces a Deployment's `affinity`, so if an overlay already patches one, merge the two. The bases themselves stay unchanged. The component affects only these three Deployments and is safe to include with any subset of the bases.
+
 ### Rolling back the cell role
 
 Rolling `galactic-controller` back below the version that adds the listener controllers leaves every `EdgeListener` with core's `galactic.datumapis.com/edge-listener` finalizer, which nothing then removes, so a listener deleted after the rollback stays deleting. Delete the listener's `NetworkService`s, wait until they are gone and then the withdraw delay (30 s by default) more, delete its backend `/128` advertisements, and only then clear the finalizer by hand, for example:

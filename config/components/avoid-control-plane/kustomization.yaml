@@ -1,0 +1,57 @@
+# Opt-in placement: keep the galactic-controller, fabric-router-controller and
+# fabric-api-gateway Deployments off control-plane nodes with a required node
+# affinity. The bases make no placement choice, so on a cluster whose
+# control-plane nodes are untainted their single replica can land on one.
+# Include it from an overlay of any of the three bases:
+#
+#   resources:
+#     - ../../config/galactic-controller/base
+#   components:
+#     - ../../config/components/avoid-control-plane
+#
+# The component patches each Deployment by name and kustomize skips a patch
+# whose target is absent, so it is safe to include with one, two or all three
+# bases. It replaces the Deployment's affinity, so combine it with another
+# affinity patch only by merging the two into one.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      kind: Deployment
+      name: galactic-controller
+    patch: |-
+      - op: add
+        path: /spec/template/spec/affinity
+        value:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: node-role.kubernetes.io/control-plane
+                      operator: DoesNotExist
+  - target:
+      kind: Deployment
+      name: fabric-router-controller
+    patch: |-
+      - op: add
+        path: /spec/template/spec/affinity
+        value:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: node-role.kubernetes.io/control-plane
+                      operator: DoesNotExist
+  - target:
+      kind: Deployment
+      name: fabric-api-gateway
+    patch: |-
+      - op: add
+        path: /spec/template/spec/affinity
+        value:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: node-role.kubernetes.io/control-plane
+                      operator: DoesNotExist
