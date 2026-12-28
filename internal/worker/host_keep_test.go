@@ -1,0 +1,143 @@
+// Copyright 2026 Datum Cloud, Inc.
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package worker
+
+import (
+	"context"
+	"slices"
+	"testing"
+	"time"
+
+	"go.datum.net/galactic/internal/worker/module"
+)
+
+// keepingHost is a fakeHostState whose Reclaim keeps a VPC's state without
+// an error, as gc.ReclaimVPC does for a VPC a node-local user still needs,
+// such as the ingress proxy's return route.
+type keepingHost struct {
+	*fakeHostState
+	kept map[string]bool
+}
+
+func (k *keepingHost) Reclaim(ctx context.Context, vpc string) (bool, error) {
+	if k.kept[vpc] {
+		k.mu.Lock()
+		k.reclaims[vpc]++
+		k.mu.Unlock()
+		return false, nil
+	}
+	return k.fakeHostState.Reclaim(ctx, vpc)
+}
+
+// TestHostBacksOffAfterKeptReclaim: a reclaim that removes nothing is not
+// repeated on every pass. Further passes inside the retry delay leave the
+// host state alone.
+func TestHostBacksOffAfterKeptReclaim(t *testing.T) {
+	e, h := hostEnv(t)
+	e.hostState = &keepingHost{fakeHostState: h, kept: map[string]bool{vpcA: true}}
+	h.set(vpcA, 1)
+	e.start()
+	e.idle()
+
+	h.set(vpcA, 0)
+	e.w.HostChanged(vpcA)
+	e.waitUnreferenced(vpcA)
+	e.clock.Advance(time.Minute)
+	e.eventually("the kept reclaim attempted", func() bool {
+		_, rec, _ := h.counts(vpcA)
+		return rec >= 1
+	})
+	e.idle()
+	_, first, _ := h.counts(vpcA)
+
+	const passes = 5
+	for range passes {
+		e.w.HostChanged(vpcA)
+		e.idle()
+	}
+	if _, rec, _ := h.counts(vpcA); rec != first {
+		t.Fatalf("reclaims %d after %d passes inside the delay, want %d", rec, passes, first)
+	}
+}
+
+func (e *env) keepState(vpc string) (delay time.Duration, retry time.Time) {
+	e.w.mu.Lock()
+	defer e.w.mu.Unlock()
+	s := e.w.scopes[vpc]
+	return s.keepDelay, s.retryAt
+}
+
+// TestHostKeptReclaimBackoffGrowsAndResets retries a kept reclaim once its
+// delay has passed, doubles the delay each time up to MaxHostKeepDelay, and
+// starts over once something uses the VPC again.
+func TestHostKeptReclaimBackoffGrowsAndResets(t *testing.T) {
+	e, h := hostEnv(t)
+	e.hostState = &keepingHost{fakeHostState: h, kept: map[string]bool{vpcA: true}}
+	h.set(vpcA, 1)
+	e.start()
+	e.idle()
+
+	h.set(vpcA, 0)
+	e.w.HostChanged(vpcA)
+	e.waitUnreferenced(vpcA)
+	attempts := 0
+	next := func() {
+		t.Helper()
+		// The queue's timers run on real time, so each pass is requested.
+		e.clock.Advance(MaxHostKeepDelay + time.Second)
+		e.w.HostChanged(vpcA)
+		attempts++
+		e.eventually("the next kept reclaim attempted", func() bool {
+			_, rec, _ := h.counts(vpcA)
+			return rec >= attempts
+		})
+		e.idle()
+	}
+	next()
+	if d, _ := e.keepState(vpcA); d != e.cfg.HostGrace {
+		t.Fatalf("first delay %v, want the grace %v", d, e.cfg.HostGrace)
+	}
+	next()
+	if d, _ := e.keepState(vpcA); d != 2*e.cfg.HostGrace {
+		t.Fatalf("second delay %v, want %v", d, 2*e.cfg.HostGrace)
+	}
+	for range 20 {
+		next()
+	}
+	if d, _ := e.keepState(vpcA); d != MaxHostKeepDelay {
+		t.Fatalf("delay %v after many kept reclaims, want the cap %v", d, MaxHostKeepDelay)
+	}
+
+	h.set(vpcA, 1)
+	e.w.HostChanged(vpcA)
+	e.idle()
+	if d, r := e.keepState(vpcA); d != 0 || !r.IsZero() {
+		t.Fatalf("delay %v, retry %v after the VPC was used again, want both cleared", d, r)
+	}
+}
+
+// TestHostForgetsRecordOfReclaimedVPC deletes the ownership record once a
+// reclaim removes a VPC's host state, so discovery stops visiting it.
+func TestHostForgetsRecordOfReclaimedVPC(t *testing.T) {
+	e, h := hostEnv(t)
+	h.set(vpcA, 1)
+	e.start()
+	e.idle()
+	hasRecord := func() bool {
+		scopes, err := e.fence.Scopes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.Contains(scopes, module.Scope{VPC: vpcA}.Name())
+	}
+	if !hasRecord() {
+		t.Fatal("no ownership record for a VPC Worker adopted")
+	}
+	h.set(vpcA, 0)
+	e.w.HostChanged(vpcA)
+	e.waitUnreferenced(vpcA)
+	e.clock.Advance(time.Minute)
+	e.eventually("the ownership record of the reclaimed VPC deleted", func() bool { return !hasRecord() })
+}

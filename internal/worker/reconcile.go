@@ -218,7 +218,7 @@ func (w *Worker) planClaimedHost(ctx context.Context, vpc string) (bool, error) 
 		return false, nil
 	}
 	w.mu.Lock()
-	w.scope(vpc).unreferencedSince = time.Time{}
+	w.scope(vpc).markReferenced()
 	w.mu.Unlock()
 	hp, err := w.d.Host.Plan(ctx, vpc, true)
 	if err != nil {
@@ -252,6 +252,7 @@ func (w *Worker) reconcileHost(ctx context.Context, vpc string) error {
 			return err
 		}
 		w.forgetScope(vpc)
+		w.forgetRecord(vpc)
 		return nil
 	}
 	reclaim := w.unusedFor(vpc, hp.Referenced())
@@ -279,7 +280,7 @@ func (w *Worker) reconcileHost(ctx context.Context, vpc string) error {
 	if !reclaim && !t.Resync && empty && advCurrent {
 		return nil
 	}
-	gone := false
+	gone, attempted := false, false
 	mutate := func() error {
 		if err := applyModules(ctx, scope, mods, changes); err != nil {
 			return err
@@ -295,6 +296,7 @@ func (w *Worker) reconcileHost(ctx context.Context, vpc string) error {
 			return nil
 		}
 		var err error
+		attempted = true
 		gone, err = w.d.Host.Reclaim(ctx, vpc)
 		return err
 	}
@@ -308,8 +310,38 @@ func (w *Worker) reconcileHost(ctx context.Context, vpc string) error {
 	if gone {
 		w.log.Info("reclaimed unused VPC host state", "vpc", vpc)
 		w.forgetScope(vpc)
+		w.forgetRecord(vpc)
+	} else if attempted {
+		w.keptReclaim(vpc)
 	}
 	return nil
+}
+
+// keptReclaim backs off after a reclaim that removed nothing, because
+// something else on the node still needs the VPC's host state. Each further
+// attempt waits twice as long, up to MaxHostKeepDelay, so an idle Worker does
+// not read the API server for a VPC it keeps.
+func (w *Worker) keptReclaim(vpc string) {
+	w.mu.Lock()
+	s := w.scope(vpc)
+	s.keepDelay = min(max(2*s.keepDelay, w.cfg.HostGrace), MaxHostKeepDelay)
+	delay := s.keepDelay
+	s.retryAt = w.d.Now().Add(delay)
+	w.mu.Unlock()
+	w.log.Info("kept unused VPC host state", "vpc", vpc, "retry_in", delay.String())
+	w.queue.AddAfter(vpc, delay)
+}
+
+// forgetRecord deletes vpc's ownership record once its host state is gone and
+// Worker holds no claims in it, so discovery stops visiting it. A record
+// another writer owns stays.
+func (w *Worker) forgetRecord(vpc string) {
+	if w.hasClaims(vpc) {
+		return
+	}
+	if _, err := w.d.Fence.Forget(module.Scope{VPC: vpc}.Name(), takeable); err != nil {
+		w.log.Error("forget ownership record of a reclaimed VPC", "vpc", vpc, "error", err)
+	}
 }
 
 // reconcileUnclaimed reconciles a scope Worker holds no claims in when it
@@ -397,14 +429,14 @@ func (w *Worker) completeTransfer(vpc string) error {
 }
 
 // unusedFor records whether vpc's host state is in use, and reports whether
-// it has gone unused for HostGrace. While it waits it queues the scope again
-// for when the grace ends.
+// it has gone unused for HostGrace and no kept reclaim still delays the next
+// attempt. While it waits it queues the scope again for when the wait ends.
 func (w *Worker) unusedFor(vpc string, referenced bool) bool {
 	w.mu.Lock()
 	s := w.scope(vpc)
 	now := w.d.Now()
 	if referenced {
-		s.unreferencedSince = time.Time{}
+		s.markReferenced()
 		w.mu.Unlock()
 		return false
 	}
@@ -412,6 +444,9 @@ func (w *Worker) unusedFor(vpc string, referenced bool) bool {
 		s.unreferencedSince = now
 	}
 	left := w.cfg.HostGrace - now.Sub(s.unreferencedSince)
+	if wait := s.retryAt.Sub(now); wait > left {
+		left = wait
+	}
 	w.mu.Unlock()
 	if left > 0 {
 		w.queue.AddAfter(vpc, left)
