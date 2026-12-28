@@ -25,7 +25,9 @@
 #   - RBAC to read the node's deployment, its revisions, release
 #     authorizations, to write the deployment's status (and a
 #     ValidatingAdmissionPolicy limiting that write to the deployment
-#     targeting the pod's own Node),
+#     targeting the pod's own Node), to read its router, list peers and
+#     patch peer status with the sessions FRR reports (no policy limits
+#     that write to the node's own router's peers),
 #     and to read its own Node and the kube-system namespace UID (the
 #     cluster's identity).
 #
