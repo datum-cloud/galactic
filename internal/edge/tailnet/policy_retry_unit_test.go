@@ -14,6 +14,11 @@ import (
 	"time"
 )
 
+const (
+	retryURL     = "http://api.invalid/x"
+	retryPayload = "payload"
+)
+
 type fakeRoundTripper struct {
 	statuses []int
 	bodies   []string
@@ -35,7 +40,7 @@ func (f *fakeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) 
 
 func send(t *testing.T, rt http.RoundTripper) *http.Response {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodPost, "http://api.invalid/x", strings.NewReader("payload"))
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, retryURL, strings.NewReader(retryPayload))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +62,7 @@ func TestUnsyncedRetrierWaitsForSync(t *testing.T) {
 		t.Errorf("status %d after %d calls, want 201 after 3", resp.StatusCode, f.calls)
 	}
 	for i, s := range f.sent {
-		if s != "payload" {
+		if s != retryPayload {
 			t.Errorf("attempt %d sent body %q, want it replayed", i+1, s)
 		}
 	}
@@ -68,7 +73,7 @@ func TestUnsyncedRetrierWaitsForSync(t *testing.T) {
 // cannot take a policy that never synced for one.
 func TestUnsyncedRetrierGivesUp(t *testing.T) {
 	f := &fakeRoundTripper{statuses: []int{403}, bodies: []string{unsyncedBody}}
-	req, err := http.NewRequest(http.MethodPost, "http://api.invalid/x", strings.NewReader("payload"))
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, retryURL, strings.NewReader(retryPayload))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +89,7 @@ func TestUnsyncedRetrierStopsWhenCancelled(t *testing.T) {
 	f := &fakeRoundTripper{statuses: []int{403}, bodies: []string{unsyncedBody}}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://api.invalid/x", strings.NewReader("payload"))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, retryURL, strings.NewReader(retryPayload))
 	if err != nil {
 		t.Fatal(err)
 	}
