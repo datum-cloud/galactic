@@ -52,7 +52,7 @@ tasks:
       - docker build --network=host -t {{.FABRIC_ROUTER_IMAGE}} -f ../../containers/fabric-router/Dockerfile ../..
 
   "build:fabric-api":
-    desc: Build the fabric-api image (node sidecar, cell gateway, janitor)
+    desc: Build the fabric-api image (node sidecar, cell gateway)
     # The commit becomes the gateway's Looking Glass contract_revision, which
     # verify:looking-glass records as the build under test.
     vars:
@@ -359,7 +359,7 @@ tasks:
       - ./scripts/deploy-cert-manager.sh
 
   "deploy:fabric-api":
-    desc: Install the fabric-api PKI, CRD, gateway and janitor in every cluster
+    desc: Install the fabric-api PKI, CRD and gateway in every cluster
     cmds:
       - ./scripts/deploy-fabric-api.sh
 

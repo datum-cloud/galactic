@@ -52,6 +52,7 @@ type gatewayOptions struct {
 	maxNodeResponseBytes          int
 	maxInFlight                   int
 	retention, cleanupGrace       time.Duration
+	gcResync                      time.Duration
 	serviceIdentities             []string
 	denyPrefixes                  []string
 	serviceConfigMap              string
@@ -101,9 +102,12 @@ func newGatewayCommand() *cobra.Command {
 		"Node response ceiling")
 	f.IntVar(&o.maxInFlight, "max-in-flight", 256, "Queries executing at once")
 	f.DurationVar(&o.retention, "retention", gateway.DefaultRetention,
-		"Retention the stale-object count assumes; keep equal to the janitor's --retention")
+		"How long a finished query is kept; the garbage collector and the stale-object count both read it")
 	f.DurationVar(&o.cleanupGrace, "cleanup-grace", gateway.DefaultCleanupGrace,
-		"Cleanup grace the stale-object count assumes; keep equal to the janitor's --grace")
+		"How long past retention to wait for the federation to delete a query before this gateway deletes its "+
+			"copy; the garbage collector and the stale-object count both read it")
+	f.DurationVar(&o.gcResync, "gc-resync", gateway.DefaultGCResync,
+		"Interval between garbage-collection sweeps from the API server, a safety net for a stalled watch")
 	f.StringSliceVar(&o.serviceIdentities, "service-identities", nil,
 		"Names of the Looking Glass service identities (spiffe://fabric-api.datumapis.com/cell/<cell>/service/<name>) "+
 			"allowed to call this cell's gateway; empty allows none")
@@ -340,9 +344,13 @@ func runGateway(parent context.Context, o *gatewayOptions) error {
 		MaxInFlight: o.maxInFlight,
 		Metrics:     metrics,
 	}
-	if err := mgr.Add(&gateway.StaleCounter{Reader: mgr.GetClient(), Metrics: metrics,
-		Retention: o.retention, Grace: o.cleanupGrace}); err != nil {
+	gc, stale := gateway.NewCleanup(mgr.GetClient(), mgr.GetAPIReader(), metrics,
+		gateway.Expiry{Retention: o.retention, Grace: o.cleanupGrace}, o.gcResync)
+	if err := mgr.Add(stale); err != nil {
 		return err
+	}
+	if err := gc.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("set up garbage collector: %w", err)
 	}
 	if err := rec.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("set up reconciler: %w", err)

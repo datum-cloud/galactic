@@ -23,25 +23,25 @@ cluster, and its status is written by that cell's gateway and returned by Karmad
 
 ## Resource
 
-| Property        | Value                                                                                                                                               |
-| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Group, version  | `galactic.datumapis.com/v1alpha1`                                                                                                                   |
-| Kind            | `FabricQuery`, list kind `FabricQueryList`                                                                                                          |
-| Scope           | Namespaced (the project's mapped namespace on the hub)                                                                                              |
-| Short name      | `fq`                                                                                                                                                |
-| Subresources    | `status`                                                                                                                                            |
-| Printer columns | `TYPE`, `TARGET`, `SITE`, `COMPLETE`, `REASON`, `AGE`                                                                                               |
-| Spec            | Immutable (`self == oldSelf`)                                                                                                                       |
-| Allowed verbs   | The gateway: get, list, watch, and update/patch on `fabricqueries/status`. The janitor: list, delete. NSO owns create and spec lifecycle on the hub |
+| Property        | Value                                                                                                                            |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Group, version  | `galactic.datumapis.com/v1alpha1`                                                                                                |
+| Kind            | `FabricQuery`, list kind `FabricQueryList`                                                                                       |
+| Scope           | Namespaced (the project's mapped namespace on the hub)                                                                           |
+| Short name      | `fq`                                                                                                                             |
+| Subresources    | `status`                                                                                                                         |
+| Printer columns | `TYPE`, `TARGET`, `SITE`, `COMPLETE`, `REASON`, `AGE`                                                                            |
+| Spec            | Immutable (`self == oldSelf`)                                                                                                    |
+| Allowed verbs   | The gateway: get, list, watch, delete, and update/patch on `fabricqueries/status`. NSO owns create and spec lifecycle on the hub |
 
 The Go types live in `internal/fabric/api/v1alpha1` until the `network` repository
 ships the kind; `config/fabric-api/crd/` is a generated copy for the lab and tests
 only, and infra owns the CRD in every cell. Regenerate with `task generate:crd`.
 
-NSO sets two labels on every object so a janitor could find requests without
+NSO sets two labels on every object so a cleanup controller could find requests without
 reading specs: `galactic.datumapis.com/fabric-request-id` (the request ID) and
 `galactic.datumapis.com/fabric-expires-at` (the expiration, Unix seconds). The cell
-gateway and janitor in this repository read `spec`, not the labels.
+gateway in this repository reads `spec`, not the labels.
 
 ## Spec
 
@@ -418,7 +418,7 @@ and anything else to `Internal`.
   touched again.
 - A finished `FabricQuery` copy is deleted by the federation when NSO deletes the
   hub object, which the plan has NSO do on public deletion or about an hour after
-  completion (NSO's behaviour, not verified here). The cell janitor deletes
+  completion (NSO's behaviour, not verified here). The cell gateway deletes
   any copy still present once the later of `expiresAt` and `completionTime` is more
   than 75 minutes in the past (1h retention plus 15m grace). See
   [Cleanup](configuration.md#cleanup).

@@ -47,7 +47,7 @@ included. **A sidecar release is a routing rollout.**
 
 1. **Do the prerequisites first**, outside the pods: cert-manager with its
    csi-driver on every fabric node, the Issuer, the cell ConfigMap and the CRD. Roll out the
-   gateway and janitor first; they do not touch `fabric-router`.
+   gateway first; it does not touch `fabric-router`.
 2. **Canary one node.** Stage the change so only one node's pod is recreated
    first, however your delivery system stages a DaemonSet change (the per-node
    overlays used for `galactic-gateway` pin an instance to one node; the same idea

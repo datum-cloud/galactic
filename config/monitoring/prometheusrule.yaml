@@ -1298,8 +1298,8 @@ spec:
             runbook_url: "https://github.com/datum-cloud/infra/blob/main/docs/runbooks/galactic/README.md#fabricapicleanupbacklog"
             description: >-
               More than 50 FabricQuery objects in this cell have been past their expiration plus retention and
-              cleanup grace for an hour. Neither Karmada nor the fabric-api-janitor CronJob is deleting them;
-              check the CronJob's recent jobs and the federation's deletion propagation.
+              cleanup grace for an hour. Neither Karmada nor the fabric-api gateway's garbage collector is deleting them;
+              check the gateway's logs for delete errors and the federation's deletion propagation.
         # Certificates last 24h and renew 8h before expiry, so less than 4h
         # left means renewal has been failing for over 4h.
         - alert: FabricAPICertificateRenewalFailing

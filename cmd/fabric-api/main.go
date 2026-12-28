@@ -6,9 +6,9 @@
 // subcommand runs as a sidecar in each fabric-router pod and answers bounded
 // queries about FRR state and ICMP probes over mTLS gRPC. Its gateway
 // subcommand runs once per edge cell, executes FabricQuery objects by fanning
-// them out to the node sidecars, and serves an operator debug service. Its
-// janitor subcommand deletes expired FabricQuery copies the federation failed
-// to clean up, and query is an operator client for both services.
+// them out to the node sidecars, serves an operator debug service, and deletes
+// expired FabricQuery copies the federation failed to clean up. Its query
+// subcommand is an operator client for both services.
 package main
 
 import (
@@ -68,7 +68,7 @@ func newRootCommand() *cobra.Command {
 	logOpts.BindFlags(cmd.PersistentFlags())
 	cmd.Flags().Bool("build-info", false, "Print build information and exit")
 	cmd.Flags().BoolP("version", "V", false, "Print version and exit")
-	cmd.AddCommand(newNodeCommand(), newGatewayCommand(), newJanitorCommand(), newQueryCommand(), newCertSyncCommand())
+	cmd.AddCommand(newNodeCommand(), newGatewayCommand(), newQueryCommand(), newCertSyncCommand())
 	return cmd
 }
 

@@ -8,8 +8,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// Labels NSO sets on every FabricQuery so janitors can find and expire
-// requests without reading their specs.
+// Labels NSO sets on every FabricQuery so a cleanup controller can find and
+// expire requests without reading their specs.
 const (
 	// LabelRequestID carries spec.requestID.
 	LabelRequestID = "galactic.datumapis.com/fabric-request-id"
