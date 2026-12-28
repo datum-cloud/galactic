@@ -117,8 +117,9 @@ FRR, so it follows [Rollout](operations.md#rollout).
 | `--max-object-bytes`                  |                                      | `393216` (384 KiB)                                     | Serialized `FabricQuery` size ceiling (ceiling 384 KiB)                                                                                                                                                                                                                                     |
 | `--max-node-response-bytes`           |                                      | `131072` (128 KiB)                                     | Node response ceiling (ceiling 128 KiB)                                                                                                                                                                                                                                                     |
 | `--max-in-flight`                     |                                      | `256`                                                  | Queries executing at once; more wait for a requeue                                                                                                                                                                                                                                          |
-| `--retention`                         |                                      | `1h`                                                   | Retention the stale-object count assumes; keep equal to the janitor's `--retention`                                                                                                                                                                                                         |
-| `--cleanup-grace`                     |                                      | `15m`                                                  | Cleanup grace the stale-object count assumes; keep equal to the janitor's `--grace`                                                                                                                                                                                                         |
+| `--retention`                         |                                      | `1h`                                                   | How long a finished query is kept. The garbage collector and the stale-object count both read it                                                                                                                                                                                            |
+| `--cleanup-grace`                     |                                      | `15m`                                                  | How long past retention to wait for the federation to delete a query before this gateway deletes its copy. The garbage collector and the stale-object count both read it                                                                                                                    |
+| `--gc-resync`                         |                                      | `30m`                                                  | Interval between garbage-collection sweeps from the API server, a safety net for a stalled watch                                                                                                                                                                                            |
 | `--service-identities`                |                                      |                                                        | Comma-separated names of the Looking Glass service identities allowed to call this gateway. Empty allows none                                                                                                                                                                               |
 | `--deny-prefixes`                     |                                      |                                                        | Comma-separated platform or management CIDRs no Looking Glass probe may target, refused before the snapshot. Set it to the nodes' `--deny-prefixes`; see [Destination](security.md#destination)                                                                                             |
 | `--service-config-map`                |                                      |                                                        | ConfigMap in `--namespace` whose key `service` turns Looking Glass execution on (`enabled`) or off while the gateway runs, read every second. Empty keeps it off. Needs `--aggregate-budgets`. See [Operating the Looking Glass service](operations.md#operating-the-looking-glass-service) |
@@ -142,14 +143,6 @@ Runs in the `fabric-api-certs` pod; you normally do not run it by hand.
 
 It copies only when `tls.crt`, `tls.key` and `ca.crt` all exist, the key pair
 validates and the content differs from `--dest`, replacing each file atomically.
-
-### `fabric-api janitor`
-
-| Flag          | Default | Meaning                                                              |
-| ------------- | ------- | -------------------------------------------------------------------- |
-| `--retention` | `1h`    | How long a finished query is kept                                    |
-| `--grace`     | `15m`   | How long past retention to wait for the federation to delete a query |
-| `--interval`  | `0`     | Time between sweeps. `0` sweeps once and exits, for a CronJob        |
 
 ### `fabric-api query`
 
@@ -486,26 +479,31 @@ supporting it is deployed.
 
 ## Cleanup
 
-| Owner        | What it cleans                                                              | When                                                                   |
-| ------------ | --------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| NSO          | The hub copies, on public deletion or retention expiry, and any hub orphans | NSO's schedule; out of scope here                                      |
-| Karmada      | The propagated cell copies, when the hub copy is deleted                    | On propagation                                                         |
-| Cell janitor | Cell copies the federation failed to delete                                 | CronJob every 15 minutes (`*/15 * * * *`), `concurrencyPolicy: Forbid` |
-| Gateway      | Nothing: it only reports the backlog as `fabric_api_gateway_stale_objects`  | Every minute, on every replica                                         |
+| Owner   | What it cleans                                                                                             | When                                                                                                                            |
+| ------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| NSO     | The hub copies, on public deletion or retention expiry, and any hub orphans                                | NSO's schedule; out of scope here                                                                                               |
+| Karmada | The propagated cell copies, when the hub copy is deleted                                                   | On propagation                                                                                                                  |
+| Gateway | Cell copies the federation failed to delete, and reports any backlog as `fabric_api_gateway_stale_objects` | When each query falls due, on every replica; a sweep every `--gc-resync` covers a stalled watch; the gauge updates every minute |
 
-The janitor deletes a `FabricQuery` once the later of its `spec.expiresAt` and its
+The gateway deletes a `FabricQuery` once the later of its `spec.expiresAt` and its
 `status.completionTime` is more than `--retention` (1h) plus `--grace` (15m) in the
-past, which is 75 minutes with the defaults. It deletes with a UID precondition, so
-a new query reusing a name is never touched, and it never creates or modifies
-anything. Karmada recreating a copy the janitor deleted is harmless: an expired
-query is finished as `DeadlineExceeded` without executing. The CronJob runs with
-`backoffLimit: 2` and an `activeDeadlineSeconds` of 600.
+past, which is 75 minutes with the defaults. A controller watches every `FabricQuery`
+in the cell and requeues each for its own deadline, so a query is deleted when it
+falls due, not on a poll. Every `--gc-resync` the gateway also lists the queries from
+the API server and deletes any it missed, in case the watch has stalled.
 
-`fabric_api_gateway_stale_objects` and `FabricAPICleanupBacklog` use the gateway's
-`--retention` and `--cleanup-grace` (defaults 1h and 15m). Keep them equal to the
-janitor's `--retention` and `--grace`, or the gauge and alert disagree with what the
-janitor deletes. The janitor has no metrics: it logs each deletion (and, at debug
-level, each outcome), so read its activity from the CronJob's logs.
+The controller runs on every replica, without leader election. A delete carries a
+UID precondition, so a new query reusing a name is never touched; when two replicas
+race, the loser gets NotFound or Conflict and treats the query as gone. A delete that
+fails for another reason is retried with backoff. The gateway never creates or
+modifies a query to do this. Karmada recreating a copy the gateway deleted is
+harmless: an expired query is finished as `DeadlineExceeded` without executing.
+
+The garbage collector, `fabric_api_gateway_stale_objects` and
+`FabricAPICleanupBacklog` all read the gateway's one `--retention` and
+`--cleanup-grace` pair (defaults 1h and 15m), so the gauge and alert agree with what
+the gateway deletes. The gateway logs each deletion (and, at debug level, each
+outcome); read its activity from the gateway's logs.
 
 
 ## Moved sections
@@ -542,7 +540,7 @@ These anchors keep older bookmarks working. Use the focused guides linked above 
 
 <a id="step-3-the-gateway-and-janitor"></a>
 
-[step 3 the gateway and janitor](deployment.md#step-3-the-gateway-and-janitor).
+[step 3 the gateway](deployment.md#step-3-the-gateway).
 
 <a id="step-4-the-node-sidecar-component-as-a-canary"></a>
 
