@@ -243,6 +243,7 @@ func TestGarbageCollectorSweep(t *testing.T) {
 		newQuery("expired-long-ago", expiredAt(now.Add(-2*time.Hour))),
 		newQuery("expired-recently", expiredAt(now.Add(-30*time.Minute))),
 		newQuery("live", nil),
+		newQuery("unset", func(fq *fabricapi.FabricQuery) { fq.Spec.ExpiresAt = metav1.Time{} }),
 		newQuery("completed-recently", func(fq *fabricapi.FabricQuery) {
 			fq.Spec.ExpiresAt = metav1.NewTime(now.Add(-2 * time.Hour))
 			fq.Status.CompletionTime = &completedLate
@@ -254,7 +255,8 @@ func TestGarbageCollectorSweep(t *testing.T) {
 		t.Fatalf("deleted %d, err %v", n, err)
 	}
 	for name, want := range map[string]bool{
-		"expired-long-ago": false, "expired-recently": true, "live": true, "completed-recently": true,
+		"expired-long-ago": false, "expired-recently": true, "live": true, "unset": true,
+		"completed-recently": true,
 	} {
 		if got := queryExists(t, c, name); got != want {
 			t.Errorf("%s exists = %v, want %v", name, got, want)
