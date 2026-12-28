@@ -327,6 +327,58 @@ sum by (outcome) (increase(galactic_masque_admissions_total{pod="<pod>"}[30m]))
 
 When admissions succeed, `galactic_connectip_tunnel_ends_total` with `cause` `backend_error` or `setup_failed` points at the packet device or address assignment. Read the `CONNECT-IP request ended` lines and check the node as in [step 5](#5-check-the-node).
 
+### GalacticMasqueTurnsClientsAway
+
+The whole pod is at one of its own caps, so it refuses whoever comes next
+with 503 and `Retry-After: 1`. See which cap, and what fills it:
+
+```promql
+sum by (pod, reason) (increase(galactic_connectip_cap_refusals_total[30m]))
+sum by (pod) (galactic_connectip_tunnels)
+sum by (pod) (galactic_connectip_admissions)
+```
+
+- `sessions`: every place is taken. See [GalacticMasqueNearlyFull](#galacticmasquenearlyfull).
+- `admissions` with few tunnels: a flood of requests, or an authority that answers slowly. Compare `galactic_connectip_requests_total` by `outcome`, and `galactic_connectip_admission_duration_seconds`.
+- `probes`: many clients at once are having their path checked over HTTP/3, or wait for an answer that never comes.
+
+### GalacticMasqueWorkloadsFull
+
+The pod admits as many workloads as `--max-workload-sessions` allows and
+refuses more, with 503 and `Retry-After`. Their tokens are not spent, so a
+later try can succeed while the token is valid. See which limit refuses:
+
+```promql
+sum by (pod, reason) (increase(galactic_masque_workload_identity_sessions_refused_total[30m]))
+```
+
+- `full`: the pod's limit, over all projects. Add a pod. Before raising the limit, check that the pods are ready and share the load, and that [GalacticMasqueTurnsClientsAway](#galacticmasqueturnsclientsaway) and [GalacticMasqueNearlyFull](#galacticmasquenearlyfull) are quiet: workloads share the pod's 64 places with connectors.
+- `tenant_full` does not fire this alert. One project is at `--max-workload-sessions-per-project`. That limit is checked first, so such a project never counts as `full`.
+- `connector_busy` does not fire it either. A device has three sessions open or ending.
+
+### GalacticMasqueNearlyFull
+
+The pod has carried more than 48 requests for 15 minutes. It has places for
+64, and a client that reconnects needs a second one until its old request
+ends, up to 25 seconds after its network changed. Compare the pods:
+
+```promql
+sum by (pod) (galactic_connectip_tunnels{job="masque-provider"})
+```
+
+If they are all this full, add a pod. If one is, and another is nearly
+empty, they were restarted: clients stay on the pod they reached. Workloads
+spread out again as their tokens expire. Connectors stay until they
+reconnect.
+
+### GalacticMasqueUpdateWontFit
+
+A rollout stops one provider pod at a time, and its clients move to the
+others. Those would then have fewer than 16 of their 64 places free on
+average, and might turn clients away. Workloads can meet their own limits
+well before that, which this alert doesn't see. Add a pod before the next
+rollout.
+
 ### GalacticMasqueRouteClaimsFailing
 
 Core keeps refusing connector /96 claims (`refused`) or not accepting them

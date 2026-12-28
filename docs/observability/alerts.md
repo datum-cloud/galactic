@@ -92,6 +92,10 @@ carries `service: galactic`, `team: connect` and a `runbook_url`.
 | GalacticInstanceAttachmentStateIncomplete | a `galactic-controller` replica cannot list the kinds it compares           | 10m   | warning    |
 | GalacticInstanceAttachmentStateAbsent     | no `galactic-controller` exports the instance attachment state              | 15m   | warning    |
 | GalacticMasqueRequestsFailing             | over a quarter of 10+ requests in 30m fail on the provider's side           | 15m   | warning    |
+| GalacticMasqueTurnsClientsAway            | requests refused in every 5m window: the pod is at a cap of its own         | 15m   | warning    |
+| GalacticMasqueWorkloadsFull               | workloads refused in every 5m window: the pod is at its workload limit      | 15m   | warning    |
+| GalacticMasqueNearlyFull                  | the pod carries more than 48 requests, of 64 places                         | 15m   | warning    |
+| GalacticMasqueUpdateWontFit               | without one pod, the others would average more than 48 requests             | 1h    | warning    |
 | GalacticMasqueRouteClaimsFailing          | more than two refused or failed route claims in every 15m window            | 15m   | warning    |
 | GalacticMasqueLeaseNotHeld                | `galactic_masque_lease_held == 0`                                           | 5m    | warning    |
 | GalacticMasqueLeaseLost                   | the instance lost its Lease twice or more in an hour                        | 0     | warning    |

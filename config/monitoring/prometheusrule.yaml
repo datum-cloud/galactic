@@ -1625,6 +1625,81 @@ spec:
               minutes failed on the provider's side: refused as unavailable or backend_unavailable, or ended by a
               backend_error or setup_failed. galactic_masque_admissions_total by outcome names the stage that refused
               them (authorizer_failed, attachment_failed, route_refused, route_failed or replace_failed).
+        # The pod refused clients because all of it was at a cap: every place
+        # taken, or every slot for admissions or path probes. A flood of
+        # requests can do that with few tunnels open. A burst of reconnects
+        # after a rollout ends well within the wait.
+        - alert: GalacticMasqueTurnsClientsAway
+          expr: sum without (instance, reason) (increase(galactic_connectip_cap_refusals_total{job="masque-provider"}[5m])) > 0
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "MASQUE provider {{ $labels.pod }} turns clients away"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueturnsclientsaway"
+            description: >-
+              {{ $labels.pod }} has refused requests in every 5-minute window for 15 minutes because the whole pod is
+              at a cap: its sessions, its admissions or its path probes. The reason label of
+              galactic_connectip_cap_refusals_total tells which.
+        # reason tenant_full is one project at its own limit, which that
+        # project's owner can act on and an operator need not.
+        - alert: GalacticMasqueWorkloadsFull
+          expr: >-
+            sum without (instance, reason) (increase(galactic_masque_workload_identity_sessions_refused_total{job="masque-provider",reason="full"}[5m])) > 0
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "MASQUE provider {{ $labels.pod }} turns workloads away"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueworkloadsfull"
+            description: >-
+              {{ $labels.pod }} has refused workloads with a valid token in every 5-minute window for 15 minutes
+              because it already admits as many as --max-workload-sessions allows, over all projects.
+        # A pod has 64 places, and a client that reconnects takes a new one
+        # before its old request ends. With more than 48 taken, at most 15 are
+        # left for that and for requests still being admitted.
+        - alert: GalacticMasqueNearlyFull
+          expr: sum without (instance, transport) (galactic_connectip_tunnels{job="masque-provider"}) > 48
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "MASQUE provider {{ $labels.pod }} has few places left"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasquenearlyfull"
+            description: >-
+              {{ $labels.pod }} has carried more than 48 requests, now {{ $value | humanize }}, for 15 minutes, of
+              the 64 it has places for. When it is full, a client that changes networks is refused until its old
+              connection ends, and so is every new one.
+        # A rollout stops one pod at a time, and its clients move to the
+        # others. The hour is far longer than a rollout, which has a pod fewer
+        # itself. A single pod has no others. A pod that has carried nothing yet
+        # has no tunnel series, so pods are counted by the Lease each one holds,
+        # which every pod reports.
+        - alert: GalacticMasqueUpdateWontFit
+          expr: >-
+            sum by (cluster) (
+              galactic_connectip_tunnels{job="masque-provider"}
+              and on (cluster, pod) galactic_masque_lease_held{job="masque-provider"} == 1
+            )
+            > 48 * (count by (cluster) (galactic_masque_lease_held{job="masque-provider"} == 1) - 1)
+            and count by (cluster) (galactic_masque_lease_held{job="masque-provider"} == 1) > 1
+          for: 1h
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Without one MASQUE provider pod, the others would have few places left"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueupdatewontfit"
+            description: >-
+              The MASQUE provider pods carry {{ $value | humanize }} requests together. A rollout stops one pod at a time, and the
+              others would then have fewer than 16 of their 64 places free on average. Add a pod before the next one.
         # Route claims that core refuses or does not accept in time leave the
         # connector without its /96. A refusal is for good (a prefix
         # conflict), so a connector retrying it keeps counting.

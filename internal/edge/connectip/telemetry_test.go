@@ -22,6 +22,31 @@ func requests(transport, outcome string) float64 {
 	return testutil.ToFloat64(requestsTotal.WithLabelValues(transport, outcome))
 }
 
+// atCaps returns how many requests were refused at each of the server's own
+// caps.
+func atCaps() map[string]float64 {
+	n := map[string]float64{}
+	for _, reason := range []string{capSessions, capAdmissions, capProbes} {
+		n[reason] = testutil.ToFloat64(capRefusals.WithLabelValues(reason))
+	}
+	return n
+}
+
+// wantCap fails unless, since before, one request was refused at the server's
+// cap reason and none at another. An empty reason wants none at all.
+func wantCap(t *testing.T, before map[string]float64, reason string) {
+	t.Helper()
+	for r, n := range atCaps() {
+		want := before[r]
+		if r == reason {
+			want++
+		}
+		if n != want {
+			t.Errorf("refusals at the server's cap %s: %v, want %v", r, n, want)
+		}
+	}
+}
+
 func ends(transport, cause string) float64 {
 	return testutil.ToFloat64(tunnelEnds.WithLabelValues(transport, cause))
 }
