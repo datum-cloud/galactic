@@ -22,7 +22,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/util/retry"
+	clientretry "k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -425,7 +425,7 @@ func (r *ServiceRoutePolicyReconciler) setAccepted(
 	// on a conflict, and write nothing once another node has already recorded
 	// the same result.
 	key := types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name}
-	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+	err := clientretry.RetryOnConflict(clientretry.DefaultBackoff, func() error {
 		current := &networkv1alpha1.ServiceRoutePolicy{}
 		if err := r.Get(ctx, key, current); err != nil {
 			return client.IgnoreNotFound(err)

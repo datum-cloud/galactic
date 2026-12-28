@@ -24,7 +24,9 @@ import (
 	networkv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 )
 
-func acceptedReconciler(t *testing.T, funcs interceptor.Funcs) (*ServiceRoutePolicyReconciler, *networkv1alpha1.ServiceRoutePolicy) {
+func acceptedReconciler(
+	t *testing.T, funcs interceptor.Funcs,
+) (*ServiceRoutePolicyReconciler, *networkv1alpha1.ServiceRoutePolicy) {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	utilruntime.Must(networkv1alpha1.AddToScheme(scheme))
@@ -62,7 +64,9 @@ func TestSetAcceptedRetriesConflict(t *testing.T) {
 	var mu sync.Mutex
 	conflicts := 2
 	r, p := acceptedReconciler(t, interceptor.Funcs{
-		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+		SubResourceUpdate: func(
+			ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption,
+		) error {
 			mu.Lock()
 			defer mu.Unlock()
 			if conflicts > 0 {
@@ -110,7 +114,9 @@ func TestSetAcceptedConcurrentNodes(t *testing.T) {
 func TestSetAcceptedSkipsWriteWhenAlreadyAccepted(t *testing.T) {
 	writes := 0
 	r, p := acceptedReconciler(t, interceptor.Funcs{
-		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+		SubResourceUpdate: func(
+			ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption,
+		) error {
 			writes++
 			return c.SubResource(sub).Update(ctx, obj, opts...)
 		},
@@ -119,7 +125,8 @@ func TestSetAcceptedSkipsWriteWhenAlreadyAccepted(t *testing.T) {
 	if err := r.setAccepted(context.Background(), p, metav1.ConditionTrue, "Accepted", "policy is valid"); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.setAccepted(context.Background(), stale, metav1.ConditionTrue, "Accepted", "policy is valid"); err != nil {
+	ctx := context.Background()
+	if err := r.setAccepted(ctx, stale, metav1.ConditionTrue, "Accepted", "policy is valid"); err != nil {
 		t.Fatal(err)
 	}
 	if writes != 1 {
@@ -130,7 +137,9 @@ func TestSetAcceptedSkipsWriteWhenAlreadyAccepted(t *testing.T) {
 // A write that never succeeds is still reported.
 func TestSetAcceptedPersistentConflictIsError(t *testing.T) {
 	r, p := acceptedReconciler(t, interceptor.Funcs{
-		SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
+		SubResourceUpdate: func(
+			context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption,
+		) error {
 			return conflict()
 		},
 	})
@@ -152,7 +161,8 @@ func TestSetAcceptedDropsStaleGeneration(t *testing.T) {
 	if err := r.Update(context.Background(), p); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.setAccepted(context.Background(), stale, metav1.ConditionTrue, "Accepted", "policy is valid"); err != nil {
+	ctx := context.Background()
+	if err := r.setAccepted(ctx, stale, metav1.ConditionTrue, "Accepted", "policy is valid"); err != nil {
 		t.Fatalf("stale generation reported as error: %v", err)
 	}
 	if policyAccepted(t, r, p) {
