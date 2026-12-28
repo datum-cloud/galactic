@@ -375,6 +375,74 @@ func TestStageIgnoresHostname(t *testing.T) {
 	}
 }
 
+// FRR derives its domainname from the host's canonical name, which no
+// configuration sets, so staging a revision never reports it.
+func TestStageIgnoresDomainname(t *testing.T) {
+	r1, _, _ := revisions(t)
+	frr := &fakeFRR{}
+	a := newActivator(t, t.TempDir(), frr, nil)
+	committed(t, a, r1)
+	frr.set("domainname example\n" + frr.get())
+	staged, err := a.Stage(context.Background(), r1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if staged.Class != networkv1alpha1.FabricChangeNone || len(staged.Added)+len(staged.Removed) != 0 {
+		t.Errorf("staged = %+v, want no change", staged)
+	}
+}
+
+// A real difference stays reported next to a host domainname.
+func TestStageReportsChangeBesideDomainname(t *testing.T) {
+	r1, r2, _ := revisions(t)
+	frr := &fakeFRR{}
+	a := newActivator(t, t.TempDir(), frr, nil)
+	committed(t, a, r1)
+	frr.set("domainname example\n" + frr.get())
+	staged, err := a.Stage(context.Background(), r2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if staged.Class != networkv1alpha1.FabricChangeNonDisruptive || len(staged.Added) == 0 {
+		t.Errorf("staged = %+v, want the interval change", staged)
+	}
+	for _, c := range append(slices.Clone(staged.Added), staged.Removed...) {
+		if strings.Contains(c, "domainname") {
+			t.Errorf("staged reports %q", c)
+		}
+	}
+}
+
+// The running configuration of a host with a domain still matches what was
+// compiled, so activation is not refused, and a real difference still is.
+func TestActivateWithHostDomainname(t *testing.T) {
+	r1, r2, _ := revisions(t)
+	frr := &fakeFRR{}
+	a := newActivator(t, t.TempDir(), frr, nil)
+	committed(t, a, r1)
+	frr.reloadWrites = func(s string) string { return "domainname example\n" + s }
+	req := Request{Activation: activationOf(r2, 2), Revision: r2, Recovery: recoveryTo(r1), RecoveryRevision: r1,
+		Settings: Settings{BootLifetime: time.Hour}}
+	if res, err := a.Activate(context.Background(), req); err != nil || res.Outcome != OutcomeCommitted {
+		t.Fatalf("activate = %+v, %v", res, err)
+	}
+	diff, err := a.runningDiff(context.Background(), rendered(t, r2))
+	if err != nil || len(diff) != 0 {
+		t.Fatalf("running diff = %v, %v", diff, err)
+	}
+	frr.set(strings.Replace(frr.get(), "advertisement-interval 20", "advertisement-interval 25", 1))
+	if diff, err := a.runningDiff(context.Background(), rendered(t, r2)); err != nil || len(diff) == 0 {
+		t.Errorf("a real difference went unreported: %v, %v", diff, err)
+	}
+}
+
+func TestRunningKeyIgnoresDomainname(t *testing.T) {
+	conf := "router bgp 64500\n neighbor 2001:db8::1 remote-as 64496\nexit\n"
+	if RunningKey(conf) != RunningKey("domainname example\n"+conf) {
+		t.Error("a host domainname changed the key")
+	}
+}
+
 // TestRunningKey: what vtysh adds around a configuration, and the VRF
 // devices on the host, do not change what it means.
 func TestRunningKey(t *testing.T) {
