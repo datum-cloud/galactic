@@ -118,7 +118,10 @@ func TestControlPlanePlacement(t *testing.T) {
 			if len(terms) != 1 || len(terms[0].MatchExpressions) != 1 {
 				t.Fatalf("%s: node selector terms %+v, want one term with one expression", b.deployment, terms)
 			}
-			want := corev1.NodeSelectorRequirement{Key: "node-role.kubernetes.io/control-plane", Operator: corev1.NodeSelectorOpDoesNotExist}
+			want := corev1.NodeSelectorRequirement{
+				Key:      "node-role.kubernetes.io/control-plane",
+				Operator: corev1.NodeSelectorOpDoesNotExist,
+			}
 			if got := terms[0].MatchExpressions[0]; !reflect.DeepEqual(got, want) {
 				t.Errorf("%s: expression %+v, want %+v", b.deployment, got, want)
 			}
