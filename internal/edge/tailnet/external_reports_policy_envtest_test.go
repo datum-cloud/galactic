@@ -58,6 +58,7 @@ func startReportPolicyAPI(t *testing.T) (client.Client, func(uid string) client.
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = te.Stop() })
+	cfg.Wrap(retryUnsyncedPolicy)
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(galacticv1alpha1.AddToScheme(scheme))
