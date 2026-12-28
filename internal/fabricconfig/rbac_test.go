@@ -24,6 +24,7 @@ const (
 	configMapsResource = "configmaps"
 	nodesResource      = "nodes"
 	secretsResource    = "secrets"
+	peersResource      = "bgppeers"
 	modeRetired        = "configmap-retired"
 )
 
@@ -177,8 +178,8 @@ func TestAgentRBACCoversEveryCall(t *testing.T) {
 	allowed = append(allowed, rbaccheck.Each([]string{rbaccheck.Get}, g, depNamespace,
 		"fabricrouterrevisions", "fabricreleaseauthorizations", "bgprouters")...)
 	// Session state of the router's peers: list them, patch only their status.
-	allowed = append(allowed, rbaccheck.Each([]string{rbaccheck.List}, g, depNamespace, "bgppeers")...)
-	allowed = append(allowed, rbaccheck.Each([]string{rbaccheck.Patch}, g, depNamespace, "bgppeers/status")...)
+	allowed = append(allowed, rbaccheck.Each([]string{rbaccheck.List}, g, depNamespace, peersResource)...)
+	allowed = append(allowed, rbaccheck.Each([]string{rbaccheck.Patch}, g, depNamespace, peersResource+"/status")...)
 	allowed = append(allowed,
 		rbaccheck.Access{Verb: rbaccheck.Get, Resource: nodesResource, Name: depNode},
 		rbaccheck.Access{Verb: rbaccheck.Get, Resource: "namespaces", Name: metav1.NamespaceSystem})
@@ -193,10 +194,10 @@ func TestAgentRBACCoversEveryCall(t *testing.T) {
 		{Verb: rbaccheck.List, Group: g, Resource: "fabricrouterrevisions", Namespace: depNamespace},
 		// Peer status only: no change to a peer's spec, no create or delete,
 		// and no write to a router's status, which the controller owns.
-		{Verb: rbaccheck.Patch, Group: g, Resource: "bgppeers", Namespace: depNamespace},
-		{Verb: rbaccheck.Update, Group: g, Resource: "bgppeers", Namespace: depNamespace},
-		{Verb: rbaccheck.Update, Group: g, Resource: "bgppeers/status", Namespace: depNamespace},
-		{Verb: rbaccheck.Create, Group: g, Resource: "bgppeers", Namespace: depNamespace},
+		{Verb: rbaccheck.Patch, Group: g, Resource: peersResource, Namespace: depNamespace},
+		{Verb: rbaccheck.Update, Group: g, Resource: peersResource, Namespace: depNamespace},
+		{Verb: rbaccheck.Update, Group: g, Resource: peersResource + "/status", Namespace: depNamespace},
+		{Verb: rbaccheck.Create, Group: g, Resource: peersResource, Namespace: depNamespace},
 		{Verb: rbaccheck.Patch, Group: g, Resource: "bgprouters/status", Namespace: depNamespace},
 		{Verb: rbaccheck.Patch, Group: g, Resource: "bgprouters", Namespace: depNamespace},
 		{Verb: rbaccheck.Get, Resource: "namespaces", Name: depNamespace},

@@ -38,6 +38,7 @@ const (
 	depCluster   = "cluster-uid"
 	depMachine   = "machine-id"
 	depUID       = "deployment-uid"
+	depRouterUID = "router-uid"
 	authUID      = "release-uid"
 	cmUID        = "cm-uid"
 	releaseName  = "release"
@@ -64,7 +65,7 @@ func fixtureRevision(t *testing.T, edit func(string) string) *networkv1alpha1.Fa
 	if err != nil {
 		t.Fatal(err)
 	}
-	o.Router.UID = "router-uid"
+	o.Router.UID = depRouterUID
 	in, err := bundle.FromImport(o, "fabric-frr").Input(depNode)
 	if err != nil {
 		t.Fatal(err)
@@ -221,7 +222,7 @@ func deployment(source networkv1alpha1.FabricConfigSource) *networkv1alpha1.Fabr
 	return &networkv1alpha1.FabricRouterDeployment{
 		ObjectMeta: metav1.ObjectMeta{Namespace: depNamespace, Name: depNode, UID: depUID, Generation: 1},
 		Spec: networkv1alpha1.FabricRouterDeploymentSpec{
-			RouterRef: networkv1alpha1.FabricObjectIdentity{Name: depNode, UID: "router-uid"},
+			RouterRef: networkv1alpha1.FabricObjectIdentity{Name: depNode, UID: depRouterUID},
 			Target:    networkv1alpha1.FabricNodeIdentity{NodeName: depNode, NodeUID: depNodeUID},
 			Source:    source,
 		},

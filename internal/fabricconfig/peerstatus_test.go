@@ -30,7 +30,7 @@ func classed() *string { s := "fabric"; return &s }
 
 func testRouter(class *string) *networkv1alpha1.BGPRouter {
 	return &networkv1alpha1.BGPRouter{
-		ObjectMeta: metav1.ObjectMeta{Namespace: depNamespace, Name: depNode, UID: "router-uid",
+		ObjectMeta: metav1.ObjectMeta{Namespace: depNamespace, Name: depNode, UID: depRouterUID,
 			Labels: map[string]string{"tier": "edge"}},
 		Spec: networkv1alpha1.BGPRouterSpec{RouterClassName: class},
 	}
@@ -97,7 +97,7 @@ func TestReportPeerStatus(t *testing.T) {
 		reason string
 	}{
 		"up":     {networkv1alpha1.BGPPeerStateEstablished, metav1.ConditionTrue, "Established"},
-		"active": {networkv1alpha1.BGPPeerStateActive, metav1.ConditionFalse, "Active"},
+		"active": {networkv1alpha1.BGPPeerStateActive, metav1.ConditionFalse, string(networkv1alpha1.BGPPeerStateActive)},
 		"idle":   {networkv1alpha1.BGPPeerStateIdle, metav1.ConditionFalse, "Idle"},
 	} {
 		st := peerStatus(t, c, name)
