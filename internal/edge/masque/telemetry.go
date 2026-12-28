@@ -82,6 +82,12 @@ const (
 	prepCancelled = "cancelled"
 )
 
+// Outcomes of the wait for a request's route to be published.
+const (
+	publicationPublished = "published"
+	publicationTimedOut  = "timed_out"
+)
+
 // observePreparation records a preparation that began at start and ended
 // with err, as preparationFailed marked it.
 func observePreparation(start time.Time, err error) {
@@ -246,6 +252,12 @@ var (
 		Help: "Time an admission spent preparing its attachment and route, by outcome: ready, timed_out, " +
 			"failed or cancelled.",
 		Buckets: []float64{.01, .05, .1, .25, .5, 1, 2, 3, 5, 10, 15, 20, 30, 45},
+	}, []string{labels.Outcome})
+	publicationDuration = metrics.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "galactic_masque_publication_duration_seconds",
+		Help: "Time from a request's admission to its route being published, or to the hold on its first " +
+			"packets timing out.",
+		Buckets: []float64{.01, .025, .05, .1, .15, .25, .5, .75, 1},
 	}, []string{labels.Outcome})
 	retireFailures = metrics.NewCounter(prometheus.CounterOpts{
 		Name: "galactic_masque_retire_failures_total",

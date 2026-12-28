@@ -87,6 +87,11 @@ type Config struct {
 	// Prepare bounds how long a request waits for its attachment to be
 	// programmed and its route accepted. Zero means 30 seconds.
 	Prepare time.Duration
+	// Hold bounds how long a request's first packets wait for its route to be
+	// published. They are forwarded then all the same, as when the node's
+	// router is down. Zero means 1 second: a TCP client sends its first packet
+	// again after that.
+	Hold time.Duration
 	// Idle is how long an attachment with no request is kept before it is
 	// deleted. Zero means 30 seconds.
 	Idle time.Duration
@@ -203,6 +208,9 @@ func New(cfg Config) (*Adapter, error) {
 	}
 	if cfg.Prepare == 0 {
 		cfg.Prepare = 30 * time.Second
+	}
+	if cfg.Hold == 0 {
+		cfg.Hold = time.Second
 	}
 	if cfg.Idle == 0 {
 		cfg.Idle = 30 * time.Second
