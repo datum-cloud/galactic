@@ -132,7 +132,7 @@ func (d *DeploymentAgent) Run(ctx context.Context) {
 	}
 	t := time.NewTicker(interval)
 	defer t.Stop()
-	last := ""
+	last, lastPeers, nextPeers := "", "", time.Time{}
 	for {
 		err := d.Sync(ctx)
 		switch {
@@ -142,6 +142,18 @@ func (d *DeploymentAgent) Run(ctx context.Context) {
 			// Log a persisting error once, not every interval.
 			last = err.Error()
 			slog.Error("could not sync fabric router deployment", "error", err)
+		}
+		// Peer status shares this goroutine, which owns NodeUID, and runs on
+		// its own, slower, cadence: FRR has no event for a session change.
+		if now := d.now(); !now.Before(nextPeers) && ctx.Err() == nil {
+			nextPeers = now.Add(defaultPeerStatusInterval)
+			switch perr := d.ReportPeerStatus(ctx); {
+			case perr == nil:
+				lastPeers = ""
+			case perr.Error() != lastPeers:
+				lastPeers = perr.Error()
+				slog.Error("could not report BGP peer status", "error", perr)
+			}
 		}
 		select {
 		case <-ctx.Done():

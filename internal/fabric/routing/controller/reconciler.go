@@ -503,7 +503,46 @@ func (r *Reconciler) accept(
 		ActivationDependencyDigest: rev.Spec.ActivationDependencyDigest,
 		RenderedDigest:             rev.Spec.RenderedDigest,
 	}
+	var peers networkv1alpha1.BGPPeerList
+	if err := r.List(ctx, &peers, client.InNamespace(router.Namespace)); err != nil {
+		return fmt.Errorf("list BGPPeers: %w", err)
+	}
+	summarizePeers(router, peers.Items)
 	return r.patchStatus(ctx, before, router)
+}
+
+// Reasons of the router's Ready condition.
+const (
+	reasonPeersEstablished = "PeersEstablished"
+	reasonPeersNotUp       = "PeersNotEstablished"
+	reasonNotAccepted      = "NotAccepted"
+)
+
+// summarizePeers sets the router's peer counts and Ready condition from the
+// session state the node's agent wrote to the status of its peers. Ready is
+// true when the router is accepted and every peer is Established, and false
+// otherwise.
+func summarizePeers(router *networkv1alpha1.BGPRouter, peers []networkv1alpha1.BGPPeer) {
+	var total, established int32
+	for i := range peers {
+		if !peers[i].TargetsRouter(router) {
+			continue
+		}
+		total++
+		if peers[i].Status.SessionState == networkv1alpha1.BGPPeerStateEstablished {
+			established++
+		}
+	}
+	router.Status.Peers = networkv1alpha1.BGPRouterPeerSummary{Total: total, Established: established}
+	cond := metav1.Condition{
+		Type: networkv1alpha1.ConditionTypeReady, ObservedGeneration: router.Generation,
+		Status: metav1.ConditionTrue, Reason: reasonPeersEstablished,
+		Message: fmt.Sprintf("%d of %d peers Established", established, total),
+	}
+	if established < total {
+		cond.Status, cond.Reason = metav1.ConditionFalse, reasonPeersNotUp
+	}
+	meta.SetStatusCondition(&router.Status.Conditions, cond)
 }
 
 // refuseCompile reports a compile refusal. An unresolved reference is a
@@ -545,6 +584,10 @@ func (r *Reconciler) refuse(
 		refs.Status, refs.Reason, refs.Message = metav1.ConditionFalse, reason, message
 	}
 	meta.SetStatusCondition(&router.Status.Conditions, refs)
+	meta.SetStatusCondition(&router.Status.Conditions, metav1.Condition{
+		Type: networkv1alpha1.ConditionTypeReady, Status: metav1.ConditionFalse, ObservedGeneration: gen,
+		Reason: reasonNotAccepted, Message: "the router is not accepted: " + message,
+	})
 	router.Status.ObservedGeneration = gen
 	return r.patchStatus(ctx, before, router)
 }

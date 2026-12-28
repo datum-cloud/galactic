@@ -79,6 +79,24 @@ metrics. `BGPPeer` status (`STATE=Established`), its events and the BMP
 stream carry the detail behind the session metrics: the FSM state and the
 disconnect reason.
 
+#### Where to read session state
+
+Which process reports a peer's session depends on what runs its router:
+
+| Router                                          | Reported by           | Read it from                                                                                                              |
+| ----------------------------------------------- | --------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| GoBGP (a `BGPRouter` without `routerClassName`) | `galactic-router`     | `BGPPeer` status and `galactic_router_peer_established`, refreshed every 30s                                              |
+| FRR (a `BGPRouter` with `routerClassName`)      | `fabric-config-agent` | `BGPPeer` status, read from FRR every 15s; `vtysh -c "show bgp summary"` and `frr_bgp_peer_state` show the same sessions |
+
+Both set `status.sessionState` and the `Ready` condition the same way: `Ready`
+is true only when the session is Established, and otherwise false with the FSM
+state as the reason. An FRR peer with no status yet is one the agent could not
+match to an FRR neighbor by address, for example a neighbor FRR names by
+interface. A fabric `BGPRouter` reports `status.peers` (total and established)
+and a `Ready` condition from its peers' status, so it lags the agent by one
+read. The `galactic_router_*` peer metrics cover GoBGP routers only; for FRR
+routers use the `frr_*` metrics above.
+
 ```promql
 sum by (node, kind) (galactic_router_route_install_failing) > 0
 galactic_router_peer_established == 0

@@ -551,3 +551,52 @@ func (s *suite) revisionsAnotherControllerOwnsAreNeverPruned(t *testing.T) {
 		t.Errorf("a revision this router does not control was pruned: %v", err)
 	}
 }
+
+// TestSummarizePeers checks the router's peer counts and Ready condition
+// follow the session state written to its peers' status.
+func TestSummarizePeers(t *testing.T) {
+	router := &networkv1alpha1.BGPRouter{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "ns", Name: "r1", Generation: 2, Labels: map[string]string{"tier": "edge"}}}
+	peer := func(name string, target networkv1alpha1.RouterTarget, state networkv1alpha1.BGPPeerState) networkv1alpha1.BGPPeer {
+		return networkv1alpha1.BGPPeer{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: name},
+			Spec:       networkv1alpha1.BGPPeerSpec{RouterTarget: target},
+			Status:     networkv1alpha1.BGPPeerStatus{SessionState: state},
+		}
+	}
+	ref := networkv1alpha1.RouterTarget{RouterRef: &networkv1alpha1.RouterRef{Name: "r1"}}
+	sel := networkv1alpha1.RouterTarget{RouterSelector: &networkv1alpha1.RouterSelector{
+		MatchLabels: map[string]string{"tier": "edge"}}}
+	other := networkv1alpha1.RouterTarget{RouterRef: &networkv1alpha1.RouterRef{Name: "r2"}}
+	est, active := networkv1alpha1.BGPPeerStateEstablished, networkv1alpha1.BGPPeerStateActive
+
+	tests := []struct {
+		name        string
+		peers       []networkv1alpha1.BGPPeer
+		total, up   int32
+		ready       metav1.ConditionStatus
+		wantMessage string
+	}{
+		{"all established", []networkv1alpha1.BGPPeer{peer("a", ref, est), peer("b", sel, est)}, 2, 2,
+			metav1.ConditionTrue, "2 of 2 peers Established"},
+		{"one down, one foreign", []networkv1alpha1.BGPPeer{peer("a", ref, est), peer("b", ref, active),
+			peer("c", other, est)}, 2, 1, metav1.ConditionFalse, "1 of 2 peers Established"},
+		{"no state yet", []networkv1alpha1.BGPPeer{peer("a", ref, "")}, 1, 0, metav1.ConditionFalse,
+			"0 of 1 peers Established"},
+		{"no peers", nil, 0, 0, metav1.ConditionTrue, "0 of 0 peers Established"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := router.DeepCopy()
+			summarizePeers(r, tc.peers)
+			if r.Status.Peers.Total != tc.total || r.Status.Peers.Established != tc.up {
+				t.Errorf("peers %+v, want total %d established %d", r.Status.Peers, tc.total, tc.up)
+			}
+			ready := meta.FindStatusCondition(r.Status.Conditions, networkv1alpha1.ConditionTypeReady)
+			if ready == nil || ready.Status != tc.ready || ready.Message != tc.wantMessage ||
+				ready.ObservedGeneration != 2 {
+				t.Errorf("Ready %+v, want %s %q at generation 2", ready, tc.ready, tc.wantMessage)
+			}
+		})
+	}
+}
