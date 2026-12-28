@@ -6,9 +6,11 @@ metadata:
   labels:
     app.kubernetes.io/name: galactic-controller
 spec:
-  # Two replicas: the webhook fails closed, so a single replica would block
-  # every TrafficPolicy write during a restart.
-  replicas: 2
+  # One replica. The webhook fails closed and this pod serves it, so a
+  # restart or reschedule blocks TrafficPolicy writes and pod creation that
+  # needs a VPC interface until the pod is ready. Leader election stays on
+  # for rollouts that briefly run two pods.
+  replicas: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: galactic-controller
@@ -25,15 +27,6 @@ spec:
         fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
-      affinity:
-        podAntiAffinity:
-          preferredDuringSchedulingIgnoredDuringExecution:
-            - weight: 100
-              podAffinityTerm:
-                topologyKey: kubernetes.io/hostname
-                labelSelector:
-                  matchLabels:
-                    app.kubernetes.io/name: galactic-controller
       containers:
         - name: controller
           image: ghcr.io/datum-cloud/galactic-controller:latest

@@ -9,7 +9,7 @@ Every certificate carries exactly one URI SAN in the trust domain
 
 | Identity | URI SAN                                                                  | Issued to                                 | Key usages                |
 | -------- | ------------------------------------------------------------------------ | ----------------------------------------- | ------------------------- |
-| gateway  | `spiffe://fabric-api.datumapis.com/cell/<cell>/gateway`                  | The gateway Deployment (both replicas)    | `client auth,server auth` |
+| gateway  | `spiffe://fabric-api.datumapis.com/cell/<cell>/gateway`                  | The gateway Deployment                   | `client auth,server auth` |
 | node     | `spiffe://fabric-api.datumapis.com/cell/<cell>/ns/<namespace>/pod/<pod>` | Each node's `fabric-api-certs` pod        | `server auth`             |
 | operator | `spiffe://fabric-api.datumapis.com/cell/<cell>/operator/<name>`          | A person or tool calling directly         | `client auth`             |
 | service  | `spiffe://fabric-api.datumapis.com/cell/<cell>/service/<name>`           | The customer-facing Looking Glass service | `client auth`             |
