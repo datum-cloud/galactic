@@ -353,7 +353,8 @@ before every admission and probe, and once a second besides. After it starts,
 acquires the election or fails to read the Lease it admits no probe and no
 service request for 125 seconds, then starts every bucket empty. A gateway
 restart or failover therefore stops operator and `FabricQuery` probes for about
-two minutes; reads are unaffected.
+two minutes; reads are unaffected. The base runs one replica, so every restart or
+reschedule of the gateway pod takes this hold, with no standby to fail over to.
 
 Each probe carries a permit, bound to the Lease's epoch, its node, request,
 destination and worst-case packets and a deadline at most 30 seconds away. A

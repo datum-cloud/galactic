@@ -64,7 +64,7 @@ var GatewayMethods = map[identity.Role]map[string]bool{
 
 // Debug implements the operator debug service. Only the leader executes;
 // a follower forwards Query to the leader, found from the election lease, so
-// the Service can balance across both replicas.
+// the Service can balance across every replica.
 type Debug struct {
 	fabricv1.UnimplementedFabricGatewayServiceServer
 

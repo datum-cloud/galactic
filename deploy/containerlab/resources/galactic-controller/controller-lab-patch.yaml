@@ -6,8 +6,8 @@
 #
 # On the host network the ports must not collide with anything else on a
 # worker: cert-manager's webhook holds 10260, and galactic-gateway serves its
-# metrics on 8081, the base's health port. One replica: iad has a single
-# untainted worker, where a second host-network replica could never bind. For
+# metrics on 8081, the base's health port. A second host-network replica
+# could never bind on iad, which has a single untainted worker. For
 # the same reason a rolling update could never place its surge pod, which
 # needs the ports the old one holds, so the pod is recreated instead.
 apiVersion: apps/v1

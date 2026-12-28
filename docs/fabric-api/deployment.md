@@ -10,7 +10,7 @@ fabric-api has four runtime parts, all from one image,
 | Part    | Kind                                         | Where                      | What it does                                                                                                                                                  |
 | ------- | -------------------------------------------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | node    | Sidecar in the `fabric-router` DaemonSet pod | Every `fabric-router` node | Reads FRR over its vty sockets and sends ICMP probes; answers mTLS gRPC on the node's own address                                                             |
-| gateway | Deployment, 2 replicas, leader-elected       | One per cell               | Executes `FabricQuery` objects by fanning out to the node sidecars; serves the operator debug service; deletes expired copies the federation failed to delete |
+| gateway | Deployment, 1 replica, leader-elected        | One per cell               | Executes `FabricQuery` objects by fanning out to the node sidecars; serves the operator debug service; deletes expired copies the federation failed to delete |
 | certs   | DaemonSet `fabric-api-certs`                 | Every `fabric-router` node | Obtains the node's certificate from a csi-driver volume and copies it to the node for the sidecar; needs no API token                                         |
 
 Everything is opt-in. `kubectl apply -k config/` does not deploy any of it, and
@@ -113,8 +113,10 @@ pods, which restarts FRR. Create it first.
 
 ### Step 3: the gateway
 
-`config/fabric-api/base/` holds the gateway Deployment, its ClusterIP Service, a
-PodDisruptionBudget (`minAvailable: 1`). It is not applied
+`config/fabric-api/base/` holds the gateway Deployment, its ClusterIP Service. The gateway runs one replica: while its pod restarts or is
+rescheduled, operator debug calls fail until it is ready, probes stop for the 125 second recovery hold when aggregate budgets are on, and `FabricQuery` work resumes
+from the API objects. Leader election stays on, so a rollout that briefly runs two pods
+still elects one leader. It is not applied
 by anything by default because it needs per-cell values: the ConfigMap above and
 the cell name in the gateway certificate's URI SAN. Instantiate it from a per-cell
 overlay (compare `deploy/containerlab/resources/fabric-api/gateway/dfw/`):

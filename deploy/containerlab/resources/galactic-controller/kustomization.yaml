@@ -6,15 +6,6 @@ resources:
   - base
 patches:
   - path: controller-lab-patch.yaml
-  # With one replica, the base's minAvailable: 1 budget would block draining
-  # the worker it runs on.
-  - patch: |-
-      $patch: delete
-      apiVersion: policy/v1
-      kind: PodDisruptionBudget
-      metadata:
-        name: galactic-controller
-        namespace: galactic-system
   # Replaced rather than merged: a strategic merge keys ports on
   # containerPort and would keep the base's alongside these.
   - target:
