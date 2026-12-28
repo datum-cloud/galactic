@@ -22,6 +22,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -403,19 +404,48 @@ func (r *ServiceRoutePolicyReconciler) setAccepted(
 	status metav1.ConditionStatus,
 	reason, message string,
 ) error {
-	before := policy.Status.DeepCopy()
-	policy.Status.ObservedGeneration = policy.Generation
-	meta.SetStatusCondition(&policy.Status.Conditions, metav1.Condition{
+	desired := metav1.Condition{
 		Type:               networkv1alpha1.ConditionTypeServiceRouteAccepted,
 		Status:             status,
 		ObservedGeneration: policy.Generation,
 		Reason:             reason,
 		Message:            message,
-	})
-	if reflect.DeepEqual(before, &policy.Status) {
+	}
+	// apply sets the accepted condition on obj and reports whether its status
+	// changed.
+	apply := func(obj *networkv1alpha1.ServiceRoutePolicy) bool {
+		before := obj.Status.DeepCopy()
+		obj.Status.ObservedGeneration = policy.Generation
+		meta.SetStatusCondition(&obj.Status.Conditions, desired)
+		return !reflect.DeepEqual(before, &obj.Status)
+	}
+	if !apply(policy.DeepCopy()) {
 		return nil
 	}
-	if err := r.Status().Update(ctx, policy); err != nil {
+	// Every node that runs the router accepts the same shared policy, so a
+	// write from a stale copy loses to another node's. Read the policy again
+	// on a conflict, and write nothing once another node has already recorded
+	// the same result.
+	key := types.NamespacedName{Namespace: policy.Namespace, Name: policy.Name}
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		current := &networkv1alpha1.ServiceRoutePolicy{}
+		if err := r.Get(ctx, key, current); err != nil {
+			return err
+		}
+		if current.UID != policy.UID || current.Generation != policy.Generation {
+			return errors.New("policy changed before accepted status write")
+		}
+		if !apply(current) {
+			current.DeepCopyInto(policy)
+			return nil
+		}
+		if err := r.Status().Update(ctx, current); err != nil {
+			return err
+		}
+		current.DeepCopyInto(policy)
+		return nil
+	})
+	if err != nil {
 		return fmt.Errorf("update ServiceRoutePolicy status: %w", err)
 	}
 	return nil
