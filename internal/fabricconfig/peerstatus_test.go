@@ -6,7 +6,9 @@ package fabricconfig
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -175,6 +177,82 @@ func TestReportPeerStatusClearsVanishedSession(t *testing.T) {
 	ready := meta.FindStatusCondition(st.Conditions, networkv1alpha1.ConditionTypeReady)
 	if st.SessionState != unknownState || ready == nil || ready.Status != metav1.ConditionFalse {
 		t.Errorf("state %q ready %v after FRR dropped the session, want Unknown and Ready=False", st.SessionState, ready)
+	}
+}
+
+// hungBGP is an FRR whose vtysh never answers until it is killed.
+type hungBGP struct{ fakeBGP }
+
+func (*hungBGP) Neighbors(ctx context.Context) ([]byte, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// TestReportPeerStatusEndsWhenFRRHangs checks a vtysh call that never returns
+// ends at the deadline, so the loop that also stages and activates revisions
+// keeps running.
+func TestReportPeerStatusEndsWhenFRRHangs(t *testing.T) {
+	ref := networkv1alpha1.RouterTarget{RouterRef: &networkv1alpha1.RouterRef{Name: depNode}}
+	agent, _ := peerAgent(t, testRouter(classed()), testPeer("up", "192.0.2.1", ref))
+	agent.BGP = &hungBGP{}
+	agent.peerTimeout = 20 * time.Millisecond
+	done := make(chan error, 1)
+	go func() { done <- agent.ReportPeerStatus(context.Background()) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("error %v, want the deadline", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ReportPeerStatus is still waiting on FRR after its deadline")
+	}
+}
+
+// TestReportPeerStatusUnreadableFRR checks that peers keep their last state
+// through a short outage, a success resets the count, and a long outage turns
+// a stated peer Unknown instead of leaving it Established.
+func TestReportPeerStatusUnreadableFRR(t *testing.T) {
+	ref := networkv1alpha1.RouterTarget{RouterRef: &networkv1alpha1.RouterRef{Name: depNode}}
+	agent, c := peerAgent(t, testRouter(classed()), testPeer("up", "192.0.2.1", ref))
+	ctx := context.Background()
+	good := agent.BGP
+	if err := agent.ReportPeerStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want := peerStatus(t, c, "up").SessionState
+	if want == "" || want == unknownState {
+		t.Fatalf("setup left sessionState %q, want a session state", want)
+	}
+
+	agent.BGP = &fakeBGP{neighborErr: errors.New("bgpd is down")}
+	for i := 1; i < peerStatusFailureLimit; i++ {
+		if err := agent.ReportPeerStatus(ctx); err == nil {
+			t.Fatalf("read %d of an unreadable FRR returned no error", i)
+		}
+	}
+	if got := peerStatus(t, c, "up").SessionState; got != want {
+		t.Fatalf("sessionState %q after %d failed reads, want %q kept", got, peerStatusFailureLimit-1, want)
+	}
+
+	agent.BGP = good
+	if err := agent.ReportPeerStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	agent.BGP = &fakeBGP{neighborErr: errors.New("bgpd is down")}
+	for i := 1; i < peerStatusFailureLimit; i++ {
+		_ = agent.ReportPeerStatus(ctx)
+	}
+	if got := peerStatus(t, c, "up").SessionState; got != want {
+		t.Fatalf("sessionState %q after a success reset the count, want %q kept", got, want)
+	}
+
+	if err := agent.ReportPeerStatus(ctx); err == nil {
+		t.Fatal("the read that crossed the limit returned no error to log")
+	}
+	st := peerStatus(t, c, "up")
+	ready := meta.FindStatusCondition(st.Conditions, networkv1alpha1.ConditionTypeReady)
+	if st.SessionState != unknownState || ready == nil || ready.Status != metav1.ConditionFalse {
+		t.Errorf("state %q ready %v after FRR stayed unreadable, want Unknown and Ready=False", st.SessionState, ready)
 	}
 }
 

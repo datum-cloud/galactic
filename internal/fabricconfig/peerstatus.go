@@ -24,6 +24,16 @@ import (
 // the only way to see them.
 const defaultPeerStatusInterval = 15 * time.Second
 
+// peerStatusTimeout bounds one ReportPeerStatus pass. The pass shares a
+// goroutine with revision staging and activation, so a vtysh call that never
+// returns would stop the node applying revisions, including one meant to fix
+// FRR.
+const peerStatusTimeout = 10 * time.Second
+
+// peerStatusFailureLimit is how many reads of FRR in a row may fail before the
+// agent stops vouching for each peer's last state.
+const peerStatusFailureLimit = 3
+
 // unknownState is the session state of a peer FRR no longer reports.
 const unknownState networkv1alpha1.BGPPeerState = "Unknown"
 
@@ -58,15 +68,32 @@ func peerStatusFor(
 	return want
 }
 
+// readNeighborStates reads FRR's neighbors and maps them to session states.
+func (d *DeploymentAgent) readNeighborStates(ctx context.Context) (map[netip.Addr]networkv1alpha1.BGPPeerState, error) {
+	out, err := d.BGP.Neighbors(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("read BGP neighbors: %w", err)
+	}
+	return neighborStates(out)
+}
+
 // ReportPeerStatus makes one pass: it reads the session state of every
 // neighbor in FRR and writes it to the status of the BGPPeers targeting this
 // node's router, changing only those whose status differs. It does nothing
 // before the node has a deployment, and skips a router without a class, whose
-// peers galactic-router reports from GoBGP.
+// peers galactic-router reports from GoBGP. The pass ends after
+// peerStatusTimeout. When FRR cannot be read peerStatusFailureLimit times in a
+// row, a peer that had a state becomes Unknown, as when FRR stops listing it.
 func (d *DeploymentAgent) ReportPeerStatus(ctx context.Context) error {
 	if d.NodeUID == "" {
 		return nil
 	}
+	timeout := d.peerTimeout
+	if timeout <= 0 {
+		timeout = peerStatusTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	dep, err := d.find(ctx)
 	if err != nil || dep == nil {
 		return err
@@ -79,19 +106,24 @@ func (d *DeploymentAgent) ReportPeerStatus(ctx context.Context) error {
 	if router.Spec.RouterClassName == nil || string(router.UID) != dep.Spec.RouterRef.UID {
 		return nil
 	}
-	out, err := d.BGP.Neighbors(ctx)
-	if err != nil {
-		return fmt.Errorf("read BGP neighbors: %w", err)
-	}
-	states, err := neighborStates(out)
-	if err != nil {
-		return err
+	states, readErr := d.readNeighborStates(ctx)
+	switch {
+	case readErr == nil:
+		d.neighborFailures = 0
+	case d.neighborFailures+1 < peerStatusFailureLimit:
+		d.neighborFailures++
+		return readErr
+	default:
+		// FRR has been unreadable for a while: report what that means for the
+		// peers, an empty set, instead of the last state it gave.
+		d.neighborFailures++
+		states = nil
 	}
 	var peers networkv1alpha1.BGPPeerList
 	if err := d.Client.List(ctx, &peers, client.InNamespace(router.Namespace)); err != nil {
-		return fmt.Errorf("list BGPPeers: %w", err)
+		return errors.Join(readErr, fmt.Errorf("list BGPPeers: %w", err))
 	}
-	var errs []error
+	errs := []error{readErr}
 	for i := range peers.Items {
 		peer := &peers.Items[i]
 		if !peer.RefersToRouter(&router) {

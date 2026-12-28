@@ -92,7 +92,10 @@ Both set `status.sessionState` and the `Ready` condition the same way: `Ready`
 is true only when the session is Established, and otherwise false with the FSM
 state as the reason. An FRR peer with no status yet is one the agent could not
 match to an FRR neighbor by address, for example a neighbor FRR names by
-interface. A fabric `BGPRouter` reports `status.peers` (total and established)
+interface. The agent ends a pass that takes longer than 10s. A peer whose session FRR no
+longer lists, or that stays unreadable for three reads in a row (about 45s),
+goes to `Unknown` with `Ready` false, so a router never stays `Ready` on a
+state the agent can no longer see. A fabric `BGPRouter` reports `status.peers` (total and established)
 and a `Ready` condition from its peers' status, so it lags the agent by one
 read. The `galactic_router_*` peer metrics cover GoBGP routers only; for FRR
 routers use the `frr_*` metrics above.

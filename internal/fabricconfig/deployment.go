@@ -108,6 +108,12 @@ type DeploymentAgent struct {
 	inSync bool
 	// counter remembers which outcomes the current epoch was counted with.
 	counter activationCounter
+	// neighborFailures counts the FRR reads that failed in a row in
+	// ReportPeerStatus. It is touched only by the Run goroutine.
+	neighborFailures int
+	// peerTimeout bounds one ReportPeerStatus pass; zero means
+	// peerStatusTimeout.
+	peerTimeout time.Duration
 	// Resolve, when NodeUID is not known yet, reads this node's identity
 	// from the API and binds the state directory to it, setting NodeUID,
 	// ClusterID and IdentityErr.
