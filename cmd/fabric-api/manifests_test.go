@@ -73,9 +73,10 @@ func readObjects(t *testing.T, path string) []manifestHeader {
 // The cell's garbage collection runs in the gateway, so neither the shipped
 // manifests nor the lab overlay carry a janitor workload or its RBAC.
 func TestFabricAPIManifestsHaveNoJanitor(t *testing.T) {
-	var all []manifestHeader
-	all = append(all, renderedObjects(t, fabricAPIConfig)...)
-	all = append(all, renderedObjects(t, filepath.Join(fabricAPIConfig, "base"))...)
+	all := slices.Concat(
+		renderedObjects(t, fabricAPIConfig),
+		renderedObjects(t, filepath.Join(fabricAPIConfig, "base")),
+	)
 	if len(all) == 0 {
 		t.Fatal("no objects found")
 	}
@@ -116,10 +117,11 @@ func TestGatewayClusterRoleGrantsFabricQueryDelete(t *testing.T) {
 	if role == nil {
 		t.Fatal("no fabric-api-gateway ClusterRole")
 	}
+	const verbGet = "get"
 	want := map[string][]string{
-		"fabricqueries":        {"delete", "get", "list", "watch"},
-		"fabricqueries/status": {"get", "patch", "update"},
-		"nodes":                {"get"},
+		"fabricqueries":        {"delete", verbGet, "list", "watch"},
+		"fabricqueries/status": {verbGet, "patch", "update"},
+		"nodes":                {verbGet},
 	}
 	got := map[string][]string{}
 	for _, r := range role.Rules {
