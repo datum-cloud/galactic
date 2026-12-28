@@ -398,27 +398,6 @@ func (a *Authority) Relinquish(scope string, from func(Record) bool, to string) 
 	return gen, err
 }
 
-// Forget deletes scope's record when from accepts it and no commit or transfer
-// is open on it, and reports whether the record is gone. A scope without a
-// record reads as unowned at generation 0, which is what a VPC that never had
-// one starts as, so a later writer claims it afresh. A missing record is
-// forgotten already.
-func (a *Authority) Forget(scope string, from func(Record) bool) (bool, error) {
-	forgot := false
-	err := a.lockedStaged(scope, func(r *Record, _ func() error) error {
-		if r.Pending || r.Transitioning || !from(*r) {
-			return nil
-		}
-		path := filepath.Join(a.dir, scope+".json")
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("ownership: remove %s: %w", path, err)
-		}
-		forgot = true
-		return nil
-	})
-	return forgot, err
-}
-
 // HandbackOwnerPrefix starts the label a Worker handback leaves as the owner
 // of each scope it gives up: a neutral owner no writer uses as its ID, which
 // a legacy writer takes over with Takeover.

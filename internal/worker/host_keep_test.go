@@ -6,11 +6,10 @@ package worker
 
 import (
 	"context"
-	"slices"
 	"testing"
 	"time"
 
-	"go.datum.net/galactic/internal/worker/module"
+	"go.datum.net/galactic/internal/ownership"
 )
 
 // keepingHost is a fakeHostState whose Reclaim keeps a VPC's state without
@@ -118,26 +117,26 @@ func TestHostKeptReclaimBackoffGrowsAndResets(t *testing.T) {
 	}
 }
 
-// TestHostForgetsRecordOfReclaimedVPC deletes the ownership record once a
-// reclaim removes a VPC's host state, so discovery stops visiting it.
-func TestHostForgetsRecordOfReclaimedVPC(t *testing.T) {
+// TestHostReleasesRecordOfReclaimedVPC leaves the scope unowned once a
+// reclaim removes a VPC's host state, so discovery stops visiting it, and
+// advances the generation so a ticket issued before stays refused.
+func TestHostReleasesRecordOfReclaimedVPC(t *testing.T) {
 	e, h := hostEnv(t)
 	h.set(vpcA, 1)
 	e.start()
 	e.idle()
-	hasRecord := func() bool {
-		scopes, err := e.fence.Scopes()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return slices.Contains(scopes, module.Scope{VPC: vpcA}.Name())
-	}
-	if !hasRecord() {
-		t.Fatal("no ownership record for a VPC Worker adopted")
+	before := e.fenceOwner(vpcA)
+	if !ownership.WorkerOwned(before.Owner) {
+		t.Fatalf("owner %q of an adopted VPC, want Worker", before.Owner)
 	}
 	h.set(vpcA, 0)
 	e.w.HostChanged(vpcA)
 	e.waitUnreferenced(vpcA)
 	e.clock.Advance(time.Minute)
-	e.eventually("the ownership record of the reclaimed VPC deleted", func() bool { return !hasRecord() })
+	e.eventually("the scope of the reclaimed VPC left unowned", func() bool {
+		return e.fenceOwner(vpcA).Owner == ""
+	})
+	if after := e.fenceOwner(vpcA); after.Generation <= before.Generation {
+		t.Fatalf("generation %d after release, want more than %d", after.Generation, before.Generation)
+	}
 }

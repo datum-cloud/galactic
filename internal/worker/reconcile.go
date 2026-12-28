@@ -252,7 +252,7 @@ func (w *Worker) reconcileHost(ctx context.Context, vpc string) error {
 			return err
 		}
 		w.forgetScope(vpc)
-		w.forgetRecord(vpc)
+		w.releaseRecord(vpc)
 		return nil
 	}
 	reclaim := w.unusedFor(vpc, hp.Referenced())
@@ -310,7 +310,7 @@ func (w *Worker) reconcileHost(ctx context.Context, vpc string) error {
 	if gone {
 		w.log.Info("reclaimed unused VPC host state", "vpc", vpc)
 		w.forgetScope(vpc)
-		w.forgetRecord(vpc)
+		w.releaseRecord(vpc)
 	} else if attempted {
 		w.keptReclaim(vpc)
 	}
@@ -332,15 +332,22 @@ func (w *Worker) keptReclaim(vpc string) {
 	w.queue.AddAfter(vpc, delay)
 }
 
-// forgetRecord deletes vpc's ownership record once its host state is gone and
-// Worker holds no claims in it, so discovery stops visiting it. A record
-// another writer owns stays.
-func (w *Worker) forgetRecord(vpc string) {
+// releaseRecord gives up vpc's ownership record once its host state is gone
+// and Worker holds no claims in it, leaving the scope unowned so discovery
+// stops visiting it. The generation still advances, so a ticket issued before
+// stays refused. A record another writer owns or handed back, or with a commit
+// or transfer open, stays: a handed-back scope waits for a legacy writer's
+// takeover.
+func (w *Worker) releaseRecord(vpc string) {
 	if w.hasClaims(vpc) {
 		return
 	}
-	if _, err := w.d.Fence.Forget(module.Scope{VPC: vpc}.Name(), takeable); err != nil {
-		w.log.Error("forget ownership record of a reclaimed VPC", "vpc", vpc, "error", err)
+	settled := func(r ownership.Record) bool {
+		return ownership.WorkerOwned(r.Owner) && !r.Pending && !r.Transitioning
+	}
+	_, err := w.d.Fence.Relinquish(module.Scope{VPC: vpc}.Name(), settled, "")
+	if err != nil && !errors.Is(err, ownership.ErrNotOwner) {
+		w.log.Error("release ownership record of a reclaimed VPC", "vpc", vpc, "error", err)
 	}
 }
 

@@ -186,8 +186,9 @@ CNI and garbage collection.
   the ingress proxy, still needs the state, is logged as `kept unused VPC host
   state`. Worker tries again after `--host-grace`, then after twice as long each
   time, up to 10 minutes, and starts over when the VPC is in use again. Once a
-  reclaim has removed the state, Worker deletes the VPC's ownership record, so
-  later resyncs no longer visit it.
+  reclaim has removed the state, Worker leaves a scope it owned unowned, so
+  later resyncs no longer visit it. The generation still advances, so a ticket
+  issued earlier stays refused.
 - **GC transfer.** galactic-router's GC (`maintenance.Guard.Reclaim`) and the
   installer's `vrf_table` repair refuse a scope a Worker incarnation owns
   (`ownership.ErrWorkerOwned`) and keep doing their work everywhere else. A
