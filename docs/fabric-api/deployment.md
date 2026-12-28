@@ -10,7 +10,7 @@ fabric-api has four runtime parts, all from one image,
 | Part    | Kind                                         | Where                      | What it does                                                                                                          |
 | ------- | -------------------------------------------- | -------------------------- | --------------------------------------------------------------------------------------------------------------------- |
 | node    | Sidecar in the `fabric-router` DaemonSet pod | Every `fabric-router` node | Reads FRR over its vty sockets and sends ICMP probes; answers mTLS gRPC on the node's own address                     |
-| gateway | Deployment, 2 replicas, leader-elected       | One per cell               | Executes `FabricQuery` objects by fanning out to the node sidecars; serves the operator debug service                 |
+| gateway | Deployment, 1 replica, leader-elected        | One per cell               | Executes `FabricQuery` objects by fanning out to the node sidecars; serves the operator debug service                 |
 | certs   | DaemonSet `fabric-api-certs`                 | Every `fabric-router` node | Obtains the node's certificate from a csi-driver volume and copies it to the node for the sidecar; needs no API token |
 | janitor | CronJob                                      | One per cell               | Deletes expired `FabricQuery` copies the federation failed to delete                                                  |
 
@@ -113,8 +113,11 @@ pods, which restarts FRR. Create it first.
 
 ### Step 3: the gateway and janitor
 
-`config/fabric-api/base/` holds the gateway Deployment, its ClusterIP Service, a
-PodDisruptionBudget (`minAvailable: 1`) and the janitor CronJob. It is not applied
+`config/fabric-api/base/` holds the gateway Deployment, its ClusterIP Service
+and the janitor CronJob. The gateway runs one replica: while its pod restarts or is
+rescheduled, operator debug calls fail until it is ready, and `FabricQuery` work resumes
+from the API objects. Leader election stays on, so a rollout that briefly runs two pods
+still elects one leader. It is not applied
 by anything by default because it needs per-cell values: the ConfigMap above and
 the cell name in the gateway certificate's URI SAN. Instantiate it from a per-cell
 overlay (compare `deploy/containerlab/resources/fabric-api/gateway/dfw/`):

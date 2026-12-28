@@ -49,9 +49,9 @@ Logging takes `--log-level` (`LOG_LEVEL`) and the standard `--zap-*` flags; see 
 2. Install cert-manager if the cell does not already provide it.
 3. Apply `kubectl apply -k config/galactic-controller/` for the ServiceAccount and RBAC.
 4. Apply the deployment and webhook resources from `config/galactic-controller/base/` through the cell's deployment configuration.
-5. Verify both replicas become ready and admission succeeds before enabling node policy enforcement. Use the [traffic-policy rollout](../traffic-policy/rollout.md) for audit, enforcement and rollback.
+5. Verify the replica becomes ready and admission succeeds before enabling node policy enforcement. Use the [traffic-policy rollout](../traffic-policy/rollout.md) for audit, enforcement and rollback.
 
-Admission fails closed. Deploy the webhook with its serving Deployment, and keep its certificates and Service reachable. Neither the controller nor its CRDs are installed by the root `config/` kustomization.
+Admission fails closed, and the Deployment runs one replica: while its pod restarts or is rescheduled, `TrafficPolicy` writes and pod creation that needs a VPC interface are refused until the pod is ready. Deploy the webhook with its serving Deployment, and keep its certificates and Service reachable. Neither the controller nor its CRDs are installed by the root `config/` kustomization.
 
 For `--edge`, first install the Edge prerequisites in `config/galactic-edge/` and its node agent on eligible nodes. Apply the bundle's CRDs (`config/crd/`) and `config/galactic-edge/`, with its RBAC, before rolling out a controller image that serves public listeners: without the `EdgeListener` CRD the controller logs that it does not start the listener controllers and runs the rest, and without the RBAC its caches cannot sync. A deleting attachment is held until the node reports `Released` or the node is removed. See [Edge troubleshooting](../edge/troubleshooting.md) and the [provider contract](../edge/provider-contract.md) for ownership and timing requirements.
 

@@ -1,6 +1,6 @@
 # Scrapes fabric-router-controller (port metrics, 9185) as
 # job="fabric-router-controller": controller-runtime's reconcile and work
-# queue metrics from both replicas, and, from the leader only, the
+# queue metrics from every replica, and, from the leader only, the
 # galactic_fabric_routing_* fleet state: each FabricRouterDeployment's
 # source, epochs, heartbeat, conditions and staged candidate, each
 # outstanding FabricReleaseAuthorization, each fabric router's compile
