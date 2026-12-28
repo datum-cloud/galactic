@@ -149,9 +149,32 @@ func actingAs(cfg *rest.Config, user string) *rest.Config {
 
 func (f *policyFixture) create(obj client.Object) {
 	f.t.Helper()
-	if err := f.admin.Create(context.Background(), obj); err != nil {
+	err := retryPolicyUnsynced(func() error { return f.admin.Create(context.Background(), obj) },
+		policySyncInterval, policySyncAttempts)
+	if err != nil {
 		f.t.Fatalf("create %T %s: %v", obj, obj.GetName(), err)
 	}
+}
+
+// The API server refuses a write a new policy binding guards until it has
+// synced the policy's parameter kind, and says so in the refusal. The tests
+// apply policies and write at once, so they wait that out.
+const (
+	policyNotSynced    = "not yet synced to use for admission"
+	policySyncInterval = 200 * time.Millisecond
+	policySyncAttempts = 100
+)
+
+// retryPolicyUnsynced runs write until it stops failing with the policy-not-
+// yet-synced refusal, at most attempts times, wait apart. Any other result,
+// success or error, is returned at once.
+func retryPolicyUnsynced(write func() error, wait time.Duration, attempts int) error {
+	err := write()
+	for i := 1; i < attempts && err != nil && strings.Contains(err.Error(), policyNotSynced); i++ {
+		time.Sleep(wait)
+		err = write()
+	}
+	return err
 }
 
 // apply creates every object in a multi-document manifest as the admin.
