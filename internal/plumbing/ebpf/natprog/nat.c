@@ -1637,7 +1637,10 @@ static NAT_ALWAYS_INLINE int take_icmp_token(void)
 
 // take_xlate_icmp_token reports whether the VM named by usid and addr may have
 // one more translated ICMP error passed on in direction dir, and spends it if
-// so. A VM with no bucket yet starts with a full one. An error is counted as
+// so. The caller passes an address the session match vouches for: the
+// session row's tenant address inbound, and the quoted packet's destination
+// outbound, never the error's own source, which the sender chooses. A VM with
+// no bucket yet starts with a full one. An error is counted as
 // refused by the caller. A bucket that cannot be created is not a reason to
 // drop an error that matched a live session, so that case admits it.
 static NAT_ALWAYS_INLINE int take_xlate_icmp_token(const __u8 usid[16], const __u8 addr[16], __u8 dir)
@@ -5305,7 +5308,7 @@ int nat66_tenant_icmp_error(struct xdp_md *ctx)
 		__builtin_memcpy(pub, cfg->shard_pub_addr6, 16);
 		shard_port = fv->shard_port;
 	}
-	if (!take_xlate_icmp_token(tenant_usid, inner->saddr, NAT_XLATE_DIR_OUTBOUND)) {
+	if (!take_xlate_icmp_token(tenant_usid, quoted->daddr, NAT_XLATE_DIR_OUTBOUND)) {
 		count_drop(DROP_REASON_NAT_ICMP_XLATE_RATE_LIMITED);
 		return XDP_DROP;
 	}
@@ -5537,7 +5540,7 @@ int nat64_tenant_icmp_error(struct xdp_md *ctx)
 			return XDP_DROP;
 		}
 	}
-	if (!take_xlate_icmp_token(tenant_usid, inner->saddr, NAT_XLATE_DIR_OUTBOUND)) {
+	if (!take_xlate_icmp_token(tenant_usid, quoted->daddr, NAT_XLATE_DIR_OUTBOUND)) {
 		count_drop(DROP_REASON_NAT_ICMP_XLATE_RATE_LIMITED);
 		return XDP_DROP;
 	}

@@ -233,3 +233,56 @@ func TestDropReasonNamesCoverEveryReason(t *testing.T) {
 		t.Errorf("DropReasonNames[DropReasonNatICMPXlateRateLimited] = %q, want %q", got, "icmp_xlate_rate_limited")
 	}
 }
+
+// spoofedTenantError is tenantError with the error's own source address set to
+// src rather than the VM's, as a VM could send it.
+func (f nat66Fixture) spoofedTenantError(src, dst netip.Addr, quoted []byte) []byte {
+	return encapsulate(sidWithArgument(f.shardSID, 0x123), f.backendUSID,
+		buildICMPv6Packet(src, dst, icmpMessage(icmpv6PacketTooBig, 0, 1280, quoted)))
+}
+
+// TestTenantICMPError_RateLimitIgnoresErrorSource covers a VM that varies the
+// source address of its own errors to get past its limit: the bucket is keyed
+// on the tenant address the session match vouches for, so every spoofed source
+// still lands on the drained bucket, and none takes a bucket of its own.
+func TestTenantICMPError_RateLimitIgnoresErrorSource(t *testing.T) {
+	spoofed := []netip.Addr{
+		netip.MustParseAddr("fd20:60::99"),
+		netip.MustParseAddr("fd20:60::9a"),
+		netip.MustParseAddr("2001:db8:1::1"),
+	}
+	tests := []struct {
+		name string
+		// setup sends the flow's first packet and returns the quote and the
+		// error's destination.
+		setup func(t *testing.T) (nat66Fixture, []byte, netip.Addr)
+	}{
+		{"nat66", func(t *testing.T) (nat66Fixture, []byte, netip.Addr) {
+			f := newNAT66Fixture(t)
+			_ = f.sendUDP(t)
+			return f, f.peerQuote(t, f.peer, encappedSrcPort), f.peer
+		}},
+		{"nat64", func(t *testing.T) (nat66Fixture, []byte, netip.Addr) {
+			f := newNAT64Fixture(t, 0)
+			_ = f.sendUDP64(t, []byte("out"))
+			return f.nat66Fixture, f.peerQuote(t, f.synth, encappedSrcPort), f.synth
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f, quoted, dst := tt.setup(t)
+			drainXlateBucket(t, f.objs, f.backendUSID, f.backend, xlateDirOutbound)
+
+			for i, src := range spoofed {
+				ret, _ := f.run(t, f.spoofedTenantError(src, dst, quoted))
+				if ret != xdpDrop {
+					t.Errorf("source %v: verdict = %d, want XDP_DROP (%d)", src, ret, xdpDrop)
+				}
+				if got := refused(t, f.objs); got != uint64(i+1) {
+					t.Fatalf("source %v: drop_reasons[icmp_xlate_rate_limited] = %d, want %d: "+
+						"the limit must hold whatever source the error carries", src, got, i+1)
+				}
+			}
+		})
+	}
+}
