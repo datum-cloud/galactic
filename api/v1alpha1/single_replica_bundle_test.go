@@ -6,6 +6,7 @@ package v1alpha1_test
 
 import (
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -13,6 +14,9 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	"sigs.k8s.io/yaml"
 )
+
+// deploymentKind is the kind of the workloads the test checks.
+var deploymentKind = reflect.TypeOf(appsv1.Deployment{}).Name()
 
 // TestSingleReplicaBases renders the three bases that ship one replica and
 // checks the Deployment runs a single pod with no replica-spreading
@@ -33,7 +37,7 @@ func TestSingleReplicaBases(t *testing.T) {
 				if o.GetKind() == "PodDisruptionBudget" {
 					t.Errorf("%s renders PodDisruptionBudget %s: with one replica it blocks every node drain", b.dir, o.GetName())
 				}
-				if o.GetKind() != "Deployment" || o.GetName() != b.deployment {
+				if o.GetKind() != deploymentKind || o.GetName() != b.deployment {
 					continue
 				}
 				found = true
