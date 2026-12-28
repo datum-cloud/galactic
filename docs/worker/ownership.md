@@ -179,9 +179,17 @@ CNI and garbage collection.
   leaves either all of the state or only the instance. Worker retries it, and
   keeps a scope whose VRF is gone while its instance is left, so the instance
   and its `vrf_table` row do not leak. A BGPAdvertisement whose liveness GC
-  cannot tell still keeps the instance after Worker forgets the scope, as
-  before this change. The EndpointSlice list it reads needs
+  cannot tell keeps the instance, and Worker then keeps the scope and its
+  record and backs off like any other kept reclaim, until the instance is
+  gone. The EndpointSlice list it reads needs
   `list` on `discovery.k8s.io` EndpointSlices in Worker's ClusterRole.
+  A reclaim that removes nothing, because something else on the node, such as
+  the ingress proxy, still needs the state, is logged as `kept unused VPC host
+  state`. Worker tries again after `--host-grace`, then after twice as long each
+  time, up to 10 minutes, and starts over when the VPC is in use again. Once a
+  reclaim has removed the state, Worker leaves a scope it owned unowned, so
+  later resyncs no longer visit it. The generation still advances, so a ticket
+  issued earlier stays refused. A scope Worker owns that has no VRF, which may be waiting for a CNI ADD to create it, is released the same way only after it has stayed empty for `--host-grace`.
 - **GC transfer.** galactic-router's GC (`maintenance.Guard.Reclaim`) and the
   installer's `vrf_table` repair refuse a scope a Worker incarnation owns
   (`ownership.ErrWorkerOwned`) and keep doing their work everywhere else. A

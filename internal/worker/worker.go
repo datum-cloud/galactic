@@ -59,6 +59,9 @@ const (
 	// DefaultHostGrace is how long a VPC's host state goes unused before
 	// Worker reclaims it.
 	DefaultHostGrace = 60 * time.Second
+	// MaxHostKeepDelay caps how long Worker waits before it tries again to
+	// reclaim a VPC's host state that an earlier attempt kept.
+	MaxHostKeepDelay = 10 * time.Minute
 )
 
 // Authenticator authenticates the caller of a call.
@@ -167,12 +170,24 @@ type scopeState struct {
 	// unreferencedSince is when Worker first found the scope's host state
 	// unused, or zero while something uses it.
 	unreferencedSince time.Time
+	// keepDelay is the wait after the last reclaim that kept the scope's host
+	// state, doubled by each further one, or zero when none has. retryAt is
+	// when the next attempt may run.
+	keepDelay time.Duration
+	retryAt   time.Time
 	// committed is the digest of the desired state the scope's last
 	// successful reconcile committed; a change planned against the same
 	// desired state repairs drift.
 	committed string
 	// lastDrift is the last drift repaired in the scope.
 	lastDrift *diag.Drift
+}
+
+// markReferenced records that something uses the scope's host state, which
+// ends the wait for its grace and any back-off after a kept reclaim. The
+// caller holds Worker's lock.
+func (s *scopeState) markReferenced() {
+	s.unreferencedSince, s.keepDelay, s.retryAt = time.Time{}, 0, time.Time{}
 }
 
 // Worker is the reconciliation core and gRPC service.
