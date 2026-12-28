@@ -486,7 +486,7 @@ supporting it is deployed.
 | Gateway | Cell copies the federation failed to delete, and reports any backlog as `fabric_api_gateway_stale_objects` | When each query falls due, on every replica; a sweep every `--gc-resync` covers a stalled watch; the gauge updates every minute |
 
 The gateway deletes a `FabricQuery` once the later of its `spec.expiresAt` and its
-`status.completionTime` is more than `--retention` (1h) plus `--grace` (15m) in the
+`status.completionTime` is more than `--retention` (1h) plus `--cleanup-grace` (15m) in the
 past, which is 75 minutes with the defaults. A controller watches every `FabricQuery`
 in the cell and requeues each for its own deadline, so a query is deleted when it
 falls due, not on a poll. Every `--gc-resync` the gateway also lists the queries from
@@ -538,7 +538,7 @@ These anchors keep older bookmarks working. Use the focused guides linked above 
 
 [step 2 per cell configmap](deployment.md#step-2-per-cell-configmap).
 
-<a id="step-3-the-gateway-and-janitor"></a>
+<a id="step-3-the-gateway"></a>
 
 [step 3 the gateway](deployment.md#step-3-the-gateway).
 

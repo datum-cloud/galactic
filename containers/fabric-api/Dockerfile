@@ -40,7 +40,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build \
 # No shell, no FRR, no vtysh: the sidecar talks to FRR's vty sockets
 # directly and sends probes on raw sockets. The fabric-router Component sets
 # the sidecar's user (UID 0, so an added NET_RAW is effective, with group
-# frrvty 102 for the sockets) and drops every other capability; the gateway,
+# frrvty 102 for the sockets) and drops every other capability; the gateway and
 # query client run as this image's nonroot user.
 FROM scratch
 WORKDIR /
