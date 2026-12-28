@@ -1,0 +1,51 @@
+# Opt-in: keep the galactic-controller, fabric-router-controller and
+# fabric-api-gateway Deployments off control-plane nodes. Include it from an
+# overlay of any of the three bases:
+#
+#   components:
+#     - ../../config/components/avoid-control-plane
+#
+# It replaces a Deployment's affinity, so merge it with any other affinity
+# patch. A patch whose target is absent is skipped.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      kind: Deployment
+      name: galactic-controller
+    patch: |-
+      - op: add
+        path: /spec/template/spec/affinity
+        value:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: node-role.kubernetes.io/control-plane
+                      operator: DoesNotExist
+  - target:
+      kind: Deployment
+      name: fabric-router-controller
+    patch: |-
+      - op: add
+        path: /spec/template/spec/affinity
+        value:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: node-role.kubernetes.io/control-plane
+                      operator: DoesNotExist
+  - target:
+      kind: Deployment
+      name: fabric-api-gateway
+    patch: |-
+      - op: add
+        path: /spec/template/spec/affinity
+        value:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: node-role.kubernetes.io/control-plane
+                      operator: DoesNotExist

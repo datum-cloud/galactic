@@ -36,7 +36,10 @@ carry either opt-in label or both.
 
 Every affinity also excludes Kubernetes control-plane nodes
 (`node-role.kubernetes.io/control-plane: DoesNotExist`), independently of
-which of the above a node carries.
+which of the above a node carries. The single-replica controller bases set no
+affinity; the opt-in `config/components/avoid-control-plane` component keeps
+them off control-plane nodes (see
+[Keeping the controllers off control-plane nodes](../controller/README.md#keeping-the-controllers-off-control-plane-nodes)).
 
 ---
 

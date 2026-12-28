@@ -20,6 +20,8 @@ the agent reading ConfigMaps at all.
 | Node agent activation | `config/fabric-router/components/activation`          | `fabric-config-agent` acts on its node's deployment: stages candidates, and on the CRD source activates the active revision. Adds a host state directory and `/etc/machine-id`.                                                            |
 | Topology generator    | `config/fabric-router-controller/components/topology` | Adds `--topology`: generates `BGPPeer`s from `FabricTopology` relationships and `FabricEndpoint` records, with its own RBAC, which writes peers only in `galactic-system`. Optional; see [Generating peers from a topology](#generating-peers-from-a-topology). |
 
+The revision compiler's base makes no control-plane placement choice. To keep its pod off control-plane nodes, include `config/components/avoid-control-plane`; see [Keeping the controllers off control-plane nodes](../controller/README.md#keeping-the-controllers-off-control-plane-nodes).
+
 Install the first four in that order; the topology generator can come at any
 point after the compiler. Each one is safe on its own. Node agent
 activation needs `/etc/machine-id` on every fabric router host, and adding it
