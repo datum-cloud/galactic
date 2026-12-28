@@ -160,14 +160,11 @@ func (k *Kernel) Plan(ctx context.Context, vpc string, claimed bool) (Plan, erro
 		_, p.EdgeUsed = vpcs[vpc]
 	}
 	if !p.Present {
-		var inst bgpv1alpha1.BGPVRFInstance
-		key := client.ObjectKey{Namespace: k.Namespace, Name: crdnames.BGPVRFInstanceName(vpc, k.Node)}
-		switch err := k.K8s.Get(ctx, key, &inst); {
-		case err == nil:
-			p.Leftover = true
-		case !apierrors.IsNotFound(err):
-			return p, fmt.Errorf("read BGPVRFInstance %s: %w", key.Name, err)
+		left, err := k.instanceLeft(ctx, vpc)
+		if err != nil {
+			return p, err
 		}
+		p.Leftover = left
 	}
 	if claimed {
 		ok, err := nodevpc.InPlace(ctx, k.cfg(), vpc)
@@ -185,7 +182,10 @@ func (k *Kernel) Ensure(ctx context.Context, vpc string) error {
 	return err
 }
 
-// Reclaim runs gc.ReclaimVPC for vpc and reports whether its VRF is gone.
+// Reclaim runs gc.ReclaimVPC for vpc and reports whether its VRF and its
+// BGPVRFInstance are both gone. A reclaim that keeps either, such as an
+// instance a BGPAdvertisement of unknown liveness holds, reports false, so
+// Worker backs off and tries again instead of treating the VPC as finished.
 func (k *Kernel) Reclaim(ctx context.Context, vpc string) (bool, error) {
 	if _, err := gc.ReclaimVPC(ctx, k.K8s, k.Namespace, k.Node, vpc, k.Edge); err != nil {
 		return false, err
@@ -193,11 +193,27 @@ func (k *Kernel) Reclaim(ctx context.Context, vpc string) (bool, error) {
 	_, err := vrf.TableID(vpc)
 	switch {
 	case errors.Is(err, vrf.ErrNotFound):
-		return true, nil
 	case err != nil:
 		return false, err
+	default:
+		return false, nil
 	}
-	return false, nil
+	left, err := k.instanceLeft(ctx, vpc)
+	return !left, err
+}
+
+// instanceLeft reports whether vpc's BGPVRFInstance on this node exists.
+func (k *Kernel) instanceLeft(ctx context.Context, vpc string) (bool, error) {
+	var inst bgpv1alpha1.BGPVRFInstance
+	key := client.ObjectKey{Namespace: k.Namespace, Name: crdnames.BGPVRFInstanceName(vpc, k.Node)}
+	switch err := k.K8s.Get(ctx, key, &inst); {
+	case err == nil:
+		return true, nil
+	case apierrors.IsNotFound(err):
+		return false, nil
+	default:
+		return false, fmt.Errorf("read BGPVRFInstance %s: %w", key.Name, err)
+	}
 }
 
 // Attachments returns AttachmentsOf(vpc).

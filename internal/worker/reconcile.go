@@ -341,15 +341,16 @@ func (w *Worker) keptReclaim(vpc string) {
 // releaseRecord gives up vpc's ownership record once its host state is gone
 // and Worker holds no claims in it, leaving the scope unowned so discovery
 // stops visiting it. The generation still advances, so a ticket issued before
-// stays refused. A record another writer owns or handed back, or with a commit
-// or transfer open, stays: a handed-back scope waits for a legacy writer's
-// takeover.
+// stays refused. A record another writer owns or handed back, or with a
+// transfer open, stays: a handed-back scope waits for a legacy writer's
+// takeover. A record a crashed incarnation left pending is released too, since
+// nothing is left on the host to repair and the next owner commits a snapshot.
 func (w *Worker) releaseRecord(vpc string) {
 	if w.hasClaims(vpc) {
 		return
 	}
 	settled := func(r ownership.Record) bool {
-		return ownership.WorkerOwned(r.Owner) && !r.Pending && !r.Transitioning
+		return ownership.WorkerOwned(r.Owner) && !r.Transitioning
 	}
 	_, err := w.d.Fence.Relinquish(module.Scope{VPC: vpc}.Name(), settled, "")
 	if err != nil && !errors.Is(err, ownership.ErrNotOwner) {

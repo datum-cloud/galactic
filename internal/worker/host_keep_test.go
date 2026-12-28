@@ -165,3 +165,103 @@ func TestHostKeepsRecordOfEmptyScopeUntilGrace(t *testing.T) {
 		return e.fenceOwner(vpcB).Owner == ""
 	})
 }
+
+// TestHostLeavesRecordsItDoesNotOwn keeps the record of an empty scope that a
+// legacy writer owns or that was handed back, however long it stays empty.
+func TestHostLeavesRecordsItDoesNotOwn(t *testing.T) {
+	e, _ := hostEnv(t)
+	owners := map[string]string{vpcA: "cni", vpcB: ownership.HandbackOwnerPrefix + "node-a"}
+	for vpc, owner := range owners {
+		tk, err := e.fence.Claim(module.Scope{VPC: vpc}.Name(), owner)
+		e.mustOK(err)
+		_, err = e.fence.CommitSnapshot(tk, func() error { return nil })
+		e.mustOK(err)
+	}
+	e.start()
+	e.clock.Advance(time.Hour)
+	for vpc := range owners {
+		e.w.HostChanged(vpc)
+	}
+	e.idle()
+	time.Sleep(3 * e.cfg.HostGrace)
+	e.idle()
+	for vpc, owner := range owners {
+		if got := e.fenceOwner(vpc).Owner; got != owner {
+			t.Fatalf("owner of %s is %q after the grace, want %q", vpc, got, owner)
+		}
+	}
+}
+
+// leftoverHost is a fakeHostState whose Reclaim removes the VRF but keeps the
+// BGPVRFInstance, as a reclaim does while a BGPAdvertisement of unknown
+// liveness holds it, and reports the VPC as not gone.
+type leftoverHost struct{ *fakeHostState }
+
+func (l leftoverHost) Reclaim(_ context.Context, vpc string) (bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.reclaims[vpc]++
+	delete(l.vrfs, vpc)
+	delete(l.inPlace, vpc)
+	return false, nil
+}
+
+// TestHostKeepsScopeWhileInstanceIsLeft keeps the scope, its record and the
+// retry going while a reclaim leaves the BGPVRFInstance, and backs off instead
+// of reclaiming on every pass.
+func TestHostKeepsScopeWhileInstanceIsLeft(t *testing.T) {
+	e, h := hostEnv(t)
+	e.hostState = leftoverHost{h}
+	h.set(vpcA, 1)
+	e.start()
+	e.idle()
+	owner := e.fenceOwner(vpcA).Owner
+
+	h.set(vpcA, 0)
+	e.w.HostChanged(vpcA)
+	e.waitUnreferenced(vpcA)
+	e.clock.Advance(time.Minute)
+	e.eventually("the reclaim that leaves the instance attempted", func() bool {
+		_, rec, _ := h.counts(vpcA)
+		return rec >= 1
+	})
+	e.idle()
+	_, first, _ := h.counts(vpcA)
+	for range 5 {
+		e.w.HostChanged(vpcA)
+		e.idle()
+	}
+	if _, rec, _ := h.counts(vpcA); rec != first {
+		t.Fatalf("reclaims %d after passes inside the delay, want %d", rec, first)
+	}
+	e.w.mu.Lock()
+	_, tracked := e.w.scopes[vpcA]
+	e.w.mu.Unlock()
+	if got := e.fenceOwner(vpcA).Owner; got != owner || !tracked {
+		t.Fatalf("owner %q (was %q), tracked %t while the instance is left; want both kept", got, owner, tracked)
+	}
+}
+
+// TestHostClaimResetsKeptBackoff starts the back-off over once a claim uses
+// the VPC again.
+func TestHostClaimResetsKeptBackoff(t *testing.T) {
+	e, h := hostEnv(t)
+	e.hostState = &keepingHost{fakeHostState: h, kept: map[string]bool{vpcA: true}}
+	h.set(vpcA, 1)
+	e.start()
+	e.idle()
+	h.set(vpcA, 0)
+	e.w.HostChanged(vpcA)
+	e.waitUnreferenced(vpcA)
+	e.clock.Advance(time.Minute)
+	e.eventually("the kept reclaim attempted", func() bool {
+		d, _ := e.keepState()
+		return d != 0
+	})
+
+	e.mustOK(e.request(natSA, key(vpcA, "svc-a"), 1, veth("guest-a1")))
+	e.waitReady(mkey(vpcA, "svc-a"), 1)
+	if d, r := e.keepState(); d != 0 || !r.IsZero() {
+		t.Fatalf("delay %v, retry %v after a claim used the VPC, want both cleared", d, r)
+	}
+}

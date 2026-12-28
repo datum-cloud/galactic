@@ -179,8 +179,9 @@ CNI and garbage collection.
   leaves either all of the state or only the instance. Worker retries it, and
   keeps a scope whose VRF is gone while its instance is left, so the instance
   and its `vrf_table` row do not leak. A BGPAdvertisement whose liveness GC
-  cannot tell still keeps the instance after Worker forgets the scope, as
-  before this change. The EndpointSlice list it reads needs
+  cannot tell keeps the instance, and Worker then keeps the scope and its
+  record and backs off like any other kept reclaim, until the instance is
+  gone. The EndpointSlice list it reads needs
   `list` on `discovery.k8s.io` EndpointSlices in Worker's ClusterRole.
   A reclaim that removes nothing, because something else on the node, such as
   the ingress proxy, still needs the state, is logged as `kept unused VPC host
