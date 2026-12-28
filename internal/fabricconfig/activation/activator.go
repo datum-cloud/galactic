@@ -187,17 +187,18 @@ func (a *Activator) Stage(ctx context.Context, rev *networkv1alpha1.FabricRouter
 	if err != nil {
 		return Staged{}, err
 	}
-	added, removed = withoutHostname(added), withoutHostname(removed)
+	added, removed = withoutHostProperties(added), withoutHostProperties(removed)
 	return Staged{Class: Classify(added, removed), Added: added, Removed: removed, Rendered: rendered}, nil
 }
 
-// withoutHostname drops hostname changes. FRR keeps running under the
-// host's name whatever its configuration's hostname says, so a reload
-// reports the hostname as changed every time and never changes it.
-func withoutHostname(changes []string) []string {
+// withoutHostProperties drops hostname and domainname changes. FRR keeps
+// running under the host's name and derives its domainname from the host's
+// canonical name, whatever its configuration says, so a reload reports both
+// as changed every time and never changes either.
+func withoutHostProperties(changes []string) []string {
 	return slices.DeleteFunc(changes, func(c string) bool {
 		f := strings.Fields(strings.TrimPrefix(strings.TrimSpace(c), "no "))
-		return len(f) > 0 && f[0] == "hostname"
+		return len(f) > 0 && (f[0] == "hostname" || f[0] == "domainname")
 	})
 }
 
@@ -819,19 +820,19 @@ func RunningKey(running string) string {
 }
 
 // normalizeRunning drops the lines FRR adds to or omits from a displayed
-// configuration that carry no routing meaning: the hostname, which FRR
-// reports as the host's, the banner, vtysh's own integrated-config setting,
-// the closing end, and an empty block for each VRF device on the host,
-// which zebra shows whether or not any configuration names it.
+// configuration that carry no routing meaning: the hostname and domainname,
+// which FRR reports as the host's, the banner, vtysh's own integrated-config
+// setting, the closing end, and an empty block for each VRF device on the
+// host, which zebra shows whether or not any configuration names it.
 func normalizeRunning(text string) frrtext.Config {
 	var keep []string
 	lines := strings.Split(text, "\n")
 	for i := 0; i < len(lines); i++ {
 		line := lines[i]
 		t := strings.TrimSpace(line)
-		if strings.HasPrefix(t, "hostname ") || strings.HasPrefix(t, "Building configuration") ||
-			strings.HasPrefix(t, "Current configuration") || t == "service integrated-vtysh-config" ||
-			(t == "end" && line == t) {
+		if strings.HasPrefix(t, "hostname ") || strings.HasPrefix(t, "domainname ") ||
+			strings.HasPrefix(t, "Building configuration") || strings.HasPrefix(t, "Current configuration") ||
+			t == "service integrated-vtysh-config" || (t == "end" && line == t) {
 			continue
 		}
 		if strings.HasPrefix(line, "vrf ") && i+1 < len(lines) && strings.TrimSpace(lines[i+1]) == "exit-vrf" {
