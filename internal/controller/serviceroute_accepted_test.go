@@ -142,3 +142,20 @@ func TestSetAcceptedPersistentConflictIsError(t *testing.T) {
 		t.Fatal("policy accepted despite failing writes")
 	}
 }
+
+// A result for a policy generation that has since changed is dropped, not
+// reported: the change requeues the policy.
+func TestSetAcceptedDropsStaleGeneration(t *testing.T) {
+	r, p := acceptedReconciler(t, interceptor.Funcs{})
+	stale := p.DeepCopy()
+	p.Generation++
+	if err := r.Update(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.setAccepted(context.Background(), stale, metav1.ConditionTrue, "Accepted", "policy is valid"); err != nil {
+		t.Fatalf("stale generation reported as error: %v", err)
+	}
+	if policyAccepted(t, r, p) {
+		t.Fatal("stale result overwrote the newer policy")
+	}
+}

@@ -411,8 +411,6 @@ func (r *ServiceRoutePolicyReconciler) setAccepted(
 		Reason:             reason,
 		Message:            message,
 	}
-	// apply sets the accepted condition on obj and reports whether its status
-	// changed.
 	apply := func(obj *networkv1alpha1.ServiceRoutePolicy) bool {
 		before := obj.Status.DeepCopy()
 		obj.Status.ObservedGeneration = policy.Generation
@@ -430,10 +428,12 @@ func (r *ServiceRoutePolicyReconciler) setAccepted(
 	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		current := &networkv1alpha1.ServiceRoutePolicy{}
 		if err := r.Get(ctx, key, current); err != nil {
-			return err
+			return client.IgnoreNotFound(err)
 		}
 		if current.UID != policy.UID || current.Generation != policy.Generation {
-			return errors.New("policy changed before accepted status write")
+			// The change requeues the policy, which then records its own
+			// result; this stale result must not overwrite it.
+			return nil
 		}
 		if !apply(current) {
 			current.DeepCopyInto(policy)
