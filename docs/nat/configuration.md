@@ -889,6 +889,14 @@ knowing before you rely on this component in production:
   bucket also suppresses replies to every other peer hashed to that CPU
   until it refills. `icmp_rate_limited` counts each refusal; a per-peer or
   global limiter is the follow-up if that counter shows either problem.
+- **Translated ICMP errors have their own per-VM limit.** An error the shard
+  translates and passes on, in either direction and over IPv6 or IPv4, comes out
+  of a token bucket of 100 errors a second with a burst of 50, one bucket per
+  VM (tenant address and node) and direction, and one copy per CPU, compile-time
+  constants in `nat.c`. One VM that reaches its limit loses only its own
+  errors, and ordinary Path MTU discovery stays far below it. The buckets live
+  in an LRU map, so idle VMs make room for active ones.
+  `icmp_xlate_rate_limited` counts each refusal.
 - **A shard's identity is entirely operator-chosen.** Nothing in this repo
   allocates `spec.shardSID` or the masquerade addresses. A SID colliding
   with a `BGPRouter`'s Block and Node-ID is refused (see the "Node-ID
