@@ -182,8 +182,14 @@ func TestNat64Forward_TranslatesIPv6ToIPv4(t *testing.T) {
 	if got, want := binary.BigEndian.Uint16(ip[2:4]), uint16(ip4Len+udpLen+len(payload)); got != want {
 		t.Errorf("tot_len = %d, want %d", got, want)
 	}
-	if got := binary.BigEndian.Uint16(ip[6:8]); got != 0x4000 {
-		t.Errorf("frag_off = %#04x, want 0x4000 (DF set, offset zero)", got)
+	// A 48-byte packet is far under 1260: DF clear so a small link can split it,
+	// and an identification so the receiver can put the pieces back (RFC 7915
+	// section 5.1).
+	if got := binary.BigEndian.Uint16(ip[6:8]); got != 0 {
+		t.Errorf("frag_off = %#04x, want 0 (DF clear, offset zero)", got)
+	}
+	if got := binary.BigEndian.Uint16(ip[4:6]); got == 0 {
+		t.Errorf("identification = 0, want a generated non-zero value")
 	}
 	// Decremented, not copied: this leg transmits from the driver rather than
 	// through the kernel's forwarding path, so the hop decrement every router
@@ -800,4 +806,49 @@ func countConnRows(t *testing.T, objs *NatObjects) int {
 		t.Fatalf("iterate nat_conn_table: %v", err)
 	}
 	return rows
+}
+
+// TestNat64Forward_DontFragmentCutoff pins RFC 7915 section 5.1 on the forward
+// leg: an IPv4 packet of 1260 bytes or less, which came from an IPv6 packet of
+// at most 1280, leaves with DF clear and an identification, so a router on a
+// link below the IPv6 minimum can split it; one byte more keeps DF, so larger
+// sizes are still discovered, and carries no identification.
+func TestNat64Forward_DontFragmentCutoff(t *testing.T) {
+	tests := []struct {
+		name   string
+		ip4Len int
+		wantDF bool
+	}{
+		{name: "1260 bytes clears DF", ip4Len: 1260, wantDF: false},
+		{name: "1261 bytes keeps DF", ip4Len: 1261, wantDF: true},
+		{name: "1500 bytes keeps DF", ip4Len: 1500, wantDF: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newNAT64Fixture(t, 0)
+			out := f.sendUDP64(t, make([]byte, tt.ip4Len-ip4Len-udpLen))
+			if got := int(binary.BigEndian.Uint16(out[2:4])); got != tt.ip4Len {
+				t.Fatalf("tot_len = %d, want %d", got, tt.ip4Len)
+			}
+			frag := binary.BigEndian.Uint16(out[6:8])
+			id := binary.BigEndian.Uint16(out[4:6])
+			if tt.wantDF {
+				if frag != 0x4000 {
+					t.Errorf("frag_off = %#04x, want 0x4000 (DF set)", frag)
+				}
+			} else {
+				if frag != 0 {
+					t.Errorf("frag_off = %#04x, want 0 (DF clear)", frag)
+				}
+				if id == 0 {
+					t.Errorf("identification = 0, want a generated non-zero value")
+				}
+			}
+			hdr := append([]byte{}, out[:ip4Len]...)
+			hdr[10], hdr[11] = 0, 0
+			if got, want := binary.BigEndian.Uint16(out[10:12]), ipv4HeaderChecksum(hdr); got != want {
+				t.Errorf("IPv4 header checksum = %#04x, want %#04x", got, want)
+			}
+		})
+	}
 }

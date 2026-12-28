@@ -143,10 +143,18 @@ ICMPv4 errors about a tenant's NAT64 flows reach it as the ICMPv6 errors RFC
 7915 section 4.2 maps them to, quoted packet translated too, from the
 reporting router's address synthesized into the prefix the flow used — so
 traceroute names each IPv4 hop, and a Fragmentation Needed arrives as a
-Packet Too Big for 20 bytes more than the IPv4 MTU. The quote is carried
+Packet Too Big for 20 bytes more than the IPv4 MTU, never less than 1280, also
+when the router gives no MTU. The quote is carried
 whole unless the ICMPv6 packet would exceed 1280 bytes or the message
 carries RFC 4884 extensions; then it is cut to the first 8 bytes of the
 quoted transport header, which is all the kernel matches an error on.
+
+The shard does not fragment. A packet a tenant sends over NAT64 that is 1260
+bytes or less once translated, which is every IPv6 packet of 1280 bytes or
+less, leaves with "don't fragment" clear and a generated identification, so a
+router on a link below the IPv6 minimum can split it and the receiver can put
+it back together (RFC 7915 section 5.1). A larger packet keeps "don't
+fragment" with identification 0, so path MTU discovery still reports its limit.
 
 The `fib_*` reasons and the three after them all mean the same class of
 thing: the shard translated a packet and then could not get rid of it.
