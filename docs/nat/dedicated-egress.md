@@ -15,7 +15,9 @@ lists every field.
 
 Dedicated egress carries outbound traffic and its replies only. Nothing here
 accepts inbound connections to an exit address. Announcing the tenant's
-prefixes to the internet, DNS and geolocation stay with you.
+prefixes to the internet, DNS and geolocation stay with you. A prefix outside
+your site's aggregates needs a route at the border to get replies back: see
+[Reach the exit prefixes from the border](#reach-the-exit-prefixes-from-the-border).
 
 Every manifest in this guide uses documentation addresses
 (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`). A unit
@@ -524,6 +526,145 @@ ordinary egress uses.
   untouched and counts nothing.
 
 See [draining and removing a shard](active-active.md#draining-and-removing-a-shard).
+
+## Reach the exit prefixes from the border
+
+The shard advertises a rule's exit prefixes as EVPN routes inside the overlay,
+so only the nodes of the fabric learn them. A reply comes from the internet,
+and the routers that carry it back to the site learn nothing from EVPN. For a
+prefix inside an aggregate your site already announces, those routers deliver
+the reply to the site and the overlay takes it from there. For any other
+prefix they have no route, and the reply never arrives. Galactic reports no
+error for this: the shard translates the outbound flow and sees no reply.
+
+For each rule prefix outside the site's aggregates, originate the prefix as a
+plain unicast route (IPv4 or IPv6, not EVPN) from the fabric router on the node
+that runs the shard serving the prefix. Originate it from that node and not
+from an aggregate elsewhere, because the reply must reach the node whose
+datapath holds the flow's state. The route can point at `Discard`: the shard's
+XDP program claims a reply before the FIB lookup, so the route only attracts
+traffic and never forwards it. A packet that does reach the discard route is
+one no shard claimed, and dropping it is the point.
+
+Two objects do this. A `BGPStaticRoute` installs the route in the router's
+table, and a unicast `BGPAdvertisement` originates it, because originating
+needs a matching route in the table and installing never advertises.
+
+Both must name the node's fabric router, the `BGPRouter` that has a
+`routerClassName` and `plane: Underlay` (see [fabric routing](../fabric-routing/README.md)).
+That is not the router that the shard's exit advertisements use. A node can
+carry both, the Galactic EVPN router and a fabric router. Only the fabric
+router implements static routes and unicast advertisements, and the EVPN router
+accepts both objects and ignores them, so a wrong `routerRef` fails with no
+error and no replies. A node with no fabric router cannot originate the route;
+add one to the node's fabric topology first. The fabric router also has to
+compile the objects. Its `addressFamilies` must list the unicast family of the
+route, an IPv4 route toward IPv6-only peers needs the extended next hop
+capability, and its peers need an export policy unless the router class turns
+off `ebgpRequiresPolicy`. A revision that does not compile reports
+`Accepted: False` and originates nothing. See
+[fabric routing configuration](../fabric-routing/configuration.md).
+
+A revision that compiles can still keep the route on the node. An export
+policy that filters by prefix list drops a prefix it does not list, so add the
+rule's prefix to the export policy of each peer toward the border, and to the
+filter or IRR entry that your upstream checks. Without that, the static route
+and the advertisement are accepted, the prefix never leaves the node, and
+replies never come back, with no error from Galactic or the router.
+
+The IPv4 pair:
+
+```yaml
+apiVersion: galactic.datumapis.com/v1alpha1
+kind: BGPStaticRoute
+metadata:
+  name: exit-203-0-113-0-24
+  namespace: galactic-system
+spec:
+  routerRef:
+    name: shard-node-a-fabric
+  addressFamily: ipv4
+  destination: 203.0.113.0/24
+  action: Discard
+```
+
+```yaml
+apiVersion: galactic.datumapis.com/v1alpha1
+kind: BGPAdvertisement
+metadata:
+  name: exit-203-0-113-0-24
+  namespace: galactic-system
+spec:
+  routerRef:
+    name: shard-node-a-fabric
+  addressFamily:
+    afi: ipv4
+    safi: unicast
+  prefixes:
+    - 203.0.113.0/24
+```
+
+The IPv6 pair:
+
+```yaml
+apiVersion: galactic.datumapis.com/v1alpha1
+kind: BGPStaticRoute
+metadata:
+  name: exit-2001-db8-b-96
+  namespace: galactic-system
+spec:
+  routerRef:
+    name: shard-node-a-fabric
+  addressFamily: ipv6
+  destination: 2001:db8:b::/96
+  action: Discard
+```
+
+```yaml
+apiVersion: galactic.datumapis.com/v1alpha1
+kind: BGPAdvertisement
+metadata:
+  name: exit-2001-db8-b-96
+  namespace: galactic-system
+spec:
+  routerRef:
+    name: shard-node-a-fabric
+  addressFamily:
+    afi: ipv6
+    safi: unicast
+  prefixes:
+    - 2001:db8:b::/96
+```
+
+Your upstream must accept what you originate. Many upstreams drop IPv6
+prefixes longer than a `/48` and IPv4 prefixes longer than a `/24`, so the
+`/96` above would not propagate past them. Then originate a covering prefix
+that they accept, from the same node. A covering prefix attracts replies for
+every address inside it, so use one only when this shard serves all of them.
+Another shard's prefix inside the same cover sends that shard's replies here.
+
+Galactic does not manage these objects, so nothing removes them. Delete the
+pair yourself when:
+
+- the rule is deleted, or the prefix leaves `ipv4Prefixes` or `ipv6Prefixes`.
+  Until you do, the border keeps attracting replies for an address no shard
+  serves, and they are dropped.
+- the prefix is in `suspendedPrefixes`. The shard drops a suspended prefix's
+  flows and its replies, so the route is harmless, but it keeps attracting
+  traffic. Delete it if the suspension is long.
+- the rule's shards change so that another node serves the prefix. Create the
+  pair on the new node first, then delete the old one.
+
+The shard that serves a prefix can change, so one shard per prefix is the
+supported case. A workload's shard order is a rendezvous hash over its
+namespace and attachment name (see "Placement, failover and drain"), so a
+static route cannot follow it. If a rule's `shardSelector` matches several
+shards and each originates the prefix, the border sends replies to whichever
+originator it prefers, and that shard may not be the one holding the flow. Its
+`nat66_no_return_conn` or `nat64_no_return_conn` counter rises and the flow
+breaks. Pick a selector that matches the one shard that originates the prefix.
+A single originator does not fail over: while that shard is down, replies for
+its prefixes have no path.
 
 ## Source-check rollout
 
