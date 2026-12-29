@@ -19,6 +19,7 @@ import (
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
 
+	workerv1alpha1 "go.datum.net/galactic/api/galactic/worker/v1alpha1"
 	"go.datum.net/galactic/internal/ownership"
 	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/egressroutemap"
@@ -212,6 +213,16 @@ func (k *Kernel) open() (*localprog.Objects, *egressroutemap.EgressRouteTable, e
 		k.routes, k.rclose = t, c
 	}
 	return k.objs, k.routes, nil
+}
+
+// loadReason is the status reason for a Local load failure: a pinned map
+// whose layout this build changed is a mismatch, and anything else leaves
+// the datapath not loaded.
+func loadReason(err error) string {
+	if errors.Is(err, localprog.ErrDatapathMismatch) {
+		return workerv1alpha1.ReasonDatapathMismatch
+	}
+	return workerv1alpha1.ReasonDatapathNotLoaded
 }
 
 // Loaded returns nil when the Local programs are loaded.

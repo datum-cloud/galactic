@@ -127,10 +127,14 @@ const (
 	// does not take the shard yet: its pair, or the shard's program on the
 	// pair's NAT end, is not ready, so the VPC's tenants keep the remote
 	// shards.
-	ReasonLocalShardIneligible    = "LocalShardIneligible"
-	ReasonLocatorUnknown          = "LocatorUnknown"
-	ReasonModuleNotRunning        = "ModuleNotRunning"
-	ReasonDatapathNotLoaded       = "DatapathNotLoaded"
+	ReasonLocalShardIneligible = "LocalShardIneligible"
+	ReasonLocatorUnknown       = "LocatorUnknown"
+	ReasonModuleNotRunning     = "ModuleNotRunning"
+	ReasonDatapathNotLoaded    = "DatapathNotLoaded"
+	// ReasonDatapathMismatch is a pinned map whose layout does not match this
+	// build and that Worker cannot replace: a uSID map galactic-cni pinned, or
+	// a Local map whose stale pin could not be unlinked.
+	ReasonDatapathMismatch        = "DatapathMismatch"
 	ReasonHookUnsupported         = "HookUnsupported"
 	ReasonHandoffInterfaceMissing = "HandoffInterfaceMissing"
 	ReasonProgrammingFailed       = "ProgrammingFailed"

@@ -121,7 +121,7 @@ func (m *Module) Capabilities() []module.Capability {
 	if err := m.cfg.Kernel.Loaded(); err != nil {
 		for i := range caps {
 			caps[i].Available = false
-			caps[i].Reason = workerv1alpha1.ReasonDatapathNotLoaded
+			caps[i].Reason = loadReason(err)
 			caps[i].Message = err.Error()
 		}
 		return caps
