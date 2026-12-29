@@ -520,8 +520,10 @@ func startReadinessContainer(t *testing.T, api *readinessAPI, w *testWorker, lin
 			health:  "http://127.0.0.1:" + healthPort + "/readyz"}
 		out = &syncBuffer{}
 		cmd = exec.CommandContext(context.WithoutCancel(t.Context()), os.Args[0], "--metrics-port="+metricsPort,
-			"--health-port="+healthPort, "--worker-socket="+w.sock, "--worker-token-file="+token, "--sweep-interval="+sweepInterval(t))
-		cmd.Env = append(append(os.Environ(), extraEnv(t)...), envReadinessRun+"=1", envLinkDir+"="+s.links, "KUBECONFIG="+kubeconfig,
+			"--health-port="+healthPort, "--worker-socket="+w.sock, "--worker-token-file="+token,
+			"--sweep-interval="+sweepInterval(t))
+		cmd.Env = append(os.Environ(), extraEnv(t)...)
+		cmd.Env = append(cmd.Env, envReadinessRun+"=1", envLinkDir+"="+s.links, "KUBECONFIG="+kubeconfig,
 			config.EnvVRFNodeName+"="+testNode, config.EnvVRFPodNamespace+"=envoy",
 			config.EnvVRFAttachmentSelector+"=proxy=envoy")
 		cmd.Stdout, cmd.Stderr = out, out

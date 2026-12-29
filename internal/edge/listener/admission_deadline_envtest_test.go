@@ -39,7 +39,8 @@ func (f *fixture) nudge(name string) {
 	f.t.Helper()
 	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		var l galacticv1alpha1.EdgeListener
-		if err := f.admin.Get(context.Background(), client.ObjectKey{Namespace: gatewayNS, Name: name}, &l); err != nil {
+		key := client.ObjectKey{Namespace: gatewayNS, Name: name}
+		if err := f.admin.Get(context.Background(), key, &l); err != nil {
 			return err
 		}
 		if l.Annotations == nil {
