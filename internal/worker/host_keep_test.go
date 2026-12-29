@@ -94,6 +94,14 @@ func TestHostKeptReclaimBackoffGrowsAndResets(t *testing.T) {
 			_, rec, _ := h.counts(vpcA)
 			return rec >= attempts
 		})
+		// The reclaim is counted before the pass records its back-off, and an
+		// item being processed is not in the queue. Wait for the pass to set
+		// the retry time ahead of the clock, or the next advance of the clock
+		// lands inside this pass and the following attempt never comes.
+		e.eventually("the kept reclaim's back-off recorded", func() bool {
+			_, retry := e.keepState()
+			return retry.After(e.clock.Now())
+		})
 		e.idle()
 	}
 	next()
