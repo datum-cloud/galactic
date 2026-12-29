@@ -87,12 +87,19 @@ func TestHostKeptReclaimBackoffGrowsAndResets(t *testing.T) {
 	next := func() {
 		t.Helper()
 		// The queue's timers run on real time, so each pass is requested.
+		// Reclaim counts the attempt before keptReclaim records the back-off,
+		// and idle does not wait for a reconcile still in flight. Wait for
+		// the back-off of the previous attempt to be recorded before the
+		// clock moves, or keptReclaim would read the advanced clock and set
+		// a retry time the next pass has not reached.
+		_, prev := e.keepState()
 		e.clock.Advance(MaxHostKeepDelay + time.Second)
 		e.w.HostChanged(vpcA)
 		attempts++
-		e.eventually("the next kept reclaim attempted", func() bool {
+		e.eventually("the next kept reclaim recorded", func() bool {
+			_, retry := e.keepState()
 			_, rec, _ := h.counts(vpcA)
-			return rec >= attempts
+			return rec >= attempts && retry.After(prev)
 		})
 		e.idle()
 	}

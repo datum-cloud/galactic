@@ -167,7 +167,7 @@ func TestNatCollectorEmptyConnTable(t *testing.T) {
 }
 
 func TestNatCollectorDescribesConnTableMaxEntries(t *testing.T) {
-	ch := make(chan *prometheus.Desc, 16)
+	ch := make(chan *prometheus.Desc, 64)
 	(&natCollector{}).Describe(ch)
 	close(ch)
 
