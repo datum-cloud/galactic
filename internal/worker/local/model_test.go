@@ -193,3 +193,25 @@ func TestDesireRecordsUnaddressedShardTenants(t *testing.T) {
 		t.Errorf("ineligible = %q, want both attachments named", msg)
 	}
 }
+
+// TestDesireCarriesExitBlocks: the blocks an applied exit rule covers go to
+// the tenant interface the pair delivers to, sorted and without duplicates,
+// and a tenant with no rule has none.
+func TestDesireCarriesExitBlocks(t *testing.T) {
+	key := module.ClaimKey{Node: "n", VPC: "vpc-exit", AttachmentUID: "uid-exit-shard"}
+	b1 := netip.MustParsePrefix("2001:db8:0:1::/96")
+	b2 := netip.MustParsePrefix("2001:db8:0:2::/96")
+	m := desire("vpc-exit", []module.Claim{{Key: key, Handoff: workerv1alpha1.Handoff_HANDOFF_VETH_PAIR,
+		Destinations: []module.Destination{{ID: "shard/exit", Shard: &module.ShardTarget{Name: "s",
+			SID: netip.MustParseAddr("2001:db8:9::"), Tenants: []module.ShardTenant{
+				{UID: "ruled", HostInterface: "hostA", Addresses: []netip.Addr{netip.MustParseAddr("2001:db8:0:1::")},
+					Blocks: []netip.Prefix{b2, b1, b2}},
+				{UID: "no-rule", HostInterface: "hostB", Addresses: []netip.Addr{netip.MustParseAddr("2001:db8:0:3::")}},
+			}}}}}})
+	if got, want := m.tenants["hostA"].blocks, []netip.Prefix{b1, b2}; !reflect.DeepEqual(got, want) {
+		t.Errorf("ruled tenant blocks = %v, want %v", got, want)
+	}
+	if got := m.tenants["hostB"].blocks; len(got) != 0 {
+		t.Errorf("tenant without a rule has blocks %v", got)
+	}
+}

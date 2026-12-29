@@ -210,3 +210,41 @@ func destinationsOf(desired []module.Claim, k module.ClaimKey) []module.Destinat
 	}
 	return nil
 }
+
+// TestShardTenantExitBlocks gives a Local shard's tenant the block of an exit
+// rule the shard applied, and takes it away when the rule stops being applied.
+// A rule another shard applies gives nothing.
+func TestShardTenantExitBlocks(t *testing.T) {
+	e := newEnv(t)
+	withShards(e)
+	e.start()
+	e.mustOK(e.request(natSA, key(vpcA, shardLocalUID), 1, shardSpec(shardLocal)))
+	e.waitReady(mkey(vpcA, shardLocalUID), 1)
+
+	blocksOf := func(uid string) []netip.Prefix {
+		for _, d := range destinationsOf(e.local.Desired(vpcA), mkey(vpcA, shardLocalUID)) {
+			for _, tn := range d.Shard.Tenants {
+				if tn.UID == uid {
+					return tn.Blocks
+				}
+			}
+		}
+		return nil
+	}
+	if got := blocksOf(uidGuestA1); len(got) != 0 {
+		t.Fatalf("a tenant with no rule has blocks %v", got)
+	}
+
+	block := netip.MustParsePrefix("2001:db8:a::/96")
+	e.src.SetExitBlocks(shardRemote, uidGuestA1, block)
+	e.w.Changed(vpcA)
+	e.src.SetExitBlocks(shardLocal, uidGuestA1, block)
+	e.w.Changed(vpcA)
+	e.eventually("block delivered", func() bool {
+		return slices.Equal(blocksOf(uidGuestA1), []netip.Prefix{block}) && len(blocksOf("guest-a3")) == 0
+	})
+
+	e.src.SetExitBlocks(shardLocal, uidGuestA1)
+	e.w.Changed(vpcA)
+	e.eventually("block withdrawn", func() bool { return len(blocksOf(uidGuestA1)) == 0 })
+}

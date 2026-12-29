@@ -125,6 +125,12 @@ type Sources interface {
 	EgressShardByUID(ctx context.Context, uid string) (EgressShard, bool, error)
 	// VPCAttachments returns the admitted VPCAttachments of vpc on node.
 	VPCAttachments(ctx context.Context, vpc, node string) ([]Attachment, error)
+	// ExitBlocks returns, by attachment UID, the private blocks of the
+	// VPCAttachments of vpc that an EgressExitRule applied on shard covers.
+	// A rule counts while it is not being deleted, its status resolved vpc
+	// and a block, and shard reports it Applied. A workload with no such
+	// rule has no entry.
+	ExitBlocks(ctx context.Context, vpc, shard string) (map[string][]netip.Prefix, error)
 	// BackendBindings returns the ServiceVIPBindings for node whose IPv6
 	// backend address and port hash to slot (srv6.BackendSlot), Bound or
 	// not, sorted by name.
@@ -297,6 +303,62 @@ func (k Kube) VPCAttachments(ctx context.Context, vpc, node string) ([]Attachmen
 	return out, nil
 }
 
+// ExitBlocks implements Sources.
+func (k Kube) ExitBlocks(ctx context.Context, vpc, shard string) (map[string][]netip.Prefix, error) {
+	if vpc == "" || shard == "" {
+		return nil, nil
+	}
+	var rules bgpv1alpha1.EgressExitRuleList
+	if err := k.Reader.List(ctx, &rules); err != nil {
+		return nil, fmt.Errorf("sources: list EgressExitRules: %w", err)
+	}
+	out := map[string][]netip.Prefix{}
+	for i := range rules.Items {
+		r := &rules.Items[i]
+		block, ok := appliedExitBlock(r, vpc, shard)
+		if !ok {
+			continue
+		}
+		var va cloudv1alpha1.VPCAttachment
+		key := client.ObjectKey{Namespace: r.Spec.WorkloadRef.Namespace, Name: r.Spec.WorkloadRef.VPCAttachmentRef}
+		if err := k.Reader.Get(ctx, key, &va); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return nil, fmt.Errorf("sources: get VPCAttachment %s: %w", key, err)
+		}
+		// The rule's block follows the workload the control plane resolved;
+		// only the attachment in the VPC counts.
+		if va.Status.VPC != vpc || !va.DeletionTimestamp.IsZero() {
+			continue
+		}
+		uid := string(va.UID)
+		out[uid] = append(out[uid], block)
+	}
+	for _, v := range out {
+		sort.Slice(v, func(i, j int) bool { return v[i].Addr().Less(v[j].Addr()) })
+	}
+	return out, nil
+}
+
+// appliedExitBlock returns the block rule resolved when the rule is live in
+// vpc and shard reports it Applied.
+func appliedExitBlock(r *bgpv1alpha1.EgressExitRule, vpc, shard string) (netip.Prefix, bool) {
+	if !r.DeletionTimestamp.IsZero() || r.Status.Resolved == nil || r.Status.Resolved.VPC != vpc {
+		return netip.Prefix{}, false
+	}
+	block, err := netip.ParsePrefix(r.Status.Resolved.Block)
+	if err != nil || !block.Addr().Is6() || block.Addr().Is4In6() {
+		return netip.Prefix{}, false
+	}
+	for _, s := range r.Status.Shards {
+		if s.Name == shard && s.Applied {
+			return block.Masked(), true
+		}
+	}
+	return netip.Prefix{}, false
+}
+
 // BackendBindings implements Sources.
 func (k Kube) BackendBindings(ctx context.Context, node string, slot uint16) ([]BackendBinding, error) {
 	if node == "" || k.GatewayNamespace == "" {
@@ -407,9 +469,11 @@ func attachmentTypes() []client.Object {
 		&bgpv1alpha1.ServiceVIPBinding{}}
 }
 
-// topologyTypes are the types whose changes can move any destination.
+// topologyTypes are the types whose changes can move any destination: an
+// EgressExitRule becoming applied changes which blocks a shard's pair
+// delivers to.
 func topologyTypes() []client.Object {
-	return []client.Object{&bgpv1alpha1.BGPRouter{}, &bgpv1alpha1.EgressShard{}}
+	return []client.Object{&bgpv1alpha1.BGPRouter{}, &bgpv1alpha1.EgressShard{}, &bgpv1alpha1.EgressExitRule{}}
 }
 
 // WatchedTypes returns every type Watch and Kube read through the cache,
@@ -440,12 +504,42 @@ type Static struct {
 	locators    map[string]netip.Prefix
 	shards      map[string]EgressShard
 	bindings    map[string]BackendBinding
+	exitBlocks  map[exitBlockKey][]netip.Prefix
 }
+
+// exitBlockKey is one attachment's exit blocks on one shard.
+type exitBlockKey struct{ shard, uid string }
 
 // NewStatic returns an empty Static.
 func NewStatic() *Static {
 	return &Static{attachments: map[string]Attachment{}, locators: map[string]netip.Prefix{},
-		shards: map[string]EgressShard{}, bindings: map[string]BackendBinding{}}
+		shards: map[string]EgressShard{}, bindings: map[string]BackendBinding{},
+		exitBlocks: map[exitBlockKey][]netip.Prefix{}}
+}
+
+// SetExitBlocks records the blocks of the attachment uid that an exit rule
+// applied on shard covers, replacing any earlier record. No blocks removes it.
+func (s *Static) SetExitBlocks(shard, uid string, blocks ...netip.Prefix) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(blocks) == 0 {
+		delete(s.exitBlocks, exitBlockKey{shard, uid})
+		return
+	}
+	s.exitBlocks[exitBlockKey{shard, uid}] = append([]netip.Prefix(nil), blocks...)
+}
+
+// ExitBlocks implements Sources.
+func (s *Static) ExitBlocks(_ context.Context, vpc, shard string) (map[string][]netip.Prefix, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string][]netip.Prefix{}
+	for k, blocks := range s.exitBlocks {
+		if a, ok := s.attachments[k.uid]; ok && k.shard == shard && a.VPC == vpc {
+			out[k.uid] = append([]netip.Prefix(nil), blocks...)
+		}
+	}
+	return out, nil
 }
 
 // SetBackendBinding adds or replaces a ServiceVIPBinding's record, by name.

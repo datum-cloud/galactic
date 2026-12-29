@@ -224,6 +224,18 @@ struct {
 	__type(value, struct lt_guest_prefix_value);
 } lt_guest_prefix SEC(".maps");
 
+// lt_guest_block holds the blocks of the attachments an applied exit rule
+// covers, so the pair delivers a reply to any address the workload chose in
+// its block, not only its declared address. Keyed like lt_guest_prefix, so a
+// match never crosses VPCs.
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(max_entries, 4096);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, struct lt_guest_prefix_key);
+	__type(value, struct lt_guest_value);
+} lt_guest_block SEC(".maps");
+
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 1024);
@@ -858,8 +870,9 @@ int local_link_rx(struct __sk_buff *skb)
 // NAT end sends it the return half of a tenant's flow; it delivers to the
 // tenant the destination address names in the pair's VPC, and drops a packet
 // for any address no claim authorizes. A guest address is matched exactly;
-// failing that, the longest prefix of a connector's edge link delivers it
-// through the link toward the link's own address.
+// failing that, the block of an attachment an applied exit rule covers
+// delivers it to the attachment, and then the longest prefix of a connector's
+// edge link delivers it through the link toward the link's own address.
 //
 // A packet too big for the tenant is answered with a Packet Too Big, from the
 // packet's destination to its sender, sent back out the pair
@@ -924,14 +937,24 @@ int local_pair_rx(struct __sk_buff *skb)
 		pk.table_id = gk.table_id;
 		__builtin_memcpy(pk.addr, gk.addr, 16);
 
-		struct lt_guest_prefix_value *pv = bpf_map_lookup_elem(&lt_guest_prefix, &pk);
+		// An address inside a block an applied exit rule covers goes to
+		// the block's tenant, toward the address itself, as an exact
+		// guest row does.
+		struct lt_guest_value *bv = bpf_map_lookup_elem(&lt_guest_block, &pk);
 
-		if (!pv) {
-			lt_count(LT_STAT_PAIR_UNCLAIMED);
-			return TC_ACT_SHOT;
+		if (bv) {
+			link = bv->link_ifindex;
+			__builtin_memcpy(p.ipv6_nh, gk.addr, 16);
+		} else {
+			struct lt_guest_prefix_value *pv = bpf_map_lookup_elem(&lt_guest_prefix, &pk);
+
+			if (!pv) {
+				lt_count(LT_STAT_PAIR_UNCLAIMED);
+				return TC_ACT_SHOT;
+			}
+			link = pv->link_ifindex;
+			__builtin_memcpy(p.ipv6_nh, pv->nh, 16);
 		}
-		link = pv->link_ifindex;
-		__builtin_memcpy(p.ipv6_nh, pv->nh, 16);
 	}
 
 	if (!lt_fits(skb, link)) {

@@ -13,6 +13,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -167,5 +168,60 @@ func TestVPCOf(t *testing.T) {
 		if got := vpcOf(tc.obj); got != tc.want {
 			t.Errorf("%s: vpcOf = %q, want %q", name, got, tc.want)
 		}
+	}
+}
+
+const exitNS = "galactic-ns"
+
+// TestKubeExitBlocks returns a VPCAttachment's block only while an exit rule
+// that resolved it in the VPC is applied on the asked shard: a rule another
+// shard applies, one not applied anywhere, one resolved in another VPC and
+// one whose attachment sits in another VPC give no block.
+func TestKubeExitBlocks(t *testing.T) {
+	s := runtime.NewScheme()
+	if err := AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	attachment := func(name, uid, vpc string) *cloudv1alpha1.VPCAttachment {
+		return &cloudv1alpha1.VPCAttachment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "p", UID: types.UID(uid)},
+			Status: cloudv1alpha1.VPCAttachmentStatus{VPC: vpc, Node: nodeA}}
+	}
+	rule := func(name, attachment, vpc, block string,
+		shards ...bgpv1alpha1.EgressExitRuleShardStatus) *bgpv1alpha1.EgressExitRule {
+		r := &bgpv1alpha1.EgressExitRule{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "p"}}
+		r.Spec.WorkloadRef = bgpv1alpha1.EgressExitWorkloadRef{Namespace: "p", VPCRef: "vpc", VPCAttachmentRef: attachment}
+		r.Status.Resolved = &bgpv1alpha1.EgressExitRuleResolved{VPC: vpc, Block: block}
+		r.Status.Shards = shards
+		return r
+	}
+	applied := func(name string) bgpv1alpha1.EgressExitRuleShardStatus {
+		return bgpv1alpha1.EgressExitRuleShardStatus{Name: name, Applied: true}
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(
+		attachment("a1", "uid-a1", vpcA), attachment("a2", "uid-a2", vpcA), attachment("a3", "uid-a3", vpcA),
+		attachment("a4", "uid-a4", vpcA), attachment("b1", "uid-b1", "vpcB"),
+		rule("r1", "a1", vpcA, "2001:db8:0:1::/96", applied("s1")),
+		rule("r2", "a2", vpcA, "2001:db8:0:2::/96", applied("s2")),
+		rule("r3", "a3", vpcA, "2001:db8:0:3::/96",
+			bgpv1alpha1.EgressExitRuleShardStatus{Name: "s1", Applied: false}),
+		rule("r4", "a4", "vpcB", "2001:db8:0:4::/96", applied("s1")),
+		rule("r5", "b1", vpcA, "2001:db8:0:5::/96", applied("s1")),
+		rule("r6", "a1", vpcA, "not-a-prefix", applied("s1")),
+	).Build()
+	k := Kube{Reader: c, Namespace: exitNS}
+	ctx := context.Background()
+
+	got, err := k.ExitBlocks(ctx, vpcA, "s1")
+	want := map[string][]netip.Prefix{"uid-a1": {netip.MustParsePrefix("2001:db8:0:1::/96")}}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("ExitBlocks(%s, s1) = %v, %v; want %v", vpcA, got, err, want)
+	}
+	got, err = k.ExitBlocks(ctx, vpcA, "s2")
+	want = map[string][]netip.Prefix{"uid-a2": {netip.MustParsePrefix("2001:db8:0:2::/96")}}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("ExitBlocks(%s, s2) = %v, %v; want %v", vpcA, got, err, want)
+	}
+	if got, err = k.ExitBlocks(ctx, vpcA, "s3"); err != nil || len(got) != 0 {
+		t.Errorf("ExitBlocks(%s, s3) = %v, %v; want none", vpcA, got, err)
 	}
 }

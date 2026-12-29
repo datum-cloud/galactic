@@ -92,6 +92,9 @@ type tenantWant struct {
 	pair string
 	// guests are its addresses the pair delivers to.
 	guests []netip.Addr
+	// blocks are the blocks of the attachment that an applied exit rule
+	// covers, in which the pair delivers to any address.
+	blocks []netip.Prefix
 }
 
 // model is the Local state one VPC scope wants.
@@ -190,6 +193,7 @@ func desire(vpc string, claims []module.Claim) *model {
 					t.pair = p.tenant
 				}
 				t.guests = append(t.guests, ipv6(d.Addresses)...)
+				t.blocks = append(t.blocks, d.Blocks...)
 			}
 		case workerv1alpha1.Handoff_HANDOFF_ROUTED_LINK, workerv1alpha1.Handoff_HANDOFF_SOCKET:
 			addrs := ipv6(c.Addresses)
@@ -208,6 +212,8 @@ func desire(vpc string, claims []module.Claim) *model {
 	for _, t := range m.tenants {
 		slices.SortFunc(t.guests, func(a, b netip.Addr) int { return a.Compare(b) })
 		t.guests = slices.Compact(t.guests)
+		slices.SortFunc(t.blocks, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
+		t.blocks = slices.Compact(t.blocks)
 	}
 	return m
 }
@@ -225,7 +231,7 @@ func expandShards(dests []module.Destination) []module.Destination {
 		}
 		for _, t := range d.Shard.Tenants {
 			out = append(out, module.Destination{ID: d.ID + "/" + t.UID, Mode: d.Mode, VPC: d.VPC, Node: d.Node,
-				Addresses: t.Addresses, HostInterface: t.HostInterface})
+				Addresses: t.Addresses, Blocks: t.Blocks, HostInterface: t.HostInterface})
 		}
 	}
 	return out
