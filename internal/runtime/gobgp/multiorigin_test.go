@@ -335,10 +335,11 @@ func TestRouteOrigins_GatewaysBestRankedFirst(t *testing.T) {
 	standby := routeRank{localPref: 100, med: 100}
 	laterStandby := routeRank{localPref: 100, med: 200}
 
-	for name, order := range map[string][]string{"active first": {"rd-a", "rd-b", "rd-c"}, "active last": {"rd-c", "rd-b", "rd-a"}} {
+	oa, ob, oc := testOrigin, "rd-b", "rd-c"
+	for name, order := range map[string][]string{"active first": {oa, ob, oc}, "active last": {oc, ob, oa}} {
 		t.Run(name, func(t *testing.T) {
-			ranks := map[string]routeRank{"rd-a": active, "rd-b": standby, "rd-c": laterStandby}
-			gws := map[string]net.IP{"rd-a": a, "rd-b": b, "rd-c": c}
+			ranks := map[string]routeRank{oa: active, ob: standby, oc: laterStandby}
+			gws := map[string]net.IP{oa: a, ob: b, oc: c}
 			o := newRouteOrigins[string]()
 			var got []net.IP
 			for _, origin := range order {
@@ -352,8 +353,8 @@ func TestRouteOrigins_GatewaysBestRankedFirst(t *testing.T) {
 
 	// Equal ranks keep the most recently advertised first.
 	o := newRouteOrigins[string]()
-	o.add("k", "rd-a", a, active)
-	if got := o.add("k", "rd-b", b, active); !sameGateways(got, []net.IP{b, a}) {
+	o.add("k", oa, a, active)
+	if got := o.add("k", ob, b, active); !sameGateways(got, []net.IP{b, a}) {
 		t.Errorf("equal ranks: gateways = %v, want newest first [%s %s]", got, b, a)
 	}
 }
