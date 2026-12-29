@@ -413,10 +413,10 @@ func (r *Reconciler) Reconcile(ctx context.Context) (Result, error) {
 }
 
 // RowsLost reports whether the table no longer holds a row the last pass wrote,
-// as after a map was recreated empty or a row was deleted. No event reports
-// that, and until a pass writes the row again the attachment's advertisement
-// still says the source address is checked, so the caller probes with this and
-// runs a pass when it is true. Before the first pass nothing was written, so
+// or holds it changed, as after a row was removed from the live map. No event
+// reports that, and until a pass writes the row again the attachment's
+// advertisement still says the source address is checked, so the caller probes
+// with this and runs a pass when it is true. Before the first pass nothing was written, so
 // nothing is lost.
 func (r *Reconciler) RowsLost() (bool, error) {
 	r.passMu.Lock()

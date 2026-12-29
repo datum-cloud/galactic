@@ -674,3 +674,19 @@ func TestRowsLostReportsARowTheLastPassWroteThatIsGone(t *testing.T) {
 		t.Fatalf("after a detach RowsLost = %v, %v; the pass removed the row on purpose", lost, err)
 	}
 }
+
+func TestRowsLostReportsARowThatIsPresentButChanged(t *testing.T) {
+	e := newEnv(t, tenantsrcmap.ModeEnforce, nil, att("v1", "a1", 10, blockA))
+	e.reconcile(t)
+
+	if err := e.filter.PutBlock(10, tenantsrcmap.Block{Prefix: netip.MustParsePrefix(blockB)}); err != nil {
+		t.Fatal(err)
+	}
+	if lost, err := e.r.RowsLost(); err != nil || !lost {
+		t.Fatalf("with the row's block changed RowsLost = %v, %v, want true", lost, err)
+	}
+	e.reconcile(t)
+	if got := e.blocks(t)[10]; got.Prefix != netip.MustParsePrefix(blockA) {
+		t.Fatalf("row after the pass = %+v, want the block restored", got)
+	}
+}

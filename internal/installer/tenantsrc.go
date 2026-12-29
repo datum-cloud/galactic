@@ -75,6 +75,8 @@ func loadTenantSrcSettings() (tenantsrc.Settings, error) {
 type tenantSrcRunner struct {
 	rec    *tenantsrc.Reconciler
 	kickCh chan struct{}
+	// retrying is set while the retry after a failed pass is pending.
+	retrying atomic.Bool
 
 	// Pacing, copied from the package variables when the runner is built so a
 	// running pass never reads a variable a test changes.
@@ -103,12 +105,19 @@ func (r *tenantSrcRunner) kick() {
 }
 
 // probeRows asks for a pass whenever a row the last pass wrote is gone from the
-// table. A map recreated empty is reported by no event, and until a pass
-// writes the rows again every advertisement still says its workload's source
-// address is checked, so the table is read on a timer.
+// live table. Nothing reports a row removed from a running daemon's map, and
+// until a pass writes it again the workload's advertisement still says its
+// source address is checked, so the table is read on a timer. A map recreated
+// at load is covered by the startup pass instead.
+//
+// While a retry is pending, the retry does the kicking and the probe stays out
+// of the way, so a pass that keeps failing is not run every probe interval.
+// Each warning is logged when its state changes, not on every probe.
 func (r *tenantSrcRunner) probeRows(ctx context.Context) {
 	ticker := time.NewTicker(r.probe)
 	defer ticker.Stop()
+	var lastErr string
+	var wasLost bool
 	for {
 		select {
 		case <-ctx.Done():
@@ -117,11 +126,18 @@ func (r *tenantSrcRunner) probeRows(ctx context.Context) {
 		}
 		lost, err := r.rec.RowsLost()
 		if err != nil {
-			slog.Warn("Tenant source-block check cannot read its rows to look for lost ones", "err", err)
+			if msg := err.Error(); msg != lastErr {
+				slog.Warn("Tenant source-block check cannot read its rows to look for lost ones", "err", err)
+				lastErr = msg
+			}
 			continue
 		}
-		if lost {
+		lastErr = ""
+		if lost && !wasLost {
 			slog.Warn("Tenant source-block check rows were lost; running a pass to restore them")
+		}
+		wasLost = lost
+		if lost && !r.retrying.Load() {
 			r.kick()
 		}
 	}
@@ -155,8 +171,15 @@ func (r *tenantSrcRunner) run(ctx context.Context) {
 					"err", err, "retryIn", backoff)
 				lastErr = msg
 			}
-			time.AfterFunc(backoff, r.kick)
-			backoff = min(backoff*2, r.retryMax)
+			// One retry at a time: a probe or an event while it is pending must
+			// not start a second chain.
+			if r.retrying.CompareAndSwap(false, true) {
+				time.AfterFunc(backoff, func() {
+					r.retrying.Store(false)
+					r.kick()
+				})
+				backoff = min(backoff*2, r.retryMax)
+			}
 			continue
 		}
 		backoff, lastErr = r.retryInitial, ""
@@ -175,9 +198,9 @@ func (r *tenantSrcRunner) run(ctx context.Context) {
 // A pass runs on every link change of a host-side attachment interface and
 // every BGPAdvertisement change, which is where an attachment's block comes
 // from, through one debounced runner. The eBPF GC tick also asks for a pass,
-// to restore rows a recreated map lost. No event reports that either, so the
-// runner also reads the table every tenantSrcProbeInterval and runs a pass when
-// a row is gone.
+// to restore rows a recreated map lost. No event reports a row removed from the
+// live map, so the runner also reads the table every tenantSrcProbeInterval and
+// runs a pass when a row is gone.
 //
 // The check fails closed. With the mode audit or enforce, a missing
 // Kubernetes client, a BGPAdvertisement watch that cannot start, or a
