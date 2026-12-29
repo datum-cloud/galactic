@@ -533,10 +533,26 @@ XDP program claims a reply before the FIB lookup, so the route only attracts
 traffic and never forwards it. A packet that does reach the discard route is
 one no shard claimed, and dropping it is the point.
 
-Two objects on that node's `BGPRouter` do this. A `BGPStaticRoute` installs the
-route in the router's table, and a unicast `BGPAdvertisement` originates it,
-because originating needs a matching route in the table and installing never
-advertises. The IPv4 pair:
+Two objects do this. A `BGPStaticRoute` installs the route in the router's
+table, and a unicast `BGPAdvertisement` originates it, because originating
+needs a matching route in the table and installing never advertises.
+
+Both must name the node's fabric router, the `BGPRouter` that has a
+`routerClassName` and `plane: Underlay` (see [fabric routing](../fabric-routing/README.md)).
+That is not the router that the shard's exit advertisements use. A node can
+carry both, the Galactic EVPN router and a fabric router. Only the fabric
+router implements static routes and unicast advertisements, and the EVPN router
+accepts both objects and ignores them, so a wrong `routerRef` fails with no
+error and no replies. A node with no fabric router cannot originate the route;
+add one to the node's fabric topology first. The fabric router also has to
+compile the objects. Its `addressFamilies` must list the unicast family of the
+route, an IPv4 route toward IPv6-only peers needs the extended next hop
+capability, and its peers need an export policy unless the router class turns
+off `ebgpRequiresPolicy`. A revision that does not compile reports
+`Accepted: False` and originates nothing. See
+[fabric routing configuration](../fabric-routing/configuration.md).
+
+The IPv4 pair:
 
 ```yaml
 apiVersion: galactic.datumapis.com/v1alpha1
@@ -546,7 +562,7 @@ metadata:
   namespace: galactic-system
 spec:
   routerRef:
-    name: shard-node-a
+    name: shard-node-a-fabric
   addressFamily: ipv4
   destination: 203.0.113.0/24
   action: Discard
@@ -560,7 +576,7 @@ metadata:
   namespace: galactic-system
 spec:
   routerRef:
-    name: shard-node-a
+    name: shard-node-a-fabric
   addressFamily:
     afi: ipv4
     safi: unicast
@@ -578,7 +594,7 @@ metadata:
   namespace: galactic-system
 spec:
   routerRef:
-    name: shard-node-a
+    name: shard-node-a-fabric
   addressFamily: ipv6
   destination: 2001:db8:b::/96
   action: Discard
@@ -592,7 +608,7 @@ metadata:
   namespace: galactic-system
 spec:
   routerRef:
-    name: shard-node-a
+    name: shard-node-a-fabric
   addressFamily:
     afi: ipv6
     safi: unicast
@@ -601,8 +617,11 @@ spec:
 ```
 
 Your upstream must accept what you originate. Many upstreams drop IPv6
-prefixes longer than a `/48` and IPv4 prefixes longer than a `/24`. Then
-originate the covering prefix that they accept, from the same node.
+prefixes longer than a `/48` and IPv4 prefixes longer than a `/24`, so the
+`/96` above would not propagate past them. Then originate a covering prefix
+that they accept, from the same node. A covering prefix attracts replies for
+every address inside it, so use one only when this shard serves all of them.
+Another shard's prefix inside the same cover sends that shard's replies here.
 
 Galactic does not manage these objects, so nothing removes them. Delete the
 pair yourself when:
