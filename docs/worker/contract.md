@@ -574,10 +574,10 @@ next hop, so a tenant that declares none gets no row. `local_pair_rx`, finding
 no exact guest row, delivers a reply to an address in the block to that link
 through that next hop, with the destination address unchanged, and only then
 tries the edge prefixes. The host therefore needs no neighbor entry for the
-chosen address. The row follows the rule: it goes when the
-rule stops being Applied, is deleted, or resolves another VPC. A reply to an
-address in no row is still counted as unclaimed and dropped, and the key
-carries the VPC's table, so the same range in another VPC never matches.
+chosen address. The row follows the rule: it goes when the rule stops being
+Applied, is deleted, or resolves another VPC. A reply to an address in no row
+is still counted as unclaimed and dropped, and the key carries the VPC's
+table, so the same range in another VPC never matches.
 `lt_guest_block` holds 4096 rows for the node, one for each covered block.
 
 Drain, pins and NAT64 standby keep their rules: a draining local shard keeps
