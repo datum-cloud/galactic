@@ -52,10 +52,13 @@ const (
 func TestMain(m *testing.M) {
 	if os.Getenv(envReadinessRun) != "" {
 		newRoutedPodLink = func() ingresssidecar.PodLink { return noopPodLink{} }
-		if v := os.Getenv(envResyncLimit); v != "" {
-			var err error
-			if resyncLimit, err = time.ParseDuration(v); err != nil {
-				panic(err)
+		for env, limit := range map[string]*time.Duration{envResyncLimit: &resyncLimit,
+			envSettleTimeout: &settleLimit, envCallTimeout: &callLimit} {
+			if v := os.Getenv(env); v != "" {
+				var err error
+				if *limit, err = time.ParseDuration(v); err != nil {
+					panic(err)
+				}
 			}
 		}
 		main()

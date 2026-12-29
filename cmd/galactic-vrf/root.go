@@ -43,9 +43,9 @@ const (
  Find more information at: https://www.datum.net/docs`
 )
 
-// apiProbeInterval, apiSyncLimit and resyncLimit override ingresssidecar's
-// defaults when set, so tests can shorten them.
-var apiProbeInterval, apiSyncLimit, resyncLimit time.Duration
+// apiProbeInterval, apiSyncLimit, resyncLimit, settleLimit and callLimit override
+// ingresssidecar's defaults when set, so tests can shorten them.
+var apiProbeInterval, apiSyncLimit, resyncLimit, settleLimit, callLimit time.Duration
 
 // sidecarMetrics are the sidecar's metrics, all on the instrumentation
 // library's registry.
@@ -225,6 +225,12 @@ func runCmd(cfg *config.VRFConfig) error {
 			claims := ingresssidecar.NewClaims(c, inputs, podLink, cfg.NodeName, m.claims)
 			if resyncLimit != 0 {
 				claims.SetResyncLimit(resyncLimit)
+			}
+			if settleLimit != 0 {
+				claims.SetSettleTimeout(settleLimit)
+			}
+			if callLimit != 0 {
+				claims.SetCallTimeout(callLimit)
 			}
 			return claims
 		},

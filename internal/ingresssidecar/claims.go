@@ -180,7 +180,12 @@ type Claims struct {
 	// zero, and resyncLimit is how long that holds a new pod back.
 	resyncing   time.Time
 	resyncLimit time.Duration
-	now         func() time.Time
+	// settleLimit is how long claims that are neither configured nor refused
+	// hold a new pod back, settleTimeout unless a test shortens it.
+	settleLimit time.Duration
+	// callLimit bounds one claim call, callTimeout unless a test shortens it.
+	callLimit time.Duration
+	now       func() time.Time
 
 	// notReady is why the manager is not ready, or nil once it has been.
 	// Ready reads it without mu, which Sync holds across calls to Worker.
@@ -209,7 +214,8 @@ func NewClaims(client ClaimClient, inputs ClaimInputs, link PodLink, node string
 	c := &Claims{client: client, inputs: inputs, link: link, node: node, metrics: m,
 		log:    slog.Default().With("component", "worker-claims"),
 		claims: map[string]*claimState{}, observed: map[string]*workerv1alpha1.ClaimStatus{},
-		loaded: -1, now: time.Now, resyncLimit: defaultResyncLimit}
+		loaded: -1, now: time.Now, resyncLimit: defaultResyncLimit, settleLimit: settleTimeout,
+		callLimit: callTimeout}
 	c.setNotReady("no pass over the Worker claims has completed yet")
 	c.checkLeftoversLocked()
 	return c
@@ -220,6 +226,13 @@ func (c *Claims) setNotReady(why string) { c.notReady.Store(&why) }
 // SetResyncLimit replaces how long a Worker that refuses every claim with
 // Resyncing holds a new pod back.
 func (c *Claims) SetResyncLimit(d time.Duration) { c.resyncLimit = d }
+
+// SetSettleTimeout replaces how long claims that are neither configured nor
+// refused hold a new pod back.
+func (c *Claims) SetSettleTimeout(d time.Duration) { c.settleLimit = d }
+
+// SetCallTimeout replaces how long one claim call, with its retries, may take.
+func (c *Claims) SetCallTimeout(d time.Duration) { c.callLimit = d }
 
 // SetNodeFault records why no claim can work on this node, or "" when nothing
 // stands in the way. It keeps a manager that has claims to make, and is not
@@ -415,7 +428,7 @@ func (c *Claims) updateReadyLocked(want map[string]wantedClaim, decided bool) {
 	if c.settling.IsZero() {
 		c.settling = c.now()
 	}
-	if len(unsettled) > 0 && !resynced && c.now().Sub(c.settling) < settleTimeout {
+	if len(unsettled) > 0 && !resynced && c.now().Sub(c.settling) < c.settleLimit {
 		sort.Strings(unsettled)
 		c.setNotReady("waiting for the claims of VPCs " + strings.Join(unsettled, ", "))
 		return
@@ -524,7 +537,7 @@ func (c *Claims) ensureLocked(ctx context.Context, vpc string, w wantedClaim) er
 	}
 	s.gateway, s.backends = w.gateway, w.backends
 
-	cctx, cancel := context.WithTimeout(ctx, callTimeout)
+	cctx, cancel := context.WithTimeout(ctx, c.callLimit)
 	defer cancel()
 	var st *workerv1alpha1.ClaimStatus
 	var err error
@@ -616,7 +629,7 @@ func (c *Claims) releaseLocked(ctx context.Context, key *workerv1alpha1.ClaimKey
 	if gen == 0 {
 		return nil
 	}
-	cctx, cancel := context.WithTimeout(ctx, callTimeout)
+	cctx, cancel := context.WithTimeout(ctx, c.callLimit)
 	defer cancel()
 	_, err := c.client.Release(cctx, key, gen)
 	c.metrics.operation("release", err)

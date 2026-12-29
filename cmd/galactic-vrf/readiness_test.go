@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,6 +60,14 @@ const envReadinessRun = "GALACTIC_VRF_READINESS_TEST_RUN"
 // envResyncLimit is the resync limit of the sidecar, the default when empty.
 const envResyncLimit = "GALACTIC_VRF_READINESS_TEST_RESYNC_LIMIT"
 
+// envSettleTimeout and envCallTimeout are how long claims that are neither
+// configured nor refused hold the sidecar back, and how long one claim call may
+// take. Each is the production default when empty. shortDeadlines sets them.
+const (
+	envSettleTimeout = "GALACTIC_VRF_READINESS_TEST_SETTLE_TIMEOUT"
+	envCallTimeout   = "GALACTIC_VRF_READINESS_TEST_CALL_TIMEOUT"
+)
+
 // envLinkDir is where the sidecar records each VPC whose pod end it configured.
 const envLinkDir = "GALACTIC_VRF_READINESS_TEST_LINKS"
 
@@ -71,6 +80,34 @@ const (
 	// probeTimeout is Kubernetes' default timeout of a probe.
 	probeTimeout = time.Second
 )
+
+// sidecarEnvs is the extra environment of the sidecars each test starts, which a
+// test sets without t.Setenv so that its subtests can run in parallel.
+var sidecarEnvs sync.Map // *testing.T to []string
+
+// extraEnv is what sidecarEnv has added for t.
+func extraEnv(t *testing.T) []string {
+	env, _ := sidecarEnvs.Load(t)
+	prev, _ := env.([]string)
+	return slices.Clone(prev)
+}
+
+// sidecarEnv adds name=value to the environment of the sidecars t starts.
+func sidecarEnv(t *testing.T, name, value string) {
+	t.Helper()
+	sidecarEnvs.Store(t, append(extraEnv(t), name+"="+value))
+	t.Cleanup(func() { sidecarEnvs.Delete(t) })
+}
+
+// shortDeadlines shortens the deadlines of the sidecars the test starts, and
+// their sweep with them. The unit tests of ingresssidecar.Claims fix the real
+// values with a fake clock; these tests only show that the sidecar holds a pod
+// back for longer than the deadlines, and lets it through once they pass.
+func shortDeadlines(t *testing.T, settle, call time.Duration) {
+	t.Helper()
+	sidecarEnv(t, envSettleTimeout, settle.String())
+	sidecarEnv(t, envCallTimeout, call.String())
+}
 
 // noopPodLink stands in for the kernel, which needs privileges.
 type noopPodLink struct{}
@@ -443,6 +480,17 @@ func startReadinessSidecar(t *testing.T, api *readinessAPI, w *testWorker) *side
 	return startReadinessContainer(t, api, w, t.TempDir())
 }
 
+// sweepInterval is the sidecar's, a tenth of a second when shortDeadlines
+// shortened its deadlines.
+func sweepInterval(t *testing.T) string {
+	for _, kv := range extraEnv(t) {
+		if strings.HasPrefix(kv, envSettleTimeout+"=") {
+			return "100ms"
+		}
+	}
+	return "1s"
+}
+
 // startReadinessContainer starts the sidecar in the pod whose links are links.
 func startReadinessContainer(t *testing.T, api *readinessAPI, w *testWorker, links string) *sidecar {
 	t.Helper()
@@ -472,8 +520,10 @@ func startReadinessContainer(t *testing.T, api *readinessAPI, w *testWorker, lin
 			health:  "http://127.0.0.1:" + healthPort + "/readyz"}
 		out = &syncBuffer{}
 		cmd = exec.CommandContext(context.WithoutCancel(t.Context()), os.Args[0], "--metrics-port="+metricsPort,
-			"--health-port="+healthPort, "--worker-socket="+w.sock, "--worker-token-file="+token, "--sweep-interval=1s")
-		cmd.Env = append(os.Environ(), envReadinessRun+"=1", envLinkDir+"="+s.links, "KUBECONFIG="+kubeconfig,
+			"--health-port="+healthPort, "--worker-socket="+w.sock, "--worker-token-file="+token,
+			"--sweep-interval="+sweepInterval(t))
+		cmd.Env = append(os.Environ(), extraEnv(t)...)
+		cmd.Env = append(cmd.Env, envReadinessRun+"=1", envLinkDir+"="+s.links, "KUBECONFIG="+kubeconfig,
 			config.EnvVRFNodeName+"="+testNode, config.EnvVRFPodNamespace+"=envoy",
 			config.EnvVRFAttachmentSelector+"=proxy=envoy")
 		cmd.Stdout, cmd.Stderr = out, out
@@ -692,12 +742,13 @@ func TestNewPodReadyWithItsRoutes(t *testing.T) {
 // TestNewPodWaitsForALinkForABoundedTime: a link that never appears delays a new
 // pod, and does not keep it out.
 func TestNewPodWaitsForALinkForABoundedTime(t *testing.T) {
+	shortDeadlines(t, 1500*time.Millisecond, time.Second)
 	api, w := twoVPCs(t)
 	w.withoutLink = firstVPC
 	w.start()
 	s := startReadinessSidecar(t, api, w)
 	s.waitMetric(`worker_claims{reason="PodEndNotConfigured",state="unconfigured"} 1`)
-	s.staysNotReady(20 * time.Second)
+	s.staysNotReady(time.Second)
 	s.waitReady()
 	if !s.configured(otherVPC) {
 		t.Error("ready without the other VPC's link")
@@ -807,41 +858,50 @@ func TestNewPodReadyWithoutTheFabric(t *testing.T) {
 // TestNewPodNotReadyOnABrokenNode: what no claim on the node can work without
 // stops a rollout at this pod.
 func TestNewPodNotReadyOnABrokenNode(t *testing.T) {
+	const settle, call = 500 * time.Millisecond, 300 * time.Millisecond
 	t.Run("no Worker", func(t *testing.T) {
+		t.Parallel()
+		shortDeadlines(t, settle, call)
 		api, w := twoVPCs(t)
 		s := startReadinessSidecar(t, api, w)
 		s.waitMetric(`worker_connected 0`)
-		s.staysNotReady(5 * time.Second)
+		s.staysNotReady(2 * settle)
 		w.start()
 		s.waitReady()
 	})
 	t.Run("Worker answers no claim call", func(t *testing.T) {
+		t.Parallel()
+		shortDeadlines(t, settle, call)
 		api, w := twoVPCs(t)
 		w.stall.Store(true)
 		w.start()
 		s := startReadinessSidecar(t, api, w)
 		s.waitMetric(`worker_connected 1`)
-		s.staysNotReady(12 * time.Second)
+		s.staysNotReady(5 * call)
 		w.stall.Store(false)
 		s.waitReady()
 	})
 	t.Run("no local.socket", func(t *testing.T) {
+		t.Parallel()
+		shortDeadlines(t, settle, call)
 		api, w := twoVPCs(t)
 		w.caps = []module.Capability{{Name: workerv1alpha1.CapabilityLocalSocket,
 			Reason: workerv1alpha1.ReasonDatapathNotLoaded}}
 		w.start()
 		s := startReadinessSidecar(t, api, w)
 		s.waitMetric(`worker_capability{capability="local.socket",reason="DatapathNotLoaded",state="unavailable"} 1`)
-		s.staysNotReady(5 * time.Second)
+		s.staysNotReady(2 * settle)
 	})
 	t.Run("Worker is resyncing", func(t *testing.T) {
+		t.Parallel()
+		shortDeadlines(t, settle, call)
 		api, w := twoVPCs(t)
 		w.resyncing.Store(true)
 		w.start()
 		s := startReadinessSidecar(t, api, w)
 		s.waitMetric(`worker_claims{reason="Resyncing",state="refused"} 2`)
 		// Longer than a claim that is not settled holds a pod.
-		s.staysNotReady(35 * time.Second)
+		s.staysNotReady(2 * settle)
 		w.resyncing.Store(false)
 		s.waitReady()
 		if !s.configured(firstVPC) || !s.configured(otherVPC) {
@@ -849,8 +909,10 @@ func TestNewPodNotReadyOnABrokenNode(t *testing.T) {
 		}
 	})
 	t.Run("Worker resyncs the only claim for too long", func(t *testing.T) {
-		const limit = 6 * time.Second
-		t.Setenv(envResyncLimit, limit.String())
+		t.Parallel()
+		const limit = 3 * time.Second
+		shortDeadlines(t, settle, call)
+		sidecarEnv(t, envResyncLimit, limit.String())
 		api, w := newReadinessAPI(t), newTestWorker(t)
 		api.proxy(firstVPC)
 		api.backend(firstVPC, "be"+firstVPC, "2001:db8:1::1")
@@ -858,7 +920,7 @@ func TestNewPodNotReadyOnABrokenNode(t *testing.T) {
 		w.resyncing.Store(true)
 		w.start()
 		s := startReadinessSidecar(t, api, w)
-		s.staysNotReady(limit - time.Second)
+		s.staysNotReady(limit - 2*settle)
 		s.waitReady()
 		s.waitMetric(`worker_claims{reason="Resyncing",state="refused"} 1`)
 	})
@@ -867,15 +929,17 @@ func TestNewPodNotReadyOnABrokenNode(t *testing.T) {
 	// status stream has told the new pod the generation.
 	for _, updates := range []uint64{0, 2} {
 		t.Run(fmt.Sprintf("the previous pod holds the claim after %d updates", updates), func(t *testing.T) {
+			t.Parallel()
+			shortDeadlines(t, settle, call)
 			api, w := twoVPCs(t)
 			w.know(firstVPC, "gone")
 			w.alive.Store(earlierPod, true)
-			w.observeDelay = 3 * time.Second
+			w.observeDelay = 300 * time.Millisecond
 			w.start()
 			holdClaim(t, w, updates)
 			s := startReadinessSidecar(t, api, w)
 			s.waitMetric(`worker_connected 1`)
-			s.staysNotReady(8 * time.Second)
+			s.staysNotReady(2 * settle)
 			s.waitMetric(`worker_claims{reason="ClaimHeldByAnotherPod",state="refused"} 1`)
 			w.alive.Delete(earlierPod)
 			s.waitReady()
