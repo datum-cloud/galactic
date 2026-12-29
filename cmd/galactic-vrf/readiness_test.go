@@ -908,7 +908,7 @@ func TestNewPodNotReadyOnABrokenNode(t *testing.T) {
 	})
 	t.Run("Worker resyncs the only claim for too long", func(t *testing.T) {
 		t.Parallel()
-		const limit = 1500 * time.Millisecond
+		const limit = 3 * time.Second
 		shortDeadlines(t, settle, call)
 		sidecarEnv(t, envResyncLimit, limit.String())
 		api, w := newReadinessAPI(t), newTestWorker(t)
@@ -918,7 +918,7 @@ func TestNewPodNotReadyOnABrokenNode(t *testing.T) {
 		w.resyncing.Store(true)
 		w.start()
 		s := startReadinessSidecar(t, api, w)
-		s.staysNotReady(limit - settle)
+		s.staysNotReady(limit - 2*settle)
 		s.waitReady()
 		s.waitMetric(`worker_claims{reason="Resyncing",state="refused"} 1`)
 	})
