@@ -109,6 +109,18 @@ type Shard struct {
 	Standby bool
 }
 
+// RetiredBy reports whether the shard is draining and past its hold at now, and
+// the instant the hold ends. It reads only the published DrainStart: a drain
+// whose start is not published yet is not retired, since the instant it began
+// is not known. limit is the hold of a shard that publishes none.
+func (s Shard) RetiredBy(now time.Time, limit time.Duration) (retired bool, at time.Time) {
+	if !s.Draining || s.DrainStart.IsZero() {
+		return false, time.Time{}
+	}
+	at = s.DrainStart.Add(s.holdOr(limit))
+	return !now.Before(at), at
+}
+
 // holdOr is the shard's published drain hold, or fallback when it has none.
 func (s Shard) holdOr(fallback time.Duration) time.Duration {
 	if s.DrainHold > 0 {
