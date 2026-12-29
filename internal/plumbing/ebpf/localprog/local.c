@@ -138,6 +138,15 @@ struct lt_guest_value {
 	__u32 pad;
 };
 
+// lt_guest_block_value is what a covered block delivers through: the tenant's
+// link and the next hop on it, the attachment's declared address, which the
+// host already has a neighbor entry for.
+struct lt_guest_block_value {
+	__u32 link_ifindex;
+	__u32 pad;
+	__u8 nh[16];
+};
+
 // LT_GUEST_PREFIX_FIXED_BITS is the part of lt_guest_prefix_key every match
 // covers whole: its table_id.
 #define LT_GUEST_PREFIX_FIXED_BITS 32
@@ -226,14 +235,14 @@ struct {
 
 // lt_guest_block holds the blocks of the attachments an applied exit rule
 // covers, so the pair delivers a reply to any address the workload chose in
-// its block, not only its declared address. Keyed like lt_guest_prefix, so a
-// match never crosses VPCs.
+// its block, not only its declared address, without the guest holding that
+// address. Keyed like lt_guest_prefix, so a match never crosses VPCs.
 struct {
 	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
 	__uint(max_entries, 4096);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__type(key, struct lt_guest_prefix_key);
-	__type(value, struct lt_guest_value);
+	__type(value, struct lt_guest_block_value);
 } lt_guest_block SEC(".maps");
 
 struct {
@@ -938,13 +947,13 @@ int local_pair_rx(struct __sk_buff *skb)
 		__builtin_memcpy(pk.addr, gk.addr, 16);
 
 		// An address inside a block an applied exit rule covers goes to
-		// the block's tenant, toward the address itself, as an exact
-		// guest row does.
-		struct lt_guest_value *bv = bpf_map_lookup_elem(&lt_guest_block, &pk);
+		// the block's tenant through its declared address. The packet
+		// keeps its destination, and the guest need not hold it.
+		struct lt_guest_block_value *bv = bpf_map_lookup_elem(&lt_guest_block, &pk);
 
 		if (bv) {
 			link = bv->link_ifindex;
-			__builtin_memcpy(p.ipv6_nh, gk.addr, 16);
+			__builtin_memcpy(p.ipv6_nh, bv->nh, 16);
 		} else {
 			struct lt_guest_prefix_value *pv = bpf_map_lookup_elem(&lt_guest_prefix, &pk);
 

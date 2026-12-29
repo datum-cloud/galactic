@@ -21,11 +21,12 @@ func blockKey(table uint32, blk netip.Prefix) LocalLtGuestPrefixKey {
 }
 
 // putBlock delivers replies to any address of blk in table through the rig's
-// edge link, which stands in for the tenant's link.
-func (g *guestPrefixRig) putBlock(table uint32, blk netip.Prefix) {
+// edge link, which stands in for the tenant's link, toward nh.
+func (g *guestPrefixRig) putBlock(table uint32, blk netip.Prefix, nh netip.Addr) {
 	g.t.Helper()
 	link := uint32(g.edge.Attrs().Index) //nolint:gosec // a kernel ifindex
-	if err := g.local.Maps.GuestBlock.Put(blockKey(table, blk), LocalLtGuestValue{LinkIfindex: link}); err != nil {
+	if err := g.local.Maps.GuestBlock.Put(blockKey(table, blk),
+		LocalLtGuestBlockValue{LinkIfindex: link, Nh: nh.As16()}); err != nil {
 		g.t.Fatal(err)
 	}
 }
@@ -42,22 +43,31 @@ func (g *guestPrefixRig) neighbor(addr netip.Addr) {
 
 // TestPairRxRoot_ExitBlockDeliversToTheTenant delivers the reply to an
 // address the workload chose in its own block, which is not its declared
-// address, to the tenant's link, toward the address itself. A reply outside
-// every block and the same range in another VPC's table are refused and
-// counted unclaimed, as is a reply once the block's row is gone, which is
-// what happens when the exit rule stops being applied.
+// address and has no neighbor entry on the link, to the tenant's link through
+// the declared address, with the chosen address kept as the destination. A
+// reply to the declared address is unchanged. A reply outside every block and
+// the same range in another VPC's table are refused and counted unclaimed, as
+// is a reply once the block's row is gone, which is what happens when the exit
+// rule stops being applied.
 func TestPairRxRoot_ExitBlockDeliversToTheTenant(t *testing.T) {
 	g := newGuestPrefixRig(t)
 	block := netip.MustParsePrefix("2001:db8:0:1::/96")
+	declared := netip.MustParseAddr("2001:db8:0:1::5")
 	chosen := netip.MustParseAddr("2001:db8:0:1:0:0:10:1")
 	otherChosen := netip.MustParseAddr("2001:db8:0:1:0:0:10:2")
-	g.putBlock(gpTable, block)
+	link := uint32(g.edge.Attrs().Index) //nolint:gosec // a kernel ifindex
+	g.putBlock(gpTable, block, declared)
+	if err := g.local.Maps.Guest.Put(LocalLtGuestKey{TableId: gpTable, Addr: declared.As16()},
+		LocalLtGuestValue{LinkIfindex: link}); err != nil {
+		t.Fatal(err)
+	}
 	// Another VPC's block, for a range this VPC's pair never delivers to.
-	g.putBlock(gpTable+1, netip.MustParsePrefix("2001:db8:0:9::/96"))
-	g.neighbor(chosen)
-	g.neighbor(otherChosen)
+	g.putBlock(gpTable+1, netip.MustParsePrefix("2001:db8:0:9::/96"), declared)
+	// Only the declared address has a neighbor entry, as a tenant whose guest
+	// holds just that address has.
+	g.neighbor(declared)
 
-	for _, dst := range []netip.Addr{chosen, otherChosen} {
+	for _, dst := range []netip.Addr{chosen, otherChosen, declared} {
 		payload := "reply-to-" + dst.String()
 		g.sendReturn(dst, payload)
 		frame, ok := g.arrived(payload, time.Second)
@@ -72,8 +82,8 @@ func TestPairRxRoot_ExitBlockDeliversToTheTenant(t *testing.T) {
 			t.Errorf("reply to %s carries destination %x", dst, frame[14+24:14+40])
 		}
 	}
-	if got := mustStats(t, g.local.Maps.Stats)["pair_deliver"]; got != 2 {
-		t.Errorf("lt_stats[pair_deliver] = %d, want 2", got)
+	if got := mustStats(t, g.local.Maps.Stats)["pair_deliver"]; got != 3 {
+		t.Errorf("lt_stats[pair_deliver] = %d, want 3", got)
 	}
 
 	refused := func(name string, dst netip.Addr) {

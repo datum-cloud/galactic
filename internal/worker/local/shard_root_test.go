@@ -13,6 +13,7 @@ import (
 	"github.com/vishvananda/netlink"
 
 	workerv1alpha1 "go.datum.net/galactic/api/galactic/worker/v1alpha1"
+	"go.datum.net/galactic/internal/plumbing/ebpf/localprog"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
 	"go.datum.net/galactic/internal/plumbing/intf"
 	"go.datum.net/galactic/internal/worker/module"
@@ -178,5 +179,51 @@ func TestLocalShardRowRoot(t *testing.T) {
 	r.reconcile(v1.vpc, nil)
 	if _, have, _ := shards.Get(v1.table); have {
 		t.Fatalf("%s keeps its row after its claim was released", v1.vpc)
+	}
+}
+
+// TestLocalGuestBlockRowRoot writes a tenant's lt_guest_block row with the
+// tenant's link and its lowest declared address as the next hop, rewrites it
+// when the declared address changes, and removes it with the claim.
+func TestLocalGuestBlockRowRoot(t *testing.T) {
+	r := newRig(t, "guestblock", xdpmode.Native)
+	r.kernel.Shards = &memShards{rows: map[uint32]LocalShardRow{}}
+	if err := r.usid.NodeSrcAddrTable.Put(uint32(0), testNodeSID.As16()); err != nil {
+		t.Fatal(err)
+	}
+	v := r.vpcs[0]
+	block := netip.MustParsePrefix("2001:db8:0:1::/96")
+	declared := netip.MustParseAddr("2001:db8:0:1::5")
+	higher := netip.MustParseAddr("2001:db8:0:1::9")
+	claim := func(addrs ...netip.Addr) module.Claim {
+		c := shardClaim(v)
+		ten := &c.Destinations[0].Shard.Tenants[0]
+		ten.Addresses = addrs
+		ten.Blocks = []netip.Prefix{block}
+		return c
+	}
+	key := guestPrefixKey(v.table, block)
+	row := func() (localprog.LocalLtGuestBlockValue, bool) {
+		var bv localprog.LocalLtGuestBlockValue
+		return bv, r.kernel.objs.Maps.GuestBlock.Lookup(key, &bv) == nil
+	}
+
+	r.reconcile(v.vpc, []module.Claim{claim(higher, declared)})
+	r.reconcile(v.vpc, []module.Claim{claim(higher, declared)})
+	var tap netlink.Link
+	r.in(r.node, func() (err error) { tap, err = netlink.LinkByName(v.tap); return err })
+	bv, ok := row()
+	if !ok || bv.LinkIfindex != uint32(tap.Attrs().Index) || bv.Nh != declared.As16() { //nolint:gosec // a kernel ifindex
+		t.Fatalf("block row = %+v (%t), want the tap %d toward %s", bv, ok, tap.Attrs().Index, declared)
+	}
+
+	r.reconcile(v.vpc, []module.Claim{claim(higher)})
+	if bv, ok = row(); !ok || bv.Nh != higher.As16() {
+		t.Fatalf("block row after the declared address changed = %+v (%t), want next hop %s", bv, ok, higher)
+	}
+
+	r.reconcile(v.vpc, nil)
+	if _, ok = row(); ok {
+		t.Fatal("block row remains after the claim was released")
 	}
 }

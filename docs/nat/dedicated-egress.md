@@ -132,6 +132,25 @@ spec:
 Only the source `fd20:60::9` builds `2001:db8:c::9`. Every other source of this
 workload leaves from the shared IPv6 address.
 
+### What the guest needs
+
+A workload that picks a source address other than its declared one sends from
+an address its interface does not hold. Replies to it come back through the
+host, which hands each one to the attachment's link with the attachment's
+declared address as the next hop. The host never resolves the address the
+workload chose, so the frame reaches the link addressed to the declared
+address's hardware address, and the guest does not answer neighbor discovery
+for the chosen address.
+
+Whether the guest's stack then accepts the frame is the guest's own network
+configuration, and no test has run a real guest. The guest has to treat the
+chosen address as local, and changing a route or an address in the guest takes
+`CAP_NET_ADMIN` in the guest's network namespace. A datapath test proves the
+host side only. No test has run a guest that accepts replies for a whole block
+with one local route (for example `ip -6 route add local <block> dev lo`), so
+this guide does not claim that one route is enough, and names no guest setting
+as verified.
+
 ### Flows outside the allow-list, and workloads with no rule
 
 - A new flow whose selected address is in no entry leaves from the shared

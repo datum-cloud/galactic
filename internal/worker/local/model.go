@@ -93,8 +93,18 @@ type tenantWant struct {
 	// guests are its addresses the pair delivers to.
 	guests []netip.Addr
 	// blocks are the blocks of the attachment that an applied exit rule
-	// covers, in which the pair delivers to any address.
+	// covers, in which the pair delivers to any address through guests[0].
 	blocks []netip.Prefix
+}
+
+// blockRows returns the blocks the pair may deliver to. A block is delivered
+// through the tenant's lowest declared address, so a tenant that declares none
+// has no block rows.
+func (t *tenantWant) blockRows() []netip.Prefix {
+	if len(t.guests) == 0 {
+		return nil
+	}
+	return t.blocks
 }
 
 // model is the Local state one VPC scope wants.

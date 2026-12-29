@@ -207,9 +207,10 @@ func (p *pass) ensureTenant(t *tenantWant) error {
 				return err
 			}
 		}
-		for _, b := range t.blocks {
+		for _, b := range t.blockRows() {
 			if err := putRow(p.objs.Maps.GuestBlock, guestPrefixKey(p.table, b),
-				localprog.LocalLtGuestValue{LinkIfindex: idx}, p.dry, "guest block row "+b.String()); err != nil {
+				localprog.LocalLtGuestBlockValue{LinkIfindex: idx, Nh: t.guests[0].As16()}, p.dry,
+				"guest block row "+b.String()); err != nil {
 				return err
 			}
 		}
@@ -487,13 +488,13 @@ func (p *pass) removeGuestBlocks() error {
 		if t.pair == "" {
 			continue
 		}
-		for _, b := range t.blocks {
+		for _, b := range t.blockRows() {
 			want[guestPrefixKey(p.table, b)] = true
 		}
 	}
 	var (
 		key   localprog.LocalLtGuestPrefixKey
-		val   localprog.LocalLtGuestValue
+		val   localprog.LocalLtGuestBlockValue
 		stale []localprog.LocalLtGuestPrefixKey
 	)
 	it := p.objs.Maps.GuestBlock.Iterate()

@@ -57,7 +57,8 @@ type Maps struct {
 	// the pair returns their replies through.
 	GuestPrefix *ebpf.Map `ebpf:"lt_guest_prefix"`
 	// GuestBlock maps the blocks of the attachments an applied exit rule
-	// covers to the link the pair delivers their replies to.
+	// covers to the link the pair delivers their replies to and the
+	// declared address it reaches the link through.
 	GuestBlock *ebpf.Map `ebpf:"lt_guest_block"`
 	Pair       *ebpf.Map `ebpf:"lt_pair"`
 	Guard      *ebpf.Map `ebpf:"lt_guard"`
