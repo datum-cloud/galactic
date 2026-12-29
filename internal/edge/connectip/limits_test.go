@@ -124,10 +124,12 @@ func TestAdmissionLimit(t *testing.T) {
 		t.Fatal("first request never reached Admit")
 	}
 
+	caps := atCaps()
 	_, rsp := rawRequest(t, env, authHeaders(tokenAlice, vpcBlue))
 	if rsp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", rsp.StatusCode)
 	}
+	wantCap(t, caps, capAdmissions)
 	const wantStatus = `galactic-connectip; error=connection_limit_reached; details="too many admissions in progress"`
 	if got := rsp.Header.Get("Proxy-Status"); got != wantStatus {
 		t.Errorf("Proxy-Status = %q, want %q", got, wantStatus)
@@ -167,10 +169,12 @@ func TestSessionLimit(t *testing.T) {
 	s := open(t, cc, env.newRequest(t, authHeaders(tokenAlice, vpcBlue)))
 	sess := env.backend.nextOpened(t)
 
+	caps := atCaps()
 	_, rsp := rawRequest(t, env, authHeaders(tokenBob, vpcGreen))
 	if rsp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", rsp.StatusCode)
 	}
+	wantCap(t, caps, capSessions)
 	if n := calls.Load(); n != 1 {
 		t.Fatalf("Admit ran %d times, want 1", n)
 	}
@@ -464,10 +468,13 @@ func TestCredentialAdmissionLimit(t *testing.T) {
 		t.Fatal("first request never reached Admit")
 	}
 
+	caps := atCaps()
 	_, rsp := rawRequest(t, env, authHeaders(tokenAlice, vpcBlue))
 	if rsp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("status = %d, want 503", rsp.StatusCode)
 	}
+	// One busy credential isn't the server being full.
+	wantCap(t, caps, "")
 	if n := adm.calls.Load(); n != 1 {
 		t.Fatalf("Admit ran %d times, want 1", n)
 	}

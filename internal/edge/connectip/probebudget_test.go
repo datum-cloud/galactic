@@ -150,7 +150,7 @@ func TestProbeBudget(t *testing.T) {
 	})
 	stuck := startBlackholed(t, env, a, tokenAlice, vpcBlue)
 
-	limitedBefore := requests(transportH3, outcomeLimited)
+	limitedBefore, caps := requests(transportH3, outcomeLimited), atCaps()
 	cc := newClientConn(t, env.dialQUIC(t))
 	conn, rsp, err := cc.Dial(env.newRequest(t, authHeaders(tokenBob, vpcGreen)))
 	if err == nil {
@@ -169,6 +169,7 @@ func TestProbeBudget(t *testing.T) {
 	if got := requests(transportH3, outcomeLimited) - limitedBefore; got != 1 {
 		t.Fatalf("%s/%s requests = %v, want 1", transportH3, outcomeLimited, got)
 	}
+	wantCap(t, caps, capProbes)
 	select {
 	case opened := <-env.backend.opened:
 		t.Fatalf("the refused request opened backend session %+v", opened)
@@ -178,6 +179,23 @@ func TestProbeBudget(t *testing.T) {
 	stuck.refused(t)
 	open(t, cc, env.newRequest(t, authHeaders(tokenBob, vpcGreen)))
 	<-a.probing
+}
+
+// TestCredentialProbeLimit refuses a credential a probe beyond its own cap
+// while the server has slots left, which isn't the server being full.
+func TestCredentialProbeLimit(t *testing.T) {
+	env := startServer(t, func(c *Config) { c.Limits.MaxProbesPerCredential = 1 })
+	digest := sha256.Sum256([]byte(tokenAlice))
+	caps := atCaps()
+	done, err := env.server.acquireProbe(digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	if _, err := env.server.acquireProbe(digest); !errors.Is(err, ErrProbeLimited) {
+		t.Fatalf("a second probe for the credential: %v, want ErrProbeLimited", err)
+	}
+	wantCap(t, caps, "")
 }
 
 // TestProbeBackoff fails a credential's probe, then sends its next HTTP/3

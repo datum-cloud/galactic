@@ -83,6 +83,14 @@ const (
 	connReasonPerSource = "max_connections_per_source"
 )
 
+// The server's own caps, the reason label of capRefusals. A credential's own
+// caps are not among them, so one busy client counts under none.
+const (
+	capSessions   = "sessions"
+	capAdmissions = "admissions"
+	capProbes     = "probes"
+)
+
 // Tunnel end causes, the cause label of tunnelEnds. When several apply, the
 // first in this list wins.
 const (
@@ -131,6 +139,10 @@ var (
 		Name: "galactic_connectip_connections_rejected_total",
 		Help: "Connections closed for exceeding a connection cap, by transport and reason.",
 	}, []string{labelTransport, labels.Reason})
+	capRefusals = metrics.NewCounterVec(prometheus.CounterOpts{
+		Name: "galactic_connectip_cap_refusals_total",
+		Help: "Requests refused because the whole server is at a cap, by reason.",
+	}, []string{labels.Reason})
 	admissionsInProgress = metrics.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "galactic_connectip_admissions",
 		Help: "Requests waiting on Admission.Admit, by transport.",

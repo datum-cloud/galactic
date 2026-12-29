@@ -14,6 +14,7 @@ No label names a connector, principal, VPC, prefix, service, attachment or addre
 | `galactic_connectip_admission_duration_seconds` | histogram | `transport`              | Time spent waiting on the adapter's admission                                 |
 | `galactic_connectip_connections`                | gauge     | `transport`              | Open QUIC (`h3`) or TCP (`h2`) connections                                    |
 | `galactic_connectip_connections_rejected_total` | counter   | `transport`, `reason`    | Connections closed for exceeding a connection cap                             |
+| `galactic_connectip_cap_refusals_total`         | counter   | `reason`                 | Requests refused because the whole server is at a cap                         |
 | `galactic_connectip_admissions`                 | gauge     | `transport`              | Requests waiting on admission                                                 |
 | `galactic_connectip_tunnels`                    | gauge     | `transport`              | Accepted requests proxying packets                                            |
 | `galactic_connectip_tunnel_ends_total`          | counter   | `transport`, `cause`     | Accepted requests that ended, by cause                                        |
@@ -23,6 +24,7 @@ No label names a connector, principal, VPC, prefix, service, attachment or addre
 
 - `outcome`: `accepted`; `bad_request` (not a CONNECT-IP request for this server); `incompatible` (an unsupported `Galactic-Contract-Version`, 400); `unauthenticated` (401); `forbidden` (403); `limited` (a session, admission or path probe cap, or a workload session limit, 503); `unavailable` (server closing, or admission failed for another reason, 503); `release_pending` (the connector reconnected before the authority released its previous authorization, 503 with `Retry-After`); `token_in_use` (a live session holds the workload's token, or a key token was already used, 503 with `Retry-After`); `invalid_grant`; `expired` (the admission ended before the tunnel opened); `mtu` (the path cannot carry 1280 bytes, 503 with `error=galactic_path_mtu`); `mtu_backoff` (an HTTP/3 request refused without a probe because its credential's path failed one recently, also with `error=galactic_path_mtu`); `backend_unavailable` (the adapter would not open the packet path); `accept_failed`.
 - Connection `reason`: `max_connections` or `max_connections_per_source`.
+- Cap `reason`: `sessions`, `admissions` or `probes`. A refusal at one credential's own cap is not counted here, though its `outcome` is `limited` too.
 - `cause`, first match wins: `lease_ended` (expiry, revocation, replacement or the adapter stopping forwarding); `server_closed`; `path_mtu` (the path toward the client no longer carries 1280 bytes); `slow_client` (a write toward the client stayed blocked for 5 s); `backend_error` (the device failed a read or write); `setup_failed` (address assignment or route advertisement failed); `client_closed`.
 - `direction`: `to_vpc` or `to_client`.
 

@@ -69,12 +69,14 @@ const (
 var deliveryTimeout = 5 * time.Second
 
 // Default limits apply to each zero field of Limits. They are the initial
-// per-pod targets in docs/designs/masque/contract.md; MaxSessions covers 32
-// active connectors plus 32 replacements. DefaultMaxConnectionsPerSource
-// fits those 32 connectors behind one NAT address plus 8 more, so a quarter
-// of them can hold a second connection while moving from HTTP/2 back to
-// HTTP/3. At 40, four sources are still needed to fill the 128 connections,
-// as at 32; 43 would let three do it.
+// per-pod targets in docs/designs/masque/contract.md; MaxSessions covers
+// 32 active connectors plus 32 replacements, and the alerts
+// GalacticMasqueNearlyFull and GalacticMasqueUpdateWontFit are set for
+// that many. DefaultMaxConnectionsPerSource fits those 32 connectors
+// behind one NAT address plus 8 more, so a quarter of them can hold a
+// second connection while moving from HTTP/2 back to HTTP/3. At 40, four
+// sources are still needed to fill the 128 connections, as at 32; 43 would
+// let three do it.
 const (
 	DefaultMaxConnections             = 128
 	DefaultMaxConnectionsPerSource    = 40
@@ -507,12 +509,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, t transport) {
 	// queue work behind them. The global caps come first, so a flood of
 	// credentials spends no digest work.
 	if !tryAcquire(s.active) {
+		capRefusals.WithLabelValues(capSessions).Inc()
 		setRetryAfter(w.Header(), retrySoon)
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeLimited, "too many sessions", nil)
 		return
 	}
 	defer release(s.active)
 	if !tryAcquire(s.admitting) {
+		capRefusals.WithLabelValues(capAdmissions).Inc()
 		setRetryAfter(w.Header(), retrySoon)
 		s.reject(w, r, http.StatusServiceUnavailable, outcomeLimited, "too many admissions in progress", nil)
 		return
@@ -808,6 +812,7 @@ func (s *Server) acquireCredential(digest [sha256.Size]byte) bool {
 func (s *Server) acquireProbe(digest [sha256.Size]byte) (func(), error) {
 	limited := WithCause(ErrProbeLimited, "too many path probes in progress", retrySoon)
 	if !tryAcquire(s.probing) {
+		capRefusals.WithLabelValues(capProbes).Inc()
 		return nil, limited
 	}
 	s.countMu.Lock()

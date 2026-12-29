@@ -3459,6 +3459,235 @@ tests:
                 backend_error or setup_failed. galactic_masque_admissions_total by outcome names the stage that refused
                 them (authorizer_failed, attachment_failed, route_refused, route_failed or replace_failed).
 
+  # A pod whose admission slots stay full fires, though it carries few
+  # tunnels. One that refused a burst after a rollout does not, and neither
+  # does one that refuses only at one credential's own caps, which count as
+  # limited alone.
+  - interval: 30s
+    input_series:
+      - series: 'galactic_connectip_cap_refusals_total{job="masque-provider",namespace="masque-system",pod="masque-a",node="edge-a",reason="admissions"}'
+        values: "0+3x60"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "4x60"
+      - series: 'galactic_connectip_cap_refusals_total{job="masque-provider",namespace="masque-system",pod="masque-b",node="edge-b",reason="sessions"}'
+        values: "0 40 60 60x57"
+      - series: 'galactic_connectip_requests_total{job="masque-provider",namespace="masque-system",pod="masque-c",node="edge-c",transport="h3",outcome="limited"}'
+        values: "0+5x60"
+      - series: 'galactic_connectip_cap_refusals_total{job="masque-provider",namespace="masque-system",pod="masque-c",node="edge-c",reason="sessions"}'
+        values: "0x60"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: GalacticMasqueTurnsClientsAway
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: GalacticMasqueTurnsClientsAway
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              job: masque-provider
+              namespace: masque-system
+              pod: masque-a
+              node: edge-a
+            exp_annotations:
+              summary: "MASQUE provider masque-a turns clients away"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueturnsclientsaway"
+              description: >-
+                masque-a has refused requests in every 5-minute window for 15 minutes because the whole pod is
+                at a cap: its sessions, its admissions or its path probes. The reason label of
+                galactic_connectip_cap_refusals_total tells which.
+
+  # A pod at its own workload limit fires while a refused workload keeps
+  # asking. One that refused a burst does not, nor does a project at its own
+  # limit.
+  - interval: 30s
+    input_series:
+      - series: 'galactic_masque_workload_identity_sessions_refused_total{job="masque-provider",namespace="masque-system",pod="masque-a",node="edge-a",reason="full"}'
+        values: "0+1x60"
+      - series: 'galactic_masque_workload_identity_sessions_refused_total{job="masque-provider",namespace="masque-system",pod="masque-b",node="edge-b",reason="full"}'
+        values: "0 5 5x58"
+      - series: 'galactic_masque_workload_identity_sessions_refused_total{job="masque-provider",namespace="masque-system",pod="masque-c",node="edge-c",reason="tenant_full"}'
+        values: "0+1x60"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: GalacticMasqueWorkloadsFull
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: GalacticMasqueWorkloadsFull
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              job: masque-provider
+              namespace: masque-system
+              pod: masque-a
+              node: edge-a
+            exp_annotations:
+              summary: "MASQUE provider masque-a turns workloads away"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueworkloadsfull"
+              description: >-
+                masque-a has refused workloads with a valid token in every 5-minute window for 15 minutes
+                because it already admits as many as --max-workload-sessions allows, over all projects.
+
+  # A pod with 49 requests over both transports fires after 15 minutes. One
+  # with 48, and one that is full for 10 minutes during a rollout, do not.
+  - interval: 30s
+    input_series:
+      - series: 'galactic_connectip_tunnels{job="masque-provider",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "40x60"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",namespace="masque-system",pod="masque-a",node="edge-a",transport="h2"}'
+        values: "9x60"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",namespace="masque-system",pod="masque-b",node="edge-b",transport="h3"}'
+        values: "48x60"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",namespace="masque-system",pod="masque-c",node="edge-c",transport="h3"}'
+        values: "32x10 64x19 32x30"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: GalacticMasqueNearlyFull
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: GalacticMasqueNearlyFull
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              job: masque-provider
+              namespace: masque-system
+              pod: masque-a
+              node: edge-a
+            exp_annotations:
+              summary: "MASQUE provider masque-a has few places left"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasquenearlyfull"
+              description: >-
+                masque-a has carried more than 48 requests, now 49, for 15 minutes, of
+                the 64 it has places for. When it is full, a client that changes networks is refused until its old
+                connection ends, and so is every new one.
+
+  # Two pods with 49 requests together would have few places left without one
+  # of them (cell-a), also when one has carried nothing yet and so has no
+  # tunnel series (cell-b). Two with 48 would not (cell-c), nor three with 50
+  # when one has carried nothing (cell-d). Two with 40 stay quiet right through
+  # a rollout that fills one at a time (cell-e). A single pod has no others
+  # (cell-f). A pod without its Lease serves nobody, so it is no other
+  # (cell-g), and what it still carries does not count (cell-h).
+  - interval: 1m
+    input_series:
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-a",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "25x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-a",namespace="masque-system",pod="masque-a",node="edge-a"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-a",namespace="masque-system",pod="masque-b",node="edge-b",transport="h3"}'
+        values: "24x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-a",namespace="masque-system",pod="masque-b",node="edge-b"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-b",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "49x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-b",namespace="masque-system",pod="masque-a",node="edge-a"}'
+        values: "1x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-b",namespace="masque-system",pod="masque-b",node="edge-b"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-c",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "24x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-c",namespace="masque-system",pod="masque-a",node="edge-a"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-c",namespace="masque-system",pod="masque-b",node="edge-b",transport="h3"}'
+        values: "24x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-c",namespace="masque-system",pod="masque-b",node="edge-b"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-d",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "25x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-d",namespace="masque-system",pod="masque-a",node="edge-a"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-d",namespace="masque-system",pod="masque-b",node="edge-b",transport="h3"}'
+        values: "25x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-d",namespace="masque-system",pod="masque-b",node="edge-b"}'
+        values: "1x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-d",namespace="masque-system",pod="masque-c",node="edge-c"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-e",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "20x60 stale"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-e",namespace="masque-system",pod="masque-a",node="edge-a"}'
+        values: "1x60 stale"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-e",namespace="masque-system",pod="masque-b",node="edge-b",transport="h3"}'
+        values: "20x60 40x5 stale"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-e",namespace="masque-system",pod="masque-b",node="edge-b"}'
+        values: "1x66 stale"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-e",namespace="masque-system",pod="masque-c",node="edge-c",transport="h3"}'
+        values: "_x64 40x133"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-e",namespace="masque-system",pod="masque-c",node="edge-c"}'
+        values: "_x61 1x136"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-e",namespace="masque-system",pod="masque-d",node="edge-d"}'
+        values: "_x67 1x130"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-f",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "60x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-f",namespace="masque-system",pod="masque-a",node="edge-a"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-g",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "25x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-g",namespace="masque-system",pod="masque-a",node="edge-a"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-g",namespace="masque-system",pod="masque-b",node="edge-b",transport="h3"}'
+        values: "24x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-g",namespace="masque-system",pod="masque-b",node="edge-b"}'
+        values: "1x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-g",namespace="masque-system",pod="masque-c",node="edge-c"}'
+        values: "0x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-h",namespace="masque-system",pod="masque-a",node="edge-a",transport="h3"}'
+        values: "20x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-h",namespace="masque-system",pod="masque-a",node="edge-a"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-h",namespace="masque-system",pod="masque-b",node="edge-b",transport="h3"}'
+        values: "20x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-h",namespace="masque-system",pod="masque-b",node="edge-b"}'
+        values: "1x200"
+      - series: 'galactic_connectip_tunnels{job="masque-provider",cluster="cell-h",namespace="masque-system",pod="masque-c",node="edge-c",transport="h3"}'
+        values: "20x200"
+      - series: 'galactic_masque_lease_held{job="masque-provider",cluster="cell-h",namespace="masque-system",pod="masque-c",node="edge-c"}'
+        values: "0x200"
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: GalacticMasqueUpdateWontFit
+        exp_alerts: []
+      - eval_time: 3h
+        alertname: GalacticMasqueUpdateWontFit
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              cluster: cell-a
+            exp_annotations:
+              summary: "Without one MASQUE provider pod, the others would have few places left"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueupdatewontfit"
+              description: >-
+                The MASQUE provider pods carry 49 requests together. A rollout stops one pod at a time, and the
+                others would then have fewer than 16 of their 64 places free on average. Add a pod before the next one.
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              cluster: cell-b
+            exp_annotations:
+              summary: "Without one MASQUE provider pod, the others would have few places left"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueupdatewontfit"
+              description: >-
+                The MASQUE provider pods carry 49 requests together. A rollout stops one pod at a time, and the
+                others would then have fewer than 16 of their 64 places free on average. Add a pod before the next one.
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              cluster: cell-g
+            exp_annotations:
+              summary: "Without one MASQUE provider pod, the others would have few places left"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/edge/troubleshooting.md#galacticmasqueupdatewontfit"
+              description: >-
+                The MASQUE provider pods carry 49 requests together. A rollout stops one pod at a time, and the
+                others would then have fewer than 16 of their 64 places free on average. Add a pod before the next one.
+
   # A workload that keeps asking at its limit, or that comes back while its
   # earlier session holds its token, is not a provider failure, so masque-j
   # and masque-l do not fire, though masque-l sees little else. Nor do nine
