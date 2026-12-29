@@ -404,6 +404,63 @@ func TestTenantSrcRunnerRetriesAFailedPass(t *testing.T) {
 	}
 }
 
+type staticRecSource []tenantsrc.Attachment
+
+func (s staticRecSource) Attachments(context.Context) ([]tenantsrc.Attachment, error) {
+	return []tenantsrc.Attachment(s), nil
+}
+
+// A map recreated empty, or a row deleted, is reported by no event. The runner
+// must notice that a row its last pass wrote is gone and run a pass, instead of
+// leaving the attachment's advertisement marked enforced until the GC tick.
+func TestTenantSrcRunnerRestoresALostRowWithoutAnEvent(t *testing.T) {
+	setTenantSrcPacing(t, 10*time.Millisecond, 10*time.Millisecond, 40*time.Millisecond)
+	origProbe := tenantSrcProbeInterval
+	t.Cleanup(func() { tenantSrcProbeInterval = origProbe })
+	tenantSrcProbeInterval = 20 * time.Millisecond
+
+	filter, _ := tenantsrcmap.NewFake()
+	src := staticRecSource{{
+		VPC: tsVPC, VPCAttachment: "a1", HostIfindex: 10,
+		IPv6Blocks: []netip.Prefix{netip.MustParsePrefix(tsBlockA)},
+	}}
+	rec, err := tenantsrc.New(tenantsrc.Options{Table: filter, Source: src})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newTenantSrcRunner()
+	r.rec = rec
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go r.run(ctx)
+	r.kick()
+
+	hasRow := func() bool {
+		rows, err := filter.ListBlocks()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, ok := rows[10]
+		return ok
+	}
+	waitFor := func(what string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for !hasRow() {
+			if time.Now().After(deadline) {
+				t.Fatal(what)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	waitFor("the first pass never wrote the row")
+
+	if err := filter.DeleteBlock(10); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("the row was not restored after it was lost, so its advertisement stays marked enforced")
+}
+
 func TestTenantSrcRunnerNilKickIsSafe(t *testing.T) {
 	var r *tenantSrcRunner
 	r.kick()

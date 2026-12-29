@@ -42,6 +42,9 @@ var (
 	tenantSrcDebounce     = 250 * time.Millisecond
 	tenantSrcRetryInitial = time.Second
 	tenantSrcRetryMax     = 60 * time.Second
+	// tenantSrcProbeInterval is how often the runner checks that the rows its
+	// last pass wrote are still in the table.
+	tenantSrcProbeInterval = 15 * time.Second
 )
 
 // tenantSrcLinkSubscribe is the netlink link subscription the source-check
@@ -75,7 +78,7 @@ type tenantSrcRunner struct {
 
 	// Pacing, copied from the package variables when the runner is built so a
 	// running pass never reads a variable a test changes.
-	debounce, retryInitial, retryMax time.Duration
+	debounce, retryInitial, retryMax, probe time.Duration
 }
 
 func newTenantSrcRunner() *tenantSrcRunner {
@@ -84,6 +87,7 @@ func newTenantSrcRunner() *tenantSrcRunner {
 		debounce:     tenantSrcDebounce,
 		retryInitial: tenantSrcRetryInitial,
 		retryMax:     tenantSrcRetryMax,
+		probe:        tenantSrcProbeInterval,
 	}
 }
 
@@ -98,8 +102,34 @@ func (r *tenantSrcRunner) kick() {
 	}
 }
 
+// probeRows asks for a pass whenever a row the last pass wrote is gone from the
+// table. A map recreated empty is reported by no event, and until a pass
+// writes the rows again every advertisement still says its workload's source
+// address is checked, so the table is read on a timer.
+func (r *tenantSrcRunner) probeRows(ctx context.Context) {
+	ticker := time.NewTicker(r.probe)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		lost, err := r.rec.RowsLost()
+		if err != nil {
+			slog.Warn("Tenant source-block check cannot read its rows to look for lost ones", "err", err)
+			continue
+		}
+		if lost {
+			slog.Warn("Tenant source-block check rows were lost; running a pass to restore them")
+			r.kick()
+		}
+	}
+}
+
 // run reconciles after each kick until ctx ends.
 func (r *tenantSrcRunner) run(ctx context.Context) {
+	go r.probeRows(ctx)
 	backoff := r.retryInitial
 	var lastErr string
 	for {
@@ -145,8 +175,9 @@ func (r *tenantSrcRunner) run(ctx context.Context) {
 // A pass runs on every link change of a host-side attachment interface and
 // every BGPAdvertisement change, which is where an attachment's block comes
 // from, through one debounced runner. The eBPF GC tick also asks for a pass,
-// to restore rows a recreated map lost; no event reports that, so a map
-// recreated empty is refilled within ebpfGCSweepInterval.
+// to restore rows a recreated map lost. No event reports that either, so the
+// runner also reads the table every tenantSrcProbeInterval and runs a pass when
+// a row is gone.
 //
 // The check fails closed. With the mode audit or enforce, a missing
 // Kubernetes client, a BGPAdvertisement watch that cannot start, or a

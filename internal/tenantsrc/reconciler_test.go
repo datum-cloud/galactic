@@ -644,3 +644,33 @@ func TestRuleVPCStaysEnforcedWhenTheHolderAttachmentIsGone(t *testing.T) {
 		t.Errorf("rows = %+v after the rule went", got)
 	}
 }
+
+func TestRowsLostReportsARowTheLastPassWroteThatIsGone(t *testing.T) {
+	e := newEnv(t, tenantsrcmap.ModeEnforce, nil, att("v1", "a1", 10, blockA))
+	if lost, err := e.r.RowsLost(); err != nil || lost {
+		t.Fatalf("before the first pass RowsLost = %v, %v; nothing was written yet", lost, err)
+	}
+	e.reconcile(t)
+	if lost, err := e.r.RowsLost(); err != nil || lost {
+		t.Fatalf("after a pass RowsLost = %v, %v; the row is in place", lost, err)
+	}
+
+	if err := e.filter.DeleteBlock(10); err != nil {
+		t.Fatal(err)
+	}
+	if lost, err := e.r.RowsLost(); err != nil || !lost {
+		t.Fatalf("after the row was deleted RowsLost = %v, %v, want true", lost, err)
+	}
+
+	e.reconcile(t)
+	if lost, err := e.r.RowsLost(); err != nil || lost {
+		t.Fatalf("after the pass restored the row RowsLost = %v, %v", lost, err)
+	}
+
+	// An attachment that leaves has its row removed by the pass, which is not a loss.
+	e.src.set()
+	e.reconcile(t)
+	if lost, err := e.r.RowsLost(); err != nil || lost {
+		t.Fatalf("after a detach RowsLost = %v, %v; the pass removed the row on purpose", lost, err)
+	}
+}
