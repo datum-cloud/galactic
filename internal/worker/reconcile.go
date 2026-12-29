@@ -760,9 +760,14 @@ func (w *Worker) resolveShard(ctx context.Context, vpc string, own netip.Prefix,
 		if err != nil {
 			return module.Destination{}, fmt.Errorf("read the VPCAttachments of %s: %w", vpc, err)
 		}
+		blocks, err := w.d.Sources.ExitBlocks(ctx, vpc, es.Name)
+		if err != nil {
+			return module.Destination{}, fmt.Errorf("read the exit rules of %s: %w", es.Name, err)
+		}
 		for _, t := range tenants {
 			target.Tenants = append(target.Tenants, module.ShardTenant{UID: t.UID,
-				HostInterface: t.HostInterface, Addresses: slices.Clone(t.Addresses)})
+				HostInterface: t.HostInterface, Addresses: slices.Clone(t.Addresses),
+				Blocks: slices.Clone(blocks[t.UID])})
 		}
 	}
 	de.mode, de.resolved = mode, true

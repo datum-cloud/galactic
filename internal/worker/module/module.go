@@ -59,6 +59,9 @@ type Destination struct {
 	// They are empty when the attachment records none, such as for a guest
 	// that manages its own addressing.
 	Addresses []netip.Addr
+	// Blocks are the blocks of the destination's attachment that an applied
+	// exit rule covers, which a Local shard's pair delivers replies in.
+	Blocks []netip.Prefix
 	// HostInterface is the host-side link of the destination's attachment,
 	// from its trusted source, which a Local destination is delivered
 	// through. It is empty until CNI has attached it.
@@ -108,6 +111,10 @@ type ShardTenant struct {
 	HostInterface string
 	// Addresses are the attachment's addresses, which the pair returns to.
 	Addresses []netip.Addr
+	// Blocks are the private blocks of the attachment that an exit rule
+	// applied on the shard covers: the pair returns a reply to any address
+	// in one, not only to the attachment's declared addresses.
+	Blocks []netip.Prefix
 }
 
 // DestinationID is the identity of a destination within a claim.

@@ -207,6 +207,12 @@ func (p *pass) ensureTenant(t *tenantWant) error {
 				return err
 			}
 		}
+		for _, b := range t.blocks {
+			if err := putRow(p.objs.Maps.GuestBlock, guestPrefixKey(p.table, b),
+				localprog.LocalLtGuestValue{LinkIfindex: idx}, p.dry, "guest block row "+b.String()); err != nil {
+				return err
+			}
+		}
 	}
 	return p.k.ensureFilter(l, filterLinkRx, p.dry)
 }
@@ -292,6 +298,9 @@ func (p *pass) removeStale() error {
 		return err
 	}
 	if err := p.removeGuestPrefixes(); err != nil {
+		return err
+	}
+	if err := p.removeGuestBlocks(); err != nil {
 		return err
 	}
 	return p.removePassThrough()
@@ -462,6 +471,44 @@ func (p *pass) removeGuestPrefixes() error {
 	for _, key := range stale {
 		if err := fix(p.dry, true, func() error {
 			return ignoreMissing(p.objs.Maps.GuestPrefix.Delete(key))
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// removeGuestBlocks deletes the VPC's guest block rows no tenant the model
+// wants is covered by, which is how a rule that stops being applied stops
+// delivering, and every guest block row whose link is gone.
+func (p *pass) removeGuestBlocks() error {
+	want := map[localprog.LocalLtGuestPrefixKey]bool{}
+	for _, t := range p.m.tenants {
+		if t.pair == "" {
+			continue
+		}
+		for _, b := range t.blocks {
+			want[guestPrefixKey(p.table, b)] = true
+		}
+	}
+	var (
+		key   localprog.LocalLtGuestPrefixKey
+		val   localprog.LocalLtGuestValue
+		stale []localprog.LocalLtGuestPrefixKey
+	)
+	it := p.objs.Maps.GuestBlock.Iterate()
+	for it.Next(&key, &val) {
+		mine := p.table != 0 && key.TableId == p.table && !want[key]
+		if mine || p.h.byIdx[int(val.LinkIfindex)] == nil {
+			stale = append(stale, key)
+		}
+	}
+	if err := it.Err(); err != nil {
+		return fmt.Errorf("local: read guest block rows: %w", err)
+	}
+	for _, key := range stale {
+		if err := fix(p.dry, true, func() error {
+			return ignoreMissing(p.objs.Maps.GuestBlock.Delete(key))
 		}); err != nil {
 			return err
 		}
