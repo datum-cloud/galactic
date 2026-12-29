@@ -189,7 +189,7 @@ func resolve(
 	}
 
 	r.resolved = true
-	r.peer = peerRef{router: adv.Spec.RouterRef.Name, vpc: st.VPC, self: adv.Name, vrf: *adv.Spec.VRFID}
+	r.peer = peerRef{router: adv.Spec.RouterRef.Name, vpc: st.VPC, node: st.Node, self: adv.Name, vrf: *adv.Spec.VRFID}
 	r.wl = workload{VPC: st.VPC, Blocks: blocks, EncapSrc: encap, Argument: uint16(*adv.Spec.VRFID)}
 	r.status = &bgpv1alpha1.EgressExitRuleResolved{VPC: st.VPC, Block: blocks[0].String()}
 	r.conds = append(r.conds,
@@ -250,8 +250,8 @@ type peerLister func(ctx context.Context, router string, vrf int32) ([]bgpv1alph
 // peerRef names the attachments to check: the VPC's VRF on the workload's
 // node, and the workload's own advertisement, which is not its own peer.
 type peerRef struct {
-	router, vpc, self string
-	vrf               int32
+	router, vpc, node, self string
+	vrf                     int32
 }
 
 // uncheckedPeers names the other attachments of the VPC on the node whose
@@ -264,7 +264,10 @@ type peerRef struct {
 // guest has one like any other, so the advertisements of the VRF are the peers.
 // An attachment with none, as one still pending or placed on another node, is
 // not on this node and does not affect the rule; it is judged the pass after
-// its advertisement appears.
+// its advertisement appears. The legacy ingress sidecar's advertisement is not
+// an attachment: no link backs it, galactic-cni never marks it, and the sidecar
+// is not a tenant workload that can send from the rule's exit block, so it is
+// not a peer.
 //
 // A peer whose advertisement carries no source-check mark at all is new: galactic-cni
 // writes the advertisement before it examines the attachment, and a scale-up or
@@ -279,10 +282,14 @@ func uncheckedPeers(ctx context.Context, pc *peerChecker, ref peerRef) (peerVerd
 		return v, err
 	}
 	prefix := crdnames.VPCSegment(ref.vpc) + "-"
+	legacyIngress := crdnames.BGPAdvertisementName(ref.vpc, crdnames.LegacyIngressAttachment, ref.node)
 	var bad, fresh []string
 	for i := range list {
 		a := &list[i]
-		if a.Name == ref.self || !strings.HasPrefix(a.Name, prefix) || a.Labels[crdnames.LabelEdgeRoute] != "" {
+		if a.Name == ref.self || a.Name == legacyIngress {
+			continue
+		}
+		if !strings.HasPrefix(a.Name, prefix) || a.Labels[crdnames.LabelEdgeRoute] != "" {
 			continue
 		}
 		if isEnforced(a) {

@@ -220,6 +220,11 @@ func NetNSKey(containerID string) string {
 	return fmt.Sprintf("%s.%s", AnnotationNetNS, truncate(containerID))
 }
 
+// LegacyIngressAttachment is the attachment segment of the BGPAdvertisement the
+// legacy ingress sidecar publishes for a VPC on a node. No attachment link backs
+// it, so galactic-cni never marks it for the source check.
+const LegacyIngressAttachment = "ingress"
+
 // HasCNIContainer reports whether the advertisement carries a CNI container's
 // network namespace annotation. CNI can inherit Worker labels when it uses
 // the same tenant advertisement name, so the container annotation takes precedence.

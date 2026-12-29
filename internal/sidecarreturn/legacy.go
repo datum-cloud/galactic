@@ -34,7 +34,7 @@ const (
 	// RouteMetric leaves the Worker IPv6 route (1024) preferred.
 	RouteMetric = 2048
 
-	Attachment  = "ingress"
+	Attachment  = crdnames.LegacyIngressAttachment
 	HostIfindex = "galactic.datum.net/ingress-host-ifindex"
 	HostMAC     = "galactic.datum.net/ingress-host-mac"
 )

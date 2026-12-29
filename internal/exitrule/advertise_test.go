@@ -886,6 +886,39 @@ func TestADrainingShardStaysPreferredUntilItsPublishedDeadline(t *testing.T) {
 	wantCall(t, third.sink.last(t), nil, allPrefixes)
 }
 
+// A draining shard past its hold is withdrawn from every ranking, so a reply
+// to a dedicated address reaches another shard. It then holds no entry for the
+// rule and claims no address, instead of dropping what it has no session for.
+func TestADrainingShardPastItsHoldClaimsNoAddress(t *testing.T) {
+	start := t0.Add(time.Hour - time.Minute) // the drain started a minute ago
+	e := newAdEnv(t, 0, "a", allPrefixRule())
+	drainFrom(e, e.self, start)
+	wantCall(t, e.settle(), allPrefixes, nil)
+	if len(e.table.live()) == 0 {
+		t.Fatal("inside its hold the draining shard holds no entry; it must keep claiming its replies")
+	}
+
+	e.clock.Add(adPlaced - time.Minute - time.Second)
+	e.sync()
+	if len(e.table.live()) == 0 {
+		t.Fatal("one second before the hold ends the shard dropped its entries")
+	}
+
+	e.clock.Add(2 * time.Second)
+	e.sync()
+	wantCall(t, e.sink.last(t), nil, nil)
+	if got := e.table.live(); len(got) != 0 {
+		t.Errorf("a shard past its drain hold still claims %v", got)
+	}
+	if got := e.table.draining(); len(got) != 0 {
+		t.Errorf("a shard past its drain hold still drains %v", got)
+	}
+	entry, ok := e.shardEntry("r1")
+	if ok && entry.Applied {
+		t.Errorf("the retired shard reports the rule applied: %+v", entry)
+	}
+}
+
 // A suspended prefix is withdrawn in the pass that suspends it.
 func TestASuspendedPrefixIsWithdrawnAtOnce(t *testing.T) {
 	e := newAdEnv(t, 0, "a", allPrefixRule())

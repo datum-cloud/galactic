@@ -1344,6 +1344,77 @@ func (t *ExitTables) Counts(id uint32) (ExitCounts, error) {
 	return c, nil
 }
 
+// ExitRuleStat is the session accounting of one installed rule.
+type ExitRuleStat struct {
+	// ID is the rule's identifier, below natprog.ExitMaxRules.
+	ID uint32
+
+	// Budget is the most sessions the rule may hold open.
+	Budget uint32
+
+	// Sessions is the number of dedicated sessions the rule has open,
+	// Refused the number its budget has refused, and RefusedFull the number the
+	// full session table has refused.
+	Sessions    uint32
+	Refused     uint64
+	RefusedFull uint64
+}
+
+// RuleStats reports the session accounting of every installed rule, in
+// identifier order. A slot that holds no rule, because it was never written or
+// Remove cleared it, is left out, so a removed rule has no entry. A slot that
+// is reused starts from zero counts. A rule whose counts cannot be read is left
+// out and named in the returned error, which does not hide the other rules. It
+// reads the rule, session and refusal maps only; it does not take the table's
+// lock.
+func (t *ExitTables) RuleStats() ([]ExitRuleStat, error) {
+	var out []ExitRuleStat
+	it := t.Rules.Iterate()
+	var id uint32
+	var rule natprog.NatExitRule
+	for it.Next(&id, &rule) {
+		if rule.Budget == 0 && rule.Flags == 0 {
+			continue
+		}
+		out = append(out, ExitRuleStat{ID: id, Budget: rule.Budget})
+	}
+	if err := it.Err(); err != nil {
+		return nil, fmt.Errorf("natmap: nat_exit_rule: iterate: %w", err)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	var errs []error
+	kept := out[:0]
+	for _, s := range out {
+		if err := t.readRuleCounts(&s); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		kept = append(kept, s)
+	}
+	return kept, errors.Join(errs...)
+}
+
+// readRuleCounts fills the session and refusal counts of s.
+func (t *ExitTables) readRuleCounts(s *ExitRuleStat) error {
+	if t.Sessions != nil {
+		if err := t.Sessions.Lookup(s.ID, &s.Sessions); err != nil {
+			return fmt.Errorf("natmap: nat_exit_sessions: lookup %d: %w", s.ID, err)
+		}
+	}
+	var err error
+	if t.Refused != nil {
+		if s.Refused, err = sumPerCPU(t.Refused, s.ID); err != nil {
+			return fmt.Errorf("natmap: nat_exit_refused: lookup %d: %w", s.ID, err)
+		}
+	}
+	if t.RefusedFull != nil {
+		if s.RefusedFull, err = sumPerCPU(t.RefusedFull, s.ID); err != nil {
+			return fmt.Errorf("natmap: nat_exit_refused_full: lookup %d: %w", s.ID, err)
+		}
+	}
+	return nil
+}
+
 // sumPerCPU reads a per-CPU counter and adds its CPUs.
 func sumPerCPU(table Table, id uint32) (uint64, error) {
 	var perCPU []uint64
@@ -1526,4 +1597,21 @@ func coveredByKept(p netip.Prefix, entries map[netip.Prefix]uint32) bool {
 		}
 	}
 	return false
+}
+
+// ExitStatTotals reads every nat_exit_stats counter and returns its count
+// summed across CPUs, indexed by the natprog.ExitStat* constants. Slots past
+// natprog.ExitStatCount are not read.
+func ExitStatTotals(reader CounterReader) ([natprog.ExitStatCount]uint64, error) {
+	var totals [natprog.ExitStatCount]uint64
+	for stat := range natprog.ExitStatCount {
+		var perCPU []uint64
+		if err := reader.Lookup(stat, &perCPU); err != nil {
+			return totals, fmt.Errorf("natmap: nat_exit_stats: lookup[%d]: %w", stat, err)
+		}
+		for _, v := range perCPU {
+			totals[stat] += v
+		}
+	}
+	return totals, nil
 }

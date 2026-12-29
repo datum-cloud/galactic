@@ -6,6 +6,7 @@ package exitrule
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
@@ -86,5 +87,49 @@ func TestSiblingWithAnExplicitMarkDropsTheRuleAtOnce(t *testing.T) {
 				t.Errorf("entry = %+v live = %v", ent, e.table.live())
 			}
 		})
+	}
+}
+
+// legacyIngressAdvertisement is the advertisement the legacy ingress sidecar
+// publishes for the VPC on the node. No attachment link backs it, so
+// galactic-cni never marks it.
+func legacyIngressAdvertisement() *bgpv1alpha1.BGPAdvertisement {
+	adv := siblingAdvertisement("")
+	adv.Name = crdnames.BGPAdvertisementName(testVPCID, crdnames.LegacyIngressAttachment, testNode)
+	return adv
+}
+
+// The legacy ingress advertisement is not a tenant workload that can send from
+// the rule's exit block, so it never refuses the rule, inside the grace or past it.
+func TestLegacyIngressAdvertisementDoesNotRefuseTheRule(t *testing.T) {
+	e := appliedRule(t)
+	e.create(legacyIngressAdvertisement())
+	e.sync()
+	e.clock.Add(peerGrace + 1)
+	e.sync()
+	ent, _ := e.shardEntry("r1")
+	if !ent.Applied || ent.Reason != ReasonApplied || !e.table.live()[testPrefix] {
+		t.Fatalf("with the legacy ingress advertisement: entry = %+v live = %v", ent, e.table.live())
+	}
+	if len(e.ctl.unmarked) != 0 {
+		t.Errorf("unmarked = %v, want the legacy advertisement not tracked", e.ctl.unmarked)
+	}
+}
+
+// An unmarked advertisement of a real attachment is still refused past the
+// grace, even when the legacy ingress advertisement is present.
+func TestUnmarkedAttachmentIsStillRefusedBesideTheLegacyIngressAdvertisement(t *testing.T) {
+	e := appliedRule(t)
+	e.create(legacyIngressAdvertisement())
+	e.create(siblingAdvertisement(""))
+	e.sync()
+	e.clock.Add(peerGrace + 1)
+	e.sync()
+	ent, _ := e.shardEntry("r1")
+	if ent.Applied || ent.Reason != ReasonSourceCheck || len(e.table.live()) != 0 {
+		t.Fatalf("past the grace: entry = %+v live = %v", ent, e.table.live())
+	}
+	if !strings.Contains(ent.Message, "1 other attachments") || strings.Contains(ent.Message, "ingress") {
+		t.Errorf("message = %q, want only the real attachment counted", ent.Message)
 	}
 }

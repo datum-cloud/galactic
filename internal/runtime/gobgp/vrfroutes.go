@@ -167,7 +167,7 @@ func newVRFRoutes(report func(int)) *vrfRoutes {
 func (v *vrfRoutes) install(key vrfRouteKey, origin string, gw net.IP) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	v.installLocked(key, v.origins.add(key, origin, gw))
+	v.installLocked(key, v.origins.add(key, origin, gw, defaultRank))
 }
 
 // withdraw drops origin's path for key. While another originator still
