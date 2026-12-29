@@ -372,15 +372,29 @@ func (f *hostFixture) probeSockets(step string) {
 			}
 			return append([]byte(nil), buf[:n]...), nil
 		}
-		if err := awaitDatagram(send, recv, vpc, msg, probeResend, probeDeadline); err != nil {
+		sends, err := awaitDatagram(send, recv, vpc, msg, probeResend, probeDeadline)
+		if err != nil {
 			f.t.Fatalf("%s: VPC %s: %v\n%s", step, vpc, err, f.dumpVPC(vpc))
+		}
+		if sends > 1 {
+			// The first send was lost or late. Keep it in the test log, so a
+			// drop that a resend hid can still be found and fixed.
+			f.t.Logf("%s: VPC %s: datagram needed %d sends", step, vpc, sends)
 		}
 		for other, fd := range f.socks {
 			if other == vpc {
 				continue
 			}
-			if n, _, err := unix.Recvfrom(fd, buf, unix.MSG_DONTWAIT); err == nil {
-				f.t.Fatalf("%s: VPC %s's datagram %q reached VPC %s's socket", step, vpc, buf[:n], other)
+			// A repeat of a datagram this socket's own VPC was sent is not a
+			// stray: a resend can leave one queued.
+			for {
+				n, _, err := unix.Recvfrom(fd, buf, unix.MSG_DONTWAIT)
+				if err != nil {
+					break
+				}
+				if !strings.HasSuffix(string(buf[:n]), "/"+other) {
+					f.t.Fatalf("%s: VPC %s's datagram %q reached VPC %s's socket", step, vpc, buf[:n], other)
+				}
 			}
 		}
 	}
@@ -402,17 +416,20 @@ var errNoDatagram = errors.New("no datagram")
 // while a reconcile of the VPC is still settling its routes, and one lost send
 // must not fail the step. It accepts msg, and skips a repeat of an earlier
 // step's message for the same vpc, which a late first send can leave behind.
-// A message that names another VPC is an error, as is a deadline that passes
-// with nothing received, which reports how many times msg was sent.
+// The check is by the vpc suffix, so a late datagram of any other step for the
+// same vpc is skipped too. A message that names another VPC is an error, as is
+// a deadline that passes with nothing received, which reports how many times
+// msg was sent. It returns the number of sends, so a caller can log a datagram
+// that needed more than one.
 func awaitDatagram(send func() error, recv func() ([]byte, error), vpc string, msg []byte,
-	resend, deadline time.Duration) error {
+	resend, deadline time.Duration) (int, error) {
 	start := time.Now()
 	sends := 0
 	var lastSend time.Time
 	for {
 		if sends == 0 || time.Since(lastSend) >= resend {
 			if err := send(); err != nil {
-				return fmt.Errorf("send %d: %w", sends+1, err)
+				return sends, fmt.Errorf("send %d: %w", sends+1, err)
 			}
 			sends++
 			lastSend = time.Now()
@@ -420,16 +437,17 @@ func awaitDatagram(send func() error, recv func() ([]byte, error), vpc string, m
 		got, err := recv()
 		switch {
 		case err == nil && string(got) == string(msg):
-			return nil
+			return sends, nil
 		case err == nil && strings.HasSuffix(string(got), "/"+vpc):
 			continue // an earlier step's datagram, sent again
 		case err == nil:
-			return fmt.Errorf("socket received %q, want %q", got, msg)
+			return sends, fmt.Errorf("socket received %q, want %q", got, msg)
 		case !errors.Is(err, errNoDatagram):
-			return fmt.Errorf("live socket receive: %w", err)
+			return sends, fmt.Errorf("live socket receive: %w", err)
 		}
 		if time.Since(start) >= deadline {
-			return fmt.Errorf("live socket received nothing after %d sends over %s", sends, time.Since(start).Round(time.Millisecond))
+			return sends, fmt.Errorf("live socket received nothing after %d sends over %s",
+				sends, time.Since(start).Round(time.Millisecond))
 		}
 		time.Sleep(5 * time.Millisecond)
 	}

@@ -54,12 +54,12 @@ func TestAwaitDatagramSendsAgainAfterALostSend(t *testing.T) {
 			r.deliver("step/vpcA")
 		}
 	}
-	err := awaitDatagram(r.send, r.recv, "vpcA", []byte("step/vpcA"), time.Millisecond, time.Second)
+	sends, err := awaitDatagram(r.send, r.recv, "vpcA", []byte("step/vpcA"), time.Millisecond, time.Second)
 	if err != nil {
 		t.Fatalf("awaitDatagram = %v, want the third send to arrive", err)
 	}
-	if r.sends != 3 {
-		t.Errorf("sent %d times, want 3", r.sends)
+	if r.sends != 3 || sends != 3 {
+		t.Errorf("sent %d times and reported %d, want 3 and 3", r.sends, sends)
 	}
 }
 
@@ -67,7 +67,7 @@ func TestAwaitDatagramSkipsAnEarlierStepsRepeat(t *testing.T) {
 	r := &probeReplay{}
 	r.deliver("earlier/vpcA")
 	r.deliver("step/vpcA")
-	if err := awaitDatagram(r.send, r.recv, "vpcA", []byte("step/vpcA"), time.Second, time.Second); err != nil {
+	if _, err := awaitDatagram(r.send, r.recv, "vpcA", []byte("step/vpcA"), time.Second, time.Second); err != nil {
 		t.Fatalf("awaitDatagram = %v, want the repeat skipped and the step's message accepted", err)
 	}
 }
@@ -75,7 +75,7 @@ func TestAwaitDatagramSkipsAnEarlierStepsRepeat(t *testing.T) {
 func TestAwaitDatagramRefusesAnotherVPCsDatagram(t *testing.T) {
 	r := &probeReplay{}
 	r.deliver("step/vpcB")
-	err := awaitDatagram(r.send, r.recv, "vpcA", []byte("step/vpcA"), time.Second, time.Second)
+	_, err := awaitDatagram(r.send, r.recv, "vpcA", []byte("step/vpcA"), time.Second, time.Second)
 	if err == nil || !strings.Contains(err.Error(), `"step/vpcB"`) {
 		t.Fatalf("awaitDatagram = %v, want an error naming the other VPC's datagram", err)
 	}
@@ -83,7 +83,7 @@ func TestAwaitDatagramRefusesAnotherVPCsDatagram(t *testing.T) {
 
 func TestAwaitDatagramReportsTheSendsWhenNothingArrives(t *testing.T) {
 	r := &probeReplay{}
-	err := awaitDatagram(r.send, r.recv, "vpcA", []byte("step/vpcA"), 5*time.Millisecond, 60*time.Millisecond)
+	_, err := awaitDatagram(r.send, r.recv, "vpcA", []byte("step/vpcA"), 5*time.Millisecond, 60*time.Millisecond)
 	if err == nil || !strings.Contains(err.Error(), "received nothing after") {
 		t.Fatalf("awaitDatagram = %v, want a timeout", err)
 	}
@@ -99,8 +99,17 @@ func TestAwaitDatagramStopsOnAReceiveError(t *testing.T) {
 		data []byte
 		err  error
 	}{err: boom})
-	err := awaitDatagram(r.send, r.recv, "vpcA", []byte("step/vpcA"), time.Second, time.Second)
+	_, err := awaitDatagram(r.send, r.recv, "vpcA", []byte("step/vpcA"), time.Second, time.Second)
 	if !errors.Is(err, boom) {
 		t.Fatalf("awaitDatagram = %v, want the receive error", err)
+	}
+}
+
+func TestAwaitDatagramReportsASendError(t *testing.T) {
+	boom := errors.New("boom")
+	sends, err := awaitDatagram(func() error { return boom }, func() ([]byte, error) { return nil, errNoDatagram },
+		"vpcA", []byte("step/vpcA"), time.Second, time.Second)
+	if !errors.Is(err, boom) || sends != 0 {
+		t.Fatalf("awaitDatagram = %d, %v; want 0 sends and the send error", sends, err)
 	}
 }
