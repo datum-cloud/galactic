@@ -215,3 +215,17 @@ func TestDesireCarriesExitBlocks(t *testing.T) {
 		t.Errorf("tenant without a rule has blocks %v", got)
 	}
 }
+
+// TestBlockRowsNeedADeclaredAddress: a block is delivered through the
+// tenant's lowest declared address, so a tenant that declares none has no
+// block rows.
+func TestBlockRowsNeedADeclaredAddress(t *testing.T) {
+	b := netip.MustParsePrefix("2001:db8:0:1::/96")
+	if got := (&tenantWant{blocks: []netip.Prefix{b}}).blockRows(); len(got) != 0 {
+		t.Errorf("tenant without a declared address has block rows %v", got)
+	}
+	want := &tenantWant{guests: []netip.Addr{netip.MustParseAddr("2001:db8:0:1::5")}, blocks: []netip.Prefix{b}}
+	if got := want.blockRows(); !reflect.DeepEqual(got, want.blocks) {
+		t.Errorf("block rows = %v, want %v", got, want.blocks)
+	}
+}
