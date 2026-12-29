@@ -29,6 +29,7 @@ var (
 // distinguisher, its own next hop, and its SID in the Prefix-SID attribute.
 func remoteEVPNPath(
 	t *testing.T, origin string, prefix netip.Prefix, sid netip.Addr, rts []string, withdraw bool,
+	extra ...bgp.PathAttributeInterface,
 ) *apiutil.Path {
 	t.Helper()
 	rd, err := bgp.ParseRouteDistinguisher(deriveRD(origin, nil))
@@ -55,6 +56,7 @@ func remoteEVPNPath(
 	if len(rts) > 0 {
 		attrs = append(attrs, extCommAttr(t, rts...))
 	}
+	attrs = append(attrs, extra...)
 	return &apiutil.Path{
 		Family:     bgp.RF_EVPN,
 		Nlri:       nlri,
@@ -128,6 +130,54 @@ func TestProcessEVPNPath_PlainRouteSurvivesOneOriginatorWithdrawing(t *testing.T
 	p.sync()
 	if nh, ok := k.nextHop(shardSIDPrefix); ok {
 		t.Errorf("route via %q kept after its last originator withdrew", nh)
+	}
+}
+
+// TestProcessEVPNPath_PlainRoutePrefersBetterRankedOriginator is the
+// regression test for #2025: two shards advertise one exit prefix, the active
+// one with the higher local preference and the lower MED, and the standby's
+// advertisement arriving last must not take the next hop.
+func TestProcessEVPNPath_PlainRoutePrefersBetterRankedOriginator(t *testing.T) {
+	active := []bgp.PathAttributeInterface{
+		bgp.NewPathAttributeLocalPref(200), bgp.NewPathAttributeMultiExitDisc(0),
+	}
+	standby := []bgp.PathAttributeInterface{
+		bgp.NewPathAttributeLocalPref(100), bgp.NewPathAttributeMultiExitDisc(100),
+	}
+	tests := []struct {
+		name  string
+		order []string // origins, in arrival order
+	}{
+		{name: "standby arrives last", order: []string{originA, originB}},
+		{name: "active arrives last", order: []string{originB, originA}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			k := newFakePlainKernel(t)
+			p, _ := newTestPlainRoutes(time.Now())
+			k.setResolve(addrToNetIP(sidA).String(), "via-active")
+			k.setResolve(addrToNetIP(sidB).String(), "via-standby")
+			r := &GoBGPRuntime{plain: p}
+
+			for _, origin := range tt.order {
+				if origin == originA {
+					r.processEVPNPath(remoteEVPNPath(t, originA, shardSIDPrefix, sidA, nil, false, active...), "test")
+				} else {
+					r.processEVPNPath(remoteEVPNPath(t, originB, shardSIDPrefix, sidB, nil, false, standby...), "test")
+				}
+			}
+			p.sync()
+			if nh, ok := k.nextHop(shardSIDPrefix); !ok || nh != "via-active" {
+				t.Fatalf("next hop = %q (present %v), want the better-ranked originator's via-active", nh, ok)
+			}
+
+			// Withdrawing the active shard moves the route to the standby.
+			r.processEVPNPath(remoteEVPNPath(t, originA, shardSIDPrefix, sidA, nil, true, active...), "test")
+			p.sync()
+			if nh, ok := k.nextHop(shardSIDPrefix); !ok || nh != "via-standby" {
+				t.Errorf("next hop after the active shard withdrew = %q (present %v), want via-standby", nh, ok)
+			}
+		})
 	}
 }
 
@@ -259,9 +309,9 @@ func TestRouteOrigins_GatewaysNewestFirstWithoutRepeats(t *testing.T) {
 	o := newRouteOrigins[string]()
 	a, b := addrToNetIP(sidA), addrToNetIP(sidB)
 
-	o.add("k", "rd-a", a)
-	o.add("k", "rd-b", b)
-	if got := o.add("k", "rd-c", a); !sameGateways(got, []net.IP{a, b}) {
+	o.add("k", "rd-a", a, defaultRank)
+	o.add("k", "rd-b", b, defaultRank)
+	if got := o.add("k", "rd-c", a, defaultRank); !sameGateways(got, []net.IP{a, b}) {
 		t.Errorf("gateways = %v, want [%s %s]", got, a, b)
 	}
 	gws, changed, remaining := o.remove("k", "rd-a")
@@ -276,5 +326,56 @@ func TestRouteOrigins_GatewaysNewestFirstWithoutRepeats(t *testing.T) {
 	}
 	if _, _, remaining = o.remove("k", "rd-b"); remaining {
 		t.Errorf("remove(rd-b) reports another originator remaining")
+	}
+}
+
+func TestRouteOrigins_GatewaysBestRankedFirst(t *testing.T) {
+	a, b, c := addrToNetIP(sidA), addrToNetIP(sidB), addrToNetIP(netip.MustParseAddr("fc00:0:c:42::"))
+	active := routeRank{localPref: 200, med: 0}
+	standby := routeRank{localPref: 100, med: 100}
+	laterStandby := routeRank{localPref: 100, med: 200}
+
+	for name, order := range map[string][]string{"active first": {"rd-a", "rd-b", "rd-c"}, "active last": {"rd-c", "rd-b", "rd-a"}} {
+		t.Run(name, func(t *testing.T) {
+			ranks := map[string]routeRank{"rd-a": active, "rd-b": standby, "rd-c": laterStandby}
+			gws := map[string]net.IP{"rd-a": a, "rd-b": b, "rd-c": c}
+			o := newRouteOrigins[string]()
+			var got []net.IP
+			for _, origin := range order {
+				got = o.add("k", origin, gws[origin], ranks[origin])
+			}
+			if want := []net.IP{a, b, c}; !sameGateways(got, want) {
+				t.Errorf("gateways = %v, want %v", got, want)
+			}
+		})
+	}
+
+	// Equal ranks keep the most recently advertised first.
+	o := newRouteOrigins[string]()
+	o.add("k", "rd-a", a, active)
+	if got := o.add("k", "rd-b", b, active); !sameGateways(got, []net.IP{b, a}) {
+		t.Errorf("equal ranks: gateways = %v, want newest first [%s %s]", got, b, a)
+	}
+}
+
+func TestPathRank(t *testing.T) {
+	tests := []struct {
+		name  string
+		attrs []bgp.PathAttributeInterface
+		want  routeRank
+	}{
+		{name: "neither attribute", want: defaultRank},
+		{name: "both", attrs: []bgp.PathAttributeInterface{
+			bgp.NewPathAttributeLocalPref(50), bgp.NewPathAttributeMultiExitDisc(300),
+		}, want: routeRank{localPref: 50, med: 300}},
+		{name: "MED only", attrs: []bgp.PathAttributeInterface{bgp.NewPathAttributeMultiExitDisc(7)},
+			want: routeRank{localPref: 100, med: 7}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := pathRank(tt.attrs); got != tt.want {
+				t.Errorf("pathRank = %+v, want %+v", got, tt.want)
+			}
+		})
 	}
 }

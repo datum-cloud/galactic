@@ -176,7 +176,7 @@ func (r *GoBGPRuntime) processEVPNPath(path *apiutil.Path, logPrefix string) {
 	slog.Info(logPrefix+": installing route", "prefix", prefix, "gw", gw, "table", tableID, "plain", install.plain)
 	if install.plain {
 		// The reconciler installs it, and keeps its next hop current.
-		r.plain.set(routePrefix, origin, gw)
+		r.plain.set(routePrefix, origin, gw, pathRank(path.Attrs))
 		return
 	}
 	// Retried by r.vrf until it installs or is withdrawn, since BGP will not
