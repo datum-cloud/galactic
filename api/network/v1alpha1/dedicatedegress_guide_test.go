@@ -63,13 +63,14 @@ func guideManifests(t *testing.T) []string {
 }
 
 // guideClient starts an API server that serves the generated EgressExitRule
-// and EgressShard CRDs.
+// and EgressShard CRDs, and the BGPStaticRoute and BGPAdvertisement CRDs the
+// guide uses to reach exit prefixes from the border.
 func guideClient(t *testing.T) client.Client {
 	t.Helper()
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Skip("set KUBEBUILDER_ASSETS for isolated API admission tests")
 	}
-	names := []string{"egressexitrules", "egressshards"}
+	names := []string{"egressexitrules", "egressshards", "bgpstaticroutes", "bgpadvertisements"}
 	crds := make([]*apiextensionsv1.CustomResourceDefinition, 0, len(names))
 	for _, name := range names {
 		data, err := os.ReadFile(filepath.Join("..", "..", "..", "config", "crd", "galactic.datumapis.com_"+name+".yaml"))
@@ -112,7 +113,7 @@ func TestDedicatedEgressGuideManifestsPassAPIValidation(t *testing.T) {
 	}
 	c := guideClient(t)
 	ctx := context.Background()
-	kinds := map[string]bool{"EgressExitRule": true, "EgressShard": true}
+	kinds := map[string]bool{"EgressExitRule": true, "EgressShard": true, "BGPStaticRoute": true, "BGPAdvertisement": true}
 	for i, block := range blocks {
 		obj := &unstructured.Unstructured{}
 		if err := yaml.UnmarshalStrict([]byte(block), &obj.Object); err != nil {
