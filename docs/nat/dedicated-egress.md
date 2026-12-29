@@ -558,6 +558,13 @@ off `ebgpRequiresPolicy`. A revision that does not compile reports
 `Accepted: False` and originates nothing. See
 [fabric routing configuration](../fabric-routing/configuration.md).
 
+A revision that compiles can still keep the route on the node. An export
+policy that filters by prefix list drops a prefix it does not list, so add the
+rule's prefix to the export policy of each peer toward the border, and to the
+filter or IRR entry that your upstream checks. Without that, the static route
+and the advertisement are accepted, the prefix never leaves the node, and
+replies never come back, with no error from Galactic or the router.
+
 The IPv4 pair:
 
 ```yaml
