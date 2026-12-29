@@ -22,7 +22,8 @@ func TestExitNoRuleRefusalCountsOneReasonForBothFamilies(t *testing.T) {
 	re := regexp.MustCompile(`result == NAT_EXIT_ADMIT_NO_RULE\) \{\s*count_drop\((DROP_REASON_\w+)\)`)
 	m := re.FindAllStringSubmatch(string(src), -1)
 	if len(m) != 2 {
-		t.Fatalf("found %d NO_RULE drop counts in nat.c, want one in each of exit_session_port and exit_session_port6", len(m))
+		t.Fatalf("found %d NO_RULE drop counts in nat.c, want one each in exit_session_port and exit_session_port6",
+			len(m))
 	}
 	if m[0][1] != m[1][1] {
 		t.Errorf("IPv4 counts %s and IPv6 counts %s for an inactive rule; want one reason", m[0][1], m[1][1])

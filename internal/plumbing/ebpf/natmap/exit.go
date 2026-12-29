@@ -573,7 +573,7 @@ func (t *ExitTables) Put(rule ExitRule, drain time.Duration) error {
 			errs = append(errs, t.settleSuspended(p, e, rule.ID, drain, deadline, now, snap, entries))
 			continue
 		}
-		if drain == 0 || coveredByKept(p, entries) {
+		if deletesAtOnce(p, drain, entries) {
 			// A prefix inside one the rule keeps has nothing to drain: the kept
 			// prefix claims its replies, and a draining entry, being the longer
 			// match, would send its new flows to the shared address.
@@ -1508,6 +1508,12 @@ func newlySuspended(entries map[netip.Prefix]uint32, snap exitSnapshot) []netip.
 		}
 	}
 	return cut
+}
+
+// deletesAtOnce reports whether a prefix the rule stopped listing goes with no
+// drain: the drain is zero, or a prefix the rule keeps covers it.
+func deletesAtOnce(p netip.Prefix, drain time.Duration, entries map[netip.Prefix]uint32) bool {
+	return drain == 0 || coveredByKept(p, entries)
 }
 
 // coveredByKept reports whether a live prefix the rule keeps, other than p,
