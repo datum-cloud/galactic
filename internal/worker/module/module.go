@@ -217,7 +217,7 @@ type Capability struct {
 	Name      string
 	Available bool
 	// Reason is a contract reason when unavailable, such as
-	// DatapathNotLoaded or HookUnsupported.
+	// DatapathNotLoaded, DatapathMismatch or HookUnsupported.
 	Reason  string
 	Message string
 }

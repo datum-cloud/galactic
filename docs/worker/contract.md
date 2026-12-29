@@ -97,7 +97,8 @@ learns the outcome from `Observe`.
 `GetCapabilities` reports one row per capability: `local.tap`,
 `local.veth_pair`, `local.routed_link`, `local.socket`, `fabric.srv6` and
 `fabric.routes`. Each row is `Available` or `Unavailable` with a machine reason, for example
-`DatapathNotLoaded`, `DatapathMismatch` (a pinned map Worker cannot replace has another layout than this build), `HookUnsupported` (an XDP mode or device the
+`DatapathNotLoaded`, `DatapathMismatch` (a pinned map that Worker cannot replace has
+another layout than this build), `HookUnsupported` (an XDP mode or device the
 [qualified platform](qualification.md) excludes), `RoutedLinkUnavailable`
 (`local.routed_link` and `local.socket` on a Worker deployed without the
 capabilities a pod end needs, see [operations](operations.md#install)) or

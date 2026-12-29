@@ -104,7 +104,8 @@ func (o *Objects) Close() error {
 // with ErrDatapathNotLoaded, so Load never creates or changes a uSID pin. The
 // Local maps (lt_*) are pinned under localPinDir, so a restarted Worker keeps
 // the rows the running programs read. A pinned Local map whose layout this
-// build changed is unlinked and created again.
+// build changed is unlinked and created again, even when the load then fails
+// on a uSID map.
 func Load(galacticPinDir, localPinDir string) (*Objects, error) {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("localprog: remove memlock rlimit: %w", err)
@@ -185,9 +186,11 @@ func dropStaleLocalPins(spec *ebpf.CollectionSpec, localPinDir string) error {
 		}
 		path := filepath.Join(localPinDir, name)
 		pinned, err := ebpf.LoadPinnedMap(path, nil)
-		if err != nil {
-			// No pin yet, or one LoadAndAssign reports with more context.
+		if errors.Is(err, os.ErrNotExist) {
 			continue
+		}
+		if err != nil {
+			return fmt.Errorf("localprog: open the pinned %s: %w", name, err)
 		}
 		compat := ms.Compatible(pinned)
 		_ = pinned.Close()
