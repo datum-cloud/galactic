@@ -198,10 +198,10 @@ func TestDesireRecordsUnaddressedShardTenants(t *testing.T) {
 // the tenant interface the pair delivers to, sorted and without duplicates,
 // and a tenant with no rule has none.
 func TestDesireCarriesExitBlocks(t *testing.T) {
-	key := module.ClaimKey{Node: "n", VPC: "vpc1", AttachmentUID: "uid-exit-shard"}
+	key := module.ClaimKey{Node: "n", VPC: "vpc-exit", AttachmentUID: "uid-exit-shard"}
 	b1 := netip.MustParsePrefix("2001:db8:0:1::/96")
 	b2 := netip.MustParsePrefix("2001:db8:0:2::/96")
-	m := desire("vpc1", []module.Claim{{Key: key, Handoff: workerv1alpha1.Handoff_HANDOFF_VETH_PAIR,
+	m := desire("vpc-exit", []module.Claim{{Key: key, Handoff: workerv1alpha1.Handoff_HANDOFF_VETH_PAIR,
 		Destinations: []module.Destination{{ID: "shard/exit", Shard: &module.ShardTarget{Name: "s",
 			SID: netip.MustParseAddr("2001:db8:9::"), Tenants: []module.ShardTenant{
 				{UID: "ruled", HostInterface: "hostA", Addresses: []netip.Addr{netip.MustParseAddr("2001:db8:0:1::")},
