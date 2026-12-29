@@ -54,7 +54,8 @@ func TestLoadRoot_RecreatesAStaleLocalPin(t *testing.T) {
 		t.Fatalf("load with a stale lt_guest_block pin: %v", err)
 	}
 	t.Cleanup(func() { _ = objs.Close() })
-	if got, want := objs.Maps.GuestBlock.ValueSize(), uint32(binary.Size(LocalLtGuestBlockValue{})); got != want { //nolint:gosec // small
+	want := uint32(binary.Size(LocalLtGuestBlockValue{})) //nolint:gosec // small
+	if got := objs.Maps.GuestBlock.ValueSize(); got != want {
 		t.Fatalf("lt_guest_block value size = %d, want %d", got, want)
 	}
 }
@@ -92,7 +93,7 @@ func TestLoadRoot_RefusesAMismatchedUSIDPin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the uSID pin is gone after Load: %v", err)
 	}
-	defer pinned.Close()
+	t.Cleanup(func() { _ = pinned.Close() })
 	if pinned.Type() != ebpf.Array || pinned.ValueSize() != 4 {
 		t.Fatalf("Load changed the uSID pin: type %s, value size %d", pinned.Type(), pinned.ValueSize())
 	}
