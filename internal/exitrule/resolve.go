@@ -286,7 +286,10 @@ func uncheckedPeers(ctx context.Context, pc *peerChecker, ref peerRef) (peerVerd
 	var bad, fresh []string
 	for i := range list {
 		a := &list[i]
-		if a.Name == ref.self || a.Name == legacyIngress || !strings.HasPrefix(a.Name, prefix) || a.Labels[crdnames.LabelEdgeRoute] != "" {
+		if a.Name == ref.self || a.Name == legacyIngress {
+			continue
+		}
+		if !strings.HasPrefix(a.Name, prefix) || a.Labels[crdnames.LabelEdgeRoute] != "" {
 			continue
 		}
 		if isEnforced(a) {
