@@ -707,45 +707,60 @@ func (t *ExitTables) releaseSessions(id uint32, prefixes []netip.Prefix) (int, e
 	return int(freed), errors.Join(errs...)
 }
 
-// syncSessions writes the count of places rule id holds as the number of
-// forward rows the table has for it, then counts again and corrects until two
-// counts agree, at most a few times. The datapath adds and gives back places
-// atomically, which a write from here cannot do, so a place taken between the
-// count and the write can still be lost for a moment; counting from the rows
-// puts it right on the next pass, instead of leaving the count off until the
-// rule is removed.
-func (t *ExitTables) syncSessions(id uint32) error {
-	const attempts = 4
-	last := ^uint32(0)
-	for range attempts {
-		rows, err := t.forwardRows(id)
-		if err != nil {
-			return err
-		}
-		if rows == last {
-			return nil
-		}
-		if err := t.Sessions.Put(id, rows); err != nil {
-			return fmt.Errorf("natmap: nat_exit_sessions: put %d: %w", id, err)
-		}
-		last = rows
+// syncSessions writes the count of places each rule in ids holds as the number
+// of forward rows the table has for it, then counts again once and corrects any
+// rule whose rows changed in between. The datapath adds and gives back places
+// atomically, which a write from here cannot do, so this narrows the window in
+// which a place it takes is lost and does not close it. Two limits remain. The
+// datapath takes a place before it inserts the rows, so a write can undercount
+// a session still being admitted by that place, which holds until a later sync
+// of the rule. A sweep syncs only the rules it freed rows for, so a lost place
+// of a rule with no row to reap stays until one is. A scan that the datapath
+// deletes rows under can count a row twice, and the count is then too high for
+// the same time. Remove resets the count in every case.
+func (t *ExitTables) syncSessions(ids ...uint32) error {
+	if len(ids) == 0 {
+		return nil
 	}
-	return nil
+	var errs []error
+	rows, err := t.forwardRows()
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := t.Sessions.Put(id, rows[id]); err != nil {
+			errs = append(errs, fmt.Errorf("natmap: nat_exit_sessions: put %d: %w", id, err))
+		}
+	}
+	again, err := t.forwardRows()
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	for _, id := range ids {
+		if again[id] == rows[id] {
+			continue
+		}
+		if err := t.Sessions.Put(id, again[id]); err != nil {
+			errs = append(errs, fmt.Errorf("natmap: nat_exit_sessions: put %d: %w", id, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
-// forwardRows counts the forward rows of rule id in the dedicated session table.
-func (t *ExitTables) forwardRows(id uint32) (uint32, error) {
-	var n uint32
+// forwardRows counts the forward rows of every rule in the dedicated session
+// table in one scan.
+func (t *ExitTables) forwardRows() (map[uint32]uint32, error) {
+	n := map[uint32]uint32{}
 	it := t.Conns.Iterate()
 	var k natprog.NatConnKey
 	var v natprog.NatExitConnValue
 	for it.Next(&k, &v) {
-		if v.RuleId == id && v.Flags&natprog.ExitRowFlagForward != 0 {
-			n++
+		if v.Flags&natprog.ExitRowFlagForward != 0 {
+			n[v.RuleId]++
 		}
 	}
 	if err := it.Err(); err != nil {
-		return 0, fmt.Errorf("natmap: nat_exit_conn_table: iterate: %w", err)
+		return nil, fmt.Errorf("natmap: nat_exit_conn_table: iterate: %w", err)
 	}
 	return n, nil
 }
@@ -1155,9 +1170,8 @@ func (t *ExitTables) Reap() (int, error) {
 // at its budget with every session dead. It returns how many sessions it freed.
 //
 // The caller runs it periodically; nothing in this package does. The count is
-// written from the rows the table holds, so a place the datapath takes while
-// this runs is lost for at most one pass (see syncSessions), and Remove resets
-// the count.
+// written from the rows the table holds; syncSessions says what that does and
+// does not close, and Remove resets the count.
 // It does nothing when the table carries no session maps.
 func (t *ExitTables) ReapSessions() (int, error) {
 	t.mu.Lock()
@@ -1214,10 +1228,12 @@ func (t *ExitTables) ReapSessions() (int, error) {
 			n++
 		}
 	}
+	ids := make([]uint32, 0, len(freed))
 	for id := range freed {
-		if err := t.syncSessions(id); err != nil {
-			errs = append(errs, err)
-		}
+		ids = append(ids, id)
+	}
+	if err := t.syncSessions(ids...); err != nil {
+		errs = append(errs, err)
 	}
 	return n, errors.Join(errs...)
 }
