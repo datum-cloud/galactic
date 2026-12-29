@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -343,10 +344,10 @@ func (w *Worker) beginSettle(ctx context.Context) {
 	}
 	w.settleMu.Unlock()
 	if len(names) == 0 {
-		w.settle()
+		w.settle("no scopes")
 		return
 	}
-	t := time.AfterFunc(w.cfg.SettleTimeout, w.settle)
+	t := time.AfterFunc(w.cfg.SettleTimeout, func() { w.settle("timeout") })
 	context.AfterFunc(ctx, func() { t.Stop() })
 }
 
@@ -355,22 +356,32 @@ func (w *Worker) beginSettle(ctx context.Context) {
 func (w *Worker) reconciled(vpc string) {
 	w.settleMu.Lock()
 	delete(w.settling, vpc)
-	done := w.settling != nil && len(w.settling) == 0
+	done := !w.settleDone && w.settling != nil && len(w.settling) == 0
 	w.settleMu.Unlock()
 	if done {
-		w.settle()
+		w.settle("every scope reconciled")
 	}
 }
 
 // settle tells the modules that hold changes back that they may stop, once,
 // and reconciles every scope again so the held changes apply.
-func (w *Worker) settle() {
+func (w *Worker) settle(why string) {
 	w.settleMu.Lock()
 	done := w.settleDone
 	w.settleDone = true
+	waiting := make([]string, 0, len(w.settling))
+	for n := range w.settling {
+		waiting = append(waiting, n)
+	}
 	w.settleMu.Unlock()
 	if done {
 		return
+	}
+	if len(waiting) > 0 {
+		slices.Sort(waiting)
+		w.log.Warn("settling modules before every scope reconciled", "reason", why, "unreconciled", waiting)
+	} else {
+		w.log.Info("settling modules", "reason", why)
 	}
 	for _, m := range w.d.Modules.Modules() {
 		if s, ok := m.(module.Settler); ok {

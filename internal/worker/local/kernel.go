@@ -7,11 +7,13 @@ package local
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/vishvananda/netlink"
@@ -139,10 +141,15 @@ type Kernel struct {
 	// device that is no longer a receiver has been looked for.
 	swept bool
 	// refill is set when, as the Kernel loaded, a Local filter on the host
-	// ran a program that reads a Local map this build replaced; settled is
-	// set once the Worker has reconciled every scope since. Until then Local
-	// leaves running programs in place (holding).
+	// ran a program that reads a Local map this build replaced. Until the
+	// Worker settles, or holdUntil passes, Local leaves running programs in
+	// place (holding).
 	refill, settled bool
+	holdUntil       time.Time
+	// Log reports the hold; slog.Default() when nil.
+	Log *slog.Logger
+	// now is the clock; time.Now when nil.
+	now func() time.Time
 	// ifindexVRF and nodeSrc are galactic-cni's pinned
 	// ifindex_vrf_table and node_src_addr_table, for a pair's tenant SID.
 	ifindexVRF, nodeSrc *ebpf.Map
@@ -209,7 +216,7 @@ func (k *Kernel) open() (*localprog.Objects, *egressroutemap.EgressRouteTable, e
 			ids[name] = id
 		}
 		k.objs, k.progIDs, k.loadErr = objs, ids, nil
-		k.refill = k.refillPending(ids)
+		k.noteRefill(ids)
 	}
 	if k.routes == nil {
 		t, c, err := egressroutemap.OpenPinnedEgressRouteTable(k.PinDir)
@@ -284,7 +291,13 @@ func (k *Kernel) ensureFilter(link netlink.Link, name string, dry bool) error {
 		return err
 	}
 	if dry {
-		return dirty("filter %s is not current on %s", name, link.Attrs().Name)
+		err := dirty("filter %s is not current on %s", name, link.Attrs().Name)
+		if d, ok := errors.AsType[*dirtyError](err); ok && k.refilled() {
+			// Swapping in a program that was held back follows from the
+			// refill, not from drift.
+			d.planned = true
+		}
+		return err
 	}
 	if err := attach.AttachLocal(k.program(name), link.Attrs().Name, name); err != nil {
 		return fmt.Errorf("local: attach %s to %s: %w", name, link.Attrs().Name, err)
@@ -844,12 +857,6 @@ func (k *Kernel) ensureReceivers(want, dry bool) error {
 	if err != nil {
 		return err
 	}
-	if k.holding() {
-		// The rows that say whether local_rx is wanted (lt_tap) and where
-		// it replies (lt_rx) refill as scopes reconcile; the running
-		// local_rx stays as it is until then.
-		return nil
-	}
 	h, err := readHost()
 	if err != nil {
 		return err
@@ -865,6 +872,13 @@ func (k *Kernel) ensureReceivers(want, dry bool) error {
 				break
 			}
 		}
+	}
+	// While a replaced map refills, lt_tap and lt_rx are incomplete: a
+	// local_rx already running stays, and nothing is detached or pruned. A
+	// receiver with no Local filter still gets one.
+	hold := k.holding()
+	if hold && !want {
+		return nil
 	}
 	rs, err := k.receiverDevices(h)
 	if err != nil {
@@ -902,6 +916,9 @@ func (k *Kernel) ensureReceivers(want, dry bool) error {
 		if err := k.ensureReplyRow(objs.Maps.Rx, r, dry); err != nil {
 			return err
 		}
+	}
+	if hold {
+		return nil
 	}
 	if err := k.pruneReplyRows(objs.Maps.Rx, rs, want, dry); err != nil {
 		return err

@@ -79,12 +79,17 @@ Local delivery.
 
 A Worker build that changes the layout of a pinned Local map (`lt_*`) creates
 the map again, empty. The programs already on the node's interfaces keep
-forwarding from the map they hold, and Worker leaves them in place until every
-scope has reconciled once and refilled the new map. It then swaps in the new
-programs on its next reconcile of each scope. If a scope keeps failing, Worker
-swaps after five minutes and that scope's traffic drops until
-it reconciles. Until the swap, a change to a scope's claims reaches the new map
-but not the running programs.
+forwarding from the map they hold. Worker leaves them in place until every
+scope has reconciled once and refilled the new map, then swaps in the new
+programs on its next reconcile of each scope. The Worker log says when it
+holds programs back and when it settles.
+
+Worker settles after five minutes even if a scope has not reconciled, and
+Local stops holding programs back five minutes after it finds the replaced
+map. A scope that has still not reconciled loses its traffic at the swap until
+it does. Until the swap, a change to a scope's claims reaches the new map but
+not the running programs, and a new `local.tap` receiver device still gets its
+`local_rx`.
 
 ### Roll out ingress sidecars separately
 

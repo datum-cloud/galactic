@@ -201,6 +201,7 @@ func run(o *options) error {
 	localKernel := &local.Kernel{PinDir: o.pinDir, LocalPinDir: o.localPinDir, DispatchDir: o.dispatchDir,
 		Shards: shards,
 		Pods:   pods,
+		Log:    slog.Default(),
 		// A routed link's egress datapath encapsulates from this node's
 		// source SID, derived from its locator.
 		NodeLocator: func() (netip.Prefix, error) {

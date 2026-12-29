@@ -72,7 +72,8 @@ func linkRow(t *testing.T, k *Kernel, ifindex int) bool {
 // whose first Worker left two ready VPCs, after an upgrade changed lt_link's
 // layout. Reconciling one VPC must leave the programs running for both: the
 // other VPC's rows are not back yet. Once the Worker settles, the next
-// reconcile of each VPC swaps in this build's programs.
+// reconcile of each VPC swaps in this build's programs. A Worker that restarts
+// before the refill is done holds the programs the same way.
 func TestRefillKeepsRunningProgramsRoot(t *testing.T) {
 	r := readyRig(t, "refill")
 	a, b := r.vpcs[0], r.vpcs[1]
@@ -80,7 +81,11 @@ func TestRefillKeepsRunningProgramsRoot(t *testing.T) {
 
 	// The first build's lt_link had another layout: a pin of one the
 	// second build cannot use, which Load unlinks and creates again.
-	stale := filepath.Join(r.pin, "local", "lt_link")
+	linkInfo, err := r.kernel.objs.Maps.Link.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(r.pin, "local", linkInfo.Name)
 	if err := os.Remove(stale); err != nil {
 		t.Fatal(err)
 	}
@@ -112,17 +117,32 @@ func TestRefillKeepsRunningProgramsRoot(t *testing.T) {
 		t.Fatalf("VPC %s runs program %d while its rows are missing, want the running %d", b.vpc, got, wantB)
 	}
 
-	r.reconcileWith(mod, b.vpc, r.claims(b))
-	mod.Settled()
-	for _, v := range r.vpcs {
-		r.reconcileWith(mod, v.vpc, r.claims(v))
+	// The Worker restarts before the refill is done. The new Kernel finds
+	// the same programs still running on the replaced map and holds them.
+	k2 := &Kernel{PinDir: k.PinDir, LocalPinDir: k.LocalPinDir, DispatchDir: k.DispatchDir, Pods: r.pods,
+		NodeLocator: k.NodeLocator}
+	t.Cleanup(func() { _ = k2.Close() })
+	mod2, err := New(Config{Kernel: k2, Node: testNode})
+	if err != nil {
+		t.Fatal(err)
 	}
-	want := k.progIDs[filterLinkRx]
+	r.reconcileWith(mod2, b.vpc, r.claims(b))
+	for v, want := range map[*vpcRig]ebpf.ProgramID{a: wantA, b: wantB} {
+		if got := r.runningFilter(v.tapIdx); got != want {
+			t.Fatalf("VPC %s runs program %d after a restart mid-refill, want the running %d", v.vpc, got, want)
+		}
+	}
+
+	mod2.Settled()
+	for _, v := range r.vpcs {
+		r.reconcileWith(mod2, v.vpc, r.claims(v))
+	}
+	want := k2.progIDs[filterLinkRx]
 	for _, v := range r.vpcs {
 		if got := r.runningFilter(v.tapIdx); got != want {
 			t.Fatalf("VPC %s runs program %d after the Worker settled, want this build's %d", v.vpc, got, want)
 		}
-		if !linkRow(t, k, v.tapIdx) {
+		if !linkRow(t, k2, v.tapIdx) {
 			t.Fatalf("VPC %s has no lt_link row after the swap", v.vpc)
 		}
 	}
