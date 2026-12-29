@@ -27,6 +27,7 @@ const metricsNamespace = "galactic_nat"
 const (
 	labelFamily = "family"
 	labelProto  = "proto"
+	labelRule   = "rule"
 )
 
 // masqueradeLabels label the masquerade port series.
@@ -49,6 +50,11 @@ type natCollector struct {
 	claims         natmap.CounterReader
 	neighFallbacks natmap.CounterReader
 
+	// exitRules reads the dedicated egress rules' session accounting and
+	// exitStats the shard-wide nat_exit_stats counters. Nil reports neither.
+	exitRules exitRuleSource
+	exitStats natmap.CounterReader
+
 	// shardConfig names the masquerade addresses whose port usage is always
 	// reported, zero included. Nil reports only the addresses rows hold.
 	shardConfig *natmap.ShardConfigTable
@@ -56,6 +62,12 @@ type natCollector struct {
 	// now reads the clock the datapath stamps last_seen with. Nil means
 	// datapathNow.
 	now func() (uint32, error)
+}
+
+// exitRuleSource lists the installed dedicated egress rules with their
+// session accounting; natmap.ExitTables is the production one.
+type exitRuleSource interface {
+	RuleStats() ([]natmap.ExitRuleStat, error)
 }
 
 // datapathNow reads the datapath's session clock: bpf_ktime_get_ns is
@@ -79,8 +91,15 @@ func newNatCollector(objs *natprog.NatObjects) *natCollector {
 		traffic:        objs.NatTraffic,
 		claims:         objs.NatClaims,
 		neighFallbacks: objs.NeighFallbacks,
-		shardConfig:    natmap.NewShardConfigTable(natmap.KernelTable{Map: objs.ShardConfigTable}),
-		srcFilter:      natsrcfiltermap.NewKernelFilter(objs),
+		exitRules: &natmap.ExitTables{
+			Rules:       natmap.KernelTable{Map: objs.NatExitRule},
+			Sessions:    natmap.KernelTable{Map: objs.NatExitSessions},
+			Refused:     natmap.KernelTable{Map: objs.NatExitRefused},
+			RefusedFull: natmap.KernelTable{Map: objs.NatExitRefusedFull},
+		},
+		exitStats:   objs.NatExitStats,
+		shardConfig: natmap.NewShardConfigTable(natmap.KernelTable{Map: objs.ShardConfigTable}),
+		srcFilter:   natsrcfiltermap.NewKernelFilter(objs),
 	}
 }
 
@@ -180,6 +199,35 @@ var (
 		"Packets dropped by this shard's datapath, by reason (drop_reasons map).",
 		[]string{"reason"}, nil,
 	)
+	exitRuleSessionsDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(metricsNamespace, "exit_rule", "sessions"),
+		"Dedicated egress sessions the rule holds open on this shard. rule is the datapath's rule "+
+			"slot, below 16384.",
+		[]string{labelRule}, nil,
+	)
+	exitRuleBudgetDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(metricsNamespace, "exit_rule", "session_budget"),
+		"Most dedicated egress sessions the rule may hold open on this shard.",
+		[]string{labelRule}, nil,
+	)
+	exitRuleActiveDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(metricsNamespace, "exit_rule", "active"),
+		"1 while the rule admits new dedicated sessions, 0 while it is installed but not in effect.",
+		[]string{labelRule}, nil,
+	)
+	exitRuleRefusedDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(metricsNamespace, "exit_rule", "refused_total"),
+		"New dedicated sessions the rule refused, by reason: budget (the rule was at its budget) or "+
+			"table_full (the dedicated session table had no room).",
+		[]string{labelRule, "reason"}, nil,
+	)
+	exitEventsDesc = prometheus.NewDesc(
+		prometheus.BuildFQName(metricsNamespace, "exit", "events_total"),
+		"Shard-wide dedicated egress events by name (nat_exit_stats map): block and address lookups, "+
+			"admitted and refused sessions, and fallback_shared, the flows of ruled workloads that "+
+			"left from the shared address. Not split by rule.",
+		[]string{"event"}, nil,
+	)
 	srcFilterDecisionsDesc = prometheus.NewDesc(
 		prometheus.BuildFQName(metricsNamespace, "srv6_source_filter", "decisions_total"),
 		"SRv6 source filter decisions on encapsulated tenant packets, by decision. Denials are counted "+
@@ -214,6 +262,11 @@ func (c *natCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- sessionCreatesDesc
 	ch <- claimProbesDesc
 	ch <- neighFallbacksDesc
+	ch <- exitRuleSessionsDesc
+	ch <- exitRuleBudgetDesc
+	ch <- exitRuleActiveDesc
+	ch <- exitRuleRefusedDesc
+	ch <- exitEventsDesc
 	ch <- srcFilterDecisionsDesc
 	ch <- srcFilterStateDesc
 	ch <- srcFilterAllowEntriesDesc
@@ -224,6 +277,7 @@ func (c *natCollector) Collect(ch chan<- prometheus.Metric) {
 	c.collectConns(ch)
 	c.collectConnTableMaxEntries(ch)
 	c.collectDrops(ch)
+	c.collectExit(ch)
 	c.collectTraffic(ch)
 	c.collectClaims(ch)
 	c.collectNeighFallbacks(ch)
@@ -378,6 +432,46 @@ func (c *natCollector) collectDrops(ch chan<- prometheus.Metric) {
 			name = fmt.Sprintf("unknown_%d", i)
 		}
 		ch <- prometheus.MustNewConstMetric(dropsDesc, prometheus.CounterValue, float64(total), name)
+	}
+}
+
+// collectExit reports the dedicated egress rules' session accounting, one series
+// per installed rule, and the shard-wide exit events. A removed rule is not
+// listed, so its series end at the next scrape. The rule label is bounded by
+// natprog.ExitMaxRules.
+func (c *natCollector) collectExit(ch chan<- prometheus.Metric) {
+	if c.exitRules != nil {
+		rules, err := c.exitRules.RuleStats()
+		if err != nil {
+			slog.Warn("cannot read dedicated egress rules; skipping per-rule metrics", "err", err)
+		}
+		for _, r := range rules {
+			id := strconv.FormatUint(uint64(r.ID), 10)
+			active := 0.0
+			if r.Active {
+				active = 1
+			}
+			ch <- prometheus.MustNewConstMetric(exitRuleSessionsDesc, prometheus.GaugeValue, float64(r.Sessions), id)
+			ch <- prometheus.MustNewConstMetric(exitRuleBudgetDesc, prometheus.GaugeValue, float64(r.Budget), id)
+			ch <- prometheus.MustNewConstMetric(exitRuleActiveDesc, prometheus.GaugeValue, active, id)
+			ch <- prometheus.MustNewConstMetric(exitRuleRefusedDesc, prometheus.CounterValue, float64(r.Refused), id, "budget")
+			ch <- prometheus.MustNewConstMetric(exitRuleRefusedDesc, prometheus.CounterValue, float64(r.RefusedFull), id, "table_full")
+		}
+	}
+	if c.exitStats == nil {
+		return
+	}
+	totals, err := natmap.ExitStatTotals(c.exitStats)
+	if err != nil {
+		slog.Warn("cannot read nat_exit_stats; skipping dedicated egress event metrics", "err", err)
+		return
+	}
+	for stat, total := range totals {
+		name := natprog.ExitStatNames[uint32(stat)] //nolint:gosec // below ExitStatCount
+		if name == "" {
+			name = fmt.Sprintf("unknown_%d", stat)
+		}
+		ch <- prometheus.MustNewConstMetric(exitEventsDesc, prometheus.CounterValue, float64(total), name)
 	}
 }
 
