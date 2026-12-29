@@ -5,6 +5,7 @@
 package metrics
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -192,6 +193,26 @@ func waitForDAD(t *testing.T, netns ns.NetNS, link string, ip net.IP) {
 	t.Fatalf("%s on %s not usable after 5s", ip, link)
 }
 
+// probeUntilReceived writes a one-byte datagram every 20 ms until ready closes,
+// and fails after 5 seconds. Datagrams the kernel drops while the veth and its
+// addresses settle are then probes, not part of the measured transfer.
+func probeUntilReceived(out *net.UDPConn, ready <-chan struct{}) error {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := out.Write([]byte{0}); err != nil {
+			return err
+		}
+		select {
+		case <-ready:
+			return nil
+		case <-time.After(20 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			return errors.New("no probe datagram reached the receiver in 5 seconds")
+		}
+	}
+}
+
 // pinNeighbor adds a permanent neighbor entry in netns for ip, the address on
 // the other end of the veth, so the first datagram needs no neighbor discovery.
 // Without it the kernel queues datagrams for an unresolved neighbor in a
@@ -230,7 +251,9 @@ func pinNeighbor(t *testing.T, netns ns.NetNS, link string, peerNS ns.NetNS, pee
 }
 
 // sendUDP sends total payload bytes from fromNS to dst, a socket listening in
-// toNS, and waits until the receiver has read them all.
+// toNS, and waits until the receiver has read them all. It first sends
+// one-byte probes until the receiver sees one, so the datagrams the kernel
+// drops while a fresh veth settles are probes and not part of the count.
 func sendUDP(t *testing.T, fromNS, toNS ns.NetNS, dst net.IP, total int) {
 	t.Helper()
 	var conn *net.UDPConn
@@ -248,14 +271,23 @@ func sendUDP(t *testing.T, fromNS, toNS ns.NetNS, dst net.IP, total int) {
 	defer conn.Close() //nolint:errcheck // best-effort close of the test socket
 
 	got := make(chan int, 1)
+	ready := make(chan struct{})
 	go func() {
 		buf := make([]byte, 2*datagramSize)
 		n := 0
-		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		probed := false
+		_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 		for n < total {
 			m, err := conn.Read(buf)
 			if err != nil {
 				break
+			}
+			if m < datagramSize {
+				if !probed {
+					probed = true
+					close(ready)
+				}
+				continue
 			}
 			n += m
 		}
@@ -268,6 +300,9 @@ func sendUDP(t *testing.T, fromNS, toNS ns.NetNS, dst net.IP, total int) {
 			return err
 		}
 		defer out.Close() //nolint:errcheck // best-effort close of the test socket
+		if err := probeUntilReceived(out, ready); err != nil {
+			return err
+		}
 		payload := make([]byte, datagramSize)
 		for sent := 0; sent < total; sent += datagramSize {
 			if _, err := out.Write(payload); err != nil {
