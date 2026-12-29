@@ -458,6 +458,22 @@ func TestExit66_ReplyWithNoSessionIsDropped(t *testing.T) {
 	}
 }
 
+// A shard that holds no entry for the address, as a drained shard past its hold
+// holds none, claims nothing: the reply goes to the host untouched and does not
+// count as a reply with no session.
+func TestExit66_ShardHoldingNoEntryForTheAddressPassesItsReplyOn(t *testing.T) {
+	f := newExit66(t)
+	exit := netip.MustParseAddr("2001:db8:e1::5")
+	reply := buildUDPPacket(t, exit, f.peer, encappedDstPort, 40001, []byte("x"))
+	ret, out := f.run(t, reply)
+	if ret != xdpPass || string(out) != string(reply) {
+		t.Fatalf("verdict = %d, want an untouched XDP_PASS: this shard claims no address", ret)
+	}
+	if got := dropReason(t, f.objs, DropReasonNat66NoReturnConn); got != 0 {
+		t.Errorf("no_return_conn = %d, want 0", got)
+	}
+}
+
 func TestExit66_RuleAtItsBudgetRefusesOnlyItsOwnNewFlows(t *testing.T) {
 	f := newExit66(t, "2001:db8:e1::/96")
 	putExitRule(t, f.objs, exitRuleA, 2)
