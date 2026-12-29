@@ -114,7 +114,7 @@ func (k *Kernel) read(vpc, node string, claims []module.Claim, m *model,
 	}
 	objs, _, err := k.open()
 	if err != nil {
-		return fail(workerv1alpha1.ReasonDatapathNotLoaded, err.Error()), nil
+		return fail(loadReason(err), err.Error()), nil
 	}
 	table, vrfIdx, haveVRF, err := TableID(vpc)
 	if err != nil {

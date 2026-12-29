@@ -169,6 +169,7 @@ slot (`DispatcherSlotUnclaimed`).
 | `ForwardRouteMissing`                   | The tenant route galactic-router hands Worker for the destination                                                                         |
 | `ScopeOwnedElsewhere`                   | The scope's owner in `inspect`: another writer owns it                                                                                    |
 | `ModuleNotRunning`, `DatapathNotLoaded` | The capability row in `inspect` and the Worker log at start                                                                               |
+| `DatapathMismatch`                      | The pinned map in the Worker log: its layout differs from this build                                                                      |
 
 The [contract](contract.md#errors-and-retry) lists every reason.
 

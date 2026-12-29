@@ -20,7 +20,7 @@ const PinDir = "/sys/fs/bpf/galactic-local"
 
 // ErrDatapathMismatch means a uSID map galactic-cni pinned does not match the
 // map this build of local.c expects, or a Local map pinned by an earlier
-// Worker has another layout.
+// Worker has another layout and its pin could not be replaced.
 var ErrDatapathMismatch = errors.New("localprog: the pinned datapath does not match this build")
 
 // ErrDatapathNotLoaded means galactic-cni has not pinned a uSID map the Local
@@ -103,7 +103,8 @@ func (o *Objects) Close() error {
 // map pinned under galacticPinDir, and a map with no pin there fails the load
 // with ErrDatapathNotLoaded, so Load never creates or changes a uSID pin. The
 // Local maps (lt_*) are pinned under localPinDir, so a restarted Worker keeps
-// the rows the running programs read.
+// the rows the running programs read. A pinned Local map whose layout this
+// build changed is unlinked and created again.
 func Load(galacticPinDir, localPinDir string) (*Objects, error) {
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("localprog: remove memlock rlimit: %w", err)
@@ -114,6 +115,10 @@ func Load(galacticPinDir, localPinDir string) (*Objects, error) {
 	}
 	if err := os.MkdirAll(localPinDir, 0o755); err != nil {
 		return nil, fmt.Errorf("localprog: create map pin directory: %w", err)
+	}
+
+	if err := dropStaleLocalPins(spec, localPinDir); err != nil {
+		return nil, err
 	}
 
 	objs := &Objects{}
@@ -165,6 +170,35 @@ func Load(galacticPinDir, localPinDir string) (*Objects, error) {
 		return nil, fmt.Errorf("localprog: load Local maps: %w", err)
 	}
 	return objs, nil
+}
+
+// dropStaleLocalPins unlinks each pinned Local map (lt_*) whose layout differs
+// from spec's, so Load creates it again. The rows are derived state the Worker
+// rewrites on its next reconcile, and nothing else can migrate a pin after a
+// build changes a map's layout. A map the running programs still hold stays
+// alive until they are replaced. A uSID map is never touched: galactic-cni
+// owns those pins.
+func dropStaleLocalPins(spec *ebpf.CollectionSpec, localPinDir string) error {
+	for name, ms := range spec.Maps {
+		if !strings.HasPrefix(name, "lt_") {
+			continue
+		}
+		path := filepath.Join(localPinDir, name)
+		pinned, err := ebpf.LoadPinnedMap(path, nil)
+		if err != nil {
+			// No pin yet, or one LoadAndAssign reports with more context.
+			continue
+		}
+		compat := ms.Compatible(pinned)
+		_ = pinned.Close()
+		if !errors.Is(compat, ebpf.ErrMapIncompatible) {
+			continue
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("localprog: remove the stale pin of %s: %w: %w", name, ErrDatapathMismatch, err)
+		}
+	}
+	return nil
 }
 
 // StatNames names lt_stats' slots, in local.c's enum lt_stat order.
