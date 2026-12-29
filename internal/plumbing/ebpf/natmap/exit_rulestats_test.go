@@ -18,9 +18,9 @@ func TestExitRuleStatsReportsEachInstalledRule(t *testing.T) {
 	f.tables.Sessions = sessions
 	f.tables.Refused = &perCPUFake{values: map[uint32][]uint64{1: {2, 3}, 4: {1}}}
 	f.tables.RefusedFull = &perCPUFake{values: map[uint32][]uint64{1: {7, 1}, 4: {0}}}
-	for id, block := range map[uint32]string{4: "fd00:4::/96", 1: "fd00:1::/96"} {
+	for id, block := range map[uint32]string{4: setBlockB, 1: setBlockA} {
 		r := ExitRule{ID: id, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix(block)),
-			Prefixes: prefixes(map[uint32]string{1: "192.0.2.0/24", 4: "198.51.100.0/24"}[id])}
+			Prefixes: prefixes(map[uint32]string{1: setExitA, 4: setExitB}[id])}
 		if err := f.tables.Put(r, 0); err != nil {
 			t.Fatal(err)
 		}
@@ -53,9 +53,9 @@ func TestExitRuleStatsReportsEachInstalledRule(t *testing.T) {
 
 func TestExitRuleStatsLeavesOutARemovedRule(t *testing.T) {
 	f := newExitFixture(t)
-	for id, block := range map[uint32]string{1: "fd00:1::/96", 2: "fd00:2::/96"} {
+	for id, block := range map[uint32]string{1: setBlockA, 2: setBlockB} {
 		r := ExitRule{ID: id, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix(block)),
-			Prefixes: prefixes(map[uint32]string{1: "192.0.2.0/24", 2: "198.51.100.0/24"}[id])}
+			Prefixes: prefixes(map[uint32]string{1: setExitA, 2: setExitB}[id])}
 		if err := f.tables.Put(r, 0); err != nil {
 			t.Fatal(err)
 		}
@@ -75,9 +75,9 @@ func TestExitRuleStatsLeavesOutARemovedRule(t *testing.T) {
 func TestExitRuleStatsKeepsTheOtherRulesWhenOneFails(t *testing.T) {
 	f := newExitFixture(t)
 	f.tables.Refused = &failingPerCPU{perCPUFake: perCPUFake{values: map[uint32][]uint64{1: {2}, 2: {3}}}, failID: 2}
-	for id, block := range map[uint32]string{1: "fd00:1::/96", 2: "fd00:2::/96"} {
+	for id, block := range map[uint32]string{1: setBlockA, 2: setBlockB} {
 		r := ExitRule{ID: id, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix(block)),
-			Prefixes: prefixes(map[uint32]string{1: "192.0.2.0/24", 2: "198.51.100.0/24"}[id])}
+			Prefixes: prefixes(map[uint32]string{1: setExitA, 2: setExitB}[id])}
 		if err := f.tables.Put(r, 0); err != nil {
 			t.Fatal(err)
 		}

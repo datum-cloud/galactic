@@ -443,8 +443,10 @@ func (c *natCollector) collectExit(ch chan<- prometheus.Metric) {
 			id := strconv.FormatUint(uint64(r.ID), 10)
 			ch <- prometheus.MustNewConstMetric(exitRuleSessionsDesc, prometheus.GaugeValue, float64(r.Sessions), id)
 			ch <- prometheus.MustNewConstMetric(exitRuleBudgetDesc, prometheus.GaugeValue, float64(r.Budget), id)
-			ch <- prometheus.MustNewConstMetric(exitRuleRefusedDesc, prometheus.CounterValue, float64(r.Refused), id, "budget")
-			ch <- prometheus.MustNewConstMetric(exitRuleRefusedDesc, prometheus.CounterValue, float64(r.RefusedFull), id, "table_full")
+			ch <- prometheus.MustNewConstMetric(exitRuleRefusedDesc, prometheus.CounterValue,
+				float64(r.Refused), id, "budget")
+			ch <- prometheus.MustNewConstMetric(exitRuleRefusedDesc, prometheus.CounterValue,
+				float64(r.RefusedFull), id, "table_full")
 		}
 	}
 	if c.exitStats == nil {
