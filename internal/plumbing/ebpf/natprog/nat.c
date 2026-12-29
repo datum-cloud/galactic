@@ -3252,7 +3252,9 @@ static NAT_ALWAYS_INLINE int exit_select6(struct session_scratch *ss, struct exi
 // dedicated flow leaves with, opening its session when it has none, or 0 when
 // the flow is refused. A refusal is counted before it returns, under the
 // pool's own reason or, when every candidate port to this destination is held,
-// as nat66_pat_exhausted. ss->rev's destination is the exit address.
+// as nat66_pat_exhausted. A rule that went inactive under the flow is counted
+// as exit_session_port counts it, as nat64_shard_unavailable. ss->rev's
+// destination is the exit address.
 static NAT_ALWAYS_INLINE __be16 exit_session_port6(struct session_scratch *ss, struct exit_scratch *xs,
 						    __u32 hash_base, __u8 tcp_flags)
 {
@@ -3304,7 +3306,7 @@ static NAT_ALWAYS_INLINE __be16 exit_session_port6(struct session_scratch *ss, s
 			return port;
 		}
 		if (result == NAT_EXIT_ADMIT_NO_RULE) {
-			count_drop(DROP_REASON_NAT66_PAT_EXHAUSTED);
+			count_drop(DROP_REASON_NAT64_SHARD_UNAVAILABLE);
 			return 0;
 		}
 		if (result != NAT_EXIT_ADMIT_EXISTS)
