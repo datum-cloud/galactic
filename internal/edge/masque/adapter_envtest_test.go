@@ -458,6 +458,8 @@ func (f *coreFixture) adapter(t testing.TB, pod, tokenPod *corev1.Pod) *Adapter 
 		Claims: &claim.Instance{ID: rand.Text(), Clock: timing.BootClock, Params: shortParams,
 			Store: provider.InstanceStore{Client: c, Namespace: coreProviderNS, Duration: shortParams.Duration}},
 		Renew: 300 * time.Millisecond, Retry: 50 * time.Millisecond, Prepare: 20 * time.Second, Idle: time.Hour,
+		// No router runs here, so no route is ever published.
+		Hold: time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -462,8 +462,9 @@ func (h *harness) accepted(rt *galacticv1alpha1.EdgeRoute) {
 	rt.Status.Accepted = &galacticv1alpha1.EdgeRouteHolder{Epoch: cl.Epoch, Attachment: cl.Attachment,
 		AttachmentUID: string(att.UID), Instance: cl.HolderInstance, InstanceIncarnation: testIncarnation,
 		InstanceEpoch: cl.InstanceEpoch, Node: testNode}
-	meta.SetStatusCondition(&rt.Status.Conditions, metav1.Condition{Type: galacticv1alpha1.EdgeRouteAccepted,
-		Status: metav1.ConditionTrue, Reason: "Accepted"})
+	for _, c := range []string{galacticv1alpha1.EdgeRouteAccepted, galacticv1alpha1.EdgeRoutePublished} {
+		meta.SetStatusCondition(&rt.Status.Conditions, metav1.Condition{Type: c, Status: metav1.ConditionTrue, Reason: c})
+	}
 }
 
 // core applies programAttachment and acceptRoute once to every object.

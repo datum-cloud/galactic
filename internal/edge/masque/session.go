@@ -16,8 +16,12 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	galacticv1alpha1 "go.datum.net/galactic/api/v1alpha1"
 	"go.datum.net/galactic/internal/edge/connectip"
 )
 
@@ -51,6 +55,8 @@ type session struct {
 	// endReason is what the client is told when the request ends. It is
 	// set before done closes.
 	endReason connectip.EndReason
+	// routed is closed once the client's packets may go: see awaitRoute.
+	routed chan struct{}
 	// notAfter is the grant's current deadline in Unix nanoseconds on
 	// cfg.Now; every packet reads it.
 	notAfter atomic.Int64
@@ -100,7 +106,7 @@ func (a *Adapter) newSession(
 	e.fresh = false
 	s := &session{
 		a: a, grant: *g, att: e, attGen: r.attGen, attUID: e.uid, rt: r, rtGen: r.gen, leaseKey: l.Key, leaseEpoch: l.Epoch,
-		done: make(chan struct{}), closed: make(chan struct{}), clientID: clientID,
+		done: make(chan struct{}), closed: make(chan struct{}), routed: make(chan struct{}), clientID: clientID,
 		info: connectip.SessionInfo{
 			ID: a.nextID.Add(1), Principal: g.Principal, VPC: g.VPC, Prefix: g.Prefix, Connector: g.Connector,
 			Attachment: e.name, Claim: r.name, Epoch: uint64(r.epoch),
@@ -109,6 +115,7 @@ func (a *Adapter) newSession(
 	a.sessions[s.info.ID] = s
 	s.setDeadline(g.NotAfter)
 	go s.refreshLoop()
+	go s.awaitRoute()
 	a.log.Info("request admitted", "session", s.info.ID, "connector", g.Connector, "principal", g.Principal,
 		"serviceUID", g.Service.UID, "attachment", e.name, "attachmentUID", e.uid, "route", r.name, "claimEpoch",
 		r.epoch, "instanceEpoch", l.Epoch)
@@ -215,6 +222,58 @@ func (s *session) close(ctx context.Context) {
 		// grant.
 		s.a.retireAfterGrace(ctx, s.grant)
 	})
+}
+
+// awaitRoute closes routed once core reports the request's route published,
+// after Config.Hold at the latest, or when the request ends. A request is
+// admitted as soon as core accepts its route, which is before the node acts on
+// it: only later does galactic-edge open the prefix's gate and route the prefix
+// to this pod, and galactic-router advertise it. What a client sends before the
+// node has routed the prefix is never answered, so WritePacket holds it.
+//
+// Published names no epoch. On a route claimed again before core saw its
+// release, it can still speak of the claim before, and then holds nothing.
+func (s *session) awaitRoute() {
+	defer close(s.routed)
+	began := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), s.a.cfg.Hold)
+	defer cancel()
+	go func() {
+		select {
+		case <-s.done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	state := "not read"
+	for {
+		next := s.a.events.Next()
+		var rt galacticv1alpha1.EdgeRoute
+		err := s.a.cfg.Client.Get(ctx, client.ObjectKey{Namespace: s.a.cfg.Pod.Namespace, Name: s.rt.name}, &rt)
+		if err == nil {
+			c := meta.FindStatusCondition(rt.Status.Conditions, galacticv1alpha1.EdgeRoutePublished)
+			acc := rt.Status.Accepted
+			switch {
+			case acc == nil || uint64(acc.Epoch) != s.info.Epoch || acc.AttachmentUID != string(s.attUID):
+				state = "another claim is accepted"
+			case c == nil:
+				state = "not reported"
+			case c.Status == metav1.ConditionTrue:
+				publicationDuration.WithLabelValues(publicationPublished).Observe(time.Since(began).Seconds())
+				return
+			default:
+				state = c.Reason + ": " + c.Message
+			}
+		}
+		if s.a.wait(ctx, waiting{state: "waiting for the route to be published", retry: err != nil}, next) != nil {
+			break
+		}
+	}
+	if !s.ended.Load() {
+		publicationDuration.WithLabelValues(publicationTimedOut).Observe(time.Since(began).Seconds())
+		s.a.log.Warn("route not published in time; the client's first packets may be lost", "session", s.info.ID,
+			"route", s.rt.name, "waited", s.a.cfg.Hold, "state", state)
+	}
 }
 
 // setDeadline makes notAfter the request's deadline and ends the request
@@ -344,7 +403,7 @@ func (a *Adapter) Open(ctx context.Context, info connectip.SessionInfo) (connect
 	if err != nil {
 		return nil, err
 	}
-	p := &packetSession{s: s, inner: inner}
+	p := &packetSession{s: s, inner: inner, closed: make(chan struct{})}
 	// A request closed while the device registration was made must not
 	// leave it behind.
 	if !s.pkt.CompareAndSwap(nil, p) {
@@ -362,11 +421,22 @@ var closedPacketPath = &packetSession{}
 type packetSession struct {
 	s     *session
 	inner connectip.BackendSession
+	// closed is closed by Close, so that it ends a held WritePacket.
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
-// WritePacket forwards a client packet. A full device drops the packet and
+// WritePacket forwards a client packet, once the request's route is published.
+// Until then it holds the packet. Those behind it wait in the transport: up to
+// 32 datagrams on HTTP/3, which drops what comes on top, and on HTTP/2 as much
+// as flow control lets the client send. A full device drops the packet and
 // counts it rather than ending the request.
 func (p *packetSession) WritePacket(pkt []byte) error {
+	select {
+	case <-p.s.routed:
+	case <-p.closed:
+		return errStopped
+	}
 	if err := p.s.stopped(); err != nil {
 		return err
 	}
@@ -392,5 +462,9 @@ func (p *packetSession) ReadPacket(ctx context.Context, buf []byte) (int, error)
 	return n, nil
 }
 
-// Close ends this request's packet registration only.
-func (p *packetSession) Close() error { return p.inner.Close() }
+// Close ends this request's packet registration only, and a WritePacket that
+// still holds its packet.
+func (p *packetSession) Close() error {
+	p.closeOnce.Do(func() { close(p.closed) })
+	return p.inner.Close()
+}
