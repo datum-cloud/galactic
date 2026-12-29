@@ -482,10 +482,13 @@ advertises it, so every flow of the workload goes to one shard.
   the routes lapse, as designed.
 - **What a shard advertises for a rule follows its table.** The prefixes the
   shard holds for the rule are advertised, less the suspended ones. A suspended
-  prefix is withdrawn in the pass that suspends it. A prefix removed from the
-  rule stays advertised until its drain deadline, `GALACTIC_NAT_EXIT_DRAIN_LIMIT`
-  after the removal, as the table keeps it claiming replies, and is then
-  withdrawn; a removed prefix that was already suspended stays withdrawn. A rule
+  prefix is withdrawn in the pass that suspends it. Only a prefix the rule lists
+  is withdrawn: a suspended prefix inside a larger advertised prefix, such as a
+  /25 inside a /24, leaves the /24 advertised, and the datapath drops the /25's
+  traffic at once. A prefix removed from the rule stays advertised until its
+  drain deadline, `GALACTIC_NAT_EXIT_DRAIN_LIMIT` after the removal, as the table
+  keeps it claiming replies, and is then withdrawn; a removed prefix that was
+  already suspended stays withdrawn. A rule
   that no longer applies, is deleted, or does not select the shard is withdrawn
   at once, and so is everything when the shard has no programmed identity. A
   rule adopted from the maps after a restart is advertised from the first pass,

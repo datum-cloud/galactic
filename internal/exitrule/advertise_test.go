@@ -1032,3 +1032,17 @@ func TestAnAdoptedRuleIsAdvertisedLessTheSpecsSuspensions(t *testing.T) {
 		t.Fatalf("advertised %v after the rule was written", got)
 	}
 }
+
+// A suspended prefix inside a larger advertised one does not withdraw the larger
+// prefix, as the guide says: only an entry equal to the suspended prefix goes.
+func TestASuspendedSubPrefixLeavesItsParentAdvertised(t *testing.T) {
+	sub := netip.MustParsePrefix("192.0.2.0/25")
+	st := &ruleState{
+		programmed: true, written: true,
+		prefixes: setOf([]netip.Prefix{netip.MustParsePrefix(v4Net)}),
+		cut:      setOf([]netip.Prefix{sub}),
+	}
+	if got := strs(st.advertisedPrefixes(t0)); !slices.Equal(got, []string{v4Net}) {
+		t.Errorf("advertised %v with %s suspended, want %s alone", got, sub, v4Net)
+	}
+}

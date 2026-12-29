@@ -573,7 +573,10 @@ func (t *ExitTables) Put(rule ExitRule, drain time.Duration) error {
 			errs = append(errs, t.settleSuspended(p, e, rule.ID, drain, deadline, now, snap, entries))
 			continue
 		}
-		if drain == 0 {
+		if deletesAtOnce(p, drain, entries) {
+			// A prefix inside one the rule keeps has nothing to drain: the kept
+			// prefix claims its replies, and a draining entry, being the longer
+			// match, would send its new flows to the shared address.
 			errs = append(errs, t.deleteAddr(p))
 			continue
 		}
@@ -697,20 +700,69 @@ func (t *ExitTables) releaseSessions(id uint32, prefixes []netip.Prefix) (int, e
 		}
 	}
 	if freed > 0 {
-		var cur uint32
-		if err := t.Sessions.Lookup(id, &cur); err != nil {
-			errs = append(errs, fmt.Errorf("natmap: nat_exit_sessions: lookup %d: %w", id, err))
-		} else {
-			next := uint32(0)
-			if cur > freed {
-				next = cur - freed
-			}
-			if err := t.Sessions.Put(id, next); err != nil {
-				errs = append(errs, fmt.Errorf("natmap: nat_exit_sessions: put %d: %w", id, err))
-			}
+		if err := t.syncSessions(id); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return int(freed), errors.Join(errs...)
+}
+
+// syncSessions writes the count of places each rule in ids holds as the number
+// of forward rows the table has for it, then counts again once and corrects any
+// rule whose rows changed in between. The datapath adds and gives back places
+// atomically, which a write from here cannot do, so this narrows the window in
+// which a place it takes is lost and does not close it. Two limits remain. The
+// datapath takes a place before it inserts the rows, so a write can undercount
+// a session still being admitted by that place, which holds until a later sync
+// of the rule. A sweep syncs only the rules it freed rows for, so a lost place
+// of a rule with no row to reap stays until one is. A scan that the datapath
+// deletes rows under can count a row twice, and the count is then too high for
+// the same time. Remove resets the count in every case.
+func (t *ExitTables) syncSessions(ids ...uint32) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	var errs []error
+	rows, err := t.forwardRows()
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if err := t.Sessions.Put(id, rows[id]); err != nil {
+			errs = append(errs, fmt.Errorf("natmap: nat_exit_sessions: put %d: %w", id, err))
+		}
+	}
+	again, err := t.forwardRows()
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	for _, id := range ids {
+		if again[id] == rows[id] {
+			continue
+		}
+		if err := t.Sessions.Put(id, again[id]); err != nil {
+			errs = append(errs, fmt.Errorf("natmap: nat_exit_sessions: put %d: %w", id, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// forwardRows counts the forward rows of every rule in the dedicated session
+// table in one scan.
+func (t *ExitTables) forwardRows() (map[uint32]uint32, error) {
+	n := map[uint32]uint32{}
+	it := t.Conns.Iterate()
+	var k natprog.NatConnKey
+	var v natprog.NatExitConnValue
+	for it.Next(&k, &v) {
+		if v.Flags&natprog.ExitRowFlagForward != 0 {
+			n[v.RuleId]++
+		}
+	}
+	if err := it.Err(); err != nil {
+		return nil, fmt.Errorf("natmap: nat_exit_conn_table: iterate: %w", err)
+	}
+	return n, nil
 }
 
 // checkBudgetSum refuses a budget for rule id that takes the sum of the active
@@ -1117,11 +1169,9 @@ func (t *ExitTables) Reap() (int, error) {
 // without this a rule whose flows use new source ports, DNS for one, would stay
 // at its budget with every session dead. It returns how many sessions it freed.
 //
-// The caller runs it periodically; nothing in this package does. A count read
-// and written here can lose a place the datapath takes or gives back in
-// between, which is why only a row this call itself deleted is counted, and
-// the count is written straight after the rows are removed. The error is at
-// most a few places for a few microseconds, and Remove resets the count.
+// The caller runs it periodically; nothing in this package does. The count is
+// written from the rows the table holds; syncSessions says what that does and
+// does not close, and Remove resets the count.
 // It does nothing when the table carries no session maps.
 func (t *ExitTables) ReapSessions() (int, error) {
 	t.mu.Lock()
@@ -1151,34 +1201,39 @@ func (t *ExitTables) ReapSessions() (int, error) {
 		return 0, fmt.Errorf("natmap: nat_exit_conn_table: iterate: %w", err)
 	}
 	var errs []error
-	freed := map[uint32]uint32{}
+	freed := map[uint32]struct{}{}
 	n := 0
 	for i, key := range dead {
-		if err := t.Conns.Delete(key); err != nil {
+		// A flow that expired and opened again since the scan has a live row
+		// under the same key, which must stay.
+		var cur natprog.NatExitConnValue
+		if err := t.Conns.Lookup(key, &cur); err != nil {
 			// A row the datapath removed meanwhile has given its place back.
+			if !errors.Is(err, ebpf.ErrKeyNotExist) {
+				errs = append(errs, fmt.Errorf("natmap: nat_exit_conn_table: lookup: %w", err))
+			}
+			continue
+		}
+		if now < cur.ExpiresNs {
+			continue
+		}
+		if err := t.Conns.Delete(key); err != nil {
 			if !errors.Is(err, ebpf.ErrKeyNotExist) {
 				errs = append(errs, fmt.Errorf("natmap: nat_exit_conn_table: delete: %w", err))
 			}
 			continue
 		}
 		if fwd[i] {
-			freed[rules[i]]++
+			freed[rules[i]] = struct{}{}
 			n++
 		}
 	}
-	for id, f := range freed {
-		var cur uint32
-		if err := t.Sessions.Lookup(id, &cur); err != nil {
-			errs = append(errs, fmt.Errorf("natmap: nat_exit_sessions: lookup %d: %w", id, err))
-			continue
-		}
-		next := uint32(0)
-		if cur > f {
-			next = cur - f
-		}
-		if err := t.Sessions.Put(id, next); err != nil {
-			errs = append(errs, fmt.Errorf("natmap: nat_exit_sessions: put %d: %w", id, err))
-		}
+	ids := make([]uint32, 0, len(freed))
+	for id := range freed {
+		ids = append(ids, id)
+	}
+	if err := t.syncSessions(ids...); err != nil {
+		errs = append(errs, err)
 	}
 	return n, errors.Join(errs...)
 }
@@ -1524,6 +1579,24 @@ func newlySuspended(entries map[netip.Prefix]uint32, snap exitSnapshot) []netip.
 		}
 	}
 	return cut
+}
+
+// deletesAtOnce reports whether a prefix the rule stopped listing goes with no
+// drain: the drain is zero, or a prefix the rule keeps covers it.
+func deletesAtOnce(p netip.Prefix, drain time.Duration, entries map[netip.Prefix]uint32) bool {
+	return drain == 0 || coveredByKept(p, entries)
+}
+
+// coveredByKept reports whether a live prefix the rule keeps, other than p,
+// contains p. A suspended entry does not cover: it cuts its addresses off.
+func coveredByKept(p netip.Prefix, entries map[netip.Prefix]uint32) bool {
+	for q, flags := range entries {
+		if q != p && flags&natprog.ExitAddrFlagSuspended == 0 && q.Bits() < p.Bits() &&
+			q.Addr().Is4() == p.Addr().Is4() && q.Contains(p.Addr()) {
+			return true
+		}
+	}
+	return false
 }
 
 // ExitStatTotals reads every nat_exit_stats counter and returns its count
