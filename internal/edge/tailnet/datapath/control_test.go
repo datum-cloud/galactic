@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/tailscale/wireguard-go/tun"
-	"tailscale.com/envknob"
 	"tailscale.com/ipn"
 	"tailscale.com/net/netns"
 	"tailscale.com/tailcfg"
@@ -25,6 +24,8 @@ import (
 	"tailscale.com/tstest/integration/testcontrol"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+
+	"go.datum.net/galactic/internal/edge/tailnet/tailnettest"
 )
 
 // timeout bounds each wait for something that should happen.
@@ -69,7 +70,7 @@ func newControl(t *testing.T, specs map[string]nodeSpec) *control {
 	t.Helper()
 	netns.SetEnabled(false)
 	t.Cleanup(func() { netns.SetEnabled(true) })
-	envknob.SetenvForTest(t, "TS_DISABLE_PORTMAPPER", "true")
+	tailnettest.DisablePortmapper()
 	c := &control{
 		t:       t,
 		derpMap: integration.RunDERPAndSTUN(t, logger.Discard, "127.0.0.1"),
