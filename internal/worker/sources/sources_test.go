@@ -171,6 +171,8 @@ func TestVPCOf(t *testing.T) {
 	}
 }
 
+const exitNS = "galactic-ns"
+
 // TestKubeExitBlocks returns a VPCAttachment's block only while an exit rule
 // that resolved it in the VPC is applied on the asked shard: a rule another
 // shard applies, one not applied anywhere, one resolved in another VPC and
@@ -184,7 +186,8 @@ func TestKubeExitBlocks(t *testing.T) {
 		return &cloudv1alpha1.VPCAttachment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "p", UID: types.UID(uid)},
 			Status: cloudv1alpha1.VPCAttachmentStatus{VPC: vpc, Node: nodeA}}
 	}
-	rule := func(name, attachment, vpc, block string, shards ...bgpv1alpha1.EgressExitRuleShardStatus) *bgpv1alpha1.EgressExitRule {
+	rule := func(name, attachment, vpc, block string,
+		shards ...bgpv1alpha1.EgressExitRuleShardStatus) *bgpv1alpha1.EgressExitRule {
 		r := &bgpv1alpha1.EgressExitRule{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "p"}}
 		r.Spec.WorkloadRef = bgpv1alpha1.EgressExitWorkloadRef{Namespace: "p", VPCRef: "vpc", VPCAttachmentRef: attachment}
 		r.Status.Resolved = &bgpv1alpha1.EgressExitRuleResolved{VPC: vpc, Block: block}
@@ -205,7 +208,7 @@ func TestKubeExitBlocks(t *testing.T) {
 		rule("r5", "b1", vpcA, "2001:db8:0:5::/96", applied("s1")),
 		rule("r6", "a1", vpcA, "not-a-prefix", applied("s1")),
 	).Build()
-	k := Kube{Reader: c, Namespace: "galactic-system"}
+	k := Kube{Reader: c, Namespace: exitNS}
 	ctx := context.Background()
 
 	got, err := k.ExitBlocks(ctx, vpcA, "s1")
