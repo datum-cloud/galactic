@@ -6,6 +6,7 @@ package listener
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,8 +22,43 @@ import (
 // and waits for its NetworkServices.
 func (f *fixture) acceptedListenerWithWait(wait time.Duration) *galacticv1alpha1.EdgeService {
 	f.t.Helper()
+	return f.acceptedListenerWithClock(wait, nil)
+}
+
+// offsetClock is the wall clock plus an offset a test moves forward, so that the
+// controllers see a deadline pass without the test waiting for it.
+type offsetClock struct{ offset atomic.Int64 }
+
+func (c *offsetClock) now() time.Time { return time.Now().Add(time.Duration(c.offset.Load())) }
+
+func (c *offsetClock) advance(d time.Duration) { c.offset.Add(int64(d)) }
+
+// nudge changes the listener's annotations, which the controller sees as an
+// event and answers with a pass at the clock's current time.
+func (f *fixture) nudge(name string) {
+	f.t.Helper()
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var l galacticv1alpha1.EdgeListener
+		if err := f.admin.Get(context.Background(), client.ObjectKey{Namespace: gatewayNS, Name: name}, &l); err != nil {
+			return err
+		}
+		if l.Annotations == nil {
+			l.Annotations = map[string]string{}
+		}
+		l.Annotations["test/nudge"] = time.Now().Format(time.RFC3339Nano)
+		return f.admin.Update(context.Background(), &l)
+	}); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// acceptedListenerWithClock is acceptedListenerWithWait with the controllers
+// reading now as the wall clock, or time.Now when it is nil.
+func (f *fixture) acceptedListenerWithClock(wait time.Duration, now func() time.Time) *galacticv1alpha1.EdgeService {
+	f.t.Helper()
 	cfg := f.listenerConfig()
 	cfg.AdmissionWait = wait
+	cfg.Now = now
 	f.start(cfg)
 	vpc := f.readyVPC()
 	svc := f.newService(ingressSvc, vpc, []string{SocketAccess, PublicListener}, nil)
@@ -78,9 +114,10 @@ func TestAdmissionWaitCountsFromWaitStart(t *testing.T) {
 	// A condition's time has one-second resolution, so the wait is up to a
 	// second shorter than this; never watches for two.
 	const wait = 6 * time.Second
+	clock := &offsetClock{}
 	f := startAPI(t)
-	svc := f.acceptedListenerWithWait(wait)
-	time.Sleep(wait + time.Second)
+	svc := f.acceptedListenerWithClock(wait, clock.now)
+	clock.advance(wait + time.Second)
 	f.staleAdmission(svc)
 	f.expectCondition(publicListener, galacticv1alpha1.EdgeListenerAccepted, metav1.ConditionTrue,
 		galacticv1alpha1.EdgeListenerReasonAwaitingAdmission)
@@ -88,6 +125,8 @@ func TestAdmissionWaitCountsFromWaitStart(t *testing.T) {
 		status, _ := f.acceptance(publicListener)
 		return status == metav1.ConditionFalse
 	})
+	clock.advance(wait + time.Second)
+	f.nudge(publicListener)
 	f.expectCondition(publicListener, galacticv1alpha1.EdgeListenerAccepted, metav1.ConditionFalse,
 		galacticv1alpha1.EdgeListenerReasonAwaitingAdmission)
 }
