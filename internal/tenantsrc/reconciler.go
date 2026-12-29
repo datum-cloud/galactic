@@ -203,6 +203,9 @@ type Reconciler struct {
 	// lateRows counts the enforced rows this reconciler wrote for a new
 	// attachment of an already enforced VPC; guarded by passMu.
 	lateRows uint64
+	// written is the rows the last successful table write left in place, which
+	// RowsLost compares the table with; guarded by passMu.
+	written map[uint32]tenantsrcmap.Block
 
 	mu   sync.RWMutex
 	snap Snapshot
@@ -369,6 +372,8 @@ func (r *Reconciler) Reconcile(ctx context.Context) (Result, error) {
 		return res, err
 	}
 
+	r.written = desired
+
 	slices.SortFunc(statuses, func(a, b AttachmentStatus) int {
 		if a.VPC != b.VPC {
 			return strings.Compare(a.VPC, b.VPC)
@@ -405,6 +410,30 @@ func (r *Reconciler) Reconcile(ctx context.Context) (Result, error) {
 		}
 	}
 	return res, nil
+}
+
+// RowsLost reports whether the table no longer holds a row the last pass wrote,
+// or holds it changed, as after a row was removed from the live map. No event
+// reports that, and until a pass writes the row again the attachment's
+// advertisement still says the source address is checked, so the caller probes
+// with this and runs a pass when it is true. Before the first pass nothing was written, so
+// nothing is lost.
+func (r *Reconciler) RowsLost() (bool, error) {
+	r.passMu.Lock()
+	defer r.passMu.Unlock()
+	if len(r.written) == 0 {
+		return false, nil
+	}
+	have, err := r.opts.Table.ListBlocks()
+	if err != nil {
+		return false, err
+	}
+	for ifindex, want := range r.written {
+		if got, ok := have[ifindex]; !ok || got != want {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // Eligibility reports whether the check covers the attachment, from the last
