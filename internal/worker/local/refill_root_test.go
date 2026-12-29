@@ -146,7 +146,7 @@ func TestRefillKeepsRunningProgramsRoot(t *testing.T) {
 			}
 			err = k2.ensureFilter(l, filterLinkRx, true)
 			if _, planned := dirtyDetail(err); !planned {
-				return fmt.Errorf("VPC %s: the held filter's dry-run swap is %v, want a planned change", v.vpc, err)
+				return fmt.Errorf("VPC %s: the held filter's dry-run swap is not a planned change: %w", v.vpc, err)
 			}
 			return nil
 		})
