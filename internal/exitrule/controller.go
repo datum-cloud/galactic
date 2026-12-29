@@ -93,9 +93,14 @@ type Shard struct {
 	// DedicatedDisabled is the shard's dedicated egress gate, from
 	// spec.disableDedicatedEgress; see gate.go.
 	DedicatedDisabled bool
-	ServesIPv4        bool
-	ServesIPv6        bool
-	TenantArg         uint16
+	// Retired is set by the pass, not by the shard source: the shard is
+	// draining and past its hold. It no longer advertises its rules' prefixes,
+	// so it holds no entry for them either and claims no reply; see
+	// retiredShards.
+	Retired    bool
+	ServesIPv4 bool
+	ServesIPv6 bool
+	TenantArg  uint16
 }
 
 // ShardSource returns this node's EgressShard, and false when there is none
@@ -198,6 +203,11 @@ type Controller struct {
 	// next drain limit it reports.
 	advisor    *exitplacement.Advisor
 	advRecheck time.Time
+	// drainLimit is the hold of a draining shard that publishes none, and
+	// retireAt is the instant the nearest running hold of a draining shard
+	// ends, which no event reports.
+	drainLimit time.Duration
+	retireAt   time.Time
 	// fence is the set of platform addresses a rule's prefixes must not overlap,
 	// read at the start of each pass.
 	fence *platformFence
@@ -236,7 +246,7 @@ func New(opt Options) *Controller {
 	}
 	return &Controller{
 		opt: opt, states: map[types.NamespacedName]*ruleState{}, ids: map[uint32]bool{},
-		unmarked: map[string]time.Time{}, advisor: advisor,
+		unmarked: map[string]time.Time{}, advisor: advisor, drainLimit: limit,
 		kickCh: make(chan struct{}, 1),
 	}
 }
@@ -541,7 +551,7 @@ func selectingShards(r *bgpv1alpha1.EgressExitRule, own Shard, shards []bgpv1alp
 		return nil
 	}
 	set := map[string]struct{}{}
-	if selects(r, own) && !own.DedicatedDisabled {
+	if selects(r, own) && !own.DedicatedDisabled && !own.Retired {
 		set[own.Name] = struct{}{}
 	}
 	for i := range shards {
@@ -636,6 +646,12 @@ func (c *Controller) syncPass(ctx context.Context) (Result, error) {
 	if err := c.opt.Client.List(ctx, &shardList); err != nil {
 		return res, fmt.Errorf("list EgressShards: %w", err)
 	}
+	// A draining shard past its hold is withdrawn from every ranking, so no
+	// reply reaches it by design; it must not claim one either, since it holds
+	// no session a reply to a newer flow could match. It programs nothing, as
+	// a rule it does not select, and the rules stop waiting on it.
+	var selecting []bgpv1alpha1.EgressShard
+	selecting, shard.Retired, c.retireAt = c.withoutRetired(shardList.Items, shard.Name, now)
 	fence, err := loadFence(ctx, c.opt.Client, shardList.Items)
 	if err != nil {
 		return res, err
@@ -703,7 +719,7 @@ func (c *Controller) syncPass(ctx context.Context) (Result, error) {
 	}
 
 	for _, r := range rules {
-		selected := selectingShards(r, shard, shardList.Items)
+		selected := selectingShards(r, shard, selecting)
 		out := outcomes[keyOf(r)]
 		out.gateOff = allSelectingGated(r, shard, shardList.Items)
 		if err := c.writeStatus(ctx, r, shard, liveShards, selected, out); err != nil {
@@ -778,7 +794,7 @@ func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule,
 	}
 	st.obj = r
 
-	if gated := shard.DedicatedDisabled; gated || !selects(r, shard) {
+	if gated := shard.DedicatedDisabled; gated || shard.Retired || !selects(r, shard) {
 		if err := c.drop(key, st); err != nil {
 			return outcome{reason: ReasonWriteFailed, message: err.Error()}, nil, true
 		}
@@ -1061,6 +1077,7 @@ func (c *Controller) next() time.Time {
 		consider(st.graceUntil)
 	}
 	consider(c.advRecheck)
+	consider(c.retireAt)
 	now := c.opt.Now()
 	for _, first := range c.unmarked {
 		if end := first.Add(peerGrace); end.After(now) {
@@ -1095,3 +1112,33 @@ func (c *Controller) reapDue(now time.Time) error {
 // SweepSessions removes expired dedicated sessions and gives their places
 // back to their rules.
 func (c *Controller) SweepSessions() (int, error) { return c.opt.Table.ReapSessions() }
+
+// withoutRetired returns the shards that still hold dedicated rules: those not
+// draining past their hold. It also says whether the shard named own is itself
+// past its hold, and when the nearest hold still running ends. A drain whose
+// start the shard has not published yet is not counted as ended.
+func (c *Controller) withoutRetired(shards []bgpv1alpha1.EgressShard, own string, now time.Time,
+) (kept []bgpv1alpha1.EgressShard, ownRetired bool, nextEnd time.Time) {
+	for i := range shards {
+		s := &shards[i]
+		if !s.Spec.Drain || s.Status.DrainStartTime == nil {
+			kept = append(kept, *s)
+			continue
+		}
+		es := exitplacement.Shard{
+			Draining: true, DrainStart: s.Status.DrainStartTime.Time, DrainHold: exitplacement.PublishedHold(s),
+		}
+		retired, end := es.RetiredBy(now, c.drainLimit)
+		if !retired {
+			kept = append(kept, *s)
+			if nextEnd.IsZero() || end.Before(nextEnd) {
+				nextEnd = end
+			}
+			continue
+		}
+		if s.Name == own {
+			ownRetired = true
+		}
+	}
+	return kept, ownRetired, nextEnd
+}

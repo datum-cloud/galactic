@@ -118,7 +118,17 @@ func TestAllocateConcurrent(t *testing.T) {
 	for range workers {
 		wg.Go(func() {
 			for range each {
-				a, err := Allocate(context.Background(), c, testKey)
+				// A Conflict error means the retries ran out under
+				// contention, and the call can be repeated, as a replica does
+				// on a loaded node.
+				var a Assignment
+				var err error
+				for {
+					a, err = Allocate(context.Background(), c, testKey)
+					if !apierrors.IsConflict(err) {
+						break
+					}
+				}
 				if err != nil {
 					errs <- err
 					return

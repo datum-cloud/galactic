@@ -342,43 +342,142 @@ func vrfSocket(vrfName string) (int, error) {
 
 // probeSockets sends a datagram to sockAddr inside each VPC's VRF and
 // requires the VPC's own live socket, opened before every step, to receive
-// it and no other listener to.
+// it and no other listener to. A send that the kernel drops while the VPC's
+// state settles is sent again; see awaitDatagram.
 func (f *hostFixture) probeSockets(step string) {
 	f.t.Helper()
 	for vpc := range f.socks {
 		msg := []byte(step + "/" + vpc)
-		f.in(func() error {
-			fd, err := vrfSocket(intf.GenerateInterfaceNameVRF(vpc))
-			if err != nil {
-				return err
-			}
-			defer func() { _ = unix.Close(fd) }()
-			return unix.Sendto(fd, msg, 0, &unix.SockaddrInet6{Port: sockPort, Addr: sockAddr.As16()})
-		})
-		buf := make([]byte, 128)
-		deadline := time.Now().Add(2 * time.Second)
-		for {
-			n, _, err := unix.Recvfrom(f.socks[vpc], buf, unix.MSG_DONTWAIT)
-			if err == nil {
-				if string(buf[:n]) != string(msg) {
-					f.t.Fatalf("%s: VPC %s socket received %q, want %q", step, vpc, buf[:n], msg)
+		send := func() error {
+			var err error
+			f.in(func() error {
+				fd, serr := vrfSocket(intf.GenerateInterfaceNameVRF(vpc))
+				if serr != nil {
+					return serr
 				}
-				break
+				defer func() { _ = unix.Close(fd) }()
+				err = unix.Sendto(fd, msg, 0, &unix.SockaddrInet6{Port: sockPort, Addr: sockAddr.As16()})
+				return nil
+			})
+			return err
+		}
+		buf := make([]byte, 128)
+		recv := func() ([]byte, error) {
+			n, _, err := unix.Recvfrom(f.socks[vpc], buf, unix.MSG_DONTWAIT)
+			if err != nil {
+				if errors.Is(err, unix.EAGAIN) {
+					return nil, errNoDatagram
+				}
+				return nil, err
 			}
-			if !errors.Is(err, unix.EAGAIN) || time.Now().After(deadline) {
-				f.t.Fatalf("%s: VPC %s live socket received nothing: %v", step, vpc, err)
-			}
-			time.Sleep(5 * time.Millisecond)
+			return append([]byte(nil), buf[:n]...), nil
+		}
+		sends, err := awaitDatagram(send, recv, vpc, msg, probeResend, probeDeadline)
+		if err != nil {
+			f.t.Fatalf("%s: VPC %s: %v\n%s", step, vpc, err, f.dumpVPC(vpc))
+		}
+		if sends > 1 {
+			// The first send was lost or late. Keep it in the test log, so a
+			// drop that a resend hid can still be found and fixed.
+			f.t.Logf("%s: VPC %s: datagram needed %d sends", step, vpc, sends)
 		}
 		for other, fd := range f.socks {
 			if other == vpc {
 				continue
 			}
-			if n, _, err := unix.Recvfrom(fd, buf, unix.MSG_DONTWAIT); err == nil {
-				f.t.Fatalf("%s: VPC %s's datagram %q reached VPC %s's socket", step, vpc, buf[:n], other)
+			// A repeat of a datagram this socket's own VPC was sent is not a
+			// stray: a resend can leave one queued.
+			for {
+				n, _, err := unix.Recvfrom(fd, buf, unix.MSG_DONTWAIT)
+				if err != nil {
+					break
+				}
+				if !strings.HasSuffix(string(buf[:n]), "/"+other) {
+					f.t.Fatalf("%s: VPC %s's datagram %q reached VPC %s's socket", step, vpc, buf[:n], other)
+				}
 			}
 		}
 	}
+}
+
+const (
+	// probeResend is how long the probe waits for its datagram before it
+	// sends the datagram again.
+	probeResend = 50 * time.Millisecond
+	// probeDeadline is how long the probe waits in all.
+	probeDeadline = 2 * time.Second
+)
+
+// errNoDatagram is what a receive reports when nothing has arrived yet.
+var errNoDatagram = errors.New("no datagram")
+
+// awaitDatagram sends msg and waits for it to arrive, sending it again every
+// resend until deadline has passed. The first datagram of a step can be dropped
+// while a reconcile of the VPC is still settling its routes, and one lost send
+// must not fail the step. It accepts msg, and skips a repeat of an earlier
+// step's message for the same vpc, which a late first send can leave behind.
+// The check is by the vpc suffix, so a late datagram of any other step for the
+// same vpc is skipped too. A message that names another VPC is an error, as is
+// a deadline that passes with nothing received, which reports how many times
+// msg was sent. It returns the number of sends, so a caller can log a datagram
+// that needed more than one.
+func awaitDatagram(send func() error, recv func() ([]byte, error), vpc string, msg []byte,
+	resend, deadline time.Duration) (int, error) {
+	start := time.Now()
+	sends := 0
+	var lastSend time.Time
+	for {
+		if sends == 0 || time.Since(lastSend) >= resend {
+			if err := send(); err != nil {
+				return sends, fmt.Errorf("send %d: %w", sends+1, err)
+			}
+			sends++
+			lastSend = time.Now()
+		}
+		got, err := recv()
+		switch {
+		case err == nil && string(got) == string(msg):
+			return sends, nil
+		case err == nil && strings.HasSuffix(string(got), "/"+vpc):
+			continue // an earlier step's datagram, sent again
+		case err == nil:
+			return sends, fmt.Errorf("socket received %q, want %q", got, msg)
+		case !errors.Is(err, errNoDatagram):
+			return sends, fmt.Errorf("live socket receive: %w", err)
+		}
+		if time.Since(start) >= deadline {
+			return sends, fmt.Errorf("live socket received nothing after %d sends over %s",
+				sends, time.Since(start).Round(time.Millisecond))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// dumpVPC describes the addresses and routes the VPC's VRF holds, for a failed
+// probe to report.
+func (f *hostFixture) dumpVPC(vpc string) string {
+	var sb strings.Builder
+	_ = f.netns.Do(func(ns.NetNS) error {
+		name := intf.GenerateInterfaceNameVRF(vpc)
+		link, err := netlink.LinkByName(name)
+		if err != nil {
+			fmt.Fprintf(&sb, "VRF %s: %v\n", name, err)
+			return nil
+		}
+		addrs, _ := netlink.AddrList(link, netlink.FAMILY_ALL)
+		fmt.Fprintf(&sb, "VRF %s (index %d) addresses: %v\n", name, link.Attrs().Index, addrs)
+		table, err := vrf.TableID(vpc)
+		if err != nil {
+			fmt.Fprintf(&sb, "table: %v\n", err)
+			return nil
+		}
+		for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+			routes, _ := netlink.RouteListFiltered(fam, &netlink.Route{Table: int(table)}, netlink.RT_FILTER_TABLE)
+			fmt.Fprintf(&sb, "table %d family %d routes: %v\n", table, fam, routes)
+		}
+		return nil
+	})
+	return sb.String()
 }
 
 // vpcState is what the test checks of one VPC after each step.

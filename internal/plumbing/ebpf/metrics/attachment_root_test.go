@@ -20,6 +20,9 @@ import (
 	"go.datum.net/galactic/internal/plumbing/nldump"
 )
 
+// directionRepeats is how many fresh-namespace transfers the repeated test runs.
+const directionRepeats = 20
+
 const (
 	directionVPC        = "kV7"
 	directionAttachment = "abc"
@@ -58,7 +61,21 @@ func requireRoot(t *testing.T) {
 // receive_bytes_total to count what the host side sent toward it.
 func TestAttachmentCollector_DirectionOnRealVeth(t *testing.T) {
 	requireRoot(t)
+	runDirectionTransfer(t)
+}
 
+// TestAttachmentCollector_DirectionOnRealVethRepeated runs the transfer in
+// fresh namespaces many times. Every run starts with cold neighbor tables, the
+// state a loaded runner turned into a short read, so a single pass proves little.
+func TestAttachmentCollector_DirectionOnRealVethRepeated(t *testing.T) {
+	requireRoot(t)
+	for i := range directionRepeats {
+		t.Run(fmt.Sprintf("run%02d", i), runDirectionTransfer)
+	}
+}
+
+func runDirectionTransfer(t *testing.T) {
+	t.Helper()
 	hostNS, err := ns.TempNetNS()
 	if err != nil {
 		t.Fatalf("create host netns: %v", err)
@@ -82,6 +99,8 @@ func TestAttachmentCollector_DirectionOnRealVeth(t *testing.T) {
 	}
 	waitForDAD(t, hostNS, hostName, directionHostAddr.IP)
 	waitForDAD(t, instanceNS, "peer0", directionInstanceAddr.IP)
+	pinNeighbor(t, hostNS, hostName, instanceNS, "peer0", directionInstanceAddr.IP)
+	pinNeighbor(t, instanceNS, "peer0", hostNS, hostName, directionHostAddr.IP)
 
 	before := gatherDirection(t, hostNS)
 	sendUDP(t, instanceNS, hostNS, directionHostAddr.IP, instanceSendBytes)
@@ -171,6 +190,43 @@ func waitForDAD(t *testing.T, netns ns.NetNS, link string, ip net.IP) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("%s on %s not usable after 5s", ip, link)
+}
+
+// pinNeighbor adds a permanent neighbor entry in netns for ip, the address on
+// the other end of the veth, so the first datagram needs no neighbor discovery.
+// Without it the kernel queues datagrams for an unresolved neighbor in a
+// buffer of about 212992 bytes, which holds 92 of the 1000 byte datagrams; on
+// a loaded runner discovery can outlast the burst and the rest are dropped.
+func pinNeighbor(t *testing.T, netns ns.NetNS, link string, peerNS ns.NetNS, peerLink string, ip net.IP) {
+	t.Helper()
+	var mac net.HardwareAddr
+	err := peerNS.Do(func(ns.NetNS) error {
+		l, err := netlink.LinkByName(peerLink)
+		if err != nil {
+			return err
+		}
+		mac = l.Attrs().HardwareAddr
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("read the address of %s: %v", peerLink, err)
+	}
+	err = netns.Do(func(ns.NetNS) error {
+		l, err := netlink.LinkByName(link)
+		if err != nil {
+			return err
+		}
+		return netlink.NeighSet(&netlink.Neigh{
+			LinkIndex:    l.Attrs().Index,
+			Family:       netlink.FAMILY_V6,
+			State:        netlink.NUD_PERMANENT,
+			IP:           ip,
+			HardwareAddr: mac,
+		})
+	})
+	if err != nil {
+		t.Fatalf("add a neighbor entry for %s on %s: %v", ip, link, err)
+	}
 }
 
 // sendUDP sends total payload bytes from fromNS to dst, a socket listening in

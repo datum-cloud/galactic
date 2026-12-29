@@ -134,8 +134,9 @@ workload leaves from the shared IPv6 address.
 
 - A new flow whose selected address is in no entry leaves from the shared
   address, the same as before the rule. The shard counts these packets as
-  `fallback_shared`, one per packet, in its `nat_exit_stats` map. Nothing
-  reads that counter outside tests, so no metric or status shows it. A flow of
+  `fallback_shared`, one per packet, and exports the total as
+  `galactic_nat_exit_events_total{event="fallback_shared"}`. The count is for
+  the whole shard, not per rule, and no status field shows it. A flow of
   another destination class is not affected.
 - A workload with no rule leaves from the shared address. Nothing about the
   workload changes.
@@ -354,7 +355,13 @@ must be between 1 and 32768.
    counted in `galactic_nat_drops_total{reason="exit_budget"}`. No other rule
    and no shared session is affected.
 
-Watch `exit_budget` per shard. A steady rate means the workload needs a larger
+Watch `galactic_nat_exit_rule_sessions` against
+`galactic_nat_exit_rule_session_budget` for each rule, and
+`galactic_nat_exit_rule_refused_total{reason="budget"}` for its refusals.
+`rule` is the datapath's rule slot, not the rule name. The per-rule series are
+bounded by the 16384 slots and carry no other label. A rule that is removed
+has no series at the next scrape. `exit_budget` in `galactic_nat_drops_total`
+gives the shard's total. A steady rate means the workload needs a larger
 budget or fewer connections. Raising the budget needs a shard restart, and
 the sum rule applies to the new value. Expired sessions are reaped every 30
 seconds, so short flows on many source ports do not hold a rule at its budget.
@@ -500,7 +507,10 @@ ordinary egress uses.
   is the shard's `GALACTIC_NAT_EXIT_HOLD_DRAIN` (default `5m`, at most `1h`).
   A node uses its own `GALACTIC_CNI_EGRESS_DEDICATED_DRAIN` only for a shard
   that publishes no hold. Use a drain, not the feature gate, to move tenants
-  without resetting them.
+  without resetting them. When the hold ends the shard removes the entries of
+  every rule at once, as it does for a rule it no longer selects, and claims no
+  reply to a dedicated address: the packet goes to the host instead of being
+  dropped as `no_return_conn`.
 - **Some flows fall back to the shared address.** A new flow that selects a
   draining address, or a flow of a rule that is not in effect, leaves from the
   shared address. A flow that selects a suspended address is dropped.
@@ -508,7 +518,10 @@ ordinary egress uses.
   shard that receives a ruled workload's flow translates it from the dedicated
   address whether or not it advertises that address. The reply goes to the
   advertising shard, which has no session and drops it (`nat66_no_return_conn`
-  or `nat64_no_return_conn`).
+  or `nat64_no_return_conn`). A shard that holds an entry for the
+  address and receives a reply with no session drops it. A draining shard past
+  its hold holds no entry, so a reply that still reaches it passes to the host
+  untouched and counts nothing.
 
 See [draining and removing a shard](active-active.md#draining-and-removing-a-shard).
 

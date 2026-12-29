@@ -110,12 +110,13 @@ func newPlainRoutes(report func(int)) *plainRoutes {
 	}
 }
 
-// set records origin's gateway for prefix, makes it prefix's next hop and
-// wakes run.
-func (p *plainRoutes) set(prefix netip.Prefix, origin string, gateway net.IP) {
+// set records origin's gateway and rank for prefix, makes the best-ranked
+// originator's gateway prefix's next hop and wakes run.
+func (p *plainRoutes) set(prefix netip.Prefix, origin string, gateway net.IP, rank routeRank) {
 	p.mu.Lock()
-	// A plain route takes one next hop: the most recently advertised.
-	p.desired[prefix] = p.origins.add(prefix, origin, gateway)[0]
+	// A plain route takes one next hop: the best-ranked originator's, and among
+	// equals the most recently advertised.
+	p.desired[prefix] = p.origins.add(prefix, origin, gateway, rank)[0]
 	delete(p.withdrawn, prefix)
 	p.mu.Unlock()
 	p.wake()

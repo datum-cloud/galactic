@@ -48,13 +48,23 @@ type CustomerControl struct {
 	served     map[key.NodePublic][]netip.Prefix
 }
 
+var disablePortmapper sync.Once
+
+// DisablePortmapper turns the Tailscale port mapper off for the rest of the
+// process. A test cannot restore the setting at its end: a port mapper
+// goroutine that outlives a closed client can still read it, which the race
+// detector reports as a race with the restore.
+func DisablePortmapper() {
+	disablePortmapper.Do(func() { envknob.Setenv("TS_DISABLE_PORTMAPPER", "true") })
+}
+
 // New starts a control server that accepts only authKey and grants the
 // tags. It stops when t ends.
 func New(t testing.TB, authKey string, tags ...string) *CustomerControl {
 	t.Helper()
 	netns.SetEnabled(false)
 	t.Cleanup(func() { netns.SetEnabled(true) })
-	envknob.SetenvForTest(t, "TS_DISABLE_PORTMAPPER", "true")
+	DisablePortmapper()
 	c := &CustomerControl{
 		advertised: map[key.NodePublic][]netip.Prefix{},
 		hostnames:  map[key.NodePublic]string{},

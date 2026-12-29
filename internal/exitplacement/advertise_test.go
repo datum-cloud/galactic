@@ -264,3 +264,30 @@ func TestMEDLadderOrdersEveryRungLikeThePreferenceLadder(t *testing.T) {
 		}
 	}
 }
+
+func TestShardRetiredByIsDrainingPastItsHold(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	limit := 5 * time.Minute
+	draining := Shard{Draining: true, DrainStart: start}
+	published := Shard{Draining: true, DrainStart: start, DrainHold: time.Minute}
+	for _, tc := range []struct {
+		name    string
+		shard   Shard
+		now     time.Time
+		retired bool
+		at      time.Time
+	}{
+		{"not draining", Shard{DrainStart: start}, start.Add(time.Hour), false, time.Time{}},
+		{"drain start not published", Shard{Draining: true}, start.Add(time.Hour), false, time.Time{}},
+		{"inside the fallback hold", draining, start.Add(limit - time.Second), false, start.Add(limit)},
+		{"at the fallback hold", draining, start.Add(limit), true, start.Add(limit)},
+		{"published hold wins", published, start.Add(time.Minute), true, start.Add(time.Minute)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			retired, at := tc.shard.RetiredBy(tc.now, limit)
+			if retired != tc.retired || !at.Equal(tc.at) {
+				t.Errorf("RetiredBy = %v, %v; want %v, %v", retired, at, tc.retired, tc.at)
+			}
+		})
+	}
+}
