@@ -244,6 +244,16 @@ type Module interface {
 	Read(ctx context.Context, scope Scope) (State, error)
 }
 
+// Settler is implemented by a module that holds a change back until Worker has
+// reconciled every scope once after a start, such as Local while it refills a
+// map it recreated.
+type Settler interface {
+	// Settled tells the module every scope has reconciled, or that Worker
+	// stopped waiting for the ones that did not. Worker reconciles every
+	// scope again afterwards.
+	Settled()
+}
+
 // HandoffInterface is an interface a module created for a claim's handoff,
 // reported to the claim's owner.
 type HandoffInterface struct {

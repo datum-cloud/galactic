@@ -138,6 +138,11 @@ type Kernel struct {
 	// swept is set once a stale local_rx left by an earlier Worker on a
 	// device that is no longer a receiver has been looked for.
 	swept bool
+	// refill is set when, as the Kernel loaded, a Local filter on the host
+	// ran a program that reads a Local map this build replaced; settled is
+	// set once the Worker has reconciled every scope since. Until then Local
+	// leaves running programs in place (holding).
+	refill, settled bool
 	// ifindexVRF and nodeSrc are galactic-cni's pinned
 	// ifindex_vrf_table and node_src_addr_table, for a pair's tenant SID.
 	ifindexVRF, nodeSrc *ebpf.Map
@@ -204,6 +209,7 @@ func (k *Kernel) open() (*localprog.Objects, *egressroutemap.EgressRouteTable, e
 			ids[name] = id
 		}
 		k.objs, k.progIDs, k.loadErr = objs, ids, nil
+		k.refill = k.refillPending(ids)
 	}
 	if k.routes == nil {
 		t, c, err := egressroutemap.OpenPinnedEgressRouteTable(k.PinDir)
@@ -269,6 +275,12 @@ func (k *Kernel) filterCurrent(ifindex int, name string) (bool, error) {
 func (k *Kernel) ensureFilter(link netlink.Link, name string, dry bool) error {
 	ok, err := k.filterCurrent(link.Attrs().Index, name)
 	if err != nil || ok {
+		return err
+	}
+	// While a replaced Local map refills, the program already running keeps
+	// the rows it was loaded with. Swapping it for this build's would send
+	// every scope that has not reconciled yet through an empty map.
+	if held, err := k.holdsFilter(link.Attrs().Index); err != nil || held {
 		return err
 	}
 	if dry {
@@ -644,6 +656,11 @@ func (k *Kernel) purgeFlows() error {
 	if err != nil {
 		return err
 	}
+	if k.holding() {
+		// A recreated lt_link holds only the scopes reconciled so far; the
+		// other scopes' flows are still live.
+		return nil
+	}
 	links, err := u32Keys(objs.Maps.Link)
 	if err != nil {
 		return err
@@ -827,6 +844,12 @@ func (k *Kernel) ensureReceivers(want, dry bool) error {
 	if err != nil {
 		return err
 	}
+	if k.holding() {
+		// The rows that say whether local_rx is wanted (lt_tap) and where
+		// it replies (lt_rx) refill as scopes reconcile; the running
+		// local_rx stays as it is until then.
+		return nil
+	}
 	h, err := readHost()
 	if err != nil {
 		return err
@@ -860,6 +883,13 @@ func (k *Kernel) ensureReceivers(want, dry bool) error {
 			continue
 		}
 		now[r.name] = struct{}{}
+		if !dry {
+			// The reply row goes first: a local_rx swapped in with no row
+			// for its device drops what it receives.
+			if err := k.ensureReplyRow(objs.Maps.Rx, r, false); err != nil {
+				return err
+			}
+		}
 		if err := k.ensureFilter(h.byIdx[r.idx], filterRx, dry); err != nil {
 			// A device Local has not served yet is new, not drift.
 			if d, ok := errors.AsType[*dirtyError](err); ok {

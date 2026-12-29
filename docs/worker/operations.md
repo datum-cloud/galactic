@@ -75,6 +75,17 @@ to the uplinks (the lab uses `eth0 bond+`). Worker creates links named
 `G<VPC><key>N`, `T`, `R` and `P`, and a device pattern that matches them breaks
 Local delivery.
 
+### Upgrade Worker across a Local map layout change
+
+A Worker build that changes the layout of a pinned Local map (`lt_*`) creates
+the map again, empty. The programs already on the node's interfaces keep
+forwarding from the map they hold, and Worker leaves them in place until every
+scope has reconciled once and refilled the new map. It then swaps in the new
+programs on its next reconcile of each scope. If a scope keeps failing, Worker
+swaps after five minutes and that scope's traffic drops until
+it reconciles. Until the swap, a change to a scope's claims reaches the new map
+but not the running programs.
+
 ### Roll out ingress sidecars separately
 
 The installer preserves the return path for a legacy `galactic-vrf` sidecar

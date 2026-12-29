@@ -106,6 +106,10 @@ func New(cfg Config) (*Module, error) {
 // Name implements module.Module.
 func (m *Module) Name() string { return Name }
 
+// Settled implements module.Settler: Local stops holding the programs it
+// found running, and the Worker's next reconcile of each scope swaps them.
+func (m *Module) Settled() { m.cfg.Kernel.Settle() }
+
 // Mode implements module.Module.
 func (m *Module) Mode() workerv1alpha1.Mode { return workerv1alpha1.Mode_MODE_LOCAL }
 
