@@ -149,12 +149,14 @@ func (k *Kernel) noteRefill(progIDs map[string]ebpf.ProgramID) {
 		log = slog.Default()
 	}
 	if err != nil {
-		log.Warn("could not tell whether a running Local program reads a replaced map; holding programs back", "error", err)
+		log.Warn("could not tell whether a running Local program reads a replaced map; holding programs back",
+			"error", err)
 	}
 	k.refill = pending
 	if pending {
 		k.holdUntil = k.clock().Add(refillHoldMax)
-		log.Info("a running Local program reads a Local map this build replaced; holding programs back until every scope has reconciled")
+		log.Info("a running Local program reads a Local map this build replaced; " +
+			"holding programs back until every scope has reconciled")
 	}
 }
 

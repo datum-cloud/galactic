@@ -50,6 +50,26 @@ func (r *rig) reconcileWith(mod *Module, vpc string, claims []module.Claim) {
 	})
 }
 
+// planWith plans claims for vpc through mod and returns the change's drift
+// detail, which is empty for a planned change, and whether the plan is empty.
+func (r *rig) planWith(mod *Module, vpc string, claims []module.Claim) (string, bool) {
+	r.t.Helper()
+	var detail string
+	empty := false
+	r.in(r.node, func() error {
+		ch, err := mod.Plan(context.Background(), module.Scope{VPC: vpc}, claims)
+		if err != nil {
+			return err
+		}
+		empty = ch.Empty()
+		if d, ok := ch.(module.DriftDescriber); ok {
+			detail, _ = d.Drift()
+		}
+		return nil
+	})
+	return detail, empty
+}
+
 // linkRow reports whether k's lt_link holds a row for ifindex.
 func linkRow(t *testing.T, k *Kernel, ifindex int) bool {
 	t.Helper()
@@ -134,6 +154,12 @@ func TestRefillKeepsRunningProgramsRoot(t *testing.T) {
 	}
 
 	mod2.Settled()
+	// The swap follows from the refill: it is a planned change, not drift.
+	for _, v := range r.vpcs {
+		if detail, empty := r.planWith(mod2, v.vpc, r.claims(v)); empty || detail != "" {
+			t.Fatalf("VPC %s plans %q (empty %t) after the Worker settled, want a planned change", v.vpc, detail, empty)
+		}
+	}
 	for _, v := range r.vpcs {
 		r.reconcileWith(mod2, v.vpc, r.claims(v))
 	}

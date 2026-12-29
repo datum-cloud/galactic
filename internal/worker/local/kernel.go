@@ -294,8 +294,10 @@ func (k *Kernel) ensureFilter(link netlink.Link, name string, dry bool) error {
 		err := dirty("filter %s is not current on %s", name, link.Attrs().Name)
 		if d, ok := errors.AsType[*dirtyError](err); ok && k.refilled() {
 			// Swapping in a program that was held back follows from the
-			// refill, not from drift.
-			d.planned = true
+			// refill, not from drift. A filter that is gone is drift.
+			if _, _, running, lerr := attach.LocalFilter(link.Attrs().Index); lerr == nil && running {
+				d.planned = true
+			}
 		}
 		return err
 	}
