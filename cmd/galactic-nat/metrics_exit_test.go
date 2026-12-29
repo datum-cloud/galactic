@@ -15,7 +15,6 @@ import (
 const (
 	metricExitRuleSessions = "galactic_nat_exit_rule_sessions"
 	metricExitRuleBudget   = "galactic_nat_exit_rule_session_budget"
-	metricExitRuleActive   = "galactic_nat_exit_rule_active"
 	metricExitRuleRefused  = "galactic_nat_exit_rule_refused_total"
 	metricExitEvents       = "galactic_nat_exit_events_total"
 )
@@ -38,8 +37,8 @@ func (f fakeExitStats) Lookup(key, valueOut any) error {
 
 func TestNatCollectorReportsExitRulesPerRule(t *testing.T) {
 	src := &fakeExitRules{rules: []natmap.ExitRuleStat{
-		{ID: 3, Active: true, Budget: 4096, Sessions: 4096, Refused: 17, RefusedFull: 2},
-		{ID: 9, Active: false, Budget: 100, Sessions: 5},
+		{ID: 3, Budget: 4096, Sessions: 4096, Refused: 17, RefusedFull: 2},
+		{ID: 9, Budget: 100, Sessions: 5},
 	}}
 	got := gatherAll(t, &natCollector{exitRules: src})
 
@@ -49,13 +48,11 @@ func TestNatCollectorReportsExitRulesPerRule(t *testing.T) {
 	}{
 		{metricExitRuleSessions, "3", 4096},
 		{metricExitRuleBudget, "3", 4096},
-		{metricExitRuleActive, "3", 1},
 		// Labels join in name order, so a refusal series reads reason/rule.
 		{metricExitRuleRefused, "budget/3", 17},
 		{metricExitRuleRefused, "table_full/3", 2},
 		{metricExitRuleSessions, "9", 5},
 		{metricExitRuleBudget, "9", 100},
-		{metricExitRuleActive, "9", 0},
 		{metricExitRuleRefused, "budget/9", 0},
 		{metricExitRuleRefused, "table_full/9", 0},
 	}
@@ -64,7 +61,7 @@ func TestNatCollectorReportsExitRulesPerRule(t *testing.T) {
 			t.Errorf("%s{%s} = %v (present %v), want %v", c.name, c.labels, v, ok, c.want)
 		}
 	}
-	for _, name := range []string{metricExitRuleSessions, metricExitRuleBudget, metricExitRuleActive} {
+	for _, name := range []string{metricExitRuleSessions, metricExitRuleBudget} {
 		if n := len(got[name]); n != 2 {
 			t.Errorf("%s has %d series, want 2 (one per rule): %v", name, n, got[name])
 		}
@@ -76,8 +73,8 @@ func TestNatCollectorReportsExitRulesPerRule(t *testing.T) {
 
 func TestNatCollectorDropsTheSeriesOfADeletedRule(t *testing.T) {
 	src := &fakeExitRules{rules: []natmap.ExitRuleStat{
-		{ID: 3, Active: true, Budget: 10, Sessions: 1},
-		{ID: 9, Active: true, Budget: 10, Sessions: 2},
+		{ID: 3, Budget: 10, Sessions: 1},
+		{ID: 9, Budget: 10, Sessions: 2},
 	}}
 	c := &natCollector{exitRules: src}
 	if got := gatherAll(t, c); len(got[metricExitRuleSessions]) != 2 {
@@ -86,7 +83,7 @@ func TestNatCollectorDropsTheSeriesOfADeletedRule(t *testing.T) {
 
 	src.rules = src.rules[:1]
 	got := gatherAll(t, c)
-	for _, name := range []string{metricExitRuleSessions, metricExitRuleBudget, metricExitRuleActive, metricExitRuleRefused} {
+	for _, name := range []string{metricExitRuleSessions, metricExitRuleBudget, metricExitRuleRefused} {
 		for labels := range got[name] {
 			if labels == "9" || labels == "budget/9" || labels == "table_full/9" {
 				t.Errorf("%s{%s} still reported after rule 9 was deleted", name, labels)
@@ -119,6 +116,17 @@ func TestNatCollectorReportsExitEventsShardWide(t *testing.T) {
 		if v, ok := got[name]; !ok || v != want {
 			t.Errorf("%s{%s} = %v (present %v), want %v", metricExitEvents, name, v, ok, want)
 		}
+	}
+}
+
+func TestNatCollectorKeepsTheRulesItCouldRead(t *testing.T) {
+	src := &fakeExitRules{
+		rules: []natmap.ExitRuleStat{{ID: 3, Budget: 10, Sessions: 1}},
+		err:   errors.New("rule 9: lookup failed"),
+	}
+	got := gatherAll(t, &natCollector{exitRules: src})
+	if _, ok := got[metricExitRuleSessions]["3"]; !ok {
+		t.Errorf("rule 3 dropped because another rule failed: %v", got[metricExitRuleSessions])
 	}
 }
 

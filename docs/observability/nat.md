@@ -11,11 +11,10 @@ One `galactic-nat` pod per egress shard; every value is per shard.
 | `galactic_nat_conn_table_oldest_row_age_seconds`         | gauge     | none                                                                        | Seconds since the least recently seen session, expired ones included, last translated a packet. Meaningful only on a near-full table   |
 | `galactic_nat_conn_table_max_entries`                    | gauge     | none                                                                        | Table capacity in rows, shared by both families                                                                                        |
 | `galactic_nat_drops_total`                               | counter   | `reason`                                                                    | Packets dropped by the NAT datapath                                                                                                    |
-| `galactic_nat_exit_rule_sessions`                        | gauge     | `rule`                                                                      | Dedicated egress sessions the rule holds open on this shard.                                                                           |
-| `galactic_nat_exit_rule_session_budget`                  | gauge     | `rule`                                                                      | Most dedicated sessions the rule may hold open on this shard.                                                                          |
-| `galactic_nat_exit_rule_active`                          | gauge     | `rule`                                                                      | 1 while the rule admits new dedicated sessions, 0 while it is installed but not in effect.                                             |
-| `galactic_nat_exit_rule_refused_total`                   | counter   | `rule`, `reason` (`budget`, `table_full`)                                   | New dedicated sessions the rule refused: it was at its budget, or the dedicated session table had no room.                             |
-| `galactic_nat_exit_events_total`                         | counter   | `event`                                                                     | Shard-wide dedicated egress events, one series per `nat_exit_stats` counter: `block_hit`, `block_miss`, `addr_hit`, `addr_draining_hit`, `addr_miss`, `admitted`, `refused_budget`, `refused_table_full`, `refused_no_rule`, `released`, `expired`, `fallback_shared`, `suspended`. Not split by rule. |
+| `galactic_nat_exit_rule_sessions`                        | gauge     | `rule`                                                                      | Dedicated egress sessions the rule holds open on this shard                                                                            |
+| `galactic_nat_exit_rule_session_budget`                  | gauge     | `rule`                                                                      | Most dedicated sessions the rule may hold open on this shard                                                                           |
+| `galactic_nat_exit_rule_refused_total`                   | counter   | `rule`, `reason` (`budget`, `table_full`)                                   | New dedicated sessions the rule refused: at its budget, or no room in the dedicated session table                                      |
+| `galactic_nat_exit_events_total`                         | counter   | `event`                                                                     | Shard-wide dedicated egress events, one series per `nat_exit_stats` counter                                                            |
 | `galactic_nat_neigh_fallbacks_total`                     | counter   | none                                                                        | Return packets handed to the kernel because the next hop toward the tenant node had no neighbor entry. Not drops                       |
 | `galactic_nat_packets_total`                             | counter   | `family`, `direction` (`outbound`, `return`), `action` (`redirect`, `tx`)   | Packets the shard translated and queued for transmit. Every combination is reported, zero included                                     |
 | `galactic_nat_bytes_total`                               | counter   | same                                                                        | Bytes of those packets: the translated IP packet, without Ethernet or the SRv6 outer header                                            |
@@ -42,22 +41,27 @@ One `galactic-nat` pod per egress shard; every value is per shard.
 Dedicated egress series:
 
 - `rule` is the datapath's rule slot, a number below 16384, not the
-  `EgressExitRule` name. A shard exports one series per installed rule for each
-  per-rule metric, so a shard never exports more than 16384 values of `rule`,
-  and in practice one per rule that selects it. Labels never carry an address,
-  tenant or workload. `reason` has two values and `event` thirteen.
-- A rule that is removed leaves the next scrape with no series. A rule that is
-  installed but not in effect keeps its series with `galactic_nat_exit_rule_active`
-  at 0, so its open sessions stay visible while they drain.
-- `admitted`, `fallback_shared` and the other `event` values count the whole
-  shard. The datapath does not keep them per rule. `fallback_shared` counts
-  packets, one per packet, of workloads that hold a rule and leave from the shared
-  address, and so rises in normal use: a flow whose selected address is in none of
-  the rule's prefixes takes that path by design.
+  `EgressExitRule` name. A shard exports one series of each per-rule metric
+  for every installed rule: at most 16384 rules, so at most 16384 series each
+  for sessions and budget and 32768 for refusals, and in practice one rule per
+  workload that selects the shard. No label carries an address, tenant or
+  workload.
+- A removed rule has no series at the next scrape. A slot that a different
+  rule later takes starts its counters from 0, which `rate()` reads as a
+  counter reset.
+- `event` has one value per `nat_exit_stats` counter: `block_hit`,
+  `block_miss`, `addr_hit`, `addr_draining_hit`, `addr_miss`, `admitted`,
+  `refused_budget`, `refused_table_full`, `refused_no_rule`, `released`,
+  `expired`, `fallback_shared` and `suspended`. They count the whole shard.
+  The datapath does not keep them per rule.
+- `fallback_shared` counts packets, one per packet, of workloads that hold a
+  rule and leave from the shared address. It rises in normal use: a flow
+  whose selected address is in none of the rule's prefixes takes that path by
+  design.
 - A rule near its budget shows as `galactic_nat_exit_rule_sessions` close to
-  `galactic_nat_exit_rule_session_budget`; a rule over it shows as a rising
-  `galactic_nat_exit_rule_refused_total{reason="budget"}`. These per-rule
-  refusals are also counted in `galactic_nat_drops_total` as `exit_budget` and
+  `galactic_nat_exit_rule_session_budget`. A rule over it shows as a rising
+  `galactic_nat_exit_rule_refused_total{reason="budget"}`. The shard also
+  counts these refusals in `galactic_nat_drops_total` as `exit_budget` and
   `exit_table_full`.
 
 Caveats for the translated traffic and state series:

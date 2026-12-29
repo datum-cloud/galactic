@@ -1294,9 +1294,6 @@ type ExitRuleStat struct {
 	// ID is the rule's identifier, below natprog.ExitMaxRules.
 	ID uint32
 
-	// Active is whether the rule admits new sessions.
-	Active bool
-
 	// Budget is the most sessions the rule may hold open.
 	Budget uint32
 
@@ -1310,8 +1307,11 @@ type ExitRuleStat struct {
 
 // RuleStats reports the session accounting of every installed rule, in
 // identifier order. A slot that holds no rule, because it was never written or
-// Remove cleared it, is left out, so a removed rule has no entry. It reads the
-// rule, session and refusal maps only; it does not take the table's lock.
+// Remove cleared it, is left out, so a removed rule has no entry. A slot that
+// is reused starts from zero counts. A rule whose counts cannot be read is left
+// out and named in the returned error, which does not hide the other rules. It
+// reads the rule, session and refusal maps only; it does not take the table's
+// lock.
 func (t *ExitTables) RuleStats() ([]ExitRuleStat, error) {
 	var out []ExitRuleStat
 	it := t.Rules.Iterate()
@@ -1321,36 +1321,43 @@ func (t *ExitTables) RuleStats() ([]ExitRuleStat, error) {
 		if rule.Budget == 0 && rule.Flags == 0 {
 			continue
 		}
-		out = append(out, ExitRuleStat{
-			ID:     id,
-			Active: rule.Flags&natprog.ExitRuleFlagActive != 0,
-			Budget: rule.Budget,
-		})
+		out = append(out, ExitRuleStat{ID: id, Budget: rule.Budget})
 	}
 	if err := it.Err(); err != nil {
 		return nil, fmt.Errorf("natmap: nat_exit_rule: iterate: %w", err)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	for i := range out {
-		s := &out[i]
-		if t.Sessions != nil {
-			if err := t.Sessions.Lookup(s.ID, &s.Sessions); err != nil {
-				return nil, fmt.Errorf("natmap: nat_exit_sessions: lookup %d: %w", s.ID, err)
-			}
+	var errs []error
+	kept := out[:0]
+	for _, s := range out {
+		if err := t.readRuleCounts(&s); err != nil {
+			errs = append(errs, err)
+			continue
 		}
-		var err error
-		if t.Refused != nil {
-			if s.Refused, err = sumPerCPU(t.Refused, s.ID); err != nil {
-				return nil, fmt.Errorf("natmap: nat_exit_refused: lookup %d: %w", s.ID, err)
-			}
-		}
-		if t.RefusedFull != nil {
-			if s.RefusedFull, err = sumPerCPU(t.RefusedFull, s.ID); err != nil {
-				return nil, fmt.Errorf("natmap: nat_exit_refused_full: lookup %d: %w", s.ID, err)
-			}
+		kept = append(kept, s)
+	}
+	return kept, errors.Join(errs...)
+}
+
+// readRuleCounts fills the session and refusal counts of s.
+func (t *ExitTables) readRuleCounts(s *ExitRuleStat) error {
+	if t.Sessions != nil {
+		if err := t.Sessions.Lookup(s.ID, &s.Sessions); err != nil {
+			return fmt.Errorf("natmap: nat_exit_sessions: lookup %d: %w", s.ID, err)
 		}
 	}
-	return out, nil
+	var err error
+	if t.Refused != nil {
+		if s.Refused, err = sumPerCPU(t.Refused, s.ID); err != nil {
+			return fmt.Errorf("natmap: nat_exit_refused: lookup %d: %w", s.ID, err)
+		}
+	}
+	if t.RefusedFull != nil {
+		if s.RefusedFull, err = sumPerCPU(t.RefusedFull, s.ID); err != nil {
+			return fmt.Errorf("natmap: nat_exit_refused_full: lookup %d: %w", s.ID, err)
+		}
+	}
+	return nil
 }
 
 // sumPerCPU reads a per-CPU counter and adds its CPUs.

@@ -5,6 +5,7 @@
 package natmap
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
 
@@ -37,8 +38,8 @@ func TestExitRuleStatsReportsEachInstalledRule(t *testing.T) {
 	}
 	budget := f.tables.Settings.SessionBudget
 	want := []ExitRuleStat{
-		{ID: 1, Active: true, Budget: budget, Sessions: 12, Refused: 5, RefusedFull: 8},
-		{ID: 4, Active: true, Budget: budget, Sessions: 3, Refused: 1, RefusedFull: 0},
+		{ID: 1, Budget: budget, Sessions: 12, Refused: 5, RefusedFull: 8},
+		{ID: 4, Budget: budget, Sessions: 3, Refused: 1, RefusedFull: 0},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("RuleStats = %+v, want %+v", got, want)
@@ -69,6 +70,38 @@ func TestExitRuleStatsLeavesOutARemovedRule(t *testing.T) {
 	if len(got) != 1 || got[0].ID != 2 {
 		t.Errorf("RuleStats after removing rule 1 = %+v, want only rule 2", got)
 	}
+}
+
+func TestExitRuleStatsKeepsTheOtherRulesWhenOneFails(t *testing.T) {
+	f := newExitFixture(t)
+	f.tables.Refused = &failingPerCPU{perCPUFake: perCPUFake{values: map[uint32][]uint64{1: {2}, 2: {3}}}, failID: 2}
+	for id, block := range map[uint32]string{1: "fd00:1::/96", 2: "fd00:2::/96"} {
+		r := ExitRule{ID: id, Blocks: oneBlock(encap(1), 0, netip.MustParsePrefix(block)),
+			Prefixes: prefixes(map[uint32]string{1: "192.0.2.0/24", 2: "198.51.100.0/24"}[id])}
+		if err := f.tables.Put(r, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := f.tables.RuleStats()
+	if err == nil {
+		t.Error("RuleStats returned no error for a rule whose refusal count cannot be read")
+	}
+	if len(got) != 1 || got[0].ID != 1 || got[0].Refused != 2 {
+		t.Errorf("RuleStats = %+v, want only rule 1 with 2 refusals", got)
+	}
+}
+
+// failingPerCPU is a perCPUFake whose lookup of one id fails.
+type failingPerCPU struct {
+	perCPUFake
+	failID uint32
+}
+
+func (f *failingPerCPU) Lookup(key, valueOut any) error {
+	if key.(uint32) == f.failID { //nolint:forcetypeassert // test fake
+		return errors.New("lookup failed")
+	}
+	return f.perCPUFake.Lookup(key, valueOut)
 }
 
 func TestExitStatTotalsSumsCPUs(t *testing.T) {

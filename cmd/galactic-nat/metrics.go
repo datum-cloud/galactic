@@ -210,11 +210,6 @@ var (
 		"Most dedicated egress sessions the rule may hold open on this shard.",
 		[]string{labelRule}, nil,
 	)
-	exitRuleActiveDesc = prometheus.NewDesc(
-		prometheus.BuildFQName(metricsNamespace, "exit_rule", "active"),
-		"1 while the rule admits new dedicated sessions, 0 while it is installed but not in effect.",
-		[]string{labelRule}, nil,
-	)
 	exitRuleRefusedDesc = prometheus.NewDesc(
 		prometheus.BuildFQName(metricsNamespace, "exit_rule", "refused_total"),
 		"New dedicated sessions the rule refused, by reason: budget (the rule was at its budget) or "+
@@ -264,7 +259,6 @@ func (c *natCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- neighFallbacksDesc
 	ch <- exitRuleSessionsDesc
 	ch <- exitRuleBudgetDesc
-	ch <- exitRuleActiveDesc
 	ch <- exitRuleRefusedDesc
 	ch <- exitEventsDesc
 	ch <- srcFilterDecisionsDesc
@@ -443,17 +437,12 @@ func (c *natCollector) collectExit(ch chan<- prometheus.Metric) {
 	if c.exitRules != nil {
 		rules, err := c.exitRules.RuleStats()
 		if err != nil {
-			slog.Warn("cannot read dedicated egress rules; skipping per-rule metrics", "err", err)
+			slog.Warn("cannot read every dedicated egress rule; skipping the rules that failed", "err", err)
 		}
 		for _, r := range rules {
 			id := strconv.FormatUint(uint64(r.ID), 10)
-			active := 0.0
-			if r.Active {
-				active = 1
-			}
 			ch <- prometheus.MustNewConstMetric(exitRuleSessionsDesc, prometheus.GaugeValue, float64(r.Sessions), id)
 			ch <- prometheus.MustNewConstMetric(exitRuleBudgetDesc, prometheus.GaugeValue, float64(r.Budget), id)
-			ch <- prometheus.MustNewConstMetric(exitRuleActiveDesc, prometheus.GaugeValue, active, id)
 			ch <- prometheus.MustNewConstMetric(exitRuleRefusedDesc, prometheus.CounterValue, float64(r.Refused), id, "budget")
 			ch <- prometheus.MustNewConstMetric(exitRuleRefusedDesc, prometheus.CounterValue, float64(r.RefusedFull), id, "table_full")
 		}
