@@ -361,8 +361,8 @@ closing for the move back to ordered mode keeps the same local view.
 
 ### Dedicated egress placement
 
-A workload that holds an `EgressExitRule` is not placed by the hash above, in
-either egress mode. Replies to a dedicated prefix can reach only the shard that
+A workload that holds an `EgressExitRule` on an ordered-mode node is not placed
+by the hash above. Replies to a dedicated prefix can reach only the shard that
 advertises it, so every flow of the workload goes to one shard: the NAT shard on
 the workload's own node. A rule applies only when the node runs ordered mode
 and has a local shard. There is no cluster-wide ranking, no standby and no
@@ -396,8 +396,7 @@ ordinary tenants over.
   own shard. No remote shard is ranked or resolved.
 - **The shard on the workload's node programs the rule.** Each shard resolves the
   rule's attachment to a node. A shard on another node removes any entries it
-  holds for the rule and reports `WorkloadOnOtherNode` in its entry of the
-  rule's `status.shards`. When the workload is resolved and no `EgressShard`
+  holds for the rule and releases its entry in the rule's `status.shards`. When the workload is resolved and no `EgressShard`
   targets its node, the rule reads `PlacementPinned` False with reason
   `NoLocalShard`.
 - **Not applicable.** A node in hashed mode, or with no shard of its own, never
@@ -406,7 +405,9 @@ ordinary tenants over.
   node logs the state at info level with its reason and counts it in
   `galactic_cni_egress_dedicated_placements{state="not_applicable"}`. The shards
   do not know the node's egress mode, so the hashed-mode reason shows on the node
-  only.
+  only, and the shard on a hashed-mode node still programs and advertises the
+  rule. Flows that the hash sends to that shard use the dedicated addresses and
+  the rest use shared egress, so run rules on ordered-mode nodes only.
 - **The shard advertises the rule's exit prefixes, alone.** Each `galactic-nat`
   shard advertises the exit prefixes of the rules it holds, at BGP local
   preference 200 with MED 0, and no other shard does. The shard advertises
@@ -496,7 +497,7 @@ ordinary tenants over.
   rules. A draining local shard keeps its rules' entries, keeps advertising
   their prefixes and keeps serving its node's ruled workloads, with no hold and
   no deadline. The shard still publishes `status.drainStartTime` and
-  `status.drainHold` for the ordinary shard groups, and dedicated egress ignores
+  `status.drainHold`, and dedicated egress ignores
   them. A node's `GALACTIC_CNI_EGRESS_DEDICATED_DRAIN` and a shard's
   `GALACTIC_NAT_EXIT_HOLD_DRAIN` no longer affect dedicated placement.
 - **No failover, no failback.** A node does not move a ruled workload when its
@@ -514,8 +515,8 @@ ordinary tenants over.
   `Programmed` or `Ready`, gated, not serving a class the node routes, not
   holding the rule, or with no ready path from the workload's VPC), the
   workload's row is removed and its flows fall back to ordinary placement, which
-  hashes the source address across the shard group, so replies to the dedicated
-  addresses may not return. The node logs the state change at warning level and
+  uses the ordered route's shard, so replies to the dedicated addresses may not
+  return. The node logs the state change at warning level and
   counts it in `galactic_cni_egress_dedicated_placements{state="gap"}`.
 - **An ordered-mode route already on the local shard.** In ordered mode, a VPC
   with an `egress_local_shard` row has its class routes rewritten to go to the
@@ -533,6 +534,12 @@ ordinary tenants over.
 The row applies only to traffic whose route goes to a NAT shard, so a ruled
 workload still reaches its VPC's other prefixes. `galactic_cni_egress_shard_selections_total{result="dedicated"}`
 counts packets placed this way.
+
+**Upgrade order.** Upgrade every `galactic-nat` before relying on local-only
+placement. A shard that still runs the earlier version ranks itself among the
+cluster's shards and advertises a rule's prefixes at preference 200, as the new
+shard on the workload's node does, so replies can reach either until the last
+one is upgraded.
 
 ## Rollout
 

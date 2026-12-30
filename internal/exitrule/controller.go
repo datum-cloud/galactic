@@ -715,7 +715,7 @@ func (c *Controller) syncPass(ctx context.Context) (Result, error) {
 	for _, r := range rules {
 		out := outcomes[keyOf(r)]
 		selected := selectingShards(r, shard, shardList.Items, out.node)
-		out.gateOff = allSelectingGated(r, shard, shardList.Items)
+		out.gateOff = allSelectingGated(r, shard, shardList.Items, out.node)
 		out.noLocal = noLocalShard(r, shard, shardList.Items, out.node)
 		if err := c.writeStatus(ctx, r, shard, liveShards, selected, out); err != nil {
 			errs = append(errs, err)

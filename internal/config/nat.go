@@ -141,14 +141,12 @@ const (
 	// refused.
 	EnvNATExitDrainLimit = "GALACTIC_NAT_EXIT_DRAIN_LIMIT"
 
-	// EnvNATExitPlacementDrain is how long a draining shard keeps advertising a
-	// workload's dedicated exit prefixes at the preferred route preference,
-	// measured from the shard's published drain start, a Go duration. It must
-	// equal GALACTIC_CNI_EGRESS_DEDICATED_DRAIN on the compute nodes, which hold
-	// a workload on a draining shard for the same time, or the advertisement and
-	// the nodes move on at different instants. Optional, defaulting to
-	// DefaultNATExitPlacementDrain, which is the CNI's default. Outside one
-	// second to NATExitDrainLimitMax is refused.
+	// EnvNATExitPlacementDrain was how long a draining shard kept advertising a
+	// workload's dedicated exit prefixes at the preferred route preference. A
+	// draining shard now keeps its rules and their advertisement, so nothing
+	// reads the value. It is still validated, and published as
+	// status.drainHold, so an existing setting keeps working. Optional. Outside
+	// one second to NATExitDrainLimitMax is refused.
 	EnvNATExitPlacementDrain = "GALACTIC_NAT_EXIT_HOLD_DRAIN"
 )
 

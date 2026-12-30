@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -94,8 +95,8 @@ func TestExitPlacementPlacesOnTheLocalShardOnlyWhenItServesEveryRoutedClass(t *t
 			sweepOnce(t, h)
 			got := placedSID(t, h)
 			if tc.name == exitCaseControl {
-				if got != exitLocalSID || len(h.table.sids) != 1 {
-					t.Fatalf("placed on %q with locators %v, want the local shard only", got, h.table.sids)
+				if got != exitLocalSID || !slices.Contains(h.table.sids, netip.MustParseAddr(exitLocalSID)) {
+					t.Fatalf("placed on %q with locators %v, want the local shard with its locator listed", got, h.table.sids)
 				}
 				return
 			}

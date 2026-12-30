@@ -20,8 +20,8 @@ import (
 // implementation makes the shard's advertisements match it, withdrawing the
 // rest. ranks[i] goes out at exitplacement.PreferenceLadder[i]. Dedicated egress
 // uses rank 0 only: the shard's own prefixes at the preferred preference, since
-// a workload's rule lives on one shard and has no second choice. No ranks, or all empty, withdraws
-// everything the shard advertises for exit rules. Apply must be safe to call
+// a workload's rule lives on one shard and has no second choice. No ranks, or
+// all empty, withdraws everything the shard advertises for exit rules. Apply must be safe to call
 // every pass and leave alone what has not changed, and it renews the lease of
 // what it advertises, so the loop calls it at least every LeaseRenew while it
 // advertises anything. WithdrawAll removes every exit advertisement of this
@@ -91,6 +91,8 @@ func (c *Controller) advertise(ctx context.Context, shard Shard, rules []*bgpv1a
 		return time.Time{}, nil
 	}
 	now := c.opt.Now()
+	// holds is whether this shard's EgressShard is in the list. A shard that is
+	// gone advertises nothing.
 	holds := false
 	for i := range shards {
 		if shards[i].Name == shard.Name {

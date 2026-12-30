@@ -153,7 +153,8 @@ func (c *Controller) writeStatus(ctx context.Context, r *bgpv1alpha1.EgressExitR
 // noLocalConditions are the Applied and PlacementPinned conditions of a rule
 // whose workload is on a node with no shard the rule selects.
 func noLocalConditions() []metav1.Condition {
-	const msg = "no NAT shard runs on the workload's node, so dedicated egress does not apply to it"
+	const msg = "no NAT shard that the rule's shardSelector matches runs on the workload's node, " +
+		"so dedicated egress does not apply to it"
 	return []metav1.Condition{
 		cond(bgpv1alpha1.EgressExitRuleConditionApplied, metav1.ConditionFalse, ReasonNoLocalShard, msg),
 		cond(bgpv1alpha1.EgressExitRuleConditionPlacementPinned, metav1.ConditionFalse, ReasonNoLocalShard, msg),

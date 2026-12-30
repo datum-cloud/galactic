@@ -173,8 +173,12 @@ func TestExitPlacementWritesOneRowOnTheLocalShardForARuledWorkloadOnThisNode(t *
 	if row.SID != local || row.LinkIndex != egressroutemap.DedicatedLocalLink {
 		t.Fatalf("row = %+v, want the local shard %s through the local link", row, local)
 	}
-	if len(h.table.sids) != 1 || h.table.sids[0] != local {
-		t.Fatalf("locator SIDs = %v, want only the local shard's: no other node's shard is used", h.table.sids)
+	// The row is the local shard's alone, but every published shard stays in the
+	// locator set: the datapath applies the row to a route toward any of them, so
+	// a workload whose ordered route points at a remote shard still lands on the
+	// local one.
+	if len(h.table.sids) != 3 || !slices.Contains(h.table.sids, local) {
+		t.Fatalf("locator SIDs = %v, want all three published shards", h.table.sids)
 	}
 	if got := workloadState(h); got != exitplacement.StatePinned {
 		t.Fatalf("state = %q, want pinned", got)

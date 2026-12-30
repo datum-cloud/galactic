@@ -332,7 +332,6 @@ open dedicated sessions reset.
 | `FamilyNotServed`        | The shard has no masquerade address for a family the rule uses.                                                      |
 | `OutsideVPC`             | The attachment belongs to a different VPC than `vpcRef`.                                                             |
 | `WorkloadUnresolved`     | The attachment is missing or has no block yet. A rule that holds entries keeps them for the rebind grace, then cuts. |
-| `WorkloadOnOtherNode`    | The workload runs on another node. Only the shard on the workload's node holds the rule. See "Placement".           |
 
 The end of the rebind grace cuts the same way.
 
@@ -474,8 +473,8 @@ egress spreads ordinary tenants over.
 - **Where a rule applies.** A node places a ruled workload on its local shard
   when the node runs `GALACTIC_CNI_EGRESS_MODE=ordered` and an `EgressShard`
   targets the node. The shard that runs on the workload's node programs the
-  rule's entries. A shard on any other node programs nothing for it and reports
-  `WorkloadOnOtherNode` in its entry of the rule's `status.shards`.
+  rule's entries. A shard on any other node removes any entries it holds for the
+  rule and releases its entry in the rule's `status.shards`.
 - **Not applicable.** A node in hashed mode, or a node with no local shard,
   never sends a ruled workload to another node's shard. It writes no placement
   row for the workload, so the workload's flows use ordinary placement. The node
@@ -483,7 +482,10 @@ egress spreads ordinary tenants over.
   `galactic_cni_egress_dedicated_placements{state="not_applicable"}`. When no
   shard runs on the workload's node, the rule reads `PlacementPinned` False with
   reason `NoLocalShard`. Hashed mode is visible on the node only, because the
-  shards do not know the node's mode.
+  shards do not know the node's mode. The shard on a hashed-mode node still
+  programs and advertises the rule, so flows that the hash sends to it use the
+  dedicated addresses and the rest use shared egress. Run rules on ordered-mode
+  nodes only.
 - **Candidates.** The local shard serves a workload only if it has a SID, is
   `Programmed` and `Ready`, is not being deleted, has not turned dedicated
   egress off, serves every translation class the node routes, and holds the

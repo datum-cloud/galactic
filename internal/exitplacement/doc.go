@@ -51,8 +51,7 @@
 //   - Gap. When the node has a local shard but it cannot serve the workload (it
 //     is not a candidate, holds no entry of the rule, or the VRF has no ready
 //     path into it), the workload is StateGap: the node logs the state change
-//     at warning level and counts it, and the shard programming task surfaces it
-//     in the rule's status. The node's flows go through ordinary placement, so
+//     at warning level and counts it. The node's flows go through ordinary placement, so
 //     replies to the dedicated addresses may not return. A node with no local
 //     shard is not a gap but StateNotApplicable.
 //   - Drain. spec.drain on the local shard does not affect a rule. The shard

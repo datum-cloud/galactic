@@ -289,8 +289,8 @@ func (p *exitPlacement) notApplicable(list []bgpv1alpha1.EgressShard) string {
 }
 
 // shards turns this node's own EgressShard into the one placement shard, its
-// row, and its SID for the locator set. Shards of other nodes are never read:
-// dedicated egress does not use them. The shard is a candidate when it has a
+// row, and the SID of every published shard for the locator set. Only the
+// node's own shard is a candidate and no route to another shard is resolved. The shard is a candidate when it has a
 // SID, is Programmed and Ready, the evidence the shard's own advertisement is
 // built from (exitplacement.PublishedSID); it serves every translation class
 // the node routes (see servesEveryClass); and it holds the workload's rule,
@@ -307,9 +307,6 @@ func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
 	)
 	for i := range list {
 		s := &list[i]
-		if !targetsNode(s.Spec.TargetRef, p.nodeName) {
-			continue
-		}
 		if _, ok := exitplacement.PublishedSIDIgnoringGate(s); !ok {
 			continue
 		}
@@ -318,11 +315,16 @@ func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
 		if sid == nil || !ok || !servesEveryClass(s, p.classes) {
 			continue
 		}
-		// A shard with the gate off stays in the address list, so a workload
-		// configured to it is still left off the shard's shared address. It is
-		// no candidate.
+		// Every published shard stays in the locator set, the node's own and
+		// the others, gated or not. The datapath applies a workload's row only
+		// when the route it resolved points at a listed locator or at the
+		// local class route, and the ordered route can point at any shard. The
+		// set is what lets the row override a route toward a remote shard, and
+		// it keeps a workload configured to a gated shard off that shard's
+		// shared address. Only the node's own shard is a candidate, and no
+		// next hop is resolved for the others.
 		sids = append(sids, addr.Unmap())
-		if s.Spec.DisableDedicatedEgress {
+		if !targetsNode(s.Spec.TargetRef, p.nodeName) || s.Spec.DisableDedicatedEgress {
 			continue
 		}
 		p.localSIDs[s.Name] = addr.Unmap()
@@ -396,7 +398,7 @@ func (p *exitPlacement) attachments(
 }
 
 // report exports the placement counts and logs each workload whose state
-// changed, so a gap or a failover is said once rather than every pass.
+// changed, so a gap or a not-applicable node is said once rather than every pass.
 func (p *exitPlacement) report(plan exitplacement.Plan) {
 	counts := make(map[string]int, len(exitplacement.States))
 	for _, s := range exitplacement.States {

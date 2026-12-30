@@ -48,7 +48,7 @@ var dedicatedEnabled = metrics.NewGauge(prometheus.GaugeOpts{
 //     dedicatedEnabled.
 //
 // A pass with the gate on writes the entries again and the advertisements
-// follow through the normal ranking.
+// follow.
 
 // withdrawGated deletes the shard's exit advertisements and forgets the desired
 // set the lease renewal would otherwise repeat after a failed pass.
@@ -96,9 +96,13 @@ func (c *Controller) reportGate(ctx context.Context, shard Shard) {
 // allSelectingGated reports whether this shard, which has the gate off, is
 // selected by the rule and so is every other shard the rule selects. Such a
 // rule is served nowhere, and a gated shard says so on it: with no shard
-// sending conditions the rule would read as never evaluated.
-func allSelectingGated(r *bgpv1alpha1.EgressExitRule, own Shard, shards []bgpv1alpha1.EgressShard) bool {
-	if !own.DedicatedDisabled || !selects(r, own) {
+// sending conditions the rule would read as never evaluated. When the
+// workload's node is known only the shards on that node count, since no other
+// shard can serve the rule.
+func allSelectingGated(
+	r *bgpv1alpha1.EgressExitRule, own Shard, shards []bgpv1alpha1.EgressShard, node string,
+) bool {
+	if !own.DedicatedDisabled || !selects(r, own) || (node != "" && own.Node != node) {
 		return false
 	}
 	sel, err := metav1.LabelSelectorAsSelector(&r.Spec.ShardSelector)
@@ -106,6 +110,9 @@ func allSelectingGated(r *bgpv1alpha1.EgressExitRule, own Shard, shards []bgpv1a
 		return false
 	}
 	for i := range shards {
+		if node != "" && shards[i].Spec.TargetRef.Name != node {
+			continue
+		}
 		if shards[i].Name != own.Name && !shards[i].Spec.DisableDedicatedEgress &&
 			sel.Matches(labels.Set(shards[i].Labels)) {
 			return false
