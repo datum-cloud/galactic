@@ -498,8 +498,19 @@ func TestControlBindsKeyReaderOnlyUnderItsPolicy(t *testing.T) {
 
 func TestControlSweepsUnusedKeyReaders(t *testing.T) {
 	f := startExternalControlFixture(t)
+	ctx := context.Background()
 	f.dropClusterSecretRule()
-	f.create(external.DesiredKeyReaderBinding(tenantNS))
+	// The shipped policy refuses the RoleBinding in a namespace with no
+	// ExternalTailnet, which is the state a sweep cleans up after. Remove its
+	// binding so the fixture can leave one behind, and retry the create until
+	// the removal has taken effect.
+	var policyBinding admissionv1.ValidatingAdmissionPolicyBinding
+	allowed(t, "read the policy binding", f.admin.Get(ctx,
+		types.NamespacedName{Name: external.KeyReaderName}, &policyBinding))
+	allowed(t, "delete the policy binding", f.admin.Delete(ctx, &policyBinding))
+	f.eventually("the unused RoleBinding created without its policy binding", func() bool {
+		return f.admin.Create(ctx, external.DesiredKeyReaderBinding(tenantNS)) == nil
+	})
 	unrelated := external.DesiredKeyReaderBinding(tenantNS)
 	unrelated.Name = "unrelated"
 	f.create(unrelated)
