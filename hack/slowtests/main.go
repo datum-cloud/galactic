@@ -65,13 +65,14 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 	fs.SetOutput(stderr)
 	budget := fs.Duration("budget", 30*time.Second, "longest a single test may run")
 	allowFile := fs.String("allowlist", "", "file of known slow tests, one \"<package> <test>\" per line")
-	summaryFile := fs.String("summary", getenv("GITHUB_STEP_SUMMARY"), "file to append the markdown timing report to")
+	summaryFile := fs.String("summary", getenv("GITHUB_STEP_SUMMARY"),
+		"file to append the markdown timing report to")
 	top := fs.Int("top", 20, "number of slowest tests to list in the report")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if *budget <= 0 || fs.NArg() > 1 {
-		fmt.Fprintln(stderr, "usage: slowtests [-budget D] [-allowlist FILE] [-summary FILE] [-top N] [FILE]")
+		say(stderr, "usage: slowtests [-budget D] [-allowlist FILE] [-summary FILE] [-top N] [FILE]")
 		return 2
 	}
 
@@ -79,17 +80,17 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 	if fs.NArg() == 1 {
 		f, err := os.Open(fs.Arg(0))
 		if err != nil {
-			fmt.Fprintln(stderr, err)
+			say(stderr, err)
 			return 2
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		in = f
 	}
 	allow := map[string]bool{}
 	if *allowFile != "" {
 		data, err := os.ReadFile(*allowFile)
 		if err != nil {
-			fmt.Fprintln(stderr, err)
+			say(stderr, err)
 			return 2
 		}
 		allow = parseAllowlist(string(data))
@@ -97,32 +98,33 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 
 	rep, err := parse(in)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		say(stderr, err)
 		return 2
 	}
 	if len(rep.Packages) == 0 {
-		fmt.Fprintln(stderr, "warning: no finished package in the test output; nothing was checked")
+		say(stderr, "warning: no finished package in the test output; nothing was checked")
 	}
 	slow := rep.overBudget(*budget, allow)
 
 	if *summaryFile != "" {
 		f, err := os.OpenFile(*summaryFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 		if err != nil {
-			fmt.Fprintln(stderr, err)
+			say(stderr, err)
 			return 2
 		}
 		rep.writeSummary(f, *budget, *top, slow)
 		if err := f.Close(); err != nil {
-			fmt.Fprintln(stderr, err)
+			say(stderr, err)
 			return 2
 		}
 	}
 
 	for _, t := range slow {
-		fmt.Fprintf(stderr, "test over budget: %s took %s (budget %s)\n", t, round(t.Elapsed), *budget)
+		sayf(stderr, "test over budget: %s took %s (budget %s)\n", t, round(t.Elapsed), *budget)
 	}
 	if len(slow) > 0 {
-		fmt.Fprintf(stderr, "%d test(s) over the %s budget; speed them up, or list them in the allowlist if they must stay slow\n", len(slow), *budget)
+		sayf(stderr, "%d test(s) over the %s budget; speed them up, or list them in the allowlist\n",
+			len(slow), *budget)
 		return 1
 	}
 	return 0
@@ -215,29 +217,35 @@ func (r *report) overBudget(budget time.Duration, allow map[string]bool) []timin
 }
 
 func (r *report) writeSummary(w io.Writer, budget time.Duration, top int, slow []timing) {
-	fmt.Fprintf(w, "## Test timing\n\nA test with subtests is measured by its subtests.\n\n")
+	sayf(w, "## Test timing\n\nA test with subtests is measured by its subtests.\n\n")
 	if len(slow) == 0 {
-		fmt.Fprintf(w, "No test ran longer than the %s budget.\n\n", budget)
+		sayf(w, "No test ran longer than the %s budget.\n\n", budget)
 	} else {
-		fmt.Fprintf(w, "**%d test(s) ran longer than the %s budget:**\n\n", len(slow), budget)
+		sayf(w, "**%d test(s) ran longer than the %s budget:**\n\n", len(slow), budget)
 		for _, t := range slow {
-			fmt.Fprintf(w, "- `%s` took %s\n", t, round(t.Elapsed))
+			sayf(w, "- `%s` took %s\n", t, round(t.Elapsed))
 		}
-		fmt.Fprintln(w)
+		say(w)
 	}
 
-	fmt.Fprintf(w, "### Packages by duration\n\n| Package | Duration |\n| --- | ---: |\n")
+	sayf(w, "### Packages by duration\n\n| Package | Duration |\n| --- | ---: |\n")
 	for _, p := range r.Packages {
-		fmt.Fprintf(w, "| `%s` | %s |\n", p.Package, round(p.Elapsed))
+		sayf(w, "| `%s` | %s |\n", p.Package, round(p.Elapsed))
 	}
 
 	n := min(top, len(r.Tests))
-	fmt.Fprintf(w, "\n### Slowest %d tests\n\n| Package | Test | Duration |\n| --- | --- | ---: |\n", n)
+	sayf(w, "\n### Slowest %d tests\n\n| Package | Test | Duration |\n| --- | --- | ---: |\n", n)
 	for _, t := range r.Tests[:n] {
-		fmt.Fprintf(w, "| `%s` | `%s` | %s |\n", t.Package, t.Test, round(t.Elapsed))
+		sayf(w, "| `%s` | `%s` | %s |\n", t.Package, t.Test, round(t.Elapsed))
 	}
-	fmt.Fprintln(w)
+	say(w)
 }
+
+// sayf and say write diagnostics and reports; a failed write has no
+// useful recovery, so its error is dropped.
+func sayf(w io.Writer, format string, args ...any) { _, _ = fmt.Fprintf(w, format, args...) }
+
+func say(w io.Writer, args ...any) { _, _ = fmt.Fprintln(w, args...) }
 
 func round(d time.Duration) time.Duration {
 	return d.Round(10 * time.Millisecond)

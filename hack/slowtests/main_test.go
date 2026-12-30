@@ -32,11 +32,14 @@ const withinBudget = `{"Action":"pass","Package":"example.test/a","Test":"TestA"
 {"Action":"pass","Package":"example.test/a","Elapsed":2}
 `
 
+func noEnv(string) string { return "" }
+
 func runSlowtests(t *testing.T, input string, args ...string) (code int, stderr, summary string) {
 	t.Helper()
 	sumPath := filepath.Join(t.TempDir(), "summary.md")
 	var errBuf bytes.Buffer
-	code = run(append([]string{"-summary", sumPath}, args...), strings.NewReader(input), &errBuf, func(string) string { return "" })
+	args = append([]string{"-summary", sumPath}, args...)
+	code = run(args, strings.NewReader(input), &errBuf, noEnv)
 	data, err := os.ReadFile(sumPath)
 	if err != nil {
 		t.Fatal(err)
@@ -118,14 +121,16 @@ func TestAllowlistedSlowTestPasses(t *testing.T) {
 }
 
 func TestParentIsNotBlamedForSubtests(t *testing.T) {
+	allow := writeAllowlist(t, "go.datum.net/galactic/internal/slow TestWaitsForRealTime\n"+
+		"go.datum.net/galactic/internal/mid TestMid")
 	// TestTable took 5s in total across subtests of 3s and 2s. With a 4s budget
 	// neither subtest is over, so the parent's 5s must not fail the run.
-	code, stderr, _ := runSlowtests(t, recorded, "-budget", "4s", "-allowlist", writeAllowlist(t, "go.datum.net/galactic/internal/slow TestWaitsForRealTime\ngo.datum.net/galactic/internal/mid TestMid"))
+	code, stderr, _ := runSlowtests(t, recorded, "-budget", "4s", "-allowlist", allow)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0; stderr:\n%s", code, stderr)
 	}
 	// A subtest over budget is reported once, at the subtest.
-	code, stderr, _ = runSlowtests(t, recorded, "-budget", "2500ms", "-allowlist", writeAllowlist(t, "go.datum.net/galactic/internal/slow TestWaitsForRealTime\ngo.datum.net/galactic/internal/mid TestMid"))
+	code, stderr, _ = runSlowtests(t, recorded, "-budget", "2500ms", "-allowlist", allow)
 	if code == 0 || strings.Count(stderr, "test over budget") != 1 || !strings.Contains(stderr, "TestTable/a took 3s") {
 		t.Fatalf("want exactly TestTable/a reported (exit %d):\n%s", code, stderr)
 	}
@@ -143,7 +148,7 @@ func writeAllowlist(t *testing.T, text string) string {
 func TestBadArguments(t *testing.T) {
 	for _, args := range [][]string{{"-budget", "0s"}, {"-allowlist", "/nonexistent/allowlist.txt"}, {"a", "b"}} {
 		var errBuf bytes.Buffer
-		if code := run(args, strings.NewReader(""), &errBuf, func(string) string { return "" }); code != 2 {
+		if code := run(args, strings.NewReader(""), &errBuf, noEnv); code != 2 {
 			t.Errorf("run(%v) = %d, want 2", args, code)
 		}
 	}
