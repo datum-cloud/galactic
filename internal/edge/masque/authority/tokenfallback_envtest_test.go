@@ -136,6 +136,9 @@ func TestServerRefusesReusedTokenThenAdmitsNewOne(t *testing.T) {
 					t.Fatalf("the authority failed the HTTP/3 request %d times before the simulated failure ran:\n%s",
 						tokenFallbackAttempts, authorityLog.String())
 				}
+				if attempt > 1 {
+					t.Logf("the authority failed HTTP/3 attempt %d; its log:\n%s", attempt-1, authorityLog.String())
+				}
 				token = newToken(t, key, f.clock())
 				managedRequest(t, h3, transportH3, host, token, vpcSelector, http.StatusServiceUnavailable)
 			}
