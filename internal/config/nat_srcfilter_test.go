@@ -115,7 +115,7 @@ func TestNATConfigNodeEgressMode(t *testing.T) {
 		wantError bool
 	}{
 		{"Default", "", EgressModeOrdered, false},
-		{"Hashed", "hashed", EgressModeHashed, false},
+		{"Hashed", string(EgressModeHashed), EgressModeHashed, false},
 		{"Normalised", " Hashed ", EgressModeHashed, false},
 		{"Unknown", "ring", "ring", true},
 	}

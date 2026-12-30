@@ -806,6 +806,23 @@ func (c *Controller) peerLister(namespace string) peerLister {
 	}
 }
 
+// processHashed is a rule's pass on a shard whose node runs hashed egress mode.
+// The node places no ruled workload on its shard, so the shard holds no rule. It
+// still resolves the workload, to say why on the rule of a workload that is on
+// this node.
+func (c *Controller) processHashed(ctx context.Context, r *bgpv1alpha1.EgressExitRule, key types.NamespacedName,
+	st *ruleState, shard Shard, peers *peerChecker,
+) (outcome, bool) {
+	if err := c.drop(key, st); err != nil {
+		return outcome{reason: ReasonWriteFailed, message: err.Error()}, true
+	}
+	out := outcome{reason: ReasonHashedEgressMode}
+	if rs, err := resolve(ctx, c.opt.Client, r, shard.Namespace, peers); err == nil && rs.resolved {
+		out.node = rs.peer.node
+	}
+	return out, false
+}
+
 // process decides and carries out one rule's change for this shard.
 func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule, shard Shard, conflict string,
 	now time.Time, peers *peerChecker,
@@ -829,17 +846,8 @@ func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule,
 	}
 
 	if c.opt.NodeEgressMode == config.EgressModeHashed {
-		// A node in hashed mode places no ruled workload on its shard, so the
-		// shard holds no rule. It still resolves the workload, to say why on the
-		// rule of a workload that is on this node.
-		if err := c.drop(key, st); err != nil {
-			return outcome{reason: ReasonWriteFailed, message: err.Error()}, nil, true
-		}
-		out := outcome{reason: ReasonHashedEgressMode}
-		if rs, err := resolve(ctx, c.opt.Client, r, shard.Namespace, peers); err == nil && rs.resolved {
-			out.node = rs.peer.node
-		}
-		return out, nil, false
+		out, retry := c.processHashed(ctx, r, key, st, shard, peers)
+		return out, nil, retry
 	}
 
 	rs, err := resolve(ctx, c.opt.Client, r, shard.Namespace, peers)
