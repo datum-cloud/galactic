@@ -32,9 +32,7 @@ hashed mode with more than three NAT64 prefixes in
   back:
   `kubectl patch egressshard <name> -n galactic-system --type=merge -p '{"spec":{"drain":false}}'`
   then `kubectl get egressshard <name> -n galactic-system -o jsonpath='{.spec.drain}'`
-  must print `false`. The same CRD adds `status.drainStartTime`, which
-  dedicated placement holds a drain against; without it a node counts the
-  drain from when it first saw it.
+  must print `false`. The same CRD adds `status.drainStartTime`.
 - **`galactic-cni` may watch `EgressShard`s.** `config/galactic-cni/rbac.yaml`
   grants `get`, `list` and `watch` on `egressshards`;
   `kubectl auth can-i watch egressshards.galactic.datumapis.com -n galactic-system --as=system:serviceaccount:galactic-system:galactic-cni`
@@ -182,7 +180,9 @@ Removing a shard without breaking its sessions takes three steps:
 
    A draining shard takes no new tenant address, and every pinned one keeps
    reaching it until it goes idle. The shard itself changes nothing: it keeps
-   translating, advertising its SID and receiving replies.
+   translating, advertising its SID and receiving replies. A drain does not
+   affect dedicated egress rules: the shard keeps their entries and routes (see
+   [Dedicated egress placement](#dedicated-egress-placement)).
 2. Wait for its sessions to end: `galactic_nat_sessions` on its node falls to
    zero, or to a level you accept losing. A tenant address that keeps
    sending refreshes its pin forever and keeps the shard busy; drain cannot
@@ -361,93 +361,65 @@ closing for the move back to ordered mode keeps the same local view.
 
 ### Dedicated egress placement
 
-A workload that holds an `EgressExitRule` is not placed by the hash above, in
-either egress mode. Its exit sources spread across every shard under a source
-hash, and replies to a dedicated prefix can reach only the shard that
-advertises it, so every flow of the workload goes to one shard.
+A workload that holds an `EgressExitRule` on an ordered-mode node is not placed
+by the hash above. Replies to a dedicated prefix can reach only the shard that
+advertises it, so every flow of the workload goes to one shard: the NAT shard on
+the workload's own node. A rule applies only when the node runs ordered mode
+and has a local shard. There is no cluster-wide ranking, no standby and no
+failover, so a rule does not depend on the shard pool that hashed egress spreads
+ordinary tenants over.
 
 - **The workload, not its block, is the identity.** `galactic-cni run` reads
   the rules and the node's `VPCAttachment`s with informers and names a
   workload by its namespace and attachment name. The datapath row
   (`egress_dedicated_place`) is keyed by the VRF table and the attachment's
-  current block, so a replaced workload keeps its shard and only the key
+  current block, so a replaced workload keeps its placement and only the key
   changes. Two VPCs with the same range never share a row.
-- **One active shard and one standby.** The shards are ranked per workload by
-  rendezvous hashing over the shard name and the workload's namespace and
-  attachment name. The ranking depends only on those names, so anything that
-  ranks the same set of shards gets the same order. The node ranks every
-  `EgressShard` in its namespace that has a `status.shardSID`, is `Programmed`
-  and `Ready`, is not being deleted, and serves every translation class the
-  node routes: NAT66, and each configured NAT64 prefix. `RulesSynced` is not
-  read: it is `False` for the first pass after every restart and after a failed
-  list, and gating on it would move every dedicated workload off the shard on
-  each rollout or apiserver blip, and back. For a given workload it also
-  requires the shard to hold the rule: its entry in the rule's `status.shards`
-  reports `applied: true`, or counts `ipv4Entries` or `ipv6Entries` it still
-  serves. The counts matter because a shard whose update of a working rule is
-  refused (the budget, an address in use, the entry limit) keeps serving the
-  entries it holds and reports the rule not applied, and one refused `/32` must
-  not empty the preferred set. A shard drops the counts with the entries, and a
-  restarted shard adopts the entries it held and reports their counts, so
-  neither a restart nor a failed read clears them until the shard truly drops
-  the rule. A shard that has not loaded the rule, or refused it with nothing
-  held, holds none of its entries, so a workload placed on it would leave from
-  the shared address, and a shard the rule's selector does not match never has
-  an entry.
-  Both tests read published status only, so a node and the advertisement see the
-  same set. The rule's observed generation is not compared: a shard keeps
-  serving the entries it holds while it applies a newer generation, and moving
-  the workload at every edit would reset its sessions. A dedicated row
-  replaces the group for all of the workload's flows, NAT64 and shared-address
-  ones included, so a shard that cannot translate one class would break it for
-  the workload. A shard failing any of these is dropped before ranking and does
-  not shift the order. On a node that routes NAT64, a NAT64 standby is ordered
-  after every shard that is not a standby and is used only when none of those
-  is usable, as ordinary placement does, so a site with one primary and one
-  standby has a takeover when the primary is lost or has drained. The active
-  shard is the first in that order that the node can use and that is not
-  draining past its limit, and the standby is the next. Different workloads rank differently, so
-  they spread. The candidate set comes from the status the shards publish.
-- **Failover is status or reachability.** When the active shard stops being
-  Ready, is deleted, stops serving a class, or cannot be reached by the node,
-  the workload moves to the next shard in the order. A draining shard keeps
-  its workloads until its drain start plus the hold. A
-  shard whose node died keeps its `Ready` status, since only that node writes
-  it, so the node's own reachability is what moves the workload. The node
-  keeps a shard on its last next hop for ten seconds when only its neighbor
-  entry fails to resolve, the grace ordinary shard groups use, so one failed
-  solicit does not move a workload.
-- **A drain is held until its published deadline, for every workload.** The
-  shard publishes when its drain began in `status.drainStartTime`. A draining
-  shard keeps every ruled workload, and takes any placed during the drain,
-  until that time plus the hold, if the node can still use it, then all move
-  together. The hold is the shard's own, published in `status.drainHold` from
-  its `GALACTIC_NAT_EXIT_HOLD_DRAIN`; a node uses its
-  `GALACTIC_CNI_EGRESS_DEDICATED_DRAIN` only for a shard that publishes none. This holds for a rule added mid-drain
-  and across a `galactic-cni` restart, since nothing the node remembers enters
-  it. A shard whose status has no start time falls back, on a node, to when
-  that node first saw the drain, and a restart then restarts the clock.
-- **The shards advertise the rule's exit prefixes: the first and the next ones.**
-  Each `galactic-nat` shard advertises the exit prefixes of the rules it holds
-  when it is among the first four shards of the workload's order that are not
-  draining past their hold, and nothing otherwise. It ranks the same candidate
-  set as the nodes (see above), with the same `Rank` and NAT64 standby order, so
-  the shard a node sends the workload to is the one advertising it. The
-  preferences are a fixed ladder of BGP local preference, strictly descending:
-  the first shard advertises at 200, the next shard that is not draining at 100,
-  then 50 and 25. Each advertisement also carries a MED that rises with the
-  rung, 0, 100, 200 and 300 (`spec.med`), so the order survives an eBGP session
-  (see the eBGP bullet below). Four rungs bound the routes one workload adds to
-  the fabric and leave a route to a live shard after a second loss. The underlay delivers
-  replies to the best advertiser that is alive, and a dead shard's
-  advertisement is withdrawn, so replies move to the next with no dependence on
-  any node's status. The shard advertises through `BGPAdvertisement` objects on
-  its node's `BGPRouter`, the path its own address uses: EVPN plain
-  reachability, one object per rung (more when one holds over 256 prefixes),
-  labelled with the shard's name (`galactic.datumapis.com/egress-exit-shard`)
-  and named `<shard>-exit-r<rung>-<n>`. IPv4 and IPv6 prefixes, a /24, a /32 or
-  a /128, go the same way. Announcing the tenant's prefixes to the internet
-  stays with the operator.
+- **Only the local shard serves a rule.** `galactic-cni` places a ruled workload
+  on the `EgressShard` that targets its node, and on no other. The shard must
+  have a `status.shardSID`, be `Programmed` and `Ready`, not be deleting, have
+  dedicated egress on, and serve every translation class the node routes: NAT66,
+  and each configured NAT64 prefix. A dedicated row replaces the group for all of
+  the workload's flows, NAT64 and shared-address ones included, so a shard that
+  cannot translate one class would break it for the workload. The shard must
+  also hold the rule: its entry in the rule's `status.shards` reports
+  `applied: true`, or counts `ipv4Entries` or `ipv6Entries` it still serves. The
+  counts matter because a shard whose update of a working rule is refused (the
+  budget, an address in use, the entry limit) keeps serving the entries it holds
+  and reports the rule not applied. `RulesSynced` is not read: it is `False` for
+  the first pass after every restart and after a failed list, and gating on it
+  would move every dedicated workload off the shard on each rollout or
+  apiserver blip. The rule's observed generation is not compared, since a shard
+  keeps serving the entries it holds while it applies a newer generation. A
+  local shard is usable when the workload's VPC has an `egress_local_shard` row
+  naming it by locator, the test ordinary placement uses to send a VPC to its
+  own shard. No remote shard is ranked or resolved.
+- **The shard on the workload's node programs the rule.** Each shard resolves the
+  rule's attachment to a node. A shard on another node removes any entries it
+  holds for the rule and releases its entry in the rule's `status.shards`. When the workload is resolved and no `EgressShard`
+  targets its node, the rule reads `PlacementPinned` False with reason
+  `NoLocalShard`.
+- **Not applicable.** A node in hashed mode, or with no shard of its own, never
+  places a ruled workload on another node's shard. It writes no placement row,
+  resolves no remote shard, and the workload's flows use ordinary placement. The
+  node logs the state at info level with its reason and counts it in
+  `galactic_cni_egress_dedicated_placements{state="not_applicable"}`. A shard
+  learns the node's egress mode from its own `GALACTIC_NAT_NODE_EGRESS_MODE`.
+  Set to `hashed`, it holds no rule: it removes the rule's entries, advertises
+  nothing for it, and the rule reads `Applied` and `PlacementPinned` False with
+  reason `HashedEgressMode`. That setting and `GALACTIC_CNI_EGRESS_MODE` on the
+  node must match, and nothing checks them. A shard left at `ordered` on a
+  hashed-mode node programs and advertises the rule, so flows that the hash
+  sends to it use the dedicated addresses and the rest use shared egress.
+- **The shard advertises the rule's exit prefixes, alone.** Each `galactic-nat`
+  shard advertises the exit prefixes of the rules it holds, at BGP local
+  preference 200 with MED 0, and no other shard does. The shard advertises
+  through `BGPAdvertisement` objects on its node's `BGPRouter`, the path its own
+  address uses: EVPN plain reachability, one object per shard (more when one
+  holds over 256 prefixes), labelled with the shard's name
+  (`galactic.datumapis.com/egress-exit-shard`) and named `<shard>-exit-r0-<n>`.
+  IPv4 and IPv6 prefixes, a /24, a /32 or a /128, go the same way. Announcing the
+  tenant's prefixes to the internet stays with the operator.
 - **The advertisements follow their shard and lapse with a hung loop.** Each
   object is owned by its `EgressShard`, so deleting the shard deletes its routes
   with it, and the shard's cleanup also deletes them by the label, so they go
@@ -455,8 +427,8 @@ advertises it, so every flow of the workload goes to one shard.
   name, because its shard was deleted or a second one targets it, clears the
   exit advertisements of its `BGPRouter` by that label. Each object carries a
   lease, `spec.expiresAt`, of three minutes that the control loop renews every
-  minute while it runs, so a `galactic-nat` that hangs lets the preferred route
-  age out in the router and replies move to the next shard. A change is
+  minute while it runs, so a `galactic-nat` that hangs lets its routes
+  age out in the router and replies stop arriving until the shard renews. A change is
   written before anything is deleted, so a prefix moving between objects is
   never withdrawn in between.
 - **A rule's prefixes may not cover an address the platform owns.** The shard
@@ -498,153 +470,63 @@ advertises it, so every flow of the workload goes to one shard.
   has written the rule. A prefix the previous process was already draining
   resumes from the table's own deadline, read from the maps, so the
   advertisement never outlives the table's claim over an address another rule
-  may have taken. On a takeover the standby advertises at the preferred
-  preference and the former shard, no longer a candidate, withdraws.
+  may have taken.
 - **The gate is a rollback, and it cuts.** `spec.disableDedicatedEgress` on an
   `EgressShard` turns dedicated egress off on that shard without a restart; see
   [Turning dedicated egress off on a shard](configuration.md#turning-dedicated-egress-off-on-a-shard).
   The shard deletes its exit advertisements by label in the pass that reads the
   gate, clears its entries and releases its entry in each rule's status. It is
-  no candidate for the nodes, which read the field too, so they release their
-  pins and place the workload on the next ranked shard, whose advertisement
-  moves up to the preferred preference, or send it from the shared address when
-  none is left. Unlike a planned drain it does not hold anything: open dedicated
-  sessions are reset at once, because the workload's source address changes.
-  To roll back without breaking sessions, set `spec.drain` first and wait, as in
-  [Draining and removing a shard](#draining-and-removing-a-shard).
+  no candidate for the node, which reads the field too, so the node releases its
+  pins and the workload leaves from the shared address. Open dedicated sessions
+  are reset at once, because the workload's source address changes.
 
   Before you set or clear the gate, check that the `DedicatedEgress` condition
   is present on every `EgressShard`. The gate is safe only once every shard runs
-  this version: nodes honour the field at once, while an older shard ignores it,
-  keeps its entries and its preferred route, and receives the replies of flows
-  that have already moved, on a shard with no sessions for them. This matters
-  most during a rollback.
+  this version: nodes honour the field at once, while an older shard ignores it
+  and keeps its entries and its route.
 
   Rollback order: set the gate on the shards that serve the rule, one at a
-  time, watching `DedicatedEgress` and `galactic_nat_dedicated_egress_enabled`;
-  the last gated shard leaves the workload on the shared address, and a rule
-  every selecting shard has gated reports `Applied` False with reason
+  time, watching `DedicatedEgress` and `galactic_nat_dedicated_egress_enabled`.
+  A rule every selecting shard has gated reports `Applied` False with reason
   `DisabledByGate`. Roll forward the reverse way: clear the gate on one shard,
   check its `DedicatedEgress` is `True` and the rule's entry for it is
-  `Applied`, then the next. Clearing the gate is also disruptive. Workloads move
-  back to their top-ranked shard as soon as it reports the rule `Applied`,
-  which cuts their sessions a second time, so plan a roll-forward as you plan a
-  rollback. A gated shard's routes are gone from the fabric once its
-  advertisements are deleted, which `galactic-router` turns into a BGP
+  `Applied`, then the next. Clearing the gate is also disruptive: workloads
+  return to the local shard as soon as it reports the rule `Applied`, which cuts
+  their sessions a second time. A gated shard's routes are gone from the fabric
+  once its advertisements are deleted, which `galactic-router` turns into a BGP
   withdraw.
-- **A drain is held on the same published start and hold.** During a planned
-  drain the draining shard keeps its prefixes at the preferred preference until
-  `status.drainStartTime` plus `status.drainHold`, then the advertisers move
-  on: the draining shard withdraws and the next shard prefers. The shard
-  publishes `status.drainHold` from its own `GALACTIC_NAT_EXIT_HOLD_DRAIN`, and
-  the compute nodes and the advertisement both read that value, so the two move
-  on at the same instant without a second setting that has to match; a node
-  uses its `GALACTIC_CNI_EGRESS_DEDICATED_DRAIN` only for a shard that publishes
-  none. The deadline is evaluated on two clocks, the
-  node's and the shard's, which can differ by seconds, so for that long a
-  workload can be sent to the shard the advertisement has already moved off,
-  or the reverse.
-- **Known limit: reachability is each node's own view.** A node moves past a
-  shard whose SID it cannot resolve, while that shard, still alive, may keep
-  advertising at the preferred preference, so replies can return to a shard the
-  node did not use. Nodes differ, so a shard can be reachable from some and
-  not others. The neighbor grace above removes the common cause, one failed
-  solicit, not the case. No signal narrows it: a node's view is its own and a
-  shard cannot see it, and nodes publish no placement, by design, so the
-  disagreement stays visible in the node's gap log and metric rather than being
-  hidden.
-- **Across an eBGP border the order rides on MED.** BGP local preference is
-  honoured only from an iBGP peer, so an eBGP session does not carry it and a
-  policy can rewrite it. Each exit advertisement therefore also sets MED, the
-  lower value preferred: 0 for the first shard, then 100, 200 and 300, in the
-  order of the local preference ladder. A router that compares paths from one
-  neighbouring AS reaches MED after local preference and AS path length, so
-  where the local preferences are equal it picks the same shard local
-  preference would. Inside one iBGP domain the local preferences differ, the
-  decision ends there and MED changes nothing. AS path prepending was not
-  used: the router filters a locally originated path that holds its own AS on
-  every iBGP peer, which would break that domain.
-  What is verified: unit tests show that the MED rises with the rung for every
-  pair of rungs, that every advertisement carries it, and that the router builds
-  the BGP path with the MED attribute. What is not: no live fabric and no
-  containerlab border scenario has run it, so a real eBGP neighbour's choice is
-  untested. Two limits remain. A router compares MED only among paths from the
-  same neighbouring AS, unless it is set to compare across ASes, and the
-  attribute is not passed on over a second eBGP hop, so a border that
-  re-advertises to a further AS has to carry the order in its own policy. A
-  failure shows as dedicated flows dropped on a shard that is not the first
-  (see "A flow whose address is not advertised is dropped").
-- **Known limit: the translation classes a node routes.** A node drops a shard
-  that does not serve every class it routes, NAT66 and each configured NAT64
-  prefix. A shard cannot know the nodes' configured classes, so its ranking
-  requires only a NAT66 address and uses the shard's `spec.nat64Standby` as a
-  node that routes NAT64 does. In a cluster whose nodes and shards are
-  configured alike the sets are equal. A shard that lacks a prefix the nodes
-  route is ranked by the advertisement and dropped by the nodes, and a node
-  that routes no NAT64 does not rank standbys last.
-- **A remote shard is usable when its SID resolves, and a local one through its
-  VPC's row.** A remote shard is usable when its SID resolves to an uplink
-  neighbor. A shard on the node itself is usable when the workload's VPC has an
-  `egress_local_shard` row naming it by locator, the test ordinary placement
-  uses to send a VPC to its own shard; the row sends the workload's packets
-  into that path instead of encapsulating them, so a site whose only shard is
-  local is not a gap once the path is ready.
-- **Failback is held.** A shard that has just become a candidate again is
-  ordered after every candidate that has been one for the hold, so the workloads
-  that moved off it stay where they are and return only when the hold ends. The
-  shard publishes when it recovered: the later of the transition times of its
-  `Programmed` and `Ready` conditions and `status.activeSince`. The shard sets
-  `activeSince` when it comes up with nothing adopted from a previous process,
-  as after a host reboot, so a host that crashes and reboots is held too. A
-  restart that adopts the datapath its predecessor programmed kept serving, so
-  it sets nothing and a rollout moves no workload. Every reader compares
-  `activeSince` with its own clock, like the condition times, so the hold is
-  only as accurate as the skew between them, which matters most just after a
-  reboot before the clock syncs. The hold is its `status.drainHold`, or the
-  reader's drain limit when it publishes none. Compute nodes and the
-  advertisement apply the same rule to the same status, so replies keep arriving
-  at the shard the workloads use, and a shard that flaps inside the hold moves a
-  workload once, since each recovery starts the hold again. Shards that are
-  recovering queue by recovery time, earliest first, then by rank, so two shards
-  that flap a minute apart move a workload twice and not four times. A shard is
-  still a candidate during the hold, so when the settled ones are lost it takes
-  the workload at once, and a shard that is no longer a candidate is never held.
-  The hold does not cover a host that is cut off from the API server and keeps
-  serving, a shard that regains a rule's entries or has the dedicated egress
-  gate switched back on, which publish no such time, or a next hop that flaps on
-  one node, which is that node's own view. The failback hold is the drain hold,
-  so raising `GALACTIC_NAT_EXIT_HOLD_DRAIN` for long planned drains also keeps
-  recovered shards idle for that long, and so does every reboot of a shard host:
-  a rolling reboot of the hosts that takes less than the hold ends with the
-  workloads on the first shard rebooted. Roll out the CRD first, then
-  `galactic-cni` on every node, then `galactic-nat` on any: an older CRD prunes
-  `activeSince` and the hold does not apply, and a new `galactic-nat` holds a
-  rebooted shard in the advertisement while an old `galactic-cni` ignores
-  `activeSince` and sends the workloads straight back, so replies can reach a
-  shard with no session for them for the length of the hold.
+- **A drain does not touch rules.** `spec.drain` retires a shard from the hashed
+  pool that other nodes use for ordinary egress. It does not retire the shard's
+  rules. A draining local shard keeps its rules' entries, keeps advertising
+  their prefixes and keeps serving its node's ruled workloads, with no hold and
+  no deadline. The shard still publishes `status.drainStartTime` and
+  `status.drainHold`, and dedicated egress ignores
+  them. A node's `GALACTIC_CNI_EGRESS_DEDICATED_DRAIN` and a shard's
+  `GALACTIC_NAT_EXIT_HOLD_DRAIN` no longer affect dedicated placement.
+- **No failover, no failback.** A node does not move a ruled workload when its
+  local shard fails. Replies to the workload's dedicated prefixes stop arriving
+  while the shard is down, because it is the only advertiser, and the node's
+  flows fall back to ordinary placement (see "A gap"). When the shard recovers,
+  placement resumes at once, with no hold.
 - **A flow whose address is not advertised is dropped.** A flow that selects a
   dedicated address is dropped on a shard that is not advertising it, never
   sent from the shared address. The advertisement has to keep this.
 - **A missing attachment is held.** A replaced workload's attachment can
   vanish and be recreated under the same name. The previous placement is kept
   for one minute so the flows do not flap to ordinary placement and back.
-- **A gap.** When no shard is a candidate, or the node can use none, the
-  workload's row is removed and its flows fall back to ordinary placement,
-  which hashes the source address across the shard group, so replies to the
-  dedicated addresses may not return. The node logs the state change at warning
-  level, naming the head of the order, and counts it in
-  `galactic_cni_egress_dedicated_placements{state="gap"}`. The shard
-  programming task reports it in the rule's status.
+- **A gap.** When the node's local shard is not usable for a workload (not
+  `Programmed` or `Ready`, gated, not serving a class the node routes, not
+  holding the rule, or with no ready path from the workload's VPC), the
+  workload's row is removed and its flows fall back to ordinary placement, which
+  uses the ordered route's shard, so replies to the dedicated addresses may not
+  return. The node logs the state change at warning level and
+  counts it in `galactic_cni_egress_dedicated_placements{state="gap"}`.
 - **An ordered-mode route already on the local shard.** In ordered mode, a VPC
   with an `egress_local_shard` row has its class routes rewritten to go to the
   local shard through the kernel when that shard comes before every configured
-  shard that resolves, not only when it is first in the configured list. A
-  ruled workload's row is still consulted on such a route. When the row names
-  another shard, the packet is encapsulated toward it and the traffic policy
-  decides on that shard, so the workload goes where the advertisement says.
-  When the row names the local shard, the packet stays on the route. A
-  workload without a row is unchanged, except that its IPv6 traffic on such a
-  route now pays one dedicated-row lookup.
+  shard that resolves. A ruled workload's row names the local shard, so the
+  packet stays on the route. A workload without a row is unchanged, except that
+  its IPv6 traffic on such a route now pays one dedicated-row lookup.
 - **The watch must sync.** The node watches rules, its own attachments and the
   shards. A watch that does not sync within two minutes, for example because the
   role lacks a permission, is logged as an error each two minutes and shows as
@@ -655,6 +537,18 @@ advertises it, so every flow of the workload goes to one shard.
 The row applies only to traffic whose route goes to a NAT shard, so a ruled
 workload still reaches its VPC's other prefixes. `galactic_cni_egress_shard_selections_total{result="dedicated"}`
 counts packets placed this way.
+
+**Upgrade order.** Roll every `galactic-nat` first and wait until the rollout
+has finished, then roll `galactic-cni`. A shard that still runs the earlier
+version ranks itself among the cluster's shards and advertises a rule's prefixes
+at preference 200, as the new shard on the workload's node does. During a rolling
+update of `galactic-nat` replies for a dedicated prefix can reach an old shard
+that has no session for the flow, and those sessions break. If `galactic-cni` is
+upgraded first, a node places the workload on its local shard while an old shard
+elsewhere can still be the preferred advertiser, and replies are lost until the
+shards are upgraded. When both ship in one bundle, apply the `galactic-nat`
+change first and the `galactic-cni` change after its rollout completes.
+Nothing enforces this order.
 
 ## Rollout
 

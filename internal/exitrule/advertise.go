@@ -18,10 +18,10 @@ import (
 // Advertiser carries the exit prefixes a shard advertises into the fabric. The
 // control loop hands it the complete desired state every pass, and an
 // implementation makes the shard's advertisements match it, withdrawing the
-// rest. ranks[i] goes out at exitplacement.PreferenceLadder[i]: rank 0 is the
-// shard's own preferred prefixes, and the later ranks are the ones it holds as
-// the second, third and later choice. No ranks, or all empty, withdraws
-// everything the shard advertises for exit rules. Apply must be safe to call
+// rest. ranks[i] goes out at exitplacement.PreferenceLadder[i]. Dedicated egress
+// uses rank 0 only: the shard's own prefixes at the preferred preference, since
+// a workload's rule lives on one shard and has no second choice. No ranks, or
+// all empty, withdraws everything the shard advertises for exit rules. Apply must be safe to call
 // every pass and leave alone what has not changed, and it renews the lease of
 // what it advertises, so the loop calls it at least every LeaseRenew while it
 // advertises anything. WithdrawAll removes every exit advertisement of this
@@ -69,46 +69,16 @@ func (st *ruleState) advertisedPrefixes(now time.Time) []netip.Prefix {
 	return sortedKeys(set)
 }
 
-// candidateShards turns the cluster's EgressShards into the shards an
-// advertisement may rank: those whose published status admits them as a
-// candidate, as a node reads it (exitplacement.PublishedSID), and that
-// translate NAT66, which every node routes. A node also requires a shard to
-// serve the NAT64 classes it is configured with, which the shard cannot see;
-// see docs/nat/active-active.md.
-func candidateShards(list []bgpv1alpha1.EgressShard) []exitplacement.Shard {
-	var out []exitplacement.Shard
-	for i := range list {
-		s := &list[i]
-		if _, ok := exitplacement.PublishedSID(s); !ok || s.Status.ShardAddressIPv6 == "" {
-			continue
-		}
-		shard := exitplacement.Shard{
-			Name: s.Name, Draining: s.Spec.Drain, Standby: s.Spec.NAT64Standby,
-			DrainHold: exitplacement.PublishedHold(s), CandidateSince: exitplacement.PublishedSince(s),
-		}
-		if s.Status.DrainStartTime != nil {
-			shard.DrainStart = s.Status.DrainStartTime.Time
-		}
-		out = append(out, shard)
-	}
-	return out
-}
-
-func workloadOf(r *bgpv1alpha1.EgressExitRule) exitplacement.Workload {
-	ref := r.Spec.WorkloadRef
-	return exitplacement.Workload{Namespace: ref.Namespace, Attachment: ref.VPCAttachmentRef}
-}
-
-// advertise works out which of the rules' prefixes this shard advertises, and at
-// which preference, and hands the result to the Advertiser. It returns the next
-// instant the answer can change with no event.
+// advertise works out which of the rules' prefixes this shard advertises and
+// hands the result to the Advertiser. It returns the next instant the answer
+// can change with no event: the renewal of the advertisements' leases.
 //
-// A rule's prefixes are advertised by the first shard of the workload's order
-// and by the next ones, each at a lower preference (exitplacement.PreferenceLadder),
-// among the shards that are candidates for it: every shard that is Programmed
-// and Ready and has the rule Applied. Every other shard advertises nothing for
-// it. The order is exitplacement's, which the compute nodes use to place the
-// workload, so the two agree.
+// A shard advertises, at the one preferred preference, the prefixes of every rule
+// it holds. A rule is held only by the shard on its workload's node, so the
+// replies to the workload's dedicated addresses come to the shard its own node
+// sends the flows to. No other shard advertises them, and a shard that is
+// draining keeps advertising its rules: a drain removes the shard from the
+// hashed pool and does not touch its dedicated rules.
 func (c *Controller) advertise(ctx context.Context, shard Shard, rules []*bgpv1alpha1.EgressExitRule,
 	shards []bgpv1alpha1.EgressShard,
 ) (time.Time, error) {
@@ -121,60 +91,41 @@ func (c *Controller) advertise(ctx context.Context, shard Shard, rules []*bgpv1a
 		return time.Time{}, nil
 	}
 	now := c.opt.Now()
-	all := candidateShards(shards)
-	byName := make(map[string]exitplacement.Shard, len(all))
-	for _, s := range all {
-		byName[s.Name] = s
+	// holds is whether this shard's EgressShard is in the list. A shard that is
+	// gone advertises nothing.
+	holds := false
+	for i := range shards {
+		if shards[i].Name == shard.Name {
+			holds = true
+		}
 	}
-	var (
-		reqs   []exitplacement.Request
-		claims [][]netip.Prefix
-	)
-	for _, r := range rules {
-		st := c.states[keyOf(r)]
-		if st == nil {
-			continue
-		}
-		// A fenced prefix is refused on the rule's status and is not claimed
-		// either, whether live, draining or adopted from before a restart.
-		prefixes := c.fence.filter(st.advertisedPrefixes(now))
-		if len(prefixes) == 0 {
-			continue
-		}
-		var candidates []exitplacement.Shard
-		for name := range exitplacement.RuleHolders(r) {
-			if s, ok := byName[name]; ok {
-				candidates = append(candidates, s)
-			}
-		}
-		reqs = append(reqs, exitplacement.Request{Workload: workloadOf(r), Candidates: candidates})
-		claims = append(claims, prefixes)
-	}
-	advice, recheck := c.advisor.Advise(reqs, all)
 	ranks := make([][]netip.Prefix, len(exitplacement.PreferenceLadder))
-	for i, a := range advice {
-		if rung, ok := a.Rung(shard.Name); ok {
-			ranks[rung] = append(ranks[rung], claims[i]...)
+	if holds && shard.Programmed {
+		for _, r := range rules {
+			st := c.states[keyOf(r)]
+			if st == nil {
+				continue
+			}
+			if _, mine := exitplacement.RuleHolders(r)[shard.Name]; !mine {
+				continue
+			}
+			// A fenced prefix is refused on the rule's status and is not claimed
+			// either, whether live, draining or adopted from before a restart.
+			ranks[0] = append(ranks[0], c.fence.filter(st.advertisedPrefixes(now))...)
 		}
 	}
-	advertising := false
-	for i := range ranks {
-		ranks[i] = sortedKeys(setOf(ranks[i]))
-		advertising = advertising || len(ranks[i]) > 0
-	}
+	ranks[0] = sortedKeys(setOf(ranks[0]))
+	advertising := len(ranks[0]) > 0
 	c.advertised = true
 	if err := c.opt.Advertiser.Apply(ctx, shard, ranks); err != nil {
-		return recheck, fmt.Errorf("advertise exit prefixes: %w", err)
+		return time.Time{}, fmt.Errorf("advertise exit prefixes: %w", err)
 	}
 	c.lastShard, c.lastRanks = shard, nil
+	var recheck time.Time
 	if advertising {
 		c.lastRanks = ranks
-	}
-	if advertising {
 		// The leases of what is advertised run out unless a pass renews them.
-		if renew := now.Add(LeaseRenew); recheck.IsZero() || renew.Before(recheck) {
-			recheck = renew
-		}
+		recheck = now.Add(LeaseRenew)
 	}
 	return recheck, nil
 }

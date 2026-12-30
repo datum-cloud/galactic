@@ -6,7 +6,6 @@ package exitplacement
 
 import (
 	"testing"
-	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -42,21 +41,6 @@ func TestPublishedSIDIgnoresRulesSynced(t *testing.T) {
 	s.Status.Conditions = slicesDelete(s.Status.Conditions, bgpv1alpha1.ConditionTypeRulesSynced)
 	if _, ok := PublishedSID(s); !ok {
 		t.Error("a shard with no RulesSynced condition is not a candidate")
-	}
-}
-
-func TestPublishedHoldIsTheShardsDrainHoldWhenInRange(t *testing.T) {
-	s := healthyShard()
-	if got := PublishedHold(s); got != 0 {
-		t.Fatalf("no published hold = %v", got)
-	}
-	for hold, want := range map[time.Duration]time.Duration{
-		time.Minute: time.Minute, 0: 0, -time.Second: 0, time.Millisecond: 0, 2 * time.Hour: 0,
-	} {
-		s.Status.DrainHold = &metav1.Duration{Duration: hold}
-		if got := PublishedHold(s); got != want {
-			t.Errorf("published %v read as %v, want %v", hold, got, want)
-		}
 	}
 }
 
@@ -157,39 +141,5 @@ func TestPublishedSIDExcludesAShardWithTheGateOff(t *testing.T) {
 	s.Spec.DisableDedicatedEgress = false
 	if _, ok := PublishedSID(s); !ok {
 		t.Error("a shard with the gate back on is not a candidate")
-	}
-}
-
-// A shard whose host reboots moves no condition, so status.activeSince
-// carries the time. The later of it and the conditions is the recovery time;
-// an absent or older one changes nothing.
-func TestPublishedSinceTakesTheLaterOfActiveSinceAndTheConditions(t *testing.T) {
-	old := metav1.NewTime(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-	later := metav1.NewTime(old.Add(time.Hour))
-	earlier := metav1.NewTime(old.Add(-time.Hour))
-	shard := func(active *metav1.Time) *bgpv1alpha1.EgressShard {
-		s := healthyShard()
-		for i := range s.Status.Conditions {
-			s.Status.Conditions[i].LastTransitionTime = old
-		}
-		s.Status.ActiveSince = active
-		return s
-	}
-	for name, tc := range map[string]struct {
-		active *metav1.Time
-		want   time.Time
-	}{
-		"absent": {nil, old.Time},
-		"older":  {&earlier, old.Time},
-		"reboot": {&later, later.Time},
-	} {
-		if got := PublishedSince(shard(tc.active)); !got.Equal(tc.want) {
-			t.Errorf("%s: PublishedSince = %v, want %v", name, got, tc.want)
-		}
-	}
-	s := shard(&later)
-	s.Status.Conditions = slicesDelete(s.Status.Conditions, bgpv1alpha1.ConditionTypeReady)
-	if got := PublishedSince(s); !got.IsZero() {
-		t.Errorf("a shard with no Ready condition: PublishedSince = %v, want zero", got)
 	}
 }

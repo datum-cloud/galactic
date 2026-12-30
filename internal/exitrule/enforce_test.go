@@ -102,7 +102,7 @@ func TestRuleIsRefusedWhileAnAttachmentOfTheVPCOnTheNodeIsNotEnforced(t *testing
 		}(), true},
 		{"peer placed on another node", func() []client.Object {
 			o := peerObjs(eligOnly)
-			o[0].(*cloudv1alpha1.VPCAttachment).Status.Node = "node-2"
+			o[0].(*cloudv1alpha1.VPCAttachment).Status.Node = otherNode
 			o[1].(*bgpv1alpha1.BGPAdvertisement).Spec.RouterRef.Name = "router-2"
 			return o
 		}(), true},

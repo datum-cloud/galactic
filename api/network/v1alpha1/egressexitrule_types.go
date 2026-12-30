@@ -39,8 +39,10 @@ const (
 	// source address is checked in enforce mode on its node.
 	EgressExitRuleConditionSourceCheckEnforced = "SourceCheckEnforced"
 
-	// EgressExitRuleConditionPlacementPinned reports that the workload's
-	// egress is pinned to one active shard with a standby.
+	// EgressExitRuleConditionPlacementPinned reports that the shards the rule
+	// selects can serve the workload's egress. A shard runs on the workload's
+	// node and serves its flows; with none there, the condition is False with
+	// reason NoLocalShard.
 	EgressExitRuleConditionPlacementPinned = "PlacementPinned"
 
 	// EgressExitRuleConditionWorkloadResolved reports whether the workload

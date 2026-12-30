@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -60,17 +59,22 @@ type exitTable interface {
 
 // exitPlacement keeps egress_dedicated_place in line with the cluster's
 // EgressExitRules: every workload that holds a rule and is attached to this
-// node is sent to one active shard, whatever egress mode the node uses for the
-// others. See docs/nat/active-active.md.
+// node is sent to this node's own NAT shard. It applies only when the node runs
+// ordered egress mode and has a local shard; otherwise the workloads are
+// reported not applicable and get no row. It never uses another node's shard.
+// See docs/nat/dedicated-egress.md.
 //
 // It is event driven. Changes to rules, attachments and shards kick it, as does
-// every sweep of the egress group, which runs on each route and neighbor change
-// that can move a shard's reachability. The only timer it arms is the instant
-// exitplacement.Plan reports as the next time its answer changes with no
-// event: a drain limit or an attachment grace running out.
+// every sweep of the egress group, which runs on each change of the local
+// shard's path. The only timer it arms is the instant exitplacement.Plan
+// reports as the next time its answer changes with no event: an attachment
+// grace running out.
 type exitPlacement struct {
 	nodeName string
 	pinDir   string
+	// mode is the node's egress mode. Dedicated egress applies only in
+	// ordered mode.
+	mode config.EgressMode
 	// classes are the translation classes the node routes: NAT66, and one per
 	// configured NAT64 prefix. Fixed at construction.
 	classes []egressroutemap.TranslationClass
@@ -80,17 +84,8 @@ type exitPlacement struct {
 	metrics *metrics.EgressControl
 	// open opens the maps. A variable so tests supply a fake.
 	open func() (exitTable, func(), error)
-	// resolveRoute resolves a shard's SID to its next hop.
-	resolveRoute func(net.IP) (egressroutemap.DedicatedRow, error)
-	// routeHolding, when set, reports that resolveRoute is keeping a shard on
-	// its last next hop through the neighbor grace, so the sweep schedules
-	// another soon.
-	routeHolding func() bool
 	// vrfTable gives the routing table of a VRF device by name.
 	vrfTable func(name string) (uint32, error)
-	// locatorSink, when set, receives the /64 locator of every candidate
-	// shard, so the reachability watch notices a route to one changing.
-	locatorSink func([]netip.Prefix)
 
 	trigger chan struct{}
 	// syncGrace is how long watchSync waits before reporting an unsynced
@@ -111,24 +106,14 @@ type exitPlacement struct {
 	last  map[exitplacement.Workload]exitplacement.State
 }
 
-// resolveShardRouteFn is the resolver newExitPlacement puts the neighbor grace
-// over. A variable so tests can fail it.
-var resolveShardRouteFn = egressroutemap.ResolveShardRoute
-
 func newExitPlacement(
-	nodeName, pinDir string, classes []egressroutemap.TranslationClass, inputs exitInputs,
-	drainLimit time.Duration, ctl *metrics.EgressControl,
-) (*exitPlacement, error) {
-	placer, err := exitplacement.NewPlacer(exitplacement.SystemClock{}, drainLimit)
-	if err != nil {
-		return nil, err
-	}
-	// Resolving a shard takes the grace ordinary shard groups give a lost
-	// neighbor entry, so one failed solicit does not move a workload.
-	grace := egressroutemap.NewRouteGraceWith(resolveShardRouteFn, time.Now)
+	nodeName, pinDir string, mode config.EgressMode, classes []egressroutemap.TranslationClass, inputs exitInputs,
+	ctl *metrics.EgressControl,
+) *exitPlacement {
+	placer := exitplacement.NewPlacer(exitplacement.SystemClock{})
 	p := &exitPlacement{
-		nodeName: nodeName, pinDir: pinDir, classes: classes, inputs: inputs, placer: placer, metrics: ctl,
-		resolveRoute: grace.Resolve, routeHolding: grace.Holding, vrfTable: linkVRFTable,
+		nodeName: nodeName, pinDir: pinDir, mode: mode, classes: classes, inputs: inputs, placer: placer,
+		metrics: ctl, vrfTable: linkVRFTable,
 		syncGrace: exitWatchSyncGrace,
 		trigger:   make(chan struct{}, 1), last: map[exitplacement.Workload]exitplacement.State{},
 	}
@@ -141,7 +126,7 @@ func newExitPlacement(
 	}
 	p.readLocalShards = func() (map[uint32]egressroutemap.LocalShard, bool) { return readLocalShards(pinDir) }
 	placer.LocalReady = p.localReady
-	return p, nil
+	return p
 }
 
 // localReady reports whether the VRF routing table tableID has a ready path
@@ -166,22 +151,6 @@ func (p *exitPlacement) localReady(tableID uint32, shard string) bool {
 	}
 	have, err := uformat.LocatorKeyFromAddr(sid.Unmap())
 	return err == nil && want == have
-}
-
-// parseExitDrainLimit reads GALACTIC_CNI_EGRESS_DEDICATED_DRAIN.
-func parseExitDrainLimit(getenv func(string) string) (time.Duration, error) {
-	raw := strings.TrimSpace(getenv(config.EnvCNIEgressDedicatedDrain))
-	if raw == "" {
-		return exitplacement.DefaultDrainLimit, nil
-	}
-	d, err := time.ParseDuration(raw)
-	if err != nil {
-		return 0, fmt.Errorf("%s=%q: %w", config.EnvCNIEgressDedicatedDrain, raw, err)
-	}
-	if err := exitplacement.ValidateDrainLimit(d); err != nil {
-		return 0, fmt.Errorf("%s=%q: %w", config.EnvCNIEgressDedicatedDrain, raw, err)
-	}
-	return d, nil
 }
 
 func linkVRFTable(name string) (uint32, error) {
@@ -263,9 +232,9 @@ func (p *exitPlacement) sweep(ctx context.Context) (time.Time, error) {
 	}
 	defer closeTable()
 
-	// With no rule there is nothing to place: no next hop is resolved and the
-	// datapath's locator set stays empty, so every packet takes the path it
-	// took before dedicated placement existed.
+	// With no rule there is nothing to place, and where dedicated egress does
+	// not apply no shard is read: the datapath's locator set stays empty, so
+	// every packet takes the path it took before dedicated placement existed.
 	rules := p.rules(snap.Rules)
 	var (
 		shards []exitplacement.Shard
@@ -273,18 +242,12 @@ func (p *exitPlacement) sweep(ctx context.Context) (time.Time, error) {
 		sids   []netip.Addr
 	)
 	p.localRows, p.localSIDs = nil, map[string]netip.Addr{}
-	if len(rules) > 0 {
+	p.placer.NotApplicable = p.notApplicable(snap.Shards)
+	if len(rules) > 0 && p.placer.NotApplicable == "" {
 		if rows, ok := p.readLocalShards(); ok {
 			p.localRows = rows
 		}
 		shards, routes, sids = p.shards(snap.Shards)
-	}
-	if p.locatorSink != nil {
-		locators := make([]netip.Prefix, 0, len(sids))
-		for _, sid := range sids {
-			locators = append(locators, netip.PrefixFrom(sid, 64).Masked())
-		}
-		p.locatorSink(locators)
 	}
 	plan := p.placer.Plan(rules, shards, p.attachments(snap.Attachments))
 
@@ -306,28 +269,34 @@ func (p *exitPlacement) sweep(ctx context.Context) (time.Time, error) {
 		slog.Info("Dedicated egress placement updated", "put", res.Put, "deleted", res.Deleted,
 			"unchanged", res.Unchanged)
 	}
-	recheck := plan.Recheck
-	if p.routeHolding != nil && p.routeHolding() {
-		// A shard is being kept on its last next hop while its neighbor entry
-		// is unresolved. The grace ends with no event, so resolve again soon.
-		retry := time.Now().Add(egressGroupStaleRetry)
-		if recheck.IsZero() || retry.Before(recheck) {
-			recheck = retry
-		}
-	}
-	return recheck, err
+	return plan.Recheck, err
 }
 
-// shards turns the cluster's EgressShards into placement shards, the resolved
-// next hop of each reachable one, and every candidate's SID for the locator
-// set. A candidate has a SID, is Programmed and Ready, the evidence the shard's
-// own advertisement is built from (exitplacement.PublishedSID); it serves every
-// translation class the node routes (see servesEveryClass); and it holds the
-// workload's rule, which the Rule's Holders carry (exitplacement.RuleHolders).
-// The candidate set comes from shard and rule status alone, so an advertisement
-// that ranks the same status gets the same set. Whether this node can use a candidate does not change it: a remote one
-// is Alive when its next hop resolves, and one running on this node is Local,
-// usable through the egress_local_shard row of the workload's VRF.
+// notApplicable says why dedicated egress does not apply on this node, or the
+// empty string when it does: the node runs hashed egress mode, or no
+// EgressShard targets it. A node never places a ruled workload on another
+// node's shard, and no node ranks the shard pool for one.
+func (p *exitPlacement) notApplicable(list []bgpv1alpha1.EgressShard) string {
+	if p.mode != config.EgressModeOrdered {
+		return "dedicated egress needs ordered egress mode; this node runs " + string(p.mode) + " mode"
+	}
+	for i := range list {
+		if targetsNode(list[i].Spec.TargetRef, p.nodeName) && list[i].DeletionTimestamp.IsZero() {
+			return ""
+		}
+	}
+	return "no NAT shard runs on this node"
+}
+
+// shards turns this node's own EgressShard into the one placement shard, its
+// row, and the SID of every published shard for the locator set. Only the
+// node's own shard is a candidate and no route to another shard is resolved. The shard is a candidate when it has a
+// SID, is Programmed and Ready, the evidence the shard's own advertisement is
+// built from (exitplacement.PublishedSID); it serves every translation class
+// the node routes (see servesEveryClass); and it holds the workload's rule,
+// which the Rule's Holders carry (exitplacement.RuleHolders). A drain is not
+// read: a draining local shard keeps serving. It is usable through the
+// egress_local_shard row of the workload's VRF, see localReady.
 func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
 	[]exitplacement.Shard, map[string]egressroutemap.DedicatedRow, []netip.Addr,
 ) {
@@ -346,31 +315,21 @@ func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
 		if sid == nil || !ok || !servesEveryClass(s, p.classes) {
 			continue
 		}
-		// A shard with the gate off stays in the address list, so a workload
-		// configured to it is still redirected, to the next ranked shard, and
-		// not left on the shard's shared address. It is no candidate.
+		// Every published shard stays in the locator set, the node's own and
+		// the others, gated or not. The datapath applies a workload's row only
+		// when the route it resolved points at a listed locator or at the
+		// local class route, and the ordered route can point at any shard. The
+		// set is what lets the row override a route toward a remote shard, and
+		// it keeps a workload configured to a gated shard off that shard's
+		// shared address. Only the node's own shard is a candidate, and no
+		// next hop is resolved for the others.
 		sids = append(sids, addr.Unmap())
-		if s.Spec.DisableDedicatedEgress {
+		if !targetsNode(s.Spec.TargetRef, p.nodeName) || s.Spec.DisableDedicatedEgress {
 			continue
 		}
-		shard := exitplacement.Shard{
-			Name: s.Name, Draining: s.Spec.Drain, Standby: s.Spec.NAT64Standby && routesNAT64(p.classes),
-			DrainHold: exitplacement.PublishedHold(s), CandidateSince: exitplacement.PublishedSince(s),
-		}
-		if s.Status.DrainStartTime != nil {
-			shard.DrainStart = s.Status.DrainStartTime.Time
-		}
-		if targetsNode(s.Spec.TargetRef, p.nodeName) {
-			// Reached through the VPC's own path into it, not over the
-			// underlay; see localReady.
-			shard.Local = true
-			p.localSIDs[s.Name] = addr.Unmap()
-			routes[s.Name] = egressroutemap.DedicatedRow{SID: addr.Unmap(), LinkIndex: egressroutemap.DedicatedLocalLink}
-		} else if row, err := p.resolveRoute(sid); err == nil {
-			shard.Alive = true
-			routes[s.Name] = row
-		}
-		out = append(out, shard)
+		p.localSIDs[s.Name] = addr.Unmap()
+		routes[s.Name] = egressroutemap.DedicatedRow{SID: addr.Unmap(), LinkIndex: egressroutemap.DedicatedLocalLink}
+		out = append(out, exitplacement.Shard{Name: s.Name, Local: true})
 	}
 	return out, routes, sids
 }
@@ -379,10 +338,8 @@ func (p *exitPlacement) shards(list []bgpv1alpha1.EgressShard) (
 // every translation class the node routes. A dedicated row replaces the group
 // for all of the workload's flows, NAT64 and shared-address ones included, so a
 // shard that cannot translate one of the classes would break that class for
-// the workload. A NAT64 standby translates NAT64 and qualifies, but placement
-// orders it after every other shard and uses it only when none of those is
-// usable, as ordinary placement does; see routesNAT64. When no shard qualifies,
-// the workload falls back to ordinary placement and the gap is reported.
+// the workload. When the local shard does not qualify, the workload falls back
+// to ordinary placement and the gap is reported.
 func servesEveryClass(shard *bgpv1alpha1.EgressShard, classes []egressroutemap.TranslationClass) bool {
 	for _, class := range classes {
 		if !translates(shard.Status, class) {
@@ -390,18 +347,6 @@ func servesEveryClass(shard *bgpv1alpha1.EgressShard, classes []egressroutemap.T
 		}
 	}
 	return true
-}
-
-// routesNAT64 reports whether the node routes a NAT64 class. Only then does a
-// shard's spec.nat64Standby order it last; a node that routes none ignores the
-// flag.
-func routesNAT64(classes []egressroutemap.TranslationClass) bool {
-	for _, class := range classes {
-		if class.NAT64 {
-			return true
-		}
-	}
-	return false
 }
 
 func (p *exitPlacement) rules(list []bgpv1alpha1.EgressExitRule) []exitplacement.Rule {
@@ -453,7 +398,7 @@ func (p *exitPlacement) attachments(
 }
 
 // report exports the placement counts and logs each workload whose state
-// changed, so a gap or a failover is said once rather than every pass.
+// changed, so a gap or a not-applicable node is said once rather than every pass.
 func (p *exitPlacement) report(plan exitplacement.Plan) {
 	counts := make(map[string]int, len(exitplacement.States))
 	for _, s := range exitplacement.States {
@@ -473,7 +418,7 @@ func (p *exitPlacement) report(plan exitplacement.Plan) {
 			}
 			slog.Log(context.Background(), level, "Dedicated egress placement",
 				"workload", pl.Workload.String(), "state", string(pl.State),
-				"active", pl.Active, "standby", pl.Standby, "blocked", pl.Blocked)
+				"active", pl.Active, "blocked", pl.Blocked, "reason", pl.Reason)
 		}
 	}
 	p.last = now
@@ -626,31 +571,18 @@ func startExitPlacementWatch(
 	return inputs, nil
 }
 
-// newExitPlacementFn is a variable so tests can fake the datapath maps and the
-// routing lookups of the placement startExitPlacement builds.
+// newExitPlacementFn is a variable so tests can fake the datapath maps of the
+// placement startExitPlacement builds.
 var newExitPlacementFn = newExitPlacement
 
 // startExitPlacementFn is a variable so tests can substitute fake inputs.
 var startExitPlacementFn = startExitPlacementWatch
 
-// watchShardReachabilityFn is a variable so tests can see that ordered mode
-// starts the reachability watch.
-var watchShardReachabilityFn = func(ctx context.Context, g *egressGroup) { g.watchShardReachability(ctx) }
-
 // startExitPlacement starts dedicated egress placement beside g's sweep. A
 // failure to start is logged and leaves ordinary placement in force: no
 // workload gets a row.
 func startExitPlacement(ctx context.Context, g *egressGroup, namespace string, ctl *metrics.EgressControl) {
-	drain, err := parseExitDrainLimit(os.Getenv)
-	if err != nil {
-		slog.Error("Dedicated egress placement disabled", "err", err)
-		return
-	}
-	p, err := newExitPlacementFn(g.nodeName, g.pinDir, g.classes, nil, drain, ctl)
-	if err != nil {
-		slog.Error("Dedicated egress placement disabled", "err", err)
-		return
-	}
+	p := newExitPlacementFn(g.nodeName, g.pinDir, g.cfg.Mode, g.classes, nil, ctl)
 	inputs, err := startExitPlacementFn(ctx, namespace, g.nodeName, p.kick)
 	if err != nil {
 		slog.Error("Dedicated egress placement: the rule watch failed to start; workloads keep ordinary placement",
@@ -658,19 +590,13 @@ func startExitPlacement(ctx context.Context, g *egressGroup, namespace string, c
 		return
 	}
 	p.inputs = inputs
-	// A sweep of the egress group follows every route or neighbor change that
-	// can move a shard's reachability, so it is also the signal to re-place.
+	// A sweep of the egress group follows every change of the local shard's
+	// path, so it is also the signal to re-place.
 	g.afterSweep = p.kick
-	if g.cfg.Mode != config.EgressModeHashed {
-		// Hashed mode already watches reachability for its groups; ordered
-		// mode needs the same for the shards placement ranks.
-		go watchShardReachabilityFn(ctx, g)
-		p.locatorSink = g.storeLocators
-	}
 	go p.run(ctx)
 	go p.watchSync(ctx)
 	p.kick()
-	slog.Info("Dedicated egress placement running", "drainLimit", drain, "resource_namespace", namespace)
+	slog.Info("Dedicated egress placement running", "mode", g.cfg.Mode, "resource_namespace", namespace)
 }
 
 // exitWatchSyncGrace is how long the informers get to list the cluster before

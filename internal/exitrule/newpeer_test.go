@@ -36,8 +36,8 @@ func TestPluginMarkedNeighbourNeverNeedsTheGrace(t *testing.T) {
 func TestExplicitlyUnenforcedNeighbourMakesTheShardStopAdvertisingTheRule(t *testing.T) {
 	for _, mark := range []string{eligFalse, eligOnly} {
 		t.Run(mark, func(t *testing.T) {
-			e := newAdEnv(t, 0, "a", allPrefixRule())
-			wantCall(t, e.settle(), allPrefixes, nil)
+			e := newAdEnv(t, "a", allPrefixRule())
+			wantCall(t, e.settle(), allPrefixes)
 
 			e.create(siblingAdvertisement(mark))
 			e.sync()
@@ -46,7 +46,7 @@ func TestExplicitlyUnenforcedNeighbourMakesTheShardStopAdvertisingTheRule(t *tes
 			if _, held := exitplacement.RuleHolders(e.rule("r1"))[e.self]; held {
 				t.Error("the shard still holds a rule it refused for an unchecked neighbour")
 			}
-			wantCall(t, e.sink.last(t), nil, nil)
+			wantCall(t, e.sink.last(t), nil)
 		})
 	}
 }
@@ -54,27 +54,27 @@ func TestExplicitlyUnenforcedNeighbourMakesTheShardStopAdvertisingTheRule(t *tes
 // An unmarked neighbour, as a plugin from before the upgrade writes, keeps the
 // rule advertised inside the grace and takes it away after.
 func TestUnmarkedNeighbourKeepsTheAdvertisementOnlyForTheGrace(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
-	wantCall(t, e.settle(), allPrefixes, nil)
+	e := newAdEnv(t, "a", allPrefixRule())
+	wantCall(t, e.settle(), allPrefixes)
 
 	e.create(siblingAdvertisement(""))
 	e.sync()
 	e.assertApplied(true)
-	wantCall(t, e.sink.last(t), allPrefixes, nil)
+	wantCall(t, e.sink.last(t), allPrefixes)
 
 	e.clock.Add(peerGrace + 1)
 	e.sync()
 	e.sync()
 	e.assertApplied(false)
-	wantCall(t, e.sink.last(t), nil, nil)
+	wantCall(t, e.sink.last(t), nil)
 }
 
 // A shard with the gate off releases the rule and withdraws it while a
 // neighbour is still inside its grace. The grace ends with the gate off and
 // re-applies nothing, re-advertises nothing and arms no wake-up.
 func TestGraceOfAnUnmarkedNeighbourDoesNotReapplyARuleTheGateReleased(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
-	wantCall(t, e.settle(), allPrefixes, nil)
+	e := newAdEnv(t, "a", allPrefixRule())
+	wantCall(t, e.settle(), allPrefixes)
 	e.create(siblingAdvertisement(""))
 	e.sync()
 	e.assertApplied(true)
@@ -84,7 +84,7 @@ func TestGraceOfAnUnmarkedNeighbourDoesNotReapplyARuleTheGateReleased(t *testing
 	if got := e.table.live(); len(got) != 0 {
 		t.Fatalf("entries after the gate went off = %v", got)
 	}
-	wantCall(t, e.sink.last(t), nil, nil)
+	wantCall(t, e.sink.last(t), nil)
 	if next := e.ctl.next(); !next.IsZero() && next.Before(e.clock.Now().Add(peerGrace)) {
 		t.Errorf("a wake-up is armed for the grace of a gated shard: %v", next)
 	}
@@ -98,6 +98,6 @@ func TestGraceOfAnUnmarkedNeighbourDoesNotReapplyARuleTheGateReleased(t *testing
 		t.Errorf("entries after the grace with the gate off = %v", got)
 	}
 	for _, call := range e.sink.calls[calls:] {
-		wantCall(t, call, nil, nil)
+		wantCall(t, call, nil)
 	}
 }

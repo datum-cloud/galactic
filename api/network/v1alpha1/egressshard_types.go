@@ -377,14 +377,14 @@ type EgressShardSpec struct {
 	// without a restart, and is the rollback path for the feature. While it is
 	// set the shard clears every dedicated entry it holds, withdraws the exit
 	// prefixes it advertises, and stops being a candidate for a workload that
-	// has an EgressExitRule: nodes release their placement pins to it and place
-	// the workload on the next ranked shard, or send it from the shared
-	// address when there is none. The shard keeps serving shared egress.
+	// has an EgressExitRule: the node releases its placement to it and sends
+	// the workload from the shared address. The shard keeps serving shared
+	// egress.
 	//
 	// Open dedicated sessions are cut, not drained: the workload's flows change
-	// source address at once, so a peer resets them. Use Drain to move tenants
-	// off a shard gracefully. Clearing the field writes the entries and
-	// advertisements again.
+	// source address at once, so a peer resets them. Drain does not move a
+	// ruled workload. Clearing the field writes the entries and advertisements
+	// again.
 	//
 	// Reported by the DedicatedEgress condition and the
 	// galactic_nat_dedicated_egress_enabled metric.
@@ -471,21 +471,18 @@ type EgressShardStatus struct {
 
 	// DrainStartTime is when the shard's node first saw Spec.Drain set. It is
 	// set while Spec.Drain is true and cleared when it is not, so everything
-	// that reads the status, a compute node holding a workload on a draining
-	// shard or the advertisement of a workload's prefixes, measures the drain
-	// limit from the same instant, whenever it started watching. Readers
-	// compare it with their own clock, so it is accurate to the skew between
-	// the two clocks, seconds in practice.
+	// that reads the status measures the drain limit from the same instant,
+	// whenever it started watching. Readers compare it with their own clock,
+	// so it is accurate to the skew between the two clocks, seconds in
+	// practice.
 	// +optional
 	DrainStartTime *metav1.Time `json:"drainStartTime,omitempty"`
 
-	// DrainHold is how long this shard keeps a dedicated-egress workload's
-	// prefixes preferred after DrainStartTime, as the shard's own configuration
-	// states it. Compute nodes and the advertisement of exit prefixes read it
-	// from here, so they hold a draining shard for the same time without a
-	// second setting that has to match. A reader treats an absent or out of
-	// range value (outside one second to one hour) as unset and uses its own
-	// default.
+	// DrainHold is how long this shard's configuration holds a draining
+	// shard's prefixes after DrainStartTime. Dedicated egress no longer reads
+	// it: a draining shard keeps its rules and their advertisement. A reader
+	// treats an absent or out of range value (outside one second to one hour)
+	// as unset.
 	// +optional
 	DrainHold *metav1.Duration `json:"drainHold,omitempty"`
 

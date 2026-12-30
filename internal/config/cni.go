@@ -191,11 +191,12 @@ const (
 	// DefaultEgressPinIdle, is the egress shard's longest idle timeout.
 	EnvCNIEgressPinIdle = "GALACTIC_CNI_EGRESS_PIN_IDLE"
 
-	// EnvCNIEgressDedicatedDrain is how long, as a Go duration, a workload
-	// that holds a dedicated-egress rule stays on its active shard once that
-	// shard is draining, before it moves to its standby. It replaces
-	// EnvCNIEgressPinIdle for such workloads. Default 5m; at least 1s and at
-	// most 1h.
+	// EnvCNIEgressDedicatedDrain was how long a workload that holds a
+	// dedicated-egress rule stayed on its active shard once that shard was
+	// draining. Dedicated egress now uses only the node's own shard and a
+	// drain does not move it, so nothing reads this name.
+	//
+	// Deprecated: no effect.
 	EnvCNIEgressDedicatedDrain = "GALACTIC_CNI_EGRESS_DEDICATED_DRAIN"
 
 	// EnvCNIEgressPreferLocal, when true, makes hashed mode send every new

@@ -7,10 +7,8 @@ package installer
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/netip"
 	"os"
 	"slices"
@@ -95,48 +93,63 @@ type exitHarness struct {
 	p      *exitPlacement
 	inputs *fakeExitInputs
 	table  *fakeExitTable
-	down   map[string]bool
-	// localRows is egress_local_shard, by VRF table.
+	// localRows is egress_local_shard, by VRF table. It starts with a ready path
+	// into the first test shard, which is the one that runs on the test node.
 	localRows map[uint32]egressroutemap.LocalShard
 }
 
-// newExitHarness builds a placement for a node that routes only NAT66.
+// exitLocalSID is the SID of the test shard that runs on the test node.
+const exitLocalSID = "fd00:1::"
+
+// newExitHarness builds an ordered-mode placement for a node that routes only
+// NAT66.
 func newExitHarness(t *testing.T, snap exitSnapshot) *exitHarness {
 	t.Helper()
-	return newExitHarnessFor(t, snap, egressroutemap.NAT66Class)
+	return newExitHarnessFor(t, snap, config.EgressModeOrdered, egressroutemap.NAT66Class)
 }
 
-// newExitHarnessFor builds a placement for a node that routes classes.
-func newExitHarnessFor(t *testing.T, snap exitSnapshot, classes ...egressroutemap.TranslationClass) *exitHarness {
+// newExitHarnessFor builds a placement for a node in mode that routes classes.
+func newExitHarnessFor(
+	t *testing.T, snap exitSnapshot, mode config.EgressMode, classes ...egressroutemap.TranslationClass,
+) *exitHarness {
 	t.Helper()
-	h := &exitHarness{inputs: &fakeExitInputs{snap: snap}, table: &fakeExitTable{}, down: map[string]bool{}}
-	p, err := newExitPlacement(exitTestNode, t.TempDir(), classes, h.inputs, exitplacement.DefaultDrainLimit, nil)
-	if err != nil {
-		t.Fatal(err)
+	h := &exitHarness{
+		inputs: &fakeExitInputs{snap: snap}, table: &fakeExitTable{},
+		localRows: map[uint32]egressroutemap.LocalShard{7: {ShardSID: netip.MustParseAddr(exitLocalSID)}},
 	}
+	p := newExitPlacement(exitTestNode, t.TempDir(), mode, classes, h.inputs, nil)
 	p.open = func() (exitTable, func(), error) { return h.table, func() {}, nil }
 	p.vrfTable = func(string) (uint32, error) { return 7, nil }
 	p.readLocalShards = func() (map[uint32]egressroutemap.LocalShard, bool) { return h.localRows, true }
-	p.resolveRoute = func(sid net.IP) (egressroutemap.DedicatedRow, error) {
-		if h.down[sid.String()] {
-			return egressroutemap.DedicatedRow{}, errors.New("unreachable")
-		}
-		addr, _ := netip.AddrFromSlice(sid)
-		return egressroutemap.DedicatedRow{SID: addr, LinkIndex: 2}, nil
-	}
 	h.p = p
 	return h
 }
 
+// threeShards are the cluster's shards: s1 runs on the test node, s2 and s3 on
+// other nodes. Dedicated egress uses only s1.
 func threeShards() []bgpv1alpha1.EgressShard {
 	var out []bgpv1alpha1.EgressShard
 	for i := 1; i <= 3; i++ {
-		out = append(out, exitShard(fmt.Sprintf("s%d", i), fmt.Sprintf("fd00:%d::", i)))
+		s := exitShard(fmt.Sprintf("s%d", i), fmt.Sprintf("fd00:%d::", i))
+		s.Spec.TargetRef.Name = fmt.Sprintf("node-%d", i)
+		out = append(out, s)
 	}
 	return out
 }
 
-func TestExitPlacementWritesOneRowForARuledWorkloadOnThisNode(t *testing.T) {
+// workloadState is the state the placement last reported for the test workload.
+func workloadState(h *exitHarness) exitplacement.State {
+	return h.p.last[exitplacement.Workload{Namespace: exitTestProject, Attachment: exitTestAttachment}]
+}
+
+func sweepOnce(t *testing.T, h *exitHarness) {
+	t.Helper()
+	if _, err := h.p.sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExitPlacementWritesOneRowOnTheLocalShardForARuledWorkloadOnThisNode(t *testing.T) {
 	h := newExitHarness(t, exitSnapshot{
 		Synced: true,
 		Rules:  []bgpv1alpha1.EgressExitRule{exitRule()},
@@ -147,9 +160,7 @@ func TestExitPlacementWritesOneRowForARuledWorkloadOnThisNode(t *testing.T) {
 		},
 		Shards: threeShards(),
 	})
-	if _, err := h.p.sweep(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	sweepOnce(t, h)
 	if len(h.table.desired) != 1 {
 		t.Fatalf("rows = %v, want exactly the ruled workload's", h.table.desired)
 	}
@@ -158,142 +169,146 @@ func TestExitPlacementWritesOneRowForARuledWorkloadOnThisNode(t *testing.T) {
 	if !ok {
 		t.Fatalf("no row for %v: %v", key, h.table.desired)
 	}
-	if len(h.table.sids) != 3 {
-		t.Fatalf("locator SIDs = %v, want every candidate shard's", h.table.sids)
+	local := netip.MustParseAddr(exitLocalSID)
+	if row.SID != local || row.LinkIndex != egressroutemap.DedicatedLocalLink {
+		t.Fatalf("row = %+v, want the local shard %s through the local link", row, local)
+	}
+	// The row is the local shard's alone, but every published shard stays in the
+	// locator set: the datapath applies the row to a route toward any of them, so
+	// a workload whose ordered route points at a remote shard still lands on the
+	// local one.
+	if len(h.table.sids) != 3 || !slices.Contains(h.table.sids, local) {
+		t.Fatalf("locator SIDs = %v, want all three published shards", h.table.sids)
+	}
+	if got := workloadState(h); got != exitplacement.StatePinned {
+		t.Fatalf("state = %q, want pinned", got)
 	}
 
 	// The same shard serves the workload after it is replaced under a new block.
 	h.inputs.snap.Attachments[0] = exitAttachment(exitTestAttachment, exitTestNode, "fd00:aaaa:9:9:9::/80")
-	if _, err := h.p.sweep(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	sweepOnce(t, h)
 	newKey := egressroutemap.DedicatedKey{TableID: 7, Block: netip.MustParsePrefix("fd00:aaaa:9:9:9::/80")}
 	if got := h.table.desired[newKey]; got != row || len(h.table.desired) != 1 {
 		t.Fatalf("after replacement rows = %v, want %v under the new block only", h.table.desired, row)
 	}
 }
 
-// Failover is the shard's own status: when the active shard stops being Ready
-// it leaves the candidate set and the workload takes the next ranked
-// candidate, as the advertisement does from the same status.
-func TestExitPlacementMovesToStandbyWhenTheActiveShardIsNoLongerReady(t *testing.T) {
+// A drain does not touch a rule: the local shard keeps the workload's row
+// however long it has been draining, past any hold a node or shard once applied.
+func TestExitPlacementKeepsTheRowOnALocalShardDrainingPastItsHold(t *testing.T) {
 	shards := threeShards()
+	shards[0].Spec.Drain = true
+	started := metav1.NewTime(time.Now().Add(-5 * time.Hour))
+	shards[0].Status.DrainStartTime = &started
+	shards[0].Status.DrainHold = &metav1.Duration{Duration: time.Minute}
 	h := newExitHarness(t, exitSnap(shards))
-	if _, err := h.p.sweep(context.Background()); err != nil {
-		t.Fatal(err)
+	sweepOnce(t, h)
+	if len(h.table.desired) != 1 || placedSID(t, h) != exitLocalSID {
+		t.Fatalf("rows = %v, want the workload kept on the draining local shard", h.table.desired)
 	}
-	first := placedSID(t, h)
-
-	idx := firstRanked(shards)
-	shards[idx].Status.Conditions = nil
-	h.inputs.snap.Shards = shards
-	if _, err := h.p.sweep(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if got := placedSID(t, h); got == "" || got == first {
-		t.Fatalf("placed on %q after the active shard %s left, want the standby", got, first)
+	if got := workloadState(h); got != exitplacement.StatePinned {
+		t.Fatalf("state = %q, want pinned", got)
 	}
 }
 
-// This node cannot reach the first ranked shard, whose node may be dead while
-// its status still says Ready, so the workload moves to the next ranked shard
-// the node can reach. Only when it can reach none is the workload a gap, its
-// row removed and the gap reported.
-func TestExitPlacementFailsOverToTheNextReachableShardAndGapsWhenNoneIs(t *testing.T) {
-	shards := threeShards()
-	h := newExitHarness(t, exitSnap(shards))
-	if _, err := h.p.sweep(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	first := placedSID(t, h)
-	h.down[first] = true
-	if _, err := h.p.sweep(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	second := placedSID(t, h)
-	if second == "" || second == first {
-		t.Fatalf("placed on %q with %s unreachable, want the next ranked shard", second, first)
-	}
-	h.down[second] = true
-	if _, err := h.p.sweep(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if third := placedSID(t, h); third == "" || third == first || third == second {
-		t.Fatalf("placed on %q with two shards unreachable, want the third", third)
-	}
-	for _, s := range shards {
-		h.down[s.Status.ShardSID] = true
-	}
-	if _, err := h.p.sweep(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if got := placedSID(t, h); got != "" {
-		t.Fatalf("placed on %q with no shard reachable, want a gap and no row", got)
-	}
-	w := exitplacement.Workload{Namespace: exitTestProject, Attachment: exitTestAttachment}
-	if h.p.last[w] != exitplacement.StateGap {
-		t.Fatalf("state = %q, want the gap reported", h.p.last[w])
-	}
-	if len(h.table.sids) != 0 {
-		t.Fatalf("locators %v with no row, want none", h.table.sids)
-	}
-}
-
-func TestExitPlacementDropsTheRowWhenNoShardIsUsable(t *testing.T) {
-	h := newExitHarness(t, exitSnapshot{
-		Synced:      true,
-		Rules:       []bgpv1alpha1.EgressExitRule{exitRule()},
-		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment(exitTestAttachment, exitTestNode, "fd00:aaaa::/80")},
-		Shards:      threeShards(),
-	})
-	for _, s := range threeShards() {
-		h.down[s.Status.ShardSID] = true
-	}
-	if _, err := h.p.sweep(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if len(h.table.desired) != 0 {
-		t.Fatalf("rows = %v, want none so the flows fall back to ordinary placement", h.table.desired)
-	}
-}
-
-func TestExitPlacementIgnoresShardsThatAreNotReadyAndBlocksTooLong(t *testing.T) {
-	shards := threeShards()
-	shards[0].Status.Conditions = nil // not ready: no candidate at all
-	h := newExitHarness(t, exitSnapshot{
-		Synced: true,
-		Rules:  []bgpv1alpha1.EgressExitRule{exitRule()},
-		Attachments: []cloudv1alpha1.VPCAttachment{
-			exitAttachment(exitTestAttachment, exitTestNode, "fd00:aaaa::1/112"), // longer than /96
-		},
-		Shards: shards,
-	})
-	if _, err := h.p.sweep(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+// Hashed mode never places a ruled workload on a shard, local or not: the rule
+// is not applicable on the node, and no shard address is read.
+func TestExitPlacementIsNotApplicableInHashedMode(t *testing.T) {
+	logs := captureLogs(t)
+	h := newExitHarnessFor(t, exitSnap(threeShards()), config.EgressModeHashed, egressroutemap.NAT66Class)
+	sweepOnce(t, h)
 	if len(h.table.desired) != 0 || len(h.table.sids) != 0 {
-		t.Fatalf("rows %v locators %v, want none: no row needs a locator", h.table.desired, h.table.sids)
+		t.Fatalf("rows %v locators %v, want none", h.table.desired, h.table.sids)
+	}
+	if got := workloadState(h); got != exitplacement.StateNotApplicable {
+		t.Fatalf("state = %q, want not_applicable", got)
+	}
+	if out := logs.String(); !strings.Contains(out, "state=not_applicable") || !strings.Contains(out, "hashed") ||
+		strings.Contains(out, "level=WARN") {
+		t.Fatalf("want one info line naming hashed mode, got:\n%s", out)
+	}
+	n := strings.Count(logs.String(), "state=not_applicable")
+	sweepOnce(t, h)
+	if got := strings.Count(logs.String(), "state=not_applicable"); got != n {
+		t.Fatalf("an unchanged state was logged again: %d lines, was %d", got, n)
+	}
+}
+
+// A node with no NAT shard of its own does not rank the cluster's shards for
+// its workloads. Their rules are not applicable there.
+func TestExitPlacementIsNotApplicableWithNoLocalShard(t *testing.T) {
+	shards := threeShards()[1:] // s2 and s3 run on other nodes
+	h := newExitHarness(t, exitSnap(shards))
+	sweepOnce(t, h)
+	if len(h.table.desired) != 0 || len(h.table.sids) != 0 {
+		t.Fatalf("rows %v locators %v, want none", h.table.desired, h.table.sids)
+	}
+	if got := workloadState(h); got != exitplacement.StateNotApplicable {
+		t.Fatalf("state = %q, want not_applicable", got)
+	}
+	if reason := h.p.placer.NotApplicable; !strings.Contains(reason, "no NAT shard") {
+		t.Fatalf("reason = %q, want it to say the node has no NAT shard", reason)
+	}
+
+	// A shard of this node being deleted is no shard of the node either.
+	deleting := threeShards()
+	now := metav1.Now()
+	deleting[0].DeletionTimestamp = &now
+	h.inputs.snap.Shards = deleting[:1]
+	sweepOnce(t, h)
+	if len(h.table.desired) != 0 || workloadState(h) != exitplacement.StateNotApplicable {
+		t.Fatalf("rows %v state %q with the only local shard deleting", h.table.desired, workloadState(h))
+	}
+}
+
+// A local shard that cannot serve the workload is a gap, not a reason to use
+// another node's shard.
+func TestExitPlacementLocalShardThatIsNotAvailableIsAGapNeverARemoteShard(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		break_ func(*exitHarness, []bgpv1alpha1.EgressShard)
+	}{
+		{"not Ready", func(_ *exitHarness, s []bgpv1alpha1.EgressShard) { s[0].Status.Conditions = nil }},
+		{"gate off", func(_ *exitHarness, s []bgpv1alpha1.EgressShard) { s[0].Spec.DisableDedicatedEgress = true }},
+		{"rule not held", func(h *exitHarness, _ []bgpv1alpha1.EgressShard) {
+			h.inputs.snap.Rules[0].Status.Shards = []bgpv1alpha1.EgressExitRuleShardStatus{
+				{Name: "s1", Applied: false, Reason: "WriteFailed"},
+				{Name: "s2", Applied: true}, {Name: "s3", Applied: true},
+			}
+		}},
+		{"no ready path into it", func(h *exitHarness, _ []bgpv1alpha1.EgressShard) { h.localRows = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shards := threeShards()
+			h := newExitHarness(t, exitSnap(shards))
+			tc.break_(h, shards)
+			h.inputs.snap.Shards = shards
+			sweepOnce(t, h)
+			if len(h.table.desired) != 0 {
+				t.Fatalf("rows = %v, want none: the other nodes' shards must not take the workload", h.table.desired)
+			}
+			if got := workloadState(h); got != exitplacement.StateGap {
+				t.Fatalf("state = %q, want the gap reported", got)
+			}
+		})
 	}
 }
 
 func TestExitPlacementWaitsForTheInformersToSync(t *testing.T) {
 	h := newExitHarness(t, exitSnapshot{Synced: false})
 	h.table.desired = map[egressroutemap.DedicatedKey]egressroutemap.DedicatedRow{{TableID: 1}: {}}
-	if _, err := h.p.sweep(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	sweepOnce(t, h)
 	if len(h.table.desired) != 1 {
 		t.Fatal("an unsynced pass rewrote the table")
 	}
 }
 
 func TestExitPlacementReturnsTheNextRecheck(t *testing.T) {
-	shards := threeShards()
 	h := newExitHarness(t, exitSnapshot{
 		Synced:      true,
 		Rules:       []bgpv1alpha1.EgressExitRule{exitRule()},
 		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment(exitTestAttachment, exitTestNode, "fd00:aaaa::/80")},
-		Shards:      shards,
+		Shards:      threeShards(),
 	})
 	if recheck, err := h.p.sweep(context.Background()); err != nil || !recheck.IsZero() {
 		t.Fatalf("steady state recheck = %v, %v", recheck, err)
@@ -307,33 +322,6 @@ func TestExitPlacementReturnsTheNextRecheck(t *testing.T) {
 	}
 	if len(h.table.desired) != 1 {
 		t.Fatalf("rows during the hold = %v", h.table.desired)
-	}
-}
-
-func TestParseExitDrainLimit(t *testing.T) {
-	env := func(v string) func(string) string {
-		return func(k string) string {
-			if k == config.EnvCNIEgressDedicatedDrain {
-				return v
-			}
-			return ""
-		}
-	}
-	for _, tc := range []struct {
-		raw  string
-		want time.Duration
-		bad  bool
-	}{
-		{"", exitplacement.DefaultDrainLimit, false},
-		{"90s", 90 * time.Second, false},
-		{"0", 0, true},
-		{"2h", 0, true},
-		{"soon", 0, true},
-	} {
-		got, err := parseExitDrainLimit(env(tc.raw))
-		if (err != nil) != tc.bad || (!tc.bad && got != tc.want) {
-			t.Errorf("%q = %v, %v", tc.raw, got, err)
-		}
 	}
 }
 
@@ -552,55 +540,35 @@ func TestExitPlacementLogsAGapAtWarning(t *testing.T) {
 		Attachments: []cloudv1alpha1.VPCAttachment{exitAttachment(exitTestAttachment, exitTestNode, "fd00:aaaa::/80")},
 		Shards:      threeShards(),
 	})
-	if _, err := h.p.sweep(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	sweepOnce(t, h)
 	if strings.Contains(logs.String(), "level=WARN") {
 		t.Fatalf("a healthy placement logged a warning:\n%s", logs.String())
 	}
-	for _, s := range threeShards() {
-		h.down[s.Status.ShardSID] = true
-	}
-	if _, err := h.p.sweep(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	h.localRows = nil // the local shard has no ready path into the VPC
+	sweepOnce(t, h)
 	out := logs.String()
 	if !strings.Contains(out, "level=WARN") || !strings.Contains(out, "state=gap") {
 		t.Fatalf("the gap was not logged at warning:\n%s", out)
 	}
 	n := strings.Count(out, "state=gap")
-	if _, err := h.p.sweep(context.Background()); err != nil {
-		t.Fatal(err)
-	}
+	sweepOnce(t, h)
 	if got := strings.Count(logs.String(), "state=gap"); got != n {
 		t.Fatalf("an unchanged gap was logged again: %d lines, was %d", got, n)
 	}
 }
 
-// A shard with the dedicated egress gate off is no candidate, so the workload
-// moves to the next ranked shard, but its address stays in the node's list of
-// shard addresses. The datapath redirects a workload configured to an address
-// only while it is listed, so dropping it would leave the workload on that
-// shard's shared address.
-func TestExitPlacementKeepsAGatedShardInTheAddressListAndMovesTheWorkload(t *testing.T) {
+// A local shard with the dedicated egress gate off is no candidate, so the
+// workload is a gap with no row, and with no row no locator is published.
+func TestExitPlacementGatedLocalShardGivesNoRowAndNoLocator(t *testing.T) {
 	shards := threeShards()
+	shards[0].Spec.DisableDedicatedEgress = true
 	h := newExitHarness(t, exitSnap(shards))
-	if _, err := h.p.sweep(context.Background()); err != nil {
-		t.Fatal(err)
+	sweepOnce(t, h)
+	if len(h.table.desired) != 0 {
+		t.Fatalf("rows = %v, want none with the gate off", h.table.desired)
 	}
-	first := placedSID(t, h)
-
-	idx := firstRanked(shards)
-	shards[idx].Spec.DisableDedicatedEgress = true
-	h.inputs.snap.Shards = shards
-	if _, err := h.p.sweep(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if got := placedSID(t, h); got == "" || got == first {
-		t.Fatalf("placed on %q with the gate off on %s, want the next ranked shard", got, first)
-	}
-	gated := netip.MustParseAddr(first)
-	if !slices.Contains(h.table.sids, gated) || len(h.table.sids) != 3 {
-		t.Fatalf("shard addresses = %v, want all three including the gated %s", h.table.sids, gated)
+	// With no row, the locator set is empty, as before dedicated placement.
+	if len(h.table.sids) != 0 {
+		t.Fatalf("shard addresses = %v, want none with no row", h.table.sids)
 	}
 }
