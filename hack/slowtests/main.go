@@ -100,6 +100,9 @@ func run(args []string, stdin io.Reader, stderr io.Writer, getenv func(string) s
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	if len(rep.Packages) == 0 {
+		fmt.Fprintln(stderr, "warning: no finished package in the test output; nothing was checked")
+	}
 	slow := rep.overBudget(*budget, allow)
 
 	if *summaryFile != "" {
@@ -212,7 +215,7 @@ func (r *report) overBudget(budget time.Duration, allow map[string]bool) []timin
 }
 
 func (r *report) writeSummary(w io.Writer, budget time.Duration, top int, slow []timing) {
-	fmt.Fprintf(w, "## Test timing\n\n")
+	fmt.Fprintf(w, "## Test timing\n\nA test with subtests is measured by its subtests.\n\n")
 	if len(slow) == 0 {
 		fmt.Fprintf(w, "No test ran longer than the %s budget.\n\n", budget)
 	} else {

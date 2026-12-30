@@ -148,3 +148,13 @@ func TestBadArguments(t *testing.T) {
 		}
 	}
 }
+
+func TestEmptyInputWarns(t *testing.T) {
+	code, stderr, _ := runSlowtests(t, "# build failed\n")
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
+	if !strings.Contains(stderr, "nothing was checked") {
+		t.Errorf("stderr does not warn about empty input:\n%s", stderr)
+	}
+}
