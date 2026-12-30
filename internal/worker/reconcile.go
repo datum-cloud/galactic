@@ -43,6 +43,7 @@ func (w *Worker) runReconciler(ctx context.Context) {
 			w.queue.AddRateLimited(vpc)
 		} else {
 			w.queue.Forget(vpc)
+			w.reconciled(vpc)
 		}
 		w.queue.Done(vpc)
 	}

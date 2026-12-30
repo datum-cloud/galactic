@@ -362,9 +362,9 @@ func TestConnectorRevokedWakesAgent(t *testing.T) {
 	// The wake-up follows the record, so this pass sees the revocation.
 	_ = a.Reconcile(context.Background())
 	f.wantCondition("a1", galacticv1alpha1.EdgeAttachmentProgrammed, metav1.ConditionFalse, ReasonWorkerRefused)
-	if got := wf.rows(); len(got) != 0 {
-		t.Fatalf("Worker rows after revocation = %v", got)
-	}
+	// Worker publishes the revoked status, which wakes the agent, before its
+	// next reconcile of the scope removes the rows.
+	wf.eventually("Worker rows removed after the revocation", func() bool { return len(wf.rows()) == 0 })
 }
 
 // TestConnectorHandover hands a scope a PinnedDatapath process owns to

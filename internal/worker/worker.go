@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -59,6 +60,10 @@ const (
 	// DefaultHostGrace is how long a VPC's host state goes unused before
 	// Worker reclaims it.
 	DefaultHostGrace = 60 * time.Second
+	// DefaultSettleTimeout is how long after a start Worker waits for every
+	// scope to reconcile before it tells its modules to stop holding changes
+	// back.
+	DefaultSettleTimeout = 5 * time.Minute
 	// MaxHostKeepDelay caps how long Worker waits before it tries again to
 	// reclaim a VPC's host state that an earlier attempt kept.
 	MaxHostKeepDelay = 10 * time.Minute
@@ -91,6 +96,10 @@ type Config struct {
 	StatusFile string
 	// StatusInterval is how often the gauges and snapshot are refreshed.
 	StatusInterval time.Duration
+	// SettleTimeout is how long after Start Worker waits for every scope to
+	// reconcile once before it settles its modules anyway, so a scope that
+	// keeps failing cannot hold them back for good.
+	SettleTimeout time.Duration
 }
 
 func (c *Config) defaults() {
@@ -120,6 +129,9 @@ func (c *Config) defaults() {
 	}
 	if c.StatusInterval == 0 {
 		c.StatusInterval = DefaultStatusInterval
+	}
+	if c.SettleTimeout == 0 {
+		c.SettleTimeout = DefaultSettleTimeout
 	}
 }
 
@@ -212,6 +224,11 @@ type Worker struct {
 
 	shutting atomic.Bool
 	started  atomic.Bool
+	// settleMu guards settling and settleDone: the scopes that have not yet
+	// reconciled since Start, and whether the modules have been settled.
+	settleMu   sync.Mutex
+	settling   map[string]struct{}
+	settleDone bool
 	// statusDirty is set when a claim's status changes, so the next
 	// diagnostics pass writes the snapshot.
 	statusDirty atomic.Bool
@@ -295,6 +312,7 @@ func (w *Worker) Start(ctx context.Context) error {
 		w.queue.Add(s)
 	}
 	w.discover(ctx)
+	w.beginSettle(ctx)
 
 	for range w.cfg.Reconcilers {
 		w.wg.Go(func() { w.runReconciler(ctx) })
@@ -312,6 +330,65 @@ func (w *Worker) Start(ctx context.Context) error {
 		})
 	})
 	return nil
+}
+
+// beginSettle starts waiting for every scope known at Start to reconcile once.
+func (w *Worker) beginSettle(ctx context.Context) {
+	w.mu.Lock()
+	names := w.scopeNames()
+	w.mu.Unlock()
+	w.settleMu.Lock()
+	w.settling = make(map[string]struct{}, len(names))
+	for _, n := range names {
+		w.settling[n] = struct{}{}
+	}
+	w.settleMu.Unlock()
+	if len(names) == 0 {
+		w.settle("no scopes")
+		return
+	}
+	t := time.AfterFunc(w.cfg.SettleTimeout, func() { w.settle("timeout") })
+	context.AfterFunc(ctx, func() { t.Stop() })
+}
+
+// reconciled records that vpc reconciled without error, and settles the
+// modules once every scope known at Start has.
+func (w *Worker) reconciled(vpc string) {
+	w.settleMu.Lock()
+	delete(w.settling, vpc)
+	done := !w.settleDone && w.settling != nil && len(w.settling) == 0
+	w.settleMu.Unlock()
+	if done {
+		w.settle("every scope reconciled")
+	}
+}
+
+// settle tells the modules that hold changes back that they may stop, once,
+// and reconciles every scope again so the held changes apply.
+func (w *Worker) settle(why string) {
+	w.settleMu.Lock()
+	done := w.settleDone
+	w.settleDone = true
+	waiting := make([]string, 0, len(w.settling))
+	for n := range w.settling {
+		waiting = append(waiting, n)
+	}
+	w.settleMu.Unlock()
+	if done {
+		return
+	}
+	if len(waiting) > 0 {
+		slices.Sort(waiting)
+		w.log.Warn("settling modules before every scope reconciled", "reason", why, "unreconciled", waiting)
+	} else {
+		w.log.Info("settling modules", "reason", why)
+	}
+	for _, m := range w.d.Modules.Modules() {
+		if s, ok := m.(module.Settler); ok {
+			s.Settled()
+		}
+	}
+	w.Changed("")
 }
 
 // Wait returns once every goroutine Start started has returned, which they do
