@@ -199,7 +199,7 @@ func TestExitPlacementKeepsTheRowOnALocalShardDrainingPastItsHold(t *testing.T) 
 	shards[0].Status.DrainHold = &metav1.Duration{Duration: time.Minute}
 	h := newExitHarness(t, exitSnap(shards))
 	sweepOnce(t, h)
-	if len(h.table.desired) != 1 || placedSID(t, h) != sidString(exitLocalSID) {
+	if len(h.table.desired) != 1 || placedSID(t, h) != exitLocalSID {
 		t.Fatalf("rows = %v, want the workload kept on the draining local shard", h.table.desired)
 	}
 	if got := workloadState(h); got != exitplacement.StatePinned {

@@ -161,11 +161,11 @@ func sameSet(a, b []string) bool {
 	return slices.Equal(a, b)
 }
 
-func wantCall(t *testing.T, got adCall, preferred, alternate []string) {
+func wantCall(t *testing.T, got adCall, preferred []string) {
 	t.Helper()
-	if !sameSet(got.preferred, preferred) || !sameSet(got.alternate, alternate) {
-		t.Fatalf("advertised preferred=%v alternate=%v, want preferred=%v alternate=%v",
-			got.preferred, got.alternate, preferred, alternate)
+	if !sameSet(got.preferred, preferred) || !sameSet(got.alternate, nil) {
+		t.Fatalf("advertised preferred=%v alternate=%v, want preferred=%v and no alternate",
+			got.preferred, got.alternate, preferred)
 	}
 }
 
@@ -179,7 +179,7 @@ var allPrefixes = []string{v4Net, v4Host, v6Host}
 // nothing, whatever its rank.
 func TestAShardTheRuleDoesNotSelectAdvertisesNothing(t *testing.T) {
 	e := newAdEnv(t, "b", allPrefixRule())
-	wantCall(t, e.settle(), nil, nil)
+	wantCall(t, e.settle(), nil)
 	if len(e.table.prefixes) != 0 {
 		t.Fatalf("the table holds %v for a rule that does not select the shard", e.table.prefixes)
 	}
@@ -190,9 +190,9 @@ func TestAShardTheRuleDoesNotSelectAdvertisesNothing(t *testing.T) {
 func TestNothingIsAdvertisedBeforeTheRuleIsAppliedOnTheShard(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
 	e.sync() // writes the table and the shard's entry; the pass read the status before it
-	wantCall(t, e.sink.last(t), nil, nil)
+	wantCall(t, e.sink.last(t), nil)
 	e.sync()
-	wantCall(t, e.sink.last(t), allPrefixes, nil)
+	wantCall(t, e.sink.last(t), allPrefixes)
 
 	// A rule the shard reports neither applied nor held takes the shard out of its
 	// own set.
@@ -200,7 +200,7 @@ func TestNothingIsAdvertisedBeforeTheRuleIsAppliedOnTheShard(t *testing.T) {
 		s.Applied, s.IPv4Entries, s.IPv6Entries = false, 0, 0
 	})
 	e.ctl.advertiseOnly(t, e)
-	wantCall(t, e.sink.last(t), nil, nil)
+	wantCall(t, e.sink.last(t), nil)
 }
 
 func (e *adEnv) editRuleStatus(t *testing.T, shard string, f func(*bgpv1alpha1.EgressExitRuleShardStatus)) {
@@ -262,20 +262,20 @@ func (e *adEnv) assertApplied(want bool) {
 // must claim the adopted entries at once, since the table still serves them.
 func TestARestartedShardKeepsTheRuleAppliedForAdoptedEntries(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
-	wantCall(t, e.settle(), allPrefixes, nil)
+	wantCall(t, e.settle(), allPrefixes)
 	e.assertApplied(true)
 
 	e.restart()
 	e.sync()
 	e.assertApplied(true)
-	wantCall(t, e.sink.last(t), allPrefixes, nil)
+	wantCall(t, e.sink.last(t), allPrefixes)
 }
 
 // A restarted shard whose write of the adopted rule is refused still serves the
 // entries the table holds: it claims them and stays a holder of the rule.
 func TestARestartedShardWithARefusedWriteStillClaimsAndHoldsTheAdoptedRule(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
-	wantCall(t, e.settle(), allPrefixes, nil)
+	wantCall(t, e.settle(), allPrefixes)
 
 	e.restart()
 	e.table.failPut = errors.New("the table is busy")
@@ -294,19 +294,19 @@ func TestARestartedShardWithARefusedWriteStillClaimsAndHoldsTheAdoptedRule(t *te
 	if _, held := exitplacement.RuleHolders(e.rule("r1"))[e.self]; !held {
 		t.Fatalf("the shard is not a holder of the rule it still serves: %+v", entry)
 	}
-	wantCall(t, e.sink.last(t), allPrefixes, nil)
+	wantCall(t, e.sink.last(t), allPrefixes)
 }
 
 // An adopted rule in rebind grace, its attachment missing, is claimed too.
 func TestARestartedShardClaimsAnAdoptedRuleInRebindGrace(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
-	wantCall(t, e.settle(), allPrefixes, nil)
+	wantCall(t, e.settle(), allPrefixes)
 	e.restart()
 	if err := e.c.Delete(context.Background(), newAttachment(testAtt, testVPC)); err != nil {
 		t.Fatal(err)
 	}
 	e.sync()
-	wantCall(t, e.sink.last(t), allPrefixes, nil)
+	wantCall(t, e.sink.last(t), allPrefixes)
 	e.assertApplied(true)
 }
 
@@ -315,7 +315,7 @@ func TestARestartedShardClaimsAnAdoptedRuleInRebindGrace(t *testing.T) {
 // empty the preferred set.
 func TestARefusedEditKeepsTheShardAHolderAndPreferred(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
-	wantCall(t, e.settle(), allPrefixes, nil)
+	wantCall(t, e.settle(), allPrefixes)
 
 	r := e.rule("r1")
 	extra := "203.0.113.9/32"
@@ -331,7 +331,7 @@ func TestARefusedEditKeepsTheShardAHolderAndPreferred(t *testing.T) {
 	if _, held := exitplacement.RuleHolders(e.rule("r1"))[e.self]; !held {
 		t.Fatal("a refused edit made the shard drop out of the holders of a rule it still serves")
 	}
-	wantCall(t, e.sink.last(t), allPrefixes, nil)
+	wantCall(t, e.sink.last(t), allPrefixes)
 }
 
 // A prefix the previous process was already draining keeps the table's own
@@ -339,7 +339,7 @@ func TestARefusedEditKeepsTheShardAHolderAndPreferred(t *testing.T) {
 // table's claim over an address another rule has taken.
 func TestARestartResumesADrainingPrefixFromTheTablesDeadline(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
-	wantCall(t, e.settle(), allPrefixes, nil)
+	wantCall(t, e.settle(), allPrefixes)
 
 	r := e.rule("r1")
 	r.Spec.IPv4Prefixes = []bgpv1alpha1.EgressExitIPv4CIDR{v4Net}
@@ -348,25 +348,25 @@ func TestARestartResumesADrainingPrefixFromTheTablesDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.sync()
-	wantCall(t, e.sink.last(t), allPrefixes, nil)
+	wantCall(t, e.sink.last(t), allPrefixes)
 
 	// Most of the drain passes, then the process restarts.
 	e.clock.Add(adDrain - time.Minute)
 	e.restart()
 	e.sync()
-	wantCall(t, e.sink.last(t), allPrefixes, nil)
+	wantCall(t, e.sink.last(t), allPrefixes)
 	// A fresh drain would hold the prefix another five minutes; the table's claim
 	// ends in one.
 	e.clock.Add(time.Minute + time.Second)
 	e.sync()
-	wantCall(t, e.sink.last(t), []string{v4Net, v6Host}, nil)
+	wantCall(t, e.sink.last(t), []string{v4Net, v6Host})
 }
 
 // While the apiserver cannot answer the reads a pass resolves the rule with, the
 // shard keeps its entries and keeps the rule Applied.
 func TestAFailedReadDoesNotClearAppliedForHeldEntries(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
-	wantCall(t, e.settle(), allPrefixes, nil)
+	wantCall(t, e.settle(), allPrefixes)
 
 	failing := &blipClient{Client: e.c}
 	e.ctl.opt.Client = failing
@@ -380,7 +380,7 @@ func TestAFailedReadDoesNotClearAppliedForHeldEntries(t *testing.T) {
 	failing.fail = false
 	e.sync()
 	e.assertApplied(true)
-	wantCall(t, e.sink.last(t), allPrefixes, nil)
+	wantCall(t, e.sink.last(t), allPrefixes)
 }
 
 // blipClient fails the reads that resolve a rule's workload, as an apiserver
@@ -427,7 +427,7 @@ func TestAPassThatAdvertisesAsksForARenewal(t *testing.T) {
 // label rather than returning without touching them.
 func TestANodeWithNoShardClearsItsExitAdvertisementsByLabel(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
-	wantCall(t, e.settle(), allPrefixes, nil)
+	wantCall(t, e.settle(), allPrefixes)
 	e.src.ok = false
 	e.src.shard = Shard{}
 	e.sync()
@@ -568,7 +568,7 @@ func TestAFencedPrefixIsNotAdvertisedAtAnyRung(t *testing.T) {
 // over it is not claimed either.
 func TestAFencedPrefixIsNotAdvertisedWhileDrainingOrAlreadyHeld(t *testing.T) {
 	e := newAdEnv(t, "a", fenceRule())
-	wantCall(t, e.settle(), []string{v4Net, fencedHost, v6Host}, nil)
+	wantCall(t, e.settle(), []string{v4Net, fencedHost, v6Host})
 	farShard(t, e)
 	e.sync()
 	if call := e.sink.last(t); advertisedAnywhere(call, fencedHost) {
@@ -648,7 +648,7 @@ func (l *listFailClient) List(ctx context.Context, list client.ObjectList, opts 
 // good pass.
 func TestAFailedReadRenewsTheAdvertisementsAndADeletedRuleStillWithdraws(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
-	wantCall(t, e.settle(), allPrefixes, nil)
+	wantCall(t, e.settle(), allPrefixes)
 	before := len(e.sink.calls)
 
 	failing := &listFailClient{Client: e.c, fail: true}
@@ -660,7 +660,7 @@ func TestAFailedReadRenewsTheAdvertisementsAndADeletedRuleStillWithdraws(t *test
 	if len(e.sink.calls) != before+1 {
 		t.Fatalf("calls = %d, want one renewal after the failed pass", len(e.sink.calls)-before)
 	}
-	wantCall(t, e.sink.last(t), allPrefixes, nil)
+	wantCall(t, e.sink.last(t), allPrefixes)
 	if res := e.ctl.next(); res.IsZero() || res.After(e.clock.Now().Add(LeaseRenew)) {
 		t.Fatalf("next wake = %v, want one within a renewal period", res)
 	}
@@ -670,7 +670,7 @@ func TestAFailedReadRenewsTheAdvertisementsAndADeletedRuleStillWithdraws(t *test
 		t.Fatal(err)
 	}
 	e.sync()
-	wantCall(t, e.sink.last(t), nil, nil)
+	wantCall(t, e.sink.last(t), nil)
 
 	// With nothing advertised, a failed pass renews nothing.
 	failing.fail = true
@@ -704,7 +704,7 @@ func drainFrom(e *adEnv, name string, at time.Time) {
 // A suspended prefix is withdrawn in the pass that suspends it.
 func TestASuspendedPrefixIsWithdrawnAtOnce(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
-	wantCall(t, e.settle(), allPrefixes, nil)
+	wantCall(t, e.settle(), allPrefixes)
 
 	r := e.rule("r1")
 	r.Spec.SuspendedPrefixes = []bgpv1alpha1.EgressExitSuspendedCIDR{v4Host}
@@ -713,7 +713,7 @@ func TestASuspendedPrefixIsWithdrawnAtOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.sync()
-	wantCall(t, e.sink.last(t), []string{v4Net, v6Host}, nil)
+	wantCall(t, e.sink.last(t), []string{v4Net, v6Host})
 
 	// A suspended prefix that is then removed stays withdrawn: it does not drain.
 	r = e.rule("r1")
@@ -724,14 +724,14 @@ func TestASuspendedPrefixIsWithdrawnAtOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.sync()
-	wantCall(t, e.sink.last(t), []string{v4Net, v6Host}, nil)
+	wantCall(t, e.sink.last(t), []string{v4Net, v6Host})
 }
 
 // A removed prefix stays advertised, as the table keeps it claiming replies,
 // until its drain deadline, and then is withdrawn.
 func TestARemovedPrefixStaysAdvertisedUntilItsDrainDeadline(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
-	wantCall(t, e.settle(), allPrefixes, nil)
+	wantCall(t, e.settle(), allPrefixes)
 
 	r := e.rule("r1")
 	r.Spec.IPv4Prefixes = []bgpv1alpha1.EgressExitIPv4CIDR{v4Net}
@@ -740,16 +740,16 @@ func TestARemovedPrefixStaysAdvertisedUntilItsDrainDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := e.sync()
-	wantCall(t, e.sink.last(t), allPrefixes, nil)
+	wantCall(t, e.sink.last(t), allPrefixes)
 	if res.Next.IsZero() {
 		t.Fatal("no wake is pending for the drain deadline")
 	}
 	e.clock.Add(adDrain - time.Second)
 	e.sync()
-	wantCall(t, e.sink.last(t), allPrefixes, nil)
+	wantCall(t, e.sink.last(t), allPrefixes)
 	e.clock.Add(2 * time.Second)
 	e.sync()
-	wantCall(t, e.sink.last(t), []string{v4Net, v6Host}, nil)
+	wantCall(t, e.sink.last(t), []string{v4Net, v6Host})
 
 	// A removed prefix that comes back stops draining at once.
 	r = e.rule("r1")
@@ -759,24 +759,24 @@ func TestARemovedPrefixStaysAdvertisedUntilItsDrainDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.sync()
-	wantCall(t, e.sink.last(t), allPrefixes, nil)
+	wantCall(t, e.sink.last(t), allPrefixes)
 }
 
 // A deleted rule and a shard with no identity withdraw everything.
 func TestADeletedRuleAndAnUnprogrammedShardWithdrawEverything(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
-	wantCall(t, e.settle(), allPrefixes, nil)
+	wantCall(t, e.settle(), allPrefixes)
 	if err := e.c.Delete(context.Background(), e.rule("r1")); err != nil {
 		t.Fatal(err)
 	}
 	e.sync()
-	wantCall(t, e.sink.last(t), nil, nil)
+	wantCall(t, e.sink.last(t), nil)
 
 	f := newAdEnv(t, "a", allPrefixRule())
-	wantCall(t, f.settle(), allPrefixes, nil)
+	wantCall(t, f.settle(), allPrefixes)
 	f.src.shard.Programmed = false
 	f.sync()
-	wantCall(t, f.sink.last(t), nil, nil)
+	wantCall(t, f.sink.last(t), nil)
 }
 
 // A failed advertisement is retried: the pass reports it, and the table and the
@@ -793,7 +793,7 @@ func TestAFailedAdvertisementIsRetried(t *testing.T) {
 	}
 	e.sink.err = nil
 	e.sync()
-	wantCall(t, e.sink.last(t), allPrefixes, nil)
+	wantCall(t, e.sink.last(t), allPrefixes)
 }
 
 // A rule restored from the table after a restart is claimed before the process
@@ -834,7 +834,7 @@ func TestASuspendedSubPrefixLeavesItsParentAdvertised(t *testing.T) {
 func TestTheLocalShardAdvertisesEveryPrefixAtTheOnlyRung(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
 	call := e.settle()
-	wantCall(t, call, allPrefixes, nil)
+	wantCall(t, call, allPrefixes)
 	for i, r := range call.ranks[1:] {
 		if len(r) != 0 {
 			t.Fatalf("rung %d advertises %v; dedicated egress has no second choice", i+1, r)
@@ -848,10 +848,10 @@ func TestTheLocalShardAdvertisesEveryPrefixAtTheOnlyRung(t *testing.T) {
 func TestADrainingLocalShardKeepsItsEntriesAndItsAdvertisement(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
 	drainFrom(e, e.self, t0.Add(time.Hour-24*time.Hour))
-	wantCall(t, e.settle(), allPrefixes, nil)
+	wantCall(t, e.settle(), allPrefixes)
 	e.clock.Add(48 * time.Hour)
 	e.sync()
-	wantCall(t, e.sink.last(t), allPrefixes, nil)
+	wantCall(t, e.sink.last(t), allPrefixes)
 	if len(e.table.live()) == 0 {
 		t.Fatal("a draining local shard dropped the entries of its rule")
 	}
@@ -865,8 +865,8 @@ func TestADrainingLocalShardKeepsItsEntriesAndItsAdvertisement(t *testing.T) {
 // advertises nothing for it, and says why.
 func TestAShardOnAnotherNodeHoldsNothingForTheRule(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
-	e.src.shard.Node = "node-2"
-	wantCall(t, e.settle(), nil, nil)
+	e.src.shard.Node = otherNode
+	wantCall(t, e.settle(), nil)
 	if len(e.table.live()) != 0 {
 		t.Fatalf("the table holds %v for a workload on another node", e.table.live())
 	}
@@ -876,9 +876,9 @@ func TestAShardOnAnotherNodeHoldsNothingForTheRule(t *testing.T) {
 // rule says so, and nothing is advertised.
 func TestAWorkloadOnANodeWithNoShardIsNotApplicable(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
-	e.src.shard.Node = "node-2"
-	e.editShard(e.self, func(s *bgpv1alpha1.EgressShard) { s.Spec.TargetRef.Name = "node-2" })
-	wantCall(t, e.settle(), nil, nil)
+	e.src.shard.Node = otherNode
+	e.editShard(e.self, func(s *bgpv1alpha1.EgressShard) { s.Spec.TargetRef.Name = otherNode })
+	wantCall(t, e.settle(), nil)
 	r := e.rule("r1")
 	for _, typ := range []string{
 		bgpv1alpha1.EgressExitRuleConditionPlacementPinned, bgpv1alpha1.EgressExitRuleConditionApplied,

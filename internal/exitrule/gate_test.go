@@ -38,7 +38,7 @@ func (e *adEnv) gateCondition() *metav1.Condition {
 // lease renewal does not bring them back.
 func TestGateOffClearsEntriesReleasesHoldAndWithdraws(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
-	wantCall(t, e.settle(), allPrefixes, nil)
+	wantCall(t, e.settle(), allPrefixes)
 	if len(e.table.live()) != 3 {
 		t.Fatalf("live before the gate = %v", e.table.live())
 	}
@@ -59,7 +59,7 @@ func TestGateOffClearsEntriesReleasesHoldAndWithdraws(t *testing.T) {
 	if _, held := e.shardEntry("r1"); held {
 		t.Error("the shard still reports the rule, so nodes still count it a holder")
 	}
-	wantCall(t, e.sink.last(t), nil, nil)
+	wantCall(t, e.sink.last(t), nil)
 	if c := e.gateCondition(); c == nil || c.Status != metav1.ConditionFalse ||
 		c.Reason != bgpv1alpha1.DedicatedEgressReasonDisabledByGate {
 		t.Errorf("DedicatedEgress with the gate off = %+v", c)
@@ -74,9 +74,9 @@ func TestGateOffClearsEntriesReleasesHoldAndWithdraws(t *testing.T) {
 	e.clock.Add(LeaseRenew)
 	e.sync()
 	e.ctl.renewAdvertisements(context.Background())
-	wantCall(t, e.sink.last(t), nil, nil)
+	wantCall(t, e.sink.last(t), nil)
 	for _, call := range e.sink.calls[calls:] {
-		wantCall(t, call, nil, nil)
+		wantCall(t, call, nil)
 	}
 }
 
@@ -88,7 +88,7 @@ func TestGateOnRestoresEntriesAndAdvertisements(t *testing.T) {
 	e.setGate(true)
 	e.sync()
 	e.setGate(false)
-	wantCall(t, e.settle(), allPrefixes, nil)
+	wantCall(t, e.settle(), allPrefixes)
 
 	if got := e.table.live(); len(got) != 3 {
 		t.Errorf("entries after the gate came back = %v", got)
@@ -167,14 +167,15 @@ func TestARuleWithAServingShardIsNotReportedTurnedOff(t *testing.T) {
 func TestSelectingShardsKeepsOnlyTheShardsOnTheWorkloadsNode(t *testing.T) {
 	r := allPrefixRule()
 	local, remote := newShardObj("local", "a"), newShardObj("remote", "a")
-	remote.Spec.TargetRef.Name = "node-2"
+	remote.Spec.TargetRef.Name = otherNode
 	list := []bgpv1alpha1.EgressShard{*local, *remote}
 
-	if got := selectingShards(r, shardFor("self", "a"), list, testNode); len(got) != 2 || got[0] != "local" || got[1] != "self" {
+	got := selectingShards(r, shardFor("self", "a"), list, testNode)
+	if len(got) != 2 || got[0] != "local" || got[1] != "self" {
 		t.Errorf("selecting shards on the workload's node = %v", got)
 	}
 	elsewhere := shardFor("self", "a")
-	elsewhere.Node = "node-2"
+	elsewhere.Node = otherNode
 	if got := selectingShards(r, elsewhere, list, testNode); len(got) != 1 || got[0] != "local" {
 		t.Errorf("selecting shards with this one on another node = %v", got)
 	}

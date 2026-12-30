@@ -66,7 +66,8 @@ func TestWorkloadIsPlacedOnTheLocalShardOnly(t *testing.T) {
 	r := rule("ns", "nic")
 	key := Key{TableID: 7, Block: netip.MustParsePrefix("fd00::/96")}
 	plan := p.Plan([]Rule{r}, local("s1"), map[Workload]Attachment{r.Workload: attach("vpc-a", 7, "fd00::/96")})
-	if pl := only(t, plan); pl.State != StatePinned || pl.Active != "s1" || len(plan.Entries) != 1 || plan.Entries[key] != "s1" {
+	pl := only(t, plan)
+	if pl.State != StatePinned || pl.Active != "s1" || len(plan.Entries) != 1 || plan.Entries[key] != "s1" {
 		t.Fatalf("plan = %+v", plan)
 	}
 	if plan := p.Plan(nil, local("s1"), nil); len(plan.Entries) != 0 || len(plan.Placements) != 0 {

@@ -37,6 +37,7 @@ const (
 	testVPCID  = "7vpcid"
 	testAttID  = "3attid"
 	testNode   = "node-1"
+	otherNode  = "node-2"
 	testRouter = "router-1"
 	testPrefix = "192.0.2.0/24"
 	poolLabel  = "pool"

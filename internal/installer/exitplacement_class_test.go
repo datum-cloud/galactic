@@ -70,8 +70,6 @@ func placedSID(t *testing.T, h *exitHarness) string {
 	return ""
 }
 
-func sidString(s string) string { return net.ParseIP(s).String() }
-
 // A ruled workload's NAT64 flows: a dedicated row replaces the group for all of
 // its flows, so a local shard that ordinary placement would not use for the
 // NAT64 class must not take the workload. The workload is a gap, and no shard
@@ -96,7 +94,7 @@ func TestExitPlacementPlacesOnTheLocalShardOnlyWhenItServesEveryRoutedClass(t *t
 			sweepOnce(t, h)
 			got := placedSID(t, h)
 			if tc.name == exitCaseControl {
-				if got != sidString(exitLocalSID) || len(h.table.sids) != 1 {
+				if got != exitLocalSID || len(h.table.sids) != 1 {
 					t.Fatalf("placed on %q with locators %v, want the local shard only", got, h.table.sids)
 				}
 				return
@@ -118,7 +116,7 @@ func TestExitPlacementNeedsOnlyNAT66WhereNoNAT64ClassIsRouted(t *testing.T) {
 	shards[0].Spec.NAT64Standby = true
 	h := newExitHarness(t, exitSnap(shards))
 	sweepOnce(t, h)
-	if got := placedSID(t, h); got != sidString(exitLocalSID) {
+	if got := placedSID(t, h); got != exitLocalSID {
 		t.Fatalf("placed on %q, want the local shard, whose NAT64 standby flag NAT66 ignores", got)
 	}
 }
@@ -132,7 +130,7 @@ func TestExitPlacementAcceptsALocalShardThatTranslatesTheWellKnownPrefix(t *test
 	h := newExitHarnessFor(t, exitSnap(shards), config.EgressModeOrdered,
 		egressroutemap.NAT66Class, egressroutemap.NAT64Class(egressroutemap.WellKnownPrefix))
 	sweepOnce(t, h)
-	if got := placedSID(t, h); got != sidString(exitLocalSID) {
+	if got := placedSID(t, h); got != exitLocalSID {
 		t.Fatalf("placed on %q, want the local shard that translates the well-known prefix", got)
 	}
 }
