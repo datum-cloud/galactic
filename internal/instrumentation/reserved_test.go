@@ -29,10 +29,18 @@ import (
 // any other way fails the test, since its names can't be checked. Conversions
 // such as []string(nil) are followed too.
 func TestCustomCollectorLabels(t *testing.T) {
+	// Type-checking a package needs its dependencies' export data, which the
+	// go command compiles. Build with the test binary's own flags so those
+	// builds come from the cache the test run has already filled.
+	var buildFlags []string
+	if raceEnabled {
+		buildFlags = []string{"-race"}
+	}
 	pkgs, err := packages.Load(&packages.Config{
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax | packages.NeedTypes |
 			packages.NeedTypesInfo,
-		Dir: moduleRoot,
+		Dir:        moduleRoot,
+		BuildFlags: buildFlags,
 	}, descriptorPackages(t, moduleRoot)...)
 	if err != nil {
 		t.Fatal(err)
