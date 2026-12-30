@@ -247,7 +247,7 @@ func (k *Kernel) destinationCheck(ck *check, h *host, vrfIdx int, c module.Claim
 				}
 			}
 		}
-		ok, err := k.filterCurrent(int(idx), filterLinkRx)
+		ok, err := k.filterServing(int(idx), filterLinkRx)
 		if err != nil || !ok {
 			ck.notReady(false, true, workerv1alpha1.ReasonHandoffHookMissing,
 				"Local's tc program is not on "+d.HostInterface)
@@ -316,7 +316,7 @@ func (k *Kernel) tapCheck(rs []receiver) func(*check, netlink.Link) {
 		}
 		var unhooked []string
 		for _, r := range live {
-			if ok, err := k.filterCurrent(r.idx, filterRx); err != nil || !ok {
+			if ok, err := k.filterServing(r.idx, filterRx); err != nil || !ok {
 				unhooked = append(unhooked, r.name+" (no local_rx)")
 			} else if id, name, err := k.tcxAhead(r.idx); err == nil && id != 0 {
 				// tcx runs before every clsact filter, so a program there
@@ -385,7 +385,7 @@ func (k *Kernel) pairCheck(h *host, m *model, c module.Claim, vrfIdx int, objs *
 					l.Attrs().Name+"'s flows enter another service-internal veth pair of the VPC")
 			}
 		}
-		if ok, err := k.filterCurrent(tidx, filterPairRx); err != nil || !ok {
+		if ok, err := k.filterServing(tidx, filterPairRx); err != nil || !ok {
 			ck.notReady(true, false, workerv1alpha1.ReasonHandoffHookMissing,
 				"Local's tc program is not on "+p.tenant)
 		}

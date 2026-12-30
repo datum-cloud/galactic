@@ -73,7 +73,7 @@ func (k *Kernel) pairServing(p pair) string {
 	case !k.pairNAPICurrent(p.tenant):
 		return "Local's XDP program is not on " + p.tenant.Attrs().Name
 	}
-	if ok, err := k.filterCurrent(p.tenant.Attrs().Index, filterPairRx); err != nil || !ok {
+	if ok, err := k.filterServing(p.tenant.Attrs().Index, filterPairRx); err != nil || !ok {
 		return "Local's tc program is not on " + p.tenant.Attrs().Name
 	}
 	xdp := p.nat.Attrs().Xdp

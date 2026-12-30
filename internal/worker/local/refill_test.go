@@ -92,3 +92,16 @@ func TestHoldsFilter(t *testing.T) {
 		t.Fatalf("holdsFilter of a device that is gone = %t, %v", held, err)
 	}
 }
+
+// TestFilterServingGuards checks that filterServing reports no filter where
+// none is attached, and that the hold alone never makes one serving.
+func TestFilterServingGuards(t *testing.T) {
+	k := &Kernel{progIDs: map[string]ebpf.ProgramID{filterPairRx: 7}}
+	if ok, err := k.filterServing(1<<30, filterPairRx); err != nil || ok {
+		t.Fatalf("filterServing of a device that is gone = %t, %v", ok, err)
+	}
+	k.refill, k.holdUntil = true, time.Now().Add(time.Hour)
+	if ok, err := k.filterServing(1<<30, filterPairRx); err != nil || ok {
+		t.Fatalf("filterServing of a device that is gone, holding = %t, %v", ok, err)
+	}
+}
