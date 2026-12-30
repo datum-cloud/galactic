@@ -60,9 +60,8 @@ var d = prom.NewDesc("x", "h", []string{"cluster"}, nil)
 
 	// A package added later is found without any list to update.
 	write("later/l.go", fmt.Sprintf(withDesc, "later"))
-	want = append(want, modulePath+"/later")
-	slices.Sort(want)
-	if got := descriptorPackages(t, root); !slices.Equal(got, want) {
-		t.Errorf("after adding a package, descriptorPackages = %v, want %v", got, want)
+	later := []string{modulePath, modulePath + "/b", modulePath + "/later", modulePath + "/nested/deep"}
+	if got := descriptorPackages(t, root); !slices.Equal(got, later) {
+		t.Errorf("after adding a package, descriptorPackages = %v, want %v", got, later)
 	}
 }
