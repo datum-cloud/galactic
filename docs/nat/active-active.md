@@ -535,11 +535,17 @@ The row applies only to traffic whose route goes to a NAT shard, so a ruled
 workload still reaches its VPC's other prefixes. `galactic_cni_egress_shard_selections_total{result="dedicated"}`
 counts packets placed this way.
 
-**Upgrade order.** Upgrade every `galactic-nat` before relying on local-only
-placement. A shard that still runs the earlier version ranks itself among the
-cluster's shards and advertises a rule's prefixes at preference 200, as the new
-shard on the workload's node does, so replies can reach either until the last
-one is upgraded.
+**Upgrade order.** Roll every `galactic-nat` first and wait until the rollout
+has finished, then roll `galactic-cni`. A shard that still runs the earlier
+version ranks itself among the cluster's shards and advertises a rule's prefixes
+at preference 200, as the new shard on the workload's node does. During a rolling
+update of `galactic-nat` replies for a dedicated prefix can reach an old shard
+that has no session for the flow, and those sessions break. If `galactic-cni` is
+upgraded first, a node places the workload on its local shard while an old shard
+elsewhere can still be the preferred advertiser, and replies are lost until the
+shards are upgraded. When both ship in one bundle, apply the `galactic-nat`
+change first and the `galactic-cni` change after its rollout completes.
+Nothing enforces this order.
 
 ## Rollout
 

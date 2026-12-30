@@ -889,3 +889,29 @@ func TestAWorkloadOnANodeWithNoShardIsNotApplicable(t *testing.T) {
 		}
 	}
 }
+
+// The no-local-shard conditions are released once a shard runs on the
+// workload's node. The shard that wrote them holds no entry of its own for the
+// rule, so the release is its job and no other shard's.
+func TestTheNoLocalShardConditionsAreReleasedWhenAShardAppearsOnTheNode(t *testing.T) {
+	e := newAdEnv(t, "a", allPrefixRule())
+	e.src.shard.Node = otherNode
+	e.editShard(e.self, func(s *bgpv1alpha1.EgressShard) { s.Spec.TargetRef.Name = otherNode })
+	e.settle()
+	cd := meta.FindStatusCondition(e.rule("r1").Status.Conditions, bgpv1alpha1.EgressExitRuleConditionPlacementPinned)
+	if cd == nil || cd.Reason != ReasonNoLocalShard {
+		t.Fatalf("before a shard appears, PlacementPinned = %+v, want reason %s", cd, ReasonNoLocalShard)
+	}
+
+	local := published("shard-local", "a")
+	local.Spec.TargetRef.Name = testNode
+	if err := e.c.Create(context.Background(), local); err != nil {
+		t.Fatal(err)
+	}
+	e.settle()
+	for _, c := range e.rule("r1").Status.Conditions {
+		if c.Reason == ReasonNoLocalShard {
+			t.Fatalf("condition %s still reads %s after a shard appeared on the node", c.Type, ReasonNoLocalShard)
+		}
+	}
+}

@@ -472,8 +472,12 @@ egress spreads ordinary tenants over.
 
 - **Where a rule applies.** A node places a ruled workload on its local shard
   when the node runs `GALACTIC_CNI_EGRESS_MODE=ordered` and an `EgressShard`
-  targets the node. The shard that runs on the workload's node programs the
-  rule's entries. A shard on any other node removes any entries it holds for the
+  targets the node. The workload's VPC must also have an `egress_local_shard`
+  row naming that shard, the row ordinary placement uses to send a VPC to its
+  own shard. Without the row the node reports a gap, and the workload leaves
+  from the shared address even though the rule reads `Applied` and
+  `PlacementPinned` True, because only the node sees the row. The shard that
+  runs on the workload's node programs the rule's entries. A shard on any other node removes any entries it holds for the
   rule and releases its entry in the rule's `status.shards`.
 - **Not applicable.** A node in hashed mode, or a node with no local shard,
   never sends a ruled workload to another node's shard. It writes no placement
