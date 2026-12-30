@@ -73,6 +73,10 @@ type Reconciler struct {
 	BGPNamespace string
 	// Diag records claims refused and accepted holders revoked.
 	Diag *diag.Recorder
+	// IndexLimit overrides the routes a VPC's index may hold, so a test can
+	// fill an index with a handful of entries. Zero means maxIndexEntries,
+	// which production always uses.
+	IndexLimit int
 
 	mu sync.Mutex
 	// observed holds the instance lease versions this leader is waiting on,
@@ -83,6 +87,14 @@ type Reconciler struct {
 type observation struct {
 	version string
 	at      time.Duration
+}
+
+// indexLimit is the routes a VPC's index may hold.
+func (r *Reconciler) indexLimit() int {
+	if r.IndexLimit > 0 {
+		return r.IndexLimit
+	}
+	return maxIndexEntries
 }
 
 func (r *Reconciler) now() time.Time {
@@ -246,9 +258,9 @@ func (r *Reconciler) accept(ctx context.Context, rt *galacticv1alpha1.EdgeRoute)
 				"waiting for the entry of a deleted route %s, uid %s, to leave the index once its holder is fenced",
 				conflict.Route, conflict.RouteUID), r.Params.TakeoverWait()/4)
 		}
-		if entry == nil && len(idx.Spec.Routes) >= maxIndexEntries {
+		if entry == nil && len(idx.Spec.Routes) >= r.indexLimit() {
 			return pending(ReasonIndexFull, fmt.Sprintf("the VPC's route index holds its limit of %d routes",
-				maxIndexEntries), refusedRetry)
+				r.indexLimit()), refusedRetry)
 		}
 		lease := auth.Lease
 		e := galacticv1alpha1.EdgeRouteIndexEntry{
