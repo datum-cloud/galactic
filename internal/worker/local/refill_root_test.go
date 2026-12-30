@@ -16,6 +16,8 @@ import (
 	"github.com/vishvananda/netlink"
 
 	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
+	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
+	"go.datum.net/galactic/internal/plumbing/intf"
 	"go.datum.net/galactic/internal/worker/module"
 )
 
@@ -162,5 +164,87 @@ func TestRefillKeepsRunningProgramsRoot(t *testing.T) {
 		if !linkRow(t, k2, v.tapIdx) {
 			t.Fatalf("VPC %s has no lt_link row after the swap", v.vpc)
 		}
+	}
+}
+
+// TestRefillKeepsShardRowRoot starts a second Worker on a node whose VPC has
+// a served Local NAT shard, after an upgrade replaced lt_link. While the
+// Worker holds the running programs, the VPC keeps its egress_local_shard row
+// and its claims stay Ready: the held pair program still forwards. Once the
+// Worker settles, the swap lands and the row stays.
+func TestRefillKeepsShardRowRoot(t *testing.T) {
+	r := newRig(t, "refillshard", xdpmode.Native)
+	shards := &memShards{rows: map[uint32]LocalShardRow{}}
+	r.kernel.Shards = shards
+	if err := r.usid.NodeSrcAddrTable.Put(uint32(0), testNodeSID.As16()); err != nil {
+		t.Fatal(err)
+	}
+	v := r.vpcs[0]
+	claims := []module.Claim{shardClaim(v)}
+	r.reconcile(v.vpc, claims)
+	r.in(r.node, func() error {
+		nat, err := netlink.LinkByName(linkName(v.vpc, v.natUID, intf.LocalRolePairNAT))
+		if err != nil {
+			return err
+		}
+		return netlink.LinkSetXdpFdWithFlags(nat, r.fix.LtfPass.FD(), xdpDrvMode)
+	})
+	r.reconcile(v.vpc, claims) // writes the row
+	if st := r.reconcile(v.vpc, claims); !st[claims[0].Key]["shard/s"].Ready {
+		t.Fatalf("VPC %s is not Ready before the upgrade: %+v", v.vpc, st[claims[0].Key]["shard/s"])
+	}
+	want, have, _ := shards.Get(v.table)
+	if !have {
+		t.Fatalf("VPC %s has no shard row before the upgrade", v.vpc)
+	}
+
+	// An upgrade changed lt_link's layout, as in TestRefillKeepsRunningProgramsRoot.
+	linkInfo, err := r.kernel.objs.Maps.Link.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(r.pin, "local", linkInfo.Name)
+	if err := os.Remove(stale); err != nil {
+		t.Fatal(err)
+	}
+	old, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Hash, KeySize: 4, ValueSize: 4, MaxEntries: 1})
+	if err != nil {
+		t.Fatalf("create the old layout: %v", err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	if err := old.Pin(stale); err != nil {
+		t.Fatalf("pin the old layout: %v", err)
+	}
+
+	k := &Kernel{PinDir: r.kernel.PinDir, LocalPinDir: r.kernel.LocalPinDir, DispatchDir: r.kernel.DispatchDir,
+		Pods: r.pods, NodeLocator: r.kernel.NodeLocator, Shards: shards}
+	t.Cleanup(func() { _ = k.Close() })
+	mod, err := New(Config{Kernel: k, Node: testNode})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	read := func() module.DestinationState {
+		var st module.State
+		r.in(r.node, func() error {
+			var err error
+			st, err = mod.Read(context.Background(), module.Scope{VPC: v.vpc})
+			return err
+		})
+		return st[claims[0].Key]["shard/s"]
+	}
+
+	r.reconcileWith(mod, v.vpc, claims)
+	if got, have, _ := shards.Get(v.table); !have || got != want {
+		t.Fatalf("VPC %s shard row = %+v (%t) after a reconcile during the hold, want %+v kept", v.vpc, got, have, want)
+	}
+	if got := read(); !got.Ready {
+		t.Fatalf("VPC %s reads %+v while the held programs still forward, want Ready", v.vpc, got)
+	}
+
+	mod.Settled()
+	r.reconcileWith(mod, v.vpc, claims)
+	if got, have, _ := shards.Get(v.table); !have || got != want {
+		t.Fatalf("VPC %s shard row = %+v (%t) after the Worker settled, want %+v", v.vpc, got, have, want)
 	}
 }

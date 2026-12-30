@@ -125,7 +125,7 @@ func notFirst(host string, head ebpf.ProgramID) error {
 // ensureClsactGuard attaches the guard to the routed link r's host end *hl
 // as Local's clsact filter, keeping the link down while it has none.
 func (p *pass) ensureClsactGuard(r routedWant, hl *netlink.Link) error {
-	guarded, err := p.k.filterCurrent((*hl).Attrs().Index, filterLinkGuard)
+	guarded, err := p.k.filterServing((*hl).Attrs().Index, filterLinkGuard)
 	if err != nil {
 		return err
 	}

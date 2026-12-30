@@ -73,7 +73,7 @@ func (k *Kernel) pairServing(p pair) string {
 	case !k.pairNAPICurrent(p.tenant):
 		return "Local's XDP program is not on " + p.tenant.Attrs().Name
 	}
-	if ok, err := k.filterCurrent(p.tenant.Attrs().Index, filterPairRx); err != nil || !ok {
+	if ok, err := k.filterServing(p.tenant.Attrs().Index, filterPairRx); err != nil || !ok {
 		return "Local's tc program is not on " + p.tenant.Attrs().Name
 	}
 	xdp := p.nat.Attrs().Xdp
@@ -121,7 +121,7 @@ func (p *pass) ensureLocalShard() error {
 	cur, have := rows[p.table]
 	var want *LocalShardRow
 	if s := p.m.shard; s != nil {
-		if pr, ok := p.pairs[s.pair]; ok && s.ineligible() == "" && p.k.pairServing(pr) == "" {
+		if pr, ok := p.servingPair(s.pair); ok && s.ineligible() == "" && p.k.pairServing(pr) == "" {
 			want = &LocalShardRow{ShardSID: s.sid, PairIfindex: uint32(pr.tenant.Attrs().Index)}
 		}
 	}
@@ -132,6 +132,20 @@ func (p *pass) ensureLocalShard() error {
 		return fix(p.dry, true, func() error { return p.k.Shards.Delete(p.table) })
 	}
 	return nil
+}
+
+// servingPair returns the pair name as the host holds it now. ensurePairs
+// recorded it before it swapped in this build's XDP program, so the recorded
+// link still shows the old program until the next pass.
+func (p *pass) servingPair(name string) (pair, bool) {
+	pr, ok := p.pairs[name]
+	if !ok || p.dry {
+		return pr, ok
+	}
+	if fresh, ok := p.h.readPair(p.m.pairs[name]); ok {
+		return fresh, true
+	}
+	return pr, true
 }
 
 // livePairTenant reports whether ifindex is the tenant end of a pair Local
