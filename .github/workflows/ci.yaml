@@ -60,9 +60,9 @@ jobs:
   test-unit:
     name: Unit Tests
     runs-on: ubuntu-latest
-    # The race-enabled suite plus the example modules take about 12 minutes on
-    # a typical runner with a warm test cache, 22 to 25 with a cold one (a change
-    # to a package many others import), and more on a slow runner.
+    # A ceiling that stops a hung run, not an estimate of the run time, which
+    # varies with the test cache and the runner. The job summary lists the
+    # duration of each package and the slowest tests.
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
@@ -92,6 +92,13 @@ jobs:
 
       - name: Run unit tests
         run: task test:unit
+
+      - name: Check test durations
+        # Runs even when a test failed, so the summary still ranks the slow
+        # tests. Fails on any test over the budget that the allowlist does
+        # not name; see hack/slowtests.
+        if: ${{ !cancelled() && hashFiles('test-unit.json') != '' }}
+        run: go run ./hack/slowtests -budget 30s -allowlist hack/slowtests/allowlist.txt test-unit.json
 
       - name: Upload coverage
         uses: codecov/codecov-action@v7

@@ -1,0 +1,3 @@
+# Tests allowed to run longer than the budget in the CI "Check test durations"
+# step. One "<package import path> <test name>" per line. Name a subtest by its
+# full path, for example TestParent/case. Blank lines and # comments are ignored.

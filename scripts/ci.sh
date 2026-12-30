@@ -6,7 +6,9 @@ COMMAND="${1:-}"
 case "$COMMAND" in
   unittest)
     echo "--- Running Go unit tests"
-    go test -v -race -coverprofile=coverage.out ./api/... ./cmd/... ./internal/... ./pkg/... ./tests/edgeconformance/... ./tests/tailnetfeasibility/... ./tests/handoffs/...
+    # -json keeps every test's duration for hack/slowtests, which CI runs on
+    # the saved file; pipefail makes a failing run fail despite the tee.
+    go test -json -race -coverprofile=coverage.out ./api/... ./cmd/... ./internal/... ./pkg/... ./tests/edgeconformance/... ./tests/tailnetfeasibility/... ./tests/handoffs/... | tee "${TEST_JSON:-test-unit.json}"
     ;;
 
   unittest-root)

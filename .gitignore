@@ -9,6 +9,7 @@
 *.test
 *.out
 cover.out
+test-unit.json
 coverage.html
 /bin/
 /dist/
