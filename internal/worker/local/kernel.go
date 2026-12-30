@@ -278,6 +278,23 @@ func (k *Kernel) filterCurrent(ifindex int, name string) (bool, error) {
 	return got == name && id == want, nil
 }
 
+// localFilterFn is attach.LocalFilter; tests replace it.
+var localFilterFn = attach.LocalFilter
+
+// filterServing reports whether the Local filter name on ifindex forwards: it
+// is current, or Local holds the running program back and it has that name. A
+// held program still forwards, so serving checks must not read it as missing.
+func (k *Kernel) filterServing(ifindex int, name string) (bool, error) {
+	got, id, ok, err := localFilterFn(ifindex)
+	if err != nil || !ok || got != name {
+		return false, err
+	}
+	k.mu.Lock()
+	want := k.progIDs[name]
+	k.mu.Unlock()
+	return id == want || k.holding(), nil
+}
+
 // ensureFilter attaches the Local filter name to link unless it is current.
 func (k *Kernel) ensureFilter(link netlink.Link, name string, dry bool) error {
 	ok, err := k.filterCurrent(link.Attrs().Index, name)

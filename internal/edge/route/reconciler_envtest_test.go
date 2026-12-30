@@ -838,12 +838,14 @@ func TestRenewalAfterFinalRead(t *testing.T) {
 func TestIndexFull(t *testing.T) {
 	t.Parallel()
 	f := startAPI(t)
+	const limit = 3
+	f.routes.IndexLimit = limit
 	a := f.newHolder("a", nodeA, "fd00:10:0:e::1")
 	idx := &galacticv1alpha1.EdgeRouteIndex{
 		ObjectMeta: metav1.ObjectMeta{Namespace: tenantNS, Name: string(f.vpc.UID)},
 		Spec:       galacticv1alpha1.EdgeRouteIndexSpec{VPCUID: string(f.vpc.UID)},
 	}
-	for i := range maxIndexEntries {
+	for i := range limit {
 		idx.Spec.Routes = append(idx.Spec.Routes, galacticv1alpha1.EdgeRouteIndexEntry{
 			Prefix: fmt.Sprintf("fd00:10:0:f:ffff::%x/128", i), Route: fmt.Sprintf("edge/r%d", i),
 			RouteUID: fmt.Sprintf("uid-%d", i), Epoch: 1, AttachmentUID: "x", Instance: "edge/x",
