@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -28,7 +29,33 @@ import (
 type simulatedAdmission struct {
 	authorizer *Client
 	failH3     func(ctx context.Context, g masque.Grant) error
+	// failed counts the HTTP/3 requests that were authorized and then failed
+	// by failH3. An authority refusal ends an HTTP/3 request before that.
+	failed atomic.Int64
 }
+
+// lockedBuffer collects the authority's log without writing to the test after
+// it ends; the test prints it only when a precondition fails.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// tokenFallbackAttempts bounds how often the HTTP/3 step is repeated with a
+// fresh token when the authority itself failed it.
+const tokenFallbackAttempts = 3
 
 func (a *simulatedAdmission) Admit(ctx context.Context, credential, vpc string) (connectip.Lease, error) {
 	g, err := a.authorizer.Authorize(ctx, credential, vpc)
@@ -36,6 +63,7 @@ func (a *simulatedAdmission) Admit(ctx context.Context, credential, vpc string) 
 		return nil, err
 	}
 	if connectip.TransportFromContext(ctx) == transportH3 {
+		a.failed.Add(1)
 		return nil, a.failH3(ctx, g)
 	}
 	leaseCtx, cancel := context.WithCancel(ctx)
@@ -70,21 +98,23 @@ func TestServerRefusesReusedTokenThenAdmitsNewOne(t *testing.T) {
 
 			reviewer := tokenReviewer{testPodA: {Username: providerUser,
 				Extra: map[string]authenticationv1.ExtraValue{admission.PodUIDExtra: {testPodA}}}}
-			authorizer := tlsClient(t, (&Server{Authority: f.auth, Reviewer: reviewer, Log: slog.New(slog.DiscardHandler)}).
-				Handler(), testPodA)
+			var authorityLog lockedBuffer
+			authorizer := tlsClient(t, (&Server{Authority: f.auth, Reviewer: reviewer,
+				Log: slog.New(slog.NewTextHandler(&authorityLog, nil))}).Handler(), testPodA)
 			authorizer.Reader, authorizer.Now = f.admin, f.clock
 			backend := &managedBackend{opened: make(chan *managedPacketSession, 1)}
+			simulated := &simulatedAdmission{authorizer: authorizer, failH3: func(ctx context.Context, g masque.Grant) error {
+				if tc.retired {
+					if err := authorizer.Retire(ctx, g); err != nil {
+						t.Errorf("Retire = %v", err)
+					}
+				}
+				return fmt.Errorf("%w: simulated HTTP/3 failure", masque.ErrUnavailable)
+			}}
 			server, err := connectip.NewServer(connectip.Config{ResolveEndpoint: registry.Resolve,
 				TLSConfig: &tls.Config{GetCertificate: registry.GetCertificate, MinVersion: tls.VersionTLS13},
 				Backend:   backend,
-				Admission: &simulatedAdmission{authorizer: authorizer, failH3: func(ctx context.Context, g masque.Grant) error {
-					if tc.retired {
-						if err := authorizer.Retire(ctx, g); err != nil {
-							t.Errorf("Retire = %v", err)
-						}
-					}
-					return fmt.Errorf("%w: simulated HTTP/3 failure", masque.ErrUnavailable)
-				}}})
+				Admission: simulated})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -96,8 +126,19 @@ func TestServerRefusesReusedTokenThenAdmitsNewOne(t *testing.T) {
 			h3 := managedTransport(t, transportH3, server, host, roots, &connections)
 			h2 := managedTransport(t, transportH2, server, host, roots, &connections)
 
-			token := newToken(t, key, f.clock())
-			managedRequest(t, h3, transportH3, host, token, vpcSelector, http.StatusServiceUnavailable)
+			// The HTTP/3 request answers 503 whether the simulated failure ran
+			// or the authority itself failed the call (a slow API server can
+			// fail its write). Only the first leaves a grant to keep or retire,
+			// so repeat with a fresh token until the simulated failure ran.
+			var token string
+			for attempt := 1; simulated.failed.Load() == 0; attempt++ {
+				if attempt > tokenFallbackAttempts {
+					t.Fatalf("the authority failed the HTTP/3 request %d times before the simulated failure ran:\n%s",
+						tokenFallbackAttempts, authorityLog.String())
+				}
+				token = newToken(t, key, f.clock())
+				managedRequest(t, h3, transportH3, host, token, vpcSelector, http.StatusServiceUnavailable)
+			}
 			for _, reason := range tc.refusals {
 				header := managedRequest(t, h2, transportH2, host, token, vpcSelector, http.StatusServiceUnavailable)
 				if status := header.Get("Proxy-Status"); !strings.Contains(status, "authority: "+reason) {
