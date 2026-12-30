@@ -449,18 +449,13 @@ shard's established-TCP idle timeout
 
 ## `GALACTIC_CNI_EGRESS_DEDICATED_DRAIN`
 
-How long a workload that holds a dedicated-egress rule stays on its active
-shard after that shard starts draining, measured from the shard's published
-`status.drainStartTime`, before it moves to its standby, as a Go duration. It
-applies to every ruled workload, including one added during the drain. It replaces `GALACTIC_CNI_EGRESS_PIN_IDLE` for such workloads, in
-both egress modes. It is the fallback for a shard that publishes no
-`status.drainHold`: a shard publishes its own `GALACTIC_NAT_EXIT_HOLD_DRAIN`
-there, and the node and the advertisement of the workload's prefixes both use
-it, so the two settings need not match. See
+No longer used. Dedicated egress places a ruled workload on its node's own NAT
+shard, and a draining shard keeps its rules, so there is no drain hold to
+set. Nothing reads the variable, so a deployment that still sets it keeps
+starting and the value has no effect. See
 [Dedicated egress placement](../nat/active-active.md#dedicated-egress-placement).
-Read by `galactic-cni run` only.
 
-**Type:** duration (at least `1s`, at most `1h`) · **Default:** `5m`
+**Type:** duration (at least `1s`, at most `1h`) · **Default:** `5m` (ignored)
 
 ## `GALACTIC_CNI_EGRESS_PREFER_LOCAL`
 

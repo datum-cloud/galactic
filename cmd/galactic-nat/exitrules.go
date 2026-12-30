@@ -53,7 +53,7 @@ func (s *exitShardSource) Shard(ctx context.Context) (exitrule.Shard, bool, erro
 	}
 	out := exitrule.Shard{
 		Name: mine[0].Name, Namespace: mine[0].Namespace, UID: mine[0].UID, Labels: mine[0].Labels,
-		DedicatedDisabled: mine[0].Spec.DisableDedicatedEgress,
+		DedicatedDisabled: mine[0].Spec.DisableDedicatedEgress, Node: mine[0].Spec.TargetRef.Name,
 	}
 	identity, programmed := s.datapath.Programmed()
 	if !programmed {
@@ -188,10 +188,9 @@ func startExitRules(
 		Recorder: mgr.GetEventRecorder("galactic-nat"),
 		// The shard advertises a workload's exit prefixes through the same
 		// BGPAdvertisement path as its own address; see exitrule.Advertiser.
-		Advertiser:     exitAdvertiser{&controller.ExitAdvertiser{Client: mgr.GetClient(), NodeName: cfg.NodeName}},
-		Drain:          cfg.ExitDrainLimit,
-		PlacementDrain: cfg.ExitPlacementDrain,
-		Grace:          exitRebindGrace,
+		Advertiser: exitAdvertiser{&controller.ExitAdvertiser{Client: mgr.GetClient(), NodeName: cfg.NodeName}},
+		Drain:      cfg.ExitDrainLimit,
+		Grace:      exitRebindGrace,
 	})
 	poke := func(any) { loop.Kick() }
 	for _, obj := range []client.Object{

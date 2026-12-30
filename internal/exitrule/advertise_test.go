@@ -24,11 +24,10 @@ import (
 )
 
 const (
-	v4Net    = "192.0.2.0/24"
-	v4Host   = "198.51.100.7/32"
-	v6Host   = "2001:db8:1::5/128"
-	adDrain  = 5 * time.Minute
-	adPlaced = 5 * time.Minute
+	v4Net   = "192.0.2.0/24"
+	v4Host  = "198.51.100.7/32"
+	v6Host  = "2001:db8:1::5/128"
+	adDrain = 5 * time.Minute
 )
 
 // fakeAdvertiser is the advertisement sink: it records what the shard asked to
@@ -103,64 +102,29 @@ func published(name, pool string) *bgpv1alpha1.EgressShard {
 	return s
 }
 
-// adEnv is a control loop of one shard among three that serve the workload.
+// adEnv is a control loop of one shard, on the node the test workload is on.
 type adEnv struct {
 	*env
-	sink   *fakeAdvertiser
-	self   string
-	ranked []string
+	sink *fakeAdvertiser
+	self string
 }
 
-// shardNames are the three shards of the site.
-var shardNames = []string{shardA, adShardB, adShardC}
-
-const (
-	adShardB = "shard-b"
-	adShardC = "shard-c"
-)
-
-// rankedShards is the order of shardNames for the test workload, from the same
-// ranking the nodes use: the fake placement the advertisement must follow.
-func rankedShards() []string {
-	in := make([]exitplacement.Shard, 0, len(shardNames))
-	for _, n := range shardNames {
-		in = append(in, exitplacement.Shard{Name: n})
-	}
-	out := make([]string, 0, len(in))
-	for _, s := range exitplacement.Rank(exitplacement.Workload{Namespace: testNS, Attachment: testAtt}, in) {
-		out = append(out, s.Name)
-	}
-	return out
-}
-
-// newAdEnv builds the loop of the shard at position pos (0 first, 1 next, 2
-// last) of the workload's order. Every shard is in pool pool, a pool the rule
-// selects unless it is "b", and the peers have already reported the rule
-// Applied.
-func newAdEnv(t *testing.T, pos int, pool string, rule *bgpv1alpha1.EgressExitRule) *adEnv {
+// newAdEnv builds the loop of the shard on the workload's node. Its pool is
+// pool, a pool the rule selects unless it is "b".
+func newAdEnv(t *testing.T, pool string, rule *bgpv1alpha1.EgressExitRule) *adEnv {
 	t.Helper()
-	ranked := rankedShards()
-	self := ranked[pos]
-	for _, n := range ranked {
-		if n != self {
-			rule.Status.Shards = append(rule.Status.Shards, bgpv1alpha1.EgressExitRuleShardStatus{
-				Name: n, Applied: true, ObservedGeneration: 1,
-			})
-		}
-	}
+	self := shardA
 	e := &env{t: t, clock: &clock{now: t0.Add(time.Hour)}}
 	objs := baseObjs(eligTrue, rule)
-	for _, n := range ranked {
-		objs = append(objs, published(n, pool))
-	}
+	objs = append(objs, published(self, pool))
 	e.c, e.applies = newClient(t, objs...)
 	e.table = newFakeTable(e.clock)
 	e.rec = events.NewFakeRecorder(1000)
 	e.src = &fakeShards{shard: shardFor(self, pool), ok: true}
 	sink := &fakeAdvertiser{}
 	e.ctl = New(Options{Client: e.c, Table: e.table, Shards: e.src, Recorder: e.rec, Advertiser: sink,
-		Drain: adDrain, PlacementDrain: adPlaced, Grace: 2 * time.Minute, Now: e.clock.Now})
-	return &adEnv{env: e, sink: sink, self: self, ranked: ranked}
+		Drain: adDrain, Grace: 2 * time.Minute, Now: e.clock.Now})
+	return &adEnv{env: e, sink: sink, self: self}
 }
 
 // settle runs passes until the shard's own status is visible to the next one, as
@@ -211,24 +175,10 @@ func allPrefixRule() *bgpv1alpha1.EgressExitRule {
 
 var allPrefixes = []string{v4Net, v4Host, v6Host}
 
-// The first shard of the workload's order advertises every IPv4 and IPv6 prefix
-// of the rule (a /24, a /32 and a /128) at the preferred preference, the next
-// shard the same at the alternate one, and the third nothing.
-func TestAdvertisesEveryPrefixFromTheFirstAndTheNextShardOnly(t *testing.T) {
-	first := newAdEnv(t, 0, "a", allPrefixRule())
-	wantCall(t, first.settle(), allPrefixes, nil)
-
-	next := newAdEnv(t, 1, "a", allPrefixRule())
-	wantCall(t, next.settle(), nil, allPrefixes)
-
-	last := newAdEnv(t, 2, "a", allPrefixRule())
-	wantCall(t, last.settle(), nil, nil)
-}
-
 // A shard the rule's selector does not match holds no entries and advertises
 // nothing, whatever its rank.
 func TestAShardTheRuleDoesNotSelectAdvertisesNothing(t *testing.T) {
-	e := newAdEnv(t, 0, "b", allPrefixRule())
+	e := newAdEnv(t, "b", allPrefixRule())
 	wantCall(t, e.settle(), nil, nil)
 	if len(e.table.prefixes) != 0 {
 		t.Fatalf("the table holds %v for a rule that does not select the shard", e.table.prefixes)
@@ -238,7 +188,7 @@ func TestAShardTheRuleDoesNotSelectAdvertisesNothing(t *testing.T) {
 // Nothing is advertised until the shard's own entry reports the rule Applied: a
 // shard that has not loaded the rule holds no entries and is no candidate.
 func TestNothingIsAdvertisedBeforeTheRuleIsAppliedOnTheShard(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	e.sync() // writes the table and the shard's entry; the pass read the status before it
 	wantCall(t, e.sink.last(t), nil, nil)
 	e.sync()
@@ -289,42 +239,9 @@ func (c *Controller) advertiseOnly(t *testing.T, e *adEnv) time.Time {
 	return next
 }
 
-// A rule the shard did not apply takes the shard out of the candidate set, for
-// the advertisement as for the nodes.
-func TestAShardThatRefusedTheRuleIsNoCandidate(t *testing.T) {
-	// The first shard refused the rule: the next one prefers, the third is next.
-	second := newAdEnv(t, 1, "a", allPrefixRule())
-	second.settle()
-	second.editRuleStatus(t, second.ranked[0], func(s *bgpv1alpha1.EgressExitRuleShardStatus) { s.Applied = false })
-	second.ctl.advertiseOnly(t, second)
-	wantCall(t, second.sink.last(t), allPrefixes, nil)
-
-	third := newAdEnv(t, 2, "a", allPrefixRule())
-	third.settle()
-	third.editRuleStatus(t, third.ranked[0], func(s *bgpv1alpha1.EgressExitRuleShardStatus) { s.Applied = false })
-	third.ctl.advertiseOnly(t, third)
-	wantCall(t, third.sink.last(t), nil, allPrefixes)
-}
-
-// RulesSynced is False for the first pass after every restart and after a
-// failed list. A shard whose entry says it holds the rule stays a candidate
-// through it, so a rollout does not move every dedicated workload off the shard
-// and back.
-func TestAShardWhoseRulesAreNotSyncedStaysACandidateWhileItHoldsTheRule(t *testing.T) {
-	e := newAdEnv(t, 1, "a", allPrefixRule())
-	wantCall(t, e.settle(), nil, allPrefixes)
-	e.editShard(e.ranked[0], func(s *bgpv1alpha1.EgressShard) {
-		meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
-			Type: bgpv1alpha1.ConditionTypeRulesSynced, Status: metav1.ConditionFalse, Reason: "Syncing",
-		})
-	})
-	e.sync()
-	wantCall(t, e.sink.last(t), nil, allPrefixes)
-}
-
 func (e *adEnv) restart() {
 	e.ctl = New(Options{Client: e.c, Table: e.table, Shards: e.src, Recorder: e.rec, Advertiser: e.sink,
-		Drain: adDrain, PlacementDrain: adPlaced, Grace: 2 * time.Minute, Now: e.clock.Now})
+		Drain: adDrain, Grace: 2 * time.Minute, Now: e.clock.Now})
 }
 
 func (e *adEnv) assertApplied(want bool) {
@@ -344,7 +261,7 @@ func (e *adEnv) assertApplied(want bool) {
 // rule's status still says Applied. Its first pass must not clear that, and
 // must claim the adopted entries at once, since the table still serves them.
 func TestARestartedShardKeepsTheRuleAppliedForAdoptedEntries(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	wantCall(t, e.settle(), allPrefixes, nil)
 	e.assertApplied(true)
 
@@ -357,7 +274,7 @@ func TestARestartedShardKeepsTheRuleAppliedForAdoptedEntries(t *testing.T) {
 // A restarted shard whose write of the adopted rule is refused still serves the
 // entries the table holds: it claims them and stays a holder of the rule.
 func TestARestartedShardWithARefusedWriteStillClaimsAndHoldsTheAdoptedRule(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	wantCall(t, e.settle(), allPrefixes, nil)
 
 	e.restart()
@@ -382,7 +299,7 @@ func TestARestartedShardWithARefusedWriteStillClaimsAndHoldsTheAdoptedRule(t *te
 
 // An adopted rule in rebind grace, its attachment missing, is claimed too.
 func TestARestartedShardClaimsAnAdoptedRuleInRebindGrace(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	wantCall(t, e.settle(), allPrefixes, nil)
 	e.restart()
 	if err := e.c.Delete(context.Background(), newAttachment(testAtt, testVPC)); err != nil {
@@ -397,7 +314,7 @@ func TestARestartedShardClaimsAnAdoptedRuleInRebindGrace(t *testing.T) {
 // the entries it holds, and a holder of the rule, so one refused /32 does not
 // empty the preferred set.
 func TestARefusedEditKeepsTheShardAHolderAndPreferred(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	wantCall(t, e.settle(), allPrefixes, nil)
 
 	r := e.rule("r1")
@@ -421,7 +338,7 @@ func TestARefusedEditKeepsTheShardAHolderAndPreferred(t *testing.T) {
 // deadline for its advertisement, so the advertisement never outlives the
 // table's claim over an address another rule has taken.
 func TestARestartResumesADrainingPrefixFromTheTablesDeadline(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	wantCall(t, e.settle(), allPrefixes, nil)
 
 	r := e.rule("r1")
@@ -448,7 +365,7 @@ func TestARestartResumesADrainingPrefixFromTheTablesDeadline(t *testing.T) {
 // While the apiserver cannot answer the reads a pass resolves the rule with, the
 // shard keeps its entries and keeps the rule Applied.
 func TestAFailedReadDoesNotClearAppliedForHeldEntries(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	wantCall(t, e.settle(), allPrefixes, nil)
 
 	failing := &blipClient{Client: e.c}
@@ -486,22 +403,11 @@ func (b *blipClient) Get(ctx context.Context, key client.ObjectKey, obj client.O
 	return b.Client.Get(ctx, key, obj, opts...)
 }
 
-// Every remaining candidate advertises, each at a lower rung, so the third of
-// three shards holds the workload's prefixes at the third rung.
-func TestTheThirdShardAdvertisesAtTheThirdRung(t *testing.T) {
-	e := newAdEnv(t, 2, "a", allPrefixRule())
-	call := e.settle()
-	wantCall(t, call, nil, nil)
-	if len(call.ranks) < 3 || !sameSet(call.ranks[2], allPrefixes) {
-		t.Fatalf("ranks = %v, want the prefixes at the third rung", call.ranks)
-	}
-}
-
 // A pass that advertises something asks to run again within the lease renewal
 // period, so a healthy loop renews its leases; one that advertises nothing has
 // none to renew.
 func TestAPassThatAdvertisesAsksForARenewal(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	e.settle()
 	if next := e.ctl.advertiseOnly(t, e); !next.Equal(e.clock.Now().Add(LeaseRenew)) {
 		t.Fatalf("recheck = %v, want %v", next, e.clock.Now().Add(LeaseRenew))
@@ -510,7 +416,7 @@ func TestAPassThatAdvertisesAsksForARenewal(t *testing.T) {
 		t.Fatalf("Next = %v, want a wake within the renewal period", res.Next)
 	}
 
-	none := newAdEnv(t, 0, "b", allPrefixRule())
+	none := newAdEnv(t, "b", allPrefixRule())
 	none.settle()
 	if next := none.ctl.advertiseOnly(t, none); !next.IsZero() {
 		t.Fatalf("a shard that advertises nothing asks to wake at %v", next)
@@ -520,7 +426,7 @@ func TestAPassThatAdvertisesAsksForARenewal(t *testing.T) {
 // With no shard of its own to name, the node clears its exit advertisements by
 // label rather than returning without touching them.
 func TestANodeWithNoShardClearsItsExitAdvertisementsByLabel(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	wantCall(t, e.settle(), allPrefixes, nil)
 	e.src.ok = false
 	e.src.shard = Shard{}
@@ -528,20 +434,6 @@ func TestANodeWithNoShardClearsItsExitAdvertisementsByLabel(t *testing.T) {
 	if e.sink.withdrawAll != 1 {
 		t.Fatalf("WithdrawAll ran %d times, want 1 for a node with no shard", e.sink.withdrawAll)
 	}
-}
-
-// The hold a shard publishes in its status is the one the advertisement uses,
-// so it does not depend on a second setting matching.
-func TestTheAdvertisementUsesTheDrainHoldTheShardPublishes(t *testing.T) {
-	start := t0.Add(time.Hour - 2*time.Minute)
-	e := newAdEnv(t, 0, "a", allPrefixRule())
-	drainFrom(e, e.self, start)
-	e.editShard(e.self, func(s *bgpv1alpha1.EgressShard) {
-		s.Status.DrainHold = &metav1.Duration{Duration: time.Minute}
-	})
-	// The local setting would hold the shard for five minutes; the published
-	// hold of one minute ran out a minute ago.
-	wantCall(t, e.settle(), nil, nil)
 }
 
 func platformShard(name, sid, v6, v4 string) *bgpv1alpha1.EgressShard {
@@ -565,7 +457,7 @@ func TestARulePrefixOverlappingAnotherShardsAddressIsRefused(t *testing.T) {
 			} else {
 				rule.Spec.IPv4Prefixes = append(rule.Spec.IPv4Prefixes, bgpv1alpha1.EgressExitIPv4CIDR(prefix))
 			}
-			e := newAdEnv(t, 0, "a", rule)
+			e := newAdEnv(t, "a", rule)
 			// Another shard, on another node and not selected by the rule.
 			if err := e.c.Create(context.Background(),
 				platformShard("far-shard", "fd00:77::", "2001:db8:ffff::9", "198.18.0.5")); err != nil {
@@ -599,7 +491,7 @@ func TestARulePrefixOverlappingAGatewayAddressIsRefused(t *testing.T) {
 		Namespace: testSysNS, Name: "gateway-vip",
 		Labels: map[string]string{"galactic.datum.net/service-address": "gw-vip"},
 	}, Spec: bgpv1alpha1.BGPAdvertisementSpec{Prefixes: []bgpv1alpha1.Prefix{"192.0.2.0/25"}}}
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	if err := e.c.Create(context.Background(), gateway); err != nil {
 		t.Fatal(err)
 	}
@@ -616,7 +508,7 @@ func TestARulePrefixOverlappingAGatewayAddressIsRefused(t *testing.T) {
 		t.Fatalf("entry = %+v, want a refusal naming the gateway advertisement", entry)
 	}
 
-	other := newAdEnv(t, 0, "a", allPrefixRule())
+	other := newAdEnv(t, "a", allPrefixRule())
 	if err := other.c.Create(context.Background(), &bgpv1alpha1.BGPAdvertisement{
 		ObjectMeta: metav1.ObjectMeta{Namespace: testSysNS, Name: "tenant-routes"},
 		Spec:       bgpv1alpha1.BGPAdvertisementSpec{Prefixes: []bgpv1alpha1.Prefix{"192.0.2.0/25"}},
@@ -654,7 +546,7 @@ func farShard(t *testing.T, e *adEnv) {
 // A prefix the fence refuses is not claimed either: not preferred, and not at
 // any rung, live, adopted after a restart or draining.
 func TestAFencedPrefixIsNotAdvertisedAtAnyRung(t *testing.T) {
-	e := newAdEnv(t, 0, "a", fenceRule())
+	e := newAdEnv(t, "a", fenceRule())
 	farShard(t, e)
 	e.sync()
 	e.sync()
@@ -675,7 +567,7 @@ func TestAFencedPrefixIsNotAdvertisedAtAnyRung(t *testing.T) {
 // claimed by the rule's shard, though the entries stay, and a prefix draining
 // over it is not claimed either.
 func TestAFencedPrefixIsNotAdvertisedWhileDrainingOrAlreadyHeld(t *testing.T) {
-	e := newAdEnv(t, 0, "a", fenceRule())
+	e := newAdEnv(t, "a", fenceRule())
 	wantCall(t, e.settle(), []string{v4Net, fencedHost, v6Host}, nil)
 	farShard(t, e)
 	e.sync()
@@ -717,7 +609,7 @@ func TestARulePrefixCoveringAGatewayVIPIsRefusedAndNotAdvertised(t *testing.T) {
 			"galactic.datum.net/network-rule": "web", "galactic.datum.net/gateway-node": "gw-1",
 		},
 	}, Spec: bgpv1alpha1.BGPAdvertisementSpec{Prefixes: []bgpv1alpha1.Prefix{"198.18.0.5/32"}}}
-	e := newAdEnv(t, 0, "a", fenceRule())
+	e := newAdEnv(t, "a", fenceRule())
 	if err := e.c.Create(context.Background(), vip); err != nil {
 		t.Fatal(err)
 	}
@@ -755,7 +647,7 @@ func (l *listFailClient) List(ctx context.Context, list client.ObjectList, opts 
 // the datapath still serves; a rule deleted meanwhile is withdrawn by the next
 // good pass.
 func TestAFailedReadRenewsTheAdvertisementsAndADeletedRuleStillWithdraws(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	wantCall(t, e.settle(), allPrefixes, nil)
 	before := len(e.sink.calls)
 
@@ -802,44 +694,6 @@ func (e *adEnv) sawEvent(reason string) bool {
 	}
 }
 
-// Takeover: when the first shard stops being Ready the next one advertises at
-// the preferred preference and the former shard withdraws.
-func TestTakeoverTheStandbyAdvertisesAndTheFormerShardWithdraws(t *testing.T) {
-	standby := newAdEnv(t, 1, "a", allPrefixRule())
-	wantCall(t, standby.settle(), nil, allPrefixes)
-	standby.editShard(standby.ranked[0], func(s *bgpv1alpha1.EgressShard) {
-		meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
-			Type: bgpv1alpha1.ConditionTypeReady, Status: metav1.ConditionFalse, Reason: "Down",
-		})
-	})
-	standby.sync()
-	wantCall(t, standby.sink.last(t), allPrefixes, nil)
-
-	former := newAdEnv(t, 0, "a", allPrefixRule())
-	wantCall(t, former.settle(), allPrefixes, nil)
-	former.editShard(former.self, func(s *bgpv1alpha1.EgressShard) {
-		meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
-			Type: bgpv1alpha1.ConditionTypeReady, Status: metav1.ConditionFalse, Reason: "Down",
-		})
-	})
-	former.sync()
-	wantCall(t, former.sink.last(t), nil, nil)
-}
-
-// A NAT64 standby is ranked after every other candidate, whatever its rank.
-func TestANAT64StandbyIsRankedLast(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
-	e.editShard(e.self, func(s *bgpv1alpha1.EgressShard) { s.Spec.NAT64Standby = true })
-	// The first-ranked shard is now a standby, ordered after both others, so it
-	// is neither the first nor the next.
-	wantCall(t, e.settle(), nil, nil)
-
-	other := newAdEnv(t, 2, "a", allPrefixRule())
-	other.editShard(other.ranked[0], func(s *bgpv1alpha1.EgressShard) { s.Spec.NAT64Standby = true })
-	// The standby goes last, so the shard that ranked last is now the second.
-	wantCall(t, other.settle(), nil, allPrefixes)
-}
-
 func drainFrom(e *adEnv, name string, at time.Time) {
 	e.editShard(name, func(s *bgpv1alpha1.EgressShard) {
 		s.Spec.Drain = true
@@ -847,81 +701,9 @@ func drainFrom(e *adEnv, name string, at time.Time) {
 	})
 }
 
-// A draining shard keeps advertising at the preferred preference until its
-// published drain start plus the drain limit, the next shard staying the
-// alternate, and then the advertisers move on.
-func TestADrainingShardStaysPreferredUntilItsPublishedDeadline(t *testing.T) {
-	start := t0.Add(time.Hour - time.Minute) // the drain started a minute ago
-
-	draining := newAdEnv(t, 0, "a", allPrefixRule())
-	drainFrom(draining, draining.self, start)
-	wantCall(t, draining.settle(), allPrefixes, nil)
-	// A deadline is pending for the loop to wake at.
-	// The wake is the lease renewal or the deadline, whichever comes first.
-	if next := draining.ctl.advertiseOnly(t, draining); next.IsZero() || next.After(start.Add(adPlaced)) {
-		t.Fatalf("recheck = %v, want a wake by %v", next, start.Add(adPlaced))
-	}
-	if res := draining.sync(); res.Next.IsZero() || res.Next.After(start.Add(adPlaced)) {
-		t.Fatalf("Next = %v, want a wake at or before the drain deadline", res.Next)
-	}
-	draining.clock.Add(adPlaced - time.Minute - time.Second)
-	draining.sync()
-	wantCall(t, draining.sink.last(t), allPrefixes, nil)
-	draining.clock.Add(2 * time.Second)
-	draining.sync()
-	wantCall(t, draining.sink.last(t), nil, nil)
-
-	next := newAdEnv(t, 1, "a", allPrefixRule())
-	drainFrom(next, next.ranked[0], start)
-	wantCall(t, next.settle(), nil, allPrefixes)
-	next.clock.Add(adPlaced)
-	next.sync()
-	wantCall(t, next.sink.last(t), allPrefixes, nil)
-
-	third := newAdEnv(t, 2, "a", allPrefixRule())
-	drainFrom(third, third.ranked[0], start)
-	wantCall(t, third.settle(), nil, nil)
-	third.clock.Add(adPlaced)
-	third.sync()
-	wantCall(t, third.sink.last(t), nil, allPrefixes)
-}
-
-// A draining shard past its hold is withdrawn from every ranking, so a reply
-// to a dedicated address reaches another shard. It then holds no entry for the
-// rule and claims no address, instead of dropping what it has no session for.
-func TestADrainingShardPastItsHoldClaimsNoAddress(t *testing.T) {
-	start := t0.Add(time.Hour - time.Minute) // the drain started a minute ago
-	e := newAdEnv(t, 0, "a", allPrefixRule())
-	drainFrom(e, e.self, start)
-	wantCall(t, e.settle(), allPrefixes, nil)
-	if len(e.table.live()) == 0 {
-		t.Fatal("inside its hold the draining shard holds no entry; it must keep claiming its replies")
-	}
-
-	e.clock.Add(adPlaced - time.Minute - time.Second)
-	e.sync()
-	if len(e.table.live()) == 0 {
-		t.Fatal("one second before the hold ends the shard dropped its entries")
-	}
-
-	e.clock.Add(2 * time.Second)
-	e.sync()
-	wantCall(t, e.sink.last(t), nil, nil)
-	if got := e.table.live(); len(got) != 0 {
-		t.Errorf("a shard past its drain hold still claims %v", got)
-	}
-	if got := e.table.draining(); len(got) != 0 {
-		t.Errorf("a shard past its drain hold still drains %v", got)
-	}
-	entry, ok := e.shardEntry("r1")
-	if ok && entry.Applied {
-		t.Errorf("the retired shard reports the rule applied: %+v", entry)
-	}
-}
-
 // A suspended prefix is withdrawn in the pass that suspends it.
 func TestASuspendedPrefixIsWithdrawnAtOnce(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	wantCall(t, e.settle(), allPrefixes, nil)
 
 	r := e.rule("r1")
@@ -948,7 +730,7 @@ func TestASuspendedPrefixIsWithdrawnAtOnce(t *testing.T) {
 // A removed prefix stays advertised, as the table keeps it claiming replies,
 // until its drain deadline, and then is withdrawn.
 func TestARemovedPrefixStaysAdvertisedUntilItsDrainDeadline(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	wantCall(t, e.settle(), allPrefixes, nil)
 
 	r := e.rule("r1")
@@ -982,7 +764,7 @@ func TestARemovedPrefixStaysAdvertisedUntilItsDrainDeadline(t *testing.T) {
 
 // A deleted rule and a shard with no identity withdraw everything.
 func TestADeletedRuleAndAnUnprogrammedShardWithdrawEverything(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	wantCall(t, e.settle(), allPrefixes, nil)
 	if err := e.c.Delete(context.Background(), e.rule("r1")); err != nil {
 		t.Fatal(err)
@@ -990,7 +772,7 @@ func TestADeletedRuleAndAnUnprogrammedShardWithdrawEverything(t *testing.T) {
 	e.sync()
 	wantCall(t, e.sink.last(t), nil, nil)
 
-	f := newAdEnv(t, 0, "a", allPrefixRule())
+	f := newAdEnv(t, "a", allPrefixRule())
 	wantCall(t, f.settle(), allPrefixes, nil)
 	f.src.shard.Programmed = false
 	f.sync()
@@ -1000,7 +782,7 @@ func TestADeletedRuleAndAnUnprogrammedShardWithdrawEverything(t *testing.T) {
 // A failed advertisement is retried: the pass reports it, and the table and the
 // status are still written.
 func TestAFailedAdvertisementIsRetried(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	e.sink.err = errors.New("no router")
 	res, err := e.ctl.Sync(context.Background())
 	if err == nil || !res.Retry {
@@ -1044,5 +826,66 @@ func TestASuspendedSubPrefixLeavesItsParentAdvertised(t *testing.T) {
 	}
 	if got := strs(st.advertisedPrefixes(t0)); !slices.Equal(got, []string{v4Net}) {
 		t.Errorf("advertised %v with %s suspended, want %s alone", got, sub, v4Net)
+	}
+}
+
+// The shard on the workload's node advertises every IPv4 and IPv6 prefix of the
+// rule (a /24, a /32 and a /128) at the preferred preference, and no other.
+func TestTheLocalShardAdvertisesEveryPrefixAtTheOnlyRung(t *testing.T) {
+	e := newAdEnv(t, "a", allPrefixRule())
+	call := e.settle()
+	wantCall(t, call, allPrefixes, nil)
+	for i, r := range call.ranks[1:] {
+		if len(r) != 0 {
+			t.Fatalf("rung %d advertises %v; dedicated egress has no second choice", i+1, r)
+		}
+	}
+}
+
+// A drain removes the shard from the hashed pool and does not touch its
+// dedicated rules: past any hold, a draining local shard keeps its entries and
+// keeps advertising.
+func TestADrainingLocalShardKeepsItsEntriesAndItsAdvertisement(t *testing.T) {
+	e := newAdEnv(t, "a", allPrefixRule())
+	drainFrom(e, e.self, t0.Add(time.Hour-24*time.Hour))
+	wantCall(t, e.settle(), allPrefixes, nil)
+	e.clock.Add(48 * time.Hour)
+	e.sync()
+	wantCall(t, e.sink.last(t), allPrefixes, nil)
+	if len(e.table.live()) == 0 {
+		t.Fatal("a draining local shard dropped the entries of its rule")
+	}
+	entry, ok := e.shardEntry("r1")
+	if !ok || !entry.Applied {
+		t.Fatalf("the draining local shard does not report the rule applied: %+v", entry)
+	}
+}
+
+// A shard on another node than the workload holds no entry for the rule and
+// advertises nothing for it, and says why.
+func TestAShardOnAnotherNodeHoldsNothingForTheRule(t *testing.T) {
+	e := newAdEnv(t, "a", allPrefixRule())
+	e.src.shard.Node = "node-2"
+	wantCall(t, e.settle(), nil, nil)
+	if len(e.table.live()) != 0 {
+		t.Fatalf("the table holds %v for a workload on another node", e.table.live())
+	}
+}
+
+// A workload on a node with no shard the rule selects has nowhere to apply: the
+// rule says so, and nothing is advertised.
+func TestAWorkloadOnANodeWithNoShardIsNotApplicable(t *testing.T) {
+	e := newAdEnv(t, "a", allPrefixRule())
+	e.src.shard.Node = "node-2"
+	e.editShard(e.self, func(s *bgpv1alpha1.EgressShard) { s.Spec.TargetRef.Name = "node-2" })
+	wantCall(t, e.settle(), nil, nil)
+	r := e.rule("r1")
+	for _, typ := range []string{
+		bgpv1alpha1.EgressExitRuleConditionPlacementPinned, bgpv1alpha1.EgressExitRuleConditionApplied,
+	} {
+		cd := meta.FindStatusCondition(r.Status.Conditions, typ)
+		if cd == nil || cd.Status != metav1.ConditionFalse || cd.Reason != ReasonNoLocalShard {
+			t.Fatalf("%s = %+v, want False with reason %s", typ, cd, ReasonNoLocalShard)
+		}
 	}
 }

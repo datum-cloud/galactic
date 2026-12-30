@@ -36,7 +36,7 @@ func TestPluginMarkedNeighbourNeverNeedsTheGrace(t *testing.T) {
 func TestExplicitlyUnenforcedNeighbourMakesTheShardStopAdvertisingTheRule(t *testing.T) {
 	for _, mark := range []string{eligFalse, eligOnly} {
 		t.Run(mark, func(t *testing.T) {
-			e := newAdEnv(t, 0, "a", allPrefixRule())
+			e := newAdEnv(t, "a", allPrefixRule())
 			wantCall(t, e.settle(), allPrefixes, nil)
 
 			e.create(siblingAdvertisement(mark))
@@ -54,7 +54,7 @@ func TestExplicitlyUnenforcedNeighbourMakesTheShardStopAdvertisingTheRule(t *tes
 // An unmarked neighbour, as a plugin from before the upgrade writes, keeps the
 // rule advertised inside the grace and takes it away after.
 func TestUnmarkedNeighbourKeepsTheAdvertisementOnlyForTheGrace(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	wantCall(t, e.settle(), allPrefixes, nil)
 
 	e.create(siblingAdvertisement(""))
@@ -73,7 +73,7 @@ func TestUnmarkedNeighbourKeepsTheAdvertisementOnlyForTheGrace(t *testing.T) {
 // neighbour is still inside its grace. The grace ends with the gate off and
 // re-applies nothing, re-advertises nothing and arms no wake-up.
 func TestGraceOfAnUnmarkedNeighbourDoesNotReapplyARuleTheGateReleased(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	wantCall(t, e.settle(), allPrefixes, nil)
 	e.create(siblingAdvertisement(""))
 	e.sync()

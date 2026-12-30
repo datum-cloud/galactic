@@ -208,12 +208,6 @@ func (g *egressGroup) run(ctx context.Context) {
 	}
 }
 
-// storeLocators records the /64 locators the reachability watch filters on,
-// for a mode whose sweep does not.
-func (g *egressGroup) storeLocators(locators []netip.Prefix) {
-	g.locators.Store(&locators)
-}
-
 // policy is the group policy cfg asks for, for class.
 func (g *egressGroup) policy(class egressroutemap.TranslationClass, ineligible int) egressroutemap.GroupPolicy {
 	policy := egressroutemap.GroupPolicy{

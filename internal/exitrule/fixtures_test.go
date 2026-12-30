@@ -511,11 +511,12 @@ func newShardObj(name, pool string) *bgpv1alpha1.EgressShard {
 	return &bgpv1alpha1.EgressShard{
 		ObjectMeta: metav1.ObjectMeta{Namespace: testSysNS, Name: name, Generation: 1,
 			Labels: map[string]string{poolLabel: pool}},
+		Spec: bgpv1alpha1.EgressShardSpec{TargetRef: bgpv1alpha1.TargetRef{Kind: "Node", Name: testNode}},
 	}
 }
 
 func shardFor(name, pool string) Shard {
-	return Shard{Name: name, Namespace: testSysNS, Labels: map[string]string{poolLabel: pool},
+	return Shard{Name: name, Namespace: testSysNS, Labels: map[string]string{poolLabel: pool}, Node: testNode,
 		Programmed: true, ServesIPv4: true, ServesIPv6: true, TenantArg: shardArg}
 }
 

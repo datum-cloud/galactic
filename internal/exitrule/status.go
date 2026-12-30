@@ -102,7 +102,24 @@ func (c *Controller) writeStatus(ctx context.Context, r *bgpv1alpha1.EgressExitR
 		}
 		status["observedGeneration"] = cur.Generation
 		status["conditions"] = []metav1.Condition{*meta.FindStatusCondition(next.Conditions, cd.Type)}
-	} else if ownIndex < 0 {
+	} else if out.noLocal {
+		// The workload is on a node that runs no shard the rule selects, so no
+		// shard writes the rule's status. Every shard that resolved the
+		// workload says so, or the rule would read as never evaluated.
+		next := cur.Status.DeepCopy()
+		var conds []metav1.Condition
+		changed := false
+		for _, cd := range noLocalConditions() {
+			cd.ObservedGeneration = cur.Generation
+			changed = meta.SetStatusCondition(&next.Conditions, cd) || changed
+			conds = append(conds, *meta.FindStatusCondition(next.Conditions, cd.Type))
+		}
+		if ownIndex < 0 && !changed {
+			return nil
+		}
+		status["observedGeneration"] = cur.Generation
+		status["conditions"] = conds
+	} else if ownIndex < 0 && !hasNoLocalCondition(&cur) {
 		return nil
 	} else {
 		// Releasing every other field leaves the server an empty status when this
@@ -131,6 +148,23 @@ func (c *Controller) writeStatus(ctx context.Context, r *bgpv1alpha1.EgressExitR
 		return fmt.Errorf("write status of rule %s: %w", key, err)
 	}
 	return nil
+}
+
+// noLocalConditions are the Applied and PlacementPinned conditions of a rule
+// whose workload is on a node with no shard the rule selects.
+func noLocalConditions() []metav1.Condition {
+	const msg = "no NAT shard runs on the workload's node, so dedicated egress does not apply to it"
+	return []metav1.Condition{
+		cond(bgpv1alpha1.EgressExitRuleConditionApplied, metav1.ConditionFalse, ReasonNoLocalShard, msg),
+		cond(bgpv1alpha1.EgressExitRuleConditionPlacementPinned, metav1.ConditionFalse, ReasonNoLocalShard, msg),
+	}
+}
+
+// hasNoLocalCondition reports whether the rule carries the no-local-shard
+// conditions, so a shard that wrote them releases them once they stop holding.
+func hasNoLocalCondition(r *bgpv1alpha1.EgressExitRule) bool {
+	cd := meta.FindStatusCondition(r.Status.Conditions, bgpv1alpha1.EgressExitRuleConditionPlacementPinned)
+	return cd != nil && cd.Reason == ReasonNoLocalShard
 }
 
 // nextStatus returns the status of cur with this selecting shard's entry,

@@ -6,7 +6,6 @@ package exitplacement
 
 import (
 	"net/netip"
-	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 
@@ -57,45 +56,6 @@ func PublishedSIDIgnoringGate(s *bgpv1alpha1.EgressShard) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 	return addr.Unmap(), true
-}
-
-// PublishedHold is the shard's published status.drainHold, or zero when it has
-// none or it is outside ValidateDrainLimit's range.
-func PublishedHold(s *bgpv1alpha1.EgressShard) time.Duration {
-	if s.Status.DrainHold == nil || ValidateDrainLimit(s.Status.DrainHold.Duration) != nil {
-		return 0
-	}
-	return s.Status.DrainHold.Duration
-}
-
-// PublishedSince is when the shard last became a candidate as its status says
-// it: the later of the Programmed and Ready condition transition times, or the
-// zero time when either has none. Both conditions must be true for a candidate,
-// and a datapath flap, which the shard publishes as Ready going false and true
-// again, moves it forward each time. Every reader takes it from the same
-// status, which is why a node and the advertisement agree on the hold it feeds.
-// A shard host that reboots moves no condition, so the shard also publishes
-// status.activeSince, when it came up with nothing adopted, and the later of
-// the two is used. The gate (spec.disableDedicatedEgress), a rule's entries and
-// a host that is cut off from the API server but keeps serving publish no such
-// time either, so a shard that regains any of these is not held.
-func PublishedSince(s *bgpv1alpha1.EgressShard) time.Time {
-	var since time.Time
-	for _, t := range []string{bgpv1alpha1.ConditionTypeProgrammed, bgpv1alpha1.ConditionTypeReady} {
-		c := meta.FindStatusCondition(s.Status.Conditions, t)
-		if c == nil || c.LastTransitionTime.IsZero() {
-			return time.Time{}
-		}
-		if c.LastTransitionTime.After(since) {
-			since = c.LastTransitionTime.Time
-		}
-	}
-	// A host that rebooted publishes when, which no condition
-	// moves for. The later of the two is the recovery time.
-	if a := s.Status.ActiveSince; a != nil && a.After(since) {
-		since = a.Time
-	}
-	return since
 }
 
 // RuleHolders names the shards that hold the rule's entries, as each reports in

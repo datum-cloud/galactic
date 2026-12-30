@@ -25,20 +25,22 @@ import (
 
 // Reasons the shard reports in a rule's per-shard status.
 const (
-	ReasonApplied            = "Applied"
-	ReasonRebindGrace        = "RebindGrace"
-	ReasonConflicting        = "Conflicting"
-	ReasonNotSelected        = "NotSelected"
-	ReasonUnresolved         = "WorkloadUnresolved"
-	ReasonOutsideVPC         = "OutsideVPC"
-	ReasonSourceCheck        = "SourceCheckNotEnforced"
-	ReasonFamilyNotServed    = "FamilyNotServed"
-	ReasonBudgetExceeded     = "BudgetExceeded"
-	ReasonAddressInUse       = "AddressInUse"
-	ReasonWriteFailed        = "WriteFailed"
-	ReasonCoversNodeAddress  = "PrefixCoversNodeAddress"
-	ReasonTooManyEntries     = "TooManyEntries"
-	ReasonShardNotProgrammed = "ShardNotProgrammed"
+	ReasonApplied             = "Applied"
+	ReasonRebindGrace         = "RebindGrace"
+	ReasonConflicting         = "Conflicting"
+	ReasonNotSelected         = "NotSelected"
+	ReasonWorkloadOnOtherNode = "WorkloadOnOtherNode"
+	ReasonNoLocalShard        = "NoLocalShard"
+	ReasonUnresolved          = "WorkloadUnresolved"
+	ReasonOutsideVPC          = "OutsideVPC"
+	ReasonSourceCheck         = "SourceCheckNotEnforced"
+	ReasonFamilyNotServed     = "FamilyNotServed"
+	ReasonBudgetExceeded      = "BudgetExceeded"
+	ReasonAddressInUse        = "AddressInUse"
+	ReasonWriteFailed         = "WriteFailed"
+	ReasonCoversNodeAddress   = "PrefixCoversNodeAddress"
+	ReasonTooManyEntries      = "TooManyEntries"
+	ReasonShardNotProgrammed  = "ShardNotProgrammed"
 )
 
 // workload is a rule's workload as the datapath names it.

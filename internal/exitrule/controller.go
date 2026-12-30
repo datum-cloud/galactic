@@ -25,7 +25,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
-	"go.datum.net/galactic/internal/exitplacement"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natmap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natprog"
 )
@@ -93,11 +92,10 @@ type Shard struct {
 	// DedicatedDisabled is the shard's dedicated egress gate, from
 	// spec.disableDedicatedEgress; see gate.go.
 	DedicatedDisabled bool
-	// Retired is set by the pass, not by the shard source: the shard is
-	// draining and past its hold. It no longer advertises its rules' prefixes,
-	// so it holds no entry for them either and claims no reply; see
-	// retiredShards.
-	Retired    bool
+	// Node is the node the shard runs on, spec.targetRef.name. A shard serves
+	// only the rules whose workload is on this node, so the entries sit on the
+	// shard the workload's own node reaches without leaving it.
+	Node       string
 	ServesIPv4 bool
 	ServesIPv6 bool
 	TenantArg  uint16
@@ -122,13 +120,6 @@ type Options struct {
 	// Drain is how long a removed prefix keeps claiming replies. It must not
 	// exceed the table's drain limit.
 	Drain time.Duration
-	// PlacementDrain is how long a draining shard keeps its workloads' prefixes
-	// at the preferred preference, measured from the shard's published drain
-	// start. The shard publishes it in status.drainHold, which the compute nodes
-	// and the advertisement read, so it need not match any node setting; the
-	// value here is the fallback for a shard that publishes none. Zero means
-	// exitplacement.DefaultDrainLimit.
-	PlacementDrain time.Duration
 	// Grace is how long a rule keeps its entries while its workload's
 	// attachment is missing, such as between a replacement's delete and
 	// create.
@@ -199,15 +190,8 @@ type Controller struct {
 	// unmarked is when each peer advertisement was first seen without a
 	// source-check mark, which bounds the grace a new neighbour gets.
 	unmarked map[string]time.Time
-	// advisor orders the candidate shards of each workload; advRecheck is the
-	// next drain limit it reports.
-	advisor    *exitplacement.Advisor
+	// advRecheck is the next lease renewal of the advertisement.
 	advRecheck time.Time
-	// drainLimit is the hold of a draining shard that publishes none, and
-	// retireAt is the instant the nearest running hold of a draining shard
-	// ends, which no event reports.
-	drainLimit time.Duration
-	retireAt   time.Time
 	// fence is the set of platform addresses a rule's prefixes must not overlap,
 	// read at the start of each pass.
 	fence *platformFence
@@ -221,11 +205,6 @@ type Controller struct {
 	kickCh chan struct{}
 }
 
-// clockFunc adapts a function to exitplacement.Clock.
-type clockFunc func() time.Time
-
-func (f clockFunc) Now() time.Time { return f() }
-
 // New returns a Controller.
 func New(opt Options) *Controller {
 	if opt.Now == nil {
@@ -234,20 +213,10 @@ func New(opt Options) *Controller {
 	if opt.Recorder == nil {
 		opt.Recorder = &events.FakeRecorder{}
 	}
-	limit := opt.PlacementDrain
-	if limit == 0 {
-		limit = exitplacement.DefaultDrainLimit
-	}
-	advisor, err := exitplacement.NewAdvisor(clockFunc(opt.Now), limit)
-	if err != nil {
-		// The caller validates the limit; a bad one must not stop the loop.
-		slog.Error("Exit prefix advertisement uses the default drain limit", "err", err)
-		advisor, _ = exitplacement.NewAdvisor(clockFunc(opt.Now), exitplacement.DefaultDrainLimit)
-	}
 	return &Controller{
 		opt: opt, states: map[types.NamespacedName]*ruleState{}, ids: map[uint32]bool{},
-		unmarked: map[string]time.Time{}, advisor: advisor, drainLimit: limit,
-		kickCh: make(chan struct{}, 1),
+		unmarked: map[string]time.Time{},
+		kickCh:   make(chan struct{}, 1),
 	}
 }
 
@@ -273,9 +242,14 @@ type outcome struct {
 	suspended  int32
 	resolved   *bgpv1alpha1.EgressExitRuleResolved
 	conds      []metav1.Condition
+	// node is the node the rule's workload is on, when this pass resolved it.
+	node string
 	// gateOff is set when every shard that selects the rule has the gate off;
 	// see allSelectingGated.
 	gateOff bool
+	// noLocal is set when the workload is resolved to a node and no shard the
+	// rule selects runs there; see noLocalShard.
+	noLocal bool
 }
 
 func (c *Controller) alloc() (uint32, error) {
@@ -542,23 +516,28 @@ func (c *Controller) refusal(r *bgpv1alpha1.EgressExitRule, st *ruleState, reaso
 	st.refused = reason
 }
 
-// selectingShards returns the names of the shards the rule's selector matches:
-// this shard if it matches, and every EgressShard in the list that does. Applied
-// is true only when each of them has reported.
-func selectingShards(r *bgpv1alpha1.EgressExitRule, own Shard, shards []bgpv1alpha1.EgressShard) []string {
+// selectingShards returns the names of the shards that serve the rule: those
+// the rule's selector matches and, once the workload is resolved to a node
+// (node is not empty), that run on that node. Applied is true only when each of
+// them has reported.
+func selectingShards(r *bgpv1alpha1.EgressExitRule, own Shard, shards []bgpv1alpha1.EgressShard, node string) []string {
 	sel, err := metav1.LabelSelectorAsSelector(&r.Spec.ShardSelector)
 	if err != nil {
 		return nil
 	}
 	set := map[string]struct{}{}
-	if selects(r, own) && !own.DedicatedDisabled && !own.Retired {
+	if selects(r, own) && !own.DedicatedDisabled && (node == "" || own.Node == node) {
 		set[own.Name] = struct{}{}
 	}
 	for i := range shards {
 		// A shard with the gate off holds no rule, so the rule does not wait on it.
-		if !shards[i].Spec.DisableDedicatedEgress && sel.Matches(labels.Set(shards[i].Labels)) {
-			set[shards[i].Name] = struct{}{}
+		if shards[i].Spec.DisableDedicatedEgress || !sel.Matches(labels.Set(shards[i].Labels)) {
+			continue
 		}
+		if node != "" && shards[i].Spec.TargetRef.Name != node {
+			continue
+		}
+		set[shards[i].Name] = struct{}{}
 	}
 	names := make([]string, 0, len(set))
 	for n := range set {
@@ -566,6 +545,27 @@ func selectingShards(r *bgpv1alpha1.EgressExitRule, own Shard, shards []bgpv1alp
 	}
 	slices.Sort(names)
 	return names
+}
+
+// noLocalShard reports whether the rule's workload is on node and no shard the
+// rule's selector matches runs there, so the rule has nowhere to apply.
+func noLocalShard(r *bgpv1alpha1.EgressExitRule, own Shard, shards []bgpv1alpha1.EgressShard, node string) bool {
+	if node == "" {
+		return false
+	}
+	sel, err := metav1.LabelSelectorAsSelector(&r.Spec.ShardSelector)
+	if err != nil {
+		return false
+	}
+	if own.Node == node && selects(r, own) {
+		return false
+	}
+	for i := range shards {
+		if shards[i].Spec.TargetRef.Name == node && sel.Matches(labels.Set(shards[i].Labels)) {
+			return false
+		}
+	}
+	return true
 }
 
 func selects(r *bgpv1alpha1.EgressExitRule, shard Shard) bool {
@@ -646,12 +646,6 @@ func (c *Controller) syncPass(ctx context.Context) (Result, error) {
 	if err := c.opt.Client.List(ctx, &shardList); err != nil {
 		return res, fmt.Errorf("list EgressShards: %w", err)
 	}
-	// A draining shard past its hold is withdrawn from every ranking, so no
-	// reply reaches it by design; it must not claim one either, since it holds
-	// no session a reply to a newer flow could match. It programs nothing, as
-	// a rule it does not select, and the rules stop waiting on it.
-	var selecting []bgpv1alpha1.EgressShard
-	selecting, shard.Retired, c.retireAt = c.withoutRetired(shardList.Items, shard.Name, now)
 	fence, err := loadFence(ctx, c.opt.Client, shardList.Items)
 	if err != nil {
 		return res, err
@@ -708,7 +702,7 @@ func (c *Controller) syncPass(ctx context.Context) (Result, error) {
 		key := keyOf(p.r)
 		prior := outcomes[key]
 		out, retry := c.apply(p.r, p.st, p.wl, shard)
-		out.resolved, out.conds = prior.resolved, prior.conds
+		out.resolved, out.conds, out.node = prior.resolved, prior.conds, prior.node
 		res.Retry = res.Retry || retry
 		outcomes[key] = out
 	}
@@ -719,9 +713,10 @@ func (c *Controller) syncPass(ctx context.Context) (Result, error) {
 	}
 
 	for _, r := range rules {
-		selected := selectingShards(r, shard, selecting)
 		out := outcomes[keyOf(r)]
+		selected := selectingShards(r, shard, shardList.Items, out.node)
 		out.gateOff = allSelectingGated(r, shard, shardList.Items)
+		out.noLocal = noLocalShard(r, shard, shardList.Items, out.node)
 		if err := c.writeStatus(ctx, r, shard, liveShards, selected, out); err != nil {
 			errs = append(errs, err)
 			res.Retry = true
@@ -794,7 +789,7 @@ func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule,
 	}
 	st.obj = r
 
-	if gated := shard.DedicatedDisabled; gated || shard.Retired || !selects(r, shard) {
+	if gated := shard.DedicatedDisabled; gated || !selects(r, shard) {
 		if err := c.drop(key, st); err != nil {
 			return outcome{reason: ReasonWriteFailed, message: err.Error()}, nil, true
 		}
@@ -814,8 +809,20 @@ func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule,
 	}
 	if rs.resolved {
 		st.peer = rs.peer
+		if rs.peer.node != shard.Node {
+			// The workload's own node reaches its own shard without leaving the
+			// node, so only that shard holds the rule. Another shard holds no
+			// entry for it.
+			if err := c.drop(key, st); err != nil {
+				return outcome{reason: ReasonWriteFailed, message: err.Error(), node: rs.peer.node}, nil, true
+			}
+			return outcome{reason: ReasonWorkloadOnOtherNode, node: rs.peer.node}, nil, false
+		}
 	}
 	out := outcome{selected: true, resolved: rs.status, conds: rs.conds}
+	if rs.resolved {
+		out.node = rs.peer.node
+	}
 	conflictCond := cond(bgpv1alpha1.EgressExitRuleConditionConflicting, metav1.ConditionFalse, "NoConflict",
 		"no older rule holds an overlapping address")
 	if conflict != "" {
@@ -1077,7 +1084,6 @@ func (c *Controller) next() time.Time {
 		consider(st.graceUntil)
 	}
 	consider(c.advRecheck)
-	consider(c.retireAt)
 	now := c.opt.Now()
 	for _, first := range c.unmarked {
 		if end := first.Add(peerGrace); end.After(now) {
@@ -1112,33 +1118,3 @@ func (c *Controller) reapDue(now time.Time) error {
 // SweepSessions removes expired dedicated sessions and gives their places
 // back to their rules.
 func (c *Controller) SweepSessions() (int, error) { return c.opt.Table.ReapSessions() }
-
-// withoutRetired returns the shards that still hold dedicated rules: those not
-// draining past their hold. It also says whether the shard named own is itself
-// past its hold, and when the nearest hold still running ends. A drain whose
-// start the shard has not published yet is not counted as ended.
-func (c *Controller) withoutRetired(shards []bgpv1alpha1.EgressShard, own string, now time.Time,
-) (kept []bgpv1alpha1.EgressShard, ownRetired bool, nextEnd time.Time) {
-	for i := range shards {
-		s := &shards[i]
-		if !s.Spec.Drain || s.Status.DrainStartTime == nil {
-			kept = append(kept, *s)
-			continue
-		}
-		es := exitplacement.Shard{
-			Draining: true, DrainStart: s.Status.DrainStartTime.Time, DrainHold: exitplacement.PublishedHold(s),
-		}
-		retired, end := es.RetiredBy(now, c.drainLimit)
-		if !retired {
-			kept = append(kept, *s)
-			if nextEnd.IsZero() || end.Before(nextEnd) {
-				nextEnd = end
-			}
-			continue
-		}
-		if s.Name == own {
-			ownRetired = true
-		}
-	}
-	return kept, ownRetired, nextEnd
-}

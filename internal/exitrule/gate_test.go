@@ -37,7 +37,7 @@ func (e *adEnv) gateCondition() *metav1.Condition {
 // advertisements are withdrawn in the same pass, and the state is reported. The
 // lease renewal does not bring them back.
 func TestGateOffClearsEntriesReleasesHoldAndWithdraws(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	wantCall(t, e.settle(), allPrefixes, nil)
 	if len(e.table.live()) != 3 {
 		t.Fatalf("live before the gate = %v", e.table.live())
@@ -83,7 +83,7 @@ func TestGateOffClearsEntriesReleasesHoldAndWithdraws(t *testing.T) {
 // Gate back on: the entries, the status and the advertisements return with no
 // restart, from a new pass of the same loop.
 func TestGateOnRestoresEntriesAndAdvertisements(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	e.settle()
 	e.setGate(true)
 	e.sync()
@@ -104,20 +104,6 @@ func TestGateOnRestoresEntriesAndAdvertisements(t *testing.T) {
 	}
 }
 
-// A shard with the gate off is no candidate, so the shard that ranks next takes
-// its advertisement at the preferred preference, as the nodes place the workload
-// on it; with the gate cleared the order returns.
-func TestAPeerGateMovesThePreferredAdvertisementToTheNextShard(t *testing.T) {
-	e := newAdEnv(t, 1, "a", allPrefixRule())
-	wantCall(t, e.settle(), nil, allPrefixes)
-
-	e.editShard(e.ranked[0], func(s *bgpv1alpha1.EgressShard) { s.Spec.DisableDedicatedEgress = true })
-	wantCall(t, e.settle(), allPrefixes, nil)
-
-	e.editShard(e.ranked[0], func(s *bgpv1alpha1.EgressShard) { s.Spec.DisableDedicatedEgress = false })
-	wantCall(t, e.settle(), nil, allPrefixes)
-}
-
 // A rule does not wait on a shard with the gate off to report it Applied.
 func TestSelectingShardsLeavesOutAShardWithTheGateOff(t *testing.T) {
 	r := allPrefixRule()
@@ -125,12 +111,12 @@ func TestSelectingShardsLeavesOutAShardWithTheGateOff(t *testing.T) {
 	off.Spec.DisableDedicatedEgress = true
 	list := []bgpv1alpha1.EgressShard{*off, *on}
 
-	if got := selectingShards(r, shardFor("self", "a"), list); len(got) != 2 || got[0] != "on" || got[1] != "self" {
+	if got := selectingShards(r, shardFor("self", "a"), list, ""); len(got) != 2 || got[0] != "on" || got[1] != "self" {
 		t.Errorf("selecting shards = %v", got)
 	}
 	gated := shardFor("self", "a")
 	gated.DedicatedDisabled = true
-	if got := selectingShards(r, gated, list); len(got) != 1 || got[0] != "on" {
+	if got := selectingShards(r, gated, list, ""); len(got) != 1 || got[0] != "on" {
 		t.Errorf("selecting shards with this one gated = %v", got)
 	}
 }
@@ -139,11 +125,8 @@ func TestSelectingShardsLeavesOutAShardWithTheGateOff(t *testing.T) {
 // Applied condition that says so, and it is replaced by the shards' own once one
 // of them serves the rule again.
 func TestARuleWithEveryShardGatedReadsAsTurnedOff(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
 	e.settle()
-	for _, n := range e.ranked[1:] {
-		e.editShard(n, func(s *bgpv1alpha1.EgressShard) { s.Spec.DisableDedicatedEgress = true })
-	}
 	e.setGate(true)
 	e.sync()
 
@@ -166,12 +149,39 @@ func TestARuleWithEveryShardGatedReadsAsTurnedOff(t *testing.T) {
 
 // A rule a serving shard still holds is not reported as turned off.
 func TestARuleWithAServingShardIsNotReportedTurnedOff(t *testing.T) {
-	e := newAdEnv(t, 0, "a", allPrefixRule())
+	e := newAdEnv(t, "a", allPrefixRule())
+	// A second shard on the workload's node that serves it.
+	if err := e.c.Create(context.Background(), published("shard-b", "a")); err != nil {
+		t.Fatal(err)
+	}
 	e.settle()
 	e.setGate(true)
 	e.sync()
 	c := meta.FindStatusCondition(e.rule("r1").Status.Conditions, bgpv1alpha1.EgressExitRuleConditionApplied)
 	if c != nil && c.Reason == bgpv1alpha1.DedicatedEgressReasonDisabledByGate {
-		t.Errorf("Applied = %+v with two shards still serving", c)
+		t.Errorf("Applied = %+v with another shard still serving", c)
+	}
+}
+
+// Once the workload is on a node, only the shards on that node serve its rule.
+func TestSelectingShardsKeepsOnlyTheShardsOnTheWorkloadsNode(t *testing.T) {
+	r := allPrefixRule()
+	local, remote := newShardObj("local", "a"), newShardObj("remote", "a")
+	remote.Spec.TargetRef.Name = "node-2"
+	list := []bgpv1alpha1.EgressShard{*local, *remote}
+
+	if got := selectingShards(r, shardFor("self", "a"), list, testNode); len(got) != 2 || got[0] != "local" || got[1] != "self" {
+		t.Errorf("selecting shards on the workload's node = %v", got)
+	}
+	elsewhere := shardFor("self", "a")
+	elsewhere.Node = "node-2"
+	if got := selectingShards(r, elsewhere, list, testNode); len(got) != 1 || got[0] != "local" {
+		t.Errorf("selecting shards with this one on another node = %v", got)
+	}
+	if noLocalShard(r, elsewhere, list, testNode) {
+		t.Error("a shard on the workload's node exists, yet the rule has no local shard")
+	}
+	if !noLocalShard(r, elsewhere, list[1:], testNode) {
+		t.Error("no shard on the workload's node, yet the rule has a local shard")
 	}
 }
