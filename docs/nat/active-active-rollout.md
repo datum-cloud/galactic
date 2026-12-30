@@ -56,6 +56,13 @@ are deployed by infra.
       `GALACTIC_CNI_EGRESS_MODE=hashed`, `GALACTIC_CNI_EGRESS_HASH=source`,
       leave `GALACTIC_CNI_EGRESS_PIN_IDLE` at its default `2h4m`, and set
       `GALACTIC_CNI_EGRESS_POOL_MIN_ACTIVE` to the cluster's shard count.
+- [ ] If the cluster has `EgressExitRule`s, set
+      `GALACTIC_NAT_NODE_EGRESS_MODE=hashed` on `galactic-nat` on the same
+      nodes. It must match `GALACTIC_CNI_EGRESS_MODE`. A shard left at the
+      default `ordered` on a hashed-mode node still programs and advertises the
+      rules, and the rules read `Applied` while the node places nothing. A
+      cluster with no rules does not need it. Dedicated egress applies only
+      on ordered-mode nodes.
 - [ ] Roll `galactic-cni`. Expect sessions on roughly `(N-1)/N` of tenant
       addresses to break once, as their VRFs move onto the groups.
 - [ ] On every compute node: `galactic_cni_egress_mode{mode="hashed"}` is 1,
@@ -117,7 +124,9 @@ containerlab topology and is the reference for what to check.
 - [ ] `GALACTIC_CNI_EGRESS_SHARD_SIDS` is set on the init container and
       lists the cluster's shards in preference order.
 - [ ] Set `GALACTIC_CNI_EGRESS_MODE=ordered` (keeping the new release) and
-      roll `galactic-cni`. Expect sessions whose tenants move to the first
+      roll `galactic-cni`. Where you set `GALACTIC_NAT_NODE_EGRESS_MODE=hashed`
+      on `galactic-nat`, set it back to `ordered` too, so the shard holds the
+      rules again. Expect sessions whose tenants move to the first
       shard to break.
 - [ ] On every compute node, wait for `galactic_cni_egress_group_routes` to
       read 0 for every class and `galactic_cni_egress_pool_enabled` to read 0.
