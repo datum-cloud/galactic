@@ -100,6 +100,11 @@ func TestCustomCollectorLabels(t *testing.T) {
 // packages returned here, so one reassigned from a package with no NewDesc
 // call is not seen as reassigned. The resolver already fails any descriptor
 // whose names it cannot resolve statically.
+//
+// The scan matches pkg.NewDesc through the file's imports, which is enough
+// because TestNoMetricsOutsideLibrary rejects a dot import of prometheus. It
+// evaluates build constraints for the default build context, so tags passed
+// only to the go command are not seen.
 func descriptorPackages(t *testing.T, root string) []string {
 	t.Helper()
 	seen := map[string]bool{}

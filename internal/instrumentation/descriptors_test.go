@@ -32,6 +32,8 @@ var d = prom.NewDesc("x", "h", []string{"cluster"}, nil)
 		"d/d_test.go":        fmt.Sprintf(withDesc, "d"),
 		"testdata/e/e.go":    fmt.Sprintf(withDesc, "e"),
 		".hidden/f/f.go":     fmt.Sprintf(withDesc, "f"),
+		"win/w_windows.go":   fmt.Sprintf(withDesc, "win"),
+		"tagged/t.go":        "//go:build ignore\n\n" + fmt.Sprintf(withDesc, "tagged"),
 		"other/g.go":         "package other\n\nimport \"fmt\"\n\nfunc NewDesc() { fmt.Println() }\n",
 		"submodule/go.mod":   "module example.com/sub\n",
 		"submodule/sub/s.go": fmt.Sprintf(withDesc, "sub"),
