@@ -15,7 +15,6 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/vishvananda/netlink"
 
-	workerv1alpha1 "go.datum.net/galactic/api/galactic/worker/v1alpha1"
 	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
 	"go.datum.net/galactic/internal/plumbing/intf"
@@ -239,8 +238,8 @@ func TestRefillKeepsShardRowRoot(t *testing.T) {
 	if got, have, _ := shards.Get(v.table); !have || got != want {
 		t.Fatalf("VPC %s shard row = %+v (%t) after a reconcile during the hold, want %+v kept", v.vpc, got, have, want)
 	}
-	if got := read(); got.Reason == workerv1alpha1.ReasonHandoffHookMissing {
-		t.Fatalf("VPC %s reads %+v while the held programs still forward", v.vpc, got)
+	if got := read(); !got.Ready {
+		t.Fatalf("VPC %s reads %+v while the held programs still forward, want Ready", v.vpc, got)
 	}
 
 	mod.Settled()

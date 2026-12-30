@@ -93,15 +93,41 @@ func TestHoldsFilter(t *testing.T) {
 	}
 }
 
-// TestFilterServingGuards checks that filterServing reports no filter where
-// none is attached, and that the hold alone never makes one serving.
-func TestFilterServingGuards(t *testing.T) {
-	k := &Kernel{progIDs: map[string]ebpf.ProgramID{filterPairRx: 7}}
-	if ok, err := k.filterServing(1<<30, filterPairRx); err != nil || ok {
-		t.Fatalf("filterServing of a device that is gone = %t, %v", ok, err)
+// TestFilterServing checks which attached filters count as serving: the
+// current program always, another build's program only while Local holds, and
+// never a filter with another name or no filter at all.
+func TestFilterServing(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	attached := func(name string, id ebpf.ProgramID, ok bool) {
+		old := localFilterFn
+		localFilterFn = func(int) (string, ebpf.ProgramID, bool, error) { return name, id, ok, nil }
+		t.Cleanup(func() { localFilterFn = old })
 	}
-	k.refill, k.holdUntil = true, time.Now().Add(time.Hour)
-	if ok, err := k.filterServing(1<<30, filterPairRx); err != nil || ok {
-		t.Fatalf("filterServing of a device that is gone, holding = %t, %v", ok, err)
+	kernel := func(holding bool) *Kernel {
+		k := &Kernel{progIDs: map[string]ebpf.ProgramID{filterPairRx: 7}, now: func() time.Time { return now }}
+		k.refill, k.holdUntil = holding, now.Add(refillHoldMax)
+		return k
+	}
+	tests := []struct {
+		name    string
+		holding bool
+		got     string
+		id      ebpf.ProgramID
+		present bool
+		want    bool
+	}{
+		{"current program", false, filterPairRx, 7, true, true},
+		{"another build's program, not holding", false, filterPairRx, 6, true, false},
+		{"another build's program, holding", true, filterPairRx, 6, true, true},
+		{"another filter, holding", true, filterRx, 6, true, false},
+		{"no filter, holding", true, "", 0, false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			attached(tt.got, tt.id, tt.present)
+			if got, err := kernel(tt.holding).filterServing(1, filterPairRx); err != nil || got != tt.want {
+				t.Fatalf("filterServing = %t, %v, want %t", got, err, tt.want)
+			}
+		})
 	}
 }

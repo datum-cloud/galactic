@@ -510,7 +510,7 @@ func (k *Kernel) routedCheck(h *host, m *model, c module.Claim, table uint32, vr
 func (k *Kernel) guarded(ifindex int) bool {
 	st, err := tcxGuardFn(k.objs.Programs.LinkGuard, ifindex)
 	if errors.Is(err, ebpf.ErrNotSupported) {
-		ok, ferr := k.filterCurrent(ifindex, filterLinkGuard)
+		ok, ferr := k.filterServing(ifindex, filterLinkGuard)
 		return ferr == nil && ok
 	}
 	return err == nil && st.Attached

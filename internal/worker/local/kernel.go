@@ -278,13 +278,14 @@ func (k *Kernel) filterCurrent(ifindex int, name string) (bool, error) {
 	return got == name && id == want, nil
 }
 
-// filterServing reports whether the Local filter name on ifindex forwards
-// traffic: it is current, or Local is holding the running program back from a
-// swap (see ensureFilter) and that program carries the same filter name. A
-// held program still forwards, so the checks that decide whether a pair or a
-// claim is served must not read it as missing.
+// localFilterFn is attach.LocalFilter; tests replace it.
+var localFilterFn = attach.LocalFilter
+
+// filterServing reports whether the Local filter name on ifindex forwards: it
+// is current, or Local holds the running program back and it has that name. A
+// held program still forwards, so serving checks must not read it as missing.
 func (k *Kernel) filterServing(ifindex int, name string) (bool, error) {
-	got, id, ok, err := attach.LocalFilter(ifindex)
+	got, id, ok, err := localFilterFn(ifindex)
 	if err != nil || !ok || got != name {
 		return false, err
 	}
