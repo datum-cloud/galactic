@@ -403,11 +403,14 @@ ordinary tenants over.
   places a ruled workload on another node's shard. It writes no placement row,
   resolves no remote shard, and the workload's flows use ordinary placement. The
   node logs the state at info level with its reason and counts it in
-  `galactic_cni_egress_dedicated_placements{state="not_applicable"}`. The shards
-  do not know the node's egress mode, so the hashed-mode reason shows on the node
-  only, and the shard on a hashed-mode node still programs and advertises the
-  rule. Flows that the hash sends to that shard use the dedicated addresses and
-  the rest use shared egress, so run rules on ordered-mode nodes only.
+  `galactic_cni_egress_dedicated_placements{state="not_applicable"}`. A shard
+  learns the node's egress mode from its own `GALACTIC_NAT_NODE_EGRESS_MODE`.
+  Set to `hashed`, it holds no rule: it removes the rule's entries, advertises
+  nothing for it, and the rule reads `Applied` and `PlacementPinned` False with
+  reason `HashedEgressMode`. That setting and `GALACTIC_CNI_EGRESS_MODE` on the
+  node must match, and nothing checks them. A shard left at `ordered` on a
+  hashed-mode node programs and advertises the rule, so flows that the hash
+  sends to it use the dedicated addresses and the rest use shared egress.
 - **The shard advertises the rule's exit prefixes, alone.** Each `galactic-nat`
   shard advertises the exit prefixes of the rules it holds, at BGP local
   preference 200 with MED 0, and no other shard does. The shard advertises

@@ -24,6 +24,7 @@ Logging takes `--log-level` (`LOG_LEVEL`), without the `GALACTIC_NAT` prefix and
 | Exit session budget   | `GALACTIC_NAT_EXIT_SESSION_BUDGET` | —                         | `4096`                                   | No       |
 | Exit drain limit      | `GALACTIC_NAT_EXIT_DRAIN_LIMIT`    | —                         | `5m`                                     | No       |
 | Exit hold drain       | `GALACTIC_NAT_EXIT_HOLD_DRAIN`     | —                         | `5m`                                     | No       |
+| Node egress mode      | `GALACTIC_NAT_NODE_EGRESS_MODE`    | —                         | `ordered`                                | No       |
 | Procfs sysctl root    | `GALACTIC_NAT_PROC_SYS_PATH`       | `--nat-proc-sys-path`     | `/proc/sys`                              | No       |
 | Worker socket         | `GALACTIC_NAT_WORKER_SOCKET`       | `--worker-socket`         | empty (off)                              | No       |
 | Worker token          | `GALACTIC_NAT_WORKER_TOKEN_FILE`   | `--worker-token-file`     | `/var/run/secrets/galactic-worker/token` | No       |
@@ -257,6 +258,8 @@ above the maximum, is refused at startup. The NAT64 and NAT66 paths translate de
 flows (see below).
 
 **`GALACTIC_NAT_EXIT_HOLD_DRAIN`** is no longer used by dedicated egress. A draining shard keeps its rules and advertises their prefixes with no hold, so nothing waits on this value. The shard still publishes it as `status.drainHold`, and a value of zero or above `1h` is refused at startup. See [active/active egress](active-active.md#dedicated-egress-placement).
+
+**`GALACTIC_NAT_NODE_EGRESS_MODE`** is the egress mode of `galactic-cni` on the same node, `ordered` (the default) or `hashed`. It must match `GALACTIC_CNI_EGRESS_MODE` there. A node in hashed mode places no dedicated egress workload on its shard, so a shard set to `hashed` holds no dedicated rule: it removes the entries of every rule, advertises nothing for them, and for a workload on its node reports `Applied` and `PlacementPinned` False with reason `HashedEgressMode` on the rule. Any other value is refused at startup. The two settings are not checked against each other. A shard left at `ordered` on a hashed-mode node programs and advertises the rule while the node writes no row, so flows that the hash sends to that shard use the dedicated addresses and the rest use shared egress. A shard set to `hashed` on an ordered-mode node holds nothing, and the node reports a gap. See [dedicated egress](dedicated-egress.md#placement).
 
 Dedicated egress rules name a tenant the way the datapath's session key does,
 by `encap_src` and `tenant_arg`, together with the workload's private block.

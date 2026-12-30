@@ -128,6 +128,13 @@ const (
 )
 
 const (
+	// EnvNATNodeEgressMode is the egress mode of galactic-cni on this node,
+	// ordered or hashed. It must match GALACTIC_CNI_EGRESS_MODE there: a
+	// node in hashed mode places no dedicated egress workload on its shard, so
+	// a shard that knows it holds no dedicated rule. Optional, defaulting to
+	// ordered. Any other value is refused.
+	EnvNATNodeEgressMode = "GALACTIC_NAT_NODE_EGRESS_MODE"
+
 	// EnvNATExitSessionBudget is the number of dedicated egress sessions one
 	// exit rule may hold open. Optional, defaulting to
 	// DefaultNATExitSessionBudget. A rule at its budget refuses new dedicated
@@ -210,6 +217,9 @@ type NATConfig struct {
 	// NATSRv6SourceFilter* values, normalised to lower case.
 	SRv6SourceFilter string
 
+	// NodeEgressMode is EnvNATNodeEgressMode, normalised to lower case.
+	NodeEgressMode EgressMode
+
 	// ExitSessionBudget is EnvNATExitSessionBudget.
 	ExitSessionBudget int
 
@@ -246,6 +256,7 @@ func NewNATConfig() *NATConfig {
 	v.SetDefault("echo_responder", false)
 	v.SetDefault("proc_sys_path", DefaultProcSysPath)
 	v.SetDefault("srv6_source_filter", NATSRv6SourceFilterOff)
+	v.SetDefault("node_egress_mode", string(EgressModeOrdered))
 	v.SetDefault("exit_session_budget", DefaultNATExitSessionBudget)
 	v.SetDefault("exit_drain_limit", DefaultNATExitDrainLimit)
 	v.SetDefault("exit_hold_drain", DefaultNATExitPlacementDrain)
@@ -306,6 +317,7 @@ func (c *NATConfig) readFields() {
 	c.DatapathEnabled = c.v.GetBool("datapath_enabled")
 	c.EchoResponder = c.v.GetBool("echo_responder")
 	c.ProcSysPath = c.v.GetString("proc_sys_path")
+	c.NodeEgressMode = EgressMode(strings.ToLower(strings.TrimSpace(c.v.GetString("node_egress_mode"))))
 	c.ExitSessionBudget = c.v.GetInt("exit_session_budget")
 	c.ExitDrainLimit = c.v.GetDuration("exit_drain_limit")
 	c.ExitPlacementDrain = c.v.GetDuration("exit_hold_drain")
@@ -324,6 +336,12 @@ func (c *NATConfig) Validate() error {
 		return fmt.Errorf("SRv6 source filter mode %q must be %s, %s or %s (%s env var)",
 			c.SRv6SourceFilter, NATSRv6SourceFilterOff, NATSRv6SourceFilterAudit,
 			NATSRv6SourceFilterEnforce, EnvNATSRv6SourceFilter)
+	}
+	switch c.NodeEgressMode {
+	case EgressModeOrdered, EgressModeHashed:
+	default:
+		return fmt.Errorf("%s=%q: want %q or %q", EnvNATNodeEgressMode, c.NodeEgressMode,
+			EgressModeOrdered, EgressModeHashed)
 	}
 	if c.ExitSessionBudget < 1 || c.ExitSessionBudget > NATExitSessionBudgetMax {
 		return fmt.Errorf("%s must be between 1 and %d, got %d",

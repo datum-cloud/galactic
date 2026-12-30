@@ -339,6 +339,9 @@ When the workload is resolved and no `EgressShard` runs on its node, the rule's
 `Applied` and `PlacementPinned` conditions read False with reason `NoLocalShard`.
 No shard can serve the rule until a shard runs on that node.
 
+When the workload is on a node whose shard has `GALACTIC_NAT_NODE_EGRESS_MODE=hashed`,
+the same two conditions read False with reason `HashedEgressMode`.
+
 Each shard also reports `RulesSynced` on its `EgressShard`. It is `False` until
 the shard's first pass has read every rule. It never changes `Ready`.
 
@@ -477,7 +480,8 @@ egress spreads ordinary tenants over.
   own shard. Without the row the node reports a gap, and the workload leaves
   from the shared address even though the rule reads `Applied` and
   `PlacementPinned` True, because only the node sees the row. The shard that
-  runs on the workload's node programs the rule's entries. A shard on any other node removes any entries it holds for the
+  runs on the workload's node programs the rule's entries, unless its
+  `GALACTIC_NAT_NODE_EGRESS_MODE` says the node runs hashed mode. A shard on any other node removes any entries it holds for the
   rule and releases its entry in the rule's `status.shards`.
 - **Not applicable.** A node in hashed mode, or a node with no local shard,
   never sends a ruled workload to another node's shard. It writes no placement
@@ -485,11 +489,14 @@ egress spreads ordinary tenants over.
   logs the state at info level with the reason, and counts it in
   `galactic_cni_egress_dedicated_placements{state="not_applicable"}`. When no
   shard runs on the workload's node, the rule reads `PlacementPinned` False with
-  reason `NoLocalShard`. Hashed mode is visible on the node only, because the
-  shards do not know the node's mode. The shard on a hashed-mode node still
-  programs and advertises the rule, so flows that the hash sends to it use the
-  dedicated addresses and the rest use shared egress. Run rules on ordered-mode
-  nodes only.
+  reason `NoLocalShard`. The shard on a hashed-mode node holds no rule either:
+  with `GALACTIC_NAT_NODE_EGRESS_MODE=hashed` it removes the rule's entries,
+  advertises nothing for it, and the rule reads `Applied` and `PlacementPinned`
+  False with reason `HashedEgressMode`. The two settings,
+  `GALACTIC_NAT_NODE_EGRESS_MODE` on the shard and `GALACTIC_CNI_EGRESS_MODE` on
+  the node, must match. Nothing checks them. A shard left at `ordered` on a
+  hashed-mode node still programs and advertises the rule, so flows that the
+  hash sends to it use the dedicated addresses and the rest use shared egress.
 - **Candidates.** The local shard serves a workload only if it has a SID, is
   `Programmed` and `Ready`, is not being deleted, has not turned dedicated
   egress off, serves every translation class the node routes, and holds the

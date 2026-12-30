@@ -14,14 +14,15 @@
 // failed pass, the grace deadline of a workload whose
 // attachment is briefly missing or not yet examined by the source check, the
 // drain deadline of a removed prefix, which is also when the shard stops
-// advertising it, and of a draining shard's preferred advertisement, the sweep
-// of expired dedicated sessions, and a 250 millisecond debounce that folds the
-// burst of events one workload start produces into one pass.
+// advertising it, the sweep of expired dedicated sessions, and a 250
+// millisecond debounce that folds the burst of events one workload start
+// produces into one pass.
 //
 // The loop also advertises the exit prefixes of the rules the shard holds,
-// through an Advertiser, when the shard is among the first shards of a
-// workload's order that hold the rule, each at a lower preference than the one
-// before; see advertise.go and docs/nat/active-active.md. A lease on what it
+// through an Advertiser, at one preference. A rule lives on the shard on its
+// workload's node alone, so there is no second advertiser and no ranking; see
+// advertise.go and docs/nat/active-active.md. A shard on a node in hashed egress
+// mode (Options.NodeEgressMode) holds no rule and says so on the rule. A lease on what it
 // advertises is a sixth timer: while the shard advertises anything, a pass runs
 // every LeaseRenew to renew it, and a loop that stops lets the routes lapse.
 // Before it programs a rule, the loop refuses any prefix that overlaps an

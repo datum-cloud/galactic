@@ -31,6 +31,7 @@ const (
 	ReasonNotSelected         = "NotSelected"
 	ReasonWorkloadOnOtherNode = "WorkloadOnOtherNode"
 	ReasonNoLocalShard        = "NoLocalShard"
+	ReasonHashedEgressMode    = "HashedEgressMode"
 	ReasonUnresolved          = "WorkloadUnresolved"
 	ReasonOutsideVPC          = "OutsideVPC"
 	ReasonSourceCheck         = "SourceCheckNotEnforced"

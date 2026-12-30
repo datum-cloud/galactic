@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
+	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natmap"
 	"go.datum.net/galactic/internal/plumbing/ebpf/natprog"
 )
@@ -124,6 +125,11 @@ type Options struct {
 	// attachment is missing, such as between a replacement's delete and
 	// create.
 	Grace time.Duration
+	// NodeEgressMode is the egress mode of galactic-cni on this node. In hashed
+	// mode the node places no dedicated egress workload on the shard, so the
+	// shard holds no rule and says so on the rules of its node's workloads.
+	// Empty means ordered.
+	NodeEgressMode config.EgressMode
 	// Now is the clock; nil reads the system clock.
 	Now func() time.Time
 }
@@ -247,9 +253,12 @@ type outcome struct {
 	// gateOff is set when every shard that selects the rule has the gate off;
 	// see allSelectingGated.
 	gateOff bool
-	// noLocal is set when the workload is resolved to a node and no shard the
-	// rule selects runs there; see noLocalShard.
-	noLocal bool
+	// notApplicable is the reason the rule cannot apply to its workload on any
+	// shard, or empty: ReasonNoLocalShard when the workload is resolved to a
+	// node and no shard the rule selects runs there (see noLocalShard), and
+	// ReasonHashedEgressMode when this shard is on that node and the node runs
+	// hashed egress mode.
+	notApplicable string
 }
 
 func (c *Controller) alloc() (uint32, error) {
@@ -547,6 +556,26 @@ func selectingShards(r *bgpv1alpha1.EgressExitRule, own Shard, shards []bgpv1alp
 	return names
 }
 
+// notApplicableReason is why the rule cannot apply to its workload on this
+// shard's node, or empty. A hashed-mode node, which holds no rule, says so on
+// the rule of a workload on that node. A workload on a node with no shard the
+// rule selects has nowhere to apply.
+func (c *Controller) notApplicableReason(
+	r *bgpv1alpha1.EgressExitRule, own Shard, shards []bgpv1alpha1.EgressShard, out outcome,
+) string {
+	if out.node == "" {
+		return ""
+	}
+	if c.opt.NodeEgressMode == config.EgressModeHashed && out.node == own.Node && selects(r, own) &&
+		!own.DedicatedDisabled {
+		return ReasonHashedEgressMode
+	}
+	if noLocalShard(r, own, shards, out.node) {
+		return ReasonNoLocalShard
+	}
+	return ""
+}
+
 // noLocalShard reports whether the rule's workload is on node and no shard the
 // rule's selector matches runs there, so the rule has nowhere to apply.
 func noLocalShard(r *bgpv1alpha1.EgressExitRule, own Shard, shards []bgpv1alpha1.EgressShard, node string) bool {
@@ -716,7 +745,7 @@ func (c *Controller) syncPass(ctx context.Context) (Result, error) {
 		out := outcomes[keyOf(r)]
 		selected := selectingShards(r, shard, shardList.Items, out.node)
 		out.gateOff = allSelectingGated(r, shard, shardList.Items, out.node)
-		out.noLocal = noLocalShard(r, shard, shardList.Items, out.node)
+		out.notApplicable = c.notApplicableReason(r, shard, shardList.Items, out)
 		if err := c.writeStatus(ctx, r, shard, liveShards, selected, out); err != nil {
 			errs = append(errs, err)
 			res.Retry = true
@@ -797,6 +826,20 @@ func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule,
 			return outcome{reason: ReasonDedicatedEgressOff}, nil, false
 		}
 		return outcome{reason: ReasonNotSelected}, nil, false
+	}
+
+	if c.opt.NodeEgressMode == config.EgressModeHashed {
+		// A node in hashed mode places no ruled workload on its shard, so the
+		// shard holds no rule. It still resolves the workload, to say why on the
+		// rule of a workload that is on this node.
+		if err := c.drop(key, st); err != nil {
+			return outcome{reason: ReasonWriteFailed, message: err.Error()}, nil, true
+		}
+		out := outcome{reason: ReasonHashedEgressMode}
+		if rs, err := resolve(ctx, c.opt.Client, r, shard.Namespace, peers); err == nil && rs.resolved {
+			out.node = rs.peer.node
+		}
+		return out, nil, false
 	}
 
 	rs, err := resolve(ctx, c.opt.Client, r, shard.Namespace, peers)

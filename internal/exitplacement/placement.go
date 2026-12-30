@@ -304,11 +304,14 @@ func (p *Placer) place(
 	return result
 }
 
-// choose returns the first local shard that holds the rule and that the
-// workload's VRF, tableID, has a ready path into. When none is usable it
+// choose returns the first local shard, in name order, that holds the rule and
+// that the workload's VRF, tableID, has a ready path into. Name order makes the
+// pick the same on every pass whatever order the caller lists the shards in,
+// which matters when two shards run on one node. When none is usable it
 // returns no active shard and, as blocked, the first local shard that holds the
 // rule or else the first local shard, or empty when there is none.
 func (p *Placer) choose(tableID uint32, shards []Shard, holders map[string]struct{}) (active, blocked string) {
+	shards = slices.SortedFunc(slices.Values(shards), func(a, b Shard) int { return cmp.Compare(a.Name, b.Name) })
 	for _, s := range shards {
 		if !s.Local {
 			continue

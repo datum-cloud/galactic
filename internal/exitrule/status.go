@@ -102,14 +102,15 @@ func (c *Controller) writeStatus(ctx context.Context, r *bgpv1alpha1.EgressExitR
 		}
 		status["observedGeneration"] = cur.Generation
 		status["conditions"] = []metav1.Condition{*meta.FindStatusCondition(next.Conditions, cd.Type)}
-	} else if out.noLocal {
-		// The workload is on a node that runs no shard the rule selects, so no
-		// shard writes the rule's status. Every shard that resolved the
+	} else if out.notApplicable != "" {
+		// The workload is on a node where no shard holds the rule: none the rule
+		// selects runs there, or the node runs hashed egress mode. No shard
+		// writes the rule's status then, so every shard that resolved the
 		// workload says so, or the rule would read as never evaluated.
 		next := cur.Status.DeepCopy()
 		var conds []metav1.Condition
 		changed := false
-		for _, cd := range noLocalConditions() {
+		for _, cd := range notApplicableConditions(out.notApplicable) {
 			cd.ObservedGeneration = cur.Generation
 			changed = meta.SetStatusCondition(&next.Conditions, cd) || changed
 			conds = append(conds, *meta.FindStatusCondition(next.Conditions, cd.Type))
@@ -119,7 +120,7 @@ func (c *Controller) writeStatus(ctx context.Context, r *bgpv1alpha1.EgressExitR
 		}
 		status["observedGeneration"] = cur.Generation
 		status["conditions"] = conds
-	} else if ownIndex < 0 && !hasNoLocalCondition(&cur) {
+	} else if ownIndex < 0 && !hasNotApplicableCondition(&cur) {
 		return nil
 	} else {
 		// Releasing every other field leaves the server an empty status when this
@@ -150,22 +151,27 @@ func (c *Controller) writeStatus(ctx context.Context, r *bgpv1alpha1.EgressExitR
 	return nil
 }
 
-// noLocalConditions are the Applied and PlacementPinned conditions of a rule
-// whose workload is on a node with no shard the rule selects.
-func noLocalConditions() []metav1.Condition {
-	const msg = "no NAT shard that the rule's shardSelector matches runs on the workload's node, " +
+// notApplicableConditions are the Applied and PlacementPinned conditions of a
+// rule whose workload is on a node where no shard holds it, with reason the
+// outcome's notApplicable.
+func notApplicableConditions(reason string) []metav1.Condition {
+	msg := "no NAT shard that the rule's shardSelector matches runs on the workload's node, " +
 		"so dedicated egress does not apply to it"
+	if reason == ReasonHashedEgressMode {
+		msg = "the workload's node runs hashed egress mode, so dedicated egress does not apply to it"
+	}
 	return []metav1.Condition{
-		cond(bgpv1alpha1.EgressExitRuleConditionApplied, metav1.ConditionFalse, ReasonNoLocalShard, msg),
-		cond(bgpv1alpha1.EgressExitRuleConditionPlacementPinned, metav1.ConditionFalse, ReasonNoLocalShard, msg),
+		cond(bgpv1alpha1.EgressExitRuleConditionApplied, metav1.ConditionFalse, reason, msg),
+		cond(bgpv1alpha1.EgressExitRuleConditionPlacementPinned, metav1.ConditionFalse, reason, msg),
 	}
 }
 
-// hasNoLocalCondition reports whether the rule carries the no-local-shard
-// conditions, so a shard that wrote them releases them once they stop holding.
-func hasNoLocalCondition(r *bgpv1alpha1.EgressExitRule) bool {
+// hasNotApplicableCondition reports whether the rule carries the conditions of
+// notApplicableConditions, so a shard that wrote them releases them once they
+// stop holding.
+func hasNotApplicableCondition(r *bgpv1alpha1.EgressExitRule) bool {
 	cd := meta.FindStatusCondition(r.Status.Conditions, bgpv1alpha1.EgressExitRuleConditionPlacementPinned)
-	return cd != nil && cd.Reason == ReasonNoLocalShard
+	return cd != nil && (cd.Reason == ReasonNoLocalShard || cd.Reason == ReasonHashedEgressMode)
 }
 
 // nextStatus returns the status of cur with this selecting shard's entry,

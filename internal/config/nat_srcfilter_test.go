@@ -106,3 +106,33 @@ func TestNATConfigExitSettings(t *testing.T) {
 		})
 	}
 }
+
+func TestNATConfigNodeEgressMode(t *testing.T) {
+	tests := []struct {
+		name      string
+		raw       string
+		want      EgressMode
+		wantError bool
+	}{
+		{"Default", "", EgressModeOrdered, false},
+		{"Hashed", "hashed", EgressModeHashed, false},
+		{"Normalised", " Hashed ", EgressModeHashed, false},
+		{"Unknown", "ring", "ring", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(EnvNATNodeName, testNATNodeName)
+			t.Setenv(EnvNATUplinkInterfaces, testNATIface)
+			if tt.raw != "" {
+				t.Setenv(EnvNATNodeEgressMode, tt.raw)
+			}
+			cfg := NewNATConfig()
+			if cfg.NodeEgressMode != tt.want {
+				t.Errorf("NodeEgressMode = %q, want %q", cfg.NodeEgressMode, tt.want)
+			}
+			if err := cfg.Validate(); (err != nil) != tt.wantError {
+				t.Errorf("Validate() error = %v, wantError = %v", err, tt.wantError)
+			}
+		})
+	}
+}

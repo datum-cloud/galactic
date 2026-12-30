@@ -271,3 +271,22 @@ func TestDrainLimitValidation(t *testing.T) {
 		t.Errorf("ValidateDrainLimit refused the maximum: %v", err)
 	}
 }
+
+// Two shards on one node are placed the same whatever order the caller lists
+// them in, so a workload does not move between passes.
+func TestTwoLocalShardsArePickedInNameOrderWhateverTheListOrder(t *testing.T) {
+	r := rule("ns", "nic")
+	atts := map[Workload]Attachment{r.Workload: attach("vpc-a", 7, "fd00::/96")}
+	for _, order := range [][]string{{"s1", "s2"}, {"s2", "s1"}} {
+		p := newPlacer(&fakeClock{})
+		if pl := only(t, p.Plan([]Rule{r}, local(order...), atts)); pl.Active != "s1" {
+			t.Fatalf("listed %v: active = %q, want s1", order, pl.Active)
+		}
+	}
+	// The pick is the first in name order that is usable, not the first listed.
+	p := newPlacer(&fakeClock{})
+	p.LocalReady = func(_ uint32, shard string) bool { return shard == "s2" }
+	if pl := only(t, p.Plan([]Rule{r}, local("s2", "s1"), atts)); pl.Active != "s2" {
+		t.Fatalf("only s2 ready: active = %q, want s2", pl.Active)
+	}
+}
