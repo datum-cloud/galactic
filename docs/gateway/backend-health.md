@@ -254,10 +254,10 @@ connections shows one reset per probe, so one every `intervalSeconds`.
 `galactic-router` exports two counters on its metrics endpoint. They carry no
 backend, service or node label.
 
-| Metric                                    | Labels         | Counts                                                                                         |
-| ----------------------------------------- | -------------- | ---------------------------------------------------------------------------------------------- |
-| `galactic_healthprobe_probes_total`       | `result`       | Finished probes: `success`, `failure` (the backend did not answer) or `unavailable` (could not run) |
-| `galactic_healthprobe_transitions_total`  | `from`, `to`   | Decisions that changed state, by the state they left and entered                               |
+| Metric                                   | Labels       | Counts                                                                      |
+| ---------------------------------------- | ------------ | --------------------------------------------------------------------------- |
+| `galactic_healthprobe_probes_total`      | `outcome`    | Finished probes: `success`, `failure` (no answer) or `unavailable` (no run) |
+| `galactic_healthprobe_transitions_total` | `from`, `to` | Decisions that changed state, by the state left and the state entered       |
 
 A rise in `unavailable` points at the node rather than the backends.
 

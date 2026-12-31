@@ -8,7 +8,15 @@ import (
 	"errors"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"go.miloapis.com/instrumentation/labels"
 	"go.miloapis.com/instrumentation/metrics"
+)
+
+// Labels of transitionsTotal: the state a decision left and the state it
+// entered.
+const (
+	labelFrom = "from"
+	labelTo   = "to"
 )
 
 // Probe results a probe counter records.
@@ -23,14 +31,14 @@ const (
 var (
 	probesTotal = metrics.NewCounterVec(prometheus.CounterOpts{
 		Name: "galactic_healthprobe_probes_total",
-		Help: "Backend health probes finished, by result: success, failure (the backend did not answer), or " +
+		Help: "Backend health probes finished, by outcome: success, failure (the backend did not answer), or " +
 			"unavailable (the probe could not run on this node).",
-	}, []string{"result"})
+	}, []string{labels.Outcome})
 
 	transitionsTotal = metrics.NewCounterVec(prometheus.CounterOpts{
 		Name: "galactic_healthprobe_transitions_total",
 		Help: "Backend health decisions that changed state, by the state they left and the state they entered.",
-	}, []string{"from", "to"})
+	}, []string{labelFrom, labelTo})
 )
 
 // resultLabel names a probe's result for probesTotal.
