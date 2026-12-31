@@ -98,7 +98,7 @@ func TestCNIStatusPolicy(t *testing.T) {
 	shard.Status.ShardSID = "2001:db8:ff01::1"
 	shard.Status.ShardAddressIPv6 = "2001:db8:ffff::1"
 	meta.SetStatusCondition(&shard.Status.Conditions, metav1.Condition{
-		Type: bgpv1alpha1.ConditionTypeReady, Status: metav1.ConditionTrue, Reason: "Test",
+		Type: bgpv1alpha1.ConditionTypeReady, Status: metav1.ConditionTrue, Reason: "Ready",
 	})
 	if err := admin.Status().Update(ctx, shard); err != nil {
 		t.Fatal(err)
@@ -154,7 +154,8 @@ func TestCNIStatusPolicy(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 
-	if err := write(cniAs(cniNode), cond(metav1.ConditionFalse, bgpv1alpha1.NodeClassesServedReasonClassNotServed)); err != nil {
+	gap := cond(metav1.ConditionFalse, bgpv1alpha1.NodeClassesServedReasonClassNotServed)
+	if err := write(cniAs(cniNode), gap); err != nil {
 		t.Fatalf("galactic-cni on the shard's own node was refused: %v", err)
 	}
 	got := &bgpv1alpha1.EgressShard{}
@@ -165,7 +166,8 @@ func TestCNIStatusPolicy(t *testing.T) {
 	if cd == nil || cd.Status != metav1.ConditionFalse {
 		t.Fatalf("NodeClassesServed = %+v, want False", cd)
 	}
-	if err := write(cniAs(cniNode), cond(metav1.ConditionUnknown, bgpv1alpha1.NodeClassesServedReasonNotApplicable)); err != nil {
+	withdrawn := cond(metav1.ConditionUnknown, bgpv1alpha1.NodeClassesServedReasonNotApplicable)
+	if err := write(cniAs(cniNode), withdrawn); err != nil {
 		t.Fatalf("withdrawing the condition was refused: %v", err)
 	}
 
