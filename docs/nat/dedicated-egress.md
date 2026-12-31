@@ -767,9 +767,9 @@ attachment owns. Its mode is `GALACTIC_CNI_TENANT_SOURCE_CHECK`: `off`,
 4. **Roll out `galactic-cni` before the shard.** The shard gives an unmarked
    neighbour no grace (see item 5), so every node that can hold a dedicated
    address must run the `galactic-cni` that marks neighbours before the shard
-   that refuses unmarked ones. `galactic-bgp` writes a new attachment's row with the enforce
-   flag, attaches its egress program, and only then publishes its advertisement
-   already marked `enforced`. A scale-up next to a working rule therefore needs
+   that refuses unmarked ones. `galactic-bgp` writes a new attachment's row
+   with the enforce flag, attaches its egress program, and only then publishes
+   its advertisement already marked `enforced`. A scale-up next to a working rule therefore needs
    no wait, and its sessions stay open. When the VPC has no enforced
    attachment yet on the node, the advertisement is published unmarked and the
    rule is refused until `galactic-cni run` has enforced it.

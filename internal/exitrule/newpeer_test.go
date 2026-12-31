@@ -62,15 +62,18 @@ func TestUnmarkedNeighbourMakesTheShardStopAdvertisingTheRuleAtOnce(t *testing.T
 	wantCall(t, e.sink.last(t), nil)
 }
 
-// A shard with the gate off releases the rule and withdraws it. An unmarked
-// neighbour that appears meanwhile re-applies nothing, re-advertises nothing
-// and arms no wake-up.
+// A rule an unmarked neighbour refused stays released when the gate goes off:
+// nothing is re-applied or re-advertised, and no wake-up is armed.
 func TestUnmarkedNeighbourDoesNotReapplyARuleTheGateReleased(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
 	wantCall(t, e.settle(), allPrefixes)
 
-	e.setGate(true)
 	e.create(siblingAdvertisement(""))
+	e.sync()
+	e.sync()
+	e.assertApplied(false)
+
+	e.setGate(true)
 	e.sync()
 	if got := e.table.live(); len(got) != 0 {
 		t.Fatalf("entries after the gate went off = %v", got)

@@ -271,9 +271,11 @@ type peerRef struct {
 // A peer whose advertisement carries no source-check mark is refused at once,
 // like a peer with any other mark that is not enforced, an explicit "not
 // eligible" included. galactic-bgp writes the mark with the advertisement, so
-// an unmarked peer comes only from a galactic-bgp that could not write the
-// source-check row. There is no grace for it: the rule stays applied only for
-// a neighbour that is marked enforced.
+// an unmarked peer comes from a galactic-bgp that could not write the
+// source-check row, from one that predates this ordering, or from the first
+// attachment of a VPC on the node, which galactic-cni run marks. There is no
+// grace for it: the rule stays applied only for a neighbour that is marked
+// enforced.
 func uncheckedPeers(ctx context.Context, pc *peerChecker, ref peerRef) (peerVerdict, error) {
 	var v peerVerdict
 	list, err := pc.list(ctx, ref.router, ref.vrf)
