@@ -17,7 +17,11 @@ import (
 	"testing"
 )
 
-const flagIndex = "-index"
+const (
+	flagIndex  = "-index"
+	flagShards = "-shards"
+	allPkgs    = "./..."
+)
 
 func pkgList(n int) []string {
 	p := make([]string, 0, n)
@@ -197,7 +201,7 @@ func TestPlanCommandPrintsOneShard(t *testing.T) {
 	all := make([]string, 0, 4)
 	for i := range 2 {
 		var out, errb bytes.Buffer
-		if code := run([]string{cmdPlan, "-shards", "2", flagIndex, fmt.Sprint(i), "./..."}, &out, &errb, list); code != 0 {
+		if code := run([]string{cmdPlan, flagShards, "2", flagIndex, fmt.Sprint(i), allPkgs}, &out, &errb, list); code != 0 {
 			t.Fatalf("shard %d: exit %d: %s", i, code, errb.String())
 		}
 		all = append(all, strings.Fields(out.String())...)
@@ -212,9 +216,9 @@ func TestPlanCommandRejectsBadFlags(t *testing.T) {
 	list := func([]string) ([]string, error) { return nil, nil }
 	for _, args := range [][]string{
 		{}, {cmdPlan},
-		{cmdPlan, "-shards", "2", flagIndex, "2", "./..."},
-		{cmdPlan, "-shards", "0", flagIndex, "0", "./..."},
-		{cmdPlan, "-shards", "2", flagIndex, "0"}, {cmdMerge}, {"nope"},
+		{cmdPlan, flagShards, "2", flagIndex, "2", allPkgs},
+		{cmdPlan, flagShards, "0", flagIndex, "0", allPkgs},
+		{cmdPlan, flagShards, "2", flagIndex, "0"}, {cmdMerge}, {"nope"},
 	} {
 		var out, errb bytes.Buffer
 		if code := run(args, &out, &errb, list); code == 0 {
