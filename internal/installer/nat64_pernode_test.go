@@ -170,6 +170,35 @@ func TestPlacementRecordsTheNodeClassGapOnItsShard(t *testing.T) {
 		}
 	})
 
+	// A gap recorded while placement applied is withdrawn once the node no
+	// longer places anything, so a rule does not keep reading PlacementGap.
+	t.Run("recorded gap is withdrawn where placement does not apply", func(t *testing.T) {
+		shards := siteBShards()
+		meta.SetStatusCondition(&shards[0].Status.Conditions, metav1.Condition{
+			Type: bgpv1alpha1.ConditionTypeNodeClassesServed, Status: metav1.ConditionFalse,
+			Reason: bgpv1alpha1.NodeClassesServedReasonClassNotServed, Message: "gap",
+		})
+		h := newExitHarnessFor(t, exitSnap(shards), config.EgressModeHashed, nat64Classes(siteANAT64)...)
+		w := &writingExitInputs{fakeExitInputs: fakeExitInputs{snap: exitSnap(shards)}}
+		h.p.inputs = w
+		sweepOnce(t, h)
+		if len(w.written) != 1 || w.written[0].Status != metav1.ConditionUnknown ||
+			w.written[0].Reason != bgpv1alpha1.NodeClassesServedReasonNotApplicable {
+			t.Fatalf("written = %+v, want one Unknown NotApplicable", w.written)
+		}
+	})
+
+	t.Run("nothing to withdraw where no gap was recorded", func(t *testing.T) {
+		shards := siteBShards()
+		h := newExitHarnessFor(t, exitSnap(shards), config.EgressModeHashed, nat64Classes(siteANAT64)...)
+		w := &writingExitInputs{fakeExitInputs: fakeExitInputs{snap: exitSnap(shards)}}
+		h.p.inputs = w
+		sweepOnce(t, h)
+		if len(w.written) != 0 {
+			t.Fatalf("wrote %v, want nothing", w.written)
+		}
+	})
+
 	t.Run("shard without a published identity is not reported", func(t *testing.T) {
 		shards := siteBShards()
 		shards[0].Status.ShardSID = ""

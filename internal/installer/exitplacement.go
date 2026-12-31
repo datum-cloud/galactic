@@ -254,9 +254,7 @@ func (p *exitPlacement) sweep(ctx context.Context) (time.Time, error) {
 	)
 	p.localRows, p.localSIDs = nil, map[string]netip.Addr{}
 	p.placer.NotApplicable = p.notApplicable(snap.Shards)
-	if p.placer.NotApplicable == "" {
-		p.reportClassGap(ctx, snap.Shards)
-	}
+	p.reportClassGap(ctx, snap.Shards, p.placer.NotApplicable == "")
 	if len(rules) > 0 && p.placer.NotApplicable == "" {
 		if rows, ok := p.readLocalShards(); ok {
 			p.localRows = rows
@@ -292,8 +290,11 @@ func (p *exitPlacement) sweep(ctx context.Context) (time.Time, error) {
 // the shard (see servesEveryClass), and the shard's rule controller reads the
 // condition to say so on each rule's status. It writes only when the condition
 // changes, and only once the shard has published its identity, so a shard that
-// has not filled its status yet is not reported as a gap.
-func (p *exitPlacement) reportClassGap(ctx context.Context, list []bgpv1alpha1.EgressShard) {
+// has not filled its status yet is not reported as a gap. Where placement does
+// not apply (applies is false), a gap recorded earlier is withdrawn: the
+// condition becomes Unknown with reason NotApplicable, so a rule does not keep
+// reading PlacementGap for a node that places nothing.
+func (p *exitPlacement) reportClassGap(ctx context.Context, list []bgpv1alpha1.EgressShard, applies bool) {
 	w, ok := p.inputs.(shardConditionWriter)
 	if !ok {
 		return
@@ -311,7 +312,16 @@ func (p *exitPlacement) reportClassGap(ctx context.Context, list []bgpv1alpha1.E
 			Reason:  bgpv1alpha1.NodeClassesServedReasonServed,
 			Message: "the shard translates every class its node routes",
 		}
-		if missing := unservedClasses(s.Status, p.classes); len(missing) > 0 {
+		if !applies {
+			// Only a recorded gap is withdrawn. A node that never reported one
+			// has nothing to clear.
+			if have := meta.FindStatusCondition(s.Status.Conditions, want.Type); have == nil ||
+				have.Status != metav1.ConditionFalse {
+				continue
+			}
+			want.Status, want.Reason = metav1.ConditionUnknown, bgpv1alpha1.NodeClassesServedReasonNotApplicable
+			want.Message = "dedicated egress placement does not apply on this node"
+		} else if missing := unservedClasses(s.Status, p.classes); len(missing) > 0 {
 			want.Status, want.Reason = metav1.ConditionFalse, bgpv1alpha1.NodeClassesServedReasonClassNotServed
 			want.Message = fmt.Sprintf("the node routes %s, which the shard does not translate", strings.Join(missing, ", "))
 		}

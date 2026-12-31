@@ -162,6 +162,12 @@ const (
 	// NodeClassesServedReasonClassNotServed means the node routes a class the
 	// shard does not translate; the condition's message names it.
 	NodeClassesServedReasonClassNotServed string = "ClassNotServed"
+
+	// NodeClassesServedReasonNotApplicable means dedicated egress placement
+	// no longer applies on the node, for example because it runs hashed
+	// egress mode, so an earlier ClassNotServed no longer describes a
+	// placement. The condition is Unknown.
+	NodeClassesServedReasonNotApplicable string = "NotApplicable"
 )
 
 // Programmed sub-reasons — used as Programmed.Reason.

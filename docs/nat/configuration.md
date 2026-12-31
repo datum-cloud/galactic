@@ -748,6 +748,17 @@ When a node routes a class its own shard does not translate, `galactic-cni`
 sets the shard's `NodeClassesServed` condition False with reason
 `ClassNotServed`, naming the class, and every dedicated-egress rule with a
 workload on that node reads `PlacementPinned` False with reason `PlacementGap`.
+When dedicated egress stops applying on the node, for example because it runs
+hashed egress mode, `galactic-cni` withdraws the gap: the condition becomes
+Unknown with reason `NotApplicable`.
+
+All `galactic-cni` pods share one ServiceAccount, so RBAC alone would let any
+node patch any shard's status. The `galactic-cni-shard-status`
+ValidatingAdmissionPolicy in `config/galactic-cni/status-policy.yaml` holds a
+node to the shard that targets the Node its token is bound to, and to that
+shard's `NodeClassesServed` condition: any other status field or condition must
+be unchanged. It needs Kubernetes 1.32 or later, where bound tokens carry the
+node name, and refuses a token that does not.
 
 **Must be set on the init container specifically, not the long-running
 `credential-refresh` container** — env vars don't propagate across
