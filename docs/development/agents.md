@@ -44,7 +44,7 @@ copying them.
   as the eBPF objects, are not committed.
 - New Go files carry the repository's copyright and SPDX license header; copy it
   from an existing file such as `cmd/galactic-router/main.go`. Run
-  `task notice` when dependencies change.
+  `task notice` when dependencies change; CI fails when NOTICE is stale.
 - Update the canonical guide when behavior changes, following
   [documentation maintenance](documentation.md). Do not add a second copy of a
   table or procedure.
@@ -63,6 +63,8 @@ then push and read the GitHub checks:
 - Documentation: `task docs:check`, and `task docs:check-generated` when
   changing API comments.
 - Manifests and alert rules: `task test:manifests` and `task test:alerts`.
+- Dependency changes: `task test:notice` regenerates NOTICE and fails when it
+  differs from the committed file.
 
 Fix failures, including flaky tests, at the cause. Do not weaken or skip a test
 or check to get a green run, and do not rerun a failed check without a fix. The
