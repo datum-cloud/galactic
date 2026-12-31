@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -201,7 +202,8 @@ func TestPlanCommandPrintsOneShard(t *testing.T) {
 	all := make([]string, 0, 4)
 	for i := range 2 {
 		var out, errb bytes.Buffer
-		if code := run([]string{cmdPlan, flagShards, "2", flagIndex, fmt.Sprint(i), allPkgs}, &out, &errb, list); code != 0 {
+		args := []string{cmdPlan, flagShards, "2", flagIndex, strconv.Itoa(i), allPkgs}
+		if code := run(args, &out, &errb, list); code != 0 {
 			t.Fatalf("shard %d: exit %d: %s", i, code, errb.String())
 		}
 		all = append(all, strings.Fields(out.String())...)
