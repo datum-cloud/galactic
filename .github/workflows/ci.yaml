@@ -106,8 +106,9 @@ jobs:
         run: task test:unit-packages
 
       - name: Upload coverage profile
-        # Runs even when a test failed, so a failure does not also hide the
-        # coverage of the shards that passed.
+        # Runs even when a test failed, so the failed shard's profile stays
+        # downloadable. The merge job uploads to Codecov only when every
+        # shard passed.
         if: ${{ !cancelled() && hashFiles('coverage.out') != '' }}
         uses: actions/upload-artifact@v4
         with:
