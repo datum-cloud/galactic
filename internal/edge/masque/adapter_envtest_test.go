@@ -35,6 +35,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -88,6 +89,9 @@ type coreFixture struct {
 	// connector: Retire ends the current one and the next Authorize issues
 	// a successor, as the production authority does once core releases.
 	issued map[string]int
+	// onRouteStatus, when set, runs before each EdgeRoute status write of
+	// galactic-controller.
+	onRouteStatus func(*galacticv1alpha1.EdgeRoute)
 }
 
 func startCore(t *testing.T) *coreFixture {
@@ -219,7 +223,7 @@ func (f *coreFixture) startController() {
 	mgr, err := ctrl.NewManager(as, ctrl.Options{
 		Scheme: f.scheme, Metrics: metricsserver.Options{BindAddress: "0"},
 		Cache:      cache.Options{ByObject: edgeroute.LeaseCache()},
-		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
+		Controller: config.Controller{SkipNameValidation: ptr.To(true)}, NewClient: f.controllerClient,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -242,6 +246,25 @@ func (f *coreFixture) startController() {
 			t.Errorf("manager: %v", err)
 		}
 	})
+}
+
+// controllerClient is galactic-controller's client, with onRouteStatus before
+// its EdgeRoute status writes.
+func (f *coreFixture) controllerClient(cfg *rest.Config, opts client.Options) (client.Client, error) {
+	c, err := client.NewWithWatch(cfg, opts)
+	if err != nil {
+		return nil, err
+	}
+	return interceptor.NewClient(c, interceptor.Funcs{SubResourceUpdate: func(ctx context.Context, c client.Client,
+		sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+		f.mu.Lock()
+		on := f.onRouteStatus
+		f.mu.Unlock()
+		if rt, ok := obj.(*galacticv1alpha1.EdgeRoute); ok && on != nil {
+			on(rt)
+		}
+		return c.SubResource(sub).Update(ctx, obj, opts...)
+	}}), nil
 }
 
 // startNode runs the node stand-in on coreNode: it programs every

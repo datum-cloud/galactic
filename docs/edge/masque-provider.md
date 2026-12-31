@@ -137,10 +137,11 @@ When a connector's last request ends, the adapter retires its grant (`Authorizer
 ## Cleanup
 
 - When a connector's last request ends, the adapter releases that connector's route claim. Core deletes the route once its attachments are gone.
+- A workload session's `/112` is not used again soon, and its network may always have another session, which keeps the attachment. So the adapter also deletes that session's route itself. It releases the claim as the session ends, waits until the watch of its routes reports that the node has recorded the closed gate of the last holder core accepted (`closedEpoch`), keeps the object 5 seconds longer so that the node and core can drop what they hold for it, and deletes it. A claim that core never accepted has no gate to wait for. A failed or unanswered release or delete is tried again, and while a watch is down the adapter looks every 5 seconds. `galactic_masque_routes_finishing` counts the routes still on their way, and the log line `ended session's route deleted` keeps their last claim.
 - An attachment with no request for 30 seconds (`Config.Idle`) is deleted. A reconnect within that time, such as an HTTP/3 to HTTP/2 fallback, reuses it.
-- Every delete carries the attachment's UID as a precondition, so a late delete never removes a replacement under the same name.
+- Every attachment delete carries the attachment's UID as a precondition, and every route delete the route's UID and resource version, so a late delete never removes a replacement under the same name.
 - Core holds a deleted attachment with its finalizer until the node reports `Released`. A new request for the same service waits for that before requesting a new attachment.
-- A process that restarts in the same pod adopts the pod's attachments and reports them `Ready=False` until it serves them again on request. It deletes the unused ones once idle. It restores no forwarding permission from the previous process; each route is claimed again under the Lease it acquires.
+- A process that restarts in the same pod adopts the pod's attachments and reports them `Ready=False` until it serves them again on request. It deletes the unused ones once idle. It restores no forwarding permission from the previous process; each route is claimed again under the Lease it acquires. Once it holds that Lease, it releases and deletes the routes of the previous process's workload sessions that it found as it started.
 - When the pod is deleted without shutdown, core reaps its instance, Lease, attachments and routes ([contract](provider-contract.md)).
 
 `kubectl get edgeattachments,edgeroutes,leases -n <provider namespace>` shows what remains, and [troubleshooting](troubleshooting.md) explains each condition.

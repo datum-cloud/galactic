@@ -40,6 +40,7 @@ No label names a connector, principal, VPC, prefix, service, attachment or addre
 | `galactic_masque_route_claims_total`           | counter   | `outcome` | Connector /96 route claims: `accepted`, `refused`, `failed` or `revoked` |
 | `galactic_masque_device_drops_total`           | counter   | none      | Client packets dropped because the attachment's packet device was full   |
 | `galactic_masque_lease_held`                   | gauge     | none      | 1 while the provider instance holds a valid lease                        |
+| `galactic_masque_routes_finishing`             | gauge     | none      | Routes of ended workload sessions still being cleaned up                 |
 | `galactic_masque_lease_losses_total`           | counter   | none      | Times the instance lost its lease, which ends every request              |
 | `galactic_masque_retire_failures_total`        | counter   | none      | Grant retirements that failed                                            |
 
