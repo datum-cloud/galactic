@@ -36,7 +36,8 @@ spec:
     - name: othersBefore
       expression: oldObject.?status.conditions.orValue([]).filter(c, c.type != 'NodeClassesServed')
   validations:
-    - expression: variables.nodes == [object.spec.targetRef.name]
+    - expression: >-
+        object.spec.targetRef.kind == 'Node' && variables.nodes == [object.spec.targetRef.name]
       message: a galactic-cni pod may write only the status of the EgressShard that targets its own Node
     - expression: >-
         variables.others.size() == variables.othersBefore.size() &&

@@ -185,6 +185,9 @@ func TestCNIStatusPolicy(t *testing.T) {
 		{"an address", func() error {
 			return patch(cniAs(cniNode), `{"status":{"shardAddressIPv4":"192.0.2.9"}}`)
 		}},
+		{"a timestamp", func() error {
+			return patch(cniAs(cniNode), `{"status":{"activeSince":"2026-01-01T00:00:00Z"}}`)
+		}},
 		{"the NAT64 prefix", func() error {
 			return patch(cniAs(cniNode), `{"status":{"nat64Prefix":"2001:db8:9::/96"}}`)
 		}},
