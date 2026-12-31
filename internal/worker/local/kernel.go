@@ -928,9 +928,6 @@ func (k *Kernel) ensureReceivers(want, dry bool) error {
 			return err
 		}
 	}
-	if hold {
-		return nil
-	}
 	if err := k.pruneReplyRows(objs.Maps.Rx, rs, want, dry); err != nil {
 		return err
 	}
