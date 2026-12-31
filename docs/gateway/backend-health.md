@@ -143,7 +143,16 @@ So a recreated attachment that reuses an address, or a port change, starts from
 | `Unhealthy` | `LocalHandoffNotReady` | The gateway on the backend's node reports its Local handoff not ready | No           |
 
 A probe cannot run when the backend's host-side interface, or its link-local
-address, is missing on the node.
+address, is missing on the node, or when the dial fails with an error that
+describes the node: `EADDRNOTAVAIL` (the link-local address is still tentative
+during duplicate address detection), `ENETUNREACH`, `EHOSTUNREACH` or
+`ENODEV`. A refusal, a reset or a timeout is a backend failure. `FailClosed`
+differs: it loads only a current `Healthy` result, so a backend whose probes
+cannot run is left out until they can.
+
+Unhealthy goes back to `Unknown` (`ProbeUnavailable`) when probes cannot run
+for `unhealthyThreshold` consecutive intervals, as when the interface goes
+away. Fewer than that leave the decision as it is.
 
 Only an observed failure takes a backend out. `Unknown` keeps it in, so
 turning health checks on never shrinks a pool before the first probes finish,
@@ -204,6 +213,53 @@ the table and keeps advertising the VIP. An empty table drops every packet, and
 a withdrawn VIP leaves clients with no route at all. Neither helps when the
 cause is often the probe itself, such as a traffic policy that denies it. The
 rule's status says so (see below), so the condition is visible.
+
+## Partial failure and node faults
+
+**Partial failure.** There is no panic threshold. The all-unhealthy fallback
+above is the only floor: when most but not all backends of a family are
+`Unhealthy`, the table holds the rest and they take every flow. A cause shared
+by the backends, such as a traffic policy or a guest firewall that denies the
+probe, can therefore leave one survivor carrying the load. This is accepted:
+a threshold would keep backends in the table that the probe has seen fail. Watch
+`galactic_healthprobe_probes_total` and the rule's status for it. `FailClosed`
+applies the same way: it keeps the backends with a current `Healthy` result
+and loads no rule when there are none.
+
+**A guest that cannot be probed.** A guest firewall that drops the probe, or a
+guest with IPv6 link-local addresses disabled, fails every probe, so the
+backend goes `Unhealthy`. Allow the probe or enable link-local in the guest.
+A backend whose host-side interface is missing is different: the probe cannot
+run, and the decision goes to `Unknown`.
+
+**Node loss.** A gateway ages out only `FailClosed` decisions: it treats a
+`Healthy` result as expired once `lastProbeTime` is older than three times
+`intervalSeconds + timeoutSeconds`, so a lost node's backends leave the table
+within that time. `FailOpen` has no such clock. Its last decision stays until
+the backend's binding or attachment goes away, so the backend stays in the
+table until then, even if the last decision was `Healthy`.
+
+**A stale `NetworkGateway`.** A `NetworkGateway` that does not report
+`backendHealthFiltering`, because it was left behind by a gateway that was
+rolled back, removed or lost, turns filtering off for every service it serves
+(see [Mixed versions](#mixed-versions)). Nothing cleans it up. Delete the
+object to turn filtering back on.
+
+**Probe connections.** Each probe closes its connection with a reset
+(`SO_LINGER` of 0) so the node keeps no `TIME_WAIT` sockets. A backend that logs
+connections shows one reset per probe, so one every `intervalSeconds`.
+
+## Metrics
+
+`galactic-router` exports two counters on its metrics endpoint. They carry no
+backend, service or node label.
+
+| Metric                                    | Labels         | Counts                                                                                         |
+| ----------------------------------------- | -------------- | ---------------------------------------------------------------------------------------------- |
+| `galactic_healthprobe_probes_total`       | `result`       | Finished probes: `success`, `failure` (the backend did not answer) or `unavailable` (could not run) |
+| `galactic_healthprobe_transitions_total`  | `from`, `to`   | Decisions that changed state, by the state they left and entered                               |
+
+A rise in `unavailable` points at the node rather than the backends.
 
 ## Flow disruption
 

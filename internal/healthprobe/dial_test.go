@@ -8,7 +8,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
+	"os"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -25,6 +27,35 @@ func TestDialUnavailable(t *testing.T) {
 		if !errors.Is(err, ErrUnavailable) {
 			t.Errorf("Dial over %s: err = %v, want ErrUnavailable", iface, err)
 		}
+	}
+}
+
+// TestClassifyDialError: errors that describe the probing node are
+// ErrUnavailable and keep the original error; errors that describe the backend
+// stay probe failures.
+func TestClassifyDialError(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		err             error
+		wantUnavailable bool
+	}{
+		{"tentative source address", &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "bind", Err: syscall.EADDRNOTAVAIL}}, true},
+		{"no route to network", &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ENETUNREACH}}, true},
+		{"no route to host", &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.EHOSTUNREACH}}, true},
+		{"interface gone", &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ENODEV}}, true},
+		{"refused", &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}, false},
+		{"reset", &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNRESET}}, false},
+		{"timeout", context.DeadlineExceeded, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := classifyDialError(tc.err)
+			if errors.Is(got, ErrUnavailable) != tc.wantUnavailable {
+				t.Fatalf("classifyDialError(%v) = %v, unavailable want %v", tc.err, got, tc.wantUnavailable)
+			}
+			if !errors.Is(got, tc.err) {
+				t.Fatalf("classifyDialError(%v) = %v, lost the original error", tc.err, got)
+			}
+		})
 	}
 }
 

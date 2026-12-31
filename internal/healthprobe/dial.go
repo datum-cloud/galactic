@@ -16,8 +16,9 @@ import (
 )
 
 // ErrUnavailable is wrapped by Dial when the probe cannot be sent at all: the
-// host-side interface is missing, or has no link-local address. It says
-// nothing about the backend.
+// host-side interface is missing, has no link-local address, or the node
+// cannot send from it yet or cannot route to the backend. It says nothing
+// about the backend.
 var ErrUnavailable = errors.New("probe cannot run")
 
 // Dial opens a TCP connection to addr:port over the host-side interface iface,
@@ -25,7 +26,8 @@ var ErrUnavailable = errors.New("probe cannot run")
 // completes, sending no data. It returns nil when the handshake completes
 // within timeout, retrying connection refusals at most twice 250 ms apart.
 // It returns an error wrapping ErrUnavailable when iface or its
-// link-local address is missing, and the dial error otherwise.
+// link-local address is missing, or when the dial fails with a node-local
+// error (see classifyDialError), and the dial error otherwise.
 //
 // The link-local source keeps the backend's reply out of the VIP rewrite the
 // backend's node applies to everything the backend sends from its bound port:
@@ -46,14 +48,30 @@ func Dial(ctx context.Context, iface string, addr netip.Addr, port uint16, timeo
 	return retryRefused(ctx, func() error {
 		conn, err := dialer.DialContext(ctx, "tcp6", net.JoinHostPort(addr.String(), strconv.Itoa(int(port))))
 		if err != nil {
-			return err
+			return classifyDialError(err)
 		}
-		// Reset so probes leave no TIME_WAIT sockets on the node.
+		// Reset so probes leave no TIME_WAIT sockets on the node. The reset
+		// shows in the backend as a connection reset on every probe.
 		if tcp, ok := conn.(*net.TCPConn); ok {
 			_ = tcp.SetLinger(0)
 		}
 		return conn.Close()
 	})
+}
+
+// classifyDialError wraps err in ErrUnavailable when it describes the probing
+// node rather than the backend: EADDRNOTAVAIL (the link-local source is still
+// tentative during duplicate address detection), ENETUNREACH and EHOSTUNREACH
+// (no route yet) and ENODEV (the interface went away mid-dial). Counting these
+// as backend failures would remove healthy backends on a node fault. Refusals,
+// resets and timeouts stay probe failures.
+func classifyDialError(err error) error {
+	for _, errno := range []syscall.Errno{syscall.EADDRNOTAVAIL, syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.ENODEV} {
+		if errors.Is(err, errno) {
+			return fmt.Errorf("%w: %w", ErrUnavailable, err)
+		}
+	}
+	return err
 }
 
 // retryRefused retries connection refusals at most twice, 250 ms apart, within

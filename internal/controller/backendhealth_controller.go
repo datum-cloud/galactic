@@ -55,8 +55,10 @@ type BackendProber interface {
 //
 // A probe loop starts from the binding's published decision when it describes
 // the same attachment and port, so a restarted galactic-router changes no
-// gateway's table. A different attachment holding the address, a different
-// port or different timing starts the backend over from Unknown. A rule with
+// gateway's table. A different attachment holding the address or a different
+// port starts the backend over from Unknown. Different timing replaces the
+// probe loop but keeps the published decision, because the seed is keyed on
+// the attachment UID and port alone. A rule with
 // no healthCheck gets no probes, and its bindings' status.health is cleared.
 type BackendHealthReconciler struct {
 	client.Client
