@@ -68,8 +68,24 @@ tasks:
   notice:
     desc: Regenerate NOTICE file
     deps: [go-licenses]
+    # go-licenses loads packages for the host platform, so pin it: the
+    # output then matches CI on any developer machine.
+    env:
+      GOOS: linux
+      GOARCH: amd64
     cmds:
       - '{{.GO_LICENSES}} report ./... --ignore go.datum.net/galactic --template scripts/licenses/notice.tmpl > NOTICE'
+  test:notice:
+    desc: Fail when the committed NOTICE differs from the regenerated one
+    # Regenerates NOTICE in place, so run it on a clean tree. CI runs it in
+    # its own job rather than through ci.
+    cmds:
+      - task: notice
+      - |-
+        if ! git diff --exit-code -- NOTICE; then
+          echo "NOTICE is out of date with go.mod. Run 'task notice' and commit the result." >&2
+          exit 1
+        fi
   ##
   ## Build
   ##
