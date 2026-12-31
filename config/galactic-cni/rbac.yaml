@@ -28,6 +28,14 @@ rules:
     resources:
       - egressshards
     verbs: ["get", "list", "watch"]
+  # egressshards/status (patch only): dedicated egress placement records on the
+  # node's own EgressShard, in its NodeClassesServed condition, whether the
+  # shard translates every class the node routes. The write is a server-side
+  # apply, which is a patch. See internal/installer/exitplacement.go.
+  - apiGroups: ["galactic.datumapis.com"]
+    resources:
+      - egressshards/status
+    verbs: ["patch"]
   # vpcattachments (read only): galactic-cni run's stale tap reclaim keeps
   # every tap whose (VPC, attachment) identity a VPCAttachment still carries
   # (list; see internal/installer/staletaps.go), and dedicated egress

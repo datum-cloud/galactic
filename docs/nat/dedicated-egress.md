@@ -335,6 +335,16 @@ open dedicated sessions reset.
 
 The end of the rebind grace cuts the same way.
 
+One reason does not cut. When the node routes a translation class the shard
+does not translate, for example a NAT64 prefix that differs from the prefix the
+shard translates, the shard still holds the rule's entries and `Applied` stays
+True, but the node cannot place the workload on the shard. The shard's entry
+carries reason `PlacementGap` and the rule's `PlacementPinned` reads False with
+that reason. `galactic-cni` reports the cause in the shard's `NodeClassesServed`
+condition, which names the class. Give the node a list that matches its shard
+with
+[`GALACTIC_CNI_NAT64_PREFIX_BY_NODE`](configuration.md#per-node-nat64-prefixes).
+
 When the workload is resolved and no `EgressShard` runs on its node, the rule's
 `Applied` and `PlacementPinned` conditions read False with reason `NoLocalShard`.
 No shard can serve the rule until a shard runs on that node.

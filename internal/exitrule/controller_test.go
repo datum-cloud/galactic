@@ -659,3 +659,27 @@ func TestPrefixCoveringANodeAddressIsRefusedAndEventedOnce(t *testing.T) {
 		t.Errorf("after the table accepts the rule: entry = %+v", ent)
 	}
 }
+
+// A shard whose node routes a class the shard does not translate holds the
+// rule's entries but cannot take the workload, so the rule must not read as
+// pinned.
+func TestShardWithAClassGapReportsPlacementNotPinned(t *testing.T) {
+	e := newEnv(t, baseObjs(eligTrue, newRule("r1", 0))...)
+	e.src.shard.ClassGap = "the node routes NAT64 prefix 2001:db8:a:4000::/96, which the shard does not translate"
+	e.sync()
+	ent, _ := e.shardEntry("r1")
+	if !ent.Applied || ent.Reason != ReasonPlacementGap || !strings.Contains(ent.Message, "2001:db8:a:4000::/96") {
+		t.Fatalf("entry = %+v, want applied with reason %s naming the prefix", ent, ReasonPlacementGap)
+	}
+	c := condOf(t, e.rule("r1"), bgpv1alpha1.EgressExitRuleConditionPlacementPinned)
+	if c.Status != metav1.ConditionFalse || c.Reason != ReasonPlacementGap {
+		t.Fatalf("PlacementPinned = %+v, want False with reason %s", c, ReasonPlacementGap)
+	}
+
+	// The same rule on a shard without the gap reads pinned.
+	e2 := newEnv(t, baseObjs(eligTrue, newRule("r1", 0))...)
+	e2.sync()
+	if c := condOf(t, e2.rule("r1"), bgpv1alpha1.EgressExitRuleConditionPlacementPinned); c.Status != metav1.ConditionTrue {
+		t.Fatalf("PlacementPinned without a gap = %+v, want True", c)
+	}
+}

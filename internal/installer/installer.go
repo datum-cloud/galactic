@@ -281,12 +281,21 @@ func resolveEgressShardSIDs(node string) (string, error) {
 	return sids, nil
 }
 
-// resolveNAT64Prefix reads the fabric-wide NAT64 prefix list from the
-// environment.
-// Empty means this fabric has no NAT64, and is written through verbatim for the
-// same reason the shard list is.
-func resolveNAT64Prefix() string {
-	return os.Getenv(config.EnvCNINAT64Prefix)
+// resolveNAT64Prefix reads node's NAT64 prefix list from the environment: its
+// GALACTIC_CNI_NAT64_PREFIX_BY_NODE entry when it has one, otherwise the
+// cell-wide GALACTIC_CNI_NAT64_PREFIX. Empty means this node has no NAT64, and
+// is written through verbatim for the same reason the shard list is. A
+// malformed per-node value is an error.
+func resolveNAT64Prefix(node string) (string, error) {
+	prefixes, own, err := config.ResolveNAT64Prefix(os.Getenv, node)
+	if err != nil {
+		return "", fmt.Errorf("per-node NAT64 prefix: %w", err)
+	}
+	if own {
+		slog.Info("Using this node's own NAT64 prefixes", "nat64Prefix", prefixes,
+			"shared", os.Getenv(config.EnvCNINAT64Prefix))
+	}
+	return prefixes, nil
 }
 
 // resolveEBPFInterfaces resolves the eBPF datapath's interface list, from the
@@ -423,7 +432,10 @@ func Bootstrap(ctx context.Context, nodeName string) error {
 	if err != nil {
 		return err
 	}
-	nat64Prefix := resolveNAT64Prefix()
+	nat64Prefix, err := resolveNAT64Prefix(nodeName)
+	if err != nil {
+		return err
+	}
 	if err := applyNodeInterfaces(nodeName); err != nil {
 		return err
 	}

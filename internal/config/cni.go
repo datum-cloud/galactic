@@ -168,6 +168,21 @@ const (
 	// route -- not an error.
 	EnvCNINAT64Prefix = "GALACTIC_CNI_NAT64_PREFIX"
 
+	// EnvCNINAT64PrefixByNode gives individual nodes their own
+	// EnvCNINAT64Prefix list: entries separated by semicolons or newlines, each
+	// "node=prefix[,prefix...]", the syntax of EnvCNIEgressShardSIDsByNode. A
+	// listed node's entry replaces the cell-wide list; other nodes keep it.
+	//
+	// The cell-wide list is one value for every node, so it cannot describe a
+	// cell whose sites translate different prefixes. A node routes one class per
+	// prefix in its list, and dedicated egress pins a workload only on a node
+	// whose own shard translates every one of them, so each node needs the
+	// prefix its own site's shard translates.
+	//
+	// Read only by galactic-cni init, which writes the node's resolved list into
+	// the conflist in place of the cell-wide one; see ResolveNAT64Prefix.
+	EnvCNINAT64PrefixByNode = "GALACTIC_CNI_NAT64_PREFIX_BY_NODE"
+
 	// EnvCNIEgressMode selects how a tenant VRF's egress reaches the
 	// cluster's egress shards. EgressModeOrdered, the default, sends each VRF
 	// to the first shard in EnvCNIEgressShardSIDs that resolves.
@@ -578,6 +593,70 @@ func ParseEgressShardSIDsByNode(raw string) (map[string]string, error) {
 
 // nat64PrefixLen is the only NAT64 prefix length the shard datapath supports.
 const nat64PrefixLen = 96
+
+// ResolveNAT64Prefix returns node's NAT64 prefix list: its entry in
+// EnvCNINAT64PrefixByNode when it has one, otherwise EnvCNINAT64Prefix
+// verbatim. It reads both through getenv.
+//
+// A malformed EnvCNINAT64PrefixByNode, or one set where node is empty, is an
+// error, so a typo stops galactic-cni init instead of quietly giving the node
+// the cell-wide list. own reports whether the list came from node's own entry.
+func ResolveNAT64Prefix(getenv func(string) string, node string) (prefixes string, own bool, err error) {
+	shared := getenv(EnvCNINAT64Prefix)
+	raw := getenv(EnvCNINAT64PrefixByNode)
+	if strings.TrimSpace(raw) == "" {
+		return shared, false, nil
+	}
+	byNode, err := ParseNAT64PrefixesByNode(raw)
+	if err != nil {
+		return "", false, err
+	}
+	if node == "" {
+		return "", false, fmt.Errorf("%s is set but the node name is unknown", EnvCNINAT64PrefixByNode)
+	}
+	list, ok := byNode[node]
+	if !ok {
+		return shared, false, nil
+	}
+	return list, true, nil
+}
+
+// ParseNAT64PrefixesByNode parses EnvCNINAT64PrefixByNode into each node's
+// comma-separated prefix list, in the order given and with host bits masked
+// off. Entries are separated by semicolons or newlines, and blank entries are
+// skipped, so a YAML block scalar with a trailing newline works. An entry
+// without "=", an empty node name, a node listed twice, an entry with no
+// prefixes or an entry that ParseNAT64Prefixes rejects is an error.
+func ParseNAT64PrefixesByNode(raw string) (map[string]string, error) {
+	out := make(map[string]string)
+	for entry := range strings.FieldsFuncSeq(raw, func(r rune) bool { return r == ';' || r == '\n' }) {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		node, list, ok := strings.Cut(entry, "=")
+		node = strings.TrimSpace(node)
+		if !ok || node == "" {
+			return nil, fmt.Errorf("%s entry %q is not node=prefix[,prefix...]", EnvCNINAT64PrefixByNode, entry)
+		}
+		if _, dup := out[node]; dup {
+			return nil, fmt.Errorf("%s lists node %q twice", EnvCNINAT64PrefixByNode, node)
+		}
+		prefixes, err := ParseNAT64Prefixes(list)
+		if err != nil {
+			return nil, fmt.Errorf("%s entry for node %q: %w", EnvCNINAT64PrefixByNode, node, err)
+		}
+		if len(prefixes) == 0 {
+			return nil, fmt.Errorf("%s entry for node %q names no prefixes", EnvCNINAT64PrefixByNode, node)
+		}
+		parts := make([]string, len(prefixes))
+		for i, p := range prefixes {
+			parts[i] = p.String()
+		}
+		out[node] = strings.Join(parts, ",")
+	}
+	return out, nil
+}
 
 // ParseNAT64Prefixes splits a comma-separated NAT64 prefix list, trimming
 // whitespace and skipping blank entries as ParseEgressShardSIDs does. Every

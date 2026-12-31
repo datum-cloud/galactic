@@ -375,22 +375,25 @@ func galacticVerbs(t *testing.T) map[string][]string {
 }
 
 // TestCNIRoleGrantsExactlyWhatPlacementNeeds asserts the whole verb set, across
-// every rule, for the resources dedicated egress placement reads. It reads
-// rules and attachments through informers and never writes either, nor the
-// rules' status.
+// every rule, for the resources dedicated egress placement uses. It reads
+// rules, attachments and shards through informers and writes none of them. Its
+// one write is a server-side apply of the NodeClassesServed condition on the
+// node's own shard status, which is a patch of egressshards/status and nothing
+// more; it never writes the rules' or attachments' status.
 func TestCNIRoleGrantsExactlyWhatPlacementNeeds(t *testing.T) {
 	verbs := galacticVerbs(t)
 	listWatch := []string{verbList, "watch"}
 	for res, want := range map[string][]string{
-		"egressexitrules": listWatch,
-		"vpcattachments":  listWatch,
-		"egressshards":    {"get", verbList, "watch"},
+		"egressexitrules":     listWatch,
+		"vpcattachments":      listWatch,
+		"egressshards":        {"get", verbList, "watch"},
+		"egressshards/status": {"patch"},
 	} {
 		if got := verbs[res]; !slices.Equal(got, want) {
 			t.Errorf("galactic-cni verbs on %s = %v, want exactly %v", res, got, want)
 		}
 	}
-	for _, res := range []string{"egressexitrules/status", "vpcattachments/status", "egressshards/status"} {
+	for _, res := range []string{"egressexitrules/status", "vpcattachments/status"} {
 		if got, ok := verbs[res]; ok {
 			t.Errorf("galactic-cni has a rule on %s: %v", res, got)
 		}
