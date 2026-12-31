@@ -688,11 +688,6 @@ func (k *Kernel) purgeFlows() error {
 	if err != nil {
 		return err
 	}
-	if k.holding() {
-		// A recreated lt_link holds only the scopes reconciled so far; the
-		// other scopes' flows are still live.
-		return nil
-	}
 	links, err := u32Keys(objs.Maps.Link)
 	if err != nil {
 		return err
@@ -896,9 +891,6 @@ func (k *Kernel) ensureReceivers(want, dry bool) error {
 	// local_rx already running stays, and nothing is detached or pruned. A
 	// receiver with no Local filter still gets one.
 	hold := k.holding()
-	if hold && !want {
-		return nil
-	}
 	rs, err := k.receiverDevices(h)
 	if err != nil {
 		return err
