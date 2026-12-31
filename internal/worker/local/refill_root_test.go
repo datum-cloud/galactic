@@ -306,8 +306,9 @@ func TestRefillKeepsTapReceiverRoot(t *testing.T) {
 // TestRefillKeepsLiveFlowsRoot starts a second Worker after an upgrade
 // replaced lt_link. Reconciling one VPC applies its change, which purges the
 // flows of interfaces with no lt_link row; the other VPC's row is not back
-// yet, so its live flow must stay. Once the Worker settles, a flow of an
-// interface with no row is purged and a VPC's flow stays with its row.
+// yet, so its live flow must stay. Once every VPC has reconciled and the Worker
+// settles, a flow of an interface with no row is purged and a VPC's flow stays
+// with its row.
 func TestRefillKeepsLiveFlowsRoot(t *testing.T) {
 	r := readyRig(t, "refillflow")
 	a, b := r.vpcs[0], r.vpcs[1]
@@ -343,6 +344,14 @@ func TestRefillKeepsLiveFlowsRoot(t *testing.T) {
 			"during the refill, want both kept", b.vpc, has(liveB), has(gone), a.vpc)
 	}
 
+	// The Worker settles only once every scope has reconciled, and the hold
+	// keeps both flows until then. The swap that follows purges only the flow
+	// of the interface that has no row.
+	r.reconcileWith(mod, b.vpc, r.claims(b))
+	if !has(liveB) || !has(gone) {
+		t.Fatalf("VPC %s's flow present %t, the other interface's %t after every VPC reconciled during the refill, "+
+			"want both kept", b.vpc, has(liveB), has(gone))
+	}
 	mod.Settled()
 	for _, v := range r.vpcs {
 		r.reconcileWith(mod, v.vpc, r.claims(v))
