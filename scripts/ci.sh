@@ -7,6 +7,22 @@ case "$COMMAND" in
   unittest)
     echo "--- Running Go unit tests"
     pkgs=(./api/... ./cmd/... ./internal/... ./pkg/... ./tests/edgeconformance/... ./tests/tailnetfeasibility/... ./tests/handoffs/...)
+    if [ -n "${SHARD_COUNT:-}" ]; then
+      # CI runs the packages as parallel shards (see hack/testshard): this
+      # job runs shard SHARD_INDEX of SHARD_COUNT and writes its own
+      # coverage.out, which a later job merges with the other shards'.
+      timings=()
+      if [ -f hack/testshard/timings.txt ]; then
+        timings=(-timings hack/testshard/timings.txt)
+      fi
+      mapfile -t pkgs < <(go run ./hack/testshard plan -shards "$SHARD_COUNT" -index "${SHARD_INDEX:?SHARD_INDEX is required with SHARD_COUNT}" ${timings[@]+"${timings[@]}"} "${pkgs[@]}")
+      if [ "${#pkgs[@]}" -eq 0 ]; then
+        echo "shard ${SHARD_INDEX} has no packages"
+        echo "mode: atomic" > coverage.out
+        if [ -n "${TEST_JSON:-}" ]; then : > "$TEST_JSON"; fi
+        exit 0
+      fi
+    fi
     if [ -n "${TEST_JSON:-}" ]; then
       # CI sets TEST_JSON so hack/slowtests can read every test's duration
       # from the saved file; pipefail makes a failing run fail despite the tee.
