@@ -74,7 +74,7 @@ func linkRow(t *testing.T, k *Kernel, ifindex int) bool {
 	return true
 }
 
-// replaceMaps leaves each of pinned pinned with a layout the current build
+// replaceMaps leaves each of the pinned maps with a layout the current build
 // cannot use, as an upgrade that changed it does: the next Load unlinks the
 // pin and creates the map empty.
 func (r *rig) replaceMaps(pinned ...*ebpf.Map) {
