@@ -79,6 +79,12 @@ type Module struct {
 	handoffs map[string]map[module.ClaimKey][]module.HandoffInterface
 	// neighborWait are the scopes with a failed neighbor.
 	neighborWait map[string]bool
+	// unloaded are the scopes planned while the Local programs failed to
+	// load, which wrote no rows. Local ends its hold only once none is left.
+	unloaded map[string]bool
+	// settleAsked is set once the Worker settled; the hold ends when it is
+	// set and unloaded is empty.
+	settleAsked bool
 }
 
 var (
@@ -100,7 +106,7 @@ func New(cfg Config) (*Module, error) {
 		errs: map[string]map[string]error{}, egressErrs: map[string]map[string]error{},
 		blocked:      map[string]map[module.ClaimKey]module.Blocked{},
 		handoffs:     map[string]map[module.ClaimKey][]module.HandoffInterface{},
-		neighborWait: map[string]bool{}}, nil
+		neighborWait: map[string]bool{}, unloaded: map[string]bool{}}, nil
 }
 
 // Name implements module.Module.
@@ -108,7 +114,30 @@ func (m *Module) Name() string { return Name }
 
 // Settled implements module.Settler: Local stops holding the programs it
 // found running, and the Worker's next reconcile of each scope swaps them.
-func (m *Module) Settled() { m.cfg.Kernel.Settle() }
+// A scope planned while the programs failed to load wrote no rows, so the hold
+// ends only once every such scope has been applied, or at the hold's timeout.
+func (m *Module) Settled() {
+	m.mu.Lock()
+	m.settleAsked = true
+	ready := len(m.unloaded) == 0
+	m.mu.Unlock()
+	if ready {
+		m.cfg.Kernel.Settle()
+	}
+}
+
+// applied records that vpc was planned clean, or applied, against the loaded
+// programs, and ends the hold when the Worker already settled and no other
+// scope is waiting.
+func (m *Module) applied(vpc string) {
+	m.mu.Lock()
+	delete(m.unloaded, vpc)
+	ready := m.settleAsked && len(m.unloaded) == 0
+	m.mu.Unlock()
+	if ready {
+		m.cfg.Kernel.Settle()
+	}
+}
 
 // Mode implements module.Module.
 func (m *Module) Mode() workerv1alpha1.Mode { return workerv1alpha1.Mode_MODE_LOCAL }
@@ -209,6 +238,15 @@ func (m *Module) plan(_ context.Context, scope module.Scope, desired []module.Cl
 	if err := m.cfg.Kernel.Loaded(); err != nil {
 		// Worker programs no destination whose capability is unavailable,
 		// and leaves whatever an earlier Worker wrote until it can read it.
+		// A scope with no claims has no rows to lose, and the Worker may
+		// drop it without planning it again, so it must not hold the settle.
+		m.mu.Lock()
+		if len(desired) > 0 {
+			m.unloaded[vpc] = true
+		} else {
+			delete(m.unloaded, vpc)
+		}
+		m.mu.Unlock()
 		return ch, nil
 	}
 	ep := &edgePlan{}
@@ -232,6 +270,9 @@ func (m *Module) plan(_ context.Context, scope module.Scope, desired []module.Cl
 		ch.detail, ch.planned = dirtyDetail(err)
 	case err != nil:
 		return nil, fmt.Errorf("local: plan %s: %w", vpc, err)
+	}
+	if !ch.dirty {
+		m.applied(vpc)
 	}
 	return ch, nil
 }
@@ -281,6 +322,7 @@ func (m *Module) Apply(_ context.Context, scope module.Scope, c module.Change) e
 	if err := m.cfg.Kernel.purgeFlows(); err != nil {
 		m.cfg.Log.Warn("removing the flows of released TAPs failed", "error", err)
 	}
+	m.applied(ch.vpc)
 	return nil
 }
 
