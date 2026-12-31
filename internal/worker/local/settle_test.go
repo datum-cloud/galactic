@@ -19,7 +19,7 @@ import (
 func TestSettleWaitsForScopesPlannedBeforeLoad(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	k := &Kernel{PinDir: t.TempDir(), LocalPinDir: t.TempDir(), now: func() time.Time { return now }}
-	m, err := New(Config{Kernel: k, Node: "node-a"})
+	m, err := New(Config{Kernel: k, Node: testNodeUnit})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestSettleWithNoSkippedScope(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	k := &Kernel{objs: &localprog.Objects{}, refill: true, holdUntil: now.Add(refillHoldMax),
 		now: func() time.Time { return now }}
-	m, err := New(Config{Kernel: k, Node: "node-a"})
+	m, err := New(Config{Kernel: k, Node: testNodeUnit})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func TestSettleWithNoSkippedScope(t *testing.T) {
 func TestSettleIgnoresScopeWithoutClaims(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	k := &Kernel{PinDir: t.TempDir(), LocalPinDir: t.TempDir(), now: func() time.Time { return now }}
-	m, err := New(Config{Kernel: k, Node: "node-a"})
+	m, err := New(Config{Kernel: k, Node: testNodeUnit})
 	if err != nil {
 		t.Fatal(err)
 	}
