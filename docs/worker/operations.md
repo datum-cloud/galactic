@@ -91,6 +91,35 @@ it does. Until the swap, a change to a scope's claims reaches the new map but
 not the running programs, and a new `local.tap` receiver device still gets its
 `local_rx`.
 
+What the upgrade does not keep:
+
+- **Open `local.tap` flows.** `lt_flow` is created again with the other maps,
+  and the hold does not refill it. Replies on a flow that was open at the
+  upgrade are lost until the client sends again, which writes the flow row
+  back. Worker does not restore flows.
+- **Local counters.** `lt_stats` is created again too, so
+  `galactic_worker_local_packets_total` restarts from zero at the upgrade. Use
+  `rate()` or `increase()` over the upgrade, not the raw value.
+- **The five-minute cap across restarts.** Each Worker restart during a refill
+  starts a new cap. When the cap ends the hold without a settle, Worker does
+  not requeue the scopes, so the swap waits for the next event or resync.
+
+### Roll back across a Local map layout change
+
+Rolling back to a build with a different `lt_*` layout hits the same pins the
+upgrade created. A build that recreates a changed pin unlinks it and refills
+it as above. A build that predates that behavior cannot replace the pin: its
+load fails with `DatapathMismatch`, the Worker log names the pinned map, and
+Local stays down until the pin is gone.
+
+To recover, stop Worker on the node, remove the mismatched `lt_*` pins from the
+Local pin directory (`/sys/fs/bpf/galactic-local`), and start Worker. It
+creates the maps again and refills them as each scope reconciles. The programs
+already on the node's interfaces keep forwarding from the maps they hold until
+Worker replaces them, and an older build with no hold swaps them in at the
+first scope that reconciles, so traffic of scopes not yet reconciled drops
+until they do.
+
 ### Roll out ingress sidecars separately
 
 The installer preserves the return path for a legacy `galactic-vrf` sidecar
