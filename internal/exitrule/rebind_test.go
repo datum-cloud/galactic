@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -82,6 +83,57 @@ func TestRebindGraceNeverCoversAnUnenforcedPeer(t *testing.T) {
 	}
 	if n := warnings(e.events(), ReasonSourceCheck); n != 1 {
 		t.Errorf("%d refusal events, want 1", n)
+	}
+}
+
+// A neighbour that is healthy but not marked yet, as one published while the
+// holder is being replaced is (no sibling was enforced to copy), does not drop
+// the entries the rebind grace holds. The grace stays bounded: when it ends the
+// entries go.
+func TestMissingHolderGraceSurvivesAnUnmarkedNeighbour(t *testing.T) {
+	e := appliedRule(t)
+	e.deleteHolder()
+	e.sync()
+	e.create(siblingAdvertisement(""))
+	e.sync()
+	ent, _ := e.shardEntry("r1")
+	if ent.Reason != ReasonRebindGrace || !ent.Applied || !e.table.live()[testPrefix] {
+		t.Fatalf("holder gone, unmarked neighbour arrived: entry = %+v live = %v", ent, e.table.live())
+	}
+
+	e.setEligible(advName(peerAttID), crdnames.AnnotationSourceCheckEnforcedValue)
+	e.sync()
+	if ent, _ := e.shardEntry("r1"); ent.Reason != ReasonRebindGrace || !e.table.live()[testPrefix] {
+		t.Fatalf("neighbour marked enforced: entry = %+v live = %v", ent, e.table.live())
+	}
+
+	e.setEligible(advName(peerAttID), "")
+	e.sync()
+	e.clock.Add(3 * time.Minute)
+	e.sync()
+	if len(e.table.live()) != 0 {
+		t.Errorf("entries live after the grace with the neighbour still unmarked: %v", e.table.live())
+	}
+	if ent, _ := e.shardEntry("r1"); ent.Applied || ent.Reason != ReasonUnresolved {
+		t.Errorf("entry after the grace = %+v", ent)
+	}
+}
+
+// A neighbour marked eligible but not enforced is not covered by the grace, even
+// when it was unmarked a pass before.
+func TestRebindGraceDropsAtOnceWhenAnUnmarkedNeighbourIsMarkedUnenforced(t *testing.T) {
+	e := appliedRule(t)
+	e.deleteHolder()
+	e.sync()
+	e.create(siblingAdvertisement(""))
+	e.sync()
+	if !e.table.live()[testPrefix] {
+		t.Fatalf("entries dropped for an unmarked neighbour: %v", e.table.live())
+	}
+	e.setEligible(advName(peerAttID), crdnames.AnnotationSourceCheckEligibleValue)
+	e.sync()
+	if len(e.table.live()) != 0 {
+		t.Errorf("entries live beside a neighbour marked not enforced: %v", e.table.live())
 	}
 }
 

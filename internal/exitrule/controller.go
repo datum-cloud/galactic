@@ -905,10 +905,11 @@ func (c *Controller) process(ctx context.Context, r *bgpv1alpha1.EgressExitRule,
 			}
 			return o, nil, false
 		}
-		// The grace covers a missing or recreated holder, never an unenforced
-		// neighbour: the held entries match the VPC's block on the node, which
-		// every attachment of the VPC there shares, so a peer that is not checked
-		// sends from it. The check runs on every pass of the grace.
+		// The grace covers a missing or recreated holder, and a neighbour that is
+		// not marked yet, never a neighbour marked but not enforced: the held
+		// entries match the VPC's block on the node, which every attachment of
+		// the VPC there shares, so a peer that is known not to be checked sends
+		// from it. The check runs on every pass of the grace.
 		if st.peer.router != "" {
 			verdict, err := uncheckedPeers(ctx, peers, st.peer)
 			if err != nil {
