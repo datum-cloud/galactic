@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/vishvananda/netlink"
 
 	"go.datum.net/galactic/internal/plumbing/ebpf/attach"
+	"go.datum.net/galactic/internal/plumbing/ebpf/localprog"
 	"go.datum.net/galactic/internal/plumbing/ebpf/xdpmode"
 	"go.datum.net/galactic/internal/plumbing/intf"
 	"go.datum.net/galactic/internal/worker/module"
@@ -72,6 +74,70 @@ func linkRow(t *testing.T, k *Kernel, ifindex int) bool {
 	return true
 }
 
+// replaceMaps leaves each of the pinned maps with a layout the current build
+// cannot use, as an upgrade that changed it does: the next Load unlinks the
+// pin and creates the map empty.
+func (r *rig) replaceMaps(pinned ...*ebpf.Map) {
+	r.t.Helper()
+	for _, m := range pinned {
+		info, err := m.Info()
+		if err != nil {
+			r.t.Fatal(err)
+		}
+		stale := filepath.Join(r.pin, "local", info.Name)
+		if err := os.Remove(stale); err != nil {
+			r.t.Fatal(err)
+		}
+		old, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Hash, KeySize: 4, ValueSize: 4, MaxEntries: 1})
+		if err != nil {
+			r.t.Fatalf("create the old layout: %v", err)
+		}
+		r.t.Cleanup(func() { _ = old.Close() })
+		if err := old.Pin(stale); err != nil {
+			r.t.Fatalf("pin the old layout: %v", err)
+		}
+	}
+}
+
+// restartedWorker returns a second Worker on the rig's node, as after a
+// restart: it finds the programs running and holds them while the maps refill.
+func (r *rig) restartedWorker() *Module {
+	r.t.Helper()
+	k := &Kernel{PinDir: r.kernel.PinDir, LocalPinDir: r.kernel.LocalPinDir, DispatchDir: r.kernel.DispatchDir,
+		Pods: r.pods, NodeLocator: r.kernel.NodeLocator}
+	r.t.Cleanup(func() { _ = k.Close() })
+	mod, err := New(Config{Kernel: k, Node: testNode})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	return mod
+}
+
+// receiverProgs returns the program ID of local_rx on each receiving device
+// of the rig's node namespace, and fails the test when one has none.
+func (r *rig) receiverProgs() map[string]ebpf.ProgramID {
+	r.t.Helper()
+	got := map[string]ebpf.ProgramID{}
+	r.in(r.node, func() error {
+		for _, hook := range r.hooks {
+			l, err := netlink.LinkByName(hook)
+			if err != nil {
+				return err
+			}
+			name, id, ok, err := attach.LocalFilter(l.Attrs().Index)
+			if err != nil {
+				return err
+			}
+			if !ok || name != filterRx {
+				return fmt.Errorf("%s runs %q (attached %t), want %s", hook, name, ok, filterRx)
+			}
+			got[hook] = id
+		}
+		return nil
+	})
+	return got
+}
+
 // TestRefillKeepsRunningProgramsRoot starts a second Worker against a node
 // whose first Worker left two ready VPCs, after an upgrade changed lt_link's
 // layout. Reconciling one VPC must leave the programs running for both: the
@@ -83,24 +149,8 @@ func TestRefillKeepsRunningProgramsRoot(t *testing.T) {
 	a, b := r.vpcs[0], r.vpcs[1]
 	wantA, wantB := r.runningFilter(a.tapIdx), r.runningFilter(b.tapIdx)
 
-	// The first build's lt_link had another layout: a pin of one the
-	// second build cannot use, which Load unlinks and creates again.
-	linkInfo, err := r.kernel.objs.Maps.Link.Info()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stale := filepath.Join(r.pin, "local", linkInfo.Name)
-	if err := os.Remove(stale); err != nil {
-		t.Fatal(err)
-	}
-	old, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Hash, KeySize: 4, ValueSize: 4, MaxEntries: 1})
-	if err != nil {
-		t.Fatalf("create the old layout: %v", err)
-	}
-	t.Cleanup(func() { _ = old.Close() })
-	if err := old.Pin(stale); err != nil {
-		t.Fatalf("pin the old layout: %v", err)
-	}
+	// The first build's lt_link had another layout, so Load replaces it.
+	r.replaceMaps(r.kernel.objs.Maps.Link)
 
 	k := &Kernel{PinDir: r.kernel.PinDir, LocalPinDir: r.kernel.LocalPinDir, DispatchDir: r.kernel.DispatchDir,
 		Pods: r.pods, NodeLocator: r.kernel.NodeLocator}
@@ -199,22 +249,7 @@ func TestRefillKeepsShardRowRoot(t *testing.T) {
 	}
 
 	// An upgrade changed lt_link's layout, as in TestRefillKeepsRunningProgramsRoot.
-	linkInfo, err := r.kernel.objs.Maps.Link.Info()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stale := filepath.Join(r.pin, "local", linkInfo.Name)
-	if err := os.Remove(stale); err != nil {
-		t.Fatal(err)
-	}
-	old, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Hash, KeySize: 4, ValueSize: 4, MaxEntries: 1})
-	if err != nil {
-		t.Fatalf("create the old layout: %v", err)
-	}
-	t.Cleanup(func() { _ = old.Close() })
-	if err := old.Pin(stale); err != nil {
-		t.Fatalf("pin the old layout: %v", err)
-	}
+	r.replaceMaps(r.kernel.objs.Maps.Link)
 
 	k := &Kernel{PinDir: r.kernel.PinDir, LocalPinDir: r.kernel.LocalPinDir, DispatchDir: r.kernel.DispatchDir,
 		Pods: r.pods, NodeLocator: r.kernel.NodeLocator, Shards: shards}
@@ -246,5 +281,85 @@ func TestRefillKeepsShardRowRoot(t *testing.T) {
 	r.reconcileWith(mod, v.vpc, claims)
 	if got, have, _ := shards.Get(v.table); !have || got != want {
 		t.Fatalf("VPC %s shard row = %+v (%t) after the Worker settled, want %+v", v.vpc, got, have, want)
+	}
+}
+
+// TestRefillKeepsTapReceiverRoot starts a second Worker after an upgrade
+// replaced lt_tap and lt_link, so Local no longer sees which scopes have a TAP.
+// A scope with no local.tap claim reconciles first and must not take local_rx
+// off the receiving devices: the scopes that have a TAP have not refilled lt_tap.
+func TestRefillKeepsTapReceiverRoot(t *testing.T) {
+	r := readyRig(t, "refilltap")
+	want := r.receiverProgs()
+	r.replaceMaps(r.kernel.objs.Maps.Tap, r.kernel.objs.Maps.Link)
+	mod := r.restartedWorker()
+
+	// The scope has no claims, so no TAP: Local would detach local_rx if it
+	// were not holding.
+	r.reconcileWith(mod, "0000099", nil)
+	if got := r.receiverProgs(); !maps.Equal(got, want) {
+		t.Fatalf("local_rx runs %v after a scope with no TAP reconciled during the refill, want the running %v",
+			got, want)
+	}
+}
+
+// TestRefillKeepsLiveFlowsRoot starts a second Worker after an upgrade
+// replaced lt_link. Reconciling one VPC applies its change, which purges the
+// flows of interfaces with no lt_link row; the other VPC's row is not back
+// yet, so its live flow must stay. Once every VPC has reconciled and the Worker
+// settles, a flow of an interface with no row is purged and a VPC's flow stays
+// with its row.
+func TestRefillKeepsLiveFlowsRoot(t *testing.T) {
+	r := readyRig(t, "refillflow")
+	a, b := r.vpcs[0], r.vpcs[1]
+	r.replaceMaps(r.kernel.objs.Maps.Link)
+	mod := r.restartedWorker()
+
+	flow := func(ifindex int) localprog.LocalLtFlowKey {
+		return localprog.LocalLtFlowKey{
+			LinkIfindex: uint32(ifindex), //nolint:gosec // an ifindex
+			Proto:       17, LocalPort: htons(4000), PeerPort: htons(5000),
+			Local: guestAddr.As16(), Peer: podAddr.As16()}
+	}
+	// gone is the flow of an interface no VPC has.
+	gone := flow(1 << 20)
+	liveB := flow(b.tapIdx)
+	for _, k := range []localprog.LocalLtFlowKey{liveB, gone} {
+		if err := r.kernel.objs.Maps.Flow.Put(k, localprog.LocalLtFlowValue{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	has := func(k localprog.LocalLtFlowKey) bool {
+		var v localprog.LocalLtFlowValue
+		err := r.kernel.objs.Maps.Flow.Lookup(k, &v)
+		if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			t.Fatal(err)
+		}
+		return err == nil
+	}
+
+	r.reconcileWith(mod, a.vpc, r.claims(a))
+	if !has(liveB) || !has(gone) {
+		t.Fatalf("VPC %s's flow present %t, the other interface's %t after VPC %s reconciled "+
+			"during the refill, want both kept", b.vpc, has(liveB), has(gone), a.vpc)
+	}
+
+	// The Worker settles only once every scope has reconciled, and the hold
+	// keeps both flows until then. The swap that follows purges only the flow
+	// of the interface that has no row.
+	r.reconcileWith(mod, b.vpc, r.claims(b))
+	if !has(liveB) || !has(gone) {
+		t.Fatalf("VPC %s's flow present %t, the other interface's %t after every VPC reconciled during the refill, "+
+			"want both kept", b.vpc, has(liveB), has(gone))
+	}
+	mod.Settled()
+	for _, v := range r.vpcs {
+		r.reconcileWith(mod, v.vpc, r.claims(v))
+	}
+	if !has(liveB) {
+		t.Fatalf("VPC %s's flow was purged although its lt_link row is back", b.vpc)
+	}
+	if has(gone) {
+		t.Fatal("a flow of an interface with no lt_link row is still there after the Worker settled")
 	}
 }
