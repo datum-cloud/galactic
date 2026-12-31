@@ -36,6 +36,7 @@ import (
 	_ "go.datum.net/galactic/internal/fabric/node"
 	_ "go.datum.net/galactic/internal/fabricconfig"
 	_ "go.datum.net/galactic/internal/gateway"
+	_ "go.datum.net/galactic/internal/healthprobe"
 	_ "go.datum.net/galactic/internal/ingresssidecar"
 	_ "go.datum.net/galactic/internal/plumbing/ebpf/metrics"
 	_ "go.datum.net/galactic/internal/plumbing/ebpf/natattach"

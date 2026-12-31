@@ -34,17 +34,20 @@ func TestDialUnavailable(t *testing.T) {
 // ErrUnavailable and keep the original error; errors that describe the backend
 // stay probe failures.
 func TestClassifyDialError(t *testing.T) {
+	dialErr := func(errno syscall.Errno) error {
+		return &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: errno}}
+	}
 	for _, tc := range []struct {
 		name            string
 		err             error
 		wantUnavailable bool
 	}{
-		{"tentative source address", &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "bind", Err: syscall.EADDRNOTAVAIL}}, true},
-		{"no route to network", &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ENETUNREACH}}, true},
-		{"no route to host (a dead guest fails neighbour discovery)", &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.EHOSTUNREACH}}, false},
-		{"interface gone", &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ENODEV}}, true},
-		{"refused", &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}, false},
-		{"reset", &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNRESET}}, false},
+		{"tentative source address", dialErr(syscall.EADDRNOTAVAIL), true},
+		{"no route to network", dialErr(syscall.ENETUNREACH), true},
+		{"interface gone", dialErr(syscall.ENODEV), true},
+		{"no route to host (a dead guest fails neighbour discovery)", dialErr(syscall.EHOSTUNREACH), false},
+		{"refused", dialErr(syscall.ECONNREFUSED), false},
+		{"reset", dialErr(syscall.ECONNRESET), false},
 		{"timeout", context.DeadlineExceeded, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
