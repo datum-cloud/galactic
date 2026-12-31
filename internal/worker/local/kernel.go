@@ -891,6 +891,7 @@ func (k *Kernel) ensureReceivers(want, dry bool) error {
 	// local_rx already running stays, and nothing is detached or pruned. A
 	// receiver with no Local filter still gets one.
 	hold := k.holding()
+	_ = hold
 	rs, err := k.receiverDevices(h)
 	if err != nil {
 		return err
