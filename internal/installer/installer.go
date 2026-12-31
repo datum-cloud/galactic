@@ -298,6 +298,18 @@ func resolveNAT64Prefix(node string) (string, error) {
 	return prefixes, nil
 }
 
+// resolveNodeEgress reads node's egress shard list and NAT64 prefix list, each
+// from its per-node entry when it has one.
+func resolveNodeEgress(node string) (shardSIDs, nat64Prefix string, err error) {
+	if shardSIDs, err = resolveEgressShardSIDs(node); err != nil {
+		return "", "", err
+	}
+	if nat64Prefix, err = resolveNAT64Prefix(node); err != nil {
+		return "", "", err
+	}
+	return shardSIDs, nat64Prefix, nil
+}
+
 // resolveEBPFInterfaces resolves the eBPF datapath's interface list, from the
 // environment override if set and auto-detected from the default IPv6 route
 // otherwise, and joins it for storage in the static conflist. Resolving it here,
@@ -428,11 +440,7 @@ func Bootstrap(ctx context.Context, nodeName string) error {
 
 	// 4. Write static conflist to /host/etc/cni/net.d/10-galactic.conflist
 	logLevel := resolveLogLevel()
-	egressShardSIDs, err := resolveEgressShardSIDs(nodeName)
-	if err != nil {
-		return err
-	}
-	nat64Prefix, err := resolveNAT64Prefix(nodeName)
+	egressShardSIDs, nat64Prefix, err := resolveNodeEgress(nodeName)
 	if err != nil {
 		return err
 	}

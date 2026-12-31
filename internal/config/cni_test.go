@@ -477,6 +477,12 @@ func TestResolveEgressShardSIDs(t *testing.T) {
 	}
 }
 
+// NAT64 prefixes of two sites, for the per-node list tests.
+const (
+	natSiteA = "2001:db8:a:4000::/96"
+	natSiteB = "2001:db8:b:4000::/96"
+)
+
 func TestParseNAT64PrefixesByNode(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -484,19 +490,22 @@ func TestParseNAT64PrefixesByNode(t *testing.T) {
 		want    map[string]string
 		wantErr string
 	}{
-		{name: "one node", raw: "node-a=2001:db8:a:4000::/96", want: map[string]string{"node-a": "2001:db8:a:4000::/96"}},
+		{name: "one node", raw: "node-a=" + natSiteA, want: map[string]string{testNodeA: natSiteA}},
 		{
 			name: "two nodes and a list, newline separated with blanks",
-			raw:  "node-a=2001:db8:a:4000::/96,64:ff9b::/96;\n\nnode-b = 2001:db8:b:4000::/96\n",
+			raw:  "node-a=" + natSiteA + ",64:ff9b::/96;\n\nnode-b = " + natSiteB + "\n",
 			want: map[string]string{
-				"node-a": "2001:db8:a:4000::/96,64:ff9b::/96",
-				"node-b": "2001:db8:b:4000::/96",
+				testNodeA: natSiteA + ",64:ff9b::/96",
+				testNodeB: natSiteB,
 			},
 		},
-		{name: "host bits masked", raw: "node-a=2001:db8:a:4000::1/96", want: map[string]string{"node-a": "2001:db8:a:4000::/96"}},
-		{name: "no equals", raw: "node-a", wantErr: "is not node=prefix"},
-		{name: "empty node", raw: "=2001:db8:a:4000::/96", wantErr: "is not node=prefix"},
-		{name: "node twice", raw: "node-a=2001:db8:a:4000::/96;node-a=2001:db8:b:4000::/96", wantErr: "twice"},
+		{
+			name: "host bits masked", raw: "node-a=2001:db8:a:4000::1/96",
+			want: map[string]string{testNodeA: natSiteA},
+		},
+		{name: "no equals", raw: testNodeA, wantErr: "is not node=prefix"},
+		{name: "empty node", raw: "=" + natSiteA, wantErr: "is not node=prefix"},
+		{name: "node twice", raw: "node-a=" + natSiteA + ";node-a=" + natSiteB, wantErr: "twice"},
 		{name: "no prefixes", raw: "node-a=", wantErr: "names no prefixes"},
 		{name: "not a /96", raw: "node-a=2001:db8::/64", wantErr: "must be a /96"},
 		{name: "not an address", raw: "node-a=bogus", wantErr: `node "node-a"`},
@@ -523,8 +532,8 @@ func TestParseNAT64PrefixesByNode(t *testing.T) {
 // A node with an entry builds its classes from it; a node without one keeps the
 // cell-wide list.
 func TestResolveNAT64Prefix(t *testing.T) {
-	const cell = "2001:db8:a:4000::/96"
-	byNode := "node-b=2001:db8:b:4000::/96"
+	const cell = natSiteA
+	byNode := "node-b=" + natSiteB
 	tests := []struct {
 		name    string
 		env     map[string]string
@@ -538,7 +547,7 @@ func TestResolveNAT64Prefix(t *testing.T) {
 		{
 			name: "node entry replaces the cell value",
 			env:  map[string]string{EnvCNINAT64Prefix: cell, EnvCNINAT64PrefixByNode: byNode},
-			node: testNodeB, want: "2001:db8:b:4000::/96", wantOwn: true,
+			node: testNodeB, want: natSiteB, wantOwn: true,
 		},
 		{
 			name: "node without an entry keeps the cell value",
@@ -548,7 +557,7 @@ func TestResolveNAT64Prefix(t *testing.T) {
 		{
 			name: "node entry without a cell value",
 			env:  map[string]string{EnvCNINAT64PrefixByNode: byNode},
-			node: testNodeB, want: "2001:db8:b:4000::/96", wantOwn: true,
+			node: testNodeB, want: natSiteB, wantOwn: true,
 		},
 		{
 			name:    "malformed entry fails even for another node",

@@ -679,7 +679,8 @@ func TestShardWithAClassGapReportsPlacementNotPinned(t *testing.T) {
 	// The same rule on a shard without the gap reads pinned.
 	e2 := newEnv(t, baseObjs(eligTrue, newRule("r1", 0))...)
 	e2.sync()
-	if c := condOf(t, e2.rule("r1"), bgpv1alpha1.EgressExitRuleConditionPlacementPinned); c.Status != metav1.ConditionTrue {
+	c = condOf(t, e2.rule("r1"), bgpv1alpha1.EgressExitRuleConditionPlacementPinned)
+	if c.Status != metav1.ConditionTrue {
 		t.Fatalf("PlacementPinned without a gap = %+v, want True", c)
 	}
 }

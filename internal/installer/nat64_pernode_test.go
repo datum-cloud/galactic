@@ -41,7 +41,8 @@ func classesOf(t *testing.T, node string) []egressroutemap.TranslationClass {
 }
 
 func nat64Classes(prefixes ...netip.Prefix) []egressroutemap.TranslationClass {
-	out := []egressroutemap.TranslationClass{egressroutemap.NAT66Class}
+	out := make([]egressroutemap.TranslationClass, 1, 1+len(prefixes))
+	out[0] = egressroutemap.NAT66Class
 	for _, p := range prefixes {
 		out = append(out, egressroutemap.NAT64Class(p))
 	}
@@ -129,16 +130,16 @@ func (w *writingExitInputs) SetShardCondition(_ context.Context, _ *bgpv1alpha1.
 // routes, and writes again only when that changes.
 func TestPlacementRecordsTheNodeClassGapOnItsShard(t *testing.T) {
 	run := func(t *testing.T, classes []egressroutemap.TranslationClass, shards []bgpv1alpha1.EgressShard,
-	) (*writingExitInputs, *exitHarness) {
+	) *writingExitInputs {
 		h := newExitHarnessFor(t, exitSnap(shards), config.EgressModeOrdered, classes...)
 		w := &writingExitInputs{fakeExitInputs: fakeExitInputs{snap: exitSnap(shards)}}
 		h.p.inputs = w
 		sweepOnce(t, h)
-		return w, h
+		return w
 	}
 
 	t.Run("gap", func(t *testing.T) {
-		w, _ := run(t, nat64Classes(siteANAT64), siteBShards())
+		w := run(t, nat64Classes(siteANAT64), siteBShards())
 		if len(w.written) != 1 {
 			t.Fatalf("wrote %d conditions, want 1: %v", len(w.written), w.written)
 		}
@@ -150,7 +151,7 @@ func TestPlacementRecordsTheNodeClassGapOnItsShard(t *testing.T) {
 	})
 
 	t.Run("served", func(t *testing.T) {
-		w, _ := run(t, nat64Classes(siteBNAT64), siteBShards())
+		w := run(t, nat64Classes(siteBNAT64), siteBShards())
 		if len(w.written) != 1 || w.written[0].Status != metav1.ConditionTrue ||
 			w.written[0].Reason != bgpv1alpha1.NodeClassesServedReasonServed {
 			t.Fatalf("written = %+v, want one True Served", w.written)
@@ -164,7 +165,7 @@ func TestPlacementRecordsTheNodeClassGapOnItsShard(t *testing.T) {
 			Reason:  bgpv1alpha1.NodeClassesServedReasonServed,
 			Message: "the shard translates every class its node routes",
 		})
-		if w, _ := run(t, nat64Classes(siteBNAT64), shards); len(w.written) != 0 {
+		if w := run(t, nat64Classes(siteBNAT64), shards); len(w.written) != 0 {
 			t.Fatalf("wrote %v, want nothing", w.written)
 		}
 	})
@@ -172,7 +173,7 @@ func TestPlacementRecordsTheNodeClassGapOnItsShard(t *testing.T) {
 	t.Run("shard without a published identity is not reported", func(t *testing.T) {
 		shards := siteBShards()
 		shards[0].Status.ShardSID = ""
-		if w, _ := run(t, nat64Classes(siteANAT64), shards); len(w.written) != 0 {
+		if w := run(t, nat64Classes(siteANAT64), shards); len(w.written) != 0 {
 			t.Fatalf("wrote %v, want nothing before the shard publishes its SID", w.written)
 		}
 	})
