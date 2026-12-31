@@ -13,6 +13,10 @@
 # promises ("advertised into BGP... so every other node learns a kernel
 # SEG6 route toward it").
 #
+# bgpstaticroutes get the same full CRUD for the opt-in unicast origination of
+# dedicated exit prefixes (GALACTIC_NAT_ORIGINATE_EXIT_PREFIXES); see the rule
+# below.
+#
 # vpcattachments (get/list/watch) is read only with --worker-socket set: the
 # shard claims a local veth pair from Galactic Worker for each VPC with a
 # tenant attachment on its node, and learns those VPCs from the attachments.

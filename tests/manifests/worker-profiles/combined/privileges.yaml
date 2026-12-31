@@ -120,6 +120,13 @@ roles:
     - galactic.datumapis.com/bgprouters:get
     - galactic.datumapis.com/bgprouters:list
     - galactic.datumapis.com/bgprouters:watch
+    - galactic.datumapis.com/bgpstaticroutes:create
+    - galactic.datumapis.com/bgpstaticroutes:delete
+    - galactic.datumapis.com/bgpstaticroutes:get
+    - galactic.datumapis.com/bgpstaticroutes:list
+    - galactic.datumapis.com/bgpstaticroutes:patch
+    - galactic.datumapis.com/bgpstaticroutes:update
+    - galactic.datumapis.com/bgpstaticroutes:watch
     - galactic.datumapis.com/egressexitrules/status:patch
     - galactic.datumapis.com/egressexitrules:list
     - galactic.datumapis.com/egressexitrules:watch
