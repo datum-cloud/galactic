@@ -57,13 +57,23 @@ jobs:
       - name: Run lint
         run: task lint
 
-  test-unit:
-    name: Unit Tests
+  # The unit tests run as parallel shards. hack/testshard splits the package
+  # list, so a new package joins a shard with no list to edit; each shard
+  # uploads its coverage profile, and test-unit below merges them.
+  test-unit-shard:
+    name: Unit Tests (shard ${{ matrix.index }})
     runs-on: ubuntu-latest
     # A ceiling that stops a hung run, not an estimate of the run time, which
     # varies with the test cache and the runner. The job summary lists the
     # duration of each package and the slowest tests.
     timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        index: [0, 1, 2, 3]
+    env:
+      SHARD_COUNT: 4
+      SHARD_INDEX: ${{ matrix.index }}
     steps:
       - uses: actions/checkout@v7
 
@@ -77,8 +87,8 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install eBPF build dependencies
-        # `task test:unit` builds internal/plumbing/ebpf/prog, which needs
-        # its bpf2go output regenerated first.
+        # `task test:unit-packages` builds internal/plumbing/ebpf/prog, which
+        # needs its bpf2go output regenerated first.
         timeout-minutes: 6
         uses: ./.github/actions/install-ebpf-deps
 
@@ -93,13 +103,18 @@ jobs:
       - name: Run unit tests
         env:
           TEST_JSON: test-unit.json
-        run: task test:unit
+        run: task test:unit-packages
 
-      - name: Upload coverage
-        uses: codecov/codecov-action@v7
+      - name: Upload coverage profile
+        # Runs even when a test failed, so the failed shard's profile stays
+        # downloadable. The merge job uploads to Codecov only when every
+        # shard passed.
+        if: ${{ !cancelled() && hashFiles('coverage.out') != '' }}
+        uses: actions/upload-artifact@v4
         with:
-          files: coverage.out
-          fail_ci_if_error: false
+          name: coverage-shard-${{ matrix.index }}
+          path: coverage.out
+          retention-days: 1
 
       - name: Check test durations
         # Runs even when a test failed, so the summary still ranks the slow
@@ -107,6 +122,63 @@ jobs:
         # not name; see hack/slowtests.
         if: ${{ !cancelled() && hashFiles('test-unit.json') != '' }}
         run: go run ./hack/slowtests -budget 30s -allowlist hack/slowtests/allowlist.txt test-unit.json
+
+  # The example modules are their own Go modules, so the shards, which split
+  # the root module's packages, do not cover them.
+  test-unit-examples:
+    name: Unit Tests (examples)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - uses: arduino/setup-task@v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run example module tests
+        run: task test:examples
+
+  # Keeps the name "Unit Tests" that branch protection and test-e2e's needs
+  # use: it passes only when every shard and the example modules pass, and it
+  # uploads the merged coverage of all shards as one report.
+  test-unit:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    needs: [test-unit-shard, test-unit-examples]
+    if: ${{ !cancelled() }}
+    timeout-minutes: 10
+    steps:
+      - name: Require every shard
+        run: |
+          test "${{ needs.test-unit-shard.result }}" = success
+          test "${{ needs.test-unit-examples.result }}" = success
+
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Download shard coverage
+        uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-shard-*
+          path: shard-coverage
+
+      - name: Merge coverage
+        run: go run ./hack/testshard merge -o coverage.out shard-coverage/*/coverage.out
+
+      - name: Upload coverage
+        uses: codecov/codecov-action@v7
+        with:
+          files: coverage.out
+          fail_ci_if_error: false
 
   # test-unit above runs as the unprivileged runner user, so every test
   # gated on requireRoot(t) (BPF_PROG_TEST_RUN cases in

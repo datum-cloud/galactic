@@ -6,7 +6,25 @@ COMMAND="${1:-}"
 case "$COMMAND" in
   unittest)
     echo "--- Running Go unit tests"
-    pkgs=(./api/... ./cmd/... ./internal/... ./pkg/... ./tests/edgeconformance/... ./tests/tailnetfeasibility/... ./tests/handoffs/...)
+    pkgs=(./api/... ./cmd/... ./internal/... ./pkg/... ./tests/edgeconformance/... ./tests/tailnetfeasibility/... ./tests/handoffs/... ./hack/testshard/...)
+    if [ -n "${SHARD_COUNT:-}" ]; then
+      # CI runs the packages as parallel shards (see hack/testshard): this
+      # job runs shard SHARD_INDEX of SHARD_COUNT and writes its own
+      # coverage.out, which a later job merges with the other shards'.
+      timings=()
+      if [ -f hack/testshard/timings.txt ]; then
+        timings=(-timings hack/testshard/timings.txt)
+      fi
+      # Captured into a variable, not read through process substitution,
+      # because set -e does not see a failure inside <(...): a planner that
+      # failed to build would leave every shard empty and pass with no tests.
+      plan="$(go run ./hack/testshard plan -shards "$SHARD_COUNT" -index "${SHARD_INDEX:?SHARD_INDEX is required with SHARD_COUNT}" ${timings[@]+"${timings[@]}"} "${pkgs[@]}")"
+      if [ -z "$plan" ]; then
+        echo "shard ${SHARD_INDEX} of ${SHARD_COUNT} has no packages" >&2
+        exit 1
+      fi
+      mapfile -t pkgs <<< "$plan"
+    fi
     if [ -n "${TEST_JSON:-}" ]; then
       # CI sets TEST_JSON so hack/slowtests can read every test's duration
       # from the saved file; pipefail makes a failing run fail despite the tee.

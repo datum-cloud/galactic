@@ -193,9 +193,17 @@ tasks:
   ##
   test:unit:
     desc: Unit tests with race detection and coverage
+    cmds:
+      - task: test:unit-packages
+      - task: test:examples
+  test:unit-packages:
+    desc: Unit tests with race detection and coverage for the root module (SHARD_COUNT and SHARD_INDEX run one shard)
     deps: ['build:ebpf']
     cmds:
       - bash scripts/ci.sh unittest
+  test:examples:
+    desc: Unit tests for the example modules, which are their own modules
+    cmds:
       - task: test:edge-provider
       - task: test:looking-glass-client
       - task: test:worker-client
