@@ -64,3 +64,26 @@ func TestSettleWithNoSkippedScope(t *testing.T) {
 		t.Fatal("Local kept holding with no scope waiting")
 	}
 }
+
+// TestSettleIgnoresScopeWithoutClaims checks that a scope planned with no
+// claims while the programs failed to load does not hold the settle back: it
+// has no rows to lose and the Worker may drop it without planning it again.
+func TestSettleIgnoresScopeWithoutClaims(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	k := &Kernel{PinDir: t.TempDir(), LocalPinDir: t.TempDir(), now: func() time.Time { return now }}
+	m, err := New(Config{Kernel: k, Node: "node-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Plan(t.Context(), module.Scope{VPC: "a"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	k.mu.Lock()
+	k.objs = &localprog.Objects{}
+	k.refill, k.holdUntil = true, now.Add(refillHoldMax)
+	k.mu.Unlock()
+	m.Settled()
+	if k.holding() {
+		t.Fatal("a scope with no claims held the settle back")
+	}
+}

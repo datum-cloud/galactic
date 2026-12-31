@@ -238,8 +238,14 @@ func (m *Module) plan(_ context.Context, scope module.Scope, desired []module.Cl
 	if err := m.cfg.Kernel.Loaded(); err != nil {
 		// Worker programs no destination whose capability is unavailable,
 		// and leaves whatever an earlier Worker wrote until it can read it.
+		// A scope with no claims has no rows to lose, and the Worker may
+		// drop it without planning it again, so it must not hold the settle.
 		m.mu.Lock()
-		m.unloaded[vpc] = true
+		if len(desired) > 0 {
+			m.unloaded[vpc] = true
+		} else {
+			delete(m.unloaded, vpc)
+		}
 		m.mu.Unlock()
 		return ch, nil
 	}
