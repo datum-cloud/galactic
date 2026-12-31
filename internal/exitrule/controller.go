@@ -198,9 +198,6 @@ type Controller struct {
 	drains  []drainDeadline
 	adopted bool
 	synced  bool
-	// unmarked is when each peer advertisement was first seen without a
-	// source-check mark, which bounds the grace a new neighbour gets.
-	unmarked map[string]time.Time
 	// advRecheck is the next lease renewal of the advertisement.
 	advRecheck time.Time
 	// fence is the set of platform addresses a rule's prefixes must not overlap,
@@ -226,8 +223,7 @@ func New(opt Options) *Controller {
 	}
 	return &Controller{
 		opt: opt, states: map[types.NamespacedName]*ruleState{}, ids: map[uint32]bool{},
-		unmarked: map[string]time.Time{},
-		kickCh:   make(chan struct{}, 1),
+		kickCh: make(chan struct{}, 1),
 	}
 }
 
@@ -643,8 +639,6 @@ func (c *Controller) syncPass(ctx context.Context) (Result, error) {
 	// before anything that can fail below.
 	var errs []error
 	if shard.DedicatedDisabled {
-		// A gated shard holds no rule, so no neighbour's grace is running.
-		clear(c.unmarked)
 		if err := c.withdrawGated(ctx, shard); err != nil {
 			errs = append(errs, err)
 			res.Retry = true
@@ -713,7 +707,7 @@ func (c *Controller) syncPass(ctx context.Context) (Result, error) {
 	// it free in the same pass. Among the Puts, those that only release
 	// addresses go first.
 	var puts []*pending
-	peers := &peerChecker{list: c.peerLister(shard.Namespace), unmarked: c.unmarked, now: now}
+	peers := &peerChecker{list: c.peerLister(shard.Namespace)}
 	for _, r := range rules {
 		key := keyOf(r)
 		out, p, retry := c.process(ctx, r, shard, conflicts[key], now, peers)
@@ -790,16 +784,6 @@ func (c *Controller) peerLister(namespace string) peerLister {
 				return nil, fmt.Errorf("list BGPAdvertisements: %w", err)
 			}
 			index = map[vrfKey][]bgpv1alpha1.BGPAdvertisement{}
-			// An advertisement that is gone no longer needs its grace kept.
-			present := make(map[string]struct{}, len(list.Items))
-			for _, a := range list.Items {
-				present[a.Name] = struct{}{}
-			}
-			for name := range c.unmarked {
-				if _, ok := present[name]; !ok {
-					delete(c.unmarked, name)
-				}
-			}
 			for _, a := range list.Items {
 				if a.Spec.VRFID != nil {
 					k := vrfKey{a.Spec.RouterRef.Name, *a.Spec.VRFID}
@@ -1140,12 +1124,6 @@ func (c *Controller) next() time.Time {
 		consider(st.graceUntil)
 	}
 	consider(c.advRecheck)
-	now := c.opt.Now()
-	for _, first := range c.unmarked {
-		if end := first.Add(peerGrace); end.After(now) {
-			consider(end)
-		}
-	}
 	return next
 }
 

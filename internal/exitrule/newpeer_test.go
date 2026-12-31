@@ -7,24 +7,21 @@ package exitrule
 import (
 	"context"
 	"testing"
+	"time"
 
 	"go.datum.net/galactic/internal/exitplacement"
 )
 
-// A neighbour galactic-bgp marked when it created the advertisement never needs
-// the grace: the rule stays applied at once, the sessions and entries are
-// untouched, and no wake-up is armed for a grace that was never entered.
-func TestPluginMarkedNeighbourNeverNeedsTheGrace(t *testing.T) {
+// A neighbour galactic-bgp marked when it created the advertisement keeps the
+// rule applied: the sessions and entries are untouched.
+func TestPluginMarkedNeighbourKeepsTheRuleApplied(t *testing.T) {
 	e := appliedRule(t)
 	removes := e.table.removes
 	e.create(siblingAdvertisement(eligTrue))
 	e.sync()
 	ent, _ := e.shardEntry("r1")
 	if !ent.Applied || ent.Reason != ReasonApplied || !e.table.live()[testPrefix] {
-		t.Fatalf("entry = %+v live = %v, want applied with no grace", ent, e.table.live())
-	}
-	if len(e.ctl.unmarked) != 0 {
-		t.Errorf("unmarked = %v, want no neighbour tracked for a grace", e.ctl.unmarked)
+		t.Fatalf("entry = %+v live = %v, want applied", ent, e.table.live())
 	}
 	if e.table.removes != removes {
 		t.Errorf("the rule's entries were removed: %d removals", e.table.removes-removes)
@@ -51,33 +48,30 @@ func TestExplicitlyUnenforcedNeighbourMakesTheShardStopAdvertisingTheRule(t *tes
 	}
 }
 
-// An unmarked neighbour, as a plugin from before the upgrade writes, keeps the
-// rule advertised inside the grace and takes it away after.
-func TestUnmarkedNeighbourKeepsTheAdvertisementOnlyForTheGrace(t *testing.T) {
+// An unmarked neighbour, as a plugin that could not write the source-check row
+// leaves it, refuses the rule at once: the shard stops advertising it with no
+// grace.
+func TestUnmarkedNeighbourMakesTheShardStopAdvertisingTheRuleAtOnce(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
 	wantCall(t, e.settle(), allPrefixes)
 
 	e.create(siblingAdvertisement(""))
-	e.sync()
-	e.assertApplied(true)
-	wantCall(t, e.sink.last(t), allPrefixes)
-
-	e.clock.Add(peerGrace + 1)
 	e.sync()
 	e.sync()
 	e.assertApplied(false)
 	wantCall(t, e.sink.last(t), nil)
 }
 
-// A shard with the gate off releases the rule and withdraws it while a
-// neighbour is still inside its grace. The grace ends with the gate off and
-// re-applies nothing, re-advertises nothing and arms no wake-up.
-func TestGraceOfAnUnmarkedNeighbourDoesNotReapplyARuleTheGateReleased(t *testing.T) {
+// A rule an unmarked neighbour refused stays released when the gate goes off:
+// nothing is re-applied or re-advertised, and no wake-up is armed.
+func TestUnmarkedNeighbourDoesNotReapplyARuleTheGateReleased(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
 	wantCall(t, e.settle(), allPrefixes)
+
 	e.create(siblingAdvertisement(""))
 	e.sync()
-	e.assertApplied(true)
+	e.sync()
+	e.assertApplied(false)
 
 	e.setGate(true)
 	e.sync()
@@ -85,12 +79,12 @@ func TestGraceOfAnUnmarkedNeighbourDoesNotReapplyARuleTheGateReleased(t *testing
 		t.Fatalf("entries after the gate went off = %v", got)
 	}
 	wantCall(t, e.sink.last(t), nil)
-	if next := e.ctl.next(); !next.IsZero() && next.Before(e.clock.Now().Add(peerGrace)) {
-		t.Errorf("a wake-up is armed for the grace of a gated shard: %v", next)
+	if next := e.ctl.next(); !next.IsZero() && next.Before(e.clock.Now().Add(time.Minute)) {
+		t.Errorf("a wake-up is armed for a gated shard: %v", next)
 	}
 
 	calls := len(e.sink.calls)
-	e.clock.Add(peerGrace + 1)
+	e.clock.Add(time.Minute)
 	e.sync()
 	e.sync()
 	e.ctl.renewAdvertisements(context.Background())
