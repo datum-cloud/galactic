@@ -468,7 +468,7 @@ func (l *vtLab) vxClusterCNI() {
 
 // vxDiagnose describes the datapath's counters, to say where an exchange
 // stopped.
-func (l *vtLab) vxDiagnose(usid *prog.UsidObjects) string {
+func (l *vtLab) vxDiagnose(usid *prog.UsidObjects, be ns.NetNS, topo vtTopo) string {
 	var b strings.Builder
 	var delivered []uint64
 	_ = l.objs.LocalDeliveries.Lookup(uint32(0), &delivered)
@@ -491,7 +491,43 @@ func (l *vtLab) vxDiagnose(usid *prog.UsidObjects) string {
 		}
 	}
 	fmt.Fprintf(&b, "; usid nonzero drop_reasons %v", vtUsidDrops(usid))
+	gw := []string{vtPub, l.pubLogical, vxHostLink}
+	if topo.pubBond {
+		gw = append(gw, vtPubMember)
+	}
+	fmt.Fprintf(&b, "\ngw links: %s\nbackend links: %s\nclient links: %s",
+		vxLinkState(l.t, l.gw, gw...), vxLinkState(l.t, be, vxPodLink),
+		vxLinkState(l.t, l.rtrNS, vtRtr, l.rtrLogical))
 	return b.String()
+}
+
+// vxLinkState describes each named link in n as the exchange's reply sees it:
+// carrier and operational state, qdisc, and the transmit and receive counters
+// that say whether a link dropped a frame. A bond adds its active member.
+func vxLinkState(t *testing.T, n ns.NetNS, names ...string) string {
+	t.Helper()
+	var parts []string
+	_ = n.Do(func(ns.NetNS) error {
+		for _, name := range names {
+			l, err := netlink.LinkByName(name)
+			if err != nil {
+				parts = append(parts, fmt.Sprintf("%s: %v", name, err))
+				continue
+			}
+			a := l.Attrs()
+			s := fmt.Sprintf("%s: oper=%s qdisc=%q flags=%s", name, a.OperState, a.Qdisc, a.Flags)
+			if st := a.Statistics; st != nil {
+				s += fmt.Sprintf(" tx=%d/%d/%d rx=%d/%d/%d (packets/dropped/errors)", st.TxPackets,
+					st.TxDropped, st.TxErrors, st.RxPackets, st.RxDropped, st.RxErrors)
+			}
+			if b, ok := l.(*netlink.Bond); ok {
+				s += fmt.Sprintf(" active_slave=%d", b.ActiveSlave)
+			}
+			parts = append(parts, s)
+		}
+		return nil
+	})
+	return strings.Join(parts, "; ")
 }
 
 // TestVLANTransport_SameNodeExchange covers same-node gateway delivery end to
@@ -539,7 +575,7 @@ func TestVLANTransport_SameNodeExchange(t *testing.T) {
 						reply, err := l.vxExchange(f, proto, m)
 						if err != nil {
 							t.Errorf("%s %s exchange through %s: %v (%s)", f.name, proto, f.vip, err,
-								l.vxDiagnose(usidObjs))
+								l.vxDiagnose(usidObjs, be, topo))
 							continue
 						}
 						want := fmt.Appendf(nil, "%s|%s", f.seen, m)
