@@ -63,6 +63,12 @@ func (c *Controller) writeStatus(ctx context.Context, r *bgpv1alpha1.EgressExitR
 		return fmt.Errorf("prune stale shard entries of rule %s: %w", key, err)
 	}
 
+	if out.selected && out.applied && out.reason == ReasonApplied && shard.ClassGap != "" {
+		// The entries are programmed, but the node cannot place a workload on
+		// this shard, so the rule's dedicated addresses are not in use.
+		out.reason, out.message = ReasonPlacementGap, shard.ClassGap
+	}
+
 	ownIndex := slices.IndexFunc(cur.Status.Shards, func(s bgpv1alpha1.EgressExitRuleShardStatus) bool {
 		return s.Name == shard.Name
 	})
@@ -281,11 +287,14 @@ func derived(shards []bgpv1alpha1.EgressExitRuleShardStatus, selected []string, 
 		}
 	}
 	slices.Sort(names)
-	var gaps []string
+	var gaps, classGaps []string
 	for _, name := range names {
 		s, reported := byName[name]
 		if reported && s.Reason == ReasonFamilyNotServed {
 			gaps = append(gaps, name)
+		}
+		if reported && s.Reason == ReasonPlacementGap {
+			classGaps = append(classGaps, name)
 		}
 		if applied.Status != metav1.ConditionTrue {
 			continue
@@ -307,6 +316,12 @@ func derived(shards []bgpv1alpha1.EgressExitRuleShardStatus, selected []string, 
 			ReasonFamilyNotServed, fmt.Sprintf("shard %s cannot serve an address family the rule uses; "+
 				"a workload placed on it gets ordinary shared egress for that family, not the rule's "+
 				"dedicated addresses", strings.Join(gaps, ", ")))
+	}
+	if len(classGaps) > 0 && len(gaps) == 0 {
+		placement = cond(bgpv1alpha1.EgressExitRuleConditionPlacementPinned, metav1.ConditionFalse,
+			ReasonPlacementGap, fmt.Sprintf("shard %s cannot take the workload: its node routes a translation "+
+				"class the shard does not translate; the workload gets ordinary placement, not the rule's "+
+				"dedicated addresses", strings.Join(classGaps, ", ")))
 	}
 	applied.ObservedGeneration, placement.ObservedGeneration = generation, generation
 	return []metav1.Condition{applied, placement}

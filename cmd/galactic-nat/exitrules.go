@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	toolscache "k8s.io/client-go/tools/cache"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -54,6 +56,10 @@ func (s *exitShardSource) Shard(ctx context.Context) (exitrule.Shard, bool, erro
 	out := exitrule.Shard{
 		Name: mine[0].Name, Namespace: mine[0].Namespace, UID: mine[0].UID, Labels: mine[0].Labels,
 		DedicatedDisabled: mine[0].Spec.DisableDedicatedEgress, Node: mine[0].Spec.TargetRef.Name,
+	}
+	cd := meta.FindStatusCondition(mine[0].Status.Conditions, bgpv1alpha1.ConditionTypeNodeClassesServed)
+	if cd != nil && cd.Status == metav1.ConditionFalse {
+		out.ClassGap = cd.Message
 	}
 	identity, programmed := s.datapath.Programmed()
 	if !programmed {

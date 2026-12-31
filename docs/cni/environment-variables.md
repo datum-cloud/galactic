@@ -55,7 +55,7 @@ they resolve only `LogFile`/`LogLevel` from `HostConf` — never `NodeName` or
 | Log file              | `GALACTIC_CNI_LOG_FILE` env → `HostConf.LogFile`                                                                                                                                                                                 | `/var/log/galactic/galactic-cni.log` | every binary in the chain                       |
 | Log level             | `GALACTIC_CNI_LOG_LEVEL` env → `HostConf.LogLevel`                                                                                                                                                                               | `info`                               | every binary in the chain                       |
 | Egress shard SIDs     | this node's `GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE` entry, else `GALACTIC_CNI_EGRESS_SHARD_SIDS` env (`galactic-cni init`/`run` only) → `HostConf.EgressShardSIDs`                                                              | _(empty: no shard configured)_       | `galactic-cni init`, `galactic-bgp`             |
-| NAT64 prefix          | `GALACTIC_CNI_NAT64_PREFIX` env (`galactic-cni init`/`run` only) → `HostConf.NAT64Prefix`                                                                                                                                        | _(empty: no NAT64)_                  | `galactic-cni init`, `galactic-bgp`             |
+| NAT64 prefix          | this node's `GALACTIC_CNI_NAT64_PREFIX_BY_NODE` entry, else `GALACTIC_CNI_NAT64_PREFIX` env (`galactic-cni init`/`run` only) → `HostConf.NAT64Prefix`                                                                            | _(empty: no NAT64)_                  | `galactic-cni init`, `galactic-bgp`             |
 | eBPF interfaces       | `GALACTIC_CNI_EBPF_INTERFACES` env → `HostConf.EBPFInterfaces` (bridged back into the env var for `galactic-bgp`'s own process, see below) → auto-detect (interface(s) carrying the default IPv6 route)                          | _(auto-detected)_                    | `galactic-cni init`/`run`, `galactic-bgp`       |
 | eBPF public interface | `GALACTIC_CNI_EBPF_PUBLIC_INTERFACE` env, this node's entry or the bare name (`galactic-cni init`/`run` only) → `HostConf.EBPFPublicInterface` (bridged into the env var for `galactic-bgp`)                                     | _(empty: no public side)_            | `galactic-cni init`/`run`, `galactic-bgp`       |
 | DAN directory         | `GALACTIC_CNI_DAN_DIR` env → `HostConf.DANDir`                                                                                                                                                                                   | `/run/kata-containers/dans-rs`       | `galactic-cni init`, `galactic-tap`             |
@@ -403,6 +403,31 @@ SIDs, a SID that does not parse, or a value set where the node name is
 unknown fails `init`. Set it on the `install-cni` init container, beside
 `GALACTIC_CNI_EGRESS_SHARD_SIDS`. See
 [Per-node shard order](../nat/configuration.md#per-node-shard-order).
+
+**Type:** string · **Default:** _(unset)_
+
+## `GALACTIC_CNI_NAT64_PREFIX_BY_NODE`
+
+Gives individual nodes their own `GALACTIC_CNI_NAT64_PREFIX` list, for a cell
+whose sites translate different NAT64 prefixes. Entries are separated by
+semicolons or newlines, each `node=prefix[,prefix...]`, the syntax of
+`GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE`:
+
+```yaml
+- name: GALACTIC_CNI_NAT64_PREFIX_BY_NODE
+  value: |
+    site-b-node-1=2001:db8:b:4000::/96
+    site-b-node-2=2001:db8:b:4000::/96
+```
+
+`galactic-cni init` matches the entry against its node name and writes it into
+`HostConf.NAT64Prefix` in place of the cell-wide list, so the node builds its
+translation classes from it. A node without an entry keeps the cell-wide list.
+A malformed value, a node listed twice, an entry with no prefixes, a prefix
+that is not an IPv6 `/96`, or a value set where the node name is unknown fails
+`init`. Set it on the `install-cni` init container, beside
+`GALACTIC_CNI_NAT64_PREFIX`. See
+[Per-node NAT64 prefixes](../nat/configuration.md#per-node-nat64-prefixes).
 
 **Type:** string · **Default:** _(unset)_
 

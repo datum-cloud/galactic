@@ -144,6 +144,32 @@ const (
 	DedicatedEgressReasonDisabledByGate string = "DisabledByGate"
 )
 
+// ConditionTypeNodeClassesServed reports whether the shard translates every
+// class its node routes: NAT66, and one NAT64 class per prefix in the node's
+// NAT64 prefix list. The node's CNI writes it. It is False with reason
+// NodeClassesServedReasonClassNotServed when the node routes a class the shard
+// does not translate, so a dedicated-egress placement on the node cannot use
+// the shard and its workloads fall back to ordinary placement. It never
+// affects Ready.
+const ConditionTypeNodeClassesServed string = "NodeClassesServed"
+
+// Reasons for the NodeClassesServed condition.
+const (
+	// NodeClassesServedReasonServed means the shard translates every class
+	// its node routes.
+	NodeClassesServedReasonServed string = "Served"
+
+	// NodeClassesServedReasonClassNotServed means the node routes a class the
+	// shard does not translate; the condition's message names it.
+	NodeClassesServedReasonClassNotServed string = "ClassNotServed"
+
+	// NodeClassesServedReasonNotApplicable means dedicated egress placement
+	// no longer applies on the node, for example because it runs hashed
+	// egress mode, so an earlier ClassNotServed no longer describes a
+	// placement. The condition is Unknown.
+	NodeClassesServedReasonNotApplicable string = "NotApplicable"
+)
+
 // Programmed sub-reasons — used as Programmed.Reason.
 const (
 	// ProgrammedReasonAddressesProgrammed indicates the datapath is

@@ -36,6 +36,7 @@ const (
 	ReasonOutsideVPC          = "OutsideVPC"
 	ReasonSourceCheck         = "SourceCheckNotEnforced"
 	ReasonFamilyNotServed     = "FamilyNotServed"
+	ReasonPlacementGap        = "PlacementGap"
 	ReasonBudgetExceeded      = "BudgetExceeded"
 	ReasonAddressInUse        = "AddressInUse"
 	ReasonWriteFailed         = "WriteFailed"

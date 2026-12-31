@@ -623,11 +623,12 @@ tenant VRFs' egress routes toward — in practice its own site's edge shards, an
 install a route toward IPv4 reachability. Both are separate from anything
 on the shard nodes themselves.
 
-| Option               | Environment Variable                     | Set on                                            | Default                                     | Required |
-| -------------------- | ---------------------------------------- | ------------------------------------------------- | ------------------------------------------- | -------- |
-| Live shard SID list  | `GALACTIC_CNI_EGRESS_SHARD_SIDS`         | `galactic-cni`'s `install-cni` **init** container | _(empty — no shard configured)_             | No       |
-| Per-node shard order | `GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE` | `galactic-cni`'s `install-cni` **init** container | _(unset — every node uses the shared list)_ | No       |
-| NAT64 prefixes       | `GALACTIC_CNI_NAT64_PREFIX`              | `galactic-cni`'s `install-cni` **init** container | _(empty — no NAT64)_                        | No       |
+| Option               | Environment Variable                     | Set on                                            | Default                                        | Required |
+| -------------------- | ---------------------------------------- | ------------------------------------------------- | ---------------------------------------------- | -------- |
+| Live shard SID list  | `GALACTIC_CNI_EGRESS_SHARD_SIDS`         | `galactic-cni`'s `install-cni` **init** container | _(empty — no shard configured)_                | No       |
+| Per-node shard order | `GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE` | `galactic-cni`'s `install-cni` **init** container | _(unset — every node uses the shared list)_    | No       |
+| Per-node NAT64 list  | `GALACTIC_CNI_NAT64_PREFIX_BY_NODE`      | `galactic-cni`'s `install-cni` **init** container | _(unset — every node uses the cell-wide list)_ | No       |
+| NAT64 prefixes       | `GALACTIC_CNI_NAT64_PREFIX`              | `galactic-cni`'s `install-cni` **init** container | _(empty — no NAT64)_                           | No       |
 
 One SID per shard covers both address families, so enabling NAT64 adds no
 entry to the SID list — only the prefixes.
@@ -644,6 +645,12 @@ alongside the `::/0` default. Both point at the same shard SID, so the second ro
 exists to make the prefix reachable where no default route covers it — a
 fabric may offer NAT64 without NAT66, and then there is no default for that
 traffic to fall into.
+
+`GALACTIC_CNI_NAT64_PREFIX` is one value for the whole cell, so it can name
+only prefixes every node's shard translates. A cell whose sites translate
+different prefixes sets it to one site's prefixes and gives the nodes of every
+other site their own list with
+[`GALACTIC_CNI_NAT64_PREFIX_BY_NODE`](#per-node-nat64-prefixes).
 
 `GALACTIC_CNI_EGRESS_SHARD_SIDS` is a comma-separated list of every live
 shard's `status.shardSID`, resolved with env > conflist > default
@@ -705,6 +712,53 @@ use the shared list. `galactic-cni init` matches entries against `NODE_NAME` and
 fails on an entry without `=`, an empty node name, a node listed twice, an
 entry with no SIDs or a SID that does not parse. Hashed mode reads neither
 list for placement.
+
+### Per-node NAT64 prefixes
+
+A node routes one translation class per prefix in its NAT64 list, and
+dedicated egress places a workload on the node's own shard only when that
+shard translates every one of them
+([Dedicated egress](dedicated-egress.md)). In a cell where each site's shards
+translate their own prefix, a node that takes the cell-wide list routes another
+site's prefix, its shard is refused, and every dedicated placement on the node
+is a gap. `GALACTIC_CNI_NAT64_PREFIX_BY_NODE` gives a node its own list, in the
+syntax of `GALACTIC_CNI_EGRESS_SHARD_SIDS_BY_NODE`: entries separated by
+semicolons or newlines, each `node=prefix[,prefix...]`. A listed node's entry
+replaces `GALACTIC_CNI_NAT64_PREFIX` in its conflist; a node without an entry
+keeps the cell-wide list. For a site A whose shards translate
+`2001:db8:a:4000::/96` and a site B whose shards translate
+`2001:db8:b:4000::/96`:
+
+```yaml
+- name: GALACTIC_CNI_NAT64_PREFIX
+  value: "2001:db8:a:4000::/96"
+- name: GALACTIC_CNI_NAT64_PREFIX_BY_NODE
+  value: |
+    site-b-node-1=2001:db8:b:4000::/96
+    site-b-node-2=2001:db8:b:4000::/96
+```
+
+`galactic-cni init` matches entries against `NODE_NAME` and fails on an entry
+without `=`, an empty node name, a node listed twice, an entry with no
+prefixes, or a prefix that is not an IPv6 `/96`. The list takes effect when the
+node's `galactic-cni` pod restarts. The shard's `spec.nat64Prefix` is immutable,
+so change the node's list, not the shard's prefix.
+
+When a node routes a class its own shard does not translate, `galactic-cni`
+sets the shard's `NodeClassesServed` condition False with reason
+`ClassNotServed`, naming the class, and every dedicated-egress rule with a
+workload on that node reads `PlacementPinned` False with reason `PlacementGap`.
+When dedicated egress stops applying on the node, for example because it runs
+hashed egress mode, `galactic-cni` withdraws the gap: the condition becomes
+Unknown with reason `NotApplicable`.
+
+All `galactic-cni` pods share one ServiceAccount, so RBAC alone would let any
+node patch any shard's status. The `galactic-cni-shard-status`
+ValidatingAdmissionPolicy in `config/galactic-cni/status-policy.yaml` holds a
+node to the shard that targets the Node its token is bound to, and to that
+shard's `NodeClassesServed` condition: any other status field or condition must
+be unchanged. It needs Kubernetes 1.32 or later, where bound tokens carry the
+node name, and refuses a token that does not.
 
 **Must be set on the init container specifically, not the long-running
 `credential-refresh` container** — env vars don't propagate across

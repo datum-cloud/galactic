@@ -96,7 +96,12 @@ type Shard struct {
 	// Node is the node the shard runs on, spec.targetRef.name. A shard serves
 	// only the rules whose workload is on this node, so the entries sit on the
 	// shard the workload's own node reaches without leaving it.
-	Node       string
+	Node string
+	// ClassGap is the message of the shard's NodeClassesServed condition when it
+	// is False: the node routes a translation class the shard does not
+	// translate, so no workload on the node is placed on the shard. Empty when
+	// the condition is True or absent.
+	ClassGap   string
 	ServesIPv4 bool
 	ServesIPv6 bool
 	TenantArg  uint16

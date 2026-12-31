@@ -12,12 +12,16 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/vishvananda/netlink"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -49,6 +53,13 @@ type exitSnapshot struct {
 // exitInputs reads the objects dedicated placement is computed from.
 type exitInputs interface {
 	List(ctx context.Context) (exitSnapshot, error)
+}
+
+// shardConditionWriter writes a condition on a node's own EgressShard. The
+// inputs implement it when the node may write shard status; a node that cannot
+// still places workloads and only does not report the class gap.
+type shardConditionWriter interface {
+	SetShardCondition(ctx context.Context, shard *bgpv1alpha1.EgressShard, cond metav1.Condition) error
 }
 
 // exitTable is egress_dedicated_place and its locator set.
@@ -243,6 +254,7 @@ func (p *exitPlacement) sweep(ctx context.Context) (time.Time, error) {
 	)
 	p.localRows, p.localSIDs = nil, map[string]netip.Addr{}
 	p.placer.NotApplicable = p.notApplicable(snap.Shards)
+	p.reportClassGap(ctx, snap.Shards, p.placer.NotApplicable == "")
 	if len(rules) > 0 && p.placer.NotApplicable == "" {
 		if rows, ok := p.readLocalShards(); ok {
 			p.localRows = rows
@@ -270,6 +282,75 @@ func (p *exitPlacement) sweep(ctx context.Context) (time.Time, error) {
 			"unchanged", res.Unchanged)
 	}
 	return plan.Recheck, err
+}
+
+// reportClassGap records on the node's own EgressShard whether the shard
+// translates every class the node routes, in its NodeClassesServed condition.
+// A node whose prefix list differs from its shard's cannot place a workload on
+// the shard (see servesEveryClass), and the shard's rule controller reads the
+// condition to say so on each rule's status. It writes only when the condition
+// changes, and only once the shard has published its identity, so a shard that
+// has not filled its status yet is not reported as a gap. Where placement does
+// not apply (applies is false), a gap recorded earlier is withdrawn: the
+// condition becomes Unknown with reason NotApplicable, so a rule does not keep
+// reading PlacementGap for a node that places nothing.
+func (p *exitPlacement) reportClassGap(ctx context.Context, list []bgpv1alpha1.EgressShard, applies bool) {
+	w, ok := p.inputs.(shardConditionWriter)
+	if !ok {
+		return
+	}
+	for i := range list {
+		s := &list[i]
+		if !targetsNode(s.Spec.TargetRef, p.nodeName) || !s.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if _, ok := exitplacement.PublishedSIDIgnoringGate(s); !ok {
+			continue
+		}
+		want := metav1.Condition{
+			Type: bgpv1alpha1.ConditionTypeNodeClassesServed, Status: metav1.ConditionTrue,
+			Reason:  bgpv1alpha1.NodeClassesServedReasonServed,
+			Message: "the shard translates every class its node routes",
+		}
+		if !applies {
+			// Only a recorded gap is withdrawn. A node that never reported one
+			// has nothing to clear.
+			if have := meta.FindStatusCondition(s.Status.Conditions, want.Type); have == nil ||
+				have.Status != metav1.ConditionFalse {
+				continue
+			}
+			want.Status, want.Reason = metav1.ConditionUnknown, bgpv1alpha1.NodeClassesServedReasonNotApplicable
+			want.Message = "dedicated egress placement does not apply on this node"
+		} else if missing := unservedClasses(s.Status, p.classes); len(missing) > 0 {
+			want.Status, want.Reason = metav1.ConditionFalse, bgpv1alpha1.NodeClassesServedReasonClassNotServed
+			want.Message = fmt.Sprintf("the node routes %s, which the shard does not translate", strings.Join(missing, ", "))
+		}
+		if have := meta.FindStatusCondition(s.Status.Conditions, want.Type); have != nil &&
+			have.Status == want.Status && have.Reason == want.Reason && have.Message == want.Message {
+			continue
+		}
+		if err := w.SetShardCondition(ctx, s, want); err != nil {
+			slog.Warn("Could not record the node's translation classes on its EgressShard", "shard", s.Name, "err", err)
+			p.metrics.SweepError("dedicated")
+		}
+	}
+}
+
+// unservedClasses names the classes the shard with status does not translate:
+// "NAT66", or "NAT64 prefix <p>".
+func unservedClasses(status bgpv1alpha1.EgressShardStatus, classes []egressroutemap.TranslationClass) []string {
+	var out []string
+	for _, class := range classes {
+		if translates(status, class) {
+			continue
+		}
+		if class.NAT64 {
+			out = append(out, "NAT64 prefix "+class.Prefix.String())
+		} else {
+			out = append(out, "NAT66")
+		}
+	}
+	return out
 }
 
 // notApplicable says why dedicated egress does not apply on this node, or the
@@ -428,8 +509,38 @@ func (p *exitPlacement) report(plan exitplacement.Plan) {
 // cacheExitInputs lists the placement inputs from a controller-runtime cache.
 type cacheExitInputs struct {
 	reader         client.Reader
+	writer         client.Client
 	synced         atomic.Bool
 	shardNamespace string
+}
+
+// SetShardCondition writes cond on shard's status by server-side apply under
+// the field manager galactic-cni, so it never replaces a condition another
+// writer owns.
+func (c *cacheExitInputs) SetShardCondition(
+	ctx context.Context, shard *bgpv1alpha1.EgressShard, cond metav1.Condition,
+) error {
+	if c.writer == nil {
+		return errors.New("no client to write the EgressShard status")
+	}
+	cond.ObservedGeneration = shard.Generation
+	cond.LastTransitionTime = metav1.Now()
+	u := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": bgpv1alpha1.GroupVersion.String(),
+		"kind":       "EgressShard",
+		"metadata":   map[string]any{"name": shard.Name, "namespace": shard.Namespace},
+		"status": map[string]any{"conditions": []any{map[string]any{
+			"type": cond.Type, "status": string(cond.Status), "reason": cond.Reason, "message": cond.Message,
+			"observedGeneration": cond.ObservedGeneration,
+			"lastTransitionTime": cond.LastTransitionTime.UTC().Format(time.RFC3339),
+		}}},
+	}}
+	err := c.writer.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(u),
+		client.FieldOwner("galactic-cni"), client.ForceOwnership)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	return err
 }
 
 func (c *cacheExitInputs) List(ctx context.Context) (exitSnapshot, error) {
@@ -557,6 +668,12 @@ func startExitPlacementWatch(
 		}
 	}
 	inputs := &cacheExitInputs{reader: c, shardNamespace: shardNamespace}
+	if w, err := client.New(restConfig, client.Options{Scheme: scheme}); err != nil {
+		slog.Warn("Dedicated egress placement cannot write EgressShard status; a class gap shows only in the "+
+			"node metric and log", "err", err)
+	} else {
+		inputs.writer = w
+	}
 	go func() {
 		if err := c.Start(ctx); err != nil {
 			slog.Error("Dedicated egress watch stopped", "err", err)

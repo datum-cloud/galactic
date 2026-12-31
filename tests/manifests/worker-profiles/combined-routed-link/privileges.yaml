@@ -51,6 +51,7 @@ roles:
     - galactic.datumapis.com/bgpvrfinstances:update
     - galactic.datumapis.com/egressexitrules:list
     - galactic.datumapis.com/egressexitrules:watch
+    - galactic.datumapis.com/egressshards/status:patch
     - galactic.datumapis.com/egressshards:get
     - galactic.datumapis.com/egressshards:list
     - galactic.datumapis.com/egressshards:watch
