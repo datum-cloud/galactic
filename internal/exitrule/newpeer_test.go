@@ -49,13 +49,18 @@ func TestExplicitlyUnenforcedNeighbourMakesTheShardStopAdvertisingTheRule(t *tes
 }
 
 // An unmarked neighbour, as a plugin that could not write the source-check row
-// leaves it, refuses the rule at once: the shard stops advertising it with no
-// grace.
-func TestUnmarkedNeighbourMakesTheShardStopAdvertisingTheRuleAtOnce(t *testing.T) {
+// leaves it, keeps the rule for the rebind grace and then makes the shard stop
+// advertising it.
+func TestUnmarkedNeighbourMakesTheShardStopAdvertisingTheRuleAfterTheGrace(t *testing.T) {
 	e := newAdEnv(t, "a", allPrefixRule())
 	wantCall(t, e.settle(), allPrefixes)
 
 	e.create(siblingAdvertisement(""))
+	e.sync()
+	e.sync()
+	e.assertApplied(true)
+
+	e.clock.Add(3 * time.Minute)
 	e.sync()
 	e.sync()
 	e.assertApplied(false)
@@ -69,6 +74,8 @@ func TestUnmarkedNeighbourDoesNotReapplyARuleTheGateReleased(t *testing.T) {
 	wantCall(t, e.settle(), allPrefixes)
 
 	e.create(siblingAdvertisement(""))
+	e.sync()
+	e.clock.Add(3 * time.Minute)
 	e.sync()
 	e.sync()
 	e.assertApplied(false)

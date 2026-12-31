@@ -230,6 +230,10 @@ func resolve(
 		notEnforced("the attachment has not been examined by the source check yet", true)
 	case !isEnforced(&adv):
 		notEnforced("the source check is not enforced for the attachment yet", false)
+	case verdict.unmarked != "":
+		// A healthy neighbour not marked yet: a rule that holds entries keeps
+		// them for the rebind grace, a rule that holds none is refused.
+		notEnforced(verdict.unmarked, true)
 	default:
 		r.conds = append(r.conds, cond(bgpv1alpha1.EgressExitRuleConditionSourceCheckEnforced,
 			metav1.ConditionTrue, "Enforced",
@@ -268,14 +272,16 @@ type peerRef struct {
 // is not a tenant workload that can send from the rule's exit block, so it is
 // not a peer.
 //
-// A peer whose advertisement carries no source-check mark is refused at once,
-// like a peer with any other mark that is not enforced, an explicit "not
-// eligible" included. galactic-bgp writes the mark with the advertisement, so
-// an unmarked peer comes from a galactic-bgp that could not write the
-// source-check row, from one that predates this ordering, or from the first
-// attachment of a VPC on the node, which galactic-cni run marks. There is no
-// grace for it: the rule stays applied only for a neighbour that is marked
-// enforced.
+// A peer marked anything but enforced, an explicit "not eligible" included, is
+// refused at once. A peer whose advertisement carries no source-check mark yet
+// is reported apart, as unmarked: galactic-bgp writes the mark with the
+// advertisement, so an unmarked peer comes from a galactic-bgp that could not
+// write the source-check row (no sibling of the VPC was enforced, as while the
+// holder is being replaced), from one that predates this ordering, or from the
+// first attachment of a VPC on the node, which galactic-cni run marks. A rule
+// that holds no entries is never programmed beside it. A rule that holds
+// entries keeps them for the rebind grace only, so the daemon's pass can mark
+// the neighbour, and drops them when the grace ends.
 func uncheckedPeers(ctx context.Context, pc *peerChecker, ref peerRef) (peerVerdict, error) {
 	var v peerVerdict
 	list, err := pc.list(ctx, ref.router, ref.vrf)
@@ -284,7 +290,7 @@ func uncheckedPeers(ctx context.Context, pc *peerChecker, ref peerRef) (peerVerd
 	}
 	prefix := crdnames.VPCSegment(ref.vpc) + "-"
 	legacyIngress := crdnames.BGPAdvertisementName(ref.vpc, crdnames.LegacyIngressAttachment, ref.node)
-	var bad []string
+	var bad, unmarked []string
 	for i := range list {
 		a := &list[i]
 		if a.Name == ref.self || a.Name == legacyIngress {
@@ -293,7 +299,11 @@ func uncheckedPeers(ctx context.Context, pc *peerChecker, ref peerRef) (peerVerd
 		if !strings.HasPrefix(a.Name, prefix) || a.Labels[crdnames.LabelEdgeRoute] != "" {
 			continue
 		}
-		if !isEnforced(a) {
+		switch {
+		case isEnforced(a):
+		case a.Annotations[crdnames.AnnotationSourceCheckEligible] == "":
+			unmarked = append(unmarked, a.Name)
+		default:
 			bad = append(bad, a.Name)
 		}
 	}
@@ -302,12 +312,17 @@ func uncheckedPeers(ctx context.Context, pc *peerChecker, ref peerRef) (peerVerd
 		v.bad = fmt.Sprintf("%d other attachments of the VPC on this node are not source checked in enforce mode "+
 			"(%s); %s", len(bad), nameList(bad), shared)
 	}
+	if len(unmarked) > 0 {
+		v.unmarked = fmt.Sprintf("%d other attachments of the VPC on this node carry no source check mark yet "+
+			"(%s); %s", len(unmarked), nameList(unmarked), shared)
+	}
 	return v, nil
 }
 
-// peerVerdict is what the peer check found: bad names the peers that are not
-// enforced, which refuse the rule at once.
-type peerVerdict struct{ bad string }
+// peerVerdict is what the peer check found: bad names the peers marked but not
+// enforced, which refuse the rule at once; unmarked names the peers with no
+// mark yet, which the rebind grace covers for a rule that holds entries.
+type peerVerdict struct{ bad, unmarked string }
 
 // nameList lists up to three names, sorted, and counts the rest.
 func nameList(names []string) string {

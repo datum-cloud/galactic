@@ -28,22 +28,26 @@ func (e *env) create(obj *bgpv1alpha1.BGPAdvertisement) {
 }
 
 // A scale-up or a rolling update puts a sibling on the holder's node. An
-// advertisement with no mark refuses the rule on the first pass that sees it, and
-// drops its entries, with no grace. Once the sibling is marked enforced the rule
-// applies again.
-func TestSiblingUnmarkedDropsTheRuleAtOnce(t *testing.T) {
+// advertisement with no mark yet keeps the rule's entries for the rebind grace,
+// so the daemon's pass can mark it, and drops them when the grace ends. Once the
+// sibling is marked enforced the rule applies again.
+func TestSiblingUnmarkedKeepsTheEntriesForTheGraceThenDropsThem(t *testing.T) {
 	e := appliedRule(t)
 	e.create(siblingAdvertisement(""))
 	e.sync()
 	ent, _ := e.shardEntry("r1")
-	if ent.Applied || ent.Reason != ReasonSourceCheck || len(e.table.live()) != 0 {
+	if !ent.Applied || ent.Reason != ReasonRebindGrace || !e.table.live()[testPrefix] {
 		t.Fatalf("with an unmarked sibling: entry = %+v live = %v", ent, e.table.live())
 	}
-	if !strings.Contains(ent.Message, "1 other attachments") {
+	if !strings.Contains(ent.Message, "1 other attachments") || !strings.Contains(ent.Message, "no source check mark") {
 		t.Errorf("message = %q, want the unmarked sibling counted", ent.Message)
 	}
-	if next := e.ctl.next(); !next.IsZero() && next.Before(e.clock.Now().Add(time.Minute)) {
-		t.Errorf("a wake-up is armed for the sibling: next = %v", next)
+
+	e.clock.Add(3 * time.Minute)
+	e.sync()
+	ent, _ = e.shardEntry("r1")
+	if ent.Applied || ent.Reason != ReasonSourceCheck || len(e.table.live()) != 0 {
+		t.Fatalf("after the grace with the sibling still unmarked: entry = %+v live = %v", ent, e.table.live())
 	}
 
 	e.setEligible(advName(peerAttID), crdnames.AnnotationSourceCheckEnforcedValue)
@@ -92,16 +96,16 @@ func TestLegacyIngressAdvertisementDoesNotRefuseTheRule(t *testing.T) {
 	}
 }
 
-// An unmarked advertisement of a real attachment is refused at once, even when
-// the legacy ingress advertisement is present.
+// An unmarked advertisement of a real attachment counts as a neighbour, even
+// when the legacy ingress advertisement is present, which never does.
 func TestUnmarkedAttachmentIsStillRefusedBesideTheLegacyIngressAdvertisement(t *testing.T) {
 	e := appliedRule(t)
 	e.create(legacyIngressAdvertisement())
 	e.create(siblingAdvertisement(""))
 	e.sync()
 	ent, _ := e.shardEntry("r1")
-	if ent.Applied || ent.Reason != ReasonSourceCheck || len(e.table.live()) != 0 {
-		t.Fatalf("with an unmarked attachment: entry = %+v live = %v", ent, e.table.live())
+	if ent.Reason != ReasonRebindGrace {
+		t.Fatalf("with an unmarked attachment: entry = %+v", ent)
 	}
 	if !strings.Contains(ent.Message, "1 other attachments") || strings.Contains(ent.Message, "ingress") {
 		t.Errorf("message = %q, want only the real attachment counted", ent.Message)
