@@ -515,7 +515,13 @@ func vxLinkState(t *testing.T, n ns.NetNS, names ...string) string {
 				continue
 			}
 			a := l.Attrs()
-			s := fmt.Sprintf("%s: oper=%s qdisc=%q flags=%s", name, a.OperState, a.Qdisc, a.Flags)
+			var qdiscs []string
+			if qs, err := netlink.QdiscList(l); err == nil {
+				for _, q := range qs {
+					qdiscs = append(qdiscs, q.Type())
+				}
+			}
+			s := fmt.Sprintf("%s: oper=%s qdisc=%v flags=%s", name, a.OperState, qdiscs, a.Flags)
 			if st := a.Statistics; st != nil {
 				s += fmt.Sprintf(" tx=%d/%d/%d rx=%d/%d/%d (packets/dropped/errors)", st.TxPackets,
 					st.TxDropped, st.TxErrors, st.RxPackets, st.RxDropped, st.RxErrors)
