@@ -437,12 +437,6 @@ jobs:
           version: ${{ env.TASK_VERSION }}
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Install eBPF build dependencies
-        # go-licenses type-checks every package, and
-        # internal/plumbing/ebpf/prog needs its bpf2go output regenerated first.
-        timeout-minutes: 6
-        uses: ./.github/actions/install-ebpf-deps
-
       - name: Check NOTICE
         run: task test:notice
 
