@@ -130,8 +130,6 @@ func TestSeedTenantSource_UnenforcedVPCIsLeftToTheDaemon(t *testing.T) {
 	if rows, _ := table.ListBlocks(); len(rows) != 1 {
 		t.Fatalf("rows = %v, want the sibling's row only", rows)
 	}
-	// The unmarked advertisement that follows is announced, so an operator can
-	// tell it from one the daemon is late to mark.
 	if got := buf.String(); !strings.Contains(got, "without a source-check mark") ||
 		!strings.Contains(got, testAttachment) {
 		t.Errorf("logs = %q, want the unmarked publish named", got)

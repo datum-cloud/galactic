@@ -89,7 +89,7 @@ func TestRebindGraceNeverCoversAnUnenforcedPeer(t *testing.T) {
 // holder is being replaced is (no sibling was enforced to copy), does not drop
 // the entries the rebind grace holds. The grace stays bounded: when it ends the
 // entries go.
-func TestRebindGraceCoversAnUnmarkedNeighbour(t *testing.T) {
+func TestMissingHolderGraceSurvivesAnUnmarkedNeighbour(t *testing.T) {
 	e := appliedRule(t)
 	e.deleteHolder()
 	e.sync()

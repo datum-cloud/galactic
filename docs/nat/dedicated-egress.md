@@ -765,14 +765,14 @@ attachment owns. Its mode is `GALACTIC_CNI_TENANT_SOURCE_CHECK`: `off`,
    read `enforced`. Otherwise it reports `SourceCheckNotEnforced` and a
    warning event that names the attachments.
 4. **Roll out `galactic-cni` before the shard.** The shard gives a neighbour
-   marked anything but `enforced` no grace (see item 5), so every node that can
-   hold a dedicated address must run the `galactic-cni` that marks neighbours.
-   `galactic-bgp` writes a new attachment's row
-   with the enforce flag, attaches its egress program, and only then publishes
-   its advertisement already marked `enforced`. A scale-up next to a working rule therefore needs
-   no wait, and its sessions stay open. When the VPC has no enforced
-   attachment yet on the node, for example while the only enforced attachment
-   is being replaced, the advertisement is published unmarked, and
+   marked `false`, or `true` without `enforced`, no grace (see item 5), so
+   every node that can hold a dedicated address must run the `galactic-cni`
+   that marks neighbours. `galactic-bgp` writes a new attachment's row with the
+   enforce flag, attaches its egress program, and only then publishes its
+   advertisement already marked `enforced`. A scale-up next to a working rule
+   therefore needs no wait, and its sessions stay open. When the VPC has no
+   enforced attachment yet on the node, for example while the only enforced
+   attachment is being replaced, the advertisement is published unmarked, and
    `galactic-bgp` logs that it did. A new rule is refused until
    `galactic-cni run` has enforced the neighbour.
 5. **An unmarked neighbour gets the rebind grace.** A neighbour whose
