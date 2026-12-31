@@ -17,8 +17,10 @@ import (
 	"testing"
 )
 
+const flagIndex = "-index"
+
 func pkgList(n int) []string {
-	var p []string
+	p := make([]string, 0, n)
 	for i := range n {
 		p = append(p, fmt.Sprintf("go.datum.net/galactic/internal/p%03d", i))
 	}
@@ -26,10 +28,7 @@ func pkgList(n int) []string {
 }
 
 func flatten(shards [][]string) []string {
-	var all []string
-	for _, s := range shards {
-		all = append(all, s...)
-	}
+	all := slices.Concat(shards...)
 	slices.Sort(all)
 	return all
 }
@@ -83,7 +82,8 @@ func TestPartitionIsDeterministic(t *testing.T) {
 		}
 	}
 	shuffled := slices.Clone(pkgs)
-	rand.New(rand.NewSource(1)).Shuffle(len(shuffled), func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] })
+	rng := rand.New(rand.NewSource(1))
+	rng.Shuffle(len(shuffled), func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] })
 	if got := partition(shuffled, weights, 5); !reflect.DeepEqual(got, want) {
 		t.Fatal("input order changed the partition")
 	}
@@ -194,10 +194,10 @@ func TestMergeProfilesRejectsBadInput(t *testing.T) {
 
 func TestPlanCommandPrintsOneShard(t *testing.T) {
 	list := func([]string) ([]string, error) { return []string{"p/a", "p/b", "p/c", "p/d"}, nil }
-	var all []string
+	all := make([]string, 0, 4)
 	for i := range 2 {
 		var out, errb bytes.Buffer
-		if code := run([]string{"plan", "-shards", "2", "-index", fmt.Sprint(i), "./..."}, &out, &errb, list); code != 0 {
+		if code := run([]string{cmdPlan, "-shards", "2", flagIndex, fmt.Sprint(i), "./..."}, &out, &errb, list); code != 0 {
 			t.Fatalf("shard %d: exit %d: %s", i, code, errb.String())
 		}
 		all = append(all, strings.Fields(out.String())...)
@@ -211,8 +211,10 @@ func TestPlanCommandPrintsOneShard(t *testing.T) {
 func TestPlanCommandRejectsBadFlags(t *testing.T) {
 	list := func([]string) ([]string, error) { return nil, nil }
 	for _, args := range [][]string{
-		{}, {"plan"}, {"plan", "-shards", "2", "-index", "2", "./..."}, {"plan", "-shards", "0", "-index", "0", "./..."},
-		{"plan", "-shards", "2", "-index", "0"}, {"merge"}, {"nope"},
+		{}, {cmdPlan},
+		{cmdPlan, "-shards", "2", flagIndex, "2", "./..."},
+		{cmdPlan, "-shards", "0", flagIndex, "0", "./..."},
+		{cmdPlan, "-shards", "2", flagIndex, "0"}, {cmdMerge}, {"nope"},
 	} {
 		var out, errb bytes.Buffer
 		if code := run(args, &out, &errb, list); code == 0 {
@@ -226,7 +228,7 @@ func TestMergeCommandWritesFile(t *testing.T) {
 	a, b, out := filepath.Join(dir, "a"), filepath.Join(dir, "b"), filepath.Join(dir, "out")
 	_ = os.WriteFile(a, []byte("mode: atomic\nx.go:1.1,2.2 1 1\n"), 0o600)
 	_ = os.WriteFile(b, []byte("mode: atomic\ny.go:1.1,2.2 1 2\n"), 0o600)
-	if code := run([]string{"merge", "-o", out, a, b}, os.Stdout, os.Stderr, nil); code != 0 {
+	if code := run([]string{cmdMerge, "-o", out, a, b}, os.Stdout, os.Stderr, nil); code != 0 {
 		t.Fatalf("exit %d", code)
 	}
 	data, _ := os.ReadFile(out)

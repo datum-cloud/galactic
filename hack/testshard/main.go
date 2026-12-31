@@ -26,6 +26,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -41,32 +42,43 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, goList))
 }
 
-const usage = "usage: testshard plan -shards N -index I [-timings FILE] PATTERN...\n" +
-	"       testshard merge -o OUT PROFILE..."
+const (
+	cmdPlan  = "plan"
+	cmdMerge = "merge"
+
+	usage = "usage: testshard plan -shards N -index I [-timings FILE] PATTERN [PATTERN ...]\n" +
+		"       testshard merge -o OUT PROFILE [PROFILE ...]"
+)
+
+// say writes one line to w. Output to a closed or full stream has nowhere
+// better to be reported, so the write error is dropped.
+func say(w io.Writer, a ...any) {
+	_, _ = fmt.Fprintln(w, a...)
+}
 
 func run(args []string, stdout, stderr io.Writer, list func(patterns []string) ([]string, error)) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, usage)
+		say(stderr, usage)
 		return 2
 	}
 	var err error
 	switch args[0] {
-	case "plan":
+	case cmdPlan:
 		err = runPlan(args[1:], stdout, list)
-	case "merge":
+	case cmdMerge:
 		err = runMerge(args[1:])
 	default:
 		err = errors.New(usage)
 	}
 	if err != nil {
-		fmt.Fprintln(stderr, "testshard:", err)
+		say(stderr, "testshard:", err)
 		return 2
 	}
 	return 0
 }
 
 func runPlan(args []string, stdout io.Writer, list func([]string) ([]string, error)) error {
-	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
+	fs := flag.NewFlagSet(cmdPlan, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	shards := fs.Int("shards", 0, "number of shards")
 	index := fs.Int("index", -1, "zero-based shard to print")
@@ -92,7 +104,7 @@ func runPlan(args []string, stdout io.Writer, list func([]string) ([]string, err
 		return err
 	}
 	for _, p := range partition(pkgs, weights, *shards)[*index] {
-		fmt.Fprintln(stdout, p)
+		say(stdout, p)
 	}
 	return nil
 }
@@ -100,7 +112,8 @@ func runPlan(args []string, stdout io.Writer, list func([]string) ([]string, err
 func goList(patterns []string) ([]string, error) {
 	// -e keeps a package that fails to load (for example a missing generated
 	// file) in the list, so it fails in its shard rather than vanishing.
-	cmd := exec.Command("go", append([]string{"list", "-e", "-f", "{{.ImportPath}}"}, patterns...)...)
+	args := append([]string{"list", "-e", "-f", "{{.ImportPath}}"}, patterns...)
+	cmd := exec.CommandContext(context.Background(), "go", args...)
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {
@@ -192,7 +205,7 @@ func medianWeight(pkgs []string, weights map[string]float64) float64 {
 }
 
 func runMerge(args []string) error {
-	fs := flag.NewFlagSet("merge", flag.ContinueOnError)
+	fs := flag.NewFlagSet(cmdMerge, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	out := fs.String("o", "", "merged profile to write")
 	if err := fs.Parse(args); err != nil {
