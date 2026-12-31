@@ -25,6 +25,7 @@ Logging takes `--log-level` (`LOG_LEVEL`), without the `GALACTIC_NAT` prefix and
 | Exit drain limit      | `GALACTIC_NAT_EXIT_DRAIN_LIMIT`    | —                         | `5m`                                     | No       |
 | Exit hold drain       | `GALACTIC_NAT_EXIT_HOLD_DRAIN`     | —                         | `5m`                                     | No       |
 | Node egress mode      | `GALACTIC_NAT_NODE_EGRESS_MODE`    | —                         | `ordered`                                | No       |
+| Originate exit prefixes | `GALACTIC_NAT_ORIGINATE_EXIT_PREFIXES` | —                  | `false`                                  | No       |
 | Procfs sysctl root    | `GALACTIC_NAT_PROC_SYS_PATH`       | `--nat-proc-sys-path`     | `/proc/sys`                              | No       |
 | Worker socket         | `GALACTIC_NAT_WORKER_SOCKET`       | `--worker-socket`         | empty (off)                              | No       |
 | Worker token          | `GALACTIC_NAT_WORKER_TOKEN_FILE`   | `--worker-token-file`     | `/var/run/secrets/galactic-worker/token` | No       |
@@ -258,6 +259,8 @@ above the maximum, is refused at startup. The NAT64 and NAT66 paths translate de
 flows (see below).
 
 **`GALACTIC_NAT_EXIT_HOLD_DRAIN`** is no longer used by dedicated egress. A draining shard keeps its rules and advertises their prefixes with no hold, so nothing waits on this value. The shard still publishes it as `status.drainHold`, and a value of zero or above `1h` is refused at startup. See [active/active egress](active-active.md#dedicated-egress-placement).
+
+**`GALACTIC_NAT_ORIGINATE_EXIT_PREFIXES`**, when `true`, has the shard write, for each dedicated exit prefix it serves, a `Discard` `BGPStaticRoute` and a unicast `BGPAdvertisement` on the node's fabric router, and update or delete them on the same events as the rule's EVPN advertisement. The fabric router applies them only when a fabric release promotes a revision that contains them, so the border changes on the next release, not when the rule does. It defaults to `false`, and while it is off the shard removes any such objects it wrote. The shard's role needs `bgpstaticroutes` (see `config/galactic-nat/rbac.yaml`). What stays yours, such as the border export policy, is in [dedicated egress](dedicated-egress.md#let-the-shard-originate-the-route).
 
 **`GALACTIC_NAT_NODE_EGRESS_MODE`** is the egress mode of `galactic-cni` on the same node, `ordered` (the default) or `hashed`. It must match `GALACTIC_CNI_EGRESS_MODE` there. A node in hashed mode places no dedicated egress workload on its shard, so a shard set to `hashed` holds no dedicated rule: it removes the entries of every rule, advertises nothing for them, and for a workload on its node reports `Applied` and `PlacementPinned` False with reason `HashedEgressMode` on the rule. Any other value is refused at startup. The two settings are not checked against each other. A shard left at `ordered` on a hashed-mode node programs and advertises the rule while the node writes no row, so flows that the hash sends to that shard use the dedicated addresses and the rest use shared egress. A shard set to `hashed` on an ordered-mode node holds nothing, and the node reports a gap. See [dedicated egress](dedicated-egress.md#placement).
 

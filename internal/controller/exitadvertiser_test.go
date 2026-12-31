@@ -122,7 +122,7 @@ func TestExitAdvertiserOwnsEachObjectByItsShard(t *testing.T) {
 			t.Fatalf("%s owners = %v", adv.Name, adv.OwnerReferences)
 		}
 		o := adv.OwnerReferences[0]
-		if o.Kind != "EgressShard" || o.Name != exitTestShard || o.UID != exitTestUID ||
+		if o.Kind != exitOwnerKind || o.Name != exitTestShard || o.UID != exitTestUID ||
 			o.APIVersion != bgpv1alpha1.GroupVersion.String() {
 			t.Errorf("%s owner = %+v, want the EgressShard", adv.Name, o)
 		}

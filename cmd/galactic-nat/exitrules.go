@@ -194,7 +194,9 @@ func startExitRules(
 		Recorder: mgr.GetEventRecorder("galactic-nat"),
 		// The shard advertises a workload's exit prefixes through the same
 		// BGPAdvertisement path as its own address; see exitrule.Advertiser.
-		Advertiser:     exitAdvertiser{&controller.ExitAdvertiser{Client: mgr.GetClient(), NodeName: cfg.NodeName}},
+		Advertiser: exitAdvertiser{&controller.ExitAdvertiser{
+			Client: mgr.GetClient(), NodeName: cfg.NodeName, OriginateUnicast: cfg.OriginateExitPrefixes,
+		}},
 		Drain:          cfg.ExitDrainLimit,
 		Grace:          exitRebindGrace,
 		NodeEgressMode: cfg.NodeEgressMode,
@@ -202,7 +204,7 @@ func startExitRules(
 	poke := func(any) { loop.Kick() }
 	for _, obj := range []client.Object{
 		&bgpv1alpha1.EgressExitRule{}, &cloudv1alpha1.VPCAttachment{}, &bgpv1alpha1.BGPAdvertisement{},
-		&bgpv1alpha1.BGPRouter{}, &bgpv1alpha1.EgressShard{},
+		&bgpv1alpha1.BGPStaticRoute{}, &bgpv1alpha1.BGPRouter{}, &bgpv1alpha1.EgressShard{},
 	} {
 		inf, err := mgr.GetCache().GetInformer(ctx, obj, cache.BlockUntilSynced(false))
 		if err != nil {
