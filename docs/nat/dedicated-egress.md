@@ -554,16 +554,31 @@ router: the `BGPRouter` on that node that has a `routerClassName` and
 router originates nothing until it has one. A node with two is reported as an
 error and originates nothing.
 
-The shard withdraws a prefix on the same events that withdraw its EVPN
-advertisement: the rule is deleted, the prefix is removed or listed in
+The shard updates and deletes these objects on the same events that change its
+EVPN advertisement: the rule is deleted, the prefix is removed or listed in
 `suspendedPrefixes` (a removed prefix stays until its drain limit passes), the
 shard stops serving the rule because of a different selector, a failover or a
 deleted shard, dedicated egress is turned off, or the node runs in hashed
-mode. When the workload and its shard move to another node, the new node
-originates the prefix and the old one withdraws it. The advertisements carry a
-lease that the shard renews, so a shard that hangs stops attracting replies
-within three minutes. Turning the option off removes every object the shard
-wrote.
+mode. When the workload and its shard move to another node, the shard on the
+new node writes the objects and the shard on the old node deletes its own.
+Turning the option off deletes every object the shard wrote.
+
+Writing or deleting an object does not change what the border sees. The fabric
+router applies a `BGPStaticRoute` or `BGPAdvertisement` only when a fabric
+release promotes a revision that contains it (see
+[fabric routing](../fabric-routing/operations.md)), and a node still on the
+ConfigMap source ignores both objects. So the route appears, moves and
+disappears at the border on the next fabric release of each node involved, not
+when the rule changes. Until a release withdraws it, the old node keeps
+announcing a prefix whose rule was deleted or moved, and the new node does not
+announce it yet. Replies for an address that no shard serves are dropped, and
+replies for a moved address reach the old node and are dropped.
+
+The shard sets no lease on these advertisements, because the fabric compiler
+ignores `expiresAt`, and a lease renewed every minute would also produce a new
+fabric revision on every node each time. A shard that hangs therefore keeps its
+prefixes announced until the objects are deleted and a release applies the
+change.
 
 The option does not change what the section below says about your side:
 
@@ -572,7 +587,12 @@ The option does not change what the section below says about your side:
   an export policy on its peers unless the router class turns off
   `ebgpRequiresPolicy`;
 - each peer toward the border still needs the prefix in its export policy, and
-  your upstream's filter or IRR entry must allow it;
+  your upstream's filter or IRR entry must allow it. The export policy is the
+  only control over what leaves your network: the shard originates every prefix
+  of every rule it holds, including a prefix inside an aggregate you already
+  announce, and it checks none of them against an allocated pool. A rule with
+  a prefix you do not own would be announced unless the export policy refuses
+  it, so list only the prefixes you mean to announce;
 - a prefix longer than the upstream accepts needs a covering prefix, which the
   shard does not create;
 - the node must have a fabric router in its topology;

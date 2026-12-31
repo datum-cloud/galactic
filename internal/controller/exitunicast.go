@@ -112,9 +112,11 @@ func afiOf(p netip.Prefix) bgpv1alpha1.AFI {
 // fabric router and are owned by the shard's EgressShard.
 //
 // It creates and updates first and deletes last, like Apply, so a prefix that
-// stays is never withdrawn in between. The advertisements carry the same lease
-// as the EVPN ones, so a hung shard stops attracting replies; a static route has
-// no lease and attracts nothing once its advertisement is gone.
+// stays is never withdrawn in between. Neither object carries a lease: the
+// fabric compiler ignores expiresAt, and the revision digest covers the whole
+// advertisement, so a lease renewed every minute would cut a new fabric revision
+// on every node. The fabric router applies the objects only when a fabric release
+// promotes a revision that holds them.
 func (a *ExitAdvertiser) applyUnicast(ctx context.Context, shard ExitShard, ranks [][]netip.Prefix) error {
 	var prefixes []netip.Prefix
 	if a.OriginateUnicast {
@@ -248,8 +250,8 @@ func (a *ExitAdvertiser) writeUnicastRoutes(ctx context.Context, shard ExitShard
 }
 
 // writeUnicastAdvertisements creates the advertisements that are missing and
-// updates the ones that differ or whose lease needs renewal, and returns the
-// errors of the writes that failed.
+// updates the ones that differ, and returns the errors of the writes that
+// failed.
 func (a *ExitAdvertiser) writeUnicastAdvertisements(ctx context.Context, shard ExitShard,
 	want map[string]bgpv1alpha1.BGPAdvertisementSpec, have []bgpv1alpha1.BGPAdvertisement,
 ) []error {
@@ -257,12 +259,9 @@ func (a *ExitAdvertiser) writeUnicastAdvertisements(ctx context.Context, shard E
 	for i := range have {
 		cur[have[i].Name] = &have[i]
 	}
-	now := a.now()
-	expires := metav1.NewTime(now.Add(ExitLeaseTTL))
 	owner := exitOwnerReferences(shard)
 	var errs []error
 	for name, spec := range want {
-		spec.ExpiresAt = &expires
 		existing, ok := cur[name]
 		switch {
 		case !ok:
@@ -276,10 +275,10 @@ func (a *ExitAdvertiser) writeUnicastAdvertisements(ctx context.Context, shard E
 			if err := a.Client.Create(ctx, obj); err != nil && !apierrors.IsAlreadyExists(err) {
 				errs = append(errs, fmt.Errorf("create unicast BGPAdvertisement %s: %w", name, err))
 			}
-		case !exitAdvertisementCurrent(existing, spec, owner, now):
+		case !unicastAdvertisementCurrent(existing, spec, owner):
 			upd := existing.DeepCopy()
 			upd.Spec.RouterRef, upd.Spec.AddressFamily = spec.RouterRef, spec.AddressFamily
-			upd.Spec.Prefixes, upd.Spec.ExpiresAt = spec.Prefixes, spec.ExpiresAt
+			upd.Spec.Prefixes, upd.Spec.ExpiresAt = spec.Prefixes, nil
 			upd.OwnerReferences = owner
 			if err := a.Client.Update(ctx, upd); err != nil {
 				errs = append(errs, fmt.Errorf("update unicast BGPAdvertisement %s: %w", name, err))
@@ -295,4 +294,16 @@ func routeCurrent(cur *bgpv1alpha1.BGPStaticRoute, want bgpv1alpha1.BGPStaticRou
 	return cur.Spec.RouterRef == want.RouterRef && cur.Spec.AddressFamily == want.AddressFamily &&
 		cur.Spec.Destination == want.Destination && cur.Spec.Action == want.Action &&
 		kptr.Equal(cur.Spec.NextHop, want.NextHop) && slices.Equal(cur.OwnerReferences, owner)
+}
+
+// unicastAdvertisementCurrent reports whether cur already carries want and the
+// owner. A unicast advertisement has no lease, so one that still has an
+// expiresAt, from an earlier build, is not current and loses it.
+func unicastAdvertisementCurrent(cur *bgpv1alpha1.BGPAdvertisement, want bgpv1alpha1.BGPAdvertisementSpec,
+	owner []metav1.OwnerReference,
+) bool {
+	return cur.Spec.ExpiresAt == nil && cur.Spec.RouterRef == want.RouterRef &&
+		cur.Spec.AddressFamily == want.AddressFamily && slices.Equal(cur.Spec.Prefixes, want.Prefixes) &&
+		kptr.Equal(cur.Spec.LocalPreference, want.LocalPreference) && kptr.Equal(cur.Spec.MED, want.MED) &&
+		slices.Equal(cur.OwnerReferences, owner)
 }

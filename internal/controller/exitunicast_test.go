@@ -111,12 +111,54 @@ func TestExitAdvertiserOriginatesEachPrefixOnTheFabricRouter(t *testing.T) {
 			t.Fatalf("no advertisement %s in %v", name, advs)
 		}
 		if adv.Spec.RouterRef.Name != exitTestFabricRouter || adv.Spec.AddressFamily.SAFI != bgpv1alpha1.SAFIUnicast ||
-			!slices.Equal(adv.Spec.Prefixes, want) || adv.Spec.ExpiresAt == nil {
-			t.Errorf("%s = %+v, want unicast %v on the fabric router with a lease", name, adv.Spec, want)
+			!slices.Equal(adv.Spec.Prefixes, want) || adv.Spec.ExpiresAt != nil {
+			t.Errorf("%s = %+v, want unicast %v on the fabric router and no lease", name, adv.Spec, want)
 		}
 	}
 	if overlay := exitAdvertisements(t, c); len(overlay) != 1 {
 		t.Errorf("EVPN advertisements = %d, want the one overlay advertisement untouched", len(overlay))
+	}
+}
+
+// A unicast advertisement carries no lease, so renewing the EVPN advertisements
+// every minute leaves it untouched. Writing a lease would change the object the
+// fabric revision digest covers, and cut a new revision on every node each time.
+// One that an earlier build left with a lease loses it.
+func TestExitAdvertiserUnicastAdvertisementsNeverCarryALease(t *testing.T) {
+	a, c, shard, now := exitAdvertiserWith(t, interceptor.Funcs{}, exitFabricRouter(exitTestFabricRouter))
+	a.OriginateUnicast = true
+	ctx := context.Background()
+	ranks := [][]netip.Prefix{prefixes(exitTestPrefixV4)}
+	if err := a.Apply(ctx, shard, ranks); err != nil {
+		t.Fatal(err)
+	}
+	name := exitUnicastAdvertisementName(exitTestShard, false, 0)
+	_, advs := exitUnicastObjects(t, c)
+	before := advs[name]
+	for range 5 {
+		*now = now.Add(ExitLeaseRenew)
+		if err := a.Apply(ctx, shard, ranks); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, advs = exitUnicastObjects(t, c)
+	after := advs[name]
+	if after.ResourceVersion != before.ResourceVersion || after.Spec.ExpiresAt != nil {
+		t.Errorf("after five renewal periods: resourceVersion %s -> %s, expiresAt %v; want the object untouched",
+			before.ResourceVersion, after.ResourceVersion, after.Spec.ExpiresAt)
+	}
+
+	stale := after.DeepCopy()
+	lease := metav1.NewTime(now.Add(ExitLeaseTTL))
+	stale.Spec.ExpiresAt = &lease
+	if err := c.Update(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Apply(ctx, shard, ranks); err != nil {
+		t.Fatal(err)
+	}
+	if _, advs = exitUnicastObjects(t, c); advs[name].Spec.ExpiresAt != nil {
+		t.Errorf("a leftover lease was kept: %v", advs[name].Spec.ExpiresAt)
 	}
 }
 
