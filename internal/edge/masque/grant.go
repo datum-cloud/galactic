@@ -65,6 +65,10 @@ type Grant struct {
 	SingleRequest bool
 }
 
+// SessionBits is the length of a workload session's prefix. The session alone
+// uses it, so no reconnect claims its route again, as a connector's does.
+const SessionBits = 112
+
 // Authorizer authenticates a CONNECT-IP request's credential and authorizes
 // it for the VPC the request selects, and keeps each issued grant current
 // while its request is open.

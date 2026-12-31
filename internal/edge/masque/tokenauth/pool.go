@@ -11,11 +11,13 @@ import (
 	"math/rand/v2"
 	"net/netip"
 	"time"
+
+	"go.datum.net/galactic/internal/edge/masque"
 )
 
 const (
 	// sessionBits is the length of each session's prefix.
-	sessionBits = 112
+	sessionBits = masque.SessionBits
 	// maxScan bounds how many /112s one take examines, so a nearly full pool
 	// fails fast instead of scanning every prefix.
 	maxScan = 1 << 16

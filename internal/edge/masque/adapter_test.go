@@ -136,6 +136,30 @@ type harness struct {
 	// stalled counts the EdgeRoute calls stallRoutes has held, by verb and
 	// route name, such as "create/" + name.
 	stalled map[string]int
+	// onRoute, when set, makes each EdgeRoute read, create, update and delete
+	// of the adapter: call makes the call it replaces.
+	onRoute func(verb, name string, call func() error) error
+	// beforeDelete, when set, runs once before the adapter's next delete of an
+	// EdgeRoute.
+	beforeDelete func()
+}
+
+// routeCall makes call through onRoute, when that is set and obj is an
+// EdgeRoute.
+func (h *harness) routeCall(verb string, obj client.Object, name string, call func() error) error {
+	h.mu.Lock()
+	on := h.onRoute
+	h.mu.Unlock()
+	if _, ok := obj.(*galacticv1alpha1.EdgeRoute); !ok || on == nil {
+		return call()
+	}
+	return on(verb, name, call)
+}
+
+func (h *harness) setOnRoute(f func(verb, name string, call func() error) error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.onRoute = f
 }
 
 // routeWrite holds an EdgeRoute verb call on the route named name while
@@ -227,24 +251,29 @@ func newHarness(t *testing.T) *harness {
 				if _, ok := obj.(*galacticv1alpha1.EdgeAttachment); ok && h.finalizeAttachments {
 					obj.SetFinalizers([]string{galacticv1alpha1.EdgeAttachmentFinalizer})
 				}
-				return c.Create(ctx, obj, opts...)
+				return h.routeCall("create", obj, obj.GetName(), func() error { return c.Create(ctx, obj, opts...) })
 			},
 			Update: func(ctx context.Context, c client.WithWatch, obj client.Object,
 				opts ...client.UpdateOption) error {
 				if err := h.routeWrite(ctx, "update", obj); err != nil {
 					return err
 				}
-				err := c.Update(ctx, obj, opts...)
+				err := h.routeCall("update", obj, obj.GetName(), func() error { return c.Update(ctx, obj, opts...) })
 				if rt, ok := obj.(*galacticv1alpha1.EdgeRoute); ok && err == nil && rt.Spec.Claim != nil &&
 					rt.Spec.Claim.Released {
 					h.record("claim released")
 				}
 				return err
 			},
-			// The fake API server ignores a delete's UID precondition;
-			// this enforces it as the real one does.
+			// The fake API server ignores a delete's preconditions; this
+			// enforces them as the real one does.
 			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object,
 				opts ...client.DeleteOption) error {
+				if _, ok := obj.(*galacticv1alpha1.EdgeRoute); ok && h.beforeDelete != nil {
+					f := h.beforeDelete
+					h.beforeDelete = nil
+					f()
+				}
 				do := &client.DeleteOptions{}
 				do.ApplyOptions(opts)
 				if do.Preconditions != nil && do.Preconditions.UID != nil {
@@ -252,12 +281,13 @@ func newHarness(t *testing.T) *harness {
 					if err := c.Get(ctx, client.ObjectKeyFromObject(obj), cur); err != nil {
 						return err
 					}
-					if cur.GetUID() != *do.Preconditions.UID {
+					if v := do.Preconditions.ResourceVersion; cur.GetUID() != *do.Preconditions.UID ||
+						v != nil && *v != cur.GetResourceVersion() {
 						return apierrors.NewConflict(schema.GroupResource{}, obj.GetName(),
-							errors.New("UID precondition failed"))
+							errors.New("precondition failed"))
 					}
 				}
-				err := c.Delete(ctx, obj, opts...)
+				err := h.routeCall("delete", obj, obj.GetName(), func() error { return c.Delete(ctx, obj, opts...) })
 				if _, ok := obj.(*galacticv1alpha1.EdgeAttachment); ok && err == nil {
 					h.record("attachment deleted")
 				}

@@ -274,6 +274,8 @@ var (
 		"Open MASQUE requests, by state: admitted, programmed or forwarding.", []string{labelState}, nil)
 	leaseHeldDesc = prometheus.NewDesc("galactic_masque_lease_held",
 		"1 while the provider instance holds a valid lease, otherwise 0.", nil, nil)
+	routesFinishingDesc = prometheus.NewDesc("galactic_masque_routes_finishing",
+		"Routes of ended workload sessions still being cleaned up.", nil, nil)
 )
 
 // live holds the started adapters the collector reads; a process runs one,
@@ -303,11 +305,12 @@ type collector struct{}
 func (collector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- requestsDesc
 	ch <- leaseHeldDesc
+	ch <- routesFinishingDesc
 }
 
 func (collector) Collect(ch chan<- prometheus.Metric) {
 	counts := map[string]int{stateAdmitted: 0, stateProgrammed: 0, stateForwarding: 0}
-	held := 0
+	held, finishing := 0, 0
 	live.Lock()
 	for a := range live.adapters {
 		if _, ok := a.heldLease(); ok {
@@ -317,6 +320,11 @@ func (collector) Collect(ch chan<- prometheus.Metric) {
 		for _, s := range a.sessions {
 			counts[s.state()]++
 		}
+		for _, r := range a.routes {
+			if r.finish.on {
+				finishing++
+			}
+		}
 		a.mu.Unlock()
 	}
 	live.Unlock()
@@ -324,6 +332,7 @@ func (collector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(requestsDesc, prometheus.GaugeValue, float64(n), state)
 	}
 	ch <- prometheus.MustNewConstMetric(leaseHeldDesc, prometheus.GaugeValue, float64(min(held, 1)))
+	ch <- prometheus.MustNewConstMetric(routesFinishingDesc, prometheus.GaugeValue, float64(finishing))
 }
 
 // state returns the request's state. The caller holds Adapter.mu.

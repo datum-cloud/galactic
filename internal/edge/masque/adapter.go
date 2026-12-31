@@ -178,6 +178,8 @@ type Adapter struct {
 	// object of this pod.
 	events wake.Broadcast
 	checks *wake.Trigger
+	// finishes wakes the finish loop.
+	finishes *wake.Trigger
 	// watches is the set of watches Run started, or nil before it.
 	watches atomic.Pointer[wake.Set]
 }
@@ -230,14 +232,15 @@ func New(cfg Config) (*Adapter, error) {
 		sessions: map[uint64]*session{}, pending: map[string]bool{}, deferred: map[string]Grant{},
 		revokedAt: map[string]uint64{}, retiredAt: map[string]time.Time{}, graced: map[string]*graceTimer{},
 		after:  func(d time.Duration, f func()) func() bool { return time.AfterFunc(d, f).Stop },
-		checks: wake.NewTrigger(),
+		checks: wake.NewTrigger(), finishes: wake.NewTrigger(),
 	}
 	a.stop, a.cancelStop = context.WithCancel(context.Background())
 	return a, nil
 }
 
-// Start registers the pod's EdgeInstance and adopts the attachments an
-// earlier process of the same pod left behind. An adopted attachment is
+// Start registers the pod's EdgeInstance and adopts what an earlier process
+// of the same pod left behind: its attachments, and the routes of its
+// workload sessions, which the finish loop deletes. An adopted attachment is
 // idle: it is served again when a request names its service, and deleted
 // otherwise. Start restores no forwarding permission: every route is
 // claimed again under the lease this process acquires.
@@ -280,6 +283,9 @@ func (a *Adapter) Start(ctx context.Context) error {
 		}
 		a.log.Info("adopted attachment", "attachment", att.Name)
 	}
+	if err := a.adoptRoutes(ctx); err != nil {
+		return err
+	}
 	a.log.Info("instance registered", "instanceName", inst.Name)
 	track(a)
 	return nil
@@ -306,7 +312,10 @@ func (a *Adapter) Run(ctx context.Context) error {
 		renewErr <- err
 	}()
 	set := wake.NewSet(watcher, a.wakeAll, a.watchList()...)
-	set.Changed = a.wakeAll
+	set.Changed = func() {
+		a.wakeAll()
+		a.watchesChanged()
+	}
 	a.watches.Store(set)
 	set.Start(ctx)
 	checked := make(chan struct{})
@@ -324,8 +333,14 @@ func (a *Adapter) Run(ctx context.Context) error {
 				return err
 			}}).Run(ctx)
 	}()
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		(&wake.Loop{Trigger: a.finishes, Deadline: a.nextFinish, Pass: a.finishPass}).Run(ctx)
+	}()
 	<-ctx.Done()
 	<-checked
+	<-finished
 	return <-renewErr
 }
 
@@ -360,6 +375,8 @@ func (a *Adapter) watchList() []*wake.Watch {
 				if !ok {
 					return false
 				}
+				// This only schedules a read: the finish loop decides by that.
+				a.routeChanged(rt.Name)
 				if rt.Spec.Claim != nil && rt.Spec.Claim.HolderPodUID == a.cfg.Pod.UID {
 					return true
 				}
@@ -465,6 +482,7 @@ func (a *Adapter) setLease(l *claim.Lease) {
 		a.deadline.Store(int64(l.Deadline))
 	}
 	a.lease.Store(l)
+	a.finishes.Fire()
 	changed := previous == nil || l == nil || previous.Key != l.Key || previous.Holder != l.Holder ||
 		previous.Epoch != l.Epoch || previous.Incarnation != l.Incarnation
 	if changed && a.listener != nil && a.listener.cfg.Invalidate != nil {
@@ -955,7 +973,9 @@ func (a *Adapter) Shutdown(ctx context.Context) error {
 	errs = append(errs, a.retireErrs...)
 	routes := make([]*route, 0, len(a.routes))
 	for _, r := range a.routes {
-		routes = append(routes, r)
+		if !r.released {
+			routes = append(routes, r)
+		}
 	}
 	atts := make([]*attachment, 0, len(a.attachments))
 	for _, e := range a.attachments {

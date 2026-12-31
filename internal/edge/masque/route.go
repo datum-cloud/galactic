@@ -55,6 +55,13 @@ type route struct {
 	claimLease claim.Lease
 	// gen increments whenever the route stops being active.
 	gen uint64
+	// released is set once the release of the route's current claim is stored.
+	released bool
+	// unanswered is when a write of the claim last ended without an answer, on
+	// the lease clock, or zero.
+	unanswered time.Duration
+	// finish is the finish loop's part, for a workload session's route.
+	finish finishing
 }
 
 // acquireRoute claims the route of g's prefix for e and waits until core
@@ -69,6 +76,7 @@ func (a *Adapter) acquireRoute(ctx context.Context, g *Grant, e *attachment) (*r
 		a.routes[name] = r
 	}
 	r.refs++
+	r.finish = finishing{}
 	a.mu.Unlock()
 
 	if err := a.claim(ctx, g, e, r); err != nil {
@@ -133,6 +141,7 @@ func (a *Adapter) claimOnce(ctx context.Context, g *Grant, e *attachment, r *rou
 		// requests admitted under the accepted one stop first.
 		a.deactivate(r, reasonRouteMoved)
 	}
+	r.released = false
 	a.mu.Unlock()
 	if !served {
 		return waiting{}, fmt.Errorf("attachment %s stopped serving", e.name)
@@ -159,6 +168,9 @@ func (a *Adapter) claimOnce(ctx context.Context, g *Grant, e *attachment, r *rou
 	case apierrors.IsConflict(err), apierrors.IsAlreadyExists(err):
 		return waiting{state: "route changed concurrently", retry: true}, nil
 	case err != nil:
+		a.mu.Lock()
+		r.unanswered = a.cfg.Claims.Clock()
+		a.mu.Unlock()
 		return waiting{state: "route not claimed: " + err.Error(), retry: true}, nil
 	}
 	a.mu.Lock()
@@ -251,8 +263,14 @@ func (a *Adapter) dropRoute(r *route) bool {
 }
 
 // releaseUnused releases r's claim and forgets r, unless a request has
-// taken r since its last reference was dropped.
+// taken r since its last reference was dropped. A workload session's route is
+// kept instead, whatever came of the release, until the finish loop has
+// deleted its EdgeRoute.
 func (a *Adapter) releaseUnused(ctx context.Context, r *route) {
+	session := r.prefix.Bits() == SessionBits
+	if session {
+		defer a.finishLater(r)
+	}
 	if err := r.prep.lock(ctx); err != nil {
 		a.log.Warn("could not release route claim; core revokes it with the lease", "route", r.name, "error", err)
 		return
@@ -269,7 +287,7 @@ func (a *Adapter) releaseUnused(ctx context.Context, r *route) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if r.refs == 0 && a.routes[r.name] == r {
+	if !session && r.refs == 0 && a.routes[r.name] == r {
 		delete(a.routes, r.name)
 	}
 }
@@ -308,6 +326,7 @@ func (a *Adapter) releaseClaim(ctx context.Context, r *route) error {
 		case errors.Is(err, provider.ErrNotHolder):
 			return nil
 		case err == nil:
+			a.setReleased(r)
 			a.log.Info("route released", "route", r.name)
 			return nil
 		case !apierrors.IsConflict(err):
@@ -315,6 +334,13 @@ func (a *Adapter) releaseClaim(ctx context.Context, r *route) error {
 		}
 	}
 	return fmt.Errorf("release route %s: it kept changing", r.name)
+}
+
+// setReleased records that the release of r's current claim is stored.
+func (a *Adapter) setReleased(r *route) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	r.released = true
 }
 
 // checkRoute ends the requests on r once core no longer accepts its claim.

@@ -50,7 +50,9 @@ func scrape(t *testing.T) (map[string]float64, float64) {
 			t.Fatal(err)
 		}
 		if len(pb.GetLabel()) == 0 {
-			held = pb.GetGauge().GetValue()
+			if m.Desc() == leaseHeldDesc {
+				held = pb.GetGauge().GetValue()
+			}
 			continue
 		}
 		states[pb.GetLabel()[0].GetValue()] = pb.GetGauge().GetValue()
