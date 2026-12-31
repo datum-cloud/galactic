@@ -147,8 +147,8 @@ func TestNATConfigOriginateExitPrefixes(t *testing.T) {
 		want bool
 	}{
 		{"DefaultOff", "", false},
-		{"On", "true", true},
-		{"Off", "false", false},
+		{"On", testBoolTrue, true},
+		{"Off", testBoolFalse, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

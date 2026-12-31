@@ -19,13 +19,18 @@ import (
 	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 )
 
-const exitTestFabricRouter = "node-a-fabric"
+const (
+	exitTestFabricRouter = "node-a-fabric"
+	exitTestPrefixV6     = "2001:db8:b::/96"
+	exitTestPrefixV4     = "203.0.113.0/24"
+	exitTestPrefixHost   = "198.51.100.7/32"
+)
 
-func exitFabricRouter(name, node string) *bgpv1alpha1.BGPRouter {
+func exitFabricRouter(name string) *bgpv1alpha1.BGPRouter {
 	return &bgpv1alpha1.BGPRouter{
 		ObjectMeta: metav1.ObjectMeta{Namespace: testNAT66Namespace, Name: name},
 		Spec: bgpv1alpha1.BGPRouterSpec{
-			TargetRef:       bgpv1alpha1.TargetRef{Kind: "Node", Name: node},
+			TargetRef:       bgpv1alpha1.TargetRef{Kind: bindingTargetKind, Name: testNAT66NodeA},
 			RouterClassName: ptr("fabric-frr"),
 			Plane:           ptr(bgpv1alpha1.BGPRoutingPlaneUnderlay),
 		},
@@ -36,7 +41,7 @@ func exitFabricRouter(name, node string) *bgpv1alpha1.BGPRouter {
 // next to the node's EVPN router.
 func originatingAdvertiser(t *testing.T, objs ...client.Object) (*ExitAdvertiser, client.Client, ExitShard) {
 	t.Helper()
-	a, c, shard := exitAdvertiserFixture(t, append(objs, exitFabricRouter(exitTestFabricRouter, testNAT66NodeA))...)
+	a, c, shard := exitAdvertiserFixture(t, append(objs, exitFabricRouter(exitTestFabricRouter))...)
 	a.OriginateUnicast = true
 	return a, c, shard
 }
@@ -46,11 +51,12 @@ func exitUnicastObjects(t *testing.T, c client.Client) (map[string]bgpv1alpha1.B
 ) {
 	t.Helper()
 	var routes bgpv1alpha1.BGPStaticRouteList
-	if err := c.List(context.Background(), &routes, client.MatchingLabels{LabelExitUnicastShard: exitTestShard}); err != nil {
+	byShard := client.MatchingLabels{LabelExitUnicastShard: exitTestShard}
+	if err := c.List(context.Background(), &routes, byShard); err != nil {
 		t.Fatal(err)
 	}
 	var advs bgpv1alpha1.BGPAdvertisementList
-	if err := c.List(context.Background(), &advs, client.MatchingLabels{LabelExitUnicastShard: exitTestShard}); err != nil {
+	if err := c.List(context.Background(), &advs, byShard); err != nil {
 		t.Fatal(err)
 	}
 	r := map[string]bgpv1alpha1.BGPStaticRoute{}
@@ -69,7 +75,7 @@ func exitUnicastObjects(t *testing.T, c client.Client) (map[string]bgpv1alpha1.B
 // same prefixes per family. Nothing lands on the node's EVPN router.
 func TestExitAdvertiserOriginatesEachPrefixOnTheFabricRouter(t *testing.T) {
 	a, c, shard := originatingAdvertiser(t)
-	ranks := [][]netip.Prefix{prefixes("203.0.113.0/24", "198.51.100.7/32", "2001:db8:b::/96")}
+	ranks := [][]netip.Prefix{prefixes(exitTestPrefixV4, exitTestPrefixHost, exitTestPrefixV6)}
 	if err := a.Apply(context.Background(), shard, ranks); err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +84,7 @@ func TestExitAdvertiserOriginatesEachPrefixOnTheFabricRouter(t *testing.T) {
 		t.Fatalf("static routes = %d, want one per prefix", len(routes))
 	}
 	for dest, afi := range map[string]bgpv1alpha1.AFI{
-		"203.0.113.0/24": bgpv1alpha1.AFIIPv4, "198.51.100.7/32": bgpv1alpha1.AFIIPv4, "2001:db8:b::/96": bgpv1alpha1.AFIIPv6,
+		exitTestPrefixV4: bgpv1alpha1.AFIIPv4, exitTestPrefixHost: bgpv1alpha1.AFIIPv4, exitTestPrefixV6: bgpv1alpha1.AFIIPv6,
 	} {
 		r, ok := routes[dest]
 		if !ok {
@@ -88,7 +94,8 @@ func TestExitAdvertiserOriginatesEachPrefixOnTheFabricRouter(t *testing.T) {
 			r.Spec.Action != bgpv1alpha1.BGPStaticRouteDiscard || r.Spec.NextHop != nil {
 			t.Errorf("route %s = %+v, want a Discard route on the fabric router", dest, r.Spec)
 		}
-		if len(r.OwnerReferences) != 1 || r.OwnerReferences[0].Kind != "EgressShard" || r.OwnerReferences[0].UID != exitTestUID {
+		if len(r.OwnerReferences) != 1 || r.OwnerReferences[0].Kind != exitOwnerKind ||
+			r.OwnerReferences[0].UID != exitTestUID {
 			t.Errorf("route %s owners = %v, want the EgressShard", dest, r.OwnerReferences)
 		}
 	}
@@ -96,8 +103,8 @@ func TestExitAdvertiserOriginatesEachPrefixOnTheFabricRouter(t *testing.T) {
 		t.Fatalf("unicast advertisements = %d, want one per family", len(advs))
 	}
 	for name, want := range map[string][]bgpv1alpha1.Prefix{
-		exitUnicastAdvertisementName(exitTestShard, false, 0): {"198.51.100.7/32", "203.0.113.0/24"},
-		exitUnicastAdvertisementName(exitTestShard, true, 0):  {"2001:db8:b::/96"},
+		exitUnicastAdvertisementName(exitTestShard, false, 0): {exitTestPrefixHost, exitTestPrefixV4},
+		exitUnicastAdvertisementName(exitTestShard, true, 0):  {exitTestPrefixV6},
 	} {
 		adv, ok := advs[name]
 		if !ok {
@@ -119,20 +126,21 @@ func TestExitAdvertiserOriginatesEachPrefixOnTheFabricRouter(t *testing.T) {
 func TestExitAdvertiserWithdrawsUnicastWhenAPrefixLeaves(t *testing.T) {
 	a, c, shard := originatingAdvertiser(t)
 	ctx := context.Background()
-	if err := a.Apply(ctx, shard, [][]netip.Prefix{prefixes("203.0.113.0/24", "2001:db8:b::/96", "198.51.100.7/32")}); err != nil {
+	all := prefixes(exitTestPrefixV4, exitTestPrefixV6, exitTestPrefixHost)
+	if err := a.Apply(ctx, shard, [][]netip.Prefix{all}); err != nil {
 		t.Fatal(err)
 	}
 	// One prefix leaves (a suspended prefix or a deleted rule): its route goes,
 	// the rest stay.
-	if err := a.Apply(ctx, shard, [][]netip.Prefix{prefixes("203.0.113.0/24", "2001:db8:b::/96")}); err != nil {
+	if err := a.Apply(ctx, shard, [][]netip.Prefix{prefixes(exitTestPrefixV4, exitTestPrefixV6)}); err != nil {
 		t.Fatal(err)
 	}
 	routes, advs := exitUnicastObjects(t, c)
-	if _, ok := routes["198.51.100.7/32"]; ok || len(routes) != 2 {
+	if _, ok := routes[exitTestPrefixHost]; ok || len(routes) != 2 {
 		t.Errorf("routes = %v, want only the two prefixes still served", routes)
 	}
 	v4 := advs[exitUnicastAdvertisementName(exitTestShard, false, 0)]
-	if !slices.Equal(v4.Spec.Prefixes, []bgpv1alpha1.Prefix{"203.0.113.0/24"}) {
+	if !slices.Equal(v4.Spec.Prefixes, []bgpv1alpha1.Prefix{exitTestPrefixV4}) {
 		t.Errorf("IPv4 advertisement prefixes = %v, want only 203.0.113.0/24", v4.Spec.Prefixes)
 	}
 	// The shard stops serving the rule (deselected, failed over, gate off): the
@@ -155,10 +163,10 @@ func TestExitAdvertiserUnicastWritesBeforeItDeletes(t *testing.T) {
 			deleted = append(deleted, fmt.Sprintf("%T", obj))
 			return cl.Delete(ctx, obj, opts...)
 		},
-	}, exitFabricRouter(exitTestFabricRouter, testNAT66NodeA))
+	}, exitFabricRouter(exitTestFabricRouter))
 	a.OriginateUnicast = true
 	ctx := context.Background()
-	if err := a.Apply(ctx, shard, [][]netip.Prefix{prefixes("203.0.113.0/24")}); err != nil {
+	if err := a.Apply(ctx, shard, [][]netip.Prefix{prefixes(exitTestPrefixV4)}); err != nil {
 		t.Fatal(err)
 	}
 	deleted = nil
@@ -176,20 +184,21 @@ func TestExitAdvertiserUnicastWritesBeforeItDeletes(t *testing.T) {
 	fail := errors.New("write refused")
 	a2, c2, shard2, _ := exitAdvertiserWith(t, interceptor.Funcs{
 		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-			if _, ok := obj.(*bgpv1alpha1.BGPStaticRoute); ok && obj.GetName() == exitUnicastRouteName(exitTestShard, netip.MustParsePrefix("198.51.100.0/24")) {
+			refused := exitUnicastRouteName(exitTestShard, netip.MustParsePrefix("198.51.100.0/24"))
+			if _, ok := obj.(*bgpv1alpha1.BGPStaticRoute); ok && obj.GetName() == refused {
 				return fail
 			}
 			return cl.Create(ctx, obj, opts...)
 		},
-	}, exitFabricRouter(exitTestFabricRouter, testNAT66NodeA))
+	}, exitFabricRouter(exitTestFabricRouter))
 	a2.OriginateUnicast = true
-	if err := a2.Apply(ctx, shard2, [][]netip.Prefix{prefixes("203.0.113.0/24")}); err != nil {
+	if err := a2.Apply(ctx, shard2, [][]netip.Prefix{prefixes(exitTestPrefixV4)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := a2.Apply(ctx, shard2, [][]netip.Prefix{prefixes("198.51.100.0/24")}); !errors.Is(err, fail) {
 		t.Fatalf("Apply error = %v, want the refused write", err)
 	}
-	if routes, _ := exitUnicastObjects(t, c2); len(routes) != 1 || routes["203.0.113.0/24"].Name == "" {
+	if routes, _ := exitUnicastObjects(t, c2); len(routes) != 1 || routes[exitTestPrefixV4].Name == "" {
 		t.Errorf("routes = %v, want the old route kept after a failed write", routes)
 	}
 }
@@ -199,7 +208,7 @@ func TestExitAdvertiserUnicastWritesBeforeItDeletes(t *testing.T) {
 func TestExitAdvertiserOriginatesNothingWithTheOptionOff(t *testing.T) {
 	a, c, shard := originatingAdvertiser(t)
 	ctx := context.Background()
-	ranks := [][]netip.Prefix{prefixes("203.0.113.0/24", "2001:db8:b::/96")}
+	ranks := [][]netip.Prefix{prefixes(exitTestPrefixV4, exitTestPrefixV6)}
 	if err := a.Apply(ctx, shard, ranks); err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +227,7 @@ func TestExitAdvertiserOriginatesNothingWithTheOptionOff(t *testing.T) {
 	}
 
 	// And a fresh advertiser with the option off never creates any.
-	b, c2, shard2 := exitAdvertiserFixture(t, exitFabricRouter(exitTestFabricRouter, testNAT66NodeA))
+	b, c2, shard2 := exitAdvertiserFixture(t, exitFabricRouter(exitTestFabricRouter))
 	if err := b.Apply(ctx, shard2, ranks); err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +241,7 @@ func TestExitAdvertiserOriginatesNothingWithTheOptionOff(t *testing.T) {
 // originates nothing, and one with two fabric routers reports it.
 func TestExitAdvertiserPicksOnlyTheFabricRouter(t *testing.T) {
 	ctx := context.Background()
-	ranks := [][]netip.Prefix{prefixes("203.0.113.0/24")}
+	ranks := [][]netip.Prefix{prefixes(exitTestPrefixV4)}
 
 	a, c, shard := exitAdvertiserFixture(t) // the EVPN router only
 	a.OriginateUnicast = true
@@ -243,13 +252,13 @@ func TestExitAdvertiserPicksOnlyTheFabricRouter(t *testing.T) {
 		t.Errorf("a node with no fabric router got %d routes, %d advertisements", len(routes), len(advs))
 	}
 
-	other := exitFabricRouter("node-a-fabric-two", testNAT66NodeA)
+	other := exitFabricRouter("node-a-fabric-two")
 	b, _, shardB := originatingAdvertiser(t, other)
 	if err := b.Apply(ctx, shardB, ranks); !errors.Is(err, errAmbiguousFabricRouter) {
 		t.Errorf("two fabric routers: error = %v, want an ambiguity error", err)
 	}
 
-	overlayOnly := exitFabricRouter("not-fabric", testNAT66NodeA)
+	overlayOnly := exitFabricRouter("not-fabric")
 	overlayOnly.Spec.Plane = ptr(bgpv1alpha1.BGPRoutingPlaneOverlay)
 	d, c4, shardD := exitAdvertiserFixture(t, overlayOnly)
 	d.OriginateUnicast = true
@@ -266,7 +275,7 @@ func TestExitAdvertiserPicksOnlyTheFabricRouter(t *testing.T) {
 func TestExitAdvertiserWithdrawAllRemovesUnicastObjects(t *testing.T) {
 	a, c, shard := originatingAdvertiser(t)
 	ctx := context.Background()
-	if err := a.Apply(ctx, shard, [][]netip.Prefix{prefixes("203.0.113.0/24", "2001:db8:b::/96")}); err != nil {
+	if err := a.Apply(ctx, shard, [][]netip.Prefix{prefixes(exitTestPrefixV4, exitTestPrefixV6)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.WithdrawAll(ctx); err != nil {
@@ -276,7 +285,7 @@ func TestExitAdvertiserWithdrawAllRemovesUnicastObjects(t *testing.T) {
 		t.Errorf("WithdrawAll left %d routes, %d advertisements", len(routes), len(advs))
 	}
 
-	if err := a.Apply(ctx, shard, [][]netip.Prefix{prefixes("203.0.113.0/24")}); err != nil {
+	if err := a.Apply(ctx, shard, [][]netip.Prefix{prefixes(exitTestPrefixV4)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := withdrawExitAdvertisements(ctx, c, testNAT66Namespace, exitTestShard); err != nil {
@@ -290,7 +299,7 @@ func TestExitAdvertiserWithdrawAllRemovesUnicastObjects(t *testing.T) {
 // Route names stay valid object names for IPv6 and are distinct per prefix.
 func TestExitUnicastRouteNameIsUniquePerPrefix(t *testing.T) {
 	seen := map[string]netip.Prefix{}
-	for _, s := range []string{"203.0.113.0/24", "203.0.113.0/25", "2001:db8:b::/96", "2001:db8::b/128", "::/0"} {
+	for _, s := range []string{exitTestPrefixV4, "203.0.113.0/25", exitTestPrefixV6, "2001:db8::b/128", "::/0"} {
 		p := netip.MustParsePrefix(s)
 		n := exitUnicastRouteName("shard-a", p)
 		if prev, dup := seen[n]; dup {

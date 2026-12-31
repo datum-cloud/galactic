@@ -120,40 +120,9 @@ func (a *ExitAdvertiser) applyUnicast(ctx context.Context, shard ExitShard, rank
 	if a.OriginateUnicast {
 		prefixes = unicastPrefixes(ranks)
 	}
-	routes := map[string]bgpv1alpha1.BGPStaticRouteSpec{}
-	advs := map[string]bgpv1alpha1.BGPAdvertisementSpec{}
-	if len(prefixes) > 0 {
-		routerName, err := fabricRouterNameForNode(ctx, a.Client, shard.Namespace, a.NodeName)
-		if err != nil {
-			return err
-		}
-		if routerName == "" {
-			// The BGPRouter watch runs the control loop again once one exists.
-			slog.Info("Exit prefixes are not originated yet: this node has no fabric router", "node", a.NodeName)
-		} else {
-			ref := bgpv1alpha1.RouterRef{Name: routerName}
-			byFamily := map[bool][]netip.Prefix{}
-			for _, p := range prefixes {
-				routes[exitUnicastRouteName(shard.Name, p)] = bgpv1alpha1.BGPStaticRouteSpec{
-					RouterRef: ref, AddressFamily: afiOf(p), Destination: p.String(),
-					Action: bgpv1alpha1.BGPStaticRouteDiscard,
-				}
-				byFamily[p.Addr().Is6()] = append(byFamily[p.Addr().Is6()], p)
-			}
-			for ipv6, group := range byFamily {
-				for n, chunk := range slices.Collect(slices.Chunk(group, maxAdvertisedPrefixes)) {
-					list := make([]bgpv1alpha1.Prefix, len(chunk))
-					for i, p := range chunk {
-						list[i] = bgpv1alpha1.Prefix(p.String())
-					}
-					advs[exitUnicastAdvertisementName(shard.Name, ipv6, n)] = bgpv1alpha1.BGPAdvertisementSpec{
-						RouterRef:     ref,
-						AddressFamily: bgpv1alpha1.AddressFamily{AFI: afiOf(chunk[0]), SAFI: bgpv1alpha1.SAFIUnicast},
-						Prefixes:      list,
-					}
-				}
-			}
-		}
+	routes, advs, err := a.desiredUnicast(ctx, shard, prefixes)
+	if err != nil {
+		return err
 	}
 
 	var haveRoutes bgpv1alpha1.BGPStaticRouteList
@@ -167,60 +136,148 @@ func (a *ExitAdvertiser) applyUnicast(ctx context.Context, shard ExitShard, rank
 		return fmt.Errorf("list unicast exit BGPAdvertisements of shard %s: %w", shard.Name, err)
 	}
 
-	now := a.now()
-	expires := metav1.NewTime(now.Add(ExitLeaseTTL))
-	owner := exitOwnerReferences(shard)
-	labels := func() map[string]string { return map[string]string{LabelExitUnicastShard: shard.Name} }
 	var errs []error
-
-	curRoutes := map[string]*bgpv1alpha1.BGPStaticRoute{}
-	for i := range haveRoutes.Items {
-		curRoutes[haveRoutes.Items[i].Name] = &haveRoutes.Items[i]
+	errs = append(errs, a.writeUnicastRoutes(ctx, shard, routes, haveRoutes.Items)...)
+	errs = append(errs, a.writeUnicastAdvertisements(ctx, shard, advs, haveAdvs.Items)...)
+	// What is no longer wanted goes last, and only when every write succeeded.
+	// The advertisement goes before the route it announces, so the router never
+	// originates a prefix it has no route for.
+	if len(errs) > 0 {
+		return errors.Join(errs...)
 	}
-	for name, spec := range routes {
-		cur, ok := curRoutes[name]
+	for i := range haveAdvs.Items {
+		obj := &haveAdvs.Items[i]
+		if _, keep := advs[obj.Name]; keep {
+			continue
+		}
+		if err := a.Client.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("withdraw unicast BGPAdvertisement %s: %w", obj.Name, err))
+		}
+	}
+	for i := range haveRoutes.Items {
+		obj := &haveRoutes.Items[i]
+		if _, keep := routes[obj.Name]; keep {
+			continue
+		}
+		if err := a.Client.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("withdraw BGPStaticRoute %s: %w", obj.Name, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// desiredUnicast works out the static routes and advertisements the shard should
+// hold for prefixes, by object name. A node with no fabric router holds none.
+func (a *ExitAdvertiser) desiredUnicast(ctx context.Context, shard ExitShard, prefixes []netip.Prefix) (
+	map[string]bgpv1alpha1.BGPStaticRouteSpec, map[string]bgpv1alpha1.BGPAdvertisementSpec, error,
+) {
+	routes := map[string]bgpv1alpha1.BGPStaticRouteSpec{}
+	advs := map[string]bgpv1alpha1.BGPAdvertisementSpec{}
+	if len(prefixes) == 0 {
+		return routes, advs, nil
+	}
+	routerName, err := fabricRouterNameForNode(ctx, a.Client, shard.Namespace, a.NodeName)
+	if err != nil {
+		return nil, nil, err
+	}
+	if routerName == "" {
+		// The BGPRouter watch runs the control loop again once one exists.
+		slog.Info("Exit prefixes are not originated yet: this node has no fabric router", "node", a.NodeName)
+		return routes, advs, nil
+	}
+	ref := bgpv1alpha1.RouterRef{Name: routerName}
+	byFamily := map[bool][]netip.Prefix{}
+	for _, p := range prefixes {
+		routes[exitUnicastRouteName(shard.Name, p)] = bgpv1alpha1.BGPStaticRouteSpec{
+			RouterRef: ref, AddressFamily: afiOf(p), Destination: p.String(),
+			Action: bgpv1alpha1.BGPStaticRouteDiscard,
+		}
+		byFamily[p.Addr().Is6()] = append(byFamily[p.Addr().Is6()], p)
+	}
+	for ipv6, group := range byFamily {
+		for n, chunk := range slices.Collect(slices.Chunk(group, maxAdvertisedPrefixes)) {
+			list := make([]bgpv1alpha1.Prefix, len(chunk))
+			for i, p := range chunk {
+				list[i] = bgpv1alpha1.Prefix(p.String())
+			}
+			advs[exitUnicastAdvertisementName(shard.Name, ipv6, n)] = bgpv1alpha1.BGPAdvertisementSpec{
+				RouterRef:     ref,
+				AddressFamily: bgpv1alpha1.AddressFamily{AFI: afiOf(chunk[0]), SAFI: bgpv1alpha1.SAFIUnicast},
+				Prefixes:      list,
+			}
+		}
+	}
+	return routes, advs, nil
+}
+
+// writeUnicastRoutes creates the routes that are missing and updates the ones
+// that differ, and returns the errors of the writes that failed.
+func (a *ExitAdvertiser) writeUnicastRoutes(ctx context.Context, shard ExitShard,
+	want map[string]bgpv1alpha1.BGPStaticRouteSpec, have []bgpv1alpha1.BGPStaticRoute,
+) []error {
+	cur := map[string]*bgpv1alpha1.BGPStaticRoute{}
+	for i := range have {
+		cur[have[i].Name] = &have[i]
+	}
+	owner := exitOwnerReferences(shard)
+	var errs []error
+	for name, spec := range want {
+		existing, ok := cur[name]
 		switch {
 		case !ok:
 			obj := &bgpv1alpha1.BGPStaticRoute{
 				ObjectMeta: metav1.ObjectMeta{
-					Namespace: shard.Namespace, Name: name, Labels: labels(), OwnerReferences: owner,
+					Namespace: shard.Namespace, Name: name, OwnerReferences: owner,
+					Labels: map[string]string{LabelExitUnicastShard: shard.Name},
 				},
 				Spec: spec,
 			}
 			if err := a.Client.Create(ctx, obj); err != nil && !apierrors.IsAlreadyExists(err) {
 				errs = append(errs, fmt.Errorf("create BGPStaticRoute %s: %w", name, err))
 			}
-		case !routeCurrent(cur, spec, owner):
-			upd := cur.DeepCopy()
-			upd.Spec.RouterRef, upd.Spec.AddressFamily, upd.Spec.Destination = spec.RouterRef, spec.AddressFamily, spec.Destination
-			upd.Spec.Action, upd.Spec.NextHop = spec.Action, spec.NextHop
+		case !routeCurrent(existing, spec, owner):
+			upd := existing.DeepCopy()
+			upd.Spec = spec
 			upd.OwnerReferences = owner
 			if err := a.Client.Update(ctx, upd); err != nil {
 				errs = append(errs, fmt.Errorf("update BGPStaticRoute %s: %w", name, err))
 			}
 		}
 	}
+	return errs
+}
 
-	curAdvs := map[string]*bgpv1alpha1.BGPAdvertisement{}
-	for i := range haveAdvs.Items {
-		curAdvs[haveAdvs.Items[i].Name] = &haveAdvs.Items[i]
+// writeUnicastAdvertisements creates the advertisements that are missing and
+// updates the ones that differ or whose lease needs renewal, and returns the
+// errors of the writes that failed.
+func (a *ExitAdvertiser) writeUnicastAdvertisements(ctx context.Context, shard ExitShard,
+	want map[string]bgpv1alpha1.BGPAdvertisementSpec, have []bgpv1alpha1.BGPAdvertisement,
+) []error {
+	cur := map[string]*bgpv1alpha1.BGPAdvertisement{}
+	for i := range have {
+		cur[have[i].Name] = &have[i]
 	}
-	for name, spec := range advs {
+	now := a.now()
+	expires := metav1.NewTime(now.Add(ExitLeaseTTL))
+	owner := exitOwnerReferences(shard)
+	var errs []error
+	for name, spec := range want {
 		spec.ExpiresAt = &expires
-		cur, ok := curAdvs[name]
+		existing, ok := cur[name]
 		switch {
 		case !ok:
 			obj := &bgpv1alpha1.BGPAdvertisement{
 				ObjectMeta: metav1.ObjectMeta{
-					Namespace: shard.Namespace, Name: name, Labels: labels(), OwnerReferences: owner,
+					Namespace: shard.Namespace, Name: name, OwnerReferences: owner,
+					Labels: map[string]string{LabelExitUnicastShard: shard.Name},
 				},
 				Spec: spec,
 			}
 			if err := a.Client.Create(ctx, obj); err != nil && !apierrors.IsAlreadyExists(err) {
 				errs = append(errs, fmt.Errorf("create unicast BGPAdvertisement %s: %w", name, err))
 			}
-		case !exitAdvertisementCurrent(cur, spec, owner, now):
-			upd := cur.DeepCopy()
+		case !exitAdvertisementCurrent(existing, spec, owner, now):
+			upd := existing.DeepCopy()
 			upd.Spec.RouterRef, upd.Spec.AddressFamily = spec.RouterRef, spec.AddressFamily
 			upd.Spec.Prefixes, upd.Spec.ExpiresAt = spec.Prefixes, spec.ExpiresAt
 			upd.OwnerReferences = owner
@@ -229,30 +286,7 @@ func (a *ExitAdvertiser) applyUnicast(ctx context.Context, shard ExitShard, rank
 			}
 		}
 	}
-
-	// What is no longer wanted goes last, and only when every write succeeded.
-	// The advertisement goes before the route it announces, so the router never
-	// originates a prefix it has no route for.
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	for name, obj := range curAdvs {
-		if _, keep := advs[name]; keep {
-			continue
-		}
-		if err := a.Client.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
-			errs = append(errs, fmt.Errorf("withdraw unicast BGPAdvertisement %s: %w", name, err))
-		}
-	}
-	for name, obj := range curRoutes {
-		if _, keep := routes[name]; keep {
-			continue
-		}
-		if err := a.Client.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
-			errs = append(errs, fmt.Errorf("withdraw BGPStaticRoute %s: %w", name, err))
-		}
-	}
-	return errors.Join(errs...)
+	return errs
 }
 
 func routeCurrent(cur *bgpv1alpha1.BGPStaticRoute, want bgpv1alpha1.BGPStaticRouteSpec,

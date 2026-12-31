@@ -24,6 +24,9 @@ import (
 )
 
 const (
+	// exitOwnerKind is the kind that owns a shard's exit objects.
+	exitOwnerKind = "EgressShard"
+
 	// LabelExitAdvertisementShard marks a BGPAdvertisement that carries a shard's
 	// dedicated exit prefixes, and names the shard. It is how the advertiser finds
 	// the objects it owns to update or withdraw them.
@@ -298,7 +301,7 @@ func exitOwnerReferences(shard ExitShard) []metav1.OwnerReference {
 		return nil
 	}
 	return []metav1.OwnerReference{{
-		APIVersion: bgpv1alpha1.GroupVersion.String(), Kind: "EgressShard", Name: shard.Name, UID: shard.UID,
+		APIVersion: bgpv1alpha1.GroupVersion.String(), Kind: exitOwnerKind, Name: shard.Name, UID: shard.UID,
 	}}
 }
 
