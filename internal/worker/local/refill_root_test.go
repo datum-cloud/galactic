@@ -74,12 +74,12 @@ func linkRow(t *testing.T, k *Kernel, ifindex int) bool {
 	return true
 }
 
-// replaceMaps leaves each of maps pinned with a layout the current build
+// replaceMaps leaves each of pinned pinned with a layout the current build
 // cannot use, as an upgrade that changed it does: the next Load unlinks the
 // pin and creates the map empty.
-func (r *rig) replaceMaps(maps ...*ebpf.Map) {
+func (r *rig) replaceMaps(pinned ...*ebpf.Map) {
 	r.t.Helper()
-	for _, m := range maps {
+	for _, m := range pinned {
 		info, err := m.Info()
 		if err != nil {
 			r.t.Fatal(err)
@@ -315,8 +315,10 @@ func TestRefillKeepsLiveFlowsRoot(t *testing.T) {
 	mod := r.restartedWorker()
 
 	flow := func(ifindex int) localprog.LocalLtFlowKey {
-		return localprog.LocalLtFlowKey{LinkIfindex: uint32(ifindex), Proto: 17, LocalPort: htons(4000), //nolint:gosec // an ifindex
-			PeerPort: htons(5000), Local: guestAddr.As16(), Peer: podAddr.As16()}
+		return localprog.LocalLtFlowKey{
+			LinkIfindex: uint32(ifindex), //nolint:gosec // an ifindex
+			Proto:       17, LocalPort: htons(4000), PeerPort: htons(5000),
+			Local: guestAddr.As16(), Peer: podAddr.As16()}
 	}
 	// gone is the flow of an interface no VPC has.
 	gone := flow(1 << 20)
@@ -337,8 +339,8 @@ func TestRefillKeepsLiveFlowsRoot(t *testing.T) {
 
 	r.reconcileWith(mod, a.vpc, r.claims(a))
 	if !has(liveB) || !has(gone) {
-		t.Fatalf("VPC %s's flow present %t, the other interface's %t after VPC %s reconciled during the refill, want both kept",
-			b.vpc, has(liveB), has(gone), a.vpc)
+		t.Fatalf("VPC %s's flow present %t, the other interface's %t after VPC %s reconciled "+
+			"during the refill, want both kept", b.vpc, has(liveB), has(gone), a.vpc)
 	}
 
 	mod.Settled()
