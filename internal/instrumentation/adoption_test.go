@@ -75,12 +75,18 @@ func TestNoMetricsOutsideLibrary(t *testing.T) {
 // tag, and passes each to fn with its path relative to the module root.
 func walkSource(t *testing.T, fn func(rel string, f *ast.File), fset *token.FileSet) {
 	t.Helper()
-	err := filepath.WalkDir(moduleRoot, func(path string, d fs.DirEntry, err error) error {
+	walkTree(t, moduleRoot, fn, fset)
+}
+
+// walkTree is walkSource over the module rooted at root.
+func walkTree(t *testing.T, root string, fn func(rel string, f *ast.File), fset *token.FileSet) {
+	t.Helper()
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
-			if path == moduleRoot {
+			if path == root {
 				return nil
 			}
 			name := d.Name()
@@ -104,7 +110,7 @@ func walkSource(t *testing.T, fn func(rel string, f *ast.File), fset *token.File
 		if ignored(f) {
 			return nil
 		}
-		rel, err := filepath.Rel(moduleRoot, path)
+		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
 		}
