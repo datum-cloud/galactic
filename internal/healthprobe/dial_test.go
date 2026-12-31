@@ -41,7 +41,7 @@ func TestClassifyDialError(t *testing.T) {
 	}{
 		{"tentative source address", &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "bind", Err: syscall.EADDRNOTAVAIL}}, true},
 		{"no route to network", &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ENETUNREACH}}, true},
-		{"no route to host", &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.EHOSTUNREACH}}, true},
+		{"no route to host (a dead guest fails neighbour discovery)", &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.EHOSTUNREACH}}, false},
 		{"interface gone", &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ENODEV}}, true},
 		{"refused", &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNREFUSED}}, false},
 		{"reset", &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ECONNRESET}}, false},

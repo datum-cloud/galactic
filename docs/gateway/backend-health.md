@@ -145,10 +145,12 @@ So a recreated attachment that reuses an address, or a port change, starts from
 A probe cannot run when the backend's host-side interface, or its link-local
 address, is missing on the node, or when the dial fails with an error that
 describes the node: `EADDRNOTAVAIL` (the link-local address is still tentative
-during duplicate address detection), `ENETUNREACH`, `EHOSTUNREACH` or
-`ENODEV`. A refusal, a reset or a timeout is a backend failure. `FailClosed`
-differs: it loads only a current `Healthy` result, so a backend whose probes
-cannot run is left out until they can.
+during duplicate address detection), `ENETUNREACH` or `ENODEV`. A refusal, a
+reset, a timeout or `EHOSTUNREACH` is a backend failure: a powered-off or
+crashed guest fails neighbour discovery and reports `EHOSTUNREACH`, so it
+must count against the backend. `FailClosed` differs: it loads only a current
+`Healthy` result, so once `unhealthyThreshold` probes in a row cannot run, the
+backend is left out until they can.
 
 Unhealthy goes back to `Unknown` (`ProbeUnavailable`) when probes cannot run
 for `unhealthyThreshold` consecutive intervals, as when the interface goes
@@ -236,13 +238,17 @@ run, and the decision goes to `Unknown`.
 `Healthy` result as expired once `lastProbeTime` is older than three times
 `intervalSeconds + timeoutSeconds`, so a lost node's backends leave the table
 within that time. `FailOpen` has no such clock. Its last decision stays until
-the backend's binding or attachment goes away, so the backend stays in the
-table until then, even if the last decision was `Healthy`.
+the backend's binding or attachment goes away. When a Node object is deleted,
+a sweep that also runs every five minutes deletes that node's bindings. A node
+that is down but whose Node object still exists is never swept, so its
+`FailOpen` backends stay in the table, even if the last decision was
+`Healthy`, until the Node is deleted or the service moves to `FailClosed`.
 
 **A stale `NetworkGateway`.** A `NetworkGateway` that does not report
 `backendHealthFiltering`, because it was left behind by a gateway that was
-rolled back, removed or lost, turns filtering off for every service it serves
-(see [Mixed versions](#mixed-versions)). Nothing cleans it up. Delete the
+rolled back, removed or lost, turns filtering off for every service whose VIP pool it holds, and for every
+service in the namespace that is not a project service (see
+[Mixed versions](#mixed-versions)). Nothing cleans it up. Delete the
 object to turn filtering back on.
 
 **Probe connections.** Each probe closes its connection with a reset
@@ -306,7 +312,7 @@ another cluster is outside this design.
 - **Prober restart.** `galactic-router` resumes from each binding's persisted
   decision, so a restart changes no table. Only a backend whose identity no
   longer matches starts again from `Unknown`.
-- **Prober down.** The last decision stays. A backend that fails while its
+- **Prober down.** The last decision stays under `FailOpen`; `FailClosed` ages it out (see [Partial failure and node faults](#partial-failure-and-node-faults)). A backend that fails while its
   node's `galactic-router` is down stays in the table until the router
   returns.
 - **Gateway restart.** A gateway rebuilds its table from the same objects and

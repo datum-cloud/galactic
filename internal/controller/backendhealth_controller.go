@@ -53,12 +53,14 @@ type BackendProber interface {
 // alone, so it never rewrites the Bound condition ServiceVIPBindingReconciler
 // sets. This reconciler is the only writer of the field.
 //
-// A probe loop starts from the binding's published decision when it describes
-// the same attachment and port, so a restarted galactic-router changes no
-// gateway's table. A different attachment holding the address or a different
-// port starts the backend over from Unknown. Different timing replaces the
-// probe loop but keeps the published decision, because the seed is keyed on
-// the attachment UID and port alone. A rule with
+// For a FailOpen rule, or one with no failurePolicy, a probe loop starts from
+// the binding's published decision when it describes the same attachment and
+// port, so a restarted galactic-router changes no gateway's table. A different
+// attachment holding the address or a different port starts the backend over
+// from Unknown. Different timing replaces the probe loop but keeps the
+// published decision, because the seed is keyed on the attachment UID and port
+// alone. A FailClosed rule ignores the published decision: any change to the
+// rule's spec starts the backend over from Unknown. A rule with
 // no healthCheck gets no probes, and its bindings' status.health is cleared.
 type BackendHealthReconciler struct {
 	client.Client

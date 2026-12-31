@@ -17,8 +17,8 @@ import (
 
 // ErrUnavailable is wrapped by Dial when the probe cannot be sent at all: the
 // host-side interface is missing, has no link-local address, or the node
-// cannot send from it yet or cannot route to the backend. It says nothing
-// about the backend.
+// cannot send from it yet or has no route for the backend's network. It says
+// nothing about the backend.
 var ErrUnavailable = errors.New("probe cannot run")
 
 // Dial opens a TCP connection to addr:port over the host-side interface iface,
@@ -61,12 +61,15 @@ func Dial(ctx context.Context, iface string, addr netip.Addr, port uint16, timeo
 
 // classifyDialError wraps err in ErrUnavailable when it describes the probing
 // node rather than the backend: EADDRNOTAVAIL (the link-local source is still
-// tentative during duplicate address detection), ENETUNREACH and EHOSTUNREACH
-// (no route yet) and ENODEV (the interface went away mid-dial). Counting these
-// as backend failures would remove healthy backends on a node fault. Refusals,
-// resets and timeouts stay probe failures.
+// tentative during duplicate address detection), ENETUNREACH (no route to the
+// network) and ENODEV (the interface went away mid-dial). Counting these as
+// backend failures would remove healthy backends on a node fault. EHOSTUNREACH
+// stays a probe failure: on the on-link path a powered-off or crashed guest
+// fails neighbour discovery and reports it, and calling that unavailable would
+// keep a dead backend in the table. Refusals, resets and timeouts stay probe
+// failures too.
 func classifyDialError(err error) error {
-	for _, errno := range []syscall.Errno{syscall.EADDRNOTAVAIL, syscall.ENETUNREACH, syscall.EHOSTUNREACH, syscall.ENODEV} {
+	for _, errno := range []syscall.Errno{syscall.EADDRNOTAVAIL, syscall.ENETUNREACH, syscall.ENODEV} {
 		if errors.Is(err, errno) {
 			return fmt.Errorf("%w: %w", ErrUnavailable, err)
 		}
