@@ -61,6 +61,10 @@ const (
 type ExitAdvertiser struct {
 	Client   client.Client
 	NodeName string
+	// OriginateUnicast also originates each prefix toward the border: a Discard
+	// BGPStaticRoute and a unicast BGPAdvertisement on the node's fabric router
+	// (see applyUnicast). Off by default; while off, Apply removes any it wrote.
+	OriginateUnicast bool
 	// Now is the clock; nil reads the system clock.
 	Now func() time.Time
 }
@@ -91,6 +95,11 @@ func (a *ExitAdvertiser) now() time.Time {
 // Withdrawing is deleting the advertisement, which galactic-router turns into a
 // BGP withdraw.
 func (a *ExitAdvertiser) Apply(ctx context.Context, shard ExitShard, ranks [][]netip.Prefix) error {
+	return errors.Join(a.applyOverlay(ctx, shard, ranks), a.applyUnicast(ctx, shard, ranks))
+}
+
+// applyOverlay is the EVPN half of Apply: the advertisements inside the overlay.
+func (a *ExitAdvertiser) applyOverlay(ctx context.Context, shard ExitShard, ranks [][]netip.Prefix) error {
 	desired := map[string]bgpv1alpha1.BGPAdvertisementSpec{}
 	total := 0
 	for _, r := range ranks {
@@ -218,6 +227,32 @@ func (a *ExitAdvertiser) WithdrawAll(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("withdraw BGPAdvertisement %s: %w", adv.Name, err))
 		}
 	}
+	var uadvs bgpv1alpha1.BGPAdvertisementList
+	if err := a.Client.List(ctx, &uadvs, client.HasLabels{LabelExitUnicastShard}); err != nil {
+		return errors.Join(append(errs, fmt.Errorf("list unicast exit BGPAdvertisements: %w", err))...)
+	}
+	for i := range uadvs.Items {
+		adv := &uadvs.Items[i]
+		if _, ok := mine[types.NamespacedName{Namespace: adv.Namespace, Name: adv.Spec.RouterRef.Name}]; !ok {
+			continue
+		}
+		if err := a.Client.Delete(ctx, adv); err != nil && !apierrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("withdraw unicast BGPAdvertisement %s: %w", adv.Name, err))
+		}
+	}
+	var routes bgpv1alpha1.BGPStaticRouteList
+	if err := a.Client.List(ctx, &routes, client.HasLabels{LabelExitUnicastShard}); err != nil {
+		return errors.Join(append(errs, fmt.Errorf("list exit BGPStaticRoutes: %w", err))...)
+	}
+	for i := range routes.Items {
+		rt := &routes.Items[i]
+		if _, ok := mine[types.NamespacedName{Namespace: rt.Namespace, Name: rt.Spec.RouterRef.Name}]; !ok {
+			continue
+		}
+		if err := a.Client.Delete(ctx, rt); err != nil && !apierrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("withdraw BGPStaticRoute %s: %w", rt.Name, err))
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -233,6 +268,26 @@ func withdrawExitAdvertisements(ctx context.Context, c client.Client, namespace,
 	for i := range advs.Items {
 		if err := c.Delete(ctx, &advs.Items[i]); err != nil && !apierrors.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("withdraw BGPAdvertisement %s: %w", advs.Items[i].Name, err))
+		}
+	}
+	var unicast bgpv1alpha1.BGPAdvertisementList
+	if err := c.List(ctx, &unicast, client.InNamespace(namespace),
+		client.MatchingLabels{LabelExitUnicastShard: shardName}); err != nil {
+		return errors.Join(append(errs, fmt.Errorf("list unicast exit BGPAdvertisements of shard %s: %w", shardName, err))...)
+	}
+	for i := range unicast.Items {
+		if err := c.Delete(ctx, &unicast.Items[i]); err != nil && !apierrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("withdraw unicast BGPAdvertisement %s: %w", unicast.Items[i].Name, err))
+		}
+	}
+	var routes bgpv1alpha1.BGPStaticRouteList
+	if err := c.List(ctx, &routes, client.InNamespace(namespace),
+		client.MatchingLabels{LabelExitUnicastShard: shardName}); err != nil {
+		return errors.Join(append(errs, fmt.Errorf("list exit BGPStaticRoutes of shard %s: %w", shardName, err))...)
+	}
+	for i := range routes.Items {
+		if err := c.Delete(ctx, &routes.Items[i]); err != nil && !apierrors.IsNotFound(err) {
+			errs = append(errs, fmt.Errorf("withdraw BGPStaticRoute %s: %w", routes.Items[i].Name, err))
 		}
 	}
 	return errors.Join(errs...)

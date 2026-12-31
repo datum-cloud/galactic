@@ -81,6 +81,12 @@ func TestShardRoleGrantsWhatTheExitPrefixAdvertisementUses(t *testing.T) {
 	if got := verbsFor(t, role, "bgpadvertisements"); !slices.Equal(got, want) {
 		t.Errorf("bgpadvertisements verbs = %v, want %v", got, want)
 	}
+	// The unicast origination option writes a Discard route next to each
+	// unicast advertisement, and the shard lists them even with it off, to
+	// remove any it wrote before.
+	if got := verbsFor(t, role, "bgpstaticroutes"); !slices.Equal(got, want) {
+		t.Errorf("bgpstaticroutes verbs = %v, want %v", got, want)
+	}
 	if got := verbsFor(t, role, "bgprouters"); !slices.Equal(got, []string{verbGet, verbList, verbWatch}) {
 		t.Errorf("bgprouters verbs = %v, want [get list watch]", got)
 	}

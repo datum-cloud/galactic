@@ -541,6 +541,48 @@ the reply to the site and the overlay takes it from there. For any other
 prefix they have no route, and the reply never arrives. Galactic reports no
 error for this: the shard translates the outbound flow and sees no reply.
 
+### Let the shard originate the route
+
+Set `GALACTIC_NAT_ORIGINATE_EXIT_PREFIXES=true` on the NAT shard to have it
+write the routes below for you. It is off by default, because announcing a
+tenant's prefixes toward the internet is your decision. For each prefix the
+shard serves, it creates a `Discard` `BGPStaticRoute` and adds the prefix to a
+unicast `BGPAdvertisement` (one per address family), both on the node's fabric
+router: the `BGPRouter` on that node that has a `routerClassName` and
+`plane: Underlay`. Both are owned by the node's `EgressShard` and labelled
+`galactic.datumapis.com/egress-exit-unicast-shard`. A node with no fabric
+router originates nothing until it has one. A node with two is reported as an
+error and originates nothing.
+
+The shard withdraws a prefix on the same events that withdraw its EVPN
+advertisement: the rule is deleted, the prefix is removed or listed in
+`suspendedPrefixes` (a removed prefix stays until its drain limit passes), the
+shard stops serving the rule because of a different selector, a failover or a
+deleted shard, dedicated egress is turned off, or the node runs in hashed
+mode. When the workload and its shard move to another node, the new node
+originates the prefix and the old one withdraws it. The advertisements carry a
+lease that the shard renews, so a shard that hangs stops attracting replies
+within three minutes. Turning the option off removes every object the shard
+wrote.
+
+The option does not change what the section below says about your side:
+
+- the fabric router needs the unicast family in `addressFamilies`, the
+  extended next hop capability for an IPv4 route toward IPv6-only peers, and
+  an export policy on its peers unless the router class turns off
+  `ebgpRequiresPolicy`;
+- each peer toward the border still needs the prefix in its export policy, and
+  your upstream's filter or IRR entry must allow it;
+- a prefix longer than the upstream accepts needs a covering prefix, which the
+  shard does not create;
+- the node must have a fabric router in its topology;
+- one shard per prefix is still the supported case, so pick a `shardSelector`
+  that matches a single shard.
+
+The shard needs the RBAC in `config/galactic-nat/rbac.yaml` for
+`bgpstaticroutes`. Without the option, the rest of this section describes the
+objects to write by hand.
+
 For each rule prefix outside the site's aggregates, originate the prefix as a
 plain unicast route (IPv4 or IPv6, not EVPN) from the fabric router on the node
 that runs the shard serving the prefix. Originate it from that node and not
@@ -647,8 +689,8 @@ that they accept, from the same node. A covering prefix attracts replies for
 every address inside it, so use one only when this shard serves all of them.
 Another shard's prefix inside the same cover sends that shard's replies here.
 
-Galactic does not manage these objects, so nothing removes them. Delete the
-pair yourself when:
+With the option off, Galactic does not manage these objects, so nothing removes
+them. Delete the pair yourself when:
 
 - the rule is deleted, or the prefix leaves `ipv4Prefixes` or `ipv6Prefixes`.
   Until you do, the border keeps attracting replies for an address no shard
