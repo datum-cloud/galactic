@@ -25,7 +25,7 @@ func TestSettleWaitsForScopesPlannedBeforeLoad(t *testing.T) {
 	}
 
 	// Scope a reconciles while the programs cannot load.
-	if _, err := m.Plan(t.Context(), module.Scope{VPC: "a"}, nil); err != nil {
+	if _, err := m.Plan(t.Context(), module.Scope{VPC: "a"}, []module.Claim{{}}); err != nil {
 		t.Fatal(err)
 	}
 	if k.Loaded() == nil {
