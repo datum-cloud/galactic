@@ -91,26 +91,28 @@ it does. Until the swap, a change to a scope's claims reaches the new map but
 not the running programs, and a new `local.tap` receiver device still gets its
 `local_rx`.
 
-What the upgrade does not keep:
+What the upgrade does not keep. Each applies only to a map whose layout the
+new build changed:
 
-- **Open `local.tap` flows.** `lt_flow` is created again with the other maps,
-  and the hold does not refill it. Replies on a flow that was open at the
-  upgrade are lost until the client sends again, which writes the flow row
-  back. Worker does not restore flows.
-- **Local counters.** `lt_stats` is created again too, so
-  `galactic_worker_local_packets_total` restarts from zero at the upgrade. Use
-  `rate()` or `increase()` over the upgrade, not the raw value.
+- **Open `local.tap` flows.** A recreated `lt_flow` starts empty, and the hold
+  does not refill it. Replies on a flow that was open at the upgrade are lost
+  until a request from the client arrives and writes the flow row back. Worker
+  does not restore flows.
+- **Local counters.** A recreated `lt_stats` restarts
+  `galactic_worker_local_packets_total` from zero. Use `rate()` or
+  `increase()` over the upgrade, not the raw value.
 - **The five-minute cap across restarts.** Each Worker restart during a refill
-  starts a new cap. When the cap ends the hold without a settle, Worker does
-  not requeue the scopes, so the swap waits for the next event or resync.
+  starts a new cap. When the cap ends the hold without a settle, the swap waits
+  for the next event or the periodic resync, which runs every 30 seconds.
 
 ### Roll back across a Local map layout change
 
-Rolling back to a build with a different `lt_*` layout hits the same pins the
+Rolling back to a build with a different `lt_*` layout meets the pins the
 upgrade created. A build that recreates a changed pin unlinks it and refills
 it as above. A build that predates that behavior cannot replace the pin: its
-load fails with `DatapathMismatch`, the Worker log names the pinned map, and
-Local stays down until the pin is gone.
+load fails, the Worker log says the pinned datapath does not match this build,
+the claims report `DatapathNotLoaded`, and Local stays down until the pin is
+gone. Newer builds report `DatapathMismatch` when they cannot unlink the pin.
 
 To recover, stop Worker on the node, remove the mismatched `lt_*` pins from the
 Local pin directory (`/sys/fs/bpf/galactic-local`), and start Worker. It
