@@ -78,9 +78,11 @@ func TestTelemetryH3Lifecycle(t *testing.T) {
 	tunnels0 := tunnelsOpen(transportH3)
 
 	cc := newClientConn(t, env.dialQUIC(t))
-	if got := testutil.ToFloat64(openConnections.WithLabelValues(transportH3)); got < 1 {
-		t.Errorf("open h3 connections = %v, want at least 1", got)
-	}
+	// The server counts a connection after it accepts it, so the client can
+	// finish dialing before the gauge rises.
+	eventually(t, "an open h3 connection to be counted", func() bool {
+		return testutil.ToFloat64(openConnections.WithLabelValues(transportH3)) >= 1
+	})
 	s := open(t, cc, env.newRequest(t, authHeaders(tokenAlice, vpcBlue)))
 	ping(t, s, 1, 200)
 
