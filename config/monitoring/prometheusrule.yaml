@@ -964,6 +964,64 @@ spec:
               galactic-nat on {{ $labels.node }} has not renewed its {{ $labels.slot }} slot lease for two minutes,
               so the 120-second lease has lapsed or is about to. The dispatcher skips a lapsed slot, so the shard's
               uplinks pass tenant traffic untranslated.
+        # Dedicated egress. A workload with a rule whose selected address is in
+        # none of the rule's entries leaves from the shared address by design,
+        # so the shard-wide fallback count rises in normal use. Only a rate
+        # that holds for half an hour points at a tenant that lost its
+        # dedicated address.
+        - alert: GalacticNatDedicatedFallbackShared
+          expr: |
+            sum by (node) (rate(galactic_nat_exit_events_total{job="galactic-nat", event="fallback_shared"}[10m])) > 0
+          for: 30m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "Tenants with a dedicated egress rule leave from the shared address on {{ $labels.node }}"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/nat/dedicated-egress.md#galacticnatdedicatedfallbackshared"
+            description: >-
+              The egress shard on {{ $labels.node }} has counted packets of new flows leaving from the shared
+              address because their selected address is in no entry of their rule, at {{ $value | humanize }}
+              packets/s for 30 minutes. The count covers the whole shard, not one rule, and leaves out workloads
+              with no rule and rules not in effect.
+        # A rule at its budget refuses only its own new dedicated sessions.
+        # The ratio is per rule slot; a slot with no budget has no series to
+        # divide by.
+        - alert: GalacticNatExitRuleNearBudget
+          expr: |
+            (
+              galactic_nat_exit_rule_sessions{job="galactic-nat"}
+                /
+              (galactic_nat_exit_rule_session_budget{job="galactic-nat"} > 0)
+            ) >= 0.8
+          for: 15m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "A dedicated egress rule on {{ $labels.node }} holds {{ $value | humanizePercentage }} of its session budget"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/nat/dedicated-egress.md#galacticnatexitrulenearbudget"
+            description: >-
+              The dedicated egress rule in slot {{ $labels.rule }} on {{ $labels.node }} has held at least 80% of
+              its session budget for 15 minutes. At the budget it refuses its own new dedicated sessions.
+              The slot is the datapath's, not the rule name.
+        - alert: GalacticNatExitRuleRefusing
+          expr: |
+            sum by (node, rule) (rate(galactic_nat_exit_rule_refused_total{job="galactic-nat", reason="budget"}[10m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+            service: galactic
+            team: connect
+          annotations:
+            summary: "A dedicated egress rule on {{ $labels.node }} refuses new sessions at its budget"
+            runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/nat/dedicated-egress.md#galacticnatexitrulerefusing"
+            description: >-
+              The dedicated egress rule in slot {{ $labels.rule }} on {{ $labels.node }} has refused new sessions
+              at its budget for 10 minutes. Those flows get no dedicated
+              session. The slot is the datapath's, not the rule name.
         - alert: GalacticNatMetricsDown
           expr: up{job="galactic-nat"} == 0
           for: 5m

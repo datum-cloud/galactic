@@ -4309,3 +4309,112 @@ tests:
       - eval_time: 290m
         alertname: FabricBGPSessionDown
         exp_alerts: []
+
+  # Dedicated egress fallback: silent at a zero rate, fires on a rate that
+  # holds for 30 minutes, clears when the counter stops rising.
+  - interval: 1m
+    input_series:
+      - series: 'galactic_nat_exit_events_total{job="galactic-nat",node="dfw-worker2",event="fallback_shared"}'
+        values: "0+60x50 3000x60"
+      - series: 'galactic_nat_exit_events_total{job="galactic-nat",node="dfw-worker2",event="admitted"}'
+        values: "0+600x110"
+      - series: 'galactic_nat_exit_events_total{job="galactic-nat",node="sjc-worker2",event="fallback_shared"}'
+        values: "7x110"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: GalacticNatDedicatedFallbackShared
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: GalacticNatDedicatedFallbackShared
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              node: dfw-worker2
+            exp_annotations:
+              summary: "Tenants with a dedicated egress rule leave from the shared address on dfw-worker2"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/nat/dedicated-egress.md#galacticnatdedicatedfallbackshared"
+              description: >-
+                The egress shard on dfw-worker2 has counted packets of new flows leaving from the shared
+                address because their selected address is in no entry of their rule, at 1 packets/s
+                for 30 minutes. The count covers the whole shard, not one rule, and leaves out workloads
+                with no rule and rules not in effect.
+      - eval_time: 100m
+        alertname: GalacticNatDedicatedFallbackShared
+        exp_alerts: []
+
+  # Session budget: fires at 80% held for 15 minutes, clears below it, and a
+  # rule with no budget does not divide by zero.
+  - interval: 1m
+    input_series:
+      - series: 'galactic_nat_exit_rule_sessions{job="galactic-nat",node="dfw-worker2",rule="3"}'
+        values: "85x40 50x40"
+      - series: 'galactic_nat_exit_rule_session_budget{job="galactic-nat",node="dfw-worker2",rule="3"}'
+        values: "100x80"
+      - series: 'galactic_nat_exit_rule_sessions{job="galactic-nat",node="dfw-worker2",rule="4"}'
+        values: "79x80"
+      - series: 'galactic_nat_exit_rule_session_budget{job="galactic-nat",node="dfw-worker2",rule="4"}'
+        values: "100x80"
+      - series: 'galactic_nat_exit_rule_sessions{job="galactic-nat",node="dfw-worker2",rule="5"}'
+        values: "5x80"
+      - series: 'galactic_nat_exit_rule_session_budget{job="galactic-nat",node="dfw-worker2",rule="5"}'
+        values: "0x80"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GalacticNatExitRuleNearBudget
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: GalacticNatExitRuleNearBudget
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              job: galactic-nat
+              node: dfw-worker2
+              rule: "3"
+            exp_annotations:
+              summary: "A dedicated egress rule on dfw-worker2 holds 85% of its session budget"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/nat/dedicated-egress.md#galacticnatexitrulenearbudget"
+              description: >-
+                The dedicated egress rule in slot 3 on dfw-worker2 has held at least 80% of
+                its session budget for 15 minutes. At the budget it refuses its own new dedicated sessions.
+                The slot is the datapath's, not the rule name.
+      - eval_time: 60m
+        alertname: GalacticNatExitRuleNearBudget
+        exp_alerts: []
+
+  # Budget refusals: fires on a rising budget counter for one rule, stays
+  # silent for a flat one and for table_full refusals.
+  - interval: 1m
+    input_series:
+      - series: 'galactic_nat_exit_rule_refused_total{job="galactic-nat",node="dfw-worker2",rule="3",reason="budget"}'
+        values: "0+6x30 180x30"
+      - series: 'galactic_nat_exit_rule_refused_total{job="galactic-nat",node="dfw-worker2",rule="4",reason="budget"}'
+        values: "12x60"
+      - series: 'galactic_nat_exit_rule_refused_total{job="galactic-nat",node="dfw-worker2",rule="5",reason="table_full"}'
+        values: "0+6x60"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: GalacticNatExitRuleRefusing
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: GalacticNatExitRuleRefusing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: galactic
+              team: connect
+              node: dfw-worker2
+              rule: "3"
+            exp_annotations:
+              summary: "A dedicated egress rule on dfw-worker2 refuses new sessions at its budget"
+              runbook_url: "https://github.com/datum-cloud/galactic/blob/main/docs/nat/dedicated-egress.md#galacticnatexitrulerefusing"
+              description: >-
+                The dedicated egress rule in slot 3 on dfw-worker2 has refused new sessions
+                at its budget for 10 minutes. Those flows get no dedicated
+                session. The slot is the datapath's, not the rule name.
+      - eval_time: 55m
+        alertname: GalacticNatExitRuleRefusing
+        exp_alerts: []

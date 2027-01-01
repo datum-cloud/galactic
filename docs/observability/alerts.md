@@ -57,6 +57,9 @@ carries `service: galactic`, `team: connect` and a `runbook_url`.
 | GalacticNatPortsNearExhaustion            | busiest destination holds over half its port range                          | 10m   | warning    |
 | GalacticNatDispatchLeaseFailing           | more than two lease renewal errors in every 5-minute window                 | 5m    | warning    |
 | GalacticNatDispatchLeaseExpiring          | no successful lease renewal in 2 minutes                                    | 0     | critical   |
+| GalacticNatDedicatedFallbackShared        | `fallback_shared` event rate above zero on a shard                          | 30m   | warning    |
+| GalacticNatExitRuleNearBudget             | a dedicated egress rule holds 80% or more of its session budget             | 15m   | warning    |
+| GalacticNatExitRuleRefusing               | `galactic_nat_exit_rule_refused_total{reason="budget"}` rising for a rule   | 10m   | warning    |
 | GalacticNatMetricsDown                    | `galactic-nat` scrape down                                                  | 5m    | warning    |
 | GalacticEgressPoolEmpty                   | no active shard for a class while routes on the node name it                | 2m    | warning    |
 | GalacticEgressPoolBelowMinimum            | fewer active shards than `galactic_cni_egress_pool_min_active`              | 10m   | warning    |
