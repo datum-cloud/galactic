@@ -406,6 +406,67 @@ seconds, so short flows on many source ports do not hold a rule at its budget.
 A destination whose candidate ports are all held refuses flows to that
 destination only (`nat64_pat_exhausted` or `nat66_pat_exhausted`).
 
+### Alerts
+
+Three alerts watch dedicated egress. Each is a warning with a link to its entry below.
+
+#### GalacticNatDedicatedFallbackShared
+
+`galactic_nat_exit_events_total{event="fallback_shared"}` has risen on a shard
+for 30 minutes.
+
+- **What raises it.** New flows of workloads that hold an applied rule whose
+  selected address is in no entry of the rule, so they leave from the shared
+  address. A draining prefix counts here too. It
+  also rises in normal use, so a short or low rate is expected; the alert waits
+  for a rate that holds.
+- **What it does not cover.** The count is for the whole shard, not per rule.
+  It leaves out workloads with no rule and rules that are not in effect, which
+  never reach the counter. A flow that selects a suspended address is dropped,
+  not counted here.
+- **Next step.** Read the status of the rules on that shard
+  ([Read per-shard status](#read-per-shard-status)) for a prefix that is
+  draining or a reason other than `Applied`.
+
+#### GalacticNatExitRuleNearBudget
+
+A rule's `galactic_nat_exit_rule_sessions` has stayed at or above 80% of its
+`galactic_nat_exit_rule_session_budget` for 15 minutes. It clears when the
+sessions fall below 80%.
+
+- **What raises it.** A workload holds many open dedicated sessions. At the
+  budget the rule refuses its own new sessions, which
+  `GalacticNatExitRuleRefusing` reports.
+- **What it does not cover.** Sessions on the shared address and the shard's
+  whole session table. A destination whose candidate ports are all held refuses
+  flows to it only and shows in `galactic_nat_drops_total` as `nat64_pat_exhausted`
+  or `nat66_pat_exhausted`.
+- **Next step.** See [Size the session budget](#size-the-session-budget).
+
+#### GalacticNatExitRuleRefusing
+
+`galactic_nat_exit_rule_refused_total{reason="budget"}` has risen for a rule
+for 10 minutes.
+
+- **What raises it.** The rule was at its budget when a new flow arrived.
+- **What it does not cover.** `reason="table_full"` refusals, which mean the
+  dedicated session table has no room, and refusals of a workload with no rule.
+- **Next step.** A steady rate means the workload needs a larger budget or
+  fewer connections. See [Size the session budget](#size-the-session-budget).
+
+#### Find the rule behind a slot
+
+The `rule` label is the datapath's slot, below 16384, not the rule name. A shard
+gives a rule the lowest free slot when it installs the rule, keeps the number
+only in memory, and does not log it. Nothing the shard or the controller exports
+maps a slot to an `EgressExitRule`, and a restart can renumber the slots.
+
+To find the rule, list the rules that apply on the shard's node
+(`kubectl get egressexitrule -n galactic-system` and each rule's
+`status.shards[]`), then match the alert's time against which workload opened
+the connections. `galactic_nat_exit_rule_sessions` for each slot on the same
+shard narrows the list to the rules with the same session count.
+
 ### Cut one address off
 
 Add the prefix to `suspendedPrefixes`. The prefix must lie inside an
