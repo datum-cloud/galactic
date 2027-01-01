@@ -82,10 +82,17 @@ func TestTracker(t *testing.T) {
 			changes: 1,
 		},
 		{
-			name:    "a probe that cannot run does not return an Unhealthy backend to Unknown",
+			name:    "fewer probes that cannot run than the threshold leave an Unhealthy backend Unhealthy",
 			seed:    healthy,
 			results: []error{errRefused, errRefused, errRefused, errNoIface, errNoIface, errRefused},
 			want:    Decision{State: StateUnhealthy, Reason: ReasonProbeFailed, Message: errRefused.Error()},
+			changes: 1,
+		},
+		{
+			name:    "the threshold's worth of probes that cannot run returns an Unhealthy backend to Unknown",
+			seed:    &Decision{State: StateUnhealthy, Reason: ReasonProbeFailed, Message: "x"},
+			results: []error{errNoIface, errNoIface, errNoIface},
+			want:    Decision{State: StateUnknown, Reason: ReasonProbeUnavailable, Message: errNoIface.Error()},
 			changes: 1,
 		},
 	}

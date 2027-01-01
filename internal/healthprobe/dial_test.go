@@ -8,7 +8,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
+	"os"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -25,6 +27,38 @@ func TestDialUnavailable(t *testing.T) {
 		if !errors.Is(err, ErrUnavailable) {
 			t.Errorf("Dial over %s: err = %v, want ErrUnavailable", iface, err)
 		}
+	}
+}
+
+// TestClassifyDialError: errors that describe the probing node are
+// ErrUnavailable and keep the original error; errors that describe the backend
+// stay probe failures.
+func TestClassifyDialError(t *testing.T) {
+	dialErr := func(errno syscall.Errno) error {
+		return &net.OpError{Op: "dial", Err: &os.SyscallError{Syscall: "connect", Err: errno}}
+	}
+	for _, tc := range []struct {
+		name            string
+		err             error
+		wantUnavailable bool
+	}{
+		{"tentative source address", dialErr(syscall.EADDRNOTAVAIL), true},
+		{"no route to network", dialErr(syscall.ENETUNREACH), true},
+		{"interface gone", dialErr(syscall.ENODEV), true},
+		{"no route to host (a dead guest fails neighbour discovery)", dialErr(syscall.EHOSTUNREACH), false},
+		{"refused", dialErr(syscall.ECONNREFUSED), false},
+		{"reset", dialErr(syscall.ECONNRESET), false},
+		{"timeout", context.DeadlineExceeded, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := classifyDialError(tc.err)
+			if errors.Is(got, ErrUnavailable) != tc.wantUnavailable {
+				t.Fatalf("classifyDialError(%v) = %v, unavailable want %v", tc.err, got, tc.wantUnavailable)
+			}
+			if !errors.Is(got, tc.err) {
+				t.Fatalf("classifyDialError(%v) = %v, lost the original error", tc.err, got)
+			}
+		})
 	}
 }
 
