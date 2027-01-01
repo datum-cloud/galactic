@@ -268,10 +268,13 @@ func (h *harness) finishes(why string) {
 		r := h.a.routes[tokenRoute()]
 		return r != nil && r.finish.uid != "" && !r.finish.waiting
 	})
-	h.pass(finishGrace)
-	if h.object(tokenRoute()) != nil || h.held(tokenRoute()) != nil {
-		h.t.Fatal("not deleted once the grace was over")
-	}
+	// The adapter's own finish loop can hold the route while a pass runs, and
+	// the pass then skips it and looks again after a wait; the clock is moved
+	// on so that each pass is a look once the grace is over.
+	waitUntil(h.t, "the route to be deleted once the grace was over", func() bool {
+		h.pass(finishGrace)
+		return h.object(tokenRoute()) == nil && h.held(tokenRoute()) == nil
+	})
 }
 
 // TestFinishOnEvent: with the watches up no timer runs while the gate is open,
