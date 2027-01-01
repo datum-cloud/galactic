@@ -764,25 +764,30 @@ attachment owns. Its mode is `GALACTIC_CNI_TENANT_SOURCE_CHECK`: `off`,
    only when the holder and every other attachment of the VPC on the node
    read `enforced`. Otherwise it reports `SourceCheckNotEnforced` and a
    warning event that names the attachments.
-4. **Roll out `galactic-cni` before the shard.** The shard gives an unmarked
-   neighbour no grace (see item 5), so every node that can hold a dedicated
-   address must run the `galactic-cni` that marks neighbours before the shard
-   that refuses unmarked ones. `galactic-bgp` writes a new attachment's row
-   with the enforce flag, attaches its egress program, and only then publishes
-   its advertisement already marked `enforced`. A scale-up next to a working rule therefore needs
-   no wait, and its sessions stay open. When the VPC has no enforced
-   attachment yet on the node, the advertisement is published unmarked and the
-   rule is refused until `galactic-cni run` has enforced it.
-5. **An unmarked neighbour refuses the rule at once.** A neighbour whose
-   advertisement carries no mark at all refuses the rule on the first pass that
-   sees it, like one marked anything but `enforced` (`false`, or `true` without
-   `enforced`). There is no grace: the rule drops its entries, and the sessions
-   they carry, until the neighbour is marked `enforced`. An unmarked neighbour
-   comes from a `galactic-bgp` from before the ordering in item 4, or from one
-   that could not write the row. In that case it logs a warning, the daemon's
-   pass writes the row late, and the daemon counter
-   `galactic_usid_tenant_src_late_rows_total` rises; the rule is refused until
-   the daemon has marked the neighbour.
+4. **Roll out `galactic-cni` before the shard.** The shard gives a neighbour
+   marked `false`, or `true` without `enforced`, no grace (see item 5), so
+   every node that can hold a dedicated address must run the `galactic-cni`
+   that marks neighbours. `galactic-bgp` writes a new attachment's row with the
+   enforce flag, attaches its egress program, and only then publishes its
+   advertisement already marked `enforced`. A scale-up next to a working rule
+   therefore needs no wait, and its sessions stay open. When the VPC has no
+   enforced attachment yet on the node, for example while the only enforced
+   attachment is being replaced, the advertisement is published unmarked, and
+   `galactic-bgp` logs that it did. A new rule is refused until
+   `galactic-cni run` has enforced the neighbour.
+5. **An unmarked neighbour gets the rebind grace.** A neighbour whose
+   advertisement carries no mark at all does not drop the entries a rule
+   already holds on the first pass that sees it. The rule keeps them, reports
+   `RebindGrace`, and the message names the neighbours with no mark. If the
+   neighbour is still unmarked when the 2 minute grace ends, the shard drops
+   the entries, and the sessions they carry. A neighbour marked `false`, or
+   `true` without `enforced`, drops them at once, and a rule that holds no
+   entries is not programmed beside an unmarked neighbour. An unmarked
+   neighbour comes from a `galactic-bgp` from before the ordering in item 4,
+   from one that could not write the row, or from a VPC with no enforced
+   attachment on the node. The daemon's pass then writes the row late, and the
+   daemon counter `galactic_usid_tenant_src_late_rows_total` rises, which
+   marks the neighbour `enforced`.
 
 After the last rule naming a VPC is deleted, or pointed at another VPC, the
 VPC stays enforced for 1 h 7 min: the shard's 2 minute rebind grace, the 1 hour

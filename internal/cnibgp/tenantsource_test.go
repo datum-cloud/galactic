@@ -27,11 +27,17 @@ import (
 // captureWarnings routes the default logger to a buffer for the test.
 func captureWarnings(t *testing.T) *bytes.Buffer {
 	t.Helper()
+	return captureLogs(t, slog.LevelWarn)
+}
+
+// captureLogs routes the default logger to a buffer, from level up.
+func captureLogs(t *testing.T, level slog.Level) *bytes.Buffer {
+	t.Helper()
 	var buf bytes.Buffer
 	var mu sync.Mutex
 	prev := slog.Default()
 	out := &lockedWriter{w: &buf, mu: &mu}
-	slog.SetDefault(slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	slog.SetDefault(slog.New(slog.NewTextHandler(out, &slog.HandlerOptions{Level: level})))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 	return &buf
 }
@@ -117,11 +123,16 @@ func TestSeedTenantSource_NewNeighbourOfEnforcedVPCIsEnforcedBeforeItsFirstPacke
 // A VPC no rule has enforced is left to the daemon: no row, and no mark.
 func TestSeedTenantSource_UnenforcedVPCIsLeftToTheDaemon(t *testing.T) {
 	table, _ := tenantSourceFixture(t, false)
+	buf := captureLogs(t, slog.LevelInfo)
 	if seedTenantSource(t.TempDir(), testVPC, testAttachment, newAttachmentIPAM()) {
 		t.Fatal("reported a row in an unenforced VPC")
 	}
 	if rows, _ := table.ListBlocks(); len(rows) != 1 {
 		t.Fatalf("rows = %v, want the sibling's row only", rows)
+	}
+	if got := buf.String(); !strings.Contains(got, "without a source-check mark") ||
+		!strings.Contains(got, testAttachment) {
+		t.Errorf("logs = %q, want the unmarked publish named", got)
 	}
 }
 

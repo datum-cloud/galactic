@@ -65,11 +65,17 @@ func seedTenantSource(pinDir, vpc, vpcAttachment string, ipamResult *cniipam.IPA
 	defer func() { _ = closer.Close() }()
 
 	enforced, err := vpcEnforced(table, vpc, vpcAttachment)
-	if err != nil || !enforced {
-		if err != nil {
-			slog.Warn("ADD: cannot read the source-check rows; the node daemon writes the row",
-				"vpc", vpc, "vpcAttachment", vpcAttachment, "err", err)
-		}
+	if err != nil {
+		slog.Warn("ADD: cannot read the source-check rows; the node daemon writes the row",
+			"vpc", vpc, "vpcAttachment", vpcAttachment, "err", err)
+		return false
+	}
+	if !enforced {
+		// Expected for the first attachment of a VPC on the node, and while the
+		// only enforced sibling is being replaced. The advertisement goes out
+		// unmarked until the node daemon's pass writes the row.
+		slog.Info("ADD: no sibling attachment is enforced; publishing the advertisement without a source-check mark",
+			"vpc", vpc, "vpcAttachment", vpcAttachment)
 		return false
 	}
 	own, err := linkIndexFn(intf.GenerateInterfaceNameHost(vpc, vpcAttachment))
