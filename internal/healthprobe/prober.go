@@ -144,7 +144,12 @@ func (p *Prober) run(ctx context.Context, loop *probeLoop) {
 // changed.
 func (p *Prober) observe(loop *probeLoop, err error) {
 	p.mu.Lock()
+	before := loop.tracker.Decision().State
 	changed := loop.tracker.Observe(err, p.now())
+	probesTotal.WithLabelValues(resultLabel(err)).Inc()
+	if after := loop.tracker.Decision().State; after != before {
+		transitionsTotal.WithLabelValues(string(before), string(after)).Inc()
+	}
 	var owners []string
 	if changed || loop.target.Refresh {
 		for o := range loop.owners {
