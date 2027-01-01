@@ -368,7 +368,9 @@ func NewServer(cfg Config) (*Server, error) {
 //
 // The server owns the QUIC listener, not the HTTP/3 server, so that Close can
 // close the connections still waiting in its accept queue; see
-// drainAcceptQueue.
+// drainAcceptQueue. http3.Server does not wrap the session tickets of a
+// listener it did not create, so the settings check that guards 0-RTT resumption
+// does not run here; 0-RTT is off unless Config.QUICConfig turns it on.
 func (s *Server) Serve(conn net.PacketConn) error {
 	quicConf := s.h3.QUICConfig.Clone()
 	quicConf.EnableDatagrams = s.h3.EnableDatagrams
@@ -395,13 +397,17 @@ func (s *Server) Close() error {
 	listeners := s.listeners
 	s.listeners = nil
 	s.mu.Unlock()
-	err := errors.Join(s.h3.Close(), s.h2.Close())
+	// Close and drain the listeners before the HTTP/3 server: its Close waits
+	// for every connection handler, and until the listener is closed new
+	// handshakes keep landing in the accept queue.
+	var err error
 	for _, ln := range listeners {
 		err = errors.Join(err, ln.Close())
 		ctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
 		drainAcceptQueue(ctx, ln)
 		cancel()
 	}
+	err = errors.Join(err, s.h3.Close(), s.h2.Close())
 	s.sessions.Wait()
 	return err
 }
