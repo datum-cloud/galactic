@@ -101,11 +101,22 @@ func TestStartOnFreePortsRestartsASidecarThatLostAPort(t *testing.T) {
 			close(done)
 			return spawned{exited: done, out: out}
 		}
+		// Another test can take a picked port before this one binds it; a
+		// sidecar that loses it exits, and is started again.
+		served = served[:0]
+		var listeners []net.Listener
 		for _, port := range []string{metrics, health} {
 			l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:"+port)
 			if err != nil {
-				t.Fatal(err)
+				for _, open := range listeners {
+					_ = open.Close()
+				}
+				served = served[:0]
+				out.b.WriteString("Error: " + err.Error() + "\n")
+				close(done)
+				return spawned{exited: done, out: out}
 			}
+			listeners = append(listeners, l)
 			srv := &http.Server{Handler: http.NotFoundHandler(), ReadHeaderTimeout: time.Second}
 			go func() { _ = srv.Serve(l) }()
 			t.Cleanup(func() { _ = srv.Close() })
@@ -113,8 +124,8 @@ func TestStartOnFreePortsRestartsASidecarThatLostAPort(t *testing.T) {
 		}
 		return spawned{exited: done, out: out}
 	})
-	if attempts != 2 {
-		t.Errorf("sidecar started %d times, want 2", attempts)
+	if attempts < 2 {
+		t.Errorf("sidecar started %d times, want at least 2", attempts)
 	}
 	if len(served) != 2 || served[0] != metrics || served[1] != health {
 		t.Errorf("returned ports %s and %s, but the surviving attempt served %v", metrics, health, served)
