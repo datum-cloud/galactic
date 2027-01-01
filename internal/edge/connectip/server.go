@@ -226,9 +226,10 @@ type Server struct {
 	// recently failed the probe.
 	backoff *probeBackoff
 
-	mu       sync.Mutex
-	closed   bool
-	sessions sync.WaitGroup
+	mu        sync.Mutex
+	closed    bool
+	listeners []*quic.EarlyListener
+	sessions  sync.WaitGroup
 }
 
 // requestContextMark marks a request's context before Config.RequestContext
@@ -364,8 +365,26 @@ func NewServer(cfg Config) (*Server, error) {
 }
 
 // Serve serves CONNECT-IP over HTTP/3 on conn until the server is closed.
+//
+// The server owns the QUIC listener, not the HTTP/3 server, so that Close can
+// close the connections still waiting in its accept queue; see
+// drainAcceptQueue.
 func (s *Server) Serve(conn net.PacketConn) error {
-	return s.h3.Serve(conn)
+	quicConf := s.h3.QUICConfig.Clone()
+	quicConf.EnableDatagrams = s.h3.EnableDatagrams
+	ln, err := quic.ListenEarly(conn, http3.ConfigureTLSConfig(s.h3.TLSConfig), quicConf)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return http.ErrServerClosed
+	}
+	s.listeners = append(s.listeners, ln)
+	s.mu.Unlock()
+	return s.h3.ServeListener(ln)
 }
 
 // Close closes every listener and connection and waits for every session to
@@ -373,10 +392,40 @@ func (s *Server) Serve(conn net.PacketConn) error {
 func (s *Server) Close() error {
 	s.mu.Lock()
 	s.closed = true
+	listeners := s.listeners
+	s.listeners = nil
 	s.mu.Unlock()
 	err := errors.Join(s.h3.Close(), s.h2.Close())
+	for _, ln := range listeners {
+		err = errors.Join(err, ln.Close())
+		ctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+		drainAcceptQueue(ctx, ln)
+		cancel()
+	}
 	s.sessions.Wait()
 	return err
+}
+
+// drainTimeout bounds how long Close waits for a closed listener's accept
+// queue to empty.
+const drainTimeout = 5 * time.Second
+
+// drainAcceptQueue closes every connection that finished its handshake and is
+// still waiting in the accept queue of ln, which must already be closed. After
+// a close, Accept returns the queued connections and then ErrServerClosed. The
+// HTTP/3 server stops accepting when it closes, so without this a client that
+// completed its handshake just before the close is never told, and waits for
+// its own idle timeout.
+func drainAcceptQueue(ctx context.Context, ln interface {
+	Accept(context.Context) (*quic.Conn, error)
+}) {
+	for {
+		c, err := ln.Accept(ctx)
+		if err != nil {
+			return
+		}
+		_ = c.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "server closed")
+	}
 }
 
 // ServeHTTP admits a CONNECT-IP request over HTTP/3 or HTTP/2 and, once
