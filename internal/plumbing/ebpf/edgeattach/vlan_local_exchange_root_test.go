@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -466,6 +467,71 @@ func (l *vtLab) vxClusterCNI() {
 	})
 }
 
+// vxSnap holds every counter an exchange can move, by name: each link's packet
+// counters and each datapath drop or trace counter.
+type vxSnap map[string]uint64
+
+// vxSnapshot reads the counters of the links the exchange crosses and of the
+// datapath's maps.
+func (l *vtLab) vxSnapshot(usid *prog.UsidObjects, be ns.NetNS, topo vtTopo) vxSnap {
+	s := vxSnap{}
+	links := func(where string, n ns.NetNS, names ...string) {
+		_ = n.Do(func(ns.NetNS) error {
+			for _, name := range names {
+				lk, err := netlink.LinkByName(name)
+				if err != nil {
+					continue
+				}
+				st := lk.Attrs().Statistics
+				if st == nil {
+					continue
+				}
+				p := where + ":" + name + " "
+				s[p+"tx"], s[p+"tx_dropped"], s[p+"rx"], s[p+"rx_dropped"] = st.TxPackets, st.TxDropped,
+					st.RxPackets, st.RxDropped
+			}
+			return nil
+		})
+	}
+	gw := []string{vtPub, l.pubLogical, vxHostLink}
+	if topo.pubBond {
+		gw = append(gw, vtPubMember)
+	}
+	links("gw", l.gw, gw...)
+	links("backend", be, vxPodLink)
+	links("client", l.rtrNS, vtRtr, l.rtrLogical)
+	var delivered []uint64
+	_ = l.objs.LocalDeliveries.Lookup(uint32(0), &delivered)
+	for _, v := range delivered {
+		s["local_deliveries"] += v
+	}
+	for i := range edgeprog.DropReasonCount {
+		var perCPU []uint64
+		if l.objs.DropReasons.Lookup(i, &perCPU) != nil {
+			continue
+		}
+		for _, v := range perCPU {
+			s["edge drop "+edgeprog.DropReasonNames[i]] += v
+		}
+	}
+	for i, v := range vtUsidDrops(usid) {
+		s[fmt.Sprintf("usid slot %d", i)] = v
+	}
+	return s
+}
+
+// since lists each counter that differs from before, as name and change.
+func (s vxSnap) since(before vxSnap) string {
+	var out []string
+	for k, v := range s {
+		if v != before[k] {
+			out = append(out, fmt.Sprintf("%s %+d", k, int64(v)-int64(before[k])))
+		}
+	}
+	sort.Strings(out)
+	return strings.Join(out, ", ")
+}
+
 // vxDiagnose describes the datapath's counters, to say where an exchange
 // stopped.
 func (l *vtLab) vxDiagnose(usid *prog.UsidObjects, be ns.NetNS, topo vtTopo) string {
@@ -616,12 +682,17 @@ func TestVLANTransport_SameNodeExchange(t *testing.T) {
 				for _, f := range vxFamilies() {
 					for _, proto := range []string{"udp", "tcp"} {
 						m := marker(f.name + "-" + proto)
+						before := l.vxSnapshot(usidObjs, be, topo)
 						reply, err := l.vxExchange(f, proto, m)
 						if err != nil {
+							failed := l.vxSnapshot(usidObjs, be, topo)
 							diag := l.vxDiagnose(usidObjs, be, topo)
 							probe := l.vxProbeAfterFailure(f, proto)
-							t.Errorf("%s %s exchange through %s: %v (%s)\nafter the failure: %s\n%s", f.name,
-								proto, f.vip, err, diag, probe, l.vxDiagnose(usidObjs, be, topo))
+							second := l.vxSnapshot(usidObjs, be, topo)
+							t.Errorf("%s %s exchange through %s: %v (%s)\nmoved during the failed attempt: %s\n"+
+								"after the failure: %s\nmoved during the second attempt: %s\n%s", f.name, proto, f.vip, err,
+								diag, failed.since(before), probe, second.since(failed),
+								l.vxDiagnose(usidObjs, be, topo))
 							continue
 						}
 						want := fmt.Appendf(nil, "%s|%s", f.seen, m)
