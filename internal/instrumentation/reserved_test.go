@@ -36,18 +36,7 @@ func TestCustomCollectorLabels(t *testing.T) {
 	if raceEnabled {
 		buildFlags = []string{"-race"}
 	}
-	pkgs, err := packages.Load(&packages.Config{
-		Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax | packages.NeedTypes |
-			packages.NeedTypesInfo,
-		Dir:        moduleRoot,
-		BuildFlags: buildFlags,
-	}, descriptorPackages(t, moduleRoot)...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if packages.PrintErrors(pkgs) > 0 {
-		t.Fatal("packages failed to load")
-	}
+	pkgs := loadTyped(t, descriptorPackages(t, moduleRoot), buildFlags)
 
 	root, err := filepath.Abs(moduleRoot)
 	if err != nil {
