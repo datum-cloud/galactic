@@ -70,6 +70,10 @@ type ListenerConfig struct {
 	// Bound, when set, runs after the listener binds its sockets, so what
 	// reads Serving looks again.
 	Bound func()
+	// Attached, when set, runs when the listener creates its attachment or
+	// reads one with another UID, as when it was recreated, so what stamps
+	// acknowledgments after its creation looks again.
+	Attached func()
 }
 
 // Listener serves the provider's public listener (PublicListener/v1). It
@@ -106,6 +110,10 @@ type Listener struct {
 	// a backoff, as when a read or write failed; rec guards it.
 	trigger *wake.Trigger
 	failed  bool
+
+	// attName is the name of the attachment once the service is resolved,
+	// for readers that do not hold rec.
+	attName atomic.Pointer[string]
 
 	// mu guards bound, which Serving reads from the readiness probe.
 	mu    sync.Mutex
@@ -257,6 +265,19 @@ func (l *Listener) Run(ctx context.Context) {
 		}}).Run(ctx)
 }
 
+// AttachmentName is the name of the pod's attachment to the listener's
+// EdgeService, or empty before the service is resolved or for a nil
+// Listener.
+func (l *Listener) AttachmentName() string {
+	if l == nil {
+		return ""
+	}
+	if name := l.attName.Load(); name != nil {
+		return *name
+	}
+	return ""
+}
+
 // poke wakes Run. It does nothing for a nil Listener.
 func (l *Listener) poke() {
 	if l != nil {
@@ -296,6 +317,7 @@ func (l *Listener) reconcileLocked(ctx context.Context) {
 		return
 	}
 	name := provider.AttachmentName(l.svcUID, l.a.cfg.Pod.UID)
+	l.attName.Store(&name)
 	var att galacticv1alpha1.EdgeAttachment
 	err := l.a.cfg.Client.Get(ctx, client.ObjectKey{Namespace: l.a.cfg.Pod.Namespace, Name: name}, &att)
 	switch {
@@ -317,6 +339,9 @@ func (l *Listener) reconcileLocked(ctx context.Context) {
 	if att.UID != l.attUID {
 		l.unbind("attachment replaced")
 		l.attUID = att.UID
+		if l.cfg.Attached != nil {
+			l.cfg.Attached()
+		}
 	}
 	if att.DeletionTimestamp != nil {
 		l.unbind("attachment deleted")
@@ -479,6 +504,9 @@ func (l *Listener) request(ctx context.Context, name string) {
 		return
 	}
 	l.attUID = created.UID
+	if l.cfg.Attached != nil {
+		l.cfg.Attached()
+	}
 	l.log.Info("listener attachment requested", "attachment", name)
 }
 

@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -48,9 +49,6 @@ const (
 	// certRevisionAnnotation is the annotation a delivered endpoint Secret
 	// carries its leaf certificate's SHA-256 in.
 	certRevisionAnnotation = "masque.galactic.datumapis.com/certificate-revision"
-	// heartbeatBound is how old a fresh acknowledgment's heartbeat may be
-	// (docs/edge/masque-service.md, Activation, readiness and revocation).
-	heartbeatBound = 10 * time.Second
 	// streamWindow is how long the rows that change an endpoint keep their
 	// requests open.
 	streamWindow = 40 * time.Second
@@ -513,11 +511,11 @@ func (m *managed) instances(t *testing.T, name string) map[string]galacticv1alph
 	return out
 }
 
-// acknowledged reports whether st acknowledges spec freshly: the exact
-// observed revision, Applied with the applied revision and certificate for
-// an enabled spec, Disabled with forwarding stopped for a disabled one.
-func acknowledged(st galacticv1alpha1.MASQUEEndpointInstanceStatus, spec galacticv1alpha1.MASQUEEndpointSpec) bool {
-	if st.ObservedRevision != spec.Revision || time.Since(st.LastHeartbeatTime.Time) > heartbeatBound {
+// acknowledges reports whether st reports spec: the exact observed
+// revision, Applied with the applied revision and certificate for an enabled
+// spec, Disabled with forwarding stopped for a disabled one.
+func acknowledges(st galacticv1alpha1.MASQUEEndpointInstanceStatus, spec galacticv1alpha1.MASQUEEndpointSpec) bool {
+	if st.ObservedRevision != spec.Revision {
 		return false
 	}
 	if !spec.Enabled {
@@ -525,6 +523,43 @@ func acknowledged(st galacticv1alpha1.MASQUEEndpointInstanceStatus, spec galacti
 	}
 	return st.State == "Applied" && !st.ForwardingStopped && st.AppliedRevision == spec.Revision &&
 		st.AppliedCertificateRevision == spec.CertificateRef.Revision
+}
+
+// leaseExpired reports whether the Lease's renewal plus its duration has
+// passed.
+func leaseExpired(le *coordinationv1.Lease) bool {
+	if le.Spec.RenewTime == nil || le.Spec.LeaseDurationSeconds == nil {
+		return true
+	}
+	return time.Now().After(le.Spec.RenewTime.Add(time.Duration(*le.Spec.LeaseDurationSeconds) * time.Second))
+}
+
+// live reports whether st was written by an instance that is alive: its
+// acknowledgment is strictly after the EdgeInstance's creation and the
+// same-name Lease's acquireTime, and the Lease has not expired. The status
+// carries no renewed heartbeat, so liveness is the Lease's
+// (docs/edge/masque-service.md, Activation, readiness and revocation).
+func (m *managed) live(t *testing.T, st galacticv1alpha1.MASQUEEndpointInstanceStatus) bool {
+	t.Helper()
+	var ei galacticv1alpha1.EdgeInstance
+	var le coordinationv1.Lease
+	key := client.ObjectKey{Namespace: svcNS, Name: st.InstanceName}
+	if err := m.l.c.Get(context.Background(), key, &ei); err != nil {
+		return false
+	}
+	if err := m.l.c.Get(context.Background(), key, &le); err != nil || le.Spec.AcquireTime == nil {
+		return false
+	}
+	return st.LastHeartbeatTime.After(ei.CreationTimestamp.Time) && st.LastHeartbeatTime.After(le.Spec.AcquireTime.Time) &&
+		!leaseExpired(&le)
+}
+
+// acknowledged reports whether st acknowledges spec and its instance is
+// live.
+func (m *managed) acknowledged(t *testing.T, st galacticv1alpha1.MASQUEEndpointInstanceStatus,
+	spec galacticv1alpha1.MASQUEEndpointSpec) bool {
+	t.Helper()
+	return acknowledges(st, spec) && m.live(t, st)
 }
 
 // waitStatus waits until every pod's instance acknowledges spec on
@@ -536,7 +571,7 @@ func (m *managed) waitStatus(t *testing.T, name string, spec galacticv1alpha1.MA
 		name, spec.Revision, len(pods)), func() (bool, error) {
 		sts := m.instances(t, name)
 		for _, p := range pods {
-			if st, ok := sts["ei-"+string(p.UID)]; !ok || !acknowledged(st, spec) {
+			if st, ok := sts["ei-"+string(p.UID)]; !ok || !m.acknowledged(t, st, spec) {
 				return false, fmt.Errorf("instance on %s: %+v", p.Spec.NodeName, st)
 			}
 		}
@@ -634,7 +669,7 @@ func (m *managed) watchAcks(t *testing.T, name string, changed time.Time,
 		}
 		for _, st := range d.e.Status.Instances {
 			for i, p := range pods {
-				if !acks[i].hi.IsZero() || st.InstanceName != "ei-"+string(p.UID) || !acknowledged(st, spec) {
+				if !acks[i].hi.IsZero() || st.InstanceName != "ei-"+string(p.UID) || !m.acknowledged(t, st, spec) {
 					continue
 				}
 				hb := st.LastHeartbeatTime.Time
@@ -656,7 +691,7 @@ func (m *managed) watchAcks(t *testing.T, name string, changed time.Time,
 // rowStaleInstance stops the second instance's process with SIGSTOP,
 // replaces endpoint B's certificate, and checks that status shows the
 // first instance at the new revision and certificate while the second's
-// entry keeps the old ones with a heartbeat past the freshness bound. After
+// entry keeps the old ones with its Lease expired. After
 // SIGCONT both report the new revision.
 func (m *managed) rowStaleInstance(t *testing.T) {
 	l, stale := m.l, m.pods[1]
@@ -675,24 +710,30 @@ func (m *managed) rowStaleInstance(t *testing.T) {
 		}
 	}
 	defer resume()
-	stopped := time.Now()
 	rev := m.deliver(t, "lab-b-tls-2", hostB)
 	spec := m.update(t, endpointB, func(s *galacticv1alpha1.MASQUEEndpointSpec) {
 		s.CertificateRef = galacticv1alpha1.MASQUEEndpointCertificateReference{Name: "lab-b-tls-2", Revision: rev}
 	})
 	m.waitStatus(t, endpointB, spec, m.pods[0])
-	if wait := heartbeatBound + 2*time.Second - time.Since(stopped); wait > 0 {
-		time.Sleep(wait)
-	}
+	// The stopped process stops renewing its Lease, which expires once its
+	// renewal plus its duration has passed.
+	eventually(t, 2*time.Minute, time.Second, "the stopped instance's Lease to expire", func() (bool, error) {
+		var le coordinationv1.Lease
+		if err := l.c.Get(context.Background(), client.ObjectKey{Namespace: svcNS,
+			Name: "ei-" + string(stale.UID)}, &le); err != nil {
+			return false, err
+		}
+		return leaseExpired(&le), nil
+	})
 	sts := m.instances(t, endpointB)
 	fresh, frozen := sts["ei-"+string(m.pods[0].UID)], sts["ei-"+string(stale.UID)]
 	l.record(t, "status with the second instance stopped", []galacticv1alpha1.MASQUEEndpointInstanceStatus{fresh, frozen})
-	if !acknowledged(fresh, spec) {
+	if !m.acknowledged(t, fresh, spec) {
 		t.Errorf("the running instance's entry %+v does not acknowledge revision %d", fresh, spec.Revision)
 	}
 	if frozen.InstanceName == "" || frozen.AppliedRevision != old.Revision ||
 		frozen.AppliedCertificateRevision != old.CertificateRef.Revision ||
-		time.Since(frozen.LastHeartbeatTime.Time) <= heartbeatBound || acknowledged(frozen, spec) {
+		m.live(t, frozen) || m.acknowledged(t, frozen, spec) {
 		t.Errorf("the stopped instance's entry %+v does not show it stale at revision %d", frozen, old.Revision)
 	}
 	resume()
