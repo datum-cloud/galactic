@@ -687,7 +687,7 @@ func (c *clientSocket) send(t *testing.T, to netip.Addr, port int, payload strin
 
 // recv returns the next datagram within wait, and false when none arrives.
 func (c *clientSocket) recv(wait time.Duration) (netip.Addr, string, bool) {
-	buf := make([]byte, 2048)
+	buf := make([]byte, 65536)
 	_ = c.conn.SetReadDeadline(time.Now().Add(wait))
 	n, from, err := c.conn.ReadFromUDPAddrPort(buf)
 	if err != nil {
