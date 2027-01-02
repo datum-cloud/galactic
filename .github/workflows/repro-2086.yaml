@@ -1,0 +1,103 @@
+# Temporary, for galactic issue 2086: loops the same-node VLAN exchange test
+# on the root runner until the lost first reply recurs. Removed before the fix
+# merges.
+name: Repro 2086
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/repro-2086.yaml
+  workflow_dispatch:
+
+env:
+  GO_VERSION: '1.26'
+  TASK_VERSION: '3.53.1'
+  BPF2GO_CC: clang-18
+
+jobs:
+  repro:
+    name: Repro ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - uses: arduino/setup-task@v3.0.0
+        with:
+          version: ${{ env.TASK_VERSION }}
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Mark workspace as safe for root
+        # actions/checkout leaves the repo owned by the runner user; git
+        # refuses "dubious ownership" once root reads it below, which
+        # would otherwise make `go test`'s VCS stamping fail. Written to the
+        # system config so it applies whatever HOME root runs with below.
+        run: sudo git config --system --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Load vrf kernel module
+        # internal/cni's bgp_ebpf_test.go creates a real netlink.Vrf link
+        # (vrf.Add, internal/plumbing/vrf/vrf.go), which fails with
+        # "operation not supported" (EOPNOTSUPP) on this runner: the vrf
+        # module isn't built into its kernel and isn't preinstalled either,
+        # so a bare `modprobe vrf` 404s with "Module vrf not found". It
+        # lives in linux-modules-extra-<kernel-version> on kernels that
+        # split their modules -- pinned to `uname -r` rather than the
+        # unversioned meta-package, which can pull a newer kernel's
+        # modules than the one actually running. Kernels that ship no
+        # such package carry vrf in the modules installed with the
+        # kernel, so the package is installed only when modprobe cannot
+        # find the module. Same fix and same reasoning as scripts/ci.sh's
+        # e2etest case, which needs this for the same underlying reason
+        # (SEG6Local END.DT46's VRFTABLE flag).
+        #
+        # -o Acquire::Retries/::*::Timeout: see install-ebpf-deps' own
+        # identical flags -- without them this step hung the whole job
+        # against a stalled mirror until timeout-minutes killed it (#425).
+        run: |
+          if ! sudo modprobe vrf; then
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 update -qq
+            sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+            sudo modprobe vrf
+          fi
+
+      - name: Install eBPF build dependencies
+        # `task test:unit-root` builds internal/plumbing/ebpf/prog, which
+        # needs its bpf2go output regenerated first. This runs as the
+        # unprivileged runner user -- it's the regeneration below, run as
+        # root, that needs clang-18 and llvm-strip-18 on root's PATH and
+        # BPF2GO_CC in root's environment, both passed explicitly there.
+        timeout-minutes: 6
+        uses: ./.github/actions/install-ebpf-deps
+
+      - name: Install envtest binaries
+        # The traffic policy node reconciler's test needs a real API server
+        # as well as root, and skips without one.
+        run: |
+          assets="$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@release-0.25 use 1.37.x --bin-dir "$RUNNER_TEMP/envtest" -p path)"
+          test -x "$assets/kube-apiserver"
+          echo "KUBEBUILDER_ASSETS=$assets" >> "$GITHUB_ENV"
+
+      - name: Run root-gated unit tests as root
+        # The runner's sudo ignores -E, so every variable the run needs is
+        # passed to `env` by name. PATH keeps the go/task binaries that
+        # setup-go/setup-task installed, which sudo's secure_path hides.
+        # HOME keeps GOPATH/GOMODCACHE on the module cache test-unit
+        # populated. BPF2GO_CC selects clang-18 and, from it, llvm-strip-18,
+        # the only llvm-strip installed. KUBEBUILDER_ASSETS points the
+        # envtest-backed tests at the API server installed above.
+        run: |
+          sudo env "PATH=$PATH" "HOME=$HOME" "BPF2GO_CC=$BPF2GO_CC" task build:ebpf
+          # The failure came from the full root job, where many packages
+          # compete for the runner's CPUs. Busy loops stand in for them.
+          for _ in $(seq 8); do
+            (timeout 2000 sh -c 'while :; do :; done' >/dev/null 2>&1 &)
+          done
+          sudo env "PATH=$PATH" "HOME=$HOME" "BPF2GO_CC=$BPF2GO_CC" go test -race -count=45 -timeout 35m -v -run '^TestVLANTransport_SameNodeExchange$' ./internal/plumbing/ebpf/edgeattach/
