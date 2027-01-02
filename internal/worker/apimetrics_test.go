@@ -18,12 +18,15 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+// advResource is a resource the table below names more than once.
+const advResource = "bgpadvertisements"
+
 func TestAPIRequestLabels(t *testing.T) {
 	const g = "/apis/galactic.datumapis.com/v1alpha1"
 	for _, tc := range []struct {
 		method, path, query, resource, verb string
 	}{
-		{http.MethodGet, g + "/namespaces/ns/bgpadvertisements", "labelSelector=a%3Db", "bgpadvertisements", verbList},
+		{http.MethodGet, g + "/namespaces/ns/bgpadvertisements", "labelSelector=a%3Db", advResource, verbList},
 		{http.MethodGet, g + "/edgeattachments", "", "edgeattachments", verbList},
 		{http.MethodGet, g + "/namespaces/ns/bgpvrfinstances/x", "", "bgpvrfinstances", verbGet},
 		{http.MethodGet, g + "/bgprouters", "watch=true&resourceVersion=1", "bgprouters", "watch"},
@@ -31,8 +34,8 @@ func TestAPIRequestLabels(t *testing.T) {
 		{"POST", "/apis/authentication.k8s.io/v1/tokenreviews", "", "tokenreviews", "create"},
 		{"PUT", g + "/namespaces/ns/bgpvrfinstances/x", "", "bgpvrfinstances", "update"},
 		{"PATCH", g + "/namespaces/ns/bgpvrfinstances/x/status", "", "bgpvrfinstances/status", "patch"},
-		{"DELETE", g + "/namespaces/ns/bgpadvertisements/a", "", "bgpadvertisements", "delete"},
-		{"DELETE", g + "/namespaces/ns/bgpadvertisements", "", "bgpadvertisements", "deletecollection"},
+		{"DELETE", g + "/namespaces/ns/bgpadvertisements/a", "", advResource, "delete"},
+		{"DELETE", g + "/namespaces/ns/bgpadvertisements", "", advResource, "deletecollection"},
 		{http.MethodGet, "/api/v1/namespaces/foo/status", "", "namespaces/status", verbGet},
 		{http.MethodGet, "/version", "", resourceOther, verbGet},
 	} {
