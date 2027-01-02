@@ -100,4 +100,4 @@ jobs:
           for _ in $(seq 8); do
             (timeout 2000 sh -c 'while :; do :; done' >/dev/null 2>&1 &)
           done
-          sudo env "PATH=$PATH" "HOME=$HOME" "BPF2GO_CC=$BPF2GO_CC" go test -race -count=25 -v -run '^TestVLANTransport_SameNodeExchange$/.*/.*/bond=true' ./internal/plumbing/ebpf/edgeattach/
+          sudo env "PATH=$PATH" "HOME=$HOME" "BPF2GO_CC=$BPF2GO_CC" go test -race -count=80 -v -run '^TestVLANTransport_SameNodeExchange$/.*/.*/bond=true' ./internal/plumbing/ebpf/edgeattach/
