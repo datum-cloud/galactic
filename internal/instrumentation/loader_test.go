@@ -92,8 +92,10 @@ func loadTyped(t *testing.T, patterns []string, buildFlags []string) []*packages
 			if err != nil {
 				return nil, err
 			}
-			defer f.Close()
-			in, err := gcexportdata.NewReader(f)
+			defer f.Close() //nolint:errcheck // a read-only file
+			// Go 1.26 writes export files as archives, which Read alone does not
+			// accept until Go 1.28; NewReader strips the archive header.
+			in, err := gcexportdata.NewReader(f) //nolint:staticcheck // SA1019: see above
 			if err != nil {
 				return nil, fmt.Errorf("read export data of %s: %w", dep.PkgPath, err)
 			}
