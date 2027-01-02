@@ -276,6 +276,21 @@ func failingStatus(controller *Controller, fail func() error) {
 	})
 }
 
+// staleAcknowledgment makes the recorded acknowledgment of endpoint differ
+// from what the next pass reports. A pass writes status only on a change,
+// so a test of a failing write needs one to be due.
+func staleAcknowledgment(t *testing.T, controller *Controller, endpoint client.Object) {
+	t.Helper()
+	var current galacticv1alpha1.MASQUEEndpoint
+	if err := controller.Client.Get(t.Context(), client.ObjectKeyFromObject(endpoint), &current); err != nil {
+		t.Fatal(err)
+	}
+	current.Status.Instances[0].State, current.Status.Instances[0].Message = stateError, "stale"
+	if err := controller.Client.Status().Update(t.Context(), &current); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPrepareSurvivesUnchangedSyncDuringList(t *testing.T) {
 	endpoint, secret := testEndpoint(t, "first", time.Now().Add(time.Hour))
 	controller := testController(t, endpoint, secret)
@@ -334,6 +349,7 @@ func TestTimedOutSyncKeepsFreshPreparation(t *testing.T) {
 	if err := syncBoth(t.Context(), controller); err != nil {
 		t.Fatal(err)
 	}
+	staleAcknowledgment(t, controller, endpoint)
 	var mu sync.Mutex
 	var statusErr error
 	failingStatus(controller, func() error { mu.Lock(); defer mu.Unlock(); return statusErr })
@@ -439,6 +455,7 @@ func TestFailedSyncClearsPreparation(t *testing.T) {
 			mu.Lock()
 			ready = test.ready
 			mu.Unlock()
+			staleAcknowledgment(t, controller, endpoint)
 			failingStatus(controller, func() error { return test.status })
 			_ = syncBoth(t.Context(), controller)
 			if controller.prepared.Load() != nil {

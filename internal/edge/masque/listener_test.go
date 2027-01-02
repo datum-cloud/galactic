@@ -117,6 +117,8 @@ type listenerHarness struct {
 	bindings []binding
 	// bound counts ListenerConfig.Bound calls.
 	bound atomic.Int64
+	// attached counts ListenerConfig.Attached calls.
+	attached atomic.Int64
 }
 
 func newListenerHarness(t *testing.T) *listenerHarness {
@@ -158,7 +160,7 @@ func newListenerHarnessRetrying(t *testing.T, srv ListenerServer, address string
 	lh.beforeStart = func(a *Adapter) {
 		l, err := NewListener(a, ListenerConfig{Namespace: listenerNS, Name: listenerName, UDPPort: 8443,
 			TCPPort: 8443, Server: srv, Listen: lh.listen,
-			Bound: func() { lh.bound.Add(1) }})
+			Bound: func() { lh.bound.Add(1) }, Attached: func() { lh.attached.Add(1) }})
 		if err != nil {
 			t.Fatal(err)
 		}
