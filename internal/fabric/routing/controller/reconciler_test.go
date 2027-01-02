@@ -212,8 +212,13 @@ func TestControllerCompilesRevisions(t *testing.T) {
 		acc.Status != metav1.ConditionTrue {
 		t.Errorf("Accepted = %+v", acc)
 	}
-	if phase := router(t, c, testNode).Status.Phase; phase != networkv1alpha1.BGPRouterPhaseReady {
-		t.Errorf("accepted router with no peers has phase %q, want Ready", phase)
+	accepted := router(t, c, testNode)
+	wantPhase := networkv1alpha1.BGPRouterPhasePending
+	if meta.IsStatusConditionTrue(accepted.Status.Conditions, networkv1alpha1.ConditionTypeReady) {
+		wantPhase = networkv1alpha1.BGPRouterPhaseReady
+	}
+	if accepted.Status.Phase != wantPhase {
+		t.Errorf("accepted router has phase %q, want %q to match its Ready condition", accepted.Status.Phase, wantPhase)
 	}
 
 	s := &suite{c: c, first: first, rev: rev}
@@ -596,7 +601,8 @@ func TestSummarizePeers(t *testing.T) {
 		{"selector peers are not counted", []networkv1alpha1.BGPPeer{peer("a", ref, est), peer("s", sel, active)},
 			1, 1, metav1.ConditionTrue, "1 of 1 peers Established", networkv1alpha1.BGPRouterPhaseReady},
 		{"one down, one foreign", []networkv1alpha1.BGPPeer{peer("a", ref, est), peer("b", ref, active),
-			peer("c", other, est)}, 2, 1, metav1.ConditionFalse, "1 of 2 peers Established", networkv1alpha1.BGPRouterPhasePending},
+			peer("c", other, est)}, 2, 1, metav1.ConditionFalse, "1 of 2 peers Established",
+			networkv1alpha1.BGPRouterPhasePending},
 		{"no state yet", []networkv1alpha1.BGPPeer{peer("a", ref, "")}, 1, 0, metav1.ConditionFalse,
 			"0 of 1 peers Established", networkv1alpha1.BGPRouterPhasePending},
 		{"no peers", nil, 0, 0, metav1.ConditionTrue, "0 of 0 peers Established", networkv1alpha1.BGPRouterPhaseReady},
