@@ -23,6 +23,13 @@ var apiRequestsTotal = metrics.NewCounterVec(prometheus.CounterOpts{
 		"A watch counts once, when the server answers, so errors in a running stream are not counted.",
 }, []string{labelResource, labelVerb, labelCode})
 
+// Verb and resource label values the parser returns more than once.
+const (
+	verbGet       = "get"
+	verbList      = "list"
+	resourceOther = "other"
+)
+
 // Label names with no instrumentation constant.
 const (
 	labelResource = "resource"
@@ -62,7 +69,7 @@ func apiRequestLabels(r *http.Request) (resource, verb string) {
 	case len(parts) >= 3 && parts[0] == "apis":
 		parts = parts[3:]
 	default:
-		return "other", strings.ToLower(r.Method)
+		return resourceOther, strings.ToLower(r.Method)
 	}
 	// [namespaces/<ns>/]<resource>[/<name>[/<subresource>]]
 	// The core namespaces resource has its own subresources, which are not a
@@ -71,7 +78,7 @@ func apiRequestLabels(r *http.Request) (resource, verb string) {
 		parts = parts[2:]
 	}
 	if len(parts) == 0 {
-		return "other", strings.ToLower(r.Method)
+		return resourceOther, strings.ToLower(r.Method)
 	}
 	resource = parts[0]
 	named := len(parts) >= 2
@@ -84,9 +91,9 @@ func apiRequestLabels(r *http.Request) (resource, verb string) {
 		case r.URL.Query().Get("watch") == "true" || r.URL.Query().Get("watch") == "1":
 			verb = "watch"
 		case named:
-			verb = "get"
+			verb = verbGet
 		default:
-			verb = "list"
+			verb = verbList
 		}
 	case http.MethodPost:
 		verb = "create"

@@ -5,6 +5,7 @@
 package worker
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,20 +23,21 @@ func TestAPIRequestLabels(t *testing.T) {
 	for _, tc := range []struct {
 		method, path, query, resource, verb string
 	}{
-		{"GET", g + "/namespaces/ns/bgpadvertisements", "labelSelector=a%3Db", "bgpadvertisements", "list"},
-		{"GET", g + "/edgeattachments", "", "edgeattachments", "list"},
-		{"GET", g + "/namespaces/ns/bgpvrfinstances/x", "", "bgpvrfinstances", "get"},
-		{"GET", g + "/bgprouters", "watch=true&resourceVersion=1", "bgprouters", "watch"},
-		{"GET", "/api/v1/namespaces/ns/pods/p/log", "", "pods/log", "get"},
+		{http.MethodGet, g + "/namespaces/ns/bgpadvertisements", "labelSelector=a%3Db", "bgpadvertisements", verbList},
+		{http.MethodGet, g + "/edgeattachments", "", "edgeattachments", verbList},
+		{http.MethodGet, g + "/namespaces/ns/bgpvrfinstances/x", "", "bgpvrfinstances", verbGet},
+		{http.MethodGet, g + "/bgprouters", "watch=true&resourceVersion=1", "bgprouters", "watch"},
+		{http.MethodGet, "/api/v1/namespaces/ns/pods/p/log", "", "pods/log", verbGet},
 		{"POST", "/apis/authentication.k8s.io/v1/tokenreviews", "", "tokenreviews", "create"},
 		{"PUT", g + "/namespaces/ns/bgpvrfinstances/x", "", "bgpvrfinstances", "update"},
 		{"PATCH", g + "/namespaces/ns/bgpvrfinstances/x/status", "", "bgpvrfinstances/status", "patch"},
 		{"DELETE", g + "/namespaces/ns/bgpadvertisements/a", "", "bgpadvertisements", "delete"},
 		{"DELETE", g + "/namespaces/ns/bgpadvertisements", "", "bgpadvertisements", "deletecollection"},
-		{"GET", "/api/v1/namespaces/foo/status", "", "namespaces/status", "get"},
-		{"GET", "/version", "", "other", "get"},
+		{http.MethodGet, "/api/v1/namespaces/foo/status", "", "namespaces/status", verbGet},
+		{http.MethodGet, "/version", "", resourceOther, verbGet},
 	} {
-		r := httptest.NewRequest(tc.method, "https://api.example.test"+tc.path+"?"+tc.query, nil)
+		r := httptest.NewRequestWithContext(context.Background(), tc.method,
+			"https://api.example.test"+tc.path+"?"+tc.query, nil)
 		if resource, verb := apiRequestLabels(r); resource != tc.resource || verb != tc.verb {
 			t.Errorf("%s %s?%s = %q, %q; want %q, %q", tc.method, tc.path, tc.query, resource, verb,
 				tc.resource, tc.verb)
@@ -50,14 +52,14 @@ func TestAPIRequestsExposeResourceAndVerb(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
 	}))
 	for range 3 {
-		r := httptest.NewRequest("GET",
+		r := httptest.NewRequestWithContext(context.Background(), http.MethodGet,
 			"https://api.example.test/apis/galactic.datumapis.com/v1alpha1/namespaces/ns/bgpadvertisements", nil)
 		if _, err := rt.RoundTrip(r); err != nil {
 			t.Fatal(err)
 		}
 	}
 	rec := httptest.NewRecorder()
-	metrics.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	metrics.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/metrics", nil))
 	want := `galactic_worker_api_requests_total{code="200",resource="bgpadvertisements",verb="list"}`
 	var found string
 	for _, line := range strings.Split(rec.Body.String(), "\n") {

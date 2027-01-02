@@ -202,7 +202,8 @@ func run(o *options) error {
 	// The tenant routes galactic-router hands Worker, which the Fabric
 	// module writes.
 	tenantRoutes := routes.New()
-	fabricDatapath := &fabric.Kernel{PinDir: o.pinDir, K8s: direct, Reader: mgr.GetClient(), Namespace: o.namespace, Node: o.nodeName}
+	fabricDatapath := &fabric.Kernel{PinDir: o.pinDir, K8s: direct, Reader: mgr.GetClient(),
+		Namespace: o.namespace, Node: o.nodeName}
 	defer func() { _ = fabricDatapath.Close() }()
 	fab, err := fabric.New(fabric.Config{
 		Routes:   tenantRoutes,

@@ -128,7 +128,9 @@ func (k *Kernel) Current(ctx context.Context, vpc string, want []Advertisement) 
 }
 
 // listAdvertisements returns the node's Worker advertisements for vpc.
-func (k *Kernel) listAdvertisements(ctx context.Context, r client.Reader, vpc string) ([]bgpv1alpha1.BGPAdvertisement, error) {
+func (k *Kernel) listAdvertisements(
+	ctx context.Context, r client.Reader, vpc string,
+) ([]bgpv1alpha1.BGPAdvertisement, error) {
 	var list bgpv1alpha1.BGPAdvertisementList
 	if err := r.List(ctx, &list, client.InNamespace(k.Namespace),
 		client.MatchingLabels{crdnames.LabelWorkerVPC: vpc, crdnames.LabelWorkerNode: k.Node}); err != nil {
