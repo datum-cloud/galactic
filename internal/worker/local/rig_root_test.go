@@ -251,8 +251,8 @@ func up(name string) error {
 // which sends complete checksums. GRO stays as the kernel left it: what lets
 // the client's end take a native redirect is the XDP program buildReceiver
 // attaches.
-func wireLike(name string) error {
-	return ethfeat.Change(name, map[string]bool{featureTxChecksum: false, featureGRO: false})
+func wireLike(name string, gro bool) error {
+	return ethfeat.Change(name, map[string]bool{featureTxChecksum: false, featureGRO: gro})
 }
 
 // buildReceiver builds the receiving device for r.cell: a veth (plain), a
@@ -291,10 +291,12 @@ func (r *rig) buildReceiver() {
 	if r.cell == cellBond {
 		r.hooks = r.rxLower
 	}
-	build := func(side ns.NetNS, lowers []string, top string) {
+	// Above the native XDP limit the client end takes no program to turn
+	// NAPI on, so GRO does, which the NAT stand-in's redirects need.
+	build := func(side ns.NetNS, lowers []string, top string, gro bool) {
 		r.in(side, func() error {
 			for _, l := range lowers {
-				if err := wireLike(l); err != nil {
+				if err := wireLike(l, gro); err != nil {
 					return err
 				}
 			}
@@ -336,8 +338,8 @@ func (r *rig) buildReceiver() {
 	if r.cell == cellBond {
 		clientLowers = []string{clientLower, "cl1"}
 	}
-	build(r.node, r.rxLower, r.rx)
-	build(r.client, clientLowers, r.clientIf)
+	build(r.node, r.rxLower, r.rx, false)
+	build(r.client, clientLowers, r.clientIf, r.mtu() > MaxNativeXDPVethMTU)
 	// The NAT stand-in redirects out of the node's end, natively, so the
 	// client's end must run NAPI: an XDP program turns it on whatever the
 	// kernel does with GRO. On a bond it goes to the members through the

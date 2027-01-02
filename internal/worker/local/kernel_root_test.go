@@ -6,6 +6,7 @@ package local
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -223,7 +224,7 @@ func TestVethAboveNativeXDPMTURoot(t *testing.T) {
 		st := r.reconcile(v.vpc, claims)
 		wantState(t, st, claims[0], true, false, true, workerv1alpha1.ReasonHookUnsupported)
 		got := st[claims[0].Key][claims[0].Destinations[0].ID].Message
-		for _, want := range []string{r.rx, fmt.Sprint(big), fmt.Sprint(MaxNativeXDPVethMTU)} {
+		for _, want := range []string{r.rx, strconv.Itoa(big), strconv.Itoa(MaxNativeXDPVethMTU)} {
 			if !strings.Contains(got, want) {
 				t.Fatalf("message %q does not name %q", got, want)
 			}
