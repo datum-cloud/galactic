@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"strings"
@@ -24,10 +25,12 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	workerv1alpha1 "go.datum.net/galactic/api/galactic/worker/v1alpha1"
+	bgpv1alpha1 "go.datum.net/galactic/api/network/v1alpha1"
 	"go.datum.net/galactic/internal/config"
 	"go.datum.net/galactic/internal/edge/maintenance"
 	"go.datum.net/galactic/internal/gc"
@@ -131,10 +134,22 @@ func run(o *options) error {
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(sources.AddToScheme(scheme))
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	restConfig := ctrl.GetConfigOrDie()
+	// Every client below is built from this config, so one wrap counts all of
+	// Worker's API requests by resource and verb.
+	restConfig.Wrap(func(rt http.RoundTripper) http.RoundTripper { return worker.WrapAPITransport(rt) })
+	mgr, err := ctrl.NewManager(restConfig, ctrl.Options{
 		Scheme:                 scheme,
 		HealthProbeBindAddress: "0",
 		Metrics:                metricsserver.Options{BindAddress: fmt.Sprintf(":%d", o.metricsPort)},
+		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
+			// Worker may read these only in its own namespace (its Role), and
+			// its state checks read them there, so the informers stay there.
+			// A read of either kind through mgr.GetClient() in another
+			// namespace finds nothing and reports no error.
+			&bgpv1alpha1.BGPVRFInstance{}:   {Namespaces: map[string]cache.Config{o.namespace: {}}},
+			&bgpv1alpha1.BGPAdvertisement{}: {Namespaces: map[string]cache.Config{o.namespace: {}}},
+		}},
 	})
 	if err != nil {
 		return fmt.Errorf("create manager: %w", err)
@@ -172,16 +187,23 @@ func run(o *options) error {
 	// Edge attachments keep their VPC's host state; without the guard Worker
 	// knows of none, so it reclaims nothing (gc.EdgeUsers).
 	var edge gc.EdgeUsers
+	// planEdge answers Plan's edge check from the informer cache, so an idle
+	// pass makes no request. Reclaim keeps using the uncached edge guard.
+	var planEdge gc.EdgeUsers
 	if guard, err := maintenance.NewGuard(direct, o.nodeName, o.ownershipDir); err != nil {
 		slog.Error("edge attachment guard unavailable: Worker will reclaim no VPC host state", "error", err)
 		edge = maintenance.Unavailable{Err: err}
 	} else {
 		edge = guard
+		if cached, err := maintenance.NewGuard(mgr.GetClient(), o.nodeName, o.ownershipDir); err == nil {
+			planEdge = cached
+		}
 	}
 	// The tenant routes galactic-router hands Worker, which the Fabric
 	// module writes.
 	tenantRoutes := routes.New()
-	fabricDatapath := &fabric.Kernel{PinDir: o.pinDir, K8s: direct, Namespace: o.namespace, Node: o.nodeName}
+	fabricDatapath := &fabric.Kernel{PinDir: o.pinDir, K8s: direct, Reader: mgr.GetClient(),
+		Namespace: o.namespace, Node: o.nodeName}
 	defer func() { _ = fabricDatapath.Close() }()
 	fab, err := fabric.New(fabric.Config{
 		Routes:   tenantRoutes,
@@ -236,7 +258,8 @@ func run(o *options) error {
 		Sources: sources.Kube{Reader: mgr.GetClient(), Namespace: o.namespace, GatewayNamespace: o.gatewayNS},
 		Modules: reg,
 		Host: &hostscope.Kernel{
-			K8s: direct, Namespace: o.namespace, Node: o.nodeName, PinDir: o.pinDir, Edge: edge,
+			K8s: direct, Reader: mgr.GetClient(), Namespace: o.namespace, Node: o.nodeName, PinDir: o.pinDir,
+			Edge: edge, PlanEdge: planEdge,
 		},
 		Auth: &auth.Authenticator{
 			Reviewer:  auth.KubeTokenReviewer{Client: direct},

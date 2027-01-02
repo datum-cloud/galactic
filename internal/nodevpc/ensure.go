@@ -36,6 +36,18 @@ type Config struct {
 	Node string
 	// PinDir is the bpffs directory holding the pinned uSID maps.
 	PinDir string
+	// Reader, when set, answers InPlace's reads, typically from an informer
+	// cache so a caller that checks every pass does not read the API server
+	// each time. Ensure, and everything that writes or allocates, reads K8s.
+	Reader client.Reader
+}
+
+// inPlaceReader is the reader InPlace uses: Reader, else K8s.
+func (c Config) inPlaceReader() client.Reader {
+	if c.Reader != nil {
+		return c.Reader
+	}
+	return c.K8s
 }
 
 // State is a VPC's state on a node, as Ensure left it.
@@ -71,7 +83,7 @@ type State struct {
 // Ensure returns ErrNoSRv6Identity, before creating anything, for a node whose
 // router has no SRv6 identity.
 func Ensure(ctx context.Context, cfg Config, vpc string) (State, error) {
-	p, err := prepare(ctx, cfg, vpc)
+	p, err := prepare(ctx, cfg.K8s, cfg, vpc)
 	if err != nil {
 		return State{}, err
 	}
@@ -80,7 +92,7 @@ func Ensure(ctx context.Context, cfg Config, vpc string) (State, error) {
 	// A caller that runs Ensure on every pass finds everything in place
 	// almost always, so that is read first, without the node's locks, which
 	// every CNI ADD on the node waits for.
-	if s, ok := current(ctx, cfg, vpc, name, want, block, owner); ok {
+	if s, ok := current(ctx, cfg.K8s, cfg, vpc, name, want, block, owner); ok {
 		s.Router = router
 		return s, nil
 	}
@@ -116,11 +128,12 @@ func Ensure(ctx context.Context, cfg Config, vpc string) (State, error) {
 // node, reading it without the node's locks and writing nothing. It returns
 // ErrNoSRv6Identity for a node whose router has no SRv6 identity.
 func InPlace(ctx context.Context, cfg Config, vpc string) (bool, error) {
-	p, err := prepare(ctx, cfg, vpc)
+	r := cfg.inPlaceReader()
+	p, err := prepare(ctx, r, cfg, vpc)
 	if err != nil {
 		return false, err
 	}
-	_, ok := current(ctx, cfg, vpc, p.name, p.want, p.block, p.owner)
+	_, ok := current(ctx, r, cfg, vpc, p.name, p.want, p.block, p.owner)
 	return ok, nil
 }
 
@@ -135,8 +148,8 @@ type prepared struct {
 	owner  attributionOwner
 }
 
-func prepare(ctx context.Context, cfg Config, vpc string) (prepared, error) {
-	router, err := LookupRouter(ctx, cfg.K8s, cfg.Node, cfg.Namespace)
+func prepare(ctx context.Context, r client.Reader, cfg Config, vpc string) (prepared, error) {
+	router, err := LookupRouter(ctx, r, cfg.Node, cfg.Namespace)
 	if err != nil {
 		return prepared{}, err
 	}
@@ -239,7 +252,7 @@ func (o attributionOwner) other(vpc uint64) bool {
 // locks, and reports false on any doubt, so Ensure then does the full work
 // under them.
 func current(
-	ctx context.Context, cfg Config, vpc, name string, want func(int32) bgpv1alpha1.BGPVRFInstanceSpec,
+	ctx context.Context, r client.Reader, cfg Config, vpc, name string, want func(int32) bgpv1alpha1.BGPVRFInstanceSpec,
 	block uint64, owner attributionOwner,
 ) (State, bool) {
 	table, err := vrf.TableID(vpc)
@@ -247,7 +260,7 @@ func current(
 		return State{}, false
 	}
 	var inst bgpv1alpha1.BGPVRFInstance
-	if err := cfg.K8s.Get(ctx, client.ObjectKey{Namespace: cfg.Namespace, Name: name}, &inst); err != nil {
+	if err := r.Get(ctx, client.ObjectKey{Namespace: cfg.Namespace, Name: name}, &inst); err != nil {
 		return State{}, false
 	}
 	if !equality.Semantic.DeepEqual(inst.Spec, want(inst.Spec.VRFID)) {

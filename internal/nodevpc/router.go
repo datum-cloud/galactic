@@ -35,7 +35,7 @@ type Router struct {
 // LookupRouter finds the Galactic-owned BGPRouter (one with no
 // routerClassName) targeting nodeName in namespace. It returns an error if
 // none is found or if several are (ambiguous).
-func LookupRouter(ctx context.Context, k8s client.Client, nodeName, namespace string) (Router, error) {
+func LookupRouter(ctx context.Context, k8s client.Reader, nodeName, namespace string) (Router, error) {
 	routerList := &bgpv1alpha1.BGPRouterList{}
 	if err := k8s.List(ctx, routerList, client.InNamespace(namespace)); err != nil {
 		return Router{}, fmt.Errorf("list BGPRouters in namespace %s: %w", namespace, err)

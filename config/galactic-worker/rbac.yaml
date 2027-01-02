@@ -61,7 +61,8 @@ subjects:
 # BGPAdvertisements live. Worker ensures a VPC's BGPVRFInstance for the
 # scopes it owns (internal/nodevpc, create or update) and deletes it, and
 # the VPC's orphaned BGPAdvertisements, when it reclaims an unused scope
-# (internal/gc.ReclaimVPC).
+# (internal/gc.ReclaimVPC). The watch verbs serve Worker's namespaced informers
+# on both kinds, which answer its per-pass state checks.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -70,10 +71,10 @@ metadata:
 rules:
   - apiGroups: ["galactic.datumapis.com"]
     resources: ["bgpvrfinstances"]
-    verbs: ["get", "list", "create", "update", "delete"]
+    verbs: ["get", "list", "watch", "create", "update", "delete"]
   - apiGroups: ["galactic.datumapis.com"]
     resources: ["bgpadvertisements"]
-    verbs: ["get", "list", "delete"]
+    verbs: ["get", "list", "watch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

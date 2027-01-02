@@ -201,11 +201,13 @@ roles:
     - galactic.datumapis.com/bgpadvertisements:delete
     - galactic.datumapis.com/bgpadvertisements:get
     - galactic.datumapis.com/bgpadvertisements:list
+    - galactic.datumapis.com/bgpadvertisements:watch
     - galactic.datumapis.com/bgpvrfinstances:create
     - galactic.datumapis.com/bgpvrfinstances:delete
     - galactic.datumapis.com/bgpvrfinstances:get
     - galactic.datumapis.com/bgpvrfinstances:list
     - galactic.datumapis.com/bgpvrfinstances:update
+    - galactic.datumapis.com/bgpvrfinstances:watch
 workerAllowlist:
   galactic-system/galactic-edge:
     - local.routed_link

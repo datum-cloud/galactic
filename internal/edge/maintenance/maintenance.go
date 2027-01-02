@@ -44,9 +44,11 @@ const listTimeout = 10 * time.Second
 
 // Guard reports and protects the VPCs edge attachments use on one node.
 type Guard struct {
-	// Reader lists EdgeAttachments. It must read the API server, not an
-	// informer cache, so an attachment admitted just before a reclaim is
-	// seen.
+	// Reader lists EdgeAttachments. Reclaim needs it to read the API server,
+	// not an informer cache, so an attachment admitted just before a reclaim is
+	// seen. A guard that only answers VPCs for a state check, such as Worker's
+	// per-pass plan, may read a cache: a stale answer then only moves a
+	// decision, and the reclaim itself runs through an uncached guard.
 	Reader client.Reader
 	// NodeName is this node.
 	NodeName string

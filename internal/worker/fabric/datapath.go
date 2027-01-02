@@ -57,6 +57,9 @@ type Kernel struct {
 	PinDir string
 	// K8s reads BGPRouters and BGPVRFInstances.
 	K8s client.Client
+	// Reader answers ReturnPath's reads, which only check state and repeat
+	// every pass, typically from an informer cache. It defaults to K8s.
+	Reader client.Reader
 	// Namespace holds the node's BGPRouter and BGPVRFInstances.
 	Namespace string
 	// Node is this node.
@@ -162,13 +165,30 @@ func (k *Kernel) NextHop(sid netip.Addr) (egressroutemap.NextHop, error) {
 	return egressroutemap.ResolveNextHop(net.IP(sid.AsSlice()), egressroutemap.AllowDefaultRoute())
 }
 
-// ReturnPath implements Datapath.
+// ReturnPath implements Datapath. It checks against the cache first and
+// confirms a negative answer against the API server, since the cache can lag
+// an instance Ensure has just created.
 func (k *Kernel) ReturnPath(ctx context.Context, vpc string) error {
 	_, reg, err := k.open()
 	if err != nil {
 		return err
 	}
-	own, err := nodelocator.Prefix(ctx, k.K8s, k.Namespace, k.Node)
+	err = k.returnPath(ctx, reg, vpc, k.Reader)
+	if err != nil && k.Reader != nil {
+		err = k.returnPath(ctx, reg, vpc, nil)
+	}
+	return err
+}
+
+// returnPath runs the ReturnPath checks reading through r, or through K8s when
+// r is nil.
+func (k *Kernel) returnPath(ctx context.Context, reg *usidmap.Registry, vpc string, r client.Reader) error {
+	cfg := nodevpc.Config{K8s: k.K8s, Reader: r, Namespace: k.Namespace, Node: k.Node, PinDir: k.PinDir}
+	var rd client.Reader = k.K8s
+	if r != nil {
+		rd = r
+	}
+	own, err := nodelocator.Prefix(ctx, rd, k.Namespace, k.Node)
 	if err != nil {
 		return err
 	}
@@ -188,7 +208,6 @@ func (k *Kernel) ReturnPath(ctx context.Context, vpc string) error {
 	} else if !ok {
 		return fmt.Errorf("locator_table has no row for this node's locator %s", own)
 	}
-	cfg := nodevpc.Config{K8s: k.K8s, Namespace: k.Namespace, Node: k.Node, PinDir: k.PinDir}
 	ok, err := nodevpc.InPlace(ctx, cfg, vpc)
 	if err != nil {
 		return err
