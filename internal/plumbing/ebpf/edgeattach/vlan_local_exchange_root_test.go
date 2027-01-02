@@ -467,6 +467,13 @@ func (l *vtLab) vxClusterCNI() {
 	})
 }
 
+// in2 runs f inside n and returns its result.
+func in2(n ns.NetNS, f func() string) string {
+	var out string
+	_ = n.Do(func(ns.NetNS) error { out = f(); return nil })
+	return out
+}
+
 // vxSnap holds every counter an exchange can move, by name: each link's packet
 // counters and each datapath drop or trace counter.
 type vxSnap map[string]uint64
@@ -500,6 +507,27 @@ func (l *vtLab) vxSnapshot(usid *prog.UsidObjects, be ns.NetNS, topo vtTopo) vxS
 	links("gw", l.gw, gw...)
 	links("backend", be, vxPodLink)
 	links("client", l.rtrNS, vtRtr, l.rtrLogical)
+	// A datagram the stack discards, such as one with a bad UDP checksum, moves
+	// no link counter and only a protocol counter.
+	for where, n := range map[string]ns.NetNS{"gw": l.gw, "backend": be, "client": l.rtrNS} {
+		_ = n.Do(func(ns.NetNS) error {
+			raw, err := os.ReadFile("/proc/thread-self/net/snmp6")
+			if err != nil {
+				return nil
+			}
+			for _, line := range strings.Split(string(raw), "\n") {
+				f := strings.Fields(line)
+				if len(f) != 2 || strings.Contains(f[0], "Octets") {
+					continue
+				}
+				var v uint64
+				if _, err := fmt.Sscan(f[1], &v); err == nil {
+					s[where+" snmp6 "+f[0]] = v
+				}
+			}
+			return nil
+		})
+	}
 	var delivered []uint64
 	_ = l.objs.LocalDeliveries.Lookup(uint32(0), &delivered)
 	for _, v := range delivered {
@@ -518,6 +546,82 @@ func (l *vtLab) vxSnapshot(usid *prog.UsidObjects, be ns.NetNS, topo vtTopo) vxS
 		s[fmt.Sprintf("usid slot %d", i)] = v
 	}
 	return s
+}
+
+// vxClientFrames drains the client's packet socket and describes the last
+// frames it saw, UDP and ICMPv6 ones with the addresses, ports and whether the
+// checksum holds, so a reply the client received and discarded shows up.
+func vxClientFrames(fd int) string {
+	buf := make([]byte, 65536)
+	var frames []string
+	for {
+		n, _, _, from, err := unix.Recvmsg(fd, buf, nil, unix.MSG_DONTWAIT)
+		if err != nil {
+			break
+		}
+		dir := "in"
+		if ll, ok := from.(*unix.SockaddrLinklayer); ok && ll.Pkttype == unix.PACKET_OUTGOING {
+			dir = "out"
+		}
+		frames = append(frames, dir+" "+vxDescribeFrame(buf[:n]))
+	}
+	if len(frames) > 16 {
+		frames = frames[len(frames)-16:]
+	}
+	return strings.Join(frames, "\n        ")
+}
+
+// vxDescribeFrame summarizes an Ethernet frame carrying IPv6.
+func vxDescribeFrame(frame []byte) string {
+	if len(frame) < 14 {
+		return fmt.Sprintf("short frame of %d bytes", len(frame))
+	}
+	off, ether := 14, uint16(frame[12])<<8|uint16(frame[13])
+	for ether == 0x8100 && len(frame) >= off+4 {
+		ether = uint16(frame[off+2])<<8 | uint16(frame[off+3])
+		off += 4
+	}
+	if ether != 0x86dd || len(frame) < off+40 {
+		return fmt.Sprintf("ethertype 0x%04x, %d bytes", ether, len(frame))
+	}
+	ip := frame[off:]
+	src, dst := netip.AddrFrom16([16]byte(ip[8:24])), netip.AddrFrom16([16]byte(ip[24:40]))
+	plen, nh := int(ip[4])<<8|int(ip[5]), ip[6]
+	out := fmt.Sprintf("ipv6 %s > %s next=%d len=%d hop=%d", src, dst, nh, plen, ip[7])
+	if plen > len(ip)-40 {
+		return out + " truncated"
+	}
+	seg := ip[40 : 40+plen]
+	switch nh {
+	case unix.IPPROTO_UDP:
+		if len(seg) < 8 {
+			return out + " short udp"
+		}
+		sum := uint32(0)
+		add := func(b []byte) {
+			for i := 0; i+1 < len(b); i += 2 {
+				sum += uint32(b[i])<<8 | uint32(b[i+1])
+			}
+			if len(b)%2 == 1 {
+				sum += uint32(b[len(b)-1]) << 8
+			}
+		}
+		add(ip[8:40])
+		sum += uint32(len(seg)) + uint32(nh)
+		add(seg)
+		for sum>>16 != 0 {
+			sum = sum&0xffff + sum>>16
+		}
+		verdict := "checksum ok"
+		if sum != 0xffff {
+			verdict = "checksum BAD"
+		}
+		return fmt.Sprintf("%s udp %d>%d csum=0x%02x%02x %s", out, int(seg[0])<<8|int(seg[1]),
+			int(seg[2])<<8|int(seg[3]), seg[6], seg[7], verdict)
+	case unix.IPPROTO_ICMPV6:
+		return fmt.Sprintf("%s icmpv6 type=%d", out, seg[0])
+	}
+	return out
 }
 
 // since lists each counter that differs from before, as name and change.
@@ -686,13 +790,15 @@ func TestVLANTransport_SameNodeExchange(t *testing.T) {
 						reply, err := l.vxExchange(f, proto, m)
 						if err != nil {
 							failed := l.vxSnapshot(usidObjs, be, topo)
+							// Drain before the second attempt, so what is left is the failed one.
+							clientFrames := in2(l.rtrNS, func() string { return vxClientFrames(l.rtrCap) })
 							diag := l.vxDiagnose(usidObjs, be, topo)
 							probe := l.vxProbeAfterFailure(f, proto)
 							second := l.vxSnapshot(usidObjs, be, topo)
 							t.Errorf("%s %s exchange through %s: %v (%s)\nmoved during the failed attempt: %s\n"+
-								"after the failure: %s\nmoved during the second attempt: %s\n%s", f.name, proto, f.vip, err,
-								diag, failed.since(before), probe, second.since(failed),
-								l.vxDiagnose(usidObjs, be, topo))
+								"after the failure: %s\nmoved during the second attempt: %s\n%s\nclient frames:\n        %s",
+								f.name, proto, f.vip, err, diag, failed.since(before), probe, second.since(failed),
+								l.vxDiagnose(usidObjs, be, topo), clientFrames)
 							continue
 						}
 						want := fmt.Appendf(nil, "%s|%s", f.seen, m)
