@@ -109,6 +109,7 @@ func requireNamespace(ns string) error {
 
 type serveOptions struct {
 	provider, providerSA, cell, listen, metricsListen, certFile, keyFile, audience string
+	networkPool                                                                    string
 	sweep, maxSkew                                                                 time.Duration
 	resolverAddresses                                                              []string
 	workloadIdentity                                                               bool
@@ -137,6 +138,9 @@ func newServeCommand(namespace *string) *cobra.Command {
 		"The cell's maximum wall-clock error; must match galactic-controller's and galactic-edge's")
 	f.StringSliceVar(&o.resolverAddresses, "resolver-address", nil,
 		"Private DNS resolver IPv6 address an authorized key's routes may include as a /128 outside its VPC; repeatable")
+	f.StringVar(&o.networkPool, "network-pool", os.Getenv("MASQUE_AUTHORITY_NETWORK_POOL"),
+		"IPv6 pool the platform gives each network a /48 from and each of its locations a /64 inside it; "+
+			"an authorized key's route may then be its VPC's whole /48 (env MASQUE_AUTHORITY_NETWORK_POOL)")
 	f.BoolVar(&o.workloadIdentity, "workload-identity", false,
 		"Write each NetworkWorkloadIdentity's pool and configuration in this cell, for the provider's token admission")
 	return cmd
@@ -156,6 +160,10 @@ func serve(parent context.Context, namespace string, o *serveOptions) error {
 	resolvers, err := authority.ParseResolverAddresses(o.resolverAddresses)
 	if err != nil {
 		return fmt.Errorf("--resolver-address: %w", err)
+	}
+	pool, err := authority.ParseNetworkPool(o.networkPool)
+	if err != nil {
+		return fmt.Errorf("--network-pool or MASQUE_AUTHORITY_NETWORK_POOL: %w", err)
 	}
 	if parent == nil {
 		parent = context.Background()
@@ -190,7 +198,7 @@ func serve(parent context.Context, namespace string, o *serveOptions) error {
 	go a.RunSweeps(ctx, o.sweep)
 	go a.RunSessions(ctx)
 	go (&authority.AuthorizedKeyController{Client: c, Namespace: namespace, Provider: o.provider, Cell: o.cell,
-		ResolverAddresses: resolvers, Log: slog.Default()}).Run(ctx)
+		ResolverAddresses: resolvers, NetworkPool: pool, Log: slog.Default()}).Run(ctx)
 	if o.workloadIdentity {
 		go (&authority.WorkloadIdentityController{Client: c, Namespace: namespace, Provider: o.provider, Cell: o.cell,
 			Log: slog.Default()}).Run(ctx)
