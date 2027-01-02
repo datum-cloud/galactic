@@ -459,8 +459,11 @@ func (s *suite) aRouterIDStaysWithTheRouterThatHadItFirst(t *testing.T) {
 		cond := meta.FindStatusCondition(router(t, c, testNode).Status.Conditions, networkv1alpha1.ConditionTypeAccepted)
 		return cond != nil && cond.Reason == reasonDuplicateID
 	})
-	if phase := router(t, c, "edge-b").Status.Phase; phase != networkv1alpha1.BGPRouterPhaseFailed {
+	if phase := router(t, c, testNode).Status.Phase; phase != networkv1alpha1.BGPRouterPhaseFailed {
 		t.Errorf("refused router has phase %q, want Failed", phase)
+	}
+	if phase := router(t, c, "edge-b").Status.Phase; phase == networkv1alpha1.BGPRouterPhaseFailed {
+		t.Errorf("the router running the ID has phase %q, want not Failed", phase)
 	}
 	newer := router(t, c, "edge-b").Status.Conditions
 	cond := meta.FindStatusCondition(newer, networkv1alpha1.ConditionTypeAccepted)
