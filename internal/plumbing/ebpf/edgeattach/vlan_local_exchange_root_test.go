@@ -529,11 +529,49 @@ func vxLinkState(t *testing.T, n ns.NetNS, names ...string) string {
 			if b, ok := l.(*netlink.Bond); ok {
 				s += fmt.Sprintf(" active_slave=%d", b.ActiveSlave)
 			}
+			s += fmt.Sprintf(" index=%d parent=%d master=%d mtu=%d txqlen=%d", a.Index, a.ParentIndex,
+				a.MasterIndex, a.MTU, a.TxQLen)
+			if sl, ok := a.Slave.(*netlink.BondSlave); ok {
+				s += fmt.Sprintf(" slave{state=%s mii=%d link_failures=%d}", sl.State, sl.MiiStatus,
+					sl.LinkFailureCount)
+			}
+			s += " neigh[" + vxNeighbors(l) + "]"
 			parts = append(parts, s)
 		}
 		return nil
 	})
 	return strings.Join(parts, "; ")
+}
+
+// vxNeighbors lists the neighbor entries l holds, IPv6 then IPv4, as address,
+// link-layer address and state, since a reply that the node forwards but no
+// neighbor entry resolves is lost without a drop counter moving.
+func vxNeighbors(l netlink.Link) string {
+	var out []string
+	for _, family := range []int{netlink.FAMILY_V6, netlink.FAMILY_V4} {
+		neighs, err := netlink.NeighList(l.Attrs().Index, family)
+		if err != nil {
+			out = append(out, fmt.Sprintf("list: %v", err))
+			continue
+		}
+		for _, n := range neighs {
+			out = append(out, fmt.Sprintf("%s %s state=0x%x", n.IP, n.HardwareAddr, n.State))
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+// vxProbeAfterFailure repeats a failed exchange once, after the counters were
+// read, and reports whether the second attempt got its reply. A reply that
+// arrives now points to the loss of the first packet alone, and none, to a
+// path that stays broken. It only describes the failure: the test has already
+// failed and never passes on this result.
+func (l *vtLab) vxProbeAfterFailure(f vxFamily, proto string) string {
+	reply, err := l.vxExchange(f, proto, marker(f.name+"-"+proto+"-probe"))
+	if err != nil {
+		return fmt.Sprintf("second attempt failed too: %v", err)
+	}
+	return fmt.Sprintf("second attempt got a %d byte reply", len(reply))
 }
 
 // TestVLANTransport_SameNodeExchange covers same-node gateway delivery end to
@@ -580,8 +618,10 @@ func TestVLANTransport_SameNodeExchange(t *testing.T) {
 						m := marker(f.name + "-" + proto)
 						reply, err := l.vxExchange(f, proto, m)
 						if err != nil {
-							t.Errorf("%s %s exchange through %s: %v (%s)", f.name, proto, f.vip, err,
-								l.vxDiagnose(usidObjs, be, topo))
+							diag := l.vxDiagnose(usidObjs, be, topo)
+							probe := l.vxProbeAfterFailure(f, proto)
+							t.Errorf("%s %s exchange through %s: %v (%s)\nafter the failure: %s\n%s", f.name,
+								proto, f.vip, err, diag, probe, l.vxDiagnose(usidObjs, be, topo))
 							continue
 						}
 						want := fmt.Appendf(nil, "%s|%s", f.seen, m)
