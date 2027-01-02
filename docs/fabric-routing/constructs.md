@@ -65,8 +65,6 @@ A peer whose address is IPv6 and that is active in `ipv4 unicast` needs `extende
 
 A family field lives in `BGPPeer.spec.familySettings` for a peer and in `BGPPeerProfile.spec.addressFamilies` for a group.
 
-The controller reports each `BGPAdvertisement` that names a fabric router in the advertisement's own status. While the router is `Accepted` and `Ready`, `Advertised` and `Ready` are True and `status.advertisedPrefixes` counts `spec.prefixes` plus one for an aggregation; a redistribution adds none. Otherwise both conditions are False with reason `RouterNotAccepted` or `RouterNotReady`, and `advertisedPrefixes` is 0.
-
 `maximum-paths` sets the eBGP multipath width. The pinned FRR allows at most 64, which is also its default; it never displays `maximum-paths 64`, so the compiler leaves that value out. Equal-length paths from different neighbor ASNs share a multipath set only with `asPathMultipathRelax`. `maximum-paths ibgp` is not covered.
 
 ## `bmp targets`

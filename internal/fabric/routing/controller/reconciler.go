@@ -518,9 +518,9 @@ func (r *Reconciler) accept(
 
 // Reasons of an advertisement's Advertised and Ready conditions.
 const (
-	// ConditionAdvertised reports whether the router is originating the
+	// conditionAdvertised reports whether the router is originating the
 	// advertisement's prefixes.
-	ConditionAdvertised = "Advertised"
+	conditionAdvertised = "Advertised"
 
 	reasonAdvertised        = "Advertised"
 	reasonRouterNotAccepted = "RouterNotAccepted"
@@ -535,6 +535,7 @@ func (r *Reconciler) updateAdvertisementStatuses(ctx context.Context, router *ne
 	if err := r.List(ctx, advs, client.InNamespace(router.Namespace)); err != nil {
 		return fmt.Errorf("list BGPAdvertisements: %w", err)
 	}
+	var errs []error
 	for i := range advs.Items {
 		adv := &advs.Items[i]
 		if adv.Spec.RouterRef.Name != router.Name {
@@ -546,10 +547,10 @@ func (r *Reconciler) updateAdvertisementStatuses(ctx context.Context, router *ne
 			continue
 		}
 		if err := r.Status().Patch(ctx, adv, client.MergeFrom(before)); err != nil {
-			return fmt.Errorf("patch BGPAdvertisement %s status: %w", adv.Name, err)
+			errs = append(errs, fmt.Errorf("patch BGPAdvertisement %s status: %w", adv.Name, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // setAdvertisementStatus sets adv's status from router: advertised when the
@@ -558,8 +559,9 @@ func (r *Reconciler) updateAdvertisementStatuses(ctx context.Context, router *ne
 // static prefixes and its aggregate; redistribution has no fixed count.
 func setAdvertisementStatus(router *networkv1alpha1.BGPRouter, adv *networkv1alpha1.BGPAdvertisement) {
 	cond := metav1.Condition{
-		Type: ConditionAdvertised, ObservedGeneration: adv.Generation,
-		Status: metav1.ConditionTrue, Reason: reasonAdvertised, Message: "Prefixes are being advertised",
+		Type: conditionAdvertised, ObservedGeneration: adv.Generation,
+		Status: metav1.ConditionTrue, Reason: reasonAdvertised,
+		Message: "the router " + router.Name + " is Ready and its configuration carries the prefixes",
 	}
 	var prefixes int32
 	switch {
@@ -762,7 +764,11 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&networkv1alpha1.BGPPolicy{}, namespaceRouters).
 		Watches(&networkv1alpha1.BGPPrefixList{}, namespaceRouters).
 		Watches(&networkv1alpha1.BGPCommunitySet{}, namespaceRouters).
-		Watches(&networkv1alpha1.BGPAdvertisement{}, namespaceRouters).
+		// An advertisement's status is this controller's own output and
+		// does not compile into the revision, so only a spec change, a
+		// create or a delete compiles the router again.
+		Watches(&networkv1alpha1.BGPAdvertisement{}, namespaceRouters,
+			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Watches(&networkv1alpha1.BGPStaticRoute{}, namespaceRouters).
 		Watches(&networkv1alpha1.BGPRouterClass{}, allRouters,
 			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
