@@ -165,17 +165,30 @@ func (k *Kernel) NextHop(sid netip.Addr) (egressroutemap.NextHop, error) {
 	return egressroutemap.ResolveNextHop(net.IP(sid.AsSlice()), egressroutemap.AllowDefaultRoute())
 }
 
-// ReturnPath implements Datapath.
+// ReturnPath implements Datapath. It checks against the cache first and
+// confirms a negative answer against the API server, since the cache can lag
+// an instance Ensure has just created.
 func (k *Kernel) ReturnPath(ctx context.Context, vpc string) error {
 	_, reg, err := k.open()
 	if err != nil {
 		return err
 	}
-	var r client.Reader = k.K8s
-	if k.Reader != nil {
-		r = k.Reader
+	err = k.returnPath(ctx, reg, vpc, k.Reader)
+	if err != nil && k.Reader != nil {
+		err = k.returnPath(ctx, reg, vpc, nil)
 	}
-	own, err := nodelocator.Prefix(ctx, r, k.Namespace, k.Node)
+	return err
+}
+
+// returnPath runs the ReturnPath checks reading through r, or through K8s when
+// r is nil.
+func (k *Kernel) returnPath(ctx context.Context, reg *usidmap.Registry, vpc string, r client.Reader) error {
+	cfg := nodevpc.Config{K8s: k.K8s, Reader: r, Namespace: k.Namespace, Node: k.Node, PinDir: k.PinDir}
+	var rd client.Reader = k.K8s
+	if r != nil {
+		rd = r
+	}
+	own, err := nodelocator.Prefix(ctx, rd, k.Namespace, k.Node)
 	if err != nil {
 		return err
 	}
@@ -195,7 +208,6 @@ func (k *Kernel) ReturnPath(ctx context.Context, vpc string) error {
 	} else if !ok {
 		return fmt.Errorf("locator_table has no row for this node's locator %s", own)
 	}
-	cfg := nodevpc.Config{K8s: k.K8s, Reader: k.Reader, Namespace: k.Namespace, Node: k.Node, PinDir: k.PinDir}
 	ok, err := nodevpc.InPlace(ctx, cfg, vpc)
 	if err != nil {
 		return err

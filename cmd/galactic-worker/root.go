@@ -145,6 +145,8 @@ func run(o *options) error {
 		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
 			// Worker may read these only in its own namespace (its Role), and
 			// its state checks read them there, so the informers stay there.
+			// A read of either kind through mgr.GetClient() in another
+			// namespace finds nothing and reports no error.
 			&bgpv1alpha1.BGPVRFInstance{}:   {Namespaces: map[string]cache.Config{o.namespace: {}}},
 			&bgpv1alpha1.BGPAdvertisement{}: {Namespaces: map[string]cache.Config{o.namespace: {}}},
 		}},

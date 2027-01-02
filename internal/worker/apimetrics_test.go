@@ -32,6 +32,7 @@ func TestAPIRequestLabels(t *testing.T) {
 		{"PATCH", g + "/namespaces/ns/bgpvrfinstances/x/status", "", "bgpvrfinstances/status", "patch"},
 		{"DELETE", g + "/namespaces/ns/bgpadvertisements/a", "", "bgpadvertisements", "delete"},
 		{"DELETE", g + "/namespaces/ns/bgpadvertisements", "", "bgpadvertisements", "deletecollection"},
+		{"GET", "/api/v1/namespaces/foo/status", "", "namespaces/status", "get"},
 		{"GET", "/version", "", "other", "get"},
 	} {
 		r := httptest.NewRequest(tc.method, "https://api.example.test"+tc.path+"?"+tc.query, nil)

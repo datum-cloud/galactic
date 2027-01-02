@@ -19,7 +19,8 @@ import (
 var apiRequestsTotal = metrics.NewCounterVec(prometheus.CounterOpts{
 	Name: "galactic_worker_api_requests_total",
 	Help: "Requests Worker made to the Kubernetes API server, by resource, verb (get, list, watch, create, " +
-		"update, patch, delete or deletecollection) and response code. A request that got no response has code 0.",
+		"update, patch, delete or deletecollection) and response code. A request that got no response has code 0. " +
+		"A watch counts once, when the server answers, so errors in a running stream are not counted.",
 }, []string{labelResource, labelVerb, labelCode})
 
 // Label names with no instrumentation constant.
@@ -64,7 +65,9 @@ func apiRequestLabels(r *http.Request) (resource, verb string) {
 		return "other", strings.ToLower(r.Method)
 	}
 	// [namespaces/<ns>/]<resource>[/<name>[/<subresource>]]
-	if len(parts) >= 3 && parts[0] == "namespaces" {
+	// The core namespaces resource has its own subresources, which are not a
+	// namespaced resource.
+	if len(parts) >= 3 && parts[0] == "namespaces" && parts[2] != "status" && parts[2] != "finalize" {
 		parts = parts[2:]
 	}
 	if len(parts) == 0 {

@@ -189,7 +189,9 @@ informer cache, so an idle Worker makes almost no API requests. Allocating an
 Argument, advertising and reclaiming read the API server directly, and reclaim
 confirms edge use uncached under the write fence. A change to one of those
 objects reaches the checks when the informer delivers it, and the periodic
-resync covers a missed one.
+resync covers a missed one. A check that answers "not in place" or "absent" is
+confirmed against the API server first, and a stale edge answer can only start
+the unused-for grace early: reclaim still confirms edge use uncached.
 
 ### Logs
 

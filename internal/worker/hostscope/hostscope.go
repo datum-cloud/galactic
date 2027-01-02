@@ -188,6 +188,12 @@ func (k *Kernel) Plan(ctx context.Context, vpc string, claimed bool) (Plan, erro
 	}
 	if !p.Present {
 		left, err := k.instanceLeft(ctx, k.reader(), vpc)
+		if err == nil && !left && k.Reader != nil {
+			// The cache can lag an instance another writer just created, and
+			// a scope with neither VRF nor instance is forgotten, so confirm
+			// "absent" against the API server. A scope with a VRF never gets here.
+			left, err = k.instanceLeft(ctx, k.K8s, vpc)
+		}
 		if err != nil {
 			return p, err
 		}

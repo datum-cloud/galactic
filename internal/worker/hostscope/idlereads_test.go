@@ -110,3 +110,24 @@ func TestStateChangingCallsReadUncached(t *testing.T) {
 		t.Fatal("Advertise read nothing from the API server")
 	}
 }
+
+// TestPlanConfirmsAbsentInstanceUncached: a cache that has not yet seen an
+// instance must not make Plan report a scope with no VRF as having nothing
+// left, or Worker forgets the scope and releases its record.
+func TestPlanConfirmsAbsentInstanceUncached(t *testing.T) {
+	ctx := context.Background()
+	s := runtime.NewScheme()
+	utilruntime.Must(bgpv1alpha1.AddToScheme(s))
+	utilruntime.Must(galacticv1alpha1.AddToScheme(s))
+	direct := &countingClient{Client: fake.NewClientBuilder().WithScheme(s).WithObjects(instance()).Build()}
+	stale := &countingClient{Client: fake.NewClientBuilder().WithScheme(s).Build()}
+	k := &Kernel{K8s: direct, Reader: stale, Namespace: testNS, Node: testNode}
+
+	p, err := k.Plan(ctx, testVPC, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Present || !p.Leftover {
+		t.Fatalf("Plan = present %t, leftover %t; want a leftover instance the stale cache missed", p.Present, p.Leftover)
+	}
+}
