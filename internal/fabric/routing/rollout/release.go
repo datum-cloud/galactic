@@ -203,9 +203,16 @@ func (r *ReleaseReconciler) tryStart(ctx context.Context,
 		}
 	}
 	for _, t := range auth.Spec.Deployments {
-		if _, _, err := r.confirmedTarget(ctx, auth, t); err != nil {
+		_, _, err := r.confirmedTarget(ctx, auth, t)
+		var bad targetError
+		switch {
+		case errors.As(err, &bad):
 			r.finish(auth, networkv1alpha1.FabricReleasePhaseCancelled, reasonInvalidTarget, err.Error())
 			return ctrl.Result{}, nil
+		case err != nil:
+			// A cancellation is final, so only a target the API server
+			// confirms invalid cancels; a failed read is retried.
+			return ctrl.Result{}, err
 		}
 	}
 	start := metav1.NewTime(now)

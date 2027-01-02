@@ -10,6 +10,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -740,5 +741,51 @@ func TestReleaseStartCancelsConfirmedInvalidTarget(t *testing.T) {
 	c := meta.FindStatusCondition(a.Status.Conditions, ConditionProgressing)
 	if a.Status.Phase != networkv1alpha1.FabricReleasePhaseCancelled || c == nil || c.Reason != reasonInvalidTarget {
 		t.Fatalf("phase %s condition %+v", a.Status.Phase, c)
+	}
+}
+
+// failOnceReader is an API reader whose first read fails with a timeout, as
+// one does when the API server is busy; every later read succeeds.
+func failOnceReader(c client.Client) client.Reader {
+	failed := false
+	return interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+			opts ...client.GetOption) error {
+			if !failed {
+				failed = true
+				return apierrors.NewTimeoutError("the API server is busy", 1)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+}
+
+// TestReleaseStartRetriesTemporaryReadError: a cancellation is final, so a
+// failed confirming read is retried, not taken for an invalid target. The
+// release starts once the read succeeds.
+func TestReleaseStartRetriesTemporaryReadError(t *testing.T) {
+	f := newFakeFleet(t, map[string]string{"a1": "a"})
+	f.r.APIReader = failOnceReader(f.c)
+	f.r.Client = staleDeployments{f.c}
+	f.release("rel", networkv1alpha1.FabricReleaseTypeRelease, 1, "a1")
+	key := types.NamespacedName{Namespace: testNS, Name: "rel"}
+	var retried bool
+	for range 6 {
+		if _, err := f.r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
+			retried = true
+		}
+		a := &networkv1alpha1.FabricReleaseAuthorization{}
+		if err := f.c.Get(context.Background(), key, a); err != nil {
+			t.Fatal(err)
+		}
+		if a.Status.Phase == networkv1alpha1.FabricReleasePhaseCancelled {
+			t.Fatalf("cancelled on a temporary read error: %+v", a.Status.Conditions)
+		}
+	}
+	if !retried {
+		t.Fatal("the failed read was not returned, so the controller would not retry")
+	}
+	if got := f.deployment("a1").Spec.ActivationEpoch; got != 1 {
+		t.Fatalf("activation epoch %d, want the release promoted to 1", got)
 	}
 }
