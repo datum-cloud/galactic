@@ -75,6 +75,9 @@ func loadTyped(t *testing.T, patterns []string, buildFlags []string) []*packages
 				if err := check(dep); err != nil {
 					return nil, err
 				}
+				if checked[dep.PkgPath].Types == nil {
+					return nil, fmt.Errorf("import cycle through %s", dep.PkgPath)
+				}
 				return checked[dep.PkgPath].Types, nil
 			}
 			// Reading one package's export data also adds stubs for the
@@ -131,6 +134,9 @@ func loadTyped(t *testing.T, patterns []string, buildFlags []string) []*packages
 			conf.GoVersion = "go" + p.Module.GoVersion
 		}
 		pkg, _ := conf.Check(p.PkgPath, fset, files, info)
+		// A dependency read from export data may import this package; it
+		// must find the package checked from source, not a second copy.
+		exported[p.PkgPath] = pkg
 		checked[p.PkgPath] = &packages.Package{
 			ID: p.ID, Name: p.Name, PkgPath: p.PkgPath, Fset: fset,
 			Syntax: files, Types: pkg, TypesInfo: info,
