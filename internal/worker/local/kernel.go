@@ -44,9 +44,14 @@ const (
 )
 
 // DefaultLinkMTU is the MTU of the links Local creates. A veth with a larger
-// MTU than about 3500 bytes takes no native XDP program, which the NAT end of
-// a pair needs (docs/worker/qualification.md).
+// MTU than MaxNativeXDPVethMTU takes no native XDP program, which the NAT end
+// of a pair needs (docs/worker/qualification.md).
 const DefaultLinkMTU = 1500
+
+// MaxNativeXDPVethMTU is the largest MTU, in bytes, at which a veth takes a
+// native XDP program. The dispatcher's programs are not multi-buffer, so the
+// kernel refuses one above this (about 3500; the lab measured it with 9000).
+const MaxNativeXDPVethMTU = 3500
 
 // The ethtool features of a pair's tenant end. Checksum offload off makes the
 // kernel finish a partial checksum, and segment a GSO packet, before the
@@ -803,6 +808,50 @@ func (k *Kernel) receiverDevices(h *host) ([]receiver, error) {
 	}
 	slices.SortFunc(out, func(a, b receiver) int { return strings.Compare(a.name, b.name) })
 	return out, nil
+}
+
+// oversizedVeths returns the names of the veths a receiving device could be
+// that take no native XDP program for their MTU: veths outside a VRF, not an
+// end of a Local pair or another Galactic link, above MaxNativeXDPVethMTU.
+func oversizedVeths(h *host) []string {
+	var names []string
+	for _, l := range h.all {
+		a := l.Attrs()
+		if l.Type() != linkVeth || a.MTU <= MaxNativeXDPVethMTU || attach.IsInternalLink(l) {
+			continue
+		}
+		if m := h.byIdx[a.MasterIndex]; m != nil && m.Type() == linkVRF {
+			continue
+		}
+		names = append(names, a.Name)
+	}
+	slices.Sort(names)
+	return names
+}
+
+// mtuUnsupported returns why no receiving device has a dispatcher: the host
+// attaches XDP natively and a veth that could receive is above
+// MaxNativeXDPVethMTU. It returns "" when the host attaches in another mode,
+// no dispatcher exists, or no such veth does.
+func (k *Kernel) mtuUnsupported(h *host) string {
+	names := oversizedVeths(h)
+	if len(names) == 0 {
+		return ""
+	}
+	in, err := xdpdispatch.Inspect(k.DispatchDir)
+	if err != nil {
+		return ""
+	}
+	defer in.Close() //nolint:errcheck // our own descriptors
+	if mode, ok, err := in.HostMode(); err != nil || !ok || mode != xdpmode.Native {
+		return ""
+	}
+	devs := make([]string, len(names))
+	for i, n := range names {
+		devs[i] = fmt.Sprintf("%s (MTU %d)", n, h.byName[n].Attrs().MTU)
+	}
+	return fmt.Sprintf("native XDP does not attach to a veth above %d bytes of MTU: %s",
+		MaxNativeXDPVethMTU, strings.Join(devs, ", "))
 }
 
 // leftReceivers returns every device an earlier Worker may have left
