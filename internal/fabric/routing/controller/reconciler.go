@@ -522,7 +522,8 @@ const (
 // summarizePeers sets the router's peer counts and Ready condition from the
 // session state the node's agent wrote to the status of its peers. Ready is
 // true when the router is accepted and every peer is Established, and false
-// otherwise.
+// otherwise. It also sets status.phase: Ready, or Pending while a peer is not
+// Established.
 func summarizePeers(router *networkv1alpha1.BGPRouter, peers []networkv1alpha1.BGPPeer) {
 	var total, established int32
 	for i := range peers {
@@ -544,6 +545,11 @@ func summarizePeers(router *networkv1alpha1.BGPRouter, peers []networkv1alpha1.B
 		cond.Status, cond.Reason = metav1.ConditionFalse, reasonPeersNotUp
 	}
 	meta.SetStatusCondition(&router.Status.Conditions, cond)
+	// status.phase feeds the PHASE print column; keep it in step with Ready.
+	router.Status.Phase = networkv1alpha1.BGPRouterPhaseReady
+	if established < total {
+		router.Status.Phase = networkv1alpha1.BGPRouterPhasePending
+	}
 }
 
 // refuseCompile reports a compile refusal. An unresolved reference is a
@@ -589,6 +595,7 @@ func (r *Reconciler) refuse(
 		Type: networkv1alpha1.ConditionTypeReady, Status: metav1.ConditionFalse, ObservedGeneration: gen,
 		Reason: reasonNotAccepted, Message: "the router is not accepted: " + message,
 	})
+	router.Status.Phase = networkv1alpha1.BGPRouterPhaseFailed
 	router.Status.ObservedGeneration = gen
 	return r.patchStatus(ctx, before, router)
 }
