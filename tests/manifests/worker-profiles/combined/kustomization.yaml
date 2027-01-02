@@ -1,7 +1,7 @@
 # The combined Worker placement, config/galactic-worker/base with the
 # combined Component, composed with the components it runs beside and pinned
-# to the integration branch's moving image tag. A deployment pins
-# v0.0.0-<short-sha> instead (docs/worker/branch-workflow.md) and sets its own
+# to a placeholder image tag. A deployment replaces it with
+# v0.0.0-<short-sha> (docs/worker/branch-workflow.md) and sets its own
 # uplink names. task test:manifests renders it, and hack/check-privileges
 # compares every container and role it grants with privileges.yaml beside it.
 resources:
@@ -29,12 +29,12 @@ patches:
           value: bond0
 images:
   - name: ghcr.io/datum-cloud/galactic-cni
-    newTag: v0.0.0-integration-galactic-worker
+    newTag: v0.0.0-REPLACE-WITH-COMMIT-SHA
   - name: ghcr.io/datum-cloud/galactic-router
-    newTag: v0.0.0-integration-galactic-worker
+    newTag: v0.0.0-REPLACE-WITH-COMMIT-SHA
   - name: ghcr.io/datum-cloud/galactic-worker
-    newTag: v0.0.0-integration-galactic-worker
+    newTag: v0.0.0-REPLACE-WITH-COMMIT-SHA
   - name: ghcr.io/datum-cloud/galactic-nat
-    newTag: v0.0.0-integration-galactic-worker
+    newTag: v0.0.0-REPLACE-WITH-COMMIT-SHA
   - name: ghcr.io/datum-cloud/galactic-gateway
-    newTag: v0.0.0-integration-galactic-worker
+    newTag: v0.0.0-REPLACE-WITH-COMMIT-SHA

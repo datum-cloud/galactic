@@ -32,8 +32,9 @@ kustomize build tests/manifests/worker-profiles/combined > combined.yaml
 ```
 
 A deployment copies that composition, sets its own uplink names and pins every
-image to one commit, `v0.0.0-<short-sha>`. The fixtures use the moving
-`v0.0.0-integration-galactic-worker` tag, which is no longer published.
+image to one commit, `v0.0.0-<short-sha>`. The fixtures carry the placeholder
+tag `v0.0.0-REPLACE-WITH-COMMIT-SHA`, so an unedited apply fails at once with
+`ImagePullBackOff`. Replace it with your commit's tag before you apply.
 
 Install in this order:
 
