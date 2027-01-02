@@ -15,12 +15,11 @@ copying them.
    them, but not all.
 3. Check ownership before assuming where code lives. Verify command
    registration under `cmd/` instead of inferring it from package names.
-4. Find the issue for the change. Every pull request needs an open,
-   same-repository issue that is not an Epic and is assigned to the pull request
-   author; assign it when you start. If none exists, open one first. The
-   [issue reference check](../../AGENTS.md#pull-requests-and-the-issue-reference-check)
-   lists the exact rules. Search open issues and pull requests for the same
-   change and do not duplicate work in flight.
+4. Find the issue for the change. If none exists, open one first, and
+   assign it to yourself when you start if you can. See
+   [pull requests and issues](../../AGENTS.md#pull-requests-and-issues).
+   Search open issues and pull requests for the same change and do not
+   duplicate work in flight.
 
 ## Work in a branch and worktree
 
@@ -29,8 +28,7 @@ copying them.
 - Name the branch for the change, for example `fix/issue-1234` or
   `docs/agent-contributing`.
 - Keep one logical change per pull request. Dependent changes go in separate
-  pull requests, each based on the one before it. CI runs on any base branch,
-  and each pull request in a stack still needs its own assigned issue.
+  pull requests, each based on the one before it. CI runs on any base branch.
 
 ## Make the change
 
@@ -67,9 +65,7 @@ then push and read the GitHub checks:
   differs from the committed file.
 
 Fix failures, including flaky tests, at the cause. Do not weaken or skip a test
-or check to get a green run, and do not rerun a failed check without a fix. The
-exception is the `Issue reference` check, which does not run when you assign the
-issue: re-run it after assigning.
+or check to get a green run, and do not rerun a failed check without a fix.
 
 Report results faithfully: say what passed, what failed, what was blocked and
 what you did not run. An unprivileged unit run does not prove kernel datapath
@@ -95,13 +91,10 @@ describe private repositories, issues or pull requests.
 - The pull request author must have signed the CLA. The organization's CLA
   check, which is not defined in this repository's workflows, must report.
 - Open the pull request as a draft and link its issue with `Fixes #<n>` (or
-  `Refs #<n>` when the pull request does not complete it). A pull request
-  without a qualifying linked issue fails the `Issue reference` check and will
-  not be reviewed.
+  `Refs #<n>` when the pull request does not complete it).
 - Reviewers look only at pull requests that are marked ready for review and
   whose CI has passed. Keep the pull request in draft while checks run or fail,
-  and mark it ready only once every check is green, including `Issue reference`
-  and `Documentation`. Request review from the code owners listed in
+  and mark it ready only once every check is green, including `Documentation`. Request review from the code owners listed in
   `.github/CODEOWNERS` when you mark it ready.
 - Do not force-push shared branches or merge a pull request unless asked. You
   may force-push your own branch with `--force-with-lease` after a rebase.
