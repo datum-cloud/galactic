@@ -111,14 +111,41 @@ type Kernel struct {
 	Node string
 	// PinDir is the bpffs directory of the pinned uSID maps.
 	PinDir string
-	// Edge reports the VPCs Galactic Edge attachments use.
+	// Edge reports the VPCs Galactic Edge attachments use. Reclaim relies on
+	// it, so it reads the API server.
 	Edge gc.EdgeUsers
+	// Reader answers the reads that only check state, which Worker repeats on
+	// every pass: Plan, InPlace and Current. It is typically the manager's
+	// informer cache, so an idle pass makes no API request. It defaults to
+	// K8s. Ensure, Advertise and Reclaim never use it: they allocate, write or
+	// remove, and must see every object.
+	Reader client.Reader
+	// PlanEdge is the Edge Plan consults, likewise from a cache. It defaults
+	// to Edge. Reclaim still confirms with Edge under the write fence before it
+	// removes anything, so a stale answer can only delay a reclaim.
+	PlanEdge gc.EdgeUsers
+}
+
+// reader is the reader for state checks.
+func (k *Kernel) reader() client.Reader {
+	if k.Reader != nil {
+		return k.Reader
+	}
+	return k.K8s
+}
+
+// planEdge is the edge guard Plan consults.
+func (k *Kernel) planEdge() gc.EdgeUsers {
+	if k.PlanEdge != nil {
+		return k.PlanEdge
+	}
+	return k.Edge
 }
 
 var _ Host = (*Kernel)(nil)
 
 func (k *Kernel) cfg() nodevpc.Config {
-	return nodevpc.Config{K8s: k.K8s, Namespace: k.Namespace, Node: k.Node, PinDir: k.PinDir}
+	return nodevpc.Config{K8s: k.K8s, Reader: k.Reader, Namespace: k.Namespace, Node: k.Node, PinDir: k.PinDir}
 }
 
 // Discover returns the VPC of every Galactic host VRF.
@@ -152,15 +179,15 @@ func (k *Kernel) Plan(ctx context.Context, vpc string, claimed bool) (Plan, erro
 			p.Links = append(p.Links, l.Attrs().Name)
 		}
 	}
-	if k.Edge != nil {
-		vpcs, err := k.Edge.VPCs(ctx)
+	if edge := k.planEdge(); edge != nil {
+		vpcs, err := edge.VPCs(ctx)
 		if err != nil {
 			return p, fmt.Errorf("find VPCs edge attachments use: %w", err)
 		}
 		_, p.EdgeUsed = vpcs[vpc]
 	}
 	if !p.Present {
-		left, err := k.instanceLeft(ctx, vpc)
+		left, err := k.instanceLeft(ctx, k.reader(), vpc)
 		if err != nil {
 			return p, err
 		}
@@ -198,15 +225,15 @@ func (k *Kernel) Reclaim(ctx context.Context, vpc string) (bool, error) {
 	default:
 		return false, nil
 	}
-	left, err := k.instanceLeft(ctx, vpc)
+	left, err := k.instanceLeft(ctx, k.K8s, vpc)
 	return !left, err
 }
 
 // instanceLeft reports whether vpc's BGPVRFInstance on this node exists.
-func (k *Kernel) instanceLeft(ctx context.Context, vpc string) (bool, error) {
+func (k *Kernel) instanceLeft(ctx context.Context, r client.Reader, vpc string) (bool, error) {
 	var inst bgpv1alpha1.BGPVRFInstance
 	key := client.ObjectKey{Namespace: k.Namespace, Name: crdnames.BGPVRFInstanceName(vpc, k.Node)}
-	switch err := k.K8s.Get(ctx, key, &inst); {
+	switch err := r.Get(ctx, key, &inst); {
 	case err == nil:
 		return true, nil
 	case apierrors.IsNotFound(err):

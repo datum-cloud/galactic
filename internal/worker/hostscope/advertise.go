@@ -51,7 +51,7 @@ var _ Advertiser = (*Kernel)(nil)
 // BGPVRFInstance on the node, which Ensure created: its router, VRFID and
 // export route target, with End.DT46 into the host VRF.
 func (k *Kernel) Advertise(ctx context.Context, vpc string, want []Advertisement) error {
-	have, err := k.listAdvertisements(ctx, vpc)
+	have, err := k.listAdvertisements(ctx, k.K8s, vpc)
 	if err != nil {
 		return err
 	}
@@ -66,7 +66,7 @@ func (k *Kernel) Advertise(ctx context.Context, vpc string, want []Advertisement
 			return fmt.Errorf("BGPVRFInstance %s names no router or export route target", key.Name)
 		}
 		for _, a := range want {
-			name, err := k.advertisementName(ctx, vpc, a)
+			name, err := k.advertisementName(ctx, k.K8s, vpc, a)
 			if err != nil {
 				return err
 			}
@@ -92,7 +92,8 @@ func (k *Kernel) Advertise(ctx context.Context, vpc string, want []Advertisement
 // compares each advertisement's router, VRF ID, route target and function
 // with the VPC's BGPVRFInstance, so a drift in either is published again.
 func (k *Kernel) Current(ctx context.Context, vpc string, want []Advertisement) (bool, error) {
-	have, err := k.listAdvertisements(ctx, vpc)
+	r := k.reader()
+	have, err := k.listAdvertisements(ctx, r, vpc)
 	if err != nil || len(have) != len(want) {
 		return false, err
 	}
@@ -101,7 +102,7 @@ func (k *Kernel) Current(ctx context.Context, vpc string, want []Advertisement) 
 	}
 	inst := &bgpv1alpha1.BGPVRFInstance{}
 	key := client.ObjectKey{Namespace: k.Namespace, Name: crdnames.BGPVRFInstanceName(vpc, k.Node)}
-	if err := k.K8s.Get(ctx, key, inst); err != nil {
+	if err := r.Get(ctx, key, inst); err != nil {
 		if apierrors.IsNotFound(err) {
 			return false, nil
 		}
@@ -112,7 +113,7 @@ func (k *Kernel) Current(ctx context.Context, vpc string, want []Advertisement) 
 		byName[adv.Name] = adv
 	}
 	for _, a := range want {
-		name, err := k.advertisementName(ctx, vpc, a)
+		name, err := k.advertisementName(ctx, r, vpc, a)
 		if err != nil {
 			return false, err
 		}
@@ -127,9 +128,9 @@ func (k *Kernel) Current(ctx context.Context, vpc string, want []Advertisement) 
 }
 
 // listAdvertisements returns the node's Worker advertisements for vpc.
-func (k *Kernel) listAdvertisements(ctx context.Context, vpc string) ([]bgpv1alpha1.BGPAdvertisement, error) {
+func (k *Kernel) listAdvertisements(ctx context.Context, r client.Reader, vpc string) ([]bgpv1alpha1.BGPAdvertisement, error) {
 	var list bgpv1alpha1.BGPAdvertisementList
-	if err := k.K8s.List(ctx, &list, client.InNamespace(k.Namespace),
+	if err := r.List(ctx, &list, client.InNamespace(k.Namespace),
 		client.MatchingLabels{crdnames.LabelWorkerVPC: vpc, crdnames.LabelWorkerNode: k.Node}); err != nil {
 		return nil, fmt.Errorf("list Worker BGPAdvertisements of VPC %s: %w", vpc, err)
 	}
@@ -204,13 +205,13 @@ func matchesInstance(adv bgpv1alpha1.BGPAdvertisement, inst *bgpv1alpha1.BGPVRFI
 
 // advertisementName uses the tenant name for status projection when Worker can
 // own it. An attachment already advertised by CNI gets a separate return route.
-func (k *Kernel) advertisementName(ctx context.Context, vpc string, a Advertisement) (string, error) {
+func (k *Kernel) advertisementName(ctx context.Context, r client.Reader, vpc string, a Advertisement) (string, error) {
 	if a.AttachmentID == "" {
 		return crdnames.WorkerAdvertisementName(vpc, a.AttachmentUID, k.Node), nil
 	}
 	name := crdnames.BGPAdvertisementName(vpc, a.AttachmentID, k.Node)
 	var existing bgpv1alpha1.BGPAdvertisement
-	err := k.K8s.Get(ctx, client.ObjectKey{Namespace: k.Namespace, Name: name}, &existing)
+	err := r.Get(ctx, client.ObjectKey{Namespace: k.Namespace, Name: name}, &existing)
 	if apierrors.IsNotFound(err) {
 		return name, nil
 	}

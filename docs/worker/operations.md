@@ -179,8 +179,17 @@ Worker serves metrics on port 9104.
 | `galactic_worker_drift_repairs_total{module}`              | Repairs of host state that changed under Worker, such as a Local filter another process removed                     |
 | `galactic_worker_refusals_total{reason}`                   | Refused calls, by contract reason                                                                                   |
 | `galactic_worker_reconciles_total{outcome}`                | Reconcile passes, by outcome                                                                                        |
+| `galactic_worker_api_requests_total{resource,verb,code}`   | Requests to the Kubernetes API server, by resource, verb and response code                                          |
 | `galactic_worker_fabric_routes_skipped_total{reason}`      | Tenant routes the Fabric module did not write                                                                       |
 | `galactic_worker_local_packets_total{result}`              | Packets the Local programs handled, by `lt_stats` counter, such as the size drops `rx_too_big` and `pair_too_big`   |
+
+Worker's checks that only verify state, which it repeats on every pass, read
+BGPRouters, BGPVRFInstances, BGPAdvertisements and EdgeAttachments from its
+informer cache, so an idle Worker makes almost no API requests. Allocating an
+Argument, advertising and reclaiming read the API server directly, and reclaim
+confirms edge use uncached under the write fence. A change to one of those
+objects reaches the checks when the informer delivers it, and the periodic
+resync covers a missed one.
 
 ### Logs
 

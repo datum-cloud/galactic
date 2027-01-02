@@ -57,6 +57,9 @@ type Kernel struct {
 	PinDir string
 	// K8s reads BGPRouters and BGPVRFInstances.
 	K8s client.Client
+	// Reader answers ReturnPath's reads, which only check state and repeat
+	// every pass, typically from an informer cache. It defaults to K8s.
+	Reader client.Reader
 	// Namespace holds the node's BGPRouter and BGPVRFInstances.
 	Namespace string
 	// Node is this node.
@@ -168,7 +171,11 @@ func (k *Kernel) ReturnPath(ctx context.Context, vpc string) error {
 	if err != nil {
 		return err
 	}
-	own, err := nodelocator.Prefix(ctx, k.K8s, k.Namespace, k.Node)
+	var r client.Reader = k.K8s
+	if k.Reader != nil {
+		r = k.Reader
+	}
+	own, err := nodelocator.Prefix(ctx, r, k.Namespace, k.Node)
 	if err != nil {
 		return err
 	}
@@ -188,7 +195,7 @@ func (k *Kernel) ReturnPath(ctx context.Context, vpc string) error {
 	} else if !ok {
 		return fmt.Errorf("locator_table has no row for this node's locator %s", own)
 	}
-	cfg := nodevpc.Config{K8s: k.K8s, Namespace: k.Namespace, Node: k.Node, PinDir: k.PinDir}
+	cfg := nodevpc.Config{K8s: k.K8s, Reader: k.Reader, Namespace: k.Namespace, Node: k.Node, PinDir: k.PinDir}
 	ok, err := nodevpc.InPlace(ctx, cfg, vpc)
 	if err != nil {
 		return err
