@@ -70,6 +70,7 @@ type Reconciler struct {
 
 // +kubebuilder:rbac:groups=galactic.datumapis.com,resources=bgprouters,verbs=get;list;watch
 // +kubebuilder:rbac:groups=galactic.datumapis.com,resources=bgprouters/status,verbs=patch
+// +kubebuilder:rbac:groups=galactic.datumapis.com,resources=bgpadvertisements/status,verbs=patch
 // +kubebuilder:rbac:groups=galactic.datumapis.com,resources=bgprouterclasses;frrrouterparameters,verbs=get;list;watch
 // +kubebuilder:rbac:groups=galactic.datumapis.com,resources=bgppeers;bgppeerprofiles;bgppolicies;bgpprefixlists;bgpcommunitysets;bgpadvertisements;bgpstaticroutes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=galactic.datumapis.com,resources=fabricrouterrevisions,verbs=get;list;watch;create;delete
@@ -509,7 +510,76 @@ func (r *Reconciler) accept(
 		return fmt.Errorf("list BGPPeers: %w", err)
 	}
 	summarizePeers(router, peers.Items)
-	return r.patchStatus(ctx, before, router)
+	if err := r.patchStatus(ctx, before, router); err != nil {
+		return err
+	}
+	return r.updateAdvertisementStatuses(ctx, router)
+}
+
+// Reasons of an advertisement's Advertised and Ready conditions.
+const (
+	// ConditionAdvertised reports whether the router is originating the
+	// advertisement's prefixes.
+	ConditionAdvertised = "Advertised"
+
+	reasonAdvertised        = "Advertised"
+	reasonRouterNotAccepted = "RouterNotAccepted"
+	reasonRouterNotReady    = "RouterNotReady"
+)
+
+// updateAdvertisementStatuses reports the state of each advertisement that
+// names router, from the router's own Accepted and Ready conditions. It
+// writes only the advertisements whose status changed.
+func (r *Reconciler) updateAdvertisementStatuses(ctx context.Context, router *networkv1alpha1.BGPRouter) error {
+	advs := &networkv1alpha1.BGPAdvertisementList{}
+	if err := r.List(ctx, advs, client.InNamespace(router.Namespace)); err != nil {
+		return fmt.Errorf("list BGPAdvertisements: %w", err)
+	}
+	for i := range advs.Items {
+		adv := &advs.Items[i]
+		if adv.Spec.RouterRef.Name != router.Name {
+			continue
+		}
+		before := adv.DeepCopy()
+		setAdvertisementStatus(router, adv)
+		if equality.Semantic.DeepEqual(before.Status, adv.Status) {
+			continue
+		}
+		if err := r.Status().Patch(ctx, adv, client.MergeFrom(before)); err != nil {
+			return fmt.Errorf("patch BGPAdvertisement %s status: %w", adv.Name, err)
+		}
+	}
+	return nil
+}
+
+// setAdvertisementStatus sets adv's status from router: advertised when the
+// router is Accepted and Ready, and otherwise not advertised, with the
+// reason. Ready follows Advertised. An advertisement is counted by its
+// static prefixes and its aggregate; redistribution has no fixed count.
+func setAdvertisementStatus(router *networkv1alpha1.BGPRouter, adv *networkv1alpha1.BGPAdvertisement) {
+	cond := metav1.Condition{
+		Type: ConditionAdvertised, ObservedGeneration: adv.Generation,
+		Status: metav1.ConditionTrue, Reason: reasonAdvertised, Message: "Prefixes are being advertised",
+	}
+	var prefixes int32
+	switch {
+	case !meta.IsStatusConditionTrue(router.Status.Conditions, networkv1alpha1.ConditionTypeAccepted):
+		cond.Status, cond.Reason = metav1.ConditionFalse, reasonRouterNotAccepted
+		cond.Message = "the router " + router.Name + " is not accepted"
+	case !meta.IsStatusConditionTrue(router.Status.Conditions, networkv1alpha1.ConditionTypeReady):
+		cond.Status, cond.Reason = metav1.ConditionFalse, reasonRouterNotReady
+		cond.Message = "the router " + router.Name + " is not Ready"
+	default:
+		prefixes = int32(len(adv.Spec.Prefixes))
+		if adv.Spec.Aggregation != nil {
+			prefixes++
+		}
+	}
+	adv.Status.ObservedGeneration = adv.Generation
+	adv.Status.AdvertisedPrefixes = prefixes
+	meta.SetStatusCondition(&adv.Status.Conditions, cond)
+	cond.Type = networkv1alpha1.ConditionTypeReady
+	meta.SetStatusCondition(&adv.Status.Conditions, cond)
 }
 
 // Reasons of the router's Ready condition.
@@ -590,7 +660,10 @@ func (r *Reconciler) refuse(
 		Reason: reasonNotAccepted, Message: "the router is not accepted: " + message,
 	})
 	router.Status.ObservedGeneration = gen
-	return r.patchStatus(ctx, before, router)
+	if err := r.patchStatus(ctx, before, router); err != nil {
+		return err
+	}
+	return r.updateAdvertisementStatuses(ctx, router)
 }
 
 // patchStatus writes the router's status when it changed. Conditions keep
