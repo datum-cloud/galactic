@@ -53,6 +53,10 @@ namespace, `galactic-system` by default.
 | `move DEPLOYMENT NODE --fenced-by WHO --method HOW`         | Retargets a router once the node it leaves is fenced                                                                                                                                                                   |
 | `import`, `preview`, `diff`                                 | Turn a rendered `frr.conf` into typed resources, show what resources or a stored revision (`preview --revision`) compile to, and compare that with a running configuration                                             |
 
+## Advertisement status
+
+The controller reports each `BGPAdvertisement` that names a fabric router in the advertisement's own status, so `kubectl get bgpadvertisements` and `kubectl wait --for=condition=Ready` work as they do for a legacy router. While the router is `Accepted` and `Ready`, `Advertised` and `Ready` are True, which says the router's compiled configuration carries the prefixes and not that a node has activated it, and `status.advertisedPrefixes` counts `spec.prefixes` plus one for an aggregation; a redistribution adds none. Otherwise both conditions are False with reason `RouterNotAccepted` or `RouterNotReady`, and `advertisedPrefixes` is 0.
+
 ## Configuration sources
 
 A node's `FabricRouterDeployment` has `spec.source`:

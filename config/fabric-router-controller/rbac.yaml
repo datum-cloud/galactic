@@ -31,6 +31,10 @@ rules:
   - apiGroups: [galactic.datumapis.com]
     resources: [bgprouters/status]
     verbs: [patch]
+  # Each advertisement's Advertised and Ready conditions and prefix count.
+  - apiGroups: [galactic.datumapis.com]
+    resources: [bgpadvertisements/status]
+    verbs: [patch]
   # A deployment is owned by its router with blockOwnerDeletion, which needs
   # update on the owner's finalizers where owner-reference enforcement is on.
   - apiGroups: [galactic.datumapis.com]

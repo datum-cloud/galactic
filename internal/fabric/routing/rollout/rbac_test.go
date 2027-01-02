@@ -46,7 +46,8 @@ func TestControllerRBACCoversEveryCall(t *testing.T) {
 		deploymentsResource, "fabricreleaseauthorizations")...)
 	allowed = append(allowed, rbaccheck.Each(rbaccheck.Read, g, "", "bgprouterclasses", "frrrouterparameters")...)
 	allowed = append(allowed, rbaccheck.Each(rbaccheck.Read, "", "", "nodes")...)
-	allowed = append(allowed, rbaccheck.Each([]string{rbaccheck.Patch}, g, testNS, "bgprouters/status")...)
+	allowed = append(allowed, rbaccheck.Each([]string{rbaccheck.Patch}, g, testNS,
+		"bgprouters/status", "bgpadvertisements/status")...)
 	allowed = append(allowed, rbaccheck.Each([]string{rbaccheck.Update}, g, testNS, "bgprouters/finalizers")...)
 	allowed = append(allowed, rbaccheck.Each([]string{rbaccheck.Create, rbaccheck.Delete}, g, testNS,
 		"fabricrouterrevisions")...)
@@ -68,6 +69,8 @@ func TestControllerRBACCoversEveryCall(t *testing.T) {
 		{Verb: rbaccheck.Patch, Group: g, Resource: "fabricreleaseauthorizations/status", Namespace: testNS},
 		{Verb: rbaccheck.Get, Group: g, Resource: "bgprouters/status", Namespace: testNS},
 		{Verb: rbaccheck.Update, Group: g, Resource: "bgprouters/status", Namespace: testNS},
+		{Verb: rbaccheck.Get, Group: g, Resource: "bgpadvertisements/status", Namespace: testNS},
+		{Verb: rbaccheck.Update, Group: g, Resource: "bgpadvertisements/status", Namespace: testNS},
 		// No Secret access until a revision can name a credential.
 		{Verb: rbaccheck.Get, Resource: secrets, Namespace: testNS},
 		{Verb: rbaccheck.List, Resource: secrets, Namespace: testNS},
