@@ -125,12 +125,40 @@ type rig struct {
 	mod    *Module
 	vpcs   []*vpcRig
 	pods   *fakePods
+
+	// rxMTU is the MTU of the receiving veth, both ends; 1500 when 0.
+	rxMTU int
+	// refused is set when the dispatcher could not attach native XDP to the
+	// receiving device for its MTU, which newRigMTU tolerates.
+	refused bool
+}
+
+// mtu returns the MTU of the receiving veth.
+func (r *rig) mtu() int {
+	if r.rxMTU > 0 {
+		return r.rxMTU
+	}
+	return 1500
+}
+
+// oversize reports whether the receiving veth takes no native XDP program
+// in the rig's mode.
+func (r *rig) oversize() bool {
+	return r.mtu() > MaxNativeXDPVethMTU && r.mode == xdpmode.Native
 }
 
 func newRig(t *testing.T, cell string, mode xdpmode.Mode) *rig {
 	t.Helper()
+	return newRigMTU(t, cell, mode, 0)
+}
+
+// newRigMTU is newRig with the receiving veth at mtu bytes. Above
+// MaxNativeXDPVethMTU in native mode the dispatcher attaches to nothing, and
+// the client end carries no XDP program.
+func newRigMTU(t *testing.T, cell string, mode xdpmode.Mode, mtu int) *rig {
+	t.Helper()
 	requireRoot(t)
-	r := &rig{t: t, cell: cell, mode: mode, pods: &fakePods{}}
+	r := &rig{t: t, cell: cell, mode: mode, pods: &fakePods{}, rxMTU: mtu}
 	r.pin = fmt.Sprintf("/sys/fs/bpf/galactic-local-test-%d-%s-%s", os.Getpid(), cell, mode)
 	_ = os.RemoveAll(r.pin)
 	t.Cleanup(func() { _ = os.RemoveAll(r.pin) })
@@ -223,8 +251,8 @@ func up(name string) error {
 // which sends complete checksums. GRO stays as the kernel left it: what lets
 // the client's end take a native redirect is the XDP program buildReceiver
 // attaches.
-func wireLike(name string) error {
-	return ethfeat.Change(name, map[string]bool{featureTxChecksum: false, featureGRO: false})
+func wireLike(name string, gro bool) error {
+	return ethfeat.Change(name, map[string]bool{featureTxChecksum: false, featureGRO: gro})
 }
 
 // buildReceiver builds the receiving device for r.cell: a veth (plain), a
@@ -237,7 +265,8 @@ func (r *rig) buildReceiver() {
 	}
 	r.in(r.node, func() error {
 		for _, p := range pairs {
-			v := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: p.node, MTU: 1500}, PeerName: p.client,
+			v := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: p.node, MTU: r.mtu()}, PeerName: p.client,
+				PeerMTU:       uint32(r.mtu()), //nolint:gosec // a test MTU
 				PeerNamespace: netlink.NsFd(clientFd)}
 			if err := netlink.LinkAdd(v); err != nil {
 				return err
@@ -262,10 +291,12 @@ func (r *rig) buildReceiver() {
 	if r.cell == cellBond {
 		r.hooks = r.rxLower
 	}
-	build := func(side ns.NetNS, lowers []string, top string) {
+	// Above the native XDP limit the client end takes no program to turn
+	// NAPI on, so GRO does, which the NAT stand-in's redirects need.
+	build := func(side ns.NetNS, lowers []string, top string, gro bool) {
 		r.in(side, func() error {
 			for _, l := range lowers {
-				if err := wireLike(l); err != nil {
+				if err := wireLike(l, gro); err != nil {
 					return err
 				}
 			}
@@ -307,8 +338,8 @@ func (r *rig) buildReceiver() {
 	if r.cell == cellBond {
 		clientLowers = []string{clientLower, "cl1"}
 	}
-	build(r.node, r.rxLower, r.rx)
-	build(r.client, clientLowers, r.clientIf)
+	build(r.node, r.rxLower, r.rx, false)
+	build(r.client, clientLowers, r.clientIf, r.mtu() > MaxNativeXDPVethMTU)
 	// The NAT stand-in redirects out of the node's end, natively, so the
 	// client's end must run NAPI: an XDP program turns it on whatever the
 	// kernel does with GRO. On a bond it goes to the members through the
@@ -317,13 +348,15 @@ func (r *rig) buildReceiver() {
 	if r.cell == cellBond {
 		pass = bondName
 	}
-	r.in(r.client, func() error {
-		l, err := netlink.LinkByName(pass)
-		if err != nil {
-			return err
-		}
-		return netlink.LinkSetXdpFdWithFlags(l, r.fix.LtfPass.FD(), xdpDrvMode)
-	})
+	if r.mtu() <= MaxNativeXDPVethMTU {
+		r.in(r.client, func() error {
+			l, err := netlink.LinkByName(pass)
+			if err != nil {
+				return err
+			}
+			return netlink.LinkSetXdpFdWithFlags(l, r.fix.LtfPass.FD(), xdpDrvMode)
+		})
+	}
 	r.in(r.node, func() error { return addrOn(r.rx, netip.PrefixFrom(nodeAddr, 64)) })
 	r.in(r.client, func() error {
 		if err := addrOn(r.clientIf, netip.PrefixFrom(client, 64)); err != nil {
@@ -476,6 +509,11 @@ func (r *rig) buildDispatcher() {
 				return err
 			}
 			if _, err := lock.EnsureLink(l.Attrs().Index); err != nil {
+				if r.oversize() {
+					r.refused = true
+					r.t.Logf("the dispatcher does not attach to %s at MTU %d: %v", name, r.mtu(), err)
+					continue
+				}
 				return fmt.Errorf("attach the dispatcher to %s: %w", name, err)
 			}
 			if err := lock.SetRole(l.Attrs().Index, xdpdispatch.RolePublicLB); err != nil {
@@ -649,7 +687,7 @@ func (c *clientSocket) send(t *testing.T, to netip.Addr, port int, payload strin
 
 // recv returns the next datagram within wait, and false when none arrives.
 func (c *clientSocket) recv(wait time.Duration) (netip.Addr, string, bool) {
-	buf := make([]byte, 2048)
+	buf := make([]byte, 65536)
 	_ = c.conn.SetReadDeadline(time.Now().Add(wait))
 	n, from, err := c.conn.ReadFromUDPAddrPort(buf)
 	if err != nil {

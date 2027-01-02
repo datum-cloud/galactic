@@ -147,9 +147,13 @@ func (k *Kernel) read(vpc, node string, claims []module.Claim, m *model,
 	}
 
 	var rs []receiver
+	var unsupported string
 	if m.tap {
 		if rs, err = k.receiverDevices(h); err != nil {
 			return out, err
+		}
+		if !slices.ContainsFunc(rs, func(r receiver) bool { return r.slotErr == nil }) {
+			unsupported = k.mtuUnsupported(h)
 		}
 	}
 
@@ -161,7 +165,7 @@ func (k *Kernel) read(vpc, node string, claims []module.Claim, m *model,
 
 		switch c.Handoff {
 		case workerv1alpha1.Handoff_HANDOFF_TAP:
-			handoffCheck = k.tapCheck(rs)
+			handoffCheck = k.tapCheck(rs, unsupported)
 		case workerv1alpha1.Handoff_HANDOFF_VETH_PAIR:
 			handoffCheck = k.pairCheck(h, m, c, vrfIdx, objs, &out)
 		case workerv1alpha1.Handoff_HANDOFF_ROUTED_LINK, workerv1alpha1.Handoff_HANDOFF_SOCKET:
@@ -292,7 +296,10 @@ func addHandoff(out *readResult, k module.ClaimKey, h module.HandoffInterface) {
 // whose dispatcher runs a live public slot, carrying local_rx. A TAP's MTU may
 // be below the device's: local_rx drops a packet the TAP cannot carry, as
 // usid_ingress does for a packet from the fabric.
-func (k *Kernel) tapCheck(rs []receiver) func(*check, netlink.Link) {
+//
+// unsupported, when not empty, is why no receiving device has a dispatcher:
+// the destination then reports HookUnsupported instead of an unclaimed slot.
+func (k *Kernel) tapCheck(rs []receiver, unsupported string) func(*check, netlink.Link) {
 	return func(ck *check, l netlink.Link) {
 		if l == nil {
 			return
@@ -305,6 +312,10 @@ func (k *Kernel) tapCheck(rs []receiver) func(*check, netlink.Link) {
 			} else {
 				slotErr = r.slotErr
 			}
+		}
+		if len(live) == 0 && unsupported != "" {
+			ck.notReady(true, false, workerv1alpha1.ReasonHookUnsupported, unsupported)
+			return
 		}
 		if len(live) == 0 {
 			msg := "no receiving device's XDP dispatcher runs a live public slot"

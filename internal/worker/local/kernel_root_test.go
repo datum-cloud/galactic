@@ -6,6 +6,7 @@ package local
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -203,4 +204,75 @@ func TestTAPBelowUplinkMTURoot(t *testing.T) {
 			wantReady(t, r.reconcile(v.vpc, claims), claims)
 		})
 	}
+}
+
+// TestVethAboveNativeXDPMTURoot covers a plain receiving veth above the MTU
+// native XDP attaches at (MaxNativeXDPVethMTU), in both XDP modes. Native
+// mode cannot attach the dispatcher, so the local.tap destination reports
+// HookUnsupported naming the device and its MTU. Generic mode takes the
+// interface, so the destination is Ready and a packet above the limit
+// crosses both ways. A veth at 1500 bytes still attaches native XDP.
+func TestVethAboveNativeXDPMTURoot(t *testing.T) {
+	const big, headers = 9000, 40 + 8
+	t.Run("native-unsupported", func(t *testing.T) {
+		r := newRigMTU(t, "plain", xdpmode.Native, big)
+		if !r.refused {
+			t.Fatalf("the dispatcher attached native XDP to a veth at MTU %d", big)
+		}
+		v := r.vpcs[0]
+		claims := r.claims(v)[:1]
+		st := r.reconcile(v.vpc, claims)
+		wantState(t, st, claims[0], true, false, true, workerv1alpha1.ReasonHookUnsupported)
+		got := st[claims[0].Key][claims[0].Destinations[0].ID].Message
+		for _, want := range []string{r.rx, strconv.Itoa(big), strconv.Itoa(MaxNativeXDPVethMTU)} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("message %q does not name %q", got, want)
+			}
+		}
+	})
+	t.Run("generic-ready", func(t *testing.T) {
+		r := newRigMTU(t, "plain", xdpmode.Generic, big)
+		if r.refused {
+			t.Fatal("the dispatcher refused a veth in generic mode")
+		}
+		v := r.vpcs[0]
+		claims := r.claims(v)[:1]
+		r.in(r.node, func() error {
+			tap, err := netlink.LinkByName(v.tap)
+			if err != nil {
+				return err
+			}
+			return netlink.LinkSetMTU(tap, big)
+		})
+		wantReady(t, r.reconcile(v.vpc, claims), claims)
+
+		sock := r.clientSocket(40000)
+		payload := strings.Repeat("b", MaxNativeXDPVethMTU+500-headers)
+		sock.send(t, v.vip, 7, payload)
+		v.guest.expect(t, payload)
+		v.guest.send(t, v.vip, client, 7, 40000, payload, false)
+		sock.expect(t, v.vip, payload)
+	})
+	t.Run("native-1500-attaches", func(t *testing.T) {
+		r := newRigMTU(t, "plain", xdpmode.Native, 1500)
+		if r.refused {
+			t.Fatal("the dispatcher refused native XDP on a veth at MTU 1500")
+		}
+		r.in(r.node, func() error {
+			l, err := netlink.LinkByName(r.rx)
+			if err != nil {
+				return err
+			}
+			if xdp := l.Attrs().Xdp; xdp == nil || !xdp.Attached {
+				return fmt.Errorf("%s carries no XDP program", r.rx)
+			}
+			mode, ok := xdpmode.FromAttachMode(l.Attrs().Xdp.AttachMode)
+			if !ok || mode != xdpmode.Native {
+				return fmt.Errorf("%s runs XDP in attach mode %d, want native", r.rx, l.Attrs().Xdp.AttachMode)
+			}
+			return nil
+		})
+		claims := r.claims(r.vpcs[0])[:1]
+		wantReady(t, r.reconcile(r.vpcs[0].vpc, claims), claims)
+	})
 }
