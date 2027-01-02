@@ -125,7 +125,8 @@ func TestAcceptedReadyRouterAdvertisementsReportStatus(t *testing.T) {
 	}
 	wantCondition(t, agg, "Advertised", metav1.ConditionTrue, "Advertised")
 
-	if other := advertisement(t, c, "elsewhere"); len(other.Status.Conditions) != 0 || other.Status.ObservedGeneration != 0 {
+	other := advertisement(t, c, "elsewhere")
+	if len(other.Status.Conditions) != 0 || other.Status.ObservedGeneration != 0 {
 		t.Errorf("an advertisement of another router got status: %+v", other.Status)
 	}
 }
@@ -181,7 +182,8 @@ func TestRefusedRouterAdvertisementsReportNotAccepted(t *testing.T) {
 	adv.Status = networkv1alpha1.BGPAdvertisementStatus{AdvertisedPrefixes: 2}
 	r, c := statusTestReconciler(t, router, adv)
 
-	if err := r.refuse(context.Background(), router, reasonTargetNotFound, "Node edge-a does not exist", false); err != nil {
+	err := r.refuse(context.Background(), router, reasonTargetNotFound, "Node edge-a does not exist", false)
+	if err != nil {
 		t.Fatal(err)
 	}
 
